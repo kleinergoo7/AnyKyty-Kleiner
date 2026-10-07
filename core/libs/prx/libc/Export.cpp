@@ -30,8 +30,7 @@ extern "C" {
 
 // Dead import of Cyberpunk 2077 (GAME00000): no call sites, but the
 // Windows loader resolves imports strictly, so it must be present.
-APS5_EXPORT("u2tMGOLaqnE", libcUnknown_u2tMGOLaqnE);
-int APS5_VABI libcUnknown_u2tMGOLaqnE() {
+int APS5_VABI _ZSt14_Atomic_assertPKcS0__nid_postfix() {
  NotImplemented_nid_no_patch(__func__);
  return 0;
 }
