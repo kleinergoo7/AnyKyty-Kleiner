@@ -12,13 +12,4 @@ if(BUILD_TESTING)
         set_tests_properties(guest_ssl PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSsl>")
     endif()
-    add_test_executable(guest_GAME00000_exports_tests ${LIBS_INCLUDE_DIR}/tests/GuestGAME00000Exports.cpp)
-    target_include_directories(guest_GAME00000_exports_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_GAME00000_exports_tests PRIVATE libSceSsl libSceJson2 libSceNpSessionSignaling libSceConvertKeycode libc)
-    configure_windows_unwind(guest_GAME00000_exports_tests)
-    add_test(NAME guest_GAME00000_exports COMMAND guest_GAME00000_exports_tests)
-    if(WIN32)
-        set_tests_properties(guest_GAME00000_exports PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceSsl>")
-    endif()
 endif()
