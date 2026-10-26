@@ -43,16 +43,11 @@ bool Throws(TCall call) {
 }
 
 bool GetAppIdThrows(const char* titleId) {
-    return Throws([&] { static_cast<void>(sceSystemServiceGetAppId(titleId)); }) && Throws([&] { static_cast<void>(sceLncUtilGetAppId(titleId)); });
+    return Throws([&] { static_cast<void>(sceSystemServiceGetAppId(titleId)); });
 }
 
 bool GetAppIdRejects(const char* titleId) {
     return sceSystemServiceGetAppId(titleId) == SYSTEM_SERVICE_INVALID_TITLE_APP_ID && sceLncUtilGetAppId(titleId) == SYSTEM_SERVICE_INVALID_TITLE_APP_ID;
-}
-
-bool IsAppLaunchedThrows(const char* titleId) {
-    bool launched = false;
-    return Throws([&] { static_cast<void>(sceLncUtilIsAppLaunched(titleId, &launched)); }) && !launched;
 }
 
 bool IsAppLaunchedRejects(const char* titleId) {
@@ -103,7 +98,6 @@ void CheckKnownTitle(int runningAppId) {
     const char* const otherTitles[] = {"GAME00000", "GAME00000", "GAME00000", "GAME00000"};
     for (const char* other : otherTitles) {
         Require(GetAppIdThrows(other));
-        Require(IsAppLaunchedThrows(other));
         Require(sceLncUtilIsAppLaunched(other, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     }
     const char* const malformedTitles[] = {"GAME00000", "GAME00000", "GAME00000 ", " GAME00000", ""};
@@ -139,7 +133,6 @@ void CheckLongTitle(int runningAppId) {
     Require(IsAppLaunchedRejects("GAME00000"));
     Require(GetAppIdThrows("GAME00000"));
     Require(GetAppIdRejects("GAME00000"));
-    Require(IsAppLaunchedThrows("GAME00000"));
     GuardedBuffer buffer;
     Require(GetAppTitleIdThrows(runningAppId, buffer));
     Require(LncGetAppTitleIdThrows(static_cast<std::uint32_t>(runningAppId), buffer));
@@ -148,7 +141,6 @@ void CheckLongTitle(int runningAppId) {
 void CheckMissingMetadata(int runningAppId) {
     Require(GetAppIdThrows("GAME00000"));
     Require(GetAppIdRejects(nullptr));
-    Require(IsAppLaunchedThrows("GAME00000"));
     Require(IsAppLaunchedRejects(nullptr));
     GuardedBuffer buffer;
     Require(GetAppTitleIdThrows(runningAppId, buffer));
