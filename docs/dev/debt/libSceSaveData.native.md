@@ -2,7 +2,7 @@
 
 ### Silent stubs
 
-- [sceSaveDataPrepare, sceSaveDataCommit](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) return success without looking at their arguments; what preparing and committing a mounted save do on a console is unknown. The same six titles call both. `sceSaveDataPrepare` has 11 call sites: GAME00000, GAME00000 and GAME00000 ignore its result, GAME00000 takes an error path when it is negative, GAME00000 checks it at one of two sites and GAME00000 at two of four. `sceSaveDataCommit` has 14: GAME00000 and GAME00000 ignore its result, GAME00000 and GAME00000 check its sign, GAME00000 checks it at all five sites and GAME00000 at two of four. A failure code from either would change the save flow of the titles that check it, while the stubs keep all six on the success path.
+- [sceSaveDataPrepare, sceSaveDataCommit](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) return success without looking at their arguments; what preparing and committing a mounted save do on a console is unknown. The same six titles call both; this counts tests of the result in the three instructions after each call. `sceSaveDataPrepare` has 11 call sites: GAME00000, GAME00000 and GAME00000 test none of them there, GAME00000 takes an error path when it is negative, GAME00000 checks it at one of two sites and GAME00000 at two of four. `sceSaveDataCommit` has 14: GAME00000 and GAME00000 test none, GAME00000 and GAME00000 check its sign, GAME00000 checks it at all five sites and GAME00000 at two of four. A failure code from either would change the save flow of the titles that check it, while the stubs keep all six on the success path.
 
 ### Unknown function info
 
