@@ -3,6 +3,9 @@
 ### Silent stubs
 
 - [sceNpUnregisterPlusEventCallback](../../../core/libs/prx/libSceNpManager/Export.cpp) (libSceNpManager) - returns 0 whether or not a callback was registered, as `sceNpUnregisterPremiumEventCallback` does: `sceNpRegisterPlusEventCallback` keeps no callback, and a signed-out user gets no plus events
+- [sceNpNotifyPremiumFeature](../../../core/libs/prx/libSceNpManager/Export.cpp) (libSceNpManager) - returns 0 without reading its parameter block. Borderlands 4 (GAME00000), Ghost of Tsushima (GAME00000), MXGP 26 (GAME00000) and Super Meat Boy 3D (GAME00000) call it, and Metal Gear Solid 4 (GAME00000) imports it
+- [sceNpSetNpTitleId](../../../core/libs/prx/libSceNpManager/Export.cpp) (libSceNpManager) - returns 0 and keeps neither its title ID nor the 128-byte block passed with it. Forspoken (GAME00000) and Crimson Desert (GAME00000) call it once each
+- [sceNpRegisterPremiumEventCallback, sceNpUnregisterPremiumEventCallback](../../../core/libs/prx/libSceNpManager/Export.cpp) (libSceNpManager) - registration checks that the callback is non-null but keeps neither it nor its user data, so it is never called, and unregistration returns 0. Metal Gear Solid 4 (GAME00000) imports both
 
 ### Unknown function info
 
