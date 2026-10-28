@@ -1,5 +1,9 @@
 # libSceAmpr technical debt
 
+### Silent stubs
+
+- [sceAmprCommandBufferDestructor, sceAmprAprCommandBufferDestructor, sceAmprAmmCommandBufferConstructor, sceAmprAmmCommandBufferDestructor](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - return 0 without reading or changing the buffer, or the APR gather and scatter states. Unlike `sceAmprCommandBufferConstructor` and `sceAmprAprCommandBufferConstructor`, the AMM constructor leaves every field of the buffer as the caller left it. Borderlands 4 (GAME00000), Ghost of Tsushima (GAME00000), Forspoken (GAME00000), Astro Bot (GAME00000), Crimson Desert (GAME00000), MXGP 26 (GAME00000) and Super Meat Boy 3D (GAME00000) call both destructors; Forspoken also calls the AMM constructor and destructor once each
+
 ### Unknown function info
 
 - [AMPR command buffer null arguments](../../../core/libs/prx/libSceAmpr/Export.cpp) (libSceAmpr) - the result for a null command buffer is unknown for `sceAmprCommandBufferConstructor`, `sceAmprAprCommandBufferConstructor`, `sceAmprCommandBufferReset` and `sceAmprCommandBufferSetBuffer`; these return `SCE_KERNEL_ERROR_EINVAL` here, but the behavior has not been confirmed on a PS5.
