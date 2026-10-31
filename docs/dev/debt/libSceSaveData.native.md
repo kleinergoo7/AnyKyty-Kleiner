@@ -2,6 +2,8 @@
 
 ### Silent stubs
 
+- [sceSaveDataMount3](../../../core/libs/prx/libSceSaveData.native/Export.cpp): host filesystem failures and a failed block-count sidecar replacement return the existing INTERNAL error (0x809F000B), following the host-I/O policy used by other save operations. The corresponding PS5 error mapping for each host failure is not confirmed; directory creation and sidecar replacement must finish before exposing a mount.
+
 - [sceSaveDataAbort, sceSaveDataClearProgress](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) return `SAVE_DATA_OK` after initialization without cancelling operations or clearing any progress. The current host operations run synchronously and no backup progress is tracked; `sceSaveDataClearProgress` does not reset `sceSaveDataGetConvertProgress`. Their console signatures, errors and behavior are unverified.
 
 - [sceSaveDataPrepare, sceSaveDataCommit](../../../core/libs/prx/libSceSaveData.native/Export.cpp) (libSceSaveData.native) return success without looking at their arguments; what preparing and committing a mounted save do on a console is unknown. The same six titles call both; this counts tests of the result in the three instructions after each call. `sceSaveDataPrepare` has 11 call sites: GAME00000, GAME00000 and GAME00000 test none of them there, GAME00000 takes an error path when it is negative, GAME00000 checks it at one of two sites and GAME00000 at two of four. `sceSaveDataCommit` has 14: GAME00000 and GAME00000 test none, GAME00000 and GAME00000 check its sign, GAME00000 checks it at all five sites and GAME00000 at two of four. A failure code from either would change the save flow of the titles that check it, while the stubs keep all six on the success path.
