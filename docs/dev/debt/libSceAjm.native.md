@@ -2,9 +2,9 @@
 
 ### Silent stubs
 
-- [sceAjmModuleRegister, sceAjmModuleUnregister](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - return 0 without recording the codec, so instances are created the same whether or not their codec's module was registered. Only `sceAjmModuleRegister`'s nonzero `reserved` is refused (0x80930005), as firmware 13.42 does before its driver request (read from disassembly, not measured on a console). title B, Ghost of Tsushima (GAME00000), Forspoken (GAME00000), Metal Gear Solid 4 (GAME00000), Crimson Desert (GAME00000), MXGP 26 (GAME00000) and Super Meat Boy 3D (GAME00000) call both; Call of Duty: Black Ops II (GAME00000) calls `sceAjmModuleRegister` once
+- [sceAjmModuleRegister, sceAjmModuleUnregister](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - return 0 without recording the codec, so instances are created the same whether or not their codec's module was registered. Only `sceAjmModuleRegister`'s nonzero `reserved` is refused (0x80930005), as firmware 13.42 does before its driver request (read from disassembly, not measured on a console). Title B, Ghost of Tsushima (GAME00000), Forspoken (GAME00000), Metal Gear Solid 4 (GAME00000), Crimson Desert (GAME00000), MXGP 26 (GAME00000) and Super Meat Boy 3D (GAME00000) call both; Call of Duty: Black Ops II (GAME00000) calls `sceAjmModuleRegister` once
 - [sceAjmFinalize](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - returns 0 without releasing anything for the context, and the next `sceAjmInitialize` hands out a new context number. The seven titles above that unregister modules also call it
-- [sceAjmBatchErrorDump](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - ignores the batch information and returns 0 with the error record zeroed when one is passed. title B, Forspoken, Metal Gear Solid 4, MXGP 26 and Super Meat Boy 3D call it
+- [sceAjmBatchErrorDump](../../../core/libs/prx/libSceAjm.native/src/Ajm.cpp) (libSceAjm.native) - ignores the batch information and returns 0 with the error record zeroed when one is passed. Title B, Forspoken, Metal Gear Solid 4, MXGP 26 and Super Meat Boy 3D call it
 
 ### Unknown function info
 
