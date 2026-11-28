@@ -177,6 +177,7 @@ struct GraphicContext {
 
 	[[nodiscard]] bool CreateAllocator();
 	void               DestroyAllocator();
+	void               AdvanceFrame(uint32_t frame);
 	void               LogMemoryBudget() const;
 	void               LogMemoryMinute(const char* reason, uint64_t seconds, bool pressure_only = false) const;
 	void               StartMemoryMinutes();
@@ -186,6 +187,7 @@ struct GraphicContext {
 	}
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
+	[[nodiscard]] uint32_t NonDeviceLocalMemoryTypes() const;
 
 	struct HeapUsage {
 		uint64_t usage        = 0;

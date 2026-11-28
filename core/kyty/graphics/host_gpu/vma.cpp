@@ -153,6 +153,24 @@ void DestroyRecycledImages(VmaAllocator allocator) {
 	g_recycled_bytes = 0;
 }
 
+void ReadHeapBudgets(const GraphicContext& graphics, std::array<VmaBudget, VK_MAX_MEMORY_HEAPS>& budgets) {
+	vmaGetHeapBudgets(graphics.allocator, budgets.data());
+	if (graphics.spill_allocator == nullptr) {
+		return;
+	}
+	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> spill_budgets {};
+	vmaGetHeapBudgets(graphics.spill_allocator, spill_budgets.data());
+	for (uint32_t heap = 0; heap < graphics.physical_device_memory_properties.memoryHeapCount; heap++) {
+		if (!graphics.memory_budget_ext_enabled) {
+			budgets[heap].usage += spill_budgets[heap].usage;
+		}
+		budgets[heap].statistics.allocationCount += spill_budgets[heap].statistics.allocationCount;
+		budgets[heap].statistics.allocationBytes += spill_budgets[heap].statistics.allocationBytes;
+		budgets[heap].statistics.blockCount += spill_budgets[heap].statistics.blockCount;
+		budgets[heap].statistics.blockBytes += spill_budgets[heap].statistics.blockBytes;
+	}
+}
+
 }
 
 static uint64_t MemoryBudgetCap() {
@@ -263,6 +281,15 @@ void GraphicContext::DestroyAllocator() {
 	}
 }
 
+void GraphicContext::AdvanceFrame(uint32_t frame) {
+	if (allocator != nullptr) {
+		vmaSetCurrentFrameIndex(allocator, frame);
+	}
+	if (spill_allocator != nullptr) {
+		vmaSetCurrentFrameIndex(spill_allocator, frame);
+	}
+}
+
 void GraphicContext::LogMemoryBudget() const {
 	if (allocator == nullptr || physical_device == nullptr) {
 		return;
@@ -278,6 +305,17 @@ void GraphicContext::LogMemoryBudget() const {
 		     static_cast<uint64_t>(budgets[i].statistics.allocationBytes),
 		     static_cast<uint64_t>(budgets[i].statistics.blockBytes));
 	}
+	if (spill_allocator != nullptr) {
+		vmaGetHeapBudgets(spill_allocator, budgets);
+		for (uint32_t i = 0; i < properties.memoryHeapCount; i++) {
+			LOGF("VMA spill heap %u: usage=%" PRIu64 ", budget=%" PRIu64 ", allocation=%" PRIu64
+			     ", blocks=%" PRIu64 "\n",
+			     i, static_cast<uint64_t>(budgets[i].usage),
+			     static_cast<uint64_t>(budgets[i].budget),
+			     static_cast<uint64_t>(budgets[i].statistics.allocationBytes),
+			     static_cast<uint64_t>(budgets[i].statistics.blockBytes));
+		}
+	}
 }
 
 uint64_t GraphicContext::GetDeviceMemoryUsage() const {
@@ -287,8 +325,8 @@ uint64_t GraphicContext::GetDeviceMemoryUsage() const {
 	if (!CanReportMemoryUsage() || allocator == nullptr) {
 		return 0;
 	}
-	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
-	vmaGetHeapBudgets(allocator, budgets);
+	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets {};
+	ReadHeapBudgets(*this, budgets);
 	const bool discrete =
 	    physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
 	uint64_t usage = 0;
@@ -307,8 +345,8 @@ uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> 
 	if (allocator == nullptr) {
 		return 0;
 	}
-	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
-	vmaGetHeapBudgets(allocator, budgets);
+	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets {};
+	ReadHeapBudgets(*this, budgets);
 	const auto count = physical_device_memory_properties.memoryHeapCount;
 	for (uint32_t heap = 0; heap < count; heap++) {
 		const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
@@ -370,13 +408,16 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 	if (allocator == nullptr) {
 		return 0;
 	}
-	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
-	vmaGetHeapBudgets(allocator, budgets);
+	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets {};
+	ReadHeapBudgets(*this, budgets);
+	const VkPhysicalDeviceMemoryProperties* limited = nullptr;
+	vmaGetMemoryProperties(allocator, &limited);
 	const bool discrete =
 	    physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
-	uint64_t budget = 0;
-	uint64_t local  = 0;
-	uint64_t usage  = 0;
+	uint64_t budget        = 0;
+	uint64_t local         = 0;
+	uint64_t usage         = 0;
+	bool     limit_applied = false;
 	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
 		const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
 		const bool  device_local =
@@ -385,12 +426,19 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 			local += properties.size;
 		}
 		if (!discrete || device_local) {
-			budget += CanReportMemoryUsage() ? budgets[heap].budget : properties.size;
+			const uint64_t reported = CanReportMemoryUsage() ? budgets[heap].budget : properties.size;
+			const uint64_t capped =
+			    limited != nullptr && heap < limited->memoryHeapCount && limited->memoryHeaps[heap].size < properties.size
+			        ? (limit_applied = true, std::min<uint64_t>(reported, limited->memoryHeaps[heap].size))
+			        : reported;
+			budget += capped;
 			usage += CanReportMemoryUsage() ? budgets[heap].usage : 0;
 		}
 	}
 	if (discrete) {
-		return std::min(budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024), MemoryBudgetCap());
+		const uint64_t adjusted =
+		    limit_applied ? budget : budget - std::min<uint64_t>(budget / 8, 1024ull * 1024 * 1024);
+		return std::min(adjusted, MemoryBudgetCap());
 	}
 	constexpr uint64_t system_reserve = 8ull * 1024 * 1024 * 1024;
 	const auto         available      = budget > usage ? budget - usage : uint64_t {0};
@@ -400,6 +448,18 @@ uint64_t GraphicContext::GetTotalMemoryBudget() const {
 
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image) {
 	return CreateImage(image_info, image, ImageAllocation::PreferDevice);
+}
+
+uint32_t GraphicContext::NonDeviceLocalMemoryTypes() const {
+	uint32_t types = 0;
+	for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; ++type) {
+		const auto heap = physical_device_memory_properties.memoryTypes[type].heapIndex;
+		if (!(physical_device_memory_properties.memoryHeaps[heap].flags &
+		      vk::MemoryHeapFlagBits::eDeviceLocal)) {
+			types |= uint32_t {1} << type;
+		}
+	}
+	return types;
 }
 
 static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
@@ -423,20 +483,14 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 	if (!pressure && !graphics.LocalMemoryCrowded()) {
 		return 0;
 	}
-	uint32_t types = 0;
-	for (uint32_t type = 0; type < limited->memoryTypeCount; ++type) {
-		const auto heap = limited->memoryTypes[type].heapIndex;
-		if (!(limited->memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) {
-			types |= uint32_t {1} << type;
-		}
-	}
-	return types;
+	return graphics.NonDeviceLocalMemoryTypes();
 }
 
 bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanImage& image,
                                  ImageAllocation allocation) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
+	image.spilled = false;
 
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
@@ -487,25 +541,27 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			    allocator, create, &alloc_info, &native_image, &image.allocation, &info));
 		}
 		if (result != vk::Result::eSuccess && spill_allocator != nullptr) {
+			const uint32_t          non_device_local_types = NonDeviceLocalMemoryTypes();
 			VmaAllocationCreateInfo spill_info {};
-			spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-			result           = static_cast<vk::Result>(vmaCreateImage(
-			    spill_allocator, create, &spill_info, &native_image, &image.allocation, &info));
-			if (result == vk::Result::eSuccess) {
-				image.spilled = true;
-				static std::atomic<uint32_t> reported {0};
-				if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
-					LOGF("Vulkan memory: an image of %ux%u past the heap limit is placed by the spill allocator\n",
-					     image_info.extent.width, image_info.extent.height);
-				}
+			spill_info.usage          = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			spill_info.memoryTypeBits = non_device_local_types;
+			if (non_device_local_types != 0) {
+				result = static_cast<vk::Result>(vmaCreateImage(
+				    spill_allocator, create, &spill_info, &native_image, &image.allocation, nullptr));
 			}
-		}
-		if (result != vk::Result::eSuccess && spill_allocator != nullptr) {
-			VmaAllocationCreateInfo spill_info {};
-			spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
-			result           = static_cast<vk::Result>(vmaCreateImage(
-                spill_allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &spill_info,
-                &native_image, &image.allocation, &info));
+			if (non_device_local_types == 0 || result == vk::Result::eErrorFeatureNotPresent) {
+				if (result == vk::Result::eErrorFeatureNotPresent) {
+					static std::atomic<uint32_t> optimal_fallback_reported {0};
+					if (optimal_fallback_reported.fetch_add(1, std::memory_order_relaxed) < 4) {
+						LOGF("Vulkan memory: optimal image %ux%u cannot use host memory; spilling without "
+						     "type filter\n",
+						     image_info.extent.width, image_info.extent.height);
+					}
+				}
+				spill_info.memoryTypeBits = 0;
+				result                    = static_cast<vk::Result>(vmaCreateImage(
+				    spill_allocator, create, &spill_info, &native_image, &image.allocation, nullptr));
+			}
 			if (result == vk::Result::eSuccess) {
 				image.spilled = true;
 				static std::atomic<uint32_t> reported {0};
