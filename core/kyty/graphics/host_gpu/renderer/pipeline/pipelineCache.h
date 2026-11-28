@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineWaitCause.h"
+#include "graphics/host_gpu/renderer/pipeline/foregroundCompile.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "common/skipLog.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -454,6 +455,8 @@ public:
 	                            bool& memory_paused);
 	void FlushManifestRecording();
 	void StopManifestAdmission();
+	void CancelCompileWaits();
+	void CancelCompileWaitsOn(std::stop_token stop);
 	[[nodiscard]] bool WaitForManifestCompletion(std::chrono::milliseconds timeout) const;
 
 	struct Pipeline {
@@ -520,7 +523,7 @@ public:
 	void PrepareGraphicsLibraries(const HW::Context& context, const HW::UserConfig& user_config,
 	                              const DrawRenderState& state);
 #endif
-	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
+	Pipeline* GetComputePipeline(const ShaderComputeInputInfo& input_info);
 	bool GetGenericCheckStage(const ShaderStageRuntime& exact, ShaderStageRuntime& generic,
 	                          ShaderRecompiler::IR::ResourceSnapshot& aligned);
 	Pipeline* TryGetComputePipeline(const ShaderComputeInputInfo& input_info);
@@ -667,6 +670,14 @@ private:
 	bool                          m_driver_cache_dirty = false;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_native_graphics_pipelines;
+	struct ForegroundPipeline {
+		Pipeline    pipeline;
+		const char* route = nullptr;
+	};
+	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
+	std::optional<std::stop_callback<std::function<void()>>> m_cancel_on_stop;
+	bool CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
+	                             const std::array<const ShaderModule*, 4>& stages);
 	CacheMap<uint64_t, Pipeline>                                     m_compute_pipelines;
 	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts KYTY_GUARDED_BY(m_program_lock);
 	GraphicsPipelineKey m_last_graphics_key {};

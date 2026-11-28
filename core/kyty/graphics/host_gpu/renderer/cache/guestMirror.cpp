@@ -17,6 +17,7 @@
 #include <cinttypes>
 #include <cstring>
 #include <memory>
+#include <thread>
 
 namespace Libs::Graphics {
 
@@ -584,6 +585,7 @@ void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh) {
 void GuestMirror::Post(Command&& command) {
 	{
 		Common::ScopedLock lock(m_mutex);
+		if (m_closed.load(std::memory_order_acquire)) return;
 		if (command.kind == Kind::Bind && !m_commands.empty() && m_commands.back().kind == Kind::Bind) {
 			auto& queued = m_commands.back();
 			queued.runs.insert(queued.runs.end(), command.runs.begin(), command.runs.end());
@@ -629,7 +631,7 @@ void GuestMirror::WaitBound(uint64_t value) {
 	if (m_size == 0) return;
 	Common::UniqueLock lock(m_mutex);
 	m_changed.wait(lock.Native(), [this, value]() KYTY_REQUIRES(m_mutex) {
-		return m_bind_signaled.load(std::memory_order_acquire) >= value;
+		return m_closed.load(std::memory_order_acquire) || m_bind_signaled.load(std::memory_order_acquire) >= value;
 	});
 }
 
@@ -884,6 +886,71 @@ void GuestMirror::Execute(std::vector<vk::SparseMemoryBind>& binds, const char* 
 		       !m_longest_ns.compare_exchange_weak(longest, done - start, std::memory_order_relaxed)) {
 		}
 	}
+}
+
+GuestMirror::TeardownStats GuestMirror::Teardown() {
+	TeardownStats stats {.size = m_size};
+	if (m_size == 0) return stats;
+	{
+		Common::ScopedLock lock(m_mutex);
+		if (m_closed.exchange(true, std::memory_order_acq_rel)) return {};
+		m_commands.clear();
+	}
+	m_changed.notify_all();
+	if (m_binder.joinable()) {
+		m_binder.request_stop();
+		m_binder.join();
+	}
+	auto expected = static_cast<VkBuffer>(m_buffer);
+	if (expected != VK_NULL_HANDLE) g_mirror_buffer.compare_exchange_strong(expected, VK_NULL_HANDLE);
+	std::vector<uint64_t> blocks;
+	blocks.reserve(m_block_slots.size());
+	for (const auto& [block, slot]: m_block_slots) blocks.push_back(block);
+	std::sort(blocks.begin(), blocks.end());
+	std::vector<vk::SparseMemoryBind> binds;
+	for (size_t at = 0; at < blocks.size();) {
+		const auto offset = Offset(m_base + (blocks[at] << m_block_bits));
+		const auto room   = (WindowSize - (offset & (WindowSize - 1))) >> m_block_bits;
+		uint64_t   count  = 1;
+		while (at + count < blocks.size() && count < room && blocks[at + count] == blocks[at] + count) count++;
+		binds.push_back({.resourceOffset = offset, .size = count << m_block_bits});
+		at += count;
+	}
+	const auto unbind_start = Now();
+	std::vector<vk::SparseMemoryBind> slice;
+	for (size_t at = 0; at < binds.size(); at += TeardownBindsPerCall) {
+		if (at != 0) std::this_thread::sleep_for(std::chrono::nanoseconds(TeardownPauseNs));
+		slice.assign(binds.begin() + static_cast<std::ptrdiff_t>(at),
+		             binds.begin() + static_cast<std::ptrdiff_t>(std::min(binds.size(), at + TeardownBindsPerCall)));
+		const auto call_start = Now();
+		Execute(slice, "teardown unbind", 0);
+		stats.longest_ns = std::max(stats.longest_ns, Now() - call_start);
+		stats.calls++;
+	}
+	stats.unbind_ns = Now() - unbind_start;
+	stats.blocks    = blocks.size();
+	m_block_slots.clear();
+	m_free_slots.clear();
+	m_free_chunks.clear();
+	m_current_chunk = UINT32_MAX;
+	const auto free_start = Now();
+	for (auto& chunk: m_chunks) {
+		if (!chunk.allocation) continue;
+		vmaFreeMemory(chunk.allocator, chunk.allocation);
+		chunk.charge.Release();
+		chunk = {};
+		stats.chunks++;
+	}
+	m_chunks.clear();
+	m_chunk_count.store(0, std::memory_order_relaxed);
+	stats.free_ns = Now() - free_start;
+	const auto destroy_start = Now();
+	StallSnapshot::Unregister(this);
+	StallSnapshot::Forget(m_semaphore);
+	DestroyBuffer();
+	stats.destroy_ns = Now() - destroy_start;
+	m_unbound_blocks.fetch_add(stats.blocks, std::memory_order_relaxed);
+	return stats;
 }
 
 GuestMirror::Stats GuestMirror::Totals() const {

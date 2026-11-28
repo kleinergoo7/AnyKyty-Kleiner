@@ -2,6 +2,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/HostThread.hpp"
+#include "prx/libc/include/Shutdown.hpp"
+#include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/JumpBuffer.hpp"
 #include "prx/libkernel/Equeue/Equeue.hpp"
@@ -31,6 +33,11 @@
 #include <unordered_map>
 #ifndef _WIN32
 #include <sys/mman.h>
+#ifdef __linux__
+#include <pthread.h>
+#include <semaphore.h>
+#include <system_error>
+#endif
 #endif
 #ifdef __APPLE__
 #include <typeinfo>
@@ -335,7 +342,30 @@ void HostFault(int native, siginfo_t* info, void* context) {
     if (info->si_code <= 0) std::raise(native);
 }
 #endif
+#ifdef __linux__
+sem_t hostTermination;
+std::atomic<bool> hostTerminationInstalled{false};
+std::atomic<bool> hostTerminationPosted{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
+
+void PostHostTermination(int native) {
+    const PreservedErrno preserved;
+    if (hostTerminationPosted.exchange(true)) {
+        struct sigaction fallback{};
+        fallback.sa_handler = SIG_DFL;
+        sigemptyset(&fallback.sa_mask);
+        sigaction(native, &fallback, nullptr);
+        raise(native);
+        return;
+    }
+    sem_post(&hostTermination);
+}
+#endif
+
 bool SetHostHandler(int native, void (*handler)(int)) {
+#ifdef __linux__
+    if (native == SIGTERM && hostTerminationInstalled.load()) return true;
+#endif
 #if defined(__linux__) && defined(__x86_64__)
     if (native == SIGSEGV) {
         faultDisposition.store(handler, std::memory_order_release);
@@ -469,6 +499,16 @@ bool TakePendingUnblocked(int* guest) {
     return false;
 }
 
+int RaiseNative(int native, int guest, const GuestSigaction& action) {
+#ifdef __linux__
+    if (native == SIGTERM && hostTerminationInstalled.load() && Delivered(action)) {
+        RunHandler(guest, reinterpret_cast<GuestHandler>(action.handler));
+        return 0;
+    }
+#endif
+    return std::raise(native);
+}
+
 bool DeliverPendingSignal(int guest) {
     const GuestSigaction action = Disposition(guest);
     if (action.handler == 1) return false;
@@ -476,7 +516,7 @@ bool DeliverPendingSignal(int guest) {
     if (guest == GuestSigalrm && action.handler == 0) TerminateBySigalrm("a pending SIGALRM was unblocked");
     const int native = NativeSignal(guest);
     if (native != 0) {
-        if (std::raise(native) != 0) throw std::runtime_error("signal: delivering the signal to the host failed");
+        if (RaiseNative(native, guest, action) != 0) throw std::runtime_error("signal: delivering the signal to the host failed");
         return action.handler > 1;
     }
     if (action.handler > 1) {
@@ -908,6 +948,41 @@ GuestHandler APS5_VABI signal_nid_postfix(int guest, GuestHandler handler) {
     DiscardPendingIfIgnored(guest, action);
     return previous;
 }
+#ifdef __linux__
+void KernelEnableHostTermination_nid_no_patch() {
+    std::lock_guard lock(registration);
+    if (hostTerminationInstalled.load()) return;
+    static std::once_flag initialized;
+    std::call_once(initialized, [] {
+        if (sem_init(&hostTermination, 0, 0) != 0) throw std::system_error(errno, std::generic_category(), "sem_init");
+    });
+    struct sigaction action{}, previous{};
+    action.sa_handler = PostHostTermination;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGTERM, &action, &previous) != 0) {
+        throw std::system_error(errno, std::generic_category(), "sigaction");
+    }
+    try {
+        Libc::StartHostThread([] {
+            sigset_t signals;
+            sigemptyset(&signals);
+            sigaddset(&signals, SIGTERM);
+            if (pthread_sigmask(SIG_UNBLOCK, &signals, nullptr) != 0) std::terminate();
+            while (sem_wait(&hostTermination) == -1) {
+                if (errno != EINTR) std::terminate();
+            }
+            LibcRunReportQuitRequested_nid_no_patch(false);
+            LibcRequestExit_nid_postfix(0);
+        }).detach();
+    } catch (...) {
+        sigaction(SIGTERM, &previous, nullptr);
+        throw;
+    }
+    hostTerminationInstalled.store(true);
+}
+#endif
+
 int APS5_VABI sigaction_nid_postfix(int guest, const GuestSigaction* action, GuestSigaction* previous) {
     GuestSigaction requested{};
     if (action != nullptr) {
@@ -945,7 +1020,7 @@ static int RaiseWithCode(int guest, std::int32_t code) {
     if (action.handler == 0 && IgnoredByDefault(guest)) return 0;
     const int native = NativeSignal(guest);
     if (native != 0) {
-        const int result = std::raise(native);
+        const int result = RaiseNative(native, guest, action);
         if (result) { *__error_nid_postfix() = 22; return -1; }
         DeliverUnblockedPending();
         return 0;

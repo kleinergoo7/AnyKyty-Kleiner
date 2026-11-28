@@ -15,6 +15,9 @@
 #include "prx/libc/include/RunReport.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#if defined(__linux__)
+extern "C" void KernelEnableHostTermination_nid_no_patch();
+#endif
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 
 #include "common/emulatorConfig.h"
@@ -270,8 +273,13 @@ void EnsureDriverMemory() {
     std::call_once(once, MapDriverMemory);
 }
 
+void CancelCompileWaits() {
+    if (auto* renderer = state().renderer.load(std::memory_order_acquire)) renderer->GetPipelineCache().CancelCompileWaits();
+}
+
 void StopGpu() {
     auto& s = state();
+    CancelCompileWaits();
     JoinPrestart(false);
     std::unique_lock gate(s.gate, std::defer_lock);
     const bool exclusive = gate.try_lock_for(StopGateTimeout);
@@ -288,7 +296,9 @@ void StopGpu() {
     std::exception_ptr failure;
     auto thread = Libc::StartHostThread([&failure, renderer] {
         try {
+            const bool closed = renderer->CloseGuestMemory();
             renderer->ShutdownGpu();
+            if (closed) renderer->ReleaseDeviceMemory();
         } catch (...) {
             failure = std::current_exception();
         }
@@ -325,7 +335,17 @@ void StopGpuAtExit() {
 
 void RegisterStopAtExit() {
     static std::once_flag registered;
-    std::call_once(registered, [] { LibcRegisterShutdown_nid_postfix(&StopGpuAtExit); });
+    std::call_once(registered, [] {
+        LibcRegisterShutdown_nid_postfix(&StopGpuAtExit);
+#if defined(__linux__)
+        try {
+            KernelEnableHostTermination_nid_no_patch();
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[kyty] SIGTERM stays with its previous handler: %s\n", error.what());
+            std::fflush(stderr);
+        }
+#endif
+    });
 }
 
 std::uint32_t* AcquireFlipSlot() {
@@ -433,6 +453,7 @@ Libs::Graphics::RenderContext& Renderer() {
         std::rethrow_exception(failure);
     }
     s.renderer.store(started, std::memory_order_release);
+    started->GetPipelineCache().CancelCompileWaitsOn(LibcShutdownToken_nid_postfix());
     return *started;
 }
 

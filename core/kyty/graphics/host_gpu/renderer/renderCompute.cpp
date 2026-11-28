@@ -620,7 +620,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const auto& program   = input_info.stage.module->info;
 		const auto& resources = *input_info.stage.resources;
 		buffer.EndRendering();
-		auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		if (!compiled) return;
+		auto& pipeline = *compiled;
 		auto& bindings = m_compute_bindings;
 		PrepareBindings(input_info.stage, bindings);
 		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -1022,7 +1024,9 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		(void)TryConsumeComputeMetaClear(input_info, buffer);
 	}
 	buffer.EndRendering();
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	if (!compiled) return;
+	auto& pipeline = *compiled;
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
@@ -1151,7 +1155,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const auto record = [&](ShaderComputeInputInfo& input_info, uint32_t rt_pass) {
 		buffer.EndRendering();
-		auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		if (!compiled) return;
+		auto& pipeline = *compiled;
 		auto& bindings = m_compute_bindings;
 		PrepareBindings(input_info.stage, bindings);
 		PreparedBindings* descriptor_stage = &bindings;
