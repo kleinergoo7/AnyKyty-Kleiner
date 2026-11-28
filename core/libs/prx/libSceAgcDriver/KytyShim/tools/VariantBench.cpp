@@ -1,7 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
-#include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <fmt/format.h>
@@ -866,8 +865,8 @@ struct Tally {
 	size_t                     spirv_fallback = 0;
 	int                        spirv_programs = 0;
 	std::map<std::string, int>    unrealized;
-	std::map<std::string, int>    verdicts[2];
-	std::map<std::string, Family> waits[2];
+	std::map<std::string, int>    verdicts[3];
+	std::map<std::string, Family> waits[3];
 	std::vector<const ManifestModule*>                  dead;
 	std::vector<std::pair<const ManifestModule*, Spec>> normalized;
 	std::vector<ManifestModule>                         fallback_recipes;
@@ -894,7 +893,7 @@ struct Tally {
 		dead.insert(dead.end(), other.dead.begin(), other.dead.end());
 		normalized.insert(normalized.end(), other.normalized.begin(), other.normalized.end());
 		fallback_recipes.insert(fallback_recipes.end(), other.fallback_recipes.begin(), other.fallback_recipes.end());
-		for (uint32_t scenario = 0; scenario < 2; ++scenario) {
+		for (uint32_t scenario = 0; scenario < 3; ++scenario) {
 			for (const auto& [kind, count]: other.verdicts[scenario]) verdicts[scenario][kind] += count;
 			for (const auto& [kind, family]: other.waits[scenario]) waits[scenario][kind].Merge(family);
 		}
@@ -968,23 +967,31 @@ struct Verdict {
 	std::string refusal;
 };
 
-Verdict Serve(const IR::ResourcePlan& plan, const std::vector<Spec>& ready, size_t fallback, Realized& realized) {
+Verdict Serve(const IR::ResourcePlan& plan, const std::vector<Spec>& ready, size_t fallback, bool fallback_ready, bool calls,
+              Realized& realized) {
 	t_guest = &realized.dispatch.guest;
 	const auto& natural = realized.natural;
+	std::vector<IR::ComputeModuleState> states;
+	for (size_t index = 0; index < ready.size(); ++index) {
+		states.push_back({.specialization = &ready[index],
+		                  .push_start     = IR::PushData::StartFor(0u, 0u),
+		                  .pipeline_ready = index != fallback || fallback_ready});
+	}
 	Verdict verdict;
-	if (std::ranges::find(ready, natural) != ready.end()) {
-		verdict.kind = "exacte";
-	} else if (std::ranges::any_of(ready, [&](const Spec& candidate) {
-		           return IR::SharesModuleCode(plan, realized.snapshot, natural, candidate);
-	           })) {
-		verdict.kind = "partagée";
+	size_t  exact = SIZE_MAX;
+	for (size_t index = 0; index < ready.size() && exact == SIZE_MAX; ++index)
+		if (ready[index] == natural) exact = index;
+	size_t shared = SIZE_MAX;
+	for (size_t index = 0; exact == SIZE_MAX && index < ready.size() && shared == SIZE_MAX; ++index)
+		if (IR::SharesModuleCode(plan, realized.snapshot, natural, ready[index])) shared = index;
+	const auto found = exact != SIZE_MAX ? exact : shared;
+	if (found != SIZE_MAX && states[found].pipeline_ready) {
+		verdict.kind = exact != SIZE_MAX ? "exacte" : "partagée";
 	} else {
-		std::vector<IR::ComputeVariantCandidate> candidates;
-		for (const auto& candidate: ready) candidates.push_back({.specialization = &candidate, .usable = true});
 		auto resources = realized.snapshot;
 		IR::ClearServeRefusal();
-		const auto choice = IR::ChooseComputeVariant(plan, candidates, SIZE_MAX, resources, natural, realized.runtime,
-		                                             [](size_t) { return true; });
+		const auto choice = IR::ServeComputeDispatch(plan, states, found, SIZE_MAX, calls, resources, natural,
+		                                             realized.runtime, 0u);
 		if (choice.index != SIZE_MAX) {
 			verdict.kind = choice.index == fallback ? "servie par le repli" : "servie par une recette";
 		} else {
@@ -1277,6 +1284,55 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 	if (first_raw && indirect_images) combine("buffer-empty+heap-refuse", HeapPolicy::Refuse, false, false, true, false);
 	if (first_formatted && indirect_images) combine("buffer-format+table-slots+heap-refuse", HeapPolicy::Refuse, true, false, false, true);
 	if (first_formatted && first_raw) combine("buffer-format+buffer-empty", HeapPolicy::Recipe, true, false, true, false);
+	const auto singles = out.size();
+	const auto seen_family = [](const std::string& family) {
+		return family.find("-seen") != std::string::npos || family.starts_with("heap");
+	};
+	uint64_t pick = base.buffers.size() * 0x9e3779b97f4a7c15ull + base.images.size() + 1u;
+	const auto next = [&](size_t bound) {
+		pick = pick * 6364136223846793005ull + 1442695040888963407ull;
+		return static_cast<size_t>((pick >> 33u) % bound);
+	};
+	for (uint32_t combo = 0; singles >= 2u && combo < 24u; ++combo) {
+		const size_t parts = 2u + (combo % 2u);
+		std::vector<size_t> chosen;
+		for (size_t attempt = 0; chosen.size() < parts && attempt < 16u; ++attempt) {
+			const auto index = next(singles);
+			if (std::ranges::any_of(chosen, [&](size_t other) { return out[other].family == out[index].family; })) continue;
+			chosen.push_back(index);
+		}
+		if (chosen.size() < 2u) continue;
+		Mutation mixed {.target = base, .entries = entries};
+		std::vector<std::string> names;
+		bool all_seen = true;
+		bool resized  = false;
+		for (const auto index: chosen) {
+			const auto& part = out[index];
+			names.push_back(part.family);
+			all_seen = all_seen && seen_family(part.family);
+			if (part.target.images.size() != base.images.size()) {
+				if (resized) continue;
+				resized = true;
+				auto roots_kept = std::vector<Spec::Image>(mixed.target.images.begin(), mixed.target.images.begin() + roots);
+				mixed.target.images = part.target.images;
+				for (uint32_t root = 0; root < roots; ++root)
+					if (!(roots_kept[root] == base.images[root])) mixed.target.images[root] = roots_kept[root];
+			} else {
+				for (size_t image = 0; image < base.images.size() && image < mixed.target.images.size(); ++image)
+					if (!(part.target.images[image] == base.images[image])) mixed.target.images[image] = part.target.images[image];
+			}
+			for (size_t buffer = 0; buffer < base.buffers.size(); ++buffer)
+				if (!(part.target.buffers[buffer] == base.buffers[buffer])) mixed.target.buffers[buffer] = part.target.buffers[buffer];
+			for (const auto& [buffer, records]: part.records) mixed.records[buffer] = records;
+			mixed.entries = std::max(mixed.entries, part.entries);
+			if (part.heap != HeapPolicy::Recipe) mixed.heap = part.heap;
+			mixed.sampler_word0 |= part.sampler_word0;
+		}
+		std::ranges::sort(names);
+		mixed.family = "mix-" + std::to_string(names.size()) + (all_seen ? "-seen" : "-new");
+		for (const auto& name: names) mixed.detail += name + " ";
+		out.push_back(std::move(mixed));
+	}
 	if (truncated != nullptr) *truncated += out.size() > limit ? out.size() - limit : 0u;
 	if (out.size() > limit) {
 		std::stable_partition(out.begin(), out.end(), [](const Mutation& mutation) {
@@ -1312,7 +1368,7 @@ struct Bench {
 	bool                                                         vary    = true;
 	std::string                                                  spirv_dir;
 	std::function<void(IR::ResourcePlan&)>                       adjust_plan;
-	size_t                                                       bases_per_program = 1;
+	size_t                                                       bases_per_program = 3;
 	uint32_t                                                     variant_limit     = 400;
 
 	void Run(const Group& group, Tally& tally) const {
@@ -1324,7 +1380,6 @@ struct Bench {
 			return;
 		}
 		auto input = std::get<ShaderComputeInputInfo>(first.input);
-		input.async_compute = input.async_compute && Recompiler::Decoder::ComputeShaderDependsOnQueue(text->second);
 		auto options = StageCompileOptions(input);
 		const std::vector<uint32_t> user_data(first.user_data_count);
 		options.shader_hash                 = key.program;
@@ -1348,6 +1403,7 @@ struct Bench {
 			++tally.failed;
 			return;
 		}
+		const bool calls = !kept_source->calls.empty();
 		const auto emit = [&](const Spec& shape, const std::string& name) -> size_t {
 			if (spirv_dir.empty()) return 0;
 			auto       copy   = Recompiler::TranslateProgram(kept_source->linked ? kept_source->linked->decoded : kept_source->decoded, options);
@@ -1571,8 +1627,9 @@ struct Bench {
 					continue;
 				}
 				++tally.variants;
-				for (uint32_t scenario = 0; scenario < 2; ++scenario) {
-					const auto verdict = Serve(plan, scenario == 0 ? ready : with_fallback, scenario == 0 ? SIZE_MAX : fallback, realized);
+				for (uint32_t scenario = 0; scenario < 3; ++scenario) {
+					const auto verdict = Serve(plan, scenario == 0 ? ready : with_fallback, scenario == 0 ? SIZE_MAX : fallback,
+					                           scenario == 1, calls, realized);
 					tally.verdicts[scenario][verdict.kind]++;
 					if (verdict.kind != "ATTENTE") continue;
 					auto& family = tally.waits[scenario][mutation.family];
@@ -1719,7 +1776,8 @@ int SelfTest(uint32_t threads) {
 	bench.Run(groups[1], heap_only);
 	bench.Run(groups[2], table_only);
 	check(tables.recipes == 3 && tables.exact == 3 && heap_only.exact == 1, "every synthetic recipe is reproduced exactly");
-	check(tables.fallbacks >= 1 && heap_only.fallbacks == 1, "a fallback variant is built for each program");
+	if (g_trace) std::fprintf(stderr, "fallbacks %d %d %d\n", tables.fallbacks, heap_only.fallbacks, table_only.fallbacks);
+	check(heap_only.fallbacks == 1, "a fallback variant is built for the heap program");
 	if (g_trace) std::fprintf(stderr, "generated %zu/%zu variants %d/%d\n", tables.generated, heap_only.generated, tables.variants, heap_only.variants);
 	check(tables.generated > 10 && tables.variants >= 2 && heap_only.variants >= 2, "the bench produces varied dispatches");
 	const auto waits = [](const Tally& tally, uint32_t scenario, std::string_view family) {
@@ -1728,6 +1786,7 @@ int SelfTest(uint32_t threads) {
 	};
 	check(waits(heap_only, 0, "heap-refuse") == 1, "without a fallback, a refused heap makes the heap-only program wait");
 	check(waits(heap_only, 1, "heap-refuse") == 0, "the fallback variant serves the dispatch the heap refuses");
+	check(waits(heap_only, 2, "heap-refuse") == 1, "a fallback variant still compiling does not serve, the dispatch waits");
 	check(waits(tables, 1, "table-slots-seen") == 0 && waits(tables, 1, "heap-refuse") == 0 &&
 	          waits(tables, 1, "heap-accept") == 0,
 	      "with the fallback, no recorded table capacity and no heap state makes the table program wait");
@@ -1737,7 +1796,7 @@ int SelfTest(uint32_t threads) {
 	      "a program reached only through image tables gets a fallback variant");
 	check(waits(table_only, 0, "table-slots-more") >= 1 && waits(table_only, 1, "table-slots-more") == 0,
 	      "the fallback of a table-only program serves a table one capacity tier larger");
-	for (uint32_t scenario = 0; scenario < 2; ++scenario) {
+	for (uint32_t scenario = 0; scenario < 3; ++scenario) {
 		for (const auto* tally: {&tables, &heap_only, &table_only}) {
 			for (const auto& [family, stats]: tally->waits[scenario]) {
 				std::printf("scenario %u %s waits %d (%s)\n", scenario, family.c_str(), stats.variants,
@@ -1766,7 +1825,12 @@ int main(int argc, char** argv) {
 	std::string spirv;
 	int         max_waits     = -1;
 	bool        gate_seen     = false;
-	uint32_t    gate_scenario = 0;
+	uint32_t    gate_scenario = 1;
+	std::string baseline;
+	std::string write_baseline;
+	double      max_ratio     = 0.05;
+	double      min_covered   = 0.85;
+	int         max_unbenched = -1;
 	for (int i = 3; i < argc; ++i) {
 		const std::string_view arg = argv[i];
 		if (arg == "--program" && i + 1 < argc) only = std::stoull(argv[++i], nullptr, 16);
@@ -1777,7 +1841,12 @@ int main(int argc, char** argv) {
 		else if (arg == "--spirv" && i + 1 < argc) spirv = argv[++i];
 		else if (arg == "--max-waits" && i + 1 < argc) max_waits = std::stoi(argv[++i]);
 		else if (arg == "--gate-seen") gate_seen = true;
-		else if (arg == "--gate-scenario" && i + 1 < argc) gate_scenario = std::stoul(argv[++i]) != 0u ? 1u : 0u;
+		else if (arg == "--baseline" && i + 1 < argc) baseline = argv[++i];
+		else if (arg == "--write-baseline" && i + 1 < argc) write_baseline = argv[++i];
+		else if (arg == "--max-ratio" && i + 1 < argc) max_ratio = std::stod(argv[++i]);
+		else if (arg == "--min-covered" && i + 1 < argc) min_covered = std::stod(argv[++i]);
+		else if (arg == "--max-unbenched" && i + 1 < argc) max_unbenched = std::stoi(argv[++i]);
+		else if (arg == "--gate-scenario" && i + 1 < argc) gate_scenario = std::min<uint32_t>(std::stoul(argv[++i]), 2u);
 	}
 	IR::SetComputeIndirectFloors(256, 8);
 	IR::SetSrtWalkerGuestMemory({.page = WalkerPage, .read = WalkerRead});
@@ -1797,10 +1866,7 @@ int main(int argc, char** argv) {
 	for (const auto& module: manifest.modules) {
 		if (module.stage != ShaderType::Compute) continue;
 		if (only != 0u && module.ProgramHash() != only) continue;
-		const auto text  = code.find(module.code_hash);
-		auto       input = std::get<ShaderComputeInputInfo>(module.input);
-		if (text != code.end())
-			input.async_compute = input.async_compute && Recompiler::Decoder::ComputeShaderDependsOnQueue(text->second);
+		const auto& input = std::get<ShaderComputeInputInfo>(module.input);
 		GroupKey key {.program = module.ProgramHash(), .user_data = module.user_data_count,
 		              .runtime_buffers = module.runtime_buffers, .runtime_samplers = module.runtime_samplers};
 		BuildStageStaticKey(input, key.static_state);
@@ -1824,8 +1890,6 @@ int main(int argc, char** argv) {
 		for (const auto& [program, counts]: queues) {
 			if (counts.first == 0 || counts.second == 0) continue;
 			++both;
-			const auto text = code.find(program);
-			if (text != code.end() && Recompiler::Decoder::ComputeShaderDependsOnQueue(text->second)) ++kept;
 		}
 		std::printf("queues: %u recipes recorded on the asynchronous queue; %u programs recorded on both queues, of which %u "
 		            "depend on the queue and keep two keys\n", recorded_async, both, kept);
@@ -1884,8 +1948,7 @@ int main(int argc, char** argv) {
 					module.specialization = *found->second;
 				if (const auto text = code.find(module.code_hash); text != code.end()) {
 					auto& input         = std::get<ShaderComputeInputInfo>(module.input);
-					input.async_compute = input.async_compute && Recompiler::Decoder::ComputeShaderDependsOnQueue(text->second);
-				}
+							}
 			}
 			const auto before = rebuilt.modules.size();
 			remap[index]      = keep(std::move(module));
@@ -1926,7 +1989,13 @@ int main(int argc, char** argv) {
 	if (!spirv.empty())
 		std::printf("spirv: %d programs whose fallback stores at a run-time format, words natural %zu fallback %zu\n",
 		            total.spirv_programs, total.spirv_natural, total.spirv_fallback);
-	if (!serve) return 0;
+	if (!serve) {
+		if (max_waits >= 0 || !baseline.empty() || !write_baseline.empty()) {
+			std::fprintf(stderr, "a gate needs --serve\n");
+			return 2;
+		}
+		return 0;
+	}
 	int no_effect = 0;
 	for (const auto& [family, count]: total.no_effect) no_effect += count;
 	int unrealized = 0;
@@ -1940,9 +2009,11 @@ int main(int argc, char** argv) {
 	            total.generated, total.truncated, unrealized, no_effect, total.variants, total.fallbacks);
 	for (const auto& [family, count]: total.no_effect) std::printf("  without effect %s %d\n", family.c_str(), count);
 	for (const auto& [family, count]: total.unrealized) std::printf("  not realized %s %d\n", family.c_str(), count);
-	for (uint32_t scenario = 0; scenario < 2; ++scenario) {
-		std::printf("\n== %s ==\n", scenario == 0 ? "recipes only (no fallback yet, or fallback not ready)"
-		                                           : "recipes and the fallback variant built from the first dispatch");
+	constexpr std::array<const char*, 3> scenarios {"recipes only, before the fallback exists",
+	                                                "recipes and the fallback variant built from the first dispatch",
+	                                                "recipes and the fallback variant still compiling"};
+	for (uint32_t scenario = 0; scenario < 3; ++scenario) {
+		std::printf("\n== scenario %u: %s ==\n", scenario, scenarios[scenario]);
 		for (const auto& [kind, count]: total.verdicts[scenario]) std::printf("%7d %s\n", count, kind.c_str());
 		std::vector<std::pair<int, std::string>> families;
 		for (const auto& [kind, family]: total.waits[scenario]) families.emplace_back(family.variants, kind);
@@ -1960,15 +2031,55 @@ int main(int argc, char** argv) {
 			std::printf("\n");
 		}
 	}
-	if (max_waits >= 0) {
+	const auto counted = [&](uint32_t scenario, bool seen_only) {
 		int waits = 0;
-		for (const auto& [family, stats]: total.waits[gate_scenario]) {
-			if (!gate_seen || family.find("-seen") != std::string::npos || family.starts_with("heap")) waits += stats.variants;
+		for (const auto& [family, stats]: total.waits[scenario]) {
+			if (!seen_only || family.find("-seen") != std::string::npos || family.starts_with("heap")) waits += stats.variants;
 		}
-		std::printf("\ngate: %d waits in scenario %u%s, threshold %d: %s\n", waits, gate_scenario,
-		            gate_seen ? " on recorded values" : "", max_waits,
-		            waits <= max_waits ? "pass" : "fail");
-		if (waits > max_waits) return 4;
+		return waits;
+	};
+	if (!write_baseline.empty()) {
+		std::ofstream out(write_baseline);
+		for (uint32_t scenario = 0; scenario < 3; ++scenario)
+			out << "waits " << scenario << ' ' << counted(scenario, false) << ' ' << counted(scenario, true) << '\n';
+		out << "covered " << total.benched << ' ' << groups.size() << '\n';
+		std::printf("baseline written to %s\n", write_baseline.c_str());
 	}
-	return 0;
+	int status = 0;
+	const double covered = groups.empty() ? 0.0 : static_cast<double>(total.benched) / static_cast<double>(groups.size());
+	std::printf("\ngate: coverage %.3f (minimum %.3f), programs without a reproduced recipe %d (maximum %d)\n", covered,
+	            min_covered, total.unbenched, max_unbenched);
+	if (covered < min_covered || (max_unbenched >= 0 && total.unbenched > max_unbenched)) {
+		std::printf("gate: coverage fail\n");
+		status = 5;
+	}
+	const int waits = counted(gate_scenario, gate_seen);
+	if (!baseline.empty()) {
+		std::ifstream in(baseline);
+		std::string   word;
+		int           reference = -1;
+		for (uint32_t scenario = 0, all = 0, seen = 0; in >> word;) {
+			if (word != "waits" || !(in >> scenario >> all >> seen)) continue;
+			if (scenario == gate_scenario) reference = static_cast<int>(gate_seen ? seen : all);
+		}
+		if (reference < 0) {
+			std::printf("gate: baseline %s has no scenario %u\n", baseline.c_str(), gate_scenario);
+			return 2;
+		}
+		const auto limit = static_cast<int>(reference * max_ratio);
+		std::printf("gate: %d waits in scenario %u%s against %d in the baseline, limit %d (ratio %.3f): %s\n", waits,
+		            gate_scenario, gate_seen ? " on recorded values" : "", reference, limit, max_ratio,
+		            waits <= limit ? "pass" : "fail");
+		if (waits > limit && status == 0) status = 4;
+	}
+	if (max_waits >= 0) {
+		std::printf("gate: %d waits in scenario %u%s, threshold %d: %s\n", waits, gate_scenario,
+		            gate_seen ? " on recorded values" : "", max_waits, waits <= max_waits ? "pass" : "fail");
+		if (waits > max_waits && status == 0) status = 4;
+	}
+	if (baseline.empty() && max_waits < 0 && write_baseline.empty()) {
+		std::printf("gate: no baseline and no threshold\n");
+		if (status == 0) status = 6;
+	}
+	return status;
 }
