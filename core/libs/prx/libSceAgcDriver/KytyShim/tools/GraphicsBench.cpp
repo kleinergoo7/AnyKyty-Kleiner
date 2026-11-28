@@ -11,9 +11,7 @@
 #include <fstream>
 #include <map>
 #include <regex>
-#include <set>
 #include <string>
-#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -33,15 +31,6 @@ std::vector<uint8_t> ReadAll(const char* path) {
 bool Graphics(ShaderType stage) {
 	return stage == ShaderType::Vertex || stage == ShaderType::Pixel || stage == ShaderType::Mesh;
 }
-
-struct ProgramKey {
-	ShaderType stage = ShaderType::Vertex;
-	uint64_t   code  = 0;
-	uint64_t   back  = 0;
-	bool       operator<(const ProgramKey& other) const {
-		return std::tie(stage, code, back) < std::tie(other.stage, other.code, other.back);
-	}
-};
 
 std::string Refusal(const ManifestModule& module, const std::unordered_map<uint64_t, std::vector<uint32_t>>& code) {
 	const auto text = code.find(module.code_hash);
@@ -78,54 +67,32 @@ std::string Refusal(const ManifestModule& module, const std::unordered_map<uint6
 	}
 }
 
-struct Combination {
-	std::array<uint64_t, 4> stages {};
-	uint64_t                state = 0;
-	bool operator==(const Combination&) const = default;
-};
-struct CombinationHash {
-	size_t operator()(const Combination& value) const noexcept {
-		size_t hash = value.state;
-		for (const auto stage: value.stages) hash = hash * 0x9e3779b97f4a7c15ull + stage;
-		return hash;
-	}
-};
-
-uint64_t StateOf(const ManifestPipeline& pipeline) {
-	auto stateless   = pipeline;
-	stateless.stages = {ManifestNoStage, ManifestNoStage, ManifestNoStage, ManifestNoStage};
-	return ManifestPipelineIdentity(stateless);
-}
-
 }
 
 int main(int argc, char** argv) {
-	if (argc < 3) {
-		std::fprintf(stderr, "usage: kyty_graphics_bench <manifest.kpm> <store.code> [--all-generic-only] [--list N] "
-		                     "[--log stderr.log]...\n");
-		return 2;
-	}
 	bool                     all_generic_only = false;
+	bool                     gate             = false;
 	size_t                   list             = 0;
 	std::vector<std::string> logs;
-	for (int i = 3; i < argc; ++i) {
+	std::vector<std::string> paths;
+	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], "--all-generic-only") == 0) all_generic_only = true;
+		else if (std::strcmp(argv[i], "--gate") == 0) gate = true;
 		else if (std::strcmp(argv[i], "--list") == 0 && i + 1 < argc) list = std::stoul(argv[++i]);
 		else if (std::strcmp(argv[i], "--log") == 0 && i + 1 < argc) logs.emplace_back(argv[++i]);
+		else paths.emplace_back(argv[i]);
 	}
-	PipelineManifest manifest;
-	uint32_t         skipped = 0;
-	std::vector<std::string> unlinked;
-	if (!LoadManifest(ReadAll(argv[1]), manifest, &skipped, &unlinked)) {
-		std::fprintf(stderr, "the manifest does not load\n");
-		return 3;
+	if (paths.size() < 2) {
+		std::fprintf(stderr, "usage: kyty_graphics_bench <store.code> <manifest.kpm>... [--all-generic-only] [--gate] "
+		                     "[--list N] [--log stderr.log]...\n");
+		return 2;
 	}
-	const auto store = ReadAll(argv[2]);
+	const auto store = ReadAll(paths.front().c_str());
 	std::unordered_map<uint64_t, std::vector<uint32_t>> code;
 	for (size_t at = 8; at + 16 <= store.size();) {
-		uint64_t digest   = 0;
-		uint32_t words    = 0;
-		uint32_t packed   = 0;
+		uint64_t digest = 0;
+		uint32_t words  = 0;
+		uint32_t packed = 0;
 		std::memcpy(&digest, store.data() + at, 8);
 		std::memcpy(&words, store.data() + at + 8, 4);
 		std::memcpy(&packed, store.data() + at + 12, 4);
@@ -137,143 +104,119 @@ int main(int argc, char** argv) {
 		at += packed;
 	}
 
-	std::map<ProgramKey, std::string> refusals;
-	std::map<std::string, uint32_t>   refusal_counts;
-	for (const auto& module: manifest.modules) {
-		if (!Graphics(module.stage) || module.generic_graphics) continue;
-		const ProgramKey key {module.stage, module.code_hash, module.back_hash};
-		if (refusals.contains(key)) continue;
-		auto reason   = Refusal(module, code);
-		refusals[key] = reason;
+	PipelineManifest                       all;
+	std::unordered_map<uint64_t, uint32_t> module_index;
+	std::unordered_map<uint64_t, uint32_t> pipeline_index;
+	std::unordered_set<uint32_t>           mixed_float_modes;
+	std::vector<uint32_t>                  generic_of;
+	std::vector<ManifestPipeline>          recorded;
+	std::unordered_set<uint64_t>           recorded_ids;
+	for (size_t file = 1; file < paths.size(); ++file) {
+		PipelineManifest         loaded;
+		uint32_t                 skipped = 0;
+		std::vector<std::string> unlinked;
+		if (!LoadManifest(ReadAll(paths[file].c_str()), loaded, &skipped, &unlinked)) {
+			std::fprintf(stderr, "%s does not load\n", paths[file].c_str());
+			return 3;
+		}
+		std::printf("manifest %s: %zu modules, %zu pipelines, %u records left out, %zu unlinked pipelines\n",
+		            paths[file].c_str(), loaded.modules.size(), loaded.pipelines.size(), skipped, unlinked.size());
+		std::vector<uint32_t> exact, generic;
+		MergeLoadedManifest(all, module_index, pipeline_index, mixed_float_modes, loaded, true, {}, &exact, &generic);
+		generic_of.resize(all.modules.size(), ManifestNoStage);
+		for (size_t i = 0; i < exact.size(); ++i) generic_of[exact[i]] = generic[i];
+		for (const auto& pipeline: loaded.pipelines) {
+			if (recorded_ids.insert(ManifestPipelineIdentity(pipeline)).second) recorded.push_back(pipeline);
+		}
+	}
+	generic_of.resize(all.modules.size(), ManifestNoStage);
+
+	std::vector<int8_t>             accepted(all.modules.size(), -1);
+	std::map<std::string, uint32_t> refusal_counts;
+	for (uint32_t i = 0; i < all.modules.size(); ++i) {
+		const auto& module = all.modules[i];
+		if (!Graphics(module.stage) || !module.generic_graphics) continue;
+		const auto reason = Refusal(module, code);
+		accepted[i]       = reason.empty() ? 1 : 0;
 		refusal_counts[reason.empty() ? "accepted" : reason]++;
 	}
+	const auto generic_stage = [&](uint32_t index) {
+		return index != ManifestNoStage && all.modules[index].generic_graphics;
+	};
 
-	const auto count = static_cast<uint32_t>(manifest.modules.size());
-	std::vector<uint32_t> exact(count);
-	std::vector<uint32_t> generic(count, ManifestNoStage);
-	std::vector<uint64_t> identity(count);
-	std::vector<bool>     accepted(count, false);
-	std::unordered_map<uint64_t, uint32_t> generic_index;
-	std::vector<uint64_t> generic_identity;
-	for (uint32_t i = 0; i < count; ++i) {
-		const auto& module = manifest.modules[i];
-		exact[i]           = i;
-		std::vector<uint32_t> static_key;
-		std::visit([&](const auto& input) { BuildStageStaticKey(input, static_key); }, module.input);
-		identity[i] = ManifestModuleIdentity(module, static_key);
-		if (!Graphics(module.stage)) continue;
-		const auto found = refusals.find({module.stage, module.code_hash, module.back_hash});
-		accepted[i]      = found == refusals.end() || found->second.empty();
-		if (module.generic_graphics) {
-			generic[i] = i;
+	std::unordered_set<uint64_t> prepared;
+	uint32_t                     skipped_refused = 0, skipped_mixed = 0, candidates = 0;
+	for (const auto& pipeline: all.pipelines) {
+		const auto id        = ManifestPipelineIdentity(pipeline);
+		const bool candidate = !recorded_ids.contains(id);
+		candidates += candidate;
+		bool refused = false, all_generic = true;
+		for (const auto stage: pipeline.stages) {
+			if (stage == ManifestNoStage) continue;
+			refused |= generic_stage(stage) && accepted[stage] == 0;
+			all_generic &= generic_stage(stage);
+		}
+		if (refused) {
+			++skipped_refused;
 			continue;
 		}
-		ManifestModule projected {.stage            = module.stage,
-		                          .code_hash        = module.code_hash,
-		                          .back_hash        = module.back_hash,
-		                          .user_data_count  = module.user_data_count,
-		                          .push_data_cursor = IR::PushData::GraphicsStageCursor(module.stage),
-		                          .generic_graphics = true,
-		                          .input            = module.input};
-		std::vector<uint32_t> projected_key;
-		std::visit([&](const auto& input) { BuildStageStaticKey(input, projected_key); }, projected.input);
-		const auto id                 = ManifestModuleIdentity(projected, projected_key);
-		const auto [slot, inserted]   = generic_index.try_emplace(id, count + static_cast<uint32_t>(generic_identity.size()));
-		if (inserted) generic_identity.push_back(id);
-		generic[i] = slot->second;
+		if (candidate && all_generic_only && !all_generic) {
+			++skipped_mixed;
+			continue;
+		}
+		prepared.insert(id);
 	}
-	const auto stage_identity = [&](uint32_t index) {
-		return index == ManifestNoStage ? 0u : index < count ? identity[index] : generic_identity[index - count];
-	};
-	const auto stage_generic = [&](uint32_t index) {
-		return index != ManifestNoStage && (index >= count || manifest.modules[index].generic_graphics);
-	};
-	const auto stage_accepted = [&](const ManifestPipeline& pipeline, size_t slot) {
-		return accepted[pipeline.stages[slot]];
-	};
 
-	std::unordered_set<Combination, CombinationHash> prepared;
-	uint32_t graphics_pipelines = 0, other_pipelines = 0, tessellation = 0, plain = 0, gg_without_exact = 0;
-	uint32_t projections_total = 0, projections_skipped = 0;
-	for (const auto& pipeline: manifest.pipelines) {
-		const auto state = StateOf(pipeline);
-		bool       graphics = pipeline.stages[0] != ManifestNoStage && Graphics(manifest.modules[pipeline.stages[0]].stage);
-		if (!graphics) {
-			++other_pipelines;
-			continue;
-		}
-		++graphics_pipelines;
-		tessellation += pipeline.stages[1] != ManifestNoStage || pipeline.stages[2] != ManifestNoStage;
+	uint32_t                               graphics = 0, gg_without_exact = 0, plain = 0;
+	std::unordered_set<uint64_t>           reachable;
+	std::map<std::string, uint32_t>        missing_kinds;
+	std::unordered_map<uint64_t, uint32_t> missing_by_pixel;
+	std::vector<std::string>               listed;
+	for (const auto& pipeline: recorded) {
+		if (pipeline.stages[0] == ManifestNoStage || !Graphics(all.modules[pipeline.stages[0]].stage)) continue;
+		++graphics;
 		plain += pipeline.plain_pixel;
-		Combination own {.state = state};
-		bool        has_gg = false;
-		for (size_t slot = 0; slot < 4; ++slot) {
-			own.stages[slot] = stage_identity(pipeline.stages[slot]);
-			has_gg |= pipeline.stages[slot] != ManifestNoStage && manifest.modules[pipeline.stages[slot]].generic_graphics;
-		}
-		gg_without_exact += has_gg;
-		prepared.insert(own);
-		for (const auto& stages: GenericStageProjections(pipeline.stages, exact, generic)) {
-			++projections_total;
-			bool all = true, refused = false;
-			for (size_t slot = 0; slot < 4; ++slot) {
-				if (stages[slot] == ManifestNoStage) continue;
-				all &= stage_generic(stages[slot]);
-				refused |= stage_generic(stages[slot]) && !stage_accepted(pipeline, slot);
-			}
-			if (refused || (all_generic_only && !all)) {
-				++projections_skipped;
-				continue;
-			}
-			Combination candidate {.state = state};
-			for (size_t slot = 0; slot < 4; ++slot) candidate.stages[slot] = stage_identity(stages[slot]);
-			prepared.insert(candidate);
-		}
-	}
-
-	std::unordered_set<Combination, CombinationHash> reachable;
-	std::map<std::string, uint32_t>                  missing_kinds;
-	std::vector<std::string>                         listed;
-	std::unordered_map<uint64_t, uint32_t>           missing_by_pixel;
-	for (const auto& pipeline: manifest.pipelines) {
-		if (pipeline.stages[0] == ManifestNoStage || !Graphics(manifest.modules[pipeline.stages[0]].stage)) continue;
 		std::array<std::vector<uint32_t>, 4> options;
+		bool                                 has_gg = false;
 		for (size_t slot = 0; slot < 4; ++slot) {
 			const auto stage = pipeline.stages[slot];
 			if (stage == ManifestNoStage) {
 				options[slot] = {ManifestNoStage};
 				continue;
 			}
-			if (!manifest.modules[stage].generic_graphics) options[slot].push_back(stage);
-			if (accepted[stage] && generic[stage] != ManifestNoStage &&
-			    std::ranges::find(options[slot], generic[stage]) == options[slot].end())
-				options[slot].push_back(generic[stage]);
+			if (generic_stage(stage)) {
+				has_gg = true;
+				if (accepted[stage] != 0) options[slot].push_back(stage);
+				continue;
+			}
+			options[slot].push_back(stage);
+			const auto generic = generic_of[stage];
+			if (generic != ManifestNoStage && accepted[generic] == 1) options[slot].push_back(generic);
 		}
-		const auto state = StateOf(pipeline);
+		gg_without_exact += has_gg;
 		for (const auto a: options[0])
 			for (const auto b: options[1])
 				for (const auto c: options[2])
 					for (const auto d: options[3]) {
-						const std::array<uint32_t, 4> stages {a, b, c, d};
-						Combination combination {.state = state};
-						uint32_t    generic_stages = 0, present = 0;
-						for (size_t slot = 0; slot < 4; ++slot) {
-							combination.stages[slot] = stage_identity(stages[slot]);
-							present += stages[slot] != ManifestNoStage;
-							generic_stages += stage_generic(stages[slot]);
+						auto combination   = pipeline;
+						combination.stages = {a, b, c, d};
+						const auto id      = ManifestPipelineIdentity(combination);
+						if (!reachable.insert(id).second || prepared.contains(id)) continue;
+						uint32_t generic_stages = 0, present = 0;
+						for (const auto stage: combination.stages) {
+							present += stage != ManifestNoStage;
+							generic_stages += generic_stage(stage);
 						}
-						if (!reachable.insert(combination).second || prepared.contains(combination)) continue;
-						const bool linkable = stages[0] != ManifestNoStage && stages[3] != ManifestNoStage;
+						const bool linkable = a != ManifestNoStage && d != ManifestNoStage;
 						const auto kind = std::string(generic_stages == present ? "all-generic" : generic_stages ? "mixed" : "exact") +
 						                  (linkable ? "" : " whole-no-pixel");
 						missing_kinds[kind]++;
-						if (stages[3] != ManifestNoStage) missing_by_pixel[manifest.modules[pipeline.stages[3]].code_hash]++;
+						if (d != ManifestNoStage) missing_by_pixel[all.modules[d].ProgramHash()]++;
 						if (listed.size() < list) {
 							char line[160];
 							std::snprintf(line, sizeof(line), "  %s v=%016llx p=%016llx", kind.c_str(),
-							              (unsigned long long)manifest.modules[pipeline.stages[0]].code_hash,
-							              (unsigned long long)(pipeline.stages[3] != ManifestNoStage
-							                                       ? manifest.modules[pipeline.stages[3]].code_hash : 0u));
+							              static_cast<unsigned long long>(all.modules[a].ProgramHash()),
+							              static_cast<unsigned long long>(d != ManifestNoStage ? all.modules[d].ProgramHash() : 0u));
 							listed.emplace_back(line);
 						}
 					}
@@ -281,19 +224,27 @@ int main(int argc, char** argv) {
 
 	uint32_t missing = 0;
 	for (const auto& [kind, value]: missing_kinds) missing += value;
-	std::printf("manifest: %zu modules, %zu pipelines, %u records left out, %zu unlinked pipelines\n",
-	            manifest.modules.size(), manifest.pipelines.size(), skipped, unlinked.size());
-	std::printf("graphics programs translated: %zu\n", refusals.size());
+	std::printf("merged as the startup does: %zu modules, %zu pipelines (%u derived)\n", all.modules.size(),
+	            all.pipelines.size(), candidates);
+	std::printf("generic graphics modules translated: %u\n", [&] {
+		uint32_t total = 0;
+		for (const auto& [reason, value]: refusal_counts) total += value;
+		return total;
+	}());
 	for (const auto& [reason, value]: refusal_counts) std::printf("  %-40s %u\n", reason.c_str(), value);
-	std::printf("pipelines: %u graphics (%u with tessellation, %u plain, %u with a recorded generic stage and no exact "
-	            "fallback in that record), %u other\n",
-	            graphics_pipelines, tessellation, plain, gg_without_exact, other_pipelines);
-	std::printf("projections: %u derived, %u skipped (refused generic stage%s)\n", projections_total,
-	            projections_skipped, all_generic_only ? " or not all-generic" : "");
+	std::printf("recorded graphics pipelines: %u (%u plain, %u with a recorded generic stage and no exact fallback "
+	            "in that record)\n",
+	            graphics, plain, gg_without_exact);
+	std::printf("pipelines left out of the prepared set: %u with a refused generic stage, %u derived mixed pipelines "
+	            "dropped by --all-generic-only\n",
+	            skipped_refused, skipped_mixed);
 	std::printf("stage-form combinations: %zu reachable, %zu prepared, %u not prepared\n", reachable.size(),
 	            reachable.size() - missing, missing);
 	for (const auto& [kind, value]: missing_kinds) std::printf("  %-28s %u\n", kind.c_str(), value);
 	for (const auto& line: listed) std::puts(line.c_str());
+	std::printf("this is a lower bound: it does not model the sampler and image budgets, specialization_does_not_fit, "
+	            "mesh shading being off, module or pipeline creation failures, nor exact variants that no manifest "
+	            "records yet\n");
 
 	if (!logs.empty()) {
 		const std::regex wait(R"(\[kyty-gpl\] stall ([0-9.]+) s (graphics-\S+) 0x([0-9a-f]{16}).* cause=(\S+))");
@@ -304,9 +255,7 @@ int main(int argc, char** argv) {
 			uint32_t explained = 0, library = 0, compiles = 0;
 			bool     drawing  = false;
 			for (std::string line; std::getline(in, line);) {
-				if (line.find("[kyty-startup] first_draw") != std::string::npos ||
-				    line.find("[kyty-startup] guest_entry") != std::string::npos)
-					drawing = true;
+				if (line.find("[kyty-startup] first_draw") != std::string::npos) drawing = true;
 				std::smatch match;
 				if (drawing && std::regex_search(line, compile)) ++compiles;
 				if (!std::regex_search(line, match, wait)) continue;
@@ -327,5 +276,5 @@ int main(int argc, char** argv) {
 			            "%u of %u\n", explained, library);
 		}
 	}
-	return 0;
+	return gate && missing != 0 ? 1 : 0;
 }

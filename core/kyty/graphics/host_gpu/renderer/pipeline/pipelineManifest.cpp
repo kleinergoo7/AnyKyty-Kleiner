@@ -887,6 +887,63 @@ bool PipelineCache::HasStartupPipelineData() {
 	return !FindManifestFiles(folders, title, stem).empty();
 }
 
+void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
+                         std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
+                         PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
+                         std::vector<uint32_t>* exact_map, std::vector<uint32_t>* generic_map) {
+	const auto add_module = [&](ManifestModule&& module) {
+		const auto [found, inserted] =
+		    module_index.try_emplace(ManifestModuleIdentity(module, StaticKey(module)), static_cast<uint32_t>(all.modules.size()));
+		if (inserted) all.modules.push_back(std::move(module));
+		return found->second;
+	};
+	const auto add_pipeline = [&](const ManifestPipeline& pipeline) {
+		const auto [found, inserted] =
+		    pipeline_index.try_emplace(ManifestPipelineIdentity(pipeline), static_cast<uint32_t>(all.pipelines.size()));
+		if (inserted) {
+			all.pipelines.push_back(pipeline);
+		} else if (MergeFloatModes(all.pipelines[found->second].float_modes, pipeline.float_modes).mixed) {
+			mixed_float_modes.insert(found->second);
+		}
+	};
+	std::vector<uint32_t> indices(loaded.modules.size());
+	std::vector<uint32_t> generic_indices(loaded.modules.size(), ManifestPipeline::NoStage);
+	for (size_t i = 0; i < loaded.modules.size(); i++) {
+		auto& module = loaded.modules[i];
+		if (host_input) host_input(module);
+		if (generic_forms && !module.generic_graphics &&
+		    (module.stage == ShaderType::Vertex || module.stage == ShaderType::Pixel || module.stage == ShaderType::Mesh)) {
+			ManifestModule generic {.stage            = module.stage,
+			                        .code_hash        = module.code_hash,
+			                        .back_hash        = module.back_hash,
+			                        .user_data_count  = module.user_data_count,
+			                        .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage),
+			                        .generic_graphics = true,
+			                        .input            = module.input};
+			generic_indices[i] = add_module(std::move(generic));
+		}
+		const bool generic = module.generic_graphics;
+		indices[i]         = add_module(std::move(module));
+		if (generic) generic_indices[i] = indices[i];
+	}
+	static_assert(ManifestNoStage == ManifestPipeline::NoStage);
+	for (auto& pipeline: loaded.pipelines) {
+		const auto projections = GenericStageProjections(pipeline.stages, indices, generic_indices);
+		for (auto& stage: pipeline.stages) {
+			if (stage != ManifestPipeline::NoStage) stage = indices[stage];
+		}
+		for (const auto& stages: projections) {
+			auto candidate        = pipeline;
+			candidate.stages      = stages;
+			candidate.from_assets = false;
+			add_pipeline(candidate);
+		}
+		add_pipeline(pipeline);
+	}
+	if (exact_map != nullptr) *exact_map = std::move(indices);
+	if (generic_map != nullptr) *generic_map = std::move(generic_indices);
+}
+
 void PipelineCache::OpenManifest() {
 	const bool warm   = Config::PipelineManifestEnabled();
 	const bool record = Config::PipelineManifestRecord() || warm;
@@ -967,52 +1024,8 @@ void PipelineCache::OpenManifest() {
 				pipeline.from_assets = true;
 			}
 		}
-		const auto add_module = [&](ManifestModule&& module) {
-			const auto [found, inserted] = state.module_index.try_emplace(
-			    ManifestModuleIdentity(module, StaticKey(module)), static_cast<uint32_t>(all.modules.size()));
-			if (inserted) all.modules.push_back(std::move(module));
-			return found->second;
-		};
-		const auto add_pipeline = [&](const ManifestPipeline& pipeline) {
-			const auto [found, inserted] = state.pipeline_index.try_emplace(
-			    ManifestPipelineIdentity(pipeline), static_cast<uint32_t>(all.pipelines.size()));
-			if (inserted) {
-				all.pipelines.push_back(pipeline);
-			} else if (MergeFloatModes(all.pipelines[found->second].float_modes, pipeline.float_modes).mixed) {
-				state.mixed_float_modes.insert(found->second);
-			}
-		};
-		std::vector<uint32_t> indices(loaded.modules.size());
-		std::vector<uint32_t> generic_indices(loaded.modules.size(), ManifestPipeline::NoStage);
-		for (size_t i = 0; i < loaded.modules.size(); i++) {
-			auto& module = loaded.modules[i];
-			SetHostInput(module);
-			if (warm && !module.generic_graphics && (module.stage == ShaderType::Vertex ||
-			    module.stage == ShaderType::Pixel || module.stage == ShaderType::Mesh)) {
-				ManifestModule generic {.stage = module.stage, .code_hash = module.code_hash,
-				    .back_hash = module.back_hash, .user_data_count = module.user_data_count,
-				    .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage),
-				    .generic_graphics = true, .input = module.input};
-				generic_indices[i] = add_module(std::move(generic));
-			}
-			const bool generic = module.generic_graphics;
-			indices[i] = add_module(std::move(module));
-			if (generic) generic_indices[i] = indices[i];
-		}
-		static_assert(ManifestNoStage == ManifestPipeline::NoStage);
-		for (auto& pipeline: loaded.pipelines) {
-			const auto projections = GenericStageProjections(pipeline.stages, indices, generic_indices);
-			for (auto& stage: pipeline.stages) {
-				if (stage != ManifestPipeline::NoStage) stage = indices[stage];
-			}
-			for (const auto& stages: projections) {
-				auto candidate        = pipeline;
-				candidate.stages      = stages;
-				candidate.from_assets = false;
-				add_pipeline(candidate);
-			}
-			add_pipeline(pipeline);
-		}
+		MergeLoadedManifest(all, state.module_index, state.pipeline_index, state.mixed_float_modes, loaded, warm,
+		                    [&](ManifestModule& module) { SetHostInput(module); });
 		for (const auto& layout: loaded.tessellation_layouts) {
 			if (state.layout_keys.insert(layout.first).second) {
 				all.tessellation_layouts.push_back(layout);

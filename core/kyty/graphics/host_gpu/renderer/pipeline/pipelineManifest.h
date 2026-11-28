@@ -7,10 +7,13 @@
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -85,6 +88,10 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest,
 [[nodiscard]] uint64_t ManifestModuleIdentity(const ManifestModule&     module,
                                               std::span<const uint32_t> static_state);
 [[nodiscard]] uint64_t ManifestPipelineIdentity(const ManifestPipeline& pipeline);
+void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
+                         std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
+                         PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
+                         std::vector<uint32_t>* exact_map = nullptr, std::vector<uint32_t>* generic_map = nullptr);
 [[nodiscard]] ManifestFloatModes ReadManifestFloatModes(const HW::Shader&             shaders,
                                                         const std::array<uint64_t, 4>& stage_ids);
 
