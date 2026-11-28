@@ -2112,9 +2112,19 @@ void PipelineCache::CancelCompileWaits() {
 	m_async_finished.notify_all();
 }
 
+void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
+	m_cancel_on_stop.emplace(std::move(stop), std::function<void()>([this] { CancelCompileWaits(); }));
+}
+
 PipelineCache::~PipelineCache() {
+	m_cancel_on_stop.reset();
 	CancelCompileWaits();
 	m_foreground_compile.Join();
+	for (const auto& abandoned: m_foreground_compile.TakeAbandoned()) {
+		MemoryTelemetry::Destroy(m_graphics.device, abandoned.pipeline.pipeline);
+		m_graphics.device.destroyPipelineLayout(abandoned.pipeline.pipeline_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.descriptor_set_layout, nullptr);
+	}
 	m_precompile = {};
 #if defined(ANYPS5_KYTY)
 	StopChains();
@@ -2136,9 +2146,6 @@ PipelineCache::~PipelineCache() {
 		MemoryTelemetry::Destroy(m_graphics.device, retired);
 	}
 #endif
-	MemoryTelemetry::Destroy(m_graphics.device, m_foreground_pipeline.pipeline);
-	m_graphics.device.destroyPipelineLayout(m_foreground_pipeline.pipeline_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(m_foreground_pipeline.descriptor_set_layout, nullptr);
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
 			MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
@@ -4644,21 +4651,24 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 
 bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
                                             const std::array<const ShaderModule*, 4>& stages) {
-	if (!m_foreground_compile.Run([this, key, stages, native = pipeline.native_bindings] {
-		    m_foreground_pipeline.native_bindings = native;
+	auto compiled = m_foreground_compile.Run([this, key, stages, native = pipeline.native_bindings] {
+		ForegroundPipeline created;
+		created.pipeline.native_bindings = native;
 #if defined(ANYPS5_KYTY)
-		    PipelineRouteNote() = nullptr;
-		    if (!CreateGraphicsPipelineFast(m_foreground_pipeline, key, stages))
+		PipelineRouteNote() = nullptr;
+		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages))
 #endif
-			    CreatePipelineInternal(m_graphics, m_foreground_pipeline, key, stages, m_driver_cache);
+			CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache);
 #if defined(ANYPS5_KYTY)
-		    m_foreground_route = PipelineRouteNote();
+		created.route = PipelineRouteNote();
 #endif
-	    })) return false;
+		return created;
+	});
+	if (!compiled) return false;
 #if defined(ANYPS5_KYTY)
-	PipelineRouteNote() = m_foreground_route;
+	PipelineRouteNote() = compiled->route;
 #endif
-	pipeline = std::exchange(m_foreground_pipeline, {});
+	pipeline = std::move(compiled->pipeline);
 	return true;
 }
 
@@ -4977,14 +4987,17 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		LogRuntimePipelineMiss("compute", "sync", module.id, module.info.shader_hash);
 		LogComputeDispatchOrigin(module, "sync");
 #endif
-		if (!m_foreground_compile.Run([this, &module] {
+		auto compiled = m_foreground_compile.Run([this, &module] {
+			ForegroundPipeline created;
 #if defined(ANYPS5_KYTY)
-			    CreatePipelineInternal(m_graphics, m_foreground_pipeline, module, m_driver_cache, ComputePipelineCacheMode::KnownMiss);
+			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache, ComputePipelineCacheMode::KnownMiss);
 #else
-			    CreatePipelineInternal(m_graphics, m_foreground_pipeline, module, m_driver_cache);
+			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache);
 #endif
-		    })) return nullptr;
-		pipeline = std::exchange(m_foreground_pipeline, {});
+			return created;
+		});
+		if (!compiled) return nullptr;
+		pipeline = std::move(compiled->pipeline);
 	}
 #if defined(ANYPS5_KYTY)
 	NoteInstalledComputeReady(module.id, pipeline);

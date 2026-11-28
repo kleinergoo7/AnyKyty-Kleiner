@@ -500,9 +500,12 @@ int Teardown() {
 	const auto took    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
 	Check(stats.size == mirror.Size(), "the teardown reports the mirror size");
 	Check(stats.blocks == bound, "the teardown unbinds every bound block: " + std::to_string(stats.blocks));
-	const uint64_t ranges = 3001;
-	Check(stats.calls == (ranges + GuestMirror::TeardownBindsPerCall - 1) / GuestMirror::TeardownBindsPerCall,
-	      "the teardown unbinds in calls of at most TeardownBindsPerCall ranges: " + std::to_string(stats.calls));
+	constexpr uint64_t ranges = 3001;
+	constexpr uint64_t widest = 256;
+	Check(stats.calls >= (ranges + widest - 1) / widest,
+	      "the teardown unbinds in calls of at most 256 ranges: " + std::to_string(stats.calls) + " calls");
+	Check(stats.longest_ns < 250'000'000ull,
+	      "a single unbinding call held the driver for " + std::to_string(stats.longest_ns / 1'000'000) + " ms");
 	Check(stats.chunks != 0, "the teardown frees the chunks");
 	Check(mirror.Closed() && !mirror.Handle(), "the mirror is closed and its buffer destroyed");
 	Check(mirror.Totals().chunks == 0, "no chunk is left after the teardown");

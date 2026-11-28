@@ -368,7 +368,7 @@ bool RenderContext::UnmappedSince(uint64_t version, uint64_t vaddr, uint64_t siz
 
 bool RenderContext::AdmitMemory(uint64_t address, uint64_t size) {
 	std::shared_lock teardown(m_teardown_mutex);
-	if (m_memory_closed.load(std::memory_order_acquire)) return false;
+	if (m_memory_closed.load(std::memory_order_acquire)) return true;
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	return ReserveMirrorRange(address, size);
 }

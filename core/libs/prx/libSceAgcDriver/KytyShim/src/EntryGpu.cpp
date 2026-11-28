@@ -46,7 +46,6 @@ extern "C" void KernelEnableHostTermination_nid_no_patch();
 #include <filesystem>
 #include <map>
 #include <mutex>
-#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
@@ -232,7 +231,6 @@ struct State {
     std::exception_ptr prestartFailure;
     std::atomic<Libs::Graphics::RenderContext*> renderer{nullptr};
     std::atomic<bool> stopped{false};
-    std::optional<std::stop_callback<void (*)()>> cancelCompile;
     std::shared_timed_mutex gate;
     std::mutex outputsMutex;
     std::map<std::uint32_t, std::shared_ptr<AgcDriver::IVideoOutput>> outputs;
@@ -298,9 +296,9 @@ void StopGpu() {
     std::exception_ptr failure;
     auto thread = Libc::StartHostThread([&failure, renderer] {
         try {
-            if (!renderer->CloseGuestMemory()) return;
+            const bool closed = renderer->CloseGuestMemory();
             renderer->ShutdownGpu();
-            renderer->ReleaseDeviceMemory();
+            if (closed) renderer->ReleaseDeviceMemory();
         } catch (...) {
             failure = std::current_exception();
         }
@@ -340,7 +338,12 @@ void RegisterStopAtExit() {
     std::call_once(registered, [] {
         LibcRegisterShutdown_nid_postfix(&StopGpuAtExit);
 #if defined(__linux__)
-        KernelEnableHostTermination_nid_no_patch();
+        try {
+            KernelEnableHostTermination_nid_no_patch();
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[kyty] SIGTERM stays with its previous handler: %s\n", error.what());
+            std::fflush(stderr);
+        }
 #endif
     });
 }
@@ -450,7 +453,7 @@ Libs::Graphics::RenderContext& Renderer() {
         std::rethrow_exception(failure);
     }
     s.renderer.store(started, std::memory_order_release);
-    s.cancelCompile.emplace(LibcShutdownToken_nid_postfix(), &CancelCompileWaits);
+    started->GetPipelineCache().CancelCompileWaitsOn(LibcShutdownToken_nid_postfix());
     return *started;
 }
 

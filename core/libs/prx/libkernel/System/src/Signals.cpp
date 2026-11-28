@@ -345,9 +345,19 @@ void HostFault(int native, siginfo_t* info, void* context) {
 #ifdef __linux__
 sem_t hostTermination;
 std::atomic<bool> hostTerminationInstalled{false};
+std::atomic<bool> hostTerminationPosted{false};
+static_assert(std::atomic<bool>::is_always_lock_free);
 
-void PostHostTermination(int) {
+void PostHostTermination(int native) {
     const PreservedErrno preserved;
+    if (hostTerminationPosted.exchange(true)) {
+        struct sigaction fallback{};
+        fallback.sa_handler = SIG_DFL;
+        sigemptyset(&fallback.sa_mask);
+        sigaction(native, &fallback, nullptr);
+        raise(native);
+        return;
+    }
     sem_post(&hostTermination);
 }
 #endif

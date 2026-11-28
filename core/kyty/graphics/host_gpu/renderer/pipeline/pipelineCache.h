@@ -456,6 +456,7 @@ public:
 	void FlushManifestRecording();
 	void StopManifestAdmission();
 	void CancelCompileWaits();
+	void CancelCompileWaitsOn(std::stop_token stop);
 	[[nodiscard]] bool WaitForManifestCompletion(std::chrono::milliseconds timeout) const;
 
 	struct Pipeline {
@@ -669,9 +670,12 @@ private:
 	bool                          m_driver_cache_dirty = false;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_native_graphics_pipelines;
-	ForegroundCompile m_foreground_compile;
-	Pipeline m_foreground_pipeline;
-	const char* m_foreground_route = nullptr;
+	struct ForegroundPipeline {
+		Pipeline    pipeline;
+		const char* route = nullptr;
+	};
+	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
+	std::optional<std::stop_callback<std::function<void()>>> m_cancel_on_stop;
 	bool CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                             const std::array<const ShaderModule*, 4>& stages);
 	CacheMap<uint64_t, Pipeline>                                     m_compute_pipelines;
