@@ -33,6 +33,13 @@ vk::DescriptorPoolSize* FindSize(std::vector<vk::DescriptorPoolSize>& sizes,
 	return size == sizes.end() ? nullptr : &*size;
 }
 
+bool Holds(std::span<const vk::DescriptorPoolSize> pool, std::span<const vk::DescriptorPoolSize> layout) {
+	return std::ranges::all_of(layout, [&](const auto& needed) {
+		const auto size = std::ranges::find(pool, needed.type, &vk::DescriptorPoolSize::type);
+		return size != pool.end() && size->descriptorCount >= needed.descriptorCount;
+	});
+}
+
 std::vector<vk::DescriptorPoolSize> LargePoolSizes(std::span<const vk::DescriptorPoolSize> layout) {
 	std::vector<vk::DescriptorPoolSize> sizes(DescriptorPoolSizes.begin(),
 	                                          DescriptorPoolSizes.end());
@@ -92,17 +99,20 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 		return batch.sets[--batch.size];
 	}
 
+	const auto& needs = LayoutSizes(layout);
 	RetireCurrentPool();
 	if (!m_master_semaphore.IsFree(m_pending_pools.front().second)) {
 		m_master_semaphore.Refresh();
 	}
-	if (m_master_semaphore.IsFree(m_pending_pools.front().second)) {
+	if (m_master_semaphore.IsFree(m_pending_pools.front().second) && Holds(m_pending_pools.front().first.sizes, needs)) {
 		auto pool = std::move(m_pending_pools.front().first);
 		m_pending_pools.pop_front();
 		EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
 		UsePool(std::move(pool));
-	} else {
+	} else if (Holds(DescriptorPoolSizes, needs)) {
 		CreateDescriptorPool(DescriptorPoolSizes);
+	} else {
+		CreateDescriptorPool(LargePoolSizes(needs));
 	}
 
 	m_sets.clear();
@@ -111,7 +121,7 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 		return fresh_batch.sets[--fresh_batch.size];
 	}
 
-	const auto sizes = LargePoolSizes(LayoutSizes(layout));
+	const auto sizes = LargePoolSizes(needs);
 	RetireCurrentPool();
 	CreateDescriptorPool(sizes);
 	m_sets.clear();

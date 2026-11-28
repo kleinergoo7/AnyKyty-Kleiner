@@ -449,11 +449,26 @@ struct SampledDescriptorLimits {
 	uint64_t                 heap_stage_images    = 0;
 	uint64_t                 heap_stage_resources = 0;
 };
-struct SampledDescriptorOverrun {
-	bool     samplers    = false;
-	uint64_t shader_hash = 0;
-	uint64_t total       = 0;
+struct SampledDescriptorDemand {
+	uint64_t samplers             = 0;
+	uint64_t sampled_images       = 0;
+	uint64_t stage_samplers       = 0;
+	uint64_t stage_sampled_images = 0;
+	uint64_t stage_resources      = 0;
+	bool     heap                 = false;
+	uint64_t shader_hash          = 0;
 };
+struct SampledDescriptorOverrun {
+	bool        samplers    = false;
+	const char* limit       = "";
+	uint64_t    shader_hash = 0;
+	uint64_t    total       = 0;
+	uint64_t    allowed     = 0;
+};
+[[nodiscard]] SampledDescriptorLimits ReadSampledDescriptorLimits(const GraphicContext& graphics);
+[[nodiscard]] SampledDescriptorDemand SampledDescriptorDemandOf(std::span<const ShaderModule* const> stages);
+[[nodiscard]] std::optional<SampledDescriptorOverrun> SampledDescriptorsOverrun(const SampledDescriptorDemand& demand,
+                                                                              const SampledDescriptorLimits& limits);
 [[nodiscard]] std::optional<SampledDescriptorOverrun>
 SampledDescriptorsOverrun(std::span<const ShaderModule* const> stages, const SampledDescriptorLimits& limits);
 
