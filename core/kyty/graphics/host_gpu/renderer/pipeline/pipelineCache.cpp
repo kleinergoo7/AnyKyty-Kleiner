@@ -2194,7 +2194,7 @@ bool PipelineCache::InitializeDriverCache() {
 	} else if (!m_driver_cache_path.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: initializing {}", path);
 	}
-	std::vector<uint8_t> initial_data;
+	DriverCacheFile::Payload       initial_data;
 	MemoryTelemetry::PipelineBytes tracked_bytes;
 	if (cache_exists) {
 		const auto read = DriverCacheFile::Read(
@@ -2208,13 +2208,13 @@ bool PipelineCache::InitializeDriverCache() {
 	}
 
 	vk::PipelineCacheCreateInfo create {};
-	create.initialDataSize = initial_data.size();
-	create.pInitialData    = initial_data.empty() ? nullptr : initial_data.data();
+	create.initialDataSize = initial_data.size;
+	create.pInitialData    = initial_data.size == 0 ? nullptr : initial_data.data.get();
 	auto result = MemoryTelemetry::Create(m_graphics.device, create, m_driver_cache);
-	if (result != vk::Result::eSuccess && !initial_data.empty()) {
+	if (result != vk::Result::eSuccess && initial_data.size != 0) {
 		PipelineCacheLog("Vulkan pipeline cache: driver rejected {} ({}); starting empty", path,
 		                 vk::to_string(result));
-		initial_data.clear();
+		initial_data = {};
 		create.initialDataSize = 0;
 		create.pInitialData    = nullptr;
 		result = MemoryTelemetry::Create(m_graphics.device, create, m_driver_cache);
@@ -2224,9 +2224,9 @@ bool PipelineCache::InitializeDriverCache() {
 		m_driver_cache = nullptr;
 		return false;
 	}
-	if (!initial_data.empty()) {
+	if (initial_data.size != 0) {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
-		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
+		                 static_cast<double>(initial_data.size) / 1'000'000.0, path);
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
 	}
@@ -2241,7 +2241,7 @@ bool PipelineCache::InitializeDriverCache() {
 			PostDueDriverCache();
 		}
 	});
-	return !initial_data.empty();
+	return initial_data.size != 0;
 }
 
 void PipelineCache::CheckpointDriverCache(bool slow_creation) {
@@ -2300,13 +2300,17 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		if (result != vk::Result::eSuccess || size == 0) {
 			break;
 		}
-		if (checkpoint) {
-			const auto memory = Common::ReadSystemMemory();
-			if (memory && !ManifestAdmission::CheckpointFits(size, memory->total, memory->available)) {
+		if (const auto memory = Common::ReadSystemMemory();
+		    memory && !ManifestAdmission::CheckpointFits(size, memory->total, memory->available)) {
+			if (checkpoint) {
 				std::lock_guard lock(m_driver_cache_mutex);
 				m_driver_cache_dirty = true;
-				return;
+			} else {
+				PipelineCacheLog("Vulkan pipeline cache: save skipped ({:.2f} MB, {:.2f} MB of memory available)",
+				                 static_cast<double>(size) / 1'000'000.0,
+				                 static_cast<double>(memory->available) / 1'000'000.0);
 			}
+			return;
 		}
 		payload = std::make_unique_for_overwrite<uint8_t[]>(size);
 		tracked_bytes.Set(size);
@@ -2326,8 +2330,16 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
 		return;
 	}
-	if (!DriverCacheFile::Write(m_driver_cache_path, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()),
-	                            std::span<const uint8_t>(payload.get(), size))) {
+	const auto written = DriverCacheFile::Write(m_driver_cache_path,
+	                                            DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()),
+	                                            std::span<const uint8_t>(payload.get(), size));
+	if (written == DriverCacheFile::WriteResult::NoSpace) {
+		PipelineCacheLog("Vulkan pipeline cache: not saved, not enough disk space for {:.2f} MB in {}",
+		                 static_cast<double>(size) / 1'000'000.0,
+		                 Common::PathToString(m_driver_cache_path.parent_path()));
+		return;
+	}
+	if (written != DriverCacheFile::WriteResult::Written) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 		                 Common::PathToString(m_driver_cache_path));
 		return;

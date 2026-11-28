@@ -439,6 +439,9 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_driver_cache_file PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
             ENVIRONMENT "__GL_SHADER_DISK_CACHE=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_driver_cache_file: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_driver_cache_file_large COMMAND kyty_shim_driver_cache_file_tests large)
+    set_tests_properties(kyty_shim_driver_cache_file_large PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
+            PASS_REGULAR_EXPRESSION "kyty_shim_driver_cache_file: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(WIN32)

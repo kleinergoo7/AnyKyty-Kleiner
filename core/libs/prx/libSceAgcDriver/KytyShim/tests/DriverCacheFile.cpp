@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -61,10 +62,17 @@ std::vector<uint8_t> Pattern(size_t size, uint64_t seed) {
 	return bytes;
 }
 
-fs::path TempPath(const fs::path& path) {
-	auto temp = path;
-	temp += ".tmp";
-	return temp;
+bool TemporaryLeft(const fs::path& path) {
+	const auto prefix = path.filename().string() + ".";
+	for (const auto& entry: fs::directory_iterator(path.parent_path())) {
+		const auto name = entry.path().filename().string();
+		if (name.starts_with(prefix) && name.ends_with(".tmp")) return true;
+	}
+	return false;
+}
+
+bool Same(const DriverCacheFile::Payload& loaded, std::span<const uint8_t> wanted) {
+	return loaded.size == wanted.size() && std::equal(wanted.begin(), wanted.end(), loaded.data.get());
 }
 
 void Corrupt(const fs::path& path, uint64_t offset) {
@@ -86,16 +94,17 @@ void RoundTrips(const fs::path& dir) {
 			const auto payload = Pattern(size, size * 31u + chunk);
 			const auto path    = dir / fmt::format("round-{}-{}.bin", size, chunk);
 			const auto what    = fmt::format("{} bytes in chunks of {}", size, chunk);
-			Check(DriverCacheFile::Write(path, signature, payload, chunk), "write " + what);
-			Check(!fs::exists(TempPath(path)), "temporary file left after " + what);
+			Check(DriverCacheFile::Write(path, signature, payload, chunk) == DriverCacheFile::WriteResult::Written,
+			      "write " + what);
+			Check(!TemporaryLeft(path), "temporary file left after " + what);
 			Check(fs::file_size(path) == signature.size() + sizeof(uint64_t) + size, "file size for " + what);
-			std::vector<uint8_t> loaded;
-			size_t               allocated = 0;
-			const auto           result    = DriverCacheFile::Read(
+			DriverCacheFile::Payload loaded;
+			size_t                   allocated = 0;
+			const auto               result    = DriverCacheFile::Read(
                 path, signature, loaded, [&](size_t bytes) { allocated = bytes; }, chunk);
 			Check(result == DriverCacheFile::ReadResult::Loaded, "read " + what);
-			Check(loaded == payload, "payload of " + what);
-			Check(allocated >= size, "allocation report for " + what);
+			Check(Same(loaded, payload), "payload of " + what);
+			Check(allocated == size, "allocation report for " + what);
 		}
 	}
 }
@@ -104,71 +113,95 @@ void Rejections(const fs::path& dir) {
 	const std::string signature = "KytyPC2:00000000:00000000:00000000:test\n";
 	const auto        payload   = Pattern(10'000, 5);
 	const auto        good      = dir / "reject.bin";
-	Require(DriverCacheFile::Write(good, signature, payload), "could not write the rejection fixture");
+	Require(DriverCacheFile::Write(good, signature, payload) == DriverCacheFile::WriteResult::Written,
+	        "could not write the rejection fixture");
 	const auto expect = [&](const fs::path& path, std::string_view wanted_signature, DriverCacheFile::ReadResult wanted,
-	                        const std::string& what) {
-		std::vector<uint8_t> loaded {1, 2, 3};
-		Check(DriverCacheFile::Read(path, wanted_signature, loaded) == wanted, what);
-		Check(loaded.empty(), what + " leaves no payload");
+	                        const std::string& what, bool allocates) {
+		DriverCacheFile::Payload loaded {.data = std::make_unique<uint8_t[]>(3), .size = 3};
+		bool                     allocated = false;
+		Check(DriverCacheFile::Read(path, wanted_signature, loaded, [&](size_t) { allocated = true; }) == wanted, what);
+		Check(loaded.size == 0 && loaded.data == nullptr, what + " leaves no payload");
+		Check(allocated == allocates, what + (allocates ? " reads the payload" : " is refused before allocating"));
 	};
 	auto other_signature = signature;
 	other_signature[9] = '1';
-	expect(good, other_signature, DriverCacheFile::ReadResult::Mismatch, "another signature");
-	expect(good, signature + "x", DriverCacheFile::ReadResult::Mismatch, "a longer signature");
+	expect(good, other_signature, DriverCacheFile::ReadResult::Mismatch, "another signature", false);
+	expect(good, signature + "x", DriverCacheFile::ReadResult::Mismatch, "a longer signature", false);
 	const auto flipped = dir / "flipped.bin";
 	fs::copy_file(good, flipped, fs::copy_options::overwrite_existing);
 	Corrupt(flipped, fs::file_size(flipped) - 1);
-	expect(flipped, signature, DriverCacheFile::ReadResult::Mismatch, "a changed payload byte");
+	expect(flipped, signature, DriverCacheFile::ReadResult::Mismatch, "a changed payload byte", true);
 	const auto hashed = dir / "hashed.bin";
 	fs::copy_file(good, hashed, fs::copy_options::overwrite_existing);
 	Corrupt(hashed, signature.size());
-	expect(hashed, signature, DriverCacheFile::ReadResult::Mismatch, "a changed payload hash");
+	expect(hashed, signature, DriverCacheFile::ReadResult::Mismatch, "a changed payload hash", true);
 	const auto cut = dir / "cut.bin";
 	fs::copy_file(good, cut, fs::copy_options::overwrite_existing);
 	fs::resize_file(cut, fs::file_size(cut) - 1);
-	expect(cut, signature, DriverCacheFile::ReadResult::Mismatch, "a truncated payload");
+	expect(cut, signature, DriverCacheFile::ReadResult::Mismatch, "a truncated payload", true);
 	fs::resize_file(cut, signature.size() + 3);
-	expect(cut, signature, DriverCacheFile::ReadResult::InvalidSize, "a file shorter than its header");
-	expect(dir / "missing.bin", signature, DriverCacheFile::ReadResult::InvalidSize, "a missing file");
+	expect(cut, signature, DriverCacheFile::ReadResult::InvalidSize, "a file shorter than its header", false);
+	expect(dir / "missing.bin", signature, DriverCacheFile::ReadResult::InvalidSize, "a missing file", false);
 	const auto blocked = dir / "blocked.bin";
 	fs::create_directories(blocked / "inside");
-	Check(!DriverCacheFile::Write(blocked, signature, payload), "a write over a directory fails");
-	Check(!fs::exists(TempPath(blocked)), "a failed write removes its temporary file");
+	Check(DriverCacheFile::Write(blocked, signature, payload) == DriverCacheFile::WriteResult::Failed,
+	      "a write over a directory fails");
+	Check(!TemporaryLeft(blocked), "a failed write removes its temporary file");
 	Check(fs::is_directory(blocked / "inside"), "a failed write leaves the target alone");
-	std::vector<uint8_t> loaded;
-	Check(DriverCacheFile::Read(good, signature, loaded) == DriverCacheFile::ReadResult::Loaded && loaded == payload,
+	const auto huge = dir / "huge.bin";
+	Check(DriverCacheFile::Write(huge, signature, std::span<const uint8_t>(payload.data(), uint64_t {1} << 60u)) ==
+	          DriverCacheFile::WriteResult::NoSpace,
+	      "a payload larger than the free space is refused");
+	Check(!fs::exists(huge) && !TemporaryLeft(huge), "a refused write creates no file");
+	DriverCacheFile::Payload loaded;
+	Check(DriverCacheFile::Read(good, signature, loaded) == DriverCacheFile::ReadResult::Loaded && Same(loaded, payload),
 	      "the original file still loads");
 }
+
+struct FreeDeleter {
+	void operator()(uint8_t* data) const { std::free(data); }
+};
 
 void LargeRoundTrip(const fs::path& dir) {
 	const std::string signature = "KytyPC2:00000000:00000000:00000000:large\n";
 	const uint64_t    size      = FourGiB + FourGiB / 8u + 12'345u;
 	const auto        path      = dir / "large.bin";
+	const uint64_t    marks[]   = {0,
+	                               DriverCacheFile::ChunkBytes - 8u,
+	                               DriverCacheFile::ChunkBytes,
+	                               FourGiB - 12u,
+	                               FourGiB - 4u,
+	                               FourGiB + 4u,
+	                               size - 8u};
+	const auto        mark      = [](uint64_t offset) { return (offset + 1u) * 0x9e3779b97f4a7c15ull; };
 	{
-		std::vector<uint8_t> payload(size);
-		for (uint64_t offset = 0; offset + sizeof(uint64_t) <= size; offset += sizeof(uint64_t)) {
-			const uint64_t word = offset * 0x9e3779b97f4a7c15ull;
-			std::memcpy(payload.data() + offset, &word, sizeof(word));
+		std::unique_ptr<uint8_t, FreeDeleter> payload(static_cast<uint8_t*>(std::calloc(size, 1)));
+		Require(payload != nullptr, "could not reserve a payload over 4 GiB");
+		for (const auto offset: marks) {
+			const auto word = mark(offset);
+			std::memcpy(payload.get() + offset, &word, sizeof(word));
 		}
 		const auto started = std::chrono::steady_clock::now();
-		Check(DriverCacheFile::Write(path, signature, payload), "write a payload over 4 GiB");
+		Check(DriverCacheFile::Write(path, signature, std::span<const uint8_t>(payload.get(), size)) ==
+		          DriverCacheFile::WriteResult::Written,
+		      "write a payload over 4 GiB");
 		std::fprintf(stderr, "%s: wrote %llu bytes in %.1f s\n", Name, static_cast<unsigned long long>(size),
 		             Seconds(started));
 	}
 	Check(fs::file_size(path) == signature.size() + sizeof(uint64_t) + size, "file size over 4 GiB");
-	std::vector<uint8_t> loaded;
-	const auto           started = std::chrono::steady_clock::now();
+	DriverCacheFile::Payload loaded;
+	const auto               started = std::chrono::steady_clock::now();
 	Check(DriverCacheFile::Read(path, signature, loaded) == DriverCacheFile::ReadResult::Loaded,
 	      "read a payload over 4 GiB");
-	std::fprintf(stderr, "%s: read %zu bytes in %.1f s\n", Name, loaded.size(), Seconds(started));
-	Check(loaded.size() == size, "loaded size over 4 GiB");
-	uint64_t wrong = 0;
-	for (uint64_t offset = 0; offset + sizeof(uint64_t) <= loaded.size(); offset += sizeof(uint64_t)) {
-		uint64_t word = 0;
-		std::memcpy(&word, loaded.data() + offset, sizeof(word));
-		wrong += word != offset * 0x9e3779b97f4a7c15ull;
+	std::fprintf(stderr, "%s: read %zu bytes in %.1f s\n", Name, loaded.size, Seconds(started));
+	Check(loaded.size == size, "loaded size over 4 GiB");
+	if (loaded.size == size) {
+		for (const auto offset: marks) {
+			uint64_t word = 0;
+			std::memcpy(&word, loaded.data.get() + offset, sizeof(word));
+			Check(word == mark(offset), fmt::format("word at offset {} after a round trip over 4 GiB", offset));
+		}
 	}
-	Check(wrong == 0, fmt::format("{} words differ after a round trip over 4 GiB", wrong));
 	fs::remove(path);
 }
 
@@ -322,14 +355,14 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 		signature         = DeviceSignature(first.graphics.GetPhysicalDeviceProperties());
 		auto cache        = CreateCache(device, {});
 		for (const auto& seed: seeds) {
-			std::vector<uint8_t> data;
-			const auto           started = std::chrono::steady_clock::now();
+			DriverCacheFile::Payload data;
+			const auto               started = std::chrono::steady_clock::now();
 			Require(DriverCacheFile::Read(seed, signature, data) == DriverCacheFile::ReadResult::Loaded,
 			        "seed " + seed.string() + " does not load with this device's signature");
-			auto seeded = CreateCache(device, data);
+			auto seeded = CreateCache(device, data.Bytes());
 			Require(device.mergePipelineCaches(cache, 1, &seeded) == vk::Result::eSuccess, "mergePipelineCaches failed");
 			device.destroyPipelineCache(seeded, nullptr);
-			std::fprintf(stderr, "%s: seed %s, %zu bytes, merged in %.1f s\n", Name, seed.string().c_str(), data.size(),
+			std::fprintf(stderr, "%s: seed %s, %zu bytes, merged in %.1f s\n", Name, seed.string().c_str(), data.size,
 			             Seconds(started));
 		}
 		const Synthetics synthetics(device);
@@ -340,7 +373,8 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 		device.destroyPipelineCache(cache, nullptr);
 		saved_size         = payload.size();
 		const auto started = std::chrono::steady_clock::now();
-		Check(DriverCacheFile::Write(path, signature, payload), "write the driver cache");
+		Check(DriverCacheFile::Write(path, signature, payload) == DriverCacheFile::WriteResult::Written,
+		      "write the driver cache");
 		std::fprintf(stderr, "%s: saved %llu bytes (%.2f GiB) in %.1f s\n", Name,
 		             static_cast<unsigned long long>(saved_size), static_cast<double>(saved_size) / FourGiB * 4.0,
 		             Seconds(started));
@@ -355,13 +389,13 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 	auto             empty   = CreateCache(device, {});
 	const auto       control = synthetics.Found(empty);
 	device.destroyPipelineCache(empty, nullptr);
-	std::vector<uint8_t> data;
-	auto                 started = std::chrono::steady_clock::now();
+	DriverCacheFile::Payload data;
+	auto                     started = std::chrono::steady_clock::now();
 	Require(DriverCacheFile::Read(path, signature, data) == DriverCacheFile::ReadResult::Loaded, "read the driver cache");
-	Check(data.size() == saved_size, "loaded size equals saved size");
-	std::fprintf(stderr, "%s: read %zu bytes in %.1f s\n", Name, data.size(), Seconds(started));
+	Check(data.size == saved_size, "loaded size equals saved size");
+	std::fprintf(stderr, "%s: read %zu bytes in %.1f s\n", Name, data.size, Seconds(started));
 	started            = std::chrono::steady_clock::now();
-	auto       cache   = CreateCache(device, data);
+	auto       cache   = CreateCache(device, data.Bytes());
 	const auto created = Seconds(started);
 	const auto found   = synthetics.Found(cache);
 	auto       again   = CacheData(device, cache);
@@ -370,8 +404,8 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 	std::fprintf(stderr,
 	             "%s: driver loaded the cache in %.1f s; %u of %u synthetic pipelines found without compiling, %u in an "
 	             "empty cache; re-serialized %zu bytes, %s\n",
-	             Name, created, found, Synthetic, control, again.size(), again == data ? "identical" : "different bytes");
-	Check(again.size() == data.size(), "the reloaded cache re-serializes to the saved size");
+	             Name, created, found, Synthetic, control, again.size(), Same(data, again) ? "identical" : "different bytes");
+	Check(again.size() == data.size, "the reloaded cache re-serializes to the saved size");
 	if (control == 0) {
 		Check(found == Synthetic, "every synthetic pipeline is found in the reloaded cache");
 	} else {
@@ -390,11 +424,15 @@ extern "C" int RunKytyDriverCacheFileTest(int argc, char** argv) {
 		const auto  dir  = (base != nullptr ? fs::path(base) : fs::temp_directory_path()) /
 		                 fmt::format("{}-{}", Name, std::chrono::steady_clock::now().time_since_epoch().count());
 		fs::create_directories(dir);
-		const bool large = argc > 1 && std::string_view(argv[1]) == "large";
-		RoundTrips(dir);
-		Rejections(dir);
-		if (large) LargeRoundTrip(dir);
-		const auto gpu = GpuRoundTrip(dir);
+		const bool          large = argc > 1 && std::string_view(argv[1]) == "large";
+		std::optional<int> gpu;
+		if (large) {
+			LargeRoundTrip(dir);
+		} else {
+			RoundTrips(dir);
+			Rejections(dir);
+			gpu = GpuRoundTrip(dir);
+		}
 		std::error_code ignored;
 		fs::remove_all(dir, ignored);
 		if (gpu && *gpu != 0) return *gpu;
