@@ -1550,7 +1550,9 @@ struct Bench {
 			}
 			const auto difference = DescribeDifference(natural, expected);
 			tally.differences[difference]++;
-			if (g_list) std::printf("differs %016llx %s\n", static_cast<unsigned long long>(key.program), difference.c_str());
+			if (g_list)
+				std::printf("differs %016llx %s unresolved %u\n", static_cast<unsigned long long>(key.program), difference.c_str(),
+				            unresolved);
 			tally.outcomes[unresolved != 0 ? "differs-unresolved" : "differs"]++;
 			if (verbose) {
 				std::printf("program %016llx difference %s unresolved %u buffers %zu/%zu images %zu/%zu\n",
@@ -1586,6 +1588,9 @@ struct Bench {
 		if (ready.empty() || bases.empty()) {
 			++tally.unbenched;
 			tally.unbenched_programs.insert(key.program);
+			if (g_list)
+				std::printf("unbenched %016llx recipes %zu ready %zu calls %d\n", static_cast<unsigned long long>(key.program),
+				            group.recipes.size(), ready.size(), calls ? 1 : 0);
 			return;
 		}
 		++tally.benched;
@@ -2108,13 +2113,19 @@ int main(int argc, char** argv) {
 			std::printf("\n");
 		}
 	}
-	const auto counted = [&](uint32_t scenario, bool seen_only) {
+	const auto counted = [&](uint32_t scenario, bool seen_only, bool unknown = true) {
 		int waits = 0;
 		for (const auto& [family, stats]: total.waits[scenario]) {
-			if (!seen_only || family.find("-seen") != std::string::npos || family.starts_with("heap")) waits += stats.variants;
+			const bool blind = family == "unbenched" || family == "unrealized" || family == "truncated";
+			if (blind && !unknown) continue;
+			if (!seen_only || blind || family.find("-seen") != std::string::npos || family.starts_with("heap"))
+				waits += stats.variants;
 		}
 		return waits;
 	};
+	for (uint32_t scenario = 0; scenario < 3; ++scenario)
+		std::printf("scenario %u: %d waits, %d on recorded values with the programs the bench cannot see, %d without them\n",
+		            scenario, counted(scenario, false), counted(scenario, true), counted(scenario, true, false));
 	const auto manifest_hash = Fnv(manifest_bytes);
 	if (!write_baseline.empty()) {
 		std::ofstream out(write_baseline);
