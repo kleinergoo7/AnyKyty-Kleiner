@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <tuple>
 #include <utility>
@@ -2288,6 +2289,91 @@ static void StoreRawBufferPair(ValueEmitContext& ctx, const IR::Inst& inst, cons
 	EmitLabel(state, merge);
 }
 
+constexpr std::array<Prospero::BufferFormat, 16> RuntimeStoreClasses {
+    Prospero::BufferFormat::k8UInt,    Prospero::BufferFormat::k16UInt,    Prospero::BufferFormat::k32UInt,
+    Prospero::BufferFormat::k8SInt,    Prospero::BufferFormat::k16SInt,    Prospero::BufferFormat::k32SInt,
+    Prospero::BufferFormat::k16Float,  Prospero::BufferFormat::k32Float,   Prospero::BufferFormat::k8UNorm,
+    Prospero::BufferFormat::k16UNorm,  Prospero::BufferFormat::k8SNorm,    Prospero::BufferFormat::k16SNorm,
+    Prospero::BufferFormat::k8UScaled, Prospero::BufferFormat::k16UScaled, Prospero::BufferFormat::k8SScaled,
+    Prospero::BufferFormat::k16SScaled,
+};
+
+static uint32_t RuntimeStoreClass(EmitterState& state, uint32_t format) {
+	constexpr auto format_count = static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
+	const auto known = Select(state, TypeU32(state),
+	                          Binary(state, spv::OpULessThan, TypeBool(state), format, ConstantU32(state, format_count)),
+	                          format, ConstantU32(state, 0));
+	return EmitIndexSwitch(state, known, format_count, TypeU32(state), [&](uint32_t index) {
+		const auto info  = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(index));
+		auto       found = static_cast<uint32_t>(RuntimeStoreClasses.size());
+		bool       same  = info.component_count != 0u && !info.packed_bitfield && info.byte_size != 0u;
+		for (uint32_t component = 1; same && component < info.component_count; ++component)
+			same = info.component_bits[component] == info.component_bits[0];
+		for (uint32_t kind = 0; same && kind < RuntimeStoreClasses.size(); ++kind) {
+			const auto representative = Format::GetFormatInfo(RuntimeStoreClasses[kind]);
+			if (representative.type == info.type && representative.component_bits[0] == info.component_bits[0]) found = kind;
+		}
+		return ConstantU32(state, found);
+	});
+}
+
+static void StoreRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
+                                  const MemoryResourceAccess& resource, uint32_t composite, uint32_t components) {
+	auto&      state = ctx.state;
+	const auto u32   = TypeU32(state);
+	const auto b     = TypeBool(state);
+	const auto word  = EmitShaderDataDwordLoad(state, state.program.bindings.FormatDword() +
+	                                                      state.program.info.buffers[mem.resource].descriptor_index);
+	const auto format = EmitBitFieldUExtract(state, word, ConstantU32(state, 12), ConstantU32(state, 7));
+	const auto layout = IndirectStoreFormat(state, format);
+	const auto kind   = RuntimeStoreClass(state, format);
+	const auto bits   = ExtractU32(state, layout, 1);
+	const auto count  = ExtractU32(state, layout, 2);
+	const auto total  = ExtractU32(state, layout, 3);
+	const auto bytes  = Binary(state, spv::OpShiftRightLogical, u32, bits, ConstantU32(state, 3));
+	const auto start  = ByteAddress(ctx, inst, mem, resource.byte_offset);
+	const auto end    = Binary(state, spv::OpIAdd, u32, start,
+	                           Binary(state, spv::OpISub, u32,
+	                                  Select(state, u32, Binary(state, spv::OpIEqual, b, total, ConstantU32(state, 0)),
+	                                         ConstantU32(state, 1), total),
+	                                  ConstantU32(state, 1)));
+	auto valid = BufferIndexInBounds(
+	    ctx, inst, mem, resource,
+	    AndCondition(state, Binary(state, spv::OpUGreaterThanEqual, b, end, start),
+	                 EmitMemoryElementInBounds(state, resource, Binary(state, spv::OpShiftRightLogical, u32, end, ConstantU32(state, 2)))),
+	    {.dynamic = total});
+	valid = AndCondition(state, valid,
+	                     Binary(state, spv::OpULessThan, b, kind, ConstantU32(state, static_cast<uint32_t>(RuntimeStoreClasses.size()))));
+	const auto element_alignment = Binary(
+	    state, spv::OpISub, u32,
+	    Select(state, u32, Binary(state, spv::OpULessThan, b, total, ConstantU32(state, 4)), total, ConstantU32(state, 4)),
+	    ConstantU32(state, 1));
+	const auto element = Binary(state, spv::OpBitwiseAnd, u32, start, Unary(state, spv::OpNot, u32, element_alignment));
+	for (uint32_t component = 0; component < 4u; component++) {
+		const auto value   = component >= components ? ConstantU32(state, 0)
+		                     : components == 1u      ? composite
+		                                             : ExtractU32(state, composite, component);
+		const auto present = AndCondition(state, valid, Binary(state, spv::OpULessThan, b, ConstantU32(state, component), count));
+		const auto address = Binary(state, spv::OpIAdd, u32, element, Binary(state, spv::OpIMul, u32, bytes, ConstantU32(state, component)));
+		const auto index   = Binary(state, spv::OpShiftRightLogical, u32, address, ConstantU32(state, 2));
+		const auto converted = EmitIndexSwitch(
+		    state, EmitUMin32(state, kind, ConstantU32(state, static_cast<uint32_t>(RuntimeStoreClasses.size() - 1u))),
+		    static_cast<uint32_t>(RuntimeStoreClasses.size()), u32, [&](uint32_t index) {
+			    return EncodeFormattedStoreComponent(state, Format::GetFormatInfo(RuntimeStoreClasses[index]), 0u, value, 32u);
+		    });
+		for (const uint32_t width: {32u, 16u, 8u}) {
+			const auto take = AndCondition(state, present, Binary(state, spv::OpIEqual, b, bits, ConstantU32(state, width)));
+			EmitIfCondition(state, take, [&]() {
+				if (width == 32u) {
+					StoreWordInBounds(ctx, resource, index, converted);
+				} else {
+					StoreSubwordInBounds(ctx, mem, resource, address, index, width, converted);
+				}
+			});
+		}
+	}
+}
+
 void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
 	auto& state = ctx.state;
 	EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), [&]() {
@@ -2298,6 +2384,11 @@ void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t component
 			    selected.formatted ? BufferFormat(ctx, selected) : Prospero::BufferFormat::kInvalid);
 			if (info.type != Format::ComponentType::Unknown) {
 				StoreFormattedPrepared(ctx, inst, selected, resource, info, composite, components);
+				return;
+			}
+			if (UsesRuntimeFormat(state, selected) && selected.data_bits == 32u && resource.object_pointer != 0u &&
+			    resource.element_bits == 32u) {
+				StoreRuntimeFormatted(ctx, inst, selected, resource, composite, components);
 				return;
 			}
 			if (selected.IsCoherentBufferPairStore(inst.GetOpcode()) && resource.object_pointer != 0u) {

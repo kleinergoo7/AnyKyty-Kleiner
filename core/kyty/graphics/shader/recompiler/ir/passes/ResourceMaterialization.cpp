@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -3011,6 +3012,12 @@ bool EmptyBuffersServe(const ResourcePlan& program, const ResourceSnapshot& snap
 	return served;
 }
 
+bool SharesModuleCode(const ResourcePlan& program, const ResourceSnapshot& snapshot,
+                      const ResourceSpecialization& requested, const ResourceSpecialization& candidate) {
+	if (!SharesEmptyBuffers()) return false;
+	return EmptyBuffersServe(program, snapshot, requested, candidate) || SameModuleCode(program, requested, candidate);
+}
+
 bool PopulatedBuffersCoverEmptySpecialization(const ResourcePlan& program, const ResourceSpecialization& empty,
                                               const ResourceSpecialization& populated) {
 	if (!SharesEmptyBuffers() || program.stage != ShaderType::Compute ||
@@ -3493,21 +3500,47 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	return MaterializeResourcesForViews(program, runtime, snapshot, specialization, {});
 }
 
+static bool StoresAtRunTimeFormat(const Format::BufferFormatInfo& format) {
+	if (format.component_count == 0u || format.packed_bitfield || format.byte_size == 0u) return false;
+	const auto bits = format.component_bits[0];
+	if (bits != 8u && bits != 16u && bits != 32u) return false;
+	for (uint32_t component = 1; component < format.component_count; ++component)
+		if (format.component_bits[component] != bits) return false;
+	switch (format.type) {
+		case Format::ComponentType::Uint:
+		case Format::ComponentType::Sint: return true;
+		case Format::ComponentType::Uscaled:
+		case Format::ComponentType::Sscaled: return bits != 32u;
+		case Format::ComponentType::Float: return bits != 8u;
+		case Format::ComponentType::Unorm:
+		case Format::ComponentType::Snorm: return bits != 32u;
+		default: return false;
+	}
+}
+
+static bool WholeWordFormattedAccesses(const ResourcePlan& plan, uint32_t index) {
+	return std::ranges::none_of(plan.memory_info, [&](const MemoryInfo& mem) {
+		return mem.kind == ResourceKind::Buffer && mem.resource == index && mem.formatted && !mem.typed &&
+		       mem.data_bits != 32u;
+	});
+}
+
 static bool ReadFallbackBufferFormat(const ResourcePlan& plan, const ResourceSnapshot& snapshot, uint32_t index,
                                      ResourceSpecialization::Buffer& buffer) {
 	if (!DirectBufferSlot(plan, index, buffer) || index >= snapshot.buffers.size() ||
 	    index >= plan.buffer_vector_access.size() || !plan.buffer_vector_access[index]) return false;
 	const auto& resource = plan.info.buffers[index];
-	if (!resource.formatted || resource.written || resource.atomic || resource.scalar ||
-	    (buffer.packed_stride & (1u << 14u)) != 0u) return false;
+	if (!resource.formatted || resource.atomic || resource.scalar || (buffer.packed_stride & (1u << 14u)) != 0u ||
+	    (resource.written && !WholeWordFormattedAccesses(plan, index))) return false;
 	ShaderBufferResource descriptor;
 	if (!DecodeBufferDescriptor(snapshot.buffers[index], descriptor) ||
 	    ((descriptor.Base48() | descriptor.GetSize()) & 3u) != 0u ||
 	    (buffer.zero_stride_oob && descriptor.NumRecords() != 0u)) return false;
 	const auto format = Format::GetFormatInfo(descriptor.Format());
 	if (descriptor.NumRecords() != 0u && format.type == Format::ComponentType::Unknown) return false;
+	if (resource.written && descriptor.NumRecords() != 0u && !StoresAtRunTimeFormat(format)) return false;
 	const auto components = FormattedReadComponents(plan, index);
-	if (!components) return false;
+	if (!components && (!resource.written || resource.read)) return false;
 	if (format.type != Format::ComponentType::Unknown) {
 		for (uint32_t i = 0; i < 4; ++i) {
 			if ((components & (1u << i)) != 0 &&
@@ -3576,7 +3609,10 @@ static bool OneNarrowFormat(const ResourcePlan& plan, uint32_t index, std::span<
 static void ChooseFallbackBuffer(const ResourcePlan& plan, const ResourceSnapshot& snapshot, uint32_t index,
                                  std::span<const ResourceSpecialization* const> known,
                                  ResourceSpecialization::Buffer&                buffer) {
-	if (!OneNarrowFormat(plan, index, known, buffer) && ReadFallbackBufferFormat(plan, snapshot, index, buffer)) return;
+	const bool store_only =
+	    index < plan.info.buffers.size() && plan.info.buffers[index].written && !plan.info.buffers[index].read;
+	if ((store_only || !OneNarrowFormat(plan, index, known, buffer)) && ReadFallbackBufferFormat(plan, snapshot, index, buffer))
+		return;
 	if (buffer.zero_stride_oob || buffer.scalar_empty) TakeKnownPopulatedBuffer(plan, snapshot, index, known, buffer);
 }
 #endif
@@ -3601,6 +3637,46 @@ static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
 	return slots;
 }
 
+static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecialization& shape,
+                                std::span<const ResourceSpecialization* const> known) {
+	constexpr uint64_t Budget = 131072u;
+	const auto         roots  = std::min(program.info.images.size(), shape.images.size());
+	std::map<uint32_t, std::pair<uint32_t, uint32_t>> capacities;
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto& image = shape.images[root];
+		if (image.table_capacity == 0u) continue;
+		auto& [own, recorded] = capacities[image.table];
+		own                   = std::max(own, image.table_capacity);
+		for (const auto* other: known) {
+			if (other != nullptr && root < other->images.size()) recorded = std::max(recorded, other->images[root].table_capacity);
+		}
+	}
+	if (capacities.empty()) return;
+	const auto capacity = [&](uint32_t table, uint32_t factor) {
+		const auto& [own, recorded] = capacities[table];
+		return static_cast<uint32_t>(
+		    std::min<uint64_t>(std::max<uint64_t>(uint64_t {own} * factor, recorded), MaxIndirectDescriptorProbes));
+	};
+	const auto sampled = [&](uint32_t factor) {
+		uint64_t total = shape.images.size();
+		std::set<std::tuple<uint32_t, Decoder::ImageDimension, bool, Prospero::TextureNumericClass, bool>> bindings;
+		for (uint32_t root = 0; root < roots; ++root) {
+			const auto& image = shape.images[root];
+			if (image.table_capacity == 0u ||
+			    !bindings.emplace(image.table, image.dimension, image.cube, image.numeric_class, image.skip_degamma).second) {
+				continue;
+			}
+			total += capacity(image.table, factor);
+		}
+		return total;
+	};
+	const uint32_t factor = sampled(2u) <= Budget ? 2u : 1u;
+	for (uint32_t root = 0; root < roots; ++root) {
+		auto& image = shape.images[root];
+		if (image.table_capacity != 0u) image.table_capacity = capacity(image.table, factor);
+	}
+}
+
 bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime& runtime,
                                   ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                                   std::span<const ResourceSpecialization* const> known) {
@@ -3620,6 +3696,7 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 #endif
 		}
 		ReadTableMappingsAtRunTime(specialization, &snapshot);
+		WidenFallbackTables(program, specialization, known);
 	}
 	t_indirect_buffer_failure  = buffer_failure;
 	t_indirect_sampler_failure = sampler_failure;
@@ -4699,6 +4776,136 @@ bool RebindComputeImages(const ResourcePlan& program, const SrtRuntime& runtime,
 	if (!fits) return false;
 	aligned = std::move(rebound);
 	return true;
+}
+
+size_t FindComputeVariant(const ResourcePlan& program, std::span<const ComputeVariantCandidate> candidates, size_t served,
+                          ResourceSnapshot& resources, const ResourceSpecialization& specialization, bool rematerialize,
+                          const SrtRuntime* runtime, const std::function<bool(size_t)>& ready) {
+	const auto compatible = [&](size_t index) {
+		const auto& candidate = candidates[index];
+		if (!candidate.usable) return false;
+		if (runtime != nullptr)
+			return CanRebindComputeImages(program, specialization, *candidate.specialization, &resources) && ready(index) &&
+			       RebindComputeImages(program, *runtime, resources, specialization, *candidate.specialization, resources);
+		return (rematerialize ? CanRebindComputeImages(program, specialization, *candidate.specialization, &resources)
+		                      : AlignResources(program, resources, specialization, *candidate.specialization, nullptr)) &&
+		       ready(index);
+	};
+	if (served < candidates.size() && compatible(served)) return served;
+	size_t best_index = SIZE_MAX;
+	size_t best_slots = SIZE_MAX;
+	for (const bool heap_free: {true, false}) {
+		if (runtime == nullptr && heap_free) continue;
+		for (size_t index = 0; index < candidates.size(); ++index) {
+			const auto& shape = *candidates[index].specialization;
+			const auto  slots = shape.images.size() + shape.samplers.size();
+			if (index == served || slots >= best_slots) continue;
+			if (runtime != nullptr &&
+			    std::ranges::none_of(shape.images, &ResourceSpecialization::Image::heap) != heap_free) {
+				continue;
+			}
+			if (!compatible(index)) continue;
+			if (runtime != nullptr) return index;
+			best_index = index;
+			best_slots = slots;
+		}
+	}
+	return best_index;
+}
+
+ComputeServeChoice ChooseComputeVariant(const ResourcePlan& program, std::span<const ComputeVariantCandidate> candidates,
+                                        size_t served, ResourceSnapshot& resources,
+                                        const ResourceSpecialization& specialization, const SrtRuntime& runtime,
+                                        const std::function<bool(size_t)>& ready) {
+	const auto closest = [] {
+		auto refusal = ClosestServeRefusal();
+		if (refusal.step == ServeRefusal::Step::None) refusal.step = ServeRefusal::Step::NoCandidate;
+		return refusal;
+	};
+	auto best = FindComputeVariant(program, candidates, served, resources, specialization, false, nullptr, ready);
+	if (best == SIZE_MAX) {
+		const auto align = closest();
+		ClearServeRefusal();
+		best = FindComputeVariant(program, candidates, served, resources, specialization, true, &runtime, ready);
+		if (best == SIZE_MAX) return {.align = align, .rebind = closest()};
+		return {.index = best};
+	}
+	if (!AlignResources(program, resources, specialization, *candidates[best].specialization, &resources)) {
+		return {.align = closest()};
+	}
+	return {.index = best};
+}
+
+static std::vector<ComputeVariantCandidate> ComputeCandidatesOf(std::span<const ComputeModuleState> modules, size_t exact) {
+	std::vector<ComputeVariantCandidate> candidates;
+	candidates.reserve(modules.size());
+	for (size_t index = 0; index < modules.size(); ++index) {
+		const auto& module = modules[index];
+		candidates.push_back({.specialization = module.specialization, .usable = index != exact && !module.shared});
+	}
+	return candidates;
+}
+
+enum class ModuleReadiness : uint8_t { Unknown, NotBuilt, PushLayout, NotReady, Ready };
+
+static std::function<bool(size_t)> ComputeReadyOf(std::span<const ComputeModuleState> modules, uint32_t push_data_cursor,
+                                                  const ComputeModuleProbe* probe, std::vector<ModuleReadiness>& memo) {
+	memo.assign(modules.size(), ModuleReadiness::Unknown);
+	return [modules, push_data_cursor, probe, memo = &memo](size_t index) {
+		auto& state = (*memo)[index];
+		if (state == ModuleReadiness::Unknown) {
+			const auto& module = modules[index];
+			if (!(probe != nullptr ? probe->built(index) : module.built)) {
+				state = ModuleReadiness::NotBuilt;
+			} else if (module.push_start != PushData::StartFor(push_data_cursor, module.data_dwords)) {
+				state = ModuleReadiness::PushLayout;
+			} else {
+				state = (probe != nullptr ? probe->pipeline_ready(index) : module.pipeline_ready) ? ModuleReadiness::Ready
+				                                                                                  : ModuleReadiness::NotReady;
+			}
+		}
+		if (state == ModuleReadiness::PushLayout) NoteServeRefusal(ServeRefusal::Step::PushLayout);
+		if (state == ModuleReadiness::NotReady) NoteServeRefusal(ServeRefusal::Step::PipelineNotReady);
+		return state == ModuleReadiness::Ready;
+	};
+}
+
+size_t FindReadyComputeModule(const ResourcePlan& program, std::span<const ComputeModuleState> modules, size_t exact,
+                              size_t served, bool calls, ResourceSnapshot& resources,
+                              const ResourceSpecialization& specialization, uint32_t push_data_cursor,
+                              bool rematerialize, const SrtRuntime* runtime, const ComputeModuleProbe* probe) {
+	if (calls || !GenericComputeVariants()) {
+		NoteServeRefusal(calls ? ServeRefusal::Step::Calls : ServeRefusal::Step::Disabled);
+		return SIZE_MAX;
+	}
+	const auto                   candidates = ComputeCandidatesOf(modules, exact);
+	std::vector<ModuleReadiness> memo;
+	return FindComputeVariant(program, candidates, served, resources, specialization, rematerialize, runtime,
+	                          ComputeReadyOf(modules, push_data_cursor, probe, memo));
+}
+
+ComputeServeChoice ServeComputeDispatch(const ResourcePlan& program, std::span<const ComputeModuleState> modules,
+                                        size_t exact, size_t served, bool calls, ResourceSnapshot& resources,
+                                        const ResourceSpecialization& specialization, const SrtRuntime& runtime,
+                                        uint32_t push_data_cursor, const ComputeModuleProbe* probe) {
+	if (calls || !GenericComputeVariants()) {
+		const ServeRefusal refusal {.step = calls ? ServeRefusal::Step::Calls : ServeRefusal::Step::Disabled};
+		return {.align = refusal, .rebind = refusal};
+	}
+	const auto                   candidates = ComputeCandidatesOf(modules, exact);
+	std::vector<ModuleReadiness> memo;
+	return ChooseComputeVariant(program, candidates, served, resources, specialization, runtime,
+	                            ComputeReadyOf(modules, push_data_cursor, probe, memo));
+}
+
+bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization) {
+	for (uint32_t i = 0; i < specialization.images.size(); ++i) {
+		const auto& image = specialization.images[i];
+		if (image.heap || image.table_capacity != 0u || DenseRoot(image, i)) return true;
+	}
+	return std::ranges::any_of(program.info.buffers, [](const BufferResource& buffer) {
+		return buffer.formatted && !buffer.atomic && !buffer.scalar;
+	});
 }
 
 bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& snapshot,
