@@ -365,7 +365,7 @@ struct OptimizedGraphicsPipeline {
 
 [[nodiscard]] std::shared_ptr<const ShaderModule> MakePlainModule(const ShaderModule&   module,
                                                                   std::span<const uint32_t> spirv,
-                                                                  vk::Device            device);
+                                                                  vk::Device device, bool split);
 
 [[nodiscard]] bool SmallColorTargetDraw(const HW::Context& context);
 [[nodiscard]] bool RecordsNoMipStats(const ShaderStageRuntime& stage);
@@ -464,10 +464,9 @@ public:
 		vk::Pipeline            pipeline              = nullptr;
 		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
 		vk::DescriptorSetLayout fragment_set_layout   = nullptr;
-		vk::DescriptorSetLayout empty_set_layout      = nullptr;
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
-		bool                    fragment_uses_push    = false;
+		bool                    split_sets            = false;
 		bool                    uses_image_heap       = false;
 		bool                    stored                = false;
 		bool                    use_noted             = false;

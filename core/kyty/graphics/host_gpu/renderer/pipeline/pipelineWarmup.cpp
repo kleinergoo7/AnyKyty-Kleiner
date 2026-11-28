@@ -273,7 +273,6 @@ void PipelineCache::WarmUpNativePipelines() {
 			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline.empty_set_layout, nullptr);
 			continue;
 		}
 #else

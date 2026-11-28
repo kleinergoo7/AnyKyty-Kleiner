@@ -244,7 +244,8 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 			}
 			if (m_store_file != nullptr) {
 				const auto size = static_cast<uint32_t>(frame_bytes.size());
-				module.stored = std::make_shared<StoredSpirv>(m_store_file, offset, size, frame.checksum, false, &DecodeStoredSpirv);
+				module.stored = std::make_shared<StoredSpirv>(m_store_file, offset, size, frame.checksum, false, &DecodeStoredSpirv,
+				                                              SplitDescriptorSets(m_graphics));
 				if (!plain_spirv.empty()) {
 					auto plain             = std::make_shared<ShaderModule>();
 					plain->id              = module.id ^ PlainModuleIdXor;
@@ -255,14 +256,15 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 					plain->vertex_formats  = module.vertex_formats;
 					plain->rect_parameters = module.rect_parameters;
 					plain->spirv_words     = static_cast<uint32_t>(plain_spirv.size());
-					plain->stored = std::make_shared<StoredSpirv>(m_store_file, offset, size, frame.checksum, true, &DecodeStoredSpirv);
+					plain->stored = std::make_shared<StoredSpirv>(m_store_file, offset, size, frame.checksum, true, &DecodeStoredSpirv,
+					                                              SplitDescriptorSets(m_graphics));
 					module.plain  = std::move(plain);
 				}
 				return true;
 			}
-			module.module = CompileStageSPV(spirv, m_graphics.device);
+			module.module = CompileStageSPV(spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 			if (!plain_spirv.empty()) {
-				module.plain = MakePlainModule(module, plain_spirv, m_graphics.device);
+				module.plain = MakePlainModule(module, plain_spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 				if (module.plain == nullptr) {
 					m_graphics.device.destroyShaderModule(module.module, nullptr);
 					return false;
@@ -281,11 +283,11 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 			}
 			const std::array<const ShaderModule*, 1> stages {&module};
 			if (!SampledDescriptorBudgetFits(stages)) return false;
-			module.module = CompileStageSPV(spirv, m_graphics.device);
+			module.module = CompileStageSPV(spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 			if (module.module == nullptr) return false;
 			module.spirv_words = static_cast<uint32_t>(spirv.size());
 			if (!plain_spirv.empty()) {
-				module.plain = MakePlainModule(module, plain_spirv, m_graphics.device);
+				module.plain = MakePlainModule(module, plain_spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 				if (module.plain == nullptr) {
 					DestroyModule(module);
 					return false;

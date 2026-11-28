@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 
+#include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 
 #include "common/logging/log.h"
@@ -49,7 +50,12 @@ std::vector<uint32_t> FragmentStageSpirv(std::span<const uint32_t> code) {
 	return moved;
 }
 
-vk::ShaderModule CompileStageSPV(std::span<const uint32_t> code, vk::Device device) {
+bool SplitDescriptorSets(const GraphicContext& graphics) {
+	return graphics.pipeline_library_enabled;
+}
+
+vk::ShaderModule CompileStageSPV(std::span<const uint32_t> code, vk::Device device, bool split) {
+	if (!split) return CompileSPV(code, device);
 	const auto fragment = FragmentStageSpirv(code);
 	return CompileSPV(fragment.empty() ? code : std::span<const uint32_t>(fragment), device);
 }
@@ -82,7 +88,7 @@ vk::ShaderModule StoredSpirv::Acquire(vk::Device device) {
 		    "Shader cache: the stored module at offset {} could not be read again from the shader store\n", m_offset));
 		return nullptr;
 	}
-	m_module = CompileStageSPV(spirv, device);
+	m_module = CompileStageSPV(spirv, device, m_split);
 	if (m_module) m_users = 1;
 	return m_module;
 }

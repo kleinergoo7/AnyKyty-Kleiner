@@ -54,11 +54,18 @@ struct DrawTemplate {
 		uint16_t count  = 0;
 		uint32_t offset = 0;
 	};
-	bool                         commit_valid = false;
-	vk::PipelineLayout           commit_layout;
-	vk::DescriptorUpdateTemplate commit_template;
-	std::vector<uint8_t>         commit_data;
-	std::vector<CommitSlot>      commit_slots;
+	struct CommitSet {
+		uint32_t                     index = 0;
+		bool                         push  = false;
+		vk::DescriptorSetLayout      layout;
+		vk::DescriptorUpdateTemplate update_template;
+		std::vector<uint8_t>         data;
+		std::vector<CommitSlot>      slots;
+	};
+	bool                     commit_valid = false;
+	vk::PipelineLayout       commit_layout;
+	uint32_t                 commit_count = 0;
+	std::array<CommitSet, 2> commits;
 };
 
 class DrawTemplateTable {

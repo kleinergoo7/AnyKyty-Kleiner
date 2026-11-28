@@ -188,7 +188,6 @@ PipelineLibraries::~PipelineLibraries() {
 		m_graphics.device.destroyPipelineLayout(layout.pipeline_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(layout.descriptor_set_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(layout.fragment_set_layout, nullptr);
-		m_graphics.device.destroyDescriptorSetLayout(layout.empty_set_layout, nullptr);
 	}
 }
 
