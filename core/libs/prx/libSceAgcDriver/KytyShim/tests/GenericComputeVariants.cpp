@@ -483,10 +483,10 @@ void RebindTableAndHeap(bool on) {
 	      "the natural table reads its position at run time");
 	if (table.snapshot.graphics_image_banks.empty()) return;
 	auto widened_table = dynamic_table;
-	widened_table.images[0].table_capacity *= 2u;
+	widened_table.images[0].table_capacity = IR::MaxIndirectDescriptorProbes;
 	Check(fallback.ok && fallback.specialization == widened_table &&
 	          IR::AlignResources(plan, table.snapshot, table.specialization, fallback.specialization, nullptr) == on,
-	      "the fallback table keeps a capacity tier of room and still serves the table dispatch");
+	      "the fallback table takes the ceiling capacity when the descriptor budget allows, and still serves the table dispatch");
 	{
 		const std::array<const IR::ResourceSpecialization*, 2> known {&table.specialization, &fallback.specialization};
 		Materialized again;

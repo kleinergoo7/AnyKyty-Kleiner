@@ -3645,6 +3645,8 @@ static void ChooseFallbackBuffer(const ResourcePlan& plan, const ResourceSnapsho
 }
 #endif
 
+constexpr uint64_t FallbackCandidateBudget = 16384u;
+
 static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
                                                     std::span<const ResourceSpecialization* const> known) {
 	const auto            roots = program.info.images.size();
@@ -3659,15 +3661,20 @@ static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
 			slots[root] = std::max(slots[root], static_cast<uint32_t>(count));
 		}
 	}
+	uint64_t doubled = 0;
+	for (const auto count: slots)
+		if (count != 0u) doubled += std::bit_ceil(uint64_t {count} * 2u + 1u) - 1u;
 	for (auto& count: slots) {
-		if (count != 0u) count = static_cast<uint32_t>(std::bit_ceil(uint64_t {count} + 1u) - 1u);
+		if (count == 0u) continue;
+		count = static_cast<uint32_t>(doubled <= FallbackCandidateBudget ? std::bit_ceil(uint64_t {count} * 2u + 1u) - 1u
+		                                                                 : std::bit_ceil(uint64_t {count} + 1u) - 1u);
 	}
 	return slots;
 }
 
 static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecialization& shape,
                                 std::span<const ResourceSpecialization* const> known) {
-	constexpr uint64_t Budget = 131072u;
+	constexpr uint64_t Budget = 245760u;
 	const auto         roots  = std::min(program.info.images.size(), shape.images.size());
 	std::map<uint32_t, std::pair<uint32_t, uint32_t>> capacities;
 	for (uint32_t root = 0; root < roots; ++root) {
@@ -3681,6 +3688,7 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 	}
 	if (capacities.empty()) return;
 	const auto capacity = [&](uint32_t table, uint32_t factor) {
+		if (factor == 0u) return MaxIndirectDescriptorProbes;
 		const auto& [own, recorded] = capacities[table];
 		return static_cast<uint32_t>(
 		    std::min<uint64_t>(std::max<uint64_t>(uint64_t {own} * factor, recorded), MaxIndirectDescriptorProbes));
@@ -3698,7 +3706,7 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 		}
 		return total;
 	};
-	const uint32_t factor = sampled(2u) <= Budget ? 2u : 1u;
+	const uint32_t factor = sampled(0u) <= Budget ? 0u : sampled(2u) <= Budget ? 2u : 1u;
 	for (uint32_t root = 0; root < roots; ++root) {
 		auto& image = shape.images[root];
 		if (image.table_capacity != 0u) image.table_capacity = capacity(image.table, factor);

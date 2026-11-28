@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <ranges>
@@ -807,8 +808,9 @@ void FallbackOnce() {
 
 	FillTable(Textures(2), {});
 	const auto built = Fallback(plan, first, known);
-	Check(built.ok && built.specialization.images.size() == recorded.specialization.images.size(),
-	      "fallback once: the fallback has the slots of the widest recorded candidate list");
+	const auto recorded_slots = recorded.specialization.images.size() - 1u;
+	Check(built.ok && built.specialization.images.size() == std::bit_ceil(recorded_slots * 2u + 1u),
+	      "fallback once: the fallback has one tier of room above the widest recorded candidate list");
 	if (!built.ok) return;
 
 	struct Step {
