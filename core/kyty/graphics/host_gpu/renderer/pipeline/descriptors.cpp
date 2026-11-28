@@ -3007,8 +3007,8 @@ void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const Pipelin
 			                                           m_commit_data.data(), m_commit_data.size());
 		} else {
 			const auto set = m_context.GetDescriptorHeap().Commit(commit.layout);
-			m_context.GetGraphics().device.updateDescriptorSetWithTemplate(set, commit.update_template,
-			                                                               m_commit_data.data());
+			m_context.GetGraphics().device.updateDescriptorSetWithTemplate(
+			    set, commit.update_template, static_cast<const void*>(m_commit_data.data()));
 			vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline.pipeline_layout, commit.index, 1,
 			                             &set, 0, nullptr);
 		}

@@ -874,9 +874,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 	if (!set->set) return refuse("no descriptor set");
 	const bool split = variant->pipeline->split_sets;
 	if (split && std::ranges::any_of(pending, &Pending::fragment)) {
-		if (variant->pipeline->fragment_set_layout != nullptr) {
-			set->fragment_set = NativeXprAllocateSet(variant->pipeline->fragment_set_layout, set->fragment_pool);
-		}
+		set->fragment_set = NativeXprAllocateSet(variant->pipeline->fragment_set_layout, set->fragment_pool);
 		if (!set->fragment_set) {
 			NativeXprRetireSet(set->pool, set->set);
 			set->set  = nullptr;

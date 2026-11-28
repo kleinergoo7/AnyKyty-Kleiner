@@ -921,8 +921,7 @@ struct GraphicsLayoutBindings {
 		const bool registered          = !pipeline.native_bindings;
 		pipeline.descriptor_set_layout =
 		    CreateSetLayout(graphics, pre_rasterization, pipeline.uses_push_descriptors, registered);
-		pipeline.fragment_set_layout =
-		    fragment.empty() ? vk::DescriptorSetLayout {} : CreateSetLayout(graphics, fragment, false, registered);
+		pipeline.fragment_set_layout = CreateSetLayout(graphics, fragment, false, registered && !fragment.empty());
 		CreateSplitPipelineLayout(graphics, pipeline, true, true);
 	}
 
@@ -932,8 +931,7 @@ struct GraphicsLayoutBindings {
 		layout.split_sets        = true;
 		const bool fragment_part = part == PipelineLibraryPart::FragmentShader;
 		if (fragment_part) {
-			layout.fragment_set_layout =
-			    fragment.empty() ? vk::DescriptorSetLayout {} : CreateSetLayout(graphics, fragment, false, false);
+			layout.fragment_set_layout = CreateSetLayout(graphics, fragment, false, false);
 		} else {
 			layout.uses_push_descriptors =
 			    PreRasterizationSetPushed(graphics, pre_rasterization, layout.native_bindings);
