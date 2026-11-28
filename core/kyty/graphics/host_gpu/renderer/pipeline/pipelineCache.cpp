@@ -4451,7 +4451,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #endif
 				lock.unlock();
 #if defined(ANYPS5_KYTY)
-				if (!claimed && m_libraries != nullptr && m_libraries->Linkable(key, stages)) {
+				if (!claimed && m_libraries != nullptr && !m_unlinkable_graphics.contains(key) &&
+				    m_libraries->Linkable(key, stages)) {
 					if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
 						return linked;
 					}
@@ -4701,19 +4702,29 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const GraphicsPipelineKey&                 key,
                                                                   const std::array<const ShaderModule*, 4>& stages,
                                                                   const HW::Shader& shaders, uint64_t shader_hash) {
+	{
+		std::scoped_lock lock(m_async_mutex);
+		if (m_claimed_graphics.contains(key)) return nullptr;
+		ClaimPipeline(key);
+	}
 	const auto started = std::chrono::steady_clock::now();
 	Pipeline   created;
 	CreateGraphicsPipelineLayout(m_graphics, created, key, stages);
 	PipelineRouteNote() = nullptr;
-	if (!m_libraries->Link(created, key, stages, true)) {
+	bool linked = false;
+	{
+		StallScope stall(*this, "graphics-link", shader_hash, "ready-libraries");
+		stall.Stages(stages);
+		linked = m_libraries->Link(created, key, stages, true);
+	}
+	if (!linked) {
 		DestroyPreparedPipeline(created);
+		m_unlinkable_graphics.insert(key);
+		std::scoped_lock lock(m_async_mutex);
+		m_claimed_graphics.erase(key);
 		return nullptr;
 	}
 	m_libraries->QueueOptimized(created, key, stages);
-	{
-		std::scoped_lock lock(m_async_mutex);
-		ClaimPipeline(key);
-	}
 	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
 	m_last_graphics_key      = key;
 	m_last_graphics_pipeline = &ready;

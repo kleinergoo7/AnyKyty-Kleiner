@@ -965,6 +965,7 @@ private:
 	                                const std::array<const ShaderModule*, 4>& stages);
 	Pipeline* LinkReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
 	                                    const HW::Shader& shaders, uint64_t shader_hash);
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_unlinkable_graphics;
 	void ApplyOptimizedPipelines();
 
 	struct ChainJob;

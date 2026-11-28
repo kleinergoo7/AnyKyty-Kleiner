@@ -3694,31 +3694,17 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 #if defined(ANYPS5_KYTY)
 	const bool libraries = m_libraries != nullptr && RecordedLibrariesWanted(stages);
 #endif
+	size_t words = 0;
+	for (const auto* stage: stages) words += stage != nullptr ? stage->spirv_words : 0;
 	const bool ran = RunDroppable(state.dropped, from_assets, stages[0]->info.shader_hash,
 	                              key_hash, what, [&] {
-		size_t words = 0;
-		for (const auto* stage: stages) words += stage != nullptr ? stage->spirv_words : 0;
 #if defined(ANYPS5_KYTY)
-		const auto prepare_libraries = [&](bool holds_ticket) {
-			if (!libraries || m_libraries->PrepareRecorded(key, stages, false)) return;
-			if (holds_ticket) {
-				(void)m_libraries->PrepareRecorded(key, stages, true);
-			} else if (const auto ticket = state.Admit(stop, words, true)) {
-				(void)m_libraries->PrepareRecorded(key, stages, true);
-			}
-		};
 		cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, false);
-		if (cache_hit) {
-			prepare_libraries(false);
-			return;
-		}
+		if (cache_hit) return;
 #endif
 		const auto ticket = state.Admit(stop, words, true);
 		admitted          = static_cast<bool>(ticket);
 		if (admitted) CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
-#if defined(ANYPS5_KYTY)
-		if (admitted) prepare_libraries(true);
-#endif
 	}) && admitted;
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created) {
@@ -3757,19 +3743,29 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 #endif
 	m_async_finished.notify_all();
 	if (!admitted) return;
-	const auto elapsed = std::chrono::steady_clock::now() - start;
-	std::scoped_lock lock(state.mutex);
-	if (!created) ManifestLog("[kyty-startup] unresolved_graphics key={:016x} reason=creation_failed", key_hash);
-	if (cache_hit) {
-		state.pipelines_known++;
-	} else {
-		(created ? state.pipelines : state.pipelines_failed)++;
+	{
+		const auto elapsed = std::chrono::steady_clock::now() - start;
+		std::scoped_lock lock(state.mutex);
+		if (!created) ManifestLog("[kyty-startup] unresolved_graphics key={:016x} reason=creation_failed", key_hash);
+		if (cache_hit) {
+			state.pipelines_known++;
+		} else {
+			(created ? state.pipelines : state.pipelines_failed)++;
+		}
+		state.pipeline_ns += static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+		if (created) {
+			state.pipeline_time.Add(std::chrono::duration<double>(elapsed).count());
+		}
 	}
-	state.pipeline_ns += static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
-	if (created) {
-		state.pipeline_time.Add(std::chrono::duration<double>(elapsed).count());
-	}
+#if defined(ANYPS5_KYTY)
+	if (!libraries || !created) return;
+	(void)RunDroppable(state.dropped, from_assets, stages[0]->info.shader_hash, key_hash,
+	                   fmt::format("libraries of pipeline {:016x}", key_hash), [&] {
+		if (m_libraries->PrepareRecorded(key, stages, false)) return;
+		if (const auto ticket = state.Admit(stop, words, true)) (void)m_libraries->PrepareRecorded(key, stages, true);
+	});
+#endif
 }
 
 void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop) {

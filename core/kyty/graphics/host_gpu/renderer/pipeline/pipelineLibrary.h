@@ -120,7 +120,7 @@ private:
 	void                     BuildIfQueued(const std::shared_ptr<Library>& library);
 	bool                     Build(const std::shared_ptr<Library>& library, BuildMode mode = BuildMode::Compile);
 	bool                     ReadyFromCache(const std::shared_ptr<Library>& library);
-	bool                     BuildRecorded(const std::shared_ptr<Library>& library, bool compile);
+	bool                     BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile);
 	bool                     SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native,
 	                                            vk::PipelineLayout layout);
 	vk::PipelineLayout       LibraryLayout(const std::string& key, const GraphicsPipelineKey& pipeline_key,

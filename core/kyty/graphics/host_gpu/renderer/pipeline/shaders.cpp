@@ -1136,6 +1136,10 @@ public:
 			result = CreateAuditedPipeline(m_graphics, "graphics_library", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
 			                               create.flags | extra, handle, build);
 		}
+		if (result != vk::Result::eSuccess && result != vk::Result::ePipelineCompileRequired) {
+			Log::WriteToConsoleAndLog(fmt::format("[kyty-gpl] graphics pipeline library {} failed: {}\n",
+			                                      static_cast<uint32_t>(part), vk::to_string(result)));
+		}
 		return result == vk::Result::eSuccess ? handle : vk::Pipeline {};
 	}
 

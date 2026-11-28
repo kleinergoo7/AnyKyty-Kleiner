@@ -271,6 +271,17 @@ std::shared_ptr<PipelineLibraries::Library> PipelineLibraries::Request(
 	} else if (origin == Origin::Link && slot->recorded) {
 		slot->recorded = false;
 		m_recorded_used.fetch_add(1, std::memory_order_relaxed);
+		if (queued && !slot->background && slot->state == Library::State::Queued && !m_stopping) {
+			slot->background = true;
+			if (urgent) {
+				m_queue.push_front(slot);
+			} else {
+				m_queue.push_back(slot);
+			}
+			lock.unlock();
+			m_available.notify_one();
+			lock.lock();
+		}
 	} else if (origin == Origin::Link && slot->ahead) {
 		slot->ahead = false;
 		m_ahead_used.fetch_add(1, std::memory_order_relaxed);
@@ -285,6 +296,19 @@ std::shared_ptr<PipelineLibraries::Library> PipelineLibraries::Request(
 }
 
 bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode mode) {
+	struct Settle {
+		PipelineLibraries&              owner;
+		const std::shared_ptr<Library>& library;
+		bool                            settled = false;
+		~Settle() {
+			if (settled) return;
+			{
+				std::lock_guard lock(owner.m_mutex);
+				library->state = Library::State::Failed;
+			}
+			owner.m_done.notify_all();
+		}
+	} settle {*this, library};
 	const bool cached = mode == BuildMode::Cached || mode == BuildMode::RecordedCached;
 	const auto cache  = m_cache.m_driver_cache;
 	const auto index  = static_cast<uint32_t>(library->part);
@@ -298,6 +322,7 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 		           : vk::PipelineCreateFlags {});
 	}
 	if (cached && !handle) {
+		settle.settled = true;
 		bool requeued = false;
 		{
 			std::lock_guard lock(m_mutex);
@@ -342,6 +367,7 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 		library->built  = std::chrono::steady_clock::now();
 		library->state  = handle ? Library::State::Ready : Library::State::Failed;
 	}
+	settle.settled = true;
 	m_done.notify_all();
 	return handle != nullptr;
 }
@@ -414,16 +440,19 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 	m_last_link.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 	m_active.store(true, std::memory_order_relaxed);
 	const auto request = [&](PipelineLibraryPart part, vk::PipelineLayout part_layout) {
-		return Request(part, PartKey(part, key, stages, layout), key, stages, native, part_layout, !ready_only,
-		               Origin::Link);
+		return Request(part, PartKey(part, key, stages, layout), key, stages, native, part_layout, true, Origin::Link);
 	};
 	const bool mesh              = stages[0]->info.stage == ShaderType::Mesh;
 	const auto pre_rasterization = request(PipelineLibraryPart::PreRasterization, layout);
 	const auto fragment_shader   = request(PipelineLibraryPart::FragmentShader, layout);
 	const auto vertex_input      = mesh ? nullptr : request(PipelineLibraryPart::VertexInput, nullptr);
 	const auto fragment_output   = request(PipelineLibraryPart::FragmentOutput, nullptr);
-	if (ready_only && !(ReadyFromCache(fragment_shader) & ReadyFromCache(pre_rasterization))) {
-		return false;
+	if (ready_only) {
+		const bool fragment_ready      = ReadyFromCache(fragment_shader);
+		const bool pre_rasterization_ready = ReadyFromCache(pre_rasterization);
+		if (!fragment_ready || !pre_rasterization_ready) {
+			return false;
+		}
 	}
 	const char* link_note = nullptr;
 	{
@@ -491,12 +520,14 @@ bool PipelineLibraries::Linkable(const GraphicsPipelineKey& key, const Stages& s
 	const auto request = [&](PipelineLibraryPart part) {
 		return Request(part, PartKey(part, key, stages, layout), key, stages, false, layout, false, Origin::Link);
 	};
-	const auto fragment_shader   = request(PipelineLibraryPart::FragmentShader);
-	const auto pre_rasterization = request(PipelineLibraryPart::PreRasterization);
-	return ReadyFromCache(fragment_shader) & ReadyFromCache(pre_rasterization);
+	const auto fragment_shader         = request(PipelineLibraryPart::FragmentShader);
+	const auto pre_rasterization       = request(PipelineLibraryPart::PreRasterization);
+	const bool fragment_ready          = ReadyFromCache(fragment_shader);
+	const bool pre_rasterization_ready = ReadyFromCache(pre_rasterization);
+	return fragment_ready && pre_rasterization_ready;
 }
 
-bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, bool compile) {
+bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile) {
 	{
 		std::lock_guard lock(m_mutex);
 		if (library->state != Library::State::Queued) {
@@ -522,8 +553,8 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, b
 			return true;
 		}
 		auto&      part  = m_parts[static_cast<uint32_t>(library->part)];
-		const auto found = std::ranges::find_if(part, [&](const auto& entry) { return entry.second == library; });
-		if (found == part.end() || library.use_count() > 2) {
+		const auto found = part.find(key);
+		if (found == part.end() || found->second != library || library.use_count() > 2) {
 			return true;
 		}
 		released        = library->handle;
@@ -546,9 +577,10 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 	}
 	bool done = true;
 	for (const auto part: {PipelineLibraryPart::FragmentShader, PipelineLibraryPart::PreRasterization}) {
+		auto       part_key = PartKey(part, key, stages, layout);
 		const auto library =
-		    Request(part, PartKey(part, key, stages, layout), key, stages, false, layout, false, Origin::Recorded);
-		done = BuildRecorded(library, compile) && done;
+		    Request(part, std::string(part_key), key, stages, false, layout, false, Origin::Recorded);
+		done = BuildRecorded(library, part_key, compile) && done;
 	}
 	return done;
 }
