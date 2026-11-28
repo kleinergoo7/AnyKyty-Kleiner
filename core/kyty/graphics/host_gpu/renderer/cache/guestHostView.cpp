@@ -133,6 +133,7 @@ void GuestHostView::KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t 
 			into.epoch         = UINT64_MAX;
 		}
 	};
+	if (!holes.empty()) m_holes_version++;
 	for (const auto& run: holes) {
 		if (run.guest >= run.end) continue;
 		auto guest = run.guest;
@@ -161,6 +162,7 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 	auto at = m_holes.upper_bound(begin);
 	if (at != m_holes.begin() && std::prev(at)->second.end > begin) --at;
 	std::vector<std::pair<uint64_t, Hole>> kept;
+	if (at != m_holes.end() && at->first < end) m_holes_version++;
 	while (at != m_holes.end() && at->first < end) {
 		const auto guest = at->first;
 		const auto hole  = at->second;
@@ -357,7 +359,13 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 	std::vector<std::pair<uint64_t, Hole>> stale;
 	{
 		std::lock_guard lock(m_mutex);
-		auto            at = m_holes.upper_bound(vaddr);
+		m_hole_checks.refreshes++;
+		if (counted && m_quiet.version == m_holes_version && m_quiet.epoch == epoch && m_quiet.guest == guest_blocks &&
+		    m_quiet.direct == direct_blocks && m_quiet.begin <= vaddr && end <= m_quiet.end) {
+			m_hole_checks.quiet++;
+			return;
+		}
+		auto at = m_holes.upper_bound(vaddr);
 		if (at != m_holes.begin() && std::prev(at)->second.end > vaddr) --at;
 		for (; at != m_holes.end() && at->first < end; ++at) {
 			if (fresh(at->first, at->second)) {
@@ -370,6 +378,14 @@ void GuestHostView::Refresh(uint64_t vaddr, uint64_t size) {
 			stale.emplace_back(*at);
 		}
 		m_hole_checks.checked += stale.size();
+		if (counted && stale.empty()) {
+			m_quiet = {.begin   = vaddr,
+			           .end     = end,
+			           .guest   = guest_blocks,
+			           .direct  = direct_blocks,
+			           .epoch   = epoch,
+			           .version = m_holes_version};
+		}
 	}
 	if (stale.empty()) return;
 	std::vector<Imported>                  made;

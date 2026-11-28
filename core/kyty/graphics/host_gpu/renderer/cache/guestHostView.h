@@ -35,6 +35,8 @@ public:
 		uint64_t checked      = 0;
 		uint64_t kept         = 0;
 		uint64_t kept_by_file = 0;
+		uint64_t refreshes    = 0;
+		uint64_t quiet        = 0;
 	};
 
 	struct Stats {
@@ -165,6 +167,16 @@ private:
 	std::atomic<bool>     m_arrived {false};
 	uint64_t              m_refused       = 0;
 	HoleChecks            m_hole_checks;
+	uint64_t              m_holes_version = 0;
+	struct QuietRefresh {
+		uint64_t begin   = 0;
+		uint64_t end     = 0;
+		uint64_t guest   = UINT64_MAX;
+		uint64_t direct  = UINT64_MAX;
+		uint64_t epoch   = UINT64_MAX;
+		uint64_t version = UINT64_MAX;
+	};
+	QuietRefresh          m_quiet;
 	bool                  m_refusal_logged = false;
 };
 

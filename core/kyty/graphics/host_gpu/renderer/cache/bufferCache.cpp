@@ -3249,11 +3249,12 @@ void BufferCache::TickGuestMirror() {
 		    "copied in command order into blocks bound behind a dispatch that stores by device address; {:.1f} MiB of mapped "
 		    "memory without an import bound for the dispatches whose reach is not known; {} shader accesses went to guest "
 		    "memory through an import ({:.2f} per frame); {} unimported holes checked for populated pages, {} kept "
-		    "unchecked, {} of them only by the block counts of their own backing file\n",
+		    "unchecked, {} of them only by the block counts of their own backing file; {} of {} refreshes found no "
+		    "backing file or hole changed since a refresh that checked none\n",
 		    host.imports, static_cast<double>(host.bytes) / static_cast<double>(MiB), host.refused, host.waits,
 		    static_cast<double>(host.ordered) / static_cast<double>(MiB),
 		    static_cast<double>(m_unimported_bytes) / static_cast<double>(MiB), m_host_accesses, per(m_host_accesses),
-		    holes.checked, holes.kept, holes.kept_by_file));
+		    holes.checked, holes.kept, holes.kept_by_file, holes.quiet, holes.refreshes));
 		m_host_accesses = 0;
 		if (!m_host_access_read) {
 			if (!m_host_access_download) {
