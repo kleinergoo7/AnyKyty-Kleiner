@@ -812,6 +812,9 @@ set_tests_properties(kyty_shim_compute_runtime_format_stores PROPERTIES TIMEOUT 
 add_test(NAME kyty_shim_compute_direct_image_banks COMMAND kyty_shim_compute_execution_tests direct-image-banks)
 set_tests_properties(kyty_shim_compute_direct_image_banks PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_compute_runtime_image_tables COMMAND kyty_shim_compute_execution_tests runtime-image-tables)
+set_tests_properties(kyty_shim_compute_runtime_image_tables PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_compute_narrow_image_atomic COMMAND kyty_shim_compute_execution_tests narrow-image-atomic)
 set_tests_properties(kyty_shim_compute_narrow_image_atomic PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")

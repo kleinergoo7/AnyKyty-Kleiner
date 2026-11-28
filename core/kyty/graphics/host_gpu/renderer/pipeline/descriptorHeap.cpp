@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
@@ -112,6 +113,7 @@ void DescriptorHeap::CreateRuntimeTableLayout() {
 	        vk::Result::eSuccess);
 	m_graphics.runtime_table_limit = static_cast<uint32_t>(count);
 	ShaderRecompiler::IR::SetRuntimeImageTableLimit(m_graphics.runtime_table_limit);
+	LOGF("Run-time image tables: up to %u sampled images per dispatch\n", m_graphics.runtime_table_limit);
 }
 
 vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors) {

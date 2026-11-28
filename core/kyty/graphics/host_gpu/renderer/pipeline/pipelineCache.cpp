@@ -1621,11 +1621,17 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 	}
 	const auto log = [&](const char* how) {
 		if (!ShaderVariantLog()) return;
-		PipelineCacheLog("[kyty-variant] fallback stage=CS shader={:016x} natural={:016x} images={}/{} {} @{}", params.hash,
+		PipelineCacheLog("[kyty-variant] fallback stage=CS shader={:016x} natural={:016x} images={}/{} run-time-tables={} {} @{}",
+		                 params.hash,
 		                 ResourceShapeFingerprint(natural != nullptr && natural->has_value() ? (*natural)->first
 		                                                                                      : program.specialization),
 		                 (natural != nullptr && natural->has_value() ? (*natural)->first : program.specialization).images.size(),
-		                 (natural != nullptr && natural->has_value() ? program.specialization : fallback).images.size(), how,
+		                 (natural != nullptr && natural->has_value() ? program.specialization : fallback).images.size(),
+		                 std::ranges::count_if((natural != nullptr && natural->has_value() ? program.specialization : fallback).images,
+		                                       [](const ShaderRecompiler::IR::ResourceSpecialization::Image& image) {
+			                                       return image.table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity;
+		                                       }),
+		                 how,
 		                 std::chrono::steady_clock::now().time_since_epoch().count());
 	};
 	if (natural != nullptr && program.modules.empty() &&
