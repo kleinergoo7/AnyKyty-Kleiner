@@ -185,12 +185,14 @@ void CheckBdaLoad(const Function& function, const std::string& program) {
 		const auto found = defs.find(id);
 		return found != defs.end() && found->second->op == op ? found->second : nullptr;
 	};
-	std::set<uint32_t> address_conditions;
+	uint32_t ready = 0;
 	for (const auto& inst: function.body) {
-		if (inst.op == 169u && inst.words[0] == g_u64_type) address_conditions.insert(inst.words[2]);
+		if (inst.op == 169u && inst.words[0] == g_u64_type && def(inst.words[4], 245u) != nullptr) ready = inst.words[2];
 	}
+	Check(ready != 0u, what + " chooses the mirror address or the miss path value on one condition");
 	uint32_t marks = 0;
-	for (const auto& inst: function.body) {
+	for (size_t at = 0; at < function.body.size(); at++) {
+		const auto& inst = function.body[at];
 		if (inst.op != 241u) continue;
 		marks++;
 		const auto* chain = def(inst.words[2], 65u);
@@ -201,8 +203,19 @@ void CheckBdaLoad(const Function& function, const std::string& program) {
 		                      g_constants[select->words[3]] == BufferCache::USE_BITMAP_OFFSET / 4u &&
 		                      g_constants[select->words[4]] == BufferCache::FAULT_BITMAP_OFFSET / 4u;
 		Check(polarity, what + " marks the use bit of a ready block and the fault bit of a missing one");
-		Check(select != nullptr && address_conditions.contains(select->words[2]),
-		      what + " chooses the bitmap on the condition that chooses the mirror address");
+		Check(select != nullptr && select->words[2] == ready, what + " chooses the bitmap on the condition that chooses the mirror address");
+		uint32_t label = 0;
+		for (size_t back = at; back-- > 0 && label == 0;) {
+			if (function.body[back].op == 248u) label = function.body[back].words[0];
+		}
+		const Instruction* branch = nullptr;
+		for (const auto& candidate: function.body) {
+			if (candidate.op == 250u && candidate.words[1] == label) branch = &candidate;
+		}
+		const auto* guard   = branch != nullptr ? def(branch->words[0], 169u) : nullptr;
+		const bool  choosed = guard != nullptr && guard->words[2] == ready && def(guard->words[3], 170u) != nullptr &&
+		                     def(guard->words[4], 167u) != nullptr;
+		Check(choosed, what + " marks only when a ready block is not yet used or a missing block lies in the mirror");
 	}
 	Check(marks == 1u, what + " marks use and fault bits with one atomic (" + std::to_string(marks) + ")");
 }
