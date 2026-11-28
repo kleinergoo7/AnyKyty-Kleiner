@@ -71,12 +71,28 @@ constexpr uint64_t MiB          = 1024ull * 1024;
 constexpr uint64_t ProbeBytes   = 64 * MiB;
 
 PFN_vkGetPhysicalDeviceMemoryProperties2KHR g_unwrapped_memory_properties = nullptr;
+PFN_vkGetBufferMemoryRequirements2KHR g_get_buffer_requirements2 = nullptr;
 PFN_vkCreateBuffer g_create_buffer = nullptr;
 PFN_vkAllocateMemory g_allocate_memory = nullptr;
 std::atomic<uint32_t> g_main_requests {0};
 std::atomic<uint32_t> g_spill_requests {0};
 std::atomic<uint32_t> g_main_rejections {0};
 std::atomic<uint32_t> g_spill_rejections {0};
+std::atomic<uint32_t> g_dedicated_requests {0};
+
+void VKAPI_CALL RequireDedicatedBufferMemory(VkDevice device,
+                                              const VkBufferMemoryRequirementsInfo2* info,
+                                              VkMemoryRequirements2* requirements) {
+	g_get_buffer_requirements2(device, info, requirements);
+	for (auto* next = reinterpret_cast<VkBaseOutStructure*>(requirements->pNext); next != nullptr;
+	     next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS) {
+			auto* dedicated = reinterpret_cast<VkMemoryDedicatedRequirements*>(next);
+			dedicated->requiresDedicatedAllocation = VK_TRUE;
+			g_dedicated_requests.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
+}
 
 VkResult VKAPI_CALL CreateMainBuffer(VkDevice device, const VkBufferCreateInfo* info,
                                      const VkAllocationCallbacks* callbacks, VkBuffer* buffer) {
@@ -390,22 +406,28 @@ const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_availa
 	}
 	g_unwrapped_memory_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2KHR>(
 	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties2);
+	g_get_buffer_requirements2 = reinterpret_cast<PFN_vkGetBufferMemoryRequirements2KHR>(
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetBufferMemoryRequirements2);
 	g_create_buffer = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer;
 	g_allocate_memory = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory;
 	if ((spill_available && g_unwrapped_memory_properties == nullptr) || g_create_buffer == nullptr ||
-	    g_allocate_memory == nullptr) {
+	    g_allocate_memory == nullptr || (!spill_available && g_get_buffer_requirements2 == nullptr)) {
 		return "Vulkan allocation or memory properties query unavailable";
 	}
 	g_main_requests.store(0, std::memory_order_relaxed);
 	g_spill_requests.store(0, std::memory_order_relaxed);
 	g_main_rejections.store(0, std::memory_order_relaxed);
 	g_spill_rejections.store(0, std::memory_order_relaxed);
+	g_dedicated_requests.store(0, std::memory_order_relaxed);
 	VmaVulkanFunctions functions {};
 	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
 	VmaVulkanFunctions main_functions = functions;
 	main_functions.vkCreateBuffer = &CreateMainBuffer;
 	main_functions.vkAllocateMemory = &AllocateMainMemory;
+	if (!spill_available) {
+		main_functions.vkGetBufferMemoryRequirements2KHR = &RequireDedicatedBufferMemory;
+	}
 	VmaVulkanFunctions spill_functions = functions;
 	spill_functions.vkCreateBuffer = &CreateSpillBuffer;
 	spill_functions.vkAllocateMemory = &AllocateSpillMemory;
@@ -420,6 +442,11 @@ const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_availa
 		create.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
 	create.preferredLargeHeapBlockSize = 64 * MiB;
+	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> heap_limits {};
+	if (!spill_available) {
+		heap_limits.fill(72 * MiB);
+		create.pHeapSizeLimit = heap_limits.data();
+	}
 	FaultAllocators allocators;
 	if (vmaCreateAllocator(&create, &allocators.main) != VK_SUCCESS) {
 		return "could not create the test main allocator";
@@ -461,6 +488,8 @@ const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_availa
 		             g_main_rejections.load(std::memory_order_relaxed),
 		             g_spill_requests.load(std::memory_order_relaxed),
 		             g_spill_rejections.load(std::memory_order_relaxed));
+		std::fprintf(stderr, "spill retry dedicated requirements: %u\n",
+		             g_dedicated_requests.load(std::memory_order_relaxed));
 		if (spill_available) {
 			if (main_count != 0 || spill_count != 1 || buffer.IsDeviceLocal() ||
 			    g_main_rejections.load(std::memory_order_relaxed) == 0 ||
@@ -469,9 +498,10 @@ const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_availa
 			}
 		} else if (main_count != 1 || spill_count != 0 ||
 		           g_main_requests.load(std::memory_order_relaxed) != 2 ||
-		           g_main_rejections.load(std::memory_order_relaxed) == 0 ||
+		           g_main_rejections.load(std::memory_order_relaxed) != 0 ||
+		           g_dedicated_requests.load(std::memory_order_relaxed) != 2 ||
 		           g_spill_requests.load(std::memory_order_relaxed) != 0) {
-			failure = "unbudgeted retry did not use the main allocator after synthetic OOM";
+			failure = "unbudgeted retry did not clear the main allocator budget limit";
 		}
 	}
 	allocators.Destroy();
