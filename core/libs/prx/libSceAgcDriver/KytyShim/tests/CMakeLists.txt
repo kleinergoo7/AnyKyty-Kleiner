@@ -470,6 +470,12 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_shader_store_encode COMMAND "${CMAKE_COMMAND}"
             "-DTEST_EXECUTABLE=$<TARGET_FILE:kyty_shim_shader_store_encode_tests>" -P "${CMAKE_CURRENT_SOURCE_DIR}/ShaderStoreEncode.cmake")
     set_tests_properties(kyty_shim_shader_store_encode PROPERTIES TIMEOUT 20)
+    if(NOT WIN32)
+        add_test_executable(kyty_graphics_bench ${CMAKE_CURRENT_SOURCE_DIR}/../tools/GraphicsBench.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+        target_include_directories(kyty_graphics_bench PRIVATE ${LIBS_INCLUDE_DIR})
+        target_include_directories(kyty_graphics_bench SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+        target_link_libraries(kyty_graphics_bench PRIVATE Kyty::gpu libkernel libc)
+    endif()
     add_dependencies(kyty_shim_shader_store_encode_tests kyty_compute_pipeline_replay)
     add_test(NAME kyty_shim_compute_pipeline_replay_cli COMMAND kyty_compute_pipeline_replay --help)
     set_tests_properties(kyty_shim_compute_pipeline_replay_cli PROPERTIES TIMEOUT 20
