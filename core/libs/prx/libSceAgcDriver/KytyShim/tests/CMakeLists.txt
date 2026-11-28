@@ -1069,6 +1069,21 @@ add_dependencies(kyty_draw_bind_cost agc_frame_replay)
 add_test(NAME kyty_draw_bind_cost_cli COMMAND kyty_draw_bind_cost --help)
 set_tests_properties(kyty_draw_bind_cost_cli PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "usage: kyty_draw_bind_cost")
 
+add_test_executable(kyty_shim_table_pixel_set_tests ${CMAKE_CURRENT_SOURCE_DIR}/TablePixelSet.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_table_pixel_set_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_table_pixel_set_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_table_pixel_set_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_table_pixel_set_tests)
+add_dependencies(kyty_shim_table_pixel_set_tests agc_frame_replay)
+add_test(NAME kyty_shim_table_pixel_set COMMAND kyty_shim_table_pixel_set_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_table_pixel_set PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_table_pixel_set: ok")
+if(WIN32)
+    set_property(TEST kyty_shim_table_pixel_set APPEND PROPERTY
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+endif()
+
 add_test_executable(kyty_shim_generic_graphics_heap_tests ${CMAKE_CURRENT_SOURCE_DIR}/GenericGraphicsHeap.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
 target_include_directories(kyty_shim_generic_graphics_heap_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
