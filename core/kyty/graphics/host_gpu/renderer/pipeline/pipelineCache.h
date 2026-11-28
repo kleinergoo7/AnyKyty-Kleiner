@@ -602,7 +602,6 @@ private:
 		bool                       fallback_known = false;
 		std::optional<ShaderRecompiler::IR::ResourceSpecialization> fallback_shape;
 		std::optional<ShaderRecompiler::IR::ResourceSpecialization> fallback_pending;
-		bool                       fallback_queued = false;
 
 		[[nodiscard]] bool Failed(const ShaderRecompiler::IR::ResourceSpecialization& candidate,
 		                          uint32_t push_data_cursor) const;

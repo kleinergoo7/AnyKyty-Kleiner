@@ -1636,9 +1636,9 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		SpecializeComputeVariant(key, program, params, input_info, (*natural)->first, push_data_cursor);
 		return true;
 	}
-	if (program.fallback_pending || m_in_flight.contains(key)) return true;
+	if (m_in_flight.contains(key)) return false;
+	program.fallback_pending.reset();
 	QueueCompile(key, params, input_info, push_data_cursor, &fallback, m_guest_traversal, false, m_lane_pairs, true);
-	program.fallback_queued  = true;
 	program.fallback_pending = fallback;
 	log("queued");
 	return true;
@@ -2034,7 +2034,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			program.NoteFailed(push_data_cursor);
 		}
 		program.serve_runtime_samplers = serve_runtime_samplers;
-		if (program.modules.empty() && !program.fallback_queued) {
+		if (program.modules.empty() && !m_in_flight.contains(found->first)) {
 			program.skip_dispatch = true;
 			program.skip_cause    = Common::SkipLog::Cause::RecompilerStopped;
 		}
@@ -3104,6 +3104,11 @@ bool PipelineCache::WaitForCompile(const ProgramKey& key) {
 		pending->second->request_stop();
 #if defined(ANYPS5_KYTY)
 		NoteSubmitAheadDone(key, nullptr);
+		if (const auto program = m_program_cache.find(key);
+		    program != m_program_cache.end() && program->second.fallback_pending) {
+			program->second.fallback_pending.reset();
+			program->second.fallback_known = false;
+		}
 #endif
 		m_in_flight.erase(pending);
 		return false;
@@ -3205,8 +3210,11 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 		if (module) {
 			waiting->second.fallback_shape = std::move(waiting->second.fallback_pending);
 		} else {
+			const auto code = waiting->second.FunctionCode();
+			waiting->second.failed_variants.push_back({.specialization   = *job.specialization,
+			                                           .push_data_cursor = job.push_data_cursor,
+			                                           .function_code    = {code.begin(), code.end()}});
 			waiting->second.fallback_known = false;
-			waiting->second.fallback_wait  = 256u;
 		}
 		waiting->second.fallback_pending.reset();
 	}
