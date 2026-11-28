@@ -1198,6 +1198,15 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 		const auto  image_mutation = [&](std::string family, auto&& change) {
 			auto mutation = make(std::move(family));
 			change(mutation.target.images[root]);
+			const auto& changed = mutation.target.images[root];
+			const bool  seen_form = std::ranges::any_of(ready, [&](const Spec& spec) {
+				if (spec.images.size() <= root) return false;
+				const auto& other = spec.images[root];
+				return other.numeric_class == changed.numeric_class && other.dimension == changed.dimension &&
+				       other.cube == changed.cube && other.mip_count == changed.mip_count &&
+				       other.srgb_decode == changed.srgb_decode && other.shader_swizzle == changed.shader_swizzle;
+			});
+			mutation.family += seen_form ? "-seen" : "-new";
 			out.push_back(std::move(mutation));
 		};
 		image_mutation("image-cube", [](Spec::Image& image) {
@@ -1756,6 +1765,7 @@ int main(int argc, char** argv) {
 	std::string rebuild;
 	std::string spirv;
 	int         max_waits     = -1;
+	bool        gate_seen     = false;
 	uint32_t    gate_scenario = 0;
 	for (int i = 3; i < argc; ++i) {
 		const std::string_view arg = argv[i];
@@ -1766,6 +1776,7 @@ int main(int argc, char** argv) {
 		else if (arg == "--rebuild" && i + 1 < argc) rebuild = argv[++i];
 		else if (arg == "--spirv" && i + 1 < argc) spirv = argv[++i];
 		else if (arg == "--max-waits" && i + 1 < argc) max_waits = std::stoi(argv[++i]);
+		else if (arg == "--gate-seen") gate_seen = true;
 		else if (arg == "--gate-scenario" && i + 1 < argc) gate_scenario = std::stoul(argv[++i]) != 0u ? 1u : 0u;
 	}
 	IR::SetComputeIndirectFloors(256, 8);
@@ -1950,8 +1961,12 @@ int main(int argc, char** argv) {
 		}
 	}
 	if (max_waits >= 0) {
-		const int waits = total.verdicts[gate_scenario].contains("ATTENTE") ? total.verdicts[gate_scenario].at("ATTENTE") : 0;
-		std::printf("\ngate: %d waits in scenario %u, threshold %d: %s\n", waits, gate_scenario, max_waits,
+		int waits = 0;
+		for (const auto& [family, stats]: total.waits[gate_scenario]) {
+			if (!gate_seen || family.find("-seen") != std::string::npos || family.starts_with("heap")) waits += stats.variants;
+		}
+		std::printf("\ngate: %d waits in scenario %u%s, threshold %d: %s\n", waits, gate_scenario,
+		            gate_seen ? " on recorded values" : "", max_waits,
 		            waits <= max_waits ? "pass" : "fail");
 		if (waits > max_waits) return 4;
 	}
