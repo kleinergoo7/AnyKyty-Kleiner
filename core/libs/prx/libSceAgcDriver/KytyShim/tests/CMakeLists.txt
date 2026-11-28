@@ -1175,6 +1175,10 @@ target_link_libraries(kyty_shim_descriptor_pool_oversize_tests PRIVATE
         Kyty::gpu libkernel libc)
 add_test(NAME kyty_shim_descriptor_pool_oversize COMMAND kyty_shim_descriptor_pool_oversize_tests)
 set_tests_properties(kyty_shim_descriptor_pool_oversize PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+add_test(NAME kyty_shim_descriptor_pool_budget COMMAND kyty_shim_descriptor_pool_oversize_tests budget)
+set_tests_properties(kyty_shim_descriptor_pool_budget PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_descriptor_pool_budget: ok"
+        FAIL_REGULAR_EXPRESSION "FAILED")
 
 add_test_executable(kyty_shim_persistent_descriptor_reclaim_tests
         ${CMAKE_CURRENT_SOURCE_DIR}/PersistentDescriptorReclaim.cpp

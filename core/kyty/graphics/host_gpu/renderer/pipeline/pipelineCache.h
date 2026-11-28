@@ -891,6 +891,8 @@ private:
 	void RequestComputePipelineAhead(const ShaderModule& module);
 #endif
 	bool SampledDescriptorBudgetFits(std::span<const ShaderModule* const> stages) const;
+	static bool SampledDescriptorBudgetFits(const vk::PhysicalDeviceLimits& limits,
+	                                        std::span<const ShaderModule* const> stages);
 	void ClaimPipeline(const GraphicsPipelineKey& key);
 	void ClaimComputePipeline(uint64_t module_id);
 	bool InitializeDriverCache();
