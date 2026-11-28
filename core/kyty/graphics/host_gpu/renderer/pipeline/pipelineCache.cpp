@@ -1599,11 +1599,12 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 	recorded.push_back(&program.specialization);
 	ShaderRecompiler::IR::ResourceSpecialization fallback;
 	ShaderRecompiler::IR::ResourceSnapshot       resources;
-	if (!ShaderRecompiler::IR::MaterializeFallbackResources(program.resource_plan, runtime, resources, fallback, recorded) ||
-	    fallback == program.specialization || program.Failed(fallback, push_data_cursor)) {
+	if (!ShaderRecompiler::IR::MaterializeFallbackResources(program.resource_plan, runtime, resources, fallback, recorded)) {
+		program.fallback_shape = program.specialization;
 		return true;
 	}
 	program.fallback_shape = fallback;
+	if (fallback == program.specialization || program.Failed(fallback, push_data_cursor)) return true;
 	const bool known = std::ranges::any_of(program.modules, [&](const ShaderModule& module) {
 		const auto& layout = module.info.bindings;
 		return !module.shared_variant && module.specialization == fallback &&
@@ -1620,8 +1621,9 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		                 (natural != nullptr && natural->has_value() ? program.specialization : fallback).images.size(), how,
 		                 std::chrono::steady_clock::now().time_since_epoch().count());
 	};
-	if (natural != nullptr && (ShaderRecompiler::IR::ComputeFallbackFirst(program.resource_plan, program.specialization) ||
-	                           !SpecializesComputeInBackground())) {
+	if (natural != nullptr && program.modules.empty() &&
+	    (ShaderRecompiler::IR::ComputeFallbackFirst(program.resource_plan, program.specialization) ||
+	     !SpecializesComputeInBackground())) {
 		natural->emplace(std::move(program.specialization), std::move(program.resources));
 		program.specialization = std::move(fallback);
 		program.resources      = std::move(resources);
@@ -2009,28 +2011,26 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
 	if (const auto found = m_program_cache.find(m_lookup_key); found != m_program_cache.end()) {
-		if (found->second.modules.empty() && found->second.fallback_queued) {
-			found->second.NoteFailed(push_data_cursor);
-		} else if (found->second.modules.empty()) {
-			found->second.skip_dispatch          = true;
-			found->second.serve_runtime_samplers = serve_runtime_samplers;
-			found->second.skip_cause             = Common::SkipLog::Cause::RecompilerStopped;
-			if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor);
-		} else {
-			found->second.NoteFailed(push_data_cursor);
-			if (natural) {
-				found->second.specialization = std::move(natural->first);
-				found->second.resources      = std::move(natural->second);
-				natural.reset();
-				if (Common::Fallback::Run("draw or dispatch skipped: the shader recompiler stopped",
-				                          "PipelineCache::GetProgram", params.hash, 0,
-				                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
-					return built;
-				}
-				Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
-				found->second.NoteFailed(push_data_cursor);
+		auto& program = found->second;
+		program.NoteFailed(push_data_cursor);
+		if (natural) {
+			program.specialization = std::move(natural->first);
+			program.resources      = std::move(natural->second);
+			natural.reset();
+			if (Common::Fallback::Run("draw or dispatch skipped: the shader recompiler stopped",
+			                          "PipelineCache::GetProgram", params.hash, 0,
+			                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
+				return built;
 			}
+			Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
+			program.NoteFailed(push_data_cursor);
 		}
+		program.serve_runtime_samplers = serve_runtime_samplers;
+		if (program.modules.empty() && !program.fallback_queued) {
+			program.skip_dispatch = true;
+			program.skip_cause    = Common::SkipLog::Cause::RecompilerStopped;
+		}
+		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor);
 	} else {
 		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch          = true,
 		                                               .serve_runtime_samplers = serve_runtime_samplers,

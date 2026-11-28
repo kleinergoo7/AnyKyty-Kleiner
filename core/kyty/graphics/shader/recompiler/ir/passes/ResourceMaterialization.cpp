@@ -3645,7 +3645,7 @@ static void ChooseFallbackBuffer(const ResourcePlan& plan, const ResourceSnapsho
 }
 #endif
 
-constexpr uint64_t FallbackCandidateBudget = 16384u;
+constexpr uint64_t FallbackCandidateBudget = 4096u;
 
 static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
                                                     std::span<const ResourceSpecialization* const> known) {
