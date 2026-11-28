@@ -174,6 +174,22 @@ ComputeServeChoice ChooseComputeVariant(const ResourcePlan& program, std::span<c
                                         size_t served, ResourceSnapshot& resources,
                                         const ResourceSpecialization& specialization, const SrtRuntime& runtime,
                                         const std::function<bool(size_t)>& ready);
+struct ComputeModuleState {
+	const ResourceSpecialization* specialization = nullptr;
+	bool                          built          = true;
+	bool                          shared         = false;
+	uint32_t                      push_start     = 0;
+	uint32_t                      data_dwords    = 0;
+	bool                          pipeline_ready = true;
+};
+size_t FindReadyComputeModule(const ResourcePlan& program, std::span<const ComputeModuleState> modules, size_t exact,
+                              size_t served, bool calls, ResourceSnapshot& resources,
+                              const ResourceSpecialization& specialization, uint32_t push_data_cursor,
+                              bool rematerialize, const SrtRuntime* runtime);
+ComputeServeChoice ServeComputeDispatch(const ResourcePlan& program, std::span<const ComputeModuleState> modules,
+                                        size_t exact, size_t served, bool calls, ResourceSnapshot& resources,
+                                        const ResourceSpecialization& specialization, const SrtRuntime& runtime,
+                                        uint32_t push_data_cursor);
 bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization);
 bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                          const ResourceSpecialization&                       specialization,
