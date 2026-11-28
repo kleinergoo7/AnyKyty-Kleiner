@@ -483,10 +483,21 @@ void RebindTableAndHeap(bool on) {
 	      "the natural table reads its position at run time");
 	if (table.snapshot.graphics_image_banks.empty()) return;
 	auto widened_table = dynamic_table;
-	widened_table.images[0].table_capacity = IR::MaxIndirectDescriptorProbes;
+	widened_table.images[0].table_capacity *= 2u;
 	Check(fallback.ok && fallback.specialization == widened_table &&
 	          IR::AlignResources(plan, table.snapshot, table.specialization, fallback.specialization, nullptr) == on,
-	      "the fallback table takes the ceiling capacity when the descriptor budget allows, and still serves the table dispatch");
+	      "a small fallback table keeps one capacity tier of room and still serves the table dispatch");
+	{
+		auto large = table.specialization;
+		large.images[0].table_capacity = IR::MaxIndirectDescriptorProbes / 2u;
+		const std::array<const IR::ResourceSpecialization*, 1> recorded {&large};
+		Materialized ceiling;
+		ceiling.ok = IR::MaterializeFallbackResources(plan, runtime, ceiling.snapshot, ceiling.specialization, recorded);
+		Check(ceiling.ok && ceiling.specialization.images[0].table_capacity == IR::MaxIndirectDescriptorProbes,
+		      "a fallback table whose recorded capacity reaches half the ceiling takes the ceiling");
+		Check(IR::ComputeFallbackFirst(plan, table.specialization),
+		      "a fallback needed for a table of descriptors is built before the natural variant");
+	}
 	{
 		const std::array<const IR::ResourceSpecialization*, 2> known {&table.specialization, &fallback.specialization};
 		Materialized again;

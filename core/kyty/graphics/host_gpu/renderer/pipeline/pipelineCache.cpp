@@ -1614,9 +1614,10 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 	const auto log = [&](const char* how) {
 		if (!ShaderVariantLog()) return;
 		PipelineCacheLog("[kyty-variant] fallback stage=CS shader={:016x} natural={:016x} images={}/{} {} @{}", params.hash,
-		                 ResourceShapeFingerprint(natural != nullptr ? (*natural)->first : program.specialization),
-		                 (natural != nullptr ? (*natural)->first : program.specialization).images.size(),
-		                 (natural != nullptr ? program.specialization : fallback).images.size(), how,
+		                 ResourceShapeFingerprint(natural != nullptr && natural->has_value() ? (*natural)->first
+		                                                                                      : program.specialization),
+		                 (natural != nullptr && natural->has_value() ? (*natural)->first : program.specialization).images.size(),
+		                 (natural != nullptr && natural->has_value() ? program.specialization : fallback).images.size(), how,
 		                 std::chrono::steady_clock::now().time_since_epoch().count());
 	};
 	if (natural != nullptr && (ShaderRecompiler::IR::ComputeFallbackFirst(program.resource_plan, program.specialization) ||
@@ -1629,6 +1630,7 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		return true;
 	}
 	QueueCompile(key, params, input_info, push_data_cursor, &fallback, m_guest_traversal, false, m_lane_pairs, true);
+	program.fallback_queued = true;
 	log("queued");
 	return true;
 }
@@ -2007,7 +2009,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
 	if (const auto found = m_program_cache.find(m_lookup_key); found != m_program_cache.end()) {
-		if (found->second.modules.empty()) {
+		if (found->second.modules.empty() && found->second.fallback_queued) {
+			found->second.NoteFailed(push_data_cursor);
+		} else if (found->second.modules.empty()) {
 			found->second.skip_dispatch          = true;
 			found->second.serve_runtime_samplers = serve_runtime_samplers;
 			found->second.skip_cause             = Common::SkipLog::Cause::RecompilerStopped;

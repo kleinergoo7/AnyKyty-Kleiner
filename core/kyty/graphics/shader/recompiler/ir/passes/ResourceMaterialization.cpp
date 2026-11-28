@@ -3688,18 +3688,23 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 	}
 	if (capacities.empty()) return;
 	const auto capacity = [&](uint32_t table, uint32_t factor) {
-		if (factor == 0u) return MaxIndirectDescriptorProbes;
 		const auto& [own, recorded] = capacities[table];
-		return static_cast<uint32_t>(
-		    std::min<uint64_t>(std::max<uint64_t>(uint64_t {own} * factor, recorded), MaxIndirectDescriptorProbes));
+		if (factor == 0u && std::max(own, recorded) >= MaxIndirectDescriptorProbes / 2u) return MaxIndirectDescriptorProbes;
+		return static_cast<uint32_t>(std::min<uint64_t>(
+		    std::max<uint64_t>(uint64_t {own} * (factor == 0u ? 2u : factor), recorded), MaxIndirectDescriptorProbes));
 	};
 	const auto sampled = [&](uint32_t factor) {
 		uint64_t total = shape.images.size();
-		std::set<std::tuple<uint32_t, Decoder::ImageDimension, bool, Prospero::TextureNumericClass, bool>> bindings;
+		std::set<std::tuple<uint32_t, Decoder::ImageDimension, bool, Prospero::TextureNumericClass, bool, ImageResourceClass, bool>>
+		    bindings;
 		for (uint32_t root = 0; root < roots; ++root) {
-			const auto& image = shape.images[root];
+			const auto& image    = shape.images[root];
+			const auto& resource = program.info.images[root];
 			if (image.table_capacity == 0u ||
-			    !bindings.emplace(image.table, image.dimension, image.cube, image.numeric_class, image.skip_degamma).second) {
+			    !bindings
+			         .emplace(image.table, image.dimension, image.cube, image.numeric_class, image.skip_degamma,
+			                  resource.resource_class, resource.depth_compare)
+			         .second) {
 				continue;
 			}
 			total += capacity(image.table, factor);
@@ -4818,24 +4823,25 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 			}
 			return true;
 		}
-		RefuseServe(ServeRefusal::Step::TableView, mismatch);
+		(void)RefuseServe(ServeRefusal::Step::TableView, mismatch);
 	}
 	struct TableMove {
 		uint32_t table  = 0;
 		uint32_t offset = 0;
 		uint32_t words  = 0;
 	};
-	auto                   live_images = specialization.images;
+	std::vector<ResourceSpecialization::Image> table_images;
 	std::vector<TableMove> table_moves;
 	std::vector<uint32_t>  table_roots;
 	if (!snapshot.image_tables.empty()) {
 		if (specialization.samplers.size() < program.info.samplers.size()) return RefuseServe(ServeRefusal::Step::Sampler);
+		table_images = specialization.images;
 		const auto roots = program.info.images.size();
-		if (std::ranges::any_of(live_images, &ResourceSpecialization::Image::fmask) ||
+		if (std::ranges::any_of(table_images, &ResourceSpecialization::Image::fmask) ||
 		    std::ranges::any_of(target.images, &ResourceSpecialization::Image::fmask))
 			return RefuseServe(ServeRefusal::Step::TableViewCount);
-		for (uint32_t i = 0; i < live_images.size(); ++i) {
-			auto& view = live_images[i];
+		for (uint32_t i = 0; i < table_images.size(); ++i) {
+			auto& view = table_images[i];
 			if (view.table_capacity == 0u) continue;
 			if (i >= roots || i >= target.images.size()) return RefuseServe(ServeRefusal::Step::TableViewCount, i);
 			const auto& served = target.images[i];
@@ -4860,9 +4866,10 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 			}
 		}
 		for (uint32_t i = 0; i < target.images.size(); ++i)
-			if (target.images[i].table_capacity != 0u && (i >= live_images.size() || live_images[i].table_capacity == 0u))
+			if (target.images[i].table_capacity != 0u && (i >= table_images.size() || table_images[i].table_capacity == 0u))
 				return RefuseServe(ServeRefusal::Step::TableViewCount);
 	}
+	const auto& live_images = snapshot.image_tables.empty() ? specialization.images : table_images;
 	if (!g_stable_indirect_layouts.load(std::memory_order_relaxed)) return RefuseServe(ServeRefusal::Step::UnstableLayout);
 	std::vector<RootShape> images_from, images_to, samplers_from, samplers_to;
 	std::vector<uint8_t>   deferred_from, deferred_to;

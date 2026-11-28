@@ -578,6 +578,26 @@ void TablePositionsAtRunTime(const Plan& program) {
 	if (table == mixed.specialization.images.end()) return;
 	const auto index = static_cast<uint32_t>(table - mixed.specialization.images.begin());
 	Check(PointsAtTable(mixed, index) && PointsAtTable(mixed_narrow, index), "the shader data points at the table beside the heap");
+
+	auto       wider = mixed.specialization;
+	const auto roots = plan.info.images.size();
+	const auto child = std::find_if(wider.images.begin() + static_cast<std::ptrdiff_t>(roots), wider.images.end(),
+	                                [](const auto& image) { return image.heap; });
+	Check(child != wider.images.end(), "the heap root has a kind");
+	if (child == wider.images.end()) return;
+	auto extra          = *child;
+	extra.numeric_class = extra.numeric_class == Prospero::TextureNumericClass::Uint ? Prospero::TextureNumericClass::Float
+	                                                                               : Prospero::TextureNumericClass::Uint;
+	wider.images.push_back(extra);
+	wider.images[index].table_capacity *= 2u;
+	IR::ResourceSnapshot aligned;
+	const bool fits = IR::AlignResources(plan, mixed.snapshot, mixed.specialization, wider, &aligned);
+	Check(fits, "a dispatch with an image table aligns on a module of one more heap kind and a larger table");
+	if (!fits) return;
+	Candidates placed {.ok = true, .snapshot = aligned, .specialization = wider};
+	Check(aligned.images.size() == wider.images.size() && aligned.image_tables == mixed.snapshot.image_tables,
+	      "the aligned dispatch takes the module's views and keeps its tables");
+	Check(PointsAtTable(placed, index), "the bank word of the aligned table points at its mapping in the aligned SRT");
 }
 
 void GenericGraphics() {
