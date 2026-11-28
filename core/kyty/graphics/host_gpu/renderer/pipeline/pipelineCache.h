@@ -830,10 +830,11 @@ private:
 		bool                               library = false;
 	};
 	std::deque<AsyncPipelineJob> m_restore_jobs;
-	GraphicsPipelineKey          m_stage_library_key {};
-	std::unordered_set<uint64_t> m_stage_library_queued;
-	void                         ChooseStageLibraryKey();
-	void                         QueueStageLibrary(const ShaderModule& module);
+	std::vector<GraphicsPipelineKey> m_stage_raster_keys;
+	std::vector<GraphicsPipelineKey> m_stage_fragment_keys;
+	std::unordered_set<uint64_t>     m_stage_library_queued;
+	void                             ChooseStageLibraryKeys();
+	void                             QueueStageLibrary(const ShaderModule& module, bool native);
 	void                         QueueStoredStageLibraries();
 	void                         CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop);
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_pending_graphics;

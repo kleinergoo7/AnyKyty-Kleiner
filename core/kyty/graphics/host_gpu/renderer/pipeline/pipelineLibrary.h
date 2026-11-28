@@ -60,6 +60,17 @@ void PlaceBackgroundCompileThread(bool low_priority);
 [[nodiscard]] std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
                                          const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout);
 
+struct StageLibraryStates {
+	static constexpr size_t PreRasterizationKept = 3;
+	static constexpr size_t FragmentKept         = 2;
+	static constexpr size_t MinimumShare         = 50;
+
+	std::vector<GraphicsPipelineKey> pre_rasterization;
+	std::vector<GraphicsPipelineKey> fragment;
+};
+
+[[nodiscard]] StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded);
+
 [[nodiscard]] inline bool RecordedLibrariesWanted(const std::array<const ShaderModule*, 4>& stages) {
 	return stages[0] != nullptr && stages[3] != nullptr && std::ranges::any_of(stages, [](const ShaderModule* stage) {
 		       return stage != nullptr && stage->info.bindings.generic_graphics;
@@ -101,7 +112,7 @@ public:
 	void Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
-	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
+	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile);
 	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
 	                    const Stages& stages);

@@ -1094,7 +1094,7 @@ void PipelineCache::OpenManifest() {
 	ManifestState::PrioritizeRestoredCompute(m_restore_jobs);
 	state.restored_graphics = std::ranges::count_if(
 	    m_restore_jobs, [](const AsyncPipelineJob& job) { return !job.compute && !job.library; });
-	ChooseStageLibraryKey();
+	ChooseStageLibraryKeys();
 	QueueStoredStageLibraries();
 #endif
 	state.startup_total = static_cast<uint32_t>(state.warm_modules.size() + state.warm_pipelines.size() +
@@ -3662,29 +3662,20 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	}
 	finish(compiled, added);
 #if defined(ANYPS5_KYTY)
-	if (added && compiled != nullptr) QueueStageLibrary(*compiled);
+	if (added && compiled != nullptr) QueueStageLibrary(*compiled, false);
 #endif
 }
 
 #if defined(ANYPS5_KYTY)
-void PipelineCache::ChooseStageLibraryKey() {
-	auto& state = *m_manifest;
-	using Raster   = std::tuple<bool, bool, uint32_t, bool, uint32_t>;
-	using Fragment = std::tuple<uint32_t, bool, bool>;
-	std::map<Raster, uint32_t>   raster;
-	std::map<Fragment, uint32_t> fragment;
-	const auto count = [&](const GraphicsPipelineKey& key) {
-		const auto& params = key.static_params;
-		raster[{params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
-		        static_cast<uint32_t>(params.polygon_mode)}]++;
-		fragment[{params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable}]++;
-	};
+void PipelineCache::ChooseStageLibraryKeys() {
+	auto&                            state = *m_manifest;
+	std::vector<GraphicsPipelineKey> recorded;
 	for (const auto& pipeline: state.warm_pipelines) {
 		const bool generic = std::ranges::any_of(pipeline.stages, [&](uint32_t stage) {
 			return stage < state.warm_modules.size() && state.warm_modules[stage].generic_graphics;
 		});
 		if (generic && pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage) {
-			count(pipeline.key);
+			recorded.push_back(pipeline.key);
 		}
 	}
 	for (const auto& job: m_restore_jobs) {
@@ -3694,64 +3685,60 @@ void PipelineCache::ChooseStageLibraryKey() {
 		if (std::ranges::any_of(job.stages, [](const ShaderModule* stage) {
 			    return stage != nullptr && stage->info.bindings.generic_graphics;
 		    })) {
-			count(job.key);
+			recorded.push_back(job.key);
 		}
 	}
-	GraphicsPipelineKey key {};
-	auto&               params = key.static_params;
-	if (const auto best = std::ranges::max_element(raster, {}, [](const auto& entry) { return entry.second; });
-	    best != raster.end()) {
-		uint32_t polygon = 0;
-		std::tie(params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
-		         polygon)       = best->first;
-		params.polygon_mode     = static_cast<vk::PolygonMode>(polygon);
-	}
-	if (const auto best = std::ranges::max_element(fragment, {}, [](const auto& entry) { return entry.second; });
-	    best != fragment.end()) {
-		std::tie(params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable) = best->first;
-	}
-	m_stage_library_key = key;
+	auto states           = ChooseStageLibraryStates(recorded);
+	m_stage_raster_keys   = std::move(states.pre_rasterization);
+	m_stage_fragment_keys = std::move(states.fragment);
 }
 
-void PipelineCache::QueueStageLibrary(const ShaderModule& module) {
-	if (m_libraries == nullptr || !module.info.bindings.generic_graphics) return;
-	AsyncPipelineJob job {.key = m_stage_library_key, .library = true};
-	const auto       stage = module.info.stage;
-	if (stage == ShaderType::Pixel) {
-		const auto* used      = module.plain != nullptr ? module.plain.get() : &module;
-		job.stages[3]         = used;
-		job.key.stage_ids[3]  = used->id;
-	} else if (stage == ShaderType::Vertex || (stage == ShaderType::Mesh && m_graphics.mesh_shader_enabled)) {
-		job.stages[0]        = &module;
-		job.key.stage_ids[0] = module.id;
-	} else {
-		return;
-	}
-	const std::array<const ShaderModule*, 1> used {job.stages[3] != nullptr ? job.stages[3] : job.stages[0]};
-	if (!SampledDescriptorBudgetFits(used)) return;
-	auto& state = *m_manifest;
-	{
+void PipelineCache::QueueStageLibrary(const ShaderModule& module, bool native) {
+	constexpr uint64_t NativeStageLibrary = 0x9e3779b97f4a7c15ull;
+	if (m_libraries == nullptr || (!native && !module.info.bindings.generic_graphics)) return;
+	const auto stage = module.info.stage;
+	const bool pixel = stage == ShaderType::Pixel;
+	if (!pixel && stage != ShaderType::Vertex && !(stage == ShaderType::Mesh && m_graphics.mesh_shader_enabled)) return;
+	const auto& keys = pixel ? m_stage_fragment_keys : m_stage_raster_keys;
+	const auto  slot = pixel ? 3u : 0u;
+	auto&       state  = *m_manifest;
+	bool        queued = false;
+	for (const auto* used: {&module, pixel ? module.plain.get() : nullptr}) {
+		if (used == nullptr) continue;
+		const std::array<const ShaderModule*, 1> budget {used};
+		if (!SampledDescriptorBudgetFits(budget)) continue;
 		std::scoped_lock lock(state.mutex);
-		if (!m_stage_library_queued.insert(used[0]->id).second) return;
-		m_restore_jobs.push_back(job);
-		if (state.startup) state.startup_total++;
+		if (!m_stage_library_queued.insert(used->id ^ (native ? NativeStageLibrary : 0u)).second) continue;
+		for (const auto& key: keys) {
+			AsyncPipelineJob job {.native = native, .key = key, .library = true};
+			job.stages[slot]        = used;
+			job.key.stage_ids[slot] = used->id;
+			m_restore_jobs.push_back(job);
+			if (state.startup) state.startup_total++;
+			queued = true;
+		}
 	}
-	state.available.notify_all();
+	if (queued) state.available.notify_all();
 }
 
 void PipelineCache::QueueStoredStageLibraries() {
 	if (m_libraries == nullptr) return;
-	std::vector<const ShaderModule*> modules;
+	std::vector<std::pair<const ShaderModule*, bool>> modules;
 	LockPrograms();
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
-			if (module.info.bindings.generic_graphics) modules.push_back(&module);
+			if (module.info.bindings.generic_graphics) modules.emplace_back(&module, false);
+		}
+	}
+	for (const auto& variants: m_table_programs | std::views::values) {
+		for (const auto& variant: variants) {
+			if (variant.module) modules.emplace_back(&*variant.module, true);
 		}
 	}
 	UnlockPrograms();
 	std::ranges::stable_sort(modules, std::ranges::less {},
-	                         [&](const ShaderModule* module) { return UseRank(module->info.shader_hash); });
-	for (const auto* module: modules) QueueStageLibrary(*module);
+	                         [&](const auto& entry) { return UseRank(entry.first->info.shader_hash); });
+	for (const auto& [module, native]: modules) QueueStageLibrary(*module, native);
 }
 
 void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop) {
@@ -3759,9 +3746,9 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 	const auto* stage = job.stages[3] != nullptr ? job.stages[3] : job.stages[0];
 	(void)RunDroppable(state.dropped, false, stage->info.shader_hash, 0,
 	                   fmt::format("library of stage {:016x}", stage->info.shader_hash), [&] {
-		if (m_libraries->PrepareStage(job.key, job.stages, false)) return;
+		if (m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
 		if (const auto ticket = state.Admit(stop, stage->spirv_words, true)) {
-			(void)m_libraries->PrepareStage(job.key, job.stages, true);
+			(void)m_libraries->PrepareStage(job.key, job.stages, job.native, true);
 		}
 	});
 }

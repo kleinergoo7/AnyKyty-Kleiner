@@ -815,7 +815,50 @@ void LibraryLayoutKeysFollowTheirOwnStage() {
 
 }
 
+void StageLibraryStatesFollowTheRecordedPipelines() {
+    const auto recorded = [](bool clip, vk::PolygonMode polygon, uint32_t samples, bool coverage) {
+        GraphicsPipelineKey key {};
+        key.static_params.depth_clip_enable        = clip;
+        key.static_params.polygon_mode             = polygon;
+        key.static_params.samples                  = samples;
+        key.static_params.alpha_to_coverage_enable = coverage;
+        return key;
+    };
+    std::vector<GraphicsPipelineKey> keys;
+    for (int i = 0; i < 70; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 1, false));
+    for (int i = 0; i < 20; i++) keys.push_back(recorded(false, vk::PolygonMode::eFill, 1, false));
+    for (int i = 0; i < 8; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true));
+    keys.push_back(recorded(false, vk::PolygonMode::eLine, 1, true));
+    keys.push_back(recorded(true, vk::PolygonMode::ePoint, 1, false));
+    const auto states = ChooseStageLibraryStates(keys);
+    Require(states.pre_rasterization.size() == 3, "the rasterization states over the share were not all kept");
+    Require(states.pre_rasterization[0].static_params.depth_clip_enable &&
+                states.pre_rasterization[0].static_params.polygon_mode == vk::PolygonMode::eFill,
+            "the most recorded rasterization state is not first");
+    Require(!states.pre_rasterization[1].static_params.depth_clip_enable,
+            "the second rasterization state is not the second most recorded");
+    Require(states.pre_rasterization[2].static_params.polygon_mode == vk::PolygonMode::eLine,
+            "the third rasterization state is not the third most recorded");
+    Require(states.fragment.size() == 2, "the fragment states over the share were not kept");
+    Require(states.fragment[0].static_params.samples == 1 && !states.fragment[0].static_params.alpha_to_coverage_enable,
+            "the most recorded fragment state is not first");
+    Require(states.fragment[1].static_params.samples == 4 && states.fragment[1].static_params.alpha_to_coverage_enable,
+            "the second fragment state is not the second most recorded");
+    const auto rare = ChooseStageLibraryStates(std::vector<GraphicsPipelineKey>(
+        {recorded(true, vk::PolygonMode::eFill, 1, false), recorded(true, vk::PolygonMode::eFill, 1, false)}));
+    Require(rare.pre_rasterization.size() == 1 && rare.fragment.size() == 1, "a single recorded state was not kept alone");
+    std::vector<GraphicsPipelineKey> spread(200, recorded(true, vk::PolygonMode::eFill, 1, false));
+    spread.push_back(recorded(false, vk::PolygonMode::eFill, 2, false));
+    const auto thin = ChooseStageLibraryStates(spread);
+    Require(thin.pre_rasterization.size() == 1 && thin.fragment.size() == 1, "a state under the share was kept");
+    const auto none = ChooseStageLibraryStates({});
+    Require(none.pre_rasterization.size() == 1 && none.fragment.size() == 1 &&
+                none.pre_rasterization[0].static_params.depth_clip_enable && none.fragment[0].static_params.samples == 1,
+            "without recorded pipelines the default state is not prepared");
+}
+
 int main() {
+    StageLibraryStatesFollowTheRecordedPipelines();
     FragmentResourcesMoveToTheirOwnSet();
     LibraryLayoutKeysFollowTheirOwnStage();
     HealthyPlanRoundTrips();

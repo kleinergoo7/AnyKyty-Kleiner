@@ -10,6 +10,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <map>
+#include <tuple>
 #include <fmt/format.h>
 #include <ranges>
 #include <string_view>
@@ -209,6 +211,47 @@ void PipelineLibraries::Stop() {
 
 bool PipelineLibraries::Eligible(const Stages& stages) {
 	return stages[0] != nullptr && stages[3] != nullptr;
+}
+
+StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded) {
+	using Raster   = std::tuple<bool, bool, uint32_t, bool, uint32_t>;
+	using Fragment = std::tuple<uint32_t, bool, bool>;
+	std::map<Raster, size_t>   raster;
+	std::map<Fragment, size_t> fragment;
+	for (const auto& key: recorded) {
+		const auto& params = key.static_params;
+		raster[{params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
+		        static_cast<uint32_t>(params.polygon_mode)}]++;
+		fragment[{params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable}]++;
+	}
+	const auto ranked = [&](const auto& counts, size_t kept) {
+		using Entry = std::pair<typename std::decay_t<decltype(counts)>::key_type, size_t>;
+		std::vector<Entry> entries(counts.begin(), counts.end());
+		std::ranges::stable_sort(entries, std::ranges::greater {}, &Entry::second);
+		std::vector<typename Entry::first_type> chosen;
+		for (const auto& [state, count]: entries) {
+			if (chosen.size() == kept || (!chosen.empty() && count * StageLibraryStates::MinimumShare < recorded.size())) {
+				break;
+			}
+			chosen.push_back(state);
+		}
+		return chosen;
+	};
+	StageLibraryStates states;
+	for (const auto& state: ranked(raster, StageLibraryStates::PreRasterizationKept)) {
+		auto&    params  = states.pre_rasterization.emplace_back().static_params;
+		uint32_t polygon = 0;
+		std::tie(params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
+		         polygon)   = state;
+		params.polygon_mode = static_cast<vk::PolygonMode>(polygon);
+	}
+	for (const auto& state: ranked(fragment, StageLibraryStates::FragmentKept)) {
+		auto& params = states.fragment.emplace_back().static_params;
+		std::tie(params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable) = state;
+	}
+	if (states.pre_rasterization.empty()) states.pre_rasterization.emplace_back();
+	if (states.fragment.empty()) states.fragment.emplace_back();
+	return states;
 }
 
 std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
@@ -594,13 +637,13 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 	return done;
 }
 
-bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool compile) {
+bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile) {
 	const bool fragment = stages[3] != nullptr;
 	if (fragment == (stages[0] != nullptr) || key.static_params.patch_control_points != 0) {
 		return true;
 	}
 	const auto part   = fragment ? PipelineLibraryPart::FragmentShader : PipelineLibraryPart::PreRasterization;
-	const auto layout = LibraryLayout(part, stages, false);
+	const auto layout = LibraryLayout(part, stages, native);
 	if (layout == nullptr) {
 		return true;
 	}
@@ -608,7 +651,7 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 		m_stage_requested[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
 	}
 	auto       part_key = PartKey(part, key, stages, layout);
-	const auto library  = Request(part, std::string(part_key), key, stages, false, layout, false, Origin::Recorded);
+	const auto library  = Request(part, std::string(part_key), key, stages, native, layout, false, Origin::Recorded);
 	return BuildRecorded(library, part_key, compile);
 }
 
