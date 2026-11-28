@@ -963,6 +963,8 @@ private:
 	                               const std::array<const ShaderModule*, 4>& stages, bool allow_link = true);
 	bool CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                                const std::array<const ShaderModule*, 4>& stages);
+	Pipeline* LinkReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
+	                                    const HW::Shader& shaders, uint64_t shader_hash);
 	void ApplyOptimizedPipelines();
 
 	struct ChainJob;

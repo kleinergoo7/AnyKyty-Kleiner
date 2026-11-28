@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -74,17 +75,19 @@ int main(int argc, char** argv) {
 	bool                     gate             = false;
 	size_t                   list             = 0;
 	std::vector<std::string> logs;
+	std::vector<std::string> sessions;
 	std::vector<std::string> paths;
 	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], "--all-generic-only") == 0) all_generic_only = true;
 		else if (std::strcmp(argv[i], "--gate") == 0) gate = true;
 		else if (std::strcmp(argv[i], "--list") == 0 && i + 1 < argc) list = std::stoul(argv[++i]);
 		else if (std::strcmp(argv[i], "--log") == 0 && i + 1 < argc) logs.emplace_back(argv[++i]);
+		else if (std::strcmp(argv[i], "--session") == 0 && i + 1 < argc) sessions.emplace_back(argv[++i]);
 		else paths.emplace_back(argv[i]);
 	}
 	if (paths.size() < 2) {
 		std::fprintf(stderr, "usage: kyty_graphics_bench <store.code> <manifest.kpm>... [--all-generic-only] [--gate] "
-		                     "[--list N] [--log stderr.log]...\n");
+		                     "[--list N] [--log stderr.log]... [--session recorded.kpm]...\n");
 		return 2;
 	}
 	const auto store = ReadAll(paths.front().c_str());
@@ -245,6 +248,75 @@ int main(int argc, char** argv) {
 	std::printf("this is a lower bound: it does not model the sampler and image budgets, specialization_does_not_fit, "
 	            "mesh shading being off, module or pipeline creation failures, nor exact variants that no manifest "
 	            "records yet\n");
+
+	std::vector<ShaderModule> fake;
+	const auto                modules_of = [&](const ManifestPipeline& pipeline, GraphicsPipelineKey& key) {
+		if (fake.size() < all.modules.size()) {
+			const auto first = fake.size();
+			fake.resize(all.modules.size());
+			for (size_t i = first; i < fake.size(); ++i) {
+				fake[i].id                                = i + 1;
+				fake[i].info.stage                        = all.modules[i].stage;
+				fake[i].info.bindings.generic_graphics    = all.modules[i].generic_graphics;
+			}
+		}
+		std::array<const ShaderModule*, 4> stages {};
+		key = pipeline.key;
+		for (size_t slot = 0; slot < 4; ++slot) {
+			const auto stage    = pipeline.stages[slot];
+			stages[slot]        = stage != ManifestNoStage ? &fake[stage] : nullptr;
+			key.stage_ids[slot] = stage != ManifestNoStage ? stage + 1u : 0u;
+		}
+		return stages;
+	};
+	std::map<std::array<uint32_t, 4>, uint64_t> layouts;
+	const auto layout_of = [&](const ManifestPipeline& pipeline) {
+		const auto id = layouts.try_emplace(pipeline.stages, layouts.size() + 1).first->second;
+		return vk::PipelineLayout(reinterpret_cast<VkPipelineLayout>(static_cast<uintptr_t>(id)));
+	};
+	std::unordered_set<GraphicsPipelineKey, PipelineCache::GraphicsPipelineKeyHash> startup_keys;
+	std::unordered_set<std::string> pre_rasterization, fragment_shader;
+	uint32_t                        wanting = 0;
+	for (const auto& pipeline: all.pipelines) {
+		if (!prepared.contains(ManifestPipelineIdentity(pipeline))) continue;
+		GraphicsPipelineKey key {};
+		const auto          stages = modules_of(pipeline, key);
+		startup_keys.insert(key);
+		if (!RecordedLibrariesWanted(stages)) continue;
+		++wanting;
+		const auto layout = layout_of(pipeline);
+		pre_rasterization.insert(LibraryPartKey(PipelineLibraryPart::PreRasterization, key, stages, layout));
+		fragment_shader.insert(LibraryPartKey(PipelineLibraryPart::FragmentShader, key, stages, layout));
+	}
+	std::printf("startup libraries ahead: %u generic or mixed pipelines need %zu pre-rasterization and %zu fragment "
+	            "shader libraries (layout counted per stage set, an upper bound)\n",
+	            wanting, pre_rasterization.size(), fragment_shader.size());
+	for (const auto& path: sessions) {
+		PipelineManifest loaded;
+		if (!LoadManifest(ReadAll(path.c_str()), loaded)) {
+			std::fprintf(stderr, "%s does not load\n", path.c_str());
+			return 3;
+		}
+		MergeLoadedManifest(all, module_index, pipeline_index, mixed_float_modes, loaded, true, {});
+		uint32_t fresh = 0, linked = 0, pr_only = 0, fs_only = 0;
+		std::unordered_set<GraphicsPipelineKey, PipelineCache::GraphicsPipelineKeyHash> seen;
+		for (const auto& pipeline: loaded.pipelines) {
+			GraphicsPipelineKey key {};
+			const auto          stages = modules_of(pipeline, key);
+			if (!RecordedLibrariesWanted(stages) || startup_keys.contains(key) || !seen.insert(key).second) continue;
+			++fresh;
+			const auto layout = layout_of(pipeline);
+			const bool pr = pre_rasterization.contains(LibraryPartKey(PipelineLibraryPart::PreRasterization, key, stages, layout));
+			const bool fs = fragment_shader.contains(LibraryPartKey(PipelineLibraryPart::FragmentShader, key, stages, layout));
+			linked += pr && fs;
+			pr_only += pr && !fs;
+			fs_only += fs && !pr;
+		}
+		std::printf("session %s: %u generic or mixed render states not prepared at startup; %u find both their "
+		            "pre-rasterization and fragment shader libraries built at startup (a link only), %u only the "
+		            "pre-rasterization one, %u only the fragment shader one, %u neither\n",
+		            path.c_str(), fresh, linked, pr_only, fs_only, fresh - linked - pr_only - fs_only);
+	}
 
 	if (!logs.empty()) {
 		const std::regex wait(R"(\[kyty-gpl\] stall ([0-9.]+) s (graphics-\S+) 0x([0-9a-f]{16}).* cause=(\S+))");

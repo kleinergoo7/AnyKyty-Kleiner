@@ -691,6 +691,74 @@ void SpeculationCoveredByRequestedLibraries() {
             "libraries of another sample count covered a speculation");
 }
 
+
+void RecordedGenericPipelinesServeNewOutputStates() {
+    ShaderModule vertex;
+    ShaderModule pixel;
+    ShaderModule generic_vertex;
+    ShaderModule generic_pixel;
+    vertex.id = 1;
+    pixel.id = 2;
+    generic_vertex.id = 3;
+    generic_pixel.id = 4;
+    vertex.info.stage = generic_vertex.info.stage = ShaderType::Vertex;
+    pixel.info.stage = generic_pixel.info.stage = ShaderType::Pixel;
+    generic_vertex.info.bindings.generic_graphics = true;
+    generic_pixel.info.bindings.generic_graphics = true;
+    Require(!RecordedLibrariesWanted({&vertex, nullptr, nullptr, &pixel}),
+            "an exact recorded pipeline asked for libraries ahead");
+    Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, &generic_pixel}),
+            "a generic recorded pipeline did not ask for its libraries");
+    Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, &pixel}) &&
+                RecordedLibrariesWanted({&vertex, nullptr, nullptr, &generic_pixel}),
+            "a mixed recorded pipeline did not ask for its libraries");
+    Require(!RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, nullptr}),
+            "a recorded pipeline without a pixel stage asked for libraries it cannot link");
+
+    const std::array<const ShaderModule*, 4> stages {&generic_vertex, nullptr, nullptr, &pixel};
+    HW::Context context;
+    const HW::UserConfig user_config;
+    GraphicsPipelineKey recorded {};
+    recorded.stage_ids = {3, 0, 0, 2};
+    recorded.static_params = LibraryStaticParameters(context, user_config, false, {}, true, false);
+    recorded.rendering.color_count = 1;
+    recorded.rendering.color_formats[0] = vk::Format::eR8G8B8A8Unorm;
+    recorded.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+    recorded.static_params.color_mask[0] = 0xf;
+    std::unordered_map<std::string, int> pre_rasterization;
+    std::unordered_map<std::string, int> fragment_shader;
+    pre_rasterization.emplace(LibraryPartKey(PipelineLibraryPart::PreRasterization, recorded, stages, nullptr), 0);
+    fragment_shader.emplace(LibraryPartKey(PipelineLibraryPart::FragmentShader, recorded, stages, nullptr), 0);
+
+    auto output = recorded;
+    output.rendering.color_count = 2;
+    output.rendering.color_formats[1] = vk::Format::eR16G16B16A16Sfloat;
+    output.rendering.depth_format = vk::Format::eD32Sfloat;
+    output.static_params.color_mask[0] = 0x7;
+    output.static_params.blend_enable[0] = true;
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, output, stages, nullptr),
+            "the recorded libraries do not serve new targets and blending of the same shaders");
+    auto input = recorded;
+    input.static_params.topology = vk::PrimitiveTopology::eTriangleStrip;
+    input.vertex_input.binding_count = 1;
+    input.vertex_input.bindings[0] = {.stride = 32, .instance = 0};
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, input, stages, nullptr),
+            "the recorded libraries do not serve a new vertex input of the same shaders");
+    auto clipped = recorded;
+    clipped.static_params.depth_clip_enable = !clipped.static_params.depth_clip_enable;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, clipped, stages, nullptr),
+            "the recorded libraries served another rasterization");
+    auto sampled = recorded;
+    sampled.static_params.samples = 4;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
+            "the recorded libraries served another sample count");
+    auto other_pixel = recorded;
+    other_pixel.stage_ids[3] = 4;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, other_pixel,
+                                   {&generic_vertex, nullptr, nullptr, &generic_pixel}, nullptr),
+            "the recorded libraries served another pixel shader");
+}
+
 }
 
 int main() {
@@ -706,6 +774,7 @@ int main() {
     GenericSelectedCandidates();
     GenericScalarTableHeap();
     SpeculationCoveredByRequestedLibraries();
+    RecordedGenericPipelinesServeNewOutputStates();
     TableGraphicsModuleRoundTrips();
     NativeGraphicsRequiresExactTableStages();
     StoredComputeModuleSelection();

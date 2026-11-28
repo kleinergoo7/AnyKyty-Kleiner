@@ -1072,7 +1072,8 @@ public:
 		return result;
 	}
 
-	vk::Pipeline CreateLibrary(vk::PipelineLayout layout, PipelineLibraryPart part) {
+	vk::Pipeline CreateLibrary(vk::PipelineLayout layout, PipelineLibraryPart part, vk::PipelineCache cache,
+	                           vk::PipelineCreateFlags extra) {
 		if (m_missing) return {};
 		using Flag = vk::GraphicsPipelineLibraryFlagBitsEXT;
 		vk::GraphicsPipelineLibraryCreateInfoEXT library {};
@@ -1130,10 +1131,10 @@ public:
 			    {Hash(0), Hash(1), Hash(2), Hash(3)});
 			const auto build = [&](vk::PipelineCreateFlags flags) {
 				create.flags = flags;
-				return MemoryTelemetry::Create(m_graphics.device, nullptr, create, handle);
+				return MemoryTelemetry::Create(m_graphics.device, cache, create, handle);
 			};
 			result = CreateAuditedPipeline(m_graphics, "graphics_library", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
-			                               create.flags, handle, build);
+			                               create.flags | extra, handle, build);
 		}
 		return result == vk::Result::eSuccess ? handle : vk::Pipeline {};
 	}
@@ -1228,10 +1229,11 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
 vk::Pipeline CreateGraphicsPipelineLibrary(GraphicContext& graphics, vk::PipelineLayout layout,
                                            bool, const GraphicsPipelineKey& key,
                                            const std::array<const ShaderModule*, 4>& stages,
-                                           PipelineLibraryPart                         part) {
+                                           PipelineLibraryPart part, vk::PipelineCache cache,
+                                           vk::PipelineCreateFlags flags) {
 	GraphicsPipelineState state(graphics, key, stages,
 	                            part == PipelineLibraryPart::PreRasterization);
-	return state.CreateLibrary(layout, part);
+	return state.CreateLibrary(layout, part, cache, flags);
 }
 
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,

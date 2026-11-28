@@ -476,6 +476,13 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 					              "are created again from the cache at first use",
 					              released);
 				}
+				if (m_libraries != nullptr) {
+					if (const auto released = m_libraries->ReleaseUnused(std::chrono::minutes(1)); released != 0) {
+						PrecompileLog("[kyty-heap-trim] released {} pipeline libraries not linked in the last minute; "
+						              "they come back from the driver cache at a draw",
+						              released);
+					}
+				}
 				const auto start = Clock::now();
 				if (const auto trim = Common::TrimUnusedHeap()) {
 					PrecompileLog("[kyty-heap-trim] available={} malloc_free={} rss_before={} rss_after={} elapsed_ms={}",

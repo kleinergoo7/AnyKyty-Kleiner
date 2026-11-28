@@ -5,6 +5,7 @@
 
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -43,7 +44,8 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
 vk::Pipeline CreateGraphicsPipelineLibrary(GraphicContext& graphics, vk::PipelineLayout layout,
                                            bool native_bindings, const GraphicsPipelineKey& key,
                                            const std::array<const ShaderModule*, 4>& stages,
-                                           PipelineLibraryPart                         part);
+                                           PipelineLibraryPart part, vk::PipelineCache cache = nullptr,
+                                           vk::PipelineCreateFlags flags = {});
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
                                   const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries);
 
@@ -53,6 +55,12 @@ void PlaceBackgroundCompileThread(bool low_priority);
 
 [[nodiscard]] std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
                                          const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout);
+
+[[nodiscard]] inline bool RecordedLibrariesWanted(const std::array<const ShaderModule*, 4>& stages) {
+	return stages[0] != nullptr && stages[3] != nullptr && std::ranges::any_of(stages, [](const ShaderModule* stage) {
+		       return stage != nullptr && stage->info.bindings.generic_graphics;
+	       });
+}
 
 template <typename Parts>
 [[nodiscard]] bool LibraryStateRequested(const Parts& pre_rasterization, const Parts& fragment_shader,
@@ -72,11 +80,16 @@ public:
 	~PipelineLibraries();
 	KYTY_CLASS_NO_COPY(PipelineLibraries);
 
+	static constexpr size_t RecordedKept = 6144;
+
 	[[nodiscard]] static bool Eligible(const Stages& stages);
 	bool Link(PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key, const Stages& stages,
 	          bool ready_only = false);
+	[[nodiscard]] bool Linkable(const GraphicsPipelineKey& key, const Stages& stages);
 	void Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
+	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
+	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
 	                    const Stages& stages);
 	[[nodiscard]] uint64_t OptimizedReady() const {
@@ -97,12 +110,17 @@ private:
 		vk::PipelineLayout  layout = nullptr;
 	};
 
+	enum class Origin : uint8_t { Link, Ahead, Recorded };
+	enum class BuildMode : uint8_t { Compile, Cached, RecordedCompile, RecordedCached };
+
 	std::shared_ptr<Library> Request(PipelineLibraryPart part, std::string&& key,
 	                                 const GraphicsPipelineKey& pipeline_key, const Stages& stages,
-	                                 bool native, vk::PipelineLayout layout, bool urgent, bool ahead);
+	                                 bool native, vk::PipelineLayout layout, bool urgent, Origin origin);
 	vk::Pipeline             Await(const std::shared_ptr<Library>& library);
 	void                     BuildIfQueued(const std::shared_ptr<Library>& library);
-	void                     Build(const std::shared_ptr<Library>& library);
+	bool                     Build(const std::shared_ptr<Library>& library, BuildMode mode = BuildMode::Compile);
+	bool                     ReadyFromCache(const std::shared_ptr<Library>& library);
+	bool                     BuildRecorded(const std::shared_ptr<Library>& library, bool compile);
 	bool                     SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native,
 	                                            vk::PipelineLayout layout);
 	vk::PipelineLayout       LibraryLayout(const std::string& key, const GraphicsPipelineKey& pipeline_key,
@@ -145,6 +163,16 @@ private:
 	std::atomic<int64_t>                 m_last_link {0};
 	std::atomic<bool>                    m_active {false};
 	std::atomic<uint64_t>                m_built_ahead {0};
+	std::array<std::atomic<uint64_t>, 2> m_recorded_cached {};
+	std::array<std::atomic<uint64_t>, 2> m_recorded_compiled {};
+	std::array<std::atomic<uint64_t>, 2> m_recorded_compile_ns {};
+	std::atomic<uint64_t>                m_recorded_cache_ns {0};
+	std::atomic<uint64_t>                m_recorded_used {0};
+	std::atomic<uint64_t>                m_recorded_over {0};
+	std::atomic<uint64_t>                m_from_cache {0};
+	std::atomic<uint64_t>                m_from_cache_ns {0};
+	std::atomic<uint64_t>                m_released {0};
+	size_t                               m_recorded_kept = 0;
 };
 
 }

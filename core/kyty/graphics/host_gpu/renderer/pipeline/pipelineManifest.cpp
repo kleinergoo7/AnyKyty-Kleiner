@@ -1372,6 +1372,11 @@ void PipelineCache::StopManifestAdmission() {
 }
 
 void PipelineCache::FlushManifestRecording() {
+#if defined(ANYPS5_KYTY)
+	if (m_libraries != nullptr) {
+		m_libraries->LogStats();
+	}
+#endif
 	if (m_manifest == nullptr) {
 		return;
 	}
@@ -3686,17 +3691,34 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	const auto what     = fmt::format("pipeline {:016x}", key_hash);
 	bool cache_hit = false;
 	bool admitted  = true;
+#if defined(ANYPS5_KYTY)
+	const bool libraries = m_libraries != nullptr && RecordedLibrariesWanted(stages);
+#endif
 	const bool ran = RunDroppable(state.dropped, from_assets, stages[0]->info.shader_hash,
 	                              key_hash, what, [&] {
-#if defined(ANYPS5_KYTY)
-		cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, false);
-		if (cache_hit) return;
-#endif
 		size_t words = 0;
 		for (const auto* stage: stages) words += stage != nullptr ? stage->spirv_words : 0;
+#if defined(ANYPS5_KYTY)
+		const auto prepare_libraries = [&](bool holds_ticket) {
+			if (!libraries || m_libraries->PrepareRecorded(key, stages, false)) return;
+			if (holds_ticket) {
+				(void)m_libraries->PrepareRecorded(key, stages, true);
+			} else if (const auto ticket = state.Admit(stop, words, true)) {
+				(void)m_libraries->PrepareRecorded(key, stages, true);
+			}
+		};
+		cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, false);
+		if (cache_hit) {
+			prepare_libraries(false);
+			return;
+		}
+#endif
 		const auto ticket = state.Admit(stop, words, true);
 		admitted          = static_cast<bool>(ticket);
 		if (admitted) CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+#if defined(ANYPS5_KYTY)
+		if (admitted) prepare_libraries(true);
+#endif
 	}) && admitted;
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created) {
