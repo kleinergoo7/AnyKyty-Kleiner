@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -71,15 +72,32 @@ bool ReadMemory(void*, uint64_t address, std::span<uint32_t> values) {
 	return true;
 }
 
+struct Instruction {
+	uint32_t              op = 0;
+	std::vector<uint32_t> words;
+};
+
 struct Function {
 	std::string                     name;
+	std::vector<Instruction>        body;
 	std::map<uint32_t, uint32_t>    ops;
 	std::vector<std::vector<uint32_t>> switches;
 	std::vector<uint32_t>           switch_merges;
 	std::vector<uint32_t>           merges;
 };
 
+std::map<uint32_t, uint32_t> g_constants;
+uint32_t                     g_u64_type = 0;
+
 std::vector<Function> Functions(const std::vector<uint32_t>& spirv) {
+	g_constants.clear();
+	for (size_t at = 5; at < spirv.size();) {
+		const auto count = spirv[at] >> 16u;
+		if (count == 0) break;
+		if ((spirv[at] & 0xffffu) == 43u && count == 4u) g_constants[spirv[at + 2]] = spirv[at + 3];
+		if ((spirv[at] & 0xffffu) == 21u && spirv[at + 2] == 64u && spirv[at + 3] == 0u) g_u64_type = spirv[at + 1];
+		at += count;
+	}
 	std::map<uint32_t, std::string> names;
 	std::vector<Function>           functions;
 	Function*                       current = nullptr;
@@ -95,6 +113,8 @@ std::vector<Function> Functions(const std::vector<uint32_t>& spirv) {
 			current = nullptr;
 		} else if (current != nullptr) {
 			current->ops[op]++;
+			current->body.push_back({op, std::vector<uint32_t>(spirv.begin() + static_cast<std::ptrdiff_t>(at + 1),
+			                                                   spirv.begin() + static_cast<std::ptrdiff_t>(at + count))});
 			if (op == 251) {
 				current->switches.emplace_back(spirv.begin() + static_cast<std::ptrdiff_t>(at + 1),
 				                               spirv.begin() + static_cast<std::ptrdiff_t>(at + count));
@@ -157,6 +177,34 @@ void CheckBdaLoad(const Function& function, const std::string& program) {
 	                                        std::to_string(function.merges.size()) + ")");
 	Check(function.ops.count(245) == 1u && function.ops.at(245) == 1u, what + " merges only the miss path value");
 	Check(function.ops.count(251) == 0u, what + " has no switch");
+	std::map<uint32_t, const Instruction*> defs;
+	for (const auto& inst: function.body) {
+		if (inst.words.size() >= 2u) defs[inst.words[1]] = &inst;
+	}
+	const auto def = [&](uint32_t id, uint32_t op) -> const Instruction* {
+		const auto found = defs.find(id);
+		return found != defs.end() && found->second->op == op ? found->second : nullptr;
+	};
+	std::set<uint32_t> address_conditions;
+	for (const auto& inst: function.body) {
+		if (inst.op == 169u && inst.words[0] == g_u64_type) address_conditions.insert(inst.words[2]);
+	}
+	uint32_t marks = 0;
+	for (const auto& inst: function.body) {
+		if (inst.op != 241u) continue;
+		marks++;
+		const auto* chain = def(inst.words[2], 65u);
+		const auto* add   = chain != nullptr && chain->words.size() == 5u ? def(chain->words[4], 128u) : nullptr;
+		const Instruction* select = nullptr;
+		for (size_t k = 2; add != nullptr && k < 4u && select == nullptr; k++) select = def(add->words[k], 169u);
+		const bool polarity = select != nullptr && g_constants.contains(select->words[3]) && g_constants.contains(select->words[4]) &&
+		                      g_constants[select->words[3]] == BufferCache::USE_BITMAP_OFFSET / 4u &&
+		                      g_constants[select->words[4]] == BufferCache::FAULT_BITMAP_OFFSET / 4u;
+		Check(polarity, what + " marks the use bit of a ready block and the fault bit of a missing one");
+		Check(select != nullptr && address_conditions.contains(select->words[2]),
+		      what + " chooses the bitmap on the condition that chooses the mirror address");
+	}
+	Check(marks == 1u, what + " marks use and fault bits with one atomic (" + std::to_string(marks) + ")");
 }
 
 void CheckConversion(const Function& function, const std::string& program) {
