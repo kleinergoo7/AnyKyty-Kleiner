@@ -60,7 +60,8 @@ struct TextureDescDerivation {
 		vk::ImageView           view            = nullptr;
 		uint64_t                image_set_epoch = 0;
 		ImageLookupState        state;
-		bool                    valid = false;
+		uint64_t                revision = 0;
+		bool                    valid    = false;
 	};
 	Found found;
 };
@@ -269,6 +270,8 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
+	PreparedBindings& ComputeBindings(const ShaderStageRuntime& runtime);
+	PreparedBindings& GraphicsStageBindings(const ShaderStageRuntime& runtime);
 	void FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0);
 	void                           RebindImages(PreparedBindings& bindings);
@@ -310,11 +313,6 @@ private:
 
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
-
-	struct GraphicsBindings {
-		std::array<PreparedBindings, 3> vertex;
-		PreparedBindings                pixel;
-	};
 
 	struct TableElementResolution {
 		uint64_t       prepared_stamp = 0;
@@ -453,11 +451,13 @@ private:
 		bool                                 valid = false;
 		vk::DescriptorSet                    slot_set;
 		bool                                 slot_set_current = false;
+		uint64_t                             slot_set_descriptors = 0;
 		struct RingSet {
 			vk::DescriptorSet       set;
 			vk::DescriptorSetLayout layout;
 			uint64_t                tick    = 0;
 			uint64_t                version = 0;
+			uint64_t                descriptors = 0;
 		};
 		std::vector<RingSet>                 ring;
 		uint64_t                             slot_version   = 1;
@@ -484,6 +484,7 @@ private:
 	                     TableBindingState& state, PreparedBindings& prepared, uint64_t stamp);
 	void DropUnusedTableElements(TableBindingState& state, PreparedBindings& prepared);
 	void FinishTableBindings(TableBindingState& state, const PreparedBindings& prepared);
+	[[nodiscard]] static size_t TableStateBytes(const TableBindingState& state);
 	void UnpinTableBindings(TableBindingState& state);
 	void RebindReusedTables(PreparedBindings& prepared);
 
@@ -503,6 +504,7 @@ private:
 	std::unordered_map<TextureDescKey, TextureDescDerivation, TextureDescKeyHash> m_texture_descs;
 	bool m_clear_texture_descs = false;
 	uint64_t m_texture_descs_generation = 1;
+	uint64_t m_texture_lookup_revision  = 0;
 
 	uint64_t                           m_draw_resource_key = 0;
 	std::unique_ptr<DrawTemplateTable> m_draw_templates;
@@ -639,11 +641,20 @@ private:
 	};
 
 	RenderContext&                        m_context;
-	GraphicsBindings                     m_graphics_bindings;
 	DrawTargets                           m_targets;
 	DrawTargets*                          m_draw_targets = &m_targets;
 	PipelineCache::Pipeline*              m_prepared_graphics_pipeline = nullptr;
-	PreparedBindings                     m_compute_bindings;
+	struct BindingSet {
+		PreparedBindings bindings;
+		const void*      program = nullptr;
+		uint64_t         key     = 0;
+		uint64_t         used    = 0;
+	};
+	static constexpr size_t              BindingSetKeptImages = 1024;
+	std::array<BindingSet, 8>            m_compute_binding_sets;
+	std::array<BindingSet, 16>           m_graphics_binding_sets;
+	uint64_t                             m_binding_set_clock = 0;
+	PreparedBindings& PooledBindings(std::span<BindingSet> sets, const ShaderStageRuntime& runtime);
 	std::shared_ptr<RayTracingCheck>     m_rt_check;
 	std::shared_ptr<WaveSplitCheck>      m_split_check;
 	std::shared_ptr<WaveSplitCheck>      m_generic_check;
@@ -665,8 +676,10 @@ private:
 	size_t                                m_table_element_count = 0;
 	TableStats                            m_table_stats;
 	uint64_t                              m_table_prepare_stamp   = 0;
+	uint64_t                              m_table_reset_stamp     = 0;
 	std::vector<vk::DescriptorImageInfo>  m_table_image_infos;
 	std::unordered_map<const void*, TableBindingState> m_table_states;
+	size_t                                              m_table_state_bytes = 0;
 	std::vector<std::pair<uint64_t, uint64_t>>         m_table_changes;
 	std::vector<TableBindingState::PageSpan>           m_table_spans;
 	std::vector<uint32_t>                              m_table_remap;

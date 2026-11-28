@@ -780,6 +780,7 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info) {
 	                           (!program.generic_graphics && std::ranges::any_of(info.images, [&](const ImageResource& image) {
 		                           return uses_mapping(image) && image.indirect_mapping_offset != RuntimeImageBank;
 	                           })) ||
+	                           std::ranges::any_of(info.images, &ImageResource::heap) ||
 	                           std::ranges::any_of(info.samplers, uses_mapping) ||
 	                           std::ranges::any_of(info.images, [](const ImageResource& image) {
 		                           return image.table_capacity != 0u;

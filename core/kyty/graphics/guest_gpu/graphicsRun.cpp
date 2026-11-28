@@ -1102,6 +1102,7 @@ static const char* OperationName(GpuOperationKind kind) {
 
 void CommandProcessor::Execute(GpuOperation& operation) {
 	EXIT_IF(operation.processor != this);
+	m_renderer.GetBufferCache().PaceGuestMirror();
 	StallSnapshot::NoteOperation(GetScheduler().CurrentTick(), OperationName(operation.kind),
 	                             static_cast<uint32_t>(m_interrupt_event_id), operation.submit_id);
 	if (operation.scout_sequence != 0 && Scout::Running()) Scout::EnterSubmission(operation.scout_sequence);

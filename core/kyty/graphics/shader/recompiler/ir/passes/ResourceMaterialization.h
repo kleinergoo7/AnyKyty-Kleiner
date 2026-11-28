@@ -88,7 +88,8 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
                                   ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                                   std::span<const ResourceSpecialization* const> known = {});
 
-bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal = nullptr);
+bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal = nullptr,
+                          std::span<const uint32_t> recorded_tables = {});
 bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runtime, ResourceSnapshot& snapshot,
                                 ResourceSpecialization& live, const ResourceSpecialization& generic);
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
@@ -217,6 +218,7 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
 
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization);
 
+bool     ImageDescriptorIsNull(const DescriptorValue& descriptor);
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value);
 ImageResource ImageTableHeapProfile(const ImageResource& root, bool skip_degamma);
 uint32_t ImageTableHeapKind(const ImageResource& profile, DescriptorValue& value);

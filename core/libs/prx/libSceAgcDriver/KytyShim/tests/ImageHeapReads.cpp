@@ -58,6 +58,39 @@ struct ImageHeapReadsTestAccess {
 	static void Relax(GraphicContext& graphics) { graphics.m_memory_override_enabled = false; }
 	static bool Crowded(const ImageHeap& heap) { return heap.m_crowded; }
 	static void MarkRead(ImageHeap& heap, uint32_t slot) { heap.m_read_stamps.Mark(slot); }
+	static void Fill(ImageHeap& heap, CommandBuffer& command) { heap.RecordFills(command); }
+	static void AdmitLate(ImageHeap& heap, const ImageHeapSlots::Miss& miss) { heap.AdmitLate(miss); }
+	static const ImageHeap::View* ViewOf(const ImageHeap& heap, uint64_t slots) {
+		for (const auto& memory: heap.m_memories) {
+			for (const auto& view: memory->views) {
+				if (view->buffer != nullptr && view->buffer->BufferDeviceAddress() == slots) return view.get();
+			}
+		}
+		return nullptr;
+	}
+	static bool Overflowed(const ImageHeap& heap, uint64_t slots) {
+		const auto* view = ViewOf(heap, slots);
+		return view != nullptr && view->overflowed;
+	}
+	static bool LateMiss(const ImageHeap& heap, uint64_t slots, uint64_t guest, const ShaderRecompiler::IR::DescriptorValue& value,
+	                     ImageHeapSlots::Miss& miss) {
+		const auto* view = ViewOf(heap, slots);
+		if (view == nullptr) return false;
+		std::copy_n(value.dwords.begin(), miss.words.size(), miss.words.begin());
+		miss.profile = view->shape.profile;
+		miss.shape   = view->shape.id;
+		miss.guest   = guest;
+		return true;
+	}
+	static const Buffer* SlotBuffer(const ImageHeap& heap, uint64_t address) {
+		if (heap.m_null_slots != nullptr && heap.m_null_slots->BufferDeviceAddress() == address) return heap.m_null_slots.get();
+		for (const auto& memory: heap.m_memories) {
+			for (const auto& view: memory->views) {
+				if (view->buffer != nullptr && view->buffer->BufferDeviceAddress() == address) return view->buffer.get();
+			}
+		}
+		return nullptr;
+	}
 	static bool Overridden(const GraphicContext& graphics) { return graphics.m_memory_override_enabled; }
 	static bool CanSpill(const GraphicContext& graphics) { return graphics.spill_allocator != nullptr; }
 
@@ -128,11 +161,11 @@ IR::DescriptorValue SquareTexture(uint64_t address, uint32_t side) {
 	return value;
 }
 
-IR::DescriptorValue HeapTexture(uint64_t address) {
+IR::DescriptorValue HeapTexture(uint64_t address, Prospero::BufferFormat format = Prospero::BufferFormat::k8UNorm) {
 	IR::DescriptorValue value {.dword_count = 8u};
 	value.dwords[0] = static_cast<uint32_t>(address >> 8u);
 	value.dwords[1] = static_cast<uint32_t>((address >> 40u) & 0xffu) |
-	                  (static_cast<uint32_t>(Prospero::BufferFormat::k8UNorm) << 20u) | (3u << 30u);
+	                  (static_cast<uint32_t>(format) << 20u) | (3u << 30u);
 	value.dwords[2] = TexelCount - 1u;
 	value.dwords[3] = 0xfacu | (9u << 28u);
 	return value;
@@ -849,6 +882,132 @@ void CheckReads(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	            static_cast<unsigned long long>(heap.Reads().readbacks));
 }
 
+std::vector<uint32_t> SlotWords(CommandScheduler& scheduler, GraphicContext& graphics, const ImageHeap& heap,
+                                uint64_t slots, uint32_t count) {
+	const auto* source = Access::SlotBuffer(heap, slots);
+	if (source == nullptr) return {};
+	const auto bytes = uint64_t {count} * sizeof(uint32_t);
+	Buffer     host(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, bytes);
+	auto&      command = scheduler.Current();
+	command.EndRendering();
+	const vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+	command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1,
+	                                 &barrier, 0, nullptr, 0, nullptr);
+	host.CopyFrom(command, *source, 0, 0, bytes);
+	Wait(scheduler);
+	host.Invalidate(0, bytes);
+	std::vector<uint32_t> words(count);
+	std::memcpy(words.data(), host.Mapped().data(), bytes);
+	return words;
+}
+
+void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	if (!renderer.MapMemory(address, bytes)) {
+		Check(false, "map the texture table into the GPU mirror");
+		return;
+	}
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto& heap    = renderer.GetImageHeap();
+	auto& buffers = renderer.GetBufferCache();
+	RenderExecutorTestAccess::Reset(renderer.GetRenderExecutor());
+
+	const std::array<Prospero::BufferFormat, 2> formats {Prospero::BufferFormat::k8UInt, Prospero::BufferFormat::k8UNorm};
+	std::array<IR::DescriptorValue, 2>          values {};
+	const auto odd = HeapTexture(address + 0x18000u, Prospero::BufferFormat::k11_11_10UNorm);
+	for (const uint64_t table: {address + 0x400u, address + 0x600u}) {
+		Libs::LibKernel::Memory::WriteBacking(table + 32u, odd.dwords.data(), sizeof(odd.dwords));
+		buffers.InvalidateMemory(table + 32u, sizeof(odd.dwords));
+	}
+	for (uint32_t texture = 0; texture < values.size(); ++texture) {
+		const auto base = address + 0x10000u + uint64_t {texture} * 0x4000u;
+		values[texture] = HeapTexture(base, formats[texture]);
+		std::array<uint8_t, TexelCount> texels {};
+		texels.fill(static_cast<uint8_t>(7u + texture));
+		Libs::LibKernel::Memory::WriteBacking(base, texels.data(), TexelCount);
+		buffers.InvalidateMemory(base, TexelCount);
+		for (const uint64_t table: {address, address + 0x200u, address + 0x400u, address + 0x600u}) {
+			if (texture == 1u && table >= address + 0x400u) continue;
+			Libs::LibKernel::Memory::WriteBacking(table + uint64_t {texture} * 32u, values[texture].dwords.data(),
+			                                      sizeof(values[texture].dwords));
+			buffers.InvalidateMemory(table + uint64_t {texture} * 32u, sizeof(values[texture].dwords));
+		}
+	}
+	IR::ImageResource root;
+	root.resource_class = IR::ImageResourceClass::Sampled;
+	root.read           = true;
+	root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const std::array<uint32_t, 3> kinds {3u, 5u, 7u};
+	const std::array<uint32_t, 1> float_only {3u};
+	const IR::ImageHeapRequest    discovered {.base = address, .size = 64u, .step = 32u, .count = 2u, .root = &root};
+	auto                          fixed = discovered;
+	fixed.fixed_kinds                   = kinds;
+	auto narrow                         = discovered;
+	narrow.base                         = address + 0x200u;
+	narrow.fixed_kinds                  = float_only;
+
+	heap.BeginDraw();
+	auto odd_fixed      = fixed;
+	odd_fixed.base      = address + 0x400u;
+	auto odd_discovered = discovered;
+	odd_discovered.base = address + 0x600u;
+	IR::ImageHeapView exact_view, fixed_view, narrow_view, null_view, odd_view;
+	Check(heap.Acquire(discovered, exact_view), "the heap admits a table of a uint and a float texture");
+	Check(heap.Acquire(fixed, fixed_view), "the heap admits the same table with fixed kinds");
+	Check(!heap.Acquire(narrow, narrow_view), "a table with a kind outside the fixed list is refused");
+	Check(heap.Acquire(odd_discovered, odd_view), "a discovered shape reads a texture it cannot type as null");
+	Check(!heap.Acquire(odd_fixed, odd_view), "a fixed shape refuses a texture it cannot type");
+	Check(heap.NullSlots(null_view) && null_view.slot_count == 1u && null_view.slots != 0u,
+	      "the heap hands out an empty slot buffer");
+	Check(exact_view.kinds.size() == 2u && fixed_view.kinds.size() == kinds.size(),
+	      "a fixed shape lists every fixed kind, a discovered shape only the kinds it saw");
+	heap.Rebind(renderer.GetRenderExecutor());
+	auto& command = scheduler.Current();
+	command.EndRendering();
+	Access::Fill(heap, command);
+	Wait(scheduler);
+	const auto exact_table = SlotWords(scheduler, graphics, heap, exact_view.slots, 16u);
+	const auto fixed_table = SlotWords(scheduler, graphics, heap, fixed_view.slots, 16u);
+	const auto null_words  = SlotWords(scheduler, graphics, heap, null_view.slots, 2u);
+	std::vector<uint32_t> exact_words, fixed_words;
+	if (exact_table.size() == 16u && fixed_table.size() == 16u) {
+		exact_words = {exact_table[0], exact_table[8]};
+		fixed_words = {fixed_table[0], fixed_table[8]};
+	}
+	if (exact_words.size() != 2u || fixed_words.size() != 2u || null_words.size() != 2u) {
+		Check(false, "read back the slot buffers");
+	} else {
+		constexpr uint32_t Element = (1u << IR::ImageHeapKindShift) - 1u;
+		Check((exact_words[0] >> IR::ImageHeapKindShift) == 0u && (exact_words[1] >> IR::ImageHeapKindShift) == 1u,
+		      "a discovered shape numbers its arms in the order the table shows its kinds");
+		Check((fixed_words[0] >> IR::ImageHeapKindShift) == 1u && (fixed_words[1] >> IR::ImageHeapKindShift) == 0u,
+		      "a fixed shape gives each texture the arm of its kind in the fixed list");
+		Check((fixed_words[0] & Element) == (exact_words[0] & Element) && (fixed_words[0] & Element) != 0u &&
+		          (fixed_words[1] & Element) == (exact_words[1] & Element) && (fixed_words[1] & Element) != 0u,
+		      "both shapes point at the same heap elements");
+		Check(null_words[0] == 0u && null_words[1] == 0u, "the empty slot buffer reads zero");
+	}
+	const auto late = HeapTexture(address + 0x1c000u, Prospero::BufferFormat::k11_11_10UNorm);
+	ImageHeapSlots::Miss fixed_miss {}, exact_miss {};
+	Check(Access::LateMiss(heap, fixed_view.slots, address + 32u, late, fixed_miss) &&
+	          Access::LateMiss(heap, exact_view.slots, address + 32u, late, exact_miss),
+	      "the admitted views are found for a late miss");
+	Check(!Access::Overflowed(heap, fixed_view.slots), "the fixed view is admitted before the late miss");
+	Access::AdmitLate(heap, exact_miss);
+	Check(!Access::Overflowed(heap, exact_view.slots), "a discovered view keeps a late texture of no kind as null");
+	Access::AdmitLate(heap, fixed_miss);
+	Check(Access::Overflowed(heap, fixed_view.slots), "a fixed view is refused when a texture of no kind arrives late");
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
+	std::printf("%s: exact=%08x,%08x fixed=%08x,%08x\n", g_name, exact_words.empty() ? 0u : exact_words[0],
+	            exact_words.size() < 2u ? 0u : exact_words[1], fixed_words.empty() ? 0u : fixed_words[0],
+	            fixed_words.size() < 2u ? 0u : fixed_words[1]);
+}
+
 void CheckCrowded(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	RenderContext renderer(graphics);
 	renderer.MapMemory(address, bytes);
@@ -1309,6 +1468,8 @@ extern "C" int RunKytyImageHeapReadsTest(int argc, char** argv) {
 	const bool cost    = argc > 1 && std::strcmp(argv[1], "cost") == 0;
 	const bool crowded = argc > 1 && std::strcmp(argv[1], "crowded") == 0;
 	const bool scale   = argc > 1 && std::strcmp(argv[1], "crowded-scale") == 0;
+	const bool fixed   = argc > 1 && std::strcmp(argv[1], "fixed") == 0;
+	if (fixed) g_name = "kyty_shim_image_heap_fixed_arms";
 	if (cost) g_name = "kyty_shim_image_heap_reads_cost";
 	if (crowded) g_name = "kyty_shim_image_heap_reads_crowded";
 	if (scale) g_name = "kyty_shim_image_heap_reads_crowded_scale";
@@ -1342,6 +1503,8 @@ extern "C" int RunKytyImageHeapReadsTest(int argc, char** argv) {
 		CheckCrowded(gpu.graphics, address, bytes);
 	} else if (scale) {
 		MeasureCrowded(gpu.graphics, address, bytes);
+	} else if (fixed) {
+		CheckFixedArms(gpu.graphics, address, bytes);
 	} else {
 		CheckReads(gpu.graphics, address, bytes);
 	}

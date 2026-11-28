@@ -791,7 +791,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	if (image.table_capacity != 0u) return emit(view, ImageTableElement(ctx, inst, view, key_override));
 	if (image.indirect_root != view) return emit(view, 0u);
 	if ((state.program.generic_graphics || image.indirect_mapping_offset == IR::RuntimeImageBank) &&
-	    image.indirect_search_iterations == 0u) {
+	    image.indirect_search_iterations == 0u && !image.heap) {
 		auto bank = EmitShaderDataDwordLoad(state, state.program.bindings.ImageBankDword() + view);
 		if (image.indirect_mapping_offset == IR::RuntimeImageBank)
 			bank = Binary(state, spv::OpBitwiseAnd, TypeU32(state), bank, ConstantU32(state, IR::ImageBankArmMask));

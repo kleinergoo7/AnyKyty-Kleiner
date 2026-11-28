@@ -207,6 +207,48 @@ bool FloatModeBits() {
 	return ok;
 }
 
+bool PortedOpcodes() {
+	const auto validate = [](const char* name, std::vector<uint32_t> code, uint8_t mode) {
+		code.push_back(0xbf810000u);
+		std::string refusal;
+		std::vector<uint32_t> spirv;
+		bool emitted = false;
+		KytyFuzz::Run(code, mode, 0, &refusal, &emitted, nullptr, &spirv);
+		if (!emitted || !KytyFuzz::Valid(spirv, refusal)) {
+			std::printf("ported-opcodes: FAILED %s: %s\n", name, refusal.c_str());
+			return false;
+		}
+		return true;
+	};
+
+	std::vector<uint32_t> scalar {
+	    0xbe800381u, 0xbf068181u, 0xbe800582u, 0xb100fffdu,
+	    0xbe8203ffu, 0x80000000u, 0xbe830380u, 0x9504ff02u, 0x0001001fu};
+	for (const auto opcode : {0x25u, 0x26u, 0x27u, 0x29u, 0x2au, 0x2bu, 0x38u,
+	                          0x3du, 0x3eu, 0x3fu, 0x41u, 0x42u, 0x43u, 0x45u}) {
+		scalar.push_back(0xbe860000u | (opcode << 8u) | 2u);
+	}
+	if (!validate("scalar ALU", std::move(scalar), 0x00)) return false;
+
+	std::vector<uint32_t> compare {0xbe86047eu, 0x7e000281u, 0x7e020282u};
+	for (const auto opcode : {0x10u, 0x1fu, 0x90u, 0x97u, 0xbbu, 0xbeu, 0xd0u, 0xd7u}) {
+		compare.push_back(0xbefe0406u);
+		compare.push_back(0x7c000200u | (opcode << 17u) | 256u);
+	}
+	if (!validate("vector compare and EXEC", std::move(compare), 0x01)) return false;
+
+	std::vector<uint32_t> sdwa {0x7e000281u, 0x7e020282u, 0x7e040283u, 0x7e060284u};
+	for (const auto opcode : {0x12u, 0x13u, 0x14u, 0x3bu}) {
+		sdwa.push_back(0x7e0800f9u | (opcode << 9u));
+		sdwa.push_back(0x00050600u);
+	}
+	for (const auto opcode : {0x05u, 0x0fu, 0x10u, 0x29u, 0x2au}) {
+		sdwa.push_back((opcode << 25u) | 0x000802f9u);
+		sdwa.push_back(opcode < 0x29u ? 0x06061600u : 0x04041400u);
+	}
+	return validate("SDWA", std::move(sdwa), 0x01);
+}
+
 struct OffsetCase {
 	uint32_t segment;
 	uint32_t offset;
@@ -721,6 +763,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!FloatModeBits()) return 1;
 		std::printf("float-mode-bits: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "ported-opcodes") {
+		found = true;
+		if (!PortedOpcodes()) return 1;
+		std::printf("ported-opcodes: ok\n");
 	}
 	if (argc < 2 || std::string_view(argv[1]) == "flat-offsets") {
 		found = true;

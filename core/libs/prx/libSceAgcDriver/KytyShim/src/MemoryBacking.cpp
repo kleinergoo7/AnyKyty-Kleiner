@@ -1075,15 +1075,25 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 }
 
 uint64_t BackingFileBlocks() {
+	uint64_t guest  = 0;
+	uint64_t direct = 0;
+	return TryGetBackingFileBlocks(guest, direct) ? guest + direct : 0;
+}
+
+bool TryGetBackingFileBlocks(uint64_t& guest, uint64_t& direct) {
+	guest  = 0;
+	direct = 0;
 #ifdef _WIN32
-	return 0;
+	return false;
 #else
 	const auto& state = State();
-	if (!Shim::ViewEnabled() || state.guest_file < 0 || state.direct_file < 0) return 0;
-	struct stat guest {};
-	struct stat direct {};
-	if (::fstat(state.guest_file, &guest) != 0 || ::fstat(state.direct_file, &direct) != 0) return 0;
-	return static_cast<uint64_t>(guest.st_blocks) + static_cast<uint64_t>(direct.st_blocks);
+	if (!Shim::ViewEnabled() || state.guest_file < 0 || state.direct_file < 0) return false;
+	struct stat guest_stat {};
+	struct stat direct_stat {};
+	if (::fstat(state.guest_file, &guest_stat) != 0 || ::fstat(state.direct_file, &direct_stat) != 0) return false;
+	guest  = static_cast<uint64_t>(guest_stat.st_blocks);
+	direct = static_cast<uint64_t>(direct_stat.st_blocks);
+	return true;
 #endif
 }
 

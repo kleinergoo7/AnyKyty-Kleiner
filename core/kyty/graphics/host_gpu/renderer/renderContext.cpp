@@ -23,6 +23,9 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <shared_mutex>
+#include <mutex>
+#include <cstdio>
 
 namespace Libs::Graphics {
 
@@ -83,6 +86,51 @@ void RenderContext::ShutdownGpu() {
 	m_pipeline_cache.FlushManifestRecording();
 }
 
+bool RenderContext::CloseGuestMemory() {
+	m_memory_closed.store(true, std::memory_order_release);
+	std::unique_lock teardown(m_teardown_mutex, std::defer_lock);
+	if (!teardown.try_lock_for(std::chrono::seconds(2))) {
+		std::fprintf(stderr, "[kyty] GPU shutdown: a guest memory call was still inside the renderer 2 s into the shutdown\n");
+		std::fflush(stderr);
+		return false;
+	}
+	return true;
+}
+
+void RenderContext::ReleaseDeviceMemory() {
+	using Clock = std::chrono::steady_clock;
+	const auto ms = [](Clock::duration span) { return std::chrono::duration<double, std::milli>(span).count(); };
+	const auto ns = [](uint64_t span) { return static_cast<double>(span) / 1e6; };
+	std::unique_lock teardown(m_fault_mutex, std::defer_lock);
+	if (!teardown.try_lock_for(std::chrono::seconds(2))) {
+		std::fprintf(stderr, "[kyty] GPU teardown skipped: a page fault was still inside the renderer 2 s into it\n");
+		std::fflush(stderr);
+		return;
+	}
+	if (m_device_released.exchange(true, std::memory_order_acq_rel)) return;
+	const auto start = Clock::now();
+	m_buffer_cache.GetGuestMirror()->WaitIdle();
+	const auto idle  = m_graphics.device.waitIdle();
+	const auto idled = Clock::now();
+	const auto freed = m_buffer_cache.ReleaseDeviceMemory();
+	const auto released = Clock::now();
+	teardown.unlock();
+	const auto& mirror  = freed.mirror;
+	const auto& imports = freed.imports;
+	std::fprintf(stderr,
+	             "[kyty] GPU teardown: device idle in %.1f ms (%s); mirror of %.0f GiB: %llu blocks unbound in %llu vkQueueBindSparse "
+	             "calls of at most %zu ranges, %.1f ms apart (%.1f ms, longest call %.2f ms), %llu chunks freed (%.1f ms), "
+	             "sparse buffer destroyed (%.1f ms); %llu imports of guest memory (%.1f MiB) released in batches of %zu "
+	             "(%.1f ms, longest %.3f ms); %.1f ms in all\n",
+	             ms(idled - start), vk::to_string(idle).c_str(), static_cast<double>(mirror.size) / static_cast<double>(GuestMirror::GiB),
+	             static_cast<unsigned long long>(mirror.blocks), static_cast<unsigned long long>(mirror.calls),
+	             GuestMirror::TeardownBindsPerCall, ns(GuestMirror::TeardownPauseNs), ns(mirror.unbind_ns), ns(mirror.longest_ns),
+	             static_cast<unsigned long long>(mirror.chunks), ns(mirror.free_ns), ns(mirror.destroy_ns),
+	             static_cast<unsigned long long>(imports.imports), static_cast<double>(imports.bytes) / 1048576.0,
+	             GuestHostView::TeardownBatch, ns(imports.ns), ns(imports.longest_ns), ms(released - start));
+	std::fflush(stderr);
+}
+
 GuestGpu& RenderContext::GetGpu() const {
 	EXIT_IF(m_gpu == nullptr);
 	return *m_gpu;
@@ -95,6 +143,12 @@ VideoOut::VideoOutDriver& RenderContext::GetVideoOut() const {
 
 bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept {
 	constexpr uint64_t fault_size = 1;
+	std::shared_lock teardown(m_fault_mutex);
+	if (m_device_released.load(std::memory_order_acquire)) {
+		teardown.unlock();
+		if (!GuestRange {fault_vaddr, fault_size}.Valid() || !m_page_manager.IsWatched(fault_vaddr)) return false;
+		for (;;) m_device_released.wait(true, std::memory_order_relaxed);
+	}
 	if (access == PageFaultAccess::Execute && LibKernel::Memory::IsGuestExecutable(fault_vaddr) &&
 	    m_page_manager.AllowExecute(fault_vaddr)) {
 		return true;
@@ -313,11 +367,15 @@ bool RenderContext::UnmappedSince(uint64_t version, uint64_t vaddr, uint64_t siz
 }
 
 bool RenderContext::AdmitMemory(uint64_t address, uint64_t size) {
+	std::shared_lock teardown(m_teardown_mutex);
+	if (m_memory_closed.load(std::memory_order_acquire)) return true;
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	return ReserveMirrorRange(address, size);
 }
 
 void RenderContext::CancelMemoryAdmission(uint64_t address, uint64_t size) {
+	std::shared_lock teardown(m_teardown_mutex);
+	if (m_memory_closed.load(std::memory_order_acquire)) return;
 	auto& mirror = *m_buffer_cache.GetGuestMirror();
 	if (!mirror.Holds(address, size)) return;
 	const auto cancel = [this, &mirror, address, size] {
@@ -342,6 +400,8 @@ bool RenderContext::ReserveMirrorRange(uint64_t address, uint64_t size) {
 }
 
 bool RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
+	std::shared_lock teardown(m_teardown_mutex);
+	if (m_memory_closed.load(std::memory_order_acquire)) return true;
 	{
 		std::lock_guard lock(m_mapped_ranges_mutex);
 		if (!ReserveMirrorRange(vaddr, size)) return false;
@@ -371,6 +431,8 @@ bool RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+	std::shared_lock teardown(m_teardown_mutex);
+	if (m_memory_closed.load(std::memory_order_acquire)) return;
 	if (CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",

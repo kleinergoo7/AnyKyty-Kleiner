@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
+#include "graphics/host_gpu/renderer/cache/mirrorEviction.h"
 #include "graphics/host_gpu/renderer/cache/readbackPublication.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
@@ -301,10 +302,16 @@ public:
 	void NoteHostWrite(uint64_t vaddr, uint64_t size) { m_memory_tracker.NoteHostWrite(vaddr, size); }
 	[[nodiscard]] bool IsRegionCpuDirty(uint64_t vaddr, uint64_t size) { return m_memory_tracker.IsRegionCpuModified(vaddr, size); }
 	void               RunGarbageCollector();
+	void               PaceGuestMirror();
 	void CommitWriteTicks();
 	void CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
 	                      Buffer& result);
 	[[nodiscard]] bool TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size);
+	struct DeviceRelease {
+		GuestMirror::TeardownStats   mirror;
+		GuestHostView::TeardownStats imports;
+	};
+	[[nodiscard]] DeviceRelease ReleaseDeviceMemory();
 	[[nodiscard]] GuestMirror* GetGuestMirror() noexcept { return m_guest_mirror.get(); }
 	[[nodiscard]] const GuestHostView* GetGuestHostView() const noexcept { return m_host_view.get(); }
 	void BeginIndirectWrites() noexcept { m_indirect_writes_pending.fetch_add(1, std::memory_order_acq_rel); }
@@ -543,7 +550,7 @@ private:
 	bool                                              m_host_access_read  = false;
 	GuestMirror::Runs            m_fresh;
 	GuestMirror::Runs            m_victims;
-	int64_t                      m_evict_check         = 0;
+	MirrorEviction::Pacer        m_mirror_pacer;
 	uint64_t                     m_guest_mirror_line   = 0;
 	uint64_t                     m_guest_mirror_frames = 0;
 	uint64_t                     m_guest_mirror_evictions = 0;

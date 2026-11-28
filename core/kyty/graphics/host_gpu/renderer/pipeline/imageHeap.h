@@ -14,6 +14,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -43,6 +44,7 @@ public:
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
 	bool AcquireList(const ShaderRecompiler::IR::ImageHeapList& list,
 	                 ShaderRecompiler::IR::ImageHeapView&       result) override;
+	bool NullSlots(ShaderRecompiler::IR::ImageHeapView& result) override;
 	void Rebind(RenderExecutor& executor);
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
 	void UnmapMemory(uint64_t address, uint64_t size);
@@ -90,14 +92,17 @@ private:
 	};
 
 	struct ShapeKey {
-		uint64_t step    = 0;
-		uint64_t first   = 0;
-		uint32_t profile = 0;
-		bool     operator==(const ShapeKey&) const = default;
+		uint64_t              step    = 0;
+		uint64_t              first   = 0;
+		uint32_t              profile = 0;
+		std::vector<uint32_t> fixed;
+		bool                  operator==(const ShapeKey&) const = default;
 	};
 	struct ShapeKeyHash {
 		size_t operator()(const ShapeKey& key) const noexcept {
-			return (key.step * 0x9e3779b97f4a7c15ull) ^ (key.first * 0xc2b2ae3d27d4eb4full) ^ key.profile;
+			size_t hash = (key.step * 0x9e3779b97f4a7c15ull) ^ (key.first * 0xc2b2ae3d27d4eb4full) ^ key.profile;
+			for (const auto kind: key.fixed) hash = hash * 31u + kind;
+			return hash;
 		}
 	};
 
@@ -161,6 +166,7 @@ private:
 		uint32_t                     id      = 0;
 		std::vector<uint32_t>        kind_keys;
 		std::vector<DescriptorValue> kinds;
+		bool                         fixed = false;
 	};
 
 	struct Range {
@@ -278,7 +284,7 @@ private:
 	};
 
 	uint32_t Profile(const ShaderRecompiler::IR::ImageResource& root, bool table);
-	Shape&   FindShape(uint64_t step, uint64_t first, uint32_t profile);
+	Shape&   FindShape(uint64_t step, uint64_t first, uint32_t profile, std::span<const uint32_t> fixed = {});
 	Shape&   ListShape(uint32_t profile);
 	void     Discover(View& view);
 	Refusal  AdmitKey(Shape& shape, const ImageHeapSlots::KeyWordArray& words, uint32_t& kind);
@@ -414,6 +420,8 @@ private:
 	std::vector<std::unique_ptr<Buffer>>                                m_free_rings;
 	std::unique_ptr<Buffer>                                             m_buckets;
 	std::unique_ptr<Buffer>                                             m_used;
+	std::unique_ptr<Buffer>                                             m_null_slots;
+	bool                                                                m_null_clear = false;
 	vk::PipelineLayout                                                  m_fill_layout   = nullptr;
 	vk::Pipeline                                                        m_fill_pipeline = nullptr;
 	Sweep                                                               m_sweep         = Sweep::Idle;

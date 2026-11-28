@@ -78,6 +78,8 @@ bool ReadsScc(const Instruction& inst) {
 	switch (inst.opcode) {
 		case Opcode::S_CSELECT_B32:
 		case Opcode::S_CSELECT_B64:
+		case Opcode::S_CMOV_B32:
+		case Opcode::S_CMOVK_I32:
 		case Opcode::S_CMOV_B64:
 		case Opcode::S_ADDC_U32:
 		case Opcode::S_SUBB_U32:
@@ -131,6 +133,7 @@ bool WritesScc(const Instruction& inst) {
 		case Opcode::S_BFE_U32:
 		case Opcode::S_BFE_I32:
 		case Opcode::S_BFE_U64:
+		case Opcode::S_BFE_I64:
 		case Opcode::S_ABSDIFF_I32:
 		case Opcode::S_LSHL1_ADD_U32:
 		case Opcode::S_LSHL2_ADD_U32:
@@ -144,16 +147,10 @@ bool WritesScc(const Instruction& inst) {
 		case Opcode::S_BCNT0_I32_B64:
 		case Opcode::S_BCNT1_I32_B32:
 		case Opcode::S_BCNT1_I32_B64:
-		case Opcode::S_AND_SAVEEXEC_B32:
-		case Opcode::S_AND_SAVEEXEC_B64:
-		case Opcode::S_ORN2_SAVEEXEC_B32:
-		case Opcode::S_ORN2_SAVEEXEC_B64:
-		case Opcode::S_ANDN1_SAVEEXEC_B32:
-		case Opcode::S_ANDN1_SAVEEXEC_B64:
 		case Opcode::S_QUADMASK_B32:
 		case Opcode::S_QUADMASK_B64:
 		case Opcode::S_ABS_I32: return true;
-		default: return false;
+		default: return SaveExecDwords(inst.opcode) != 0;
 	}
 }
 

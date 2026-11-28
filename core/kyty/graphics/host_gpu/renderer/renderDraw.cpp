@@ -860,6 +860,7 @@ bool RenderExecutor::RenderTargetMemoCurrent() {
 		const auto& state = memo.images[i];
 		const auto* image = cache.m_slot_images.try_get(state.id);
 		if (image == nullptr || !image->registered || image->binding.needs_rebind ||
+		    cache.HasPendingHtileClear(state.id, *image) ||
 		    ImageLookupState::Of(state.id, *image) != state) {
 			return false;
 		}
@@ -1147,22 +1148,24 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	if (depth.image_id) {
 		const auto image_view =
 		    memo != nullptr ? memo->depth_view
-		                    : cache.FindDepthTarget(depth.image_id, depth.desc, &stencil_id);
+		                    : cache.FindDepthTarget(depth.image_id, depth.desc, &stencil_id,
+		                                            {depth.depth_clear_value, depth.stencil_clear_value});
 		depth_view = image_view;
-		if (memo == nullptr) {
-			const auto& metadata = depth.desc.info.metadata;
-			const bool meta_clear =
-			    metadata.kind == ImageMetadataKind::Htile &&
-			    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
+		const auto& metadata = depth.desc.info.metadata;
+		auto clear_view = depth.desc.view_info;
+		clear_view.layer_count = std::min(clear_view.layer_count, state.num_layers);
+		const bool meta_clear =
+		    memo == nullptr && metadata.kind == ImageMetadataKind::Htile &&
+		    cache.IsMetaCleared(metadata.range.address, clear_view.base_layer, clear_view.layer_count);
+		const auto set_clear_aspects = [&](bool clear_meta) {
 			depth.load_clear_aspects = {};
-			if (depth.depth_clear_enable || meta_clear)
+			if (depth.depth_clear_enable || clear_meta)
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
-			if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
+			if (depth.stencil_clear_enable || (clear_meta && metadata.stencil_compressed))
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
-			if (meta_clear &&
-			    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
-				EXIT("failed to consume HTile clear state\n");
-			}
+		};
+		if (memo == nullptr) {
+			set_clear_aspects(meta_clear);
 		}
 		EXIT_IF(image_view == nullptr ||
 		        cache.GetImage(depth.image_id).backing.samples != depth.desc.info.samples);
@@ -1237,6 +1240,9 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 					table_element(*binding);
 				}
 			}
+		}
+		if (meta_clear && !cache.ConsumeHtileClear(depth.image_id, clear_view)) {
+			set_clear_aspects(false);
 		}
 		auto& image = cache.GetImage(depth.image_id);
 		auto layout = depth_attachment_layout(depth);
@@ -2307,7 +2313,6 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		index_begin     = index_source.address & ~uint64_t {3};
 		index_end       = (index_source.address + size + 3u) & ~uint64_t {3};
 	}
-	auto&                            bindings = m_graphics_bindings;
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
 	if (!state_templates && m_draw_resource_key != 0 && !pipeline.uses_image_heap &&
@@ -2316,36 +2321,37 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		draw_template = FindDrawTemplate(template_key, runtimes);
 	}
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
+		auto& vertex = GraphicsStageBindings(state.vertex_info[i].stage);
 		if (draw_template != nullptr) {
-			PrepareBindingsFromTemplate(state.vertex_info[i].stage, draw_template->stages[i],
-			                            bindings.vertex[i]);
+			PrepareBindingsFromTemplate(state.vertex_info[i].stage, draw_template->stages[i], vertex);
 		} else {
-			PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
+			PrepareBindings(state.vertex_info[i].stage, vertex);
 		}
 		const auto& layout = state.vertex_info[i].stage.module->info.bindings;
 		if (layout.clip_plane_dwords != 0) {
 			const auto& planes = buffer.GetRegisters().GetUserClipPlanes();
 			EXIT_IF(layout.clip_plane_dwords > planes.size());
 			std::copy_n(planes.begin(), layout.clip_plane_dwords,
-			            bindings.vertex[i].shader_data.begin() + layout.ClipPlaneDword());
+			            vertex.shader_data.begin() + layout.ClipPlaneDword());
 		}
-		descriptor_stages[stage_count++] = &bindings.vertex[i];
+		descriptor_stages[stage_count++] = &vertex;
 	}
+	PreparedBindings* pixel = nullptr;
 	if (state.ps_active) {
+		pixel = &GraphicsStageBindings(state.ps_input_info.stage);
 		if (draw_template != nullptr) {
-			PrepareBindingsFromTemplate(state.ps_input_info.stage, draw_template->stages[stage_count],
-			                            bindings.pixel);
+			PrepareBindingsFromTemplate(state.ps_input_info.stage, draw_template->stages[stage_count], *pixel);
 		} else {
-			PrepareBindings(state.ps_input_info.stage, bindings.pixel);
+			PrepareBindings(state.ps_input_info.stage, *pixel);
 		}
-		descriptor_stages[stage_count++] = &bindings.pixel;
+		descriptor_stages[stage_count++] = pixel;
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, std::span {m_draw_targets->colors, m_draw_targets->color_count});
 #if defined(ANYPS5_KYTY)
 	m_packed_target_slots = 0;
 	if (state.ps_active && state.ps_input_info.target_packed_blend_mask != 0u) {
-		PreparePackedTargets(buffer, bindings.pixel, state.ps_input_info);
+		PreparePackedTargets(buffer, *pixel, state.ps_input_info);
 	}
 #endif
 	const bool template_held =
@@ -2414,7 +2420,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 
 	m_context.GetOcclusionQueries().WriteForReaders();
 	if (state.ps_active) {
-		PrepareDrawRayTracing(m_context, buffer, bindings.pixel);
+		PrepareDrawRayTracing(m_context, buffer, *pixel);
 	}
 	auto vk_buffer = buffer.Handle();
 	if (!mesh_active) {

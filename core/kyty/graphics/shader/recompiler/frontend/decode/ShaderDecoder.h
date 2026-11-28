@@ -43,8 +43,10 @@ enum class Opcode {
 
 	S_MOV_B32,
 	S_MOV_B64,
+	S_CMOV_B32,
 	S_CMOV_B64,
 	S_MOVK_I32,
+	S_CMOVK_I32,
 	S_ABS_I32,
 	S_SEXT_I32_I8,
 	S_SEXT_I32_I16,
@@ -72,11 +74,25 @@ enum class Opcode {
 	S_SUBVECTOR_LOOP_BEGIN,
 	S_SUBVECTOR_LOOP_END,
 	S_AND_SAVEEXEC_B32,
+	S_OR_SAVEEXEC_B32,
+	S_XOR_SAVEEXEC_B32,
+	S_ANDN2_SAVEEXEC_B32,
 	S_ORN2_SAVEEXEC_B32,
+	S_NAND_SAVEEXEC_B32,
+	S_NOR_SAVEEXEC_B32,
+	S_XNOR_SAVEEXEC_B32,
 	S_ANDN1_SAVEEXEC_B32,
+	S_ORN1_SAVEEXEC_B32,
 	S_AND_SAVEEXEC_B64,
+	S_OR_SAVEEXEC_B64,
+	S_XOR_SAVEEXEC_B64,
+	S_ANDN2_SAVEEXEC_B64,
 	S_ORN2_SAVEEXEC_B64,
+	S_NAND_SAVEEXEC_B64,
+	S_NOR_SAVEEXEC_B64,
+	S_XNOR_SAVEEXEC_B64,
 	S_ANDN1_SAVEEXEC_B64,
+	S_ORN1_SAVEEXEC_B64,
 	S_NOT_B32,
 	S_NOT_B64,
 	S_WQM_B32,
@@ -132,6 +148,7 @@ enum class Opcode {
 	S_BFE_U32,
 	S_BFE_I32,
 	S_BFE_U64,
+	S_BFE_I64,
 	S_BFM_B32,
 	S_BFM_B64,
 	S_CSELECT_B32,
@@ -431,6 +448,7 @@ enum class Opcode {
 	V_CMPX_NEQ_F64,
 	V_CMPX_NLT_F64,
 	V_CMPX_TRU_F64,
+	V_CMPX_F_F32,
 	V_CMPX_LT_F32,
 	V_CMPX_EQ_F32,
 	V_CMPX_LE_F32,
@@ -445,6 +463,7 @@ enum class Opcode {
 	V_CMPX_NLE_F32,
 	V_CMPX_NEQ_F32,
 	V_CMPX_NLT_F32,
+	V_CMPX_TRU_F32,
 	V_CMP_F_I32,
 	V_CMP_LT_I32,
 	V_CMP_EQ_I32,
@@ -491,20 +510,24 @@ enum class Opcode {
 	V_CMPX_NLE_F16,
 	V_CMPX_NEQ_F16,
 	V_CMPX_NLT_F16,
+	V_CMPX_F_I32,
 	V_CMPX_LT_I32,
 	V_CMPX_EQ_I32,
 	V_CMPX_LE_I32,
 	V_CMPX_GT_I32,
 	V_CMPX_NE_I32,
 	V_CMPX_GE_I32,
+	V_CMPX_T_I32,
 	V_CMP_LT_U16,
 	V_CMP_EQ_U16,
 	V_CMP_LE_U16,
 	V_CMP_GT_U16,
 	V_CMPX_LT_U16,
 	V_CMPX_EQ_U16,
+	V_CMPX_LE_U16,
 	V_CMPX_GT_U16,
 	V_CMPX_NE_U16,
+	V_CMPX_GE_U16,
 	V_CMP_NE_U16,
 	V_CMP_GE_U16,
 	V_CMP_F_U32,
@@ -547,12 +570,14 @@ enum class Opcode {
 	V_CMPX_NE_U64,
 	V_CMPX_GE_U64,
 	V_CMPX_T_U64,
+	V_CMPX_F_U32,
 	V_CMPX_LT_U32,
 	V_CMPX_EQ_U32,
 	V_CMPX_LE_U32,
 	V_CMPX_GT_U32,
 	V_CMPX_NE_U32,
 	V_CMPX_GE_U32,
+	V_CMPX_T_U32,
 
 	S_LOAD_DWORD,
 	S_LOAD_DWORDX2,
@@ -772,6 +797,32 @@ enum class Opcode {
 	EXP,
 	COUNT
 };
+
+[[nodiscard]] constexpr uint32_t SaveExecDwords(Opcode opcode) {
+	switch (opcode) {
+		case Opcode::S_AND_SAVEEXEC_B32:
+		case Opcode::S_OR_SAVEEXEC_B32:
+		case Opcode::S_XOR_SAVEEXEC_B32:
+		case Opcode::S_ANDN2_SAVEEXEC_B32:
+		case Opcode::S_ORN2_SAVEEXEC_B32:
+		case Opcode::S_NAND_SAVEEXEC_B32:
+		case Opcode::S_NOR_SAVEEXEC_B32:
+		case Opcode::S_XNOR_SAVEEXEC_B32:
+		case Opcode::S_ANDN1_SAVEEXEC_B32:
+		case Opcode::S_ORN1_SAVEEXEC_B32: return 1;
+		case Opcode::S_AND_SAVEEXEC_B64:
+		case Opcode::S_OR_SAVEEXEC_B64:
+		case Opcode::S_XOR_SAVEEXEC_B64:
+		case Opcode::S_ANDN2_SAVEEXEC_B64:
+		case Opcode::S_ORN2_SAVEEXEC_B64:
+		case Opcode::S_NAND_SAVEEXEC_B64:
+		case Opcode::S_NOR_SAVEEXEC_B64:
+		case Opcode::S_XNOR_SAVEEXEC_B64:
+		case Opcode::S_ANDN1_SAVEEXEC_B64:
+		case Opcode::S_ORN1_SAVEEXEC_B64: return 2;
+		default: return 0;
+	}
+}
 
 enum class OperandKind {
 	Unknown,

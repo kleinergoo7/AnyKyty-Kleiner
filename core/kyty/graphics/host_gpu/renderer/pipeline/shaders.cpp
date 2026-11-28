@@ -150,6 +150,18 @@ vk::Result CreateAuditedPipeline(const GraphicContext& graphics, const char* kin
 	return create(flags);
 }
 
+void AuditBinaryCreation(const char* kind, uint64_t variant, bool lookup, std::string_view mode,
+                         vk::Result result) {
+	if (!PipelineCompileAuditEnabled()) {
+		return;
+	}
+	const bool compiled = mode == "binary-capture";
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-driver-pipeline] kind={} variant={:016x} mode={} event={} result={} monotonic_ns={}\n", kind, variant,
+	    lookup ? "lookup" : "create", compiled ? "compile_required" : "no_compile",
+	    vk::to_string(compiled ? vk::Result::ePipelineCompileRequired : result), SteadyNs()));
+}
+
 constexpr uint32_t                MaxComputeBinaryCount = 16;
 constexpr uint32_t                MaxComputeBinaryBytes = 32u << 20;
 constexpr uint32_t                MinComputeBinaryWords = 50'000;
@@ -547,7 +559,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 static bool PipelineBinariesUsable(const GraphicContext& graphics) {
 	const auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
 	return graphics.compute_pipeline_binaries && !graphics.compute_pipeline_binary_directory.empty() &&
-	       !PipelineCompileAuditEnabled() && dispatcher.vkGetPipelineKeyKHR != nullptr &&
+	       dispatcher.vkGetPipelineKeyKHR != nullptr &&
 	       dispatcher.vkCreatePipelineBinariesKHR != nullptr && dispatcher.vkDestroyPipelineBinaryKHR != nullptr &&
 	       dispatcher.vkGetPipelineBinaryDataKHR != nullptr && dispatcher.vkReleaseCapturedPipelineDataKHR != nullptr;
 }
@@ -1550,6 +1562,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 			binary = CreatePipelineWithBinary(graphics, info, driver_cache, cache_mode, pipeline.pipeline, mode);
 		}
 		if (binary) {
+			AuditBinaryCreation("compute", module.id, lookup, mode, *binary);
 			result = *binary;
 		} else if (lookup && !driver_lookup) {
 			result = vk::Result::ePipelineCompileRequired;

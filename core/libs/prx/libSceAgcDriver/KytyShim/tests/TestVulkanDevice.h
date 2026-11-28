@@ -140,6 +140,7 @@ private:
 		    .pNext = &features11, .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE};
 		vk::PhysicalDeviceFeatures core_features {
 		    .sampleRateShading = VK_TRUE,
+		    .textureCompressionBC = supported.features.textureCompressionBC,
 		    .shaderStorageImageMultisample = supported.features.shaderStorageImageMultisample,
 		    .shaderInt64 = VK_TRUE};
 		core_features.sparseBinding         = sparse ? VK_TRUE : VK_FALSE;

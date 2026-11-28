@@ -11,6 +11,10 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "prx/libc/include/Shutdown.hpp"
+#if defined(__linux__)
+#include "prx/libkernel/include/Api.hpp"
+#endif
 
 #include <spirv-tools/libspirv.hpp>
 #include <xxhash.h>
@@ -39,7 +43,9 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <csignal>
 #include <time.h>
+#include <unistd.h>
 #endif
 
 namespace Libs::Graphics {
@@ -109,6 +115,10 @@ struct PipelineCacheTestAccess {
 		cache.UnlockPrograms();
 		return after;
 	}
+	static bool CompileGraphics(PipelineCache& cache, PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key,
+	                            const std::array<const ShaderModule*, 4>& stages) {
+		return cache.CompileGraphicsPipeline(pipeline, key, stages);
+	}
 };
 
 }
@@ -163,6 +173,41 @@ struct Gate {
 
 Gate g_gate;
 
+struct DriverGate {
+	std::mutex              mutex;
+	std::condition_variable changed;
+	bool                    open    = true;
+	uint32_t                entered = 0;
+
+	void Pass() {
+		std::unique_lock lock(mutex);
+		if (open) return;
+		entered++;
+		changed.notify_all();
+		changed.wait(lock, [this] { return open; });
+	}
+	void Set(bool value) {
+		{
+			std::lock_guard lock(mutex);
+			open = value;
+		}
+		changed.notify_all();
+	}
+	uint32_t Entered() {
+		std::lock_guard lock(mutex);
+		return entered;
+	}
+	bool WaitEntered(uint32_t from) {
+		std::unique_lock lock(mutex);
+		return changed.wait_for(lock, Woken, [&] { return entered > from; });
+	}
+};
+
+DriverGate                       g_graphics_gate;
+DriverGate                       g_module_gate;
+PFN_vkCreateGraphicsPipelines    g_create_graphics_pipelines = nullptr;
+thread_local bool                t_module_pass = false;
+
 VKAPI_ATTR VkResult VKAPI_CALL GatedCreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                                                            const VkComputePipelineCreateInfo* infos,
                                                            const VkAllocationCallbacks*       allocator,
@@ -177,6 +222,14 @@ VKAPI_ATTR VkResult VKAPI_CALL GatedCreateComputePipelines(VkDevice device, VkPi
 	return g_gate.real(device, cache, count, infos, allocator, pipelines);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL GatedCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                            const VkGraphicsPipelineCreateInfo* infos,
+                                                            const VkAllocationCallbacks*        allocator,
+                                                            VkPipeline*                         pipelines) {
+	g_graphics_gate.Pass();
+	return g_create_graphics_pipelines(device, cache, count, infos, allocator, pipelines);
+}
+
 void SetGate(bool open) {
 	{
 		std::lock_guard lock(g_gate.mutex);
@@ -185,9 +238,37 @@ void SetGate(bool open) {
 	g_gate.changed.notify_all();
 }
 
+uint32_t ComputeEntered() {
+	std::lock_guard lock(g_gate.mutex);
+	return g_gate.entered;
+}
+
+bool WaitComputeEntered(uint32_t from) {
+	std::unique_lock lock(g_gate.mutex);
+	return g_gate.changed.wait_for(lock, Woken, [&] { return g_gate.entered > from; });
+}
+
+struct OpenGates {
+	OpenGates(const OpenGates&)            = delete;
+	OpenGates& operator=(const OpenGates&) = delete;
+	OpenGates()                            = default;
+	~OpenGates() {
+		SetGate(true);
+		g_graphics_gate.Set(true);
+		g_module_gate.Set(true);
+	}
+};
+
 bool Created(std::thread::id thread) {
 	std::lock_guard lock(g_gate.mutex);
 	return std::ranges::find(g_gate.creators, thread) != g_gate.creators.end();
+}
+
+std::vector<uint32_t> Assemble(const char* source, const char* what) {
+	spvtools::SpirvTools  tools(SPV_ENV_VULKAN_1_3);
+	std::vector<uint32_t> spirv;
+	Require(tools.Assemble(source, &spirv), std::string(what) + " does not assemble");
+	return spirv;
 }
 
 std::vector<uint32_t> EmptyComputeShader() {
@@ -240,7 +321,7 @@ std::future<ComputeWait> WaitCompute(PipelineCache& cache, const Module& module)
 		ComputeWait wait;
 		wait.thread      = std::this_thread::get_id();
 		const auto start = ThreadCpuMs();
-		wait.pipeline    = &cache.GetComputePipeline(module.input);
+		wait.pipeline    = cache.GetComputePipeline(module.input);
 		wait.cpu_ms      = ThreadCpuMs() - start;
 		return wait;
 	});
@@ -302,6 +383,7 @@ thread_local StallSnapshot::CompileWait* t_translation = nullptr;
 VKAPI_ATTR VkResult VKAPI_CALL ObserveShaderModule(VkDevice device, const VkShaderModuleCreateInfo* info,
                                                     const VkAllocationCallbacks* allocator, VkShaderModule* module) {
 	if (t_translation != nullptr) *t_translation = StallSnapshot::LongestCompileWait();
+	if (!t_module_pass) g_module_gate.Pass();
 	return g_create_shader_module(device, info, allocator, module);
 }
 
@@ -406,6 +488,109 @@ void StopWakesEveryWait(PipelineCache& cache, GraphicContext& graphics, const st
 	      "the compute wait woken by the stop used " + std::to_string(compute.cpu_ms) + " ms of CPU");
 }
 
+void CancelForegroundCompile(PipelineCache& cache, const Module& module) {
+	std::unique_lock lock(g_gate.mutex);
+	g_gate.open = false;
+	const auto entered = g_gate.entered;
+	auto waiter = WaitCompute(cache, module);
+	Require(g_gate.changed.wait_for(lock, Woken, [&] { return g_gate.entered > entered; }),
+	        "the foreground compile did not enter the driver");
+	lock.unlock();
+	cache.CancelCompileWaits();
+	Require(waiter.wait_for(Woken) == std::future_status::ready, "shutdown waited for the driver compile");
+	Check(waiter.get().pipeline == nullptr, "the cancelled dispatch received a pipeline");
+	SetGate(true);
+}
+
+struct GraphicsModules {
+	GraphicContext&                    graphics;
+	ShaderModule                       vertex;
+	ShaderModule                       pixel;
+	std::array<const ShaderModule*, 4> stages {&vertex, nullptr, nullptr, &pixel};
+	GraphicsPipelineKey                key {};
+
+	explicit GraphicsModules(GraphicContext& context): graphics(context) {
+		const auto vs = Assemble(R"(
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "main" %position
+               OpDecorate %position BuiltIn Position
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+        %out = OpTypePointer Output %v4
+   %position = OpVariable %out Output
+       %zero = OpConstant %float 0
+        %one = OpConstant %float 1
+     %origin = OpConstantComposite %v4 %zero %zero %zero %one
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpStore %position %origin
+               OpReturn
+               OpFunctionEnd
+)", "the vertex shader");
+		const auto ps = Assemble(R"(
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %color
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %color Location 0
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+      %float = OpTypeFloat 32
+         %v4 = OpTypeVector %float 4
+        %out = OpTypePointer Output %v4
+      %color = OpVariable %out Output
+        %one = OpConstant %float 1
+      %white = OpConstantComposite %v4 %one %one %one %one
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpStore %color %white
+               OpReturn
+               OpFunctionEnd
+)", "the pixel shader");
+		Create(vertex, vs, ShaderType::Vertex, 0x7665727400000001ull);
+		Create(pixel, ps, ShaderType::Pixel, 0x7069786500000001ull);
+		key.stage_ids                        = {0x9d0001u, 0, 0, 0x9d0002u};
+		key.rendering.color_count            = 1u;
+		key.rendering.color_formats[0]       = vk::Format::eR8G8B8A8Unorm;
+		key.rendering.depth_format           = vk::Format::eUndefined;
+		key.rendering.stencil_format         = vk::Format::eUndefined;
+		key.static_params.samples            = 1u;
+		key.static_params.polygon_mode       = vk::PolygonMode::eFill;
+		key.static_params.depth_clip_enable  = true;
+		key.static_params.color_mask[0]      = 0x0fu;
+		key.static_params.color_srcblend[0]  = static_cast<uint32_t>(Prospero::BlendFactor::kOne);
+		key.static_params.color_destblend[0] = static_cast<uint32_t>(Prospero::BlendFactor::kZero);
+		key.static_params.color_comb_fcn[0]  = static_cast<uint32_t>(Prospero::BlendOp::kAdd);
+	}
+	~GraphicsModules() {
+		graphics.device.destroyShaderModule(vertex.module, nullptr);
+		graphics.device.destroyShaderModule(pixel.module, nullptr);
+	}
+	GraphicsModules(const GraphicsModules&)            = delete;
+	GraphicsModules& operator=(const GraphicsModules&) = delete;
+
+	void Destroy(PipelineCache::Pipeline& pipeline) const {
+		if (pipeline.pipeline) graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+		if (pipeline.pipeline_layout) graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+		if (pipeline.descriptor_set_layout) graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+		pipeline = {};
+	}
+
+private:
+	void Create(ShaderModule& module, const std::vector<uint32_t>& code, ShaderType stage, uint64_t hash) {
+		module.info.stage       = stage;
+		module.info.shader_hash = hash;
+		module.spirv_words      = static_cast<uint32_t>(code.size());
+		module.id               = hash;
+		const vk::ShaderModuleCreateInfo info {.codeSize = code.size() * sizeof(uint32_t), .pCode = code.data()};
+		Require(graphics.device.createShaderModule(&info, nullptr, &module.module) == vk::Result::eSuccess,
+		        "could not create a graphics shader module");
+	}
+};
+
 struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
 		return false;
@@ -421,6 +606,138 @@ struct Device {
 		if (graphics.instance) graphics.instance.destroy(nullptr);
 	}
 };
+
+void CancelWakesWorkerWaits(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	NoImageHeap   heap;
+	const Module  ahead(graphics, code, 0xa5c0004u);
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	Require(Access::AsyncWorkersRunning(cache), "the pipeline cache started no async workers");
+	OpenGates opened;
+	const auto creations = ComputeEntered();
+	SetGate(false);
+	Access::QueueComputeAhead(cache, ahead.module);
+	Require(WaitComputeEntered(creations), "the async worker did not start the queued compute pipeline");
+	GraphicsPipelineKey key {};
+	key.stage_ids = {0x9c0001u, 0, 0, 0x9c0002u};
+	Access::MarkGraphicsPending(cache, key);
+	auto compute_waiter  = WaitCompute(cache, ahead);
+	auto graphics_waiter = WaitGraphics(cache, key);
+	Check(compute_waiter.wait_for(Asleep) == std::future_status::timeout,
+	      "the compute wait returned while the worker was still creating the pipeline");
+	Check(graphics_waiter.wait_for(0ms) == std::future_status::timeout,
+	      "the graphics wait returned while its pipeline was still pending");
+	const auto cancelled = std::chrono::steady_clock::now();
+	cache.CancelCompileWaits();
+	const bool compute_woken  = compute_waiter.wait_for(2s) == std::future_status::ready;
+	const bool graphics_woken = graphics_waiter.wait_for(2s) == std::future_status::ready;
+	const auto woken_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cancelled).count();
+	Check(compute_woken, "the cancellation did not wake the compute wait while the worker was in the driver");
+	Check(graphics_woken, "the cancellation did not wake the graphics wait");
+	if (!compute_woken || !graphics_woken) {
+		SetGate(true);
+		return;
+	}
+	const auto compute = compute_waiter.get();
+	Check(compute.pipeline == nullptr, "the cancelled compute wait received a pipeline");
+	Check(!Created(compute.thread), "the cancelled compute wait started a compile of its own");
+	(void)graphics_waiter.get();
+	std::printf("%s: cancellation woke the compute and graphics waits on the worker in %.1f ms\n", Name, woken_ms);
+}
+
+void CancelWakesTranslationWait(GraphicContext& graphics) {
+	static constexpr uint32_t program[] = {0xbf800000u, 0xbf810000u};
+	NoImageHeap   heap;
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	OpenGates     opened;
+	HW::ComputeShaderInfo regs {};
+	regs.cs_regs.data_addr = reinterpret_cast<uintptr_t>(program);
+	regs.cs_regs.wave_size = 32;
+	regs.cs_regs.num_thread_x = regs.cs_regs.num_thread_y = regs.cs_regs.num_thread_z = 1;
+	ShaderMapUserData(regs.cs_regs.data_addr, {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(program)});
+	const auto translations = g_module_gate.Entered();
+	g_module_gate.Set(false);
+	ShaderComputeInputInfo queued {};
+	ProgramResolution      resolution;
+	Require(cache.GetComputeProgramAhead(regs, queued, resolution) == nullptr &&
+	            resolution.reads.Refusal() == AheadRefusal::Compiling,
+	        "the program was not queued for translation");
+	Require(g_module_gate.WaitEntered(translations), "the worker did not reach the end of the translation");
+	auto program_waiter = std::async(std::launch::async, [&] {
+		t_module_pass = true;
+		ShaderComputeInputInfo input {};
+		return cache.GetComputeProgram(regs, input);
+	});
+	Check(program_waiter.wait_for(Asleep) == std::future_status::timeout,
+	      "the program wait returned while the worker was still translating");
+	const auto cancelled = std::chrono::steady_clock::now();
+	cache.CancelCompileWaits();
+	const bool woken    = program_waiter.wait_for(2s) == std::future_status::ready;
+	const auto woken_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cancelled).count();
+	Check(woken, "the cancellation did not wake the wait for a translation in progress");
+	if (!woken) {
+		g_module_gate.Set(true);
+		return;
+	}
+	Check(program_waiter.get() == nullptr, "the cancelled program wait received a module");
+	std::printf("%s: cancellation woke the wait for a worker translation in %.1f ms\n", Name, woken_ms);
+}
+
+struct WholePipelines {
+	GraphicContext& graphics;
+	bool            libraries;
+
+	explicit WholePipelines(GraphicContext& context)
+	    : graphics(context), libraries(std::exchange(context.pipeline_library_enabled, false)) {}
+	~WholePipelines() { graphics.pipeline_library_enabled = libraries; }
+	WholePipelines(const WholePipelines&)            = delete;
+	WholePipelines& operator=(const WholePipelines&) = delete;
+};
+
+void SyncCompilesRunTogether(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	const WholePipelines  whole(graphics);
+	NoImageHeap           heap;
+	const Module          compute(graphics, code, 0xa5c0005u);
+	const GraphicsModules draw(graphics);
+	PipelineCache         cache(graphics, &heap, {}, true, 1, 1);
+	OpenGates             opened;
+	{
+		PipelineCache::Pipeline pipeline;
+		pipeline.native_bindings = true;
+		Require(Access::CompileGraphics(cache, pipeline, draw.key, draw.stages) && pipeline.pipeline,
+		        "the synchronous graphics compile produced no pipeline");
+		draw.Destroy(pipeline);
+	}
+	const auto graphics_from = g_graphics_gate.Entered();
+	const auto compute_from  = ComputeEntered();
+	g_graphics_gate.Set(false);
+	SetGate(false);
+	auto graphics_waiter = std::async(std::launch::async, [&] {
+		PipelineCache::Pipeline pipeline;
+		pipeline.native_bindings = true;
+		const bool compiled      = Access::CompileGraphics(cache, pipeline, draw.key, draw.stages);
+		return std::pair {compiled, std::move(pipeline)};
+	});
+	Require(g_graphics_gate.WaitEntered(graphics_from), "the synchronous graphics compile did not reach the driver");
+	auto compute_waiter = WaitCompute(cache, compute);
+	Check(WaitComputeEntered(compute_from),
+	      "a synchronous compute compile waited for the synchronous graphics compile in the driver");
+	const auto cancelled = std::chrono::steady_clock::now();
+	cache.CancelCompileWaits();
+	const bool graphics_woken = graphics_waiter.wait_for(2s) == std::future_status::ready;
+	const bool compute_woken  = compute_waiter.wait_for(2s) == std::future_status::ready;
+	const auto woken_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cancelled).count();
+	Check(graphics_woken, "the cancellation did not wake the synchronous graphics compile");
+	Check(compute_woken, "the cancellation did not wake the synchronous compute compile");
+	if (!graphics_woken || !compute_woken) {
+		SetGate(true);
+		g_graphics_gate.Set(true);
+		return;
+	}
+	auto [compiled, pipeline] = graphics_waiter.get();
+	Check(!compiled && !pipeline.pipeline, "the cancelled graphics compile returned a pipeline");
+	Check(compute_waiter.get().pipeline == nullptr, "the cancelled compute compile returned a pipeline");
+	std::printf("%s: graphics and compute compiled together; cancellation woke both in %.1f ms\n", Name, woken_ms);
+}
 
 void SaveDriverCache(PipelineCache& cache, GraphicContext& graphics) {
 	const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -459,8 +776,11 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = ObserveShaderModule;
 	g_gate.real = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = GatedCreateComputePipelines;
+	g_create_graphics_pipelines = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = GatedCreateGraphicsPipelines;
 	{
 		NoImageHeap   heap;
+		const Module foreground(graphics, code, 0xa5c0003u);
 		PipelineCache cache(graphics, &heap, {}, true, 1, 1);
 		Require(Access::AsyncWorkersRunning(cache), "the pipeline cache started no async workers");
 		TranslateBeforeWorkerAdmission(cache);
@@ -469,7 +789,12 @@ int Run(GraphicContext& graphics) {
 		BackgroundFallbackNeverWaited(cache);
 		StopWakesEveryWait(cache, graphics, code);
 		SaveDriverCache(cache, graphics);
+		CancelForegroundCompile(cache, foreground);
 	}
+	CancelWakesWorkerWaits(graphics, code);
+	CancelWakesTranslationWait(graphics);
+	SyncCompilesRunTogether(graphics, code);
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;
 	if (g_failures != 0) return 1;
@@ -477,6 +802,82 @@ int Run(GraphicContext& graphics) {
 	return 0;
 }
 
+#if defined(__linux__)
+constexpr const char* SigtermName = "kyty_shim_async_pipeline_sigterm";
+std::future<ComputeWait>* g_sigterm_wait = nullptr;
+std::chrono::steady_clock::time_point g_sigterm_sent;
+
+void CheckSigterm() {
+	const bool woken = g_sigterm_wait->wait_for(5s) == std::future_status::ready;
+	const auto woken_ms =
+	    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - g_sigterm_sent).count();
+	SetGate(true);
+	if (!woken) {
+		std::fprintf(stderr, "FAILED: %s: SIGTERM did not end the compile wait\n", SigtermName);
+		std::fflush(stderr);
+		std::_Exit(1);
+	}
+	if (g_sigterm_wait->get().pipeline != nullptr) {
+		std::fprintf(stderr, "FAILED: %s: the dispatch cancelled by SIGTERM received a pipeline\n", SigtermName);
+		std::fflush(stderr);
+		std::_Exit(1);
+	}
+	std::printf("%s: SIGTERM ended the compile wait in %.1f ms\n%s: ok\n", SigtermName, woken_ms, SigtermName);
+	std::fflush(stdout);
+}
+
+int RunSigterm(GraphicContext& graphics) {
+	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
+	const auto code = EmptyComputeShader();
+	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
+	g_gate.real = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = GatedCreateComputePipelines;
+	auto* heap   = new NoImageHeap;
+	auto* module = new Module(graphics, code, 0xa5c0006u);
+	auto* cache  = new PipelineCache(graphics, heap, {}, true, 1, 1);
+	KernelEnableHostTermination_nid_no_patch();
+	cache->CancelCompileWaitsOn(LibcShutdownToken_nid_postfix());
+	LibcRegisterShutdown_nid_postfix(CheckSigterm);
+	const auto entered = ComputeEntered();
+	SetGate(false);
+	g_sigterm_wait = new std::future<ComputeWait>(WaitCompute(*cache, *module));
+	Require(WaitComputeEntered(entered), "the compile did not reach the driver");
+	g_sigterm_sent = std::chrono::steady_clock::now();
+	Require(kill(getpid(), SIGTERM) == 0, "could not send SIGTERM");
+	if (g_sigterm_wait->wait_for(5s) != std::future_status::ready) {
+		std::fprintf(stderr, "FAILED: %s: SIGTERM did not end the compile wait\n", SigtermName);
+		std::fflush(stderr);
+		std::_Exit(1);
+	}
+	LibcAwaitExit_nid_postfix();
+}
+#endif
+
+}
+
+extern "C" int RunKytyAsyncPipelineSigtermTest() {
+#if defined(__linux__)
+	try {
+		Common::InitializeThreads();
+		KytyShim::StartRuntime();
+		auto*       device = new Device;
+		std::string error;
+		if (!CreateHeadlessVulkan(device->graphics, nullptr, error)) {
+			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr &&
+			                      !error.starts_with("missing required Vulkan device extension ");
+			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", SigtermName, required ? "FAILED" : "skipped",
+			             error.c_str());
+			return required ? 1 : 77;
+		}
+		return RunSigterm(device->graphics);
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "FAILED: %s: %s\n", SigtermName, error.what());
+		return 1;
+	}
+#else
+	std::puts("kyty_shim_async_pipeline_sigterm: skipped, SIGTERM is a Linux signal");
+	return 77;
+#endif
 }
 
 extern "C" int RunKytyAsyncPipelineWaitsTest() {

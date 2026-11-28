@@ -298,6 +298,7 @@ struct PipelineCache::ManifestState {
 	std::vector<uint8_t>               module_failed;
 	std::vector<std::string>           module_failure;
 	std::unordered_map<uint64_t, std::string> refused_generics;
+	std::unordered_map<uint64_t, std::vector<uint32_t>> recorded_tables;
 	std::unordered_map<uint64_t, std::string> refused_recipes;
 	std::unordered_multimap<uint64_t, uint32_t> sampler_plan_modules;
 	std::unordered_set<uint64_t>       known_code;
@@ -887,6 +888,63 @@ bool PipelineCache::HasStartupPipelineData() {
 	return !FindManifestFiles(folders, title, stem).empty();
 }
 
+void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
+                         std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
+                         PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
+                         std::vector<uint32_t>* exact_map, std::vector<uint32_t>* generic_map) {
+	const auto add_module = [&](ManifestModule&& module) {
+		const auto [found, inserted] =
+		    module_index.try_emplace(ManifestModuleIdentity(module, StaticKey(module)), static_cast<uint32_t>(all.modules.size()));
+		if (inserted) all.modules.push_back(std::move(module));
+		return found->second;
+	};
+	const auto add_pipeline = [&](const ManifestPipeline& pipeline) {
+		const auto [found, inserted] =
+		    pipeline_index.try_emplace(ManifestPipelineIdentity(pipeline), static_cast<uint32_t>(all.pipelines.size()));
+		if (inserted) {
+			all.pipelines.push_back(pipeline);
+		} else if (MergeFloatModes(all.pipelines[found->second].float_modes, pipeline.float_modes).mixed) {
+			mixed_float_modes.insert(found->second);
+		}
+	};
+	std::vector<uint32_t> indices(loaded.modules.size());
+	std::vector<uint32_t> generic_indices(loaded.modules.size(), ManifestPipeline::NoStage);
+	for (size_t i = 0; i < loaded.modules.size(); i++) {
+		auto& module = loaded.modules[i];
+		if (host_input) host_input(module);
+		if (generic_forms && !module.generic_graphics &&
+		    (module.stage == ShaderType::Vertex || module.stage == ShaderType::Pixel || module.stage == ShaderType::Mesh)) {
+			ManifestModule generic {.stage            = module.stage,
+			                        .code_hash        = module.code_hash,
+			                        .back_hash        = module.back_hash,
+			                        .user_data_count  = module.user_data_count,
+			                        .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage),
+			                        .generic_graphics = true,
+			                        .input            = module.input};
+			generic_indices[i] = add_module(std::move(generic));
+		}
+		const bool generic = module.generic_graphics;
+		indices[i]         = add_module(std::move(module));
+		if (generic) generic_indices[i] = indices[i];
+	}
+	static_assert(ManifestNoStage == ManifestPipeline::NoStage);
+	for (auto& pipeline: loaded.pipelines) {
+		const auto projections = GenericStageProjections(pipeline.stages, indices, generic_indices);
+		for (auto& stage: pipeline.stages) {
+			if (stage != ManifestPipeline::NoStage) stage = indices[stage];
+		}
+		for (const auto& stages: projections) {
+			auto candidate        = pipeline;
+			candidate.stages      = stages;
+			candidate.from_assets = false;
+			add_pipeline(candidate);
+		}
+		add_pipeline(pipeline);
+	}
+	if (exact_map != nullptr) *exact_map = std::move(indices);
+	if (generic_map != nullptr) *generic_map = std::move(generic_indices);
+}
+
 void PipelineCache::OpenManifest() {
 	const bool warm   = Config::PipelineManifestEnabled();
 	const bool record = Config::PipelineManifestRecord() || warm;
@@ -967,54 +1025,8 @@ void PipelineCache::OpenManifest() {
 				pipeline.from_assets = true;
 			}
 		}
-		const auto add_module = [&](ManifestModule&& module) {
-			const auto [found, inserted] = state.module_index.try_emplace(
-			    ManifestModuleIdentity(module, StaticKey(module)), static_cast<uint32_t>(all.modules.size()));
-			if (inserted) all.modules.push_back(std::move(module));
-			return found->second;
-		};
-		const auto add_pipeline = [&](const ManifestPipeline& pipeline) {
-			const auto [found, inserted] = state.pipeline_index.try_emplace(
-			    ManifestPipelineIdentity(pipeline), static_cast<uint32_t>(all.pipelines.size()));
-			if (inserted) {
-				all.pipelines.push_back(pipeline);
-			} else if (MergeFloatModes(all.pipelines[found->second].float_modes, pipeline.float_modes).mixed) {
-				state.mixed_float_modes.insert(found->second);
-			}
-		};
-		std::vector<uint32_t> indices(loaded.modules.size());
-		std::vector<uint32_t> generic_indices(loaded.modules.size(), ManifestPipeline::NoStage);
-		for (size_t i = 0; i < loaded.modules.size(); i++) {
-			auto& module = loaded.modules[i];
-			SetHostInput(module);
-			if (warm && !module.generic_graphics && (module.stage == ShaderType::Vertex ||
-			    module.stage == ShaderType::Pixel || module.stage == ShaderType::Mesh)) {
-				ManifestModule generic {.stage = module.stage, .code_hash = module.code_hash,
-				    .back_hash = module.back_hash, .user_data_count = module.user_data_count,
-				    .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage),
-				    .generic_graphics = true, .input = module.input};
-				generic_indices[i] = add_module(std::move(generic));
-			}
-			const bool generic = module.generic_graphics;
-			indices[i] = add_module(std::move(module));
-			if (generic) generic_indices[i] = indices[i];
-		}
-		for (auto& pipeline: loaded.pipelines) {
-			auto candidate = pipeline;
-			bool all_generic = true;
-			for (size_t slot = 0; slot < pipeline.stages.size(); ++slot) {
-				auto& stage = pipeline.stages[slot];
-				if (stage == ManifestPipeline::NoStage) continue;
-				candidate.stages[slot] = generic_indices[stage];
-				all_generic &= candidate.stages[slot] != ManifestPipeline::NoStage;
-				stage = indices[stage];
-			}
-			if (all_generic && candidate.stages != pipeline.stages) {
-				candidate.from_assets = false;
-				add_pipeline(candidate);
-			}
-			add_pipeline(pipeline);
-		}
+		MergeLoadedManifest(all, state.module_index, state.pipeline_index, state.mixed_float_modes, loaded, warm,
+		                    [&](ManifestModule& module) { SetHostInput(module); });
 		for (const auto& layout: loaded.tessellation_layouts) {
 			if (state.layout_keys.insert(layout.first).second) {
 				all.tessellation_layouts.push_back(layout);
@@ -1226,6 +1238,14 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			const auto index = static_cast<uint32_t>(state.warm_modules.size());
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
 			const auto& module = state.warm_modules.back();
+			if (!module.generic_graphics && module.stage != ShaderType::Compute) {
+				const auto& images = module.specialization.images;
+				if (std::ranges::any_of(images, [](const auto& image) { return image.table_capacity != 0u; })) {
+					auto& tables = state.recorded_tables[module.ProgramHash()];
+					if (tables.size() < images.size()) tables.resize(images.size(), 0u);
+					for (size_t i = 0; i < images.size(); ++i) tables[i] = std::max(tables[i], images[i].table_capacity);
+				}
+			}
 			state.missing_code.push_back(0);
 			state.module_rank.push_back(UseRank(module.ProgramHash()));
 			state.module_words.push_back(0);
@@ -3551,8 +3571,14 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		                                                     options);
 		plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		if (record.generic_graphics) {
+			std::vector<uint32_t> recorded_tables;
+			{
+				std::scoped_lock lock(state.mutex);
+				if (const auto found = state.recorded_tables.find(record.ProgramHash()); found != state.recorded_tables.end())
+					recorded_tables = found->second;
+			}
 			const char* shape_refusal = "shape";
-			if (!ShaderRecompiler::IR::GenericGraphicsShape(*plan, specialization, &shape_refusal)) {
+			if (!ShaderRecompiler::IR::GenericGraphicsShape(*plan, specialization, &shape_refusal, recorded_tables)) {
 				refusal         = shape_refusal;
 				generic_refusal = true;
 				return;
@@ -3724,9 +3750,6 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 #endif
 	m_async_finished.notify_all();
 	if (!admitted) return;
-#if defined(ANYPS5_KYTY)
-	if (created && m_libraries != nullptr) m_libraries->NotePreparedPipeline(key, stages);
-#endif
 	const auto elapsed = std::chrono::steady_clock::now() - start;
 	std::scoped_lock lock(state.mutex);
 	if (!created) ManifestLog("[kyty-startup] unresolved_graphics key={:016x} reason=creation_failed", key_hash);
@@ -3913,6 +3936,7 @@ void PipelineCache::ManifestProgress(bool force) {
 	            "of the {} shaders of the last session's first minute stay created",
 	            MemoryTelemetry::released_pipelines.load(std::memory_order_relaxed), m_use_order != nullptr ? m_use_order->startup : 0u);
 #endif
+	LogSrtWalkers(idle ? "when the manifest is idle" : "when the manifest stops");
 }
 
 void PipelineCache::RecordModule(const ProgramKey&                       key,

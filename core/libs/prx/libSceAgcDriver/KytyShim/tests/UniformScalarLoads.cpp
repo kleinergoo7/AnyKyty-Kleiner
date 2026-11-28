@@ -7,10 +7,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <latch>
+#include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -61,6 +66,8 @@ constexpr uint32_t SpirvStorageUniform       = 2u;
 constexpr uint32_t SpirvStorageStorageBuffer = 12u;
 
 int g_failures = 0;
+
+std::vector<uint8_t> g_stored_plan;
 
 void Check(bool condition, const std::string& what) {
 	if (condition) return;
@@ -447,16 +454,21 @@ void RuntimeOffsetDescriptors(RecordIndex index) {
 	const auto source = Recompiler::PrepareShaderSource(code, options);
 	auto translated   = Recompiler::TranslateProgram(source.decoded, options);
 	auto plan = IR::ExtractResourcePlan(translated.program);
-	if (waterfall) {
+	IR::ResourcePlan twin;
+	{
 		IR::EncodeFailure failure;
 		std::vector<uint8_t> bytes;
-		IR::ResourcePlan restored;
-		if (!IR::SaveResourcePlan(plan, bytes, failure) || !IR::LoadResourcePlan(bytes, restored)) {
-			Check(false, "the waterfall selector survives a shader cache round trip");
+		if (!IR::SaveResourcePlan(plan, bytes, failure) || !IR::LoadResourcePlan(bytes, twin)) {
+			Check(false, "the plan survives a shader cache round trip");
 			return;
 		}
-		plan = std::move(restored);
+		Check(!twin.srt_plan_complete || !twin.resource_tracking_complete ||
+		          (twin.srt_code == nullptr && twin.srt_deferred != nullptr),
+		      "a plan read from the shader cache compiles its walker only when it is used");
+		if (index == RecordIndex::UserData) g_stored_plan = bytes;
 	}
+	if (waterfall) std::swap(plan, twin);
+	const auto counts_before = IR::ReadSrtWalkerCounts();
 	const auto bind_table = [&](size_t reg, uint64_t address, uint32_t bytes) {
 		const auto sharp = MakeSharp(address, bytes, Format32UInt, SwizzleXyzw, 3);
 		std::copy(sharp.begin(), sharp.end(), user_data.begin() + reg);
@@ -488,6 +500,24 @@ void RuntimeOffsetDescriptors(RecordIndex index) {
 			Check(false, "runtime table descriptors materialize");
 			return;
 		}
+		Check(plan.srt_deferred == nullptr || plan.srt_code != nullptr,
+		      "a deferred walker is compiled by its first use");
+		if (!wave_record || record == 0u) {
+			IR::ResourceSnapshot twin_snapshot;
+			IR::ResourceSpecialization twin_specialization;
+			const bool twin_ok = IR::MaterializeResources(twin, runtime, twin_snapshot, twin_specialization);
+			bool same = twin_ok && twin_snapshot.flattened_srt == snapshot.flattened_srt &&
+			            twin_snapshot.images.size() == snapshot.images.size() &&
+			            twin_snapshot.samplers.size() == snapshot.samplers.size();
+			for (size_t i = 0; same && i < snapshot.images.size(); ++i) {
+				same = twin_snapshot.images[i].dwords == snapshot.images[i].dwords;
+			}
+			for (size_t i = 0; same && i < snapshot.samplers.size(); ++i) {
+				same = twin_snapshot.samplers[i].dword_count == snapshot.samplers[i].dword_count &&
+				       twin_snapshot.samplers[i].dwords == snapshot.samplers[i].dwords;
+			}
+			Check(same, "a deferred walker materializes the same resources as one compiled at once");
+		}
 		const auto sampler = record;
 		const auto image = overlap ? record : combined ? 0u : 1u - record;
 		auto selected_image = snapshot.images.at(0);
@@ -509,6 +539,9 @@ void RuntimeOffsetDescriptors(RecordIndex index) {
 		          std::equal(samplers[sampler].begin(), samplers[sampler].end(), selected.dwords.begin()),
 		      "the sample uses the selected sampler");
 	}
+	const auto counts_after = IR::ReadSrtWalkerCounts();
+	Check(counts_after.first_use == counts_before.first_use + 1u,
+	      "the deferred walker of one plan is compiled once at its first use");
 	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
 	if (wave_record) {
 		bool independent_keys = false;
@@ -534,6 +567,118 @@ void RuntimeOffsetDescriptors(RecordIndex index) {
 	Check(valid, "pixel shader with runtime table descriptors: " + messages);
 }
 
+std::vector<std::unique_ptr<IR::ResourcePlan>> StoredPlans(size_t count) {
+	std::vector<std::unique_ptr<IR::ResourcePlan>> plans;
+	for (size_t i = 0; i < count; ++i) {
+		auto plan = std::make_unique<IR::ResourcePlan>();
+		if (!IR::LoadResourcePlan(g_stored_plan, *plan) || plan->srt_deferred == nullptr) {
+			Check(false, "a stored plan defers its walker");
+			return {};
+		}
+		plans.push_back(std::move(plan));
+	}
+	return plans;
+}
+
+void DeferredWalkerFromManyThreads() {
+	auto plans = StoredPlans(1);
+	if (plans.empty()) return;
+	const auto& plan   = *plans.front();
+	const auto  before = IR::ReadSrtWalkerCounts();
+	constexpr size_t Threads = 8;
+	std::latch start(Threads);
+	std::vector<std::jthread> threads;
+	for (size_t i = 0; i < Threads; ++i) {
+		threads.emplace_back([&] {
+			start.arrive_and_wait();
+			IR::ReadySrtWalker(plan);
+		});
+	}
+	threads.clear();
+	const auto after = IR::ReadSrtWalkerCounts();
+	Check(plan.srt_code != nullptr, "a walker readied by many threads is compiled");
+	Check(after.first_use == before.first_use + 1u, "a walker readied by many threads is compiled once");
+}
+
+void DeferredWalkerThinPath() {
+	IR::ResourcePlan immediate;
+	immediate.resource_tracking_complete = true;
+	immediate.srt_plan_complete          = true;
+	IR::EncodeFailure failure;
+	std::vector<uint8_t> bytes;
+	IR::ResourcePlan plan;
+	if (!IR::SaveResourcePlan(immediate, bytes, failure) || !IR::LoadResourcePlan(bytes, plan)) {
+		Check(false, "a register-only plan survives a shader cache round trip");
+		return;
+	}
+	IR::CompileSrtWalker(immediate);
+	Check(plan.srt_code == nullptr && plan.srt_deferred != nullptr, "a register-only stored plan defers its walker");
+	const std::array<uint32_t, 2> words {4, 7};
+	for (size_t count = 0; count <= words.size(); ++count) {
+		const std::span<const uint32_t> user_data(words.data(), count);
+		const IR::SrtRuntime runtime {.user_data = user_data};
+		IR::ResourceSnapshot immediate_snapshot;
+		IR::ResourceSnapshot snapshot;
+		IR::ResourceSpecialization immediate_live;
+		IR::ResourceSpecialization live;
+		const bool expected = IR::MaterializeGenericGraphics(immediate, runtime, immediate_snapshot, immediate_live, {});
+		const bool got      = IR::MaterializeGenericGraphics(plan, runtime, snapshot, live, {});
+		Check(plan.srt_code != nullptr && plan.srt_user_data == immediate.srt_user_data,
+		      "the register-only path readies the deferred walker before it reads its register count");
+		Check(got == expected && (!got || std::ranges::equal(snapshot.user_data, immediate_snapshot.user_data)),
+		      "a register-only stage with a deferred walker answers like one compiled at once");
+	}
+}
+
+std::atomic<uint32_t> g_placed_threads {0};
+
+void CountPlacedThread() {
+	g_placed_threads.fetch_add(1);
+}
+
+void DeferredWalkerWarmer() {
+	constexpr size_t Count = 256;
+	{
+		auto plans = StoredPlans(Count);
+		if (plans.empty()) return;
+		std::vector<const IR::ResourcePlan*> queued;
+		for (const auto& plan: plans) queued.push_back(plan.get());
+		const auto before = IR::ReadSrtWalkerCounts();
+		g_placed_threads  = 0;
+		auto warmer       = std::make_unique<IR::SrtWalkerWarmer>(queued, 4, CountPlacedThread);
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+		while (IR::ReadSrtWalkerCounts().ahead_ns == before.ahead_ns && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		warmer.reset();
+		const auto after = IR::ReadSrtWalkerCounts();
+		Check(g_placed_threads == 4u, "each warmer thread is placed before it compiles");
+		Check(after.queued == before.queued + Count && after.ahead == before.ahead + Count &&
+		          after.first_use == before.first_use && after.ahead_ns > before.ahead_ns,
+		      "the warmer compiles every queued walker ahead and records its time");
+		Check(std::ranges::all_of(plans, [](const auto& plan) { return plan->srt_code != nullptr; }),
+		      "every warmed plan has its walker");
+	}
+	{
+		auto plans = StoredPlans(Count);
+		if (plans.empty()) return;
+		std::vector<const IR::ResourcePlan*> queued;
+		for (const auto& plan: plans) queued.push_back(plan.get());
+		const auto before = IR::ReadSrtWalkerCounts();
+		auto warmer       = std::make_unique<IR::SrtWalkerWarmer>(queued, 4, nullptr);
+		for (size_t i = Count; i-- > Count / 2;) IR::ReadySrtWalker(*plans[i]);
+		warmer.reset();
+		const auto stopped = IR::ReadSrtWalkerCounts();
+		for (const auto& plan: plans) IR::ReadySrtWalker(*plan);
+		const auto after = IR::ReadSrtWalkerCounts();
+		Check(stopped.ahead == after.ahead, "a stopped warmer compiles nothing after its destruction");
+		Check((after.ahead - before.ahead) + (after.first_use - before.first_use) == Count,
+		      "each walker is compiled once, ahead or at its first use");
+		Check(std::ranges::all_of(plans, [](const auto& plan) { return plan->srt_code != nullptr; }),
+		      "every plan has its walker after the warmer stops");
+	}
+}
+
 }
 
 int main() {
@@ -552,6 +697,13 @@ int main() {
 	}
 	try {
 		IndirectTypedLoad();
+	} catch (const Common::SoftExitError& error) {
+		Check(false, error.what());
+	}
+	try {
+		DeferredWalkerFromManyThreads();
+		DeferredWalkerThinPath();
+		DeferredWalkerWarmer();
 	} catch (const Common::SoftExitError& error) {
 		Check(false, error.what());
 	}

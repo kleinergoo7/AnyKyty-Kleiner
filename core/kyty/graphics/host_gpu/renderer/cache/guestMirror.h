@@ -3,6 +3,7 @@
 
 #include "graphics/host_gpu/memoryTelemetry.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/cache/mirrorEviction.h"
 #include "graphics/host_gpu/renderer/cache/mirrorWindowTable.h"
 #include "graphics/host_gpu/renderer/cache/usageBitmap.h"
 #include "common/threadSafety.h"
@@ -73,7 +74,23 @@ public:
 		uint64_t request_longest_ns = 0;
 		uint64_t waits              = 0;
 		uint64_t unbound_reads      = 0;
+		uint64_t spilled_chunks     = 0;
+		uint64_t settles            = 0;
 	};
+
+	struct TeardownStats {
+		uint64_t size        = 0;
+		uint64_t blocks      = 0;
+		uint64_t calls       = 0;
+		uint64_t chunks      = 0;
+		uint64_t unbind_ns   = 0;
+		uint64_t longest_ns  = 0;
+		uint64_t free_ns     = 0;
+		uint64_t destroy_ns  = 0;
+	};
+
+	static constexpr size_t   TeardownBindsPerCall = 256;
+	static constexpr uint64_t TeardownPauseNs      = 1'000'000;
 
 	using Wait = MirrorWait;
 	using Runs = std::vector<std::pair<uint64_t, uint64_t>>;
@@ -121,6 +138,7 @@ public:
 		ForEachSet(m_owned.get(), PageBits, vaddr, size, std::forward<Func>(func));
 	}
 	[[nodiscard]] uint64_t OutsideBlocks() const noexcept { return m_outside_blocks; }
+	[[nodiscard]] uint64_t HostChunks() const noexcept { return m_spilled_chunks.load(std::memory_order_relaxed); }
 	[[nodiscard]] bool     SharedQueue() const noexcept { return m_shared_queue; }
 
 	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
@@ -128,7 +146,7 @@ public:
 	void               Use(uint64_t vaddr, uint64_t size) noexcept;
 	void               NoteDevice(uint64_t vaddr, uint64_t size) noexcept;
 	void               Age(uint32_t frame);
-	void               PickOldest(uint64_t max_blocks, uint32_t older_than, Runs& victims) const;
+	void               PickVictims(uint64_t over, uint32_t older_than, Runs& victims);
 	void               Release(const Runs& runs);
 	[[nodiscard]] Wait Submit();
 	void               Flush();
@@ -137,6 +155,8 @@ public:
 	void               NoteUnboundRead() noexcept { m_unbound_reads.fetch_add(1, std::memory_order_relaxed); }
 	[[nodiscard]] Stats TakeStats();
 	[[nodiscard]] Stats Totals() const;
+	[[nodiscard]] TeardownStats Teardown();
+	[[nodiscard]] bool          Closed() const noexcept { return m_closed.load(std::memory_order_acquire); }
 
 private:
 	struct Run {
@@ -159,6 +179,7 @@ private:
 		VmaAllocation    allocation = nullptr;
 		uint32_t         used   = 0;
 		uint32_t         next   = 0;
+		bool             local  = true;
 	};
 	struct Slot {
 		uint32_t chunk = 0;
@@ -227,6 +248,7 @@ private:
 	std::unique_ptr<std::atomic<uint64_t>[]> m_bound;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_ready;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_owned;
+	std::unique_ptr<std::atomic<uint64_t>[]> m_host;
 	uint64_t                                 m_words          = 0;
 	UsageBitmap                              m_used;
 	std::vector<uint64_t>                    m_device;
@@ -243,8 +265,11 @@ private:
 	std::vector<Chunk>                 m_chunks;
 	uint32_t                           m_current_chunk = UINT32_MAX;
 	std::vector<Slot>                  m_free_slots;
+	std::vector<Slot>                  m_spill_slots;
 	std::vector<uint32_t>              m_free_chunks;
 	std::unordered_map<uint64_t, Slot> m_block_slots;
+	MirrorEviction::Admission          m_admission;
+	MirrorEviction::Picker             m_picker;
 	std::vector<vk::SparseMemoryBind>  m_binds;
 
 	Common::AnnotatedMutex      m_mutex;
@@ -254,6 +279,8 @@ private:
 
 	std::atomic<uint64_t> m_bound_blocks {0};
 	std::atomic<uint64_t> m_chunk_count {0};
+	std::atomic<uint64_t> m_spilled_chunks {0};
+	std::atomic<uint64_t> m_settles {0};
 	std::atomic<uint64_t> m_calls {0};
 	std::atomic<uint64_t> m_blocks {0};
 	std::atomic<uint64_t> m_unbound_blocks {0};
@@ -273,6 +300,7 @@ private:
 	std::atomic<uint64_t> m_run_since {0};
 	std::atomic<uint64_t> m_stage_since {0};
 	std::atomic<uint64_t> m_commands_done {0};
+	std::atomic<bool>     m_closed {false};
 	Stats                 m_taken;
 
 	std::jthread m_binder;

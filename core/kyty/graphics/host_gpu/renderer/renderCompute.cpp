@@ -178,7 +178,7 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		if (program.info.buffers[i].written) {
 			const auto descriptor =
 			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-			(void)cache.ClearMeta(descriptor.Base48());
+			(void)cache.ClearMeta({descriptor.Base48(), descriptor.GetSize()});
 		}
 	}
 	return clears;
@@ -620,8 +620,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const auto& program   = input_info.stage.module->info;
 		const auto& resources = *input_info.stage.resources;
 		buffer.EndRendering();
-		auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
-		auto& bindings = m_compute_bindings;
+		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		if (!compiled) return;
+		auto& pipeline = *compiled;
+		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
 		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 			std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
@@ -1022,8 +1024,10 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		(void)TryConsumeComputeMetaClear(input_info, buffer);
 	}
 	buffer.EndRendering();
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
-	auto& bindings = m_compute_bindings;
+	auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	if (!compiled) return;
+	auto& pipeline = *compiled;
+	auto& bindings = ComputeBindings(input_info.stage);
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
 	FindBuffers(std::span {&descriptor_stage, 1u});
@@ -1151,8 +1155,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const auto record = [&](ShaderComputeInputInfo& input_info, uint32_t rt_pass) {
 		buffer.EndRendering();
-		auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
-		auto& bindings = m_compute_bindings;
+		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
+		if (!compiled) return;
+		auto& pipeline = *compiled;
+		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheDmaBases(m_context, input_info.stage);

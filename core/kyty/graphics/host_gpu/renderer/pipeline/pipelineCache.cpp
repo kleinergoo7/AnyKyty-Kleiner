@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
@@ -932,6 +933,7 @@ void GuestReadLog::RefreshDescriptorWords(
 			}
 			const auto& plan     = *plans[load.stage];
 			auto&       snapshot = resources[load.stage];
+			ShaderRecompiler::IR::ReadySrtWalker(plan);
 			const auto flat_word = uint64_t {load.source} * 8u + load.word;
 			if (flat_word < plan.descriptor_word_flat.size() &&
 			    plan.descriptor_word_flat[flat_word] < snapshot.flattened_srt.size()) {
@@ -1674,6 +1676,7 @@ const ShaderModule* PipelineCache::GetRuntimeSamplerProgram(const ShaderParams& 
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               uint32_t& push_data_cursor, bool prefer_generic) {
+	if (m_foreground_compile.Cancelled()) return nullptr;
 	Common::SkipLog::Request(params.hash);
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
 	ShaderRecompiler::IR::SrtRuntime runtime {
@@ -2070,6 +2073,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		WarmUp(shader_store, driver_cache_restored);
 	}
 	OpenManifest();
+	WarmSrtWalkers();
 	for (uint32_t i = 0; i < CompileWorkers; i++) {
 		m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
 	}
@@ -2096,7 +2100,29 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	StartPrecompile();
 }
 
+void PipelineCache::CancelCompileWaits() {
+	{
+		std::lock_guard lock(m_async_mutex);
+		m_foreground_compile.Cancel();
+	}
+	m_async_finished.notify_all();
+}
+
+void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
+	m_cancel_on_stop.emplace(std::move(stop), std::function<void()>([this] { CancelCompileWaits(); }));
+}
+
 PipelineCache::~PipelineCache() {
+	m_walker_warmer.reset();
+	LogSrtWalkers("at the end of the session");
+	m_cancel_on_stop.reset();
+	CancelCompileWaits();
+	m_foreground_compile.Join();
+	for (const auto& abandoned: m_foreground_compile.TakeAbandoned()) {
+		MemoryTelemetry::Destroy(m_graphics.device, abandoned.pipeline.pipeline);
+		m_graphics.device.destroyPipelineLayout(abandoned.pipeline.pipeline_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.descriptor_set_layout, nullptr);
+	}
 	m_precompile = {};
 #if defined(ANYPS5_KYTY)
 	StopChains();
@@ -2186,49 +2212,27 @@ bool PipelineCache::InitializeDriverCache() {
 	} else if (!m_driver_cache_path.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: initializing {}", path);
 	}
-	std::vector<uint8_t> initial_data;
+	DriverCacheFile::Payload       initial_data;
 	MemoryTelemetry::PipelineBytes tracked_bytes;
 	if (cache_exists) {
-		Common::File file(m_driver_cache_path, Common::File::Mode::Read);
-		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
-		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
-		if (file_size >= signature.size() + sizeof(uint64_t) &&
-		    file_size <= std::numeric_limits<uint32_t>::max()) {
-			std::string cached_signature(signature.size(), '\0');
-			uint64_t    payload_hash = 0;
-			initial_data.resize(file_size - signature.size() - sizeof(payload_hash));
-			tracked_bytes.Set(initial_data.capacity());
-			uint32_t signature_read = 0;
-			uint32_t hash_read      = 0;
-			uint32_t payload_read   = 0;
-			file.Read(cached_signature.data(), static_cast<uint32_t>(cached_signature.size()),
-			          &signature_read);
-			file.Read(&payload_hash, sizeof(payload_hash), &hash_read);
-			file.Read(initial_data.data(), static_cast<uint32_t>(initial_data.size()),
-			          &payload_read);
-			file.Close();
-			if (signature_read != cached_signature.size() || hash_read != sizeof(payload_hash) ||
-			    payload_read != initial_data.size() || cached_signature != signature ||
-			    XXH3_64bits(initial_data.data(), initial_data.size()) != payload_hash) {
-				initial_data.clear();
-				PipelineCacheLog(
-				    "Vulkan pipeline cache: invalidating {} (driver or data mismatch)",
-				    path);
-			}
-		} else {
-			file.Close();
+		const auto read = DriverCacheFile::Read(
+		    m_driver_cache_path, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()), initial_data,
+		    [&](size_t bytes) { tracked_bytes.Set(bytes); });
+		if (read == DriverCacheFile::ReadResult::InvalidSize) {
 			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (invalid file size)", path);
+		} else if (read == DriverCacheFile::ReadResult::Mismatch) {
+			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (driver or data mismatch)", path);
 		}
 	}
 
 	vk::PipelineCacheCreateInfo create {};
-	create.initialDataSize = initial_data.size();
-	create.pInitialData    = initial_data.empty() ? nullptr : initial_data.data();
+	create.initialDataSize = initial_data.size;
+	create.pInitialData    = initial_data.size == 0 ? nullptr : initial_data.data.get();
 	auto result = MemoryTelemetry::Create(m_graphics.device, create, m_driver_cache);
-	if (result != vk::Result::eSuccess && !initial_data.empty()) {
+	if (result != vk::Result::eSuccess && initial_data.size != 0) {
 		PipelineCacheLog("Vulkan pipeline cache: driver rejected {} ({}); starting empty", path,
 		                 vk::to_string(result));
-		initial_data.clear();
+		initial_data = {};
 		create.initialDataSize = 0;
 		create.pInitialData    = nullptr;
 		result = MemoryTelemetry::Create(m_graphics.device, create, m_driver_cache);
@@ -2238,9 +2242,9 @@ bool PipelineCache::InitializeDriverCache() {
 		m_driver_cache = nullptr;
 		return false;
 	}
-	if (!initial_data.empty()) {
+	if (initial_data.size != 0) {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
-		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
+		                 static_cast<double>(initial_data.size) / 1'000'000.0, path);
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
 	}
@@ -2255,7 +2259,7 @@ bool PipelineCache::InitializeDriverCache() {
 			PostDueDriverCache();
 		}
 	});
-	return !initial_data.empty();
+	return initial_data.size != 0;
 }
 
 void PipelineCache::CheckpointDriverCache(bool slow_creation) {
@@ -2311,17 +2315,20 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {
 		size   = 0;
 		result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr);
-		if (result != vk::Result::eSuccess || size == 0 ||
-		    size > std::numeric_limits<uint32_t>::max()) {
+		if (result != vk::Result::eSuccess || size == 0) {
 			break;
 		}
-		if (checkpoint) {
-			const auto memory = Common::ReadSystemMemory();
-			if (memory && !ManifestAdmission::CheckpointFits(size, memory->total, memory->available)) {
+		if (const auto memory = Common::ReadSystemMemory();
+		    memory && !ManifestAdmission::CheckpointFits(size, memory->total, memory->available)) {
+			if (checkpoint) {
 				std::lock_guard lock(m_driver_cache_mutex);
 				m_driver_cache_dirty = true;
-				return;
+			} else {
+				PipelineCacheLog("Vulkan pipeline cache: save skipped ({:.2f} MB, {:.2f} MB of memory available)",
+				                 static_cast<double>(size) / 1'000'000.0,
+				                 static_cast<double>(memory->available) / 1'000'000.0);
 			}
+			return;
 		}
 		payload = std::make_unique_for_overwrite<uint8_t[]>(size);
 		tracked_bytes.Set(size);
@@ -2332,36 +2339,25 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		payload.reset();
 		tracked_bytes.Set(0);
 	}
-	if (result != vk::Result::eSuccess || size == 0 ||
-	    size > std::numeric_limits<uint32_t>::max()) {
+	if (result != vk::Result::eSuccess || size == 0) {
 		PipelineCacheLog("Vulkan pipeline cache: save failed ({}, {:.2f} MB)",
 		                 vk::to_string(result), static_cast<double>(size) / 1'000'000.0);
 		return;
 	}
-	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
-	const auto payload_hash = XXH3_64bits(payload.get(), size);
-	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
 	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
 		return;
 	}
-	auto temp_path = m_driver_cache_path;
-	temp_path += ".tmp";
-	Common::File file;
-	uint32_t     prefix_written  = 0;
-	uint32_t     payload_written = 0;
-	if (file.Create(temp_path)) {
-		file.Write(prefix.data(), static_cast<uint32_t>(prefix.size()), &prefix_written);
-		file.Write(payload.get(), static_cast<uint32_t>(size), &payload_written);
+	const auto written = DriverCacheFile::Write(m_driver_cache_path,
+	                                            DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()),
+	                                            std::span<const uint8_t>(payload.get(), size));
+	if (written == DriverCacheFile::WriteResult::NoSpace) {
+		PipelineCacheLog("Vulkan pipeline cache: not saved, not enough disk space for {:.2f} MB in {}",
+		                 static_cast<double>(size) / 1'000'000.0,
+		                 Common::PathToString(m_driver_cache_path.parent_path()));
+		return;
 	}
-	const bool flushed = !file.IsInvalid() && file.Flush();
-	file.Close();
-	const bool written = prefix_written == prefix.size() && payload_written == size && flushed;
-	std::error_code error;
-	if (written) {
-		std::filesystem::rename(temp_path, m_driver_cache_path, error);
-	}
-	if (!written || error) {
+	if (written != DriverCacheFile::WriteResult::Written) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 		                 Common::PathToString(m_driver_cache_path));
 		return;
@@ -3120,7 +3116,7 @@ bool PipelineCache::WaitForCompile(const ProgramKey& key) {
 		std::this_thread::yield();
 		LockPrograms();
 		const auto active = m_in_flight.find(copy);
-		if (active == m_in_flight.end() || active->second) return true;
+		if (m_foreground_compile.Cancelled() || active == m_in_flight.end() || active->second) return true;
 	}
 }
 
@@ -3588,7 +3584,7 @@ void PipelineCache::QueueSiblingPipeline(const GraphicsPipelineKey&             
 
 bool PipelineCache::WaitGraphicsPipeline(std::unique_lock<std::mutex>& lock, const GraphicsPipelineKey& key,
                                          std::optional<std::chrono::steady_clock::time_point> until) {
-	const auto finished = [&] { return m_async_stopping || !m_async_pending_graphics.contains(key); };
+	const auto finished = [&] { return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_graphics.contains(key); };
 	if (!until) {
 		m_async_finished.wait(lock, finished);
 		return true;
@@ -4173,6 +4169,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
                                                             const DrawTargets&     targets,
                                                             bool                   allow_async,
                                                             bool                   native_bindings, bool ready_only) {
+	if (m_foreground_compile.Cancelled()) return nullptr;
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -4399,10 +4396,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		const GuestClockHold clock_hold;
 		auto&                cached = m_native_graphics_pipelines[key];
 		cached.native_bindings      = true;
-#if defined(ANYPS5_KYTY)
-		if (!CreateGraphicsPipelineFast(cached, key, stages))
-#endif
-			CreatePipelineInternal(m_graphics, cached, key, stages, m_driver_cache);
+		if (!CompileGraphicsPipeline(cached, key, stages)) return nullptr;
 		EXIT_NOT_IMPLEMENTED(cached.pipeline == nullptr || cached.pipeline_layout == nullptr);
 		StoreNativePipeline(key, stages);
 		return &cached;
@@ -4481,6 +4475,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		std::chrono::steady_clock::time_point wait_from;
 #endif
 		for (;;) {
+			if (m_foreground_compile.Cancelled()) return nullptr;
 			if (auto node = m_async_ready.extract(key); !node.empty()) {
 				lock.unlock();
 #if defined(ANYPS5_KYTY)
@@ -4635,10 +4630,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			stall.emplace(*this);
 #endif
 		}
-#if defined(ANYPS5_KYTY)
-		if (!CreateGraphicsPipelineFast(pipeline, key, stages))
-#endif
-			CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		if (!CompileGraphicsPipeline(pipeline, key, stages)) return nullptr;
 #if defined(ANYPS5_KYTY)
 		const auto* route = PipelineRouteNote();
 		LogRuntimePipelineMiss("graphics", route == nullptr ? "sync" : route,
@@ -4656,6 +4648,29 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	m_last_graphics_pipeline = &pipeline;
 
 	return &pipeline;
+}
+
+bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
+                                            const std::array<const ShaderModule*, 4>& stages) {
+	auto compiled = m_foreground_compile.Run([this, key, stages, native = pipeline.native_bindings] {
+		ForegroundPipeline created;
+		created.pipeline.native_bindings = native;
+#if defined(ANYPS5_KYTY)
+		PipelineRouteNote() = nullptr;
+		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages))
+#endif
+			CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache);
+#if defined(ANYPS5_KYTY)
+		created.route = PipelineRouteNote();
+#endif
+		return created;
+	});
+	if (!compiled) return false;
+#if defined(ANYPS5_KYTY)
+	PipelineRouteNote() = compiled->route;
+#endif
+	pipeline = std::move(compiled->pipeline);
+	return true;
 }
 
 #if defined(ANYPS5_KYTY)
@@ -4834,19 +4849,20 @@ bool PipelineCache::GetGenericCheckStage(const ShaderStageRuntime& exact, Shader
 }
 
 PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComputeInputInfo& input_info) {
+	if (m_foreground_compile.Cancelled()) return nullptr;
 	const auto& module = *input_info.stage.module;
 	if (const auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
 		return &found->second;
 	}
 	if (m_async_threads.empty()) {
-		return &GetComputePipeline(input_info);
+		return GetComputePipeline(input_info);
 	}
 	{
 		std::unique_lock lock(m_async_mutex);
 #if defined(ANYPS5_KYTY)
 		if (m_released_compute.contains(module.id)) {
 			lock.unlock();
-			return &GetComputePipeline(input_info);
+			return GetComputePipeline(input_info);
 		}
 #endif
 		if (!m_async_ready_compute.contains(module.id)) {
@@ -4867,12 +4883,13 @@ PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComput
 			}
 		}
 	}
-	return &GetComputePipeline(input_info);
+	return GetComputePipeline(input_info);
 }
 
-PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
+PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 
+	if (m_foreground_compile.Cancelled()) return nullptr;
 	const auto& module = *input_info.stage.module;
 
 	const ShaderModule* const stages[] = {&module};
@@ -4880,7 +4897,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		if (!found->second.use_noted) {
 			NoteUse(found->second, stages);
 		}
-		return found->second;
+		return &found->second;
 	}
 #if defined(ANYPS5_KYTY)
 	std::atomic_ref<bool>(module.pipeline_requested).store(true, std::memory_order_relaxed);
@@ -4889,6 +4906,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 	if (m_async_handoff) {
 		std::unique_lock lock(m_async_mutex);
 		for (;;) {
+			if (m_foreground_compile.Cancelled()) return nullptr;
 			if (auto node = m_async_ready_compute.extract(module.id); !node.empty()) {
 #if defined(ANYPS5_KYTY)
 				m_installed_compute_ready.insert(module.id);
@@ -4901,7 +4919,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 				}
 #endif
 				NoteUse(ready, stages);
-				return ready;
+				return &ready;
 			}
 			if (m_async_stopping || !m_async_pending_compute.contains(module.id)) {
 				ClaimComputePipeline(module.id);
@@ -4923,7 +4941,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 #endif
 			}
 			m_async_finished.wait(lock, [&] {
-				return m_async_stopping || !m_async_pending_compute.contains(module.id);
+				return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_compute.contains(module.id);
 			});
 		}
 	}
@@ -4939,14 +4957,14 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 			pipeline.stored = true;
 			NoteInstalledComputeReady(module.id, pipeline);
 			NoteUse(pipeline, stages);
-			return pipeline;
+			return &pipeline;
 		}
 	}
 	if ((module.linked_prepared || CanUseComputeBinaries(m_graphics, module)) &&
 	    FindComputePipeline(m_graphics, pipeline, module, m_driver_cache)) {
 		NoteInstalledComputeReady(module.id, pipeline);
 		NoteUse(pipeline, stages);
-		return pipeline;
+		return &pipeline;
 	}
 #endif
 
@@ -4969,10 +4987,18 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 #if defined(ANYPS5_KYTY)
 		LogRuntimePipelineMiss("compute", "sync", module.id, module.info.shader_hash);
 		LogComputeDispatchOrigin(module, "sync");
-		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, ComputePipelineCacheMode::KnownMiss);
-#else
-		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
 #endif
+		auto compiled = m_foreground_compile.Run([this, &module] {
+			ForegroundPipeline created;
+#if defined(ANYPS5_KYTY)
+			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache, ComputePipelineCacheMode::KnownMiss);
+#else
+			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache);
+#endif
+			return created;
+		});
+		if (!compiled) return nullptr;
+		pipeline = std::move(compiled->pipeline);
 	}
 #if defined(ANYPS5_KYTY)
 	NoteInstalledComputeReady(module.id, pipeline);
@@ -4980,6 +5006,6 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 	NoteCreatedPipeline(started);
 	NoteUse(pipeline, stages);
 
-	return pipeline;
+	return &pipeline;
 }
 }

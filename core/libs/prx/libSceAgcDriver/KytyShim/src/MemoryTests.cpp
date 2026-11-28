@@ -34,6 +34,7 @@
 #include <vector>
 
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -48,6 +49,7 @@ constexpr int MapFixed = 0x10;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
+        std::fflush(stdout);
         std::fprintf(stderr, "KytyShim memory check failed at %s:%u\n", location.file_name(), static_cast<unsigned>(location.line()));
         std::abort();
     }
@@ -1475,9 +1477,56 @@ void TestPopulatedRunsDirectAliases() {
         sparse ? "report exactly their populated runs" : "report no populated runs without the memory files (plain reads)");
 }
 
+void TestBackingFileBlocksByFile() {
+    int guestFile = -1;
+    int directFile = -1;
+    ViewFiles(&guestFile, &directFile);
+    std::uint64_t guest = 0;
+    std::uint64_t direct = 0;
+    if (!Memory::TryGetBackingFileBlocks(guest, direct)) {
+        Require(guest == 0 && direct == 0 && Memory::BackingFileBlocks() == 0);
+        std::printf("backing file blocks: not counted without the memory view\n");
+        return;
+    }
+    Require(guest == static_cast<std::uint64_t>(FileBlocks(guestFile)));
+    Require(direct == static_cast<std::uint64_t>(FileBlocks(directFile)));
+    Require(Memory::BackingFileBlocks() == guest + direct);
+    void* flexible = nullptr;
+    Require(sceKernelMapFlexibleMemory(&flexible, 16 * Page, CpuReadWrite, 0) == 0 && flexible != nullptr);
+    static_cast<std::uint8_t*>(flexible)[5 * Page + 3] = 0x5a;
+    std::uint64_t guestAfter = 0;
+    std::uint64_t directAfter = 0;
+    Require(Memory::TryGetBackingFileBlocks(guestAfter, directAfter));
+    Require(guestAfter > guest && directAfter == direct);
+    const auto directSize = static_cast<int64_t>(sceKernelGetDirectMemorySize());
+    const int64_t low = directSize - 1024 * 1024 * 1024;
+    int64_t phys = -1;
+    Require(sceKernelAllocateDirectMemory(low, directSize - 512 * 1024 * 1024, 16 * Page, 0, 0, &phys) == 0 && phys >= low);
+    std::size_t empty = 16;
+    for (std::size_t page = 0; page < 16 && empty == 16; ++page) {
+        if (FileHole(directFile, static_cast<std::uint64_t>(phys) + page * Page, Page)) empty = page;
+    }
+    Require(empty < 16);
+    void* mapped = nullptr;
+    Require(sceKernelMapDirectMemory(&mapped, 16 * Page, CpuReadWrite | GpuReadWrite, 0, phys, 0) == 0 && mapped != nullptr);
+    static_cast<std::uint8_t*>(mapped)[empty * Page + 1] = 0xa5;
+    std::uint64_t guestLast = 0;
+    std::uint64_t directLast = 0;
+    Require(Memory::TryGetBackingFileBlocks(guestLast, directLast));
+    Require(guestLast == guestAfter && directLast > directAfter);
+    Require(Memory::BackingFileBlocks() == guestLast + directLast);
+    Require(sceKernelMunmap(Address(mapped), 16 * Page) == 0);
+    Require(sceKernelReleaseDirectMemory(phys, 16 * Page) == 0);
+    Require(sceKernelMunmap(Address(flexible), 16 * Page) == 0);
+    std::printf("backing file blocks: a guest page counts in the guest file only (%llu -> %llu), a direct page in the direct file only (%llu -> %llu)\n",
+        static_cast<unsigned long long>(guest), static_cast<unsigned long long>(guestAfter), static_cast<unsigned long long>(directAfter),
+        static_cast<unsigned long long>(directLast));
+}
+
 }
 
 int main() {
+    Require(prctl(PR_SET_THP_DISABLE, 1L, 0L, 0L, 0L) == 0);
     setenv("APS5_HEAP_CACHE_MIB", "0", 1);
     Require(Libs::LibKernel::Memory::Shim::ViewEnabled());
     TestFlexible();
@@ -1504,6 +1553,7 @@ int main() {
     TestSparseReadsSwappedPage();
     TestPopulatedRunsThousandsOfMaps();
     TestPopulatedRunsDirectAliases();
+    TestBackingFileBlocksByFile();
     TestHostWriteHoldRaised();
     TestThreadRegistryRaised();
     TestViewHookRaised();

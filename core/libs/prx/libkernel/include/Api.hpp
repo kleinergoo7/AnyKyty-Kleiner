@@ -787,6 +787,9 @@ MallocReplace* APS5_VABI sceKernelGetSanitizerMallocReplaceExternal(void);
 NewReplace* APS5_VABI sceKernelGetSanitizerNewReplaceExternal(void);
 int APS5_VABI getitimer_nid_postfix(int which, GuestItimerval* output);
 int APS5_VABI setitimer_nid_postfix(int which, const GuestItimerval* value, GuestItimerval* previous);
+#ifdef __linux__
+void KernelEnableHostTermination_nid_no_patch();
+#endif
 GuestHandler APS5_VABI signal_nid_postfix(int guest, GuestHandler handler);
 GuestHandler APS5_VABI sigset_nid_postfix(int guest, GuestHandler disposition);
 int APS5_VABI sigpause_nid_postfix(int mask);

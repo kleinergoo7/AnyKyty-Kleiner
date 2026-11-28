@@ -82,7 +82,8 @@ public:
 	                                           vk::ImageAspectFlags aspects);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc,
-	                                            ImageId* stencil = nullptr);
+	                                            ImageId* stencil = nullptr,
+	                                            vk::ClearDepthStencilValue clear = {});
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];
 		TouchImage(image);
@@ -103,11 +104,12 @@ public:
 	[[nodiscard]] bool MayHoldImages(uint64_t address, uint64_t size) const noexcept;
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
-	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
-	[[nodiscard]] bool ClearMeta(uint64_t address);
+	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t first, uint32_t count = 1);
+	[[nodiscard]] bool ClearMeta(GuestRange written);
 	[[nodiscard]] bool CoversMeta(uint64_t address, uint64_t size);
+	[[nodiscard]] bool HasPendingHtileClear(ImageId id, const Image& image);
+	[[nodiscard]] bool ConsumeHtileClear(ImageId id, const ImageViewInfo& view);
 	void               NoteMetaFill(uint64_t address, uint64_t size, uint32_t value, bool in_memory);
-	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void MapMemory(uint64_t address, uint64_t size);
@@ -249,7 +251,17 @@ private:
 	struct MetaDataInfo {
 		std::bitset<8192> clear_mask;
 		ImageId owner;
+		vk::ClearDepthStencilValue clear_value {};
 	};
+
+	struct MetaSlices {
+		MetaDataInfo* meta = nullptr;
+		uint32_t first = 0;
+		uint32_t count = 0;
+	};
+
+	[[nodiscard]] MetaSlices FindMetaSlices(GuestRange written) KYTY_REQUIRES(m_lock);
+	[[nodiscard]] MetaDataInfo* OwnedHtile(ImageId id, const Image& image) KYTY_REQUIRES(m_lock);
 
 	struct OverlapResult {
 		ImageId image;
@@ -465,9 +477,11 @@ private:
 	vk::Rect2D BeginColorRendering(Image& image, vk::Format format, uint32_t level,
 	                               uint32_t layer, uint32_t layers, const vk::ClearValue* clear,
 	                               const CommandRecorder& command);
-	void RefreshCopySource(ImageId id);
+	void RefreshCopySource(ImageId id) KYTY_REQUIRES(m_lock);
+	void MaterializeHtileClear(ImageId id, uint32_t first = 0, uint32_t count = UINT32_MAX)
+	    KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId FindDepthCopyLocked(ImageId source_id, const ImageInfo& requested);
-	void RefreshDepthCopy(ImageId copy_id);
+	void RefreshDepthCopy(ImageId copy_id) KYTY_REQUIRES(m_lock);
 	void ReleaseDepthCopies(ImageId color_id);
 	void                  ParkImage(ImageId id) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId UnparkImage(const ImageInfo& info) KYTY_REQUIRES(m_lock);
@@ -479,7 +493,7 @@ private:
 	void                  RetileStencilCopy(Image& copy, const Image& association, Image& depth,
 	                                        bool write_back);
 	[[nodiscard]] ImageId FindLiveStencilStorageCopy(ImageId association, const ImageDesc& desc);
-	void                  RefreshStencilCopy(ImageId copy_id);
+	void                  RefreshStencilCopy(ImageId copy_id) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] bool    WriteBackStencilCopy(ImageId copy_id);
 	void                  WriteBackStencilCopies(ImageId depth_id);
 	void                  FinishStencilStorageWrite(ImageId copy_id);
@@ -493,7 +507,7 @@ private:
 	void FinishReplacementCopy(Image& destination, ImageId source_id) KYTY_REQUIRES(m_lock);
 	void ValidateImageViewDesc(const ImageDesc& desc) const;
 
-	[[nodiscard]] bool DownloadImageMemory(ImageId id);
+	[[nodiscard]] bool DownloadImageMemory(ImageId id) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] bool DownloadQueuedImages();
 	void               ProtectPendingImageWriteBacks(uint64_t address, uint64_t size);
 	void               ApplyPartialBufferCopy(uint64_t address, uint64_t size, const Buffer& buffer,
@@ -581,6 +595,7 @@ private:
 		uint64_t  epoch        = 0;
 		bool      exact_format = false;
 		bool      valid        = false;
+		BindingType binding    = BindingType::Texture;
 	};
 	static constexpr size_t                                   ExactLookupWays = 1024;
 	std::unique_ptr<std::array<ExactLookup, ExactLookupWays>> m_exact_lookups =

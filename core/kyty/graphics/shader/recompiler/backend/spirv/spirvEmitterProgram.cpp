@@ -338,6 +338,7 @@ void EmitReturn(ValueEmitContext& ctx) {
 		                          EmitAddU32(state, object, primitive));
 	}
 	FlushOracleCounts(ctx.state);
+	FlushDeferredCounts(ctx.state);
 	ctx.state.builder.AddFunction(spv::OpReturn);
 }
 

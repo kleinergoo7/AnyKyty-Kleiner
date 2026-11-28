@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -369,18 +370,31 @@ int Sparse() {
 	mirror.Age(900);
 	mirror.NoteDevice(run_base + 4 * block, 1);
 	GuestMirror::Runs victims;
-	mirror.PickOldest(2, 1000, victims);
-	Check(victims.size() == 1 && victims[0] == std::pair {start + block, start + 3 * block},
-	      "the oldest blocks go first, the lowest address first among equals, joined in runs");
-	mirror.PickOldest(302, 1000, victims);
-	Check(!covers(victims, run_base + 4 * block) && covers(victims, run_base + 2 * block),
-	      "a block reached by device address goes last");
-	mirror.PickOldest(400, 600, victims);
-	Check(covers(victims, first) && !covers(victims, run_base + 2 * block) && covers(victims, run_base + 4 * block),
-	      "no block used since the given frame goes");
-	mirror.Use(run_base, 1);
-	mirror.PickOldest(400, 1000, victims);
-	Check(!covers(victims, run_base), "a block used in the current frame does not go");
+	const auto        slots   = GuestMirror::ChunkBytes / block;
+	const auto        settles = mirror.Totals().settles;
+	mirror.PickVictims(0, 1000, victims);
+	Check(victims.empty() && mirror.Totals().settles == settles,
+	      "without pressure and without host chunks, a pick gives nothing back and does not wait for the binder");
+	if (slots > 400) {
+		const auto spare = (slots - 303) * block;
+		mirror.PickVictims(block, 600, victims);
+		Check(victims.empty(), "free slots of the chunk absorb a small need, so nothing goes");
+		mirror.PickVictims(spare + 2 * block, 600, victims);
+		Check(victims.size() == 1 && victims[0] == std::pair {start + block, start + 3 * block},
+		      "past the free slots, the oldest blocks go first, the lowest address first among equals, joined in runs");
+		mirror.PickVictims(spare + 301 * block, 600, victims);
+		Check(!covers(victims, run_base + 4 * block) && covers(victims, first), "a block reached by device address goes last");
+		mirror.PickVictims(spare + 400 * block, 600, victims);
+		Check(covers(victims, first) && !covers(victims, run_base + 2 * block) && covers(victims, run_base + 4 * block),
+		      "no block used since the given frame goes");
+		mirror.Use(run_base, 1);
+		mirror.PickVictims(spare + 400 * block, 1000, victims);
+		Check(!covers(victims, run_base), "a block used in the current frame does not go");
+		Check(mirror.Totals().settles == settles + 5, "each pick with old blocks waits for the binder once");
+	} else {
+		std::printf("mirror blocks of %llu KiB: the pick order is not checked\n", static_cast<unsigned long long>(block >> 10u));
+		mirror.Use(run_base, 1);
+	}
 	mirror.Age(1000);
 
 	const GuestMirror::Runs pair {{start + block, start + 3 * block}};
@@ -469,9 +483,72 @@ int DefaultSizes() {
 	return 0;
 }
 
+int Teardown() {
+	Device      gpu;
+	std::string why;
+	if (!Open(gpu, true, why)) {
+		std::printf("%s: skipped, %s\n", Name, why.c_str());
+		return SkippedExit;
+	}
+	GuestMirror mirror(gpu.graphics);
+	if (!mirror.Available()) {
+		std::printf("%s: teardown skipped, %s\n", Name, mirror.Description().c_str());
+		return SkippedExit;
+	}
+	const uint64_t block  = mirror.BlockSize();
+	const uint64_t stride = (mirror.Size() / 3001) & ~(block - 1);
+	uint64_t       bound  = 0;
+	for (uint64_t index = 0; index < 3000; index++) {
+		mirror.NoteRange(index * stride, block);
+		bound++;
+	}
+	mirror.NoteRange(mirror.Size() - 4 * block, 4 * block);
+	bound += 4;
+	mirror.Flush();
+	mirror.WaitIdle();
+	Check(mirror.Totals().bound_blocks == bound, "every noted block is bound before the teardown");
+	Check(RoundTrip(gpu.graphics, mirror.Handle(), mirror.Size() - block, block, 8), "the last block holds data");
+	const auto started = std::chrono::steady_clock::now();
+	const auto stats   = mirror.Teardown();
+	const auto took    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+	Check(stats.size == mirror.Size(), "the teardown reports the mirror size");
+	Check(stats.blocks == bound, "the teardown unbinds every bound block: " + std::to_string(stats.blocks));
+	constexpr uint64_t ranges = 3001;
+	constexpr uint64_t widest = 256;
+	Check(stats.calls >= (ranges + widest - 1) / widest,
+	      "the teardown unbinds in calls of at most 256 ranges: " + std::to_string(stats.calls) + " calls");
+	Check(stats.longest_ns < 250'000'000ull,
+	      "a single unbinding call held the driver for " + std::to_string(stats.longest_ns / 1'000'000) + " ms");
+	Check(stats.chunks != 0, "the teardown frees the chunks");
+	Check(mirror.Closed() && !mirror.Handle(), "the mirror is closed and its buffer destroyed");
+	Check(mirror.Totals().chunks == 0, "no chunk is left after the teardown");
+	const auto calls = mirror.Totals().calls;
+	mirror.NoteRange(0x10000, block);
+	const auto wait = mirror.Submit();
+	mirror.WaitBound(UINT64_MAX);
+	mirror.WaitIdle();
+	Check(!wait.semaphore && mirror.Totals().calls == calls, "a closed mirror binds nothing more and waits for nothing");
+	Check(mirror.Teardown().blocks == 0, "a second teardown does nothing");
+	std::printf("%s: teardown of %s with %llu blocks in %.1f ms (%llu calls, longest %.2f ms, destroy %.2f ms)\n", Name,
+	            mirror.Description().substr(0, mirror.Description().find(" at guest")).c_str(),
+	            static_cast<unsigned long long>(bound), took, static_cast<unsigned long long>(stats.calls),
+	            static_cast<double>(stats.longest_ns) / 1e6, static_cast<double>(stats.destroy_ns) / 1e6);
+	return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
+	if (argc > 1 && std::strcmp(argv[1], "teardown") == 0) {
+		const int result = Teardown();
+		if (g_failures != 0) {
+			std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
+			return 1;
+		}
+		if (result == SkippedExit) return SkippedExit;
+		std::printf("%s: ok\n", Name);
+		return 0;
+	}
 	if (argc > 1 && std::strcmp(argv[1], "default-sizes") == 0) {
 		const int result = DefaultSizes();
 		if (g_failures != 0) {

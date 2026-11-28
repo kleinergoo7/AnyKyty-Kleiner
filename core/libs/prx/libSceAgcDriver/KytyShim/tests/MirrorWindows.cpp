@@ -18,6 +18,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,6 +27,7 @@
 #include <string>
 #include <utility>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -41,6 +43,12 @@ struct MirrorWindowsTestAccess {
 	static void DiscardGpuWrites(BufferCache& cache, uint64_t address, uint64_t size) {
 		cache.DiscardGpuWrites(address, size);
 	}
+	static void ReportMemory(GraphicContext& graphics, uint64_t usage, uint64_t target) {
+		graphics.m_memory_override_enabled = true;
+		graphics.m_memory_budget_override  = target;
+		graphics.m_memory_usage_override   = usage;
+	}
+	static void ForgetMemory(GraphicContext& graphics) { graphics.m_memory_override_enabled = false; }
 };
 
 }
@@ -727,6 +735,106 @@ const char* CheckCapacity(GraphicContext& graphics, uint64_t address) {
 	return nullptr;
 }
 
+const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t GiB = GuestMirror::GiB;
+	constexpr auto     Aged = std::chrono::milliseconds(MirrorEviction::YoungMs + 300);
+	struct Forget {
+		GraphicContext& graphics;
+		~Forget() { MirrorWindowsTestAccess::ForgetMemory(graphics); }
+	} forget {graphics};
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block = mirror->BlockSize();
+	if (6 * block > GuestBytes) {
+		g_skipped = "mirror blocks too large for the pressure check";
+		return nullptr;
+	}
+	if (!renderer.MapMemory(address, GuestBytes)) return "could not register the windows of the pressure check";
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t index = 0; index < GuestBytes / sizeof(uint32_t); index++) guest[index] = Pattern(index);
+	const auto by_collector = address;
+	const auto by_operation = address + 2 * block;
+	const auto spilled      = address + 4 * block;
+	const auto age          = [&] {
+        for (int fold = 0; fold < 4; fold++) {
+	        buffers.RunGarbageCollector();
+	        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        std::this_thread::sleep_for(Aged);
+	};
+
+	buffers.RequestDeviceRange(by_collector, block);
+	Finish(scheduler);
+	if (!mirror->Ready(by_collector, block)) return "a requested block was not bound";
+	age();
+	if (!mirror->IsBound(by_collector)) return "a block was given back while the device had room";
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB);
+	buffers.RunGarbageCollector();
+	if (mirror->IsBound(by_collector)) return "the collector did not give back an old block when the device reached its target";
+
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+	buffers.RequestDeviceRange(by_operation, block);
+	Finish(scheduler);
+	if (!mirror->Ready(by_operation, block)) return "a block requested after an eviction was not bound";
+	if (mirror->Totals().spilled_chunks != 0) return "a chunk went to host memory while the device had room";
+	age();
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB);
+	producer.EmitHostCommand([] {});
+	if (mirror->IsBound(by_operation)) return "an operation did not give back an old block when the device reached its target";
+
+	const auto [range, offset] = buffers.ObtainRange(spilled, block, false);
+	if (range->Handle() != mirror->Handle()) return "a range of the pressure check is not served from the mirror";
+	AddressReader reader(graphics, scheduler, block);
+	reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(spilled), block);
+	Finish(scheduler);
+	if (!mirror->Ready(spilled, block)) return "a block requested at the target was not bound";
+	if (graphics.spill_allocator != nullptr && mirror->Totals().spilled_chunks != 1) {
+		return "a chunk needed at the target did not go to host memory";
+	}
+	if (!ReadsPattern(reader.Words(block), (spilled - address) / sizeof(uint32_t))) {
+		return "a block bound at the target does not read its guest bytes";
+	}
+	if (graphics.spill_allocator == nullptr) std::printf("%s: no spill allocator, the host-memory chunk is not checked\n", Name);
+	if (graphics.spill_allocator != nullptr) {
+		const auto settles = mirror->Totals().settles;
+		mirror->Use(spilled, block);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1'100));
+		buffers.RunGarbageCollector();
+		if (mirror->Totals().settles != settles) return "a pass without old blocks waited for the binder";
+		if (!mirror->IsBound(spilled)) return "a block in use was given back from host memory";
+		MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+		age();
+		buffers.RunGarbageCollector();
+		if (mirror->IsBound(spilled)) return "an old chunk in host memory was not given back while the device had room";
+		if (mirror->Totals().settles != settles + 1) return "giving back a host chunk did not wait for the binder exactly once";
+		Finish(scheduler);
+		mirror->WaitIdle();
+		if (mirror->Totals().spilled_chunks != 0) return "a host chunk given back was not freed";
+		const auto [back, back_offset] = buffers.ObtainRange(spilled, block, false);
+		if (back->Handle() != mirror->Handle()) return "a range given back from host memory is not served from the mirror again";
+		AddressReader again(graphics, scheduler, block);
+		again.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(spilled), block);
+		Finish(scheduler);
+		if (!mirror->Ready(spilled, block) || mirror->Totals().spilled_chunks != 0) {
+			return "a block given back from host memory did not come back in device memory";
+		}
+		if (!ReadsPattern(again.Words(block), (spilled - address) / sizeof(uint32_t))) {
+			return "a block back in device memory does not read its guest bytes";
+		}
+	}
+	MirrorWindowsTestAccess::ForgetMemory(graphics);
+	renderer.UnmapMemory(address, GuestBytes);
+	Finish(scheduler);
+	return nullptr;
+}
+
 const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1256,6 +1364,7 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	const auto  address = reinterpret_cast<uint64_t>(guest);
 	const auto* failure = CheckWindows(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDispatch(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCut(graphics, address);
