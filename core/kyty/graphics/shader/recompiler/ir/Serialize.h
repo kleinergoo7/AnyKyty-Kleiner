@@ -282,10 +282,8 @@ void Io(Stream& io, Object& object) {
 	if constexpr (Reading<Stream>) {
 		strides = encoded_strides & ~extended;
 		generic = (encoded_strides & extended) != 0;
-		formats = banks = 0;
 	}
-	if (encoded_strides & extended) IoAll(io, formats, banks);
-	IoAll(io, uniform, uniform_index);
+	IoAll(io, formats, banks, uniform, uniform_index);
 }
 KYTY_IO_FIELDS(TablePlan::Operand, a, b)
 KYTY_IO_FIELDS(TablePlan::Slot, a, b, c, d, e, f)

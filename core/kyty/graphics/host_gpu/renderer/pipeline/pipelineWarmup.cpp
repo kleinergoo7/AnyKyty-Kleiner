@@ -37,35 +37,6 @@ bool WarmUpSharedCache(const GraphicContext& graphics) {
 }
 #endif
 
-void RestoreStoredShaderData(ShaderRecompiler::IR::CompiledShaderInfo& info) {
-	using namespace ShaderRecompiler::IR;
-	auto&       bindings = info.bindings;
-	const auto& buffers  = info.info.buffers;
-	const bool  formats  = (bindings.generic_graphics && std::ranges::any_of(buffers, &BufferResource::formatted)) ||
-	                     std::ranges::any_of(buffers, [](const BufferResource& buffer) {
-		                     return (buffer.packed_stride & RuntimeBufferFormat) != 0u;
-	                     });
-	bindings.format_count =
-	    formats ? bindings.descriptor_counts[static_cast<size_t>(DescriptorBindingKind::Buffers)] : 0u;
-	uint32_t banks = 0;
-	for (uint32_t i = 0; i < info.info.images.size(); ++i) {
-		const auto& image = info.info.images[i];
-		if ((bindings.generic_graphics && (image.indirect_root == i || image.table_capacity != 0)) ||
-		    (image.table_capacity != 0 && image.table_mapping_offset == RuntimeTableMapping))
-			banks = i + 1;
-	}
-	bindings.image_bank_count = banks;
-}
-
-void RestoreStoredShaderData(ShaderModule& module) {
-	RestoreStoredShaderData(module.info);
-	if (module.plain != nullptr) {
-		auto plain = std::make_shared<ShaderModule>(*module.plain);
-		RestoreStoredShaderData(plain->info);
-		module.plain = std::move(plain);
-	}
-}
-
 ShaderStoreWriter::ShaderStoreWriter() {
 	m_thread = std::jthread([this](std::stop_token stop) {
 		std::unique_lock lock(m_mutex);
@@ -124,14 +95,6 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 
 	m_store_file = read_store ? StoreFile::Open(path) : nullptr;
 	const auto kept = RestoreStoreRecords(bytes, header);
-	for (auto& program: m_program_cache | std::views::values) {
-		for (auto& module: program.modules) RestoreStoredShaderData(module);
-	}
-	for (auto& variants: m_table_programs | std::views::values) {
-		for (auto& variant: variants) {
-			if (variant.module) RestoreStoredShaderData(*variant.module);
-		}
-	}
 	if (kept == 0) m_store_file.reset();
 	if (kept == 0 && existed) {
 		const auto reason = read_store ? StoreMismatch(bytes, header, stamp) : "could not read the store";

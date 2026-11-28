@@ -1317,7 +1317,6 @@ const ShaderModule* PipelineCache::RestoreLinkedModule(const ProgramKey& key, Pr
 	const std::array<const ShaderModule*, 1> stages {&entry->module};
 	if (!SampledDescriptorBudgetFits(stages)) return nullptr;
 	auto prepared = entry->module;
-	RestoreStoredShaderData(prepared);
 	prepared.module = CompileSPV(entry->spirv, m_graphics.device);
 	if (prepared.module == nullptr) return nullptr;
 	prepared.plan = &program.resource_plan;
