@@ -1305,12 +1305,13 @@ void RenderExecutor::TrimTableResolutions() {
 
 size_t RenderExecutor::TableStateBytes(const TableBindingState& state) {
 	const auto   bytes = [](const auto& items) { return items.capacity() * sizeof(*items.data()); };
-	const size_t sets  = (static_cast<bool>(state.slot_set) ? 1u : 0u) + state.ring.size();
+	uint64_t     descriptors = static_cast<bool>(state.slot_set) ? state.slot_set_descriptors : 0u;
+	for (const auto& entry: state.ring) descriptors += entry.descriptors;
 	return sizeof(state) + bytes(state.ranges) + bytes(state.values) + bytes(state.elements) + bytes(state.slots) +
 	       bytes(state.infos) + bytes(state.slot_infos) + bytes(state.element_slot_begin) + bytes(state.element_slots) +
 	       bytes(state.spans) + bytes(state.always) + bytes(state.unchecked_backing) + bytes(state.marks) +
 	       bytes(state.checked) + bytes(state.ring) + bytes(state.slot_log) + state.watch.Bytes() +
-	       sets * state.slot_infos.size() * PersistentDescriptorBytes;
+	       descriptors * PersistentDescriptorBytes;
 }
 
 size_t RenderExecutor::TrimTableBindings() {
@@ -1327,6 +1328,9 @@ size_t RenderExecutor::TrimTableBindings() {
 	constexpr uint64_t RecentPreparations = 256;
 	std::vector<std::tuple<bool, uint64_t, const void*>> candidates;
 	for (const auto& [program, state]: m_table_states) {
+		if (state.last_prepared > m_table_reset_stamp) {
+			continue;
+		}
 		candidates.emplace_back(m_table_prepare_stamp - state.last_prepared < RecentPreparations, state.last_prepared,
 		                        program);
 	}
@@ -2333,6 +2337,7 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 }
 
 void RenderExecutor::ResetBindings() {
+	m_table_reset_stamp = m_table_prepare_stamp;
 	for (auto& elements: m_retired_table_elements) {
 		for (auto& [dwords, element]: elements) {
 			if (element.version_slot < m_table_element_versions.size()) {
@@ -2488,6 +2493,9 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	if (std::ranges::any_of(program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
 		    return image.table_capacity != 0u;
 	    })) {
+		if (!m_table_states.contains(&program)) {
+			(void)TrimTableBindings();
+		}
 		table_state           = &m_table_states[&program];
 		table_state->compute  = program.stage == ShaderType::Compute;
 		table_state->last_prepared = stamp;
@@ -3450,8 +3458,9 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		return nullptr;
 	}
 	auto& entry  = state.ring.emplace_back();
-	entry.set    = m_context.GetDescriptorHeap().CommitPersistent(layout);
-	entry.layout = layout;
+	entry.set         = m_context.GetDescriptorHeap().CommitPersistent(layout);
+	entry.descriptors = m_context.GetDescriptorHeap().LayoutDescriptors(layout);
+	entry.layout      = layout;
 	entry.version = 0;
 	return &entry;
 }
@@ -3923,7 +3932,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					continue;
 				}
 				if (!state.slot_set) {
-					state.slot_set = heap.CommitPersistent(pipeline.descriptor_set_layout);
+					state.slot_set             = heap.CommitPersistent(pipeline.descriptor_set_layout);
+					state.slot_set_descriptors = heap.LayoutDescriptors(pipeline.descriptor_set_layout);
 				}
 				AppendImageTableSeed(table.binding, NativeDescriptorType(table.kind),
 				                     {.base = table.base, .capacity = table.capacity, .first_slot = table.first_slot},

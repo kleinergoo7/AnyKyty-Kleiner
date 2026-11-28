@@ -165,6 +165,12 @@ void DescriptorHeap::TrimCompletedPools() {
 	}
 }
 
+uint64_t DescriptorHeap::LayoutDescriptors(vk::DescriptorSetLayout layout) {
+	uint64_t descriptors = 0;
+	for (const auto& size: LayoutSizes(layout)) descriptors += size.descriptorCount;
+	return descriptors;
+}
+
 const std::vector<vk::DescriptorPoolSize>&
 DescriptorHeap::LayoutSizes(vk::DescriptorSetLayout layout) {
 	auto found = m_layout_sizes.find(layout);

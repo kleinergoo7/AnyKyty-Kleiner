@@ -264,19 +264,23 @@ void Simulate(uint32_t seed, uint32_t images, uint32_t elements, uint32_t rounds
 void StateBytes() {
 	using Access              = RenderExecutorTestAccess;
 	constexpr size_t Slots    = 4096;
-	const auto       empty    = Access::TableStateBytes(0, 0, false, 0, 0);
-	const auto       values   = Access::TableStateBytes(1000, 0, false, 0, 0);
-	const auto       slots    = Access::TableStateBytes(0, Slots, false, 0, 0);
-	const auto       with_set = Access::TableStateBytes(0, Slots, true, 0, 0);
-	const auto       ring     = Access::TableStateBytes(0, Slots, true, 2, 0);
-	const auto       watched  = Access::TableStateBytes(0, 0, false, 0, 5000);
+	const auto       empty    = Access::TableStateBytes(0, 0, 0, 0, 0, 0);
+	const auto       values   = Access::TableStateBytes(1000, 0, 0, 0, 0, 0);
+	const auto       slots    = Access::TableStateBytes(0, Slots, 0, 0, 0, 0);
+	const auto       with_set = Access::TableStateBytes(0, Slots, Slots, 0, 0, 0);
+	const auto       ring     = Access::TableStateBytes(0, Slots, Slots, 2, Slots, 0);
+	const auto       stages   = Access::TableStateBytes(0, Slots, 2 * Slots, 2, 2 * Slots, 0);
+	const auto       watched  = Access::TableStateBytes(0, 0, 0, 0, 0, 5000);
 	Check(values >= empty + 1000 * sizeof(ShaderRecompiler::IR::DescriptorValue), "state bytes: the slot values count");
 	Check(slots >= empty + Slots * sizeof(vk::DescriptorImageInfo), "state bytes: the slot image infos count");
 	Check(with_set >= slots + Slots * 64, "state bytes: a persistent set counts 64 bytes per slot");
 	Check(ring >= with_set + 2 * Slots * 64, "state bytes: each ring set counts 64 bytes per slot");
+	Check(stages == ring + 3 * Slots * 64,
+	      "state bytes: a set counts every descriptor of its layout, the tables of the other stages included");
 	Check(watched >= empty + 5000 * (2 * sizeof(uint32_t) + sizeof(uint64_t)), "state bytes: the table watch counts");
-	std::printf("%s: state bytes empty %zu, 1000 values %zu, %zu slots %zu, with a persistent set %zu, with 2 ring sets %zu\n",
-	            g_name, empty, values, Slots, slots, with_set, ring);
+	std::printf("%s: state bytes empty %zu, 1000 values %zu, %zu slots %zu, with a persistent set %zu, with 2 ring sets %zu, "
+	            "with layouts twice as large %zu\n",
+	            g_name, empty, values, Slots, slots, with_set, ring, stages);
 }
 
 extern "C" int RunKytyTableWatchTest(int, char**) {
