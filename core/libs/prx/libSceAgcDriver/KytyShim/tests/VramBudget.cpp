@@ -79,6 +79,8 @@ std::atomic<uint32_t> g_spill_requests {0};
 std::atomic<uint32_t> g_main_rejections {0};
 std::atomic<uint32_t> g_spill_rejections {0};
 std::atomic<uint32_t> g_dedicated_requests {0};
+std::atomic<bool> g_reject_all_main {false};
+std::atomic<bool> g_reject_first_spill {true};
 
 void VKAPI_CALL RequireDedicatedBufferMemory(VkDevice device,
                                               const VkBufferMemoryRequirementsInfo2* info,
@@ -108,7 +110,8 @@ VkResult VKAPI_CALL CreateSpillBuffer(VkDevice device, const VkBufferCreateInfo*
 
 VkResult VKAPI_CALL AllocateMainMemory(VkDevice device, const VkMemoryAllocateInfo* info,
                                        const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
-	if (g_main_requests.load(std::memory_order_relaxed) == 1) {
+	if (g_reject_all_main.load(std::memory_order_relaxed) ||
+	    g_main_requests.load(std::memory_order_relaxed) == 1) {
 		g_main_rejections.fetch_add(1, std::memory_order_relaxed);
 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	}
@@ -117,7 +120,8 @@ VkResult VKAPI_CALL AllocateMainMemory(VkDevice device, const VkMemoryAllocateIn
 
 VkResult VKAPI_CALL AllocateSpillMemory(VkDevice device, const VkMemoryAllocateInfo* info,
                                         const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
-	if (g_spill_requests.load(std::memory_order_relaxed) == 1) {
+	if (g_reject_first_spill.load(std::memory_order_relaxed) &&
+	    g_spill_requests.load(std::memory_order_relaxed) == 1) {
 		g_spill_rejections.fetch_add(1, std::memory_order_relaxed);
 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	}
@@ -382,7 +386,8 @@ const char* CheckBudgetLimitAndSpill(GraphicContext& graphics, bool expect_spill
 	return nullptr;
 }
 
-const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_available, bool& skipped) {
+const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_available,
+                                     bool zero_host_types, bool& skipped) {
 	skipped = false;
 	const auto host_types = graphics.NonDeviceLocalMemoryTypes();
 	if (spill_available && host_types == 0) {
@@ -419,6 +424,8 @@ const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_availa
 	g_main_rejections.store(0, std::memory_order_relaxed);
 	g_spill_rejections.store(0, std::memory_order_relaxed);
 	g_dedicated_requests.store(0, std::memory_order_relaxed);
+	g_reject_all_main.store(zero_host_types, std::memory_order_relaxed);
+	g_reject_first_spill.store(!zero_host_types, std::memory_order_relaxed);
 	VmaVulkanFunctions functions {};
 	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
@@ -467,6 +474,15 @@ const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_availa
 	fixture.spill_allocator                   = allocators.spill;
 	fixture.memory_budget_ext_enabled         = spill_available;
 	fixture.queue_family                      = graphics.queue_family;
+	if (zero_host_types) {
+		for (uint32_t heap = 0; heap < fixture.physical_device_memory_properties.memoryHeapCount; ++heap) {
+			fixture.physical_device_memory_properties.memoryHeaps[heap].flags |=
+			    vk::MemoryHeapFlagBits::eDeviceLocal;
+		}
+		if (fixture.NonDeviceLocalMemoryTypes() != 0) {
+			return "could not mask the non-device-local memory types";
+		}
+	}
 	RenderContext renderer(graphics);
 	if (spill_available) {
 		PrintDriverHeapUsage(graphics.physical_device, "before");
@@ -490,7 +506,15 @@ const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_availa
 		             g_spill_rejections.load(std::memory_order_relaxed));
 		std::fprintf(stderr, "spill retry dedicated requirements: %u\n",
 		             g_dedicated_requests.load(std::memory_order_relaxed));
-		if (spill_available) {
+		if (zero_host_types) {
+			if (main_count != 0 || spill_count != 1 || buffer.IsDeviceLocal() ||
+			    g_main_requests.load(std::memory_order_relaxed) != 2 ||
+			    g_main_rejections.load(std::memory_order_relaxed) < 2 ||
+			    g_spill_requests.load(std::memory_order_relaxed) != 1 ||
+			    g_spill_rejections.load(std::memory_order_relaxed) != 0) {
+				failure = "zero-host-type fallback did not reach the spill allocator";
+			}
+		} else if (spill_available) {
 			if (main_count != 0 || spill_count != 1 || buffer.IsDeviceLocal() ||
 			    g_main_rejections.load(std::memory_order_relaxed) == 0 ||
 			    g_spill_rejections.load(std::memory_order_relaxed) == 0) {
@@ -536,16 +560,17 @@ extern "C" int RunKytyVramBudgetTest(int mode) {
 	                 : mode == 2 ? "kyty_shim_vram_budget_spill"
 	                 : mode == 3 ? "kyty_shim_vram_budget_spill_retry"
 	                 : mode == 4 ? "kyty_shim_vram_budget_no_spill_retry"
+	                 : mode == 5 ? "kyty_shim_vram_budget_zero_host_types"
 	                             : "kyty_shim_vram_budget";
 	Common::InitializeThreads();
 	Config::Initialize();
 	Config::Load(Config::ConfigOptions {});
 	KytyShimTests::TestVulkanDevice gpu;
 	const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
-	if (const auto* unavailable = gpu.Initialize(false, false, mode == 3)) {
+	if (const auto* unavailable = gpu.Initialize(false, false, mode == 3 || mode == 5)) {
 		std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n",
-		             name, required && mode != 3 ? "FAILED" : "skipped", unavailable);
-		return required && mode != 3 ? 1 : 77;
+		             name, required && mode != 3 && mode != 5 ? "FAILED" : "skipped", unavailable);
+		return required && mode != 3 && mode != 5 ? 1 : 77;
 	}
 	if (!gpu.graphics.CreateAllocator()) {
 		if (mode == 2) {
@@ -556,9 +581,9 @@ extern "C" int RunKytyVramBudgetTest(int mode) {
 		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", name);
 		return 1;
 	}
-	if (mode == 3 || mode == 4) {
+	if (mode == 3 || mode == 4 || mode == 5) {
 		bool skipped = false;
-		const auto* failure = CheckBudgetedBufferRetry(gpu.graphics, mode == 3, skipped);
+		const auto* failure = CheckBudgetedBufferRetry(gpu.graphics, mode != 4, mode == 5, skipped);
 		if (failure != nullptr) {
 			std::fprintf(stderr, "%s: FAILED: %s\n", name, failure);
 			return 1;

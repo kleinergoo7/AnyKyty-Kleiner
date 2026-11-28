@@ -317,11 +317,14 @@ void Buffer::Create(vk::BufferUsageFlags flags) {
 		                    &allocation_info, &native_buffer, &m_allocation, &allocation_result));
 	}
 	m_allocator = used_allocator;
-	if (result != vk::Result::eSuccess && graphics.spill_allocator != nullptr && !device_usage) {
+	if (result != vk::Result::eSuccess && graphics.spill_allocator != nullptr && !spill_attempted) {
 		VmaAllocationCreateInfo spill_info = allocation_info;
 		spill_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 		spill_info.requiredFlags = 0;
 		spill_info.pool          = VK_NULL_HANDLE;
+		if (usage == MemoryUsage::DeviceLocal) {
+			spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+		}
 		result = static_cast<vk::Result>(
 		    vmaCreateBuffer(graphics.spill_allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &spill_info,
 		                    &native_buffer, &m_allocation, &allocation_result));

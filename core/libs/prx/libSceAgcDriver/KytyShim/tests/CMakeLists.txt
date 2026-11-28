@@ -319,6 +319,7 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test(NAME kyty_shim_vram_budget_spill COMMAND kyty_shim_vram_budget_tests spill)
     add_test(NAME kyty_shim_vram_budget_spill_retry COMMAND kyty_shim_vram_budget_tests spill-retry)
     add_test(NAME kyty_shim_vram_budget_no_spill_retry COMMAND kyty_shim_vram_budget_tests no-spill-retry)
+    add_test(NAME kyty_shim_vram_budget_zero_host_types COMMAND kyty_shim_vram_budget_tests zero-host-types)
     set_tests_properties(kyty_shim_vram_budget kyty_shim_vram_budget_guest_eviction
             PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77 ENVIRONMENT "KYTY_GPU_PIPELINE=0")
     set_tests_properties(kyty_shim_vram_budget_spill
@@ -326,6 +327,8 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_vram_budget_spill_retry
             PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77 ENVIRONMENT "KYTY_GPU_PIPELINE=0")
     set_tests_properties(kyty_shim_vram_budget_no_spill_retry
+            PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77 ENVIRONMENT "KYTY_GPU_PIPELINE=0")
+    set_tests_properties(kyty_shim_vram_budget_zero_host_types
             PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77 ENVIRONMENT "KYTY_GPU_PIPELINE=0")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/StaleTextureBinding.cpp)
     add_test_executable(kyty_shim_stale_texture_binding_tests ${CMAKE_CURRENT_SOURCE_DIR}/StaleTextureBindingMain.cpp)
