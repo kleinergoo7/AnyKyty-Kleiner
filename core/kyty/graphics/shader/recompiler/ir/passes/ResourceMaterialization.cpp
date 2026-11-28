@@ -5102,14 +5102,21 @@ ComputeServeChoice ServeComputeDispatch(const ResourcePlan& program, std::span<c
 	                            ComputeReadyOf(modules, push_data_cursor, probe, memo));
 }
 
-bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization) {
+bool ComputeFallbackFirst(const ResourcePlan& program, const ResourceSpecialization& specialization) {
 	for (uint32_t i = 0; i < specialization.images.size(); ++i) {
 		const auto& image = specialization.images[i];
-		if (image.heap || image.table_capacity != 0u || DenseRoot(image, i) || BankableImage(program, image, i)) return true;
+		if (image.heap || image.table_capacity != 0u || DenseRoot(image, i)) return true;
 	}
 	return std::ranges::any_of(program.info.buffers, [](const BufferResource& buffer) {
 		return buffer.formatted && !buffer.atomic && !buffer.scalar;
 	});
+}
+
+bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization) {
+	if (ComputeFallbackFirst(program, specialization)) return true;
+	for (uint32_t i = 0; i < specialization.images.size(); ++i)
+		if (BankableImage(program, specialization.images[i], i)) return true;
+	return false;
 }
 
 bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& snapshot,

@@ -610,6 +610,8 @@ void CheckBufferBounds(const IR::ResourcePlan& plan, const Texture& texture, boo
 	}
 }
 
+void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on);
+
 void Generic(bool on) {
 	const auto program = Translate();
 	const auto& plan   = program.plan;
@@ -705,6 +707,49 @@ void Generic(bool on) {
 	Check(IR::AlignResources(plan, plain.snapshot, plain.specialization, widened, nullptr),
 	      "the widened module serves the plain shape");
 	LazyReadiness(plan, floats.specialization, widened, a, c, on);
+	FallbackFirstOnlyBeyondArms(plan, floats.specialization, on);
+}
+
+void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on) {
+	constexpr std::array<uint32_t, 8> words {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                         0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbf810000u};
+	ShaderComputeInputInfo info;
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	std::array<uint32_t, 16> user_data {};
+	const auto texture = MakeTexture(TextureA, Format32UInt);
+	std::copy(texture.begin(), texture.end(), user_data.begin());
+	user_data[8]  = static_cast<uint32_t>(OutputAddress);
+	user_data[9]  = static_cast<uint32_t>(OutputAddress >> 32u);
+	user_data[10] = 64u;
+	user_data[11] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	const std::vector<uint32_t> code(words.begin(), words.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x9e2u;
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	const IR::SrtRuntime       runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization natural;
+	Check(plan.info.images.size() == 1u && IR::MaterializeResources(plan, runtime, snapshot, natural),
+	      "a program with one direct image materializes");
+	if (natural.images.size() != 1u) return;
+	Check(IR::NeedsComputeFallback(plan, natural), "a direct sampled image gives the program a fallback with arms");
+	Check(!IR::ComputeFallbackFirst(plan, natural),
+	      "a fallback needed only for image arms is not built before the natural variant");
+	Check(IR::ComputeFallbackFirst(table_plan, table_spec) == IR::NeedsComputeFallback(table_plan, table_spec),
+	      "a fallback needed for a table of descriptors is still built first");
+	(void)on;
 }
 
 }

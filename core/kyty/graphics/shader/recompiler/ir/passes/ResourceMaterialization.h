@@ -195,6 +195,7 @@ ComputeServeChoice ServeComputeDispatch(const ResourcePlan& program, std::span<c
                                         const ResourceSpecialization& specialization, const SrtRuntime& runtime,
                                         uint32_t push_data_cursor, const ComputeModuleProbe* probe = nullptr);
 bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization);
+bool ComputeFallbackFirst(const ResourcePlan& program, const ResourceSpecialization& specialization);
 std::vector<uint32_t> GenericHeapKinds(const ImageResource& image);
 bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> buffers, const ResourceSnapshot& snapshot,
                         std::span<uint32_t> shader_data);
