@@ -705,9 +705,16 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 		for (auto stages = static_cast<uint32_t>(binding.stageFlags); stages != 0; stages &= stages - 1u)
 			stage_sampled[std::countr_zero(stages)] += binding.descriptorCount;
 	}
+	if (pipeline.uses_runtime_tables) {
+		const auto compute = std::countr_zero(static_cast<uint32_t>(vk::ShaderStageFlagBits::eCompute));
+		sampled_images += graphics.runtime_table_limit;
+		stage_sampled[compute] += graphics.runtime_table_limit;
+		stage_resources[compute] += graphics.runtime_table_limit;
+	}
 	const auto max_stage_sampled = *std::ranges::max_element(stage_sampled);
 	if (sampled_images > limits.maxDescriptorSetSampledImages ||
-	    max_stage_sampled > limits.maxPerStageDescriptorSampledImages) {
+	    max_stage_sampled > limits.maxPerStageDescriptorSampledImages ||
+	    *std::ranges::max_element(stage_resources) > limits.maxPerStageResources) {
 		EXIT("pipeline needs %" PRIu64 " sampled images (%" PRIu64 " in one stage); the device allows "
 		     "%u per set and %u per stage\n",
 		     sampled_images, max_stage_sampled, limits.maxDescriptorSetSampledImages,
