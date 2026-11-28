@@ -230,6 +230,17 @@ bool hasMixedPipeline(const std::filesystem::path& manifest) {
     return false;
 }
 
+std::size_t startupGraphicsPipelines(const std::string& log) {
+    constexpr std::string_view Marker = "graphics pipelines ";
+    const auto at = log.find(Marker);
+    if (at == std::string::npos) return 0;
+    std::istringstream fields(log.substr(at + Marker.size()));
+    std::size_t built = 0, known = 0;
+    std::string word;
+    fields >> built >> word >> known;
+    return built + known;
+}
+
 std::string quote(const std::filesystem::path& path) {
     return "\"" + path.string() + "\"";
 }
@@ -350,8 +361,9 @@ int main(int argc, char** argv) {
                     mixed.log.find(BuildLine, mixed_draw) == std::string::npos && mixed.log.find(PipelineLine) == std::string::npos,
                 "a legacy exact recipe must serve live bounds when the generic pixel module cannot bind", mixed);
 
-        require(hasMixedPipeline(mixed_manifest),
-                "the first draw must record the missing generic vertex and exact pixel combination", mixed);
+        require(startupGraphicsPipelines(mixed.log) == 4 && !hasMixedPipeline(mixed_manifest),
+                "the startup must derive both mixed pipelines of the recorded pair so the first draw does not miss one",
+                mixed);
         const auto warmed = replay(tool, root, "mixed", "warmed", Bounds::Structured, true, true);
         const auto warmed_draw = warmed.log.find(FirstDraw);
         require(warmed.completed && warmed.frame == mixed_control.frame && warmed_draw != std::string::npos &&
