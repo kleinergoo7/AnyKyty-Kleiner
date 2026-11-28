@@ -1207,7 +1207,10 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
-	EmitCallback([this] { GetScheduler().Flush(); });
+	EmitCallback([this] {
+		m_renderer.GetBufferCache().PaceGuestMirror();
+		GetScheduler().Flush();
+	});
 }
 
 void CommandProcessor::BufferWait() {

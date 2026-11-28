@@ -3,6 +3,7 @@
 
 #include "graphics/host_gpu/memoryTelemetry.h"
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/cache/mirrorEviction.h"
 #include "graphics/host_gpu/renderer/cache/mirrorWindowTable.h"
 #include "graphics/host_gpu/renderer/cache/usageBitmap.h"
 #include "common/threadSafety.h"
@@ -142,7 +143,7 @@ public:
 	void               Use(uint64_t vaddr, uint64_t size) noexcept;
 	void               NoteDevice(uint64_t vaddr, uint64_t size) noexcept;
 	void               Age(uint32_t frame);
-	void               PickOldest(uint64_t max_blocks, uint32_t older_than, Runs& victims) const;
+	void               PickVictims(uint64_t over, uint32_t older_than, Runs& victims);
 	void               Release(const Runs& runs);
 	[[nodiscard]] Wait Submit();
 	void               Flush();
@@ -261,6 +262,9 @@ private:
 	std::vector<Slot>                  m_free_slots;
 	std::vector<uint32_t>              m_free_chunks;
 	std::unordered_map<uint64_t, Slot> m_block_slots;
+	std::vector<MirrorEviction::Candidate> m_candidates;
+	std::vector<uint32_t>              m_live;
+	std::vector<uint64_t>              m_chosen;
 	std::vector<vk::SparseMemoryBind>  m_binds;
 
 	Common::AnnotatedMutex      m_mutex;

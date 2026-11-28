@@ -1735,7 +1735,7 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size) {
 	}
 	m_fresh.clear();
 	m_guest_mirror->NoteRange(vaddr, size, &m_fresh);
-	if (!m_fresh.empty() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
+	if (!m_fresh.empty() && !m_mirror_pacer.Pressured() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
 		auto last = m_fresh.back().second;
 		if (std::find(m_growth_ends.begin(), m_growth_ends.end(), m_fresh.front().first) != m_growth_ends.end()) {
 			const auto leap = std::min({StreamLeap, m_guest_mirror->WindowRemaining(last - 1) - 1,
@@ -1748,6 +1748,7 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size) {
 	}
 	for (const auto& [begin, end]: m_fresh) {
 		NoteBlockRegions(begin, end, true);
+		m_mirror_pacer.NoteFresh(end - begin);
 	}
 	m_fresh.clear();
 	const auto begin = Common::AlignDown(vaddr, CACHING_PAGESIZE);
@@ -3272,31 +3273,37 @@ void BufferCache::TickGuestMirror() {
 
 void BufferCache::RunGarbageCollector() {
 	m_gc_tick++;
-	const auto now = SteadyNs();
-	if (m_mirror_epoch == 0) m_mirror_epoch = now;
-	m_guest_mirror->Age(MirrorEviction::Stamp(now - m_mirror_epoch));
+	const auto stamp = m_mirror_pacer.StampAt(SteadyNs());
+	m_guest_mirror->Age(stamp);
+	m_mirror_pacer.Fold(stamp);
 	TickGuestMirror();
 	EvictOldBlocks();
 }
 
+void BufferCache::PaceGuestMirror() {
+	EvictOldBlocks();
+}
+
 void BufferCache::EvictOldBlocks() {
-	const auto now = SteadyNs();
-	if (now - m_evict_check < MirrorEviction::CheckNs || !m_graphics.CanReportMemoryUsage()) {
+	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
-	m_evict_check     = now;
-	const auto local  = m_graphics.GetLocalMemoryUsage();
-	const auto wanted = MirrorEviction::Wanted(local.usage, local.target);
-	const auto older  = MirrorEviction::OlderThan(MirrorEviction::Stamp(now - m_mirror_epoch));
-	if (wanted == 0 || older == 0) {
-		return;
-	}
-	const auto block = m_guest_mirror->BlockSize();
-	m_guest_mirror->PickOldest((wanted + block - 1) / block, older, m_victims);
-	if (!m_victims.empty()) {
-		EvictBlocks(m_victims);
-		m_guest_mirror_evictions++;
-	}
+	(void)m_mirror_pacer.Run(
+	    SteadyNs(),
+	    [this] {
+		    const auto local = m_graphics.GetLocalMemoryUsage();
+		    return MirrorEviction::Memory {local.usage, local.target};
+	    },
+	    [this](uint64_t over, uint32_t older_than) -> const GuestMirror::Runs& {
+		    m_guest_mirror->PickVictims(over, older_than, m_victims);
+		    return m_victims;
+	    },
+	    [this](const GuestMirror::Runs& victims) -> uint64_t {
+		    if (victims.empty()) return 0;
+		    EvictBlocks(victims);
+		    m_guest_mirror_evictions++;
+		    return victims.size();
+	    });
 }
 
 void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {

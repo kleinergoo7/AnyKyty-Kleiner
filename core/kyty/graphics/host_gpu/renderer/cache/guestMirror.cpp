@@ -480,32 +480,27 @@ void GuestMirror::Age(uint32_t frame) {
 	m_used.Fold(frame);
 }
 
-void GuestMirror::PickOldest(uint64_t max_blocks, uint32_t older_than, Runs& victims) const {
+void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims) {
 	victims.clear();
-	if (m_size == 0 || max_blocks == 0) return;
-	struct Candidate {
-		bool     device = false;
-		uint32_t age    = 0;
-		uint64_t block  = 0;
-	};
-	std::vector<Candidate> candidates;
-	for (uint64_t word = 0; word < m_words; word++) {
-		for (auto bits = m_bound[word].load(std::memory_order_acquire) & ~m_used.PendingWord(word); bits != 0; bits &= bits - 1) {
-			const auto block = word * 64 + static_cast<uint64_t>(std::countr_zero(bits));
-			const auto age   = m_used.Stamp(block);
-			if (age >= older_than) continue;
-			candidates.push_back({(m_device[word] >> (block % 64) & 1u) != 0, age, block});
-		}
+	if (m_size == 0 || over == 0 || older_than == 0) return;
+	Flush();
+	WaitIdle();
+	MirrorEviction::Collect(
+	    m_words, [this](uint64_t word) { return m_bound[word].load(std::memory_order_acquire); },
+	    [this](uint64_t word) { return m_device[word]; }, m_used, older_than,
+	    [this](uint64_t block) {
+		    const auto found = m_block_slots.find(block);
+		    return found != m_block_slots.end() ? found->second.chunk : MirrorEviction::NoChunk;
+	    },
+	    m_candidates);
+	m_live.assign(m_chunks.size(), 0);
+	for (size_t index = 0; index < m_chunks.size(); index++) {
+		if (m_chunks[index].memory) m_live[index] = m_chunks[index].used;
 	}
-	const auto count = std::min<uint64_t>(max_blocks, candidates.size());
-	std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(count), candidates.end(),
-	                  [](const Candidate& a, const Candidate& b) {
-		                  return a.device != b.device ? !a.device : a.age != b.age ? a.age < b.age : a.block < b.block;
-	                  });
-	candidates.resize(count);
-	std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) { return a.block < b.block; });
-	for (const auto& candidate: candidates) {
-		const auto begin = m_base + (candidate.block << m_block_bits);
+	const auto slots = static_cast<uint32_t>(std::max<uint64_t>(ChunkBytes >> m_block_bits, 1));
+	MirrorEviction::Choose(m_candidates, m_live, slots, BlockSize(), over, m_chosen);
+	for (const auto block: m_chosen) {
+		const auto begin = m_base + (block << m_block_bits);
 		if (!victims.empty() && victims.back().second == begin) {
 			victims.back().second += BlockSize();
 		} else {
