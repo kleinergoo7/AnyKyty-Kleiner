@@ -938,7 +938,8 @@ struct GraphicsLayoutBindings {
 class GraphicsPipelineState {
 public:
 	GraphicsPipelineState(GraphicContext& graphics, const GraphicsPipelineKey& key,
-	                      const std::array<const ShaderModule*, 4>& stages, bool generated_shaders)
+	                      const std::array<const ShaderModule*, 4>& stages, bool generated_shaders,
+	                      uint32_t acquired_stages = 0xfu)
 	    : m_graphics(graphics), m_key(key), m_stages(stages) {
 		const auto& rendering     = key.rendering;
 		const auto& vertex_input  = key.vertex_input;
@@ -965,7 +966,7 @@ public:
 		}
 
 		for (size_t i = 0; i < stages.size(); i++) {
-			if (const auto* stage = stages[i]; stage != nullptr) {
+			if (const auto* stage = stages[i]; stage != nullptr && (acquired_stages & (1u << i)) != 0) {
 				const auto handle = AcquireShaderModule(graphics.device, *stage);
 				if (handle) {
 					m_acquired[i] = stage;
@@ -1004,7 +1005,7 @@ public:
 			input_attr[index].binding  = vertex_input.attributes[index].binding;
 			input_attr[index].location = index;
 			input_attr[index].offset   = vertex_input.attributes[index].offset;
-			input_attr[index].format   = index < vertex.vertex_formats.size() ? vertex.vertex_formats[index] : vk::Format::eUndefined;
+			input_attr[index].format   = vertex.vertex_formats[index];
 		}
 
 		vertex_input_info.vertexBindingDescriptionCount   = vertex_input.binding_count;
@@ -1343,8 +1344,10 @@ vk::Pipeline CreateGraphicsPipelineLibrary(GraphicContext& graphics, vk::Pipelin
                                            const std::array<const ShaderModule*, 4>& stages,
                                            PipelineLibraryPart part, vk::PipelineCache cache,
                                            vk::PipelineCreateFlags flags) {
-	GraphicsPipelineState state(graphics, key, stages,
-	                            part == PipelineLibraryPart::PreRasterization);
+	const uint32_t acquired = part == PipelineLibraryPart::PreRasterization ? 0x7u
+	                          : part == PipelineLibraryPart::FragmentShader ? 0x8u
+	                                                                        : 0u;
+	GraphicsPipelineState state(graphics, key, stages, part == PipelineLibraryPart::PreRasterization, acquired);
 	return state.CreateLibrary(layout, part, cache, flags);
 }
 

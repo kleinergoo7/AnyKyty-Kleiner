@@ -510,6 +510,8 @@ int DrawMeshLdsWgpPad() {
 		device.destroyPipeline(pipe);
 		device.destroyPipelineLayout(layout.pipeline_layout);
 		device.destroyDescriptorSetLayout(layout.descriptor_set_layout);
+		device.destroyDescriptorSetLayout(layout.fragment_set_layout);
+		device.destroyDescriptorSetLayout(layout.empty_set_layout);
 		return std::pair {pad.value_or(0), stats.resourceUsage.ldsUsageSizeInBytes};
 	};
 
@@ -763,6 +765,8 @@ int DrawMeshLdsWgpPad() {
 	device.destroyPipeline(pipeline.pipeline);
 	device.destroyPipelineLayout(pipeline.pipeline_layout);
 	device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout);
+	device.destroyDescriptorSetLayout(pipeline.fragment_set_layout);
+	device.destroyDescriptorSetLayout(pipeline.empty_set_layout);
 	device.destroyShaderModule(pixel_mod.module);
 	device.destroyShaderModule(mesh_mod.module);
 	device.destroy();

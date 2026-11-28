@@ -782,10 +782,42 @@ void FragmentResourcesMoveToTheirOwnSet() {
     Require(FragmentStageSpirv(broken).empty(), "a malformed module was rewritten");
 }
 
+void LibraryLayoutKeysFollowTheirOwnStage() {
+    using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+    using Part = PipelineLibraryPart;
+    const auto stage = [](ShaderType type, uint32_t buffers) {
+        ShaderModule module;
+        module.info.stage = type;
+        module.info.bindings.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(Kind::Buffers);
+        module.info.bindings.descriptor_counts[static_cast<size_t>(Kind::Buffers)] = buffers;
+        return module;
+    };
+    const auto vertex_a = stage(ShaderType::Vertex, 1);
+    const auto vertex_b = stage(ShaderType::Vertex, 3);
+    const auto pixel_a  = stage(ShaderType::Pixel, 2);
+    const auto pixel_b  = stage(ShaderType::Pixel, 5);
+    const auto key = [](const ShaderModule* vertex, const ShaderModule* pixel, Part part) {
+        return GraphicsLibraryLayoutKey({vertex, nullptr, nullptr, pixel}, false, part);
+    };
+    Require(key(&vertex_a, &pixel_a, Part::FragmentShader) == key(&vertex_b, &pixel_a, Part::FragmentShader) &&
+                key(nullptr, &pixel_a, Part::FragmentShader) == key(&vertex_a, &pixel_a, Part::FragmentShader),
+            "the fragment shader library layout depends on the vertex stage");
+    Require(key(&vertex_a, &pixel_a, Part::FragmentShader) != key(&vertex_a, &pixel_b, Part::FragmentShader),
+            "two pixel stages with other bindings share a fragment shader library layout");
+    Require(key(&vertex_a, &pixel_a, Part::PreRasterization) == key(&vertex_a, &pixel_b, Part::PreRasterization) &&
+                key(&vertex_a, nullptr, Part::PreRasterization) == key(&vertex_a, &pixel_a, Part::PreRasterization),
+            "the pre-rasterization library layout depends on the pixel stage");
+    Require(key(&vertex_a, &pixel_a, Part::PreRasterization) != key(&vertex_b, &pixel_a, Part::PreRasterization),
+            "two vertex stages with other bindings share a pre-rasterization library layout");
+    Require(key(&vertex_a, &pixel_a, Part::PreRasterization) != key(&vertex_a, &pixel_a, Part::FragmentShader),
+            "the two library parts share a layout key");
+}
+
 }
 
 int main() {
     FragmentResourcesMoveToTheirOwnSet();
+    LibraryLayoutKeysFollowTheirOwnStage();
     HealthyPlanRoundTrips();
     ImpossibleOperandRefusesThePlan();
     ImpossibleValueOutsideInstructionsRefusesThePlan();
