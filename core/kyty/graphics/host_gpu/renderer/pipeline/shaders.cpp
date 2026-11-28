@@ -664,28 +664,27 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
 	uint64_t descriptor_count = 0;
 	uint64_t storage_buffers = 0;
-	uint64_t samplers = 0;
-	std::array<uint64_t, 32> stage_buffers {}, stage_resources {}, stage_samplers {};
+	SampledDescriptorDemand demand {.heap = pipeline.uses_image_heap, .runtime_tables = pipeline.uses_runtime_tables};
+	std::array<uint64_t, 32> stage_buffers {}, stage_resources {}, stage_samplers {}, stage_sampled {};
 	for (const auto& binding: bindings) {
 		descriptor_count += binding.descriptorCount;
 		const bool storage = binding.descriptorType == vk::DescriptorType::eStorageBuffer ||
 		                     binding.descriptorType == vk::DescriptorType::eStorageBufferDynamic;
 		const bool sampler = binding.descriptorType == vk::DescriptorType::eSampler;
+		const bool sampled = binding.descriptorType == vk::DescriptorType::eSampledImage;
 		if (storage) storage_buffers += binding.descriptorCount;
-		if (sampler) samplers += binding.descriptorCount;
+		if (sampler) demand.samplers += binding.descriptorCount;
+		if (sampled) demand.sampled_images += binding.descriptorCount;
 		for (auto stages = static_cast<uint32_t>(binding.stageFlags); stages != 0; stages &= stages - 1u) {
 			const auto stage = std::countr_zero(stages);
 			if (storage) stage_buffers[stage] += binding.descriptorCount;
+			if (sampled) stage_sampled[stage] += binding.descriptorCount;
 			if (sampler) stage_samplers[stage] += binding.descriptorCount;
 			else
 				stage_resources[stage] += binding.descriptorCount;
-			if (stage_buffers[stage] > limits.maxPerStageDescriptorStorageBuffers ||
-			    stage_resources[stage] > limits.maxPerStageResources ||
-			    stage_samplers[stage] > limits.maxPerStageDescriptorSamplers) {
-				EXIT("native descriptor stage %u exceeds device limits: buffers=%" PRIu64
-				     "/%u resources=%" PRIu64 "/%u samplers=%" PRIu64 "/%u\n", stage, stage_buffers[stage],
-				     limits.maxPerStageDescriptorStorageBuffers, stage_resources[stage], limits.maxPerStageResources,
-				     stage_samplers[stage], limits.maxPerStageDescriptorSamplers);
+			if (stage_buffers[stage] > limits.maxPerStageDescriptorStorageBuffers) {
+				EXIT("native descriptor stage %u exceeds device limits: buffers=%" PRIu64 "/%u\n", stage,
+				     stage_buffers[stage], limits.maxPerStageDescriptorStorageBuffers);
 			}
 		}
 	}
@@ -693,51 +692,12 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 		EXIT("native storage-buffer descriptors exceed device limit: %" PRIu64 "/%u\n",
 		     storage_buffers, limits.maxDescriptorSetStorageBuffers);
 	}
-	if (samplers > limits.maxDescriptorSetSamplers) {
-		EXIT("native sampler descriptors exceed device limit: %" PRIu64 "/%u\n",
-		     samplers, limits.maxDescriptorSetSamplers);
-	}
-	uint64_t                 sampled_images = 0;
-	std::array<uint64_t, 32> stage_sampled {};
-	for (const auto& binding: bindings) {
-		if (binding.descriptorType != vk::DescriptorType::eSampledImage) continue;
-		sampled_images += binding.descriptorCount;
-		for (auto stages = static_cast<uint32_t>(binding.stageFlags); stages != 0; stages &= stages - 1u)
-			stage_sampled[std::countr_zero(stages)] += binding.descriptorCount;
-	}
-	if (pipeline.uses_runtime_tables) {
-		const auto compute = std::countr_zero(static_cast<uint32_t>(vk::ShaderStageFlagBits::eCompute));
-		sampled_images += graphics.runtime_table_limit;
-		stage_sampled[compute] += graphics.runtime_table_limit;
-		stage_resources[compute] += graphics.runtime_table_limit;
-	}
-	const auto max_stage_sampled = *std::ranges::max_element(stage_sampled);
-	if (sampled_images > limits.maxDescriptorSetSampledImages ||
-	    max_stage_sampled > limits.maxPerStageDescriptorSampledImages ||
-	    *std::ranges::max_element(stage_resources) > limits.maxPerStageResources) {
-		EXIT("pipeline needs %" PRIu64 " sampled images (%" PRIu64 " in one stage); the device allows "
-		     "%u per set and %u per stage\n",
-		     sampled_images, max_stage_sampled, limits.maxDescriptorSetSampledImages,
-		     limits.maxPerStageDescriptorSampledImages);
-	}
-	if (pipeline.uses_image_heap) {
-		vk::PhysicalDeviceVulkan12Properties heap_limits {};
-		vk::PhysicalDeviceProperties2        properties {};
-		properties.pNext = &heap_limits;
-		graphics.physical_device.getProperties2(&properties);
-		const uint64_t heap                = ShaderRecompiler::IR::ImageHeapCapacity;
-		const auto     max_stage_resources = *std::ranges::max_element(stage_resources);
-		if (sampled_images + heap > heap_limits.maxDescriptorSetUpdateAfterBindSampledImages ||
-		    max_stage_sampled + heap > heap_limits.maxPerStageDescriptorUpdateAfterBindSampledImages ||
-		    max_stage_resources + heap > heap_limits.maxPerStageUpdateAfterBindResources) {
-			EXIT("pipeline needs %" PRIu64 " sampled images (%" PRIu64 " in one stage) and %" PRIu64
-			     " resources in one stage next to the image heap's %" PRIu64 "; with update after bind the device "
-			     "allows %u sampled images per pipeline layout, %u per stage and %u resources per stage\n",
-			     sampled_images, max_stage_sampled, max_stage_resources, heap,
-			     heap_limits.maxDescriptorSetUpdateAfterBindSampledImages,
-			     heap_limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
-			     heap_limits.maxPerStageUpdateAfterBindResources);
-		}
+	demand.stage_samplers       = *std::ranges::max_element(stage_samplers);
+	demand.stage_sampled_images = *std::ranges::max_element(stage_sampled);
+	demand.stage_resources      = *std::ranges::max_element(stage_resources);
+	if (const auto overrun = SampledDescriptorsOverrun(demand, ReadSampledDescriptorLimits(graphics))) {
+		EXIT("pipeline needs %" PRIu64 " %s; the device allows %" PRIu64 "\n", overrun->total, overrun->limit,
+		     overrun->allowed);
 	}
 	pipeline.uses_push_descriptors =
 	    !pipeline.native_bindings && descriptor_count <= graphics.max_push_descriptors;
