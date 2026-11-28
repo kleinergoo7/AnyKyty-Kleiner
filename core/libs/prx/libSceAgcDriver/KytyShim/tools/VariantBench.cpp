@@ -932,6 +932,7 @@ struct Tally {
 	int                        fallbacks  = 0;
 	int                        rebuilt_fallbacks = 0;
 	int                        served_by_fallback = 0;
+	uint64_t                   table_serves = 0, table_descriptors = 0, table_descriptors_max = 0;
 	int                        variants   = 0;
 	size_t                     generated      = 0;
 	size_t                     truncated      = 0;
@@ -962,6 +963,9 @@ struct Tally {
 		fallbacks += other.fallbacks;
 		rebuilt_fallbacks += other.rebuilt_fallbacks;
 		served_by_fallback += other.served_by_fallback;
+		table_serves += other.table_serves;
+		table_descriptors += other.table_descriptors;
+		table_descriptors_max = std::max(table_descriptors_max, other.table_descriptors_max);
 		variants += other.variants;
 		generated += other.generated;
 		truncated += other.truncated;
@@ -1045,7 +1049,24 @@ std::string RefusalText(const IR::ServeRefusal& refusal) {
 struct Verdict {
 	std::string kind;
 	std::string refusal;
+	uint64_t    table_descriptors = 0;
 };
+
+uint64_t TableDescriptors(const Spec& target, const IR::ResourceSnapshot& snapshot) {
+	std::set<std::tuple<uint32_t, Recompiler::Decoder::ImageDimension, bool, Prospero::TextureNumericClass, bool>> written;
+	uint64_t descriptors = 0;
+	for (const auto& view: target.images) {
+		if (view.table_capacity == 0u ||
+		    !written.emplace(view.table, view.dimension, view.cube, view.numeric_class, view.skip_degamma).second)
+			continue;
+		if (view.table_capacity != IR::RuntimeTableCapacity) {
+			descriptors += view.table_capacity;
+		} else if (view.table < snapshot.image_tables.size() && snapshot.image_tables[view.table]) {
+			descriptors += std::max<size_t>(1u, snapshot.image_tables[view.table]->slots.size());
+		}
+	}
+	return descriptors;
+}
 
 Verdict Serve(const IR::ResourcePlan& plan, const std::vector<Spec>& ready, size_t fallback, bool fallback_ready, bool calls,
               Realized& realized) {
@@ -1074,6 +1095,7 @@ Verdict Serve(const IR::ResourcePlan& plan, const std::vector<Spec>& ready, size
 		                                             realized.runtime, 0u);
 		if (choice.index != SIZE_MAX) {
 			verdict.kind = choice.index == fallback ? "servie par le repli" : "servie par une recette";
+			if (choice.index == fallback) verdict.table_descriptors = TableDescriptors(ready[choice.index], resources);
 		} else {
 			verdict.kind    = "ATTENTE";
 			verdict.refusal = "align " + RefusalText(choice.align) + " / rebind " + RefusalText(choice.rebind);
@@ -1896,6 +1918,11 @@ struct Bench {
 						}
 					}
 					tally.verdicts[scenario][verdict.kind]++;
+					if (scenario == 1 && verdict.table_descriptors != 0u) {
+						tally.table_serves++;
+						tally.table_descriptors += verdict.table_descriptors;
+						tally.table_descriptors_max = std::max(tally.table_descriptors_max, verdict.table_descriptors);
+					}
 					if (verdict.kind != "ATTENTE") continue;
 					auto& family = tally.waits[scenario][mutation.family];
 					family.variants++;
@@ -2329,6 +2356,13 @@ int main(int argc, char** argv) {
 	}
 	std::printf("unbenched programs count %d waits each, %d in all\n", per_program, total.unbenched * per_program);
 	if (fresh_fallback) std::printf("fallbacks rebuilt when a dispatch exceeded their room: %d\n", total.rebuilt_fallbacks);
+	if (total.table_serves != 0u) {
+		std::printf("scenario 1: %llu dispatches served by a fallback with image tables write %.0f table descriptors each on "
+		            "average, %llu at most\n",
+		            static_cast<unsigned long long>(total.table_serves),
+		            static_cast<double>(total.table_descriptors) / static_cast<double>(total.table_serves),
+		            static_cast<unsigned long long>(total.table_descriptors_max));
+	}
 	if (leave_one_out) {
 		std::printf("\nleave one out, each reproduced recipe served by the other recipes and a fallback built from another one:\n");
 		for (const auto& [kind, count]: total.left_out) std::printf("%7d %s\n", count, kind.c_str());
