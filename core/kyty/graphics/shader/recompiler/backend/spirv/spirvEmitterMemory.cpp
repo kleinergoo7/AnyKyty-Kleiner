@@ -308,11 +308,14 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 	return LoadBdaDwordIf(ctx, 0, address, coherent);
 }
 
-uint32_t LoadBdaPointerDword(ValueEmitContext& ctx, uint32_t bda, bool coherent, uint32_t missing) {
-	auto&      state   = ctx.state;
+uint32_t LoadPresentBdaDword(EmitterState& state, uint32_t bda, bool coherent, uint32_t missing) {
 	const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
-	return EmitValueOrDefaultIfCondition(state, present, TypeU32(state), missing,
-	                                     [&]() { return EmitBdaPointerLoad(state, bda, coherent); });
+	const auto pointer = Select(state, TypeU64(state), present, bda, LoadMirrorMetadata64(state, BufferCache::HOST_TABLE_OFFSET));
+	return Select(state, TypeU32(state), present, EmitBdaPointerLoad(state, pointer, coherent), missing);
+}
+
+uint32_t LoadBdaPointerDword(ValueEmitContext& ctx, uint32_t bda, bool coherent, uint32_t missing) {
+	return LoadPresentBdaDword(ctx.state, bda, coherent, missing);
 }
 
 std::pair<uint32_t, uint32_t> LoadBdaCrossingDwords(ValueEmitContext& ctx, uint32_t aligned, uint32_t low,
@@ -3134,16 +3137,13 @@ void DefineBdaLoads(EmitterState& state) {
 			if (guarded != 0u) state.builder.AddFunction(spv::OpFunctionParameter, boolean, condition);
 			state.builder.AddFunction(spv::OpFunctionParameter, u64, address);
 			EmitLabel(state, state.builder.AllocateId());
-			const auto body = [&]() {
-				const auto host = EmitMirrorDeviceAddress(state, address, ConstantBool(state, true),
-				                                          ConstantU32(state, sizeof(uint32_t)), true);
-				const auto present = Binary(state, spv::OpINotEqual, boolean, host, ConstantU64(state, 0));
-				return EmitValueOrDefaultIfCondition(state, present, u32, MissingBdaDword(state),
-				    [&] { return EmitBdaPointerLoad(state, host, coherent != 0u); });
-			};
-			const auto result = guarded != 0u
-			    ? EmitValueOrDefaultIfCondition(state, condition, u32, ConstantU32(state, 0), body)
-			    : body();
+			const auto missing = MissingBdaDword(state);
+			const auto host    = EmitMirrorDeviceAddress(state, address, guarded != 0u ? condition : ConstantBool(state, true),
+			                                             ConstantU32(state, sizeof(uint32_t)), true);
+			auto result = LoadPresentBdaDword(state, host, coherent != 0u, missing);
+			if (guarded != 0u && missing != ConstantU32(state, 0)) {
+				result = Select(state, u32, condition, result, ConstantU32(state, 0));
+			}
 			state.builder.AddFunction(spv::OpReturnValue, result);
 			state.builder.AddFunction(spv::OpFunctionEnd);
 		}
