@@ -595,6 +595,24 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 	return done;
 }
 
+bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool compile) {
+	const bool fragment = stages[3] != nullptr;
+	if (fragment == (stages[0] != nullptr)) {
+		return true;
+	}
+	const auto part   = fragment ? PipelineLibraryPart::FragmentShader : PipelineLibraryPart::PreRasterization;
+	const auto layout = LibraryLayout(part, stages, false);
+	if (layout == nullptr) {
+		return true;
+	}
+	if (!compile) {
+		m_stage_requested[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+	}
+	auto       part_key = PartKey(part, key, stages, layout);
+	const auto library  = Request(part, std::string(part_key), key, stages, false, layout, false, Origin::Recorded);
+	return BuildRecorded(library, part_key, compile);
+}
+
 size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unused) {
 	const auto                now = std::chrono::steady_clock::now();
 	std::vector<vk::Pipeline> released;
@@ -751,6 +769,8 @@ void PipelineLibraries::LogStats() {
 		std::lock_guard lock(m_mutex);
 		kept = m_recorded_kept;
 	}
+	Log::WriteToConsoleAndLog(fmt::format("[kyty-gpl] stage libraries requested: fs {} pr {}\n",
+	                                      load(m_stage_requested[0]), load(m_stage_requested[1])));
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-gpl] recorded libraries: fs {} pr {} from the driver cache ({:.1f} ms avg); compiled fs {} ({:.1f} ms "
 	    "avg) pr {} ({:.1f} ms avg); kept {} of {}; over the cap {}; linked later {}; from the driver cache at a "

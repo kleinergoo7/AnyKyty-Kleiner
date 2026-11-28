@@ -101,6 +101,7 @@ public:
 	void Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
+	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
 	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
 	                    const Stages& stages);
@@ -194,6 +195,7 @@ private:
 	std::atomic<uint64_t>                m_from_cache {0};
 	std::atomic<uint64_t>                m_from_cache_ns {0};
 	std::atomic<uint64_t>                m_released {0};
+	std::array<std::atomic<uint64_t>, 2> m_stage_requested {};
 	size_t                               m_recorded_kept = 0;
 };
 

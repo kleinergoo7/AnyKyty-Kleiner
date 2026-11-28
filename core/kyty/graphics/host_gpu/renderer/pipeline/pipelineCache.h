@@ -827,9 +827,16 @@ private:
 		bool                               native  = false;
 		GraphicsPipelineKey                key {};
 		std::array<const ShaderModule*, 4> stages {};
-		const ShaderModule*                module = nullptr;
+		const ShaderModule*                module  = nullptr;
+		bool                               library = false;
 	};
 	std::deque<AsyncPipelineJob> m_restore_jobs;
+	GraphicsPipelineKey          m_stage_library_key {};
+	std::unordered_set<uint64_t> m_stage_library_queued;
+	void                         ChooseStageLibraryKey();
+	void                         QueueStageLibrary(const ShaderModule& module);
+	void                         QueueStoredStageLibraries();
+	void                         CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop);
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_pending_graphics;
 	std::unordered_set<uint64_t>                                     m_async_pending_compute;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_failed_graphics;

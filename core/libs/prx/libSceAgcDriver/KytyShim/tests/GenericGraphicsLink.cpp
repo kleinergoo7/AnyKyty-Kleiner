@@ -274,6 +274,7 @@ std::vector<double> lastNumbers(const std::string& log, const std::regex& line) 
 }
 
 const std::regex RecordedStats(R"(recorded libraries: fs (\d+) pr (\d+) from the driver cache \(([0-9.]+) ms avg\); compiled fs (\d+) \(([0-9.]+) ms avg\) pr (\d+) \(([0-9.]+) ms avg\))");
+const std::regex StageStats(R"(stage libraries requested: fs (\d+) pr (\d+))");
 const std::regex BuiltStats(R"(libraries built vi (\d+) \(([0-9.]+) ms avg\) fo (\d+) \(([0-9.]+) ms avg\) pr (\d+) \(([0-9.]+) ms avg\) fs (\d+) \(([0-9.]+) ms avg\); linked (\d+) \(([0-9.]+) ms avg\))");
 
 }
@@ -363,6 +364,39 @@ int main(int argc, char** argv) {
             require(warm_stats[0] >= 1 && warm_stats[1] >= 1 && warm_stats[3] == 0 && warm_stats[5] == 0,
                     "a second startup must take the recorded libraries from the driver cache without compiling", warm);
         }
+
+        driver_cache("stage-seed-driver-cache");
+        const auto stage_seed = replay(tool, root, "stage", "seed", recorded, false);
+        require(stage_seed.completed, "the seed of the unrecorded pair must draw", stage_seed);
+        const auto stage_manifest = root / "stage" / "_PipelineCache" / "GLNK00001_01.00.kpm";
+        {
+            std::istringstream lines(readFile(stage_manifest));
+            std::string        kept;
+            size_t             dropped = 0;
+            for (std::string line; std::getline(lines, line);) {
+                if (line.rfind("P ", 0) == 0) {
+                    ++dropped;
+                    continue;
+                }
+                kept += line + "\n";
+            }
+            require(dropped != 0 && kept.find(" gg ") != std::string::npos,
+                    "the seed must record generic modules and at least one pipeline", stage_seed);
+            std::ofstream(stage_manifest, std::ios::binary | std::ios::trunc) << kept;
+        }
+        driver_cache("stage-driver-cache");
+        const auto unrecorded = replay(tool, root, "stage", "unrecorded", other, true);
+        const auto unrecorded_start = unrecorded.log.find(StartupDone);
+        require(unrecorded.completed && unrecorded.frame == control.frame && unrecorded_start != std::string::npos,
+                "a pair of generic modules without any recorded pipeline must draw the control frame", unrecorded);
+        const std::string_view unrecorded_after = std::string_view(unrecorded.log).substr(unrecorded_start);
+        const auto stage_built = lastNumbers(unrecorded.log, BuiltStats);
+        const auto stage_requested = lastNumbers(unrecorded.log, StageStats);
+        require(stage_requested.size() == 2 && stage_requested[0] >= 1 && stage_requested[1] >= 1,
+                "the startup must prepare a fragment shader and a pre-rasterization library per generic stage", unrecorded);
+        require(unrecorded_after.find(BuildLine) == std::string_view::npos && count(unrecorded_after, LinkedRoute) == 1 &&
+                    stage_built.size() == 10 && stage_built[4] == 0 && stage_built[6] == 0,
+                "a pair never recorded together must be served by a link of the libraries prepared per stage", unrecorded);
 
         std::cout << "first startup: fs " << recorded_stats[3] << " compiled (" << recorded_stats[4] << " ms avg), pr "
                   << recorded_stats[5] << " compiled (" << recorded_stats[6] << " ms avg); new state: vi " << built[0]

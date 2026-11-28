@@ -943,11 +943,12 @@ public:
 		const auto& rendering     = key.rendering;
 		const auto& vertex_input  = key.vertex_input;
 		const auto& static_params = key.static_params;
-		const auto& vertex        = *stages[0];
+		static const ShaderModule no_vertex {};
+		const auto& vertex        = stages[0] != nullptr ? *stages[0] : no_vertex;
 		const auto* pixel         = stages[3];
 		with_depth = rendering.depth_format != vk::Format::eUndefined ||
 		             rendering.stencil_format != vk::Format::eUndefined;
-		mesh = vertex.info.stage == ShaderType::Mesh;
+		mesh = stages[0] != nullptr && vertex.info.stage == ShaderType::Mesh;
 		EXIT_NOT_IMPLEMENTED(mesh && !graphics.mesh_shader_enabled);
 		const bool rect_list = static_params.patch_control_points != 0 && stages[1] == nullptr;
 
@@ -1003,7 +1004,7 @@ public:
 			input_attr[index].binding  = vertex_input.attributes[index].binding;
 			input_attr[index].location = index;
 			input_attr[index].offset   = vertex_input.attributes[index].offset;
-			input_attr[index].format   = vertex.vertex_formats[index];
+			input_attr[index].format   = index < vertex.vertex_formats.size() ? vertex.vertex_formats[index] : vk::Format::eUndefined;
 		}
 
 		vertex_input_info.vertexBindingDescriptionCount   = vertex_input.binding_count;
