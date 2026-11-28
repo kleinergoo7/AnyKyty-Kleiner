@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #if defined(ANYPS5_KYTY)
+#include <functional>
 #include <optional>
 #endif
 
@@ -155,6 +156,23 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 bool RebindComputeImages(const ResourcePlan& program, const SrtRuntime& runtime, const ResourceSnapshot& snapshot,
                          const ResourceSpecialization& specialization, const ResourceSpecialization& target,
                          ResourceSnapshot& aligned);
+struct ComputeVariantCandidate {
+	const ResourceSpecialization* specialization = nullptr;
+	bool                          usable         = false;
+};
+struct ComputeServeChoice {
+	size_t       index = SIZE_MAX;
+	ServeRefusal align;
+	ServeRefusal rebind;
+};
+size_t FindComputeVariant(const ResourcePlan& program, std::span<const ComputeVariantCandidate> candidates, size_t served,
+                          ResourceSnapshot& resources, const ResourceSpecialization& specialization, bool rematerialize,
+                          const SrtRuntime* runtime, const std::function<bool(size_t)>& ready);
+ComputeServeChoice ChooseComputeVariant(const ResourcePlan& program, std::span<const ComputeVariantCandidate> candidates,
+                                        size_t served, ResourceSnapshot& resources,
+                                        const ResourceSpecialization& specialization, const SrtRuntime& runtime,
+                                        const std::function<bool(size_t)>& ready);
+bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization);
 bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                          const ResourceSpecialization&                       specialization,
                          std::span<const ResourceSpecialization* const>      known,

@@ -1440,6 +1440,35 @@ std::string DescribeComputeServeMiss(const ComputeServeMiss& miss) {
 	return text;
 }
 
+std::vector<ShaderRecompiler::IR::ComputeVariantCandidate> PipelineCache::ComputeVariantCandidates(
+    const Program& program, const ShaderModule* exact) {
+	std::vector<ShaderRecompiler::IR::ComputeVariantCandidate> candidates;
+	candidates.reserve(program.modules.size());
+	for (const auto& module: program.modules) {
+		candidates.push_back({.specialization = &module.specialization,
+		                      .usable = &module != exact && !module.shared_variant && HasShaderModule(module)});
+	}
+	return candidates;
+}
+
+std::function<bool(size_t)> PipelineCache::ComputeVariantReady(const Program& program, uint32_t push_data_cursor,
+                                                               bool ahead) {
+	return [this, &program, push_data_cursor, ahead](size_t index) {
+		using Step = ShaderRecompiler::IR::ServeRefusal::Step;
+		const auto& candidate = program.modules[index];
+		const auto& layout    = candidate.info.bindings;
+		if (layout.push_data_start_dword != ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords())) {
+			ShaderRecompiler::IR::NoteServeRefusal(Step::PushLayout);
+			return false;
+		}
+		if (!ComputePipelineReady(candidate, ahead)) {
+			ShaderRecompiler::IR::NoteServeRefusal(Step::PipelineNotReady);
+			return false;
+		}
+		return true;
+	};
+}
+
 size_t PipelineCache::FindReadyComputeVariant(const Program& program,
                                               ShaderRecompiler::IR::ResourceSnapshot& resources,
                                               const ShaderRecompiler::IR::ResourceSpecialization& specialization,
@@ -1450,62 +1479,19 @@ size_t PipelineCache::FindReadyComputeVariant(const Program& program,
 		ShaderRecompiler::IR::NoteServeRefusal(program.call_source != nullptr ? Step::Calls : Step::Disabled);
 		return SIZE_MAX;
 	}
-	const auto& plan = program.resource_plan;
-	const auto compatible = [&](const ShaderModule& candidate) {
-		const auto& layout = candidate.info.bindings;
-		if (&candidate == exact || candidate.shared_variant || !HasShaderModule(candidate)) return false;
-		if (layout.push_data_start_dword != ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords())) {
-			ShaderRecompiler::IR::NoteServeRefusal(Step::PushLayout);
-			return false;
-		}
-		if (!ComputePipelineReady(candidate, ahead)) {
-			ShaderRecompiler::IR::NoteServeRefusal(Step::PipelineNotReady);
-			return false;
-		}
-		if (runtime != nullptr)
-			return ShaderRecompiler::IR::RebindComputeImages(plan, *runtime, resources, specialization,
-			                                                 candidate.specialization, resources);
-		return rematerialize ? ShaderRecompiler::IR::CanRebindComputeImages(plan, specialization, candidate.specialization, &resources)
-		                     : ShaderRecompiler::IR::AlignResources(plan, resources, specialization, candidate.specialization, nullptr);
-	};
-	if (program.served_module < program.modules.size() && compatible(program.modules[program.served_module])) {
-		return program.served_module;
-	}
-	size_t best_index = SIZE_MAX;
-	size_t best_slots = SIZE_MAX;
-	for (const bool heap_free: {true, false}) {
-		if (runtime == nullptr && heap_free) continue;
-		for (size_t index = 0; index < program.modules.size(); ++index) {
-			const auto& candidate = program.modules[index];
-			const auto slots = candidate.specialization.images.size() + candidate.specialization.samplers.size();
-			if (index == program.served_module || slots >= best_slots) continue;
-			if (runtime != nullptr &&
-			    std::ranges::none_of(candidate.specialization.images,
-			                         &ShaderRecompiler::IR::ResourceSpecialization::Image::heap) != heap_free) {
-				continue;
-			}
-			if (!compatible(candidate)) continue;
-			if (runtime != nullptr) return index;
-			best_index = index;
-			best_slots = slots;
-		}
-	}
-	return best_index;
+	const auto candidates = ComputeVariantCandidates(program, exact);
+	return ShaderRecompiler::IR::FindComputeVariant(program.resource_plan, candidates, program.served_module, resources,
+	                                                specialization, rematerialize, runtime,
+	                                                ComputeVariantReady(program, push_data_cursor, ahead));
 }
 
 ShaderModule* PipelineCache::ServeComputeVariant(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  uint32_t push_data_cursor, const ShaderModule* exact) {
+	using Step = ShaderRecompiler::IR::ServeRefusal::Step;
 	ShaderRecompiler::IR::ClearServeRefusal();
 	t_compute_serve_miss = {};
-	auto best_index = FindReadyComputeVariant(program, program.resources, program.specialization,
-	                                          push_data_cursor, exact, false);
 	const auto& plan = program.resource_plan;
 	using Refusal = ShaderRecompiler::IR::ServeRefusal;
-	const auto closest = [] {
-		auto refusal = ShaderRecompiler::IR::ClosestServeRefusal();
-		if (refusal.step == Refusal::Step::None) refusal.step = Refusal::Step::NoCandidate;
-		return refusal;
-	};
 	const auto unserved = [&](const Refusal& align, const Refusal& rebind) -> ShaderModule* {
 		t_compute_serve_miss = {.shader = plan.shader_hash, .align = align, .rebind = rebind};
 		const auto natural = ResourceShapeFingerprint(program.specialization);
@@ -1517,16 +1503,16 @@ ShaderModule* PipelineCache::ServeComputeVariant(Program& program, const ShaderR
 		}
 		return nullptr;
 	};
-	if (best_index == SIZE_MAX) {
-		const auto align = closest();
-		ShaderRecompiler::IR::ClearServeRefusal();
-		best_index = FindReadyComputeVariant(program, program.resources, program.specialization,
-		                                    push_data_cursor, exact, false, true, &runtime);
-		if (best_index == SIZE_MAX) return unserved(align, closest());
-	} else if (!ShaderRecompiler::IR::AlignResources(plan, program.resources, program.specialization,
-	                                                 program.modules[best_index].specialization, &program.resources)) {
-		return unserved(closest(), {});
+	if (program.call_source != nullptr || !ShaderRecompiler::IR::GenericComputeVariants()) {
+		const Refusal refusal {.step = program.call_source != nullptr ? Step::Calls : Step::Disabled};
+		return unserved(refusal, refusal);
 	}
+	const auto candidates = ComputeVariantCandidates(program, exact);
+	const auto choice     = ShaderRecompiler::IR::ChooseComputeVariant(
+        plan, candidates, program.served_module, program.resources, program.specialization, runtime,
+        ComputeVariantReady(program, push_data_cursor, false));
+	if (choice.index == SIZE_MAX) return unserved(choice.align, choice.rebind);
+	const auto best_index = choice.index;
 	auto* best = &program.modules[best_index];
 	program.served_module = best_index;
 	if (ShaderVariantLog()) {
@@ -1607,12 +1593,8 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
                                            const ShaderRecompiler::IR::SrtRuntime& runtime, uint32_t push_data_cursor,
                                            std::optional<std::pair<ShaderRecompiler::IR::ResourceSpecialization,
                                                                    ShaderRecompiler::IR::ResourceSnapshot>>* natural) {
-	using Image = ShaderRecompiler::IR::ResourceSpecialization::Image;
 	if (program.call_source != nullptr || !ShaderRecompiler::IR::GenericComputeVariants() ||
-	    (std::ranges::none_of(program.specialization.images, &Image::heap) &&
-	     std::ranges::none_of(program.resource_plan.info.buffers, [](const auto& buffer) {
-		     return buffer.formatted && !buffer.written && !buffer.atomic && !buffer.scalar;
-	     }))) {
+	    !ShaderRecompiler::IR::NeedsComputeFallback(program.resource_plan, program.specialization)) {
 		return true;
 	}
 	if (natural == nullptr) {

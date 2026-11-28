@@ -4705,6 +4705,69 @@ bool RebindComputeImages(const ResourcePlan& program, const SrtRuntime& runtime,
 	return true;
 }
 
+size_t FindComputeVariant(const ResourcePlan& program, std::span<const ComputeVariantCandidate> candidates, size_t served,
+                          ResourceSnapshot& resources, const ResourceSpecialization& specialization, bool rematerialize,
+                          const SrtRuntime* runtime, const std::function<bool(size_t)>& ready) {
+	const auto compatible = [&](size_t index) {
+		const auto& candidate = candidates[index];
+		if (!candidate.usable || !ready(index)) return false;
+		if (runtime != nullptr)
+			return RebindComputeImages(program, *runtime, resources, specialization, *candidate.specialization, resources);
+		return rematerialize ? CanRebindComputeImages(program, specialization, *candidate.specialization, &resources)
+		                     : AlignResources(program, resources, specialization, *candidate.specialization, nullptr);
+	};
+	if (served < candidates.size() && compatible(served)) return served;
+	size_t best_index = SIZE_MAX;
+	size_t best_slots = SIZE_MAX;
+	for (const bool heap_free: {true, false}) {
+		if (runtime == nullptr && heap_free) continue;
+		for (size_t index = 0; index < candidates.size(); ++index) {
+			const auto& shape = *candidates[index].specialization;
+			const auto  slots = shape.images.size() + shape.samplers.size();
+			if (index == served || slots >= best_slots) continue;
+			if (runtime != nullptr &&
+			    std::ranges::none_of(shape.images, &ResourceSpecialization::Image::heap) != heap_free) {
+				continue;
+			}
+			if (!compatible(index)) continue;
+			if (runtime != nullptr) return index;
+			best_index = index;
+			best_slots = slots;
+		}
+	}
+	return best_index;
+}
+
+ComputeServeChoice ChooseComputeVariant(const ResourcePlan& program, std::span<const ComputeVariantCandidate> candidates,
+                                        size_t served, ResourceSnapshot& resources,
+                                        const ResourceSpecialization& specialization, const SrtRuntime& runtime,
+                                        const std::function<bool(size_t)>& ready) {
+	const auto closest = [] {
+		auto refusal = ClosestServeRefusal();
+		if (refusal.step == ServeRefusal::Step::None) refusal.step = ServeRefusal::Step::NoCandidate;
+		return refusal;
+	};
+	auto best = FindComputeVariant(program, candidates, served, resources, specialization, false, nullptr, ready);
+	if (best == SIZE_MAX) {
+		const auto align = closest();
+		ClearServeRefusal();
+		best = FindComputeVariant(program, candidates, served, resources, specialization, true, &runtime, ready);
+		if (best == SIZE_MAX) return {.align = align, .rebind = closest()};
+		return {.index = best};
+	}
+	if (!AlignResources(program, resources, specialization, *candidates[best].specialization, &resources)) {
+		return {.align = closest()};
+	}
+	return {.index = best};
+}
+
+bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization) {
+	return std::ranges::any_of(specialization.images, &ResourceSpecialization::Image::heap) ||
+	       std::ranges::any_of(program.info.buffers, [](const BufferResource& buffer) {
+		       return buffer.formatted && !buffer.written && !buffer.atomic && !buffer.scalar;
+	       });
+}
+
 bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                          const ResourceSpecialization&                  specialization,
                          std::span<const ResourceSpecialization* const> known, ResourceSpecialization& widened) {
