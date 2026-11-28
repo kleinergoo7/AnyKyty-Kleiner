@@ -131,6 +131,8 @@ private:
 		    .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
 		    .descriptorBindingUpdateUnusedWhilePending = VK_TRUE,
 		    .descriptorBindingPartiallyBound = VK_TRUE,
+		    .descriptorBindingVariableDescriptorCount = supported12.descriptorBindingVariableDescriptorCount,
+		    .runtimeDescriptorArray = supported12.runtimeDescriptorArray,
 		    .hostQueryReset = VK_TRUE,
 		    .timelineSemaphore = VK_TRUE,
 		    .bufferDeviceAddress = VK_TRUE};
@@ -144,6 +146,7 @@ private:
 		    .shaderStorageImageMultisample = supported.features.shaderStorageImageMultisample,
 		    .shaderInt64 = VK_TRUE};
 		core_features.sparseBinding         = sparse ? VK_TRUE : VK_FALSE;
+		core_features.shaderSampledImageArrayDynamicIndexing = supported.features.shaderSampledImageArrayDynamicIndexing;
 		core_features.sparseResidencyBuffer = sparse ? VK_TRUE : VK_FALSE;
 		const std::array<float, 2> priorities {1.0f, 1.0f};
 		const auto main_family = static_cast<uint32_t>(family - families.begin());
@@ -218,6 +221,8 @@ private:
 		}
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(graphics.device);
 		graphics.physical_device = physical;
+		graphics.runtime_descriptor_arrays = features12.runtimeDescriptorArray && features12.descriptorBindingVariableDescriptorCount &&
+		                                     core_features.shaderSampledImageArrayDynamicIndexing;
 		graphics.memory_budget_ext_enabled = budget;
 		graphics.unified_image_layouts_enabled = layouts.unifiedImageLayouts;
 		graphics.physical_device_properties = properties.properties;
