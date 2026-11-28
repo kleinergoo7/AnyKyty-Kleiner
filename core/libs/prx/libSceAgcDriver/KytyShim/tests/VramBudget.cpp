@@ -366,31 +366,33 @@ const char* CheckBudgetLimitAndSpill(GraphicContext& graphics, bool expect_spill
 	return nullptr;
 }
 
-const char* CheckBudgetedBufferSpill(GraphicContext& graphics, bool& skipped) {
+const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_available, bool& skipped) {
 	skipped = false;
 	const auto host_types = graphics.NonDeviceLocalMemoryTypes();
-	if (host_types == 0) {
+	if (spill_available && host_types == 0) {
 		skipped = true;
 		return nullptr;
 	}
-	vk::BufferCreateInfo probe_info {};
-	probe_info.size  = ProbeBytes;
-	probe_info.usage = AllFlags;
-	vk::Buffer probe = nullptr;
-	if (graphics.device.createBuffer(&probe_info, nullptr, &probe) != vk::Result::eSuccess) {
-		return "could not create the buffer memory type probe";
-	}
-	const auto requirements = graphics.device.getBufferMemoryRequirements(probe);
-	graphics.device.destroyBuffer(probe);
-	if ((requirements.memoryTypeBits & host_types) == 0) {
-		skipped = true;
-		return nullptr;
+	if (spill_available) {
+		vk::BufferCreateInfo probe_info {};
+		probe_info.size  = ProbeBytes;
+		probe_info.usage = AllFlags;
+		vk::Buffer probe = nullptr;
+		if (graphics.device.createBuffer(&probe_info, nullptr, &probe) != vk::Result::eSuccess) {
+			return "could not create the buffer memory type probe";
+		}
+		const auto requirements = graphics.device.getBufferMemoryRequirements(probe);
+		graphics.device.destroyBuffer(probe);
+		if ((requirements.memoryTypeBits & host_types) == 0) {
+			skipped = true;
+			return nullptr;
+		}
 	}
 	g_unwrapped_memory_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2KHR>(
 	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties2);
 	g_create_buffer = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer;
 	g_allocate_memory = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory;
-	if (g_unwrapped_memory_properties == nullptr || g_create_buffer == nullptr ||
+	if ((spill_available && g_unwrapped_memory_properties == nullptr) || g_create_buffer == nullptr ||
 	    g_allocate_memory == nullptr) {
 		return "Vulkan allocation or memory properties query unavailable";
 	}
@@ -413,16 +415,20 @@ const char* CheckBudgetedBufferSpill(GraphicContext& graphics, bool& skipped) {
 	create.device           = graphics.device;
 	create.pVulkanFunctions = &main_functions;
 	create.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
-	create.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT |
-	               VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+	create.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+	if (spill_available) {
+		create.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+	}
 	create.preferredLargeHeapBlockSize = 64 * MiB;
 	FaultAllocators allocators;
 	if (vmaCreateAllocator(&create, &allocators.main) != VK_SUCCESS) {
 		return "could not create the test main allocator";
 	}
-	create.pVulkanFunctions = &spill_functions;
-	if (vmaCreateAllocator(&create, &allocators.spill) != VK_SUCCESS) {
-		return "could not create the test spill allocator";
+	if (spill_available) {
+		create.pVulkanFunctions = &spill_functions;
+		if (vmaCreateAllocator(&create, &allocators.spill) != VK_SUCCESS) {
+			return "could not create the test spill allocator";
+		}
 	}
 	GraphicContext fixture;
 	fixture.instance                          = graphics.instance;
@@ -432,18 +438,22 @@ const char* CheckBudgetedBufferSpill(GraphicContext& graphics, bool& skipped) {
 	fixture.device                            = graphics.device;
 	fixture.allocator                         = allocators.main;
 	fixture.spill_allocator                   = allocators.spill;
-	fixture.memory_budget_ext_enabled         = true;
+	fixture.memory_budget_ext_enabled         = spill_available;
 	fixture.queue_family                      = graphics.queue_family;
 	RenderContext renderer(graphics);
-	PrintDriverHeapUsage(graphics.physical_device, "before");
+	if (spill_available) {
+		PrintDriverHeapUsage(graphics.physical_device, "before");
+	}
 	const char* failure = nullptr;
 	{
 		Buffer buffer(fixture, renderer.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0, AllFlags,
 		              ProbeBytes);
-		PrintDriverHeapUsage(graphics.physical_device, "while allocated");
+		if (spill_available) {
+			PrintDriverHeapUsage(graphics.physical_device, "while allocated");
+		}
 		const auto heap_count = graphics.physical_device_memory_properties.memoryHeapCount;
 		const auto main_count  = AllocationCount(allocators.main, heap_count);
-		const auto spill_count = AllocationCount(allocators.spill, heap_count);
+		const auto spill_count = spill_available ? AllocationCount(allocators.spill, heap_count) : 0;
 		std::fprintf(stderr, "spill retry allocation: main=%" PRIu64 " spill=%" PRIu64 " device-local=%u\n",
 		             main_count, spill_count, static_cast<unsigned>(buffer.IsDeviceLocal()));
 		std::fprintf(stderr, "spill retry synthetic OOM: main calls=%u rejected=%u spill calls=%u rejected=%u\n",
@@ -451,14 +461,23 @@ const char* CheckBudgetedBufferSpill(GraphicContext& graphics, bool& skipped) {
 		             g_main_rejections.load(std::memory_order_relaxed),
 		             g_spill_requests.load(std::memory_order_relaxed),
 		             g_spill_rejections.load(std::memory_order_relaxed));
-		if (main_count != 0 || spill_count != 1 || buffer.IsDeviceLocal() ||
-		    g_main_rejections.load(std::memory_order_relaxed) == 0 ||
-		    g_spill_rejections.load(std::memory_order_relaxed) == 0) {
-			failure = "budget retry used the main allocator or device-local memory";
+		if (spill_available) {
+			if (main_count != 0 || spill_count != 1 || buffer.IsDeviceLocal() ||
+			    g_main_rejections.load(std::memory_order_relaxed) == 0 ||
+			    g_spill_rejections.load(std::memory_order_relaxed) == 0) {
+				failure = "budget retry used the main allocator or device-local memory";
+			}
+		} else if (main_count != 1 || spill_count != 0 ||
+		           g_main_requests.load(std::memory_order_relaxed) != 2 ||
+		           g_main_rejections.load(std::memory_order_relaxed) == 0 ||
+		           g_spill_requests.load(std::memory_order_relaxed) != 0) {
+			failure = "unbudgeted retry did not use the main allocator after synthetic OOM";
 		}
 	}
 	allocators.Destroy();
-	PrintDriverHeapUsage(graphics.physical_device, "after");
+	if (spill_available) {
+		PrintDriverHeapUsage(graphics.physical_device, "after");
+	}
 	return failure;
 }
 
@@ -486,6 +505,7 @@ extern "C" int RunKytyVramBudgetTest(int mode) {
 	const char* name = mode == 1 ? "kyty_shim_vram_budget_guest_eviction"
 	                 : mode == 2 ? "kyty_shim_vram_budget_spill"
 	                 : mode == 3 ? "kyty_shim_vram_budget_spill_retry"
+	                 : mode == 4 ? "kyty_shim_vram_budget_no_spill_retry"
 	                             : "kyty_shim_vram_budget";
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -506,9 +526,9 @@ extern "C" int RunKytyVramBudgetTest(int mode) {
 		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", name);
 		return 1;
 	}
-	if (mode == 3) {
+	if (mode == 3 || mode == 4) {
 		bool skipped = false;
-		const auto* failure = CheckBudgetedBufferSpill(gpu.graphics, skipped);
+		const auto* failure = CheckBudgetedBufferRetry(gpu.graphics, mode == 3, skipped);
 		if (failure != nullptr) {
 			std::fprintf(stderr, "%s: FAILED: %s\n", name, failure);
 			return 1;

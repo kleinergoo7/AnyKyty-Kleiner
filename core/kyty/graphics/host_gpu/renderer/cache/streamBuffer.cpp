@@ -267,6 +267,7 @@ void Buffer::Create(vk::BufferUsageFlags flags) {
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
 	VmaAllocator      used_allocator = graphics.allocator;
 	const bool        device_usage = usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Stream;
+	bool              spill_attempted = false;
 	auto              result        = static_cast<vk::Result>(vmaCreateBuffer(
 	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
 	    &native_buffer, &m_allocation, &allocation_result));
@@ -281,6 +282,7 @@ void Buffer::Create(vk::BufferUsageFlags flags) {
 	    graphics.spill_allocator != nullptr) {
 		const uint32_t non_device_local_types = graphics.NonDeviceLocalMemoryTypes();
 		if (non_device_local_types != 0) {
+			spill_attempted = true;
 			VmaAllocationCreateInfo spill_info = allocation_info;
 			spill_info.flags                   = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT | AllocationFlags(usage);
 			spill_info.usage                   = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
@@ -304,7 +306,7 @@ void Buffer::Create(vk::BufferUsageFlags flags) {
 			}
 		}
 	}
-	if (result == vk::Result::eErrorOutOfDeviceMemory && !device_usage) {
+	if (result == vk::Result::eErrorOutOfDeviceMemory && !spill_attempted) {
 		LOGF("Buffer allocation ran out of device memory with budget enforcement: size=%" PRIu64
 		     ", memory_usage=%u; retrying without the budget limit\n",
 		     size, static_cast<unsigned>(usage));
