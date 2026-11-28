@@ -1994,7 +1994,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		if (!LibKernel::Memory::TryReadBacking(run(slice), bytes.data(), bytes.size())) {
 			EXIT("TextureCache: failed to read color metadata slice\n");
 		}
-		return std::ranges::all_of(bytes, [code](uint8_t byte) { return byte == code; }) ? code : 0xff;
+		const bool uniform = bytes.empty() || (bytes.front() == code &&
+		                                       std::memcmp(bytes.data(), bytes.data() + 1, bytes.size() - 1) == 0);
+		return uniform ? code : 0xff;
 	};
 	const auto consume = [&](uint32_t slice) {
 		m_buffer_cache.InvalidateMemory(run(slice), bytes.size());
