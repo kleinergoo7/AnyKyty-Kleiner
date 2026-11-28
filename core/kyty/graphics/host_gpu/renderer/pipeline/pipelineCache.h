@@ -442,6 +442,21 @@ struct ComputeServeMiss {
 [[nodiscard]] ComputeServeMiss LastComputeServeMiss();
 [[nodiscard]] std::string      DescribeComputeServeMiss(const ComputeServeMiss& miss);
 
+struct SampledDescriptorLimits {
+	vk::PhysicalDeviceLimits plain;
+	uint64_t                 heap_images          = 0;
+	uint64_t                 heap_set_images      = 0;
+	uint64_t                 heap_stage_images    = 0;
+	uint64_t                 heap_stage_resources = 0;
+};
+struct SampledDescriptorOverrun {
+	bool     samplers    = false;
+	uint64_t shader_hash = 0;
+	uint64_t total       = 0;
+};
+[[nodiscard]] std::optional<SampledDescriptorOverrun>
+SampledDescriptorsOverrun(std::span<const ShaderModule* const> stages, const SampledDescriptorLimits& limits);
+
 class PipelineCache {
 public:
 	PipelineCache(GraphicContext& graphics, ShaderRecompiler::IR::ImageHeapSource* image_heap,
@@ -649,6 +664,7 @@ private:
 #endif
 	GraphicContext&                        m_graphics;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
+	SampledDescriptorLimits                m_descriptor_limits;
 	const bool m_compile_compute_pipelines;
 	const size_t m_large_manifest_workers;
 	const size_t m_manifest_workers;
