@@ -39,6 +39,7 @@ struct ImageHeapRequest {
 	uint64_t             count = 0;
 	const ImageResource* root  = nullptr;
 	bool                 table = false;
+	std::span<const uint32_t> fixed_kinds;
 };
 
 struct ImageHeapView {
@@ -62,6 +63,7 @@ public:
 	virtual bool AcquireList(const ImageHeapList& , ImageHeapView& ) {
 		return false;
 	}
+	virtual bool NullSlots(ImageHeapView&) { return false; }
 
 protected:
 	~ImageHeapSource() = default;

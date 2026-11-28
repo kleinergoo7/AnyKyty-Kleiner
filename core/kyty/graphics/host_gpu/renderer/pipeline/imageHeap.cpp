@@ -25,6 +25,7 @@
 #include <iterator>
 #include <span>
 #include <tuple>
+#include <utility>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -279,7 +280,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	const auto probes  = Probes(size, request.first, request.step);
 	const auto limit   = request.count < probes ? request.count : UINT64_MAX;
 	const auto first   = limit == UINT64_MAX ? request.first % request.step : request.first;
-	auto&      shape   = FindShape(request.step, first, profile);
+	auto&      shape   = FindShape(request.step, first, profile, request.fixed_kinds);
 	auto&      views   = (*memory)->views;
 	auto       view    = std::ranges::find_if(views, [&](const auto& candidate) {
 		return &candidate->shape == &shape && candidate->limit == limit;
@@ -331,6 +332,15 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	return true;
 }
 
+bool ImageHeap::NullSlots(IR::ImageHeapView& result) {
+	if (m_null_slots == nullptr) {
+		m_null_slots = SlotBuffer(m_context, sizeof(uint32_t));
+		m_null_clear = true;
+	}
+	result = {.slots = m_null_slots->BufferDeviceAddress(), .slot_count = 1u, .kinds = {}};
+	return true;
+}
+
 uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table) {
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) {
 		if (m_table_profiles[profile] == table && m_profiles[profile] == root) return profile;
@@ -346,13 +356,18 @@ uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table) {
 	return profile;
 }
 
-ImageHeap::Shape& ImageHeap::FindShape(uint64_t step, uint64_t first, uint32_t profile) {
-	auto& shape = m_shapes[{.step = step, .first = first, .profile = profile}];
+ImageHeap::Shape& ImageHeap::FindShape(uint64_t step, uint64_t first, uint32_t profile, std::span<const uint32_t> fixed) {
+	auto& shape = m_shapes[{.step = step, .first = first, .profile = profile, .fixed = {fixed.begin(), fixed.end()}}];
 	if (shape == nullptr) {
 		shape = std::make_unique<Shape>(Shape {.step    = step,
 		                                       .first   = first,
 		                                       .profile = profile,
 		                                       .id      = static_cast<uint32_t>(m_shape_ids.size())});
+		if (!fixed.empty()) {
+			shape->kind_keys.assign(fixed.begin(), fixed.end());
+			shape->kinds.assign(fixed.size(), DescriptorValue {.dword_count = 8u});
+			shape->fixed = true;
+		}
 		m_shape_ids.push_back(shape.get());
 	}
 	return *shape;
@@ -512,7 +527,7 @@ bool ImageHeap::Arm(Shape& shape, uint32_t kind, const DescriptorValue& value, u
                     uint32_t& arm) {
 	arm = static_cast<uint32_t>(std::ranges::find(shape.kind_keys, kind) - shape.kind_keys.begin());
 	if (arm == shape.kind_keys.size()) {
-		if (arm >= limit) return false;
+		if (arm >= limit || shape.fixed) return false;
 		shape.kind_keys.push_back(kind);
 		shape.kinds.push_back(value);
 	} else if (m_table_profiles[shape.profile] &&
@@ -1294,9 +1309,10 @@ void ImageHeap::RecordFills(CommandBuffer& buffer) {
 		view->full = false;
 		view->pending.clear();
 	}
-	if (m_jobs.empty() && m_cleared.empty() && !(m_check && !m_active.empty())) return;
+	if (m_jobs.empty() && m_cleared.empty() && !m_null_clear && !(m_check && !m_active.empty())) return;
 	buffer.EndRendering();
 	PrepareGpu();
+	if (std::exchange(m_null_clear, false)) m_null_slots->Fill(0u, m_null_slots->Size(), 0u);
 	for (auto* view: m_cleared) view->buffer->Fill(0u, view->buffer->Size(), 0u);
 	FlushDirectory(buffer);
 	Dispatch(buffer);

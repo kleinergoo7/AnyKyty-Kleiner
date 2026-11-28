@@ -54,6 +54,55 @@ thread_local std::vector<RecordBlocks> t_record_blocks;
 thread_local std::span<const ResourceSpecialization::Image> t_slot_views;
 thread_local bool t_fallback_forms = false;
 thread_local std::span<const uint32_t> t_fallback_slots;
+thread_local std::vector<uint8_t> t_fixed_heap_images;
+
+struct FixedHeap {
+	std::vector<uint32_t>                      kinds;
+	std::vector<ResourceSpecialization::Image> views;
+};
+
+uint32_t FixedHeapKind(const ResourceSpecialization::Image& view) {
+	return 1u + static_cast<uint32_t>(view.numeric_class) * 2u + (view.cube ? 1u : 0u);
+}
+
+FixedHeap GenericHeapViews(std::span<const ResourceSpecialization::Image> views, uint32_t resource) {
+	FixedHeap fixed;
+	if (resource >= views.size() || !views[resource].heap || views[resource].indirect_root != resource) return fixed;
+	fixed.views.push_back(views[resource]);
+	for (size_t i = 0; i < views.size(); ++i) {
+		if (i == resource || views[i].indirect_root != resource) continue;
+		fixed.views.push_back(views[i]);
+		fixed.kinds.push_back(FixedHeapKind(views[i]));
+	}
+	return fixed;
+}
+
+void MarkFixedHeap(size_t index) {
+	if (t_fixed_heap_images.size() <= index) t_fixed_heap_images.resize(index + 1u, 0u);
+	t_fixed_heap_images[index] = 1u;
+}
+
+bool FixedHeapImage(size_t index) {
+	return index < t_fixed_heap_images.size() && t_fixed_heap_images[index] != 0u;
+}
+
+void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorValue>& descriptors,
+                     std::vector<ResourceSpecialization::Image>& specializations, uint32_t resource,
+                     const FixedHeap& fixed, const ImageHeapView& view) {
+	auto root                    = fixed.views.front();
+	root.indirect_mapping_offset = static_cast<uint32_t>(flattened.size());
+	specializations[resource]    = root;
+	MarkFixedHeap(resource);
+	flattened.insert(flattened.end(),
+	                 {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
+	for (size_t child = 1; child < fixed.views.size(); ++child) {
+		auto spec                    = fixed.views[child];
+		spec.indirect_mapping_offset = root.indirect_mapping_offset;
+		descriptors.push_back({.dword_count = 8u});
+		MarkFixedHeap(specializations.size());
+		specializations.push_back(spec);
+	}
+}
 
 struct FallbackForms {
 	explicit FallbackForms(std::span<const uint32_t> slots) {
@@ -676,7 +725,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
                                    std::vector<DescriptorValue>& descriptors,
                                    std::vector<Specialization>&  specializations,
                                    Normalize&& normalize, uint32_t fixed_keys = 0u,
-                                   uint32_t fixed_children = 0u) {
+                                   uint32_t fixed_children = 0u, const FixedHeap* fixed_heap = nullptr) {
 	const auto& indirect = *program.descriptor_sources[source_index].indirect_descriptor;
 	const auto  descriptor_bytes = read_dwords * sizeof(uint32_t);
 	const auto& sources = indirect.sources;
@@ -1031,12 +1080,19 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
 				ImageHeapView view;
+				const auto fixed_kinds = fixed_heap != nullptr ? std::span<const uint32_t>(fixed_heap->kinds)
+				                                               : std::span<const uint32_t> {};
 				if (image_heap && !avoid_heap && runtime.image_heap != nullptr &&
 				    image.resource_class == ImageResourceClass::Sampled &&
 				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image},
+				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image, false, fixed_kinds},
 				                                view)) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
+					if (fixed_heap != nullptr) {
+						AppendFixedHeap(snapshot.flattened_srt, descriptors, specializations, resource_index, *fixed_heap,
+						                view);
+						return true;
+					}
 					if (view.kinds.empty()) return true;
 					auto root = root_resource;
 					root.indirect_root = resource_index;
@@ -1052,6 +1108,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					return true;
 				}
 			}
+			if (fixed_heap != nullptr) return false;
 #if defined(ANYPS5_KYTY)
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
@@ -1877,6 +1934,7 @@ static void OrderDenseCandidates(ResourceSnapshot& snapshot, ResourceSpecializat
 static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
                                         ResourceSpecialization& specialization) {
 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
+		if (FixedHeapImage(i)) continue;
 		const auto& descriptor = snapshot.images[i];
 		auto&       image      = specialization.images[i];
 		const auto  base_index = i < program.info.images.size() ? i : image.indirect_root;
@@ -2014,7 +2072,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 	}
 	for (uint32_t root_index = 0; root_index < specialization.images.size(); root_index++) {
 		auto& root = specialization.images[root_index];
-		if (root.indirect_root != root_index) {
+		if (root.indirect_root != root_index || FixedHeapImage(root_index)) {
 			continue;
 		}
 		const auto key_count = root.indirect_mapping_offset < snapshot.flattened_srt.size()
@@ -2687,6 +2745,42 @@ static bool GenericSelectedSource(const ResourcePlan& plan, uint32_t index) {
 	return used;
 }
 
+static bool GenericHeapSource(const ResourcePlan& plan, uint32_t index) {
+	const auto& source   = plan.descriptor_sources[index];
+	const auto& indirect = *source.indirect_descriptor;
+	if (!indirect.table_scalar || indirect.selector || indirect.table_array || !indirect.sources.empty() ||
+	    indirect.pointer_table || indirect.workgroup_axis != UINT32_MAX || source.dword_count != 8u ||
+	    !IsBoundedDescriptorTable(plan, indirect))
+		return false;
+	bool used = false;
+	for (const auto& buffer: plan.info.buffers) {
+		if (buffer.source == index) return false;
+	}
+	for (const auto& sampler: plan.info.samplers) {
+		if (sampler.source == index) return false;
+	}
+	for (const auto& image: plan.info.images) {
+		if (image.source != index) continue;
+		if (image.resource_class != ImageResourceClass::Sampled || image.written || image.atomic || image.r128 ||
+		    image.mip_mode != ImageMipMode::None || image.paired_view != ImageResource::NoIndirectImage ||
+		    image.dimension == Decoder::ImageDimension::Unknown)
+			return false;
+		used = true;
+	}
+	return used;
+}
+
+static std::vector<uint32_t> GenericHeapKinds(const ImageResource& image) {
+	std::vector<uint32_t> kinds;
+	const uint32_t        faces = image.dimension == Decoder::ImageDimension::Dim2DArray ? 2u : 1u;
+	for (const auto numeric: {Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint,
+	                          Prospero::TextureNumericClass::Sint}) {
+		if (image.depth_compare && numeric != Prospero::TextureNumericClass::Float) continue;
+		for (uint32_t face = 0; face < faces; ++face) kinds.push_back(1u + static_cast<uint32_t>(numeric) * 2u + face);
+	}
+	return kinds;
+}
+
 static bool SelectedSource(const ResourcePlan& plan, uint32_t index) {
 	return index < plan.descriptor_sources.size() && plan.descriptor_sources[index].indirect_descriptor &&
 	       !plan.descriptor_sources[index].indirect_descriptor->table_array;
@@ -2707,7 +2801,7 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 		const auto& source = plan.descriptor_sources[i];
 		if (!source.indirect_descriptor) continue;
 		if (!source.indirect_descriptor->table_array) {
-			if (GenericSelectedSource(plan, i)) continue;
+			if (GenericSelectedSource(plan, i) || GenericHeapSource(plan, i)) continue;
 			return refuse("indirect_descriptor_not_table_array");
 		}
 		if (table_source != UINT32_MAX) return refuse("several_indirect_tables");
@@ -2744,6 +2838,13 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 			view.table_capacity = ImageTableCapacity(0);
 			view.table_entry_mask = plan.descriptor_sources[table_source].indirect_descriptor->table_mask >> 5u;
 			view.skip_degamma = image.skip_degamma;
+		} else if (image.source < plan.descriptor_sources.size() &&
+		           plan.descriptor_sources[image.source].indirect_descriptor &&
+		           GenericHeapSource(plan, image.source)) {
+			view.indirect_root           = index;
+			view.indirect_mapping_offset = flattened;
+			view.heap                    = true;
+			flattened += 3u;
 		} else if (SelectedSource(plan, image.source)) {
 			view.indirect_root              = index;
 			view.indirect_mapping_offset    = flattened;
@@ -2752,9 +2853,18 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 		}
 		view.dimension = image.dimension == Decoder::ImageDimension::Unknown ? Decoder::ImageDimension::Dim2D : image.dimension;
 		view.numeric_class = image.atomic ? Prospero::TextureNumericClass::Uint : Prospero::TextureNumericClass::Float;
-		view.cube = image.cube;
+		view.cube = view.heap ? false : image.cube;
 	}
 	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
+		if (shape.images[i].heap) {
+			for (const auto kind: GenericHeapKinds(plan.info.images[i])) {
+				auto child          = shape.images[i];
+				child.numeric_class = static_cast<Prospero::TextureNumericClass>((kind - 1u) / 2u);
+				child.cube          = ((kind - 1u) & 1u) != 0u;
+				shape.images.push_back(child);
+			}
+			continue;
+		}
 		if (shape.images[i].indirect_search_iterations == 0u) continue;
 		auto child                       = shape.images[i];
 		child.indirect_mapping_offset    = 0;
@@ -2764,7 +2874,7 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
 		const auto& resource = plan.info.images[i];
 		if (resource.depth_compare || resource.atomic || shape.images[i].table_capacity != 0u ||
-		    shape.images[i].indirect_search_iterations != 0u)
+		    shape.images[i].indirect_search_iterations != 0u || shape.images[i].heap)
 			continue;
 		shape.images[i].indirect_root = i;
 		auto view = shape.images[i];
@@ -2797,7 +2907,8 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 	size_t selected_views = 0;
 	for (size_t i = plan.info.images.size(); i < generic.images.size(); ++i) {
 		const auto root = generic.images[i].indirect_root;
-		selected_views += root < generic.images.size() && generic.images[root].indirect_search_iterations != 0u;
+		selected_views += root < generic.images.size() &&
+		                  (generic.images[root].indirect_search_iterations != 0u || generic.images[root].heap);
 	}
 	if (live.images.size() > generic.images.size() || live.samplers != generic.samplers ||
 	    live.buffers.size() != generic.buffers.size() || snapshot.buffers.size() != generic.buffers.size() ||
@@ -2825,7 +2936,7 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 			expected.table_mapping_offset = observed.table_mapping_offset;
 			snapshot.graphics_image_banks[i] = observed.table_mapping_offset;
 		}
-		if (expected.indirect_root == i && expected.indirect_search_iterations == 0u) {
+		if (expected.indirect_root == i && expected.indirect_search_iterations == 0u && !expected.heap) {
 			expected.indirect_root = ImageResource::NoIndirectImage;
 			if (live.images[i].numeric_class == Prospero::TextureNumericClass::Uint ||
 			    (image.resource_class == ImageResourceClass::Sampled &&
@@ -3144,6 +3255,7 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 	t_indirect_buffer_failure = false;
 	t_indirect_sampler_failure = false;
 	t_record_blocks.clear();
+	t_fixed_heap_images.clear();
 	const SlotViews slot_views(program.stage == ShaderType::Compute ? views : std::span<const ResourceSpecialization::Image> {});
 	for (auto& keys: PlanScratch(program).selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) {
@@ -3360,9 +3472,16 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 			snapshot.images[i] = {.dword_count = 8u};
 			const auto fixed = fixed_layout != nullptr
 			                       ? GenericCandidates(std::span(fixed_layout->images), i) : FixedCandidates {};
+			const auto fixed_heap = fixed_layout != nullptr ? GenericHeapViews(std::span(fixed_layout->images), i)
+			                                                : FixedHeap {};
 			if (!WalkedActive(program, image.source) || !WalkedImageActive(program, active_view)) {
 				if (fixed.keys != 0u)
 					AppendIdleCandidates(snapshot.flattened_srt, snapshot.images, specialization.images, i, 8u, fixed);
+				if (!fixed_heap.views.empty()) {
+					ImageHeapView idle;
+					if (runtime.image_heap == nullptr || !runtime.image_heap->NullSlots(idle)) return false;
+					AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, i, fixed_heap, idle);
+				}
 				continue;
 			}
 			const auto& indirect = *source->indirect_descriptor;
@@ -3389,8 +3508,10 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 				            (bounded_table && DescriptorDimension(value, image.dimension) != image.dimension))
 					        value.dwords.fill(0u);
 				        return true;
-			        }, fixed.keys, fixed.children)) {
-				return fixed.keys != 0u ? false : resource_failed("image", i, image.source, snapshot.images.size());
+			        }, fixed.keys, fixed.children, fixed_heap.views.empty() ? nullptr : &fixed_heap)) {
+				return fixed.keys != 0u || !fixed_heap.views.empty()
+				           ? false
+				           : resource_failed("image", i, image.source, snapshot.images.size());
 			}
 		} else {
 			if (!evaluate(image.source, snapshot.images[i])) {
