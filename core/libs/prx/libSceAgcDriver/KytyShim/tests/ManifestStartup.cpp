@@ -456,6 +456,43 @@ void GenericRefusalSkipsPipelines() {
 	Check(FinishManifestPipelineStages(ready).queue, "a pipeline with every stage built is queued at once");
 }
 
+void GenericProjectionsCoverMixedPairs() {
+	constexpr auto none = ManifestNoStage;
+	const std::array<uint32_t, 2> exact {10u, 11u};
+	const std::array<uint32_t, 2> generic {20u, 21u};
+	const std::array<uint32_t, 4> pair {0u, none, none, 1u};
+	const auto has = [](const std::vector<std::array<uint32_t, 4>>& list, std::array<uint32_t, 4> stages) {
+		return std::ranges::find(list, stages) != list.end();
+	};
+
+	auto projections = GenericStageProjections(pair, exact, generic);
+	Check(projections.size() == 3u, "a pair with two generic forms gets three projections");
+	Check(projections.front() == std::array<uint32_t, 4> {20u, none, none, 21u}, "the all-generic projection comes first");
+	Check(has(projections, {20u, none, none, 11u}), "a generic vertex stage with the exact pixel stage is projected");
+	Check(has(projections, {10u, none, none, 21u}), "the exact vertex stage with a generic pixel stage is projected");
+	Check(!has(projections, {10u, none, none, 11u}), "the exact pipeline is not a projection");
+
+	const std::array<uint32_t, 2> refused {20u, none};
+	projections = GenericStageProjections(pair, exact, refused);
+	Check(projections.size() == 1u && projections.front() == std::array<uint32_t, 4> {20u, none, none, 11u},
+	      "a pixel stage without a generic form still lets the vertex stage be generic");
+
+	const std::array<uint32_t, 2> recorded {10u, 21u};
+	projections = GenericStageProjections(pair, recorded, generic);
+	Check(projections.size() == 1u && projections.front() == std::array<uint32_t, 4> {20u, none, none, 21u},
+	      "a recorded mixed pipeline projects to the all-generic one only");
+
+	const std::array<uint32_t, 4> exact4 {10u, 11u, 12u, 13u};
+	const std::array<uint32_t, 4> generic4 {20u, 21u, 22u, 23u};
+	projections = GenericStageProjections({0u, 1u, 2u, 3u}, exact4, generic4);
+	Check(projections.size() == 1u && projections.front() == generic4,
+	      "a tessellation pipeline keeps a single all-generic projection");
+	const std::array<uint32_t, 4> partial4 {20u, none, 22u, 23u};
+	Check(GenericStageProjections({0u, 1u, 2u, 3u}, exact4, partial4).empty(),
+	      "a tessellation pipeline with a stage lacking a generic form is not projected");
+	Check(GenericStageProjections({0u, none, none, 5u}, exact, generic).empty(), "a stage outside the module list is not projected");
+}
+
 }
 
 int main() {
@@ -474,5 +511,6 @@ int main() {
 	CompilationGrowthStillLearned();
 	LargeJobsDoNotStarve();
 	GenericRefusalSkipsPipelines();
+	GenericProjectionsCoverMixedPairs();
 	return 0;
 }

@@ -1,14 +1,19 @@
+#include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -529,6 +534,163 @@ void GenericSelectedCandidates() {
     Require(!BindGenericGraphics(plan, snapshot, sampler_moved, shape), "a sampler mapping at another offset was bound");
 }
 
+void GenericScalarTableHeap() {
+    using ShaderRecompiler::Decoder::ImageDimension;
+    const auto plan_of = [](ImageDimension dimension) {
+        ResourcePlan plan;
+        plan.stage = ShaderType::Pixel;
+        plan.resource_tracking_complete = true;
+        plan.srt_plan_complete = true;
+        plan.srt_reads.resize(4);
+        plan.descriptor_sources.resize(3);
+        plan.descriptor_sources[0].dword_count = 4;
+        plan.descriptor_sources[1].dword_count = 8;
+        auto& indirect = plan.descriptor_sources[1].indirect_descriptor.emplace();
+        indirect.table_scalar = true;
+        indirect.table_source = 0;
+        plan.descriptor_sources[2].dword_count = 8;
+        for (const uint32_t source: {1u, 2u}) {
+            auto& image = plan.info.images.emplace_back();
+            image.source = source;
+            image.resource_class = ImageResourceClass::Sampled;
+            image.dimension = source == 1u ? dimension : ImageDimension::Dim2D;
+        }
+        return plan;
+    };
+    auto plan = plan_of(ImageDimension::Dim2DArray);
+    ResourceSpecialization shape;
+    const char* reason = nullptr;
+    Require(GenericGraphicsShape(plan, shape, &reason), "an image of a bounded scalar table was refused");
+    Require(shape.images.size() == 10, "a scalar table image does not get one heap view per fixed kind");
+    Require(shape.images[0].heap && shape.images[0].indirect_root == 0 && shape.images[0].indirect_mapping_offset == 4 &&
+                shape.images[0].indirect_search_iterations == 0 && !shape.images[0].cube &&
+                shape.images[0].numeric_class == Prospero::TextureNumericClass::Float,
+            "the heap root does not read its slots right after the walked table");
+    const std::array<std::pair<Prospero::TextureNumericClass, bool>, 6> kinds {{
+        {Prospero::TextureNumericClass::Float, false}, {Prospero::TextureNumericClass::Float, true},
+        {Prospero::TextureNumericClass::Uint, false},  {Prospero::TextureNumericClass::Uint, true},
+        {Prospero::TextureNumericClass::Sint, false},  {Prospero::TextureNumericClass::Sint, true}}};
+    for (uint32_t kind = 0; kind < kinds.size(); ++kind) {
+        const auto& child = shape.images[2 + kind];
+        Require(child.heap && child.indirect_root == 0 && child.indirect_mapping_offset == 4 &&
+                    child.numeric_class == kinds[kind].first && child.cube == kinds[kind].second,
+                "a heap view is not the fixed kind of its arm");
+    }
+    Require(shape.images[1].indirect_root == 1 && shape.images[8].indirect_root == 1 && shape.images[9].indirect_root == 1,
+            "the direct image lost its typed banks after the heap views");
+
+    ResourceSpecialization flat;
+    Require(GenericGraphicsShape(plan_of(ImageDimension::Dim2D), flat) && flat.images.size() == 7,
+            "a 2D scalar table image does not get three heap views");
+    auto compared = plan_of(ImageDimension::Dim2DArray);
+    compared.info.images[0].depth_compare = true;
+    ResourceSpecialization depth;
+    Require(GenericGraphicsShape(compared, depth) && depth.images.size() == 6 &&
+                depth.images[2].numeric_class == Prospero::TextureNumericClass::Float &&
+                depth.images[3].numeric_class == Prospero::TextureNumericClass::Float,
+            "a compared scalar table image is not limited to float views");
+
+    const auto refused = [](const ResourcePlan& candidate) {
+        ResourceSpecialization ignored;
+        const char* why = nullptr;
+        return !GenericGraphicsShape(candidate, ignored, &why) && std::string(why) == "indirect_descriptor_not_table_array";
+    };
+    auto written = plan_of(ImageDimension::Dim2DArray);
+    written.info.images[0].written = true;
+    Require(refused(written), "a written scalar table image was accepted");
+    auto sampled = plan_of(ImageDimension::Dim2DArray);
+    sampled.info.samplers.emplace_back().source = 1;
+    Require(refused(sampled), "a sampler from a scalar table was accepted");
+    auto wide = plan_of(ImageDimension::Dim2DArray);
+    wide.info.images[0].r128 = true;
+    Require(refused(wide), "a 128-bit scalar table image was accepted");
+    auto pointers = plan_of(ImageDimension::Dim2DArray);
+    pointers.descriptor_sources[1].indirect_descriptor->pointer_table.emplace();
+    Require(refused(pointers), "a scalar table of pointers was accepted");
+    auto unbounded = plan_of(ImageDimension::Dim2DArray);
+    unbounded.descriptor_sources[1].indirect_descriptor->table_source = 7;
+    Require(refused(unbounded), "an unbounded scalar table was accepted");
+
+    const auto live_of = [&] {
+        ResourceSpecialization live;
+        live.images.assign(shape.images.begin(), shape.images.begin() + 8);
+        live.images[1].indirect_root = ImageResource::NoIndirectImage;
+        return live;
+    };
+    const auto snapshot_of = [](size_t images) {
+        ResourceSnapshot snapshot;
+        snapshot.images.resize(images, {.dword_count = 8});
+        snapshot.images[1].dwords[0] = 7;
+        return snapshot;
+    };
+    auto snapshot = snapshot_of(8);
+    Require(BindGenericGraphics(plan, snapshot, live_of(), shape), "fixed heap views were refused");
+    Require(snapshot.images.size() == shape.images.size() && snapshot.images[1].dwords[0] == 7,
+            "the direct image moved during the generic binding of heap views");
+
+    auto moved = live_of();
+    for (uint32_t i: {0u, 2u, 3u, 4u, 5u, 6u, 7u}) moved.images[i].indirect_mapping_offset = 5;
+    snapshot = snapshot_of(8);
+    Require(!BindGenericGraphics(plan, snapshot, moved, shape), "heap slots at another offset were bound");
+
+    auto swapped = live_of();
+    std::swap(swapped.images[2], swapped.images[4]);
+    snapshot = snapshot_of(8);
+    Require(!BindGenericGraphics(plan, snapshot, swapped, shape), "heap views in another kind order were bound");
+
+    auto fewer = live_of();
+    fewer.images.pop_back();
+    snapshot = snapshot_of(7);
+    Require(!BindGenericGraphics(plan, snapshot, fewer, shape), "a missing heap view was bound");
+}
+
+void SpeculationCoveredByRequestedLibraries() {
+    ShaderModule vertex;
+    ShaderModule pixel;
+    vertex.id = 1;
+    pixel.id = 2;
+    vertex.info.stage = ShaderType::Vertex;
+    pixel.info.stage = ShaderType::Pixel;
+    const std::array<const ShaderModule*, 4> stages {&vertex, nullptr, nullptr, &pixel};
+    HW::Context context;
+    const HW::UserConfig user_config;
+    GraphicsPipelineKey speculative {};
+    speculative.stage_ids = {1, 0, 0, 2};
+    speculative.static_params = LibraryStaticParameters(context, user_config, false, {}, true, false);
+
+    auto drawn = speculative;
+    drawn.rendering.color_count = 1;
+    drawn.rendering.color_formats[0] = vk::Format::eR8G8B8A8Unorm;
+    drawn.vertex_input.binding_count = 1;
+    drawn.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+    drawn.static_params.color_mask[0] = 0xf;
+    drawn.static_params.blend_enable[0] = true;
+    auto other_targets = drawn;
+    other_targets.rendering.color_formats[0] = vk::Format::eR16G16B16A16Sfloat;
+    other_targets.static_params.blend_enable[0] = false;
+
+    std::unordered_map<std::string, int> pre_rasterization;
+    std::unordered_map<std::string, int> fragment_shader;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, speculative, stages, nullptr),
+            "a speculation was covered although no library of its state was requested");
+    pre_rasterization.emplace(LibraryPartKey(PipelineLibraryPart::PreRasterization, drawn, stages, nullptr), 0);
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, speculative, stages, nullptr),
+            "a speculation was covered by its pre-raster library alone");
+    fragment_shader.emplace(LibraryPartKey(PipelineLibraryPart::FragmentShader, drawn, stages, nullptr), 0);
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, speculative, stages, nullptr),
+            "the libraries a draw requested do not cover the speculation of its shaders");
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, other_targets, stages, nullptr),
+            "the libraries of a draw do not serve a draw of the same shaders to other targets");
+    auto culled = speculative;
+    culled.static_params.polygon_mode = vk::PolygonMode::eLine;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, culled, stages, nullptr),
+            "libraries of another rasterization covered a speculation");
+    auto sampled = speculative;
+    sampled.static_params.samples = 4;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
+            "libraries of another sample count covered a speculation");
+}
+
 }
 
 int main() {
@@ -542,6 +704,8 @@ int main() {
     GenericSampledImageBanks();
     GenericShapeRefusalsNameTheirReason();
     GenericSelectedCandidates();
+    GenericScalarTableHeap();
+    SpeculationCoveredByRequestedLibraries();
     TableGraphicsModuleRoundTrips();
     NativeGraphicsRequiresExactTableStages();
     StoredComputeModuleSelection();

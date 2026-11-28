@@ -98,12 +98,6 @@ std::string PartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
 	return result;
 }
 
-std::string LibraryShaderStateKey(const GraphicsPipelineKey& key, const PipelineLibraries::Stages& stages) {
-	auto result = PartKey(PipelineLibraryPart::PreRasterization, key, stages, {});
-	result += PartKey(PipelineLibraryPart::FragmentShader, key, stages, {});
-	return result;
-}
-
 uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                 std::chrono::steady_clock::now() - started)
@@ -210,18 +204,18 @@ bool PipelineLibraries::Eligible(const Stages& stages) {
 	return stages[0] != nullptr && stages[3] != nullptr;
 }
 
-void PipelineLibraries::NotePreparedPipeline(const GraphicsPipelineKey& key, const Stages& stages) {
-	if (!Eligible(stages)) return;
-	auto state = LibraryShaderStateKey(key, stages);
-	std::lock_guard lock(m_mutex);
-	m_prepared_shader_states.insert(std::move(state));
+std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
+                           const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout) {
+	return PartKey(part, key, stages, layout);
 }
 
-bool PipelineLibraries::SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
+bool PipelineLibraries::SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native,
+                                           vk::PipelineLayout layout) {
 	if (native) return false;
-	const auto state = LibraryShaderStateKey(key, stages);
 	std::lock_guard lock(m_mutex);
-	if (!m_prepared_shader_states.contains(state)) return false;
+	if (!LibraryStateRequested(m_parts[static_cast<uint32_t>(PipelineLibraryPart::PreRasterization)],
+	                           m_parts[static_cast<uint32_t>(PipelineLibraryPart::FragmentShader)], key, stages, layout))
+		return false;
 	m_ahead_covered.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
@@ -410,11 +404,11 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 }
 
 void PipelineLibraries::Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
-	if (!Eligible(stages) || SpeculationCovered(key, stages, native)) {
+	if (!Eligible(stages)) {
 		return;
 	}
 	const auto layout = LibraryLayout(GraphicsLayoutKey(stages, native), key, stages, native);
-	if (layout == nullptr) {
+	if (layout == nullptr || SpeculationCovered(key, stages, native, layout)) {
 		return;
 	}
 	for (const auto part: {PipelineLibraryPart::FragmentShader, PipelineLibraryPart::PreRasterization}) {
@@ -435,11 +429,11 @@ void PipelineLibraries::BuildIfQueued(const std::shared_ptr<Library>& library) {
 }
 
 void PipelineLibraries::PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
-	if (!Eligible(stages) || SpeculationCovered(key, stages, native)) {
+	if (!Eligible(stages)) {
 		return;
 	}
 	const auto layout = LibraryLayout(GraphicsLayoutKey(stages, native), key, stages, native);
-	if (layout == nullptr) {
+	if (layout == nullptr || SpeculationCovered(key, stages, native, layout)) {
 		return;
 	}
 	const auto fragment_shader = Request(PipelineLibraryPart::FragmentShader,
