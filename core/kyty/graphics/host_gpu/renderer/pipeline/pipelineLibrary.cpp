@@ -58,7 +58,7 @@ std::string PartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
 		case PipelineLibraryPart::PreRasterization:
 			Append(result, static_cast<VkPipelineLayout>(layout));
 			for (size_t i = 0; i < 3; ++i) Append(result, key.stage_ids[i]);
-			if (params.patch_control_points != 0 && stages[1] == nullptr) {
+			if (params.patch_control_points != 0 && stages[1] == nullptr && stages[3] != nullptr) {
 				for (const auto& parameter: stages[3]->rect_parameters) {
 					Append(result, parameter.input_location);
 					Append(result, parameter.output_location);
@@ -597,7 +597,7 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 
 bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool compile) {
 	const bool fragment = stages[3] != nullptr;
-	if (fragment == (stages[0] != nullptr)) {
+	if (fragment == (stages[0] != nullptr) || key.static_params.patch_control_points != 0) {
 		return true;
 	}
 	const auto part   = fragment ? PipelineLibraryPart::FragmentShader : PipelineLibraryPart::PreRasterization;

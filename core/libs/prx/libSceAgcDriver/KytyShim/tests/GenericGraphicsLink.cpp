@@ -274,6 +274,7 @@ std::vector<double> lastNumbers(const std::string& log, const std::regex& line) 
 }
 
 const std::regex RecordedStats(R"(recorded libraries: fs (\d+) pr (\d+) from the driver cache \(([0-9.]+) ms avg\); compiled fs (\d+) \(([0-9.]+) ms avg\) pr (\d+) \(([0-9.]+) ms avg\))");
+const std::regex DrawCacheStats(R"(from the driver cache at a draw (\d+))");
 const std::regex StageStats(R"(stage libraries requested: fs (\d+) pr (\d+))");
 const std::regex BuiltStats(R"(libraries built vi (\d+) \(([0-9.]+) ms avg\) fo (\d+) \(([0-9.]+) ms avg\) pr (\d+) \(([0-9.]+) ms avg\) fs (\d+) \(([0-9.]+) ms avg\); linked (\d+) \(([0-9.]+) ms avg\))");
 
@@ -394,6 +395,12 @@ int main(int argc, char** argv) {
         const auto stage_requested = lastNumbers(unrecorded.log, StageStats);
         require(stage_requested.size() == 2 && stage_requested[0] >= 1 && stage_requested[1] >= 1,
                 "the startup must prepare a fragment shader and a pre-rasterization library per generic stage", unrecorded);
+        const auto stage_recorded = lastNumbers(unrecorded.log, RecordedStats);
+        const auto stage_draw     = lastNumbers(unrecorded.log, DrawCacheStats);
+        require(stage_recorded.size() == 7 && stage_recorded[0] + stage_recorded[3] >= 1 &&
+                    stage_recorded[1] + stage_recorded[5] >= 1 && stage_draw.size() == 1 && stage_draw[0] == 0,
+                "the startup must build both libraries of the pair, and the draw must not take one from the driver cache",
+                unrecorded);
         require(unrecorded_after.find(BuildLine) == std::string_view::npos && count(unrecorded_after, LinkedRoute) == 1 &&
                     stage_built.size() == 10 && stage_built[4] == 0 && stage_built[6] == 0,
                 "a pair never recorded together must be served by a link of the libraries prepared per stage", unrecorded);
