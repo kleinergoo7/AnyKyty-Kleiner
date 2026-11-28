@@ -1001,11 +1001,17 @@ bool RenderExecutor::ReuseTextureLookup(TextureDescDerivation& derived, TextureB
 	}
 	image->tick_accessed_last = texture_cache.m_gc_tick;
 	texture_cache.TouchImage(*image);
-	binding.image_id     = found.image.id;
-	binding.image_serial = found.image.serial;
-	binding.image_view   = found.view;
-	binding.desc         = found.desc;
-	binding.layout       = vk::ImageLayout::eUndefined;
+	if (binding.copied_from != &derived || binding.copied_revision != found.revision ||
+	    binding.image_id != found.image.id || binding.image_serial != found.image.serial ||
+	    binding.image_view != found.view) {
+		binding.image_id        = found.image.id;
+		binding.image_serial    = found.image.serial;
+		binding.image_view      = found.view;
+		binding.desc            = found.desc;
+		binding.copied_from     = &derived;
+		binding.copied_revision = found.revision;
+	}
+	binding.layout = vk::ImageLayout::eUndefined;
 	binding.mip_views.clear();
 	binding.lookup = &derived;
 	binding.reused = true;
@@ -2614,8 +2620,9 @@ void RenderExecutor::PrepareBindingsFromTemplate(const ShaderStageRuntime& runti
 		if (!binding.mip_views.empty()) {
 			binding.mip_views.clear();
 		}
-		binding.lookup = nullptr;
-		binding.reused = true;
+		binding.lookup      = nullptr;
+		binding.copied_from = nullptr;
+		binding.reused      = true;
 		if (source.image_id) {
 			prepared.template_images |= uint64_t {1} << i;
 			binding.desc.type = source.desc.type;
@@ -3168,7 +3175,10 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			found.view            = binding.image_view;
 			found.image_set_epoch = texture_cache.ImageSetEpoch();
 			found.state           = ImageLookupState::Of(binding.image_id, image);
+			found.revision        = ++m_texture_lookup_revision;
 			found.valid           = true;
+			binding.copied_from     = binding.lookup;
+			binding.copied_revision = found.revision;
 		}
 		binding.lookup = nullptr;
 		binding.reused = false;

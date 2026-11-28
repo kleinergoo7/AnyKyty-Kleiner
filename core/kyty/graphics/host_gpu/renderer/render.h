@@ -60,7 +60,8 @@ struct TextureDescDerivation {
 		vk::ImageView           view            = nullptr;
 		uint64_t                image_set_epoch = 0;
 		ImageLookupState        state;
-		bool                    valid = false;
+		uint64_t                revision = 0;
+		bool                    valid    = false;
 	};
 	Found found;
 };
@@ -503,6 +504,7 @@ private:
 	std::unordered_map<TextureDescKey, TextureDescDerivation, TextureDescKeyHash> m_texture_descs;
 	bool m_clear_texture_descs = false;
 	uint64_t m_texture_descs_generation = 1;
+	uint64_t m_texture_lookup_revision  = 0;
 
 	uint64_t                           m_draw_resource_key = 0;
 	std::unique_ptr<DrawTemplateTable> m_draw_templates;
