@@ -212,7 +212,7 @@ std::future<ComputeWait> WaitCompute(PipelineCache& cache, const Module& module)
 		ComputeWait wait;
 		wait.thread      = std::this_thread::get_id();
 		const auto start = ThreadCpuMs();
-		wait.pipeline    = &cache.GetComputePipeline(module.input);
+		wait.pipeline    = cache.GetComputePipeline(module.input);
 		wait.cpu_ms      = ThreadCpuMs() - start;
 		return wait;
 	});
@@ -362,6 +362,20 @@ void StopWakesEveryWait(PipelineCache& cache, GraphicContext& graphics, const st
 	      "the compute wait woken by the stop used " + std::to_string(compute.cpu_ms) + " ms of CPU");
 }
 
+void CancelForegroundCompile(PipelineCache& cache, const Module& module) {
+	std::unique_lock lock(g_gate.mutex);
+	g_gate.open = false;
+	const auto entered = g_gate.entered;
+	auto waiter = WaitCompute(cache, module);
+	Require(g_gate.changed.wait_for(lock, Woken, [&] { return g_gate.entered > entered; }),
+	        "the foreground compile did not enter the driver");
+	lock.unlock();
+	cache.CancelCompileWaits();
+	Require(waiter.wait_for(Woken) == std::future_status::ready, "shutdown waited for the driver compile");
+	Check(waiter.get().pipeline == nullptr, "the cancelled dispatch received a pipeline");
+	SetGate(true);
+}
+
 struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
 		return false;
@@ -417,6 +431,7 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = GatedCreateComputePipelines;
 	{
 		NoImageHeap   heap;
+		const Module foreground(graphics, code, 0xa5c0003u);
 		PipelineCache cache(graphics, &heap, {}, true, 1, 1);
 		Require(Access::AsyncWorkersRunning(cache), "the pipeline cache started no async workers");
 		TranslateBeforeWorkerAdmission(cache);
@@ -424,6 +439,7 @@ int Run(GraphicContext& graphics) {
 		GraphicsWaitWokenAtTheEnd(cache);
 		StopWakesEveryWait(cache, graphics, code);
 		SaveDriverCache(cache, graphics);
+		CancelForegroundCompile(cache, foreground);
 	}
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;

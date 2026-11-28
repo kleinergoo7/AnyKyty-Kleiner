@@ -377,6 +377,13 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	    this);
 }
 
+BufferCache::DeviceRelease BufferCache::ReleaseDeviceMemory() {
+	DeviceRelease release;
+	if (m_guest_mirror != nullptr) release.mirror = m_guest_mirror->Teardown();
+	if (m_host_view != nullptr) release.imports = m_host_view->Teardown();
+	return release;
+}
+
 BufferCache::~BufferCache() {
 	m_scheduler.SetSubmitHook(nullptr, nullptr);
 	MemoryTelemetry::Destroy(m_graphics.device, m_wait_pipeline);

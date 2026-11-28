@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -469,9 +470,69 @@ int DefaultSizes() {
 	return 0;
 }
 
+int Teardown() {
+	Device      gpu;
+	std::string why;
+	if (!Open(gpu, true, why)) {
+		std::printf("%s: skipped, %s\n", Name, why.c_str());
+		return SkippedExit;
+	}
+	GuestMirror mirror(gpu.graphics);
+	if (!mirror.Available()) {
+		std::printf("%s: teardown skipped, %s\n", Name, mirror.Description().c_str());
+		return SkippedExit;
+	}
+	const uint64_t block  = mirror.BlockSize();
+	const uint64_t stride = (mirror.Size() / 3001) & ~(block - 1);
+	uint64_t       bound  = 0;
+	for (uint64_t index = 0; index < 3000; index++) {
+		mirror.NoteRange(index * stride, block);
+		bound++;
+	}
+	mirror.NoteRange(mirror.Size() - 4 * block, 4 * block);
+	bound += 4;
+	mirror.Flush();
+	mirror.WaitIdle();
+	Check(mirror.Totals().bound_blocks == bound, "every noted block is bound before the teardown");
+	Check(RoundTrip(gpu.graphics, mirror.Handle(), mirror.Size() - block, block, 8), "the last block holds data");
+	const auto started = std::chrono::steady_clock::now();
+	const auto stats   = mirror.Teardown();
+	const auto took    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+	Check(stats.size == mirror.Size(), "the teardown reports the mirror size");
+	Check(stats.blocks == bound, "the teardown unbinds every bound block: " + std::to_string(stats.blocks));
+	const uint64_t ranges = 3001;
+	Check(stats.calls == (ranges + GuestMirror::TeardownBindsPerCall - 1) / GuestMirror::TeardownBindsPerCall,
+	      "the teardown unbinds in calls of at most TeardownBindsPerCall ranges: " + std::to_string(stats.calls));
+	Check(stats.chunks != 0, "the teardown frees the chunks");
+	Check(mirror.Closed() && !mirror.Handle(), "the mirror is closed and its buffer destroyed");
+	Check(mirror.Totals().chunks == 0, "no chunk is left after the teardown");
+	const auto calls = mirror.Totals().calls;
+	mirror.NoteRange(0x10000, block);
+	const auto wait = mirror.Submit();
+	mirror.WaitBound(UINT64_MAX);
+	mirror.WaitIdle();
+	Check(!wait.semaphore && mirror.Totals().calls == calls, "a closed mirror binds nothing more and waits for nothing");
+	Check(mirror.Teardown().blocks == 0, "a second teardown does nothing");
+	std::printf("%s: teardown of %s with %llu blocks in %.1f ms (%llu calls, longest %.2f ms, destroy %.2f ms)\n", Name,
+	            mirror.Description().substr(0, mirror.Description().find(" at guest")).c_str(),
+	            static_cast<unsigned long long>(bound), took, static_cast<unsigned long long>(stats.calls),
+	            static_cast<double>(stats.longest_ns) / 1e6, static_cast<double>(stats.destroy_ns) / 1e6);
+	return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
+	if (argc > 1 && std::strcmp(argv[1], "teardown") == 0) {
+		const int result = Teardown();
+		if (g_failures != 0) {
+			std::fprintf(stderr, "%s: %u checks failed\n", Name, g_failures);
+			return 1;
+		}
+		if (result == SkippedExit) return SkippedExit;
+		std::printf("%s: ok\n", Name);
+		return 0;
+	}
 	if (argc > 1 && std::strcmp(argv[1], "default-sizes") == 0) {
 		const int result = DefaultSizes();
 		if (g_failures != 0) {

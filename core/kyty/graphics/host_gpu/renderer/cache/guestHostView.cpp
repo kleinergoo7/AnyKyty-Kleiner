@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <thread>
 
 namespace Libs::Graphics {
 
@@ -69,6 +71,35 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 GuestHostView::~GuestHostView() {
 	for (auto& [guest, import]: m_imports) Destroy(import);
 	for (auto& import: m_arrivals) Destroy(import);
+}
+
+GuestHostView::TeardownStats GuestHostView::Teardown() {
+	TeardownStats         stats;
+	std::vector<Imported> doomed;
+	{
+		std::lock_guard lock(m_mutex);
+		if (m_closed.exchange(true, std::memory_order_acq_rel)) return stats;
+		doomed = std::move(m_arrivals);
+		m_arrivals.clear();
+		m_arrived.store(false, std::memory_order_release);
+		m_holes.clear();
+		doomed.reserve(doomed.size() + m_imports.size());
+		for (auto& [guest, import]: m_imports) doomed.push_back(import);
+		m_imports.clear();
+		m_stats.bytes = 0;
+	}
+	const auto start = std::chrono::steady_clock::now();
+	for (size_t index = 0; index < doomed.size(); index++) {
+		if (index != 0 && index % TeardownBatch == 0) std::this_thread::sleep_for(std::chrono::nanoseconds(TeardownPauseNs));
+		stats.bytes += doomed[index].bytes;
+		const auto one = std::chrono::steady_clock::now();
+		Destroy(doomed[index]);
+		stats.longest_ns = std::max<uint64_t>(
+		    stats.longest_ns, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - one).count());
+	}
+	stats.imports  = doomed.size();
+	stats.ns       = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+	return stats;
 }
 
 uint64_t GuestHostView::TableAddress() const noexcept {
@@ -430,7 +461,7 @@ void GuestHostView::WriteEntries(const Imported& import, bool present) {
 }
 
 void GuestHostView::Publish() {
-	if (!m_arrived.load(std::memory_order_acquire)) return;
+	if (!m_arrived.load(std::memory_order_acquire) || m_closed.load(std::memory_order_acquire)) return;
 	std::vector<Imported> taken;
 	std::vector<Imported> late;
 	{

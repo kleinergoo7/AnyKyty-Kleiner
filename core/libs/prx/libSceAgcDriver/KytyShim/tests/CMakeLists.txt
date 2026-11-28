@@ -794,6 +794,9 @@ set_tests_properties(kyty_shim_mirror_shadow PROPERTIES TIMEOUT 60 SKIP_RETURN_C
 add_test(NAME kyty_shim_mirror_shadow_default_sizes COMMAND kyty_shim_mirror_shadow_tests default-sizes)
 set_tests_properties(kyty_shim_mirror_shadow_default_sizes PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_mirror_shadow_teardown COMMAND kyty_shim_mirror_shadow_tests teardown)
+set_tests_properties(kyty_shim_mirror_shadow_teardown PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
 add_test_executable(kyty_shim_pair_codegen_tests ${CMAKE_CURRENT_SOURCE_DIR}/PairCodegen.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_pair_codegen_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -896,6 +899,13 @@ function(kyty_register_thread_safety_tests)
             PASS_REGULAR_EXPRESSION "reading variable 'm_value' requires holding mutex 'm_mutex'.*calling function 'BumpLocked' requires holding mutex 'm_mutex' exclusively")
 endfunction()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_test_executable(kyty_shim_compile_termination_tests ${CMAKE_CURRENT_SOURCE_DIR}/CompileTermination.cpp)
+    target_include_directories(kyty_shim_compile_termination_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty ${LIBS_INCLUDE_DIR})
+    target_link_libraries(kyty_shim_compile_termination_tests PRIVATE libkernel libc)
+    add_test(NAME kyty_shim_compile_termination COMMAND kyty_shim_compile_termination_tests)
+    set_tests_properties(kyty_shim_compile_termination PROPERTIES TIMEOUT 5
+            PASS_REGULAR_EXPRESSION "compile wait cancelled before worker completion")
+
     set_property(GLOBAL PROPERTY KYTY_THREAD_SAFETY_TESTS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
     cmake_language(DEFER DIRECTORY "${CMAKE_SOURCE_DIR}" CALL kyty_register_thread_safety_tests)
 endif()

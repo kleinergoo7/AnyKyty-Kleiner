@@ -54,6 +54,8 @@ public:
 	void NoteFirstGuestCommand(bool compute);
 	void                                    InitializeGpu(VideoOut::VideoOutDriver* video_out);
 	void                                    ShutdownGpu();
+	bool                                    CloseGuestMemory();
+	void                                    ReleaseDeviceMemory();
 	[[nodiscard]] GuestGpu&                 GetGpu() const;
 	[[nodiscard]] VideoOut::VideoOutDriver& GetVideoOut() const;
 
@@ -165,6 +167,10 @@ private:
 	OcclusionQueries          m_occlusion_queries {*this};
 	LodStatsCounter           m_lod_stats {*this};
 	mutable std::shared_mutex m_mapped_ranges_mutex;
+	std::shared_timed_mutex   m_teardown_mutex;
+	std::shared_timed_mutex   m_fault_mutex;
+	std::atomic<bool>         m_memory_closed {false};
+	std::atomic<bool>         m_device_released {false};
 	RangeSet                  m_mapped_ranges;
 	uint64_t                  m_mapped_ranges_version = 0;
 	std::atomic<uint64_t>     m_mapping_epoch {0};

@@ -75,6 +75,20 @@ public:
 		uint64_t unbound_reads      = 0;
 	};
 
+	struct TeardownStats {
+		uint64_t size        = 0;
+		uint64_t blocks      = 0;
+		uint64_t calls       = 0;
+		uint64_t chunks      = 0;
+		uint64_t unbind_ns   = 0;
+		uint64_t longest_ns  = 0;
+		uint64_t free_ns     = 0;
+		uint64_t destroy_ns  = 0;
+	};
+
+	static constexpr size_t   TeardownBindsPerCall = 256;
+	static constexpr uint64_t TeardownPauseNs      = 1'000'000;
+
 	using Wait = MirrorWait;
 	using Runs = std::vector<std::pair<uint64_t, uint64_t>>;
 
@@ -137,6 +151,8 @@ public:
 	void               NoteUnboundRead() noexcept { m_unbound_reads.fetch_add(1, std::memory_order_relaxed); }
 	[[nodiscard]] Stats TakeStats();
 	[[nodiscard]] Stats Totals() const;
+	[[nodiscard]] TeardownStats Teardown();
+	[[nodiscard]] bool          Closed() const noexcept { return m_closed.load(std::memory_order_acquire); }
 
 private:
 	struct Run {
@@ -273,6 +289,7 @@ private:
 	std::atomic<uint64_t> m_run_since {0};
 	std::atomic<uint64_t> m_stage_since {0};
 	std::atomic<uint64_t> m_commands_done {0};
+	std::atomic<bool>     m_closed {false};
 	Stats                 m_taken;
 
 	std::jthread m_binder;

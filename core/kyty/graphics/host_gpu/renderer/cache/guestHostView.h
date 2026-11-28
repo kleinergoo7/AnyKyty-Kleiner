@@ -41,11 +41,22 @@ public:
 		uint64_t holes    = 0;
 	};
 
+	struct TeardownStats {
+		uint64_t imports    = 0;
+		uint64_t bytes      = 0;
+		uint64_t ns         = 0;
+		uint64_t longest_ns = 0;
+	};
+
+	static constexpr size_t   TeardownBatch   = 256;
+	static constexpr uint64_t TeardownPauseNs = 1'000'000;
+
 	GuestHostView(GraphicContext& graphics, CommandScheduler& scheduler, StreamBuffer& staging, uint64_t base, uint64_t size);
 	~GuestHostView();
 	KYTY_CLASS_NO_COPY(GuestHostView);
 
-	[[nodiscard]] bool     Enabled() const noexcept { return m_enabled; }
+	[[nodiscard]] bool     Enabled() const noexcept { return m_enabled && !m_closed.load(std::memory_order_acquire); }
+	[[nodiscard]] TeardownStats Teardown();
 	[[nodiscard]] uint64_t TableAddress() const noexcept;
 	[[nodiscard]] uint64_t Lookup(uint64_t vaddr) const;
 	[[nodiscard]] Stats    Totals() const;
@@ -154,6 +165,7 @@ private:
 	std::vector<Imported> m_arrivals;
 	std::map<uint64_t, Hole> m_holes;
 	std::atomic<bool>     m_arrived {false};
+	std::atomic<bool>     m_closed {false};
 	uint64_t              m_refused       = 0;
 	bool                  m_refusal_logged = false;
 };
