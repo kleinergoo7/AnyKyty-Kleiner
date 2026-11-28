@@ -1596,12 +1596,14 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 	for (const auto& module: program.modules) {
 		if (!module.shared_variant) recorded.push_back(&module.specialization);
 	}
+	recorded.push_back(&program.specialization);
 	ShaderRecompiler::IR::ResourceSpecialization fallback;
 	ShaderRecompiler::IR::ResourceSnapshot       resources;
 	if (!ShaderRecompiler::IR::MaterializeFallbackResources(program.resource_plan, runtime, resources, fallback, recorded) ||
 	    fallback == program.specialization || program.Failed(fallback, push_data_cursor)) {
 		return true;
 	}
+	program.fallback_shape = fallback;
 	const bool known = std::ranges::any_of(program.modules, [&](const ShaderModule& module) {
 		const auto& layout = module.info.bindings;
 		return !module.shared_variant && module.specialization == fallback &&
@@ -1809,6 +1811,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #if defined(ANYPS5_KYTY)
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
+			if (generic && cached.fallback_known && cached.fallback_shape &&
+			    ShaderRecompiler::IR::FallbackRoomExceeded(cached.resource_plan, *cached.fallback_shape, cached.specialization)) {
+				cached.fallback_known = false;
+				cached.fallback_wait  = 0;
+			}
 			if (generic && !cached.fallback_known) {
 				if (cached.fallback_wait != 0u) {
 					--cached.fallback_wait;

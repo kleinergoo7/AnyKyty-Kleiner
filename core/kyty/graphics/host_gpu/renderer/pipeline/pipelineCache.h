@@ -600,6 +600,7 @@ private:
 		std::vector<uint64_t>      unserved_logged;
 		uint32_t                   fallback_wait  = 0;
 		bool                       fallback_known = false;
+		std::optional<ShaderRecompiler::IR::ResourceSpecialization> fallback_shape;
 
 		[[nodiscard]] bool Failed(const ShaderRecompiler::IR::ResourceSpecialization& candidate,
 		                          uint32_t push_data_cursor) const;

@@ -611,6 +611,7 @@ void CheckBufferBounds(const IR::ResourcePlan& plan, const Texture& texture, boo
 }
 
 void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on);
+void FallbackRoom(const IR::ResourcePlan& plan);
 
 void Generic(bool on) {
 	const auto program = Translate();
@@ -708,6 +709,22 @@ void Generic(bool on) {
 	      "the widened module serves the plain shape");
 	LazyReadiness(plan, floats.specialization, widened, a, c, on);
 	FallbackFirstOnlyBeyondArms(plan, floats.specialization, on);
+	FallbackRoom(plan);
+}
+
+void FallbackRoom(const IR::ResourcePlan& plan) {
+	std::vector<Texture> many;
+	for (uint32_t index = 0; index < 9u; ++index) many.push_back(MakeTexture(TextureA + uint64_t {index} * 0x1000u, Format8888));
+	const auto small = Materialize(plan, {MakeTexture(TextureA, Format8888), MakeTexture(TextureB, Format8888)});
+	const auto large = Materialize(plan, many);
+	Check(small.ok && large.ok && large.specialization.images.size() > small.specialization.images.size(),
+	      "nine distinct candidates need more slots than two");
+	if (!small.ok || !large.ok) return;
+	Check(IR::FallbackRoomExceeded(plan, small.specialization, large.specialization),
+	      "a dispatch with more candidates than the fallback has slots exceeds the fallback's room");
+	Check(!IR::FallbackRoomExceeded(plan, large.specialization, small.specialization) &&
+	          !IR::FallbackRoomExceeded(plan, small.specialization, small.specialization),
+	      "a dispatch that fits the fallback's slots does not exceed its room");
 }
 
 void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on) {
