@@ -782,15 +782,42 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	const auto& buffer = state.program.info.buffers[mem.resource];
 	const auto& sources = state.program.descriptor_sources;
 	const bool structured = (buffer.packed_stride & IR::StructuredBufferBounds) != 0u;
+	const auto binding = buffer.descriptor_index;
+	const bool static_raw = (buffer.packed_stride & (IR::ExactBufferBounds | IR::BufferStrideMask | (1u << 14u))) ==
+	                        IR::ExactBufferBounds;
+	const auto live_raw = binding < state.memory_bounds.size() ? state.memory_bounds[binding].raw : 0u;
+	const auto payload_bytes = size.dynamic != 0u ? size.dynamic : ConstantU32(state, size.bytes);
+	uint32_t raw_in_bounds = 0u;
+	if (!resource.physical && (static_raw || live_raw != 0u)) {
+		const auto u32 = TypeU32(state);
+		const auto boolean = TypeBool(state);
+		const auto bytes = resource.byte_size;
+		const auto available = Binary(state, spv::OpISub, u32, bytes, resource.byte_offset);
+		const auto offset = mem.offset == 0u ? ctx.Arg(inst, 2)
+		    : Binary(state, spv::OpIAdd, u32, ctx.Arg(inst, 2), ConstantU32(state, mem.offset));
+		const auto soffset = ctx.Arg(inst, 3);
+		const auto after_soffset = Binary(state, spv::OpISub, u32, available, soffset);
+		const auto max_offset = Binary(state, spv::OpISub, u32, after_soffset, payload_bytes);
+		raw_in_bounds = AndCondition(state, payload_in_bounds, AndCondition(state,
+		    AndCondition(state, Binary(state, spv::OpUGreaterThanEqual, boolean, bytes, resource.byte_offset),
+		                 Binary(state, spv::OpULessThanEqual, boolean, soffset, available)),
+		    AndCondition(state, Binary(state, spv::OpULessThanEqual, boolean, payload_bytes, after_soffset),
+		                 Binary(state, spv::OpULessThanEqual, boolean, offset, max_offset))));
+		if (static_raw) return raw_in_bounds;
+	}
+	const auto bound_raw = [&](uint32_t ordinary) {
+		return raw_in_bounds == 0u ? ordinary
+		    : Select(state, TypeBool(state), live_raw, raw_in_bounds,
+		             ordinary != 0u ? ordinary : ConstantBool(state, true));
+	};
 	const bool indexed = buffer.source < sources.size() &&
 	    sources[buffer.source].indirect_descriptor &&
 	    sources[buffer.source].indirect_descriptor->indexed;
-	const auto binding = buffer.descriptor_index;
 	const auto live_bounds = !indexed && binding < state.memory_bounds.size()
 	    ? state.memory_bounds[binding].structured : 0u;
 	if (live_bounds != 0u && size.dynamic == 0u && !resource.non_uniform && !resource.physical)
-		return LiveBufferIndexInBounds(ctx, inst, mem, resource.element_bits, payload_in_bounds, size.bytes);
-	if (!structured && !indexed && live_bounds == 0u) return payload_in_bounds;
+		return bound_raw(LiveBufferIndexInBounds(ctx, inst, mem, resource.element_bits, payload_in_bounds, size.bytes));
+	if (!structured && !indexed && live_bounds == 0u) return bound_raw(payload_in_bounds);
 	const auto stride = BufferStrideValue(state, mem, buffer.packed_stride);
 	const auto bytes = Binary(state, spv::OpIMul, TypeU32(state), resource.length,
 	                          ConstantU32(state, resource.element_bits / 8u));
@@ -817,8 +844,7 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	    AndCondition(state,
 	        Binary(state, spv::OpUGreaterThan, TypeBool(state), bytes, resource.byte_offset),
 	        Binary(state, spv::OpULessThanEqual, TypeBool(state), index, last_record)));
-	if (!structured && live_bounds == 0u) return in_bounds;
-	const auto payload_bytes = size.dynamic != 0u ? size.dynamic : ConstantU32(state, size.bytes);
+	if (!structured && live_bounds == 0u) return bound_raw(in_bounds);
 	const auto offset_in_bounds = size.dynamic == 0u && size.bytes == 0u
 	    ? Binary(state, spv::OpULessThan, TypeBool(state), offset, stride)
 	    : AndCondition(state,
@@ -826,9 +852,9 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	        Binary(state, spv::OpULessThanEqual, TypeBool(state), offset,
 	               Binary(state, spv::OpISub, TypeU32(state), stride, payload_bytes)));
 	in_bounds = AndCondition(state, in_bounds, offset_in_bounds);
-	if (live_bounds == 0u) return in_bounds;
-	return Select(state, TypeBool(state), live_bounds, in_bounds,
-	              payload_in_bounds != 0u ? payload_in_bounds : ConstantBool(state, true));
+	if (live_bounds == 0u) return bound_raw(in_bounds);
+	return bound_raw(Select(state, TypeBool(state), live_bounds, in_bounds,
+	                        payload_in_bounds != 0u ? payload_in_bounds : ConstantBool(state, true)));
 }
 
 uint32_t StorageBufferElementInBounds(EmitterState& state, const IR::MemoryInfo& mem,
@@ -865,7 +891,8 @@ uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 	const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
 	return EmitValueOrZeroIfCondition(
 	    ctx.state, BufferIndexInBounds(ctx, inst, mem, resource,
-	                                   StorageBufferElementInBounds(ctx.state, mem, resource, index)),
+	                                   StorageBufferElementInBounds(ctx.state, mem, resource, index),
+	                                   {.bytes = 4u}),
 	    [&]() { return LoadWordInBounds(ctx, resource, index); });
 }
 
@@ -902,7 +929,8 @@ uint32_t LoadSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const 
 	    ConstantU32(ctx.state, std::countr_zero(resource.element_bits / 8u)));
 	return EmitValueOrZeroIfCondition(
 	    ctx.state, BufferIndexInBounds(ctx, inst, mem, resource,
-	                                   StorageBufferElementInBounds(ctx.state, mem, resource, index)),
+	                                   StorageBufferElementInBounds(ctx.state, mem, resource, index),
+	                                   {.bytes = bits / 8u}),
 	    [&]() { return LoadSubwordInBounds(ctx, resource, address, index, bits); });
 }
 
@@ -1055,7 +1083,8 @@ void StoreSubwordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR:
 	const auto in_bounds = resource.element_bits < 32u
 	                           ? StorageBufferElementInBounds(ctx.state, mem, resource, index)
 	                           : EmitMemoryElementInBounds(ctx.state, resource, index);
-	EmitIfCondition(ctx.state, BufferIndexInBounds(ctx, inst, mem, resource, in_bounds), [&]() {
+	EmitIfCondition(ctx.state, BufferIndexInBounds(ctx, inst, mem, resource, in_bounds,
+	                                            {.bytes = bits / 8u}), [&]() {
 		StoreSubwordInBounds(ctx, mem, resource, address, index, bits, data);
 	});
 }
@@ -1188,7 +1217,7 @@ void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	if (resource.object_pointer == 0u) return;
 	const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
 	const auto in_bounds = BufferIndexInBounds(ctx, inst, mem, resource,
-	    StorageBufferElementInBounds(ctx.state, mem, resource, index));
+	    StorageBufferElementInBounds(ctx.state, mem, resource, index), {.bytes = 4u});
 	EmitIfCondition(ctx.state, in_bounds, [&]() {
 		StoreWordInBounds(ctx, resource, index,
 		                  resource.kind == IR::ResourceKind::Lds && ctx.state.lds_last_lane_stores
@@ -2092,7 +2121,7 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 		const auto dword = DwordIndex(ctx, inst, word, resource.byte_offset);
 		atomic = AndCondition(state, atomic,
 		                      BufferIndexInBounds(ctx, inst, word, resource,
-		                                          StorageBufferElementInBounds(state, word, resource, dword)));
+		                                          StorageBufferElementInBounds(state, word, resource, dword), {.bytes = 4u}));
 	}
 	const auto atomic_label = state.builder.AllocateId(), scalar_label = state.builder.AllocateId();
 	const auto merge = state.builder.AllocateId();
@@ -2294,7 +2323,7 @@ static void StoreRawBufferPair(ValueEmitContext& ctx, const IR::Inst& inst, cons
 		const auto dword = DwordIndex(ctx, inst, word, resource.byte_offset);
 		atomic = AndCondition(state, atomic,
 		                      BufferIndexInBounds(ctx, inst, word, resource,
-		                                          StorageBufferElementInBounds(state, word, resource, dword)));
+		                                          StorageBufferElementInBounds(state, word, resource, dword), {.bytes = 4u}));
 	}
 	const auto atomic_label = state.builder.AllocateId(), scalar_label = state.builder.AllocateId();
 	const auto merge        = state.builder.AllocateId();
