@@ -2424,12 +2424,18 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 	return result;
 }
 
-static bool DerivePlanState(ResourcePlan& plan) {
+static bool DerivePlanState(ResourcePlan& plan, bool defer_walker = false) {
 	for (const auto group: plan.selector_groups) {
 		if (group == plan.selector_keys.size()) plan.selector_keys.emplace_back();
 		if (group != UINT32_MAX && group >= plan.selector_keys.size()) return false;
 	}
-	if (plan.srt_plan_complete && plan.resource_tracking_complete) CompileSrtWalker(plan);
+	if (plan.srt_plan_complete && plan.resource_tracking_complete) {
+		if (defer_walker) {
+			DeferSrtWalker(plan);
+		} else {
+			CompileSrtWalker(plan);
+		}
+	}
 	return true;
 }
 
@@ -3830,6 +3836,7 @@ bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runt
 	    plan.srt_reads.empty() && plan.source_reads.empty() && !plan.capture_specialization_reads &&
 	    plan.uniform_fill.fill.kind == UniformFillKind::None && runtime.call_words.empty() &&
 	    generic.buffers.empty() && generic.images.empty() && generic.samplers.empty()) {
+		ReadySrtWalker(plan);
 		if (runtime.user_data.size() < plan.srt_user_data) return false;
 		snapshot = {};
 		live = {};
@@ -4290,7 +4297,7 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
 }
 
 bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan) {
-	return DecodeResourcePlan(bytes, plan) && DerivePlanState(plan);
+	return DecodeResourcePlan(bytes, plan) && DerivePlanState(plan, true);
 }
 
 #if defined(ANYPS5_KYTY)

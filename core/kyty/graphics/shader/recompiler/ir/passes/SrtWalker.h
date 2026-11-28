@@ -121,6 +121,8 @@ private:
 };
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value);
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values = {});
+void DeferSrtWalker(ResourcePlan& plan);
+void ReadySrtWalker(const ResourcePlan& plan);
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads);
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);

@@ -1007,6 +1007,8 @@ private:
 
 	void WarmUp(const std::filesystem::path& path, bool driver_cache_restored);
 	void WarmUpNativePipelines() KYTY_REQUIRES(m_program_lock);
+	void WarmSrtWalkers() KYTY_REQUIRES(m_program_lock);
+	std::vector<std::jthread> m_walker_warmers;
 	size_t RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header);
 	std::shared_ptr<const StoreFile> m_store_file;
 	struct StoreRecord;

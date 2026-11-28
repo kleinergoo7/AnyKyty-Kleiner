@@ -1926,6 +1926,20 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 	WalkerCompiler(plan, *plan.srt_code).Compile(values);
 }
 
+void DeferSrtWalker(ResourcePlan& plan) {
+	FindRefreshableSources(plan);
+	plan.srt_deferred = std::make_unique<std::once_flag>();
+}
+
+void ReadySrtWalker(const ResourcePlan& plan) {
+	if (plan.srt_deferred == nullptr) return;
+	std::call_once(*plan.srt_deferred, [&plan] {
+		auto& owner    = const_cast<ResourcePlan&>(plan);
+		owner.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow, WalkerCode());
+		WalkerCompiler(owner, *owner.srt_code).Compile({});
+	});
+}
+
 thread_local uint32_t t_plan_scratch_slot = UINT32_MAX;
 
 void UsePlanScratchSlot(uint32_t slot) {
@@ -1934,6 +1948,7 @@ void UsePlanScratchSlot(uint32_t slot) {
 }
 
 PlanScratchRef PlanScratch(const ResourcePlan& plan) {
+	ReadySrtWalker(plan);
 	if (t_plan_scratch_slot == UINT32_MAX) {
 		return {plan.srt_scratch, plan.material_keys, plan.selector_keys};
 	}
@@ -1952,6 +1967,7 @@ PlanScratchRef PlanScratch(const ResourcePlan& plan) {
 
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+	ReadySrtWalker(plan);
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	auto& scratch = PlanScratch(plan).srt_scratch;
 	flat.assign(plan.srt_reads.size(), 0u);
@@ -1998,6 +2014,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 }
 
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result) {
+	ReadySrtWalker(plan);
 	value = value.Resolve();
 	uint64_t bits = 0;
 	if (value.IsImmediate()) {

@@ -455,6 +455,9 @@ void RuntimeOffsetDescriptors(RecordIndex index) {
 			Check(false, "the waterfall selector survives a shader cache round trip");
 			return;
 		}
+		Check(!restored.srt_plan_complete || !restored.resource_tracking_complete ||
+		          (restored.srt_code == nullptr && restored.srt_deferred != nullptr),
+		      "a plan read from the shader cache compiles its walker only when it is used");
 		plan = std::move(restored);
 	}
 	const auto bind_table = [&](size_t reg, uint64_t address, uint32_t bytes) {
@@ -488,6 +491,8 @@ void RuntimeOffsetDescriptors(RecordIndex index) {
 			Check(false, "runtime table descriptors materialize");
 			return;
 		}
+		Check(plan.srt_deferred == nullptr || plan.srt_code != nullptr,
+		      "a deferred walker is compiled by its first use");
 		const auto sampler = record;
 		const auto image = overlap ? record : combined ? 0u : 1u - record;
 		auto selected_image = snapshot.images.at(0);

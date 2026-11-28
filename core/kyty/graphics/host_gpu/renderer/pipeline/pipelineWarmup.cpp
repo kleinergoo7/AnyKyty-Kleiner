@@ -7,13 +7,17 @@
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <fmt/format.h>
 #include <fstream>
+#include <memory>
 #include <ranges>
 #include <string_view>
 
@@ -87,6 +91,23 @@ void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
 	m_ready.notify_one();
 }
 
+void PipelineCache::WarmSrtWalkers() {
+	auto plans = std::make_shared<std::vector<const ShaderRecompiler::IR::ResourcePlan*>>();
+	for (const auto& program: m_program_cache | std::views::values) {
+		if (program.resource_plan.srt_deferred != nullptr) plans->push_back(&program.resource_plan);
+	}
+	if (plans->empty()) return;
+	auto next = std::make_shared<std::atomic<size_t>>(0);
+	for (size_t i = std::max<size_t>(1, Common::ParallelThreads() / 2); i > 0; i--) {
+		m_walker_warmers.emplace_back([plans, next](const std::stop_token& stop) {
+			Common::Thread::LowerCurrentPriority();
+			for (auto index = next->fetch_add(1); index < plans->size() && !stop.stop_requested(); index = next->fetch_add(1)) {
+				ShaderRecompiler::IR::ReadySrtWalker(*(*plans)[index]);
+			}
+		});
+	}
+}
+
 void PipelineCache::WarmUp(const std::filesystem::path& path,
                            [[maybe_unused]] bool driver_cache_restored) {
 	AssumeProgramsConfined();
@@ -132,6 +153,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 			if (variant.module) RestoreStoredShaderData(*variant.module);
 		}
 	}
+	WarmSrtWalkers();
 	if (kept == 0) m_store_file.reset();
 	if (kept == 0 && existed) {
 		const auto reason = read_store ? StoreMismatch(bytes, header, stamp) : "could not read the store";
