@@ -260,7 +260,7 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 				}
 				return true;
 			}
-			module.module = CompileSPV(spirv, m_graphics.device);
+			module.module = CompileStageSPV(spirv, m_graphics.device);
 			if (!plain_spirv.empty()) {
 				module.plain = MakePlainModule(module, plain_spirv, m_graphics.device);
 				if (module.plain == nullptr) {
@@ -281,7 +281,7 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 			}
 			const std::array<const ShaderModule*, 1> stages {&module};
 			if (!SampledDescriptorBudgetFits(stages)) return false;
-			module.module = CompileSPV(spirv, m_graphics.device);
+			module.module = CompileStageSPV(spirv, m_graphics.device);
 			if (module.module == nullptr) return false;
 			module.spirv_words = static_cast<uint32_t>(spirv.size());
 			if (!plain_spirv.empty()) {

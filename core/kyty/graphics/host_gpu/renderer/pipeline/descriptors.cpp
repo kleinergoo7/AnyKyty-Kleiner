@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -3483,13 +3484,53 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	if (m_descriptor_images.size() < image_descriptor_count) {
 		m_descriptor_images.resize(image_descriptor_count);
 	}
+	if (pipeline.fragment_set_layout == nullptr) {
+		CommitSetBindings(buffer, pipeline_bind_point, pipeline, prepared_bindings, prepared_bindings,
+		                  {.index = 0, .layout = pipeline.descriptor_set_layout, .push = pipeline.uses_push_descriptors},
+		                  push_data, has_push_data);
+	} else {
+		std::array<PreparedBindings*, 8> pre_rasterization {};
+		std::array<PreparedBindings*, 8> fragment {};
+		size_t                           pre_count = 0, fragment_count = 0;
+		for (auto* prepared: prepared_bindings) {
+			if (prepared->runtime->module->info.stage == ShaderType::Pixel) {
+				EXIT_IF(fragment_count == fragment.size());
+				fragment[fragment_count++] = prepared;
+			} else {
+				EXIT_IF(pre_count == pre_rasterization.size());
+				pre_rasterization[pre_count++] = prepared;
+			}
+		}
+		CommitSetBindings(buffer, pipeline_bind_point, pipeline, prepared_bindings,
+		                  std::span(pre_rasterization).first(pre_count),
+		                  {.index = PreRasterizationDescriptorSet, .layout = pipeline.descriptor_set_layout, .push = false},
+		                  push_data, has_push_data);
+		CommitSetBindings(buffer, pipeline_bind_point, pipeline, prepared_bindings,
+		                  std::span(fragment).first(fragment_count),
+		                  {.index  = FragmentDescriptorSet,
+		                   .layout = pipeline.fragment_set_layout,
+		                   .push   = pipeline.fragment_uses_push},
+		                  push_data, has_push_data);
+	}
+	if (has_push_data) {
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+		                        sizeof(push_data), push_data.dwords.data());
+	}
+}
+
+void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
+                                       const PipelineCache::Pipeline&     pipeline,
+                                       std::span<PreparedBindings* const> prepared_bindings,
+                                       std::span<PreparedBindings* const> bindings, const DescriptorSetTarget& target,
+                                       ShaderRecompiler::IR::PushData& push_data, bool& has_push_data) {
+	auto vk_buffer = buffer.Handle();
 	m_descriptor_writes.clear();
 	m_descriptor_copies.clear();
 	m_slot_set_writes.clear();
 	m_table_fills.clear();
 	m_table_writes.clear();
 	const bool fill_writes = TableDescriptorWrites(m_context.GetGraphics().driver_id);
-	m_commit_capture_ok = m_commit_capture != nullptr && pipeline.uses_push_descriptors;
+	m_commit_capture_ok = m_commit_capture != nullptr && target.push && pipeline.fragment_set_layout == nullptr;
 	m_commit_capture_kinds.clear();
 	size_t image_cursor = 0;
 	vk::DescriptorBufferInfo address_buffer {};
@@ -3505,7 +3546,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	};
 	std::vector<TableRange> table_ranges;
 
-	for (auto* prepared: prepared_bindings) {
+	for (auto* prepared: bindings) {
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
 		const auto  stage_index = static_cast<uint8_t>(
@@ -3616,7 +3657,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 
 		flush_images();
 
-		const bool copy_tables = !pipeline.uses_push_descriptors && table_state != nullptr &&
+		const bool copy_tables = !target.push && table_state != nullptr &&
 		                         descriptors.tables_reused && table_state->slot_set_current;
 		const auto stage_ranges = table_ranges.size();
 		if (table_state != nullptr) {
@@ -3832,18 +3873,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 	}
 
-	if (has_push_data) {
-		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
-		                        sizeof(push_data), push_data.dwords.data());
-	}
-
 	if (m_commit_capture_ok && m_commit_capture_kinds.size() == m_descriptor_writes.size() &&
 	    m_table_fills.empty() && m_slot_set_writes.empty()) {
 		StoreTemplateCommit(*m_commit_capture, pipeline);
 	}
 	if (!m_descriptor_writes.empty()) {
-		if (pipeline.uses_push_descriptors) {
-			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
+		if (target.push) {
+			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, target.index,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
 		} else {
@@ -3855,8 +3891,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				ring_ok    = ring_ok && table.copied && (ring_state == nullptr || ring_state == table.state);
 				ring_state = table.state;
 			}
-			auto* ring = ring_ok ? AcquireTableRingSet(*ring_state, pipeline.descriptor_set_layout) : nullptr;
-			const auto set = ring != nullptr ? ring->set : heap.Commit(pipeline.descriptor_set_layout);
+			auto* ring = ring_ok ? AcquireTableRingSet(*ring_state, target.layout) : nullptr;
+			const auto set = ring != nullptr ? ring->set : heap.Commit(target.layout);
 			if (ring != nullptr && ring->version >= ring_state->slot_log_floor) {
 				for (auto change = std::ranges::upper_bound(ring_state->slot_log, ring->version, {},
 				                                            [](const auto& entry) { return entry.first; });
@@ -3909,7 +3945,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					continue;
 				}
 				if (!state.slot_set) {
-					state.slot_set = heap.CommitPersistent(pipeline.descriptor_set_layout);
+					state.slot_set = heap.CommitPersistent(target.layout);
 				}
 				AppendImageTableSeed(table.binding, NativeDescriptorType(table.kind),
 				                     {.base = table.base, .capacity = table.capacity, .first_slot = table.first_slot},
@@ -3923,7 +3959,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                            static_cast<uint32_t>(m_descriptor_copies.size()),
 				                            m_descriptor_copies.data());
 			}
-			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
+			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, target.index, 1, &set,
 			                             0, nullptr);
 		}
 	}

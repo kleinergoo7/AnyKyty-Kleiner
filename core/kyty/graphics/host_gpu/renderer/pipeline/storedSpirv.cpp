@@ -8,6 +8,52 @@
 
 namespace Libs::Graphics {
 
+namespace {
+
+constexpr uint32_t SpirvMagic        = 0x07230203u;
+constexpr uint32_t SpirvHeaderWords  = 5;
+constexpr uint32_t OpEntryPoint      = 15;
+constexpr uint32_t OpDecorate        = 71;
+constexpr uint32_t DecorationSet     = 34;
+constexpr uint32_t ExecutionFragment = 4;
+
+template <typename Visit>
+bool ForEachInstruction(std::span<const uint32_t> code, Visit&& visit) {
+	if (code.size() < SpirvHeaderWords || code[0] != SpirvMagic) return false;
+	for (size_t at = SpirvHeaderWords; at < code.size();) {
+		const uint32_t count = code[at] >> 16u;
+		if (count == 0 || at + count > code.size()) return false;
+		visit(at, code[at] & 0xffffu, count);
+		at += count;
+	}
+	return true;
+}
+
+}
+
+std::vector<uint32_t> FragmentStageSpirv(std::span<const uint32_t> code) {
+	bool fragment = false;
+	if (!ForEachInstruction(code, [&](size_t at, uint32_t opcode, uint32_t count) {
+		    fragment |= opcode == OpEntryPoint && count > 1 && code[at + 1] == ExecutionFragment;
+	    }) ||
+	    !fragment) {
+		return {};
+	}
+	std::vector<uint32_t> moved(code.begin(), code.end());
+	(void)ForEachInstruction(code, [&](size_t at, uint32_t opcode, uint32_t count) {
+		if (opcode == OpDecorate && count == 4 && code[at + 2] == DecorationSet &&
+		    code[at + 3] == PreRasterizationDescriptorSet) {
+			moved[at + 3] = FragmentDescriptorSet;
+		}
+	});
+	return moved;
+}
+
+vk::ShaderModule CompileStageSPV(std::span<const uint32_t> code, vk::Device device) {
+	const auto fragment = FragmentStageSpirv(code);
+	return CompileSPV(fragment.empty() ? code : std::span<const uint32_t>(fragment), device);
+}
+
 std::shared_ptr<const StoreFile> StoreFile::Open(const std::filesystem::path& path) {
 	auto file = std::make_shared<StoreFile>();
 	if (!file->m_file.Open(path, Common::File::Mode::Read) || file->m_file.IsInvalid()) return nullptr;
@@ -36,7 +82,7 @@ vk::ShaderModule StoredSpirv::Acquire(vk::Device device) {
 		    "Shader cache: the stored module at offset {} could not be read again from the shader store\n", m_offset));
 		return nullptr;
 	}
-	m_module = CompileSPV(spirv, device);
+	m_module = CompileStageSPV(spirv, device);
 	if (m_module) m_users = 1;
 	return m_module;
 }

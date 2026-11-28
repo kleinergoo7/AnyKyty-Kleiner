@@ -659,8 +659,8 @@ static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descr
 	}
 }
 
-static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                          std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+static uint64_t CheckLayoutLimits(GraphicContext& graphics, const PipelineCache::Pipeline& pipeline,
+                                  std::span<const vk::DescriptorSetLayoutBinding> bindings) {
 	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
 	uint64_t descriptor_count = 0;
 	uint64_t storage_buffers = 0;
@@ -732,6 +732,12 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 			     heap_limits.maxPerStageUpdateAfterBindResources);
 		}
 	}
+	return descriptor_count;
+}
+
+static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                          std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+	const auto descriptor_count = CheckLayoutLimits(graphics, pipeline, bindings);
 	pipeline.uses_push_descriptors =
 	    !pipeline.native_bindings && descriptor_count <= graphics.max_push_descriptors;
 
@@ -828,26 +834,104 @@ static vk::Result PadMeshPipeline(const GraphicContext& graphics, const ShaderMo
 #if defined(ANYPS5_KYTY)
 namespace {
 
+vk::ShaderStageFlags GraphicsPushStages(const GraphicContext& graphics) {
+	auto stages = vk::ShaderStageFlagBits::eVertex | vk::ShaderStageFlagBits::eTessellationControl |
+	              vk::ShaderStageFlagBits::eTessellationEvaluation | vk::ShaderStageFlagBits::eFragment;
+	if (graphics.mesh_shader_enabled) {
+		stages |= vk::ShaderStageFlagBits::eMeshEXT | vk::ShaderStageFlagBits::eTaskEXT;
+	}
+	return stages;
+}
+
+vk::DescriptorSetLayout CreateSetLayout(GraphicContext& graphics, std::span<const vk::DescriptorSetLayoutBinding> bindings,
+                                        bool push, bool registered) {
+	vk::DescriptorSetLayoutCreateInfo create {};
+	create.flags        = push ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+	                           : vk::DescriptorSetLayoutCreateFlags {};
+	create.bindingCount = static_cast<uint32_t>(bindings.size());
+	create.pBindings    = bindings.data();
+	vk::DescriptorSetLayout layout = nullptr;
+	EXIT_IF(graphics.device.createDescriptorSetLayout(&create, nullptr, &layout) != vk::Result::eSuccess);
+	if (registered && !push) {
+		DescriptorHeap::RegisterLayout(layout, bindings);
+	}
+	return layout;
+}
+
+uint64_t DescriptorCount(std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+	uint64_t count = 0;
+	for (const auto& binding: bindings) count += binding.descriptorCount;
+	return count;
+}
+
+bool FragmentSetPushed(const GraphicContext& graphics, std::span<const vk::DescriptorSetLayoutBinding> fragment,
+                       bool native) {
+	return !native && DescriptorCount(fragment) <= graphics.max_push_descriptors;
+}
+
+void CreateSplitPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, bool pre_rasterization,
+                               bool fragment) {
+	const vk::PushConstantRange push_constants {pipeline.push_stages, 0, ShaderRecompiler::IR::NativePushConstantSize};
+	vk::DescriptorSetLayout     heap = graphics.image_heap_layout;
+	if (heap == nullptr && !graphics.pipeline_library_enabled) {
+		pipeline.empty_set_layout = CreateSetLayout(graphics, {}, false, false);
+		heap                      = pipeline.empty_set_layout;
+	}
+	const std::array set_layouts {pre_rasterization ? pipeline.descriptor_set_layout : vk::DescriptorSetLayout {}, heap,
+	                              fragment ? pipeline.fragment_set_layout : vk::DescriptorSetLayout {}};
+	static_assert(PreRasterizationDescriptorSet == 0 && ShaderRecompiler::IR::ImageHeapSet == 1 &&
+	              FragmentDescriptorSet == 2);
+	vk::PipelineLayoutCreateInfo info {};
+	info.flags                  = graphics.pipeline_library_enabled
+	                                  ? vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT
+	                                  : vk::PipelineLayoutCreateFlags {};
+	info.setLayoutCount         = static_cast<uint32_t>(set_layouts.size());
+	info.pSetLayouts            = set_layouts.data();
+	info.pushConstantRangeCount = 1;
+	info.pPushConstantRanges    = &push_constants;
+	EXIT_NOT_IMPLEMENTED(graphics.device.createPipelineLayout(&info, nullptr, &pipeline.pipeline_layout) !=
+	                     vk::Result::eSuccess);
+}
+
 struct GraphicsLayoutBindings {
-	std::vector<vk::DescriptorSetLayoutBinding> descriptors;
-	vk::ShaderStageFlags push_stages = vk::ShaderStageFlagBits::eFragment;
+	std::vector<vk::DescriptorSetLayoutBinding> pre_rasterization;
+	std::vector<vk::DescriptorSetLayoutBinding> fragment;
 	bool image_heap = false;
 
 	GraphicsLayoutBindings(const PipelineLibraries::Stages& stages, bool native) {
-		if (stages[0]->mesh_task) push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
-		for (const auto* stage: stages) {
+		for (size_t index = 0; index < stages.size(); index++) {
+			const auto* stage = stages[index];
 			if (stage == nullptr) continue;
 			const auto flag = NativeShaderStage(stage->info.stage);
-			AddLayoutBindings(descriptors, stage->info, flag, native);
-			push_stages |= flag;
+			AddLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
 			image_heap |= stage->info.info.uses_image_heap;
 		}
 	}
 
 	void Apply(GraphicContext& graphics, PipelineCache::Pipeline& pipeline) const {
-		pipeline.push_stages = push_stages;
+		pipeline.push_stages = GraphicsPushStages(graphics);
 		pipeline.uses_image_heap |= image_heap;
-		CreateLayouts(graphics, pipeline, descriptors);
+		std::vector<vk::DescriptorSetLayoutBinding> all = pre_rasterization;
+		all.insert(all.end(), fragment.begin(), fragment.end());
+		(void)CheckLayoutLimits(graphics, pipeline, all);
+		pipeline.uses_push_descriptors = false;
+		pipeline.fragment_uses_push    = FragmentSetPushed(graphics, fragment, pipeline.native_bindings);
+		const bool registered          = !pipeline.native_bindings;
+		pipeline.descriptor_set_layout = CreateSetLayout(graphics, pre_rasterization, false, registered);
+		pipeline.fragment_set_layout   = CreateSetLayout(graphics, fragment, pipeline.fragment_uses_push, registered);
+		CreateSplitPipelineLayout(graphics, pipeline, true, true);
+	}
+
+	void ApplyLibrary(GraphicContext& graphics, PipelineCache::Pipeline& layout, PipelineLibraryPart part) const {
+		layout.push_stages = GraphicsPushStages(graphics);
+		const bool fragment_part = part == PipelineLibraryPart::FragmentShader;
+		if (fragment_part) {
+			layout.fragment_uses_push  = FragmentSetPushed(graphics, fragment, layout.native_bindings);
+			layout.fragment_set_layout = CreateSetLayout(graphics, fragment, layout.fragment_uses_push, false);
+		} else {
+			layout.descriptor_set_layout = CreateSetLayout(graphics, pre_rasterization, false, false);
+		}
+		CreateSplitPipelineLayout(graphics, layout, !fragment_part, fragment_part);
 	}
 };
 
@@ -1199,20 +1283,43 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 }
 
-std::string GraphicsLayoutKey(const PipelineLibraries::Stages& stages, bool native) {
-	const GraphicsLayoutBindings layout(stages, native);
-	std::string key;
+namespace {
+
+void AppendBindings(std::string& key, std::span<const vk::DescriptorSetLayoutBinding> bindings) {
 	const auto append = [&](uint32_t word) { key.append(reinterpret_cast<const char*>(&word), sizeof(word)); };
-	append(native);
-	append(layout.image_heap);
-	append(static_cast<uint32_t>(layout.push_stages));
-	for (const auto& binding: layout.descriptors) {
+	append(static_cast<uint32_t>(bindings.size()));
+	for (const auto& binding: bindings) {
 		append(binding.binding);
 		append(static_cast<uint32_t>(binding.descriptorType));
 		append(binding.descriptorCount);
 		append(static_cast<uint32_t>(binding.stageFlags));
 	}
+}
+
+}
+
+std::string GraphicsLayoutKey(const PipelineLibraries::Stages& stages, bool native) {
+	const GraphicsLayoutBindings layout(stages, native);
+	std::string key;
+	key.push_back(native ? '\1' : '\0');
+	key.push_back(layout.image_heap ? '\1' : '\0');
+	AppendBindings(key, layout.pre_rasterization);
+	AppendBindings(key, layout.fragment);
 	return key;
+}
+
+std::string GraphicsLibraryLayoutKey(const PipelineLibraries::Stages& stages, bool native, PipelineLibraryPart part) {
+	const GraphicsLayoutBindings layout(stages, native);
+	std::string key;
+	key.push_back(native ? '\1' : '\0');
+	key.push_back(static_cast<char>(part));
+	AppendBindings(key, part == PipelineLibraryPart::FragmentShader ? layout.fragment : layout.pre_rasterization);
+	return key;
+}
+
+void CreateGraphicsLibraryLayout(GraphicContext& graphics, PipelineCache::Pipeline& layout,
+                                 const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part) {
+	GraphicsLayoutBindings(stages, layout.native_bindings).ApplyLibrary(graphics, layout, part);
 }
 
 void CreateGraphicsPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
@@ -1642,6 +1749,8 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 	MemoryTelemetry::Destroy(graphics.device, pipeline.pipeline);
 	graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 	graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+	graphics.device.destroyDescriptorSetLayout(pipeline.empty_set_layout, nullptr);
 	pipeline = {};
 	return false;
 }

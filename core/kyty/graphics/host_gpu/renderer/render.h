@@ -278,6 +278,15 @@ public:
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
+	struct DescriptorSetTarget {
+		uint32_t                index  = 0;
+		vk::DescriptorSetLayout layout = nullptr;
+		bool                    push   = false;
+	};
+	void CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
+	                       const PipelineCache::Pipeline& pipeline, std::span<PreparedBindings* const> prepared_bindings,
+	                       std::span<PreparedBindings* const> bindings, const DescriptorSetTarget& target,
+	                       ShaderRecompiler::IR::PushData& push_data, bool& has_push_data);
 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                            const ShaderRecompiler::IR::DescriptorValue& value,
 	                                            bool        table_candidate = false,

@@ -1317,7 +1317,7 @@ const ShaderModule* PipelineCache::RestoreLinkedModule(const ProgramKey& key, Pr
 	const std::array<const ShaderModule*, 1> stages {&entry->module};
 	if (!SampledDescriptorBudgetFits(stages)) return nullptr;
 	auto prepared = entry->module;
-	prepared.module = CompileSPV(entry->spirv, m_graphics.device);
+	prepared.module = CompileStageSPV(entry->spirv, m_graphics.device);
 	if (prepared.module == nullptr) return nullptr;
 	prepared.plan = &program.resource_plan;
 	prepared.linked_prepared = true;
@@ -2099,6 +2099,8 @@ PipelineCache::~PipelineCache() {
 		MemoryTelemetry::Destroy(m_graphics.device, abandoned.pipeline.pipeline);
 		m_graphics.device.destroyPipelineLayout(abandoned.pipeline.pipeline_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.descriptor_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.fragment_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.empty_set_layout, nullptr);
 	}
 	m_precompile = {};
 #if defined(ANYPS5_KYTY)
@@ -2126,6 +2128,8 @@ PipelineCache::~PipelineCache() {
 			MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
 			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+			m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+			m_graphics.device.destroyDescriptorSetLayout(pipeline.empty_set_layout, nullptr);
 		}
 	};
 	destroy(m_graphics_pipelines);
@@ -2137,6 +2141,8 @@ PipelineCache::~PipelineCache() {
 		MemoryTelemetry::Destroy(m_graphics.device, native.pipeline.pipeline);
 		m_graphics.device.destroyPipelineLayout(native.pipeline.pipeline_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.descriptor_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.fragment_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.empty_set_layout, nullptr);
 	}
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
@@ -4658,6 +4664,8 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
 	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.empty_set_layout, nullptr);
 	pipeline = {};
 	return false;
 }

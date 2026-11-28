@@ -187,6 +187,8 @@ PipelineLibraries::~PipelineLibraries() {
 	for (const auto& layout: m_layouts | std::views::values) {
 		m_graphics.device.destroyPipelineLayout(layout.pipeline_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(layout.descriptor_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(layout.fragment_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(layout.empty_set_layout, nullptr);
 	}
 }
 
@@ -216,25 +218,31 @@ std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& 
 }
 
 bool PipelineLibraries::SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native,
-                                           vk::PipelineLayout layout) {
+                                           const PartLayouts& layouts) {
 	if (native) return false;
 	std::lock_guard lock(m_mutex);
 	if (!LibraryStateRequested(m_parts[static_cast<uint32_t>(PipelineLibraryPart::PreRasterization)],
-	                           m_parts[static_cast<uint32_t>(PipelineLibraryPart::FragmentShader)], key, stages, layout))
+	                           m_parts[static_cast<uint32_t>(PipelineLibraryPart::FragmentShader)], key, stages,
+	                           layouts.pre_rasterization, layouts.fragment))
 		return false;
 	m_ahead_covered.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
 
-vk::PipelineLayout PipelineLibraries::LibraryLayout(const std::string& key, const GraphicsPipelineKey& pipeline_key,
-                                                    const Stages& stages, bool native) {
+vk::PipelineLayout PipelineLibraries::LibraryLayout(PipelineLibraryPart part, const Stages& stages, bool native) {
+	auto            key = GraphicsLibraryLayoutKey(stages, native, part);
 	std::lock_guard lock(m_mutex);
-	auto [layout, inserted] = m_layouts.try_emplace(key);
+	auto [layout, inserted] = m_layouts.try_emplace(std::move(key));
 	if (inserted) {
 		layout->second.native_bindings = native;
-		CreateGraphicsPipelineLayout(m_graphics, layout->second, pipeline_key, stages);
+		CreateGraphicsLibraryLayout(m_graphics, layout->second, stages, part);
 	}
 	return layout->second.pipeline_layout;
+}
+
+PipelineLibraries::PartLayouts PipelineLibraries::Layouts(const Stages& stages, bool native) {
+	return {.pre_rasterization = LibraryLayout(PipelineLibraryPart::PreRasterization, stages, native),
+	        .fragment          = LibraryLayout(PipelineLibraryPart::FragmentShader, stages, native)};
 }
 
 std::shared_ptr<PipelineLibraries::Library> PipelineLibraries::Request(
@@ -432,21 +440,22 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 	if (!Eligible(stages) || pipeline.pipeline_layout == nullptr) {
 		return false;
 	}
-	const bool native = pipeline.native_bindings;
-	const auto layout = LibraryLayout(GraphicsLayoutKey(stages, native), key, stages, native);
-	if (layout == nullptr) {
+	const bool native  = pipeline.native_bindings;
+	const auto layouts = Layouts(stages, native);
+	if (!layouts.Valid()) {
 		return false;
 	}
 	m_last_link.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 	m_active.store(true, std::memory_order_relaxed);
-	const auto request = [&](PipelineLibraryPart part, vk::PipelineLayout part_layout) {
-		return Request(part, PartKey(part, key, stages, layout), key, stages, native, part_layout, true, Origin::Link);
+	const auto request = [&](PipelineLibraryPart part) {
+		return Request(part, PartKey(part, key, stages, layouts.Of(part)), key, stages, native, layouts.Of(part), true,
+		               Origin::Link);
 	};
 	const bool mesh              = stages[0]->info.stage == ShaderType::Mesh;
-	const auto pre_rasterization = request(PipelineLibraryPart::PreRasterization, layout);
-	const auto fragment_shader   = request(PipelineLibraryPart::FragmentShader, layout);
-	const auto vertex_input      = mesh ? nullptr : request(PipelineLibraryPart::VertexInput, nullptr);
-	const auto fragment_output   = request(PipelineLibraryPart::FragmentOutput, nullptr);
+	const auto pre_rasterization = request(PipelineLibraryPart::PreRasterization);
+	const auto fragment_shader   = request(PipelineLibraryPart::FragmentShader);
+	const auto vertex_input      = mesh ? nullptr : request(PipelineLibraryPart::VertexInput);
+	const auto fragment_output   = request(PipelineLibraryPart::FragmentOutput);
 	if (ready_only) {
 		const bool fragment_ready      = ReadyFromCache(fragment_shader);
 		const bool pre_rasterization_ready = ReadyFromCache(pre_rasterization);
@@ -513,12 +522,13 @@ bool PipelineLibraries::Linkable(const GraphicsPipelineKey& key, const Stages& s
 	if (!Eligible(stages)) {
 		return false;
 	}
-	const auto layout = LibraryLayout(GraphicsLayoutKey(stages, false), key, stages, false);
-	if (layout == nullptr) {
+	const auto layouts = Layouts(stages, false);
+	if (!layouts.Valid()) {
 		return false;
 	}
 	const auto request = [&](PipelineLibraryPart part) {
-		return Request(part, PartKey(part, key, stages, layout), key, stages, false, layout, false, Origin::Link);
+		return Request(part, PartKey(part, key, stages, layouts.Of(part)), key, stages, false, layouts.Of(part), false,
+		               Origin::Link);
 	};
 	const auto fragment_shader         = request(PipelineLibraryPart::FragmentShader);
 	const auto pre_rasterization       = request(PipelineLibraryPart::PreRasterization);
@@ -571,15 +581,15 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 	if (!Eligible(stages)) {
 		return true;
 	}
-	const auto layout = LibraryLayout(GraphicsLayoutKey(stages, false), key, stages, false);
-	if (layout == nullptr) {
+	const auto layouts = Layouts(stages, false);
+	if (!layouts.Valid()) {
 		return true;
 	}
 	bool done = true;
 	for (const auto part: {PipelineLibraryPart::FragmentShader, PipelineLibraryPart::PreRasterization}) {
-		auto       part_key = PartKey(part, key, stages, layout);
+		auto       part_key = PartKey(part, key, stages, layouts.Of(part));
 		const auto library =
-		    Request(part, std::string(part_key), key, stages, false, layout, false, Origin::Recorded);
+		    Request(part, std::string(part_key), key, stages, false, layouts.Of(part), false, Origin::Recorded);
 		done = BuildRecorded(library, part_key, compile) && done;
 	}
 	return done;
@@ -616,12 +626,13 @@ void PipelineLibraries::Prepare(const GraphicsPipelineKey& key, const Stages& st
 	if (!Eligible(stages)) {
 		return;
 	}
-	const auto layout = LibraryLayout(GraphicsLayoutKey(stages, native), key, stages, native);
-	if (layout == nullptr || SpeculationCovered(key, stages, native, layout)) {
+	const auto layouts = Layouts(stages, native);
+	if (!layouts.Valid() || SpeculationCovered(key, stages, native, layouts)) {
 		return;
 	}
 	for (const auto part: {PipelineLibraryPart::FragmentShader, PipelineLibraryPart::PreRasterization}) {
-		(void)Request(part, PartKey(part, key, stages, layout), key, stages, native, layout, false, Origin::Ahead);
+		(void)Request(part, PartKey(part, key, stages, layouts.Of(part)), key, stages, native, layouts.Of(part), false,
+		              Origin::Ahead);
 	}
 }
 
@@ -641,16 +652,17 @@ void PipelineLibraries::PrepareNow(const GraphicsPipelineKey& key, const Stages&
 	if (!Eligible(stages)) {
 		return;
 	}
-	const auto layout = LibraryLayout(GraphicsLayoutKey(stages, native), key, stages, native);
-	if (layout == nullptr || SpeculationCovered(key, stages, native, layout)) {
+	const auto layouts = Layouts(stages, native);
+	if (!layouts.Valid() || SpeculationCovered(key, stages, native, layouts)) {
 		return;
 	}
 	const auto fragment_shader = Request(PipelineLibraryPart::FragmentShader,
-	                                     PartKey(PipelineLibraryPart::FragmentShader, key, stages, layout), key,
-	                                     stages, native, layout, false, Origin::Ahead);
-	const auto pre_rasterization = Request(PipelineLibraryPart::PreRasterization,
-	                                       PartKey(PipelineLibraryPart::PreRasterization, key, stages, layout), key,
-	                                       stages, native, layout, false, Origin::Ahead);
+	                                     PartKey(PipelineLibraryPart::FragmentShader, key, stages, layouts.fragment), key,
+	                                     stages, native, layouts.fragment, false, Origin::Ahead);
+	const auto pre_rasterization = Request(
+	    PipelineLibraryPart::PreRasterization,
+	    PartKey(PipelineLibraryPart::PreRasterization, key, stages, layouts.pre_rasterization), key, stages, native,
+	    layouts.pre_rasterization, false, Origin::Ahead);
 	BuildIfQueued(fragment_shader);
 	BuildIfQueued(pre_rasterization);
 }

@@ -33,6 +33,10 @@ enum class PipelineLibraryPart : uint32_t {
 [[nodiscard]] bool PipelineLibrariesWanted();
 
 std::string GraphicsLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native);
+std::string GraphicsLibraryLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native,
+                                     PipelineLibraryPart part);
+void        CreateGraphicsLibraryLayout(GraphicContext& graphics, PipelineCache::Pipeline& layout,
+                                        const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part);
 void       CreateGraphicsPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                         const GraphicsPipelineKey&                 key,
                                         const std::array<const ShaderModule*, 4>& stages);
@@ -65,9 +69,17 @@ void PlaceBackgroundCompileThread(bool low_priority);
 template <typename Parts>
 [[nodiscard]] bool LibraryStateRequested(const Parts& pre_rasterization, const Parts& fragment_shader,
                                          const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
+                                         vk::PipelineLayout pre_rasterization_layout, vk::PipelineLayout fragment_layout) {
+	return pre_rasterization.contains(
+	           LibraryPartKey(PipelineLibraryPart::PreRasterization, key, stages, pre_rasterization_layout)) &&
+	       fragment_shader.contains(LibraryPartKey(PipelineLibraryPart::FragmentShader, key, stages, fragment_layout));
+}
+
+template <typename Parts>
+[[nodiscard]] bool LibraryStateRequested(const Parts& pre_rasterization, const Parts& fragment_shader,
+                                         const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
                                          vk::PipelineLayout layout) {
-	return pre_rasterization.contains(LibraryPartKey(PipelineLibraryPart::PreRasterization, key, stages, layout)) &&
-	       fragment_shader.contains(LibraryPartKey(PipelineLibraryPart::FragmentShader, key, stages, layout));
+	return LibraryStateRequested(pre_rasterization, fragment_shader, key, stages, layout, layout);
 }
 
 class PipelineLibraries {
@@ -121,10 +133,20 @@ private:
 	bool                     Build(const std::shared_ptr<Library>& library, BuildMode mode = BuildMode::Compile);
 	bool                     ReadyFromCache(const std::shared_ptr<Library>& library);
 	bool                     BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile);
+	struct PartLayouts {
+		vk::PipelineLayout pre_rasterization = nullptr;
+		vk::PipelineLayout fragment          = nullptr;
+		[[nodiscard]] bool Valid() const { return pre_rasterization && fragment; }
+		[[nodiscard]] vk::PipelineLayout Of(PipelineLibraryPart part) const {
+			return part == PipelineLibraryPart::FragmentShader     ? fragment
+			       : part == PipelineLibraryPart::PreRasterization ? pre_rasterization
+			                                                       : vk::PipelineLayout {};
+		}
+	};
+	PartLayouts              Layouts(const Stages& stages, bool native);
 	bool                     SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native,
-	                                            vk::PipelineLayout layout);
-	vk::PipelineLayout       LibraryLayout(const std::string& key, const GraphicsPipelineKey& pipeline_key,
-	                                       const Stages& stages, bool native);
+	                                            const PartLayouts& layouts);
+	vk::PipelineLayout       LibraryLayout(PipelineLibraryPart part, const Stages& stages, bool native);
 	void                     Worker();
 	void                     OptimizedWorker(const std::stop_token& stop);
 

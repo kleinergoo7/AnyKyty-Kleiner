@@ -1,6 +1,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -759,9 +760,32 @@ void RecordedGenericPipelinesServeNewOutputStates() {
             "the recorded libraries served another pixel shader");
 }
 
+void FragmentResourcesMoveToTheirOwnSet() {
+    const auto module = [](uint32_t model) {
+        return std::vector<uint32_t> {
+            0x07230203u, 0x00010600u, 0u, 8u, 0u,
+            (5u << 16u) | 15u, model, 1u, 0x6e69616du, 0u,
+            (4u << 16u) | 71u, 2u, 34u, 0u,
+            (4u << 16u) | 71u, 3u, 34u, 1u,
+            (4u << 16u) | 71u, 2u, 33u, 0u,
+        };
+    };
+    const auto fragment = module(4u);
+    const auto moved = FragmentStageSpirv(fragment);
+    Require(moved.size() == fragment.size(), "a fragment module was not rewritten");
+    Require(moved[13] == FragmentDescriptorSet, "the fragment resources stayed in the pre-rasterization set");
+    Require(moved[17] == 1u, "the image heap set of a fragment module moved");
+    Require(moved[21] == 0u, "a binding number changed with the descriptor set");
+    Require(FragmentStageSpirv(module(0u)).empty(), "a vertex module was rewritten");
+    auto broken = fragment;
+    broken[10] = 0u;
+    Require(FragmentStageSpirv(broken).empty(), "a malformed module was rewritten");
+}
+
 }
 
 int main() {
+    FragmentResourcesMoveToTheirOwnSet();
     HealthyPlanRoundTrips();
     ImpossibleOperandRefusesThePlan();
     ImpossibleValueOutsideInstructionsRefusesThePlan();

@@ -14,6 +14,12 @@ namespace Libs::Graphics {
 
 struct ShaderModule;
 
+inline constexpr uint32_t PreRasterizationDescriptorSet = 0;
+inline constexpr uint32_t FragmentDescriptorSet         = 2;
+
+[[nodiscard]] std::vector<uint32_t> FragmentStageSpirv(std::span<const uint32_t> code);
+[[nodiscard]] vk::ShaderModule      CompileStageSPV(std::span<const uint32_t> code, vk::Device device);
+
 class StoreFile {
 public:
 	[[nodiscard]] static std::shared_ptr<const StoreFile> Open(const std::filesystem::path& path);
