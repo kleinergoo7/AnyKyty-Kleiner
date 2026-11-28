@@ -2233,7 +2233,7 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 	m_bound_images.push_back({id, image.serial});
 }
 
-void RenderExecutor::BindRenderTarget(ImageId id) {
+TableImageRef RenderExecutor::BindRenderTarget(ImageId id) {
 	auto& image             = m_context.GetTextureCache().GetImage(id);
 	image.binding.is_target = true;
 #if defined(ANYPS5_KYTY)
@@ -2241,6 +2241,7 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 	image.target_frames[frame & 3u] = frame + 1u;
 #endif
 	m_bound_images.push_back({id, image.serial});
+	return {id, image.serial};
 }
 
 void RenderExecutor::ResetBindings() {
@@ -3178,7 +3179,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	auto& cache = m_context.GetTextureCache();
 	for (auto& target: colors) {
 		EXIT_IF(!target.image_id);
-		const auto old_image = cache.m_slot_images.try_get(target.image_id);
+		const auto old_image = target.TableImage().Get(cache.m_slot_images);
 		if (old_image == nullptr || !old_image->registered ||
 		    old_image->binding.needs_rebind) {
 			if (old_image != nullptr) {
@@ -3188,7 +3189,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			target.desc.view_info.base_level = target.guest_mip_level;
 			target.desc.view_info.base_layer = target.guest_array_layer;
 			target.image_id = cache.FindImage(target.desc);
-			BindRenderTarget(target.image_id);
+			target.image_serial = BindRenderTarget(target.image_id).serial;
 		}
 	}
 	if (DrawBuffersEnabled()) {

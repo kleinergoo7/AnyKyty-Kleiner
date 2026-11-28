@@ -149,6 +149,73 @@ void CheckRebind(GraphicContext& graphics, uint64_t base, bool table) {
 	Require(!kept.binding.is_bound, std::string(path) + ": the replacement binding was not reset");
 }
 
+void CheckColorTargetRebind(GraphicContext& graphics, uint64_t base) {
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures  = renderer.GetTextureCache();
+	auto& executor  = renderer.GetRenderExecutor();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	ShaderModule plain;
+	plain.info.stage = ShaderType::Compute;
+	plain.info.info.images.push_back(SampledImage());
+	const ShaderRecompiler::IR::ResourceSnapshot texture {.images = {LinearTexture(base, 0)}};
+	const ShaderRecompiler::IR::ResourceSnapshot mipmapped {.images = {LinearTexture(base, 1)}};
+	const ShaderRecompiler::IR::ResourceSnapshot unrelated {
+	    .images = {LinearTexture(base + CaseBytes / 2, 0)}};
+	const ShaderStageRuntime texture_stage {&plain, &texture};
+	const ShaderStageRuntime mipmapped_stage {&plain, &mipmapped};
+	const ShaderStageRuntime unrelated_stage {&plain, &unrelated};
+	PreparedBindings first;
+	PreparedBindings second;
+	PreparedBindings third;
+
+	executor.PrepareBindings(texture_stage, first);
+	RenderColorInfo target;
+	target.desc                 = first.images.at(0).desc;
+	target.desc.type            = TextureCache::BindingType::RenderTarget;
+	target.desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+	target.image_id             = textures.FindImage(target.desc);
+	Require(static_cast<bool>(target.image_id), "color target: the target was not resolved");
+	target.image_serial = textures.GetImage(target.image_id).serial;
+	RenderExecutorTestAccess::BindRenderTarget(executor, target.image_id);
+	const auto handed = target.image_id;
+	executor.PrepareBindings(mipmapped_stage, second);
+	Require(second.images.at(0).image_id && second.images.at(0).image_id != handed,
+	        "color target: the mipmapped image did not replace the target");
+	scheduler.Wait(scheduler.CurrentTick());
+	scheduler.PopPendingOperations();
+	auto other = std::make_unique<RenderExecutor>(renderer);
+	other->PrepareBindings(unrelated_stage, third);
+	Require(third.images.at(0).image_id == handed,
+	        "color target: the unrelated texture did not take the freed image slot");
+	const auto unrelated_binding = textures.GetImage(handed).binding;
+	Require(unrelated_binding.is_bound && !unrelated_binding.needs_rebind,
+	        "color target: the unrelated texture was not a valid binding");
+	Require(ImageViewOps::FormatsCompatible(textures.GetImage(handed).backing.format,
+	                                        target.desc.view_info.format),
+	        "color target: the unrelated image is not view compatible");
+
+	RenderExecutorTestAccess::PrepareColorTargets(executor, std::span {&target, 1});
+	Require(textures.GetImage(target.image_id).info.data.address == base,
+	        "color target: the target bound the unrelated image that took its slot");
+	Require(target.image_serial == textures.GetImage(target.image_id).serial,
+	        "color target: the target did not carry the serial of its image");
+	const auto& kept = textures.GetImage(handed);
+	Require(kept.binding.is_bound == unrelated_binding.is_bound &&
+	            kept.binding.is_target == unrelated_binding.is_target &&
+	            kept.binding.needs_rebind == unrelated_binding.needs_rebind &&
+	            kept.binding.force_general == unrelated_binding.force_general &&
+	            kept.binding.shader_write == unrelated_binding.shader_write,
+	        "color target: the refresh changed the unrelated image binding");
+	RenderExecutorTestAccess::Reset(executor);
+	Require(kept.binding.is_bound, "color target: resetting the target changed the unrelated binding");
+	RenderExecutorTestAccess::Reset(*other);
+	Require(!kept.binding.is_bound, "color target: the replacement binding was not reset");
+}
+
 }
 
 extern "C" int RunKytyStaleTextureBindingTest() {
@@ -179,6 +246,11 @@ extern "C" int RunKytyStaleTextureBindingTest() {
 		} catch (const std::exception& error) {
 			failure += failure.empty() ? error.what() : std::string("; ") + error.what();
 		}
+	}
+	try {
+		CheckColorTargetRebind(gpu.graphics, address);
+	} catch (const std::exception& error) {
+		failure += failure.empty() ? error.what() : std::string("; ") + error.what();
 	}
 	if (sceKernelMunmap(address, GuestBytes) != 0 && failure.empty()) {
 		failure = "could not unmap guest memory";

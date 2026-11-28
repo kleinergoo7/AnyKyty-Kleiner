@@ -7,6 +7,12 @@ namespace Libs::Graphics {
 
 struct RenderExecutorTestAccess {
 	static void Reset(RenderExecutor& executor) { executor.ResetBindings(); }
+	static void BindRenderTarget(RenderExecutor& executor, ImageId id) {
+		(void)executor.BindRenderTarget(id);
+	}
+	static void PrepareColorTargets(RenderExecutor& executor, std::span<RenderColorInfo> colors) {
+		executor.PrepareGraphicsBindings({}, colors);
+	}
 	static size_t RingSets(const RenderExecutor& executor, const ShaderModule& module) {
 		return executor.m_table_states.at(&module.info).ring.size();
 	}
