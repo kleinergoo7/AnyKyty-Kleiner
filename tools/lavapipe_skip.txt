@@ -32,3 +32,4 @@ kyty_shim_depth_meta_fill	same device requirement as kyty_shim_depth_target_alia
 kyty_shim_image_heap_reads_cost	a GPU timing of the heap read marks: 67 million texel fetches per run, which llvmpipe runs on the CPU for minutes and whose timings would mean nothing
 kyty_shim_generic_graphics_selectors	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_indirect_format_loads	same device requirement as kyty_shim_depth_target_alias
+kyty_shim_loop_guard_marks	same device requirement as kyty_shim_depth_target_alias

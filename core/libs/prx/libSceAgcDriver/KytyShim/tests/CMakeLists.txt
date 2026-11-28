@@ -1258,6 +1258,16 @@ add_dependencies(kyty_shim_indirect_format_loads_tests agc_frame_replay)
 add_test(NAME kyty_shim_indirect_format_loads COMMAND kyty_shim_indirect_format_loads_tests $<TARGET_FILE:agc_frame_replay>)
 set_tests_properties(kyty_shim_indirect_format_loads PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_indirect_format_loads: ok")
+add_test_executable(kyty_shim_loop_guard_marks_tests ${CMAKE_CURRENT_SOURCE_DIR}/LoopGuardMarks.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_loop_guard_marks_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_loop_guard_marks_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_loop_guard_marks_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_loop_guard_marks_tests)
+add_dependencies(kyty_shim_loop_guard_marks_tests agc_frame_replay)
+add_test(NAME kyty_shim_loop_guard_marks COMMAND kyty_shim_loop_guard_marks_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_loop_guard_marks PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_loop_guard_marks: ok")
 add_test_executable(kyty_shim_bda_load_shapes_tests ${CMAKE_CURRENT_SOURCE_DIR}/BdaLoadShapes.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_bda_load_shapes_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_include_directories(kyty_shim_bda_load_shapes_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
