@@ -10,6 +10,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -1926,6 +1927,95 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 	WalkerCompiler(plan, *plan.srt_code).Compile(values);
 }
 
+void DeferSrtWalker(ResourcePlan& plan) {
+	FindRefreshableSources(plan);
+	plan.srt_deferred = std::make_unique<std::once_flag>();
+}
+
+namespace {
+
+thread_local bool t_walker_warmer = false;
+
+struct WalkerCounters {
+	std::atomic<uint64_t> queued {0};
+	std::atomic<uint64_t> ahead {0};
+	std::atomic<uint64_t> ahead_ns {0};
+	std::atomic<uint64_t> first_use {0};
+	std::atomic<uint64_t> first_use_ns {0};
+};
+
+WalkerCounters& Counters() {
+	static WalkerCounters counters;
+	return counters;
+}
+
+uint64_t NanosecondsSince(std::chrono::steady_clock::time_point start) {
+	return static_cast<uint64_t>(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count());
+}
+
+}
+
+void ReadySrtWalker(const ResourcePlan& plan) {
+	if (plan.srt_deferred == nullptr) return;
+	std::call_once(*plan.srt_deferred, [&plan] {
+		const auto start = std::chrono::steady_clock::now();
+		auto& owner    = const_cast<ResourcePlan&>(plan);
+		owner.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow, WalkerCode());
+		WalkerCompiler(owner, *owner.srt_code).Compile({});
+		auto& counters = Counters();
+		if (t_walker_warmer) {
+			counters.ahead.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		counters.first_use.fetch_add(1, std::memory_order_relaxed);
+		counters.first_use_ns.fetch_add(NanosecondsSince(start), std::memory_order_relaxed);
+	});
+}
+
+SrtWalkerCounts ReadSrtWalkerCounts() {
+	const auto& counters = Counters();
+	return {.queued       = counters.queued.load(std::memory_order_relaxed),
+	        .ahead        = counters.ahead.load(std::memory_order_relaxed),
+	        .ahead_ns     = counters.ahead_ns.load(std::memory_order_relaxed),
+	        .first_use    = counters.first_use.load(std::memory_order_relaxed),
+	        .first_use_ns = counters.first_use_ns.load(std::memory_order_relaxed)};
+}
+
+SrtWalkerWarmer::SrtWalkerWarmer(std::vector<const ResourcePlan*> plans, size_t threads, void (*place_thread)()) {
+	std::erase_if(plans, [](const ResourcePlan* plan) { return plan == nullptr || plan->srt_deferred == nullptr; });
+	if (plans.empty()) return;
+	struct Shared {
+		std::vector<const ResourcePlan*>      plans;
+		std::atomic<size_t>                   next {0};
+		std::atomic<size_t>                   running {0};
+		std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+	};
+	auto shared = std::make_shared<Shared>();
+	shared->plans = std::move(plans);
+	threads       = std::clamp<size_t>(threads, 1, shared->plans.size());
+	shared->running.store(threads);
+	Counters().queued.fetch_add(shared->plans.size(), std::memory_order_relaxed);
+	for (size_t i = 0; i < threads; i++) {
+		m_threads.emplace_back([shared, place_thread](const std::stop_token& stop) {
+			if (place_thread != nullptr) place_thread();
+			t_walker_warmer = true;
+			for (auto index = shared->next.fetch_add(1); index < shared->plans.size() && !stop.stop_requested();
+			     index      = shared->next.fetch_add(1)) {
+				ReadySrtWalker(*shared->plans[index]);
+			}
+			t_walker_warmer = false;
+			if (shared->running.fetch_sub(1) == 1 && !stop.stop_requested()) {
+				Counters().ahead_ns.fetch_add(NanosecondsSince(shared->start), std::memory_order_relaxed);
+			}
+		});
+	}
+}
+
+SrtWalkerWarmer::~SrtWalkerWarmer() {
+	for (auto& thread: m_threads) thread.request_stop();
+}
+
 thread_local uint32_t t_plan_scratch_slot = UINT32_MAX;
 
 void UsePlanScratchSlot(uint32_t slot) {
@@ -1934,6 +2024,7 @@ void UsePlanScratchSlot(uint32_t slot) {
 }
 
 PlanScratchRef PlanScratch(const ResourcePlan& plan) {
+	ReadySrtWalker(plan);
 	if (t_plan_scratch_slot == UINT32_MAX) {
 		return {plan.srt_scratch, plan.material_keys, plan.selector_keys};
 	}
@@ -1952,6 +2043,7 @@ PlanScratchRef PlanScratch(const ResourcePlan& plan) {
 
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+	ReadySrtWalker(plan);
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	auto& scratch = PlanScratch(plan).srt_scratch;
 	flat.assign(plan.srt_reads.size(), 0u);
@@ -1998,6 +2090,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 }
 
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result) {
+	ReadySrtWalker(plan);
 	value = value.Resolve();
 	uint64_t bits = 0;
 	if (value.IsImmediate()) {

@@ -933,6 +933,7 @@ void GuestReadLog::RefreshDescriptorWords(
 			}
 			const auto& plan     = *plans[load.stage];
 			auto&       snapshot = resources[load.stage];
+			ShaderRecompiler::IR::ReadySrtWalker(plan);
 			const auto flat_word = uint64_t {load.source} * 8u + load.word;
 			if (flat_word < plan.descriptor_word_flat.size() &&
 			    plan.descriptor_word_flat[flat_word] < snapshot.flattened_srt.size()) {
@@ -2053,6 +2054,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		WarmUp(shader_store, driver_cache_restored);
 	}
 	OpenManifest();
+	WarmSrtWalkers();
 	for (uint32_t i = 0; i < CompileWorkers; i++) {
 		m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
 	}
@@ -2092,6 +2094,8 @@ void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
 }
 
 PipelineCache::~PipelineCache() {
+	m_walker_warmer.reset();
+	LogSrtWalkers("at the end of the session");
 	m_cancel_on_stop.reset();
 	CancelCompileWaits();
 	m_foreground_compile.Join();

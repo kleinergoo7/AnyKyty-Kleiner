@@ -3921,6 +3921,7 @@ void PipelineCache::ManifestProgress(bool force) {
 	            "of the {} shaders of the last session's first minute stay created",
 	            MemoryTelemetry::released_pipelines.load(std::memory_order_relaxed), m_use_order != nullptr ? m_use_order->startup : 0u);
 #endif
+	LogSrtWalkers(idle ? "when the manifest is idle" : "when the manifest stops");
 }
 
 void PipelineCache::RecordModule(const ProgramKey&                       key,

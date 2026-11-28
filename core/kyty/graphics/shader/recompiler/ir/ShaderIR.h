@@ -17,6 +17,7 @@
 #include <bit>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -1031,6 +1032,7 @@ struct ResourcePlan {
 	static constexpr uint32_t                             ThreadScratchSlots = 2;
 #endif
 	mutable std::array<std::unique_ptr<ThreadScratch>, ThreadScratchSlots> thread_scratch;
+	std::unique_ptr<std::once_flag> srt_deferred;
 };
 
 struct PlanScratchRef {

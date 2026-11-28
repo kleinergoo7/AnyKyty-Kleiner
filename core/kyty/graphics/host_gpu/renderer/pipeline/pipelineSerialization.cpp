@@ -175,6 +175,9 @@ size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::s
 				DestroyModule(entry.module);
 			}
 		}
+		Common::ParallelFor(loaded.size(), [&](size_t i) {
+			[[maybe_unused]] const auto released = std::move(loaded[i]);
+		}, Common::ParallelThreads());
 	}
 	return reusable ? bytes.size() - records.size() : 0;
 }
