@@ -1,6 +1,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLinkedStore.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -161,6 +162,82 @@ void GraphicsStageDataRoundTrips() {
     Require(reader.ok && reader.bytes.empty() && restored == layout, "stored clip-plane layout changed");
 }
 
+std::string StoreFrame(const std::vector<uint8_t>& raw) {
+    std::string compressed(ZSTD_compressBound(raw.size()), '\0');
+    const auto size = ZSTD_compress(compressed.data(), compressed.size(), raw.data(), raw.size(), 1);
+    Require(!ZSTD_isError(size), "could not encode the synthetic store frame");
+    compressed.resize(size);
+    const ShaderStoreFormat::Frame header {static_cast<uint32_t>(size), static_cast<uint32_t>(raw.size()),
+                                           XXH3_64bits(compressed.data(), size)};
+    return std::string(reinterpret_cast<const char*>(&header), sizeof(header)) + compressed;
+}
+
+void StoredShaderDataLayoutRoundTrips() {
+    Bindings layout;
+    layout.descriptor_counts[static_cast<size_t>(DescriptorBindingKind::Buffers)] = 3;
+    layout.memory_offset_dword = 2;
+    layout.stride_count = 1;
+    layout.format_count = 3;
+    layout.image_bank_count = 2;
+    layout.table_block_dwords = 4;
+    layout.clip_plane_dwords = 8;
+    Writer writer;
+    IoAll(writer, layout);
+    Reader reader {writer.bytes};
+    Bindings restored;
+    IoAll(reader, restored);
+    Require(reader.ok && reader.bytes.empty() && restored == layout && !restored.generic_graphics &&
+                restored.ImageBankDword() == layout.ImageBankDword() && restored.TableBlockDword() == layout.TableBlockDword() &&
+                restored.ShaderDataDwords() == layout.ShaderDataDwords(),
+            "a non-generic module lost the buffer formats or table positions of its shader data");
+}
+
+void LinkedComputeStoreServesStoredLayout() {
+    using namespace ShaderStoreFormat;
+
+    const std::vector<uint32_t> caller {0xbe803000u, 0xbf810000u};
+    Key key {.stage = ShaderType::Compute, .hash = XXH3_64bits(caller.data(), caller.size() * sizeof(uint32_t)),
+             .user_data_count = 4, .static_state = {5u}};
+    ShaderModule module;
+    module.function_code = {0xbf810000u};
+    module.info.stage = ShaderType::Compute;
+    module.info.shader_hash = key.hash;
+    auto& layout = module.info.bindings;
+    layout.memory_offset_dword = 28;
+    layout.format_count = 4;
+    layout.image_bank_count = 1;
+    layout.push_data_start_dword = PushData::StartFor(0, layout.ShaderDataDwords());
+    auto lost = layout;
+    lost.format_count = lost.image_bank_count = 0;
+    Require(layout.push_data_start_dword == PushData::NoStart && PushData::StartFor(0, lost.ShaderDataDwords()) == 0,
+            "the linked fixture does not depend on its stored shader data layout");
+    Writer identity;
+    IoAll(identity, key.stage, key.hash, key.user_data_count, key.static_state, layout.push_data_start_dword,
+          module.specialization);
+    identity.Raw(module.function_code.data(), module.function_code.size() * sizeof(uint32_t));
+    module.id = XXH3_64bits(identity.bytes.data(), identity.bytes.size());
+    const std::vector<uint8_t>  plan {1};
+    const std::vector<uint32_t> spirv {0x07230203u, 0x00010300u, 0u, 1u, 0u};
+    const std::vector<uint32_t> plain;
+    Writer record;
+    IoAll(record, caller, module.function_code);
+    IoStoreModule(record, key, module, plan, spirv, plain);
+    Require(!record.failure.Failed(), "could not encode a linked compute module");
+    const std::array<uint8_t, 3> header {4, 5, 6};
+    const uint32_t count = 1;
+    std::string contents = "KYTYLCS1";
+    contents.append(reinterpret_cast<const char*>(header.data()), header.size());
+    contents.append(reinterpret_cast<const char*>(&count), sizeof(count));
+    contents += StoreFrame(record.bytes);
+    std::istringstream stream(contents);
+    LinkedComputeStore store;
+    Require(store.Read(stream, header), "could not read the linked compute store");
+    const auto* entry = store.Find(key.hash, key.user_data_count, key.static_state, caller, module.function_code,
+                                   module.specialization, 0);
+    Require(entry != nullptr && entry->module.id == module.id && entry->module.info.bindings == layout,
+            "the linked compute store did not serve a module by the shader data layout it was built with");
+}
+
 void GenericStageDataRoundTrips() {
     Bindings layout;
     layout.stride_count = 3;
@@ -240,6 +317,8 @@ void TableGraphicsModuleRoundTrips() {
         auto& layout = module.info.bindings;
         layout.table_block_dwords = 2;
         layout.memory_offset_dword = 3;
+        layout.format_count = 1;
+        layout.image_bank_count = 2;
         layout.push_data_start_dword = PushData::StartFor(cursor, layout.ShaderDataDwords());
         auto& table = module.info.table_plan;
         table.slots.emplace_back().low = {TablePlan::Operand::Kind::UserData, 2};
@@ -325,19 +404,15 @@ void StoredComputeModuleSelection() {
         module.bvh = bvh;
         module.rt_mode = mode;
         module.bvh_paths = paths;
+        module.info.bindings.format_count = 2;
+        module.info.bindings.image_bank_count = 3;
         const std::vector<uint8_t> plan;
         const std::vector<uint32_t> spirv {0x07230203u, 0x00010300u, 0u, 1u, 0u};
         const std::vector<uint32_t> plain;
         Writer record;
         IoAll(record, Record::Module);
         IoStoreModule(record, key, module, plan, spirv, plain);
-        std::string compressed(ZSTD_compressBound(record.bytes.size()), '\0');
-        const auto size = ZSTD_compress(compressed.data(), compressed.size(), record.bytes.data(), record.bytes.size(), 1);
-        Require(!ZSTD_isError(size), "could not encode the synthetic store frame");
-        compressed.resize(size);
-        const Frame header {static_cast<uint32_t>(size), static_cast<uint32_t>(record.bytes.size()),
-                            XXH3_64bits(compressed.data(), size)};
-        return std::string(reinterpret_cast<const char*>(&header), sizeof(header)) + compressed;
+        return StoreFrame(record.bytes);
     };
     const std::array<uint8_t, 3> expected {1, 2, 3};
     const std::string header(reinterpret_cast<const char*>(expected.data()), expected.size());
@@ -353,6 +428,8 @@ void StoredComputeModuleSelection() {
     Require(load(header + pixel + compute, 42) && module.id == 42 && module.spirv_words == spirv.size() &&
                 spirv.size() == 5 && spirv.front() == 0x07230203u,
             "replay did not select the requested compute record");
+    Require(module.info.bindings.format_count == 2 && module.info.bindings.image_bank_count == 3,
+            "replay lost the shader data layout of the stored compute module");
     Require(!load(header + compute, 43) && error.find("not found") != std::string::npos,
             "replay accepted a missing ID");
     Require(!load(header + pixel, 17) && error.find("not a compute") != std::string::npos,
@@ -700,6 +777,7 @@ int main() {
     InstructionOutsideThePlanRefusesThePlan();
     RefusedPlanAbandonsTheStoreEntry();
     GraphicsStageDataRoundTrips();
+    StoredShaderDataLayoutRoundTrips();
     GenericStageDataRoundTrips();
     GenericSampledImageBanks();
     GenericShapeRefusalsNameTheirReason();
@@ -709,6 +787,7 @@ int main() {
     TableGraphicsModuleRoundTrips();
     NativeGraphicsRequiresExactTableStages();
     StoredComputeModuleSelection();
+    LinkedComputeStoreServesStoredLayout();
     std::puts("kyty_shim_shader_store_encode: ok");
     return 0;
 }

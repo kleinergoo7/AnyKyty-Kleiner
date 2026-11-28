@@ -1,5 +1,4 @@
 #include "graphics/guest_gpu/hardwareContext.h"
-#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -379,7 +378,6 @@ void CheckStoredLayout(IR::CompiledShaderInfo built, const char* what) {
 	IR::Reader reader {writer.bytes};
 	IR::CompiledShaderInfo restored;
 	IR::IoAll(reader, restored);
-	RestoreStoredShaderData(restored);
 	Check(!writer.failure.Failed() && reader.ok && reader.bytes.empty() && restored.bindings == built.bindings &&
 	          restored.bindings.ShaderDataDwords() == built.bindings.ShaderDataDwords(),
 	      std::string("a module read back from the shader store keeps the shader data layout of its ") + what);
