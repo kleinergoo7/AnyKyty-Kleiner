@@ -939,7 +939,7 @@ static bool AdmitMapping(std::uintptr_t address, std::size_t bytes) {
 }
 
 bool SetGpuRangeHooks(RangeHook map, RangeHook unmap, MapAdmission admit, RangeHook cancel) {
-	std::lock_guard lock(HookMutex());
+	GuestDeliveryLock lock(HookMutex());
 	if (map != nullptr && admit != nullptr) {
 		uint64_t refused = UINT64_MAX;
 		Pages().ForEachMappedRun([&](uint64_t start, uint64_t size) {
