@@ -471,7 +471,7 @@ void ImageHeap::AdmitLate(const Slots::Miss& miss) {
 	if (shape.profile != miss.profile) return;
 	uint32_t   kind    = 0;
 	const auto refusal = AdmitKey(shape, miss.words, kind);
-	if (kind == 0u) {
+	if (kind == 0u && refusal == Refusal::None) {
 		++m_stats.null_misses;
 		return;
 	}

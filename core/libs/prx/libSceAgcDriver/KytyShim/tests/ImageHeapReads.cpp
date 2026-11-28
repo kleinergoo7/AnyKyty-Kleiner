@@ -59,6 +59,29 @@ struct ImageHeapReadsTestAccess {
 	static bool Crowded(const ImageHeap& heap) { return heap.m_crowded; }
 	static void MarkRead(ImageHeap& heap, uint32_t slot) { heap.m_read_stamps.Mark(slot); }
 	static void Fill(ImageHeap& heap, CommandBuffer& command) { heap.RecordFills(command); }
+	static void AdmitLate(ImageHeap& heap, const ImageHeapSlots::Miss& miss) { heap.AdmitLate(miss); }
+	static const ImageHeap::View* ViewOf(const ImageHeap& heap, uint64_t slots) {
+		for (const auto& memory: heap.m_memories) {
+			for (const auto& view: memory->views) {
+				if (view->buffer != nullptr && view->buffer->BufferDeviceAddress() == slots) return view.get();
+			}
+		}
+		return nullptr;
+	}
+	static bool Overflowed(const ImageHeap& heap, uint64_t slots) {
+		const auto* view = ViewOf(heap, slots);
+		return view != nullptr && view->overflowed;
+	}
+	static bool LateMiss(const ImageHeap& heap, uint64_t slots, uint64_t guest, const ShaderRecompiler::IR::DescriptorValue& value,
+	                     ImageHeapSlots::Miss& miss) {
+		const auto* view = ViewOf(heap, slots);
+		if (view == nullptr) return false;
+		std::copy_n(value.dwords.begin(), miss.words.size(), miss.words.begin());
+		miss.profile = view->shape.profile;
+		miss.shape   = view->shape.id;
+		miss.guest   = guest;
+		return true;
+	}
 	static const Buffer* SlotBuffer(const ImageHeap& heap, uint64_t address) {
 		if (heap.m_null_slots != nullptr && heap.m_null_slots->BufferDeviceAddress() == address) return heap.m_null_slots.get();
 		for (const auto& memory: heap.m_memories) {
@@ -968,6 +991,16 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 		      "both shapes point at the same heap elements");
 		Check(null_words[0] == 0u && null_words[1] == 0u, "the empty slot buffer reads zero");
 	}
+	const auto late = HeapTexture(address + 0x1c000u, Prospero::BufferFormat::k11_11_10UNorm);
+	ImageHeapSlots::Miss fixed_miss {}, exact_miss {};
+	Check(Access::LateMiss(heap, fixed_view.slots, address + 32u, late, fixed_miss) &&
+	          Access::LateMiss(heap, exact_view.slots, address + 32u, late, exact_miss),
+	      "the admitted views are found for a late miss");
+	Check(!Access::Overflowed(heap, fixed_view.slots), "the fixed view is admitted before the late miss");
+	Access::AdmitLate(heap, exact_miss);
+	Check(!Access::Overflowed(heap, exact_view.slots), "a discovered view keeps a late texture of no kind as null");
+	Access::AdmitLate(heap, fixed_miss);
+	Check(Access::Overflowed(heap, fixed_view.slots), "a fixed view is refused when a texture of no kind arrives late");
 	scheduler.Finish();
 	renderer.UnmapMemory(address, bytes);
 	std::printf("%s: exact=%08x,%08x fixed=%08x,%08x\n", g_name, exact_words.empty() ? 0u : exact_words[0],
