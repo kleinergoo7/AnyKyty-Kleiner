@@ -4783,11 +4783,13 @@ size_t FindComputeVariant(const ResourcePlan& program, std::span<const ComputeVa
                           const SrtRuntime* runtime, const std::function<bool(size_t)>& ready) {
 	const auto compatible = [&](size_t index) {
 		const auto& candidate = candidates[index];
-		if (!candidate.usable || !ready(index)) return false;
+		if (!candidate.usable) return false;
 		if (runtime != nullptr)
-			return RebindComputeImages(program, *runtime, resources, specialization, *candidate.specialization, resources);
-		return rematerialize ? CanRebindComputeImages(program, specialization, *candidate.specialization, &resources)
-		                     : AlignResources(program, resources, specialization, *candidate.specialization, nullptr);
+			return CanRebindComputeImages(program, specialization, *candidate.specialization, &resources) && ready(index) &&
+			       RebindComputeImages(program, *runtime, resources, specialization, *candidate.specialization, resources);
+		return (rematerialize ? CanRebindComputeImages(program, specialization, *candidate.specialization, &resources)
+		                      : AlignResources(program, resources, specialization, *candidate.specialization, nullptr)) &&
+		       ready(index);
 	};
 	if (served < candidates.size() && compatible(served)) return served;
 	size_t best_index = SIZE_MAX;
@@ -4839,51 +4841,61 @@ static std::vector<ComputeVariantCandidate> ComputeCandidatesOf(std::span<const 
 	candidates.reserve(modules.size());
 	for (size_t index = 0; index < modules.size(); ++index) {
 		const auto& module = modules[index];
-		candidates.push_back({.specialization = module.specialization,
-		                      .usable         = index != exact && !module.shared && module.built});
+		candidates.push_back({.specialization = module.specialization, .usable = index != exact && !module.shared});
 	}
 	return candidates;
 }
 
-static std::function<bool(size_t)> ComputeReadyOf(std::span<const ComputeModuleState> modules, uint32_t push_data_cursor) {
-	return [modules, push_data_cursor](size_t index) {
-		const auto& module = modules[index];
-		if (module.push_start != PushData::StartFor(push_data_cursor, module.data_dwords)) {
-			NoteServeRefusal(ServeRefusal::Step::PushLayout);
-			return false;
+enum class ModuleReadiness : uint8_t { Unknown, NotBuilt, PushLayout, NotReady, Ready };
+
+static std::function<bool(size_t)> ComputeReadyOf(std::span<const ComputeModuleState> modules, uint32_t push_data_cursor,
+                                                  const ComputeModuleProbe* probe, std::vector<ModuleReadiness>& memo) {
+	memo.assign(modules.size(), ModuleReadiness::Unknown);
+	return [modules, push_data_cursor, probe, memo = &memo](size_t index) {
+		auto& state = (*memo)[index];
+		if (state == ModuleReadiness::Unknown) {
+			const auto& module = modules[index];
+			if (!(probe != nullptr ? probe->built(index) : module.built)) {
+				state = ModuleReadiness::NotBuilt;
+			} else if (module.push_start != PushData::StartFor(push_data_cursor, module.data_dwords)) {
+				state = ModuleReadiness::PushLayout;
+			} else {
+				state = (probe != nullptr ? probe->pipeline_ready(index) : module.pipeline_ready) ? ModuleReadiness::Ready
+				                                                                                  : ModuleReadiness::NotReady;
+			}
 		}
-		if (!module.pipeline_ready) {
-			NoteServeRefusal(ServeRefusal::Step::PipelineNotReady);
-			return false;
-		}
-		return true;
+		if (state == ModuleReadiness::PushLayout) NoteServeRefusal(ServeRefusal::Step::PushLayout);
+		if (state == ModuleReadiness::NotReady) NoteServeRefusal(ServeRefusal::Step::PipelineNotReady);
+		return state == ModuleReadiness::Ready;
 	};
 }
 
 size_t FindReadyComputeModule(const ResourcePlan& program, std::span<const ComputeModuleState> modules, size_t exact,
                               size_t served, bool calls, ResourceSnapshot& resources,
                               const ResourceSpecialization& specialization, uint32_t push_data_cursor,
-                              bool rematerialize, const SrtRuntime* runtime) {
+                              bool rematerialize, const SrtRuntime* runtime, const ComputeModuleProbe* probe) {
 	if (calls || !GenericComputeVariants()) {
 		NoteServeRefusal(calls ? ServeRefusal::Step::Calls : ServeRefusal::Step::Disabled);
 		return SIZE_MAX;
 	}
-	const auto candidates = ComputeCandidatesOf(modules, exact);
+	const auto                   candidates = ComputeCandidatesOf(modules, exact);
+	std::vector<ModuleReadiness> memo;
 	return FindComputeVariant(program, candidates, served, resources, specialization, rematerialize, runtime,
-	                          ComputeReadyOf(modules, push_data_cursor));
+	                          ComputeReadyOf(modules, push_data_cursor, probe, memo));
 }
 
 ComputeServeChoice ServeComputeDispatch(const ResourcePlan& program, std::span<const ComputeModuleState> modules,
                                         size_t exact, size_t served, bool calls, ResourceSnapshot& resources,
                                         const ResourceSpecialization& specialization, const SrtRuntime& runtime,
-                                        uint32_t push_data_cursor) {
+                                        uint32_t push_data_cursor, const ComputeModuleProbe* probe) {
 	if (calls || !GenericComputeVariants()) {
 		const ServeRefusal refusal {.step = calls ? ServeRefusal::Step::Calls : ServeRefusal::Step::Disabled};
 		return {.align = refusal, .rebind = refusal};
 	}
-	const auto candidates = ComputeCandidatesOf(modules, exact);
+	const auto                   candidates = ComputeCandidatesOf(modules, exact);
+	std::vector<ModuleReadiness> memo;
 	return ChooseComputeVariant(program, candidates, served, resources, specialization, runtime,
-	                            ComputeReadyOf(modules, push_data_cursor));
+	                            ComputeReadyOf(modules, push_data_cursor, probe, memo));
 }
 
 bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization) {

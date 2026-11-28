@@ -182,14 +182,18 @@ struct ComputeModuleState {
 	uint32_t                      data_dwords    = 0;
 	bool                          pipeline_ready = true;
 };
+struct ComputeModuleProbe {
+	std::function<bool(size_t)> built;
+	std::function<bool(size_t)> pipeline_ready;
+};
 size_t FindReadyComputeModule(const ResourcePlan& program, std::span<const ComputeModuleState> modules, size_t exact,
                               size_t served, bool calls, ResourceSnapshot& resources,
                               const ResourceSpecialization& specialization, uint32_t push_data_cursor,
-                              bool rematerialize, const SrtRuntime* runtime);
+                              bool rematerialize, const SrtRuntime* runtime, const ComputeModuleProbe* probe = nullptr);
 ComputeServeChoice ServeComputeDispatch(const ResourcePlan& program, std::span<const ComputeModuleState> modules,
                                         size_t exact, size_t served, bool calls, ResourceSnapshot& resources,
                                         const ResourceSpecialization& specialization, const SrtRuntime& runtime,
-                                        uint32_t push_data_cursor);
+                                        uint32_t push_data_cursor, const ComputeModuleProbe* probe = nullptr);
 bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization);
 bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                          const ResourceSpecialization&                       specialization,

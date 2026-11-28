@@ -767,7 +767,8 @@ private:
 	bool ComputePipelineReady(const ShaderModule& module, bool ahead = false);
 	static bool CanCoverEmptyComputePipeline(const ShaderModule& empty, const ShaderModule& populated);
 	void NoteInstalledComputeReady(uint64_t module_id, const Pipeline& pipeline);
-	std::vector<ShaderRecompiler::IR::ComputeModuleState> ComputeModuleStates(const Program& program, bool ahead);
+	std::vector<ShaderRecompiler::IR::ComputeModuleState> ComputeModuleStates(const Program& program);
+	ShaderRecompiler::IR::ComputeModuleProbe ComputeModuleProbeOf(const Program& program, bool ahead);
 	size_t FindReadyComputeVariant(const Program& program, ShaderRecompiler::IR::ResourceSnapshot& resources,
 	                               const ShaderRecompiler::IR::ResourceSpecialization& specialization,
 	                               uint32_t push_data_cursor, const ShaderModule* exact, bool ahead,

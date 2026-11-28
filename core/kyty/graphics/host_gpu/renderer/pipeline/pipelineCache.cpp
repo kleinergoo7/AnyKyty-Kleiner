@@ -1439,20 +1439,24 @@ std::string DescribeComputeServeMiss(const ComputeServeMiss& miss) {
 	return text;
 }
 
-std::vector<ShaderRecompiler::IR::ComputeModuleState> PipelineCache::ComputeModuleStates(const Program& program,
-                                                                                         bool ahead) {
+std::vector<ShaderRecompiler::IR::ComputeModuleState> PipelineCache::ComputeModuleStates(const Program& program) {
 	std::vector<ShaderRecompiler::IR::ComputeModuleState> states;
 	states.reserve(program.modules.size());
 	for (const auto& module: program.modules) {
 		const auto& layout = module.info.bindings;
 		states.push_back({.specialization = &module.specialization,
-		                  .built          = HasShaderModule(module),
 		                  .shared         = module.shared_variant,
 		                  .push_start     = layout.push_data_start_dword,
-		                  .data_dwords    = layout.ShaderDataDwords(),
-		                  .pipeline_ready = ComputePipelineReady(module, ahead)});
+		                  .data_dwords    = layout.ShaderDataDwords()});
 	}
 	return states;
+}
+
+ShaderRecompiler::IR::ComputeModuleProbe PipelineCache::ComputeModuleProbeOf(const Program& program, bool ahead) {
+	return {.built          = [&program](size_t index) { return HasShaderModule(program.modules[index]); },
+	        .pipeline_ready = [this, &program, ahead](size_t index) {
+		        return ComputePipelineReady(program.modules[index], ahead);
+	        }};
 }
 
 size_t PipelineCache::FindReadyComputeVariant(const Program& program,
@@ -1460,14 +1464,15 @@ size_t PipelineCache::FindReadyComputeVariant(const Program& program,
                                               const ShaderRecompiler::IR::ResourceSpecialization& specialization,
                                               uint32_t push_data_cursor, const ShaderModule* exact, bool ahead,
                                               bool rematerialize, const ShaderRecompiler::IR::SrtRuntime* runtime) {
-	const auto states = ComputeModuleStates(program, ahead);
+	const auto states = ComputeModuleStates(program);
+	const auto probe  = ComputeModuleProbeOf(program, ahead);
 	size_t exact_index = SIZE_MAX;
 	for (size_t index = 0; exact != nullptr && index < program.modules.size(); ++index) {
 		if (&program.modules[index] == exact) exact_index = index;
 	}
 	return ShaderRecompiler::IR::FindReadyComputeModule(program.resource_plan, states, exact_index, program.served_module,
 	                                                    program.call_source != nullptr, resources, specialization,
-	                                                    push_data_cursor, rematerialize, runtime);
+	                                                    push_data_cursor, rematerialize, runtime, &probe);
 }
 
 ShaderModule* PipelineCache::ServeComputeVariant(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
@@ -1488,14 +1493,16 @@ ShaderModule* PipelineCache::ServeComputeVariant(Program& program, const ShaderR
 		}
 		return nullptr;
 	};
-	const auto states = ComputeModuleStates(program, false);
+	const auto states = ComputeModuleStates(program);
+	const auto probe  = ComputeModuleProbeOf(program, false);
 	size_t exact_index = SIZE_MAX;
 	for (size_t index = 0; exact != nullptr && index < program.modules.size(); ++index) {
 		if (&program.modules[index] == exact) exact_index = index;
 	}
 	const auto choice = ShaderRecompiler::IR::ServeComputeDispatch(plan, states, exact_index, program.served_module,
 	                                                               program.call_source != nullptr, program.resources,
-	                                                               program.specialization, runtime, push_data_cursor);
+	                                                               program.specialization, runtime, push_data_cursor,
+	                                                               &probe);
 	if (choice.index == SIZE_MAX) return unserved(choice.align, choice.rebind);
 	const auto best_index = choice.index;
 	auto* best = &program.modules[best_index];

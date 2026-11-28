@@ -143,7 +143,7 @@ struct Materialized {
 };
 
 Materialized Materialize(const IR::ResourcePlan& plan, const std::vector<Texture>& table,
-                         uint32_t stride = 0, uint32_t bounds = 3) {
+                         uint32_t stride = 0, uint32_t bounds = 3, std::array<uint32_t, 16>* kept = nullptr) {
 	std::fill_n(g_guest, GuestBytes / 4u, 0u);
 	for (uint32_t entry = 0; entry < table.size(); ++entry) {
 		for (uint32_t word = 0; word < 8u; ++word) Poke(TableAddress + entry * 32u + word * 4u, table[entry][word]);
@@ -161,7 +161,39 @@ Materialized Materialize(const IR::ResourcePlan& plan, const std::vector<Texture
 	const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
 	Materialized         result;
 	result.ok = IR::MaterializeResources(plan, runtime, result.snapshot, result.specialization);
+	if (kept != nullptr) *kept = user_data;
 	return result;
+}
+
+void LazyReadiness(const IR::ResourcePlan& plan, const IR::ResourceSpecialization& floats,
+                   const IR::ResourceSpecialization& widened, const Texture& a, const Texture& c, bool on) {
+	std::array<uint32_t, 16> user_data {};
+	const auto live = Materialize(plan, {a, c}, 0, 3, &user_data);
+	if (!live.ok) return;
+	const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
+	const auto           start = IR::PushData::StartFor(0u, 0u);
+	const std::array<IR::ComputeModuleState, 2> modules {{{.specialization = &floats, .push_start = start},
+	                                                       {.specialization = &widened, .push_start = start}}};
+	std::array<int, 2> asked {};
+	bool               ready = true;
+	const IR::ComputeModuleProbe probe {.built          = [](size_t) { return true; },
+	                                    .pipeline_ready = [&](size_t index) {
+		                                    ++asked[index];
+		                                    return ready;
+	                                    }};
+	auto resources = live.snapshot;
+	auto choice = IR::ServeComputeDispatch(plan, modules, SIZE_MAX, SIZE_MAX, false, resources, live.specialization,
+	                                       runtime, 0u, &probe);
+	Check(choice.index == (on ? 1u : SIZE_MAX), "the widened module serves the Uint dispatch");
+	Check(asked[0] == 0, "a module that cannot hold the dispatch is never asked whether its pipeline is ready");
+	Check(asked[1] == (on ? 1 : 0), "the module that holds the dispatch is asked once");
+	ready     = false;
+	asked     = {};
+	resources = live.snapshot;
+	choice = IR::ServeComputeDispatch(plan, modules, SIZE_MAX, SIZE_MAX, false, resources, live.specialization, runtime,
+	                                  0u, &probe);
+	Check(choice.index == SIZE_MAX, "a module still compiling does not serve");
+	Check(asked[0] == 0 && asked[1] == (on ? 1 : 0), "a module still compiling is asked once per dispatch");
 }
 
 uint32_t ChildFor(const IR::ResourceSpecialization& specialization, const IR::ResourceSnapshot& snapshot,
@@ -672,6 +704,7 @@ void Generic(bool on) {
 	}
 	Check(IR::AlignResources(plan, plain.snapshot, plain.specialization, widened, nullptr),
 	      "the widened module serves the plain shape");
+	LazyReadiness(plan, floats.specialization, widened, a, c, on);
 }
 
 }
