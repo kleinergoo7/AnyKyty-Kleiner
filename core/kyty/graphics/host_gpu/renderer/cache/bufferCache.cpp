@@ -3242,15 +3242,18 @@ void BufferCache::TickGuestMirror() {
 	    stats.requests != 0 ? static_cast<double>(stats.request_ns) / 1e6 / static_cast<double>(stats.requests) : 0.0,
 	    static_cast<double>(stats.request_longest_ns) / 1e6));
 	if (m_host_view->Enabled()) {
-		const auto host = m_host_view->Totals();
+		const auto host                     = m_host_view->Totals();
+		const auto holes                    = m_host_view->TakeHoleChecks();
 		::Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-host-view] {} imports of guest memory ({:.1f} MiB), {} refused; {} unmaps waited for the GPU; {:.1f} MiB "
 		    "copied in command order into blocks bound behind a dispatch that stores by device address; {:.1f} MiB of mapped "
 		    "memory without an import bound for the dispatches whose reach is not known; {} shader accesses went to guest "
-		    "memory through an import ({:.2f} per frame)\n",
+		    "memory through an import ({:.2f} per frame); {} unimported holes checked for populated pages, {} kept "
+		    "unchecked, {} of them only by the block counts of their own backing file\n",
 		    host.imports, static_cast<double>(host.bytes) / static_cast<double>(MiB), host.refused, host.waits,
 		    static_cast<double>(host.ordered) / static_cast<double>(MiB),
-		    static_cast<double>(m_unimported_bytes) / static_cast<double>(MiB), m_host_accesses, per(m_host_accesses)));
+		    static_cast<double>(m_unimported_bytes) / static_cast<double>(MiB), m_host_accesses, per(m_host_accesses),
+		    holes.checked, holes.kept, holes.kept_by_file));
 		m_host_accesses = 0;
 		if (!m_host_access_read) {
 			if (!m_host_access_download) {
