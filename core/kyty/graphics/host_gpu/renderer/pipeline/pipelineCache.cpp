@@ -1477,7 +1477,6 @@ size_t PipelineCache::FindReadyComputeVariant(const Program& program,
 
 ShaderModule* PipelineCache::ServeComputeVariant(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  uint32_t push_data_cursor, const ShaderModule* exact) {
-	using Step = ShaderRecompiler::IR::ServeRefusal::Step;
 	ShaderRecompiler::IR::ClearServeRefusal();
 	t_compute_serve_miss = {};
 	const auto& plan = program.resource_plan;
