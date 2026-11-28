@@ -3498,21 +3498,47 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	return MaterializeResourcesForViews(program, runtime, snapshot, specialization, {});
 }
 
+static bool StoresAtRunTimeFormat(const Format::BufferFormatInfo& format) {
+	if (format.component_count == 0u || format.packed_bitfield || format.byte_size == 0u) return false;
+	const auto bits = format.component_bits[0];
+	if (bits != 8u && bits != 16u && bits != 32u) return false;
+	for (uint32_t component = 1; component < format.component_count; ++component)
+		if (format.component_bits[component] != bits) return false;
+	switch (format.type) {
+		case Format::ComponentType::Uint:
+		case Format::ComponentType::Sint:
+		case Format::ComponentType::Uscaled:
+		case Format::ComponentType::Sscaled: return true;
+		case Format::ComponentType::Float: return bits != 8u;
+		case Format::ComponentType::Unorm:
+		case Format::ComponentType::Snorm: return bits != 32u;
+		default: return false;
+	}
+}
+
+static bool WholeWordFormattedAccesses(const ResourcePlan& plan, uint32_t index) {
+	return std::ranges::none_of(plan.memory_info, [&](const MemoryInfo& mem) {
+		return mem.kind == ResourceKind::Buffer && mem.resource == index && mem.formatted && !mem.typed &&
+		       mem.data_bits != 32u;
+	});
+}
+
 static bool ReadFallbackBufferFormat(const ResourcePlan& plan, const ResourceSnapshot& snapshot, uint32_t index,
                                      ResourceSpecialization::Buffer& buffer) {
 	if (!DirectBufferSlot(plan, index, buffer) || index >= snapshot.buffers.size() ||
 	    index >= plan.buffer_vector_access.size() || !plan.buffer_vector_access[index]) return false;
 	const auto& resource = plan.info.buffers[index];
-	if (!resource.formatted || resource.written || resource.atomic || resource.scalar ||
-	    (buffer.packed_stride & (1u << 14u)) != 0u) return false;
+	if (!resource.formatted || resource.atomic || resource.scalar || (buffer.packed_stride & (1u << 14u)) != 0u ||
+	    (resource.written && !WholeWordFormattedAccesses(plan, index))) return false;
 	ShaderBufferResource descriptor;
 	if (!DecodeBufferDescriptor(snapshot.buffers[index], descriptor) ||
 	    ((descriptor.Base48() | descriptor.GetSize()) & 3u) != 0u ||
 	    (buffer.zero_stride_oob && descriptor.NumRecords() != 0u)) return false;
 	const auto format = Format::GetFormatInfo(descriptor.Format());
 	if (descriptor.NumRecords() != 0u && format.type == Format::ComponentType::Unknown) return false;
+	if (resource.written && descriptor.NumRecords() != 0u && !StoresAtRunTimeFormat(format)) return false;
 	const auto components = FormattedReadComponents(plan, index);
-	if (!components) return false;
+	if (!components && (!resource.written || resource.read)) return false;
 	if (format.type != Format::ComponentType::Unknown) {
 		for (uint32_t i = 0; i < 4; ++i) {
 			if ((components & (1u << i)) != 0 &&
@@ -4807,7 +4833,7 @@ bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecializat
 		if (image.heap || image.table_capacity != 0u || DenseRoot(image, i)) return true;
 	}
 	return std::ranges::any_of(program.info.buffers, [](const BufferResource& buffer) {
-		return buffer.formatted && !buffer.written && !buffer.atomic && !buffer.scalar;
+		return buffer.formatted && !buffer.atomic && !buffer.scalar;
 	});
 }
 

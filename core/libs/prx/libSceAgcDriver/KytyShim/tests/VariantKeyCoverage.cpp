@@ -582,13 +582,29 @@ void FallbackBufferForms() {
 	const std::array<const IR::ResourceSpecialization*, 1> known {&recorded.specialization};
 
 	const auto alone = Fallback(plan, unbound, {});
-	Check(alone.ok && (alone.specialization.buffers[1].zero_stride_oob || alone.specialization.buffers[1].scalar_empty),
-	      "buffer forms: without the recorded forms, a fallback built while the written buffer is unbound keys it empty");
-	Check(alone.ok && !Serves(plan, bound, alone.specialization) && RefusedAt(IR::ServeRefusal::Step::Buffer, 1),
+	Check(alone.ok && (alone.specialization.buffers[1].packed_stride & IR::RuntimeBufferFormat) != 0u &&
+	          Serves(plan, bound, alone.specialization) && Serves(plan, unbound, alone.specialization),
+	      "buffer forms: a written buffer of whole-word accesses takes its format at run time, bound or unbound");
+	const BufferDispatch floats_written(index, MakeSharp(TargetAddress, Records, 3, 4,
+	                                                     static_cast<uint32_t>(Prospero::BufferFormat::k32Float)));
+	Check(alone.ok && Serves(plan, floats_written, alone.specialization),
+	      "buffer forms: that fallback serves the written buffer bound in another format");
+
+	auto half_plan = BufferFormsPlan();
+	half_plan.memory_info.push_back(
+	    {.kind = IR::ResourceKind::Buffer, .resource = 1, .data_bits = 16, .formatted = true});
+	const auto half_recorded = Natural(half_plan, bound);
+	Check(half_recorded.ok, "buffer forms: a dispatch that writes the 16-bit stored buffer is recorded");
+	if (!half_recorded.ok) return;
+	const std::array<const IR::ResourceSpecialization*, 1> half_known {&half_recorded.specialization};
+	const auto half_alone = Fallback(half_plan, unbound, {});
+	Check(half_alone.ok && (half_alone.specialization.buffers[1].zero_stride_oob || half_alone.specialization.buffers[1].scalar_empty),
+	      "buffer forms: without the recorded forms, a fallback built while a 16-bit stored buffer is unbound keys it empty");
+	Check(half_alone.ok && !Serves(half_plan, bound, half_alone.specialization) && RefusedAt(IR::ServeRefusal::Step::Buffer, 1),
 	      "buffer forms: that fallback refuses the dispatch that binds the written buffer, at buffer slot 1");
 
-	const auto from_unbound = Fallback(plan, unbound, known);
-	const auto from_bound   = Fallback(plan, bound, known);
+	const auto from_unbound = Fallback(half_plan, unbound, half_known);
+	const auto from_bound   = Fallback(half_plan, bound, half_known);
 	Check(from_unbound.ok && from_bound.ok, "buffer forms: both fallbacks materialize");
 	if (!from_unbound.ok || !from_bound.ok) return;
 	const auto& taken = from_unbound.specialization.buffers[1];
@@ -597,20 +613,23 @@ void FallbackBufferForms() {
 	      "buffer forms: the fallback takes the form the program writes the buffer with");
 	Check(from_unbound.specialization == from_bound.specialization,
 	      "buffer forms: the fallback built while the written buffer is unbound is the one built while it is bound");
-	Check(Serves(plan, bound, from_unbound.specialization) && Serves(plan, unbound, from_unbound.specialization),
+	Check(Serves(half_plan, bound, from_unbound.specialization) && Serves(half_plan, unbound, from_unbound.specialization),
 	      "buffer forms: the fallback serves the written buffer bound and unbound");
 
 	const auto           odd_index = MakeSharp(SourceAddress, Records - 1u, 3, 2, Format16UInt);
 	const BufferDispatch odd_bound(odd_index, written);
 	const BufferDispatch odd_unbound(odd_index, Sharp {});
-	const auto&          narrow = from_unbound.specialization.buffers[0];
+	const auto           from_even = Fallback(plan, bound, known);
+	Check(from_even.ok, "buffer forms: the fallback of an even number of 16-bit elements materializes");
+	if (!from_even.ok) return;
+	const auto&          narrow = from_even.specialization.buffers[0];
 	Check((narrow.packed_stride & IR::RuntimeBufferFormat) == 0u && narrow.descriptor_format == Prospero::BufferFormat::k16UInt &&
 	          IR::HasRuntimeStride(narrow.packed_stride),
 	      "buffer forms: a 16-bit buffer the program always binds in one format keeps it, with its stride read at run time");
 	const auto from_odd = Fallback(plan, odd_bound, known);
-	Check(from_odd.ok && from_odd.specialization == from_unbound.specialization,
+	Check(from_odd.ok && from_odd.specialization == from_even.specialization,
 	      "buffer forms: the fallback built for an odd number of 16-bit elements is the one built for an even number");
-	Check(Serves(plan, odd_bound, from_unbound.specialization) && Serves(plan, odd_unbound, from_unbound.specialization),
+	Check(Serves(plan, odd_bound, from_even.specialization) && Serves(plan, odd_unbound, from_even.specialization),
 	      "buffer forms: the fallback serves a 16-bit buffer that ends inside a dword");
 
 	const BufferDispatch floats(MakeSharp(SourceAddress, Records, 3, 4, static_cast<uint32_t>(Prospero::BufferFormat::k32Float)),
