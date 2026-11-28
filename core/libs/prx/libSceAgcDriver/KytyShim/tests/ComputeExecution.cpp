@@ -1368,6 +1368,415 @@ void FloatMinMaxLowering(const Gpu& gpu) {
 	            *exact ? "give" : "do not give", Levels[static_cast<size_t>(level)]);
 }
 
+namespace PortedOpcodeCases {
+
+struct OpcodeProgram {
+	const char* name;
+	std::vector<uint32_t> code;
+	std::vector<uint32_t> initial;
+	std::vector<uint32_t> expected;
+	uint32_t threads = 1;
+	uint32_t wave_size = HostSubgroup;
+};
+
+constexpr uint32_t InlineU32(uint32_t value) { return 128u + value; }
+constexpr uint32_t Vgpr(uint32_t reg) { return 256u + reg; }
+
+constexpr uint32_t EncodeSop1(uint32_t opcode, uint32_t dst, uint32_t source) {
+	return 0xbe800000u | (dst << 16u) | (opcode << 8u) | source;
+}
+
+constexpr uint32_t EncodeSMovB32(uint32_t dst, uint32_t source) {
+	return EncodeSop1(0x03u, dst, source);
+}
+
+constexpr uint32_t EncodeSop2(uint32_t opcode, uint32_t dst, uint32_t left, uint32_t right) {
+	return 0x80000000u | (opcode << 23u) | (dst << 16u) | (right << 8u) | left;
+}
+
+constexpr uint32_t EncodeSopc(uint32_t opcode, uint32_t left, uint32_t right) {
+	return 0xbf000000u | (opcode << 16u) | (right << 8u) | left;
+}
+
+constexpr uint32_t EncodeSopk(uint32_t opcode, uint32_t dst, uint32_t immediate) {
+	return 0xb0000000u | (opcode << 23u) | (dst << 16u) | immediate;
+}
+
+constexpr uint32_t EncodeVop1(uint32_t opcode, uint32_t dst, uint32_t source) {
+	return 0x7e000000u | (dst << 17u) | (opcode << 9u) | source;
+}
+
+constexpr uint32_t EncodeVop1Sdwa(uint32_t source, uint32_t src_sel, uint32_t sign = 0) {
+	return source | (6u << 8u) | (src_sel << 16u) | (sign << 19u);
+}
+
+constexpr uint32_t EncodeVop2(uint32_t opcode, uint32_t dst, uint32_t left, uint32_t right) {
+	return (opcode << 25u) | (dst << 17u) | (right << 9u) | left;
+}
+
+constexpr uint32_t EncodeVop2Sdwa(uint32_t source, uint32_t sel, uint32_t negate_left = 0,
+                                  uint32_t negate_right = 0) {
+	return source | (sel << 8u) | (2u << 11u) | (sel << 16u) | (negate_left << 20u) |
+	       (sel << 24u) | (negate_right << 28u);
+}
+
+constexpr uint32_t EncodeVopc(uint32_t opcode, uint32_t left, uint32_t right) {
+	return 0x7c000000u | (opcode << 17u) | (right << 9u) | left;
+}
+
+constexpr uint32_t EncodeVopcSdwa(uint32_t source) { return 0x06060000u | source; }
+
+void AppendVop3(std::vector<uint32_t>& code, uint32_t opcode, uint32_t dst,
+                uint32_t left, uint32_t right) {
+	code.push_back(0xd4000000u | (opcode << 16u) | dst);
+	code.push_back((right << 9u) | left);
+}
+
+void AppendSMovLiteral(std::vector<uint32_t>& code, uint32_t dst, uint32_t literal) {
+	code.push_back(EncodeSMovB32(dst, 255u));
+	code.push_back(literal);
+}
+
+void AppendVMovLiteral(std::vector<uint32_t>& code, uint32_t dst, uint32_t literal) {
+	code.push_back(EncodeVop1(0x01u, dst, 255u));
+	code.push_back(literal);
+}
+
+void AppendBufferLoadDword(std::vector<uint32_t>& code, uint32_t dst, uint32_t word) {
+	code.push_back(0xe0300000u | (word * sizeof(uint32_t)));
+	code.push_back(0x80030000u | (dst << 8u));
+}
+
+void AppendStoreVgpr(std::vector<uint32_t>& code, uint32_t source, uint32_t word) {
+	code.push_back(0xe0700000u | (word * sizeof(uint32_t)));
+	code.push_back(0x80030000u | (source << 8u));
+}
+
+void AppendStoreSgpr(std::vector<uint32_t>& code, uint32_t source, uint32_t word) {
+	code.push_back(EncodeVop1(0x01u, 30u, source));
+	AppendStoreVgpr(code, 30u, word);
+}
+
+void AppendStoreSgprPair(std::vector<uint32_t>& code, uint32_t source, uint32_t word) {
+	AppendStoreSgpr(code, source, word);
+	AppendStoreSgpr(code, source + 1u, word + 1u);
+}
+
+OpcodeProgram ScalarSaveExecRemainingTwins() {
+	struct SaveExecCase {
+		uint32_t opcode;
+		bool is64;
+		uint32_t src_lo;
+		uint32_t src_hi;
+		uint32_t expected_lo;
+		uint32_t expected_hi;
+		uint32_t expected_scc;
+	};
+	constexpr uint32_t init_lo = 0x0000000cu;
+	constexpr uint32_t init_hi = 0x80000000u;
+	constexpr uint32_t src_lo = 0x00000005u;
+	constexpr uint32_t src_hi = 0x80000001u;
+	const std::array<SaveExecCase, 15> cases{{
+			{0x25u, true, src_lo, src_hi, 0x0000000du, 0x80000001u, 1u},
+			{0x26u, true, src_lo, src_hi, 0x00000009u, 0x00000001u, 1u},
+			{0x27u, true, src_lo, src_hi, 0x00000001u, 0x00000001u, 1u},
+			{0x29u, true, src_lo, src_hi, 0xfffffffbu, 0x7fffffffu, 1u},
+			{0x2au, true, src_lo, src_hi, 0xfffffff2u, 0x7ffffffeu, 1u},
+			{0x2bu, true, src_lo, src_hi, 0xfffffff6u, 0xfffffffeu, 1u},
+			{0x38u, true, src_lo, src_hi, 0xfffffffeu, 0xfffffffeu, 1u},
+			{0x3du, false, src_lo, 0u, 0x0000000du, init_hi, 1u},
+			{0x3eu, false, src_lo, 0u, 0x00000009u, init_hi, 1u},
+			{0x3fu, false, src_lo, 0u, 0x00000001u, init_hi, 1u},
+			{0x3fu, false, init_lo, 0u, 0x00000000u, init_hi, 0u},
+			{0x41u, false, src_lo, 0u, 0xfffffffbu, init_hi, 1u},
+			{0x42u, false, src_lo, 0u, 0xfffffff2u, init_hi, 1u},
+			{0x43u, false, src_lo, 0u, 0xfffffff6u, init_hi, 1u},
+			{0x45u, false, src_lo, 0u, 0xfffffffeu, init_hi, 1u},
+	}};
+
+	OpcodeProgram test {.name = "ScalarSaveExecRemainingTwins"};
+	auto& code = test.code;
+	uint32_t out = 0;
+	for (const auto& entry: cases) {
+		AppendSMovLiteral(code, 126, init_lo);
+		AppendSMovLiteral(code, 127, init_hi);
+		AppendSMovLiteral(code, 0, entry.src_lo);
+		AppendSMovLiteral(code, 1, entry.src_hi);
+		code.push_back(EncodeSop1(entry.opcode, 2, 0));
+		code.push_back(EncodeSop1(0x04, 4, 126));
+		code.push_back(EncodeSMovB32(126, InlineU32(1)));
+		code.push_back(EncodeSMovB32(127, InlineU32(0)));
+		if (entry.is64) {
+			AppendStoreSgprPair(code, 2, out);
+			AppendStoreSgprPair(code, 4, out + 2u);
+			AppendStoreSgpr(code, 253, out + 4u);
+			test.expected.insert(test.expected.end(),
+													{init_lo, init_hi, entry.expected_lo,
+														entry.expected_hi, entry.expected_scc});
+			out += 5u;
+		} else {
+			AppendStoreSgpr(code, 2, out);
+			AppendStoreSgprPair(code, 4, out + 1u);
+			AppendStoreSgpr(code, 253, out + 3u);
+			test.expected.insert(test.expected.end(),
+													{init_lo, entry.expected_lo, entry.expected_hi,
+														entry.expected_scc});
+			out += 4u;
+		}
+	}
+		test.threads = 64;
+	return test;
+}
+
+OpcodeProgram ScalarBfeI64() {
+	struct BfeCase {
+		uint64_t source;
+		uint32_t field;
+		uint64_t expected;
+		uint32_t scc;
+	};
+	constexpr std::array<BfeCase, 7> cases{{
+			{0x0123456789abcdefull, 0x000c0004u, 0xfffffffffffffcdeuLL, 1u},
+			{0x0123456789abcdefull, 0x00040000u, 0xffffffffffffffffull, 1u},
+			{0x0123456789abcdefull, 0x0008001cu, 0x0000000000000078ull, 1u},
+			{0x8000000000000000ull, 0x0001003fu, 0xffffffffffffffffull, 1u},
+			{0x8000000000000000ull, 0x00400000u, 0x8000000000000000ull, 1u},
+			{0x8000000000000000ull, 0x00400020u, 0xffffffff80000000ull, 1u},
+			{0xffffffffffffffffull, 0x00000004u, 0x0000000000000000ull, 0u},
+	}};
+	OpcodeProgram test {.name = "ScalarBfeI64"};
+	for (const auto& entry: cases) {
+		test.initial.insert(test.initial.end(),
+												{uint32_t(entry.source), uint32_t(entry.source >> 32), entry.field});
+	}
+	test.expected = test.initial;
+	auto& code = test.code;
+	for (uint32_t i = 0; i < cases.size(); ++i) {
+		const auto& entry = cases[i];
+		for (uint32_t word = 0; word < 3u; ++word) {
+			AppendBufferLoadDword(code, 1, i * 3u + word);
+			code.push_back(EncodeVop1(0x02, 8u + word, Vgpr(1)));
+		}
+		code.push_back(EncodeSop2(0x2a, 24, 8, 10));
+		code.push_back(EncodeSMovB32(26, 253));
+		const uint32_t out = static_cast<uint32_t>(test.expected.size());
+		AppendStoreSgprPair(code, 24, out);
+		AppendStoreSgpr(code, 26, out + 2u);
+		test.expected.insert(test.expected.end(),
+												{uint32_t(entry.expected), uint32_t(entry.expected >> 32), entry.scc});
+	}
+	AppendSMovLiteral(code, 10, 0x00080020u);
+	code.push_back(EncodeSop2(0x2a, 24, 255u, 10));
+	code.push_back(0x80000001u);
+	code.push_back(EncodeSMovB32(26, 253));
+	const uint32_t lit_out = static_cast<uint32_t>(test.expected.size());
+	AppendStoreSgprPair(code, 24, lit_out);
+	AppendStoreSgpr(code, 26, lit_out + 2u);
+	test.expected.insert(test.expected.end(), {0xffffffffu, 0xffffffffu, 1u});
+
+		return test;
+}
+
+OpcodeProgram ScalarConditionalMoveB32() {
+	OpcodeProgram test {.name = "ScalarConditionalMoveB32"};
+	auto& code = test.code;
+	for (uint32_t scc : {0u, 1u}) {
+		AppendSMovLiteral(code, 0, 0x13579bdfu);
+		AppendSMovLiteral(code, 2, 0xabcdef01u);
+		code.push_back(EncodeSopc(0x06, InlineU32(scc), InlineU32(1)));
+		code.push_back(EncodeSop1(0x05, 0, 2));
+		code.push_back(EncodeSop2(0x0a, 4, InlineU32(1), InlineU32(0)));
+		AppendStoreSgpr(code, 0, scc * 2);
+		AppendStoreSgpr(code, 4, scc * 2 + 1);
+	}
+		test.expected = {0x13579bdfu, 0, 0xabcdef01u, 1};
+	return test;
+}
+
+OpcodeProgram ScalarConditionalMoveImm32() {
+	struct Case {
+		uint32_t scc;
+		uint32_t imm;
+		uint32_t expected;
+	};
+	constexpr std::array<Case, 4> cases{{
+			{0u, 0x1234u, 0x13579bdfu},
+			{1u, 0x1234u, 0x00001234u},
+			{0u, 0x8001u, 0x13579bdfu},
+			{1u, 0x8001u, 0xffff8001u},
+	}};
+	OpcodeProgram test {.name = "ScalarConditionalMoveImm32"};
+	auto& code = test.code;
+	for (uint32_t i = 0; i < cases.size(); ++i) {
+		const auto& entry = cases[i];
+		AppendSMovLiteral(code, 0, 0x13579bdfu);
+		code.push_back(EncodeSopc(0x06, InlineU32(entry.scc), InlineU32(1)));
+		code.push_back(EncodeSopk(0x02, 0, entry.imm));
+		code.push_back(EncodeSop2(0x0a, 4, InlineU32(1), InlineU32(0)));
+		AppendStoreSgpr(code, 0, i * 2u);
+		AppendStoreSgpr(code, 4, i * 2u + 1u);
+		test.expected.insert(test.expected.end(), {entry.expected, entry.scc});
+	}
+		return test;
+}
+
+OpcodeProgram VectorVopcCmpxConstAndU16RemainingTwins() {
+	enum Encoding { Compact, Sdwa, Vop3 };
+	struct CompareCase {
+		uint32_t opcode;
+		Encoding encoding;
+		uint32_t lhs;
+		uint32_t rhs;
+		uint32_t expected;
+		uint32_t exec = 1;
+	};
+	const std::array<CompareCase, 18> cases{{
+			{0x10u, Compact, 0x3f800000u, 0x3f800000u, 0},
+			{0x10u, Sdwa, 0x3f800000u, 0x3f800000u, 0},
+			{0x1fu, Compact, 0x7fc00000u, 0x7fc00000u, 1},
+			{0x1fu, Vop3, 0x3f800000u, 0x3f800000u, 0, 0},
+			{0x90u, Compact, 1u, 1u, 0},
+			{0x97u, Compact, 1u, 1u, 1},
+			{0x97u, Sdwa, 1u, 1u, 0, 0},
+			{0xd0u, Compact, 1u, 1u, 0},
+			{0xd7u, Compact, 1u, 1u, 1},
+			{0xd7u, Vop3, 1u, 1u, 0, 0},
+			{0xbbu, Compact, 0xffff0005u, 0x00000005u, 1},
+			{0xbbu, Compact, 0x00000006u, 0x00000005u, 0},
+			{0xbbu, Sdwa, 0x0000ffffu, 0x00008000u, 0},
+			{0xbbu, Vop3, 0x00000001u, 0x0000ffffu, 0, 0},
+			{0xbeu, Compact, 0x00000005u, 0xffff0005u, 1},
+			{0xbeu, Compact, 0x00000004u, 0x00000005u, 0},
+			{0xbeu, Sdwa, 0x0000ffffu, 0x00000001u, 1},
+			{0xbeu, Vop3, 0x0000ffffu, 0x00000001u, 0, 0},
+	}};
+	constexpr uint32_t vcc_sentinel = 0x89abcdefu;
+	OpcodeProgram test {.name = "VectorVopcCmpxConstAndU16RemainingTwins"};
+	for (const auto& entry: cases) {
+		test.initial.insert(test.initial.end(), {entry.lhs, entry.rhs});
+	}
+	test.expected = test.initial;
+	auto& code = test.code;
+	for (uint32_t i = 0; i < cases.size(); ++i) {
+		const auto& entry = cases[i];
+		AppendBufferLoadDword(code, 15, i * 2u);
+		AppendBufferLoadDword(code, 1, i * 2u + 1u);
+		AppendSMovLiteral(code, 106, vcc_sentinel);
+		AppendSMovLiteral(code, 107, vcc_sentinel);
+		code.push_back(EncodeSMovB32(126, InlineU32(entry.exec)));
+		switch (entry.encoding) {
+		case Compact:
+			code.push_back(EncodeVopc(entry.opcode, Vgpr(15), 1u));
+			break;
+		case Sdwa:
+			code.push_back(EncodeVopc(entry.opcode, 249u, 1u));
+			code.push_back(EncodeVopcSdwa(15u));
+			break;
+		case Vop3:
+			AppendVop3(code, entry.opcode, 126u, Vgpr(15), Vgpr(1));
+			break;
+		}
+		code.push_back(EncodeSMovB32(20, 126));
+		code.push_back(EncodeSMovB32(21, 106));
+		code.push_back(EncodeSMovB32(126, InlineU32(1)));
+		const uint32_t out = static_cast<uint32_t>(test.initial.size()) + i * 3u;
+		AppendStoreSgprPair(code, 20, out);
+		AppendStoreSgpr(code, 107, out + 2u);
+		test.expected.insert(test.expected.end(),
+												{entry.expected, vcc_sentinel, vcc_sentinel});
+	}
+		test.wave_size = 32;
+	return test;
+}
+
+OpcodeProgram VectorVop1SdwaRemainingTwins() {
+	std::vector<uint32_t> code;
+	AppendVMovLiteral(code, 0, 0x11223344u);
+	AppendVMovLiteral(code, 1, 0x80000000u);
+	AppendVMovLiteral(code, 2, 0x000000f0u);
+
+	code.push_back(EncodeVop1(0x12, 10, 249));
+	code.push_back(EncodeVop1Sdwa(0, 5));
+	code.push_back(EncodeVop1(0x13, 11, 249));
+	code.push_back(EncodeVop1Sdwa(1, 5, 1));
+	code.push_back(EncodeVop1(0x14, 12, 249));
+	code.push_back(EncodeVop1Sdwa(1, 5, 1));
+	code.push_back(EncodeVop1(0x3b, 13, 249));
+	code.push_back(EncodeVop1Sdwa(2, 0, 1));
+	code.push_back(EncodeVop1(0x3b, 14, 249));
+	code.push_back(EncodeVop1Sdwa(2, 0));
+
+	for (uint32_t i = 0; i < 5u; ++i) {
+		AppendStoreVgpr(code, 10u + i, i);
+	}
+
+	return {"VectorVop1SdwaRemainingTwins", std::move(code), {},
+					{0x41880000u, 0x437f0000u, 0x437f0000u, 28u, 24u}};
+}
+
+OpcodeProgram VectorVop2SdwaRemainingTwins() {
+	std::vector<uint32_t> code;
+	AppendVMovLiteral(code, 0, 0x3fc00000u);
+	AppendVMovLiteral(code, 1, 0x40800000u);
+	AppendVMovLiteral(code, 2, 0x12340010u);
+	AppendVMovLiteral(code, 3, 0x56780003u);
+	AppendVMovLiteral(code, 13, 0xaaaa0000u);
+	AppendVMovLiteral(code, 14, 0xbbbb0000u);
+
+	code.push_back(EncodeVop2(0x05, 10, 249, 1));
+	code.push_back(EncodeVop2Sdwa(0, 6, 0, 1));
+	code.push_back(EncodeVop2(0x0f, 11, 249, 1));
+	code.push_back(EncodeVop2Sdwa(0, 6, 1, 0));
+	code.push_back(EncodeVop2(0x10, 12, 249, 1));
+	code.push_back(EncodeVop2Sdwa(0, 6, 0, 1));
+
+	code.push_back(EncodeVopc(0xc2, Vgpr(2), 2));
+	code.push_back(EncodeVop2(0x29, 13, 249, 3));
+	code.push_back(EncodeVop2Sdwa(2, 4));
+	code.push_back(EncodeSMovB32(20, 106));
+
+	code.push_back(EncodeVopc(0xc2, Vgpr(2), 2));
+	code.push_back(EncodeVop2(0x2a, 14, 249, 3));
+	code.push_back(EncodeVop2Sdwa(2, 4));
+	code.push_back(EncodeSMovB32(21, 106));
+
+	for (uint32_t i = 0; i < 5u; ++i) {
+		AppendStoreVgpr(code, 10u + i, i);
+	}
+	AppendStoreSgprPair(code, 20, 5);
+
+	OpcodeProgram test {.name = "VectorVop2SdwaRemainingTwins"};
+	test.code = std::move(code);
+	test.expected = {0xc0b00000u, 0xbfc00000u, 0x3fc00000u, 0xaaaa000cu,
+									0xbbbbfff2u, 0u,          1u};
+	test.wave_size = 32;
+	return test;
+}
+
+}
+
+void PortedOpcodeValues(const Gpu& gpu) {
+	using namespace PortedOpcodeCases;
+	for (const auto make: {ScalarSaveExecRemainingTwins, ScalarBfeI64, ScalarConditionalMoveB32,
+	                       ScalarConditionalMoveImm32, VectorVopcCmpxConstAndU16RemainingTwins,
+	                       VectorVop1SdwaRemainingTwins, VectorVop2SdwaRemainingTwins}) {
+		auto test = make();
+		test.code.push_back(0xbf810000u);
+		alignas(256) std::array<uint32_t, 128> output;
+		output.fill(0xdeadbeefu);
+		Require(test.expected.size() <= output.size(), std::string(test.name) + ": output buffer is too small");
+		std::ranges::copy(test.initial, output.begin());
+		Dispatch dispatch {.name = test.name, .code = test.code, .threads = test.threads, .wave_size = test.wave_size};
+		const auto descriptor = BufferDescriptor(output.data(), sizeof(output), 0, 0x30014000u | 0xfacu);
+		std::ranges::copy(descriptor, dispatch.user_data.begin() + 12);
+		Require(Run(gpu, dispatch), std::string(test.name) + ": dispatch did not run");
+		for (size_t i = 0; i < test.expected.size(); ++i) {
+			Check(output[i] == test.expected[i], std::string(test.name) + ": dword " +
+			      std::to_string(i) + " is " + Hex(output[i]) + ", expected " + Hex(test.expected[i]));
+		}
+	}
+}
+
 }
 
 void RuntimeFormatStores(const Gpu& gpu) {
@@ -1417,7 +1826,9 @@ int main(int argc, char** argv) {
 	auto        gpu = OpenGpu(why);
 	if (!gpu) return NoDevice(why);
 	const std::string_view test = argc == 2 ? argv[1] : "";
-	if (test == "narrow-image-atomic") {
+	if (test == "ported-opcodes") {
+		PortedOpcodeValues(*gpu);
+	} else if (test == "narrow-image-atomic") {
 		NarrowImageAtomic(*gpu);
 	} else if (test == "runtime-format-stores") {
 		RuntimeFormatStores(*gpu);

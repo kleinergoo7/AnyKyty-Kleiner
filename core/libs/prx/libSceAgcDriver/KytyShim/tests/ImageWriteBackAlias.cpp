@@ -1,3 +1,4 @@
+#include "RenderExecutorTestAccess.h"
 #include "TestVulkanDevice.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
@@ -43,6 +44,11 @@ struct TextureCacheTestAccess {
 		return cache.DownloadImageMemory(image);
 	}
 
+	static void Copy(TextureCache& cache, ImageId destination, ImageId source) {
+		Common::ScopedLock lock {cache.m_lock};
+		cache.CopyImage(destination, source);
+	}
+
 	static void CommitGpuWrite(TextureCache& cache, ImageId image) {
 		Common::ScopedLock lock {cache.m_lock};
 		cache.CommitGpuWrite(cache.m_slot_images[image]);
@@ -82,6 +88,179 @@ constexpr uint64_t MultisampleGuestBytes = 0x100000;
 constexpr uint64_t MultisampleAlignment = 0x10000;
 
 constexpr uint64_t DepthGuestBytes = 0x100000;
+
+const char* CheckSampledBcNeighbors(GraphicContext& graphics, uint64_t base) {
+	if (!graphics.physical_device.getFeatures().textureCompressionBC) {
+		return nullptr;
+	}
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures = renderer.GetTextureCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	TextureCache::ImageDesc bc {};
+	bc.info.data.address = base;
+	bc.info.pixel_format = vk::Format::eBc1RgbaUnormBlock;
+	bc.info.guest_format = Prospero::BufferFormat::kBc1UNorm;
+	bc.info.extent = vk::Extent3D {64, 64, 1};
+	bc.info.pitch = 64;
+	bc.info.resources = {4, 1};
+	bc.info.UpdateSize();
+	bc.view_info.format = bc.info.pixel_format;
+	bc.view_info.level_count = 4;
+
+	TextureCache::ImageDesc raw {};
+	raw.info.data.address = base + 0x100;
+	raw.info.pixel_format = vk::Format::eR16G16B16A16Uint;
+	raw.info.guest_format = Prospero::BufferFormat::k16_16_16_16UInt;
+	raw.info.extent = vk::Extent3D {4, 4, 1};
+	raw.info.pitch = 4;
+	raw.info.UpdateSize();
+	raw.view_info.format = raw.info.pixel_format;
+
+	const auto bc_id = textures.FindImage(bc);
+	(void)textures.FindTexture(bc_id, bc);
+	const auto raw_id = textures.FindImage(raw);
+	(void)textures.FindTexture(raw_id, raw);
+	const bool retained = textures.FindImage(bc) == bc_id && textures.FindImage(raw) == raw_id;
+	raw.type = TextureCache::BindingType::Storage;
+	raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+	(void)textures.FindImage(raw);
+	const auto reloaded_bc = textures.FindImage(bc);
+	(void)textures.InvalidateMemory(base, raw.info.data.address - base);
+	(void)textures.FindImage(raw);
+	const auto next_bc = textures.FindImage(bc);
+	raw.type = TextureCache::BindingType::Texture;
+	raw.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+	(void)textures.FindImage(raw);
+	raw.type = TextureCache::BindingType::RenderTarget;
+	raw.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+	(void)textures.FindImage(raw);
+	const bool resolved_target = textures.FindImage(bc) != next_bc;
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	if (!retained) return "sampled BC neighbors evicted each other";
+	if (reloaded_bc == bc_id) return "an overlapping BC storage request did not retire its alias";
+	if (next_bc == reloaded_bc) return "an overlapping BC storage request did not retire its CPU-dirty alias";
+	if (!resolved_target) return "an overlapping BC color target did not retire its alias";
+	return nullptr;
+}
+
+const char* CheckHtileClearBeforeRead(GraphicContext& graphics, uint64_t base) {
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures = renderer.GetTextureCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	constexpr uint32_t Width = 32;
+	constexpr uint32_t Height = 32;
+	constexpr uint32_t Layers = 3;
+	constexpr uint64_t Bytes = Width * Height * Layers * sizeof(float);
+	constexpr auto Depth = vk::ImageAspectFlagBits::eDepth;
+	constexpr auto ClearAspect = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+	constexpr uint64_t MetaOffset = 0xc000;
+	constexpr uint64_t MetaSlice = 0x400;
+	const uint64_t meta = base + MetaOffset;
+	ImageInfo info {};
+	info.data.address = base;
+	info.pixel_format = vk::Format::eD32Sfloat;
+	info.guest_format = Prospero::BufferFormat::k32Float;
+	info.extent = vk::Extent3D {Width, Height, 1};
+	info.pitch = Width;
+	info.resources = {1, Layers};
+	info.htile_initial_clear = false;
+	info.UpdateSize();
+	info.metadata.kind = ImageMetadataKind::Htile;
+	info.metadata.range = {meta, MetaSlice * Layers};
+
+	TextureCache::ImageDesc target {.info = info, .type = TextureCache::BindingType::DepthTarget};
+	target.view_info.format = info.pixel_format;
+	target.view_info.type = vk::ImageViewType::e2DArray;
+	target.view_info.aspect = Depth;
+	target.view_info.usage = ClearAspect;
+	target.view_info.layer_count = Layers;
+	const auto source = TextureCacheTestAccess::Create(textures, info);
+	(void)textures.FindDepthTarget(source, target, nullptr, {0.25f, 0});
+	auto& image = textures.GetImage(source);
+	const auto command = scheduler.Current().Handle();
+	image.Transit(image.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite, {}, command);
+	const vk::ClearDepthStencilValue prior {0.75f, 0};
+	const vk::ImageSubresourceRange range {Depth, 0, 1, 0, Layers};
+	command.clearDepthStencilImage(image.backing.image, image.TransferDstLayout(), &prior, 1, &range);
+	auto sampled = target;
+	sampled.type = TextureCache::BindingType::Texture;
+	sampled.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+	TextureDescDerivation lookup {};
+	lookup.found = {.image = {source, image.serial},
+	                .desc = sampled,
+	                .view = textures.FindTexture(source, sampled),
+	                .image_set_epoch = textures.ImageSetEpoch(),
+	                .state = ImageLookupState::Of(source, image),
+	                .valid = true};
+	auto& executor = renderer.GetRenderExecutor();
+	TextureBinding reused {};
+	const bool reusable = RenderExecutorTestAccess::ReuseTexture(executor, lookup, reused);
+	const bool marked = textures.ClearMeta({meta, MetaSlice}) &&
+	                    textures.ClearMeta({meta + 2 * MetaSlice, MetaSlice});
+	const bool precise = textures.IsMetaCleared(meta, 0) && !textures.IsMetaCleared(meta, 1) &&
+	                     textures.IsMetaCleared(meta, 1, 2);
+	const bool reused_after_clear = RenderExecutorTestAccess::ReuseTexture(executor, lookup, reused);
+	auto layers = target.view_info;
+	layers.layer_count = 2;
+	const bool loaded_mixed = textures.ConsumeHtileClear(source, layers);
+	const bool kept_other = !textures.IsMetaCleared(meta, 0, 2) && textures.IsMetaCleared(meta, 2);
+	(void)textures.FindTexture(source, sampled);
+
+	Buffer readback(graphics, scheduler, MemoryUsage::Download, 0,
+	                vk::BufferUsageFlagBits::eTransferDst, Bytes * 3);
+	const auto download = [&](Image& from, uint64_t offset) {
+		const std::array region {vk::BufferImageCopy {offset, 0, 0, {Depth, 0, 0, Layers}, {}, info.extent}};
+		from.Download(region, readback.Handle(), offset, Bytes);
+	};
+	download(image, 0);
+
+	(void)textures.FindDepthTarget(source, target, nullptr, {0.125f, 0});
+	const bool marked_view = textures.ClearMeta({meta, MetaSlice * Layers});
+	layers.base_layer = 1;
+	const bool loaded_view = textures.ConsumeHtileClear(source, layers);
+	const bool consumed_view = textures.IsMetaCleared(meta, 0) && !textures.IsMetaCleared(meta, 1, 2);
+	const bool marked_copy = textures.ClearMeta({meta, MetaSlice * Layers});
+	info.data.address += 0x10000;
+	info.metadata = {};
+	const auto destination = TextureCacheTestAccess::Create(textures, info);
+	TextureCacheTestAccess::Copy(textures, destination, source);
+	download(textures.GetImage(destination), Bytes);
+
+	(void)textures.FindDepthTarget(source, target, nullptr, {0.5f, 0});
+	const bool marked_feedback = textures.ClearMeta({meta + MetaSlice, MetaSlice});
+	const auto feedback = textures.CopyDepthForFeedback(source, {0, 1, 0, Layers}, Depth);
+	download(textures.GetImage(feedback), Bytes * 2);
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	if (!marked || !marked_view || !marked_copy || !marked_feedback) return "could not mark the HTile clear";
+	if (!reusable || reused_after_clear) return "a cached depth view ignored the pending HTile clear";
+	if (!precise || loaded_mixed || !kept_other || !loaded_view || !consumed_view) {
+		return "HTile clears covered the wrong layers";
+	}
+
+	readback.Invalidate(0, Bytes * 3);
+	const auto* pixels = reinterpret_cast<const float*>(readback.Mapped().data());
+	constexpr uint32_t Pixels = Width * Height * Layers;
+	for (uint32_t i = 0; i < Pixels; ++i) {
+		const float expected = i / (Width * Height) == 1 ? 0.75f : 0.25f;
+		if (pixels[i] != expected) return "a depth texture read stale texels after an HTile clear";
+		if (pixels[Pixels + i] != 0.125f) return "a depth copy read stale texels after an HTile clear";
+		const float expected_feedback = i / (Width * Height) == 1 ? 0.5f : 0.125f;
+		if (pixels[2 * Pixels + i] != expected_feedback) return "a depth feedback copy read stale texels";
+	}
+	return nullptr;
+}
 
 const char* CheckFilledMetaClearReachesBind(GraphicContext& graphics, uint64_t base) {
 	RenderContext renderer(graphics);
@@ -1177,6 +1356,9 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 	const auto address = reinterpret_cast<uint64_t>(guest);
 	auto failure = CheckLayerTransfers(graphics, address);
 	if (failure == nullptr) {
+		failure = CheckSampledBcNeighbors(graphics, address);
+	}
+	if (failure == nullptr) {
 		failure = CheckWriteBackOrder(graphics, address);
 	}
 	if (failure == nullptr) {
@@ -1232,6 +1414,7 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 			const auto depth_address = reinterpret_cast<uint64_t>(depth_guest);
 			failure = CheckLayeredColorClear(graphics, depth_address);
 			if (failure == nullptr) failure = CheckRepeatedDetile(graphics, depth_address);
+			if (failure == nullptr) failure = CheckHtileClearBeforeRead(graphics, depth_address);
 			if (failure == nullptr) failure = CheckFilledMetaClearReachesBind(graphics, depth_address);
 			if (sceKernelMunmap(depth_address, DepthGuestBytes) != 0 && failure == nullptr) {
 				failure = "could not unmap the depth backing";

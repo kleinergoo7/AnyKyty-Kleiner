@@ -417,9 +417,10 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 	}
 	if (expand_only) {
 		const auto& metadata = entry->desc.info.metadata;
+		const auto& view = entry->desc.view_info;
 		if (metadata.kind != ImageMetadataKind::Htile ||
 		    !m_context.GetTextureCache().IsMetaCleared(metadata.range.address,
-		                                               entry->desc.view_info.base_layer)) {
+		                                               view.base_layer, view.layer_count)) {
 			return;
 		}
 	}

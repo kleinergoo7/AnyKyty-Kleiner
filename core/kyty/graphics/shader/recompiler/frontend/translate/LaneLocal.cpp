@@ -77,9 +77,6 @@ bool ScalarDestination64(Opcode opcode) {
 		case Opcode::S_QUADMASK_B64:
 		case Opcode::S_BITREPLICATE_B64_B32:
 		case Opcode::S_GETPC_B64:
-		case Opcode::S_AND_SAVEEXEC_B64:
-		case Opcode::S_ORN2_SAVEEXEC_B64:
-		case Opcode::S_ANDN1_SAVEEXEC_B64:
 		case Opcode::S_AND_B64:
 		case Opcode::S_ANDN2_B64:
 		case Opcode::S_OR_B64:
@@ -91,16 +88,19 @@ bool ScalarDestination64(Opcode opcode) {
 		case Opcode::S_LSHL_B64:
 		case Opcode::S_LSHR_B64:
 		case Opcode::S_BFE_U64:
+		case Opcode::S_BFE_I64:
 		case Opcode::S_BFM_B64:
 		case Opcode::S_CSELECT_B64:
 		case Opcode::S_BITSET0_B64:
 		case Opcode::S_BITSET1_B64: return true;
-		default: return false;
+		default: return Decoder::SaveExecDwords(opcode) == 2;
 	}
 }
 
 bool PartialWrite(Opcode opcode) {
 	switch (opcode) {
+		case Opcode::S_CMOV_B32:
+		case Opcode::S_CMOVK_I32:
 		case Opcode::S_CMOV_B64:
 		case Opcode::S_BITSET0_B32:
 		case Opcode::S_BITSET1_B32:
@@ -123,6 +123,8 @@ bool KeepsScc(Opcode opcode) {
 	switch (opcode) {
 		case Opcode::S_MOV_B32:
 		case Opcode::S_MOV_B64:
+		case Opcode::S_CMOV_B32:
+		case Opcode::S_CMOVK_I32:
 		case Opcode::S_CMOV_B64:
 		case Opcode::S_MOVK_I32:
 		case Opcode::S_CSELECT_B32:
@@ -152,6 +154,8 @@ bool ReadsScc(Opcode opcode) {
 	switch (opcode) {
 		case Opcode::S_CSELECT_B32:
 		case Opcode::S_CSELECT_B64:
+		case Opcode::S_CMOV_B32:
+		case Opcode::S_CMOVK_I32:
 		case Opcode::S_CMOV_B64:
 		case Opcode::S_ADDC_U32:
 		case Opcode::S_SUBB_U32:
@@ -170,12 +174,6 @@ bool MaskOperation(Opcode opcode) {
 		case Opcode::S_NOT_B64:
 		case Opcode::S_WQM_B32:
 		case Opcode::S_WQM_B64:
-		case Opcode::S_AND_SAVEEXEC_B32:
-		case Opcode::S_ORN2_SAVEEXEC_B32:
-		case Opcode::S_ANDN1_SAVEEXEC_B32:
-		case Opcode::S_AND_SAVEEXEC_B64:
-		case Opcode::S_ORN2_SAVEEXEC_B64:
-		case Opcode::S_ANDN1_SAVEEXEC_B64:
 		case Opcode::S_AND_B32:
 		case Opcode::S_AND_B64:
 		case Opcode::S_ANDN2_B32:
@@ -194,20 +192,12 @@ bool MaskOperation(Opcode opcode) {
 		case Opcode::S_XNOR_B64:
 		case Opcode::S_CSELECT_B32:
 		case Opcode::S_CSELECT_B64: return true;
-		default: return false;
+		default: return Decoder::SaveExecDwords(opcode) != 0;
 	}
 }
 
 bool SaveExec(Opcode opcode) {
-	switch (opcode) {
-		case Opcode::S_AND_SAVEEXEC_B32:
-		case Opcode::S_ORN2_SAVEEXEC_B32:
-		case Opcode::S_ANDN1_SAVEEXEC_B32:
-		case Opcode::S_AND_SAVEEXEC_B64:
-		case Opcode::S_ORN2_SAVEEXEC_B64:
-		case Opcode::S_ANDN1_SAVEEXEC_B64: return true;
-		default: return false;
-	}
+	return Decoder::SaveExecDwords(opcode) != 0;
 }
 
 const char* RefusedOpcode(const Instruction& inst) {
