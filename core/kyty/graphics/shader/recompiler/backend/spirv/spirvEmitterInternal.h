@@ -203,6 +203,8 @@ struct EmitterState {
 	std::vector<BufferBounds>                       memory_bounds;
 	uint32_t                                         fault_buffer_variable   = 0;
 	std::array<uint32_t, 4>                          mirror_metadata {};
+	uint32_t                                         deferred_host_accesses = 0;
+	uint32_t                                         deferred_loop_guards   = 0;
 	uint32_t                                         bda_pointer_function    = 0;
 	bool                                             converged_calls         = false;
 	std::unordered_set<const IR::Inst*>             pair_shared;
@@ -639,6 +641,7 @@ inline constexpr auto EmitTBufferSelectF32 =
 
 bool IsSignedFormatComponent(Format::ComponentType type);
 
+uint32_t EmitUFloatToF32Bits(EmitterState& state, uint32_t raw, bool wide_value, uint32_t wide);
 uint32_t NormalizeFormatComponent(EmitterState& state, const Format::BufferFormatInfo& info,
                                   uint32_t component, uint32_t raw);
 
@@ -715,6 +718,7 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 uint32_t LoadMirrorMetadata64(EmitterState& state, uint32_t offset);
 void DeclareMirrorMetadata(EmitterState& state);
 void StoreMirrorMetadata(EmitterState& state);
+void FlushDeferredCounts(EmitterState& state);
 uint32_t EmitGuestHostAddress(EmitterState& state, uint32_t offset, uint32_t size, uint32_t extent, bool in_page);
 void DefineGetBdaPointer(EmitterState& state);
 void DefineBdaLoads(EmitterState& state);

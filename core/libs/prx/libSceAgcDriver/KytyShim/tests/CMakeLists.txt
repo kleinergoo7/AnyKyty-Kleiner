@@ -1183,7 +1183,7 @@ add_test(NAME kyty_shim_generic_compute_replay COMMAND kyty_shim_generic_compute
 set_tests_properties(kyty_shim_generic_compute_replay PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_generic_compute_replay: ok")
 add_test(NAME kyty_shim_generic_compute_replay_wide COMMAND kyty_shim_generic_compute_replay_tests $<TARGET_FILE:agc_frame_replay>)
-set_tests_properties(kyty_shim_generic_compute_replay_wide PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+set_tests_properties(kyty_shim_generic_compute_replay_wide PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE
         ENVIRONMENT "KYTY_GENERIC_COMPUTE_SPECIALIZE=0" PASS_REGULAR_EXPRESSION "kyty_shim_generic_compute_replay_wide: ok")
 if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
     add_test(NAME kyty_shim_prepared_variant_first_use COMMAND kyty_shim_generic_compute_replay_tests
@@ -1276,6 +1276,37 @@ add_dependencies(kyty_shim_indirect_buffer_stores_tests agc_frame_replay)
 add_test(NAME kyty_shim_indirect_buffer_stores COMMAND kyty_shim_indirect_buffer_stores_tests $<TARGET_FILE:agc_frame_replay>)
 set_tests_properties(kyty_shim_indirect_buffer_stores PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_indirect_buffer_stores: ok")
+add_test_executable(kyty_shim_indirect_format_loads_tests ${CMAKE_CURRENT_SOURCE_DIR}/IndirectFormatLoads.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_indirect_format_loads_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_indirect_format_loads_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_indirect_format_loads_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_indirect_format_loads_tests)
+add_dependencies(kyty_shim_indirect_format_loads_tests agc_frame_replay)
+add_test(NAME kyty_shim_indirect_format_loads COMMAND kyty_shim_indirect_format_loads_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_indirect_format_loads PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_indirect_format_loads: ok")
+add_test_executable(kyty_shim_loop_guard_marks_tests ${CMAKE_CURRENT_SOURCE_DIR}/LoopGuardMarks.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_loop_guard_marks_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_loop_guard_marks_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_loop_guard_marks_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_loop_guard_marks_tests)
+add_dependencies(kyty_shim_loop_guard_marks_tests agc_frame_replay)
+add_test(NAME kyty_shim_loop_guard_marks COMMAND kyty_shim_loop_guard_marks_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_loop_guard_marks PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_loop_guard_marks: ok")
+add_test_executable(kyty_shim_bda_load_shapes_tests ${CMAKE_CURRENT_SOURCE_DIR}/BdaLoadShapes.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_bda_load_shapes_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_bda_load_shapes_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_bda_load_shapes_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_bda_load_shapes_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_bda_load_shapes_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_bda_load_shapes COMMAND kyty_shim_bda_load_shapes_tests)
+set_tests_properties(kyty_shim_bda_load_shapes PROPERTIES TIMEOUT 60
+        PASS_REGULAR_EXPRESSION "kyty_shim_bda_load_shapes: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test_executable(kyty_shim_bda_pointer_chase_tests ${CMAKE_CURRENT_SOURCE_DIR}/BdaPointerChase.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
 target_include_directories(kyty_shim_bda_pointer_chase_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)

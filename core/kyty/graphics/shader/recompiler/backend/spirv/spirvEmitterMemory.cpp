@@ -309,11 +309,14 @@ uint32_t LoadBdaDword(ValueEmitContext& ctx, uint32_t address, bool coherent = f
 	return LoadBdaDwordIf(ctx, 0, address, coherent);
 }
 
-uint32_t LoadBdaPointerDword(ValueEmitContext& ctx, uint32_t bda, bool coherent, uint32_t missing) {
-	auto&      state   = ctx.state;
+uint32_t LoadPresentBdaDword(EmitterState& state, uint32_t bda, bool coherent, uint32_t missing) {
 	const auto present = Binary(state, spv::OpINotEqual, TypeBool(state), bda, ConstantU64(state, 0));
-	return EmitValueOrDefaultIfCondition(state, present, TypeU32(state), missing,
-	                                     [&]() { return EmitBdaPointerLoad(state, bda, coherent); });
+	const auto pointer = Select(state, TypeU64(state), present, bda, LoadMirrorMetadata64(state, BufferCache::HOST_TABLE_OFFSET));
+	return Select(state, TypeU32(state), present, EmitBdaPointerLoad(state, pointer, coherent), missing);
+}
+
+uint32_t LoadBdaPointerDword(ValueEmitContext& ctx, uint32_t bda, bool coherent, uint32_t missing) {
+	return LoadPresentBdaDword(ctx.state, bda, coherent, missing);
 }
 
 std::pair<uint32_t, uint32_t> LoadBdaCrossingDwords(ValueEmitContext& ctx, uint32_t aligned, uint32_t low,
@@ -2522,6 +2525,105 @@ IndirectFormatTable DefineIndirectFormatTable(EmitterState& state, uint32_t form
 	return table;
 }
 
+enum class IndirectConversionKind { Raw, Uscaled, Sscaled, Unorm, Snorm, Half, UFloat };
+
+IndirectConversionKind IndirectConversionKindOf(const Format::BufferFormatInfo& info) {
+	switch (info.type) {
+		case Format::ComponentType::Uscaled: return IndirectConversionKind::Uscaled;
+		case Format::ComponentType::Sscaled: return IndirectConversionKind::Sscaled;
+		case Format::ComponentType::Unorm: return IndirectConversionKind::Unorm;
+		case Format::ComponentType::Snorm: return IndirectConversionKind::Snorm;
+		case Format::ComponentType::Float:
+			return info.component_bits[0] == 32u   ? IndirectConversionKind::Raw
+			       : info.component_bits[0] == 16u ? IndirectConversionKind::Half
+			                                       : IndirectConversionKind::UFloat;
+		default: return IndirectConversionKind::Raw;
+	}
+}
+
+uint32_t EmitIndirectConversion(EmitterState& state, const std::vector<Format::BufferFormatInfo>& conversions,
+                                uint32_t conversion, uint32_t raw) {
+	using Kind = IndirectConversionKind;
+	const auto u32 = TypeU32(state), f32 = TypeF32(state);
+	std::vector<Kind> kinds;
+	for (const auto& info: conversions) kinds.push_back(IndirectConversionKindOf(info));
+	const auto uses = [&](Kind a, Kind b) { return std::ranges::any_of(kinds, [&](Kind k) { return k == a || k == b; }); };
+	uint32_t as_unsigned = 0, as_signed = 0;
+	if (uses(Kind::Uscaled, Kind::Unorm)) {
+		as_unsigned = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpConvertUToF, f32, as_unsigned, raw);
+	}
+	if (uses(Kind::Sscaled, Kind::Snorm)) {
+		as_signed = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpConvertSToF, f32, as_signed, Unary(state, spv::OpBitcast, TypeI32(state), raw));
+	}
+	const auto header = state.current_label;
+	const auto merge  = state.builder.AllocateId();
+	std::vector<uint32_t> targets(conversions.size(), merge);
+	std::vector<uint32_t> blocks;
+	uint32_t              ufloat_label = 0, wide_index = UINT32_MAX;
+	for (size_t i = 0; i < conversions.size(); i++) {
+		if (kinds[i] == Kind::Raw) continue;
+		if (kinds[i] == Kind::UFloat) {
+			if (conversions[i].component_bits[0] == 11u) wide_index = static_cast<uint32_t>(i);
+			if (ufloat_label != 0u) {
+				targets[i] = ufloat_label;
+				continue;
+			}
+			ufloat_label = state.builder.AllocateId();
+			targets[i]   = ufloat_label;
+		} else {
+			targets[i] = state.builder.AllocateId();
+		}
+		blocks.push_back(static_cast<uint32_t>(i));
+	}
+	std::vector<uint32_t> words {spv::OpSwitch, conversion, merge};
+	for (size_t i = 0; i < conversions.size(); i++) {
+		words.push_back(static_cast<uint32_t>(i));
+		words.push_back(targets[i]);
+	}
+	state.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(words);
+	std::vector<uint32_t> phi {spv::OpPhi, u32, state.builder.AllocateId(), raw, header};
+	for (const auto index: blocks) {
+		const auto& info = conversions[index];
+		EmitLabel(state, targets[index]);
+		uint32_t value = 0;
+		switch (kinds[index]) {
+			case Kind::Uscaled: value = EmitBitcastF32ToU32(state, as_unsigned); break;
+			case Kind::Sscaled: value = EmitBitcastF32ToU32(state, as_signed); break;
+			case Kind::Unorm: {
+				const auto divisor = static_cast<float>((1u << info.component_bits[0]) - 1u);
+				value = EmitBitcastF32ToU32(state, Binary(state, spv::OpFDiv, f32, as_unsigned, ConstantF32Value(state, divisor)));
+				break;
+			}
+			case Kind::Snorm: {
+				const auto divisor = static_cast<float>((1u << (info.component_bits[0] - 1u)) - 1u);
+				const auto clamped = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpExtInst, f32, clamped, GlslStd450(state), GLSLstd450FMax,
+				                          Binary(state, spv::OpFDiv, f32, as_signed, ConstantF32Value(state, divisor)),
+				                          ConstantF32Value(state, -1.0f));
+				value = EmitBitcastF32ToU32(state, clamped);
+				break;
+			}
+			case Kind::Half: value = EmitBitcastF32ToU32(state, EmitF16BitsToF32(state, raw)); break;
+			case Kind::UFloat:
+				value = wide_index == UINT32_MAX
+				            ? EmitUFloatToF32Bits(state, raw, false, 0u)
+				            : EmitUFloatToF32Bits(state, raw, false,
+				                                  Binary(state, spv::OpIEqual, TypeBool(state), conversion, ConstantU32(state, wide_index)));
+				break;
+			case Kind::Raw: break;
+		}
+		phi.push_back(value);
+		phi.push_back(state.current_label);
+		state.builder.AddFunction(spv::OpBranch, merge);
+	}
+	EmitLabel(state, merge);
+	state.builder.AddFunction(phi);
+	return phi[2];
+}
+
 void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 	auto& state = ctx.state;
 	const auto type = TypeU32(state);
@@ -2614,10 +2716,7 @@ void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 		                          Unary(state, spv::OpBitcast, TypeI32(state), raw), offset, width);
 		const auto extracted = Select(state, type, flag(IndirectFormatSigned),
 		                              Unary(state, spv::OpBitcast, type, signed_value), unsigned_value);
-		return EmitIndexSwitch(state, field(IndirectFormatConversion),
-		                       static_cast<uint32_t>(table.conversions.size()), type, [&](uint32_t index) {
-			                       return NormalizeFormatComponent(state, table.conversions[index], 0u, extracted);
-		                       });
+		return EmitIndirectConversion(state, table.conversions, field(IndirectFormatConversion), extracted);
 	});
 	const auto result = Select(state, type, flag(IndirectFormatUnknown), ConstantU32(state, 0), value);
 	state.builder.AddFunction(spv::OpReturnValue, result);
@@ -2713,6 +2812,8 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 	}
 }
 
+void AddDeferredCount(EmitterState& state, uint32_t counter, uint32_t count);
+
 void EmitLoopGuardMark(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
 	if (state.fault_buffer_variable == 0 || (ctx.other_half != nullptr && ctx.half != 0)) return;
@@ -2724,6 +2825,10 @@ void EmitLoopGuardMark(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto other = ctx.other_half->Arg(inst, 0);
 		lanes = Binary(state, spv::OpIAdd, TypeU32(state), lanes, Select(state, TypeU32(state), other, one, zero));
 		left  = Binary(state, spv::OpLogicalOr, TypeBool(state), left, other);
+	}
+	if (state.deferred_loop_guards != 0u) {
+		AddDeferredCount(state, state.deferred_loop_guards, lanes);
+		return;
 	}
 	EmitIfCondition(state, left, [&] {
 		EmitRayMarkCount(state, BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(HackMark::LoopGuard), lanes);
@@ -2800,7 +2905,17 @@ uint32_t LoadPhysicalU64(EmitterState& state, uint32_t address) {
 }
 
 void DeclareMirrorMetadata(EmitterState& state) {
-	if (!state.program.info.uses_dma || state.fault_buffer_variable == 0) return;
+	if (state.fault_buffer_variable == 0) return;
+	if (state.program.stage == ShaderType::Compute) {
+		const auto counter = TypePointer(state, spv::StorageClassPrivate, TypeU32(state));
+		if (state.program.info.uses_dma) {
+			state.deferred_host_accesses = state.builder.DefineGlobalVariable(counter, spv::StorageClassPrivate);
+		}
+		if (state.program.loop_guards != 0u) {
+			state.deferred_loop_guards = state.builder.DefineGlobalVariable(counter, spv::StorageClassPrivate);
+		}
+	}
+	if (!state.program.info.uses_dma) return;
 	for (size_t i = 0; i < MirrorMetadataOffsets.size(); i++) {
 		state.mirror_metadata[i] = state.builder.DefineGlobalVariable(
 		    TypePointer(state, spv::StorageClassPrivate, TypeU64(state)), spv::StorageClassPrivate);
@@ -2808,11 +2923,49 @@ void DeclareMirrorMetadata(EmitterState& state) {
 }
 
 void StoreMirrorMetadata(EmitterState& state) {
+	for (const auto counter: {state.deferred_host_accesses, state.deferred_loop_guards}) {
+		if (counter != 0u) state.builder.AddFunction(spv::OpStore, counter, ConstantU32(state, 0));
+	}
 	for (size_t i = 0; i < MirrorMetadataOffsets.size(); i++) {
 		if (state.mirror_metadata[i] == 0) continue;
 		state.builder.AddFunction(spv::OpStore, state.mirror_metadata[i],
 		                          LoadFaultMetadata64(state, MirrorMetadataOffsets[i]));
 	}
+}
+
+void AddDeferredCount(EmitterState& state, uint32_t counter, uint32_t count) {
+	const auto value = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, counter);
+	state.builder.AddFunction(spv::OpStore, counter, Binary(state, spv::OpIAdd, TypeU32(state), value, count));
+}
+
+void CountHostAccess(EmitterState& state, uint32_t count) {
+	if (state.deferred_host_accesses != 0u) {
+		AddDeferredCount(state, state.deferred_host_accesses, count);
+		return;
+	}
+	state.builder.AddFunction(spv::OpAtomicIAdd, TypeU32(state), state.builder.AllocateId(),
+	                          FaultElementPointer(state, ConstantU32(state, BufferCache::HOST_ACCESS_OFFSET / 4)),
+	                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), count);
+}
+
+void FlushDeferredCounts(EmitterState& state) {
+	const auto pending = [&](uint32_t counter, auto&& flush) {
+		if (counter == 0u) return;
+		const auto count = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), count, counter);
+		EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0)),
+		                [&] { flush(count); });
+		state.builder.AddFunction(spv::OpStore, counter, ConstantU32(state, 0));
+	};
+	pending(state.deferred_loop_guards, [&](uint32_t count) {
+		EmitRayMarkCount(state, BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(HackMark::LoopGuard), count);
+	});
+	pending(state.deferred_host_accesses, [&](uint32_t count) {
+		state.builder.AddFunction(spv::OpAtomicIAdd, TypeU32(state), state.builder.AllocateId(),
+		                          FaultElementPointer(state, ConstantU32(state, BufferCache::HOST_ACCESS_OFFSET / 4)),
+		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), count);
+	});
 }
 
 uint32_t LoadMirrorMetadata64(EmitterState& state, uint32_t offset) {
@@ -2928,11 +3081,8 @@ uint32_t EmitMirrorDwordAddress(EmitterState& state, uint32_t address, uint32_t 
 		state.builder.AddFunction(spv::OpAtomicOr, u32, state.builder.AllocateId(), word(BufferCache::FAULT_BITMAP_OFFSET),
 		                          scope, relaxed, bit);
 		const auto guest = EmitGuestPageAddress(state, offset);
-		state.builder.AddFunction(spv::OpAtomicIAdd, u32, state.builder.AllocateId(),
-		                          FaultElementPointer(state, ConstantU32(state, BufferCache::HOST_ACCESS_OFFSET / 4)),
-		                          scope, relaxed,
-		                          Select(state, u32, Binary(state, spv::OpINotEqual, boolean, guest, zero),
-		                                 ConstantU32(state, 1), ConstantU32(state, 0)));
+		CountHostAccess(state, Select(state, u32, Binary(state, spv::OpINotEqual, boolean, guest, zero),
+		                              ConstantU32(state, 1), ConstantU32(state, 0)));
 		return guest;
 	};
 	const auto missed = AndCondition(state, valid, Unary(state, spv::OpLogicalNot, boolean, resident));
@@ -3033,12 +3183,13 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 	const auto guest_page = EmitValueOrDefaultIfCondition(state, missed, u64, ConstantU64(state, 0), [&] {
 		mark(word(BufferCache::FAULT_BITMAP_OFFSET));
 		const auto guest = EmitGuestHostAddress(state, offset, size, extent, in_page);
-		EmitIfCondition(state, Binary(state, spv::OpINotEqual, boolean, guest, ConstantU64(state, 0)), [&] {
-			state.builder.AddFunction(spv::OpAtomicIAdd, u32, state.builder.AllocateId(),
-			                          FaultElementPointer(state, ConstantU32(state, BufferCache::HOST_ACCESS_OFFSET / 4)),
-			                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
-			                          ConstantU32(state, 1));
-		});
+		if (state.deferred_host_accesses != 0u) {
+			CountHostAccess(state, Select(state, u32, Binary(state, spv::OpINotEqual, boolean, guest, ConstantU64(state, 0)),
+			                              ConstantU32(state, 1), ConstantU32(state, 0)));
+		} else {
+			EmitIfCondition(state, Binary(state, spv::OpINotEqual, boolean, guest, ConstantU64(state, 0)),
+			                [&] { CountHostAccess(state, ConstantU32(state, 1)); });
+		}
 		return guest;
 	});
 	return Select(state, u64, ready, Binary(state, spv::OpIAdd, u64, mirror_base, translated), guest_page);
@@ -3104,16 +3255,13 @@ void DefineBdaLoads(EmitterState& state) {
 			if (guarded != 0u) state.builder.AddFunction(spv::OpFunctionParameter, boolean, condition);
 			state.builder.AddFunction(spv::OpFunctionParameter, u64, address);
 			EmitLabel(state, state.builder.AllocateId());
-			const auto body = [&]() {
-				const auto host = EmitMirrorDeviceAddress(state, address, ConstantBool(state, true),
-				                                          ConstantU32(state, sizeof(uint32_t)), true);
-				const auto present = Binary(state, spv::OpINotEqual, boolean, host, ConstantU64(state, 0));
-				return EmitValueOrDefaultIfCondition(state, present, u32, MissingBdaDword(state),
-				    [&] { return EmitBdaPointerLoad(state, host, coherent != 0u); });
-			};
-			const auto result = guarded != 0u
-			    ? EmitValueOrDefaultIfCondition(state, condition, u32, ConstantU32(state, 0), body)
-			    : body();
+			const auto missing = MissingBdaDword(state);
+			const auto host    = EmitMirrorDeviceAddress(state, address, guarded != 0u ? condition : ConstantBool(state, true),
+			                                             ConstantU32(state, sizeof(uint32_t)), true);
+			auto result = LoadPresentBdaDword(state, host, coherent != 0u, missing);
+			if (guarded != 0u && missing != ConstantU32(state, 0)) {
+				result = Select(state, u32, condition, result, ConstantU32(state, 0));
+			}
 			state.builder.AddFunction(spv::OpReturnValue, result);
 			state.builder.AddFunction(spv::OpFunctionEnd);
 		}
