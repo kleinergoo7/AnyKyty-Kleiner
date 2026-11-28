@@ -31,6 +31,14 @@ public:
 	static constexpr uint64_t PieceBytes      = uint64_t {64} << 20u;
 	static constexpr uint64_t JoinBytes       = uint64_t {1} << 20u;
 
+	struct HoleChecks {
+		uint64_t checked      = 0;
+		uint64_t kept         = 0;
+		uint64_t kept_by_file = 0;
+		uint64_t refreshes    = 0;
+		uint64_t quiet        = 0;
+	};
+
 	struct Stats {
 		uint64_t imports  = 0;
 		uint64_t bytes    = 0;
@@ -70,6 +78,7 @@ public:
 	void NoteReach() noexcept { m_reached = true; }
 	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
 	void NoteOrderedCopy(uint64_t bytes) noexcept { m_stats.ordered += bytes; }
+	HoleChecks TakeHoleChecks();
 
 	template <typename Func>
 	void ForEachSource(uint64_t vaddr, uint64_t size, Func&& func) const {
@@ -113,8 +122,9 @@ private:
 	struct Hole {
 		uint64_t end    = 0;
 		uint8_t* host   = nullptr;
-		uint64_t blocks = UINT64_MAX;
-		uint64_t epoch  = UINT64_MAX;
+		uint64_t blocks        = UINT64_MAX;
+		uint64_t direct_blocks = UINT64_MAX;
+		uint64_t epoch         = UINT64_MAX;
 	};
 
 	struct HoleRun {
@@ -136,7 +146,8 @@ private:
 	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made);
 	void               ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
 	                                   std::vector<HoleRun>& holes);
-	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t blocks, uint64_t epoch);
+	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
+	                                   uint64_t epoch);
 	void               DropHolesLocked(uint64_t begin, uint64_t end);
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
 	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
@@ -167,6 +178,17 @@ private:
 	std::atomic<bool>     m_arrived {false};
 	std::atomic<bool>     m_closed {false};
 	uint64_t              m_refused       = 0;
+	HoleChecks            m_hole_checks;
+	uint64_t              m_holes_version = 0;
+	struct QuietRefresh {
+		uint64_t begin   = 0;
+		uint64_t end     = 0;
+		uint64_t guest   = UINT64_MAX;
+		uint64_t direct  = UINT64_MAX;
+		uint64_t epoch   = UINT64_MAX;
+		uint64_t version = UINT64_MAX;
+	};
+	QuietRefresh          m_quiet;
 	bool                  m_refusal_logged = false;
 };
 

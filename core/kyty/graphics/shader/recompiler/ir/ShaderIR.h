@@ -17,6 +17,7 @@
 #include <bit>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -168,6 +169,11 @@ inline constexpr uint32_t StructuredBufferBounds = 1u << 21u;
 inline constexpr uint32_t ExactBufferBounds      = 1u << 22u;
 inline constexpr uint32_t RuntimeBufferFormat    = 1u << 23u;
 inline constexpr uint32_t RuntimeTableMapping    = UINT32_MAX;
+inline constexpr uint32_t RuntimeImageBank       = UINT32_MAX - 1u;
+inline constexpr uint32_t ImageBankArmMask       = 0xffu;
+inline constexpr uint32_t ImageBankSrgb8         = 1u << 8u;
+inline constexpr uint32_t ImageBankSrgb88        = 1u << 9u;
+inline constexpr uint32_t ImageBankSkipDegamma   = 1u << 10u;
 [[nodiscard]] constexpr bool HasRuntimeStride(uint32_t packed_stride) {
 	return (packed_stride & BufferStrideMask) == RuntimeBufferStride;
 }
@@ -1031,6 +1037,7 @@ struct ResourcePlan {
 	static constexpr uint32_t                             ThreadScratchSlots = 2;
 #endif
 	mutable std::array<std::unique_ptr<ThreadScratch>, ThreadScratchSlots> thread_scratch;
+	std::unique_ptr<std::once_flag> srt_deferred;
 };
 
 struct PlanScratchRef {

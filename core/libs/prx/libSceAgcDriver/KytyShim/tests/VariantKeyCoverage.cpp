@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <ranges>
@@ -577,6 +578,26 @@ void TablePositionsAtRunTime(const Plan& program) {
 	if (table == mixed.specialization.images.end()) return;
 	const auto index = static_cast<uint32_t>(table - mixed.specialization.images.begin());
 	Check(PointsAtTable(mixed, index) && PointsAtTable(mixed_narrow, index), "the shader data points at the table beside the heap");
+
+	auto       wider = mixed.specialization;
+	const auto roots = plan.info.images.size();
+	const auto child = std::find_if(wider.images.begin() + static_cast<std::ptrdiff_t>(roots), wider.images.end(),
+	                                [](const auto& image) { return image.heap; });
+	Check(child != wider.images.end(), "the heap root has a kind");
+	if (child == wider.images.end()) return;
+	auto extra          = *child;
+	extra.numeric_class = extra.numeric_class == Prospero::TextureNumericClass::Uint ? Prospero::TextureNumericClass::Float
+	                                                                               : Prospero::TextureNumericClass::Uint;
+	wider.images.push_back(extra);
+	wider.images[index].table_capacity *= 2u;
+	IR::ResourceSnapshot aligned;
+	const bool fits = IR::AlignResources(plan, mixed.snapshot, mixed.specialization, wider, &aligned);
+	Check(fits, "a dispatch with an image table aligns on a module of one more heap kind and a larger table");
+	if (!fits) return;
+	Candidates placed {.ok = true, .snapshot = aligned, .specialization = wider};
+	Check(aligned.images.size() == wider.images.size() && aligned.image_tables == mixed.snapshot.image_tables,
+	      "the aligned dispatch takes the module's views and keeps its tables");
+	Check(PointsAtTable(placed, index), "the bank word of the aligned table points at its mapping in the aligned SRT");
 }
 
 void GenericGraphics() {
@@ -712,16 +733,24 @@ void FallbackBufferForms() {
 	Check(alone.ok && Serves(plan, floats_written, alone.specialization),
 	      "buffer forms: that fallback serves the written buffer bound in another format");
 
+	auto sixteen_plan = BufferFormsPlan();
+	sixteen_plan.memory_info.push_back(
+	    {.kind = IR::ResourceKind::Buffer, .resource = 1, .data_bits = 16, .formatted = true});
+	const auto sixteen = Fallback(sixteen_plan, unbound, {});
+	Check(sixteen.ok && (sixteen.specialization.buffers[1].packed_stride & IR::RuntimeBufferFormat) != 0u &&
+	          Serves(sixteen_plan, bound, sixteen.specialization) && Serves(sixteen_plan, unbound, sixteen.specialization),
+	      "buffer forms: a written buffer of 16-bit accesses also takes its format at run time, bound or unbound");
+
 	auto half_plan = BufferFormsPlan();
 	half_plan.memory_info.push_back(
-	    {.kind = IR::ResourceKind::Buffer, .resource = 1, .data_bits = 16, .formatted = true});
+	    {.kind = IR::ResourceKind::Buffer, .resource = 1, .data_bits = 8, .formatted = true});
 	const auto half_recorded = Natural(half_plan, bound);
-	Check(half_recorded.ok, "buffer forms: a dispatch that writes the 16-bit stored buffer is recorded");
+	Check(half_recorded.ok, "buffer forms: a dispatch that writes the byte stored buffer is recorded");
 	if (!half_recorded.ok) return;
 	const std::array<const IR::ResourceSpecialization*, 1> half_known {&half_recorded.specialization};
 	const auto half_alone = Fallback(half_plan, unbound, {});
 	Check(half_alone.ok && (half_alone.specialization.buffers[1].zero_stride_oob || half_alone.specialization.buffers[1].scalar_empty),
-	      "buffer forms: without the recorded forms, a fallback built while a 16-bit stored buffer is unbound keys it empty");
+	      "buffer forms: without the recorded forms, a fallback built while a byte stored buffer is unbound keys it empty");
 	Check(half_alone.ok && !Serves(half_plan, bound, half_alone.specialization) && RefusedAt(IR::ServeRefusal::Step::Buffer, 1),
 	      "buffer forms: that fallback refuses the dispatch that binds the written buffer, at buffer slot 1");
 
@@ -799,8 +828,9 @@ void FallbackOnce() {
 
 	FillTable(Textures(2), {});
 	const auto built = Fallback(plan, first, known);
-	Check(built.ok && built.specialization.images.size() == recorded.specialization.images.size(),
-	      "fallback once: the fallback has the slots of the widest recorded candidate list");
+	const auto recorded_slots = recorded.specialization.images.size() - 1u;
+	Check(built.ok && built.specialization.images.size() == std::bit_ceil(recorded_slots * 2u + 1u),
+	      "fallback once: the fallback has one tier of room above the widest recorded candidate list");
 	if (!built.ok) return;
 
 	struct Step {

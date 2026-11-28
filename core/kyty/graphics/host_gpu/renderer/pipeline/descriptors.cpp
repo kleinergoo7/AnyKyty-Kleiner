@@ -47,6 +47,7 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include <xxhash.h>
@@ -59,6 +60,8 @@ using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
 
 constexpr size_t MaxTableElements   = size_t {1} << 16u;
 constexpr size_t TableElementBudget = 8 * MaxTableElements;
+constexpr size_t TableStateBudgetBytes     = size_t {256} << 20u;
+constexpr size_t PersistentDescriptorBytes = 40;
 
 constexpr auto TableOversized = [](const auto& table) { return table.elements.size() > MaxTableElements; };
 
@@ -1020,11 +1023,25 @@ bool RenderExecutor::ReuseTextureLookup(TextureDescDerivation& derived, TextureB
 	return true;
 }
 
+static const ShaderRecompiler::IR::ImageResource& BankedImageView(const ShaderRecompiler::IR::ImageResource& resource,
+                                                                 const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
+                                                                 ShaderRecompiler::IR::ImageResource&         skipping) {
+	const auto root = resource.indirect_root;
+	if (root == ShaderRecompiler::IR::ImageResource::NoIndirectImage ||
+	    resource.indirect_mapping_offset != ShaderRecompiler::IR::RuntimeImageBank || root >= snapshot.graphics_image_banks.size() ||
+	    (snapshot.graphics_image_banks[root] & ShaderRecompiler::IR::ImageBankSkipDegamma) == 0u)
+		return resource;
+	skipping              = resource;
+	skipping.skip_degamma = true;
+	return skipping;
+}
+
 static void ReportDeclinedTiling(const ShaderRecompiler::IR::ImageResource&   resource,
                                  const ShaderRecompiler::IR::DescriptorValue& value,
                                  bool table_candidate, const ImageInfo& info) {
 	const bool indirect =
-	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+	    resource.indirect_mapping_offset != ShaderRecompiler::IR::RuntimeImageBank;
 	if (!table_candidate && !resource.heap && !indirect) {
 		return;
 	}
@@ -1093,7 +1110,8 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	auto& derived = cached->second;
 	const bool candidate =
 	    table_candidate || resource.heap ||
-	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	    (resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+	     resource.indirect_mapping_offset != ShaderRecompiler::IR::RuntimeImageBank);
 	if (!candidate && !derived.unsupported.empty()) {
 		EXIT("%s\n", derived.unsupported.c_str());
 	}
@@ -1302,30 +1320,43 @@ void RenderExecutor::TrimTableResolutions() {
 	}
 }
 
+size_t RenderExecutor::TableStateBytes(const TableBindingState& state) {
+	const auto   bytes = [](const auto& items) { return items.capacity() * sizeof(*items.data()); };
+	uint64_t     descriptors = static_cast<bool>(state.slot_set) ? state.slot_set_descriptors : 0u;
+	for (const auto& entry: state.ring) descriptors += entry.descriptors;
+	return sizeof(state) + bytes(state.ranges) + bytes(state.values) + bytes(state.elements) + bytes(state.slots) +
+	       bytes(state.infos) + bytes(state.slot_infos) + bytes(state.element_slot_begin) + bytes(state.element_slots) +
+	       bytes(state.spans) + bytes(state.always) + bytes(state.unchecked_backing) + bytes(state.marks) +
+	       bytes(state.checked) + bytes(state.ring) + bytes(state.slot_log) + state.watch.Bytes() +
+	       descriptors * PersistentDescriptorBytes;
+}
+
 size_t RenderExecutor::TrimTableBindings() {
 	size_t slots = 0;
+	size_t bytes = 0;
 	for (const auto& [program, state]: m_table_states) {
 		slots += state.values.capacity();
+		bytes += TableStateBytes(state);
 	}
-	if (slots <= TableElementBudget) {
+	m_table_state_bytes = bytes;
+	if (bytes <= TableStateBudgetBytes) {
 		return slots;
 	}
 	constexpr uint64_t RecentPreparations = 256;
-	std::vector<std::pair<uint64_t, const void*>> candidates;
+	std::vector<std::tuple<bool, uint64_t, const void*>> candidates;
 	for (const auto& [program, state]: m_table_states) {
-		if (m_table_prepare_stamp - state.last_prepared >= RecentPreparations) {
-			candidates.emplace_back(state.last_prepared, program);
+		if (state.last_prepared > m_table_reset_stamp) {
+			continue;
 		}
+		candidates.emplace_back(m_table_prepare_stamp - state.last_prepared < RecentPreparations, state.last_prepared,
+		                        program);
 	}
-	if (candidates.empty()) {
-		return slots;
-	}
-	std::ranges::sort(candidates, {}, &decltype(candidates)::value_type::first);
+	std::ranges::sort(candidates);
 	auto& semaphore = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto& heap      = m_context.GetDescriptorHeap();
 	semaphore.Refresh();
-	for (const auto& [stamp, program]: candidates) {
-		if (slots <= TableElementBudget) {
+	for (const auto& [recent, stamp, program]: candidates) {
+		if (bytes <= TableStateBudgetBytes) {
 			break;
 		}
 		const auto found = m_table_states.find(program);
@@ -1339,9 +1370,11 @@ size_t RenderExecutor::TrimTableBindings() {
 			heap.ReleasePersistent(entry.set);
 		}
 		slots -= state.values.capacity();
+		bytes -= TableStateBytes(state);
 		m_table_states.erase(found);
 		m_table_stats.retired_bindings++;
 	}
+	m_table_state_bytes = bytes;
 	return slots;
 }
 
@@ -1372,13 +1405,15 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    "a size mismatch); table cache of {} entries, one generation per entry: {} lookups, {} hits, {} new keys, "
 	    "{} keys made again after an eviction, {} evictions, {} cleared past {} elements, {} cleared for the element "
 	    "budget, {} generation bumps; {} entries in use, {} keys seen, {} elements; "
-	    "{} shader bindings retained with {} slots, {} bindings retired; {} reused tables rebound over {} elements, "
+	    "{} shader bindings retained with {} slots ({:.1f} MiB of a {} MiB ceiling), {} bindings retired; {} reused "
+	    "tables rebound over {} elements, "
 	    "{} elements checked, {} full scans\n",
 	    seconds, taken.prepared, taken.bindings, taken.reused, taken.prepared - taken.reused, taken.unfinished,
 	    taken.renewed, taken.layout, taken.left_renewed + taken.left_size, taken.left_renewed, taken.left_size,
 	    m_table_resolutions.Capacity(), cache.lookups, cache.hits, cache.created, cache.recreated, cache.evicted,
 	    cache.overflowed, MaxTableElements, cache.trimmed, cache.generations, m_table_resolutions.Size(),
 	    m_table_resolutions.KnownKeys(), m_table_element_count, m_table_states.size(), binding_slots,
+	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u), TableStateBudgetBytes >> 20u,
 	    taken.retired_bindings, taken.rebinds, taken.elements, taken.candidates, taken.full_scans));
 }
 
@@ -2320,6 +2355,7 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 }
 
 void RenderExecutor::ResetBindings() {
+	m_table_reset_stamp = m_table_prepare_stamp;
 	for (auto& elements: m_retired_table_elements) {
 		for (auto& [dwords, element]: elements) {
 			if (element.version_slot < m_table_element_versions.size()) {
@@ -2430,13 +2466,16 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	if (!same_slots) {
 		prepared.image_descs.assign(program.info.images.size(), nullptr);
 	}
+	ShaderRecompiler::IR::ImageResource skipping;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (program.info.images[i].heap) {
 			prepared.images[i] = {};
 			continue;
 		}
-		const auto& resource = program.info.images[i];
-		if (!resource.written &&
+		const auto& resource = BankedImageView(program.info.images[i], snapshot, skipping);
+		const bool  banked   = resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+		                    resource.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank;
+		if (!resource.written && !banked &&
 		    resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic) {
 			auto* derived = prepared.image_descs[i];
 			if (!same_images &&
@@ -2452,7 +2491,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				continue;
 			}
 		}
-		auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+		auto binding = ResolveTexture(resource, snapshot.images[i]);
 		prepared.image_descs[i] = binding.lookup;
 		BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
 		binding.mip_views.swap(prepared.images[i].mip_views);
@@ -2475,6 +2514,9 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	if (std::ranges::any_of(program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
 		    return image.table_capacity != 0u;
 	    })) {
+		if (!m_table_states.contains(&program)) {
+			(void)TrimTableBindings();
+		}
 		table_state           = &m_table_states[&program];
 		table_state->compute  = program.stage == ShaderType::Compute;
 		table_state->last_prepared = stamp;
@@ -2747,6 +2789,7 @@ bool RenderExecutor::CheckTemplateImages(PreparedBindings& prepared) {
 	const bool touch         = stage.touched_tick != tick;
 	const bool set_moved     = stage.image_set_epoch != set_epoch;
 	bool       changed       = false;
+	ShaderRecompiler::IR::ImageResource skipping;
 	for (auto mask = prepared.template_images; mask != 0; mask &= mask - 1) {
 		const auto  i      = static_cast<uint32_t>(std::countr_zero(mask));
 		const auto& source = stage.images[i];
@@ -2760,7 +2803,7 @@ bool RenderExecutor::CheckTemplateImages(PreparedBindings& prepared) {
 			const auto& snapshot = *prepared.runtime->resources;
 			const Common::HackNotice::ScopedShader shader_scope(program.shader_hash);
 			prepared.template_images &= ~(uint64_t {1} << i);
-			prepared.images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
+			prepared.images[i] = ResolveTexture(BankedImageView(program.info.images[i], snapshot, skipping), snapshot.images[i]);
 			BindImage(prepared.images[i].image_id, false);
 			changed = true;
 			continue;
@@ -3127,18 +3170,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 			prepared.uniform_buffers[resource.uniform_index] = view;
 		}
 	}
-	if (layout.format_count != 0) {
-		for (size_t i = 0; i < program.info.buffers.size(); ++i) {
-			const auto& buffer = program.info.buffers[i];
-			if (buffer.formatted && buffer.descriptor_index < layout.format_count)
-				prepared.shader_data[layout.FormatDword() + buffer.descriptor_index] = snapshot.buffers[i].dwords[3];
-		}
-	}
-	if (layout.image_bank_count != 0) {
-		EXIT_IF(snapshot.graphics_image_banks.size() < layout.image_bank_count);
-		std::copy_n(snapshot.graphics_image_banks.begin(), layout.image_bank_count,
-		            prepared.shader_data.begin() + layout.ImageBankDword());
-	}
+	EXIT_IF(!ShaderRecompiler::IR::WriteSnapshotWords(layout, program.info.buffers, snapshot, prepared.shader_data));
 	if (layout.stride_count != 0u) {
 		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 			const auto index = program.info.buffers[i].descriptor_index;
@@ -3208,6 +3240,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		GetExecHelpers().ParallelFor(static_cast<uint32_t>(stale_tables.size()), 1024,
 		                            [&](uint32_t first, uint32_t last) { check_range(first, last); });
 	}
+	ShaderRecompiler::IR::ImageResource skipping;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
 		auto* old_image = images[i].TableImage().Get(texture_cache.m_slot_images);
@@ -3215,7 +3248,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			if (old_image != nullptr) {
 				old_image->binding = {};
 			}
-			images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
+			images[i] = ResolveTexture(BankedImageView(program.info.images[i], snapshot, skipping), snapshot.images[i]);
 			BindImage(images[i].image_id,
 			          images[i].desc.type == TextureCache::BindingType::Storage);
 			if (!images[i].image_id) continue;
@@ -3453,8 +3486,9 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		return nullptr;
 	}
 	auto& entry  = state.ring.emplace_back();
-	entry.set    = m_context.GetDescriptorHeap().CommitPersistent(layout);
-	entry.layout = layout;
+	entry.set         = m_context.GetDescriptorHeap().CommitPersistent(layout);
+	entry.descriptors = m_context.GetDescriptorHeap().LayoutDescriptors(layout);
+	entry.layout      = layout;
 	entry.version = 0;
 	return &entry;
 }
@@ -3974,7 +4008,8 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					continue;
 				}
 				if (!state.slot_set) {
-					state.slot_set = heap.CommitPersistent(target.layout);
+					state.slot_set             = heap.CommitPersistent(target.layout);
+					state.slot_set_descriptors = heap.LayoutDescriptors(target.layout);
 				}
 				AppendImageTableSeed(table.binding, NativeDescriptorType(table.kind),
 				                     {.base = table.base, .capacity = table.capacity, .first_slot = table.first_slot},

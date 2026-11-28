@@ -424,6 +424,7 @@ void DefineDescriptors(EmitterState& state) {
 	for (uint32_t i = 0; i < info.images.size(); ++i) {
 		const auto& image = info.images[i];
 		if ((bindings.generic_graphics && (image.indirect_root == i || image.table_capacity != 0)) ||
+		    (image.indirect_root == i && image.indirect_mapping_offset == IR::RuntimeImageBank) ||
 		    (image.table_capacity != 0 && image.table_mapping_offset == IR::RuntimeTableMapping))
 			bindings.image_bank_count = i + 1;
 	}

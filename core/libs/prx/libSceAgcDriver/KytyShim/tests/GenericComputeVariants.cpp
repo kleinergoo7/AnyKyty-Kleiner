@@ -1,5 +1,6 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -371,6 +372,17 @@ void CheckImageTableWidths(IR::ResourcePlan& plan, const IR::SrtRuntime& runtime
 	}
 }
 
+void CheckStoredLayout(IR::CompiledShaderInfo built, const char* what) {
+	IR::Writer writer;
+	IR::IoAll(writer, built);
+	IR::Reader reader {writer.bytes};
+	IR::CompiledShaderInfo restored;
+	IR::IoAll(reader, restored);
+	Check(!writer.failure.Failed() && reader.ok && reader.bytes.empty() && restored.bindings == built.bindings &&
+	          restored.bindings.ShaderDataDwords() == built.bindings.ShaderDataDwords(),
+	      std::string("a module read back from the shader store keeps the shader data layout of its ") + what);
+}
+
 void CheckTableBankLayout() {
 	ShaderComputeInputInfo info {};
 	info.wave_size          = 64;
@@ -428,13 +440,61 @@ void CheckTableBankLayout() {
 	Check(banks[0] <= table.snapshot.flattened_srt.size() && map.size() <= table.snapshot.flattened_srt.size() - banks[0] &&
 	          std::equal(map.begin(), map.end(), table.snapshot.flattened_srt.begin() + banks[0]),
 	      "the table position points at the live table entries");
-	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, table.specialization, 0);
+	auto compiled = Recompiler::CompileProgram(std::move(translated), options, table.specialization, 0);
 	const auto& bindings = compiled.program.bindings;
 	Check(!compiled.spirv.empty() && bindings.image_bank_count == banks.size(),
 	      "the module reads exactly the table positions the dispatch writes");
 	Check(bindings.image_bank_count == 0 ||
 	          bindings.ImageBankDword() + bindings.image_bank_count <= bindings.ShaderDataDwords(),
 	      "the table positions sit inside the shader data");
+	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "table positions");
+}
+
+void CheckStoredFormatLayout() {
+	constexpr std::array<uint32_t, 7> words {0x34020082u, 0xe0001000u, 0x80000201u, 0xbf8c0000u,
+	                                         0xe0701000u, 0x80010201u, 0xbf810000u};
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> user_data(16, 0u);
+	const std::vector<uint32_t> code(words.begin(), words.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x9e3u;
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	const auto sharp      = [](uint64_t address) {
+		return std::array<uint32_t, 4> {static_cast<uint32_t>(address), static_cast<uint32_t>((address >> 32u) & 0xffffu),
+		                                64u * 4u, 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u)};
+	};
+	std::array<uint32_t, 16> sharps {};
+	const auto input  = sharp(TextureA);
+	const auto output = sharp(OutputAddress);
+	std::copy(input.begin(), input.end(), sharps.begin());
+	std::copy(output.begin(), output.end(), sharps.begin() + 4);
+	const IR::SrtRuntime       runtime {.user_data = sharps};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	const auto formatted = std::ranges::find_if(plan.info.buffers, &IR::BufferResource::formatted);
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization) && formatted != plan.info.buffers.end() &&
+	          specialization.buffers.size() == plan.info.buffers.size(),
+	      "the format fixture reads one formatted buffer");
+	if (formatted == plan.info.buffers.end() || specialization.buffers.size() != plan.info.buffers.size()) return;
+	specialization.buffers[static_cast<size_t>(formatted - plan.info.buffers.begin())].packed_stride |=
+	    IR::RuntimeBufferFormat;
+	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty() && compiled.program.bindings.format_count != 0,
+	      "a buffer format read at run time takes its place in the shader data");
+	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "buffer formats read at run time");
 }
 
 void RebindTableAndHeap(bool on) {
@@ -486,7 +546,18 @@ void RebindTableAndHeap(bool on) {
 	widened_table.images[0].table_capacity *= 2u;
 	Check(fallback.ok && fallback.specialization == widened_table &&
 	          IR::AlignResources(plan, table.snapshot, table.specialization, fallback.specialization, nullptr) == on,
-	      "the fallback table keeps a capacity tier of room and still serves the table dispatch");
+	      "a small fallback table keeps one capacity tier of room and still serves the table dispatch");
+	{
+		auto large = table.specialization;
+		large.images[0].table_capacity = IR::MaxIndirectDescriptorProbes / 2u;
+		const std::array<const IR::ResourceSpecialization*, 1> recorded {&large};
+		Materialized ceiling;
+		ceiling.ok = IR::MaterializeFallbackResources(plan, runtime, ceiling.snapshot, ceiling.specialization, recorded);
+		Check(ceiling.ok && ceiling.specialization.images[0].table_capacity == IR::MaxIndirectDescriptorProbes,
+		      "a fallback table whose recorded capacity reaches half the ceiling takes the ceiling");
+		Check(IR::ComputeFallbackFirst(plan, table.specialization),
+		      "a fallback needed for a table of descriptors is built before the natural variant");
+	}
 	{
 		const std::array<const IR::ResourceSpecialization*, 2> known {&table.specialization, &fallback.specialization};
 		Materialized again;
@@ -610,6 +681,10 @@ void CheckBufferBounds(const IR::ResourcePlan& plan, const Texture& texture, boo
 	}
 }
 
+void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on);
+void FallbackRoom(const IR::ResourcePlan& plan);
+void FallbackRoomHysteresis(const IR::ResourcePlan& plan);
+
 void Generic(bool on) {
 	const auto program = Translate();
 	const auto& plan   = program.plan;
@@ -705,6 +780,98 @@ void Generic(bool on) {
 	Check(IR::AlignResources(plan, plain.snapshot, plain.specialization, widened, nullptr),
 	      "the widened module serves the plain shape");
 	LazyReadiness(plan, floats.specialization, widened, a, c, on);
+	FallbackFirstOnlyBeyondArms(plan, floats.specialization, on);
+	FallbackRoom(plan);
+	FallbackRoomHysteresis(plan);
+}
+
+void FallbackRoomHysteresis(const IR::ResourcePlan& plan) {
+	const auto table_of = [](uint32_t candidates) {
+		std::vector<Texture> textures;
+		for (uint32_t index = 0; index < candidates; ++index)
+			textures.push_back(MakeTexture(TextureA + uint64_t {index} * 0x1000u, Format8888));
+		return textures;
+	};
+	std::array<uint32_t, 16> user_data {};
+	auto                     first = Materialize(plan, table_of(2u), 0, 3, &user_data);
+	Check(first.ok, "the first dispatch of two candidates materializes");
+	if (!first.ok) return;
+	IR::ResourceSpecialization fallback;
+	{
+		const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
+		IR::ResourceSnapshot snapshot;
+		Check(IR::MaterializeFallbackResources(plan, runtime, snapshot, fallback), "the first fallback materializes");
+	}
+	uint32_t rebuilds = 0;
+	for (const uint32_t candidates: {3u, 9u, 10u, 8u, 9u, 10u, 8u}) {
+		auto dispatch = Materialize(plan, table_of(candidates), 0, 3, &user_data);
+		if (!dispatch.ok) continue;
+		if (!IR::FallbackRoomExceeded(plan, fallback, dispatch.specialization)) continue;
+		++rebuilds;
+		const std::array<const IR::ResourceSpecialization*, 1> known {&dispatch.specialization};
+		const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
+		IR::ResourceSnapshot snapshot;
+		IR::ResourceSpecialization rebuilt;
+		if (IR::MaterializeFallbackResources(plan, runtime, snapshot, rebuilt, known)) fallback = std::move(rebuilt);
+	}
+	Check(rebuilds == 1u, "candidates growing to nine then moving by one rebuild the fallback once, not " + std::to_string(rebuilds));
+}
+
+void FallbackRoom(const IR::ResourcePlan& plan) {
+	std::vector<Texture> many;
+	for (uint32_t index = 0; index < 9u; ++index) many.push_back(MakeTexture(TextureA + uint64_t {index} * 0x1000u, Format8888));
+	const auto small = Materialize(plan, {MakeTexture(TextureA, Format8888), MakeTexture(TextureB, Format8888)});
+	const auto large = Materialize(plan, many);
+	Check(small.ok && large.ok && large.specialization.images.size() > small.specialization.images.size(),
+	      "nine distinct candidates need more slots than two");
+	if (!small.ok || !large.ok) return;
+	Check(IR::FallbackRoomExceeded(plan, small.specialization, large.specialization),
+	      "a dispatch with more candidates than the fallback has slots exceeds the fallback's room");
+	Check(!IR::FallbackRoomExceeded(plan, large.specialization, small.specialization) &&
+	          !IR::FallbackRoomExceeded(plan, small.specialization, small.specialization),
+	      "a dispatch that fits the fallback's slots does not exceed its room");
+}
+
+void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on) {
+	constexpr std::array<uint32_t, 8> words {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                         0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbf810000u};
+	ShaderComputeInputInfo info;
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	std::array<uint32_t, 16> user_data {};
+	const auto texture = MakeTexture(TextureA, Format32UInt);
+	std::copy(texture.begin(), texture.end(), user_data.begin());
+	user_data[8]  = static_cast<uint32_t>(OutputAddress);
+	user_data[9]  = static_cast<uint32_t>(OutputAddress >> 32u);
+	user_data[10] = 64u;
+	user_data[11] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	const std::vector<uint32_t> code(words.begin(), words.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x9e2u;
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	const IR::SrtRuntime       runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization natural;
+	Check(plan.info.images.size() == 1u && IR::MaterializeResources(plan, runtime, snapshot, natural),
+	      "a program with one direct image materializes");
+	if (natural.images.size() != 1u) return;
+	Check(IR::NeedsComputeFallback(plan, natural), "a direct sampled image gives the program a fallback with arms");
+	Check(!IR::ComputeFallbackFirst(plan, natural),
+	      "a fallback needed only for image arms is not built before the natural variant");
+	Check(IR::ComputeFallbackFirst(table_plan, table_spec) == IR::NeedsComputeFallback(table_plan, table_spec),
+	      "a fallback needed for a table of descriptors is still built first");
+	(void)on;
 }
 
 }
@@ -720,6 +887,7 @@ int main() {
 	CheckComputeQueueKeys();
 	Generic(on);
 	CheckTableBankLayout();
+	CheckStoredFormatLayout();
 	RebindTableAndHeap(on);
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);

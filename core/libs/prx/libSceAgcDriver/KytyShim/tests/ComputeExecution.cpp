@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/pipeline/floatMinMaxProbe.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderBindings.h"
@@ -12,14 +13,17 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -229,11 +233,11 @@ struct SampledTexture {
 	vk::Sampler sampler;
 };
 
-SampledTexture CreateSampledTexture(const Gpu& gpu) {
+SampledTexture CreateSampledTexture(const Gpu& gpu, vk::Format format = vk::Format::eR8G8B8A8Unorm) {
 	SampledTexture texture;
 	vk::ImageCreateInfo image;
 	image.imageType   = vk::ImageType::e2D;
-	image.format      = vk::Format::eR8G8B8A8Unorm;
+	image.format      = format;
 	image.extent      = vk::Extent3D(1, 1, 1);
 	image.mipLevels   = 1;
 	image.arrayLayers = 1;
@@ -255,7 +259,8 @@ SampledTexture CreateSampledTexture(const Gpu& gpu) {
 	return texture;
 }
 
-void ClearSampledTexture(vk::CommandBuffer command, const SampledTexture& texture) {
+void ClearSampledTexture(vk::CommandBuffer command, const SampledTexture& texture,
+                         const vk::ClearColorValue& value = vk::ClearColorValue(std::array<float, 4> {1.0f, 0.0f, 0.0f, 1.0f})) {
 	vk::ImageMemoryBarrier barrier;
 	barrier.image               = texture.image;
 	barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
@@ -265,8 +270,7 @@ void ClearSampledTexture(vk::CommandBuffer command, const SampledTexture& textur
 	barrier.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eTransfer,
 	                        {}, 0, nullptr, 0, nullptr, 1, &barrier);
-	const vk::ClearColorValue red(std::array<float, 4> {1.0f, 0.0f, 0.0f, 1.0f});
-	command.clearColorImage(texture.image, barrier.newLayout, &red, 1, &barrier.subresourceRange);
+	command.clearColorImage(texture.image, barrier.newLayout, &value, 1, &barrier.subresourceRange);
 	barrier.oldLayout     = barrier.newLayout;
 	barrier.newLayout     = vk::ImageLayout::eShaderReadOnlyOptimal;
 	barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -283,13 +287,14 @@ struct StorageTexture {
 	uint32_t         height = 0;
 };
 
-StorageTexture CreateStorageTexture(const Gpu& gpu, uint32_t width, uint32_t height) {
+StorageTexture CreateStorageTexture(const Gpu& gpu, uint32_t width, uint32_t height,
+                                    vk::Format format = vk::Format::eR8Uint) {
 	StorageTexture texture;
 	texture.width  = width;
 	texture.height = height;
 	vk::ImageCreateInfo image;
 	image.imageType   = vk::ImageType::e2D;
-	image.format      = vk::Format::eR8Uint;
+	image.format      = format;
 	image.extent      = vk::Extent3D(width, height, 1);
 	image.mipLevels   = 1;
 	image.arrayLayers = 1;
@@ -380,7 +385,33 @@ struct Dispatch {
 	const Recompiler::Spirv::Profile*  profile = nullptr;
 	bool                               fallback     = false;
 	bool*                              runtime_format = nullptr;
+	const std::array<uint32_t, UserDataDwords>* fallback_from = nullptr;
+	bool                               class_textures = false;
+	uint32_t*                          bank           = nullptr;
+	std::vector<std::pair<uint32_t, uint32_t>>* storage_texels = nullptr;
+	bool*                              refused        = nullptr;
+	bool*                              runtime_read   = nullptr;
 };
+
+struct ClassTexture {
+	vk::Format          format;
+	vk::ClearColorValue value;
+};
+
+ClassTexture TextureForBinding(BindingKind kind) {
+	const auto    value = static_cast<uint32_t>(kind);
+	ClassTexture texture {.format = vk::Format::eR32Sfloat};
+	if (value >= 8u && value < 15u) {
+		texture.format = vk::Format::eR32Uint;
+		texture.value.setUint32({0x1234u, 0u, 0u, 1u});
+	} else if (value >= 15u && value < 22u) {
+		texture.format = vk::Format::eR32Sint;
+		texture.value.setInt32({-7, 0, 0, 1});
+	} else {
+		texture.value.setFloat32({0.25f, 0.0f, 0.0f, 1.0f});
+	}
+	return texture;
+}
 
 std::optional<uint32_t> StoredWord(const Recompiler::IR::Program& program) {
 	using namespace Recompiler::IR;
@@ -427,13 +458,41 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
-	Require(dispatch.fallback ? Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, specialization)
-	                          : Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization),
-	        what + ": the program's resources were not materialized");
+	if (dispatch.fallback_from != nullptr) {
+		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from};
+		Recompiler::IR::ResourceSnapshot       first_snapshot;
+		Recompiler::IR::ResourceSnapshot       live;
+		Recompiler::IR::ResourceSpecialization natural;
+		Require(Recompiler::IR::MaterializeFallbackResources(plan, first, first_snapshot, specialization) &&
+		            Recompiler::IR::MaterializeResources(plan, runtime, live, natural),
+		        what + ": the program's resources were not materialized");
+		const bool aligned = Recompiler::IR::AlignResources(plan, live, natural, specialization, &snapshot);
+		if (dispatch.refused != nullptr) {
+			*dispatch.refused = !aligned;
+			if (!aligned) return false;
+		}
+		Require(aligned, what + ": the fallback variant does not serve the dispatch");
+	} else {
+		Require(dispatch.fallback ? Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, specialization)
+		                          : Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization),
+		        what + ": the program's resources were not materialized");
+	}
+	if (dispatch.bank != nullptr) *dispatch.bank = snapshot.graphics_image_banks.empty() ? UINT32_MAX : snapshot.graphics_image_banks[0];
+	if (dispatch.runtime_read != nullptr) {
+		*dispatch.runtime_read = false;
+		for (size_t index = 0; index < plan.info.buffers.size() && index < specialization.buffers.size(); ++index) {
+			*dispatch.runtime_read = *dispatch.runtime_read ||
+			                         (!plan.info.buffers[index].written &&
+			                          (specialization.buffers[index].packed_stride & Recompiler::IR::RuntimeBufferFormat) != 0u);
+		}
+	}
 	if (dispatch.runtime_format != nullptr) {
-		*dispatch.runtime_format = std::ranges::any_of(specialization.buffers, [](const auto& buffer) {
-			return (buffer.packed_stride & Recompiler::IR::RuntimeBufferFormat) != 0u;
-		});
+		*dispatch.runtime_format = false;
+		for (size_t index = 0; index < plan.info.buffers.size() && index < specialization.buffers.size(); ++index) {
+			*dispatch.runtime_format = *dispatch.runtime_format ||
+			                           (plan.info.buffers[index].written &&
+			                            (specialization.buffers[index].packed_stride & Recompiler::IR::RuntimeBufferFormat) != 0u);
+		}
 	}
 	if (dispatch.sampler_word) {
 		Require(snapshot.samplers.size() == 1 && snapshot.samplers.front().dwords[0] == *dispatch.sampler_word,
@@ -476,11 +535,12 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		if (index < layout.stride_count && Recompiler::IR::HasRuntimeStride(resource.packed_stride)) {
 			shader_data[layout.StrideDword() + index] = Recompiler::IR::RuntimeStrideData(descriptor);
 		}
-		if (resource.formatted && index < layout.format_count) shader_data[layout.FormatDword() + index] = descriptor.fields[3];
 	}
 	for (uint32_t index = 0; index < buffer_count; index++) {
 		Require(static_cast<bool>(buffers[index].buffer), what + ": buffer descriptor " + std::to_string(index) + " has no resource");
 	}
+	Require(Recompiler::IR::WriteSnapshotWords(layout, info.info.buffers, snapshot, shader_data),
+	        what + ": the snapshot has no bank word for an image");
 	if (layout.dispatch_thread_dword != Recompiler::IR::PushData::NoStart) {
 		shader_data[layout.dispatch_thread_dword]      = dispatch.threads;
 		shader_data[layout.dispatch_thread_dword + 1u] = 1u;
@@ -507,6 +567,9 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	}
 	std::optional<SampledTexture> texture;
 	if (dispatch.sampler_word) texture = CreateSampledTexture(gpu);
+	std::vector<std::pair<BindingKind, SampledTexture>> class_textures;
+	std::vector<std::tuple<BindingKind, StorageTexture, HostBuffer>> class_storage;
+	std::vector<std::pair<BindingKind, vk::Sampler>>                class_samplers;
 	std::optional<StorageTexture> storage;
 	HostBuffer                    readback;
 	if (dispatch.image_texels) {
@@ -524,6 +587,31 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		const bool sampler = kind == BindingKind::Samplers;
 		const bool storage_kind =
 		    !sampler && Recompiler::IR::ImageBindingResourceClass(kind) == Recompiler::IR::ImageResourceClass::Storage;
+		if (dispatch.class_textures && sampler) {
+			class_samplers.emplace_back(kind, Checked(gpu.device.createSampler(vk::SamplerCreateInfo {}), "sampler creation"));
+			set_bindings.push_back({Recompiler::IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eSampler,
+			                        layout.descriptor_counts[static_cast<size_t>(kind)], vk::ShaderStageFlagBits::eCompute, nullptr});
+			continue;
+		}
+		if (dispatch.class_textures && storage_kind) {
+			Require(layout.descriptor_counts[static_cast<size_t>(kind)] == 1u,
+			        what + ": expected one storage image of binding " + std::to_string(static_cast<uint32_t>(kind)));
+			const auto value  = static_cast<uint32_t>(kind);
+			const auto format = value >= Recompiler::IR::FirstStorageImageBinding + 6u ? vk::Format::eR32Uint : vk::Format::eR32Sfloat;
+			class_storage.emplace_back(kind, CreateStorageTexture(gpu, 1u, 1u, format),
+			                           CreateHostBuffer(gpu, 4u, vk::BufferUsageFlagBits::eTransferDst));
+			set_bindings.push_back({Recompiler::IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eStorageImage, 1,
+			                        vk::ShaderStageFlagBits::eCompute, nullptr});
+			continue;
+		}
+		if (dispatch.class_textures && !sampler && !storage_kind) {
+			Require(layout.descriptor_counts[static_cast<size_t>(kind)] == 1u,
+			        what + ": expected one image of binding " + std::to_string(static_cast<uint32_t>(kind)));
+			class_textures.emplace_back(kind, CreateSampledTexture(gpu, TextureForBinding(kind).format));
+			set_bindings.push_back({Recompiler::IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eSampledImage, 1,
+			                        vk::ShaderStageFlagBits::eCompute, nullptr});
+			continue;
+		}
 		Require(layout.descriptor_counts[static_cast<size_t>(kind)] == 1u &&
 		            (storage_kind ? storage.has_value()
 		                          : texture && (sampler || Recompiler::IR::ImageBindingResourceClass(kind) ==
@@ -626,6 +714,37 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		}
 	}
 
+	for (const auto& [kind, made]: class_samplers) {
+		const auto count = layout.descriptor_counts[static_cast<size_t>(kind)];
+		const std::vector<vk::DescriptorImageInfo> infos(count, vk::DescriptorImageInfo {made, nullptr, {}});
+		vk::WriteDescriptorSet write;
+		write.dstSet          = set;
+		write.dstBinding      = Recompiler::IR::NativeBinding(ShaderType::Compute, kind);
+		write.descriptorCount = count;
+		write.descriptorType  = vk::DescriptorType::eSampler;
+		write.pImageInfo      = infos.data();
+		gpu.device.updateDescriptorSets(1, &write, 0, nullptr);
+	}
+	for (const auto& [kind, made, readback_buffer]: class_storage) {
+		const vk::DescriptorImageInfo image {nullptr, made.view, vk::ImageLayout::eGeneral};
+		vk::WriteDescriptorSet        write;
+		write.dstSet          = set;
+		write.dstBinding      = Recompiler::IR::NativeBinding(ShaderType::Compute, kind);
+		write.descriptorCount = 1;
+		write.descriptorType  = vk::DescriptorType::eStorageImage;
+		write.pImageInfo      = &image;
+		gpu.device.updateDescriptorSets(1, &write, 0, nullptr);
+	}
+	for (const auto& [kind, made]: class_textures) {
+		const vk::DescriptorImageInfo image {nullptr, made.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+		vk::WriteDescriptorSet        write;
+		write.dstSet          = set;
+		write.dstBinding      = Recompiler::IR::NativeBinding(ShaderType::Compute, kind);
+		write.descriptorCount = 1;
+		write.descriptorType  = vk::DescriptorType::eSampledImage;
+		write.pImageInfo      = &image;
+		gpu.device.updateDescriptorSets(1, &write, 0, nullptr);
+	}
 	if (storage) {
 		const vk::DescriptorImageInfo image {nullptr, storage->view, vk::ImageLayout::eGeneral};
 		for (const auto& binding: set_bindings) {
@@ -653,6 +772,8 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 	Checked(command.begin(begin), "command buffer begin");
 	if (texture) ClearSampledTexture(command, *texture);
+	for (const auto& [kind, made]: class_textures) ClearSampledTexture(command, made, TextureForBinding(kind).value);
+	for (const auto& [kind, made, readback_buffer]: class_storage) ClearStorageTexture(command, made);
 	if (storage) ClearStorageTexture(command, *storage);
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 	command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout, 0, 1, &set, 0, nullptr);
@@ -664,6 +785,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0,
 	                        nullptr, 0, nullptr);
 	if (storage) ReadStorageTexture(command, *storage, readback);
+	for (const auto& [kind, made, readback_buffer]: class_storage) ReadStorageTexture(command, made, readback_buffer);
 	Checked(command.end(), "command buffer end");
 	vk::SubmitInfo submit;
 	submit.commandBufferCount = 1;
@@ -694,6 +816,22 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		gpu.device.destroyImageView(texture->view);
 		gpu.device.destroyImage(texture->image);
 		gpu.device.freeMemory(texture->memory);
+	}
+	for (auto& [kind, made]: class_samplers) gpu.device.destroySampler(made);
+	for (auto& [kind, made, readback_buffer]: class_storage) {
+		uint32_t texel = 0;
+		std::memcpy(&texel, readback_buffer.mapped, sizeof(texel));
+		if (dispatch.storage_texels != nullptr) dispatch.storage_texels->emplace_back(static_cast<uint32_t>(kind), texel);
+		DestroyHostBuffer(gpu, readback_buffer);
+		gpu.device.destroyImageView(made.view);
+		gpu.device.destroyImage(made.image);
+		gpu.device.freeMemory(made.memory);
+	}
+	for (auto& [kind, made]: class_textures) {
+		gpu.device.destroySampler(made.sampler);
+		gpu.device.destroyImageView(made.view);
+		gpu.device.destroyImage(made.image);
+		gpu.device.freeMemory(made.memory);
 	}
 	if (storage) {
 		const auto* bytes = static_cast<const uint8_t*>(readback.mapped);
@@ -1779,10 +1917,113 @@ void PortedOpcodeValues(const Gpu& gpu) {
 
 }
 
+uint32_t FloatBits(float value) {
+	return std::bit_cast<uint32_t>(value);
+}
+
+uint32_t HalfBits(float value) {
+	const auto bits = std::bit_cast<uint32_t>(value);
+	const auto sign = (bits >> 16u) & 0x8000u;
+	if (std::isnan(value)) return sign | 0x7e00u;
+	const auto magnitude = std::fabs(value);
+	if (magnitude >= 65520.0f) return sign | 0x7c00u;
+	if (magnitude < 0.00006103515625f) {
+		const auto scaled = std::nearbyint(magnitude * 16777216.0f);
+		return sign | static_cast<uint32_t>(scaled);
+	}
+	int        exponent = 0;
+	const auto fraction = std::frexp(magnitude, &exponent);
+	auto       mantissa = static_cast<uint32_t>(std::nearbyint((fraction * 2.0f - 1.0f) * 1024.0f));
+	auto       biased   = static_cast<uint32_t>(exponent - 1 + 15);
+	if (mantissa == 1024u) {
+		mantissa = 0u;
+		++biased;
+	}
+	if (biased >= 31u) return sign | 0x7c00u;
+	return sign | (biased << 10u) | mantissa;
+}
+
+float HalfToFloat(uint32_t half) {
+	const auto sign     = (half & 0x8000u) != 0u ? -1.0f : 1.0f;
+	const auto exponent = (half >> 10u) & 0x1fu;
+	const auto mantissa = half & 0x3ffu;
+	if (exponent == 31u) return mantissa != 0u ? std::numeric_limits<float>::quiet_NaN() : sign * std::numeric_limits<float>::infinity();
+	if (exponent == 0u) return sign * std::ldexp(static_cast<float>(mantissa), -24);
+	return sign * std::ldexp(static_cast<float>(mantissa + 1024u), static_cast<int>(exponent) - 25);
+}
+
+bool HalfIsNan(uint32_t half) {
+	return (half & 0x7c00u) == 0x7c00u && (half & 0x3ffu) != 0u;
+}
+
+uint32_t ExpectedStoredComponent(const Recompiler::Format::BufferFormatInfo& info, uint32_t data, uint32_t data_bits) {
+	using T          = Recompiler::Format::ComponentType;
+	if (data_bits == 16u) {
+		if (info.type == T::Uint) data &= 0xffffu;
+		else if (info.type == T::Sint) data = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(data & 0xffffu)));
+		else data = FloatBits(HalfToFloat(data & 0xffffu));
+	}
+	const auto bits  = info.component_bits[0];
+	const auto mask  = bits == 32u ? 0xffffffffu : (1u << bits) - 1u;
+	const auto real  = std::bit_cast<float>(data);
+	const auto value = std::isnan(real) ? 0.0f : real;
+	const auto upper = static_cast<float>((1u << (bits - ((info.type == T::Snorm || info.type == T::Sscaled) ? 1u : 0u))) - 1u);
+	switch (info.type) {
+		case T::Uint: return data & mask;
+		case T::Sint: {
+			if (bits == 32u) return data;
+			const auto limit = (int64_t {1} << (bits - 1u)) - 1;
+			return static_cast<uint32_t>(std::clamp<int64_t>(static_cast<int32_t>(data), -limit - 1, limit)) & mask;
+		}
+		case T::Float: return bits == 32u ? data : HalfBits(real);
+		case T::Unorm: return static_cast<uint32_t>(std::nearbyint(std::clamp(value, 0.0f, 1.0f) * upper)) & mask;
+		case T::Snorm:
+			return static_cast<uint32_t>(static_cast<int32_t>(std::nearbyint(std::clamp(value, -1.0f, 1.0f) * upper))) & mask;
+		case T::Uscaled: return static_cast<uint32_t>(std::clamp(value, 0.0f, upper)) & mask;
+		case T::Sscaled: return static_cast<uint32_t>(static_cast<int32_t>(std::clamp(value, -upper - 1.0f, upper))) & mask;
+		default: return 0u;
+	}
+}
+
+std::vector<uint32_t> RoundingTies16(const Recompiler::Format::BufferFormatInfo& info) {
+	using T = Recompiler::Format::ComponentType;
+	std::vector<uint32_t> ties;
+	if (info.type != T::Unorm && info.type != T::Snorm) return ties;
+	const auto bits  = info.component_bits[0];
+	const auto upper = static_cast<float>((1u << (bits - (info.type == T::Snorm ? 1u : 0u))) - 1u);
+	for (uint32_t half = 0; half < 0x3c00u && ties.size() < 4u; ++half) {
+		const auto product = HalfToFloat(half) * upper;
+		const auto whole   = std::floor(product);
+		if (product - whole == 0.5f && std::fmod(whole, 2.0f) == 0.0f && whole >= 2.0f)
+			ties.push_back(info.type == T::Snorm && ties.size() % 2u == 1u ? half | 0x8000u : half);
+	}
+	return ties;
+}
+
+std::vector<uint32_t> RoundingTies(const Recompiler::Format::BufferFormatInfo& info) {
+	using T = Recompiler::Format::ComponentType;
+	std::vector<uint32_t> ties;
+	if (info.type != T::Unorm && info.type != T::Snorm) return ties;
+	const auto bits  = info.component_bits[0];
+	const auto upper = static_cast<float>((1u << (bits - (info.type == T::Snorm ? 1u : 0u))) - 1u);
+	for (uint32_t k = 2; k + 1u < static_cast<uint32_t>(upper) && ties.size() < 4u; k += 2u) {
+		for (const float sign: {1.0f, -1.0f}) {
+			if (sign < 0.0f && info.type == T::Unorm) continue;
+			const auto value = sign * static_cast<float>((2.0 * k + 1.0) / (2.0 * upper));
+			if (std::fabs(value * upper) == static_cast<float>(k) + 0.5f) ties.push_back(FloatBits(value));
+		}
+	}
+	return ties;
+}
+
 void RuntimeFormatStores(const Gpu& gpu) {
 	using F = Prospero::BufferFormat;
-	constexpr std::array<uint32_t, 7> code {0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c0000u,
-	                                        0xe0101000u, 0x80010201u, 0xbf810000u};
+	constexpr std::array<std::array<uint32_t, 7>, 4> codes {{
+	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe0101000u, 0x80010201u, 0xbf810000u},
+	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe0141000u, 0x80010201u, 0xbf810000u},
+	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe0181000u, 0x80010201u, 0xbf810000u},
+	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe01c1000u, 0x80010201u, 0xbf810000u},
+	}};
 	constexpr std::array<uint32_t, 24> values {
 	    0x7fc00000u, 0xffc00000u, 0x7f800000u, 0xff800000u, 0x501502f9u, 0xd01502f9u, 0x3f000000u, 0xbf000000u,
 	    0x3fc00000u, 0x43960000u, 0xc3960000u, 0x471c4000u, 40000u,       0xffff63c0u, 300u,        0xfffffed4u,
@@ -1790,33 +2031,317 @@ void RuntimeFormatStores(const Gpu& gpu) {
 	constexpr std::array formats {F::k8UInt,    F::k16UInt,    F::k32UInt,   F::k8SInt,     F::k16SInt,
 	                              F::k32SInt,   F::k16Float,   F::k32Float,  F::k8UNorm,    F::k16UNorm,
 	                              F::k8SNorm,   F::k16SNorm,   F::k8UScaled, F::k16UScaled, F::k8SScaled,
-	                              F::k16SScaled, F::k16_16Float, F::k8_8_8_8UNorm, F::k32_32UInt};
-	alignas(256) static std::array<uint32_t, Threads> input {};
-	alignas(256) static std::array<uint32_t, Threads> natural_output {};
-	alignas(256) static std::array<uint32_t, Threads> fallback_output {};
-	for (uint32_t tid = 0; tid < Threads; ++tid) input[tid] = values[tid % values.size()];
+	                              F::k16SScaled, F::k16_16Float, F::k8_8_8_8UNorm, F::k32_32UInt, F::k8_8SNorm,
+	                              F::k16_16_16_16SInt, F::k8_8_8_8UScaled};
+	constexpr std::array<std::array<uint32_t, 7>, 4> codes16 {{
+	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe2101000u, 0x80010201u, 0xbf810000u},
+	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe2141000u, 0x80010201u, 0xbf810000u},
+	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe2181000u, 0x80010201u, 0xbf810000u},
+	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe21c1000u, 0x80010201u, 0xbf810000u},
+	}};
+	constexpr uint32_t Lane = 16u;
+	alignas(256) static std::array<uint32_t, Threads * 4u> input {};
+	alignas(256) static std::array<uint8_t, Threads * Lane> natural_output {};
+	alignas(256) static std::array<uint8_t, Threads * Lane> fallback_output {};
+	alignas(256) static std::array<uint8_t, Threads * Lane> expected {};
+	uint32_t ties_checked = 0;
+	for (const auto format: formats) {
+		for (const uint32_t data_bits: {32u, 16u}) {
+		const auto info  = Recompiler::Format::GetFormatInfo(format);
+		auto       pool  = std::vector<uint32_t>(values.begin(), values.end());
+		auto       ties  = data_bits == 16u ? RoundingTies16(info) : RoundingTies(info);
+		if (data_bits == 16u)
+			for (auto& tie: ties) tie |= tie << 16u;
+		pool.insert(pool.begin(), ties.begin(), ties.end());
+		ties_checked += static_cast<uint32_t>(ties.size());
+		for (uint32_t word = 0; word < input.size(); ++word) input[word] = pool[(word * 7u + word / pool.size()) % pool.size()];
+		for (uint32_t word = 0; word < ties.size() && word < input.size(); ++word) {
+			input[word * 4u]      = ties[word];
+			input[word * 4u + 1u] = ties[word];
+		}
+		const auto word3 = 0xfacu | (static_cast<uint32_t>(format) << 12u) | (1u << 24u) | (3u << 28u);
+		for (uint32_t components = 1; components <= 4u; ++components) {
+			const auto name = std::string("runtime format store ") + std::to_string(static_cast<uint32_t>(format)) + " with " +
+			                  std::to_string(components) + " component(s)" + (data_bits == 16u ? " of 16 bits" : "");
+			expected.fill(0xa5u);
+			const auto bytes = info.component_bits[0] / 8u;
+			const auto data_of = [&](uint32_t tid, uint32_t component) {
+				if (component >= components) return std::pair<uint32_t, bool> {0u, false};
+				if (data_bits == 32u) {
+					const auto word = input[tid * 4u + component];
+					return std::pair<uint32_t, bool> {word, std::isnan(std::bit_cast<float>(word))};
+				}
+				const auto word = input[tid * 4u + component / 2u];
+				const auto half = (component & 1u) != 0u ? word >> 16u : word & 0xffffu;
+				return std::pair<uint32_t, bool> {half, HalfIsNan(half)};
+			};
+			for (uint32_t tid = 0; tid < Threads; ++tid) {
+				for (uint32_t component = 0; component < info.component_count; ++component) {
+					const auto stored = ExpectedStoredComponent(info, data_of(tid, component).first, data_bits);
+					for (uint32_t byte = 0; byte < bytes; ++byte)
+						expected[tid * Lane + component * bytes + byte] = static_cast<uint8_t>(stored >> (byte * 8u));
+				}
+			}
+			bool runtime_format = false;
+			for (const bool fallback: {false, true}) {
+				auto& output = fallback ? fallback_output : natural_output;
+				output.fill(0xa5u);
+				Dispatch dispatch;
+				dispatch.name           = name.c_str();
+				dispatch.code           = data_bits == 16u ? codes16[components - 1u] : codes[components - 1u];
+				dispatch.threads        = Threads;
+				dispatch.fallback       = fallback;
+				dispatch.runtime_format = fallback ? &runtime_format : nullptr;
+				dispatch.user_data =
+				    TwoBuffers(BufferDescriptor(input.data(), Threads * 16u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)),
+				               BufferDescriptor(output.data(), Threads * Lane, 0u, word3));
+				Require(Run(gpu, dispatch), name + ": the dispatch did not run");
+			}
+			Check(runtime_format, name + ": the fallback reads the stored format at run time");
+			uint32_t mismatches = 0;
+			for (uint32_t byte = 0; byte < expected.size() && mismatches < 4u; ++byte) {
+				const auto tid       = byte / Lane;
+				const auto component = (byte % Lane) / std::max(bytes, 1u);
+				const bool nan_float = info.type == Recompiler::Format::ComponentType::Float &&
+				                       component < info.component_count && data_of(tid, component).second;
+				const bool same_paths     = natural_output[byte] == fallback_output[byte];
+				const bool expected_value = nan_float || natural_output[byte] == expected[byte];
+				if (same_paths && expected_value) continue;
+				++mismatches;
+				Check(false, name + ": byte " + std::to_string(byte) + " lane " + std::to_string(tid) + " input " +
+				                 Hex(input[tid * 4u + std::min(component, 3u)]) + " natural " + Hex(natural_output[byte]) +
+				                 " fallback " + Hex(fallback_output[byte]) + " expected " + Hex(expected[byte]));
+			}
+		}
+		}
+	}
+	Check(ties_checked >= 16u, "rounding ties were found for the normalized formats");
+}
+
+void RuntimeFormatLoads16(const Gpu& gpu) {
+	using F = Prospero::BufferFormat;
+	constexpr std::array<uint32_t, 4> loads {0xe2001000u, 0xe2041000u, 0xe2081000u, 0xe20c1000u};
+	constexpr std::array<uint32_t, 24> values {
+	    0x7fc00000u, 0xffc00000u, 0x7f800000u, 0xff800000u, 0x501502f9u, 0xd01502f9u, 0x3f000000u, 0xbf000000u,
+	    0x3fc00000u, 0x43960000u, 0xc3960000u, 0x471c4000u, 40000u,       0xffff63c0u, 300u,        0xfffffed4u,
+	    0x7fffffffu, 0x80000000u, 255u,        256u,        65535u,       65536u,      0xffffffffu, 0x00000001u};
+	constexpr std::array formats {F::k8UInt,    F::k16UInt,    F::k32UInt,   F::k8SInt,     F::k16SInt,
+	                              F::k32SInt,   F::k16Float,   F::k32Float,  F::k8UNorm,    F::k16UNorm,
+	                              F::k8SNorm,   F::k16SNorm,   F::k8UScaled, F::k16UScaled, F::k8SScaled,
+	                              F::k16SScaled, F::k16_16Float, F::k8_8_8_8UNorm, F::k32_32UInt, F::k8_8SNorm,
+	                              F::k16_16_16_16SInt, F::k8_8_8_8UScaled, F::k32_32_32_32Float};
+	alignas(256) static std::array<uint32_t, Threads * 4u> input {};
+	alignas(256) static std::array<uint32_t, Threads * 4u> natural_output {};
+	alignas(256) static std::array<uint32_t, Threads * 4u> fallback_output {};
+	for (uint32_t word = 0; word < input.size(); ++word) input[word] = values[(word * 7u + word / values.size()) % values.size()];
 	for (const auto format: formats) {
 		const auto word3 = 0xfacu | (static_cast<uint32_t>(format) << 12u) | (1u << 24u) | (3u << 28u);
-		const auto name  = std::string("runtime format store ") + std::to_string(static_cast<uint32_t>(format));
-		bool       runtime_format = false;
-		for (const bool fallback: {false, true}) {
-			auto& output = fallback ? fallback_output : natural_output;
-			output.fill(0xdeadbeefu);
-			Dispatch dispatch;
-			dispatch.name           = name.c_str();
-			dispatch.code           = code;
-			dispatch.threads        = Threads;
-			dispatch.fallback       = fallback;
-			dispatch.runtime_format = fallback ? &runtime_format : nullptr;
-			dispatch.user_data      = TwoBuffers(BufferDescriptor(input.data(), Threads * 4u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)),
-			                                     BufferDescriptor(output.data(), Threads * 4u, 0u, word3));
-			Require(Run(gpu, dispatch), name + ": the dispatch did not run");
+		for (uint32_t components = 1; components <= 4u; ++components) {
+			const auto name = std::string("runtime format load ") + std::to_string(static_cast<uint32_t>(format)) + " of " +
+			                  std::to_string(components) + " 16-bit component(s)";
+			const std::array<uint32_t, 8> code {0x34020084u, 0x7e060280u, loads[components - 1u], 0x80000201u,
+			                                    0xbf8c3f70u, 0xe0741000u, 0x80010201u, 0xbf810000u};
+			bool runtime_read = false;
+			for (const bool fallback: {false, true}) {
+				auto& output = fallback ? fallback_output : natural_output;
+				output.fill(0xdeadbeefu);
+				Dispatch dispatch;
+				dispatch.name         = name.c_str();
+				dispatch.code         = code;
+				dispatch.threads      = Threads;
+				dispatch.fallback     = fallback;
+				dispatch.runtime_read = fallback ? &runtime_read : nullptr;
+				dispatch.user_data    = TwoBuffers(BufferDescriptor(input.data(), Threads * 16u, 0u, word3),
+				                                   BufferDescriptor(output.data(), Threads * 16u, 0u,
+				                                                    0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)));
+				Require(Run(gpu, dispatch), name + ": the dispatch did not run");
+			}
+			const auto info   = Recompiler::Format::GetFormatInfo(format);
+			const bool narrow = info.component_bits[0] < 32u;
+			Check(runtime_read || narrow, name + ": the fallback reads the buffer format at run time");
+			uint32_t mismatches = 0;
+			for (uint32_t word = 0; word < natural_output.size() && mismatches < 4u; ++word) {
+				if (natural_output[word] == fallback_output[word]) continue;
+				++mismatches;
+				Check(false, name + ": word " + std::to_string(word) + " natural " + Hex(natural_output[word]) + " fallback " +
+				                 Hex(fallback_output[word]));
+			}
 		}
-		Check(runtime_format, name + ": the fallback reads the stored format at run time");
-		for (uint32_t tid = 0; tid < Threads; ++tid) {
-			Check(natural_output[tid] == fallback_output[tid],
-			      name + ": lane " + std::to_string(tid) + " input " + Hex(input[tid]) + " natural " + Hex(natural_output[tid]) +
-			          " fallback " + Hex(fallback_output[tid]));
+	}
+}
+
+void DirectImageBanks(const Gpu& gpu) {
+	using F = Prospero::BufferFormat;
+	constexpr std::array<uint32_t, 8> load {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                        0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbf810000u};
+	constexpr std::array<uint32_t, 8> sample {0x7e0002f0u, 0x7e0202f0u, 0xf0800f08u, 0x00600200u,
+	                                          0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbf810000u};
+	alignas(256) static std::array<uint32_t, 4> natural_output {};
+	alignas(256) static std::array<uint32_t, 4> fallback_output {};
+	const auto texture = [](F format, uint32_t type = 9u) {
+		std::array<uint32_t, 8> words {0x100u, (static_cast<uint32_t>(format) << 20u) | (3u << 30u), 15u, 0xfacu | (type << 28u)};
+		return words;
+	};
+	const auto user_data = [&](F format, std::array<uint32_t, 4>& output, uint32_t type = 9u) {
+		std::array<uint32_t, UserDataDwords> words {};
+		const auto image  = texture(format, type);
+		const auto buffer = BufferDescriptor(output.data(), 16u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u));
+		std::copy(image.begin(), image.end(), words.begin());
+		std::copy(buffer.begin(), buffer.end(), words.begin() + 8);
+		return words;
+	};
+	struct Case {
+		const char* access;
+		std::span<const uint32_t> code;
+		F first;
+		F live;
+		uint32_t arm;
+		uint32_t bits;
+	};
+	const std::array<Case, 14> cases {{
+	    {"load", load, F::k32Float, F::k32Float, 0u, 0u},
+	    {"load", load, F::k32Float, F::k32UInt, 1u, 0u},
+	    {"load", load, F::k32Float, F::k32SInt, 2u, 0u},
+	    {"load", load, F::k32UInt, F::k32Float, 0u, 0u},
+	    {"load", load, F::k32UInt, F::k32SInt, 2u, 0u},
+	    {"load", load, F::k32SInt, F::k32UInt, 1u, 0u},
+	    {"load", load, F::k32SInt, F::k32Float, 0u, 0u},
+	    {"sample", sample, F::k32Float, F::k32Float, 0u, 0u},
+	    {"sample", sample, F::k32Float, F::k32UInt, 1u, 0u},
+	    {"sample", sample, F::k32UInt, F::k32Float, 0u, 0u},
+	    {"sample", sample, F::k32SInt, F::k32UInt, 1u, 0u},
+	    {"sample", sample, F::k32Float, F::k8Srgb, 0u, Recompiler::IR::ImageBankSrgb8},
+	    {"sample", sample, F::k8Srgb, F::k32Float, 0u, 0u},
+	    {"sample", sample, F::k8Srgb, F::k8Srgb, 0u, Recompiler::IR::ImageBankSrgb8},
+	}};
+	for (const auto& entry: cases) {
+		const auto name = std::string("direct image bank, ") + entry.access + " " +
+		                  std::to_string(static_cast<uint32_t>(entry.live)) + " on a fallback built from " +
+		                  std::to_string(static_cast<uint32_t>(entry.first));
+		natural_output.fill(0xdeadbeefu);
+		fallback_output.fill(0xdeadbeefu);
+		const auto first = user_data(entry.first, fallback_output);
+		Dispatch natural;
+		natural.name           = name.c_str();
+		natural.code           = entry.code;
+		natural.threads        = WaveSize;
+		natural.class_textures = true;
+		natural.user_data      = user_data(entry.live, natural_output);
+		Require(Run(gpu, natural), name + ": the natural variant did not run");
+		uint32_t bank     = UINT32_MAX;
+		auto     fallback = natural;
+		fallback.user_data     = user_data(entry.live, fallback_output);
+		fallback.fallback_from = &first;
+		fallback.bank          = &bank;
+		Require(Run(gpu, fallback), name + ": the fallback variant did not run");
+		Check(bank == (entry.arm | entry.bits), name + ": the dispatch takes bank word " + Hex(entry.arm | entry.bits) +
+		                                            ", not " + Hex(bank));
+		Check(natural_output == fallback_output && natural_output[0] != 0xdeadbeefu,
+		      name + ": natural " + Hex(natural_output[0]) + " " + Hex(natural_output[3]) + " fallback " +
+		          Hex(fallback_output[0]) + " " + Hex(fallback_output[3]));
+	}
+	{
+		const auto name  = std::string("direct image bank, a cube descriptor on a 2D instruction");
+		const auto first = user_data(F::k32Float, fallback_output);
+		Dispatch   fallback;
+		fallback.name           = name.c_str();
+		fallback.code           = load;
+		fallback.threads        = WaveSize;
+		fallback.class_textures = true;
+		fallback.user_data      = user_data(F::k32Float, fallback_output, 11u);
+		fallback.fallback_from  = &first;
+		bool refused            = false;
+		fallback.refused        = &refused;
+		Run(gpu, fallback);
+		Check(refused, name + ": the fallback refuses a kind it has no arm for");
+	}
+	constexpr std::array<uint32_t, 8> copy {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                        0xbf8c3f70u, 0xf0201f08u, 0x00020200u, 0xbf810000u};
+	const auto two_roots = [&](F source, F target) {
+		std::array<uint32_t, UserDataDwords> words {};
+		const auto a = texture(source);
+		const auto b = texture(target);
+		std::copy(a.begin(), a.end(), words.begin());
+		std::copy(b.begin(), b.end(), words.begin() + 8);
+		return words;
+	};
+	const auto first_pair = two_roots(F::k32Float, F::k32Float);
+	const std::array<std::pair<F, F>, 4> pairs {{{F::k32Float, F::k32UInt}, {F::k32UInt, F::k32UInt},
+	                                             {F::k32SInt, F::k32UInt}, {F::k32Float, F::k32Float}}};
+	for (const auto& [source, target]: pairs) {
+		const auto name = std::string("two direct image banks, ") + std::to_string(static_cast<uint32_t>(source)) + " into " +
+		                  std::to_string(static_cast<uint32_t>(target));
+		std::vector<std::pair<uint32_t, uint32_t>> natural_texels;
+		std::vector<std::pair<uint32_t, uint32_t>> fallback_texels;
+		Dispatch natural;
+		natural.name           = name.c_str();
+		natural.code           = copy;
+		natural.threads        = WaveSize;
+		natural.class_textures = true;
+		natural.user_data      = two_roots(source, target);
+		natural.storage_texels = &natural_texels;
+		Require(Run(gpu, natural), name + ": the natural variant did not run");
+		auto fallback           = natural;
+		fallback.fallback_from  = &first_pair;
+		fallback.storage_texels = &fallback_texels;
+		Require(Run(gpu, fallback), name + ": the fallback variant did not run");
+		Check(natural_texels.size() == 1u && fallback_texels.size() == 2u, name + ": one storage image per class");
+		if (natural_texels.size() != 1u) continue;
+		uint32_t written = 0;
+		for (const auto& [kind, texel]: fallback_texels) {
+			if (kind == natural_texels.front().first) {
+				Check(texel == natural_texels.front().second && texel != 0u,
+				      name + ": natural " + Hex(natural_texels.front().second) + " fallback " + Hex(texel));
+				++written;
+			} else {
+				Check(texel == 0u, name + ": the arm of the other class was written: " + Hex(texel));
+			}
+		}
+		Check(written == 1u, name + ": the fallback wrote the image of the dispatch's class");
+	}
+	constexpr std::array<uint32_t, 10> store {0x7e000280u, 0x7e020280u, 0x7e0402ffu, 0x40490fdbu, 0x7e060280u,
+	                                          0x7e080280u, 0x7e0a02f2u, 0xf0201f08u, 0x00000200u, 0xbf810000u};
+	const auto storage_data = [&](F format) {
+		std::array<uint32_t, UserDataDwords> words {};
+		const auto image = texture(format);
+		std::copy(image.begin(), image.end(), words.begin());
+		return words;
+	};
+	for (const auto first_format: {F::k32Float, F::k32UInt}) {
+		const auto first_storage = storage_data(first_format);
+		for (const auto& [format, arm]: std::array<std::pair<F, uint32_t>, 2> {{{F::k32Float, 0u}, {F::k32UInt, 1u}}}) {
+			const auto name = std::string("direct storage image bank, format ") + std::to_string(static_cast<uint32_t>(format)) +
+			                  " on a fallback built from " + std::to_string(static_cast<uint32_t>(first_format));
+			std::vector<std::pair<uint32_t, uint32_t>> natural_texels;
+			std::vector<std::pair<uint32_t, uint32_t>> fallback_texels;
+			Dispatch natural;
+			natural.name           = name.c_str();
+			natural.code           = store;
+			natural.threads        = WaveSize;
+			natural.class_textures = true;
+			natural.user_data      = storage_data(format);
+			natural.storage_texels = &natural_texels;
+			Require(Run(gpu, natural), name + ": the natural variant did not run");
+			uint32_t bank     = UINT32_MAX;
+			auto     fallback = natural;
+			fallback.fallback_from  = &first_storage;
+			fallback.bank           = &bank;
+			fallback.storage_texels = &fallback_texels;
+			Require(Run(gpu, fallback), name + ": the fallback variant did not run");
+			Check(bank == arm, name + ": the dispatch takes arm " + std::to_string(arm) + ", not " + std::to_string(bank));
+			Check(natural_texels.size() == 1u && fallback_texels.size() == 2u, name + ": one storage image per class");
+			if (natural_texels.size() != 1u) continue;
+			uint32_t written = 0;
+			for (const auto& [kind, texel]: fallback_texels) {
+				if (kind == natural_texels.front().first) {
+					Check(texel == natural_texels.front().second && texel == 0x40490fdbu,
+					      name + ": natural " + Hex(natural_texels.front().second) + " fallback " + Hex(texel));
+					++written;
+				} else {
+					Check(texel == 0u, name + ": the arm of the other class was written: " + Hex(texel));
+				}
+			}
+			Check(written == 1u, name + ": the fallback wrote the image of the dispatch's class");
 		}
 	}
 }
@@ -1832,6 +2357,9 @@ int main(int argc, char** argv) {
 		NarrowImageAtomic(*gpu);
 	} else if (test == "runtime-format-stores") {
 		RuntimeFormatStores(*gpu);
+		RuntimeFormatLoads16(*gpu);
+	} else if (test == "direct-image-banks") {
+		DirectImageBanks(*gpu);
 	} else if (test == "sampler-spill" || test == "correlated-phi") {
 		const auto* name = test == "sampler-spill" ? "sampler spill" : "correlated phi";
 		const auto subgroup32 = ComputeSubgroup32(*gpu, HostSubgroup);

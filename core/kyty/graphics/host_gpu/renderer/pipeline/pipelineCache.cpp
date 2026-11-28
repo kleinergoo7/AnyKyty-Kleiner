@@ -933,6 +933,7 @@ void GuestReadLog::RefreshDescriptorWords(
 			}
 			const auto& plan     = *plans[load.stage];
 			auto&       snapshot = resources[load.stage];
+			ShaderRecompiler::IR::ReadySrtWalker(plan);
 			const auto flat_word = uint64_t {load.source} * 8u + load.word;
 			if (flat_word < plan.descriptor_word_flat.size() &&
 			    plan.descriptor_word_flat[flat_word] < snapshot.flattened_srt.size()) {
@@ -1478,7 +1479,6 @@ size_t PipelineCache::FindReadyComputeVariant(const Program& program,
 
 ShaderModule* PipelineCache::ServeComputeVariant(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
                                                  uint32_t push_data_cursor, const ShaderModule* exact) {
-	using Step = ShaderRecompiler::IR::ServeRefusal::Step;
 	ShaderRecompiler::IR::ClearServeRefusal();
 	t_compute_serve_miss = {};
 	const auto& plan = program.resource_plan;
@@ -1598,10 +1598,15 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 	for (const auto& module: program.modules) {
 		if (!module.shared_variant) recorded.push_back(&module.specialization);
 	}
+	recorded.push_back(&program.specialization);
 	ShaderRecompiler::IR::ResourceSpecialization fallback;
 	ShaderRecompiler::IR::ResourceSnapshot       resources;
-	if (!ShaderRecompiler::IR::MaterializeFallbackResources(program.resource_plan, runtime, resources, fallback, recorded) ||
-	    fallback == program.specialization || program.Failed(fallback, push_data_cursor)) {
+	if (!ShaderRecompiler::IR::MaterializeFallbackResources(program.resource_plan, runtime, resources, fallback, recorded)) {
+		program.fallback_shape = program.specialization;
+		return true;
+	}
+	if (fallback == program.specialization || program.Failed(fallback, push_data_cursor)) {
+		program.fallback_shape = fallback;
 		return true;
 	}
 	const bool known = std::ranges::any_of(program.modules, [&](const ShaderModule& module) {
@@ -1610,16 +1615,22 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		       layout.push_data_start_dword ==
 		           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords());
 	});
-	if (known) return true;
+	if (known) {
+		program.fallback_shape = fallback;
+		return true;
+	}
 	const auto log = [&](const char* how) {
 		if (!ShaderVariantLog()) return;
 		PipelineCacheLog("[kyty-variant] fallback stage=CS shader={:016x} natural={:016x} images={}/{} {} @{}", params.hash,
-		                 ResourceShapeFingerprint(natural != nullptr ? (*natural)->first : program.specialization),
-		                 (natural != nullptr ? (*natural)->first : program.specialization).images.size(),
-		                 (natural != nullptr ? program.specialization : fallback).images.size(), how,
+		                 ResourceShapeFingerprint(natural != nullptr && natural->has_value() ? (*natural)->first
+		                                                                                      : program.specialization),
+		                 (natural != nullptr && natural->has_value() ? (*natural)->first : program.specialization).images.size(),
+		                 (natural != nullptr && natural->has_value() ? program.specialization : fallback).images.size(), how,
 		                 std::chrono::steady_clock::now().time_since_epoch().count());
 	};
-	if (natural != nullptr) {
+	if (natural != nullptr && program.modules.empty() &&
+	    (ShaderRecompiler::IR::ComputeFallbackFirst(program.resource_plan, program.specialization) ||
+	     !SpecializesComputeInBackground())) {
 		natural->emplace(std::move(program.specialization), std::move(program.resources));
 		program.specialization = std::move(fallback);
 		program.resources      = std::move(resources);
@@ -1627,7 +1638,10 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		SpecializeComputeVariant(key, program, params, input_info, (*natural)->first, push_data_cursor);
 		return true;
 	}
+	if (m_in_flight.contains(key)) return false;
+	program.fallback_pending.reset();
 	QueueCompile(key, params, input_info, push_data_cursor, &fallback, m_guest_traversal, false, m_lane_pairs, true);
+	program.fallback_pending = fallback;
 	log("queued");
 	return true;
 }
@@ -1811,6 +1825,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #if defined(ANYPS5_KYTY)
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
+			if (cached.fallback_pending && !m_in_flight.contains(entry->first)) cached.fallback_pending.reset();
+			if (generic && cached.fallback_known && !cached.fallback_pending && cached.fallback_shape &&
+			    ShaderRecompiler::IR::FallbackRoomExceeded(cached.resource_plan, *cached.fallback_shape, cached.specialization)) {
+				cached.fallback_known = false;
+				cached.fallback_wait  = 0;
+			}
 			if (generic && !cached.fallback_known) {
 				if (cached.fallback_wait != 0u) {
 					--cached.fallback_wait;
@@ -2002,26 +2022,26 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
 	if (const auto found = m_program_cache.find(m_lookup_key); found != m_program_cache.end()) {
-		if (found->second.modules.empty()) {
-			found->second.skip_dispatch          = true;
-			found->second.serve_runtime_samplers = serve_runtime_samplers;
-			found->second.skip_cause             = Common::SkipLog::Cause::RecompilerStopped;
-			if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor);
-		} else {
-			found->second.NoteFailed(push_data_cursor);
-			if (natural) {
-				found->second.specialization = std::move(natural->first);
-				found->second.resources      = std::move(natural->second);
-				natural.reset();
-				if (Common::Fallback::Run("draw or dispatch skipped: the shader recompiler stopped",
-				                          "PipelineCache::GetProgram", params.hash, 0,
-				                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
-					return built;
-				}
-				Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
-				found->second.NoteFailed(push_data_cursor);
+		auto& program = found->second;
+		program.NoteFailed(push_data_cursor);
+		if (natural) {
+			program.specialization = std::move(natural->first);
+			program.resources      = std::move(natural->second);
+			natural.reset();
+			if (Common::Fallback::Run("draw or dispatch skipped: the shader recompiler stopped",
+			                          "PipelineCache::GetProgram", params.hash, 0,
+			                          [&]() KYTY_NO_THREAD_SAFETY_ANALYSIS { built = build(); })) {
+				return built;
 			}
+			Common::SkipLog::Fail(Common::SkipLog::Cause::RecompilerStopped, params.hash);
+			program.NoteFailed(push_data_cursor);
 		}
+		program.serve_runtime_samplers = serve_runtime_samplers;
+		if (program.modules.empty() && !m_in_flight.contains(found->first)) {
+			program.skip_dispatch = true;
+			program.skip_cause    = Common::SkipLog::Cause::RecompilerStopped;
+		}
+		if (serve_runtime_samplers) return GetRuntimeSamplerProgram(params, input_info, push_data_cursor);
 	} else {
 		m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch          = true,
 		                                               .serve_runtime_samplers = serve_runtime_samplers,
@@ -2053,6 +2073,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		WarmUp(shader_store, driver_cache_restored);
 	}
 	OpenManifest();
+	WarmSrtWalkers();
 	for (uint32_t i = 0; i < CompileWorkers; i++) {
 		m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
 	}
@@ -2092,6 +2113,8 @@ void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
 }
 
 PipelineCache::~PipelineCache() {
+	m_walker_warmer.reset();
+	LogSrtWalkers("at the end of the session");
 	m_cancel_on_stop.reset();
 	CancelCompileWaits();
 	m_foreground_compile.Join();
@@ -3070,10 +3093,21 @@ void PipelineCache::QueueCompile(const ProgramKey& key, const ShaderParams& para
 bool PipelineCache::WaitForCompile(const ProgramKey& key) {
 	const auto pending = m_in_flight.find(key);
 	if (pending == m_in_flight.end()) return false;
+#if defined(ANYPS5_KYTY)
+	if (const auto program = m_program_cache.find(key);
+	    program != m_program_cache.end() && program->second.fallback_pending && !program->second.modules.empty()) {
+		return false;
+	}
+#endif
 	if (pending->second) {
 		pending->second->request_stop();
 #if defined(ANYPS5_KYTY)
 		NoteSubmitAheadDone(key, nullptr);
+		if (const auto program = m_program_cache.find(key);
+		    program != m_program_cache.end() && program->second.fallback_pending) {
+			program->second.fallback_pending.reset();
+			program->second.fallback_known = false;
+		}
 #endif
 		m_in_flight.erase(pending);
 		return false;
@@ -3169,6 +3203,20 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 		}
 	}
 	Program* finished = nullptr;
+	if (const auto waiting = m_program_cache.find(job.key); waiting != m_program_cache.end() &&
+	                                                         waiting->second.fallback_pending && job.specialization &&
+	                                                         *job.specialization == *waiting->second.fallback_pending) {
+		if (module) {
+			waiting->second.fallback_shape = std::move(waiting->second.fallback_pending);
+		} else {
+			const auto code = waiting->second.FunctionCode();
+			waiting->second.failed_variants.push_back({.specialization   = *job.specialization,
+			                                           .push_data_cursor = job.push_data_cursor,
+			                                           .function_code    = {code.begin(), code.end()}});
+			waiting->second.fallback_known = false;
+		}
+		waiting->second.fallback_pending.reset();
+	}
 #endif
 	if (module) {
 		auto entry = m_program_cache.find(job.key);

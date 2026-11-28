@@ -16,6 +16,7 @@
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
+#include "graphics/host_gpu/renderer/cache/mirrorEviction.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/execHelpers.h"
@@ -1734,19 +1735,21 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size) {
 	}
 	m_fresh.clear();
 	m_guest_mirror->NoteRange(vaddr, size, &m_fresh);
-	if (!m_fresh.empty() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
+	if (!m_fresh.empty() && !m_mirror_pacer.Pressured() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
 		auto last = m_fresh.back().second;
 		if (std::find(m_growth_ends.begin(), m_growth_ends.end(), m_fresh.front().first) != m_growth_ends.end()) {
 			const auto leap = std::min({StreamLeap, m_guest_mirror->WindowRemaining(last - 1) - 1,
 			                            m_guest_mirror->Size() - (m_guest_mirror->Offset(last - 1) + 1),
 			                            m_guest_mirror->GuestSpan() - (last - m_guest_mirror->Base())});
 			m_guest_mirror->NoteRange(last, leap, &m_fresh);
+			m_guest_mirror->Use(last, leap);
 			last += leap;
 		}
 		m_growth_ends[m_growth_next++ % m_growth_ends.size()] = last;
 	}
 	for (const auto& [begin, end]: m_fresh) {
 		NoteBlockRegions(begin, end, true);
+		m_mirror_pacer.NoteFresh(end - begin);
 	}
 	m_fresh.clear();
 	const auto begin = Common::AlignDown(vaddr, CACHING_PAGESIZE);
@@ -3217,16 +3220,7 @@ void BufferCache::TickGuestMirror() {
 		return;
 	}
 	if (now - m_guest_mirror_line < 10'000'000'000) return;
-	uint64_t used = 0, budget = 0;
-	if (m_graphics.CanReportMemoryUsage()) {
-		std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
-		const auto count = m_graphics.GetHeapUsage(heaps);
-		for (uint32_t heap = 0; heap < count; heap++) {
-			if (!heaps[heap].device_local) continue;
-			used += heaps[heap].usage;
-			budget += heaps[heap].budget;
-		}
-	}
+	const auto local      = m_graphics.CanReportMemoryUsage() ? m_graphics.GetLocalMemoryUsage() : LocalMemorySample {};
 	const auto seconds    = static_cast<double>(now - m_guest_mirror_line) / 1e9;
 	const auto frames     = Frame() - std::exchange(m_guest_mirror_frames, Frame());
 	const auto evictions  = std::exchange(m_guest_mirror_evictions, 0);
@@ -3238,26 +3232,33 @@ void BufferCache::TickGuestMirror() {
 	    "[kyty-mirror] summary of the last {:.1f} s: {} frames; {} blocks of {} KiB bound ({:.1f} MiB, {} chunks of {} MiB) "
 	    "in a mirror of {} GiB; {} blocks bound in {} vkQueueBindSparse calls ({:.3f} calls and {:.2f} blocks per frame), {:.2f} "
 	    "ms in the calls, {:.1f} ms until they were done (longest {:.2f} ms); {} submissions waited for a bind; {} blocks unbound "
-	    "in {} evictions by age under memory pressure; {} blocks noted outside the mirror; {} reads of unbound blocks; "
-	    "device-local memory {} MiB used of a {} MiB budget; {} bind requests, {:.3f} ms from the request to the bound block on "
+	    "in {} evictions by age; {} chunks in host memory; {} waits for the binder before an eviction; "
+	    "{} blocks noted outside the mirror; "
+	    "{} reads of unbound blocks; "
+	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget); {} bind requests, {:.3f} ms from the request to the bound block on "
 	    "average (longest {:.2f} ms)\n",
 	    seconds, frames, stats.bound_blocks, block >> 10u, static_cast<double>(stats.bound_blocks * block) / static_cast<double>(MiB),
 	    stats.chunks, std::max(GuestMirror::ChunkBytes, block) / MiB, mirror.Size() / GuestMirror::GiB, stats.blocks, stats.calls,
 	    per(stats.calls), per(stats.blocks), static_cast<double>(stats.call_ns) / 1e6, static_cast<double>(stats.done_ns) / 1e6,
-	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, mirror.OutsideBlocks(),
-	    stats.unbound_reads, used / MiB, budget / MiB, stats.requests,
+	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, stats.spilled_chunks, stats.settles,
+	    mirror.OutsideBlocks(),
+	    stats.unbound_reads, local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
 	    stats.requests != 0 ? static_cast<double>(stats.request_ns) / 1e6 / static_cast<double>(stats.requests) : 0.0,
 	    static_cast<double>(stats.request_longest_ns) / 1e6));
 	if (m_host_view->Enabled()) {
-		const auto host = m_host_view->Totals();
+		const auto host                     = m_host_view->Totals();
+		const auto holes                    = m_host_view->TakeHoleChecks();
 		::Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-host-view] {} imports of guest memory ({:.1f} MiB), {} refused; {} unmaps waited for the GPU; {:.1f} MiB "
 		    "copied in command order into blocks bound behind a dispatch that stores by device address; {:.1f} MiB of mapped "
 		    "memory without an import bound for the dispatches whose reach is not known; {} shader accesses went to guest "
-		    "memory through an import ({:.2f} per frame)\n",
+		    "memory through an import ({:.2f} per frame); {} unimported holes checked for populated pages, {} kept "
+		    "unchecked, {} of them only by the block counts of their own backing file; {} of {} refreshes found no "
+		    "backing file or hole changed since a refresh that checked none\n",
 		    host.imports, static_cast<double>(host.bytes) / static_cast<double>(MiB), host.refused, host.waits,
 		    static_cast<double>(host.ordered) / static_cast<double>(MiB),
-		    static_cast<double>(m_unimported_bytes) / static_cast<double>(MiB), m_host_accesses, per(m_host_accesses)));
+		    static_cast<double>(m_unimported_bytes) / static_cast<double>(MiB), m_host_accesses, per(m_host_accesses),
+		    holes.checked, holes.kept, holes.kept_by_file, holes.quiet, holes.refreshes));
 		m_host_accesses = 0;
 		if (!m_host_access_read) {
 			if (!m_host_access_download) {
@@ -3280,39 +3281,38 @@ void BufferCache::TickGuestMirror() {
 
 void BufferCache::RunGarbageCollector() {
 	m_gc_tick++;
-	m_guest_mirror->Age(static_cast<uint32_t>(Frame()));
+	const auto stamp = m_mirror_pacer.StampAt(SteadyNs());
+	m_guest_mirror->Age(stamp);
+	m_mirror_pacer.Fold(stamp);
 	TickGuestMirror();
 	EvictOldBlocks();
 }
 
+void BufferCache::PaceGuestMirror() {
+	if (m_mirror_pacer.Due(SteadyNs())) EvictOldBlocks();
+}
+
 void BufferCache::EvictOldBlocks() {
-	static constexpr uint64_t PressureMargin = 256 * MiB;
-	static constexpr uint64_t MaxEvictBytes  = 32 * MiB;
-	static constexpr uint64_t YoungFrames    = 80;
-	const auto                now            = SteadyNs();
-	const auto                frame          = Frame();
-	if (now - m_evict_check < 1'000'000'000 || !m_graphics.CanReportMemoryUsage() || frame <= YoungFrames) {
+	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
-	m_evict_check = now;
-	uint64_t                                                   used = 0, budget = 0;
-	std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
-	const auto                                                 count = m_graphics.GetHeapUsage(heaps);
-	for (uint32_t heap = 0; heap < count; heap++) {
-		if (!heaps[heap].device_local) continue;
-		used += heaps[heap].usage;
-		budget += heaps[heap].budget;
-	}
-	if (budget == 0 || used + PressureMargin < budget) {
-		return;
-	}
-	const auto block  = m_guest_mirror->BlockSize();
-	const auto wanted = std::min(used + PressureMargin - budget, MaxEvictBytes);
-	m_guest_mirror->PickOldest((wanted + block - 1) / block, static_cast<uint32_t>(frame - YoungFrames), m_victims);
-	if (!m_victims.empty()) {
-		EvictBlocks(m_victims);
-		m_guest_mirror_evictions++;
-	}
+	(void)m_mirror_pacer.Run(
+	    SteadyNs(),
+	    [this] {
+		    const auto local = m_graphics.GetLocalMemoryUsage();
+		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks()};
+	    },
+	    [this](uint64_t over, uint32_t older_than) -> const GuestMirror::Runs& {
+		    m_guest_mirror->PickVictims(over, older_than, m_victims);
+		    return m_victims;
+	    },
+	    [this](const GuestMirror::Runs& victims) -> uint64_t {
+		    if (victims.empty()) return 0;
+		    DrainHostCopies();
+		    EvictBlocks(victims);
+		    m_guest_mirror_evictions++;
+		    return victims.size();
+	    });
 }
 
 void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {

@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "kytyShaderStoreStamp.h"
 
 #include <fmt/format.h>
 #include <magic_enum.hpp>
@@ -17,6 +18,8 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -62,6 +65,8 @@ constexpr uint64_t ImageArena    = 0x0000700000000000ull;
 
 using Words = std::array<uint32_t, 8>;
 
+bool g_trace = std::getenv("BENCH_TRACE") != nullptr;
+
 struct Table {
 	uint64_t           base  = 0;
 	uint64_t           first = 0;
@@ -95,7 +100,13 @@ struct Guest {
 		const auto offset = address - table.base - table.first;
 		const auto entry  = offset / table.step;
 		const auto word   = (offset % table.step) / 4u;
-		if (entry >= table.entries.size() || word >= 8u) return 0u;
+		if (entry >= table.entries.size() || word >= 8u) {
+			if (g_trace)
+				std::fprintf(stderr, "table miss %llx entry %llu of %zu word %llu step %llu\n", static_cast<unsigned long long>(address),
+				             static_cast<unsigned long long>(entry), table.entries.size(), static_cast<unsigned long long>(word),
+				             static_cast<unsigned long long>(table.step));
+			return 0u;
+		}
 		return table.entries[entry][word];
 	}
 	uint32_t Load(uint64_t address) {
@@ -123,8 +134,9 @@ IR::SrtWalkerPage WalkerPage(uint64_t, bool, const uint8_t*&) {
 	return IR::SrtWalkerPage::PerLoad;
 }
 
-bool g_trace = std::getenv("BENCH_TRACE") != nullptr;
 bool g_list  = std::getenv("BENCH_LIST") != nullptr;
+bool g_spirv_all = std::getenv("BENCH_SPIRV_ALL") != nullptr;
+bool g_fallback_largest = std::getenv("BENCH_FALLBACK_LARGEST") != nullptr;
 
 bool WalkerRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
 	if (t_guest == nullptr) return false;
@@ -218,11 +230,19 @@ struct GroupKey {
 	std::vector<uint32_t> static_state;
 	bool                  runtime_buffers  = false;
 	bool                  runtime_samplers = false;
+	std::vector<uint32_t> function_code;
 	bool                  operator<(const GroupKey& other) const {
-		return std::tie(program, user_data, static_state, runtime_buffers, runtime_samplers) <
-		       std::tie(other.program, other.user_data, other.static_state, other.runtime_buffers, other.runtime_samplers);
+		return std::tie(program, user_data, static_state, runtime_buffers, runtime_samplers, function_code) <
+		       std::tie(other.program, other.user_data, other.static_state, other.runtime_buffers, other.runtime_samplers,
+		                other.function_code);
 	}
 };
+
+uint64_t Fnv(std::span<const uint8_t> bytes) {
+	uint64_t hash = 0xcbf29ce484222325ull;
+	for (const auto byte: bytes) hash = (hash ^ byte) * 0x100000001b3ull;
+	return hash;
+}
 
 struct Group {
 	GroupKey                           key;
@@ -477,6 +497,38 @@ struct Composer {
 			use.first             = (offset & ~uint64_t {3}) + (indirect.table_immediate & ~3u);
 			use.step              = step;
 		}
+		std::map<uint32_t, uint32_t> aliases;
+		{
+			std::map<uint32_t, uint32_t> primary_of_table;
+			for (auto it = tables.begin(); it != tables.end();) {
+				const auto table_source = it->first;
+				auto&      use          = it->second;
+				uint32_t   wanted       = IR::ImageResource::NoImageTable;
+				for (const auto root: use.table_roots) {
+					if (root < want.images.size() && want.images[root].table_capacity != 0u) {
+						wanted = want.images[root].table;
+						break;
+					}
+				}
+				if (wanted == IR::ImageResource::NoImageTable || !use.scalar_roots.empty()) {
+					++it;
+					continue;
+				}
+				const auto [found, inserted] = primary_of_table.try_emplace(wanted, table_source);
+				if (inserted) {
+					++it;
+					continue;
+				}
+				auto& primary = tables.at(found->second);
+				if (primary.first != use.first || primary.step != use.step || !primary.scalar_roots.empty()) {
+					++it;
+					continue;
+				}
+				primary.table_roots.insert(primary.table_roots.end(), use.table_roots.begin(), use.table_roots.end());
+				aliases[table_source] = found->second;
+				it                    = tables.erase(it);
+			}
+		}
 		for (auto& [table_source, use]: tables) {
 			const auto* source = Source(table_source);
 			if (source == nullptr) {
@@ -582,6 +634,23 @@ struct Composer {
 			}
 			table.rank = 2;
 			dispatch.Place(table);
+			for (const auto& [alias, primary]: aliases) {
+				if (primary != table_source) continue;
+				const auto* other = Source(alias);
+				if (other == nullptr) continue;
+				Placement copy {.source = alias, .count = other->dword_count};
+				if (other->dword_count == 2u) {
+					copy.words[0] = static_cast<uint32_t>(region.base);
+					copy.words[1] = static_cast<uint32_t>(region.base >> 32u);
+				} else {
+					BufferShape shape {.format = Prospero::BufferFormat::k32UInt, .stride = 0,
+					                   .records = static_cast<uint32_t>(bytes), .oob = 1, .base = region.base};
+					const auto vsharp = EncodeBuffer(shape);
+					std::copy(vsharp.begin(), vsharp.end(), copy.words.begin());
+				}
+				copy.rank = 2;
+				dispatch.Place(copy);
+			}
 			const auto window = region.base >> 32u;
 			dispatch.guest.tables.emplace(window, std::move(region));
 		}
@@ -856,7 +925,12 @@ struct Tally {
 	int                        exact      = 0;
 	int                        benched    = 0;
 	int                        unbenched  = 0;
+	std::map<std::string, int> left_out;
+	std::map<std::string, int> left_out_waits;
+	std::set<uint64_t>         unbenched_programs;
 	int                        fallbacks  = 0;
+	int                        rebuilt_fallbacks = 0;
+	int                        served_by_fallback = 0;
 	int                        variants   = 0;
 	size_t                     generated      = 0;
 	size_t                     truncated      = 0;
@@ -881,7 +955,12 @@ struct Tally {
 		exact += other.exact;
 		benched += other.benched;
 		unbenched += other.unbenched;
+		for (const auto& [kind, count]: other.left_out) left_out[kind] += count;
+		for (const auto& [kind, count]: other.left_out_waits) left_out_waits[kind] += count;
+		unbenched_programs.insert(other.unbenched_programs.begin(), other.unbenched_programs.end());
 		fallbacks += other.fallbacks;
+		rebuilt_fallbacks += other.rebuilt_fallbacks;
+		served_by_fallback += other.served_by_fallback;
 		variants += other.variants;
 		generated += other.generated;
 		truncated += other.truncated;
@@ -1158,6 +1237,11 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 				mutation.target = ResizeChildren(base, roots, root, seen_count);
 				out.push_back(std::move(mutation));
 			}
+			if (count >= 3u) {
+				auto mutation   = make("dense-count-less");
+				mutation.target = ResizeChildren(base, roots, root, count - 1u);
+				out.push_back(std::move(mutation));
+			}
 			for (const size_t next: {std::max<size_t>(1u, count / 2u), count + 1u, count * 2u + 1u}) {
 				auto mutation   = make(next < count ? "dense-count-fewer" : "dense-count-more");
 				mutation.target = ResizeChildren(base, roots, root, next);
@@ -1198,6 +1282,44 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 			out.push_back(std::move(mutation));
 		}
 	}
+	{
+		std::vector<uint32_t> table_roots;
+		for (uint32_t root = 0; root < roots && root < base.images.size(); ++root)
+			if (base.images[root].table_capacity != 0u) table_roots.push_back(root);
+		std::set<uint32_t> indices;
+		for (const auto root: table_roots) indices.insert(base.images[root].table);
+		if (indices.size() >= 2u) {
+			auto mutation       = make("table-share");
+			uint32_t capacity   = 0;
+			const auto shared   = *indices.begin();
+			for (const auto root: table_roots) capacity = std::max(capacity, base.images[root].table_capacity);
+			for (auto& image: mutation.target.images) {
+				if (image.table_capacity == 0u) continue;
+				image.table          = shared;
+				image.table_capacity = capacity;
+			}
+			out.push_back(std::move(mutation));
+		}
+		std::map<uint32_t, uint32_t> users;
+		for (const auto root: table_roots) users[base.images[root].table]++;
+		for (const auto& [index, count]: users) {
+			if (count < 2u) continue;
+			auto       mutation = make("table-split");
+			const auto fresh    = *indices.rbegin() + 1u;
+			bool       moved    = false;
+			for (const auto root: table_roots) {
+				if (base.images[root].table != index) continue;
+				if (!moved) {
+					moved = true;
+					continue;
+				}
+				mutation.target.images[root].table = fresh;
+				break;
+			}
+			out.push_back(std::move(mutation));
+			break;
+		}
+	}
 	for (uint32_t root = 0; root < roots && root < base.images.size(); ++root) {
 		const auto& source = plan.descriptor_sources[plan.info.images[root].source];
 		if (source.indirect_descriptor) continue;
@@ -1232,7 +1354,7 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 			image.conversion_format = Prospero::BufferFormat::kInvalid;
 		});
 		image_mutation("image-srgb", [](Spec::Image& image) {
-			image.srgb_decode = image.srgb_decode == Prospero::BufferFormat::kInvalid ? Prospero::BufferFormat::k8_8_8_8Srgb
+			image.srgb_decode = image.srgb_decode == Prospero::BufferFormat::kInvalid ? Prospero::BufferFormat::k8Srgb
 			                                                                           : Prospero::BufferFormat::kInvalid;
 			image.numeric_class = Prospero::TextureNumericClass::Float;
 		});
@@ -1243,9 +1365,6 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 		auto mutation          = make("sampler-degamma");
 		mutation.sampler_word0 = 1u << 31u;
 		out.push_back(std::move(mutation));
-		auto filter          = make("sampler-state");
-		filter.sampler_word0 = 0x00000a41u;
-		out.push_back(std::move(filter));
 	}
 	if (indirect_images) {
 		auto accept = make("heap-accept");
@@ -1369,7 +1488,17 @@ struct Bench {
 	std::string                                                  spirv_dir;
 	std::function<void(IR::ResourcePlan&)>                       adjust_plan;
 	size_t                                                       bases_per_program = 3;
-	uint32_t                                                     variant_limit     = 400;
+	uint32_t                                                     variant_limit     = 4000;
+	bool                                                         leave_one_out     = false;
+	const std::map<uint64_t, std::vector<Spec>>*                 shared_recipes    = nullptr;
+	bool                                                         fresh_fallback    = false;
+	bool                                                         keep_first_fallback = false;
+
+	bool IsShared(uint64_t program, const Spec& spec) const {
+		if (shared_recipes == nullptr) return true;
+		const auto found = shared_recipes->find(program);
+		return found != shared_recipes->end() && std::ranges::find(found->second, spec) != found->second.end();
+	}
 
 	void Run(const Group& group, Tally& tally) const {
 		const auto& key   = group.key;
@@ -1403,13 +1532,19 @@ struct Bench {
 			++tally.failed;
 			return;
 		}
-		const bool calls = !kept_source->calls.empty();
+		const bool calls = kept_source->HasCalls();
 		const auto emit = [&](const Spec& shape, const std::string& name) -> size_t {
 			if (spirv_dir.empty()) return 0;
 			auto       copy   = Recompiler::TranslateProgram(kept_source->linked ? kept_source->linked->decoded : kept_source->decoded, options);
 			const auto result = Recompiler::CompileProgram(std::move(copy), options, shape, 0);
 			if (result.spirv.empty()) return 0;
-			std::ofstream out(spirv_dir + "/" + fmt::format("{:016x}", key.program) + "." + name + ".spv", std::ios::binary);
+			const auto words = std::as_bytes(std::span(key.static_state));
+			const auto calls = std::as_bytes(std::span(key.function_code));
+			const auto tag   = Fnv({reinterpret_cast<const uint8_t*>(words.data()), words.size()}) ^
+			                 (Fnv({reinterpret_cast<const uint8_t*>(calls.data()), calls.size()}) * 31u) ^ key.user_data ^
+			                 (key.runtime_buffers ? 0x100000000ull : 0u) ^ (key.runtime_samplers ? 0x200000000ull : 0u);
+			std::ofstream out(spirv_dir + "/" + fmt::format("{:016x}.{:016x}", key.program, tag) + "." + name + ".spv",
+			                  std::ios::binary);
 			out.write(reinterpret_cast<const char*>(result.spirv.data()), static_cast<std::streamsize>(result.spirv.size() * 4u));
 			return result.spirv.size();
 		};
@@ -1446,6 +1581,9 @@ struct Bench {
 		FakeHeap   heap;
 		std::vector<Spec>                       ready;
 		std::vector<std::tuple<Spec, uint32_t, const ManifestModule*>> bases;
+		std::vector<std::tuple<Spec, uint32_t, const ManifestModule*>> every;
+		std::vector<Spec>                                              shared_ready;
+		std::vector<Spec>                                              unreproduced;
 		for (const auto* recipe: group.recipes) {
 			++tally.recipes;
 			if (!IR::ResourceSpecializationFits(translated_program->program, recipe->specialization)) {
@@ -1454,9 +1592,24 @@ struct Bench {
 				continue;
 			}
 			auto expected = recipe->specialization;
+			if (g_list) {
+				std::string tables;
+				for (uint32_t root = 0; root < plan.info.images.size() && root < expected.images.size(); ++root) {
+					const auto& image = expected.images[root];
+					if (image.table_capacity != 0u) tables += fmt::format(" r{}:t{}c{}", root, image.table, image.table_capacity);
+					if (image.heap) tables += fmt::format(" r{}:heap", root);
+				}
+				const bool runtime = std::ranges::any_of(expected.buffers, [](const auto& buffer) {
+					return (buffer.packed_stride & IR::RuntimeBufferFormat) != 0u;
+				});
+				std::printf("recipe-tables %016llx images %zu%s%s\n", static_cast<unsigned long long>(key.program),
+				            expected.images.size(), tables.c_str(), runtime ? " fallback" : "");
+			}
 			if (stride_at_run_time) IR::ReadStridesAtRunTime(plan, expected);
 			IR::ShareNullBufferVariants(plan, expected, stride_at_run_time);
 			if (std::ranges::find(ready, expected) == ready.end()) ready.push_back(expected);
+			if (IsShared(key.program, recipe->specialization) && std::ranges::find(shared_ready, expected) == shared_ready.end())
+				shared_ready.push_back(expected);
 			if (rebuild) tally.normalized.emplace_back(recipe, expected);
 			const bool tables = std::ranges::any_of(plan.info.images, [&](const auto& image) {
 				const auto& source = plan.descriptor_sources[image.source];
@@ -1527,12 +1680,21 @@ struct Bench {
 				++tally.exact;
 				tally.outcomes["exact"]++;
 				if (bases.size() < bases_per_program) bases.emplace_back(expected, chosen_entries, recipe);
+				if (leave_one_out) every.emplace_back(expected, chosen_entries, recipe);
+				if (shared_recipes != nullptr && g_list) std::printf("recipe %016llx %s reproduced\n", static_cast<unsigned long long>(key.program),
+				                                                   IsShared(key.program, recipe->specialization) ? "shared" : "new");
 				continue;
 			}
 			const auto difference = DescribeDifference(natural, expected);
 			tally.differences[difference]++;
-			if (g_list) std::printf("differs %016llx %s\n", static_cast<unsigned long long>(key.program), difference.c_str());
+			if (g_list)
+				std::printf("differs %016llx %s unresolved %u\n", static_cast<unsigned long long>(key.program), difference.c_str(),
+				            unresolved);
 			tally.outcomes[unresolved != 0 ? "differs-unresolved" : "differs"]++;
+			unreproduced.push_back(expected);
+			if (shared_recipes != nullptr && g_list)
+				std::printf("recipe %016llx %s not-reproduced %s\n", static_cast<unsigned long long>(key.program),
+				            IsShared(key.program, recipe->specialization) ? "shared" : "new", difference.c_str());
 			if (verbose) {
 				std::printf("program %016llx difference %s unresolved %u buffers %zu/%zu images %zu/%zu\n",
 				            static_cast<unsigned long long>(key.program), difference.c_str(), unresolved,
@@ -1566,19 +1728,68 @@ struct Bench {
 		if (!serve) return;
 		if (ready.empty() || bases.empty()) {
 			++tally.unbenched;
+			tally.unbenched_programs.insert(key.program);
+			if (g_list)
+				std::printf("unbenched %016llx recipes %zu ready %zu calls %d\n", static_cast<unsigned long long>(key.program),
+				            group.recipes.size(), ready.size(), calls ? 1 : 0);
 			return;
 		}
 		++tally.benched;
+		for (const auto& [left, left_entries, left_recipe]: every) {
+			if (shared_recipes != nullptr && IsShared(key.program, left_recipe->specialization)) continue;
+			Realized dispatch;
+			const Mutation original {.family = "base", .target = left, .entries = left_entries};
+			if (!Realize(plan, stride_at_run_time, original, dispatch)) continue;
+			std::vector<Spec> others;
+			for (const auto& spec: ready)
+				if (!(spec == left)) others.push_back(spec);
+			if (shared_recipes != nullptr) others = shared_ready;
+			size_t     left_fallback = SIZE_MAX;
+			Spec       fallback_shape;
+			for (const auto& [other, other_entries, other_recipe]: every) {
+				if (other == left || calls || !IsShared(key.program, other_recipe->specialization)) continue;
+				Realized first;
+				const Mutation from {.family = "base", .target = other, .entries = other_entries};
+				if (!Realize(plan, stride_at_run_time, from, first) || !IR::GenericComputeVariants() ||
+				    !IR::NeedsComputeFallback(plan, first.natural))
+					break;
+				std::vector<const Spec*> recorded;
+				for (const auto& spec: others) recorded.push_back(&spec);
+				IR::ResourceSnapshot snapshot;
+				t_guest          = &first.dispatch.guest;
+				const bool built = IR::MaterializeFallbackResources(plan, first.runtime, snapshot, fallback_shape, recorded);
+				t_guest          = nullptr;
+				if (built && !(fallback_shape == first.natural)) {
+					left_fallback = others.size();
+					others.push_back(fallback_shape);
+				}
+				break;
+			}
+			if (others.empty()) continue;
+			const auto verdict = Serve(plan, others, left_fallback, true, calls, dispatch);
+			tally.left_out[verdict.kind]++;
+			if (verdict.kind != "ATTENTE") continue;
+			const auto difference = left_fallback != SIZE_MAX ? DescribeDifference(left, fallback_shape) : std::string("no-fallback");
+			tally.left_out_waits[difference]++;
+			if (g_list)
+				std::printf("leftout %016llx %s | %s\n", static_cast<unsigned long long>(key.program), verdict.refusal.c_str(),
+				            difference.c_str());
+		}
 		auto   with_fallback = ready;
 		size_t fallback      = SIZE_MAX;
 		{
-			const auto& [first_base, first_entries, first_recipe] = bases.front();
+			auto chosen_base = bases.begin();
+			if (g_fallback_largest)
+				for (auto it = bases.begin(); it != bases.end(); ++it)
+					if (std::get<0>(*it).images.size() > std::get<0>(*chosen_base).images.size()) chosen_base = it;
+			const auto& [first_base, first_entries, first_recipe] = *chosen_base;
 			Realized first;
 			const Mutation original {.family = "base", .target = first_base, .entries = first_entries};
-			if (Realize(plan, stride_at_run_time, original, first) && IR::GenericComputeVariants() &&
+			if (!calls && Realize(plan, stride_at_run_time, original, first) && IR::GenericComputeVariants() &&
 			    IR::NeedsComputeFallback(plan, first.natural)) {
 				std::vector<const Spec*> recorded;
-				for (const auto& spec: ready) recorded.push_back(&spec);
+				if (!fresh_fallback)
+					for (const auto& spec: ready) recorded.push_back(&spec);
 				IR::ResourceSnapshot fallback_snapshot;
 				Spec                 shape;
 				t_guest = &first.dispatch.guest;
@@ -1595,7 +1806,11 @@ struct Bench {
 						    [&](uint32_t i) {
 							    return plan.info.buffers[i].written && (shape.buffers[i].packed_stride & IR::RuntimeBufferFormat) != 0u;
 						    });
-						if (written_runtime && !spirv_dir.empty()) {
+						const bool banked = std::ranges::any_of(shape.images, [](const Spec::Image& image) {
+							return image.indirect_root != IR::ImageResource::NoIndirectImage &&
+							       image.indirect_mapping_offset == IR::RuntimeImageBank;
+						});
+						if ((written_runtime || banked) && !spirv_dir.empty()) {
 							tally.spirv_natural += emit(first.natural, "natural");
 							tally.spirv_fallback += emit(shape, "fallback");
 							++tally.spirv_programs;
@@ -1610,6 +1825,40 @@ struct Bench {
 				}
 			}
 		}
+		if (g_spirv_all && !spirv_dir.empty()) {
+			Realized first;
+			const auto& [first_base, first_entries, first_recipe] = bases.front();
+			const Mutation original {.family = "base", .target = first_base, .entries = first_entries};
+			if (Realize(plan, stride_at_run_time, original, first)) emit(first.natural, "all");
+		}
+		if (g_trace) {
+			for (const auto& mem: plan.memory_info) {
+				if (mem.kind != IR::ResourceKind::Buffer || !mem.formatted) continue;
+				std::fprintf(stderr, "formatted access buffer %u bits %u dwords %u typed %d written %d read %d\n", mem.resource,
+				             mem.data_bits, mem.data_dwords, mem.typed ? 1 : 0,
+				             mem.resource < plan.info.buffers.size() && plan.info.buffers[mem.resource].written ? 1 : 0,
+				             mem.resource < plan.info.buffers.size() && plan.info.buffers[mem.resource].read ? 1 : 0);
+			}
+		}
+		if (g_list) {
+			for (const auto& spec: unreproduced) {
+				std::string nearest = "none";
+				size_t      fewest  = SIZE_MAX;
+				for (const auto& other: ready) {
+					if (other == spec) continue;
+					const auto text   = DescribeDifference(spec, other);
+					const auto fields = static_cast<size_t>(std::ranges::count(text, '+')) + 1u;
+					if (fields < fewest) {
+						fewest  = fields;
+						nearest = text;
+					}
+				}
+				std::printf("unreproduced %016llx fallback %s | nearest %s\n", static_cast<unsigned long long>(key.program),
+				            fallback != SIZE_MAX ? DescribeDifference(spec, with_fallback[fallback]).c_str() : "none",
+				            nearest.c_str());
+			}
+		}
+		tally.served_by_fallback += fallback != SIZE_MAX;
 		for (const auto& [base, entries, base_recipe]: bases) {
 			Realized base_realized;
 			const Mutation original {.family = "base", .target = base, .entries = entries};
@@ -1630,6 +1879,21 @@ struct Bench {
 				for (uint32_t scenario = 0; scenario < 3; ++scenario) {
 					const auto verdict = Serve(plan, scenario == 0 ? ready : with_fallback, scenario == 0 ? SIZE_MAX : fallback,
 					                           scenario == 1, calls, realized);
+					if (scenario == 1 && fresh_fallback && !keep_first_fallback && verdict.kind == "ATTENTE" && fallback != SIZE_MAX &&
+					    IR::FallbackRoomExceeded(plan, with_fallback[fallback], realized.natural)) {
+						std::vector<const Spec*> recorded;
+						for (const auto& spec: ready) recorded.push_back(&spec);
+						recorded.push_back(&realized.natural);
+						IR::ResourceSnapshot rebuilt_snapshot;
+						Spec                 rebuilt;
+						t_guest          = &realized.dispatch.guest;
+						const bool built = IR::MaterializeFallbackResources(plan, realized.runtime, rebuilt_snapshot, rebuilt, recorded);
+						t_guest          = nullptr;
+						if (built) {
+							with_fallback[fallback] = std::move(rebuilt);
+							tally.rebuilt_fallbacks++;
+						}
+					}
 					tally.verdicts[scenario][verdict.kind]++;
 					if (verdict.kind != "ATTENTE") continue;
 					auto& family = tally.waits[scenario][mutation.family];
@@ -1644,12 +1908,30 @@ struct Bench {
 							std::string text;
 							for (uint32_t root = 0; root < roots && root < spec.images.size(); ++root) {
 								const auto& image = spec.images[root];
-								if (image.indirect_root != root && image.table_capacity == 0u) continue;
+								if (image.indirect_root != root && image.table_capacity == 0u) {
+									const auto& info = plan.info.images[root];
+									text += fmt::format(" r{}:direct/class{}/w{}/a{}/mip{}/r128{}/d{}/n{}c{}/cf{}/sd{}/sw{:x}", root,
+									                    static_cast<int>(info.resource_class), info.written ? 1 : 0, info.atomic ? 1 : 0,
+									                    static_cast<int>(info.mip_mode), info.r128 ? 1 : 0, static_cast<int>(image.dimension),
+									                    static_cast<int>(image.numeric_class), image.cube ? 1 : 0,
+									                    static_cast<int>(image.conversion_format), static_cast<int>(image.srgb_decode),
+									                    image.shader_swizzle);
+									continue;
+								}
 								text += fmt::format(" r{}:{}{}/ir{}/im{}/is{}/tc{}/tm{}/n{}c{}", root, image.heap ? "heap" : "",
 								                    image.table_capacity != 0u ? "table" : "", image.indirect_root,
 								                    image.indirect_mapping_offset, image.indirect_search_iterations,
 								                    image.table_capacity, image.table_mapping_offset,
 								                    ChildrenOf(spec, roots, root).size(), static_cast<int>(image.numeric_class));
+								if (image.heap || image.table_capacity != 0u) {
+									const auto children = ChildrenOf(spec, roots, root);
+									const auto& view    = children.empty() ? image : spec.images[children.front()];
+									text += fmt::format("[d{}cube{}dg{}cf{}sw{:x}sd{}m{}te{:x}t{}n{}]", static_cast<int>(view.dimension),
+									                    view.cube ? 1 : 0, view.skip_degamma ? 1 : 0,
+									                    static_cast<int>(view.conversion_format), view.shader_swizzle,
+									                    static_cast<int>(view.srgb_decode), view.mip_count, image.table_entry_mask,
+									                    image.table, static_cast<int>(view.numeric_class));
+								}
 							}
 							return text + fmt::format(" images={} flat={}", spec.images.size(), 0);
 						};
@@ -1776,8 +2058,9 @@ int SelfTest(uint32_t threads) {
 	bench.Run(groups[1], heap_only);
 	bench.Run(groups[2], table_only);
 	check(tables.recipes == 3 && tables.exact == 3 && heap_only.exact == 1, "every synthetic recipe is reproduced exactly");
-	if (g_trace) std::fprintf(stderr, "fallbacks %d %d %d\n", tables.fallbacks, heap_only.fallbacks, table_only.fallbacks);
-	check(heap_only.fallbacks == 1, "a fallback variant is built for the heap program");
+	check(tables.served_by_fallback == 1 && heap_only.served_by_fallback == 1 && table_only.served_by_fallback == 1,
+	      "each program has a fallback variant, built or already recorded");
+	check(heap_only.fallbacks == 1, "the fallback variant of the heap program is a new module");
 	if (g_trace) std::fprintf(stderr, "generated %zu/%zu variants %d/%d\n", tables.generated, heap_only.generated, tables.variants, heap_only.variants);
 	check(tables.generated > 10 && tables.variants >= 2 && heap_only.variants >= 2, "the bench produces varied dispatches");
 	const auto waits = [](const Tally& tally, uint32_t scenario, std::string_view family) {
@@ -1820,11 +2103,15 @@ int main(int argc, char** argv) {
 	uint64_t only    = 0;
 	uint32_t threads = 1;
 	bool     serve   = false;
-	size_t   bases   = 1;
+	size_t   bases   = 3;
 	std::string rebuild;
 	std::string spirv;
 	int         max_waits     = -1;
 	bool        gate_seen     = false;
+	bool        leave_one_out = false;
+	bool        fresh_fallback = false;
+	bool        keep_first_fallback = false;
+	std::string against;
 	uint32_t    gate_scenario = 1;
 	std::string baseline;
 	std::string write_baseline;
@@ -1841,6 +2128,10 @@ int main(int argc, char** argv) {
 		else if (arg == "--spirv" && i + 1 < argc) spirv = argv[++i];
 		else if (arg == "--max-waits" && i + 1 < argc) max_waits = std::stoi(argv[++i]);
 		else if (arg == "--gate-seen") gate_seen = true;
+		else if (arg == "--leave-one-out") leave_one_out = true;
+		else if (arg == "--fresh-fallback") fresh_fallback = true;
+		else if (arg == "--keep-first-fallback") keep_first_fallback = true;
+		else if (arg == "--against" && i + 1 < argc) against = argv[++i];
 		else if (arg == "--baseline" && i + 1 < argc) baseline = argv[++i];
 		else if (arg == "--write-baseline" && i + 1 < argc) write_baseline = argv[++i];
 		else if (arg == "--max-ratio" && i + 1 < argc) max_ratio = std::stod(argv[++i]);
@@ -1862,13 +2153,22 @@ int main(int argc, char** argv) {
 		                        [](const auto& buffer) { return IR::HasRuntimeStride(buffer.packed_stride); }))
 			runtime_stride.insert(module.ProgramHash());
 	}
+	std::map<uint64_t, std::vector<Spec>> shared;
+	if (!against.empty()) {
+		PipelineManifest reference;
+		uint32_t         reference_skipped = 0;
+		if (!LoadManifest(ReadAll(against.c_str()), reference, &reference_skipped)) return 3;
+		for (const auto& module: reference.modules)
+			if (module.stage == ShaderType::Compute) shared[module.ProgramHash()].push_back(module.specialization);
+	}
 	std::map<GroupKey, Group> grouped;
 	for (const auto& module: manifest.modules) {
 		if (module.stage != ShaderType::Compute) continue;
 		if (only != 0u && module.ProgramHash() != only) continue;
 		const auto& input = std::get<ShaderComputeInputInfo>(module.input);
 		GroupKey key {.program = module.ProgramHash(), .user_data = module.user_data_count,
-		              .runtime_buffers = module.runtime_buffers, .runtime_samplers = module.runtime_samplers};
+		              .runtime_buffers = module.runtime_buffers, .runtime_samplers = module.runtime_samplers,
+		              .function_code = module.function_code};
 		BuildStageStaticKey(input, key.static_state);
 		auto& group = grouped[key];
 		group.key   = key;
@@ -1897,7 +2197,9 @@ int main(int argc, char** argv) {
 	std::printf("modules %zu skipped %u compute groups %zu\n", manifest.modules.size(), skipped, groups.size());
 	const Bench           bench {.code = code, .runtime_stride = runtime_stride, .verbose = only != 0u && !serve,
 	                             .serve = serve || !rebuild.empty() || !spirv.empty(), .rebuild = !rebuild.empty(),
-	                             .vary = serve, .spirv_dir = spirv, .bases_per_program = bases};
+	                             .vary = serve, .spirv_dir = spirv, .bases_per_program = bases,
+	                             .leave_one_out = leave_one_out, .shared_recipes = against.empty() ? nullptr : &shared,
+	                             .fresh_fallback = fresh_fallback, .keep_first_fallback = keep_first_fallback};
 	std::atomic<size_t>   next {0};
 	std::vector<Tally>    tallies(std::max(threads, 1u));
 	std::vector<std::thread> workers;
@@ -2007,6 +2309,32 @@ int main(int argc, char** argv) {
 	std::printf("mutations: generated %zu, truncated %zu, not realized %d, without effect %d, counted %d; fallback "
 	            "variants built %d\n",
 	            total.generated, total.truncated, unrealized, no_effect, total.variants, total.fallbacks);
+	const int per_program = total.benched != 0 ? (total.variants + total.benched - 1) / total.benched : 0;
+	for (uint32_t scenario = 0; scenario < 3; ++scenario) {
+		const auto unknown = [&](const char* name, int waits, const char* why, const std::set<uint64_t>& programs) {
+			if (waits == 0) return;
+			auto& family = total.waits[scenario][name];
+			family.variants += waits;
+			family.refusals[why] += waits;
+			family.programs.insert(programs.begin(), programs.end());
+			for (const auto program: programs)
+				if (family.examples.size() < 4) family.examples.push_back(fmt::format("{:016x}", program));
+		};
+		unknown("unbenched", total.unbenched * per_program, "no reproduced recipe, each counts as the mean variations of a program",
+		        total.unbenched_programs);
+		unknown("unrealized", unrealized, "mutation not realized", {});
+		unknown("truncated", static_cast<int>(total.truncated), "mutation beyond the per-program limit", {});
+	}
+	std::printf("unbenched programs count %d waits each, %d in all\n", per_program, total.unbenched * per_program);
+	if (fresh_fallback) std::printf("fallbacks rebuilt when a dispatch exceeded their room: %d\n", total.rebuilt_fallbacks);
+	if (leave_one_out) {
+		std::printf("\nleave one out, each reproduced recipe served by the other recipes and a fallback built from another one:\n");
+		for (const auto& [kind, count]: total.left_out) std::printf("%7d %s\n", count, kind.c_str());
+		std::vector<std::pair<int, std::string>> waits;
+		for (const auto& [kind, count]: total.left_out_waits) waits.emplace_back(count, kind);
+		std::ranges::sort(waits, std::greater {});
+		for (const auto& [count, kind]: waits) std::printf("  ATTENTE %6d %s\n", count, kind.c_str());
+	}
 	for (const auto& [family, count]: total.no_effect) std::printf("  without effect %s %d\n", family.c_str(), count);
 	for (const auto& [family, count]: total.unrealized) std::printf("  not realized %s %d\n", family.c_str(), count);
 	constexpr std::array<const char*, 3> scenarios {"recipes only, before the fallback exists",
@@ -2031,18 +2359,30 @@ int main(int argc, char** argv) {
 			std::printf("\n");
 		}
 	}
-	const auto counted = [&](uint32_t scenario, bool seen_only) {
+	const auto counted = [&](uint32_t scenario, bool seen_only, bool unknown = true) {
 		int waits = 0;
 		for (const auto& [family, stats]: total.waits[scenario]) {
-			if (!seen_only || family.find("-seen") != std::string::npos || family.starts_with("heap")) waits += stats.variants;
+			const bool blind = family == "unbenched" || family == "unrealized" || family == "truncated";
+			if (blind && !unknown) continue;
+			if (!seen_only || blind || family.find("-seen") != std::string::npos || family.starts_with("heap"))
+				waits += stats.variants;
 		}
 		return waits;
 	};
+	for (uint32_t scenario = 0; scenario < 3; ++scenario)
+		std::printf("scenario %u: %d waits, %d on recorded values with the programs the bench cannot see, %d without them\n",
+		            scenario, counted(scenario, false), counted(scenario, true), counted(scenario, true, false));
+	const auto manifest_hash = Fnv(manifest_bytes);
 	if (!write_baseline.empty()) {
 		std::ofstream out(write_baseline);
+		out << "version 2\n";
+		out << "stamp " << fmt::format("{:016x}", static_cast<uint64_t>(KYTY_SHADER_STORE_STAMP)) << '\n';
+		out << "manifest " << fmt::format("{:016x}", manifest_hash) << ' ' << manifest_bytes.size() << ' ' << argv[1] << '\n';
+		out << "options bases " << bases << " limit " << bench.variant_limit << '\n';
 		for (uint32_t scenario = 0; scenario < 3; ++scenario)
-			out << "waits " << scenario << ' ' << counted(scenario, false) << ' ' << counted(scenario, true) << '\n';
+			out << "waits " << scenario << ' ' << counted(scenario, false, false) << ' ' << counted(scenario, true, false) << '\n';
 		out << "covered " << total.benched << ' ' << groups.size() << '\n';
+		out << "blind " << total.unbenched << ' ' << unrealized << ' ' << total.truncated << '\n';
 		std::printf("baseline written to %s\n", write_baseline.c_str());
 	}
 	int status = 0;
@@ -2053,24 +2393,73 @@ int main(int argc, char** argv) {
 		std::printf("gate: coverage fail\n");
 		status = 5;
 	}
-	const int waits = counted(gate_scenario, gate_seen);
+	const int waits = counted(gate_scenario, gate_seen, false);
 	if (!baseline.empty()) {
 		std::ifstream in(baseline);
-		std::string   word;
-		int           reference = -1;
-		for (uint32_t scenario = 0, all = 0, seen = 0; in >> word;) {
-			if (word != "waits" || !(in >> scenario >> all >> seen)) continue;
-			if (scenario == gate_scenario) reference = static_cast<int>(gate_seen ? seen : all);
+		std::string   line;
+		std::array<std::array<int, 2>, 3> reference {{{-1, -1}, {-1, -1}, {-1, -1}}};
+		int           version          = 0;
+		int           baseline_blind   = -1;
+		uint64_t      baseline_manifest = 0;
+		size_t        baseline_bases = 0, baseline_limit = 0;
+		int           baseline_benched = -1, baseline_groups = -1;
+		std::string   baseline_stamp;
+		while (std::getline(in, line)) {
+			std::istringstream fields(line);
+			std::string        word;
+			fields >> word;
+			if (word == "waits") {
+				uint32_t scenario = 0;
+				int      all = 0, seen = 0;
+				if (fields >> scenario >> all >> seen && scenario < 3) reference[scenario] = {all, seen};
+			} else if (word == "manifest") {
+				std::string hash;
+				fields >> hash;
+				baseline_manifest = std::stoull(hash, nullptr, 16);
+			} else if (word == "options") {
+				std::string name;
+				fields >> name >> baseline_bases >> name >> baseline_limit;
+			} else if (word == "covered") {
+				fields >> baseline_benched >> baseline_groups;
+			} else if (word == "stamp") {
+				fields >> baseline_stamp;
+			} else if (word == "version") {
+				fields >> version;
+			} else if (word == "blind") {
+				fields >> baseline_blind;
+			}
 		}
-		if (reference < 0) {
-			std::printf("gate: baseline %s has no scenario %u\n", baseline.c_str(), gate_scenario);
+		std::printf("gate: baseline %s, stamp %s, manifest %016llx, bases %zu, limit %zu, covered %d of %d\n", baseline.c_str(),
+		            baseline_stamp.c_str(), static_cast<unsigned long long>(baseline_manifest), baseline_bases, baseline_limit,
+		            baseline_benched, baseline_groups);
+		if (version != 2) {
+			std::printf("gate: the baseline has version %d, this bench writes version 2\n", version);
 			return 2;
 		}
-		const auto limit = static_cast<int>(reference * max_ratio);
-		std::printf("gate: %d waits in scenario %u%s against %d in the baseline, limit %d (ratio %.3f): %s\n", waits,
-		            gate_scenario, gate_seen ? " on recorded values" : "", reference, limit, max_ratio,
-		            waits <= limit ? "pass" : "fail");
-		if (waits > limit && status == 0) status = 4;
+		if (reference[gate_scenario][0] < 0 || baseline_manifest != manifest_hash || baseline_bases != bases ||
+		    baseline_limit != bench.variant_limit) {
+			std::printf("gate: the baseline was not made on this manifest with these options\n");
+			return 2;
+		}
+		if (baseline_groups != static_cast<int>(groups.size()) || total.benched < baseline_benched) {
+			std::printf("gate: coverage differs from the baseline, %d of %zu varied against %d of %d\n", total.benched,
+			            groups.size(), baseline_benched, baseline_groups);
+			if (status == 0) status = 5;
+		}
+		const auto blind_limit = max_unbenched >= 0 ? max_unbenched : baseline_blind;
+		std::printf("gate: %d groups without a reproduced recipe, limit %d\n", total.unbenched, blind_limit);
+		if (blind_limit >= 0 && total.unbenched > blind_limit && status == 0) status = 5;
+		for (uint32_t scenario = 0; scenario < 3; ++scenario) {
+			const int  waits_now = counted(scenario, gate_seen, false);
+			const int  before    = reference[scenario][gate_seen ? 1 : 0];
+			const bool gated     = scenario == gate_scenario;
+			const auto limit     = gated ? static_cast<int>(before * max_ratio) : before;
+			const bool pass      = waits_now <= limit;
+			std::printf("gate: scenario %u%s, %d waits on what the bench sees against %d in the baseline, limit %d (%s): %s\n",
+			            scenario, gate_seen ? " on recorded values" : "", waits_now, before, limit,
+			            gated ? fmt::format("ratio {:.3f}", max_ratio).c_str() : "no regression", pass ? "pass" : "fail");
+			if (!pass && status == 0) status = 4;
+		}
 	}
 	if (max_waits >= 0) {
 		std::printf("gate: %d waits in scenario %u%s, threshold %d: %s\n", waits, gate_scenario,
