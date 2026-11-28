@@ -3927,21 +3927,22 @@ TextureCache::MetaSlices TextureCache::FindMetaSlices(GuestRange written) {
 		return {};
 	}
 	const auto range = owner->info.metadata.range;
-	if (range.address != found->first || written.End() > range.End()) {
+	if (range.address != found->first || written.address >= range.End()) {
 		return {};
 	}
 	const auto layers = owner->info.resources.layers;
-	if (layers == 0 || range.size % layers != 0) {
+	const auto stride = layers == 0 ? 0 : range.size / layers;
+	if (stride == 0 || written.size < stride) {
 		return {};
 	}
-	const auto stride = range.size / layers;
 	const auto offset = written.address - range.address;
-	if (stride == 0 || offset % stride != 0 || written.size % stride != 0 ||
-	    offset / stride + written.size / stride > found->second.clear_mask.size()) {
+	const auto clipped_end = std::min(written.End(), range.End()) - range.address;
+	const auto first = offset / stride + (offset % stride != 0);
+	const auto end = std::min<uint64_t>({clipped_end / stride, layers, found->second.clear_mask.size()});
+	if (first >= end) {
 		return {};
 	}
-	return {&found->second, static_cast<uint32_t>(offset / stride),
-	        static_cast<uint32_t>(written.size / stride)};
+	return {&found->second, static_cast<uint32_t>(first), static_cast<uint32_t>(end - first)};
 }
 
 bool TextureCache::ClearMeta(GuestRange written) {
