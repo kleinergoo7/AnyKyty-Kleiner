@@ -1012,11 +1012,25 @@ bool RenderExecutor::ReuseTextureLookup(TextureDescDerivation& derived, TextureB
 	return true;
 }
 
+static const ShaderRecompiler::IR::ImageResource& BankedImageView(const ShaderRecompiler::IR::ImageResource& resource,
+                                                                 const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
+                                                                 ShaderRecompiler::IR::ImageResource&         skipping) {
+	const auto root = resource.indirect_root;
+	if (root == ShaderRecompiler::IR::ImageResource::NoIndirectImage ||
+	    resource.indirect_mapping_offset != ShaderRecompiler::IR::RuntimeImageBank || root >= snapshot.graphics_image_banks.size() ||
+	    (snapshot.graphics_image_banks[root] & ShaderRecompiler::IR::ImageBankSkipDegamma) == 0u)
+		return resource;
+	skipping              = resource;
+	skipping.skip_degamma = true;
+	return skipping;
+}
+
 static void ReportDeclinedTiling(const ShaderRecompiler::IR::ImageResource&   resource,
                                  const ShaderRecompiler::IR::DescriptorValue& value,
                                  bool table_candidate, const ImageInfo& info) {
 	const bool indirect =
-	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+	    resource.indirect_mapping_offset != ShaderRecompiler::IR::RuntimeImageBank;
 	if (!table_candidate && !resource.heap && !indirect) {
 		return;
 	}
@@ -1085,7 +1099,8 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	auto& derived = cached->second;
 	const bool candidate =
 	    table_candidate || resource.heap ||
-	    resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage;
+	    (resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+	     resource.indirect_mapping_offset != ShaderRecompiler::IR::RuntimeImageBank);
 	if (!candidate && !derived.unsupported.empty()) {
 		EXIT("%s\n", derived.unsupported.c_str());
 	}
@@ -2374,8 +2389,11 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			prepared.images[i] = {};
 			continue;
 		}
-		const auto& resource = program.info.images[i];
-		if (!resource.written &&
+		ShaderRecompiler::IR::ImageResource skipping;
+		const auto& resource = BankedImageView(program.info.images[i], snapshot, skipping);
+		const bool  banked   = resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+		                    resource.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank;
+		if (!resource.written && !banked &&
 		    resource.mip_mode != ShaderRecompiler::IR::ImageMipMode::Dynamic) {
 			auto* derived = prepared.image_descs[i];
 			if (!same_images &&
@@ -2391,7 +2409,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				continue;
 			}
 		}
-		auto binding = ResolveTexture(program.info.images[i], snapshot.images[i]);
+		auto binding = ResolveTexture(resource, snapshot.images[i]);
 		prepared.image_descs[i] = binding.lookup;
 		BindImage(binding.image_id, binding.desc.type == TextureCache::BindingType::Storage);
 		binding.mip_views.swap(prepared.images[i].mip_views);
@@ -2698,7 +2716,8 @@ bool RenderExecutor::CheckTemplateImages(PreparedBindings& prepared) {
 			const auto& snapshot = *prepared.runtime->resources;
 			const Common::HackNotice::ScopedShader shader_scope(program.shader_hash);
 			prepared.template_images &= ~(uint64_t {1} << i);
-			prepared.images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
+			ShaderRecompiler::IR::ImageResource skipping;
+			prepared.images[i] = ResolveTexture(BankedImageView(program.info.images[i], snapshot, skipping), snapshot.images[i]);
 			BindImage(prepared.images[i].image_id, false);
 			changed = true;
 			continue;
@@ -3049,18 +3068,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 			prepared.uniform_buffers[resource.uniform_index] = view;
 		}
 	}
-	if (layout.format_count != 0) {
-		for (size_t i = 0; i < program.info.buffers.size(); ++i) {
-			const auto& buffer = program.info.buffers[i];
-			if (buffer.formatted && buffer.descriptor_index < layout.format_count)
-				prepared.shader_data[layout.FormatDword() + buffer.descriptor_index] = snapshot.buffers[i].dwords[3];
-		}
-	}
-	if (layout.image_bank_count != 0) {
-		EXIT_IF(snapshot.graphics_image_banks.size() < layout.image_bank_count);
-		std::copy_n(snapshot.graphics_image_banks.begin(), layout.image_bank_count,
-		            prepared.shader_data.begin() + layout.ImageBankDword());
-	}
+	EXIT_IF(!ShaderRecompiler::IR::WriteSnapshotWords(layout, program.info.buffers, snapshot, prepared.shader_data));
 	if (layout.stride_count != 0u) {
 		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 			const auto index = program.info.buffers[i].descriptor_index;
@@ -3137,7 +3145,8 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			if (old_image != nullptr) {
 				old_image->binding = {};
 			}
-			images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
+			ShaderRecompiler::IR::ImageResource skipping;
+			images[i] = ResolveTexture(BankedImageView(program.info.images[i], snapshot, skipping), snapshot.images[i]);
 			BindImage(images[i].image_id,
 			          images[i].desc.type == TextureCache::BindingType::Storage);
 			if (!images[i].image_id) continue;

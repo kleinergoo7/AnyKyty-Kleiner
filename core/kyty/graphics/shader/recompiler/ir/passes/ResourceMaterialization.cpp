@@ -2684,7 +2684,23 @@ static bool GenericSelectedSource(const ResourcePlan& plan, uint32_t index) {
 	return used;
 }
 
-static std::vector<uint32_t> GenericHeapKinds(const ImageResource& image) {
+bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> buffers, const ResourceSnapshot& snapshot,
+                        std::span<uint32_t> shader_data) {
+	if (layout.format_count != 0) {
+		for (size_t i = 0; i < buffers.size() && i < snapshot.buffers.size(); ++i) {
+			const auto& buffer = buffers[i];
+			if (buffer.formatted && buffer.descriptor_index < layout.format_count)
+				shader_data[layout.FormatDword() + buffer.descriptor_index] = snapshot.buffers[i].dwords[3];
+		}
+	}
+	if (layout.image_bank_count != 0) {
+		if (snapshot.graphics_image_banks.size() < layout.image_bank_count) return false;
+		std::copy_n(snapshot.graphics_image_banks.begin(), layout.image_bank_count, shader_data.begin() + layout.ImageBankDword());
+	}
+	return true;
+}
+
+std::vector<uint32_t> GenericHeapKinds(const ImageResource& image) {
 	std::vector<uint32_t> kinds;
 	const uint32_t        faces = image.dimension == Decoder::ImageDimension::Dim2DArray ? 2u : 1u;
 	for (const auto numeric: {Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint,
@@ -3716,30 +3732,42 @@ static bool BankableImage(const ResourcePlan& program, const ResourceSpecializat
 	       image.dimension != Decoder::ImageDimension::Unknown && BankKinds(image).size() > 1u;
 }
 
+static ResourceSpecialization::Image BankArm(const ImageResource& image, uint32_t kind) {
+	ResourceSpecialization::Image arm;
+	arm.numeric_class = static_cast<Prospero::TextureNumericClass>((kind - 1u) / 2u);
+	arm.cube          = ((kind - 1u) & 1u) != 0u;
+	arm.dimension     = arm.cube ? Decoder::ImageDimension::Dim2DArray : image.dimension;
+	return arm;
+}
+
+static uint32_t BankBits(ResourceSpecialization::Image& view) {
+	uint32_t bits = 0;
+	if (view.numeric_class == Prospero::TextureNumericClass::Float) {
+		if (view.srgb_decode == Prospero::BufferFormat::k8Srgb) bits |= ImageBankSrgb8;
+		if (view.srgb_decode == Prospero::BufferFormat::k8_8Srgb) bits |= ImageBankSrgb88;
+		if ((bits & (ImageBankSrgb8 | ImageBankSrgb88)) != 0u) view.srgb_decode = Prospero::BufferFormat::kInvalid;
+		if (view.skip_degamma) bits |= ImageBankSkipDegamma;
+		view.skip_degamma = false;
+	}
+	return bits;
+}
+
 static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snapshot,
                              ResourceSpecialization& specialization) {
 	if (snapshot.images.size() != specialization.images.size()) return;
 	const auto roots = std::min<size_t>(program.info.images.size(), specialization.images.size());
 	for (uint32_t root = 0; root < roots; ++root) {
-		const auto first = specialization.images[root];
+		auto first = specialization.images[root];
 		if (!BankableImage(program, first, root)) continue;
-		const auto& image   = program.info.images[root];
-		const auto  kinds   = BankKinds(image);
-		const bool  storage = image.resource_class == ImageResourceClass::Storage;
-		const auto  own     = std::ranges::find(kinds, BankKind(first));
-		if (own == kinds.end()) continue;
+		const auto& image = program.info.images[root];
+		const auto  kinds = BankKinds(image);
+		const auto  bits  = BankBits(first);
+		const auto  own   = std::ranges::find(kinds, BankKind(first));
+		if (own == kinds.end() || !(BankArm(image, *own) == first)) continue;
 		const auto descriptor = snapshot.images[root];
 		const auto chosen     = static_cast<uint32_t>(own - kinds.begin());
 		for (uint32_t arm = 0; arm < kinds.size(); ++arm) {
-			auto view = first;
-			if (arm != chosen) {
-				view               = {};
-				view.numeric_class = static_cast<Prospero::TextureNumericClass>((kinds[arm] - 1u) / 2u);
-				view.cube          = ((kinds[arm] - 1u) & 1u) != 0u;
-				view.dimension     = view.cube ? Decoder::ImageDimension::Dim2DArray : image.dimension;
-				view.mip_count     = first.mip_count;
-				if (storage) view.shader_swizzle = first.shader_swizzle;
-			}
+			auto view                    = BankArm(image, kinds[arm]);
 			view.indirect_root           = root;
 			view.indirect_mapping_offset = RuntimeImageBank;
 			const auto value = arm == chosen ? descriptor : DescriptorValue {.dword_count = descriptor.dword_count};
@@ -3752,7 +3780,7 @@ static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snap
 			}
 		}
 		if (snapshot.graphics_image_banks.size() <= root) snapshot.graphics_image_banks.resize(root + 1u, 0u);
-		snapshot.graphics_image_banks[root] = chosen;
+		snapshot.graphics_image_banks[root] = chosen | bits;
 	}
 }
 
@@ -4651,6 +4679,7 @@ struct BankPlacement {
 	uint32_t root = 0;
 	uint32_t arm  = 0;
 	uint32_t slot = 0;
+	uint32_t bits = 0;
 };
 
 bool Banked(const ResourceSpecialization::Image& image) {
@@ -4668,7 +4697,7 @@ bool HasImageBanks(const ResourceSpecialization& shape) {
 }
 
 bool LiftBanks(const ResourcePlan& program, const ResourceSpecialization& live, const ResourceSpecialization& target,
-               ResourceSpecialization& lifted, std::vector<BankPlacement>& placements) {
+               ResourceSpecialization& lifted, std::vector<BankPlacement>& placements, uint32_t* refused = nullptr) {
 	const auto roots = program.info.images.size();
 	if (target.images.size() < roots) return false;
 	auto first_arm = target.images.size();
@@ -4687,15 +4716,18 @@ bool LiftBanks(const ResourcePlan& program, const ResourceSpecialization& live, 
 		std::vector<uint32_t> arms {root};
 		for (auto index = first_arm; index < target.images.size(); ++index)
 			if (target.images[index].indirect_root == root) arms.push_back(static_cast<uint32_t>(index));
-		uint32_t chosen = 0;
-		for (uint32_t arm = 0; root < live.images.size() && arm < arms.size(); ++arm) {
-			if (Unbanked(target.images[arms[arm]]) == live.images[root]) {
-				chosen = arm;
-				break;
-			}
+		if (root >= live.images.size()) return false;
+		auto       wanted = live.images[root];
+		const auto bits   = BankBits(wanted);
+		uint32_t   chosen = UINT32_MAX;
+		for (uint32_t arm = 0; arm < arms.size() && chosen == UINT32_MAX; ++arm)
+			if (Unbanked(target.images[arms[arm]]) == wanted) chosen = arm;
+		if (chosen == UINT32_MAX) {
+			if (refused != nullptr) *refused = root;
+			return false;
 		}
-		lifted.images[root] = Unbanked(target.images[arms[chosen]]);
-		placements.push_back({.root = root, .arm = chosen, .slot = arms[chosen]});
+		lifted.images[root] = live.images[root];
+		placements.push_back({.root = root, .arm = chosen, .slot = arms[chosen], .bits = bits});
 	}
 	return true;
 }
@@ -4709,7 +4741,7 @@ void SpreadBanks(const ResourceSpecialization& target, std::span<const BankPlace
 			aligned.images[place.root]     = {.dword_count = value.dword_count};
 		}
 		if (aligned.graphics_image_banks.size() <= place.root) aligned.graphics_image_banks.resize(place.root + 1u, 0u);
-		aligned.graphics_image_banks[place.root] = place.arm;
+		aligned.graphics_image_banks[place.root] = place.arm | place.bits;
 	}
 }
 
@@ -4741,8 +4773,9 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 	if (HasImageBanks(target)) {
 		ResourceSpecialization     lifted;
 		std::vector<BankPlacement> placements;
-		if (!LiftBanks(program, specialization, target, lifted, placements))
-			return RefuseServe(ServeRefusal::Step::RootShapes);
+		uint32_t                   refused = UINT32_MAX;
+		if (!LiftBanks(program, specialization, target, lifted, placements, &refused))
+			return RefuseServe(refused != UINT32_MAX ? ServeRefusal::Step::ImageView : ServeRefusal::Step::RootShapes, refused);
 		if (!AlignResources(program, snapshot, specialization, lifted, aligned)) return false;
 		if (aligned != nullptr) SpreadBanks(target, placements, *aligned);
 		return true;
@@ -4860,8 +4893,9 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 	if (HasImageBanks(target)) {
 		ResourceSpecialization     lifted;
 		std::vector<BankPlacement> placements;
-		if (!LiftBanks(program, specialization, target, lifted, placements))
-			return RefuseServe(ServeRefusal::Step::RootShapes);
+		uint32_t                   refused = UINT32_MAX;
+		if (!LiftBanks(program, specialization, target, lifted, placements, &refused))
+			return RefuseServe(refused != UINT32_MAX ? ServeRefusal::Step::ImageView : ServeRefusal::Step::RootShapes, refused);
 		return CanRebindComputeImages(program, specialization, lifted, snapshot);
 	}
 	const auto roots = program.info.images.size();

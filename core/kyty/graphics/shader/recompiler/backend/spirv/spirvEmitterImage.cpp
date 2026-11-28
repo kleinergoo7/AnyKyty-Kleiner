@@ -434,13 +434,36 @@ Format::BufferFormatInfo ImageConversionFormat(const EmitterState&   state,
 	return info;
 }
 
+uint32_t SrgbCurve(EmitterState& state, uint32_t value);
+
 uint32_t DecodeSrgb(EmitterState& state, const IR::MemoryInfo& mem, uint32_t value) {
-	const auto format = state.program.info.images[mem.resource].srgb_decode;
+	const auto& image  = state.program.info.images[mem.resource];
+	const auto  format = image.srgb_decode;
+	const auto  root   = image.indirect_root;
+	if (root < state.program.info.images.size() &&
+	    state.program.info.images[root].indirect_mapping_offset == IR::RuntimeImageBank &&
+	    image.indirect_mapping_offset == IR::RuntimeImageBank && image.numeric_class == Prospero::TextureNumericClass::Float &&
+	    format == Prospero::BufferFormat::kInvalid) {
+		const auto mask = (state.profile.r8_srgb_views ? 0u : IR::ImageBankSrgb8) |
+		                  (state.profile.r8g8_srgb_views ? 0u : IR::ImageBankSrgb88);
+		if (mask == 0u) return value;
+		const auto bank   = EmitShaderDataDwordLoad(state, state.program.bindings.ImageBankDword() + root);
+		const auto decode = Binary(state, spv::OpINotEqual, TypeBool(state),
+		                           Binary(state, spv::OpBitwiseAnd, TypeU32(state), bank, ConstantU32(state, mask)),
+		                           ConstantU32(state, 0u));
+		const auto lanes = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4), lanes, decode, decode, decode, decode);
+		return Select(state, TypeF32Vector(state, 4), lanes, SrgbCurve(state, value), value);
+	}
 	if (format == Prospero::BufferFormat::kInvalid ||
 	    (format == Prospero::BufferFormat::k8Srgb ? state.profile.r8_srgb_views
 	                                              : state.profile.r8g8_srgb_views)) {
 		return value;
 	}
+	return SrgbCurve(state, value);
+}
+
+uint32_t SrgbCurve(EmitterState& state, uint32_t value) {
 	const auto type     = TypeF32Vector(state, 4);
 	const auto constant = [&](float scalar) {
 		const auto id = ConstantF32Value(state, scalar);
@@ -769,7 +792,9 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	if (image.indirect_root != view) return emit(view, 0u);
 	if ((state.program.generic_graphics || image.indirect_mapping_offset == IR::RuntimeImageBank) &&
 	    image.indirect_search_iterations == 0u) {
-		const auto bank = EmitShaderDataDwordLoad(state, state.program.bindings.ImageBankDword() + view);
+		auto bank = EmitShaderDataDwordLoad(state, state.program.bindings.ImageBankDword() + view);
+		if (image.indirect_mapping_offset == IR::RuntimeImageBank)
+			bank = Binary(state, spv::OpBitwiseAnd, TypeU32(state), bank, ConstantU32(state, IR::ImageBankArmMask));
 		return EmitIndexSwitch(state, bank, static_cast<uint32_t>(image.indirect_resources.size()), result_type,
 		                       [&](uint32_t index) { return emit(image.indirect_resources[index], 0u); });
 	}
@@ -1395,8 +1420,11 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			offset_value = IR::ResolveActiveU32(value, inst.Arg(inst.NumArgs() - 1u).Resolve());
 			if (offset_value.IsEmpty()) offset_value = value;
 		}
-		if (dref && state.program.info.images[mem.resource].conversion_format !=
-		                Prospero::BufferFormat::kInvalid) {
+		const auto converted = [&state](uint32_t resource) {
+			return state.program.info.images[resource].conversion_format != Prospero::BufferFormat::kInvalid;
+		};
+		if (dref && (converted(mem.resource) ||
+		             std::ranges::any_of(state.program.info.images[mem.resource].indirect_resources, converted))) {
 			ctx.Fail(inst, "uses depth comparison with a converted image");
 			return;
 		}
@@ -1422,17 +1450,16 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			return;
 		}
 		if (op == IR::ValueOpcode::ImageGatherRaw) {
-			uint32_t component_or_dref;
+			uint32_t dref_value = 0;
 			if (dref) {
-				component_or_dref = layout.dref != NoImageComponent
-				                        ? AddressF32(ctx, mem, *address, layout.dref)
-				                        : ZeroF32(state);
-			} else {
-				component_or_dref = ConstantU32(state, ImageGatherSource(state, mem));
+				dref_value = layout.dref != NoImageComponent ? AddressF32(ctx, mem, *address, layout.dref) : ZeroF32(state);
 			}
 			const auto samplers = LoadImageSamplers(ctx, inst);
 			const auto EmitGather = [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
 				const auto& candidate = state.program.info.images[resource];
+				auto        arm_mem   = mem;
+				arm_mem.resource      = resource;
+				const auto component_or_dref = dref ? dref_value : ConstantU32(state, ImageGatherSource(state, arm_mem));
 				const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
 				const auto dimension = candidate.dimension;
 				const auto coord = CoordF32(ctx, mem, *address, layout.coord,
@@ -1537,6 +1564,12 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
 			auto sample_operands = operands;
 			auto sample_operand_count = operand_count;
+			if (HasFlag(mem, Decoder::ImageSampleFlagDerivative)) {
+				const auto& arm_info = ImageDimensionInfoFor(candidate.dimension);
+				const auto  row      = arm_info.one_dimensional ? ZeroF32(state) : 0u;
+				sample_operands[1]   = CoordF32(ctx, mem, *address, layout.grad_x, arm_info.spatial_components, false, row);
+				sample_operands[2]   = CoordF32(ctx, mem, *address, layout.grad_y, arm_info.spatial_components, false, row);
+			}
 			if (layout.offset != NoImageComponent) {
 				sample_operand_count = std::max(size_t{1}, sample_operand_count);
 				sample_operands[sample_operand_count++] = PackedOffset(
