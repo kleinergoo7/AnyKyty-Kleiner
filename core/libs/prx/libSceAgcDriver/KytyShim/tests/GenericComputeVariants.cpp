@@ -1,5 +1,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -371,6 +373,18 @@ void CheckImageTableWidths(IR::ResourcePlan& plan, const IR::SrtRuntime& runtime
 	}
 }
 
+void CheckStoredLayout(IR::CompiledShaderInfo built, const char* what) {
+	IR::Writer writer;
+	IR::IoAll(writer, built);
+	IR::Reader reader {writer.bytes};
+	IR::CompiledShaderInfo restored;
+	IR::IoAll(reader, restored);
+	RestoreStoredShaderData(restored);
+	Check(!writer.failure.Failed() && reader.ok && reader.bytes.empty() && restored.bindings == built.bindings &&
+	          restored.bindings.ShaderDataDwords() == built.bindings.ShaderDataDwords(),
+	      std::string("a module read back from the shader store keeps the shader data layout of its ") + what);
+}
+
 void CheckTableBankLayout() {
 	ShaderComputeInputInfo info {};
 	info.wave_size          = 64;
@@ -428,13 +442,61 @@ void CheckTableBankLayout() {
 	Check(banks[0] <= table.snapshot.flattened_srt.size() && map.size() <= table.snapshot.flattened_srt.size() - banks[0] &&
 	          std::equal(map.begin(), map.end(), table.snapshot.flattened_srt.begin() + banks[0]),
 	      "the table position points at the live table entries");
-	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, table.specialization, 0);
+	auto compiled = Recompiler::CompileProgram(std::move(translated), options, table.specialization, 0);
 	const auto& bindings = compiled.program.bindings;
 	Check(!compiled.spirv.empty() && bindings.image_bank_count == banks.size(),
 	      "the module reads exactly the table positions the dispatch writes");
 	Check(bindings.image_bank_count == 0 ||
 	          bindings.ImageBankDword() + bindings.image_bank_count <= bindings.ShaderDataDwords(),
 	      "the table positions sit inside the shader data");
+	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "table positions");
+}
+
+void CheckStoredFormatLayout() {
+	constexpr std::array<uint32_t, 7> words {0x34020082u, 0xe0001000u, 0x80000201u, 0xbf8c0000u,
+	                                         0xe0701000u, 0x80010201u, 0xbf810000u};
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> user_data(16, 0u);
+	const std::vector<uint32_t> code(words.begin(), words.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x9e3u;
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	const auto sharp      = [](uint64_t address) {
+		return std::array<uint32_t, 4> {static_cast<uint32_t>(address), static_cast<uint32_t>((address >> 32u) & 0xffffu),
+		                                64u * 4u, 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u)};
+	};
+	std::array<uint32_t, 16> sharps {};
+	const auto input  = sharp(TextureA);
+	const auto output = sharp(OutputAddress);
+	std::copy(input.begin(), input.end(), sharps.begin());
+	std::copy(output.begin(), output.end(), sharps.begin() + 4);
+	const IR::SrtRuntime       runtime {.user_data = sharps};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	const auto formatted = std::ranges::find_if(plan.info.buffers, &IR::BufferResource::formatted);
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization) && formatted != plan.info.buffers.end() &&
+	          specialization.buffers.size() == plan.info.buffers.size(),
+	      "the format fixture reads one formatted buffer");
+	if (formatted == plan.info.buffers.end() || specialization.buffers.size() != plan.info.buffers.size()) return;
+	specialization.buffers[static_cast<size_t>(formatted - plan.info.buffers.begin())].packed_stride |=
+	    IR::RuntimeBufferFormat;
+	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	Check(!compiled.spirv.empty() && compiled.program.bindings.format_count != 0,
+	      "a buffer format read at run time takes its place in the shader data");
+	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "buffer formats read at run time");
 }
 
 void RebindTableAndHeap(bool on) {
@@ -720,6 +782,7 @@ int main() {
 	CheckComputeQueueKeys();
 	Generic(on);
 	CheckTableBankLayout();
+	CheckStoredFormatLayout();
 	RebindTableAndHeap(on);
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);
