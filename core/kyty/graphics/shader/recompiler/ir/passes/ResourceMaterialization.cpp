@@ -3530,10 +3530,10 @@ static bool StoresAtRunTimeFormat(const Format::BufferFormatInfo& format) {
 	}
 }
 
-static bool WholeWordFormattedAccesses(const ResourcePlan& plan, uint32_t index) {
+static bool EncodableFormattedAccesses(const ResourcePlan& plan, uint32_t index) {
 	return std::ranges::none_of(plan.memory_info, [&](const MemoryInfo& mem) {
 		return mem.kind == ResourceKind::Buffer && mem.resource == index && mem.formatted && !mem.typed &&
-		       mem.data_bits != 32u;
+		       mem.data_bits != 32u && mem.data_bits != 16u;
 	});
 }
 
@@ -3543,7 +3543,7 @@ static bool ReadFallbackBufferFormat(const ResourcePlan& plan, const ResourceSna
 	    index >= plan.buffer_vector_access.size() || !plan.buffer_vector_access[index]) return false;
 	const auto& resource = plan.info.buffers[index];
 	if (!resource.formatted || resource.atomic || resource.scalar || (buffer.packed_stride & (1u << 14u)) != 0u ||
-	    (resource.written && !WholeWordFormattedAccesses(plan, index))) return false;
+	    (resource.written && !EncodableFormattedAccesses(plan, index))) return false;
 	ShaderBufferResource descriptor;
 	if (!DecodeBufferDescriptor(snapshot.buffers[index], descriptor) ||
 	    ((descriptor.Base48() | descriptor.GetSize()) & 3u) != 0u ||
@@ -3689,20 +3689,31 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 	}
 }
 
+static uint32_t BankKind(Prospero::TextureNumericClass numeric, bool cube) {
+	return 1u + static_cast<uint32_t>(numeric) * 2u + (cube ? 1u : 0u);
+}
+
+static uint32_t BankKind(const ResourceSpecialization::Image& view) {
+	return BankKind(view.numeric_class, view.cube);
+}
+
+static std::vector<uint32_t> BankKinds(const ImageResource& image) {
+	if (image.resource_class == ImageResourceClass::Storage)
+		return {BankKind(Prospero::TextureNumericClass::Float, false), BankKind(Prospero::TextureNumericClass::Uint, false)};
+	return GenericHeapKinds(image);
+}
+
 static bool BankableImage(const ResourcePlan& program, const ResourceSpecialization::Image& view, uint32_t index) {
 	if (index >= program.info.images.size()) return false;
 	const auto& image  = program.info.images[index];
 	const auto* source = Source(program, image.source);
+	const bool  sampled = image.resource_class == ImageResourceClass::Sampled && !image.written;
+	const bool  storage = image.resource_class == ImageResourceClass::Storage && !image.depth_compare;
 	return source != nullptr && !source->indirect_descriptor && view.indirect_root == ImageResource::NoIndirectImage &&
 	       !view.heap && view.table_capacity == 0u && !view.fmask &&
-	       view.conversion_format != Prospero::BufferFormat::k11_11_10UNorm &&
-	       image.resource_class == ImageResourceClass::Sampled && !image.written && !image.atomic && !image.r128 &&
-	       image.mip_mode == ImageMipMode::None && image.paired_view == ImageResource::NoIndirectImage &&
-	       image.dimension != Decoder::ImageDimension::Unknown && GenericHeapKinds(image).size() > 1u;
-}
-
-static uint32_t BankKind(const ResourceSpecialization::Image& view) {
-	return 1u + static_cast<uint32_t>(view.numeric_class) * 2u + (view.cube ? 1u : 0u);
+	       view.conversion_format != Prospero::BufferFormat::k11_11_10UNorm && (sampled || storage) && !image.atomic &&
+	       !image.r128 && image.mip_mode == ImageMipMode::None && image.paired_view == ImageResource::NoIndirectImage &&
+	       image.dimension != Decoder::ImageDimension::Unknown && BankKinds(image).size() > 1u;
 }
 
 static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snapshot,
@@ -3712,9 +3723,10 @@ static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snap
 	for (uint32_t root = 0; root < roots; ++root) {
 		const auto first = specialization.images[root];
 		if (!BankableImage(program, first, root)) continue;
-		const auto& image = program.info.images[root];
-		const auto  kinds = GenericHeapKinds(image);
-		const auto  own   = std::ranges::find(kinds, BankKind(first));
+		const auto& image   = program.info.images[root];
+		const auto  kinds   = BankKinds(image);
+		const bool  storage = image.resource_class == ImageResourceClass::Storage;
+		const auto  own     = std::ranges::find(kinds, BankKind(first));
 		if (own == kinds.end()) continue;
 		const auto descriptor = snapshot.images[root];
 		const auto chosen     = static_cast<uint32_t>(own - kinds.begin());
@@ -3726,6 +3738,7 @@ static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snap
 				view.cube          = ((kinds[arm] - 1u) & 1u) != 0u;
 				view.dimension     = view.cube ? Decoder::ImageDimension::Dim2DArray : image.dimension;
 				view.mip_count     = first.mip_count;
+				if (storage) view.shader_swizzle = first.shader_swizzle;
 			}
 			view.indirect_root           = root;
 			view.indirect_mapping_offset = RuntimeImageBank;

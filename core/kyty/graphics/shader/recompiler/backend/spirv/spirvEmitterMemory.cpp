@@ -1839,12 +1839,25 @@ uint32_t FormattedStoreLayout(EmitterState& state, uint32_t format) {
 	});
 }
 
-uint32_t EncodeStoreClass(EmitterState& state, uint32_t store_class, uint32_t value) {
+uint32_t EncodeStoreClass(EmitterState& state, uint32_t store_class, uint32_t value, uint32_t data_bits) {
 	return EmitIndexSwitch(state, EmitUMin32(state, store_class, ConstantU32(state, NoStoreClass - 1u)), NoStoreClass,
 	                       TypeU32(state), [&](uint32_t index) {
 		                       return EncodeFormattedStoreComponent(state, Format::GetFormatInfo(RuntimeStoreClasses[index]), 0u,
-		                                                            value, 32u);
+		                                                            value, data_bits);
 	                       });
+}
+
+uint32_t FormattedStoreDataCount(const IR::MemoryInfo& mem, uint32_t components) {
+	return mem.data_bits == 16u ? mem.component_count : components;
+}
+
+uint32_t FormattedStoreData(EmitterState& state, const IR::MemoryInfo& mem, uint32_t data, uint32_t components,
+                            uint32_t component) {
+	const auto word  = mem.data_bits == 16u ? component / 2u : component;
+	auto       value = components == 1u ? data : ExtractU32(state, data, word);
+	if (mem.data_bits == 16u && (component & 1u) != 0u)
+		value = Binary(state, spv::OpShiftRightLogical, TypeU32(state), value, ConstantU32(state, 16u));
+	return value;
 }
 
 void MergeBdaBits(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t value, uint32_t bits) {
@@ -1921,17 +1934,17 @@ void StoreIndirectFormatted(ValueEmitContext& ctx, const IR::Inst& inst, uint32_
 		                                        ConstantU32(state, 1));
 		const auto data  = ctx.Arg(inst, inst.NumArgs() - 2);
 		const auto whole = Binary(state, spv::OpIEqual, b, bits, ConstantU32(state, 32));
+		const auto& mem  = ctx.Memory(inst);
+		const auto given = FormattedStoreDataCount(mem, components);
 		for (uint32_t component = 0; component < 4u; component++) {
-			const auto value = component >= components ? ConstantU32(state, 0)
-			                 : components == 1u        ? data
-			                                           : ExtractU32(state, data, component);
+			const auto value = component >= given ? ConstantU32(state, 0) : FormattedStoreData(state, mem, data, components, component);
 			const auto present = AndCondition(state, valid,
 			                                  Binary(state, spv::OpULessThan, b, ConstantU32(state, component), count));
 			const auto displacement = Binary(state, spv::OpIMul, u, bytes, ConstantU32(state, component));
 			const auto address      = IndirectComponentAddress(state, buffer, element, displacement, component_alignment);
-			const auto converted    = component >= components
+			const auto converted    = component >= given
 			                              ? ConstantU32(state, 0)
-			                              : Binary(state, spv::OpBitwiseAnd, u, EncodeStoreClass(state, kind, value), low);
+			                              : Binary(state, spv::OpBitwiseAnd, u, EncodeStoreClass(state, kind, value, mem.data_bits), low);
 			StoreBdaDword(ctx, address, AndCondition(state, present, whole), converted);
 			MergeBdaBits(ctx, address, AndCondition(state, present, Unary(state, spv::OpLogicalNot, b, whole)), converted,
 			             Select(state, u, whole, ConstantU32(state, 16), bits));
@@ -2287,14 +2300,13 @@ static void StoreRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, c
 	    Select(state, u32, Binary(state, spv::OpULessThan, b, total, ConstantU32(state, 4)), total, ConstantU32(state, 4)),
 	    ConstantU32(state, 1));
 	const auto element = Binary(state, spv::OpBitwiseAnd, u32, start, Unary(state, spv::OpNot, u32, element_alignment));
+	const auto given = FormattedStoreDataCount(mem, components);
 	for (uint32_t component = 0; component < 4u; component++) {
-		const auto value   = component >= components ? ConstantU32(state, 0)
-		                     : components == 1u      ? composite
-		                                             : ExtractU32(state, composite, component);
+		const auto value   = component >= given ? ConstantU32(state, 0) : FormattedStoreData(state, mem, composite, components, component);
 		const auto present = AndCondition(state, valid, Binary(state, spv::OpULessThan, b, ConstantU32(state, component), count));
 		const auto address = Binary(state, spv::OpIAdd, u32, element, Binary(state, spv::OpIMul, u32, bytes, ConstantU32(state, component)));
 		const auto index   = Binary(state, spv::OpShiftRightLogical, u32, address, ConstantU32(state, 2));
-		const auto converted = component >= components ? ConstantU32(state, 0) : EncodeStoreClass(state, kind, value);
+		const auto converted = component >= given ? ConstantU32(state, 0) : EncodeStoreClass(state, kind, value, mem.data_bits);
 		for (const uint32_t width: {32u, 16u, 8u}) {
 			const auto take = AndCondition(state, present, Binary(state, spv::OpIEqual, b, bits, ConstantU32(state, width)));
 			EmitIfCondition(state, take, [&]() {
@@ -2320,7 +2332,8 @@ void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t component
 				StoreFormattedPrepared(ctx, inst, selected, resource, info, composite, components);
 				return;
 			}
-			if (UsesRuntimeFormat(state, selected) && selected.data_bits == 32u && resource.object_pointer != 0u &&
+			if (UsesRuntimeFormat(state, selected) && (selected.data_bits == 32u || selected.data_bits == 16u) &&
+			    resource.object_pointer != 0u &&
 			    resource.element_bits == 32u) {
 				StoreRuntimeFormatted(ctx, inst, selected, resource, composite, components);
 				return;

@@ -712,16 +712,24 @@ void FallbackBufferForms() {
 	Check(alone.ok && Serves(plan, floats_written, alone.specialization),
 	      "buffer forms: that fallback serves the written buffer bound in another format");
 
+	auto sixteen_plan = BufferFormsPlan();
+	sixteen_plan.memory_info.push_back(
+	    {.kind = IR::ResourceKind::Buffer, .resource = 1, .data_bits = 16, .formatted = true});
+	const auto sixteen = Fallback(sixteen_plan, unbound, {});
+	Check(sixteen.ok && (sixteen.specialization.buffers[1].packed_stride & IR::RuntimeBufferFormat) != 0u &&
+	          Serves(sixteen_plan, bound, sixteen.specialization) && Serves(sixteen_plan, unbound, sixteen.specialization),
+	      "buffer forms: a written buffer of 16-bit accesses also takes its format at run time, bound or unbound");
+
 	auto half_plan = BufferFormsPlan();
 	half_plan.memory_info.push_back(
-	    {.kind = IR::ResourceKind::Buffer, .resource = 1, .data_bits = 16, .formatted = true});
+	    {.kind = IR::ResourceKind::Buffer, .resource = 1, .data_bits = 8, .formatted = true});
 	const auto half_recorded = Natural(half_plan, bound);
-	Check(half_recorded.ok, "buffer forms: a dispatch that writes the 16-bit stored buffer is recorded");
+	Check(half_recorded.ok, "buffer forms: a dispatch that writes the byte stored buffer is recorded");
 	if (!half_recorded.ok) return;
 	const std::array<const IR::ResourceSpecialization*, 1> half_known {&half_recorded.specialization};
 	const auto half_alone = Fallback(half_plan, unbound, {});
 	Check(half_alone.ok && (half_alone.specialization.buffers[1].zero_stride_oob || half_alone.specialization.buffers[1].scalar_empty),
-	      "buffer forms: without the recorded forms, a fallback built while a 16-bit stored buffer is unbound keys it empty");
+	      "buffer forms: without the recorded forms, a fallback built while a byte stored buffer is unbound keys it empty");
 	Check(half_alone.ok && !Serves(half_plan, bound, half_alone.specialization) && RefusedAt(IR::ServeRefusal::Step::Buffer, 1),
 	      "buffer forms: that fallback refuses the dispatch that binds the written buffer, at buffer slot 1");
 
