@@ -97,15 +97,14 @@ int main(int argc, char** argv) {
 
 	const auto& limits = vulkan.graphics.GetPhysicalDeviceProperties().limits;
 	if (limits.maxDescriptorSetSampledImages < OversizeCount ||
-	    limits.maxPerStageDescriptorSampledImages < OversizeCount ||
-	    limits.maxPerStageResources <= OversizeCount) {
+	    limits.maxPerStageDescriptorSampledImages < OversizeCount) {
 		std::fprintf(stderr,
-		             "kyty_shim_descriptor_pool_oversize: device sampled image or resource limit (%u / %u / %u) cannot fit %u images and one buffer\n",
+		             "kyty_shim_descriptor_pool_oversize: device sampled image limit (%u / %u) below %u\n",
 		             limits.maxDescriptorSetSampledImages, limits.maxPerStageDescriptorSampledImages,
-		             limits.maxPerStageResources, OversizeCount);
+		             OversizeCount);
 		return 77;
 	}
-	if (!BudgetFits(limits, OversizeCount)) {
+	if (limits.maxPerStageResources > OversizeCount && !BudgetFits(limits, OversizeCount)) {
 		std::fputs("kyty_shim_descriptor_pool_oversize: FAILED graphics pipeline budget refused a device-supported layout\n", stderr);
 		return 1;
 	}
