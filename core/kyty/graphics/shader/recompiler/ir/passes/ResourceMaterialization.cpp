@@ -77,7 +77,8 @@ struct SlotViews {
 };
 
 bool DenseRoot(const ResourceSpecialization::Image& image, uint32_t root) {
-	return image.indirect_root == root && !image.heap && image.table_capacity == 0u && image.indirect_search_iterations == 0u;
+	return image.indirect_root == root && !image.heap && image.table_capacity == 0u && image.indirect_search_iterations == 0u &&
+	       image.indirect_mapping_offset != RuntimeImageBank;
 }
 
 uint32_t ForcedSlots(uint32_t root) {
@@ -2683,6 +2684,17 @@ static bool GenericSelectedSource(const ResourcePlan& plan, uint32_t index) {
 	return used;
 }
 
+static std::vector<uint32_t> GenericHeapKinds(const ImageResource& image) {
+	std::vector<uint32_t> kinds;
+	const uint32_t        faces = image.dimension == Decoder::ImageDimension::Dim2DArray ? 2u : 1u;
+	for (const auto numeric: {Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint,
+	                          Prospero::TextureNumericClass::Sint}) {
+		if (image.depth_compare && numeric != Prospero::TextureNumericClass::Float) continue;
+		for (uint32_t face = 0; face < faces; ++face) kinds.push_back(1u + static_cast<uint32_t>(numeric) * 2u + face);
+	}
+	return kinds;
+}
+
 static bool SelectedSource(const ResourcePlan& plan, uint32_t index) {
 	return index < plan.descriptor_sources.size() && plan.descriptor_sources[index].indirect_descriptor &&
 	       !plan.descriptor_sources[index].indirect_descriptor->table_array;
@@ -3677,6 +3689,60 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 	}
 }
 
+static bool BankableImage(const ResourcePlan& program, const ResourceSpecialization::Image& view, uint32_t index) {
+	if (index >= program.info.images.size()) return false;
+	const auto& image  = program.info.images[index];
+	const auto* source = Source(program, image.source);
+	return source != nullptr && !source->indirect_descriptor && view.indirect_root == ImageResource::NoIndirectImage &&
+	       !view.heap && view.table_capacity == 0u && !view.fmask &&
+	       view.conversion_format != Prospero::BufferFormat::k11_11_10UNorm &&
+	       image.resource_class == ImageResourceClass::Sampled && !image.written && !image.atomic && !image.r128 &&
+	       image.mip_mode == ImageMipMode::None && image.paired_view == ImageResource::NoIndirectImage &&
+	       image.dimension != Decoder::ImageDimension::Unknown && GenericHeapKinds(image).size() > 1u;
+}
+
+static uint32_t BankKind(const ResourceSpecialization::Image& view) {
+	return 1u + static_cast<uint32_t>(view.numeric_class) * 2u + (view.cube ? 1u : 0u);
+}
+
+static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snapshot,
+                             ResourceSpecialization& specialization) {
+	if (snapshot.images.size() != specialization.images.size()) return;
+	const auto roots = std::min<size_t>(program.info.images.size(), specialization.images.size());
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto first = specialization.images[root];
+		if (!BankableImage(program, first, root)) continue;
+		const auto& image = program.info.images[root];
+		const auto  kinds = GenericHeapKinds(image);
+		const auto  own   = std::ranges::find(kinds, BankKind(first));
+		if (own == kinds.end()) continue;
+		const auto descriptor = snapshot.images[root];
+		const auto chosen     = static_cast<uint32_t>(own - kinds.begin());
+		for (uint32_t arm = 0; arm < kinds.size(); ++arm) {
+			auto view = first;
+			if (arm != chosen) {
+				view               = {};
+				view.numeric_class = static_cast<Prospero::TextureNumericClass>((kinds[arm] - 1u) / 2u);
+				view.cube          = ((kinds[arm] - 1u) & 1u) != 0u;
+				view.dimension     = view.cube ? Decoder::ImageDimension::Dim2DArray : image.dimension;
+				view.mip_count     = first.mip_count;
+			}
+			view.indirect_root           = root;
+			view.indirect_mapping_offset = RuntimeImageBank;
+			const auto value = arm == chosen ? descriptor : DescriptorValue {.dword_count = descriptor.dword_count};
+			if (arm == 0u) {
+				specialization.images[root] = view;
+				snapshot.images[root]       = value;
+			} else {
+				specialization.images.push_back(view);
+				snapshot.images.push_back(value);
+			}
+		}
+		if (snapshot.graphics_image_banks.size() <= root) snapshot.graphics_image_banks.resize(root + 1u, 0u);
+		snapshot.graphics_image_banks[root] = chosen;
+	}
+}
+
 bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime& runtime,
                                   ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                                   std::span<const ResourceSpecialization* const> known) {
@@ -3697,6 +3763,7 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 		}
 		ReadTableMappingsAtRunTime(specialization, &snapshot);
 		WidenFallbackTables(program, specialization, known);
+		BankDirectImages(program, snapshot, specialization);
 	}
 	t_indirect_buffer_failure  = buffer_failure;
 	t_indirect_sampler_failure = sampler_failure;
@@ -4138,6 +4205,7 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
 				EXIT_IF(memory.sampler == UINT32_MAX);
 			}
 			EXIT_IF(!program.generic_graphics && image.indirect_root == memory.resource &&
+			        image.indirect_mapping_offset != RuntimeImageBank &&
 			        inst.GetOpcode() != ValueOpcode::ImageSampleRaw &&
 			        inst.GetOpcode() != ValueOpcode::ImageGatherRaw &&
 			        inst.GetOpcode() != ValueOpcode::ImageQueryDimensions &&
@@ -4564,6 +4632,76 @@ const char* ServeRefusalName(ServeRefusal::Step step) {
 	return "unknown";
 }
 
+namespace {
+
+struct BankPlacement {
+	uint32_t root = 0;
+	uint32_t arm  = 0;
+	uint32_t slot = 0;
+};
+
+bool Banked(const ResourceSpecialization::Image& image) {
+	return image.indirect_root != ImageResource::NoIndirectImage && image.indirect_mapping_offset == RuntimeImageBank;
+}
+
+ResourceSpecialization::Image Unbanked(ResourceSpecialization::Image image) {
+	image.indirect_root           = ImageResource::NoIndirectImage;
+	image.indirect_mapping_offset = 0;
+	return image;
+}
+
+bool HasImageBanks(const ResourceSpecialization& shape) {
+	return std::ranges::any_of(shape.images, Banked);
+}
+
+bool LiftBanks(const ResourcePlan& program, const ResourceSpecialization& live, const ResourceSpecialization& target,
+               ResourceSpecialization& lifted, std::vector<BankPlacement>& placements) {
+	const auto roots = program.info.images.size();
+	if (target.images.size() < roots) return false;
+	auto first_arm = target.images.size();
+	for (size_t index = roots; index < target.images.size(); ++index) {
+		if (Banked(target.images[index])) {
+			first_arm = std::min(first_arm, index);
+		} else if (first_arm != target.images.size()) {
+			return false;
+		}
+	}
+	lifted = target;
+	lifted.images.resize(first_arm);
+	placements.clear();
+	for (uint32_t root = 0; root < roots; ++root) {
+		if (!Banked(target.images[root])) continue;
+		std::vector<uint32_t> arms {root};
+		for (auto index = first_arm; index < target.images.size(); ++index)
+			if (target.images[index].indirect_root == root) arms.push_back(static_cast<uint32_t>(index));
+		uint32_t chosen = 0;
+		for (uint32_t arm = 0; root < live.images.size() && arm < arms.size(); ++arm) {
+			if (Unbanked(target.images[arms[arm]]) == live.images[root]) {
+				chosen = arm;
+				break;
+			}
+		}
+		lifted.images[root] = Unbanked(target.images[arms[chosen]]);
+		placements.push_back({.root = root, .arm = chosen, .slot = arms[chosen]});
+	}
+	return true;
+}
+
+void SpreadBanks(const ResourceSpecialization& target, std::span<const BankPlacement> placements, ResourceSnapshot& aligned) {
+	while (aligned.images.size() < target.images.size()) aligned.images.push_back({.dword_count = 8u});
+	for (const auto& place: placements) {
+		if (place.slot != place.root) {
+			const auto value               = aligned.images[place.root];
+			aligned.images[place.slot]     = value;
+			aligned.images[place.root]     = {.dword_count = value.dword_count};
+		}
+		if (aligned.graphics_image_banks.size() <= place.root) aligned.graphics_image_banks.resize(place.root + 1u, 0u);
+		aligned.graphics_image_banks[place.root] = place.arm;
+	}
+}
+
+}
+
 bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                     const ResourceSpecialization& specialization, const ResourceSpecialization& target,
                     ResourceSnapshot* aligned) {
@@ -4585,6 +4723,15 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 	}
 	if (specialization.images == target.images && specialization.samplers == target.samplers) {
 		if (aligned != nullptr && aligned != &snapshot) *aligned = snapshot;
+		return true;
+	}
+	if (HasImageBanks(target)) {
+		ResourceSpecialization     lifted;
+		std::vector<BankPlacement> placements;
+		if (!LiftBanks(program, specialization, target, lifted, placements))
+			return RefuseServe(ServeRefusal::Step::RootShapes);
+		if (!AlignResources(program, snapshot, specialization, lifted, aligned)) return false;
+		if (aligned != nullptr) SpreadBanks(target, placements, *aligned);
 		return true;
 	}
 	if (!snapshot.image_tables.empty() && specialization.images.size() == target.images.size() &&
@@ -4697,6 +4844,13 @@ ImageAddressing Addressing(const ResourceSpecialization::Image& image) {
 
 bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecialization& specialization,
                             const ResourceSpecialization& target, const ResourceSnapshot* snapshot) {
+	if (HasImageBanks(target)) {
+		ResourceSpecialization     lifted;
+		std::vector<BankPlacement> placements;
+		if (!LiftBanks(program, specialization, target, lifted, placements))
+			return RefuseServe(ServeRefusal::Step::RootShapes);
+		return CanRebindComputeImages(program, specialization, lifted, snapshot);
+	}
 	const auto roots = program.info.images.size();
 	if (!GenericComputeVariants() || program.stage != ShaderType::Compute ||
 	    specialization.images.size() < roots || target.images.size() < roots ||
@@ -4765,8 +4919,11 @@ bool RebindComputeImages(const ResourcePlan& program, const SrtRuntime& runtime,
 	ResourceSnapshot rebound;
 	ResourceSpecialization shape;
 	uint32_t unavailable_heap = UINT32_MAX;
-	if (!MaterializeResourcesForViews(program, runtime, rebound, shape, target.images, &snapshot, &specialization,
-	                                  nullptr, &unavailable_heap)) {
+	ResourceSpecialization     lifted;
+	std::vector<BankPlacement> placements;
+	const bool banked = HasImageBanks(target) && LiftBanks(program, specialization, target, lifted, placements);
+	if (!MaterializeResourcesForViews(program, runtime, rebound, shape, banked ? lifted.images : target.images, &snapshot,
+	                                  &specialization, nullptr, &unavailable_heap)) {
 		if (unavailable_heap != UINT32_MAX) return RefuseServe(ServeRefusal::Step::HeapUnavailable, unavailable_heap);
 		return RefuseServe(ServeRefusal::Step::Rematerialize);
 	}
@@ -4901,7 +5058,7 @@ ComputeServeChoice ServeComputeDispatch(const ResourcePlan& program, std::span<c
 bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization) {
 	for (uint32_t i = 0; i < specialization.images.size(); ++i) {
 		const auto& image = specialization.images[i];
-		if (image.heap || image.table_capacity != 0u || DenseRoot(image, i)) return true;
+		if (image.heap || image.table_capacity != 0u || DenseRoot(image, i) || BankableImage(program, image, i)) return true;
 	}
 	return std::ranges::any_of(program.info.buffers, [](const BufferResource& buffer) {
 		return buffer.formatted && !buffer.atomic && !buffer.scalar;

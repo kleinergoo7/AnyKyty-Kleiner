@@ -229,11 +229,11 @@ struct SampledTexture {
 	vk::Sampler sampler;
 };
 
-SampledTexture CreateSampledTexture(const Gpu& gpu) {
+SampledTexture CreateSampledTexture(const Gpu& gpu, vk::Format format = vk::Format::eR8G8B8A8Unorm) {
 	SampledTexture texture;
 	vk::ImageCreateInfo image;
 	image.imageType   = vk::ImageType::e2D;
-	image.format      = vk::Format::eR8G8B8A8Unorm;
+	image.format      = format;
 	image.extent      = vk::Extent3D(1, 1, 1);
 	image.mipLevels   = 1;
 	image.arrayLayers = 1;
@@ -255,7 +255,8 @@ SampledTexture CreateSampledTexture(const Gpu& gpu) {
 	return texture;
 }
 
-void ClearSampledTexture(vk::CommandBuffer command, const SampledTexture& texture) {
+void ClearSampledTexture(vk::CommandBuffer command, const SampledTexture& texture,
+                         const vk::ClearColorValue& value = vk::ClearColorValue(std::array<float, 4> {1.0f, 0.0f, 0.0f, 1.0f})) {
 	vk::ImageMemoryBarrier barrier;
 	barrier.image               = texture.image;
 	barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
@@ -265,8 +266,7 @@ void ClearSampledTexture(vk::CommandBuffer command, const SampledTexture& textur
 	barrier.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eTransfer,
 	                        {}, 0, nullptr, 0, nullptr, 1, &barrier);
-	const vk::ClearColorValue red(std::array<float, 4> {1.0f, 0.0f, 0.0f, 1.0f});
-	command.clearColorImage(texture.image, barrier.newLayout, &red, 1, &barrier.subresourceRange);
+	command.clearColorImage(texture.image, barrier.newLayout, &value, 1, &barrier.subresourceRange);
 	barrier.oldLayout     = barrier.newLayout;
 	barrier.newLayout     = vk::ImageLayout::eShaderReadOnlyOptimal;
 	barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -380,7 +380,30 @@ struct Dispatch {
 	const Recompiler::Spirv::Profile*  profile = nullptr;
 	bool                               fallback     = false;
 	bool*                              runtime_format = nullptr;
+	const std::array<uint32_t, UserDataDwords>* fallback_from = nullptr;
+	bool                               class_textures = false;
+	uint32_t*                          bank           = nullptr;
 };
+
+struct ClassTexture {
+	vk::Format          format;
+	vk::ClearColorValue value;
+};
+
+ClassTexture TextureForBinding(BindingKind kind) {
+	const auto    value = static_cast<uint32_t>(kind);
+	ClassTexture texture {.format = vk::Format::eR32Sfloat};
+	if (value >= 8u && value < 15u) {
+		texture.format = vk::Format::eR32Uint;
+		texture.value.setUint32({0x1234u, 0u, 0u, 1u});
+	} else if (value >= 15u && value < 22u) {
+		texture.format = vk::Format::eR32Sint;
+		texture.value.setInt32({-7, 0, 0, 1});
+	} else {
+		texture.value.setFloat32({0.25f, 0.0f, 0.0f, 1.0f});
+	}
+	return texture;
+}
 
 std::optional<uint32_t> StoredWord(const Recompiler::IR::Program& program) {
 	using namespace Recompiler::IR;
@@ -427,9 +450,22 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
-	Require(dispatch.fallback ? Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, specialization)
-	                          : Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization),
-	        what + ": the program's resources were not materialized");
+	if (dispatch.fallback_from != nullptr) {
+		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from};
+		Recompiler::IR::ResourceSnapshot       first_snapshot;
+		Recompiler::IR::ResourceSnapshot       live;
+		Recompiler::IR::ResourceSpecialization natural;
+		Require(Recompiler::IR::MaterializeFallbackResources(plan, first, first_snapshot, specialization) &&
+		            Recompiler::IR::MaterializeResources(plan, runtime, live, natural),
+		        what + ": the program's resources were not materialized");
+		Require(Recompiler::IR::AlignResources(plan, live, natural, specialization, &snapshot),
+		        what + ": the fallback variant does not serve the dispatch");
+	} else {
+		Require(dispatch.fallback ? Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, specialization)
+		                          : Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization),
+		        what + ": the program's resources were not materialized");
+	}
+	if (dispatch.bank != nullptr) *dispatch.bank = snapshot.graphics_image_banks.empty() ? UINT32_MAX : snapshot.graphics_image_banks[0];
 	if (dispatch.runtime_format != nullptr) {
 		*dispatch.runtime_format = std::ranges::any_of(specialization.buffers, [](const auto& buffer) {
 			return (buffer.packed_stride & Recompiler::IR::RuntimeBufferFormat) != 0u;
@@ -481,6 +517,10 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	for (uint32_t index = 0; index < buffer_count; index++) {
 		Require(static_cast<bool>(buffers[index].buffer), what + ": buffer descriptor " + std::to_string(index) + " has no resource");
 	}
+	for (uint32_t index = 0; index < layout.image_bank_count; ++index) {
+		shader_data[layout.ImageBankDword() + index] =
+		    index < snapshot.graphics_image_banks.size() ? snapshot.graphics_image_banks[index] : 0u;
+	}
 	if (layout.dispatch_thread_dword != Recompiler::IR::PushData::NoStart) {
 		shader_data[layout.dispatch_thread_dword]      = dispatch.threads;
 		shader_data[layout.dispatch_thread_dword + 1u] = 1u;
@@ -507,6 +547,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	}
 	std::optional<SampledTexture> texture;
 	if (dispatch.sampler_word) texture = CreateSampledTexture(gpu);
+	std::vector<std::pair<BindingKind, SampledTexture>> class_textures;
 	std::optional<StorageTexture> storage;
 	HostBuffer                    readback;
 	if (dispatch.image_texels) {
@@ -524,6 +565,14 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		const bool sampler = kind == BindingKind::Samplers;
 		const bool storage_kind =
 		    !sampler && Recompiler::IR::ImageBindingResourceClass(kind) == Recompiler::IR::ImageResourceClass::Storage;
+		if (dispatch.class_textures && !sampler && !storage_kind) {
+			Require(layout.descriptor_counts[static_cast<size_t>(kind)] == 1u,
+			        what + ": expected one image of binding " + std::to_string(static_cast<uint32_t>(kind)));
+			class_textures.emplace_back(kind, CreateSampledTexture(gpu, TextureForBinding(kind).format));
+			set_bindings.push_back({Recompiler::IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eSampledImage, 1,
+			                        vk::ShaderStageFlagBits::eCompute, nullptr});
+			continue;
+		}
 		Require(layout.descriptor_counts[static_cast<size_t>(kind)] == 1u &&
 		            (storage_kind ? storage.has_value()
 		                          : texture && (sampler || Recompiler::IR::ImageBindingResourceClass(kind) ==
@@ -626,6 +675,16 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		}
 	}
 
+	for (const auto& [kind, made]: class_textures) {
+		const vk::DescriptorImageInfo image {nullptr, made.view, vk::ImageLayout::eShaderReadOnlyOptimal};
+		vk::WriteDescriptorSet        write;
+		write.dstSet          = set;
+		write.dstBinding      = Recompiler::IR::NativeBinding(ShaderType::Compute, kind);
+		write.descriptorCount = 1;
+		write.descriptorType  = vk::DescriptorType::eSampledImage;
+		write.pImageInfo      = &image;
+		gpu.device.updateDescriptorSets(1, &write, 0, nullptr);
+	}
 	if (storage) {
 		const vk::DescriptorImageInfo image {nullptr, storage->view, vk::ImageLayout::eGeneral};
 		for (const auto& binding: set_bindings) {
@@ -653,6 +712,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 	Checked(command.begin(begin), "command buffer begin");
 	if (texture) ClearSampledTexture(command, *texture);
+	for (const auto& [kind, made]: class_textures) ClearSampledTexture(command, made, TextureForBinding(kind).value);
 	if (storage) ClearStorageTexture(command, *storage);
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 	command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout, 0, 1, &set, 0, nullptr);
@@ -694,6 +754,12 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		gpu.device.destroyImageView(texture->view);
 		gpu.device.destroyImage(texture->image);
 		gpu.device.freeMemory(texture->memory);
+	}
+	for (auto& [kind, made]: class_textures) {
+		gpu.device.destroySampler(made.sampler);
+		gpu.device.destroyImageView(made.view);
+		gpu.device.destroyImage(made.image);
+		gpu.device.freeMemory(made.memory);
 	}
 	if (storage) {
 		const auto* bytes = static_cast<const uint8_t*>(readback.mapped);
@@ -1412,6 +1478,50 @@ void RuntimeFormatStores(const Gpu& gpu) {
 	}
 }
 
+void DirectImageBanks(const Gpu& gpu) {
+	using F = Prospero::BufferFormat;
+	constexpr std::array<uint32_t, 8> code {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                        0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbf810000u};
+	alignas(256) static std::array<uint32_t, 4> natural_output {};
+	alignas(256) static std::array<uint32_t, 4> fallback_output {};
+	const auto texture = [](F format) {
+		std::array<uint32_t, 8> words {0x100u, (static_cast<uint32_t>(format) << 20u) | (3u << 30u), 15u, 0xfacu | (9u << 28u)};
+		return words;
+	};
+	const auto user_data = [&](F format, std::array<uint32_t, 4>& output) {
+		std::array<uint32_t, UserDataDwords> words {};
+		const auto image  = texture(format);
+		const auto buffer = BufferDescriptor(output.data(), 16u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u));
+		std::copy(image.begin(), image.end(), words.begin());
+		std::copy(buffer.begin(), buffer.end(), words.begin() + 8);
+		return words;
+	};
+	const auto first = user_data(F::k32Float, fallback_output);
+	const std::array<std::pair<F, uint32_t>, 3> cases {{{F::k32Float, 0u}, {F::k32UInt, 1u}, {F::k32SInt, 2u}}};
+	for (const auto& [format, arm]: cases) {
+		const auto name = std::string("direct image bank, format ") + std::to_string(static_cast<uint32_t>(format));
+		natural_output.fill(0xdeadbeefu);
+		fallback_output.fill(0xdeadbeefu);
+		Dispatch natural;
+		natural.name           = name.c_str();
+		natural.code           = code;
+		natural.threads        = WaveSize;
+		natural.class_textures = true;
+		natural.user_data      = user_data(format, natural_output);
+		Require(Run(gpu, natural), name + ": the natural variant did not run");
+		uint32_t bank     = UINT32_MAX;
+		auto     fallback = natural;
+		fallback.user_data     = user_data(format, fallback_output);
+		fallback.fallback_from = &first;
+		fallback.bank          = &bank;
+		Require(Run(gpu, fallback), name + ": the fallback variant did not run");
+		Check(bank == arm, name + ": the dispatch takes arm " + std::to_string(arm) + ", not " + std::to_string(bank));
+		Check(natural_output == fallback_output && natural_output[0] != 0xdeadbeefu,
+		      name + ": natural " + Hex(natural_output[0]) + " " + Hex(natural_output[3]) + " fallback " +
+		          Hex(fallback_output[0]) + " " + Hex(fallback_output[3]));
+	}
+}
+
 int main(int argc, char** argv) {
 	const char* why = nullptr;
 	auto        gpu = OpenGpu(why);
@@ -1421,6 +1531,8 @@ int main(int argc, char** argv) {
 		NarrowImageAtomic(*gpu);
 	} else if (test == "runtime-format-stores") {
 		RuntimeFormatStores(*gpu);
+	} else if (test == "direct-image-banks") {
+		DirectImageBanks(*gpu);
 	} else if (test == "sampler-spill" || test == "correlated-phi") {
 		const auto* name = test == "sampler-spill" ? "sampler spill" : "correlated phi";
 		const auto subgroup32 = ComputeSubgroup32(*gpu, HostSubgroup);
