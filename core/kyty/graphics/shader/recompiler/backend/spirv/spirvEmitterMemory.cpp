@@ -2431,6 +2431,130 @@ IndirectFormatTable DefineIndirectFormatTable(EmitterState& state, uint32_t form
 	return table;
 }
 
+enum class IndirectConversionKind { Raw, Uscaled, Sscaled, Unorm, Snorm, Half, UFloat };
+
+IndirectConversionKind IndirectConversionKindOf(const Format::BufferFormatInfo& info) {
+	switch (info.type) {
+		case Format::ComponentType::Uscaled: return IndirectConversionKind::Uscaled;
+		case Format::ComponentType::Sscaled: return IndirectConversionKind::Sscaled;
+		case Format::ComponentType::Unorm: return IndirectConversionKind::Unorm;
+		case Format::ComponentType::Snorm: return IndirectConversionKind::Snorm;
+		case Format::ComponentType::Float:
+			return info.component_bits[0] == 32u   ? IndirectConversionKind::Raw
+			       : info.component_bits[0] == 16u ? IndirectConversionKind::Half
+			                                       : IndirectConversionKind::UFloat;
+		default: return IndirectConversionKind::Raw;
+	}
+}
+
+uint32_t EmitIndirectUFloatBits(EmitterState& state, uint32_t raw, uint32_t wide) {
+	const auto pick = [&](uint32_t six, uint32_t five) {
+		return Select(state, TypeU32(state), wide, ConstantU32(state, six), ConstantU32(state, five));
+	};
+	const auto mantissa = EmitBinaryU32(state, spv::OpBitwiseAnd, raw, pick(0x3fu, 0x1fu));
+	const auto exponent = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, raw, pick(6u, 5u)),
+	                                    ConstantU32(state, 0x1fu));
+	const auto exponent_bits = EmitBinaryU32(state, spv::OpShiftLeftLogical,
+	                                         EmitAddU32(state, exponent, ConstantU32(state, 127u - 15u)), ConstantU32(state, 23));
+	const auto mantissa_bits = EmitBinaryU32(state, spv::OpShiftLeftLogical, mantissa, pick(23u - 6u, 23u - 5u));
+	const auto normal = EmitBitcastU32ToF32(state, EmitBinaryU32(state, spv::OpBitwiseOr, exponent_bits, mantissa_bits));
+	const auto special =
+	    EmitBitcastU32ToF32(state, EmitBinaryU32(state, spv::OpBitwiseOr, ConstantU32(state, 0x7f800000u), mantissa_bits));
+	const auto mantissa_f32 = state.builder.AllocateId();
+	const auto subnormal    = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpConvertUToF, TypeF32(state), mantissa_f32, mantissa);
+	state.builder.AddFunction(spv::OpFMul, TypeF32(state), subnormal, mantissa_f32,
+	                          Select(state, TypeF32(state), wide, ConstantF32Value(state, 0x1p-20f),
+	                                 ConstantF32Value(state, 0x1p-19f)));
+	const auto finite = EmitTBufferSelectF32(state, EmitCompareU32Constant(state, spv::OpIEqual, exponent, 0), subnormal, normal);
+	return EmitBitcastF32ToU32(
+	    state, EmitTBufferSelectF32(state, EmitCompareU32Constant(state, spv::OpIEqual, exponent, 31), special, finite));
+}
+
+uint32_t EmitIndirectConversion(EmitterState& state, const std::vector<Format::BufferFormatInfo>& conversions,
+                                uint32_t conversion, uint32_t raw) {
+	using Kind = IndirectConversionKind;
+	const auto u32 = TypeU32(state), f32 = TypeF32(state);
+	std::vector<Kind> kinds;
+	for (const auto& info: conversions) kinds.push_back(IndirectConversionKindOf(info));
+	const auto uses = [&](Kind a, Kind b) { return std::ranges::any_of(kinds, [&](Kind k) { return k == a || k == b; }); };
+	uint32_t as_unsigned = 0, as_signed = 0;
+	if (uses(Kind::Uscaled, Kind::Unorm)) {
+		as_unsigned = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpConvertUToF, f32, as_unsigned, raw);
+	}
+	if (uses(Kind::Sscaled, Kind::Snorm)) {
+		as_signed = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpConvertSToF, f32, as_signed, Unary(state, spv::OpBitcast, TypeI32(state), raw));
+	}
+	const auto header = state.current_label;
+	const auto merge  = state.builder.AllocateId();
+	std::vector<uint32_t> targets(conversions.size(), merge);
+	std::vector<uint32_t> blocks;
+	uint32_t              ufloat_label = 0, wide_index = UINT32_MAX;
+	for (size_t i = 0; i < conversions.size(); i++) {
+		if (kinds[i] == Kind::Raw) continue;
+		if (kinds[i] == Kind::UFloat) {
+			if (conversions[i].component_bits[0] == 11u) wide_index = static_cast<uint32_t>(i);
+			if (ufloat_label != 0u) {
+				targets[i] = ufloat_label;
+				continue;
+			}
+			ufloat_label = state.builder.AllocateId();
+			targets[i]   = ufloat_label;
+		} else {
+			targets[i] = state.builder.AllocateId();
+		}
+		blocks.push_back(static_cast<uint32_t>(i));
+	}
+	std::vector<uint32_t> words {spv::OpSwitch, conversion, merge};
+	for (size_t i = 0; i < conversions.size(); i++) {
+		words.push_back(static_cast<uint32_t>(i));
+		words.push_back(targets[i]);
+	}
+	state.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+	state.builder.AddFunction(words);
+	std::vector<uint32_t> phi {spv::OpPhi, u32, state.builder.AllocateId(), raw, header};
+	for (const auto index: blocks) {
+		const auto& info = conversions[index];
+		EmitLabel(state, targets[index]);
+		uint32_t value = 0;
+		switch (kinds[index]) {
+			case Kind::Uscaled: value = EmitBitcastF32ToU32(state, as_unsigned); break;
+			case Kind::Sscaled: value = EmitBitcastF32ToU32(state, as_signed); break;
+			case Kind::Unorm: {
+				const auto divisor = static_cast<float>((1u << info.component_bits[0]) - 1u);
+				value = EmitBitcastF32ToU32(state, Binary(state, spv::OpFDiv, f32, as_unsigned, ConstantF32Value(state, divisor)));
+				break;
+			}
+			case Kind::Snorm: {
+				const auto divisor = static_cast<float>((1u << (info.component_bits[0] - 1u)) - 1u);
+				const auto clamped = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpExtInst, f32, clamped, GlslStd450(state), GLSLstd450FMax,
+				                          Binary(state, spv::OpFDiv, f32, as_signed, ConstantF32Value(state, divisor)),
+				                          ConstantF32Value(state, -1.0f));
+				value = EmitBitcastF32ToU32(state, clamped);
+				break;
+			}
+			case Kind::Half: value = EmitBitcastF32ToU32(state, EmitF16BitsToF32(state, raw)); break;
+			case Kind::UFloat:
+				value = EmitIndirectUFloatBits(state, raw,
+				                               wide_index == UINT32_MAX
+				                                   ? ConstantBool(state, false)
+				                                   : Binary(state, spv::OpIEqual, TypeBool(state), conversion,
+				                                            ConstantU32(state, wide_index)));
+				break;
+			case Kind::Raw: break;
+		}
+		phi.push_back(value);
+		phi.push_back(state.current_label);
+		state.builder.AddFunction(spv::OpBranch, merge);
+	}
+	EmitLabel(state, merge);
+	state.builder.AddFunction(phi);
+	return phi[2];
+}
+
 void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 	auto& state = ctx.state;
 	const auto type = TypeU32(state);
@@ -2523,10 +2647,7 @@ void DefineIndirectBufferFormats(ValueEmitContext& ctx) {
 		                          Unary(state, spv::OpBitcast, TypeI32(state), raw), offset, width);
 		const auto extracted = Select(state, type, flag(IndirectFormatSigned),
 		                              Unary(state, spv::OpBitcast, type, signed_value), unsigned_value);
-		return EmitIndexSwitch(state, field(IndirectFormatConversion),
-		                       static_cast<uint32_t>(table.conversions.size()), type, [&](uint32_t index) {
-			                       return NormalizeFormatComponent(state, table.conversions[index], 0u, extracted);
-		                       });
+		return EmitIndirectConversion(state, table.conversions, field(IndirectFormatConversion), extracted);
 	});
 	const auto result = Select(state, type, flag(IndirectFormatUnknown), ConstantU32(state, 0), value);
 	state.builder.AddFunction(spv::OpReturnValue, result);
