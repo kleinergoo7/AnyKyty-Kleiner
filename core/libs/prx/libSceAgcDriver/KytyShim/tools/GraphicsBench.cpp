@@ -311,6 +311,42 @@ int main(int argc, char** argv) {
 			linked += pr && fs;
 			pr_only += pr && !fs;
 			fs_only += fs && !pr;
+			if (list != 0) {
+				uint32_t same_vertex = 0, same_pixel = 0, same_pair = 0;
+				std::string differs;
+				for (const auto& other: all.pipelines) {
+					if (!prepared.contains(ManifestPipelineIdentity(other))) continue;
+					const bool vertex = other.stages[0] == pipeline.stages[0] && other.stages[1] == pipeline.stages[1] &&
+					                    other.stages[2] == pipeline.stages[2];
+					const bool pixel = other.stages[3] == pipeline.stages[3];
+					same_vertex += vertex;
+					same_pixel += pixel;
+					if (!vertex || !pixel) continue;
+					++same_pair;
+					const auto& a = other.key.static_params;
+					const auto& b = pipeline.key.static_params;
+					if (differs.empty()) {
+						if (a.negative_one_to_one != b.negative_one_to_one) differs += " clip_range";
+						if (a.depth_clip_enable != b.depth_clip_enable) differs += " depth_clip";
+						if (a.patch_control_points != b.patch_control_points) differs += " patch";
+						if (a.merged_hull != b.merged_hull) differs += " merged_hull";
+						if (a.provoking_vtx_last != b.provoking_vtx_last) differs += " provoking";
+						if (a.polygon_mode != b.polygon_mode) differs += " polygon";
+						if (a.samples != b.samples) differs += " samples";
+						if (a.sample_shading_enable != b.sample_shading_enable) differs += " sample_shading";
+						if (a.alpha_to_coverage_enable != b.alpha_to_coverage_enable) differs += " a2c";
+						if (differs.empty()) differs = " none";
+					}
+				}
+				const auto hash = [&](uint32_t stage) {
+					return static_cast<unsigned long long>(stage != ManifestNoStage ? all.modules[stage].ProgramHash() : 0u);
+				};
+				std::printf("  state v=%016llx%s p=%016llx%s: startup pipelines with this vertex stage %u, this pixel "
+				            "stage %u, both %u; first pair differs by%s; pr %d fs %d\n",
+				            hash(pipeline.stages[0]), all.modules[pipeline.stages[0]].generic_graphics ? "(gg)" : "",
+				            hash(pipeline.stages[3]), all.modules[pipeline.stages[3]].generic_graphics ? "(gg)" : "",
+				            same_vertex, same_pixel, same_pair, differs.empty() ? " -" : differs.c_str(), pr, fs);
+			}
 		}
 		std::printf("session %s: %u generic or mixed render states not prepared at startup; %u find both their "
 		            "pre-rasterization and fragment shader libraries built at startup (a link only), %u only the "
