@@ -652,6 +652,7 @@ private:
 		uint64_t         key     = 0;
 		uint64_t         used    = 0;
 	};
+	static constexpr size_t              ComputeBindingKeptImages = 1024;
 	std::array<ComputeBindingSet, 8>     m_compute_binding_sets;
 	uint64_t                             m_compute_binding_clock = 0;
 	std::shared_ptr<RayTracingCheck>     m_rt_check;

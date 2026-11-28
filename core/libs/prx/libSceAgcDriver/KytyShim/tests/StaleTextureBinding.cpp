@@ -21,6 +21,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -204,6 +205,63 @@ void CheckKeptDescription(GraphicContext& graphics, uint64_t base) {
 	}
 }
 
+void CheckComputeBindingSets(GraphicContext& graphics, uint64_t base) {
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& executor = renderer.GetRenderExecutor();
+
+	constexpr size_t                           Programs = 16;
+	constexpr uint32_t                         Tables   = 10;
+	std::vector<std::unique_ptr<ShaderModule>> modules;
+	for (size_t i = 0; i < Programs; ++i) {
+		modules.push_back(std::make_unique<ShaderModule>());
+		modules.back()->info.stage = ShaderType::Compute;
+		modules.back()->info.info.images.push_back(SampledImage());
+	}
+	std::vector<ShaderRecompiler::IR::ResourceSnapshot> snapshots(Tables);
+	for (uint32_t table = 0; table < Tables; ++table) {
+		snapshots[table].images = {LinearTexture(base + uint64_t {table} * 0x100u, 0)};
+	}
+	const auto set = [&](size_t program, uint32_t table) {
+		return &executor.ComputeBindings(ShaderStageRuntime {modules.at(program).get(), &snapshots.at(table)});
+	};
+
+	auto* const a = set(0, 0);
+	auto* const b = set(1, 0);
+	Require(a != b, "compute binding sets: two programs share a set");
+	Require(set(0, 0) == a && set(1, 0) == b && set(0, 0) == a,
+	        "compute binding sets: alternating programs did not find their own sets again");
+	auto* const a1 = set(0, 1);
+	Require(a1 != a && set(0, 0) == a && set(0, 1) == a1,
+	        "compute binding sets: one program alternating between two tables did not keep a set for each");
+
+	std::vector<PreparedBindings*> own;
+	for (uint32_t table = 0; table < Tables; ++table) {
+		own.push_back(set(2, table));
+	}
+	Require(set(0, 0) == a && set(1, 0) == b && set(0, 1) == a1,
+	        "compute binding sets: a program with many tables evicted the sets of other programs");
+	Require(set(2, Tables - 1u) == own.back(), "compute binding sets: the newest table of a program lost its set");
+
+	auto       other = std::make_unique<RenderExecutor>(renderer);
+	const auto take  = [&](size_t program) {
+		return &other->ComputeBindings(ShaderStageRuntime {modules.at(program).get(), &snapshots.at(0)});
+	};
+	auto* const large = take(3);
+	large->images.resize(2048);
+	for (size_t program = 4; program < 11; ++program) {
+		(void)take(program);
+	}
+	for (size_t program = 4; program < 11; ++program) {
+		(void)take(program);
+	}
+	auto* const replaced = take(11);
+	Require(replaced == large, "compute binding sets: the least recently used set was not the one replaced");
+	Require(replaced->images.capacity() == 0u,
+	        "compute binding sets: a set taken over by another program kept the capacity of a large image array");
+}
+
 }
 
 extern "C" int RunKytyStaleTextureBindingTest() {
@@ -234,6 +292,11 @@ extern "C" int RunKytyStaleTextureBindingTest() {
 		} catch (const std::exception& error) {
 			failure += failure.empty() ? error.what() : std::string("; ") + error.what();
 		}
+	}
+	try {
+		CheckComputeBindingSets(gpu.graphics, address + CaseBytes / 4);
+	} catch (const std::exception& error) {
+		failure += failure.empty() ? error.what() : std::string("; ") + error.what();
 	}
 	try {
 		CheckKeptDescription(gpu.graphics, address + CaseBytes / 4);
