@@ -284,12 +284,15 @@ void CheckImageTableWidths(IR::ResourcePlan& plan, const IR::SrtRuntime& runtime
 		if (image.table >= output.snapshot.image_tables.size()) return false;
 		const auto& table = *output.snapshot.image_tables[image.table];
 		const std::vector<uint32_t> expected = short_view ? std::vector<uint32_t>{3,1,1,0} : std::vector<uint32_t>{3,0,1,2};
+		const auto& banks = output.snapshot.graphics_image_banks;
+		if (image.table_mapping_offset != IR::RuntimeTableMapping || root >= banks.size()) return false;
+		const auto at = banks[root];
 		return table.mapping == expected && table.slots.size() == (short_view ? 2u : 3u) &&
 		       SameTexture(table.slots[1], short_view ? base : both) &&
 		       (short_view || SameTexture(table.slots[2], long_only)) &&
 		       table.raw.size() == 24 && table.raw[4] == short_only[4] && table.raw[15] == both[7] &&
-		       image.table_mapping_offset + expected.size() <= output.snapshot.flattened_srt.size() &&
-		       std::equal(expected.begin(), expected.end(), output.snapshot.flattened_srt.begin() + image.table_mapping_offset);
+		       at + expected.size() <= output.snapshot.flattened_srt.size() &&
+		       std::equal(expected.begin(), expected.end(), output.snapshot.flattened_srt.begin() + at);
 	};
 	heap.allow_direct = false;
 	heap.allow_rebind = true;
@@ -377,18 +380,21 @@ void RebindTableAndHeap(bool on) {
 	fallback.ok = IR::MaterializeFallbackResources(plan, runtime, fallback.snapshot, fallback.specialization);
 	auto dynamic_table = table.specialization;
 	IR::ReadStridesAtRunTime(plan, dynamic_table);
-	dynamic_table.images[0].table_mapping_offset = IR::RuntimeTableMapping;
+	Check(table.specialization.images[0].table_mapping_offset == IR::RuntimeTableMapping &&
+	          !table.snapshot.graphics_image_banks.empty(),
+	      "the natural table reads its position at run time");
+	if (table.snapshot.graphics_image_banks.empty()) return;
 	Check(fallback.ok && fallback.specialization == dynamic_table &&
 	          !fallback.snapshot.graphics_image_banks.empty() &&
-	          fallback.snapshot.graphics_image_banks[0] == table.specialization.images[0].table_mapping_offset &&
+	          fallback.snapshot.graphics_image_banks[0] == table.snapshot.graphics_image_banks[0] &&
 	          fallback.snapshot.flattened_srt == table.snapshot.flattened_srt && fallback.snapshot.image_tables.size() == 1,
 	      "a materialization that avoids the heap takes the table form while the heap accepts the view");
 	auto shifted = table;
-	shifted.specialization.images[0].table_mapping_offset += 4;
+	shifted.snapshot.graphics_image_banks[0] += 4;
 	shifted.snapshot.flattened_srt.insert(shifted.snapshot.flattened_srt.begin(), 4, 0);
 	IR::ResourceSnapshot bound;
 	Check(IR::AlignResources(plan, shifted.snapshot, shifted.specialization, dynamic_table, &bound) == on &&
-	          (!on || (bound.graphics_image_banks.at(0) == shifted.specialization.images[0].table_mapping_offset &&
+	          (!on || (bound.graphics_image_banks.at(0) == shifted.snapshot.graphics_image_banks[0] &&
 	                   bound.flattened_srt == shifted.snapshot.flattened_srt)),
 	      "the prepared table binds the current mapping offset");
 	Check(table.snapshot.image_tables.size() == 1 && native_heap.snapshot.image_tables.empty(),
