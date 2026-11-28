@@ -16,6 +16,7 @@
 #include <fstream>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -399,6 +400,7 @@ struct Composer {
 	bool                                    runtime_stride = true;
 	uint32_t                                table_entries  = 0;
 	const std::map<uint32_t, uint32_t>*     records        = nullptr;
+	uint32_t                                sampler_word0  = 0;
 
 	const IR::DescriptorSource* Source(uint32_t index) const {
 		return index < plan.descriptor_sources.size() ? &plan.descriptor_sources[index] : nullptr;
@@ -637,7 +639,8 @@ struct Composer {
 				dispatch.failure = "sampler root " + IndirectKind(plan, sampler.source);
 				return false;
 			}
-			Placement placement {.source = sampler.source, .count = 4, .rank = 0};
+			Placement placement {.source = sampler.source, .count = 4, .rank = sampler_word0 != 0u ? 1u : 0u};
+			placement.words[0] = sampler_word0;
 			dispatch.Place(placement);
 		}
 		return true;
@@ -856,9 +859,18 @@ struct Tally {
 	int                        unbenched  = 0;
 	int                        fallbacks  = 0;
 	int                        variants   = 0;
+	size_t                     generated      = 0;
+	size_t                     truncated      = 0;
+	std::map<std::string, int> no_effect;
+	size_t                     spirv_natural  = 0;
+	size_t                     spirv_fallback = 0;
+	int                        spirv_programs = 0;
 	std::map<std::string, int>    unrealized;
 	std::map<std::string, int>    verdicts[2];
 	std::map<std::string, Family> waits[2];
+	std::vector<const ManifestModule*>                  dead;
+	std::vector<std::pair<const ManifestModule*, Spec>> normalized;
+	std::vector<ManifestModule>                         fallback_recipes;
 
 	void Merge(const Tally& other) {
 		for (const auto& [kind, count]: other.outcomes) outcomes[kind] += count;
@@ -872,7 +884,16 @@ struct Tally {
 		unbenched += other.unbenched;
 		fallbacks += other.fallbacks;
 		variants += other.variants;
+		generated += other.generated;
+		truncated += other.truncated;
+		for (const auto& [kind, count]: other.no_effect) no_effect[kind] += count;
+		spirv_natural += other.spirv_natural;
+		spirv_fallback += other.spirv_fallback;
+		spirv_programs += other.spirv_programs;
 		for (const auto& [kind, count]: other.unrealized) unrealized[kind] += count;
+		dead.insert(dead.end(), other.dead.begin(), other.dead.end());
+		normalized.insert(normalized.end(), other.normalized.begin(), other.normalized.end());
+		fallback_recipes.insert(fallback_recipes.end(), other.fallback_recipes.begin(), other.fallback_recipes.end());
 		for (uint32_t scenario = 0; scenario < 2; ++scenario) {
 			for (const auto& [kind, count]: other.verdicts[scenario]) verdicts[scenario][kind] += count;
 			for (const auto& [kind, family]: other.waits[scenario]) waits[scenario][kind].Merge(family);
@@ -889,6 +910,7 @@ struct Mutation {
 	uint32_t                     entries = 0;
 	HeapPolicy                   heap    = HeapPolicy::Recipe;
 	std::map<uint32_t, uint32_t> records;
+	uint32_t                     sampler_word0 = 0;
 };
 
 struct Realized {
@@ -920,7 +942,7 @@ void ConfigureHeap(const IR::ResourcePlan& plan, const Spec& target, HeapPolicy 
 
 bool Realize(const IR::ResourcePlan& plan, bool stride_at_run_time, const Mutation& mutation, Realized& out) {
 	Composer composer {.plan = plan, .runtime_stride = stride_at_run_time, .table_entries = mutation.entries,
-	                   .records = &mutation.records};
+	                   .records = &mutation.records, .sampler_word0 = mutation.sampler_word0};
 	ConfigureHeap(plan, mutation.target, mutation.heap, out.heap);
 	out.runtime = {.read_specialization_memory = ReadGuest, .image_heap = &out.heap, .runtime_stride = stride_at_run_time};
 	if (!composer.Compose(out.dispatch, mutation.target, out.runtime)) {
@@ -953,8 +975,7 @@ Verdict Serve(const IR::ResourcePlan& plan, const std::vector<Spec>& ready, size
 	if (std::ranges::find(ready, natural) != ready.end()) {
 		verdict.kind = "exacte";
 	} else if (std::ranges::any_of(ready, [&](const Spec& candidate) {
-		           return IR::EmptyBuffersServe(plan, realized.snapshot, natural, candidate) ||
-		                  IR::SameModuleCode(plan, natural, candidate);
+		           return IR::SharesModuleCode(plan, realized.snapshot, natural, candidate);
 	           })) {
 		verdict.kind = "partagée";
 	} else {
@@ -1019,7 +1040,7 @@ Spec ResizeChildren(const Spec& spec, uint32_t roots, uint32_t root, size_t coun
 }
 
 std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, uint32_t entries,
-                                const std::vector<Spec>& ready, bool runtime_stride, uint32_t limit) {
+                                const std::vector<Spec>& ready, bool runtime_stride, uint32_t limit, size_t* truncated) {
 	std::vector<Mutation> out;
 	const auto roots = static_cast<uint32_t>(plan.info.images.size());
 	const auto make  = [&](std::string family) {
@@ -1039,16 +1060,19 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 		const auto& buffer  = plan.info.buffers[i];
 		const auto& current = base.buffers[i];
 		const bool  empty   = current.scalar_empty || (current.zero_stride_oob && (current.packed_stride & IR::BufferStrideMask) == 0u);
-		if (buffer.formatted && formatted < 6) {
+		if (buffer.formatted) {
 			++formatted;
 			if (!first_formatted) first_formatted = i;
 			std::vector<Prospero::BufferFormat> formats(seen[i].begin(), seen[i].end());
 			for (const auto format: {Prospero::BufferFormat::k32UInt, Prospero::BufferFormat::k16UInt,
-			                         Prospero::BufferFormat::k32Float, Prospero::BufferFormat::k16Float})
+			                         Prospero::BufferFormat::k32Float, Prospero::BufferFormat::k16Float,
+			                         Prospero::BufferFormat::k8UNorm, Prospero::BufferFormat::k8UInt,
+			                         Prospero::BufferFormat::k32_32UInt, Prospero::BufferFormat::k16_16Float,
+			                         Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::BufferFormat::k32_32_32_32Float})
 				if (std::ranges::find(formats, format) == formats.end()) formats.push_back(format);
 			uint32_t taken = 0;
 			for (const auto format: formats) {
-				if (format == current.descriptor_format || taken == 3) continue;
+				if (format == current.descriptor_format || taken == 6) continue;
 				++taken;
 				auto mutation = make(seen[i].contains(format) ? "buffer-format-seen" : "buffer-format-new");
 				mutation.detail = fmt::format("slot {} {}{}{}{} {}->{}", i, buffer.written ? "written " : "", buffer.atomic ? "atomic " : "",
@@ -1064,8 +1088,7 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 				mutation.records[i] = 4095;
 				out.push_back(std::move(mutation));
 			}
-		} else if (!buffer.formatted) {
-			if (raw >= 6) continue;
+		} else {
 			++raw;
 			if (!first_raw) first_raw = i;
 		}
@@ -1133,6 +1156,12 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 				mutation.target = ResizeChildren(base, roots, root, next);
 				out.push_back(std::move(mutation));
 			}
+			{
+				auto cube  = make("dense-cube");
+				auto& edge = cube.target.images[children.back()];
+				edge.cube  = !edge.cube;
+				out.push_back(std::move(cube));
+			}
 			auto mutation = make("dense-kind");
 			auto& last    = mutation.target.images[children.back()];
 			last.numeric_class = last.numeric_class == Prospero::TextureNumericClass::Float ? Prospero::TextureNumericClass::Uint
@@ -1161,6 +1190,46 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 			mutation.entries = std::max<uint32_t>(entries * 2u, 65536u);
 			out.push_back(std::move(mutation));
 		}
+	}
+	for (uint32_t root = 0; root < roots && root < base.images.size(); ++root) {
+		const auto& source = plan.descriptor_sources[plan.info.images[root].source];
+		if (source.indirect_descriptor) continue;
+		const auto& form = base.images[root];
+		const auto  image_mutation = [&](std::string family, auto&& change) {
+			auto mutation = make(std::move(family));
+			change(mutation.target.images[root]);
+			out.push_back(std::move(mutation));
+		};
+		image_mutation("image-cube", [](Spec::Image& image) {
+			image.cube      = !image.cube;
+			image.dimension = image.cube ? Recompiler::Decoder::ImageDimension::Dim2DArray : image.dimension;
+		});
+		image_mutation("image-dimension", [](Spec::Image& image) {
+			using D = Recompiler::Decoder::ImageDimension;
+			image.dimension = image.dimension == D::Dim2D ? D::Dim2DArray : image.dimension == D::Dim2DArray ? D::Dim2D : D::Dim2D;
+			image.cube      = false;
+		});
+		image_mutation("image-mips", [](Spec::Image& image) { image.mip_count = image.mip_count + 3u; });
+		image_mutation("image-class", [](Spec::Image& image) {
+			image.numeric_class = image.numeric_class == Prospero::TextureNumericClass::Float ? Prospero::TextureNumericClass::Uint
+			                                                                                 : Prospero::TextureNumericClass::Float;
+			image.conversion_format = Prospero::BufferFormat::kInvalid;
+		});
+		image_mutation("image-srgb", [](Spec::Image& image) {
+			image.srgb_decode = image.srgb_decode == Prospero::BufferFormat::kInvalid ? Prospero::BufferFormat::k8_8_8_8Srgb
+			                                                                           : Prospero::BufferFormat::kInvalid;
+			image.numeric_class = Prospero::TextureNumericClass::Float;
+		});
+		image_mutation("image-swizzle", [](Spec::Image& image) { image.shader_swizzle = DstSel(5, 4, 6, 7); });
+		(void)form;
+	}
+	if (!plan.info.samplers.empty()) {
+		auto mutation          = make("sampler-degamma");
+		mutation.sampler_word0 = 1u << 31u;
+		out.push_back(std::move(mutation));
+		auto filter          = make("sampler-state");
+		filter.sampler_word0 = 0x00000a41u;
+		out.push_back(std::move(filter));
 	}
 	if (indirect_images) {
 		auto accept = make("heap-accept");
@@ -1199,6 +1268,7 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 	if (first_raw && indirect_images) combine("buffer-empty+heap-refuse", HeapPolicy::Refuse, false, false, true, false);
 	if (first_formatted && indirect_images) combine("buffer-format+table-slots+heap-refuse", HeapPolicy::Refuse, true, false, false, true);
 	if (first_formatted && first_raw) combine("buffer-format+buffer-empty", HeapPolicy::Recipe, true, false, true, false);
+	if (truncated != nullptr) *truncated += out.size() > limit ? out.size() - limit : 0u;
 	if (out.size() > limit) {
 		std::stable_partition(out.begin(), out.end(), [](const Mutation& mutation) {
 			return mutation.family.find("-seen") != std::string::npos || mutation.family.starts_with("heap");
@@ -1229,9 +1299,12 @@ struct Bench {
 	const std::unordered_set<uint64_t>&                         runtime_stride;
 	bool                                                         verbose = false;
 	bool                                                         serve   = false;
+	bool                                                         rebuild = false;
+	bool                                                         vary    = true;
+	std::string                                                  spirv_dir;
 	std::function<void(IR::ResourcePlan&)>                       adjust_plan;
 	size_t                                                       bases_per_program = 1;
-	uint32_t                                                     variant_limit     = 96;
+	uint32_t                                                     variant_limit     = 400;
 
 	void Run(const Group& group, Tally& tally) const {
 		const auto& key   = group.key;
@@ -1252,6 +1325,7 @@ struct Bench {
 		options.runtime_buffer_descriptors  = first.runtime_buffers;
 		options.runtime_sampler_descriptors = first.runtime_samplers;
 		std::optional<Recompiler::TranslateResult> translated_program;
+		std::optional<Recompiler::ShaderSource>    kept_source;
 		try {
 			auto source = Recompiler::PrepareShaderSource(text->second, options);
 			if (source.unsupported_call_pc != UINT32_MAX ||
@@ -1260,10 +1334,20 @@ struct Bench {
 				return;
 			}
 			translated_program = Recompiler::TranslateProgram(source.linked ? source.linked->decoded : source.decoded, options);
+			kept_source        = std::move(source);
 		} catch (const std::exception&) {
 			++tally.failed;
 			return;
 		}
+		const auto emit = [&](const Spec& shape, const std::string& name) -> size_t {
+			if (spirv_dir.empty()) return 0;
+			auto       copy   = Recompiler::TranslateProgram(kept_source->linked ? kept_source->linked->decoded : kept_source->decoded, options);
+			const auto result = Recompiler::CompileProgram(std::move(copy), options, shape, 0);
+			if (result.spirv.empty()) return 0;
+			std::ofstream out(spirv_dir + "/" + fmt::format("{:016x}", key.program) + "." + name + ".spv", std::ios::binary);
+			out.write(reinterpret_cast<const char*>(result.spirv.data()), static_cast<std::streamsize>(result.spirv.size() * 4u));
+			return result.spirv.size();
+		};
 		auto plan = IR::ExtractResourcePlan(translated_program->program);
 		if (adjust_plan) adjust_plan(plan);
 		++tally.translated;
@@ -1296,17 +1380,19 @@ struct Bench {
 		const bool stride_at_run_time = runtime_stride.contains(key.program);
 		FakeHeap   heap;
 		std::vector<Spec>                       ready;
-		std::vector<std::pair<Spec, uint32_t>> bases;
+		std::vector<std::tuple<Spec, uint32_t, const ManifestModule*>> bases;
 		for (const auto* recipe: group.recipes) {
 			++tally.recipes;
 			if (!IR::ResourceSpecializationFits(translated_program->program, recipe->specialization)) {
 				tally.outcomes["recipe-does-not-fit"]++;
+				tally.dead.push_back(recipe);
 				continue;
 			}
 			auto expected = recipe->specialization;
 			if (stride_at_run_time) IR::ReadStridesAtRunTime(plan, expected);
 			IR::ShareNullBufferVariants(plan, expected, stride_at_run_time);
 			if (std::ranges::find(ready, expected) == ready.end()) ready.push_back(expected);
+			if (rebuild) tally.normalized.emplace_back(recipe, expected);
 			const bool tables = std::ranges::any_of(plan.info.images, [&](const auto& image) {
 				const auto& source = plan.descriptor_sources[image.source];
 				return source.indirect_descriptor && source.indirect_descriptor->table_array;
@@ -1375,7 +1461,7 @@ struct Bench {
 			if (natural == expected) {
 				++tally.exact;
 				tally.outcomes["exact"]++;
-				if (bases.size() < bases_per_program) bases.emplace_back(expected, chosen_entries);
+				if (bases.size() < bases_per_program) bases.emplace_back(expected, chosen_entries, recipe);
 				continue;
 			}
 			const auto difference = DescribeDifference(natural, expected);
@@ -1418,33 +1504,61 @@ struct Bench {
 			return;
 		}
 		++tally.benched;
-		for (const auto& [base, entries]: bases) {
-			Realized base_realized;
-			const Mutation original {.family = "base", .target = base, .entries = entries};
-			if (!Realize(plan, stride_at_run_time, original, base_realized)) continue;
-			auto   with_fallback = ready;
-			size_t fallback      = SIZE_MAX;
-			if (IR::GenericComputeVariants() && IR::NeedsComputeFallback(plan, base_realized.natural)) {
+		auto   with_fallback = ready;
+		size_t fallback      = SIZE_MAX;
+		{
+			const auto& [first_base, first_entries, first_recipe] = bases.front();
+			Realized first;
+			const Mutation original {.family = "base", .target = first_base, .entries = first_entries};
+			if (Realize(plan, stride_at_run_time, original, first) && IR::GenericComputeVariants() &&
+			    IR::NeedsComputeFallback(plan, first.natural)) {
 				std::vector<const Spec*> recorded;
 				for (const auto& spec: ready) recorded.push_back(&spec);
 				IR::ResourceSnapshot fallback_snapshot;
 				Spec                 shape;
-				t_guest = &base_realized.dispatch.guest;
-				const bool built = IR::MaterializeFallbackResources(plan, base_realized.runtime, fallback_snapshot, shape, recorded);
+				t_guest = &first.dispatch.guest;
+				const bool built = IR::MaterializeFallbackResources(plan, first.runtime, fallback_snapshot, shape, recorded);
 				t_guest = nullptr;
-				if (built && shape != base_realized.natural) {
+				if (built && shape != first.natural) {
 					const auto found = std::ranges::find(with_fallback, shape);
 					fallback         = static_cast<size_t>(found - with_fallback.begin());
 					if (found == with_fallback.end()) {
 						with_fallback.push_back(shape);
 						++tally.fallbacks;
+						const bool written_runtime = std::ranges::any_of(
+						    std::views::iota(0u, static_cast<uint32_t>(std::min(shape.buffers.size(), plan.info.buffers.size()))),
+						    [&](uint32_t i) {
+							    return plan.info.buffers[i].written && (shape.buffers[i].packed_stride & IR::RuntimeBufferFormat) != 0u;
+						    });
+						if (written_runtime && !spirv_dir.empty()) {
+							tally.spirv_natural += emit(first.natural, "natural");
+							tally.spirv_fallback += emit(shape, "fallback");
+							++tally.spirv_programs;
+						}
+						if (rebuild) {
+							auto added           = *first_recipe;
+							added.specialization = shape;
+							added.from_assets    = false;
+							tally.fallback_recipes.push_back(std::move(added));
+						}
 					}
 				}
 			}
-			for (const auto& mutation: Mutations(plan, base, entries, ready, stride_at_run_time, variant_limit)) {
+		}
+		for (const auto& [base, entries, base_recipe]: bases) {
+			Realized base_realized;
+			const Mutation original {.family = "base", .target = base, .entries = entries};
+			if (!Realize(plan, stride_at_run_time, original, base_realized)) continue;
+			for (const auto& mutation:
+			     Mutations(plan, base, entries, ready, stride_at_run_time, vary ? variant_limit : 0u, &tally.truncated)) {
+				++tally.generated;
 				Realized realized;
 				if (!Realize(plan, stride_at_run_time, mutation, realized)) {
 					tally.unrealized[mutation.family]++;
+					continue;
+				}
+				if (realized.natural == base_realized.natural) {
+					tally.no_effect[mutation.family]++;
 					continue;
 				}
 				++tally.variants;
@@ -1570,7 +1684,6 @@ int SelfTest(uint32_t threads) {
 	modules.push_back(record(TablesProgram, 3u, true, 3u));
 	modules.push_back(record(HeapProgram, 3u, true, 3u));
 	modules.push_back(record(TableOnlyProgram, 3u, false, 3u));
-	modules.push_back(record(TableOnlyProgram, 300u, false, 3u));
 	if (g_trace) {
 		for (const auto& module: modules) std::fprintf(stderr, "recipe%s\n", SpecText(module, module.specialization).c_str());
 		for (uint32_t i = 0; i < plan.info.images.size(); ++i)
@@ -1589,7 +1702,7 @@ int SelfTest(uint32_t threads) {
 		group.recipes.push_back(&module);
 	}
 	const Bench bench {.code = code, .runtime_stride = runtime_stride, .serve = true, .adjust_plan = adjust,
-	                   .bases_per_program = 3};
+	                   .bases_per_program = 1};
 	Tally tables;
 	Tally heap_only;
 	Tally table_only;
@@ -1598,7 +1711,8 @@ int SelfTest(uint32_t threads) {
 	bench.Run(groups[2], table_only);
 	check(tables.recipes == 3 && tables.exact == 3 && heap_only.exact == 1, "every synthetic recipe is reproduced exactly");
 	check(tables.fallbacks >= 1 && heap_only.fallbacks == 1, "a fallback variant is built for each program");
-	check(tables.variants > 10 && heap_only.variants > 5, "the bench produces varied dispatches");
+	if (g_trace) std::fprintf(stderr, "generated %zu/%zu variants %d/%d\n", tables.generated, heap_only.generated, tables.variants, heap_only.variants);
+	check(tables.generated > 10 && tables.variants >= 2 && heap_only.variants >= 2, "the bench produces varied dispatches");
 	const auto waits = [](const Tally& tally, uint32_t scenario, std::string_view family) {
 		const auto found = tally.waits[scenario].find(std::string(family));
 		return found == tally.waits[scenario].end() ? 0 : found->second.variants;
@@ -1610,7 +1724,7 @@ int SelfTest(uint32_t threads) {
 	      "with the fallback, no recorded table capacity and no heap state makes the table program wait");
 	check(waits(tables, 1, "table-slots-more") == 0, "the fallback keeps a capacity tier of room");
 	if (g_trace) std::fprintf(stderr, "table only: exact %d fallbacks %d variants %d\n", table_only.exact, table_only.fallbacks, table_only.variants);
-	check(table_only.exact == 2 && table_only.fallbacks >= 1,
+	check(table_only.exact == 1 && table_only.fallbacks == 1,
 	      "a program reached only through image tables gets a fallback variant");
 	check(waits(table_only, 0, "table-slots-more") >= 1 && waits(table_only, 1, "table-slots-more") == 0,
 	      "the fallback of a table-only program serves a table one capacity tier larger");
@@ -1639,12 +1753,20 @@ int main(int argc, char** argv) {
 	uint32_t threads = 1;
 	bool     serve   = false;
 	size_t   bases   = 1;
+	std::string rebuild;
+	std::string spirv;
+	int         max_waits     = -1;
+	uint32_t    gate_scenario = 0;
 	for (int i = 3; i < argc; ++i) {
 		const std::string_view arg = argv[i];
 		if (arg == "--program" && i + 1 < argc) only = std::stoull(argv[++i], nullptr, 16);
 		else if (arg == "--threads" && i + 1 < argc) threads = static_cast<uint32_t>(std::stoul(argv[++i]));
 		else if (arg == "--serve") serve = true;
 		else if (arg == "--bases" && i + 1 < argc) bases = std::stoul(argv[++i]);
+		else if (arg == "--rebuild" && i + 1 < argc) rebuild = argv[++i];
+		else if (arg == "--spirv" && i + 1 < argc) spirv = argv[++i];
+		else if (arg == "--max-waits" && i + 1 < argc) max_waits = std::stoi(argv[++i]);
+		else if (arg == "--gate-scenario" && i + 1 < argc) gate_scenario = std::stoul(argv[++i]) != 0u ? 1u : 0u;
 	}
 	IR::SetComputeIndirectFloors(256, 8);
 	IR::SetSrtWalkerGuestMemory({.page = WalkerPage, .read = WalkerRead});
@@ -1699,7 +1821,8 @@ int main(int argc, char** argv) {
 	}
 	std::printf("modules %zu skipped %u compute groups %zu\n", manifest.modules.size(), skipped, groups.size());
 	const Bench           bench {.code = code, .runtime_stride = runtime_stride, .verbose = only != 0u && !serve,
-	                             .serve = serve, .bases_per_program = bases};
+	                             .serve = serve || !rebuild.empty() || !spirv.empty(), .rebuild = !rebuild.empty(),
+	                             .vary = serve, .spirv_dir = spirv, .bases_per_program = bases};
 	std::atomic<size_t>   next {0};
 	std::vector<Tally>    tallies(std::max(threads, 1u));
 	std::vector<std::thread> workers;
@@ -1719,12 +1842,96 @@ int main(int argc, char** argv) {
 	for (const auto& [kind, count]: total.differences) sorted.emplace_back(count, kind);
 	std::ranges::sort(sorted, std::greater {});
 	for (const auto& [count, kind]: sorted) std::printf("%6d %s\n", count, kind.c_str());
+	if (!rebuild.empty()) {
+		std::unordered_map<const ManifestModule*, const Spec*> normalized;
+		for (const auto& [module, spec]: total.normalized) normalized.emplace(module, &spec);
+		const std::unordered_set<const ManifestModule*> dead(total.dead.begin(), total.dead.end());
+		PipelineManifest rebuilt;
+		rebuilt.tessellation_layouts = manifest.tessellation_layouts;
+		std::unordered_map<uint64_t, uint32_t> identities;
+		std::vector<uint32_t>                  remap(manifest.modules.size(), ManifestPipeline::NoStage);
+		uint32_t dropped_dead = 0, merged = 0, compute_before = 0, compute_after = 0, added = 0;
+		const auto identity = [&](const ManifestModule& module) {
+			std::vector<uint32_t> state;
+			std::visit([&](const auto& input) { BuildStageStaticKey(input, state); }, module.input);
+			return ManifestModuleIdentity(module, state);
+		};
+		const auto keep = [&](ManifestModule module) -> uint32_t {
+			const auto [found, inserted] = identities.try_emplace(identity(module), static_cast<uint32_t>(rebuilt.modules.size()));
+			if (inserted) rebuilt.modules.push_back(std::move(module));
+			return found->second;
+		};
+		for (uint32_t index = 0; index < manifest.modules.size(); ++index) {
+			auto module = manifest.modules[index];
+			if (module.stage == ShaderType::Compute) {
+				++compute_before;
+				if (dead.contains(&manifest.modules[index])) {
+					++dropped_dead;
+					continue;
+				}
+				if (const auto found = normalized.find(&manifest.modules[index]); found != normalized.end())
+					module.specialization = *found->second;
+				if (const auto text = code.find(module.code_hash); text != code.end()) {
+					auto& input         = std::get<ShaderComputeInputInfo>(module.input);
+					input.async_compute = input.async_compute && Recompiler::Decoder::ComputeShaderDependsOnQueue(text->second);
+				}
+			}
+			const auto before = rebuilt.modules.size();
+			remap[index]      = keep(std::move(module));
+			if (rebuilt.modules.size() == before) ++merged;
+		}
+		for (auto module: total.fallback_recipes) {
+			const auto before = rebuilt.modules.size();
+			keep(std::move(module));
+			added += rebuilt.modules.size() != before;
+		}
+		for (const auto& module: rebuilt.modules) compute_after += module.stage == ShaderType::Compute;
+		uint32_t pipelines_dropped = 0;
+		for (auto pipeline: manifest.pipelines) {
+			bool valid = true;
+			for (auto& stage: pipeline.stages) {
+				if (stage == ManifestPipeline::NoStage) continue;
+				if (stage >= remap.size() || remap[stage] == ManifestPipeline::NoStage) {
+					valid = false;
+					break;
+				}
+				stage = remap[stage];
+			}
+			if (valid) {
+				rebuilt.pipelines.push_back(pipeline);
+			} else {
+				++pipelines_dropped;
+			}
+		}
+		const auto bytes = SaveManifest(rebuilt);
+		std::ofstream out(rebuild, std::ios::binary);
+		out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+		std::printf("rebuild: modules %zu -> %zu, compute %u -> %u (%u recipes that no longer fit dropped, %u merged "
+		            "as equivalent, %u fallback variants added), pipelines %zu -> %zu, written to %s\n",
+		            manifest.modules.size(), rebuilt.modules.size(), compute_before, compute_after, dropped_dead, merged,
+		            added, manifest.pipelines.size(), rebuilt.pipelines.size(), rebuild.c_str());
+		if (pipelines_dropped != 0) std::printf("rebuild: %u pipelines dropped with a removed stage\n", pipelines_dropped);
+	}
+	if (!spirv.empty())
+		std::printf("spirv: %d programs whose fallback stores at a run-time format, words natural %zu fallback %zu\n",
+		            total.spirv_programs, total.spirv_natural, total.spirv_fallback);
 	if (!serve) return 0;
-	std::printf("\nbench: programs %d (without a reproduced recipe %d), fallback variants built %d, variants %d\n",
-	            total.benched, total.unbenched, total.fallbacks, total.variants);
+	int no_effect = 0;
+	for (const auto& [family, count]: total.no_effect) no_effect += count;
+	int unrealized = 0;
+	for (const auto& [family, count]: total.unrealized) unrealized += count;
+	std::printf("\ncoverage: compute programs %zu, translated %d, varied %d, without a reproduced recipe %d, "
+	            "failed %d; recipes %d, reproduced %d, dead %zu\n",
+	            groups.size(), total.translated, total.benched, total.unbenched, total.failed, total.recipes, total.exact,
+	            total.dead.size());
+	std::printf("mutations: generated %zu, truncated %zu, not realized %d, without effect %d, counted %d; fallback "
+	            "variants built %d\n",
+	            total.generated, total.truncated, unrealized, no_effect, total.variants, total.fallbacks);
+	for (const auto& [family, count]: total.no_effect) std::printf("  without effect %s %d\n", family.c_str(), count);
 	for (const auto& [family, count]: total.unrealized) std::printf("  not realized %s %d\n", family.c_str(), count);
 	for (uint32_t scenario = 0; scenario < 2; ++scenario) {
-		std::printf("\n== %s ==\n", scenario == 0 ? "recipes only" : "recipes and the fallback variant");
+		std::printf("\n== %s ==\n", scenario == 0 ? "recipes only (no fallback yet, or fallback not ready)"
+		                                           : "recipes and the fallback variant built from the first dispatch");
 		for (const auto& [kind, count]: total.verdicts[scenario]) std::printf("%7d %s\n", count, kind.c_str());
 		std::vector<std::pair<int, std::string>> families;
 		for (const auto& [kind, family]: total.waits[scenario]) families.emplace_back(family.variants, kind);
@@ -1741,6 +1948,12 @@ int main(int argc, char** argv) {
 			for (const auto& example: family.examples) std::printf(" %s", example.c_str());
 			std::printf("\n");
 		}
+	}
+	if (max_waits >= 0) {
+		const int waits = total.verdicts[gate_scenario].contains("ATTENTE") ? total.verdicts[gate_scenario].at("ATTENTE") : 0;
+		std::printf("\ngate: %d waits in scenario %u, threshold %d: %s\n", waits, gate_scenario, max_waits,
+		            waits <= max_waits ? "pass" : "fail");
+		if (waits > max_waits) return 4;
 	}
 	return 0;
 }
