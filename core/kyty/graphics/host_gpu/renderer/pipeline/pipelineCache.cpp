@@ -1603,15 +1603,20 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		program.fallback_shape = program.specialization;
 		return true;
 	}
-	program.fallback_shape = fallback;
-	if (fallback == program.specialization || program.Failed(fallback, push_data_cursor)) return true;
+	if (fallback == program.specialization || program.Failed(fallback, push_data_cursor)) {
+		program.fallback_shape = fallback;
+		return true;
+	}
 	const bool known = std::ranges::any_of(program.modules, [&](const ShaderModule& module) {
 		const auto& layout = module.info.bindings;
 		return !module.shared_variant && module.specialization == fallback &&
 		       layout.push_data_start_dword ==
 		           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords());
 	});
-	if (known) return true;
+	if (known) {
+		program.fallback_shape = fallback;
+		return true;
+	}
 	const auto log = [&](const char* how) {
 		if (!ShaderVariantLog()) return;
 		PipelineCacheLog("[kyty-variant] fallback stage=CS shader={:016x} natural={:016x} images={}/{} {} @{}", params.hash,
@@ -1631,8 +1636,10 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		SpecializeComputeVariant(key, program, params, input_info, (*natural)->first, push_data_cursor);
 		return true;
 	}
+	if (program.fallback_pending || m_in_flight.contains(key)) return true;
 	QueueCompile(key, params, input_info, push_data_cursor, &fallback, m_guest_traversal, false, m_lane_pairs, true);
-	program.fallback_queued = true;
+	program.fallback_queued  = true;
+	program.fallback_pending = fallback;
 	log("queued");
 	return true;
 }
@@ -1815,7 +1822,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #if defined(ANYPS5_KYTY)
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
-			if (generic && cached.fallback_known && cached.fallback_shape &&
+			if (cached.fallback_pending && !m_in_flight.contains(entry->first)) cached.fallback_pending.reset();
+			if (generic && cached.fallback_known && !cached.fallback_pending && cached.fallback_shape &&
 			    ShaderRecompiler::IR::FallbackRoomExceeded(cached.resource_plan, *cached.fallback_shape, cached.specialization)) {
 				cached.fallback_known = false;
 				cached.fallback_wait  = 0;
@@ -3086,6 +3094,12 @@ void PipelineCache::QueueCompile(const ProgramKey& key, const ShaderParams& para
 bool PipelineCache::WaitForCompile(const ProgramKey& key) {
 	const auto pending = m_in_flight.find(key);
 	if (pending == m_in_flight.end()) return false;
+#if defined(ANYPS5_KYTY)
+	if (const auto program = m_program_cache.find(key);
+	    program != m_program_cache.end() && program->second.fallback_pending && !program->second.modules.empty()) {
+		return false;
+	}
+#endif
 	if (pending->second) {
 		pending->second->request_stop();
 #if defined(ANYPS5_KYTY)
@@ -3185,6 +3199,17 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 		}
 	}
 	Program* finished = nullptr;
+	if (const auto waiting = m_program_cache.find(job.key); waiting != m_program_cache.end() &&
+	                                                         waiting->second.fallback_pending && job.specialization &&
+	                                                         *job.specialization == *waiting->second.fallback_pending) {
+		if (module) {
+			waiting->second.fallback_shape = std::move(waiting->second.fallback_pending);
+		} else {
+			waiting->second.fallback_known = false;
+			waiting->second.fallback_wait  = 256u;
+		}
+		waiting->second.fallback_pending.reset();
+	}
 #endif
 	if (module) {
 		auto entry = m_program_cache.find(job.key);
