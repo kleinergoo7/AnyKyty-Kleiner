@@ -1050,6 +1050,14 @@ if(WIN32)
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
 endif()
 
+add_test_executable(kyty_draw_bind_cost ${CMAKE_CURRENT_SOURCE_DIR}/DrawBindCost.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_draw_bind_cost PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_draw_bind_cost PRIVATE libzstd_static)
+set_target_properties(kyty_draw_bind_cost PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_draw_bind_cost)
+add_dependencies(kyty_draw_bind_cost agc_frame_replay)
+
 add_test_executable(kyty_shim_generic_graphics_heap_tests ${CMAKE_CURRENT_SOURCE_DIR}/GenericGraphicsHeap.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
 target_include_directories(kyty_shim_generic_graphics_heap_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
