@@ -860,6 +860,7 @@ bool RenderExecutor::RenderTargetMemoCurrent() {
 		const auto& state = memo.images[i];
 		const auto* image = cache.m_slot_images.try_get(state.id);
 		if (image == nullptr || !image->registered || image->binding.needs_rebind ||
+		    cache.HasPendingHtileClear(state.id, *image) ||
 		    ImageLookupState::Of(state.id, *image) != state) {
 			return false;
 		}
@@ -1147,22 +1148,24 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	if (depth.image_id) {
 		const auto image_view =
 		    memo != nullptr ? memo->depth_view
-		                    : cache.FindDepthTarget(depth.image_id, depth.desc, &stencil_id);
+		                    : cache.FindDepthTarget(depth.image_id, depth.desc, &stencil_id,
+		                                            {depth.depth_clear_value, depth.stencil_clear_value});
 		depth_view = image_view;
-		if (memo == nullptr) {
-			const auto& metadata = depth.desc.info.metadata;
-			const bool meta_clear =
-			    metadata.kind == ImageMetadataKind::Htile &&
-			    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
+		const auto& metadata = depth.desc.info.metadata;
+		auto clear_view = depth.desc.view_info;
+		clear_view.layer_count = std::min(clear_view.layer_count, state.num_layers);
+		const bool meta_clear =
+		    memo == nullptr && metadata.kind == ImageMetadataKind::Htile &&
+		    cache.IsMetaCleared(metadata.range.address, clear_view.base_layer, clear_view.layer_count);
+		const auto set_clear_aspects = [&](bool clear_meta) {
 			depth.load_clear_aspects = {};
-			if (depth.depth_clear_enable || meta_clear)
+			if (depth.depth_clear_enable || clear_meta)
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
-			if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
+			if (depth.stencil_clear_enable || (clear_meta && metadata.stencil_compressed))
 				depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
-			if (meta_clear &&
-			    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
-				EXIT("failed to consume HTile clear state\n");
-			}
+		};
+		if (memo == nullptr) {
+			set_clear_aspects(meta_clear);
 		}
 		EXIT_IF(image_view == nullptr ||
 		        cache.GetImage(depth.image_id).backing.samples != depth.desc.info.samples);
@@ -1237,6 +1240,9 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 					table_element(*binding);
 				}
 			}
+		}
+		if (meta_clear && !cache.ConsumeHtileClear(depth.image_id, clear_view)) {
+			set_clear_aspects(false);
 		}
 		auto& image = cache.GetImage(depth.image_id);
 		auto layout = depth_attachment_layout(depth);

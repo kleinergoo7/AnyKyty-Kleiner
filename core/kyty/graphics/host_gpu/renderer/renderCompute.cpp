@@ -178,7 +178,7 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		if (program.info.buffers[i].written) {
 			const auto descriptor =
 			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-			(void)cache.ClearMeta(descriptor.Base48());
+			(void)cache.ClearMeta({descriptor.Base48(), descriptor.GetSize()});
 		}
 	}
 	return clears;

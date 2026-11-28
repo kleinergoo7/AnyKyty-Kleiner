@@ -988,6 +988,7 @@ bool RenderExecutor::ReuseTextureLookup(TextureDescDerivation& derived, TextureB
 	auto*       image         = found.image.Get(texture_cache.m_slot_images);
 	const auto& range         = found.desc.info.data;
 	if (image == nullptr || !image->registered || image->binding.needs_rebind ||
+	    texture_cache.HasPendingHtileClear(found.image.id, *image) ||
 	    ImageLookupState::Of(found.image.id, *image) != found.state) {
 		found.valid = false;
 		return false;
@@ -1586,6 +1587,7 @@ static bool TableTextureStale(const TextureBinding& texture, const Image* image)
 
 static bool TableViewKeepable(const ImageLookupState& state, const Image& image) {
 	return !state.cpu_dirty && !state.buffer_modified &&
+	       image.info.metadata.kind != ImageMetadataKind::Htile && !image.is_stencil_copy &&
 	       (!image.info.data.Empty() || image.is_depth_copy);
 }
 

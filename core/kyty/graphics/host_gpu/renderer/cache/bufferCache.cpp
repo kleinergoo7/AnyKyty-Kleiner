@@ -2232,7 +2232,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
-	const bool meta = m_texture_cache.ClearMeta(vaddr);
+	const bool meta = m_texture_cache.ClearMeta({vaddr, size});
 	if (!IsRegionGpuModified(vaddr, size)) {
 		InvalidateMemory(vaddr, size);
 		m_texture_cache.InvalidateMemory(vaddr, size);
@@ -2267,7 +2267,7 @@ bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t
 		return false;
 	}
 	m_gpu_write_generation++;
-	(void)m_texture_cache.ClearMeta(destination);
+	(void)m_texture_cache.ClearMeta({destination, size});
 	InvalidateMemory(destination, size);
 	m_texture_cache.InvalidateMemory(destination, size);
 	DrainHostCopies();
