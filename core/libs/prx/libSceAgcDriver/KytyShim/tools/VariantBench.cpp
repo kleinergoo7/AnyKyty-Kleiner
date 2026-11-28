@@ -1640,6 +1640,15 @@ struct Bench {
 			const Mutation original {.family = "base", .target = first_base, .entries = first_entries};
 			if (Realize(plan, stride_at_run_time, original, first)) emit(first.natural, "all");
 		}
+		if (g_trace) {
+			for (const auto& mem: plan.memory_info) {
+				if (mem.kind != IR::ResourceKind::Buffer || !mem.formatted) continue;
+				std::fprintf(stderr, "formatted access buffer %u bits %u dwords %u typed %d written %d read %d\n", mem.resource,
+				             mem.data_bits, mem.data_dwords, mem.typed ? 1 : 0,
+				             mem.resource < plan.info.buffers.size() && plan.info.buffers[mem.resource].written ? 1 : 0,
+				             mem.resource < plan.info.buffers.size() && plan.info.buffers[mem.resource].read ? 1 : 0);
+			}
+		}
 		tally.served_by_fallback += fallback != SIZE_MAX;
 		for (const auto& [base, entries, base_recipe]: bases) {
 			Realized base_realized;
@@ -1675,12 +1684,30 @@ struct Bench {
 							std::string text;
 							for (uint32_t root = 0; root < roots && root < spec.images.size(); ++root) {
 								const auto& image = spec.images[root];
-								if (image.indirect_root != root && image.table_capacity == 0u) continue;
+								if (image.indirect_root != root && image.table_capacity == 0u) {
+									const auto& info = plan.info.images[root];
+									text += fmt::format(" r{}:direct/class{}/w{}/a{}/mip{}/r128{}/d{}/n{}c{}/cf{}/sd{}/sw{:x}", root,
+									                    static_cast<int>(info.resource_class), info.written ? 1 : 0, info.atomic ? 1 : 0,
+									                    static_cast<int>(info.mip_mode), info.r128 ? 1 : 0, static_cast<int>(image.dimension),
+									                    static_cast<int>(image.numeric_class), image.cube ? 1 : 0,
+									                    static_cast<int>(image.conversion_format), static_cast<int>(image.srgb_decode),
+									                    image.shader_swizzle);
+									continue;
+								}
 								text += fmt::format(" r{}:{}{}/ir{}/im{}/is{}/tc{}/tm{}/n{}c{}", root, image.heap ? "heap" : "",
 								                    image.table_capacity != 0u ? "table" : "", image.indirect_root,
 								                    image.indirect_mapping_offset, image.indirect_search_iterations,
 								                    image.table_capacity, image.table_mapping_offset,
 								                    ChildrenOf(spec, roots, root).size(), static_cast<int>(image.numeric_class));
+								if (image.heap || image.table_capacity != 0u) {
+									const auto children = ChildrenOf(spec, roots, root);
+									const auto& view    = children.empty() ? image : spec.images[children.front()];
+									text += fmt::format("[d{}cube{}dg{}cf{}sw{:x}sd{}m{}te{:x}t{}n{}]", static_cast<int>(view.dimension),
+									                    view.cube ? 1 : 0, view.skip_degamma ? 1 : 0,
+									                    static_cast<int>(view.conversion_format), view.shader_swizzle,
+									                    static_cast<int>(view.srgb_decode), view.mip_count, image.table_entry_mask,
+									                    image.table, static_cast<int>(view.numeric_class));
+								}
 							}
 							return text + fmt::format(" images={} flat={}", spec.images.size(), 0);
 						};
