@@ -7,6 +7,12 @@ namespace Libs::Graphics {
 
 struct RenderExecutorTestAccess {
 	static void Reset(RenderExecutor& executor) { executor.ResetBindings(); }
+	static void BindRenderTarget(RenderExecutor& executor, ImageId id) {
+		(void)executor.BindRenderTarget(id);
+	}
+	static void PrepareColorTargets(RenderExecutor& executor, std::span<RenderColorInfo> colors) {
+		executor.PrepareGraphicsBindings({}, colors);
+	}
 	static ImageId ResolveTableSlot(RenderExecutor& executor, const ShaderRecompiler::IR::ImageResource& root,
 	                                const ShaderRecompiler::IR::DescriptorValue& value) {
 		auto& table = executor.FindTableResolution(root);
