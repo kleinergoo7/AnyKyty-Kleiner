@@ -1595,7 +1595,11 @@ struct Bench {
 						    [&](uint32_t i) {
 							    return plan.info.buffers[i].written && (shape.buffers[i].packed_stride & IR::RuntimeBufferFormat) != 0u;
 						    });
-						if (written_runtime && !spirv_dir.empty()) {
+						const bool banked = std::ranges::any_of(shape.images, [](const Spec::Image& image) {
+							return image.indirect_root != IR::ImageResource::NoIndirectImage &&
+							       image.indirect_mapping_offset == IR::RuntimeImageBank;
+						});
+						if ((written_runtime || banked) && !spirv_dir.empty()) {
 							tally.spirv_natural += emit(first.natural, "natural");
 							tally.spirv_fallback += emit(shape, "fallback");
 							++tally.spirv_programs;
