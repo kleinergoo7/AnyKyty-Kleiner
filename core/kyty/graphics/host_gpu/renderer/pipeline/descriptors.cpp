@@ -148,7 +148,7 @@ void ForEachImageTable(const std::vector<ShaderRecompiler::IR::ImageResource>& i
 		const auto kind  = *ShaderRecompiler::IR::DescriptorBindingForImage(image);
 		bool       first = true;
 		for (uint32_t j = 0; j < i && first; j++) {
-			first = images[j].table_capacity == 0u ||
+			first = images[j].table_capacity == 0u || images[j].table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity ||
 			        images[j].table_descriptor_base != image.table_descriptor_base ||
 			        ShaderRecompiler::IR::DescriptorBindingForImage(images[j]) != kind;
 		}
