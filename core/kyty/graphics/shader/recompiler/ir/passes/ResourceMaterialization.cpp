@@ -4358,14 +4358,19 @@ bool ShapeRoot(RootShape& shape, uint32_t offset, uint32_t iterations, bool heap
 }
 
 bool ImageShapes(const ResourcePlan& program, const std::vector<ResourceSpecialization::Image>& images,
-                 std::vector<RootShape>& shapes, std::vector<uint8_t>& deferred) {
+                 std::vector<RootShape>& shapes, std::vector<uint8_t>& deferred, bool tables = false) {
 	const auto base = program.info.images.size();
 	if (images.size() < base) return false;
 	shapes.assign(base, {});
 	deferred.assign(base, 0u);
 	for (uint32_t index = 0; index < images.size(); ++index) {
 		const auto& image = images[index];
-		if (image.fmask || image.table != ImageResource::NoImageTable || image.table_capacity != 0u) return false;
+		if (image.fmask) return false;
+		if (image.table != ImageResource::NoImageTable || image.table_capacity != 0u) {
+			if (!tables || index >= base || image.table_capacity == 0u || image.indirect_root != ImageResource::NoIndirectImage)
+				return false;
+			continue;
+		}
 		if (index >= base) {
 			if (image.indirect_root >= base || shapes[image.indirect_root].layout == SlotLayout::Plain) return false;
 			shapes[image.indirect_root].children.push_back(index);
@@ -4813,17 +4818,57 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 			}
 			return true;
 		}
-		return RefuseServe(ServeRefusal::Step::TableView, mismatch);
+		RefuseServe(ServeRefusal::Step::TableView, mismatch);
 	}
+	struct TableMove {
+		uint32_t table  = 0;
+		uint32_t offset = 0;
+		uint32_t words  = 0;
+	};
+	auto                   live_images = specialization.images;
+	std::vector<TableMove> table_moves;
+	std::vector<uint32_t>  table_roots;
 	if (!snapshot.image_tables.empty()) {
-		return RefuseServe(specialization.samplers == target.samplers ? ServeRefusal::Step::TableViewCount
-		                                                             : ServeRefusal::Step::Sampler);
+		if (specialization.samplers.size() < program.info.samplers.size()) return RefuseServe(ServeRefusal::Step::Sampler);
+		const auto roots = program.info.images.size();
+		if (std::ranges::any_of(live_images, &ResourceSpecialization::Image::fmask) ||
+		    std::ranges::any_of(target.images, &ResourceSpecialization::Image::fmask))
+			return RefuseServe(ServeRefusal::Step::TableViewCount);
+		for (uint32_t i = 0; i < live_images.size(); ++i) {
+			auto& view = live_images[i];
+			if (view.table_capacity == 0u) continue;
+			if (i >= roots || i >= target.images.size()) return RefuseServe(ServeRefusal::Step::TableViewCount, i);
+			const auto& served = target.images[i];
+			if (served.table_capacity == 0u) return RefuseServe(ServeRefusal::Step::TableViewCount);
+			if (served.table_mapping_offset != RuntimeTableMapping ||
+			    view.table >= snapshot.image_tables.size() || !snapshot.image_tables[view.table] ||
+			    served.table_capacity < snapshot.image_tables[view.table]->slots.size())
+				return RefuseServe(ServeRefusal::Step::TableView, i);
+			auto offset = view.table_mapping_offset;
+			if (offset == RuntimeTableMapping) {
+				if (i >= snapshot.graphics_image_banks.size()) return RefuseServe(ServeRefusal::Step::TableView, i);
+				offset = snapshot.graphics_image_banks[i];
+			}
+			view.table_capacity       = served.table_capacity;
+			view.table_mapping_offset = RuntimeTableMapping;
+			table_roots.push_back(i);
+			if (std::ranges::none_of(table_moves, [&](const TableMove& move) { return move.table == view.table; })) {
+				const auto words =
+				    static_cast<uint32_t>(Common::AlignUp(snapshot.image_tables[view.table]->mapping.size(), StableSrtWords));
+				if (size_t {offset} + words > snapshot.flattened_srt.size()) return RefuseServe(ServeRefusal::Step::Layout);
+				table_moves.push_back({.table = view.table, .offset = offset, .words = words});
+			}
+		}
+		for (uint32_t i = 0; i < target.images.size(); ++i)
+			if (target.images[i].table_capacity != 0u && (i >= live_images.size() || live_images[i].table_capacity == 0u))
+				return RefuseServe(ServeRefusal::Step::TableViewCount);
 	}
 	if (!g_stable_indirect_layouts.load(std::memory_order_relaxed)) return RefuseServe(ServeRefusal::Step::UnstableLayout);
 	std::vector<RootShape> images_from, images_to, samplers_from, samplers_to;
 	std::vector<uint8_t>   deferred_from, deferred_to;
-	if (!ImageShapes(program, specialization.images, images_from, deferred_from) ||
-	    !ImageShapes(program, target.images, images_to, deferred_to) || deferred_from != deferred_to ||
+	const bool             tables = !table_moves.empty();
+	if (!ImageShapes(program, live_images, images_from, deferred_from, tables) ||
+	    !ImageShapes(program, target.images, images_to, deferred_to, tables) || deferred_from != deferred_to ||
 	    !SamplerShapes(program, specialization.samplers, samplers_from) ||
 	    !SamplerShapes(program, target.samplers, samplers_to)) {
 		return RefuseServe(ServeRefusal::Step::RootShapes);
@@ -4835,12 +4880,30 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 	AddRegions(samplers_to, regions_to);
 	size_t prefix = 0;
 	size_t end    = 0;
-	if (!RegionsTile(regions_from, snapshot.flattened_srt.size(), prefix) ||
-	    !RegionsFollow(regions_to, prefix, end) ||
+	std::vector<uint8_t> moved(table_moves.size(), 0u);
+	{
+		auto with_tables = regions_from;
+		for (const auto& move: table_moves) with_tables.push_back({move.offset, move.words});
+		if (RegionsTile(with_tables, snapshot.flattened_srt.size(), prefix)) {
+			std::ranges::fill(moved, 1u);
+		} else if (RegionsTile(regions_from, snapshot.flattened_srt.size(), prefix)) {
+			for (size_t move = 0; move < table_moves.size(); ++move)
+				if (size_t {table_moves[move].offset} + table_moves[move].words > prefix) return RefuseServe(ServeRefusal::Step::Layout);
+		} else {
+			return RefuseServe(ServeRefusal::Step::Layout);
+		}
+	}
+	if (!RegionsFollow(regions_to, prefix, end) ||
 	    std::ranges::any_of(snapshot.gpu_flat_loads, [&](const GpuFlatLoad& load) {
 		    return size_t {load.slot} + load.count > prefix;
 	    })) {
 		return RefuseServe(ServeRefusal::Step::Layout);
+	}
+	std::vector<uint32_t> table_offsets(table_moves.size(), 0u);
+	size_t                total = end;
+	for (size_t move = 0; move < table_moves.size(); ++move) {
+		table_offsets[move] = moved[move] != 0u ? static_cast<uint32_t>(total) : table_moves[move].offset;
+		if (moved[move] != 0u) total += table_moves[move].words;
 	}
 	std::vector<DescriptorValue> images;
 	std::vector<DescriptorValue> samplers;
@@ -4848,11 +4911,16 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 	if (aligned != nullptr) {
 		images.assign(target.images.size(), {});
 		samplers.assign(target.samplers.size(), {});
-		flat.assign(end, 0u);
+		flat.assign(total, 0u);
 		std::copy_n(snapshot.flattened_srt.begin(), prefix, flat.begin());
+		for (size_t move = 0; move < table_moves.size(); ++move) {
+			if (moved[move] == 0u) continue;
+			std::copy_n(snapshot.flattened_srt.begin() + table_moves[move].offset, table_moves[move].words,
+			            flat.begin() + table_offsets[move]);
+		}
 	}
 	const std::span<const uint32_t> source(snapshot.flattened_srt);
-	if (!PlaceRoots(images_from, images_to, specialization.images, target.images,
+	if (!PlaceRoots(images_from, images_to, live_images, target.images,
 	                std::span<const DescriptorValue>(snapshot.images), source,
 	                aligned != nullptr ? &images : nullptr, aligned != nullptr ? &flat : nullptr) ||
 	    !PlaceRoots(samplers_from, samplers_to, specialization.samplers, target.samplers,
@@ -4865,7 +4933,14 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 		aligned->images               = std::move(images);
 		aligned->samplers             = std::move(samplers);
 		aligned->flattened_srt        = std::move(flat);
-		aligned->image_tables         = {};
+		aligned->image_tables         = tables ? snapshot.image_tables : std::vector<ImageTableSnapshotPtr> {};
+		if (aligned != &snapshot) aligned->graphics_image_banks = snapshot.graphics_image_banks;
+		for (const auto root: table_roots) {
+			const auto table = live_images[root].table;
+			const auto found = std::ranges::find(table_moves, table, &TableMove::table);
+			if (aligned->graphics_image_banks.size() <= root) aligned->graphics_image_banks.resize(root + 1u, 0u);
+			aligned->graphics_image_banks[root] = table_offsets[static_cast<size_t>(found - table_moves.begin())];
+		}
 		aligned->user_data            = snapshot.user_data;
 		aligned->specialization_reads = snapshot.specialization_reads;
 		aligned->uniform_fill         = snapshot.uniform_fill;
