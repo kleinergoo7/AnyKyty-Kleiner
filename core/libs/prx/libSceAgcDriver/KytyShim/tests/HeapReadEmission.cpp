@@ -148,6 +148,53 @@ Compiled Compile(uint32_t host_subgroup) {
 	return result;
 }
 
+std::vector<uint32_t> CompileGenericHeap() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code(LoopWords.begin(), LoopWords.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x4eb0u;
+	options.dump_ir            = false;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	options.generic_graphics   = true;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "the generic fixture has one image read through a descriptor table");
+		return {};
+	}
+	auto& indirect        = plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect->table_source = plan.info.buffers.front().source;
+	indirect->table_scalar = true;
+	indirect->table_array  = false;
+	indirect->table_maximum = 2u;
+	plan.info.images.front().dimension = Recompiler::Decoder::ImageDimension::Dim2DArray;
+	translated.program.descriptor_sources = plan.descriptor_sources;
+	IR::ResourceSpecialization shape;
+	plan.stage = ShaderType::Pixel;
+	const char* reason = nullptr;
+	const bool  accepted = IR::GenericGraphicsShape(plan, shape, &reason);
+	plan.stage = ShaderType::Compute;
+	Check(accepted, std::string("the generic form of a scalar table image is accepted: ") + (reason ? reason : ""));
+	if (!accepted) return {};
+	const auto children = std::ranges::count_if(shape.images, [](const auto& image) {
+		return image.heap && image.indirect_root == 0u;
+	});
+	Check(children == 7, "the 2D array heap root carries six fixed kinds");
+	return Recompiler::CompileProgram(std::move(translated), options, shape, 0).spirv;
+}
+
 struct Instruction {
 	uint32_t                  op = 0;
 	std::span<const uint32_t> words;
@@ -214,6 +261,38 @@ void CheckModule(const Compiled& compiled, const char* what) {
 	(void)heap_loads;
 }
 
+void CheckGenericHeap(const std::vector<uint32_t>& spirv) {
+	Check(!spirv.empty(), "generic heap: the program compiles");
+	if (spirv.empty()) return;
+	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+	std::string          messages;
+	tools.SetMessageConsumer([&messages](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+		messages += message;
+		messages += '\n';
+	});
+	Check(tools.Validate(spirv), "generic heap: the module validates: " + messages);
+	const auto                   instructions = Parse(spirv);
+	std::map<uint32_t, uint32_t> ints;
+	size_t                       uint_images = 0, sint_images = 0, float_images = 0, six_way = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpTypeInt && inst.words.size() == 4u) ints[inst.words[1]] = inst.words[3];
+	}
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpTypeImage && inst.words.size() > 3u) {
+			const auto sampled = ints.find(inst.words[2]);
+			if (sampled == ints.end()) ++float_images;
+			else if (sampled->second == 0u) ++uint_images;
+			else ++sint_images;
+		}
+		if (inst.op == spv::OpSwitch && (inst.words.size() - 3u) / 2u >= 5u) ++six_way;
+	}
+	Check(float_images != 0u && uint_images != 0u && sint_images != 0u,
+	      "generic heap: float, uint and sint heap images are declared for the fixed kinds");
+	Check(six_way != 0u, "generic heap: the access switches over the six fixed arms");
+	std::printf("%s: generic heap: %zu float, %zu uint and %zu sint image types, %zu six-way switches, %zu words\n", g_name,
+	            float_images, uint_images, sint_images, six_way, spirv.size());
+}
+
 }
 
 int main() {
@@ -221,6 +300,7 @@ int main() {
 		ShaderInit();
 		CheckModule(Compile(64u), "wave64 on 64 lanes");
 		CheckModule(Compile(32u), "wave64 on 32 lanes");
+		CheckGenericHeap(CompileGenericHeap());
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

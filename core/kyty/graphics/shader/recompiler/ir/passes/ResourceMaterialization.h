@@ -171,6 +171,7 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
 
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization);
 
+bool     ImageDescriptorIsNull(const DescriptorValue& descriptor);
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value);
 ImageResource ImageTableHeapProfile(const ImageResource& root, bool skip_degamma);
 uint32_t ImageTableHeapKind(const ImageResource& profile, DescriptorValue& value);

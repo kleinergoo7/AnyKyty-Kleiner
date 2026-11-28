@@ -895,6 +895,11 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 
 	const std::array<Prospero::BufferFormat, 2> formats {Prospero::BufferFormat::k8UInt, Prospero::BufferFormat::k8UNorm};
 	std::array<IR::DescriptorValue, 2>          values {};
+	const auto odd = HeapTexture(address + 0x18000u, Prospero::BufferFormat::k11_11_10UNorm);
+	for (const uint64_t table: {address + 0x400u, address + 0x600u}) {
+		Libs::LibKernel::Memory::WriteBacking(table + 32u, odd.dwords.data(), sizeof(odd.dwords));
+		buffers.InvalidateMemory(table + 32u, sizeof(odd.dwords));
+	}
 	for (uint32_t texture = 0; texture < values.size(); ++texture) {
 		const auto base = address + 0x10000u + uint64_t {texture} * 0x4000u;
 		values[texture] = HeapTexture(base, formats[texture]);
@@ -902,7 +907,8 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 		texels.fill(static_cast<uint8_t>(7u + texture));
 		Libs::LibKernel::Memory::WriteBacking(base, texels.data(), TexelCount);
 		buffers.InvalidateMemory(base, TexelCount);
-		for (const uint64_t table: {address, address + 0x200u}) {
+		for (const uint64_t table: {address, address + 0x200u, address + 0x400u, address + 0x600u}) {
+			if (texture == 1u && table >= address + 0x400u) continue;
 			Libs::LibKernel::Memory::WriteBacking(table + uint64_t {texture} * 32u, values[texture].dwords.data(),
 			                                      sizeof(values[texture].dwords));
 			buffers.InvalidateMemory(table + uint64_t {texture} * 32u, sizeof(values[texture].dwords));
@@ -922,10 +928,16 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	narrow.fixed_kinds                  = float_only;
 
 	heap.BeginDraw();
-	IR::ImageHeapView exact_view, fixed_view, narrow_view, null_view;
+	auto odd_fixed      = fixed;
+	odd_fixed.base      = address + 0x400u;
+	auto odd_discovered = discovered;
+	odd_discovered.base = address + 0x600u;
+	IR::ImageHeapView exact_view, fixed_view, narrow_view, null_view, odd_view;
 	Check(heap.Acquire(discovered, exact_view), "the heap admits a table of a uint and a float texture");
 	Check(heap.Acquire(fixed, fixed_view), "the heap admits the same table with fixed kinds");
 	Check(!heap.Acquire(narrow, narrow_view), "a table with a kind outside the fixed list is refused");
+	Check(heap.Acquire(odd_discovered, odd_view), "a discovered shape reads a texture it cannot type as null");
+	Check(!heap.Acquire(odd_fixed, odd_view), "a fixed shape refuses a texture it cannot type");
 	Check(heap.NullSlots(null_view) && null_view.slot_count == 1u && null_view.slots != 0u,
 	      "the heap hands out an empty slot buffer");
 	Check(exact_view.kinds.size() == 2u && fixed_view.kinds.size() == kinds.size(),

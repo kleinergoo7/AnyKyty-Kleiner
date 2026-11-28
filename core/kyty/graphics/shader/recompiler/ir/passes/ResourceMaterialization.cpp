@@ -3850,6 +3850,10 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
 	return BuildResourceSpecialization(program, snapshot, specialization);
 }
 
+bool ImageDescriptorIsNull(const DescriptorValue& descriptor) {
+	return NullImageDescriptor(descriptor);
+}
+
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
 	const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
 	const auto tile = static_cast<Prospero::TileMode>((value.dwords[3] >> 20u) & 0x1fu);

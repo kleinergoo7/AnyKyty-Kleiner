@@ -598,6 +598,12 @@ void GenericScalarTableHeap() {
     auto sampled = plan_of(ImageDimension::Dim2DArray);
     sampled.info.samplers.emplace_back().source = 1;
     Require(refused(sampled), "a sampler from a scalar table was accepted");
+    auto wide = plan_of(ImageDimension::Dim2DArray);
+    wide.info.images[0].r128 = true;
+    Require(refused(wide), "a 128-bit scalar table image was accepted");
+    auto pointers = plan_of(ImageDimension::Dim2DArray);
+    pointers.descriptor_sources[1].indirect_descriptor->pointer_table.emplace();
+    Require(refused(pointers), "a scalar table of pointers was accepted");
     auto unbounded = plan_of(ImageDimension::Dim2DArray);
     unbounded.descriptor_sources[1].indirect_descriptor->table_source = 7;
     Require(refused(unbounded), "an unbounded scalar table was accepted");
