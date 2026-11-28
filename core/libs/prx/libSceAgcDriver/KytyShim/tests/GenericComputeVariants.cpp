@@ -384,6 +384,13 @@ void RebindTableAndHeap(bool on) {
 	Check(fallback.ok && fallback.specialization == widened_table &&
 	          IR::AlignResources(plan, table.snapshot, table.specialization, fallback.specialization, nullptr) == on,
 	      "the fallback table keeps a capacity tier of room and still serves the table dispatch");
+	{
+		const std::array<const IR::ResourceSpecialization*, 2> known {&table.specialization, &fallback.specialization};
+		Materialized again;
+		again.ok = IR::MaterializeFallbackResources(plan, runtime, again.snapshot, again.specialization, known);
+		Check(again.ok && again.specialization == fallback.specialization,
+		      "a fallback rebuilt with the previous fallback among the known recipes keeps its capacity");
+	}
 	fallback.specialization.images[0].table_capacity = dynamic_table.images[0].table_capacity;
 	Check(fallback.ok && fallback.specialization == dynamic_table &&
 	          !fallback.snapshot.graphics_image_banks.empty() &&

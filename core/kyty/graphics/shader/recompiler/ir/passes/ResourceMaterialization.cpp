@@ -3636,17 +3636,22 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
                                 std::span<const ResourceSpecialization* const> known) {
 	constexpr uint64_t Budget = 131072u;
 	const auto         roots  = std::min(program.info.images.size(), shape.images.size());
-	std::map<uint32_t, uint32_t> capacities;
+	std::map<uint32_t, std::pair<uint32_t, uint32_t>> capacities;
 	for (uint32_t root = 0; root < roots; ++root) {
 		const auto& image = shape.images[root];
 		if (image.table_capacity == 0u) continue;
-		auto& capacity = capacities[image.table];
-		capacity       = std::max(capacity, image.table_capacity);
+		auto& [own, recorded] = capacities[image.table];
+		own                   = std::max(own, image.table_capacity);
 		for (const auto* other: known) {
-			if (other != nullptr && root < other->images.size()) capacity = std::max(capacity, other->images[root].table_capacity);
+			if (other != nullptr && root < other->images.size()) recorded = std::max(recorded, other->images[root].table_capacity);
 		}
 	}
 	if (capacities.empty()) return;
+	const auto capacity = [&](uint32_t table, uint32_t factor) {
+		const auto& [own, recorded] = capacities[table];
+		return static_cast<uint32_t>(
+		    std::min<uint64_t>(std::max<uint64_t>(uint64_t {own} * factor, recorded), MaxIndirectDescriptorProbes));
+	};
 	const auto sampled = [&](uint32_t factor) {
 		uint64_t total = shape.images.size();
 		std::set<std::tuple<uint32_t, Decoder::ImageDimension, bool, Prospero::TextureNumericClass, bool>> bindings;
@@ -3656,17 +3661,14 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 			    !bindings.emplace(image.table, image.dimension, image.cube, image.numeric_class, image.skip_degamma).second) {
 				continue;
 			}
-			total += std::min<uint64_t>(uint64_t {capacities[image.table]} * factor, MaxIndirectDescriptorProbes);
+			total += capacity(image.table, factor);
 		}
 		return total;
 	};
 	const uint32_t factor = sampled(2u) <= Budget ? 2u : 1u;
-	for (auto& [table, capacity]: capacities) {
-		capacity = static_cast<uint32_t>(std::min<uint64_t>(uint64_t {capacity} * factor, MaxIndirectDescriptorProbes));
-	}
 	for (uint32_t root = 0; root < roots; ++root) {
 		auto& image = shape.images[root];
-		if (image.table_capacity != 0u) image.table_capacity = capacities[image.table];
+		if (image.table_capacity != 0u) image.table_capacity = capacity(image.table, factor);
 	}
 }
 
