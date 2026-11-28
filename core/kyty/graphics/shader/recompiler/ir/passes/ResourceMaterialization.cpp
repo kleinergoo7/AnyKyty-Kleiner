@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <numeric>
+#include <set>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -3605,6 +3606,44 @@ static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
 	return slots;
 }
 
+static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecialization& shape,
+                                std::span<const ResourceSpecialization* const> known) {
+	constexpr uint64_t Budget = 131072u;
+	const auto         roots  = std::min(program.info.images.size(), shape.images.size());
+	std::map<uint32_t, uint32_t> capacities;
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto& image = shape.images[root];
+		if (image.table_capacity == 0u) continue;
+		auto& capacity = capacities[image.table];
+		capacity       = std::max(capacity, image.table_capacity);
+		for (const auto* other: known) {
+			if (other != nullptr && root < other->images.size()) capacity = std::max(capacity, other->images[root].table_capacity);
+		}
+	}
+	if (capacities.empty()) return;
+	const auto sampled = [&](uint32_t factor) {
+		uint64_t total = shape.images.size();
+		std::set<std::tuple<uint32_t, Decoder::ImageDimension, bool, Prospero::TextureNumericClass, bool>> bindings;
+		for (uint32_t root = 0; root < roots; ++root) {
+			const auto& image = shape.images[root];
+			if (image.table_capacity == 0u ||
+			    !bindings.emplace(image.table, image.dimension, image.cube, image.numeric_class, image.skip_degamma).second) {
+				continue;
+			}
+			total += std::min<uint64_t>(uint64_t {capacities[image.table]} * factor, MaxIndirectDescriptorProbes);
+		}
+		return total;
+	};
+	const uint32_t factor = sampled(2u) <= Budget ? 2u : 1u;
+	for (auto& [table, capacity]: capacities) {
+		capacity = static_cast<uint32_t>(std::min<uint64_t>(uint64_t {capacity} * factor, MaxIndirectDescriptorProbes));
+	}
+	for (uint32_t root = 0; root < roots; ++root) {
+		auto& image = shape.images[root];
+		if (image.table_capacity != 0u) image.table_capacity = capacities[image.table];
+	}
+}
+
 bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime& runtime,
                                   ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                                   std::span<const ResourceSpecialization* const> known) {
@@ -3624,6 +3663,7 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 #endif
 		}
 		ReadTableMappingsAtRunTime(specialization, &snapshot);
+		WidenFallbackTables(program, specialization, known);
 	}
 	t_indirect_buffer_failure  = buffer_failure;
 	t_indirect_sampler_failure = sampler_failure;

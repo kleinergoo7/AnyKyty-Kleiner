@@ -379,6 +379,12 @@ void RebindTableAndHeap(bool on) {
 	auto dynamic_table = table.specialization;
 	IR::ReadStridesAtRunTime(plan, dynamic_table);
 	dynamic_table.images[0].table_mapping_offset = IR::RuntimeTableMapping;
+	auto widened_table = dynamic_table;
+	widened_table.images[0].table_capacity *= 2u;
+	Check(fallback.ok && fallback.specialization == widened_table &&
+	          IR::AlignResources(plan, table.snapshot, table.specialization, fallback.specialization, nullptr) == on,
+	      "the fallback table keeps a capacity tier of room and still serves the table dispatch");
+	fallback.specialization.images[0].table_capacity = dynamic_table.images[0].table_capacity;
 	Check(fallback.ok && fallback.specialization == dynamic_table &&
 	          !fallback.snapshot.graphics_image_banks.empty() &&
 	          fallback.snapshot.graphics_image_banks[0] == table.specialization.images[0].table_mapping_offset &&
