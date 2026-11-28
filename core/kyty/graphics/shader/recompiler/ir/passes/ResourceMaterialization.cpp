@@ -3016,6 +3016,11 @@ bool EmptyBuffersServe(const ResourcePlan& program, const ResourceSnapshot& snap
 	return served;
 }
 
+bool SharesModuleCode(const ResourcePlan& program, const ResourceSnapshot& snapshot,
+                      const ResourceSpecialization& requested, const ResourceSpecialization& candidate) {
+	return EmptyBuffersServe(program, snapshot, requested, candidate) || SameModuleCode(program, requested, candidate);
+}
+
 bool PopulatedBuffersCoverEmptySpecialization(const ResourcePlan& program, const ResourceSpecialization& empty,
                                               const ResourceSpecialization& populated) {
 	if (!SharesEmptyBuffers() || program.stage != ShaderType::Compute ||
