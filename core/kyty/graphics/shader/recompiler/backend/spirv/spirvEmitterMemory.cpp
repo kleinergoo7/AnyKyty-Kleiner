@@ -2983,22 +2983,22 @@ uint32_t EmitMirrorDwordAddress(EmitterState& state, uint32_t address, uint32_t 
 	const auto used = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAtomicLoad, u32, used, use, scope, relaxed);
 	const auto unused = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, used, bit), ConstantU32(state, 0));
-	EmitIfCondition(state, AndCondition(state, ready, unused), [&] {
-		state.builder.AddFunction(spv::OpAtomicOr, u32, state.builder.AllocateId(), use, scope, relaxed, bit);
+	const auto missed = AndCondition(state, valid, Unary(state, spv::OpLogicalNot, boolean, resident));
+	const auto offset = Binary(state, spv::OpISub, u64, address, LoadMirrorMetadata64(state, 8));
+	const auto inside = Binary(state, spv::OpULessThan, boolean, offset, LoadMirrorMetadata64(state, 16));
+	const auto faulted = AndCondition(state, missed, inside);
+	EmitIfCondition(state, Select(state, boolean, ready, unused, faulted), [&] {
+		const auto bitmap = Select(state, u32, ready, ConstantU32(state, BufferCache::USE_BITMAP_OFFSET / 4),
+		                           ConstantU32(state, BufferCache::FAULT_BITMAP_OFFSET / 4));
+		state.builder.AddFunction(spv::OpAtomicOr, u32, state.builder.AllocateId(),
+		                          FaultElementPointer(state, Binary(state, spv::OpIAdd, u32, bitmap, index)), scope, relaxed, bit);
 	});
-	const auto miss = [&](uint32_t offset) {
-		state.builder.AddFunction(spv::OpAtomicOr, u32, state.builder.AllocateId(), word(BufferCache::FAULT_BITMAP_OFFSET),
-		                          scope, relaxed, bit);
+	const auto guest_page = EmitValueOrDefaultIfCondition(state, faulted, u64, zero, [&] {
 		const auto guest = EmitGuestPageAddress(state, offset);
 		CountHostAccess(state, Select(state, u32, Binary(state, spv::OpINotEqual, boolean, guest, zero),
 		                              ConstantU32(state, 1), ConstantU32(state, 0)));
 		return guest;
-	};
-	const auto missed = AndCondition(state, valid, Unary(state, spv::OpLogicalNot, boolean, resident));
-	const auto offset = Binary(state, spv::OpISub, u64, address, LoadMirrorMetadata64(state, 8));
-	const auto inside = Binary(state, spv::OpULessThan, boolean, offset, LoadMirrorMetadata64(state, 16));
-	const auto guest_page = EmitValueOrDefaultIfCondition(state, AndCondition(state, missed, inside), u64, zero,
-	                                                      [&] { return miss(offset); });
+	});
 	const auto translated = Binary(state, spv::OpBitwiseOr, u64,
 	    Binary(state, spv::OpShiftLeftLogical, u64,
 	           Unary(state, spv::OpUConvert, u64, Binary(state, spv::OpShiftRightLogical, u32, entry, ConstantU32(state, BufferCache::RESIDENCY_BLOCKS))),
