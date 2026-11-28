@@ -270,6 +270,7 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
+	PreparedBindings& ComputeBindings(const ShaderStageRuntime& runtime);
 	void FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0);
 	void                           RebindImages(PreparedBindings& bindings);
@@ -645,7 +646,14 @@ private:
 	DrawTargets                           m_targets;
 	DrawTargets*                          m_draw_targets = &m_targets;
 	PipelineCache::Pipeline*              m_prepared_graphics_pipeline = nullptr;
-	PreparedBindings                     m_compute_bindings;
+	struct ComputeBindingSet {
+		PreparedBindings bindings;
+		const void*      program = nullptr;
+		uint64_t         key     = 0;
+		uint64_t         used    = 0;
+	};
+	std::array<ComputeBindingSet, 8>     m_compute_binding_sets;
+	uint64_t                             m_compute_binding_clock = 0;
 	std::shared_ptr<RayTracingCheck>     m_rt_check;
 	std::shared_ptr<WaveSplitCheck>      m_split_check;
 	std::shared_ptr<WaveSplitCheck>      m_generic_check;

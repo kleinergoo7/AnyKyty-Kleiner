@@ -2350,6 +2350,38 @@ void RenderExecutor::ResetBindings() {
 	}
 }
 
+PreparedBindings& RenderExecutor::ComputeBindings(const ShaderStageRuntime& runtime) {
+	const auto& images = runtime.resources->images;
+	uint64_t    key    = 0xcbf29ce484222325ull ^ images.size();
+	const auto  mix    = [&](const ShaderRecompiler::IR::DescriptorValue& value) {
+		for (const auto word: value.dwords) {
+			key = (key ^ word) * 0x100000001b3ull;
+		}
+	};
+	const size_t step = std::max<size_t>(images.size() / 8u, 1u);
+	for (size_t i = 0; i < images.size(); i += step) {
+		mix(images[i]);
+	}
+	if (!images.empty()) {
+		mix(images.back());
+	}
+	const void* program = &runtime.module->info;
+	auto*       chosen  = &m_compute_binding_sets.front();
+	for (auto& set: m_compute_binding_sets) {
+		if (set.program == program && set.key == key) {
+			chosen = &set;
+			break;
+		}
+		if (set.used < chosen->used) {
+			chosen = &set;
+		}
+	}
+	chosen->program = program;
+	chosen->key     = key;
+	chosen->used    = ++m_compute_binding_clock;
+	return chosen->bindings;
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
