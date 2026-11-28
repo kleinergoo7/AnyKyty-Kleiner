@@ -451,11 +451,13 @@ private:
 		bool                                 valid = false;
 		vk::DescriptorSet                    slot_set;
 		bool                                 slot_set_current = false;
+		uint64_t                             slot_set_descriptors = 0;
 		struct RingSet {
 			vk::DescriptorSet       set;
 			vk::DescriptorSetLayout layout;
 			uint64_t                tick    = 0;
 			uint64_t                version = 0;
+			uint64_t                descriptors = 0;
 		};
 		std::vector<RingSet>                 ring;
 		uint64_t                             slot_version   = 1;
@@ -482,6 +484,7 @@ private:
 	                     TableBindingState& state, PreparedBindings& prepared, uint64_t stamp);
 	void DropUnusedTableElements(TableBindingState& state, PreparedBindings& prepared);
 	void FinishTableBindings(TableBindingState& state, const PreparedBindings& prepared);
+	[[nodiscard]] static size_t TableStateBytes(const TableBindingState& state);
 	void UnpinTableBindings(TableBindingState& state);
 	void RebindReusedTables(PreparedBindings& prepared);
 
@@ -673,8 +676,10 @@ private:
 	size_t                                m_table_element_count = 0;
 	TableStats                            m_table_stats;
 	uint64_t                              m_table_prepare_stamp   = 0;
+	uint64_t                              m_table_reset_stamp     = 0;
 	std::vector<vk::DescriptorImageInfo>  m_table_image_infos;
 	std::unordered_map<const void*, TableBindingState> m_table_states;
+	size_t                                              m_table_state_bytes = 0;
 	std::vector<std::pair<uint64_t, uint64_t>>         m_table_changes;
 	std::vector<TableBindingState::PageSpan>           m_table_spans;
 	std::vector<uint32_t>                              m_table_remap;

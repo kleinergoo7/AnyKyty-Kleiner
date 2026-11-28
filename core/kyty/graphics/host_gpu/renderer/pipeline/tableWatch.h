@@ -117,6 +117,14 @@ public:
 
 	[[nodiscard]] size_t Pending() const noexcept { return m_pending.size(); }
 
+	[[nodiscard]] size_t Bytes() const noexcept {
+		constexpr size_t MapNodeBytes = sizeof(std::pair<const uint32_t, uint32_t>) + 2 * sizeof(void*);
+		return (m_heads.size() + m_slots.size()) * MapNodeBytes +
+		       (m_heads.bucket_count() + m_slots.bucket_count()) * sizeof(void*) + m_next.capacity() * sizeof(uint32_t) +
+		       m_watched.capacity() * sizeof(uint32_t) + m_considered.capacity() * sizeof(uint64_t) +
+		       m_pending.capacity() * sizeof(uint32_t);
+	}
+
 private:
 	void Unwatch(uint32_t element) {
 		const auto image = m_watched[element];

@@ -142,6 +142,7 @@ bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<co
 bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs);
 [[nodiscard]] uint64_t BackingFileBlocks();
+[[nodiscard]] bool     TryGetBackingFileBlocks(uint64_t& guest, uint64_t& direct);
 bool DiscardBacking(uint64_t address, uint64_t size);
 bool                   TryReadGpuCleanBacking(uint64_t vaddr, void* data, uint64_t size);
 [[nodiscard]] bool     GuestRangeWatched(uint64_t vaddr, uint64_t size);

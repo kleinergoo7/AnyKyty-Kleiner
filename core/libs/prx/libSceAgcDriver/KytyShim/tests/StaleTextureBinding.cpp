@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -14,11 +15,14 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <fstream>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -262,6 +266,122 @@ void CheckComputeBindingSets(GraphicContext& graphics, uint64_t base) {
 	        "compute binding sets: a set taken over by another program kept the capacity of a large image array");
 }
 
+uint64_t ResidentBytes() {
+	std::ifstream statm("/proc/self/statm");
+	uint64_t      size     = 0;
+	uint64_t      resident = 0;
+	statm >> size >> resident;
+	return resident * 4096u;
+}
+
+void CheckTableStateBudget(GraphicContext& graphics, uint64_t base) {
+	namespace IR = ShaderRecompiler::IR;
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& executor  = renderer.GetRenderExecutor();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	constexpr uint32_t Programs = 24;
+	constexpr uint32_t Capacity = 65536;
+	constexpr uint32_t Rounds   = 6;
+	constexpr uint32_t Others   = 300;
+	auto               root     = SampledImage();
+	root.table                  = 0;
+	root.table_capacity         = Capacity;
+	root.table_descriptor_base  = 1;
+	root.descriptor_index       = 0;
+	const auto kind             = *IR::DescriptorBindingForImage(root);
+	const auto descriptors      = root.table_descriptor_base + root.table_capacity;
+	const vk::DescriptorSetLayoutBinding binding {IR::NativeBinding(ShaderType::Compute, kind),
+	                                              vk::DescriptorType::eSampledImage, descriptors,
+	                                              vk::ShaderStageFlagBits::eCompute};
+	const auto set_layout = graphics.device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &binding});
+	Require(set_layout.result == vk::Result::eSuccess, "table state budget: descriptor set layout");
+	DescriptorHeap::RegisterLayout(set_layout.value, std::span(&binding, 1u));
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 1u, .pSetLayouts = &set_layout.value});
+	Require(layout.result == vk::Result::eSuccess, "table state budget: pipeline layout");
+	const PipelineCache::Pipeline pipeline {.pipeline_layout       = layout.value,
+	                                        .descriptor_set_layout = set_layout.value,
+	                                        .push_stages           = vk::ShaderStageFlagBits::eCompute};
+
+	auto&              heap        = renderer.GetDescriptorHeap();
+	constexpr uint32_t Pools       = 16;
+	const auto         before_sets = ResidentBytes();
+	std::vector<vk::DescriptorSet> sets;
+	for (uint32_t i = 0; i < Pools; ++i) sets.push_back(heap.CommitPersistent(set_layout.value));
+	const auto after_sets = ResidentBytes();
+	for (const auto set: sets) heap.ReleasePersistent(set);
+	const auto per_descriptor =
+	    after_sets > before_sets ? static_cast<double>(after_sets - before_sets) / (Pools * double {descriptors}) : 0.0;
+
+	const IR::DescriptorValue        null_value {.dword_count = 8};
+	std::vector<IR::DescriptorValue> slots(Capacity, null_value);
+	for (uint32_t slot = 1; slot < Capacity; ++slot) {
+		slots[slot] = LinearTexture(base + uint64_t {slot % 4u} * Width * Height * 4u, 0);
+	}
+	std::vector<std::unique_ptr<ShaderModule>> modules;
+	std::vector<IR::ResourceSnapshot>          snapshots;
+	snapshots.reserve(Programs);
+	for (uint32_t program = 0; program < Programs; ++program) {
+		auto module                                                        = std::make_unique<ShaderModule>();
+		module->info.stage                                                 = ShaderType::Compute;
+		module->info.info.images.push_back(root);
+		module->info.bindings.descriptor_counts[static_cast<size_t>(kind)] = descriptors;
+		module->info.bindings.descriptor_mask                              = uint64_t {1} << static_cast<size_t>(kind);
+		modules.push_back(std::move(module));
+		snapshots.push_back({.images       = {null_value},
+		                     .image_tables = {std::make_shared<IR::ImageTableSnapshot>(
+		                         IR::ImageTableSnapshot {.slots = slots, .slots_id = program + 1u})}});
+	}
+	ShaderModule plain;
+	plain.info.stage = ShaderType::Compute;
+	plain.info.info.images.push_back(SampledImage());
+	const IR::ResourceSnapshot     plain_snapshot {.images = {LinearTexture(base, 0)}};
+	const ShaderStageRuntime       plain_stage {&plain, &plain_snapshot};
+	PreparedBindings               plain_prepared;
+	std::vector<PreparedBindings>  prepared(Programs);
+	uint64_t                       reused   = 0;
+	uint64_t                       measured = 0;
+	std::vector<size_t>            kept;
+	for (uint32_t round = 0; round < Rounds; ++round) {
+		for (uint32_t program = 0; program < Programs; ++program) {
+			RenderExecutorTestAccess::Reset(executor);
+			executor.PrepareBindings(ShaderStageRuntime {modules[program].get(), &snapshots[program]}, prepared[program]);
+			if (round >= 2) {
+				++measured;
+				reused += prepared[program].tables_reused ? 1u : 0u;
+			}
+			executor.RebindImages(prepared[program]);
+			std::array stages {&prepared[program]};
+			executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipeline, stages);
+			if ((program + 1u) % 8u == 0u) scheduler.Wait(scheduler.CurrentTick());
+		}
+		for (uint32_t i = 0; i < Others; ++i) {
+			RenderExecutorTestAccess::Reset(executor);
+			executor.PrepareBindings(plain_stage, plain_prepared);
+		}
+		kept.push_back(RenderExecutorTestAccess::TableStates(executor));
+	}
+	RenderExecutorTestAccess::Reset(executor);
+	scheduler.Wait(scheduler.CurrentTick());
+	std::string rounds;
+	for (const auto states: kept) rounds += (rounds.empty() ? "" : ",") + std::to_string(states);
+	std::printf("kyty_shim_stale_texture_binding: table state budget: %llu of %llu preparations reused their table state, "
+	            "states kept after each round %s; a persistent set of %u descriptors adds %.1f resident bytes per "
+	            "descriptor\n",
+	            static_cast<unsigned long long>(reused), static_cast<unsigned long long>(measured), rounds.c_str(),
+	            descriptors, per_descriptor);
+	std::fflush(stdout);
+	const auto bytes = RenderExecutorTestAccess::TableStateBytesTotal(executor);
+	std::printf("kyty_shim_stale_texture_binding: table state budget: %.1f MiB kept of a 256 MiB ceiling\n",
+	            static_cast<double>(bytes) / double {1u << 20u});
+	Require(bytes <= (size_t {256} << 20u), "table state budget: the retained table states passed the 256 MiB ceiling");
+	graphics.device.destroyPipelineLayout(layout.value);
+	graphics.device.destroyDescriptorSetLayout(set_layout.value);
+}
+
 }
 
 extern "C" int RunKytyStaleTextureBindingTest() {
@@ -300,6 +420,11 @@ extern "C" int RunKytyStaleTextureBindingTest() {
 	}
 	try {
 		CheckKeptDescription(gpu.graphics, address + CaseBytes / 4);
+	} catch (const std::exception& error) {
+		failure += failure.empty() ? error.what() : std::string("; ") + error.what();
+	}
+	try {
+		CheckTableStateBudget(gpu.graphics, address + CaseBytes / 4);
 	} catch (const std::exception& error) {
 		failure += failure.empty() ? error.what() : std::string("; ") + error.what();
 	}

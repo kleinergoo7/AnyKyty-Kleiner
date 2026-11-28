@@ -23,6 +23,7 @@ public:
 
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
 	[[nodiscard]] vk::DescriptorSet CommitPersistent(vk::DescriptorSetLayout layout);
+	[[nodiscard]] uint64_t          LayoutDescriptors(vk::DescriptorSetLayout layout);
 	void ReleasePersistent(vk::DescriptorSet set);
 	void TrimCompletedPools();
 
