@@ -33,9 +33,9 @@ inline constexpr LaneSpills NoLaneSpills {};
 class Translator {
 public:
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
-	           const LaneSpills& lane_spills, bool flush_f32_inputs, bool graphics_compute)
+	           const LaneSpills& lane_spills, bool flush_f32_inputs, bool compute)
 	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
-	      flush_f32_inputs(flush_f32_inputs), graphics_compute(graphics_compute) {}
+	      flush_f32_inputs(flush_f32_inputs), compute(compute) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	std::optional<uint32_t> runtime_word;
@@ -294,7 +294,7 @@ private:
 	uint32_t          current_vector_limit = 1;
 	const LaneSpills& lane_spills;
 	bool              flush_f32_inputs;
-	bool              graphics_compute;
+	bool              compute;
 };
 
 }

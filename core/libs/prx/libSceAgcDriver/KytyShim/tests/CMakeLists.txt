@@ -101,6 +101,14 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_image_atomic_formats kyty_shim_image_atomic_bindings PROPERTIES TIMEOUT 20)
 endif()
 
+find_package(Threads REQUIRED)
+add_test_executable(kyty_shim_readback_publication_tests ${CMAKE_CURRENT_SOURCE_DIR}/ReadbackPublication.cpp)
+configure_host_test_executable(kyty_shim_readback_publication_tests)
+target_include_directories(kyty_shim_readback_publication_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
+target_link_libraries(kyty_shim_readback_publication_tests PRIVATE Threads::Threads)
+add_test(NAME kyty_shim_readback_publication COMMAND kyty_shim_readback_publication_tests)
+set_tests_properties(kyty_shim_readback_publication PROPERTIES TIMEOUT 20)
+
 add_test_executable(kyty_shim_replay_sampling_tests ${CMAKE_CURRENT_SOURCE_DIR}/ReplaySampling.cpp)
 configure_host_test_executable(kyty_shim_replay_sampling_tests)
 target_include_directories(kyty_shim_replay_sampling_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../tools)
@@ -393,6 +401,13 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         set_tests_properties(kyty_shim_indirect_dispatch_dimensions PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
                 ENVIRONMENT "KYTY_GPU_PIPELINE=0"
                 PASS_REGULAR_EXPRESSION "kyty_shim_indirect_dispatch_dimensions: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+        target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/SubmitAhead.cpp)
+        add_test_executable(kyty_shim_submit_ahead_tests ${CMAKE_CURRENT_SOURCE_DIR}/SubmitAheadMain.cpp)
+        configure_host_test_executable(kyty_shim_submit_ahead_tests)
+        target_link_libraries(kyty_shim_submit_ahead_tests PRIVATE libSceAgcDriver libkernel libc)
+        add_test(NAME kyty_shim_submit_ahead COMMAND kyty_shim_submit_ahead_tests)
+        set_tests_properties(kyty_shim_submit_ahead PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+                PASS_REGULAR_EXPRESSION "kyty_shim_submit_ahead: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     endif()
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapLayoutLimits.cpp)
     add_test_executable(kyty_shim_image_heap_layout_limits_tests ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapLayoutLimitsMain.cpp)
@@ -431,6 +446,11 @@ configure_host_test_executable(kyty_shim_shader_cache_policy_tests)
 target_include_directories(kyty_shim_shader_cache_policy_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 add_test(NAME kyty_shim_shader_cache_policy COMMAND kyty_shim_shader_cache_policy_tests)
 set_tests_properties(kyty_shim_shader_cache_policy PROPERTIES TIMEOUT 20)
+
+add_test(NAME kyty_shim_shader_store_sources COMMAND "${CMAKE_COMMAND}"
+        "-DCHECK=${CMAKE_SOURCE_DIR}/core/kyty/cmake/check_shader_store_sources.cmake"
+        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/shader_store_sources" -P "${CMAKE_CURRENT_SOURCE_DIR}/ShaderStoreSources.cmake")
+set_tests_properties(kyty_shim_shader_store_sources PROPERTIES TIMEOUT 20)
 
 if(NOT ANYPS5_KYTY_DLL)
     add_test_executable(kyty_shim_shader_store_encode_tests ${CMAKE_CURRENT_SOURCE_DIR}/ShaderStoreEncode.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)

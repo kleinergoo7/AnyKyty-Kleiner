@@ -8,6 +8,7 @@
 
 #include "graphics/host_gpu/driverMemoryReport.h"
 #include "graphics/host_gpu/memoryTelemetry.h"
+#include "graphics/host_gpu/localMemoryBudget.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -20,6 +21,10 @@
 #include <vk_mem_alloc.h>
 
 namespace Libs::Graphics {
+
+namespace ShaderRecompiler::Spirv {
+enum class FloatMinMax : uint8_t;
+}
 
 struct VulkanImage;
 
@@ -92,7 +97,9 @@ struct GraphicContext {
 	uint32_t                           max_push_descriptors                  = 0;
 	uint32_t                           device_clock_period_ps                = 0;
 	vk::DescriptorSetLayout            image_heap_layout                     = nullptr;
-	Common::Mutex                      queue_mutex;
+	mutable Common::Mutex              queue_mutex;
+	mutable std::once_flag              float_min_max_once;
+	mutable ShaderRecompiler::Spirv::FloatMinMax float_min_max {};
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
 	vk::Queue                          readback_queue  = nullptr;
@@ -182,7 +189,7 @@ struct GraphicContext {
 		const auto reserve = std::min<uint64_t>(share(15), 2ull << 30u);
 		return share(low ? 80 : 85) - reserve;
 	}
-	[[nodiscard]] HeapUsage GetLocalMemoryUsage() const;
+	[[nodiscard]] LocalMemorySample GetLocalMemoryUsage() const;
 	[[nodiscard]] bool      LocalMemoryCrowded() const;
 	[[nodiscard]] uint64_t  LocalBlockSpace() const;
 	[[nodiscard]] uint32_t GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const;
@@ -198,6 +205,7 @@ struct GraphicContext {
 
 private:
 	friend struct VramBudgetTestAccess;
+	LocalMemoryBudget m_local_memory_budget;
 	bool     m_memory_override_enabled = false;
 	uint64_t m_memory_budget_override  = 0;
 	uint64_t m_memory_usage_override   = 0;

@@ -457,6 +457,128 @@ void MixedComputeTables(const Plan& program) {
 	}
 }
 
+IR::ResourcePlan TwoTablePlan() {
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	auto& sampler_words             = plan.descriptor_sources.emplace_back();
+	sampler_words.dword_count       = 4;
+	sampler_words.dwords[0]         = IR::Value(0x80000012u);
+	for (uint32_t i = 1; i < 4; ++i) sampler_words.dwords[i] = IR::Value(0u);
+	IR::SamplerResource sampler;
+	sampler.source = 0;
+	plan.info.samplers.push_back(sampler);
+	for (uint32_t t = 0; t < 2; ++t) {
+		const auto table_source = static_cast<uint32_t>(plan.descriptor_sources.size());
+		auto&      table        = plan.descriptor_sources.emplace_back();
+		table.dword_count       = 4;
+		for (uint32_t i = 0; i < 4; ++i) {
+			auto& word = plan.value_storage.emplace_back(IR::ValueOpcode::GetUserData);
+			word.SetArg(0, IR::Value(static_cast<IR::ScalarReg>(t * 4u + i)));
+			table.dwords[i] = IR::Value(&word);
+		}
+		auto& array               = plan.descriptor_sources.emplace_back();
+		array.dword_count         = 8;
+		array.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
+		    .table_source = table_source, .table_mask = 0x1fffffu, .table_array = true};
+		IR::ImageResource image;
+		image.resource_class = IR::ImageResourceClass::Sampled;
+		image.read           = true;
+		image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		image.source         = table_source + 1u;
+		plan.info.sampled_pairs.push_back({.image = static_cast<uint32_t>(plan.info.images.size()), .sampler = 0u});
+		plan.info.images.push_back(image);
+	}
+	IR::CompileSrtWalker(plan);
+	return plan;
+}
+
+struct OneHeapRoot final: IR::ImageHeapSource {
+	std::vector<IR::DescriptorValue> kinds;
+	uint32_t                         accepted = 0;
+
+	bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) override {
+		if (!request.table || accepted++ != 0) return false;
+		view.slots      = 0x300000000ull;
+		view.slot_count = TableEntries;
+		view.kinds      = kinds;
+		return true;
+	}
+};
+
+bool PointsAtTable(const Candidates& dispatch, uint32_t image) {
+	const auto& spec = dispatch.specialization.images;
+	if (image >= spec.size() || spec[image].table >= dispatch.snapshot.image_tables.size() ||
+	    dispatch.snapshot.graphics_image_banks.size() <= image) return false;
+	const auto& map  = dispatch.snapshot.image_tables[spec[image].table]->mapping;
+	const auto  base = dispatch.snapshot.graphics_image_banks[image];
+	return base <= dispatch.snapshot.flattened_srt.size() && map.size() <= dispatch.snapshot.flattened_srt.size() - base &&
+	       std::equal(map.begin(), map.end(), dispatch.snapshot.flattened_srt.begin() + base);
+}
+
+void TablePositionsAtRunTime(const Plan& program) {
+	const auto plan = TwoTablePlan();
+	std::array<uint32_t, TableEntries> addresses {};
+	for (uint32_t i = 0; i < TableEntries; ++i) addresses[i] = TextureAddress(i);
+	FillTable(addresses, {});
+	const auto dispatch = [&](uint32_t first_entries, IR::ImageHeapSource* heap) {
+		std::array<uint32_t, 8> user {};
+		const auto first  = MakeSharp(TableAddress, first_entries * 32u, 3);
+		const auto second = MakeSharp(TableAddress, 2u * 32u, 3);
+		std::copy(first.begin(), first.end(), user.begin());
+		std::copy(second.begin(), second.end(), user.begin() + 4);
+		const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadTable, .image_heap = heap};
+		Candidates result;
+		result.ok = IR::MaterializeResources(plan, runtime, result.snapshot, result.specialization);
+		return result;
+	};
+	OneHeapRoot refusing;
+	refusing.accepted = 1;
+	constexpr uint32_t LongTable = 5000u;
+	const auto wide   = dispatch(LongTable, &refusing);
+	const auto narrow = dispatch(3u, &refusing);
+	Check(wide.ok && narrow.ok && wide.specialization.images.size() == 2 && narrow.specialization.images.size() == 2 &&
+	          wide.specialization.images[1].table_capacity != 0 && narrow.specialization.images[1].table_capacity != 0,
+	      "two image tables without a dense root materialize as tables");
+	if (!wide.ok || !narrow.ok || wide.specialization.images.size() != 2 || narrow.specialization.images.size() != 2) return;
+	Check(wide.specialization == narrow.specialization, "tables of other lengths keep the variant");
+	Check(wide.specialization.images[0].table_mapping_offset == IR::RuntimeTableMapping &&
+	          wide.specialization.images[1].table_mapping_offset == IR::RuntimeTableMapping,
+	      "both tables read their position at run time");
+	Check(PointsAtTable(wide, 0) && PointsAtTable(wide, 1) && PointsAtTable(narrow, 0) && PointsAtTable(narrow, 1),
+	      "the shader data points at each live table");
+	Check(wide.snapshot.graphics_image_banks.size() >= 2 && narrow.snapshot.graphics_image_banks.size() >= 2 &&
+	          wide.snapshot.graphics_image_banks != narrow.snapshot.graphics_image_banks,
+	      "a table moves in the flattened SRT");
+
+	auto historical = wide.specialization;
+	historical.images[0].table_mapping_offset = wide.snapshot.graphics_image_banks[0];
+	historical.images[1].table_mapping_offset = wide.snapshot.graphics_image_banks[1];
+	const auto loaded = Reload({Recipe(program, historical)});
+	Check(loaded.size() == 1 && loaded.front().specialization == narrow.specialization,
+	      "a recipe recorded with fixed table positions reads back as the variant of a moved table");
+
+	OneHeapRoot heap;
+	heap.kinds.push_back(TextureAt(TextureAddress(0), false));
+	const auto mixed = dispatch(LongTable, &heap);
+	OneHeapRoot narrow_heap;
+	narrow_heap.kinds = heap.kinds;
+	const auto mixed_narrow = dispatch(3u, &narrow_heap);
+	const auto heap_root = [](const Candidates& c) {
+		return std::ranges::any_of(c.specialization.images, [](const auto& image) { return image.heap; });
+	};
+	Check(mixed.ok && mixed_narrow.ok && heap_root(mixed) && heap_root(mixed_narrow),
+	      "one table goes to the image heap");
+	if (!mixed.ok || !mixed_narrow.ok || !heap_root(mixed)) return;
+	const auto table = std::ranges::find_if(mixed.specialization.images, [](const auto& image) { return image.table_capacity != 0; });
+	Check(table != mixed.specialization.images.end() && table->table_mapping_offset == IR::RuntimeTableMapping,
+	      "a table beside a heap root reads its position at run time");
+	if (table == mixed.specialization.images.end()) return;
+	const auto index = static_cast<uint32_t>(table - mixed.specialization.images.begin());
+	Check(PointsAtTable(mixed, index) && PointsAtTable(mixed_narrow, index), "the shader data points at the table beside the heap");
+}
+
 void GenericGraphics() {
 	IR::ResourcePlan plan;
 	plan.stage                      = ShaderType::Pixel;
@@ -815,6 +937,7 @@ int main() {
 
 	CandidateOrder(program);
 	MixedComputeTables(program);
+	TablePositionsAtRunTime(program);
 	FallbackBufferForms();
 	FallbackOnce();
 

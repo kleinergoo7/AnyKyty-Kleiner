@@ -70,8 +70,7 @@ void CheckComputeQueueKeys() {
 		code[0] = instruction;
 		ShaderMapUserData(regs.cs_regs.data_addr, {.type = Prospero::ShaderBinaryType::kCs,
 		                                          .code_size_bytes = sizeof(code)});
-		const bool shared = instruction == 0xbf800000u;
-		Check((key(false, false) == key(true, false)) == shared, "compute queue dependence of the program key");
+		Check(key(false, false) == key(true, false), "the compute queue stays out of the program key");
 		Check(key(false, false) != key(false, true), "indirect dispatch keeps its own program key");
 	}
 }
@@ -285,12 +284,15 @@ void CheckImageTableWidths(IR::ResourcePlan& plan, const IR::SrtRuntime& runtime
 		if (image.table >= output.snapshot.image_tables.size()) return false;
 		const auto& table = *output.snapshot.image_tables[image.table];
 		const std::vector<uint32_t> expected = short_view ? std::vector<uint32_t>{3,1,1,0} : std::vector<uint32_t>{3,0,1,2};
+		const auto& banks = output.snapshot.graphics_image_banks;
+		if (image.table_mapping_offset != IR::RuntimeTableMapping || root >= banks.size()) return false;
+		const auto at = banks[root];
 		return table.mapping == expected && table.slots.size() == (short_view ? 2u : 3u) &&
 		       SameTexture(table.slots[1], short_view ? base : both) &&
 		       (short_view || SameTexture(table.slots[2], long_only)) &&
 		       table.raw.size() == 24 && table.raw[4] == short_only[4] && table.raw[15] == both[7] &&
-		       image.table_mapping_offset + expected.size() <= output.snapshot.flattened_srt.size() &&
-		       std::equal(expected.begin(), expected.end(), output.snapshot.flattened_srt.begin() + image.table_mapping_offset);
+		       at + expected.size() <= output.snapshot.flattened_srt.size() &&
+		       std::equal(expected.begin(), expected.end(), output.snapshot.flattened_srt.begin() + at);
 	};
 	heap.allow_direct = false;
 	heap.allow_rebind = true;
@@ -337,6 +339,72 @@ void CheckImageTableWidths(IR::ResourcePlan& plan, const IR::SrtRuntime& runtime
 	}
 }
 
+void CheckTableBankLayout() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> user_data(16, 0u);
+	const std::vector<uint32_t> code(LoopWords.begin(), LoopWords.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x9e2u;
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "the bank fixture has one image read through a descriptor table");
+		return;
+	}
+	auto& indirect         = *plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect.table_source  = plan.info.buffers.front().source;
+	indirect.table_array   = true;
+	indirect.table_mask    = 0x7fu;
+	indirect.table_offset  = 0;
+	translated.program.descriptor_sources = plan.descriptor_sources;
+	const auto a = MakeTexture(TextureA, Format8888);
+	const auto b = MakeTexture(TextureB, Format8888);
+	std::fill_n(g_guest, GuestBytes / 4u, 0u);
+	for (uint32_t i = 0; i < a.size(); ++i) {
+		Poke(TableAddress + i * 4u, a[i]);
+		Poke(TableAddress + 32u + i * 4u, b[i]);
+	}
+	std::array<uint32_t, 16> user {};
+	user[0] = user[4] = static_cast<uint32_t>(TableAddress);
+	user[1] = user[5] = static_cast<uint32_t>(TableAddress >> 32u);
+	user[2] = 3;
+	user[6] = 96;
+	user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	TestImageHeap heap;
+	const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &heap};
+	Materialized table;
+	table.ok = IR::MaterializeResources(plan, runtime, table.snapshot, table.specialization);
+	const auto& banks = table.snapshot.graphics_image_banks;
+	Check(table.ok && table.specialization.images.size() == 1 && table.specialization.images[0].table_capacity != 0 &&
+	          table.specialization.images[0].table_mapping_offset == IR::RuntimeTableMapping && banks.size() == 1,
+	      "a table without a dense root reads its position at run time");
+	if (!table.ok || banks.size() != 1 || table.snapshot.image_tables.size() != 1) return;
+	const auto& map = table.snapshot.image_tables.front()->mapping;
+	Check(banks[0] <= table.snapshot.flattened_srt.size() && map.size() <= table.snapshot.flattened_srt.size() - banks[0] &&
+	          std::equal(map.begin(), map.end(), table.snapshot.flattened_srt.begin() + banks[0]),
+	      "the table position points at the live table entries");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, table.specialization, 0);
+	const auto& bindings = compiled.program.bindings;
+	Check(!compiled.spirv.empty() && bindings.image_bank_count == banks.size(),
+	      "the module reads exactly the table positions the dispatch writes");
+	Check(bindings.image_bank_count == 0 ||
+	          bindings.ImageBankDword() + bindings.image_bank_count <= bindings.ShaderDataDwords(),
+	      "the table positions sit inside the shader data");
+}
+
 void RebindTableAndHeap(bool on) {
 	auto fixture = Translate();
 	auto& plan = fixture.plan;
@@ -378,7 +446,10 @@ void RebindTableAndHeap(bool on) {
 	fallback.ok = IR::MaterializeFallbackResources(plan, runtime, fallback.snapshot, fallback.specialization);
 	auto dynamic_table = table.specialization;
 	IR::ReadStridesAtRunTime(plan, dynamic_table);
-	dynamic_table.images[0].table_mapping_offset = IR::RuntimeTableMapping;
+	Check(table.specialization.images[0].table_mapping_offset == IR::RuntimeTableMapping &&
+	          !table.snapshot.graphics_image_banks.empty(),
+	      "the natural table reads its position at run time");
+	if (table.snapshot.graphics_image_banks.empty()) return;
 	auto widened_table = dynamic_table;
 	widened_table.images[0].table_capacity *= 2u;
 	Check(fallback.ok && fallback.specialization == widened_table &&
@@ -394,15 +465,15 @@ void RebindTableAndHeap(bool on) {
 	fallback.specialization.images[0].table_capacity = dynamic_table.images[0].table_capacity;
 	Check(fallback.ok && fallback.specialization == dynamic_table &&
 	          !fallback.snapshot.graphics_image_banks.empty() &&
-	          fallback.snapshot.graphics_image_banks[0] == table.specialization.images[0].table_mapping_offset &&
+	          fallback.snapshot.graphics_image_banks[0] == table.snapshot.graphics_image_banks[0] &&
 	          fallback.snapshot.flattened_srt == table.snapshot.flattened_srt && fallback.snapshot.image_tables.size() == 1,
 	      "a materialization that avoids the heap takes the table form while the heap accepts the view");
 	auto shifted = table;
-	shifted.specialization.images[0].table_mapping_offset += 4;
+	shifted.snapshot.graphics_image_banks[0] += 4;
 	shifted.snapshot.flattened_srt.insert(shifted.snapshot.flattened_srt.begin(), 4, 0);
 	IR::ResourceSnapshot bound;
 	Check(IR::AlignResources(plan, shifted.snapshot, shifted.specialization, dynamic_table, &bound) == on &&
-	          (!on || (bound.graphics_image_banks.at(0) == shifted.specialization.images[0].table_mapping_offset &&
+	          (!on || (bound.graphics_image_banks.at(0) == shifted.snapshot.graphics_image_banks[0] &&
 	                   bound.flattened_srt == shifted.snapshot.flattened_srt)),
 	      "the prepared table binds the current mapping offset");
 	Check(table.snapshot.image_tables.size() == 1 && native_heap.snapshot.image_tables.empty(),
@@ -615,6 +686,7 @@ int main() {
 	}
 	CheckComputeQueueKeys();
 	Generic(on);
+	CheckTableBankLayout();
 	RebindTableAndHeap(on);
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);

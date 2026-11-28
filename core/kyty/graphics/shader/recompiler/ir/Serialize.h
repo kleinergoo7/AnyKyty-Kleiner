@@ -50,6 +50,7 @@ struct Reader {
 	bool                     shader_info_has_indexed_buffer_reads = true;
 	bool                     shader_info_has_extended_resources = true;
 	bool                     shader_info_has_ray_query_header_programs = true;
+	bool                     shader_info_has_queue_reads = true;
 
 	void Raw(void* data, size_t size) {
 		ok = ok && size <= bytes.size();
@@ -222,7 +223,7 @@ template <class Stream, Is<ShaderInfo> Object>
 void Io(Stream& io, Object& object) {
 	auto& [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z,
 	       relative_vgprs, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X,
-	       Y, Z, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, extra_sources, indexed_buffer_reads] = object;
+	       Y, Z, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, extra_sources, indexed_buffer_reads, reads_queue_id] = object;
 	IoAll(io, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z);
 	if constexpr (requires { io.shader_info_has_relative_vgprs; }) {
 		if (io.shader_info_has_relative_vgprs) IoAll(io, relative_vgprs);
@@ -245,6 +246,12 @@ void Io(Stream& io, Object& object) {
 		else if constexpr (Reading<Stream>) indexed_buffer_reads.clear();
 	} else {
 		IoAll(io, indexed_buffer_reads);
+	}
+	if constexpr (requires { io.shader_info_has_queue_reads; }) {
+		if (io.shader_info_has_queue_reads) IoAll(io, reads_queue_id);
+		else if constexpr (Reading<Stream>) reads_queue_id = false;
+	} else {
+		IoAll(io, reads_queue_id);
 	}
 }
 KYTY_IO_FIELDS(DescriptorSource::IndirectDescriptor::SelectorRead::CountedRows, a, b)
