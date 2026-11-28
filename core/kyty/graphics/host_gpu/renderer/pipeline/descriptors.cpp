@@ -1001,11 +1001,17 @@ bool RenderExecutor::ReuseTextureLookup(TextureDescDerivation& derived, TextureB
 	}
 	image->tick_accessed_last = texture_cache.m_gc_tick;
 	texture_cache.TouchImage(*image);
-	binding.image_id     = found.image.id;
-	binding.image_serial = found.image.serial;
-	binding.image_view   = found.view;
-	binding.desc         = found.desc;
-	binding.layout       = vk::ImageLayout::eUndefined;
+	if (binding.copied_from != &derived || binding.copied_revision != found.revision ||
+	    binding.image_id != found.image.id || binding.image_serial != found.image.serial ||
+	    binding.image_view != found.view) {
+		binding.image_id        = found.image.id;
+		binding.image_serial    = found.image.serial;
+		binding.image_view      = found.view;
+		binding.desc            = found.desc;
+		binding.copied_from     = &derived;
+		binding.copied_revision = found.revision;
+	}
+	binding.layout = vk::ImageLayout::eUndefined;
 	binding.mip_views.clear();
 	binding.lookup = &derived;
 	binding.reused = true;
@@ -2344,6 +2350,38 @@ void RenderExecutor::ResetBindings() {
 	}
 }
 
+PreparedBindings& RenderExecutor::ComputeBindings(const ShaderStageRuntime& runtime) {
+	const auto& images = runtime.resources->images;
+	uint64_t    key    = 0xcbf29ce484222325ull ^ images.size();
+	const auto  mix    = [&](const ShaderRecompiler::IR::DescriptorValue& value) {
+		for (const auto word: value.dwords) {
+			key = (key ^ word) * 0x100000001b3ull;
+		}
+	};
+	const size_t step = std::max<size_t>(images.size() / 8u, 1u);
+	for (size_t i = 0; i < images.size(); i += step) {
+		mix(images[i]);
+	}
+	if (!images.empty()) {
+		mix(images.back());
+	}
+	const void* program = &runtime.module->info;
+	auto*       chosen  = &m_compute_binding_sets.front();
+	for (auto& set: m_compute_binding_sets) {
+		if (set.program == program && set.key == key) {
+			chosen = &set;
+			break;
+		}
+		if (set.used < chosen->used) {
+			chosen = &set;
+		}
+	}
+	chosen->program = program;
+	chosen->key     = key;
+	chosen->used    = ++m_compute_binding_clock;
+	return chosen->bindings;
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -2614,8 +2652,9 @@ void RenderExecutor::PrepareBindingsFromTemplate(const ShaderStageRuntime& runti
 		if (!binding.mip_views.empty()) {
 			binding.mip_views.clear();
 		}
-		binding.lookup = nullptr;
-		binding.reused = true;
+		binding.lookup      = nullptr;
+		binding.copied_from = nullptr;
+		binding.reused      = true;
 		if (source.image_id) {
 			prepared.template_images |= uint64_t {1} << i;
 			binding.desc.type = source.desc.type;
@@ -3168,7 +3207,10 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			found.view            = binding.image_view;
 			found.image_set_epoch = texture_cache.ImageSetEpoch();
 			found.state           = ImageLookupState::Of(binding.image_id, image);
+			found.revision        = ++m_texture_lookup_revision;
 			found.valid           = true;
+			binding.copied_from     = binding.lookup;
+			binding.copied_revision = found.revision;
 		}
 		binding.lookup = nullptr;
 		binding.reused = false;

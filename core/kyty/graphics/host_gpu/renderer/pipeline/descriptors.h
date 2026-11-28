@@ -63,6 +63,8 @@ struct TextureBinding {
 	bool                   reused   = false;
 	bool                   declined = false;
 	uint64_t               image_serial = 0;
+	const TextureDescDerivation* copied_from     = nullptr;
+	uint64_t                     copied_revision = 0;
 
 	[[nodiscard]] TableImageRef TableImage() const { return {image_id, image_serial}; }
 };
