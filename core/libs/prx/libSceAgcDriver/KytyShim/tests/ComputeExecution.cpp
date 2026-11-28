@@ -376,6 +376,8 @@ struct Dispatch {
 	uint32_t                           wave_size = WaveSize;
 	std::optional<uint32_t>            sampler_word;
 	std::vector<uint8_t>*              image_texels = nullptr;
+	bool                               fallback     = false;
+	bool*                              runtime_format = nullptr;
 };
 
 std::optional<uint32_t> StoredWord(const Recompiler::IR::Program& program) {
@@ -422,8 +424,14 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
-	Require(Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	Require(dispatch.fallback ? Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, specialization)
+	                          : Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization),
 	        what + ": the program's resources were not materialized");
+	if (dispatch.runtime_format != nullptr) {
+		*dispatch.runtime_format = std::ranges::any_of(specialization.buffers, [](const auto& buffer) {
+			return (buffer.packed_stride & Recompiler::IR::RuntimeBufferFormat) != 0u;
+		});
+	}
 	if (dispatch.sampler_word) {
 		Require(snapshot.samplers.size() == 1 && snapshot.samplers.front().dwords[0] == *dispatch.sampler_word,
 		        what + ": sampler dword 0 did not match the saved value");
@@ -465,6 +473,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		if (index < layout.stride_count && Recompiler::IR::HasRuntimeStride(resource.packed_stride)) {
 			shader_data[layout.StrideDword() + index] = Recompiler::IR::RuntimeStrideData(descriptor);
 		}
+		if (resource.formatted && index < layout.format_count) shader_data[layout.FormatDword() + index] = descriptor.fields[3];
 	}
 	for (uint32_t index = 0; index < buffer_count; index++) {
 		Require(static_cast<bool>(buffers[index].buffer), what + ": buffer descriptor " + std::to_string(index) + " has no resource");
@@ -1276,6 +1285,48 @@ void NarrowImageAtomic(const Gpu& gpu) {
 
 }
 
+void RuntimeFormatStores(const Gpu& gpu) {
+	using F = Prospero::BufferFormat;
+	constexpr std::array<uint32_t, 7> code {0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c0000u,
+	                                        0xe0101000u, 0x80010201u, 0xbf810000u};
+	constexpr std::array<uint32_t, 24> values {
+	    0x7fc00000u, 0xffc00000u, 0x7f800000u, 0xff800000u, 0x501502f9u, 0xd01502f9u, 0x3f000000u, 0xbf000000u,
+	    0x3fc00000u, 0x43960000u, 0xc3960000u, 0x471c4000u, 40000u,       0xffff63c0u, 300u,        0xfffffed4u,
+	    0x7fffffffu, 0x80000000u, 255u,        256u,        65535u,       65536u,      0xffffffffu, 0x00000001u};
+	constexpr std::array formats {F::k8UInt,    F::k16UInt,    F::k32UInt,   F::k8SInt,     F::k16SInt,
+	                              F::k32SInt,   F::k16Float,   F::k32Float,  F::k8UNorm,    F::k16UNorm,
+	                              F::k8SNorm,   F::k16SNorm,   F::k8UScaled, F::k16UScaled, F::k8SScaled,
+	                              F::k16SScaled, F::k16_16Float, F::k8_8_8_8UNorm, F::k32_32UInt};
+	alignas(256) static std::array<uint32_t, Threads> input {};
+	alignas(256) static std::array<uint32_t, Threads> natural_output {};
+	alignas(256) static std::array<uint32_t, Threads> fallback_output {};
+	for (uint32_t tid = 0; tid < Threads; ++tid) input[tid] = values[tid % values.size()];
+	for (const auto format: formats) {
+		const auto word3 = 0xfacu | (static_cast<uint32_t>(format) << 12u) | (1u << 24u) | (3u << 28u);
+		const auto name  = std::string("runtime format store ") + std::to_string(static_cast<uint32_t>(format));
+		bool       runtime_format = false;
+		for (const bool fallback: {false, true}) {
+			auto& output = fallback ? fallback_output : natural_output;
+			output.fill(0xdeadbeefu);
+			Dispatch dispatch;
+			dispatch.name           = name.c_str();
+			dispatch.code           = code;
+			dispatch.threads        = Threads;
+			dispatch.fallback       = fallback;
+			dispatch.runtime_format = fallback ? &runtime_format : nullptr;
+			dispatch.user_data      = TwoBuffers(BufferDescriptor(input.data(), Threads * 4u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)),
+			                                     BufferDescriptor(output.data(), Threads * 4u, 0u, word3));
+			Require(Run(gpu, dispatch), name + ": the dispatch did not run");
+		}
+		Check(runtime_format, name + ": the fallback reads the stored format at run time");
+		for (uint32_t tid = 0; tid < Threads; ++tid) {
+			Check(natural_output[tid] == fallback_output[tid],
+			      name + ": lane " + std::to_string(tid) + " input " + Hex(input[tid]) + " natural " + Hex(natural_output[tid]) +
+			          " fallback " + Hex(fallback_output[tid]));
+		}
+	}
+}
+
 int main(int argc, char** argv) {
 	const char* why = nullptr;
 	auto        gpu = OpenGpu(why);
@@ -1283,6 +1334,8 @@ int main(int argc, char** argv) {
 	const std::string_view test = argc == 2 ? argv[1] : "";
 	if (test == "narrow-image-atomic") {
 		NarrowImageAtomic(*gpu);
+	} else if (test == "runtime-format-stores") {
+		RuntimeFormatStores(*gpu);
 	} else if (test == "sampler-spill" || test == "correlated-phi") {
 		const auto* name = test == "sampler-spill" ? "sampler spill" : "correlated phi";
 		const auto subgroup32 = ComputeSubgroup32(*gpu, HostSubgroup);

@@ -3511,9 +3511,9 @@ static bool StoresAtRunTimeFormat(const Format::BufferFormatInfo& format) {
 		if (format.component_bits[component] != bits) return false;
 	switch (format.type) {
 		case Format::ComponentType::Uint:
-		case Format::ComponentType::Sint:
+		case Format::ComponentType::Sint: return true;
 		case Format::ComponentType::Uscaled:
-		case Format::ComponentType::Sscaled: return true;
+		case Format::ComponentType::Sscaled: return bits != 32u;
 		case Format::ComponentType::Float: return bits != 8u;
 		case Format::ComponentType::Unorm:
 		case Format::ComponentType::Snorm: return bits != 32u;
@@ -3612,7 +3612,10 @@ static bool OneNarrowFormat(const ResourcePlan& plan, uint32_t index, std::span<
 static void ChooseFallbackBuffer(const ResourcePlan& plan, const ResourceSnapshot& snapshot, uint32_t index,
                                  std::span<const ResourceSpecialization* const> known,
                                  ResourceSpecialization::Buffer&                buffer) {
-	if (!OneNarrowFormat(plan, index, known, buffer) && ReadFallbackBufferFormat(plan, snapshot, index, buffer)) return;
+	const auto& resource   = plan.info.buffers[index];
+	const bool  store_only = resource.written && !resource.read;
+	if ((store_only || !OneNarrowFormat(plan, index, known, buffer)) && ReadFallbackBufferFormat(plan, snapshot, index, buffer))
+		return;
 	if (buffer.zero_stride_oob || buffer.scalar_empty) TakeKnownPopulatedBuffer(plan, snapshot, index, known, buffer);
 }
 #endif
