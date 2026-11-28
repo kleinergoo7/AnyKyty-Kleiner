@@ -8,6 +8,7 @@
 #include "common/smallVector.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/renderer/cache/cacheGcHistory.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -593,6 +594,8 @@ private:
 	std::vector<std::pair<ImageId, uint64_t>> m_unread_images KYTY_GUARDED_BY(m_lock);
 	void             UpdateMemoryThresholds(uint64_t budget_bytes);
 	void             EvictUnreadImages(uint64_t& used) KYTY_REQUIRES(m_lock);
+	CacheGcHistory<160> m_gc_history KYTY_GUARDED_BY(m_lock);
+	void CollectAt(std::chrono::steady_clock::time_point now);
 	uint64_t         m_gc_tick                = 0;
 	std::atomic<uint32_t> m_partial_candidates {0};
 	uint64_t         m_image_set_epoch        = 0;

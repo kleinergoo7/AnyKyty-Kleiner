@@ -67,6 +67,7 @@ constexpr uint64_t PartialDirtyGranule = uint64_t {256} << 10;
 constexpr uint64_t PartialUploadMaxShare = 2;
 constexpr uint64_t PartialUploadChunk = uint64_t {64} << 20;
 constexpr uint64_t GcDownloadAge = 80;
+constexpr uint64_t GcCriticalAge = 160;
 
 void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 	const auto first = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -4472,8 +4473,13 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::RunGarbageCollector() {
+	CollectAt(std::chrono::steady_clock::now());
+}
+
+void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 	Common::ScopedLock lock {m_lock};
-	const uint64_t   tick = m_gc_tick++;
+	const uint64_t tick = m_gc_tick++;
+	m_gc_history.FinishPass(tick, now);
 	m_tiler.TrimScratch();
 	{
 		Common::ScopedLock pending {m_pending_meta_lock};
@@ -4516,20 +4522,13 @@ void TextureCache::RunGarbageCollector() {
 	const auto collect = [&](bool allow_aggressive) KYTY_REQUIRES(m_lock) {
 		bool     pressured  = used >= m_pressure_gc_memory;
 		bool     aggressive = allow_aggressive && used >= m_critical_gc_memory;
-		uint64_t age        = 16;
-		size_t   deletions  = 10;
-		if (aggressive) {
-			age       = 160;
-			deletions = 40;
-		} else if (pressured) {
-			age       = GcDownloadAge;
-			deletions = 20;
-		}
-		if (tick < age) {
-			return;
-		}
+		size_t deletions = aggressive ? 40 : pressured ? 20 : 10;
+		const auto cutoff = aggressive ? m_gc_history.Cutoff<GcCriticalAge>(tick)
+		                  : pressured  ? m_gc_history.Cutoff<GcDownloadAge>(tick)
+		                               : m_gc_history.Cutoff<16>(tick);
+		if (!cutoff) return;
 		std::vector<ImageId> candidates;
-		m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) { candidates.push_back(id); });
+		m_lru_cache.ForEachItemBelow(*cutoff, [&](ImageId id) { candidates.push_back(id); });
 		for (const auto id: candidates) {
 			if (deletions == 0 || (local.budget != 0 && used <= m_stop_gc_memory)) {
 				break;
@@ -4548,7 +4547,7 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			if (owner->IsGpuModified() &&
-			    (!owner->SafeToDownload() || (!pressured && owner->lru_tick + GcDownloadAge > tick) || owner->info.HasStencil() ||
+			    (!owner->SafeToDownload() || (!pressured && !m_gc_history.OldEnough<GcDownloadAge>(tick, owner->lru_tick)) || owner->info.HasStencil() ||
 			     !DownloadImageMemory(id))) {
 				continue;
 			}

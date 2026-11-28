@@ -941,7 +941,13 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 		const bool held = !full && dep.proven && meta_ok && TableValidity(*image) == dep.validity &&
 		                  (!moved || !textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
 		                                                          set.resolution_epoch));
-		if (held) continue;
+		if (held) {
+			Common::ScopedLock lock {textures.m_lock};
+			auto* live = textures.m_slot_images.try_get(dep.id);
+			if (live == nullptr || live->serial != dep.serial || !live->registered) return false;
+			textures.TouchImage(*live);
+			continue;
+		}
 		if (TableRefreshPending(*image, dep.desc)) {
 			if (Spec::Current() != nullptr) return Spec::Refuse("texture upload"), false;
 			if (!image->registered || image->depth_id || image->binding.needs_rebind) return false;
