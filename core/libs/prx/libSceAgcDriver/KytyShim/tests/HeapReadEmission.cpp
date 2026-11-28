@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -37,9 +38,10 @@ const uint64_t TextureA     = GuestRegion + 0x20000u;
 const uint64_t TextureB     = GuestRegion + 0x20100u;
 const uint64_t HeapSlots    = GuestRegion + 0x38000u;
 
-constexpr uint32_t Format8888    = 56;
-constexpr uint32_t Format32UInt  = 20;
-const char*        g_name        = "kyty_shim_heap_read_emission";
+constexpr uint32_t Format8888     = 56;
+constexpr uint32_t Format8888UInt = 60;
+constexpr uint32_t Format32UInt   = 20;
+const char*        g_name         = "kyty_shim_heap_read_emission";
 
 int g_failures = 0;
 
@@ -195,6 +197,82 @@ std::vector<uint32_t> CompileGenericHeap() {
 	return Recompiler::CompileProgram(std::move(translated), options, shape, 0).spirv;
 }
 
+struct GenericTable {
+	std::vector<uint32_t> spirv;
+	uint32_t              capacity      = 0;
+	bool                  bound         = false;
+	uint32_t              live_capacity = 0;
+	bool                  bank          = false;
+};
+
+GenericTable CompileGenericTable(uint32_t entries, uint32_t recorded) {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code(LoopWords.begin(), LoopWords.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x4ec0u + entries + (recorded != 0u ? 0x10000u : 0u);
+	options.dump_ir            = false;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	options.generic_graphics   = true;
+	GenericTable result;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "the generic table fixture has one image read through a descriptor table");
+		return result;
+	}
+	auto& indirect         = plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect->table_source = plan.info.buffers.front().source;
+	indirect->table_array  = true;
+	indirect->table_scalar = false;
+	indirect->table_mask   = 0x7ffffffu << 5u;
+	indirect->table_offset = 0;
+	translated.program.descriptor_sources = plan.descriptor_sources;
+	plan.stage = ShaderType::Pixel;
+	IR::ResourceSpecialization shape;
+	const char* reason = nullptr;
+	const std::array<uint32_t, 1> recorded_tables {recorded};
+	const bool  accepted = IR::GenericGraphicsShape(plan, shape, &reason, recorded_tables);
+	Check(accepted, std::string("the generic form of a table image is accepted: ") + (reason ? reason : ""));
+	if (!accepted) return result;
+	result.capacity = shape.images.front().table_capacity;
+
+	g_guest.fill(0u);
+	for (uint32_t entry = 0; entry < entries; ++entry) {
+		auto texture = MakeTexture(TextureA + entry * 0x100u, entry % 7u == 3u ? Format8888UInt : Format8888);
+		if (entry % 5u == 4u) texture[3] = 0xfacu | (11u << 28u);
+		for (uint32_t i = 0; i < texture.size(); ++i) Poke(TableAddress + entry * 32u + i * 4u, texture[i]);
+	}
+	std::array<uint32_t, 16> user {};
+	user[0] = user[4] = static_cast<uint32_t>(TableAddress);
+	user[1] = user[5] = static_cast<uint32_t>(TableAddress >> 32u);
+	user[2]           = entries;
+	user[6]           = entries * 32u;
+	user[7]           = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .read_specialization_memory = ReadMemory};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization live;
+	result.bound = IR::MaterializeGenericGraphics(plan, runtime, snapshot, live, shape);
+	if (result.bound && !live.images.empty() && !snapshot.graphics_image_banks.empty()) {
+		result.live_capacity = live.images.front().table_capacity;
+		result.bank          = snapshot.graphics_image_banks.front() == live.images.front().table_mapping_offset;
+	}
+	plan.stage   = ShaderType::Compute;
+	result.spirv = Recompiler::CompileProgram(std::move(translated), options, shape, 0).spirv;
+	return result;
+}
+
 struct Instruction {
 	uint32_t                  op = 0;
 	std::span<const uint32_t> words;
@@ -293,6 +371,43 @@ void CheckGenericHeap(const std::vector<uint32_t>& spirv) {
 	            float_images, uint_images, sint_images, six_way, spirv.size());
 }
 
+void CheckSmallGenericTable(const GenericTable& table) {
+	Check(table.capacity == 256u && !table.bound,
+	      "generic table without a recorded large table: the form keeps 256 slots and does not bind 301 slots");
+}
+
+void CheckGenericTable(const GenericTable& table, uint32_t entries) {
+	const auto label = "generic table of " + std::to_string(entries) + " entries";
+	Check(table.capacity == IR::MaxIndirectDescriptorProbes,
+	      label + ": a table recorded at 32768 slots takes the ceiling capacity");
+	Check(table.bound, label + ": the live table of mixed kinds is served by the generic form");
+	Check(table.live_capacity == std::bit_ceil(std::max(entries + 1u, 256u)) && table.bank,
+	      label + ": the live table keeps its own capacity and its mapping is read at run time");
+	Check(!table.spirv.empty(), label + ": the program compiles");
+	if (table.spirv.empty()) return;
+	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+	std::string          messages;
+	tools.SetMessageConsumer([&messages](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+		messages += message;
+		messages += '\n';
+	});
+	Check(tools.Validate(table.spirv), label + ": the module validates: " + messages);
+	const auto                   instructions = Parse(table.spirv);
+	std::map<uint32_t, uint32_t> constants;
+	for (const auto& inst: instructions) {
+		if (inst.op == spv::OpConstant && inst.words.size() == 4u) constants[inst.words[2]] = inst.words[3];
+	}
+	size_t ceiling_arrays = 0;
+	for (const auto& inst: instructions) {
+		if (inst.op != spv::OpTypeArray || inst.words.size() != 4u) continue;
+		const auto length = constants.find(inst.words[3]);
+		ceiling_arrays += length != constants.end() && length->second >= IR::MaxIndirectDescriptorProbes;
+	}
+	Check(ceiling_arrays != 0u, label + ": the table image array holds the ceiling capacity");
+	std::printf("%s: %s: capacity %u, live capacity %u, %zu words\n", g_name, label.c_str(), table.capacity,
+	            table.live_capacity, table.spirv.size());
+}
+
 }
 
 int main() {
@@ -301,6 +416,8 @@ int main() {
 		CheckModule(Compile(64u), "wave64 on 64 lanes");
 		CheckModule(Compile(32u), "wave64 on 32 lanes");
 		CheckGenericHeap(CompileGenericHeap());
+		CheckSmallGenericTable(CompileGenericTable(300u, 0u));
+		for (const uint32_t entries: {300u, 2047u}) CheckGenericTable(CompileGenericTable(entries, 32768u), entries);
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

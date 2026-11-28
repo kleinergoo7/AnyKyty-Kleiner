@@ -5,11 +5,15 @@
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -644,6 +648,156 @@ void GenericScalarTableHeap() {
     Require(!BindGenericGraphics(plan, snapshot, fewer, shape), "a missing heap view was bound");
 }
 
+void GenericLargeImageTables() {
+    using ShaderRecompiler::Decoder::ImageDimension;
+    struct Root {
+        ImageDimension dimension;
+        bool           cube;
+        bool           compare = false;
+    };
+    const auto plan_of = [](std::initializer_list<Root> roots) {
+        ResourcePlan plan;
+        plan.stage = ShaderType::Pixel;
+        plan.resource_tracking_complete = true;
+        plan.srt_plan_complete = true;
+        plan.srt_reads.resize(4);
+        plan.descriptor_sources.resize(3);
+        plan.descriptor_sources[0].dword_count = 4;
+        plan.descriptor_sources[1].dword_count = 8;
+        auto& indirect = plan.descriptor_sources[1].indirect_descriptor.emplace();
+        indirect.table_array = true;
+        indirect.table_source = 0;
+        indirect.table_mask = 0x7ffffffu << 5u;
+        plan.descriptor_sources[2].dword_count = 8;
+        for (const auto& root: roots) {
+            auto& image = plan.info.images.emplace_back();
+            image.source = 1;
+            image.resource_class = ImageResourceClass::Sampled;
+            image.dimension = root.dimension;
+            image.cube = root.cube;
+            image.depth_compare = root.compare;
+        }
+        auto& direct = plan.info.images.emplace_back();
+        direct.source = 2;
+        direct.resource_class = ImageResourceClass::Sampled;
+        direct.dimension = ImageDimension::Dim2D;
+        return plan;
+    };
+    const auto plan = plan_of({{ImageDimension::Dim2DArray, false}, {ImageDimension::Dim2D, false},
+                               {ImageDimension::Dim2D, false}, {ImageDimension::Dim2DArray, true}});
+    ResourceSpecialization small;
+    Require(GenericGraphicsShape(plan, small) && small.images.size() == 7 && small.images[0].table_capacity == 256 &&
+                small.images[3].table_capacity == 256,
+            "a table without a recorded capacity does not keep the smallest tier");
+    const std::array<uint32_t, 5> tier_recorded {512, 512, 512, 512, 0};
+    ResourceSpecialization tier;
+    Require(GenericGraphicsShape(plan, tier, nullptr, tier_recorded) && tier.images[0].table_capacity == 512 &&
+                tier.images[2].table_capacity == 512,
+            "a table recorded below the ceiling floor does not keep its recorded tier");
+    const std::array<uint32_t, 4> large_recorded {32768, 32768, 0, 32768};
+    ResourceSpecialization shape;
+    Require(GenericGraphicsShape(plan, shape, nullptr, large_recorded),
+            "a pixel stage with a table of images was refused");
+    Require(shape.images.size() == 7, "the table images gained views or the direct image lost its typed banks");
+    for (uint32_t i = 0; i < 4; ++i) {
+        Require(shape.images[i].table == 0 && shape.images[i].table_capacity == 65536 &&
+                    shape.images[i].table_entry_mask == 0x7ffffffu &&
+                    shape.images[i].cube == plan.info.images[i].cube,
+                "a generic table image does not take the ceiling capacity");
+    }
+
+    const auto texture = [](uint32_t entry, uint32_t format, uint32_t type) {
+        DescriptorValue value {.dword_count = 8};
+        value.dwords = {0x1000u + entry, (format << 20u) | (3u << 30u), 15u, 0xfacu | (type << 28u), 0u, 0u, 0u, 0u};
+        return value;
+    };
+    constexpr uint32_t Format8888UNorm = 56;
+    constexpr uint32_t Format8888UInt = 60;
+    constexpr uint32_t Type2D = 9;
+    constexpr uint32_t TypeCube = 11;
+    constexpr uint32_t Type2DArray = 13;
+    const auto table_of = [&](uint32_t slots) {
+        auto table = std::make_shared<ImageTableSnapshot>();
+        table->slots.push_back({.dword_count = 8});
+        for (uint32_t slot = 1; slot < slots; ++slot) {
+            const uint32_t type = slot % 3u == 0u ? TypeCube : slot % 3u == 1u ? Type2D : Type2DArray;
+            table->slots.push_back(texture(slot, slot % 7u == 0u ? Format8888UInt : Format8888UNorm, type));
+        }
+        table->mapping.assign(slots + 1u, 0u);
+        table->mapping[0] = slots;
+        for (uint32_t entry = 0; entry < slots; ++entry) table->mapping[entry + 1u] = entry;
+        return table;
+    };
+    constexpr uint32_t Mapping = 547;
+    const auto live_of = [&](uint32_t capacity) {
+        ResourceSpecialization live;
+        live.images.assign(shape.images.begin(), shape.images.begin() + 5);
+        for (uint32_t i = 0; i < 4; ++i) {
+            live.images[i].table_capacity = capacity;
+            live.images[i].table_mapping_offset = Mapping;
+        }
+        live.images[4].indirect_root = ImageResource::NoIndirectImage;
+        return live;
+    };
+    const auto snapshot_of = [](std::shared_ptr<ImageTableSnapshot> table) {
+        ResourceSnapshot snapshot;
+        snapshot.images.resize(5, {.dword_count = 8});
+        snapshot.images[4].dwords[0] = 9;
+        snapshot.image_tables.push_back(std::move(table));
+        return snapshot;
+    };
+    for (const uint32_t slots: {200u, 32768u, 65536u}) {
+        auto snapshot = snapshot_of(table_of(slots));
+        Require(BindGenericGraphics(plan, snapshot, live_of(std::max(256u, std::bit_ceil(slots))), shape),
+                "a live table of mixed kinds within the ceiling was refused by the generic form");
+        Require(snapshot.graphics_image_banks.size() >= 4 &&
+                    std::all_of(snapshot.graphics_image_banks.begin(), snapshot.graphics_image_banks.begin() + 4,
+                                [](uint32_t bank) { return bank == Mapping; }) &&
+                    snapshot.images[4].dwords[0] == 9,
+                "the generic form does not read each table mapping at run time");
+    }
+
+    auto unrecorded = snapshot_of(table_of(32768u));
+    Require(!BindGenericGraphics(plan, unrecorded, live_of(32768u), small),
+            "a live table past the tier of a small generic form was bound");
+
+    auto oversized = snapshot_of(table_of(65537u));
+    Require(!BindGenericGraphics(plan, oversized, live_of(131072u), shape), "a table past the ceiling was bound");
+
+    auto other_table = live_of(32768u);
+    other_table.images[2].table = 1;
+    auto two = snapshot_of(table_of(32768u));
+    two.image_tables.push_back(two.image_tables.front());
+    Require(!BindGenericGraphics(plan, two, other_table, shape), "an image of another table was bound");
+
+    auto uint_view = live_of(32768u);
+    uint_view.images[1].numeric_class = Prospero::TextureNumericClass::Uint;
+    auto snapshot = snapshot_of(table_of(32768u));
+    Require(!BindGenericGraphics(plan, snapshot, uint_view, shape), "a table read as integers was bound as float");
+
+    auto flat_cube = live_of(32768u);
+    flat_cube.images[3].cube = false;
+    snapshot = snapshot_of(table_of(32768u));
+    Require(!BindGenericGraphics(plan, snapshot, flat_cube, shape), "a cube table image was bound as a flat array");
+
+    auto empty_mapping = table_of(32768u);
+    empty_mapping->mapping.resize(1);
+    snapshot = snapshot_of(empty_mapping);
+    Require(!BindGenericGraphics(plan, snapshot, live_of(32768u), shape), "a table without a mapping was bound");
+
+    const auto crowded_plan = plan_of({{ImageDimension::Dim2D, false}, {ImageDimension::Dim2D, false, true},
+                                       {ImageDimension::Dim2DArray, true}, {ImageDimension::Dim3D, false}});
+    const std::array<uint32_t, 1> crowded_recorded {16384};
+    ResourceSpecialization crowded;
+    Require(GenericGraphicsShape(crowded_plan, crowded, nullptr, large_recorded) &&
+                crowded.images[0].table_capacity == 32768 && crowded.images[3].table_capacity == 32768,
+            "four table bindings, one of them compared, do not halve the capacity to stay within the budget");
+    ResourceSpecialization below;
+    Require(GenericGraphicsShape(crowded_plan, below, nullptr, crowded_recorded) &&
+                below.images[0].table_capacity == 16384,
+            "a crowded table recorded below the ceiling floor does not keep its tier");
+}
+
 void SpeculationCoveredByRequestedLibraries() {
     ShaderModule vertex;
     ShaderModule pixel;
@@ -705,6 +859,7 @@ int main() {
     GenericShapeRefusalsNameTheirReason();
     GenericSelectedCandidates();
     GenericScalarTableHeap();
+    GenericLargeImageTables();
     SpeculationCoveredByRequestedLibraries();
     TableGraphicsModuleRoundTrips();
     NativeGraphicsRequiresExactTableStages();
