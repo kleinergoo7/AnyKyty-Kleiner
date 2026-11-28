@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -29,13 +30,15 @@ constexpr std::uint64_t GuestBytes   = 0x30000;
 constexpr std::uint32_t OutputBytes  = 0x400;
 constexpr std::uint32_t ElementBase  = 0x100;
 constexpr std::uint32_t Threads      = 128;
+constexpr std::uint32_t MarkFrames   = 32;
 constexpr std::uint32_t Fill         = 0xdeadbeefu;
 constexpr std::uint32_t Wave64Dispatch = 0x41;
 constexpr const char*   GuardNotice  = "compute loop left by the loop guard";
 
-constexpr std::array<std::uint32_t, 19> EndlessLoopCode {
-    0xbe880300u, 0xbe890301u, 0xf4000280u, 0xfa000000u, 0xbe8b03ffu, 0x31014facu, 0x7e080280u, 0xdc308000u, 0x03000004u, 0x7e020280u,
-    0x4a020281u, 0x7d8a02c1u, 0xbf87fffdu, 0xbf8c0070u, 0x4a020701u, 0x34040082u, 0xe0701100u, 0x80020102u, 0xbf810000u,
+constexpr std::array<std::uint32_t, 26> EndlessLoopCode {
+    0xbe880300u, 0xbe890301u, 0xf4000280u, 0xfa000000u, 0xbe8b03ffu, 0x31014facu, 0x7e080280u, 0xdc308000u, 0x03000004u,
+    0x7e020280u, 0x4a020281u, 0x7d8a02c1u, 0xbf87fffdu, 0xbf8c0070u, 0x4a020701u, 0x34040082u, 0x7e180500u, 0xbf0ac00cu,
+    0xbf850003u, 0xe0701100u, 0x80020102u, 0xbf810000u, 0x4a020281u, 0xe0701100u, 0x80020102u, 0xbf810000u,
 };
 
 void append(std::vector<std::uint32_t>& words, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload) {
@@ -103,6 +106,7 @@ void makeCapture(const std::filesystem::path& path) {
     emit({.kind = FrameCallKind::DisplayBuffer, .address = Display, .values = {0, 0x8000000022000000ull, 64, 4, 0, 0, 0, 0, 0}});
     emit({.kind = FrameCallKind::FrameStart, .values = {1}});
     windowed({.kind = FrameCallKind::Submit, .address = Commands, .size = words.size()});
+    windowed({.kind = FrameCallKind::Suspend});
     windowed({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
     emit({.kind = FrameCallKind::End, .accepted = 1});
     writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
@@ -165,6 +169,16 @@ std::uint32_t word(const std::string& raw, std::uint32_t offset) {
     return value;
 }
 
+std::uint64_t MarkedLanes(const std::string& log) {
+    const auto at = log.find(GuardNotice);
+    if (at == std::string::npos) return 0;
+    const auto end = log.find(" guest lanes left a loop", at);
+    if (end == std::string::npos) return 0;
+    auto begin = end;
+    while (begin > at && std::isdigit(static_cast<unsigned char>(log[begin - 1])) != 0) --begin;
+    return begin == end ? 0 : std::stoull(log.substr(begin, end - begin));
+}
+
 int failures = 0;
 
 void check(bool condition, const std::string& what) {
@@ -190,16 +204,22 @@ int main(int argc, char** argv) {
             std::cerr << current.log.substr(current.log.size() > 4000 ? current.log.size() - 4000 : 0) << '\n';
             return vulkanRequired ? 1 : 77;
         }
-        const auto first = word(current.output, ElementBase);
-        check(first == (1u << 20u) + OutputBytes, "the loop guard left the endless loop after 2^20 iterations (" + std::to_string(first) + ")");
-        for (std::uint32_t lane = 1; lane < Threads; ++lane) {
-            check(word(current.output, ElementBase + 4u * lane) == first, "lane " + std::to_string(lane) + " left after the same iterations");
+        constexpr std::uint32_t Left = (1u << 20u) + OutputBytes;
+        for (std::uint32_t lane = 0; lane < Threads; ++lane) {
+            const auto got = word(current.output, ElementBase + 4u * lane);
+            const auto want = lane < 64u ? Left + 1u : Left;
+            check(got == want, "lane " + std::to_string(lane) + " left the endless loop on its exit path after 2^20 iterations (" +
+                                   std::to_string(got) + ")");
         }
+        const auto marked = MarkedLanes(current.log);
+        check(marked == std::uint64_t {Threads} * MarkFrames,
+              "the loop guard marks of both exit paths reached the host (" + std::to_string(marked) + " lanes)");
         for (const auto& notice: current.notices) std::cout << notice << '\n';
         if (argc == 4) {
             const auto reference = replay(argv[3], root / "reference");
             check(!reference.output.empty(), "the reference replay completed");
             check(reference.output == current.output, "the output differs from the reference");
+            check(MarkedLanes(reference.log) == marked, "the marked lanes differ from the reference (" + std::to_string(MarkedLanes(reference.log)) + ")");
             check(reference.notices == current.notices, "the loop guard and guest access counts differ from the reference");
             for (const auto& notice: reference.notices) std::cout << "reference: " << notice << '\n';
         }

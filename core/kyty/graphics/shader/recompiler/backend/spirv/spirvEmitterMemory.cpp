@@ -2865,6 +2865,7 @@ void FlushDeferredCounts(EmitterState& state) {
 		state.builder.AddFunction(spv::OpLoad, TypeU32(state), count, counter);
 		EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0)),
 		                [&] { flush(count); });
+		state.builder.AddFunction(spv::OpStore, counter, ConstantU32(state, 0));
 	};
 	pending(state.deferred_loop_guards, [&](uint32_t count) {
 		EmitRayMarkCount(state, BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(HackMark::LoopGuard), count);
