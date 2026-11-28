@@ -3609,8 +3609,8 @@ static bool OneNarrowFormat(const ResourcePlan& plan, uint32_t index, std::span<
 static void ChooseFallbackBuffer(const ResourcePlan& plan, const ResourceSnapshot& snapshot, uint32_t index,
                                  std::span<const ResourceSpecialization* const> known,
                                  ResourceSpecialization::Buffer&                buffer) {
-	const auto& resource   = plan.info.buffers[index];
-	const bool  store_only = resource.written && !resource.read;
+	const bool store_only =
+	    index < plan.info.buffers.size() && plan.info.buffers[index].written && !plan.info.buffers[index].read;
 	if ((store_only || !OneNarrowFormat(plan, index, known, buffer)) && ReadFallbackBufferFormat(plan, snapshot, index, buffer))
 		return;
 	if (buffer.zero_stride_oob || buffer.scalar_empty) TakeKnownPopulatedBuffer(plan, snapshot, index, known, buffer);
