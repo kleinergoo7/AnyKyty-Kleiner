@@ -2440,6 +2440,20 @@ PreparedBindings& RenderExecutor::PooledBindings(std::span<BindingSet> sets, con
 	return chosen.bindings;
 }
 
+bool RenderExecutor::RuntimeTablesFit(const ShaderStageRuntime& stage) {
+	const auto& program = stage.module->info;
+	if (!program.bindings.UsesRuntimeTables()) return true;
+	const auto live = ShaderRecompiler::IR::RuntimeTableRanges(program.info.images, *stage.resources, m_runtime_table_ranges);
+	const bool fits = live <= m_context.GetGraphics().runtime_table_limit &&
+	                  std::ranges::all_of(m_runtime_table_ranges, [](const ShaderRecompiler::IR::RuntimeTableRange& range) {
+		                  return range.count <= ShaderRecompiler::IR::MaxIndirectDescriptorProbes;
+	                  });
+	m_runtime_table_ranges.clear();
+	if (fits) return true;
+	Common::SkipLog::Fail(Common::SkipLog::Cause::UnresolvableResources, program.shader_hash);
+	return false;
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -3989,21 +4003,26 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 	}
 	if (pipeline.uses_runtime_tables) {
-		size_t live = 0;
-		for (const auto* prepared: prepared_bindings) live += prepared->runtime_table_images.size();
-		const auto set = m_context.GetDescriptorHeap().CommitRuntimeTable(static_cast<uint32_t>(std::max<size_t>(live, 1u)));
-		if (live != 0) {
-			m_table_image_infos.clear();
-			m_table_image_infos.reserve(live);
-			for (const auto* prepared: prepared_bindings)
-				for (const auto* texture: prepared->runtime_table_images) m_table_image_infos.push_back(MakeImageInfo(*texture, 0u));
-			vk::WriteDescriptorSet write {};
-			write.dstSet          = set;
-			write.dstBinding      = ShaderRecompiler::IR::RuntimeTableBinding;
-			write.descriptorCount = static_cast<uint32_t>(live);
-			write.descriptorType  = vk::DescriptorType::eSampledImage;
-			write.pImageInfo      = m_table_image_infos.data();
-			m_context.GetGraphics().device.updateDescriptorSets(1, &write, 0, nullptr);
+		auto& heap = m_context.GetDescriptorHeap();
+		m_table_image_infos.clear();
+		for (const auto* prepared: prepared_bindings)
+			for (const auto* texture: prepared->runtime_table_images) m_table_image_infos.push_back(MakeImageInfo(*texture, 0u));
+		auto set = m_runtime_table_set;
+		if (set == nullptr || m_runtime_table_generation != heap.RuntimeTablePoolGeneration() ||
+		    m_runtime_table_infos != m_table_image_infos) {
+			set = heap.CommitRuntimeTable(static_cast<uint32_t>(std::max<size_t>(m_table_image_infos.size(), 1u)));
+			if (!m_table_image_infos.empty()) {
+				vk::WriteDescriptorSet write {};
+				write.dstSet          = set;
+				write.dstBinding      = ShaderRecompiler::IR::RuntimeTableBinding;
+				write.descriptorCount = static_cast<uint32_t>(m_table_image_infos.size());
+				write.descriptorType  = vk::DescriptorType::eSampledImage;
+				write.pImageInfo      = m_table_image_infos.data();
+				m_context.GetGraphics().device.updateDescriptorSets(1, &write, 0, nullptr);
+			}
+			m_runtime_table_set        = set;
+			m_runtime_table_generation = heap.RuntimeTablePoolGeneration();
+			m_runtime_table_infos      = m_table_image_infos;
 		}
 		vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, ShaderRecompiler::IR::RuntimeTableSet, 1,
 		                             &set, 0, nullptr);

@@ -623,6 +623,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 		if (!compiled) return;
 		auto& pipeline = *compiled;
+		if (!RuntimeTablesFit(input_info.stage)) return;
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
 		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -1027,6 +1028,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	if (!compiled) return;
 	auto& pipeline = *compiled;
+	if (!RuntimeTablesFit(input_info.stage)) return;
 	auto& bindings = ComputeBindings(input_info.stage);
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
@@ -1158,6 +1160,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 		if (!compiled) return;
 		auto& pipeline = *compiled;
+		if (!RuntimeTablesFit(input_info.stage)) return;
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
 		PreparedBindings* descriptor_stage = &bindings;

@@ -633,7 +633,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	features12.runtimeDescriptorArray   = supported12.runtimeDescriptorArray;
 	features12.descriptorBindingVariableDescriptorCount = supported12.descriptorBindingVariableDescriptorCount;
 	graphics.runtime_descriptor_arrays = features12.runtimeDescriptorArray != VK_FALSE &&
-	                                     features12.descriptorBindingVariableDescriptorCount != VK_FALSE;
+	                                     features12.descriptorBindingVariableDescriptorCount != VK_FALSE &&
+	                                     supported2.features.shaderSampledImageArrayDynamicIndexing != VK_FALSE;
 	if (!features12.shaderSharedInt64Atomics || !workgroup_layout.workgroupMemoryExplicitLayout) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "WARNING: Native 64-bit LDS atomics are unavailable: shaderSharedInt64Atomics={}, "

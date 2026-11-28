@@ -25,7 +25,8 @@ constexpr std::array DescriptorPoolSizes = {
 };
 
 constexpr uint32_t LargeSetsPerPool      = 4;
-constexpr uint32_t TablePoolDescriptors  = 1u << 20u;
+constexpr uint32_t TablePoolDescriptors  = 1u << 18u;
+constexpr size_t   SpareTablePools       = 4;
 constexpr uint32_t TablePoolSets         = 256;
 constexpr uint32_t MinRuntimeTableImages = 4096;
 
@@ -106,56 +107,75 @@ void DescriptorHeap::CreateRuntimeTableLayout() {
 	layout_info.pNext        = &flags_info;
 	layout_info.bindingCount = 1;
 	layout_info.pBindings    = &binding;
+	vk::DescriptorSetVariableDescriptorCountLayoutSupport variable_support {};
+	vk::DescriptorSetLayoutSupport                       support {};
+	support.pNext = &variable_support;
+	m_graphics.device.getDescriptorSetLayoutSupport(&layout_info, &support);
+	if (support.supported != VK_TRUE || variable_support.maxVariableDescriptorCount < MinRuntimeTableImages) return;
 	EXIT_IF(m_graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_graphics.runtime_table_layout) !=
 	        vk::Result::eSuccess);
 	const vk::DescriptorSetLayoutCreateInfo empty_info {};
 	EXIT_IF(m_graphics.device.createDescriptorSetLayout(&empty_info, nullptr, &m_graphics.empty_set_layout) !=
 	        vk::Result::eSuccess);
-	m_graphics.runtime_table_limit = static_cast<uint32_t>(count);
+	m_graphics.runtime_table_limit =
+	    static_cast<uint32_t>(std::min<uint64_t>(count, variable_support.maxVariableDescriptorCount));
 	ShaderRecompiler::IR::SetRuntimeImageTableLimit(m_graphics.runtime_table_limit);
 	LOGF("Run-time image tables: up to %u sampled images per dispatch\n", m_graphics.runtime_table_limit);
+}
+
+void DescriptorHeap::NextRuntimeTablePool(uint32_t descriptors) {
+	if (m_table_pool.pool != nullptr) m_table_pending.emplace_back(m_table_pool, m_master_semaphore.CurrentTick());
+	m_table_pool = {};
+	++m_table_generation;
+	if (!m_table_pending.empty() && !m_master_semaphore.IsFree(m_table_pending.front().second)) {
+		m_master_semaphore.Refresh();
+	}
+	while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second)) {
+		const auto pool = m_table_pending.front().first;
+		m_table_pending.pop_front();
+		if (m_table_spare.size() < SpareTablePools) {
+			EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
+			m_table_spare.push_back(pool);
+		} else {
+			MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
+		}
+	}
+	const auto spare = std::ranges::find_if(m_table_spare, [&](const TablePool& pool) { return pool.descriptors >= descriptors; });
+	if (spare != m_table_spare.end()) {
+		m_table_pool = *spare;
+		m_table_spare.erase(spare);
+	} else {
+		const vk::DescriptorPoolSize size {vk::DescriptorType::eSampledImage, std::max(TablePoolDescriptors, descriptors)};
+		vk::DescriptorPoolCreateInfo create {};
+		create.maxSets       = TablePoolSets;
+		create.poolSizeCount = 1;
+		create.pPoolSizes    = &size;
+		EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, m_table_pool.pool) != vk::Result::eSuccess);
+		m_table_pool.descriptors = size.descriptorCount;
+	}
+	m_table_free      = m_table_pool.descriptors;
+	m_table_free_sets = TablePoolSets;
 }
 
 vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors) {
 	EXIT_IF(!m_graphics.runtime_table_layout || descriptors == 0u || descriptors > m_graphics.runtime_table_limit);
 	if (m_table_pool.pool == nullptr || m_table_free < descriptors || m_table_free_sets == 0u) {
-		if (m_table_pool.pool != nullptr) m_table_pending.emplace_back(m_table_pool, m_master_semaphore.CurrentTick());
-		m_table_pool = {};
-		if (!m_table_pending.empty() && !m_master_semaphore.IsFree(m_table_pending.front().second)) {
-			m_master_semaphore.Refresh();
-		}
-		while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second)) {
-			auto pool = m_table_pending.front().first;
-			m_table_pending.pop_front();
-			if (m_table_pool.pool == nullptr && pool.descriptors >= descriptors) {
-				EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
-				m_table_pool = pool;
-			} else {
-				MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
-			}
-		}
-		if (m_table_pool.pool == nullptr) {
-			const vk::DescriptorPoolSize size {vk::DescriptorType::eSampledImage, std::max(TablePoolDescriptors, descriptors)};
-			vk::DescriptorPoolCreateInfo create {};
-			create.maxSets       = TablePoolSets;
-			create.poolSizeCount = 1;
-			create.pPoolSizes    = &size;
-			EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, m_table_pool.pool) != vk::Result::eSuccess);
-			m_table_pool.descriptors = size.descriptorCount;
-		}
-		m_table_free      = m_table_pool.descriptors;
-		m_table_free_sets = TablePoolSets;
+		NextRuntimeTablePool(descriptors);
 	}
 	vk::DescriptorSetVariableDescriptorCountAllocateInfo variable {};
 	variable.descriptorSetCount = 1;
 	variable.pDescriptorCounts  = &descriptors;
 	vk::DescriptorSetAllocateInfo allocate {};
 	allocate.pNext              = &variable;
-	allocate.descriptorPool     = m_table_pool.pool;
 	allocate.descriptorSetCount = 1;
 	allocate.pSetLayouts        = &m_graphics.runtime_table_layout;
 	vk::DescriptorSet set;
-	EXIT_IF(m_graphics.device.allocateDescriptorSets(&allocate, &set) != vk::Result::eSuccess);
+	allocate.descriptorPool = m_table_pool.pool;
+	if (m_graphics.device.allocateDescriptorSets(&allocate, &set) != vk::Result::eSuccess) {
+		NextRuntimeTablePool(descriptors);
+		allocate.descriptorPool = m_table_pool.pool;
+		EXIT_IF(m_graphics.device.allocateDescriptorSets(&allocate, &set) != vk::Result::eSuccess);
+	}
 	m_table_free -= descriptors;
 	--m_table_free_sets;
 	return set;
@@ -167,6 +187,7 @@ DescriptorHeap::~DescriptorHeap() {
 		m_master_semaphore.Wait(tick);
 		MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
 	}
+	for (const auto& pool: m_table_spare) MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
 	if (m_graphics.runtime_table_layout) m_graphics.device.destroyDescriptorSetLayout(m_graphics.runtime_table_layout, nullptr);
 	if (m_graphics.empty_set_layout) m_graphics.device.destroyDescriptorSetLayout(m_graphics.empty_set_layout, nullptr);
 	m_graphics.runtime_table_layout = nullptr;

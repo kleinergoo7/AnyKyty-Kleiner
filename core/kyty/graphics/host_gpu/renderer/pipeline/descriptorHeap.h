@@ -24,6 +24,7 @@ public:
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
 	[[nodiscard]] vk::DescriptorSet CommitPersistent(vk::DescriptorSetLayout layout);
 	[[nodiscard]] vk::DescriptorSet CommitRuntimeTable(uint32_t descriptors);
+	[[nodiscard]] uint64_t          RuntimeTablePoolGeneration() const { return m_table_generation; }
 	[[nodiscard]] uint64_t          LayoutDescriptors(vk::DescriptorSetLayout layout);
 	void ReleasePersistent(vk::DescriptorSet set);
 	void TrimCompletedPools();
@@ -36,6 +37,7 @@ public:
 
 private:
 	friend struct VramBudgetTestAccess;
+	friend struct RuntimeTablePoolsTestAccess;
 
 	static constexpr uint32_t DescriptorSetBatch = 32;
 
@@ -56,6 +58,7 @@ private:
 	void UsePool(Pool pool);
 	void RetireCurrentPool();
 	void CreateRuntimeTableLayout();
+	void NextRuntimeTablePool(uint32_t descriptors);
 
 	struct TablePool {
 		vk::DescriptorPool pool        = nullptr;
@@ -74,7 +77,9 @@ private:
 	TablePool                                          m_table_pool;
 	uint32_t                                           m_table_free      = 0;
 	uint32_t                                           m_table_free_sets = 0;
+	uint64_t                                           m_table_generation = 0;
 	std::deque<std::pair<TablePool, uint64_t>>         m_table_pending;
+	std::vector<TablePool>                             m_table_spare;
 };
 
 }
