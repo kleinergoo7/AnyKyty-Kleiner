@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <set>
 #include <regex>
 #include <string>
 #include <unordered_map>
@@ -68,9 +70,250 @@ std::string Refusal(const ManifestModule& module, const std::unordered_map<uint6
 	}
 }
 
+struct StoredStage {
+	ShaderModule module;
+	uint64_t     program = 0;
+	bool         plain   = false;
+};
+
+struct Ranked {
+	std::map<std::string, uint32_t> modules;
+	std::map<std::string, uint32_t> rank;
+	void Order() {
+		std::vector<std::pair<uint32_t, std::string>> order;
+		for (const auto& [signature, count]: modules) order.emplace_back(count, signature);
+		std::ranges::sort(order, std::greater {});
+		for (uint32_t i = 0; i < order.size(); ++i) rank[order[i].second] = i;
+	}
+	[[nodiscard]] uint32_t Of(const std::string& signature) const {
+		const auto found = rank.find(signature);
+		return found != rank.end() ? found->second : UINT32_MAX;
+	}
+};
+
+int StoreStudy(const char* path, const std::vector<std::pair<uint64_t, uint64_t>>& pairs) {
+	namespace Store = ShaderStoreFormat;
+	const auto bytes = ReadAll(path);
+	Recompiler::IR::Reader header {std::span<const uint8_t>(bytes)};
+	uint64_t               stamp = 0;
+	Recompiler::Spirv::Profile profile {};
+	uint32_t               limit = 0;
+	Store::IoStoreHeader(header, stamp, profile, limit);
+	if (!header.ok) {
+		std::fprintf(stderr, "%s: unreadable store header\n", path);
+		return 3;
+	}
+	std::unordered_map<uint64_t, StoredStage> modules;
+	std::vector<GraphicsPipelineKey>          pipelines;
+	uint32_t                                  frames = 0, unreadable = 0;
+	for (auto rest = header.bytes; rest.size() >= sizeof(Store::Frame);) {
+		Store::Frame frame;
+		std::memcpy(&frame, rest.data(), sizeof(frame));
+		if (rest.size() - sizeof(frame) < frame.compressed_size) break;
+		const auto           compressed = rest.subspan(sizeof(frame), frame.compressed_size);
+		std::vector<uint8_t> raw;
+		rest = rest.subspan(sizeof(frame) + frame.compressed_size);
+		++frames;
+		if (!Store::DecodeShaderStoreFrame(frame, compressed, raw)) {
+			++unreadable;
+			continue;
+		}
+		Recompiler::IR::Reader reader {std::span<const uint8_t>(raw)};
+		Store::Record          type = Store::Record::Module;
+		Recompiler::IR::IoAll(reader, type);
+		if (type == Store::Record::Module) {
+			ShaderProgramKey      key;
+			StoredStage           stage;
+			std::vector<uint8_t>  plan;
+			std::vector<uint32_t> spirv, plain;
+			Store::IoStoreModule(reader, key, stage.module, plan, spirv, plain);
+			if (!reader.ok) {
+				++unreadable;
+				continue;
+			}
+			stage.program            = key.hash;
+			stage.plain              = !plain.empty();
+			stage.module.spirv_words = static_cast<uint32_t>(spirv.size());
+			modules.emplace(stage.module.id, std::move(stage));
+		} else if (type == Store::Record::GraphicsPipeline) {
+			GraphicsPipelineKey key {};
+			reader.Raw(&key, sizeof(key));
+			if (reader.ok) pipelines.push_back(key);
+		}
+	}
+	ShaderModule no_vertex, no_pixel;
+	no_vertex.info.stage = ShaderType::Vertex;
+	no_pixel.info.stage  = ShaderType::Pixel;
+	const auto vertex_signature = [&](const ShaderModule& vertex) {
+		return GraphicsLayoutKey({&vertex, nullptr, nullptr, &no_pixel}, false);
+	};
+	const auto pixel_signature = [&](const ShaderModule& pixel) {
+		return GraphicsLayoutKey({&no_vertex, nullptr, nullptr, &pixel}, false);
+	};
+	Ranked   vertex, pixel;
+	uint32_t generic_vertex = 0, generic_pixel = 0, plain_pixel = 0;
+	for (const auto& [id, stage]: modules) {
+		const auto& info = stage.module.info;
+		if (!info.bindings.generic_graphics) continue;
+		if (info.stage == ShaderType::Vertex) {
+			++generic_vertex;
+			vertex.modules[vertex_signature(stage.module)]++;
+		} else if (info.stage == ShaderType::Pixel) {
+			++generic_pixel;
+			plain_pixel += stage.plain;
+			pixel.modules[pixel_signature(stage.module)]++;
+		}
+	}
+	vertex.Order();
+	pixel.Order();
+	std::printf("store %s: %u frames (%u unreadable), %zu modules, %zu graphics pipelines\n", path, frames, unreadable,
+	            modules.size(), pipelines.size());
+	std::printf("generic modules: %u vertex with %zu layout signatures, %u pixel (%u with a plain form) with %zu "
+	            "layout signatures\n",
+	            generic_vertex, vertex.modules.size(), generic_pixel, plain_pixel, pixel.modules.size());
+	const auto share = [](const Ranked& ranked, uint32_t top, uint32_t total) {
+		uint32_t covered = 0;
+		for (const auto& [signature, count]: ranked.modules) covered += ranked.Of(signature) < top ? count : 0;
+		return total != 0 ? 100.0 * covered / total : 0.0;
+	};
+	for (const uint32_t top: {1u, 2u, 4u, 8u, 16u}) {
+		std::printf("  top %2u signatures: %5.1f %% of generic vertex modules, %5.1f %% of generic pixel modules\n", top,
+		            share(vertex, top, generic_vertex), share(pixel, top, generic_pixel));
+	}
+	std::map<std::tuple<bool, bool, uint32_t, bool, bool, uint32_t>, uint32_t> raster;
+	std::map<std::tuple<uint32_t, bool, bool>, uint32_t>                       fragment;
+	std::array<uint32_t, 5>                                                    covered_pairs {}, covered_fragment {},
+	    covered_raster {};
+	uint32_t                                                                   generic_pipelines = 0;
+	std::unordered_set<uint64_t>                                               drawn_pixel, drawn_vertex;
+	for (const auto& key: pipelines) {
+		const auto vs = modules.find(key.stage_ids[0]);
+		const auto ps = modules.find(key.stage_ids[3]);
+		if (vs == modules.end() || ps == modules.end() || key.stage_ids[1] != 0 || key.stage_ids[2] != 0) continue;
+		const bool generic = vs->second.module.info.bindings.generic_graphics || ps->second.module.info.bindings.generic_graphics;
+		if (!generic) continue;
+		++generic_pipelines;
+		drawn_vertex.insert(vs->first);
+		drawn_pixel.insert(ps->first);
+		const auto& params = key.static_params;
+		raster[{params.negative_one_to_one, params.depth_clip_enable, params.patch_control_points, params.merged_hull,
+		        params.provoking_vtx_last, static_cast<uint32_t>(params.polygon_mode)}]++;
+		fragment[{params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable}]++;
+		const auto vertex_rank = vertex.Of(vertex_signature(vs->second.module));
+		const auto pixel_rank  = pixel.Of(pixel_signature(ps->second.module));
+		uint32_t   slot        = 0;
+		for (const uint32_t top: {1u, 2u, 4u, 8u, 16u}) {
+			covered_fragment[slot] += vertex_rank < top;
+			covered_raster[slot] += pixel_rank < top;
+			covered_pairs[slot++] += vertex_rank < top && pixel_rank < top;
+		}
+	}
+	const auto mode_share = [&](const auto& counts) {
+		uint32_t best = 0;
+		for (const auto& [state, count]: counts) best = std::max(best, count);
+		return generic_pipelines != 0 ? 100.0 * best / generic_pipelines : 0.0;
+	};
+	std::printf("recorded generic or mixed pipelines without tessellation: %u; %zu pre-rasterization states (the most "
+	            "common covers %.1f %%), %zu fragment shader states (the most common covers %.1f %%)\n",
+	            generic_pipelines, raster.size(), mode_share(raster), fragment.size(), mode_share(fragment));
+	uint32_t slot = 0;
+	for (const uint32_t top: {1u, 2u, 4u, 8u, 16u}) {
+		const auto percent = [&](uint32_t value) { return generic_pipelines != 0 ? 100.0 * value / generic_pipelines : 0.0; };
+		std::printf("  top %2u: fragment shader library ahead (vertex signature in the top) %5.1f %%, pre-rasterization "
+		            "library ahead (pixel signature in the top) %5.1f %%, both %5.1f %%\n",
+		            top, percent(covered_fragment[slot]), percent(covered_raster[slot]), percent(covered_pairs[slot]));
+		++slot;
+	}
+	uint32_t undrawn_vertex = 0, undrawn_pixel = 0;
+	for (const auto& [id, stage]: modules) {
+		if (!stage.module.info.bindings.generic_graphics) continue;
+		undrawn_vertex += stage.module.info.stage == ShaderType::Vertex && !drawn_vertex.contains(id);
+		undrawn_pixel += stage.module.info.stage == ShaderType::Pixel && !drawn_pixel.contains(id);
+	}
+	std::printf("generic modules in no recorded pipeline: %u vertex, %u pixel\n", undrawn_vertex, undrawn_pixel);
+	{
+		uint32_t exact_vertex = 0, all_pixel = 0, pixel_plain = 0;
+		uint64_t exact_vertex_words = 0;
+		for (const auto& [id, stage]: modules) {
+			const auto& info = stage.module.info;
+			if (info.stage == ShaderType::Vertex && !info.bindings.generic_graphics) {
+				++exact_vertex;
+				exact_vertex_words += stage.module.spirv_words;
+			}
+			if (info.stage == ShaderType::Pixel) {
+				++all_pixel;
+				pixel_plain += stage.plain;
+			}
+		}
+		std::unordered_set<uint64_t> pair_vertex;
+		std::set<std::pair<uint64_t, std::tuple<bool, bool, uint32_t, bool, bool, uint32_t>>> vertex_states;
+		for (const auto& key: pipelines) {
+			const auto vs = modules.find(key.stage_ids[0]);
+			const auto ps = modules.find(key.stage_ids[3]);
+			if (vs == modules.end() || ps == modules.end() || key.stage_ids[1] != 0 || key.stage_ids[2] != 0) continue;
+			if (!vs->second.module.info.bindings.generic_graphics && !ps->second.module.info.bindings.generic_graphics) continue;
+			pair_vertex.insert(vs->first);
+			const auto& params = key.static_params;
+			vertex_states.insert({vs->first, {params.negative_one_to_one, params.depth_clip_enable, params.patch_control_points,
+			                                  params.merged_hull, params.provoking_vtx_last,
+			                                  static_cast<uint32_t>(params.polygon_mode)}});
+		}
+		std::printf("with one descriptor set per stage: fragment shader libraries = %u generic pixel modules (one fs "
+		            "state); pre-rasterization libraries = %u generic vertex modules, %zu vertex modules (exact or "
+		            "generic) in recorded generic or mixed pairs, %zu (vertex module, rasterization state) in those "
+		            "pairs; %u exact vertex modules in the store (%.0f words avg); %u pixel modules in all\n",
+		            generic_pixel, generic_vertex, pair_vertex.size(), vertex_states.size(), exact_vertex,
+		            exact_vertex != 0 ? static_cast<double>(exact_vertex_words) / exact_vertex : 0.0, all_pixel);
+	}
+	uint64_t pixel_words = 0, vertex_words = 0;
+	for (const auto& [id, stage]: modules) {
+		if (!stage.module.info.bindings.generic_graphics) continue;
+		if (stage.module.info.stage == ShaderType::Pixel) pixel_words += stage.module.spirv_words;
+		if (stage.module.info.stage == ShaderType::Vertex) vertex_words += stage.module.spirv_words;
+	}
+	std::printf("generic SPIR-V: pixel %.0f words avg, vertex %.0f words avg\n",
+	            generic_pixel != 0 ? static_cast<double>(pixel_words) / generic_pixel : 0.0,
+	            generic_vertex != 0 ? static_cast<double>(vertex_words) / generic_vertex : 0.0);
+	for (const auto& [vertex_program, pixel_program]: pairs) {
+		for (const auto& [id, stage]: modules) {
+			const auto& info = stage.module.info;
+			if (!info.bindings.generic_graphics) {
+				if (stage.program == vertex_program || info.shader_hash == vertex_program) {
+					std::printf("  vertex %016llx: exact module in the store (stage %u)\n",
+					            static_cast<unsigned long long>(vertex_program), static_cast<uint32_t>(info.stage));
+				}
+				continue;
+			}
+			if (info.stage == ShaderType::Vertex && (stage.program == vertex_program || info.shader_hash == vertex_program)) {
+				std::printf("  vertex %016llx: generic module, signature rank %u, %u SPIR-V words\n",
+				            static_cast<unsigned long long>(vertex_program), vertex.Of(vertex_signature(stage.module)),
+				            stage.module.spirv_words);
+			}
+			if (info.stage == ShaderType::Pixel && stage.program == pixel_program) {
+				std::printf("  pixel %016llx: generic module, signature rank %u, plain form %d, %u SPIR-V words\n",
+				            static_cast<unsigned long long>(pixel_program), pixel.Of(pixel_signature(stage.module)),
+				            stage.plain ? 1 : 0, stage.module.spirv_words);
+			}
+		}
+	}
+	return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
+	for (int i = 1; i + 1 < argc; ++i) {
+		if (std::strcmp(argv[i], "--store") != 0) continue;
+		std::vector<std::pair<uint64_t, uint64_t>> pairs;
+		for (int j = 1; j + 1 < argc; ++j) {
+			if (std::strcmp(argv[j], "--pair") != 0) continue;
+			const std::string pair = argv[j + 1];
+			const auto        colon = pair.find(':');
+			if (colon == std::string::npos) return 2;
+			pairs.emplace_back(std::stoull(pair.substr(0, colon), nullptr, 16), std::stoull(pair.substr(colon + 1), nullptr, 16));
+		}
+		return StoreStudy(argv[i + 1], pairs);
+	}
 	bool                     all_generic_only = false;
 	bool                     gate             = false;
 	size_t                   list             = 0;
@@ -297,10 +540,14 @@ int main(int argc, char** argv) {
 			std::fprintf(stderr, "%s does not load\n", path.c_str());
 			return 3;
 		}
+		const auto merged_from = all.pipelines.size();
 		MergeLoadedManifest(all, module_index, pipeline_index, mixed_float_modes, loaded, true, {});
+		auto session_pipelines = loaded.pipelines;
+		session_pipelines.insert(session_pipelines.end(), all.pipelines.begin() + static_cast<std::ptrdiff_t>(merged_from),
+		                         all.pipelines.end());
 		uint32_t fresh = 0, linked = 0, pr_only = 0, fs_only = 0;
 		std::unordered_set<GraphicsPipelineKey, PipelineCache::GraphicsPipelineKeyHash> seen;
-		for (const auto& pipeline: loaded.pipelines) {
+		for (const auto& pipeline: session_pipelines) {
 			GraphicsPipelineKey key {};
 			const auto          stages = modules_of(pipeline, key);
 			if (!RecordedLibrariesWanted(stages) || startup_keys.contains(key) || !seen.insert(key).second) continue;
@@ -348,8 +595,9 @@ int main(int argc, char** argv) {
 				            same_vertex, same_pixel, same_pair, differs.empty() ? " -" : differs.c_str(), pr, fs);
 			}
 		}
-		std::printf("session %s: %u generic or mixed render states not prepared at startup; %u find both their "
-		            "pre-rasterization and fragment shader libraries built at startup (a link only), %u only the "
+		std::printf("session %s (with the generic forms the startup derives from it): %u generic or mixed render "
+		            "states not prepared at startup; %u find both their pre-rasterization and fragment shader "
+		            "libraries built at startup (vi and fo built at the draw, then a link; a lower bound), %u only the "
 		            "pre-rasterization one, %u only the fragment shader one, %u neither\n",
 		            path.c_str(), fresh, linked, pr_only, fs_only, fresh - linked - pr_only - fs_only);
 	}
