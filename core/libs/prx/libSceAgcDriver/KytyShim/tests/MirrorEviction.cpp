@@ -418,6 +418,7 @@ struct FakeMirror {
 	UsageBitmap                             used {256};
 	std::array<uint64_t, 4>                 bound {};
 	std::array<uint64_t, 4>                 host {};
+	std::array<uint64_t, 4>                 device {};
 	std::vector<uint32_t>                   chunk_of = std::vector<uint32_t>(256, MirrorEviction::NoChunk);
 	std::vector<MirrorEviction::ChunkState> chunks;
 	MirrorEviction::Picker                  picker;
@@ -433,7 +434,7 @@ struct FakeMirror {
 
 	const std::vector<uint64_t>& Pick(uint64_t over, uint32_t older_than) {
 		return picker.Pick(
-		    bound.size(), [this](uint64_t word) { return bound[word]; }, [](uint64_t) { return uint64_t {0}; },
+		    bound.size(), [this](uint64_t word) { return bound[word]; }, [this](uint64_t word) { return device[word]; },
 		    [this](uint64_t word) { return host[word]; }, used, older_than, over, Slots, Block, [this] { ++settles; },
 		    [this](uint64_t block) { return chunk_of[block]; },
 		    [this](std::vector<MirrorEviction::ChunkState>& out) { out = chunks; });
@@ -471,6 +472,18 @@ void CheckPick() {
 	mirror.used.Mark(4);
 	mirror.used.Fold(600);
 	Check(mirror.Pick(0, 450).empty() && mirror.settles == 3, "host chunks with a block in use stay");
+
+	FakeMirror addressed;
+	addressed.chunks = {{0, false}, {0, false}};
+	for (uint64_t block = 0; block < 4; block++) addressed.Place(block, 0);
+	for (uint64_t block = 4; block < 8; block++) addressed.Place(block, 1);
+	addressed.device[0] |= uint64_t {1} << 2;
+	addressed.used.Fold(100);
+	const auto& spared = addressed.Pick(0, 50);
+	Check(spared.size() == 4 && spared.front() == 4 && spared.back() == 7,
+	      "a host chunk holding a block read by address stays, the others are given back");
+	addressed.device[0] = 0;
+	Check(addressed.Pick(0, 50).size() == 8, "without a block read by address the same host chunk is given back whole");
 
 	FakeMirror many;
 	for (uint32_t chunk = 0; chunk < 40; chunk++) {

@@ -183,14 +183,18 @@ struct MirrorEviction {
 	static void Reclaim(const std::vector<Candidate>& candidates, std::span<const ChunkState> chunks, uint64_t block_bytes,
 	                    std::vector<uint64_t>& out) {
 		std::vector<uint32_t> picked(chunks.size(), 0), newest(chunks.size(), 0);
+		std::vector<uint8_t>  addressed(chunks.size(), 0);
 		for (const auto& candidate: candidates) {
 			if (candidate.chunk >= chunks.size() || chunks[candidate.chunk].local) continue;
 			picked[candidate.chunk]++;
 			newest[candidate.chunk] = std::max(newest[candidate.chunk], candidate.age);
+			addressed[candidate.chunk] |= candidate.device ? 1u : 0u;
 		}
 		std::vector<uint32_t> whole;
 		for (uint32_t chunk = 0; chunk < chunks.size(); chunk++) {
-			if (!chunks[chunk].local && chunks[chunk].live != 0 && picked[chunk] == chunks[chunk].live) whole.push_back(chunk);
+			if (!chunks[chunk].local && chunks[chunk].live != 0 && picked[chunk] == chunks[chunk].live && addressed[chunk] == 0) {
+				whole.push_back(chunk);
+			}
 		}
 		std::sort(whole.begin(), whole.end(), [&](uint32_t a, uint32_t b) { return newest[a] != newest[b] ? newest[a] < newest[b] : a < b; });
 		std::vector<uint8_t> chosen(chunks.size(), 0);
