@@ -18,6 +18,7 @@ struct LocalMemorySample {
 	uint64_t usage = 0;
 	uint64_t budget = 0;
 	uint64_t target = 0;
+	int64_t taken = 0;
 	std::optional<BoardMemory> board;
 };
 

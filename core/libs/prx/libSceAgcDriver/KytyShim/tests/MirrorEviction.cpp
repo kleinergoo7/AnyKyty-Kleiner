@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/cache/usageBitmap.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -160,12 +161,13 @@ public:
 	static constexpr uint32_t Slots     = static_cast<uint32_t>((32 * MiB) / Block);
 	static constexpr uint64_t Blocks    = (uint64_t {64} << 30u) / Block;
 
-	Mirror() : m_used(Blocks), m_bound((Blocks + 63) / 64, 0), m_chunk_of(Blocks, MirrorEviction::NoChunk), m_slot_of(Blocks, 0) {}
+	Mirror() : m_used(Blocks), m_bound((Blocks + 63) / 64, 0), m_host((Blocks + 63) / 64, 0), m_chunk_of(Blocks, MirrorEviction::NoChunk), m_slot_of(Blocks, 0) {}
 
 	void Bind(uint64_t block) {
 		if (Bound(block)) return;
 		m_bound[block / 64] |= uint64_t {1} << (block % 64);
 		uint32_t chunk = 0, index = 0;
+		bool     local = true;
 		if (m_current != MirrorEviction::NoChunk && m_next[m_current] < Slots) {
 			chunk = m_current;
 			index = m_next[chunk]++;
@@ -173,6 +175,10 @@ public:
 			chunk = m_free.back().first;
 			index = m_free.back().second;
 			m_free.pop_back();
+		} else if (local = !admit || admit(Slots * Block); !local && !m_spill_free.empty()) {
+			chunk = m_spill_free.back().first;
+			index = m_spill_free.back().second;
+			m_spill_free.pop_back();
 		} else {
 			chunk = static_cast<uint32_t>(m_live.size());
 			for (uint32_t free = 0; free < m_live.size(); free++) {
@@ -188,8 +194,9 @@ public:
 				m_local.push_back(true);
 			}
 			m_present[chunk] = true;
-			m_local[chunk]   = !admit || admit(Slots * Block);
+			m_local[chunk]   = local;
 			m_spilled += m_local[chunk] ? 0u : 1u;
+			m_host_now += m_local[chunk] ? 0u : 1u;
 			m_next[chunk]    = 1;
 			m_current        = chunk;
 			index            = 0;
@@ -197,19 +204,24 @@ public:
 		m_live[chunk]++;
 		m_chunk_of[block] = chunk;
 		m_slot_of[block]  = index;
+		if (!m_local[chunk]) m_host[block / 64] |= uint64_t {1} << (block % 64);
 	}
 
 	void Release(uint64_t block) {
 		if (!Bound(block)) return;
 		m_bound[block / 64] &= ~(uint64_t {1} << (block % 64));
+		m_host[block / 64] &= ~(uint64_t {1} << (block % 64));
 		const auto chunk = m_chunk_of[block];
 		m_chunk_of[block] = MirrorEviction::NoChunk;
 		m_live[chunk]--;
-		m_free.emplace_back(chunk, m_slot_of[block]);
+		(m_local[chunk] ? m_free : m_spill_free).emplace_back(chunk, m_slot_of[block]);
 		if (m_live[chunk] == 0) {
 			m_present[chunk] = false;
 			std::erase_if(m_free, [chunk](const auto& slot) { return slot.first == chunk; });
+			std::erase_if(m_spill_free, [chunk](const auto& slot) { return slot.first == chunk; });
 			if (m_current == chunk) m_current = MirrorEviction::NoChunk;
+			if (m_local[chunk] && freed) freed(Slots * Block);
+			m_host_now -= m_local[chunk] ? 0u : 1u;
 		}
 	}
 
@@ -225,39 +237,40 @@ public:
 	}
 
 	[[nodiscard]] uint64_t Spilled() const { return m_spilled; }
+	[[nodiscard]] uint64_t HostNow() const { return m_host_now; }
+	[[nodiscard]] uint64_t Settles() const { return m_settles; }
+	[[nodiscard]] bool     Local(uint64_t block) const { return m_local[m_chunk_of[block]]; }
 
 	const std::vector<uint64_t>& Pick(uint64_t over, uint32_t older_than) {
-		MirrorEviction::Collect(
-		    m_bound.size(), [this](uint64_t word) { return m_bound[word]; }, [](uint64_t) { return uint64_t {0}; }, m_used,
-		    older_than, m_candidates);
-		m_chosen.clear();
-		if (m_candidates.empty()) return m_chosen;
-		MirrorEviction::Locate(m_candidates, [] {}, [this](uint64_t block) {
-			const auto chunk = m_chunk_of[block];
-			return chunk != MirrorEviction::NoChunk && !m_local[chunk] ? MirrorEviction::Spilled : chunk;
-		});
-		std::vector<uint32_t> live(m_live.size(), 0);
-		for (size_t chunk = 0; chunk < m_live.size(); chunk++) live[chunk] = m_present[chunk] && m_local[chunk] ? m_live[chunk] : 0;
-		MirrorEviction::Choose(m_candidates, live, Slots, Block, over, m_chosen);
-		return m_chosen;
+		return m_picker.Pick(
+		    m_bound.size(), [this](uint64_t word) { return m_bound[word]; }, [](uint64_t) { return uint64_t {0}; },
+		    [this](uint64_t word) { return m_host[word]; }, m_used, older_than, over, Slots, Block, [this] { ++m_settles; },
+		    [this](uint64_t block) { return m_chunk_of[block]; },
+		    [this](std::vector<MirrorEviction::ChunkState>& chunks) {
+			    for (size_t chunk = 0; chunk < m_live.size(); chunk++) chunks.push_back({m_present[chunk] ? m_live[chunk] : 0u, m_local[chunk]});
+		    });
 	}
 
 	std::function<bool(uint64_t)> admit;
+	std::function<void(uint64_t)> freed;
 
 private:
 	UsageBitmap                                  m_used;
 	std::vector<uint64_t>                        m_bound;
+	std::vector<uint64_t>                        m_host;
 	std::vector<uint32_t>                        m_chunk_of;
 	std::vector<uint32_t>                        m_slot_of;
 	std::vector<uint32_t>                        m_live;
 	std::vector<uint32_t>                        m_next;
 	std::vector<bool>                            m_present;
 	std::vector<bool>                            m_local;
-	uint64_t                                     m_spilled = 0;
+	uint64_t                                     m_spilled  = 0;
+	uint64_t                                     m_host_now = 0;
+	uint64_t                                     m_settles  = 0;
 	std::vector<std::pair<uint32_t, uint32_t>>   m_free;
+	std::vector<std::pair<uint32_t, uint32_t>>   m_spill_free;
 	uint32_t                                     m_current = MirrorEviction::NoChunk;
-	std::vector<MirrorEviction::Candidate>       m_candidates;
-	std::vector<uint64_t>                        m_chosen;
+	MirrorEviction::Picker                       m_picker;
 };
 
 struct Exploration {
@@ -266,6 +279,8 @@ struct Exploration {
 	uint64_t evicted      = 0;
 	uint64_t reread_fresh = 0;
 	uint64_t spilled      = 0;
+	uint64_t host_left    = 0;
+	uint64_t host_most    = 0;
 };
 
 Exploration Explore(bool evict, bool admit) {
@@ -300,10 +315,11 @@ Exploration Explore(bool evict, bool admit) {
 		const auto usage  = Device::Textures + mirror.Bytes();
 		const auto avail  = Device::Total - device.outside;
 		const auto target = avail - std::min(Device::Reserve, avail);
-		return MirrorEviction::Memory {usage, target};
+		return MirrorEviction::Memory {usage, target, now, mirror.HostNow()};
 	};
 	MirrorEviction::Admission admission;
-	if (admit) mirror.admit = [&](uint64_t bytes) { return admission.Local(sample(), bytes); };
+	if (admit) mirror.admit = [&](uint64_t bytes) { return admission.Local(sample(), bytes, now); };
+	mirror.freed = [&](uint64_t bytes) { admission.Freed(bytes, now); };
 	const auto pick = [&](uint64_t over, uint32_t older_than) -> const std::vector<uint64_t>& { return mirror.Pick(over, older_than); };
 	const auto release = [&](const std::vector<uint64_t>& victims) -> uint64_t {
 		if (!evict) return 0;
@@ -339,9 +355,11 @@ Exploration Explore(bool evict, bool admit) {
 			frame_end += SlowFrame;
 		}
 		result.highest = std::max(result.highest, device.outside + Device::Textures + mirror.Bytes());
+		result.host_most = std::max(result.host_most, mirror.HostNow());
 		now += Tick;
 	}
-	result.spilled = mirror.Spilled();
+	result.spilled   = mirror.Spilled();
+	result.host_left = mirror.HostNow();
 	return result;
 }
 
@@ -357,12 +375,15 @@ void CheckExploration() {
 	Check(admitted.highest + Device::Headroom <= Device::Guard && admitted.spilled != 0,
 	      "without the eviction, chunks past the target go to host memory and the card stays below the guard");
 	Check(kept.spilled < admitted.spilled, "the eviction keeps most new chunks in device memory");
+	Check(kept.host_most != 0 && kept.host_left < kept.host_most, "chunks sent to host memory are given back once their blocks are old");
+	Check(admitted.host_left == admitted.spilled, "without the eviction no host chunk is given back");
 	const auto unplugged = Explore(false, false);
 	Check(unplugged.highest > Device::Guard, "without the eviction or the admission the same exploration goes past the session guard");
-	std::printf("exploration: highest %llu MiB with eviction (%llu passes, %llu blocks, %llu chunks in host memory), %llu MiB with "
+	std::printf("exploration: highest %llu MiB with eviction (%llu passes, %llu blocks, %llu chunks in host memory, at most %llu at once, %llu left), %llu MiB with "
 	            "the admission alone (%llu chunks in host memory), %llu MiB without either\n",
 	            static_cast<unsigned long long>(kept.highest / MiB), static_cast<unsigned long long>(kept.passes),
 	            static_cast<unsigned long long>(kept.evicted), static_cast<unsigned long long>(kept.spilled),
+	            static_cast<unsigned long long>(kept.host_most), static_cast<unsigned long long>(kept.host_left),
 	            static_cast<unsigned long long>(admitted.highest / MiB), static_cast<unsigned long long>(admitted.spilled),
 	            static_cast<unsigned long long>(unplugged.highest / MiB));
 }
@@ -371,37 +392,134 @@ void CheckLocate() {
 	std::vector<MirrorEviction::Candidate> candidates;
 	unsigned                               settled = 0;
 	const auto                             settle  = [&] { ++settled; };
-	const auto                             chunk_of = [](uint64_t block) {
-        return block == 3 ? MirrorEviction::Spilled : block == 4 ? MirrorEviction::NoChunk : static_cast<uint32_t>(block / 2);
-	};
+	const auto chunk_of = [](uint64_t block) { return block == 4 ? MirrorEviction::NoChunk : static_cast<uint32_t>(block / 2); };
 	MirrorEviction::Locate(candidates, settle, chunk_of);
 	Check(settled == 0, "without candidates the binder is not waited for");
-	for (uint64_t block = 0; block < 5; block++) candidates.push_back({block, MirrorEviction::NoChunk, 1, false});
+	for (uint64_t block = 0; block < 5; block++) candidates.push_back({block, MirrorEviction::NoChunk, 1, false, false});
 	MirrorEviction::Locate(candidates, settle, chunk_of);
 	Check(settled == 1, "with candidates the binder is waited for once");
-	Check(candidates.size() == 4 && std::none_of(candidates.begin(), candidates.end(),
-	                                             [](const auto& candidate) { return candidate.block == 3; }),
-	      "blocks in host memory are not given back for device pressure");
-	Check(candidates[0].chunk == 0 && candidates[2].chunk == 1 && candidates[3].chunk == MirrorEviction::NoChunk,
+	Check(candidates[0].chunk == 0 && candidates[2].chunk == 1 && candidates[4].chunk == MirrorEviction::NoChunk,
 	      "candidates learn their chunk after the wait");
 	UsageBitmap used(128);
 	used.Mark(0, 127);
 	used.Fold(5);
-	MirrorEviction::Collect(
-	    2, [](uint64_t) { return ~uint64_t {0}; }, [](uint64_t) { return uint64_t {0}; }, used, 5, candidates);
+	const auto all  = [](uint64_t) { return ~uint64_t {0}; };
+	const auto none = [](uint64_t) { return uint64_t {0}; };
+	MirrorEviction::Collect(2, all, none, none, used, 5, candidates);
 	Check(candidates.empty(), "blocks used at the cutoff are not candidates");
+	MirrorEviction::Collect(2, all, none, [](uint64_t word) { return word == 1 ? uint64_t {1} : uint64_t {0}; }, used, 6, candidates);
+	Check(candidates.size() == 128 && candidates[64].host && !candidates[63].host, "candidates know whether they sit in host memory");
+}
+
+struct FakeMirror {
+	static constexpr uint32_t Slots = 4;
+	static constexpr uint64_t Block = 8 * MiB;
+
+	UsageBitmap                             used {256};
+	std::array<uint64_t, 4>                 bound {};
+	std::array<uint64_t, 4>                 host {};
+	std::vector<uint32_t>                   chunk_of = std::vector<uint32_t>(256, MirrorEviction::NoChunk);
+	std::vector<MirrorEviction::ChunkState> chunks;
+	MirrorEviction::Picker                  picker;
+	unsigned                                settles = 0;
+
+	void Place(uint64_t block, uint32_t chunk) {
+		bound[block / 64] |= uint64_t {1} << (block % 64);
+		chunk_of[block] = chunk;
+		if (chunks.size() <= chunk) chunks.resize(chunk + 1, {0, true});
+		chunks[chunk].live++;
+		if (!chunks[chunk].local) host[block / 64] |= uint64_t {1} << (block % 64);
+	}
+
+	const std::vector<uint64_t>& Pick(uint64_t over, uint32_t older_than) {
+		return picker.Pick(
+		    bound.size(), [this](uint64_t word) { return bound[word]; }, [](uint64_t) { return uint64_t {0}; },
+		    [this](uint64_t word) { return host[word]; }, used, older_than, over, Slots, Block, [this] { ++settles; },
+		    [this](uint64_t block) { return chunk_of[block]; },
+		    [this](std::vector<MirrorEviction::ChunkState>& out) { out = chunks; });
+	}
+};
+
+void CheckPick() {
+	FakeMirror mirror;
+	mirror.chunks = {{0, true}, {0, false}, {0, false}, {0, true}};
+	for (uint64_t block = 0; block < 4; block++) mirror.Place(block, 0);
+	for (uint64_t block = 4; block < 8; block++) mirror.Place(block, 1);
+	for (uint64_t block = 8; block < 11; block++) mirror.Place(block, 2);
+	mirror.Place(12, 3);
+	mirror.used.Mark(0, 12);
+	mirror.used.Fold(100);
+
+	Check(mirror.Pick(64 * MiB, 50).empty() && mirror.settles == 0, "without old blocks the binder is not waited for, even under pressure");
+	mirror.used.Mark(4, 10);
+	mirror.used.Fold(300);
+	Check(mirror.Pick(0, 200).empty() && mirror.settles == 0,
+	      "without pressure, old blocks of device chunks do not make the pass wait for the binder");
+
+	mirror.used.Mark(10);
+	mirror.used.Fold(500);
+	const auto& reclaimed = mirror.Pick(0, 400);
+	Check(mirror.settles == 1, "old blocks in host memory make the pass wait for the binder once");
+	Check(reclaimed.size() == 4 && reclaimed.front() == 4 && reclaimed.back() == 7,
+	      "without pressure, a host chunk whose blocks are all old is given back whole");
+
+	const auto& both = mirror.Pick(200 * MiB, 400);
+	Check(std::count(both.begin(), both.end(), 4) == 1 && std::count(both.begin(), both.end(), 0) == 1 &&
+	          std::count(both.begin(), both.end(), 8) == 0 && std::count(both.begin(), both.end(), 9) == 0,
+	      "under pressure, old host chunks go along with device blocks, and host blocks never stand in for device memory");
+
+	mirror.used.Mark(4);
+	mirror.used.Fold(600);
+	Check(mirror.Pick(0, 450).empty() && mirror.settles == 3, "host chunks with a block in use stay");
+
+	FakeMirror many;
+	for (uint32_t chunk = 0; chunk < 40; chunk++) {
+		many.chunks.push_back({0, false});
+		for (uint32_t slot = 0; slot < FakeMirror::Slots && chunk * FakeMirror::Slots + slot < 256; slot++) many.Place(chunk * FakeMirror::Slots + slot, chunk);
+	}
+	many.used.Fold(10);
+	const auto& capped = many.Pick(0, 20);
+	Check(!capped.empty() && capped.size() * FakeMirror::Block <= MirrorEviction::MaxBytes && capped.size() % FakeMirror::Slots == 0,
+	      "one pass gives back at most its cap of host chunks, whole");
+}
+
+void CheckReclaimCadence() {
+	MirrorEviction::Pacer pacer;
+	for (int fold = 0; fold < 3; fold++) pacer.Fold(pacer.StampAt(1 + fold * Ms));
+	unsigned   picks   = 0;
+	uint64_t   spilled = 0;
+	const auto sample  = [&] { return MirrorEviction::Memory {1'000 * MiB, 12'000 * MiB, 0, spilled}; };
+	const auto pick    = [&](uint64_t over, uint32_t) {
+        ++picks;
+        return over;
+	};
+	const auto pass = [](uint64_t) { return uint64_t {0}; };
+	(void)pacer.Run(10 * Second, sample, pick, pass);
+	Check(picks == 0, "without pressure or host chunks there is nothing to pick");
+	spilled = 1;
+	(void)pacer.Run(12 * Second, sample, pick, pass);
+	Check(picks == 1 && !pacer.Pressured(), "host chunks are looked at once per second without pressure");
 }
 
 void CheckAdmission() {
 	constexpr uint64_t        chunk = 32 * MiB;
 	MirrorEviction::Admission admission;
 	unsigned                  local = 0;
-	for (int index = 0; index < 20; index++) local += admission.Local({14'000 * MiB, 14'500 * MiB}, chunk) ? 1u : 0u;
+	for (int index = 0; index < 20; index++) local += admission.Local({14'000 * MiB, 14'500 * MiB, 10 * Ms}, chunk, 20 * Ms) ? 1u : 0u;
 	Check(local == 15, "chunks stay in device memory up to the target, counting those the sample has not seen yet");
-	Check(!admission.Local({14'000 * MiB, 14'500 * MiB}, chunk), "a stale sample keeps refusing");
-	Check(admission.Local({14'100 * MiB, 14'500 * MiB}, chunk), "a new sample starts the count again");
-	Check(!admission.Local({14'490 * MiB, 14'500 * MiB}, chunk), "a device at its target sends the chunk to host memory");
-	Check(admission.Local({UINT64_MAX / 4, 0}, chunk), "without a target every chunk stays in device memory");
+	Check(!admission.Local({14'000 * MiB, 14'500 * MiB, 10 * Ms}, chunk, 30 * Ms), "a stale sample keeps refusing");
+	admission.Freed(8 * chunk, 40 * Ms);
+	local = 0;
+	for (int index = 0; index < 10; index++) local += admission.Local({14'000 * MiB, 14'500 * MiB, 10 * Ms}, chunk, 50 * Ms) ? 1u : 0u;
+	Check(local == 8, "chunks freed after the sample make room at once, without a burst to host memory");
+	Check(!admission.Local({14'500 * MiB, 14'500 * MiB, 110 * Ms}, chunk, 120 * Ms),
+	      "a sample taken after the allocations and the frees counts them once");
+	Check(admission.Local({14'100 * MiB, 14'500 * MiB, 210 * Ms}, chunk, 220 * Ms), "a new sample starts the count again");
+	MirrorEviction::Admission late;
+	late.Freed(4 * chunk, 0);
+	Check(!late.Local({14'490 * MiB, 14'500 * MiB, 0}, chunk, 2 * Second), "frees older than the horizon are not counted twice");
+	Check(!admission.Local({14'490 * MiB, 14'500 * MiB, 3 * Second}, chunk, 3 * Second), "a device at its target sends the chunk to host memory");
+	Check(admission.Local({UINT64_MAX / 4, 0, 3 * Second}, chunk, 3 * Second), "without a target every chunk stays in device memory");
 }
 
 }
@@ -413,6 +531,8 @@ int main() {
 	CheckCadence();
 	CheckChoose();
 	CheckLocate();
+	CheckPick();
+	CheckReclaimCadence();
 	CheckAdmission();
 	CheckExploration();
 	std::printf("kyty_shim_mirror_eviction: ok (%u checks)\n", checks);

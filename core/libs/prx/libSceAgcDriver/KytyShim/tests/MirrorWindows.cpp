@@ -802,6 +802,33 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 		return "a block bound at the target does not read its guest bytes";
 	}
 	if (graphics.spill_allocator == nullptr) std::printf("%s: no spill allocator, the host-memory chunk is not checked\n", Name);
+	if (graphics.spill_allocator != nullptr) {
+		const auto settles = mirror->Totals().settles;
+		mirror->Use(spilled, block);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1'100));
+		buffers.RunGarbageCollector();
+		if (mirror->Totals().settles != settles) return "a pass without old blocks waited for the binder";
+		if (!mirror->IsBound(spilled)) return "a block in use was given back from host memory";
+		MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+		age();
+		buffers.RunGarbageCollector();
+		if (mirror->IsBound(spilled)) return "an old chunk in host memory was not given back while the device had room";
+		if (mirror->Totals().settles != settles + 1) return "giving back a host chunk did not wait for the binder exactly once";
+		Finish(scheduler);
+		mirror->WaitIdle();
+		if (mirror->Totals().spilled_chunks != 0) return "a host chunk given back was not freed";
+		const auto [back, back_offset] = buffers.ObtainRange(spilled, block, false);
+		if (back->Handle() != mirror->Handle()) return "a range given back from host memory is not served from the mirror again";
+		AddressReader again(graphics, scheduler, block);
+		again.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(spilled), block);
+		Finish(scheduler);
+		if (!mirror->Ready(spilled, block) || mirror->Totals().spilled_chunks != 0) {
+			return "a block given back from host memory did not come back in device memory";
+		}
+		if (!ReadsPattern(again.Words(block), (spilled - address) / sizeof(uint32_t))) {
+			return "a block back in device memory does not read its guest bytes";
+		}
+	}
 	MirrorWindowsTestAccess::ForgetMemory(graphics);
 	renderer.UnmapMemory(address, GuestBytes);
 	Finish(scheduler);

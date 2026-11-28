@@ -3232,14 +3232,16 @@ void BufferCache::TickGuestMirror() {
 	    "[kyty-mirror] summary of the last {:.1f} s: {} frames; {} blocks of {} KiB bound ({:.1f} MiB, {} chunks of {} MiB) "
 	    "in a mirror of {} GiB; {} blocks bound in {} vkQueueBindSparse calls ({:.3f} calls and {:.2f} blocks per frame), {:.2f} "
 	    "ms in the calls, {:.1f} ms until they were done (longest {:.2f} ms); {} submissions waited for a bind; {} blocks unbound "
-	    "in {} evictions by age under memory pressure; {} chunks in host memory; {} blocks noted outside the mirror; "
+	    "in {} evictions by age; {} chunks in host memory; {} waits for the binder before an eviction; "
+	    "{} blocks noted outside the mirror; "
 	    "{} reads of unbound blocks; "
 	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget); {} bind requests, {:.3f} ms from the request to the bound block on "
 	    "average (longest {:.2f} ms)\n",
 	    seconds, frames, stats.bound_blocks, block >> 10u, static_cast<double>(stats.bound_blocks * block) / static_cast<double>(MiB),
 	    stats.chunks, std::max(GuestMirror::ChunkBytes, block) / MiB, mirror.Size() / GuestMirror::GiB, stats.blocks, stats.calls,
 	    per(stats.calls), per(stats.blocks), static_cast<double>(stats.call_ns) / 1e6, static_cast<double>(stats.done_ns) / 1e6,
-	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, stats.spilled_chunks, mirror.OutsideBlocks(),
+	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, stats.spilled_chunks, stats.settles,
+	    mirror.OutsideBlocks(),
 	    stats.unbound_reads, local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
 	    stats.requests != 0 ? static_cast<double>(stats.request_ns) / 1e6 / static_cast<double>(stats.requests) : 0.0,
 	    static_cast<double>(stats.request_longest_ns) / 1e6));
@@ -3294,7 +3296,7 @@ void BufferCache::EvictOldBlocks() {
 	    SteadyNs(),
 	    [this] {
 		    const auto local = m_graphics.GetLocalMemoryUsage();
-		    return MirrorEviction::Memory {local.usage, local.target};
+		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks()};
 	    },
 	    [this](uint64_t over, uint32_t older_than) -> const GuestMirror::Runs& {
 		    m_guest_mirror->PickVictims(over, older_than, m_victims);

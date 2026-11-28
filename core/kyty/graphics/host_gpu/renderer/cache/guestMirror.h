@@ -75,6 +75,7 @@ public:
 		uint64_t waits              = 0;
 		uint64_t unbound_reads      = 0;
 		uint64_t spilled_chunks     = 0;
+		uint64_t settles            = 0;
 	};
 
 	struct TeardownStats {
@@ -137,6 +138,7 @@ public:
 		ForEachSet(m_owned.get(), PageBits, vaddr, size, std::forward<Func>(func));
 	}
 	[[nodiscard]] uint64_t OutsideBlocks() const noexcept { return m_outside_blocks; }
+	[[nodiscard]] uint64_t HostChunks() const noexcept { return m_spilled_chunks.load(std::memory_order_relaxed); }
 	[[nodiscard]] bool     SharedQueue() const noexcept { return m_shared_queue; }
 
 	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
@@ -246,6 +248,7 @@ private:
 	std::unique_ptr<std::atomic<uint64_t>[]> m_bound;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_ready;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_owned;
+	std::unique_ptr<std::atomic<uint64_t>[]> m_host;
 	uint64_t                                 m_words          = 0;
 	UsageBitmap                              m_used;
 	std::vector<uint64_t>                    m_device;
@@ -262,12 +265,11 @@ private:
 	std::vector<Chunk>                 m_chunks;
 	uint32_t                           m_current_chunk = UINT32_MAX;
 	std::vector<Slot>                  m_free_slots;
+	std::vector<Slot>                  m_spill_slots;
 	std::vector<uint32_t>              m_free_chunks;
 	std::unordered_map<uint64_t, Slot> m_block_slots;
 	MirrorEviction::Admission          m_admission;
-	std::vector<MirrorEviction::Candidate> m_candidates;
-	std::vector<uint32_t>              m_live;
-	std::vector<uint64_t>              m_chosen;
+	MirrorEviction::Picker             m_picker;
 	std::vector<vk::SparseMemoryBind>  m_binds;
 
 	Common::AnnotatedMutex      m_mutex;
@@ -278,6 +280,7 @@ private:
 	std::atomic<uint64_t> m_bound_blocks {0};
 	std::atomic<uint64_t> m_chunk_count {0};
 	std::atomic<uint64_t> m_spilled_chunks {0};
+	std::atomic<uint64_t> m_settles {0};
 	std::atomic<uint64_t> m_calls {0};
 	std::atomic<uint64_t> m_blocks {0};
 	std::atomic<uint64_t> m_unbound_blocks {0};
