@@ -149,6 +149,61 @@ void CheckRebind(GraphicContext& graphics, uint64_t base, bool table) {
 	Require(!kept.binding.is_bound, std::string(path) + ": the replacement binding was not reset");
 }
 
+bool SameDescription(const TextureCache::ImageDesc& a, const TextureCache::ImageDesc& b) {
+	const auto& x = a.info;
+	const auto& y = b.info;
+	return x.data == y.data && x.stencil == y.stencil && x.metadata == y.metadata &&
+	       x.pixel_format == y.pixel_format && x.guest_format == y.guest_format && x.type == y.type &&
+	       x.extent == y.extent && x.resources == y.resources && x.pitch == y.pitch &&
+	       x.bytes_per_block == y.bytes_per_block && x.samples == y.samples && x.tile_mode == y.tile_mode &&
+	       x.bgra16 == y.bgra16 && x.tiled_slice_stride == y.tiled_slice_stride &&
+	       x.linear_slice_stride == y.linear_slice_stride && x.first_tail_level == y.first_tail_level &&
+	       a.view_info == b.view_info && a.type == b.type && a.heap == b.heap && a.candidate == b.candidate;
+}
+
+void CheckKeptDescription(GraphicContext& graphics, uint64_t base) {
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& executor  = renderer.GetRenderExecutor();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	ShaderModule plain;
+	plain.info.stage = ShaderType::Compute;
+	plain.info.info.images.push_back(SampledImage());
+	const ShaderRecompiler::IR::ResourceSnapshot texture {.images = {LinearTexture(base, 0)}};
+	const ShaderStageRuntime                     stage {&plain, &texture};
+	PreparedBindings                             prepared;
+
+	executor.PrepareBindings(stage, prepared);
+	Require(static_cast<bool>(prepared.images.at(0).image_id), "kept description: the texture was not resolved");
+	Require(prepared.images.at(0).lookup != nullptr && !prepared.images.at(0).reused,
+	        "kept description: the first binding did not come from a new lookup");
+	executor.RebindImages(prepared);
+	RenderExecutorTestAccess::Reset(executor);
+	const auto first_revision = prepared.images.at(0).copied_revision;
+	Require(prepared.images.at(0).copied_from != nullptr && first_revision != 0,
+	        "kept description: the recorded lookup was not noted on the binding");
+
+	for (int pass = 0; pass < 2; ++pass) {
+		executor.PrepareBindings(stage, prepared);
+		const auto& binding = prepared.images.at(0);
+		Require(binding.reused && binding.lookup != nullptr, "kept description: the lookup was not reused");
+		Require(binding.copied_from == binding.lookup && binding.copied_revision == binding.lookup->found.revision &&
+		            binding.copied_revision == first_revision,
+		        "kept description: the reused binding does not carry the revision of its lookup");
+		Require(binding.image_id == binding.lookup->found.image.id &&
+		            binding.image_serial == binding.lookup->found.image.serial &&
+		            binding.image_view == binding.lookup->found.view,
+		        "kept description: the reused binding does not hold the image of its lookup");
+		Require(SameDescription(binding.desc, binding.lookup->found.desc),
+		        "kept description: the kept description differs from the lookup it carries the revision of");
+		executor.RebindImages(prepared);
+		RenderExecutorTestAccess::Reset(executor);
+	}
+}
+
 }
 
 extern "C" int RunKytyStaleTextureBindingTest() {
@@ -179,6 +234,11 @@ extern "C" int RunKytyStaleTextureBindingTest() {
 		} catch (const std::exception& error) {
 			failure += failure.empty() ? error.what() : std::string("; ") + error.what();
 		}
+	}
+	try {
+		CheckKeptDescription(gpu.graphics, address + CaseBytes / 4);
+	} catch (const std::exception& error) {
+		failure += failure.empty() ? error.what() : std::string("; ") + error.what();
 	}
 	if (sceKernelMunmap(address, GuestBytes) != 0 && failure.empty()) {
 		failure = "could not unmap guest memory";
