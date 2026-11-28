@@ -187,6 +187,7 @@ void DecorateNonUniformDescriptor(EmitterState& state, uint32_t id, spv::Capabil
 
 ImageDefinition& ImageDescriptorDefinition(EmitterState& state, const IR::ImageResource& image,
                                            IR::DescriptorBindingKind kind) {
+	if (image.table_capacity == IR::RuntimeTableCapacity) return state.runtime_table_images[IR::ImageBindingIndex(kind)];
 	return (image.heap ? state.heap_images : state.images)[IR::ImageBindingIndex(kind)];
 }
 }

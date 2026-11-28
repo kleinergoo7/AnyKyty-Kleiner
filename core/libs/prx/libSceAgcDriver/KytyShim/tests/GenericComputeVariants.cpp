@@ -450,6 +450,76 @@ void CheckTableBankLayout() {
 	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "table positions");
 }
 
+void CheckRuntimeTableLayout() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> user_data(16, 0u);
+	const std::vector<uint32_t> code(LoopWords.begin(), LoopWords.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x9e3u;
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "the run-time table fixture has one image read through a descriptor table");
+		return;
+	}
+	auto& indirect        = *plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect.table_source = plan.info.buffers.front().source;
+	indirect.table_array  = true;
+	indirect.table_mask   = 0x7fu;
+	indirect.table_offset = 0;
+	translated.program.descriptor_sources = plan.descriptor_sources;
+	const auto a = MakeTexture(TextureA, Format8888);
+	const auto b = MakeTexture(TextureB, Format8888);
+	std::fill_n(g_guest, GuestBytes / 4u, 0u);
+	for (uint32_t i = 0; i < a.size(); ++i) {
+		Poke(TableAddress + i * 4u, a[i]);
+		Poke(TableAddress + 32u + i * 4u, b[i]);
+	}
+	std::array<uint32_t, 16> user {};
+	user[0] = user[4] = static_cast<uint32_t>(TableAddress);
+	user[1] = user[5] = static_cast<uint32_t>(TableAddress >> 32u);
+	user[2] = 3;
+	user[6] = 96;
+	user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	TestImageHeap heap;
+	const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &heap};
+	Materialized table;
+	table.ok = IR::MaterializeResources(plan, runtime, table.snapshot, table.specialization);
+	if (!table.ok || table.specialization.images.size() != 1 || table.specialization.images[0].table_capacity == 0u) {
+		Check(false, "the run-time table fixture materializes a table");
+		return;
+	}
+	auto runtime_shape                     = table.specialization;
+	runtime_shape.images[0].table_capacity = IR::RuntimeTableCapacity;
+	auto compiled = Recompiler::CompileProgram(std::move(translated), options, runtime_shape, 0);
+	const auto& bindings = compiled.program.bindings;
+	const auto  kind     = IR::DescriptorBindingForImage(compiled.program.info.images.front());
+	Check(!compiled.spirv.empty() && bindings.UsesRuntimeTables() && bindings.runtime_table_count == 1u &&
+	          kind.has_value() &&
+	          bindings.descriptor_counts[static_cast<size_t>(*kind)] == compiled.program.info.images.front().mip_count &&
+	          bindings.RuntimeTableDword() + bindings.runtime_table_count <= bindings.ShaderDataDwords(),
+	      "a run-time table adds no fixed descriptor to its root and one base word inside the shader data");
+	std::vector<IR::RuntimeTableRange> ranges;
+	const auto live = IR::RuntimeTableRanges(compiled.program.info.images, table.snapshot, ranges);
+	Check(live == table.snapshot.image_tables.front()->slots.size() && ranges.size() == 1u && ranges[0].first &&
+	          ranges[0].base == 0u && ranges[0].count == live,
+	      "a run-time table binds exactly its live slots");
+	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "run-time tables");
+}
+
 void CheckStoredFormatLayout() {
 	constexpr std::array<uint32_t, 7> words {0x34020082u, 0xe0001000u, 0x80000201u, 0xbf8c0000u,
 	                                         0xe0701000u, 0x80010201u, 0xbf810000u};
@@ -557,6 +627,44 @@ void RebindTableAndHeap(bool on) {
 		      "a fallback table whose recorded capacity reaches half the ceiling takes the ceiling");
 		Check(IR::ComputeFallbackFirst(plan, table.specialization),
 		      "a fallback needed for a table of descriptors is built before the natural variant");
+	}
+	{
+		IR::SetRuntimeImageTableLimit(4096u);
+		Materialized runtime_tables;
+		runtime_tables.ok =
+		    IR::MaterializeFallbackResources(plan, runtime, runtime_tables.snapshot, runtime_tables.specialization);
+		auto expected                     = dynamic_table;
+		expected.images[0].table_capacity = IR::RuntimeTableCapacity;
+		Check(runtime_tables.ok && runtime_tables.specialization == expected,
+		      "with run-time tables the fallback table keeps no capacity");
+		auto big        = table;
+		auto wide_table = *big.snapshot.image_tables[0];
+		wide_table.slots.resize(70000u, wide_table.slots.back());
+		big.snapshot.image_tables[0]              = std::make_shared<const IR::ImageTableSnapshot>(std::move(wide_table));
+		big.specialization.images[0].table_capacity = 131072u;
+		Check(!IR::AlignResources(plan, big.snapshot, big.specialization, expected, nullptr),
+		      "a run-time table beyond the host's descriptor limit is refused");
+		IR::SetRuntimeImageTableLimit(262144u);
+		Check(IR::AlignResources(plan, big.snapshot, big.specialization, expected, nullptr) == on,
+		      "a run-time table serves a table larger than the old capacity ceiling");
+		Check(!IR::AlignResources(plan, big.snapshot, big.specialization, fallback.specialization, nullptr),
+		      "a fixed fallback table refuses a table larger than its capacity");
+		auto images                     = plan.info.images;
+		images[0].table                 = 0;
+		images[0].table_capacity        = IR::RuntimeTableCapacity;
+		images.push_back(images[0]);
+		images.push_back(images[0]);
+		images[2].skip_degamma = true;
+		std::vector<IR::RuntimeTableRange> ranges;
+		const auto live = IR::RuntimeTableRanges(images, big.snapshot, ranges);
+		Check(live == 140000u && ranges.size() == 3u && ranges[0].first && !ranges[1].first && ranges[1].base == 0u &&
+		          ranges[2].first && ranges[2].base == 70000u && ranges[2].count == 70000u,
+		      "roots sharing a table and a view share their run-time range, another view gets its own");
+		IR::SetRuntimeImageTableLimit(0u);
+		Materialized fixed;
+		fixed.ok = IR::MaterializeFallbackResources(plan, runtime, fixed.snapshot, fixed.specialization);
+		Check(fixed.ok && fixed.specialization == fallback.specialization,
+		      "without host support the fallback table keeps a fixed capacity");
 	}
 	{
 		const std::array<const IR::ResourceSpecialization*, 2> known {&table.specialization, &fallback.specialization};
@@ -887,6 +995,7 @@ int main() {
 	CheckComputeQueueKeys();
 	Generic(on);
 	CheckTableBankLayout();
+	CheckRuntimeTableLayout();
 	CheckStoredFormatLayout();
 	RebindTableAndHeap(on);
 	if (g_failures != 0) {

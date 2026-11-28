@@ -60,6 +60,7 @@ std::unordered_map<uint64_t, std::vector<uint32_t>> ReadStore(const std::vector<
 constexpr uint32_t UserTagBase   = 0x08000000u;
 constexpr uint32_t MemoryTagBase = 0x10000000u;
 constexpr uint32_t TagStep       = 0x10000u;
+constexpr uint32_t RuntimeTableDescriptors = 262144u;
 constexpr uint64_t RegionLow     = 0x01000100ull;
 constexpr uint64_t ImageArena    = 0x0000700000000000ull;
 
@@ -2131,6 +2132,7 @@ int main(int argc, char** argv) {
 		else if (arg == "--leave-one-out") leave_one_out = true;
 		else if (arg == "--fresh-fallback") fresh_fallback = true;
 		else if (arg == "--keep-first-fallback") keep_first_fallback = true;
+		else if (arg == "--runtime-tables") IR::SetRuntimeImageTableLimit(RuntimeTableDescriptors);
 		else if (arg == "--against" && i + 1 < argc) against = argv[++i];
 		else if (arg == "--baseline" && i + 1 < argc) baseline = argv[++i];
 		else if (arg == "--write-baseline" && i + 1 < argc) write_baseline = argv[++i];
