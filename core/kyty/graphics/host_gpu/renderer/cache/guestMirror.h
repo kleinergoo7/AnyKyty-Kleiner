@@ -74,6 +74,7 @@ public:
 		uint64_t request_longest_ns = 0;
 		uint64_t waits              = 0;
 		uint64_t unbound_reads      = 0;
+		uint64_t spilled_chunks     = 0;
 	};
 
 	struct TeardownStats {
@@ -176,6 +177,7 @@ private:
 		VmaAllocation    allocation = nullptr;
 		uint32_t         used   = 0;
 		uint32_t         next   = 0;
+		bool             local  = true;
 	};
 	struct Slot {
 		uint32_t chunk = 0;
@@ -262,6 +264,7 @@ private:
 	std::vector<Slot>                  m_free_slots;
 	std::vector<uint32_t>              m_free_chunks;
 	std::unordered_map<uint64_t, Slot> m_block_slots;
+	MirrorEviction::Admission          m_admission;
 	std::vector<MirrorEviction::Candidate> m_candidates;
 	std::vector<uint32_t>              m_live;
 	std::vector<uint64_t>              m_chosen;
@@ -274,6 +277,7 @@ private:
 
 	std::atomic<uint64_t> m_bound_blocks {0};
 	std::atomic<uint64_t> m_chunk_count {0};
+	std::atomic<uint64_t> m_spilled_chunks {0};
 	std::atomic<uint64_t> m_calls {0};
 	std::atomic<uint64_t> m_blocks {0};
 	std::atomic<uint64_t> m_unbound_blocks {0};

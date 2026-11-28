@@ -1742,6 +1742,7 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size) {
 			                            m_guest_mirror->Size() - (m_guest_mirror->Offset(last - 1) + 1),
 			                            m_guest_mirror->GuestSpan() - (last - m_guest_mirror->Base())});
 			m_guest_mirror->NoteRange(last, leap, &m_fresh);
+			m_guest_mirror->Use(last, leap);
 			last += leap;
 		}
 		m_growth_ends[m_growth_next++ % m_growth_ends.size()] = last;
@@ -3231,13 +3232,14 @@ void BufferCache::TickGuestMirror() {
 	    "[kyty-mirror] summary of the last {:.1f} s: {} frames; {} blocks of {} KiB bound ({:.1f} MiB, {} chunks of {} MiB) "
 	    "in a mirror of {} GiB; {} blocks bound in {} vkQueueBindSparse calls ({:.3f} calls and {:.2f} blocks per frame), {:.2f} "
 	    "ms in the calls, {:.1f} ms until they were done (longest {:.2f} ms); {} submissions waited for a bind; {} blocks unbound "
-	    "in {} evictions by age under memory pressure; {} blocks noted outside the mirror; {} reads of unbound blocks; "
+	    "in {} evictions by age under memory pressure; {} chunks in host memory; {} blocks noted outside the mirror; "
+	    "{} reads of unbound blocks; "
 	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget); {} bind requests, {:.3f} ms from the request to the bound block on "
 	    "average (longest {:.2f} ms)\n",
 	    seconds, frames, stats.bound_blocks, block >> 10u, static_cast<double>(stats.bound_blocks * block) / static_cast<double>(MiB),
 	    stats.chunks, std::max(GuestMirror::ChunkBytes, block) / MiB, mirror.Size() / GuestMirror::GiB, stats.blocks, stats.calls,
 	    per(stats.calls), per(stats.blocks), static_cast<double>(stats.call_ns) / 1e6, static_cast<double>(stats.done_ns) / 1e6,
-	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, mirror.OutsideBlocks(),
+	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, stats.spilled_chunks, mirror.OutsideBlocks(),
 	    stats.unbound_reads, local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
 	    stats.requests != 0 ? static_cast<double>(stats.request_ns) / 1e6 / static_cast<double>(stats.requests) : 0.0,
 	    static_cast<double>(stats.request_longest_ns) / 1e6));
@@ -3281,7 +3283,7 @@ void BufferCache::RunGarbageCollector() {
 }
 
 void BufferCache::PaceGuestMirror() {
-	EvictOldBlocks();
+	if (m_mirror_pacer.Due(SteadyNs())) EvictOldBlocks();
 }
 
 void BufferCache::EvictOldBlocks() {
@@ -3300,6 +3302,7 @@ void BufferCache::EvictOldBlocks() {
 	    },
 	    [this](const GuestMirror::Runs& victims) -> uint64_t {
 		    if (victims.empty()) return 0;
+		    DrainHostCopies();
 		    EvictBlocks(victims);
 		    m_guest_mirror_evictions++;
 		    return victims.size();

@@ -483,19 +483,18 @@ void GuestMirror::Age(uint32_t frame) {
 void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims) {
 	victims.clear();
 	if (m_size == 0 || over == 0 || older_than == 0) return;
-	Flush();
-	WaitIdle();
 	MirrorEviction::Collect(
 	    m_words, [this](uint64_t word) { return m_bound[word].load(std::memory_order_acquire); },
-	    [this](uint64_t word) { return m_device[word]; }, m_used, older_than,
-	    [this](uint64_t block) {
-		    const auto found = m_block_slots.find(block);
-		    return found != m_block_slots.end() ? found->second.chunk : MirrorEviction::NoChunk;
-	    },
-	    m_candidates);
+	    [this](uint64_t word) { return m_device[word]; }, m_used, older_than, m_candidates);
+	if (m_candidates.empty()) return;
+	MirrorEviction::Locate(m_candidates, [this] { WaitIdle(); }, [this](uint64_t block) {
+		const auto found = m_block_slots.find(block);
+		if (found == m_block_slots.end()) return MirrorEviction::NoChunk;
+		return m_chunks[found->second.chunk].local ? found->second.chunk : MirrorEviction::Spilled;
+	});
 	m_live.assign(m_chunks.size(), 0);
 	for (size_t index = 0; index < m_chunks.size(); index++) {
-		if (m_chunks[index].memory) m_live[index] = m_chunks[index].used;
+		if (m_chunks[index].memory && m_chunks[index].local) m_live[index] = m_chunks[index].used;
 	}
 	const auto slots = static_cast<uint32_t>(std::max<uint64_t>(ChunkBytes >> m_block_bits, 1));
 	MirrorEviction::Choose(m_candidates, m_live, slots, BlockSize(), over, m_chosen);
@@ -688,7 +687,23 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 	allocation.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	Chunk chunk {.allocator = m_graphics.allocator};
 	VmaAllocationInfo info {};
-	auto result = vmaAllocateMemory(chunk.allocator, &requirements, &allocation, &chunk.allocation, &info);
+	auto result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	uint32_t host_types = 0;
+	for (uint32_t type = 0; type < VK_MAX_MEMORY_TYPES; type++) {
+		if ((m_memory_types >> type & 1u) != 0 && !m_graphics.IsLocalMemoryType(type)) host_types |= 1u << type;
+	}
+	if (host_types != 0 && m_graphics.spill_allocator != nullptr && m_graphics.CanReportMemoryUsage()) {
+		const auto local = m_graphics.GetLocalMemoryUsage();
+		if (!m_admission.Local({local.usage, local.target}, requirements.size)) {
+			auto host = requirements;
+			host.memoryTypeBits = host_types;
+			auto spill = allocation;
+			spill.preferredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+			result = vmaAllocateMemory(m_graphics.spill_allocator, &host, &spill, &chunk.allocation, &info);
+			if (result == VK_SUCCESS) chunk.allocator = m_graphics.spill_allocator;
+		}
+	}
+	if (result != VK_SUCCESS) result = vmaAllocateMemory(chunk.allocator, &requirements, &allocation, &chunk.allocation, &info);
 	if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && m_graphics.spill_allocator != nullptr) {
 		chunk.allocator = m_graphics.spill_allocator;
 		allocation.preferredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
@@ -699,8 +714,10 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		     vk::to_string(static_cast<vk::Result>(result)).c_str());
 	}
 	EXIT_IF(info.offset != 0);
-	chunk.charge.Add(MemoryTelemetry::Kind::Mirror, m_graphics.IsLocalMemoryType(info.memoryType), info.size);
+	chunk.local = m_graphics.IsLocalMemoryType(info.memoryType);
+	chunk.charge.Add(MemoryTelemetry::Kind::Mirror, chunk.local, info.size);
 	chunk.memory = info.deviceMemory;
+	if (!chunk.local) m_spilled_chunks.fetch_add(1, std::memory_order_relaxed);
 	if (!m_free_chunks.empty()) {
 		m_current_chunk = m_free_chunks.back();
 		m_free_chunks.pop_back();
@@ -806,6 +823,7 @@ void GuestMirror::Unbind(const Command& command) {
 		if (chunk.memory && chunk.used == 0) {
 			vmaFreeMemory(chunk.allocator, chunk.allocation);
 			chunk.charge.Release();
+			if (!chunk.local) m_spilled_chunks.fetch_sub(1, std::memory_order_relaxed);
 			chunk          = {};
 			emptied[index] = true;
 			m_free_chunks.push_back(index);
@@ -938,6 +956,7 @@ GuestMirror::TeardownStats GuestMirror::Teardown() {
 	}
 	m_chunks.clear();
 	m_chunk_count.store(0, std::memory_order_relaxed);
+	m_spilled_chunks.store(0, std::memory_order_relaxed);
 	stats.free_ns = Now() - free_start;
 	const auto destroy_start = Now();
 	StallSnapshot::Unregister(this);
@@ -961,7 +980,8 @@ GuestMirror::Stats GuestMirror::Totals() const {
 	        .request_ns         = m_request_ns.load(std::memory_order_relaxed),
 	        .request_longest_ns = m_request_longest_ns.load(std::memory_order_relaxed),
 	        .waits              = m_waits.load(std::memory_order_relaxed),
-	        .unbound_reads      = m_unbound_reads.load(std::memory_order_relaxed)};
+	        .unbound_reads      = m_unbound_reads.load(std::memory_order_relaxed),
+	        .spilled_chunks     = m_spilled_chunks.load(std::memory_order_relaxed)};
 }
 
 GuestMirror::Stats GuestMirror::TakeStats() {

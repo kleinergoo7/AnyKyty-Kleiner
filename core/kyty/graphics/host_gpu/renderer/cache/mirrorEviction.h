@@ -22,6 +22,7 @@ struct MirrorEviction {
 	static constexpr int64_t  CheckNs    = 1'000'000'000;
 	static constexpr int64_t  RushNs     = 100'000'000;
 	static constexpr uint32_t NoChunk    = UINT32_MAX;
+	static constexpr uint32_t Spilled    = UINT32_MAX - 1;
 
 	struct Memory {
 		uint64_t usage  = 0;
@@ -47,9 +48,9 @@ struct MirrorEviction {
 		return usage + Margin - target;
 	}
 
-	template <typename Bound, typename Device, typename ChunkOf>
+	template <typename Bound, typename Device>
 	static void Collect(uint64_t words, Bound&& bound, Device&& device, const UsageBitmap& used, uint32_t older_than,
-	                    ChunkOf&& chunk_of, std::vector<Candidate>& out) {
+	                    std::vector<Candidate>& out) {
 		out.clear();
 		if (older_than == 0) return;
 		for (uint64_t word = 0; word < words; word++) {
@@ -58,10 +59,35 @@ struct MirrorEviction {
 				const auto block = word * 64 + static_cast<uint64_t>(std::countr_zero(bits));
 				const auto age   = used.Stamp(block);
 				if (age >= older_than) continue;
-				out.push_back({block, chunk_of(block), age, (devices >> (block % 64) & 1u) != 0});
+				out.push_back({block, NoChunk, age, (devices >> (block % 64) & 1u) != 0});
 			}
 		}
 	}
+
+	template <typename Settle, typename ChunkOf>
+	static void Locate(std::vector<Candidate>& candidates, Settle&& settle, ChunkOf&& chunk_of) {
+		if (candidates.empty()) return;
+		settle();
+		for (auto& candidate: candidates) candidate.chunk = chunk_of(candidate.block);
+		std::erase_if(candidates, [](const Candidate& candidate) { return candidate.chunk == Spilled; });
+	}
+
+	class Admission {
+	public:
+		[[nodiscard]] bool Local(const Memory& memory, uint64_t bytes) noexcept {
+			if (memory.usage != m_seen) {
+				m_seen   = memory.usage;
+				m_unseen = 0;
+			}
+			if (memory.target != 0 && memory.usage + m_unseen + bytes > memory.target) return false;
+			m_unseen += bytes;
+			return true;
+		}
+
+	private:
+		uint64_t m_seen   = 0;
+		uint64_t m_unseen = 0;
+	};
 
 	static void Choose(std::vector<Candidate>& candidates, std::span<const uint32_t> live, uint32_t slots, uint64_t block_bytes,
 	                   uint64_t over, std::vector<uint64_t>& out) {
