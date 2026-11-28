@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
@@ -2193,49 +2194,27 @@ bool PipelineCache::InitializeDriverCache() {
 	} else if (!m_driver_cache_path.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: initializing {}", path);
 	}
-	std::vector<uint8_t> initial_data;
+	DriverCacheFile::Payload       initial_data;
 	MemoryTelemetry::PipelineBytes tracked_bytes;
 	if (cache_exists) {
-		Common::File file(m_driver_cache_path, Common::File::Mode::Read);
-		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
-		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
-		if (file_size >= signature.size() + sizeof(uint64_t) &&
-		    file_size <= std::numeric_limits<uint32_t>::max()) {
-			std::string cached_signature(signature.size(), '\0');
-			uint64_t    payload_hash = 0;
-			initial_data.resize(file_size - signature.size() - sizeof(payload_hash));
-			tracked_bytes.Set(initial_data.capacity());
-			uint32_t signature_read = 0;
-			uint32_t hash_read      = 0;
-			uint32_t payload_read   = 0;
-			file.Read(cached_signature.data(), static_cast<uint32_t>(cached_signature.size()),
-			          &signature_read);
-			file.Read(&payload_hash, sizeof(payload_hash), &hash_read);
-			file.Read(initial_data.data(), static_cast<uint32_t>(initial_data.size()),
-			          &payload_read);
-			file.Close();
-			if (signature_read != cached_signature.size() || hash_read != sizeof(payload_hash) ||
-			    payload_read != initial_data.size() || cached_signature != signature ||
-			    XXH3_64bits(initial_data.data(), initial_data.size()) != payload_hash) {
-				initial_data.clear();
-				PipelineCacheLog(
-				    "Vulkan pipeline cache: invalidating {} (driver or data mismatch)",
-				    path);
-			}
-		} else {
-			file.Close();
+		const auto read = DriverCacheFile::Read(
+		    m_driver_cache_path, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()), initial_data,
+		    [&](size_t bytes) { tracked_bytes.Set(bytes); });
+		if (read == DriverCacheFile::ReadResult::InvalidSize) {
 			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (invalid file size)", path);
+		} else if (read == DriverCacheFile::ReadResult::Mismatch) {
+			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (driver or data mismatch)", path);
 		}
 	}
 
 	vk::PipelineCacheCreateInfo create {};
-	create.initialDataSize = initial_data.size();
-	create.pInitialData    = initial_data.empty() ? nullptr : initial_data.data();
+	create.initialDataSize = initial_data.size;
+	create.pInitialData    = initial_data.size == 0 ? nullptr : initial_data.data.get();
 	auto result = MemoryTelemetry::Create(m_graphics.device, create, m_driver_cache);
-	if (result != vk::Result::eSuccess && !initial_data.empty()) {
+	if (result != vk::Result::eSuccess && initial_data.size != 0) {
 		PipelineCacheLog("Vulkan pipeline cache: driver rejected {} ({}); starting empty", path,
 		                 vk::to_string(result));
-		initial_data.clear();
+		initial_data = {};
 		create.initialDataSize = 0;
 		create.pInitialData    = nullptr;
 		result = MemoryTelemetry::Create(m_graphics.device, create, m_driver_cache);
@@ -2245,9 +2224,9 @@ bool PipelineCache::InitializeDriverCache() {
 		m_driver_cache = nullptr;
 		return false;
 	}
-	if (!initial_data.empty()) {
+	if (initial_data.size != 0) {
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
-		                 static_cast<double>(initial_data.size()) / 1'000'000.0, path);
+		                 static_cast<double>(initial_data.size) / 1'000'000.0, path);
 	} else {
 		PipelineCacheLog("Vulkan pipeline cache: initialized empty");
 	}
@@ -2262,7 +2241,7 @@ bool PipelineCache::InitializeDriverCache() {
 			PostDueDriverCache();
 		}
 	});
-	return !initial_data.empty();
+	return initial_data.size != 0;
 }
 
 void PipelineCache::CheckpointDriverCache(bool slow_creation) {
@@ -2318,17 +2297,20 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {
 		size   = 0;
 		result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr);
-		if (result != vk::Result::eSuccess || size == 0 ||
-		    size > std::numeric_limits<uint32_t>::max()) {
+		if (result != vk::Result::eSuccess || size == 0) {
 			break;
 		}
-		if (checkpoint) {
-			const auto memory = Common::ReadSystemMemory();
-			if (memory && !ManifestAdmission::CheckpointFits(size, memory->total, memory->available)) {
+		if (const auto memory = Common::ReadSystemMemory();
+		    memory && !ManifestAdmission::CheckpointFits(size, memory->total, memory->available)) {
+			if (checkpoint) {
 				std::lock_guard lock(m_driver_cache_mutex);
 				m_driver_cache_dirty = true;
-				return;
+			} else {
+				PipelineCacheLog("Vulkan pipeline cache: save skipped ({:.2f} MB, {:.2f} MB of memory available)",
+				                 static_cast<double>(size) / 1'000'000.0,
+				                 static_cast<double>(memory->available) / 1'000'000.0);
 			}
+			return;
 		}
 		payload = std::make_unique_for_overwrite<uint8_t[]>(size);
 		tracked_bytes.Set(size);
@@ -2339,36 +2321,25 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		payload.reset();
 		tracked_bytes.Set(0);
 	}
-	if (result != vk::Result::eSuccess || size == 0 ||
-	    size > std::numeric_limits<uint32_t>::max()) {
+	if (result != vk::Result::eSuccess || size == 0) {
 		PipelineCacheLog("Vulkan pipeline cache: save failed ({}, {:.2f} MB)",
 		                 vk::to_string(result), static_cast<double>(size) / 1'000'000.0);
 		return;
 	}
-	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
-	const auto payload_hash = XXH3_64bits(payload.get(), size);
-	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
 	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
 		return;
 	}
-	auto temp_path = m_driver_cache_path;
-	temp_path += ".tmp";
-	Common::File file;
-	uint32_t     prefix_written  = 0;
-	uint32_t     payload_written = 0;
-	if (file.Create(temp_path)) {
-		file.Write(prefix.data(), static_cast<uint32_t>(prefix.size()), &prefix_written);
-		file.Write(payload.get(), static_cast<uint32_t>(size), &payload_written);
+	const auto written = DriverCacheFile::Write(m_driver_cache_path,
+	                                            DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()),
+	                                            std::span<const uint8_t>(payload.get(), size));
+	if (written == DriverCacheFile::WriteResult::NoSpace) {
+		PipelineCacheLog("Vulkan pipeline cache: not saved, not enough disk space for {:.2f} MB in {}",
+		                 static_cast<double>(size) / 1'000'000.0,
+		                 Common::PathToString(m_driver_cache_path.parent_path()));
+		return;
 	}
-	const bool flushed = !file.IsInvalid() && file.Flush();
-	file.Close();
-	const bool written = prefix_written == prefix.size() && payload_written == size && flushed;
-	std::error_code error;
-	if (written) {
-		std::filesystem::rename(temp_path, m_driver_cache_path, error);
-	}
-	if (!written || error) {
+	if (written != DriverCacheFile::WriteResult::Written) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 		                 Common::PathToString(m_driver_cache_path));
 		return;

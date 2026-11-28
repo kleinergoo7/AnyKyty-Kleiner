@@ -431,6 +431,17 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_async_pipeline_waits PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_ASYNC_PIPELINES=1"
             PASS_REGULAR_EXPRESSION "kyty_shim_async_pipeline_waits: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFile.cpp)
+    add_test_executable(kyty_shim_driver_cache_file_tests ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFileMain.cpp)
+    configure_host_test_executable(kyty_shim_driver_cache_file_tests)
+    target_link_libraries(kyty_shim_driver_cache_file_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_driver_cache_file COMMAND kyty_shim_driver_cache_file_tests)
+    set_tests_properties(kyty_shim_driver_cache_file PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+            ENVIRONMENT "__GL_SHADER_DISK_CACHE=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_driver_cache_file: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_driver_cache_file_large COMMAND kyty_shim_driver_cache_file_tests large)
+    set_tests_properties(kyty_shim_driver_cache_file_large PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE
+            PASS_REGULAR_EXPRESSION "kyty_shim_driver_cache_file: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(WIN32)
