@@ -46,6 +46,7 @@
 #include <mutex>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include <xxhash.h>
@@ -58,6 +59,8 @@ using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
 
 constexpr size_t MaxTableElements   = size_t {1} << 16u;
 constexpr size_t TableElementBudget = 8 * MaxTableElements;
+constexpr size_t TableStateBudgetBytes     = size_t {256} << 20u;
+constexpr size_t PersistentDescriptorBytes = 64;
 
 constexpr auto TableOversized = [](const auto& table) { return table.elements.size() > MaxTableElements; };
 
@@ -1300,30 +1303,39 @@ void RenderExecutor::TrimTableResolutions() {
 	}
 }
 
+size_t RenderExecutor::TableStateBytes(const TableBindingState& state) {
+	const auto   bytes = [](const auto& items) { return items.capacity() * sizeof(*items.data()); };
+	const size_t sets  = (static_cast<bool>(state.slot_set) ? 1u : 0u) + state.ring.size();
+	return sizeof(state) + bytes(state.ranges) + bytes(state.values) + bytes(state.elements) + bytes(state.slots) +
+	       bytes(state.infos) + bytes(state.slot_infos) + bytes(state.element_slot_begin) + bytes(state.element_slots) +
+	       bytes(state.spans) + bytes(state.always) + bytes(state.unchecked_backing) + bytes(state.marks) +
+	       bytes(state.checked) + bytes(state.ring) + bytes(state.slot_log) + state.watch.Bytes() +
+	       sets * state.slot_infos.size() * PersistentDescriptorBytes;
+}
+
 size_t RenderExecutor::TrimTableBindings() {
 	size_t slots = 0;
+	size_t bytes = 0;
 	for (const auto& [program, state]: m_table_states) {
 		slots += state.values.capacity();
+		bytes += TableStateBytes(state);
 	}
-	if (slots <= TableElementBudget) {
+	m_table_state_bytes = bytes;
+	if (bytes <= TableStateBudgetBytes) {
 		return slots;
 	}
 	constexpr uint64_t RecentPreparations = 256;
-	std::vector<std::pair<uint64_t, const void*>> candidates;
+	std::vector<std::tuple<bool, uint64_t, const void*>> candidates;
 	for (const auto& [program, state]: m_table_states) {
-		if (m_table_prepare_stamp - state.last_prepared >= RecentPreparations) {
-			candidates.emplace_back(state.last_prepared, program);
-		}
+		candidates.emplace_back(m_table_prepare_stamp - state.last_prepared < RecentPreparations, state.last_prepared,
+		                        program);
 	}
-	if (candidates.empty()) {
-		return slots;
-	}
-	std::ranges::sort(candidates, {}, &decltype(candidates)::value_type::first);
+	std::ranges::sort(candidates);
 	auto& semaphore = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto& heap      = m_context.GetDescriptorHeap();
 	semaphore.Refresh();
-	for (const auto& [stamp, program]: candidates) {
-		if (slots <= TableElementBudget) {
+	for (const auto& [recent, stamp, program]: candidates) {
+		if (bytes <= TableStateBudgetBytes) {
 			break;
 		}
 		const auto found = m_table_states.find(program);
@@ -1337,9 +1349,11 @@ size_t RenderExecutor::TrimTableBindings() {
 			heap.ReleasePersistent(entry.set);
 		}
 		slots -= state.values.capacity();
+		bytes -= TableStateBytes(state);
 		m_table_states.erase(found);
 		m_table_stats.retired_bindings++;
 	}
+	m_table_state_bytes = bytes;
 	return slots;
 }
 
@@ -1370,13 +1384,15 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    "a size mismatch); table cache of {} entries, one generation per entry: {} lookups, {} hits, {} new keys, "
 	    "{} keys made again after an eviction, {} evictions, {} cleared past {} elements, {} cleared for the element "
 	    "budget, {} generation bumps; {} entries in use, {} keys seen, {} elements; "
-	    "{} shader bindings retained with {} slots, {} bindings retired; {} reused tables rebound over {} elements, "
+	    "{} shader bindings retained with {} slots ({:.1f} MiB of a {} MiB ceiling), {} bindings retired; {} reused "
+	    "tables rebound over {} elements, "
 	    "{} elements checked, {} full scans\n",
 	    seconds, taken.prepared, taken.bindings, taken.reused, taken.prepared - taken.reused, taken.unfinished,
 	    taken.renewed, taken.layout, taken.left_renewed + taken.left_size, taken.left_renewed, taken.left_size,
 	    m_table_resolutions.Capacity(), cache.lookups, cache.hits, cache.created, cache.recreated, cache.evicted,
 	    cache.overflowed, MaxTableElements, cache.trimmed, cache.generations, m_table_resolutions.Size(),
 	    m_table_resolutions.KnownKeys(), m_table_element_count, m_table_states.size(), binding_slots,
+	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u), TableStateBudgetBytes >> 20u,
 	    taken.retired_bindings, taken.rebinds, taken.elements, taken.candidates, taken.full_scans));
 }
 
