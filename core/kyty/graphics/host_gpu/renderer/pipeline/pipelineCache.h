@@ -1174,6 +1174,8 @@ void DescribeDriverPipelineCreation(std::string& report);
                                       std::vector<uint8_t>&        record);
 [[nodiscard]] bool DecodeStoredSpirv(std::span<const uint8_t> frame, uint64_t checksum, bool plain,
                                      std::vector<uint32_t>& spirv);
+void RestoreStoredShaderData(ShaderRecompiler::IR::CompiledShaderInfo& info);
+void RestoreStoredShaderData(ShaderModule& module);
 
 #if defined(ANYPS5_KYTY)
 [[nodiscard]] std::vector<uint8_t> ComputeShaderStoreHeader(const GraphicContext& graphics);
