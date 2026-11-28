@@ -51,6 +51,17 @@ void PlaceBackgroundCompileThread(bool low_priority);
 
 [[nodiscard]] const char*& PipelineRouteNote();
 
+[[nodiscard]] std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
+                                         const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout);
+
+template <typename Parts>
+[[nodiscard]] bool LibraryStateRequested(const Parts& pre_rasterization, const Parts& fragment_shader,
+                                         const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
+                                         vk::PipelineLayout layout) {
+	return pre_rasterization.contains(LibraryPartKey(PipelineLibraryPart::PreRasterization, key, stages, layout)) &&
+	       fragment_shader.contains(LibraryPartKey(PipelineLibraryPart::FragmentShader, key, stages, layout));
+}
+
 class PipelineLibraries {
 public:
 	using Stages = std::array<const ShaderModule*, 4>;
@@ -64,7 +75,6 @@ public:
 	[[nodiscard]] static bool Eligible(const Stages& stages);
 	bool Link(PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key, const Stages& stages,
 	          bool ready_only = false);
-	void NotePreparedPipeline(const GraphicsPipelineKey& key, const Stages& stages);
 	void Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
@@ -93,7 +103,8 @@ private:
 	vk::Pipeline             Await(const std::shared_ptr<Library>& library);
 	void                     BuildIfQueued(const std::shared_ptr<Library>& library);
 	void                     Build(const std::shared_ptr<Library>& library);
-	bool                     SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native);
+	bool                     SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native,
+	                                            vk::PipelineLayout layout);
 	vk::PipelineLayout       LibraryLayout(const std::string& key, const GraphicsPipelineKey& pipeline_key,
 	                                       const Stages& stages, bool native);
 	void                     Worker();
@@ -106,7 +117,6 @@ private:
 	std::condition_variable                                                 m_available;
 	std::condition_variable                                                 m_done;
 	std::array<std::unordered_map<std::string, std::shared_ptr<Library>>, 4> m_parts;
-	std::unordered_set<std::string>                                          m_prepared_shader_states;
 	std::unordered_map<std::string, PipelineCache::Pipeline>                 m_layouts;
 	std::deque<std::shared_ptr<Library>>                                     m_queue;
 	bool                                                                     m_stopping = false;

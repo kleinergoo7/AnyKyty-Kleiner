@@ -1,4 +1,6 @@
+#include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -10,6 +12,7 @@
 #include <cstring>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -641,6 +644,53 @@ void GenericScalarTableHeap() {
     Require(!BindGenericGraphics(plan, snapshot, fewer, shape), "a missing heap view was bound");
 }
 
+void SpeculationCoveredByRequestedLibraries() {
+    ShaderModule vertex;
+    ShaderModule pixel;
+    vertex.id = 1;
+    pixel.id = 2;
+    vertex.info.stage = ShaderType::Vertex;
+    pixel.info.stage = ShaderType::Pixel;
+    const std::array<const ShaderModule*, 4> stages {&vertex, nullptr, nullptr, &pixel};
+    HW::Context context;
+    const HW::UserConfig user_config;
+    GraphicsPipelineKey speculative {};
+    speculative.stage_ids = {1, 0, 0, 2};
+    speculative.static_params = LibraryStaticParameters(context, user_config, false, {}, true, false);
+
+    auto drawn = speculative;
+    drawn.rendering.color_count = 1;
+    drawn.rendering.color_formats[0] = vk::Format::eR8G8B8A8Unorm;
+    drawn.vertex_input.binding_count = 1;
+    drawn.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+    drawn.static_params.color_mask[0] = 0xf;
+    drawn.static_params.blend_enable[0] = true;
+    auto other_targets = drawn;
+    other_targets.rendering.color_formats[0] = vk::Format::eR16G16B16A16Sfloat;
+    other_targets.static_params.blend_enable[0] = false;
+
+    std::unordered_map<std::string, int> pre_rasterization;
+    std::unordered_map<std::string, int> fragment_shader;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, speculative, stages, nullptr),
+            "a speculation was covered although no library of its state was requested");
+    pre_rasterization.emplace(LibraryPartKey(PipelineLibraryPart::PreRasterization, drawn, stages, nullptr), 0);
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, speculative, stages, nullptr),
+            "a speculation was covered by its pre-raster library alone");
+    fragment_shader.emplace(LibraryPartKey(PipelineLibraryPart::FragmentShader, drawn, stages, nullptr), 0);
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, speculative, stages, nullptr),
+            "the libraries a draw requested do not cover the speculation of its shaders");
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, other_targets, stages, nullptr),
+            "the libraries of a draw do not serve a draw of the same shaders to other targets");
+    auto culled = speculative;
+    culled.static_params.polygon_mode = vk::PolygonMode::eLine;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, culled, stages, nullptr),
+            "libraries of another rasterization covered a speculation");
+    auto sampled = speculative;
+    sampled.static_params.samples = 4;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
+            "libraries of another sample count covered a speculation");
+}
+
 }
 
 int main() {
@@ -655,6 +705,7 @@ int main() {
     GenericShapeRefusalsNameTheirReason();
     GenericSelectedCandidates();
     GenericScalarTableHeap();
+    SpeculationCoveredByRequestedLibraries();
     TableGraphicsModuleRoundTrips();
     NativeGraphicsRequiresExactTableStages();
     StoredComputeModuleSelection();

@@ -3737,9 +3737,6 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 #endif
 	m_async_finished.notify_all();
 	if (!admitted) return;
-#if defined(ANYPS5_KYTY)
-	if (created && m_libraries != nullptr) m_libraries->NotePreparedPipeline(key, stages);
-#endif
 	const auto elapsed = std::chrono::steady_clock::now() - start;
 	std::scoped_lock lock(state.mutex);
 	if (!created) ManifestLog("[kyty-startup] unresolved_graphics key={:016x} reason=creation_failed", key_hash);
