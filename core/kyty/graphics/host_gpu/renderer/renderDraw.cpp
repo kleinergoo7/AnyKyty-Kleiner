@@ -2307,7 +2307,6 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		index_begin     = index_source.address & ~uint64_t {3};
 		index_end       = (index_source.address + size + 3u) & ~uint64_t {3};
 	}
-	auto&                            bindings = m_graphics_bindings;
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
 	if (!state_templates && m_draw_resource_key != 0 && !pipeline.uses_image_heap &&
@@ -2316,36 +2315,37 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		draw_template = FindDrawTemplate(template_key, runtimes);
 	}
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
+		auto& vertex = GraphicsStageBindings(state.vertex_info[i].stage);
 		if (draw_template != nullptr) {
-			PrepareBindingsFromTemplate(state.vertex_info[i].stage, draw_template->stages[i],
-			                            bindings.vertex[i]);
+			PrepareBindingsFromTemplate(state.vertex_info[i].stage, draw_template->stages[i], vertex);
 		} else {
-			PrepareBindings(state.vertex_info[i].stage, bindings.vertex[i]);
+			PrepareBindings(state.vertex_info[i].stage, vertex);
 		}
 		const auto& layout = state.vertex_info[i].stage.module->info.bindings;
 		if (layout.clip_plane_dwords != 0) {
 			const auto& planes = buffer.GetRegisters().GetUserClipPlanes();
 			EXIT_IF(layout.clip_plane_dwords > planes.size());
 			std::copy_n(planes.begin(), layout.clip_plane_dwords,
-			            bindings.vertex[i].shader_data.begin() + layout.ClipPlaneDword());
+			            vertex.shader_data.begin() + layout.ClipPlaneDword());
 		}
-		descriptor_stages[stage_count++] = &bindings.vertex[i];
+		descriptor_stages[stage_count++] = &vertex;
 	}
+	PreparedBindings* pixel = nullptr;
 	if (state.ps_active) {
+		pixel = &GraphicsStageBindings(state.ps_input_info.stage);
 		if (draw_template != nullptr) {
-			PrepareBindingsFromTemplate(state.ps_input_info.stage, draw_template->stages[stage_count],
-			                            bindings.pixel);
+			PrepareBindingsFromTemplate(state.ps_input_info.stage, draw_template->stages[stage_count], *pixel);
 		} else {
-			PrepareBindings(state.ps_input_info.stage, bindings.pixel);
+			PrepareBindings(state.ps_input_info.stage, *pixel);
 		}
-		descriptor_stages[stage_count++] = &bindings.pixel;
+		descriptor_stages[stage_count++] = pixel;
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, std::span {m_draw_targets->colors, m_draw_targets->color_count});
 #if defined(ANYPS5_KYTY)
 	m_packed_target_slots = 0;
 	if (state.ps_active && state.ps_input_info.target_packed_blend_mask != 0u) {
-		PreparePackedTargets(buffer, bindings.pixel, state.ps_input_info);
+		PreparePackedTargets(buffer, *pixel, state.ps_input_info);
 	}
 #endif
 	const bool template_held =
@@ -2414,7 +2414,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 
 	m_context.GetOcclusionQueries().WriteForReaders();
 	if (state.ps_active) {
-		PrepareDrawRayTracing(m_context, buffer, bindings.pixel);
+		PrepareDrawRayTracing(m_context, buffer, *pixel);
 	}
 	auto vk_buffer = buffer.Handle();
 	if (!mesh_active) {

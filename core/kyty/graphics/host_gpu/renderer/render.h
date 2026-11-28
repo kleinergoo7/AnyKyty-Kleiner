@@ -271,6 +271,7 @@ public:
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	PreparedBindings& ComputeBindings(const ShaderStageRuntime& runtime);
+	PreparedBindings& GraphicsStageBindings(const ShaderStageRuntime& runtime);
 	void FindBuffers(std::span<PreparedBindings* const> stages);
 	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0);
 	void                           RebindImages(PreparedBindings& bindings);
@@ -312,11 +313,6 @@ private:
 
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
-
-	struct GraphicsBindings {
-		std::array<PreparedBindings, 3> vertex;
-		PreparedBindings                pixel;
-	};
 
 	struct TableElementResolution {
 		uint64_t       prepared_stamp = 0;
@@ -642,19 +638,20 @@ private:
 	};
 
 	RenderContext&                        m_context;
-	GraphicsBindings                     m_graphics_bindings;
 	DrawTargets                           m_targets;
 	DrawTargets*                          m_draw_targets = &m_targets;
 	PipelineCache::Pipeline*              m_prepared_graphics_pipeline = nullptr;
-	struct ComputeBindingSet {
+	struct BindingSet {
 		PreparedBindings bindings;
 		const void*      program = nullptr;
 		uint64_t         key     = 0;
 		uint64_t         used    = 0;
 	};
-	static constexpr size_t              ComputeBindingKeptImages = 1024;
-	std::array<ComputeBindingSet, 8>     m_compute_binding_sets;
-	uint64_t                             m_compute_binding_clock = 0;
+	static constexpr size_t              BindingSetKeptImages = 1024;
+	std::array<BindingSet, 8>            m_compute_binding_sets;
+	std::array<BindingSet, 16>           m_graphics_binding_sets;
+	uint64_t                             m_binding_set_clock = 0;
+	PreparedBindings& PooledBindings(std::span<BindingSet> sets, const ShaderStageRuntime& runtime);
 	std::shared_ptr<RayTracingCheck>     m_rt_check;
 	std::shared_ptr<WaveSplitCheck>      m_split_check;
 	std::shared_ptr<WaveSplitCheck>      m_generic_check;

@@ -2351,6 +2351,14 @@ void RenderExecutor::ResetBindings() {
 }
 
 PreparedBindings& RenderExecutor::ComputeBindings(const ShaderStageRuntime& runtime) {
+	return PooledBindings(m_compute_binding_sets, runtime);
+}
+
+PreparedBindings& RenderExecutor::GraphicsStageBindings(const ShaderStageRuntime& runtime) {
+	return PooledBindings(m_graphics_binding_sets, runtime);
+}
+
+PreparedBindings& RenderExecutor::PooledBindings(std::span<BindingSet> sets, const ShaderStageRuntime& runtime) {
 	const auto& images = runtime.resources->images;
 	uint64_t    key    = 0xcbf29ce484222325ull ^ images.size();
 	const auto  mix    = [&](const ShaderRecompiler::IR::DescriptorValue& value) {
@@ -2366,13 +2374,13 @@ PreparedBindings& RenderExecutor::ComputeBindings(const ShaderStageRuntime& runt
 		mix(images.back());
 	}
 	const void*        program    = &runtime.module->info;
-	ComputeBindingSet* oldest     = nullptr;
-	ComputeBindingSet* own_oldest = nullptr;
-	uint32_t           own        = 0;
-	for (auto& set: m_compute_binding_sets) {
+	BindingSet* oldest     = nullptr;
+	BindingSet* own_oldest = nullptr;
+	uint32_t    own        = 0;
+	for (auto& set: sets) {
 		if (set.program == program) {
 			if (set.key == key) {
-				set.used = ++m_compute_binding_clock;
+				set.used = ++m_binding_set_clock;
 				return set.bindings;
 			}
 			++own;
@@ -2385,12 +2393,12 @@ PreparedBindings& RenderExecutor::ComputeBindings(const ShaderStageRuntime& runt
 		}
 	}
 	auto& chosen = oldest->used != 0u && own >= 2u ? *own_oldest : *oldest;
-	if (chosen.program != program && chosen.bindings.images.capacity() > ComputeBindingKeptImages) {
+	if (chosen.program != program && chosen.bindings.images.capacity() > BindingSetKeptImages) {
 		chosen.bindings = {};
 	}
 	chosen.program = program;
 	chosen.key     = key;
-	chosen.used    = ++m_compute_binding_clock;
+	chosen.used    = ++m_binding_set_clock;
 	return chosen.bindings;
 }
 
