@@ -370,18 +370,31 @@ int Sparse() {
 	mirror.Age(900);
 	mirror.NoteDevice(run_base + 4 * block, 1);
 	GuestMirror::Runs victims;
-	mirror.PickOldest(2, 1000, victims);
-	Check(victims.size() == 1 && victims[0] == std::pair {start + block, start + 3 * block},
-	      "the oldest blocks go first, the lowest address first among equals, joined in runs");
-	mirror.PickOldest(302, 1000, victims);
-	Check(!covers(victims, run_base + 4 * block) && covers(victims, run_base + 2 * block),
-	      "a block reached by device address goes last");
-	mirror.PickOldest(400, 600, victims);
-	Check(covers(victims, first) && !covers(victims, run_base + 2 * block) && covers(victims, run_base + 4 * block),
-	      "no block used since the given frame goes");
-	mirror.Use(run_base, 1);
-	mirror.PickOldest(400, 1000, victims);
-	Check(!covers(victims, run_base), "a block used in the current frame does not go");
+	const auto        slots   = GuestMirror::ChunkBytes / block;
+	const auto        settles = mirror.Totals().settles;
+	mirror.PickVictims(0, 1000, victims);
+	Check(victims.empty() && mirror.Totals().settles == settles,
+	      "without pressure and without host chunks, a pick gives nothing back and does not wait for the binder");
+	if (slots > 400) {
+		const auto spare = (slots - 303) * block;
+		mirror.PickVictims(block, 600, victims);
+		Check(victims.empty(), "free slots of the chunk absorb a small need, so nothing goes");
+		mirror.PickVictims(spare + 2 * block, 600, victims);
+		Check(victims.size() == 1 && victims[0] == std::pair {start + block, start + 3 * block},
+		      "past the free slots, the oldest blocks go first, the lowest address first among equals, joined in runs");
+		mirror.PickVictims(spare + 301 * block, 600, victims);
+		Check(!covers(victims, run_base + 4 * block) && covers(victims, first), "a block reached by device address goes last");
+		mirror.PickVictims(spare + 400 * block, 600, victims);
+		Check(covers(victims, first) && !covers(victims, run_base + 2 * block) && covers(victims, run_base + 4 * block),
+		      "no block used since the given frame goes");
+		mirror.Use(run_base, 1);
+		mirror.PickVictims(spare + 400 * block, 1000, victims);
+		Check(!covers(victims, run_base), "a block used in the current frame does not go");
+		Check(mirror.Totals().settles == settles + 5, "each pick with old blocks waits for the binder once");
+	} else {
+		std::printf("mirror blocks of %llu KiB: the pick order is not checked\n", static_cast<unsigned long long>(block >> 10u));
+		mirror.Use(run_base, 1);
+	}
 	mirror.Age(1000);
 
 	const GuestMirror::Runs pair {{start + block, start + 3 * block}};

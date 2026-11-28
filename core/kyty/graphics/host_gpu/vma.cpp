@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
+#include <chrono>
 #include <string_view>
 #include <charconv>
 #include <atomic>
@@ -322,7 +323,10 @@ uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> 
 
 LocalMemorySample GraphicContext::GetLocalMemoryUsage() const {
 	if (m_memory_override_enabled) {
-		return {.usage = m_memory_usage_override, .budget = m_memory_budget_override, .target = m_memory_budget_override};
+		return {.usage  = m_memory_usage_override,
+		        .budget = m_memory_budget_override,
+		        .target = m_memory_budget_override,
+		        .taken  = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()};
 	}
 	return memory_budget_ext_enabled ? m_local_memory_budget.Read(physical_device) : LocalMemorySample {};
 }
