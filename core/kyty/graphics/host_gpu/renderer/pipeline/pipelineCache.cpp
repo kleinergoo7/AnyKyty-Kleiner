@@ -3701,8 +3701,15 @@ bool PipelineCache::SampledDescriptorBudgetFits(std::span<const ShaderModule* co
 			if (ImageBindingResourceClass(kind) == ImageResourceClass::Sampled) images += bindings.descriptor_counts[index];
 		}
 		total_images += images;
-		if (images > limits.maxPerStageDescriptorSampledImages || total_images > limits.maxDescriptorSetSampledImages ||
-		    total_images > DescriptorHeap::MaxSampledImages || resources > limits.maxPerStageResources) {
+		const uint64_t tables = bindings.UsesRuntimeTables() ? m_graphics.runtime_table_limit : 0u;
+		if (bindings.UsesRuntimeTables() && tables == 0u) {
+			Common::HackNotice::Report("pipeline reads run-time image tables the device does not provide", "PipelineCache",
+			                           stage->info.shader_hash, 0);
+			return false;
+		}
+		if (images + tables > limits.maxPerStageDescriptorSampledImages ||
+		    total_images + tables > limits.maxDescriptorSetSampledImages ||
+		    total_images > DescriptorHeap::MaxSampledImages || resources + tables > limits.maxPerStageResources) {
 			Common::HackNotice::Report("pipeline exceeds image or stage resource budget", "PipelineCache",
 			                           stage->info.shader_hash, total_images);
 			return false;

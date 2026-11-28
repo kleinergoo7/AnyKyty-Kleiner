@@ -748,10 +748,13 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	}
 	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
 	                                            ShaderRecompiler::IR::NativePushConstantSize};
-	const std::array set_layouts {pipeline.descriptor_set_layout, graphics.image_heap_layout};
+	EXIT_IF(pipeline.uses_runtime_tables && (!graphics.runtime_table_layout || !graphics.empty_set_layout));
+	const std::array set_layouts {pipeline.descriptor_set_layout,
+	                              pipeline.uses_image_heap ? graphics.image_heap_layout : graphics.empty_set_layout,
+	                              graphics.runtime_table_layout};
 
 	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
-	pipeline_layout_info.setLayoutCount         = pipeline.uses_image_heap ? 2u : 1u;
+	pipeline_layout_info.setLayoutCount         = pipeline.uses_runtime_tables ? 3u : pipeline.uses_image_heap ? 2u : 1u;
 	pipeline_layout_info.pSetLayouts            = set_layouts.data();
 	pipeline_layout_info.pushConstantRangeCount = 1;
 	pipeline_layout_info.pPushConstantRanges    = &push_constants;
@@ -1518,8 +1521,9 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
 	pipeline.native_bindings = module.info.table_mode;
 	AddLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute, module.info.table_mode);
-	pipeline.uses_image_heap = module.info.info.uses_image_heap;
-	pipeline.push_stages     = vk::ShaderStageFlagBits::eCompute;
+	pipeline.uses_image_heap     = module.info.info.uses_image_heap;
+	pipeline.uses_runtime_tables = module.info.bindings.UsesRuntimeTables();
+	pipeline.push_stages         = vk::ShaderStageFlagBits::eCompute;
 	CreateLayouts(graphics, pipeline, descriptor_bindings);
 
 	vk::ComputePipelineCreateInfo info {};

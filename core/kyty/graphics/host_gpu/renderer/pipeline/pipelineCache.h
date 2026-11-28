@@ -466,6 +466,7 @@ public:
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
+		bool                    uses_runtime_tables   = false;
 		bool                    stored                = false;
 		bool                    use_noted             = false;
 		bool                    native_bindings       = false;

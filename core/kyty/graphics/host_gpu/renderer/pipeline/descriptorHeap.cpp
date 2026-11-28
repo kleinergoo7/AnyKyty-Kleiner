@@ -4,6 +4,8 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <algorithm>
 #include <mutex>
@@ -21,7 +23,10 @@ constexpr std::array DescriptorPoolSizes = {
     vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 1024},
 };
 
-constexpr uint32_t LargeSetsPerPool = 4;
+constexpr uint32_t LargeSetsPerPool      = 4;
+constexpr uint32_t TablePoolDescriptors  = 1u << 20u;
+constexpr uint32_t TablePoolSets         = 256;
+constexpr uint32_t MinRuntimeTableImages = 4096;
 
 std::mutex                                                                       g_layout_mutex;
 std::unordered_map<vk::DescriptorSetLayout, std::vector<vk::DescriptorPoolSize>> g_layout_sizes;
@@ -69,9 +74,103 @@ void DescriptorHeap::RegisterLayout(vk::DescriptorSetLayout                     
 DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)
     : m_graphics(graphics), m_master_semaphore(master_semaphore) {
 	CreateDescriptorPool(DescriptorPoolSizes);
+	CreateRuntimeTableLayout();
+}
+
+void DescriptorHeap::CreateRuntimeTableLayout() {
+	if (!m_graphics.runtime_descriptor_arrays) return;
+	vk::PhysicalDeviceVulkan12Properties properties12 {};
+	vk::PhysicalDeviceProperties2        properties {};
+	properties.pNext = &properties12;
+	m_graphics.physical_device.getProperties2(&properties);
+	const auto&    limits = properties.properties.limits;
+	const uint64_t fixed  = MaxSampledImages;
+	const uint64_t heap   = ShaderRecompiler::IR::ImageHeapCapacity;
+	const auto     room   = [](uint64_t limit, uint64_t used) { return limit > used ? limit - used : uint64_t {0}; };
+	const auto     count  = std::min<uint64_t>(
+        {uint64_t {MaxRuntimeTableImages}, room(limits.maxPerStageDescriptorSampledImages, fixed),
+	          room(limits.maxDescriptorSetSampledImages, fixed),
+	          room(properties12.maxPerStageDescriptorUpdateAfterBindSampledImages, fixed + heap),
+	          room(properties12.maxDescriptorSetUpdateAfterBindSampledImages, fixed + heap),
+	          room(limits.maxPerStageResources, fixed + heap), room(properties12.maxPerStageUpdateAfterBindResources, fixed + heap)});
+	if (count < MinRuntimeTableImages) return;
+	const vk::DescriptorBindingFlags flags =
+	    vk::DescriptorBindingFlagBits::ePartiallyBound | vk::DescriptorBindingFlagBits::eVariableDescriptorCount;
+	vk::DescriptorSetLayoutBindingFlagsCreateInfo flags_info {};
+	flags_info.bindingCount  = 1;
+	flags_info.pBindingFlags = &flags;
+	const vk::DescriptorSetLayoutBinding binding {ShaderRecompiler::IR::RuntimeTableBinding, vk::DescriptorType::eSampledImage,
+	                                              static_cast<uint32_t>(count), vk::ShaderStageFlagBits::eCompute, nullptr};
+	vk::DescriptorSetLayoutCreateInfo layout_info {};
+	layout_info.pNext        = &flags_info;
+	layout_info.bindingCount = 1;
+	layout_info.pBindings    = &binding;
+	EXIT_IF(m_graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_graphics.runtime_table_layout) !=
+	        vk::Result::eSuccess);
+	const vk::DescriptorSetLayoutCreateInfo empty_info {};
+	EXIT_IF(m_graphics.device.createDescriptorSetLayout(&empty_info, nullptr, &m_graphics.empty_set_layout) !=
+	        vk::Result::eSuccess);
+	m_graphics.runtime_table_limit = static_cast<uint32_t>(count);
+	ShaderRecompiler::IR::SetRuntimeImageTableLimit(m_graphics.runtime_table_limit);
+}
+
+vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors) {
+	EXIT_IF(!m_graphics.runtime_table_layout || descriptors == 0u || descriptors > m_graphics.runtime_table_limit);
+	if (m_table_pool.pool == nullptr || m_table_free < descriptors || m_table_free_sets == 0u) {
+		if (m_table_pool.pool != nullptr) m_table_pending.emplace_back(m_table_pool, m_master_semaphore.CurrentTick());
+		m_table_pool = {};
+		if (!m_table_pending.empty() && !m_master_semaphore.IsFree(m_table_pending.front().second)) {
+			m_master_semaphore.Refresh();
+		}
+		while (!m_table_pending.empty() && m_master_semaphore.IsFree(m_table_pending.front().second)) {
+			auto pool = m_table_pending.front().first;
+			m_table_pending.pop_front();
+			if (m_table_pool.pool == nullptr && pool.descriptors >= descriptors) {
+				EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
+				m_table_pool = pool;
+			} else {
+				MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
+			}
+		}
+		if (m_table_pool.pool == nullptr) {
+			const vk::DescriptorPoolSize size {vk::DescriptorType::eSampledImage, std::max(TablePoolDescriptors, descriptors)};
+			vk::DescriptorPoolCreateInfo create {};
+			create.maxSets       = TablePoolSets;
+			create.poolSizeCount = 1;
+			create.pPoolSizes    = &size;
+			EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, m_table_pool.pool) != vk::Result::eSuccess);
+			m_table_pool.descriptors = size.descriptorCount;
+		}
+		m_table_free      = m_table_pool.descriptors;
+		m_table_free_sets = TablePoolSets;
+	}
+	vk::DescriptorSetVariableDescriptorCountAllocateInfo variable {};
+	variable.descriptorSetCount = 1;
+	variable.pDescriptorCounts  = &descriptors;
+	vk::DescriptorSetAllocateInfo allocate {};
+	allocate.pNext              = &variable;
+	allocate.descriptorPool     = m_table_pool.pool;
+	allocate.descriptorSetCount = 1;
+	allocate.pSetLayouts        = &m_graphics.runtime_table_layout;
+	vk::DescriptorSet set;
+	EXIT_IF(m_graphics.device.allocateDescriptorSets(&allocate, &set) != vk::Result::eSuccess);
+	m_table_free -= descriptors;
+	--m_table_free_sets;
+	return set;
 }
 
 DescriptorHeap::~DescriptorHeap() {
+	if (m_table_pool.pool != nullptr) m_table_pending.emplace_back(m_table_pool, m_master_semaphore.CurrentTick());
+	for (const auto& [pool, tick]: m_table_pending) {
+		m_master_semaphore.Wait(tick);
+		MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
+	}
+	if (m_graphics.runtime_table_layout) m_graphics.device.destroyDescriptorSetLayout(m_graphics.runtime_table_layout, nullptr);
+	if (m_graphics.empty_set_layout) m_graphics.device.destroyDescriptorSetLayout(m_graphics.empty_set_layout, nullptr);
+	m_graphics.runtime_table_layout = nullptr;
+	m_graphics.empty_set_layout     = nullptr;
+	m_graphics.runtime_table_limit  = 0;
+	ShaderRecompiler::IR::SetRuntimeImageTableLimit(0);
 	MemoryTelemetry::Destroy(m_graphics.device, m_current_pool.pool);
 	for (const auto& [set, pool]: m_persistent_pools) {
 		MemoryTelemetry::Destroy(m_graphics.device, pool);

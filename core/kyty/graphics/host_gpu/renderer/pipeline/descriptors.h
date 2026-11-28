@@ -93,6 +93,7 @@ struct PreparedBindings {
 	bool                                                tables_reused = false;
 	std::vector<uint32_t>                               table_visits;
 	std::vector<uint32_t>                               table_moved_slots;
+	std::vector<TextureBinding*>                        runtime_table_images;
 	std::vector<vk::Sampler>              samplers;
 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
 	vk::DescriptorBufferInfo              flattened_srt;

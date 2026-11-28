@@ -98,6 +98,10 @@ struct GraphicContext {
 	uint32_t                           max_push_descriptors                  = 0;
 	uint32_t                           device_clock_period_ps                = 0;
 	vk::DescriptorSetLayout            image_heap_layout                     = nullptr;
+	vk::DescriptorSetLayout            runtime_table_layout                  = nullptr;
+	vk::DescriptorSetLayout            empty_set_layout                      = nullptr;
+	uint32_t                           runtime_table_limit                   = 0;
+	bool                               runtime_descriptor_arrays             = false;
 	mutable Common::Mutex              queue_mutex;
 	mutable std::once_flag              float_min_max_once;
 	mutable ShaderRecompiler::Spirv::FloatMinMax float_min_max {};

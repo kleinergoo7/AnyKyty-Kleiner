@@ -23,6 +23,7 @@ public:
 
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
 	[[nodiscard]] vk::DescriptorSet CommitPersistent(vk::DescriptorSetLayout layout);
+	[[nodiscard]] vk::DescriptorSet CommitRuntimeTable(uint32_t descriptors);
 	[[nodiscard]] uint64_t          LayoutDescriptors(vk::DescriptorSetLayout layout);
 	void ReleasePersistent(vk::DescriptorSet set);
 	void TrimCompletedPools();
@@ -30,7 +31,8 @@ public:
 	static void RegisterLayout(vk::DescriptorSetLayout                         layout,
 	                           std::span<const vk::DescriptorSetLayoutBinding> bindings);
 
-	static constexpr uint32_t MaxSampledImages = 262144;
+	static constexpr uint32_t MaxSampledImages      = 262144;
+	static constexpr uint32_t MaxRuntimeTableImages = 262144;
 
 private:
 	friend struct VramBudgetTestAccess;
@@ -53,6 +55,12 @@ private:
 	void CreateDescriptorPool(std::span<const vk::DescriptorPoolSize> sizes);
 	void UsePool(Pool pool);
 	void RetireCurrentPool();
+	void CreateRuntimeTableLayout();
+
+	struct TablePool {
+		vk::DescriptorPool pool        = nullptr;
+		uint32_t           descriptors = 0;
+	};
 
 	GraphicContext&  m_graphics;
 	MasterSemaphore& m_master_semaphore;
@@ -63,6 +71,10 @@ private:
 	std::unordered_map<vk::DescriptorSet, vk::DescriptorPool> m_persistent_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Batch> m_sets;
 	std::unordered_map<vk::DescriptorSetLayout, std::vector<vk::DescriptorPoolSize>> m_layout_sizes;
+	TablePool                                          m_table_pool;
+	uint32_t                                           m_table_free      = 0;
+	uint32_t                                           m_table_free_sets = 0;
+	std::deque<std::pair<TablePool, uint64_t>>         m_table_pending;
 };
 
 }

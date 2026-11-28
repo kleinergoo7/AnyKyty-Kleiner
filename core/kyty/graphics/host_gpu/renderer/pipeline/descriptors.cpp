@@ -142,7 +142,7 @@ template <typename Fn>
 void ForEachImageTable(const std::vector<ShaderRecompiler::IR::ImageResource>& images, Fn&& fn) {
 	for (uint32_t i = 0; i < images.size(); i++) {
 		const auto& image = images[i];
-		if (image.table_capacity == 0u) {
+		if (image.table_capacity == 0u || image.table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity) {
 			continue;
 		}
 		const auto kind  = *ShaderRecompiler::IR::DescriptorBindingForImage(image);
@@ -2511,7 +2511,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	const auto stamp = ++m_table_prepare_stamp;
 	TableBindingState* table_state = nullptr;
 	if (std::ranges::any_of(program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
-		    return image.table_capacity != 0u;
+		    return image.table_capacity != 0u && image.table_capacity != ShaderRecompiler::IR::RuntimeTableCapacity;
 	    })) {
 		if (!m_table_states.contains(&program)) {
 			(void)TrimTableBindings();
@@ -2620,6 +2620,25 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		}
 		values.insert(values.end(), padding, null_value);
 	});
+	prepared.runtime_table_images.clear();
+	m_runtime_table_ranges.clear();
+	if (program.bindings.UsesRuntimeTables()) {
+		static constexpr ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
+		const auto total = ShaderRecompiler::IR::RuntimeTableRanges(program.info.images, snapshot, m_runtime_table_ranges);
+		EXIT_IF(total > m_context.GetGraphics().runtime_table_limit);
+		prepared.runtime_table_images.reserve(total);
+		for (const auto& range: m_runtime_table_ranges) {
+			if (!range.first) continue;
+			const auto& table      = *snapshot.image_tables.at(range.table);
+			auto&       resolution = FindTableResolution(program.info.images[range.root]);
+			for (uint32_t slot = 0; slot < range.count; ++slot) {
+				const auto& value   = slot != 0 && slot < table.slots.size() ? table.slots[slot] : null_value;
+				auto&       element = ResolveTableElement(resolution, value, stamp);
+				BindImage(element.texture.image_id, false);
+				prepared.runtime_table_images.push_back(&element.texture);
+			}
+		}
+	}
 	if (!same_program || prepared.samplers.size() != program.info.samplers.size() ||
 	    prepared.last_samplers != snapshot.samplers) {
 		prepared.samplers.clear();
@@ -2637,6 +2656,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
 	}
 	prepared.shader_data.resize(program.bindings.ShaderDataDwords());
+	for (const auto& range: m_runtime_table_ranges) {
+		if (range.root < program.bindings.runtime_table_count)
+			prepared.shader_data[program.bindings.RuntimeTableDword() + range.root] = range.base;
+	}
 	if (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Gds)] != 0) {
 		prepared.gds.buffer = m_context.GetBufferCache().GetGdsBuffer()->Handle();
 	}
@@ -3523,7 +3546,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	m_table_fills.clear();
 	m_table_writes.clear();
 	const bool fill_writes = TableDescriptorWrites(m_context.GetGraphics().driver_id);
-	m_commit_capture_ok = m_commit_capture != nullptr && pipeline.uses_push_descriptors;
+	m_commit_capture_ok = m_commit_capture != nullptr && pipeline.uses_push_descriptors && !pipeline.uses_runtime_tables;
 	m_commit_capture_kinds.clear();
 	size_t image_cursor = 0;
 	vk::DescriptorBufferInfo address_buffer {};
@@ -3639,6 +3662,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			}
 		}
 		for (auto* binding: descriptors.table_images) {
+			transit(*binding);
+		}
+		for (auto* binding: descriptors.runtime_table_images) {
 			transit(*binding);
 		}
 		auto* table_state = static_cast<TableBindingState*>(descriptors.table_state);
@@ -3961,6 +3987,26 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
 			                             0, nullptr);
 		}
+	}
+	if (pipeline.uses_runtime_tables) {
+		size_t live = 0;
+		for (const auto* prepared: prepared_bindings) live += prepared->runtime_table_images.size();
+		const auto set = m_context.GetDescriptorHeap().CommitRuntimeTable(static_cast<uint32_t>(std::max<size_t>(live, 1u)));
+		if (live != 0) {
+			m_table_image_infos.clear();
+			m_table_image_infos.reserve(live);
+			for (const auto* prepared: prepared_bindings)
+				for (const auto* texture: prepared->runtime_table_images) m_table_image_infos.push_back(MakeImageInfo(*texture, 0u));
+			vk::WriteDescriptorSet write {};
+			write.dstSet          = set;
+			write.dstBinding      = ShaderRecompiler::IR::RuntimeTableBinding;
+			write.descriptorCount = static_cast<uint32_t>(live);
+			write.descriptorType  = vk::DescriptorType::eSampledImage;
+			write.pImageInfo      = m_table_image_infos.data();
+			m_context.GetGraphics().device.updateDescriptorSets(1, &write, 0, nullptr);
+		}
+		vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, ShaderRecompiler::IR::RuntimeTableSet, 1,
+		                             &set, 0, nullptr);
 	}
 }
 
