@@ -2055,6 +2055,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		WarmUp(shader_store, driver_cache_restored);
 	}
 	OpenManifest();
+	WarmSrtWalkers();
 	for (uint32_t i = 0; i < CompileWorkers; i++) {
 		m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
 	}
@@ -2094,7 +2095,8 @@ void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
 }
 
 PipelineCache::~PipelineCache() {
-	m_walker_warmers.clear();
+	m_walker_warmer.reset();
+	LogSrtWalkers("at the end of the session");
 	m_cancel_on_stop.reset();
 	CancelCompileWaits();
 	m_foreground_compile.Join();

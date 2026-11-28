@@ -1007,8 +1007,15 @@ private:
 
 	void WarmUp(const std::filesystem::path& path, bool driver_cache_restored);
 	void WarmUpNativePipelines() KYTY_REQUIRES(m_program_lock);
-	void WarmSrtWalkers() KYTY_REQUIRES(m_program_lock);
-	std::vector<std::jthread> m_walker_warmers;
+	void CollectDeferredWalkers() KYTY_REQUIRES(m_program_lock);
+	void WarmSrtWalkers();
+	void LogSrtWalkers(std::string_view when) const;
+	struct DeferredWalker {
+		const ShaderRecompiler::IR::ResourcePlan* plan = nullptr;
+		std::vector<uint64_t>                     hashes;
+	};
+	std::vector<DeferredWalker>                            m_deferred_walkers;
+	std::unique_ptr<ShaderRecompiler::IR::SrtWalkerWarmer> m_walker_warmer;
 	size_t RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header);
 	std::shared_ptr<const StoreFile> m_store_file;
 	struct StoreRecord;

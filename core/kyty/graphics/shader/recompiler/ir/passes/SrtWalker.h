@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <memory>
 #include <span>
+#include <thread>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -123,6 +125,24 @@ bool ValidateWaveUniformValue(const ResourcePlan& program, Value value);
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values = {});
 void DeferSrtWalker(ResourcePlan& plan);
 void ReadySrtWalker(const ResourcePlan& plan);
+struct SrtWalkerCounts {
+	uint64_t queued       = 0;
+	uint64_t ahead        = 0;
+	uint64_t ahead_ns     = 0;
+	uint64_t first_use    = 0;
+	uint64_t first_use_ns = 0;
+};
+SrtWalkerCounts ReadSrtWalkerCounts();
+class SrtWalkerWarmer {
+public:
+	SrtWalkerWarmer(std::vector<const ResourcePlan*> plans, size_t threads, void (*place_thread)());
+	~SrtWalkerWarmer();
+	SrtWalkerWarmer(const SrtWalkerWarmer&)            = delete;
+	SrtWalkerWarmer& operator=(const SrtWalkerWarmer&) = delete;
+
+private:
+	std::vector<std::jthread> m_threads;
+};
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads);
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);

@@ -7,7 +7,6 @@
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
-#include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
@@ -91,21 +90,46 @@ void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
 	m_ready.notify_one();
 }
 
-void PipelineCache::WarmSrtWalkers() {
-	auto plans = std::make_shared<std::vector<const ShaderRecompiler::IR::ResourcePlan*>>();
+void PipelineCache::CollectDeferredWalkers() {
+	m_deferred_walkers.clear();
 	for (const auto& program: m_program_cache | std::views::values) {
-		if (program.resource_plan.srt_deferred != nullptr) plans->push_back(&program.resource_plan);
+		if (program.resource_plan.srt_deferred == nullptr) continue;
+		auto& walker = m_deferred_walkers.emplace_back();
+		walker.plan  = &program.resource_plan;
+		walker.hashes.push_back(program.resource_plan.shader_hash);
+		for (const auto& module: program.modules) walker.hashes.push_back(module.info.shader_hash);
 	}
-	if (plans->empty()) return;
-	auto next = std::make_shared<std::atomic<size_t>>(0);
-	for (size_t i = std::max<size_t>(1, Common::ParallelThreads() / 2); i > 0; i--) {
-		m_walker_warmers.emplace_back([plans, next](const std::stop_token& stop) {
-			Common::Thread::LowerCurrentPriority();
-			for (auto index = next->fetch_add(1); index < plans->size() && !stop.stop_requested(); index = next->fetch_add(1)) {
-				ShaderRecompiler::IR::ReadySrtWalker(*(*plans)[index]);
-			}
-		});
+}
+
+void PipelineCache::WarmSrtWalkers() {
+	std::vector<std::pair<uint32_t, const ShaderRecompiler::IR::ResourcePlan*>> ranked;
+	for (const auto& walker: m_deferred_walkers) {
+		uint32_t rank = NoRank;
+		for (const auto hash: walker.hashes) rank = std::min(rank, UseRank(hash));
+		if (rank < MappedRank) ranked.emplace_back(rank, walker.plan);
 	}
+	const auto deferred = m_deferred_walkers.size();
+	m_deferred_walkers  = {};
+	if (deferred == 0) return;
+	std::ranges::stable_sort(ranked, std::ranges::less {}, &decltype(ranked)::value_type::first);
+	std::vector<const ShaderRecompiler::IR::ResourcePlan*> plans;
+	plans.reserve(ranked.size());
+	for (const auto* plan: ranked | std::views::values) plans.push_back(plan);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader cache: {} SRT walkers wait for their first use, {} of them used in earlier sessions compile ahead\n",
+	    deferred, plans.size()));
+	m_walker_warmer = std::make_unique<ShaderRecompiler::IR::SrtWalkerWarmer>(
+	    std::move(plans), std::max<size_t>(1, Common::ParallelThreads() / 2), [] { PlaceBackgroundCompileThread(true); });
+}
+
+void PipelineCache::LogSrtWalkers(std::string_view when) const {
+	const auto counts = ShaderRecompiler::IR::ReadSrtWalkerCounts();
+	if (counts.queued == 0 && counts.first_use == 0) return;
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader cache: SRT walkers {}: {} of {} compiled ahead{}, {} compiled at their first use ({:.1f} ms)\n", when,
+	    counts.ahead, counts.queued,
+	    counts.ahead_ns != 0 ? fmt::format(" in {:.1f} s", static_cast<double>(counts.ahead_ns) / 1e9) : std::string(),
+	    counts.first_use, static_cast<double>(counts.first_use_ns) / 1e6));
 }
 
 void PipelineCache::WarmUp(const std::filesystem::path& path,
@@ -153,7 +177,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 			if (variant.module) RestoreStoredShaderData(*variant.module);
 		}
 	}
-	WarmSrtWalkers();
+	CollectDeferredWalkers();
 	if (kept == 0) m_store_file.reset();
 	if (kept == 0 && existed) {
 		const auto reason = read_store ? StoreMismatch(bytes, header, stamp) : "could not read the store";
