@@ -2136,6 +2136,17 @@ uint32_t RuntimeFormatWord(EmitterState& state, const IR::MemoryInfo& mem) {
 	                                          state.program.info.buffers[mem.resource].descriptor_index);
 }
 
+uint32_t FormatIntegerKind(EmitterState& state, uint32_t format) {
+	constexpr auto format_count = static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
+	const auto known = Select(state, TypeU32(state),
+	                          Binary(state, spv::OpULessThan, TypeBool(state), format, ConstantU32(state, format_count)),
+	                          format, ConstantU32(state, 0));
+	return EmitIndexSwitch(state, known, format_count, TypeU32(state), [&](uint32_t index) {
+		const auto type = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(index)).type;
+		return ConstantU32(state, type == Format::ComponentType::Uint ? 1u : type == Format::ComponentType::Sint ? 2u : 0u);
+	});
+}
+
 uint32_t LoadRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                               const MemoryResourceAccess& resource, uint32_t components) {
 	auto&      state = ctx.state;
@@ -2166,8 +2177,10 @@ uint32_t LoadRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const
 	                     state, resource, Binary(state, spv::OpShiftRightLogical, u32, end, ConstantU32(state, 2)))),
 	    {.dynamic = bytes});
 	const auto base = Binary(state, spv::OpBitwiseAnd, u32, start, Unary(state, spv::OpNot, u32, field(3)));
+	const bool half  = mem.data_bits == 16u;
+	const auto count = half ? mem.component_count : components;
 	std::array<uint32_t, 4> values {};
-	for (uint32_t output = 0; output < components; output++) {
+	for (uint32_t output = 0; output < count; output++) {
 		const auto selector  = bits(word, output * 3u, 3);
 		const auto component = Binary(state, spv::OpUMod, u32,
 		                              Binary(state, spv::OpISub, u32, selector, ConstantU32(state, 4)), field(1));
@@ -2183,10 +2196,41 @@ uint32_t LoadRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const
 		const auto decoded = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpFunctionCall, u32, decoded, state.indirect_format_function, format, selector,
 		                          component, raw);
+		if (half) {
+			values[output] = decoded;
+			continue;
+		}
 		const auto plain = LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, output), resource);
 		values[output]   = Select(state, u32, unknown, plain, decoded);
 	}
-	return ConstructU32Composite(state, components, values);
+	if (!half) return ConstructU32Composite(state, components, values);
+	const auto kind    = FormatIntegerKind(state, format);
+	const auto b       = TypeBool(state);
+	const auto is_uint = Binary(state, spv::OpIEqual, b, kind, ConstantU32(state, 1u));
+	const auto is_sint = Binary(state, spv::OpIEqual, b, kind, ConstantU32(state, 2u));
+	const auto narrow  = [&](uint32_t component) {
+		if (component >= count) return ConstantU32(state, 0u);
+		const auto value  = values[component];
+		const auto as_uint = EmitUMin32(state, value, ConstantU32(state, 0xffffu));
+		const auto as_sint = EmitSMin32(state, EmitSMax32(state, value, ConstantU32(state, 0xffff8000u)), ConstantU32(state, 0x7fffu));
+		return Select(state, u32, is_uint, as_uint, as_sint);
+	};
+	const auto real = [&](uint32_t component) {
+		return component >= count ? ConstantF32(state, 0) : EmitBitCastF32U32(state, values[component]);
+	};
+	std::array<uint32_t, 4> packed {};
+	for (uint32_t word = 0; word < components; word++) {
+		const auto integer = Binary(state, spv::OpBitwiseOr, u32,
+		                            Binary(state, spv::OpBitwiseAnd, u32, narrow(word * 2u), ConstantU32(state, 0xffffu)),
+		                            Binary(state, spv::OpShiftLeftLogical, u32, narrow(word * 2u + 1u), ConstantU32(state, 16u)));
+		const auto pair = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair, real(word * 2u), real(word * 2u + 1u));
+		const auto halves = EmitPackHalf2x16(state, pair);
+		const auto value  = Select(state, u32, Binary(state, spv::OpLogicalOr, b, is_uint, is_sint), integer, halves);
+		const auto plain  = LoadWordPrepared(ctx, inst, RebaseRawComponent(mem, word), resource);
+		packed[word]      = Select(state, u32, unknown, plain, value);
+	}
+	return ConstructU32Composite(state, components, packed);
 }
 
 uint32_t LoadBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {

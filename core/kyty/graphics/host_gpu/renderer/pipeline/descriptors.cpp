@@ -2384,12 +2384,12 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	if (!same_slots) {
 		prepared.image_descs.assign(program.info.images.size(), nullptr);
 	}
+	ShaderRecompiler::IR::ImageResource skipping;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (program.info.images[i].heap) {
 			prepared.images[i] = {};
 			continue;
 		}
-		ShaderRecompiler::IR::ImageResource skipping;
 		const auto& resource = BankedImageView(program.info.images[i], snapshot, skipping);
 		const bool  banked   = resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
 		                    resource.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank;
@@ -2703,6 +2703,7 @@ bool RenderExecutor::CheckTemplateImages(PreparedBindings& prepared) {
 	const bool touch         = stage.touched_tick != tick;
 	const bool set_moved     = stage.image_set_epoch != set_epoch;
 	bool       changed       = false;
+	ShaderRecompiler::IR::ImageResource skipping;
 	for (auto mask = prepared.template_images; mask != 0; mask &= mask - 1) {
 		const auto  i      = static_cast<uint32_t>(std::countr_zero(mask));
 		const auto& source = stage.images[i];
@@ -2716,7 +2717,6 @@ bool RenderExecutor::CheckTemplateImages(PreparedBindings& prepared) {
 			const auto& snapshot = *prepared.runtime->resources;
 			const Common::HackNotice::ScopedShader shader_scope(program.shader_hash);
 			prepared.template_images &= ~(uint64_t {1} << i);
-			ShaderRecompiler::IR::ImageResource skipping;
 			prepared.images[i] = ResolveTexture(BankedImageView(program.info.images[i], snapshot, skipping), snapshot.images[i]);
 			BindImage(prepared.images[i].image_id, false);
 			changed = true;
@@ -3138,6 +3138,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		GetExecHelpers().ParallelFor(static_cast<uint32_t>(stale_tables.size()), 1024,
 		                            [&](uint32_t first, uint32_t last) { check_range(first, last); });
 	}
+	ShaderRecompiler::IR::ImageResource skipping;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
 		auto* old_image = images[i].TableImage().Get(texture_cache.m_slot_images);
@@ -3145,7 +3146,6 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			if (old_image != nullptr) {
 				old_image->binding = {};
 			}
-			ShaderRecompiler::IR::ImageResource skipping;
 			images[i] = ResolveTexture(BankedImageView(program.info.images[i], snapshot, skipping), snapshot.images[i]);
 			BindImage(images[i].image_id,
 			          images[i].desc.type == TextureCache::BindingType::Storage);

@@ -390,6 +390,7 @@ struct Dispatch {
 	uint32_t*                          bank           = nullptr;
 	std::vector<std::pair<uint32_t, uint32_t>>* storage_texels = nullptr;
 	bool*                              refused        = nullptr;
+	bool*                              runtime_read   = nullptr;
 };
 
 struct ClassTexture {
@@ -477,6 +478,14 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		        what + ": the program's resources were not materialized");
 	}
 	if (dispatch.bank != nullptr) *dispatch.bank = snapshot.graphics_image_banks.empty() ? UINT32_MAX : snapshot.graphics_image_banks[0];
+	if (dispatch.runtime_read != nullptr) {
+		*dispatch.runtime_read = false;
+		for (size_t index = 0; index < plan.info.buffers.size() && index < specialization.buffers.size(); ++index) {
+			*dispatch.runtime_read = *dispatch.runtime_read ||
+			                         (!plan.info.buffers[index].written &&
+			                          (specialization.buffers[index].packed_stride & Recompiler::IR::RuntimeBufferFormat) != 0u);
+		}
+	}
 	if (dispatch.runtime_format != nullptr) {
 		*dispatch.runtime_format = false;
 		for (size_t index = 0; index < plan.info.buffers.size() && index < specialization.buffers.size(); ++index) {
@@ -1700,6 +1709,58 @@ void RuntimeFormatStores(const Gpu& gpu) {
 	Check(ties_checked >= 16u, "rounding ties were found for the normalized formats");
 }
 
+void RuntimeFormatLoads16(const Gpu& gpu) {
+	using F = Prospero::BufferFormat;
+	constexpr std::array<uint32_t, 4> loads {0xe2001000u, 0xe2041000u, 0xe2081000u, 0xe20c1000u};
+	constexpr std::array<uint32_t, 24> values {
+	    0x7fc00000u, 0xffc00000u, 0x7f800000u, 0xff800000u, 0x501502f9u, 0xd01502f9u, 0x3f000000u, 0xbf000000u,
+	    0x3fc00000u, 0x43960000u, 0xc3960000u, 0x471c4000u, 40000u,       0xffff63c0u, 300u,        0xfffffed4u,
+	    0x7fffffffu, 0x80000000u, 255u,        256u,        65535u,       65536u,      0xffffffffu, 0x00000001u};
+	constexpr std::array formats {F::k8UInt,    F::k16UInt,    F::k32UInt,   F::k8SInt,     F::k16SInt,
+	                              F::k32SInt,   F::k16Float,   F::k32Float,  F::k8UNorm,    F::k16UNorm,
+	                              F::k8SNorm,   F::k16SNorm,   F::k8UScaled, F::k16UScaled, F::k8SScaled,
+	                              F::k16SScaled, F::k16_16Float, F::k8_8_8_8UNorm, F::k32_32UInt, F::k8_8SNorm,
+	                              F::k16_16_16_16SInt, F::k8_8_8_8UScaled, F::k32_32_32_32Float};
+	alignas(256) static std::array<uint32_t, Threads * 4u> input {};
+	alignas(256) static std::array<uint32_t, Threads * 4u> natural_output {};
+	alignas(256) static std::array<uint32_t, Threads * 4u> fallback_output {};
+	for (uint32_t word = 0; word < input.size(); ++word) input[word] = values[(word * 7u + word / values.size()) % values.size()];
+	for (const auto format: formats) {
+		const auto word3 = 0xfacu | (static_cast<uint32_t>(format) << 12u) | (1u << 24u) | (3u << 28u);
+		for (uint32_t components = 1; components <= 4u; ++components) {
+			const auto name = std::string("runtime format load ") + std::to_string(static_cast<uint32_t>(format)) + " of " +
+			                  std::to_string(components) + " 16-bit component(s)";
+			const std::array<uint32_t, 8> code {0x34020084u, 0x7e060280u, loads[components - 1u], 0x80000201u,
+			                                    0xbf8c3f70u, 0xe0741000u, 0x80010201u, 0xbf810000u};
+			bool runtime_read = false;
+			for (const bool fallback: {false, true}) {
+				auto& output = fallback ? fallback_output : natural_output;
+				output.fill(0xdeadbeefu);
+				Dispatch dispatch;
+				dispatch.name         = name.c_str();
+				dispatch.code         = code;
+				dispatch.threads      = Threads;
+				dispatch.fallback     = fallback;
+				dispatch.runtime_read = fallback ? &runtime_read : nullptr;
+				dispatch.user_data    = TwoBuffers(BufferDescriptor(input.data(), Threads * 16u, 0u, word3),
+				                                   BufferDescriptor(output.data(), Threads * 16u, 0u,
+				                                                    0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)));
+				Require(Run(gpu, dispatch), name + ": the dispatch did not run");
+			}
+			const auto info   = Recompiler::Format::GetFormatInfo(format);
+			const bool narrow = info.component_bits[0] < 32u;
+			Check(runtime_read || narrow, name + ": the fallback reads the buffer format at run time");
+			uint32_t mismatches = 0;
+			for (uint32_t word = 0; word < natural_output.size() && mismatches < 4u; ++word) {
+				if (natural_output[word] == fallback_output[word]) continue;
+				++mismatches;
+				Check(false, name + ": word " + std::to_string(word) + " natural " + Hex(natural_output[word]) + " fallback " +
+				                 Hex(fallback_output[word]));
+			}
+		}
+	}
+}
+
 void DirectImageBanks(const Gpu& gpu) {
 	using F = Prospero::BufferFormat;
 	constexpr std::array<uint32_t, 8> load {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
@@ -1885,6 +1946,7 @@ int main(int argc, char** argv) {
 		NarrowImageAtomic(*gpu);
 	} else if (test == "runtime-format-stores") {
 		RuntimeFormatStores(*gpu);
+		RuntimeFormatLoads16(*gpu);
 	} else if (test == "direct-image-banks") {
 		DirectImageBanks(*gpu);
 	} else if (test == "sampler-spill" || test == "correlated-phi") {
