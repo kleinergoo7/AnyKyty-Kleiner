@@ -492,21 +492,27 @@ bool IsSignedFormatComponent(Format::ComponentType type) {
 	       type == Format::ComponentType::Sscaled;
 }
 
-static uint32_t EmitUFloatToF32Bits(EmitterState& state, uint32_t raw, uint32_t bits) {
-	const auto mantissa_bits = bits == 11u ? 6u : 5u;
-	const auto mantissa_mask = (1u << mantissa_bits) - 1u;
+uint32_t EmitUFloatToF32Bits(EmitterState& state, uint32_t raw, bool wide_value, uint32_t wide) {
+	const auto pick = [&](uint32_t six, uint32_t five) {
+		return wide == 0u ? ConstantU32(state, wide_value ? six : five)
+		                  : Select(state, TypeU32(state), wide, ConstantU32(state, six), ConstantU32(state, five));
+	};
+	const auto pick_f32 = [&](float six, float five) {
+		return wide == 0u ? ConstantF32Value(state, wide_value ? six : five)
+		                  : Select(state, TypeF32(state), wide, ConstantF32Value(state, six), ConstantF32Value(state, five));
+	};
 	const auto mantissa =
-	    EmitBinaryU32(state, spv::OpBitwiseAnd, raw, ConstantU32(state, mantissa_mask));
+	    EmitBinaryU32(state, spv::OpBitwiseAnd, raw, pick(0x3fu, 0x1fu));
 	const auto exponent = EmitBinaryU32(
 	    state, spv::OpBitwiseAnd,
-	    EmitBinaryU32(state, spv::OpShiftRightLogical, raw, ConstantU32(state, mantissa_bits)),
+	    EmitBinaryU32(state, spv::OpShiftRightLogical, raw, pick(6u, 5u)),
 	    ConstantU32(state, 0x1fu));
 
 	const auto exponent_32 = EmitAddU32(state, exponent, ConstantU32(state, 127u - 15u));
 	const auto exponent_bits =
 	    EmitBinaryU32(state, spv::OpShiftLeftLogical, exponent_32, ConstantU32(state, 23));
 	const auto mantissa_bits_32 = EmitBinaryU32(state, spv::OpShiftLeftLogical, mantissa,
-	                                            ConstantU32(state, 23u - mantissa_bits));
+	                                            pick(23u - 6u, 23u - 5u));
 	const auto normal_bits =
 	    EmitBinaryU32(state, spv::OpBitwiseOr, exponent_bits, mantissa_bits_32);
 	const auto normal      = EmitBitcastU32ToF32(state, normal_bits);
@@ -520,7 +526,7 @@ static uint32_t EmitUFloatToF32Bits(EmitterState& state, uint32_t raw, uint32_t 
 	state.builder.AddFunction(spv::OpConvertUToF, TypeF32(state), mantissa_f32, mantissa);
 	state.builder.AddFunction(
 	    spv::OpFMul, TypeF32(state), subnormal, mantissa_f32,
-	    ConstantF32Value(state, std::ldexp(1.0f, 1 - 15 - static_cast<int>(mantissa_bits))));
+	    pick_f32(std::ldexp(1.0f, 1 - 15 - 6), std::ldexp(1.0f, 1 - 15 - 5)));
 
 	const auto zero_exp    = EmitCompareU32Constant(state, spv::OpIEqual, exponent, 0);
 	const auto special_exp = EmitCompareU32Constant(state, spv::OpIEqual, exponent, 31);
@@ -575,7 +581,7 @@ uint32_t NormalizeFormatComponent(EmitterState& state, const Format::BufferForma
 			if (bits == 16u) {
 				return EmitBitcastF32ToU32(state, EmitF16BitsToF32(state, raw));
 			}
-			return EmitUFloatToF32Bits(state, raw, bits);
+			return EmitUFloatToF32Bits(state, raw, bits == 11u, 0u);
 		default: return raw;
 	}
 }

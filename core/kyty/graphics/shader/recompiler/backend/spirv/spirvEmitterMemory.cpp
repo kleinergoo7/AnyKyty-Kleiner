@@ -2450,30 +2450,6 @@ IndirectConversionKind IndirectConversionKindOf(const Format::BufferFormatInfo& 
 	}
 }
 
-uint32_t EmitIndirectUFloatBits(EmitterState& state, uint32_t raw, uint32_t wide) {
-	const auto pick = [&](uint32_t six, uint32_t five) {
-		return Select(state, TypeU32(state), wide, ConstantU32(state, six), ConstantU32(state, five));
-	};
-	const auto mantissa = EmitBinaryU32(state, spv::OpBitwiseAnd, raw, pick(0x3fu, 0x1fu));
-	const auto exponent = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitBinaryU32(state, spv::OpShiftRightLogical, raw, pick(6u, 5u)),
-	                                    ConstantU32(state, 0x1fu));
-	const auto exponent_bits = EmitBinaryU32(state, spv::OpShiftLeftLogical,
-	                                         EmitAddU32(state, exponent, ConstantU32(state, 127u - 15u)), ConstantU32(state, 23));
-	const auto mantissa_bits = EmitBinaryU32(state, spv::OpShiftLeftLogical, mantissa, pick(23u - 6u, 23u - 5u));
-	const auto normal = EmitBitcastU32ToF32(state, EmitBinaryU32(state, spv::OpBitwiseOr, exponent_bits, mantissa_bits));
-	const auto special =
-	    EmitBitcastU32ToF32(state, EmitBinaryU32(state, spv::OpBitwiseOr, ConstantU32(state, 0x7f800000u), mantissa_bits));
-	const auto mantissa_f32 = state.builder.AllocateId();
-	const auto subnormal    = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpConvertUToF, TypeF32(state), mantissa_f32, mantissa);
-	state.builder.AddFunction(spv::OpFMul, TypeF32(state), subnormal, mantissa_f32,
-	                          Select(state, TypeF32(state), wide, ConstantF32Value(state, 0x1p-20f),
-	                                 ConstantF32Value(state, 0x1p-19f)));
-	const auto finite = EmitTBufferSelectF32(state, EmitCompareU32Constant(state, spv::OpIEqual, exponent, 0), subnormal, normal);
-	return EmitBitcastF32ToU32(
-	    state, EmitTBufferSelectF32(state, EmitCompareU32Constant(state, spv::OpIEqual, exponent, 31), special, finite));
-}
-
 uint32_t EmitIndirectConversion(EmitterState& state, const std::vector<Format::BufferFormatInfo>& conversions,
                                 uint32_t conversion, uint32_t raw) {
 	using Kind = IndirectConversionKind;
@@ -2541,11 +2517,10 @@ uint32_t EmitIndirectConversion(EmitterState& state, const std::vector<Format::B
 			}
 			case Kind::Half: value = EmitBitcastF32ToU32(state, EmitF16BitsToF32(state, raw)); break;
 			case Kind::UFloat:
-				value = EmitIndirectUFloatBits(state, raw,
-				                               wide_index == UINT32_MAX
-				                                   ? ConstantBool(state, false)
-				                                   : Binary(state, spv::OpIEqual, TypeBool(state), conversion,
-				                                            ConstantU32(state, wide_index)));
+				value = wide_index == UINT32_MAX
+				            ? EmitUFloatToF32Bits(state, raw, false, 0u)
+				            : EmitUFloatToF32Bits(state, raw, false,
+				                                  Binary(state, spv::OpIEqual, TypeBool(state), conversion, ConstantU32(state, wide_index)));
 				break;
 			case Kind::Raw: break;
 		}
