@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +74,37 @@ struct ManifestPipelineChange {
 	bool queue   = false;
 	int  skipped = 0;
 };
+
+inline constexpr uint32_t ManifestNoStage = UINT32_MAX;
+
+inline std::vector<std::array<uint32_t, 4>> GenericStageProjections(const std::array<uint32_t, 4>& stages,
+                                                                    std::span<const uint32_t>      exact,
+                                                                    std::span<const uint32_t>      generic) {
+	std::vector<std::array<uint32_t, 4>> projections;
+	std::array<uint32_t, 4>              own = stages;
+	uint32_t                             present = 0;
+	uint32_t                             capable = 0;
+	for (std::size_t slot = 0; slot < stages.size(); ++slot) {
+		if (stages[slot] == ManifestNoStage) continue;
+		if (stages[slot] >= exact.size()) return projections;
+		own[slot] = exact[stages[slot]];
+		present |= 1u << slot;
+		if (stages[slot] < generic.size() && generic[stages[slot]] != ManifestNoStage) capable |= 1u << slot;
+	}
+	const bool pair = std::popcount(present) <= 2;
+	if (capable == 0u || (!pair && capable != present)) return projections;
+	for (uint32_t subset = capable; subset != 0u; subset = (subset - 1u) & capable) {
+		if (!pair && subset != present) continue;
+		auto candidate = own;
+		for (std::size_t slot = 0; slot < stages.size(); ++slot) {
+			if ((subset & (1u << slot)) != 0u) candidate[slot] = generic[stages[slot]];
+		}
+		if (candidate != own && std::ranges::find(projections, candidate) == projections.end()) {
+			projections.push_back(candidate);
+		}
+	}
+	return projections;
+}
 
 inline void AddManifestStage(uint8_t& missing, ManifestStage stage) {
 	if (stage == ManifestStage::Failed) {

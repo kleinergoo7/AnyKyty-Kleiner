@@ -999,17 +999,15 @@ void PipelineCache::OpenManifest() {
 			indices[i] = add_module(std::move(module));
 			if (generic) generic_indices[i] = indices[i];
 		}
+		static_assert(ManifestNoStage == ManifestPipeline::NoStage);
 		for (auto& pipeline: loaded.pipelines) {
-			auto candidate = pipeline;
-			bool all_generic = true;
-			for (size_t slot = 0; slot < pipeline.stages.size(); ++slot) {
-				auto& stage = pipeline.stages[slot];
-				if (stage == ManifestPipeline::NoStage) continue;
-				candidate.stages[slot] = generic_indices[stage];
-				all_generic &= candidate.stages[slot] != ManifestPipeline::NoStage;
-				stage = indices[stage];
+			const auto projections = GenericStageProjections(pipeline.stages, indices, generic_indices);
+			for (auto& stage: pipeline.stages) {
+				if (stage != ManifestPipeline::NoStage) stage = indices[stage];
 			}
-			if (all_generic && candidate.stages != pipeline.stages) {
+			for (const auto& stages: projections) {
+				auto candidate        = pipeline;
+				candidate.stages      = stages;
 				candidate.from_assets = false;
 				add_pipeline(candidate);
 			}
