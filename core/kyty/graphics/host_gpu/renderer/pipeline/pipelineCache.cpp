@@ -2066,6 +2066,18 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
       m_large_manifest_workers(large_manifest_workers), m_manifest_workers(manifest_workers),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	{
+		vk::PhysicalDeviceVulkan12Properties heap_limits {};
+		vk::PhysicalDeviceProperties2        properties {};
+		properties.pNext = &heap_limits;
+		m_graphics.physical_device.getProperties2(&properties);
+		m_descriptor_limits = {.plain                = m_graphics.GetPhysicalDeviceProperties().limits,
+		                       .heap_images          = ShaderRecompiler::IR::ImageHeapCapacity,
+		                       .heap_set_images      = heap_limits.maxDescriptorSetUpdateAfterBindSampledImages,
+		                       .heap_stage_images    = heap_limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
+		                       .heap_stage_resources = heap_limits.maxPerStageUpdateAfterBindResources,
+		                       .runtime_table_images = m_graphics.runtime_table_limit};
+	}
 	const bool driver_cache_restored = InitializeDriverCache();
 #if defined(ANYPS5_KYTY)
 	if (m_graphics.pipeline_library_enabled) {
@@ -3684,20 +3696,22 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 	}
 }
 
-bool PipelineCache::SampledDescriptorBudgetFits(std::span<const ShaderModule* const> stages) const {
-	const auto& limits = m_graphics.GetPhysicalDeviceProperties().limits;
+std::optional<SampledDescriptorOverrun> SampledDescriptorsOverrun(std::span<const ShaderModule* const> stages,
+                                                                  const SampledDescriptorLimits&       limits) {
 	using namespace ShaderRecompiler::IR;
-	uint64_t total = 0;
-	uint64_t total_images = 0;
+	const auto& plain        = limits.plain;
+	uint64_t    samplers     = 0;
+	uint64_t    total_images = 0;
+	uint64_t    widest_images = 0, widest_resources = 0, widest_hash = 0;
+	uint64_t    tables       = 0;
+	bool        heap         = false;
 	for (const auto* stage: stages) {
 		if (stage == nullptr) continue;
 		const auto& bindings = stage->info.bindings;
 		const auto count = bindings.descriptor_counts[static_cast<size_t>(DescriptorBindingKind::Samplers)];
-		total += count;
-		if (count > limits.maxPerStageDescriptorSamplers || total > limits.maxDescriptorSetSamplers) {
-			Common::HackNotice::Report("pipeline exceeds sampler descriptor budget", "PipelineCache",
-			                           stage->info.shader_hash, total);
-			return false;
+		samplers += count;
+		if (count > plain.maxPerStageDescriptorSamplers || samplers > plain.maxDescriptorSetSamplers) {
+			return SampledDescriptorOverrun {.samplers = true, .shader_hash = stage->info.shader_hash, .total = samplers};
 		}
 		uint64_t images = 0, resources = 0;
 		for (auto mask = bindings.descriptor_mask; mask != 0; mask &= mask - 1u) {
@@ -3706,22 +3720,39 @@ bool PipelineCache::SampledDescriptorBudgetFits(std::span<const ShaderModule* co
 			if (kind != DescriptorBindingKind::Samplers) resources += bindings.descriptor_counts[index];
 			if (ImageBindingResourceClass(kind) == ImageResourceClass::Sampled) images += bindings.descriptor_counts[index];
 		}
+		const bool runtime = bindings.UsesRuntimeTables();
+		if (runtime && limits.runtime_table_images == 0u) {
+			return SampledDescriptorOverrun {.shader_hash = stage->info.shader_hash, .total = total_images + images};
+		}
+		const uint64_t stage_tables = runtime ? limits.runtime_table_images : 0u;
+		tables                      = std::max(tables, stage_tables);
 		total_images += images;
-		const uint64_t tables = bindings.UsesRuntimeTables() ? m_graphics.runtime_table_limit : 0u;
-		if (bindings.UsesRuntimeTables() && tables == 0u) {
-			Common::HackNotice::Report("pipeline reads run-time image tables the device does not provide", "PipelineCache",
-			                           stage->info.shader_hash, 0);
-			return false;
+		images += stage_tables;
+		resources += stage_tables;
+		if (images > plain.maxPerStageDescriptorSampledImages || total_images + tables > plain.maxDescriptorSetSampledImages ||
+		    resources > plain.maxPerStageResources) {
+			return SampledDescriptorOverrun {.shader_hash = stage->info.shader_hash, .total = total_images + tables};
 		}
-		if (images + tables > limits.maxPerStageDescriptorSampledImages ||
-		    total_images + tables > limits.maxDescriptorSetSampledImages ||
-		    total_images > DescriptorHeap::MaxSampledImages || resources + tables > limits.maxPerStageResources) {
-			Common::HackNotice::Report("pipeline exceeds image or stage resource budget", "PipelineCache",
-			                           stage->info.shader_hash, total_images);
-			return false;
-		}
+		heap = heap || stage->info.info.uses_image_heap;
+		if (images >= widest_images) widest_hash = stage->info.shader_hash;
+		widest_images    = std::max(widest_images, images);
+		widest_resources = std::max(widest_resources, resources);
 	}
-	return true;
+	if (heap && (total_images + tables + limits.heap_images > limits.heap_set_images ||
+	             widest_images + limits.heap_images > limits.heap_stage_images ||
+	             widest_resources + limits.heap_images > limits.heap_stage_resources)) {
+		return SampledDescriptorOverrun {.shader_hash = widest_hash, .total = total_images + tables + limits.heap_images};
+	}
+	return std::nullopt;
+}
+
+bool PipelineCache::SampledDescriptorBudgetFits(std::span<const ShaderModule* const> stages) const {
+	const auto overrun = SampledDescriptorsOverrun(stages, m_descriptor_limits);
+	if (!overrun) return true;
+	Common::HackNotice::Report(overrun->samplers ? "pipeline exceeds sampler descriptor budget"
+	                                             : "pipeline exceeds image or stage resource budget",
+	                           "PipelineCache", overrun->shader_hash, overrun->total);
+	return false;
 }
 
 void PipelineCache::ClaimPipeline(const GraphicsPipelineKey& key) {

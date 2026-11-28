@@ -645,6 +645,17 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_wait_cause COMMAND kyty_shim_wait_cause_tests)
     set_tests_properties(kyty_shim_wait_cause PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "kyty_shim_wait_cause: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+    add_test_executable(kyty_shim_sampled_descriptor_budget_tests ${CMAKE_CURRENT_SOURCE_DIR}/SampledDescriptorBudget.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+    target_include_directories(kyty_shim_sampled_descriptor_budget_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(kyty_shim_sampled_descriptor_budget_tests)
+    if(MINGW)
+        target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE stdc++ gcc_eh)
+    endif()
+    target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE Kyty::gpu libkernel libc)
+    add_test(NAME kyty_shim_sampled_descriptor_budget COMMAND kyty_shim_sampled_descriptor_budget_tests)
+    set_tests_properties(kyty_shim_sampled_descriptor_budget PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "kyty_shim_sampled_descriptor_budget: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
 
 add_test_executable(kyty_shim_gpu_control_loads_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuControlLoads.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
