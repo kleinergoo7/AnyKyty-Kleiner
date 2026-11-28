@@ -40,6 +40,7 @@ struct StreamBufferTestAccess {
 };
 
 struct VramBudgetTestAccess {
+	static void CollectAt(TextureCache& cache, std::chrono::steady_clock::time_point now) { cache.CollectAt(now); }
 	static void SetReportedMemory(GraphicContext& graphics, uint64_t budget, uint64_t usage) {
 		graphics.m_memory_override_enabled = true;
 		graphics.m_memory_budget_override  = budget;
@@ -498,8 +499,13 @@ const char* CheckGuestEviction(GraphicContext& graphics, TextureCache& textures,
 	}
 	VramBudgetTestAccess::MarkMixedOwnership(textures, mixed);
 	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 0);
-	textures.RunGarbageCollector();
-	textures.RunGarbageCollector();
+	auto now = std::chrono::steady_clock::now();
+	const auto collect = [&] {
+		now += std::chrono::milliseconds(1);
+		VramBudgetTestAccess::CollectAt(textures, now);
+	};
+	collect();
+	collect();
 	info.data.address += info.data.size;
 	const auto unread = VramBudgetTestAccess::CreateImage(textures, info);
 	info.data.address += info.data.size;
@@ -530,7 +536,7 @@ const char* CheckGuestEviction(GraphicContext& graphics, TextureCache& textures,
 	textures.EvictUnread(unread, VramBudgetTestAccess::Serial(textures, unread));
 	textures.EvictUnread(unread_mixed, VramBudgetTestAccess::Serial(textures, unread_mixed));
 	textures.EvictUnread(renewed, VramBudgetTestAccess::Serial(textures, renewed) + 1u);
-	textures.RunGarbageCollector();
+	collect();
 	if (VramBudgetTestAccess::IsImageRegistered(textures, unread)) {
 		return "an unread texture handed over by the image heap was not evicted in the same pass";
 	}
@@ -541,13 +547,13 @@ const char* CheckGuestEviction(GraphicContext& graphics, TextureCache& textures,
 		return "the unread eviction freed an image whose serial no longer matches";
 	}
 	for (uint32_t i = 0; i < 16; i++) {
-		textures.RunGarbageCollector();
+		collect();
 	}
 	if (!VramBudgetTestAccess::IsImageRegistered(textures, id)) {
 		return "critical memory pressure evicted a texture unused for only 16 ticks";
 	}
 	for (uint32_t i = 16; i < 165; i++) {
-		textures.RunGarbageCollector();
+		collect();
 	}
 	if (VramBudgetTestAccess::IsImageRegistered(textures, id)) {
 		return "critical memory pressure did not evict an unused texture after 160 ticks";
