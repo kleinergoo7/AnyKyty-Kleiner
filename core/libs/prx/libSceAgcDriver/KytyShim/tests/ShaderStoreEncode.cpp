@@ -654,6 +654,7 @@ void GenericLargeImageTables() {
         ImageDimension dimension;
         bool           cube;
         bool           compare = false;
+        bool           skip    = false;
     };
     const auto plan_of = [](std::initializer_list<Root> roots) {
         ResourcePlan plan;
@@ -676,6 +677,7 @@ void GenericLargeImageTables() {
             image.dimension = root.dimension;
             image.cube = root.cube;
             image.depth_compare = root.compare;
+            image.skip_degamma = root.skip;
         }
         auto& direct = plan.info.images.emplace_back();
         direct.source = 2;
@@ -796,6 +798,78 @@ void GenericLargeImageTables() {
     Require(GenericGraphicsShape(crowded_plan, below, nullptr, crowded_recorded) &&
                 below.images[0].table_capacity == 16384,
             "a crowded table recorded below the ceiling floor does not keep its tier");
+    const std::array<uint32_t, 1> ceiling_recorded {65536};
+    ResourceSpecialization recorded_ceiling;
+    Require(GenericGraphicsShape(crowded_plan, recorded_ceiling, nullptr, ceiling_recorded) &&
+                recorded_ceiling.images[0].table_capacity == 32768 && recorded_ceiling.images[3].table_capacity == 32768,
+            "four table bindings recorded at the ceiling are given past the sampled image budget");
+
+    const auto degamma_plan = plan_of({{ImageDimension::Dim2D, false}, {ImageDimension::Dim2D, false, false, true},
+                                       {ImageDimension::Dim2DArray, false}, {ImageDimension::Dim2DArray, true, false, true}});
+    ResourceSpecialization degamma;
+    Require(GenericGraphicsShape(degamma_plan, degamma, nullptr, ceiling_recorded) &&
+                degamma.images[0].table_capacity == 32768 && !degamma.images[0].skip_degamma &&
+                degamma.images[1].skip_degamma && degamma.images[3].skip_degamma,
+            "table images that skip degamma are not counted as bindings of their own");
+    const auto wide_plan = plan_of({{ImageDimension::Dim1D, false}, {ImageDimension::Dim1D, false, false, true},
+                                    {ImageDimension::Dim2D, false}, {ImageDimension::Dim2D, false, false, true},
+                                    {ImageDimension::Dim2DArray, true}, {ImageDimension::Dim3D, false},
+                                    {ImageDimension::Dim3D, false, false, true}, {ImageDimension::Dim2D, false, true}});
+    ResourceSpecialization wide;
+    Require(GenericGraphicsShape(wide_plan, wide, nullptr, ceiling_recorded) && wide.images.size() == 11 &&
+                std::all_of(wide.images.begin(), wide.images.begin() + 8,
+                            [](const auto& image) { return image.table_capacity == 16384; }) &&
+                wide.images[0].dimension == ImageDimension::Dim1D && wide.images[5].dimension == ImageDimension::Dim3D,
+            "eight 1D, 2D, cube, 3D, compared and degamma table bindings recorded at the ceiling exceed the budget");
+
+    constexpr uint32_t Type1D = 8;
+    constexpr uint32_t Type3D = 10;
+    const auto mixed_of = [&](uint32_t slots) {
+        auto table = std::make_shared<ImageTableSnapshot>();
+        table->slots.push_back({.dword_count = 8});
+        constexpr std::array<uint32_t, 5> types {Type1D, Type2D, Type3D, TypeCube, Type2DArray};
+        for (uint32_t slot = 1; slot < slots; ++slot)
+            table->slots.push_back(texture(slot, slot % 7u == 0u ? Format8888UInt : Format8888UNorm, types[slot % types.size()]));
+        table->mapping.assign(slots + 1u, 0u);
+        table->mapping[0] = slots;
+        for (uint32_t entry = 0; entry < slots; ++entry) table->mapping[entry + 1u] = entry;
+        return table;
+    };
+    const auto wide_live = [&](const ResourceSpecialization& generic, uint32_t capacity) {
+        ResourceSpecialization live;
+        live.images.assign(generic.images.begin(), generic.images.begin() + 9);
+        for (uint32_t i = 0; i < 8; ++i) {
+            live.images[i].table_capacity = capacity;
+            live.images[i].table_mapping_offset = Mapping;
+        }
+        live.images[8].indirect_root = ImageResource::NoIndirectImage;
+        return live;
+    };
+    const auto wide_snapshot = [&](uint32_t slots) {
+        ResourceSnapshot snapshot;
+        snapshot.images.resize(9, {.dword_count = 8});
+        snapshot.image_tables.push_back(mixed_of(slots));
+        return snapshot;
+    };
+    for (const uint32_t slots: {300u, 16384u}) {
+        auto wide_table = wide_snapshot(slots);
+        Require(BindGenericGraphics(wide_plan, wide_table, wide_live(wide, std::max(256u, std::bit_ceil(slots))), wide) &&
+                    std::all_of(wide_table.graphics_image_banks.begin(), wide_table.graphics_image_banks.begin() + 8,
+                                [](uint32_t bank) { return bank == Mapping; }),
+                "a live table of 1D, 3D and cube textures was refused by 1D, 3D and degamma table images");
+    }
+    auto past_budget = wide_snapshot(16385u);
+    Require(!BindGenericGraphics(wide_plan, past_budget, wide_live(wide, 32768u), wide),
+            "a table past the capacity given within the budget was bound");
+    auto flipped = wide_live(wide, 512u);
+    flipped.images[1].skip_degamma = false;
+    auto flipped_table = wide_snapshot(300u);
+    Require(!BindGenericGraphics(wide_plan, flipped_table, flipped, wide),
+            "a table image read with degamma was bound by a generic view that skips it");
+    auto flat = wide_live(wide, 512u);
+    flat.images[5].dimension = ImageDimension::Dim2D;
+    auto flat_table = wide_snapshot(300u);
+    Require(!BindGenericGraphics(wide_plan, flat_table, flat, wide), "a 3D table image was bound as 2D");
 }
 
 void SpeculationCoveredByRequestedLibraries() {

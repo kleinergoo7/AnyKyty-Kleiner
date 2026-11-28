@@ -37,6 +37,7 @@ const uint64_t TableAddress = GuestRegion + 0x10000u;
 const uint64_t TextureA     = GuestRegion + 0x20000u;
 const uint64_t TextureB     = GuestRegion + 0x20100u;
 const uint64_t HeapSlots    = GuestRegion + 0x38000u;
+const uint64_t SamplerAddress = GuestRegion + 0x3f000u;
 
 constexpr uint32_t Format8888     = 56;
 constexpr uint32_t Format8888UInt = 60;
@@ -273,6 +274,110 @@ GenericTable CompileGenericTable(uint32_t entries, uint32_t recorded) {
 	return result;
 }
 
+std::vector<uint32_t> PixelTableCode(Recompiler::Decoder::ImageDimension dimension) {
+	const uint32_t dim = dimension == Recompiler::Decoder::ImageDimension::Dim1D   ? 0u
+	                     : dimension == Recompiler::Decoder::ImageDimension::Dim3D ? 2u
+	                                                                              : 1u;
+	return {0xd7650008u, 0x000100c1u, 0xd7660008u, 0x000210c1u, 0x7e0402f0u, 0x7e0602f0u, 0x7e0802f0u, 0xf4080704u,
+	        0xfa000000u, 0xbe8c047eu, 0x7e080508u, 0xd4c2000au, 0x00021004u, 0xbe8e240au, 0x8f058504u, 0xf42c0500u,
+	        0x0a000000u, 0xbf8cc07fu, 0xf0800f00u | (dim << 3u), 0x00e50402u, 0xbf8c3f70u, 0x7e180304u, 0x7e1a0305u,
+	        0x7e1c0306u, 0x7e1e0307u, 0x89fe0e7eu, 0xbf89ffefu, 0xbefe040cu, 0xf800180fu, 0x0f0e0d0cu, 0xbf810000u};
+}
+
+struct PixelTable {
+	bool                  array          = false;
+	uint32_t              small_capacity = 0;
+	uint32_t              capacity       = 0;
+	bool                  dimension      = false;
+	bool                  small_bound    = false;
+	bool                  bound          = false;
+	std::vector<uint32_t> spirv;
+};
+
+PixelTable CompilePixelTable(Recompiler::Decoder::ImageDimension dimension, uint32_t entries) {
+	ShaderPixelInputInfo pixel {};
+	pixel.target_output_mode[0] = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const auto                  code = PixelTableCode(dimension);
+	Recompiler::CompileOptions  options;
+	options.stage            = ShaderType::Pixel;
+	options.dump_ir          = false;
+	options.user_data        = plan_user_data;
+	options.input_info.pixel = &pixel;
+	options.shader_hash      = 0x7ab0u + static_cast<uint32_t>(dimension);
+	options.generic_graphics = true;
+	PixelTable result;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1u) {
+		Check(false, "the pixel table fixture reads one image");
+		return result;
+	}
+	const auto& indirect = plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	result.array         = indirect && indirect->table_array;
+	result.dimension     = plan.info.images.front().dimension == dimension;
+	IR::ResourceSpecialization small;
+	IR::ResourceSpecialization shape;
+	const std::array<uint32_t, 1> recorded {512u};
+	if (!IR::GenericGraphicsShape(plan, small) || !IR::GenericGraphicsShape(plan, shape, nullptr, recorded)) {
+		Check(false, "the generic form of a pixel stage reading an unbounded table is accepted");
+		return result;
+	}
+	result.small_capacity = small.images.front().table_capacity;
+	result.capacity       = shape.images.front().table_capacity;
+
+	g_guest.fill(0u);
+	const uint32_t type = dimension == Recompiler::Decoder::ImageDimension::Dim1D   ? 8u
+	                      : dimension == Recompiler::Decoder::ImageDimension::Dim3D ? 10u
+	                                                                               : 9u;
+	for (uint32_t entry = 0; entry < entries; ++entry) {
+		auto texture = MakeTexture(TextureA + entry * 0x100u, entry % 7u == 3u ? Format8888UInt : Format8888);
+		texture[3]   = 0xfacu | ((entry % 5u == 4u ? 11u : type) << 28u);
+		for (uint32_t i = 0; i < texture.size(); ++i) Poke(TableAddress + entry * 32u + i * 4u, texture[i]);
+	}
+	constexpr std::array<uint32_t, 4> sampler {0x0u, 0x1000u, 0u, 0u};
+	for (uint32_t i = 0; i < sampler.size(); ++i) Poke(SamplerAddress + i * 4u, sampler[i]);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TableAddress);
+	user[1] = static_cast<uint32_t>(TableAddress >> 32u);
+	user[2] = entries * 32u;
+	user[3] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	user[8] = static_cast<uint32_t>(SamplerAddress);
+	user[9] = static_cast<uint32_t>(SamplerAddress >> 32u);
+	const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadMemory};
+	{
+		IR::ResourceSnapshot       snapshot;
+		IR::ResourceSpecialization live;
+		result.small_bound = IR::MaterializeGenericGraphics(plan, runtime, snapshot, live, small);
+	}
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization live;
+	result.bound = IR::MaterializeGenericGraphics(plan, runtime, snapshot, live, shape);
+	result.spirv = Recompiler::CompileProgram(std::move(translated), options, shape, 0).spirv;
+	return result;
+}
+
+void CheckPixelTable(Recompiler::Decoder::ImageDimension dimension, const char* what) {
+	const auto table = CompilePixelTable(dimension, 300u);
+	const std::string label = std::string("pixel table ") + what;
+	Check(table.array && table.dimension, label + ": the waterfall over an unbounded key reads a table array");
+	Check(table.small_capacity == 256u && !table.small_bound,
+	      label + ": without a recorded capacity the form keeps 256 slots and does not bind 301 slots");
+	Check(table.capacity == 512u && table.bound,
+	      label + ": a table recorded at 512 slots serves a live table of mixed kinds from the generic form");
+	Check(!table.spirv.empty(), label + ": the program compiles");
+	if (table.spirv.empty()) return;
+	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+	std::string          messages;
+	tools.SetMessageConsumer([&messages](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+		messages += message;
+		messages += '\n';
+	});
+	Check(tools.Validate(table.spirv), label + ": the module validates: " + messages);
+	std::printf("%s: %s: capacity %u, %zu words\n", g_name, label.c_str(), table.capacity, table.spirv.size());
+}
+
 struct Instruction {
 	uint32_t                  op = 0;
 	std::span<const uint32_t> words;
@@ -418,6 +523,9 @@ int main() {
 		CheckGenericHeap(CompileGenericHeap());
 		CheckSmallGenericTable(CompileGenericTable(300u, 0u));
 		for (const uint32_t entries: {300u, 2047u}) CheckGenericTable(CompileGenericTable(entries, 32768u), entries);
+		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim2D, "2D");
+		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim1D, "1D");
+		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim3D, "3D");
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

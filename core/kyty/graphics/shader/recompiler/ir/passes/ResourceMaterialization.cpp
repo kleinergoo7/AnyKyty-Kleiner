@@ -2800,12 +2800,13 @@ static uint32_t GenericTableCapacity(const ResourcePlan& plan, const ResourceSpe
 		image.skip_degamma  = view.skip_degamma;
 		if (const auto kind = DescriptorBindingForImage(image)) bindings.emplace(view.skip_degamma, *kind);
 	}
-	const auto tier = std::max(ImageTableCapacity(0), std::bit_ceil(recorded));
-	if (recorded < GenericTableCeilingFloor) return tier;
-	for (uint32_t capacity = MaxIndirectDescriptorProbes; capacity > tier; capacity /= 2u) {
+	const auto floor = ImageTableCapacity(0);
+	auto capacity = recorded < GenericTableCeilingFloor ? std::max(floor, std::bit_ceil(recorded))
+	                                                    : MaxIndirectDescriptorProbes;
+	for (; capacity > floor; capacity /= 2u) {
 		if (shape.images.size() + bindings.size() * uint64_t {capacity} <= GenericTableBudget) return capacity;
 	}
-	return tier;
+	return floor;
 }
 
 bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal,
