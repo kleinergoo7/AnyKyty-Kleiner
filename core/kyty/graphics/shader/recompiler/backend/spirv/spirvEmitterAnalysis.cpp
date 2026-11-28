@@ -186,8 +186,9 @@ void DecorateNonUniformDescriptor(EmitterState& state, uint32_t id, spv::Capabil
 }
 
 ImageDefinition& ImageDescriptorDefinition(EmitterState& state, const IR::ImageResource& image,
-                                           IR::DescriptorBindingKind kind) {
-	if (image.table_capacity == IR::RuntimeTableCapacity) return state.runtime_table_images[IR::ImageBindingIndex(kind)];
+                                           IR::DescriptorBindingKind kind, bool indexed) {
+	if (indexed && image.table_capacity == IR::RuntimeTableCapacity)
+		return state.runtime_table_images[IR::ImageBindingIndex(kind)];
 	return (image.heap ? state.heap_images : state.images)[IR::ImageBindingIndex(kind)];
 }
 }
@@ -198,7 +199,7 @@ uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mi
 	const auto image = state.builder.AllocateId();
 	const auto& resource_info = state.program.info.images[resource];
 	const auto kind = *IR::DescriptorBindingForImage(resource_info);
-	state.builder.AddFunction(spv::OpLoad, ImageDescriptorDefinition(state, resource_info, kind).type,
+	state.builder.AddFunction(spv::OpLoad, ImageDescriptorDefinition(state, resource_info, kind, array_index != 0u).type,
 	                          image, pointer);
 	if (array_index != 0u) {
 		DecorateNonUniformDescriptor(state, image,
@@ -231,8 +232,8 @@ uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampl
 	EXIT_IF(image_resource.resource_class != IR::ImageResourceClass::Sampled);
 	const auto  image          = LoadImageDescriptor(state, resource, mip, array_index);
 	const auto  sampled_image = state.builder.AllocateId();
-	auto& definition = ImageDescriptorDefinition(state, image_resource,
-	                                             *IR::DescriptorBindingForImage(image_resource));
+	auto& definition = ImageDescriptorDefinition(state, image_resource, *IR::DescriptorBindingForImage(image_resource),
+	                                             array_index != 0u);
 	if (definition.sampled_type == 0) {
 		definition.sampled_type = state.builder.Type(spv::OpTypeSampledImage, definition.type);
 	}
@@ -250,10 +251,11 @@ uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t
 	EXIT_IF(mip >= image.mip_count);
 	const auto kind = IR::DescriptorBindingForImage(image);
 	EXIT_IF(!kind.has_value() || (image.heap && array_index == 0u));
-	if (array_index == 0u) {
+	const bool indexed = array_index != 0u;
+	if (!indexed) {
 		array_index = ConstantU32(state, image.descriptor_index + mip);
 	}
-	const auto& definition = ImageDescriptorDefinition(state, image, *kind);
+	const auto& definition = ImageDescriptorDefinition(state, image, *kind, indexed);
 	return DescriptorElementPointer(state, definition.pointer_type, definition.variable,
 	                                array_index, *kind, resource,
 	                                "image descriptor array was not emitted");

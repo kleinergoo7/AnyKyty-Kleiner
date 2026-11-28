@@ -1310,7 +1310,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		    image.dimension != ImageDimension::Dim2D ||
 		    mem.image_dimension != ImageDimension::Dim2D || mem.data_bits != 32u ||
 		    mem.image_sample_flags != Decoder::ImageSampleFlagLevelZero ||
-		    image.indirect_root != IR::ImageResource::NoIndirectImage ||
+		    image.indirect_root != IR::ImageResource::NoIndirectImage || image.table_capacity != 0u ||
 		    !state.program.info.samplers.at(mem.sampler).indirect_resources.empty()) {
 			ctx.Fail(inst, "packed UNorm sampling requires a direct 2D sample_lz");
 			return;
