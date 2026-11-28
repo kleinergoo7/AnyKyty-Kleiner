@@ -3860,6 +3860,11 @@ PipelineCache::TableProgram PipelineCache::GetPixelProgramTable(
 	return result;
 }
 
+static const ShaderModule* ForDispatchQueue(const ShaderModule* module, const ShaderComputeInputInfo& input_info) {
+	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute && module->info.info.reads_queue_id);
+	return module;
+}
+
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                      ShaderComputeInputInfo&      input_info,
                                                      bool                         guest_traversal) {
@@ -3882,7 +3887,7 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	m_guest_traversal             = guest_traversal;
 	const auto*            module = GetProgram(params, input_info, push_data_cursor);
 	m_guest_traversal             = false;
-	return module;
+	return ForDispatchQueue(module, input_info);
 }
 
 const ShaderModule* PipelineCache::GetComputeProgramQueued(const HW::ComputeShaderInfo& regs,
@@ -3912,7 +3917,7 @@ const ShaderModule* PipelineCache::GetComputeProgramQueued(const HW::ComputeShad
 	m_lane_pairs       = false;
 	m_queue_only       = false;
 	queued             = m_queued;
-	return module;
+	return ForDispatchQueue(module, input_info);
 }
 
 const ShaderModule* PipelineCache::GetGuestComputeProgramQueued(const HW::ComputeShaderInfo& regs,
@@ -4024,7 +4029,7 @@ const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShade
 	const ShaderModule* module = nullptr;
 	{
 		const ProgramLockMaybe lock(m_program_lock, !t_ahead_unlocked);
-		module = GetAhead(params, input_info, push_data_cursor, ahead);
+		module = ForDispatchQueue(GetAhead(params, input_info, push_data_cursor, ahead), input_info);
 	}
 	if (module != nullptr) {
 		RequestComputePipelineAhead(*module);
@@ -4032,7 +4037,7 @@ const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShade
 	return module;
 #else
 	const ProgramLockMaybe lock(m_program_lock, !t_ahead_unlocked);
-	return GetAhead(params, input_info, push_data_cursor, ahead);
+	return ForDispatchQueue(GetAhead(params, input_info, push_data_cursor, ahead), input_info);
 #endif
 }
 

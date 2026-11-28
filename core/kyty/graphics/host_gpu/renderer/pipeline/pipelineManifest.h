@@ -95,7 +95,6 @@ struct ComputeRecipeVariant {
 
 [[nodiscard]] std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(
     const ShaderComputeInputInfo&             base_input,
-    bool                                      queue_dependent,
     const ShaderRecompiler::IR::Program&      program,
     const ShaderRecompiler::IR::ResourcePlan& plan,
     std::span<const ManifestModule>           signatures);

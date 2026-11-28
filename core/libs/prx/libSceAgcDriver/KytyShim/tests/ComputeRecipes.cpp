@@ -1,6 +1,6 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
-#include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
+#include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -58,17 +58,15 @@ void CheckFormattedBufferAndAsyncGating() {
 	options.user_data          = user_data;
 	options.input_info.compute = &input;
 
-	const auto source          = Recompiler::PrepareShaderSource(code, options);
-	const bool queue_dependent = Recompiler::Decoder::ComputeShaderDependsOnQueue(code);
-	Check(!queue_dependent, "formatted buffer shader is not queue-dependent");
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
 	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
-	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	Check(!translated.program.info.reads_queue_id, "formatted buffer shader does not read the queue id");
+	const auto plan = IR::ExtractResourcePlan(translated.program);
 
-	const auto fallback = SynthesizeComputeVariants(
-	    base_input, queue_dependent, translated.program, plan, {});
+	const auto fallback = SynthesizeComputeVariants(base_input, translated.program, plan, {});
 	Check(!fallback.empty(), "fallback generates formatted buffer variants");
 	Check(std::ranges::none_of(fallback, [](const ComputeRecipeVariant& v) { return v.input.async_compute; }),
-	      "non-queue-dependent shader omits dead async_compute=true variants");
+	      "synthesized variants carry no queue");
 
 	const auto has_format = [&](Prospero::BufferFormat format) {
 		return std::ranges::any_of(fallback, [&](const ComputeRecipeVariant& v) {
@@ -101,10 +99,9 @@ void CheckDonorSignaturesAndRejections() {
 	options.user_data          = user_data;
 	options.input_info.compute = &input;
 
-	const auto source          = Recompiler::PrepareShaderSource(code, options);
-	const bool queue_dependent = Recompiler::Decoder::ComputeShaderDependsOnQueue(code);
-	auto       translated      = Recompiler::TranslateProgram(source.decoded, options);
-	const auto plan            = IR::ExtractResourcePlan(translated.program);
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
 
 	IR::ResourceSpecialization compatible_shape;
 	compatible_shape.buffers.resize(2u);
@@ -156,14 +153,13 @@ void CheckDonorSignaturesAndRejections() {
 	const std::array<ManifestModule, 4> donors {
 	    wrong_stage_donor, wrong_count_donor, wrong_indirect_donor, compatible_donor,
 	};
-	const auto synthesized = SynthesizeComputeVariants(
-	    base_input, queue_dependent, translated.program, plan, donors);
+	const auto synthesized = SynthesizeComputeVariants(base_input, translated.program, plan, donors);
 	Check(synthesized.size() == 1u, "accepts only the compatible buffer-only donor and rejects incompatible ones");
 	if (synthesized.size() == 1u) {
 		const auto& v = synthesized[0];
 		Check(v.input.dispatch_thread_dimensions && v.input.dispatch_indirect_threads,
 		      "preserves dispatch_thread_dimensions and dispatch_indirect_threads from donor");
-		Check(!v.input.async_compute, "gates donor async_compute on compute_queue_dependent");
+		Check(!v.input.async_compute, "drops the donor queue");
 		Check(v.specialization.buffers[0].descriptor_format == Prospero::BufferFormat::k32UInt,
 		      "preserves donor formatted buffer format");
 
@@ -197,30 +193,76 @@ void CheckDonorSignaturesAndRejections() {
 	}
 }
 
-void CheckQueueDependentVariants() {
-	const auto                    base_input = BaseComputeInput();
-	const std::vector<uint32_t>     user_data(base_input.workgroup_register, 0u);
-	const std::vector<uint32_t>     code(QueueDependentWords.begin(), QueueDependentWords.end());
-	auto                            input = base_input;
-	Recompiler::CompileOptions      options;
+IR::ShaderInfo TranslateQueueReader(bool async_compute, std::vector<uint32_t>& spirv) {
+	auto                        input = BaseComputeInput();
+	const std::vector<uint32_t> user_data(input.workgroup_register, 0u);
+	const std::vector<uint32_t> code(QueueDependentWords.begin(), QueueDependentWords.end());
+	input.async_compute = async_compute;
+	Recompiler::CompileOptions options;
 	options.stage              = ShaderType::Compute;
 	options.wave_size          = input.wave_size;
 	options.shader_hash        = 0x3333u;
 	options.dump_ir            = false;
 	options.user_data          = user_data;
 	options.input_info.compute = &input;
-
-	const auto source          = Recompiler::PrepareShaderSource(code, options);
-	const bool queue_dependent = Recompiler::Decoder::ComputeShaderDependsOnQueue(code);
-	Check(queue_dependent, "queue register shader is queue-dependent");
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
 	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto info       = translated.program.info;
 	const auto plan       = IR::ExtractResourcePlan(translated.program);
-	const auto variants   = SynthesizeComputeVariants(
-	    base_input, queue_dependent, translated.program, plan, {});
-	const bool has_sync = std::ranges::any_of(variants, [](const ComputeRecipeVariant& v) { return !v.input.async_compute; });
-	const bool has_async = std::ranges::any_of(variants, [](const ComputeRecipeVariant& v) { return v.input.async_compute; });
-	Check(variants.size() == 2u && has_sync && has_async,
-	      "queue-dependent shader emits both sync and async compute variants");
+	auto       variants   = SynthesizeComputeVariants(input, translated.program, plan, {});
+	Check(variants.size() == 1u && !variants[0].input.async_compute,
+	      "a queue-reading shader gets one variant whatever its queue");
+	auto retranslated = Recompiler::TranslateProgram(source.decoded, options);
+	spirv = variants.empty() ? std::vector<uint32_t> {}
+	                         : Recompiler::CompileProgram(std::move(retranslated), options, variants[0].specialization).spirv;
+	return info;
+}
+
+void CheckQueueReadsShareOneVariant() {
+	std::vector<uint32_t> graphics_spirv;
+	std::vector<uint32_t> async_spirv;
+	const auto graphics = TranslateQueueReader(false, graphics_spirv);
+	const auto async    = TranslateQueueReader(true, async_spirv);
+	Check(graphics.reads_queue_id && async.reads_queue_id, "the translation records the queue read");
+	Check(!graphics_spirv.empty() && graphics_spirv == async_spirv,
+	      "both queues translate the queue read to the same module");
+
+	auto graphics_input = BaseComputeInput();
+	auto async_input    = graphics_input;
+	async_input.async_compute = true;
+	std::vector<uint32_t> graphics_key;
+	std::vector<uint32_t> async_key;
+	BuildStageStaticKey(graphics_input, graphics_key);
+	BuildStageStaticKey(async_input, async_key);
+	Check(graphics_key == async_key, "the queue is not part of the static key");
+
+	IR::Writer writer;
+	auto       stored = async;
+	IR::IoAll(writer, stored);
+	IR::ShaderInfo loaded;
+	IR::Reader     reader {.bytes = writer.bytes};
+	IR::IoAll(reader, loaded);
+	Check(reader.ok && reader.bytes.empty() && loaded.reads_queue_id, "the stored module keeps its queue read");
+
+	PipelineManifest manifest;
+	for (const auto& input: {graphics_input, async_input}) {
+		manifest.modules.push_back({.stage = ShaderType::Compute, .code_hash = 0x3333u, .user_data_count = 8u,
+		                            .input = input, .specialization = {}});
+	}
+	PipelineManifest loaded_manifest;
+	Check(LoadManifest(SaveManifest(manifest), loaded_manifest) && !loaded_manifest.modules.empty(),
+	      "manifest with both queues loads");
+	const auto identity = [](const ManifestModule& module) {
+		std::vector<uint32_t> key;
+		BuildStageStaticKey(std::get<ShaderComputeInputInfo>(module.input), key);
+		return ManifestModuleIdentity(module, key);
+	};
+	for (const auto& module: loaded_manifest.modules) {
+		Check(!std::get<ShaderComputeInputInfo>(module.input).async_compute,
+		      "a recipe recorded on the async queue loads without its queue");
+		Check(identity(module) == identity(loaded_manifest.modules.front()),
+		      "recipes recorded on both queues have one identity");
+	}
 }
 
 }
@@ -228,7 +270,7 @@ void CheckQueueDependentVariants() {
 int main() {
 	CheckFormattedBufferAndAsyncGating();
 	CheckDonorSignaturesAndRejections();
-	CheckQueueDependentVariants();
+	CheckQueueReadsShareOneVariant();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);
 		return 1;

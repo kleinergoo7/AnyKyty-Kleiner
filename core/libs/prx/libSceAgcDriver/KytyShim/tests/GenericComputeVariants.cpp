@@ -70,8 +70,7 @@ void CheckComputeQueueKeys() {
 		code[0] = instruction;
 		ShaderMapUserData(regs.cs_regs.data_addr, {.type = Prospero::ShaderBinaryType::kCs,
 		                                          .code_size_bytes = sizeof(code)});
-		const bool shared = instruction == 0xbf800000u;
-		Check((key(false, false) == key(true, false)) == shared, "compute queue dependence of the program key");
+		Check(key(false, false) == key(true, false), "the compute queue stays out of the program key");
 		Check(key(false, false) != key(false, true), "indirect dispatch keeps its own program key");
 	}
 }

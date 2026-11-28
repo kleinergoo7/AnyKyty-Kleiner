@@ -160,10 +160,6 @@ ShaderProgramKey ManifestShaderProgramKey(const ManifestModule& record, bool gue
 	return key;
 }
 
-void KeepQueueDependence(ShaderComputeInputInfo& input, std::span<const uint32_t> code) {
-	input.async_compute = input.async_compute && ShaderRecompiler::Decoder::ComputeShaderDependsOnQueue(code);
-}
-
 void AppendNativeRayTracingKey(ShaderType stage, std::vector<uint32_t>& key, bool native) {
 	if (native && stage == ShaderType::Pixel && RayTracing::NativeTraversals() && Config::RayTracingOracle() != 0) {
 		key.push_back(0x52544f00u | Config::RayTracingOracle());

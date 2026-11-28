@@ -3070,7 +3070,6 @@ void PipelineCache::PrepareSamplerCandidatePlan(uint32_t index, std::span<const 
 	auto admitted = state.Admit(stop, code.size(), false);
 	if (!admitted) return;
 	auto* compute = std::get_if<ShaderComputeInputInfo>(&input);
-	if (compute) KeepQueueDependence(*compute, code);
 	auto key = WithoutRuntimeSamplers(ManifestProgramKey(record, false, compute));
 	LockPrograms();
 	const bool known = m_program_cache.contains(key);
@@ -3426,7 +3425,6 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	ShaderRecompiler::CompileOptions options;
 	const bool native = RayTracing::NativeTraversals() && !guest_traversal;
 	auto* compute = std::get_if<ShaderComputeInputInfo>(&input);
-	if (compute != nullptr) KeepQueueDependence(*compute, code);
 	const auto key = ManifestProgramKey(record, guest_traversal, compute);
 	std::visit([&](const auto& info) { options = StageCompileOptions(info); }, input);
 	SetShaderCompileOptions(options, key.hash, user_data, back_code, native,
