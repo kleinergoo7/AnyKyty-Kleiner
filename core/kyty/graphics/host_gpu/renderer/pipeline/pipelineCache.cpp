@@ -2173,6 +2173,9 @@ PipelineCache::~PipelineCache() {
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.descriptor_set_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.fragment_set_layout, nullptr);
 	}
+#if defined(ANYPS5_KYTY)
+	m_libraries.reset();
+#endif
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
 #if defined(ANYPS5_KYTY)
@@ -2188,9 +2191,6 @@ PipelineCache::~PipelineCache() {
 			}
 		}
 	}
-#if defined(ANYPS5_KYTY)
-	m_libraries.reset();
-#endif
 	Save();
 	MemoryTelemetry::Destroy(m_graphics.device, m_driver_cache);
 }
