@@ -3861,8 +3861,11 @@ PipelineCache::TableProgram PipelineCache::GetPixelProgramTable(
 }
 
 static const ShaderModule* ForDispatchQueue(const ShaderModule* module, const ShaderComputeInputInfo& input_info) {
-	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute && module->info.info.reads_queue_id);
-	return module;
+	if (module == nullptr || !input_info.async_compute || !module->info.info.reads_queue_id) return module;
+	Common::SkipLog::Fail(Common::SkipLog::Cause::StageNotPrepared, module->info.shader_hash);
+	Common::HackNotice::Report("async compute dispatch of a program that reads its queue id skipped",
+	                           "PipelineCache::GetComputeProgram", module->info.shader_hash, 0);
+	return nullptr;
 }
 
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,

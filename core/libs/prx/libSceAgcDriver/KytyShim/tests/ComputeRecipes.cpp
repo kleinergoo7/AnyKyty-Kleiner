@@ -8,6 +8,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <string>
 #include <vector>
 
 namespace {
@@ -249,20 +250,30 @@ void CheckQueueReadsShareOneVariant() {
 		manifest.modules.push_back({.stage = ShaderType::Compute, .code_hash = 0x3333u, .user_data_count = 8u,
 		                            .input = input, .specialization = {}});
 	}
+	const auto saved = SaveManifest(manifest);
 	PipelineManifest loaded_manifest;
-	Check(LoadManifest(SaveManifest(manifest), loaded_manifest) && !loaded_manifest.modules.empty(),
-	      "manifest with both queues loads");
+	Check(LoadManifest(saved, loaded_manifest) && loaded_manifest.modules.size() == 1u,
+	      "recipes recorded on both queues save as one recipe");
+
+	std::string old_text(saved.begin(), saved.end());
+	const auto  wgr = old_text.find(" wgr=");
+	const auto  end = wgr == std::string::npos ? wgr : old_text.find(' ', wgr + 1u);
+	Check(end != std::string::npos && old_text.find(" async") == std::string::npos, "the saved recipe carries no queue");
+	if (end == std::string::npos) return;
+	old_text.insert(end, " async");
+	const std::vector<uint8_t> old_bytes(old_text.begin(), old_text.end());
+	PipelineManifest old_manifest;
+	Check(LoadManifest(old_bytes, old_manifest) && old_manifest.modules.size() == 1u, "an old manifest with an async recipe loads");
+	if (old_manifest.modules.size() != 1u || loaded_manifest.modules.size() != 1u) return;
 	const auto identity = [](const ManifestModule& module) {
 		std::vector<uint32_t> key;
 		BuildStageStaticKey(std::get<ShaderComputeInputInfo>(module.input), key);
 		return ManifestModuleIdentity(module, key);
 	};
-	for (const auto& module: loaded_manifest.modules) {
-		Check(!std::get<ShaderComputeInputInfo>(module.input).async_compute,
-		      "a recipe recorded on the async queue loads without its queue");
-		Check(identity(module) == identity(loaded_manifest.modules.front()),
-		      "recipes recorded on both queues have one identity");
-	}
+	Check(!std::get<ShaderComputeInputInfo>(old_manifest.modules.front().input).async_compute,
+	      "a recipe recorded on the async queue loads without its queue");
+	Check(identity(old_manifest.modules.front()) == identity(loaded_manifest.modules.front()),
+	      "the async recipe loads as the graphics queue recipe");
 }
 
 }

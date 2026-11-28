@@ -823,6 +823,7 @@ bool ReadModule(std::span<const std::string_view> tokens, ManifestModule& module
 	} else {
 		auto& compute = std::get<ShaderComputeInputInfo>(module.input);
 		VisitComputeInput(r, compute, compute);
+		compute.async_compute = false;
 	}
 	auto& [buffers, images, samplers] = module.specialization;
 	ReadElements(r, "sb", buffers);

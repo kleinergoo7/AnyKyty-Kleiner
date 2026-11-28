@@ -339,6 +339,72 @@ void CheckImageTableWidths(IR::ResourcePlan& plan, const IR::SrtRuntime& runtime
 	}
 }
 
+void CheckTableBankLayout() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> user_data(16, 0u);
+	const std::vector<uint32_t> code(LoopWords.begin(), LoopWords.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x9e2u;
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "the bank fixture has one image read through a descriptor table");
+		return;
+	}
+	auto& indirect         = *plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect.table_source  = plan.info.buffers.front().source;
+	indirect.table_array   = true;
+	indirect.table_mask    = 0x7fu;
+	indirect.table_offset  = 0;
+	translated.program.descriptor_sources = plan.descriptor_sources;
+	const auto a = MakeTexture(TextureA, Format8888);
+	const auto b = MakeTexture(TextureB, Format8888);
+	std::fill_n(g_guest, GuestBytes / 4u, 0u);
+	for (uint32_t i = 0; i < a.size(); ++i) {
+		Poke(TableAddress + i * 4u, a[i]);
+		Poke(TableAddress + 32u + i * 4u, b[i]);
+	}
+	std::array<uint32_t, 16> user {};
+	user[0] = user[4] = static_cast<uint32_t>(TableAddress);
+	user[1] = user[5] = static_cast<uint32_t>(TableAddress >> 32u);
+	user[2] = 3;
+	user[6] = 96;
+	user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	TestImageHeap heap;
+	const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &heap};
+	Materialized table;
+	table.ok = IR::MaterializeResources(plan, runtime, table.snapshot, table.specialization);
+	const auto& banks = table.snapshot.graphics_image_banks;
+	Check(table.ok && table.specialization.images.size() == 1 && table.specialization.images[0].table_capacity != 0 &&
+	          table.specialization.images[0].table_mapping_offset == IR::RuntimeTableMapping && banks.size() == 1,
+	      "a table without a dense root reads its position at run time");
+	if (!table.ok || banks.size() != 1 || table.snapshot.image_tables.size() != 1) return;
+	const auto& map = table.snapshot.image_tables.front()->mapping;
+	Check(banks[0] <= table.snapshot.flattened_srt.size() && map.size() <= table.snapshot.flattened_srt.size() - banks[0] &&
+	          std::equal(map.begin(), map.end(), table.snapshot.flattened_srt.begin() + banks[0]),
+	      "the table position points at the live table entries");
+	const auto compiled = Recompiler::CompileProgram(std::move(translated), options, table.specialization, 0);
+	const auto& bindings = compiled.program.bindings;
+	Check(!compiled.spirv.empty() && bindings.image_bank_count == banks.size(),
+	      "the module reads exactly the table positions the dispatch writes");
+	Check(bindings.image_bank_count == 0 ||
+	          bindings.ImageBankDword() + bindings.image_bank_count <= bindings.ShaderDataDwords(),
+	      "the table positions sit inside the shader data");
+}
+
 void RebindTableAndHeap(bool on) {
 	auto fixture = Translate();
 	auto& plan = fixture.plan;
@@ -607,6 +673,7 @@ int main() {
 	}
 	CheckComputeQueueKeys();
 	Generic(on);
+	CheckTableBankLayout();
 	RebindTableAndHeap(on);
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);
