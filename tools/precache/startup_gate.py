@@ -1,19 +1,27 @@
 import argparse
+import fcntl
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
 COMPILE = re.compile(r"\[kyty-pipeline-compile\] kind=(\w+)")
 REFUSED = "[kyty-pipeline-binary] refused"
 LOADED = re.compile(r"Vulkan pipeline cache: loaded ([0-9.]+) MB")
-IDLE = re.compile(r"Pipeline manifest: idle at .*")
-SAVE_FAILED = "Vulkan pipeline cache: save failed"
 INVALIDATED = "Vulkan pipeline cache: invalidating"
-DROPPED_ENV = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY", "KYTY_SKIP_SHADERS", "KYTY_PIPELINE_COMPILE_AUDIT")
+RELEASE = re.compile(r"\[kyty-startup\] manifest_release .*result=(\w+) elapsed_s=([0-9.]+)")
+UNRESOLVED_ITEM = re.compile(r"\[kyty-startup\] unresolved_(\w+) .*reason=(\S+)")
+UNRESOLVED = re.compile(r"\[kyty-startup\] unresolved modules=(\d+) graphics_dependencies=(\d+) unsupported=(\d+) "
+                        r"unreadable=(\d+)")
+STARTUP = re.compile(r"Pipeline manifest: startup modules (\d+) built, (\d+) cached, (\d+) failed; graphics pipelines "
+                     r"(\d+) built, (\d+) known, (\d+) failed; compute pipelines (\d+) built, (\d+) cached, (\d+) failed")
+STAMP = re.compile(r"#define KYTY_SHADER_STORE_STAMP (0x[0-9a-fA-F]+)ULL")
+DROPPED_ENV = ("DISPLAY", "XAUTHORITY", "KYTY_SKIP_SHADERS", "KYTY_PIPELINE_COMPILE_AUDIT")
 
 
 def link_tree(source, target):
@@ -42,70 +50,171 @@ def private_cache(source, target):
     return binaries
 
 
+def game_environment(script):
+    output = subprocess.run(["bash", "-c", '. "$1" >/dev/null && env -0', "gate", str(script)], check=True,
+                            capture_output=True).stdout
+    values = dict(item.split("=", 1) for item in output.decode().split("\0") if "=" in item)
+    return {key: value for key, value in values.items() if key.startswith("__GL_")}
+
+
+def cache_identity(cache):
+    stems = [name[:-len(".shared.kpm")] for name in os.listdir(cache) if name.endswith(".shared.kpm")]
+    if len(stems) != 1 or "_" not in stems[0]:
+        raise ValueError(f"{cache}: expected exactly one <title>_<version>.shared.kpm")
+    return tuple(stems[0].split("_", 1))
+
+
+def store_stamp(cache, title):
+    with open(Path(cache) / f"{title}.shaders", "rb") as store:
+        return f"0x{struct.unpack('<Q', store.read(8))[0]:016x}"
+
+
+def tool_stamp(tool):
+    match = STAMP.search((Path(tool) / "kytyShaderStoreStamp.h").read_text())
+    return f"0x{int(match[1], 16):016x}" if match else None
+
+
+def lock_state(path):
+    with open(path, "a+") as probe:
+        try:
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            return "free"
+        except BlockingIOError:
+            pass
+        try:
+            fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            fcntl.flock(probe, fcntl.LOCK_UN)
+            return "shared"
+        except BlockingIOError:
+            return "exclusive"
+
+
 def summarize(log):
-    compiles = {}
-    summary = {"refused": 0, "loaded_mb": None, "idle": None, "save_failed": 0, "invalidated": 0}
+    summary = {"compiles": {}, "refused": 0, "loaded_mb": None, "invalidated": 0, "release": None, "elapsed": None,
+               "unresolved_reasons": {}, "unresolved": None, "startup": None}
     with open(log, encoding="utf-8", errors="replace") as stream:
         for line in stream:
             if match := COMPILE.search(line):
-                compiles[match[1]] = compiles.get(match[1], 0) + 1
+                summary["compiles"][match[1]] = summary["compiles"].get(match[1], 0) + 1
             elif REFUSED in line:
                 summary["refused"] += 1
             elif match := LOADED.search(line):
                 summary["loaded_mb"] = float(match[1])
-            elif match := IDLE.search(line):
-                summary["idle"] = match[0]
-            elif SAVE_FAILED in line:
-                summary["save_failed"] += 1
             elif INVALIDATED in line:
                 summary["invalidated"] += 1
-    summary["compiles"] = compiles
+            elif match := RELEASE.search(line):
+                summary["release"], summary["elapsed"] = match[1], float(match[2])
+            elif match := UNRESOLVED_ITEM.search(line):
+                key = (match[1], match[2])
+                summary["unresolved_reasons"][key] = summary["unresolved_reasons"].get(key, 0) + 1
+            elif match := UNRESOLVED.search(line):
+                summary["unresolved"] = tuple(int(value) for value in match.groups())
+            elif match := STARTUP.search(line):
+                summary["startup"] = tuple(int(value) for value in match.groups())
     return summary
+
+
+def verdict(summary, code, timed_out, tolerated, min_found, max_seconds):
+    problems = []
+    if timed_out:
+        problems.append("timed out")
+    elif code != 0:
+        problems.append(f"exit {code}")
+    compiles = sum(summary["compiles"].values())
+    if compiles:
+        kinds = ", ".join(f"{kind} {count}" for kind, count in sorted(summary["compiles"].items()))
+        problems.append(f"{compiles} driver compilations ({kinds})")
+    if summary["refused"]:
+        problems.append(f"{summary['refused']} pipeline binaries refused")
+    if summary["loaded_mb"] is None or summary["invalidated"]:
+        problems.append("driver cache not loaded")
+    untolerated = {key: count for key, count in summary["unresolved_reasons"].items() if key[1] not in tolerated}
+    if untolerated:
+        problems.append("unresolved " + ", ".join(f"{kind} {reason} {count}"
+                                                  for (kind, reason), count in sorted(untolerated.items())))
+    if summary["release"] is None:
+        problems.append("no manifest release")
+    elif summary["release"] != "ready" and (untolerated or not summary["unresolved_reasons"]):
+        problems.append(f"manifest released {summary['release']}")
+    elif summary["elapsed"] > max_seconds:
+        problems.append(f"release after {summary['elapsed']:.1f} s (limit {max_seconds} s)")
+    if summary["unresolved"] is None or any(summary["unresolved"][1:]):
+        problems.append(f"unresolved dependencies {summary['unresolved']}")
+    if summary["startup"] is None:
+        problems.append("no startup summary")
+    else:
+        built, _, _, graphics, known, graphics_failed, compute, cached, compute_failed = summary["startup"]
+        if built or graphics or compute:
+            problems.append(f"startup built {built} modules, {graphics} graphics and {compute} compute pipelines")
+        if graphics_failed:
+            problems.append(f"{graphics_failed} graphics pipelines failed")
+        if known + cached < min_found:
+            problems.append(f"only {known + cached} pipelines found (minimum {min_found})")
+    return problems
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Replay a precooked pipeline cache without a window and count driver compilations")
-    parser.add_argument("--tool", required=True, type=Path, help="directory holding kyty_precache")
+    parser.add_argument("--tool", required=True, type=Path, help="directory holding kyty_precache and kytyShaderStoreStamp.h")
     parser.add_argument("--cache", required=True, type=Path, help="precooked _PipelineCache to replay (left untouched)")
-    parser.add_argument("--nvcache", required=True, type=Path, help="driver disk cache the game will use (copied)")
+    parser.add_argument("--game-env", required=True, type=Path, help="script the game sources for its driver disk cache")
+    parser.add_argument("--nvcache", type=Path, help="driver disk cache to copy instead of the one the script names")
     parser.add_argument("--work", required=True, type=Path, help="new directory for the private copies and the log")
-    parser.add_argument("--title", required=True)
-    parser.add_argument("--version", required=True)
-    parser.add_argument("--app-name", required=True, help="__GL_SHADER_DISK_CACHE_APP_NAME of the game")
-    parser.add_argument("--timeout", type=int, default=3600)
+    parser.add_argument("--lock", required=True, type=Path, help="game lock, held shared by the caller")
+    parser.add_argument("--tree", type=Path, help="source tree of the tool, for its HEAD")
+    parser.add_argument("--tolerate", action="append", default=[], help="unresolved reason accepted at release")
+    parser.add_argument("--min-found", type=int, default=1000)
+    parser.add_argument("--max-seconds", type=float, default=60.0)
+    parser.add_argument("--timeout", type=int, default=1800)
     args = parser.parse_args(argv)
+    state = lock_state(args.lock)
+    if state != "shared":
+        print(f"startup gate: FAIL: the game lock is {state}; run under machine_slot then flock -s")
+        return 1
     if args.work.exists():
         parser.error(f"{args.work} already exists")
+    title, version = cache_identity(args.cache)
+    stamp, built_for = store_stamp(args.cache, title), tool_stamp(args.tool)
+    head = (subprocess.run(["git", "-C", str(args.tree), "rev-parse", "--short=12", "HEAD"], capture_output=True,
+                           text=True).stdout.strip() if args.tree else "unknown")
+    print(f"startup gate: {title} {version}, store stamp {stamp}, tool stamp {built_for}, tool HEAD {head}")
+    if stamp != built_for:
+        print("startup gate: FAIL: the tool was not built for this store")
+        return 1
+    driver_env = game_environment(args.game_env)
+    nvcache = args.nvcache or Path(driver_env.get("__GL_SHADER_DISK_CACHE_PATH", ""))
+    if not driver_env.get("__GL_SHADER_DISK_CACHE_APP_NAME") or not nvcache.is_dir():
+        print(f"startup gate: FAIL: {args.game_env} names no application or no disk cache ({nvcache})")
+        return 1
     args.work.mkdir(parents=True)
     binaries = private_cache(args.cache, args.work / "_PipelineCache")
-    shutil.copytree(args.nvcache, args.work / "nvcache", symlinks=True)
-    env = {key: value for key, value in os.environ.items() if key not in DROPPED_ENV}
-    env.update({
-        "__GL_SHADER_DISK_CACHE": "1",
-        "__GL_SHADER_DISK_CACHE_PATH": str(args.work / "nvcache"),
-        "__GL_SHADER_DISK_CACHE_APP_NAME": args.app_name,
-        "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1",
-        "__GL_SHADER_DISK_CACHE_SIZE": str(16 << 30),
-        "KYTY_RT_EMULATION": env.get("KYTY_RT_EMULATION", "0"),
-        "KYTY_RT_STATS": "0",
-    })
+    shutil.copytree(nvcache, args.work / "nvcache", symlinks=True)
+    env = {key: value for key, value in os.environ.items() if key not in DROPPED_ENV and not key.startswith("__GL_")}
+    env.update(driver_env)
+    env.update({"__GL_SHADER_DISK_CACHE_PATH": str(args.work / "nvcache"),
+                "KYTY_RT_EMULATION": env.get("KYTY_RT_EMULATION", "0"), "KYTY_RT_STATS": "0"})
     log = args.work / "gate.log"
+    started = time.monotonic()
+    timed_out = False
     with open(log, "w", encoding="utf-8") as out:
-        code = subprocess.call([str(args.tool / "kyty_precache"), str(args.work), args.title, args.version,
-                                str(args.timeout)], env=env, stdout=out, stderr=subprocess.STDOUT)
+        process = subprocess.Popen([str(args.tool / "kyty_precache"), str(args.work), title, version,
+                                    str(args.timeout)], env=env, stdout=out, stderr=subprocess.STDOUT)
+        try:
+            code = process.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process.kill()
+            code = process.wait()
     summary = summarize(log)
-    compiles = sum(summary["compiles"].values())
-    passed = (code == 0 and compiles == 0 and summary["refused"] == 0 and summary["invalidated"] == 0
-              and summary["loaded_mb"] is not None)
-    kinds = ", ".join(f"{kind} {count}" for kind, count in sorted(summary["compiles"].items())) or "none"
-    print(f"startup gate: {'PASS' if passed else 'FAIL'}: exit {code}, {binaries} pipeline binaries, "
-          f"driver cache {summary['loaded_mb']} MB, driver compilations {compiles} ({kinds}), "
-          f"binaries refused {summary['refused']}, cache invalidated {summary['invalidated']}, "
-          f"saves failed {summary['save_failed']}")
-    if summary["idle"]:
-        print(summary["idle"])
+    problems = verdict(summary, code, timed_out, set(args.tolerate), args.min_found, args.max_seconds)
+    print(f"startup gate: {'FAIL' if problems else 'PASS'}: {binaries} pipeline binaries, driver cache "
+          f"{summary['loaded_mb']} MB, release {summary['release']} after {summary['elapsed']} s, startup "
+          f"{summary['startup']}, {time.monotonic() - started:.0f} s in all")
+    for problem in problems:
+        print(f"  {problem}")
     print(f"log: {log}")
-    return 0 if passed else 1
+    return 1 if problems else 0
 
 
 if __name__ == "__main__":
