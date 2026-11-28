@@ -381,8 +381,8 @@ int main(int argc, char** argv) {
                 }
                 kept += line + "\n";
             }
-            require(dropped != 0 && kept.find(" gg ") != std::string::npos,
-                    "the seed must record generic modules and at least one pipeline", stage_seed);
+            require(dropped != 0 && kept.find("\nM ") != std::string::npos,
+                    "the seed must record its modules and at least one pipeline", stage_seed);
             std::ofstream(stage_manifest, std::ios::binary | std::ios::trunc) << kept;
         }
         driver_cache("stage-driver-cache");
