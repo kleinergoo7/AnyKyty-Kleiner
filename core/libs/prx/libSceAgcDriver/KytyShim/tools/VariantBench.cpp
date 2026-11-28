@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "kytyShaderStoreStamp.h"
 
 #include <fmt/format.h>
 #include <magic_enum.hpp>
@@ -17,6 +18,8 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -125,6 +128,7 @@ IR::SrtWalkerPage WalkerPage(uint64_t, bool, const uint8_t*&) {
 
 bool g_trace = std::getenv("BENCH_TRACE") != nullptr;
 bool g_list  = std::getenv("BENCH_LIST") != nullptr;
+bool g_spirv_all = std::getenv("BENCH_SPIRV_ALL") != nullptr;
 
 bool WalkerRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
 	if (t_guest == nullptr) return false;
@@ -218,11 +222,19 @@ struct GroupKey {
 	std::vector<uint32_t> static_state;
 	bool                  runtime_buffers  = false;
 	bool                  runtime_samplers = false;
+	std::vector<uint32_t> function_code;
 	bool                  operator<(const GroupKey& other) const {
-		return std::tie(program, user_data, static_state, runtime_buffers, runtime_samplers) <
-		       std::tie(other.program, other.user_data, other.static_state, other.runtime_buffers, other.runtime_samplers);
+		return std::tie(program, user_data, static_state, runtime_buffers, runtime_samplers, function_code) <
+		       std::tie(other.program, other.user_data, other.static_state, other.runtime_buffers, other.runtime_samplers,
+		                other.function_code);
 	}
 };
+
+uint64_t Fnv(std::span<const uint8_t> bytes) {
+	uint64_t hash = 0xcbf29ce484222325ull;
+	for (const auto byte: bytes) hash = (hash ^ byte) * 0x100000001b3ull;
+	return hash;
+}
 
 struct Group {
 	GroupKey                           key;
@@ -856,7 +868,9 @@ struct Tally {
 	int                        exact      = 0;
 	int                        benched    = 0;
 	int                        unbenched  = 0;
+	std::set<uint64_t>         unbenched_programs;
 	int                        fallbacks  = 0;
+	int                        served_by_fallback = 0;
 	int                        variants   = 0;
 	size_t                     generated      = 0;
 	size_t                     truncated      = 0;
@@ -881,7 +895,9 @@ struct Tally {
 		exact += other.exact;
 		benched += other.benched;
 		unbenched += other.unbenched;
+		unbenched_programs.insert(other.unbenched_programs.begin(), other.unbenched_programs.end());
 		fallbacks += other.fallbacks;
+		served_by_fallback += other.served_by_fallback;
 		variants += other.variants;
 		generated += other.generated;
 		truncated += other.truncated;
@@ -1232,7 +1248,7 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 			image.conversion_format = Prospero::BufferFormat::kInvalid;
 		});
 		image_mutation("image-srgb", [](Spec::Image& image) {
-			image.srgb_decode = image.srgb_decode == Prospero::BufferFormat::kInvalid ? Prospero::BufferFormat::k8_8_8_8Srgb
+			image.srgb_decode = image.srgb_decode == Prospero::BufferFormat::kInvalid ? Prospero::BufferFormat::k8Srgb
 			                                                                           : Prospero::BufferFormat::kInvalid;
 			image.numeric_class = Prospero::TextureNumericClass::Float;
 		});
@@ -1243,9 +1259,6 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 		auto mutation          = make("sampler-degamma");
 		mutation.sampler_word0 = 1u << 31u;
 		out.push_back(std::move(mutation));
-		auto filter          = make("sampler-state");
-		filter.sampler_word0 = 0x00000a41u;
-		out.push_back(std::move(filter));
 	}
 	if (indirect_images) {
 		auto accept = make("heap-accept");
@@ -1369,7 +1382,7 @@ struct Bench {
 	std::string                                                  spirv_dir;
 	std::function<void(IR::ResourcePlan&)>                       adjust_plan;
 	size_t                                                       bases_per_program = 3;
-	uint32_t                                                     variant_limit     = 400;
+	uint32_t                                                     variant_limit     = 4000;
 
 	void Run(const Group& group, Tally& tally) const {
 		const auto& key   = group.key;
@@ -1403,13 +1416,19 @@ struct Bench {
 			++tally.failed;
 			return;
 		}
-		const bool calls = !kept_source->calls.empty();
+		const bool calls = kept_source->HasCalls();
 		const auto emit = [&](const Spec& shape, const std::string& name) -> size_t {
 			if (spirv_dir.empty()) return 0;
 			auto       copy   = Recompiler::TranslateProgram(kept_source->linked ? kept_source->linked->decoded : kept_source->decoded, options);
 			const auto result = Recompiler::CompileProgram(std::move(copy), options, shape, 0);
 			if (result.spirv.empty()) return 0;
-			std::ofstream out(spirv_dir + "/" + fmt::format("{:016x}", key.program) + "." + name + ".spv", std::ios::binary);
+			const auto words = std::as_bytes(std::span(key.static_state));
+			const auto calls = std::as_bytes(std::span(key.function_code));
+			const auto tag   = Fnv({reinterpret_cast<const uint8_t*>(words.data()), words.size()}) ^
+			                 (Fnv({reinterpret_cast<const uint8_t*>(calls.data()), calls.size()}) * 31u) ^ key.user_data ^
+			                 (key.runtime_buffers ? 0x100000000ull : 0u) ^ (key.runtime_samplers ? 0x200000000ull : 0u);
+			std::ofstream out(spirv_dir + "/" + fmt::format("{:016x}.{:016x}", key.program, tag) + "." + name + ".spv",
+			                  std::ios::binary);
 			out.write(reinterpret_cast<const char*>(result.spirv.data()), static_cast<std::streamsize>(result.spirv.size() * 4u));
 			return result.spirv.size();
 		};
@@ -1566,6 +1585,7 @@ struct Bench {
 		if (!serve) return;
 		if (ready.empty() || bases.empty()) {
 			++tally.unbenched;
+			tally.unbenched_programs.insert(key.program);
 			return;
 		}
 		++tally.benched;
@@ -1575,7 +1595,7 @@ struct Bench {
 			const auto& [first_base, first_entries, first_recipe] = bases.front();
 			Realized first;
 			const Mutation original {.family = "base", .target = first_base, .entries = first_entries};
-			if (Realize(plan, stride_at_run_time, original, first) && IR::GenericComputeVariants() &&
+			if (!calls && Realize(plan, stride_at_run_time, original, first) && IR::GenericComputeVariants() &&
 			    IR::NeedsComputeFallback(plan, first.natural)) {
 				std::vector<const Spec*> recorded;
 				for (const auto& spec: ready) recorded.push_back(&spec);
@@ -1614,6 +1634,13 @@ struct Bench {
 				}
 			}
 		}
+		if (g_spirv_all && !spirv_dir.empty()) {
+			Realized first;
+			const auto& [first_base, first_entries, first_recipe] = bases.front();
+			const Mutation original {.family = "base", .target = first_base, .entries = first_entries};
+			if (Realize(plan, stride_at_run_time, original, first)) emit(first.natural, "all");
+		}
+		tally.served_by_fallback += fallback != SIZE_MAX;
 		for (const auto& [base, entries, base_recipe]: bases) {
 			Realized base_realized;
 			const Mutation original {.family = "base", .target = base, .entries = entries};
@@ -1780,8 +1807,9 @@ int SelfTest(uint32_t threads) {
 	bench.Run(groups[1], heap_only);
 	bench.Run(groups[2], table_only);
 	check(tables.recipes == 3 && tables.exact == 3 && heap_only.exact == 1, "every synthetic recipe is reproduced exactly");
-	if (g_trace) std::fprintf(stderr, "fallbacks %d %d %d\n", tables.fallbacks, heap_only.fallbacks, table_only.fallbacks);
-	check(heap_only.fallbacks == 1, "a fallback variant is built for the heap program");
+	check(tables.served_by_fallback == 1 && heap_only.served_by_fallback == 1 && table_only.served_by_fallback == 1,
+	      "each program has a fallback variant, built or already recorded");
+	check(heap_only.fallbacks == 1, "the fallback variant of the heap program is a new module");
 	if (g_trace) std::fprintf(stderr, "generated %zu/%zu variants %d/%d\n", tables.generated, heap_only.generated, tables.variants, heap_only.variants);
 	check(tables.generated > 10 && tables.variants >= 2 && heap_only.variants >= 2, "the bench produces varied dispatches");
 	const auto waits = [](const Tally& tally, uint32_t scenario, std::string_view family) {
@@ -1824,7 +1852,7 @@ int main(int argc, char** argv) {
 	uint64_t only    = 0;
 	uint32_t threads = 1;
 	bool     serve   = false;
-	size_t   bases   = 1;
+	size_t   bases   = 3;
 	std::string rebuild;
 	std::string spirv;
 	int         max_waits     = -1;
@@ -1872,7 +1900,8 @@ int main(int argc, char** argv) {
 		if (only != 0u && module.ProgramHash() != only) continue;
 		const auto& input = std::get<ShaderComputeInputInfo>(module.input);
 		GroupKey key {.program = module.ProgramHash(), .user_data = module.user_data_count,
-		              .runtime_buffers = module.runtime_buffers, .runtime_samplers = module.runtime_samplers};
+		              .runtime_buffers = module.runtime_buffers, .runtime_samplers = module.runtime_samplers,
+		              .function_code = module.function_code};
 		BuildStageStaticKey(input, key.static_state);
 		auto& group = grouped[key];
 		group.key   = key;
@@ -2011,6 +2040,23 @@ int main(int argc, char** argv) {
 	std::printf("mutations: generated %zu, truncated %zu, not realized %d, without effect %d, counted %d; fallback "
 	            "variants built %d\n",
 	            total.generated, total.truncated, unrealized, no_effect, total.variants, total.fallbacks);
+	const int per_program = total.benched != 0 ? (total.variants + total.benched - 1) / total.benched : 0;
+	for (uint32_t scenario = 0; scenario < 3; ++scenario) {
+		const auto unknown = [&](const char* name, int waits, const char* why, const std::set<uint64_t>& programs) {
+			if (waits == 0) return;
+			auto& family = total.waits[scenario][name];
+			family.variants += waits;
+			family.refusals[why] += waits;
+			family.programs.insert(programs.begin(), programs.end());
+			for (const auto program: programs)
+				if (family.examples.size() < 4) family.examples.push_back(fmt::format("{:016x}", program));
+		};
+		unknown("unbenched", total.unbenched * per_program, "no reproduced recipe, each counts as the mean variations of a program",
+		        total.unbenched_programs);
+		unknown("unrealized", unrealized, "mutation not realized", {});
+		unknown("truncated", static_cast<int>(total.truncated), "mutation beyond the per-program limit", {});
+	}
+	std::printf("unbenched programs count %d waits each, %d in all\n", per_program, total.unbenched * per_program);
 	for (const auto& [family, count]: total.no_effect) std::printf("  without effect %s %d\n", family.c_str(), count);
 	for (const auto& [family, count]: total.unrealized) std::printf("  not realized %s %d\n", family.c_str(), count);
 	constexpr std::array<const char*, 3> scenarios {"recipes only, before the fallback exists",
@@ -2042,8 +2088,12 @@ int main(int argc, char** argv) {
 		}
 		return waits;
 	};
+	const auto manifest_hash = Fnv(manifest_bytes);
 	if (!write_baseline.empty()) {
 		std::ofstream out(write_baseline);
+		out << "stamp " << fmt::format("{:016x}", static_cast<uint64_t>(KYTY_SHADER_STORE_STAMP)) << '\n';
+		out << "manifest " << fmt::format("{:016x}", manifest_hash) << ' ' << manifest_bytes.size() << ' ' << argv[1] << '\n';
+		out << "options bases " << bases << " limit " << bench.variant_limit << '\n';
 		for (uint32_t scenario = 0; scenario < 3; ++scenario)
 			out << "waits " << scenario << ' ' << counted(scenario, false) << ' ' << counted(scenario, true) << '\n';
 		out << "covered " << total.benched << ' ' << groups.size() << '\n';
@@ -2060,21 +2110,57 @@ int main(int argc, char** argv) {
 	const int waits = counted(gate_scenario, gate_seen);
 	if (!baseline.empty()) {
 		std::ifstream in(baseline);
-		std::string   word;
-		int           reference = -1;
-		for (uint32_t scenario = 0, all = 0, seen = 0; in >> word;) {
-			if (word != "waits" || !(in >> scenario >> all >> seen)) continue;
-			if (scenario == gate_scenario) reference = static_cast<int>(gate_seen ? seen : all);
+		std::string   line;
+		std::array<std::array<int, 2>, 3> reference {{{-1, -1}, {-1, -1}, {-1, -1}}};
+		uint64_t      baseline_manifest = 0;
+		size_t        baseline_bases = 0, baseline_limit = 0;
+		int           baseline_benched = -1, baseline_groups = -1;
+		std::string   baseline_stamp;
+		while (std::getline(in, line)) {
+			std::istringstream fields(line);
+			std::string        word;
+			fields >> word;
+			if (word == "waits") {
+				uint32_t scenario = 0;
+				int      all = 0, seen = 0;
+				if (fields >> scenario >> all >> seen && scenario < 3) reference[scenario] = {all, seen};
+			} else if (word == "manifest") {
+				std::string hash;
+				fields >> hash;
+				baseline_manifest = std::stoull(hash, nullptr, 16);
+			} else if (word == "options") {
+				std::string name;
+				fields >> name >> baseline_bases >> name >> baseline_limit;
+			} else if (word == "covered") {
+				fields >> baseline_benched >> baseline_groups;
+			} else if (word == "stamp") {
+				fields >> baseline_stamp;
+			}
 		}
-		if (reference < 0) {
-			std::printf("gate: baseline %s has no scenario %u\n", baseline.c_str(), gate_scenario);
+		std::printf("gate: baseline %s, stamp %s, manifest %016llx, bases %zu, limit %zu, covered %d of %d\n", baseline.c_str(),
+		            baseline_stamp.c_str(), static_cast<unsigned long long>(baseline_manifest), baseline_bases, baseline_limit,
+		            baseline_benched, baseline_groups);
+		if (reference[gate_scenario][0] < 0 || baseline_manifest != manifest_hash || baseline_bases != bases ||
+		    baseline_limit != bench.variant_limit) {
+			std::printf("gate: the baseline was not made on this manifest with these options\n");
 			return 2;
 		}
-		const auto limit = static_cast<int>(reference * max_ratio);
-		std::printf("gate: %d waits in scenario %u%s against %d in the baseline, limit %d (ratio %.3f): %s\n", waits,
-		            gate_scenario, gate_seen ? " on recorded values" : "", reference, limit, max_ratio,
-		            waits <= limit ? "pass" : "fail");
-		if (waits > limit && status == 0) status = 4;
+		if (baseline_groups != static_cast<int>(groups.size()) || total.benched < baseline_benched) {
+			std::printf("gate: coverage differs from the baseline, %d of %zu varied against %d of %d\n", total.benched,
+			            groups.size(), baseline_benched, baseline_groups);
+			if (status == 0) status = 5;
+		}
+		for (uint32_t scenario = 0; scenario < 3; ++scenario) {
+			const int  waits_now = counted(scenario, gate_seen);
+			const int  before    = reference[scenario][gate_seen ? 1 : 0];
+			const bool gated     = scenario == gate_scenario;
+			const auto limit     = gated ? static_cast<int>(before * max_ratio) : before;
+			const bool pass      = waits_now <= limit;
+			std::printf("gate: scenario %u%s, %d waits against %d in the baseline, limit %d (%s): %s\n", scenario,
+			            gate_seen ? " on recorded values" : "", waits_now, before, limit,
+			            gated ? fmt::format("ratio {:.3f}", max_ratio).c_str() : "no regression", pass ? "pass" : "fail");
+			if (!pass && status == 0) status = 4;
+		}
 	}
 	if (max_waits >= 0) {
 		std::printf("gate: %d waits in scenario %u%s, threshold %d: %s\n", waits, gate_scenario,
