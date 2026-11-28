@@ -123,7 +123,12 @@ std::vector<std::uint32_t> drawWords(const DrawState& state, std::uint32_t draws
     for (const auto& [offset, value] : shader) append(words, 0x76, {offset, value});
     for (std::uint32_t i = 0; i < user.size(); ++i) append(words, 0x76, {0x00c + i, user[i]});
     for (std::uint32_t i = 0; i < 4; ++i) append(words, 0x76, {0x08c + i, user[i]});
-    for (std::uint32_t draw = 0; draw < draws; ++draw) append(words, 0x2d, {3, 2});
+    for (std::uint32_t draw = 0; draw < draws; ++draw) {
+        const std::uint32_t records = draw % 2 == 0 ? RecordCount : RecordCount / 2;
+        append(words, 0x76, {0x00c + 2, records});
+        append(words, 0x76, {0x08c + 2, records});
+        append(words, 0x2d, {3, 2});
+    }
     return words;
 }
 
@@ -214,9 +219,13 @@ int main(int argc, char** argv) {
     try {
         if (argc < 2) throw std::runtime_error("usage: kyty_draw_bind_cost <agc_frame_replay> [draws] [frames]");
         const auto tool = std::filesystem::absolute(argv[1]);
+        if (std::string_view(argv[1]) == "--help") {
+            std::puts("usage: kyty_draw_bind_cost <agc_frame_replay> [draws] [frames]");
+            return 0;
+        }
         const auto draws = argc > 2 ? static_cast<std::uint32_t>(std::stoul(argv[2])) : 1500u;
         const auto frames = argc > 3 ? std::stoul(argv[3]) : 60ul;
-        if ((draws * 3u + 400u) * 4u > Block - 0x1000) throw std::runtime_error("too many draws for the command block");
+        if ((draws * 9u + 400u) * 4u > Block - 0x1000) throw std::runtime_error("too many draws for the command block");
         const auto root = std::filesystem::temp_directory_path() /
                           ("kyty-draw-bind-cost-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(root / "app0" / "sce_sys");
@@ -231,16 +240,26 @@ int main(int argc, char** argv) {
         const int status = std::system(command.c_str());
         std::filesystem::current_path(previous);
         const auto text = readFile(log);
-        const auto at = text.find("\"frame_ms\":{\"p50\":");
-        if (status != 0 || at == std::string::npos) {
+        const auto steady_at = text.find("\"steady\":{");
+        auto       stages_at = steady_at != std::string::npos ? text.find("\"stages\":[", steady_at) : std::string::npos;
+        if (stages_at == std::string::npos || text.compare(stages_at, 11, "\"stages\":[]") == 0) stages_at = text.find("\"stages\":[");
+        if (status != 0 || stages_at == std::string::npos) {
             std::cerr << text.substr(text.size() > 4000 ? text.size() - 4000 : 0) << '\n';
-            throw std::runtime_error("the replay did not report its frame times");
+            throw std::runtime_error("the replay did not report its stage times");
         }
-        const double p50 = std::stod(text.substr(at + std::string_view("\"frame_ms\":{\"p50\":").size()));
-        const auto draws_at = text.find("\"draws_per_frame\":");
-        const double per_frame = draws_at != std::string::npos ? std::stod(text.substr(draws_at + 18)) : 0.0;
-        std::printf("kyty_draw_bind_cost: %u draws per frame (%.1f replayed), frame p50 %.3f ms, %.2f us per draw\n", draws,
-                    per_frame, p50, p50 * 1000.0 / draws);
+        const auto stages = text.substr(stages_at, text.find(']', stages_at) - stages_at);
+        const std::regex entry(R"re(\{"name":"([^"]*)","ms_per_frame":([0-9.]+),"us_per_draw":([0-9.]+)\})re");
+        double           total = 0.0;
+        std::string      listed;
+        for (auto match = std::sregex_iterator(stages.begin(), stages.end(), entry); match != std::sregex_iterator(); ++match) {
+            const double us = std::stod((*match)[3].str());
+            total += us;
+            if (listed.size() < 400) listed += " " + (*match)[1].str() + "=" + (*match)[3].str();
+        }
+        const auto draws_at = text.find("\"draws\":");
+        const auto replayed = draws_at != std::string::npos ? std::stoull(text.substr(draws_at + 8)) : 0ull;
+        std::printf("kyty_draw_bind_cost: %u draws per frame, %llu draws replayed, %.3f us of CPU per draw;%s\n", draws,
+                    static_cast<unsigned long long>(replayed), total, listed.c_str());
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) std::filesystem::remove_all(root);
         return 0;
     } catch (const std::exception& error) {
