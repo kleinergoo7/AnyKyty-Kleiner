@@ -60,7 +60,7 @@ using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
 constexpr size_t MaxTableElements   = size_t {1} << 16u;
 constexpr size_t TableElementBudget = 8 * MaxTableElements;
 constexpr size_t TableStateBudgetBytes     = size_t {256} << 20u;
-constexpr size_t PersistentDescriptorBytes = 64;
+constexpr size_t PersistentDescriptorBytes = 40;
 
 constexpr auto TableOversized = [](const auto& table) { return table.elements.size() > MaxTableElements; };
 

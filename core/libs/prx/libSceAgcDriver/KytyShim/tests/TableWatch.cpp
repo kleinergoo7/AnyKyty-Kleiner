@@ -273,9 +273,9 @@ void StateBytes() {
 	const auto       watched  = Access::TableStateBytes(0, 0, 0, 0, 0, 5000);
 	Check(values >= empty + 1000 * sizeof(ShaderRecompiler::IR::DescriptorValue), "state bytes: the slot values count");
 	Check(slots >= empty + Slots * sizeof(vk::DescriptorImageInfo), "state bytes: the slot image infos count");
-	Check(with_set >= slots + Slots * 64, "state bytes: a persistent set counts 64 bytes per slot");
-	Check(ring >= with_set + 2 * Slots * 64, "state bytes: each ring set counts 64 bytes per slot");
-	Check(stages == ring + 3 * Slots * 64,
+	Check(with_set >= slots + Slots * 40, "state bytes: a persistent set counts 40 bytes per descriptor");
+	Check(ring >= with_set + 2 * Slots * 40, "state bytes: each ring set counts 40 bytes per descriptor");
+	Check(stages == ring + 3 * Slots * 40,
 	      "state bytes: a set counts every descriptor of its layout, the tables of the other stages included");
 	Check(watched >= empty + 5000 * (2 * sizeof(uint32_t) + sizeof(uint64_t)), "state bytes: the table watch counts");
 	std::printf("%s: state bytes empty %zu, 1000 values %zu, %zu slots %zu, with a persistent set %zu, with 2 ring sets %zu, "
