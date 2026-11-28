@@ -928,6 +928,7 @@ struct Tally {
 	std::map<std::string, int> left_out_waits;
 	std::set<uint64_t>         unbenched_programs;
 	int                        fallbacks  = 0;
+	int                        rebuilt_fallbacks = 0;
 	int                        served_by_fallback = 0;
 	int                        variants   = 0;
 	size_t                     generated      = 0;
@@ -957,6 +958,7 @@ struct Tally {
 		for (const auto& [kind, count]: other.left_out_waits) left_out_waits[kind] += count;
 		unbenched_programs.insert(other.unbenched_programs.begin(), other.unbenched_programs.end());
 		fallbacks += other.fallbacks;
+		rebuilt_fallbacks += other.rebuilt_fallbacks;
 		served_by_fallback += other.served_by_fallback;
 		variants += other.variants;
 		generated += other.generated;
@@ -1234,6 +1236,11 @@ std::vector<Mutation> Mutations(const IR::ResourcePlan& plan, const Spec& base, 
 				mutation.target = ResizeChildren(base, roots, root, seen_count);
 				out.push_back(std::move(mutation));
 			}
+			if (count >= 3u) {
+				auto mutation   = make("dense-count-less");
+				mutation.target = ResizeChildren(base, roots, root, count - 1u);
+				out.push_back(std::move(mutation));
+			}
 			for (const size_t next: {std::max<size_t>(1u, count / 2u), count + 1u, count * 2u + 1u}) {
 				auto mutation   = make(next < count ? "dense-count-fewer" : "dense-count-more");
 				mutation.target = ResizeChildren(base, roots, root, next);
@@ -1483,6 +1490,8 @@ struct Bench {
 	uint32_t                                                     variant_limit     = 4000;
 	bool                                                         leave_one_out     = false;
 	const std::map<uint64_t, std::vector<Spec>>*                 shared_recipes    = nullptr;
+	bool                                                         fresh_fallback    = false;
+	bool                                                         keep_first_fallback = false;
 
 	bool IsShared(uint64_t program, const Spec& spec) const {
 		if (shared_recipes == nullptr) return true;
@@ -1774,7 +1783,8 @@ struct Bench {
 			if (!calls && Realize(plan, stride_at_run_time, original, first) && IR::GenericComputeVariants() &&
 			    IR::NeedsComputeFallback(plan, first.natural)) {
 				std::vector<const Spec*> recorded;
-				for (const auto& spec: ready) recorded.push_back(&spec);
+				if (!fresh_fallback)
+					for (const auto& spec: ready) recorded.push_back(&spec);
 				IR::ResourceSnapshot fallback_snapshot;
 				Spec                 shape;
 				t_guest = &first.dispatch.guest;
@@ -1864,6 +1874,21 @@ struct Bench {
 				for (uint32_t scenario = 0; scenario < 3; ++scenario) {
 					const auto verdict = Serve(plan, scenario == 0 ? ready : with_fallback, scenario == 0 ? SIZE_MAX : fallback,
 					                           scenario == 1, calls, realized);
+					if (scenario == 1 && fresh_fallback && !keep_first_fallback && verdict.kind == "ATTENTE" && fallback != SIZE_MAX &&
+					    IR::FallbackRoomExceeded(plan, with_fallback[fallback], realized.natural)) {
+						std::vector<const Spec*> recorded;
+						for (const auto& spec: ready) recorded.push_back(&spec);
+						recorded.push_back(&realized.natural);
+						IR::ResourceSnapshot rebuilt_snapshot;
+						Spec                 rebuilt;
+						t_guest          = &realized.dispatch.guest;
+						const bool built = IR::MaterializeFallbackResources(plan, realized.runtime, rebuilt_snapshot, rebuilt, recorded);
+						t_guest          = nullptr;
+						if (built) {
+							with_fallback[fallback] = std::move(rebuilt);
+							tally.rebuilt_fallbacks++;
+						}
+					}
 					tally.verdicts[scenario][verdict.kind]++;
 					if (verdict.kind != "ATTENTE") continue;
 					auto& family = tally.waits[scenario][mutation.family];
@@ -2079,6 +2104,8 @@ int main(int argc, char** argv) {
 	int         max_waits     = -1;
 	bool        gate_seen     = false;
 	bool        leave_one_out = false;
+	bool        fresh_fallback = false;
+	bool        keep_first_fallback = false;
 	std::string against;
 	uint32_t    gate_scenario = 1;
 	std::string baseline;
@@ -2097,6 +2124,8 @@ int main(int argc, char** argv) {
 		else if (arg == "--max-waits" && i + 1 < argc) max_waits = std::stoi(argv[++i]);
 		else if (arg == "--gate-seen") gate_seen = true;
 		else if (arg == "--leave-one-out") leave_one_out = true;
+		else if (arg == "--fresh-fallback") fresh_fallback = true;
+		else if (arg == "--keep-first-fallback") keep_first_fallback = true;
 		else if (arg == "--against" && i + 1 < argc) against = argv[++i];
 		else if (arg == "--baseline" && i + 1 < argc) baseline = argv[++i];
 		else if (arg == "--write-baseline" && i + 1 < argc) write_baseline = argv[++i];
@@ -2164,7 +2193,8 @@ int main(int argc, char** argv) {
 	const Bench           bench {.code = code, .runtime_stride = runtime_stride, .verbose = only != 0u && !serve,
 	                             .serve = serve || !rebuild.empty() || !spirv.empty(), .rebuild = !rebuild.empty(),
 	                             .vary = serve, .spirv_dir = spirv, .bases_per_program = bases,
-	                             .leave_one_out = leave_one_out, .shared_recipes = against.empty() ? nullptr : &shared};
+	                             .leave_one_out = leave_one_out, .shared_recipes = against.empty() ? nullptr : &shared,
+	                             .fresh_fallback = fresh_fallback, .keep_first_fallback = keep_first_fallback};
 	std::atomic<size_t>   next {0};
 	std::vector<Tally>    tallies(std::max(threads, 1u));
 	std::vector<std::thread> workers;
@@ -2291,6 +2321,7 @@ int main(int argc, char** argv) {
 		unknown("truncated", static_cast<int>(total.truncated), "mutation beyond the per-program limit", {});
 	}
 	std::printf("unbenched programs count %d waits each, %d in all\n", per_program, total.unbenched * per_program);
+	if (fresh_fallback) std::printf("fallbacks rebuilt when a dispatch exceeded their room: %d\n", total.rebuilt_fallbacks);
 	if (leave_one_out) {
 		std::printf("\nleave one out, each reproduced recipe served by the other recipes and a fallback built from another one:\n");
 		for (const auto& [kind, count]: total.left_out) std::printf("%7d %s\n", count, kind.c_str());
