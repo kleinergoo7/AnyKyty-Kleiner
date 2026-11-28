@@ -1807,84 +1807,44 @@ void StoreIndirectSubword(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t 
 	else EmitIfCondition(state, ctx.Arg(inst, inst.NumArgs() - 1), store);
 }
 
-enum class IndirectStoreKind : uint32_t { Drop, Raw, Uint, Sint, Unorm, Snorm, Half, Uscaled, Sscaled };
+constexpr std::array<Prospero::BufferFormat, 16> RuntimeStoreClasses {
+    Prospero::BufferFormat::k8UInt,    Prospero::BufferFormat::k16UInt,    Prospero::BufferFormat::k32UInt,
+    Prospero::BufferFormat::k8SInt,    Prospero::BufferFormat::k16SInt,    Prospero::BufferFormat::k32SInt,
+    Prospero::BufferFormat::k16Float,  Prospero::BufferFormat::k32Float,   Prospero::BufferFormat::k8UNorm,
+    Prospero::BufferFormat::k16UNorm,  Prospero::BufferFormat::k8SNorm,    Prospero::BufferFormat::k16SNorm,
+    Prospero::BufferFormat::k8UScaled, Prospero::BufferFormat::k16UScaled, Prospero::BufferFormat::k8SScaled,
+    Prospero::BufferFormat::k16SScaled,
+};
+constexpr auto NoStoreClass = static_cast<uint32_t>(RuntimeStoreClasses.size());
 
-uint32_t IndirectStoreFormat(EmitterState& state, uint32_t format) {
+uint32_t FormattedStoreLayout(EmitterState& state, uint32_t format) {
 	constexpr auto format_count = static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
 	const auto     result_type  = TypeU32Composite(state, 4);
 	const auto known = Select(state, TypeU32(state),
 	                          Binary(state, spv::OpULessThan, TypeBool(state), format, ConstantU32(state, format_count)),
 	                          format, ConstantU32(state, 0));
 	return EmitIndexSwitch(state, known, format_count, result_type, [&](uint32_t index) {
-		const auto info = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(index));
-		const auto bits = info.component_bits[0];
-		bool       same = info.component_count != 0u && !info.packed_bitfield && info.byte_size != 0u &&
-		            (bits == 8u || bits == 16u || bits == 32u);
+		const auto info  = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(index));
+		auto       found = NoStoreClass;
+		bool       same  = info.component_count != 0u && !info.packed_bitfield && info.byte_size != 0u;
 		for (uint32_t component = 1; same && component < info.component_count; ++component)
-			same = info.component_bits[component] == bits;
-		auto kind = IndirectStoreKind::Drop;
-		if (same) {
-			switch (info.type) {
-				case Format::ComponentType::Uint: kind = bits == 32u ? IndirectStoreKind::Raw : IndirectStoreKind::Uint; break;
-				case Format::ComponentType::Sint: kind = bits == 32u ? IndirectStoreKind::Raw : IndirectStoreKind::Sint; break;
-				case Format::ComponentType::Float:
-					kind = bits == 32u ? IndirectStoreKind::Raw : bits == 16u ? IndirectStoreKind::Half : IndirectStoreKind::Drop;
-					break;
-				case Format::ComponentType::Unorm: kind = bits == 32u ? IndirectStoreKind::Drop : IndirectStoreKind::Unorm; break;
-				case Format::ComponentType::Snorm: kind = bits == 32u ? IndirectStoreKind::Drop : IndirectStoreKind::Snorm; break;
-				case Format::ComponentType::Uscaled: kind = IndirectStoreKind::Uscaled; break;
-				case Format::ComponentType::Sscaled: kind = IndirectStoreKind::Sscaled; break;
-				default: break;
-			}
+			same = info.component_bits[component] == info.component_bits[0];
+		for (uint32_t kind = 0; same && kind < RuntimeStoreClasses.size(); ++kind) {
+			const auto representative = Format::GetFormatInfo(RuntimeStoreClasses[kind]);
+			if (representative.type == info.type && representative.component_bits[0] == info.component_bits[0]) found = kind;
 		}
-		return state.builder.Constant(spv::OpConstantComposite, result_type,
-		                              ConstantU32(state, static_cast<uint32_t>(kind)), ConstantU32(state, bits),
-		                              ConstantU32(state, info.component_count), ConstantU32(state, info.byte_size));
+		return state.builder.Constant(spv::OpConstantComposite, result_type, ConstantU32(state, found),
+		                              ConstantU32(state, info.component_bits[0]), ConstantU32(state, info.component_count),
+		                              ConstantU32(state, info.byte_size));
 	});
 }
 
-uint32_t ConvertIndirectStoreValue(EmitterState& state, uint32_t value, uint32_t kind, uint32_t bits) {
-	const auto u    = TypeU32(state);
-	const auto f    = TypeF32(state);
-	const auto b    = TypeBool(state);
-	const auto is   = [&](IndirectStoreKind wanted) {
-		return Binary(state, spv::OpIEqual, b, kind, ConstantU32(state, static_cast<uint32_t>(wanted)));
-	};
-	const auto low  = Select(state, u, Binary(state, spv::OpIEqual, b, bits, ConstantU32(state, 32)),
-	                         ConstantU32(state, 0xffffffffu),
-	                         Binary(state, spv::OpISub, u,
-	                                Binary(state, spv::OpShiftLeftLogical, u, ConstantU32(state, 1), bits),
-	                                ConstantU32(state, 1)));
-	const auto real = Unary(state, spv::OpBitcast, f, value);
-	const auto clamp = [&](uint32_t x, float lo, float hi) {
-		const auto above = Select(state, f, Binary(state, spv::OpFOrdGreaterThan, b, x, ConstantF32Value(state, lo)), x,
-		                          ConstantF32Value(state, lo));
-		return Select(state, f, Binary(state, spv::OpFOrdLessThan, b, above, ConstantF32Value(state, hi)), above,
-		              ConstantF32Value(state, hi));
-	};
-	const auto unorm_max = Unary(state, spv::OpConvertUToF, f, low);
-	const auto unorm     = Unary(state, spv::OpConvertFToU, u,
-	                             Binary(state, spv::OpFAdd, f, Binary(state, spv::OpFMul, f, clamp(real, 0.0f, 1.0f), unorm_max),
-	                                    ConstantF32Value(state, 0.5f)));
-	const auto snorm_max = Unary(state, spv::OpConvertUToF, f, Binary(state, spv::OpShiftRightLogical, u, low, ConstantU32(state, 1)));
-	const auto snormed   = Binary(state, spv::OpFMul, f, clamp(real, -1.0f, 1.0f), snorm_max);
-	const auto rounding  = Select(state, f, Binary(state, spv::OpFOrdLessThan, b, snormed, ConstantF32Value(state, 0.0f)),
-	                              ConstantF32Value(state, -0.5f), ConstantF32Value(state, 0.5f));
-	const auto snorm = Unary(state, spv::OpBitcast, u,
-	                         Unary(state, spv::OpConvertFToS, TypeI32(state), Binary(state, spv::OpFAdd, f, snormed, rounding)));
-	const auto pair = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair, real, ConstantF32Value(state, 0.0f));
-	const auto half    = EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32>(state, pair);
-	const auto uscaled = Unary(state, spv::OpConvertFToU, u, clamp(real, 0.0f, 4294967040.0f));
-	const auto sscaled = Unary(state, spv::OpBitcast, u, Unary(state, spv::OpConvertFToS, TypeI32(state),
-	                                                           clamp(real, -2147483648.0f, 2147483520.0f)));
-	auto converted = value;
-	converted = Select(state, u, is(IndirectStoreKind::Unorm), unorm, converted);
-	converted = Select(state, u, is(IndirectStoreKind::Snorm), snorm, converted);
-	converted = Select(state, u, is(IndirectStoreKind::Half), half, converted);
-	converted = Select(state, u, is(IndirectStoreKind::Uscaled), uscaled, converted);
-	converted = Select(state, u, is(IndirectStoreKind::Sscaled), sscaled, converted);
-	return Binary(state, spv::OpBitwiseAnd, u, converted, low);
+uint32_t EncodeStoreClass(EmitterState& state, uint32_t store_class, uint32_t value) {
+	return EmitIndexSwitch(state, EmitUMin32(state, store_class, ConstantU32(state, NoStoreClass - 1u)), NoStoreClass,
+	                       TypeU32(state), [&](uint32_t index) {
+		                       return EncodeFormattedStoreComponent(state, Format::GetFormatInfo(RuntimeStoreClasses[index]), 0u,
+		                                                            value, 32u);
+	                       });
 }
 
 void MergeBdaBits(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t value, uint32_t bits) {
@@ -1936,15 +1896,17 @@ void StoreIndirectFormatted(ValueEmitContext& ctx, const IR::Inst& inst, uint32_
 		const auto buffer = PrepareIndirectBuffer(state, args, true);
 		auto       valid  = Binary(state, spv::OpINotEqual, b, buffer.format, ConstantU32(state, 0));
 		if (state.converged_calls) valid = AndCondition(state, valid, ctx.Arg(inst, inst.NumArgs() - 1));
-		const auto layout = IndirectStoreFormat(state, buffer.format);
+		const auto layout = FormattedStoreLayout(state, buffer.format);
 		const auto kind   = ExtractU32(state, layout, 0);
 		const auto bits   = ExtractU32(state, layout, 1);
 		const auto count  = ExtractU32(state, layout, 2);
 		const auto total  = ExtractU32(state, layout, 3);
 		const auto bytes  = Binary(state, spv::OpShiftRightLogical, u, bits, ConstantU32(state, 3));
-		valid = AndCondition(state, valid,
-		                     Binary(state, spv::OpINotEqual, b, kind,
-		                            ConstantU32(state, static_cast<uint32_t>(IndirectStoreKind::Drop))));
+		const auto low    = Select(state, u, Binary(state, spv::OpIEqual, b, bits, ConstantU32(state, 32)),
+		                           ConstantU32(state, 0xffffffffu),
+		                           Binary(state, spv::OpISub, u, Binary(state, spv::OpShiftLeftLogical, u, ConstantU32(state, 1), bits),
+		                                  ConstantU32(state, 1)));
+		valid = AndCondition(state, valid, Binary(state, spv::OpULessThan, b, kind, ConstantU32(state, NoStoreClass)));
 		valid = AndCondition(state, valid, IndirectBufferInBounds(state, buffer, 0u, total, true));
 		const auto element_alignment = Binary(
 		    state, spv::OpISub, u,
@@ -1967,7 +1929,9 @@ void StoreIndirectFormatted(ValueEmitContext& ctx, const IR::Inst& inst, uint32_
 			                                  Binary(state, spv::OpULessThan, b, ConstantU32(state, component), count));
 			const auto displacement = Binary(state, spv::OpIMul, u, bytes, ConstantU32(state, component));
 			const auto address      = IndirectComponentAddress(state, buffer, element, displacement, component_alignment);
-			const auto converted    = ConvertIndirectStoreValue(state, value, kind, bits);
+			const auto converted    = component >= components
+			                              ? ConstantU32(state, 0)
+			                              : Binary(state, spv::OpBitwiseAnd, u, EncodeStoreClass(state, kind, value), low);
 			StoreBdaDword(ctx, address, AndCondition(state, present, whole), converted);
 			MergeBdaBits(ctx, address, AndCondition(state, present, Unary(state, spv::OpLogicalNot, b, whole)), converted,
 			             Select(state, u, whole, ConstantU32(state, 16), bits));
@@ -2152,14 +2116,18 @@ bool UsesRuntimeFormat(const EmitterState& state, const IR::MemoryInfo& mem) {
 	       mem.resource < state.table_buffer_words.size() && state.table_buffer_words[mem.resource] != 0u;
 }
 
+uint32_t RuntimeFormatWord(EmitterState& state, const IR::MemoryInfo& mem) {
+	if (state.program.table_mode && mem.resource < state.table_buffer_words.size() && state.table_buffer_words[mem.resource] != 0u)
+		return state.table_buffer_words[mem.resource];
+	return EmitShaderDataDwordLoad(state, state.program.bindings.FormatDword() +
+	                                          state.program.info.buffers[mem.resource].descriptor_index);
+}
+
 uint32_t LoadRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                               const MemoryResourceAccess& resource, uint32_t components) {
 	auto&      state = ctx.state;
 	const auto u32   = TypeU32(state);
-	const auto word  = !state.program.table_mode
-	    ? EmitShaderDataDwordLoad(state, state.program.bindings.FormatDword() +
-	                                   state.program.info.buffers[mem.resource].descriptor_index)
-	    : state.table_buffer_words[mem.resource];
+	const auto word  = RuntimeFormatWord(state, mem);
 	const auto bits  = [&](uint32_t value, uint32_t offset, uint32_t count) {
 		return EmitBitFieldUExtract(state, value, ConstantU32(state, offset), ConstantU32(state, count));
 	};
@@ -2289,44 +2257,15 @@ static void StoreRawBufferPair(ValueEmitContext& ctx, const IR::Inst& inst, cons
 	EmitLabel(state, merge);
 }
 
-constexpr std::array<Prospero::BufferFormat, 16> RuntimeStoreClasses {
-    Prospero::BufferFormat::k8UInt,    Prospero::BufferFormat::k16UInt,    Prospero::BufferFormat::k32UInt,
-    Prospero::BufferFormat::k8SInt,    Prospero::BufferFormat::k16SInt,    Prospero::BufferFormat::k32SInt,
-    Prospero::BufferFormat::k16Float,  Prospero::BufferFormat::k32Float,   Prospero::BufferFormat::k8UNorm,
-    Prospero::BufferFormat::k16UNorm,  Prospero::BufferFormat::k8SNorm,    Prospero::BufferFormat::k16SNorm,
-    Prospero::BufferFormat::k8UScaled, Prospero::BufferFormat::k16UScaled, Prospero::BufferFormat::k8SScaled,
-    Prospero::BufferFormat::k16SScaled,
-};
-
-static uint32_t RuntimeStoreClass(EmitterState& state, uint32_t format) {
-	constexpr auto format_count = static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
-	const auto known = Select(state, TypeU32(state),
-	                          Binary(state, spv::OpULessThan, TypeBool(state), format, ConstantU32(state, format_count)),
-	                          format, ConstantU32(state, 0));
-	return EmitIndexSwitch(state, known, format_count, TypeU32(state), [&](uint32_t index) {
-		const auto info  = Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(index));
-		auto       found = static_cast<uint32_t>(RuntimeStoreClasses.size());
-		bool       same  = info.component_count != 0u && !info.packed_bitfield && info.byte_size != 0u;
-		for (uint32_t component = 1; same && component < info.component_count; ++component)
-			same = info.component_bits[component] == info.component_bits[0];
-		for (uint32_t kind = 0; same && kind < RuntimeStoreClasses.size(); ++kind) {
-			const auto representative = Format::GetFormatInfo(RuntimeStoreClasses[kind]);
-			if (representative.type == info.type && representative.component_bits[0] == info.component_bits[0]) found = kind;
-		}
-		return ConstantU32(state, found);
-	});
-}
-
 static void StoreRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                                   const MemoryResourceAccess& resource, uint32_t composite, uint32_t components) {
 	auto&      state = ctx.state;
 	const auto u32   = TypeU32(state);
 	const auto b     = TypeBool(state);
-	const auto word  = EmitShaderDataDwordLoad(state, state.program.bindings.FormatDword() +
-	                                                      state.program.info.buffers[mem.resource].descriptor_index);
+	const auto word   = RuntimeFormatWord(state, mem);
 	const auto format = EmitBitFieldUExtract(state, word, ConstantU32(state, 12), ConstantU32(state, 7));
-	const auto layout = IndirectStoreFormat(state, format);
-	const auto kind   = RuntimeStoreClass(state, format);
+	const auto layout = FormattedStoreLayout(state, format);
+	const auto kind   = ExtractU32(state, layout, 0);
 	const auto bits   = ExtractU32(state, layout, 1);
 	const auto count  = ExtractU32(state, layout, 2);
 	const auto total  = ExtractU32(state, layout, 3);
@@ -2342,8 +2281,7 @@ static void StoreRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, c
 	    AndCondition(state, Binary(state, spv::OpUGreaterThanEqual, b, end, start),
 	                 EmitMemoryElementInBounds(state, resource, Binary(state, spv::OpShiftRightLogical, u32, end, ConstantU32(state, 2)))),
 	    {.dynamic = total});
-	valid = AndCondition(state, valid,
-	                     Binary(state, spv::OpULessThan, b, kind, ConstantU32(state, static_cast<uint32_t>(RuntimeStoreClasses.size()))));
+	valid = AndCondition(state, valid, Binary(state, spv::OpULessThan, b, kind, ConstantU32(state, NoStoreClass)));
 	const auto element_alignment = Binary(
 	    state, spv::OpISub, u32,
 	    Select(state, u32, Binary(state, spv::OpULessThan, b, total, ConstantU32(state, 4)), total, ConstantU32(state, 4)),
@@ -2356,11 +2294,7 @@ static void StoreRuntimeFormatted(ValueEmitContext& ctx, const IR::Inst& inst, c
 		const auto present = AndCondition(state, valid, Binary(state, spv::OpULessThan, b, ConstantU32(state, component), count));
 		const auto address = Binary(state, spv::OpIAdd, u32, element, Binary(state, spv::OpIMul, u32, bytes, ConstantU32(state, component)));
 		const auto index   = Binary(state, spv::OpShiftRightLogical, u32, address, ConstantU32(state, 2));
-		const auto converted = EmitIndexSwitch(
-		    state, EmitUMin32(state, kind, ConstantU32(state, static_cast<uint32_t>(RuntimeStoreClasses.size() - 1u))),
-		    static_cast<uint32_t>(RuntimeStoreClasses.size()), u32, [&](uint32_t index) {
-			    return EncodeFormattedStoreComponent(state, Format::GetFormatInfo(RuntimeStoreClasses[index]), 0u, value, 32u);
-		    });
+		const auto converted = component >= components ? ConstantU32(state, 0) : EncodeStoreClass(state, kind, value);
 		for (const uint32_t width: {32u, 16u, 8u}) {
 			const auto take = AndCondition(state, present, Binary(state, spv::OpIEqual, b, bits, ConstantU32(state, width)));
 			EmitIfCondition(state, take, [&]() {
