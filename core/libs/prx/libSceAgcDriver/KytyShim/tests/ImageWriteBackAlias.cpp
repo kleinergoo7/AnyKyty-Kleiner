@@ -205,7 +205,8 @@ const char* CheckHtileClearBeforeRead(GraphicContext& graphics, uint64_t base) {
 	auto& executor = renderer.GetRenderExecutor();
 	TextureBinding reused {};
 	const bool reusable = RenderExecutorTestAccess::ReuseTexture(executor, lookup, reused);
-	const bool marked = textures.ClearMeta({meta, MetaSlice}) &&
+	const bool covers_rounded = textures.CoversMeta(meta, MetaSlice + sizeof(uint32_t));
+	const bool marked = textures.ClearMeta({meta, MetaSlice + sizeof(uint32_t)}) &&
 	                    textures.ClearMeta({meta + 2 * MetaSlice, MetaSlice});
 	const bool precise = textures.IsMetaCleared(meta, 0) && !textures.IsMetaCleared(meta, 1) &&
 	                     textures.IsMetaCleared(meta, 1, 2);
@@ -229,7 +230,10 @@ const char* CheckHtileClearBeforeRead(GraphicContext& graphics, uint64_t base) {
 	layers.base_layer = 1;
 	const bool loaded_view = textures.ConsumeHtileClear(source, layers);
 	const bool consumed_view = textures.IsMetaCleared(meta, 0) && !textures.IsMetaCleared(meta, 1, 2);
-	const bool marked_copy = textures.ClearMeta({meta, MetaSlice * Layers});
+	const auto oversized = MetaSlice * (Layers + 1);
+	const bool covers_oversized = textures.CoversMeta(meta, oversized);
+	const bool marked_copy = textures.ClearMeta({meta, oversized});
+	const bool clipped_copy = !textures.IsMetaCleared(meta, Layers);
 	info.data.address += 0x10000;
 	info.metadata = {};
 	const auto destination = TextureCacheTestAccess::Create(textures, info);
@@ -243,6 +247,9 @@ const char* CheckHtileClearBeforeRead(GraphicContext& graphics, uint64_t base) {
 	const auto tick = scheduler.CurrentTick();
 	scheduler.Wait(tick);
 	scheduler.WaitPriorityOperations(tick);
+	if (!covers_rounded || !covers_oversized || !clipped_copy) {
+		return "rounded HTile writes did not keep exactly the covered layers";
+	}
 	if (!marked || !marked_view || !marked_copy || !marked_feedback) return "could not mark the HTile clear";
 	if (!reusable || reused_after_clear) return "a cached depth view ignored the pending HTile clear";
 	if (!precise || loaded_mixed || !kept_other || !loaded_view || !consumed_view) {
