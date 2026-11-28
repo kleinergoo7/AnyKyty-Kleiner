@@ -2788,7 +2788,35 @@ static bool SelectedSource(const ResourcePlan& plan, uint32_t index) {
 	       !plan.descriptor_sources[index].indirect_descriptor->table_array;
 }
 
-bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal) {
+constexpr uint64_t GenericTableBudget       = 245760u;
+constexpr uint32_t GenericTableCeilingFloor = 32768u;
+
+static uint32_t GenericTableCapacity(const ResourcePlan& plan, const ResourceSpecialization& shape,
+                                     std::span<const uint32_t> recorded_tables) {
+	uint32_t                                            recorded = 0;
+	std::set<std::pair<bool, DescriptorBindingKind>> bindings;
+	for (size_t i = 0; i < plan.info.images.size(); ++i) {
+		const auto& view = shape.images[i];
+		if (view.table_capacity == 0u) continue;
+		if (i < recorded_tables.size()) recorded = std::max(recorded, recorded_tables[i]);
+		auto image          = plan.info.images[i];
+		image.numeric_class = view.numeric_class;
+		image.dimension     = view.dimension;
+		image.cube          = view.cube;
+		image.skip_degamma  = view.skip_degamma;
+		if (const auto kind = DescriptorBindingForImage(image)) bindings.emplace(view.skip_degamma, *kind);
+	}
+	const auto floor = ImageTableCapacity(0);
+	auto capacity = recorded < GenericTableCeilingFloor ? std::max(floor, std::bit_ceil(recorded))
+	                                                    : MaxIndirectDescriptorProbes;
+	for (; capacity > floor; capacity /= 2u) {
+		if (shape.images.size() + bindings.size() * uint64_t {capacity} <= GenericTableBudget) return capacity;
+	}
+	return floor;
+}
+
+bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal,
+                          std::span<const uint32_t> recorded_tables) {
 	const auto refuse = [&](const char* reason) {
 		if (refusal != nullptr) *refusal = reason;
 		return false;
@@ -2901,6 +2929,10 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 		for (uint32_t sampler = 1; sampler < GenericSelectedSamplers; ++sampler)
 			shape.samplers.push_back({.indirect_root = i});
 	}
+	const auto capacity = GenericTableCapacity(plan, shape, recorded_tables);
+	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
+		if (shape.images[i].table_capacity != 0u) shape.images[i].table_capacity = capacity;
+	}
 	return true;
 }
 
@@ -2929,12 +2961,7 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 				return false;
 			const auto& table = snapshot.image_tables[observed.table];
 			if (!table || table->slots.size() > expected.table_capacity || table->mapping.size() < 2u) return false;
-			for (const auto& value: table->slots) {
-				if (NullImageDescriptor(value)) continue;
-				const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
-				if (!TableExemplar(image, value, true) || format == Prospero::BufferFormat::k8Srgb ||
-				    format == Prospero::BufferFormat::k8_8Srgb) return false;
-			}
+			expected.table_capacity       = observed.table_capacity;
 			expected.table_mapping_offset = observed.table_mapping_offset;
 			snapshot.graphics_image_banks[i] = observed.table_mapping_offset;
 		}
