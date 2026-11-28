@@ -4802,10 +4802,13 @@ ComputeServeChoice ChooseComputeVariant(const ResourcePlan& program, std::span<c
 }
 
 bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization) {
-	return std::ranges::any_of(specialization.images, &ResourceSpecialization::Image::heap) ||
-	       std::ranges::any_of(program.info.buffers, [](const BufferResource& buffer) {
-		       return buffer.formatted && !buffer.written && !buffer.atomic && !buffer.scalar;
-	       });
+	for (uint32_t i = 0; i < specialization.images.size(); ++i) {
+		const auto& image = specialization.images[i];
+		if (image.heap || image.table_capacity != 0u || DenseRoot(image, i)) return true;
+	}
+	return std::ranges::any_of(program.info.buffers, [](const BufferResource& buffer) {
+		return buffer.formatted && !buffer.written && !buffer.atomic && !buffer.scalar;
+	});
 }
 
 bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& snapshot,
