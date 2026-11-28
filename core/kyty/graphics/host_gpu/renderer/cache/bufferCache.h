@@ -549,6 +549,7 @@ private:
 	GuestMirror::Runs            m_fresh;
 	GuestMirror::Runs            m_victims;
 	int64_t                      m_evict_check         = 0;
+	int64_t                      m_mirror_epoch        = 0;
 	uint64_t                     m_guest_mirror_line   = 0;
 	uint64_t                     m_guest_mirror_frames = 0;
 	uint64_t                     m_guest_mirror_evictions = 0;

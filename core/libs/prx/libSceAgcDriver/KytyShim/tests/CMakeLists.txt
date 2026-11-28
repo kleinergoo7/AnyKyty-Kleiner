@@ -365,6 +365,12 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     target_include_directories(kyty_shim_memory_telemetry_tests PRIVATE
             ${CMAKE_SOURCE_DIR}/core/kyty ${CMAKE_SOURCE_DIR}/3rdparty/Vulkan-Headers/include)
     add_test(NAME kyty_shim_memory_telemetry COMMAND kyty_shim_memory_telemetry_tests)
+    add_test_executable(kyty_shim_mirror_eviction_tests ${CMAKE_CURRENT_SOURCE_DIR}/MirrorEviction.cpp)
+    configure_host_test_executable(kyty_shim_mirror_eviction_tests)
+    target_include_directories(kyty_shim_mirror_eviction_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
+    add_test(NAME kyty_shim_mirror_eviction COMMAND kyty_shim_mirror_eviction_tests)
+    set_tests_properties(kyty_shim_mirror_eviction PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "kyty_shim_mirror_eviction: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/VramBudget.cpp)
     add_test_executable(kyty_shim_vram_budget_tests ${CMAKE_CURRENT_SOURCE_DIR}/VramBudgetMain.cpp)
     configure_host_test_executable(kyty_shim_vram_budget_tests)

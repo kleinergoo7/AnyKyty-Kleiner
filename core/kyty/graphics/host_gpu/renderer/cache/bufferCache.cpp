@@ -16,6 +16,7 @@
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
+#include "graphics/host_gpu/renderer/cache/mirrorEviction.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/execHelpers.h"
@@ -3217,16 +3218,7 @@ void BufferCache::TickGuestMirror() {
 		return;
 	}
 	if (now - m_guest_mirror_line < 10'000'000'000) return;
-	uint64_t used = 0, budget = 0;
-	if (m_graphics.CanReportMemoryUsage()) {
-		std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
-		const auto count = m_graphics.GetHeapUsage(heaps);
-		for (uint32_t heap = 0; heap < count; heap++) {
-			if (!heaps[heap].device_local) continue;
-			used += heaps[heap].usage;
-			budget += heaps[heap].budget;
-		}
-	}
+	const auto local      = m_graphics.CanReportMemoryUsage() ? m_graphics.GetLocalMemoryUsage() : LocalMemorySample {};
 	const auto seconds    = static_cast<double>(now - m_guest_mirror_line) / 1e9;
 	const auto frames     = Frame() - std::exchange(m_guest_mirror_frames, Frame());
 	const auto evictions  = std::exchange(m_guest_mirror_evictions, 0);
@@ -3239,13 +3231,13 @@ void BufferCache::TickGuestMirror() {
 	    "in a mirror of {} GiB; {} blocks bound in {} vkQueueBindSparse calls ({:.3f} calls and {:.2f} blocks per frame), {:.2f} "
 	    "ms in the calls, {:.1f} ms until they were done (longest {:.2f} ms); {} submissions waited for a bind; {} blocks unbound "
 	    "in {} evictions by age under memory pressure; {} blocks noted outside the mirror; {} reads of unbound blocks; "
-	    "device-local memory {} MiB used of a {} MiB budget; {} bind requests, {:.3f} ms from the request to the bound block on "
+	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget); {} bind requests, {:.3f} ms from the request to the bound block on "
 	    "average (longest {:.2f} ms)\n",
 	    seconds, frames, stats.bound_blocks, block >> 10u, static_cast<double>(stats.bound_blocks * block) / static_cast<double>(MiB),
 	    stats.chunks, std::max(GuestMirror::ChunkBytes, block) / MiB, mirror.Size() / GuestMirror::GiB, stats.blocks, stats.calls,
 	    per(stats.calls), per(stats.blocks), static_cast<double>(stats.call_ns) / 1e6, static_cast<double>(stats.done_ns) / 1e6,
 	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, mirror.OutsideBlocks(),
-	    stats.unbound_reads, used / MiB, budget / MiB, stats.requests,
+	    stats.unbound_reads, local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
 	    stats.requests != 0 ? static_cast<double>(stats.request_ns) / 1e6 / static_cast<double>(stats.requests) : 0.0,
 	    static_cast<double>(stats.request_longest_ns) / 1e6));
 	if (m_host_view->Enabled()) {
@@ -3280,35 +3272,27 @@ void BufferCache::TickGuestMirror() {
 
 void BufferCache::RunGarbageCollector() {
 	m_gc_tick++;
-	m_guest_mirror->Age(static_cast<uint32_t>(Frame()));
+	const auto now = SteadyNs();
+	if (m_mirror_epoch == 0) m_mirror_epoch = now;
+	m_guest_mirror->Age(MirrorEviction::Stamp(now - m_mirror_epoch));
 	TickGuestMirror();
 	EvictOldBlocks();
 }
 
 void BufferCache::EvictOldBlocks() {
-	static constexpr uint64_t PressureMargin = 256 * MiB;
-	static constexpr uint64_t MaxEvictBytes  = 32 * MiB;
-	static constexpr uint64_t YoungFrames    = 80;
-	const auto                now            = SteadyNs();
-	const auto                frame          = Frame();
-	if (now - m_evict_check < 1'000'000'000 || !m_graphics.CanReportMemoryUsage() || frame <= YoungFrames) {
+	const auto now = SteadyNs();
+	if (now - m_evict_check < MirrorEviction::CheckNs || !m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
-	m_evict_check = now;
-	uint64_t                                                   used = 0, budget = 0;
-	std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
-	const auto                                                 count = m_graphics.GetHeapUsage(heaps);
-	for (uint32_t heap = 0; heap < count; heap++) {
-		if (!heaps[heap].device_local) continue;
-		used += heaps[heap].usage;
-		budget += heaps[heap].budget;
-	}
-	if (budget == 0 || used + PressureMargin < budget) {
+	m_evict_check     = now;
+	const auto local  = m_graphics.GetLocalMemoryUsage();
+	const auto wanted = MirrorEviction::Wanted(local.usage, local.target);
+	const auto older  = MirrorEviction::OlderThan(MirrorEviction::Stamp(now - m_mirror_epoch));
+	if (wanted == 0 || older == 0) {
 		return;
 	}
-	const auto block  = m_guest_mirror->BlockSize();
-	const auto wanted = std::min(used + PressureMargin - budget, MaxEvictBytes);
-	m_guest_mirror->PickOldest((wanted + block - 1) / block, static_cast<uint32_t>(frame - YoungFrames), m_victims);
+	const auto block = m_guest_mirror->BlockSize();
+	m_guest_mirror->PickOldest((wanted + block - 1) / block, older, m_victims);
 	if (!m_victims.empty()) {
 		EvictBlocks(m_victims);
 		m_guest_mirror_evictions++;
