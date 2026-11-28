@@ -143,6 +143,22 @@ void PrintDriverHeapUsage(VkPhysicalDevice physical, const char* point) {
 	}
 }
 
+void VKAPI_CALL ReportTinyDeviceLocalBudget(VkPhysicalDevice physical,
+                                            VkPhysicalDeviceMemoryProperties2* properties) {
+	g_unwrapped_memory_properties(physical, properties);
+	for (auto* next = reinterpret_cast<VkBaseOutStructure*>(properties->pNext); next != nullptr;
+	     next = next->pNext) {
+		if (next->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
+		auto* budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next);
+		for (uint32_t heap = 0; heap < properties->memoryProperties.memoryHeapCount; heap++) {
+			if (properties->memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+				budget->heapBudget[heap] = MiB;
+				budget->heapUsage[heap]  = 0;
+			}
+		}
+	}
+}
+
 struct FaultAllocators {
 	VmaAllocator main  = nullptr;
 	VmaAllocator spill = nullptr;
@@ -535,6 +551,68 @@ const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_availa
 	return failure;
 }
 
+const char* CheckReportedBufferBudgetSpill(GraphicContext& graphics) {
+	g_unwrapped_memory_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2KHR>(
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties2);
+	if (g_unwrapped_memory_properties == nullptr) {
+		return "Vulkan memory budget properties query unavailable";
+	}
+	VmaVulkanFunctions functions {};
+	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
+	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	functions.vkGetPhysicalDeviceMemoryProperties2KHR = &ReportTinyDeviceLocalBudget;
+	VmaAllocatorCreateInfo create {};
+	create.instance         = graphics.instance;
+	create.physicalDevice   = graphics.physical_device;
+	create.device           = graphics.device;
+	create.pVulkanFunctions = &functions;
+	create.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
+	create.flags            = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT |
+	                          VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+	create.preferredLargeHeapBlockSize = ProbeBytes;
+	FaultAllocators allocators;
+	if (vmaCreateAllocator(&create, &allocators.main) != VK_SUCCESS ||
+	    vmaCreateAllocator(&create, &allocators.spill) != VK_SUCCESS) {
+		return "could not create the reported-budget test allocators";
+	}
+	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets {};
+	vmaGetHeapBudgets(allocators.main, budgets.data());
+	bool tiny_budget = false;
+	for (uint32_t heap = 0; heap < graphics.physical_device_memory_properties.memoryHeapCount; heap++) {
+		if (graphics.physical_device_memory_properties.memoryHeaps[heap].flags &
+		    vk::MemoryHeapFlagBits::eDeviceLocal) {
+			tiny_budget |= budgets[heap].budget == MiB;
+		}
+	}
+	if (!tiny_budget) {
+		return "synthetic 1 MiB device-local budget was not reported by VMA";
+	}
+	GraphicContext fixture;
+	fixture.instance                          = graphics.instance;
+	fixture.physical_device                   = graphics.physical_device;
+	fixture.physical_device_properties        = graphics.physical_device_properties;
+	fixture.physical_device_memory_properties = graphics.physical_device_memory_properties;
+	fixture.device                            = graphics.device;
+	fixture.allocator                         = allocators.main;
+	fixture.spill_allocator                   = allocators.spill;
+	fixture.memory_budget_ext_enabled         = true;
+	fixture.queue_family                      = graphics.queue_family;
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		Buffer buffer(fixture, renderer.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0, AllFlags,
+		              ProbeBytes);
+		const auto heap_count = graphics.physical_device_memory_properties.memoryHeapCount;
+		const auto main_count = AllocationCount(allocators.main, heap_count);
+		const auto spill_count = AllocationCount(allocators.spill, heap_count);
+		if (buffer.IsDeviceLocal() || main_count + spill_count != 1) {
+			failure = "64 MiB DeviceLocal buffer ignored the reported 1 MiB local heap budget";
+		}
+	}
+	allocators.Destroy();
+	return failure;
+}
+
 const char* CheckVramCase(GraphicContext& graphics, uint64_t address) {
 	VramBudgetTestAccess::SetReportedMemory(graphics, (address == 0 ? 16 : 6) * GiB, 0);
 
@@ -583,7 +661,10 @@ extern "C" int RunKytyVramBudgetTest(int mode) {
 	}
 	if (mode == 3 || mode == 4 || mode == 5) {
 		bool skipped = false;
-		const auto* failure = CheckBudgetedBufferRetry(gpu.graphics, mode != 4, mode == 5, skipped);
+		const char* failure = CheckBudgetedBufferRetry(gpu.graphics, mode != 4, mode == 5, skipped);
+		if (failure == nullptr && !skipped && mode == 3) {
+			failure = CheckReportedBufferBudgetSpill(gpu.graphics);
+		}
 		if (failure != nullptr) {
 			std::fprintf(stderr, "%s: FAILED: %s\n", name, failure);
 			return 1;
