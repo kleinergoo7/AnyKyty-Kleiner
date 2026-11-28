@@ -2721,6 +2721,8 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx) {
 	}
 }
 
+void AddDeferredCount(EmitterState& state, uint32_t counter, uint32_t count);
+
 void EmitLoopGuardMark(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& state = ctx.state;
 	if (state.fault_buffer_variable == 0 || (ctx.other_half != nullptr && ctx.half != 0)) return;
@@ -2732,6 +2734,10 @@ void EmitLoopGuardMark(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto other = ctx.other_half->Arg(inst, 0);
 		lanes = Binary(state, spv::OpIAdd, TypeU32(state), lanes, Select(state, TypeU32(state), other, one, zero));
 		left  = Binary(state, spv::OpLogicalOr, TypeBool(state), left, other);
+	}
+	if (state.deferred_loop_guards != 0u) {
+		AddDeferredCount(state, state.deferred_loop_guards, lanes);
+		return;
 	}
 	EmitIfCondition(state, left, [&] {
 		EmitRayMarkCount(state, BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(HackMark::LoopGuard), lanes);
@@ -2808,7 +2814,17 @@ uint32_t LoadPhysicalU64(EmitterState& state, uint32_t address) {
 }
 
 void DeclareMirrorMetadata(EmitterState& state) {
-	if (!state.program.info.uses_dma || state.fault_buffer_variable == 0) return;
+	if (state.fault_buffer_variable == 0) return;
+	if (state.program.stage == ShaderType::Compute) {
+		const auto counter = TypePointer(state, spv::StorageClassPrivate, TypeU32(state));
+		if (state.program.info.uses_dma) {
+			state.deferred_host_accesses = state.builder.DefineGlobalVariable(counter, spv::StorageClassPrivate);
+		}
+		if (state.program.loop_guards != 0u) {
+			state.deferred_loop_guards = state.builder.DefineGlobalVariable(counter, spv::StorageClassPrivate);
+		}
+	}
+	if (!state.program.info.uses_dma) return;
 	for (size_t i = 0; i < MirrorMetadataOffsets.size(); i++) {
 		state.mirror_metadata[i] = state.builder.DefineGlobalVariable(
 		    TypePointer(state, spv::StorageClassPrivate, TypeU64(state)), spv::StorageClassPrivate);
@@ -2816,11 +2832,48 @@ void DeclareMirrorMetadata(EmitterState& state) {
 }
 
 void StoreMirrorMetadata(EmitterState& state) {
+	for (const auto counter: {state.deferred_host_accesses, state.deferred_loop_guards}) {
+		if (counter != 0u) state.builder.AddFunction(spv::OpStore, counter, ConstantU32(state, 0));
+	}
 	for (size_t i = 0; i < MirrorMetadataOffsets.size(); i++) {
 		if (state.mirror_metadata[i] == 0) continue;
 		state.builder.AddFunction(spv::OpStore, state.mirror_metadata[i],
 		                          LoadFaultMetadata64(state, MirrorMetadataOffsets[i]));
 	}
+}
+
+void AddDeferredCount(EmitterState& state, uint32_t counter, uint32_t count) {
+	const auto value = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, counter);
+	state.builder.AddFunction(spv::OpStore, counter, Binary(state, spv::OpIAdd, TypeU32(state), value, count));
+}
+
+void CountHostAccess(EmitterState& state, uint32_t count) {
+	if (state.deferred_host_accesses != 0u) {
+		AddDeferredCount(state, state.deferred_host_accesses, count);
+		return;
+	}
+	state.builder.AddFunction(spv::OpAtomicIAdd, TypeU32(state), state.builder.AllocateId(),
+	                          FaultElementPointer(state, ConstantU32(state, BufferCache::HOST_ACCESS_OFFSET / 4)),
+	                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), count);
+}
+
+void FlushDeferredCounts(EmitterState& state) {
+	const auto pending = [&](uint32_t counter, auto&& flush) {
+		if (counter == 0u) return;
+		const auto count = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), count, counter);
+		EmitIfCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), count, ConstantU32(state, 0)),
+		                [&] { flush(count); });
+	};
+	pending(state.deferred_loop_guards, [&](uint32_t count) {
+		EmitRayMarkCount(state, BufferCache::HACK_MARK_COUNTS + static_cast<uint32_t>(HackMark::LoopGuard), count);
+	});
+	pending(state.deferred_host_accesses, [&](uint32_t count) {
+		state.builder.AddFunction(spv::OpAtomicIAdd, TypeU32(state), state.builder.AllocateId(),
+		                          FaultElementPointer(state, ConstantU32(state, BufferCache::HOST_ACCESS_OFFSET / 4)),
+		                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone), count);
+	});
 }
 
 uint32_t LoadMirrorMetadata64(EmitterState& state, uint32_t offset) {
@@ -2936,11 +2989,8 @@ uint32_t EmitMirrorDwordAddress(EmitterState& state, uint32_t address, uint32_t 
 		state.builder.AddFunction(spv::OpAtomicOr, u32, state.builder.AllocateId(), word(BufferCache::FAULT_BITMAP_OFFSET),
 		                          scope, relaxed, bit);
 		const auto guest = EmitGuestPageAddress(state, offset);
-		state.builder.AddFunction(spv::OpAtomicIAdd, u32, state.builder.AllocateId(),
-		                          FaultElementPointer(state, ConstantU32(state, BufferCache::HOST_ACCESS_OFFSET / 4)),
-		                          scope, relaxed,
-		                          Select(state, u32, Binary(state, spv::OpINotEqual, boolean, guest, zero),
-		                                 ConstantU32(state, 1), ConstantU32(state, 0)));
+		CountHostAccess(state, Select(state, u32, Binary(state, spv::OpINotEqual, boolean, guest, zero),
+		                              ConstantU32(state, 1), ConstantU32(state, 0)));
 		return guest;
 	};
 	const auto missed = AndCondition(state, valid, Unary(state, spv::OpLogicalNot, boolean, resident));
@@ -3041,12 +3091,13 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 	const auto guest_page = EmitValueOrDefaultIfCondition(state, missed, u64, ConstantU64(state, 0), [&] {
 		mark(word(BufferCache::FAULT_BITMAP_OFFSET));
 		const auto guest = EmitGuestHostAddress(state, offset, size, extent, in_page);
-		EmitIfCondition(state, Binary(state, spv::OpINotEqual, boolean, guest, ConstantU64(state, 0)), [&] {
-			state.builder.AddFunction(spv::OpAtomicIAdd, u32, state.builder.AllocateId(),
-			                          FaultElementPointer(state, ConstantU32(state, BufferCache::HOST_ACCESS_OFFSET / 4)),
-			                          ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone),
-			                          ConstantU32(state, 1));
-		});
+		if (state.deferred_host_accesses != 0u) {
+			CountHostAccess(state, Select(state, u32, Binary(state, spv::OpINotEqual, boolean, guest, ConstantU64(state, 0)),
+			                              ConstantU32(state, 1), ConstantU32(state, 0)));
+		} else {
+			EmitIfCondition(state, Binary(state, spv::OpINotEqual, boolean, guest, ConstantU64(state, 0)),
+			                [&] { CountHostAccess(state, ConstantU32(state, 1)); });
+		}
 		return guest;
 	});
 	return Select(state, u64, ready, Binary(state, spv::OpIAdd, u64, mirror_base, translated), guest_page);
