@@ -639,14 +639,20 @@ void RebindTableAndHeap(bool on) {
 		      "with run-time tables the fallback table keeps no capacity");
 		auto big        = table;
 		auto wide_table = *big.snapshot.image_tables[0];
-		wide_table.slots.resize(70000u, wide_table.slots.back());
+		wide_table.slots.resize(60000u, wide_table.slots.back());
 		big.snapshot.image_tables[0]              = std::make_shared<const IR::ImageTableSnapshot>(std::move(wide_table));
 		big.specialization.images[0].table_capacity = 131072u;
 		Check(!IR::AlignResources(plan, big.snapshot, big.specialization, expected, nullptr),
 		      "a run-time table beyond the host's descriptor limit is refused");
 		IR::SetRuntimeImageTableLimit(262144u);
 		Check(IR::AlignResources(plan, big.snapshot, big.specialization, expected, nullptr) == on,
-		      "a run-time table serves a table larger than the old capacity ceiling");
+		      "a run-time table serves a table larger than any capacity tier of its fallback");
+		auto huge        = big;
+		auto huge_table  = *huge.snapshot.image_tables[0];
+		huge_table.slots.resize(IR::MaxIndirectDescriptorProbes + 1u, huge_table.slots.back());
+		huge.snapshot.image_tables[0] = std::make_shared<const IR::ImageTableSnapshot>(std::move(huge_table));
+		Check(!IR::AlignResources(plan, huge.snapshot, huge.specialization, expected, nullptr),
+		      "a run-time table refuses a table beyond the per-table ceiling");
 		Check(!IR::AlignResources(plan, big.snapshot, big.specialization, fallback.specialization, nullptr),
 		      "a fixed fallback table refuses a table larger than its capacity");
 		auto images                     = plan.info.images;
@@ -657,8 +663,8 @@ void RebindTableAndHeap(bool on) {
 		images[2].skip_degamma = true;
 		std::vector<IR::RuntimeTableRange> ranges;
 		const auto live = IR::RuntimeTableRanges(images, big.snapshot, ranges);
-		Check(live == 140000u && ranges.size() == 3u && ranges[0].first && !ranges[1].first && ranges[1].base == 0u &&
-		          ranges[2].first && ranges[2].base == 70000u && ranges[2].count == 70000u,
+		Check(live == 120000u && ranges.size() == 3u && ranges[0].first && !ranges[1].first && ranges[1].base == 0u &&
+		          ranges[2].first && ranges[2].base == 60000u && ranges[2].count == 60000u,
 		      "roots sharing a table and a view share their run-time range, another view gets its own");
 		IR::SetRuntimeImageTableLimit(0u);
 		Materialized fixed;

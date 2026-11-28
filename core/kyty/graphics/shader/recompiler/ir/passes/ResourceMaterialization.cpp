@@ -4970,7 +4970,9 @@ static bool RuntimeTablesFit(const ResourceSnapshot& snapshot, const ResourceSpe
 		if (specialization.images[i].table_capacity == 0u || table >= snapshot.image_tables.size() ||
 		    !snapshot.image_tables[table])
 			continue;
-		live += std::max<size_t>(1u, snapshot.image_tables[table]->slots.size());
+		const auto slots = std::max<size_t>(1u, snapshot.image_tables[table]->slots.size());
+		if (slots > MaxIndirectDescriptorProbes) return false;
+		live += slots;
 	}
 	return live <= RuntimeImageTableLimit();
 }
@@ -4994,11 +4996,11 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 			return RefuseServe(ServeRefusal::Step::Buffer, index);
 		}
 	}
+	if (!RuntimeTablesFit(snapshot, specialization, target)) return RefuseServe(ServeRefusal::Step::TableView);
 	if (specialization.images == target.images && specialization.samplers == target.samplers) {
 		if (aligned != nullptr && aligned != &snapshot) *aligned = snapshot;
 		return true;
 	}
-	if (!RuntimeTablesFit(snapshot, specialization, target)) return RefuseServe(ServeRefusal::Step::TableView);
 	if (HasImageBanks(target)) {
 		ResourceSpecialization     lifted;
 		std::vector<BankPlacement> placements;
