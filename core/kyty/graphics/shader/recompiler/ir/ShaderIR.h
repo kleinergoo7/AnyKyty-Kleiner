@@ -813,6 +813,7 @@ struct ShaderInfo {
 		bool operator==(const IndexedBufferRead&) const = default;
 	};
 	std::vector<IndexedBufferRead> indexed_buffer_reads;
+	bool                           reads_queue_id = false;
 
 	bool operator==(const ShaderInfo& other) const = default;
 };

@@ -96,7 +96,6 @@ void SetShaderLookupKey(ShaderProgramKey& key, const ShaderParams& params, const
 
 [[nodiscard]] ShaderProgramKey ManifestShaderProgramKey(const ManifestModule& record, bool guest_traversal,
                                                         const ShaderComputeInputInfo* compute_input);
-void KeepQueueDependence(ShaderComputeInputInfo& input, std::span<const uint32_t> code);
 
 void SetShaderCompileOptions(ShaderRecompiler::CompileOptions& options, uint64_t hash,
                              std::span<const uint32_t> user_data, std::span<const uint32_t> back_code,

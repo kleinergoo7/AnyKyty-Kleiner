@@ -1704,12 +1704,7 @@ static void ReadTableMappingsAtRunTime(ResourceSpecialization& shape, ResourceSn
 }
 
 void NormalizeComputeTableMappings(ResourceSpecialization& shape, ResourceSnapshot* snapshot) {
-	bool dense = false;
-	for (uint32_t i = 0; i < shape.images.size(); ++i) {
-		if (shape.images[i].heap) return;
-		dense |= DenseRoot(shape.images[i], i);
-	}
-	if (dense) ReadTableMappingsAtRunTime(shape, snapshot);
+	ReadTableMappingsAtRunTime(shape, snapshot);
 }
 
 void OrderDenseCandidates(ResourceSpecialization& specialization) {

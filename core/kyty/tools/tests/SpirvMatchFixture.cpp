@@ -10,16 +10,20 @@ using namespace ShaderStoreFormat;
 using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::Writer;
 
-struct NoIndexedReadsWriter: Writer {
+struct NoQueueReadsWriter: Writer {
+	static constexpr bool shader_info_has_queue_reads = false;
+};
+
+struct NoIndexedReadsWriter: NoQueueReadsWriter {
 	static constexpr bool shader_info_has_indexed_buffer_reads      = false;
 	static constexpr bool shader_info_has_ray_query_header_programs = false;
 };
 
-struct NoHeaderProgramsWriter: Writer {
+struct NoHeaderProgramsWriter: NoQueueReadsWriter {
 	static constexpr bool shader_info_has_ray_query_header_programs = false;
 };
 
-struct NoExtraSourcesWriter: Writer {
+struct NoExtraSourcesWriter: NoQueueReadsWriter {
 	static constexpr bool shader_info_has_ray_query_extra_sources   = false;
 	static constexpr bool shader_info_has_extended_resources        = false;
 	static constexpr bool shader_info_has_ray_query_header_programs = false;

@@ -2,7 +2,6 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
-#include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 
 #include <xxhash.h>
@@ -81,7 +80,6 @@ int PrepareComputeRecipe(const char* signatures) {
 		if (!LoadManifest(bytes, library, &skipped) || library.modules.empty()) return 64;
 		if (skipped != 0) std::fprintf(stderr, "Ignored %u incompatible signature records\n", skipped);
 	}
-	const bool queue_dependent = ShaderRecompiler::Decoder::ComputeShaderDependsOnQueue(code);
 	PipelineManifest manifest;
 	size_t index = 0;
 	bool observed_buffers = false;
@@ -104,8 +102,7 @@ int PrepareComputeRecipe(const char* signatures) {
 				    return sampler.source < plan.descriptor_sources.size() &&
 				           plan.descriptor_sources[sampler.source].indirect_descriptor.has_value();
 			    });
-			    auto recipes = SynthesizeComputeVariants(info, queue_dependent, translated.program, plan,
-			                                             library.modules);
+			    auto recipes = SynthesizeComputeVariants(info, translated.program, plan, library.modules);
 			    for (auto& recipe: recipes) {
 			        auto& shape = recipe.specialization;
 			        if (std::ranges::find(variants, shape) == variants.end()) {
@@ -142,19 +139,16 @@ int PrepareComputeRecipe(const char* signatures) {
 		info.dispatch_thread_dimensions = mode.thread_dimensions;
 		info.dispatch_indirect_threads = mode.indirect_threads;
 		const auto push_data_cursor = mode.indirect_threads ? IR::PushData::NoStart : 0u;
-		for (const bool async: {false, true}) {
-			if (async && !queue_dependent) continue;
-			info.async_compute = async;
-			bool buffers = observed_buffers;
-			bool samplers = observed_samplers;
-			for (const bool runtime_samplers: {false, true}) {
-				if (runtime_samplers && !samplers) continue;
-				options.runtime_sampler_descriptors = runtime_samplers;
-				for (const bool runtime_buffers: {false, true}) {
-					if (runtime_buffers && !buffers) continue;
-					options.runtime_buffer_descriptors = runtime_buffers;
-					if (!prepare(push_data_cursor, buffers, samplers)) return 74;
-				}
+		info.async_compute = false;
+		bool buffers = observed_buffers;
+		bool samplers = observed_samplers;
+		for (const bool runtime_samplers: {false, true}) {
+			if (runtime_samplers && !samplers) continue;
+			options.runtime_sampler_descriptors = runtime_samplers;
+			for (const bool runtime_buffers: {false, true}) {
+				if (runtime_buffers && !buffers) continue;
+				options.runtime_buffer_descriptors = runtime_buffers;
+				if (!prepare(push_data_cursor, buffers, samplers)) return 74;
 			}
 		}
 	}

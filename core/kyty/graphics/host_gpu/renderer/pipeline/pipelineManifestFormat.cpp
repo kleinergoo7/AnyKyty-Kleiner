@@ -823,6 +823,7 @@ bool ReadModule(std::span<const std::string_view> tokens, ManifestModule& module
 	} else {
 		auto& compute = std::get<ShaderComputeInputInfo>(module.input);
 		VisitComputeInput(r, compute, compute);
+		compute.async_compute = false;
 	}
 	auto& [buffers, images, samplers] = module.specialization;
 	ReadElements(r, "sb", buffers);
@@ -1227,6 +1228,7 @@ void NormalizeManifestInput(ManifestModule& module) {
 	} else {
 		auto& compute              = std::get<ShaderComputeInputInfo>(module.input);
 		compute.host_subgroup_size = 0;
+		compute.async_compute      = false;
 		compute.lds_storage        = false;
 		std::ranges::fill(compute.dispatch_threads_num, 0u);
 		std::ranges::fill(compute.workgroup_counts, 0u);
@@ -1425,7 +1427,6 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 }
 
 std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeInputInfo&             base_input,
-                                                            bool                                      queue_dependent,
                                                             const ShaderRecompiler::IR::Program&      program,
                                                             const ShaderRecompiler::IR::ResourcePlan& plan,
                                                             std::span<const ManifestModule>           signatures) {
@@ -1433,8 +1434,7 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 	const auto add_variant = [&](const ShaderComputeInputInfo& input,
 	                             ShaderRecompiler::IR::ResourceSpecialization shape) {
 		const bool duplicate = std::ranges::any_of(variants, [&](const ComputeRecipeVariant& existing) {
-			return existing.input.async_compute == input.async_compute &&
-			       existing.input.dispatch_thread_dimensions == input.dispatch_thread_dimensions &&
+			return existing.input.dispatch_thread_dimensions == input.dispatch_thread_dimensions &&
 			       existing.input.dispatch_indirect_threads == input.dispatch_indirect_threads &&
 			       existing.specialization == shape;
 		});
@@ -1469,7 +1469,7 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		auto input                       = base_input;
 		input.dispatch_thread_dimensions = sample_input->dispatch_thread_dimensions;
 		input.dispatch_indirect_threads  = sample_input->dispatch_indirect_threads;
-		input.async_compute              = queue_dependent && sample_input->async_compute;
+		input.async_compute              = false;
 		add_variant(input, std::move(shape));
 	}
 	if (!variants.empty()) {
@@ -1516,10 +1516,6 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		auto input          = base_input;
 		input.async_compute = false;
 		add_variant(input, base);
-		if (queue_dependent) {
-			input.async_compute = true;
-			add_variant(input, base);
-		}
 	};
 	const std::array<Format, 2> formatted_formats {Format::k32Float, Format::k32UInt};
 	const std::span<const Format> formats = has_formatted ? std::span<const Format>(formatted_formats)
