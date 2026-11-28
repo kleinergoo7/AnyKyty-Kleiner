@@ -751,6 +751,9 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_recompiler_flat_offsets COMMAND kyty_shim_recompiler_robustness_tests flat-offsets)
     set_tests_properties(kyty_shim_recompiler_flat_offsets PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "kyty_shim_recompiler_robustness: ok"
             FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_recompiler_ported_opcodes COMMAND kyty_shim_recompiler_robustness_tests ported-opcodes)
+    set_tests_properties(kyty_shim_recompiler_ported_opcodes PROPERTIES TIMEOUT 60
+            PASS_REGULAR_EXPRESSION "ported-opcodes: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_recompiler_min_lod_feature COMMAND kyty_shim_recompiler_robustness_tests min-lod-feature)
     set_tests_properties(kyty_shim_recompiler_min_lod_feature PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "kyty_shim_recompiler_robustness: ok"
             FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
@@ -784,6 +787,9 @@ endif()
 target_link_libraries(kyty_shim_compute_execution_tests PRIVATE Kyty::gpu libkernel libc)
 add_test(NAME kyty_shim_compute_execution COMMAND kyty_shim_compute_execution_tests)
 set_tests_properties(kyty_shim_compute_execution PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_compute_ported_opcodes COMMAND kyty_shim_compute_execution_tests ported-opcodes)
+set_tests_properties(kyty_shim_compute_ported_opcodes PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_compute_sampler_spill COMMAND kyty_shim_compute_execution_tests sampler-spill)
 set_tests_properties(kyty_shim_compute_sampler_spill PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
