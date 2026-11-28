@@ -83,6 +83,66 @@ constexpr uint64_t MultisampleAlignment = 0x10000;
 
 constexpr uint64_t DepthGuestBytes = 0x100000;
 
+const char* CheckSampledBcNeighbors(GraphicContext& graphics, uint64_t base) {
+	if (!graphics.physical_device.getFeatures().textureCompressionBC) {
+		return nullptr;
+	}
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures = renderer.GetTextureCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	TextureCache::ImageDesc bc {};
+	bc.info.data.address = base;
+	bc.info.pixel_format = vk::Format::eBc1RgbaUnormBlock;
+	bc.info.guest_format = Prospero::BufferFormat::kBc1UNorm;
+	bc.info.extent = vk::Extent3D {64, 64, 1};
+	bc.info.pitch = 64;
+	bc.info.resources = {4, 1};
+	bc.info.UpdateSize();
+	bc.view_info.format = bc.info.pixel_format;
+	bc.view_info.level_count = 4;
+
+	TextureCache::ImageDesc raw {};
+	raw.info.data.address = base + 0x100;
+	raw.info.pixel_format = vk::Format::eR16G16B16A16Uint;
+	raw.info.guest_format = Prospero::BufferFormat::k16_16_16_16UInt;
+	raw.info.extent = vk::Extent3D {4, 4, 1};
+	raw.info.pitch = 4;
+	raw.info.UpdateSize();
+	raw.view_info.format = raw.info.pixel_format;
+
+	const auto bc_id = textures.FindImage(bc);
+	(void)textures.FindTexture(bc_id, bc);
+	const auto raw_id = textures.FindImage(raw);
+	(void)textures.FindTexture(raw_id, raw);
+	const bool retained = textures.FindImage(bc) == bc_id && textures.FindImage(raw) == raw_id;
+	raw.type = TextureCache::BindingType::Storage;
+	raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+	(void)textures.FindImage(raw);
+	const auto reloaded_bc = textures.FindImage(bc);
+	(void)textures.InvalidateMemory(base, raw.info.data.address - base);
+	(void)textures.FindImage(raw);
+	const auto next_bc = textures.FindImage(bc);
+	raw.type = TextureCache::BindingType::Texture;
+	raw.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+	(void)textures.FindImage(raw);
+	raw.type = TextureCache::BindingType::RenderTarget;
+	raw.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+	(void)textures.FindImage(raw);
+	const bool resolved_target = textures.FindImage(bc) != next_bc;
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	if (!retained) return "sampled BC neighbors evicted each other";
+	if (reloaded_bc == bc_id) return "an overlapping BC storage request did not retire its alias";
+	if (next_bc == reloaded_bc) return "an overlapping BC storage request did not retire its CPU-dirty alias";
+	if (!resolved_target) return "an overlapping BC color target did not retire its alias";
+	return nullptr;
+}
+
 const char* CheckFilledMetaClearReachesBind(GraphicContext& graphics, uint64_t base) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1176,6 +1236,9 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 	}
 	const auto address = reinterpret_cast<uint64_t>(guest);
 	auto failure = CheckLayerTransfers(graphics, address);
+	if (failure == nullptr) {
+		failure = CheckSampledBcNeighbors(graphics, address);
+	}
 	if (failure == nullptr) {
 		failure = CheckWriteBackOrder(graphics, address);
 	}

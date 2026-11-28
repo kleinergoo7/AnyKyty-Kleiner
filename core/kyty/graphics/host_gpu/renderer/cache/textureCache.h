@@ -581,6 +581,7 @@ private:
 		uint64_t  epoch        = 0;
 		bool      exact_format = false;
 		bool      valid        = false;
+		BindingType binding    = BindingType::Texture;
 	};
 	static constexpr size_t                                   ExactLookupWays = 1024;
 	std::unique_ptr<std::array<ExactLookup, ExactLookupWays>> m_exact_lookups =

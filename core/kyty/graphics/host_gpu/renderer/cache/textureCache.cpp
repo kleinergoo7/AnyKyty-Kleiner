@@ -1449,6 +1449,19 @@ bool Matches(const ImageInfo& requested, const ImageInfo& cached) {
 	       !TextureCache::SameBacking(cached, requested, false);
 }
 
+static bool Writes(TextureCache::BindingType binding) {
+	using Binding = TextureCache::BindingType;
+	return binding == Binding::Storage || binding == Binding::RenderTarget ||
+	       binding == Binding::DepthTarget;
+}
+
+static bool NeedsResolve(const ImageInfo& requested, TextureCache::BindingType binding,
+                         const Image& cached) {
+	return (requested.data.address == cached.info.data.address || Writes(binding) ||
+	        cached.IsGpuModified()) &&
+	       Matches(requested, cached.info);
+}
+
 bool Publish(TextureCache& cache, Image& image) {
 	if (!cache.CanDownload(image)) {
 		return false;
@@ -1496,7 +1509,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	                      requested.BlockExtent() == cached.info.BlockExtent() &&
 	                      requested.resources.levels == cached.info.resources.levels &&
 	                      requested.resources.layers < cached.info.resources.layers;
-	if (!raw_view && BcAlias::Matches(requested, cached.info) && !cached.IsMaybeCpuDirty()) {
+	if (!raw_view && !cached.IsMaybeCpuDirty() && BcAlias::NeedsResolve(requested, binding, cached)) {
 		BcAlias::Resolve(*this, cached_id, merged_id);
 		return {merged_id};
 	}
@@ -2616,6 +2629,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 		auto& exact = (*m_exact_lookups)[ExactLookupSlot(desc.info)];
 		if (exact.valid && exact.exact_format == exact_format &&
 		    desc.type != BindingType::VideoOut &&
+		    (!BcAlias::Writes(desc.type) || BcAlias::Writes(exact.binding)) &&
 		    std::memcmp(&exact.info, &desc.info, sizeof(ImageInfo)) == 0 &&
 		    (exact.epoch == m_image_set_epoch ||
 		     ImageEpochInRegionUnlocked(desc.info.data.address, desc.info.data.size) <=
@@ -2672,8 +2686,8 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 			}
 			if (SameBacking(image.info, desc.info, exact_format)) {
 				result = id;
-			} else if (image.SafeToDownload() &&
-			           BcAlias::Matches(desc.info, image.info)) {
+			} else if ((BcAlias::Writes(desc.type) ? !image.IsMaybeCpuDirty() : image.SafeToDownload()) &&
+			           BcAlias::NeedsResolve(desc.info, desc.type, image)) {
 				block_alias = true;
 			}
 		}
@@ -2726,8 +2740,10 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 		} else if (block_alias) {
 			for (const auto candidate: candidates) {
 				const auto& owner = m_slot_images[candidate];
-				if (candidate != result && owner.registered && !owner.IsCpuDirty() &&
-				    BcAlias::Matches(m_slot_images[result].info, owner.info)) {
+				const bool keep_dirty = owner.IsMaybeCpuDirty() ||
+				                        (!BcAlias::Writes(desc.type) && owner.IsCpuDirty());
+				if (candidate != result && owner.registered && !keep_dirty &&
+				    BcAlias::NeedsResolve(m_slot_images[result].info, desc.type, owner)) {
 					BcAlias::Resolve(*this, candidate, result);
 				}
 			}
@@ -2756,6 +2772,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 			exact.id           = result;
 			exact.epoch        = m_image_set_epoch;
 			exact.exact_format = exact_format;
+			exact.binding      = desc.type;
 			exact.valid        = true;
 		}
 		if (!result) {
