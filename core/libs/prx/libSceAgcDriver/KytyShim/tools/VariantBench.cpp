@@ -136,6 +136,7 @@ IR::SrtWalkerPage WalkerPage(uint64_t, bool, const uint8_t*&) {
 
 bool g_list  = std::getenv("BENCH_LIST") != nullptr;
 bool g_spirv_all = std::getenv("BENCH_SPIRV_ALL") != nullptr;
+bool g_fallback_largest = std::getenv("BENCH_FALLBACK_LARGEST") != nullptr;
 
 bool WalkerRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
 	if (t_guest == nullptr) return false;
@@ -1777,7 +1778,11 @@ struct Bench {
 		auto   with_fallback = ready;
 		size_t fallback      = SIZE_MAX;
 		{
-			const auto& [first_base, first_entries, first_recipe] = bases.front();
+			auto chosen_base = bases.begin();
+			if (g_fallback_largest)
+				for (auto it = bases.begin(); it != bases.end(); ++it)
+					if (std::get<0>(*it).images.size() > std::get<0>(*chosen_base).images.size()) chosen_base = it;
+			const auto& [first_base, first_entries, first_recipe] = *chosen_base;
 			Realized first;
 			const Mutation original {.family = "base", .target = first_base, .entries = first_entries};
 			if (!calls && Realize(plan, stride_at_run_time, original, first) && IR::GenericComputeVariants() &&
