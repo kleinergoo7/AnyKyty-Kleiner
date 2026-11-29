@@ -373,6 +373,8 @@ int DrawGplGeneratedModuleLifetime() {
 	graphics.mesh_shader_enabled        = true;
 	graphics.pipeline_library_enabled   = true;
 	graphics.mesh_shader_properties     = selected_mesh_props;
+	graphics.image_heap_layout = Checked(device.createDescriptorSetLayout(vk::DescriptorSetLayoutCreateInfo {}),
+	                                     "image heap set layout");
 
 	const auto make_module = [&](std::span<const uint32_t> spirv, ShaderType stage, uint64_t hash,
 	                             bool mesh_task = false) {
@@ -746,6 +748,7 @@ int DrawGplGeneratedModuleLifetime() {
 	device.destroyShaderModule(rect_vs_mod.module);
 	device.destroyShaderModule(pixel_mod.module);
 	device.destroyShaderModule(mesh_mod.module);
+	device.destroyDescriptorSetLayout(graphics.image_heap_layout);
 	device.destroy();
 	instance.destroy();
 
