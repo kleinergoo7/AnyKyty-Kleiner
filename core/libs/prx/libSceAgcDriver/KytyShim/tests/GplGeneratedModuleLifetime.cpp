@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -481,6 +482,26 @@ int DrawGplGeneratedModuleLifetime() {
 		        "CreateGraphicsPipelineWhole must still destroy its temporary task module immediately");
 	}
 	device.destroyPipeline(whole_mesh_pipe);
+
+	auto unused_key = mesh_key;
+	unused_key.stage_ids[0] = 301u;
+	const PipelineLibraries::Stages unused_stages {&mesh_mod, nullptr, nullptr, nullptr};
+	Require(libraries->PrepareStage(unused_key, unused_stages, true, true),
+	        "unused pre-rasterization library did not build");
+	{
+		std::lock_guard lock(g_spy.mutex);
+		Require(g_spy.created == gpl_created + 2u && g_spy.live.size() == gpl_created + 1u,
+		        "unused library did not retain its generated task shader module");
+		g_spy.pipelines_destroyed = 0;
+		g_spy.destroyed_before_pipeline = 0;
+	}
+	Require(libraries->ReleaseUnused(std::chrono::seconds(0)) == 1u, "unused library was not released");
+	{
+		std::lock_guard lock(g_spy.mutex);
+		Require(g_spy.destroyed == 2u && g_spy.live.size() == gpl_created &&
+		            g_spy.destroyed_before_pipeline == 0u,
+		        "retiring a library must destroy its generated task shader after its pipeline");
+	}
 
 	const auto memory_types = physical.getMemoryProperties();
 	const auto allocate = [&](const vk::MemoryRequirements& needs, vk::MemoryPropertyFlags flags,
