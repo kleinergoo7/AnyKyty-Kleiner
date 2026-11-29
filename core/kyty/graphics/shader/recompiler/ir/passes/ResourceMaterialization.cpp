@@ -5265,11 +5265,6 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 			if (source == nullptr || !source->indirect_descriptor || source->indirect_descriptor->table_array) {
 				return RefuseServe(ServeRefusal::Step::ImageAddressing, index);
 			}
-			const auto target_slots = std::ranges::count(std::span(target.images).subspan(roots), index,
-			                                             &ResourceSpecialization::Image::indirect_root);
-			if (static_cast<uint64_t>(target_slots) > MaxFallbackDenseImages) {
-				return RefuseServe(ServeRefusal::Step::ImageAddressing, index);
-			}
 			const auto holds = [&](const ResourceSpecialization::Image& kind) {
 				return std::ranges::any_of(std::span(target.images).subspan(roots), [&](const auto& slot) {
 					return slot.indirect_root == index && ImageViewForm(slot) == ImageViewForm(kind);
@@ -5324,15 +5319,35 @@ bool RebindComputeImages(const ResourcePlan& program, const SrtRuntime& runtime,
 	return true;
 }
 
+static bool OversizedDenseRebind(const ResourcePlan& program, const ResourceSpecialization& live,
+                                 const ResourceSpecialization& target) {
+	const auto roots = program.info.images.size();
+	if (target.images.size() <= roots + MaxFallbackDenseImages) return false;
+	const auto children = std::span(target.images).subspan(roots);
+	for (uint32_t root = 0; root < roots; ++root) {
+		if (live.images[root].heap && DenseRoot(target.images[root], root) &&
+		    static_cast<uint64_t>(std::ranges::count(children, root, &ResourceSpecialization::Image::indirect_root)) >
+		        MaxFallbackDenseImages) return true;
+	}
+	return false;
+}
+
 size_t FindComputeVariant(const ResourcePlan& program, std::span<const ComputeVariantCandidate> candidates, size_t served,
                           ResourceSnapshot& resources, const ResourceSpecialization& specialization, bool rematerialize,
                           const SrtRuntime* runtime, const std::function<bool(size_t)>& ready) {
+	std::vector<size_t> oversized;
 	const auto compatible = [&](size_t index) {
 		const auto& candidate = candidates[index];
 		if (!candidate.usable) return false;
-		if (runtime != nullptr)
-			return CanRebindComputeImages(program, specialization, *candidate.specialization, &resources) && ready(index) &&
-			       RebindComputeImages(program, *runtime, resources, specialization, *candidate.specialization, resources);
+		if (runtime != nullptr) {
+			const auto& target = *candidate.specialization;
+			if (!CanRebindComputeImages(program, specialization, target, &resources) || !ready(index)) return false;
+			if (OversizedDenseRebind(program, specialization, target)) {
+				oversized.push_back(index);
+				return false;
+			}
+			return RebindComputeImages(program, *runtime, resources, specialization, target, resources);
+		}
 		return (rematerialize ? CanRebindComputeImages(program, specialization, *candidate.specialization, &resources)
 		                      : AlignResources(program, resources, specialization, *candidate.specialization, nullptr)) &&
 		       ready(index);
@@ -5355,6 +5370,13 @@ size_t FindComputeVariant(const ResourcePlan& program, std::span<const ComputeVa
 			best_index = index;
 			best_slots = slots;
 		}
+	}
+	std::stable_sort(oversized.begin(), oversized.end(), [&](size_t a, size_t b) {
+		return candidates[a].specialization->images.size() < candidates[b].specialization->images.size();
+	});
+	for (const auto index: oversized) {
+		if (RebindComputeImages(program, *runtime, resources, specialization, *candidates[index].specialization, resources))
+			return index;
 	}
 	return best_index;
 }

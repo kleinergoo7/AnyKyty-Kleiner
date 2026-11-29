@@ -973,38 +973,31 @@ int main() {
 
 	{
 		const auto plan = CandidatePlan(ShaderType::Compute);
-
-		IR::ResourceSpecialization heap_spec;
-		{
-			IR::ResourceSpecialization::Image root;
-			root.indirect_root = 0;
-			root.heap = true;
-			root.dimension = Recompiler::Decoder::ImageDimension::Dim2D;
-			heap_spec.images.push_back(root);
-			heap_spec.images.push_back(root);
+		TableHeap heap;
+		heap.kinds.push_back(TextureAt(TextureAddress(0), false));
+		const auto live = Choose(plan, {}, &heap);
+		const auto dense = Choose(plan, {});
+		Check(live.ok && dense.ok && dense.specialization.images.size() > 1u,
+		      "heap and dense compute forms materialize for fallback selection");
+		if (live.ok && dense.ok && dense.specialization.images.size() > 1u) {
+			auto narrow = dense.specialization;
+			narrow.images.resize(257u, narrow.images.back());
+			auto wide = narrow;
+			wide.images.resize(258u, wide.images.back());
+			const std::array<IR::ComputeVariantCandidate, 2> candidates {{
+			    {&wide, true},
+			    {&narrow, true},
+			}};
+			const IR::SrtRuntime runtime {.read_specialization_memory = ReadTable, .image_heap = &heap};
+			auto snapshot = live.snapshot;
+			const auto compact = IR::ChooseComputeVariant(plan, candidates, 0u, snapshot, live.specialization, runtime,
+			                                             [](size_t) { return true; });
+			Check(compact.index == 1u, "a ready 256-slot recipe takes precedence over the cached 257-slot recipe");
+			snapshot = live.snapshot;
+			const auto last_resort = IR::ChooseComputeVariant(plan, candidates, 0u, snapshot, live.specialization, runtime,
+			                                                 [](size_t index) { return index == 0u; });
+			Check(last_resort.index == 0u, "a ready wide recipe can still bridge the first use when the compact recipe is unavailable");
 		}
-
-		IR::ResourceSpecialization small_dense;
-		small_dense.images.resize(257);
-		small_dense.images[0].indirect_root = 0;
-		small_dense.images[0].dimension = Recompiler::Decoder::ImageDimension::Dim2D;
-		for (size_t i = 1; i < small_dense.images.size(); ++i) {
-			small_dense.images[i].indirect_root = 0;
-			small_dense.images[i].dimension = Recompiler::Decoder::ImageDimension::Dim2D;
-		}
-		Check(IR::CanRebindComputeImages(plan, heap_spec, small_dense),
-		      "heap compute dispatch can rebind to a dense fallback within 256 slots");
-
-		IR::ResourceSpecialization huge_dense;
-		huge_dense.images.resize(258);
-		huge_dense.images[0].indirect_root = 0;
-		huge_dense.images[0].dimension = Recompiler::Decoder::ImageDimension::Dim2D;
-		for (size_t i = 1; i < huge_dense.images.size(); ++i) {
-			huge_dense.images[i].indirect_root = 0;
-			huge_dense.images[i].dimension = Recompiler::Decoder::ImageDimension::Dim2D;
-		}
-		Check(!IR::CanRebindComputeImages(plan, heap_spec, huge_dense),
-		      "heap compute dispatch refuses dense fallback above 256 slots");
 	}
 
 	{
