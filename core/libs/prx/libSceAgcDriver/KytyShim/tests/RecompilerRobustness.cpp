@@ -5,6 +5,7 @@
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "spirv/unified1/spirv.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +16,12 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 bool TestFixedLoopTail();
 
@@ -68,6 +75,108 @@ const std::vector<Case> Cases = {
     {"disabled-parameter-export-in-a-compute-shader", 0x00, 0x00,
      {0xf8000a00u, 0x03020100u, 0xbf810000u}},
 };
+
+bool BarrierDiagnostics() {
+	struct Fixture {
+		const char*           name;
+		std::vector<uint32_t> words;
+	};
+	const std::array<Fixture, 4> fixtures {{
+	    {"barrier-direct", {0xbf8a0000u, 0xbf810000u}},
+	    {"barrier-partial-exec", {0xbe803c81u, 0xbf8a0000u, 0xbf810000u}},
+	    {"barrier-reconverged-branch", {0x7e000501u, 0xbf068000u, 0xbf840001u, 0xbf800000u,
+	                                     0xbf8a0000u, 0xbf810000u}},
+	    {"barrier-wave-branch", {0x7e000501u, 0xbf068000u, 0xbf840001u, 0xbf8a0000u,
+	                              0xbf810000u}},
+	}};
+
+	std::FILE* capture = std::tmpfile();
+	if (capture == nullptr) {
+		std::printf("barrier-diagnostics: FAILED, cannot open diagnostic capture\n");
+		return false;
+	}
+	const auto file_descriptor = [](std::FILE* stream) {
+#if defined(_WIN32)
+		return _fileno(stream);
+#else
+		return fileno(stream);
+#endif
+	};
+	const auto duplicate = [](int descriptor) {
+#if defined(_WIN32)
+		return _dup(descriptor);
+#else
+		return dup(descriptor);
+#endif
+	};
+	const auto redirect = [](int source, int destination) {
+#if defined(_WIN32)
+		return _dup2(source, destination);
+#else
+		return dup2(source, destination);
+#endif
+	};
+	const auto close_descriptor = [](int descriptor) {
+#if defined(_WIN32)
+		return _close(descriptor);
+#else
+		return close(descriptor);
+#endif
+	};
+	const int stderr_descriptor = file_descriptor(stderr);
+	const int saved_descriptor = duplicate(stderr_descriptor);
+	std::fflush(stderr);
+	if (saved_descriptor < 0 || redirect(file_descriptor(capture), stderr_descriptor) < 0) {
+		if (saved_descriptor >= 0) close_descriptor(saved_descriptor);
+		std::fclose(capture);
+		std::printf("barrier-diagnostics: FAILED, cannot redirect stderr\n");
+		return false;
+	}
+
+	std::string failure;
+	for (const auto& fixture: fixtures) {
+		bool emitted = false;
+		std::string refusal;
+		KytyFuzz::Run(fixture.words, 0x01u, 0x0fu, &refusal, &emitted);
+		if (!emitted) {
+			failure = std::string(fixture.name) + " did not emit SPIR-V: " + refusal;
+			break;
+		}
+	}
+	std::fflush(stderr);
+	const bool restored = redirect(saved_descriptor, stderr_descriptor) >= 0;
+	close_descriptor(saved_descriptor);
+	if (!restored || std::fseek(capture, 0, SEEK_SET) != 0) {
+		std::fclose(capture);
+		std::printf("barrier-diagnostics: FAILED, cannot read diagnostic capture\n");
+		return false;
+	}
+	std::string diagnostics;
+	std::array<char, 4096> chunk {};
+	for (size_t count = std::fread(chunk.data(), 1, chunk.size(), capture);
+	     count != 0;
+	     count = std::fread(chunk.data(), 1, chunk.size(), capture)) {
+		diagnostics.append(chunk.data(), count);
+	}
+	std::fclose(capture);
+	if (!failure.empty()) {
+		std::printf("barrier-diagnostics: FAILED, %s\n", failure.c_str());
+		return false;
+	}
+	constexpr std::string_view notice = "[HACK] possible divergent S_BARRIER: first at ";
+	const auto first = diagnostics.find(notice);
+	if (first == std::string::npos || diagnostics.find(notice, first + notice.size()) != std::string::npos) {
+		std::printf("barrier-diagnostics: FAILED, expected exactly one divergent barrier notice: %s\n",
+		            diagnostics.c_str());
+		return false;
+	}
+	const auto line = diagnostics.substr(first, diagnostics.find('\n', first) - first);
+	if (line.find("where=0xc") == std::string::npos) {
+		std::printf("barrier-diagnostics: FAILED, wrong barrier PC: %s\n", line.c_str());
+		return false;
+	}
+	return true;
+}
 
 struct Refusal {
 	const char*           name;
@@ -751,6 +860,11 @@ bool CorrelatedPhi() {
 
 int main(int argc, char** argv) {
 	bool found = argc < 2;
+	if (argc < 2 || std::string_view(argv[1]) == "barrier-diagnostics") {
+		found = true;
+		if (!BarrierDiagnostics()) return 1;
+		std::printf("barrier-diagnostics: ok\n");
+	}
 	if (argc < 2 || std::string_view(argv[1]) == "fixed-loop-tail") {
 		found = true;
 		if (!TestFixedLoopTail()) {
