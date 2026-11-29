@@ -326,11 +326,11 @@ void DescriptorHeap::ReleasePersistent(vk::DescriptorSet set) {
 }
 
 void DescriptorHeap::TrimCompletedPools() {
-	if (m_pending_pools.size() < 2) {
+	if (m_pending_pools.size() <= SparePools) {
 		return;
 	}
 	m_master_semaphore.Refresh();
-	while (m_pending_pools.size() > 1 && m_master_semaphore.IsFree(m_pending_pools[1].second)) {
+	while (m_pending_pools.size() > SparePools && m_master_semaphore.IsFree(m_pending_pools[SparePools].second)) {
 		MemoryTelemetry::Destroy(m_graphics.device, m_pending_pools.front().first.pool);
 		m_pending_pools.pop_front();
 	}

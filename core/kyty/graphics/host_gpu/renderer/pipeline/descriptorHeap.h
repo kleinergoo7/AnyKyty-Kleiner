@@ -36,6 +36,7 @@ public:
 
 	static constexpr uint32_t MaxSampledImages      = 262144;
 	static constexpr uint32_t MaxRuntimeTableImages = 262144;
+	static constexpr size_t   SparePools            = 4;
 
 private:
 	friend struct VramBudgetTestAccess;

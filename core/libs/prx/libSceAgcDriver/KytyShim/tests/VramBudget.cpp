@@ -11,10 +11,12 @@
 #include "kernel/memory.h"
 #include "prx/libkernel/include/Api.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -257,7 +259,8 @@ const char* CheckDescriptorPoolRetirement(GraphicContext& graphics) {
 	}
 	DescriptorHeap::RegisterLayout(layout, std::span {&binding, 1});
 	constexpr uint32_t SetsPerPool = 1024;
-	for (uint32_t i = 0; i < 3 * SetsPerPool + 1; i++) {
+	constexpr size_t   Spare       = DescriptorHeap::SparePools;
+	for (uint32_t i = 0; i < (Spare + 2) * SetsPerPool + 1; i++) {
 		(void)heap.Commit(layout);
 	}
 	const auto first = timeline.NextTick();
@@ -282,12 +285,12 @@ const char* CheckDescriptorPoolRetirement(GraphicContext& graphics) {
 	const auto ready = VramBudgetTestAccess::PendingDescriptorPools(heap);
 	graphics.device.destroyDescriptorSetLayout(layout, nullptr);
 
-	if (pending.size() != 4 || in_flight != pending) {
+	if (pending.size() != Spare + 3 || in_flight != pending) {
 		return "descriptor trimming did not preserve pools awaiting GPU completion";
 	}
-	if (partial.size() != 2 || partial[0] != pending[2] || partial[1] != pending[3] ||
-	    ready.size() != 1 || ready[0] != pending[3]) {
-		return "descriptor trimming failed to retain one completed pool and all pending pools";
+	if (!std::ranges::equal(partial, std::span {pending}.subspan(2)) ||
+	    !std::ranges::equal(ready, std::span {pending}.subspan(3))) {
+		return "descriptor trimming failed to retain the spare completed pools and all pending pools";
 	}
 	return nullptr;
 }
