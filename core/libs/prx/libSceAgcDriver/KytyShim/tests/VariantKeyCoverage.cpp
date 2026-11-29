@@ -1209,6 +1209,147 @@ int main() {
 		      "record-table compute fallback within 256 elements still spills to dense slots");
 	}
 
+	{
+		constexpr uint64_t ArrayTableBase = 0x200a00000ull;
+		IR::ResourcePlan   array_plan;
+		array_plan.stage                      = ShaderType::Compute;
+		array_plan.resource_tracking_complete = true;
+		array_plan.srt_plan_complete          = true;
+		const auto immediate = [](std::span<const uint32_t> words) {
+			IR::DescriptorSource source;
+			source.dword_count = static_cast<uint32_t>(words.size());
+			for (size_t index = 0; index < words.size(); ++index) source.dwords[index] = IR::Value(words[index]);
+			return source;
+		};
+		const auto table_sharp = MakeSharp(ArrayTableBase, 0x200000u, 3u, 0u);
+		const std::array<uint32_t, 4> sampler_words {0x80000012u, 0u, 0u, 0u};
+		array_plan.descriptor_sources.push_back(immediate(table_sharp));
+		array_plan.descriptor_sources.push_back(immediate(sampler_words));
+
+		struct RootKind {
+			Recompiler::Decoder::ImageDimension dim;
+			Prospero::TextureNumericClass       num;
+		};
+		const std::array<RootKind, 4> root_kinds {{
+		    {Recompiler::Decoder::ImageDimension::Dim2D, Prospero::TextureNumericClass::Uint},
+		    {Recompiler::Decoder::ImageDimension::Dim2D, Prospero::TextureNumericClass::Float},
+		    {Recompiler::Decoder::ImageDimension::Dim3D, Prospero::TextureNumericClass::Float},
+		    {Recompiler::Decoder::ImageDimension::Dim1D, Prospero::TextureNumericClass::Float},
+		}};
+		for (uint32_t i = 0; i < 4u; ++i) {
+			IR::DescriptorSource arr;
+			arr.dword_count = 8u;
+			arr.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
+			    .table_source = 0u, .table_mask = 0x1fffe0u, .table_array = true};
+			const uint32_t src_idx = static_cast<uint32_t>(array_plan.descriptor_sources.size());
+			array_plan.descriptor_sources.push_back(std::move(arr));
+			IR::ImageResource img;
+			img.source         = src_idx;
+			img.resource_class = IR::ImageResourceClass::Sampled;
+			img.read           = true;
+			img.dimension      = root_kinds[i].dim;
+			img.numeric_class  = root_kinds[i].num;
+			array_plan.info.images.push_back(img);
+			IR::SamplerResource smp;
+			smp.source = 1u;
+			array_plan.info.samplers.push_back(smp);
+			array_plan.info.sampled_pairs.push_back({.image = i, .sampler = i});
+		}
+		IR::CompileSrtWalker(array_plan);
+
+		const auto make_dim_tex = [](uint32_t entry, uint32_t dim_type, bool integer) {
+			auto tex      = TextureAt(TextureAddress(entry), integer);
+			tex.dwords[3] = SwizzleXyzw | (dim_type << 28u);
+			return tex;
+		};
+		const std::array<IR::DescriptorValue, 4> exemplars {
+		    make_dim_tex(0u, 9u, true),
+		    make_dim_tex(1u, 9u, false),
+		    make_dim_tex(2u, 10u, false),
+		    make_dim_tex(3u, 8u, false),
+		};
+
+		struct ArrayMem {
+			uint32_t                             entries = 0;
+			std::array<IR::DescriptorValue, 4>   exemplars;
+		};
+		const auto read_array = [](void* ctx, uint64_t address, std::span<uint32_t> values) {
+			const auto* m = static_cast<const ArrayMem*>(ctx);
+			for (size_t i = 0; i < values.size(); ++i) {
+				const auto at = address + i * 4u;
+				if (at >= ArrayTableBase && at < ArrayTableBase + size_t {m->entries} * 32u) {
+					const auto entry = static_cast<uint32_t>((at - ArrayTableBase) / 32u);
+					const auto tex   = entry < 4u ? m->exemplars[entry] : TextureAt(TextureAddress(entry), false);
+					values[i]        = tex.dwords[((at - ArrayTableBase) / 4u) % 8u];
+				} else {
+					values[i] = 0u;
+				}
+			}
+			return true;
+		};
+
+		struct ArrayHeap final: IR::ImageHeapSource {
+			std::array<IR::DescriptorValue, 4> exemplars;
+			std::array<IR::DescriptorValue, 4> kinds;
+			bool Acquire(const IR::ImageHeapRequest& req, IR::ImageHeapView& view) override {
+				view.slots      = 0x600000000ull;
+				view.slot_count = static_cast<uint32_t>(req.count);
+				for (size_t i = 0; i < 4u; ++i) {
+					const auto dim = i == 2u ? Recompiler::Decoder::ImageDimension::Dim3D
+					               : i == 3u ? Recompiler::Decoder::ImageDimension::Dim1D
+					                         : Recompiler::Decoder::ImageDimension::Dim2D;
+					const auto num = i == 0u ? Prospero::TextureNumericClass::Uint
+					                         : Prospero::TextureNumericClass::Float;
+					if (req.root->dimension == dim && req.root->numeric_class == num) {
+						kinds[i]   = exemplars[i];
+						view.kinds = std::span<const IR::DescriptorValue>(&kinds[i], 1u);
+						return true;
+					}
+				}
+				return false;
+			}
+			bool AcquireList(const IR::ImageHeapList& req, IR::ImageHeapView& view) override {
+				view.slots      = 0x600000000ull;
+				view.slot_count = static_cast<uint32_t>(req.table != nullptr ? req.table->slots.size() : req.values.size());
+				kinds[0]        = exemplars[0];
+				view.kinds      = std::span<const IR::DescriptorValue>(&kinds[0], 1u);
+				return true;
+			}
+		} array_heap;
+		array_heap.exemplars = exemplars;
+
+		ArrayMem huge_mem {32769u, exemplars};
+		const IR::SrtRuntime huge_rt {.userdata = &huge_mem, .read_specialization_memory = read_array, .image_heap = &array_heap};
+		IR::ResourceSnapshot     huge_snap;
+		IR::ResourceSpecialization huge_spec;
+		const bool huge_ok = IR::MaterializeFallbackResources(array_plan, huge_rt, huge_snap, huge_spec);
+		const bool all_heap = huge_ok && huge_spec.images.size() >= 4u &&
+		    std::ranges::all_of(std::span(huge_spec.images).first(4u), [](const auto& img) {
+			    return img.heap && img.table_capacity == 0u;
+		    });
+		Check(all_heap, "table_array compute fallback keeps ImageHeap when table bindings exceed MaxSampledImages");
+
+		ArrayMem small_mem {4u, exemplars};
+		const IR::SrtRuntime small_rt {.userdata = &small_mem, .read_specialization_memory = read_array, .image_heap = &array_heap};
+		IR::ResourceSpecialization recorded_huge;
+		recorded_huge.images.resize(4u);
+		for (uint32_t i = 0; i < 4u; ++i) {
+			recorded_huge.images[i].dimension      = root_kinds[i].dim;
+			recorded_huge.images[i].numeric_class  = root_kinds[i].num;
+			recorded_huge.images[i].table          = 0u;
+			recorded_huge.images[i].table_capacity = 65536u;
+		}
+		const std::array<const IR::ResourceSpecialization*, 1> recorded_ptrs {&recorded_huge};
+		IR::ResourceSnapshot     small_snap;
+		IR::ResourceSpecialization small_spec;
+		const bool small_ok = IR::MaterializeFallbackResources(array_plan, small_rt, small_snap, small_spec, recorded_ptrs);
+		const bool stayed_bounded = small_ok && small_spec.images.size() == 4u &&
+		    std::ranges::all_of(small_spec.images, [](const auto& img) {
+			    return !img.heap && img.table_capacity != 0u && img.table_capacity <= 256u;
+		    });
+		Check(stayed_bounded, "table_array compute fallback skips oversized recorded table_capacity when it would overflow");
+	}
+
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
