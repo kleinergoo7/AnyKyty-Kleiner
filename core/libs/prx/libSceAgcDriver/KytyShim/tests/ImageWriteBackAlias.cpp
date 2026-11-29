@@ -249,8 +249,8 @@ const char* CheckHtileClearBeforeRead(GraphicContext& graphics, uint64_t base) {
 	const auto tick = scheduler.CurrentTick();
 	scheduler.Wait(tick);
 	scheduler.WaitPriorityOperations(tick);
-	if (!covers_rounded || !covers_oversized || !clipped_copy) {
-		return "rounded HTile writes did not keep exactly the covered layers";
+	if (!covers_rounded || covers_oversized || !clipped_copy) {
+		return "rounded HTile writes did not keep exactly the covered layers or an oversized write was consumed";
 	}
 	if (!marked || !marked_view || !marked_copy || !marked_feedback) return "could not mark the HTile clear";
 	if (!reusable || reused_after_clear) return "a cached depth view ignored the pending HTile clear";

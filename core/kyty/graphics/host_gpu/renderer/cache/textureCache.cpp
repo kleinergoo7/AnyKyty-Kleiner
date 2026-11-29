@@ -4168,7 +4168,10 @@ void TextureCache::MaterializeHtileClear(ImageId id, uint32_t first_layer, uint3
 
 bool TextureCache::CoversMeta(uint64_t address, uint64_t size) {
 	Common::ScopedLock lock {m_lock};
-	return FindMetaSlices({address, size}).meta != nullptr;
+	const GuestRange written {address, size};
+	const auto slices = FindMetaSlices(written);
+	return slices.meta != nullptr &&
+	       written.End() <= m_slot_images[slices.meta->owner].info.metadata.range.End();
 }
 
 bool TextureCache::OverlapsSurfaceMetaLocked(uint64_t address, uint64_t size) const {

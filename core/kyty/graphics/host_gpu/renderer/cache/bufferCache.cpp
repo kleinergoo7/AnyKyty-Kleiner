@@ -2297,7 +2297,9 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
-	const bool meta = m_texture_cache.ClearMeta({vaddr, size});
+	if ((value & 0xfu) == 0) {
+		(void)m_texture_cache.ClearMeta({vaddr, size});
+	}
 	if (!IsRegionGpuModified(vaddr, size)) {
 		InvalidateMemory(vaddr, size);
 		m_texture_cache.InvalidateMemory(vaddr, size);
@@ -2305,9 +2307,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
 		LibKernel::Memory::NoteEmulatorWrite(vaddr, size);
-		if (!meta) {
-			m_texture_cache.NoteMetaFill(vaddr, size, value, true);
-		}
+		m_texture_cache.NoteMetaFill(vaddr, size, value, true);
 		return;
 	}
 
@@ -2316,9 +2316,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	m_texture_cache.ProtectPendingImageWriteBacks(vaddr, size);
 	dst->Fill(dst_offset, size, value);
 	m_texture_cache.ApplyPartialBufferCopy(vaddr, size, *dst, dst_offset);
-	if (!meta) {
-		m_texture_cache.NoteMetaFill(vaddr, size, value, false);
-	}
+	m_texture_cache.NoteMetaFill(vaddr, size, value, false);
 }
 
 bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t source,
