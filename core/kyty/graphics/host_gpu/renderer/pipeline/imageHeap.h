@@ -300,7 +300,7 @@ private:
 	void     AppendJobs(View& view);
 	void     AdvanceSweep();
 	uint32_t InternList(Shape& shape, uint32_t kind, const Key& key);
-	uint32_t Entry(const Key& key, uint32_t kind, bool table);
+	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve);
 	bool     Arm(Shape& shape, uint32_t kind, const DescriptorValue& value, uint32_t limit, uint32_t& arm);
 	void     Hash(uint32_t index);
 	void     Settle(uint32_t index);
@@ -326,9 +326,10 @@ private:
 	void     Requeue();
 	void     TakeChanges();
 	ImageId  CurrentImage(const Image::HeapChange& change);
-	uint32_t Allocate(bool may_fail);
-	size_t   FreeSlots(bool table) const;
-	size_t   ReclaimSlots(bool table);
+	[[nodiscard]] uint32_t ReserveFor(uint32_t profile) const;
+	uint32_t Allocate(uint32_t reserve);
+	size_t   FreeSlots(uint32_t reserve) const;
+	size_t   ReclaimSlots(uint32_t reserve);
 	void     ReclaimCompleted(uint64_t tick);
 	bool     CouldFit(const SlotDemand& demand, size_t available) const;
 	bool     FitsFreeSlots(View& view);

@@ -38,6 +38,7 @@ constexpr uint64_t MinTableBytes        = 64ull * 1024ull;
 constexpr uint32_t LargeTableIdleFrames = 32;
 constexpr uint32_t ElementMask          = (1u << IR::ImageHeapKindShift) - 1u;
 constexpr uint32_t SlotsKeptFromTables  = IR::ImageHeapCapacity / 8u;
+constexpr uint32_t SlotsKeptForLists    = IR::ImageHeapCapacity / 64u;
 constexpr uint32_t RefillFrames         = 16;
 constexpr uint32_t EvictFrames          = 64;
 constexpr uint32_t SweepFrames          = 32;
@@ -306,7 +307,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	}
 	if (selected.overflowed && selected.capacity &&
 	    (selected.overflow_epoch != m_capacity_epoch || selected.demand.required != 0u) &&
-	    CouldFit(selected.demand, ReclaimSlots(true))) {
+	    CouldFit(selected.demand, ReclaimSlots(ReserveFor(selected.shape.profile)))) {
 		selected.discover     = true;
 		selected.discover_all = true;
 	}
@@ -438,7 +439,7 @@ ImageHeap::Refusal ImageHeap::AdmitKey(Shape& shape, const Slots::KeyWordArray& 
 		if (known == nullptr) (void)m_directory.Insert(key.value.dwords, shape.profile, 0u, Slots::NegativeFlag);
 		return unreadable;
 	}
-	const auto index = Entry(key, kind, true);
+	const auto index = Entry(key, kind, true, ReserveFor(shape.profile));
 	if (index != 0u && m_elements[index].table && !m_elements[index].freed) {
 		auto& element = m_elements[index];
 		element.born = m_frame;
@@ -455,7 +456,7 @@ ImageHeap::Refusal ImageHeap::AdmitKey(Shape& shape, const Slots::KeyWordArray& 
 
 void ImageHeap::Refuse(View& view, Refusal refusal) {
 	if (refusal == Refusal::Capacity && view.demand.required == 0u) {
-		view.demand = {m_insertions, FreeSlots(true) + 1u};
+		view.demand = {m_insertions, FreeSlots(ReserveFor(view.shape.profile)) + 1u};
 	}
 	if (!view.overflowed) ++m_stats.overflows;
 	view.overflowed     = true;
@@ -493,7 +494,7 @@ void ImageHeap::AdmitLate(const Slots::Miss& miss) {
 }
 
 uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key) {
-	const auto index = Entry(key, kind, false);
+	const auto index = Entry(key, kind, false, 0u);
 	if (index == 0u) return 0u;
 	uint32_t   arm   = 0;
 	(void)Arm(shape, kind, key.value, UINT32_MAX, arm);
@@ -501,10 +502,10 @@ uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key) {
 	return arm << IR::ImageHeapKindShift | index;
 }
 
-uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table) {
+uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve) {
 	auto [found, inserted] = m_index.try_emplace(key, 0u);
 	if (inserted) {
-		const auto index = Allocate(table);
+		const auto index = Allocate(reserve);
 		if (index == 0u) {
 			m_index.erase(found);
 			m_sweep_frame = std::min(m_sweep_frame, m_frame);
@@ -828,7 +829,12 @@ void ImageHeap::Requeue() {
 		const auto key  = m_elements[index].key;
 		const auto kind = m_elements[index].kind;
 		auto profiles = std::move(m_elements[index].table_profiles);
-		const auto replacement = Entry(key, kind, true);
+		const uint32_t reserve =
+		    !profiles.empty() &&
+		            std::ranges::all_of(profiles, [&](uint32_t profile) { return m_table_profiles[profile]; })
+		        ? SlotsKeptFromTables
+		        : SlotsKeptForLists;
+		const auto replacement = Entry(key, kind, true, reserve);
 		if (replacement != 0u) {
 			auto& element = m_elements[replacement];
 			for (const auto profile: profiles) {
@@ -864,9 +870,13 @@ ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
 	return current;
 }
 
-size_t ImageHeap::FreeSlots(bool table) const {
+uint32_t ImageHeap::ReserveFor(uint32_t profile) const {
+	return m_table_profiles[profile] ? SlotsKeptFromTables : SlotsKeptForLists;
+}
+
+size_t ImageHeap::FreeSlots(uint32_t reserve) const {
 	const auto available = IR::ImageHeapCapacity - m_elements.size() + m_free.size();
-	return table ? available - std::min<size_t>(available, SlotsKeptFromTables) : available;
+	return available - std::min<size_t>(available, reserve);
 }
 
 void ImageHeap::ReclaimCompleted(uint64_t tick) {
@@ -876,7 +886,7 @@ void ImageHeap::ReclaimCompleted(uint64_t tick) {
 	}
 }
 
-size_t ImageHeap::ReclaimSlots(bool table) {
+size_t ImageHeap::ReclaimSlots(uint32_t reserve) {
 	Retire();
 	auto&      master = m_context.GetCommandScheduler().GetMasterSemaphore();
 	const auto tick   = master.CurrentTick();
@@ -886,7 +896,7 @@ size_t ImageHeap::ReclaimSlots(bool table) {
 		master.Refresh();
 		ReclaimCompleted(master.KnownGpuTick());
 	}
-	return FreeSlots(table);
+	return FreeSlots(reserve);
 }
 
 bool ImageHeap::CouldFit(const SlotDemand& demand, size_t available) const {
@@ -894,12 +904,13 @@ bool ImageHeap::CouldFit(const SlotDemand& demand, size_t available) const {
 }
 
 bool ImageHeap::FitsFreeSlots(View& view) {
-	const auto& shape = view.shape;
-	const bool  table = m_table_profiles[shape.profile];
-	uint64_t    probes = 0;
+	const auto& shape   = view.shape;
+	const bool  table   = m_table_profiles[shape.profile];
+	const auto  reserve = ReserveFor(shape.profile);
+	uint64_t    probes  = 0;
 	for (const auto& range: m_ranges) probes += range.end - range.begin;
-	if (probes <= FreeSlots(true)) return true;
-	const auto available = ReclaimSlots(true);
+	if (probes <= FreeSlots(reserve)) return true;
+	const auto available = ReclaimSlots(reserve);
 	if (!CouldFit(view.demand, available)) return false;
 	if (probes <= available) return true;
 	const auto&                     profile   = m_profiles[shape.profile];
@@ -926,7 +937,7 @@ bool ImageHeap::FitsFreeSlots(View& view) {
 	return false;
 }
 
-uint32_t ImageHeap::Allocate(bool may_fail) {
+uint32_t ImageHeap::Allocate(uint32_t reserve) {
 	auto& scheduler = m_context.GetCommandScheduler();
 	const auto reclaim = [&] {
 		while (!m_retired.empty() && scheduler.IsFree(m_retired.front().first)) {
@@ -935,19 +946,19 @@ uint32_t ImageHeap::Allocate(bool may_fail) {
 		}
 	};
 	reclaim();
-	if (m_free.empty() && m_elements.size() + SlotsKeptFromTables >= IR::ImageHeapCapacity) {
+	if (m_free.empty() && m_elements.size() + reserve >= IR::ImageHeapCapacity) {
 		Retire();
 		reclaim();
-		if (m_free.empty() && m_elements.size() == IR::ImageHeapCapacity && !m_retired.empty() &&
+		if (reserve == 0u && m_free.empty() && m_elements.size() == IR::ImageHeapCapacity && !m_retired.empty() &&
 		    m_retired.front().first < scheduler.CurrentTick()) {
 			scheduler.Wait(m_retired.front().first);
 			reclaim();
 		}
 	}
-	if (may_fail && IR::ImageHeapCapacity - m_elements.size() + m_free.size() <= SlotsKeptFromTables) return 0u;
+	if (reserve != 0u && IR::ImageHeapCapacity - m_elements.size() + m_free.size() <= reserve) return 0u;
 	if (m_free.empty()) {
 		if (m_elements.size() == IR::ImageHeapCapacity) {
-			if (!may_fail) {
+			if (reserve == 0u) {
 				static std::atomic_bool reported {false};
 				if (!reported.exchange(true, std::memory_order_relaxed)) {
 					LOGF("Image heap: all %u slots are in use; a heap view that needs another one is released and its "
