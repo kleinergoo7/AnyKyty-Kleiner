@@ -75,7 +75,7 @@ constexpr uint32_t CpuValue = 0x5aa5c33c;
 constexpr uint64_t MultisampleGuestBytes = 0x100000;
 constexpr uint64_t MultisampleAlignment = 0x10000;
 
-constexpr uint64_t DepthGuestBytes = 0x100000;
+constexpr uint64_t DepthGuestBytes = 0x180000;
 constexpr uint64_t StencilGuestBytes = 0x18000;
 
 const char* CheckFilledMetaClearReachesBind(GraphicContext& graphics, uint64_t base) {
@@ -96,7 +96,7 @@ const char* CheckFilledMetaClearReachesBind(GraphicContext& graphics, uint64_t b
 	constexpr uint64_t MetaOffset = 0x6000;
 	constexpr uint64_t SourceOffset = 0x7000;
 	constexpr uint64_t WriteBytes = 16;
-	constexpr uint32_t Cases = 31;
+	constexpr uint32_t Cases = 43;
 	static_assert(Stride * Cases <= DepthGuestBytes);
 	constexpr uint32_t Expanded = 0xffffffffu;
 	constexpr uint32_t StencilCleared = 0xf0u;
@@ -234,17 +234,20 @@ const char* CheckFilledMetaClearReachesBind(GraphicContext& graphics, uint64_t b
 		textures.NoteMetaFill(meta, MetaBytes, 0, false);
 		expect(pending(meta), both, "a record noted without a fill in memory that clears the HTile did not clear it");
 	}
-	{
-		const auto meta = slot();
-		textures.NoteMetaFill(meta, MetaBytes, 0, false);
+	const auto image_write = [&](uint64_t address) {
 		ImageInfo info;
-		info.data.address = meta;
+		info.data.address = address;
 		info.pixel_format = vk::Format::eR32Uint;
 		info.guest_format = Prospero::BufferFormat::k32UInt;
 		info.extent = vk::Extent3D {static_cast<uint32_t>(MetaBytes / sizeof(uint32_t)), 1, 1};
 		info.pitch = static_cast<uint32_t>(MetaBytes / sizeof(uint32_t));
 		info.UpdateSize();
 		TextureCacheTestAccess::CommitGpuWrite(textures, TextureCacheTestAccess::Create(textures, info));
+	};
+	{
+		const auto meta = slot();
+		textures.NoteMetaFill(meta, MetaBytes, 0, false);
+		image_write(meta);
 		expect(pending(meta), none, "a clear overwritten by an image write before the bind was kept");
 	}
 	{
@@ -401,6 +404,39 @@ const char* CheckFilledMetaClearReachesBind(GraphicContext& graphics, uint64_t b
 	       "a fill on the GPU with the expanded value cleared the target that takes over the entry of an older target");
 	expect(takeover(0, true), none,
 	       "a fill on the GPU followed by a bind of the entry's owner cleared the target that takes the entry over later");
+	const auto covering = [&](bool below, const auto& between) {
+		const auto depth_address = next;
+		const auto meta = next + MetaOffset;
+		next += 2 * Stride;
+		const auto older = depth(depth_address, meta, 1);
+		(void)acquire(older);
+		const auto other = below ? depth(depth_address + Stride, meta - SliceBytes, Layers)
+		                         : depth(depth_address + Stride, meta + SliceBytes, 1);
+		(void)acquire(other);
+		textures.NoteMetaFill(meta, MetaBytes, 0, false);
+		between(meta, other);
+		return acquire(depth(depth_address + Stride + Layers * Width * Height * sizeof(uint16_t), meta, Layers));
+	};
+	const auto unchanged = [](uint64_t, const std::pair<ImageId, TextureCache::ImageDesc>&) {};
+	const auto rebind = [&](uint64_t, const std::pair<ImageId, TextureCache::ImageDesc>& other) { (void)acquire(other); };
+	expect(covering(false, unchanged), both,
+	       "a fill on the GPU that starts at an HTile entry and covers another entry did not clear both layers of the target "
+	       "that takes the entry over");
+	expect(covering(true, unchanged), both,
+	       "a fill on the GPU that starts at an HTile entry that a lower entry reaches into did not clear both layers of the "
+	       "target that takes the entry over");
+	expect(covering(false, [&](uint64_t meta, const auto&) { textures.NoteMetadataWrite(meta, MetaBytes); }), none,
+	       "a fill that starts at an HTile entry and covers another entry cleared the target that takes the entry over after a "
+	       "metadata write");
+	expect(covering(false, [&](uint64_t meta, const auto&) { image_write(meta); }), none,
+	       "a fill that starts at an HTile entry and covers another entry cleared the target that takes the entry over after an "
+	       "image write");
+	expect(covering(false, rebind), none,
+	       "a fill that starts at an HTile entry and covers another entry cleared the target that takes the entry over after a "
+	       "bind of the covered entry's owner");
+	expect(covering(true, rebind), none,
+	       "a fill that starts at an HTile entry that a lower entry reaches into cleared the target that takes the entry over "
+	       "after a bind of the lower entry's owner");
 	const auto tick = scheduler.CurrentTick();
 	scheduler.Wait(tick);
 	scheduler.WaitPriorityOperations(tick);
