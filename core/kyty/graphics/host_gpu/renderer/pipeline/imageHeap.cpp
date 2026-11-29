@@ -617,6 +617,44 @@ void ImageHeap::Invalidate(uint32_t profile) {
 	}
 }
 
+bool ImageHeap::EvictTableLists(const ListKey& keep, size_t slots) {
+	constexpr size_t MaxTableListSlots = 4u * 1024u * 1024u;
+	size_t           total             = slots;
+	std::vector<std::pair<uint64_t, ListKey>> candidates;
+	for (const auto& [other_key, item]: m_lists) {
+		if (item.shape == nullptr || !m_table_profiles[item.shape->profile] || other_key == keep) {
+			continue;
+		}
+		total += item.slots.capacity();
+		if (item.draw != m_draw && std::ranges::find(m_active_lists, &item) == m_active_lists.end()) {
+			candidates.emplace_back(item.draw, other_key);
+		}
+	}
+	if (total <= MaxTableListSlots) {
+		return true;
+	}
+	std::ranges::sort(candidates, {}, &std::pair<uint64_t, ListKey>::first);
+	for (const auto& [draw, victim_key]: candidates) {
+		if (total <= MaxTableListSlots) {
+			break;
+		}
+		const auto it = m_lists.find(victim_key);
+		if (it == m_lists.end()) {
+			continue;
+		}
+		auto& victim = it->second;
+		for (size_t slot = 0; slot < victim.slots.size(); ++slot) {
+			Assign(victim, slot, 0u);
+		}
+		if (victim.buffer != nullptr && m_context.GetCommandScheduler().Active()) {
+			m_context.GetCommandScheduler().DeferOperation([buffer = std::move(victim.buffer)] {});
+		}
+		total -= victim.slots.capacity();
+		m_lists.erase(it);
+	}
+	return total <= MaxTableListSlots;
+}
+
 bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& result) {
 	KYTY_PROFILER_FUNCTION();
 	if (list.root == nullptr) {
@@ -631,7 +669,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		first = table->offset / 4u;
 		step  = 8;
 		count = table->mapping[0];
-		if (count == 0 || first + count * uint64_t {8} > uint64_t {IR::MaxIndirectDescriptorProbes} * 8u ||
+		if (count == 0 || count > IR::MaxIndirectDescriptorProbes ||
 		    std::ranges::any_of(std::span(table->mapping).subspan(1),
 		                        [&](uint32_t index) { return index >= table->slots.size(); })) {
 			return false;
@@ -641,14 +679,8 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	auto&      shape   = ListShape(profile);
 	const ListKey key {list.owner, list.resource};
 	const auto    slots = first + (count == 0 ? 0 : (count - 1u) * step + 1u) + 1u;
-	if (table != nullptr) {
-		size_t total = slots;
-		for (const auto& [other_key, item]: m_lists) {
-			if (item.shape != nullptr && m_table_profiles[item.shape->profile] && other_key != key) {
-				total += item.slots.capacity();
-			}
-		}
-		if (total > 4u * 1024u * 1024u) return false;
+	if (table != nullptr && !EvictTableLists(key, slots)) {
+		return false;
 	}
 	m_scratch.assign(slots, 0u);
 	for (size_t index = 0; index < count; ++index) {
@@ -665,6 +697,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	}
 	auto& held = m_lists[key];
 	held.shape = &shape;
+	held.draw  = m_draw;
 	for (auto slot = slots - 1u; slot < held.slots.size(); ++slot) Assign(held, slot, 0u);
 	const auto previous = held.slots.size();
 	held.slots.resize(slots, 0u);
