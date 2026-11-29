@@ -24,6 +24,7 @@ public:
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
 	[[nodiscard]] vk::DescriptorSet CommitPersistent(vk::DescriptorSetLayout layout);
 	[[nodiscard]] vk::DescriptorSet CommitRuntimeTable(uint32_t descriptors);
+	[[nodiscard]] vk::DescriptorSet CommitPersistentRuntimeTable(uint32_t descriptors);
 	[[nodiscard]] uint64_t          RuntimeTablePoolGeneration() const { return m_table_generation; }
 	[[nodiscard]] uint64_t          LayoutDescriptors(vk::DescriptorSetLayout layout);
 	void ReleasePersistent(vk::DescriptorSet set);

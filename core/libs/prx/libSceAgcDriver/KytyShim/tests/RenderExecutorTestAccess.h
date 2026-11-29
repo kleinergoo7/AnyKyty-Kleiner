@@ -19,8 +19,18 @@ struct RenderExecutorTestAccess {
 		return executor.RuntimeTablesFit(stage);
 	}
 	static vk::DescriptorSet RuntimeTableSet(const RenderExecutor& executor) { return executor.m_runtime_table_set; }
-	static void              RecreateRuntimeTableImage(RenderExecutor& executor) {
-		if (!executor.m_runtime_table_serials.empty()) executor.m_runtime_table_serials.back() ^= 1u;
+	using RuntimeTableStats = RenderExecutor::RuntimeTableStats;
+	static RuntimeTableStats RuntimeStats(const RenderExecutor& executor) { return executor.m_runtime_stats; }
+	static size_t            RuntimeStates(const RenderExecutor& executor) { return executor.m_runtime_states.size(); }
+	static std::vector<vk::DescriptorImageInfo> RuntimeInfos(const RenderExecutor& executor) {
+		return executor.m_runtime_last_state != nullptr ? executor.m_runtime_last_state->infos
+		                                                : std::vector<vk::DescriptorImageInfo> {};
+	}
+	static std::vector<ImageId> RuntimeImages(const RenderExecutor& executor) {
+		std::vector<ImageId> images;
+		if (executor.m_runtime_last_state == nullptr) return images;
+		for (const auto* element: executor.m_runtime_last_state->elements) images.push_back(element->texture.image_id);
+		return images;
 	}
 	static size_t TableStateBytesTotal(const RenderExecutor& executor) {
 		size_t bytes = 0;

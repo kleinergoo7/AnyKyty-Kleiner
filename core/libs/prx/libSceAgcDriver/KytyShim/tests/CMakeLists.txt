@@ -906,6 +906,12 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_runtime_image_table_bindings COMMAND kyty_shim_descriptor_tables_tests runtime-tables)
     set_tests_properties(kyty_shim_runtime_image_table_bindings PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_runtime_image_table_bindings: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_runtime_image_table_incremental COMMAND kyty_shim_descriptor_tables_tests runtime-tables-incremental)
+    set_tests_properties(kyty_shim_runtime_image_table_incremental PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_runtime_image_table_incremental: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_fixed_image_table_states COMMAND kyty_shim_descriptor_tables_tests fixed-tables-bench --programs 24 --slots 4096 --rounds 3)
+    set_tests_properties(kyty_shim_fixed_image_table_states PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_fixed_image_table_bench: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_descriptor_tables_draw COMMAND kyty_shim_descriptor_tables_tests draw)
     set_tests_properties(kyty_shim_descriptor_tables_draw PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
     add_test(NAME kyty_shim_image_heap_discovery COMMAND kyty_shim_descriptor_tables_tests heap-discovery)

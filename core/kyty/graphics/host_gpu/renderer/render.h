@@ -393,7 +393,7 @@ private:
 	[[nodiscard]] TableElementResolution&
 	ResolveTableElement(TableResolution& table, const ShaderRecompiler::IR::DescriptorValue& value,
 	                    uint64_t stamp, TableElementResolution* known = nullptr);
-	[[nodiscard]] TableResolution& FindTableResolution(const ShaderRecompiler::IR::ImageResource& root);
+	[[nodiscard]] TableResolution& FindTableResolution(const ShaderRecompiler::IR::ImageResource& root, uint32_t table_key = 0);
 	[[nodiscard]] bool TableElementBackingReadable(const TableElementResolution& element);
 	void TableElementChanged(const TableElementResolution& element) {
 		BumpTableElementVersion(element.version_slot);
@@ -692,11 +692,104 @@ private:
 	std::vector<vk::DescriptorImageInfo>  m_table_image_infos;
 	std::vector<ShaderRecompiler::IR::RuntimeTableRange> m_runtime_table_ranges;
 	[[nodiscard]] bool RuntimeTablesFit(const ShaderStageRuntime& stage);
-	vk::DescriptorSet                    m_runtime_table_set        = nullptr;
-	uint64_t                             m_runtime_table_generation = 0;
-	std::vector<vk::DescriptorImageInfo> m_runtime_table_infos;
-	std::vector<uint64_t>                m_runtime_table_serials;
-	std::vector<uint64_t>                m_runtime_table_live_serials;
+	struct RuntimeTableState {
+		struct Range {
+			TableResolution*                            resolution = nullptr;
+			uint64_t                                    generation = 0;
+			ShaderRecompiler::IR::ImageTableSnapshotPtr table;
+			uint32_t                                    root  = 0;
+			uint32_t                                    first = 0;
+			uint32_t                                    count = 0;
+		};
+		struct Set {
+			vk::DescriptorSet set;
+			uint64_t          tick    = 0;
+			uint64_t          version = 0;
+		};
+		static constexpr uint8_t Always         = 1u;
+		static constexpr uint8_t AlwaysListed   = 2u;
+		static constexpr uint8_t Unchecked      = 4u;
+		static constexpr uint8_t UncheckedListed = 8u;
+		std::vector<Range>                                  ranges;
+		std::vector<TableElementResolution*>                elements;
+		std::vector<vk::DescriptorImageInfo>                infos;
+		std::vector<TableImageRef>                          pinned;
+		std::vector<std::pair<GuestRange, GuestRange>>      span_ranges;
+		std::vector<uint8_t>                                flags;
+		std::vector<uint64_t>                               marks;
+		std::unordered_map<uint32_t, std::vector<uint32_t>> image_slots;
+		std::unordered_map<uint32_t, std::vector<uint32_t>> element_slots;
+		size_t                                              image_links = 0;
+		std::vector<TableBindingState::PageSpan>            spans;
+		size_t                                              sorted_spans = 0;
+		uint64_t                                            max_span     = 0;
+		std::vector<uint32_t>                               always;
+		std::vector<uint32_t>                               unchecked;
+		std::vector<Set>                                    ring;
+		std::vector<std::pair<uint64_t, uint32_t>>          log;
+		uint64_t                                            mark_stamp    = 0;
+		uint64_t                                            image_seq     = 0;
+		uint64_t                                            element_seq   = 0;
+		uint64_t                                            set_epoch     = 0;
+		uint64_t                                            backing_epoch = 0;
+		uint64_t                                            version       = 1;
+		uint64_t                                            log_floor     = 1;
+		uint64_t                                            last_used     = 0;
+		uint32_t                                            capacity      = 0;
+		uint32_t                                            total         = 0;
+		uint32_t                                            current       = UINT32_MAX;
+		bool                                                built         = false;
+	};
+	struct RuntimeTableStats {
+		uint64_t dispatches    = 0;
+		uint64_t untouched     = 0;
+		uint64_t reused        = 0;
+		uint64_t patched       = 0;
+		uint64_t rewritten     = 0;
+		uint64_t transient     = 0;
+		uint64_t built         = 0;
+		uint64_t diffed        = 0;
+		uint64_t full_marks    = 0;
+		uint64_t retired       = 0;
+		uint64_t slots_live    = 0;
+		uint64_t slots_checked = 0;
+		uint64_t slots_written = 0;
+		uint64_t always        = 0;
+		uint64_t fixed_prepared = 0;
+		uint64_t fixed_reused   = 0;
+		uint64_t fixed_created  = 0;
+		uint64_t fixed_retired  = 0;
+		uint64_t window_ns     = 0;
+		uint64_t frame         = 0;
+		uint64_t resets        = 0;
+	};
+	void PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+	                          const ShaderRecompiler::IR::ResourceSnapshot& snapshot, uint64_t stamp,
+	                          PreparedBindings& prepared);
+	void BuildRuntimeTableState(RuntimeTableState& state, uint32_t total, uint64_t stamp);
+	void DiffRuntimeTable(RuntimeTableState& state, size_t range, const ShaderRecompiler::IR::ImageTableSnapshotPtr& table,
+	                      uint64_t stamp, PreparedBindings& prepared);
+	static void MarkRuntimeSlot(RuntimeTableState& state, PreparedBindings& prepared, uint32_t slot);
+	void        MarkRuntimePages(RuntimeTableState& state, PreparedBindings& prepared, uint64_t address, uint64_t size);
+	static void AddRuntimeSpans(RuntimeTableState& state, uint32_t slot);
+	[[nodiscard]] vk::DescriptorSet CommitRuntimeTables(PreparedBindings& prepared);
+	void WriteRuntimeSlots(const RuntimeTableState& state, vk::DescriptorSet set, std::span<const uint32_t> slots);
+	void ReleaseRuntimeTableState(RuntimeTableState& state);
+	void TrimRuntimeTableStates();
+	void LogRuntimeTableSummary();
+	[[nodiscard]] static const ShaderRecompiler::IR::DescriptorValue&
+	RuntimeTableValue(const RuntimeTableState::Range& range, uint32_t slot);
+	std::unordered_map<uint64_t, RuntimeTableState>     m_runtime_states;
+	std::vector<RuntimeTableState::Range>               m_runtime_ranges;
+	std::vector<std::pair<vk::DescriptorSet, uint64_t>> m_runtime_set_garbage;
+	std::vector<uint32_t>                               m_runtime_write_slots;
+	std::vector<vk::WriteDescriptorSet>                 m_runtime_writes;
+	RuntimeTableStats                                   m_runtime_stats;
+	uint64_t                                            m_runtime_state_descriptors = 0;
+	uint64_t                                            m_runtime_state_clock       = 0;
+	vk::DescriptorSet                                   m_runtime_empty_set         = nullptr;
+	vk::DescriptorSet                                   m_runtime_table_set         = nullptr;
+	const RuntimeTableState*                            m_runtime_last_state        = nullptr;
 	std::unordered_map<const void*, TableBindingState> m_table_states;
 	size_t                                              m_table_state_bytes = 0;
 	std::vector<std::pair<uint64_t, uint64_t>>         m_table_changes;
