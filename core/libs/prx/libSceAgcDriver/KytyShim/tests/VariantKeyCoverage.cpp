@@ -1231,7 +1231,7 @@ int main() {
 			Prospero::TextureNumericClass       num;
 		};
 		const std::array<RootKind, 4> root_kinds {{
-		    {Recompiler::Decoder::ImageDimension::Dim2D, Prospero::TextureNumericClass::Uint},
+		    {Recompiler::Decoder::ImageDimension::Dim2DArray, Prospero::TextureNumericClass::Float},
 		    {Recompiler::Decoder::ImageDimension::Dim2D, Prospero::TextureNumericClass::Float},
 		    {Recompiler::Decoder::ImageDimension::Dim3D, Prospero::TextureNumericClass::Float},
 		    {Recompiler::Decoder::ImageDimension::Dim1D, Prospero::TextureNumericClass::Float},
@@ -1263,7 +1263,7 @@ int main() {
 			return tex;
 		};
 		const std::array<IR::DescriptorValue, 4> exemplars {
-		    make_dim_tex(0u, 9u, true),
+		    make_dim_tex(0u, 13u, false),
 		    make_dim_tex(1u, 9u, false),
 		    make_dim_tex(2u, 10u, false),
 		    make_dim_tex(3u, 8u, false),
@@ -1291,16 +1291,17 @@ int main() {
 		struct ArrayHeap final: IR::ImageHeapSource {
 			std::array<IR::DescriptorValue, 4> exemplars;
 			std::array<IR::DescriptorValue, 4> kinds;
+			bool available = true;
 			bool Acquire(const IR::ImageHeapRequest& req, IR::ImageHeapView& view) override {
+				if (!available) return false;
 				view.slots      = 0x600000000ull;
 				view.slot_count = static_cast<uint32_t>(req.count);
 				for (size_t i = 0; i < 4u; ++i) {
-					const auto dim = i == 2u ? Recompiler::Decoder::ImageDimension::Dim3D
+					const auto dim = i == 0u ? Recompiler::Decoder::ImageDimension::Dim2DArray
+					               : i == 2u ? Recompiler::Decoder::ImageDimension::Dim3D
 					               : i == 3u ? Recompiler::Decoder::ImageDimension::Dim1D
 					                         : Recompiler::Decoder::ImageDimension::Dim2D;
-					const auto num = i == 0u ? Prospero::TextureNumericClass::Uint
-					                         : Prospero::TextureNumericClass::Float;
-					if (req.root->dimension == dim && req.root->numeric_class == num) {
+					if (req.root->dimension == dim) {
 						kinds[i]   = exemplars[i];
 						view.kinds = std::span<const IR::DescriptorValue>(&kinds[i], 1u);
 						return true;
@@ -1328,6 +1329,13 @@ int main() {
 			    return img.heap && img.table_capacity == 0u;
 		    });
 		Check(all_heap, "table_array compute fallback keeps ImageHeap when table bindings exceed MaxSampledImages");
+
+		array_heap.available = false;
+		IR::ResourceSnapshot refused_snap;
+		IR::ResourceSpecialization refused_spec;
+		Check(!IR::MaterializeFallbackResources(array_plan, huge_rt, refused_snap, refused_spec),
+		      "oversized table fallback fails when the heap refuses and fixed bindings still exceed the budget");
+		array_heap.available = true;
 
 		ArrayMem small_mem {4u, exemplars};
 		const IR::SrtRuntime small_rt {.userdata = &small_mem, .read_specialization_memory = read_array, .image_heap = &array_heap};

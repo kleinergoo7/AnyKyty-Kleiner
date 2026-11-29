@@ -54,7 +54,6 @@ struct RecordBlocks {
 thread_local std::vector<RecordBlocks> t_record_blocks;
 thread_local std::span<const ResourceSpecialization::Image> t_slot_views;
 thread_local bool t_fallback_forms = false;
-thread_local bool t_fallback_table_arrays = true;
 thread_local std::span<const uint32_t> t_fallback_slots;
 thread_local std::vector<uint8_t> t_fixed_heap_images;
 
@@ -3338,7 +3337,8 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
                                          [[maybe_unused]] const ResourceSnapshot* original = nullptr,
                                          [[maybe_unused]] const ResourceSpecialization* natural = nullptr,
                                          const ResourceSpecialization* fixed_layout = nullptr,
-                                         [[maybe_unused]] uint32_t* unavailable_heap = nullptr) {
+                                         [[maybe_unused]] uint32_t* unavailable_heap = nullptr,
+                                         [[maybe_unused]] bool prefer_heap_tables = false) {
 	t_indirect_buffer_failure = false;
 	t_indirect_sampler_failure = false;
 	t_record_blocks.clear();
@@ -3664,7 +3664,7 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		if (!WalkedDescriptor(program, indirect.table_source, table)) {
 			return false;
 		}
-		const bool use_table = (t_fallback_forms && t_fallback_table_arrays) ||
+		const bool use_table = (t_fallback_forms && !prefer_heap_tables) ||
 		                       (i < views.size() && views[i].table_capacity != 0);
 		const ImageTableSnapshot* captured = nullptr;
 		if (natural != nullptr && original != nullptr && i < views.size() && views[i].heap &&
@@ -3851,8 +3851,7 @@ static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
 	return slots;
 }
 
-static bool WidenFallbackTables(const ResourcePlan& program, const ResourceSnapshot& snapshot,
-                                ResourceSpecialization& shape,
+static bool WidenFallbackTables(const ResourcePlan& program, ResourceSpecialization& shape,
                                 std::span<const ResourceSpecialization* const> known) {
 	const bool runtime_tables = RuntimeImageTableLimit() != 0u;
 	const auto roots = std::min(program.info.images.size(), shape.images.size());
@@ -3875,7 +3874,8 @@ static bool WidenFallbackTables(const ResourcePlan& program, const ResourceSnaps
 		auto& [own, recorded] = capacities[image.table];
 		own                   = std::max(own, image.table_capacity);
 		for (const auto* other: known) {
-			if (other != nullptr && root < other->images.size()) recorded = std::max(recorded, other->images[root].table_capacity);
+			if (other != nullptr && root < other->images.size() && fixed(other->images[root]))
+				recorded = std::max(recorded, other->images[root].table_capacity);
 		}
 	}
 	if (capacities.empty()) return true;
@@ -3886,37 +3886,37 @@ static bool WidenFallbackTables(const ResourcePlan& program, const ResourceSnaps
 		if (factor == 0u && base >= MaxIndirectDescriptorProbes / 2u) return MaxIndirectDescriptorProbes;
 		return static_cast<uint32_t>(std::min<uint64_t>(base, MaxIndirectDescriptorProbes));
 	};
+	uint64_t direct = 0u;
+	std::set<std::tuple<uint32_t, DescriptorBindingKind, bool>> bindings;
+	for (uint32_t index = 0; index < shape.images.size(); ++index) {
+		const auto& image = shape.images[index];
+		const auto root = index < roots ? index : image.indirect_root;
+		if (root >= roots || program.info.images[root].resource_class != ImageResourceClass::Sampled ||
+		    image.heap || image.fmask) continue;
+		direct += image.mip_count;
+		if (!fixed(image)) continue;
+		auto resource = program.info.images[root];
+		resource.dimension = image.dimension;
+		resource.cube = image.cube;
+		resource.numeric_class = image.numeric_class;
+		const auto kind = DescriptorBindingForImage(resource);
+		if (!kind.has_value()) return false;
+		bindings.emplace(image.table, *kind, image.skip_degamma);
+	}
 	const auto sampled = [&](uint32_t factor, bool use_recorded) {
-		uint64_t total = shape.images.size();
-		std::set<std::tuple<uint32_t, Decoder::ImageDimension, bool, Prospero::TextureNumericClass, bool, ImageResourceClass, bool>>
-		    bindings;
-		for (uint32_t root = 0; root < roots; ++root) {
-			const auto& image    = shape.images[root];
-			const auto& resource = program.info.images[root];
-			if (!fixed(image) ||
-			    !bindings
-			         .emplace(image.table, resource.dimension, resource.cube, resource.numeric_class,
-			                  SamplerSkipsDegamma(program, snapshot, root),
-			                  resource.resource_class, resource.depth_compare)
-			         .second) {
-				continue;
-			}
-			total += capacity(image.table, factor, use_recorded);
-		}
+		uint64_t total = direct;
+		for (const auto& binding: bindings) total += capacity(std::get<0>(binding), factor, use_recorded);
 		return total;
 	};
-	uint32_t factor       = 1u;
-	bool     use_recorded = true;
+	uint32_t factor = 1u;
+	bool use_recorded = true;
 	if (sampled(0u, true) <= Budget) {
 		factor = 0u;
 	} else if (sampled(2u, true) <= Budget) {
 		factor = 2u;
-	} else if (sampled(1u, true) <= MaxFallbackSampledImages) {
-		use_recorded = true;
-	} else if (sampled(1u, false) <= MaxFallbackSampledImages) {
+	} else if (sampled(1u, true) > MaxFallbackSampledImages) {
 		use_recorded = false;
-	} else {
-		return false;
+		if (sampled(1u, false) > MaxFallbackSampledImages) return false;
 	}
 	for (uint32_t root = 0; root < roots; ++root) {
 		auto& image = shape.images[root];
@@ -4014,12 +4014,11 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 	auto fallback_runtime = runtime;
 	fallback_runtime.runtime_stride = true;
 	bool ok = MaterializeResourcesForViews(program, fallback_runtime, snapshot, specialization, {});
-	if (ok && !WidenFallbackTables(program, snapshot, specialization, known)) {
-		snapshot                = {};
-		specialization          = {};
-		t_fallback_table_arrays = false;
-		ok = MaterializeResourcesForViews(program, fallback_runtime, snapshot, specialization, {});
-		t_fallback_table_arrays = true;
+	if (ok && !WidenFallbackTables(program, specialization, known)) {
+		ok = RuntimeImageTableLimit() == 0u &&
+		     MaterializeResourcesForViews(program, fallback_runtime, snapshot, specialization, {}, nullptr, nullptr,
+		                                  nullptr, nullptr, true) &&
+		     WidenFallbackTables(program, specialization, known);
 	}
 	if (ok) {
 		for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
