@@ -1,13 +1,17 @@
 #ifndef KYTY_SHIM_TESTS_TEST_VULKAN_DEVICE_H_
 #define KYTY_SHIM_TESTS_TEST_VULKAN_DEVICE_H_
 
+#include "common/stringUtils.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <span>
+#include <string>
 #include <string_view>
 
 namespace KytyShimTests {
@@ -37,13 +41,32 @@ struct TestVulkanDevice {
 		if (devices.result != vk::Result::eSuccess) {
 			return "Vulkan device enumeration failed";
 		}
+		const char* requested = std::getenv("ANYPS5_GPU");
+		const std::string filter = Common::ToLower(requested != nullptr ? requested : "");
+		std::string names;
+		bool matched = false;
 		for (const auto device : devices.value) {
+			const std::string name = device.getProperties().deviceName.data();
+			names += names.empty() ? "" : ", ";
+			names += name;
+			if (!filter.empty() && Common::ToLower(name).find(filter) == std::string::npos) {
+				continue;
+			}
+			matched = true;
 			if (InitializeDevice(device, require_tiling, sparse_buffers, discrete_budget,
 			                     nonuniform_storage_buffers)) {
+				std::fprintf(stderr, "Kyty shim test: selected Vulkan device %s\n",
+				             graphics.physical_device_properties.deviceName.data());
 				return nullptr;
 			}
 		}
-		return "no Vulkan device supports the scheduler fixture";
+		if (!filter.empty() && !matched) {
+			std::fprintf(stderr, "Kyty shim test: FAILED: ANYPS5_GPU=\"%s\" matches no Vulkan device; devices: %s\n",
+			             requested, names.empty() ? "(none)" : names.c_str());
+			std::exit(1);
+		}
+		return filter.empty() ? "no Vulkan device supports the fixture"
+		                      : "matching Vulkan device does not support the fixture";
 	}
 
 	~TestVulkanDevice() {
