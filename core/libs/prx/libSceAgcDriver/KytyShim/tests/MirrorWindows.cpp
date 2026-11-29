@@ -1092,6 +1092,17 @@ const char* CheckCut(GraphicContext& graphics, uint64_t address) {
 		if (!ReadsPattern(reader.Words(16), (read - address) / sizeof(uint32_t))) return "a read recorded before an unmap did not finish first";
 		renderer.PrepareBda(false, false);
 		if (view->Totals().retiring != 0) return "an import kept behind a finished submission was not released";
+		const auto late = stored + block;
+		if (view->Lookup(late) == 0) return "the import beside an unmapped block was lost";
+		renderer.PrepareBda(true, false);
+		const std::array<uint32_t, 4> late_words {GpuValue + 4, GpuValue + 5, GpuValue + 6, GpuValue + 7};
+		reader.Store(scheduler, view->Lookup(late), late_words.data(), sizeof(late_words));
+		const auto stores = view->Totals().waits;
+		renderer.UnmapMemory(late, block);
+		if (view->Totals().waits != stores + 1) return "an unmap behind a dispatch that may store through its import did not wait for it";
+		if (std::memcmp(reinterpret_cast<const void*>(late), late_words.data(), sizeof(late_words)) != 0) {
+			return "a store recorded before an unmap did not reach guest memory first";
+		}
 		return nullptr;
 	};
 	const auto* failure = verify();

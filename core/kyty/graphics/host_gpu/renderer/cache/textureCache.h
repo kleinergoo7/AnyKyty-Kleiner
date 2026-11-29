@@ -227,8 +227,9 @@ private:
 	struct ColorClearMemo {
 		ColorClearKey key {};
 		uint64_t clear_epoch = 0, cpu_epoch = 0, gpu_epoch = 0, mapping = 0, writes = 0;
+		uint64_t viewed_stamp = 0, image_stamp = 0;
 		uint32_t version = 0;
-		bool settled = false, sole_image = false;
+		bool settled = false, sole_image = false, sole_backing = false;
 		std::vector<uint8_t> codes;
 	};
 	using ColorClearMemos = std::array<ColorClearMemo, 65536>;

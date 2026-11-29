@@ -46,6 +46,7 @@ public:
 		uint64_t refused  = 0;
 		uint64_t retired  = 0;
 		uint64_t retiring = 0;
+		uint64_t waits    = 0;
 		uint64_t ordered  = 0;
 		uint64_t pending  = 0;
 		uint64_t holes    = 0;
@@ -58,6 +59,7 @@ public:
 		uint64_t longest_ns = 0;
 	};
 
+	static constexpr uint64_t RetiredBytesLimit = uint64_t {2} << 30u;
 	static constexpr size_t   TeardownBatch   = 256;
 	static constexpr uint64_t TeardownPauseNs = 1'000'000;
 
@@ -79,6 +81,7 @@ public:
 	void Forget(uint64_t vaddr, uint64_t size);
 	void Reap();
 	void NoteReach() noexcept { m_reached = true; }
+	void NoteStore(uint64_t tick) noexcept { m_store_tick = tick; }
 	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
 	void NoteOrderedCopy(uint64_t bytes) noexcept { m_stats.ordered += bytes; }
 	HoleChecks TakeHoleChecks();
@@ -158,6 +161,8 @@ private:
 	void               WriteEntries(const Imported& import, bool present);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
 	void               Retire(Imported& import, uint64_t tick);
+	bool               WaitTick(uint64_t tick);
+	void               TrimRetired();
 	void               Refuse(uint64_t guest, uint64_t bytes, const char* why);
 
 	GraphicContext&                      m_graphics;
@@ -173,11 +178,13 @@ private:
 	std::vector<uint64_t>                m_words;
 	uint64_t                             m_generation = 0;
 	bool                                 m_reached    = false;
+	uint64_t                             m_store_tick = 0;
 	Stats                                m_stats;
 
 	mutable std::mutex    m_mutex;
 	std::vector<Imported> m_arrivals;
 	std::deque<std::pair<uint64_t, Imported>> m_retired;
+	uint64_t              m_retired_bytes = 0;
 	std::atomic<uint64_t> m_retiring {0};
 	std::map<uint64_t, Hole> m_holes;
 	std::atomic<bool>     m_arrived {false};
