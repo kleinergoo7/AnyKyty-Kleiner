@@ -1615,9 +1615,16 @@ void GuestGpu::Enqueue(Submission submission) {
 
 void GuestGpu::WaitForIdle() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
-	Common::LockGuard lock(m_queue_mutex);
-	while (m_processing || !m_commands.empty() || m_submission_count != 0) {
-		m_idle.Wait(&m_queue_mutex);
+	uint64_t target = 0;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		while (m_processing || !m_commands.empty() || m_submission_count != 0) {
+			m_idle.Wait(&m_queue_mutex);
+		}
+		target = m_emitted;
+	}
+	if (m_pipelined) {
+		WaitForExecution(target);
 	}
 }
 
@@ -1657,7 +1664,6 @@ void GuestGpu::ThreadRun(void* data) {
 				          !gpu->m_stopping;
 			}
 			if (no_work) {
-				gpu->WaitForExecution();
 				{
 					Common::LockGuard lock(gpu->m_queue_mutex);
 					epoch = gpu->m_work_epoch.load(std::memory_order_acquire);
@@ -1775,6 +1781,7 @@ void GuestGpu::ThreadRun(void* data) {
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
 #if defined(ANYPS5_KYTY)
+		gpu->m_last_submission_sequence = gpu->m_emitted;
 		gpu->m_in_submission = false;
 		if (gpu->m_hold.load(std::memory_order_acquire)) {
 			gpu->m_idle.SignalAll();
@@ -1876,16 +1883,30 @@ size_t GuestGpu::BlockedWaits(BlockedWait* waits, size_t capacity) const {
 bool GuestGpu::HoldSubmissions(uint32_t timeout_ms) {
 	EXIT_IF(IsGpuThread() || g_cp_thread);
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-	Common::LockGuard lock(m_queue_mutex);
-	m_hold.store(true, std::memory_order_release);
-	while (m_in_submission) {
-		if (std::chrono::steady_clock::now() >= deadline) {
-			m_hold.store(false, std::memory_order_release);
-			m_work_epoch.fetch_add(1, std::memory_order_release);
-			m_work_available.Signal();
+	uint64_t target = 0;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		m_hold.store(true, std::memory_order_release);
+		while (m_in_submission) {
+			const auto now = std::chrono::steady_clock::now();
+			if (now >= deadline) {
+				m_hold.store(false, std::memory_order_release);
+				m_work_epoch.fetch_add(1, std::memory_order_release);
+				m_work_available.Signal();
+				return false;
+			}
+			const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+			m_idle.WaitFor(&m_queue_mutex, static_cast<uint32_t>(std::min<int64_t>(remaining, 50)));
+		}
+		target = m_last_submission_sequence;
+	}
+	while (m_pipelined && m_executed.Load() < target) {
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= deadline) {
+			ReleaseSubmissions();
 			return false;
 		}
-		m_idle.WaitFor(&m_queue_mutex, 50);
+		std::this_thread::sleep_until(std::min(deadline, now + std::chrono::milliseconds(1)));
 	}
 	return true;
 }

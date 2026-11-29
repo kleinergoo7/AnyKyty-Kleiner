@@ -164,6 +164,9 @@ public:
 		return overlap;
 	}
 	[[nodiscard]] bool IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool storage_dcc);
+	[[nodiscard]] uint64_t ColorClearEpoch() const noexcept {
+		return m_color_clear_epoch.load(std::memory_order_acquire);
+	}
 	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc);
 	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc, uint64_t& memo) {
 		const auto epoch = m_color_clear_epoch.load(std::memory_order_acquire);

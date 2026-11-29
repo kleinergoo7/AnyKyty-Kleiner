@@ -174,6 +174,7 @@ private:
 	std::array<BlockedSlot, QueueCount> m_blocked_slots;
 	std::atomic_bool                    m_hold {false};
 	bool                                m_in_submission = false;
+	uint64_t                            m_last_submission_sequence = 0;
 	void RecordBlockedWait(uint64_t address, uint64_t reference, uint64_t mask, uint32_t function,
 	                       uint32_t bytes);
 #endif

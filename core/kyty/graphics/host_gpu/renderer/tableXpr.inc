@@ -936,7 +936,9 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 	for (auto& dep: set.images) {
 		auto* image = textures.m_slot_images.try_get(dep.id);
 		if (image == nullptr || image->serial != dep.serial) return false;
-		const bool held = !full && dep.proven && TableValidity(*image) == dep.validity &&
+		const bool meta_ok = dep.target || dep.desc.info.metadata.kind != ImageMetadataKind::Dcc ||
+		                     dep.clear_memo == textures.ColorClearEpoch();
+		const bool held = !full && dep.proven && meta_ok && TableValidity(*image) == dep.validity &&
 		                  (!moved || !textures.RegistrationsSince(dep.desc.info.data.address, dep.desc.info.data.size,
 		                                                          set.resolution_epoch));
 		if (held) continue;
@@ -956,9 +958,11 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 			}
 			continue;
 		}
-		bool sampled = textures.IsSampledImageCurrent(dep.id, dep.desc, true);
-		bool current = sampled || textures.IsSampledDepthCurrent(dep.id, dep.desc, set.ResolutionEpoch(Role()));
-		const bool texture = dep.desc.type == TextureCache::BindingType::Texture;
+		auto       clear_epoch = textures.ColorClearEpoch();
+		bool       sampled     = textures.IsSampledImageCurrent(dep.id, dep.desc, true);
+		bool       dcc_settled = false;
+		bool       current     = sampled || textures.IsSampledDepthCurrent(dep.id, dep.desc, set.ResolutionEpoch(Role()));
+		const bool texture     = dep.desc.type == TextureCache::BindingType::Texture;
 		if (!current && own && (texture || dep.desc.type == TextureCache::BindingType::Storage) &&
 		    !m_context.GetCommandScheduler().Current().IsInvalid()) {
 			auto       desc  = dep.desc;
@@ -970,9 +974,25 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 				if (texture && (dep.desc.info.IsDepth() || image->info.IsDepth())) {
 					current = textures.IsSampledDepthCurrent(dep.id, dep.desc, textures.ResolutionEpoch());
 				} else {
-					(void)textures.FindTexture(dep.id, dep.desc);
-					sampled = textures.IsSampledImageCurrent(dep.id, dep.desc, true);
-					current = sampled || (!dep.desc.info.HasMetadata() && !dep.desc.info.HasStencil());
+					const auto view = textures.FindTexture(dep.id, dep.desc);
+					image = textures.m_slot_images.try_get(dep.id);
+					if (image == nullptr || image->serial != dep.serial || !image->registered ||
+					    image->depth_id || image->binding.needs_rebind) {
+						return false;
+					}
+					clear_epoch = textures.ColorClearEpoch();
+					sampled     = textures.IsSampledImageCurrent(dep.id, dep.desc, true);
+					const auto& want = dep.desc.info.metadata;
+					const auto& held_meta = image->info.metadata;
+					if (!sampled && view && want.kind == ImageMetadataKind::Dcc &&
+					    held_meta.kind == want.kind && held_meta.range == want.range &&
+					    held_meta.compression == want.compression &&
+					    !dep.desc.info.HasStencil() && !image->info.HasStencil() && !image->info.IsDepth() &&
+					    !TableRefreshPending(*image, dep.desc) &&
+					    textures.ColorClearSettled(dep.desc, dep.clear_memo)) {
+						dcc_settled = true;
+					}
+					current = sampled || dcc_settled || (!dep.desc.info.HasMetadata() && !dep.desc.info.HasStencil());
 				}
 			}
 		}
@@ -980,7 +1000,10 @@ bool RenderExecutor::TableValidateSet(TableImageSet& set) {
 			return false;
 		}
 		if (own) {
-			dep.proven   = sampled && dep.desc.info.metadata.kind != ImageMetadataKind::Dcc;
+			if (sampled && dep.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+				dep.clear_memo = clear_epoch;
+			}
+			dep.proven   = sampled || dcc_settled;
 			dep.validity = TableValidity(*image);
 		}
 	}
@@ -1567,7 +1590,10 @@ bool RenderExecutor::TableTransit(const TableImageSet& set, CommandRecorder vk_b
 		if ((dep.storage && !image->SafeToDownload()) || TableRefreshPending(*image, dep.desc)) return false;
 		if (dep.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
 			if (image->info.IsVolume()) return false;
-			if (!textures.ColorClearSettled(dep.desc, dep.clear_memo)) return false;
+			const bool settled = Role() == 0 && Spec::Current() == nullptr
+			                         ? textures.ColorClearSettled(dep.desc, dep.clear_memo)
+			                         : textures.ColorClearSettled(dep.desc);
+			if (!settled) return false;
 		}
 	}
 	for (const auto& dep: set.images)
