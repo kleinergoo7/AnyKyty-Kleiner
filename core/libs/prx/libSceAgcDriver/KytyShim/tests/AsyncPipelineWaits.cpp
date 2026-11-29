@@ -29,13 +29,16 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -118,6 +121,20 @@ struct PipelineCacheTestAccess {
 	static bool CompileGraphics(PipelineCache& cache, PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                            const std::array<const ShaderModule*, 4>& stages) {
 		return cache.CompileGraphicsPipeline(pipeline, key, stages);
+	}
+	static void StartStartupJobs(PipelineCache& cache, std::span<const ShaderModule* const> modules) {
+		for (const auto* module: modules) cache.m_restore_jobs.push_back({.compute = true, .module = module});
+		cache.m_manifest_warm = true;
+		cache.m_async_handoff = true;
+		cache.StartManifestWorkers();
+	}
+	static bool ComputePending(PipelineCache& cache, uint64_t id) {
+		std::lock_guard lock(cache.m_async_mutex);
+		return cache.m_async_pending_compute.contains(id);
+	}
+	static std::pair<uint32_t, uint32_t> StartupJobs(const PipelineCache& cache) {
+		const auto backlog = cache.GetManifestBacklog();
+		return {backlog.startup_done, backlog.startup_total};
 	}
 };
 
@@ -228,6 +245,60 @@ VKAPI_ATTR VkResult VKAPI_CALL GatedCreateGraphicsPipelines(VkDevice device, VkP
                                                             VkPipeline*                         pipelines) {
 	g_graphics_gate.Pass();
 	return g_create_graphics_pipelines(device, cache, count, infos, allocator, pipelines);
+}
+
+struct StartupGate {
+	std::mutex                         mutex;
+	std::condition_variable            changed;
+	std::unordered_set<VkShaderModule> held;
+	std::unordered_set<VkShaderModule> entered;
+	std::unordered_set<VkShaderModule> created;
+	bool                               open = true;
+
+	void Close(std::initializer_list<VkShaderModule> modules) {
+		std::lock_guard lock(mutex);
+		held    = modules;
+		entered.clear();
+		created.clear();
+		open = false;
+	}
+	void Open() {
+		{
+			std::lock_guard lock(mutex);
+			open = true;
+		}
+		changed.notify_all();
+	}
+	bool WaitEntered(size_t count) {
+		std::unique_lock lock(mutex);
+		return changed.wait_for(lock, Woken, [&] { return entered.size() >= count; });
+	}
+	bool Created(VkShaderModule module) {
+		std::lock_guard lock(mutex);
+		return created.contains(module);
+	}
+};
+
+StartupGate g_startup_gate;
+
+VKAPI_ATTR VkResult VKAPI_CALL StartupGatedCreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                                  const VkComputePipelineCreateInfo* infos,
+                                                                  const VkAllocationCallbacks*       allocator,
+                                                                  VkPipeline*                        pipelines) {
+	{
+		std::unique_lock lock(g_startup_gate.mutex);
+		for (uint32_t i = 0; i < count; ++i) {
+			const auto module = infos[i].stage.module;
+			if (g_startup_gate.held.contains(module)) {
+				g_startup_gate.entered.insert(module);
+				g_startup_gate.changed.notify_all();
+				g_startup_gate.changed.wait(lock, [] { return g_startup_gate.open; });
+			}
+			g_startup_gate.created.insert(module);
+		}
+	}
+	g_startup_gate.changed.notify_all();
+	return g_gate.real(device, cache, count, infos, allocator, pipelines);
 }
 
 void SetGate(bool open) {
@@ -744,6 +815,87 @@ void SyncCompilesRunTogether(GraphicContext& graphics, const std::vector<uint32_
 	std::printf("%s: graphics and compute compiled together; cancellation woke both in %.1f ms\n", Name, woken_ms);
 }
 
+void StartupJobsYieldToTheTitle(GraphicContext& graphics, const std::vector<uint32_t>& code, uint32_t later) {
+	NoImageHeap   heap;
+	const Module  first(graphics, code, 0xa5c0010u);
+	const Module  second(graphics, code, 0xa5c0011u);
+	const Module  waiting(graphics, code, 0xa5c0012u);
+	const Module  queued(graphics, code, 0xa5c0013u);
+	std::vector<std::unique_ptr<Module>> behind;
+	for (uint32_t i = 0; i < later; ++i) behind.push_back(std::make_unique<Module>(graphics, code, 0xa5c1000u + i));
+	std::vector<const ShaderModule*> jobs {&first.module, &second.module, &waiting.module, &queued.module};
+	for (const auto& module: behind) jobs.push_back(&module->module);
+	const auto    count = static_cast<uint32_t>(jobs.size());
+	PipelineCache cache(graphics, &heap, {}, true, 1, 3);
+	const auto    handle = [](const Module& module) { return static_cast<VkShaderModule>(module.module.module); };
+	struct Restore {
+		PFN_vkCreateComputePipelines previous = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
+		Restore(const Restore&)            = delete;
+		Restore& operator=(const Restore&) = delete;
+		Restore() { VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = StartupGatedCreateComputePipelines; }
+		~Restore() {
+			g_startup_gate.Open();
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = previous;
+		}
+	};
+	g_startup_gate.Close({handle(first), handle(second)});
+	const Restore restore;
+	auto          slot = Access::HoldCompilationSlot(cache);
+	Require(static_cast<bool>(slot), "the title could not take a compilation slot");
+	Access::StartStartupJobs(cache, jobs);
+	Require(g_startup_gate.WaitEntered(2), "two startup jobs did not reach the driver");
+	const auto pending_until = std::chrono::steady_clock::now() + Woken;
+	while (!Access::ComputePending(cache, waiting.module.id) && std::chrono::steady_clock::now() < pending_until) {
+		std::this_thread::sleep_for(1ms);
+	}
+	Require(Access::ComputePending(cache, waiting.module.id), "the third startup job was not claimed by its worker");
+
+	uint32_t   done = 0, total = 0;
+	bool       paused   = false;
+	const auto released = std::chrono::steady_clock::now();
+	Check(cache.WaitForStartupManifest(250ms, done, total, paused), "the title waited for the startup jobs");
+	const auto release_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - released).count();
+	Check(release_ms < 100.0, "the title waited " + std::to_string(release_ms) + " ms for the startup jobs");
+	Check(total == count && done < total, "the startup jobs were still pending when the title started");
+
+	const auto asked        = std::chrono::steady_clock::now();
+	auto       queued_wait  = WaitCompute(cache, queued);
+	const bool queued_ready = queued_wait.wait_for(Woken) == std::future_status::ready;
+	const auto queued_ms    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
+	Check(queued_ready, "a dispatch waited for the startup jobs ahead of its pipeline");
+	if (queued_ready) Check(queued_wait.get().pipeline != nullptr, "the dispatch received no pipeline");
+	Check(g_startup_gate.Created(handle(queued)), "the queued startup pipeline was not created for the dispatch");
+
+	const auto handed        = std::chrono::steady_clock::now();
+	auto       waiting_wait  = WaitCompute(cache, waiting);
+	const bool waiting_ready = waiting_wait.wait_for(Woken) == std::future_status::ready;
+	const auto waiting_ms    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - handed).count();
+	Check(waiting_ready, "a dispatch waited for the compilation slot its startup job was queued for");
+	if (waiting_ready) Check(waiting_wait.get().pipeline != nullptr, "the dispatch received no pipeline for the handed job");
+	Check(g_startup_gate.Created(handle(waiting)), "the handed startup pipeline was not created for the dispatch");
+
+	Check(Access::ComputePending(cache, first.module.id) && Access::ComputePending(cache, second.module.id),
+	      "the unrelated startup jobs finished before the dispatches were served");
+	Check(!g_startup_gate.Created(handle(first)) && !g_startup_gate.Created(handle(second)),
+	      "the unrelated startup jobs left the driver before the dispatches were served");
+	Check(Access::StartupJobs(cache).first < count, "the startup jobs finished before the dispatches were served");
+
+	slot.Reset();
+	g_startup_gate.Open();
+	const auto finish_until = std::chrono::steady_clock::now() + Woken;
+	auto       progress     = Access::StartupJobs(cache);
+	while ((progress.second != 0 || progress.first != count) && std::chrono::steady_clock::now() < finish_until) {
+		std::this_thread::sleep_for(1ms);
+		progress = Access::StartupJobs(cache);
+	}
+	Check(progress.second == 0 && progress.first == count,
+	      "the startup jobs did not all finish in the background (" + std::to_string(progress.first) + " of " +
+	          std::to_string(count) + " done)");
+	std::printf("%s: the title started after %.1f ms with %u of %u startup jobs done; a queued pipeline came in %.1f ms "
+	            "and one waiting for a compilation slot in %.1f ms while two unrelated jobs stayed in the driver\n",
+	            Name, release_ms, done, total, queued_ms, waiting_ms);
+}
+
 void SaveDriverCache(PipelineCache& cache, GraphicContext& graphics) {
 	const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
 	const auto root = std::filesystem::temp_directory_path() / ("kyty_driver_cache_" + std::to_string(stamp));
@@ -799,6 +951,8 @@ int Run(GraphicContext& graphics) {
 	CancelWakesWorkerWaits(graphics, code);
 	CancelWakesTranslationWait(graphics);
 	SyncCompilesRunTogether(graphics, code);
+	StartupJobsYieldToTheTitle(graphics, code, 0);
+	StartupJobsYieldToTheTitle(graphics, code, 64);
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;

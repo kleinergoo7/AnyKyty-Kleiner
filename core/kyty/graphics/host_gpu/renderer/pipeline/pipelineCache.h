@@ -1133,6 +1133,9 @@ private:
 	bool ScanGameFiles(const std::stop_token&                                          stop,
 	                   const std::function<void(uint64_t, std::span<const uint32_t>)>& append);
 	void ManifestWorker(const std::stop_token& stop, bool allow_large);
+	void StartManifestWorkers();
+	void WantManifestGraphics(const GraphicsPipelineKey& key);
+	void WantManifestCompute(uint64_t module_id);
 	std::pair<uint32_t, uint32_t> AddManifestRecords(PipelineManifest& loaded);
 	void ReloadSharedManifest();
 	void BuildManifestModule(uint32_t index, std::span<const uint32_t> code,

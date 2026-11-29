@@ -2,11 +2,15 @@
 #include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -148,6 +152,168 @@ void MemoryAdmission() {
 	admission.Close();
 	Check(!admission.Admit(low + 41s, 1, false, first, low + 41s) && admission.LastRefusal() == ManifestAdmission::Refusal::Closed,
 	      "a closed admission takes no new work");
+}
+
+void TitleJobsDoNotWaitForStartupJobs() {
+	constexpr uint64_t GiB = ManifestAdmission::GiB;
+	const auto now = ManifestAdmission::Clock::time_point {};
+	const auto id  = std::this_thread::get_id();
+	const ManifestAdmissionSample idle {.total = 60 * GiB, .available = 50 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32};
+
+	ManifestAdmission slots(3, nullptr);
+	slots.Sample(now, idle);
+	std::vector<uint64_t> startup;
+	while (const auto ticket = slots.Admit(now, 1, true, id, now)) startup.push_back(*ticket);
+	Check(startup.size() == 3 && slots.LastRefusal() == ManifestAdmission::Refusal::Limit,
+	      "startup jobs fill every compilation slot");
+	std::vector<uint64_t> title;
+	while (const auto ticket = slots.AdmitForeground(now, 1, true, id, now)) title.push_back(*ticket);
+	Check(title.size() == 3, "the title's compilations start while startup jobs hold every slot");
+	Check(slots.LastRefusal() == ManifestAdmission::Refusal::Limit && slots.ForegroundRunning() == 3 && slots.Running() == 6,
+	      "the title's compilations keep the limit among themselves");
+	Check(!slots.Admit(now, 1, true, id, now), "a startup job still waits for a slot");
+	for (const auto ticket: title) slots.Finish(ticket);
+	slots.Finish(startup.back());
+	startup.pop_back();
+	slots.NoteForegroundWaiting(true);
+	Check(slots.ForegroundWaiting() == 1, "the waiting compilation of the title is counted");
+	Check(!slots.Admit(now, 1, true, id, now) && slots.LastRefusal() == ManifestAdmission::Refusal::Limit,
+	      "a free slot is kept for the title while one of its compilations waits");
+	slots.NoteForegroundWaiting(false);
+	const auto resumed = slots.Admit(now, 1, true, id, now);
+	Check(resumed.has_value() && slots.ForegroundWaiting() == 0, "startup jobs resume when the title waits for nothing");
+	startup.push_back(*resumed);
+	for (const auto ticket: startup) slots.Finish(ticket);
+	Check(slots.Running() == 0 && slots.ForegroundRunning() == 0, "every compilation finished");
+
+	ManifestAdmission cpus(8, nullptr);
+	cpus.Sample(now, idle);
+	std::vector<uint64_t> running;
+	for (int i = 0; i < 3; ++i) running.push_back(*cpus.Admit(now, 1, true, id, now));
+	cpus.Sample(now + 1s, {.total = 60 * GiB, .available = 50 * GiB, .process = GiB, .busy_cpus = 30.0, .cpus = 32});
+	Check(cpus.CpuCap() == 4, "threads busy elsewhere leave four CPUs");
+	running.push_back(*cpus.Admit(now + 1s, 1, true, id, now + 1s));
+	Check(!cpus.Admit(now + 1s, 1, true, id, now + 1s) && cpus.LastRefusal() == ManifestAdmission::Refusal::Cpu,
+	      "startup jobs wait for a free CPU");
+	for (int i = 0; i < 4; ++i) {
+		const auto ticket = cpus.AdmitForeground(now + 1s, 1, true, id, now + 1s);
+		Check(ticket.has_value(), "startup jobs do not take the CPUs of the title's compilations");
+		running.push_back(*ticket);
+	}
+	Check(!cpus.AdmitForeground(now + 1s, 1, true, id, now + 1s) && cpus.LastRefusal() == ManifestAdmission::Refusal::Cpu,
+	      "the title's compilations respect the CPU cap among themselves");
+	for (const auto ticket: running) cpus.Finish(ticket);
+
+	ManifestAdmission memory(8, nullptr);
+	memory.Sample(now, {.total = 60 * GiB, .available = 2 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	Check(!memory.AdmitForeground(now, 150'000, true, id, now) && memory.LastRefusal() == ManifestAdmission::Refusal::Memory,
+	      "the title's compilations still respect the memory reserve");
+}
+
+void DriverCompilationsCappedWhileTitleRuns() {
+	constexpr uint64_t GiB   = ManifestAdmission::GiB;
+	constexpr size_t   Large = 455'000;
+	constexpr size_t   Small = 20'000;
+	const auto now = ManifestAdmission::Clock::time_point {};
+	const auto id  = std::this_thread::get_id();
+	ManifestAdmission admission(16, nullptr);
+	admission.Sample(now, {.total = 512 * GiB, .available = 400 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	std::vector<uint64_t> running;
+	while (const auto ticket = admission.Admit(now, Large, true, id, now)) running.push_back(*ticket);
+	Check(running.size() == 16, "before the title starts, every worker compiles a large pipeline in the driver");
+	for (const auto ticket: running) admission.Finish(ticket);
+	running.clear();
+
+	admission.SetPlaying(true);
+	running.push_back(*admission.Admit(now, Large, true, id, now));
+	const auto second = admission.Admit(now, Large, true, id, now);
+	Check(second.has_value(), "two large driver compilations run in the background while the title runs");
+	running.push_back(*second);
+	Check(!admission.Admit(now, Large, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "a third large driver compilation waits while the title runs");
+	const auto small = admission.Admit(now, Small, true, id, now);
+	Check(small.has_value(), "a small driver compilation fits beside two large ones");
+	running.push_back(*small);
+	const auto light = admission.Admit(now, 100'000, false, id, now);
+	Check(light.has_value(), "translations are not driver compilations");
+	running.push_back(*light);
+	const auto fourth = admission.Admit(now, Small, true, id, now);
+	Check(fourth.has_value(), "a fourth small driver compilation still fits the word budget");
+	running.push_back(*fourth);
+	Check(!admission.Admit(now, 1, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "at most four background driver compilations run while the title runs");
+	const auto title = admission.AdmitForeground(now, Large, true, id, now);
+	Check(title.has_value(), "a pipeline the title waits for is not held back by the background cap");
+	running.push_back(*title);
+	for (const auto ticket: running) admission.Finish(ticket);
+	running.clear();
+
+	const auto lone = admission.Admit(now, 1'200'000, true, id, now);
+	Check(lone.has_value(), "a driver compilation larger than the budget still runs alone");
+	Check(!admission.Admit(now, Small, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "nothing joins a compilation that fills the budget");
+	admission.Finish(*lone);
+}
+
+void HandoffRules() {
+	ManifestHandoff<uint64_t> handoff;
+	Check(!handoff.Want(7), "a job no worker holds cannot be handed over");
+	Check(handoff.Admitting() == 0, "wanting a job leaves nothing behind");
+	handoff.Begin(7);
+	Check(!handoff.Handed(7), "a claimed job stays with its worker");
+	Check(handoff.Want(7) && handoff.Handed(7), "a draw takes the job over");
+	Check(!handoff.Want(7), "a job is handed over once");
+	Check(handoff.End(7) && handoff.Admitting() == 0, "the worker sees the hand-over and forgets the job");
+	handoff.Begin(8);
+	Check(!handoff.End(8), "a job nobody wanted stays with its worker");
+	Check(!handoff.Want(8), "a finished job cannot be handed over");
+}
+
+void HandoffSkipsTheQueue() {
+	constexpr uint64_t GiB = ManifestAdmission::GiB;
+	const auto start = ManifestAdmission::Clock::now();
+	ManifestAdmission admission(2, nullptr);
+	admission.Sample(start, {.total = 60 * GiB, .available = 50 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	std::mutex                mutex;
+	std::condition_variable   changed;
+	ManifestHandoff<uint64_t> handoff;
+	uint64_t                  epoch = 0;
+	const auto first  = admission.Admit(start, 1, true, std::this_thread::get_id(), start);
+	const auto second = admission.Admit(start, 1, true, std::this_thread::get_id(), start);
+	Check(first && second, "two unrelated startup jobs hold both slots");
+	constexpr uint64_t Wanted = 42;
+	{
+		std::scoped_lock lock(mutex);
+		handoff.Begin(Wanted);
+	}
+	bool                    handed = false;
+	std::optional<uint64_t> ticket;
+	std::thread             worker([&] {
+		std::unique_lock lock(mutex);
+		const auto since = ManifestAdmission::Clock::now();
+		while (!handoff.Handed(Wanted)) {
+			ticket = admission.Admit(ManifestAdmission::Clock::now(), 1, true, std::this_thread::get_id(), since);
+			if (ticket) break;
+			const auto seen = epoch;
+			changed.wait_for(lock, 30s, [&] { return epoch != seen; });
+		}
+		handed = handoff.End(Wanted) && !ticket;
+	});
+	std::this_thread::sleep_for(50ms);
+	const auto wanted = ManifestAdmission::Clock::now();
+	{
+		std::scoped_lock lock(mutex);
+		Check(handoff.Want(Wanted), "the draw finds the job waiting for a slot");
+		++epoch;
+	}
+	changed.notify_all();
+	worker.join();
+	const auto waited = ManifestAdmission::Clock::now() - wanted;
+	Check(handed && !ticket, "the worker gives the job to the draw instead of waiting for a slot");
+	Check(waited < 5s, "the hand-over does not wait for the unrelated jobs to finish");
+	Check(admission.Running() == 2, "the unrelated jobs keep running");
+	admission.Finish(*first);
+	admission.Finish(*second);
 }
 
 void DriverCheckpointAdmission() {
@@ -500,6 +666,10 @@ int main() {
 	ModuleScheduling();
 	VideoWait();
 	MemoryAdmission();
+	TitleJobsDoNotWaitForStartupJobs();
+	DriverCompilationsCappedWhileTitleRuns();
+	HandoffRules();
+	HandoffSkipsTheQueue();
 	DriverCheckpointAdmission();
 	OptimizationAdmission();
 	CpuAdmission();

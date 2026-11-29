@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -144,6 +145,34 @@ inline ManifestPipelineChange SettleManifestStage(uint8_t& missing, ManifestStag
 [[nodiscard]] inline bool ManifestPipelineUnresolved(uint8_t missing) {
 	return missing != 0 && missing != ManifestPipelineSkipped;
 }
+
+template <class Key, class Hash = std::hash<Key>>
+class ManifestHandoff {
+public:
+	void Begin(const Key& key) { m_admitting.insert_or_assign(key, false); }
+
+	bool Want(const Key& key) {
+		const auto found = m_admitting.find(key);
+		if (found == m_admitting.end() || found->second) return false;
+		found->second = true;
+		return true;
+	}
+
+	[[nodiscard]] bool Handed(const Key& key) const {
+		const auto found = m_admitting.find(key);
+		return found != m_admitting.end() && found->second;
+	}
+
+	bool End(const Key& key) {
+		const auto node = m_admitting.extract(key);
+		return !node.empty() && node.mapped();
+	}
+
+	[[nodiscard]] std::size_t Admitting() const { return m_admitting.size(); }
+
+private:
+	std::unordered_map<Key, bool, Hash> m_admitting;
+};
 
 struct ManifestStartupWait {
 	using Clock = std::chrono::steady_clock;

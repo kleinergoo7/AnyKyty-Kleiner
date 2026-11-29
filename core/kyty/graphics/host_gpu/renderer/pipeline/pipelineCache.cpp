@@ -4684,6 +4684,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				stall.emplace(*this);
 #endif
 			}
+			if (m_manifest_warm) WantManifestGraphics(key);
 			WaitGraphicsPipeline(lock, key, std::nullopt);
 		}
 	}
@@ -4985,6 +4986,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComput
 #endif
 		if (!m_async_ready_compute.contains(module.id)) {
 			if (m_async_pending_compute.contains(module.id)) {
+				if (m_manifest_warm) WantManifestCompute(module.id);
 				return nullptr;
 			}
 			if (m_async_asked_compute.insert(module.id).second) {
@@ -5058,6 +5060,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				stall.emplace(*this);
 #endif
 			}
+			if (m_manifest_warm) WantManifestCompute(module.id);
 			m_async_finished.wait(lock, [&] {
 				return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_compute.contains(module.id);
 			});

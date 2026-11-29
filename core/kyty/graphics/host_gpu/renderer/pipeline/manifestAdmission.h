@@ -49,8 +49,10 @@ public:
 	static constexpr auto     LoneWait          = std::chrono::seconds(30);
 	static constexpr auto     StarveWait        = std::chrono::seconds(60);
 	static constexpr auto     ReservationLife   = std::chrono::seconds(2);
+	static constexpr uint32_t PlayingDriverJobs  = 4;
+	static constexpr uint64_t PlayingDriverWords = 1'000'000;
 
-	enum class Refusal { None, Limit, Cpu, Memory, Closed };
+	enum class Refusal { None, Limit, Cpu, Memory, Closed, Driver };
 
 	using ThreadBytes = std::optional<uint64_t> (*)(int thread);
 
@@ -94,6 +96,19 @@ public:
 	}
 
 	void SetLimit(uint32_t limit) { m_limit = std::max(1u, limit); }
+	void SetPlaying(bool playing) { m_playing = playing; }
+	[[nodiscard]] bool Playing() const { return m_playing; }
+
+	[[nodiscard]] bool DriverFits(size_t words) const {
+		uint32_t running = 0;
+		uint64_t busy    = 0;
+		for (const auto& job: m_jobs | std::views::values) {
+			if (!job.driver) continue;
+			++running;
+			busy += job.words;
+		}
+		return running == 0 || (running < PlayingDriverJobs && busy + words <= PlayingDriverWords);
+	}
 	void Close() { m_closed = true; }
 
 	void Sample(Clock::time_point now, const ManifestAdmissionSample& sample) {
@@ -118,15 +133,21 @@ public:
 
 	[[nodiscard]] std::optional<uint64_t> Admit(Clock::time_point now, size_t words, bool driver, std::thread::id caller,
 	                                            Clock::time_point waiting_since, int thread = CurrentThread()) {
-		const auto estimate = Estimate(words, driver);
-		m_refusal           = Decide(now, estimate, caller, waiting_since);
-		if (m_refusal != Refusal::None) return std::nullopt;
-		if (m_reservation && m_reservation->caller == caller) m_reservation.reset();
-		const auto ticket = ++m_next_ticket;
-		Job        job {.estimate = estimate, .words = words, .driver = driver, .start = now, .thread = thread};
-		if (m_thread_bytes != nullptr && thread > 0) job.thread_start = m_thread_bytes(thread);
-		m_jobs.emplace(ticket, job);
-		return ticket;
+		return AdmitAs(now, words, driver, caller, waiting_since, thread, false);
+	}
+
+	[[nodiscard]] std::optional<uint64_t> AdmitForeground(Clock::time_point now, size_t words, bool driver,
+	                                                      std::thread::id caller, Clock::time_point waiting_since,
+	                                                      int thread = CurrentThread()) {
+		return AdmitAs(now, words, driver, caller, waiting_since, thread, true);
+	}
+
+	void NoteForegroundWaiting(bool waiting) {
+		if (waiting) {
+			++m_foreground_waiting;
+		} else if (m_foreground_waiting != 0) {
+			--m_foreground_waiting;
+		}
 	}
 
 	[[nodiscard]] std::optional<uint64_t> AdmitOptimization(Clock::time_point now, size_t words) {
@@ -142,6 +163,7 @@ public:
 		if (found == m_jobs.end()) return;
 		const auto job = found->second;
 		m_jobs.erase(found);
+		if (job.foreground) --m_foreground_jobs;
 		if (m_jobs.empty()) m_baseline = std::min(m_baseline, m_sample.process);
 		(job.driver ? m_finished_driver : m_finished_light)++;
 		if (job.samples == 0) return;
@@ -214,6 +236,8 @@ public:
 
 	[[nodiscard]] double OtherBusyCpus() const { return m_others; }
 	[[nodiscard]] uint32_t Running() const { return static_cast<uint32_t>(m_jobs.size()); }
+	[[nodiscard]] uint32_t ForegroundRunning() const { return m_foreground_jobs; }
+	[[nodiscard]] uint32_t ForegroundWaiting() const { return m_foreground_waiting; }
 	[[nodiscard]] uint32_t Limit() const { return m_limit; }
 	[[nodiscard]] Refusal LastRefusal() const { return m_refusal; }
 	[[nodiscard]] bool MemoryBlocked() const { return m_refusal == Refusal::Memory; }
@@ -238,6 +262,7 @@ private:
 		uint64_t                estimate = 0;
 		size_t                  words    = 0;
 		bool                    driver   = false;
+		bool                    foreground = false;
 		Clock::time_point       start;
 		int                     thread = 0;
 		std::optional<uint64_t> thread_start {};
@@ -261,12 +286,36 @@ private:
 		Clock::time_point seen;
 	};
 
-	Refusal Decide(Clock::time_point now, uint64_t estimate, std::thread::id caller, Clock::time_point waiting_since) {
+	[[nodiscard]] std::optional<uint64_t> AdmitAs(Clock::time_point now, size_t words, bool driver, std::thread::id caller,
+	                                              Clock::time_point waiting_since, int thread, bool foreground) {
+		const auto estimate = Estimate(words, driver);
+		m_refusal           = Decide(now, estimate, caller, waiting_since, foreground);
+		if (m_refusal == Refusal::None && !foreground && driver && m_playing && !DriverFits(words)) {
+			m_refusal = Refusal::Driver;
+		}
+		if (m_refusal != Refusal::None) return std::nullopt;
+		if (m_reservation && m_reservation->caller == caller) m_reservation.reset();
+		const auto ticket = ++m_next_ticket;
+		Job        job {.estimate   = estimate,
+		                .words      = words,
+		                .driver     = driver,
+		                .foreground = foreground,
+		                .start      = now,
+		                .thread     = thread};
+		if (m_thread_bytes != nullptr && thread > 0) job.thread_start = m_thread_bytes(thread);
+		m_jobs.emplace(ticket, job);
+		if (foreground) ++m_foreground_jobs;
+		return ticket;
+	}
+
+	Refusal Decide(Clock::time_point now, uint64_t estimate, std::thread::id caller, Clock::time_point waiting_since,
+	               bool foreground) {
 		if (m_closed) return Refusal::Closed;
 		if (m_reservation && m_reservation->caller == caller) m_reservation->seen = now;
-		if (m_jobs.size() >= m_limit) return Refusal::Limit;
+		const auto running = foreground ? m_foreground_jobs : static_cast<uint32_t>(m_jobs.size());
+		if (running >= m_limit || (!foreground && m_foreground_waiting != 0)) return Refusal::Limit;
 		if (!m_sampled) return Refusal::None;
-		if (m_jobs.size() >= CpuCap()) return Refusal::Cpu;
+		if (running >= CpuCap()) return Refusal::Cpu;
 		const bool other_reserved = m_reservation && m_reservation->caller != caller;
 		const auto reserved       = other_reserved ? static_cast<int64_t>(m_reservation->bytes) : 0;
 		if (static_cast<int64_t>(estimate) + reserved <= Room()) return Refusal::None;
@@ -289,6 +338,9 @@ private:
 	uint64_t                               m_baseline = 0;
 	double                                 m_others   = 0.0;
 	std::unordered_map<uint64_t, Job>      m_jobs;
+	bool                                   m_playing            = false;
+	uint32_t                               m_foreground_jobs    = 0;
+	uint32_t                               m_foreground_waiting = 0;
 	uint64_t                               m_next_ticket = 0;
 	std::optional<Reservation>             m_reservation;
 	Refusal                                m_refusal       = Refusal::None;
