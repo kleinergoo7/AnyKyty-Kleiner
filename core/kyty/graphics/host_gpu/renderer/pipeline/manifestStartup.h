@@ -15,6 +15,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -146,32 +147,30 @@ inline ManifestPipelineChange SettleManifestStage(uint8_t& missing, ManifestStag
 	return missing != 0 && missing != ManifestPipelineSkipped;
 }
 
+enum class ManifestWant { Unknown, Held, Promoted };
+
 template <class Key, class Hash = std::hash<Key>>
-class ManifestHandoff {
+class ManifestPromotion {
 public:
-	void Begin(const Key& key) { m_admitting.insert_or_assign(key, false); }
+	void Begin(const Key& key) { m_held.insert_or_assign(key, false); }
 
-	bool Want(const Key& key) {
-		const auto found = m_admitting.find(key);
-		if (found == m_admitting.end() || found->second) return false;
-		found->second = true;
-		return true;
+	ManifestWant Ask(const Key& key) {
+		const auto found = m_held.find(key);
+		if (found == m_held.end()) return ManifestWant::Unknown;
+		return std::exchange(found->second, true) ? ManifestWant::Held : ManifestWant::Promoted;
 	}
 
-	[[nodiscard]] bool Handed(const Key& key) const {
-		const auto found = m_admitting.find(key);
-		return found != m_admitting.end() && found->second;
+	[[nodiscard]] bool Wanted(const Key& key) const {
+		const auto found = m_held.find(key);
+		return found != m_held.end() && found->second;
 	}
 
-	bool End(const Key& key) {
-		const auto node = m_admitting.extract(key);
-		return !node.empty() && node.mapped();
-	}
+	void End(const Key& key) { m_held.erase(key); }
 
-	[[nodiscard]] std::size_t Admitting() const { return m_admitting.size(); }
+	[[nodiscard]] std::size_t Held() const { return m_held.size(); }
 
 private:
-	std::unordered_map<Key, bool, Hash> m_admitting;
+	std::unordered_map<Key, bool, Hash> m_held;
 };
 
 struct ManifestStartupWait {

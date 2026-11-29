@@ -237,13 +237,15 @@ void DriverCompilationsCappedWhileTitleRuns() {
 	const auto light = admission.Admit(now, 100'000, false, id, now);
 	Check(light.has_value(), "translations are not driver compilations");
 	running.push_back(*light);
-	const auto fourth = admission.Admit(now, Small, true, id, now);
-	Check(fourth.has_value(), "a fourth small driver compilation still fits the word budget");
-	running.push_back(*fourth);
-	Check(!admission.Admit(now, 1, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
-	      "at most four background driver compilations run while the title runs");
+	Check(!admission.Admit(now, Small, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "the background keeps the last driver slot free for a pipeline the title waits for");
+	const auto promoted = admission.AdmitPromoted(now, Small, true, id, now);
+	Check(promoted.has_value(), "a promoted startup pipeline takes the slot the background keeps free");
+	running.push_back(*promoted);
+	Check(!admission.AdmitPromoted(now, Small, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "a promoted startup pipeline does not exceed four driver compilations");
 	const auto title = admission.AdmitForeground(now, Large, true, id, now);
-	Check(title.has_value(), "a pipeline the title waits for is not held back by the background cap");
+	Check(title.has_value(), "a compilation of the title itself is not held back by the background cap");
 	running.push_back(*title);
 	for (const auto ticket: running) admission.Finish(ticket);
 	running.clear();
@@ -252,68 +254,118 @@ void DriverCompilationsCappedWhileTitleRuns() {
 	Check(lone.has_value(), "a driver compilation larger than the budget still runs alone");
 	Check(!admission.Admit(now, Small, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
 	      "nothing joins a compilation that fills the budget");
+	Check(!admission.AdmitPromoted(now, Small, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "a promoted startup pipeline does not join a compilation that fills the budget either");
 	admission.Finish(*lone);
 }
 
-void HandoffRules() {
-	ManifestHandoff<uint64_t> handoff;
-	Check(!handoff.Want(7), "a job no worker holds cannot be handed over");
-	Check(handoff.Admitting() == 0, "wanting a job leaves nothing behind");
-	handoff.Begin(7);
-	Check(!handoff.Handed(7), "a claimed job stays with its worker");
-	Check(handoff.Want(7) && handoff.Handed(7), "a draw takes the job over");
-	Check(!handoff.Want(7), "a job is handed over once");
-	Check(handoff.End(7) && handoff.Admitting() == 0, "the worker sees the hand-over and forgets the job");
-	handoff.Begin(8);
-	Check(!handoff.End(8), "a job nobody wanted stays with its worker");
-	Check(!handoff.Want(8), "a finished job cannot be handed over");
+void PromotedJobsKeepTheCap() {
+	constexpr uint64_t GiB   = ManifestAdmission::GiB;
+	constexpr size_t   Large = 455'000;
+	constexpr size_t   Small = 20'000;
+	const auto now = ManifestAdmission::Clock::time_point {};
+	const auto id  = std::this_thread::get_id();
+	ManifestAdmission admission(16, nullptr);
+	admission.Sample(now, {.total = 512 * GiB, .available = 400 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	admission.SetPlaying(true);
+	std::vector<uint64_t> running {*admission.Admit(now, Large, true, id, now), *admission.Admit(now, Large, true, id, now)};
+	Check(!admission.AdmitPromoted(now, 100'000, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "a promoted startup pipeline respects the word budget of the driver compilations");
+	admission.NotePromotedWaiting(true);
+	Check(admission.PromotedWaiting() == 1, "the waiting promoted pipeline is counted");
+	Check(!admission.Admit(now, Small, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "background driver compilations wait while a promoted pipeline waits for the driver");
+	const auto light = admission.Admit(now, 100'000, false, id, now);
+	Check(light.has_value(), "translations still run while a promoted pipeline waits for the driver");
+	running.push_back(*light);
+	admission.Finish(running.front());
+	running.erase(running.begin());
+	const auto promoted = admission.AdmitPromoted(now, 100'000, true, id, now);
+	Check(promoted.has_value(), "the promoted pipeline takes the first driver room that frees up");
+	running.push_back(*promoted);
+	admission.NotePromotedWaiting(false);
+	const auto background = admission.Admit(now, Small, true, id, now);
+	Check(background.has_value(), "background driver compilations resume once the promoted pipeline started");
+	running.push_back(*background);
+	for (const auto ticket: running) admission.Finish(ticket);
+
+	ManifestAdmission waiting(2, nullptr);
+	waiting.Sample(now, {.total = 512 * GiB, .available = 400 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	waiting.SetPlaying(true);
+	const auto held = waiting.Admit(now, 1, false, id, now);
+	waiting.NoteForegroundWaiting(true);
+	Check(!waiting.Admit(now, Small, true, id, now) && waiting.LastRefusal() == ManifestAdmission::Refusal::Limit,
+	      "a startup job yields a slot to a waiting compilation of the title");
+	const auto first = waiting.AdmitPromoted(now, Small, true, id, now);
+	Check(first.has_value(), "a promoted startup pipeline does not yield to the title's own compilations");
+	waiting.NoteForegroundWaiting(false);
+	waiting.Finish(*held);
+	waiting.Finish(*first);
+	Check(waiting.Running() == 0 && waiting.ForegroundRunning() == 0, "promoted and title jobs are counted together");
 }
 
-void HandoffSkipsTheQueue() {
-	constexpr uint64_t GiB = ManifestAdmission::GiB;
-	const auto start = ManifestAdmission::Clock::now();
-	ManifestAdmission admission(2, nullptr);
-	admission.Sample(start, {.total = 60 * GiB, .available = 50 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
-	std::mutex                mutex;
-	std::condition_variable   changed;
-	ManifestHandoff<uint64_t> handoff;
-	uint64_t                  epoch = 0;
-	const auto first  = admission.Admit(start, 1, true, std::this_thread::get_id(), start);
-	const auto second = admission.Admit(start, 1, true, std::this_thread::get_id(), start);
-	Check(first && second, "two unrelated startup jobs hold both slots");
-	constexpr uint64_t Wanted = 42;
-	{
-		std::scoped_lock lock(mutex);
-		handoff.Begin(Wanted);
-	}
-	bool                    handed = false;
-	std::optional<uint64_t> ticket;
-	std::thread             worker([&] {
-		std::unique_lock lock(mutex);
-		const auto since = ManifestAdmission::Clock::now();
-		while (!handoff.Handed(Wanted)) {
-			ticket = admission.Admit(ManifestAdmission::Clock::now(), 1, true, std::this_thread::get_id(), since);
-			if (ticket) break;
-			const auto seen = epoch;
-			changed.wait_for(lock, 30s, [&] { return epoch != seen; });
-		}
-		handed = handoff.End(Wanted) && !ticket;
-	});
-	std::this_thread::sleep_for(50ms);
-	const auto wanted = ManifestAdmission::Clock::now();
-	{
-		std::scoped_lock lock(mutex);
-		Check(handoff.Want(Wanted), "the draw finds the job waiting for a slot");
-		++epoch;
-	}
-	changed.notify_all();
-	worker.join();
-	const auto waited = ManifestAdmission::Clock::now() - wanted;
-	Check(handed && !ticket, "the worker gives the job to the draw instead of waiting for a slot");
-	Check(waited < 5s, "the hand-over does not wait for the unrelated jobs to finish");
-	Check(admission.Running() == 2, "the unrelated jobs keep running");
-	admission.Finish(*first);
+void LargeDriverJobsAreReserved() {
+	constexpr uint64_t GiB   = ManifestAdmission::GiB;
+	constexpr size_t   Huge  = 1'200'000;
+	constexpr size_t   Large = 455'000;
+	constexpr size_t   Small = 20'000;
+	const auto now   = ManifestAdmission::Clock::time_point {};
+	const auto mine  = std::thread::id {};
+	const auto other = std::this_thread::get_id();
+	ManifestAdmission admission(16, nullptr);
+	admission.Sample(now, {.total = 512 * GiB, .available = 400 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	admission.SetPlaying(true);
+	auto small = admission.Admit(now, Small, true, other, now);
+	Check(small.has_value(), "a small background driver compilation runs");
+	Check(!admission.Admit(now, Huge, true, mine, now) && admission.DriverReserved(),
+	      "a driver compilation larger than the budget reserves the driver while it waits");
+	Check(!admission.Admit(now, Small, true, other, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "smaller compilations do not keep a reserved driver busy");
+	admission.Finish(*small);
+	const auto huge = admission.Admit(now + 1s, Huge, true, mine, now);
+	Check(huge.has_value() && !admission.DriverReserved(), "the large compilation runs once the driver drained");
+	admission.Finish(*huge);
+
+	small = admission.Admit(now, Large, true, other, now);
+	const auto large = admission.Admit(now, Large, true, other, now);
+	Check(small && large, "two large compilations fill the word budget");
+	Check(!admission.Admit(now, Large, true, mine, now) && !admission.DriverReserved(),
+	      "a compilation that fits the budget does not reserve the driver at once");
+	const auto starved = now + ManifestAdmission::DriverStarveWait;
+	Check(!admission.Admit(starved, Large, true, mine, now) && admission.DriverReserved(),
+	      "a compilation kept waiting for the driver reserves it");
+	admission.Finish(*small);
+	Check(!admission.Admit(starved, Small, true, other, starved) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "newer compilations do not overtake the reserved one");
+	const auto reserved = admission.Admit(starved, Large, true, mine, now);
+	Check(reserved.has_value() && !admission.DriverReserved(), "the reserved compilation takes the room that freed up");
+	admission.Finish(*reserved);
+	admission.Finish(*large);
+
+	small = admission.Admit(now, Large, true, other, now);
+	const auto second = admission.Admit(now, Large, true, other, now);
+	Check(!admission.Admit(starved, Large, true, mine, now) && admission.DriverReserved(), "the driver is reserved again");
+	admission.Withdraw(mine);
+	Check(!admission.DriverReserved(), "a compilation that leaves its wait gives the reservation back");
+	Check(!admission.Admit(starved, Large, true, mine, now) && admission.DriverReserved(), "the driver is reserved once more");
+	admission.Sample(starved + ManifestAdmission::ReservationLife + 1s,
+	                 {.total = 512 * GiB, .available = 400 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	Check(!admission.DriverReserved(), "a reservation nobody renews expires");
+	admission.Finish(*small);
 	admission.Finish(*second);
+}
+
+void PromotionRules() {
+	using Promotion = ManifestPromotion<uint64_t>;
+	Promotion promotion;
+	Check(promotion.Ask(7) == ManifestWant::Unknown, "a job no worker holds cannot be promoted");
+	Check(promotion.Held() == 0, "asking for a job leaves nothing behind");
+	promotion.Begin(7);
+	Check(!promotion.Wanted(7), "a claimed job keeps its place until a draw needs it");
+	Check(promotion.Ask(7) == ManifestWant::Promoted && promotion.Wanted(7), "a draw promotes the job");
+	Check(promotion.Ask(7) == ManifestWant::Held && promotion.Wanted(7), "a job is promoted once and stays promoted");
+	promotion.End(7);
+	Check(promotion.Held() == 0 && promotion.Ask(7) == ManifestWant::Unknown, "a finished job is forgotten");
 }
 
 void DriverCheckpointAdmission() {
@@ -668,8 +720,9 @@ int main() {
 	MemoryAdmission();
 	TitleJobsDoNotWaitForStartupJobs();
 	DriverCompilationsCappedWhileTitleRuns();
-	HandoffRules();
-	HandoffSkipsTheQueue();
+	PromotedJobsKeepTheCap();
+	LargeDriverJobsAreReserved();
+	PromotionRules();
 	DriverCheckpointAdmission();
 	OptimizationAdmission();
 	CpuAdmission();

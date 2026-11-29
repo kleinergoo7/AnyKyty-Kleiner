@@ -13,10 +13,16 @@ START = "[kyty-startup] guest_entry monotonic_ns=100"
 DRAW = "[kyty-startup] first_draw monotonic_ns=110"
 
 
-def probe(mode, event, time):
+def probe(mode, event, time, source=None):
     result = {"no_compile": "Success", "compile_required": "PipelineCompileRequired", "unverified": "ErrorUnknown"}[event]
+    origin = f" source={source}" if source else ""
     return (f"[kyty-driver-pipeline] kind=compute variant={VARIANT} mode={mode} "
-            f"event={event} result={result} monotonic_ns={time}")
+            f"event={event} result={result}{origin} monotonic_ns={time}")
+
+
+def build(time, source=None):
+    origin = f" source={source}" if source else ""
+    return f"[kyty-variant] build stage=CS module={VARIANT} spirv_words=5{origin} @{time}"
 
 
 class PrecookAuditTests(unittest.TestCase):
@@ -44,6 +50,25 @@ class PrecookAuditTests(unittest.TestCase):
         self.assertFalse(report["preparation_released_before_guest"])
         self.assertIsNone(report["manifest_release_before_guest"])
 
+    def test_startup_batch_finishing_after_guest_entry(self):
+        released = ("[kyty-startup] guest_released monotonic_ns=101 reason=background elapsed_s=0.01 "
+                    "jobs_finished=0 jobs_total=9")
+        finished = "[kyty-startup] manifest_release monotonic_ns=2000000100 result=ready elapsed_s=2.00 jobs_finished=9 jobs_total=9"
+        background = (probe("create", "compile_required", 130, "startup"), build(131, "startup"))
+        report = self.report(START, released, DRAW, *background, probe("create", "no_compile", 132, "title"), finished)
+        self.assertTrue(report["zero_compilation_observed"])
+        self.assertIsNone(report["manifest_release_before_guest"])
+        self.assertEqual(report["manifest_release"],
+                         dict(monotonic_ns=2000000100, result="ready", finished=9, total=9, after_guest_s=2.0))
+        self.assertEqual(report["guest_released"],
+                         dict(monotonic_ns=101, reason="background", finished=0, total=9, after_guest_s=1e-9))
+        self.assertEqual(report["background_startup_shader_builds"], 1)
+        self.assertEqual(report["background_startup_creates_requiring_compilation"], 1)
+        self.assertEqual(report["guest_driver_probes"], {"compute/create/no_compile": 1})
+        for event in (probe("create", "compile_required", 133, "promoted"), build(134), build(135, "promoted")):
+            with self.subTest(event=event):
+                self.assertFalse(self.report(START, released, DRAW, *background, event, finished)["zero_compilation_observed"])
+
     def test_lookup_miss_differs_from_a_create_requiring_compilation(self):
         allowed = self.report(START, DRAW, probe("lookup", "compile_required", 121), probe("create", "no_compile", 122))
         self.assertTrue(allowed["zero_compilation_observed"])
@@ -54,7 +79,7 @@ class PrecookAuditTests(unittest.TestCase):
 
     def test_window_uses_timestamps_and_checks_shader_builds_skips_and_unverified(self):
         ready = probe("create", "no_compile", 80)
-        build = f"[kyty-variant] build stage=CS module={VARIANT} @125"
+        build = f"[kyty-variant] build stage=CS module={VARIANT} spirv_words=5 @125"
         skip = f"[kyty-startup] runtime_pipeline kind=graphics route=skipped variant={VARIANT} shader={VARIANT} monotonic_ns=126"
         for event in (build, skip, probe("create", "unverified", 127)):
             with self.subTest(event=event):

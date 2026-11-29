@@ -18,6 +18,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -329,7 +330,7 @@ struct PipelineCache::ManifestState {
 	uint32_t                              pipelines_failed = 0;
 	uint32_t                              generic_refused  = 0;
 	uint32_t                              pipelines_skipped = 0;
-	uint32_t                              handed            = 0;
+	uint32_t                              promoted_jobs     = 0;
 	size_t                                restored_graphics = 0;
 	uint32_t                              compute          = 0;
 	uint32_t                              compute_cached   = 0;
@@ -361,8 +362,9 @@ struct PipelineCache::ManifestState {
 	bool startup = false;
 	bool guest_released = false;
 	std::string_view startup_result = "ready";
-	ManifestHandoff<GraphicsPipelineKey, GraphicsPipelineKeyHash> graphics_handoff;
-	ManifestHandoff<uint64_t>                                      compute_handoff;
+	ManifestPromotion<GraphicsPipelineKey, GraphicsPipelineKeyHash> graphics_promotion;
+	ManifestPromotion<uint64_t>                                      compute_promotion;
+	uint32_t                                                         driver_waiting = 0;
 
 	std::optional<ManifestStartupWait> startup_wait;
 	ManifestAdmission                     admission;
@@ -389,14 +391,19 @@ struct PipelineCache::ManifestState {
 		            timestamp, result, Seconds(now - start), startup_done, startup_total);
 	}
 
-	void ReleaseGuest(std::string_view reason) {
-		if (guest_released) return;
-		guest_released = true;
+	void PlayInBackground() {
+		if (admission.Playing()) return;
 		admission.SetPlaying(true);
 		++admission_epoch;
 		admission_changed.notify_all();
-		startup_finished.notify_all();
 		available.notify_all();
+	}
+
+	void ReleaseGuest(std::string_view reason) {
+		if (guest_released) return;
+		guest_released = true;
+		PlayInBackground();
+		startup_finished.notify_all();
 		const auto now = std::chrono::steady_clock::now();
 		const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
 		ManifestLog("[kyty-startup] guest_released monotonic_ns={} reason={} elapsed_s={:.2f} jobs_finished={} jobs_total={}",
@@ -433,9 +440,11 @@ struct PipelineCache::ManifestState {
 		            admission.Running(), admission.Limit(), admission.CpuCap(), admission.OtherBusyCpus(), sample.cpus,
 		            gib(sample.available), gib(sample.total), gib(admission.Reserve()), gib(admission.Committed()),
 		            gib(admission.Usage()), admission.BytesPerWord() / 1024.0, memory_blocked ? ", waiting for memory" : "",
-		            admission.Playing() ? fmt::format(", background driver compilations at most {} and {} SPIR-V words while "
-		                                              "the title runs",
+		            admission.Playing() ? fmt::format(", driver compilations at most {} ({} for startup jobs nobody waits for) and "
+		                                              "{} SPIR-V words while the title runs",
 		                                              ManifestAdmission::PlayingDriverJobs,
+		                                              ManifestAdmission::PlayingDriverJobs -
+		                                                  ManifestAdmission::PromotedDriverJobs,
 		                                              ManifestAdmission::PlayingDriverWords)
 		                                : std::string {},
 		            finished.driver, finished.light, built - modules, created - previous);
@@ -444,31 +453,56 @@ struct PipelineCache::ManifestState {
 	enum class Source { Manifest, Runtime, Optimization };
 
 	CompilationTicket Admit(const std::stop_token& stop, size_t words, bool driver, Source source = Source::Manifest,
-	                        const std::function<bool()>& handed = {}) {
+	                        const std::function<bool()>& wanted = {}) {
 		std::unique_lock lock(mutex);
 		const auto since      = std::chrono::steady_clock::now();
+		const auto caller     = std::this_thread::get_id();
 		const bool foreground = source == Source::Runtime;
+		bool       urgent     = false;
+		bool       parked     = false;
 		if (foreground) admission.NoteForegroundWaiting(true);
-		const auto stop_waiting = [&] {
-			if (!foreground) return;
-			admission.NoteForegroundWaiting(false);
+		const auto unpark = [&] {
+			if (!std::exchange(parked, false)) return;
+			--driver_waiting;
+			available.notify_all();
+		};
+		const auto leave = [&] {
+			if (foreground) admission.NoteForegroundWaiting(false);
+			if (urgent) admission.NotePromotedWaiting(false);
+			unpark();
+			admission.Withdraw(caller);
 			++admission_epoch;
 			admission_changed.notify_all();
 		};
 		while (!stop.stop_requested() && (source != Source::Manifest || !admission_closed)) {
-			if (handed && handed()) break;
+			if (!urgent && wanted && wanted()) {
+				urgent = true;
+				admission.NotePromotedWaiting(true);
+				admission.Withdraw(caller);
+				unpark();
+			}
 			const auto now = std::chrono::steady_clock::now();
 			SampleAdmission(now);
-			const auto caller = std::this_thread::get_id();
 			const auto ticket = source == Source::Optimization ? admission.AdmitOptimization(now, words)
 			                    : foreground ? admission.AdmitForeground(now, words, driver, caller, since)
+			                    : urgent     ? admission.AdmitPromoted(now, words, driver, caller, since)
 			                                 : admission.Admit(now, words, driver, caller, since);
 			if (ticket) {
-				stop_waiting();
+				leave();
+				if (urgent) {
+					++promoted_jobs;
+#if defined(ANYPS5_KYTY)
+					SetPipelineWorkSource(PipelineWorkSource::Promoted);
+#endif
+				}
 				return {this, *ticket};
 			}
 			const auto refusal = admission.LastRefusal();
 			if (refusal == ManifestAdmission::Refusal::Closed) break;
+			if (refusal == ManifestAdmission::Refusal::Driver && !parked && !urgent) {
+				parked = true;
+				++driver_waiting;
+			}
 			if (refusal == ManifestAdmission::Refusal::Memory && source != Source::Optimization) {
 				memory_refused = true;
 				const auto needed = admission.Estimate(words, driver) + ManifestAdmission::LoneMargin;
@@ -483,7 +517,7 @@ struct PipelineCache::ManifestState {
 			const auto epoch = admission_epoch;
 			admission_changed.wait_until(lock, stop, next_admission_sample, [&] { return admission_epoch != epoch; });
 		}
-		stop_waiting();
+		leave();
 		return {};
 	}
 
@@ -544,6 +578,17 @@ struct PipelineCache::ManifestState {
 		}
 	}
 #endif
+
+	void TakeModuleCode(uint32_t index, std::shared_ptr<const std::vector<uint32_t>>& front,
+	                    std::shared_ptr<const std::vector<uint32_t>>& back) {
+		const auto& module = warm_modules[index];
+		for (auto [hash, words]: {std::pair {module.code_hash, &front}, std::pair {module.back_hash, &back}}) {
+			if (hash == 0) continue;
+			auto& entry = code.at(hash);
+			*words      = entry.words;
+			if (--entry.readers == 0) entry.words = nullptr;
+		}
+	}
 
 	void QueueModule(uint32_t index) {
 		const auto& module = warm_modules[index];
@@ -932,8 +977,10 @@ bool PipelineCache::HasStartupPipelineData() {
 void PipelineCache::StartManifestWorkers() {
 	auto&      state   = *m_manifest;
 	const auto workers = ManifestWorkerCount();
+	const bool waits   = Config::StartupWaitSeconds() != 0 && HasStartupPipelineData();
 	{
 		std::scoped_lock lock(state.mutex);
+		if (!waits) state.PlayInBackground();
 		state.startup_total = static_cast<uint32_t>(state.warm_modules.size() + state.warm_pipelines.size() +
 		                                            m_restore_jobs.size());
 		const bool prepare_samplers = !state.sampler_plan_modules.empty();
@@ -950,27 +997,33 @@ void PipelineCache::StartManifestWorkers() {
 	}
 	for (size_t i = 0; i < workers; i++) {
 		state.threads.emplace_back([this, i](const std::stop_token& stop) {
-			ManifestWorker(stop, i < m_large_manifest_workers);
+			ManifestWorker(stop, i < std::max<size_t>(m_large_manifest_workers, 1));
 		});
 	}
 }
 
-void PipelineCache::WantManifestGraphics(const GraphicsPipelineKey& key) {
-	if (m_manifest == nullptr) return;
+bool PipelineCache::WantManifestGraphics(const GraphicsPipelineKey& key) {
+	if (m_manifest == nullptr) return false;
 	auto&            state = *m_manifest;
 	std::scoped_lock lock(state.mutex);
-	if (!state.graphics_handoff.Want(key)) return;
-	++state.admission_epoch;
-	state.admission_changed.notify_all();
+	const auto       want = state.graphics_promotion.Ask(key);
+	if (want == ManifestWant::Promoted) {
+		++state.admission_epoch;
+		state.admission_changed.notify_all();
+	}
+	return want != ManifestWant::Unknown;
 }
 
-void PipelineCache::WantManifestCompute(uint64_t module_id) {
-	if (m_manifest == nullptr) return;
+bool PipelineCache::WantManifestCompute(uint64_t module_id) {
+	if (m_manifest == nullptr) return false;
 	auto&            state = *m_manifest;
 	std::scoped_lock lock(state.mutex);
-	if (!state.compute_handoff.Want(module_id)) return;
-	++state.admission_epoch;
-	state.admission_changed.notify_all();
+	const auto       want = state.compute_promotion.Ask(module_id);
+	if (want == ManifestWant::Promoted) {
+		++state.admission_epoch;
+		state.admission_changed.notify_all();
+	}
+	return want != ManifestWant::Unknown;
 }
 
 void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
@@ -3386,10 +3439,10 @@ void PipelineCache::FinishStartupIfIdle() {
 		ManifestLog("Pipeline manifest: {} modules up to 50000 SPIR-V words built by {:.2f} s",
 		            state.small_built, Seconds(state.last_small - state.start));
 	}
-	if (state.handed != 0) {
-		ManifestLog("Pipeline manifest: {} startup pipelines waiting for a compilation slot were created at once by the "
-		            "draw or dispatch that needed them",
-		            state.handed);
+	if (state.promoted_jobs != 0) {
+		ManifestLog("Pipeline manifest: {} startup pipelines a draw or dispatch waited for were compiled ahead of the "
+		            "other startup jobs",
+		            state.promoted_jobs);
 	}
 }
 
@@ -3434,6 +3487,9 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 		std::optional<AsyncPipelineJob> restore;
 		std::optional<ManifestState::ComputeJob> compute;
 		bool                                     lower = false;
+#if defined(ANYPS5_KYTY)
+		SetPipelineWorkSource(PipelineWorkSource::Startup);
+#endif
 		{
 			std::unique_lock lock(state.mutex);
 			auto module_job = state.module_jobs.end();
@@ -3444,12 +3500,20 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 					return stage == nullptr || stage->spirv_words <= LargeSpirvWords;
 				});
 			};
-			const auto large    = [&] { return allow_large || state.startup; };
+			bool       translate = false;
+			const auto large    = [&] { return allow_large || (state.startup && !state.admission.Playing()); };
 			const auto eligible = [&](auto& jobs, auto small) {
 				return large() ? jobs.begin() : std::ranges::find_if(jobs, small);
 			};
 			if (!state.available.wait(lock, stop, [&] {
 				    if (state.admission_closed) return true;
+				    translate = false;
+				    if (state.admission.Playing() && state.driver_waiting != 0) {
+					    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
+					                                    prefer_large);
+					    translate  = module_job != state.module_jobs.end();
+					    if (translate) return true;
+				    }
 				    if (large() && !state.large_compute.empty()) return true;
 				    const auto restore_eligible = [&](bool library) {
 					    return std::ranges::find_if(m_restore_jobs, [&](const AsyncPipelineJob& job) {
@@ -3470,7 +3534,11 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			    }) || stop.stop_requested() || state.admission_closed) {
 				return;
 			}
-			if (large() && !state.large_compute.empty()) {
+			if (translate) {
+				index = *module_job;
+				state.module_jobs.erase(module_job);
+				state.TakeModuleCode(index, code, back_code);
+			} else if (large() && !state.large_compute.empty()) {
 				compute = state.large_compute.front();
 				state.large_compute.pop_front();
 			} else if (restore_job != m_restore_jobs.end()) {
@@ -3484,23 +3552,10 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				const auto selected = pipeline ? pipeline_job : module_job;
 				index = *selected;
 				jobs.erase(selected);
-				if (!pipeline) {
-					const auto& module = state.warm_modules[index];
-					for (auto [hash, words]: {std::pair {module.code_hash, &code},
-					                          std::pair {module.back_hash, &back_code}}) {
-						if (hash == 0) {
-							continue;
-						}
-						auto& entry = state.code.at(hash);
-						*words      = entry.words;
-						if (--entry.readers == 0) {
-							entry.words = nullptr;
-						}
-					}
-				}
+				if (!pipeline) state.TakeModuleCode(index, code, back_code);
 			}
 			state.running++;
-			lower = !background && state.guest_released;
+			lower = !background && state.admission.Playing();
 		}
 #if defined(ANYPS5_KYTY)
 		if (lower) {
@@ -3895,7 +3950,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 			return;
 		}
 		m_async_pending_graphics.insert(key);
-		state.graphics_handoff.Begin(key);
+		state.graphics_promotion.Begin(key);
 	}
 	const auto start = std::chrono::steady_clock::now();
 	Pipeline   pipeline;
@@ -3908,7 +3963,6 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 #endif
 	size_t words = 0;
 	for (const auto* stage: stages) words += stage != nullptr ? stage->spirv_words : 0;
-	bool       handed = false;
 	const bool ran = RunDroppable(state.dropped, from_assets, stages[0]->info.shader_hash,
 	                              key_hash, what, [&] {
 #if defined(ANYPS5_KYTY)
@@ -3916,13 +3970,13 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		if (cache_hit) return;
 #endif
 		const auto ticket = state.Admit(stop, words, true, ManifestState::Source::Manifest,
-		                                [&] { return state.graphics_handoff.Handed(key); });
+		                                [&] { return state.graphics_promotion.Wanted(key); });
 		admitted          = static_cast<bool>(ticket);
 		if (admitted) CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
 	}) && admitted;
 	{
 		std::scoped_lock lock(state.mutex);
-		handed = state.graphics_handoff.End(key) && !admitted && !cache_hit;
+		state.graphics_promotion.End(key);
 	}
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created) {
@@ -3960,12 +4014,6 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	}
 #endif
 	m_async_finished.notify_all();
-	if (handed) {
-		std::scoped_lock lock(state.mutex);
-		state.pipelines_known++;
-		state.handed++;
-		return;
-	}
 	if (!admitted) return;
 	{
 		const auto elapsed = std::chrono::steady_clock::now() - start;
@@ -4005,25 +4053,24 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		}
 		m_async_pending_compute.insert(module.id);
 		std::scoped_lock manifest_lock(state.mutex);
-		state.compute_handoff.Begin(module.id);
+		state.compute_promotion.Begin(module.id);
 	}
 	const auto start = std::chrono::steady_clock::now();
 	Pipeline   pipeline;
 	const auto what  = fmt::format("compute pipeline {:016x}", module.info.shader_hash);
 	bool cache_hit = false;
 	bool admitted  = true;
-	bool handed    = false;
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
 		cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache);
 		if (cache_hit) return;
 		const auto ticket = state.Admit(stop, module.spirv_words, true, ManifestState::Source::Manifest,
-		                                [&] { return state.compute_handoff.Handed(module.id); });
+		                                [&] { return state.compute_promotion.Wanted(module.id); });
 		admitted          = static_cast<bool>(ticket);
 		if (admitted) CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, ComputePipelineCacheMode::KnownMiss);
 	}) && admitted;
 	{
 		std::scoped_lock lock(state.mutex);
-		handed = state.compute_handoff.End(module.id) && !admitted && !cache_hit;
+		state.compute_promotion.End(module.id);
 	}
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created && !cache_hit) {
@@ -4058,11 +4105,6 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	}
 #endif
 	m_async_finished.notify_all();
-	if (handed) {
-		std::scoped_lock lock(state.mutex);
-		state.handed++;
-		return;
-	}
 	if (!admitted) return;
 	std::scoped_lock lock(state.mutex);
 	state.compute += created && !cache_hit ? 1u : 0u;
@@ -4106,6 +4148,8 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
 	backlog.modules_found     = state.found;
 	backlog.modules_built     = state.built;
 	backlog.pipelines_created = state.pipelines + state.compute;
+	backlog.startup_promoted  = state.promoted_jobs;
+	backlog.background        = state.admission.Playing();
 	return backlog;
 }
 

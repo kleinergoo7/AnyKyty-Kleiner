@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #endif
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -125,8 +126,9 @@ vk::Result CreateAuditedPipeline(const GraphicContext& graphics, const char* kin
 	const bool     lookup     = static_cast<bool>(flags & no_compile);
 	const auto     log        = [&](const char* event, vk::Result result) {
 		Log::WriteToConsoleAndLog(fmt::format(
-		    "[kyty-driver-pipeline] kind={} variant={:016x} mode={} event={} result={} monotonic_ns={}\n",
-		    kind, variant, lookup ? "lookup" : "create", event, vk::to_string(result), SteadyNs()));
+		    "[kyty-driver-pipeline] kind={} variant={:016x} mode={} event={} result={} source={} monotonic_ns={}\n",
+		    kind, variant, lookup ? "lookup" : "create", event, vk::to_string(result), PipelineWorkSourceName(),
+		    SteadyNs()));
 	};
 	if (!graphics.pipeline_cache_lookup_enabled) {
 		log("unverified", vk::Result::eErrorFeatureNotPresent);
