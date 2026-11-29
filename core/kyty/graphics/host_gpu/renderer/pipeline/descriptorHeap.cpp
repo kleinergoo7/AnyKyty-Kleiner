@@ -108,8 +108,8 @@ void DescriptorHeap::CreateRuntimeTableLayout() {
 	vk::DescriptorSetLayoutBindingFlagsCreateInfo flags_info {};
 	flags_info.bindingCount  = 1;
 	flags_info.pBindingFlags = &flags;
-	const vk::DescriptorSetLayoutBinding binding {ShaderRecompiler::IR::RuntimeTableBinding, vk::DescriptorType::eSampledImage,
-	                                              static_cast<uint32_t>(count), vk::ShaderStageFlagBits::eCompute, nullptr};
+	vk::DescriptorSetLayoutBinding binding {ShaderRecompiler::IR::RuntimeTableBinding, vk::DescriptorType::eSampledImage,
+	                                        static_cast<uint32_t>(count), vk::ShaderStageFlagBits::eCompute, nullptr};
 	vk::DescriptorSetLayoutCreateInfo layout_info {};
 	layout_info.pNext        = &flags_info;
 	layout_info.bindingCount = 1;
@@ -119,13 +119,13 @@ void DescriptorHeap::CreateRuntimeTableLayout() {
 	support.pNext = &variable_support;
 	m_graphics.device.getDescriptorSetLayoutSupport(&layout_info, &support);
 	if (support.supported != VK_TRUE || variable_support.maxVariableDescriptorCount < MinRuntimeTableImages) return;
+	binding.descriptorCount = std::min(binding.descriptorCount, variable_support.maxVariableDescriptorCount);
 	EXIT_IF(m_graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_graphics.runtime_table_layout) !=
 	        vk::Result::eSuccess);
 	const vk::DescriptorSetLayoutCreateInfo empty_info {};
 	EXIT_IF(m_graphics.device.createDescriptorSetLayout(&empty_info, nullptr, &m_graphics.empty_set_layout) !=
 	        vk::Result::eSuccess);
-	m_graphics.runtime_table_limit =
-	    static_cast<uint32_t>(std::min<uint64_t>(count, variable_support.maxVariableDescriptorCount));
+	m_graphics.runtime_table_limit = binding.descriptorCount;
 	ShaderRecompiler::IR::SetRuntimeImageTableLimit(m_graphics.runtime_table_limit);
 	LOGF("Run-time image tables: up to %u sampled images per dispatch\n", m_graphics.runtime_table_limit);
 }
@@ -189,9 +189,9 @@ vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors) {
 }
 
 DescriptorHeap::~DescriptorHeap() {
-	if (m_table_pool.pool != nullptr) m_table_pending.emplace_back(m_table_pool, m_master_semaphore.CurrentTick());
+	MemoryTelemetry::Destroy(m_graphics.device, m_table_pool.pool);
 	for (const auto& [pool, tick]: m_table_pending) {
-		m_master_semaphore.Wait(tick);
+		if (tick < m_master_semaphore.CurrentTick()) m_master_semaphore.Wait(tick);
 		MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
 	}
 	for (const auto& pool: m_table_spare) MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
