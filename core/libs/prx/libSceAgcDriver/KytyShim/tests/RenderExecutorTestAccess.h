@@ -15,6 +15,13 @@ struct RenderExecutorTestAccess {
 		return executor.m_table_states.at(&module.info).ring.size();
 	}
 	static size_t TableStates(const RenderExecutor& executor) { return executor.m_table_states.size(); }
+	static bool   RuntimeTablesFit(RenderExecutor& executor, const ShaderStageRuntime& stage) {
+		return executor.RuntimeTablesFit(stage);
+	}
+	static vk::DescriptorSet RuntimeTableSet(const RenderExecutor& executor) { return executor.m_runtime_table_set; }
+	static void              RecreateRuntimeTableImage(RenderExecutor& executor) {
+		if (!executor.m_runtime_table_serials.empty()) executor.m_runtime_table_serials.back() ^= 1u;
+	}
 	static size_t TableStateBytesTotal(const RenderExecutor& executor) {
 		size_t bytes = 0;
 		for (const auto& [program, state]: executor.m_table_states) bytes += RenderExecutor::TableStateBytes(state);

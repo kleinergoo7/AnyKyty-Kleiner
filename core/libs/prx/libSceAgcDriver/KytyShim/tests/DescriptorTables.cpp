@@ -5,6 +5,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "kernel/memory.h"
 #include "prx/libkernel/include/Api.hpp"
@@ -566,6 +567,239 @@ int HeapReplay(bool discovery, bool verify = false) {
 	}
 	if (discovery) CheckHeapDiscovery(gpu.graphics, address, bytes, verify);
 	else CheckHeapExhaustion(gpu.graphics, address, bytes);
+	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");
+	return Finish();
+}
+
+alignas(256) constexpr std::array<uint32_t, 31> RuntimeTableLoop {
+    0xf4080600u, 0xfa000100u, 0x7e080d00u, 0x060808f0u, 0x100808ffu, 0x3c800000u, 0x7e0a02f0u, 0x340c0084u,
+    0x7e100280u, 0x7e120280u, 0x7e140280u, 0x7e160280u, 0xbe830380u, 0xbf0a0203u, 0xbf84000du, 0x8f248503u,
+    0xf40c0200u, 0x48000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00c20004u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u,
+    0x3a14050au, 0x3a16070bu, 0x80038103u, 0xbf82fff1u, 0xe0781000u, 0x80010806u, 0xbf810000u,
+};
+
+alignas(256) std::array<uint32_t, 0x80u>  g_runtime_samplers {};
+alignas(256) std::array<uint32_t, 0x100u> g_runtime_entries {};
+
+struct RefusingHeap final: IR::ImageHeapSource {
+	bool Acquire(const IR::ImageHeapRequest&, IR::ImageHeapView&) override { return false; }
+};
+
+bool ReadRuntimeTable(void*, uint64_t address, std::span<uint32_t> values) {
+	if (address == 0u) return false;
+	std::memcpy(values.data(), reinterpret_cast<const void*>(static_cast<uintptr_t>(address)), values.size_bytes());
+	return true;
+}
+
+void CheckRuntimeTableLayout(GraphicContext& graphics, uint64_t address) {
+	ShaderComputeInputInfo compute;
+	compute.threads_num[0]     = 64u;
+	compute.threads_num[1]     = 1u;
+	compute.threads_num[2]     = 1u;
+	compute.wave_size          = 64u;
+	compute.host_subgroup_size = 64u;
+	compute.thread_ids_num     = 1;
+	g_runtime_samplers.fill(0u);
+	g_runtime_samplers[0x40u] = 0x12u;
+	g_runtime_entries.fill(0u);
+	for (uint32_t entry = 0; entry < 2u; ++entry) {
+		const auto texture = HeapTexture(address + 0x4000u + entry * 0x4000u);
+		std::copy(texture.dwords.begin(), texture.dwords.end(), g_runtime_entries.begin() + entry * 8u);
+	}
+	std::array<uint32_t, 16> user {};
+	const auto samplers = reinterpret_cast<uintptr_t>(g_runtime_samplers.data());
+	const auto entries  = reinterpret_cast<uintptr_t>(g_runtime_entries.data());
+	user[0] = static_cast<uint32_t>(samplers);
+	user[1] = static_cast<uint32_t>(samplers >> 32u);
+	user[2] = 2u;
+	user[4] = static_cast<uint32_t>(entries);
+	user[5] = static_cast<uint32_t>(entries >> 32u);
+	user[6] = 1024u;
+	user[7] = 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u);
+	ShaderRecompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64u;
+	options.shader_hash        = 0x7ab1fu;
+	options.dump_ir            = false;
+	options.user_data          = user;
+	options.input_info.compute = &compute;
+	const auto source     = ShaderRecompiler::PrepareShaderSource(RuntimeTableLoop, options);
+	auto       translated = ShaderRecompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1u || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "run-time table layout: the program reads one image through a table");
+		return;
+	}
+	auto& indirect        = *plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect.table_source = plan.info.buffers.front().source;
+	indirect.table_array  = true;
+	indirect.table_mask   = 0x7fu;
+	indirect.table_offset = 0;
+	translated.program.descriptor_sources = plan.descriptor_sources;
+	IR::SetComputeIndirectFloors(256, 8);
+	RefusingHeap                     heap;
+	const IR::SrtRuntime             runtime {.user_data = user, .read_specialization_memory = ReadRuntimeTable, .image_heap = &heap};
+	IR::ResourceSnapshot             snapshot;
+	IR::ResourceSpecialization       fallback;
+	if (!IR::MaterializeFallbackResources(plan, runtime, snapshot, fallback) || fallback.images.empty() ||
+	    fallback.images[0].table_capacity != IR::RuntimeTableCapacity) {
+		Check(false, "run-time table layout: the fallback reads its table at run time");
+		return;
+	}
+	auto compiled = ShaderRecompiler::CompileProgram(std::move(translated), options, fallback, 0u);
+	ShaderModule module;
+	module.info = std::move(compiled.program).TakeCompiledInfo();
+	vk::ShaderModuleCreateInfo module_info;
+	module_info.codeSize = compiled.spirv.size() * sizeof(uint32_t);
+	module_info.pCode    = compiled.spirv.data();
+	if (graphics.device.createShaderModule(&module_info, nullptr, &module.module) != vk::Result::eSuccess) {
+		Check(false, "run-time table layout: shader module");
+		return;
+	}
+	PipelineCache::Pipeline pipeline;
+	const auto created = CreateComputePipeline(graphics, pipeline, module, nullptr, ComputePipelineCacheMode::Full, nullptr);
+	Check(created == vk::Result::eSuccess && pipeline.pipeline && pipeline.pipeline_layout && pipeline.uses_runtime_tables,
+	      "run-time table layout: the pipeline of a run-time table module gets its three sets");
+	if (pipeline.pipeline) graphics.device.destroyPipeline(pipeline.pipeline);
+	if (pipeline.pipeline_layout) graphics.device.destroyPipelineLayout(pipeline.pipeline_layout);
+	if (pipeline.descriptor_set_layout) graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout);
+	graphics.device.destroyShaderModule(module.module);
+}
+
+void CheckRuntimeTableBindings(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	if (!graphics.runtime_table_layout) {
+		Check(false, "run-time tables: the device announces run-time image tables");
+		return;
+	}
+	CheckRuntimeTableLayout(graphics, address);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto& executor = renderer.GetRenderExecutor();
+	const auto device = graphics.device;
+	IR::ImageResource root;
+	root.resource_class = IR::ImageResourceClass::Sampled;
+	root.numeric_class  = Prospero::TextureNumericClass::Float;
+	root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	root.read           = true;
+	root.table                 = 0;
+	root.table_capacity        = IR::RuntimeTableCapacity;
+	root.descriptor_index      = 0u;
+	root.table_descriptor_base = 0u;
+	const auto kind = *IR::DescriptorBindingForImage(root);
+	ShaderModule module;
+	module.info.stage = ShaderType::Compute;
+	module.info.info.images.push_back(root);
+	module.info.bindings.descriptor_counts[static_cast<size_t>(kind)] = 1u;
+	module.info.bindings.descriptor_mask     = uint64_t {1} << static_cast<size_t>(kind);
+	module.info.bindings.runtime_table_count = 1u;
+	const IR::DescriptorValue null_value {.dword_count = 8u};
+	const auto texture_a = HeapTexture(address + 0x4000u);
+	const auto texture_b = HeapTexture(address + 0x8000u);
+	const auto texture_c = HeapTexture(address + 0xc000u);
+	const auto snapshot  = [&](std::vector<IR::DescriptorValue> slots, uint64_t slots_id) {
+		return IR::ResourceSnapshot {.images       = {null_value},
+		                             .image_tables = {std::make_shared<const IR::ImageTableSnapshot>(
+		                                 IR::ImageTableSnapshot {.slots = std::move(slots), .slots_id = slots_id})}};
+	};
+	const auto ab = snapshot({null_value, texture_a, texture_b}, 7001u);
+	const auto ac = snapshot({null_value, texture_a, texture_c}, 7002u);
+	std::vector<IR::DescriptorValue> many(IR::MaxIndirectDescriptorProbes + 1u, texture_a);
+	many[0]           = null_value;
+	const auto huge   = snapshot(std::move(many), 7003u);
+	const ShaderStageRuntime ab_stage {&module, &ab};
+	const ShaderStageRuntime ac_stage {&module, &ac};
+	const ShaderStageRuntime huge_stage {&module, &huge};
+	Check(RenderExecutorTestAccess::RuntimeTablesFit(executor, ab_stage), "run-time tables: a three-slot table fits");
+	Check(!RenderExecutorTestAccess::RuntimeTablesFit(executor, huge_stage),
+	      "run-time tables: a table beyond the per-table ceiling is skipped, not bound");
+
+	const vk::DescriptorSetLayoutBinding binding {IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eSampledImage, 1u,
+	                                              vk::ShaderStageFlagBits::eCompute};
+	const auto set_layout = device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &binding});
+	if (set_layout.result != vk::Result::eSuccess) {
+		Check(false, "run-time tables: set 0 layout");
+		return;
+	}
+	DescriptorHeap::RegisterLayout(set_layout.value, std::span(&binding, 1u));
+	const std::array layouts {set_layout.value, graphics.empty_set_layout, graphics.runtime_table_layout};
+	const auto pipeline_layout = device.createPipelineLayout(
+	    {.setLayoutCount = static_cast<uint32_t>(layouts.size()), .pSetLayouts = layouts.data()});
+	if (pipeline_layout.result != vk::Result::eSuccess) {
+		Check(false, "run-time tables: pipeline layout");
+		device.destroyDescriptorSetLayout(set_layout.value);
+		return;
+	}
+	PipelineCache::Pipeline pipeline;
+	pipeline.pipeline_layout       = pipeline_layout.value;
+	pipeline.descriptor_set_layout = set_layout.value;
+	pipeline.push_stages           = vk::ShaderStageFlagBits::eCompute;
+	pipeline.uses_runtime_tables   = true;
+	const auto commit = [&](const ShaderStageRuntime& stage) {
+		PreparedBindings prepared;
+		executor.PrepareBindings(stage, prepared);
+		executor.RebindImages(prepared);
+		std::array stages {&prepared};
+		executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipeline, stages);
+		return prepared;
+	};
+	const auto first = commit(ab_stage);
+	const auto set   = RenderExecutorTestAccess::RuntimeTableSet(executor);
+	Check(first.runtime_table_images.size() == 3u && first.runtime_table_images[1]->image_id &&
+	          first.runtime_table_images[1]->image_view && first.runtime_table_images[2]->image_view &&
+	          first.runtime_table_images[2]->image_id &&
+	          first.runtime_table_images[1]->image_id != first.runtime_table_images[2]->image_id,
+	      "run-time tables: every live slot is resolved to its own texture");
+	Check(first.shader_data.size() > module.info.bindings.RuntimeTableDword() &&
+	          first.shader_data[module.info.bindings.RuntimeTableDword()] == 0u,
+	      "run-time tables: the root's base word is written");
+	Check(static_cast<bool>(set), "run-time tables: a set 2 was bound");
+	(void)commit(ab_stage);
+	Check(RenderExecutorTestAccess::RuntimeTableSet(executor) == set,
+	      "run-time tables: unchanged live descriptors bind the same set again");
+	RenderExecutorTestAccess::RecreateRuntimeTableImage(executor);
+	(void)commit(ab_stage);
+	const auto after_serial = RenderExecutorTestAccess::RuntimeTableSet(executor);
+	Check(after_serial && after_serial != set,
+	      "run-time tables: an image recreated behind the same view gets a new set");
+	(void)commit(ac_stage);
+	Check(RenderExecutorTestAccess::RuntimeTableSet(executor) != after_serial,
+	      "run-time tables: other live descriptors get a new set");
+	scheduler.Finish();
+	scheduler.Wait(scheduler.CurrentTick());
+	RenderExecutorTestAccess::Reset(executor);
+	device.destroyPipelineLayout(pipeline_layout.value);
+	device.destroyDescriptorSetLayout(set_layout.value);
+	renderer.UnmapMemory(address, bytes);
+}
+
+int RuntimeTablesReplay() {
+	g_name = "kyty_shim_runtime_image_table_bindings";
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* unavailable = gpu.Initialize(true, true)) {
+		std::fprintf(stderr, "%s: %s\n", g_name, unavailable);
+		return std::getenv("ANYPS5_REQUIRE_VULKAN") ? 1 : 77;
+	}
+	if (!gpu.graphics.runtime_descriptor_arrays) {
+		std::fprintf(stderr, "%s: skipped, the device has no variable count descriptor arrays\n", g_name);
+		return 77;
+	}
+	if (!gpu.graphics.CreateAllocator()) return 1;
+	void* guest = nullptr;
+	constexpr uint64_t bytes = 0x100000u;
+	if (sceKernelMapFlexibleMemory(&guest, bytes, 3, 0) != 0 || guest == nullptr) {
+		Check(false, "map backing for the run-time table textures");
+		return Finish();
+	}
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	CheckRuntimeTableBindings(gpu.graphics, address, bytes);
 	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");
 	return Finish();
 }
@@ -1547,6 +1781,7 @@ int DrawTables() {
 
 extern "C" int RunKytyDescriptorTablesTest(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "heap-exhaustion") == 0) return HeapReplay(false);
+	if (argc > 1 && std::strcmp(argv[1], "runtime-tables") == 0) return RuntimeTablesReplay();
 	if (argc > 1 && std::strcmp(argv[1], "heap-discovery") == 0) return HeapReplay(true);
 	if (argc > 1 && std::strcmp(argv[1], "heap-discovery-checked") == 0) return HeapReplay(true, true);
 	if (argc > 1 && std::strcmp(argv[1], "draw") == 0) return DrawTables();
