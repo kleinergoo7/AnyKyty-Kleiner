@@ -16,6 +16,7 @@
 #include <ranges>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <pthread.h>
@@ -32,6 +33,13 @@ namespace {
 constexpr uint32_t LibraryWorkers   = 4;
 constexpr uint32_t OptimizedWorkers = 2;
 constexpr auto     AheadWindow      = std::chrono::seconds(5);
+
+void DestroyLibrary(vk::Device device, const BuiltGraphicsPipelineLibrary& library) {
+	MemoryTelemetry::Destroy(device, library.pipeline);
+	for (const auto module: library.owned_modules) {
+		device.destroyShaderModule(module, nullptr);
+	}
+}
 
 bool EnvironmentSwitch(const char* name) {
 	const char* value = std::getenv(name);
@@ -160,7 +168,7 @@ struct PipelineLibraries::Library {
 	bool                                  kept         = false;
 	bool                                  linked       = false;
 	std::chrono::steady_clock::time_point built {};
-	vk::Pipeline                          handle = nullptr;
+	BuiltGraphicsPipelineLibrary          result;
 };
 
 PipelineLibraries::PipelineLibraries(PipelineCache& cache): m_cache(cache), m_graphics(cache.m_graphics) {
@@ -183,7 +191,7 @@ PipelineLibraries::~PipelineLibraries() {
 	}
 	for (auto& part: m_parts) {
 		for (const auto& library: part | std::views::values) {
-			MemoryTelemetry::Destroy(m_graphics.device, library->handle);
+			DestroyLibrary(m_graphics.device, library->result);
 		}
 	}
 	for (const auto& layout: m_layouts | std::views::values) {
@@ -364,14 +372,14 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 	const auto index  = static_cast<uint32_t>(library->part);
 	const auto slot   = library->part == PipelineLibraryPart::FragmentShader ? 0u : 1u;
 	const auto started = std::chrono::steady_clock::now();
-	vk::Pipeline handle = nullptr;
+	BuiltGraphicsPipelineLibrary built;
 	if (!cached || (cache != nullptr && m_graphics.pipeline_cache_lookup_enabled)) {
-		handle = CreateGraphicsPipelineLibrary(
+		built = CreateGraphicsPipelineLibrary(
 		    m_graphics, library->layout, library->native, library->key, library->stages, library->part, cache,
 		    cached ? vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired)
 		           : vk::PipelineCreateFlags {});
 	}
-	if (cached && !handle) {
+	if (cached && !built.pipeline) {
 		settle.settled = true;
 		bool requeued = false;
 		{
@@ -408,18 +416,18 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 			m_recorded_cached[slot].fetch_add(1, std::memory_order_relaxed);
 			break;
 	}
-	if (!cached && handle) {
-		m_cache.CheckpointDriverCache();
-	}
 	{
 		std::lock_guard lock(m_mutex);
-		library->handle = handle;
+		library->result = built;
 		library->built  = std::chrono::steady_clock::now();
-		library->state  = handle ? Library::State::Ready : Library::State::Failed;
+		library->state  = built.pipeline ? Library::State::Ready : Library::State::Failed;
 	}
 	settle.settled = true;
 	m_done.notify_all();
-	return handle != nullptr;
+	if (!cached && built.pipeline) {
+		m_cache.CheckpointDriverCache();
+	}
+	return built.pipeline != nullptr;
 }
 
 bool PipelineLibraries::ReadyFromCache(const std::shared_ptr<Library>& library) {
@@ -447,7 +455,7 @@ vk::Pipeline PipelineLibraries::Await(const std::shared_ptr<Library>& library) {
 			continue;
 		}
 		if (library->state == Library::State::Ready || library->state == Library::State::Failed) {
-			return library->handle;
+			return library->result.pipeline;
 		}
 		const auto started = std::chrono::steady_clock::now();
 		m_done.wait(lock);
@@ -593,7 +601,7 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 	if (!Build(library, compile ? BuildMode::RecordedCompile : BuildMode::RecordedCached)) {
 		return compile;
 	}
-	vk::Pipeline released = nullptr;
+	BuiltGraphicsPipelineLibrary released;
 	{
 		std::lock_guard lock(m_mutex);
 		if (!library->recorded || library->kept || library->linked) {
@@ -609,12 +617,11 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 		if (found == part.end() || found->second != library || library.use_count() > 2) {
 			return true;
 		}
-		released        = library->handle;
-		library->handle = nullptr;
+		released       = std::exchange(library->result, {});
 		library->state  = Library::State::Failed;
 		part.erase(found);
 	}
-	MemoryTelemetry::Destroy(m_graphics.device, released);
+	DestroyLibrary(m_graphics.device, released);
 	m_recorded_over.fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
@@ -656,8 +663,8 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 }
 
 size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unused) {
-	const auto                now = std::chrono::steady_clock::now();
-	std::vector<vk::Pipeline> released;
+	const auto                                now = std::chrono::steady_clock::now();
+	std::vector<BuiltGraphicsPipelineLibrary> released;
 	{
 		std::lock_guard lock(m_mutex);
 		for (auto& part: m_parts) {
@@ -667,7 +674,8 @@ size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unus
 				    now - library->built < unused) {
 					return false;
 				}
-				released.push_back(library->handle);
+				released.push_back(library->result);
+				library->result = {};
 				if (library->kept) {
 					m_recorded_kept--;
 				}
@@ -675,8 +683,8 @@ size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unus
 			});
 		}
 	}
-	for (const auto handle: released) {
-		MemoryTelemetry::Destroy(m_graphics.device, handle);
+	for (const auto& library: released) {
+		DestroyLibrary(m_graphics.device, library);
 	}
 	m_released.fetch_add(released.size(), std::memory_order_relaxed);
 	return released.size();

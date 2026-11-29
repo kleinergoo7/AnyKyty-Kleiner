@@ -41,6 +41,7 @@
 #include <string_view>
 #include <system_error>
 #include <type_traits>
+#include <utility>
 #include <xxhash.h>
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <process.h>
@@ -1111,6 +1112,14 @@ public:
 	}
 	KYTY_CLASS_NO_COPY(GraphicsPipelineState);
 
+	std::array<vk::ShaderModule, 3> ReleaseGeneratedModules() {
+		return {
+		    std::exchange(task_module, nullptr),
+		    std::exchange(tess_control_shader_module, nullptr),
+		    std::exchange(tess_eval_shader_module, nullptr),
+		};
+	}
+
 	void ApplyLayout(PipelineCache::Pipeline& pipeline) {
 		GraphicsLayoutBindings(m_stages, pipeline.native_bindings).Apply(m_graphics, pipeline);
 	}
@@ -1325,16 +1334,19 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
 	return state.Create(cache, layout.pipeline_layout, flags, out);
 }
 
-vk::Pipeline CreateGraphicsPipelineLibrary(GraphicContext& graphics, vk::PipelineLayout layout,
-                                           bool, const GraphicsPipelineKey& key,
-                                           const std::array<const ShaderModule*, 4>& stages,
-                                           PipelineLibraryPart part, vk::PipelineCache cache,
-                                           vk::PipelineCreateFlags flags) {
+BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
+    GraphicContext& graphics, vk::PipelineLayout layout, bool, const GraphicsPipelineKey& key,
+    const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part, vk::PipelineCache cache,
+    vk::PipelineCreateFlags flags) {
 	const uint32_t acquired = part == PipelineLibraryPart::PreRasterization ? 0x7u
 	                          : part == PipelineLibraryPart::FragmentShader ? 0x8u
 	                                                                        : 0u;
 	GraphicsPipelineState state(graphics, key, stages, part == PipelineLibraryPart::PreRasterization, acquired);
-	return state.CreateLibrary(layout, part, cache, flags);
+	const auto pipeline = state.CreateLibrary(layout, part, cache, flags);
+	if (!pipeline) {
+		return {};
+	}
+	return {.pipeline = pipeline, .owned_modules = state.ReleaseGeneratedModules()};
 }
 
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
