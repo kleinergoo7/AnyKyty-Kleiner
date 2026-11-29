@@ -39,6 +39,7 @@ public:
 	void           Begin(const HW::Context& registers, const HW::UserConfig& user_config,
 	                     const HW::Shader& shaders);
 	void           EndRendering() { m_command.EndRendering(); }
+	void           RecordLabelWaitBarrier();
 	[[nodiscard]] uint32_t MarkerSlot() const noexcept { return m_marker_slot; }
 	void           Flush();
 	void           Flush(SubmitInfo& submit);
@@ -187,6 +188,8 @@ private:
 	std::queue<PendingOperation> m_pending_operations KYTY_GUARDED_BY(m_operation_mutex);
 	std::atomic<uint64_t>        m_pending_front_tick {UINT64_MAX};
 	std::atomic<uint64_t>        m_submitted_tick {0};
+	uint64_t                     m_label_barrier_tick = 0;
+	uint64_t                     m_label_barrier_position = 0;
 	std::atomic<uint32_t>        m_pending_skips {0};
 	std::queue<PendingOperation> m_priority_operations KYTY_GUARDED_BY(m_operation_mutex);
 	Common::AnnotatedMutex       m_operation_mutex;

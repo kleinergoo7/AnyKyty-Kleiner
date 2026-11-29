@@ -123,6 +123,7 @@ enum class Counter : uint8_t {
 	CpSuspendGe8Ms,
 	CpWaitPoint,
 	CpWaitHostReady,
+	CpWaitExecution,
 	CpWaitReleaseMem,
 	CpWaitWriteData,
 	CpWaitDmaData,

@@ -273,6 +273,25 @@ void CommandScheduler::Flush() {
 	Flush(submit);
 }
 
+void CommandScheduler::RecordLabelWaitBarrier() {
+	EndRendering();
+	const auto tick = CurrentTick();
+	if (m_deferred && m_label_barrier_tick == tick &&
+	    m_label_barrier_position == m_stream.CommandCount()) {
+		return;
+	}
+
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+	    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+	    .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+	    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+	};
+	Current().Handle().pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+	m_label_barrier_tick = tick;
+	m_label_barrier_position = m_stream.CommandCount();
+}
+
 void CommandScheduler::Flush(SubmitInfo& submit) {
 	KYTY_FRAME_STAGE(Flush);
 	Submit(submit);

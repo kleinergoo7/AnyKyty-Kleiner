@@ -69,6 +69,7 @@ private:
 		WaitCondition condition;
 		std::atomic<WaitResult> result {WaitResult::Pending};
 		uint64_t dependency_tick = 0;
+		uint64_t execution_sequence = 0;
 		bool flushed = false;
 		bool counted_shader = false;
 		std::chrono::steady_clock::time_point host_retry;
@@ -89,6 +90,7 @@ private:
 	bool                      m_suspended     = false;
 	bool                      m_yield         = false;
 	bool                      m_made_progress = false;
+	bool                      m_label_flush_queued = false;
 	uint64_t                  m_scout_sequence = 0;
 
 public:

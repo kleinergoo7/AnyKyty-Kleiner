@@ -201,12 +201,14 @@ private:
 	std::unique_ptr<Scout::Ticket[]> m_table_tickets = std::make_unique<Scout::Ticket[]>(TableTicketRing);
 	uint64_t                        m_table_ticket_next = 0;
 	Common::ProgressCounter         m_executed;
+	std::atomic_uint64_t             m_notify_execution {UINT64_MAX};
 	uint64_t                        m_emitted = 0;
 	uint64_t                        m_untracked_guest_write = 0;
 	static constexpr size_t PendingWriteCapacity = 16384;
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
 	size_t                        m_pending_first = 0;
 	size_t                        m_pending_count = 0;
+	void                          NotifyAfterExecution(uint64_t sequence);
 	void                          ForgetPublishedWrites();
 	const GuestWrite*             FindPendingWrite(uint64_t address, uint64_t size);
 	bool                          IsPublished(const GuestWrite& write) const;

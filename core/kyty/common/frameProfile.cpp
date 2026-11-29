@@ -83,7 +83,7 @@ constexpr std::array<std::string_view, CounterCount> CounterNames {
     "cp_suspend_lt_250_us", "cp_suspend_lt_500_us", "cp_suspend_lt_1_ms", "cp_suspend_lt_2_ms",
     "cp_suspend_lt_4_ms", "cp_suspend_lt_8_ms", "cp_suspend_ge_8_ms",
     "cp_wait_point",
-    "cp_wait_host_ready", "cp_wait_release_mem", "cp_wait_write_data", "cp_wait_dma_data", "cp_wait_fallback",
+    "cp_wait_host_ready", "cp_wait_execution", "cp_wait_release_mem", "cp_wait_write_data", "cp_wait_dma_data", "cp_wait_fallback",
     "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock"};
 
 constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram_budget_mib", "mirror_mib",
