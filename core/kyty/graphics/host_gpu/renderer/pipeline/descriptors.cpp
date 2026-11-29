@@ -2465,6 +2465,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	KYTY_FRAME_STAGE(PrepareBindings);
 	EXIT_IF(!runtime);
 	const auto& program  = runtime.module->info;
+	Common::FrameProfile::NoteShader(program.shader_hash);
 	const auto& snapshot = *runtime.resources;
 	const Common::HackNotice::ScopedShader shader_scope(program.shader_hash);
 	prepared.runtime = &runtime;

@@ -134,6 +134,7 @@ void PipelineCache::StallScope::Stages(const std::array<const ShaderModule*, 4>&
 }
 
 void PipelineCache::NoteGenericServe(GenericServe state, uint64_t program) {
+	if (state == GenericServe::Served) Common::FrameProfile::Count(Common::FrameProfile::Counter::GenericServed);
 	if (state != GenericServe::Served && state != GenericServe::PipelineMissing &&
 	    t_draw_generic.state != GenericServe::Served) {
 		return;
@@ -263,6 +264,18 @@ PipelineCache::StallScope::~StallScope() {
 		PrecompileLog("[kyty-gpl] stall {:.3f} s {} 0x{:016x} {}{}{}{} @{}", static_cast<double>(ns) / 1e9, m_what,
 		              m_hash, route != nullptr ? route : "", m_why != nullptr ? " why=" : "",
 		              m_why != nullptr ? m_why : "", cause, now.time_since_epoch().count());
+	}
+	if (m_what != nullptr && Common::FrameProfile::On()) [[unlikely]] {
+		const auto  text  = m_variants[0] != 0 ? m_cache.StallCause(m_variants, m_programs, m_compute, PipelineRouteNote())
+		                                       : std::string {};
+		const auto  found = text.find("cause=");
+		const auto  end   = found == std::string::npos ? found : text.find(' ', found);
+		const auto  named = found == std::string::npos ? std::string(m_why != nullptr ? m_why : "")
+		                                               : text.substr(found + 6, end == std::string::npos ? end : end - found - 6);
+		Common::FrameProfile::Event(Common::FrameProfile::EventKind::Stall,
+		                            m_compute ? Common::FrameProfile::OpKind::Dispatch : Common::FrameProfile::OpKind::Draw,
+		                            m_hash, m_variants[0], static_cast<double>(ns) / 1e6,
+		                            named.empty() ? std::string(m_what) : fmt::format("{} {}", m_what, named));
 	}
 #else
 	std::scoped_lock lock(m_cache.m_stall_mutex);

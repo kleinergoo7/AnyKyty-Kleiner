@@ -22,8 +22,9 @@ void Spin(std::chrono::microseconds span) {
 }
 
 void Dispatch(std::chrono::microseconds tables) {
-	const Scope dispatch(Stage::Dispatch);
+	const Profile::Operation dispatch(Stage::Dispatch, Profile::OpKind::Dispatch);
 	Profile::Count(Counter::Dispatches);
+	Profile::NoteShader(0x1234);
 	{
 		const Scope lookup(Stage::PipelineLookup);
 		Spin(std::chrono::microseconds(100));
@@ -76,6 +77,14 @@ int main(int argc, char** argv) {
         }
     });
 	for (int frame = 0; frame < 10; ++frame) {
+		Profile::Count(Counter::GuestSubmits);
+		if (frame == 0) {
+			Profile::Event(Profile::EventKind::Stall, Profile::OpKind::Dispatch, 0x55, 0x66, 12.5,
+			               "compute-wait generic-unbound:cs");
+			for (int skip = 0; skip < 2; ++skip) {
+				Profile::Event(Profile::EventKind::Skip, Profile::OpKind::Draw, 0x77, 0, 0, "NoPipeline");
+			}
+		}
 		for (int dispatch = 0; dispatch < 4; ++dispatch) Dispatch(std::chrono::microseconds(1000));
 		{
 			const Scope idle(Stage::Idle);

@@ -139,6 +139,9 @@ public:
 	}
 	[[nodiscard]] uint64_t OutsideBlocks() const noexcept { return m_outside_blocks; }
 	[[nodiscard]] uint64_t HostChunks() const noexcept { return m_spilled_chunks.load(std::memory_order_relaxed); }
+	[[nodiscard]] uint64_t BoundBytes() const noexcept {
+		return m_bound_blocks.load(std::memory_order_relaxed) << m_block_bits;
+	}
 	[[nodiscard]] bool     SharedQueue() const noexcept { return m_shared_queue; }
 
 	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);

@@ -6,6 +6,7 @@
 #include "common/hackNotice.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
+#include "graphics/host_gpu/renderer/cache/guestMirror.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/recompiler/frontend/decode/RecordReach.h"
@@ -58,6 +59,16 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 }
 
 void RenderContext::ProfileFlip() noexcept {
+	using Common::FrameProfile::Gauge;
+	if (m_graphics.CanReportMemoryUsage()) {
+		const auto local = m_graphics.GetLocalMemoryUsage();
+		Common::FrameProfile::SetGauge(Gauge::VramUsageMib, local.usage >> 20u);
+		Common::FrameProfile::SetGauge(Gauge::VramBudgetMib, local.budget >> 20u);
+	}
+	if (auto* mirror = m_buffer_cache.GetGuestMirror(); mirror != nullptr) {
+		Common::FrameProfile::SetGauge(Gauge::MirrorResidentMib, mirror->BoundBytes() >> 20u);
+	}
+	Common::FrameProfile::SetGauge(Gauge::Pipelines, m_pipeline_cache.LivePipelines());
 	const auto ending = Common::FrameProfile::OpenFrame();
 	const auto slot   = m_frame_gpu_timer != nullptr ? m_frame_gpu_timer->OnFlip(ending, Common::FrameProfile::GpuEvery()) : -1;
 	Common::FrameProfile::EndFrame(slot);

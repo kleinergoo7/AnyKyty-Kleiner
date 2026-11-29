@@ -993,6 +993,7 @@ private:
 
 public:
 	static void NoteGenericServe(GenericServe state, uint64_t program = 0);
+	[[nodiscard]] size_t LivePipelines() const noexcept { return m_graphics_pipelines.size() + m_compute_pipelines.size(); }
 
 private:
 #endif

@@ -801,6 +801,7 @@ void GuestMirror::Bind(const Command& command) {
 		}
 	}
 	m_blocks.fetch_add(blocks, std::memory_order_relaxed);
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::MirrorBoundKib, (blocks << m_block_bits) >> 10u);
 	MemoryTelemetry::resident.fetch_add(blocks << m_block_bits, std::memory_order_relaxed);
 	m_bound_blocks.fetch_add(blocks, std::memory_order_relaxed);
 }
@@ -859,6 +860,7 @@ void GuestMirror::Unbind(const Command& command) {
 	std::erase_if(m_spill_slots, [&](const Slot& slot) { return emptied[slot.chunk]; });
 	if (freed != 0) m_admission.Freed(freed, static_cast<int64_t>(Now()));
 	m_unbound_blocks.fetch_add(blocks, std::memory_order_relaxed);
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::MirrorUnboundKib, (blocks << m_block_bits) >> 10u);
 	MemoryTelemetry::resident.fetch_sub(blocks << m_block_bits, std::memory_order_relaxed);
 	m_bound_blocks.fetch_sub(std::min(blocks, m_bound_blocks.load(std::memory_order_relaxed)), std::memory_order_relaxed);
 }

@@ -15,7 +15,7 @@ SPEC.loader.exec_module(frame_profile)
 
 BINARY = os.environ.get("FRAME_PROFILE_TEST_BINARY")
 
-META = {"meta": {"version": 1, "gpu_every": 30, "partial_ms": 2000,
+META = {"meta": {"version": 2, "gpu_every": 30, "partial_ms": 2000,
                  "stages": ["other", "idle", "dispatch", "tables", "commit", "submit", "wait", "replay"],
                  "counts": ["dispatches", "draws"], "threads": ["guest", "execute", "record"]}}
 
@@ -25,8 +25,18 @@ def frame(number, wall, stages, partial=False, gpu=None):
             "threads": {"execute": wall * 0.9, "compile_wait": 0.0}, "stages": stages,
             "side": {"record": {"submit": 1.0}}, "counts": {"dispatches": 3, "draws": 0}, "gpu_ms": gpu,
             "paths": {f"execute;{key}" if key != "other" else "execute": value for key, value in stages.items()}}
+    line.update({"compiles": {"background": 1, "driver_ms": 2.0, "words": 300},
+                 "game": {"submits": 2, "flips": 1, "flip_wait_ms": 0.5, "flips_behind": 1},
+                 "memory": {"rss_mib": 900, "vram_mib": 4000, "vram_budget_mib": 15000, "mirror_mib": 10,
+                            "pipelines": 40, "mirror_bound_mib": 0.0, "mirror_unbound_mib": 0.0},
+                 "stalls": [], "stalls_more": 0, "stall_ms": 0.0, "skipped": [], "skipped_more": 0,
+                 "fallbacks": [], "fallbacks_more": 0})
     if partial:
         line["partial"] = True
+        line["open_op"] = {"op": "dispatch", "shader": "00000000000000aa", "ms": wall}
+    else:
+        line["ops"] = [{"op": "dispatch", "shader": "00000000000000aa", "us": wall * 500, "slots": 61000,
+                        "descriptors": 3, "barriers": 1}]
     return line
 
 
@@ -50,6 +60,12 @@ class SyntheticRuns(unittest.TestCase):
                               frame(2, 40.0, {"dispatch": 12.0, "tables": 26.0, "idle": 2.0}),
                               frame(3, 2000.0, {"tables": 1990.0, "dispatch": 10.0}, partial=True),
                               frame(3, 4000.0, {"tables": 3990.0, "dispatch": 10.0}, partial=True)])
+            lines = [json.loads(text) for text in (Path(directory) / "frames.jsonl").read_text().splitlines()]
+            lines[2]["stalls"] = [{"op": "draw", "shader": "00000000000000bb", "variant": "0000000000000001",
+                                   "ms": 1100.0, "cause": "graphics-link generic-unbound:ps"}]
+            lines[2]["stall_ms"] = 1100.0
+            lines[2]["skipped"] = [{"op": "draw", "shader": "00000000000000cc", "cause": "NoPipeline", "n": 3}]
+            write(directory, lines)
             result = run_tool(directory)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertLess(len(result.stdout.splitlines()), 200)
@@ -62,6 +78,15 @@ class SyntheticRuns(unittest.TestCase):
             self.assertEqual(summary["worst"][0]["wall_ms"], 4000.0)
             self.assertEqual(summary["worst"][0]["top_stages"][0][0], "tables")
             self.assertTrue(summary["check"]["ok"])
+            self.assertEqual(summary["events"]["stalls"], 1)
+            self.assertEqual(summary["events"]["skipped"], 3)
+            headline = next(item["summary"] for item in summary["worst"] if item["frame"] == 2)
+            self.assertIn("65 % tables", headline)
+            self.assertIn("61000 table slots", headline)
+            self.assertIn("3 skipped (draw 00000000000000cc: NoPipeline)", headline)
+            self.assertIn("1 blocking compile", headline)
+            self.assertIn("graphics-link generic-unbound:ps", headline)
+            self.assertTrue((Path(directory) / "report.md").exists())
             self.assertEqual(summary["gpu_ms"]["samples"], 1)
             self.assertGreater(summary["stage_shares"]["tables"], 0.9)
             ElementTree.parse(Path(directory) / "flame.svg")
@@ -101,6 +126,7 @@ class EngineRun(unittest.TestCase):
             self.assertIn("kyty_shim_frame_profile: ok", result.stdout)
             meta, lines = frame_profile.load(Path(directory) / "frames.jsonl")
             self.assertEqual(meta["partial_ms"], 300)
+            self.assertEqual(meta["version"], 2)
             full = [line for line in lines if not line.get("partial")]
             partial = [line for line in lines if line.get("partial")]
             self.assertEqual([line["frame"] for line in full], list(range(1, 12)))
@@ -124,6 +150,17 @@ class EngineRun(unittest.TestCase):
             self.assertGreater(first["stages"]["idle"], 1.5)
             self.assertIn("execute;dispatch;prepare_bindings;tables", first["paths"])
             self.assertIn("record;replay;submit", first["paths"])
+            self.assertEqual(len(first["ops"]), 4)
+            self.assertEqual(first["ops"][0]["op"], "dispatch")
+            self.assertEqual(first["ops"][0]["shader"], "0000000000001234")
+            self.assertEqual(first["ops"][0]["slots"], 100)
+            self.assertEqual(first["ops"][0]["descriptors"], 5)
+            self.assertGreater(first["ops"][0]["us"], 1000)
+            self.assertEqual(first["game"]["submits"], 1)
+            self.assertEqual(first["stalls"][0]["cause"], "compute-wait generic-unbound:cs")
+            self.assertEqual(first["skipped"], [{"op": "draw", "shader": "0000000000000077", "cause": "NoPipeline", "n": 2}])
+            self.assertEqual(partial[-1]["open_op"]["op"], "dispatch")
+            self.assertGreater(partial[-1]["open_op"]["ms"], 300)
             self.assertGreater(full[-1]["wall_ms"], 1000)
             self.assertGreater(full[-1]["stages"]["tables"], 1000)
             tool = run_tool(directory)
