@@ -138,6 +138,7 @@ IR::SrtWalkerPage WalkerPage(uint64_t, bool, const uint8_t*&) {
 bool g_list  = std::getenv("BENCH_LIST") != nullptr;
 bool g_spirv_all = std::getenv("BENCH_SPIRV_ALL") != nullptr;
 bool g_fallback_largest = std::getenv("BENCH_FALLBACK_LARGEST") != nullptr;
+uint32_t g_heap_candidates = 0;
 
 bool WalkerRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
 	if (t_guest == nullptr) return false;
@@ -1029,7 +1030,13 @@ bool Realize(const IR::ResourcePlan& plan, bool stride_at_run_time, const Mutati
 	                   .records = &mutation.records, .sampler_word0 = mutation.sampler_word0};
 	ConfigureHeap(plan, mutation.target, mutation.heap, out.heap);
 	out.runtime = {.read_specialization_memory = ReadGuest, .image_heap = &out.heap, .runtime_stride = stride_at_run_time};
-	if (!composer.Compose(out.dispatch, mutation.target, out.runtime)) {
+	std::vector<uint32_t> extra;
+	for (uint32_t root = 0; g_heap_candidates != 0u && root < plan.info.images.size() && root < mutation.target.images.size(); ++root) {
+		if (!mutation.target.images[root].heap) continue;
+		extra.resize(root + 1u, 0u);
+		extra[root] = g_heap_candidates;
+	}
+	if (!composer.Compose(out.dispatch, mutation.target, out.runtime, extra)) {
 		t_guest = nullptr;
 		return false;
 	}
@@ -2161,6 +2168,7 @@ int main(int argc, char** argv) {
 		else if (arg == "--fresh-fallback") fresh_fallback = true;
 		else if (arg == "--keep-first-fallback") keep_first_fallback = true;
 		else if (arg == "--runtime-tables") IR::SetRuntimeImageTableLimit(RuntimeTableDescriptors);
+		else if (arg == "--heap-candidates" && i + 1 < argc) g_heap_candidates = static_cast<uint32_t>(std::stoul(argv[++i]));
 		else if (arg == "--against" && i + 1 < argc) against = argv[++i];
 		else if (arg == "--baseline" && i + 1 < argc) baseline = argv[++i];
 		else if (arg == "--write-baseline" && i + 1 < argc) write_baseline = argv[++i];
