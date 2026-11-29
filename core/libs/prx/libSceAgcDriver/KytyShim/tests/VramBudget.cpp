@@ -1,4 +1,5 @@
 #include "TestVulkanDevice.h"
+#include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -81,6 +82,7 @@ std::atomic<uint32_t> g_spill_rejections {0};
 std::atomic<uint32_t> g_dedicated_requests {0};
 std::atomic<uint32_t> g_main_allocations {0};
 std::atomic<bool> g_reject_all_main {false};
+std::atomic<bool> g_reject_all_spill {false};
 std::atomic<bool> g_reject_first_spill {true};
 
 void VKAPI_CALL RequireDedicatedBufferMemory(VkDevice device,
@@ -122,13 +124,18 @@ VkResult VKAPI_CALL AllocateMainMemory(VkDevice device, const VkMemoryAllocateIn
 VkResult VKAPI_CALL CountMainMemory(VkDevice device, const VkMemoryAllocateInfo* info,
                                     const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
 	g_main_allocations.fetch_add(1, std::memory_order_relaxed);
+	if (g_reject_all_main.load(std::memory_order_relaxed)) {
+		g_main_rejections.fetch_add(1, std::memory_order_relaxed);
+		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	}
 	return g_allocate_memory(device, info, callbacks, memory);
 }
 
 VkResult VKAPI_CALL AllocateSpillMemory(VkDevice device, const VkMemoryAllocateInfo* info,
                                         const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
-	if (g_reject_first_spill.load(std::memory_order_relaxed) &&
-	    g_spill_requests.load(std::memory_order_relaxed) == 1) {
+	if (g_reject_all_spill.load(std::memory_order_relaxed) ||
+	    (g_reject_first_spill.load(std::memory_order_relaxed) &&
+	     g_spill_requests.load(std::memory_order_relaxed) == 1)) {
 		g_spill_rejections.fetch_add(1, std::memory_order_relaxed);
 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	}
@@ -574,6 +581,9 @@ const char* CheckReportedBufferBudgetSpill(GraphicContext& graphics) {
 	VmaVulkanFunctions main_functions = functions;
 	main_functions.vkCreateBuffer = &CreateMainBuffer;
 	main_functions.vkAllocateMemory = &CountMainMemory;
+	VmaVulkanFunctions spill_functions = functions;
+	spill_functions.vkCreateBuffer = &CreateSpillBuffer;
+	spill_functions.vkAllocateMemory = &AllocateSpillMemory;
 	VmaAllocatorCreateInfo create {};
 	create.instance         = graphics.instance;
 	create.physicalDevice   = graphics.physical_device;
@@ -587,7 +597,7 @@ const char* CheckReportedBufferBudgetSpill(GraphicContext& graphics) {
 	if (vmaCreateAllocator(&create, &allocators.main) != VK_SUCCESS) {
 		return "could not create the reported-budget test allocators";
 	}
-	create.pVulkanFunctions = &functions;
+	create.pVulkanFunctions = &spill_functions;
 	if (vmaCreateAllocator(&create, &allocators.spill) != VK_SUCCESS) {
 		return "could not create the reported-budget test allocators";
 	}
@@ -614,8 +624,12 @@ const char* CheckReportedBufferBudgetSpill(GraphicContext& graphics) {
 	fixture.memory_budget_ext_enabled         = true;
 	fixture.queue_family                      = graphics.queue_family;
 	const char* failure = nullptr;
+	g_reject_all_main.store(false, std::memory_order_relaxed);
+	g_reject_all_spill.store(false, std::memory_order_relaxed);
+	g_reject_first_spill.store(false, std::memory_order_relaxed);
 	g_main_requests.store(0, std::memory_order_relaxed);
 	g_main_allocations.store(0, std::memory_order_relaxed);
+	g_spill_requests.store(0, std::memory_order_relaxed);
 	{
 		RenderContext renderer(graphics);
 		Buffer buffer(fixture, renderer.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0, AllFlags,
@@ -633,6 +647,50 @@ const char* CheckReportedBufferBudgetSpill(GraphicContext& graphics) {
 		    g_main_allocations.load(std::memory_order_relaxed) != 0) {
 			failure = "64 MiB DeviceLocal buffer allocated main memory before the 1 MiB budget spill";
 		}
+	}
+	allocators.Destroy();
+	if (failure != nullptr) {
+		return failure;
+	}
+	create.pVulkanFunctions = &main_functions;
+	if (vmaCreateAllocator(&create, &allocators.main) != VK_SUCCESS) {
+		return "could not create the failed-spill main allocator";
+	}
+	create.pVulkanFunctions = &spill_functions;
+	if (vmaCreateAllocator(&create, &allocators.spill) != VK_SUCCESS) {
+		return "could not create the failed-spill spill allocator";
+	}
+	fixture.allocator       = allocators.main;
+	fixture.spill_allocator = allocators.spill;
+	g_reject_all_main.store(true, std::memory_order_relaxed);
+	g_reject_all_spill.store(true, std::memory_order_relaxed);
+	g_main_requests.store(0, std::memory_order_relaxed);
+	g_main_allocations.store(0, std::memory_order_relaxed);
+	g_spill_requests.store(0, std::memory_order_relaxed);
+	g_spill_rejections.store(0, std::memory_order_relaxed);
+	bool refused = false;
+	try {
+		RenderContext renderer(graphics);
+		const Common::SoftExitScope soft;
+		Buffer buffer(fixture, renderer.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0, AllFlags,
+		              ProbeBytes);
+	} catch (const Common::SoftExitError&) {
+		refused = true;
+	}
+	g_reject_all_main.store(false, std::memory_order_relaxed);
+	g_reject_all_spill.store(false, std::memory_order_relaxed);
+	std::fprintf(stderr, "reported-budget failed spill: main creates=%u allocations=%u spill creates=%u "
+	                     "rejections=%u refused=%u\n",
+	             g_main_requests.load(std::memory_order_relaxed),
+	             g_main_allocations.load(std::memory_order_relaxed),
+	             g_spill_requests.load(std::memory_order_relaxed),
+	             g_spill_rejections.load(std::memory_order_relaxed), static_cast<unsigned>(refused));
+	if (!refused || g_main_requests.load(std::memory_order_relaxed) != 1 ||
+	    g_spill_requests.load(std::memory_order_relaxed) != 2 ||
+	    g_spill_rejections.load(std::memory_order_relaxed) == 0 ||
+	    AllocationCount(allocators.main, graphics.physical_device_memory_properties.memoryHeapCount) != 0 ||
+	    AllocationCount(allocators.spill, graphics.physical_device_memory_properties.memoryHeapCount) != 0) {
+		failure = "failed pre-spill retried the main allocator without its budget limit";
 	}
 	allocators.Destroy();
 	return failure;
