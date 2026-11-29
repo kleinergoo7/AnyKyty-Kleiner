@@ -569,6 +569,10 @@ int DrawMeshLdsAtomicLoad() {
 	copy.imageSubresource = vk::ImageSubresourceLayers {vk::ImageAspectFlagBits::eColor, 0u, 0u, 1u};
 	copy.imageExtent      = vk::Extent3D {Side, Side, 1u};
 	command.copyImageToBuffer(image, vk::ImageLayout::eTransferSrcOptimal, buffer, 1, &copy);
+	const vk::MemoryBarrier host_barrier {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                                      .dstAccessMask = vk::AccessFlagBits::eHostRead};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost,
+	                        {}, 1, &host_barrier, 0, nullptr, 0, nullptr);
 	Checked(command.end(), "command end");
 
 	vk::SubmitInfo submit;
