@@ -275,7 +275,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	}
 	(*memory)->draw    = m_draw;
 	const auto profile = Profile(request.table ? *request.root : IR::ImageHeapResource(*request.root, 0u),
-	                             request.table);
+	                             request.table, request.bounded);
 	const auto bytes   = (*memory)->size;
 	const auto probes  = Probes(size, request.first, request.step);
 	const auto limit   = request.count < probes ? request.count : UINT64_MAX;
@@ -341,16 +341,19 @@ bool ImageHeap::NullSlots(IR::ImageHeapView& result) {
 	return true;
 }
 
-uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table) {
+uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table, bool bounded) {
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) {
-		if (m_table_profiles[profile] == table && m_profiles[profile] == root) return profile;
+		if (m_table_profiles[profile] == table && m_bounded_profiles[profile] == bounded && m_profiles[profile] == root) {
+			return profile;
+		}
 	}
 	m_profiles.push_back(root);
 	m_table_profiles.push_back(table);
+	m_bounded_profiles.push_back(bounded);
 	const auto profile = static_cast<uint32_t>(m_profiles.size() - 1u);
 	m_key_profiles.push_back(profile);
 	if (auto resolved = ResolutionProfile(root); resolved != root) {
-		const auto key_profile  = Profile(resolved, table);
+		const auto key_profile  = Profile(resolved, table, bounded);
 		m_key_profiles[profile] = key_profile;
 	}
 	return profile;
@@ -421,7 +424,9 @@ ImageHeap::Refusal ImageHeap::AdmitKey(Shape& shape, const Slots::KeyWordArray& 
 	const bool table = m_table_profiles[shape.profile];
 	const Key key {.value = {.dwords = words, .dword_count = 8u}, .profile = m_key_profiles[shape.profile]};
 	const auto* known = m_directory.Find(key.value.dwords, shape.profile);
-	const bool dropped    = table ? IR::ImageDescriptorIsNull(key.value) : IR::BoundedTableDropsImage(profile, key.value);
+	const bool dropped    = shape.fixed && (!m_bounded_profiles[shape.profile] || table
+	                                           ? IR::ImageDescriptorIsNull(key.value)
+	                                           : IR::BoundedTableDropsImage(profile, key.value));
 	const auto unreadable = shape.fixed && !dropped ? Refusal::Arms : Refusal::None;
 	if (known != nullptr && (known->flags & Slots::NegativeFlag) != 0u) return unreadable;
 	auto value = key.value;

@@ -1088,7 +1088,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (image_heap && !avoid_heap && runtime.image_heap != nullptr &&
 				    image.resource_class == ImageResourceClass::Sampled &&
 				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image, false, fixed_kinds},
+				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image, false, fixed_kinds, byte_keys},
 				                                view)) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
 					if (fixed_heap != nullptr) {

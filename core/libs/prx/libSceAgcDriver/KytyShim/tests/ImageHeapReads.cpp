@@ -964,14 +964,19 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	odd_discovered.base = address + 0x600u;
 	auto mixed_fixed    = fixed;
 	mixed_fixed.base    = address + 0x800u;
-	IR::ImageHeapView exact_view, fixed_view, narrow_view, null_view, odd_view, mixed_view;
+	mixed_fixed.bounded = true;
+	auto unbounded_fixed    = fixed;
+	unbounded_fixed.base    = address + 0x800u;
+	IR::ImageHeapView exact_view, fixed_view, narrow_view, null_view, odd_view, mixed_view, unbounded_view;
 	Check(heap.Acquire(discovered, exact_view), "the heap admits a table of a uint and a float texture");
 	Check(heap.Acquire(fixed, fixed_view), "the heap admits the same table with fixed kinds");
 	Check(!heap.Acquire(narrow, narrow_view), "a table with a kind outside the fixed list is refused");
 	Check(heap.Acquire(odd_discovered, odd_view), "a discovered shape reads a texture it cannot type as null");
 	Check(!heap.Acquire(odd_fixed, odd_view), "a fixed shape refuses a texture it cannot type");
 	Check(heap.Acquire(mixed_fixed, mixed_view),
-	      "a fixed shape admits a table holding a texture of another dimension, which every form of the table reads as null");
+	      "a fixed shape admits a bounded table holding a texture of another dimension, which every form of it reads as null");
+	Check(!heap.Acquire(unbounded_fixed, unbounded_view),
+	      "a fixed shape refuses a table that is not bounded when it holds a texture of another dimension");
 	Check(heap.NullSlots(null_view) && null_view.slot_count == 1u && null_view.slots != 0u,
 	      "the heap hands out an empty slot buffer");
 	Check(exact_view.kinds.size() == 2u && fixed_view.kinds.size() == kinds.size(),
@@ -1015,6 +1020,18 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	Check(!Access::Overflowed(heap, exact_view.slots), "a discovered view keeps a late texture of no kind as null");
 	Access::AdmitLate(heap, fixed_miss);
 	Check(Access::Overflowed(heap, fixed_view.slots), "a fixed view is refused when a texture of no kind arrives late");
+	ImageHeapSlots::Miss dropped_miss {}, untyped_miss {};
+	Check(Access::LateMiss(heap, mixed_view.slots, address + 0x800u + 32u, volume, dropped_miss) &&
+	          Access::LateMiss(heap, mixed_view.slots, address + 0x800u + 32u, late, untyped_miss),
+	      "the bounded fixed view is found for a late miss");
+	Check(!Access::Overflowed(heap, mixed_view.slots), "the bounded fixed view is admitted before the late miss");
+	Access::AdmitLate(heap, dropped_miss);
+	Access::AdmitLate(heap, dropped_miss);
+	Check(!Access::Overflowed(heap, mixed_view.slots),
+	      "a bounded fixed view keeps a texture of another dimension that arrives late as null, the first time and after");
+	Access::AdmitLate(heap, untyped_miss);
+	Check(Access::Overflowed(heap, mixed_view.slots),
+	      "a bounded fixed view is still refused when a texture of no kind arrives late");
 	scheduler.Finish();
 	renderer.UnmapMemory(address, bytes);
 	std::printf("%s: exact=%08x,%08x fixed=%08x,%08x\n", g_name, exact_words.empty() ? 0u : exact_words[0],

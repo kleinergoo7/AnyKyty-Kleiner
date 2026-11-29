@@ -42,6 +42,7 @@ constexpr std::uint32_t TextureWidth = 16;
 constexpr std::uint32_t Format8888UNorm = 56;
 constexpr std::uint32_t Format8888UInt = 60;
 constexpr std::uint32_t ImageType3D = 10;
+constexpr std::uint32_t MixedKey = TableEntries - 1u;
 constexpr std::uint32_t EndProgram = 0xbf810000;
 constexpr std::string_view BuildLine = "[kyty-variant] build stage=";
 constexpr std::string_view PipelineLine = "[kyty-startup] runtime_pipeline";
@@ -329,11 +330,10 @@ int main(int argc, char** argv) {
                     readFile(root / "mixed" / "_PipelineCache" / "GHEAP0001_01.00.kpm").find("/heap") != std::string::npos,
                 "a table that also holds a texture of another dimension must still record an exact image heap variant",
                 mixed_seed);
-        const auto mixed_control = replay(tool, root, "mixed-control", "run", 1, false, true);
-        require(mixed_control.completed && mixed_control.frame == control.frame,
-                "the exact variant must read the texture of another dimension as null and draw as without it",
-                mixed_control);
-        const auto mixed_served = replay(tool, root, "mixed", "uint", 1, true, true);
+        const auto mixed_control = replay(tool, root, "mixed-control", "run", MixedKey, false, true);
+        require(mixed_control.completed && mixed_control.frame != control.frame,
+                "the exact variant must read the texture of another dimension as null, not as a texture", mixed_control);
+        const auto mixed_served = replay(tool, root, "mixed", "uint", MixedKey, true, true);
         const auto mixed_first = mixed_served.log.find(FirstDraw);
         require(mixed_served.completed && mixed_served.frame == mixed_control.frame,
                 "the generic heap form must draw a table holding a texture of another dimension as its exact variant does",
