@@ -128,7 +128,9 @@ static bool InGuestFile(std::uintptr_t address, std::size_t bytes) {
 static void NoteView(std::uintptr_t address, std::size_t bytes, std::uint64_t offset) {
     if (bytes == 0) return;
     if (offset != DirectMemoryViewReplacing && offset != DirectMemoryViewUnmapped && t_pendingProtection != -2) {
-        if (const auto protection = View().protectionObserver.load(std::memory_order_acquire)) protection(address, bytes, t_pendingProtection);
+        if (const auto protection = View().protectionObserver.load(std::memory_order_acquire)) {
+            protection(address, bytes, t_pendingProtection < 0 ? t_pendingProtection : t_pendingProtection | DirectMemoryProtectionBeforeView);
+        }
     }
     if (const auto observer = View().observer.load(std::memory_order_acquire)) observer(address, bytes, offset);
 }
@@ -808,7 +810,9 @@ bool InGuestFile(std::uintptr_t address, std::size_t bytes) {
 void NoteView(std::uintptr_t address, std::size_t bytes, std::uint64_t offset) {
     if (bytes == 0) return;
     if (offset != DirectMemoryViewReplacing && offset != DirectMemoryViewUnmapped && t_pendingProtection != -2) {
-        if (const auto protection = View().protectionObserver.load(std::memory_order_acquire)) protection(address, bytes, t_pendingProtection);
+        if (const auto protection = View().protectionObserver.load(std::memory_order_acquire)) {
+            protection(address, bytes, t_pendingProtection < 0 ? t_pendingProtection : t_pendingProtection | DirectMemoryProtectionBeforeView);
+        }
     }
     if (const auto observer = View().observer.load(std::memory_order_acquire)) observer(address, bytes, offset);
 }
@@ -1960,7 +1964,10 @@ int MapDirectRecorded(void** addr, size_t len, int prot, int flags, int64_t phys
     ReplaceFixedOverlap(mutation, *addr, len, flags);
     RequireAliasesUnpinned(mutation, static_cast<std::uint64_t>(physStart), len);
     std::lock_guard lock(g_directLock);
-    void* mapped = MapAligned(*addr, len, PROT_NONE, flags, alignment);
+    void* mapped = [&] {
+        const PendingProtection staging(0);
+        return MapAligned(*addr, len, PROT_NONE, flags, alignment);
+    }();
     try {
         AddMapping(reinterpret_cast<std::uintptr_t>(mapped), len, static_cast<std::uint64_t>(physStart), LinuxProtFromSce(prot));
         mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, (prot & GuestProtGpuReadWrite) != 0, (prot & GuestProtGpuWrite) != 0);

@@ -884,6 +884,8 @@ void OnProtectionChange(std::uintptr_t address, std::size_t bytes, int protectio
 	if (UINT64_MAX - address < bytes) {
 		Shim::Fail("KytyShim memory: libkernel reported a protection change 0x%016" PRIx64 "+0x%zx past the address space\n", static_cast<uint64_t>(address), bytes);
 	}
+	const bool before_view = protection >= 0 && (protection & DirectMemoryProtectionBeforeView) != 0;
+	if (before_view) protection &= ~DirectMemoryProtectionBeforeView;
 	Pages().StoreExecutable(address, address + bytes, protection >= 0 && (protection & 0x04) != 0);
 	ForgetProbes(address, bytes);
 	if (bytes == 0) return;
@@ -899,7 +901,7 @@ void OnProtectionChange(std::uintptr_t address, std::size_t bytes, int protectio
 		return;
 	}
 	pages.UpdateGpu(address, bytes, PageTable::GpuVisible, 0, true);
-	DeliverPendingMaps(pages, address, bytes);
+	if (!before_view) DeliverPendingMaps(pages, address, bytes);
 }
 
 void EnableViewOnce() {

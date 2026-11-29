@@ -76,6 +76,7 @@ using DirectMemoryViewObserver = void (*)(std::uintptr_t address, std::size_t by
 bool DirectMemoryEnableView_nid_no_patch(DirectMemoryViewObserver observer, std::uint8_t** view, std::size_t* guestBytes, std::size_t* viewBytes);
 bool DirectMemoryViewFiles_nid_no_patch(int* guestFile, int* directFile);
 using DirectMemoryProtectionObserver = void (*)(std::uintptr_t address, std::size_t bytes, int protection);
+inline constexpr int DirectMemoryProtectionBeforeView = 1 << 30;
 void DirectMemoryWatchProtections_nid_no_patch(DirectMemoryProtectionObserver observer);
 std::size_t DirectMemorySize_nid_no_patch();
 bool DirectMemoryFind_nid_no_patch(std::int64_t offset, bool findNext, std::int64_t* start, std::int64_t* end, int* memoryType);
