@@ -1338,6 +1338,35 @@ static ImageId NullForBoundDepth(const TextureCache::ImageDesc& desc, const Imag
 	return {};
 }
 
+static bool SampledDepthGrows(const ImageInfo& requested, TextureCache::BindingType binding,
+                              const Image& cached) {
+	const auto& depth = cached.info;
+	const bool  same_depth =
+	    requested.IsDepth() && (requested.pixel_format == depth.pixel_format ||
+	                            requested.guest_format == depth.guest_format);
+	const bool depth_view =
+	    !requested.IsDepth() && IsSupportedSampledDepthFormat(depth.pixel_format, requested.pixel_format);
+	return binding == TextureCache::BindingType::Texture && cached.registered && depth.IsDepth() &&
+	       !cached.depth_id && (same_depth || depth_view) && !depth.HasStencil() &&
+	       !requested.HasStencil() && !requested.HasMetadata() && requested.type == depth.type &&
+	       !requested.IsVolume() && !depth.IsVolume() && requested.samples == 1 && depth.samples == 1 &&
+	       cached.backing.samples == 1 && requested.extent == depth.extent &&
+	       requested.bytes_per_block == depth.bytes_per_block &&
+	       requested.resources.levels >= depth.resources.levels &&
+	       requested.resources.layers >= depth.resources.layers && requested.resources != depth.resources &&
+	       (depth.metadata.kind == ImageMetadataKind::None ||
+	        (depth.metadata.kind == ImageMetadataKind::Htile &&
+	         requested.resources.layers == depth.resources.layers));
+}
+
+static ImageInfo GrownDepthInfo(const ImageInfo& requested, const ImageInfo& depth) {
+	auto grown         = requested;
+	grown.pixel_format = depth.pixel_format;
+	grown.guest_format = depth.guest_format;
+	grown.metadata     = depth.metadata;
+	return grown;
+}
+
 static bool DepthTargetOutgrows(const ImageInfo& requested, const Image& cached) {
 	return requested.extent.width > cached.info.extent.width ||
 	       requested.extent.height > cached.info.extent.height;
@@ -1540,6 +1569,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	    requested.BlockExtent() == cached.info.BlockExtent() && requested_block == cached_block) {
 		if (speculative && (cached.info.IsDepth() || requested.IsDepth()) &&
 		    DepthOverlapNeedsRecreate(requested, binding, cached)) {
+			if (!keep_bound && SampledDepthGrows(requested, binding, cached)) {
+				return {ResolveDepthOverlap(GrownDepthInfo(requested, cached.info), desc, cached_id)};
+			}
 			const bool depth_copy =
 			    binding == BindingType::Texture && requested.IsDepth() && !cached.info.IsDepth() &&
 			    requested.type == cached.info.type &&
@@ -2216,8 +2248,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 }
 
 ImageId TextureCache::FindImageSpeculative(ImageDesc& desc, bool exact_format,
-                                           ImageId* depth_source) {
-	return FindImageImpl(desc, exact_format, true, depth_source);
+                                           ImageId* depth_source, const char** refusal) {
+	return FindImageImpl(desc, exact_format, true, depth_source, refusal);
 }
 
 ImageId TextureCache::FindDepthCopy(ImageId source_id, const ImageInfo& requested) {
@@ -2650,7 +2682,11 @@ void TextureCache::ReleaseStencilCopies(ImageId association) {
 }
 
 ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool speculative,
-                                    ImageId* depth_source) {
+                                    ImageId* depth_source, const char** refusal) {
+	const auto refuse = [refusal](const char* why) {
+		if (refusal != nullptr) *refusal = why;
+		return ImageId {};
+	};
 	ValidateImageViewDesc(desc);
 	EXIT_IF(desc.info.data.Empty());
 	const auto metadata_base_layer = desc.view_info.base_layer;
@@ -2743,12 +2779,15 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 				const auto  overlap = ResolveOverlap(merged_info, desc, candidate, result, speculative);
 				if (overlap.rejected) {
 					if (overlap.bound_depth) {
+						(void)refuse("a bound depth target holds its address");
 						return NullForBoundDepth(desc, m_slot_images[candidate]);
 					}
 					if (depth_source != nullptr) {
 						*depth_source = overlap.depth_source;
 					}
-					return {};
+					return refuse(m_slot_images[candidate].info.IsDepth() || desc.info.IsDepth()
+					                  ? "a depth image of another shape holds its address"
+					                  : "a smaller image of its format holds its address");
 				}
 				if (overlap.image) {
 					result = overlap.image;
@@ -2767,7 +2806,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 					       image->info.type == desc.info.type &&
 					       image->info.extent != desc.info.extent;
 			    })) {
-				return {};
+				return refuse("a heap image of another extent holds its address");
 			}
 		} else if (block_alias) {
 			for (const auto candidate: candidates) {
@@ -2787,6 +2826,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 				result = {};
 			} else if (resolved.info.resources < desc.info.resources) {
 				if (KeepsBoundDepth(desc.type, resolved)) {
+					(void)refuse("a bound depth target holds its address");
 					return NullForBoundDepth(desc, resolved);
 				}
 				if (resolved.IsGpuModified() && RefreshesAsCopySource(resolved) &&
