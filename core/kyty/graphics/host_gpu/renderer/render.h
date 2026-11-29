@@ -18,6 +18,7 @@
 
 #include <array>
 #include <deque>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -414,6 +415,7 @@ private:
 			uint32_t                            capacity   = 0;
 			uint64_t                            slots_id   = 0;
 			uint64_t                            generation = 0;
+			uint64_t                            identity   = 0;
 		};
 		struct Element {
 			TableElementResolution*               resolution = nullptr;
@@ -461,11 +463,13 @@ private:
 		uint64_t                             backing_epoch = 0;
 		bool                                 valid = false;
 		vk::DescriptorSet                    slot_set;
+		vk::DescriptorSetLayout              source_layout;
 		bool                                 slot_set_current = false;
 		uint64_t                             slot_set_descriptors = 0;
 		struct RingSet {
 			vk::DescriptorSet       set;
 			vk::DescriptorSetLayout layout;
+			const void*             owner = nullptr;
 			uint64_t                tick    = 0;
 			uint64_t                version = 0;
 			uint64_t                descriptors = 0;
@@ -478,7 +482,12 @@ private:
 	};
 	static void TrackTableElement(TableBindingState& state, uint32_t element);
 	[[nodiscard]] TableBindingState::RingSet* AcquireTableRingSet(TableBindingState&      state,
-	                                                              vk::DescriptorSetLayout layout);
+	                                                              vk::DescriptorSetLayout layout, const void* owner);
+	[[nodiscard]] uint64_t FixedTableKey(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+	                                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot);
+	[[nodiscard]] static uint64_t TableIdentity(const ShaderRecompiler::IR::ImageTableSnapshot& table);
+	[[nodiscard]] vk::DescriptorSetLayout TableSourceLayout(std::span<const vk::DescriptorSetLayoutBinding> bindings);
+	std::map<std::vector<uint32_t>, vk::DescriptorSetLayout> m_table_source_layouts;
 	[[nodiscard]] bool ProveTableSlotsLive(const TableBindingState& state);
 	[[nodiscard]] bool ReuseTableBindings(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                                      const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
@@ -802,7 +811,7 @@ private:
 	vk::DescriptorSet                                   m_runtime_empty_set         = nullptr;
 	vk::DescriptorSet                                   m_runtime_table_set         = nullptr;
 	const RuntimeTableState*                            m_runtime_last_state        = nullptr;
-	std::unordered_map<const void*, TableBindingState> m_table_states;
+	std::unordered_map<uint64_t, TableBindingState>    m_table_states;
 	size_t                                              m_table_state_bytes = 0;
 	std::vector<std::pair<uint64_t, uint64_t>>         m_table_changes;
 	std::vector<TableBindingState::PageSpan>           m_table_spans;

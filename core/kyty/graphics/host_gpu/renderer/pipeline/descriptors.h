@@ -131,9 +131,12 @@ NativeDescriptorType(ShaderRecompiler::IR::DescriptorBindingKind kind);
                                                     uint32_t              element = 0);
 
 struct ImageTableFill {
-	uint32_t base       = 0;
-	uint32_t capacity   = 0;
-	uint32_t first_slot = 0;
+	uint32_t base        = 0;
+	uint32_t capacity    = 0;
+	uint32_t first_slot  = 0;
+	uint32_t source_base = UINT32_MAX;
+
+	[[nodiscard]] uint32_t Source() const noexcept { return source_base == UINT32_MAX ? base : source_base; }
 };
 
 [[nodiscard]] bool TableDescriptorWrites(vk::DriverId driver);
