@@ -1595,6 +1595,7 @@ void BufferCache::PrepareFaultBuffer(bool may_write) {
 	m_fault_manager.PrepareFaultBuffer();
 	m_host_view->Publish();
 	m_host_view->NoteReach();
+	if (may_write) m_host_view->NoteStore(m_scheduler.CurrentTick());
 	m_guest_stores = m_guest_stores || (may_write && m_host_view->Enabled());
 }
 
@@ -3262,13 +3263,14 @@ void BufferCache::TickGuestMirror() {
 		const auto holes                    = m_host_view->TakeHoleChecks();
 		::Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-host-view] {} imports of guest memory ({:.1f} MiB), {} refused; {} unmapped imports kept until the GPU work "
-		    "recorded before their unmap was done ({} still kept); {:.1f} MiB "
+		    "recorded before their unmap was done ({} still kept, {} waits for a dispatch that may store through them); "
+		    "{:.1f} MiB "
 		    "copied in command order into blocks bound behind a dispatch that stores by device address; {:.1f} MiB of mapped "
 		    "memory without an import bound for the dispatches whose reach is not known; {} shader accesses went to guest "
 		    "memory through an import ({:.2f} per frame); {} unimported holes checked for populated pages, {} kept "
 		    "unchecked, {} of them only by the block counts of their own backing file; {} of {} refreshes found no "
 		    "backing file or hole changed since a refresh that checked none\n",
-		    host.imports, static_cast<double>(host.bytes) / static_cast<double>(MiB), host.refused, host.retired, host.retiring,
+		    host.imports, static_cast<double>(host.bytes) / static_cast<double>(MiB), host.refused, host.retired, host.retiring, host.waits,
 		    static_cast<double>(host.ordered) / static_cast<double>(MiB),
 		    static_cast<double>(m_unimported_bytes) / static_cast<double>(MiB), m_host_accesses, per(m_host_accesses),
 		    holes.checked, holes.kept, holes.kept_by_file, holes.quiet, holes.refreshes));

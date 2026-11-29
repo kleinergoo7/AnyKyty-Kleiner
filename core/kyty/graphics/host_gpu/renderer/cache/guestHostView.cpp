@@ -90,6 +90,7 @@ GuestHostView::TeardownStats GuestHostView::Teardown() {
 		m_imports.clear();
 		for (auto& [tick, import]: m_retired) doomed.push_back(import);
 		m_retired.clear();
+		m_retired_bytes = 0;
 		m_retiring.store(0, std::memory_order_relaxed);
 		m_stats.bytes = 0;
 	}
@@ -567,6 +568,7 @@ void GuestHostView::Retire(Imported& import, uint64_t tick) {
 	{
 		std::lock_guard lock(m_mutex);
 		m_retired.emplace_back(tick, import);
+		m_retired_bytes += import.bytes;
 	}
 	m_retiring.fetch_add(1, std::memory_order_release);
 	m_stats.retired++;
@@ -579,6 +581,7 @@ void GuestHostView::Reap() {
 	{
 		std::lock_guard lock(m_mutex);
 		while (!m_retired.empty() && m_scheduler.IsFree(m_retired.front().first)) {
+			m_retired_bytes -= m_retired.front().second.bytes;
 			done.push_back(m_retired.front().second);
 			m_retired.pop_front();
 		}
@@ -586,6 +589,32 @@ void GuestHostView::Reap() {
 	if (done.empty()) return;
 	m_retiring.fetch_sub(done.size(), std::memory_order_release);
 	for (auto& import: done) Destroy(import);
+}
+
+bool GuestHostView::WaitTick(uint64_t tick) {
+	if (tick == 0 || m_scheduler.IsFree(tick)) return true;
+	if (tick < m_scheduler.CurrentTick() || m_scheduler.Active()) {
+		m_scheduler.Wait(tick);
+		return true;
+	}
+	if (const auto submitted = m_scheduler.CurrentTick() - 1; submitted != 0 && !m_scheduler.IsFree(submitted)) {
+		m_scheduler.Wait(submitted);
+	}
+	return m_scheduler.IsFree(tick);
+}
+
+void GuestHostView::TrimRetired() {
+	for (;;) {
+		uint64_t oldest = 0;
+		{
+			std::lock_guard lock(m_mutex);
+			if (m_retired_bytes <= RetiredBytesLimit || m_retired.empty()) return;
+			oldest = m_retired.front().first;
+		}
+		const bool freed = WaitTick(oldest);
+		Reap();
+		if (!freed) return;
+	}
 }
 
 void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
@@ -613,6 +642,10 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		m_stats.bytes -= import.bytes;
 	}
 	m_generation++;
+	if (m_reached && m_store_tick != 0 && !m_scheduler.IsFree(m_store_tick)) {
+		(void)WaitTick(m_store_tick);
+		m_stats.waits++;
+	}
 	const auto            tick = m_scheduler.CurrentTick();
 	std::vector<Imported> kept;
 	for (auto& import: doomed) {
@@ -631,6 +664,7 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		WriteEntries(import, true);
 		m_stats.bytes += import.bytes;
 	}
+	TrimRetired();
 }
 
 }
