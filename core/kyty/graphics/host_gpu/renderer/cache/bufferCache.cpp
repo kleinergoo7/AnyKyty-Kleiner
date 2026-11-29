@@ -240,6 +240,7 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 
 template <bool async>
 bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size) {
+	KYTY_FRAME_STAGE(Readback);
 	const auto&                 buffer = *m_storage;
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
@@ -448,6 +449,7 @@ void BufferCache::InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
+	KYTY_FRAME_STAGE(Sync);
 	const auto end   = vaddr + size;
 	const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto last  = Common::AlignUp(end, TRACKER_PAGE_SIZE);
@@ -560,6 +562,7 @@ void BufferCache::CountWriteFault(WriteFaultOwner owner, bool image) {
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault) {
+	KYTY_FRAME_STAGE(Readback);
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
@@ -754,6 +757,7 @@ void BufferCache::LogReadbackSummary() {
 
 void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault,
                                        bool command_processor) {
+	KYTY_FRAME_STAGE(Readback);
 	auto&             gpu         = m_scheduler.Context().GetGpu();
 	uint64_t          tick        = 0;
 	uint64_t          read_size   = size;
@@ -1170,6 +1174,7 @@ void BufferCache::ReadbackQueue::Finish(GraphicContext& graphics) {
 }
 
 void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size) {
+	KYTY_FRAME_STAGE(Readback);
 	int64_t start = 0;
 	if (trace) {
 		start = SteadyNs();
@@ -1363,6 +1368,7 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::TryReadCopyFeedback(uint64_t vaddr, uint64_t size) {
+	KYTY_FRAME_STAGE(Readback);
 	if (!m_copy_feedback || m_resources == nullptr) return false;
 	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
@@ -1513,6 +1519,7 @@ void BufferCache::CacheFaultedMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::FinishHostCopies() {
+	KYTY_FRAME_STAGE(Upload);
 	DrainHostCopies();
 	if (auto* copies = m_scheduler.HostCopies(); copies != nullptr && m_protect_jobs != 0) {
 		copies->WaitFor(m_protect_jobs);
@@ -1917,6 +1924,7 @@ void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t
 }
 
 vk::Buffer BufferCache::UploadCopies(std::vector<vk::BufferCopy>& copies, uint64_t total_size) {
+	KYTY_FRAME_STAGE(Upload);
 	const auto& buffer = *m_storage;
 	if (copies.empty()) {
 		return nullptr;
@@ -2387,6 +2395,7 @@ uint64_t BufferCache::WriteTicks::Latest(uint64_t begin, uint64_t end) const {
 
 void BufferCache::CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask,
                                    uint32_t function, Buffer& result) {
+	KYTY_FRAME_STAGE(Label);
 	struct Push {
 		uint32_t reference[2];
 		uint32_t mask[2];
@@ -2512,6 +2521,7 @@ void BufferCache::AddMirrorLine(uint64_t line) {
 }
 
 bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size) {
+	KYTY_FRAME_STAGE(Readback);
 	if (size == 0 || size > MirrorMaxRead || m_device_address_pending ||
 	    !GuestGpu::IsGpuThread()) {
 		return false;
@@ -2639,6 +2649,7 @@ void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 }
 
 bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies, uint64_t total_size) {
+	KYTY_FRAME_STAGE(Readback);
 	if (!m_graphics.readback_queue || m_device_address_pending) {
 		return false;
 	}
@@ -3294,7 +3305,7 @@ void BufferCache::PaceGuestMirror() {
 }
 
 void BufferCache::EvictOldBlocks() {
-	KYTY_FRAME_STAGE(Mirror);
+	KYTY_FRAME_STAGE(Evict);
 	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
 	}
@@ -3328,6 +3339,7 @@ void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {
 }
 
 void BufferCache::EvictBlocks(const GuestMirror::Runs& runs) {
+	KYTY_FRAME_STAGE(Evict);
 	if (runs.empty()) {
 		return;
 	}

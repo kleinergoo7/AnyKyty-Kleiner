@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -43,6 +44,42 @@ void Dispatch(std::chrono::microseconds tables) {
 	}
 }
 
+class FakeGpu final: public Profile::GpuTimer {
+public:
+	Result Read(int32_t slot, Profile::GpuFrame& frame) override {
+		if (slot == 7) return Result::Pending;
+		frame.busy_ms                                    = 5.0;
+		frame.span_ms                                    = 6.0;
+		frame.buffers                                    = 3;
+		frame.detailed                                   = slot == 1;
+		frame.by[static_cast<size_t>(Profile::GpuOp::Dispatch)] = 4.0;
+		frame.by[static_cast<size_t>(Profile::GpuOp::Barrier)]  = 1.0;
+		frame.top[0]    = {0xabcd, 3.5, 2, Profile::GpuOp::Dispatch};
+		frame.top_count = frame.detailed ? 1 : 0;
+		return Result::Ready;
+	}
+	void Abandon(int32_t slot) override { abandoned.push_back(slot); }
+	void Collect() override {}
+
+	std::vector<int32_t> abandoned;
+};
+
+void Churn(int batches, int per_batch) {
+	for (int batch = 0; batch < batches; ++batch) {
+		std::vector<std::thread> threads;
+		for (int index = 0; index < per_batch; ++index) {
+			threads.emplace_back([] {
+				Profile::Count(Counter::GuestSubmits);
+				const Scope flip_wait(Stage::WaitFlip);
+				Spin(std::chrono::microseconds(50));
+			});
+		}
+		for (auto& thread: threads) thread.join();
+		std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		Profile::EndFrame(-1);
+	}
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -61,19 +98,26 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "%s: FAILED: cannot start the profile in %s\n", Name, argv[1]);
 		return 1;
 	}
+	FakeGpu gpu;
+	Profile::SetGpuTimer(&gpu);
 	Profile::NameThread("Thread_GpuExecute");
 	std::atomic<bool> stop {false};
 	std::thread       record([&stop] {
         Profile::NameThread("Thread_GpuRecord");
         while (!stop.load(std::memory_order_relaxed)) {
             {
-                const Scope wait(Stage::Wait);
+                const Scope idle(Stage::Idle);
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             const Scope replay(Stage::Replay);
             const Scope submit(Stage::Submit);
             Profile::Count(Counter::Submits);
-            Spin(std::chrono::microseconds(200));
+            {
+                const Scope lock(Stage::QueueLock);
+                Spin(std::chrono::microseconds(50));
+            }
+            const Scope vk_submit(Stage::VkSubmit);
+            Spin(std::chrono::microseconds(150));
         }
     });
 	for (int frame = 0; frame < 10; ++frame) {
@@ -82,7 +126,28 @@ int main(int argc, char** argv) {
 			Profile::Event(Profile::EventKind::Stall, Profile::OpKind::Dispatch, 0x55, 0x66, 12.5,
 			               "compute-wait generic-unbound:cs");
 			for (int skip = 0; skip < 2; ++skip) {
-				Profile::Event(Profile::EventKind::Skip, Profile::OpKind::Draw, 0x77, 0, 0, "NoPipeline");
+				Profile::Tally(Profile::EventKind::Skip, Profile::OpKind::Draw, 0x77, "NoPipeline");
+			}
+			for (int fallback = 0; fallback < 5000; ++fallback) {
+				Profile::Tally(Profile::EventKind::Fallback, Profile::OpKind::None, 0x88,
+				               "bindless table texture bound as null image");
+			}
+			for (int image = 0; image < 3; ++image) {
+				Profile::Count(Counter::NullImages);
+				Profile::Tally(Profile::EventKind::NullImage, Profile::OpKind::None, 0x99, "incompatible view",
+				               "R8G8B8A8Unorm as R32Uint");
+			}
+			{
+				const Scope flip(Stage::Flip);
+				const Scope flush(Stage::Flush);
+				Profile::NoteSubmit();
+				Profile::NoteSubmit();
+			}
+			{
+				const Scope readback(Stage::Readback);
+				Profile::NoteSubmit();
+				const Scope wait(Stage::WaitGpu);
+				std::this_thread::sleep_for(std::chrono::milliseconds(3));
 			}
 		}
 		for (int dispatch = 0; dispatch < 4; ++dispatch) Dispatch(std::chrono::microseconds(1000));
@@ -90,13 +155,34 @@ int main(int argc, char** argv) {
 			const Scope idle(Stage::Idle);
 			std::this_thread::sleep_for(std::chrono::milliseconds(2));
 		}
-		Profile::EndFrame(-1);
+		Profile::EndFrame(frame == 1 ? 1 : frame == 2 ? 2 : -1);
 	}
 	Dispatch(std::chrono::microseconds(1100000));
 	Profile::EndFrame(-1);
+	{
+		const Scope readback(Stage::Readback);
+		const Scope wait(Stage::WaitGpu);
+		std::this_thread::sleep_for(std::chrono::milliseconds(700));
+	}
+	Profile::EndFrame(-1);
+	Churn(10, 30);
+	std::thread resolve([] {
+		Profile::Count(Counter::Callbacks);
+		Profile::NameThread("Thread_GpuResolve");
+		const Scope stage(Stage::Resolve);
+		Spin(std::chrono::microseconds(3000));
+	});
+	resolve.join();
+	Profile::EndFrame(-1);
+	Dispatch(std::chrono::microseconds(500));
+	Profile::EndFrame(7);
 	stop.store(true, std::memory_order_relaxed);
 	record.join();
 	Profile::Stop();
+	if (gpu.abandoned != std::vector<int32_t> {7}) {
+		std::fprintf(stderr, "%s: FAILED: the pending GPU slot was not abandoned at the stop\n", Name);
+		return 1;
+	}
 	std::printf("%s: ok %s\n", Name, argv[1]);
 	return 0;
 }

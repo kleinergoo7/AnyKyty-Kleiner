@@ -175,9 +175,9 @@ void Lost(Kind kind, Cause cause, uint64_t shader_hash) {
 	t_cause = Cause::Unknown;
 	if (FrameProfile::On()) [[unlikely]] {
 		FrameProfile::Count(FrameProfile::Counter::Skipped);
-		FrameProfile::Event(FrameProfile::EventKind::Skip,
-		                    kind == Kind::Draw ? FrameProfile::OpKind::Draw : FrameProfile::OpKind::Dispatch, shader_hash, 0,
-		                    0, CauseName(cause));
+		FrameProfile::Tally(FrameProfile::EventKind::Skip,
+		                    kind == Kind::Draw ? FrameProfile::OpKind::Draw : FrameProfile::OpKind::Dispatch, shader_hash,
+		                    CauseName(cause));
 	}
 	auto& state = Get();
 	{

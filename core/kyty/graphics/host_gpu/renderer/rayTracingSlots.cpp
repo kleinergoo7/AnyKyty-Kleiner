@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "gpu_tiler_shaders/hle_blas_refit_spv.h"
 #include "gpu_tiler_shaders/hle_tlas_spv.h"
@@ -1560,6 +1561,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	g_rt_stats.native.Add();
 	auto& readback = m_readbacks[m_readback_index];
 	if (readback.tick != 0) {
+		KYTY_FRAME_STAGE(Readback);
 		m_scheduler.Wait(readback.tick);
 		m_scheduler.PopPendingOperations();
 	}

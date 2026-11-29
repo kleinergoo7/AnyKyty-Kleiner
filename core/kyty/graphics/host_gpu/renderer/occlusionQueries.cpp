@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 
 #include "common/assert.h"
+#include "common/frameProfile.h"
 #include "common/hackNotice.h"
 #include "common/logging/log.h"
 #include "gpu_tiler_shaders/occlusion_counters_spv.h"
@@ -174,6 +175,7 @@ void OcclusionQueries::OnFrame() {
 	}
 	auto& scheduler = m_context.GetCommandScheduler();
 	if (tick != 0 && !scheduler.GetMasterSemaphore().IsFree(tick)) {
+		KYTY_FRAME_STAGE(Query);
 		scheduler.Wait(tick);
 	}
 	m_frame++;
@@ -382,6 +384,7 @@ bool OcclusionQueries::MayReadPendingDump(uint64_t address, uint64_t size) const
 }
 
 void OcclusionQueries::WaitAndPublish(uint64_t tick) {
+	KYTY_FRAME_STAGE(Query);
 	auto& scheduler = m_context.GetCommandScheduler();
 	if (!scheduler.GetMasterSemaphore().IsFree(tick)) {
 		scheduler.Wait(tick);

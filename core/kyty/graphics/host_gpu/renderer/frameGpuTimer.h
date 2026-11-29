@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -16,7 +18,10 @@ struct GraphicContext;
 
 class FrameGpuTimer final: public Common::FrameProfile::GpuTimer {
 public:
+	using GpuOp = Common::FrameProfile::GpuOp;
+
 	[[nodiscard]] static std::unique_ptr<FrameGpuTimer> Create(GraphicContext& graphics);
+	static void StampActive(const CommandRecorder& command, GpuOp op);
 	~FrameGpuTimer() override;
 	FrameGpuTimer(const FrameGpuTimer&)            = delete;
 	FrameGpuTimer& operator=(const FrameGpuTimer&) = delete;
@@ -24,32 +29,58 @@ public:
 	void    OnBegin(const CommandRecorder& command);
 	void    OnSubmit(const CommandRecorder& command);
 	int32_t OnFlip(uint64_t ending_frame, uint32_t every);
-	Result  Read(int32_t slot, double& milliseconds) override;
+	void    Stop();
+	Result  Read(int32_t slot, Common::FrameProfile::GpuFrame& frame) override;
+	void    Abandon(int32_t slot) override;
+	void    Collect() override;
 
 private:
-	static constexpr uint32_t Slots = 8;
-	static constexpr uint32_t Pairs = 64;
+	static constexpr uint32_t Records       = 16;
+	static constexpr uint32_t BlockQueries  = 512;
+	static constexpr uint32_t PoolQueries   = 4096;
+	static constexpr uint32_t BlocksPerPool = PoolQueries / BlockQueries;
+	static constexpr uint32_t MaxPools      = 64;
 
-	enum SlotState : uint32_t { Free, Recording, Closed };
+	enum RecordState : uint32_t { Free, Recording, Closed, Abandoned };
 
-	struct Slot {
-		std::atomic<uint32_t> state {Free};
-		std::atomic<uint32_t> pairs {0};
+	struct Meta {
+		uint64_t shader;
+		GpuOp    op;
 	};
 
-	FrameGpuTimer(vk::Device device, vk::QueryPool pool, uint64_t mask, double period_ms);
-	void Close();
+	struct Record {
+		std::atomic<uint32_t> state {Free};
+		std::atomic<bool>     abandon {false};
+		std::atomic<uint64_t> abandoned_ns {0};
+		std::vector<uint32_t> blocks;
+		std::vector<Meta>     metas;
+		uint32_t              count    = 0;
+		uint32_t              lost     = 0;
+		bool                  detailed = false;
+		bool                  full     = false;
+	};
 
-	vk::Device                m_device;
-	vk::QueryPool             m_pool;
-	uint64_t                  m_mask;
-	double                    m_period_ms;
-	std::array<Slot, Slots>   m_slots;
-	int32_t                   m_active  = -1;
-	uint32_t                  m_used    = 0;
-	bool                      m_open    = false;
-	bool                      m_closing = false;
-	bool                      m_armed   = false;
+	FrameGpuTimer(vk::Device device, uint64_t mask, double period_ms);
+	void Stamp(const CommandRecorder& command, GpuOp op);
+	bool Write(const CommandRecorder& command, GpuOp op, uint64_t shader);
+	void Close();
+	bool Fetch(Record& record, bool require_all);
+	void Release(Record& record);
+
+	vk::Device                  m_device;
+	uint64_t                    m_mask;
+	double                      m_period_ms;
+	std::mutex                  m_mutex;
+	std::vector<vk::QueryPool>  m_pools;
+	std::vector<uint32_t>       m_free_blocks;
+	std::array<Record, Records> m_records;
+	std::vector<uint64_t>       m_results;
+	std::atomic<const void*>    m_identity {nullptr};
+	std::atomic<bool>           m_stopped {false};
+	int32_t                     m_active      = -1;
+	bool                        m_open        = false;
+	bool                        m_closing     = false;
+	bool                        m_detail_next = false;
 };
 
 }

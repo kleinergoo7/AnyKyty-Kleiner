@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/frameProfile.h"
 #include "common/spscQueue.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -188,6 +189,10 @@ public:
 		EXIT_IF(m_stream != nullptr || m_direct == nullptr);
 		return m_direct;
 	}
+	[[nodiscard]] const void* Identity() const noexcept {
+		return m_stream != nullptr ? static_cast<const void*>(m_stream)
+		                           : static_cast<const void*>(static_cast<VkCommandBuffer>(m_direct));
+	}
 
 	void pipelineBarrier(vk::PipelineStageFlags src_stages, vk::PipelineStageFlags dst_stages,
 	                     vk::DependencyFlags dependency, uint32_t memory_count,
@@ -226,6 +231,7 @@ public:
 	void beginRendering(const vk::RenderingInfo& rendering) const;
 	void beginRendering(const vk::RenderingInfo* rendering) const { beginRendering(*rendering); }
 	void endRendering() const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Pass);
 		if (m_stream == nullptr) {
 			m_direct.endRendering();
 			return;
@@ -286,6 +292,7 @@ public:
 	}
 
 	void dispatch(uint32_t x, uint32_t y, uint32_t z) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Dispatch);
 		if (m_stream == nullptr) {
 			m_direct.dispatch(x, y, z);
 			return;
@@ -294,6 +301,7 @@ public:
 	}
 	void clearAttachments(uint32_t attachment_count, const vk::ClearAttachment* attachments,
 	                      uint32_t rect_count, const vk::ClearRect* rects) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Copy);
 		if (m_stream == nullptr) {
 			m_direct.clearAttachments(attachment_count, attachments, rect_count, rects);
 			return;
@@ -323,6 +331,7 @@ public:
 	}
 	void dispatchBase(uint32_t base_x, uint32_t base_y, uint32_t base_z, uint32_t x, uint32_t y,
 	                  uint32_t z) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Dispatch);
 		if (m_stream == nullptr) {
 			m_direct.dispatchBase(base_x, base_y, base_z, x, y, z);
 			return;
@@ -331,6 +340,7 @@ public:
 		    [=](vk::CommandBuffer c) { c.dispatchBase(base_x, base_y, base_z, x, y, z); });
 	}
 	void dispatchIndirect(vk::Buffer buffer, vk::DeviceSize offset) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Dispatch);
 		if (m_stream == nullptr) {
 			m_direct.dispatchIndirect(buffer, offset);
 			return;
@@ -339,6 +349,7 @@ public:
 	}
 	void draw(uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
 	          uint32_t first_instance) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Draw);
 		if (m_stream == nullptr) {
 			m_direct.draw(vertex_count, instance_count, first_vertex, first_instance);
 			return;
@@ -349,6 +360,7 @@ public:
 	}
 	void drawIndexed(uint32_t index_count, uint32_t instance_count, uint32_t first_index,
 	                 int32_t vertex_offset, uint32_t first_instance) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexed(index_count, instance_count, first_index, vertex_offset,
 			                     first_instance);
@@ -360,6 +372,7 @@ public:
 	}
 	void drawIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
 	                  uint32_t stride) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndirect(buffer, offset, draw_count, stride);
 			return;
@@ -369,6 +382,7 @@ public:
 	}
 	void drawIndexedIndirect(vk::Buffer buffer, vk::DeviceSize offset, uint32_t draw_count,
 	                         uint32_t stride) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexedIndirect(buffer, offset, draw_count, stride);
 			return;
@@ -379,6 +393,7 @@ public:
 	void drawIndirectCount(vk::Buffer buffer, vk::DeviceSize offset, vk::Buffer count_buffer,
 	                       vk::DeviceSize count_offset, uint32_t max_draw_count,
 	                       uint32_t stride) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndirectCount(buffer, offset, count_buffer, count_offset, max_draw_count,
 			                           stride);
@@ -391,6 +406,7 @@ public:
 	void drawIndexedIndirectCount(vk::Buffer buffer, vk::DeviceSize offset,
 	                              vk::Buffer count_buffer, vk::DeviceSize count_offset,
 	                              uint32_t max_draw_count, uint32_t stride) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawIndexedIndirectCount(buffer, offset, count_buffer, count_offset,
 			                                  max_draw_count, stride);
@@ -402,6 +418,7 @@ public:
 		});
 	}
 	void drawMeshTasksEXT(uint32_t x, uint32_t y, uint32_t z) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Draw);
 		if (m_stream == nullptr) {
 			m_direct.drawMeshTasksEXT(x, y, z);
 			return;
@@ -473,6 +490,7 @@ public:
 	}
 	void fillBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::DeviceSize size,
 	                uint32_t value) const {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Copy);
 		if (m_stream == nullptr) {
 			m_direct.fillBuffer(buffer, offset, size, value);
 			return;
@@ -628,6 +646,22 @@ public:
 	}
 
 private:
+	class StampAfter {
+	public:
+		StampAfter(const CommandRecorder& recorder, Common::FrameProfile::GpuOp op) noexcept: m_recorder(recorder), m_op(op) {}
+		~StampAfter() {
+			if (Common::FrameProfile::GpuOps()) [[unlikely]] m_recorder.StampGpu(m_op);
+		}
+		StampAfter(const StampAfter&)            = delete;
+		StampAfter& operator=(const StampAfter&) = delete;
+
+	private:
+		const CommandRecorder&      m_recorder;
+		Common::FrameProfile::GpuOp m_op;
+	};
+
+	void StampGpu(Common::FrameProfile::GpuOp op) const;
+
 	vk::CommandBuffer m_direct = nullptr;
 	CommandStream*    m_stream = nullptr;
 };

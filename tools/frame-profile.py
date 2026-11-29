@@ -2,7 +2,6 @@
 import argparse
 import json
 import math
-import os
 import shutil
 import subprocess
 import sys
@@ -10,13 +9,15 @@ import zlib
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-SCHEMA_VERSION = 2
-KEYS = ("frame", "t", "wall_ms", "stage_thread", "threads", "stages", "side", "counts", "gpu_ms", "paths",
-        "compiles", "game", "memory", "stalls", "stalls_more", "stall_ms", "skipped", "skipped_more", "fallbacks",
-        "fallbacks_more")
+SCHEMA_VERSIONS = (2, 3)
+COMMON_KEYS = ("frame", "t", "wall_ms", "stage_thread", "threads", "stages", "counts", "gpu_ms", "paths", "compiles",
+               "game", "memory", "stalls", "stalls_more", "stall_ms", "skipped", "skipped_more", "fallbacks",
+               "fallbacks_more")
+V3_KEYS = ("by_thread", "waits", "submits_by", "gpu", "null_images", "null_images_more")
 WORST = 20
 TOP_STAGES = 5
 TOLERANCE = 0.10
+QUIET = ("idle", "other")
 
 
 class SchemaError(ValueError):
@@ -35,10 +36,31 @@ def check_times(where, value):
             raise SchemaError(f"{where}.{key} is not a time in ms")
 
 
+def check_list(line, key):
+    if not isinstance(line.get(key), list) or not isinstance(line.get(f"{key}_more"), int):
+        raise SchemaError(f"{key} is not a capped list")
+    for item in line[key]:
+        if not isinstance(item, dict) or not isinstance(item.get("shader"), str) or not isinstance(item.get("cause"), str):
+            raise SchemaError(f"{key} holds an entry without shader and cause")
+
+
+def upgrade(line):
+    if "by_thread" in line:
+        return line
+    by_thread = {kind: {"n": 1, "cpu": line["threads"].get(kind, 0.0), "wall": dict(stages)}
+                 for kind, stages in line.get("side", {}).items()}
+    by_thread[line["stage_thread"]] = {"n": 1, "cpu": line["threads"].get(line["stage_thread"], 0.0),
+                                       "wall": dict(line["stages"])}
+    line.update({"by_thread": by_thread, "waits": {}, "submits_by": {}, "gpu": None, "null_images": [],
+                 "null_images_more": 0})
+    return line
+
+
 def validate(line, meta):
     if not isinstance(line, dict):
         raise SchemaError("a line is not an object")
-    missing = [key for key in KEYS if key not in line]
+    keys = COMMON_KEYS + (V3_KEYS if meta is None or meta.get("version", 3) >= 3 else ("side",))
+    missing = [key for key in keys if key not in line]
     if missing:
         raise SchemaError(f"frame line lacks {', '.join(missing)}")
     if not isinstance(line["frame"], int) or line["frame"] < 1:
@@ -48,43 +70,55 @@ def validate(line, meta):
             raise SchemaError(f"{key} is not a positive number")
     if "partial" in line and line["partial"] is not True:
         raise SchemaError("partial is present but not true")
+    if not isinstance(line["stage_thread"], str):
+        raise SchemaError("stage_thread is not a string")
     check_times("threads", line["threads"])
     if "compile_wait" not in line["threads"]:
         raise SchemaError("threads.compile_wait is missing")
     check_times("stages", line["stages"])
-    if not isinstance(line["side"], dict):
-        raise SchemaError("side is not an object")
-    for kind, stages in line["side"].items():
-        check_times(f"side.{kind}", stages)
     check_times("paths", line["paths"])
     counts = line["counts"]
     if not isinstance(counts, dict) or any(not isinstance(v, int) or v < 0 for v in counts.values()):
         raise SchemaError("counts are not whole numbers")
+    upgrade(line)
+    for kind, entry in line["by_thread"].items():
+        if not isinstance(entry, dict) or not number(entry.get("cpu")) or not isinstance(entry.get("n"), int):
+            raise SchemaError(f"by_thread.{kind} lacks n and cpu")
+        check_times(f"by_thread.{kind}.wall", entry.get("wall"))
+    for kind, waits in line["waits"].items():
+        if not isinstance(waits, dict):
+            raise SchemaError(f"waits.{kind} is not an object")
+        for name, wait in waits.items():
+            if not isinstance(wait, dict) or not number(wait.get("ms")) or not isinstance(wait.get("n"), int):
+                raise SchemaError(f"waits.{kind}.{name} lacks ms and n")
+            check_times(f"waits.{kind}.{name}.in", wait.get("in"))
+    if not isinstance(line["submits_by"], dict) or any(not isinstance(v, int) for v in line["submits_by"].values()):
+        raise SchemaError("submits_by is not an object of counts")
     if meta is not None:
         expected = set(meta["counts"])
         if set(counts) != expected:
             raise SchemaError(f"counts keys {sorted(counts)} differ from the meta line {sorted(expected)}")
         stages = set(meta["stages"])
         unknown = set(line["stages"]) - stages
-        for side in line["side"].values():
-            unknown |= set(side) - stages
+        for entry in line["by_thread"].values():
+            unknown |= set(entry["wall"]) - stages
+        for waits in line["waits"].values():
+            unknown |= set(waits) - stages
         if unknown:
             raise SchemaError(f"unknown stages {sorted(unknown)}")
-        kinds = set(meta["threads"]) | {"compile_wait"}
-        if set(line["threads"]) - kinds:
-            raise SchemaError(f"unknown threads {sorted(set(line['threads']) - kinds)}")
+        kinds = set(meta["threads"])
+        if set(line["threads"]) - kinds - {"compile_wait"} or set(line["by_thread"]) - kinds:
+            raise SchemaError(f"unknown threads {sorted((set(line['threads']) | set(line['by_thread'])) - kinds - {'compile_wait'})}")
     for key in ("compiles", "game", "memory"):
         if not isinstance(line[key], dict) or any(v is not None and not number(v) for v in line[key].values()):
             raise SchemaError(f"{key} is not an object of numbers")
-    for key in ("stalls", "skipped", "fallbacks"):
-        if not isinstance(line[key], list) or not isinstance(line[f"{key}_more"], int):
-            raise SchemaError(f"{key} is not a capped list")
-        for item in line[key]:
-            if not isinstance(item, dict) or not isinstance(item.get("shader"), str) or not isinstance(item.get("cause"), str):
-                raise SchemaError(f"{key} holds an entry without shader and cause")
+    for key in ("stalls", "skipped", "fallbacks", "null_images"):
+        check_list(line, key)
     if line.get("partial"):
         if "open_op" in line and not isinstance(line["open_op"], dict):
             raise SchemaError("open_op is not an object")
+        if "now" in line and not isinstance(line["now"], dict):
+            raise SchemaError("now is not an object")
     else:
         if not isinstance(line.get("ops"), list) or len(line["ops"]) > 10:
             raise SchemaError("ops is not a list of at most 10 operations")
@@ -93,14 +127,28 @@ def validate(line, meta):
                 raise SchemaError("ops holds an entry without us and shader")
     if line["gpu_ms"] is not None and (not number(line["gpu_ms"]) or line["gpu_ms"] < 0):
         raise SchemaError("gpu_ms is neither null nor a time")
-    if not isinstance(line["stage_thread"], str):
-        raise SchemaError("stage_thread is not a string")
+    gpu = line["gpu"]
+    if gpu is not None:
+        if not isinstance(gpu, dict) or not number(gpu.get("busy_ms")) or not number(gpu.get("span_ms")):
+            raise SchemaError("gpu lacks busy_ms and span_ms")
+        if gpu.get("detailed"):
+            check_times("gpu.by", gpu.get("by"))
+            if not isinstance(gpu.get("top"), list) or len(gpu["top"]) > 5:
+                raise SchemaError("gpu.top is not a list of at most 5 operations")
+
+
+def read_lines(path):
+    texts = []
+    older = path.with_name(path.stem + ".1.jsonl")
+    for source in ((older,) if older.exists() else ()) + (path,):
+        texts.extend(source.read_text(encoding="utf-8").splitlines())
+    return texts
 
 
 def load(path):
     meta = None
     lines = []
-    texts = Path(path).read_text(encoding="utf-8").splitlines()
+    texts = read_lines(Path(path))
     for number_, text in enumerate(texts, 1):
         text = text.strip()
         if not text:
@@ -113,8 +161,8 @@ def load(path):
             raise SchemaError(f"line {number_}: {error}") from error
         if isinstance(value, dict) and "meta" in value:
             meta = value["meta"]
-            if meta.get("version") != SCHEMA_VERSION:
-                raise SchemaError(f"line {number_}: schema version {meta.get('version')} is not {SCHEMA_VERSION}")
+            if meta.get("version") not in SCHEMA_VERSIONS:
+                raise SchemaError(f"line {number_}: schema version {meta.get('version')} is not one of {SCHEMA_VERSIONS}")
             continue
         try:
             validate(value, meta)
@@ -155,10 +203,24 @@ def rounded(value, digits=3):
     return None if value is None else round(value, digits)
 
 
+def seconds_text(ms):
+    return f"{ms / 1000:.1f} s" if ms >= 1000 else f"{ms:.1f} ms"
+
+
+def top_waits(line, count=2):
+    waits = []
+    for kind, entries in line.get("waits", {}).items():
+        for name, wait in entries.items():
+            where = max(wait["in"].items(), key=lambda item: item[1])[0] if wait["in"] else None
+            waits.append((wait["ms"], kind, name, wait["n"], where))
+    waits.sort(reverse=True)
+    return waits[:count]
+
+
 def headline(line):
     wall = line["wall_ms"]
     parts = []
-    stages = sorted(((k, v) for k, v in line["stages"].items() if k != "idle"), key=lambda item: -item[1])
+    stages = sorted(((k, v) for k, v in line["stages"].items() if k not in QUIET), key=lambda item: -item[1])
     if stages and wall > 0:
         key, value = stages[0]
         text = f"{100 * value / wall:.0f} % {key}"
@@ -173,22 +235,46 @@ def headline(line):
     idle = line["stages"].get("idle", 0)
     if wall > 0 and idle / wall > 0.2:
         parts.append(f"{100 * idle / wall:.0f} % idle")
-    for key, name in (("skipped", "skipped"), ("fallbacks", "served by a fallback")):
+    for ms, kind, name, count, where in top_waits(line):
+        if wall > 0 and ms / wall >= 0.05:
+            parts.append(f"{kind} {name} {seconds_text(ms)}" + (f" in {where}" if where else "") + f" ({count}x)")
+    for kind, now in (line.get("now") or {}).items():
+        if now["ms"] >= 100:
+            parts.append(f"{kind} now in {now['at']} for {seconds_text(now['ms'])}")
+    submits = line.get("submits_by") or {}
+    if submits:
+        total = sum(submits.values())
+        parts.append(f"{total} submits (" + ", ".join(f"{n} {why}" for why, n in list(submits.items())[:3]) + ")")
+    for key, name in (("skipped", "skipped"), ("fallbacks", "served by a fallback"), ("null_images", "null images")):
         items = line.get(key) or []
         total = sum(item["n"] for item in items) + line.get(f"{key}_more", 0)
         if total:
             first = items[0]
-            parts.append(f"{total} {name} ({first['op']} {first['shader']}: {first['cause']})")
+            detail = f" {first['detail']}" if first.get("detail") else ""
+            parts.append(f"{total} {name} ({first['op']} {first['shader']}: {first['cause']}{detail})")
     stalls = line.get("stalls") or []
     if stalls:
         count = len(stalls) + line.get("stalls_more", 0)
         longest = stalls[0]
         parts.append(f"{count} blocking compile{'s' if count > 1 else ''}, {line.get('stall_ms', 0):.0f} ms, longest "
                      f"{longest['ms']:.0f} ms ({longest['op']} {longest['shader']}: {longest['cause']})")
-    if line.get("gpu_ms") is not None:
-        parts.append(f"GPU {line['gpu_ms']:.1f} ms")
+    gpu = line.get("gpu")
+    if gpu:
+        text = f"GPU busy {gpu['busy_ms']:.1f} ms of {gpu['span_ms']:.1f} ms"
+        if gpu.get("detailed") and gpu.get("top"):
+            top = gpu["top"][0]
+            text += f" (top {top['op']} {top['shader']}: {top['ms']:.1f} ms)"
+        parts.append(text)
     mark = " (not presented yet)" if line.get("partial") else ""
     return f"frame {line['frame']}{mark}, {wall:.1f} ms: " + ", ".join(parts)
+
+
+def add(into, key, value):
+    into[key] = into.get(key, 0) + value
+
+
+def sort_ms(values, digits=3):
+    return {key: rounded(value, digits) for key, value in sorted(values.items(), key=lambda item: -item[1])}
 
 
 def summarize(meta, lines):
@@ -196,36 +282,66 @@ def summarize(meta, lines):
     walls = [line["wall_ms"] for line in full.values()]
     wall_total = sum(line["wall_ms"] for line in frames)
     stage_totals = {}
-    side_totals = {}
     thread_totals = {}
+    by_thread = {}
+    waits = {}
+    submits_by = {}
     count_totals = {key: 0 for key in meta["counts"]}
     deviations = []
     for line in frames:
         for key, value in line["stages"].items():
-            stage_totals[key] = stage_totals.get(key, 0.0) + value
-        for kind, stages in line["side"].items():
-            into = side_totals.setdefault(kind, {})
-            for key, value in stages.items():
-                into[key] = into.get(key, 0.0) + value
+            add(stage_totals, key, value)
         for key, value in line["threads"].items():
-            thread_totals[key] = thread_totals.get(key, 0.0) + value
+            add(thread_totals, key, value)
+        for kind, entry in line["by_thread"].items():
+            into = by_thread.setdefault(kind, {"threads": 0, "cpu": 0.0, "wall": {}})
+            into["threads"] = max(into["threads"], entry["n"])
+            into["cpu"] += entry["cpu"]
+            for key, value in entry["wall"].items():
+                add(into["wall"], key, value)
+        for kind, entries in line["waits"].items():
+            for name, wait in entries.items():
+                into = waits.setdefault(f"{kind}.{name}", {"ms": 0.0, "n": 0, "in": {}})
+                into["ms"] += wait["ms"]
+                into["n"] += wait["n"]
+                for where, ms in wait["in"].items():
+                    add(into["in"], where, ms)
+        for why, n in line["submits_by"].items():
+            add(submits_by, why, n)
         for key, value in line["counts"].items():
             count_totals[key] = count_totals.get(key, 0) + value
         if line["wall_ms"] > 0:
             deviations.append(abs(sum(line["stages"].values()) - line["wall_ms"]) / line["wall_ms"])
     gpu = [line["gpu_ms"] for line in full.values() if line["gpu_ms"] is not None]
-    events = {"stalls": 0, "stall_ms": 0.0, "skipped": 0, "fallbacks": 0}
+    gpu_by = {}
+    gpu_top = {}
+    gpu_detailed = 0
+    gpu_idle = []
+    for line in full.values():
+        entry = line["gpu"]
+        if not entry:
+            continue
+        gpu_idle.append(entry.get("idle_ms", 0.0))
+        if entry.get("detailed"):
+            gpu_detailed += 1
+            for key, value in entry["by"].items():
+                add(gpu_by, key, value)
+            for op in entry["top"]:
+                into = gpu_top.setdefault(f"{op['op']} {op['shader']}", [0.0, 0])
+                into[0] += op["ms"]
+                into[1] += op["n"]
+    events = {"stalls": 0, "stall_ms": 0.0, "skipped": 0, "fallbacks": 0, "null_images": 0}
     causes = {}
     shaders = {}
     for line in frames:
         events["stalls"] += len(line["stalls"]) + line["stalls_more"]
         events["stall_ms"] += line["stall_ms"]
-        for key in ("skipped", "fallbacks"):
+        for key in ("skipped", "fallbacks", "null_images"):
             events[key] += sum(item["n"] for item in line[key]) + line[f"{key}_more"]
-        for key in ("stalls", "skipped", "fallbacks"):
+        for key, name in (("stalls", "stall"), ("skipped", "skip"), ("fallbacks", "fallback"), ("null_images", "null image")):
             for item in line[key]:
-                name = f"{key[:-1] if key != 'fallbacks' else 'fallback'} {item['op']} {item['shader']}: {item['cause']}"
-                causes[name] = causes.get(name, 0) + item.get("n", 1)
+                detail = f" {item['detail']}" if item.get("detail") else ""
+                add(causes, f"{name} {item['op']} {item['shader']}: {item['cause']}{detail}", item.get("n", 1))
         for op in line.get("ops") or []:
             entry = shaders.setdefault(f"{op['op']} {op['shader']}", {"us": 0.0, "times": 0, "slots": 0})
             entry["us"] += op["us"]
@@ -248,11 +364,9 @@ def summarize(meta, lines):
     game["flip_wait_ms"] = round(game["flip_wait_ms"], 3)
     events["stall_ms"] = round(events["stall_ms"], 3)
     seconds = (max(line["t"] for line in lines) - min(line["t"] - line["wall_ms"] / 1000 for line in lines)) if lines else 0
-    named = sum(value for key, value in stage_totals.items() if key not in ("other", "idle"))
-    shares = {
-        key: round(value / wall_total, 4) if wall_total > 0 else 0.0
-        for key, value in sorted(stage_totals.items(), key=lambda item: -item[1])
-    }
+    named = sum(value for key, value in stage_totals.items() if key not in QUIET)
+    shares = {key: round(value / wall_total, 4) if wall_total > 0 else 0.0
+              for key, value in sorted(stage_totals.items(), key=lambda item: -item[1])}
     worst = []
     for line in sorted(frames, key=lambda item: -item["wall_ms"])[:WORST]:
         top = sorted(line["stages"].items(), key=lambda item: -item[1])[:TOP_STAGES]
@@ -264,12 +378,21 @@ def summarize(meta, lines):
             "gpu_ms": line["gpu_ms"],
             "top_stages": [[key, round(value, 3)] for key, value in top],
             "threads": {key: round(value, 3) for key, value in line["threads"].items()},
+            "by_thread": {kind: {"cpu": rounded(entry["cpu"]),
+                                 "wall": [[key, rounded(value)] for key, value in
+                                          sorted(entry["wall"].items(), key=lambda item: -item[1])[:3]]}
+                          for kind, entry in line["by_thread"].items()},
+            "waits": [[f"{kind}.{name}", rounded(ms), count, where] for ms, kind, name, count, where in top_waits(line, 4)],
+            "now": line.get("now"),
+            "submits_by": line["submits_by"],
             "counts": {key: value for key, value in line["counts"].items() if value},
             "summary": headline(line),
             "ops": (line.get("ops") or [])[:5],
+            "gpu": line["gpu"],
             "stalls": line["stalls"][:5],
             "skipped": line["skipped"][:5],
             "fallbacks": line["fallbacks"][:5],
+            "null_images": line["null_images"][:5],
         })
     over = sum(1 for value in deviations if value > TOLERANCE)
     return {
@@ -291,13 +414,22 @@ def summarize(meta, lines):
         "gpu_ms": {
             "samples": len(gpu),
             "mean": rounded(sum(gpu) / len(gpu)) if gpu else None,
+            "p50": rounded(percentile(gpu, 0.50)),
             "max": rounded(max(gpu)) if gpu else None,
+            "idle_mean": rounded(sum(gpu_idle) / len(gpu_idle)) if gpu_idle else None,
+            "detailed_frames": gpu_detailed,
+            "by": sort_ms(gpu_by),
+            "top": [[name, rounded(value[0]), value[1]] for name, value in
+                    sorted(gpu_top.items(), key=lambda item: -item[1][0])[:10]],
         },
         "totals": {
-            "stages": {key: rounded(value) for key, value in sorted(stage_totals.items(), key=lambda item: -item[1])},
-            "side": {kind: {key: rounded(value) for key, value in sorted(stages.items(), key=lambda item: -item[1])}
-                     for kind, stages in sorted(side_totals.items())},
-            "threads": {key: rounded(value) for key, value in sorted(thread_totals.items(), key=lambda item: -item[1])},
+            "stages": sort_ms(stage_totals),
+            "threads": sort_ms(thread_totals),
+            "by_thread": {kind: {"threads": entry["threads"], "cpu": rounded(entry["cpu"]), "wall": sort_ms(entry["wall"])}
+                          for kind, entry in sorted(by_thread.items(), key=lambda item: -item[1]["cpu"])},
+            "waits": {key: {"ms": rounded(entry["ms"]), "n": entry["n"], "in": sort_ms(entry["in"])}
+                      for key, entry in sorted(waits.items(), key=lambda item: -item[1]["ms"])},
+            "submits_by": dict(sorted(submits_by.items(), key=lambda item: -item[1])),
             "counts": count_totals,
         },
         "stage_shares": shares,
@@ -389,6 +521,10 @@ def flame(stacks, out, title):
     return "built-in"
 
 
+def joined(values, limit, unit=" ms"):
+    return ", ".join(f"{key} {value}{unit}" for key, value in list(values.items())[:limit])
+
+
 def report(summary, drawer, run):
     out = []
     wall = summary["wall_ms"]
@@ -399,20 +535,33 @@ def report(summary, drawer, run):
         out.append(f"frames that never presented: {frames[:10]}{' ...' if len(frames) > 10 else ''}")
     out.append(f"wall_ms mean {wall['mean']} p50 {wall['p50']} p90 {wall['p90']} p99 {wall['p99']} max {wall['max']}")
     gpu = summary["gpu_ms"]
-    out.append(f"gpu_ms {gpu['samples']} samples, mean {gpu['mean']}, max {gpu['max']}")
+    out.append(f"gpu busy ms: {gpu['samples']} frames, mean {gpu['mean']}, p50 {gpu['p50']}, max {gpu['max']}, "
+               f"GPU idle inside the frame span {gpu['idle_mean']} ms on average")
+    if gpu["detailed_frames"]:
+        out.append(f"  gpu by category over {gpu['detailed_frames']} detailed frames: {joined(gpu['by'], 6)}")
+        for name, ms, count in gpu["top"][:5]:
+            out.append(f"  gpu top {name}: {ms} ms over {count} operations")
+    out.append("where the frames went, by thread (CPU ms, then wall ms by stage):")
+    for kind, entry in list(summary["totals"]["by_thread"].items())[:8]:
+        out.append(f"  {kind:<12} x{entry['threads']:<3} cpu {entry['cpu']:>11} ms | {joined(entry['wall'], 6)}")
     out.append("stage shares of wall time (flipping thread):")
     for key, share in list(summary["stage_shares"].items())[:12]:
         out.append(f"  {key:<18} {100 * share:6.2f} %  {summary['totals']['stages'][key]:>12.3f} ms")
-    threads = summary["totals"]["threads"]
-    out.append("thread CPU ms: " + ", ".join(f"{key} {value}" for key, value in threads.items()))
-    for kind, stages in summary["totals"]["side"].items():
-        out.append(f"{kind} stages ms: " + ", ".join(f"{key} {value}" for key, value in list(stages.items())[:8]))
+    waits = summary["totals"]["waits"]
+    if waits:
+        out.append("named waits (thread.wait: total, count, where):")
+        for key, entry in list(waits.items())[:10]:
+            out.append(f"  {key:<24} {entry['ms']:>11} ms  {entry['n']:>7}x  in {joined(entry['in'], 3)}")
+    submits = summary["totals"]["submits_by"]
+    if submits:
+        out.append("submits by reason: " + joined(submits, 10, ""))
     counts = summary["totals"]["counts"]
     out.append("counts: " + ", ".join(f"{key} {value}" for key, value in counts.items()))
     events = summary["events"]
     out.append(f"blocking compiles {events['stalls']} ({events['stall_ms']} ms), skipped {events['skipped']}, "
-               f"fallbacks {events['fallbacks']}; background compiles {summary['compiles']['background']} "
-               f"({summary['compiles']['driver_ms']} ms driver, {summary['compiles']['words']} words)")
+               f"fallbacks {events['fallbacks']}, null images {events['null_images']}; background compiles "
+               f"{summary['compiles']['background']} ({summary['compiles']['driver_ms']} ms driver, "
+               f"{summary['compiles']['words']} words)")
     game = summary["game"]
     out.append(f"game: {game['submits']} submits, {game['flips']} flips, waited {game['flip_wait_ms']} ms on flips, "
                f"at most {game['max_flips_behind']} flips behind")

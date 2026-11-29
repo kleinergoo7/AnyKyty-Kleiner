@@ -1052,6 +1052,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 
 void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 	const Common::FrameProfile::TimedCount waited(Common::FrameProfile::Counter::GuestFlipWaitUs);
+	KYTY_FRAME_STAGE(WaitFlip);
 	Common::LockGuard lock(m_mutex);
 	auto belongs_to_port = [&cfg](const auto& request) { return request.cfg == &cfg; };
 	while (std::count_if(m_requests.begin(), m_requests.end(), belongs_to_port) +
@@ -1066,6 +1067,7 @@ void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 
 void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 	const Common::FrameProfile::TimedCount waited(Common::FrameProfile::Counter::GuestFlipWaitUs);
+	KYTY_FRAME_STAGE(WaitFlip);
 	Common::LockGuard lock(m_mutex);
 
 	auto has_request = [this, &cfg, index] {

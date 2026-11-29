@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 
 #include "common/alignment.h"
+#include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -554,6 +555,7 @@ void GuestHostView::Publish() {
 
 void GuestHostView::WaitReaders() {
 	if (!m_reached) return;
+	KYTY_FRAME_STAGE(Readback);
 	if (m_scheduler.Active()) {
 		m_scheduler.Finish();
 	} else if (const auto tick = m_scheduler.CurrentTick() - 1; tick != 0 && !m_scheduler.IsFree(tick)) {

@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -33,29 +34,42 @@ namespace Common::FrameProfile {
 
 namespace Detail {
 std::atomic<bool> g_on {false};
+std::atomic<bool> g_gpu_ops {false};
 }
 
 namespace {
 
-constexpr size_t MaxThreads = 32;
-constexpr size_t MaxNodes   = 128;
-constexpr size_t RingSize   = 64;
-constexpr size_t TopOps     = 10;
-constexpr size_t EventRing  = 4096;
-constexpr size_t ListCap    = 8;
-constexpr uint16_t TrackerBit = 0x8000u;
+constexpr size_t   MaxThreads   = 256;
+constexpr size_t   MaxNodes     = 192;
+constexpr size_t   MaxSamples   = 8192;
+constexpr size_t   RingSize     = 64;
+constexpr size_t   TopOps       = 10;
+constexpr size_t   EventRing    = 1024;
+constexpr size_t   TallySize    = 2048;
+constexpr size_t   TallyProbe   = 64;
+constexpr size_t   ListCap      = 8;
+constexpr uint16_t TrackerBit   = 0x8000u;
+constexpr uint64_t RotateBytes  = uint64_t {256} << 20u;
+constexpr uint64_t GpuPatience  = 2'000'000'000u;
+constexpr uint64_t CpuRefreshNs = 50'000'000u;
+constexpr double   MinListedMs  = 0.05;
 
 constexpr std::array<std::string_view, StageCount> StageNames {
-    "other",       "idle",       "callback", "urgent",      "dispatch",   "draw",
+    "other",       "idle",        "callback",         "urgent",      "dispatch",       "draw",
     "pipeline_lookup", "compile_wait", "prepare_bindings", "tables", "bind_images", "bind_buffers",
-    "image_heap",  "commit",     "descriptor_writes", "reset_bindings", "barriers", "flush",
-    "submit",      "replay",     "wait",     "mirror",      "parse",      "resolve"};
+    "image_heap",  "commit",      "descriptor_writes", "reset_bindings", "barriers",     "flush",
+    "submit",      "replay",      "mirror",           "parse",       "resolve",        "wait_gpu",
+    "wait_ops",    "wait_copies", "wait_mirror",      "queue_lock",  "vk_submit",      "wait_label",
+    "wait_flip",   "readback",    "label",            "flip",        "sync",           "query",
+    "eop",         "writeback",   "fault",            "unmap",       "evict",          "upload",
+    "stream",      "guest_flush"};
 
 constexpr std::array<std::string_view, CounterCount> CounterNames {
-    "dispatches",   "draws",        "descriptors_written", "table_slots_resolved", "pipelines_missed",
-    "waits",        "submits",      "callbacks",           "barriers",             "generic_served",
-    "skipped",      "fallbacks",    "compiles",            "compile_us",           "compile_words",
-    "game_submits", "game_flips",   "game_flip_wait_us",   "mirror_bound_kib",     "mirror_unbound_kib"};
+    "dispatches",   "draws",      "descriptors_written", "table_slots_resolved", "pipelines_missed",
+    "waits",        "submits",    "callbacks",           "barriers",             "generic_served",
+    "skipped",      "fallbacks",  "null_images",         "compiles",             "compile_us",
+    "compile_words", "game_submits", "game_flips",       "game_flip_wait_us",    "mirror_bound_kib",
+    "mirror_unbound_kib"};
 
 constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram_budget_mib", "mirror_mib",
                                                                "pipelines"};
@@ -63,8 +77,24 @@ constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram
 constexpr std::array<std::string_view, static_cast<size_t>(OpKind::Count)> OpNames {"other", "draw", "dispatch",
                                                                                     "callback"};
 
-constexpr std::array<std::string_view, KindCount> KindNames {"other",  "guest",  "execute", "resolve",
-                                                             "record", "submit_ahead", "mirror", "compile"};
+constexpr std::array<std::string_view, KindCount> KindNames {"other",  "guest",        "execute", "resolve",
+                                                             "record", "submit_ahead", "mirror",  "compile"};
+
+constexpr std::array<std::string_view, GpuOpCount> GpuOpNames {"begin",   "end",  "dispatch", "draw",
+                                                               "copy",    "barrier", "pass",  "other"};
+
+constexpr std::array<Stage, 9> WaitStages {Stage::CompileWait, Stage::WaitGpu,  Stage::WaitOps,
+                                           Stage::WaitCopies,  Stage::WaitMirror, Stage::QueueLock,
+                                           Stage::VkSubmit,    Stage::WaitLabel,  Stage::WaitFlip};
+
+constexpr std::array<Stage, 14> ContextStages {Stage::Readback,  Stage::Label,   Stage::Flip,   Stage::Sync,
+                                               Stage::Query,     Stage::Eop,     Stage::Writeback, Stage::Fault,
+                                               Stage::Unmap,     Stage::Evict,   Stage::Upload, Stage::Stream,
+                                               Stage::GuestFlush, Stage::Mirror};
+
+constexpr bool PreciseKind(ThreadKind kind) {
+	return kind != ThreadKind::Other && kind != ThreadKind::Compile;
+}
 
 uint64_t Tsc() noexcept {
 	return __rdtsc();
@@ -86,6 +116,7 @@ struct CpuClock {
 
 	void Bind() noexcept {
 #ifdef _WIN32
+		if (handle != nullptr) CloseHandle(handle);
 		handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
 #else
 		valid = pthread_getcpuclockid(pthread_self(), &id) == 0;
@@ -125,33 +156,51 @@ constexpr std::array<Counter, OpCounterCount> OpCounters {Counter::TableSlotsRes
 
 struct ThreadState {
 	std::atomic<uint64_t> self[MaxNodes];
+	std::atomic<uint32_t> enters[MaxNodes];
+	std::atomic<uint32_t> submits[MaxNodes];
 	std::atomic<uint64_t> counts[CounterCount];
 	std::atomic<uint64_t> mark {0};
 	std::atomic<uint64_t> cpu_ns {0};
 	std::atomic<uint64_t> op_start {0};
 	std::atomic<uint64_t> op_shader {0};
-	std::atomic<uint8_t>  op_kind {0};
+	std::atomic<uint32_t> gen {0};
 	std::atomic<uint16_t> current {0};
 	std::atomic<uint16_t> nodes {0};
-	std::atomic<bool>     ready {false};
+	std::atomic<uint8_t>  op_kind {0};
+	std::atomic<uint8_t>  kind {0};
+	std::atomic<bool>     retired {false};
 	uint8_t               stage[MaxNodes] {};
 	uint16_t              parent[MaxNodes] {};
-	uint16_t              child[MaxNodes][StageCount] {};
+	uint16_t              first_child[MaxNodes] {};
+	uint16_t              next_sibling[MaxNodes] {};
 	uint64_t              op_base[OpCounterCount] {};
 	TopOp                 top[TopOps] {};
 	uint32_t              top_count  = 0;
-	ThreadKind            kind       = ThreadKind::Other;
 	uint64_t              cpu_attach = 0;
 	uint64_t              attach_tsc = 0;
+	std::atomic<bool>     freed {false};
 	CpuClock              clock;
 };
 
+struct NodeSample {
+	uint64_t self    = 0;
+	uint32_t enters  = 0;
+	uint32_t submits = 0;
+};
+
 struct ThreadSnapshot {
-	uint64_t self[MaxNodes];
 	uint64_t counts[CounterCount];
 	uint64_t cpu_ns;
+	uint64_t cpu_attach;
+	uint64_t attach_tsc;
+	uint64_t since;
+	uint32_t gen;
+	uint32_t first;
 	uint16_t nodes;
+	uint16_t current;
+	uint8_t  kind;
 	bool     valid;
+	bool     retired;
 };
 
 struct OpenOp {
@@ -165,18 +214,23 @@ struct Snapshot {
 	uint64_t       tsc       = 0;
 	uint64_t       steady_ns = 0;
 	uint64_t       event_seq = 0;
+	uint64_t       tally_lost = 0;
 	int32_t        gpu_slot  = -1;
 	int32_t        flipper   = -1;
 	uint32_t       threads   = 0;
+	uint32_t       samples   = 0;
 	uint64_t       dropped   = 0;
 	uint32_t       top_count = 0;
 	TopOp          top[TopOps];
 	OpenOp         open;
 	uint64_t       gauges[GaugeCount];
+	uint64_t       tally[TallySize];
 	ThreadSnapshot thread[MaxThreads];
+	NodeSample     sample[MaxSamples];
 };
 
 struct EventRecord {
+	uint64_t seq     = UINT64_MAX;
 	uint64_t shader  = 0;
 	uint64_t variant = 0;
 	double   ms      = 0;
@@ -185,9 +239,22 @@ struct EventRecord {
 	char     cause[96] {};
 };
 
+struct TallyEntry {
+	std::atomic<uint64_t> key {0};
+	std::atomic<uint64_t> count {0};
+	uint64_t              shader = 0;
+	uint8_t               kind   = 0;
+	uint8_t               op     = 0;
+	char                  cause[64] {};
+	char                  detail[64] {};
+};
+
 struct State {
 	std::unique_ptr<ThreadState[]> threads;
 	std::atomic<uint32_t>          thread_count {0};
+	std::mutex                     free_mutex;
+	std::vector<uint32_t>          free_slots;
+	std::atomic<uint64_t>          free_epoch {0};
 	std::unique_ptr<Snapshot[]>    ring;
 	std::atomic<uint64_t>          ring_write {0};
 	std::atomic<uint64_t>          ring_read {0};
@@ -198,24 +265,34 @@ struct State {
 	std::atomic<uint64_t>          gauges[GaugeCount] {};
 	std::mutex                     event_mutex;
 	std::unique_ptr<EventRecord[]> events;
-	uint64_t                       event_seq  = 0;
+	uint64_t                       event_seq = 0;
+	std::unique_ptr<TallyEntry[]>  tally;
+	std::mutex                     tally_mutex;
+	std::atomic<uint64_t>          tally_lost {0};
 	std::FILE*                     file       = nullptr;
+	uint64_t                       file_bytes = 0;
 	uint32_t                       gpu_every  = 30;
 	uint32_t                       partial_ms = 2000;
 	uint64_t                       start_tsc  = 0;
 	uint64_t                       start_ns   = 0;
 	std::string                    path;
+	std::string                    meta;
 	std::thread                    writer;
 };
 
 State*                    g_state = nullptr;
 std::once_flag            g_configure_once;
 std::mutex                g_start_mutex;
-thread_local ThreadKind   t_kind  = ThreadKind::Other;
-thread_local ThreadState* t_state = nullptr;
-thread_local bool         t_full  = false;
+thread_local ThreadKind   t_kind       = ThreadKind::Other;
+thread_local ThreadState* t_state      = nullptr;
+thread_local uint64_t     t_full_epoch = UINT64_MAX;
+thread_local bool         t_dead       = false;
 
 void Bump(std::atomic<uint64_t>& value, uint64_t delta) noexcept {
+	value.store(value.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+}
+
+void Bump(std::atomic<uint32_t>& value, uint32_t delta) noexcept {
 	value.store(value.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
 }
 
@@ -224,16 +301,74 @@ void ReadCpu(ThreadState& state) noexcept {
 	if (state.clock.Read(ns)) state.cpu_ns.store(ns, std::memory_order_relaxed);
 }
 
+void Settle(ThreadState& state, uint64_t now) noexcept {
+	const auto current = state.current.load(std::memory_order_relaxed);
+	Bump(state.self[current], now - state.mark.load(std::memory_order_relaxed));
+	state.mark.store(now, std::memory_order_relaxed);
+}
+
+void Retire() noexcept {
+	auto* state = t_state;
+	t_dead      = true;
+	if (state == nullptr) return;
+	Settle(*state, Tsc());
+	ReadCpu(*state);
+	state->retired.store(true, std::memory_order_release);
+	t_state = nullptr;
+}
+
+struct Registration {
+	Registration() noexcept = default;
+	~Registration() { Retire(); }
+	void Touch() noexcept {}
+};
+
+thread_local Registration t_registration;
+
+void Reset(ThreadState& state) noexcept {
+	for (size_t node = 0; node < MaxNodes; ++node) {
+		state.self[node].store(0, std::memory_order_relaxed);
+		state.enters[node].store(0, std::memory_order_relaxed);
+		state.submits[node].store(0, std::memory_order_relaxed);
+		state.first_child[node]  = 0;
+		state.next_sibling[node] = 0;
+	}
+	for (auto& count: state.counts) count.store(0, std::memory_order_relaxed);
+	state.op_start.store(0, std::memory_order_relaxed);
+	state.op_shader.store(0, std::memory_order_relaxed);
+	state.op_kind.store(0, std::memory_order_relaxed);
+	state.retired.store(false, std::memory_order_relaxed);
+	state.top_count = 0;
+	state.freed.store(false, std::memory_order_relaxed);
+}
+
 ThreadState* Attach() noexcept {
 	auto* global = g_state;
-	if (global == nullptr || t_full) return nullptr;
-	const auto index = global->thread_count.fetch_add(1, std::memory_order_acq_rel);
-	if (index >= MaxThreads) {
-		t_full = true;
-		return nullptr;
+	if (global == nullptr || t_dead) return nullptr;
+	if (t_full_epoch == global->free_epoch.load(std::memory_order_acquire)) return nullptr;
+	uint32_t index  = UINT32_MAX;
+	bool     reused = false;
+	{
+		std::scoped_lock lock(global->free_mutex);
+		if (!global->free_slots.empty()) {
+			index = global->free_slots.back();
+			global->free_slots.pop_back();
+			reused = true;
+		} else if (const auto count = global->thread_count.load(std::memory_order_relaxed); count < MaxThreads) {
+			index = count;
+			global->thread_count.store(count + 1, std::memory_order_release);
+		}
+		if (index == UINT32_MAX) {
+			t_full_epoch = global->free_epoch.load(std::memory_order_relaxed);
+			return nullptr;
+		}
 	}
-	auto& state     = global->threads[index];
-	state.kind      = t_kind;
+	t_registration.Touch();
+	auto& state = global->threads[index];
+	state.gen.fetch_add(1, std::memory_order_acq_rel);
+	std::atomic_thread_fence(std::memory_order_release);
+	if (reused) Reset(state);
+	state.kind.store(static_cast<uint8_t>(t_kind), std::memory_order_relaxed);
 	state.stage[0]  = static_cast<uint8_t>(Stage::Other);
 	state.parent[0] = NoNode;
 	state.clock.Bind();
@@ -242,8 +377,8 @@ ThreadState* Attach() noexcept {
 	state.attach_tsc = Tsc();
 	state.mark.store(state.attach_tsc, std::memory_order_relaxed);
 	state.current.store(0, std::memory_order_relaxed);
-	state.nodes.store(1, std::memory_order_release);
-	state.ready.store(true, std::memory_order_release);
+	state.nodes.store(1, std::memory_order_relaxed);
+	state.gen.fetch_add(1, std::memory_order_release);
 	t_state = &state;
 	return &state;
 }
@@ -252,45 +387,70 @@ ThreadState* Current() noexcept {
 	return t_state != nullptr ? t_state : Attach();
 }
 
-void Capture(State& global, Snapshot& snapshot, uint64_t now) noexcept {
+uint16_t Child(ThreadState& state, uint16_t current, uint8_t stage) noexcept {
+	for (auto child = state.first_child[current]; child != 0; child = state.next_sibling[child]) {
+		if (state.stage[child] == stage) return child;
+	}
+	const auto nodes = state.nodes.load(std::memory_order_relaxed);
+	if (nodes >= MaxNodes) return current;
+	state.stage[nodes]        = stage;
+	state.parent[nodes]       = current;
+	state.first_child[nodes]  = 0;
+	state.next_sibling[nodes] = state.first_child[current];
+	state.first_child[current] = nodes;
+	state.nodes.store(nodes + 1, std::memory_order_release);
+	return nodes;
+}
+
+void Capture(State& global, Snapshot& snapshot, uint64_t now, bool precise) noexcept {
 	const auto count = std::min<uint32_t>(global.thread_count.load(std::memory_order_acquire), MaxThreads);
 	snapshot.threads = count;
+	snapshot.samples = 0;
 	for (uint32_t index = 0; index < count; ++index) {
 		auto& state = global.threads[index];
 		auto& out   = snapshot.thread[index];
-		out.valid   = state.ready.load(std::memory_order_acquire);
-		if (!out.valid) continue;
-		const auto nodes = state.nodes.load(std::memory_order_acquire);
-		out.nodes        = nodes;
-		for (uint16_t node = 0; node < nodes; ++node) out.self[node] = state.self[node].load(std::memory_order_relaxed);
+		out.valid   = false;
+		const auto gen = state.gen.load(std::memory_order_acquire);
+		if (gen == 0 || (gen & 1u) != 0) continue;
+		const auto nodes   = std::min<uint32_t>(state.nodes.load(std::memory_order_acquire), MaxSamples - snapshot.samples);
+		const bool retired = state.retired.load(std::memory_order_acquire);
+		out.gen            = gen;
+		out.kind           = state.kind.load(std::memory_order_relaxed);
+		out.retired        = retired;
+		out.first          = snapshot.samples;
+		out.nodes          = static_cast<uint16_t>(nodes);
+		auto* samples      = snapshot.sample + snapshot.samples;
+		for (uint32_t node = 0; node < nodes; ++node) {
+			samples[node] = {state.self[node].load(std::memory_order_relaxed),
+			                 state.enters[node].load(std::memory_order_relaxed),
+			                 state.submits[node].load(std::memory_order_relaxed)};
+		}
 		for (size_t counter = 0; counter < CounterCount; ++counter) {
 			out.counts[counter] = state.counts[counter].load(std::memory_order_relaxed);
 		}
 		const auto current = state.current.load(std::memory_order_relaxed);
 		const auto mark    = state.mark.load(std::memory_order_relaxed);
-		if (current < nodes && now > mark) out.self[current] += now - mark;
-		ReadCpu(state);
-		out.cpu_ns = state.cpu_ns.load(std::memory_order_relaxed);
+		out.current        = current;
+		out.since          = !retired && now > mark ? now - mark : 0;
+		if (current < nodes) samples[current].self += out.since;
+		if (precise && !retired && PreciseKind(static_cast<ThreadKind>(out.kind))) ReadCpu(state);
+		out.cpu_ns     = state.cpu_ns.load(std::memory_order_relaxed);
+		out.cpu_attach = state.cpu_attach;
+		out.attach_tsc = state.attach_tsc;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (state.gen.load(std::memory_order_relaxed) != gen) continue;
+		snapshot.samples += nodes;
+		out.valid = true;
 	}
 	for (size_t gauge = 0; gauge < GaugeCount; ++gauge) {
 		snapshot.gauges[gauge] = global.gauges[gauge].load(std::memory_order_relaxed);
 	}
+	for (size_t entry = 0; entry < TallySize; ++entry) {
+		snapshot.tally[entry] = global.tally[entry].count.load(std::memory_order_relaxed);
+	}
+	snapshot.tally_lost = global.tally_lost.load(std::memory_order_relaxed);
 	std::scoped_lock lock(global.event_mutex);
 	snapshot.event_seq = global.event_seq;
-}
-
-std::string PathOf(const ThreadState& state, uint16_t node) {
-	std::array<uint8_t, MaxNodes> stages {};
-	size_t                        depth = 0;
-	for (auto at = node; at != 0 && at != NoNode && depth < stages.size(); at = state.parent[at]) {
-		stages[depth++] = state.stage[at];
-	}
-	std::string path(KindNames[static_cast<size_t>(state.kind)]);
-	while (depth > 0) {
-		path += ';';
-		path += StageNames[stages[--depth]];
-	}
-	return path;
 }
 
 std::string Quote(std::string_view text) {
@@ -322,6 +482,46 @@ std::optional<uint64_t> RssMib() {
 #endif
 }
 
+uint8_t Where(const ThreadState& state, uint16_t node, uint16_t nodes, bool inclusive) {
+	uint8_t fallback = static_cast<uint8_t>(Stage::Other);
+	auto    at       = inclusive ? node : state.parent[node];
+	for (size_t depth = 0; at != NoNode && at != 0 && at < nodes && depth < MaxNodes; ++depth, at = state.parent[at]) {
+		const auto stage = static_cast<Stage>(state.stage[at]);
+		if (IsContext(stage)) return state.stage[at];
+		if (fallback == static_cast<uint8_t>(Stage::Other) && !IsWait(stage)) fallback = state.stage[at];
+	}
+	return fallback;
+}
+
+std::string PathOf(const ThreadState& state, uint8_t kind, uint16_t node, uint16_t nodes) {
+	std::array<uint8_t, MaxNodes> stages {};
+	size_t                        depth = 0;
+	for (auto at = node; at != 0 && at != NoNode && at < nodes && depth < stages.size(); at = state.parent[at]) {
+		stages[depth++] = state.stage[at];
+	}
+	std::string path(KindNames[kind]);
+	while (depth > 0) {
+		path += ';';
+		path += StageNames[stages[--depth]];
+	}
+	return path;
+}
+
+template <typename Map>
+std::string MsObject(const Map& values, double ticks_per_ms, size_t cap) {
+	std::vector<std::pair<std::string_view, uint64_t>> list;
+	for (const auto& [key, ticks]: values) {
+		if (static_cast<double>(ticks) / ticks_per_ms >= MinListedMs) list.emplace_back(key, ticks);
+	}
+	std::ranges::sort(list, [](const auto& a, const auto& b) { return a.second > b.second; });
+	std::string out = "{";
+	for (size_t index = 0; index < std::min(list.size(), cap); ++index) {
+		out += fmt::format("{}\"{}\":{:.3f}", index == 0 ? "" : ",", list[index].first,
+		                   static_cast<double>(list[index].second) / ticks_per_ms);
+	}
+	return out + "}";
+}
+
 class Writer {
 public:
 	explicit Writer(State& state): m_state(state) {}
@@ -335,30 +535,18 @@ public:
 		m_last_line_ns    = SteadyNs();
 		for (;;) {
 			const bool stopping = m_state.stopping.load(std::memory_order_acquire);
-			bool       wrote    = Drain(stopping);
 			const auto now_ns   = SteadyNs();
-			if (!stopping && Empty() && now_ns - m_last_line_ns >= uint64_t {m_state.partial_ms} * 1'000'000u) {
-				m_partial->frame     = m_state.frame.load(std::memory_order_relaxed) + 1;
-				m_partial->gpu_slot  = -1;
-				m_partial->flipper   = m_flipper;
-				m_partial->dropped   = 0;
-				m_partial->top_count = 0;
-				const auto tsc       = Tsc();
-				m_partial->steady_ns = SteadyNs();
-				m_partial->tsc       = tsc;
-				m_partial->open      = {};
-				if (m_flipper >= 0) {
-					const auto& flipper = m_state.threads[m_flipper];
-					m_partial->open     = {flipper.op_start.load(std::memory_order_relaxed),
-					                       flipper.op_shader.load(std::memory_order_relaxed),
-					                       flipper.op_kind.load(std::memory_order_relaxed)};
-				}
-				Capture(m_state, *m_partial, tsc);
-				Write(*m_partial, true, std::nullopt);
-				m_last_line_ns = now_ns;
-				wrote          = true;
+			if (now_ns - m_last_cpu_ns >= CpuRefreshNs) {
+				RefreshCpu();
+				if (auto* timer = m_state.gpu_timer.load(std::memory_order_acquire); timer != nullptr) timer->Collect();
+				m_last_cpu_ns = now_ns;
 			}
-			if (wrote) std::fflush(m_state.file);
+			bool wrote = Drain(stopping);
+			if (!stopping && Empty() && SteadyNs() - m_last_line_ns >= uint64_t {m_state.partial_ms} * 1'000'000u) {
+				WritePartial();
+				wrote = true;
+			}
+			if (wrote) Rotate();
 			if (stopping) break;
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
@@ -380,6 +568,38 @@ private:
 		}
 	}
 
+	void RefreshCpu() {
+		const auto count = std::min<uint32_t>(m_state.thread_count.load(std::memory_order_acquire), MaxThreads);
+		for (uint32_t index = 0; index < count; ++index) {
+			auto&      state = m_state.threads[index];
+			const auto gen   = state.gen.load(std::memory_order_acquire);
+			if (gen == 0 || (gen & 1u) != 0 || state.retired.load(std::memory_order_acquire)) continue;
+			if (PreciseKind(static_cast<ThreadKind>(state.kind.load(std::memory_order_relaxed)))) continue;
+			ReadCpu(state);
+		}
+	}
+
+	void WritePartial() {
+		m_partial->frame      = m_state.frame.load(std::memory_order_relaxed) + 1;
+		m_partial->gpu_slot   = -1;
+		m_partial->flipper    = m_flipper;
+		m_partial->dropped    = 0;
+		m_partial->top_count  = 0;
+		const auto tsc        = Tsc();
+		m_partial->steady_ns  = SteadyNs();
+		m_partial->tsc        = tsc;
+		m_partial->open       = {};
+		if (m_flipper >= 0) {
+			const auto& flipper = m_state.threads[m_flipper];
+			m_partial->open     = {flipper.op_start.load(std::memory_order_relaxed),
+			                       flipper.op_shader.load(std::memory_order_relaxed),
+			                       flipper.op_kind.load(std::memory_order_relaxed)};
+		}
+		Capture(m_state, *m_partial, tsc, true);
+		Write(*m_partial, true, std::nullopt, {});
+		m_last_line_ns = SteadyNs();
+	}
+
 	[[nodiscard]] bool Empty() const {
 		return m_state.ring_read.load(std::memory_order_relaxed) == m_state.ring_write.load(std::memory_order_acquire);
 	}
@@ -387,26 +607,75 @@ private:
 	bool Drain(bool stopping) {
 		bool wrote = false;
 		for (;;) {
-			const auto read = m_state.ring_read.load(std::memory_order_relaxed);
-			if (read == m_state.ring_write.load(std::memory_order_acquire)) return wrote;
-			auto&                 entry = m_state.ring[read % RingSize];
-			std::optional<double> gpu;
+			const auto read  = m_state.ring_read.load(std::memory_order_relaxed);
+			const auto write = m_state.ring_write.load(std::memory_order_acquire);
+			if (read == write) return wrote;
+			auto&                   entry = m_state.ring[read % RingSize];
+			std::optional<GpuFrame> gpu;
+			std::string_view        missing;
 			if (entry.gpu_slot >= 0) {
 				auto*      timer  = m_state.gpu_timer.load(std::memory_order_acquire);
-				double     ms     = 0;
-				const auto result = timer != nullptr ? timer->Read(entry.gpu_slot, ms) : GpuTimer::Result::Lost;
-				if (result == GpuTimer::Result::Pending && !stopping && SteadyNs() - entry.steady_ns < 2'000'000'000u) {
-					return wrote;
+				GpuFrame   frame;
+				const auto result = timer != nullptr ? timer->Read(entry.gpu_slot, frame) : GpuTimer::Result::Lost;
+				if (result == GpuTimer::Result::Pending) {
+					const bool patient = !stopping && SteadyNs() - entry.steady_ns < GpuPatience && write - read < RingSize / 2;
+					if (patient) return wrote;
+					if (timer != nullptr) timer->Abandon(entry.gpu_slot);
+					missing = "timeout";
+				} else if (result == GpuTimer::Result::Ready) {
+					gpu = frame;
+				} else {
+					missing = "lost";
 				}
-				if (result == GpuTimer::Result::Ready) gpu = ms;
 			}
 			if (entry.flipper >= 0) m_flipper = entry.flipper;
-			Write(entry, false, gpu);
+			Write(entry, false, gpu, missing);
+			Recycle(entry);
 			std::swap(*m_base, entry);
 			m_state.ring_read.store(read + 1, std::memory_order_release);
 			m_last_line_ns = SteadyNs();
 			wrote          = true;
 		}
+	}
+
+	void Recycle(const Snapshot& now) {
+		bool freed = false;
+		for (uint32_t index = 0; index < now.threads; ++index) {
+			const auto& thread = now.thread[index];
+			auto&       state  = m_state.threads[index];
+			if (!thread.valid || !thread.retired || state.freed.load(std::memory_order_relaxed)) continue;
+			if (state.gen.load(std::memory_order_acquire) != thread.gen) continue;
+			state.freed.store(true, std::memory_order_relaxed);
+			std::scoped_lock lock(m_state.free_mutex);
+			m_state.free_slots.push_back(index);
+			freed = true;
+		}
+		if (freed) m_state.free_epoch.fetch_add(1, std::memory_order_release);
+	}
+
+	void Rotate() {
+		std::fflush(m_state.file);
+		if (m_state.file_bytes < RotateBytes) return;
+		std::fclose(m_state.file);
+		const auto      previous = std::filesystem::path(m_state.path).replace_extension(".1.jsonl");
+		std::error_code error;
+		std::filesystem::rename(m_state.path, previous, error);
+		m_state.file       = std::fopen(m_state.path.c_str(), "wb");
+		m_state.file_bytes = 0;
+		if (m_state.file == nullptr) {
+			m_state.file = std::fopen(previous.string().c_str(), "ab");
+			return;
+		}
+		std::setvbuf(m_state.file, nullptr, _IOFBF, 1u << 20u);
+		Put(m_state.meta);
+		std::fflush(m_state.file);
+	}
+
+	void Put(const std::string& line) {
+		if (m_state.file == nullptr) return;
+		std::fwrite(line.data(), 1, line.size(), m_state.file);
+		m_state.file_bytes += line.size();
+		std::fflush(m_state.file);
 	}
 
 	[[nodiscard]] double Ms(uint64_t ticks) const {
@@ -416,27 +685,24 @@ private:
 	std::vector<EventRecord> Events(uint64_t from, uint64_t to, uint64_t& lost) {
 		std::vector<EventRecord> events;
 		std::scoped_lock         lock(m_state.event_mutex);
-		if (to - from > EventRing) {
-			lost = to - from - EventRing;
-			from = to - EventRing;
+		const auto               oldest = m_state.event_seq > EventRing ? m_state.event_seq - EventRing : 0;
+		for (auto seq = from; seq < to; ++seq) {
+			const auto& event = m_state.events[seq % EventRing];
+			if (seq < oldest || event.seq != seq) {
+				lost++;
+				continue;
+			}
+			events.push_back(event);
 		}
-		for (auto seq = from; seq < to; ++seq) events.push_back(m_state.events[seq % EventRing]);
 		return events;
 	}
 
-	static std::string EventLists(const std::vector<EventRecord>& events) {
+	static std::string Stalls(const std::vector<EventRecord>& events) {
 		std::vector<const EventRecord*> stalls;
-		std::map<std::tuple<uint8_t, uint8_t, uint64_t, std::string>, std::pair<uint64_t, double>> grouped;
-		double stall_ms = 0;
+		double                          stall_ms = 0;
 		for (const auto& event: events) {
-			if (event.kind == static_cast<uint8_t>(EventKind::Stall)) {
-				stalls.push_back(&event);
-				stall_ms += event.ms;
-			} else {
-				auto& entry = grouped[{event.kind, event.op, event.shader, std::string(event.cause)}];
-				entry.first++;
-				entry.second += event.ms;
-			}
+			stalls.push_back(&event);
+			stall_ms += event.ms;
 		}
 		std::ranges::sort(stalls, [](const EventRecord* a, const EventRecord* b) { return a->ms > b->ms; });
 		std::string out = ",\"stalls\":[";
@@ -448,114 +714,231 @@ private:
 		}
 		out += fmt::format("],\"stalls_more\":{},\"stall_ms\":{:.3f}", stalls.size() > ListCap ? stalls.size() - ListCap : 0,
 		                   stall_ms);
-		for (const auto kind: {EventKind::Skip, EventKind::Fallback}) {
-			std::vector<std::pair<std::tuple<uint8_t, uint8_t, uint64_t, std::string>, std::pair<uint64_t, double>>> list;
-			uint64_t                                                                                         total = 0;
-			for (const auto& entry: grouped) {
-				if (std::get<0>(entry.first) != static_cast<uint8_t>(kind)) continue;
-				list.push_back(entry);
-				total += entry.second.first;
-			}
-			std::ranges::sort(list, [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
-			const auto name = kind == EventKind::Skip ? "skipped" : "fallbacks";
-			out += fmt::format(",\"{}\":[", name);
-			uint64_t shown = 0;
-			for (size_t index = 0; index < std::min(list.size(), ListCap); ++index) {
-				const auto& [key, value] = list[index];
-				out += fmt::format("{}{{\"op\":\"{}\",\"shader\":\"{:016x}\",\"cause\":{},\"n\":{}}}", index == 0 ? "" : ",",
-				                   OpNames[std::get<1>(key)], std::get<2>(key), Quote(std::get<3>(key)), value.first);
-				shown += value.first;
-			}
-			out += fmt::format("],\"{}_more\":{}", name, total - shown);
-		}
 		return out;
 	}
 
-	void Write(const Snapshot& now, bool partial, std::optional<double> gpu) {
+	std::string Tallies(const Snapshot& base, const Snapshot& now) const {
+		struct Item {
+			const TallyEntry* entry;
+			uint64_t          n;
+		};
+		std::array<std::vector<Item>, static_cast<size_t>(EventKind::Count)> lists;
+		std::array<uint64_t, static_cast<size_t>(EventKind::Count)>          totals {};
+		for (size_t index = 0; index < TallySize; ++index) {
+			const auto n = now.tally[index] > base.tally[index] ? now.tally[index] - base.tally[index] : 0;
+			if (n == 0) continue;
+			const auto& entry = m_state.tally[index];
+			if (entry.key.load(std::memory_order_acquire) == 0 || entry.kind >= lists.size()) continue;
+			lists[entry.kind].push_back({&entry, n});
+			totals[entry.kind] += n;
+		}
+		std::string out;
+		const std::array<std::pair<EventKind, std::string_view>, 3> kinds {
+		    {{EventKind::Skip, "skipped"}, {EventKind::Fallback, "fallbacks"}, {EventKind::NullImage, "null_images"}}};
+		for (const auto& [kind, name]: kinds) {
+			auto& list = lists[static_cast<size_t>(kind)];
+			std::ranges::sort(list, [](const Item& a, const Item& b) { return a.n > b.n; });
+			out += fmt::format(",\"{}\":[", name);
+			uint64_t shown = 0;
+			for (size_t index = 0; index < std::min(list.size(), ListCap); ++index) {
+				const auto& [entry, n] = list[index];
+				out += fmt::format("{}{{\"op\":\"{}\",\"shader\":\"{:016x}\",\"cause\":{}", index == 0 ? "" : ",",
+				                   OpNames[entry->op < OpNames.size() ? entry->op : 0], entry->shader, Quote(entry->cause));
+				if (entry->detail[0] != '\0') out += fmt::format(",\"detail\":{}", Quote(entry->detail));
+				out += fmt::format(",\"n\":{}}}", n);
+				shown += n;
+			}
+			out += fmt::format("],\"{}_more\":{}", name, totals[static_cast<size_t>(kind)] - shown);
+		}
+		const auto lost = now.tally_lost > base.tally_lost ? now.tally_lost - base.tally_lost : 0;
+		if (lost != 0) out += fmt::format(",\"events_untallied\":{}", lost);
+		return out;
+	}
+
+	static std::string Gpu(const std::optional<GpuFrame>& gpu, std::string_view missing) {
+		std::string out = ",\"gpu_ms\":";
+		if (!gpu) {
+			out += "null,\"gpu\":null";
+			if (!missing.empty()) out += fmt::format(",\"gpu_missing\":\"{}\"", missing);
+			return out;
+		}
+		out += fmt::format("{:.3f},\"gpu\":{{\"busy_ms\":{:.3f},\"span_ms\":{:.3f},\"idle_ms\":{:.3f},\"buffers\":{},"
+		                   "\"detailed\":{}",
+		                   gpu->busy_ms, gpu->busy_ms, gpu->span_ms, std::max(0.0, gpu->span_ms - gpu->busy_ms), gpu->buffers,
+		                   gpu->detailed ? "true" : "false");
+		if (gpu->lost != 0) out += fmt::format(",\"stamps_lost\":{}", gpu->lost);
+		if (gpu->detailed) {
+			out += ",\"by\":{";
+			bool first = true;
+			for (size_t op = static_cast<size_t>(GpuOp::Dispatch); op < GpuOpCount; ++op) {
+				out += fmt::format("{}\"{}\":{:.3f}", first ? "" : ",", GpuOpNames[op], gpu->by[op]);
+				first = false;
+			}
+			out += "},\"top\":[";
+			for (uint32_t index = 0; index < gpu->top_count; ++index) {
+				const auto& top = gpu->top[index];
+				out += fmt::format("{}{{\"op\":\"{}\",\"shader\":\"{:016x}\",\"ms\":{:.3f},\"n\":{}}}", index == 0 ? "" : ",",
+				                   GpuOpNames[static_cast<size_t>(top.op)], top.shader, top.ms, top.count);
+			}
+			out += "]";
+		}
+		return out + "}";
+	}
+
+	void Write(const Snapshot& now, bool partial, const std::optional<GpuFrame>& gpu, std::string_view missing) {
 		Refine(now.tsc, now.steady_ns);
-		const auto& base = *m_base;
-		const auto  flipper_index = now.flipper >= 0 && static_cast<uint32_t>(now.flipper) < now.threads ? now.flipper : -1;
-		const auto  execute       = flipper_index >= 0 ? static_cast<size_t>(m_state.threads[flipper_index].kind)
-		                                               : static_cast<size_t>(ThreadKind::Execute);
+		const auto& base    = *m_base;
+		const auto  flipper = now.flipper >= 0 && static_cast<uint32_t>(now.flipper) < now.threads &&
+		                             now.thread[now.flipper].valid
+		                         ? now.flipper
+		                         : -1;
+		const auto stage_kind = flipper >= 0 ? now.thread[flipper].kind : static_cast<uint8_t>(ThreadKind::Execute);
+		struct WaitAgg {
+			uint64_t                    ticks = 0;
+			uint64_t                    n     = 0;
+			std::map<std::string_view, uint64_t> in;
+		};
 		std::array<double, KindCount>                           cpu {};
-		std::array<bool, KindCount>                             present {};
+		std::array<uint32_t, KindCount>                         present {};
 		std::array<std::array<uint64_t, StageCount>, KindCount> stages {};
+		std::array<std::map<uint8_t, WaitAgg>, KindCount>       waits {};
+		std::array<uint64_t, StageCount>                        flip_stages {};
 		std::array<uint64_t, CounterCount>                      counts {};
 		std::array<uint64_t, CounterCount>                      totals {};
-		uint64_t                                                compile_wait = 0;
+		std::map<std::string_view, uint64_t>                    submits_by;
 		std::map<std::string, uint64_t>                         paths;
+		std::array<int32_t, KindCount>                          busiest {};
+		std::array<uint64_t, KindCount>                         busiest_cpu {};
+		busiest.fill(-1);
+		uint64_t compile_wait = 0;
 		for (uint32_t index = 0; index < now.threads; ++index) {
 			const auto& thread = now.thread[index];
 			if (!thread.valid) continue;
-			const auto& state   = m_state.threads[index];
-			const bool  had     = index < base.threads && base.thread[index].valid;
-			const auto  kind    = static_cast<size_t>(state.kind);
-			present[kind]       = true;
-			const auto cpu_was  = had ? base.thread[index].cpu_ns : state.cpu_attach;
-			cpu[kind] += thread.cpu_ns > cpu_was ? static_cast<double>(thread.cpu_ns - cpu_was) / 1e6 : 0.0;
+			const auto& was  = base.thread[index];
+			const bool  had  = index < base.threads && was.valid && was.gen == thread.gen;
+			if (had && was.retired) continue;
+			const auto& state = m_state.threads[index];
+			const bool  tree  = state.gen.load(std::memory_order_acquire) == thread.gen;
+			const auto  kind  = thread.kind < KindCount ? thread.kind : 0;
+			present[kind]++;
+			const auto cpu_was = had ? was.cpu_ns : thread.cpu_attach;
+			const auto cpu_ns  = thread.cpu_ns > cpu_was ? thread.cpu_ns - cpu_was : 0;
+			cpu[kind] += static_cast<double>(cpu_ns) / 1e6;
+			if (busiest[kind] < 0 || cpu_ns > busiest_cpu[kind]) {
+				busiest[kind]     = static_cast<int32_t>(index);
+				busiest_cpu[kind] = cpu_ns;
+			}
 			for (size_t counter = 0; counter < CounterCount; ++counter) {
-				const auto was = had ? base.thread[index].counts[counter] : 0;
-				counts[counter] += thread.counts[counter] > was ? thread.counts[counter] - was : 0;
+				const auto before = had ? was.counts[counter] : 0;
+				counts[counter] += thread.counts[counter] > before ? thread.counts[counter] - before : 0;
 				totals[counter] += thread.counts[counter];
 			}
-			const bool flipping = static_cast<int32_t>(index) == flipper_index;
-			if (flipping && !had && state.attach_tsc > base.tsc && state.attach_tsc < now.tsc) {
-				stages[kind][0] += state.attach_tsc - base.tsc;
-				paths[std::string(KindNames[kind])] += state.attach_tsc - base.tsc;
+			const bool flipping = static_cast<int32_t>(index) == flipper;
+			if (flipping && !had && thread.attach_tsc > base.tsc && thread.attach_tsc < now.tsc) {
+				flip_stages[0] += thread.attach_tsc - base.tsc;
+				stages[kind][0] += thread.attach_tsc - base.tsc;
+				paths[std::string(KindNames[kind])] += thread.attach_tsc - base.tsc;
 			}
+			const auto* samples = now.sample + thread.first;
+			const auto* before  = had ? base.sample + was.first : nullptr;
 			for (uint16_t node = 0; node < thread.nodes; ++node) {
-				const auto was   = had && node < base.thread[index].nodes ? base.thread[index].self[node] : 0;
-				const auto delta = thread.self[node] > was ? thread.self[node] - was : 0;
-				if (delta == 0) continue;
-				const auto stage = state.stage[node];
+				const bool  kept    = had && node < was.nodes;
+				const auto  delta   = samples[node].self > (kept ? before[node].self : 0) ? samples[node].self - (kept ? before[node].self : 0) : 0;
+				const auto  entered = samples[node].enters - (kept ? before[node].enters : 0);
+				const auto  sent    = samples[node].submits - (kept ? before[node].submits : 0);
+				if (delta == 0 && entered == 0 && sent == 0) continue;
+				const auto stage = tree ? state.stage[node] : static_cast<uint8_t>(Stage::Other);
 				stages[kind][stage] += delta;
+				if (flipping) flip_stages[stage] += delta;
 				if (stage == static_cast<uint8_t>(Stage::CompileWait)) compile_wait += delta;
-				if (node != 0 || flipping) paths[PathOf(state, node)] += delta;
+				if (tree && IsWait(static_cast<Stage>(stage))) {
+					auto& wait = waits[kind][stage];
+					wait.ticks += delta;
+					wait.n += entered;
+					if (delta != 0) wait.in[StageNames[Where(state, node, thread.nodes, false)]] += delta;
+				}
+				if (tree && sent != 0) {
+					submits_by[StageNames[Where(state, node, thread.nodes, true)]] += sent;
+				}
+				if (tree && delta != 0 && (node != 0 || flipping)) paths[PathOf(state, kind, node, thread.nodes)] += delta;
 			}
 		}
-		const auto wall = now.tsc > base.tsc ? now.tsc - base.tsc : 0;
+		const auto  wall = now.tsc > base.tsc ? now.tsc - base.tsc : 0;
 		std::string line;
-		line.reserve(4096);
+		line.reserve(8192);
 		line += fmt::format("{{\"frame\":{},\"t\":{:.3f},\"wall_ms\":{:.3f}", now.frame,
 		                    static_cast<double>(now.steady_ns - m_state.start_ns) / 1e9, Ms(wall));
 		if (partial) line += ",\"partial\":true";
-		line += fmt::format(",\"stage_thread\":\"{}\"", KindNames[execute]);
+		line += fmt::format(",\"stage_thread\":\"{}\"", KindNames[stage_kind]);
 		line += ",\"threads\":{";
-		bool first = true;
 		for (size_t kind = 0; kind < KindCount; ++kind) {
-			if (!present[kind]) continue;
-			line += fmt::format("{}\"{}\":{:.3f}", first ? "" : ",", KindNames[kind], cpu[kind]);
-			first = false;
+			if (present[kind] == 0) continue;
+			line += fmt::format("\"{}\":{:.3f},", KindNames[kind], cpu[kind]);
 		}
-		line += fmt::format("{}\"compile_wait\":{:.3f}}}", first ? "" : ",", Ms(compile_wait));
+		line += fmt::format("\"compile_wait\":{:.3f}}}", Ms(compile_wait));
+		const auto& stage_ticks = flipper >= 0 ? flip_stages : stages[stage_kind];
 		line += ",\"stages\":{";
-		first = true;
+		bool first = true;
 		for (size_t stage = 0; stage < StageCount; ++stage) {
-			if (Ms(stages[execute][stage]) < 0.0005) continue;
-			line += fmt::format("{}\"{}\":{:.3f}", first ? "" : ",", StageNames[stage], Ms(stages[execute][stage]));
+			if (Ms(stage_ticks[stage]) < 0.0005) continue;
+			line += fmt::format("{}\"{}\":{:.3f}", first ? "" : ",", StageNames[stage], Ms(stage_ticks[stage]));
 			first = false;
 		}
-		line += "},\"side\":{";
-		bool first_kind = true;
+		line += "},\"by_thread\":{";
+		first = true;
 		for (size_t kind = 0; kind < KindCount; ++kind) {
-			if (kind == execute || !present[kind]) continue;
-			std::string inner;
-			bool        named = false;
+			if (present[kind] == 0) continue;
+			std::map<std::string_view, uint64_t> wall_by;
 			for (size_t stage = 0; stage < StageCount; ++stage) {
-				if (Ms(stages[kind][stage]) < 0.0005) continue;
-				named = named || stage != 0;
-				inner += fmt::format("{}\"{}\":{:.3f}", inner.empty() ? "" : ",", StageNames[stage], Ms(stages[kind][stage]));
+				if (stage == 0 && !PreciseKind(static_cast<ThreadKind>(kind))) continue;
+				if (stages[kind][stage] != 0) wall_by[StageNames[stage]] = stages[kind][stage];
 			}
-			if (!named) continue;
-			line += fmt::format("{}\"{}\":{{{}}}", first_kind ? "" : ",", KindNames[kind], inner);
-			first_kind = false;
+			line += fmt::format("{}\"{}\":{{\"n\":{},\"cpu\":{:.3f},\"wall\":{}}}", first ? "" : ",", KindNames[kind],
+			                    present[kind], cpu[kind], MsObject(wall_by, m_ticks_per_ms, StageCount));
+			first = false;
 		}
-		line += "},\"counts\":{";
+		line += "},\"waits\":{";
+		first = true;
+		for (size_t kind = 0; kind < KindCount; ++kind) {
+			std::string inner;
+			for (const auto& [stage, wait]: waits[kind]) {
+				if (Ms(wait.ticks) < MinListedMs && wait.n == 0) continue;
+				inner += fmt::format("{}\"{}\":{{\"ms\":{:.3f},\"n\":{},\"in\":{}}}", inner.empty() ? "" : ",",
+				                     StageNames[stage], Ms(wait.ticks), wait.n, MsObject(wait.in, m_ticks_per_ms, 4));
+			}
+			if (inner.empty()) continue;
+			line += fmt::format("{}\"{}\":{{{}}}", first ? "" : ",", KindNames[kind], inner);
+			first = false;
+		}
+		line += "},\"submits_by\":{";
+		first = true;
+		std::vector<std::pair<std::string_view, uint64_t>> reasons(submits_by.begin(), submits_by.end());
+		std::ranges::sort(reasons, [](const auto& a, const auto& b) { return a.second > b.second; });
+		for (const auto& [reason, n]: reasons) {
+			line += fmt::format("{}\"{}\":{}", first ? "" : ",", reason, n);
+			first = false;
+		}
+		line += "}";
+		if (partial) {
+			line += ",\"now\":{";
+			first = true;
+			for (size_t kind = 0; kind < KindCount; ++kind) {
+				if (!PreciseKind(static_cast<ThreadKind>(kind)) || busiest[kind] < 0) continue;
+				const auto& thread = now.thread[busiest[kind]];
+				const auto& state  = m_state.threads[busiest[kind]];
+				if (thread.retired || state.gen.load(std::memory_order_acquire) != thread.gen) continue;
+				line += fmt::format("{}\"{}\":{{\"at\":\"{}\",\"ms\":{:.3f}}}", first ? "" : ",", KindNames[kind],
+				                    PathOf(state, static_cast<uint8_t>(kind), thread.current, thread.nodes), Ms(thread.since));
+				first = false;
+			}
+			line += "}";
+		}
+		line += ",\"counts\":{";
 		for (size_t counter = 0; counter < CounterCount; ++counter) {
 			line += fmt::format("{}\"{}\":{}", counter == 0 ? "" : ",", CounterNames[counter], counts[counter]);
 		}
-		line += "},\"gpu_ms\":";
-		line += gpu ? fmt::format("{:.3f}", *gpu) : std::string("null");
+		line += "}";
+		line += Gpu(gpu, missing);
 		if (now.dropped != 0) line += fmt::format(",\"dropped\":{}", now.dropped);
 		const auto at = [&](Counter counter) { return counts[static_cast<size_t>(counter)]; };
 		line += fmt::format(",\"compiles\":{{\"background\":{},\"driver_ms\":{:.3f},\"words\":{}}}", at(Counter::Compiles),
@@ -576,8 +959,9 @@ private:
 		                    static_cast<double>(at(Counter::MirrorBoundKib)) / 1024.0,
 		                    static_cast<double>(at(Counter::MirrorUnboundKib)) / 1024.0);
 		uint64_t lost_events = 0;
-		line += EventLists(Events(base.event_seq, now.event_seq, lost_events));
+		line += Stalls(Events(base.event_seq, now.event_seq, lost_events));
 		if (lost_events != 0) line += fmt::format(",\"events_lost\":{}", lost_events);
+		line += Tallies(base, now);
 		if (partial) {
 			if (now.open.start != 0 && now.tsc > now.open.start) {
 				line += fmt::format(",\"open_op\":{{\"op\":\"{}\",\"shader\":\"{:016x}\",\"ms\":{:.3f}}}", OpNames[now.open.kind],
@@ -601,12 +985,12 @@ private:
 		first = true;
 		for (const auto& [path, ticks]: paths) {
 			const auto ms = Ms(ticks);
-			if (ms < 0.0005) continue;
+			if (ms < 0.01) continue;
 			line += fmt::format("{}\"{}\":{:.3f}", first ? "" : ",", path, ms);
 			first = false;
 		}
 		line += "}}\n";
-		std::fwrite(line.data(), 1, line.size(), m_state.file);
+		Put(line);
 	}
 
 	State&                    m_state;
@@ -615,21 +999,38 @@ private:
 	double                    m_ticks_per_ms = 1e6;
 	int32_t                   m_flipper      = -1;
 	uint64_t                  m_last_line_ns = 0;
+	uint64_t                  m_last_cpu_ns  = 0;
 };
 
-void WriteMeta(State& state) {
+std::string MetaLine(const State& state) {
 	const auto list = [](const auto& names) {
 		std::string out = "[";
 		for (size_t index = 0; index < names.size(); ++index) out += fmt::format("{}\"{}\"", index == 0 ? "" : ",", names[index]);
 		return out + "]";
 	};
-	const auto line = fmt::format(
-	    "{{\"meta\":{{\"version\":2,\"gpu_every\":{},\"partial_ms\":{},\"stages\":{},\"counts\":{},\"threads\":{},"
-	    "\"gauges\":{},\"ops\":{}}}}}\n",
-	    state.gpu_every, state.partial_ms, list(StageNames), list(CounterNames), list(KindNames), list(GaugeNames),
-	    list(OpNames));
-	std::fwrite(line.data(), 1, line.size(), state.file);
-	std::fflush(state.file);
+	const auto stage_list = [](const auto& stages) {
+		std::string out = "[";
+		for (size_t index = 0; index < stages.size(); ++index) {
+			out += fmt::format("{}\"{}\"", index == 0 ? "" : ",", StageNames[static_cast<size_t>(stages[index])]);
+		}
+		return out + "]";
+	};
+	return fmt::format("{{\"meta\":{{\"version\":3,\"gpu_every\":{},\"partial_ms\":{},\"stages\":{},\"waits\":{},"
+	                   "\"contexts\":{},\"counts\":{},\"threads\":{},\"gauges\":{},\"ops\":{},\"gpu_ops\":{}}}}}\n",
+	                   state.gpu_every, state.partial_ms, list(StageNames), stage_list(WaitStages), stage_list(ContextStages),
+	                   list(CounterNames), list(KindNames), list(GaugeNames), list(OpNames),
+	                   list(std::span(GpuOpNames).subspan(static_cast<size_t>(GpuOp::Dispatch))));
+}
+
+uint64_t Hash(uint64_t value, std::string_view text) {
+	for (const char c: text) value = (value ^ static_cast<unsigned char>(c)) * 0x100000001b3ull;
+	return value;
+}
+
+void Copy(char* out, size_t size, std::string_view text) {
+	const auto count = std::min(text.size(), size - 1);
+	std::memcpy(out, text.data(), count);
+	out[count] = '\0';
 }
 
 }
@@ -644,6 +1045,18 @@ std::string_view CounterName(Counter counter) {
 
 std::string_view KindName(ThreadKind kind) {
 	return KindNames[static_cast<size_t>(kind)];
+}
+
+std::string_view GpuOpName(GpuOp op) {
+	return GpuOpNames[static_cast<size_t>(op)];
+}
+
+bool IsWait(Stage stage) {
+	return std::ranges::find(WaitStages, stage) != WaitStages.end();
+}
+
+bool IsContext(Stage stage) {
+	return std::ranges::find(ContextStages, stage) != ContextStages.end();
 }
 
 ThreadKind KindOfThreadName(std::string_view name) {
@@ -666,34 +1079,17 @@ uint16_t Enter(Stage stage) noexcept {
 	const auto current = state->current.load(std::memory_order_relaxed);
 	Bump(state->self[current], now - state->mark.load(std::memory_order_relaxed));
 	state->mark.store(now, std::memory_order_relaxed);
-	const auto index = static_cast<size_t>(stage);
-	uint16_t   node  = current;
-	if (state->stage[current] != index) {
-		node = state->child[current][index];
-		if (node == 0) {
-			const auto nodes = state->nodes.load(std::memory_order_relaxed);
-			if (nodes < MaxNodes) {
-				node                         = nodes;
-				state->stage[node]           = static_cast<uint8_t>(index);
-				state->parent[node]          = current;
-				state->child[current][index] = node;
-				state->nodes.store(nodes + 1, std::memory_order_release);
-			} else {
-				node = current;
-			}
-		}
-	}
+	const auto index = static_cast<uint8_t>(stage);
+	const auto node  = state->stage[current] == index ? current : Child(*state, current, index);
 	state->current.store(node, std::memory_order_relaxed);
+	Bump(state->enters[node], 1u);
 	return current;
 }
 
 void Leave(uint16_t previous) noexcept {
 	auto* state = t_state;
 	if (state == nullptr) return;
-	const auto now     = Tsc();
-	const auto current = state->current.load(std::memory_order_relaxed);
-	Bump(state->self[current], now - state->mark.load(std::memory_order_relaxed));
-	state->mark.store(now, std::memory_order_relaxed);
+	Settle(*state, Tsc());
 	state->current.store(previous, std::memory_order_relaxed);
 }
 
@@ -707,14 +1103,12 @@ uint16_t BeginOperation(Stage stage, OpKind kind) noexcept {
 	auto*      state    = t_state;
 	if (previous == NoNode || state == nullptr) return previous;
 	if (state->op_start.load(std::memory_order_relaxed) != 0) return previous;
-	{
-		for (size_t index = 0; index < OpCounterCount; ++index) {
-			state->op_base[index] = state->counts[static_cast<size_t>(OpCounters[index])].load(std::memory_order_relaxed);
-		}
-		state->op_shader.store(0, std::memory_order_relaxed);
-		state->op_kind.store(static_cast<uint8_t>(kind), std::memory_order_relaxed);
-		state->op_start.store(state->mark.load(std::memory_order_relaxed), std::memory_order_relaxed);
+	for (size_t index = 0; index < OpCounterCount; ++index) {
+		state->op_base[index] = state->counts[static_cast<size_t>(OpCounters[index])].load(std::memory_order_relaxed);
 	}
+	state->op_shader.store(0, std::memory_order_relaxed);
+	state->op_kind.store(static_cast<uint8_t>(kind), std::memory_order_relaxed);
+	state->op_start.store(state->mark.load(std::memory_order_relaxed), std::memory_order_relaxed);
 	return static_cast<uint16_t>(previous | TrackerBit);
 }
 
@@ -724,13 +1118,16 @@ void EndOperation(uint16_t marked) noexcept {
 	const auto previous = static_cast<uint16_t>(marked & ~TrackerBit);
 	const auto start    = state->op_start.load(std::memory_order_relaxed);
 	if ((marked & TrackerBit) != 0 && start != 0) {
+		const auto count = [state](Counter counter) {
+			return state->counts[static_cast<size_t>(counter)].load(std::memory_order_relaxed);
+		};
 		TopOp op;
 		op.ticks       = Tsc() - start;
 		op.shader      = state->op_shader.load(std::memory_order_relaxed);
 		op.kind        = state->op_kind.load(std::memory_order_relaxed);
-		op.slots       = state->counts[static_cast<size_t>(Counter::TableSlotsResolved)].load(std::memory_order_relaxed) - state->op_base[0];
-		op.descriptors = state->counts[static_cast<size_t>(Counter::DescriptorsWritten)].load(std::memory_order_relaxed) - state->op_base[1];
-		op.barriers    = state->counts[static_cast<size_t>(Counter::Barriers)].load(std::memory_order_relaxed) - state->op_base[2];
+		op.slots       = count(Counter::TableSlotsResolved) - state->op_base[0];
+		op.descriptors = count(Counter::DescriptorsWritten) - state->op_base[1];
+		op.barriers    = count(Counter::Barriers) - state->op_base[2];
 		if (state->top_count < TopOps) {
 			state->top[state->top_count++] = op;
 		} else {
@@ -750,6 +1147,11 @@ void NoteShader(uint64_t hash) noexcept {
 	}
 }
 
+void NoteSubmit() noexcept {
+	auto* state = Current();
+	if (state != nullptr) Bump(state->submits[state->current.load(std::memory_order_relaxed)], 1u);
+}
+
 void SetGauge(Gauge gauge, uint64_t value) noexcept {
 	auto* global = g_state;
 	if (global != nullptr) global->gauges[static_cast<size_t>(gauge)].store(value, std::memory_order_relaxed);
@@ -759,17 +1161,69 @@ void Event(EventKind kind, OpKind op, uint64_t shader, uint64_t variant, double 
 	auto* global = g_state;
 	if (global == nullptr) return;
 	std::scoped_lock lock(global->event_mutex);
-	auto&            event = global->events[global->event_seq++ % EventRing];
+	const auto       seq   = global->event_seq++;
+	auto&            event = global->events[seq % EventRing];
+	event.seq              = seq;
 	event.kind             = static_cast<uint8_t>(kind);
 	event.op               = static_cast<uint8_t>(op);
 	event.shader           = shader;
 	event.variant          = variant;
 	event.ms               = ms;
-	const auto size        = std::min(cause.size(), sizeof(event.cause) - 1);
-	std::memcpy(event.cause, cause.data(), size);
-	event.cause[size] = '\0';
+	Copy(event.cause, sizeof(event.cause), cause);
 }
 
+void Tally(EventKind kind, OpKind op, uint64_t shader, std::string_view cause, std::string_view detail) noexcept {
+	auto* global = g_state;
+	if (global == nullptr) return;
+	cause            = cause.substr(0, sizeof(TallyEntry::cause) - 1);
+	detail           = detail.substr(0, sizeof(TallyEntry::detail) - 1);
+	const auto key   = Hash(Hash((shader * 0x9e3779b97f4a7c15ull) ^ (uint64_t {static_cast<uint8_t>(kind)} << 8u) ^
+	                                 static_cast<uint8_t>(op),
+	                             cause),
+	                        detail) |
+	                 1u;
+	const auto home  = static_cast<size_t>(key % TallySize);
+	const auto match = [&](const TallyEntry& entry) {
+		return entry.shader == shader && entry.kind == static_cast<uint8_t>(kind) && entry.op == static_cast<uint8_t>(op) &&
+		       cause == entry.cause && detail == entry.detail;
+	};
+	for (size_t probe = 0; probe < TallyProbe; ++probe) {
+		auto&      entry = global->tally[(home + probe) % TallySize];
+		const auto held  = entry.key.load(std::memory_order_acquire);
+		if (held == 0) break;
+		if (held == key && match(entry)) {
+			entry.count.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+	}
+	std::scoped_lock lock(global->tally_mutex);
+	for (size_t probe = 0; probe < TallyProbe; ++probe) {
+		auto&      entry = global->tally[(home + probe) % TallySize];
+		const auto held  = entry.key.load(std::memory_order_relaxed);
+		if (held == key && match(entry)) {
+			entry.count.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
+		if (held != 0) continue;
+		entry.shader = shader;
+		entry.kind   = static_cast<uint8_t>(kind);
+		entry.op     = static_cast<uint8_t>(op);
+		Copy(entry.cause, sizeof(entry.cause), cause);
+		Copy(entry.detail, sizeof(entry.detail), detail);
+		entry.count.store(1, std::memory_order_relaxed);
+		entry.key.store(key, std::memory_order_release);
+		return;
+	}
+	global->tally_lost.fetch_add(1, std::memory_order_relaxed);
+}
+
+}
+
+uint64_t CurrentShader() noexcept {
+	auto* state = t_state;
+	return state != nullptr && state->op_start.load(std::memory_order_relaxed) != 0
+	           ? state->op_shader.load(std::memory_order_relaxed)
+	           : 0;
 }
 
 bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms) {
@@ -778,26 +1232,34 @@ bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms
 	std::error_code error;
 	std::filesystem::create_directories(directory, error);
 	const auto path = (std::filesystem::path(directory) / "frames.jsonl").string();
-	auto*      file = std::fopen(path.c_str(), "wb");
+	std::filesystem::remove(std::filesystem::path(path).replace_extension(".1.jsonl"), error);
+	auto* file = std::fopen(path.c_str(), "wb");
 	if (file == nullptr) {
 		std::fprintf(stderr, "[kyty-frame-profile] off: cannot write %s\n", path.c_str());
 		return false;
 	}
+	std::setvbuf(file, nullptr, _IOFBF, 1u << 20u);
 	auto* state       = new State;
 	state->threads    = std::make_unique<ThreadState[]>(MaxThreads);
-	state->ring       = std::make_unique<Snapshot[]>(RingSize);
+	state->ring       = std::unique_ptr<Snapshot[]>(new Snapshot[RingSize]);
 	state->events     = std::make_unique<EventRecord[]>(EventRing);
+	state->tally      = std::make_unique<TallyEntry[]>(TallySize);
 	state->file       = file;
 	state->path       = path;
 	state->gpu_every  = gpu_every;
 	state->partial_ms = std::max<uint32_t>(partial_ms, 10);
 	state->start_tsc  = Tsc();
 	state->start_ns   = SteadyNs();
-	WriteMeta(*state);
-	g_state       = state;
-	state->writer = std::thread([state] { Writer(*state).Run(); });
+	state->meta       = MetaLine(*state);
+	std::fwrite(state->meta.data(), 1, state->meta.size(), file);
+	std::fflush(file);
+	state->file_bytes = state->meta.size();
+	g_state           = state;
+	state->writer     = std::thread([state] { Writer(*state).Run(); });
 	Detail::g_on.store(true, std::memory_order_release);
-	std::fprintf(stderr, "[kyty-frame-profile] on: one line per flip in %s, GPU time on %s, partial lines every %u ms\n",
+	std::fprintf(stderr,
+	             "[kyty-frame-profile] on: one line per flip in %s, GPU busy time on every frame and per operation on %s, "
+	             "partial lines every %u ms\n",
 	             path.c_str(), gpu_every != 0 ? fmt::format("one frame in {}", gpu_every).c_str() : "no frame",
 	             state->partial_ms);
 	return true;
@@ -818,18 +1280,24 @@ void NameThread(const char* name) noexcept {
 	if (name == nullptr) return;
 	t_kind = KindOfThreadName(name);
 	Configure();
-	if (On() && t_state == nullptr) Attach();
+	if (!On()) return;
+	if (t_state != nullptr) {
+		t_state->kind.store(static_cast<uint8_t>(t_kind), std::memory_order_relaxed);
+		return;
+	}
+	Attach();
 }
 
 void Stop() {
 	std::scoped_lock lock(g_start_mutex);
 	auto* state = g_state;
 	if (state == nullptr || state->stopping.load(std::memory_order_relaxed)) return;
+	Detail::g_gpu_ops.store(false, std::memory_order_release);
 	state->stopping.store(true, std::memory_order_release);
 	if (state->writer.joinable()) state->writer.join();
 	Detail::g_on.store(false, std::memory_order_release);
 	state->gpu_timer.store(nullptr, std::memory_order_release);
-	std::fclose(state->file);
+	if (state->file != nullptr) std::fclose(state->file);
 	state->file = nullptr;
 }
 
@@ -853,16 +1321,15 @@ void EndFrame(int32_t gpu_slot) noexcept {
 	if (global == nullptr || !On()) return;
 	auto*      state = Current();
 	const auto now   = Tsc();
-	if (state != nullptr) {
-		const auto current = state->current.load(std::memory_order_relaxed);
-		Bump(state->self[current], now - state->mark.load(std::memory_order_relaxed));
-		state->mark.store(now, std::memory_order_relaxed);
-	}
+	if (state != nullptr) Settle(*state, now);
 	const auto frame = global->frame.fetch_add(1, std::memory_order_relaxed) + 1;
 	const auto write = global->ring_write.load(std::memory_order_relaxed);
 	if (write - global->ring_read.load(std::memory_order_acquire) >= RingSize) {
 		global->dropped.fetch_add(1, std::memory_order_relaxed);
 		if (state != nullptr) state->top_count = 0;
+		if (auto* timer = global->gpu_timer.load(std::memory_order_acquire); timer != nullptr && gpu_slot >= 0) {
+			timer->Abandon(gpu_slot);
+		}
 		return;
 	}
 	auto& snapshot     = global->ring[write % RingSize];
@@ -879,7 +1346,7 @@ void EndFrame(int32_t gpu_slot) noexcept {
 		std::copy_n(state->top, state->top_count, snapshot.top);
 		state->top_count = 0;
 	}
-	Capture(*global, snapshot, now);
+	Capture(*global, snapshot, now, true);
 	global->ring_write.store(write + 1, std::memory_order_release);
 }
 

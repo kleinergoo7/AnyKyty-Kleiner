@@ -77,6 +77,7 @@ void RenderContext::ProfileFlip() noexcept {
 RenderContext::~RenderContext() {
 	ShutdownGpu();
 	m_command_scheduler.Shutdown();
+	Common::FrameProfile::Stop();
 }
 
 void RenderContext::NoteFirstGuestCommand(bool compute) {
@@ -99,6 +100,7 @@ void RenderContext::ShutdownGpu() {
 		return;
 	}
 	m_gpu->Shutdown();
+	if (m_frame_gpu_timer != nullptr) m_frame_gpu_timer->Stop();
 	if (m_command_scheduler.Active()) {
 		m_command_scheduler.Finish();
 	}
@@ -229,6 +231,7 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	if (tick == 0) {
 		return false;
 	}
+	KYTY_FRAME_STAGE(Writeback);
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.Wait(tick);
 	} else if (tick == m_command_scheduler.CurrentTick()) {
@@ -474,6 +477,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		                    m_texture_cache.HasGpuWrittenImages(vaddr, size) ||
 		                    m_command_scheduler.HasPendingGuestOperations(vaddr, size));
 		if (drain) {
+			KYTY_FRAME_STAGE(Unmap);
 			const auto tick = m_command_scheduler.CurrentTick();
 			m_command_scheduler.Finish();
 			m_command_scheduler.WaitPriorityOperations(tick);

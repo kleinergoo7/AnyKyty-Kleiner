@@ -1088,8 +1088,17 @@ static void ReportDeclinedTiling(const ShaderRecompiler::IR::ImageResource&   re
 	             value.dwords[4], value.dwords[5], value.dwords[6], value.dwords[7]);
 }
 
+static void NoteNullImage(std::string_view why, vk::Format image_format, vk::Format view_format) {
+	if (!Common::FrameProfile::On()) [[likely]] return;
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::NullImages);
+	Common::FrameProfile::Tally(Common::FrameProfile::EventKind::NullImage, Common::FrameProfile::OpKind::None,
+	                            Common::HackNotice::CurrentShaderSlot(), why,
+	                            fmt::format("{} as {}", vk::to_string(image_format), vk::to_string(view_format)));
+}
+
 static TextureBinding DeclineTableView(TextureCache::ImageDesc& desc, vk::Format image_format,
                                        vk::Format view_format) {
+	NoteNullImage("incompatible view", image_format, view_format);
 	Common::HackNotice::Report(
 	    "bindless table texture bound as null image",
 	    "RenderExecutor::ResolveTexture (incompatible image view)", 0, 0,
@@ -1155,6 +1164,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 				     "(shader 0x%016" PRIx64 "): %s\n",
 				     Common::HackNotice::CurrentShaderSlot(), declined);
 			}
+			NoteNullImage(declined, derived.pixel_format, derived.view_format);
 			return {.layout = vk::ImageLayout::eGeneral};
 		}
 	}
@@ -1186,6 +1196,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	     (desc.info.metadata.kind != ImageMetadataKind::None &&
 	      !Libs::LibKernel::Memory::IsBackingReadable(desc.info.metadata.range.address,
 	                                                  desc.info.metadata.range.size)))) {
+		NoteNullImage("unreadable memory", pixel_format, view_format);
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	desc.candidate = candidate;
@@ -1198,6 +1209,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	}
 	if (!id) {
 		if (table_candidate) {
+			NoteNullImage("conversion declined", pixel_format, view_format);
 			Common::HackNotice::Report("bindless table texture bound as null image",
 			                           "RenderExecutor::ResolveTexture (conversion declined)", 0, 0);
 			return {id, nullptr, std::move(desc)};
@@ -2615,6 +2627,7 @@ void RenderExecutor::DiffRuntimeTable(RuntimeTableState& state, size_t range_ind
 void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                           const ShaderRecompiler::IR::ResourceSnapshot& snapshot, uint64_t stamp,
                                           PreparedBindings& prepared) {
+	KYTY_FRAME_STAGE(Tables);
 	prepared.runtime_table_images.clear();
 	prepared.runtime_table_sources.clear();
 	prepared.runtime_table_slots.clear();
@@ -2754,10 +2767,12 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 	}
 	m_runtime_stats.slots_checked += slots.size();
 	m_runtime_stats.untouched += slots.empty() ? 1u : 0u;
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::TableSlotsResolved, slots.size());
 }
 
 void RenderExecutor::WriteRuntimeSlots(const RuntimeTableState& state, vk::DescriptorSet set,
                                        std::span<const uint32_t> slots) {
+	KYTY_FRAME_STAGE(DescriptorWrites);
 	m_runtime_writes.clear();
 	const auto write = [&](uint32_t first, uint32_t count) {
 		vk::WriteDescriptorSet entry {};
@@ -2769,6 +2784,7 @@ void RenderExecutor::WriteRuntimeSlots(const RuntimeTableState& state, vk::Descr
 		entry.pImageInfo      = state.infos.data() + first;
 		m_runtime_writes.push_back(entry);
 		m_runtime_stats.slots_written += count;
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten, count);
 	};
 	if (slots.empty()) {
 		if (state.total != 0u) write(0u, state.total);
@@ -2891,6 +2907,7 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 			copy.dstSet          = set;
 			copy.dstBinding      = ShaderRecompiler::IR::RuntimeTableBinding;
 			copy.descriptorCount = state.total;
+			Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten, state.total);
 			m_context.GetGraphics().device.updateDescriptorSets(0, nullptr, 1, &copy);
 			changed_since(source.version);
 			if (!m_runtime_write_slots.empty()) WriteRuntimeSlots(state, set, m_runtime_write_slots);

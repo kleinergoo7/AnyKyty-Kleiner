@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/frameProfile.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hackNotice.h"
@@ -1050,6 +1051,7 @@ void TextureCache::FlushLazyImages(std::span<const std::pair<ImageId, uint64_t>>
 		}
 	}
 	if (downloaded) {
+		KYTY_FRAME_STAGE(Writeback);
 		const auto tick = m_scheduler.CurrentTick();
 		m_scheduler.Wait(tick);
 		m_scheduler.WaitPriorityOperations(tick);

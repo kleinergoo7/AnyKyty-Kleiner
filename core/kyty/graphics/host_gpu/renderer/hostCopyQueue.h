@@ -3,6 +3,7 @@
 
 #include "common/alignment.h"
 #include "common/common.h"
+#include "common/frameProfile.h"
 #include "common/spscQueue.h"
 
 #include <array>
@@ -72,7 +73,11 @@ public:
 		}
 		return m_queued;
 	}
-	void WaitFor(uint64_t count) noexcept { m_completed.WaitFor(count); }
+	void WaitFor(uint64_t count) noexcept {
+		if (m_completed.Load() >= count) return;
+		KYTY_FRAME_STAGE(WaitCopies);
+		m_completed.WaitFor(count);
+	}
 	[[nodiscard]] uint64_t Published() const noexcept { return m_published.load(std::memory_order_relaxed); }
 	[[nodiscard]] uint64_t Completed() const noexcept { return m_completed.Load(); }
 	void Drain() {
@@ -80,6 +85,7 @@ public:
 			return;
 		}
 		(void)Flush();
+		KYTY_FRAME_STAGE(WaitCopies);
 		m_completed.WaitFor(m_source_copies);
 	}
 
@@ -92,6 +98,7 @@ private:
 		m_ring_offset = 0;
 		if (const auto user = m_ring_users[m_ring_chunk]; user != 0 && m_completed.Load() < user) {
 			(void)Flush();
+			KYTY_FRAME_STAGE(WaitCopies);
 			m_completed.WaitFor(user);
 		}
 	}
