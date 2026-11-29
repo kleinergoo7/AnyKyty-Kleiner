@@ -75,6 +75,7 @@ def main(argv=None):
         problems.append(f"known validation list: {error}")
 
     findings = {}
+    junit_diagnostics = collections.Counter()
     passed = skipped = failed = layer_test_count = 0
     try:
         root = ET.parse(args.junit).getroot()
@@ -96,6 +97,7 @@ def main(argv=None):
                 identifier = diagnostic_id(line)
                 if identifier:
                     findings.setdefault((name, identifier), line.strip())
+                    junit_diagnostics[line.strip()] += 1
                     ids.add(identifier)
                 elif VULKAN_MESSAGE.search(line):
                     problems.append(f"{name}: Vulkan diagnostic lacks message id: {summary_text(line.strip())}")
@@ -124,7 +126,13 @@ def main(argv=None):
             if MISSING_LAYER in line:
                 problems.append(f"validation log: validation layer missing: {summary_text(line.strip())}")
             match = VULKAN_MESSAGE.search(line)
-            if match and not diagnostic_id(line):
+            identifier = diagnostic_id(line)
+            if identifier:
+                if junit_diagnostics[line.strip()]:
+                    junit_diagnostics[line.strip()] -= 1
+                else:
+                    problems.append(f"validation log: {identifier}: {summary_text(line.strip())}")
+            elif match:
                 problems.append(f"validation log: Vulkan diagnostic lacks message id: {summary_text(line.strip())}")
             if match and "[Vulkan][W]" in line:
                 found = PLAIN_IDENTIFIER.search(match.group("text"))

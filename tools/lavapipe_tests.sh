@@ -48,14 +48,13 @@ echo "::group::functional pass on lavapipe"
 ctest --test-dir "$build" -R "$tests" "${exclude_args[@]}" --output-on-failure --timeout 300 --no-tests=error \
   --output-junit "$out/ctest.xml" --output-log "$out/ctest.log" || status=1
 echo "::endgroup::"
-python3 -I "$root/tools/check_skips.py" --json "$out/ctest.xml" > "$out/skips.json" || true
-python3 -I - "$out/skips.json" "$allowed_file" <<'PY' | tee "$out/skips.txt" || status=1
+python3 -I "$root/tools/check_skips.py" --json --allowed "$allowed_file" "$out/ctest.xml" > "$out/skips.json" || status=1
+python3 -I - "$out/skips.json" <<'PY' | tee "$out/skips.txt" || status=1
 import json
 import sys
 
 report = json.load(open(sys.argv[1]))
-allowed = {line.split("\t")[0].strip() for line in open(sys.argv[2], encoding="utf-8") if line.strip() and not line.startswith("#")}
-unexpected = [name for name in report["unexpected"] if name not in allowed]
+unexpected = report["unexpected"]
 for item in report["skips"]:
     print(f"skipped: {item['name']}: {'expected' if item['name'] not in unexpected else 'UNEXPECTED'}")
 for name in unexpected:
@@ -78,8 +77,8 @@ ctest --test-dir "$build" -R "$tests" "${exclude_args[@]}" --output-on-failure -
   --output-junit "$out/validation.xml" --output-log "$out/validation.log" > "$out/validation.out" 2>&1 || status=1
 echo "::endgroup::"
 python3 -I "$root/tools/lavapipe_validation_report.py" "$out/validation.xml" "$out/validation.log" --known "$known_file" --layer-smoke "$out/validation-layer-smoke.log" --summary "$out/validation-summary.md" || status=1
-python3 -I "$root/tools/check_skips.py" --json "$out/validation.xml" > "$out/validation-skips.json" || true
-python3 -I - "$out/ctest.xml" "$out/validation.xml" "$out/skips.json" "$out/validation-skips.json" "$allowed_file" <<'PY' || status=1
+python3 -I "$root/tools/check_skips.py" --json --allowed "$allowed_file" "$out/validation.xml" > "$out/validation-skips.json" || status=1
+python3 -I - "$out/ctest.xml" "$out/validation.xml" "$out/skips.json" "$out/validation-skips.json" <<'PY' || status=1
 import json
 import sys
 import xml.etree.ElementTree as ET
@@ -89,11 +88,10 @@ validation = {case.get("name") for case in ET.parse(sys.argv[2]).getroot().iter(
 functional_skips = {case["name"] for case in json.load(open(sys.argv[3], encoding="utf-8"))["skips"]}
 validation_report = json.load(open(sys.argv[4], encoding="utf-8"))
 validation_skips = {case["name"] for case in validation_report["skips"]}
-allowed = {line.split("\t")[0].strip() for line in open(sys.argv[5], encoding="utf-8") if line.strip() and not line.startswith("#")}
 problems = [f"missing validation test: {name}" for name in sorted(functional - validation)]
 problems += [f"unexpected validation test: {name}" for name in sorted(validation - functional)]
 problems += [f"validation-only skip: {name}" for name in sorted(validation_skips - functional_skips)]
-problems += [f"{name} skipped for a reason lavapipe does not explain" for name in sorted(set(validation_report["unexpected"]) - allowed)]
+problems += [f"{name} skipped for a reason lavapipe does not explain" for name in sorted(validation_report["unexpected"])]
 for problem in problems:
     print(f"error: {problem}")
 sys.exit(bool(problems))

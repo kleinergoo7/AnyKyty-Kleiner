@@ -68,6 +68,31 @@ class LavapipeValidationReportTests(unittest.TestCase):
         self.assertIn("VUID-VkDeviceCreateInfo-pProperties-04451", summary)
         self.assertIn("probe fails under the validation layer", output)
 
+    def test_log_only_diagnostic_fails(self):
+        for diagnostic in (RAW_ERROR, "Validation Warning: [ VUID-Fixture-00001 ] fixture",
+                           "[Vulkan][W][123]: SYNC-HAZARD-WRITE_AFTER_WRITE fixture"):
+            with self.subTest(diagnostic=diagnostic):
+                status, summary, output = self.execute(log=diagnostic)
+                self.assertEqual(status, 1)
+                self.assertIn("validation log:", summary)
+                self.assertIn("validation log:", output)
+
+    def test_known_junit_diagnostic_repeated_in_log_is_not_a_new_problem(self):
+        known = "probe\tVUID-VkDeviceCreateInfo-pProperties-04451\taccepted baseline finding\n"
+        case = {"name": "probe", "out": RAW_ERROR}
+        status, summary, output = self.execute([case], log=RAW_ERROR, known=known)
+        self.assertEqual(status, 0)
+        self.assertIn("1 findings (1 known), 0 gate problems", summary)
+        self.assertEqual(output, "")
+        status, summary, output = self.execute([case], log=RAW_ERROR + " extra log-only detail", known=known)
+        self.assertEqual(status, 1)
+        self.assertIn("validation log:", summary)
+        self.assertIn("validation log:", output)
+        status, summary, output = self.execute([case], log=RAW_ERROR + "\n" + RAW_ERROR, known=known)
+        self.assertEqual(status, 1)
+        self.assertIn("validation log:", summary)
+        self.assertIn("validation log:", output)
+
     def test_passing_stderr_sync_and_unassigned_diagnostics_fail(self):
         diagnostics = "\n".join((
             "Validation Warning: [ SYNC-HAZARD-WRITE_AFTER_WRITE ] image write after write",
