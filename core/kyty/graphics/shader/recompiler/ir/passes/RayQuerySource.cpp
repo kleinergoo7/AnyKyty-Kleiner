@@ -1184,13 +1184,9 @@ private:
 	}
 
 	std::optional<uint32_t> JoinedPhi(const Inst& low, const Inst& high) {
-		const auto used_at_join = [](const Inst& phi) {
-			return std::ranges::any_of(phi.Uses(), [&](const Use& use) { return use.user->Parent() == phi.Parent(); });
-		};
-		const bool can_prune = !used_at_join(low) && !used_at_join(high);
 		std::optional<uint32_t> result;
 		for (size_t index = 0; index < low.NumArgs(); ++index) {
-			if (can_prune && Unreached(low, index)) continue;
+			if (Unreached(low, index, &high)) continue;
 			const auto lower = Word(low.Arg(index));
 			const auto upper = Word(Incoming(high, low.PhiBlock(index)));
 			if (lower.size() != 1 || upper.size() != 1) return std::nullopt;
