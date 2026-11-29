@@ -2565,6 +2565,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
         }
     }
     constexpr int GuestMapNoCoalesce = 0x400000;
+    const PendingProtection pending(0);
     void* mapped = nullptr;
     if (fixed) {
         try {

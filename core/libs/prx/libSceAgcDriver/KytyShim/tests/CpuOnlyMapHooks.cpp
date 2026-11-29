@@ -138,6 +138,8 @@ void CheckCpuOnlyFlexibleAndDirectSkipped() {
 	Check(sceKernelAllocateDirectMemory(0, directSize, Page * 4, 0, 0, &phys) == 0 && phys >= 0, "alloc direct");
 	void* reserved = nullptr;
 	Check(sceKernelReserveVirtualRange(&reserved, Page * 4, 0, 0) == 0 && reserved != nullptr, "reserve range");
+	Check(g_hooks.mapped.empty(), "initial reservation emitted a GPU map");
+	Check(g_hooks.unmapped.empty(), "initial reservation emitted a GPU unmap");
 	for (int round = 0; round < 16; ++round) {
 		void* target = reserved;
 		Check(sceKernelMapDirectMemory(&target, Page * 4, CpuReadWrite, MapFixed, phys, 0) == 0 && target == reserved,

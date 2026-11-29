@@ -824,7 +824,7 @@ void DeliverPendingMaps(PageTable& pages, uint64_t address, uint64_t bytes) {
 }
 
 void DeliverMapHook(PageTable& pages, uint64_t address, uint64_t bytes) {
-	pages.UpdateGpu(address, bytes, PageTable::GpuPending, PageTable::GpuDelivered, true);
+	pages.UpdateGpu(address, bytes, PageTable::GpuPending, 0, true);
 	if (g_map_hook == nullptr) return;
 	for (const auto& [start, size] : pages.GpuRuns(address, bytes, PageTable::GpuVisible, true)) {
 		g_map_hook(start, size);
