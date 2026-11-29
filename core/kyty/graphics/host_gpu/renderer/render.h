@@ -288,10 +288,14 @@ public:
 	                       const PipelineCache::Pipeline& pipeline, std::span<PreparedBindings* const> prepared_bindings,
 	                       std::span<PreparedBindings* const> bindings, const DescriptorSetTarget& target,
 	                       ShaderRecompiler::IR::PushData& push_data, bool& has_push_data);
+	struct TableTextureRanges {
+		GuestRange data;
+		GuestRange metadata;
+	};
 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                            const ShaderRecompiler::IR::DescriptorValue& value,
 	                                            bool        table_candidate = false,
-	                                            GuestRange* examined        = nullptr);
+	                                            TableTextureRanges* examined = nullptr);
 
 	void NativeXprEndDraw() noexcept {
 		m_table_store = false;
@@ -597,7 +601,7 @@ private:
 	[[nodiscard]] TextureBinding
 	ResolveTableTexture(const ShaderRecompiler::IR::ImageResource&   root,
 	                    const ShaderRecompiler::IR::DescriptorValue& value,
-	                    GuestRange*                                  examined = nullptr);
+	                    TableTextureRanges*                           examined = nullptr);
 	void PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
 	                             std::span<RenderColorInfo> colors);
 	void ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& target,

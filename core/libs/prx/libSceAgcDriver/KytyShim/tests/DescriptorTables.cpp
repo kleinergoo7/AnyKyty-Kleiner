@@ -554,6 +554,47 @@ void CheckHeapDiscovery(GraphicContext& graphics, uint64_t address, uint64_t byt
 	renderer.UnmapMemory(address, bytes);
 }
 
+void CheckFixedTableMetadataBacking(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto& executor = renderer.GetRenderExecutor();
+	const auto data = (address + 0x1ffffu) & ~uint64_t {0xffffu};
+	const auto metadata = data + 0x10000u;
+	auto dcc = HeapTexture(data);
+	dcc.dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+	dcc.dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+	dcc.dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+	IR::ImageResource root;
+	root.resource_class = IR::ImageResourceClass::Sampled;
+	root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	root.numeric_class  = Prospero::TextureNumericClass::Float;
+	constexpr uint64_t Page = 0x4000u;
+	if (sceKernelMunmap(metadata, Page) != 0) {
+		Check(false, "unmap DCC metadata backing");
+		return;
+	}
+	Check(!RenderExecutorTestAccess::ResolveTableSlot(executor, root, dcc),
+	      "fixed table slot is null while its DCC metadata is unmapped");
+
+	void* metadata_backing = reinterpret_cast<void*>(metadata);
+	if (sceKernelMapFlexibleMemory(&metadata_backing, Page, 3, 0x90) != 0 ||
+	    reinterpret_cast<uint64_t>(metadata_backing) != metadata) {
+		Check(false, "restore DCC metadata backing");
+		return;
+	}
+	std::array<uint8_t, 4096> codes;
+	codes.fill(0xff);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+	Check(static_cast<bool>(RenderExecutorTestAccess::ResolveTableSlot(executor, root, dcc)),
+	      "fixed table slot resolves when the metadata gets backing");
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
+}
+
 int HeapReplay(bool discovery, bool verify = false) {
 	g_name = discovery ? "kyty_shim_image_heap_discovery" : "kyty_shim_image_heap_exhaustion";
 	Common::InitializeThreads();
@@ -580,8 +621,12 @@ int HeapReplay(bool discovery, bool verify = false) {
 		std::fprintf(stderr, "%s: guest allocation at %p lies outside the GPU address ranges\n", g_name, guest);
 		return 77;
 	}
-	if (discovery) CheckHeapDiscovery(gpu.graphics, address, bytes, verify);
-	else CheckHeapExhaustion(gpu.graphics, address, bytes);
+	if (discovery) {
+		CheckHeapDiscovery(gpu.graphics, address, bytes, verify);
+		if (verify) CheckFixedTableMetadataBacking(gpu.graphics, address, bytes);
+	} else {
+		CheckHeapExhaustion(gpu.graphics, address, bytes);
+	}
 	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");
 	return Finish();
 }

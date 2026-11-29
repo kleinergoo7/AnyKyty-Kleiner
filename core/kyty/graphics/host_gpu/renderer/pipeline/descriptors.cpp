@@ -1115,7 +1115,7 @@ static TextureBinding DeclineTableView(TextureCache::ImageDesc& desc, vk::Format
 
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                               const ShaderRecompiler::IR::DescriptorValue& value,
-                                              bool table_candidate, GuestRange* examined) {
+                                              bool table_candidate, TableTextureRanges* examined) {
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
 	}
@@ -1192,7 +1192,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	const auto  view_format       = derived.view_format;
 
 	if (examined != nullptr) {
-		*examined = desc.info.data;
+		examined->data = desc.info.data;
+		examined->metadata =
+		    desc.info.metadata.kind != ImageMetadataKind::None ? desc.info.metadata.range : GuestRange {};
 	}
 	if (table_candidate &&
 	    ((!Libs::LibKernel::Memory::IsBackingReadable(desc.info.data.address, desc.info.data.size) &&
@@ -1280,7 +1282,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 
 TextureBinding RenderExecutor::ResolveTableTexture(
     const ShaderRecompiler::IR::ImageResource&   root,
-    const ShaderRecompiler::IR::DescriptorValue& value, GuestRange* examined) {
+    const ShaderRecompiler::IR::DescriptorValue& value, TableTextureRanges* examined) {
 	if (ShaderRecompiler::IR::ImageTableSlotCompatible(root, value)) {
 		auto texture = ResolveTexture(root, value, true, examined);
 		if (texture.image_id) {
@@ -1559,7 +1561,7 @@ RenderExecutor::ResolveTableElement(TableResolution&                            
 	element.image_epoch       = set_epoch;
 	element.checked_epoch = set_epoch;
 	element.backing_epoch = backing_epoch;
-	GuestRange examined {};
+	TableTextureRanges examined {};
 	element.texture  = ResolveTableTexture(table.root, value, &examined);
 	const auto& data = element.texture.desc.info.data;
 	if (!data.Empty()) {
@@ -1573,8 +1575,9 @@ RenderExecutor::ResolveTableElement(TableResolution&                            
 	} else if (!ShaderRecompiler::IR::ImageTableSlotCompatible(table.root, value)) {
 		element.permanent = true;
 	} else {
-		element.range             = examined;
-		element.backing_checkable = examined.Valid();
+		element.range             = examined.data;
+		element.metadata_range    = examined.metadata;
+		element.backing_checkable = examined.data.Valid() && examined.metadata.ValidOrEmpty();
 		element.backing_readable  = element.backing_checkable && TableElementBackingReadable(element);
 	}
 	return element;

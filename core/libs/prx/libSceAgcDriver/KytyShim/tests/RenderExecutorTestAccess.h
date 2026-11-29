@@ -7,6 +7,11 @@ namespace Libs::Graphics {
 
 struct RenderExecutorTestAccess {
 	static void Reset(RenderExecutor& executor) { executor.ResetBindings(); }
+	static ImageId ResolveTableSlot(RenderExecutor& executor, const ShaderRecompiler::IR::ImageResource& root,
+	                                const ShaderRecompiler::IR::DescriptorValue& value) {
+		auto& table = executor.FindTableResolution(root);
+		return executor.ResolveTableElement(table, value, ++executor.m_table_prepare_stamp).texture.image_id;
+	}
 	static bool ReuseTexture(RenderExecutor& executor, TextureDescDerivation& lookup,
 	                         TextureBinding& binding) {
 		return executor.ReuseTextureLookup(lookup, binding);
