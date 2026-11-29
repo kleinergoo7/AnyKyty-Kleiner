@@ -366,6 +366,50 @@ void PromotionRules() {
 	Check(promotion.Ask(7) == ManifestWant::Held && promotion.Wanted(7), "a job is promoted once and stays promoted");
 	promotion.End(7);
 	Check(promotion.Held() == 0 && promotion.Ask(7) == ManifestWant::Unknown, "a finished job is forgotten");
+
+	promotion.Begin(8);
+	Check(promotion.Holds(8) && !promotion.Compiling(8), "a job loading from the driver cache is not compiling");
+	promotion.Compile(8);
+	Check(promotion.Compiling(8) && promotion.WantedCount() == 0, "a job that missed the driver cache compiles, nobody waits");
+	Check(promotion.Ask(8) == ManifestWant::Promoted && promotion.WantedCount() == 1, "a draw promotes the compiling job");
+	promotion.Begin(8);
+	Check(!promotion.Wanted(8) && !promotion.Compiling(8) && promotion.WantedCount() == 0,
+	      "a job claimed again starts over without a stale promotion");
+	promotion.Ask(8);
+	promotion.End(8);
+	Check(promotion.WantedCount() == 0 && !promotion.Holds(8), "a finished promoted job leaves no wanted count");
+}
+
+void CompileQueueKeepsLoadsAndTitleFirst() {
+	ManifestCompileQueue<int> queue(ManifestAdmission::PlayingDriverJobs - ManifestAdmission::PromotedDriverJobs,
+	                                ManifestAdmission::PromotedDriverJobs);
+	queue.SetWorkers(16);
+	const auto nobody = [](int) { return false; };
+	Check(!queue.Next(false, nobody) && queue.Empty(), "an empty compile queue holds no worker");
+	for (int job = 0; job < 6; ++job) queue.Push(job);
+	for (int job = 0; job < 3; ++job) {
+		const auto next = queue.Next(false, nobody);
+		Check(next && queue.Take(*next) == job, "compile jobs nobody waits for leave in their order");
+	}
+	Check(queue.Running() == 3 && !queue.Next(false, nobody),
+	      "a fourth compile job nobody waits for leaves the worker free for driver cache loads");
+	const auto fourth = queue.Next(true, [](int job) { return job == 4; });
+	Check(fourth && queue.Take(*fourth) == 4, "a compile job the title waits for takes the kept place, ahead of older jobs");
+	Check(!queue.Next(true, [](int job) { return job == 5; }), "a second wanted compile job waits for a place");
+	queue.Done();
+	const auto fifth = queue.Next(true, [](int job) { return job == 5; });
+	Check(fifth && queue.Take(*fifth) == 5, "a wanted compile job goes before older ones once a place frees");
+	queue.Done();
+	Check(!queue.Next(false, nobody), "the background compile jobs still fill their three places");
+	queue.Done();
+	const auto third = queue.Next(false, nobody);
+	Check(third && queue.Take(*third) == 3 && queue.Empty(), "the older compile job runs once a background place frees");
+	queue.SetWorkers(4);
+	Check(queue.BackgroundLimit() == 3, "four workers keep one for driver cache loads");
+	queue.SetWorkers(2);
+	Check(queue.BackgroundLimit() == 1, "two workers keep one for driver cache loads");
+	queue.SetWorkers(1);
+	Check(queue.BackgroundLimit() == 1, "a single worker still compiles");
 }
 
 void DriverCheckpointAdmission() {
@@ -723,6 +767,7 @@ int main() {
 	PromotedJobsKeepTheCap();
 	LargeDriverJobsAreReserved();
 	PromotionRules();
+	CompileQueueKeepsLoadsAndTitleFirst();
 	DriverCheckpointAdmission();
 	OptimizationAdmission();
 	CpuAdmission();

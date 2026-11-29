@@ -873,7 +873,9 @@ private:
 	void                             ChooseStageLibraryKeys();
 	void                             QueueStageLibrary(const ShaderModule& module, bool native);
 	void                         QueueStoredStageLibraries();
-	void                         CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop);
+	void CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed = false);
+	void PrepareManifestLibraries(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
+	                              bool from_assets, const std::stop_token& stop, bool resumed);
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_pending_graphics;
 	std::unordered_set<uint64_t>                                     m_async_pending_compute;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_failed_graphics;
@@ -1142,6 +1144,9 @@ private:
 	void StartManifestWorkers();
 	bool WantManifestGraphics(const GraphicsPipelineKey& key);
 	bool WantManifestCompute(uint64_t module_id);
+	[[nodiscard]] bool ManifestStartupLoading() const;
+	bool LoadStartupComputeNow(const ShaderModule& module);
+	void NoteStartupFirstUseLoad();
 	std::pair<uint32_t, uint32_t> AddManifestRecords(PipelineManifest& loaded);
 	void ReloadSharedManifest();
 	void BuildManifestModule(uint32_t index, std::span<const uint32_t> code,
@@ -1149,8 +1154,9 @@ private:
 	void FinishStartupIfIdle();
 	void CreateManifestPipeline(uint32_t index, const std::stop_token& stop);
 	void CreateManifestGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
-	                                    bool from_assets, bool stored, const std::stop_token& stop);
-	void CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop);
+	                                    bool from_assets, bool stored, const std::stop_token& stop, bool resumed = false);
+	void CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop,
+	                                   bool resumed = false);
 	static ProgramKey ManifestProgramKey(const ManifestModule& record, bool guest_traversal,
 	                                    const ShaderComputeInputInfo* compute_input = nullptr);
 	void SetComputeLdsStorage(ShaderComputeInputInfo& input) const;
@@ -1182,6 +1188,10 @@ private:
 		uint64_t pipelines_created = 0;
 		uint32_t startup_promoted  = 0;
 		bool     background        = false;
+		uint32_t startup_deferred  = 0;
+		uint32_t startup_first_use = 0;
+		uint32_t deferred_waiting  = 0;
+		uint32_t deferred_running  = 0;
 	};
 	[[nodiscard]] ManifestBacklog GetManifestBacklog() const;
 
