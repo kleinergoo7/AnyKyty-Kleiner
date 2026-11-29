@@ -1009,9 +1009,13 @@ int main() {
 		IR::CompileSrtWalker(empty_heap_plan);
 
 		struct NullOnlyHeap final: IR::ImageHeapSource {
-			bool Acquire(const IR::ImageHeapRequest&, IR::ImageHeapView&) override { return false; }
+			uint32_t acquisitions = 0;
+			bool Acquire(const IR::ImageHeapRequest&, IR::ImageHeapView&) override {
+				++acquisitions;
+				return false;
+			}
 			bool NullSlots(IR::ImageHeapView& result) override {
-				result = {.slots = 0x700000000ull, .slot_count = 8u, .kinds = {}};
+				result = {.slots = 0x700000000ull, .slot_count = 1u, .kinds = {}};
 				return true;
 			}
 		} null_only_heap;
@@ -1022,60 +1026,36 @@ int main() {
 		IR::ResourceSpecialization live;
 		Check(IR::GenericGraphicsShape(empty_heap_plan, generic) &&
 		          IR::MaterializeGenericGraphics(empty_heap_plan, rt, snap, live, generic) &&
-		          live.images.size() == generic.images.size() && live.images[0].heap,
-		      "generic graphics materializes empty GenericHeapSource via NullSlots");
-	}
+		          live == generic && live.images[0].heap && null_only_heap.acquisitions == 0u,
+		      "generic graphics binds an empty heap without acquiring a live table");
+		Check(snap.flattened_srt == std::vector<uint32_t> {1u, 0u, 7u},
+		      "empty heap binds the shared null translation buffer");
 
-	{
-		IR::ResourcePlan invalid_sel_plan;
-		invalid_sel_plan.stage                      = ShaderType::Pixel;
-		invalid_sel_plan.resource_tracking_complete = true;
-		invalid_sel_plan.srt_plan_complete          = true;
-		const auto immediate = [](std::span<const uint32_t> words) {
-			IR::DescriptorSource source;
-			source.dword_count = static_cast<uint32_t>(words.size());
-			for (size_t index = 0; index < words.size(); ++index) source.dwords[index] = IR::Value(words[index]);
-			return source;
-		};
-		const auto invalid_table = MakeSharp(TableAddress, 0u, 3u, 0u, 0u);
-		const std::array<uint32_t, 4> sampler_words {0u, 0u, 0u, 0u};
-		IR::DescriptorSource          chosen;
-		chosen.dword_count         = 8u;
-		chosen.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
-		    .table_maximum = 7u,
-		    .table_source  = 0u,
-		    .table_stride  = 32u,
-		    .table_scalar  = false,
-		};
-		invalid_sel_plan.descriptor_sources.push_back(immediate(invalid_table));
-		invalid_sel_plan.descriptor_sources.push_back(std::move(chosen));
-		invalid_sel_plan.descriptor_sources.push_back(immediate(sampler_words));
-		IR::ImageResource image;
-		image.source         = 1u;
-		image.resource_class = IR::ImageResourceClass::Sampled;
-		image.read           = true;
-		image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
-		invalid_sel_plan.info.images.push_back(image);
-		IR::SamplerResource sampler;
-		sampler.source = 2u;
-		invalid_sel_plan.info.samplers.push_back(sampler);
-		invalid_sel_plan.info.sampled_pairs.push_back({.image = 0u, .sampler = 0u});
-		IR::CompileSrtWalker(invalid_sel_plan);
+		IR::ResourcePlan selector_plan;
+		selector_plan.stage                      = empty_heap_plan.stage;
+		selector_plan.resource_tracking_complete = true;
+		selector_plan.srt_plan_complete          = true;
+		selector_plan.descriptor_sources         = empty_heap_plan.descriptor_sources;
+		selector_plan.info                       = empty_heap_plan.info;
+		auto& selector = *selector_plan.descriptor_sources[1].indirect_descriptor;
+		selector.table_scalar = false;
+		selector.selector = IR::DescriptorSource::IndirectDescriptor::SelectorRead {.source = 3u, .stride = 4u};
+		selector_plan.descriptor_sources.push_back(immediate(MakeSharp(TableAddress, 1u, 3u, 4u)));
+		selector_plan.control_flow = {{.condition = IR::Value(0u), .successors = {1u, 2u}}, {.images = {0u}}, {}};
+		IR::CompileSrtWalker(selector_plan);
+		Check(IR::GenericGraphicsShape(selector_plan, generic) &&
+		          IR::MaterializeGenericGraphics(selector_plan, {}, snap, live, generic) && live == generic,
+		      "inactive selector keeps the prepared image layout");
 
-		IR::ResourceSpecialization generic;
-		generic.images.resize(4u);
-		for (auto& img_view: generic.images) {
-			img_view.indirect_root = 0u;
-			img_view.dimension     = Recompiler::Decoder::ImageDimension::Dim2D;
-		}
-		generic.images[0].indirect_search_iterations = 4u;
-		generic.samplers.resize(1u);
-		const IR::SrtRuntime rt {.read_specialization_memory = ReadTable};
-		IR::ResourceSnapshot     snap;
-		IR::ResourceSpecialization live;
-		Check(IR::MaterializeGenericGraphics(invalid_sel_plan, rt, snap, live, generic) &&
-		          live.images.size() == generic.images.size(),
-		      "generic graphics materializes kInvalid non-scalar table via AppendIdleCandidates");
+		IR::ResourcePlan direct_plan;
+		const auto texture = TextureAt(TextureAddress(0), true);
+		image.source = 0u;
+		direct_plan.info.images.push_back(image);
+		direct_plan.descriptor_sources.push_back(immediate(texture.dwords));
+		IR::ResourceSnapshot direct {.images = {texture}};
+		Check(IR::SpecializeDirectResources(direct_plan, direct, live) &&
+		          live.images[0].numeric_class == Prospero::TextureNumericClass::Uint,
+		      "direct image specialization derives the type after binding inactive views");
 	}
 
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
