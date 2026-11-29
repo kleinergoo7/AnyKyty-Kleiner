@@ -1088,7 +1088,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				if (image_heap && !avoid_heap && runtime.image_heap != nullptr &&
 				    image.resource_class == ImageResourceClass::Sampled &&
 				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image, false, fixed_kinds},
+				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image, false, fixed_kinds, byte_keys},
 				                                view)) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
 					if (fixed_heap != nullptr) {
@@ -3582,10 +3582,10 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 			if (!MaterializeIndirectDescriptor(
 			        program, image.source, i, 8u, image.r128 ? 4u : 8u, observed, snapshot, snapshot.images,
 			        specialization.images, [&](DescriptorValue& value) {
-				        if (NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128) ||
+				        if ((bounded_table ? BoundedTableDropsImage(image, value)
+				                           : NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128)) ||
 				            (image.sample_access_only && !image.depth_compare &&
-				             DescriptorImageSwizzle(value) == 0u) ||
-				            (bounded_table && DescriptorDimension(value, image.dimension) != image.dimension))
+				             DescriptorImageSwizzle(value) == 0u))
 					        value.dwords.fill(0u);
 				        return true;
 			        }, fixed.keys, fixed.children, fixed_heap.views.empty() ? nullptr : &fixed_heap)) {
@@ -4108,6 +4108,11 @@ bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& sn
 
 bool ImageDescriptorIsNull(const DescriptorValue& descriptor) {
 	return NullImageDescriptor(descriptor);
+}
+
+bool BoundedTableDropsImage(const ImageResource& root, const DescriptorValue& descriptor) {
+	return NullImageDescriptor(descriptor) || !ValidImageDescriptor(descriptor, root.r128) ||
+	       DescriptorDimension(descriptor, root.dimension) != root.dimension;
 }
 
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {

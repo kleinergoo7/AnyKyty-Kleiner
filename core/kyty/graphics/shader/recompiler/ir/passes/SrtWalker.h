@@ -42,6 +42,7 @@ struct ImageHeapRequest {
 	const ImageResource* root  = nullptr;
 	bool                 table = false;
 	std::span<const uint32_t> fixed_kinds;
+	bool                 bounded = false;
 };
 
 struct ImageHeapView {
