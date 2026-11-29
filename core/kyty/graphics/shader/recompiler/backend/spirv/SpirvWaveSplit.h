@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -16,5 +17,7 @@ struct SplitHints {
 bool SplitWaveAcrossSubgroups(std::vector<uint32_t>& module, std::string& refusal, const SplitHints* hints = nullptr);
 
 bool WaveSplitThreads(const uint32_t (&threads)[3]);
+
+const char* SubgroupDependency(std::span<const uint32_t> module);
 
 }

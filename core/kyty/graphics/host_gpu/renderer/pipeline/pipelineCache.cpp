@@ -1694,7 +1694,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	    .read_specialization_memory = ReadShaderGuestMemory,
 	    .image_heap                 = m_image_heap,
 	};
-	auto options = StageCompileOptions(input_info);
+	auto options = StageCompileOptions(input_info, m_graphics.subgroup_size);
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		runtime.workgroup_counts      = input_info.workgroup_counts;
 		runtime.indirect_args_address = input_info.indirect_args_address;
@@ -3138,7 +3138,7 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
 	std::vector<uint32_t>                             spirv;
 	std::vector<uint32_t>                             plain_spirv;
-	auto options = StageCompileOptions(input_info);
+	auto options = StageCompileOptions(input_info, m_graphics.subgroup_size);
 #if defined(ANYPS5_KYTY)
 	const auto compile = [&] {
 #else
@@ -3907,7 +3907,7 @@ void PipelineCache::RunTableJob(CompileJob& job, InputInfo& input_info) {
 	std::vector<uint32_t>       spirv;
 	std::vector<uint32_t>       plain_spirv;
 	[&] {
-		auto options = StageCompileOptions(input_info, true);
+		auto options = StageCompileOptions(input_info, m_graphics.subgroup_size, true);
 		const auto user_data = std::span(job.params.user_data).first(job.params.user_data_count);
 		if (options.stage == ShaderType::Mesh || options.stage == ShaderType::TessellationControl ||
 		    options.stage == ShaderType::Local || options.stage == ShaderType::TessellationEvaluation) {
@@ -3964,7 +3964,7 @@ static const ShaderModule* ForDispatchQueue(const ShaderModule* module, const Sh
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                      ShaderComputeInputInfo&      input_info,
                                                      bool                         guest_traversal) {
-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
 #if defined(ANYPS5_KYTY)
 	ShaderParams params;
 	if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared", "PipelineCache::GetComputeProgram", 0, regs.cs_regs.data_addr,
@@ -3990,7 +3990,7 @@ const ShaderModule* PipelineCache::GetComputeProgramQueued(const HW::ComputeShad
                                                            ShaderComputeInputInfo& input_info, bool& queued,
                                                            const char* source, bool guest_traversal,
                                                            bool lane_pairs) {
-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
 #if defined(ANYPS5_KYTY)
 	ShaderParams params;
 	if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared", source, 0,
@@ -4102,7 +4102,7 @@ void PipelineCache::RetireAheadGuestWrites(uint64_t executed) {
 const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShaderInfo& regs,
                                                           ShaderComputeInputInfo&      input_info,
                                                           ProgramResolution&           ahead) KYTY_NO_THREAD_SAFETY_ANALYSIS {
-	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	input_info.host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
 #if defined(ANYPS5_KYTY)
 	ShaderParams params;
 	if (!Common::Fallback::Run("draw or dispatch skipped: its shader stage could not be prepared", "PipelineCache::GetComputeProgramAhead", 0, regs.cs_regs.data_addr,

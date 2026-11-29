@@ -19,7 +19,7 @@ struct Features {
     bool linear;
 };
 
-std::vector<uint8_t> Header(Features features) {
+std::vector<uint8_t> Header(Features features, uint32_t subgroup_size = 32u, uint32_t compute_subgroup_size = 64u) {
     ShaderRecompiler::Spirv::Profile profile;
     profile.native_float16 = features.native;
     profile.compute_derivative_quads = features.quads;
@@ -27,7 +27,7 @@ std::vector<uint8_t> Header(Features features) {
     const uint64_t stamp = 1234;
     const uint32_t limit = 65536;
     ShaderRecompiler::IR::Writer writer;
-    ShaderStoreFormat::IoStoreHeader(writer, stamp, profile, limit);
+    ShaderStoreFormat::IoStoreHeader(writer, stamp, profile, limit, subgroup_size, compute_subgroup_size);
     return writer.bytes;
 }
 
@@ -45,6 +45,9 @@ int main() {
     Require(native != software, "native and software-half stores have the same header");
     Require(native != without_quads && native != without_linear,
             "derivative feature profiles have the same store header");
+    Require(native != Header({true, true, true}, 8u, 64u) &&
+            native != Header({true, true, true}, 32u, 32u),
+            "subgroup configurations have the same store header");
     const Features cases[] = {{false, true, true}, {true, true, true},
                              {true, false, true}, {true, true, false}};
     for (const auto& expected : cases) {
@@ -52,15 +55,18 @@ int main() {
         ShaderRecompiler::IR::Reader reader {bytes};
         uint64_t stamp = 0;
         uint32_t limit = 0;
+        uint32_t subgroup_size = 0;
+        uint32_t compute_subgroup_size = 0;
         ShaderRecompiler::Spirv::Profile profile;
-        ShaderStoreFormat::IoStoreHeader(reader, stamp, profile, limit);
+        ShaderStoreFormat::IoStoreHeader(reader, stamp, profile, limit, subgroup_size, compute_subgroup_size);
         Require(reader.ok && reader.bytes.empty(), "a profile header did not decode exactly");
-        Require(stamp == 1234 && limit == 65536 && profile.native_float16 == expected.native &&
+        Require(stamp == 1234 && limit == 65536 && subgroup_size == 32u && compute_subgroup_size == 64u &&
+                profile.native_float16 == expected.native &&
                 profile.compute_derivative_quads == expected.quads &&
                 profile.compute_derivative_linear == expected.linear,
                 "a store header lost its shader feature profile");
         ShaderRecompiler::IR::Reader truncated {std::span(bytes).first(bytes.size() - 1)};
-        ShaderStoreFormat::IoStoreHeader(truncated, stamp, profile, limit);
+        ShaderStoreFormat::IoStoreHeader(truncated, stamp, profile, limit, subgroup_size, compute_subgroup_size);
         Require(!truncated.ok, "a truncated profile header was accepted");
     }
     std::puts("kyty_shim_half_profile: ok");
