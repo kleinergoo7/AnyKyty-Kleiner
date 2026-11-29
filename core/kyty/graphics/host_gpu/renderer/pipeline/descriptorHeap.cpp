@@ -188,6 +188,29 @@ vk::DescriptorSet DescriptorHeap::CommitRuntimeTable(uint32_t descriptors) {
 	return set;
 }
 
+vk::DescriptorSet DescriptorHeap::CommitPersistentRuntimeTable(uint32_t descriptors) {
+	EXIT_IF(!m_graphics.runtime_table_layout || descriptors == 0u || descriptors > m_graphics.runtime_table_limit);
+	const vk::DescriptorPoolSize size {vk::DescriptorType::eSampledImage, descriptors};
+	vk::DescriptorPoolCreateInfo create {};
+	create.maxSets       = 1;
+	create.poolSizeCount = 1;
+	create.pPoolSizes    = &size;
+	vk::DescriptorPool pool;
+	EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, pool) != vk::Result::eSuccess);
+	vk::DescriptorSetVariableDescriptorCountAllocateInfo variable {};
+	variable.descriptorSetCount = 1;
+	variable.pDescriptorCounts  = &descriptors;
+	vk::DescriptorSetAllocateInfo allocate {};
+	allocate.pNext              = &variable;
+	allocate.descriptorPool     = pool;
+	allocate.descriptorSetCount = 1;
+	allocate.pSetLayouts        = &m_graphics.runtime_table_layout;
+	vk::DescriptorSet set;
+	EXIT_IF(m_graphics.device.allocateDescriptorSets(&allocate, &set) != vk::Result::eSuccess);
+	m_persistent_pools.emplace(set, pool);
+	return set;
+}
+
 DescriptorHeap::~DescriptorHeap() {
 	MemoryTelemetry::Destroy(m_graphics.device, m_table_pool.pool);
 	for (const auto& [pool, tick]: m_table_pending) {

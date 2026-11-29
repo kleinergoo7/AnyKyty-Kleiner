@@ -59,11 +59,28 @@ namespace {
 using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
 
 constexpr size_t MaxTableElements   = size_t {1} << 16u;
-constexpr size_t TableElementBudget = 8 * MaxTableElements;
-constexpr size_t TableStateBudgetBytes     = size_t {256} << 20u;
+constexpr size_t TableElementBudget = 16 * MaxTableElements;
+constexpr size_t TableStateBudgetBytes     = size_t {4} << 30u;
 constexpr size_t PersistentDescriptorBytes = 40;
 
 constexpr auto TableOversized = [](const auto& table) { return table.elements.size() > MaxTableElements; };
+
+constexpr uint64_t RuntimeStateDescriptorBudget = uint64_t {1} << 21u;
+constexpr size_t   MaxRuntimeStates             = 64;
+constexpr size_t   MaxRuntimeRingSets           = 3;
+constexpr uint32_t MinRuntimeStateCapacity      = 4096;
+
+bool SameGuestRange(const GuestRange& a, const GuestRange& b) {
+	return a.address == b.address && a.size == b.size;
+}
+
+uint32_t RuntimeTableKey(const ShaderRecompiler::IR::ImageTableSnapshot* table) {
+	if (table == nullptr) return 0u;
+	uint64_t key = (table->base * 0x9e3779b97f4a7c15ull) ^ ((table->size + table->offset) * 0xc2b2ae3d27d4eb4full) ^
+	               (uint64_t {table->entry_mask} << 1u) ^ (table->r128 ? 1u : 0u);
+	key ^= key >> 32u;
+	return static_cast<uint32_t>(key) | 1u;
+}
 
 }
 
@@ -1348,8 +1365,8 @@ size_t RenderExecutor::TrimTableBindings() {
 		if (state.last_prepared > m_table_reset_stamp) {
 			continue;
 		}
-		candidates.emplace_back(m_table_prepare_stamp - state.last_prepared < RecentPreparations, state.last_prepared,
-		                        program);
+		const bool recent = m_table_prepare_stamp - state.last_prepared < RecentPreparations;
+		candidates.emplace_back(recent, recent ? UINT64_MAX - state.last_prepared : state.last_prepared, program);
 	}
 	std::ranges::sort(candidates);
 	auto& semaphore = m_context.GetCommandScheduler().GetMasterSemaphore();
@@ -1373,6 +1390,7 @@ size_t RenderExecutor::TrimTableBindings() {
 		bytes -= TableStateBytes(state);
 		m_table_states.erase(found);
 		m_table_stats.retired_bindings++;
+		m_runtime_stats.fixed_retired++;
 	}
 	m_table_state_bytes = bytes;
 	return slots;
@@ -1418,9 +1436,9 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 }
 
 RenderExecutor::TableResolution&
-RenderExecutor::FindTableResolution(const ShaderRecompiler::IR::ImageResource& root) {
+RenderExecutor::FindTableResolution(const ShaderRecompiler::IR::ImageResource& root, uint32_t table_key) {
 	auto view                 = root;
-	view.source               = 0;
+	view.source               = table_key;
 	view.first_use_pc         = 0;
 	view.table                = ShaderRecompiler::IR::ImageResource::NoImageTable;
 	view.table_capacity       = 0;
@@ -2372,6 +2390,10 @@ void RenderExecutor::ResetBindings() {
 		m_context.GetDescriptorHeap().TrimCompletedPools();
 		LogTableSummary(TrimTableBindings());
 	}
+	if ((++m_runtime_stats.resets & 63u) == 0) {
+		TrimRuntimeTableStates();
+		LogRuntimeTableSummary();
+	}
 	auto& texture_cache = m_context.GetTextureCache();
 	for (const auto ref: m_bound_images) {
 		auto* image = ref.Get(texture_cache.m_slot_images);
@@ -2455,6 +2477,486 @@ bool RenderExecutor::RuntimeTablesFit(const ShaderStageRuntime& stage) {
 	return false;
 }
 
+const ShaderRecompiler::IR::DescriptorValue& RenderExecutor::RuntimeTableValue(const RuntimeTableState::Range& range,
+                                                                              uint32_t                        slot) {
+	static constexpr ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
+	return slot != 0u && range.table && slot < range.table->slots.size() ? range.table->slots[slot] : null_value;
+}
+
+void RenderExecutor::MarkRuntimeSlot(RuntimeTableState& state, PreparedBindings& prepared, uint32_t slot) {
+	if (slot < state.marks.size() && state.marks[slot] != state.mark_stamp) {
+		state.marks[slot] = state.mark_stamp;
+		prepared.runtime_table_slots.push_back(slot);
+	}
+}
+
+void RenderExecutor::AddRuntimeSpans(RuntimeTableState& state, uint32_t slot) {
+	constexpr uint32_t PageBits = TextureCache::ImagePageBits;
+	const auto&        element  = *state.elements[slot];
+	state.span_ranges[slot]     = {element.range, element.metadata_range};
+	for (const auto& range: {element.range, element.metadata_range}) {
+		if (range.size == 0) continue;
+		const uint64_t first = range.address >> PageBits;
+		const uint64_t last =
+		    (range.size > UINT64_MAX - range.address ? UINT64_MAX : range.address + range.size - 1) >> PageBits;
+		state.spans.push_back({first, last, slot});
+		state.max_span = std::max(state.max_span, last - first);
+	}
+}
+
+void RenderExecutor::MarkRuntimePages(RuntimeTableState& state, PreparedBindings& prepared, uint64_t address,
+                                      uint64_t size) {
+	if (size == 0) return;
+	if (state.sorted_spans != state.spans.size()) {
+		std::ranges::sort(state.spans, {}, &TableBindingState::PageSpan::first);
+		state.sorted_spans = state.spans.size();
+	}
+	constexpr uint32_t PageBits = TextureCache::ImagePageBits;
+	const uint64_t     first    = address >> PageBits;
+	const uint64_t     last     = (size > UINT64_MAX - address ? UINT64_MAX : address + size - 1) >> PageBits;
+	const uint64_t     from     = first > state.max_span ? first - state.max_span : 0;
+	auto span = std::ranges::lower_bound(state.spans, from, {}, &TableBindingState::PageSpan::first);
+	for (; span != state.spans.end() && span->first <= last; ++span) {
+		if (span->last >= first) MarkRuntimeSlot(state, prepared, span->element);
+	}
+}
+
+void RenderExecutor::ReleaseRuntimeTableState(RuntimeTableState& state) {
+	auto& texture_cache = m_context.GetTextureCache();
+	for (const auto ref: state.pinned) {
+		if (ref.id) texture_cache.UnpinImage(ref);
+	}
+	for (const auto& entry: state.ring) m_runtime_set_garbage.emplace_back(entry.set, entry.tick);
+	m_runtime_state_descriptors -= std::min(m_runtime_state_descriptors, uint64_t {state.capacity} * state.ring.size());
+	if (m_runtime_last_state == &state) m_runtime_last_state = nullptr;
+	state = {};
+	m_runtime_stats.retired++;
+}
+
+void RenderExecutor::BuildRuntimeTableState(RuntimeTableState& state, uint32_t total, uint64_t stamp) {
+	auto& texture_cache = m_context.GetTextureCache();
+	for (const auto ref: state.pinned) {
+		if (ref.id) texture_cache.UnpinImage(ref);
+	}
+	if (total > state.capacity) {
+		for (const auto& entry: state.ring) m_runtime_set_garbage.emplace_back(entry.set, entry.tick);
+		m_runtime_state_descriptors -= std::min(m_runtime_state_descriptors, uint64_t {state.capacity} * state.ring.size());
+		state.ring.clear();
+		state.current  = UINT32_MAX;
+		state.capacity = std::min(m_context.GetGraphics().runtime_table_limit, std::max(std::bit_ceil(total), MinRuntimeStateCapacity));
+	}
+	state.total = total;
+	state.elements.assign(total, nullptr);
+	state.infos.assign(total, vk::DescriptorImageInfo {nullptr, nullptr, vk::ImageLayout::eUndefined});
+	state.pinned.assign(total, {});
+	state.span_ranges.assign(total, {});
+	state.flags.assign(total, 0);
+	state.marks.assign(total, 0);
+	state.image_slots.clear();
+	state.element_slots.clear();
+	state.image_links = 0;
+	state.spans.clear();
+	state.max_span = 0;
+	state.always.clear();
+	state.unchecked.clear();
+	state.log.clear();
+	state.version++;
+	state.log_floor = state.version;
+	for (const auto& range: state.ranges) {
+		for (uint32_t index = 0; index < range.count; ++index) {
+			const auto slot    = range.first + index;
+			auto&      element = ResolveTableElement(*range.resolution, RuntimeTableValue(range, index), stamp);
+			state.elements[slot] = &element;
+			state.element_slots[element.version_slot].push_back(slot);
+			AddRuntimeSpans(state, slot);
+		}
+	}
+	std::ranges::sort(state.spans, {}, &TableBindingState::PageSpan::first);
+	state.sorted_spans = state.spans.size();
+	state.built        = true;
+	m_runtime_stats.built++;
+}
+
+void RenderExecutor::DiffRuntimeTable(RuntimeTableState& state, size_t range_index,
+                                      const ShaderRecompiler::IR::ImageTableSnapshotPtr& table, uint64_t stamp,
+                                      PreparedBindings& prepared) {
+	auto& range  = state.ranges[range_index];
+	auto  before = range;
+	range.table  = table;
+	for (uint32_t index = 0; index < range.count; ++index) {
+		const auto& value = RuntimeTableValue(range, index);
+		if (value == RuntimeTableValue(before, index)) continue;
+		const auto slot    = range.first + index;
+		auto&      element = ResolveTableElement(*range.resolution, value, stamp);
+		if (&element != state.elements[slot]) {
+			state.elements[slot] = &element;
+			state.element_slots[element.version_slot].push_back(slot);
+			state.image_links++;
+			AddRuntimeSpans(state, slot);
+		}
+		MarkRuntimeSlot(state, prepared, slot);
+	}
+	m_runtime_stats.diffed++;
+}
+
+void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                          const ShaderRecompiler::IR::ResourceSnapshot& snapshot, uint64_t stamp,
+                                          PreparedBindings& prepared) {
+	auto&      texture_cache = m_context.GetTextureCache();
+	const auto image_head    = Image::change_journal.Head();
+	const auto element_head  = m_table_element_journal->Head();
+	const auto set_epoch     = texture_cache.ImageSetEpoch();
+	const auto backing_epoch = Libs::LibKernel::Memory::BackingEpoch();
+	auto&      ranges        = m_runtime_ranges;
+	ranges.clear();
+	uint64_t   key = 0xcbf29ce484222325ull;
+	const auto mix = [&key](uint64_t value) {
+		key = (key ^ value) * 0x100000001b3ull;
+		key ^= key >> 29u;
+	};
+	uint32_t total = 0;
+	for (const auto& range: m_runtime_table_ranges) {
+		if (!range.first) continue;
+		const auto table = range.table < snapshot.image_tables.size() ? snapshot.image_tables[range.table]
+		                                                              : ShaderRecompiler::IR::ImageTableSnapshotPtr {};
+		auto& resolution = FindTableResolution(program.info.images[range.root], RuntimeTableKey(table.get()));
+		ranges.push_back({&resolution, resolution.generation, table, range.root, range.base, range.count});
+		total = std::max(total, range.base + range.count);
+		mix(reinterpret_cast<uintptr_t>(&resolution));
+		if (table) {
+			mix(table->base);
+			mix(table->size);
+			mix(table->offset | (uint64_t {table->entry_mask} << 32u) | (uint64_t {table->r128 ? 1u : 0u} << 63u));
+		}
+	}
+	if (total == 0) return;
+	m_runtime_stats.dispatches++;
+	m_runtime_stats.slots_live += total;
+	auto&      state      = m_runtime_states[key];
+	const auto same_table = [](const ShaderRecompiler::IR::ImageTableSnapshotPtr& a,
+	                           const ShaderRecompiler::IR::ImageTableSnapshotPtr& b) {
+		return a == b || (a && b && a->Matches(b->base, b->size, b->offset, b->entry_mask, b->r128));
+	};
+	bool same_key = state.built && state.ranges.size() == ranges.size();
+	bool layout   = same_key;
+	for (size_t i = 0; same_key && i < ranges.size(); ++i) {
+		const auto& kept = state.ranges[i];
+		same_key = kept.resolution == ranges[i].resolution && same_table(kept.table, ranges[i].table);
+		layout   = layout && same_key && kept.generation == ranges[i].generation && kept.first == ranges[i].first &&
+		         kept.count == ranges[i].count && kept.root == ranges[i].root;
+	}
+	if (state.built && !same_key) ReleaseRuntimeTableState(state);
+	state.last_used = ++m_runtime_state_clock;
+	state.mark_stamp++;
+	prepared.runtime_state = &state;
+	m_runtime_last_state   = &state;
+	const auto mark_all    = [&] {
+		m_runtime_stats.full_marks++;
+		for (uint32_t slot = 0; slot < state.total; ++slot) MarkRuntimeSlot(state, prepared, slot);
+	};
+	if (!layout) {
+		state.ranges = ranges;
+		BuildRuntimeTableState(state, total, stamp);
+		for (uint32_t slot = 0; slot < state.total; ++slot) MarkRuntimeSlot(state, prepared, slot);
+	} else {
+		for (size_t i = 0; i < ranges.size(); ++i) {
+			if (state.ranges[i].table != ranges[i].table) DiffRuntimeTable(state, i, ranges[i].table, stamp, prepared);
+		}
+		const auto mark_image = [&](uint32_t image) {
+			if (const auto found = state.image_slots.find(image); found != state.image_slots.end()) {
+				for (const auto slot: found->second) MarkRuntimeSlot(state, prepared, slot);
+			}
+		};
+		if (image_head != state.image_seq && !Image::change_journal.ForEach(state.image_seq, image_head, mark_image)) {
+			mark_all();
+		}
+		if (element_head != state.element_seq &&
+		    !m_table_element_journal->ForEach(state.element_seq, element_head, [&](uint32_t version) {
+			    if (const auto found = state.element_slots.find(version); found != state.element_slots.end()) {
+				    for (const auto slot: found->second) MarkRuntimeSlot(state, prepared, slot);
+			    }
+		    })) {
+			mark_all();
+		}
+		if (set_epoch != state.set_epoch) {
+			m_table_changes.clear();
+			if (texture_cache.ForEachImageSetChangeSince(state.set_epoch, [&](uint64_t address, uint64_t size) {
+				    m_table_changes.emplace_back(address, size);
+			    })) {
+				for (const auto& [address, size]: m_table_changes) MarkRuntimePages(state, prepared, address, size);
+			} else {
+				mark_all();
+			}
+		}
+		if (backing_epoch != state.backing_epoch) {
+			for (const auto slot: state.unchecked) {
+				if ((state.flags[slot] & RuntimeTableState::Unchecked) != 0) MarkRuntimeSlot(state, prepared, slot);
+			}
+			m_table_changes.clear();
+			if (Libs::LibKernel::Memory::BackingChangesSince(state.backing_epoch, m_table_changes)) {
+				for (const auto& [address, size]: m_table_changes) MarkRuntimePages(state, prepared, address, size);
+			} else {
+				mark_all();
+			}
+		}
+		for (const auto slot: state.always) {
+			if ((state.flags[slot] & RuntimeTableState::Always) == 0) continue;
+			auto& element = *state.elements[slot];
+			if (element.volatile_dcc && element.view.valid &&
+			    texture_cache.ColorClearSettled(element.texture.desc, element.clear_memo)) {
+				continue;
+			}
+			m_runtime_stats.always++;
+			MarkRuntimeSlot(state, prepared, slot);
+		}
+		for (const auto ref: m_bound_images) {
+			if (ref.id) mark_image(ref.id.index);
+		}
+	}
+	state.image_seq     = image_head;
+	state.element_seq   = element_head;
+	state.set_epoch     = set_epoch;
+	state.backing_epoch = backing_epoch;
+	const auto& slots   = prepared.runtime_table_slots;
+	prepared.runtime_table_images.reserve(slots.size());
+	prepared.runtime_table_sources.reserve(slots.size());
+	size_t range_index = 0;
+	for (const auto slot: slots) {
+		if (slot < state.ranges[range_index].first || slot >= state.ranges[range_index].first + state.ranges[range_index].count) {
+			range_index = 0;
+			while (slot >= state.ranges[range_index].first + state.ranges[range_index].count) range_index++;
+		}
+		const auto& range   = state.ranges[range_index];
+		const auto& value   = RuntimeTableValue(range, slot - range.first);
+		auto*       element = state.elements[slot];
+		(void)ResolveTableElement(*range.resolution, value, stamp, element);
+		BindImage(element->texture.image_id, false);
+		prepared.runtime_table_images.push_back(&element->texture);
+		prepared.runtime_table_sources.push_back({&element->view, &value, range.root, element->version_slot});
+	}
+	m_runtime_stats.slots_checked += slots.size();
+	m_runtime_stats.untouched += slots.empty() ? 1u : 0u;
+}
+
+void RenderExecutor::WriteRuntimeSlots(const RuntimeTableState& state, vk::DescriptorSet set,
+                                       std::span<const uint32_t> slots) {
+	m_runtime_writes.clear();
+	const auto write = [&](uint32_t first, uint32_t count) {
+		vk::WriteDescriptorSet entry {};
+		entry.dstSet          = set;
+		entry.dstBinding      = ShaderRecompiler::IR::RuntimeTableBinding;
+		entry.dstArrayElement = first;
+		entry.descriptorCount = count;
+		entry.descriptorType  = vk::DescriptorType::eSampledImage;
+		entry.pImageInfo      = state.infos.data() + first;
+		m_runtime_writes.push_back(entry);
+		m_runtime_stats.slots_written += count;
+	};
+	if (slots.empty()) {
+		if (state.total != 0u) write(0u, state.total);
+	} else {
+		for (size_t begin = 0; begin < slots.size();) {
+			size_t end = begin + 1;
+			while (end < slots.size() && slots[end] == slots[end - 1] + 1u) end++;
+			write(slots[begin], static_cast<uint32_t>(end - begin));
+			begin = end;
+		}
+	}
+	if (!m_runtime_writes.empty()) {
+		m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(m_runtime_writes.size()),
+		                                                    m_runtime_writes.data(), 0, nullptr);
+	}
+}
+
+vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared) {
+	auto&       state         = *static_cast<RuntimeTableState*>(prepared.runtime_state);
+	auto&       texture_cache = m_context.GetTextureCache();
+	auto&       heap          = m_context.GetDescriptorHeap();
+	const auto& slots         = prepared.runtime_table_slots;
+	EXIT_IF(slots.size() != prepared.runtime_table_images.size());
+	size_t changed = 0;
+	for (size_t k = 0; k < slots.size(); ++k) {
+		const auto  slot    = slots[k];
+		const auto& texture = *prepared.runtime_table_images[k];
+		const auto& element = *state.elements[slot];
+		const auto  ref     = texture.image_id ? texture.TableImage() : TableImageRef {};
+		if (!(ref == state.pinned[slot])) {
+			if (state.pinned[slot].id) texture_cache.UnpinImage(state.pinned[slot]);
+			if (ref.id) {
+				texture_cache.PinImage(ref);
+				state.image_slots[ref.id.index].push_back(slot);
+				state.image_links++;
+			}
+			state.pinned[slot] = ref;
+		}
+		const auto* image     = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
+		const bool  always    = element.volatile_dcc || (image != nullptr && (image->is_depth_copy || !element.view.valid));
+		const bool  unchecked = !element.permanent && !element.backing_checkable;
+		auto&       flags     = state.flags[slot];
+		flags = static_cast<uint8_t>((flags & ~(RuntimeTableState::Always | RuntimeTableState::Unchecked)) |
+		                             (always ? RuntimeTableState::Always : 0u) | (unchecked ? RuntimeTableState::Unchecked : 0u));
+		if (always && (flags & RuntimeTableState::AlwaysListed) == 0) {
+			flags |= RuntimeTableState::AlwaysListed;
+			state.always.push_back(slot);
+		}
+		if (unchecked && (flags & RuntimeTableState::UncheckedListed) == 0) {
+			flags |= RuntimeTableState::UncheckedListed;
+			state.unchecked.push_back(slot);
+		}
+		const auto& spans = state.span_ranges[slot];
+		if (!SameGuestRange(spans.first, element.range) || !SameGuestRange(spans.second, element.metadata_range)) {
+			AddRuntimeSpans(state, slot);
+		}
+		const auto info = MakeImageInfo(texture, 0u);
+		if (info != state.infos[slot]) {
+			state.infos[slot] = info;
+			state.log.emplace_back(++state.version, slot);
+			changed++;
+		}
+	}
+	if (state.spans.size() > 4u * size_t {state.total} + 4096u) {
+		state.spans.clear();
+		state.max_span = 0;
+		for (uint32_t slot = 0; slot < state.total; ++slot) AddRuntimeSpans(state, slot);
+		std::ranges::sort(state.spans, {}, &TableBindingState::PageSpan::first);
+		state.sorted_spans = state.spans.size();
+	}
+	if (state.image_links > 2u * size_t {state.total} + 4096u) {
+		state.image_slots.clear();
+		state.element_slots.clear();
+		state.image_links = 0;
+		for (uint32_t slot = 0; slot < state.total; ++slot) {
+			if (state.pinned[slot].id) state.image_slots[state.pinned[slot].id.index].push_back(slot);
+			state.element_slots[state.elements[slot]->version_slot].push_back(slot);
+		}
+	}
+	if (changed > state.total / 4u || state.log.size() > std::max<size_t>(4096u, state.total / 4u)) {
+		state.log.clear();
+		state.log_floor = state.version;
+	}
+	const auto tick = m_context.GetCommandScheduler().CurrentTick();
+	if (state.current < state.ring.size() && state.ring[state.current].version == state.version) {
+		auto& entry = state.ring[state.current];
+		entry.tick  = tick;
+		m_runtime_stats.reused++;
+		return entry.set;
+	}
+	auto&                   semaphore = m_context.GetCommandScheduler().GetMasterSemaphore();
+	RuntimeTableState::Set* chosen    = nullptr;
+	for (int pass = 0; pass < 2 && chosen == nullptr; ++pass) {
+		if (pass == 1) semaphore.Refresh();
+		for (auto& entry: state.ring) {
+			if (semaphore.IsFree(entry.tick) && (chosen == nullptr || entry.version > chosen->version)) chosen = &entry;
+		}
+	}
+	if (chosen == nullptr && state.ring.size() < MaxRuntimeRingSets) {
+		chosen = &state.ring.emplace_back(RuntimeTableState::Set {heap.CommitPersistentRuntimeTable(state.capacity), 0, 0});
+		m_runtime_state_descriptors += state.capacity;
+	}
+	if (chosen == nullptr) {
+		const auto set = heap.CommitRuntimeTable(state.total);
+		WriteRuntimeSlots(state, set, {});
+		m_runtime_stats.transient++;
+		return set;
+	}
+	if (chosen->version != 0u && chosen->version >= state.log_floor) {
+		m_runtime_write_slots.clear();
+		for (auto entry = state.log.rbegin(); entry != state.log.rend() && entry->first > chosen->version; ++entry) {
+			m_runtime_write_slots.push_back(entry->second);
+		}
+		std::ranges::sort(m_runtime_write_slots);
+		m_runtime_write_slots.erase(std::unique(m_runtime_write_slots.begin(), m_runtime_write_slots.end()),
+		                            m_runtime_write_slots.end());
+		if (!m_runtime_write_slots.empty()) WriteRuntimeSlots(state, chosen->set, m_runtime_write_slots);
+		m_runtime_stats.patched++;
+	} else {
+		WriteRuntimeSlots(state, chosen->set, {});
+		m_runtime_stats.rewritten++;
+	}
+	chosen->version = state.version;
+	chosen->tick    = tick;
+	state.current   = static_cast<uint32_t>(chosen - state.ring.data());
+	uint64_t oldest = state.version;
+	for (const auto& entry: state.ring) {
+		if (entry.version >= state.log_floor) oldest = std::min(oldest, entry.version);
+	}
+	const auto kept = std::ranges::upper_bound(state.log, oldest, {}, &std::pair<uint64_t, uint32_t>::first);
+	state.log.erase(state.log.begin(), kept);
+	return chosen->set;
+}
+
+void RenderExecutor::TrimRuntimeTableStates() {
+	auto& semaphore = m_context.GetCommandScheduler().GetMasterSemaphore();
+	auto& heap      = m_context.GetDescriptorHeap();
+	if (!m_runtime_set_garbage.empty()) {
+		semaphore.Refresh();
+		std::erase_if(m_runtime_set_garbage, [&](const std::pair<vk::DescriptorSet, uint64_t>& entry) {
+			if (!semaphore.IsFree(entry.second)) return false;
+			heap.ReleasePersistent(entry.first);
+			return true;
+		});
+	}
+	if (m_runtime_state_descriptors <= RuntimeStateDescriptorBudget && m_runtime_states.size() <= MaxRuntimeStates) return;
+	std::vector<std::pair<uint64_t, uint64_t>> oldest;
+	oldest.reserve(m_runtime_states.size());
+	for (const auto& [key, state]: m_runtime_states) oldest.emplace_back(state.last_used, key);
+	std::ranges::sort(oldest);
+	for (const auto& [used, key]: oldest) {
+		if (m_runtime_state_descriptors <= RuntimeStateDescriptorBudget / 4u * 3u && m_runtime_states.size() <= MaxRuntimeStates) {
+			break;
+		}
+		if (used == m_runtime_state_clock) continue;
+		const auto found = m_runtime_states.find(key);
+		ReleaseRuntimeTableState(found->second);
+		m_runtime_states.erase(found);
+	}
+}
+
+void RenderExecutor::LogRuntimeTableSummary() {
+	auto&      stats = m_runtime_stats;
+	const auto now   = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
+#if defined(ANYPS5_KYTY)
+	const uint64_t frame = m_context.FlipNumber();
+#else
+	const uint64_t frame = 0;
+#endif
+	if (stats.window_ns == 0) {
+		stats.window_ns = now;
+		stats.frame     = frame;
+		return;
+	}
+	if (now - stats.window_ns < 10'000'000'000ull) return;
+	const auto taken = stats;
+	stats            = {.window_ns = now, .frame = frame, .resets = taken.resets};
+	if (taken.dispatches == 0 && taken.fixed_prepared == 0) return;
+	const auto seconds    = static_cast<double>(now - taken.window_ns) / 1e9;
+	const auto frames     = frame - taken.frame;
+	const auto dispatches = static_cast<double>(taken.dispatches);
+	const auto per_frame  = [&](uint64_t value) {
+		return frames != 0 ? static_cast<double>(value) / static_cast<double>(frames) : static_cast<double>(value);
+	};
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-runtime-tables] summary of the last {:.0f} s, {} frames: {} dispatches with run-time image tables ({:.1f} per "
+	    "frame); {} bound their set with no slot work, {} bound it again after checking slots, {} patched a set, {} wrote a "
+	    "whole set, {} used a transient set; {} state builds, {} table content changes, {} journal overflows; per dispatch: "
+	    "{:.0f} live slots, {:.1f} slots checked, {:.1f} slots written, {:.1f} always checked; per frame: {:.0f} slots "
+	    "resolved, {:.0f} written; {} states, {} retired, {:.1f} MiB of set capacity; fixed tables per frame: {:.1f} "
+	    "preparations, {:.1f} reused their state, {:.1f} rebuilt it, {:.1f} new states, {:.1f} states evicted; {} fixed "
+	    "states kept ({:.1f} MiB of a {} MiB ceiling)\n",
+	    seconds, frames, taken.dispatches, per_frame(taken.dispatches), taken.untouched, taken.reused - taken.untouched,
+	    taken.patched, taken.rewritten, taken.transient, taken.built, taken.diffed, taken.full_marks,
+	    dispatches != 0 ? static_cast<double>(taken.slots_live) / dispatches : 0.0,
+	    dispatches != 0 ? static_cast<double>(taken.slots_checked) / dispatches : 0.0,
+	    dispatches != 0 ? static_cast<double>(taken.slots_written) / dispatches : 0.0,
+	    dispatches != 0 ? static_cast<double>(taken.always) / dispatches : 0.0, per_frame(taken.slots_checked),
+	    per_frame(taken.slots_written), m_runtime_states.size(), taken.retired,
+	    static_cast<double>(m_runtime_state_descriptors * PersistentDescriptorBytes) / static_cast<double>(1u << 20u),
+	    per_frame(taken.fixed_prepared), per_frame(taken.fixed_reused), per_frame(taken.fixed_prepared - taken.fixed_reused),
+	    per_frame(taken.fixed_created), per_frame(taken.fixed_retired), m_table_states.size(),
+	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u), TableStateBudgetBytes >> 20u));
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -2530,6 +3032,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	    })) {
 		if (!m_table_states.contains(&program)) {
 			(void)TrimTableBindings();
+			m_runtime_stats.fixed_created++;
 		}
 		table_state           = &m_table_states[&program];
 		table_state->compute  = program.stage == ShaderType::Compute;
@@ -2539,6 +3042,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		    ReuseTableBindings(program, snapshot, *table_state, stamp, prepared);
 		m_table_stats.prepared++;
 		m_table_stats.reused += prepared.tables_reused ? 1 : 0;
+		m_runtime_stats.fixed_prepared++;
+		m_runtime_stats.fixed_reused += prepared.tables_reused ? 1 : 0;
 		if (!prepared.tables_reused) {
 			UnpinTableBindings(*table_state);
 			table_state->valid         = false;
@@ -2637,25 +3142,13 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	});
 	prepared.runtime_table_images.clear();
 	prepared.runtime_table_sources.clear();
+	prepared.runtime_table_slots.clear();
+	prepared.runtime_state = nullptr;
 	m_runtime_table_ranges.clear();
 	if (program.bindings.UsesRuntimeTables()) {
-		static constexpr ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
 		const auto total = ShaderRecompiler::IR::RuntimeTableRanges(program.info.images, snapshot, m_runtime_table_ranges);
 		EXIT_IF(total > m_context.GetGraphics().runtime_table_limit);
-		prepared.runtime_table_images.reserve(total);
-		prepared.runtime_table_sources.reserve(total);
-		for (const auto& range: m_runtime_table_ranges) {
-			if (!range.first) continue;
-			const auto& table      = *snapshot.image_tables.at(range.table);
-			auto&       resolution = FindTableResolution(program.info.images[range.root]);
-			for (uint32_t slot = 0; slot < range.count; ++slot) {
-				const auto& value   = slot != 0 && slot < table.slots.size() ? table.slots[slot] : null_value;
-				auto&       element = ResolveTableElement(resolution, value, stamp);
-				BindImage(element.texture.image_id, false);
-				prepared.runtime_table_images.push_back(&element.texture);
-				prepared.runtime_table_sources.push_back({&element.view, &value, range.root, element.version_slot});
-			}
-		}
+		PrepareRuntimeTables(program, snapshot, stamp, prepared);
 	}
 	if (!same_program || prepared.samplers.size() != program.info.samplers.size() ||
 	    prepared.last_samplers != snapshot.samplers) {
@@ -4076,33 +4569,17 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 		}
 	}
 	if (pipeline.uses_runtime_tables) {
-		auto& heap = m_context.GetDescriptorHeap();
-		m_table_image_infos.clear();
-		m_runtime_table_live_serials.clear();
-		for (const auto* prepared: prepared_bindings) {
-			for (const auto* texture: prepared->runtime_table_images) {
-				m_table_image_infos.push_back(MakeImageInfo(*texture, 0u));
-				m_runtime_table_live_serials.push_back(texture->image_id ? texture->image_serial : 0u);
-			}
+		PreparedBindings* owner = nullptr;
+		for (auto* prepared: prepared_bindings) {
+			if (prepared->runtime_state == nullptr) continue;
+			EXIT_IF(owner != nullptr);
+			owner = prepared;
 		}
-		auto set = m_runtime_table_set;
-		if (set == nullptr || m_runtime_table_generation != heap.RuntimeTablePoolGeneration() ||
-		    m_runtime_table_infos != m_table_image_infos || m_runtime_table_serials != m_runtime_table_live_serials) {
-			set = heap.CommitRuntimeTable(static_cast<uint32_t>(std::max<size_t>(m_table_image_infos.size(), 1u)));
-			if (!m_table_image_infos.empty()) {
-				vk::WriteDescriptorSet write {};
-				write.dstSet          = set;
-				write.dstBinding      = ShaderRecompiler::IR::RuntimeTableBinding;
-				write.descriptorCount = static_cast<uint32_t>(m_table_image_infos.size());
-				write.descriptorType  = vk::DescriptorType::eSampledImage;
-				write.pImageInfo      = m_table_image_infos.data();
-				m_context.GetGraphics().device.updateDescriptorSets(1, &write, 0, nullptr);
-			}
-			m_runtime_table_set        = set;
-			m_runtime_table_generation = heap.RuntimeTablePoolGeneration();
-			m_runtime_table_infos      = m_table_image_infos;
-			m_runtime_table_serials    = m_runtime_table_live_serials;
+		if (owner == nullptr && !m_runtime_empty_set) {
+			m_runtime_empty_set = m_context.GetDescriptorHeap().CommitPersistentRuntimeTable(1u);
 		}
+		const auto set      = owner != nullptr ? CommitRuntimeTables(*owner) : m_runtime_empty_set;
+		m_runtime_table_set = set;
 		vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, ShaderRecompiler::IR::RuntimeTableSet, 1,
 		                             &set, 0, nullptr);
 	}

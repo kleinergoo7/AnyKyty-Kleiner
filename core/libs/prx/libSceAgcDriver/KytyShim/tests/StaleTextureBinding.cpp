@@ -375,9 +375,10 @@ void CheckTableStateBudget(GraphicContext& graphics, uint64_t base) {
 	            descriptors, per_descriptor);
 	std::fflush(stdout);
 	const auto bytes = RenderExecutorTestAccess::TableStateBytesTotal(executor);
-	std::printf("kyty_shim_stale_texture_binding: table state budget: %.1f MiB kept of a 256 MiB ceiling\n",
+	std::printf("kyty_shim_stale_texture_binding: table state budget: %.1f MiB kept of a 4096 MiB ceiling\n",
 	            static_cast<double>(bytes) / double {1u << 20u});
-	Require(bytes <= (size_t {256} << 20u), "table state budget: the retained table states passed the 256 MiB ceiling");
+	Require(bytes <= (size_t {4} << 30u), "table state budget: the retained table states passed the 4096 MiB ceiling");
+	Require(reused == measured, "table state budget: programs whose states fit the ceiling reuse them every round");
 	graphics.device.destroyPipelineLayout(layout.value);
 	graphics.device.destroyDescriptorSetLayout(set_layout.value);
 }

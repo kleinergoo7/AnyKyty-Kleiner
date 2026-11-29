@@ -95,6 +95,8 @@ struct PreparedBindings {
 	std::vector<uint32_t>                               table_moved_slots;
 	std::vector<TextureBinding*>                        runtime_table_images;
 	std::vector<TableImageSource>                       runtime_table_sources;
+	std::vector<uint32_t>                               runtime_table_slots;
+	void*                                               runtime_state = nullptr;
 	std::vector<vk::Sampler>              samplers;
 	vk::DescriptorBufferInfo              gds {nullptr, 0, VK_WHOLE_SIZE};
 	vk::DescriptorBufferInfo              flattened_srt;
