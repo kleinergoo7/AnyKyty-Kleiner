@@ -1918,7 +1918,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	    serial, viewed, slice_size, desc.info.metadata.clear_word, image_first, count, view.base_level,
 	    view.format, desc.info.guest_format, desc.info.metadata.kind, desc.type, desc.info.IsDepth(),
 	    desc.info.metadata.dcc_alpha_msb, desc.info.metadata.clear_register_valid, desc.candidate};
-	auto& memo = (*m_clear_memos)[id.index % m_clear_memos->size()];
+	const uint64_t memo_slot = ((uint64_t {id.index} << 24u) ^ (uint64_t {view.base_level} << 16u) ^
+	                            (uint64_t {image_first} << 8u) ^ count) * 0x9E3779B97F4A7C15ull;
+	auto& memo = (*m_clear_memos)[(memo_slot >> 32u) % m_clear_memos->size()];
 	const auto clear_epoch = m_color_clear_epoch.load(std::memory_order_acquire);
 	const auto mapping = LibKernel::Memory::BackingEpoch();
 	const bool backing_kept = [&] {
