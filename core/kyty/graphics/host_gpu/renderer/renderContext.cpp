@@ -6,6 +6,7 @@
 #include "common/hackNotice.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
+#include "graphics/host_gpu/renderer/cache/guestMirror.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/recompiler/frontend/decode/RecordReach.h"
@@ -49,6 +50,28 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 #if defined(ANYPS5_KYTY)
 	m_pipeline_cache.SetRenderContext(this);
 #endif
+	Common::FrameProfile::Configure();
+	if (Common::FrameProfile::GpuEvery() != 0) {
+		m_frame_gpu_timer = FrameGpuTimer::Create(graphics);
+		m_command_scheduler.SetFrameTimer(m_frame_gpu_timer.get());
+		Common::FrameProfile::SetGpuTimer(m_frame_gpu_timer.get());
+	}
+}
+
+void RenderContext::ProfileFlip() noexcept {
+	using Common::FrameProfile::Gauge;
+	if (m_graphics.CanReportMemoryUsage()) {
+		const auto local = m_graphics.GetLocalMemoryUsage();
+		Common::FrameProfile::SetGauge(Gauge::VramUsageMib, local.usage >> 20u);
+		Common::FrameProfile::SetGauge(Gauge::VramBudgetMib, local.budget >> 20u);
+	}
+	if (auto* mirror = m_buffer_cache.GetGuestMirror(); mirror != nullptr) {
+		Common::FrameProfile::SetGauge(Gauge::MirrorResidentMib, mirror->BoundBytes() >> 20u);
+	}
+	Common::FrameProfile::SetGauge(Gauge::Pipelines, m_pipeline_cache.LivePipelines());
+	const auto ending = Common::FrameProfile::OpenFrame();
+	const auto slot   = m_frame_gpu_timer != nullptr ? m_frame_gpu_timer->OnFlip(ending, Common::FrameProfile::GpuEvery()) : -1;
+	Common::FrameProfile::EndFrame(slot);
 }
 
 RenderContext::~RenderContext() {
@@ -81,6 +104,9 @@ void RenderContext::ShutdownGpu() {
 	}
 	m_command_scheduler.DrainPriorityOperations();
 	m_gpu.reset();
+	Common::FrameProfile::Stop();
+	m_command_scheduler.SetFrameTimer(nullptr);
+	m_frame_gpu_timer.reset();
 	m_video_out = nullptr;
 	m_render_executor.ReportThin();
 	m_pipeline_cache.FlushManifestRecording();

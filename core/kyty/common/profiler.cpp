@@ -1,6 +1,7 @@
 #include "common/profiler.h"
 
 #include "common/emulatorConfig.h"
+#include "common/frameProfile.h"
 
 #include <common/TracyProtocol.hpp>
 #include <common/TracyVersion.hpp>
@@ -25,6 +26,7 @@ void SetThreadName(const char* name) {
 	if (tracy::ProfilerAvailable() && name != nullptr) {
 		tracy::SetThreadName(name);
 	}
+	Common::FrameProfile::NameThread(name);
 }
 
 void Initialize() {

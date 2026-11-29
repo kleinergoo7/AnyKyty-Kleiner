@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "gpu_tiler_shaders/image_heap_fill_spv.h"
@@ -1715,6 +1716,7 @@ bool ImageHeap::ReuseDcc(DccEntry& entry) {
 
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
+	KYTY_FRAME_STAGE(ImageHeap);
 	auto& textures = m_context.GetTextureCache();
 	if (m_check) FinishChecks();
 	TakeChanges();

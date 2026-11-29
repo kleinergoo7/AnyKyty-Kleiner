@@ -4,6 +4,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -628,6 +629,7 @@ void GuestMirror::WaitIdle() {
 
 void GuestMirror::WaitBound(uint64_t value) {
 	if (m_size == 0) return;
+	KYTY_FRAME_STAGE(Mirror);
 	Common::UniqueLock lock(m_mutex);
 	m_changed.wait(lock.Native(), [this, value]() KYTY_REQUIRES(m_mutex) {
 		return m_closed.load(std::memory_order_acquire) || m_bind_signaled.load(std::memory_order_acquire) >= value;
@@ -653,9 +655,12 @@ void GuestMirror::BinderThread(std::stop_token stop) {
 		m_run_ranges.store(command.runs.size(), std::memory_order_relaxed);
 		m_run_since.store(Now(), std::memory_order_relaxed);
 		m_run_kind.store(command.kind == Kind::Bind ? 1u : 2u, std::memory_order_release);
-		switch (command.kind) {
-			case Kind::Bind: Bind(command); break;
-			case Kind::Unbind: Unbind(command); break;
+		{
+			KYTY_FRAME_STAGE(Mirror);
+			switch (command.kind) {
+				case Kind::Bind: Bind(command); break;
+				case Kind::Unbind: Unbind(command); break;
+			}
 		}
 		m_run_kind.store(0, std::memory_order_release);
 		Enter(Stage::Idle);
@@ -796,6 +801,7 @@ void GuestMirror::Bind(const Command& command) {
 		}
 	}
 	m_blocks.fetch_add(blocks, std::memory_order_relaxed);
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::MirrorBoundKib, (blocks << m_block_bits) >> 10u);
 	MemoryTelemetry::resident.fetch_add(blocks << m_block_bits, std::memory_order_relaxed);
 	m_bound_blocks.fetch_add(blocks, std::memory_order_relaxed);
 }
@@ -854,6 +860,7 @@ void GuestMirror::Unbind(const Command& command) {
 	std::erase_if(m_spill_slots, [&](const Slot& slot) { return emptied[slot.chunk]; });
 	if (freed != 0) m_admission.Freed(freed, static_cast<int64_t>(Now()));
 	m_unbound_blocks.fetch_add(blocks, std::memory_order_relaxed);
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::MirrorUnboundKib, (blocks << m_block_bits) >> 10u);
 	MemoryTelemetry::resident.fetch_sub(blocks << m_block_bits, std::memory_order_relaxed);
 	m_bound_blocks.fetch_sub(std::min(blocks, m_bound_blocks.load(std::memory_order_relaxed)), std::memory_order_relaxed);
 }

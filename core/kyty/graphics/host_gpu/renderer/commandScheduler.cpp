@@ -3,9 +3,11 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/frameProfile.h"
 #include "common/profiler.h"
 #include "common/timer.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #if defined(ANYPS5_KYTY)
@@ -271,6 +273,7 @@ void CommandScheduler::Flush() {
 }
 
 void CommandScheduler::Flush(SubmitInfo& submit) {
+	KYTY_FRAME_STAGE(Flush);
 	Submit(submit);
 	BeginNext();
 }
@@ -642,6 +645,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 		m_command.m_buffer = m_command_pool.Commit();
 	}
 	m_command.Begin();
+	if (m_frame_timer != nullptr) [[unlikely]] m_frame_timer->OnBegin(m_command.Handle());
 	GpuBreadcrumbs::MarkSubmission(m_graphics, m_command.Handle(), m_marker_slot, m_master.CurrentTick());
 	m_dynamic_state.Invalidate();
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::AfterBegin(*this);
@@ -655,6 +659,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::BeforeSubmit(*this);
+	if (m_frame_timer != nullptr) [[unlikely]] m_frame_timer->OnSubmit(m_command.Handle());
 	m_command.End();
 	const auto     tick = m_master.NextTick();
 	m_master.NoteIssued(tick);
@@ -674,6 +679,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 }
 
 void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit, uint64_t tick) {
+	KYTY_FRAME_STAGE(Submit);
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::Submits);
 	auto& graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
 	submit.AddSignal(m_master.Handle(), tick);
@@ -738,11 +745,16 @@ void CommandScheduler::RecordingThread() {
 	};
 	for (;;) {
 		EnterRecord(RecordStage::Commands, m_submitted_tick.load(std::memory_order_relaxed));
-		auto chunk = m_chunk_queue.Pop();
+		std::unique_ptr<CommandStream::Chunk> chunk;
+		{
+			KYTY_FRAME_STAGE(Wait);
+			chunk = m_chunk_queue.Pop();
+		}
 		if (chunk == nullptr) {
 			break;
 		}
 		EnterRecord(RecordStage::Replaying, m_submitted_tick.load(std::memory_order_relaxed) + 1);
+		KYTY_FRAME_STAGE(Replay);
 		CommandStream::Replay(*chunk, acquire, [&](const CommandStream::Entry& entry) {
 			if (entry.kind == CommandStream::RecordKind::TrimPool) {
 				m_command_pool.TrimCompleted();

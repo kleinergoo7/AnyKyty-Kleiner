@@ -39,6 +39,8 @@ constexpr std::string_view Names[] = {
     "KYTY_F32_PRODUCT_NO_CONTRACTION",
     "KYTY_FALLBACKS",
     "KYTY_FAST_TLS",
+    "KYTY_FRAME_PROFILE",
+    "KYTY_FRAME_PROFILE_GPU_EVERY",
     "KYTY_FSR_FOLDER",
     "KYTY_FUZZ_PAD",
     "KYTY_FUZZ_SPIRV",

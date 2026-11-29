@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/frameProfile.h"
 #if defined(ANYPS5_KYTY)
 #include "common/logging/log.h"
 #endif
@@ -203,6 +204,12 @@ std::string BinaryLookupText(const BinaryLookup& lookup) {
 
 void LogDriverCompile(const char* kind, std::string_view file, std::string_view binary, std::string_view cache,
                       std::chrono::steady_clock::duration elapsed, vk::Result result, bool saved) {
+	if (Common::FrameProfile::On()) [[unlikely]] {
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::Compiles);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::CompileUs,
+		                            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()));
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::CompileWords, t_driver_creation.words);
+	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-pipeline-compile] kind={} {} words={} file={} binary={} cache={} ms={:.1f} result={} saved={}\n", kind,
 	    DriverCreationName(), t_driver_creation.words, file, binary, cache,

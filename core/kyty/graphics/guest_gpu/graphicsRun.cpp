@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #if defined(ANYPS5_KYTY)
 #include "common/fallback.h"
+#include "common/frameProfile.h"
 #include "common/runtimeSwitches.h"
 #endif
 #include "common/hackNotice.h"
@@ -372,6 +373,7 @@ void GuestGpu::RunUrgentCommands() {
 }
 
 void GuestGpu::Submit(std::span<const uint32_t> commands) {
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::GuestSubmits);
 	if (commands.empty()) {
 		return;
 	}
@@ -384,6 +386,7 @@ void GuestGpu::Submit(std::span<const uint32_t> commands) {
 }
 
 void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands) {
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::GuestSubmits);
 	EXIT_IF(commands.empty());
 
 	EXIT_NOT_IMPLEMENTED(queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount);
@@ -398,6 +401,7 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 }
 
 void GuestGpu::SubmitFlipPreparation(uint64_t request_id) {
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::GuestFlips);
 	Submission submission;
 	submission.type            = SubmissionType::FlipPreparation;
 	submission.queue_id        = 0;
@@ -543,13 +547,17 @@ void GuestGpu::ExecutionThread() {
 	auto&              operations     = m_resolving ? m_resolved : m_operations;
 	for (;;) {
 		if (m_urgent_pending.load(std::memory_order_relaxed) != 0) {
+			KYTY_FRAME_STAGE(Urgent);
 			RunUrgentCommands();
 		}
 		auto operation = operations.TryPop();
 		if (!operation) {
 			m_executed.Notify();
 			unnotified = 0;
-			operation  = operations.Pop();
+			{
+				KYTY_FRAME_STAGE(Idle);
+				operation = operations.Pop();
+			}
 			if (!operation) {
 				if (operations.IsStopped()) {
 					break;
@@ -596,11 +604,15 @@ void GuestGpu::ResolveThread() {
 	for (;;) {
 		auto operation = m_operations.TryPop();
 		if (!operation) {
-			operation = m_operations.Pop();
+			{
+				KYTY_FRAME_STAGE(Idle);
+				operation = m_operations.Pop();
+			}
 			if (!operation) {
 				break;
 			}
 		}
+		KYTY_FRAME_STAGE(Resolve);
 		if (operation->kind == GpuOperationKind::Callback) {
 			const auto& write = operation->guest_write;
 			if (write.dwords != 0 && write.data != nullptr) {
@@ -1100,7 +1112,22 @@ static const char* OperationName(GpuOperationKind kind) {
 	return "other";
 }
 
+constexpr Common::FrameProfile::Stage OperationStages[] = {
+    Common::FrameProfile::Stage::Draw,     Common::FrameProfile::Stage::Draw,     Common::FrameProfile::Stage::Draw,
+    Common::FrameProfile::Stage::Dispatch, Common::FrameProfile::Stage::Dispatch, Common::FrameProfile::Stage::Callback};
+constexpr Common::FrameProfile::OpKind OperationKinds[] = {
+    Common::FrameProfile::OpKind::Draw,     Common::FrameProfile::OpKind::Draw,     Common::FrameProfile::OpKind::Draw,
+    Common::FrameProfile::OpKind::Dispatch, Common::FrameProfile::OpKind::Dispatch, Common::FrameProfile::OpKind::Callback};
+constexpr Common::FrameProfile::Counter OperationCounters[] = {
+    Common::FrameProfile::Counter::Draws,      Common::FrameProfile::Counter::Draws,
+    Common::FrameProfile::Counter::Draws,      Common::FrameProfile::Counter::Dispatches,
+    Common::FrameProfile::Counter::Dispatches, Common::FrameProfile::Counter::Callbacks};
+static_assert(std::size(OperationStages) == static_cast<size_t>(GpuOperationKind::Callback) + 1);
+
 void CommandProcessor::Execute(GpuOperation& operation) {
+	const Common::FrameProfile::Operation frame_stage(OperationStages[static_cast<size_t>(operation.kind)],
+	                                                  OperationKinds[static_cast<size_t>(operation.kind)]);
+	Common::FrameProfile::Count(OperationCounters[static_cast<size_t>(operation.kind)]);
 	EXIT_IF(operation.processor != this);
 	m_renderer.GetBufferCache().PaceGuestMirror();
 	StallSnapshot::NoteOperation(GetScheduler().CurrentTick(), OperationName(operation.kind),
@@ -3586,6 +3613,7 @@ static void NoteAbFlip() {
 
 #endif
 void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_arg) {
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::GuestFlips);
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}

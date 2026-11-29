@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 
+#include "common/frameProfile.h"
+
 #include <algorithm>
 #include <cstdlib>
 #include <immintrin.h>
@@ -74,6 +76,8 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
                                       const vk::MemoryBarrier* memory, uint32_t buffer_count,
                                       const vk::BufferMemoryBarrier* buffers,
                                       uint32_t image_count, const vk::ImageMemoryBarrier* images) const {
+	KYTY_FRAME_STAGE(Barriers);
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
 	if (m_stream == nullptr) {
 		m_direct.pipelineBarrier(src_stages, dst_stages, dependency, memory_count, memory,
 		                         buffer_count, buffers, image_count, images);
@@ -95,6 +99,8 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
 }
 
 void CommandRecorder::pipelineBarrier2(const vk::DependencyInfo& dependency) const {
+	KYTY_FRAME_STAGE(Barriers);
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
 	if (m_stream == nullptr) {
 		m_direct.pipelineBarrier2(dependency);
 		return;

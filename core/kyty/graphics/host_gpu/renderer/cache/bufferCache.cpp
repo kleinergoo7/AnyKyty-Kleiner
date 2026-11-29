@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 #include "common/alignment.h"
+#include "common/frameProfile.h"
 #include "gpu_tiler_shaders/buffer_scatter_spv.h"
 #include "gpu_tiler_shaders/wait_reg_mem_spv.h"
 #include "common/assert.h"
@@ -3293,6 +3294,7 @@ void BufferCache::PaceGuestMirror() {
 }
 
 void BufferCache::EvictOldBlocks() {
+	KYTY_FRAME_STAGE(Mirror);
 	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
 	}

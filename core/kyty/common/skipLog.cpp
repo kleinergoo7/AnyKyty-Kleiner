@@ -1,5 +1,6 @@
 #include "common/skipLog.h"
 
+#include "common/frameProfile.h"
 #include "common/logging/log.h"
 
 #include <algorithm>
@@ -172,6 +173,12 @@ void Lost(Kind kind) {
 void Lost(Kind kind, Cause cause, uint64_t shader_hash) {
 	t_hash  = 0;
 	t_cause = Cause::Unknown;
+	if (FrameProfile::On()) [[unlikely]] {
+		FrameProfile::Count(FrameProfile::Counter::Skipped);
+		FrameProfile::Event(FrameProfile::EventKind::Skip,
+		                    kind == Kind::Draw ? FrameProfile::OpKind::Draw : FrameProfile::OpKind::Dispatch, shader_hash, 0,
+		                    0, CauseName(cause));
+	}
 	auto& state = Get();
 	{
 		std::scoped_lock lock(state.mutex);
