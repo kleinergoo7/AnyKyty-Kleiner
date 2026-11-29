@@ -63,9 +63,32 @@ void CountsAndSlowestCall() {
 	Check(AnyContains(lines, "readback: 1 calls"), "the readback queue is reported apart");
 	Check(AnyContains(lines, "40.0 us waiting on tick 2"), "readback reports the timeline tick it waited for");
 	Check(AnyContains(lines, "per frame: graphics calls median 3 p99 3 max 3"), "a frame counts the graphics calls in it");
-	Check(AnyContains(lines, "by caller: SubmitStats.cpp:" + std::to_string(flush.line()) + " 2 (0.030 ms), SubmitStats.cpp:" +
-	                             std::to_string(wait.line()) + " 1 (0.090 ms)"),
-	      "graphics submissions are counted by caller, most frequent first");
+	Check(AnyContains(lines, "by caller: SubmitStats.cpp:" + std::to_string(flush.line()) +
+	                             " calls 2, batches 2, command buffers 1, zero-command-buffer calls 1, signal-only "
+	                             "batches 1, 0.030 ms, SubmitStats.cpp:" + std::to_string(wait.line()) +
+	                             " calls 1, batches 1, command buffers 1, zero-command-buffer calls 0, signal-only "
+	                             "batches 0, 0.090 ms"),
+	      "graphics work and signal-only batches are counted by caller, most frequent first");
+}
+
+void WaitOnlyAndUnlabeledCalls() {
+	Stats::Window window;
+	const auto    caller = std::source_location::current();
+	window.Record({.queue = Stats::Queue::Graphics, .batches = 1, .command_buffers = 0, .signal_only = 0,
+	               .waits = 1, .call_ns = 10'000, .where = caller});
+	window.Record({.queue = Stats::Queue::Graphics, .batches = 1, .command_buffers = 0, .signal_only = 1,
+	               .call_ns = 20'000, .where = caller});
+	window.Record({.queue = Stats::Queue::Graphics, .batches = 1, .command_buffers = 1, .signal_only = 0,
+	               .call_ns = 30'000, .where = caller});
+	window.Record({.queue = Stats::Queue::Graphics, .batches = 1, .command_buffers = 0, .signal_only = 1,
+	               .call_ns = 40'000});
+	const auto lines = window.Summary(10.0);
+	Check(AnyContains(lines, "graphics: 4 calls, 4 batches, 1 command buffers, 2 signal-only"),
+	      "unlabeled graphics calls still count in the queue totals");
+	Check(AnyContains(lines, "by caller: SubmitStats.cpp:" + std::to_string(caller.line()) +
+	                             " calls 3, batches 3, command buffers 1, zero-command-buffer calls 2, signal-only "
+	                             "batches 1, 0.060 ms"),
+	      "wait-only submissions are distinct from signal-only submissions and unlabeled calls stay out of caller totals");
 }
 
 void SlowestAndMedianFrames() {
@@ -123,6 +146,7 @@ void NoFramesNoFrameLines() {
 
 int main() {
 	CountsAndSlowestCall();
+	WaitOnlyAndUnlabeledCalls();
 	SlowestAndMedianFrames();
 	CrossWindowFrame();
 	TailPercentiles();

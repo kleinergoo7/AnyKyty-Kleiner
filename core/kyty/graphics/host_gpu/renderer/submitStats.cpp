@@ -106,6 +106,10 @@ void Window::Record(const Call& call, bool ends_frame) {
 	if (call.queue == Queue::Graphics && call.where.line() != 0) {
 		auto& caller = m_callers[{call.where.file_name(), call.where.line()}];
 		caller.calls++;
+		caller.batches += call.batches;
+		caller.command_buffers += call.command_buffers;
+		caller.zero_command_buffer_calls += call.command_buffers == 0 ? 1u : 0u;
+		caller.signal_only += call.signal_only;
 		caller.call_ns += call.call_ns;
 	}
 	if (ends_frame) {
@@ -144,7 +148,10 @@ std::vector<std::string> Window::Summary(double seconds) {
 		for (size_t index = 0; index < std::min(callers.size(), ShownCallers); index++) {
 			const auto& [where, caller] = callers[index];
 			const auto file             = where.first.substr(where.first.find_last_of("/\\") + 1);
-			by_caller += fmt::format("{} {}:{} {} ({:.3f} ms)", index == 0 ? "" : ",", file, where.second, caller.calls,
+			by_caller += fmt::format("{} {}:{} calls {}, batches {}, command buffers {}, zero-command-buffer calls {}, "
+			                         "signal-only batches {}, {:.3f} ms",
+			                         index == 0 ? "" : ",", file, where.second, caller.calls, caller.batches,
+			                         caller.command_buffers, caller.zero_command_buffer_calls, caller.signal_only,
 			                         Ms(caller.call_ns));
 		}
 		if (callers.size() > ShownCallers) {

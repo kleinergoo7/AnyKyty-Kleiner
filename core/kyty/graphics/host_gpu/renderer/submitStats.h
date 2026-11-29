@@ -51,8 +51,12 @@ struct Frame {
 };
 
 struct Caller {
-	uint64_t calls   = 0;
-	uint64_t call_ns = 0;
+	uint64_t calls                     = 0;
+	uint64_t batches                   = 0;
+	uint64_t command_buffers           = 0;
+	uint64_t zero_command_buffer_calls = 0;
+	uint64_t signal_only               = 0;
+	uint64_t call_ns                   = 0;
 };
 
 class Window {
