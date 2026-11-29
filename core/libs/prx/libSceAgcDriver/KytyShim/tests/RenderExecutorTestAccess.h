@@ -26,6 +26,13 @@ struct RenderExecutorTestAccess {
 		return executor.m_runtime_last_state != nullptr ? executor.m_runtime_last_state->infos
 		                                                : std::vector<vk::DescriptorImageInfo> {};
 	}
+	static void RenewRuntimeSlotImage(RenderExecutor& executor, TextureCache& cache, uint32_t slot) {
+		auto* state  = const_cast<RenderExecutor::RuntimeTableState*>(executor.m_runtime_last_state);
+		auto& pinned = state->pinned[slot];
+		cache.UnpinImage(pinned);
+		Image::change_journal.Push(pinned.id.index);
+		pinned.serial ^= 1u;
+	}
 	static std::vector<ImageId> RuntimeImages(const RenderExecutor& executor) {
 		std::vector<ImageId> images;
 		if (executor.m_runtime_last_state == nullptr) return images;
