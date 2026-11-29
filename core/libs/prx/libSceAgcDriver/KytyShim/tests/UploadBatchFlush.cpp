@@ -4,6 +4,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/memoryTracker.h"
+#include "graphics/host_gpu/memoryTelemetry.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -64,14 +65,9 @@ constexpr size_t   RegionCount  = 4;
 constexpr uint64_t GuestBytes   = (RegionCount + 1) * Region;
 constexpr int      CpuReadWrite = 0x03;
 
-uint32_t TotalHeapAllocations(const GraphicContext& graphics) {
-	std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
-	const auto count = graphics.GetHeapUsage(heaps);
-	uint32_t   total = 0;
-	for (uint32_t heap = 0; heap < count; ++heap) {
-		total += heaps[heap].allocations;
-	}
-	return total;
+uint64_t TemporaryUploads() {
+	const auto& charges = MemoryTelemetry::totals[static_cast<size_t>(MemoryTelemetry::Kind::Upload)];
+	return charges[0].count.load(std::memory_order_relaxed) + charges[1].count.load(std::memory_order_relaxed);
 }
 
 uint32_t PatternWord(uint32_t round, size_t region_index, size_t dword_index) {
@@ -145,12 +141,12 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		return "could not advance staging buffer to pre-wrap boundary";
 	}
 	const uint64_t lap_before    = Access::StagingLap(buffers);
-	const uint32_t allocs_before = TotalHeapAllocations(graphics);
+	const uint64_t allocs_before = TemporaryUploads();
 
 	buffers.SynchronizeBuffersInRanges(ranges, false);
 
 	const uint64_t lap_after    = Access::StagingLap(buffers);
-	const uint32_t allocs_after = TotalHeapAllocations(graphics);
+	const uint64_t allocs_after = TemporaryUploads();
 	if (lap_after <= lap_before) {
 		return "SynchronizeBuffersInRanges did not wrap the staging buffer";
 	}
@@ -174,14 +170,14 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		return "could not wrap staging buffer before span sync";
 	}
 	const uint64_t span_lap_before    = Access::StagingLap(buffers);
-	const uint32_t span_allocs_before = TotalHeapAllocations(graphics);
+	const uint64_t span_allocs_before = TemporaryUploads();
 
 	buffers.SynchronizeBuffersInSpans(spans);
 
 	if (Access::StagingLap(buffers) <= span_lap_before) {
 		return "SynchronizeBuffersInSpans did not wrap the staging buffer";
 	}
-	if (TotalHeapAllocations(graphics) > span_allocs_before) {
+	if (TemporaryUploads() > span_allocs_before) {
 		return "SynchronizeBuffersInSpans allocated temporary Upload buffers";
 	}
 	if (const char* fail = VerifyBuffers(scheduler, buffers, download, base, 2u, RegionCount)) {
@@ -198,14 +194,14 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		return "could not advance staging buffer before set sync";
 	}
 	const uint64_t set_lap_before    = Access::StagingLap(buffers);
-	const uint32_t set_allocs_before = TotalHeapAllocations(graphics);
+	const uint64_t set_allocs_before = TemporaryUploads();
 
 	buffers.SynchronizeBuffersInSet(ranges, set_state);
 
 	if (Access::StagingLap(buffers) <= set_lap_before) {
 		return "SynchronizeBuffersInSet did not wrap the staging buffer";
 	}
-	if (TotalHeapAllocations(graphics) > set_allocs_before) {
+	if (TemporaryUploads() > set_allocs_before) {
 		return "SynchronizeBuffersInSet allocated temporary Upload buffers";
 	}
 	if (const char* fail = VerifyBuffers(scheduler, buffers, download, base, 3u, RegionCount)) {
@@ -226,9 +222,9 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		    vk::BufferCopy {c0, target.Offset(base + c0), c1},
 		    vk::BufferCopy {c0 + c1, target.Offset(base + c0 + c1), c2},
 		};
-		const uint32_t chunk_allocs_before = TotalHeapAllocations(graphics);
+		const uint64_t chunk_allocs_before = TemporaryUploads();
 		Access::UploadChunked(buffers, copies, Region, 1 * MiB, batched);
-		if (TotalHeapAllocations(graphics) > chunk_allocs_before) {
+		if (TemporaryUploads() > chunk_allocs_before) {
 			return "chunked upload allocated temporary Upload buffers";
 		}
 		if (const char* fail = VerifyBuffers(scheduler, buffers, download, base, round, 1)) {
