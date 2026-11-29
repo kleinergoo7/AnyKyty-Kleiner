@@ -155,7 +155,6 @@ struct NoticeState {
     std::mutex mutex;
     std::optional<Notice> notice;
     std::optional<Manifest> manifest;
-    bool manifestHidden = false;
 };
 
 NoticeState& State() {
@@ -246,7 +245,6 @@ struct Snapshot {
     std::optional<double> remaining;
     std::uint64_t waitingHash = 0;
     std::uint32_t waitingSeconds = 0;
-    bool boot = false;
 };
 
 std::optional<Snapshot> Take() {
@@ -265,7 +263,6 @@ std::optional<Snapshot> Take() {
         shot.translated = manifest.data.translated;
         shot.compiled = manifest.data.compiled;
         shot.remaining = manifest.remaining;
-        shot.boot = !state.manifestHidden;
     }
     if (state.notice.has_value()) {
         const auto& notice = *state.notice;
@@ -383,7 +380,7 @@ bool LayOut(AgcDriver::OverlayLayout& layout, VkExtent2D extent, bool loading) {
     if (!shot.has_value()) return false;
     const auto width = static_cast<std::int32_t>(extent.width);
     const auto height = static_cast<std::int32_t>(extent.height);
-    if (loading || shot->boot) LayOutScreen(layout, *shot, width, height);
+    if (loading) LayOutScreen(layout, *shot, width, height);
     else LayOutCompact(layout, *shot, width, height);
     return true;
 }
@@ -411,7 +408,6 @@ void ShowManifestProgress(const ManifestProgress& progress) {
 void HideManifestProgress() {
     auto& state = KytyShim::CompileNotice::State();
     std::lock_guard lock(state.mutex);
-    if (state.manifest.has_value()) state.manifestHidden = true;
     state.manifest.reset();
     KytyShim::CompileNotice::PublishVisibility(state);
 }

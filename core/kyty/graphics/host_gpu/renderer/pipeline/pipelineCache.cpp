@@ -3636,31 +3636,40 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 		for (const auto* stage: job.stages) {
 			if (stage != nullptr) words += stage->spirv_words;
 		}
-		const auto ticket = AdmitWorker(stop, words, true);
-		if (!ticket) return;
 		Pipeline   pipeline;
 		pipeline.native_bindings = job.native;
 		const auto started = std::chrono::steady_clock::now();
 		bool cache_hit = false;
-		if (job.compute) {
+		bool reused    = false;
 #if defined(ANYPS5_KYTY)
+		if (job.compute) {
 			cache_hit = (job.module->linked_prepared || CanUseComputeBinaries(m_graphics, *job.module)) &&
 			            FindComputePipeline(m_graphics, pipeline, *job.module, m_driver_cache);
-			if (!cache_hit) {
+			reused    = cache_hit;
+		} else {
+			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, false);
+			if (!cache_hit) pipeline.native_bindings = job.native;
+		}
+#endif
+		if (!cache_hit) {
+			const auto ticket = AdmitWorker(stop, words, true);
+			if (!ticket) return;
+			if (job.compute) {
+#if defined(ANYPS5_KYTY)
 				CreatePipelineInternal(m_graphics, pipeline, *job.module, m_driver_cache,
 				                       ComputePipelineCacheMode::KnownMiss);
-			}
 #else
-			CreatePipelineInternal(m_graphics, pipeline, *job.module, m_driver_cache);
+				CreatePipelineInternal(m_graphics, pipeline, *job.module, m_driver_cache);
 #endif
-		} else {
+			} else {
 #if defined(ANYPS5_KYTY)
-			if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages))
+				if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages))
 #endif
-				CreatePipelineInternal(m_graphics, pipeline, job.key, job.stages, m_driver_cache);
+					CreatePipelineInternal(m_graphics, pipeline, job.key, job.stages, m_driver_cache);
+			}
 		}
 		const bool created = pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
-		if (created && !cache_hit) {
+		if (created && !reused) {
 			NoteCreatedPipeline(started);
 		}
 		if (created && job.native) StoreNativePipeline(job.key, job.stages);
@@ -4566,10 +4575,30 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			}
 			if (ready_only) {
 #if defined(ANYPS5_KYTY)
-				const bool claimed = m_claimed_graphics.contains(key);
+				if (!m_async_stopping && m_async_pending_graphics.contains(key) && WantManifestGraphics(key)) {
+					if (!stall) {
+						stall.emplace(*this, "graphics-wait", stall_hash, "generic");
+						stall->Stages(stages);
+					}
+					WaitGraphicsPipeline(lock, key, std::nullopt);
+					continue;
+				}
+				const bool released = m_released_graphics.erase(key) != 0;
+				const bool claimed  = m_claimed_graphics.contains(key);
+				const bool cached   = released || (!claimed && !m_async_pending_graphics.contains(key) &&
+				                                   !m_uncached_graphics.contains(key));
+				if (cached) {
+					ClaimPipeline(key);
+					m_async_pending_graphics.insert(key);
+				}
 #endif
 				lock.unlock();
 #if defined(ANYPS5_KYTY)
+				if (cached) {
+					if (auto* ready = CachedReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash, released)) {
+						return ready;
+					}
+				}
 				if (!claimed && m_libraries != nullptr && !m_unlinkable_graphics.contains(key) &&
 				    m_libraries->Linkable(key, stages)) {
 					if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
@@ -4687,6 +4716,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				stall.emplace(*this);
 #endif
 			}
+			if (m_manifest_warm) WantManifestGraphics(key);
 			WaitGraphicsPipeline(lock, key, std::nullopt);
 		}
 	}
@@ -4817,6 +4847,39 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		     vk::to_string(result).c_str(), stages[0]->info.shader_hash, stages[3]->info.shader_hash);
 	}
 	return true;
+}
+
+PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const GraphicsPipelineKey&                 key,
+                                                                    const std::array<const ShaderModule*, 4>& stages,
+                                                                    const HW::Shader& shaders, uint64_t shader_hash,
+                                                                    bool released) {
+	Pipeline created;
+	bool     made = false;
+	{
+		StallScope stall(*this, "graphics-cache", shader_hash, "generic", false);
+		stall.Stages(stages);
+		made = CreateGraphicsPipelineNow(created, key, stages, false);
+	}
+	if (released) NoteReleasedReuse(made, "graphics", GraphicsPipelineKeyHash {}(key));
+	{
+		std::scoped_lock lock(m_async_mutex);
+		m_async_pending_graphics.erase(key);
+		if (!made) {
+			m_claimed_graphics.erase(key);
+			m_uncached_graphics.insert(key);
+		}
+	}
+	m_async_finished.notify_all();
+	if (!made) return nullptr;
+	created.stored           = true;
+	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+	m_last_graphics_key      = key;
+	m_last_graphics_pipeline = &ready;
+	if (!released) StorePipeline(key);
+	NoteUse(ready, stages);
+	NoteFloatModes(ready, key, shaders);
+	LogRuntimePipelineMiss("graphics", "driver-cache", GraphicsPipelineKeyHash {}(key), shader_hash);
+	return &ready;
 }
 
 PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const GraphicsPipelineKey&                 key,
@@ -4989,6 +5052,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComput
 #endif
 		if (!m_async_ready_compute.contains(module.id)) {
 			if (m_async_pending_compute.contains(module.id)) {
+				if (m_manifest_warm) WantManifestCompute(module.id);
 				return nullptr;
 			}
 			if (m_async_asked_compute.insert(module.id).second) {
@@ -5063,6 +5127,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 				stall.emplace(*this);
 #endif
 			}
+			if (m_manifest_warm) WantManifestCompute(module.id);
 			m_async_finished.wait(lock, [&] {
 				return m_foreground_compile.Cancelled() || m_async_stopping || !m_async_pending_compute.contains(module.id);
 			});

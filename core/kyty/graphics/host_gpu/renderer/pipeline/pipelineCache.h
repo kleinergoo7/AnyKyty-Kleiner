@@ -1012,9 +1012,12 @@ private:
 	                               const std::array<const ShaderModule*, 4>& stages, bool allow_link = true);
 	bool CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                                const std::array<const ShaderModule*, 4>& stages);
+	Pipeline* CachedReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
+	                                      const HW::Shader& shaders, uint64_t shader_hash, bool released);
 	Pipeline* LinkReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
 	                                    const HW::Shader& shaders, uint64_t shader_hash);
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_unlinkable_graphics;
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_uncached_graphics;
 	void ApplyOptimizedPipelines();
 
 	struct ChainJob;
@@ -1136,6 +1139,9 @@ private:
 	bool ScanGameFiles(const std::stop_token&                                          stop,
 	                   const std::function<void(uint64_t, std::span<const uint32_t>)>& append);
 	void ManifestWorker(const std::stop_token& stop, bool allow_large);
+	void StartManifestWorkers();
+	bool WantManifestGraphics(const GraphicsPipelineKey& key);
+	bool WantManifestCompute(uint64_t module_id);
 	std::pair<uint32_t, uint32_t> AddManifestRecords(PipelineManifest& loaded);
 	void ReloadSharedManifest();
 	void BuildManifestModule(uint32_t index, std::span<const uint32_t> code,
@@ -1174,6 +1180,8 @@ private:
 		uint64_t modules_found     = 0;
 		uint64_t modules_built     = 0;
 		uint64_t pipelines_created = 0;
+		uint32_t startup_promoted  = 0;
+		bool     background        = false;
 	};
 	[[nodiscard]] ManifestBacklog GetManifestBacklog() const;
 

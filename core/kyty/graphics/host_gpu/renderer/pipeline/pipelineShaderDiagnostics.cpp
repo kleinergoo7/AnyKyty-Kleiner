@@ -20,6 +20,23 @@
 namespace Libs::Graphics {
 
 #if defined(ANYPS5_KYTY)
+namespace {
+thread_local PipelineWorkSource t_work_source = PipelineWorkSource::Title;
+}
+
+void SetPipelineWorkSource(PipelineWorkSource source) {
+	t_work_source = source;
+}
+
+const char* PipelineWorkSourceName() {
+	switch (t_work_source) {
+		case PipelineWorkSource::Startup: return "startup";
+		case PipelineWorkSource::Promoted: return "promoted";
+		case PipelineWorkSource::Title: break;
+	}
+	return "title";
+}
+
 void LogShaderVariantBuild(const char* stage, uint64_t shader_hash, uint32_t user_data_count,
                            const std::vector<uint32_t>& static_state, uint32_t push_data_cursor,
                            const ShaderModule& module) {
@@ -44,12 +61,12 @@ void LogShaderVariantBuild(const char* stage, uint64_t shader_hash, uint32_t use
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-variant] build stage={} shader={:016x} module={:016x} user_data_count={} "
 	    "static={:016x} push_start={} push_cursor={} buffers={:016x} images={:016x} "
-	    "samplers={:016x} linked_code={:016x} table={} spirv_words={}{} @{}\n",
+	    "samplers={:016x} linked_code={:016x} table={} spirv_words={}{} source={} @{}\n",
 	    stage, shader_hash, module.id, user_data_count, fingerprint(static_state),
 	    module.info.bindings.push_data_start_dword, push_data_cursor,
 	    fingerprint(specialization.buffers), fingerprint(specialization.images),
 	    fingerprint(specialization.samplers), XXH3_64bits(functions.data(), functions.size() * sizeof(uint32_t)),
-	    module.info.table_mode, module.spirv_words, plain_fields,
+	    module.info.table_mode, module.spirv_words, plain_fields, PipelineWorkSourceName(),
 	    std::chrono::steady_clock::now().time_since_epoch().count()));
 }
 #endif
