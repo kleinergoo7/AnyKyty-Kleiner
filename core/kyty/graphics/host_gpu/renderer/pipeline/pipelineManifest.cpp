@@ -3032,7 +3032,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		compute->async_compute = compute->async_compute && ShaderRecompiler::Decoder::ComputeShaderDependsOnQueue(code);
 	}
 	const auto key = ManifestProgramKey(record, guest_traversal, compute);
-	std::visit([&](const auto& info) { options = StageCompileOptions(info); }, input);
+	std::visit([&](const auto& info) { options = StageCompileOptions(info, m_graphics.subgroup_size); }, input);
 	options.runtime_buffer_descriptors = record.runtime_buffers;
 	options.runtime_sampler_descriptors = record.runtime_samplers;
 	options.shader_hash        = key.hash;

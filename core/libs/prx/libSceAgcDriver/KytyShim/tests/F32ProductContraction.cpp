@@ -247,8 +247,10 @@ std::vector<uint8_t> Header(bool exact) {
 	profile.f32_product_no_contraction = exact;
 	const uint64_t             stamp = 1234;
 	const uint32_t             limit = 65536;
+	const uint32_t             subgroup_size = 32;
+	const uint32_t             compute_subgroup_size = 64;
 	Recompiler::IR::Writer     writer;
-	ShaderStoreFormat::IoStoreHeader(writer, stamp, profile, limit);
+	ShaderStoreFormat::IoStoreHeader(writer, stamp, profile, limit, subgroup_size, compute_subgroup_size);
 	return writer.bytes;
 }
 
@@ -260,10 +262,13 @@ void CheckStoreHeader() {
 		Recompiler::IR::Reader     reader {bytes};
 		uint64_t                   stamp = 0;
 		uint32_t                   limit = 0;
+		uint32_t                   subgroup_size = 0;
+		uint32_t                   compute_subgroup_size = 0;
 		Recompiler::Spirv::Profile profile;
 		profile.f32_product_no_contraction = !expected;
-		ShaderStoreFormat::IoStoreHeader(reader, stamp, profile, limit);
-		Check(reader.ok && reader.bytes.empty() && profile.f32_product_no_contraction == expected,
+		ShaderStoreFormat::IoStoreHeader(reader, stamp, profile, limit, subgroup_size, compute_subgroup_size);
+		Check(reader.ok && reader.bytes.empty() && profile.f32_product_no_contraction == expected &&
+		      subgroup_size == 32 && compute_subgroup_size == 64,
 		      "a store header lost the f32 product setting");
 	}
 }

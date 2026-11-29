@@ -128,6 +128,10 @@ struct GraphicContext {
 		return subgroup_size == 64u || compute_subgroup_size_control_enabled;
 	}
 
+	[[nodiscard]] uint32_t ComputeHostSubgroupSize() const noexcept {
+		return SupportsComputeWave64() ? 64u : subgroup_size;
+	}
+
 	[[nodiscard]] vk::DeviceSize StorageMinAlignment() const {
 		const auto alignment = physical_device_properties.limits.minStorageBufferOffsetAlignment;
 		return alignment != 0 ? alignment : 1;

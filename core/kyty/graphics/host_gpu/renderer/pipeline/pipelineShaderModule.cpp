@@ -202,7 +202,7 @@ void PipelineCache::SetComputeLdsStorage(ShaderComputeInputInfo& input) const {
 void PipelineCache::SetHostInput(ManifestModule& module) const {
 	const auto& limits = m_graphics.GetPhysicalDeviceProperties().limits;
 	if (auto* compute = std::get_if<ShaderComputeInputInfo>(&module.input)) {
-		compute->host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+		compute->host_subgroup_size = m_graphics.ComputeHostSubgroupSize();
 		SetComputeLdsStorage(*compute);
 	} else if (auto* vertex = std::get_if<ShaderVertexInputInfo>(&module.input)) {
 		if (module.stage == ShaderType::Mesh) {

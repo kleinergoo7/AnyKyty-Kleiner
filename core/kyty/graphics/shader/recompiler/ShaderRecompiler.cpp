@@ -924,6 +924,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		}
 	}
 	IR::CollectShaderInfo(ir, options.input_info);
+	const auto* workgroup = ShaderWorkgroupInput(options.stage, options.input_info);
+	const auto host_subgroup_size = workgroup != nullptr ? workgroup->host_subgroup_size : options.host_subgroup_size;
+	if (host_subgroup_size != 0u && host_subgroup_size < 32u &&
+	    (ir.info.subgroup_ballot || ir.info.subgroup_barrier || ir.info.subgroup_shuffle ||
+	     ir.info.subgroup_arithmetic || ir.info.subgroup_local_invocation_id)) {
+		EXIT("ShaderRecompiler %s refused wave%u shader on host subgroup%u: live subgroup operation requires wave32/64 lane semantics\n",
+		     stage, ir.wave_size, host_subgroup_size);
+	}
 	std::string ir_dump;
 	if (options.dump_ir) {
 		ir_dump = MakeIrDump(translated.cfg_dump, ir);
@@ -959,6 +967,12 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		spirv = Spirv::EmitProgram(ir, options.input_info, push_data_start_dword, *options.profile,
 		                           options.emit_debug_info, true);
 	}
+	if (host_subgroup_size != 0u && host_subgroup_size < 32u) {
+		if (const auto* reason = Spirv::SubgroupDependency(spirv)) {
+			EXIT("ShaderRecompiler %s refused wave%u shader on host subgroup%u: %s requires wave32/64 lane semantics\n",
+			     stage, ir.wave_size, host_subgroup_size, reason);
+		}
+	}
 	LOGF("ShaderRecompiler %s phase end: hash=0x%016" PRIx64 " SPIR-V EmitProgram words=%" PRIu64
 	     " wave_size=%u elapsed_ms=%" PRIu64 "\n",
 	     stage, ir.shader_hash, static_cast<uint64_t>(spirv.size()), ir.wave_size,
@@ -970,6 +984,12 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		result.spirv_plain =
 		    Spirv::EmitProgram(ir, options.input_info, push_data_start_dword, *options.profile,
 		                       options.emit_debug_info, false);
+		if (host_subgroup_size != 0u && host_subgroup_size < 32u) {
+			if (const auto* reason = Spirv::SubgroupDependency(result.spirv_plain)) {
+				EXIT("ShaderRecompiler %s refused wave%u shader on host subgroup%u: %s requires wave32/64 lane semantics\n",
+				     stage, ir.wave_size, host_subgroup_size, reason);
+			}
+		}
 	}
 	result.spirv          = std::move(spirv);
 	result.program        = std::move(ir);

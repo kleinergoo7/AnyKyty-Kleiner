@@ -1660,4 +1660,66 @@ bool SplitWaveAcrossSubgroups(std::vector<uint32_t>& module, std::string& refusa
 	return true;
 }
 
+const char* SubgroupDependency(std::span<const uint32_t> module) {
+	if (module.size() < 5u || module[0] != spv::MagicNumber) return "malformed SPIR-V";
+	std::unordered_map<uint32_t, uint32_t> constants;
+	for (size_t at = 5u; at < module.size();) {
+		const auto count = module[at] >> spv::WordCountShift;
+		if (count == 0u || count > module.size() - at) return "malformed SPIR-V";
+		if ((module[at] & spv::OpCodeMask) == spv::OpConstant && count >= 4u) {
+			constants[module[at + 2u]] = module[at + 3u];
+		}
+		at += count;
+	}
+	const auto subgroup_scope = [&](uint32_t id) {
+		const auto found = constants.find(id);
+		return found == constants.end() || found->second == spv::ScopeSubgroup;
+	};
+	const auto subgroup_builtin = [](uint32_t builtin) {
+		switch (builtin) {
+			case spv::BuiltInSubgroupSize:
+			case spv::BuiltInNumSubgroups:
+			case spv::BuiltInSubgroupId:
+			case spv::BuiltInSubgroupLocalInvocationId:
+			case spv::BuiltInSubgroupEqMask:
+			case spv::BuiltInSubgroupGeMask:
+			case spv::BuiltInSubgroupGtMask:
+			case spv::BuiltInSubgroupLeMask:
+			case spv::BuiltInSubgroupLtMask: return true;
+			default: return false;
+		}
+	};
+	for (size_t at = 5u; at < module.size();) {
+		const auto count = module[at] >> spv::WordCountShift;
+		const auto op = module[at] & spv::OpCodeMask;
+		if (IsSubgroupOp(op)) return "subgroup operation";
+		if (op == spv::OpDecorate && count >= 4u &&
+		    module[at + 2u] == spv::DecorationBuiltIn && subgroup_builtin(module[at + 3u])) {
+			return "subgroup builtin";
+		}
+		if (op == spv::OpMemberDecorate && count >= 5u &&
+		    module[at + 3u] == spv::DecorationBuiltIn && subgroup_builtin(module[at + 4u])) {
+			return "subgroup builtin";
+		}
+		if (op == spv::OpControlBarrier && count >= 4u &&
+		    (subgroup_scope(module[at + 1u]) || subgroup_scope(module[at + 2u]))) {
+			return "subgroup barrier";
+		}
+		if (op == spv::OpMemoryBarrier && count >= 3u && subgroup_scope(module[at + 1u])) {
+			return "subgroup memory barrier";
+		}
+		if (IsAtomic(op)) {
+			bool has_result = false;
+			bool has_type = false;
+			spv::HasResultAndType(static_cast<spv::Op>(op), &has_result, &has_type);
+			const auto first = 1u + static_cast<uint32_t>(has_result) + static_cast<uint32_t>(has_type);
+			if (count <= first + 1u || subgroup_scope(module[at + first + 1u])) {
+				return "subgroup atomic scope";
+			}
+		}
+		at += count;
+	}
+	return nullptr;
+}
+
 }

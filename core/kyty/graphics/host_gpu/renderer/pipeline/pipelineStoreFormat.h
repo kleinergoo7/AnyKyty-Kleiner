@@ -33,9 +33,10 @@ struct Key {
 [[nodiscard]] bool DecodeTableModuleRecord(ShaderRecompiler::IR::Reader& reader, ShaderProgramKey& key,
                                            uint32_t& cursor, ShaderModule& module, std::vector<uint32_t>& spirv,
                                            std::vector<uint32_t>& plain_spirv);
-template <class Stream, class Stamp, class Profile, class Limit>
-void IoStoreHeader(Stream& io, Stamp& stamp, Profile& profile, Limit& max_shared_memory) {
-	ShaderRecompiler::IR::IoAll(io, stamp, profile, max_shared_memory);
+template <class Stream, class Stamp, class Profile, class Limit, class Subgroup, class ComputeSubgroup>
+void IoStoreHeader(Stream& io, Stamp& stamp, Profile& profile, Limit& max_shared_memory,
+                   Subgroup& subgroup_size, ComputeSubgroup& compute_subgroup_size) {
+	ShaderRecompiler::IR::IoAll(io, stamp, profile, max_shared_memory, subgroup_size, compute_subgroup_size);
 }
 
 template <class Stream, class Module>

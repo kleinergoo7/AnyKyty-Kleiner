@@ -1,6 +1,7 @@
 #include "kyty/CodeObject.hpp"
 #include "kyty/Dispatch.hpp"
 #include "kyty/Template.hpp"
+#include "graphics/shader/recompiler/backend/spirv/SpirvWaveSplit.h"
 
 #include <spirv/unified1/GLSL.std.450.h>
 #include <spirv/unified1/spirv.hpp>
@@ -60,6 +61,14 @@ constexpr std::array<uint32_t, 1> CvtU32Body {0x7e140f04u};
 constexpr std::array<uint32_t, 2> FmaBody {0xd54b000au, 0x041a0b04u};
 constexpr std::array<uint32_t, 1> MoveFromS4Body {0x7e140204u};
 constexpr std::array<uint32_t, 1> MoveFromS12Body {0x7e14020cu};
+constexpr std::array<uint32_t, 1> MoveFromV4Body {0x7e140304u};
+constexpr std::array<uint32_t, 2> BarrierBody {0xbf8a0000u, 0x7e140304u};
+constexpr std::array<uint32_t, 3> ReadLaneToS12Body {0xd760000cu, 0x00010104u, 0x7e14020cu};
+constexpr std::array<uint32_t, 2> ReadFirstLaneToS12Body {0x7e180504u, 0x7e14020cu};
+constexpr std::array<uint32_t, 2> DppMoveBody {0x7e1402fau, 0xff011104u};
+constexpr std::array<uint32_t, 2> Permlane16Body {0xd777000au, 0x041a0b04u};
+constexpr std::array<uint32_t, 2> Permlanex16Body {0xd778000au, 0x041a0b04u};
+constexpr std::array<uint32_t, 2> VoteBody {0x7d8a0480u, 0x7e14026au};
 constexpr std::array<uint32_t, 2> LoadThroughS4Body {0xe0301000u, 0x80010a01u};
 constexpr std::array<uint32_t, 1> WriteS4Body {0xbe840380u};
 constexpr std::array<uint32_t, 2> ReadLaneToS4Body {0xd7600004u, 0x00010104u};
@@ -326,12 +335,57 @@ void TemplateTests() {
 	Refuses("short kernel", [&] { (void)KytyOracle::RewriteTemplate(short_text); }, "fewer than the template's 33");
 }
 
-KytyOracle::Module CompileBody(std::span<const uint32_t> body, uint32_t float_mode, bool ieee_mode, bool dx10_clamp) {
-	const auto            kernel  = MakeKernel(body, 32u, float_mode, ieee_mode, dx10_clamp);
+KytyOracle::Module CompileBody(std::span<const uint32_t> body, uint32_t float_mode, bool ieee_mode, bool dx10_clamp,
+                               uint32_t host_subgroup = 32u, uint32_t wave_size = 32u) {
+	const auto            kernel  = MakeKernel(body, wave_size, float_mode, ieee_mode, dx10_clamp);
 	const auto            program = KytyOracle::RewriteTemplate(kernel.text);
 	std::vector<uint32_t> input(Threads * KytyOracle::InputDwords, 0u);
 	std::vector<uint32_t> output(Threads * KytyOracle::OutputDwords, 0u);
-	return KytyOracle::Compile(kernel, program, Threads, 32u, Spirv::DefaultProfile, KytyOracle::UserData(input, output));
+	return KytyOracle::Compile(kernel, program, Threads, host_subgroup, Spirv::DefaultProfile, KytyOracle::UserData(input, output));
+}
+
+void SmallSubgroupTests() {
+	const std::array<std::pair<const char*, std::span<const uint32_t>>, 6> dependent {{
+	    {"readlane", ReadLaneToS12Body},
+	    {"readfirstlane", ReadFirstLaneToS12Body},
+	    {"DPP", DppMoveBody},
+	    {"permlane16", Permlane16Body},
+	    {"permlanex16", Permlanex16Body},
+	    {"vote", VoteBody},
+	}};
+	for (const auto wave: Waves) {
+		try {
+			const auto module = CompileBody(MoveFromV4Body, Ps5FloatMode, false, true, 8u, wave);
+			Check(!module.spirv.empty(), "lane-independent wave" + std::to_string(wave) + " compiles on host subgroup8");
+			Check(Spirv::SubgroupDependency(module.spirv) == nullptr,
+			      "lane-independent wave" + std::to_string(wave) + " uses no subgroup operation");
+		} catch (const std::exception& error) {
+			Check(false, "lane-independent wave" + std::to_string(wave) + " was refused on host subgroup8: " + error.what());
+		}
+		try {
+			const auto module = CompileBody(BarrierBody, Ps5FloatMode, false, true, 8u, wave);
+			bool has_barrier = false;
+			for (size_t at = 5u; at < module.spirv.size(); at += module.spirv[at] >> spv::WordCountShift) {
+				has_barrier |= (module.spirv[at] & spv::OpCodeMask) == spv::OpControlBarrier;
+			}
+			Check(has_barrier && Spirv::SubgroupDependency(module.spirv) == nullptr,
+			      "workgroup barrier wave" + std::to_string(wave) + " compiles on host subgroup8");
+		} catch (const std::exception& error) {
+			Check(false, "workgroup barrier wave" + std::to_string(wave) + " was refused on host subgroup8: " + error.what());
+		}
+		for (const auto& [name, body]: dependent) {
+			try {
+				const auto module = CompileBody(body, Ps5FloatMode, false, true, 32u, wave);
+				Check(Spirv::SubgroupDependency(module.spirv) != nullptr,
+				      std::string(name) + " wave" + std::to_string(wave) + " emits no subgroup operation");
+			} catch (const std::exception& error) {
+				Check(false, std::string(name) + " wave" + std::to_string(wave) +
+				             " failed to compile on host subgroup32: " + error.what());
+			}
+			Refuses(std::string(name) + " wave" + std::to_string(wave) + " on subgroup8",
+			        [&] { (void)CompileBody(body, Ps5FloatMode, false, true, 8u, wave); }, "host subgroup8");
+		}
+	}
 }
 
 void GuardTests() {
@@ -470,6 +524,7 @@ int main(int argc, char** argv) {
 			CodeObjectTests();
 			TemplateTests();
 			GuardTests();
+			SmallSubgroupTests();
 			FusedRoundingStructure();
 		}
 	} catch (const std::exception& error) {
