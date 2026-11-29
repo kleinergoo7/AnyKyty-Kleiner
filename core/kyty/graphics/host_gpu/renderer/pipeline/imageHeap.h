@@ -313,7 +313,7 @@ private:
 	bool     RangeUnchanged(Discovery& last);
 	bool     ReuseDcc(DccEntry& entry);
 	void     Invalidate(uint32_t profile);
-	bool     EvictTableLists(const ListKey& keep, size_t slots);
+	bool     SelectTableListVictims(const ListKey& keep, size_t slots, std::vector<ListKey>& victims);
 	void     Assign(List& list, size_t slot, uint32_t entry);
 	void     Link(List& list, size_t slot, uint32_t entry);
 	void     Unlink(List& list, size_t slot, uint32_t entry);
