@@ -67,7 +67,8 @@ constexpr uint64_t PartialDirtyGranule = uint64_t {256} << 10;
 constexpr uint64_t PartialUploadMaxShare = 2;
 constexpr uint64_t PartialUploadChunk = uint64_t {64} << 20;
 constexpr uint64_t GcDownloadAge = 80;
-constexpr uint64_t GcCriticalAge = 160;
+constexpr uint64_t GcCriticalAge = 2;
+constexpr uint64_t GcPressuredAge = 8;
 
 void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 	const auto first = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -4529,7 +4530,7 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 		bool       aggressive = allow_aggressive && critical;
 		size_t deletions = aggressive ? 40 : pressured ? 20 : 10;
 		const auto cutoff = critical  ? m_gc_history.Cutoff<GcCriticalAge>(tick)
-		                  : pressured  ? m_gc_history.Cutoff<GcDownloadAge>(tick)
+		                  : pressured  ? m_gc_history.Cutoff<GcPressuredAge>(tick)
 		                               : m_gc_history.Cutoff<16>(tick);
 		if (!cutoff) return;
 		std::vector<ImageId> candidates;

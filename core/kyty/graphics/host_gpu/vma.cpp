@@ -547,7 +547,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			spill_info.memoryTypeBits = non_device_local_types;
 			if (non_device_local_types != 0) {
 				result = static_cast<vk::Result>(vmaCreateImage(
-				    spill_allocator, create, &spill_info, &native_image, &image.allocation, nullptr));
+				    spill_allocator, create, &spill_info, &native_image, &image.allocation, &info));
 			}
 			if (non_device_local_types == 0 || result == vk::Result::eErrorFeatureNotPresent) {
 				if (result == vk::Result::eErrorFeatureNotPresent) {
@@ -560,7 +560,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 				}
 				spill_info.memoryTypeBits = 0;
 				result                    = static_cast<vk::Result>(vmaCreateImage(
-				    spill_allocator, create, &spill_info, &native_image, &image.allocation, nullptr));
+				    spill_allocator, create, &spill_info, &native_image, &image.allocation, &info));
 			}
 			if (result == vk::Result::eSuccess) {
 				image.spilled = true;
