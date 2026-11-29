@@ -7,11 +7,12 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
-#include "graphics/host_gpu/renderer/render.h"
-#include "graphics/host_gpu/renderer/renderContext.h"
 #if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #endif
+#include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -221,6 +222,14 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 			                   VK_VERSION_PATCH(device_properties.apiVersion)));
 			continue;
 		}
+
+#if defined(ANYPS5_KYTY)
+		if (device_properties.limits.maxStorageBufferRange < BufferCache::BDA_PAGETABLE_SIZE) {
+			reject(fmt::format("maxStorageBufferRange is {} bytes; the BDA page table needs {} bytes",
+			                   device_properties.limits.maxStorageBufferRange,
+			                   BufferCache::BDA_PAGETABLE_SIZE));
+		}
+#endif
 
 		vk::PhysicalDeviceImageViewMinLodFeaturesEXT  min_lod {};
 		vk::PhysicalDeviceDepthClipEnableFeaturesEXT  clip_enable {.pNext = &min_lod};
