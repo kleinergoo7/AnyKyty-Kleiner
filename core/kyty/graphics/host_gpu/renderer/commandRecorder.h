@@ -222,6 +222,13 @@ public:
 	                          uint32_t set, vk::ArrayProxy<const vk::WriteDescriptorSet> const& writes) const {
 		pushDescriptorSetKHR(bind_point, layout, set, writes.size(), writes.data());
 	}
+	void updateAndBindDescriptorSet(vk::Device device, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
+	                                uint32_t first_set, vk::DescriptorSet set, uint32_t write_count,
+	                                const vk::WriteDescriptorSet* writes) const;
+	void updateWithTemplateAndBindDescriptorSet(vk::Device device, vk::DescriptorUpdateTemplate update_template,
+	                                            vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
+	                                            uint32_t first_set, vk::DescriptorSet set, const void* data,
+	                                            size_t size) const;
 	void pushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stages, uint32_t offset,
 	                   uint32_t size, const void* values) const;
 	void pushDescriptorSetWithTemplateKHR(vk::DescriptorUpdateTemplate update_template,
