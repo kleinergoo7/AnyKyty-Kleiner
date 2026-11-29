@@ -262,6 +262,7 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
             ${CMAKE_CURRENT_SOURCE_DIR} $<TARGET_PROPERTY:Kyty::gpu,INTERFACE_INCLUDE_DIRECTORIES>)
     target_compile_definitions(kyty_shim_tracker_replay_tests PRIVATE
             ANYPS5_KYTY_TRACKER_TRACE=1 ANYPS5_KYTY_TRACKER_REPLAY=1 FMT_HEADER_ONLY=1)
+    add_dependencies(kyty_shim_tracker_replay_tests kyty_gpu)
     if(WIN32)
         target_link_libraries(kyty_shim_tracker_replay_tests PRIVATE synchronization)
     endif()
