@@ -1081,11 +1081,17 @@ const char* CheckCut(GraphicContext& graphics, uint64_t address) {
 		renderer.PrepareBda(false, false);
 		Finish(scheduler);
 		reader.Record(scheduler, view->Lookup(read), 16);
-		const auto waits = view->Totals().waits;
+		const auto before = view->Totals();
 		renderer.UnmapMemory(read, block);
-		if (view->Totals().waits != waits + 1) return "an unmap behind a cut did not wait for the submission that reads its import";
+		const auto after = view->Totals();
+		if (after.retired != before.retired + 1 || after.retiring != before.retiring + 1) {
+			return "an unmap behind a cut did not keep its import for the submission that reads it";
+		}
 		if (view->Lookup(read) != 0) return "an unmap behind a cut left its import";
+		Finish(scheduler);
 		if (!ReadsPattern(reader.Words(16), (read - address) / sizeof(uint32_t))) return "a read recorded before an unmap did not finish first";
+		renderer.PrepareBda(false, false);
+		if (view->Totals().retiring != 0) return "an import kept behind a finished submission was not released";
 		return nullptr;
 	};
 	const auto* failure = verify();
@@ -1147,7 +1153,9 @@ const char* CheckRemap(GraphicContext& graphics, uint64_t address) {
 		renderer.PrepareBda(false, false);
 		renderer.UnmapMemory(address, Half);
 		const auto parted = view->Totals();
-		if (parted.waits != mapped.waits + 1) return "an unmap did not wait for the submission that could reach its import";
+		if (parted.retired != mapped.retired + 1 || parted.retiring != mapped.retiring + 1) {
+			return "an unmap did not keep its import for the submission that could reach it";
+		}
 		if (parted.bytes != Half) return "an unmap of half an import did not leave the other half imported";
 		if (entry(address) != 0 || entry(address + Page) != 0 || view->Lookup(address) != 0) {
 			return "the table still leads to unmapped guest pages";
@@ -1176,6 +1184,9 @@ const char* CheckRemap(GraphicContext& graphics, uint64_t address) {
 	const auto* failure = verify();
 	renderer.UnmapMemory(address, GuestBytes);
 	if (failure == nullptr && (view->Totals().imports != 0 || view->Totals().bytes != 0)) return "an unmap of everything left an import";
+	Finish(scheduler);
+	renderer.PrepareBda(false, false);
+	if (failure == nullptr && view->Totals().retiring != 0) return "an import kept for finished submissions was not released";
 	return failure;
 }
 

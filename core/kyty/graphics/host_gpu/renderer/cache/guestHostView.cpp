@@ -71,6 +71,7 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 GuestHostView::~GuestHostView() {
 	for (auto& [guest, import]: m_imports) Destroy(import);
 	for (auto& import: m_arrivals) Destroy(import);
+	for (auto& [tick, import]: m_retired) Destroy(import);
 }
 
 GuestHostView::TeardownStats GuestHostView::Teardown() {
@@ -86,6 +87,9 @@ GuestHostView::TeardownStats GuestHostView::Teardown() {
 		doomed.reserve(doomed.size() + m_imports.size());
 		for (auto& [guest, import]: m_imports) doomed.push_back(import);
 		m_imports.clear();
+		for (auto& [tick, import]: m_retired) doomed.push_back(import);
+		m_retired.clear();
+		m_retiring.store(0, std::memory_order_relaxed);
 		m_stats.bytes = 0;
 	}
 	const auto start = std::chrono::steady_clock::now();
@@ -124,8 +128,9 @@ GuestHostView::Stats GuestHostView::Totals() const {
 	auto stats    = m_stats;
 	stats.imports = m_imports.size();
 	std::lock_guard lock(m_mutex);
-	stats.refused = m_refused;
-	stats.holes   = m_holes.size();
+	stats.refused  = m_refused;
+	stats.retiring = m_retired.size();
+	stats.holes    = m_holes.size();
 	for (const auto& [guest, hole]: m_holes) stats.pending += hole.end - guest;
 	return stats;
 }
@@ -523,6 +528,7 @@ void GuestHostView::WriteEntries(const Imported& import, bool present) {
 }
 
 void GuestHostView::Publish() {
+	Reap();
 	if (!m_arrived.load(std::memory_order_acquire) || m_closed.load(std::memory_order_acquire)) return;
 	std::vector<Imported> taken;
 	std::vector<Imported> late;
@@ -552,14 +558,33 @@ void GuestHostView::Publish() {
 	if (!taken.empty()) m_generation++;
 }
 
-void GuestHostView::WaitReaders() {
-	if (!m_reached) return;
-	if (m_scheduler.Active()) {
-		m_scheduler.Finish();
-	} else if (const auto tick = m_scheduler.CurrentTick() - 1; tick != 0 && !m_scheduler.IsFree(tick)) {
-		m_scheduler.Wait(tick);
+void GuestHostView::Retire(Imported& import, uint64_t tick) {
+	if (!m_reached) {
+		Destroy(import);
+		return;
 	}
-	m_stats.waits++;
+	{
+		std::lock_guard lock(m_mutex);
+		m_retired.emplace_back(tick, import);
+	}
+	m_retiring.fetch_add(1, std::memory_order_release);
+	m_stats.retired++;
+	import = {};
+}
+
+void GuestHostView::Reap() {
+	if (m_retiring.load(std::memory_order_acquire) == 0) return;
+	std::vector<Imported> done;
+	{
+		std::lock_guard lock(m_mutex);
+		while (!m_retired.empty() && m_scheduler.IsFree(m_retired.front().first)) {
+			done.push_back(m_retired.front().second);
+			m_retired.pop_front();
+		}
+	}
+	if (done.empty()) return;
+	m_retiring.fetch_sub(done.size(), std::memory_order_release);
+	for (auto& import: done) Destroy(import);
 }
 
 void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
@@ -587,13 +612,13 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 		m_stats.bytes -= import.bytes;
 	}
 	m_generation++;
-	WaitReaders();
+	const auto            tick = m_scheduler.CurrentTick();
 	std::vector<Imported> kept;
 	for (auto& import: doomed) {
 		auto* const host  = import.host;
 		const auto  guest = import.guest;
 		const auto  bytes = import.bytes;
-		Destroy(import);
+		Retire(import, tick);
 		if (guest < begin) ImportRun(host, guest, begin - guest, kept);
 		if (guest + bytes > end) ImportRun(host + (end - guest), end, guest + bytes - end, kept);
 	}

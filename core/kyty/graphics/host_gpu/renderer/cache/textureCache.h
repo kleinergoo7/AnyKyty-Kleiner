@@ -231,7 +231,7 @@ private:
 		bool settled = false, sole_image = false;
 		std::vector<uint8_t> codes;
 	};
-	using ColorClearMemos = std::array<ColorClearMemo, 256>;
+	using ColorClearMemos = std::array<ColorClearMemo, 65536>;
 	std::unique_ptr<ColorClearMemos> m_clear_memos = std::make_unique<ColorClearMemos>();
 	struct DetileCopy {
 		uint64_t serial, destination, source, size, cpu_epoch, mapping, image_set, registration, writes;

@@ -1918,16 +1918,29 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	    serial, viewed, slice_size, desc.info.metadata.clear_word, image_first, count, view.base_level,
 	    view.format, desc.info.guest_format, desc.info.metadata.kind, desc.type, desc.info.IsDepth(),
 	    desc.info.metadata.dcc_alpha_msb, desc.info.metadata.clear_register_valid, desc.candidate};
-	auto& memo = (*m_clear_memos)[id.index % m_clear_memos->size()];
+	const uint64_t memo_slot = ((uint64_t {id.index} << 24u) ^ (uint64_t {view.base_level} << 16u) ^
+	                            (uint64_t {image_first} << 8u) ^ count) * 0x9E3779B97F4A7C15ull;
+	auto& memo = (*m_clear_memos)[(memo_slot >> 32u) % m_clear_memos->size()];
 	const auto clear_epoch = m_color_clear_epoch.load(std::memory_order_acquire);
 	const auto mapping = LibKernel::Memory::BackingEpoch();
+	const bool backing_kept = [&] {
+		if (memo.mapping == mapping) return true;
+		std::vector<std::pair<uint64_t, uint64_t>> changes;
+		if (!LibKernel::Memory::BackingChangesSince(memo.mapping, changes)) return false;
+		return std::ranges::none_of(changes, [&](const auto& change) {
+			return change.second != 0 &&
+			       (ImageRangeOverlaps(viewed.address, viewed.size, change.first, change.second) ||
+			        (image_data.size != 0 &&
+			         ImageRangeOverlaps(image_data.address, image_data.size, change.first, change.second)));
+		});
+	}();
 	const bool gpu_owned = m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size);
 	const auto cpu_epoch = gpu_owned ? 0 : TrackedCpuEpoch(m_buffer_cache, m_page_manager, viewed);
 	std::vector<uint8_t> codes;
 	if (cpu_epoch != 0) {
 		Common::ScopedLock lock {m_lock};
 		const auto& image = m_slot_images[id];
-		if (memo.clear_epoch == clear_epoch && memo.cpu_epoch == cpu_epoch && memo.mapping == mapping &&
+		if (memo.clear_epoch == clear_epoch && memo.cpu_epoch == cpu_epoch && backing_kept &&
 		    memo.key == key && (memo.gpu_epoch == m_buffer_cache.GpuWriteGeneration() ||
 		                        m_buffer_cache.NeverGpuWritten(viewed.address, viewed.size)) &&
 		    LibKernel::Memory::BackingEpoch() == mapping) {
@@ -2058,13 +2071,13 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	{
 		Common::ScopedLock lock {m_lock};
 		auto& image = m_slot_images[id];
-		const bool same_image = memo.mapping == mapping && memo.key.serial == serial;
+		const bool same_image = backing_kept && memo.key.serial == serial;
 		const bool sole_image = !settled && !expand && independent &&
 		                        ((same_image && memo.sole_image) || HasSoleBacking(image_data));
 		const bool applied = sole_image && memo.sole_image && FullyWatched(image) && !m_page_manager.HasHotPages() &&
 		                     !image.IsCpuDirty() && !image.IsBufferModified() &&
 		                     (memo.gpu_epoch == m_buffer_cache.GpuWriteGeneration() ||
-		                      m_buffer_cache.NeverGpuWritten(image_data.address, image_data.size)) && memo.mapping == mapping &&
+		                      m_buffer_cache.NeverGpuWritten(image_data.address, image_data.size)) && backing_kept &&
 		                     memo.key == key && memo.version == ImageVersion(id) &&
 		                     memo.writes == image.write_count && memo.codes == codes;
 		if (!settled && !applied) {

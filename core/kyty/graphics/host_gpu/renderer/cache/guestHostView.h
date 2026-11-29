@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -43,7 +44,8 @@ public:
 		uint64_t imports  = 0;
 		uint64_t bytes    = 0;
 		uint64_t refused  = 0;
-		uint64_t waits    = 0;
+		uint64_t retired  = 0;
+		uint64_t retiring = 0;
 		uint64_t ordered  = 0;
 		uint64_t pending  = 0;
 		uint64_t holes    = 0;
@@ -75,6 +77,7 @@ public:
 	void Claim(uint64_t vaddr, uint64_t size);
 	void Publish();
 	void Forget(uint64_t vaddr, uint64_t size);
+	void Reap();
 	void NoteReach() noexcept { m_reached = true; }
 	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
 	void NoteOrderedCopy(uint64_t bytes) noexcept { m_stats.ordered += bytes; }
@@ -154,7 +157,7 @@ private:
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
-	void               WaitReaders();
+	void               Retire(Imported& import, uint64_t tick);
 	void               Refuse(uint64_t guest, uint64_t bytes, const char* why);
 
 	GraphicContext&                      m_graphics;
@@ -174,6 +177,8 @@ private:
 
 	mutable std::mutex    m_mutex;
 	std::vector<Imported> m_arrivals;
+	std::deque<std::pair<uint64_t, Imported>> m_retired;
+	std::atomic<uint64_t> m_retiring {0};
 	std::map<uint64_t, Hole> m_holes;
 	std::atomic<bool>     m_arrived {false};
 	std::atomic<bool>     m_closed {false};
