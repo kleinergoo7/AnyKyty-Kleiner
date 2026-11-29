@@ -69,12 +69,35 @@ fi
 
 echo "::group::validation pass on lavapipe (Khronos validation layer, synchronization validation)"
 export VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation
-export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+export VK_LOADER_DEBUG=layer
+export VK_LAYER_VALIDATE_SYNC=1
 export KYTY_VULKAN_VALIDATION=1
+vulkaninfo --summary > "$out/validation-layer-smoke.log" 2>&1 || status=1
 ctest --test-dir "$build" -R "$tests" "${exclude_args[@]}" --output-on-failure --timeout 600 --no-tests=error \
-  --output-junit "$out/validation.xml" --output-log "$out/validation.log" > "$out/validation.out" 2>&1
+  --test-output-size-passed 0 --test-output-size-failed 0 \
+  --output-junit "$out/validation.xml" --output-log "$out/validation.log" > "$out/validation.out" 2>&1 || status=1
 echo "::endgroup::"
-python3 -I "$root/tools/lavapipe_validation_report.py" "$out/validation.xml" "$out/validation.log" --known "$known_file" --summary "$out/validation-summary.md" || status=1
+python3 -I "$root/tools/lavapipe_validation_report.py" "$out/validation.xml" "$out/validation.log" --known "$known_file" --layer-smoke "$out/validation-layer-smoke.log" --summary "$out/validation-summary.md" || status=1
+python3 -I "$root/tools/check_skips.py" --json "$out/validation.xml" > "$out/validation-skips.json" || true
+python3 -I - "$out/ctest.xml" "$out/validation.xml" "$out/skips.json" "$out/validation-skips.json" "$allowed_file" <<'PY' || status=1
+import json
+import sys
+import xml.etree.ElementTree as ET
+
+functional = {case.get("name") for case in ET.parse(sys.argv[1]).getroot().iter("testcase")}
+validation = {case.get("name") for case in ET.parse(sys.argv[2]).getroot().iter("testcase")}
+functional_skips = {case["name"] for case in json.load(open(sys.argv[3], encoding="utf-8"))["skips"]}
+validation_report = json.load(open(sys.argv[4], encoding="utf-8"))
+validation_skips = {case["name"] for case in validation_report["skips"]}
+allowed = {line.split("\t")[0].strip() for line in open(sys.argv[5], encoding="utf-8") if line.strip() and not line.startswith("#")}
+problems = [f"missing validation test: {name}" for name in sorted(functional - validation)]
+problems += [f"unexpected validation test: {name}" for name in sorted(validation - functional)]
+problems += [f"validation-only skip: {name}" for name in sorted(validation_skips - functional_skips)]
+problems += [f"{name} skipped for a reason lavapipe does not explain" for name in sorted(set(validation_report["unexpected"]) - allowed)]
+for problem in problems:
+    print(f"error: {problem}")
+sys.exit(bool(problems))
+PY
 cat "$out/validation-summary.md"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   cat "$out/validation-summary.md" >> "$GITHUB_STEP_SUMMARY"
