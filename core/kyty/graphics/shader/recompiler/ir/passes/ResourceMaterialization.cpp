@@ -2009,7 +2009,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		image.numeric_class = Prospero::SampledTextureNumericClass(
 		    depth_bits ? Prospero::BufferFormat::k16UNorm : Prospero::RemapTextureFormat(format));
 		if (!storage && format == Prospero::BufferFormat::k11_11_10UNorm) {
-			if (image.indirect_root != ImageResource::NoIndirectImage) {
+			if (image.indirect_root != ImageResource::NoIndirectImage || image.table_capacity != 0u) {
 				return SpecializationFail("packed UNorm sampling requires a direct image");
 			}
 			if (std::ranges::any_of(program.info.sampled_pairs,
