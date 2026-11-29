@@ -326,18 +326,34 @@ void FinalizeWriter() noexcept {
 	}
 	const auto used = std::min(g_writer.reserved.load(std::memory_order_acquire),
 	                           g_writer.mapped.load(std::memory_order_acquire));
-	__atomic_store_n(reinterpret_cast<uint64_t*>(g_writer.base) + 6, used, __ATOMIC_RELEASE);
+	auto* header_used = reinterpret_cast<uint64_t*>(g_writer.base) + 6;
+	__atomic_store_n(header_used, used, __ATOMIC_RELEASE);
 #if defined(__linux__)
-	::msync(g_writer.base, used, MS_SYNC);
-	::ftruncate(g_writer.fd, static_cast<off_t>(used));
+	if (::msync(g_writer.base, used, MS_SYNC) != 0 || ::ftruncate(g_writer.fd, static_cast<off_t>(used)) != 0) {
+		__atomic_store_n(header_used, 0, __ATOMIC_RELEASE);
+		(void)::msync(g_writer.base, HeaderWords * sizeof(uint64_t), MS_SYNC);
+		std::fputs("[kyty-tracker-trace] capture flush or truncate failed: trace stays unfinalized\n", stderr);
+		(void)::close(g_writer.fd);
+		return;
+	}
 	::close(g_writer.fd);
 #else
-	::FlushViewOfFile(g_writer.base, used);
+	if (!::FlushViewOfFile(g_writer.base, used)) {
+		__atomic_store_n(header_used, 0, __ATOMIC_RELEASE);
+		(void)::FlushViewOfFile(g_writer.base, HeaderWords * sizeof(uint64_t));
+		std::fputs("[kyty-tracker-trace] capture flush failed: trace stays unfinalized\n", stderr);
+		(void)::UnmapViewOfFile(g_writer.base);
+		(void)::CloseHandle(g_writer.mapping);
+		(void)::CloseHandle(g_writer.file);
+		return;
+	}
 	::UnmapViewOfFile(g_writer.base);
 	::CloseHandle(g_writer.mapping);
 	LARGE_INTEGER offset;
 	offset.QuadPart = static_cast<LONGLONG>(used);
-	if (::SetFilePointerEx(g_writer.file, offset, nullptr, FILE_BEGIN)) ::SetEndOfFile(g_writer.file);
+	if (!::SetFilePointerEx(g_writer.file, offset, nullptr, FILE_BEGIN) || !::SetEndOfFile(g_writer.file)) {
+		std::fputs("[kyty-tracker-trace] capture truncate failed\n", stderr);
+	}
 	::CloseHandle(g_writer.file);
 #endif
 }
