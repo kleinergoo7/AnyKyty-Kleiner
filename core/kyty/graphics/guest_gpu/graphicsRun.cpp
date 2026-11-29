@@ -1715,7 +1715,9 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 
 bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word) {
 	const auto [address, bytes] = std::pair {write.address, write.bytes};
-	if (m_pipeline == nullptr || ((address | bytes) & 3u) != 0 || !GuestRange {address, bytes}.Valid() ||
+	constexpr uint32_t MaxDeferredWriteBytes = 256;
+	if (m_pipeline == nullptr || bytes > MaxDeferredWriteBytes || ((address | bytes) & 3u) != 0 ||
+	    !GuestRange {address, bytes}.Valid() ||
 	    (m_label_dependency_tick == 0 && m_label_write_sequence == 0 &&
 	     m_pipeline->FindPendingWrite(address, bytes) == nullptr &&
 	     !GetScheduler().HasPendingGuestOperations(address, bytes)) ||
