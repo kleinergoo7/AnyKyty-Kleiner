@@ -179,6 +179,21 @@ void Finish(CommandScheduler& scheduler) {
 	scheduler.WaitPriorityOperations(tick);
 }
 
+bool Bound(GuestMirror& mirror, uint64_t vaddr, uint64_t size) {
+	mirror.WaitIdle();
+	return mirror.Ready(vaddr, size);
+}
+
+bool CanSpill(const GraphicContext& graphics, const GuestMirror& mirror) {
+	if (graphics.spill_allocator == nullptr) return false;
+	vk::MemoryRequirements requirements {};
+	graphics.device.getBufferMemoryRequirements(mirror.Handle(), &requirements);
+	for (uint32_t type = 0; type < VK_MAX_MEMORY_TYPES; type++) {
+		if ((requirements.memoryTypeBits >> type & 1u) != 0 && !graphics.IsLocalMemoryType(type)) return true;
+	}
+	return false;
+}
+
 bool IsResident(CommandScheduler& scheduler, BufferCache& buffers, Buffer& bitmap, uint64_t guest) {
 	const auto block = BufferCache::GuestOffset(guest) / BufferCache::MIRROR_BLOCK_SIZE;
 	bitmap.CopyFrom(scheduler.Current(), *buffers.GetFaultBuffer(),
@@ -506,7 +521,7 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	const auto resident = [&](uint64_t guest) { return IsResident(scheduler, buffers, bitmap, guest); };
 	reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(address), FirstBytes);
 	Finish(scheduler);
-	if (!mirror->Ready(address, FirstBytes)) return "a submission went without binding its blocks";
+	if (!Bound(*mirror, address, FirstBytes)) return "a submission went without binding its blocks";
 	if (!mirror->SharedQueue() && mirror->Totals().waits == 0) return "the submission did not wait for its bind";
 	if (!ReadsPattern(reader.Words(FirstBytes), 0)) {
 		return "a read by device address did not see the bytes uploaded into the mirror";
@@ -772,7 +787,7 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 
 	buffers.RequestDeviceRange(by_collector, block);
 	Finish(scheduler);
-	if (!mirror->Ready(by_collector, block)) return "a requested block was not bound";
+	if (!Bound(*mirror, by_collector, block)) return "a requested block was not bound";
 	age();
 	if (!mirror->IsBound(by_collector)) return "a block was given back while the device had room";
 	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB);
@@ -782,7 +797,7 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
 	buffers.RequestDeviceRange(by_operation, block);
 	Finish(scheduler);
-	if (!mirror->Ready(by_operation, block)) return "a block requested after an eviction was not bound";
+	if (!Bound(*mirror, by_operation, block)) return "a block requested after an eviction was not bound";
 	if (mirror->Totals().spilled_chunks != 0) return "a chunk went to host memory while the device had room";
 	age();
 	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB);
@@ -794,15 +809,16 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 	AddressReader reader(graphics, scheduler, block);
 	reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(spilled), block);
 	Finish(scheduler);
-	if (!mirror->Ready(spilled, block)) return "a block requested at the target was not bound";
-	if (graphics.spill_allocator != nullptr && mirror->Totals().spilled_chunks != 1) {
+	if (!Bound(*mirror, spilled, block)) return "a block requested at the target was not bound";
+	const bool spills = CanSpill(graphics, *mirror);
+	if (spills && mirror->Totals().spilled_chunks != 1) {
 		return "a chunk needed at the target did not go to host memory";
 	}
 	if (!ReadsPattern(reader.Words(block), (spilled - address) / sizeof(uint32_t))) {
 		return "a block bound at the target does not read its guest bytes";
 	}
-	if (graphics.spill_allocator == nullptr) std::printf("%s: no spill allocator, the host-memory chunk is not checked\n", Name);
-	if (graphics.spill_allocator != nullptr) {
+	if (!spills) std::printf("%s: the mirror cannot take host memory here, the host-memory chunk is not checked\n", Name);
+	if (spills) {
 		const auto settles = mirror->Totals().settles;
 		mirror->Use(spilled, block);
 		std::this_thread::sleep_for(std::chrono::milliseconds(1'100));
@@ -822,7 +838,7 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 		AddressReader again(graphics, scheduler, block);
 		again.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(spilled), block);
 		Finish(scheduler);
-		if (!mirror->Ready(spilled, block) || mirror->Totals().spilled_chunks != 0) {
+		if (!Bound(*mirror, spilled, block) || mirror->Totals().spilled_chunks != 0) {
 			return "a block given back from host memory did not come back in device memory";
 		}
 		if (!ReadsPattern(again.Words(block), (spilled - address) / sizeof(uint32_t))) {
@@ -877,7 +893,7 @@ const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(source), 8);
 		Finish(scheduler);
 		return ReadsPattern(reader.Words(8), (source - address) / sizeof(uint32_t)) &&
-		       mirror->Ready(source, 8) && IsResident(scheduler, buffers, bitmap, source) &&
+		       Bound(*mirror, source, 8) && IsResident(scheduler, buffers, bitmap, source) &&
 		       IsResident(scheduler, buffers, bitmap, source + 7);
 	};
 	const auto leaves = [&](uint64_t source) {
