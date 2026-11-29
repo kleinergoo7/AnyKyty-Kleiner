@@ -644,16 +644,22 @@ private:
 		for (const auto& item: deferred) m_regions[RegionIndexOf(item.manager)] = item.manager;
 		const auto applied_before = m_applied_deferred.size();
 		RunWindow(frame, TT::Callback::Upload);
-		if (deferred.size() != counts[1] && counts[1] == 0 && deferred.size() == before) {
-			std::vector<std::array<uint64_t, 3>> expected;
-			std::vector<std::array<uint64_t, 3>> applied;
-			for (const auto& item: snapshot) expected.push_back({RegionIndexOf(item.manager), item.address, item.size});
+		if (deferred.size() != counts[1] && counts[1] == 0 && deferred.size() == before &&
+		    std::equal(deferred.begin(), deferred.end(), snapshot.begin(), [](const auto& a, const auto& b) {
+			    return a.manager == b.manager && a.address == b.address && a.size == b.size;
+		    })) {
+			std::map<std::array<uint64_t, 3>, size_t> remaining;
+			for (const auto& item: snapshot) remaining[{RegionIndexOf(item.manager), item.address, item.size}]++;
 			for (size_t index = applied_before; index < m_applied_deferred.size(); ++index) {
-				applied.push_back(m_applied_deferred[index]);
+				const auto it = remaining.find(m_applied_deferred[index]);
+				if (it == remaining.end()) {
+					m_mismatches++;
+					continue;
+				}
+				if (--it->second == 0) remaining.erase(it);
 			}
-			std::sort(expected.begin(), expected.end());
-			std::sort(applied.begin(), applied.end());
-			if (expected == applied) deferred.clear();
+			for (const auto& [item, count]: remaining) m_pending_deferred[item] += count;
+			deferred.clear();
 		}
 		if (deferred.size() != counts[1]) {
 			m_mismatches++;
@@ -838,6 +844,8 @@ private:
 					if (!pending.empty()) m_mismatches++;
 					pending.clear();
 				}
+				if (!m_pending_deferred.empty()) m_mismatches++;
+				m_pending_deferred.clear();
 				m_tracker.reset();
 				m_tracker_id = 0;
 				m_regions.clear();
@@ -948,13 +956,26 @@ private:
 				break;
 			}
 			case Op::ApplyDeferredProtection: {
+				const std::array<uint64_t, 3> item {v.Arg(0), v.Arg(1), v.Arg(2)};
+				const auto& local = MemoryTracker::DeferredProtects();
+				const bool local_item = v.Parent() != 0 && std::any_of(local.begin(), local.end(), [&](const auto& candidate) {
+					return RegionIndexOf(candidate.manager) == item[0] && candidate.address == item[1] && candidate.size == item[2];
+				});
+				if (!local_item) {
+					const auto pending = m_pending_deferred.find(item);
+					if (pending == m_pending_deferred.end()) {
+						m_mismatches++;
+					} else if (--pending->second == 0) {
+						m_pending_deferred.erase(pending);
+					}
+				}
 				const auto it = m_regions.find(v.Arg(0));
 				if (it == m_regions.end()) {
 					m_unknown_regions++;
 					break;
 				}
 				it->second->ApplyDeferredProtection(v.Arg(1), v.Arg(2));
-				m_applied_deferred.push_back({v.Arg(0), v.Arg(1), v.Arg(2)});
+				if (local_item) m_applied_deferred.push_back(item);
 				break;
 			}
 			case Op::CpuDirtyEpoch: results = {RegionManager::CpuDirtyEpoch()}; break;
@@ -986,6 +1007,7 @@ private:
 
 	void Finish() {
 		if (m_out != nullptr) std::fflush(m_out);
+		if (!m_pending_deferred.empty()) m_mismatches++;
 		if (m_unknown_regions != 0 || m_unknown_ops != 0) {
 			std::fprintf(stderr, "[replay %s] %" PRIu64 " deferred applications to a region never deferred, %" PRIu64 " unknown calls\n",
 			             Implementation, m_unknown_regions, m_unknown_ops);
@@ -1036,6 +1058,7 @@ private:
 	uint64_t                                  m_tracker_id = 0;
 	std::unordered_map<uint64_t, RegionManager*> m_regions;
 	std::vector<std::array<uint64_t, 3>>       m_applied_deferred;
+	std::map<std::array<uint64_t, 3>, size_t>   m_pending_deferred;
 
 private:
 	std::map<uint32_t, Stat>                  m_stats;
@@ -1193,6 +1216,35 @@ void CaptureDeferredFixture() {
 		pages.UpdatePageWatchers<false, false>(FixtureAddress, size);
 	}
 	Require(!pages.IsWatched(FixtureAddress), "deferred fixture left a watched page");
+}
+
+void CaptureQueuedDeferredFixture(bool apply) {
+	PageManager pages;
+	MemoryTracker tracker(pages);
+	std::vector<MemoryTracker::DeferredProtect> queued;
+	{
+		MemoryTracker::UploadScope scope;
+		tracker.ForEachUploadRange(FixtureAddress, TRACKER_PAGE_SIZE, false,
+		                           [](uint64_t, uint64_t) noexcept {}, [&]() noexcept {
+			                           auto& deferred = MemoryTracker::DeferredProtects();
+			                           queued.insert(queued.end(), deferred.begin(), deferred.end());
+			                           deferred.clear();
+		                           });
+	}
+	Require(!queued.empty() && tracker.DeferredProtectionPending(FixtureAddress),
+	        "queued fixture did not retain a deferred protection");
+	if (apply) {
+		std::thread worker([jobs = std::move(queued)] {
+			for (const auto& item: jobs) item.manager->ApplyDeferredProtection(item.address, item.size);
+		});
+		worker.join();
+		Require(!tracker.DeferredProtectionPending(FixtureAddress),
+		        "queued fixture did not apply its deferred protection");
+	}
+	for (unsigned attempt = 0; attempt < 4 && pages.IsWatched(FixtureAddress); ++attempt) {
+		pages.UpdatePageWatchers<false, false>(FixtureAddress, TRACKER_PAGE_SIZE);
+	}
+	Require(!pages.IsWatched(FixtureAddress), "queued fixture left a watched page");
 }
 
 void CaptureThreadFixture() {
@@ -1358,6 +1410,30 @@ void CheckThreadFixture(const Trace& trace, const Index& index) {
 	        "thread identities or final tracker state were not recorded");
 }
 
+void CheckQueuedDeferredFixture(const Trace& trace, const Index& index, bool apply) {
+	uint64_t taken = 0;
+	uint64_t applied = 0;
+	uint64_t final_deferred = UINT64_MAX;
+	uint32_t upload_tid = 0;
+	for (const auto& [seq, offset]: index.top) {
+		const auto view = Decode(trace.words + offset);
+		if (view.op == static_cast<uint8_t>(TT::Op::ForEachUploadRange)) {
+			upload_tid = view.Tid();
+			view.ForEachEvent([&](uint8_t kind, const uint64_t* words, size_t count) {
+				if (kind == static_cast<uint8_t>(TT::Ev::DeferredTaken) && count == 2 &&
+				    words[0] != 0 && words[1] == 0) taken++;
+			});
+		}
+		if (view.op == static_cast<uint8_t>(TT::Op::ApplyDeferredProtection) &&
+		    upload_tid != 0 && view.Tid() != upload_tid) applied++;
+		if (view.op == static_cast<uint8_t>(TT::Op::DeferredProtectionPending) && view.results == 1)
+			final_deferred = view.Results()[0];
+	}
+	Require(index.skipped == 0 && index.overflows == 0 && index.stop == UINT64_MAX &&
+	        taken == 1 && (apply ? applied != 0 && final_deferred == 0 : applied == 0 && final_deferred == 1),
+	        "queued deferred fixture did not record its thread handoff and final state");
+}
+
 void WriteLegacyFixture(const std::filesystem::path& path) {
 	static_assert(std::endian::native == std::endian::little);
 	std::vector<uint64_t> words(8, 0);
@@ -1499,18 +1575,23 @@ int SelfTest(const char* executable) {
 	const auto root = std::filesystem::temp_directory_path() / ("kyty-tracker-replay-" + std::to_string(id));
 	Require(std::filesystem::create_directory(root), "cannot make tracker replay test directory");
 	const auto tool = '"' + std::filesystem::absolute(executable).string() + '"';
-	for (const int fixture: {0, 1, 2, 3}) {
+	for (const int fixture: {0, 1, 2, 3, 4, 5}) {
 #if defined(_WIN32)
 		const auto path = root / (fixture == 1 ? L"hot-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 2 ? L"deferred-\u8ffd\u8de1-\u03a9.bin" :
-		                          fixture == 3 ? L"threads-\u8ffd\u8de1-\u03a9.bin" : L"cold-\u8ffd\u8de1-\u03a9.bin");
+		                          fixture == 3 ? L"threads-\u8ffd\u8de1-\u03a9.bin" :
+		                          fixture == 4 ? L"queued-\u8ffd\u8de1-\u03a9.bin" :
+		                          fixture == 5 ? L"dropped-\u8ffd\u8de1-\u03a9.bin" : L"cold-\u8ffd\u8de1-\u03a9.bin");
 #else
 		const auto path = root / (fixture == 1 ? "hot.bin" : fixture == 2 ? "deferred.bin" :
-		                          fixture == 3 ? "threads.bin" : "cold.bin");
+		                          fixture == 3 ? "threads.bin" : fixture == 4 ? "queued.bin" :
+		                          fixture == 5 ? "dropped.bin" : "cold.bin");
 #endif
 		SetTracePath(path);
 		const auto capture = tool + (fixture == 1 ? " --capture-hot" : fixture == 2 ? " --capture-deferred" :
-		                             fixture == 3 ? " --capture-threads" : " --capture");
+		                             fixture == 3 ? " --capture-threads" :
+		                             fixture == 4 ? " --capture-queued-deferred" :
+		                             fixture == 5 ? " --capture-dropped-deferred" : " --capture");
 		const auto result = std::system(capture.c_str());
 		SetTracePath({});
 		Require(result == 0, "enabled tracker recorder fixture failed");
@@ -1521,10 +1602,12 @@ int SelfTest(const char* executable) {
 			if (fixture == 1) CheckHotFixture(trace, index);
 			else if (fixture == 2) CheckDeferredFixture(trace, index);
 			else if (fixture == 3) CheckThreadFixture(trace, index);
+			else if (fixture == 4 || fixture == 5) CheckQueuedDeferredFixture(trace, index, fixture == 4);
 			else CheckFixture(trace, index);
 			{
 				Driver driver(trace, index, nullptr, false, UINT64_MAX, true);
-				Require(driver.Run() == 0, "tracker replay differed from the recorded results");
+				Require((driver.Run() == 0) == (fixture != 5),
+				        "tracker replay accepted a dropped handoff or differed from the recorded results");
 			}
 			if (fixture == 0) CheckIntegrityFixtures(trace, index, root);
 		}
@@ -1584,6 +1667,16 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--capture-threads") {
 			SetHotMode(false);
 			CaptureThreadFixture();
+			return 0;
+		}
+		if (argc == 2 && std::string_view(argv[1]) == "--capture-queued-deferred") {
+			SetHotMode(false);
+			CaptureQueuedDeferredFixture(true);
+			return 0;
+		}
+		if (argc == 2 && std::string_view(argv[1]) == "--capture-dropped-deferred") {
+			SetHotMode(false);
+			CaptureQueuedDeferredFixture(false);
 			return 0;
 		}
 		if (argc == 2 && std::string_view(argv[1]) == "--self-test") return SelfTest(argv[0]);
