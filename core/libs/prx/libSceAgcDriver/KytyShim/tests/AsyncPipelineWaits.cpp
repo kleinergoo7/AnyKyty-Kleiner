@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
@@ -37,6 +38,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -171,6 +173,19 @@ struct PipelineCacheTestAccess {
 	static bool ComputeReady(PipelineCache& cache, uint64_t id) {
 		std::lock_guard lock(cache.m_async_mutex);
 		return cache.m_async_ready_compute.contains(id) || cache.m_released_compute.contains(id);
+	}
+	struct Retained {
+		bool compute_kept      = false;
+		bool compute_released  = false;
+		bool graphics_kept     = false;
+		bool graphics_released = false;
+	};
+	static Retained RetainedOf(PipelineCache& cache, uint64_t id, const GraphicsPipelineKey& key) {
+		std::lock_guard lock(cache.m_async_mutex);
+		return {.compute_kept      = cache.m_async_ready_compute.contains(id),
+		        .compute_released  = cache.m_released_compute.contains(id),
+		        .graphics_kept     = cache.m_async_ready.contains(key),
+		        .graphics_released = cache.m_released_graphics.contains(key)};
 	}
 	static bool ReadyAtFirstUse(PipelineCache& cache, const ShaderModule& module) {
 		return cache.ComputePipelineReady(module);
@@ -618,10 +633,12 @@ void ComputeWaitWokenByWorker(PipelineCache& cache, GraphicContext& graphics, co
 
 PFN_vkCreateShaderModule g_create_shader_module = nullptr;
 thread_local StallSnapshot::CompileWait* t_translation = nullptr;
+thread_local std::vector<uint32_t>*      t_module_code = nullptr;
 
 VKAPI_ATTR VkResult VKAPI_CALL ObserveShaderModule(VkDevice device, const VkShaderModuleCreateInfo* info,
                                                     const VkAllocationCallbacks* allocator, VkShaderModule* module) {
 	if (t_translation != nullptr) *t_translation = StallSnapshot::LongestCompileWait();
+	if (t_module_code != nullptr) t_module_code->assign(info->pCode, info->pCode + info->codeSize / sizeof(uint32_t));
 	if (!t_module_pass) g_module_gate.Pass();
 	return g_create_shader_module(device, info, allocator, module);
 }
@@ -1228,6 +1245,98 @@ void StartupLoadsPassTheCompiles(GraphicContext& graphics) {
 	            served_ms, places, progress.first, count);
 }
 
+void PrecookReleasesSavedPipelines(GraphicContext& graphics) {
+	constexpr uint32_t   Count = 8;
+	const WholePipelines whole(graphics);
+	NoImageHeap          heap;
+	std::vector<std::unique_ptr<Module>> modules;
+	for (uint32_t i = 0; i < Count; ++i) {
+		modules.push_back(std::make_unique<Module>(graphics, SizedComputeShader(700 + i), 0xa600000u + i));
+	}
+	const GraphicsModules draw(graphics);
+	const auto run = [&](PipelineRetention retention, const char* mode) {
+		PipelineCache cache(graphics, &heap, {}, true, 2, 2, retention);
+		const auto    released_before = MemoryTelemetry::released_pipelines.load();
+		for (const auto& module: modules) Access::QueueStartupCompute(cache, module->module);
+		Access::QueueStartupGraphics(cache, draw.key, draw.stages);
+		Access::StartStartupJobs(cache);
+		const auto settled = [&](const Access::Retained& state) {
+			return (state.compute_kept || state.compute_released);
+		};
+		const auto until = std::chrono::steady_clock::now() + Woken;
+		bool       done  = false;
+		while (!done && std::chrono::steady_clock::now() < until) {
+			done = std::ranges::all_of(modules, [&](const auto& module) {
+				       return settled(Access::RetainedOf(cache, module->module.id, draw.key));
+			       }) &&
+			       [&] {
+				       const auto state = Access::RetainedOf(cache, 0, draw.key);
+				       return state.graphics_kept || state.graphics_released;
+			       }();
+			if (!done) std::this_thread::sleep_for(1ms);
+		}
+		Require(done, std::string("the startup pipelines were not all created (") + mode + ")");
+		uint32_t compute_kept = 0, compute_released = 0;
+		for (const auto& module: modules) {
+			const auto state = Access::RetainedOf(cache, module->module.id, draw.key);
+			compute_kept += state.compute_kept ? 1u : 0u;
+			compute_released += state.compute_released ? 1u : 0u;
+		}
+		const auto graphics_state = Access::RetainedOf(cache, 0, draw.key);
+		const auto released       = MemoryTelemetry::released_pipelines.load() - released_before;
+		std::printf("%s: %s: %u compute pipelines kept, %u released; graphics pipeline %s; %llu pipelines destroyed\n",
+		            Name, mode, compute_kept, compute_released,
+		            graphics_state.graphics_kept ? "kept" : graphics_state.graphics_released ? "released" : "missing",
+		            static_cast<unsigned long long>(released));
+		return std::tuple {compute_kept, compute_released, graphics_state, released};
+	};
+	const auto [kept_compute, kept_released, kept_graphics, kept_destroyed] = run(PipelineRetention::Keep, "title");
+	Check(kept_compute == Count && kept_released == 0 && kept_graphics.graphics_kept &&
+	          !kept_graphics.graphics_released && kept_destroyed == 0,
+	      "the title no longer keeps the pipelines it prepared at startup");
+	const auto [saved_compute, saved_released, saved_graphics, saved_destroyed] =
+	    run(PipelineRetention::ReleaseSaved, "precook");
+	Check(saved_compute == 0 && saved_released == Count && !saved_graphics.graphics_kept &&
+	          saved_graphics.graphics_released && saved_destroyed == Count + 1,
+	      "the precook kept pipelines it had already saved");
+}
+
+void SpilledModulesComeBack(GraphicContext& graphics) {
+	const auto spill = SpirvSpill::Open(std::filesystem::temp_directory_path());
+#if defined(__linux__)
+	Require(spill != nullptr, "the precook could not open its spill file");
+#else
+	if (spill == nullptr) {
+		std::printf("%s: skipped the spill file, it needs O_TMPFILE\n", Name);
+		return;
+	}
+#endif
+	const auto   code = SizedComputeShader(900);
+	ShaderModule module;
+	module.info.stage  = ShaderType::Compute;
+	module.spirv_words = static_cast<uint32_t>(code.size());
+	module.id          = 0xa620001u;
+	module.stored      = spill->Keep(code, false);
+	Require(module.stored != nullptr && spill->Bytes() != 0, "the shader module was not spilled");
+	std::vector<uint32_t> seen;
+	for (uint32_t pass = 0; pass < 2; ++pass) {
+		PipelineCache::Pipeline pipeline;
+		t_module_code     = &seen;
+		const auto result = CreateComputePipeline(graphics, pipeline, module, nullptr, ComputePipelineCacheMode::Full);
+		t_module_code     = nullptr;
+		Check(result == vk::Result::eSuccess && pipeline.pipeline, "no pipeline came from a spilled shader module");
+		Check(seen == code, "the spilled shader module came back with other SPIR-V");
+		Check(module.stored->Users() == 0, "the spilled shader module stayed in the driver after its pipeline");
+		MemoryTelemetry::Destroy(graphics.device, pipeline.pipeline);
+		graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+		graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+		graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
+		seen.clear();
+	}
+	std::printf("%s: a spilled shader module (%zu words, %llu bytes in the spill) built two pipelines and left the driver\n",
+	            Name, code.size(), static_cast<unsigned long long>(spill->Bytes()));
+}
+
 void FirstUseSkipsTheQueue(GraphicContext& graphics) {
 	constexpr uint32_t   Workers = 2;
 	const WholePipelines whole(graphics);
@@ -1335,6 +1444,8 @@ int Run(GraphicContext& graphics) {
 	StartupJobsYieldToTheTitle(graphics, code, 64);
 	StartupLoadsPassTheCompiles(graphics);
 	FirstUseSkipsTheQueue(graphics);
+	PrecookReleasesSavedPipelines(graphics);
+	SpilledModulesComeBack(graphics);
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;

@@ -6,6 +6,13 @@
 #include "common/logging/log.h"
 
 #include <fmt/format.h>
+#include <xxhash.h>
+#include <zstd.h>
+
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -74,6 +81,77 @@ bool StoreFile::Read(uint64_t offset, std::span<uint8_t> bytes) const {
 	return read == bytes.size();
 }
 
+namespace {
+
+constexpr uint64_t SpillAlignment = 4096;
+
+bool DecodeSpilled(std::span<const uint8_t> frame, uint64_t checksum, bool, std::vector<uint32_t>& spirv) {
+	if (XXH3_64bits(frame.data(), frame.size()) != checksum) return false;
+	const auto size = ZSTD_getFrameContentSize(frame.data(), frame.size());
+	if (size == ZSTD_CONTENTSIZE_ERROR || size == ZSTD_CONTENTSIZE_UNKNOWN || size % sizeof(uint32_t) != 0) return false;
+	spirv.resize(size / sizeof(uint32_t));
+	const auto written = ZSTD_decompress(spirv.data(), size, frame.data(), frame.size());
+	return !ZSTD_isError(written) && written == size;
+}
+
+}
+
+#if defined(__linux__)
+std::shared_ptr<SpirvSpill> SpirvSpill::Open(const std::filesystem::path& directory) {
+	const int fd = open(directory.c_str(), O_TMPFILE | O_RDWR | O_CLOEXEC, 0600);
+	if (fd < 0) return nullptr;
+	return std::make_shared<SpirvSpill>(fd);
+}
+
+SpirvSpill::~SpirvSpill() {
+	if (m_fd >= 0) close(m_fd);
+}
+
+std::shared_ptr<StoredSpirv> SpirvSpill::Keep(std::span<const uint32_t> spirv, bool split) {
+	if (spirv.empty()) return nullptr;
+	std::vector<uint8_t> frame(ZSTD_compressBound(spirv.size_bytes()));
+	const auto size = ZSTD_compress(frame.data(), frame.size(), spirv.data(), spirv.size_bytes(), 1);
+	if (ZSTD_isError(size) || size > UINT32_MAX) return nullptr;
+	const auto reserved = (size + SpillAlignment - 1) / SpillAlignment * SpillAlignment;
+	const auto offset   = m_end.fetch_add(reserved, std::memory_order_relaxed);
+	for (size_t done = 0; done < size;) {
+		const auto written = pwrite(m_fd, frame.data() + done, size - done, static_cast<off_t>(offset + done));
+		if (written <= 0) return nullptr;
+		done += static_cast<size_t>(written);
+	}
+	static_cast<void>(sync_file_range(m_fd, static_cast<off_t>(offset), static_cast<off_t>(size),
+	                                  SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE | SYNC_FILE_RANGE_WAIT_AFTER));
+	static_cast<void>(posix_fadvise(m_fd, static_cast<off_t>(offset), static_cast<off_t>(reserved), POSIX_FADV_DONTNEED));
+	return std::make_shared<StoredSpirv>(shared_from_this(), offset, static_cast<uint32_t>(size),
+	                                     XXH3_64bits(frame.data(), size), &DecodeSpilled, split);
+}
+
+bool SpirvSpill::Read(uint64_t offset, std::span<uint8_t> bytes) const {
+	for (size_t done = 0; done < bytes.size();) {
+		const auto read = pread(m_fd, bytes.data() + done, bytes.size() - done, static_cast<off_t>(offset + done));
+		if (read <= 0) return false;
+		done += static_cast<size_t>(read);
+	}
+	const auto reserved = (bytes.size() + SpillAlignment - 1) / SpillAlignment * SpillAlignment;
+	static_cast<void>(posix_fadvise(m_fd, static_cast<off_t>(offset), static_cast<off_t>(reserved), POSIX_FADV_DONTNEED));
+	return true;
+}
+#else
+std::shared_ptr<SpirvSpill> SpirvSpill::Open(const std::filesystem::path&) {
+	return nullptr;
+}
+
+SpirvSpill::~SpirvSpill() = default;
+
+std::shared_ptr<StoredSpirv> SpirvSpill::Keep(std::span<const uint32_t>, bool) {
+	return nullptr;
+}
+
+bool SpirvSpill::Read(uint64_t, std::span<uint8_t>) const {
+	return false;
+}
+#endif
+
 vk::ShaderModule StoredSpirv::Acquire(vk::Device device) {
 	std::scoped_lock lock(m_mutex);
 	if (m_users != 0) {
@@ -82,8 +160,8 @@ vk::ShaderModule StoredSpirv::Acquire(vk::Device device) {
 	}
 	std::vector<uint8_t>  frame(m_size);
 	std::vector<uint32_t> spirv;
-	if (m_file == nullptr || m_decode == nullptr || !m_file->Read(m_offset, frame) ||
-	    !m_decode(frame, m_checksum, m_plain, spirv)) {
+	const bool read = m_spill != nullptr ? m_spill->Read(m_offset, frame) : m_file != nullptr && m_file->Read(m_offset, frame);
+	if (m_decode == nullptr || !read || !m_decode(frame, m_checksum, m_plain, spirv)) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "Shader cache: the stored module at offset {} could not be read again from the shader store\n", m_offset));
 		return nullptr;
