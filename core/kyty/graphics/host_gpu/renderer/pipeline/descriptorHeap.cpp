@@ -32,6 +32,7 @@ constexpr uint32_t MinRuntimeTableImages = 4096;
 
 std::mutex                                                                       g_layout_mutex;
 std::unordered_map<vk::DescriptorSetLayout, std::vector<vk::DescriptorPoolSize>> g_layout_sizes;
+std::unordered_map<vk::DescriptorSetLayout, uint64_t>                            g_layout_signatures;
 
 vk::DescriptorPoolSize* FindSize(std::vector<vk::DescriptorPoolSize>& sizes,
                                  vk::DescriptorType                   type) {
@@ -76,8 +77,23 @@ void DescriptorHeap::RegisterLayout(vk::DescriptorSetLayout                     
 			sizes.push_back({binding.descriptorType, binding.descriptorCount});
 		}
 	}
+	uint64_t signature = 0xcbf29ce484222325ull;
+	for (const auto& binding: bindings) {
+		for (const uint64_t value: {uint64_t {binding.binding}, static_cast<uint64_t>(binding.descriptorType),
+		                            uint64_t {binding.descriptorCount}, static_cast<uint64_t>(VkShaderStageFlags(binding.stageFlags))}) {
+			signature = (signature ^ value) * 0x100000001b3ull;
+			signature ^= signature >> 29u;
+		}
+	}
 	std::lock_guard lock(g_layout_mutex);
-	g_layout_sizes[layout] = std::move(sizes);
+	g_layout_sizes[layout]      = std::move(sizes);
+	g_layout_signatures[layout] = signature | 1u;
+}
+
+uint64_t DescriptorHeap::LayoutSignature(vk::DescriptorSetLayout layout) {
+	std::lock_guard lock(g_layout_mutex);
+	const auto      found = g_layout_signatures.find(layout);
+	return found != g_layout_signatures.end() ? found->second : 0u;
 }
 
 DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)

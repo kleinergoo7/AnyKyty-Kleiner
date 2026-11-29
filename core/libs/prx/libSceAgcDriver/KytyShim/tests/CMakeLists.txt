@@ -909,6 +909,9 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_runtime_image_table_incremental COMMAND kyty_shim_descriptor_tables_tests runtime-tables-incremental)
     set_tests_properties(kyty_shim_runtime_image_table_incremental PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_runtime_image_table_incremental: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_fixed_image_table_content COMMAND kyty_shim_descriptor_tables_tests fixed-tables-content)
+    set_tests_properties(kyty_shim_fixed_image_table_content PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_fixed_image_table_content: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_fixed_image_table_states COMMAND kyty_shim_descriptor_tables_tests fixed-tables-bench --programs 48 --views 7 --bases 5 --slots 4096 --rounds 3)
     set_tests_properties(kyty_shim_fixed_image_table_states PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_fixed_image_table_bench: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
