@@ -17,7 +17,7 @@ struct TestVulkanDevice {
 	Libs::Graphics::GraphicContext graphics;
 
 	const char* Initialize(bool require_tiling = false, bool sparse_buffers = false,
-	                       bool discrete_budget = false) {
+	                       bool discrete_budget = false, bool nonuniform_storage_buffers = false) {
 		if (!loader.success()) {
 			return "Vulkan loader unavailable";
 		}
@@ -38,7 +38,8 @@ struct TestVulkanDevice {
 			return "Vulkan device enumeration failed";
 		}
 		for (const auto device : devices.value) {
-			if (InitializeDevice(device, require_tiling, sparse_buffers, discrete_budget)) {
+			if (InitializeDevice(device, require_tiling, sparse_buffers, discrete_budget,
+			                     nonuniform_storage_buffers)) {
 				return nullptr;
 			}
 		}
@@ -59,7 +60,7 @@ struct TestVulkanDevice {
 
 private:
 	bool InitializeDevice(vk::PhysicalDevice physical, bool require_tiling, bool sparse_buffers,
-	                      bool discrete_budget) {
+	                      bool discrete_budget, bool nonuniform_storage_buffers) {
 		vk::PhysicalDeviceVulkan12Properties limits {};
 		vk::PhysicalDeviceVulkan11Properties properties11 {.pNext = &limits};
 		vk::PhysicalDeviceProperties2 properties {.pNext = &properties11};
@@ -104,6 +105,7 @@ private:
 		    !supported_robustness.nullDescriptor ||
 		    (require_tiling && (!supported11.storageBuffer16BitAccess ||
 		                        !supported12.storageBuffer8BitAccess)) ||
+		    (nonuniform_storage_buffers && !supported12.shaderStorageBufferArrayNonUniformIndexing) ||
 		    !supported12.descriptorBindingSampledImageUpdateAfterBind ||
 		    !supported12.descriptorBindingUpdateUnusedWhilePending ||
 		    !supported12.descriptorBindingPartiallyBound || !supported12.hostQueryReset ||
@@ -116,6 +118,7 @@ private:
 		vk::PhysicalDeviceVulkan12Features features12 {
 		    .pNext = &robustness,
 		    .storageBuffer8BitAccess = require_tiling,
+		    .shaderStorageBufferArrayNonUniformIndexing = nonuniform_storage_buffers,
 		    .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
 		    .descriptorBindingUpdateUnusedWhilePending = VK_TRUE,
 		    .descriptorBindingPartiallyBound = VK_TRUE,
