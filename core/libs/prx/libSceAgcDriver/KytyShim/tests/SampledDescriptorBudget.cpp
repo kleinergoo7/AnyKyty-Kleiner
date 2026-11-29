@@ -181,6 +181,16 @@ int main() {
 	        "the run-time table set was not counted next to the image heap");
 	Require(!SampledDescriptorsOverrun(runtime_compute, table_heap).has_value(),
 	        "the image heap was counted for a run-time table program that does not use it");
+	auto table_heap_stage              = tables;
+	table_heap_stage.heap_stage_images = 4142u + RuntimeTables + IR::ImageHeapCapacity - 1u;
+	Require(SampledDescriptorsOverrun(runtime_heap_compute, table_heap_stage).has_value() &&
+	            !SampledDescriptorsOverrun(runtime_compute, table_heap_stage).has_value(),
+	        "the run-time table set was not counted in the stage next to the image heap");
+	auto table_heap_resources                 = tables;
+	table_heap_resources.heap_stage_resources = 4142u + 4u + RuntimeTables + IR::ImageHeapCapacity - 1u;
+	Require(SampledDescriptorsOverrun(runtime_heap_compute, table_heap_resources).has_value() &&
+	            !SampledDescriptorsOverrun(runtime_compute, table_heap_resources).has_value(),
+	        "the run-time table set was not counted in the stage resources next to the image heap");
 
 	std::printf("kyty_shim_sampled_descriptor_budget: ok\n");
 	return 0;
