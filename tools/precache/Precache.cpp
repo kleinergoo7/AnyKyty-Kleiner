@@ -2,6 +2,8 @@
 
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
@@ -287,6 +289,8 @@ int main(int argc, char** argv) {
 	bool completed = false;
 	const auto  start = std::chrono::steady_clock::now();
 	{
+		MasterSemaphore timeline(graphics);
+		DescriptorHeap descriptors(graphics, timeline);
 		PipelineCache cache(graphics, &heap, ShaderStorePath(), argc != 6, g_jobs_limit);
 		std::fprintf(stderr, "kyty_precache: WarmUp done after %.1f s\n",
 		             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
