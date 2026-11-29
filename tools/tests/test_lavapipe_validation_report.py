@@ -103,6 +103,24 @@ class LavapipeValidationReportTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("VALIDATION-SETTINGS", summary)
 
+    def test_vulkan_callback_without_message_id_fails(self):
+        warning = "[Vulkan][W][123]: synthetic warning without identifier"
+        for location in ("out", "err", "log", "smoke"):
+            with self.subTest(location=location):
+                case = {"name": "probe"}
+                log = ""
+                smoke = INSERTION
+                if location in ("out", "err"):
+                    case[location] = warning
+                elif location == "log":
+                    log = warning
+                else:
+                    smoke += "\n" + warning
+                status, summary, output = self.execute([case], log=log, smoke=smoke)
+                self.assertEqual(status, 1)
+                self.assertIn("Vulkan diagnostic lacks message id", summary)
+                self.assertIn("Vulkan diagnostic lacks message id", output)
+
     def test_echoed_identifiers_without_validation_messages_do_not_fail(self):
         echoed = "\n".join((
             "environment: VK_INSTANCE_LAYERS=VUID-Fake-Configuration",

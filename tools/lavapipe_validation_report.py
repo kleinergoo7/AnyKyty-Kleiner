@@ -97,6 +97,8 @@ def main(argv=None):
                 if identifier:
                     findings.setdefault((name, identifier), line.strip())
                     ids.add(identifier)
+                elif VULKAN_MESSAGE.search(line):
+                    problems.append(f"{name}: Vulkan diagnostic lacks message id: {summary_text(line.strip())}")
                 if MISSING_LAYER in line:
                     problems.append(f"{name}: validation layer missing: {summary_text(line.strip())}")
             case_failed = (case.find("failure") is not None or case.find("error") is not None
@@ -122,6 +124,8 @@ def main(argv=None):
             if MISSING_LAYER in line:
                 problems.append(f"validation log: validation layer missing: {summary_text(line.strip())}")
             match = VULKAN_MESSAGE.search(line)
+            if match and not diagnostic_id(line):
+                problems.append(f"validation log: Vulkan diagnostic lacks message id: {summary_text(line.strip())}")
             if match and "[Vulkan][W]" in line:
                 found = PLAIN_IDENTIFIER.search(match.group("text"))
                 warnings[found.group(1) if found else match.group("text")[:90]] += 1
@@ -138,6 +142,8 @@ def main(argv=None):
             identifier = diagnostic_id(line)
             if identifier:
                 problems.append(f"validation layer smoke log: {identifier}: {summary_text(line.strip())}")
+            elif VULKAN_MESSAGE.search(line):
+                problems.append(f"validation layer smoke log: Vulkan diagnostic lacks message id: {summary_text(line.strip())}")
     except OSError as error:
         problems.append(f"validation layer smoke log: {error}")
 
