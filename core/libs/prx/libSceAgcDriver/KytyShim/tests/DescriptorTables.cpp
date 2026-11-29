@@ -1926,6 +1926,256 @@ struct Expected {
 	uint32_t image = 0;
 };
 
+std::string TableIdShader(uint32_t binding, uint32_t count, uint32_t base) {
+	return R"(
+               OpCapability Shader
+               OpCapability SampledImageArrayDynamicIndexing
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main" %group
+               OpExecutionMode %main LocalSize 1 1 1
+               OpDecorate %group BuiltIn WorkgroupId
+               OpDecorate %images DescriptorSet 0
+               OpDecorate %images Binding )" +
+	       std::to_string(binding) + R"(
+               OpDecorate %out DescriptorSet 1
+               OpDecorate %out Binding 0
+               OpDecorate %ids ArrayStride 4
+               OpMemberDecorate %block 0 Offset 0
+               OpDecorate %block Block
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %uint = OpTypeInt 32 0
+        %int = OpTypeInt 32 1
+      %float = OpTypeFloat 32
+      %uint3 = OpTypeVector %uint 3
+     %float4 = OpTypeVector %float 4
+       %int2 = OpTypeVector %int 2
+      %image = OpTypeImage %float 2D 0 0 0 1 Unknown
+      %count = OpConstant %uint )" +
+	       std::to_string(count) + R"(
+      %array = OpTypeArray %image %count
+  %array_ptr = OpTypePointer UniformConstant %array
+  %image_ptr = OpTypePointer UniformConstant %image
+     %images = OpVariable %array_ptr UniformConstant
+        %ids = OpTypeRuntimeArray %uint
+      %block = OpTypeStruct %ids
+  %block_ptr = OpTypePointer StorageBuffer %block
+        %out = OpVariable %block_ptr StorageBuffer
+     %id_ptr = OpTypePointer StorageBuffer %uint
+  %input_ptr = OpTypePointer Input %uint3
+      %group = OpVariable %input_ptr Input
+       %zero = OpConstant %int 0
+        %one = OpConstant %int 1
+       %base = OpConstant %uint )" +
+	       std::to_string(base) + R"(
+      %scale = OpConstant %float 255
+       %half = OpConstant %float 0.5
+      %eight = OpConstant %uint 8
+    %origin0 = OpConstantComposite %int2 %zero %zero
+    %origin1 = OpConstantComposite %int2 %one %zero
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+         %id = OpLoad %uint3 %group
+          %x = OpCompositeExtract %uint %id 0
+      %index = OpIAdd %uint %x %base
+     %source = OpAccessChain %image_ptr %images %index
+     %loaded = OpLoad %image %source
+         %t0 = OpImageFetch %float4 %loaded %origin0 Lod %zero
+         %t1 = OpImageFetch %float4 %loaded %origin1 Lod %zero
+         %r0 = OpCompositeExtract %float %t0 0
+         %r1 = OpCompositeExtract %float %t1 0
+         %s0 = OpFMul %float %r0 %scale
+         %s1 = OpFMul %float %r1 %scale
+         %a0 = OpFAdd %float %s0 %half
+         %a1 = OpFAdd %float %s1 %half
+         %u0 = OpConvertFToU %uint %a0
+         %u1 = OpConvertFToU %uint %a1
+         %hi = OpShiftLeftLogical %uint %u1 %eight
+          %v = OpBitwiseOr %uint %u0 %hi
+     %target = OpAccessChain %id_ptr %out %zero %x
+               OpStore %target %v
+               OpReturn
+               OpFunctionEnd
+)";
+}
+
+int FixedTablesContent() {
+	g_name = "kyty_shim_fixed_image_table_content";
+	constexpr uint32_t Images = 600, Slots = 300, Capacity = 512, Programs = 8, Rounds = 4;
+	RuntimeTableDevice device;
+	if (const auto code = device.Open(RuntimeTableTextures::Bytes(Images) + 0x20000u); code != 0) return code == 77 ? 77 : Finish();
+	{
+		RenderContext renderer(device.gpu.graphics);
+		renderer.MapMemory(device.address, device.bytes);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto&                      executor = renderer.GetRenderExecutor();
+		const auto                 vk_device = device.gpu.graphics.device;
+		const RuntimeTableTextures textures(device.address + 0x20000u, Images);
+		for (uint32_t index = 0; index < Images; ++index) {
+			auto* texels = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(textures.Address(index)));
+			texels[0]    = static_cast<uint8_t>(index & 0xffu);
+			texels[1]    = static_cast<uint8_t>(index >> 8u);
+		}
+		const auto table_of = [&](uint32_t multiplier, uint32_t shift, uint64_t slots_id, uint64_t base) {
+			IR::ImageTableSnapshot table {.base = base, .size = uint64_t {Slots} * 32u, .slots_id = slots_id};
+			table.slots.push_back(IR::DescriptorValue {.dword_count = 8u});
+			for (uint32_t slot = 1; slot < Slots; ++slot) table.slots.push_back(textures.values[(slot * multiplier + shift) % Images]);
+			return std::make_shared<const IR::ImageTableSnapshot>(std::move(table));
+		};
+		const std::array tables {table_of(7u, 0u, 61u, device.address), table_of(13u, 5u, 62u, device.address + 0x1000u)};
+		const auto expected = [&](uint32_t table, uint32_t slot) {
+			return table == 0u ? (slot * 7u) % Images : (slot * 13u + 5u) % Images;
+		};
+		IR::ImageResource root;
+		root.resource_class   = IR::ImageResourceClass::Sampled;
+		root.numeric_class    = Prospero::TextureNumericClass::Float;
+		root.dimension        = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		root.read             = true;
+		root.table            = 0;
+		root.table_capacity   = Capacity;
+		root.descriptor_index = 0;
+		const auto kind       = *IR::DescriptorBindingForImage(root);
+		const auto binding    = IR::NativeBinding(ShaderType::Compute, kind);
+		const vk::DescriptorSetLayoutBinding out_binding {0u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute};
+		const auto out_layout = Checked(vk_device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &out_binding}), "output layout");
+		const vk::DescriptorPoolSize out_size {vk::DescriptorType::eStorageBuffer, Programs};
+		const auto out_pool = Checked(vk_device.createDescriptorPool({.maxSets = Programs, .poolSizeCount = 1u, .pPoolSizes = &out_size}),
+		                              "output pool");
+		const auto memory_types = device.gpu.graphics.physical_device.getMemoryProperties();
+		struct Program {
+			std::unique_ptr<ShaderModule> module;
+			vk::DescriptorSetLayout       set_layout;
+			vk::PipelineLayout            layout;
+			vk::ShaderModule              shader;
+			vk::Pipeline                  pipeline;
+			PipelineCache::Pipeline       binding;
+			vk::Buffer                    out;
+			vk::DeviceMemory              memory;
+			uint32_t*                     ids = nullptr;
+			vk::DescriptorSet             out_set;
+			IR::ResourceSnapshot          snapshot;
+			PreparedBindings              prepared;
+			uint32_t                      table = 0;
+		};
+		std::vector<Program> programs(Programs);
+		for (uint32_t index = 0; index < Programs; ++index) {
+			auto&      program = programs[index];
+			const auto base    = 1u + index;
+			program.table      = index < 6u ? 0u : 1u;
+			auto own           = root;
+			own.table_descriptor_base = base;
+			program.module             = std::make_unique<ShaderModule>();
+			program.module->info.stage = ShaderType::Compute;
+			program.module->info.info.images.push_back(own);
+			program.module->info.bindings.descriptor_counts[static_cast<size_t>(kind)] = base + Capacity;
+			program.module->info.bindings.descriptor_mask = uint64_t {1} << static_cast<size_t>(kind);
+			program.snapshot = {.images = {IR::DescriptorValue {.dword_count = 8u}}, .image_tables = {tables[program.table]}};
+			const vk::DescriptorSetLayoutBinding set_binding {binding, vk::DescriptorType::eSampledImage, base + Capacity,
+			                                                  vk::ShaderStageFlagBits::eCompute};
+			program.set_layout = Checked(vk_device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &set_binding}), "set layout");
+			DescriptorHeap::RegisterLayout(program.set_layout, std::span(&set_binding, 1u));
+			const std::array layouts {program.set_layout, out_layout};
+			program.layout = Checked(
+			    vk_device.createPipelineLayout({.setLayoutCount = static_cast<uint32_t>(layouts.size()), .pSetLayouts = layouts.data()}),
+			    "pipeline layout");
+			spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_1);
+			std::vector<uint32_t> spirv;
+			Require(tools.Assemble(TableIdShader(binding, base + Capacity, base), &spirv) && tools.Validate(spirv),
+			        "the table id shader assembles");
+			program.shader = Checked(vk_device.createShaderModule({.codeSize = spirv.size() * sizeof(uint32_t), .pCode = spirv.data()}),
+			                         "shader module");
+			vk::ComputePipelineCreateInfo pipeline_info;
+			pipeline_info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
+			pipeline_info.stage.module = program.shader;
+			pipeline_info.stage.pName  = "main";
+			pipeline_info.layout       = program.layout;
+			program.pipeline = Checked(vk_device.createComputePipeline(nullptr, pipeline_info), "pipeline");
+			program.binding  = {.pipeline_layout = program.layout, .descriptor_set_layout = program.set_layout,
+			                    .push_stages = vk::ShaderStageFlagBits::eCompute};
+			program.out      = Checked(vk_device.createBuffer({.size = Slots * 4u, .usage = vk::BufferUsageFlagBits::eStorageBuffer}),
+			                           "output buffer");
+			const auto needs = vk_device.getBufferMemoryRequirements(program.out);
+			const auto host  = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
+			for (uint32_t type = 0; type < memory_types.memoryTypeCount && !program.memory; ++type) {
+				if ((needs.memoryTypeBits >> type & 1u) != 0u && (memory_types.memoryTypes[type].propertyFlags & host) == host) {
+					program.memory = Checked(vk_device.allocateMemory({.allocationSize = needs.size, .memoryTypeIndex = type}), "output memory");
+				}
+			}
+			Require(static_cast<bool>(program.memory), "host visible memory for the output");
+			Checked(vk_device.bindBufferMemory(program.out, program.memory, 0), "output binding");
+			program.ids = static_cast<uint32_t*>(Checked(vk_device.mapMemory(program.memory, 0, VK_WHOLE_SIZE), "output mapping"));
+			program.out_set = Checked(vk_device.allocateDescriptorSets({.descriptorPool = out_pool, .descriptorSetCount = 1u,
+			                                                            .pSetLayouts = &out_layout}),
+			                          "output set")
+			                      .front();
+			const vk::DescriptorBufferInfo out_info {program.out, 0u, VK_WHOLE_SIZE};
+			const vk::WriteDescriptorSet   out_write {.dstSet = program.out_set, .dstBinding = 0u, .descriptorCount = 1u,
+			                                          .descriptorType = vk::DescriptorType::eStorageBuffer, .pBufferInfo = &out_info};
+			vk_device.updateDescriptorSets(1, &out_write, 0, nullptr);
+		}
+		for (uint32_t round = 0; round < Rounds; ++round) {
+			for (auto& program: programs) std::fill_n(program.ids, Slots, 0xffffffffu);
+			const auto before = RenderExecutorTestAccess::RuntimeStats(executor);
+			for (auto& program: programs) {
+				const ShaderStageRuntime stage {program.module.get(), &program.snapshot};
+				executor.PrepareBindings(stage, program.prepared);
+				executor.RebindImages(program.prepared);
+				std::array stages {&program.prepared};
+				executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, program.binding, stages);
+				const auto command = scheduler.Current().Handle();
+				command.bindPipeline(vk::PipelineBindPoint::eCompute, program.pipeline);
+				command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, program.layout, 1u, 1u, &program.out_set, 0u, nullptr);
+				command.dispatch(Slots, 1u, 1u);
+				vk::MemoryBarrier barrier;
+				barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+				barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+				command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0,
+				                        nullptr, 0, nullptr);
+				RenderExecutorTestAccess::Reset(executor);
+			}
+			const auto tick = scheduler.CurrentTick();
+			scheduler.Flush();
+			scheduler.Wait(tick);
+			const auto after = RenderExecutorTestAccess::RuntimeStats(executor);
+			for (uint32_t index = 0; index < Programs; ++index) {
+				const auto& program = programs[index];
+				uint32_t    wrong   = 0;
+				for (uint32_t slot = 1; slot < Slots; ++slot) {
+					if (program.ids[slot] != expected(program.table, slot) && wrong++ < 3u) {
+						std::fprintf(stderr, "%s: round %u program %u (base %u, table %u) slot %u read texture %u, expected %u\n", g_name,
+						             round, index, 1u + index, program.table, slot, program.ids[slot], expected(program.table, slot));
+					}
+				}
+				Check(wrong == 0u, "every program reads the texture of each slot of its own table at its own base, round " +
+				                       std::to_string(round) + ", program " + std::to_string(index));
+			}
+			if (round != 0u) {
+				Check(after.fixed_reused - before.fixed_reused == Programs, "every later preparation reuses a shared state");
+			}
+		}
+		Check(RenderExecutorTestAccess::TableStates(executor) == 2u, "two tables read through the same view keep two states");
+		scheduler.Finish();
+		scheduler.Wait(scheduler.CurrentTick());
+		RenderExecutorTestAccess::Reset(executor);
+		for (auto& program: programs) {
+			vk_device.destroyPipeline(program.pipeline);
+			vk_device.destroyShaderModule(program.shader);
+			vk_device.destroyPipelineLayout(program.layout);
+			vk_device.destroyDescriptorSetLayout(program.set_layout);
+			vk_device.unmapMemory(program.memory);
+			vk_device.destroyBuffer(program.out);
+			vk_device.freeMemory(program.memory);
+		}
+		vk_device.destroyDescriptorPool(out_pool);
+		vk_device.destroyDescriptorSetLayout(out_layout);
+		renderer.UnmapMemory(device.address, device.bytes);
+	}
+	return Finish();
+}
+
 int DrawTables() {
 	g_name           = "kyty_shim_descriptor_tables_draw";
 	const auto spirv = AssembleFetchShader();
@@ -2276,6 +2526,7 @@ extern "C" int RunKytyDescriptorTablesTest(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "runtime-tables") == 0) return RuntimeTablesReplay();
 	if (argc > 1 && std::strcmp(argv[1], "runtime-tables-bench") == 0) return RuntimeTablesBench(argc, argv);
 	if (argc > 1 && std::strcmp(argv[1], "fixed-tables-bench") == 0) return FixedTablesBench(argc, argv);
+	if (argc > 1 && std::strcmp(argv[1], "fixed-tables-content") == 0) return FixedTablesContent();
 	if (argc > 1 && std::strcmp(argv[1], "runtime-tables-incremental") == 0) return RuntimeTablesIncremental();
 	if (argc > 1 && std::strcmp(argv[1], "heap-discovery") == 0) return HeapReplay(true);
 	if (argc > 1 && std::strcmp(argv[1], "heap-discovery-checked") == 0) return HeapReplay(true, true);

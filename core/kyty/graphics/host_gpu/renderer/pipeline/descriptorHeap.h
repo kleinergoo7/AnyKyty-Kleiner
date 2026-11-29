@@ -32,6 +32,7 @@ public:
 
 	static void RegisterLayout(vk::DescriptorSetLayout                         layout,
 	                           std::span<const vk::DescriptorSetLayoutBinding> bindings);
+	[[nodiscard]] static uint64_t LayoutSignature(vk::DescriptorSetLayout layout);
 
 	static constexpr uint32_t MaxSampledImages      = 262144;
 	static constexpr uint32_t MaxRuntimeTableImages = 262144;

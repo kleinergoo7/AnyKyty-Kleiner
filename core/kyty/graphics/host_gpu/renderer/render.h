@@ -409,19 +409,18 @@ private:
 
 	struct TableBindingState {
 		struct Range {
-			ShaderRecompiler::IR::ImageResource root;
-			TableResolution*                    resolution = nullptr;
-			uint32_t                            table      = 0;
-			uint32_t                            capacity   = 0;
-			uint64_t                            slots_id   = 0;
-			uint64_t                            generation = 0;
-			uint64_t                            identity   = 0;
+			TableResolution*        resolution = nullptr;
+			uint32_t                capacity   = 0;
+			uint64_t                slots_id   = 0;
+			uint64_t                generation = 0;
+			uint64_t                identity   = 0;
+			std::array<uint64_t, 4> known_ids {};
+			uint32_t                known_next = 0;
 		};
 		struct Element {
 			TableElementResolution*               resolution = nullptr;
 			TableResolution*                      table      = nullptr;
 			ShaderRecompiler::IR::DescriptorValue source;
-			uint32_t                              root = 0;
 			TableImageRef                         pinned;
 			bool always            = false;
 			bool unchecked_backing = false;
@@ -469,7 +468,8 @@ private:
 		struct RingSet {
 			vk::DescriptorSet       set;
 			vk::DescriptorSetLayout layout;
-			const void*             owner = nullptr;
+			uint64_t                signature = 0;
+			uint64_t                placement = 0;
 			uint64_t                tick    = 0;
 			uint64_t                version = 0;
 			uint64_t                descriptors = 0;
@@ -481,8 +481,9 @@ private:
 		TableWatch                           watch;
 	};
 	static void TrackTableElement(TableBindingState& state, uint32_t element);
-	[[nodiscard]] TableBindingState::RingSet* AcquireTableRingSet(TableBindingState&      state,
-	                                                              vk::DescriptorSetLayout layout, const void* owner);
+	[[nodiscard]] TableBindingState::RingSet* AcquireTableRingSet(TableBindingState& state, vk::DescriptorSetLayout layout,
+	                                                              uint64_t signature, uint64_t placement);
+	std::vector<TableResolution*> m_fixed_resolutions;
 	[[nodiscard]] uint64_t FixedTableKey(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot);
 	[[nodiscard]] static uint64_t TableIdentity(const ShaderRecompiler::IR::ImageTableSnapshot& table);
