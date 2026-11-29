@@ -421,7 +421,8 @@ ImageHeap::Refusal ImageHeap::AdmitKey(Shape& shape, const Slots::KeyWordArray& 
 	const bool table = m_table_profiles[shape.profile];
 	const Key key {.value = {.dwords = words, .dword_count = 8u}, .profile = m_key_profiles[shape.profile]};
 	const auto* known = m_directory.Find(key.value.dwords, shape.profile);
-	const auto unreadable = shape.fixed && !IR::ImageDescriptorIsNull(key.value) ? Refusal::Arms : Refusal::None;
+	const bool dropped    = table ? IR::ImageDescriptorIsNull(key.value) : IR::BoundedTableDropsImage(profile, key.value);
+	const auto unreadable = shape.fixed && !dropped ? Refusal::Arms : Refusal::None;
 	if (known != nullptr && (known->flags & Slots::NegativeFlag) != 0u) return unreadable;
 	auto value = key.value;
 	kind = known != nullptr ? known->value >> Slots::KindShift

@@ -476,6 +476,84 @@ void CheckGenericHeap(const std::vector<uint32_t>& spirv) {
 	            float_images, uint_images, sint_images, six_way, spirv.size());
 }
 
+void CheckBoundedTableDrops() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code(LoopWords.begin(), LoopWords.end());
+	Recompiler::CompileOptions  options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = 64;
+	options.shader_hash        = 0x4ec0u;
+	options.dump_ir            = false;
+	options.user_data          = plan_user_data;
+	options.input_info.compute = &info;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	auto       plan       = IR::ExtractResourcePlan(translated.program);
+	if (plan.info.images.size() != 1 || plan.info.buffers.empty() ||
+	    !plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor) {
+		Check(false, "bounded table drops: the fixture has one image read through a descriptor table");
+		return;
+	}
+	auto& indirect         = plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+	indirect->table_source  = plan.info.buffers.front().source;
+	indirect->table_scalar  = true;
+	indirect->table_array   = false;
+	indirect->table_maximum = 3u;
+	auto& root     = plan.info.images.front();
+	root.dimension = Recompiler::Decoder::ImageDimension::Dim2DArray;
+
+	const auto typed = [](uint64_t address, Prospero::ImageType type) {
+		auto words = MakeTexture(address, Format8888);
+		words[3]   = 0xfacu | (static_cast<uint32_t>(type) << 28u);
+		IR::DescriptorValue value {.dword_count = 8u};
+		std::copy(words.begin(), words.end(), value.dwords.begin());
+		return value;
+	};
+	const std::array<IR::DescriptorValue, 4> entries {
+	    typed(TextureA, Prospero::ImageType::kColor2DArray), typed(TextureB, Prospero::ImageType::kColor2D),
+	    typed(TextureB + 0x100u, Prospero::ImageType::kColor3D), typed(TextureA + 0x100u, Prospero::ImageType::kCube)};
+	const std::array<bool, 4> dropped {false, true, true, false};
+	g_guest.fill(0u);
+	for (uint32_t entry = 0; entry < entries.size(); ++entry) {
+		for (uint32_t i = 0; i < 8u; ++i) Poke(TableAddress + entry * 32u + i * 4u, entries[entry].dwords[i]);
+	}
+	std::array<uint32_t, 16> user {};
+	user[0] = user[4] = static_cast<uint32_t>(TableAddress);
+	user[1] = user[5] = static_cast<uint32_t>(TableAddress >> 32u);
+	user[2] = user[6] = static_cast<uint32_t>(entries.size() * 32u);
+	user[3] = user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	const IR::SrtRuntime       runtime {.user_data = user, .read_specialization_memory = ReadMemory};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	if (!IR::MaterializeResources(plan, runtime, snapshot, specialization)) {
+		Check(false, "bounded table drops: the exact form of the table materializes without the heap");
+		return;
+	}
+	const auto children = std::span(snapshot.images).subspan(plan.info.images.size());
+	for (uint32_t entry = 0; entry < entries.size(); ++entry) {
+		const auto label = "bounded table drops: entry " + std::to_string(entry);
+		const bool kept  = std::ranges::find(children, entries[entry]) != children.end();
+		Check(kept != dropped[entry], label + (dropped[entry] ? ": the exact form reads a texture of another dimension as null"
+		                                                        : ": the exact form keeps a texture of the root dimension"));
+		Check(IR::BoundedTableDropsImage(root, entries[entry]) == dropped[entry],
+		      label + ": the heap drops exactly the textures the exact form reads as null");
+	}
+	IR::DescriptorValue null {.dword_count = 8u};
+	Check(IR::BoundedTableDropsImage(root, null), "bounded table drops: a null descriptor is dropped");
+	auto packed = entries[0];
+	packed.dwords[1] = (packed.dwords[1] & ~(0x1ffu << 20u)) | (static_cast<uint32_t>(Prospero::BufferFormat::k11_11_10UNorm) << 20u);
+	Check(!IR::BoundedTableDropsImage(root, packed),
+	      "bounded table drops: a texture the heap cannot type but the exact form renders is not dropped");
+	std::printf("%s: bounded table drops: %zu exact children for %zu entries\n", g_name, children.size(), entries.size());
+}
+
 void CheckSmallGenericTable(const GenericTable& table) {
 	Check(table.capacity == 256u && !table.bound,
 	      "generic table without a recorded large table: the form keeps 256 slots and does not bind 301 slots");
@@ -521,6 +599,7 @@ int main() {
 		CheckModule(Compile(64u), "wave64 on 64 lanes");
 		CheckModule(Compile(32u), "wave64 on 32 lanes");
 		CheckGenericHeap(CompileGenericHeap());
+		CheckBoundedTableDrops();
 		CheckSmallGenericTable(CompileGenericTable(300u, 0u));
 		for (const uint32_t entries: {300u, 2047u}) CheckGenericTable(CompileGenericTable(entries, 32768u), entries);
 		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim2D, "2D");

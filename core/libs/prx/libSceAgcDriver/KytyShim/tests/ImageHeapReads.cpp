@@ -26,6 +26,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -937,6 +938,12 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 			buffers.InvalidateMemory(table + uint64_t {texture} * 32u, sizeof(values[texture].dwords));
 		}
 	}
+	auto volume = HeapTexture(address + 0x18000u);
+	volume.dwords[3] = 0xfacu | (static_cast<uint32_t>(Prospero::ImageType::kColor3D) << 28u);
+	for (const auto& [offset, value]: {std::pair {0u, values[0]}, std::pair {32u, volume}}) {
+		Libs::LibKernel::Memory::WriteBacking(address + 0x800u + offset, value.dwords.data(), sizeof(value.dwords));
+		buffers.InvalidateMemory(address + 0x800u + offset, sizeof(value.dwords));
+	}
 	IR::ImageResource root;
 	root.resource_class = IR::ImageResourceClass::Sampled;
 	root.read           = true;
@@ -955,12 +962,16 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	odd_fixed.base      = address + 0x400u;
 	auto odd_discovered = discovered;
 	odd_discovered.base = address + 0x600u;
-	IR::ImageHeapView exact_view, fixed_view, narrow_view, null_view, odd_view;
+	auto mixed_fixed    = fixed;
+	mixed_fixed.base    = address + 0x800u;
+	IR::ImageHeapView exact_view, fixed_view, narrow_view, null_view, odd_view, mixed_view;
 	Check(heap.Acquire(discovered, exact_view), "the heap admits a table of a uint and a float texture");
 	Check(heap.Acquire(fixed, fixed_view), "the heap admits the same table with fixed kinds");
 	Check(!heap.Acquire(narrow, narrow_view), "a table with a kind outside the fixed list is refused");
 	Check(heap.Acquire(odd_discovered, odd_view), "a discovered shape reads a texture it cannot type as null");
 	Check(!heap.Acquire(odd_fixed, odd_view), "a fixed shape refuses a texture it cannot type");
+	Check(heap.Acquire(mixed_fixed, mixed_view),
+	      "a fixed shape admits a table holding a texture of another dimension, which every form of the table reads as null");
 	Check(heap.NullSlots(null_view) && null_view.slot_count == 1u && null_view.slots != 0u,
 	      "the heap hands out an empty slot buffer");
 	Check(exact_view.kinds.size() == 2u && fixed_view.kinds.size() == kinds.size(),
@@ -973,6 +984,9 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	const auto exact_table = SlotWords(scheduler, graphics, heap, exact_view.slots, 16u);
 	const auto fixed_table = SlotWords(scheduler, graphics, heap, fixed_view.slots, 16u);
 	const auto null_words  = SlotWords(scheduler, graphics, heap, null_view.slots, 2u);
+	const auto mixed_table = SlotWords(scheduler, graphics, heap, mixed_view.slots, 16u);
+	Check(mixed_table.size() == 16u && mixed_table[0] != 0u && mixed_table[8] == 0u,
+	      "the fixed shape gives the texture of the root dimension a slot and the texture of another dimension none");
 	std::vector<uint32_t> exact_words, fixed_words;
 	if (exact_table.size() == 16u && fixed_table.size() == 16u) {
 		exact_words = {exact_table[0], exact_table[8]};

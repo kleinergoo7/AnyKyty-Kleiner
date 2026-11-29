@@ -41,6 +41,7 @@ constexpr std::uint32_t TableEntries = 4;
 constexpr std::uint32_t TextureWidth = 16;
 constexpr std::uint32_t Format8888UNorm = 56;
 constexpr std::uint32_t Format8888UInt = 60;
+constexpr std::uint32_t ImageType3D = 10;
 constexpr std::uint32_t EndProgram = 0xbf810000;
 constexpr std::string_view BuildLine = "[kyty-variant] build stage=";
 constexpr std::string_view PipelineLine = "[kyty-startup] runtime_pipeline";
@@ -162,7 +163,7 @@ std::array<std::uint32_t, 8> texture(std::uint64_t address, std::uint32_t format
             TextureWidth - 1u, 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
 }
 
-void makeCapture(const std::filesystem::path& path, std::uint32_t key) {
+void makeCapture(const std::filesystem::path& path, std::uint32_t key, bool mixed) {
     using AgcDriver::FrameCallKind;
     auto memory = std::vector<std::byte>(GuestBytes);
     const auto commands = drawWords(key);
@@ -173,7 +174,8 @@ void makeCapture(const std::filesystem::path& path, std::uint32_t key) {
     write(memory, Depth, std::span<const std::uint32_t>(depth));
     std::vector<std::uint32_t> table;
     for (std::uint32_t entry = 0; entry < TableEntries; ++entry) {
-        const auto descriptor = texture(Texels + entry * 0x100u, entry == 1u && key != 0u ? Format8888UInt : Format8888UNorm);
+        auto descriptor = texture(Texels + entry * 0x100u, entry == 1u && key != 0u ? Format8888UInt : Format8888UNorm);
+        if (mixed && entry + 1u == TableEntries) descriptor[3] = 0xfacu | (ImageType3D << 28u);
         table.insert(table.end(), descriptor.begin(), descriptor.end());
         std::array<std::uint32_t, TextureWidth * 4u> texels{};
         texels.fill(0xffc08040u + entry * 0x10u);
@@ -234,7 +236,7 @@ struct Replay {
 };
 
 Replay replay(const std::filesystem::path& tool, const std::filesystem::path& root, const char* scenario,
-              const char* phase, std::uint32_t key, bool wait_manifest) {
+              const char* phase, std::uint32_t key, bool wait_manifest, bool mixed = false) {
     const auto directory = root / scenario;
     const auto run = directory / phase;
     std::filesystem::create_directories(directory / "app0" / "sce_sys");
@@ -244,7 +246,7 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
         param << "{\"titleId\":\"GHEAP0001\",\"appVersion\":\"01.00\"}\n";
         if (!param) throw std::runtime_error("could not write synthetic title metadata");
     }
-    makeCapture(run / "capture", key);
+    makeCapture(run / "capture", key, mixed);
     const auto log = run / "replay.log";
     const auto frames = run / "frames";
     const auto command = quote(tool) + " " + quote(run / "capture") + " --strict --no-synthesize --repeat 1 --cold-pipelines" +
@@ -321,6 +323,26 @@ int main(int argc, char** argv) {
                     served.log.find(PipelineLine) == std::string::npos,
                 "a new texture kind must be drawn by the generic heap form without building a stage or a pipeline",
                 served);
+
+        const auto mixed_seed = replay(tool, root, "mixed", "seed", 0, false, true);
+        require(mixed_seed.completed &&
+                    readFile(root / "mixed" / "_PipelineCache" / "GHEAP0001_01.00.kpm").find("/heap") != std::string::npos,
+                "a table that also holds a texture of another dimension must still record an exact image heap variant",
+                mixed_seed);
+        const auto mixed_control = replay(tool, root, "mixed-control", "run", 1, false, true);
+        require(mixed_control.completed && mixed_control.frame == control.frame,
+                "the exact variant must read the texture of another dimension as null and draw as without it",
+                mixed_control);
+        const auto mixed_served = replay(tool, root, "mixed", "uint", 1, true, true);
+        const auto mixed_first = mixed_served.log.find(FirstDraw);
+        require(mixed_served.completed && mixed_served.frame == mixed_control.frame,
+                "the generic heap form must draw a table holding a texture of another dimension as its exact variant does",
+                mixed_served);
+        require(mixed_first != std::string::npos && mixed_served.log.find(BuildLine, mixed_first) == std::string::npos &&
+                    mixed_served.log.find(PipelineLine) == std::string::npos,
+                "a table holding a texture of another dimension must be bound by the generic heap form without building "
+                "a stage or a pipeline",
+                mixed_served);
 
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
             std::filesystem::remove_all(root);
