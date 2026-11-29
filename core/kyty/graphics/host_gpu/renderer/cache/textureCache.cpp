@@ -4521,8 +4521,8 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 	EvictUnreadImages(used);
 	const auto collect = [&](bool allow_aggressive) KYTY_REQUIRES(m_lock) {
 		const bool critical   = used >= m_critical_gc_memory;
-		const bool pressured  = used >= m_pressure_gc_memory;
-		const bool aggressive = allow_aggressive && critical;
+		bool       pressured  = used >= m_pressure_gc_memory;
+		bool       aggressive = allow_aggressive && critical;
 		size_t deletions = aggressive ? 40 : pressured ? 20 : 10;
 		const auto cutoff = critical  ? m_gc_history.Cutoff<GcCriticalAge>(tick)
 		                  : pressured  ? m_gc_history.Cutoff<GcDownloadAge>(tick)
