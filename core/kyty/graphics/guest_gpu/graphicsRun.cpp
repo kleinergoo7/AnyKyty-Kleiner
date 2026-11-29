@@ -1719,11 +1719,12 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 bool CommandProcessor::TryDeferLabelWrite(uint64_t address, uint32_t bytes, uint64_t value,
                                           const GpuGuestWrite& write) {
 	if (m_pipeline == nullptr || (address & 3u) != 0 || !GuestRange {address, bytes}.Valid() ||
-	    (m_label_dependency_tick == 0 && m_label_write_sequence == 0 &&
-	     m_pipeline->FindPendingWrite(address, bytes) == nullptr &&
-	     !GetScheduler().HasPendingGuestOperations(address, bytes)) ||
 	    m_renderer.GetTextureCache().MayHoldImages(address, bytes) ||
 	    LibKernel::Memory::FindBackingPointer(address, bytes) == nullptr) {
+		return false;
+	}
+	const auto* writer = m_pipeline->FindPendingWrite(address, bytes);
+	if ((!writer || !writer->publication) && !GetScheduler().FindPendingLabel(address, bytes)) {
 		return false;
 	}
 	const auto dependency = m_label_dependency_tick;
