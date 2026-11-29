@@ -455,7 +455,7 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     target_link_libraries(kyty_shim_async_pipeline_waits_tests PRIVATE libSceAgcDriver libkernel libc)
     add_test(NAME kyty_shim_async_pipeline_waits COMMAND kyty_shim_async_pipeline_waits_tests)
     set_tests_properties(kyty_shim_async_pipeline_waits PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
-            ENVIRONMENT "KYTY_ASYNC_PIPELINES=1"
+            ENVIRONMENT "KYTY_ASYNC_PIPELINES=1;KYTY_STARTUP_WAIT_SECONDS=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_async_pipeline_waits: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFile.cpp)
     add_test_executable(kyty_shim_driver_cache_file_tests ${CMAKE_CURRENT_SOURCE_DIR}/DriverCacheFileMain.cpp)
