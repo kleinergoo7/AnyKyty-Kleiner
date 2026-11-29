@@ -1,4 +1,5 @@
 #include "TestVulkanDevice.h"
+#include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "common/threads.h"
@@ -590,6 +591,103 @@ bool CheckLocalMemoryTarget() {
 	       LocalMemoryBudget::Target(13 * GiB, 10 * GiB, size, std::nullopt) == 11776 * MiB;
 }
 
+PFN_vkGetPhysicalDeviceMemoryProperties2 g_spill_test_properties = nullptr;
+PFN_vkCreateBuffer g_spill_test_create = nullptr;
+PFN_vkAllocateMemory g_spill_test_allocate = nullptr;
+uint32_t g_spill_test_main_requests = 0;
+uint32_t g_spill_test_host_requests = 0;
+bool g_spill_test_reject = false;
+
+void VKAPI_CALL ReportTinyLocalBudget(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties2* properties) {
+	g_spill_test_properties(physical, properties);
+	for (auto* next = reinterpret_cast<VkBaseOutStructure*>(properties->pNext); next != nullptr; next = next->pNext) {
+		if (next->sType != VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT) continue;
+		auto* budget = reinterpret_cast<VkPhysicalDeviceMemoryBudgetPropertiesEXT*>(next);
+		for (uint32_t heap = 0; heap < properties->memoryProperties.memoryHeapCount; ++heap) {
+			if (properties->memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) {
+				budget->heapBudget[heap] = MiB;
+				budget->heapUsage[heap] = 0;
+			}
+		}
+	}
+}
+
+VkResult VKAPI_CALL CountMainBuffer(VkDevice device, const VkBufferCreateInfo* info,
+                                    const VkAllocationCallbacks* callbacks, VkBuffer* buffer) {
+	++g_spill_test_main_requests;
+	return g_spill_test_create(device, info, callbacks, buffer);
+}
+
+VkResult VKAPI_CALL CountSpillBuffer(VkDevice device, const VkBufferCreateInfo* info,
+                                     const VkAllocationCallbacks* callbacks, VkBuffer* buffer) {
+	++g_spill_test_host_requests;
+	return g_spill_test_create(device, info, callbacks, buffer);
+}
+
+VkResult VKAPI_CALL AllocateSpillTestMemory(VkDevice device, const VkMemoryAllocateInfo* info,
+                                            const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
+	if (g_spill_test_reject) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	return g_spill_test_allocate(device, info, callbacks, memory);
+}
+
+const char* CheckBufferBudgetPreflight(GraphicContext& graphics, CommandScheduler& scheduler, bool reject) {
+	g_spill_test_main_requests = 0;
+	g_spill_test_host_requests = 0;
+	g_spill_test_reject = reject;
+	g_spill_test_properties = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties2;
+	g_spill_test_create = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer;
+	g_spill_test_allocate = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory;
+	VmaVulkanFunctions main_functions {};
+	main_functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
+	main_functions.vkGetDeviceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	main_functions.vkGetPhysicalDeviceMemoryProperties2KHR = &ReportTinyLocalBudget;
+	main_functions.vkCreateBuffer = &CountMainBuffer;
+	main_functions.vkAllocateMemory = &AllocateSpillTestMemory;
+	auto host_functions = main_functions;
+	host_functions.vkCreateBuffer = &CountSpillBuffer;
+	GraphicContext fixture;
+	fixture.instance = graphics.instance;
+	fixture.physical_device = graphics.physical_device;
+	fixture.physical_device_properties = graphics.physical_device_properties;
+	fixture.physical_device_memory_properties = graphics.physical_device_memory_properties;
+	fixture.device = graphics.device;
+	fixture.queue_family = graphics.queue_family;
+	fixture.maintenance4_enabled = true;
+	fixture.memory_budget_ext_enabled = true;
+	VmaAllocatorCreateInfo create {};
+	create.instance = fixture.instance;
+	create.physicalDevice = fixture.physical_device;
+	create.device = fixture.device;
+	create.pVulkanFunctions = &main_functions;
+	create.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
+	create.flags = VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT | VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+	create.preferredLargeHeapBlockSize = 64 * MiB;
+	if (vmaCreateAllocator(&create, &fixture.allocator) != VK_SUCCESS) return "could not create the test allocator";
+	create.pVulkanFunctions = &host_functions;
+	if (vmaCreateAllocator(&create, &fixture.spill_allocator) != VK_SUCCESS) {
+		vmaDestroyAllocator(fixture.allocator);
+		return "could not create the test spill allocator";
+	}
+	bool refused = false;
+	bool local = false;
+	try {
+		const Common::SoftExitScope soft;
+		const Buffer probe(fixture, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 64 * MiB);
+		local = probe.IsDeviceLocal();
+	} catch (const Common::SoftExitError&) {
+		refused = true;
+	}
+	vmaDestroyAllocator(fixture.spill_allocator);
+	vmaDestroyAllocator(fixture.allocator);
+	if (reject) {
+		if (!refused || g_spill_test_main_requests != 1 || g_spill_test_host_requests != 2)
+			return "failed budget preflight retried the main allocator without its limit";
+	} else if (refused || local || g_spill_test_main_requests != 0 || g_spill_test_host_requests != 1) {
+		return "buffer allocation ignored the reported local budget";
+	}
+	return nullptr;
+}
+
 const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool acceleration_storage, bool spill_content) {
 	if (!CheckLocalMemoryTarget()) return "incorrect pressure target for shared device memory";
 	if (graphics.memory_budget_ext_enabled && graphics.GetLocalMemoryUsage().budget == 0) {
@@ -699,4 +797,36 @@ extern "C" int RunKytyVramBudgetTest(bool guest_eviction, bool wait_for_minute) 
 
 extern "C" int RunKytyTextureSpillContentTest() {
 	return RunVramTest(true, false, true);
+}
+
+extern "C" int RunKytyBufferBudgetPreflightTest() {
+	constexpr const char* Name = "kyty_shim_buffer_budget_preflight";
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* reason = gpu.Initialize(false, true, true)) {
+		const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
+		std::fprintf(stderr, "%s: %s\n", Name, reason);
+		return required ? 1 : 77;
+	}
+	auto& graphics = gpu.graphics;
+	if (!graphics.memory_budget_ext_enabled || !graphics.maintenance4_enabled ||
+	    graphics.NonDeviceLocalMemoryTypes() == 0) {
+		std::fprintf(stderr, "%s: skipped, memory budget, maintenance4 or host memory unavailable\n", Name);
+		return 77;
+	}
+	if (!graphics.CreateAllocator()) {
+		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", Name);
+		return 1;
+	}
+	RenderContext renderer(graphics);
+	for (const bool reject: {false, true}) {
+		if (const auto* failure = CheckBufferBudgetPreflight(graphics, renderer.GetCommandScheduler(), reject)) {
+			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+			return 1;
+		}
+	}
+	std::printf("%s: ok\n", Name);
+	return 0;
 }

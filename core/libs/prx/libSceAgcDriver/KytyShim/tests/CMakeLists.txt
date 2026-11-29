@@ -403,6 +403,9 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     target_link_libraries(kyty_shim_vram_budget_tests PRIVATE libSceAgcDriver libkernel libc)
     add_test(NAME kyty_shim_vram_budget COMMAND kyty_shim_vram_budget_tests)
     add_test(NAME kyty_shim_vram_budget_guest_eviction COMMAND kyty_shim_vram_budget_tests guest-eviction)
+    add_test(NAME kyty_shim_buffer_budget_preflight COMMAND kyty_shim_vram_budget_tests buffer-budget-preflight)
+    set_tests_properties(kyty_shim_buffer_budget_preflight PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0")
     add_test(NAME kyty_shim_texture_spill_content COMMAND kyty_shim_vram_budget_tests spill-content)
     set_tests_properties(kyty_shim_vram_budget kyty_shim_vram_budget_guest_eviction kyty_shim_texture_spill_content
             PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77 ENVIRONMENT "KYTY_GPU_PIPELINE=0")
