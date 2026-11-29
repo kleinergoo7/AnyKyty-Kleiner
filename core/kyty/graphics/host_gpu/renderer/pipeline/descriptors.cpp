@@ -1204,18 +1204,20 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	desc.candidate = candidate;
-	ImageId depth_source;
-	auto    id = table_candidate
-	                 ? texture_cache.FindImageSpeculative(desc, shader_conversion, &depth_source)
-	                 : texture_cache.FindImage(desc, shader_conversion);
+	ImageId     depth_source;
+	const char* refusal = "the texture cache declined it";
+	auto        id      = table_candidate
+	                          ? texture_cache.FindImageSpeculative(desc, shader_conversion, &depth_source, &refusal)
+	                          : texture_cache.FindImage(desc, shader_conversion);
 	if (!id && depth_source) {
 		id = texture_cache.FindDepthCopy(depth_source, desc.info);
 	}
 	if (!id) {
 		if (table_candidate) {
-			NoteNullImage("conversion declined", pixel_format, view_format);
+			NoteNullImage(refusal, pixel_format, view_format);
 			Common::HackNotice::Report("bindless table texture bound as null image",
-			                           "RenderExecutor::ResolveTexture (conversion declined)", 0, 0);
+			                           "RenderExecutor::ResolveTexture (texture cache declined)", 0, 0,
+			                           refusal);
 			return {id, nullptr, std::move(desc)};
 		}
 		return {.desc = std::move(desc), .layout = vk::ImageLayout::eGeneral};
