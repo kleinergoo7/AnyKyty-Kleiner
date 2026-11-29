@@ -3094,6 +3094,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
 		if (inserted || metadata->second.owner != id) {
+			metadata->second.clear_mask.reset();
 			ApplyPendingMetaClears(image.info, metadata->second);
 		} else {
 			DropPendingMetaClears(image.info.metadata.range.address, image.info.metadata.range.size);
