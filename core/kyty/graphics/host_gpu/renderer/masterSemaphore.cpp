@@ -306,7 +306,9 @@ void MasterSemaphore::Wait(uint64_t tick) {
 #else
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 #endif
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess) {
+		EXIT("vkWaitSemaphores failed: %s (%d)", vk::to_string(result).c_str(), static_cast<int>(result));
+	}
 	Refresh();
 }
 
