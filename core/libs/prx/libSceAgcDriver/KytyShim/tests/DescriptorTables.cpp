@@ -496,17 +496,30 @@ void CheckHeapDiscovery(GraphicContext& graphics, uint64_t address, uint64_t byt
 	const auto owner = HeapTexture(data + 0x20000u);
 	auto held = owner;
 	held.dwords[2] = 10u | (2u << 14u);
-	std::array values {dcc, owner, held};
+	auto written = owner;
+	const auto written_image =
+	    executor.ResolveTexture(IR::ImageHeapResource(root, IR::ImageHeapKind(root, written)), written).image_id;
+	Check(static_cast<bool>(written_image), "bind the owner before the heap admits it");
+	if (written_image) renderer.GetTextureCache().GetImage(written_image).MarkGpuModified();
+	const auto clean_owner = HeapTexture(data + 0x60000u);
+	auto clean_held = clean_owner;
+	clean_held.dwords[2] = 10u | (2u << 14u);
+	std::array values {dcc, owner, held, clean_owner, clean_held};
 	IR::ImageHeapView view;
 	heap.BeginDraw();
 	Check(heap.AcquireList({.owner = &values, .root = &root, .values = values}, view), "admit discovery list");
 	heap.Rebind(executor);
 	const auto dcc_image = ImageHeapTestAccess::BoundImage(heap, dcc);
-	Check(dcc_image && ImageHeapTestAccess::BoundImage(heap, owner) && !ImageHeapTestAccess::BoundImage(heap, held),
-	      "DCC and owner bind while the incompatible extent stays null");
+	Check(dcc_image && ImageHeapTestAccess::BoundImage(heap, owner) == written_image &&
+	          !ImageHeapTestAccess::BoundImage(heap, held),
+	      "DCC and owner bind while the extent held by the GPU-written owner stays null");
+	const auto clean_image = ImageHeapTestAccess::BoundImage(heap, clean_owner);
+	const auto clean_held_image = ImageHeapTestAccess::BoundImage(heap, clean_held);
+	Check(clean_image && clean_held_image && clean_image != clean_held_image,
+	      "an extent beside a clean owner binds its own image");
 	if (verify) {
 		Check(ImageHeapTestAccess::CanReuseDcc(heap), "exact DCC image with settled metadata");
-		Check(ImageHeapTestAccess::CanReuseHeld(heap), "an incompatible extent is held by the pinned image");
+		Check(ImageHeapTestAccess::CanReuseHeld(heap), "an incompatible extent is held by the GPU-written pinned image");
 	}
 	auto unrelated = HeapTexture(data + 0x30000u);
 	const auto binding = executor.ResolveTexture(IR::ImageHeapResource(root, IR::ImageHeapKind(root, unrelated)), unrelated);

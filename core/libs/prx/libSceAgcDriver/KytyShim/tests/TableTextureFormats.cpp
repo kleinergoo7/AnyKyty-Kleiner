@@ -3,7 +3,10 @@
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/guestMappingSpace.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -11,6 +14,7 @@
 #include "kernel/memory.h"
 #include "prx/libkernel/include/Api.hpp"
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -230,6 +234,84 @@ void Run(Fixture& fixture, const Scenario& scenario) {
 	}
 }
 
+void WriteGuest(Fixture& fixture, uint64_t address, uint64_t bytes, uint16_t seed) {
+	std::vector<uint16_t> words(bytes / sizeof(uint16_t));
+	for (size_t i = 0; i < words.size(); ++i) words[i] = static_cast<uint16_t>(seed + i * 7u);
+	Libs::LibKernel::Memory::WriteBacking(address, words.data(), bytes);
+	(void)fixture.renderer.InvalidateMemory(address, bytes);
+}
+
+std::vector<uint16_t> ReadImage(Fixture& fixture, ImageId id, uint32_t width, uint32_t height) {
+	auto&          textures  = fixture.renderer.GetTextureCache();
+	auto&          scheduler = fixture.renderer.GetCommandScheduler();
+	const uint64_t bytes     = static_cast<uint64_t>(width) * height * sizeof(uint16_t);
+	textures.UpdateImage(id);
+	Buffer readback(fixture.graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst,
+	                bytes);
+	const std::array region {vk::BufferImageCopy {0, 0, 0, {vk::ImageAspectFlagBits::eColor, 0, 0, 1}, {},
+	                                              vk::Extent3D {width, height, 1}}};
+	textures.GetImage(id).Download(region, readback.Handle(), 0, bytes);
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	readback.Invalidate(0, bytes);
+	std::vector<uint16_t> texels(static_cast<size_t>(width) * height);
+	std::memcpy(texels.data(), readback.Mapped().data(), bytes);
+	return texels;
+}
+
+void CheckHeldExtents(Fixture& fixture, const IR::ImageResource& root) {
+	for (const bool gpu_written: {false, true}) {
+		const Texture texture {.address = fixture.Region(), .format = Prospero::BufferFormat::k16UNorm};
+		auto          reference = texture;
+		reference.address       = fixture.Region();
+		auto other              = texture;
+		other.width             = 128u;
+		other.height            = 128u;
+		auto&      textures = fixture.renderer.GetTextureCache();
+		const auto held     = fixture.Resolve(Path::Exact, root, other);
+		Check(static_cast<bool>(held.image_id), "the heap image of another extent binds");
+		if (!held.image_id) continue;
+		const auto bytes = held.desc.info.data.size;
+		auto&      owner = textures.GetImage(held.image_id);
+		owner.heap_refs.store(1u, std::memory_order_relaxed);
+		fixture.held.push_back(held.image_id);
+		if (gpu_written) owner.MarkGpuModified();
+		WriteGuest(fixture, texture.address, bytes, 0x1234u);
+		const auto binding = fixture.Resolve(Path::HeapTable, root, texture);
+		if (g_verbose) {
+			std::printf("%s: R16Unorm beside a %s heap image of another extent, %s: %s\n", g_name,
+			            gpu_written ? "GPU-written" : "clean", PathName(Path::HeapTable),
+			            Show(fixture.Describe(binding)).c_str());
+		}
+		if (gpu_written) {
+			Check(!binding.image_id, "a GPU-written heap image of another extent still holds its address");
+			continue;
+		}
+		Check(binding.image_id && binding.image_id != held.image_id,
+		      "the texture binds its own image beside a clean heap image of another extent");
+		if (!binding.image_id) continue;
+		WriteGuest(fixture, reference.address, bytes, 0x1234u);
+		const auto exact = fixture.Resolve(Path::Exact, root, reference).image_id;
+		Check(static_cast<bool>(exact), "the reference texture binds");
+		if (!exact) continue;
+		const auto first = ReadImage(fixture, exact, texture.width, texture.height);
+		Check(ReadImage(fixture, binding.image_id, texture.width, texture.height) == first,
+		      "the coexisting texture holds the same texels as the exact path");
+		WriteGuest(fixture, texture.address, bytes, 0x9876u);
+		WriteGuest(fixture, reference.address, bytes, 0x9876u);
+		const auto again = fixture.Resolve(Path::HeapTable, root, texture);
+		const auto second_exact = fixture.Resolve(Path::Exact, root, reference).image_id;
+		Check(again.image_id && second_exact, "both textures bind again after the guest write");
+		if (!again.image_id || !second_exact) continue;
+		const auto second = ReadImage(fixture, second_exact, texture.width, texture.height);
+		Check(second != first, "the guest write changes the reference texels");
+		Check(ReadImage(fixture, again.image_id, texture.width, texture.height) == second,
+		      "the coexisting texture refreshes after the guest write");
+		Check(textures.GetImage(held.image_id).registered, "the heap image of another extent stays in place");
+	}
+}
+
 int Replay() {
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -304,7 +386,24 @@ int Replay() {
 	     texture({.address = base, .format = Prospero::BufferFormat::k16UNorm, .tile = Prospero::TileMode::kDepth}),
 	     target(vk::Format::eD16Unorm, Prospero::BufferFormat::k16UNorm, 2u, 1u)},
 	};
+	const auto heap_image = [](const IR::ImageResource& root, uint32_t width, uint32_t height) {
+		return [=](Fixture& fixture, const Texture& value) {
+			auto other   = value;
+			other.width  = width;
+			other.height = height;
+			const auto id = fixture.Resolve(Path::Exact, root, other).image_id;
+			if (!id) return;
+			fixture.renderer.GetTextureCache().GetImage(id).heap_refs.store(1u, std::memory_order_relaxed);
+			fixture.held.push_back(id);
+		};
+	};
+	scenarios.push_back({"R16Unorm beside a clean heap image of another extent", color,
+	                     texture({.address = base, .format = Prospero::BufferFormat::k16UNorm, .max_mip = 6}),
+	                     heap_image(color, 128u, 128u)});
 	if (bc) {
+		scenarios.push_back({"Bc1RgbaSrgbBlock beside a clean heap image of another extent", color,
+		                     texture({.address = base, .format = Prospero::BufferFormat::kBc1Srgb, .max_mip = 6}),
+		                     heap_image(color, 128u, 128u)});
 		scenarios.push_back({"Bc1RgbaSrgbBlock alone", color,
 		                     texture({.address = base, .format = Prospero::BufferFormat::kBc1Srgb, .max_mip = 6}), {}});
 		scenarios.push_back({"Bc1RgbaSrgbBlock over itself", color,
@@ -323,6 +422,7 @@ int Replay() {
 	{
 		Fixture fixture(gpu.graphics, base, bytes - (base - mapped));
 		for (const auto& scenario: scenarios) Run(fixture, scenario);
+		CheckHeldExtents(fixture, color);
 		for (const auto path: {Path::HeapTable, Path::PipelineTable}) {
 			const Texture deeper {.address = fixture.Region(),
 			                      .format  = Prospero::BufferFormat::k32Float,

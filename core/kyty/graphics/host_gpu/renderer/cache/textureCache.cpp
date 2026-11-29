@@ -2804,9 +2804,11 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 					       image->heap_refs.load(std::memory_order_relaxed) != 0u &&
 					       image->info.data.address == desc.info.data.address &&
 					       image->info.type == desc.info.type &&
-					       image->info.extent != desc.info.extent;
+					       image->info.extent != desc.info.extent &&
+					       (image->IsGpuModified() || image->binding.is_target ||
+					        image->binding.shader_write || image->usage.render_target);
 			    })) {
-				return refuse("a heap image of another extent holds its address");
+				return refuse("a GPU-written heap image of another extent holds its address");
 			}
 		} else if (block_alias) {
 			for (const auto candidate: candidates) {
