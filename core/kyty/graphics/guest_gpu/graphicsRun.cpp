@@ -1299,6 +1299,7 @@ bool CommandProcessor::WaitForLabelOnCpu() {
 	if (tick == scheduler.CurrentTick() && m_label_flush_tick != tick) {
 		m_label_flush_tick = tick;
 		EmitCallback([this, tick] {
+			KYTY_FRAME_STAGE(Label);
 			if (GetScheduler().CurrentTick() == tick) GetScheduler().Flush();
 		});
 	}
@@ -1318,7 +1319,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 		const auto label = scheduler.FindPendingLabel(address, bytes);
 		if (label && TestWaitRegMemValue(label->value, reference, mask, function) &&
 		    !buffers.HasGpuDirtyBytes(address, bytes) &&
-		    !m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes)) {
+		    !m_renderer.GetTextureCache().MayHoldImages(address, bytes)) {
 			scheduler.EndRendering();
 			const vk::MemoryBarrier2 barrier {
 			    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
@@ -1328,7 +1329,7 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 			};
 			CurrentBuffer().Handle().pipelineBarrier2(
 			    {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-			buffers.WriteWaitLabel(address, bytes, label->value);
+			buffers.NoteWaitLabel(address, bytes, label->tick);
 			probe->dependency_tick = std::max(probe->dependency_tick, label->tick);
 			probe->result.store(Result::Passed, std::memory_order_release);
 			m_pipeline->NotifyLabelProgress();
@@ -1521,6 +1522,7 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 		});
 		return;
 	}
+	if (!WaitForLabelOnCpu()) return;
 
 	auto*      dst      = reinterpret_cast<uint32_t*>(address);
 	const auto sequence = EmitCallback([this, dst, src, dw_num, write_one_address] {
@@ -2301,7 +2303,6 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			case Pm4::IT_CP_DMA:
 			case Pm4::IT_DMA_DATA:
 			case Pm4::IT_GET_LOD_STATS:
-			case Pm4::IT_WRITE_DATA:
 				if (!WaitForLabelOnCpu()) return;
 				break;
 			default: break;

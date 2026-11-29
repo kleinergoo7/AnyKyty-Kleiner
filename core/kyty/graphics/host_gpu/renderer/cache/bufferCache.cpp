@@ -1592,6 +1592,7 @@ void BufferCache::ImportGuestMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::PrepareFaultBuffer(bool may_write) {
+	MaterializeWaitLabels(0, UINT64_MAX);
 	m_fault_manager.PrepareFaultBuffer();
 	m_host_view->Publish();
 	m_host_view->NoteReach();
@@ -1900,6 +1901,9 @@ void BufferCache::RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffe
 }
 
 void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	if (!m_wait_labels.empty()) {
+		for (const auto& [address, bytes]: ranges) MaterializeWaitLabels(address, bytes);
+	}
 	if (m_span_copies.size() < ranges.size()) {
 		m_span_copies.resize(ranges.size());
 	}
@@ -2006,6 +2010,7 @@ void BufferCache::StreamGuestData(uint8_t* destination, uint64_t vaddr, uint64_t
 }
 
 std::optional<uint64_t> BufferCache::StreamGuestRange(uint64_t vaddr, uint64_t size) {
+	MaterializeWaitLabels(vaddr, size);
 	if (size == 0 || m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		return std::nullopt;
 	}
@@ -2034,6 +2039,7 @@ std::optional<uint64_t> BufferCache::StreamGuestRange(uint64_t vaddr, uint64_t s
 }
 
 std::optional<uint64_t> BufferCache::FindStreamCopy(uint64_t vaddr, uint64_t size) {
+	MaterializeWaitLabels(vaddr, size);
 	if (m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		return std::nullopt;
 	}
@@ -2092,6 +2098,7 @@ uint64_t BufferCache::StreamUpload(const void* data, uint64_t size, uint64_t ali
 std::pair<Buffer*, uint64_t> BufferCache::ObtainRange(uint64_t vaddr, uint64_t size, bool is_written,
                                                       bool is_texel_buffer, ObtainFrom from, HeapWriteSource writer) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()));
+	MaterializeWaitLabels(vaddr, size);
 	if (is_written) {
 		m_scheduler.Context().CollectHotPageWrites(vaddr, size);
 	}
@@ -2169,6 +2176,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t vaddr, uint64_t size, std::span<const GuestRange> writes) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()) || writes.empty());
+	MaterializeWaitLabels(vaddr, size);
 	if ((vaddr & 3u) != 0) {
 		return ObtainRange(vaddr, size, true, false, ObtainFrom::Any, HeapWriteSource::Shader);
 	}
@@ -2199,6 +2207,7 @@ bool BufferCache::PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size) {
 		                           fmt::format("0x{:x}, {} bytes", vaddr, size));
 		return false;
 	}
+	MaterializeWaitLabels(vaddr, size);
 	RequestRange(vaddr, size);
 	m_guest_mirror->NoteDevice(vaddr, size);
 	(void)SynchronizeRange(vaddr, size, false, false);
@@ -2394,9 +2403,38 @@ uint64_t BufferCache::WriteTicks::Latest(uint64_t begin, uint64_t end) const {
 	return cursor >= end ? latest : UINT64_MAX;
 }
 
-void BufferCache::WriteWaitLabel(uint64_t address, uint32_t bytes, uint64_t value) {
+void BufferCache::NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick) {
+	for (uint32_t offset = 0; offset < bytes; offset += sizeof(uint32_t)) {
+		m_wait_labels.insert_or_assign(address + offset, tick);
+	}
+}
+
+void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
+	if (m_wait_labels.empty() || bytes == 0) return;
+	const auto end = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
+	const auto begin = Common::AlignDown(address, sizeof(uint32_t));
+	for (;;) {
+		const auto it = m_wait_labels.lower_bound(begin);
+		if (it == m_wait_labels.end() || it->first >= end) return;
+		const auto word_address = it->first;
+		m_wait_labels.erase(it);
+		if (const auto label = m_scheduler.FindPendingLabel(word_address, sizeof(uint32_t))) {
+			WriteWaitLabel(word_address, static_cast<uint32_t>(label->value));
+		} else if (const auto tick = m_scheduler.PendingGuestTick(word_address, sizeof(uint32_t)); tick != 0) {
+			KYTY_FRAME_STAGE(Label);
+			m_scheduler.Wait(tick);
+			m_scheduler.WaitPriorityOperations(tick);
+			m_scheduler.PopPendingOperations();
+		}
+	}
+}
+
+void BufferCache::WriteWaitLabel(uint64_t address, uint32_t value) {
+	constexpr auto bytes = sizeof(value);
+	m_scheduler.Context().CollectHotPageWrites(address, bytes);
 	m_texture_cache.InvalidateMemoryFromGPU(address, bytes);
-	const auto [buffer, offset] = ObtainRange(address, bytes, true, true);
+	const auto [buffer, offset] = ObtainSynchronizedRange(address, bytes, true, true);
+	if (m_upload_batching) FlushUploadBatch();
 	m_texture_cache.ProtectPendingImageWriteBacks(address, bytes);
 	const auto source_offset = StreamUpload(&value, bytes, sizeof(uint32_t));
 	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, bytes);
@@ -2618,6 +2656,10 @@ void BufferCache::UnmarkPagesWithoutGpuBytes(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
+	if (!m_wait_labels.empty()) {
+		const auto oldest = m_scheduler.OldestPriorityTick();
+		std::erase_if(m_wait_labels, [oldest](const auto& word) { return word.second < oldest; });
+	}
 	if (m_mirror_dirty.empty() || !GuestGpu::IsGpuThread()) {
 		return;
 	}

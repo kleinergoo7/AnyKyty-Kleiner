@@ -2272,6 +2272,9 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
+	if (GuestGpu::IsGpuThread()) {
+		m_buffer_cache.MaterializeWaitLabels(desc.info.data.address, desc.info.data.size);
+	}
 	return FindImageImpl(desc, exact_format, false);
 }
 

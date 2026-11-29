@@ -588,10 +588,14 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 	return !m_priority_operations.empty() || m_priority_active_tick != 0;
 }
 
-bool CommandScheduler::PriorityOperationsPendingThrough(uint64_t tick) {
+uint64_t CommandScheduler::OldestPriorityTick() {
 	Common::ScopedLock lock(m_operation_mutex);
-	return (m_priority_active_tick != 0 && m_priority_active_tick <= tick) ||
-	       (!m_priority_operations.empty() && m_priority_operations.front().tick <= tick);
+	const uint64_t queued = m_priority_operations.empty() ? UINT64_MAX : m_priority_operations.front().tick;
+	return m_priority_active_tick != 0 ? std::min(queued, m_priority_active_tick) : queued;
+}
+
+bool CommandScheduler::PriorityOperationsPendingThrough(uint64_t tick) {
+	return OldestPriorityTick() <= tick;
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {

@@ -64,6 +64,7 @@ public:
 		uint64_t value;
 	};
 	[[nodiscard]] std::optional<PendingLabel> FindPendingLabel(uint64_t address, uint32_t size);
+	[[nodiscard]] uint64_t OldestPriorityTick();
 	[[nodiscard]] bool PriorityOperationsPendingThrough(uint64_t tick);
 	void DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
 	                            const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
