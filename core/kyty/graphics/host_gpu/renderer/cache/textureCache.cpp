@@ -4169,11 +4169,10 @@ bool TextureCache::CoversMeta(uint64_t address, uint64_t size) {
 	return FindMetaSlices({address, size}).meta != nullptr;
 }
 
-bool TextureCache::OverlapsOtherSurfaceMetaLocked(uint64_t address, uint64_t size) const {
+bool TextureCache::OverlapsSurfaceMetaLocked(uint64_t address, uint64_t size) const {
 	const uint64_t end   = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	auto           found = m_surface_metas.lower_bound(address);
-	const auto     next  = found != m_surface_metas.end() && found->first == address ? std::next(found) : found;
-	if (next != m_surface_metas.end() && next->first < end) {
+	if (found != m_surface_metas.end() && found->first < end) {
 		return true;
 	}
 	if (found == m_surface_metas.begin()) {
@@ -4195,7 +4194,7 @@ void TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value,
 		return;
 	}
 	Common::ScopedLock lock {m_lock};
-	if (OverlapsOtherSurfaceMetaLocked(address, size)) {
+	if (!m_surface_metas.contains(address) && OverlapsSurfaceMetaLocked(address, size)) {
 		return;
 	}
 	Common::ScopedLock pending {m_pending_meta_lock};
