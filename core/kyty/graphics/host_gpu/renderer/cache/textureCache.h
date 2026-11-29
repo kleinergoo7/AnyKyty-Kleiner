@@ -112,6 +112,7 @@ public:
 	[[nodiscard]] bool HasPendingHtileClear(ImageId id, const Image& image);
 	[[nodiscard]] bool ConsumeHtileClear(ImageId id, const ImageViewInfo& view);
 	void               NoteMetaFill(uint64_t address, uint64_t size, uint32_t value, bool in_memory);
+	void               DropPendingMetaClears(uint64_t address, uint64_t size);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void MapMemory(uint64_t address, uint64_t size);
@@ -421,7 +422,6 @@ private:
 	void                      ReleaseDepthFeedbackCopy(ImageId depth_id);
 	void                      FreeImage(ImageId id) KYTY_REQUIRES(m_lock);
 	void                      ApplyPendingMetaClears(const ImageInfo& info, MetaDataInfo& meta) KYTY_REQUIRES(m_lock);
-	void                      DropPendingMetaClears(uint64_t address, uint64_t size);
 	void                      DropPendingMetaClearsLocked(uint64_t address, uint64_t size)
 	    KYTY_REQUIRES(m_pending_meta_lock);
 	void                      UpdatePendingMetaBoundsLocked() KYTY_REQUIRES(m_pending_meta_lock);

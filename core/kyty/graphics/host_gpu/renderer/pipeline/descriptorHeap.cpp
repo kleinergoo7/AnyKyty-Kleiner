@@ -326,11 +326,13 @@ void DescriptorHeap::ReleasePersistent(vk::DescriptorSet set) {
 }
 
 void DescriptorHeap::TrimCompletedPools() {
-	if (m_pending_pools.size() < 2) {
+	++m_trims;
+	if (m_pending_pools.size() <= SparePools) {
 		return;
 	}
 	m_master_semaphore.Refresh();
-	while (m_pending_pools.size() > 1 && m_master_semaphore.IsFree(m_pending_pools[1].second)) {
+	while (m_pending_pools.size() > SparePools && m_master_semaphore.IsFree(m_pending_pools[SparePools].second) &&
+	       m_trims - m_pending_pools.front().first.retired_trim > SpareIdleTrims) {
 		MemoryTelemetry::Destroy(m_graphics.device, m_pending_pools.front().first.pool);
 		m_pending_pools.pop_front();
 	}
@@ -360,6 +362,7 @@ DescriptorHeap::LayoutSizes(vk::DescriptorSetLayout layout) {
 }
 
 void DescriptorHeap::RetireCurrentPool() {
+	m_current_pool.retired_trim = m_trims;
 	m_pending_pools.emplace_back(std::move(m_current_pool), m_master_semaphore.CurrentTick());
 	m_current_pool = {};
 }
