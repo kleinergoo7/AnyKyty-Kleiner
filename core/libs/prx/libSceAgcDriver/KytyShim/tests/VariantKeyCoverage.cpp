@@ -1114,9 +1114,9 @@ int main() {
 	}
 
 	{
-		constexpr uint64_t RecordBase = 0x200900000ull;
-		constexpr uint64_t RecordPtr  = 0x200901000ull;
-		constexpr uint64_t ElemBase   = 0x200910000ull;
+		static constexpr uint64_t RecordBase = 0x200900000ull;
+		static constexpr uint64_t RecordPtr  = 0x200901000ull;
+		static constexpr uint64_t ElemBase   = 0x200910000ull;
 		const auto run_record_fallback = [&](uint32_t elem_count, IR::ResourceSpecialization& out_spec) {
 			IR::ResourcePlan rec_plan;
 			rec_plan.stage                      = ShaderType::Compute;
