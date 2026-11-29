@@ -558,34 +558,37 @@ uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
 	return 0;
 }
 
+CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t address, uint64_t size) {
+	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	GuestWriteFence fence;
+	Common::ScopedLock lock(m_guest_writes_mutex);
+	for (const auto& write: m_guest_writes) {
+		if (write.begin >= end || address >= write.end) continue;
+		fence.id = write.id;
+		fence.tick = std::max(fence.tick, write.tick);
+		if (!write.priority) fence.regular_tick = std::max(fence.regular_tick, write.tick);
+	}
+	return fence;
+}
+
 void CommandScheduler::WaitGuestWrites(uint64_t address, uint64_t size) {
 	EXIT_IF(InDeferredOperation());
-	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
-	const auto overlaps = [address, end](const GuestWrite& write) {
-		return write.begin < end && address < write.end;
-	};
-	uint64_t last_id = 0;
-	uint64_t last_tick = 0;
-	uint64_t regular_tick = 0;
-	{
-		Common::ScopedLock lock(m_guest_writes_mutex);
-		for (const auto& write: m_guest_writes) {
-			if (!overlaps(write)) continue;
-			last_id = write.id;
-			last_tick = std::max(last_tick, write.tick);
-			if (!write.priority) regular_tick = std::max(regular_tick, write.tick);
-		}
-	}
-	if (last_id == 0) return;
-	if (last_tick == CurrentTick()) Flush();
-	if (regular_tick != 0) {
-		Wait(regular_tick);
+	const auto fence = PendingGuestWrites(address, size);
+	if (fence.id == 0) return;
+	if (fence.tick == CurrentTick()) Flush();
+	if (fence.regular_tick != 0) {
+		Wait(fence.regular_tick);
 		PopPendingOperations();
 	}
+	WaitGuestWritesUpTo(address, size, fence.id);
+}
+
+void CommandScheduler::WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint64_t id) {
+	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::UniqueLock lock(m_guest_writes_mutex);
 	m_guest_writes_changed.wait(lock.Native(), [&]() KYTY_REQUIRES(m_guest_writes_mutex) {
 		return std::ranges::none_of(m_guest_writes, [&](const GuestWrite& write) {
-			return write.id <= last_id && overlaps(write);
+			return write.id <= id && write.begin < end && address < write.end;
 		});
 	});
 }

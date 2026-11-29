@@ -258,11 +258,16 @@ struct AheadGuestWrites {
 		[[nodiscard]] bool Published(uint64_t executed) const {
 			return publication ? publication->load(std::memory_order_acquire) : sequence <= executed;
 		}
+		[[nodiscard]] bool Settled() const {
+			return publication && publication->load(std::memory_order_acquire);
+		}
 	};
 	static constexpr size_t   FilterBits = 12;
 	static constexpr uint64_t PageShift  = 12;
+	static constexpr size_t   SweepSize  = 256;
 	std::deque<Write>                              writes;
 	std::array<uint32_t, size_t {1} << FilterBits> filter {};
+	size_t                                         sequenced = 0;
 
 	static size_t Slot(uint64_t page) {
 		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> (64u - FilterBits));
@@ -283,7 +288,7 @@ struct AheadGuestWrites {
 	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size) const {
 		if (!MayTouch(address, size)) return false;
 		return std::ranges::any_of(writes, [address, size](const Write& write) {
-			return write.address < address + size && address < write.End();
+			return write.address < address + size && address < write.End() && !write.Settled();
 		});
 	}
 	[[nodiscard]] bool HasUnknown(uint64_t address, uint64_t size) const {
@@ -300,8 +305,9 @@ struct AheadGuestWrites {
 			const auto begin = std::max(address, write.address);
 			const auto end   = std::min(address + size, write.End());
 			if (begin >= end) continue;
-			if (!write.known) {
-				if (write.publication && write.publication->load(std::memory_order_acquire)) {
+			const bool settled = write.Settled();
+			if (!write.known || settled) {
+				if (settled) {
 					Libs::LibKernel::Memory::TryReadBacking(begin,
 					    static_cast<uint8_t*>(data) + (begin - address), end - begin);
 				}
@@ -4128,6 +4134,7 @@ void PipelineCache::NoteAheadGuestWrite(uint64_t sequence, const GpuGuestWrite& 
 		write.owned = std::make_shared<std::vector<uint32_t>>(guest.Words().begin(), guest.Words().end());
 	}
 	state.Count(write, 1);
+	if (!write.publication) state.sequenced++;
 }
 
 void PipelineCache::BeginAheadThread(uint32_t slot) {
@@ -4187,12 +4194,18 @@ void PipelineCache::SyncAheadWrites(uint64_t sequence) {
 
 void PipelineCache::RetireAheadGuestWrites(uint64_t executed) {
 	auto& state = t_ahead_guest_writes;
-	for (auto it = state.writes.rbegin(); it != state.writes.rend(); ++it) {
-		if (it->Published(executed)) it->sequence = 0;
-	}
-	std::erase_if(state.writes, [&state](const AheadGuestWrites::Write& write) {
-		if (write.sequence != 0) return false;
+	const auto retire = [&state](const AheadGuestWrites::Write& write) {
 		state.Count(write, -1);
+		if (!write.publication) state.sequenced--;
+	};
+	while (!state.writes.empty() && state.writes.front().Published(executed)) {
+		retire(state.writes.front());
+		state.writes.pop_front();
+	}
+	if (state.sequenced == 0 && state.writes.size() <= AheadGuestWrites::SweepSize) return;
+	std::erase_if(state.writes, [&](const AheadGuestWrites::Write& write) {
+		if (!write.Published(executed)) return false;
+		retire(write);
 		return true;
 	});
 }
