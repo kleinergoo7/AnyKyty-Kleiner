@@ -37,6 +37,7 @@ public:
 	static constexpr uint32_t MaxSampledImages      = 262144;
 	static constexpr uint32_t MaxRuntimeTableImages = 262144;
 	static constexpr size_t   SparePools            = 4;
+	static constexpr uint64_t SpareIdleTrims        = 120;
 
 private:
 	friend struct VramBudgetTestAccess;
@@ -52,6 +53,7 @@ private:
 	struct Pool {
 		vk::DescriptorPool                  pool = nullptr;
 		std::vector<vk::DescriptorPoolSize> sizes;
+		uint64_t                            retired_trim = 0;
 	};
 
 	[[nodiscard]] bool Allocate(vk::DescriptorSetLayout layout, Batch& batch);
@@ -74,6 +76,7 @@ private:
 	std::vector<vk::DescriptorPoolSize>                m_free;
 	uint32_t                                           m_free_sets = 0;
 	std::deque<std::pair<Pool, uint64_t>>              m_pending_pools;
+	uint64_t                                           m_trims = 0;
 	std::unordered_map<vk::DescriptorSet, vk::DescriptorPool> m_persistent_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Batch> m_sets;
 	std::unordered_map<vk::DescriptorSetLayout, std::vector<vk::DescriptorPoolSize>> m_layout_sizes;

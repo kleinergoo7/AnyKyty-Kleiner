@@ -277,6 +277,10 @@ const char* CheckDescriptorPoolRetirement(GraphicContext& graphics) {
 	signal.value = first;
 	EXIT_IF(graphics.device.signalSemaphore(&signal) != vk::Result::eSuccess);
 	heap.TrimCompletedPools();
+	const auto fresh = VramBudgetTestAccess::PendingDescriptorPools(heap);
+	for (uint64_t trim = 0; trim < DescriptorHeap::SpareIdleTrims; trim++) {
+		heap.TrimCompletedPools();
+	}
 	const auto partial = VramBudgetTestAccess::PendingDescriptorPools(heap);
 
 	signal.value = last;
@@ -287,6 +291,9 @@ const char* CheckDescriptorPoolRetirement(GraphicContext& graphics) {
 
 	if (pending.size() != Spare + 3 || in_flight != pending) {
 		return "descriptor trimming did not preserve pools awaiting GPU completion";
+	}
+	if (fresh != pending) {
+		return "descriptor trimming destroyed completed pools that were retired recently";
 	}
 	if (!std::ranges::equal(partial, std::span {pending}.subspan(2)) ||
 	    !std::ranges::equal(ready, std::span {pending}.subspan(3))) {
