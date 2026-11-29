@@ -4,6 +4,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include <algorithm>
@@ -292,7 +293,11 @@ namespace {
 Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, bool ahead, const uint8_t*& backing) {
 	constexpr uint64_t PageSize = 4096;
 	backing = nullptr;
-	if (!MayFaultOnGpuRead(address & ~(PageSize - 1), PageSize)) {
+	const auto page = address & ~(PageSize - 1);
+	if (!ahead && Graphics::PipelineCache::HasExecuteGuestWrite(page, PageSize)) {
+		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
+	}
+	if (!MayFaultOnGpuRead(page, PageSize)) {
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
 	}
 	if (!Graphics::GuestGpu::IsGpuThread()) {
@@ -305,6 +310,7 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 
 bool WalkerGuestRead(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing) {
 	if (ahead) return TryReadAroundGpuWritesAhead(address, &value, sizeof(value), backing);
+	if (Graphics::PipelineCache::ReadExecuteGuestWord(address, value)) return true;
 	return MayFaultOnGpuRead(address, sizeof(value)) && TryReadAroundGpuWrites(address, &value, sizeof(value));
 }
 

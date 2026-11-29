@@ -196,7 +196,7 @@ struct AheadWrites {
 	static constexpr size_t   FilterBits      = 12;
 	static constexpr uint64_t MaxFilterBlocks = 4096;
 	std::array<std::pair<uint64_t, uint64_t>, Capacity> ranges {};
-	std::array<uint16_t, size_t {1} << FilterBits>     filter {};
+	std::array<uint32_t, size_t {1} << FilterBits>     filter {};
 	uint32_t                                            wide = 0;
 	size_t                                              next = 0;
 
@@ -213,7 +213,7 @@ struct AheadWrites {
 		}
 		for (auto block = first; block <= last; block++) {
 			auto& count = filter[Slot(block)];
-			count       = static_cast<uint16_t>(count + delta);
+			count += delta;
 		}
 	}
 	[[nodiscard]] bool Has(uint64_t begin, uint64_t end) const {
@@ -245,16 +245,24 @@ AheadWrites& ThreadAheadWrites() {
 
 struct AheadGuestWrites {
 	struct Write {
-		uint64_t              sequence = 0;
-		uint64_t              address  = 0;
-		std::vector<uint32_t> dwords;
+		uint64_t sequence = 0;
+		uint64_t address = 0;
+		uint32_t bytes = 0;
+		std::array<uint32_t, 2> immediate {};
+		std::shared_ptr<const std::vector<uint32_t>> owned {};
+		std::shared_ptr<std::atomic_bool> publication {};
+		bool known = false;
 
-		[[nodiscard]] uint64_t End() const { return address + dwords.size() * sizeof(uint32_t); }
+		[[nodiscard]] uint64_t End() const { return address + bytes; }
+		[[nodiscard]] const uint32_t* Data() const { return owned ? owned->data() : immediate.data(); }
+		[[nodiscard]] bool Published(uint64_t executed) const {
+			return publication ? publication->load(std::memory_order_acquire) : sequence <= executed;
+		}
 	};
 	static constexpr size_t   FilterBits = 12;
 	static constexpr uint64_t PageShift  = 12;
 	std::deque<Write>                              writes;
-	std::array<uint16_t, size_t {1} << FilterBits> filter {};
+	std::array<uint32_t, size_t {1} << FilterBits> filter {};
 
 	static size_t Slot(uint64_t page) {
 		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> (64u - FilterBits));
@@ -262,7 +270,7 @@ struct AheadGuestWrites {
 	void Count(const Write& write, int delta) {
 		for (auto page = write.address >> PageShift; page <= (write.End() - 1) >> PageShift; page++) {
 			auto& count = filter[Slot(page)];
-			count       = static_cast<uint16_t>(count + delta);
+			count += delta;
 		}
 	}
 	[[nodiscard]] bool MayTouch(uint64_t address, uint64_t size) const {
@@ -272,6 +280,19 @@ struct AheadGuestWrites {
 		}
 		return false;
 	}
+	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size) const {
+		if (!MayTouch(address, size)) return false;
+		return std::ranges::any_of(writes, [address, size](const Write& write) {
+			return write.address < address + size && address < write.End();
+		});
+	}
+	[[nodiscard]] bool HasUnknown(uint64_t address, uint64_t size) const {
+		if (!MayTouch(address, size)) return false;
+		return std::ranges::any_of(writes, [address, size](const Write& write) {
+			return !write.known && write.address < address + size && address < write.End() &&
+			       (!write.publication || !write.publication->load(std::memory_order_acquire));
+		});
+	}
 	bool Apply(uint64_t address, void* data, uint64_t size) const {
 		if (!MayTouch(address, size)) return false;
 		bool applied = false;
@@ -279,8 +300,15 @@ struct AheadGuestWrites {
 			const auto begin = std::max(address, write.address);
 			const auto end   = std::min(address + size, write.End());
 			if (begin >= end) continue;
+			if (!write.known) {
+				if (write.publication && write.publication->load(std::memory_order_acquire)) {
+					Libs::LibKernel::Memory::TryReadBacking(begin,
+					    static_cast<uint8_t*>(data) + (begin - address), end - begin);
+				}
+				continue;
+			}
 			std::memcpy(static_cast<uint8_t*>(data) + (begin - address),
-			            reinterpret_cast<const uint8_t*>(write.dwords.data()) + (begin - write.address),
+			            reinterpret_cast<const uint8_t*>(write.Data()) + (begin - write.address),
 			            end - begin);
 			applied = true;
 		}
@@ -289,13 +317,36 @@ struct AheadGuestWrites {
 };
 thread_local AheadGuestWrites t_ahead_guest_writes;
 
+thread_local CommandScheduler* t_execute_scheduler = nullptr;
+thread_local bool t_ahead_unknown_write = false;
+thread_local bool t_ahead_unread_load = false;
+
+bool WaitUnknownGuestWrites(uint64_t address, uint64_t size) {
+	if (!t_ahead_guest_writes.HasUnknown(address, size)) return true;
+	if (t_execute_scheduler == nullptr) {
+		t_ahead_unknown_write = true;
+		return false;
+	}
+	t_execute_scheduler->WaitGuestWrites(address, size);
+	return true;
+}
+
 bool AheadPendingWrite(uint64_t address, uint32_t& value) {
 	auto& state = t_ahead_guest_writes;
-	if (!state.MayTouch(address, sizeof(value))) return false;
+	if (!state.MayTouch(address, sizeof(value)) || !WaitUnknownGuestWrites(address, sizeof(value))) return false;
 	if (!Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value))) value = 0;
 	return state.Apply(address, &value, sizeof(value));
 }
-thread_local bool t_ahead_unread_load = false;
+
+bool ReadOrderedShaderState(void*, uint64_t address, void* data, uint64_t size) {
+	WaitUnknownGuestWrites(address, size);
+	if (!Libs::LibKernel::Memory::MayFaultOnGpuRead(address, size) ||
+	    !Libs::LibKernel::Memory::TryReadAroundGpuWrites(address, data, size)) {
+		std::memcpy(data, reinterpret_cast<const void*>(address), size);
+	}
+	t_ahead_guest_writes.Apply(address, data, size);
+	return true;
+}
 
 struct GpuProducedBounds {
 	static constexpr size_t                     Capacity = 64;
@@ -428,6 +479,13 @@ thread_local bool t_ahead_missing    = false;
 
 bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t> values) {
 	const auto* heap = static_cast<const ShaderRecompiler::IR::ImageHeapSource*>(userdata);
+	if (t_execute_scheduler && t_ahead_guest_writes.MayTouch(address, values.size_bytes())) {
+		WaitUnknownGuestWrites(address, values.size_bytes());
+		if (Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes())) {
+			t_ahead_guest_writes.Apply(address, values.data(), values.size_bytes());
+			return true;
+		}
+	}
 	if (heap != nullptr && heap->ReadFallback(address, values)) return true;
 #if defined(ANYPS5_KYTY)
 	if (ProgramLock::Enabled()) {
@@ -522,6 +580,10 @@ void GuestReadLog::Append(uint64_t address, const void* data, uint32_t size, boo
 
 bool GuestReadLog::Read(uint64_t address, void* data, uint64_t size, bool strict) {
 	if (size == 0 || size > UINT32_MAX) {
+		Fail(AheadRefusal::Read);
+		return false;
+	}
+	if (!WaitUnknownGuestWrites(address, size)) {
 		Fail(AheadRefusal::Read);
 		return false;
 	}
@@ -759,6 +821,10 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 #endif
 			continue;
 		}
+		if (t_ahead_guest_writes.Overlaps(load.address, bytes)) {
+			ReadOrderedShaderState(nullptr, load.address, values, bytes);
+			continue;
+		}
 		const bool around =
 		    page.owned &&
 		    (page.backing != nullptr ? Libs::LibKernel::Memory::TryReadAroundGpuWritesOnPage(
@@ -779,10 +845,7 @@ void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnap
 }
 
 void GuestReadLog::ReadNow(const Entry& entry, uint8_t* bytes) const {
-	if (!Libs::LibKernel::Memory::MayFaultOnGpuRead(entry.address, entry.size) ||
-	    !Libs::LibKernel::Memory::TryReadAroundGpuWrites(entry.address, bytes, entry.size)) {
-		std::memcpy(bytes, reinterpret_cast<const void*>(entry.address), entry.size);
-	}
+	ReadOrderedShaderState(nullptr, entry.address, bytes, entry.size);
 }
 
 bool GuestReadLog::ZeroTestHolds(const Entry& entry) const {
@@ -1007,6 +1070,19 @@ bool GuestReadLog::StillValid() const {
 		if (entry.zero_test) {
 			if (!ZeroTestHolds(entry)) {
 				m_stale = entry.around ? StaleRead::AroundGpuWrite : StaleRead::ZeroTest;
+				return false;
+			}
+			continue;
+		}
+		if (t_ahead_guest_writes.Overlaps(entry.address, entry.size)) {
+			bool equal = true;
+			for (uint32_t done = 0; equal && done < entry.size; done += buffer.size()) {
+				const auto size = std::min<uint64_t>(entry.size - done, buffer.size());
+				ReadOrderedShaderState(nullptr, entry.address + done, buffer.data(), size);
+				equal = std::memcmp(buffer.data(), recorded + done, size) == 0;
+			}
+			if (!equal && (entry.strict || !refreshable(entry))) {
+				m_stale = entry.strict ? StaleRead::Strict : StaleRead::CpuWrite;
 				return false;
 			}
 			continue;
@@ -2460,7 +2536,8 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		SyncAheadWrites(AheadWritesSequence());
 	}
 #endif
-	const ShaderGuestReaderScope reader(ahead != nullptr ? ReadAheadShaderState : nullptr,
+	const ShaderGuestReaderScope reader(ahead != nullptr ? ReadAheadShaderState
+	                                   : !t_ahead_guest_writes.writes.empty() ? ReadOrderedShaderState : nullptr,
 	                                    ahead != nullptr ? &ahead->reads : nullptr);
 	std::array<ShaderParams, 3> vertex_params;
 	if (tess_active) {
@@ -2939,6 +3016,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	}
 	runtime.runtime_stride = RuntimeStride(key.stage, params.hash);
 	t_ahead_unread_load = false;
+	t_ahead_unknown_write = false;
 #if defined(ANYPS5_KYTY)
 	runtime.defer_flat_loads  = true;
 	runtime.note_around_loads = true;
@@ -2949,7 +3027,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	    ? ShaderRecompiler::IR::MaterializeGenericGraphics(program->resource_plan, runtime, resources,
 	                                                       specialization, generic->specialization)
 	    : ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources, specialization);
-	if (!materialized) {
+	if (!materialized || t_ahead_unknown_write) {
 		ahead.reads.Fail(AheadRefusal::Materialize);
 		return nullptr;
 	}
@@ -4033,19 +4111,21 @@ const ShaderModule* PipelineCache::GetLanePairsComputeProgramQueued(const HW::Co
 	                               false, true);
 }
 
-void PipelineCache::NoteAheadGuestWrite(uint64_t sequence, uint64_t address,
-                                        std::span<const uint32_t> data, bool one_address) {
-	if (address == 0 || data.empty()) {
-		return;
-	}
-	auto& state    = t_ahead_guest_writes;
-	auto& write    = state.writes.emplace_back();
+void PipelineCache::NoteAheadGuestWrite(uint64_t sequence, const GpuGuestWrite& guest) {
+	if (guest.address == 0 || guest.bytes == 0) return;
+	auto& state = t_ahead_guest_writes;
+	auto& write = state.writes.emplace_back();
 	write.sequence = sequence;
-	write.address  = address;
-	if (one_address) {
-		write.dwords.assign(1, data.back());
-	} else {
-		write.dwords.assign(data.begin(), data.end());
+	write.address = guest.address;
+	write.bytes = guest.bytes;
+	write.publication = guest.publication;
+	write.known = guest.known;
+	if (guest.owned) {
+		write.owned = guest.owned;
+	} else if (write.known && guest.bytes <= sizeof(write.immediate)) {
+		std::memcpy(write.immediate.data(), guest.Words().data(), guest.bytes);
+	} else if (write.known) {
+		write.owned = std::make_shared<std::vector<uint32_t>>(guest.Words().begin(), guest.Words().end());
 	}
 	state.Count(write, 1);
 }
@@ -4056,11 +4136,20 @@ void PipelineCache::BeginAheadThread(uint32_t slot) {
 }
 
 #if defined(ANYPS5_KYTY)
+bool PipelineCache::HasExecuteGuestWrite(uint64_t address, uint64_t size) {
+	return t_execute_scheduler != nullptr && t_ahead_guest_writes.MayTouch(address, size);
+}
+
+bool PipelineCache::ReadExecuteGuestWord(uint64_t address, uint32_t& value) {
+	return t_execute_scheduler != nullptr && AheadPendingWrite(address, value);
+}
+
 bool PipelineCache::NarrowProgramLock() {
 	return ProgramLock::Narrow();
 }
 
-void PipelineCache::BeginExecuteThread() {
+void PipelineCache::BeginExecuteThread(CommandScheduler& scheduler) {
+	t_execute_scheduler = &scheduler;
 	static std::atomic_flag claimed;
 	if (!ProgramLock::Narrow() || claimed.test_and_set(std::memory_order_relaxed)) {
 		return;
@@ -4098,10 +4187,14 @@ void PipelineCache::SyncAheadWrites(uint64_t sequence) {
 
 void PipelineCache::RetireAheadGuestWrites(uint64_t executed) {
 	auto& state = t_ahead_guest_writes;
-	while (!state.writes.empty() && state.writes.front().sequence <= executed) {
-		state.Count(state.writes.front(), -1);
-		state.writes.pop_front();
+	for (auto it = state.writes.rbegin(); it != state.writes.rend(); ++it) {
+		if (it->Published(executed)) it->sequence = 0;
 	}
+	std::erase_if(state.writes, [&state](const AheadGuestWrites::Write& write) {
+		if (write.sequence != 0) return false;
+		state.Count(write, -1);
+		return true;
+	});
 }
 
 const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShaderInfo& regs,

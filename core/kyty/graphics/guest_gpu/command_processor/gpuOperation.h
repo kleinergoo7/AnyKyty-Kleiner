@@ -5,7 +5,12 @@
 #include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <span>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -67,10 +72,18 @@ enum class GpuWriteSource : uint8_t { Other, ReleaseMem, WriteData, DmaData, Clo
 enum class GuestMemoryEffects : uint8_t { Unknown, Tracked };
 
 struct GpuGuestWrite {
-	uint64_t        address     = 0;
-	const uint32_t* data        = nullptr;
-	uint32_t        dwords      = 0;
-	bool            one_address = false;
+	uint64_t address = 0;
+	uint32_t bytes = 0;
+	const uint32_t* data = nullptr;
+	std::array<uint32_t, 2> immediate {};
+	std::shared_ptr<const std::vector<uint32_t>> owned {};
+	std::shared_ptr<std::atomic_bool> publication {};
+	bool known = false;
+
+	[[nodiscard]] std::span<const uint32_t> Words() const {
+		if (!known) return {};
+		return {owned ? owned->data() : data ? data : immediate.data(), bytes / sizeof(uint32_t)};
+	}
 };
 
 using GpuCallback = Common::InlineFunction<96>;

@@ -314,7 +314,7 @@ uint64_t GuestGpu::OrderedSequence(uint64_t begin, uint64_t end) {
 	uint64_t needed = m_cp_ordered;
 	for (size_t i = 0; i < m_pending_count; i++) {
 		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
-		if (write.address < end && begin < write.address + write.size) {
+		if (write.address < end && begin < write.address + write.size && !IsPublished(write)) {
 			needed = std::max(needed, write.sequence);
 		}
 	}
@@ -519,7 +519,8 @@ const GuestGpu::GuestWrite* GuestGpu::FindPendingWrite(uint64_t address, uint64_
 }
 
 void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value,
-                              std::shared_ptr<std::atomic_bool> publication, GpuWriteSource source) {
+                              std::shared_ptr<std::atomic_bool> publication, GpuWriteSource source,
+                              std::shared_ptr<const std::vector<uint32_t>> owned) {
 	ForgetPublishedWrites();
 	GuestWrite write {.sequence = sequence, .address = address, .size = size,
 	                 .queue = m_current_queue, .source = source, .publication = std::move(publication)};
@@ -536,7 +537,10 @@ void GuestGpu::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size
 			ForgetPublishedWrites();
 		}
 	}
-	if (value != nullptr && size <= sizeof(write.value)) {
+	if (owned) {
+		write.known = true;
+		write.owned = std::move(owned);
+	} else if (value != nullptr && size <= sizeof(write.value)) {
 		write.known = true;
 		std::memcpy(write.value, value, size);
 	}
@@ -550,7 +554,7 @@ void GuestGpu::ReadDecisionMemory(const volatile void* address, void* value, siz
 	if (const auto* write = FindPendingWrite(reinterpret_cast<uint64_t>(address), size)) {
 		const auto begin = reinterpret_cast<uint64_t>(address);
 		if (write->known && write->address <= begin && begin + size <= write->address + write->size) {
-			std::memcpy(value, write->value + (begin - write->address), size);
+			std::memcpy(value, write->Bytes() + (begin - write->address), size);
 			NoteOrderedSequence(write->sequence);
 			return;
 		}
@@ -576,7 +580,7 @@ void GuestGpu::ExecutionThread() {
 	g_gpu_thread    = true;
 	g_executing_gpu = this;
 #if defined(ANYPS5_KYTY)
-	PipelineCache::BeginExecuteThread();
+	PipelineCache::BeginExecuteThread(m_renderer.GetCommandScheduler());
 #endif
 	constexpr uint32_t NotifyInterval = 16;
 	uint32_t           unnotified     = 0;
@@ -605,7 +609,14 @@ void GuestGpu::ExecutionThread() {
 			const auto* next = operations.TryPeek();
 			operation->stream_in_place = next != nullptr && !IsDrawOperation(next->kind);
 		}
+		if (operation->kind != GpuOperationKind::Callback) {
+			PipelineCache::RetireAheadGuestWrites(m_executed.Load());
+		}
 		operation->processor->Execute(*operation);
+		if (operation->guest_write.publication &&
+		    !operation->guest_write.publication->load(std::memory_order_acquire)) {
+			PipelineCache::NoteAheadGuestWrite(operation->sequence, operation->guest_write);
+		}
 		const auto sequence = operation->sequence;
 		operation.reset();
 		m_executed.Publish(sequence);
@@ -656,12 +667,7 @@ void GuestGpu::ResolveThread() {
 		}
 		KYTY_FRAME_STAGE(Resolve);
 		if (operation->kind == GpuOperationKind::Callback) {
-			const auto& write = operation->guest_write;
-			if (write.dwords != 0 && write.data != nullptr) {
-				PipelineCache::NoteAheadGuestWrite(operation->sequence, write.address,
-				                                   std::span(write.data, write.dwords),
-				                                   write.one_address);
-			}
+			PipelineCache::NoteAheadGuestWrite(operation->sequence, operation->guest_write);
 		} else {
 			PipelineCache::RetireAheadGuestWrites(m_executed.Load());
 		}
@@ -1111,11 +1117,12 @@ uint64_t CommandProcessor::Emit(GpuOperation&& operation) {
 
 void CommandProcessor::NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
                                       const void* value, std::shared_ptr<std::atomic_bool> publication,
-                                      GpuWriteSource source) {
+                                      GpuWriteSource source,
+                                      std::shared_ptr<const std::vector<uint32_t>> owned) {
 	YieldIfWaitedOn(address, size);
 	if (m_interrupt_event_id == 0 && size != 0 && Scout::Running()) Scout::NoteWrite(reinterpret_cast<const void*>(address), static_cast<uint32_t>(std::min<uint64_t>(size, UINT32_MAX)));
 	if (m_pipeline != nullptr && size != 0) {
-		m_pipeline->NoteGuestWrite(sequence, address, size, value, std::move(publication), source);
+		m_pipeline->NoteGuestWrite(sequence, address, size, value, std::move(publication), source, std::move(owned));
 	}
 }
 
@@ -1499,7 +1506,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		if (writer && writer->known && writer->address <= address &&
 		    address + bytes <= writer->address + writer->size) {
 			uint64_t value = 0;
-			std::memcpy(&value, writer->value + (address - writer->address), bytes);
+			std::memcpy(&value, writer->Bytes() + (address - writer->address), bytes);
 			const bool passed = TestWaitRegMemValue(value, reference, mask, function);
 			if (count_instruction && wait) {
 				Common::FrameProfile::Count(passed ? Counter::CpWaitKnownTrue : Counter::CpWaitKnownFalse);
@@ -1694,48 +1701,51 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 		return;
 	}
 	auto* dst = reinterpret_cast<uint32_t*>(address);
-	const uint64_t bytes = uint64_t {dw_num} * sizeof(uint32_t);
-	const GpuGuestWrite write {.address = address, .data = src, .dwords = dw_num,
-	                           .one_address = write_one_address};
-	if (dw_num <= 2 && (!write_one_address || dw_num == 1)) {
-		uint64_t value = 0;
-		CopyFromGuest(&value, src, bytes);
-		if (TryDeferLabelWrite(address, static_cast<uint32_t>(bytes), value, write)) return;
-	}
+	const uint32_t bytes = (write_one_address ? 1u : dw_num) * sizeof(uint32_t);
+	const auto* data = write_one_address ? src + dw_num - 1 : src;
+	const GpuGuestWrite write {.address = address, .bytes = bytes, .data = data, .known = true};
+	if (TryDeferLabelWrite(write, GpuWriteSource::WriteData)) return;
 	if (!WaitForLabelOnCpu(true)) return;
 
 	const auto sequence = EmitCallback([this, dst, src, dw_num, write_one_address] {
 		ExecuteWriteData(dst, src, dw_num, write_one_address);
 	}, write, GuestMemoryEffects::Tracked);
-	if (write_one_address) {
-		NoteGuestWrite(sequence, reinterpret_cast<uint64_t>(dst), sizeof(uint32_t),
-		               src + dw_num - 1, {}, GpuWriteSource::WriteData);
-	} else {
-		NoteGuestWrite(sequence, reinterpret_cast<uint64_t>(dst),
-		               uint64_t {dw_num} * sizeof(uint32_t), src, {}, GpuWriteSource::WriteData);
-	}
+	NoteGuestWrite(sequence, address, bytes, data, {}, GpuWriteSource::WriteData);
 }
 
-bool CommandProcessor::TryDeferLabelWrite(uint64_t address, uint32_t bytes, uint64_t value,
-                                          const GpuGuestWrite& write) {
-	if (m_pipeline == nullptr || (address & 3u) != 0 || !GuestRange {address, bytes}.Valid() ||
+bool CommandProcessor::TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word) {
+	const auto [address, bytes] = std::pair {write.address, write.bytes};
+	if (m_pipeline == nullptr || ((address | bytes) & 3u) != 0 || !GuestRange {address, bytes}.Valid() ||
+	    (m_label_dependency_tick == 0 && m_label_write_sequence == 0 &&
+	     m_pipeline->FindPendingWrite(address, bytes) == nullptr &&
+	     !GetScheduler().HasPendingGuestOperations(address, bytes)) ||
 	    m_renderer.GetTextureCache().MayHoldImages(address, bytes) ||
 	    LibKernel::Memory::FindBackingPointer(address, bytes) == nullptr) {
 		return false;
 	}
-	const auto* writer = m_pipeline->FindPendingWrite(address, bytes);
-	if ((!writer || !writer->publication) && !GetScheduler().FindPendingLabel(address, bytes)) {
-		return false;
+
+	if (bytes > sizeof(write.immediate)) {
+		auto words = std::make_shared<std::vector<uint32_t>>(bytes / sizeof(uint32_t), write.immediate[0]);
+		if (!repeat_word) CopyFromGuest(words->data(), write.data, bytes);
+		write.owned = std::move(words);
+	} else if (repeat_word) {
+		write.immediate[1] = write.immediate[0];
+	} else {
+		CopyFromGuest(write.immediate.data(), write.data, bytes);
 	}
+	write.data = nullptr;
+	write.publication = std::make_shared<std::atomic_bool>(false);
 	const auto dependency = m_label_dependency_tick;
 	const auto sequence = m_pipeline->NextSequence();
 	m_label_write_sequence = sequence;
-	const auto publication = std::make_shared<std::atomic_bool>(false);
-	EmitCallback([this, address, bytes, value, dependency, sequence, publication, dma = write.dwords == 0] {
+	EmitCallback([this, address, bytes, immediate = write.immediate, owned = write.owned,
+	              publication = write.publication, dependency, sequence, source] {
+		const auto* data = owned ? owned->data() : immediate.data();
 		auto& scheduler = GetScheduler();
 		auto& buffers = m_renderer.GetBufferCache();
 		auto& textures = m_renderer.GetTextureCache();
 		auto* dst = reinterpret_cast<uint32_t*>(address);
+		const bool dma = source == GpuWriteSource::DmaData;
 		uint64_t tick = 0;
 		if (buffers.HasGpuDirtyBytes(address, bytes) || textures.MayHoldImages(address, bytes) ||
 		    (dma && textures.IsMeta(address))) {
@@ -1749,24 +1759,22 @@ bool CommandProcessor::TryDeferLabelWrite(uint64_t address, uint32_t bytes, uint
 				scheduler.WaitPriorityOperations(required);
 			}
 			if (dma) {
-				ExecuteDmaData(false, address, 2, false, value, bytes);
+				ExecuteDmaData(false, address, 2, false, immediate[0], bytes);
 			} else {
-				std::array<uint32_t, 2> words;
-				std::memcpy(words.data(), &value, bytes);
-				ExecuteWriteData(dst, words.data(), bytes / sizeof(uint32_t), false);
+				ExecuteWriteData(dst, data, bytes / sizeof(uint32_t), false);
 			}
 			publication->store(true, std::memory_order_release);
 		} else {
 			tick = scheduler.CurrentTick();
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 			using Producer = CommandScheduler::LabelProducer;
-			scheduler.DeferLabelWrite([this, dst, value, bytes, publication] {
-				m_renderer.WriteFromCompletion(dst, &value, bytes);
-				g_deferred_labels.fetch_sub(1, std::memory_order_release);
+			scheduler.DeferLabelWrite([this, dst, bytes, immediate, owned, publication] {
+				m_renderer.WriteFromCompletion(dst, owned ? owned->data() : immediate.data(), bytes);
 				publication->store(true, std::memory_order_release);
+				g_deferred_labels.fetch_sub(1, std::memory_order_release);
 				m_pipeline->NotifyLabelProgress();
-			}, address, bytes, value, dma ? Producer::DmaData : Producer::WriteData);
-			if (dma) textures.NoteMetaFill(address, bytes, static_cast<uint32_t>(value), false);
+			}, address, std::span(data, bytes / sizeof(uint32_t)), dma ? Producer::DmaData : Producer::WriteData);
+			if (dma) textures.NoteMetaFill(address, bytes, immediate[0], false);
 			buffers.NoteWaitLabel(address, bytes, tick);
 			Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelDeferredWrite);
 		}
@@ -1774,8 +1782,7 @@ bool CommandProcessor::TryDeferLabelWrite(uint64_t address, uint32_t bytes, uint
 		m_label_write_recorded.store(sequence, std::memory_order_release);
 		m_pipeline->NotifyLabelProgress();
 	}, write, GuestMemoryEffects::Tracked);
-	NoteGuestWrite(sequence, address, bytes, &value, publication,
-	               write.dwords == 0 ? GpuWriteSource::DmaData : GpuWriteSource::WriteData);
+	NoteGuestWrite(sequence, address, bytes, write.Words().data(), write.publication, source, write.owned);
 	return true;
 }
 
@@ -1806,15 +1813,21 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 		     num_bytes);
 	}
 	const bool valid = GuestRange {dst_address, num_bytes}.Valid();
-	if ((!valid || LibKernel::Memory::MayFaultOnGpuRead(dst_address, num_bytes) ||
-	     m_renderer.GetTextureCache().MayHoldImages(dst_address, num_bytes)) && !WaitForLabelOnCpu()) {
-		return;
-	}
 	const auto publication = m_pipeline != nullptr ? std::make_shared<std::atomic_bool>(false) : nullptr;
-	const auto sequence = EmitCallback([this, dst_address, num_bytes, valid, publication] {
+	const auto dependency = m_label_dependency_tick;
+	const auto sequence = m_pipeline != nullptr ? m_pipeline->NextSequence() : 0;
+	if (publication) m_label_write_sequence = sequence;
+	EmitCallback([this, dst_address, num_bytes, valid, publication, dependency, sequence] {
 		auto& scheduler = GetScheduler();
 		auto& buffers = m_renderer.GetBufferCache();
 		auto* address = reinterpret_cast<void*>(dst_address);
+		const auto record = [this, sequence](uint64_t tick) {
+			if (sequence != 0) {
+				m_label_write_tick.store(tick, std::memory_order_relaxed);
+				m_label_write_recorded.store(sequence, std::memory_order_release);
+				m_pipeline->NotifyLabelProgress();
+			}
+		};
 		const auto done = [this, publication] {
 			if (publication) {
 				publication->store(true, std::memory_order_release);
@@ -1822,30 +1835,39 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 			}
 		};
 		if (valid && !buffers.HasGpuDirtyBytes(dst_address, num_bytes) &&
-		    !m_renderer.GetTextureCache().MayHoldImages(dst_address, num_bytes)) {
-			if (!buffers.IsRegionGpuModified(dst_address, num_bytes)) {
-				m_renderer.PrepareGpuWrite(address, num_bytes);
-			}
+		    !m_renderer.GetTextureCache().MayHoldImages(dst_address, num_bytes) &&
+		    LibKernel::Memory::FindBackingPointer(dst_address, num_bytes) != nullptr) {
 			g_deferred_labels.fetch_add(1, std::memory_order_relaxed);
 			scheduler.DeferPriorityOperation([this, address, num_bytes, done] {
 				const auto value = Sync::ReadReferenceClock();
 				m_renderer.WriteFromCompletion(address, &value, num_bytes);
-				g_deferred_labels.fetch_sub(1, std::memory_order_release);
 				done();
+				g_deferred_labels.fetch_sub(1, std::memory_order_release);
 			}, dst_address, num_bytes);
 			buffers.NoteWaitLabel(dst_address, num_bytes, scheduler.CurrentTick());
-			KYTY_FRAME_STAGE(Eop);
-			scheduler.Flush();
+			record(scheduler.CurrentTick());
+			if (m_pipeline == nullptr) {
+				KYTY_FRAME_STAGE(Eop);
+				scheduler.Flush();
+			}
 			return;
+		}
+		const auto required = std::max(dependency, m_label_write_tick.load(std::memory_order_relaxed));
+		if (required != 0) {
+			scheduler.Wait(required);
+			scheduler.WaitPriorityOperations(required);
 		}
 #if defined(ANYPS5_KYTY)
 		SettlePendingLabels(scheduler, dst_address, num_bytes);
 #endif
 		const auto value = Sync::ReadReferenceClock();
+		m_renderer.PrepareGpuWrite(address, num_bytes);
 		std::memcpy(address, &value, num_bytes);
 		LibKernel::Memory::NoteEmulatorWrite(dst_address, num_bytes);
 		done();
-	}, {}, GuestMemoryEffects::Tracked);
+		record(0);
+	}, {.address = dst_address, .bytes = num_bytes, .publication = publication},
+	   GuestMemoryEffects::Tracked);
 	NoteGuestWrite(sequence, dst_address, num_bytes, nullptr, publication, GpuWriteSource::Clock);
 }
 
@@ -1881,9 +1903,10 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 			EXIT("unsupported dmaData GDS-to-GDS copy\n");
 		}
 	}
-	if (!dst_gds && src_sel == 2 && num_bytes == sizeof(uint32_t) &&
-	    TryDeferLabelWrite(dst_address_or_offset, num_bytes,
-	                       static_cast<uint32_t>(src_address_or_offset_or_immediate), {})) {
+	if (!dst_gds && src_sel == 2 &&
+	    TryDeferLabelWrite({.address = dst_address_or_offset, .bytes = num_bytes,
+	                        .immediate = {static_cast<uint32_t>(src_address_or_offset_or_immediate)},
+	                        .known = true}, GpuWriteSource::DmaData, true)) {
 		return;
 	}
 	if (!WaitForLabelOnCpu()) return;
@@ -2364,11 +2387,9 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 }
 
 static void CompletePendingGuestWrites(CommandScheduler& scheduler, uint64_t address, uint64_t bytes) {
-	if (const auto tick = scheduler.PendingGuestTick(address, bytes); tick != 0) {
+	if (scheduler.HasPendingGuestOperations(address, bytes)) {
 		KYTY_FRAME_STAGE(Sync);
-		scheduler.Wait(tick);
-		scheduler.WaitPriorityOperations(tick);
-		scheduler.PopPendingOperations();
+		scheduler.WaitGuestWrites(address, bytes);
 	}
 }
 
@@ -2418,6 +2439,14 @@ const uint32_t* CommandProcessor::StageIndirectRegisters(uint32_t opcode, const 
 		m_indirect_packet[2] = static_cast<uint32_t>(staged >> 32u);
 		return m_indirect_packet.data();
 	};
+	if (const auto* write = m_pipeline->FindPendingWrite(address, bytes);
+	    write && write->known && write->address <= address && address + bytes <= write->address + write->size) {
+		m_indirect_stage.resize(bytes / sizeof(uint32_t));
+		std::memcpy(m_indirect_stage.data(), write->Bytes() + (address - write->address), bytes);
+		m_pipeline->NoteOrderedSequence(write->sequence);
+		BufferCache::NoteStagedCommandProcessorRead();
+		return staged_packet(m_indirect_stage.data());
+	}
 	auto& read = g_current_execution->m_register_read;
 	if (read && std::equal(read->packet.begin(), read->packet.end(), packet)) {
 		return m_pipeline->m_executed.Load() >= read->sequence ? staged_packet(read->words.data()) : nullptr;
@@ -3650,10 +3679,18 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	if (data_sel == 3) Common::FrameProfile::Count(Counter::LabelsReleasedClock);
 	const auto publication = m_pipeline != nullptr && data_sel != 0
 	                             ? std::make_shared<std::atomic_bool>(false) : nullptr;
+	const auto destination = reinterpret_cast<uint64_t>(address);
+	GpuGuestWrite write {.address = destination, .publication = publication};
+	if (data_sel >= 1 && data_sel <= 3) {
+		write.bytes = data_sel == 1 ? sizeof(uint32_t) : sizeof(uint64_t);
+		write.known = data_sel != 3;
+		std::memcpy(write.immediate.data(), &data, write.bytes);
+	} else if (data_sel == 5) {
+		write.bytes = (static_cast<uint32_t>(data) >> 16u) * sizeof(uint32_t);
+	}
 	const auto sequence = EmitCallback([=, this] {
 		ExecuteReleaseMem(data_sel, interrupt, address, data, interrupt_context_id, publication);
-	}, {}, GuestMemoryEffects::Tracked);
-	const auto destination = reinterpret_cast<uint64_t>(address);
+	}, write, GuestMemoryEffects::Tracked);
 	switch (data_sel) {
 		case 1: {
 			const auto value = static_cast<uint32_t>(data);

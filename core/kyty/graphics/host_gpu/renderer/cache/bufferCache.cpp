@@ -568,6 +568,13 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	const auto publication_size = guest_fault && size == 1
+	                                  ? std::max<uint64_t>(size, g_readback_replay.load_size) : size;
+	if (m_scheduler.HasPendingGuestOperations(vaddr, publication_size)) {
+		m_scheduler.Context().GetGpu().SendReadbackCommandSync([this, vaddr, publication_size] {
+			m_scheduler.WaitGuestWrites(vaddr, publication_size);
+		});
+	}
 	if (!GuestGpu::IsGpuThread()) {
 		ReadMemoryAsync(vaddr, size, is_write, guest_fault);
 		return;
@@ -2425,9 +2432,7 @@ void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
 			if (tick == m_scheduler.CurrentTick()) {
 				Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitPending);
 			}
-			m_scheduler.Wait(tick);
-			m_scheduler.WaitPriorityOperations(tick);
-			m_scheduler.PopPendingOperations();
+			m_scheduler.WaitGuestWrites(word_address, sizeof(uint32_t));
 		}
 	}
 }
