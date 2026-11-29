@@ -532,6 +532,9 @@ public:
 			}
 			done++;
 		}
+		m_orphans = std::count_if(m_index.nested.begin(), m_index.nested.end(), [&](const auto& entry) {
+			return !m_consumed.contains(std::get<1>(entry));
+		});
 		const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 		Finish();
 		if (Legacy()) {
@@ -1444,6 +1447,30 @@ void CheckIntegrityFixtures(const Trace& original, const Index& index, const std
 		Require(driver.Run() != 0, "strict replay accepted an unpublished trace tail");
 	}
 	std::filesystem::remove(tail_path, error);
+
+	words.assign(original.words, original.words + original.count);
+	const auto orphan_at = words.size();
+	words.insert(words.end(), original.words + offset, original.words + offset + view.total);
+	record = words.data() + orphan_at;
+	record[2] = index.max_seq + 1;
+	record[3] = index.max_seq + 2;
+	uint64_t orphan_hash = 0x6A09E667F3BCC908ull;
+	for (size_t at = 1; at < view.total; ++at) orphan_hash = (orphan_hash ^ record[at]) * 0x100000001B3ull;
+	const auto orphan_check = (orphan_hash ^ (orphan_hash >> 32) ^ (orphan_hash >> 16)) & 0xFFFFu;
+	record[0] = (record[0] & 0x0000FFFFFFFFFFFFull) | (orphan_check << 48);
+	words[6] = words.size() * sizeof(uint64_t);
+	const auto orphan_path = root / "orphan-nested.bin";
+	WriteTraceWords(orphan_path, words);
+	{
+		const auto orphan = MapTrace(orphan_path);
+		const auto scanned = Scan(orphan, false);
+		Require(orphan.complete && scanned.skipped == 0 && scanned.stop == UINT64_MAX &&
+		        scanned.nested.size() == index.nested.size() + 1,
+		        "orphan nested fixture is not a valid contiguous trace");
+		Driver driver(orphan, scanned, nullptr, false, UINT64_MAX, true);
+		Require(driver.Run() != 0, "strict replay accepted a nested call without its parent");
+	}
+	std::filesystem::remove(orphan_path, error);
 }
 
 void SetTracePath(const std::filesystem::path& value) {

@@ -271,18 +271,18 @@ void EnsureDriverMemory() {
     std::call_once(once, MapDriverMemory);
 }
 
-void StopGpu() {
+bool StopGpu() {
     auto& s = state();
     JoinPrestart(false);
     std::unique_lock gate(s.gate, std::defer_lock);
     const bool exclusive = gate.try_lock_for(StopGateTimeout);
     s.stopped.store(true, std::memory_order_release);
     std::lock_guard start(s.startMutex);
-    if (s.renderer.load(std::memory_order_acquire) == nullptr) return;
+    if (s.renderer.load(std::memory_order_acquire) == nullptr) return true;
     if (!exclusive) {
         std::fprintf(stderr, "[kyty] GPU shutdown: a submission was still inside the GPU 2 s into the shutdown; leaving the Kyty GPU running until the process exits\n");
         std::fflush(stderr);
-        return;
+        return false;
     }
     std::exception_ptr failure;
     auto* renderer = s.renderer.load(std::memory_order_acquire);
@@ -295,6 +295,7 @@ void StopGpu() {
     });
     thread.join();
     if (failure) std::rethrow_exception(failure);
+    return true;
 }
 
 void ReportPrestartFailure() {
@@ -314,13 +315,18 @@ void ReportPrestartFailure() {
 }
 
 void StopGpuAtExit() {
+    bool stopped = false;
     try {
-        StopGpu();
+        stopped = StopGpu();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[kyty] GPU shutdown failed: %s\n", error.what());
         std::fflush(stderr);
+    } catch (...) {
+        std::fputs("[kyty] GPU shutdown failed\n", stderr);
+        std::fflush(stderr);
     }
     ReportPrestartFailure();
+    if (!stopped) Libs::Graphics::TrackerTrace::MarkIncomplete();
     Libs::Graphics::TrackerTrace::Finalize();
 }
 

@@ -15,6 +15,7 @@
 #include <cwchar>
 #include <limits>
 #include <string>
+#include <thread>
 
 #if defined(ANYPS5_KYTY_TRACKER_TRACE)
 #if defined(__linux__)
@@ -59,7 +60,10 @@ struct Writer {
 	std::atomic<uint64_t>  mapped {0};
 	std::atomic<uint32_t>  mapping_lock {0};
 	std::atomic<bool>      full {false};
+	std::atomic<bool>      closing {false};
 	std::atomic<bool>      finalized {false};
+	std::atomic<uint64_t>  active {0};
+	std::atomic<uint64_t>  live_operations {0};
 	std::atomic<uint64_t>  seq {0};
 	std::atomic<RoleQuery> roles {nullptr};
 };
@@ -194,19 +198,30 @@ uint64_t* Reserve(size_t words) noexcept {
 		return nullptr;
 	}
 #endif
-	if (g_writer.finalized.load(std::memory_order_acquire) || g_writer.full.load(std::memory_order_relaxed)) {
+	if (g_writer.finalized.load(std::memory_order_seq_cst) || g_writer.full.load(std::memory_order_relaxed)) {
+		return nullptr;
+	}
+	g_writer.active.fetch_add(1, std::memory_order_seq_cst);
+	if (g_writer.finalized.load(std::memory_order_seq_cst) || g_writer.full.load(std::memory_order_acquire)) {
+		g_writer.active.fetch_sub(1, std::memory_order_seq_cst);
 		return nullptr;
 	}
 	const auto bytes  = static_cast<uint64_t>(words) * 8;
 	const auto offset = g_writer.reserved.fetch_add(bytes, std::memory_order_relaxed);
 	if (offset > g_writer.limit || bytes > g_writer.limit - offset) {
 		g_writer.full.store(true, std::memory_order_release);
+		g_writer.active.fetch_sub(1, std::memory_order_seq_cst);
 		return nullptr;
 	}
 	if (!MapUpTo(offset + bytes)) {
+		g_writer.active.fetch_sub(1, std::memory_order_seq_cst);
 		return nullptr;
 	}
-	if (g_writer.finalized.load(std::memory_order_acquire)) return nullptr;
+	if (g_writer.finalized.load(std::memory_order_seq_cst)) {
+		g_writer.full.store(true, std::memory_order_seq_cst);
+		g_writer.active.fetch_sub(1, std::memory_order_seq_cst);
+		return nullptr;
+	}
 	return reinterpret_cast<uint64_t*>(g_writer.base + offset);
 }
 
@@ -220,6 +235,7 @@ void Publish(uint64_t* record, Op op, size_t args, size_t results, size_t total)
 	                        (static_cast<uint64_t>(results) << 20) | (static_cast<uint64_t>(total) << 24) |
 	                        (check << 48);
 	__atomic_store_n(record, header, __ATOMIC_RELEASE);
+	g_writer.active.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 void Announce() noexcept {
@@ -291,9 +307,23 @@ void WriteStandalone(Ev kind, const uint64_t* words, size_t count) noexcept {
 }
 
 void FinalizeWriter() noexcept {
-	if (g_writer.base == nullptr || g_writer.finalized.exchange(true, std::memory_order_acq_rel)) return;
+	if (g_writer.base == nullptr || g_writer.closing.exchange(true, std::memory_order_seq_cst)) return;
+	const auto deadline = Common::SteadyNs() + 250'000'000ull;
+	while (g_writer.live_operations.load(std::memory_order_seq_cst) != 0 && Common::SteadyNs() < deadline) {
+		std::this_thread::yield();
+	}
+	const bool operations_left = g_writer.live_operations.load(std::memory_order_seq_cst) != 0;
+	g_writer.finalized.store(true, std::memory_order_seq_cst);
 	g_enabled = false;
-	g_writer.full.store(true, std::memory_order_release);
+	while (!operations_left && g_writer.active.load(std::memory_order_seq_cst) != 0 && Common::SteadyNs() < deadline) {
+		std::this_thread::yield();
+	}
+	const bool lost = g_writer.full.load(std::memory_order_seq_cst);
+	g_writer.full.store(true, std::memory_order_seq_cst);
+	if (operations_left || g_writer.active.load(std::memory_order_seq_cst) != 0 || lost) {
+		std::fputs("[kyty-tracker-trace] incomplete capture at shutdown: trace stays unfinalized\n", stderr);
+		return;
+	}
 	const auto used = std::min(g_writer.reserved.load(std::memory_order_acquire),
 	                           g_writer.mapped.load(std::memory_order_acquire));
 	__atomic_store_n(reinterpret_cast<uint64_t*>(g_writer.base) + 6, used, __ATOMIC_RELEASE);
@@ -402,6 +432,7 @@ bool Init() {
 	header[5] = Common::SteadyNs();
 	header[6] = 0;
 	header[7] = limit;
+	g_writer.active.fetch_sub(1, std::memory_order_seq_cst);
 	std::atexit(Finalize);
 	std::fprintf(stderr, "[kyty-tracker-trace] recording every memory tracker call into %s (at most %llu MiB)\n",
 	             path_for_log.c_str(), static_cast<unsigned long long>(limit >> 20));
@@ -414,6 +445,10 @@ const bool g_initialized = [] {
 	return initialized;
 }();
 
+}
+
+void MarkIncomplete() noexcept {
+	g_writer.full.store(true, std::memory_order_release);
 }
 
 void Finalize() noexcept {
@@ -440,11 +475,22 @@ void Event(Ev kind, const uint64_t* words, size_t count) noexcept {
 	}
 	#endif
 	auto& state = t_state;
-	if (!state.announced) {
-		Announce();
-	}
 	if (state.current == nullptr) {
+		if (g_writer.closing.load(std::memory_order_seq_cst)) {
+			g_writer.full.store(true, std::memory_order_seq_cst);
+			return;
+		}
+		g_writer.live_operations.fetch_add(1, std::memory_order_seq_cst);
+		if (g_writer.closing.load(std::memory_order_seq_cst)) {
+			g_writer.full.store(true, std::memory_order_seq_cst);
+			g_writer.live_operations.fetch_sub(1, std::memory_order_seq_cst);
+			return;
+		}
+		if (!state.announced) {
+			Announce();
+		}
 		WriteStandalone(kind, words, count);
+		g_writer.live_operations.fetch_sub(1, std::memory_order_seq_cst);
 		return;
 	}
 	auto* events = Events();
@@ -470,7 +516,21 @@ void Call::Begin(Op op, const uint64_t* args, size_t count) noexcept {
 		return;
 	}
 	#endif
+	if (g_writer.closing.load(std::memory_order_seq_cst)) {
+		g_writer.full.store(true, std::memory_order_seq_cst);
+		return;
+	}
 	if (g_writer.full.load(std::memory_order_relaxed)) {
+		return;
+	}
+	g_writer.live_operations.fetch_add(1, std::memory_order_seq_cst);
+	if (g_writer.closing.load(std::memory_order_seq_cst)) {
+		g_writer.full.store(true, std::memory_order_seq_cst);
+		g_writer.live_operations.fetch_sub(1, std::memory_order_seq_cst);
+		return;
+	}
+	if (g_writer.full.load(std::memory_order_acquire)) {
+		g_writer.live_operations.fetch_sub(1, std::memory_order_seq_cst);
 		return;
 	}
 	auto& state = t_state;
@@ -535,6 +595,7 @@ void Call::End() noexcept {
 		state.overflow = false;
 	}
 	m_active = false;
+	g_writer.live_operations.fetch_sub(1, std::memory_order_seq_cst);
 }
 
 void Call::CloseWindow(Callback kind, uint64_t begin) noexcept {

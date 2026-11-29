@@ -107,6 +107,7 @@ inline std::atomic<bool> g_enabled {false};
 }
 
 void SetRoleQuery(RoleQuery query) noexcept;
+void MarkIncomplete() noexcept;
 void Finalize() noexcept;
 [[nodiscard]] uint64_t CurrentSeq() noexcept;
 void Event(Ev kind, const uint64_t* words, size_t count) noexcept;
@@ -245,6 +246,7 @@ private:
 
 [[nodiscard]] inline constexpr bool Enabled() noexcept { return false; }
 inline void SetRoleQuery(RoleQuery) noexcept {}
+inline void MarkIncomplete() noexcept {}
 inline void Finalize() noexcept {}
 [[nodiscard]] inline constexpr uint64_t CurrentSeq() noexcept { return 0; }
 template <typename... Args>
