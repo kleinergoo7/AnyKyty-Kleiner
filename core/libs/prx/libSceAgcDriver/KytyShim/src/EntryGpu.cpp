@@ -340,6 +340,14 @@ const bool g_tracker_trace_shutdown_registered = [] {
     LibcRegisterShutdown_nid_postfix(&Libs::Graphics::TrackerTrace::Finalize);
     return true;
 }();
+#elif !defined(ANYPS5_KYTY_TRACKER_TRACE)
+const bool g_tracker_trace_unavailable_reported = [] {
+    if (const char* value = std::getenv("KYTY_TRACKER_TRACE"); value != nullptr && value[0] != '\0') {
+        std::fputs("[kyty-tracker-trace] KYTY_TRACKER_TRACE requires an instrumented build\n", stderr);
+        std::fflush(stderr);
+    }
+    return true;
+}();
 #endif
 
 std::uint32_t* AcquireFlipSlot() {

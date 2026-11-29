@@ -631,19 +631,6 @@ void FaultScope::Leave() noexcept {
 	t_state.fault_depth--;
 }
 
-#else
-
-namespace {
-
-const bool g_initialized = [] {
-	if (const char* value = std::getenv("KYTY_TRACKER_TRACE"); value != nullptr && value[0] != '\0') {
-		std::fprintf(stderr, "[kyty-tracker-trace] KYTY_TRACKER_TRACE requires an instrumented build\n");
-	}
-	return false;
-}();
-
-}
-
 #endif
 
 }
