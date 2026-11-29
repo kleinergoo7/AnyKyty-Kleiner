@@ -580,10 +580,18 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 	}
 	const auto publication_size = guest_fault && size == 1
 	                                  ? std::max<uint64_t>(size, g_readback_replay.load_size) : size;
-	if (m_scheduler.HasPendingGuestOperations(vaddr, publication_size)) {
-		m_scheduler.Context().GetGpu().SendReadbackCommandSync([this, vaddr, publication_size] {
-			m_scheduler.WaitGuestWrites(vaddr, publication_size);
-		});
+	if (const auto fence = m_scheduler.PendingGuestWrites(vaddr, publication_size); fence.id != 0) {
+		auto& gpu = m_scheduler.Context().GetGpu();
+		if (fence.regular_tick != 0 || GuestGpu::IsGpuThread() ||
+		    (fence.tick >= m_scheduler.CurrentTick() && !gpu.PostReadbackCommand([this, tick = fence.tick] {
+			    if (tick >= m_scheduler.CurrentTick()) m_scheduler.Flush();
+		    }))) {
+			gpu.SendReadbackCommandSync([this, vaddr, publication_size] {
+				m_scheduler.WaitGuestWrites(vaddr, publication_size);
+			});
+		} else {
+			m_scheduler.WaitGuestWritesUpTo(vaddr, publication_size, fence.id);
+		}
 	}
 	if (!GuestGpu::IsGpuThread()) {
 		ReadMemoryAsync(vaddr, size, is_write, guest_fault);

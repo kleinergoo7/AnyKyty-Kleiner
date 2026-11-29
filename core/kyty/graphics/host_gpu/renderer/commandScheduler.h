@@ -55,7 +55,14 @@ public:
 	[[nodiscard]] uint64_t PendingGuestTick(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasPendingGuestOperations(uint64_t address, uint64_t size);
 	void               WaitPriorityOperations(uint64_t tick);
+	struct GuestWriteFence {
+		uint64_t id = 0;
+		uint64_t tick = 0;
+		uint64_t regular_tick = 0;
+	};
+	[[nodiscard]] GuestWriteFence PendingGuestWrites(uint64_t address, uint64_t size);
 	void               WaitGuestWrites(uint64_t address, uint64_t size);
+	void               WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint64_t id);
 	void DeferOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
 	                    uint64_t size = UINT64_MAX);
 	void DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
