@@ -1527,7 +1527,10 @@ RenderExecutor::ResolveTableElement(TableResolution&                            
 		return element;
 	}
 	const auto set_epoch = texture_cache.ImageSetEpoch();
-	if (!inserted && !element.volatile_dcc) {
+	const bool settled =
+	    !element.volatile_dcc ||
+	    texture_cache.ColorClearSettled(element.texture.desc, element.clear_memo);
+	if (!inserted && settled) {
 		if (element.permanent ||
 		    (element.checked_epoch == set_epoch && element.backing_epoch == backing_epoch)) {
 			return element;
@@ -1570,7 +1573,9 @@ RenderExecutor::ResolveTableElement(TableResolution&                            
 	} else if (!ShaderRecompiler::IR::ImageTableSlotCompatible(table.root, value)) {
 		element.permanent = true;
 	} else {
-		element.range = examined;
+		element.range             = examined;
+		element.backing_checkable = examined.Valid();
+		element.backing_readable  = element.backing_checkable && TableElementBackingReadable(element);
 	}
 	return element;
 }
