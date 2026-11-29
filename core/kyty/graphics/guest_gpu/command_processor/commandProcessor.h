@@ -71,10 +71,12 @@ private:
 		uint64_t dependency_tick = 0;
 		bool flushed = false;
 		bool counted_shader = false;
-		std::chrono::steady_clock::time_point started;
 		std::chrono::steady_clock::time_point host_retry;
 	};
 	std::shared_ptr<WaitProbe> m_wait_probe;
+	std::chrono::steady_clock::time_point m_suspend_started {};
+	uint32_t m_current_opcode = 0;
+	bool m_compare_counted = false;
 	struct RegisterRead {
 		std::array<uint32_t, 5> packet;
 		std::vector<uint32_t> words;
@@ -206,6 +208,7 @@ public:
 private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
+	static void ResumePm4(Pm4Execution& execution);
 	void RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick);
 	void SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe);
 	bool WaitForLabelOnCpu(bool write_data = false);
@@ -220,10 +223,12 @@ private:
 	[[nodiscard]] GpuRegisterState SnapshotState(uint64_t sequence);
 	uint64_t                   Emit(GpuOperation&& operation);
 	uint64_t                   EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write = {},
+	                                         GuestMemoryEffects effects = GuestMemoryEffects::Unknown,
 	                                         std::source_location origin = std::source_location::current());
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
 	                    const void* value = nullptr,
-	                    std::shared_ptr<std::atomic_bool> publication = {});
+	                    std::shared_ptr<std::atomic_bool> publication = {},
+	                    GpuWriteSource source = GpuWriteSource::Other);
 
 	void BindState(const GpuRegisterState& state);
 

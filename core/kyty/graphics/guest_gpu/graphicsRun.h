@@ -60,7 +60,7 @@ public:
 	[[nodiscard]] uint64_t NextSequence() const noexcept { return m_emitted + 1; }
 	uint64_t               EmitOperation(GpuOperation&& operation);
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value,
-	                    std::shared_ptr<std::atomic_bool> publication);
+	                    std::shared_ptr<std::atomic_bool> publication, GpuWriteSource source);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
 	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
 	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
@@ -187,6 +187,7 @@ private:
 		uint64_t address  = 0;
 		uint64_t size     = 0;
 		uint32_t queue    = 0;
+		GpuWriteSource source = GpuWriteSource::Other;
 		std::shared_ptr<std::atomic_bool> publication;
 		bool     known    = false;
 		uint8_t  value[8] = {};
@@ -201,6 +202,7 @@ private:
 	uint64_t                        m_table_ticket_next = 0;
 	Common::ProgressCounter         m_executed;
 	uint64_t                        m_emitted = 0;
+	uint64_t                        m_untracked_guest_write = 0;
 	static constexpr size_t PendingWriteCapacity = 16384;
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
 	size_t                        m_pending_first = 0;

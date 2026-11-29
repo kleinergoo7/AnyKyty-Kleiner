@@ -1554,6 +1554,7 @@ if(WIN32)
             kyty_shim_cross_queue_dma_wait kyty_shim_cross_queue_generated_command_buffer kyty_shim_cross_queue_compute_waits_graphics_clock
             kyty_shim_cross_queue_graphics_waits_compute_clock kyty_shim_cross_queue_recycled_label
             kyty_shim_cross_queue_early_label kyty_shim_cross_queue_recycled_label_serial
+            kyty_shim_cross_queue_shader_counter_wait kyty_shim_cross_queue_cond_exec_label
             APPEND PROPERTY ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
         set_property(TEST kyty_shim_prepared_variant_first_use kyty_shim_rt_stats_cache_isolation

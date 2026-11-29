@@ -200,6 +200,7 @@ std::vector<Stream> recycledLabel() {
     for (std::uint32_t round = 0; round < OwnRounds; ++round) {
         writeData(leader.words, OwnLabel, 0u);
         releaseValue(leader.words, OwnLabel, Published + round);
+        writeData(leader.words, OwnLabel + sizeof(std::uint32_t), Published + round);
         wait(leader.words, OwnLabel, WaitEqual, Published + round);
         if ((round & 1u) == 0) {
             writeData(leader.words, OwnLabel, Recycled + round);
