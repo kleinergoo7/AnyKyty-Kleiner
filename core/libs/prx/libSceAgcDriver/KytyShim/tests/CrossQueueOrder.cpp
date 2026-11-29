@@ -162,6 +162,7 @@ std::vector<Stream> probe() {
 std::vector<Stream> waitsOnOtherQueue(std::uint32_t writer, std::uint32_t waiter) {
     Stream blocked{waiter, {}};
     wait(blocked.words, SharedLabel, WaitEqual, 1u);
+    dispatch(blocked.words, SharedLabel, DmaLabel, One);
     releaseClock(blocked.words, ClockObserved);
     dispatch(blocked.words, Middle, Output, One);
     auto work = measuredWork(writer, Middle);
@@ -408,6 +409,9 @@ Verdict dataVerdict(const Replay& result) {
     if (result.output != inputWords()) {
         return {1, "the waiting queue ran before the work its label closes: output[0]=" + hex(result.output[0]) +
                        ", expected " + hex(inputWords()[0])};
+    }
+    if (result.dma[0] != 1u) {
+        return {1, "the waiting queue's shader read a stale label: " + hex(result.dma[0])};
     }
     return {0, "the waiting queue read the finished work"};
 }

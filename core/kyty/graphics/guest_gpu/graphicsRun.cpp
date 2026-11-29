@@ -1288,6 +1288,24 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 	return false;
 }
 
+bool CommandProcessor::WaitForLabelOnCpu() {
+	const auto tick = m_label_dependency_tick;
+	if (tick == 0) return true;
+	auto& scheduler = GetScheduler();
+	if (scheduler.IsFree(tick) && !scheduler.PriorityOperationsPendingThrough(tick)) {
+		m_label_dependency_tick = 0;
+		return true;
+	}
+	if (tick == scheduler.CurrentTick() && m_label_flush_tick != tick) {
+		m_label_flush_tick = tick;
+		EmitCallback([this, tick] {
+			if (GetScheduler().CurrentTick() == tick) GetScheduler().Flush();
+		});
+	}
+	SuspendPm4();
+	return false;
+}
+
 void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe) {
 	KYTY_FRAME_STAGE(Label);
 	using Result = Pm4Execution::WaitResult;
@@ -1295,6 +1313,39 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 	auto& buffers = m_renderer.GetBufferCache();
 	const auto [address, reference, mask, bytes, function, wait] = probe->condition;
 	scheduler.PopPendingOperations();
+	const bool valid = GuestRange {address, bytes}.Valid();
+	if (wait && valid && m_pipeline != nullptr) {
+		const auto label = scheduler.FindPendingLabel(address, bytes);
+		if (label && TestWaitRegMemValue(label->value, reference, mask, function) &&
+		    !buffers.HasGpuDirtyBytes(address, bytes) &&
+		    !m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes)) {
+			scheduler.EndRendering();
+			const vk::MemoryBarrier2 barrier {
+			    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+			    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+			    .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+			    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+			};
+			CurrentBuffer().Handle().pipelineBarrier2(
+			    {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+			buffers.WriteWaitLabel(address, bytes, label->value);
+			probe->dependency_tick = std::max(probe->dependency_tick, label->tick);
+			probe->result.store(Result::Passed, std::memory_order_release);
+			m_pipeline->NotifyLabelProgress();
+			return;
+		}
+	}
+	if (const auto tick = probe->dependency_tick; tick != 0) {
+		if (!scheduler.IsFree(tick) || scheduler.PriorityOperationsPendingThrough(tick)) {
+			if (tick == scheduler.CurrentTick()) {
+				scheduler.Flush();
+				probe->flushed = true;
+			}
+			probe->result.store(Result::Retry, std::memory_order_release);
+			return;
+		}
+		probe->dependency_tick = 0;
+	}
 	if (const auto pending = scheduler.PendingGuestTick(address, bytes); pending != 0) {
 		if (pending == scheduler.CurrentTick()) {
 			scheduler.Flush();
@@ -1303,8 +1354,8 @@ void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>
 		probe->result.store(Result::Retry, std::memory_order_release);
 		return;
 	}
-	const bool cached = GuestRange {address, bytes}.Valid() && buffers.MayBeGpuModified(address, bytes);
-	const bool image = GuestRange {address, bytes}.Valid() && m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes);
+	const bool cached = valid && buffers.MayBeGpuModified(address, bytes);
+	const bool image = valid && m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes);
 	if (cached && !image && buffers.HasGpuDirtyBytes(address, bytes)) {
 		if (!m_wait_output || m_wait_output.use_count() != 1) {
 			m_wait_output = std::make_shared<Buffer>(m_renderer.GetGraphics(), scheduler, MemoryUsage::Download, 0,
@@ -1340,7 +1391,8 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 	if (!probe || probe->condition != condition) {
 		probe.reset();
 		if (function == 0) return true;
-		if (m_pipeline && m_pipeline->m_executed.Load() == m_pipeline->m_emitted &&
+		if (!wait && !WaitForLabelOnCpu()) return std::nullopt;
+		if (m_label_dependency_tick == 0 && m_pipeline && m_pipeline->m_executed.Load() == m_pipeline->m_emitted &&
 		    GuestRange {address, bytes}.Valid() && !GetScheduler().HasPendingGuestOperations(address, bytes) &&
 		    !m_renderer.GetTextureCache().IsRegionGpuModified(address, bytes) &&
 		    !LibKernel::Memory::MayFaultOnGpuRead(address, bytes)) {
@@ -1353,9 +1405,11 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 		}
 		probe = std::make_shared<Pm4Execution::WaitProbe>();
 		probe->condition = condition;
+		probe->dependency_tick = m_label_dependency_tick;
 	} else {
 		const auto previous = probe->result.load(std::memory_order_acquire);
 		if (previous == Result::Passed || (previous == Result::Failed && !wait)) {
+			m_label_dependency_tick = probe->dependency_tick;
 			probe.reset();
 			return previous == Result::Passed;
 		}
@@ -1372,6 +1426,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 	}
 	const auto sampled = probe->result.load(std::memory_order_acquire);
 	if (sampled == Result::Passed || (sampled == Result::Failed && !wait)) {
+		m_label_dependency_tick = probe->dependency_tick;
 		probe.reset();
 		return sampled == Result::Passed;
 	}
@@ -1613,6 +1668,12 @@ void GuestGpu::Enqueue(Submission submission) {
 	m_work_available.Signal();
 }
 
+void GuestGpu::NotifyLabelProgress() {
+	Common::LockGuard lock(m_queue_mutex);
+	m_label_progress = true;
+	m_work_available.Signal();
+}
+
 void GuestGpu::WaitForIdle() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	uint64_t target = 0;
@@ -1715,7 +1776,9 @@ void GuestGpu::ThreadRun(void* data) {
 					if (gpu->m_pipelined && !blocked_since) {
 						blocked_since = now;
 					}
-					if (gpu->m_pipelined && now - *blocked_since < Common::SpinBudget()) {
+					if (std::exchange(gpu->m_label_progress, false)) {
+						blocked_since.reset();
+					} else if (gpu->m_pipelined && now - *blocked_since < Common::SpinBudget()) {
 						spin_blocked = true;
 					} else {
 						KYTY_FRAME_STAGE(WaitLabel);
@@ -2228,6 +2291,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 				LOGF("\t%05" PRIx32 "%s %08" PRIx32 "\n", i, (i == offset ? ":" : " "), base[i]);
 			}
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
+		}
+
+		switch (opcode) {
+			case Pm4::IT_MEM_SEMAPHORE:
+			case Pm4::IT_SET_PREDICATION:
+			case Pm4::IT_REWIND:
+			case Pm4::IT_COPY_DATA:
+			case Pm4::IT_CP_DMA:
+			case Pm4::IT_DMA_DATA:
+			case Pm4::IT_GET_LOD_STATS:
+			case Pm4::IT_WRITE_DATA:
+				if (!WaitForLabelOnCpu()) return;
+				break;
+			default: break;
 		}
 
 		const bool scout_draw = execution.m_scout_sequence != 0 && Scout::IsDraw(opcode);
@@ -3470,7 +3547,11 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 				}
 				g_deferred_labels.fetch_sub(1, std::memory_order_release);
 			};
-			GetScheduler().DeferPriorityOperation(std::move(write_deferred), vaddr, size);
+			if (data_sel == 3) {
+				GetScheduler().DeferPriorityOperation(std::move(write_deferred), vaddr, size);
+			} else {
+				GetScheduler().DeferLabelWrite(std::move(write_deferred), vaddr, size, data);
+			}
 			if (interrupt) {
 				DeferEopInterrupt(interrupt_context_id);
 			}
@@ -3549,6 +3630,9 @@ void CommandProcessor::DeferEopInterrupt(uint32_t interrupt_context_id) {
 
 void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
                                     uint64_t event_address) {
+	if (event_type == 0x39 && !m_renderer.GetOcclusionQueries().Enabled() && !WaitForLabelOnCpu()) {
+		return;
+	}
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::TriggerEvent()\n"
 		     "\t event_type  = 0x%08" PRIx32 "\n"

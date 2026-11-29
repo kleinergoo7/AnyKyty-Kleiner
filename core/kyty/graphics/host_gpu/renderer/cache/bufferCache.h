@@ -304,6 +304,7 @@ public:
 	void               RunGarbageCollector();
 	void               PaceGuestMirror();
 	void CommitWriteTicks();
+	void WriteWaitLabel(uint64_t address, uint32_t bytes, uint64_t value);
 	void CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
 	                      Buffer& result);
 	[[nodiscard]] bool TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size);

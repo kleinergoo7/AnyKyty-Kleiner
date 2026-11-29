@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -56,6 +57,14 @@ public:
 	                    uint64_t size = UINT64_MAX);
 	void DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
 	                            uint64_t size = UINT64_MAX);
+	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address, uint64_t size,
+	                     uint64_t value);
+	struct PendingLabel {
+		uint64_t tick;
+		uint64_t value;
+	};
+	[[nodiscard]] std::optional<PendingLabel> FindPendingLabel(uint64_t address, uint32_t size);
+	[[nodiscard]] bool PriorityOperationsPendingThrough(uint64_t tick);
 	void DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
 	                            const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 	void DeferHostOperation(Common::UniqueFunction<void>&& operation, bool priority = false);
@@ -95,7 +104,8 @@ private:
 	void QueueOperation(Common::UniqueFunction<void>&& operation);
 	void QueuePriorityOperation(Common::UniqueFunction<void>&& operation);
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&& operation,
-	                                                 uint64_t address, uint64_t size);
+	                                                 uint64_t address, uint64_t size,
+	                                                 std::optional<uint64_t> label = std::nullopt);
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&&                     operation,
 	                                                 const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 
@@ -184,6 +194,7 @@ private:
 		uint64_t id    = 0;
 		uint64_t begin = 0;
 		uint64_t end   = 0;
+		std::optional<uint64_t> label {};
 	};
 	Common::AnnotatedMutex       m_guest_writes_mutex;
 	std::vector<GuestWrite>      m_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);

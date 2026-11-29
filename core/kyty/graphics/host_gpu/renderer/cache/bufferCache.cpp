@@ -2394,6 +2394,15 @@ uint64_t BufferCache::WriteTicks::Latest(uint64_t begin, uint64_t end) const {
 	return cursor >= end ? latest : UINT64_MAX;
 }
 
+void BufferCache::WriteWaitLabel(uint64_t address, uint32_t bytes, uint64_t value) {
+	m_texture_cache.InvalidateMemoryFromGPU(address, bytes);
+	const auto [buffer, offset] = ObtainRange(address, bytes, true, true);
+	m_texture_cache.ProtectPendingImageWriteBacks(address, bytes);
+	const auto source_offset = StreamUpload(&value, bytes, sizeof(uint32_t));
+	buffer->CopyFrom(m_scheduler.Current(), m_stream_buffer, source_offset, offset, bytes);
+	m_texture_cache.ApplyPartialBufferCopy(address, bytes, *buffer, offset);
+}
+
 void BufferCache::CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask,
                                    uint32_t function, Buffer& result) {
 	KYTY_FRAME_STAGE(Label);

@@ -67,6 +67,7 @@ private:
 	struct WaitProbe {
 		WaitCondition condition;
 		std::atomic<WaitResult> result {WaitResult::Pending};
+		uint64_t dependency_tick = 0;
 		bool flushed = false;
 	};
 	std::shared_ptr<WaitProbe> m_wait_probe;
@@ -202,6 +203,7 @@ private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
 	void SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe);
+	bool WaitForLabelOnCpu();
 	const void*         IndexAddress(uint32_t first_index) const;
 	static const void*  IndexAddress(uint64_t base, uint32_t type_and_size, uint32_t first_index);
 	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
@@ -265,6 +267,8 @@ private:
 	uint64_t       m_draw_indirect_args_base_addr     = 0;
 	uint64_t       m_dispatch_indirect_args_base_addr = 0;
 	uint64_t       m_fetch_sync_sequence              = 0;
+	uint64_t       m_label_dependency_tick           = 0;
+	uint64_t       m_label_flush_tick                = 0;
 	std::shared_ptr<Buffer> m_wait_output;
 	std::vector<uint32_t> m_indirect_stage;
 	std::array<uint32_t, 5> m_indirect_packet {};
