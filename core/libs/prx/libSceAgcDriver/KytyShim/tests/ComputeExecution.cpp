@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/shaderBindings.h"
 
 #include <spirv-tools/libspirv.hpp>
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -191,12 +193,13 @@ struct HostBuffer {
 	uint64_t         bytes  = 0;
 };
 
-HostBuffer CreateHostBuffer(const Gpu& gpu, uint64_t bytes) {
+HostBuffer CreateHostBuffer(const Gpu& gpu, uint64_t bytes,
+                            vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eStorageBuffer) {
 	HostBuffer           result;
 	vk::BufferCreateInfo info;
 	result.bytes = std::max<uint64_t>((bytes + 15u) & ~uint64_t {15u}, 16u);
 	info.size    = result.bytes;
-	info.usage   = vk::BufferUsageFlagBits::eStorageBuffer;
+	info.usage   = usage;
 	result.buffer = Checked(gpu.device.createBuffer(info), "buffer creation");
 	const auto needs = gpu.device.getBufferMemoryRequirements(result.buffer);
 	const auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
@@ -226,17 +229,20 @@ struct SampledTexture {
 	vk::DeviceMemory memory;
 	vk::ImageView view;
 	vk::Sampler sampler;
+	HostBuffer upload;
+	uint32_t layers = 1;
 };
 
-SampledTexture CreateSampledTexture(const Gpu& gpu) {
+SampledTexture CreateSampledTexture(const Gpu& gpu, bool cube_array) {
 	SampledTexture texture;
 	vk::ImageCreateInfo image;
 	image.imageType   = vk::ImageType::e2D;
 	image.format      = vk::Format::eR8G8B8A8Unorm;
-	image.extent      = vk::Extent3D(1, 1, 1);
+	image.extent      = cube_array ? vk::Extent3D(2, 2, 1) : vk::Extent3D(1, 1, 1);
 	image.mipLevels   = 1;
-	image.arrayLayers = 1;
+	image.arrayLayers = cube_array ? 12u : 1u;
 	image.usage       = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+	texture.layers    = image.arrayLayers;
 	texture.image    = Checked(gpu.device.createImage(image), "sampled image creation");
 	const auto needs = gpu.device.getImageMemoryRequirements(texture.image);
 	vk::MemoryAllocateInfo allocate;
@@ -246,26 +252,54 @@ SampledTexture CreateSampledTexture(const Gpu& gpu) {
 	Checked(gpu.device.bindImageMemory(texture.image, texture.memory, 0), "sampled image binding");
 	vk::ImageViewCreateInfo view;
 	view.image            = texture.image;
-	view.viewType         = vk::ImageViewType::e2D;
+	view.viewType         = cube_array ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D;
 	view.format           = image.format;
-	view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+	view.subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, texture.layers};
 	texture.view    = Checked(gpu.device.createImageView(view), "sampled image view");
-	texture.sampler = Checked(gpu.device.createSampler(vk::SamplerCreateInfo {}), "sampler creation");
+	vk::SamplerCreateInfo sampler;
+	if (cube_array) {
+		sampler.magFilter = vk::Filter::eNearest;
+		sampler.minFilter = vk::Filter::eNearest;
+		sampler.addressModeU = vk::SamplerAddressMode::eClampToEdge;
+		sampler.addressModeV = vk::SamplerAddressMode::eClampToEdge;
+		sampler.addressModeW = vk::SamplerAddressMode::eClampToEdge;
+		texture.upload = CreateHostBuffer(gpu, 12u * 2u * 2u * 4u, vk::BufferUsageFlagBits::eTransferSrc);
+		auto* pixels = static_cast<uint8_t*>(texture.upload.mapped);
+		for (uint32_t layer = 0; layer < texture.layers; ++layer) {
+			for (uint32_t row = 0; row < 2u; ++row) {
+				for (uint32_t column = 0; column < 2u; ++column) {
+					const auto at = ((layer * 2u + row) * 2u + column) * 4u;
+					pixels[at] = static_cast<uint8_t>(1u + layer * 4u + row * 2u + column);
+					pixels[at + 1u] = 0u;
+					pixels[at + 2u] = 0u;
+					pixels[at + 3u] = 255u;
+				}
+			}
+		}
+	}
+	texture.sampler = Checked(gpu.device.createSampler(sampler), "sampler creation");
 	return texture;
 }
 
-void ClearSampledTexture(vk::CommandBuffer command, const SampledTexture& texture) {
+void PrepareSampledTexture(vk::CommandBuffer command, const SampledTexture& texture) {
 	vk::ImageMemoryBarrier barrier;
 	barrier.image               = texture.image;
-	barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+	barrier.subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, texture.layers};
 	barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barrier.newLayout           = vk::ImageLayout::eTransferDstOptimal;
 	barrier.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTopOfPipe, vk::PipelineStageFlagBits::eTransfer,
 	                        {}, 0, nullptr, 0, nullptr, 1, &barrier);
-	const vk::ClearColorValue red(std::array<float, 4> {1.0f, 0.0f, 0.0f, 1.0f});
-	command.clearColorImage(texture.image, barrier.newLayout, &red, 1, &barrier.subresourceRange);
+	if (texture.upload.buffer) {
+		vk::BufferImageCopy copy;
+		copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, texture.layers};
+		copy.imageExtent = vk::Extent3D(2u, 2u, 1u);
+		command.copyBufferToImage(texture.upload.buffer, texture.image, barrier.newLayout, 1, &copy);
+	} else {
+		const vk::ClearColorValue red(std::array<float, 4> {1.0f, 0.0f, 0.0f, 1.0f});
+		command.clearColorImage(texture.image, barrier.newLayout, &red, 1, &barrier.subresourceRange);
+	}
 	barrier.oldLayout     = barrier.newLayout;
 	barrier.newLayout     = vk::ImageLayout::eShaderReadOnlyOptimal;
 	barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -297,6 +331,7 @@ struct Dispatch {
 	uint32_t                           threads = 0;
 	uint32_t                           wave_size = WaveSize;
 	std::optional<uint32_t>            sampler_word;
+	bool                               cube_array = false;
 	bool                               software_float16 = false;
 };
 
@@ -359,6 +394,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	RequireValid(compiled.spirv, what);
 	const auto info = std::move(compiled.program).TakeCompiledInfo();
 	const auto subgroup32 = ComputeSubgroup32(gpu, dispatch.threads);
+	if (dispatch.cube_array) Require(lane_local, what + ": the shader needs a host subgroup of 32");
 	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
 		std::printf("%s: %s: skipped, the program needs a 32-lane compute subgroup\n", Name, dispatch.name);
 		return false;
@@ -418,7 +454,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		                        vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute, nullptr});
 	}
 	std::optional<SampledTexture> texture;
-	if (dispatch.sampler_word) texture = CreateSampledTexture(gpu);
+	if (dispatch.sampler_word) texture = CreateSampledTexture(gpu, dispatch.cube_array);
 	for (auto mask = layout.descriptor_mask; mask != 0; mask &= mask - 1u) {
 		const auto kind = static_cast<BindingKind>(std::countr_zero(mask));
 		if (kind == BindingKind::Buffers || kind == BindingKind::FaultBuffer) continue;
@@ -532,7 +568,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	vk::CommandBufferBeginInfo begin;
 	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 	Checked(command.begin(begin), "command buffer begin");
-	if (texture) ClearSampledTexture(command, *texture);
+	if (texture) PrepareSampledTexture(command, *texture);
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
 	command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline_layout, 0, 1, &set, 0, nullptr);
 	command.pushConstants(pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
@@ -572,6 +608,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		gpu.device.destroyImageView(texture->view);
 		gpu.device.destroyImage(texture->image);
 		gpu.device.freeMemory(texture->memory);
+		if (texture->upload.buffer) DestroyHostBuffer(gpu, texture->upload);
 	}
 	return true;
 }
@@ -1115,6 +1152,91 @@ void SamplerSpill(const Gpu& gpu) {
 	std::printf("sampler spill: %td/%u lanes sampled 1.0\n", sampled, Threads);
 }
 
+void CubeArrayCoordinates(const Gpu& gpu) {
+	constexpr std::array<uint32_t, 13> Code {
+	    0xbe980392u, 0xbe990380u, 0xbe9a0480u,
+	    0x7e100200u, 0x7e120201u, 0x7e140202u,
+	    0xf09c0118u, 0x00c20408u, 0xbf8c3f70u,
+	    0x34160082u, 0xe0701000u, 0x8001040bu, 0xbf810000u,
+	};
+	Recompiler::Decoder::Instruction sample;
+	Recompiler::Decoder::DecodeInstruction(Code, 6u, sample);
+	Require(sample.family == Recompiler::Decoder::Family::MIMG &&
+	            sample.opcode == Recompiler::Decoder::Opcode::IMAGE_SAMPLE && sample.opcode_id == 0x27u &&
+	            sample.image_cube && sample.image_dimension == Recompiler::Decoder::ImageDimension::Dim2DArray &&
+	            sample.image_sample_flags == Recompiler::Decoder::ImageSampleFlagLevelZero &&
+	            sample.image_address_components == 3u && sample.dmask == 1u &&
+	            sample.dst.kind == Recompiler::Decoder::OperandKind::Vgpr && sample.dst.reg == 4u &&
+	            sample.src0.kind == Recompiler::Decoder::OperandKind::Vgpr && sample.src0.reg == 8u &&
+	            sample.src1.kind == Recompiler::Decoder::OperandKind::Sgpr && sample.src1.reg == 8u &&
+	            sample.src2.kind == Recompiler::Decoder::OperandKind::Sgpr && sample.src2.reg == 24u,
+	        "cube array sample encoding changed");
+	Recompiler::Decoder::Instruction store;
+	Recompiler::Decoder::DecodeInstruction(Code, 10u, store);
+	Require(store.opcode == Recompiler::Decoder::Opcode::BUFFER_STORE_DWORD && store.offen &&
+	            store.dst.kind == Recompiler::Decoder::OperandKind::Vgpr && store.dst.reg == 4u &&
+	            store.src0.kind == Recompiler::Decoder::OperandKind::Vgpr && store.src0.reg == 11u,
+	        "cube array result store encoding changed");
+	struct Case {
+		const char* name;
+		float s;
+		float t;
+		float face;
+		uint32_t layer;
+		uint32_t row;
+		uint32_t column;
+	};
+	constexpr std::array Cases {
+	    Case {"slice 0 face 0", 1.25f, 1.25f, 0.0f, 0u, 0u, 0u},
+	    Case {"slice 0 face 1", 1.25f, 1.25f, 1.0f, 1u, 0u, 0u},
+	    Case {"slice 0 face 2", 1.25f, 1.25f, 2.0f, 2u, 0u, 0u},
+	    Case {"slice 0 face 3", 1.25f, 1.25f, 3.0f, 3u, 0u, 0u},
+	    Case {"slice 0 face 4", 1.25f, 1.25f, 4.0f, 4u, 0u, 0u},
+	    Case {"slice 0 face 5", 1.25f, 1.25f, 5.0f, 5u, 0u, 0u},
+	    Case {"slice 1 face 0", 1.25f, 1.25f, 8.0f, 6u, 0u, 0u},
+	    Case {"slice 1 face 1", 1.25f, 1.25f, 9.0f, 7u, 0u, 0u},
+	    Case {"slice 1 face 2", 1.25f, 1.25f, 10.0f, 8u, 0u, 0u},
+	    Case {"slice 1 face 3", 1.25f, 1.25f, 11.0f, 9u, 0u, 0u},
+	    Case {"slice 1 face 4", 1.25f, 1.25f, 12.0f, 10u, 0u, 0u},
+	    Case {"slice 1 face 5", 1.25f, 1.25f, 13.0f, 11u, 0u, 0u},
+	    Case {"near positive face edge", 1.99f, 1.25f, 12.0f, 10u, 0u, 1u},
+	    Case {"near negative face edge", 1.01f, 1.75f, 13.0f, 11u, 1u, 0u},
+	};
+	alignas(256) std::array<uint32_t, WaveSize> output;
+	alignas(256) const std::array<uint32_t, 64> texture {};
+	Dispatch dispatch;
+	dispatch.name = "cube array coordinates";
+	dispatch.code = Code;
+	dispatch.threads = WaveSize;
+	dispatch.wave_size = WaveSize;
+	dispatch.sampler_word = 18u;
+	dispatch.cube_array = true;
+	const auto buffer = BufferDescriptor(output.data(), sizeof(output), 0u, 0x30014000u | 0xfacu);
+	std::ranges::copy(buffer, dispatch.user_data.begin() + 4);
+	const auto base = reinterpret_cast<uint64_t>(texture.data()) >> 8u;
+	const std::array<uint32_t, 8> image {
+	    static_cast<uint32_t>(base), static_cast<uint32_t>((base >> 32u) & 0xffu) | (56u << 20u) | (1u << 30u),
+	    1u << 14u, 0xfacu | (11u << 28u), 11u, 0u, 0u, 0u,
+	};
+	std::ranges::copy(image, dispatch.user_data.begin() + 8);
+	for (const auto& test: Cases) {
+		output.fill(0xdeadbeefu);
+		dispatch.user_data[0] = std::bit_cast<uint32_t>(test.s);
+		dispatch.user_data[1] = std::bit_cast<uint32_t>(test.t);
+		dispatch.user_data[2] = std::bit_cast<uint32_t>(test.face);
+		Require(Run(gpu, dispatch), std::string(test.name) + " dispatch did not run");
+		const auto expected = 1u + test.layer * 4u + test.row * 2u + test.column;
+		for (uint32_t lane = 0; lane < WaveSize; ++lane) {
+			const auto sampled = std::bit_cast<float>(output[lane]);
+			Check(std::isfinite(sampled) && std::lround(sampled * 255.0f) == expected,
+			      std::string(test.name) + " lane " + std::to_string(lane) + " sampled " +
+			          std::to_string(sampled) + " instead of " + std::to_string(expected) + "/255");
+		}
+		std::printf("cube array coordinates: %s checked on %u lanes\n", test.name, WaveSize);
+	}
+	std::printf("cube array coordinates: %zu cases checked\n", Cases.size());
+}
+
 void CorrelatedPhiExecution(const Gpu& gpu) {
 	constexpr uint32_t Saved = 17u;
 	constexpr size_t BypassValueWord = 8;
@@ -1180,6 +1302,8 @@ int main(int argc, char** argv) {
 	const std::string_view test = argc == 2 ? argv[1] : "";
 	if (test == "inline-f16") {
 		InlineF16Constants(*gpu);
+	} else if (test == "cube-array") {
+		CubeArrayCoordinates(*gpu);
 	} else if (test == "sampler-spill" || test == "correlated-phi") {
 		const auto* name = test == "sampler-spill" ? "sampler spill" : "correlated phi";
 		const auto subgroup32 = ComputeSubgroup32(*gpu, HostSubgroup);
