@@ -4015,10 +4015,16 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 	fallback_runtime.runtime_stride = true;
 	bool ok = MaterializeResourcesForViews(program, fallback_runtime, snapshot, specialization, {});
 	if (ok && !WidenFallbackTables(program, specialization, known)) {
+		ResourceSnapshot       retry;
+		ResourceSpecialization retry_shape;
 		ok = RuntimeImageTableLimit() == 0u &&
-		     MaterializeResourcesForViews(program, fallback_runtime, snapshot, specialization, {}, nullptr, nullptr,
+		     MaterializeResourcesForViews(program, fallback_runtime, retry, retry_shape, {}, nullptr, nullptr,
 		                                  nullptr, nullptr, true) &&
-		     WidenFallbackTables(program, specialization, known);
+		     WidenFallbackTables(program, retry_shape, known);
+		if (ok) {
+			snapshot       = std::move(retry);
+			specialization = std::move(retry_shape);
+		}
 	}
 	if (ok) {
 		for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
