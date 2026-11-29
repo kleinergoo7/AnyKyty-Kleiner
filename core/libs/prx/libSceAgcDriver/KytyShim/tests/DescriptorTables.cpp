@@ -472,6 +472,34 @@ void CheckHeapExhaustion(GraphicContext& graphics, uint64_t address, uint64_t by
 	}
 }
 
+void CheckHeapReserve(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto& heap = renderer.GetImageHeap();
+	IR::ImageResource root;
+	root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto profile = IR::ImageTableHeapProfile(root, false);
+	const auto texture = HeapTexture(address + 0x4000u);
+	Libs::LibKernel::Memory::WriteBacking(address, texture.dwords.data(), sizeof(texture.dwords));
+	ImageHeapTestAccess::Fill(heap);
+
+	IR::ImageHeapRequest request {.base = address, .size = 32u, .step = 32u, .count = 1u, .root = &profile, .table = true};
+	IR::ImageHeapView result;
+	heap.BeginDraw();
+	Check(!heap.Acquire(request, result), "a descriptor table cannot consume the indirect reserve");
+	request.table = false;
+	request.root  = &root;
+	Check(heap.Acquire(request, result) && ImageHeapTestAccess::LiveSlot(heap, texture) >= ImageHeapTestAccess::TableLimit,
+	      "a non-table indirect view can allocate from the indirect reserve");
+	heap.Rebind(renderer.GetRenderExecutor());
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
+}
+
 void CheckHeapDiscovery(GraphicContext& graphics, uint64_t address, uint64_t bytes, bool verify) {
 	RenderContext renderer(graphics);
 	renderer.MapMemory(address, bytes);
@@ -626,6 +654,7 @@ int HeapReplay(bool discovery, bool verify = false) {
 		if (verify) CheckFixedTableMetadataBacking(gpu.graphics, address, bytes);
 	} else {
 		CheckHeapExhaustion(gpu.graphics, address, bytes);
+		CheckHeapReserve(gpu.graphics, address, bytes);
 	}
 	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");
 	return Finish();

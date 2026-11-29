@@ -836,12 +836,7 @@ void ImageHeap::Requeue() {
 		const auto key  = m_elements[index].key;
 		const auto kind = m_elements[index].kind;
 		auto profiles = std::move(m_elements[index].table_profiles);
-		const uint32_t reserve =
-		    !profiles.empty() &&
-		            std::ranges::all_of(profiles, [&](uint32_t profile) { return m_table_profiles[profile]; })
-		        ? SlotsKeptFromTables
-		        : SlotsKeptForLists;
-		const auto replacement = Entry(key, kind, true, reserve);
+		const auto replacement = Entry(key, kind, true, ReserveFor(key.profile));
 		if (replacement != 0u) {
 			auto& element = m_elements[replacement];
 			for (const auto profile: profiles) {
@@ -953,7 +948,8 @@ uint32_t ImageHeap::Allocate(uint32_t reserve) {
 		}
 	};
 	reclaim();
-	if (m_free.empty() && m_elements.size() + reserve >= IR::ImageHeapCapacity) {
+	const auto retire_reserve = reserve == 0u ? SlotsKeptFromTables : reserve;
+	if (FreeSlots(retire_reserve) == 0u) {
 		Retire();
 		reclaim();
 		if (reserve == 0u && m_free.empty() && m_elements.size() == IR::ImageHeapCapacity && !m_retired.empty() &&
@@ -962,7 +958,7 @@ uint32_t ImageHeap::Allocate(uint32_t reserve) {
 			reclaim();
 		}
 	}
-	if (reserve != 0u && IR::ImageHeapCapacity - m_elements.size() + m_free.size() <= reserve) return 0u;
+	if (FreeSlots(reserve) == 0u && reserve != 0u) return 0u;
 	if (m_free.empty()) {
 		if (m_elements.size() == IR::ImageHeapCapacity) {
 			if (reserve == 0u) {
