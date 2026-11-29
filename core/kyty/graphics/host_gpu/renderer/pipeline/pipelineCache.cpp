@@ -2150,11 +2150,19 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
                              ShaderRecompiler::IR::ImageHeapSource* image_heap,
                              const std::filesystem::path&           shader_store, bool compile_compute_pipelines,
-                             size_t large_manifest_workers, size_t manifest_workers)
+                             size_t large_manifest_workers, size_t manifest_workers, PipelineRetention retention)
     : m_graphics(graphics), m_image_heap(image_heap), m_compile_compute_pipelines(compile_compute_pipelines),
-      m_large_manifest_workers(large_manifest_workers), m_manifest_workers(manifest_workers),
+      m_large_manifest_workers(large_manifest_workers), m_manifest_workers(manifest_workers), m_retention(retention),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	if (m_retention == PipelineRetention::ReleaseSaved) {
+		std::error_code error;
+		const auto      directory = shader_store.empty() ? std::filesystem::temp_directory_path(error) : shader_store.parent_path();
+		m_spill                   = SpirvSpill::Open(directory);
+		PipelineCacheLog("Shader cache: pipelines are released once saved{}",
+		                 m_spill != nullptr ? fmt::format(", new shader modules wait in a spill file in {}", Common::PathToString(directory))
+		                                    : std::string(", new shader modules stay in the driver (no spill file)"));
+	}
 	m_descriptor_limits = ReadSampledDescriptorLimits(m_graphics);
 	const bool driver_cache_restored = InitializeDriverCache();
 #if defined(ANYPS5_KYTY)

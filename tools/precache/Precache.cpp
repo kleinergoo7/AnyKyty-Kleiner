@@ -291,7 +291,7 @@ int main(int argc, char** argv) {
 	{
 		MasterSemaphore timeline(graphics);
 		DescriptorHeap descriptors(graphics, timeline);
-		PipelineCache cache(graphics, &heap, ShaderStorePath(), argc != 6, g_jobs_limit);
+		PipelineCache cache(graphics, &heap, ShaderStorePath(), argc != 6, g_jobs_limit, 0, PipelineRetention::ReleaseSaved);
 		std::fprintf(stderr, "kyty_precache: WarmUp done after %.1f s\n",
 		             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 		uint32_t idle = 0;

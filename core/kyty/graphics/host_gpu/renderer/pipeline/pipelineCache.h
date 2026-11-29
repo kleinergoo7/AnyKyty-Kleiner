@@ -436,6 +436,7 @@ private:
 
 class LinkedComputeStore;
 class StoreFile;
+class SpirvSpill;
 
 struct ComputeServeMiss {
 	uint64_t                           shader = 0;
@@ -477,11 +478,17 @@ struct SampledDescriptorOverrun {
 [[nodiscard]] std::optional<SampledDescriptorOverrun>
 SampledDescriptorsOverrun(std::span<const ShaderModule* const> stages, const SampledDescriptorLimits& limits);
 
+enum class PipelineRetention : uint8_t {
+	Keep,
+	ReleaseSaved,
+};
+
 class PipelineCache {
 public:
 	PipelineCache(GraphicContext& graphics, ShaderRecompiler::IR::ImageHeapSource* image_heap,
 	              const std::filesystem::path& shader_store = {}, bool compile_compute_pipelines = true,
-	              size_t large_manifest_workers = 4, size_t manifest_workers = 0);
+	              size_t large_manifest_workers = 4, size_t manifest_workers = 0,
+	              PipelineRetention retention = PipelineRetention::Keep);
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
 	void Save();
@@ -692,6 +699,8 @@ private:
 	const bool m_compile_compute_pipelines;
 	const size_t m_large_manifest_workers;
 	const size_t m_manifest_workers;
+	const PipelineRetention m_retention;
+	std::shared_ptr<SpirvSpill> m_spill;
 	[[nodiscard]] size_t ManifestWorkerCount() const;
 	CacheMap<ProgramKey, Program, ProgramKeyHash> m_program_cache KYTY_GUARDED_BY(m_program_lock);
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};

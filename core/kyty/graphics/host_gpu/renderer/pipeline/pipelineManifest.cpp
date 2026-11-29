@@ -86,6 +86,25 @@ bool* Deferrable(bool* deferred) {
 	return t_manifest_worker && !t_manifest_compiling ? deferred : nullptr;
 }
 
+void SpillShaderModules(vk::Device device, SpirvSpill& spill, bool split, ShaderModule& module,
+                        std::span<const uint32_t> spirv, std::span<const uint32_t> plain_spirv) {
+	auto stored = spill.Keep(spirv, split);
+	if (stored == nullptr) return;
+	std::shared_ptr<ShaderModule> plain;
+	if (module.plain != nullptr) {
+		auto plain_stored = spill.Keep(plain_spirv, split);
+		if (plain_stored == nullptr) return;
+		plain         = std::make_shared<ShaderModule>(*module.plain);
+		plain->module = nullptr;
+		plain->stored = std::move(plain_stored);
+		device.destroyShaderModule(module.plain->module, nullptr);
+		module.plain = std::move(plain);
+	}
+	device.destroyShaderModule(module.module, nullptr);
+	module.module = nullptr;
+	module.stored = std::move(stored);
+}
+
 struct ManifestCpuCounters {
 	std::vector<std::pair<uint64_t, uint64_t>> last;
 	std::chrono::steady_clock::time_point      read;
@@ -3933,6 +3952,9 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		finish(nullptr, false);
 		return;
 	}
+	if (m_spill != nullptr) {
+		SpillShaderModules(m_graphics.device, *m_spill, SplitDescriptorSets(m_graphics), *module, spirv, plain_spirv);
+	}
 	bool added = false;
 	{
 		LockPrograms();
@@ -4144,7 +4166,8 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		if (!cache_hit) NoteCreatedPipeline(start);
 	}
 #if defined(ANYPS5_KYTY)
-	const bool release = created && cache_hit && !StartupStages(stages);
+	const bool release =
+	    created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages)));
 #endif
 	{
 		std::scoped_lock lock(m_async_mutex);
@@ -4272,7 +4295,8 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	}
 #if defined(ANYPS5_KYTY)
 	const ShaderModule* const stages[] = {&module};
-	const bool release = created && cache_hit && !StartupStages(stages);
+	const bool release =
+	    created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages)));
 #endif
 	{
 		std::scoped_lock lock(m_async_mutex);

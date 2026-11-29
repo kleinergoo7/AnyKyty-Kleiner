@@ -3,6 +3,7 @@
 #include "common/file.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -36,6 +37,25 @@ private:
 	mutable Common::File m_file;
 };
 
+class StoredSpirv;
+
+class SpirvSpill: public std::enable_shared_from_this<SpirvSpill> {
+public:
+	[[nodiscard]] static std::shared_ptr<SpirvSpill> Open(const std::filesystem::path& directory);
+	explicit SpirvSpill(int fd): m_fd(fd) {}
+	~SpirvSpill();
+	SpirvSpill(const SpirvSpill&)            = delete;
+	SpirvSpill& operator=(const SpirvSpill&) = delete;
+
+	[[nodiscard]] std::shared_ptr<StoredSpirv> Keep(std::span<const uint32_t> spirv, bool split);
+	[[nodiscard]] bool Read(uint64_t offset, std::span<uint8_t> bytes) const;
+	[[nodiscard]] uint64_t Bytes() const { return m_end.load(std::memory_order_relaxed); }
+
+private:
+	int                   m_fd = -1;
+	std::atomic<uint64_t> m_end {0};
+};
+
 class StoredSpirv {
 public:
 	using Decode = bool (*)(std::span<const uint8_t> frame, uint64_t checksum, bool plain, std::vector<uint32_t>& spirv);
@@ -44,6 +64,10 @@ public:
 	            Decode decode, bool split)
 	    : m_file(std::move(file)), m_offset(offset), m_size(size), m_checksum(checksum), m_plain(plain),
 	      m_split(split), m_decode(decode) {}
+	StoredSpirv(std::shared_ptr<const SpirvSpill> spill, uint64_t offset, uint32_t size, uint64_t checksum, Decode decode,
+	            bool split)
+	    : m_spill(std::move(spill)), m_offset(offset), m_size(size), m_checksum(checksum), m_split(split),
+	      m_decode(decode) {}
 	StoredSpirv(const StoredSpirv&)            = delete;
 	StoredSpirv& operator=(const StoredSpirv&) = delete;
 
@@ -52,8 +76,9 @@ public:
 	[[nodiscard]] uint32_t Users() const;
 
 private:
-	mutable std::mutex               m_mutex;
-	std::shared_ptr<const StoreFile> m_file;
+	mutable std::mutex                m_mutex;
+	std::shared_ptr<const StoreFile>  m_file;
+	std::shared_ptr<const SpirvSpill> m_spill;
 	uint64_t                         m_offset   = 0;
 	uint32_t                         m_size     = 0;
 	uint64_t                         m_checksum = 0;

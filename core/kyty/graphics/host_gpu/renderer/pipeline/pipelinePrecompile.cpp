@@ -7,6 +7,7 @@
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #endif
@@ -473,6 +474,14 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 #if defined(ANYPS5_KYTY)
 #if defined(__GLIBC__)
 	Clock::time_point next_heap_check {};
+	struct SavedRelease {
+		Clock::time_point logged = Clock::now();
+		size_t            libraries = 0;
+		uint32_t          trims     = 0;
+		Clock::duration   trim_time {};
+		uint64_t          returned  = 0;
+		uint64_t          rss       = 0;
+	} saved_release;
 #endif
 	Clock::time_point stats_logged = Clock::now();
 	Clock::time_point shader_wait_logged;
@@ -481,7 +490,30 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		sleep(WatchPeriod);
 #if defined(ANYPS5_KYTY)
 #if defined(__GLIBC__)
-		if (Clock::now() >= next_heap_check) {
+		if (m_retention == PipelineRetention::ReleaseSaved && Clock::now() >= next_heap_check) {
+			next_heap_check = Clock::now() + std::chrono::seconds(5);
+			if (m_libraries != nullptr) saved_release.libraries += m_libraries->ReleaseUnused(Clock::duration::zero());
+			const auto trim_start = Clock::now();
+			const auto trim       = Common::TrimUnusedHeap();
+			saved_release.trim_time += Clock::now() - trim_start;
+			if (trim) {
+				saved_release.trims++;
+				saved_release.returned += trim->rss_before - std::min(trim->rss_before, trim->rss_after);
+				saved_release.rss = trim->rss_after;
+			}
+			if (Clock::now() - saved_release.logged >= std::chrono::minutes(1)) {
+				if (saved_release.libraries != 0 || saved_release.trims != 0) {
+					const auto gib = [](uint64_t bytes) { return static_cast<double>(bytes) / static_cast<double>(1ull << 30); };
+					PrecompileLog("[kyty-heap-trim] last minute: released {} pipeline libraries once built, {} heap trims "
+					              "returned {:.2f} GiB in {:.0f} ms, resident {:.2f} GiB after the last trim, {:.2f} GiB of "
+					              "SPIR-V spilled",
+					              saved_release.libraries, saved_release.trims, gib(saved_release.returned),
+					              std::chrono::duration<double, std::milli>(saved_release.trim_time).count(),
+					              gib(saved_release.rss), gib(m_spill != nullptr ? m_spill->Bytes() : 0));
+				}
+				saved_release = {};
+			}
+		} else if (Clock::now() >= next_heap_check) {
 			next_heap_check = Clock::now() + std::chrono::seconds(5);
 			const auto memory = Common::ReadSystemMemory();
 			if (memory && memory->available < ManifestAdmission::Reserve(memory->total)) {
