@@ -281,6 +281,26 @@ std::vector<Stream> labelDescriptorWrites() {
     return {stream};
 }
 
+std::vector<Stream> labelClockWrite() {
+    Stream leader{ComputeQueue, {}};
+    releaseValue(leader.words, OwnLabel, Published);
+    Stream follower;
+    wait(follower.words, OwnLabel, WaitEqual, Published);
+    copyClock(follower.words, ClockObserved);
+    dispatch(follower.words, ClockObserved, Output, One);
+    return {follower, leader};
+}
+
+std::vector<Stream> labelDmaWrite() {
+    Stream leader{ComputeQueue, {}};
+    releaseValue(leader.words, OwnLabel, Published);
+    Stream follower;
+    wait(follower.words, OwnLabel, WaitEqual, Published);
+    dmaFill(follower.words, DmaLabel, Recycled);
+    dispatch(follower.words, DmaLabel, Output, One);
+    return {follower, leader};
+}
+
 template <typename T, std::size_t Extent>
 void write(std::span<std::byte> memory, std::uint64_t address, std::span<const T, Extent> items) {
     const auto offset = address - GuestBase;
@@ -570,6 +590,21 @@ int main(int argc, char** argv) {
                 if (!writeDataPassed) return {1, "stale descriptor after WRITE_DATA"};
                 if (!dmaPassed) return {1, "stale descriptor after DMA_DATA"};
                 return {0, "both dispatches read the updated descriptors"};
+            };
+        } else if (scenario == "label_clock_write") {
+            streams = labelClockWrite();
+            judge = [](const Replay& result) -> Verdict {
+                const auto clock = result.clocks[1];
+                return clock != 0 && result.output[0] == low(clock) && result.output[1] == high(clock)
+                           ? Verdict{0, "the dispatch read both words of the ordered clock write"}
+                           : Verdict{1, "the dispatch read a stale clock value"};
+            };
+        } else if (scenario == "label_dma_write") {
+            streams = labelDmaWrite();
+            judge = [](const Replay& result) -> Verdict {
+                return result.output[0] == Recycled
+                           ? Verdict{0, "the dispatch read the ordered DMA fill"}
+                           : Verdict{1, "the dispatch read the old DMA destination"};
             };
         } else {
             throw std::runtime_error("unknown scenario: " + std::string(scenario));

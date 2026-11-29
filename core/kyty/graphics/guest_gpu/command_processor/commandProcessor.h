@@ -214,7 +214,7 @@ private:
 	void RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick);
 	void SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe);
 	bool WaitForLabelOnCpu(bool write_data = false);
-	bool TryDeferLabelWrite(uint64_t address, uint32_t bytes, uint64_t value, const GpuGuestWrite& write);
+	bool TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word = false);
 	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);
 	const void*         IndexAddress(uint32_t first_index) const;
 	static const void*  IndexAddress(uint64_t base, uint32_t type_and_size, uint32_t first_index);
@@ -230,7 +230,8 @@ private:
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
 	                    const void* value = nullptr,
 	                    std::shared_ptr<std::atomic_bool> publication = {},
-	                    GpuWriteSource source = GpuWriteSource::Other);
+	                    GpuWriteSource source = GpuWriteSource::Other,
+	                    std::shared_ptr<const std::vector<uint32_t>> owned = {});
 
 	void BindState(const GpuRegisterState& state);
 

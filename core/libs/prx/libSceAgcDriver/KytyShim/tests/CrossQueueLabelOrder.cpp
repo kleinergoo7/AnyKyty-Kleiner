@@ -355,6 +355,88 @@ const char* ProbeCpuKick(GraphicContext& graphics) {
 	return resumed ? nullptr : "the CPU write did not resume the blocked queue";
 }
 
+const char* ProbeGuestCpuRead(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, Page, 0x03, 0) == 0 && guest != nullptr,
+	        "could not map the guest label page");
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	const auto low = [](uint64_t value) { return static_cast<uint32_t>(value); };
+	const auto high = [](uint64_t value) { return static_cast<uint32_t>(value >> 32u); };
+	const auto target = address + 8;
+	const auto unrelated = address + 16;
+	const std::array<uint32_t, 22> commands {
+	    KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x528, (1u << 29u) | (3u << 24u),
+	    low(address), high(address), ProducerValue, 0, 0,
+	    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x13, low(address), high(address), ProducerValue, UINT32_MAX, 0,
+	    KYTY_PM4(7, Pm4::IT_DMA_DATA, 0), (1u << 31u) | (2u << 29u) | (3u << 20u),
+	    ProducerValue, 0, low(target), high(target), sizeof(ProducerValue),
+	};
+	bool recorded = false;
+	bool blocked = false;
+	bool isolated = false;
+	uint32_t observed = 0;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		auto& scheduler = renderer.GetCommandScheduler();
+		TimelineGate gate(graphics.device);
+		struct Submission {
+			CommandScheduler& scheduler;
+			vk::Semaphore gate;
+			uint64_t target;
+			uint64_t unrelated;
+			std::binary_semaphore recorded {0};
+			std::binary_semaphore release_unrelated {0};
+			bool gated = false;
+			bool queued = false;
+		} submission {scheduler, gate.Handle(), target, unrelated};
+		gpu.SendCommandSync([&] {
+			scheduler.SetSubmitHook([](void* data, Libs::Graphics::CommandBuffer&, SubmitInfo& info) {
+				auto& state = *static_cast<Submission*>(data);
+				if (!state.gated) {
+					state.gated = true;
+					info.AddWait(state.gate, ProducerSignal);
+				}
+				if (state.queued || !state.scheduler.HasPendingGuestOperations(state.target, sizeof(ProducerValue))) return;
+				state.queued = true;
+				state.scheduler.DeferPriorityOperation([&state] { state.release_unrelated.acquire(); },
+				                                      state.unrelated, sizeof(ProducerValue));
+				state.recorded.release();
+			}, &submission);
+		});
+		gpu.Submit(commands);
+		recorded = submission.recorded.try_acquire_for(std::chrono::seconds(5));
+		if (recorded) {
+			std::binary_semaphore started {0};
+			std::binary_semaphore finished {0};
+			std::jthread reader([&] {
+				started.release();
+				renderer.GetBufferCache().ReadMemory(target, sizeof(observed), false, true);
+				observed = *reinterpret_cast<volatile const uint32_t*>(target);
+				finished.release();
+			});
+			started.acquire();
+			blocked = !finished.try_acquire_for(std::chrono::milliseconds(25));
+			gate.Signal(ProducerSignal);
+			isolated = finished.try_acquire_for(std::chrono::seconds(2));
+			submission.release_unrelated.release();
+		} else {
+			gate.Signal(ProducerSignal);
+			submission.release_unrelated.release();
+		}
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] { scheduler.SetSubmitHook(nullptr, nullptr); });
+		renderer.ShutdownGpu();
+	}
+	Require(sceKernelMunmap(address, Page) == 0, "could not unmap the guest label page");
+	Require(recorded, "the DMA did not enter the publication queue while the producer was gated");
+	Require(blocked, "the guest CPU read completed before the DMA could publish");
+	Require(isolated, "the guest CPU waited for an unrelated write in the same submission");
+	return observed == ProducerValue ? nullptr : "the guest CPU saw stale DMA bytes";
+}
+
 const char* ProbeRendererShutdown(GraphicContext& graphics) {
 	struct Completion {
 		std::binary_semaphore host_submit {0};
@@ -432,4 +514,8 @@ extern "C" int RunKytyRendererShutdownTest() {
 
 extern "C" int RunKytyCpuKickTest() {
 	return RunProbe("kyty_shim_cross_queue_cpu_kick", ProbeCpuKick);
+}
+
+extern "C" int RunKytyGuestCpuReadTest() {
+	return RunProbe("kyty_shim_cross_queue_label_guest_cpu_read", ProbeGuestCpuRead);
 }

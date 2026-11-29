@@ -239,6 +239,8 @@ struct ProgramResolution {
 #endif
 };
 
+class CommandScheduler;
+struct GpuGuestWrite;
 struct GraphicContext;
 #if defined(ANYPS5_KYTY)
 class RenderContext;
@@ -521,8 +523,7 @@ public:
 	                                                 ShaderComputeInputInfo& input_info, bool& queued);
 	const ShaderModule* GetLanePairsComputeProgramQueued(const HW::ComputeShaderInfo& regs,
 	                                                     ShaderComputeInputInfo& input_info, bool& queued);
-	static void NoteAheadGuestWrite(uint64_t sequence, uint64_t address,
-	                                std::span<const uint32_t> data, bool one_address);
+	static void NoteAheadGuestWrite(uint64_t sequence, const GpuGuestWrite& write);
 	static void RetireAheadGuestWrites(uint64_t executed);
 	[[nodiscard]] static uint64_t AheadWritesSequence();
 	static void SyncAheadWrites(uint64_t sequence);
@@ -536,7 +537,9 @@ public:
 #endif
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] static bool NarrowProgramLock();
-	static void BeginExecuteThread();
+	static void BeginExecuteThread(CommandScheduler& scheduler);
+	[[nodiscard]] static bool HasExecuteGuestWrite(uint64_t address, uint64_t size);
+	[[nodiscard]] static bool ReadExecuteGuestWord(uint64_t address, uint32_t& value);
 #endif
 	const ShaderModule* GetComputeProgramAhead(const HW::ComputeShaderInfo& regs,
 	                                           ShaderComputeInputInfo&      input_info,

@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <span>
 #include <cstdio>
 #include <memory>
 #include <mutex>
@@ -54,6 +55,7 @@ public:
 	[[nodiscard]] uint64_t PendingGuestTick(uint64_t address, uint64_t size);
 	[[nodiscard]] bool HasPendingGuestOperations(uint64_t address, uint64_t size);
 	void               WaitPriorityOperations(uint64_t tick);
+	void               WaitGuestWrites(uint64_t address, uint64_t size);
 	void DeferOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
 	                    uint64_t size = UINT64_MAX);
 	void DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
@@ -61,6 +63,8 @@ public:
 	enum class LabelProducer : uint8_t { ReleaseMem, WriteData, DmaData };
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address, uint64_t size,
 	                     uint64_t value, LabelProducer producer = LabelProducer::ReleaseMem);
+	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
+	                     std::span<const uint32_t> words, LabelProducer producer);
 	struct PendingLabel {
 		uint64_t tick;
 		uint64_t value;
@@ -111,7 +115,8 @@ private:
 	                                                 uint64_t address, uint64_t size,
 	                                                 std::optional<uint64_t> label = std::nullopt,
 	                                                 bool priority = false,
-	                                                 LabelProducer producer = LabelProducer::ReleaseMem);
+	                                                 LabelProducer producer = LabelProducer::ReleaseMem,
+	                                                 std::span<const uint32_t> words = {});
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&&                     operation,
 	                                                 const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 
@@ -205,8 +210,10 @@ private:
 		std::optional<uint64_t> label {};
 		bool priority = false;
 		LabelProducer producer = LabelProducer::ReleaseMem;
+		std::span<const uint32_t> words {};
 	};
 	Common::AnnotatedMutex       m_guest_writes_mutex;
+	std::condition_variable      m_guest_writes_changed;
 	std::vector<GuestWrite>      m_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);
 	uint64_t                     m_next_guest_write KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
 	std::unique_ptr<HostCopyQueue> m_host_copies;

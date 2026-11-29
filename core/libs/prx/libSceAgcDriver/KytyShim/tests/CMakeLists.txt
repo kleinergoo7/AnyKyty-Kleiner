@@ -235,6 +235,11 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_cross_queue_cpu_kick PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             LABELS "cross_queue_order"
             PASS_REGULAR_EXPRESSION "kyty_shim_cross_queue_cpu_kick: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_cross_queue_label_guest_cpu_read
+             COMMAND kyty_shim_cross_queue_label_order_tests guest-cpu-read)
+    set_tests_properties(kyty_shim_cross_queue_label_guest_cpu_read PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            LABELS "cross_queue_order"
+            PASS_REGULAR_EXPRESSION "kyty_shim_cross_queue_label_guest_cpu_read: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     add_test(NAME kyty_shim_renderer_shutdown COMMAND kyty_shim_cross_queue_label_order_tests renderer-shutdown)
     set_tests_properties(kyty_shim_renderer_shutdown PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_renderer_shutdown: ok" FAIL_REGULAR_EXPRESSION "FAILED")
@@ -1587,7 +1592,7 @@ configure_host_test_executable(kyty_shim_cross_queue_order_tests)
 add_dependencies(kyty_shim_cross_queue_order_tests agc_frame_replay)
 foreach(scenario compute_waits_graphics_data graphics_waits_compute_data dma_wait generated_command_buffer
         compute_waits_graphics_clock graphics_waits_compute_clock recycled_label early_label
-        shader_counter_wait cond_exec_label label_descriptor_writes)
+        shader_counter_wait cond_exec_label label_descriptor_writes label_clock_write label_dma_write)
     add_test(NAME kyty_shim_cross_queue_${scenario}
             COMMAND kyty_shim_cross_queue_order_tests $<TARGET_FILE:agc_frame_replay> ${scenario})
     set_tests_properties(kyty_shim_cross_queue_${scenario} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
@@ -1610,7 +1615,8 @@ if(WIN32)
             kyty_shim_cross_queue_graphics_waits_compute_clock kyty_shim_cross_queue_recycled_label
             kyty_shim_cross_queue_early_label kyty_shim_cross_queue_recycled_label_serial
             kyty_shim_cross_queue_shader_counter_wait kyty_shim_cross_queue_cond_exec_label
-            kyty_shim_cross_queue_label_descriptor_writes
+            kyty_shim_cross_queue_label_descriptor_writes kyty_shim_cross_queue_label_clock_write
+            kyty_shim_cross_queue_label_dma_write
             APPEND PROPERTY ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
         set_property(TEST kyty_shim_prepared_variant_first_use kyty_shim_rt_stats_cache_isolation
