@@ -5527,6 +5527,7 @@ private:
 		image.r128           = memory.image_r128;
 		image.cube           = memory.image_cube;
 		image.atomic64       = atomic64;
+		image.atomic_or32_only = op == ValueOpcode::ImageAtomicOr32;
 		image.skip_degamma   = raw;
 		Merge(image, op, pc);
 		m_info.images.push_back(image);
@@ -5541,6 +5542,7 @@ private:
 		image.read         = image.read || !write || atomic;
 		image.written      = image.written || write;
 		image.atomic       = image.atomic || atomic;
+		image.atomic_or32_only &= op == ValueOpcode::ImageAtomicOr32;
 		image.unfiltered_access_only &= op == ValueOpcode::ImageRead || op == ValueOpcode::ImageWrite;
 		image.sample_access_only &= op == ValueOpcode::ImageSampleRaw;
 	}

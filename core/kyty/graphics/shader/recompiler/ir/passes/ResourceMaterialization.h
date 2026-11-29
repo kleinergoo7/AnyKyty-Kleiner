@@ -40,6 +40,7 @@ struct ResourceSpecialization {
 		bool                          skip_degamma               = false;
 		bool                          fmask                      = false;
 		bool                          heap                       = false;
+		bool                          r8_atomic_or               = false;
 		bool                          operator==(const Image&) const = default;
 	};
 

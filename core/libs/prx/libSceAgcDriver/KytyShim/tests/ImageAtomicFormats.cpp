@@ -19,20 +19,21 @@ ShaderTextureResource AtomicDescriptor(F format) {
     return {{0x1000u, (static_cast<uint32_t>(format) << 20u) | (3u << 30u), 15u, 0xfacu | (9u << 28u)}};
 }
 
-IR::ImageResource AtomicResource(bool wide) {
+IR::ImageResource AtomicResource(bool wide, bool or_only = false) {
     IR::ImageResource image;
     image.resource_class = IR::ImageResourceClass::Storage;
     image.dimension = Decoder::ImageDimension::Dim2D;
     image.atomic = true;
     image.atomic64 = wide;
+    image.atomic_or32_only = or_only;
     image.read = true;
     image.written = true;
     image.source = 0u;
     return image;
 }
 
-void CheckAtomicStorageBinding(F format, bool wide) {
-    auto image = AtomicResource(wide);
+void CheckAtomicStorageBinding(F format, bool wide, bool or_only = false) {
+    auto image = AtomicResource(wide, or_only);
     image.numeric_class = Prospero::TextureNumericClass::Uint;
     const auto descriptor = AtomicDescriptor(format);
     TileSizeAlign layout;
@@ -41,7 +42,8 @@ void CheckAtomicStorageBinding(F format, bool wide) {
     ValidateStorageTexture(image, descriptor, layout.size);
 }
 
-bool CheckAtomicImageMaterialization(Prospero::BufferFormat format, bool wide, bool expected) {
+bool CheckAtomicImageMaterialization(Prospero::BufferFormat format, bool wide, bool expected,
+                                     bool or_only = false) {
     IR::ResourcePlan plan;
     plan.stage = ShaderType::Compute;
     plan.resource_tracking_complete = true;
@@ -53,7 +55,7 @@ bool CheckAtomicImageMaterialization(Prospero::BufferFormat format, bool wide, b
         source.dwords[i] = IR::Value(descriptor.fields[i]);
     }
     plan.descriptor_sources.push_back(std::move(source));
-    plan.info.images.push_back(AtomicResource(wide));
+    plan.info.images.push_back(AtomicResource(wide, or_only));
     IR::CompileSrtWalker(plan);
     IR::ResourceSnapshot snapshot;
     IR::ResourceSpecialization specialization;
@@ -73,6 +75,7 @@ extern "C" int RunKytyImageAtomicFormatsTests(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--bindings") {
         for (const auto format : word_formats) CheckAtomicStorageBinding(format, false);
         for (const auto format : wide_formats) CheckAtomicStorageBinding(format, true);
+        CheckAtomicStorageBinding(F::k8UInt, false, true);
         return 0;
     }
     if (argc != 1) return 1;
@@ -90,5 +93,7 @@ extern "C" int RunKytyImageAtomicFormatsTests(int argc, char** argv) {
         passed &= CheckAtomicImageMaterialization(format, false, false);
         passed &= CheckAtomicImageMaterialization(format, true, false);
     }
+    passed &= CheckAtomicImageMaterialization(F::k8UInt, false, true, true);
+    passed &= CheckAtomicImageMaterialization(F::k8UInt, true, false, true);
     return passed ? 0 : 1;
 }

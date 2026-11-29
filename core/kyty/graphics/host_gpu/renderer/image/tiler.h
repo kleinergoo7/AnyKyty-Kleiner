@@ -22,6 +22,7 @@ struct TileManagerTestAccess;
 class TileManager final {
 public:
 	enum class D16Direction { Promote, Demote };
+	enum class R8Direction { Promote, Demote };
 
 	struct Result {
 		vk::Buffer buffer = nullptr;
@@ -60,6 +61,8 @@ public:
 	[[nodiscard]] Result GetScratchBuffer(uint64_t size, vk::Buffer input = nullptr);
 	void                 ConvertD16(Result source, Result target, D16Direction direction, bool d32,
 	                                const D16Layout& layout);
+	void                 ConvertR8(Result source, Result target, R8Direction direction,
+	                               const D16Layout& layout);
 	[[nodiscard]] Result TransformColor(Result input, ColorTransform transform, bool to_host);
 	void TransformColor(Result input, Result output, ColorTransform transform, bool to_host);
 	static constexpr uint32_t ColorClearSlots = 16;
@@ -117,6 +120,9 @@ private:
 	};
 
 	[[nodiscard]] StorageBinding  BindStorage(Result buffer, uint64_t size) const;
+	void ConvertElements(Result source, Result target, vk::Pipeline pipeline,
+	                     uint64_t source_element, uint64_t target_element,
+	                     const D16Layout& layout);
 	[[nodiscard]] static uint32_t ConversionRows(uint64_t offset, uint64_t row_stride,
 	                                             uint64_t active, uint32_t remaining,
 	                                             uint64_t alignment, uint64_t max_range,
@@ -152,6 +158,8 @@ private:
 	vk::Pipeline                            m_d16_to_d32      = nullptr;
 	vk::Pipeline                            m_d24_to_d16      = nullptr;
 	vk::Pipeline                            m_d32_to_d16      = nullptr;
+	vk::Pipeline                            m_r8_to_r32      = nullptr;
+	vk::Pipeline                            m_r32_to_r8      = nullptr;
 	vk::Pipeline                            m_color_transform = nullptr;
 	vk::Pipeline                            m_color_clear     = nullptr;
 	std::unique_ptr<Buffer>                 m_clear_predicates;

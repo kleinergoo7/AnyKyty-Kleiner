@@ -1641,6 +1641,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		image.cube      = DescriptorIsCube(descriptor);
 		const auto format =
 		    static_cast<Prospero::BufferFormat>((descriptor.dwords[1] >> 20u) & 0x1ffu);
+		image.r8_atomic_or = UsesR8AtomicOr(base, format);
 		enum class ImageUse { Atomic, Storage, Sampled };
 		const auto unsupported_format = [&](ImageUse use) {
 			static constexpr std::array kinds = {"atomic", "storage", "sampled"};
@@ -1684,7 +1685,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			}
 			return SpecializationFail(message);
 		};
-		if (base.atomic && !Prospero::IsSupportedAtomicImageFormat(format, base.atomic64)) {
+		if (base.atomic && !Prospero::IsSupportedAtomicImageFormat(format, base.atomic64) &&
+		    !UsesR8AtomicOr(base, format)) {
 			return unsupported_format(ImageUse::Atomic);
 		}
 		const bool storage      = base.resource_class == ImageResourceClass::Storage;
@@ -1829,6 +1831,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 				image.dimension         = image_class.dimension;
 				image.mip_count         = image_class.mip_count;
 				image.conversion_format = image_class.conversion_format;
+				image.r8_atomic_or      = image_class.r8_atomic_or;
 				image.shader_swizzle    = image_class.shader_swizzle;
 				image.cube              = image_class.cube;
 			};
@@ -1852,6 +1855,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 				null_candidate();
 			} else if (other_coordinates ||
 			           image.conversion_format != image_class.conversion_format ||
+			           image.r8_atomic_or != image_class.r8_atomic_or ||
 			           (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
 				return SpecializationFail(
 				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
@@ -3177,6 +3181,7 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
 		image.dimension                  = source.dimension;
 		image.mip_count                  = source.mip_count;
 		image.conversion_format          = source.conversion_format;
+		image.r8_atomic_or               = source.r8_atomic_or;
 		image.shader_swizzle             = source.shader_swizzle;
 		image.srgb_decode                = source.srgb_decode;
 		image.indirect_root              = source.indirect_root;

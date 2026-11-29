@@ -26,12 +26,14 @@ struct ShaderInfoLayout {
 	bool indexed_buffer_reads;
 	bool extended_resources;
 	bool ray_query_header_programs;
+	bool r8_atomic_or;
 };
 
 constexpr std::array<ShaderInfoLayout, 8> ShaderInfoLayouts {{
-    {true, true, true, true, true},     {true, true, true, true, false},    {true, true, false, true, false},
-    {true, false, true, false, false},  {true, false, false, true, false},  {true, false, false, false, false},
-    {false, false, false, true, false}, {false, false, false, false, false},
+    {true, true, true, true, true, false},     {true, true, true, true, false, false},
+    {true, true, false, true, false, false},  {true, false, true, false, false, false},
+    {true, false, false, true, false, false}, {true, false, false, false, false, false},
+    {false, false, false, true, false, false}, {false, false, false, false, false, false},
 }};
 
 struct Dump {
@@ -132,7 +134,8 @@ bool MatchShaderDump(std::span<const uint8_t> raw, std::span<Dump> dumps,
 		                     .shader_info_has_ray_query_extra_sources = layout.ray_query_extra_sources,
 		                     .shader_info_has_indexed_buffer_reads = layout.indexed_buffer_reads,
 		                     .shader_info_has_extended_resources = layout.extended_resources,
-		                     .shader_info_has_ray_query_header_programs = layout.ray_query_header_programs};
+		                     .shader_info_has_ray_query_header_programs = layout.ray_query_header_programs,
+		                     .shader_info_has_r8_atomic_or = layout.r8_atomic_or};
 		ShaderStoreFormat::Key key;
 		ShaderModule module;
 		std::vector<uint32_t> spirv;
@@ -167,7 +170,13 @@ bool ReadStore(const std::filesystem::path& path, std::span<Dump> dumps) {
 	}
 	std::vector<uint8_t> compressed;
 	std::vector<uint8_t> raw;
-	std::vector<ShaderInfoLayout> layouts(ShaderInfoLayouts.begin(), ShaderInfoLayouts.end());
+	std::vector<ShaderInfoLayout> layouts;
+	layouts.reserve(ShaderInfoLayouts.size() * 2u);
+	for (auto layout: ShaderInfoLayouts) {
+		layout.r8_atomic_or = true;
+		layouts.push_back(layout);
+	}
+	layouts.insert(layouts.end(), ShaderInfoLayouts.begin(), ShaderInfoLayouts.end());
 	for (size_t index = 1; input.peek() != std::char_traits<char>::eof(); ++index) {
 		Frame frame;
 		if (Read(input, std::span(&frame, 1)) && frame.raw_size <= MaxRecordBytes &&

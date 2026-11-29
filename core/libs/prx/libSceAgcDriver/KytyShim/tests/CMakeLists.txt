@@ -377,6 +377,14 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         set_tests_properties(kyty_shim_indirect_dispatch_dimensions PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
                 ENVIRONMENT "KYTY_GPU_PIPELINE=0"
                 PASS_REGULAR_EXPRESSION "kyty_shim_indirect_dispatch_dimensions: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+        target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/R8ImageAtomicOr.cpp)
+        add_test_executable(kyty_shim_r8_image_atomic_or_tests ${CMAKE_CURRENT_SOURCE_DIR}/R8ImageAtomicOrMain.cpp)
+        configure_host_test_executable(kyty_shim_r8_image_atomic_or_tests)
+        target_link_libraries(kyty_shim_r8_image_atomic_or_tests PRIVATE libSceAgcDriver libkernel libc)
+        add_test(NAME kyty_shim_r8_image_atomic_or COMMAND kyty_shim_r8_image_atomic_or_tests)
+        set_tests_properties(kyty_shim_r8_image_atomic_or PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+                ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_WRITE_BACK_IMAGES=1;KYTY_COMPARE_WRITE_BACK=1"
+                PASS_REGULAR_EXPRESSION "kyty_shim_r8_image_atomic_or: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     endif()
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/BdaPageTable.cpp)
     add_test_executable(kyty_shim_bda_page_table_tests ${CMAKE_CURRENT_SOURCE_DIR}/BdaPageTableMain.cpp)

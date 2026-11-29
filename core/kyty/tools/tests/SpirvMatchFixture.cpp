@@ -7,22 +7,28 @@ namespace {
 
 using namespace Libs::Graphics;
 using namespace ShaderStoreFormat;
+using ShaderRecompiler::IR::ImageResource;
 using ShaderRecompiler::IR::IoAll;
+using ShaderRecompiler::IR::Reader;
+using ShaderRecompiler::IR::ResourceSpecialization;
 using ShaderRecompiler::IR::Writer;
 
 struct NoIndexedReadsWriter: Writer {
 	static constexpr bool shader_info_has_indexed_buffer_reads      = false;
 	static constexpr bool shader_info_has_ray_query_header_programs = false;
+	static constexpr bool shader_info_has_r8_atomic_or = false;
 };
 
 struct NoHeaderProgramsWriter: Writer {
 	static constexpr bool shader_info_has_ray_query_header_programs = false;
+	static constexpr bool shader_info_has_r8_atomic_or = false;
 };
 
 struct NoExtraSourcesWriter: Writer {
 	static constexpr bool shader_info_has_ray_query_extra_sources   = false;
 	static constexpr bool shader_info_has_extended_resources        = false;
 	static constexpr bool shader_info_has_ray_query_header_programs = false;
+	static constexpr bool shader_info_has_r8_atomic_or = false;
 };
 
 struct CommonWriter: NoExtraSourcesWriter {
@@ -32,6 +38,31 @@ struct CommonWriter: NoExtraSourcesWriter {
 struct LegacyWriter: CommonWriter {
 	static constexpr bool shader_info_has_relative_vgprs = false;
 };
+
+bool CheckR8AtomicSerialization() {
+	ImageResource image;
+	image.atomic_or32_only = true;
+	image.r8_atomic_or = true;
+	ResourceSpecialization::Image specialization;
+	specialization.r8_atomic_or = true;
+	Writer writer;
+	IoAll(writer, image, specialization);
+	Reader reader {.bytes = std::span<const uint8_t>(writer.bytes)};
+	ImageResource decoded_image;
+	ResourceSpecialization::Image decoded_specialization;
+	IoAll(reader, decoded_image, decoded_specialization);
+	if (!reader.ok || !reader.bytes.empty() || !decoded_image.atomic_or32_only ||
+	    !decoded_image.r8_atomic_or || !decoded_specialization.r8_atomic_or) return false;
+	NoHeaderProgramsWriter old_writer;
+	IoAll(old_writer, image, specialization);
+	Reader old_reader {.bytes = std::span<const uint8_t>(old_writer.bytes),
+	                   .shader_info_has_r8_atomic_or = false};
+	ImageResource old_image;
+	ResourceSpecialization::Image old_specialization;
+	IoAll(old_reader, old_image, old_specialization);
+	return old_reader.ok && old_reader.bytes.empty() && !old_image.atomic_or32_only &&
+	       !old_image.r8_atomic_or && !old_specialization.r8_atomic_or;
+}
 
 void Write(std::ostream& output, const auto& bytes) {
 	output.write(reinterpret_cast<const char*>(bytes.data()), std::span(bytes).size_bytes());
@@ -59,7 +90,11 @@ void WriteModule(std::ostream& output, uint64_t hash, uint64_t id, ShaderType st
 	ShaderModule module;
 	module.id = id;
 	module.info.stage = stage;
-	module.info.info.images.emplace_back().paired_view = 3;
+	auto& image = module.info.info.images.emplace_back();
+	image.paired_view = 3;
+	image.atomic_or32_only = true;
+	image.r8_atomic_or = true;
+	module.specialization.images.emplace_back().r8_atomic_or = true;
 	module.info.info.samplers.emplace_back().runtime_key = 5;
 	module.info.bindings.clip_plane_dwords = 8;
 	module.info.info.ray_query_extra_sources.push_back({1, 4, 8, 12, {1, 2, 3, 4}});
@@ -78,6 +113,7 @@ void WriteModule(std::ostream& output, uint64_t hash, uint64_t id, ShaderType st
 }
 
 int main() {
+	if (!CheckR8AtomicSerialization()) return 1;
 	const std::vector<uint32_t> vertex{0x07230203, 0x00010000, 1, 5, 0};
 	const std::vector<uint32_t> pixel{0x07230203, 0x00010000, 2, 5, 0};
 	const std::vector<uint32_t> plain{0x07230203, 0x00010000, 3, 5, 0};

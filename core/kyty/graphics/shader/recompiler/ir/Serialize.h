@@ -50,6 +50,7 @@ struct Reader {
 	bool                     shader_info_has_indexed_buffer_reads = true;
 	bool                     shader_info_has_extended_resources = true;
 	bool                     shader_info_has_ray_query_header_programs = true;
+	bool                     shader_info_has_r8_atomic_or = true;
 
 	void Raw(void* data, size_t size) {
 		ok = ok && size <= bytes.size();
@@ -182,13 +183,25 @@ void IoExtendedResources(Stream& io, Fields&... fields) {
 	}
 	IoAll(io, fields...);
 }
+template <class Stream, class... Fields>
+void IoR8AtomicOr(Stream& io, Fields&... fields) {
+	if constexpr (requires { io.shader_info_has_r8_atomic_or; }) {
+		if (!io.shader_info_has_r8_atomic_or) {
+			if constexpr (Reading<Stream>) ((fields = false), ...);
+			return;
+		}
+	}
+	IoAll(io, fields...);
+}
 template <class Stream, Is<ImageResource> Object>
 void Io(Stream& io, Object& object) {
-	auto& [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, paired_view, u, v,
+	auto& [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, atomic_or32_only, r8_atomic_or,
+	       p, q, r, s, paired_view, u, v,
 	       w, x, y, z, A, B, C, D, E, F] = object;
 	IoAll(io, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s);
 	IoExtendedResources(io, paired_view);
 	IoAll(io, u, v, w, x, y, z, A, B, C, D, E, F);
+	IoR8AtomicOr(io, atomic_or32_only, r8_atomic_or);
 }
 template <class Stream, Is<SamplerResource> Object>
 void Io(Stream& io, Object& object) {
@@ -260,7 +273,12 @@ KYTY_IO_FIELDS(ResourceBlock, a, b, c, d, e)
 KYTY_IO_FIELDS(UniformFill, a, b, c, d, e, f, g, h)
 KYTY_IO_FIELDS(UniformFillPlan, a, b, c, d)
 KYTY_IO_FIELDS(ResourceSpecialization::Buffer, a, b, c, d, e, f, g, h)
-KYTY_IO_FIELDS(ResourceSpecialization::Image, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q)
+template <class Stream, Is<ResourceSpecialization::Image> Object>
+void Io(Stream& io, Object& object) {
+	auto& [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r8_atomic_or] = object;
+	IoAll(io, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q);
+	IoR8AtomicOr(io, r8_atomic_or);
+}
 KYTY_IO_FIELDS(ResourceSpecialization::Sampler, a, b, c)
 KYTY_IO_FIELDS(ResourceSpecialization, a, b, c)
 template <class Stream, Is<Bindings> Object>

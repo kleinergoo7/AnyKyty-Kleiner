@@ -226,6 +226,8 @@ struct ImageResource {
 	bool                          written           = false;
 	bool                          atomic            = false;
 	bool                          atomic64          = false;
+	bool                          atomic_or32_only  = false;
+	bool                          r8_atomic_or      = false;
 	bool                          unfiltered_access_only = true;
 	bool                          sample_access_only     = true;
 	bool                          depth_compare     = false;
@@ -246,6 +248,13 @@ struct ImageResource {
 
 	bool operator==(const ImageResource& other) const = default;
 };
+
+[[nodiscard]] constexpr bool UsesR8AtomicOr(const ImageResource& image,
+                                            Prospero::BufferFormat format) {
+	return format == Prospero::BufferFormat::k8UInt &&
+	       image.resource_class == ImageResourceClass::Storage && image.atomic &&
+	       !image.atomic64 && image.atomic_or32_only;
+}
 
 [[nodiscard]] constexpr Prospero::BufferFormat
 RawSignedStorageFormat(const ImageResource& image, Prospero::BufferFormat format) {

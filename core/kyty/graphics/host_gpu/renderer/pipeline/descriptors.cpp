@@ -589,7 +589,9 @@ void ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,
 	const auto numeric_class =
 	    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
 	const bool format_ok = resource.atomic
-	    ? uint_resource && Prospero::IsSupportedAtomicImageFormat(format, resource.atomic64)
+	    ? uint_resource &&
+	          (Prospero::IsSupportedAtomicImageFormat(format, resource.atomic64) ||
+	           ShaderRecompiler::IR::UsesR8AtomicOr(resource, format))
 	    : raw_sint_storage || (numeric_class != Prospero::TextureNumericClass::Unsupported &&
 	                           numeric_class != Prospero::TextureNumericClass::Sint &&
 	                           uint_resource == (numeric_class == Prospero::TextureNumericClass::Uint));
@@ -824,8 +826,9 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	                                ? Prospero::BufferFormat::k16UNorm
 	                                : descriptor.Format();
 	const auto surface_format = TextureGetSurfaceFormatInfo(format);
+	const bool r8_atomic_or = ShaderRecompiler::IR::UsesR8AtomicOr(resource, format);
 	const bool shader_conversion =
-	    surface_format.conversion_format != Prospero::BufferFormat::kInvalid;
+	    r8_atomic_or || surface_format.conversion_format != Prospero::BufferFormat::kInvalid;
 	const bool sampled_numeric_class =
 	    storage || resource.numeric_class ==
 	                   Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
@@ -846,7 +849,7 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 		image_layers = std::max(image_layers, 6u);
 	}
 	auto          view_base    = static_cast<uint32_t>(base_level);
-	auto pixel_format = surface_format.vk_format;
+	auto pixel_format = r8_atomic_or ? vk::Format::eR32Uint : surface_format.vk_format;
 	if (resource.depth_compare) {
 		if (const auto* depth_format = FindGuestDepthFormatPolicy(format)) {
 			pixel_format = depth_format->depth_attachment_format;
@@ -856,6 +859,9 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	    storage ? StorageViewFormat(resource, format, pixel_format) : pixel_format;
 	const auto block_bytes   = Prospero::BlockCompressedBytesPerBlock(format);
 	const bool meta_compress = block_bytes == 0 && !resource.r128 && descriptor.MetaCompress();
+	if (r8_atomic_or && meta_compress) {
+		return unsupported("R8 atomic storage with compressed metadata is unsupported");
+	}
 	TextureCache::ImageDesc desc {};
 	desc.info.data         = {address, 0};
 	desc.info.pixel_format = pixel_format;
@@ -976,7 +982,8 @@ RenderExecutor::MakeTextureDescKey(const ShaderRecompiler::IR::ImageResource&   
 	    (static_cast<uint32_t>(resource.atomic) << 2u) |
 	    (static_cast<uint32_t>(resource.depth_compare) << 3u) |
 	    (static_cast<uint32_t>(resource.cube) << 4u) | (static_cast<uint32_t>(resource.r128) << 5u) |
-	    (static_cast<uint32_t>(resource.heap) << 6u) | (static_cast<uint32_t>(resource.skip_degamma) << 7u);
+	    (static_cast<uint32_t>(resource.heap) << 6u) | (static_cast<uint32_t>(resource.skip_degamma) << 7u) |
+	    (static_cast<uint32_t>(resource.atomic_or32_only) << 8u);
 	return key;
 }
 

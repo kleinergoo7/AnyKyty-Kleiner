@@ -683,7 +683,7 @@ void VisitElement(V& v, ResourceSpecialization::Image& image) {
 	auto& [numeric_class, dimension, mip_count, conversion_format, shader_swizzle, srgb_decode,
 	       indirect_root, indirect_mapping_offset, indirect_search_iterations, table,
 	       table_capacity, table_mapping_offset, table_entry_mask, cube, skip_degamma, fmask,
-	       heap] = image;
+	       heap, r8_atomic_or] = image;
 	v.Guest("n", numeric_class, base.numeric_class);
 	v.Dimension("d", dimension, base.dimension);
 	v.Dec("m", mip_count, base.mip_count);
@@ -701,6 +701,7 @@ void VisitElement(V& v, ResourceSpecialization::Image& image) {
 	v.Flag("dg", skip_degamma, base.skip_degamma);
 	v.Flag("fmask", fmask, base.fmask);
 	v.Flag("heap", heap, base.heap);
+	v.Flag("r8ao", r8_atomic_or, base.r8_atomic_or);
 }
 
 template <class V>

@@ -1471,6 +1471,20 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 					                                   op == IR::ValueOpcode::ImageAtomicFMax32);
 				                               });
 			           }
+			           if (image.r8_atomic_or) {
+				           if (op != IR::ValueOpcode::ImageAtomicOr32)
+					           ctx.Fail(inst, "requires IMAGE_ATOMIC_OR for R8_UINT storage");
+				           const auto value = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+				                                     ctx.Arg(inst, inst.NumArgs() - 2),
+				                                     ConstantU32(state, 0xffu));
+				           const auto old = state.builder.AllocateId();
+				           state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), old, pointer,
+				                                     ConstantU32(state, spv::ScopeDevice),
+				                                     ConstantU32(state, spv::MemorySemanticsMaskNone), value);
+				           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
+				           return Binary(state, spv::OpBitwiseAnd, TypeU32(state), old,
+				                         ConstantU32(state, 0xffu));
+			           }
 			           const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
 			           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
 			           return old;

@@ -37,6 +37,17 @@ struct TextureCacheTestAccess {
 		return cache.DownloadImageMemory(image);
 	}
 
+	static void Upload(TextureCache& cache, ImageId image, Buffer& source, uint64_t offset) {
+		Common::ScopedLock lock {cache.m_lock};
+		cache.UploadImage(cache.m_slot_images[image], source, offset);
+	}
+
+	static void Download(TextureCache& cache, ImageId image, Buffer& destination, uint64_t offset,
+	                     uint64_t size) {
+		Common::ScopedLock lock {cache.m_lock};
+		cache.DownloadImage(cache.m_slot_images[image], destination, offset, size, 1);
+	}
+
 	static void CommitGpuWrite(TextureCache& cache, ImageId image) {
 		Common::ScopedLock lock {cache.m_lock};
 		cache.CommitGpuWrite(cache.m_slot_images[image]);
