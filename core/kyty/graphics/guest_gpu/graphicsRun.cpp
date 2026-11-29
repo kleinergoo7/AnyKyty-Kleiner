@@ -1229,9 +1229,22 @@ void GuestGpu::Enqueue(Submission submission) {
 
 void GuestGpu::WaitForIdle() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
-	Common::LockGuard lock(m_queue_mutex);
-	while (m_processing || !m_commands.empty() || m_submission_count != 0) {
-		m_idle.Wait(&m_queue_mutex);
+	struct IdleWaiterGuard {
+		std::atomic_uint32_t& waiters;
+		~IdleWaiterGuard() { waiters.fetch_sub(1, std::memory_order_acq_rel); }
+	};
+	m_idle_waiters.fetch_add(1, std::memory_order_acq_rel);
+	const IdleWaiterGuard guard {m_idle_waiters};
+	uint64_t              target = 0;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		while (m_processing || !m_commands.empty() || m_submission_count != 0) {
+			m_idle.Wait(&m_queue_mutex);
+		}
+		target = m_emitted;
+	}
+	if (m_pipelined) {
+		WaitForExecution(target);
 	}
 }
 
@@ -1271,7 +1284,14 @@ void GuestGpu::ThreadRun(void* data) {
 				          !gpu->m_stopping;
 			}
 			if (no_work) {
-				gpu->WaitForExecution();
+				const bool must_drain = gpu->m_idle_waiters.load(std::memory_order_acquire) != 0
+#if defined(ANYPS5_KYTY)
+				                        || gpu->m_hold.load(std::memory_order_acquire)
+#endif
+				    ;
+				if (must_drain) {
+					gpu->WaitForExecution();
+				}
 				{
 					Common::LockGuard lock(gpu->m_queue_mutex);
 					epoch = gpu->m_work_epoch.load(std::memory_order_acquire);
@@ -1488,16 +1508,23 @@ size_t GuestGpu::BlockedWaits(BlockedWait* waits, size_t capacity) const {
 bool GuestGpu::HoldSubmissions(uint32_t timeout_ms) {
 	EXIT_IF(IsGpuThread() || g_cp_thread);
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-	Common::LockGuard lock(m_queue_mutex);
-	m_hold.store(true, std::memory_order_release);
-	while (m_in_submission) {
-		if (std::chrono::steady_clock::now() >= deadline) {
-			m_hold.store(false, std::memory_order_release);
-			m_work_epoch.fetch_add(1, std::memory_order_release);
-			m_work_available.Signal();
-			return false;
+	uint64_t   target   = 0;
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		m_hold.store(true, std::memory_order_release);
+		while (m_in_submission) {
+			if (std::chrono::steady_clock::now() >= deadline) {
+				m_hold.store(false, std::memory_order_release);
+				m_work_epoch.fetch_add(1, std::memory_order_release);
+				m_work_available.Signal();
+				return false;
+			}
+			m_idle.WaitFor(&m_queue_mutex, 50);
 		}
-		m_idle.WaitFor(&m_queue_mutex, 50);
+		target = m_emitted;
+	}
+	if (m_pipelined) {
+		WaitForExecution(target);
 	}
 	return true;
 }

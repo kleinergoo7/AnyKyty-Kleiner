@@ -206,6 +206,7 @@ private:
 	std::atomic_uint32_t                      m_urgent_pending {0};
 	uint32_t                                  m_urgent_drains = 0;
 	std::atomic_uint64_t m_work_epoch {0};
+	std::atomic_uint32_t m_idle_waiters {0};
 	HW::Context                     m_neutral_context;
 	HW::UserConfig                  m_neutral_user_config;
 	HW::Shader                      m_neutral_shaders;
