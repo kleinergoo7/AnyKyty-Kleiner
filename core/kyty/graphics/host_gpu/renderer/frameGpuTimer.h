@@ -45,6 +45,12 @@ private:
 
 	struct Meta {
 		uint64_t shader;
+		uint32_t notes;
+		GpuOp    op;
+	};
+
+	struct Note {
+		uint64_t shader;
 		GpuOp    op;
 	};
 
@@ -54,6 +60,7 @@ private:
 		std::atomic<uint64_t> abandoned_ns {0};
 		std::vector<uint32_t> blocks;
 		std::vector<Meta>     metas;
+		std::vector<Note>     notes;
 		uint32_t              count    = 0;
 		uint32_t              lost     = 0;
 		bool                  detailed = false;

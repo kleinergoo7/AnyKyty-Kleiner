@@ -101,7 +101,7 @@ bool FrameGpuTimer::Write(const CommandRecorder& command, GpuOp op, uint64_t sha
 	const auto block = record.blocks[record.count / BlockQueries];
 	const auto pool  = m_pools[block / BlocksPerPool];
 	const auto query = (block % BlocksPerPool) * BlockQueries + record.count % BlockQueries;
-	record.metas.push_back({shader, op});
+	record.metas.push_back({shader, static_cast<uint32_t>(record.notes.size()), op});
 	record.count++;
 	command.Custom([pool, query](vk::CommandBuffer buffer) {
 		buffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, query);
@@ -113,7 +113,12 @@ void FrameGpuTimer::Stamp(const CommandRecorder& command, GpuOp op) {
 	const auto* identity = m_identity.load(std::memory_order_relaxed);
 	if (identity == nullptr || command.Identity() != identity) return;
 	if (m_active < 0 || !m_open) return;
-	if (!m_records[static_cast<uint32_t>(m_active)].detailed) return;
+	auto& record = m_records[static_cast<uint32_t>(m_active)];
+	if (!record.detailed) return;
+	if (op == GpuOp::Dispatch || op == GpuOp::Draw || op == GpuOp::Copy) {
+		record.notes.push_back({Common::FrameProfile::CurrentShader(), op});
+		return;
+	}
 	(void)Write(command, op, Common::FrameProfile::CurrentShader());
 }
 
@@ -125,6 +130,7 @@ void FrameGpuTimer::OnBegin(const CommandRecorder& command) {
 			if (record.state.load(std::memory_order_acquire) != Free) continue;
 			record.blocks.clear();
 			record.metas.clear();
+			record.notes.clear();
 			record.count    = 0;
 			record.lost     = 0;
 			record.full     = false;
@@ -234,12 +240,19 @@ FrameGpuTimer::Result FrameGpuTimer::Read(int32_t slot, Common::FrameProfile::Gp
 		return Result::Lost;
 	}
 	if (!Fetch(record, true)) return Result::Pending;
-	std::array<uint64_t, Common::FrameProfile::GpuOpCount> by {};
-	std::vector<std::pair<uint64_t, uint64_t>>              intervals;
-	std::map<std::pair<uint8_t, uint64_t>, std::pair<uint64_t, uint32_t>> tops;
+	std::array<double, Common::FrameProfile::GpuOpCount> by {};
+	std::vector<std::pair<uint64_t, uint64_t>>             intervals;
+	std::map<std::pair<uint8_t, uint64_t>, std::pair<double, uint32_t>> tops;
 	uint64_t begin = 0;
 	uint64_t prev  = 0;
+	uint32_t noted = 0;
 	bool     open  = false;
+	const auto charge = [&](GpuOp op, uint64_t shader, double ticks, uint32_t count) {
+		by[static_cast<size_t>(op)] += ticks;
+		auto& top = tops[{static_cast<uint8_t>(op), shader}];
+		top.first += ticks;
+		top.second += count;
+	};
 	for (uint32_t index = 0; index < record.count; ++index) {
 		const auto  stamp = m_results[size_t {index} * 2u] & m_mask;
 		const auto& meta  = record.metas[index];
@@ -248,22 +261,27 @@ FrameGpuTimer::Result FrameGpuTimer::Read(int32_t slot, Common::FrameProfile::Gp
 			open  = true;
 			begin = stamp;
 			prev  = stamp;
+			noted = meta.notes;
 			frame.buffers++;
 			continue;
 		}
 		if (!open || stamp < prev) continue;
-		const auto delta = stamp - prev;
+		const auto delta = static_cast<double>(stamp - prev);
 		prev             = stamp;
+		const auto notes = meta.notes > noted ? meta.notes - noted : 0u;
+		if (notes == 0) {
+			charge(meta.op == GpuOp::End ? GpuOp::Other : meta.op, meta.op == GpuOp::End ? 0 : meta.shader, delta, 1);
+		} else {
+			const auto share = delta / static_cast<double>(notes);
+			for (auto note = noted; note < meta.notes; ++note) {
+				charge(record.notes[note].op, record.notes[note].shader, share, 1);
+			}
+		}
+		noted = meta.notes;
 		if (meta.op == GpuOp::End) {
-			by[static_cast<size_t>(GpuOp::Other)] += delta;
 			intervals.emplace_back(begin, stamp);
 			open = false;
-			continue;
 		}
-		by[static_cast<size_t>(meta.op)] += delta;
-		auto& top = tops[{static_cast<uint8_t>(meta.op), meta.shader}];
-		top.first += delta;
-		top.second++;
 	}
 	if (open) intervals.emplace_back(begin, prev);
 	std::ranges::sort(intervals);
@@ -283,15 +301,14 @@ FrameGpuTimer::Result FrameGpuTimer::Read(int32_t slot, Common::FrameProfile::Gp
 	frame.stamps   = record.count;
 	frame.lost     = record.lost;
 	frame.detailed = record.detailed;
-	for (size_t op = 0; op < by.size(); ++op) frame.by[op] = static_cast<double>(by[op]) * m_period_ms;
+	for (size_t op = 0; op < by.size(); ++op) frame.by[op] = by[op] * m_period_ms;
 	if (record.detailed) {
-		std::vector<std::pair<std::pair<uint8_t, uint64_t>, std::pair<uint64_t, uint32_t>>> list(tops.begin(), tops.end());
+		std::vector<std::pair<std::pair<uint8_t, uint64_t>, std::pair<double, uint32_t>>> list(tops.begin(), tops.end());
 		std::ranges::sort(list, [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
 		frame.top_count = static_cast<uint32_t>(std::min(list.size(), Common::FrameProfile::GpuFrame::TopCount));
 		for (uint32_t index = 0; index < frame.top_count; ++index) {
 			const auto& [key, value] = list[index];
-			frame.top[index]         = {key.second, static_cast<double>(value.first) * m_period_ms, value.second,
-			                            static_cast<GpuOp>(key.first)};
+			frame.top[index]         = {key.second, value.first * m_period_ms, value.second, static_cast<GpuOp>(key.first)};
 		}
 	}
 	Release(record);
