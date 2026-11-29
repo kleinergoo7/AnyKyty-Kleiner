@@ -216,6 +216,10 @@ class EngineRun(unittest.TestCase):
             self.assertEqual(first["counts"]["table_slots_resolved"], 400)
             self.assertEqual(first["counts"]["descriptors_written"], 20)
             self.assertEqual(first["counts"]["null_images"], 3)
+            if sys.platform in ("linux", "win32"):
+                self.assertIsInstance(first["memory"]["rss_mib"], int)
+            if sys.platform == "win32":
+                self.assertIsInstance(first["memory"]["private_commit_mib"], int)
             self.assertGreater(first["stages"]["tables"], 3.0)
             self.assertGreater(first["stages"]["idle"], 1.5)
             self.assertIn("execute;dispatch;prepare_bindings;tables", first["paths"])

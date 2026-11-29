@@ -1,4 +1,5 @@
 #include "common/frameProfile.h"
+#include "common/hostStats.h"
 
 #include <algorithm>
 #include <array>
@@ -468,17 +469,20 @@ std::string Quote(std::string_view text) {
 	return out + "\"";
 }
 
-std::optional<uint64_t> RssMib() {
+ProcessMemory ReadFrameMemory() {
 #ifdef _WIN32
-	return std::nullopt;
+	return ReadProcessMemory();
 #else
+	ProcessMemory result {};
 	std::FILE* file = std::fopen("/proc/self/statm", "r");
-	if (file == nullptr) return std::nullopt;
+	if (file == nullptr) return result;
 	unsigned long long size = 0, resident = 0;
 	const bool         read = std::fscanf(file, "%llu %llu", &size, &resident) == 2;
 	std::fclose(file);
-	if (!read) return std::nullopt;
-	return resident * static_cast<uint64_t>(sysconf(_SC_PAGESIZE)) / (1024u * 1024u);
+	if (const auto page_size = sysconf(_SC_PAGESIZE); read && page_size > 0) {
+		result.rss = resident * static_cast<uint64_t>(page_size);
+	}
+	return result;
 #endif
 }
 
@@ -654,12 +658,17 @@ private:
 	}
 
 	void Rotate() {
-		std::fflush(m_state.file);
-		if (m_state.file_bytes < RotateBytes) return;
+		if (m_state.file == nullptr || m_state.file_bytes < RotateBytes || SteadyNs() < m_rotate_after_ns) return;
 		std::fclose(m_state.file);
 		const auto      previous = std::filesystem::path(m_state.path).replace_extension(".1.jsonl");
 		std::error_code error;
 		std::filesystem::rename(m_state.path, previous, error);
+		if (error) {
+			m_state.file      = std::fopen(m_state.path.c_str(), "ab");
+			m_rotate_after_ns = SteadyNs() + 1'000'000'000u;
+			if (m_state.file != nullptr) std::setvbuf(m_state.file, nullptr, _IOFBF, 1u << 20u);
+			return;
+		}
 		m_state.file       = std::fopen(m_state.path.c_str(), "wb");
 		m_state.file_bytes = 0;
 		if (m_state.file == nullptr) {
@@ -950,8 +959,10 @@ private:
 		                    static_cast<double>(at(Counter::GuestFlipWaitUs)) / 1e3,
 		                    requested > presented ? requested - presented : 0);
 		line += ",\"memory\":{";
-		const auto rss = RssMib();
-		line += rss ? fmt::format("\"rss_mib\":{}", *rss) : std::string("\"rss_mib\":null");
+		constexpr uint64_t bytes_per_mib = 1024u * 1024u;
+		const auto memory = ReadFrameMemory();
+		line += memory.rss ? fmt::format("\"rss_mib\":{}", *memory.rss / bytes_per_mib) : std::string("\"rss_mib\":null");
+		if (memory.private_bytes) line += fmt::format(",\"private_commit_mib\":{}", *memory.private_bytes / bytes_per_mib);
 		for (size_t gauge = 0; gauge < GaugeCount; ++gauge) {
 			line += fmt::format(",\"{}\":{}", GaugeNames[gauge], now.gauges[gauge]);
 		}
@@ -996,10 +1007,11 @@ private:
 	State&                    m_state;
 	std::unique_ptr<Snapshot> m_base;
 	std::unique_ptr<Snapshot> m_partial;
-	double                    m_ticks_per_ms = 1e6;
-	int32_t                   m_flipper      = -1;
-	uint64_t                  m_last_line_ns = 0;
-	uint64_t                  m_last_cpu_ns  = 0;
+	double                    m_ticks_per_ms     = 1e6;
+	int32_t                   m_flipper          = -1;
+	uint64_t                  m_last_line_ns     = 0;
+	uint64_t                  m_last_cpu_ns      = 0;
+	uint64_t                  m_rotate_after_ns  = 0;
 };
 
 std::string MetaLine(const State& state) {

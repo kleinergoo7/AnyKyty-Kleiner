@@ -352,6 +352,12 @@ Add `--state-coverage` to compare explicitly selected states on candidate passes
 
 Add `--resource-coverage` to compare each shader's reflected texture dimensions with the views recorded in the reference manifest. A matching dimension set supports a candidate but supplies neither resource ordering nor numeric classes, view formats or indirect binding information. The optional inventory exports the declared texture dimensions alongside raw resource types, slots and flags. [Serialized resource types](https://github.com/rpatty-dev/PercyStar/blob/main/docs/SGD5-layout.md)
 
+#### Live frame profile window
+
+Set `KYTY_FRAME_PROFILE` to an output directory before starting the title. From the repository root, open the same directory with `python tools/frame-live.py "C:\profiles\run"` on Windows or `python3 tools/frame-live.py ~/profiles/run` on Linux. Use Python 3.9 or newer with Tkinter. The python.org Windows installer includes Tcl/Tk, and Debian and Ubuntu provide it in `python3-tk`.
+
+The window reads the profile every half second and follows log rotation. Add `--pid <process-id>` to close it when the title process exits. RAM is the process working set on Windows and the resident set on Linux. Windows also reports private committed memory.
+
 ### AnyPS5 settings that an AnyKyty session also reads
 
 The window, the flip and vblank pacing, the guest memory and the thread priority of the presenter are AnyPS5's, so their `ANYPS5_*` and `APS5_*` settings apply with the Kyty backend. Each has its row in [ENVIRONMENT](ENVIRONMENT.md); this table says what it does here. Settings read only by AnyPS5's own GPU driver (`core/libs/prx/libSceAgcDriver/Execution/`, which this build does not compile) have no effect: `ANYPS5_PRESENT_MODE` is replaced by `KYTY_PRESENT_MODE`. `ANYPS5_GPU` is read by this build too.
