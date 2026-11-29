@@ -239,6 +239,7 @@ namespace {
 
 using namespace Libs::Graphics;
 
+constexpr uint64_t MiB = 1024ull * 1024;
 constexpr uint64_t GiB          = 1024ull * 1024 * 1024;
 constexpr uint64_t GuestBytes   = 0x20000;
 constexpr uint64_t LazyCaseOffset = 192 * 1024;
