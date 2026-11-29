@@ -4,6 +4,7 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/frameProfile.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/hackNotice.h"
@@ -35,6 +36,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -1977,6 +1979,7 @@ void RenderExecutor::DropUnusedTableElements(TableBindingState& state, PreparedB
 
 void RenderExecutor::FinishTableBindings(TableBindingState& state,
                                          const PreparedBindings& prepared) {
+	KYTY_FRAME_STAGE(Tables);
 	if (!TableResolutions::Current(state.ranges)) {
 		m_table_stats.left_renewed++;
 		UnpinTableBindings(state);
@@ -2355,6 +2358,7 @@ void RenderExecutor::BindRenderTarget(ImageId id) {
 }
 
 void RenderExecutor::ResetBindings() {
+	KYTY_FRAME_STAGE(ResetBindings);
 	m_table_reset_stamp = m_table_prepare_stamp;
 	for (auto& elements: m_retired_table_elements) {
 		for (auto& [dwords, element]: elements) {
@@ -2458,6 +2462,7 @@ bool RenderExecutor::RuntimeTablesFit(const ShaderStageRuntime& stage) {
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
+	KYTY_FRAME_STAGE(PrepareBindings);
 	EXIT_IF(!runtime);
 	const auto& program  = runtime.module->info;
 	const auto& snapshot = *runtime.resources;
@@ -2522,6 +2527,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.tables_reused = false;
 	prepared.table_visits.clear();
 	prepared.table_moved_slots.clear();
+	std::optional<Common::FrameProfile::Scope> tables_stage(std::in_place, Common::FrameProfile::Stage::Tables);
 	m_table_stats.bindings++;
 	const auto stamp = ++m_table_prepare_stamp;
 	TableBindingState* table_state = nullptr;
@@ -2657,6 +2663,12 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			}
 		}
 	}
+	if (Common::FrameProfile::On()) [[unlikely]] {
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::TableSlotsResolved,
+		                            (prepared.tables_reused ? prepared.table_visits.size() : prepared.table_slots.size()) +
+		                                prepared.runtime_table_images.size());
+	}
+	tables_stage.reset();
 	if (!same_program || prepared.samplers.size() != program.info.samplers.size() ||
 	    prepared.last_samplers != snapshot.samplers) {
 		prepared.samplers.clear();
@@ -2992,6 +3004,7 @@ bool RenderExecutor::StageTemplateCommit(const PipelineCache::Pipeline& pipeline
 
 void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
                                             std::span<PreparedBindings* const> stages, const DrawTemplate& found) {
+	KYTY_FRAME_STAGE(Commit);
 	auto                           vk_buffer = buffer.Handle();
 	ShaderRecompiler::IR::PushData push_data;
 	bool                           has_push_data = false;
@@ -3042,6 +3055,8 @@ void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const Pipelin
 				default: EXIT("invalid template commit binding kind %u\n", static_cast<uint32_t>(slot.kind));
 			}
 		}
+		KYTY_FRAME_STAGE(DescriptorWrites);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten, commit.slots.size());
 		if (commit.push) {
 			vk_buffer.pushDescriptorSetWithTemplateKHR(commit.update_template, pipeline.pipeline_layout, commit.index,
 			                                           m_commit_data.data(), m_commit_data.size());
@@ -3143,6 +3158,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocations_x) {
 	KYTY_PROFILER_FUNCTION();
+	KYTY_FRAME_STAGE(BindBuffers);
 	const auto& program  = prepared.runtime->module->info;
 	const auto& snapshot = *prepared.runtime->resources;
 	const auto& layout   = program.bindings;
@@ -3260,6 +3276,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 
 void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
+	KYTY_FRAME_STAGE(BindImages);
 	const auto& program       = prepared.runtime->module->info;
 	const auto& snapshot      = *prepared.runtime->resources;
 	const Common::HackNotice::ScopedShader shader_scope(program.shader_hash);
@@ -3557,6 +3574,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
                                     const PipelineCache::Pipeline&     pipeline,
                                     std::span<PreparedBindings* const> prepared_bindings) {
 	KYTY_PROFILER_FUNCTION();
+	KYTY_FRAME_STAGE(Commit);
 	auto                           vk_buffer              = buffer.Handle();
 	size_t                         image_descriptor_count = 0;
 	ShaderRecompiler::IR::PushData push_data;
@@ -3988,8 +4006,10 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 		                          !StageTemplateCommit(pipeline, target);
 	}
 	if (!m_descriptor_writes.empty()) {
+		KYTY_FRAME_STAGE(DescriptorWrites);
 		EXIT_IF(!target.layout);
 		if (target.push) {
+			Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten, m_descriptor_writes.size());
 			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, target.index,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
@@ -4045,6 +4065,8 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			}
 			PatchTableSetUpdate(set, m_descriptor_writes, m_table_writes, m_descriptor_copies, m_slot_set_writes);
 			m_table_writes.clear();
+			Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten,
+			                            m_descriptor_writes.size() + m_descriptor_copies.size());
 			device.updateDescriptorSets(static_cast<uint32_t>(m_descriptor_writes.size()),
 			                            m_descriptor_writes.data(),
 			                            static_cast<uint32_t>(m_descriptor_copies.size()),
@@ -4066,6 +4088,8 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				state.slot_set_current = true;
 			}
 			if (!m_table_writes.empty() || !m_descriptor_copies.empty()) {
+				Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten,
+				                            m_table_writes.size() + m_descriptor_copies.size());
 				device.updateDescriptorSets(static_cast<uint32_t>(m_table_writes.size()),
 				                            m_table_writes.data(),
 				                            static_cast<uint32_t>(m_descriptor_copies.size()),
@@ -4090,6 +4114,8 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 		    m_runtime_table_infos != m_table_image_infos || m_runtime_table_serials != m_runtime_table_live_serials) {
 			set = heap.CommitRuntimeTable(static_cast<uint32_t>(std::max<size_t>(m_table_image_infos.size(), 1u)));
 			if (!m_table_image_infos.empty()) {
+				KYTY_FRAME_STAGE(DescriptorWrites);
+				Common::FrameProfile::Count(Common::FrameProfile::Counter::DescriptorsWritten, m_table_image_infos.size());
 				vk::WriteDescriptorSet write {};
 				write.dstSet          = set;
 				write.dstBinding      = ShaderRecompiler::IR::RuntimeTableBinding;

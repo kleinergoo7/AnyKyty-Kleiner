@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #if defined(ANYPS5_KYTY)
 #include "common/fallback.h"
+#include "common/frameProfile.h"
 #include "common/runtimeSwitches.h"
 #endif
 #include "common/hackNotice.h"
@@ -543,13 +544,17 @@ void GuestGpu::ExecutionThread() {
 	auto&              operations     = m_resolving ? m_resolved : m_operations;
 	for (;;) {
 		if (m_urgent_pending.load(std::memory_order_relaxed) != 0) {
+			KYTY_FRAME_STAGE(Urgent);
 			RunUrgentCommands();
 		}
 		auto operation = operations.TryPop();
 		if (!operation) {
 			m_executed.Notify();
 			unnotified = 0;
-			operation  = operations.Pop();
+			{
+				KYTY_FRAME_STAGE(Idle);
+				operation = operations.Pop();
+			}
 			if (!operation) {
 				if (operations.IsStopped()) {
 					break;
@@ -1100,7 +1105,18 @@ static const char* OperationName(GpuOperationKind kind) {
 	return "other";
 }
 
+constexpr Common::FrameProfile::Stage OperationStages[] = {
+    Common::FrameProfile::Stage::Draw,     Common::FrameProfile::Stage::Draw,     Common::FrameProfile::Stage::Draw,
+    Common::FrameProfile::Stage::Dispatch, Common::FrameProfile::Stage::Dispatch, Common::FrameProfile::Stage::Callback};
+constexpr Common::FrameProfile::Counter OperationCounters[] = {
+    Common::FrameProfile::Counter::Draws,      Common::FrameProfile::Counter::Draws,
+    Common::FrameProfile::Counter::Draws,      Common::FrameProfile::Counter::Dispatches,
+    Common::FrameProfile::Counter::Dispatches, Common::FrameProfile::Counter::Callbacks};
+static_assert(std::size(OperationStages) == static_cast<size_t>(GpuOperationKind::Callback) + 1);
+
 void CommandProcessor::Execute(GpuOperation& operation) {
+	const Common::FrameProfile::Scope frame_stage(OperationStages[static_cast<size_t>(operation.kind)]);
+	Common::FrameProfile::Count(OperationCounters[static_cast<size_t>(operation.kind)]);
 	EXIT_IF(operation.processor != this);
 	m_renderer.GetBufferCache().PaceGuestMirror();
 	StallSnapshot::NoteOperation(GetScheduler().CurrentTick(), OperationName(operation.kind),

@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/frameProfile.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -11,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
 #include "graphics/host_gpu/renderer/lodStats.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
@@ -104,7 +106,10 @@ public:
 	[[nodiscard]] uint64_t FrameNumber() const noexcept { return m_frame_number; }
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] uint64_t FlipNumber() const noexcept { return m_flip_number.load(std::memory_order_relaxed); }
-	void NoteFlip() noexcept { m_flip_number.fetch_add(1, std::memory_order_relaxed); }
+	void NoteFlip() noexcept {
+		m_flip_number.fetch_add(1, std::memory_order_relaxed);
+		if (Common::FrameProfile::On()) [[unlikely]] ProfileFlip();
+	}
 #endif
 	[[nodiscard]] bool UnmappedSince(uint64_t version, uint64_t vaddr, uint64_t size) const;
 	bool               AdmitMemory(uint64_t address, uint64_t size);
@@ -129,6 +134,7 @@ public:
 	void TriggerInterrupt(int event_id, uint32_t context_id);
 
 private:
+	void ProfileFlip() noexcept;
 	bool ReserveMirrorRange(uint64_t address, uint64_t size);
 	[[nodiscard]] bool RayQueryMemoryReadable(uint64_t address, uint64_t size);
 	void CacheTlasMemory(const ShaderStageRuntime& runtime);
@@ -228,6 +234,7 @@ private:
 	uint32_t                  m_use_scan_countdown    = 0;
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
+	std::unique_ptr<FrameGpuTimer> m_frame_gpu_timer;
 
 	Common::Mutex                        m_interrupt_mutex;
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;

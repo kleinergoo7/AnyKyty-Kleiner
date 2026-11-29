@@ -97,6 +97,7 @@ PipelineCache::StallScope::StallScope(PipelineCache& cache, const char* what, ui
                                       bool hold_clock)
     : StallScope(cache, hold_clock) {
 	PipelineRouteNote() = nullptr;
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::Waits);
 	m_what    = what;
 	m_hash    = hash;
 	m_why     = why;

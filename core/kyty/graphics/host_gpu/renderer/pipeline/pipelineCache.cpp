@@ -16,6 +16,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/frameProfile.h"
 #if defined(ANYPS5_KYTY)
 #include "common/fallback.h"
 #endif
@@ -1367,6 +1368,7 @@ bool ShaderVariantLog() {
 }
 
 void LogRuntimePipelineMiss(const char* kind, const char* route, uint64_t variant, uint64_t shader) {
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::PipelinesMissed);
 	if (!ShaderVariantLog()) return;
 	PipelineCacheLog("[kyty-startup] runtime_pipeline kind={} route={} variant={:016x} shader={:016x} monotonic_ns={}",
 	                 kind, route, variant, shader,
@@ -4237,6 +4239,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
                                                             const DrawTargets&     targets,
                                                             bool                   allow_async,
                                                             bool                   native_bindings, bool ready_only) {
+	KYTY_FRAME_STAGE(PipelineLookup);
 	if (m_foreground_compile.Cancelled()) return nullptr;
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
@@ -4967,6 +4970,7 @@ bool PipelineCache::GetGenericCheckStage(const ShaderStageRuntime& exact, Shader
 }
 
 PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComputeInputInfo& input_info) {
+	KYTY_FRAME_STAGE(PipelineLookup);
 	if (m_foreground_compile.Cancelled()) return nullptr;
 	const auto& module = *input_info.stage.module;
 	if (const auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
@@ -5006,6 +5010,7 @@ PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComput
 
 PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
+	KYTY_FRAME_STAGE(PipelineLookup);
 
 	if (m_foreground_compile.Cancelled()) return nullptr;
 	const auto& module = *input_info.stage.module;

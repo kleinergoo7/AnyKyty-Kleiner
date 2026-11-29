@@ -6,6 +6,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/file.h"
+#include "common/frameProfile.h"
 #include "common/threadSafety.h"
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -946,6 +947,7 @@ private:
 		StallScope(PipelineCache& cache, bool hold_clock);
 		PipelineCache&                m_cache;
 		std::optional<GuestClockHold> m_clock_hold;
+		Common::FrameProfile::Scope   m_frame_stage {Common::FrameProfile::Stage::CompileWait};
 #if defined(ANYPS5_KYTY)
 		std::chrono::steady_clock::time_point m_started;
 		const char*                           m_what = nullptr;

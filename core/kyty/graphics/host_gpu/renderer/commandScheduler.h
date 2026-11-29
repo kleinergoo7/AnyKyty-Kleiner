@@ -26,6 +26,8 @@
 
 namespace Libs::Graphics {
 
+class FrameGpuTimer;
+
 class CommandScheduler {
 public:
 	CommandScheduler(RenderContext& context, GraphicContext& graphics,
@@ -81,6 +83,7 @@ public:
 	[[nodiscard]] RenderContext&   Context() const noexcept { return m_context; }
 	[[nodiscard]] GraphicContext&  Graphics() const noexcept { return m_graphics; }
 	[[nodiscard]] HostCopyQueue* HostCopies() noexcept { return m_host_copies.get(); }
+	void SetFrameTimer(FrameGpuTimer* timer) noexcept { m_frame_timer = timer; }
 	using SubmitHook = void (*)(void* userdata, CommandBuffer& command, SubmitInfo& submit);
 	void SetSubmitHook(SubmitHook hook, void* userdata) noexcept {
 		m_submit_hook      = hook;
@@ -188,6 +191,7 @@ private:
 	std::unique_ptr<HostCopyQueue> m_host_copies;
 	SubmitHook                     m_submit_hook      = nullptr;
 	void*                          m_submit_hook_data = nullptr;
+	FrameGpuTimer*                 m_frame_timer      = nullptr;
 #if defined(ANYPS5_KYTY)
 	Common::AnnotatedMutex      m_flip_mutex;
 	std::condition_variable_any m_flip_changed;

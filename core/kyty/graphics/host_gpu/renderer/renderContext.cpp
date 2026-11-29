@@ -49,6 +49,18 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 #if defined(ANYPS5_KYTY)
 	m_pipeline_cache.SetRenderContext(this);
 #endif
+	Common::FrameProfile::Configure();
+	if (Common::FrameProfile::GpuEvery() != 0) {
+		m_frame_gpu_timer = FrameGpuTimer::Create(graphics);
+		m_command_scheduler.SetFrameTimer(m_frame_gpu_timer.get());
+		Common::FrameProfile::SetGpuTimer(m_frame_gpu_timer.get());
+	}
+}
+
+void RenderContext::ProfileFlip() noexcept {
+	const auto ending = Common::FrameProfile::OpenFrame();
+	const auto slot   = m_frame_gpu_timer != nullptr ? m_frame_gpu_timer->OnFlip(ending, Common::FrameProfile::GpuEvery()) : -1;
+	Common::FrameProfile::EndFrame(slot);
 }
 
 RenderContext::~RenderContext() {
@@ -81,6 +93,9 @@ void RenderContext::ShutdownGpu() {
 	}
 	m_command_scheduler.DrainPriorityOperations();
 	m_gpu.reset();
+	Common::FrameProfile::Stop();
+	m_command_scheduler.SetFrameTimer(nullptr);
+	m_frame_gpu_timer.reset();
 	m_video_out = nullptr;
 	m_render_executor.ReportThin();
 	m_pipeline_cache.FlushManifestRecording();
