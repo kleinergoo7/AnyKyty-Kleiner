@@ -1036,6 +1036,20 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		if (byte_keys && !use_selector) {
 			if (!indirect.table_scalar && table.Format() == Prospero::BufferFormat::kInvalid) {
+				if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
+					if (fixed_heap != nullptr) {
+						ImageHeapView idle;
+						if (runtime.image_heap == nullptr || !runtime.image_heap->NullSlots(idle)) return false;
+						AppendFixedHeap(snapshot.flattened_srt, descriptors, specializations, resource_index,
+						                *fixed_heap, idle);
+						return true;
+					}
+				}
+				if (fixed_keys != 0u) {
+					AppendIdleCandidates(snapshot.flattened_srt, descriptors, specializations, resource_index,
+					                     dword_count, {fixed_keys, fixed_children});
+					return true;
+				}
 				descriptors[resource_index] = {.dword_count = dword_count};
 				return true;
 			}
@@ -1087,28 +1101,36 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				                                               : std::span<const uint32_t> {};
 				if (image_heap && !avoid_heap && runtime.image_heap != nullptr &&
 				    image.resource_class == ImageResourceClass::Sampled &&
-				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image, false, fixed_kinds, byte_keys},
-				                                view)) {
-					snapshot.specialization_reads.emplace_back(table_base, table_size);
-					if (fixed_heap != nullptr) {
-						AppendFixedHeap(snapshot.flattened_srt, descriptors, specializations, resource_index, *fixed_heap,
-						                view);
+				    image.mip_mode != ImageMipMode::Dynamic) {
+					if (count == 0u && fixed_heap != nullptr) {
+						ImageHeapView idle;
+						if (!runtime.image_heap->NullSlots(idle)) return false;
+						AppendFixedHeap(snapshot.flattened_srt, descriptors, specializations, resource_index,
+						                *fixed_heap, idle);
 						return true;
 					}
-					if (view.kinds.empty()) return true;
-					auto root = root_resource;
-					root.indirect_root = resource_index;
-					root.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
-					root.heap = true;
-					specializations[resource_index] = root;
-					snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
-					    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
-					for (const auto& kind: view.kinds) {
-						descriptors.push_back(kind);
-						specializations.push_back(root);
+					if (runtime.image_heap->Acquire(
+					        {table_base, table_size, step, first, count, &image, false, fixed_kinds, byte_keys}, view)) {
+						snapshot.specialization_reads.emplace_back(table_base, table_size);
+						if (fixed_heap != nullptr) {
+							AppendFixedHeap(snapshot.flattened_srt, descriptors, specializations, resource_index,
+							                *fixed_heap, view);
+							return true;
+						}
+						if (view.kinds.empty()) return true;
+						auto root = root_resource;
+						root.indirect_root = resource_index;
+						root.indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+						root.heap = true;
+						specializations[resource_index] = root;
+						snapshot.flattened_srt.insert(snapshot.flattened_srt.end(),
+						    {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
+						for (const auto& kind: view.kinds) {
+							descriptors.push_back(kind);
+							specializations.push_back(root);
+						}
+						return true;
 					}
-					return true;
 				}
 			}
 			if (fixed_heap != nullptr) return false;
@@ -3315,8 +3337,10 @@ static void AppendIdleCandidates(std::vector<uint32_t>& flattened_srt, std::vect
                                  uint32_t dword_count, FixedCandidates fixed) {
 	auto child          = specializations[resource];
 	child.indirect_root = resource;
+	if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) MarkFixedHeap(resource);
 	for (uint32_t i = 0; i < fixed.children; ++i) {
 		descriptors.push_back({.dword_count = dword_count});
+		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) MarkFixedHeap(specializations.size());
 		specializations.push_back(child);
 	}
 	auto& root                      = specializations[resource];
