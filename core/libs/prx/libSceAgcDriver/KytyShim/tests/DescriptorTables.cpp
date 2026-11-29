@@ -1212,6 +1212,20 @@ int RuntimeTablesIncremental() {
 			const auto after = dispatch(changed);
 			Check(after.slots_checked == 0u && after.slots_written == 0u && after.untouched == 1u,
 			      "the table stays settled after a recreation");
+			const auto same_view = RenderExecutorTestAccess::RuntimeInfos(rig.executor);
+			RenderExecutorTestAccess::RenewRuntimeSlotImage(rig.executor, renderer.GetTextureCache(), 900u % Slots);
+			settle();
+			const auto renewed       = dispatch(changed);
+			const auto renewed_infos = RenderExecutorTestAccess::RuntimeInfos(rig.executor);
+			Check(renewed.slots_checked == 1u && renewed.slots_written == 1u && renewed_infos.size() == same_view.size() &&
+			          renewed_infos[900u % Slots] == same_view[900u % Slots],
+			      "an image renewed behind the same view handle is written again (H1)");
+			settle();
+			(void)dispatch(changed);
+			settle();
+			const auto renewed_quiet = dispatch(changed);
+			Check(renewed_quiet.slots_checked == 0u && renewed_quiet.slots_written == 0u,
+			      "the table settles after an image renewed behind the same view handle");
 			const auto other_table = RuntimeTable(textures, Slots, 333u, 503u, device.address + 0x10000u);
 			const auto other       = snapshot_of(other_table);
 			PreparedBindings other_prepared;

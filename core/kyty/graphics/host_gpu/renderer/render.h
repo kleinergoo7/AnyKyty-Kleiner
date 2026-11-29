@@ -358,6 +358,7 @@ private:
 		uint64_t                            slots_id = 0;
 		uint32_t                            matching_slots = 0;
 		uint32_t                            grouped_slots = 0;
+		uint32_t                            element_limit = 0;
 		TableElements                       elements;
 		std::vector<TableSlot>              slots;
 	};
@@ -446,6 +447,7 @@ private:
 		std::vector<uint64_t>                marks;
 		uint64_t                             mark_stamp = 0;
 		uint64_t                             last_prepared = 0;
+		uint64_t                             last_frame    = 0;
 		struct Checked {
 			static constexpr uint32_t None      = UINT32_MAX;
 			static constexpr uint32_t NullImage = UINT32_MAX - 1;
@@ -735,6 +737,7 @@ private:
 		uint64_t                                            version       = 1;
 		uint64_t                                            log_floor     = 1;
 		uint64_t                                            last_used     = 0;
+		uint64_t                                            last_frame    = 0;
 		uint32_t                                            capacity      = 0;
 		uint32_t                                            total         = 0;
 		uint32_t                                            current       = UINT32_MAX;
@@ -759,6 +762,11 @@ private:
 		uint64_t fixed_reused   = 0;
 		uint64_t fixed_created  = 0;
 		uint64_t fixed_retired  = 0;
+		uint64_t copied         = 0;
+		uint64_t idle_retired   = 0;
+		uint64_t pressure_trims = 0;
+		uint64_t table_barriers = 0;
+		uint64_t image_barriers = 0;
 		uint64_t window_ns     = 0;
 		uint64_t frame         = 0;
 		uint64_t resets        = 0;
@@ -776,6 +784,10 @@ private:
 	void WriteRuntimeSlots(const RuntimeTableState& state, vk::DescriptorSet set, std::span<const uint32_t> slots);
 	void ReleaseRuntimeTableState(RuntimeTableState& state);
 	void TrimRuntimeTableStates();
+	void RetireIdleTableStates();
+	void ReleaseTableBindingState(TableBindingState& state);
+	[[nodiscard]] uint64_t CurrentFrame() const;
+	[[nodiscard]] static size_t RuntimeStateBytes(const RuntimeTableState& state);
 	void LogRuntimeTableSummary();
 	[[nodiscard]] static const ShaderRecompiler::IR::DescriptorValue&
 	RuntimeTableValue(const RuntimeTableState::Range& range, uint32_t slot);
