@@ -11,8 +11,8 @@ struct RenderExecutorTestAccess {
 	                         TextureBinding& binding) {
 		return executor.ReuseTextureLookup(lookup, binding);
 	}
-	static size_t RingSets(const RenderExecutor& executor, const ShaderModule& module) {
-		return executor.m_table_states.at(&module.info).ring.size();
+	static size_t RingSets(const RenderExecutor&, const PreparedBindings& prepared) {
+		return static_cast<const RenderExecutor::TableBindingState*>(prepared.table_state)->ring.size();
 	}
 	static size_t TableStates(const RenderExecutor& executor) { return executor.m_table_states.size(); }
 	static bool   RuntimeTablesFit(RenderExecutor& executor, const ShaderStageRuntime& stage) {

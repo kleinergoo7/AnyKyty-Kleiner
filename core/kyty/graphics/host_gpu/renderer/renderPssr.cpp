@@ -86,6 +86,9 @@ RenderExecutor::~RenderExecutor() {
 	for (const auto& [hash, update_template]: m_commit_templates) {
 		device.destroyDescriptorUpdateTemplate(update_template, nullptr);
 	}
+	for (const auto& [signature, layout]: m_table_source_layouts) {
+		device.destroyDescriptorSetLayout(layout, nullptr);
+	}
 }
 
 RenderExecutor::UpscalerFeature* RenderExecutor::UpscalerFeatureFor(const Pssr::Request& request,

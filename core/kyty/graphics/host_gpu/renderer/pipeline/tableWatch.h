@@ -12,7 +12,7 @@
 
 namespace Libs::Graphics {
 
-using TableElementJournal = ChangeJournal<16>;
+using TableElementJournal = ChangeJournal<20>;
 
 class TableWatch final {
 public:

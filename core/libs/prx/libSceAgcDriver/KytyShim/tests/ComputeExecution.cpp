@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <span>
@@ -2718,11 +2719,425 @@ void RuntimeImageTables(const Gpu& gpu) {
 	if (marks.buffer) DestroyHostBuffer(gpu, marks);
 }
 
+struct TableCostSetup {
+	vk::DescriptorSetLayout set_layout     = nullptr;
+	vk::DescriptorSetLayout empty_layout   = nullptr;
+	vk::DescriptorSetLayout table_layout   = nullptr;
+	vk::PipelineLayout      pipeline_layout = nullptr;
+	vk::ShaderModule        module         = nullptr;
+	vk::Pipeline            pipeline       = nullptr;
+	vk::DescriptorPool      pool           = nullptr;
+	vk::DescriptorSet       set            = nullptr;
+	vk::DescriptorSet       table_set      = nullptr;
+	Recompiler::IR::PushData push {};
+	std::vector<HostBuffer> buffers;
+	HostBuffer              srt;
+	HostBuffer              marks;
+	uint32_t                table_slots = 0;
+};
+
+constexpr uint32_t TableCostLimit = 262144u;
+
+TableCostSetup BuildTableCost(const Gpu& gpu, const Recompiler::IR::CompiledShaderInfo& info, std::span<const uint32_t> spirv,
+                              const Recompiler::IR::ResourceSnapshot&     snapshot,
+                              const std::array<uint32_t, UserDataDwords>& user, Subgroup32 subgroup32, vk::Sampler sampler,
+                              const std::function<vk::ImageView(const Recompiler::IR::DescriptorValue&)>& view_of) {
+	TableCostSetup setup;
+	const auto&    layout = info.bindings;
+	std::vector<uint32_t> shader_data(layout.ShaderDataDwords(), 0u);
+	for (size_t i = 0; i < info.info.user_data_registers.size(); i++) {
+		shader_data[i] = user[info.info.user_data_registers[i] - info.user_data_base];
+	}
+	const auto buffer_count = layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)];
+	setup.buffers.resize(buffer_count);
+	for (uint32_t i = 0; i < info.info.buffers.size(); i++) {
+		const auto index = info.info.buffers[i].descriptor_index;
+		if (index == UINT32_MAX) continue;
+		ShaderBufferResource descriptor;
+		std::copy_n(snapshot.buffers[i].dwords.begin(), std::size(descriptor.fields), descriptor.fields);
+		auto*      host  = reinterpret_cast<void*>(static_cast<uintptr_t>(descriptor.Base48()));
+		const auto bytes = descriptor.GetSize();
+		setup.buffers[index] = CreateHostBuffer(gpu, bytes);
+		std::memcpy(setup.buffers[index].mapped, host, bytes);
+		shader_data[layout.MemorySizeDword() + index] = static_cast<uint32_t>(bytes);
+	}
+	Require(Recompiler::IR::WriteSnapshotWords(layout, info.info.buffers, snapshot, shader_data),
+	        "table cost: the snapshot gives the table positions");
+	std::vector<Recompiler::IR::RuntimeTableRange> ranges;
+	if (layout.UsesRuntimeTables()) {
+		setup.table_slots = Recompiler::IR::RuntimeTableRanges(info.info.images, snapshot, ranges);
+		for (const auto& range: ranges) shader_data[layout.RuntimeTableDword() + range.root] = range.base;
+	}
+	std::ranges::copy(shader_data, setup.push.dwords.begin() + layout.push_data_start_dword);
+
+	std::vector<vk::DescriptorSetLayoutBinding> set_bindings;
+	uint32_t                                    sampled = 0;
+	for (auto mask = layout.descriptor_mask; mask != 0; mask &= mask - 1u) {
+		const auto kind    = static_cast<BindingKind>(std::countr_zero(mask));
+		const auto count   = layout.descriptor_counts[static_cast<size_t>(kind)];
+		const auto binding = Recompiler::IR::NativeBinding(ShaderType::Compute, kind);
+		if (kind == BindingKind::Buffers) {
+			set_bindings.push_back({binding, vk::DescriptorType::eStorageBuffer, count, vk::ShaderStageFlagBits::eCompute, nullptr});
+		} else if (kind == BindingKind::FaultBuffer) {
+			setup.marks = CreateHostBuffer(gpu, BufferCache::FAULT_BUFFER_SIZE);
+			set_bindings.push_back({binding, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute, nullptr});
+		} else if (kind == BindingKind::FlattenedSrt) {
+			setup.srt = CreateHostBuffer(gpu, std::max<uint64_t>(4u, snapshot.flattened_srt.size() * 4u),
+			                             layout.flattened_srt_uniform ? vk::BufferUsageFlagBits::eUniformBuffer
+			                                                          : vk::BufferUsageFlagBits::eStorageBuffer);
+			std::memcpy(setup.srt.mapped, snapshot.flattened_srt.data(), snapshot.flattened_srt.size() * 4u);
+			set_bindings.push_back({binding,
+			                        layout.flattened_srt_uniform ? vk::DescriptorType::eUniformBuffer : vk::DescriptorType::eStorageBuffer,
+			                        1u, vk::ShaderStageFlagBits::eCompute, nullptr});
+		} else if (kind == BindingKind::Samplers) {
+			set_bindings.push_back({binding, vk::DescriptorType::eSampler, count, vk::ShaderStageFlagBits::eCompute, nullptr});
+		} else {
+			Require(Recompiler::IR::ImageBindingResourceClass(kind) == Recompiler::IR::ImageResourceClass::Sampled,
+			        "table cost: unexpected binding " + std::to_string(static_cast<uint32_t>(kind)));
+			set_bindings.push_back({binding, vk::DescriptorType::eSampledImage, count, vk::ShaderStageFlagBits::eCompute, nullptr});
+			sampled += count;
+		}
+	}
+	vk::DescriptorSetLayoutCreateInfo set_layout_info;
+	set_layout_info.bindingCount = static_cast<uint32_t>(set_bindings.size());
+	set_layout_info.pBindings    = set_bindings.data();
+	setup.set_layout   = Checked(gpu.device.createDescriptorSetLayout(set_layout_info), "table cost: set layout");
+	setup.empty_layout = Checked(gpu.device.createDescriptorSetLayout(vk::DescriptorSetLayoutCreateInfo {}), "table cost: empty layout");
+	std::vector<vk::DescriptorSetLayout> set_layouts {setup.set_layout};
+	if (layout.UsesRuntimeTables()) {
+		const vk::DescriptorBindingFlags flags =
+		    vk::DescriptorBindingFlagBits::ePartiallyBound | vk::DescriptorBindingFlagBits::eVariableDescriptorCount;
+		vk::DescriptorSetLayoutBindingFlagsCreateInfo flags_info;
+		flags_info.bindingCount  = 1;
+		flags_info.pBindingFlags = &flags;
+		const vk::DescriptorSetLayoutBinding table_binding {Recompiler::IR::RuntimeTableBinding, vk::DescriptorType::eSampledImage,
+		                                                    TableCostLimit, vk::ShaderStageFlagBits::eCompute, nullptr};
+		vk::DescriptorSetLayoutCreateInfo table_info;
+		table_info.pNext        = &flags_info;
+		table_info.bindingCount = 1;
+		table_info.pBindings    = &table_binding;
+		setup.table_layout      = Checked(gpu.device.createDescriptorSetLayout(table_info), "table cost: table layout");
+		set_layouts.push_back(setup.empty_layout);
+		set_layouts.push_back(setup.table_layout);
+	}
+	const vk::PushConstantRange push_range {vk::ShaderStageFlagBits::eCompute, 0u, Recompiler::IR::NativePushConstantSize};
+	vk::PipelineLayoutCreateInfo pipeline_layout_info;
+	pipeline_layout_info.setLayoutCount         = static_cast<uint32_t>(set_layouts.size());
+	pipeline_layout_info.pSetLayouts            = set_layouts.data();
+	pipeline_layout_info.pushConstantRangeCount = 1;
+	pipeline_layout_info.pPushConstantRanges    = &push_range;
+	setup.pipeline_layout = Checked(gpu.device.createPipelineLayout(pipeline_layout_info), "table cost: pipeline layout");
+	vk::ShaderModuleCreateInfo module_info;
+	module_info.codeSize = spirv.size() * sizeof(uint32_t);
+	module_info.pCode    = spirv.data();
+	setup.module         = Checked(gpu.device.createShaderModule(module_info), "table cost: module");
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup;
+	vk::ComputePipelineCreateInfo                         pipeline_info;
+	pipeline_info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
+	pipeline_info.stage.module = setup.module;
+	pipeline_info.stage.pName  = "main";
+	if (subgroup32 == Subgroup32::Required) {
+		subgroup.requiredSubgroupSize = HostSubgroup;
+		pipeline_info.stage.pNext     = &subgroup;
+	}
+	pipeline_info.layout = setup.pipeline_layout;
+	Checked(gpu.device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr, &setup.pipeline), "table cost: pipeline");
+
+	const std::array<vk::DescriptorPoolSize, 4> pool_sizes {
+	    vk::DescriptorPoolSize {vk::DescriptorType::eStorageBuffer, 16u}, vk::DescriptorPoolSize {vk::DescriptorType::eUniformBuffer, 4u},
+	    vk::DescriptorPoolSize {vk::DescriptorType::eSampler, 16u},
+	    vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, sampled + setup.table_slots + 64u}};
+	vk::DescriptorPoolCreateInfo pool_info;
+	pool_info.maxSets       = 2;
+	pool_info.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
+	pool_info.pPoolSizes    = pool_sizes.data();
+	setup.pool              = Checked(gpu.device.createDescriptorPool(pool_info), "table cost: pool");
+	vk::DescriptorSetAllocateInfo set_info;
+	set_info.descriptorPool     = setup.pool;
+	set_info.descriptorSetCount = 1;
+	set_info.pSetLayouts        = &setup.set_layout;
+	Checked(gpu.device.allocateDescriptorSets(&set_info, &setup.set), "table cost: set");
+	const auto dummy = view_of(Recompiler::IR::DescriptorValue {.dword_count = 8u});
+	std::vector<vk::DescriptorImageInfo> table_images(sampled, {nullptr, dummy, vk::ImageLayout::eShaderReadOnlyOptimal});
+	for (uint32_t i = 0; i < info.info.images.size(); ++i) {
+		const auto& image = info.info.images[i];
+		if (image.table_capacity != 0u && image.table_capacity != Recompiler::IR::RuntimeTableCapacity) {
+			const auto& table = *snapshot.image_tables.at(image.table);
+			for (uint32_t slot = 1; slot < table.slots.size() && image.table_descriptor_base + slot < table_images.size(); ++slot) {
+				table_images[image.table_descriptor_base + slot].imageView = view_of(table.slots[slot]);
+			}
+		} else if (image.descriptor_index < table_images.size() && i < snapshot.images.size()) {
+			table_images[image.descriptor_index].imageView = view_of(snapshot.images[i]);
+		}
+	}
+	std::vector<vk::DescriptorBufferInfo> buffer_infos;
+	for (const auto& buffer: setup.buffers) buffer_infos.push_back({buffer.buffer, 0u, VK_WHOLE_SIZE});
+	const vk::DescriptorBufferInfo srt_info {setup.srt.buffer, 0u, VK_WHOLE_SIZE};
+	const vk::DescriptorBufferInfo marks_info {setup.marks.buffer, 0u, VK_WHOLE_SIZE};
+	const vk::DescriptorImageInfo  sampler_info {sampler, nullptr, {}};
+	for (const auto& binding: set_bindings) {
+		vk::WriteDescriptorSet write;
+		write.dstSet          = setup.set;
+		write.dstBinding      = binding.binding;
+		write.descriptorType  = binding.descriptorType;
+		write.descriptorCount = binding.descriptorCount;
+		std::vector<vk::DescriptorImageInfo> samplers(binding.descriptorCount, sampler_info);
+		if (binding.binding == Recompiler::IR::NativeBinding(ShaderType::Compute, BindingKind::FaultBuffer) && setup.marks.buffer) {
+			write.pBufferInfo = &marks_info;
+		} else if (binding.descriptorType == vk::DescriptorType::eStorageBuffer && setup.srt.buffer &&
+		           binding.binding == Recompiler::IR::NativeBinding(ShaderType::Compute, BindingKind::FlattenedSrt)) {
+			write.pBufferInfo = &srt_info;
+		} else if (binding.descriptorType == vk::DescriptorType::eStorageBuffer) {
+			write.pBufferInfo = buffer_infos.data();
+		} else if (binding.descriptorType == vk::DescriptorType::eUniformBuffer) {
+			write.pBufferInfo = &srt_info;
+		} else if (binding.descriptorType == vk::DescriptorType::eSampler) {
+			write.pImageInfo = samplers.data();
+		} else {
+			write.pImageInfo = table_images.data();
+		}
+		gpu.device.updateDescriptorSets(1, &write, 0, nullptr);
+	}
+	if (layout.UsesRuntimeTables()) {
+		vk::DescriptorSetVariableDescriptorCountAllocateInfo variable;
+		variable.descriptorSetCount = 1;
+		variable.pDescriptorCounts  = &setup.table_slots;
+		vk::DescriptorSetAllocateInfo table_set_info;
+		table_set_info.pNext              = &variable;
+		table_set_info.descriptorPool     = setup.pool;
+		table_set_info.descriptorSetCount = 1;
+		table_set_info.pSetLayouts        = &setup.table_layout;
+		Checked(gpu.device.allocateDescriptorSets(&table_set_info, &setup.table_set), "table cost: table set");
+		std::vector<vk::DescriptorImageInfo> slots(setup.table_slots, {nullptr, dummy, vk::ImageLayout::eShaderReadOnlyOptimal});
+		for (const auto& range: ranges) {
+			if (!range.first) continue;
+			const auto& table = *snapshot.image_tables.at(range.table);
+			for (uint32_t slot = 1; slot < range.count && slot < table.slots.size(); ++slot) {
+				slots[range.base + slot].imageView = view_of(table.slots[slot]);
+			}
+		}
+		vk::WriteDescriptorSet table_write;
+		table_write.dstSet          = setup.table_set;
+		table_write.dstBinding      = Recompiler::IR::RuntimeTableBinding;
+		table_write.descriptorCount = setup.table_slots;
+		table_write.descriptorType  = vk::DescriptorType::eSampledImage;
+		table_write.pImageInfo      = slots.data();
+		gpu.device.updateDescriptorSets(1, &table_write, 0, nullptr);
+	}
+	return setup;
+}
+
+void DestroyTableCost(const Gpu& gpu, TableCostSetup& setup) {
+	gpu.device.destroyDescriptorPool(setup.pool);
+	gpu.device.destroyPipeline(setup.pipeline);
+	gpu.device.destroyShaderModule(setup.module);
+	gpu.device.destroyPipelineLayout(setup.pipeline_layout);
+	if (setup.table_layout) gpu.device.destroyDescriptorSetLayout(setup.table_layout);
+	gpu.device.destroyDescriptorSetLayout(setup.empty_layout);
+	gpu.device.destroyDescriptorSetLayout(setup.set_layout);
+	for (auto& buffer: setup.buffers) {
+		if (buffer.buffer) DestroyHostBuffer(gpu, buffer);
+	}
+	if (setup.srt.buffer) DestroyHostBuffer(gpu, setup.srt);
+	if (setup.marks.buffer) DestroyHostBuffer(gpu, setup.marks);
+}
+
+void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, uint32_t groups, uint32_t texture_count,
+                            uint32_t rounds) {
+	entries       = std::clamp(entries, 2u, Recompiler::IR::MaxIndirectDescriptorProbes - 1u);
+	samples       = std::clamp(samples, 1u, entries);
+	texture_count = std::max(texture_count, 1u);
+	const auto texel_bytes = size_t {entries} * 0x100u;
+	const auto table_bytes = std::max<size_t>(size_t {entries} * 32u, TableLanes * 16u);
+	auto* texels = static_cast<uint8_t*>(std::aligned_alloc(256, texel_bytes));
+	auto* table  = static_cast<uint32_t*>(std::aligned_alloc(256, (table_bytes + 255u) & ~size_t {255u}));
+	std::memset(texels, 0, texel_bytes);
+	const auto texture_descriptor = [&](uint32_t texture) {
+		const auto base = reinterpret_cast<uintptr_t>(texels + size_t {texture} * 0x100u) >> 8u;
+		return std::array<uint32_t, 8> {static_cast<uint32_t>(base),
+		                                static_cast<uint32_t>((base >> 32u) & 0xffu) | (TableFormat8888 << 20u) | (3u << 30u), 15u,
+		                                0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
+	};
+	const auto user_for = [&](uint32_t count) {
+		std::fill(g_tables.begin(), g_tables.end(), 0u);
+		g_tables[0x40u] = 0x12u;
+		std::memset(table, 0, table_bytes);
+		for (uint32_t entry = 0; entry < count; ++entry) {
+			const auto descriptor = texture_descriptor(entry);
+			std::copy(descriptor.begin(), descriptor.end(), table + size_t {entry} * 8u);
+		}
+		const auto address = reinterpret_cast<uintptr_t>(g_tables.data());
+		std::array<uint32_t, UserDataDwords> user {};
+		user[0]           = static_cast<uint32_t>(address);
+		user[1]           = static_cast<uint32_t>(address >> 32u);
+		user[2]           = samples;
+		const auto output = BufferDescriptor(table, static_cast<uint32_t>(table_bytes), 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u));
+		std::copy(output.begin(), output.end(), user.begin() + 4);
+		return user;
+	};
+	ShaderComputeInputInfo compute;
+	compute.threads_num[0]     = TableLanes;
+	compute.threads_num[1]     = 1u;
+	compute.threads_num[2]     = 1u;
+	compute.wave_size          = WaveSize;
+	compute.host_subgroup_size = HostSubgroup;
+	compute.thread_ids_num     = 1;
+	const auto first_user = user_for(2u);
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = WaveSize;
+	options.user_data_base     = 0u;
+	options.shader_hash        = 0x7ab1cu;
+	options.dump_ir            = false;
+	options.user_data          = first_user;
+	options.input_info.compute = &compute;
+	const auto source = Recompiler::PrepareShaderSource(TableLoopCode, options);
+	const auto translate = [&] {
+		auto  translated = Recompiler::TranslateProgram(source.decoded, options);
+		auto  plan       = Recompiler::IR::ExtractResourcePlan(translated.program);
+		auto& indirect   = *plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
+		indirect.table_source = plan.info.buffers.front().source;
+		indirect.table_array  = true;
+		indirect.table_mask   = std::bit_ceil(entries) * 32u - 1u;
+		indirect.table_offset = 0;
+		translated.program.descriptor_sources = plan.descriptor_sources;
+		return std::pair {std::move(translated), std::move(plan)};
+	};
+	auto [fallback_program, plan] = translate();
+	auto natural_program          = std::move(translate().first);
+	const bool lane_local = fallback_program.program.lane_local;
+	Recompiler::IR::SetRuntimeImageTableLimit(TableCostLimit);
+	Recompiler::IR::SetComputeIndirectFloors(256, 8);
+	RefusingImageHeap                      heap;
+	const Recompiler::IR::SrtRuntime       first {.user_data = first_user, .read_specialization_memory = ReadHostMemory,
+	                                              .image_heap = &heap};
+	Recompiler::IR::ResourceSnapshot       first_snapshot, live, snapshot;
+	Recompiler::IR::ResourceSpecialization fallback, natural;
+	const bool first_built = Recompiler::IR::MaterializeFallbackResources(plan, first, first_snapshot, fallback);
+	const auto user        = user_for(entries);
+	const Recompiler::IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadHostMemory, .image_heap = &heap};
+	const bool built   = first_built && Recompiler::IR::MaterializeResources(plan, runtime, live, natural);
+	const bool aligned = built && Recompiler::IR::AlignResources(plan, live, natural, fallback, &snapshot);
+	Recompiler::IR::SetRuntimeImageTableLimit(0u);
+	Require(built && aligned && fallback.images.size() == 1u &&
+	            fallback.images[0].table_capacity == Recompiler::IR::RuntimeTableCapacity,
+	        "table cost: the fallback reads its table from a run-time sized array and serves the dispatch");
+	auto fallback_compiled = Recompiler::CompileProgram(std::move(fallback_program), options, fallback, 0u);
+	auto natural_compiled  = Recompiler::CompileProgram(std::move(natural_program), options, natural, 0u);
+	RequireValid(fallback_compiled.spirv, "table cost fallback");
+	RequireValid(natural_compiled.spirv, "table cost natural");
+	const auto fallback_info = std::move(fallback_compiled.program).TakeCompiledInfo();
+	const auto natural_info  = std::move(natural_compiled.program).TakeCompiledInfo();
+	const auto subgroup32    = ComputeSubgroup32(gpu, TableLanes);
+	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
+		std::printf("%s: table cost: skipped, the program needs a 32-lane compute subgroup\n", Name);
+		std::free(texels);
+		std::free(table);
+		return;
+	}
+	std::vector<SampledTexture> textures(texture_count);
+	for (auto& texture: textures) texture = CreateSampledTexture(gpu);
+	const auto texels_base = reinterpret_cast<uintptr_t>(texels);
+	const auto view_of     = [&](const Recompiler::IR::DescriptorValue& value) {
+		const auto address = (uint64_t {value.dwords[0]} | (uint64_t {value.dwords[1] & 0xffu} << 32u)) << 8u;
+		const auto index   = address >= texels_base ? (address - texels_base) / 0x100u : 0u;
+		return textures[index % texture_count].view;
+	};
+	const vk::Sampler sampler = Checked(gpu.device.createSampler(vk::SamplerCreateInfo {}), "sampler creation");
+	auto fallback_setup = BuildTableCost(gpu, fallback_info, fallback_compiled.spirv, snapshot, user, subgroup32, sampler, view_of);
+	auto natural_setup  = BuildTableCost(gpu, natural_info, natural_compiled.spirv, live, user, subgroup32, sampler, view_of);
+	const auto natural_capacity = natural_info.info.images.front().table_capacity;
+	vk::QueryPoolCreateInfo query_info;
+	query_info.queryType  = vk::QueryType::eTimestamp;
+	query_info.queryCount = rounds * 4u;
+	const auto queries    = Checked(gpu.device.createQueryPool(query_info), "query pool");
+	vk::CommandPoolCreateInfo command_pool_info;
+	command_pool_info.queueFamilyIndex = gpu.family;
+	const auto command_pool            = Checked(gpu.device.createCommandPool(command_pool_info), "command pool");
+	vk::CommandBufferAllocateInfo command_info;
+	command_info.commandPool        = command_pool;
+	command_info.level              = vk::CommandBufferLevel::ePrimary;
+	command_info.commandBufferCount = 1;
+	vk::CommandBuffer command;
+	Checked(gpu.device.allocateCommandBuffers(&command_info, &command), "command buffer");
+	vk::CommandBufferBeginInfo begin;
+	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+	Checked(command.begin(begin), "command buffer begin");
+	command.resetQueryPool(queries, 0, rounds * 4u);
+	for (uint32_t texture = 0; texture < texture_count; ++texture) {
+		ClearSampledTexture(command, textures[texture],
+		                    vk::ClearColorValue(std::array<float, 4> {float(texture & 1u), float(texture & 2u), 0.0f, 1.0f}));
+	}
+	vk::MemoryBarrier serial;
+	serial.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eShaderRead;
+	serial.dstAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eShaderRead;
+	const auto run = [&](const TableCostSetup& setup, uint32_t query) {
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eAllCommands, {}, 1, &serial, 0,
+		                        nullptr, 0, nullptr);
+		command.bindPipeline(vk::PipelineBindPoint::eCompute, setup.pipeline);
+		command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, setup.pipeline_layout, 0, 1, &setup.set, 0, nullptr);
+		if (setup.table_set) {
+			command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, setup.pipeline_layout, Recompiler::IR::RuntimeTableSet, 1,
+			                           &setup.table_set, 0, nullptr);
+		}
+		command.pushConstants(setup.pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(setup.push), &setup.push);
+		command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, queries, query);
+		command.dispatch(groups, 1, 1);
+		command.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, queries, query + 1u);
+	};
+	for (uint32_t round = 0; round < rounds; ++round) {
+		run(natural_setup, round * 4u);
+		run(fallback_setup, round * 4u + 2u);
+	}
+	Checked(command.end(), "command buffer end");
+	vk::SubmitInfo submit;
+	submit.commandBufferCount = 1;
+	submit.pCommandBuffers    = &command;
+	Checked(gpu.queue.submit(1, &submit, nullptr), "submission");
+	Checked(gpu.queue.waitIdle(), "queue wait");
+	std::vector<uint64_t> stamps(rounds * 4u);
+	Checked(gpu.device.getQueryPoolResults(queries, 0, rounds * 4u, stamps.size() * sizeof(uint64_t), stamps.data(), sizeof(uint64_t),
+	                                       vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait),
+	        "timestamps");
+	const double period = gpu.physical.getProperties().limits.timestampPeriod;
+	const auto   median = [&](uint32_t offset) {
+        std::vector<double> ms;
+        for (uint32_t round = 1; round < rounds; ++round) {
+            ms.push_back(static_cast<double>(stamps[round * 4u + offset + 1u] - stamps[round * 4u + offset]) * period / 1e6);
+        }
+        std::ranges::sort(ms);
+        return ms.empty() ? 0.0 : ms[ms.size() / 2];
+	};
+	const auto natural_ms  = median(0u);
+	const auto fallback_ms = median(2u);
+	const auto lookups     = double(groups) * TableLanes * samples;
+	std::printf("%s: table cost: %u table entries (%u live run-time slots, natural fixed table of %u), %u textures, %u groups of "
+	            "%u lanes, %u samples per lane through the table, %u rounds\n",
+	            Name, entries, fallback_setup.table_slots, natural_capacity, texture_count, groups, TableLanes, samples, rounds);
+	std::printf("%s: table cost: GPU per dispatch, median: natural %.3f ms, run-time table fallback %.3f ms (x%.2f); %.2f and %.2f ns "
+	            "per table sample\n",
+	            Name, natural_ms, fallback_ms, natural_ms > 0.0 ? fallback_ms / natural_ms : 0.0, natural_ms * 1e6 / lookups,
+	            fallback_ms * 1e6 / lookups);
+	gpu.device.destroyCommandPool(command_pool);
+	gpu.device.destroyQueryPool(queries);
+	DestroyTableCost(gpu, fallback_setup);
+	DestroyTableCost(gpu, natural_setup);
+	gpu.device.destroySampler(sampler);
+	for (auto& texture: textures) {
+		gpu.device.destroySampler(texture.sampler);
+		gpu.device.destroyImageView(texture.view);
+		gpu.device.destroyImage(texture.image);
+		gpu.device.freeMemory(texture.memory);
+	}
+	std::free(texels);
+	std::free(table);
+}
+
 int main(int argc, char** argv) {
 	const char* why = nullptr;
 	auto        gpu = OpenGpu(why);
 	if (!gpu) return NoDevice(why);
-	const std::string_view test = argc == 2 ? argv[1] : "";
+	const std::string_view test = argc >= 2 ? argv[1] : "";
 	if (test == "ported-opcodes") {
 		PortedOpcodeValues(*gpu);
 	} else if (test == "narrow-image-atomic") {
@@ -2734,6 +3149,11 @@ int main(int argc, char** argv) {
 		DirectImageBanks(*gpu);
 	} else if (test == "runtime-image-tables") {
 		RuntimeImageTables(*gpu);
+	} else if (test == "runtime-image-tables-cost") {
+		const auto arg = [&](int index, uint32_t fallback) {
+			return argc > index ? static_cast<uint32_t>(std::strtoul(argv[index], nullptr, 10)) : fallback;
+		};
+		RuntimeImageTablesCost(*gpu, arg(2, 60000u), arg(3, 64u), arg(4, 4096u), arg(5, 256u), arg(6, 12u));
 	} else if (test == "sampler-spill" || test == "correlated-phi") {
 		const auto* name = test == "sampler-spill" ? "sampler spill" : "correlated phi";
 		const auto subgroup32 = ComputeSubgroup32(*gpu, HostSubgroup);

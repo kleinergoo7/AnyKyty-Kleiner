@@ -238,11 +238,15 @@ void AppendImageTableFills(const vk::WriteDescriptorSet& whole, std::span<const 
 		copy.descriptorCount = count;
 		table_copies.push_back(copy);
 	};
+	const auto copy_table = [&](const ImageTableFill& table, uint32_t offset, uint32_t count) {
+		copy_range(table.base + offset, count);
+		table_copies.back().srcArrayElement = table.Source() + offset;
+	};
 	const auto live = [&](uint32_t slot) { return slot_live.empty() || slot_live[slot] != 0; };
 	for (const auto& table: tables) {
 		EXIT_IF(table.base + table.capacity > whole.descriptorCount);
 		if (!writes) {
-			copy_range(table.base, table.capacity);
+			copy_table(table, 0u, table.capacity);
 			continue;
 		}
 		EXIT_IF(size_t {table.first_slot} + table.capacity > slot_infos.size());
@@ -259,7 +263,7 @@ void AppendImageTableFills(const vk::WriteDescriptorSet& whole, std::span<const 
 				write.pImageInfo      = slot_infos.data() + table.first_slot + begin;
 				table_writes.push_back(write);
 			} else {
-				copy_range(table.base + begin, end - begin);
+				copy_table(table, begin, end - begin);
 			}
 			begin = end;
 		}
@@ -276,7 +280,7 @@ void AppendImageTableSeed(uint32_t binding, vk::DescriptorType type, const Image
 		vk::WriteDescriptorSet seed {};
 		seed.dstSet          = persistent;
 		seed.dstBinding      = binding;
-		seed.dstArrayElement = table.base;
+		seed.dstArrayElement = table.Source();
 		seed.descriptorCount = table.capacity;
 		seed.descriptorType  = type;
 		seed.pImageInfo      = slot_infos.data() + table.first_slot;
@@ -289,7 +293,7 @@ void AppendImageTableSeed(uint32_t binding, vk::DescriptorType type, const Image
 	copy.srcArrayElement = table.base;
 	copy.dstSet          = persistent;
 	copy.dstBinding      = binding;
-	copy.dstArrayElement = table.base;
+	copy.dstArrayElement = table.Source();
 	copy.descriptorCount = table.capacity;
 	seed_copies.push_back(copy);
 }
@@ -1366,7 +1370,7 @@ size_t RenderExecutor::TrimTableBindings() {
 		return slots;
 	}
 	constexpr uint64_t RecentPreparations = 256;
-	std::vector<std::tuple<bool, uint64_t, const void*>> candidates;
+	std::vector<std::tuple<bool, uint64_t, uint64_t>> candidates;
 	for (const auto& [program, state]: m_table_states) {
 		if (state.last_prepared > m_table_reset_stamp) {
 			continue;
@@ -1888,7 +1892,7 @@ void RenderExecutor::PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderI
 	const size_t sorted_spans = state.spans.size();
 	for (const auto& changed: m_table_changed_slots) {
 		auto&       range = state.ranges[changed.range];
-		const auto& table = *snapshot.image_tables.at(range.table);
+		const auto& table = *snapshot.image_tables.at(program.info.images.at(roots.at(changed.range)).table);
 		const auto& value = changed.index != 0u && changed.index < table.slots.size()
 		                        ? table.slots[changed.index]
 		                        : null_value;
@@ -2046,6 +2050,51 @@ void RenderExecutor::FinishTableBindings(TableBindingState& state,
 	state.valid = true;
 }
 
+uint64_t RenderExecutor::TableIdentity(const ShaderRecompiler::IR::ImageTableSnapshot& table) {
+	uint64_t key = 0xcbf29ce484222325ull;
+	for (const uint64_t value: {table.base, table.size, uint64_t {table.offset} | (uint64_t {table.entry_mask} << 32u),
+	                            uint64_t {table.r128 ? 1u : 0u}}) {
+		key = (key ^ value) * 0x100000001b3ull;
+		key ^= key >> 29u;
+	}
+	return key;
+}
+
+uint64_t RenderExecutor::FixedTableKey(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                                       const ShaderRecompiler::IR::ResourceSnapshot&   snapshot) {
+	uint64_t   key = 0x9e3779b97f4a7c15ull ^ static_cast<uint64_t>(program.stage);
+	const auto mix = [&key](uint64_t value) {
+		key = (key ^ value) * 0x100000001b3ull;
+		key ^= key >> 29u;
+	};
+	ForEachImageTable(program.info.images, [&](uint32_t root_index, BindingKind kind) {
+		const auto& root = program.info.images.at(root_index);
+		mix(reinterpret_cast<uintptr_t>(&FindTableResolution(root)));
+		mix(root.table_capacity);
+		mix(static_cast<uint64_t>(kind));
+		mix(TableIdentity(*snapshot.image_tables.at(root.table)));
+	});
+	return key;
+}
+
+vk::DescriptorSetLayout RenderExecutor::TableSourceLayout(std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+	std::vector<uint32_t> signature;
+	for (const auto& binding: bindings) {
+		signature.push_back(binding.binding);
+		signature.push_back(static_cast<uint32_t>(binding.descriptorType));
+		signature.push_back(binding.descriptorCount);
+	}
+	if (const auto found = m_table_source_layouts.find(signature); found != m_table_source_layouts.end()) return found->second;
+	vk::DescriptorSetLayoutCreateInfo info {};
+	info.bindingCount = static_cast<uint32_t>(bindings.size());
+	info.pBindings    = bindings.data();
+	vk::DescriptorSetLayout layout;
+	EXIT_IF(m_context.GetGraphics().device.createDescriptorSetLayout(&info, nullptr, &layout) != vk::Result::eSuccess);
+	DescriptorHeap::RegisterLayout(layout, bindings);
+	m_table_source_layouts.emplace(std::move(signature), layout);
+	return layout;
+}
+
 bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                         const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
                                         TableBindingState& state, uint64_t stamp,
@@ -2070,8 +2119,8 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 			return;
 		}
 		auto& cached = state.ranges[range_index++];
-		if (cached.table != root.table || cached.capacity != root.table_capacity ||
-		    !(cached.root == root)) {
+		if (cached.capacity != root.table_capacity || cached.identity != TableIdentity(*snapshot.image_tables.at(root.table)) ||
+		    cached.resolution != &FindTableResolution(root)) {
 			same = false;
 			return;
 		}
@@ -2268,7 +2317,7 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 				if (auto* old_image = texture.TableImage().Get(texture_cache.m_slot_images)) {
 					old_image->binding = {};
 				}
-				texture = ResolveTableTexture(program.info.images.at(element.root), element.source);
+				texture = ResolveTableTexture(element.table->root, element.source);
 				view.valid = false;
 			}
 			BindImage(texture.image_id, false);
@@ -3141,11 +3190,12 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	if (std::ranges::any_of(program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
 		    return image.table_capacity != 0u && image.table_capacity != ShaderRecompiler::IR::RuntimeTableCapacity;
 	    })) {
-		if (!m_table_states.contains(&program)) {
+		const auto key = FixedTableKey(program, snapshot);
+		if (!m_table_states.contains(key)) {
 			(void)TrimTableBindings();
 			m_runtime_stats.fixed_created++;
 		}
-		table_state           = &m_table_states[&program];
+		table_state           = &m_table_states[key];
 		table_state->compute  = program.stage == ShaderType::Compute;
 		table_state->last_prepared = stamp;
 		table_state->last_frame    = CurrentFrame();
@@ -3174,8 +3224,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		const auto& table = *snapshot.image_tables.at(root.table);
 		static constexpr ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
 		auto& resolution = FindTableResolution(root);
-		table_state->ranges.push_back(
-		    {root, &resolution, root.table, root.table_capacity, table.slots_id, resolution.generation});
+		table_state->ranges.push_back({root, &resolution, root.table, root.table_capacity, table.slots_id,
+		                               resolution.generation, TableIdentity(table)});
 		const auto add = [&](TableElementResolution&                      element,
 		                     const ShaderRecompiler::IR::DescriptorValue& value) {
 			if (element.prepared_stamp != stamp) {
@@ -4133,12 +4183,13 @@ void RenderExecutor::StreamDrawReads(std::span<PreparedBindings* const> stages) 
 }
 
 RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(TableBindingState&      state,
-                                                                               vk::DescriptorSetLayout layout) {
+                                                                               vk::DescriptorSetLayout layout,
+                                                                               const void*             owner) {
 	constexpr size_t MaxRingSets = 6;
 	auto&            semaphore   = m_context.GetCommandScheduler().GetMasterSemaphore();
 	for (int pass = 0; pass < 2; pass++) {
 		for (auto& entry: state.ring) {
-			if (entry.layout == layout && semaphore.IsFree(entry.tick)) {
+			if (entry.layout == layout && entry.owner == owner && semaphore.IsFree(entry.tick)) {
 				return &entry;
 			}
 		}
@@ -4153,6 +4204,7 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 	entry.set         = m_context.GetDescriptorHeap().CommitPersistent(layout);
 	entry.descriptors = m_context.GetDescriptorHeap().LayoutDescriptors(layout);
 	entry.layout      = layout;
+	entry.owner       = owner;
 	entry.version = 0;
 	return &entry;
 }
@@ -4269,6 +4321,8 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 		uint32_t           capacity;
 		uint32_t           first_slot;
 		bool               copied;
+		uint32_t           source_base;
+		const void*        owner;
 	};
 	std::vector<TableRange> table_ranges;
 
@@ -4396,16 +4450,21 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 		const auto stage_ranges = table_ranges.size();
 		if (table_state != nullptr) {
 			uint32_t first_slot = 0;
+			std::array<uint32_t, ShaderRecompiler::IR::ImageBindingCount> source_bases {};
 			ForEachImageTable(program.info.images, [&](uint32_t root_index, BindingKind kind) {
 				const auto& root = program.info.images[root_index];
 				const auto  binding = ShaderRecompiler::IR::NativeBinding(program.stage, kind);
-				table_ranges.push_back({.state      = table_state,
-				                        .kind       = kind,
-				                        .binding    = binding,
-				                        .base       = root.table_descriptor_base,
-				                        .capacity   = root.table_capacity,
-				                        .first_slot = first_slot,
-				                        .copied     = copy_tables});
+				auto&       source  = source_bases[ShaderRecompiler::IR::ImageBindingIndex(kind)];
+				table_ranges.push_back({.state       = table_state,
+				                        .kind        = kind,
+				                        .binding     = binding,
+				                        .base        = root.table_descriptor_base,
+				                        .capacity    = root.table_capacity,
+				                        .first_slot  = first_slot,
+				                        .copied      = copy_tables,
+				                        .source_base = source,
+				                        .owner       = &program});
+				source += root.table_capacity;
 				first_slot += root.table_capacity;
 			});
 			if (!copy_tables) {
@@ -4434,9 +4493,10 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				for (const auto& table: stage_tables) {
 					if (copy_tables && table.kind == kind) {
 						EXIT_IF(fill.count == fill.tables.size());
-						fill.tables[fill.count++] = {.base       = table.base,
-						                             .capacity   = table.capacity,
-						                             .first_slot = table.first_slot};
+						fill.tables[fill.count++] = {.base        = table.base,
+						                             .capacity    = table.capacity,
+						                             .first_slot  = table.first_slot,
+						                             .source_base = table.source_base};
 					}
 				}
 				if (fill.count != 0) {
@@ -4548,7 +4608,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					vk::WriteDescriptorSet write {};
 					write.dstSet          = table_state->slot_set;
 					write.dstBinding      = table->binding;
-					write.dstArrayElement = table->base + (slot - table->first_slot);
+					write.dstArrayElement = table->source_base + (slot - table->first_slot);
 					write.descriptorCount = 1;
 					write.descriptorType  = NativeDescriptorType(table->kind);
 					write.pImageInfo      = &slot_info;
@@ -4629,7 +4689,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				ring_ok    = ring_ok && table.copied && (ring_state == nullptr || ring_state == table.state);
 				ring_state = table.state;
 			}
-			auto* ring = ring_ok ? AcquireTableRingSet(*ring_state, target.layout) : nullptr;
+			auto* ring = ring_ok ? AcquireTableRingSet(*ring_state, target.layout, table_ranges.front().owner) : nullptr;
 			const auto set = ring != nullptr ? ring->set : heap.Commit(target.layout);
 			if (ring != nullptr && ring->version >= ring_state->slot_log_floor) {
 				for (auto change = std::ranges::upper_bound(ring_state->slot_log, ring->version, {},
@@ -4685,11 +4745,27 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					continue;
 				}
 				if (!state.slot_set) {
-					state.slot_set             = heap.CommitPersistent(target.layout);
-					state.slot_set_descriptors = heap.LayoutDescriptors(target.layout);
+					std::vector<vk::DescriptorSetLayoutBinding> sources;
+					for (const auto& other: table_ranges) {
+						if (other.state != &state) continue;
+						const auto found = std::ranges::find(sources, other.binding, &vk::DescriptorSetLayoutBinding::binding);
+						const auto end   = other.source_base + other.capacity;
+						if (found == sources.end()) {
+							sources.push_back({other.binding, NativeDescriptorType(other.kind), end, vk::ShaderStageFlagBits::eAll});
+						} else {
+							found->descriptorCount = std::max(found->descriptorCount, end);
+						}
+					}
+					std::ranges::sort(sources, {}, &vk::DescriptorSetLayoutBinding::binding);
+					state.source_layout        = TableSourceLayout(sources);
+					state.slot_set             = heap.CommitPersistent(state.source_layout);
+					state.slot_set_descriptors = heap.LayoutDescriptors(state.source_layout);
 				}
 				AppendImageTableSeed(table.binding, NativeDescriptorType(table.kind),
-				                     {.base = table.base, .capacity = table.capacity, .first_slot = table.first_slot},
+				                     {.base        = table.base,
+				                      .capacity    = table.capacity,
+				                      .first_slot  = table.first_slot,
+				                      .source_base = table.source_base},
 				                     fill_writes, set, state.slot_set, state.slot_infos, m_table_writes,
 				                     m_descriptor_copies);
 				state.slot_set_current = true;

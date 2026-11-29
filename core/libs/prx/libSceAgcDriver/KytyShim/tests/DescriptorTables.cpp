@@ -343,7 +343,7 @@ void CheckHeapExhaustion(GraphicContext& graphics, uint64_t address, uint64_t by
 	            g_name, ImageHeapTestAccess::Occupied(heap), ImageHeapTestAccess::TableSlotsFree(heap));
 	Check(ImageHeapTestAccess::Pending(heap) == pending && ImageHeapTestAccess::TableSlotsFree(heap) == 1,
 	      "insufficient reclaim must not intern then roll back a slot");
-	std::printf("%s: fallback persistent ring sets=%zu\n", g_name, RenderExecutorTestAccess::RingSets(executor, module));
+	std::printf("%s: fallback persistent ring sets=%zu\n", g_name, RenderExecutorTestAccess::RingSets(executor, prepared));
 	ImageHeapTestAccess::Release(heap, 3);
 	Check(!heap.Acquire(request, result), "a slot retired on the current tick cannot count as free");
 	scheduler.Wait(scheduler.CurrentTick());
@@ -998,7 +998,7 @@ struct RuntimeTableDevice {
 
 int FixedTablesBench(int argc, char** argv) {
 	g_name = "kyty_shim_fixed_image_table_bench";
-	uint32_t images = 8192, slots = 60000, programs = 32, rounds = 6;
+	uint32_t images = 8192, slots = 60000, programs = 32, rounds = 6, views = 1, bases = 1;
 	for (int i = 2; i + 1 < argc; i += 2) {
 		const std::string_view arg   = argv[i];
 		const auto             value = static_cast<uint32_t>(std::strtoul(argv[i + 1], nullptr, 10));
@@ -1006,10 +1006,14 @@ int FixedTablesBench(int argc, char** argv) {
 		else if (arg == "--slots") slots = value;
 		else if (arg == "--programs") programs = value;
 		else if (arg == "--rounds") rounds = value;
+		else if (arg == "--views") views = value;
+		else if (arg == "--bases") bases = value;
 	}
 	images   = std::max(images, 1u);
 	slots    = std::clamp(slots, 2u, IR::MaxIndirectDescriptorProbes);
 	programs = std::max(programs, 1u);
+	views    = std::clamp(views, 1u, 8u);
+	bases    = std::max(bases, 1u);
 	RuntimeTableDevice device;
 	if (const auto code = device.Open(RuntimeTableTextures::Bytes(images) + 0x20000u); code != 0) return code == 77 ? 77 : Finish();
 	{
@@ -1023,30 +1027,41 @@ int FixedTablesBench(int argc, char** argv) {
 		const RuntimeTableTextures textures(device.address + 0x20000u, images);
 		const auto                 capacity = std::bit_ceil(std::max(slots, 256u));
 		IR::ImageResource          root;
-		root.resource_class        = IR::ImageResourceClass::Sampled;
-		root.numeric_class         = Prospero::TextureNumericClass::Float;
-		root.dimension             = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
-		root.read                  = true;
-		root.table                 = 0;
-		root.table_capacity        = capacity;
-		root.table_descriptor_base = 1;
-		root.descriptor_index      = 0;
-		const auto kind            = *IR::DescriptorBindingForImage(root);
-		const auto descriptors     = root.table_descriptor_base + capacity;
-		const vk::DescriptorSetLayoutBinding binding {IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eSampledImage,
-		                                              descriptors, vk::ShaderStageFlagBits::eCompute};
-		const auto set_layout = device.gpu.graphics.device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &binding}).value;
-		DescriptorHeap::RegisterLayout(set_layout, std::span(&binding, 1u));
-		const auto layout =
-		    device.gpu.graphics.device.createPipelineLayout({.setLayoutCount = 1u, .pSetLayouts = &set_layout}).value;
-		const PipelineCache::Pipeline pipeline {.pipeline_layout = layout, .descriptor_set_layout = set_layout,
-		                                       .push_stages = vk::ShaderStageFlagBits::eCompute};
+		root.resource_class   = IR::ImageResourceClass::Sampled;
+		root.numeric_class    = Prospero::TextureNumericClass::Float;
+		root.dimension        = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		root.read             = true;
+		root.table            = 0;
+		root.table_capacity   = capacity;
+		root.descriptor_index = 0;
+		const auto kind       = *IR::DescriptorBindingForImage(root);
+		std::vector<vk::DescriptorSetLayout> set_layouts;
+		std::vector<vk::PipelineLayout>      layouts;
+		std::vector<PipelineCache::Pipeline> pipelines;
+		for (uint32_t base = 0; base < bases; ++base) {
+			const vk::DescriptorSetLayoutBinding binding {IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eSampledImage,
+			                                              1u + base + capacity, vk::ShaderStageFlagBits::eCompute};
+			set_layouts.push_back(device.gpu.graphics.device.createDescriptorSetLayout({.bindingCount = 1u, .pBindings = &binding}).value);
+			DescriptorHeap::RegisterLayout(set_layouts.back(), std::span(&binding, 1u));
+			layouts.push_back(
+			    device.gpu.graphics.device.createPipelineLayout({.setLayoutCount = 1u, .pSetLayouts = &set_layouts.back()}).value);
+			pipelines.push_back({.pipeline_layout       = layouts.back(),
+			                     .descriptor_set_layout = set_layouts.back(),
+			                     .push_stages           = vk::ShaderStageFlagBits::eCompute});
+		}
 		std::vector<std::unique_ptr<ShaderModule>> modules;
 		for (uint32_t program = 0; program < programs; ++program) {
-			auto& module      = *modules.emplace_back(std::make_unique<ShaderModule>());
-			module.info.stage = ShaderType::Compute;
-			module.info.info.images.push_back(root);
-			module.info.bindings.descriptor_counts[static_cast<size_t>(kind)] = descriptors;
+			auto&      module = *modules.emplace_back(std::make_unique<ShaderModule>());
+			const auto view   = program % views;
+			const auto base   = program % bases;
+			auto       own    = root;
+			own.table_descriptor_base  = 1u + base;
+			own.skip_degamma           = (view & 1u) != 0u;
+			own.unfiltered_access_only = (view & 2u) != 0u;
+			own.sample_access_only     = (view & 4u) != 0u;
+			module.info.stage          = ShaderType::Compute;
+			module.info.info.images.push_back(own);
+			module.info.bindings.descriptor_counts[static_cast<size_t>(kind)] = 1u + base + capacity;
 			module.info.bindings.descriptor_mask = uint64_t {1} << static_cast<size_t>(kind);
 		}
 		const IR::DescriptorValue  null_value {.dword_count = 8u};
@@ -1065,11 +1080,12 @@ int FixedTablesBench(int argc, char** argv) {
 				executor.PrepareBindings(stage, prepared[program]);
 				executor.RebindImages(prepared[program]);
 				std::array stages {&prepared[program]};
-				executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipeline, stages);
+				executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipelines[program % bases], stages);
 				RenderExecutorTestAccess::Reset(executor);
 				const auto us = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
 				if (round == 0u) first += us / programs;
 				else steady.push_back(us);
+				if ((program + 1u) % 64u == 0u) scheduler.Flush();
 			}
 			scheduler.Flush();
 		}
@@ -1080,8 +1096,9 @@ int FixedTablesBench(int argc, char** argv) {
 		mean /= static_cast<double>(std::max<size_t>(steady.size(), 1u));
 		const auto states = RenderExecutorTestAccess::TableStates(executor);
 		const auto bytes  = RenderExecutorTestAccess::TableStateBytesTotal(executor);
-		std::printf("%s: %u programs in turn, one fixed table of %u slots (%u live) each, %u textures, %u rounds\n", g_name,
-		            programs, capacity, slots, images, rounds);
+		std::printf("%s: %u programs in turn over %u views and %u table bases, one fixed table of %u slots (%u live) each, %u "
+		            "textures, %u rounds\n",
+		            g_name, programs, views, bases, capacity, slots, images, rounds);
 		std::printf("%s: first round %.0f us per preparation; later rounds mean %.1f us, median %.1f us, max %.1f us\n", g_name,
 		            first, mean, steady.empty() ? 0.0 : steady[steady.size() / 2], steady.empty() ? 0.0 : steady.back());
 		std::printf("%s: later rounds: %llu preparations, %llu reused their state, %llu new states, %llu evicted; %zu states "
@@ -1094,11 +1111,12 @@ int FixedTablesBench(int argc, char** argv) {
 		            static_cast<double>(bytes) / static_cast<double>(std::max<size_t>(states, 1u)) / static_cast<double>(1u << 20u));
 		Check(after.fixed_reused - before.fixed_reused == after.fixed_prepared - before.fixed_prepared,
 		      "every later preparation reuses its fixed table state");
+		Check(states == views, "programs that read the same table through the same view share one state");
 		scheduler.Finish();
 		scheduler.Wait(scheduler.CurrentTick());
 		RenderExecutorTestAccess::Reset(executor);
-		device.gpu.graphics.device.destroyPipelineLayout(layout);
-		device.gpu.graphics.device.destroyDescriptorSetLayout(set_layout);
+		for (const auto layout: layouts) device.gpu.graphics.device.destroyPipelineLayout(layout);
+		for (const auto layout: set_layouts) device.gpu.graphics.device.destroyDescriptorSetLayout(layout);
 		renderer.UnmapMemory(device.address, device.bytes);
 	}
 	return Finish();
