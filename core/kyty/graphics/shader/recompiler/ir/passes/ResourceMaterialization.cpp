@@ -848,7 +848,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		bool heap_list = false;
 		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 			const auto& image = program.info.images[resource_index];
-			heap_list = !t_fallback_forms && runtime.image_heap != nullptr && dword_count == 8u &&
+			heap_list = runtime.image_heap != nullptr && dword_count == 8u &&
 			            image.resource_class == ImageResourceClass::Sampled &&
 			            image.mip_mode != ImageMipMode::Dynamic;
 		}
@@ -913,7 +913,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		ImageHeapView heap_view;
 		if (heap_list) {
-			heap_list = runtime.image_heap->AcquireList(
+			const uint32_t forced_slots = ForcedSlots(resource_index);
+			const bool     avoid_heap   = (t_fallback_forms || forced_slots != 0u) &&
+			                              heap_values.size() <= MaxFallbackDenseImages;
+			heap_list = !avoid_heap && runtime.image_heap->AcquireList(
 			    {.owner = &program, .resource = resource_index,
 			     .root = &program.info.images[resource_index], .values = heap_values},
 			    heap_view);
@@ -3833,6 +3836,7 @@ static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
 			const auto& image = other->images[root];
 			if (image.indirect_root != root || image.heap || image.table_capacity != 0u) continue;
 			const auto count = std::ranges::count(children, root, &ResourceSpecialization::Image::indirect_root);
+			if (static_cast<uint64_t>(count) > MaxFallbackDenseImages) continue;
 			slots[root] = std::max(slots[root], static_cast<uint32_t>(count));
 		}
 	}
