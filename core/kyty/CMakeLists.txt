@@ -223,7 +223,7 @@ function(kyty_embed_shader directory name source)
     set(KYTY_SHADER_HEADERS ${KYTY_SHADER_HEADERS} "${header}" PARENT_SCOPE)
 endfunction()
 foreach(name IN ITEMS standard256 standard4 standard4_3d standard64 standard64_3d prt prt_3d render_target depth
-        promote_d16 demote_d16 color_transform color_clear)
+        promote_d16 demote_d16 promote_r8 demote_r8 color_transform color_clear)
     kyty_embed_shader(gpu_tiler_shaders gpu_tiler_${name} gpu_tiler_${name}.comp)
 endforeach()
 kyty_embed_shader(gpu_tiler_shaders fault_buffer_process fault_buffer_process.comp)
