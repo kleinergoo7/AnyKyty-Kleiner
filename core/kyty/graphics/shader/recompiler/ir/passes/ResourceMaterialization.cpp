@@ -152,6 +152,7 @@ void FlushRecordBlocks(std::vector<uint32_t>& flattened_srt) {
 
 constexpr size_t MinIndirectMappingCapacity = 8u;
 constexpr uint64_t MaxRecordTableElements = uint64_t {1} << 21u;
+constexpr uint64_t MaxFallbackDenseImages = 256u;
 std::atomic<size_t> g_compute_indirect_keys {MinIndirectMappingCapacity};
 std::atomic<size_t> g_compute_indirect_images {1u};
 std::atomic<bool> g_stable_indirect_layouts {false};
@@ -1064,7 +1065,6 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				forced_slots = ForcedSlots(resource_index);
 			}
-			const bool avoid_heap = t_fallback_forms || forced_slots != 0u;
 			const uint64_t step = indexed_pointer ? table.Stride()
 			    : indirect.table_maximum ? indirect.table_stride
 			    : affine ? std::max(uint64_t {1} << std::countr_zero(indirect.table_stride), uint64_t {4})
@@ -1077,6 +1077,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			const auto count = table_size >= first + 4u
 			    ? std::min((table_size - first - 4u) / step + 1u, domain)
 			    : 0u;
+			const bool avoid_heap = (t_fallback_forms && count <= MaxFallbackDenseImages) || forced_slots != 0u;
 			descriptors[resource_index] = {.dword_count = dword_count};
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
@@ -4850,6 +4851,11 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 		const auto* source = Source(program, program.info.images[index].source);
 		if (to_slots) {
 			if (source == nullptr || !source->indirect_descriptor || source->indirect_descriptor->table_array) {
+				return RefuseServe(ServeRefusal::Step::ImageAddressing, index);
+			}
+			const auto target_slots = std::ranges::count(std::span(target.images).subspan(roots), index,
+			                                             &ResourceSpecialization::Image::indirect_root);
+			if (static_cast<uint64_t>(target_slots) > MaxFallbackDenseImages) {
 				return RefuseServe(ServeRefusal::Step::ImageAddressing, index);
 			}
 			const auto holds = [&](const ResourceSpecialization::Image& kind) {
