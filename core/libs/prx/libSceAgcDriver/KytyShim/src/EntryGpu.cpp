@@ -23,6 +23,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/trackerTrace.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
@@ -320,12 +321,20 @@ void StopGpuAtExit() {
         std::fflush(stderr);
     }
     ReportPrestartFailure();
+    Libs::Graphics::TrackerTrace::Finalize();
 }
 
 void RegisterStopAtExit() {
     static std::once_flag registered;
     std::call_once(registered, [] { LibcRegisterShutdown_nid_postfix(&StopGpuAtExit); });
 }
+
+#if defined(ANYPS5_KYTY_TRACKER_TRACE) && !defined(ANYPS5_KYTY_DLL)
+const bool g_tracker_trace_shutdown_registered = [] {
+    LibcRegisterShutdown_nid_postfix(&Libs::Graphics::TrackerTrace::Finalize);
+    return true;
+}();
+#endif
 
 std::uint32_t* AcquireFlipSlot() {
     auto& slots = state().flipSlots;

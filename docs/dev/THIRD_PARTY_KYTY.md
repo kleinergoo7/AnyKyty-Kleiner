@@ -286,6 +286,8 @@ This build does not read KytyPS5's `KYTY_PIPELINE_PRECOMPILE`: stopping the game
 | `KYTY_PRINTF_DIRECTION` | `Silent`, `Console`, `File`, any case, else stops | `Silent` | Where Kyty's log (`LOGF`) goes: nowhere, stderr beside AnyPS5's own lines, or `KYTY_PRINTF_OUTPUT_FILE` | debug | all | Kyty option |
 | `KYTY_PRINTF_OUTPUT_FILE` | path | `_kyty.txt` | File of the `File` direction | debug | all | Kyty option |
 | `KYTY_SESSION_LOG` | path | empty | Session log file, opened at start with a header | debug | all | Kyty option |
+| `KYTY_TRACKER_TRACE` | path, empty counts as unset | unset | In a build made with `-DANYPS5_KYTY_TRACKER_TRACE=ON`, records C++ memory tracker calls and their results to a trace for offline replay. The normal build omits the recorder from tracker calls | debug | all | AnyKyty |
+| `KYTY_TRACKER_TRACE_LIMIT_MB` | MiB | `8192` | Maximum tracker trace file size in an instrumented build; read only when `KYTY_TRACKER_TRACE` is set | debug | all | AnyKyty |
 | `KYTY_SHADER_LOG_DIRECTION` | `Silent`, `Console`, `File`, any case, else stops | `Silent` | Anything but `Silent` makes the recompiler dump its IR; the shader dumps go under `KYTY_SHADER_LOG_FOLDER` | debug | all | Kyty option |
 | `KYTY_SHADER_LOG_FOLDER` | path | `_Shaders` | Folder of the shader dumps | debug | all | Kyty option |
 | `KYTY_CAPTURE_QUEUED_PIPELINES` | set to enable | unset | Logs graphics pipeline recipes and their shader inputs when queued or created. Requires an active manifest recording path | debug | all | AnyKyty |
