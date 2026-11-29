@@ -1102,7 +1102,15 @@ int main() {
 		IR::ResourceSpecialization fb_spec;
 		Check(IR::MaterializeFallbackResources(huge_plan, rt, fb_snap, fb_spec, known_ptrs) &&
 		          fb_spec.images.size() == 2u && fb_spec.images[0].heap && fb_spec.images[1].heap,
-		      "compute fallback ignores recorded dense variants above 256 slots and stays on ImageHeap");
+		      "compute fallback stays on ImageHeap with a large recorded dense variant");
+
+		auto unavailable = rt;
+		unavailable.image_heap = nullptr;
+		IR::ResourceSnapshot dense_snap;
+		IR::ResourceSpecialization dense_spec;
+		Check(IR::MaterializeFallbackResources(huge_plan, unavailable, dense_snap, dense_spec, known_ptrs) &&
+		          dense_spec.images.size() == std::bit_ceil(HugeEntries * 2u + 1u) && !dense_spec.images[0].heap,
+		      "compute fallback preserves recorded dense room when ImageHeap is unavailable");
 	}
 
 	{

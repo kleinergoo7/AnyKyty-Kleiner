@@ -913,9 +913,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		ImageHeapView heap_view;
 		if (heap_list) {
-			const uint32_t forced_slots = ForcedSlots(resource_index);
-			const bool     avoid_heap   = (t_fallback_forms || forced_slots != 0u) &&
-			                              heap_values.size() <= MaxFallbackDenseImages;
+			const bool avoid_heap = t_fallback_forms && heap_values.size() <= MaxFallbackDenseImages;
 			heap_list = !avoid_heap && runtime.image_heap->AcquireList(
 			    {.owner = &program, .resource = resource_index,
 			     .root = &program.info.images[resource_index], .values = heap_values},
@@ -3836,7 +3834,6 @@ static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
 			const auto& image = other->images[root];
 			if (image.indirect_root != root || image.heap || image.table_capacity != 0u) continue;
 			const auto count = std::ranges::count(children, root, &ResourceSpecialization::Image::indirect_root);
-			if (static_cast<uint64_t>(count) > MaxFallbackDenseImages) continue;
 			slots[root] = std::max(slots[root], static_cast<uint32_t>(count));
 		}
 	}
