@@ -365,7 +365,7 @@ struct OptimizedGraphicsPipeline {
 
 [[nodiscard]] std::shared_ptr<const ShaderModule> MakePlainModule(const ShaderModule&   module,
                                                                   std::span<const uint32_t> spirv,
-                                                                  vk::Device            device);
+                                                                  vk::Device device, bool split);
 
 [[nodiscard]] bool SmallColorTargetDraw(const HW::Context& context);
 [[nodiscard]] bool RecordsNoMipStats(const ShaderStageRuntime& stage);
@@ -493,8 +493,10 @@ public:
 		vk::PipelineLayout      pipeline_layout       = nullptr;
 		vk::Pipeline            pipeline              = nullptr;
 		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
+		vk::DescriptorSetLayout fragment_set_layout   = nullptr;
 		vk::ShaderStageFlags    push_stages;
 		bool                    uses_push_descriptors = false;
+		bool                    split_sets            = false;
 		bool                    uses_image_heap       = false;
 		bool                    stored                = false;
 		bool                    use_noted             = false;
@@ -857,9 +859,17 @@ private:
 		bool                               native  = false;
 		GraphicsPipelineKey                key {};
 		std::array<const ShaderModule*, 4> stages {};
-		const ShaderModule*                module = nullptr;
+		const ShaderModule*                module  = nullptr;
+		bool                               library = false;
 	};
 	std::deque<AsyncPipelineJob> m_restore_jobs;
+	std::vector<GraphicsPipelineKey> m_stage_raster_keys;
+	std::vector<GraphicsPipelineKey> m_stage_fragment_keys;
+	std::unordered_set<uint64_t>     m_stage_library_queued;
+	void                             ChooseStageLibraryKeys();
+	void                             QueueStageLibrary(const ShaderModule& module, bool native);
+	void                         QueueStoredStageLibraries();
+	void                         CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop);
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_pending_graphics;
 	std::unordered_set<uint64_t>                                     m_async_pending_compute;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_async_failed_graphics;
@@ -996,6 +1006,9 @@ private:
 	                               const std::array<const ShaderModule*, 4>& stages, bool allow_link = true);
 	bool CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                                const std::array<const ShaderModule*, 4>& stages);
+	Pipeline* LinkReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
+	                                    const HW::Shader& shaders, uint64_t shader_hash);
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_unlinkable_graphics;
 	void ApplyOptimizedPipelines();
 
 	struct ChainJob;

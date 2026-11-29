@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLinkedStore.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -996,9 +997,175 @@ void SpeculationCoveredByRequestedLibraries() {
             "libraries of another sample count covered a speculation");
 }
 
+
+void RecordedGenericPipelinesServeNewOutputStates() {
+    ShaderModule vertex;
+    ShaderModule pixel;
+    ShaderModule generic_vertex;
+    ShaderModule generic_pixel;
+    vertex.id = 1;
+    pixel.id = 2;
+    generic_vertex.id = 3;
+    generic_pixel.id = 4;
+    vertex.info.stage = generic_vertex.info.stage = ShaderType::Vertex;
+    pixel.info.stage = generic_pixel.info.stage = ShaderType::Pixel;
+    generic_vertex.info.bindings.generic_graphics = true;
+    generic_pixel.info.bindings.generic_graphics = true;
+    Require(!RecordedLibrariesWanted({&vertex, nullptr, nullptr, &pixel}),
+            "an exact recorded pipeline asked for libraries ahead");
+    Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, &generic_pixel}),
+            "a generic recorded pipeline did not ask for its libraries");
+    Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, &pixel}) &&
+                RecordedLibrariesWanted({&vertex, nullptr, nullptr, &generic_pixel}),
+            "a mixed recorded pipeline did not ask for its libraries");
+    Require(!RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, nullptr}),
+            "a recorded pipeline without a pixel stage asked for libraries it cannot link");
+
+    const std::array<const ShaderModule*, 4> stages {&generic_vertex, nullptr, nullptr, &pixel};
+    HW::Context context;
+    const HW::UserConfig user_config;
+    GraphicsPipelineKey recorded {};
+    recorded.stage_ids = {3, 0, 0, 2};
+    recorded.static_params = LibraryStaticParameters(context, user_config, false, {}, true, false);
+    recorded.rendering.color_count = 1;
+    recorded.rendering.color_formats[0] = vk::Format::eR8G8B8A8Unorm;
+    recorded.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+    recorded.static_params.color_mask[0] = 0xf;
+    std::unordered_map<std::string, int> pre_rasterization;
+    std::unordered_map<std::string, int> fragment_shader;
+    pre_rasterization.emplace(LibraryPartKey(PipelineLibraryPart::PreRasterization, recorded, stages, nullptr), 0);
+    fragment_shader.emplace(LibraryPartKey(PipelineLibraryPart::FragmentShader, recorded, stages, nullptr), 0);
+
+    auto output = recorded;
+    output.rendering.color_count = 2;
+    output.rendering.color_formats[1] = vk::Format::eR16G16B16A16Sfloat;
+    output.rendering.depth_format = vk::Format::eD32Sfloat;
+    output.static_params.color_mask[0] = 0x7;
+    output.static_params.blend_enable[0] = true;
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, output, stages, nullptr),
+            "the recorded libraries do not serve new targets and blending of the same shaders");
+    auto input = recorded;
+    input.static_params.topology = vk::PrimitiveTopology::eTriangleStrip;
+    input.vertex_input.binding_count = 1;
+    input.vertex_input.bindings[0] = {.stride = 32, .instance = 0};
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, input, stages, nullptr),
+            "the recorded libraries do not serve a new vertex input of the same shaders");
+    auto clipped = recorded;
+    clipped.static_params.depth_clip_enable = !clipped.static_params.depth_clip_enable;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, clipped, stages, nullptr),
+            "the recorded libraries served another rasterization");
+    auto sampled = recorded;
+    sampled.static_params.samples = 4;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
+            "the recorded libraries served another sample count");
+    auto other_pixel = recorded;
+    other_pixel.stage_ids[3] = 4;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, other_pixel,
+                                   {&generic_vertex, nullptr, nullptr, &generic_pixel}, nullptr),
+            "the recorded libraries served another pixel shader");
+}
+
+void FragmentResourcesMoveToTheirOwnSet() {
+    const auto module = [](uint32_t model) {
+        return std::vector<uint32_t> {
+            0x07230203u, 0x00010600u, 0u, 8u, 0u,
+            (5u << 16u) | 15u, model, 1u, 0x6e69616du, 0u,
+            (4u << 16u) | 71u, 2u, 34u, 0u,
+            (4u << 16u) | 71u, 3u, 34u, 1u,
+            (4u << 16u) | 71u, 2u, 33u, 0u,
+        };
+    };
+    const auto fragment = module(4u);
+    const auto moved = FragmentStageSpirv(fragment);
+    Require(moved.size() == fragment.size(), "a fragment module was not rewritten");
+    Require(moved[13] == FragmentDescriptorSet, "the fragment resources stayed in the pre-rasterization set");
+    Require(moved[17] == 1u, "the image heap set of a fragment module moved");
+    Require(moved[21] == 0u, "a binding number changed with the descriptor set");
+    Require(FragmentStageSpirv(module(0u)).empty(), "a vertex module was rewritten");
+    auto broken = fragment;
+    broken[10] = 0u;
+    Require(FragmentStageSpirv(broken).empty(), "a malformed module was rewritten");
+}
+
+void LibraryLayoutKeysFollowTheirOwnStage() {
+    using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+    using Part = PipelineLibraryPart;
+    const auto stage = [](ShaderType type, uint32_t buffers) {
+        ShaderModule module;
+        module.info.stage = type;
+        module.info.bindings.descriptor_mask |= uint64_t {1} << static_cast<uint32_t>(Kind::Buffers);
+        module.info.bindings.descriptor_counts[static_cast<size_t>(Kind::Buffers)] = buffers;
+        return module;
+    };
+    const auto vertex_a = stage(ShaderType::Vertex, 1);
+    const auto vertex_b = stage(ShaderType::Vertex, 3);
+    const auto pixel_a  = stage(ShaderType::Pixel, 2);
+    const auto pixel_b  = stage(ShaderType::Pixel, 5);
+    const auto key = [](const ShaderModule* vertex, const ShaderModule* pixel, Part part) {
+        return GraphicsLibraryLayoutKey({vertex, nullptr, nullptr, pixel}, false, part);
+    };
+    Require(key(&vertex_a, &pixel_a, Part::FragmentShader) == key(&vertex_b, &pixel_a, Part::FragmentShader) &&
+                key(nullptr, &pixel_a, Part::FragmentShader) == key(&vertex_a, &pixel_a, Part::FragmentShader),
+            "the fragment shader library layout depends on the vertex stage");
+    Require(key(&vertex_a, &pixel_a, Part::FragmentShader) != key(&vertex_a, &pixel_b, Part::FragmentShader),
+            "two pixel stages with other bindings share a fragment shader library layout");
+    Require(key(&vertex_a, &pixel_a, Part::PreRasterization) == key(&vertex_a, &pixel_b, Part::PreRasterization) &&
+                key(&vertex_a, nullptr, Part::PreRasterization) == key(&vertex_a, &pixel_a, Part::PreRasterization),
+            "the pre-rasterization library layout depends on the pixel stage");
+    Require(key(&vertex_a, &pixel_a, Part::PreRasterization) != key(&vertex_b, &pixel_a, Part::PreRasterization),
+            "two vertex stages with other bindings share a pre-rasterization library layout");
+    Require(key(&vertex_a, &pixel_a, Part::PreRasterization) != key(&vertex_a, &pixel_a, Part::FragmentShader),
+            "the two library parts share a layout key");
+}
+
+}
+
+void StageLibraryStatesFollowTheRecordedPipelines() {
+    const auto recorded = [](bool clip, vk::PolygonMode polygon, uint32_t samples, bool coverage) {
+        GraphicsPipelineKey key {};
+        key.static_params.depth_clip_enable        = clip;
+        key.static_params.polygon_mode             = polygon;
+        key.static_params.samples                  = samples;
+        key.static_params.alpha_to_coverage_enable = coverage;
+        return key;
+    };
+    std::vector<GraphicsPipelineKey> keys;
+    for (int i = 0; i < 70; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 1, false));
+    for (int i = 0; i < 20; i++) keys.push_back(recorded(false, vk::PolygonMode::eFill, 1, false));
+    for (int i = 0; i < 8; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true));
+    keys.push_back(recorded(false, vk::PolygonMode::eLine, 1, true));
+    keys.push_back(recorded(true, vk::PolygonMode::ePoint, 1, false));
+    const auto states = ChooseStageLibraryStates(keys);
+    Require(states.pre_rasterization.size() == 3, "the rasterization states over the share were not all kept");
+    Require(states.pre_rasterization[0].static_params.depth_clip_enable &&
+                states.pre_rasterization[0].static_params.polygon_mode == vk::PolygonMode::eFill,
+            "the most recorded rasterization state is not first");
+    Require(!states.pre_rasterization[1].static_params.depth_clip_enable,
+            "the second rasterization state is not the second most recorded");
+    Require(states.pre_rasterization[2].static_params.polygon_mode == vk::PolygonMode::eLine,
+            "the third rasterization state is not the third most recorded");
+    Require(states.fragment.size() == 2, "the fragment states over the share were not kept");
+    Require(states.fragment[0].static_params.samples == 1 && !states.fragment[0].static_params.alpha_to_coverage_enable,
+            "the most recorded fragment state is not first");
+    Require(states.fragment[1].static_params.samples == 4 && states.fragment[1].static_params.alpha_to_coverage_enable,
+            "the second fragment state is not the second most recorded");
+    const auto rare = ChooseStageLibraryStates(std::vector<GraphicsPipelineKey>(
+        {recorded(true, vk::PolygonMode::eFill, 1, false), recorded(true, vk::PolygonMode::eFill, 1, false)}));
+    Require(rare.pre_rasterization.size() == 1 && rare.fragment.size() == 1, "a single recorded state was not kept alone");
+    std::vector<GraphicsPipelineKey> spread(200, recorded(true, vk::PolygonMode::eFill, 1, false));
+    spread.push_back(recorded(false, vk::PolygonMode::eFill, 2, false));
+    const auto thin = ChooseStageLibraryStates(spread);
+    Require(thin.pre_rasterization.size() == 1 && thin.fragment.size() == 1, "a state under the share was kept");
+    const auto none = ChooseStageLibraryStates({});
+    Require(none.pre_rasterization.size() == 1 && none.fragment.size() == 1 &&
+                none.pre_rasterization[0].static_params.depth_clip_enable && none.fragment[0].static_params.samples == 1,
+            "without recorded pipelines the default state is not prepared");
 }
 
 int main() {
+    StageLibraryStatesFollowTheRecordedPipelines();
+    FragmentResourcesMoveToTheirOwnSet();
+    LibraryLayoutKeysFollowTheirOwnStage();
     HealthyPlanRoundTrips();
     ImpossibleOperandRefusesThePlan();
     ImpossibleValueOutsideInstructionsRefusesThePlan();
@@ -1013,6 +1180,7 @@ int main() {
     GenericScalarTableHeap();
     GenericLargeImageTables();
     SpeculationCoveredByRequestedLibraries();
+    RecordedGenericPipelinesServeNewOutputStates();
     TableGraphicsModuleRoundTrips();
     NativeGraphicsRequiresExactTableStages();
     StoredComputeModuleSelection();

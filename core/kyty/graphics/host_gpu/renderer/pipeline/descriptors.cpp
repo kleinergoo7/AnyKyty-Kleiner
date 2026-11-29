@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -2885,17 +2886,16 @@ void RenderExecutor::StoreDrawTemplate(uint64_t key, std::span<PreparedBindings*
 
 bool RenderExecutor::TemplateCommitsSupported() {
 	static const bool supported = VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdPushDescriptorSetWithTemplateKHR != nullptr &&
-	                              VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorUpdateTemplate != nullptr;
+	                              VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateDescriptorUpdateTemplate != nullptr &&
+	                              VULKAN_HPP_DEFAULT_DISPATCHER.vkUpdateDescriptorSetWithTemplate != nullptr;
 	return supported;
 }
 
-void RenderExecutor::StoreTemplateCommit(DrawTemplate& stored, const PipelineCache::Pipeline& pipeline) {
-	stored.commit_valid = false;
-	stored.commit_data.clear();
-	stored.commit_slots.clear();
-	if (m_descriptor_writes.empty()) {
-		return;
-	}
+bool RenderExecutor::StageTemplateCommit(const PipelineCache::Pipeline& pipeline, const DescriptorSetTarget& target) {
+	EXIT_IF(m_commit_staged_count == m_commit_staged.size());
+	auto& staged = m_commit_staged[m_commit_staged_count];
+	staged.data.clear();
+	staged.slots.clear();
 	std::vector<vk::DescriptorUpdateTemplateEntry> entries;
 	entries.reserve(m_descriptor_writes.size());
 	for (size_t i = 0; i < m_descriptor_writes.size(); i++) {
@@ -2905,43 +2905,49 @@ void RenderExecutor::StoreTemplateCommit(DrawTemplate& stored, const PipelineCac
 		const bool  image = write.pImageInfo != nullptr;
 		if (write.pTexelBufferView != nullptr || image == (write.pBufferInfo != nullptr) ||
 		    write.descriptorCount == 0 || write.descriptorCount > UINT16_MAX) {
-			return;
+			return false;
 		}
 		const size_t stride = image ? sizeof(vk::DescriptorImageInfo) : sizeof(vk::DescriptorBufferInfo);
-		const size_t offset = (stored.commit_data.size() + 7u) & ~size_t {7};
+		const size_t offset = (staged.data.size() + 7u) & ~size_t {7};
 		const size_t bytes  = stride * write.descriptorCount;
-		stored.commit_data.resize(offset + bytes);
-		std::memcpy(stored.commit_data.data() + offset,
+		staged.data.resize(offset + bytes);
+		std::memcpy(staged.data.data() + offset,
 		            image ? static_cast<const void*>(write.pImageInfo) : static_cast<const void*>(write.pBufferInfo),
 		            bytes);
 		entries.push_back({write.dstBinding, write.dstArrayElement, write.descriptorCount, write.descriptorType,
 		                   offset, stride});
 		if (!image) {
-			stored.commit_slots.push_back({stage, kind, static_cast<uint16_t>(write.descriptorCount),
-			                               static_cast<uint32_t>(offset)});
+			staged.slots.push_back({stage, kind, static_cast<uint16_t>(write.descriptorCount),
+			                        static_cast<uint32_t>(offset)});
 		}
 	}
+	const std::array<uint64_t, 3> owner {reinterpret_cast<uint64_t>(static_cast<VkPipelineLayout>(pipeline.pipeline_layout)),
+	                                     target.index, target.push ? 1u : 0u};
 	uint64_t hash = XXH3_64bits(entries.data(), entries.size() * sizeof(vk::DescriptorUpdateTemplateEntry));
-	hash          = XXH3_64bits_withSeed(&pipeline.pipeline_layout, sizeof(pipeline.pipeline_layout), hash);
+	hash          = XXH3_64bits_withSeed(owner.data(), sizeof(owner), hash);
 	auto& update_template = m_commit_templates[hash];
 	if (!update_template) {
 		vk::DescriptorUpdateTemplateCreateInfo create {};
 		create.descriptorUpdateEntryCount = static_cast<uint32_t>(entries.size());
 		create.pDescriptorUpdateEntries   = entries.data();
-		create.templateType               = vk::DescriptorUpdateTemplateType::ePushDescriptors;
-		create.descriptorSetLayout        = pipeline.descriptor_set_layout;
+		create.templateType               = target.push ? vk::DescriptorUpdateTemplateType::ePushDescriptors
+		                                                : vk::DescriptorUpdateTemplateType::eDescriptorSet;
+		create.descriptorSetLayout        = target.layout;
 		create.pipelineBindPoint          = vk::PipelineBindPoint::eGraphics;
 		create.pipelineLayout             = pipeline.pipeline_layout;
-		create.set                        = 0;
+		create.set                        = target.index;
 		if (m_context.GetGraphics().device.createDescriptorUpdateTemplate(&create, nullptr, &update_template) !=
 		    vk::Result::eSuccess) {
 			update_template = nullptr;
-			return;
+			return false;
 		}
 	}
-	stored.commit_template = update_template;
-	stored.commit_layout   = pipeline.pipeline_layout;
-	stored.commit_valid    = true;
+	staged.index           = target.index;
+	staged.push            = target.push;
+	staged.layout          = target.layout;
+	staged.update_template = update_template;
+	m_commit_staged_count++;
+	return true;
 }
 
 void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
@@ -2960,42 +2966,53 @@ void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const Pipelin
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, sizeof(push_data),
 		                        push_data.dwords.data());
 	}
-	m_commit_data.resize(found.commit_data.size());
-	std::memcpy(m_commit_data.data(), found.commit_data.data(), found.commit_data.size());
-	for (const auto& slot: found.commit_slots) {
-		const auto& descriptors = *stages[slot.stage];
-		auto*       views       = m_commit_data.data() + slot.offset;
-		const auto  put         = [&](const vk::DescriptorBufferInfo* source, size_t count) {
-			EXIT_IF(count != slot.count);
-			std::memcpy(views, source, sizeof(vk::DescriptorBufferInfo) * count);
-		};
-		switch (static_cast<BindingKind>(slot.kind)) {
-			case BindingKind::Buffers: put(descriptors.buffers.data(), descriptors.buffers.size()); break;
-			case BindingKind::UniformBuffers:
-				put(descriptors.uniform_buffers.data(), descriptors.uniform_buffers.size());
-				break;
-			case BindingKind::FaultBuffer: {
-				auto&       cache      = m_context.GetBufferCache();
-				const auto* fault = cache.GetFaultBuffer();
-				const vk::DescriptorBufferInfo view {fault->Handle(), 0, fault->Size()};
-				put(&view, 1);
-				break;
+	for (uint32_t commit_index = 0; commit_index < found.commit_count; commit_index++) {
+		const auto& commit = found.commits[commit_index];
+		m_commit_data.resize(commit.data.size());
+		std::memcpy(m_commit_data.data(), commit.data.data(), commit.data.size());
+		for (const auto& slot: commit.slots) {
+			const auto& descriptors = *stages[slot.stage];
+			auto*       views       = m_commit_data.data() + slot.offset;
+			const auto  put         = [&](const vk::DescriptorBufferInfo* source, size_t count) {
+				EXIT_IF(count != slot.count);
+				std::memcpy(views, source, sizeof(vk::DescriptorBufferInfo) * count);
+			};
+			switch (static_cast<BindingKind>(slot.kind)) {
+				case BindingKind::Buffers: put(descriptors.buffers.data(), descriptors.buffers.size()); break;
+				case BindingKind::UniformBuffers:
+					put(descriptors.uniform_buffers.data(), descriptors.uniform_buffers.size());
+					break;
+				case BindingKind::FaultBuffer: {
+					auto&       cache = m_context.GetBufferCache();
+					const auto* fault = cache.GetFaultBuffer();
+					const vk::DescriptorBufferInfo view {fault->Handle(), 0, fault->Size()};
+					put(&view, 1);
+					break;
+				}
+				case BindingKind::MipStats: {
+					const auto&                    counters = m_context.GetLodStats().CounterBuffer();
+					const vk::DescriptorBufferInfo view {counters.Handle(), 0, counters.Size()};
+					put(&view, 1);
+					break;
+				}
+				case BindingKind::FlattenedSrt: put(&descriptors.flattened_srt, 1); break;
+				case BindingKind::ShaderData: put(&descriptors.shader_data_buffer, 1); break;
+				case BindingKind::SharedMemory: put(&descriptors.shared_memory, 1); break;
+				case BindingKind::Gds: put(&descriptors.gds, 1); break;
+				default: EXIT("invalid template commit binding kind %u\n", static_cast<uint32_t>(slot.kind));
 			}
-			case BindingKind::MipStats: {
-				const auto&                    counters = m_context.GetLodStats().CounterBuffer();
-				const vk::DescriptorBufferInfo view {counters.Handle(), 0, counters.Size()};
-				put(&view, 1);
-				break;
-			}
-			case BindingKind::FlattenedSrt: put(&descriptors.flattened_srt, 1); break;
-			case BindingKind::ShaderData: put(&descriptors.shader_data_buffer, 1); break;
-			case BindingKind::SharedMemory: put(&descriptors.shared_memory, 1); break;
-			case BindingKind::Gds: put(&descriptors.gds, 1); break;
-			default: EXIT("invalid template commit binding kind %u\n", static_cast<uint32_t>(slot.kind));
+		}
+		if (commit.push) {
+			vk_buffer.pushDescriptorSetWithTemplateKHR(commit.update_template, pipeline.pipeline_layout, commit.index,
+			                                           m_commit_data.data(), m_commit_data.size());
+		} else {
+			const auto set = m_context.GetDescriptorHeap().Commit(commit.layout);
+			m_context.GetGraphics().device.updateDescriptorSetWithTemplate(
+			    set, commit.update_template, static_cast<const void*>(m_commit_data.data()));
+			vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline.pipeline_layout, commit.index, 1,
+			                             &set, 0, nullptr);
 		}
 	}
-	vk_buffer.pushDescriptorSetWithTemplateKHR(found.commit_template, pipeline.pipeline_layout, 0,
-	                                           m_commit_data.data(), m_commit_data.size());
 }
 
 [[gnu::noinline]] static bool NullBufferNoticed(uint64_t shader_hash) noexcept {
@@ -3517,13 +3534,64 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	if (m_descriptor_images.size() < image_descriptor_count) {
 		m_descriptor_images.resize(image_descriptor_count);
 	}
+	m_commit_capture_failed = false;
+	m_commit_staged_count   = 0;
+	if (!pipeline.split_sets) {
+		CommitSetBindings(buffer, pipeline_bind_point, pipeline, prepared_bindings, prepared_bindings,
+		                  {.index = 0, .layout = pipeline.descriptor_set_layout, .push = pipeline.uses_push_descriptors},
+		                  push_data, has_push_data);
+	} else {
+		std::array<PreparedBindings*, 8> pre_rasterization {};
+		std::array<PreparedBindings*, 8> fragment {};
+		size_t                           pre_count = 0, fragment_count = 0;
+		for (auto* prepared: prepared_bindings) {
+			if (prepared->runtime->module->info.stage == ShaderType::Pixel) {
+				EXIT_IF(fragment_count == fragment.size());
+				fragment[fragment_count++] = prepared;
+			} else {
+				EXIT_IF(pre_count == pre_rasterization.size());
+				pre_rasterization[pre_count++] = prepared;
+			}
+		}
+		CommitSetBindings(buffer, pipeline_bind_point, pipeline, prepared_bindings,
+		                  std::span(pre_rasterization).first(pre_count),
+		                  {.index  = PreRasterizationDescriptorSet,
+		                   .layout = pipeline.descriptor_set_layout,
+		                   .push   = pipeline.uses_push_descriptors},
+		                  push_data, has_push_data);
+		CommitSetBindings(buffer, pipeline_bind_point, pipeline, prepared_bindings,
+		                  std::span(fragment).first(fragment_count),
+		                  {.index = FragmentDescriptorSet, .layout = pipeline.fragment_set_layout, .push = false},
+		                  push_data, has_push_data);
+	}
+	if (m_commit_capture != nullptr && !m_commit_capture_failed) {
+		auto& stored         = *m_commit_capture;
+		stored.commit_count  = m_commit_staged_count;
+		stored.commit_layout = pipeline.pipeline_layout;
+		stored.commit_valid  = m_commit_staged_count != 0;
+		for (uint32_t index = 0; index < m_commit_staged_count; index++) {
+			std::swap(stored.commits[index], m_commit_staged[index]);
+		}
+	}
+	if (has_push_data) {
+		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
+		                        sizeof(push_data), push_data.dwords.data());
+	}
+}
+
+void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
+                                       const PipelineCache::Pipeline&     pipeline,
+                                       std::span<PreparedBindings* const> prepared_bindings,
+                                       std::span<PreparedBindings* const> bindings, const DescriptorSetTarget& target,
+                                       ShaderRecompiler::IR::PushData& push_data, bool& has_push_data) {
+	auto vk_buffer = buffer.Handle();
 	m_descriptor_writes.clear();
 	m_descriptor_copies.clear();
 	m_slot_set_writes.clear();
 	m_table_fills.clear();
 	m_table_writes.clear();
 	const bool fill_writes = TableDescriptorWrites(m_context.GetGraphics().driver_id);
-	m_commit_capture_ok = m_commit_capture != nullptr && pipeline.uses_push_descriptors;
+	m_commit_capture_ok = m_commit_capture != nullptr && !m_commit_capture_failed;
 	m_commit_capture_kinds.clear();
 	size_t image_cursor = 0;
 	vk::DescriptorBufferInfo address_buffer {};
@@ -3539,7 +3607,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	};
 	std::vector<TableRange> table_ranges;
 
-	for (auto* prepared: prepared_bindings) {
+	for (auto* prepared: bindings) {
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
 		const auto  stage_index = static_cast<uint8_t>(
@@ -3650,7 +3718,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 
 		flush_images();
 
-		const bool copy_tables = !pipeline.uses_push_descriptors && table_state != nullptr &&
+		const bool copy_tables = !target.push && table_state != nullptr &&
 		                         descriptors.tables_reused && table_state->slot_set_current;
 		const auto stage_ranges = table_ranges.size();
 		if (table_state != nullptr) {
@@ -3866,18 +3934,15 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		}
 	}
 
-	if (has_push_data) {
-		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
-		                        sizeof(push_data), push_data.dwords.data());
-	}
-
-	if (m_commit_capture_ok && m_commit_capture_kinds.size() == m_descriptor_writes.size() &&
-	    m_table_fills.empty() && m_slot_set_writes.empty()) {
-		StoreTemplateCommit(*m_commit_capture, pipeline);
+	if (m_commit_capture != nullptr && !m_descriptor_writes.empty()) {
+		m_commit_capture_failed = !m_commit_capture_ok || m_commit_capture_kinds.size() != m_descriptor_writes.size() ||
+		                          !m_table_fills.empty() || !m_slot_set_writes.empty() || !table_ranges.empty() ||
+		                          !StageTemplateCommit(pipeline, target);
 	}
 	if (!m_descriptor_writes.empty()) {
-		if (pipeline.uses_push_descriptors) {
-			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
+		EXIT_IF(!target.layout);
+		if (target.push) {
+			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, target.index,
 			                               static_cast<uint32_t>(m_descriptor_writes.size()),
 			                               m_descriptor_writes.data());
 		} else {
@@ -3889,8 +3954,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				ring_ok    = ring_ok && table.copied && (ring_state == nullptr || ring_state == table.state);
 				ring_state = table.state;
 			}
-			auto* ring = ring_ok ? AcquireTableRingSet(*ring_state, pipeline.descriptor_set_layout) : nullptr;
-			const auto set = ring != nullptr ? ring->set : heap.Commit(pipeline.descriptor_set_layout);
+			auto* ring = ring_ok ? AcquireTableRingSet(*ring_state, target.layout) : nullptr;
+			const auto set = ring != nullptr ? ring->set : heap.Commit(target.layout);
 			if (ring != nullptr && ring->version >= ring_state->slot_log_floor) {
 				for (auto change = std::ranges::upper_bound(ring_state->slot_log, ring->version, {},
 				                                            [](const auto& entry) { return entry.first; });
@@ -3943,8 +4008,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					continue;
 				}
 				if (!state.slot_set) {
-					state.slot_set             = heap.CommitPersistent(pipeline.descriptor_set_layout);
-					state.slot_set_descriptors = heap.LayoutDescriptors(pipeline.descriptor_set_layout);
+					state.slot_set             = heap.CommitPersistent(target.layout);
+					state.slot_set_descriptors = heap.LayoutDescriptors(target.layout);
 				}
 				AppendImageTableSeed(table.binding, NativeDescriptorType(table.kind),
 				                     {.base = table.base, .capacity = table.capacity, .first_slot = table.first_slot},
@@ -3958,7 +4023,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                            static_cast<uint32_t>(m_descriptor_copies.size()),
 				                            m_descriptor_copies.data());
 			}
-			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, 0, 1, &set,
+			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, target.index, 1, &set,
 			                             0, nullptr);
 		}
 	}

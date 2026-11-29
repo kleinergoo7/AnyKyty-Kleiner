@@ -146,6 +146,8 @@ struct RenderExecutor::TableImageSet {
 	TableWords            words;
 	vk::DescriptorSet     set  = nullptr;
 	vk::DescriptorPool    pool = nullptr;
+	vk::DescriptorSet     fragment_set  = nullptr;
+	vk::DescriptorPool    fragment_pool = nullptr;
 	std::vector<Image>    images;
 	uint64_t validated_frame  = UINT64_MAX;
 	uint64_t resolution_epoch = 0;
@@ -373,7 +375,10 @@ void RenderExecutor::TableReset(TablePair& pair) {
 	auto& table = *m_table_xpr;
 	EXIT_IF(Role() != 0);
 	++table.memo_epoch;
-	for (auto& [words, set]: pair.sets) NativeXprRetireSet(set->pool, set->set);
+	for (auto& [words, set]: pair.sets) {
+		NativeXprRetireSet(set->pool, set->set);
+		NativeXprRetireSet(set->fragment_pool, set->fragment_set);
+	}
 	if (table.store == &pair) table.store = nullptr;
 	if (table.last_pair == &pair) table.last_pair = nullptr;
 	table.last_set = nullptr;
@@ -417,7 +422,10 @@ void RenderExecutor::TableSweepPairs() {
 		auto& pair = item.second;
 		if (pair.used_frame + TableXpr::PairKeepFrames >= frame || pair.waiting) return false;
 		if (pair.scout_version != 0) Scout::Retire(TableScoutHash(pair), pair.scout_version);
-		for (auto& [words, set]: pair.sets) NativeXprRetireSet(set->pool, set->set);
+		for (auto& [words, set]: pair.sets) {
+			NativeXprRetireSet(set->pool, set->set);
+			NativeXprRetireSet(set->fragment_pool, set->fragment_set);
+		}
 		return true;
 	});
 	const size_t after = table->pairs.size();
@@ -692,6 +700,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 		auto&      slot  = pair.sets[XXH3_64bits(words.data(), words.size() * sizeof(uint32_t))];
 		if (slot) {
 			NativeXprRetireSet(slot->pool, slot->set);
+			NativeXprRetireSet(slot->fragment_pool, slot->fragment_set);
 			pair.ClearSets();
 			++m_table_xpr->epoch;
 		}
@@ -793,8 +802,9 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
 	struct Pending {
 		vk::WriteDescriptorSet write;
-		size_t                 start = 0;
-		bool                   image = false;
+		size_t                 start    = 0;
+		bool                   image    = false;
+		bool                   fragment = false;
 	};
 	std::vector<Pending>                    pending;
 	std::array<vk::DescriptorBufferInfo, 4> buffer_infos {};
@@ -808,6 +818,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 			const auto kind_index = std::countr_zero(mask);
 			const auto kind       = static_cast<Kind>(kind_index);
 			Pending    item;
+			item.fragment              = program.stage == ShaderType::Pixel;
 			item.write.dstBinding      = ShaderRecompiler::IR::NativeBinding(program.stage, kind);
 			item.write.descriptorType  = NativeDescriptorType(kind);
 			item.write.descriptorCount = program.bindings.descriptor_counts[kind_index];
@@ -861,10 +872,20 @@ RenderExecutor::TableImageSet* RenderExecutor::TableResolveSet(CommandBuffer& bu
 	}
 	set->set = NativeXprAllocateSet(variant->pipeline->descriptor_set_layout, set->pool);
 	if (!set->set) return refuse("no descriptor set");
+	const bool split = variant->pipeline->split_sets;
+	if (split && std::ranges::any_of(pending, &Pending::fragment)) {
+		set->fragment_set = NativeXprAllocateSet(variant->pipeline->fragment_set_layout, set->fragment_pool);
+		if (!set->fragment_set) {
+			NativeXprRetireSet(set->pool, set->set);
+			set->set  = nullptr;
+			set->pool = nullptr;
+			return refuse("no fragment descriptor set");
+		}
+	}
 	std::vector<vk::WriteDescriptorSet> writes;
 	writes.reserve(pending.size());
 	for (auto& item: pending) {
-		item.write.dstSet = set->set;
+		item.write.dstSet = split && item.fragment ? set->fragment_set : set->set;
 		if (item.image) item.write.pImageInfo = image_infos.data() + item.start;
 		else item.write.pBufferInfo = buffer_infos.data() + item.start;
 		writes.push_back(item.write);
@@ -1179,6 +1200,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 		++table.epoch;
 		const auto found = pair.sets.find(XXH3_64bits(set->words.data(), set->words.size() * sizeof(uint32_t)));
 		NativeXprRetireSet(set->pool, set->set);
+		NativeXprRetireSet(set->fragment_pool, set->fragment_set);
 		if (found != pair.sets.end() && found->second.get() == set) pair.sets.erase(found);
 		return nullptr;
 	}
@@ -1192,6 +1214,7 @@ RenderExecutor::TableImageSet* RenderExecutor::TableSet(CommandBuffer& buffer, T
 				if (table.last_set == item.second.get()) table.last_set = nullptr;
 				++table.epoch;
 				NativeXprRetireSet(item.second->pool, item.second->set);
+				NativeXprRetireSet(item.second->fragment_pool, item.second->fragment_set);
 				return true;
 			});
 	}
@@ -1877,9 +1900,14 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	const auto& pipeline = *variant.pipeline;
 	if (!same_command || emit.pipeline != &pipeline)
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
-	if (!same_command || emit.pipeline != &pipeline || table.last_set != set)
+	if (!same_command || emit.pipeline != &pipeline || table.last_set != set) {
 		vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline.pipeline_layout, 0, 1, &set->set, 0,
 		                             nullptr);
+		if (set->fragment_set) {
+			vk_buffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, pipeline.pipeline_layout, FragmentDescriptorSet,
+			                             1, &set->fragment_set, 0, nullptr);
+		}
+	}
 	ShaderRecompiler::IR::PushData push_data;
 	uint32_t                       push_dwords = 0;
 	for (uint32_t st = 0; st < stages; ++st) {

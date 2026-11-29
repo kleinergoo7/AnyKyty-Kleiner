@@ -576,6 +576,7 @@ struct GraphicsModules {
 		if (pipeline.pipeline) graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
 		if (pipeline.pipeline_layout) graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 		if (pipeline.descriptor_set_layout) graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+		if (pipeline.fragment_set_layout) graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
 		pipeline = {};
 	}
 

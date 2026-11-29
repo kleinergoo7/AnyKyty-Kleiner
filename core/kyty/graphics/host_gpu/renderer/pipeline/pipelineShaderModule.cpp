@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
+#include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 
 #include "common/debugCounters.h"
 #include "common/hackNotice.h"
@@ -340,7 +341,7 @@ std::optional<ShaderModule> PipelineCache::BuildModule(const ProgramKey&        
 	};
 	const std::array<const ShaderModule*, 1> stages {&module};
 	if (!SampledDescriptorBudgetFits(stages)) return {};
-	module.module = CompileSPV(result.spirv, m_graphics.device);
+	module.module = CompileStageSPV(result.spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 	module.spirv_words = static_cast<uint32_t>(result.spirv.size());
 	if (key.stage == ShaderType::Vertex || key.stage == ShaderType::Local) {
 		module.vertex_formats = VertexInputFormats(*options.input_info.vertex, module.info);
@@ -355,7 +356,7 @@ std::optional<ShaderModule> PipelineCache::BuildModule(const ProgramKey&        
 	}
 	if (!result.spirv_plain.empty()) {
 		ValidateShaderSpirv(stage, key.hash, result.spirv_plain, profile.maintenance8);
-		module.plain = MakePlainModule(module, result.spirv_plain, m_graphics.device);
+		module.plain = MakePlainModule(module, result.spirv_plain, m_graphics.device, SplitDescriptorSets(m_graphics));
 		EXIT_IF(module.plain == nullptr);
 	}
 #if defined(ANYPS5_KYTY)
@@ -368,10 +369,10 @@ std::optional<ShaderModule> PipelineCache::BuildModule(const ProgramKey&        
 
 std::shared_ptr<const ShaderModule> MakePlainModule(const ShaderModule&       module,
                                                     std::span<const uint32_t> spirv,
-                                                    vk::Device                device) {
+                                                    vk::Device device, bool split) {
 	auto plain = std::make_shared<ShaderModule>();
 	plain->id     = module.id ^ PlainModuleIdXor;
-	plain->module = CompileSPV(spirv, device);
+	plain->module = CompileStageSPV(spirv, device, split);
 	if (plain->module == nullptr) {
 		return nullptr;
 	}

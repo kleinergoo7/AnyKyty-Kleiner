@@ -127,15 +127,15 @@ const PipelineChainThreadSetting& PipelineChainThreads() {
 }
 #endif
 
-std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties) {
+std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties, bool split_sets) {
 	constexpr char hex[] = "0123456789abcdef";
 	std::string    uuid(VK_UUID_SIZE * 2, '0');
 	for (size_t i = 0; i < VK_UUID_SIZE; i++) {
 		uuid[i * 2]     = hex[properties.pipelineCacheUUID[i] >> 4u];
 		uuid[i * 2 + 1] = hex[properties.pipelineCacheUUID[i] & 0xfu];
 	}
-	return fmt::format("KytyPC2:{:08x}:{:08x}:{:08x}:{}\n",
-	                   properties.vendorID, properties.deviceID, properties.driverVersion, uuid);
+	return fmt::format("KytyPC2:{:08x}:{:08x}:{:08x}:{}{}\n", properties.vendorID, properties.deviceID,
+	                   properties.driverVersion, uuid, split_sets ? ":sets3" : "");
 }
 
 #if defined(ANYPS5_KYTY)
@@ -1318,7 +1318,7 @@ const ShaderModule* PipelineCache::RestoreLinkedModule(const ProgramKey& key, Pr
 	const std::array<const ShaderModule*, 1> stages {&entry->module};
 	if (!SampledDescriptorBudgetFits(stages)) return nullptr;
 	auto prepared = entry->module;
-	prepared.module = CompileSPV(entry->spirv, m_graphics.device);
+	prepared.module = CompileStageSPV(entry->spirv, m_graphics.device, SplitDescriptorSets(m_graphics));
 	if (prepared.module == nullptr) return nullptr;
 	prepared.plan = &program.resource_plan;
 	prepared.linked_prepared = true;
@@ -2123,6 +2123,7 @@ PipelineCache::~PipelineCache() {
 		MemoryTelemetry::Destroy(m_graphics.device, abandoned.pipeline.pipeline);
 		m_graphics.device.destroyPipelineLayout(abandoned.pipeline.pipeline_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.descriptor_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(abandoned.pipeline.fragment_set_layout, nullptr);
 	}
 	m_precompile = {};
 #if defined(ANYPS5_KYTY)
@@ -2150,6 +2151,7 @@ PipelineCache::~PipelineCache() {
 			MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
 			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+			m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
 		}
 	};
 	destroy(m_graphics_pipelines);
@@ -2161,6 +2163,7 @@ PipelineCache::~PipelineCache() {
 		MemoryTelemetry::Destroy(m_graphics.device, native.pipeline.pipeline);
 		m_graphics.device.destroyPipelineLayout(native.pipeline.pipeline_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.descriptor_set_layout, nullptr);
+		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.fragment_set_layout, nullptr);
 	}
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
@@ -2195,7 +2198,7 @@ bool PipelineCache::InitializeDriverCache() {
 	}
 #if defined(ANYPS5_KYTY)
 	if (m_graphics.pipeline_cache_persistent) {
-		m_driver_cache_path = DriverCachePath(title_id, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()));
+		m_driver_cache_path = DriverCachePath(title_id, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)));
 		if (m_graphics.compute_pipeline_binaries && !Config::GraphicsDebugDumpEnabled()) {
 			m_graphics.compute_pipeline_binary_directory =
 			    PipelineCacheDirectory() / (PipelineCacheTitleStem(title_id) + ".compute-v1");
@@ -2217,7 +2220,7 @@ bool PipelineCache::InitializeDriverCache() {
 	MemoryTelemetry::PipelineBytes tracked_bytes;
 	if (cache_exists) {
 		const auto read = DriverCacheFile::Read(
-		    m_driver_cache_path, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()), initial_data,
+		    m_driver_cache_path, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)), initial_data,
 		    [&](size_t bytes) { tracked_bytes.Set(bytes); });
 		if (read == DriverCacheFile::ReadResult::InvalidSize) {
 			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (invalid file size)", path);
@@ -2350,7 +2353,7 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		return;
 	}
 	const auto written = DriverCacheFile::Write(m_driver_cache_path,
-	                                            DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties()),
+	                                            DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)),
 	                                            std::span<const uint8_t>(payload.get(), size));
 	if (written == DriverCacheFile::WriteResult::NoSpace) {
 		PipelineCacheLog("Vulkan pipeline cache: not saved, not enough disk space for {:.2f} MB in {}",
@@ -4548,7 +4551,18 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				return &ready;
 			}
 			if (ready_only) {
+#if defined(ANYPS5_KYTY)
+				const bool claimed = m_claimed_graphics.contains(key);
+#endif
 				lock.unlock();
+#if defined(ANYPS5_KYTY)
+				if (!claimed && m_libraries != nullptr && !m_unlinkable_graphics.contains(key) &&
+				    m_libraries->Linkable(key, stages)) {
+					if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
+						return linked;
+					}
+				}
+#endif
 				NoteMissingGraphicsPipeline(key, command.GetShaders());
 				return nullptr;
 			}
@@ -4749,6 +4763,7 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
 	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
 	pipeline = {};
 	return false;
 }
@@ -4788,6 +4803,44 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		     vk::to_string(result).c_str(), stages[0]->info.shader_hash, stages[3]->info.shader_hash);
 	}
 	return true;
+}
+
+PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const GraphicsPipelineKey&                 key,
+                                                                  const std::array<const ShaderModule*, 4>& stages,
+                                                                  const HW::Shader& shaders, uint64_t shader_hash) {
+	{
+		std::scoped_lock lock(m_async_mutex);
+		if (m_claimed_graphics.contains(key)) return nullptr;
+		ClaimPipeline(key);
+	}
+	const auto started = std::chrono::steady_clock::now();
+	Pipeline   created;
+	CreateGraphicsPipelineLayout(m_graphics, created, key, stages);
+	PipelineRouteNote() = nullptr;
+	bool linked = false;
+	{
+		StallScope stall(*this, "graphics-link", shader_hash, "ready-libraries");
+		stall.Stages(stages);
+		linked = m_libraries->Link(created, key, stages, true);
+	}
+	if (!linked) {
+		DestroyPreparedPipeline(created);
+		m_unlinkable_graphics.insert(key);
+		std::scoped_lock lock(m_async_mutex);
+		m_claimed_graphics.erase(key);
+		return nullptr;
+	}
+	m_libraries->QueueOptimized(created, key, stages);
+	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
+	m_last_graphics_key      = key;
+	m_last_graphics_pipeline = &ready;
+	StorePipeline(key);
+	NoteCreatedPipeline(started);
+	NoteUse(ready, stages);
+	NoteFloatModes(ready, key, shaders);
+	const auto* route = PipelineRouteNote();
+	LogRuntimePipelineMiss("graphics", route == nullptr ? "linked" : route, GraphicsPipelineKeyHash {}(key), shader_hash);
+	return &ready;
 }
 
 void PipelineCache::ApplyOptimizedPipelines() {

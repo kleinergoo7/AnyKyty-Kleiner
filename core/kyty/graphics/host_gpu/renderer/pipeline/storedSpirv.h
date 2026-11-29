@@ -13,6 +13,14 @@
 namespace Libs::Graphics {
 
 struct ShaderModule;
+struct GraphicContext;
+
+inline constexpr uint32_t PreRasterizationDescriptorSet = 0;
+inline constexpr uint32_t FragmentDescriptorSet         = 2;
+
+[[nodiscard]] bool                  SplitDescriptorSets(const GraphicContext& graphics);
+[[nodiscard]] std::vector<uint32_t> FragmentStageSpirv(std::span<const uint32_t> code);
+[[nodiscard]] vk::ShaderModule      CompileStageSPV(std::span<const uint32_t> code, vk::Device device, bool split);
 
 class StoreFile {
 public:
@@ -33,8 +41,9 @@ public:
 	using Decode = bool (*)(std::span<const uint8_t> frame, uint64_t checksum, bool plain, std::vector<uint32_t>& spirv);
 
 	StoredSpirv(std::shared_ptr<const StoreFile> file, uint64_t offset, uint32_t size, uint64_t checksum, bool plain,
-	            Decode decode)
-	    : m_file(std::move(file)), m_offset(offset), m_size(size), m_checksum(checksum), m_plain(plain), m_decode(decode) {}
+	            Decode decode, bool split)
+	    : m_file(std::move(file)), m_offset(offset), m_size(size), m_checksum(checksum), m_plain(plain),
+	      m_split(split), m_decode(decode) {}
 	StoredSpirv(const StoredSpirv&)            = delete;
 	StoredSpirv& operator=(const StoredSpirv&) = delete;
 
@@ -49,6 +58,7 @@ private:
 	uint32_t                         m_size     = 0;
 	uint64_t                         m_checksum = 0;
 	bool                             m_plain    = false;
+	bool                             m_split    = false;
 	Decode                           m_decode   = nullptr;
 	vk::ShaderModule                 m_module   = nullptr;
 	uint32_t                         m_users    = 0;

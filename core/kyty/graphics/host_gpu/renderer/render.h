@@ -278,6 +278,15 @@ public:
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
+	struct DescriptorSetTarget {
+		uint32_t                index  = 0;
+		vk::DescriptorSetLayout layout = nullptr;
+		bool                    push   = false;
+	};
+	void CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
+	                       const PipelineCache::Pipeline& pipeline, std::span<PreparedBindings* const> prepared_bindings,
+	                       std::span<PreparedBindings* const> bindings, const DescriptorSetTarget& target,
+	                       ShaderRecompiler::IR::PushData& push_data, bool& has_push_data);
 	[[nodiscard]] TextureBinding ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                            const ShaderRecompiler::IR::DescriptorValue& value,
 	                                            bool        table_candidate = false,
@@ -544,13 +553,16 @@ private:
 	[[nodiscard]] bool TakeTemplateTargets(const DrawTemplate& found);
 	void               StoreTemplateTargets(DrawTemplate& stored, const RenderState& rendering,
 	                                        vk::ImageAspectFlags feedback_aspects);
-	DrawTemplate*                                              m_commit_capture    = nullptr;
-	bool                                                       m_commit_capture_ok = false;
+	DrawTemplate*                                              m_commit_capture        = nullptr;
+	bool                                                       m_commit_capture_ok     = false;
+	bool                                                       m_commit_capture_failed = false;
 	std::vector<std::pair<uint8_t, uint8_t>>                   m_commit_capture_kinds;
+	std::array<DrawTemplate::CommitSet, 2>                     m_commit_staged;
+	uint32_t                                                   m_commit_staged_count = 0;
 	std::unordered_map<uint64_t, vk::DescriptorUpdateTemplate> m_commit_templates;
 	std::vector<uint8_t>                                       m_commit_data;
 	[[nodiscard]] static bool TemplateCommitsSupported();
-	void StoreTemplateCommit(DrawTemplate& stored, const PipelineCache::Pipeline& pipeline);
+	[[nodiscard]] bool StageTemplateCommit(const PipelineCache::Pipeline& pipeline, const DescriptorSetTarget& target);
 	void CommitTemplateBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
 	                            std::span<PreparedBindings* const> stages, const DrawTemplate& found);
 	[[nodiscard]] uint64_t TemplateRangeEpoch(uint64_t address, uint64_t size);
