@@ -785,6 +785,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
 
 	auto features13                = WindowContext::RequiredVulkan13Features();
+	features13.maintenance4        = supported13.maintenance4;
+	graphics.maintenance4_enabled  = features13.maintenance4 == VK_TRUE;
 	features13.robustImageAccess   = supported13.robustImageAccess;
 	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;
 	if (fsr) {

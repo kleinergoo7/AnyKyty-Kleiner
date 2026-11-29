@@ -60,6 +60,7 @@ struct GraphicContext {
 	bool                               checkpoints_enabled                   = false;
 	bool                               buffer_marker_enabled                 = false;
 	bool                               unified_image_layouts_enabled         = false;
+	bool                               maintenance4_enabled                  = false;
 	bool                               maintenance8_enabled                  = false;
 	bool                               shader_resource_min_lod_enabled       = false;
 	bool                               robust_buffer_access_enabled          = false;
