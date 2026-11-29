@@ -80,14 +80,24 @@ bool BarrierDiagnostics() {
 	struct Fixture {
 		const char*           name;
 		std::vector<uint32_t> words;
+		uint8_t               mode            = 0x01u;
+		uint8_t               shape           = 0x0fu;
+		uint32_t              compute_local_x = 0u;
 	};
-	const std::array<Fixture, 4> fixtures {{
+	const std::array<Fixture, 7> fixtures {{
 	    {"barrier-direct", {0xbf8a0000u, 0xbf810000u}},
 	    {"barrier-partial-exec", {0xbe803c81u, 0xbf8a0000u, 0xbf810000u}},
 	    {"barrier-reconverged-branch", {0x7e000501u, 0xbf068000u, 0xbf840001u, 0xbf800000u,
 	                                     0xbf8a0000u, 0xbf810000u}},
 	    {"barrier-wave-branch", {0x7e000501u, 0xbf068000u, 0xbf840001u, 0xbf8a0000u,
 	                              0xbf810000u}},
+	    {"barrier-one-wave32", {0xbf800000u, 0xbf800000u, 0x7e000501u, 0xbf068000u,
+	                            0xbf840001u, 0xbf8a0000u, 0xbf810000u}, 0x01u, 0x0bu},
+	    {"barrier-one-wave64", {0xbf800000u, 0xbf800000u, 0xbf800000u, 0x7e000501u,
+	                            0xbf068000u, 0xbf840001u, 0xbf8a0000u, 0xbf810000u}, 0x00u, 0x0fu},
+	    {"barrier-two-wave64", {0xbf800000u, 0xbf800000u, 0xbf800000u, 0xbf800000u,
+	                            0x7e000501u, 0xbf068000u, 0xbf840001u, 0xbf8a0000u,
+	                            0xbf810000u}, 0x00u, 0x0fu, 16u},
 	}};
 
 	std::FILE* capture = std::tmpfile();
@@ -137,7 +147,8 @@ bool BarrierDiagnostics() {
 	for (const auto& fixture: fixtures) {
 		bool emitted = false;
 		std::string refusal;
-		KytyFuzz::Run(fixture.words, 0x01u, 0x0fu, &refusal, &emitted);
+		KytyFuzz::Run(fixture.words, fixture.mode, fixture.shape, &refusal, &emitted,
+		              nullptr, nullptr, fixture.compute_local_x);
 		if (!emitted) {
 			failure = std::string(fixture.name) + " did not emit SPIR-V: " + refusal;
 			break;
@@ -165,14 +176,17 @@ bool BarrierDiagnostics() {
 	}
 	constexpr std::string_view notice = "[HACK] possible divergent S_BARRIER: first at ";
 	const auto first = diagnostics.find(notice);
-	if (first == std::string::npos || diagnostics.find(notice, first + notice.size()) != std::string::npos) {
-		std::printf("barrier-diagnostics: FAILED, expected exactly one divergent barrier notice: %s\n",
+	const auto second = first == std::string::npos ? std::string::npos : diagnostics.find(notice, first + notice.size());
+	if (second == std::string::npos || diagnostics.find(notice, second + notice.size()) != std::string::npos) {
+		std::printf("barrier-diagnostics: FAILED, expected exactly two divergent barrier notices: %s\n",
 		            diagnostics.c_str());
 		return false;
 	}
-	const auto line = diagnostics.substr(first, diagnostics.find('\n', first) - first);
-	if (line.find("where=0xc") == std::string::npos) {
-		std::printf("barrier-diagnostics: FAILED, wrong barrier PC: %s\n", line.c_str());
+	const auto first_line = diagnostics.substr(first, diagnostics.find('\n', first) - first);
+	const auto second_line = diagnostics.substr(second, diagnostics.find('\n', second) - second);
+	if (first_line.find("where=0xc") == std::string::npos ||
+	    second_line.find("where=0x1c") == std::string::npos) {
+		std::printf("barrier-diagnostics: FAILED, wrong barrier PCs: %s\n", diagnostics.c_str());
 		return false;
 	}
 	return true;
