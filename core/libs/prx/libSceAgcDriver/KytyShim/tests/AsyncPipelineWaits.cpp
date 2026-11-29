@@ -158,6 +158,23 @@ struct PipelineCacheTestAccess {
 		return cache.WantManifestGraphics(key);
 	}
 	static PipelineCache::ManifestBacklog Backlog(const PipelineCache& cache) { return cache.GetManifestBacklog(); }
+	static bool UseDriverCache(PipelineCache& cache) {
+		if (!cache.m_graphics.pipeline_cache_lookup_enabled) return false;
+		return cache.m_driver_cache || MemoryTelemetry::Create(cache.m_graphics.device, vk::PipelineCacheCreateInfo {},
+		                                                       cache.m_driver_cache) == vk::Result::eSuccess;
+	}
+	static void WarmDriverCache(PipelineCache& cache, const ShaderModule& module) {
+		PipelineCache::Pipeline pipeline;
+		CreatePipelineInternal(cache.m_graphics, pipeline, module, cache.m_driver_cache, ComputePipelineCacheMode::Full);
+		cache.DestroyPreparedPipeline(pipeline);
+	}
+	static bool ComputeReady(PipelineCache& cache, uint64_t id) {
+		std::lock_guard lock(cache.m_async_mutex);
+		return cache.m_async_ready_compute.contains(id) || cache.m_released_compute.contains(id);
+	}
+	static bool ReadyAtFirstUse(PipelineCache& cache, const ShaderModule& module) {
+		return cache.ComputePipelineReady(module);
+	}
 	static std::pair<uint32_t, uint32_t> StartupJobs(const PipelineCache& cache) {
 		const auto backlog = cache.GetManifestBacklog();
 		return {backlog.startup_done, backlog.startup_total};
@@ -338,6 +355,103 @@ VKAPI_ATTR VkResult VKAPI_CALL StartupGatedCreateGraphicsPipelines(VkDevice devi
 	return g_create_graphics_pipelines(device, cache, count, infos, allocator, pipelines);
 }
 
+struct LoadGate {
+	std::mutex                         mutex;
+	std::condition_variable            changed;
+	std::unordered_set<VkShaderModule> misses;
+	std::unordered_set<VkShaderModule> held_lookups;
+	std::unordered_set<VkShaderModule> passed;
+	std::unordered_set<VkShaderModule> entered;
+	std::unordered_set<VkShaderModule> compiled;
+	bool                               open           = true;
+	uint32_t                           compiling      = 0;
+	uint32_t                           most_compiling = 0;
+
+	void Reset() {
+		std::lock_guard lock(mutex);
+		misses.clear();
+		held_lookups.clear();
+		passed.clear();
+		entered.clear();
+		compiled.clear();
+		open           = false;
+		compiling      = 0;
+		most_compiling = 0;
+	}
+	void Open() {
+		{
+			std::lock_guard lock(mutex);
+			open = true;
+		}
+		changed.notify_all();
+	}
+	void Pass(VkShaderModule module) {
+		{
+			std::lock_guard lock(mutex);
+			passed.insert(module);
+		}
+		changed.notify_all();
+	}
+	bool WaitEntered(VkShaderModule module) {
+		std::unique_lock lock(mutex);
+		return changed.wait_for(lock, Woken, [&] { return entered.contains(module); });
+	}
+	bool WaitCompiling(uint32_t count) {
+		std::unique_lock lock(mutex);
+		return changed.wait_for(lock, Woken, [&] { return compiling >= count; });
+	}
+};
+
+LoadGate g_load_gate;
+
+VKAPI_ATTR VkResult VKAPI_CALL LoadGatedCreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                               const VkComputePipelineCreateInfo* infos,
+                                                               const VkAllocationCallbacks*       allocator,
+                                                               VkPipeline*                        pipelines) {
+	const auto module    = infos[0].stage.module;
+	const bool lookup    = (infos[0].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0;
+	bool       compiling = false;
+	{
+		std::unique_lock lock(g_load_gate.mutex);
+		const bool miss = g_load_gate.misses.contains(module);
+		if (lookup && miss) {
+			for (uint32_t i = 0; i < count; ++i) pipelines[i] = VK_NULL_HANDLE;
+			return VK_PIPELINE_COMPILE_REQUIRED;
+		}
+		if ((lookup && g_load_gate.held_lookups.contains(module)) || (!lookup && miss)) {
+			compiling = !lookup;
+			if (compiling) g_load_gate.most_compiling = std::max(g_load_gate.most_compiling, ++g_load_gate.compiling);
+			g_load_gate.entered.insert(module);
+			g_load_gate.changed.notify_all();
+			g_load_gate.changed.wait(lock, [&] { return g_load_gate.open || g_load_gate.passed.contains(module); });
+		}
+	}
+	const auto result = g_gate.real(device, cache, count, infos, allocator, pipelines);
+	{
+		std::lock_guard lock(g_load_gate.mutex);
+		if (compiling) {
+			--g_load_gate.compiling;
+			g_load_gate.compiled.insert(module);
+		}
+	}
+	g_load_gate.changed.notify_all();
+	return result;
+}
+
+struct LoadGateScope {
+	PFN_vkCreateComputePipelines previous = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
+	LoadGateScope(const LoadGateScope&)            = delete;
+	LoadGateScope& operator=(const LoadGateScope&) = delete;
+	LoadGateScope() {
+		g_load_gate.Reset();
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = LoadGatedCreateComputePipelines;
+	}
+	~LoadGateScope() {
+		g_load_gate.Open();
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = previous;
+	}
+};
+
 void SetGate(bool open) {
 	{
 		std::lock_guard lock(g_gate.mutex);
@@ -397,6 +511,23 @@ std::vector<uint32_t> EmptyComputeShader() {
 	                       &spirv),
 	        "the compute shader does not assemble");
 	return spirv;
+}
+
+std::vector<uint32_t> SizedComputeShader(uint32_t width) {
+	const auto source = std::string(R"(
+               OpCapability Shader
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint GLCompute %main "main"
+               OpExecutionMode %main LocalSize )") +
+	                    std::to_string(width) + R"( 1 1
+       %void = OpTypeVoid
+         %fn = OpTypeFunction %void
+       %main = OpFunction %void None %fn
+      %entry = OpLabel
+               OpReturn
+               OpFunctionEnd
+)";
+	return Assemble(source.c_str(), "a sized compute shader");
 }
 
 struct Module {
@@ -903,10 +1034,11 @@ void StartupJobsYieldToTheTitle(GraphicContext& graphics, const std::vector<uint
 	const auto claimed_until = std::chrono::steady_clock::now() + Woken;
 	const auto claimed       = [&] {
 		return Access::ComputePending(cache, wanted.module.id) && Access::GraphicsPending(cache, draw.key) &&
-		       Access::ComputePending(cache, first.module.id) && Access::ComputePending(cache, second.module.id);
+		       Access::ComputePending(cache, first.module.id) && Access::ComputePending(cache, second.module.id) &&
+		       Access::ComputePending(cache, queued.module.id);
 	};
 	while (!claimed() && std::chrono::steady_clock::now() < claimed_until) std::this_thread::sleep_for(1ms);
-	Require(claimed(), "the startup workers did not take the first four jobs");
+	Require(claimed(), "the startup workers did not take the first five jobs");
 	std::this_thread::sleep_for(Asleep);
 	Check(!g_startup_gate.Created(handle(wanted)) && !g_startup_gate.Created(handle(first)) &&
 	          !g_startup_gate.Created(handle(second)) && g_startup_gate.GraphicsCreated() == 0,
@@ -930,6 +1062,8 @@ void StartupJobsYieldToTheTitle(GraphicContext& graphics, const std::vector<uint
 		return;
 	}
 	Check(queued_wait.get().pipeline != nullptr, "the dispatch received no pipeline for its queued job");
+	Check(Access::Backlog(cache).startup_promoted == 1,
+	      "the startup job waiting for a compile place was not compiled ahead of the others for the dispatch");
 
 	const auto promoted       = std::chrono::steady_clock::now();
 	auto       wanted_wait    = WaitCompute(cache, wanted);
@@ -941,7 +1075,7 @@ void StartupJobsYieldToTheTitle(GraphicContext& graphics, const std::vector<uint
 		return;
 	}
 	Check(wanted_wait.get().pipeline != nullptr, "the dispatch received no pipeline for the promoted job");
-	Check(g_startup_gate.Created(handle(wanted)) && Access::Backlog(cache).startup_promoted == 1,
+	Check(g_startup_gate.Created(handle(wanted)) && Access::Backlog(cache).startup_promoted == 2,
 	      "the startup worker did not compile the pipeline the dispatch needed ahead of the other startup jobs");
 
 	g_startup_gate.SetGraphics(false);
@@ -959,7 +1093,7 @@ void StartupJobsYieldToTheTitle(GraphicContext& graphics, const std::vector<uint
 	}
 	Check(draw_wait.get().finished, "the draw wait reported no pipeline");
 	Check(Access::GraphicsReady(cache, draw.key), "the promoted graphics pipeline is not ready for the draw");
-	Check(Access::Backlog(cache).startup_promoted == 2, "the graphics startup job was not promoted");
+	Check(Access::Backlog(cache).startup_promoted == 3, "the graphics startup job was not promoted");
 
 	Check(Access::ComputePending(cache, first.module.id) && Access::ComputePending(cache, second.module.id) &&
 	          !g_startup_gate.Created(handle(first)) && !g_startup_gate.Created(handle(second)),
@@ -978,10 +1112,168 @@ void StartupJobsYieldToTheTitle(GraphicContext& graphics, const std::vector<uint
 	          std::to_string(count) + " done)");
 	Check(g_startup_gate.Created(handle(first)) && g_startup_gate.Created(handle(second)),
 	      "the unrelated startup pipelines were not created in the background");
-	std::printf("%s: the title started after %.1f ms with %u of %u startup jobs done; a queued pipeline came in %.1f ms, "
+	std::printf("%s: the title started after %.1f ms with %u of %u startup jobs done; a pipeline waiting for a compile "
+	            "place came in %.1f ms, "
 	            "a promoted compute pipeline in %.1f ms and a promoted graphics pipeline in %.1f ms while the "
 	            "background driver slots stayed full\n",
 	            Name, release_ms, done, total, queued_ms, wanted_ms, draw_ms);
+}
+
+void StartupLoadsPassTheCompiles(GraphicContext& graphics) {
+	constexpr uint32_t   Workers = 6;
+	constexpr uint32_t   Misses  = 10;
+	constexpr uint32_t   Hits    = 400;
+	const WholePipelines whole(graphics);
+	NoImageHeap          heap;
+	std::vector<std::unique_ptr<Module>> misses;
+	std::vector<std::unique_ptr<Module>> hits;
+	for (uint32_t i = 0; i < Misses; ++i) {
+		misses.push_back(std::make_unique<Module>(graphics, SizedComputeShader(1 + i), 0xa5d0000u + i));
+	}
+	for (uint32_t i = 0; i < Hits; ++i) {
+		hits.push_back(std::make_unique<Module>(graphics, SizedComputeShader(1 + Misses + i), 0xa5e0000u + i));
+	}
+	const auto          handle = [](const Module& module) { return static_cast<VkShaderModule>(module.module.module); };
+	const LoadGateScope gate;
+	PipelineCache       cache(graphics, &heap, {}, true, Workers, Workers);
+	if (!Access::UseDriverCache(cache)) {
+		std::printf("%s: skipped the driver cache loads, the device has no pipeline cache lookup\n", Name);
+		return;
+	}
+	for (const auto& module: hits) Access::WarmDriverCache(cache, module->module);
+	{
+		std::lock_guard lock(g_load_gate.mutex);
+		for (const auto& module: misses) g_load_gate.misses.insert(handle(*module));
+	}
+	for (const auto& module: misses) Access::QueueStartupCompute(cache, module->module);
+	for (const auto& module: hits) Access::QueueStartupCompute(cache, module->module);
+	const auto count   = Misses + Hits;
+	const auto started = std::chrono::steady_clock::now();
+	Access::StartStartupJobs(cache);
+	uint32_t done = 0, total = 0;
+	bool     paused = false;
+	Check(cache.WaitForStartupManifest(250ms, done, total, paused) && total == count,
+	      "the title waited for the startup jobs");
+	const auto loaded = [&] {
+		return static_cast<uint32_t>(std::ranges::count_if(hits, [&](const auto& module) {
+			return Access::ComputeReady(cache, module->module.id);
+		}));
+	};
+	const auto until = started + Woken;
+	auto       ready = loaded();
+	while (ready < Hits && std::chrono::steady_clock::now() < until) {
+		std::this_thread::sleep_for(1ms);
+		ready = loaded();
+	}
+	const auto load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+	const auto rate    = static_cast<double>(ready) * 1000.0 / load_ms;
+	std::printf("%s: %u of %u driver cache loads done in %.1f ms (%.0f pipelines/s) with %u startup compilations "
+	            "held in the driver\n",
+	            Name, ready, Hits, load_ms, rate, Misses);
+	Check(ready == Hits, "the driver cache loads waited behind the startup compilations");
+	const auto places = ManifestAdmission::PlayingDriverJobs - ManifestAdmission::PromotedDriverJobs;
+	Check(g_load_gate.WaitCompiling(places), "the startup compilations did not take their driver places");
+	std::this_thread::sleep_for(Asleep);
+	{
+		std::lock_guard lock(g_load_gate.mutex);
+		Check(g_load_gate.compiling == places && g_load_gate.most_compiling == places,
+		      "the startup compilations did not keep to their driver places while the title runs (" +
+		          std::to_string(g_load_gate.most_compiling) + " at most)");
+	}
+	const auto waiting = Access::Backlog(cache);
+	Check(waiting.deferred_running == places && waiting.deferred_waiting == Misses - places,
+	      "the compilations beyond their places did not wait in the compile queue");
+	const Module* target = nullptr;
+	{
+		std::lock_guard lock(g_load_gate.mutex);
+		for (const auto& module: misses) {
+			if (!g_load_gate.entered.contains(handle(*module))) target = module.get();
+		}
+	}
+	Require(target != nullptr, "every startup compilation entered the driver");
+	g_load_gate.Pass(handle(*target));
+	const auto asked     = std::chrono::steady_clock::now();
+	auto       wait      = WaitCompute(cache, *target);
+	const bool served    = wait.wait_for(Woken) == std::future_status::ready;
+	const auto served_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
+	Check(served, "a dispatch waited behind unrelated startup compilations for its own");
+	if (!served) {
+		g_load_gate.Open();
+		(void)wait.get();
+		Access::StopAsync(cache);
+		return;
+	}
+	Check(wait.get().pipeline != nullptr, "the dispatch received no pipeline for its startup compilation");
+	{
+		std::lock_guard lock(g_load_gate.mutex);
+		Check(g_load_gate.compiled.size() == 1 && g_load_gate.compiled.contains(handle(*target)) &&
+		          g_load_gate.most_compiling == places + ManifestAdmission::PromotedDriverJobs,
+		      "the promoted compilation did not take the place kept for the title while the others waited");
+	}
+	Check(Access::Backlog(cache).startup_promoted == 1, "the dispatch's startup compilation was not promoted");
+	g_load_gate.Open();
+	const auto finish_until = std::chrono::steady_clock::now() + Woken;
+	auto       progress     = Access::StartupJobs(cache);
+	while ((progress.second != 0 || progress.first != count) && std::chrono::steady_clock::now() < finish_until) {
+		std::this_thread::sleep_for(1ms);
+		progress = Access::StartupJobs(cache);
+	}
+	Check(progress.second == 0 && progress.first == count,
+	      "the startup jobs did not all finish in the background (" + std::to_string(progress.first) + " of " +
+	          std::to_string(count) + " done)");
+	const auto finished = Access::Backlog(cache);
+	Check(finished.startup_deferred == Misses && finished.deferred_waiting == 0 && finished.deferred_running == 0,
+	      "the compile queue did not count and finish every startup compilation");
+	std::printf("%s: the promoted compilation came in %.1f ms beside %u held ones; %u of %u startup jobs done\n", Name,
+	            served_ms, places, progress.first, count);
+}
+
+void FirstUseSkipsTheQueue(GraphicContext& graphics) {
+	constexpr uint32_t   Workers = 2;
+	const WholePipelines whole(graphics);
+	NoImageHeap          heap;
+	const Module         first(graphics, SizedComputeShader(600), 0xa5f0001u);
+	const Module         second(graphics, SizedComputeShader(601), 0xa5f0002u);
+	const Module         needed(graphics, SizedComputeShader(602), 0xa5f0003u);
+	const Module         later(graphics, SizedComputeShader(603), 0xa5f0004u);
+	const auto           handle = [](const Module& module) { return static_cast<VkShaderModule>(module.module.module); };
+	const LoadGateScope  gate;
+	PipelineCache        cache(graphics, &heap, {}, true, Workers, Workers);
+	if (!Access::UseDriverCache(cache)) {
+		std::printf("%s: skipped the first use from the driver cache, the device has no pipeline cache lookup\n", Name);
+		return;
+	}
+	for (const auto* module: {&first, &second, &needed, &later}) Access::WarmDriverCache(cache, module->module);
+	{
+		std::lock_guard lock(g_load_gate.mutex);
+		g_load_gate.held_lookups = {handle(first), handle(second)};
+	}
+	for (const auto* module: {&first, &second, &needed, &later}) Access::QueueStartupCompute(cache, module->module);
+	Access::StartStartupJobs(cache);
+	Require(g_load_gate.WaitEntered(handle(first)) && g_load_gate.WaitEntered(handle(second)),
+	        "the startup workers did not start their driver cache loads");
+	const auto asked = std::chrono::steady_clock::now();
+	const bool ready = Access::ReadyAtFirstUse(cache, needed.module);
+	const auto ready_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - asked).count();
+	Check(ready, "a dispatch did not get its startup pipeline from the driver cache while every worker was busy");
+	Check(!Access::ComputeReady(cache, first.module.id) && !Access::ComputeReady(cache, second.module.id) &&
+	          !Access::ComputeReady(cache, later.module.id),
+	      "the unrelated startup jobs finished before the dispatch was served");
+	auto       wait   = WaitCompute(cache, needed);
+	const bool served = wait.wait_for(Woken) == std::future_status::ready;
+	Check(served && wait.get().pipeline != nullptr, "the dispatch did not take the pipeline loaded at its first use");
+	Check(Access::Backlog(cache).startup_first_use == 1, "the first use from the driver cache was not counted");
+	g_load_gate.Open();
+	const auto finish_until = std::chrono::steady_clock::now() + Woken;
+	auto       progress     = Access::StartupJobs(cache);
+	while ((progress.second != 0 || progress.first != 4) && std::chrono::steady_clock::now() < finish_until) {
+		std::this_thread::sleep_for(1ms);
+		progress = Access::StartupJobs(cache);
+	}
+	Check(progress.second == 0 && progress.first == 4, "the startup jobs did not all finish after the first use");
+	Check(Access::ComputeReady(cache, later.module.id), "the startup job behind the busy workers was not loaded");
+	std::printf("%s: a startup pipeline needed while both workers were busy came from the driver cache in %.1f ms\n", Name,
+	            ready_ms);
 }
 
 void SaveDriverCache(PipelineCache& cache, GraphicContext& graphics) {
@@ -1041,6 +1333,8 @@ int Run(GraphicContext& graphics) {
 	SyncCompilesRunTogether(graphics, code);
 	StartupJobsYieldToTheTitle(graphics, code, 0);
 	StartupJobsYieldToTheTitle(graphics, code, 64);
+	StartupLoadsPassTheCompiles(graphics);
+	FirstUseSkipsTheQueue(graphics);
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;

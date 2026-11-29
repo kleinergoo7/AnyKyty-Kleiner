@@ -152,25 +152,102 @@ enum class ManifestWant { Unknown, Held, Promoted };
 template <class Key, class Hash = std::hash<Key>>
 class ManifestPromotion {
 public:
-	void Begin(const Key& key) { m_held.insert_or_assign(key, false); }
+	void Begin(const Key& key) {
+		End(key);
+		m_held.emplace(key, Entry {});
+	}
+
+	void Compile(const Key& key) {
+		if (const auto found = m_held.find(key); found != m_held.end()) found->second.compiling = true;
+	}
 
 	ManifestWant Ask(const Key& key) {
 		const auto found = m_held.find(key);
 		if (found == m_held.end()) return ManifestWant::Unknown;
-		return std::exchange(found->second, true) ? ManifestWant::Held : ManifestWant::Promoted;
+		if (std::exchange(found->second.wanted, true)) return ManifestWant::Held;
+		++m_wanted;
+		return ManifestWant::Promoted;
 	}
 
 	[[nodiscard]] bool Wanted(const Key& key) const {
 		const auto found = m_held.find(key);
-		return found != m_held.end() && found->second;
+		return found != m_held.end() && found->second.wanted;
 	}
 
-	void End(const Key& key) { m_held.erase(key); }
+	[[nodiscard]] bool Holds(const Key& key) const { return m_held.contains(key); }
+
+	[[nodiscard]] bool Compiling(const Key& key) const {
+		const auto found = m_held.find(key);
+		return found != m_held.end() && found->second.compiling;
+	}
+
+	void End(const Key& key) {
+		const auto found = m_held.find(key);
+		if (found == m_held.end()) return;
+		if (found->second.wanted) --m_wanted;
+		m_held.erase(found);
+	}
 
 	[[nodiscard]] std::size_t Held() const { return m_held.size(); }
+	[[nodiscard]] std::size_t WantedCount() const { return m_wanted; }
 
 private:
-	std::unordered_map<Key, bool, Hash> m_held;
+	struct Entry {
+		bool wanted    = false;
+		bool compiling = false;
+	};
+	std::unordered_map<Key, Entry, Hash> m_held;
+	std::size_t                          m_wanted = 0;
+};
+
+template <class Job>
+class ManifestCompileQueue {
+public:
+	ManifestCompileQueue(uint32_t background, uint32_t promoted): m_background(background), m_promoted(promoted) {}
+
+	void SetWorkers(uint32_t workers) { m_workers = std::max(1u, workers); }
+
+	void Push(Job job) { m_jobs.push_back(std::move(job)); }
+
+	template <class Wanted>
+	[[nodiscard]] std::optional<size_t> Next(bool any_wanted, Wanted&& wanted) const {
+		if (any_wanted && m_running < BackgroundLimit() + m_promoted) {
+			for (size_t i = 0; i < m_jobs.size(); ++i) {
+				if (wanted(m_jobs[i])) return i;
+			}
+		}
+		if (!m_jobs.empty() && m_running < BackgroundLimit()) return size_t {0};
+		return std::nullopt;
+	}
+
+	[[nodiscard]] std::optional<size_t> Front() const {
+		return m_jobs.empty() ? std::nullopt : std::optional<size_t> {0};
+	}
+
+	Job Take(size_t index) {
+		auto job = std::move(m_jobs[index]);
+		m_jobs.erase(m_jobs.begin() + static_cast<std::ptrdiff_t>(index));
+		++m_running;
+		return job;
+	}
+
+	void Done() {
+		if (m_running != 0) --m_running;
+	}
+
+	[[nodiscard]] uint32_t BackgroundLimit() const {
+		return std::max(1u, std::min(m_background, m_workers > 1 ? m_workers - 1 : 1u));
+	}
+	[[nodiscard]] bool     Empty() const { return m_jobs.empty(); }
+	[[nodiscard]] size_t   Size() const { return m_jobs.size(); }
+	[[nodiscard]] uint32_t Running() const { return m_running; }
+
+private:
+	std::deque<Job> m_jobs;
+	uint32_t        m_background;
+	uint32_t        m_promoted;
+	uint32_t        m_workers = 1;
+	uint32_t        m_running = 0;
 };
 
 struct ManifestStartupWait {

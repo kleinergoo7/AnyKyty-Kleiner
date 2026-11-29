@@ -1396,9 +1396,14 @@ bool PipelineCache::ComputePipelineReady(const ShaderModule& module, bool ahead)
 		return found != pipelines.end() && found->second.pipeline && found->second.pipeline_layout;
 	};
 	if (!ahead && ready(m_compute_pipelines)) return true;
-	std::lock_guard lock(m_async_mutex);
-	return (ahead && m_installed_compute_ready.contains(module.id)) || ready(m_async_ready_compute) ||
-	       m_released_compute.contains(module.id);
+	{
+		std::lock_guard lock(m_async_mutex);
+		if ((ahead && m_installed_compute_ready.contains(module.id)) || ready(m_async_ready_compute) ||
+		    m_released_compute.contains(module.id)) {
+			return true;
+		}
+	}
+	return !ahead && m_manifest_warm && LoadStartupComputeNow(module);
 }
 
 bool PipelineCache::CanCoverEmptyComputePipeline(const ShaderModule& empty, const ShaderModule& populated) {
@@ -4624,6 +4629,17 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 					break;
 				}
 #if defined(ANYPS5_KYTY)
+				if (!probe_now && m_manifest_warm && !m_claimed_graphics.contains(key) &&
+				    !m_uncached_graphics.contains(key) && ManifestStartupLoading()) {
+					ClaimPipeline(key);
+					m_async_pending_graphics.insert(key);
+					lock.unlock();
+					if (auto* ready = CachedReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash, false)) {
+						return ready;
+					}
+					lock.lock();
+					continue;
+				}
 				if (probe_now) {
 					lock.unlock();
 					Pipeline   created;
@@ -4868,6 +4884,7 @@ PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const Graphi
 	}
 	m_async_finished.notify_all();
 	if (!made) return nullptr;
+	NoteStartupFirstUseLoad();
 	created.stored           = true;
 	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
 	m_last_graphics_key      = key;
