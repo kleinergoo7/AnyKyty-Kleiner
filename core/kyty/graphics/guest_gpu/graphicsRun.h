@@ -59,7 +59,8 @@ public:
 	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
 	[[nodiscard]] uint64_t NextSequence() const noexcept { return m_emitted + 1; }
 	uint64_t               EmitOperation(GpuOperation&& operation);
-	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value);
+	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value,
+	                    std::shared_ptr<std::atomic_bool> publication);
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
 	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
 	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
@@ -185,6 +186,8 @@ private:
 		uint64_t sequence = 0;
 		uint64_t address  = 0;
 		uint64_t size     = 0;
+		uint32_t queue    = 0;
+		std::shared_ptr<std::atomic_bool> publication;
 		bool     known    = false;
 		uint8_t  value[8] = {};
 	};
@@ -202,7 +205,9 @@ private:
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
 	size_t                        m_pending_first = 0;
 	size_t                        m_pending_count = 0;
-	void                          ForgetExecutedWrites();
+	void                          ForgetPublishedWrites();
+	const GuestWrite*             FindPendingWrite(uint64_t address, uint64_t size);
+	bool                          IsPublished(const GuestWrite& write) const;
 	uint64_t                      OrderedSequence(uint64_t begin, uint64_t end);
 	uint64_t                      m_cp_ordered = 0;
 	void PostUrgentCommandSync(Common::UniqueFunction<void>&& command, bool drain_copies);

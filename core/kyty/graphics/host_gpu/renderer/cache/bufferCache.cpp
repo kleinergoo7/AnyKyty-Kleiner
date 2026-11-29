@@ -2422,6 +2422,9 @@ void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
 			WriteWaitLabel(word_address, static_cast<uint32_t>(label->value));
 		} else if (const auto tick = m_scheduler.PendingGuestTick(word_address, sizeof(uint32_t)); tick != 0) {
 			KYTY_FRAME_STAGE(Label);
+			if (tick == m_scheduler.CurrentTick()) {
+				Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelSubmitPending);
+			}
 			m_scheduler.Wait(tick);
 			m_scheduler.WaitPriorityOperations(tick);
 			m_scheduler.PopPendingOperations();

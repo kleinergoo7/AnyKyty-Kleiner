@@ -57,11 +57,13 @@ public:
 	                    uint64_t size = UINT64_MAX);
 	void DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t address = 0,
 	                            uint64_t size = UINT64_MAX);
+	enum class LabelProducer : uint8_t { ReleaseMem, WriteData, DmaData };
 	void DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address, uint64_t size,
-	                     uint64_t value);
+	                     uint64_t value, LabelProducer producer = LabelProducer::ReleaseMem);
 	struct PendingLabel {
 		uint64_t tick;
 		uint64_t value;
+		LabelProducer producer;
 	};
 	[[nodiscard]] std::optional<PendingLabel> FindPendingLabel(uint64_t address, uint32_t size);
 	[[nodiscard]] uint64_t OldestPriorityTick();
@@ -106,7 +108,9 @@ private:
 	void QueuePriorityOperation(Common::UniqueFunction<void>&& operation);
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&& operation,
 	                                                 uint64_t address, uint64_t size,
-	                                                 std::optional<uint64_t> label = std::nullopt);
+	                                                 std::optional<uint64_t> label = std::nullopt,
+	                                                 bool priority = false,
+	                                                 LabelProducer producer = LabelProducer::ReleaseMem);
 	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&&                     operation,
 	                                                 const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 
@@ -196,6 +200,8 @@ private:
 		uint64_t begin = 0;
 		uint64_t end   = 0;
 		std::optional<uint64_t> label {};
+		bool priority = false;
+		LabelProducer producer = LabelProducer::ReleaseMem;
 	};
 	Common::AnnotatedMutex       m_guest_writes_mutex;
 	std::vector<GuestWrite>      m_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);

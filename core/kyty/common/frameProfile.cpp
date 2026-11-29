@@ -70,7 +70,14 @@ constexpr std::array<std::string_view, CounterCount> CounterNames {
     "waits",        "submits",    "callbacks",           "barriers",             "generic_served",
     "skipped",      "fallbacks",  "null_images",         "compiles",             "compile_us",
     "compile_words", "game_submits", "game_flips",       "game_flip_wait_us",    "mirror_bound_kib",
-    "mirror_unbound_kib"};
+    "mirror_unbound_kib", "label_gpu_graphics", "label_gpu_compute", "label_gpu_write", "label_gpu_dma", "label_submit_release",
+    "label_submit_write",
+    "label_submit_pending", "label_submit_compare", "label_submit_host", "label_submit_cpu_dependency",
+    "label_submit_cpu_write", "label_deferred_write", "label_decision",
+    "cp_wait_instr", "cp_wait_known_true", "cp_wait_known_false", "cp_wait_known_same_queue",
+    "cp_wait_known_other_queue", "cp_wait_unknown_value", "cp_wait_shader_bytes", "cp_wait_no_writer",
+    "cp_decision_instr", "cp_decision_known", "cp_suspend_us", "cp_wait_point", "cp_wait_fallback",
+    "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock"};
 
 constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram_budget_mib", "mirror_mib",
                                                                "pipelines"};

@@ -366,13 +366,13 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation, 
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
                                               uint64_t address, uint64_t size) {
-	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size));
+	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, std::nullopt, true));
 }
 
 void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
-                                       uint64_t size, uint64_t value) {
+                                       uint64_t size, uint64_t value, LabelProducer producer) {
 	EXIT_IF(size != sizeof(uint32_t) && size != sizeof(uint64_t));
-	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, value));
+	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, value, true, producer));
 }
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
@@ -456,14 +456,16 @@ void CommandScheduler::DrainFlipCompletions() {
 
 Common::UniqueFunction<void>
 CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, uint64_t address,
-                                      uint64_t size, std::optional<uint64_t> label) {
+                                      uint64_t size, std::optional<uint64_t> label, bool priority,
+                                      LabelProducer producer) {
 	EXIT_IF(!operation);
 	uint64_t id = 0;
 	{
 		Common::ScopedLock lock(m_guest_writes_mutex);
 		id = ++m_next_guest_write;
 		m_guest_writes.push_back(
-		    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size, label});
+		    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
+		     label, priority, producer});
 	}
 	return [this, id, operation = std::move(operation)]() mutable {
 		operation();
@@ -485,7 +487,8 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&&            
 		id = ++m_next_guest_write;
 		for (const auto& [address, size]: ranges) {
 			m_guest_writes.push_back(
-			    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size});
+			    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
+			     std::nullopt, true});
 		}
 	}
 	return [this, id, operation = std::move(operation)]() mutable {
@@ -529,12 +532,12 @@ std::optional<CommandScheduler::PendingLabel> CommandScheduler::FindPendingLabel
 	std::optional<PendingLabel> result;
 	for (auto it = m_guest_writes.rbegin(); it != m_guest_writes.rend(); ++it) {
 		if (it->begin >= end || address >= it->end) continue;
-		if (!it->label) return std::nullopt;
+		if (!it->priority) return std::nullopt;
 		if (result) continue;
-		if (it->begin > address || it->end < end) return std::nullopt;
+		if (!it->label || it->begin > address || it->end < end) return std::nullopt;
 		uint64_t value = 0;
 		std::memcpy(&value, reinterpret_cast<const uint8_t*>(&*it->label) + (address - it->begin), size);
-		result = PendingLabel {it->tick, value};
+		result = PendingLabel {it->tick, value, it->producer};
 	}
 	return result;
 }

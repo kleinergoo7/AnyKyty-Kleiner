@@ -129,6 +129,10 @@ void dmaCopy(Words& words, std::uint64_t to, std::uint64_t from, std::uint32_t b
     append(words, 0x50, {1u << 31u, low(from), high(from), low(to), high(to), bytes});
 }
 
+void dmaFill(Words& words, std::uint64_t to, std::uint32_t value) {
+    append(words, 0x50, {(1u << 31u) | (2u << 29u) | (3u << 20u), value, 0u, low(to), high(to), sizeof(value)});
+}
+
 void computeIdle(Words& words) {
     append(words, 0x46, {ComputePartialFlush});
 }
@@ -197,7 +201,12 @@ std::vector<Stream> recycledLabel() {
         writeData(leader.words, OwnLabel, 0u);
         releaseValue(leader.words, OwnLabel, Published + round);
         wait(leader.words, OwnLabel, WaitEqual, Published + round);
-        writeData(leader.words, OwnLabel, Recycled + round);
+        if ((round & 1u) == 0) {
+            writeData(leader.words, OwnLabel, Recycled + round);
+        } else {
+            dmaFill(leader.words, OwnLabel, Recycled + round);
+        }
+        wait(leader.words, OwnLabel, WaitEqual, Recycled + round);
     }
     releaseValue(leader.words, SharedLabel, 1u);
     return {follower, leader};
@@ -219,6 +228,27 @@ std::vector<Stream> dmaWait() {
     computeIdle(writer.words);
     dmaCopy(writer.words, DmaLabel, DmaSource, sizeof(std::uint32_t));
     return {blocked, writer};
+}
+
+std::vector<Stream> shaderCounterWait() {
+    Stream reader{ComputeQueue, {}};
+    wait(reader.words, DmaLabel, WaitEqual, inputWords().front());
+    dispatch(reader.words, DmaLabel, Output, One);
+    Stream writer;
+    dispatch(writer.words, Input, DmaLabel, One);
+    return {reader, writer};
+}
+
+std::vector<Stream> condExecLabel() {
+    Stream stream;
+    releaseValue(stream.words, OwnLabel, 1);
+    append(stream.words, 0x22, {low(OwnLabel), high(OwnLabel), 0, 5});
+    writeData(stream.words, SharedLabel, Published);
+    releaseValue(stream.words, OwnLabel, 0);
+    append(stream.words, 0x22, {low(OwnLabel), high(OwnLabel), 0, 5});
+    writeData(stream.words, SharedLabel, Recycled);
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), 1);
+    return {stream};
 }
 
 template <typename T, std::size_t Extent>
@@ -481,6 +511,19 @@ int main(int argc, char** argv) {
         } else if (scenario == "dma_wait") {
             streams = dmaWait();
             judge = dmaVerdict;
+        } else if (scenario == "shader_counter_wait") {
+            streams = shaderCounterWait();
+            judge = [](const Replay& result) -> Verdict {
+                return result.output == inputWords() ? Verdict{0, "the wait observed the shader store"}
+                                                     : Verdict{1, "the wait missed the shader store"};
+            };
+        } else if (scenario == "cond_exec_label") {
+            streams = condExecLabel();
+            judge = [](const Replay& result) -> Verdict {
+                return result.labels[1] == 1 && result.labels[2] == Published
+                           ? Verdict{0, "both decisions used the ordered label"}
+                           : Verdict{1, "a conditional packet used a stale label"};
+            };
         } else {
             throw std::runtime_error("unknown scenario: " + std::string(scenario));
         }

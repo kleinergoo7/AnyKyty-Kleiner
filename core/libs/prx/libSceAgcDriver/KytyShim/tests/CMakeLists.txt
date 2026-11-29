@@ -219,6 +219,10 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_buffer_write_coverage PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_buffer_write_coverage: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_cross_queue_cpu_kick COMMAND kyty_shim_cross_queue_label_order_tests cpu-kick)
+    set_tests_properties(kyty_shim_cross_queue_cpu_kick PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
+            LABELS "cross_queue_order"
+            PASS_REGULAR_EXPRESSION "kyty_shim_cross_queue_cpu_kick: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     add_test(NAME kyty_shim_renderer_shutdown COMMAND kyty_shim_cross_queue_label_order_tests renderer-shutdown)
     set_tests_properties(kyty_shim_renderer_shutdown PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_renderer_shutdown: ok" FAIL_REGULAR_EXPRESSION "FAILED")
@@ -1528,7 +1532,8 @@ set_target_properties(kyty_shim_cross_queue_order_tests PROPERTIES CXX_EXTENSION
 configure_host_test_executable(kyty_shim_cross_queue_order_tests)
 add_dependencies(kyty_shim_cross_queue_order_tests agc_frame_replay)
 foreach(scenario compute_waits_graphics_data graphics_waits_compute_data dma_wait generated_command_buffer
-        compute_waits_graphics_clock graphics_waits_compute_clock recycled_label early_label)
+        compute_waits_graphics_clock graphics_waits_compute_clock recycled_label early_label
+        shader_counter_wait cond_exec_label)
     add_test(NAME kyty_shim_cross_queue_${scenario}
             COMMAND kyty_shim_cross_queue_order_tests $<TARGET_FILE:agc_frame_replay> ${scenario})
     set_tests_properties(kyty_shim_cross_queue_${scenario} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77

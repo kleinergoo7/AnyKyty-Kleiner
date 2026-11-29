@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <memory>
@@ -69,6 +70,9 @@ private:
 		std::atomic<WaitResult> result {WaitResult::Pending};
 		uint64_t dependency_tick = 0;
 		bool flushed = false;
+		bool counted_shader = false;
+		std::chrono::steady_clock::time_point started;
+		std::chrono::steady_clock::time_point host_retry;
 	};
 	std::shared_ptr<WaitProbe> m_wait_probe;
 	struct RegisterRead {
@@ -202,8 +206,11 @@ public:
 private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
+	void RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick);
 	void SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe);
-	bool WaitForLabelOnCpu();
+	bool WaitForLabelOnCpu(bool write_data = false);
+	bool TryDeferLabelWrite(uint64_t address, uint32_t bytes, uint64_t value, const GpuGuestWrite& write);
+	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);
 	const void*         IndexAddress(uint32_t first_index) const;
 	static const void*  IndexAddress(uint64_t base, uint32_t type_and_size, uint32_t first_index);
 	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
@@ -215,7 +222,8 @@ private:
 	uint64_t                   EmitCallback(GpuCallback&& callback, const GpuGuestWrite& write = {},
 	                                         std::source_location origin = std::source_location::current());
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size,
-	                    const void* value = nullptr);
+	                    const void* value = nullptr,
+	                    std::shared_ptr<std::atomic_bool> publication = {});
 
 	void BindState(const GpuRegisterState& state);
 
@@ -230,7 +238,7 @@ private:
 	                           uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode);
 	void ExecuteDispatchIndirect(const GpuOperation& operation);
 	void ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void* address, uint64_t data,
-	                       uint32_t interrupt_context_id);
+	                       uint32_t interrupt_context_id, const std::shared_ptr<std::atomic_bool>& publication);
 	void ExecuteTriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address);
 	void ExecuteDmaData(bool dst_gds, uint64_t dst_address_or_offset, uint8_t src_sel,
 	                    bool src_gds, uint64_t src_address_or_offset_or_immediate,
@@ -269,6 +277,9 @@ private:
 	uint64_t       m_fetch_sync_sequence              = 0;
 	uint64_t       m_label_dependency_tick           = 0;
 	uint64_t       m_label_flush_tick                = 0;
+	uint64_t       m_label_write_sequence            = 0;
+	std::atomic_uint64_t m_label_write_recorded {0};
+	std::atomic_uint64_t m_label_write_tick {0};
 	std::shared_ptr<Buffer> m_wait_output;
 	std::vector<uint32_t> m_indirect_stage;
 	std::array<uint32_t, 5> m_indirect_packet {};
