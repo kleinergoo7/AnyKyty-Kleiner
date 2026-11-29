@@ -65,19 +65,30 @@ using SubgroupProfile = std::tuple<bool, bool, uint32_t, std::array<bool, Flags>
 bool ReadStoreHeader(std::istream& input) {
 	input.seekg(0, std::ios::end);
 	const auto end = input.tellg();
-	const auto try_profile = [&](auto profile) {
+	const auto try_profile = [&](auto profile, bool has_subgroup_sizes) {
 		uint64_t stamp = 0;
 		uint32_t max_shared_memory = 0;
+		uint32_t subgroup_size = 0;
+		uint32_t compute_subgroup_size = 0;
 		Writer layout;
-		IoStoreHeader(layout, stamp, profile, max_shared_memory);
+		if (has_subgroup_sizes) {
+			IoStoreHeader(layout, stamp, profile, max_shared_memory, subgroup_size, compute_subgroup_size);
+		} else {
+			IoAll(layout, stamp, profile, max_shared_memory);
+		}
 		const auto size = static_cast<std::streamoff>(layout.bytes.size());
 		if (end < size) return false;
 		input.clear();
 		input.seekg(0);
 		if (!Read(input, std::span(layout.bytes))) return false;
 		Reader reader{layout.bytes};
-		IoStoreHeader(reader, stamp, profile, max_shared_memory);
-		if (!reader.ok || stamp == 0 || max_shared_memory == 0) return false;
+		if (has_subgroup_sizes) {
+			IoStoreHeader(reader, stamp, profile, max_shared_memory, subgroup_size, compute_subgroup_size);
+		} else {
+			IoAll(reader, stamp, profile, max_shared_memory);
+		}
+		if (!reader.ok || stamp == 0 || max_shared_memory == 0 ||
+		    (has_subgroup_sizes && (subgroup_size == 0 || compute_subgroup_size == 0))) return false;
 		if (end == size) return true;
 		uint32_t magic = 0;
 		input.seekg(size + static_cast<std::streamoff>(sizeof(Frame)));
@@ -85,11 +96,12 @@ bool ReadStoreHeader(std::istream& input) {
 		input.seekg(size);
 		return bool(input);
 	};
-	return try_profile(ShaderRecompiler::Spirv::Profile{}) || try_profile(std::tuple<SubgroupProfile<14>, bool>{}) ||
-	       try_profile(SubgroupProfile<14>{}) ||
-	       try_profile(SubgroupProfile<12>{}) ||
-	       try_profile(EarlierProfile<9>{}) ||
-	       try_profile(EarlierProfile<8>{}) || try_profile(EarlierProfile<7>{}) || try_profile(EarlierProfile<6>{});
+	return try_profile(ShaderRecompiler::Spirv::Profile{}, true) ||
+	       try_profile(ShaderRecompiler::Spirv::Profile{}, false) ||
+	       try_profile(std::tuple<SubgroupProfile<14>, bool>{}, false) ||
+	       try_profile(SubgroupProfile<14>{}, false) || try_profile(SubgroupProfile<12>{}, false) ||
+	       try_profile(EarlierProfile<9>{}, false) || try_profile(EarlierProfile<8>{}, false) ||
+	       try_profile(EarlierProfile<7>{}, false) || try_profile(EarlierProfile<6>{}, false);
 }
 
 bool MatchShaderDump(std::span<const uint8_t> raw, std::span<Dump> dumps,
