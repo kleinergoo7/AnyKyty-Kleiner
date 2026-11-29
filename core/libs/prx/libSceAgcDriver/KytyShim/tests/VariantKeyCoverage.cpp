@@ -984,19 +984,22 @@ int main() {
 			narrow.images.resize(257u, narrow.images.back());
 			auto wide = narrow;
 			wide.images.resize(258u, wide.images.back());
-			const std::array<IR::ComputeVariantCandidate, 2> candidates {{
+			auto floor = wide;
+			floor.images.resize(2048u, floor.images.back());
+			const std::array<IR::ComputeVariantCandidate, 3> candidates {{
+			    {&floor, true},
 			    {&wide, true},
 			    {&narrow, true},
 			}};
 			const IR::SrtRuntime runtime {.read_specialization_memory = ReadTable, .image_heap = &heap};
-			auto snapshot = live.snapshot;
-			const auto compact = IR::ChooseComputeVariant(plan, candidates, 0u, snapshot, live.specialization, runtime,
-			                                             [](size_t) { return true; });
-			Check(compact.index == 1u, "a ready 256-slot recipe takes precedence over the cached 257-slot recipe");
-			snapshot = live.snapshot;
-			const auto last_resort = IR::ChooseComputeVariant(plan, candidates, 0u, snapshot, live.specialization, runtime,
-			                                                 [](size_t index) { return index == 0u; });
-			Check(last_resort.index == 0u, "a ready wide recipe can still bridge the first use when the compact recipe is unavailable");
+			const auto serve = [&](size_t ready_count) {
+				auto snapshot = live.snapshot;
+				return IR::ChooseComputeVariant(plan, candidates, 0u, snapshot, live.specialization, runtime,
+				                                [&](size_t index) { return index < ready_count; }).index;
+			};
+			Check(serve(3u) == 2u, "a ready 256-slot recipe takes precedence over wide recipes");
+			Check(serve(2u) == 1u, "the smallest ready wide recipe takes precedence over the cached wide recipe");
+			Check(serve(1u) == 0u, "a ready 2047-slot recipe can still bridge first use");
 		}
 	}
 
