@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/stringUtils.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -1011,7 +1012,17 @@ int DrawMergedHull() {
 
 	vk::PhysicalDevice physical;
 	uint32_t           family = 0;
+	const char*        requested = std::getenv("ANYPS5_GPU");
+	const std::string  filter = Common::ToLower(requested != nullptr ? requested : "");
+	std::string        names;
+	bool               matched = false;
 	for (const auto candidate: Checked(instance.enumeratePhysicalDevices(), "device enumeration")) {
+		const auto properties = candidate.getProperties();
+		names += names.empty() ? "" : ", ";
+		names += properties.deviceName.data();
+		if (!filter.empty() && Common::ToLower(properties.deviceName.data()).find(filter) == std::string::npos)
+			continue;
+		matched = true;
 		vk::PhysicalDeviceVulkan13Features modern;
 		vk::PhysicalDeviceFeatures2        features;
 		features.pNext = &modern;
@@ -1023,14 +1034,18 @@ int DrawMergedHull() {
 		if (!features.features.tessellationShader || !modern.dynamicRendering ||
 		    graphics == families.end())
 			continue;
-		const bool software =
-		    candidate.getProperties().deviceType == vk::PhysicalDeviceType::eCpu;
+		const bool software = properties.deviceType == vk::PhysicalDeviceType::eCpu;
 		if (physical && !software) continue;
 		physical = candidate;
 		family   = static_cast<uint32_t>(graphics - families.begin());
-		if (software) break;
+		if (software || !filter.empty()) break;
 	}
-	if (!physical) return NoDevice("no device with tessellation and dynamic rendering");
+	if (!filter.empty())
+		Require(matched, std::string("ANYPS5_GPU=\"") + requested + "\" matches no Vulkan device; devices: " +
+		                     (names.empty() ? "(none)" : names));
+	if (!physical)
+		return NoDevice(filter.empty() ? "no device with tessellation and dynamic rendering" :
+		                                 "no matching device with tessellation and dynamic rendering");
 
 	const float               priority = 1.0f;
 	vk::DeviceQueueCreateInfo queue_info;
@@ -1053,6 +1068,7 @@ int DrawMergedHull() {
 	physical.getProperties2(&properties);
 	const auto name = std::string(properties.properties.deviceName.data()) + " (" +
 	                  driver.driverName.data() + ", " + driver.driverInfo.data() + ")";
+	std::fprintf(stderr, "kyty_shim_merged_hull_draw: selected Vulkan device %s\n", name.c_str());
 	dispatch.init(device);
 	const auto queue = device.getQueue(family, 0);
 
