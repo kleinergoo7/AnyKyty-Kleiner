@@ -60,6 +60,7 @@ struct GraphicContext {
 	bool                               checkpoints_enabled                   = false;
 	bool                               buffer_marker_enabled                 = false;
 	bool                               unified_image_layouts_enabled         = false;
+	bool                               maintenance4_enabled                  = false;
 	bool                               maintenance8_enabled                  = false;
 	bool                               shader_resource_min_lod_enabled       = false;
 	bool                               robust_buffer_access_enabled          = false;
@@ -177,6 +178,7 @@ struct GraphicContext {
 
 	[[nodiscard]] bool CreateAllocator();
 	void               DestroyAllocator();
+	void               AdvanceFrame(uint32_t frame);
 	void               LogMemoryBudget() const;
 	void               LogMemoryMinute(const char* reason, uint64_t seconds, bool pressure_only = false) const;
 	void               StartMemoryMinutes();
@@ -186,6 +188,7 @@ struct GraphicContext {
 	}
 	[[nodiscard]] uint64_t GetDeviceMemoryUsage() const;
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
+	[[nodiscard]] uint32_t NonDeviceLocalMemoryTypes() const;
 
 	struct HeapUsage {
 		uint64_t usage        = 0;

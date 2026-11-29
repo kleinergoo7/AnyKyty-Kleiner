@@ -67,6 +67,7 @@ constexpr uint64_t PartialDirtyGranule = uint64_t {256} << 10;
 constexpr uint64_t PartialUploadMaxShare = 2;
 constexpr uint64_t PartialUploadChunk = uint64_t {64} << 20;
 constexpr uint64_t GcDownloadAge = 80;
+constexpr uint64_t GcCriticalAge = 160;
 
 void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 	const auto first = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -2225,10 +2226,12 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	}
 
 	ImageId association = FindStencilPlane(depth, stencil);
+	bool    taken_over  = false;
 	if (!association) {
 		ForEachImageWithAddress(stencil.address, [&](ImageId id, Image& owner) {
 			if (owner.info.data == stencil && owner.info.extent == depth.info.extent) {
 				association = id;
+				taken_over  = true;
 			}
 		});
 	}
@@ -2241,6 +2244,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	auto& record = m_slot_images[association];
 	TouchImage(record);
 	if (record.depth_id != depth_id || record.stencil_subresources != depth.stencil_subresources) {
+		const bool adopted = taken_over && !record.depth_id;
 		ReleaseStencilCopies(association);
 		ImageInfo plane {};
 		plane.data         = stencil;
@@ -2255,6 +2259,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		    plane.IsTiled() ? TileGetRenderTargetPitch(plane.extent.width, 1) : depth.info.pitch;
 		plane.bytes_per_block = 1;
 		plane.UpdateSize();
+		const bool carried = adopted && CarryStencilContent(record, plane, depth);
 		if (record.depth_id != depth_id) {
 			if (record.depth_id) {
 				std::erase(m_slot_images[record.depth_id].stencil_ids, association);
@@ -2266,9 +2271,29 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		record.depth_id             = depth_id;
 		record.stencil_subresources = depth.stencil_subresources;
 		record.StateChanged();
+		if (adopted && !carried) {
+			record.MarkCpuDirty();
+			RefreshImage(association);
+			record.ClearGpuModified();
+		}
 	}
 
 	return association;
+}
+
+bool TextureCache::CarryStencilContent(Image& source, const ImageInfo& plane, Image& depth) {
+	const auto& range = depth.stencil_subresources;
+	if (!source.IsGpuModified() || source.IsCpuDirty() || source.IsBufferModified() ||
+	    source.backing.image == nullptr || source.backing.samples != 1 ||
+	    source.info.tile_mode != plane.tile_mode || source.info.pitch != plane.pitch ||
+	    source.info.bytes_per_block != 1 || vk::blockSize(source.info.pixel_format) != 1 ||
+	    source.info.resources.levels < range.level_count ||
+	    source.info.resources.layers < range.layer_count || depth.backing.image == nullptr ||
+	    depth.info.metadata.stencil_compressed || depth.info.samples != 1) {
+		return false;
+	}
+	CopyColorToStencil(source, depth, range);
+	return true;
 }
 
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
@@ -2633,18 +2658,26 @@ bool TextureCache::WriteBackStencilCopy(ImageId copy_id) {
 		copy.depth_copy_writes   = depth.write_count;
 		return true;
 	}
-	const auto  levels      = std::min(copy.backing.mip_levels, range.level_count);
-	const auto  layers      = std::min(copy.backing.layers, range.layer_count);
-	EXIT_IF(levels == 0 || layers == 0 || depth.backing.samples != 1 || copy.backing.samples != 1);
+	CopyColorToStencil(copy, depth, range);
+	copy.stencil_copy_writes = copy.write_count;
+	copy.depth_copy_writes   = depth.write_count;
+	return true;
+}
+
+void TextureCache::CopyColorToStencil(Image& color, Image& depth,
+                                      const ImageSubresourceRange& range) {
+	const auto levels = std::min(color.backing.mip_levels, range.level_count);
+	const auto layers = std::min(color.backing.layers, range.layer_count);
+	EXIT_IF(levels == 0 || layers == 0 || depth.backing.samples != 1 || color.backing.samples != 1);
 	std::vector<vk::BufferImageCopy> stencil_copies;
 	std::vector<vk::BufferImageCopy> color_copies;
 	uint64_t                         size = 0;
 	for (uint32_t level = 0; level < levels; level++) {
 		const vk::Extent3D extent {
 		    std::min(std::max(depth.backing.extent.width >> level, 1u),
-		             std::max(copy.backing.extent.width >> level, 1u)),
+		             std::max(color.backing.extent.width >> level, 1u)),
 		    std::min(std::max(depth.backing.extent.height >> level, 1u),
-		             std::max(copy.backing.extent.height >> level, 1u)),
+		             std::max(color.backing.extent.height >> level, 1u)),
 		    1u};
 		vk::BufferImageCopy region {};
 		region.bufferOffset     = size;
@@ -2663,11 +2696,8 @@ bool TextureCache::WriteBackStencilCopy(ImageId copy_id) {
 	for (auto& region: color_copies) {
 		region.bufferOffset += scratch.offset;
 	}
-	copy.Download(color_copies, scratch.buffer, scratch.offset, size);
+	color.Download(color_copies, scratch.buffer, scratch.offset, size);
 	depth.Upload(stencil_copies, scratch.buffer, scratch.offset, size);
-	copy.stencil_copy_writes = copy.write_count;
-	copy.depth_copy_writes   = depth.write_count;
-	return true;
 }
 
 void TextureCache::FinishStencilStorageWrite(ImageId copy_id) {
@@ -3063,8 +3093,11 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 	image.info.metadata = desc.info.metadata;
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
-		if (inserted) {
+		if (inserted || metadata->second.owner != id) {
+			metadata->second.clear_mask.reset();
 			ApplyPendingMetaClears(image.info, metadata->second);
+		} else {
+			DropPendingMetaClears(image.info.metadata.range.address, image.info.metadata.range.size);
 		}
 		if (inserted && image.info.htile_initial_clear) {
 			metadata->second.clear_mask.set();
@@ -4135,7 +4168,10 @@ void TextureCache::MaterializeHtileClear(ImageId id, uint32_t first_layer, uint3
 
 bool TextureCache::CoversMeta(uint64_t address, uint64_t size) {
 	Common::ScopedLock lock {m_lock};
-	return FindMetaSlices({address, size}).meta != nullptr;
+	const GuestRange written {address, size};
+	const auto slices = FindMetaSlices(written);
+	return slices.meta != nullptr &&
+	       written.End() <= m_slot_images[slices.meta->owner].info.metadata.range.End();
 }
 
 bool TextureCache::OverlapsSurfaceMetaLocked(uint64_t address, uint64_t size) const {
@@ -4163,7 +4199,7 @@ void TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value,
 		return;
 	}
 	Common::ScopedLock lock {m_lock};
-	if (OverlapsSurfaceMetaLocked(address, size)) {
+	if (!m_surface_metas.contains(address) && OverlapsSurfaceMetaLocked(address, size)) {
 		return;
 	}
 	Common::ScopedLock pending {m_pending_meta_lock};
@@ -4441,8 +4477,13 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 }
 
 void TextureCache::RunGarbageCollector() {
+	CollectAt(std::chrono::steady_clock::now());
+}
+
+void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 	Common::ScopedLock lock {m_lock};
-	const uint64_t   tick = m_gc_tick++;
+	const uint64_t tick = m_gc_tick++;
+	m_gc_history.FinishPass(tick, now);
 	m_tiler.TrimScratch();
 	{
 		Common::ScopedLock pending {m_pending_meta_lock};
@@ -4483,20 +4524,16 @@ void TextureCache::RunGarbageCollector() {
 	}
 	EvictUnreadImages(used);
 	const auto collect = [&](bool allow_aggressive) KYTY_REQUIRES(m_lock) {
-		bool     pressured  = used >= m_pressure_gc_memory;
-		bool     aggressive = allow_aggressive && used >= m_critical_gc_memory;
-		uint64_t age        = 16;
-		size_t   deletions  = 10;
-		if (aggressive) {
-			age       = 2;
-			deletions = 40;
-		} else if (pressured) {
-			age       = 8;
-			deletions = 20;
-		}
-		age = std::min(age, tick);
+		const bool critical   = used >= m_critical_gc_memory;
+		bool       pressured  = used >= m_pressure_gc_memory;
+		bool       aggressive = allow_aggressive && critical;
+		size_t deletions = aggressive ? 40 : pressured ? 20 : 10;
+		const auto cutoff = critical  ? m_gc_history.Cutoff<GcCriticalAge>(tick)
+		                  : pressured  ? m_gc_history.Cutoff<GcDownloadAge>(tick)
+		                               : m_gc_history.Cutoff<16>(tick);
+		if (!cutoff) return;
 		std::vector<ImageId> candidates;
-		m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) { candidates.push_back(id); });
+		m_lru_cache.ForEachItemBelow(*cutoff, [&](ImageId id) { candidates.push_back(id); });
 		for (const auto id: candidates) {
 			if (deletions == 0 || (local.budget != 0 && used <= m_stop_gc_memory)) {
 				break;
@@ -4515,7 +4552,7 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			if (owner->IsGpuModified() &&
-			    (!owner->SafeToDownload() || (!pressured && owner->lru_tick + GcDownloadAge > tick) || owner->info.HasStencil() ||
+			    (!owner->SafeToDownload() || (!pressured && !m_gc_history.OldEnough<GcDownloadAge>(tick, owner->lru_tick)) || owner->info.HasStencil() ||
 			     !DownloadImageMemory(id))) {
 				continue;
 			}

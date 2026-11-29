@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -87,7 +88,8 @@ constexpr uint32_t CpuValue = 0x5aa5c33c;
 constexpr uint64_t MultisampleGuestBytes = 0x100000;
 constexpr uint64_t MultisampleAlignment = 0x10000;
 
-constexpr uint64_t DepthGuestBytes = 0x100000;
+constexpr uint64_t DepthGuestBytes = 0x180000;
+constexpr uint64_t StencilGuestBytes = 0x18000;
 
 const char* CheckSampledBcNeighbors(GraphicContext& graphics, uint64_t base) {
 	if (!graphics.physical_device.getFeatures().textureCompressionBC) {
@@ -247,8 +249,8 @@ const char* CheckHtileClearBeforeRead(GraphicContext& graphics, uint64_t base) {
 	const auto tick = scheduler.CurrentTick();
 	scheduler.Wait(tick);
 	scheduler.WaitPriorityOperations(tick);
-	if (!covers_rounded || !covers_oversized || !clipped_copy) {
-		return "rounded HTile writes did not keep exactly the covered layers";
+	if (!covers_rounded || covers_oversized || !clipped_copy) {
+		return "rounded HTile writes did not keep exactly the covered layers or an oversized write was consumed";
 	}
 	if (!marked || !marked_view || !marked_copy || !marked_feedback) return "could not mark the HTile clear";
 	if (!reusable || reused_after_clear) return "a cached depth view ignored the pending HTile clear";
@@ -287,7 +289,7 @@ const char* CheckFilledMetaClearReachesBind(GraphicContext& graphics, uint64_t b
 	constexpr uint64_t MetaOffset = 0x6000;
 	constexpr uint64_t SourceOffset = 0x7000;
 	constexpr uint64_t WriteBytes = 16;
-	constexpr uint32_t Cases = 28;
+	constexpr uint32_t Cases = 43;
 	static_assert(Stride * Cases <= DepthGuestBytes);
 	constexpr uint32_t Expanded = 0xffffffffu;
 	constexpr uint32_t StencilCleared = 0xf0u;
@@ -425,17 +427,20 @@ const char* CheckFilledMetaClearReachesBind(GraphicContext& graphics, uint64_t b
 		textures.NoteMetaFill(meta, MetaBytes, 0, false);
 		expect(pending(meta), both, "a record noted without a fill in memory that clears the HTile did not clear it");
 	}
-	{
-		const auto meta = slot();
-		textures.NoteMetaFill(meta, MetaBytes, 0, false);
+	const auto image_write = [&](uint64_t address) {
 		ImageInfo info;
-		info.data.address = meta;
+		info.data.address = address;
 		info.pixel_format = vk::Format::eR32Uint;
 		info.guest_format = Prospero::BufferFormat::k32UInt;
 		info.extent = vk::Extent3D {static_cast<uint32_t>(MetaBytes / sizeof(uint32_t)), 1, 1};
 		info.pitch = static_cast<uint32_t>(MetaBytes / sizeof(uint32_t));
 		info.UpdateSize();
 		TextureCacheTestAccess::CommitGpuWrite(textures, TextureCacheTestAccess::Create(textures, info));
+	};
+	{
+		const auto meta = slot();
+		textures.NoteMetaFill(meta, MetaBytes, 0, false);
+		image_write(meta);
 		expect(pending(meta), none, "a clear overwritten by an image write before the bind was kept");
 	}
 	{
@@ -545,6 +550,86 @@ const char* CheckFilledMetaClearReachesBind(GraphicContext& graphics, uint64_t b
 		       fill(meta + SliceBytes, SliceBytes, 0);
 	       }),
 	       both, "fills in memory of both layers' HTile on one page did not clear both layers");
+	const auto depth = [&](uint64_t depth_address, uint64_t meta_address, uint32_t layers) {
+		ImageInfo info;
+		info.data.address = depth_address;
+		info.pixel_format = vk::Format::eD16Unorm;
+		info.guest_format = Prospero::BufferFormat::k16UNorm;
+		info.extent = vk::Extent3D {Width, Height, 1};
+		info.pitch = Width;
+		info.bytes_per_block = sizeof(uint16_t);
+		info.resources = {1, layers};
+		info.UpdateSize();
+		info.metadata.kind = ImageMetadataKind::Htile;
+		info.metadata.range = GuestRange {meta_address, SliceBytes * layers};
+		info.htile_initial_clear = false;
+		TextureCache::ImageDesc desc {.info = info};
+		desc.type = TextureCache::BindingType::DepthTarget;
+		desc.view_info.format = info.pixel_format;
+		desc.view_info.type = vk::ImageViewType::e2DArray;
+		desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+		desc.view_info.base_level = 0;
+		desc.view_info.level_count = 1;
+		desc.view_info.base_layer = 0;
+		desc.view_info.layer_count = layers;
+		desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+		return std::pair {TextureCacheTestAccess::Create(textures, info), desc};
+	};
+	const auto acquire = [&](const std::pair<ImageId, TextureCache::ImageDesc>& target) {
+		(void)textures.FindDepthTarget(target.first, target.second, nullptr);
+		const auto meta = target.second.info.metadata.range.address;
+		return std::array<bool, 2> {textures.IsMetaCleared(meta, 0), textures.IsMetaCleared(meta, 1)};
+	};
+	const auto takeover = [&](uint32_t value, bool rebind) {
+		const auto depth_address = next;
+		const auto meta = next + MetaOffset;
+		next += Stride;
+		const auto older = depth(depth_address, meta, 1);
+		(void)acquire(older);
+		textures.NoteMetaFill(meta, MetaBytes, value, false);
+		if (rebind) (void)acquire(older);
+		return acquire(depth(depth_address + Width * Height * sizeof(uint16_t), meta, Layers));
+	};
+	expect(takeover(0, false), both,
+	       "a fill on the GPU at an HTile entry owned by an older target with a one-slice range did not clear both layers of "
+	       "the target that takes the entry over");
+	expect(takeover(Expanded, false), none,
+	       "a fill on the GPU with the expanded value cleared the target that takes over the entry of an older target");
+	expect(takeover(0, true), none,
+	       "a fill on the GPU followed by a bind of the entry's owner cleared the target that takes the entry over later");
+	const auto covering = [&](bool below, const auto& between) {
+		const auto depth_address = next;
+		const auto meta = next + MetaOffset;
+		next += 2 * Stride;
+		const auto older = depth(depth_address, meta, 1);
+		(void)acquire(older);
+		const auto other = below ? depth(depth_address + Stride, meta - SliceBytes, Layers)
+		                         : depth(depth_address + Stride, meta + SliceBytes, 1);
+		(void)acquire(other);
+		textures.NoteMetaFill(meta, MetaBytes, 0, false);
+		between(meta, other);
+		return acquire(depth(depth_address + Stride + Layers * Width * Height * sizeof(uint16_t), meta, Layers));
+	};
+	const auto unchanged = [](uint64_t, const std::pair<ImageId, TextureCache::ImageDesc>&) {};
+	const auto rebind = [&](uint64_t, const std::pair<ImageId, TextureCache::ImageDesc>& other) { (void)acquire(other); };
+	expect(covering(false, unchanged), both,
+	       "a fill on the GPU that starts at an HTile entry and covers another entry did not clear both layers of the target "
+	       "that takes the entry over");
+	expect(covering(true, unchanged), both,
+	       "a fill on the GPU that starts at an HTile entry that a lower entry reaches into did not clear both layers of the "
+	       "target that takes the entry over");
+	expect(covering(false, [&](uint64_t meta, const auto&) { textures.NoteMetadataWrite(meta, MetaBytes); }), none,
+	       "a fill that starts at an HTile entry and covers another entry cleared the target that takes the entry over after a "
+	       "metadata write");
+	expect(covering(false, [&](uint64_t meta, const auto&) { image_write(meta); }), none,
+	       "a fill that starts at an HTile entry and covers another entry cleared the target that takes the entry over after an "
+	       "image write");
+	expect(covering(false, rebind), none,
+	       "a fill that starts at an HTile entry and covers another entry cleared the target that takes the entry over after a "
+	       "bind of the covered entry's owner");
+	expect(covering(true, rebind), none,
+	       "a fill that starts at an HTile entry that a lower entry reaches into cleared the target that takes the entry over "
+	       "after a bind of the lower entry's owner");
 	const auto tick = scheduler.CurrentTick();
 	scheduler.Wait(tick);
 	scheduler.WaitPriorityOperations(tick);
@@ -1336,6 +1421,101 @@ const char* CheckLargerRequestOverInvalidatedWrites(GraphicContext& graphics, ui
 
 }
 
+const char* CheckAdoptedStencilKeepsContent(GraphicContext& graphics, uint64_t address, bool gpu_written,
+                                            Prospero::TileMode mode) {
+	RenderContext renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& textures = renderer.GetTextureCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+
+	constexpr uint32_t Width = 64;
+	constexpr uint32_t Height = 32;
+	constexpr uint64_t StencilBytes = uint64_t {Width} * Height;
+	constexpr uint64_t DepthOffset = 0x1000;
+	std::array<uint8_t, StencilBytes> guest_bytes {};
+	std::array<uint8_t, StencilBytes> gpu_bytes {};
+	for (uint32_t i = 0; i < StencilBytes; ++i) {
+		guest_bytes[i] = static_cast<uint8_t>(i * 7u % 251u + 1u);
+		gpu_bytes[i] = static_cast<uint8_t>(i * 13u % 241u + 3u);
+	}
+	if (!Libs::LibKernel::Memory::TryWriteBacking(address, guest_bytes.data(), StencilBytes)) {
+		return "could not write the stencil backing";
+	}
+	ImageInfo info;
+	info.data.address = address;
+	info.pixel_format = vk::Format::eR8Uint;
+	info.guest_format = Prospero::BufferFormat::k8UInt;
+	info.extent = vk::Extent3D {Width, Height, 1};
+	info.pitch = Width;
+	info.bytes_per_block = 1;
+	info.tile_mode = mode;
+	info.UpdateSize();
+	const auto id = TextureCacheTestAccess::Create(textures, info);
+	TextureCache::ImageDesc texture {.info = info};
+	texture.view_info.format = info.pixel_format;
+	if (!textures.FindTexture(id, texture)) return "could not bind the 8-bit image as a texture";
+	Buffer written(graphics, scheduler, MemoryUsage::Upload, 0, vk::BufferUsageFlagBits::eTransferSrc,
+	               StencilBytes);
+	if (gpu_written) {
+		std::memcpy(written.Mapped().data(), gpu_bytes.data(), StencilBytes);
+		written.Flush(0, StencilBytes);
+		const std::array copies {vk::BufferImageCopy {
+		    0, 0, 0, {vk::ImageAspectFlagBits::eColor, 0, 0, 1}, {}, info.extent}};
+		textures.GetImage(id).Upload(copies, written.Handle(), 0, StencilBytes);
+		textures.MarkGpuWritten(id);
+	}
+
+	ImageInfo depth_info;
+	depth_info.data.address = address + DepthOffset;
+	depth_info.pixel_format = vk::Format::eD32SfloatS8Uint;
+	depth_info.guest_format = Prospero::BufferFormat::k32Float;
+	depth_info.extent = info.extent;
+	depth_info.pitch = Width;
+	depth_info.bytes_per_block = sizeof(float);
+	depth_info.stencil = GuestRange {address, info.data.size};
+	depth_info.UpdateSize();
+	const auto depth_id = TextureCacheTestAccess::Create(textures, depth_info);
+	TextureCache::ImageDesc desc {.info = depth_info};
+	desc.type = TextureCache::BindingType::DepthTarget;
+	desc.view_info.format = depth_info.pixel_format;
+	desc.view_info.type = vk::ImageViewType::e2D;
+	desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+	desc.view_info.base_level = 0;
+	desc.view_info.level_count = 1;
+	desc.view_info.base_layer = 0;
+	desc.view_info.layer_count = 1;
+	desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+	ImageId stencil_id {};
+	(void)textures.FindDepthTarget(depth_id, desc, &stencil_id);
+	const bool carried = gpu_written && mode == Prospero::TileMode::kLinear;
+	const char* failure = nullptr;
+	if (stencil_id != id) {
+		failure = "the depth target did not take the 8-bit image as its stencil plane";
+	} else if (gpu_written && !carried && textures.GetImage(stencil_id).IsGpuModified()) {
+		failure = "the stencil plane kept the GPU-modified flag of an image whose content it did not carry";
+	}
+
+	Buffer readback(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst,
+	                StencilBytes);
+	const std::array stencil_copy {vk::BufferImageCopy {
+	    0, 0, 0, {vk::ImageAspectFlagBits::eStencil, 0, 0, 1}, {}, info.extent}};
+	textures.GetImage(depth_id).Download(stencil_copy, readback.Handle(), 0, StencilBytes);
+	const auto tick = scheduler.CurrentTick();
+	scheduler.Wait(tick);
+	scheduler.WaitPriorityOperations(tick);
+	if (failure != nullptr) return failure;
+	readback.Invalidate(0, StencilBytes);
+	const auto& expected = carried ? gpu_bytes : guest_bytes;
+	if (std::memcmp(readback.Mapped().data(), expected.data(), StencilBytes) != 0) {
+		if (carried) return "the stencil plane lost the GPU-written content of the 8-bit image it took over";
+		return gpu_written ? "the stencil plane did not get the guest content of a GPU-written image with another tile mode"
+		                   : "the stencil plane lost the guest content of the 8-bit image it took over";
+	}
+	return nullptr;
+}
+
 extern "C" int RunKytyImageWriteBackAliasTest() {
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -1425,6 +1605,26 @@ extern "C" int RunKytyImageWriteBackAliasTest() {
 			if (failure == nullptr) failure = CheckFilledMetaClearReachesBind(graphics, depth_address);
 			if (sceKernelMunmap(depth_address, DepthGuestBytes) != 0 && failure == nullptr) {
 				failure = "could not unmap the depth backing";
+			}
+		}
+	}
+	if (failure == nullptr) {
+		void* stencil_guest = nullptr;
+		if (sceKernelMapFlexibleMemory(&stencil_guest, StencilGuestBytes, CpuReadWrite, 0) != 0 || stencil_guest == nullptr) {
+			failure = "could not map the stencil backing";
+		} else {
+			const auto stencil_address = reinterpret_cast<uint64_t>(stencil_guest);
+			constexpr uint64_t Case = StencilGuestBytes / 3;
+			failure = CheckAdoptedStencilKeepsContent(graphics, stencil_address, false, Prospero::TileMode::kLinear);
+			if (failure == nullptr) {
+				failure = CheckAdoptedStencilKeepsContent(graphics, stencil_address + Case, true, Prospero::TileMode::kLinear);
+			}
+			if (failure == nullptr) {
+				failure = CheckAdoptedStencilKeepsContent(graphics, stencil_address + 2 * Case, true,
+				                                          Prospero::TileMode::kStandard4KB);
+			}
+			if (sceKernelMunmap(stencil_address, StencilGuestBytes) != 0 && failure == nullptr) {
+				failure = "could not unmap the stencil backing";
 			}
 		}
 	}

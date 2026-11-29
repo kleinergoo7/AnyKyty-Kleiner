@@ -87,7 +87,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 			if (entry.valid && std::memcmp(&entry.registers, &rt, sizeof(rt)) == 0) {
 				r          = entry.info;
 				r.image_id = m_context.GetTextureCache().FindImage(r.desc, exact_format);
-				BindRenderTarget(r.image_id);
+				r.image_serial = BindRenderTarget(r.image_id).serial;
 				return;
 			}
 		}
@@ -272,7 +272,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	entry.info         = r;
 	entry.valid        = true;
 	r.image_id         = texture_cache.FindImage(r.desc, exact_format);
-	BindRenderTarget(r.image_id);
+	r.image_serial = BindRenderTarget(r.image_id).serial;
 }
 
 }

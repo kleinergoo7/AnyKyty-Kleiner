@@ -139,7 +139,8 @@ private:
 		vk::PhysicalDeviceVulkan11Features features11 {
 		    .pNext = &features12, .storageBuffer16BitAccess = require_tiling};
 		const vk::PhysicalDeviceVulkan13Features features13 {
-		    .pNext = &features11, .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE};
+		    .pNext = &features11, .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE,
+		    .maintenance4 = supported13.maintenance4};
 		vk::PhysicalDeviceFeatures core_features {
 		    .sampleRateShading = VK_TRUE,
 		    .textureCompressionBC = supported.features.textureCompressionBC,
@@ -224,6 +225,7 @@ private:
 		graphics.runtime_descriptor_arrays = features12.runtimeDescriptorArray && features12.descriptorBindingVariableDescriptorCount &&
 		                                     core_features.shaderSampledImageArrayDynamicIndexing;
 		graphics.memory_budget_ext_enabled = budget;
+		graphics.maintenance4_enabled = features13.maintenance4 == VK_TRUE;
 		graphics.unified_image_layouts_enabled = layouts.unifiedImageLayouts;
 		graphics.physical_device_properties = properties.properties;
 		graphics.subgroup_supported_stages = properties11.subgroupSupportedStages;

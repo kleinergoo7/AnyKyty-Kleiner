@@ -3,11 +3,14 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "spirv/unified1/GLSL.std.450.h"
 #include "spirv/unified1/spirv.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <set>
@@ -15,6 +18,12 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 bool TestFixedLoopTail();
 
@@ -68,6 +77,122 @@ const std::vector<Case> Cases = {
     {"disabled-parameter-export-in-a-compute-shader", 0x00, 0x00,
      {0xf8000a00u, 0x03020100u, 0xbf810000u}},
 };
+
+bool BarrierDiagnostics() {
+	struct Fixture {
+		const char*           name;
+		std::vector<uint32_t> words;
+		uint8_t               mode            = 0x01u;
+		uint8_t               shape           = 0x0fu;
+		uint32_t              compute_local_x = 0u;
+	};
+	const std::array<Fixture, 7> fixtures {{
+	    {"barrier-direct", {0xbf8a0000u, 0xbf810000u}},
+	    {"barrier-partial-exec", {0xbe803c81u, 0xbf8a0000u, 0xbf810000u}},
+	    {"barrier-reconverged-branch", {0x7e000501u, 0xbf068000u, 0xbf840001u, 0xbf800000u,
+	                                     0xbf8a0000u, 0xbf810000u}},
+	    {"barrier-wave-branch", {0x7e000501u, 0xbf068000u, 0xbf840001u, 0xbf8a0000u,
+	                              0xbf810000u}},
+	    {"barrier-one-wave32", {0xbf800000u, 0xbf800000u, 0x7e000501u, 0xbf068000u,
+	                            0xbf840001u, 0xbf8a0000u, 0xbf810000u}, 0x01u, 0x0bu},
+	    {"barrier-one-wave64", {0xbf800000u, 0xbf800000u, 0xbf800000u, 0x7e000501u,
+	                            0xbf068000u, 0xbf840001u, 0xbf8a0000u, 0xbf810000u}, 0x00u, 0x0fu},
+	    {"barrier-two-wave64", {0xbf800000u, 0xbf800000u, 0xbf800000u, 0xbf800000u,
+	                            0x7e000501u, 0xbf068000u, 0xbf840001u, 0xbf8a0000u,
+	                            0xbf810000u}, 0x00u, 0x0fu, 16u},
+	}};
+
+	std::FILE* capture = std::tmpfile();
+	if (capture == nullptr) {
+		std::printf("barrier-diagnostics: FAILED, cannot open diagnostic capture\n");
+		return false;
+	}
+	const auto file_descriptor = [](std::FILE* stream) {
+#if defined(_WIN32)
+		return _fileno(stream);
+#else
+		return fileno(stream);
+#endif
+	};
+	const auto duplicate = [](int descriptor) {
+#if defined(_WIN32)
+		return _dup(descriptor);
+#else
+		return dup(descriptor);
+#endif
+	};
+	const auto redirect = [](int source, int destination) {
+#if defined(_WIN32)
+		return _dup2(source, destination);
+#else
+		return dup2(source, destination);
+#endif
+	};
+	const auto close_descriptor = [](int descriptor) {
+#if defined(_WIN32)
+		return _close(descriptor);
+#else
+		return close(descriptor);
+#endif
+	};
+	const int stderr_descriptor = file_descriptor(stderr);
+	const int saved_descriptor = duplicate(stderr_descriptor);
+	std::fflush(stderr);
+	if (saved_descriptor < 0 || redirect(file_descriptor(capture), stderr_descriptor) < 0) {
+		if (saved_descriptor >= 0) close_descriptor(saved_descriptor);
+		std::fclose(capture);
+		std::printf("barrier-diagnostics: FAILED, cannot redirect stderr\n");
+		return false;
+	}
+
+	std::string failure;
+	for (const auto& fixture: fixtures) {
+		bool emitted = false;
+		std::string refusal;
+		KytyFuzz::Run(fixture.words, fixture.mode, fixture.shape, &refusal, &emitted,
+		              nullptr, nullptr, fixture.compute_local_x);
+		if (!emitted) {
+			failure = std::string(fixture.name) + " did not emit SPIR-V: " + refusal;
+			break;
+		}
+	}
+	std::fflush(stderr);
+	const bool restored = redirect(saved_descriptor, stderr_descriptor) >= 0;
+	close_descriptor(saved_descriptor);
+	if (!restored || std::fseek(capture, 0, SEEK_SET) != 0) {
+		std::fclose(capture);
+		std::printf("barrier-diagnostics: FAILED, cannot read diagnostic capture\n");
+		return false;
+	}
+	std::string diagnostics;
+	std::array<char, 4096> chunk {};
+	for (size_t count = std::fread(chunk.data(), 1, chunk.size(), capture);
+	     count != 0;
+	     count = std::fread(chunk.data(), 1, chunk.size(), capture)) {
+		diagnostics.append(chunk.data(), count);
+	}
+	std::fclose(capture);
+	if (!failure.empty()) {
+		std::printf("barrier-diagnostics: FAILED, %s\n", failure.c_str());
+		return false;
+	}
+	constexpr std::string_view notice = "[HACK] possible divergent S_BARRIER: first at ";
+	const auto first = diagnostics.find(notice);
+	const auto second = first == std::string::npos ? std::string::npos : diagnostics.find(notice, first + notice.size());
+	if (second == std::string::npos || diagnostics.find(notice, second + notice.size()) != std::string::npos) {
+		std::printf("barrier-diagnostics: FAILED, expected exactly two divergent barrier notices: %s\n",
+		            diagnostics.c_str());
+		return false;
+	}
+	const auto first_line = diagnostics.substr(first, diagnostics.find('\n', first) - first);
+	const auto second_line = diagnostics.substr(second, diagnostics.find('\n', second) - second);
+	if (first_line.find("where=0xc") == std::string::npos ||
+	    second_line.find("where=0x1c") == std::string::npos) {
+		std::printf("barrier-diagnostics: FAILED, wrong barrier PCs: %s\n", diagnostics.c_str());
+		return false;
+	}
+	return true;
+}
 
 struct Refusal {
 	const char*           name;
@@ -137,6 +262,43 @@ bool HasMinLodCapability(std::span<const uint32_t> words) {
 		offset += count;
 	}
 	return false;
+}
+
+bool NormalizedFormatExactSpirv() {
+	for (const uint32_t format: {1u, 2u, 7u, 8u}) {
+		const uint32_t load = 0xe8001000u | ((format & 0xfu) << 19u) | ((format >> 4u) << 23u);
+		const std::vector<uint32_t> code = {0x34020084u, load, 0x80000201u, 0xbf8c0000u,
+		                                    0xe0701000u, 0x80010201u, 0xbf810000u};
+		std::string refusal;
+		bool emitted = false;
+		std::vector<uint32_t> spirv;
+		KytyFuzz::Run(code, 0x02, 0x00, &refusal, &emitted, nullptr, &spirv);
+		std::string validation;
+		if (!emitted || !KytyFuzz::Valid(spirv, validation)) {
+			std::printf("normalized-format-exact-spirv: FAILED format %u: %s %s\n",
+			            format, refusal.c_str(), validation.c_str());
+			return false;
+		}
+		bool found_msb = false;
+		for (size_t offset = 5u; offset < spirv.size();) {
+			const uint32_t count = spirv[offset] >> 16u;
+			if (count == 0u || count > spirv.size() - offset) return false;
+			const auto opcode = static_cast<spv::Op>(spirv[offset] & 0xffffu);
+			if (opcode == spv::OpFDiv) {
+				std::printf("normalized-format-exact-spirv: FAILED format %u contains OpFDiv\n", format);
+				return false;
+			}
+			if (opcode == spv::OpExtInst && count >= 5u && spirv[offset + 4u] == GLSLstd450FindUMsb) {
+				found_msb = true;
+			}
+			offset += count;
+		}
+		if (!found_msb) {
+			std::printf("normalized-format-exact-spirv: FAILED format %u has no integer normalization\n", format);
+			return false;
+		}
+	}
+	return true;
 }
 
 bool MinLodFeature() {
@@ -751,6 +913,11 @@ bool CorrelatedPhi() {
 
 int main(int argc, char** argv) {
 	bool found = argc < 2;
+	if (argc < 2 || std::string_view(argv[1]) == "barrier-diagnostics") {
+		found = true;
+		if (!BarrierDiagnostics()) return 1;
+		std::printf("barrier-diagnostics: ok\n");
+	}
 	if (argc < 2 || std::string_view(argv[1]) == "fixed-loop-tail") {
 		found = true;
 		if (!TestFixedLoopTail()) {
@@ -805,6 +972,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!MinLodFeature()) return 1;
 		std::printf("min-lod-feature: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "normalized-format-exact-spirv") {
+		found = true;
+		if (!NormalizedFormatExactSpirv()) return 1;
+		std::printf("normalized-format-exact-spirv: ok\n");
 	}
 	for (const auto& entry: Cases) {
 		if (argc >= 2 && std::string_view(argv[1]) != entry.name) continue;

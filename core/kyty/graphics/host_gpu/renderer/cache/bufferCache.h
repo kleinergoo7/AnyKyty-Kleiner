@@ -323,6 +323,7 @@ public:
 
 private:
 	friend struct BufferCacheTestAccess;
+	friend struct UploadBatchFlushTestAccess;
 	friend struct MirrorWindowsTestAccess;
 	friend struct VramBudgetTestAccess;
 	friend struct IndirectDispatchTestAccess;
@@ -347,6 +348,9 @@ private:
 	void DiscardGpuWrites(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NoImageStartsAt(uint64_t vaddr) const noexcept;
 	[[nodiscard]] bool SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer);
+	void RecordUploadBatch();
+	[[nodiscard]] bool FlushAndSubmitUploadBatch();
+	void UploadAndRecordCopies(std::vector<vk::BufferCopy>& copies, uint64_t total_size, uint64_t max_chunk = 0);
 	[[nodiscard]] vk::Buffer UploadCopies(std::vector<vk::BufferCopy>& copies, uint64_t total_size);
 	void                     TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_t& total_size);
 	void                     NotePromotion(uint64_t begin, uint64_t end);

@@ -54,7 +54,7 @@ constexpr uint64_t PageBits = 14;
 constexpr uint64_t PageSize = uint64_t {1} << PageBits;
 constexpr uint64_t PageMask = PageSize - 1u;
 constexpr uint64_t BucketPages = uint64_t {1} << 16u;
-constexpr uint64_t BucketCount = ((kExtendedMemoryBase + kExtendedMemorySize) >> PageBits) / BucketPages;
+constexpr uint64_t BucketCount = ((GuestArena::GuestAddressOffset + kExtendedMemoryBase + kExtendedMemorySize) >> PageBits) / BucketPages;
 constexpr uint32_t PrivateEntry = ~uint32_t {0};
 constexpr uint32_t ZeroEntry = ~uint32_t {0} - 1u;
 constexpr uint64_t HostPageSize = 0x1000;
@@ -939,7 +939,7 @@ static bool AdmitMapping(std::uintptr_t address, std::size_t bytes) {
 }
 
 bool SetGpuRangeHooks(RangeHook map, RangeHook unmap, MapAdmission admit, RangeHook cancel) {
-	std::lock_guard lock(HookMutex());
+	GuestDeliveryLock lock(HookMutex());
 	if (map != nullptr && admit != nullptr) {
 		uint64_t refused = UINT64_MAX;
 		Pages().ForEachMappedRun([&](uint64_t start, uint64_t size) {

@@ -318,7 +318,9 @@ std::array<IR::Value, 6> UserRay(SourceWalk& walk) {
     return ray;
 }
 
-void BuildWalk(SourceWalk& walk, const Loop& loop, std::array<IR::Value, 2> header, const std::array<IR::Value, 6>& ray, HighWord kind, bool scalar_blas = false) {
+std::array<IR::Value, 2> BuildWalk(SourceWalk& walk, const Loop& loop, std::array<IR::Value, 2> header,
+                                   const std::array<IR::Value, 6>& ray, HighWord kind, bool scalar_blas = false, bool offset_first = false,
+                                   std::optional<std::array<IR::Value, 2>> descriptor_header = std::nullopt) {
     using Op               = IR::ValueOpcode;
     const auto u32         = [](uint32_t value) { return IR::Value(value); };
     const auto word        = static_cast<uint64_t>(IR::Type::U32);
@@ -357,9 +359,15 @@ void BuildWalk(SourceWalk& walk, const Loop& loop, std::array<IR::Value, 2> head
 
     walk.block       = &loop.latch;
     const auto table = walk.Add(Op::GetAddressResource, {header_low, header_high});
-    const auto low   = walk.Add(Op::IAdd32, {header_low, walk.LoadAddress(table, 0x30)});
-    const auto carry = walk.Add(Op::SelectU32, {walk.Add(Op::ULessThan32, {low, header_low}), u32(1), u32(0)});
-    auto       high  = walk.Add(Op::IAdd32, {walk.Add(Op::IAdd32, {header_high, walk.LoadAddress(table, 0x34)}), carry});
+    const auto offset_low  = walk.LoadAddress(table, 0x30);
+    const auto offset_high = walk.LoadAddress(table, 0x34);
+    const auto [base_lo, base_hi] = descriptor_header.value_or(header);
+    const auto left  = offset_first ? offset_low : base_lo;
+    const auto right = offset_first ? base_lo : offset_low;
+    const auto low   = walk.Add(Op::IAdd32, {left, right});
+    const auto carry = walk.Add(Op::SelectU32, {walk.Add(Op::ULessThan32, {low, left}), u32(1), u32(0)});
+    const auto upper = offset_first ? walk.Add(Op::IAdd32, {offset_high, base_hi}) : walk.Add(Op::IAdd32, {base_hi, offset_high});
+    auto       high  = walk.Add(Op::IAdd32, {upper, carry});
     if (kind == HighWord::StrideBit) high = walk.Add(Op::IAdd32, {high, u32(0x00010000u)});
     if (kind == HighWord::SwizzleBit) high = walk.Add(Op::BitwiseOr32, {high, u32(0x40000000u)});
     if (kind == HighWord::Masked) high = walk.Add(Op::BitwiseAnd32, {high, u32(0xffffu)});
@@ -405,6 +413,7 @@ void BuildWalk(SourceWalk& walk, const Loop& loop, std::array<IR::Value, 2> head
         rays[k]->AddPhiOperand(&loop.latch, pick(local[k], current[k]));
     }
     loop.merge.AppendNewInst(Op::Phi, {}, word).AddPhiOperand(&loop.body, child);
+    return {IR::Value(&base_low), IR::Value(&base_high)};
 }
 
 IR::OracleWalks DeriveWithHighWord(HighWord kind, IR::ResourceKind address_kind = {}, uint32_t header_at = 0x20,
@@ -580,6 +589,172 @@ void ComputedHeader(ChasedSource source) {
     }
     const auto unreadable = IR::EvaluateHeaderProgram(extra.program, user, [](uint64_t, uint32_t, uint64_t&) { return false; });
     Expect(!unreadable, "a program whose pointer chain is unreadable yields no header");
+}
+
+enum class WalkGuard { Blocked, Reachable, MixedVote, VoteAtJoin, Broadcast };
+
+IR::OracleWalks GuardedWalks(WalkGuard guard, bool carried = false) {
+    using Op = IR::ValueOpcode;
+    IR::Block   pre, join, second_pre, exit;
+    SourceWalk  walk;
+    walk.program.blocks = {&walk.entry, &pre, &walk.header, &walk.body, &walk.latch, &walk.merge, &join, &second_pre,
+                           &walk.second_header, &walk.second_body, &walk.second_latch, &walk.second_merge, &exit};
+    Number(walk);
+    const auto u32    = [](uint32_t value) { return IR::Value(value); };
+    const auto word   = static_cast<uint64_t>(IR::Type::U32);
+    const auto ray    = UserRay(walk);
+    const auto first  = UserHeader(walk, 0x40);
+    const auto second = UserHeader(walk, 0x20);
+    const auto flag   = walk.Add(Op::GetUserData, {IR::Value(IR::ScalarReg {14})});
+    const auto ref = [&](CFG::BranchCondition kind, IR::Value predicate) {
+        return walk.Add(Op::ConditionRef, {predicate}, static_cast<uint64_t>(kind));
+    };
+    IR::Value skip, later;
+    switch (guard) {
+        case WalkGuard::Blocked:
+        case WalkGuard::Reachable:
+            later = walk.Add(Op::INotEqual32, {flag, u32(0)});
+            skip  = ref(CFG::BranchCondition::ScalarInstruction, later);
+            break;
+        case WalkGuard::MixedVote: {
+            const auto lane_zero = walk.Add(Op::IEqual32, {walk.Add(Op::LaneId, {}), u32(0)});
+            skip  = walk.Add(Op::LogicalNot, {ref(CFG::BranchCondition::VccNonZero, lane_zero)});
+            later = walk.Add(Op::LogicalNot, {lane_zero});
+            break;
+        }
+        case WalkGuard::Broadcast:
+            skip = walk.Add(Op::INotEqual32, {walk.Add(Op::LaneId, {}), u32(0)});
+            later = IR::Value(false);
+            break;
+        case WalkGuard::VoteAtJoin:
+            skip = walk.Add(Op::IEqual32, {walk.Add(Op::LaneId, {}), u32(0)});
+            break;
+    }
+    walk.entry.condition              = skip;
+    walk.entry.terminator.kind        = CFG::TerminatorKind::ConditionalBranch;
+    walk.entry.terminator.true_block  = &join;
+    walk.entry.terminator.false_block = &pre;
+    walk.entry.terminator.merge_block = &join;
+    walk.entry.AddBranch(&join);
+    walk.entry.AddBranch(&pre);
+    const auto carried_base = BuildWalk(walk, {pre, walk.header, walk.body, walk.latch, walk.merge}, first, ray, HighWord::Exact);
+
+    walk.block        = &walk.merge;
+    const auto table  = walk.Add(Op::GetAddressResource, {second[0], second[1]});
+    const auto low    = walk.Add(Op::IAdd32, {second[0], walk.LoadAddress(table, 0x30)});
+    const auto carry  = walk.Add(Op::SelectU32, {walk.Add(Op::ULessThan32, {low, second[0]}), u32(1), u32(0)});
+    const auto high   = walk.Add(Op::IAdd32, {walk.Add(Op::IAdd32, {second[1], walk.LoadAddress(table, 0x34)}), carry});
+    const auto buffer = walk.Add(Op::GetBufferResource, {low, walk.Add(Op::BitwiseOr32, {high, u32(0x00800000u)}), u32(0xffffffffu), u32(0x00027000u)});
+    const auto index  = walk.Add(Op::ShiftRightLogical32, {flag, u32(3)});
+    const auto record = [&](uint32_t dword) {
+        return walk.Load(Op::LoadBufferU32, {buffer, index, u32(0), u32(0), IR::Value(true)}, dword * 4u, true);
+    };
+    const auto raw = carried ? carried_base : std::array {record(12), record(13)};
+    Link(walk.merge, join);
+
+    walk.block       = &join;
+    auto& header_low  = join.AppendNewInst(Op::Phi, {}, word);
+    auto& header_high = join.AppendNewInst(Op::Phi, {}, word);
+    auto& gate        = join.AppendNewInst(Op::Phi, {}, static_cast<uint64_t>(IR::Type::U1));
+    header_low.AddPhiOperand(&walk.entry, second[0]);
+    header_low.AddPhiOperand(&walk.merge, raw[0]);
+    header_high.AddPhiOperand(&walk.entry, second[1]);
+    header_high.AddPhiOperand(&walk.merge, raw[1]);
+    gate.AddPhiOperand(&walk.entry, IR::Value(false));
+    gate.AddPhiOperand(&walk.merge, IR::Value(true));
+    const auto open = guard == WalkGuard::Reachable ? IR::Value(&gate) : walk.Add(Op::LogicalNot, {IR::Value(&gate)});
+    join.condition              = guard == WalkGuard::VoteAtJoin ? ref(CFG::BranchCondition::VccNonZero, open)
+                                                                : walk.Add(Op::LogicalOr, {later, open});
+    join.terminator.kind        = CFG::TerminatorKind::ConditionalBranch;
+    join.terminator.true_block  = &second_pre;
+    join.terminator.false_block = &exit;
+    join.terminator.merge_block = &exit;
+    join.AddBranch(&second_pre);
+    join.AddBranch(&exit);
+    std::array<IR::Value, 2> header {IR::Value(&header_low), IR::Value(&header_high)};
+    if (guard == WalkGuard::Broadcast) {
+        for (auto& value: header) value = walk.Add(Op::ReadFirstLane, {value, IR::Value(true)});
+    }
+    BuildWalk(walk, {second_pre, walk.second_header, walk.second_body, walk.second_latch, walk.second_merge}, header, ray,
+              carried ? HighWord::Exact : HighWord::Masked, false, carried);
+    Link(walk.second_merge, exit);
+    return IR::DeriveOracleWalks(walk.program, walk.sites);
+}
+
+void UnreachableEdgeWalks() {
+    const auto bound = [](const IR::OracleWalks& derived, size_t loop) -> std::optional<uint32_t> {
+        if (derived.loop_headers.size() <= loop || derived.loop_headers[loop].size() != 1) return std::nullopt;
+        return derived.headers[derived.loop_headers[loop].front()].header_offset;
+    };
+    const auto blocked = GuardedWalks(WalkGuard::Blocked);
+    if (blocked.refusal != nullptr) std::fprintf(stderr, "unreachable edge walks refused: %s\n", blocked.refusal);
+    Expect(blocked.refusal == nullptr && bound(blocked, 0) == 0x40u && bound(blocked, 1) == 0x20u,
+           "a header value whose edge cannot reach the walk does not reject its TLAS");
+    const auto rejects_second = [&](WalkGuard guard) {
+        const auto derived = GuardedWalks(guard);
+        return derived.refusal == nullptr && derived.loop_headers.size() == 2 && bound(derived, 0) == 0x40u && derived.loop_headers[1].empty();
+    };
+    Expect(rejects_second(WalkGuard::Reachable), "a full-width record read that can reach the walk still rejects the TLAS");
+    Expect(rejects_second(WalkGuard::MixedVote), "a positive wave vote leaves other lanes free to carry a full-width record to the walk");
+    Expect(rejects_second(WalkGuard::Broadcast), "a lane can pass its phi input to a lane that reaches the walk");
+    Expect(rejects_second(WalkGuard::VoteAtJoin), "a wave vote at the join includes lanes from both phi inputs");
+    const auto carried = GuardedWalks(WalkGuard::Blocked, true);
+    if (carried.refusal != nullptr) std::fprintf(stderr, "carried edge walks refused: %s\n", carried.refusal);
+    Expect(carried.refusal == nullptr && bound(carried, 0) == 0x40u && bound(carried, 1) == 0x20u,
+           "a descriptor base offset from header words whose other edge cannot reach the walk is bounded");
+    const auto live = GuardedWalks(WalkGuard::Reachable, true);
+    Expect(live.refusal != nullptr && std::strcmp(live.refusal, "a buffer descriptor's high word is not proven to leave the stride bits clear") == 0,
+           "a descriptor base offset from a carried value that can reach the walk is still refused");
+}
+
+enum class DescriptorPhi { Same, Displaced, WrongCarry, GatedCarry };
+
+void AlternateDescriptorBase(DescriptorPhi kind) {
+    using Op = IR::ValueOpcode;
+    IR::Block displaced, join;
+    SourceWalk walk;
+    walk.program.blocks = {&walk.entry, &displaced, &join, &walk.header, &walk.body, &walk.latch, &walk.merge};
+    Number(walk);
+    const auto ray    = UserRay(walk);
+    const auto header = UserHeader(walk, 0x20);
+    const auto flag   = walk.Add(Op::GetUserData, {IR::Value(IR::ScalarReg {14})});
+    walk.entry.condition              = walk.Add(Op::INotEqual32, {flag, IR::Value(0u)});
+    walk.entry.terminator.kind        = CFG::TerminatorKind::ConditionalBranch;
+    walk.entry.terminator.true_block  = &displaced;
+    walk.entry.terminator.false_block = &join;
+    walk.entry.terminator.merge_block = &join;
+    walk.entry.AddBranch(&displaced);
+    walk.entry.AddBranch(&join);
+
+    walk.block = &displaced;
+    const auto incoming = kind == DescriptorPhi::Displaced ? walk.Offset(header[0], header[1], IR::Value(0x10000u)) : header;
+    Link(displaced, join);
+    const auto word = static_cast<uint64_t>(IR::Type::U32);
+    auto& low  = join.AppendNewInst(Op::Phi, {}, word);
+    auto& high = join.AppendNewInst(Op::Phi, {}, word);
+    low.AddPhiOperand(&walk.entry, header[0]);
+    low.AddPhiOperand(&displaced, incoming[0]);
+    high.AddPhiOperand(&displaced, incoming[1]);
+    high.AddPhiOperand(&walk.entry, header[1]);
+    BuildWalk(walk, {join, walk.header, walk.body, walk.latch, walk.merge}, header, ray, HighWord::Exact, false, true,
+              std::array {IR::Value(&low), IR::Value(&high)});
+    for (auto it = walk.latch.begin(); it != walk.latch.end(); ++it) {
+        if (kind == DescriptorPhi::WrongCarry && it->GetOpcode() == Op::ULessThan32) it->SetArg(1, flag);
+        if (kind == DescriptorPhi::GatedCarry && it->GetOpcode() == Op::SelectU32 && it->Arg(1) == IR::Value(1u)) {
+            const auto gate = walk.latch.PrependNewInst(it, Op::LogicalAnd, {walk.entry.condition, it->Arg(0)});
+            it->SetArg(0, IR::Value(&*gate));
+        }
+    }
+    const auto derived = IR::DeriveOracleWalks(walk.program, walk.sites);
+    if (kind == DescriptorPhi::Same) {
+        Expect(derived.refusal == nullptr, "equal header inputs on both live edges prove the descriptor base");
+    } else if (kind == DescriptorPhi::Displaced) {
+        Expect(derived.refusal != nullptr, "a bounded phi input cannot prove a descriptor whose other live input has a different base");
+    } else if (kind == DescriptorPhi::WrongCarry) {
+        Expect(derived.refusal != nullptr, "a comparison against an unrelated register cannot supply the descriptor carry");
+    } else {
+        Expect(derived.refusal != nullptr, "a carry gated by an unknown predicate cannot prove the descriptor base");
+    }
 }
 
 void HeaderPrograms() {
@@ -797,6 +972,11 @@ int main() {
     ComputedHeader(ChasedSource::Address);
     ComputedHeader(ChasedSource::Scalar);
     ComputedHeader(ChasedSource::ScalarBuffer);
+    UnreachableEdgeWalks();
+    AlternateDescriptorBase(DescriptorPhi::Same);
+    AlternateDescriptorBase(DescriptorPhi::Displaced);
+    AlternateDescriptorBase(DescriptorPhi::WrongCarry);
+    AlternateDescriptorBase(DescriptorPhi::GatedCarry);
     HeaderPrograms();
     CodeWaveSize();
     DescriptorHighWord();

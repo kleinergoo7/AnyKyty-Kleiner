@@ -47,16 +47,26 @@ namespace {
 constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
 
+template <typename Flush = std::nullptr_t>
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
                                         StreamBuffer& staging, uint64_t size, uint64_t alignment,
                                         vk::BufferUsageFlags usage, const auto& write,
-                                        bool wait = true) {
-	const auto [mapped, offset] = staging.Map(size, alignment, wait);
+                                        bool wait = true, Flush flush_batch = nullptr) {
+	auto [mapped, offset] = staging.Map(size, alignment, wait);
+	bool flushed = false;
+	if constexpr (!std::is_same_v<Flush, std::nullptr_t>) {
+		if (mapped == nullptr && !wait && size <= staging.Size() && flush_batch()) {
+			std::tie(mapped, offset) = staging.Map(size, alignment, true);
+			flushed = true;
+		}
+	}
 	if (mapped != nullptr) {
 		write(mapped, offset);
 		staging.Commit();
+		if (flushed) scheduler.PopPendingOperations();
 		return {&staging, offset};
 	}
+	if (flushed) scheduler.PopPendingOperations();
 
 	auto temporary = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::Upload, 0,
 	                                         usage, size);
@@ -1566,7 +1576,8 @@ void BufferCache::UploadHeapTable(uint64_t vaddr, uint64_t size, const HeapTable
 			                                     std::memcpy(mapped, m_heap_bytes.data(), total_size);
 			                                     for (auto& copy: copies) copy.srcOffset += base_offset;
 		                                     },
-		                                     !m_upload_batching);
+		                                     !m_upload_batching && m_upload_batch_counts.empty(),
+		                                     [this] { return FlushAndSubmitUploadBatch(); });
 		    RecordUpload(copies, source.first->Handle());
 		    copies.clear();
 		    total_size = 0;
@@ -1852,8 +1863,7 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 		    NoteUpload(address, bytes);
 	    },
 	    [&]() noexcept {
-		    const auto source = UploadCopies(copies, total_size);
-		    RecordUpload(copies, source);
+		    UploadAndRecordCopies(copies, total_size);
 		    copies.clear();
 		    total_size = 0;
 	    },
@@ -1870,6 +1880,7 @@ void BufferCache::RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffe
 		m_upload_batch_counts.push_back(static_cast<uint32_t>(copies.size()));
 		m_upload_batch_copies.insert(m_upload_batch_copies.end(), copies.begin(), copies.end());
 	} else if (source) {
+		if (m_upload_batching) RecordUploadBatch();
 		auto& command = m_scheduler.Current();
 		command.EndRendering();
 		const auto native = command.Handle();
@@ -1917,11 +1928,52 @@ void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t
 	    },
 	    [&]() noexcept {
 		    for (size_t index = 0; index < ranges.size(); index++) {
-			    const auto source = UploadCopies(m_span_copies[index], m_span_sizes[index]);
-			    RecordUpload(m_span_copies[index], source);
+			    UploadAndRecordCopies(m_span_copies[index], m_span_sizes[index]);
 		    }
 	    },
 	    m_device_sync_pass);
+}
+
+void BufferCache::UploadAndRecordCopies(std::vector<vk::BufferCopy>& copies, uint64_t total_size, uint64_t max_chunk) {
+	if (copies.empty() || total_size == 0) {
+		return;
+	}
+	const uint64_t staging_limit =
+	    max_chunk != 0 ? max_chunk : std::max<uint64_t>(m_staging_buffer.Size() / 2, 1);
+	if (total_size <= staging_limit) {
+		const auto source = UploadCopies(copies, total_size);
+		RecordUpload(copies, source);
+		return;
+	}
+	const uint64_t split_limit =
+	    staging_limit >= 16 ? Common::AlignDown(staging_limit, uint64_t {16}) : staging_limit;
+	std::vector<vk::BufferCopy> chunk;
+	uint64_t                    chunk_size  = 0;
+	const auto                  flush_chunk = [&] {
+		if (chunk.empty()) {
+			return;
+		}
+		const auto source = UploadCopies(chunk, chunk_size);
+		RecordUpload(chunk, source);
+		chunk.clear();
+		chunk_size = 0;
+	};
+	for (const auto& copy: copies) {
+		uint64_t remaining = copy.size;
+		uint64_t dst       = copy.dstOffset;
+		while (remaining != 0) {
+			if (chunk_size != 0 && remaining > staging_limit - chunk_size) {
+				flush_chunk();
+			}
+			const uint64_t room = staging_limit - chunk_size;
+			const uint64_t take = remaining > room ? split_limit : remaining;
+			chunk.emplace_back(chunk_size, dst, take);
+			chunk_size += take;
+			dst += take;
+			remaining -= take;
+		}
+	}
+	flush_chunk();
 }
 
 vk::Buffer BufferCache::UploadCopies(std::vector<vk::BufferCopy>& copies, uint64_t total_size) {
@@ -1981,7 +2033,7 @@ vk::Buffer BufferCache::UploadCopies(std::vector<vk::BufferCopy>& copies, uint64
 			}
 			copy.srcOffset += base_offset;
 		}
-	}, !m_upload_batching);
+	}, !m_upload_batching, [this] { return FlushAndSubmitUploadBatch(); });
 	return source.first->Handle();
 }
 
@@ -2245,7 +2297,9 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	if (vaddr == 0) {
 		EXIT("BufferCache: invalid fill memory address\n");
 	}
-	const bool meta = m_texture_cache.ClearMeta({vaddr, size});
+	if ((value & 0xfu) == 0) {
+		(void)m_texture_cache.ClearMeta({vaddr, size});
+	}
 	if (!IsRegionGpuModified(vaddr, size)) {
 		InvalidateMemory(vaddr, size);
 		m_texture_cache.InvalidateMemory(vaddr, size);
@@ -2253,9 +2307,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
 		LibKernel::Memory::NoteEmulatorWrite(vaddr, size);
-		if (!meta) {
-			m_texture_cache.NoteMetaFill(vaddr, size, value, true);
-		}
+		m_texture_cache.NoteMetaFill(vaddr, size, value, true);
 		return;
 	}
 
@@ -2264,9 +2316,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	m_texture_cache.ProtectPendingImageWriteBacks(vaddr, size);
 	dst->Fill(dst_offset, size, value);
 	m_texture_cache.ApplyPartialBufferCopy(vaddr, size, *dst, dst_offset);
-	if (!meta) {
-		m_texture_cache.NoteMetaFill(vaddr, size, value, false);
-	}
+	m_texture_cache.NoteMetaFill(vaddr, size, value, false);
 }
 
 bool BufferCache::ReplicateBuffer(uint64_t destination, uint64_t count, uint64_t source,
@@ -3427,8 +3477,7 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource w
 	});
 }
 
-void BufferCache::FlushUploadBatch() {
-	m_upload_batching = false;
+void BufferCache::RecordUploadBatch() {
 	if (m_upload_batch_counts.empty()) {
 		return;
 	}
@@ -3458,6 +3507,19 @@ void BufferCache::FlushUploadBatch() {
 	                       1, &after, 0, nullptr, 0, nullptr);
 	m_upload_batch_counts.clear();
 	m_upload_batch_copies.clear();
+}
+
+void BufferCache::FlushUploadBatch() {
+	m_upload_batching = false;
+	RecordUploadBatch();
+}
+
+bool BufferCache::FlushAndSubmitUploadBatch() {
+	RecordUploadBatch();
+	if (!m_scheduler.Active() || m_scheduler.Current().IsInvalid()) return false;
+	m_scheduler.Flush();
+	m_upload_batch_tick = m_scheduler.CurrentTick();
+	return true;
 }
 
 bool BufferCache::ScatterUploadBatch(const CommandRecorder& native) {

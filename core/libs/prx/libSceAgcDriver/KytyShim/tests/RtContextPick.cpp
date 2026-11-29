@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -23,11 +25,12 @@ namespace Rq         = Recompiler::Spirv::Emitter::RayQueryEmit;
 constexpr const char* Name        = "kyty_shim_rt_context_pick";
 constexpr int         SkippedExit = 77;
 constexpr uint32_t    Lanes       = 64;
-constexpr uint32_t    LaneWords   = 4;
+constexpr uint32_t    LaneWords   = 10;
 constexpr uint32_t    LaneBase    = 4;
 constexpr uint32_t    Entries     = 4;
 constexpr uint32_t    Miss        = 0xffffffffu;
 constexpr uint32_t    NoHit       = 0xfffffffeu;
+constexpr uint32_t    NoDistance  = 0xffffffffu;
 constexpr uint64_t    HeaderA     = 0x10001000ull;
 constexpr uint64_t    HeaderB     = 0x10002000ull;
 constexpr uint64_t    HeaderStale = 0x10003000ull;
@@ -131,6 +134,7 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 		why = "no Vulkan 1.3 device with ray queries, acceleration structures, 64-bit integers and buffer device addresses";
 		return std::nullopt;
 	}
+	std::printf("%s: device %s\n", Name, gpu.physical.getProperties().deviceName.data());
 	vk::PhysicalDeviceRayQueryFeaturesKHR              enable_query;
 	vk::PhysicalDeviceAccelerationStructureFeaturesKHR enable_structures;
 	vk::PhysicalDeviceVulkan12Features                 enable12;
@@ -294,8 +298,9 @@ std::vector<uint32_t> BuildModule() {
 	builder.AddAnnotation(spv::OpDecorate, buffer, spv::DecorationBinding, 0u);
 	const auto word_pointer = builder.Type(spv::OpTypePointer, spv::StorageClassStorageBuffer, u32);
 	const auto query_type   = builder.Type(spv::OpTypeRayQueryKHR);
-	const auto query        = builder.DefineGlobalVariable(builder.Type(spv::OpTypePointer, spv::StorageClassPrivate, query_type),
-	                                                       spv::StorageClassPrivate);
+	const auto query_pointer = builder.Type(spv::OpTypePointer, spv::StorageClassPrivate, query_type);
+	const std::array<uint32_t, 2> queries {builder.DefineGlobalVariable(query_pointer, spv::StorageClassPrivate),
+	                                       builder.DefineGlobalVariable(query_pointer, spv::StorageClassPrivate)};
 	builder.AddEntryPoint(spv::ExecutionModelGLCompute, function, "main", {global_id});
 	builder.AddExecutionMode(function, spv::ExecutionModeLocalSize, Lanes, 1u, 1u);
 	builder.AddFunction(spv::OpFunction, Emit::TypeVoid(state), function, spv::FunctionControlMaskNone, Emit::TypeFunction(state));
@@ -314,37 +319,67 @@ std::vector<uint32_t> BuildModule() {
 	};
 	const auto context = Emit::PackU64(state, Emit::Unary(state, spv::OpLoad, u32, word(Emit::ConstantU32(state, 0))),
 	                                   Emit::Unary(state, spv::OpLoad, u32, word(Emit::ConstantU32(state, 1))));
-	const auto header =
-	    Emit::PackU64(state, Emit::Unary(state, spv::OpLoad, u32, lane_word(0)), Emit::Unary(state, spv::OpLoad, u32, lane_word(1)));
-	const auto chosen = Rq::PickContext(state, Emit::ConstantBool(state, true), context, header, Entries);
-	const auto found  = Emit::Binary(state, spv::OpINotEqual, boolean, chosen, Emit::ConstantU64(state, 0));
-	const auto result = Emit::EmitValueOrDefaultIfCondition(state, found, u32, Emit::ConstantU32(state, Miss), [&] {
-		const auto tlas      = Rq::LoadAddressU64(state, Rq::AddressPlus(state, chosen, Rq::ContextTlas));
-		const auto structure = Emit::Unary(state, spv::OpConvertUToAccelerationStructureKHR,
-		                                   builder.Type(spv::OpTypeAccelerationStructureKHR), tlas);
-		const auto zero      = Emit::ConstantF32Value(state, 0.0f);
-		const auto origin    = builder.AllocateId();
-		builder.AddFunction(spv::OpCompositeConstruct, vec3, origin, zero, zero, zero);
-		const auto direction = builder.AllocateId();
-		builder.AddFunction(spv::OpCompositeConstruct, vec3, direction, zero, zero, Emit::ConstantF32Value(state, 1.0f));
-		builder.AddFunction(spv::OpRayQueryInitializeKHR, query, structure, Emit::ConstantU32(state, spv::RayFlagsOpaqueKHRMask),
-		                    Emit::ConstantU32(state, 0xffu), origin, Emit::ConstantF32Value(state, 0.001f), direction,
-		                    Emit::ConstantF32Value(state, 100.0f));
-		const auto proceed = builder.AllocateId();
-		builder.AddFunction(spv::OpRayQueryProceedKHR, boolean, proceed, query);
-		const auto type = builder.AllocateId();
-		builder.AddFunction(spv::OpRayQueryGetIntersectionTypeKHR, u32, type, query, Emit::ConstantU32(state, 1));
-		const auto custom = builder.AllocateId();
-		builder.AddFunction(spv::OpRayQueryGetIntersectionInstanceCustomIndexKHR, Emit::TypeI32(state), custom, query,
-		                    Emit::ConstantU32(state, 1));
-		const auto hit = Emit::Binary(state, spv::OpINotEqual, boolean, type, Emit::ConstantU32(state, 0));
-		return Emit::Select(state, u32, hit, Emit::Unary(state, spv::OpBitcast, u32, custom), Emit::ConstantU32(state, NoHit));
-	});
-	builder.AddFunction(spv::OpStore, lane_word(2), result);
-	(void)f32;
+	const auto range_start = Emit::Unary(state, spv::OpBitcast, f32, Emit::Unary(state, spv::OpLoad, u32, lane_word(4)));
+	const auto range_end   = Emit::Unary(state, spv::OpBitcast, f32, Emit::Unary(state, spv::OpLoad, u32, lane_word(5)));
+	const auto result_type = Emit::TypeU32Vector(state, 2);
+	const auto absent      = builder.Constant(spv::OpConstantComposite, result_type, Emit::ConstantU32(state, Miss),
+	                                     Emit::ConstantU32(state, NoDistance));
+	const auto no_hit      = builder.Constant(spv::OpConstantComposite, result_type, Emit::ConstantU32(state, NoHit),
+	                                     Emit::ConstantU32(state, NoDistance));
+	const auto run_query = [&](uint32_t position, uint32_t query) {
+		const auto header = Emit::PackU64(state, Emit::Unary(state, spv::OpLoad, u32, lane_word(position)),
+		                                  Emit::Unary(state, spv::OpLoad, u32, lane_word(position + 1)));
+		const auto chosen = Rq::PickContext(state, Emit::ConstantBool(state, true), context, header, Entries);
+		const auto found  = Emit::Binary(state, spv::OpINotEqual, boolean, chosen, Emit::ConstantU64(state, 0));
+		return Emit::EmitValueOrDefaultIfCondition(state, found, result_type, absent, [&] {
+			const auto tlas      = Rq::LoadAddressU64(state, Rq::AddressPlus(state, chosen, Rq::ContextTlas));
+			const auto structure = Emit::Unary(state, spv::OpConvertUToAccelerationStructureKHR,
+			                                   builder.Type(spv::OpTypeAccelerationStructureKHR), tlas);
+			const auto zero      = Emit::ConstantF32Value(state, 0.0f);
+			const auto origin    = builder.AllocateId();
+			builder.AddFunction(spv::OpCompositeConstruct, vec3, origin, zero, zero, zero);
+			const auto direction = builder.AllocateId();
+			builder.AddFunction(spv::OpCompositeConstruct, vec3, direction, zero, zero, Emit::ConstantF32Value(state, 1.0f));
+			builder.AddFunction(spv::OpRayQueryInitializeKHR, query, structure, Emit::ConstantU32(state, spv::RayFlagsOpaqueKHRMask),
+			                    Emit::ConstantU32(state, 0xffu), origin, range_start, direction, range_end);
+			const auto proceed = builder.AllocateId();
+			builder.AddFunction(spv::OpRayQueryProceedKHR, boolean, proceed, query);
+			const auto type = builder.AllocateId();
+			builder.AddFunction(spv::OpRayQueryGetIntersectionTypeKHR, u32, type, query, Emit::ConstantU32(state, 1));
+			const auto hit = Emit::Binary(state, spv::OpINotEqual, boolean, type, Emit::ConstantU32(state, 0));
+			return Emit::EmitValueOrDefaultIfCondition(state, hit, result_type, no_hit, [&] {
+				const auto custom = builder.AllocateId();
+				builder.AddFunction(spv::OpRayQueryGetIntersectionInstanceCustomIndexKHR, Emit::TypeI32(state), custom, query,
+				                    Emit::ConstantU32(state, 1));
+				const auto distance = builder.AllocateId();
+				builder.AddFunction(spv::OpRayQueryGetIntersectionTKHR, f32, distance, query, Emit::ConstantU32(state, 1));
+				const auto result = builder.AllocateId();
+				builder.AddFunction(spv::OpCompositeConstruct, result_type, result,
+				                    Emit::Unary(state, spv::OpBitcast, u32, custom), Emit::Unary(state, spv::OpBitcast, u32, distance));
+				return result;
+			});
+		});
+	};
+	for (uint32_t at = 0; at < queries.size(); at++) {
+		const auto result   = run_query(at * 2, queries[at]);
+		const auto identity = builder.AllocateId();
+		const auto distance = builder.AllocateId();
+		builder.AddFunction(spv::OpCompositeExtract, u32, identity, result, 0u);
+		builder.AddFunction(spv::OpCompositeExtract, u32, distance, result, 1u);
+		builder.AddFunction(spv::OpStore, lane_word(6 + at * 2), identity);
+		builder.AddFunction(spv::OpStore, lane_word(7 + at * 2), distance);
+	}
 	builder.AddFunction(spv::OpReturn);
 	builder.AddFunction(spv::OpFunctionEnd);
 	auto                 words = builder.Build();
+	uint32_t             native_queries = 0;
+	for (size_t at = 5; at < words.size();) {
+		const auto count = words[at] >> 16u;
+		Require(count != 0 && at + count <= words.size(), "the context pick program has a malformed SPIR-V instruction");
+		if ((words[at] & 0xffffu) == spv::OpRayQueryInitializeKHR) native_queries++;
+		at += count;
+	}
+	Require(native_queries == 2, "the context pick program does not contain both native ray queries");
 	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
 	std::string          messages;
 	tools.SetMessageConsumer([&messages](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
@@ -376,6 +411,15 @@ vk::AccelerationStructureInstanceKHR Instance(uint64_t blas, float depth, uint32
 	return instance;
 }
 
+struct QueryCase {
+	uint64_t                first;
+	uint64_t                second;
+	float                   min_distance;
+	float                   max_distance;
+	std::array<uint32_t, 2> expected;
+	std::array<uint32_t, 2> swapped;
+};
+
 void Run(const Gpu& gpu) {
 	const auto words = BuildModule();
 
@@ -398,9 +442,10 @@ void Run(const Gpu& gpu) {
 	vk::CommandBufferAllocateInfo command_info;
 	command_info.commandPool        = command_pool;
 	command_info.level              = vk::CommandBufferLevel::ePrimary;
-	command_info.commandBufferCount = 1;
-	vk::CommandBuffer command;
-	Checked(gpu.device.allocateCommandBuffers(&command_info, &command), "command buffer allocation");
+	command_info.commandBufferCount = 2;
+	std::array<vk::CommandBuffer, 2> commands;
+	Checked(gpu.device.allocateCommandBuffers(&command_info, commands.data()), "command buffer allocation");
+	auto command = commands[0];
 	vk::CommandBufferBeginInfo begin;
 	begin.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 	Checked(command.begin(begin), "command buffer begin");
@@ -433,12 +478,26 @@ void Run(const Gpu& gpu) {
 	auto* values = static_cast<uint32_t*>(data.mapped);
 	values[0]    = static_cast<uint32_t>(table.address);
 	values[1]    = static_cast<uint32_t>(table.address >> 32u);
-	const std::array<uint64_t, 4> headers {HeaderA, HeaderB, HeaderStale, HeaderNone};
+	const std::array<QueryCase, 8> cases {{
+	    {HeaderA, HeaderB, 0.001f, 3.0f, {IndexA, IndexB}, {IndexB, IndexA}},
+	    {HeaderA, HeaderB, 0.001f, 1.5f, {IndexA, NoHit}, {NoHit, IndexA}},
+	    {HeaderA, HeaderB, 1.5f, 3.0f, {NoHit, IndexB}, {IndexB, NoHit}},
+	    {HeaderA, HeaderB, 2.5f, 3.0f, {NoHit, NoHit}, {NoHit, NoHit}},
+	    {HeaderA, HeaderA, 0.001f, 3.0f, {IndexA, IndexA}, {IndexB, IndexB}},
+	    {HeaderB, HeaderB, 0.001f, 3.0f, {IndexB, IndexB}, {IndexA, IndexA}},
+	    {HeaderStale, HeaderA, 0.001f, 3.0f, {Miss, IndexA}, {Miss, IndexB}},
+	    {HeaderNone, HeaderB, 0.001f, 3.0f, {Miss, IndexB}, {Miss, IndexA}},
+	}};
 	for (uint32_t lane = 0; lane < Lanes; lane++) {
-		const auto header                           = headers[lane % headers.size()];
-		values[LaneBase + lane * LaneWords + 0]     = static_cast<uint32_t>(header);
-		values[LaneBase + lane * LaneWords + 1]     = static_cast<uint32_t>(header >> 32u);
-		values[LaneBase + lane * LaneWords + 2]     = 0x12345678u;
+		const auto& test_case = cases[lane % cases.size()];
+		const auto  base      = LaneBase + lane * LaneWords;
+		values[base + 0]     = static_cast<uint32_t>(test_case.first);
+		values[base + 1]     = static_cast<uint32_t>(test_case.first >> 32u);
+		values[base + 2]     = static_cast<uint32_t>(test_case.second);
+		values[base + 3]     = static_cast<uint32_t>(test_case.second >> 32u);
+		values[base + 4]     = std::bit_cast<uint32_t>(test_case.min_distance);
+		values[base + 5]     = std::bit_cast<uint32_t>(test_case.max_distance);
+		for (uint32_t offset = 6; offset < LaneWords; offset++) values[base + offset] = 0x12345678u;
 	}
 
 	const vk::DescriptorSetLayoutBinding binding {0u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute, nullptr};
@@ -497,15 +556,51 @@ void Run(const Gpu& gpu) {
 	Checked(gpu.queue.submit(1, &submit, nullptr), "submission");
 	Checked(gpu.queue.waitIdle(), "queue wait");
 
-	const std::array<uint32_t, 4> expected {IndexA, IndexB, Miss, Miss};
-	const std::array<const char*, 4> what {"a walk on tree A hits tree A, not the later entry with the same header",
-	                                       "a walk on tree B hits tree B", "a walk never picks an entry that is not valid",
-	                                       "a walk whose tree has no entry picks none"};
-	for (uint32_t lane = 0; lane < Lanes; lane++) {
-		const auto got = values[LaneBase + lane * LaneWords + 2];
-		const auto at  = lane % expected.size();
-		Check(got == expected[at], std::string(what[at]) + " (lane " + std::to_string(lane) + ": " + std::to_string(got) + ")");
-	}
+	const auto verify = [&](bool swapped) {
+		uint32_t changed = 0;
+		for (uint32_t lane = 0; lane < Lanes; lane++) {
+			const auto& test_case = cases[lane % cases.size()];
+			const auto  base      = LaneBase + lane * LaneWords;
+			for (uint32_t at = 0; at < 2; at++) {
+				const auto expected = swapped ? test_case.swapped[at] : test_case.expected[at];
+				const auto got      = values[base + 6 + at * 2];
+				const auto distance = values[base + 7 + at * 2];
+				const auto where    = std::string(swapped ? "swapped" : "normal") + " lane " + std::to_string(lane) +
+				                   " query " + std::to_string(at);
+				Check(got == expected, where + " identity: expected " + std::to_string(expected) + ", got " + std::to_string(got));
+				if (swapped && got != test_case.expected[at]) changed++;
+				if (expected == IndexA || expected == IndexB) {
+					const auto actual = std::bit_cast<float>(distance);
+					const auto wanted = expected == IndexA ? 1.0f : 2.0f;
+					Check(std::isfinite(actual) && std::fabs(actual - wanted) <= 0.001f,
+					      where + " distance: expected " + std::to_string(wanted) + ", got " + std::to_string(actual));
+				} else {
+					Check(distance == NoDistance, where + " missing-hit distance was written");
+				}
+			}
+		}
+		if (swapped) Check(changed != 0, "swapping the two TLAS bindings did not change any query result");
+	};
+	verify(false);
+	WriteEntry(bytes, 0, HeaderA, tlases[1].address, 1);
+	WriteEntry(bytes, 1, HeaderB, tlases[0].address, 1);
+	auto second = commands[1];
+	Checked(second.begin(begin), "second command buffer begin");
+	vk::MemoryBarrier host_barrier;
+	host_barrier.srcAccessMask = vk::AccessFlagBits::eHostWrite;
+	host_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+	second.pipelineBarrier(vk::PipelineStageFlagBits::eHost, vk::PipelineStageFlagBits::eComputeShader, {}, 1, &host_barrier, 0,
+	                       nullptr, 0, nullptr);
+	second.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
+	second.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 0, 1, &set, 0, nullptr);
+	second.dispatch(1, 1, 1);
+	second.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0,
+	                       nullptr, 0, nullptr);
+	Checked(second.end(), "second command buffer end");
+	submit.pCommandBuffers = &second;
+	Checked(gpu.queue.submit(1, &submit, nullptr), "second submission");
+	Checked(gpu.queue.waitIdle(), "second queue wait");
+	verify(true);
 
 	gpu.device.destroyPipeline(pipeline);
 	gpu.device.destroyShaderModule(module);
