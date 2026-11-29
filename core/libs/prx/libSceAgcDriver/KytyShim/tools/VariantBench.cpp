@@ -587,7 +587,8 @@ struct Composer {
 				}
 				if (std::ranges::none_of(entries, [&](const auto& entry) { return SameKind(entry, kind); })) entries.push_back(kind);
 				const auto capacity = form.table_capacity;
-				slots_wanted        = std::max(slots_wanted, capacity > 256u ? capacity / 2u + 1u : 0u);
+				const bool fixed    = capacity > 256u && capacity != IR::RuntimeTableCapacity;
+				slots_wanted        = std::max(slots_wanted, fixed ? capacity / 2u + 1u : 0u);
 				const auto extra    = root < extra_counts.size() ? extra_counts[root] : 0u;
 				slots_wanted        = std::max(slots_wanted, extra);
 			}
