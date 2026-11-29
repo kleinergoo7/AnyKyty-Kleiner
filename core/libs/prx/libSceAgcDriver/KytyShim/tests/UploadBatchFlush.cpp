@@ -113,6 +113,17 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 	auto& scheduler = renderer.GetCommandScheduler();
 	auto& buffers   = renderer.GetBufferCache();
 	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	struct Cleanup {
+		RenderContext& renderer;
+		CommandScheduler& scheduler;
+		uint64_t base;
+		~Cleanup() {
+			const auto last = scheduler.CurrentTick();
+			scheduler.Wait(last);
+			scheduler.WaitPriorityOperations(last);
+			renderer.UnmapMemory(base, RegionCount * Region);
+		}
+	} cleanup {renderer, scheduler, base};
 
 	if (Access::StagingSize(buffers) < 2 * Region) {
 		return "staging buffer is smaller than expected";
@@ -225,10 +236,6 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 		}
 	}
 
-	const auto last = scheduler.CurrentTick();
-	scheduler.Wait(last);
-	scheduler.WaitPriorityOperations(last);
-	(void)buffers.DropFreedRange(base, RegionCount * Region);
 	return nullptr;
 }
 
