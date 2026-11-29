@@ -80,7 +80,9 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp)
 	Writer header;
 	const auto profile = SpirvProfile(graphics);
 	const auto limit = graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	IoStoreHeader(header, stamp, profile, limit);
+	const auto subgroup_size = graphics.subgroup_size;
+	const auto compute_subgroup_size = graphics.ComputeHostSubgroupSize();
+	IoStoreHeader(header, stamp, profile, limit, subgroup_size, compute_subgroup_size);
 	return std::move(header.bytes);
 }
 

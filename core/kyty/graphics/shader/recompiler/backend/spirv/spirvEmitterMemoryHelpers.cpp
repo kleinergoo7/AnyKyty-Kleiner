@@ -223,6 +223,10 @@ void EmitMemoryBindings(EmitterState& state) {
 					return Binary(state, compare, TypeBool(state), value, ConstantU32(state, 0u));
 				};
 				state.memory_bounds[binding].structured = flag(IR::StructuredBufferBounds, spv::OpINotEqual);
+				const auto raw = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word,
+				                        ConstantU32(state, IR::ExactBufferBounds | IR::BufferStrideMask));
+				state.memory_bounds[binding].raw = Binary(state, spv::OpIEqual, TypeBool(state), raw,
+				                                          ConstantU32(state, IR::ExactBufferBounds));
 				if (state.profile.robust_buffer_access)
 					state.memory_bounds[binding].relaxed = flag(IR::ExactBufferBounds, spv::OpIEqual);
 			}
@@ -365,6 +369,7 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 		access.byte_offset = state.memory_byte_offsets[static_index];
 		access.length      = state.memory_byte_sizes[static_index];
 	}
+	access.byte_size = access.length;
 	const auto shift = static_cast<uint32_t>(&buffer - state.storage_buffers.data());
 	if (shift != 0u) {
 		access.length = Binary(state, spv::OpShiftRightLogical, TypeU32(state), access.length,

@@ -1,4 +1,4 @@
-kyty_shim_depth_target_alias	replays a capture through the Kyty renderer, whose device selection requires VK_EXT_image_view_min_lod and subgroups of 32 or 64: llvmpipe has no such extension and a subgroup size of 8
+kyty_shim_depth_target_alias	replays a capture through the Kyty renderer, whose device selection requires VK_EXT_image_view_min_lod: llvmpipe has no such extension
 kyty_shim_frame_capture_round_trip	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_restored_graphics_wait	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_buffer_null_range	same device requirement as kyty_shim_depth_target_alias
@@ -16,6 +16,7 @@ kyty_shim_rt_stats_cache_isolation	same device requirement as kyty_shim_depth_ta
 kyty_shim_bda_submission_sync	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_indexed_buffer_reads	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_bda_load_forms	same device requirement as kyty_shim_depth_target_alias
+kyty_shim_buffer_bounds_replay	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_bda_guest_miss_last_word	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_bda_guest_miss_store_then_read	same device requirement as kyty_shim_depth_target_alias
 kyty_shim_bda_pointer_chase	same device requirement as kyty_shim_depth_target_alias

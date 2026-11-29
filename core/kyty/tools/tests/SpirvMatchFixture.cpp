@@ -88,8 +88,11 @@ int main() {
 	const std::vector<uint32_t> missing{0x07230203, 0x00010000, 4, 5, 0};
 	const uint64_t stamp = 1;
 	const uint32_t shared_memory = 32768;
+	const uint32_t subgroup_size = 32;
+	const uint32_t compute_subgroup_size = 64;
 	Writer header;
-	IoStoreHeader(header, stamp, ShaderRecompiler::Spirv::DefaultProfile, shared_memory);
+	IoStoreHeader(header, stamp, ShaderRecompiler::Spirv::DefaultProfile, shared_memory,
+	              subgroup_size, compute_subgroup_size);
 	std::ofstream store("fixture.shaders", std::ios::binary);
 	Write(store, header.bytes);
 	WriteModule(store, 0x102, 0x201, ShaderType::Vertex, vertex, {});
@@ -124,7 +127,9 @@ int main() {
 	WriteModule<CommonWriter>(previous, 0x102, 0x201, ShaderType::Vertex, vertex, {});
 	WriteModule<CommonWriter>(previous, 0x101, 0x201, ShaderType::Vertex, vertex, {});
 	std::ofstream intermediate("intermediate.shaders", std::ios::binary);
-	Write(intermediate, header.bytes);
+	Writer intermediate_header;
+	IoAll(intermediate_header, stamp, ShaderRecompiler::Spirv::DefaultProfile, shared_memory);
+	Write(intermediate, intermediate_header.bytes);
 	WriteModule<CommonWriter>(intermediate, 0x102, 0x201, ShaderType::Vertex, vertex, {});
 	WriteModule<CommonWriter>(intermediate, 0x101, 0x201, ShaderType::Vertex, vertex, {});
 	intermediate.close();

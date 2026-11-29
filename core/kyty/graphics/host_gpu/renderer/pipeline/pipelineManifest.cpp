@@ -3342,7 +3342,7 @@ void PipelineCache::PrepareSamplerCandidatePlan(uint32_t index, std::span<const 
 	UnlockPrograms();
 	if (known) return;
 	ShaderRecompiler::CompileOptions options;
-	std::visit([&](const auto& info) { options = StageCompileOptions(info); }, input);
+	std::visit([&](const auto& info) { options = StageCompileOptions(info, m_graphics.subgroup_size); }, input);
 	const std::vector<uint32_t> user_data(record.user_data_count);
 	SetShaderCompileOptions(options, key.hash, user_data, {}, RayTracing::NativeTraversals(), {});
 	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
@@ -3750,7 +3750,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	const bool native = RayTracing::NativeTraversals() && !guest_traversal;
 	auto* compute = std::get_if<ShaderComputeInputInfo>(&input);
 	const auto key = ManifestProgramKey(record, guest_traversal, compute);
-	std::visit([&](const auto& info) { options = StageCompileOptions(info); }, input);
+	std::visit([&](const auto& info) { options = StageCompileOptions(info, m_graphics.subgroup_size); }, input);
 	SetShaderCompileOptions(options, key.hash, user_data, back_code, native,
 	                        {.generic_graphics = record.generic_graphics,
 	                         .runtime_buffers  = record.runtime_buffers,

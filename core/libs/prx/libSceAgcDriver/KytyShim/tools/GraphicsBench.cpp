@@ -50,7 +50,7 @@ std::string Refusal(const ManifestModule& module, const std::unordered_map<uint6
 		if (vertex->clip_space.enabled) vertex->clip_space.half_extent[0] = vertex->clip_space.half_extent[1] = 8192.0f;
 	}
 	Recompiler::CompileOptions options;
-	std::visit([&](const auto& info) { options = StageCompileOptions(info); }, copy.input);
+	std::visit([&](const auto& info) { options = StageCompileOptions(info, 0u); }, copy.input);
 	const std::vector<uint32_t> user_data(copy.user_data_count);
 	options.generic_graphics = true;
 	options.shader_hash      = module.ProgramHash();
@@ -98,8 +98,21 @@ int StoreStudy(const char* path, const std::vector<std::pair<uint64_t, uint64_t>
 	uint64_t               stamp = 0;
 	Recompiler::Spirv::Profile profile {};
 	uint32_t               limit = 0;
-	Store::IoStoreHeader(header, stamp, profile, limit);
-	if (!header.ok) {
+	uint32_t               subgroup_size = 0;
+	uint32_t               compute_subgroup_size = 0;
+	const auto starts_with_frame = [](std::span<const uint8_t> rest) {
+		uint32_t magic = 0;
+		if (rest.empty()) return true;
+		if (rest.size() < sizeof(Store::Frame) + sizeof(magic)) return false;
+		std::memcpy(&magic, rest.data() + sizeof(Store::Frame), sizeof(magic));
+		return magic == ZSTD_MAGICNUMBER;
+	};
+	Store::IoStoreHeader(header, stamp, profile, limit, subgroup_size, compute_subgroup_size);
+	if (!header.ok || subgroup_size == 0 || compute_subgroup_size == 0 || !starts_with_frame(header.bytes)) {
+		header = Recompiler::IR::Reader {std::span<const uint8_t>(bytes)};
+		IR::IoAll(header, stamp, profile, limit);
+	}
+	if (!header.ok || !starts_with_frame(header.bytes)) {
 		std::fprintf(stderr, "%s: unreadable store header\n", path);
 		return 3;
 	}

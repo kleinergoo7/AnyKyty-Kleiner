@@ -1540,7 +1540,7 @@ struct Bench {
 			return;
 		}
 		auto input = std::get<ShaderComputeInputInfo>(first.input);
-		auto options = StageCompileOptions(input);
+		auto options = StageCompileOptions(input, 0u);
 		const std::vector<uint32_t> user_data(first.user_data_count);
 		options.shader_hash                 = key.program;
 		options.user_data                   = user_data;
@@ -2015,7 +2015,7 @@ int SelfTest(uint32_t threads) {
 	code[TablesProgram]    = {SelfTestWords.begin(), SelfTestWords.end()};
 	code[HeapProgram]      = {SelfTestWords.begin(), SelfTestWords.end()};
 	code[TableOnlyProgram] = {SelfTestWords.begin(), SelfTestWords.end()};
-	auto options = StageCompileOptions(info);
+	auto options = StageCompileOptions(info, 0u);
 	const std::vector<uint32_t> zeros(16);
 	options.shader_hash        = TablesProgram;
 	options.user_data          = zeros;

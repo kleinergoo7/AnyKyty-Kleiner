@@ -194,6 +194,7 @@ struct EmitterState {
 	std::vector<uint32_t>                           memory_strides;
 	struct BufferBounds {
 		uint32_t structured = 0;
+		uint32_t raw = 0;
 		uint32_t relaxed = 0;
 		struct Records { uint32_t last, available; };
 		std::map<std::pair<uint32_t, uint32_t>, Records> records;
@@ -598,6 +599,7 @@ struct MemoryResourceAccess {
 	uint32_t              object_pointer   = 0;
 	uint32_t              descriptor_index = 0;
 	uint32_t              length           = 0;
+	uint32_t              byte_size        = 0;
 	uint32_t              byte_offset      = 0;
 	uint32_t              element_bits     = 32;
 	bool                  non_uniform      = false;

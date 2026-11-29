@@ -23,6 +23,7 @@ struct CompileOptions {
 	uint8_t*                    bvh_paths = nullptr;
 	ShaderType                  stage           = ShaderType::Compute;
 	uint32_t                    wave_size       = 64;
+	uint32_t                    host_subgroup_size = 0;
 	uint32_t                    user_data_base  = 0;
 	uint64_t                    shader_hash     = 0;
 	bool                        dump_ir                    = true;
