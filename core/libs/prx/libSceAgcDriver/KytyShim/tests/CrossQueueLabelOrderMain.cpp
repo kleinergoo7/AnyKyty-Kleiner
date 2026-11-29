@@ -2,8 +2,12 @@
 
 extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage);
 extern "C" int RunKytyRendererShutdownTest();
+extern "C" int RunKytyCpuKickTest();
 
 int main(int argc, char** argv) {
+	if (argc == 2 && std::string_view(argv[1]) == "cpu-kick") {
+		return RunKytyCpuKickTest();
+	}
 	if (argc == 2 && std::string_view(argv[1]) == "renderer-shutdown") {
 		return RunKytyRendererShutdownTest();
 	}

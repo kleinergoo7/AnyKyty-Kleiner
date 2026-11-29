@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <span>
@@ -272,6 +273,25 @@ void CommandScheduler::Flush() {
 	Flush(submit);
 }
 
+void CommandScheduler::RecordLabelWaitBarrier() {
+	EndRendering();
+	const auto tick = CurrentTick();
+	if (m_deferred && m_label_barrier_tick == tick &&
+	    m_label_barrier_position == m_stream.CommandCount()) {
+		return;
+	}
+
+	const vk::MemoryBarrier2 barrier {
+	    .srcStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+	    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+	    .dstStageMask = vk::PipelineStageFlagBits2::eAllCommands,
+	    .dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite,
+	};
+	Current().Handle().pipelineBarrier2({.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+	m_label_barrier_tick = tick;
+	m_label_barrier_position = m_stream.CommandCount();
+}
+
 void CommandScheduler::Flush(SubmitInfo& submit) {
 	KYTY_FRAME_STAGE(Flush);
 	Submit(submit);
@@ -365,7 +385,13 @@ void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation, 
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
                                               uint64_t address, uint64_t size) {
-	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size));
+	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, std::nullopt, true));
+}
+
+void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation, uint64_t address,
+                                       uint64_t size, uint64_t value, LabelProducer producer) {
+	EXIT_IF(size != sizeof(uint32_t) && size != sizeof(uint64_t));
+	QueuePriorityOperation(TrackGuestOperation(std::move(operation), address, size, value, true, producer));
 }
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
@@ -449,14 +475,16 @@ void CommandScheduler::DrainFlipCompletions() {
 
 Common::UniqueFunction<void>
 CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, uint64_t address,
-                                      uint64_t size) {
+                                      uint64_t size, std::optional<uint64_t> label, bool priority,
+                                      LabelProducer producer) {
 	EXIT_IF(!operation);
 	uint64_t id = 0;
 	{
 		Common::ScopedLock lock(m_guest_writes_mutex);
 		id = ++m_next_guest_write;
 		m_guest_writes.push_back(
-		    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size});
+		    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
+		     label, priority, producer});
 	}
 	return [this, id, operation = std::move(operation)]() mutable {
 		operation();
@@ -478,7 +506,8 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&&            
 		id = ++m_next_guest_write;
 		for (const auto& [address, size]: ranges) {
 			m_guest_writes.push_back(
-			    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size});
+			    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
+			     std::nullopt, true});
 		}
 	}
 	return [this, id, operation = std::move(operation)]() mutable {
@@ -513,6 +542,23 @@ uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
 
 bool CommandScheduler::HasPendingGuestOperations(uint64_t address, uint64_t size) {
 	return PendingGuestTick(address, size) != 0;
+}
+
+std::optional<CommandScheduler::PendingLabel> CommandScheduler::FindPendingLabel(uint64_t address,
+                                                                                uint32_t size) {
+	const auto end = address + size;
+	Common::ScopedLock lock(m_guest_writes_mutex);
+	std::optional<PendingLabel> result;
+	for (auto it = m_guest_writes.rbegin(); it != m_guest_writes.rend(); ++it) {
+		if (it->begin >= end || address >= it->end) continue;
+		if (!it->priority) return std::nullopt;
+		if (result) continue;
+		if (!it->label || it->begin > address || it->end < end) return std::nullopt;
+		uint64_t value = 0;
+		std::memcpy(&value, reinterpret_cast<const uint8_t*>(&*it->label) + (address - it->begin), size);
+		result = PendingLabel {it->tick, value, it->producer};
+	}
+	return result;
 }
 
 void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation) {
@@ -562,6 +608,16 @@ void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& ope
 bool CommandScheduler::HasPendingPriorityOperations() {
 	Common::ScopedLock lock(m_operation_mutex);
 	return !m_priority_operations.empty() || m_priority_active_tick != 0;
+}
+
+uint64_t CommandScheduler::OldestPriorityTick() {
+	Common::ScopedLock lock(m_operation_mutex);
+	const uint64_t queued = m_priority_operations.empty() ? UINT64_MAX : m_priority_operations.front().tick;
+	return m_priority_active_tick != 0 ? std::min(queued, m_priority_active_tick) : queued;
+}
+
+bool CommandScheduler::PriorityOperationsPendingThrough(uint64_t tick) {
+	return OldestPriorityTick() <= tick;
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {

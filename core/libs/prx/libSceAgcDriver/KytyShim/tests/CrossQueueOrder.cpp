@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -25,6 +26,9 @@ constexpr std::uint64_t GuestBase = 0x200800000;
 constexpr std::uint64_t Block = 0x10000;
 constexpr std::uint64_t CopyHeader = GuestBase + 0x100;
 constexpr std::uint64_t CopyCode = GuestBase + 0x800;
+constexpr std::uint64_t TableCopyHeader = GuestBase + 0x200;
+constexpr std::uint64_t TableCopyCode = GuestBase + 0xc00;
+constexpr std::uint64_t SourceTable = GuestBase + 0x2000;
 constexpr std::uint64_t Streams = GuestBase + 0x4000;
 constexpr std::uint64_t StreamBytes = 0x1000;
 constexpr std::size_t StreamLimit = 12;
@@ -66,6 +70,10 @@ constexpr std::array<std::uint32_t, 3> Heavy{1024, 1024, 512};
 
 constexpr std::array<std::uint32_t, 7> CopyWords{
     0x34020082, 0xe0301000, 0x80000201, 0xbf8c0000, 0xe0701000, 0x80010201, EndProgram,
+};
+constexpr std::array<std::uint32_t, 10> TableCopyWords{
+    0xf4080100, 0xfa000000, 0xbf8cc07f, 0x34020082, 0xe0301000, 0x80010201,
+    0xbf8c0000, 0xe0701000, 0x80020201, EndProgram,
 };
 
 using Words = std::vector<std::uint32_t>;
@@ -129,6 +137,10 @@ void dmaCopy(Words& words, std::uint64_t to, std::uint64_t from, std::uint32_t b
     append(words, 0x50, {1u << 31u, low(from), high(from), low(to), high(to), bytes});
 }
 
+void dmaFill(Words& words, std::uint64_t to, std::uint32_t value) {
+    append(words, 0x50, {(1u << 31u) | (2u << 29u) | (3u << 20u), value, 0u, low(to), high(to), sizeof(value)});
+}
+
 void computeIdle(Words& words) {
     append(words, 0x46, {ComputePartialFlush});
 }
@@ -162,6 +174,7 @@ std::vector<Stream> probe() {
 std::vector<Stream> waitsOnOtherQueue(std::uint32_t writer, std::uint32_t waiter) {
     Stream blocked{waiter, {}};
     wait(blocked.words, SharedLabel, WaitEqual, 1u);
+    dispatch(blocked.words, SharedLabel, DmaLabel, One);
     releaseClock(blocked.words, ClockObserved);
     dispatch(blocked.words, Middle, Output, One);
     auto work = measuredWork(writer, Middle);
@@ -195,8 +208,14 @@ std::vector<Stream> recycledLabel() {
     for (std::uint32_t round = 0; round < OwnRounds; ++round) {
         writeData(leader.words, OwnLabel, 0u);
         releaseValue(leader.words, OwnLabel, Published + round);
+        writeData(leader.words, OwnLabel + sizeof(std::uint32_t), Published + round);
         wait(leader.words, OwnLabel, WaitEqual, Published + round);
-        writeData(leader.words, OwnLabel, Recycled + round);
+        if ((round & 1u) == 0) {
+            writeData(leader.words, OwnLabel, Recycled + round);
+        } else {
+            dmaFill(leader.words, OwnLabel, Recycled + round);
+        }
+        wait(leader.words, OwnLabel, WaitEqual, Recycled + round);
     }
     releaseValue(leader.words, SharedLabel, 1u);
     return {follower, leader};
@@ -220,6 +239,48 @@ std::vector<Stream> dmaWait() {
     return {blocked, writer};
 }
 
+std::vector<Stream> shaderCounterWait() {
+    Stream reader{ComputeQueue, {}};
+    wait(reader.words, DmaLabel, WaitEqual, inputWords().front());
+    dispatch(reader.words, DmaLabel, Output, One);
+    Stream writer;
+    dispatch(writer.words, Input, DmaLabel, One);
+    return {reader, writer};
+}
+
+std::vector<Stream> condExecLabel() {
+    Stream stream;
+    releaseValue(stream.words, OwnLabel, 1);
+    append(stream.words, 0x22, {low(OwnLabel), high(OwnLabel), 0, 5});
+    writeData(stream.words, SharedLabel, Published);
+    releaseValue(stream.words, OwnLabel, 0);
+    append(stream.words, 0x22, {low(OwnLabel), high(OwnLabel), 0, 5});
+    writeData(stream.words, SharedLabel, Recycled);
+    writeData(stream.words, OwnLabel + sizeof(std::uint32_t), 1);
+    return {stream};
+}
+
+std::vector<Stream> labelDescriptorWrites() {
+    Stream stream;
+    releaseValue(stream.words, OwnLabel, Published);
+    wait(stream.words, OwnLabel, WaitEqual, Published);
+    writeData(stream.words, SourceTable, low(Input));
+    dmaFill(stream.words, SourceTable + sizeof(Sharp), low(Input));
+    append(stream.words, 0x76, {0x20c, static_cast<std::uint32_t>(TableCopyCode >> 8u),
+                                static_cast<std::uint32_t>(TableCopyCode >> 40u)});
+    append(stream.words, 0x76, {0x212, 0u});
+    append(stream.words, 0x76, {0x213, 12u << 1u});
+    append(stream.words, 0x76, {0x207, Lanes, 1u, 1u});
+    for (const auto& [table, destination] :
+         {std::pair{SourceTable, Output}, std::pair{SourceTable + sizeof(Sharp), Middle}}) {
+        const auto target = sharp(destination);
+        append(stream.words, 0x76, {0x240, low(table), high(table)});
+        append(stream.words, 0x76, {0x248, target[0], target[1], target[2], target[3]});
+        append(stream.words, 0x15, {1u, 1u, 1u, 0x41u});
+    }
+    return {stream};
+}
+
 template <typename T, std::size_t Extent>
 void write(std::span<std::byte> memory, std::uint64_t address, std::span<const T, Extent> items) {
     const auto offset = address - GuestBase;
@@ -229,7 +290,9 @@ void write(std::span<std::byte> memory, std::uint64_t address, std::span<const T
     std::memcpy(memory.data() + offset, items.data(), items.size_bytes());
 }
 
-void writeShader(std::span<std::byte> memory) {
+template <std::size_t Size>
+void writeShader(std::span<std::byte> memory, std::uint64_t headerAddress, std::uint64_t codeAddress,
+                 const std::array<std::uint32_t, Size>& words) {
     struct Header {
         Shader shader{};
         ShaderUserData user{};
@@ -238,19 +301,22 @@ void writeShader(std::span<std::byte> memory) {
     header.shader.file_header = 0x34333231;
     header.shader.version = 0x18;
     header.shader.header_size = sizeof(Header);
-    header.shader.shader_size = static_cast<std::uint32_t>(sizeof(CopyWords));
-    header.shader.code = reinterpret_cast<const void*>(CopyCode);
+    header.shader.shader_size = static_cast<std::uint32_t>(sizeof(words));
+    header.shader.code = reinterpret_cast<const void*>(codeAddress);
     header.shader.type = 0;
-    header.shader.user_data = reinterpret_cast<ShaderUserData*>(CopyHeader + offsetof(Header, user));
-    write(memory, CopyHeader, std::span<const Header>(&header, 1));
-    write(memory, CopyCode, std::span(CopyWords));
+    header.shader.user_data = reinterpret_cast<ShaderUserData*>(headerAddress + offsetof(Header, user));
+    write(memory, headerAddress, std::span<const Header>(&header, 1));
+    write(memory, codeAddress, std::span(words));
 }
 
 void makeCapture(const std::filesystem::path& path, const std::vector<Stream>& streams) {
     using AgcDriver::FrameCallKind;
     if (streams.size() > StreamLimit) throw std::runtime_error("too many command streams for the fixture");
     auto memory = std::vector<std::byte>(GuestBytes);
-    writeShader(memory);
+    writeShader(memory, CopyHeader, CopyCode, CopyWords);
+    writeShader(memory, TableCopyHeader, TableCopyCode, TableCopyWords);
+    const std::array tables{sharp(Scratch), sharp(Scratch)};
+    write(memory, SourceTable, std::span(tables));
     for (std::size_t index = 0; index < streams.size(); ++index) {
         if (streams[index].words.size() * sizeof(std::uint32_t) > StreamBytes) {
             throw std::runtime_error("a command stream is larger than its fixture slot");
@@ -275,6 +341,7 @@ void makeCapture(const std::filesystem::path& path, const std::vector<Stream>& s
         writer.WriteCall(call);
     };
     emit({.kind = FrameCallKind::RegisterShader, .address = CopyHeader});
+    emit({.kind = FrameCallKind::RegisterShader, .address = TableCopyHeader});
     emit({.kind = FrameCallKind::RegisterVideoOutput, .values = {7}});
     emit({.kind = FrameCallKind::DisplayBuffer, .address = Display,
           .values = {0, 0x8000000022000000ull, Width, Height, 0, 0, 0, 0, 0}});
@@ -287,7 +354,7 @@ void makeCapture(const std::filesystem::path& path, const std::vector<Stream>& s
     emit({.kind = FrameCallKind::End, .accepted = 2});
     writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
                   "\"start_boundary\":1,\"frames\":1,\"calls\":" + std::to_string(streams.size() + 1) +
-                  ",\"prologue_calls\":3,\"ranges\":1,\"snapshot_bytes\":" + std::to_string(snapshot) +
+                  ",\"prologue_calls\":4,\"ranges\":1,\"snapshot_bytes\":" + std::to_string(snapshot) +
                   ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
 }
 
@@ -409,6 +476,9 @@ Verdict dataVerdict(const Replay& result) {
         return {1, "the waiting queue ran before the work its label closes: output[0]=" + hex(result.output[0]) +
                        ", expected " + hex(inputWords()[0])};
     }
+    if (result.dma[0] != 1u) {
+        return {1, "the waiting queue's shader read a stale label: " + hex(result.dma[0])};
+    }
     return {0, "the waiting queue read the finished work"};
 }
 
@@ -477,6 +547,30 @@ int main(int argc, char** argv) {
         } else if (scenario == "dma_wait") {
             streams = dmaWait();
             judge = dmaVerdict;
+        } else if (scenario == "shader_counter_wait") {
+            streams = shaderCounterWait();
+            judge = [](const Replay& result) -> Verdict {
+                return result.output == inputWords() ? Verdict{0, "the wait observed the shader store"}
+                                                     : Verdict{1, "the wait missed the shader store"};
+            };
+        } else if (scenario == "cond_exec_label") {
+            streams = condExecLabel();
+            judge = [](const Replay& result) -> Verdict {
+                return result.labels[1] == 1 && result.labels[2] == Published
+                           ? Verdict{0, "both decisions used the ordered label"}
+                           : Verdict{1, "a conditional packet used a stale label"};
+            };
+        } else if (scenario == "label_descriptor_writes") {
+            streams = labelDescriptorWrites();
+            judge = [](const Replay& result) -> Verdict {
+                const auto expected = inputWords();
+                const bool writeDataPassed = result.output == expected;
+                const bool dmaPassed = result.middle == expected;
+                if (!writeDataPassed && !dmaPassed) return {1, "stale descriptors after WRITE_DATA and DMA_DATA"};
+                if (!writeDataPassed) return {1, "stale descriptor after WRITE_DATA"};
+                if (!dmaPassed) return {1, "stale descriptor after DMA_DATA"};
+                return {0, "both dispatches read the updated descriptors"};
+            };
         } else {
             throw std::runtime_error("unknown scenario: " + std::string(scenario));
         }

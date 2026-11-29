@@ -63,6 +63,9 @@ struct GpuDispatchArgs {
 	ComputeDispatchOrigin origin;
 };
 
+enum class GpuWriteSource : uint8_t { Other, ReleaseMem, WriteData, DmaData, Clock };
+enum class GuestMemoryEffects : uint8_t { Unknown, Tracked };
+
 struct GpuGuestWrite {
 	uint64_t        address     = 0;
 	const uint32_t* data        = nullptr;
@@ -94,6 +97,7 @@ struct GpuOperation {
 	bool guest_sync = true;
 	bool clean = false;
 	bool stream_in_place = false;
+	GuestMemoryEffects memory_effects = GuestMemoryEffects::Unknown;
 	const void*     table_ticket   = nullptr;
 	uint64_t        scout_sequence = 0;
 	union {

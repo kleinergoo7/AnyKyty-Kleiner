@@ -304,6 +304,8 @@ public:
 	void               RunGarbageCollector();
 	void               PaceGuestMirror();
 	void CommitWriteTicks();
+	void NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick);
+	void MaterializeWaitLabels(uint64_t address, uint64_t bytes);
 	void CompareWaitLabel(uint64_t address, uint32_t bytes, uint64_t reference, uint64_t mask, uint32_t function,
 	                      Buffer& result);
 	[[nodiscard]] bool TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t size);
@@ -393,7 +395,12 @@ private:
 	void FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size);
 	void WaitReadbackQueueCopies();
 	void DrainHostCopies();
+	void WriteWaitLabel(uint64_t address, uint32_t value);
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
+		if (!m_wait_labels.empty()) {
+			m_wait_labels.erase(m_wait_labels.lower_bound(vaddr & ~uint64_t {3}),
+			                    m_wait_labels.lower_bound(vaddr + size));
+		}
 		if (m_trace_writers && size != 0) {
 			auto& [shader, immediate] = *m_trace_writers;
 			const bool from_shader = writer == HeapWriteSource::Shader;
@@ -436,6 +443,7 @@ private:
 	std::vector<uint32_t>                             m_residency_words;
 	Buffer                                            m_null_buffer;
 	RangeSet                                          m_gpu_modified_ranges;
+	std::map<uint64_t, uint64_t> m_wait_labels;
 	struct TraceWriters {
 		RangeSet shader;
 		RangeSet immediate;

@@ -25,6 +25,7 @@
 #include <semaphore>
 #include <span>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 using namespace Libs::Graphics;
@@ -307,6 +308,53 @@ const char* ProbeBufferWriteCoverage(GraphicContext& graphics) {
 	return ProbeBufferWriteCoverageCase(graphics, true);
 }
 
+const char* ProbeCpuKick(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	constexpr int CpuReadWrite = 0x03;
+	constexpr uint32_t Signal = 1;
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, Page, CpuReadWrite, 0) == 0 && guest != nullptr,
+	        "could not map CPU label backing");
+	auto* words = static_cast<volatile uint32_t*>(guest);
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	const auto low = [](uint64_t value) { return static_cast<uint32_t>(value); };
+	const auto high = [](uint64_t value) { return static_cast<uint32_t>(value >> 32u); };
+	const std::array<uint32_t, 12> blocked {
+	    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x13, low(address), high(address), Signal, UINT32_MAX, 0,
+	    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(address + 4), high(address + 4), Signal,
+	};
+	const std::array<uint32_t, 8> independent {
+	    KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x528, (1u << 29u) | (3u << 24u),
+	    low(address + 8), high(address + 8), Signal, 0, 0,
+	};
+	bool isolated = false;
+	bool resumed = false;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		gpu.Submit(blocked);
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		gpu.SubmitCompute(0x20, independent);
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		while (words[2] == 0 && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		isolated = words[2] == Signal && words[1] == 0;
+		if (!isolated) {
+			std::fprintf(stderr, "before CPU signal: blocked marker=%u, independent marker=%u\n",
+			             static_cast<uint32_t>(words[1]), static_cast<uint32_t>(words[2]));
+		}
+		words[0] = Signal;
+		gpu.WaitForIdle();
+		renderer.ShutdownGpu();
+		resumed = words[1] == Signal;
+	}
+	Require(sceKernelMunmap(address, Page) == 0, "could not unmap CPU label backing");
+	if (!isolated) return "the CPU wait did not isolate the other queue";
+	return resumed ? nullptr : "the CPU write did not resume the blocked queue";
+}
+
 const char* ProbeRendererShutdown(GraphicContext& graphics) {
 	struct Completion {
 		std::binary_semaphore host_submit {0};
@@ -380,4 +428,8 @@ extern "C" int RunKytyCrossQueueLabelOrderTest(bool buffer_write_coverage) {
 
 extern "C" int RunKytyRendererShutdownTest() {
 	return RunProbe("kyty_shim_renderer_shutdown", ProbeRendererShutdown);
+}
+
+extern "C" int RunKytyCpuKickTest() {
+	return RunProbe("kyty_shim_cross_queue_cpu_kick", ProbeCpuKick);
 }
