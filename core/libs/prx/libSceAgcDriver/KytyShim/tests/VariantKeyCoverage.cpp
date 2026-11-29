@@ -146,7 +146,7 @@ bool ReadTable(void*, uint64_t address, std::span<uint32_t> values) {
 	return true;
 }
 
-IR::ResourcePlan CandidatePlan(ShaderType stage) {
+IR::ResourcePlan CandidatePlan(ShaderType stage, uint32_t entries = TableEntries) {
 	IR::ResourcePlan plan;
 	plan.stage                      = stage;
 	plan.resource_tracking_complete = true;
@@ -162,7 +162,7 @@ IR::ResourcePlan CandidatePlan(ShaderType stage) {
 	IR::DescriptorSource          chosen;
 	chosen.dword_count         = 8u;
 	chosen.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
-	    .table_maximum = TableEntries - 1u,
+	    .table_maximum = entries - 1u,
 	    .table_source  = 0u,
 	    .table_offset  = 0u,
 	    .table_stride  = 32u,
@@ -1005,6 +1005,20 @@ int main() {
 		}
 		Check(!IR::CanRebindComputeImages(plan, heap_spec, huge_dense),
 		      "heap compute dispatch refuses dense fallback above 256 slots");
+	}
+
+	{
+		const auto plan = CandidatePlan(ShaderType::Compute, 257u);
+		TableHeap heap;
+		heap.kinds.push_back(TextureAt(TextureAddress(0), false));
+		const IR::SrtRuntime runtime {.read_specialization_memory = ReadTable, .image_heap = &heap};
+		const auto recorded = Choose(CandidatePlan(ShaderType::Compute), {});
+		const std::array<const IR::ResourceSpecialization*, 1> known {&recorded.specialization};
+		IR::ResourceSnapshot snapshot;
+		IR::ResourceSpecialization fallback;
+		Check(IR::MaterializeFallbackResources(plan, runtime, snapshot, fallback, known) &&
+		          !fallback.images.empty() && fallback.images.front().heap,
+		      "a large table keeps the heap even if a dense layout was recorded");
 	}
 
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());

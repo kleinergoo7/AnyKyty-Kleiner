@@ -1079,7 +1079,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			const auto count = table_size >= first + 4u
 			    ? std::min((table_size - first - 4u) / step + 1u, domain)
 			    : 0u;
-			const bool avoid_heap = (t_fallback_forms && count <= MaxFallbackDenseImages) || forced_slots != 0u;
+			const bool large_fallback = t_fallback_forms &&
+			    (count * child_count > MaxFallbackDenseImages || forced_slots > MaxFallbackDenseImages);
+			const bool avoid_heap = !large_fallback && (t_fallback_forms || forced_slots != 0u);
 			descriptors[resource_index] = {.dword_count = dword_count};
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
