@@ -153,6 +153,8 @@ void FlushRecordBlocks(std::vector<uint32_t>& flattened_srt) {
 
 constexpr size_t MinIndirectMappingCapacity = 8u;
 constexpr uint64_t MaxRecordTableElements = uint64_t {1} << 21u;
+constexpr uint64_t MaxFallbackDenseImages = 256u;
+constexpr uint64_t MaxFallbackSampledImages = 262144u;
 std::atomic<size_t> g_compute_indirect_keys {MinIndirectMappingCapacity};
 std::atomic<size_t> g_compute_indirect_images {1u};
 std::atomic<bool> g_stable_indirect_layouts {false};
@@ -847,7 +849,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		bool heap_list = false;
 		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 			const auto& image = program.info.images[resource_index];
-			heap_list = !t_fallback_forms && runtime.image_heap != nullptr && dword_count == 8u &&
+			heap_list = runtime.image_heap != nullptr && dword_count == 8u &&
 			            image.resource_class == ImageResourceClass::Sampled &&
 			            image.mip_mode != ImageMipMode::Dynamic;
 		}
@@ -912,7 +914,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		}
 		ImageHeapView heap_view;
 		if (heap_list) {
-			heap_list = runtime.image_heap->AcquireList(
+			const bool avoid_heap = t_fallback_forms && heap_values.size() <= MaxFallbackDenseImages;
+			heap_list = !avoid_heap && runtime.image_heap->AcquireList(
 			    {.owner = &program, .resource = resource_index,
 			     .root = &program.info.images[resource_index], .values = heap_values},
 			    heap_view);
@@ -1066,7 +1069,6 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				forced_slots = ForcedSlots(resource_index);
 			}
-			const bool avoid_heap = t_fallback_forms || forced_slots != 0u;
 			const uint64_t step = indexed_pointer ? table.Stride()
 			    : indirect.table_maximum ? indirect.table_stride
 			    : affine ? std::max(uint64_t {1} << std::countr_zero(indirect.table_stride), uint64_t {4})
@@ -1079,6 +1081,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			const auto count = table_size >= first + 4u
 			    ? std::min((table_size - first - 4u) / step + 1u, domain)
 			    : 0u;
+			const bool large_fallback = t_fallback_forms &&
+			    (count * child_count > MaxFallbackDenseImages || forced_slots > MaxFallbackDenseImages);
+			const bool avoid_heap = !large_fallback && (t_fallback_forms || forced_slots != 0u);
 			descriptors[resource_index] = {.dword_count = dword_count};
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
@@ -3332,7 +3337,8 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
                                          [[maybe_unused]] const ResourceSnapshot* original = nullptr,
                                          [[maybe_unused]] const ResourceSpecialization* natural = nullptr,
                                          const ResourceSpecialization* fixed_layout = nullptr,
-                                         [[maybe_unused]] uint32_t* unavailable_heap = nullptr) {
+                                         [[maybe_unused]] uint32_t* unavailable_heap = nullptr,
+                                         [[maybe_unused]] bool prefer_heap_tables = false) {
 	t_indirect_buffer_failure = false;
 	t_indirect_sampler_failure = false;
 	t_record_blocks.clear();
@@ -3658,7 +3664,8 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		if (!WalkedDescriptor(program, indirect.table_source, table)) {
 			return false;
 		}
-		const bool use_table = t_fallback_forms || (i < views.size() && views[i].table_capacity != 0);
+		const bool use_table = (t_fallback_forms && !prefer_heap_tables) ||
+		                       (i < views.size() && views[i].table_capacity != 0);
 		const ImageTableSnapshot* captured = nullptr;
 		if (natural != nullptr && original != nullptr && i < views.size() && views[i].heap &&
 		    natural->images[i].table < original->image_tables.size()) {
@@ -3844,7 +3851,7 @@ static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
 	return slots;
 }
 
-static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecialization& shape,
+static bool WidenFallbackTables(const ResourcePlan& program, ResourceSpecialization& shape,
                                 std::span<const ResourceSpecialization* const> known) {
 	const bool runtime_tables = RuntimeImageTableLimit() != 0u;
 	const auto roots = std::min(program.info.images.size(), shape.images.size());
@@ -3867,39 +3874,55 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 		auto& [own, recorded] = capacities[image.table];
 		own                   = std::max(own, image.table_capacity);
 		for (const auto* other: known) {
-			if (other != nullptr && root < other->images.size()) recorded = std::max(recorded, other->images[root].table_capacity);
+			if (other != nullptr && root < other->images.size() && fixed(other->images[root]))
+				recorded = std::max(recorded, other->images[root].table_capacity);
 		}
 	}
-	if (capacities.empty()) return;
-	const auto capacity = [&](uint32_t table, uint32_t factor) {
+	if (capacities.empty()) return true;
+	const auto capacity = [&](uint32_t table, uint32_t factor, bool use_recorded) {
 		const auto& [own, recorded] = capacities[table];
-		if (factor == 0u && std::max(own, recorded) >= MaxIndirectDescriptorProbes / 2u) return MaxIndirectDescriptorProbes;
-		return static_cast<uint32_t>(std::min<uint64_t>(
-		    std::max<uint64_t>(uint64_t {own} * (factor == 0u ? 2u : factor), recorded), MaxIndirectDescriptorProbes));
+		const uint64_t scaled       = uint64_t {own} * (factor == 0u ? 2u : factor);
+		const uint64_t base         = use_recorded ? std::max<uint64_t>(scaled, recorded) : scaled;
+		if (factor == 0u && base >= MaxIndirectDescriptorProbes / 2u) return MaxIndirectDescriptorProbes;
+		return static_cast<uint32_t>(std::min<uint64_t>(base, MaxIndirectDescriptorProbes));
 	};
-	const auto sampled = [&](uint32_t factor) {
-		uint64_t total = shape.images.size();
-		std::set<std::tuple<uint32_t, Decoder::ImageDimension, bool, Prospero::TextureNumericClass, bool, ImageResourceClass, bool>>
-		    bindings;
-		for (uint32_t root = 0; root < roots; ++root) {
-			const auto& image    = shape.images[root];
-			const auto& resource = program.info.images[root];
-			if (!fixed(image) ||
-			    !bindings
-			         .emplace(image.table, image.dimension, image.cube, image.numeric_class, image.skip_degamma,
-			                  resource.resource_class, resource.depth_compare)
-			         .second) {
-				continue;
-			}
-			total += capacity(image.table, factor);
-		}
+	uint64_t direct = 0u;
+	std::set<std::tuple<uint32_t, DescriptorBindingKind, bool>> bindings;
+	for (uint32_t index = 0; index < shape.images.size(); ++index) {
+		const auto& image = shape.images[index];
+		const auto root = index < roots ? index : image.indirect_root;
+		if (root >= roots || program.info.images[root].resource_class != ImageResourceClass::Sampled ||
+		    image.heap || image.fmask) continue;
+		direct += image.mip_count;
+		if (!fixed(image)) continue;
+		auto resource = program.info.images[root];
+		resource.dimension = image.dimension;
+		resource.cube = image.cube;
+		resource.numeric_class = image.numeric_class;
+		const auto kind = DescriptorBindingForImage(resource);
+		if (!kind.has_value()) return false;
+		bindings.emplace(image.table, *kind, image.skip_degamma);
+	}
+	const auto sampled = [&](uint32_t factor, bool use_recorded) {
+		uint64_t total = direct;
+		for (const auto& binding: bindings) total += capacity(std::get<0>(binding), factor, use_recorded);
 		return total;
 	};
-	const uint32_t factor = sampled(0u) <= Budget ? 0u : sampled(2u) <= Budget ? 2u : 1u;
+	uint32_t factor = 1u;
+	bool use_recorded = true;
+	if (sampled(0u, true) <= Budget) {
+		factor = 0u;
+	} else if (sampled(2u, true) <= Budget) {
+		factor = 2u;
+	} else if (sampled(1u, true) > MaxFallbackSampledImages) {
+		use_recorded = false;
+		if (sampled(1u, false) > MaxFallbackSampledImages) return false;
+	}
 	for (uint32_t root = 0; root < roots; ++root) {
 		auto& image = shape.images[root];
-		if (fixed(image)) image.table_capacity = capacity(image.table, factor);
+		if (fixed(image)) image.table_capacity = capacity(image.table, factor, use_recorded);
 	}
+	return true;
 }
 
 static uint32_t BankKind(Prospero::TextureNumericClass numeric, bool cube) {
@@ -3990,7 +4013,19 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 	const FallbackForms fallback(slots);
 	auto fallback_runtime = runtime;
 	fallback_runtime.runtime_stride = true;
-	const bool ok = MaterializeResourcesForViews(program, fallback_runtime, snapshot, specialization, {});
+	bool ok = MaterializeResourcesForViews(program, fallback_runtime, snapshot, specialization, {});
+	if (ok && !WidenFallbackTables(program, specialization, known)) {
+		ResourceSnapshot       retry;
+		ResourceSpecialization retry_shape;
+		ok = RuntimeImageTableLimit() == 0u &&
+		     MaterializeResourcesForViews(program, fallback_runtime, retry, retry_shape, {}, nullptr, nullptr,
+		                                  nullptr, nullptr, true) &&
+		     WidenFallbackTables(program, retry_shape, known);
+		if (ok) {
+			snapshot       = std::move(retry);
+			specialization = std::move(retry_shape);
+		}
+	}
 	if (ok) {
 		for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
 #if defined(ANYPS5_KYTY)
@@ -4000,7 +4035,6 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 #endif
 		}
 		ReadTableMappingsAtRunTime(specialization, &snapshot);
-		WidenFallbackTables(program, specialization, known);
 		BankDirectImages(program, snapshot, specialization);
 	}
 	t_indirect_buffer_failure  = buffer_failure;
@@ -5291,15 +5325,35 @@ bool RebindComputeImages(const ResourcePlan& program, const SrtRuntime& runtime,
 	return true;
 }
 
+static bool OversizedDenseRebind(const ResourcePlan& program, const ResourceSpecialization& live,
+                                 const ResourceSpecialization& target) {
+	const auto roots = program.info.images.size();
+	if (target.images.size() <= roots + MaxFallbackDenseImages) return false;
+	const auto children = std::span(target.images).subspan(roots);
+	for (uint32_t root = 0; root < roots; ++root) {
+		if (live.images[root].heap && DenseRoot(target.images[root], root) &&
+		    static_cast<uint64_t>(std::ranges::count(children, root, &ResourceSpecialization::Image::indirect_root)) >
+		        MaxFallbackDenseImages) return true;
+	}
+	return false;
+}
+
 size_t FindComputeVariant(const ResourcePlan& program, std::span<const ComputeVariantCandidate> candidates, size_t served,
                           ResourceSnapshot& resources, const ResourceSpecialization& specialization, bool rematerialize,
                           const SrtRuntime* runtime, const std::function<bool(size_t)>& ready) {
+	std::vector<size_t> oversized;
 	const auto compatible = [&](size_t index) {
 		const auto& candidate = candidates[index];
 		if (!candidate.usable) return false;
-		if (runtime != nullptr)
-			return CanRebindComputeImages(program, specialization, *candidate.specialization, &resources) && ready(index) &&
-			       RebindComputeImages(program, *runtime, resources, specialization, *candidate.specialization, resources);
+		if (runtime != nullptr) {
+			const auto& target = *candidate.specialization;
+			if (!CanRebindComputeImages(program, specialization, target, &resources) || !ready(index)) return false;
+			if (OversizedDenseRebind(program, specialization, target)) {
+				oversized.push_back(index);
+				return false;
+			}
+			return RebindComputeImages(program, *runtime, resources, specialization, target, resources);
+		}
 		return (rematerialize ? CanRebindComputeImages(program, specialization, *candidate.specialization, &resources)
 		                      : AlignResources(program, resources, specialization, *candidate.specialization, nullptr)) &&
 		       ready(index);
@@ -5322,6 +5376,13 @@ size_t FindComputeVariant(const ResourcePlan& program, std::span<const ComputeVa
 			best_index = index;
 			best_slots = slots;
 		}
+	}
+	std::stable_sort(oversized.begin(), oversized.end(), [&](size_t a, size_t b) {
+		return candidates[a].specialization->images.size() < candidates[b].specialization->images.size();
+	});
+	for (const auto index: oversized) {
+		if (RebindComputeImages(program, *runtime, resources, specialization, *candidates[index].specialization, resources))
+			return index;
 	}
 	return best_index;
 }
