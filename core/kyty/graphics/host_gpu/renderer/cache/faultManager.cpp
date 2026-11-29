@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 
 #include "common/assert.h"
+#include "common/frameProfile.h"
 #include "common/emulatorConfig.h"
 #include "common/hackNotice.h"
 #include "common/logging/log.h"
@@ -207,6 +208,7 @@ void FaultManager::ProcessUseBuffer(PagesHandler&& handler) {
 
 void FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&& handler) {
 	if (const auto wait_tick = reader.ticks[reader.current]; wait_tick != 0) {
+		KYTY_FRAME_STAGE(Fault);
 		m_scheduler.Wait(wait_tick);
 		m_scheduler.PopPendingOperations();
 	}

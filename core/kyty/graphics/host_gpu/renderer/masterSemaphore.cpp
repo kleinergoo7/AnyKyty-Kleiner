@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/frameProfile.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #if defined(ANYPS5_KYTY)
@@ -284,6 +285,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	if (IsFree(tick)) {
 		return;
 	}
+	KYTY_FRAME_STAGE(WaitGpu);
 
 	vk::SemaphoreWaitInfo wait_info {};
 	wait_info.semaphoreCount = 1;

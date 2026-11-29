@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/lodStats.h"
 
 #include "common/assert.h"
+#include "common/frameProfile.h"
 #include "common/hackNotice.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -77,6 +78,7 @@ void LodStatsCounter::Report(uint64_t destination, uint32_t size, uint32_t contr
 		const auto slot = static_cast<uint32_t>(m_issued % PublishSlots);
 		if (m_issued >= PublishSlots) {
 			const auto tick = m_slot_ticks[slot];
+			KYTY_FRAME_STAGE(Query);
 			if (!scheduler.IsFree(tick)) {
 				scheduler.Wait(tick);
 			}

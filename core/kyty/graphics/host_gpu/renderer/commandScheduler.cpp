@@ -593,6 +593,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 
 void CommandScheduler::DrainPriorityOperations() {
 	EXIT_IF(g_deferred_callback_scheduler == this);
+	KYTY_FRAME_STAGE(WaitOps);
 	Common::UniqueLock lock(m_operation_mutex);
 	m_operation_available.wait(
 	    lock.Native(), [this]() KYTY_REQUIRES(m_operation_mutex) { return m_priority_operations.empty() && m_priority_active_tick == 0; });
@@ -608,6 +609,7 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 		Flush();
 	}
 #endif
+	KYTY_FRAME_STAGE(WaitOps);
 	Common::UniqueLock lock(m_operation_mutex);
 	m_operation_available.wait(lock.Native(), [this, tick]() KYTY_REQUIRES(m_operation_mutex) {
 		const bool active_before_or_at =
@@ -654,6 +656,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	EXIT_IF(m_command.IsInvalid());
+	Common::FrameProfile::NoteSubmit();
 	if (m_submit_hook != nullptr) {
 		m_submit_hook(m_submit_hook_data, m_command, submit);
 	}
@@ -704,9 +707,12 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 	vk::Result result;
 	EnterSubmit(SubmitStage::QueueLock, tick);
 	{
+		std::optional<Common::FrameProfile::Scope> lock_stage(std::in_place, Common::FrameProfile::Stage::QueueLock);
 		Common::LockGuard lock(graphics.queue_mutex);
+		lock_stage.reset();
 		EnterSubmit(SubmitStage::Submit, tick);
 		m_master.NoteSubmitting(tick);
+		KYTY_FRAME_STAGE(VkSubmit);
 		result = graphics.queue.submit(1, &submit_info, nullptr);
 	}
 	EnterSubmit(SubmitStage::None, tick);
@@ -747,7 +753,7 @@ void CommandScheduler::RecordingThread() {
 		EnterRecord(RecordStage::Commands, m_submitted_tick.load(std::memory_order_relaxed));
 		std::unique_ptr<CommandStream::Chunk> chunk;
 		{
-			KYTY_FRAME_STAGE(Wait);
+			KYTY_FRAME_STAGE(Idle);
 			chunk = m_chunk_queue.Pop();
 		}
 		if (chunk == nullptr) {

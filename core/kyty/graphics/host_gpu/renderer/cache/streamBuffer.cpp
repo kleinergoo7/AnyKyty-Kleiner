@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
 
 #include "common/alignment.h"
+#include "common/frameProfile.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -390,6 +391,7 @@ bool StreamBuffer::WaitPendingOperations(const std::vector<Watch>& watches,
 		if (!Scheduler().IsFree(watch.tick) && !allow_wait) {
 			return false;
 		}
+		KYTY_FRAME_STAGE(Stream);
 		Scheduler().Wait(watch.tick);
 		if (Usage() == MemoryUsage::Download) {
 			Scheduler().WaitPriorityOperations(watch.tick);

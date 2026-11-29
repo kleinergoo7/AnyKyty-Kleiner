@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 
 #include "common/alignment.h"
+#include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"

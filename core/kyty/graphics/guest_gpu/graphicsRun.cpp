@@ -1235,11 +1235,17 @@ void CommandProcessor::BufferInit() {
 }
 
 void CommandProcessor::BufferFlush() {
-	EmitCallback([this] { GetScheduler().Flush(); });
+	EmitCallback([this] {
+		KYTY_FRAME_STAGE(GuestFlush);
+		GetScheduler().Flush();
+	});
 }
 
 void CommandProcessor::BufferWait() {
-	EmitCallback([this] { GetScheduler().Finish(); });
+	EmitCallback([this] {
+		KYTY_FRAME_STAGE(Sync);
+		GetScheduler().Finish();
+	});
 }
 
 void CommandProcessor::RunGarbageCollector() {
@@ -1283,6 +1289,7 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 }
 
 void CommandProcessor::SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe) {
+	KYTY_FRAME_STAGE(Label);
 	using Result = Pm4Execution::WaitResult;
 	auto& scheduler = GetScheduler();
 	auto& buffers = m_renderer.GetBufferCache();
@@ -1512,6 +1519,7 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 				    g_deferred_labels.fetch_sub(1, std::memory_order_release);
 			    },
 			    dst_address, num_bytes);
+			KYTY_FRAME_STAGE(Eop);
 			GetScheduler().Flush();
 			return;
 		}
@@ -1668,6 +1676,7 @@ void GuestGpu::ThreadRun(void* data) {
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
+				KYTY_FRAME_STAGE(Idle);
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
@@ -1703,6 +1712,7 @@ void GuestGpu::ThreadRun(void* data) {
 					if (gpu->m_pipelined && now - *blocked_since < Common::SpinBudget()) {
 						spin_blocked = true;
 					} else {
+						KYTY_FRAME_STAGE(WaitLabel);
 						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
 					}
 					for (auto& queue: gpu->m_queues) {
@@ -2013,6 +2023,7 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 
 static void CompletePendingGuestWrites(CommandScheduler& scheduler, uint64_t address, uint64_t bytes) {
 	if (const auto tick = scheduler.PendingGuestTick(address, bytes); tick != 0) {
+		KYTY_FRAME_STAGE(Sync);
 		scheduler.Wait(tick);
 		scheduler.WaitPriorityOperations(tick);
 		scheduler.PopPendingOperations();
@@ -2303,6 +2314,7 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 						if (!m_occlusion_wait_requested) {
 							m_occlusion_wait_requested = true;
 							EmitCallback([this] {
+								KYTY_FRAME_STAGE(Query);
 								auto& queries = m_renderer.GetOcclusionQueries();
 								if (queries.HasPendingDumps()) {
 									GetScheduler().Finish();
@@ -3202,7 +3214,9 @@ void CommandProcessor::ExecuteDrawAuto(const GpuOperation& operation, DrawAutoAr
 
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {
 	EmitCallback([this, label] {
+		KYTY_FRAME_STAGE(Flip);
 		GetScheduler().Flush();
+		KYTY_FRAME_STAGE(WaitFlip);
 		m_renderer.GetVideoOut().WaitFlipDone(label);
 	});
 }
@@ -3372,6 +3386,7 @@ bool CommandProcessor::LabelsAroundGpuWrites() {
 #endif
 void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void* address,
                                          uint64_t data, uint32_t interrupt_context_id) {
+	KYTY_FRAME_STAGE(Eop);
 	(void)CurrentBuffer().Handle();
 
 	const auto write_label = [this, address](const void* value, uint64_t size) {
@@ -3495,6 +3510,7 @@ void CommandProcessor::WriteBackImages() {
 		return;
 	}
 	EmitCallback([this] {
+		KYTY_FRAME_STAGE(Writeback);
 		if (m_renderer.GetTextureCache().WriteBackImages()) {
 			GetScheduler().Flush();
 		}
@@ -3619,6 +3635,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	}
 
 	EmitCallback([this, handle, index, flip_mode, flip_arg] {
+		KYTY_FRAME_STAGE(Flip);
 		auto& command = CurrentBuffer();
 		m_renderer.GetOcclusionQueries().OnFrame();
 #if defined(ANYPS5_KYTY)
@@ -3646,6 +3663,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	}
 	m_renderer.CollectHotPageWrites();
 	EmitCallback([this, request_id] {
+		KYTY_FRAME_STAGE(Flip);
 		struct ProcessorScope {
 			explicit ProcessorScope(CommandProcessor& processor) {
 				g_current_processor = &processor;

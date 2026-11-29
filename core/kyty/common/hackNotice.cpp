@@ -108,7 +108,7 @@ bool Report(const char* hack, const char* site, uint64_t shader_hash, uint64_t w
 	SkipLog::Note(hack, shader_hash);
 	if (FrameProfile::On()) [[unlikely]] {
 		FrameProfile::Count(FrameProfile::Counter::Fallbacks);
-		FrameProfile::Event(FrameProfile::EventKind::Fallback, FrameProfile::OpKind::None, shader_hash, where, 0, hack);
+		FrameProfile::Tally(FrameProfile::EventKind::Fallback, FrameProfile::OpKind::None, shader_hash, hack);
 	}
 	auto key = Mix(reinterpret_cast<uintptr_t>(hack));
 	key      = Mix(key ^ reinterpret_cast<uintptr_t>(site));

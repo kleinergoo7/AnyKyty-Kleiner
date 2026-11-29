@@ -623,13 +623,14 @@ void GuestMirror::Flush() {
 
 void GuestMirror::WaitIdle() {
 	if (m_size == 0) return;
+	KYTY_FRAME_STAGE(WaitMirror);
 	Common::UniqueLock lock(m_mutex);
 	m_changed.wait(lock.Native(), [this]() KYTY_REQUIRES(m_mutex) { return m_commands.empty() && !m_busy; });
 }
 
 void GuestMirror::WaitBound(uint64_t value) {
 	if (m_size == 0) return;
-	KYTY_FRAME_STAGE(Mirror);
+	KYTY_FRAME_STAGE(WaitMirror);
 	Common::UniqueLock lock(m_mutex);
 	m_changed.wait(lock.Native(), [this, value]() KYTY_REQUIRES(m_mutex) {
 		return m_closed.load(std::memory_order_acquire) || m_bind_signaled.load(std::memory_order_acquire) >= value;

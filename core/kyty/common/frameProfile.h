@@ -31,10 +31,30 @@ enum class Stage : uint8_t {
 	Flush,
 	Submit,
 	Replay,
-	Wait,
 	Mirror,
 	Parse,
 	Resolve,
+	WaitGpu,
+	WaitOps,
+	WaitCopies,
+	WaitMirror,
+	QueueLock,
+	VkSubmit,
+	WaitLabel,
+	WaitFlip,
+	Readback,
+	Label,
+	Flip,
+	Sync,
+	Query,
+	Eop,
+	Writeback,
+	Fault,
+	Unmap,
+	Evict,
+	Upload,
+	Stream,
+	GuestFlush,
 	Count
 };
 
@@ -51,6 +71,7 @@ enum class Counter : uint8_t {
 	GenericServed,
 	Skipped,
 	Fallbacks,
+	NullImages,
 	Compiles,
 	CompileUs,
 	CompileWords,
@@ -64,37 +85,50 @@ enum class Counter : uint8_t {
 
 enum class Gauge : uint8_t { VramUsageMib, VramBudgetMib, MirrorResidentMib, Pipelines, Count };
 
-enum class EventKind : uint8_t { Stall, Skip, Fallback, Count };
+enum class EventKind : uint8_t { Stall, Skip, Fallback, NullImage, Count };
 
 enum class OpKind : uint8_t { None, Draw, Dispatch, Callback, Count };
 
 enum class ThreadKind : uint8_t { Other, Guest, Execute, Resolve, Record, SubmitAhead, Mirror, Compile, Count };
 
+enum class GpuOp : uint8_t { Begin, End, Dispatch, Draw, Copy, Barrier, Pass, Other, Count };
+
 inline constexpr size_t   StageCount   = static_cast<size_t>(Stage::Count);
 inline constexpr size_t   CounterCount = static_cast<size_t>(Counter::Count);
 inline constexpr size_t   GaugeCount   = static_cast<size_t>(Gauge::Count);
 inline constexpr size_t   KindCount    = static_cast<size_t>(ThreadKind::Count);
+inline constexpr size_t   GpuOpCount   = static_cast<size_t>(GpuOp::Count);
 inline constexpr uint16_t NoNode       = 0xffffu;
 
 [[nodiscard]] std::string_view StageName(Stage stage);
 [[nodiscard]] std::string_view CounterName(Counter counter);
 [[nodiscard]] std::string_view KindName(ThreadKind kind);
+[[nodiscard]] std::string_view GpuOpName(GpuOp op);
 [[nodiscard]] ThreadKind       KindOfThreadName(std::string_view name);
+[[nodiscard]] bool             IsWait(Stage stage);
+[[nodiscard]] bool             IsContext(Stage stage);
 
 namespace Detail {
 extern std::atomic<bool> g_on;
+extern std::atomic<bool> g_gpu_ops;
 uint16_t                 Enter(Stage stage) noexcept;
 void                     Leave(uint16_t previous) noexcept;
 void                     Add(Counter counter, uint64_t count) noexcept;
 uint16_t                 BeginOperation(Stage stage, OpKind kind) noexcept;
 void                     EndOperation(uint16_t previous) noexcept;
 void                     NoteShader(uint64_t hash) noexcept;
+void                     NoteSubmit() noexcept;
 void                     SetGauge(Gauge gauge, uint64_t value) noexcept;
 void Event(EventKind kind, OpKind op, uint64_t shader, uint64_t variant, double ms, std::string_view cause) noexcept;
+void Tally(EventKind kind, OpKind op, uint64_t shader, std::string_view cause, std::string_view detail) noexcept;
 }
 
 [[nodiscard]] inline bool On() noexcept {
 	return Detail::g_on.load(std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline bool GpuOps() noexcept {
+	return Detail::g_gpu_ops.load(std::memory_order_relaxed);
 }
 
 class Scope {
@@ -171,6 +205,12 @@ inline void NoteShader(uint64_t hash) noexcept {
 	}
 }
 
+inline void NoteSubmit() noexcept {
+	if (On()) [[unlikely]] {
+		Detail::NoteSubmit();
+	}
+}
+
 inline void SetGauge(Gauge gauge, uint64_t value) noexcept {
 	if (On()) [[unlikely]] {
 		Detail::SetGauge(gauge, value);
@@ -184,11 +224,41 @@ inline void Event(EventKind kind, OpKind op, uint64_t shader, uint64_t variant, 
 	}
 }
 
+inline void Tally(EventKind kind, OpKind op, uint64_t shader, std::string_view cause,
+                  std::string_view detail = {}) noexcept {
+	if (On()) [[unlikely]] {
+		Detail::Tally(kind, op, shader, cause, detail);
+	}
+}
+
+[[nodiscard]] uint64_t CurrentShader() noexcept;
+
+struct GpuFrame {
+	static constexpr size_t TopCount = 5;
+	struct Top {
+		uint64_t shader = 0;
+		double   ms     = 0;
+		uint32_t count  = 0;
+		GpuOp    op     = GpuOp::Other;
+	};
+	double   busy_ms  = 0;
+	double   span_ms  = 0;
+	uint32_t buffers  = 0;
+	uint32_t stamps   = 0;
+	uint32_t lost     = 0;
+	bool     detailed = false;
+	double   by[GpuOpCount] {};
+	Top      top[TopCount] {};
+	uint32_t top_count = 0;
+};
+
 class GpuTimer {
 public:
 	enum class Result { Pending, Ready, Lost };
 	virtual ~GpuTimer() = default;
-	virtual Result Read(int32_t slot, double& milliseconds) = 0;
+	virtual Result Read(int32_t slot, GpuFrame& frame) = 0;
+	virtual void   Abandon(int32_t slot)               = 0;
+	virtual void   Collect()                           = 0;
 };
 
 void Configure();
