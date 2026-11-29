@@ -421,7 +421,7 @@ def report(summary, drawer, run):
     for name, count in summary["top_causes"][:8]:
         out.append(f"  cause x{count}: {name}")
     for name, ms, times, slots in summary["costliest_shaders"][:8]:
-        out.append(f"  costly {name}: {ms} ms over {times} frames' top ops, {slots} table slots")
+        out.append(f"  costly {name}: {ms} ms in {times} top-10 entries, {slots} table slots")
     out.append(f"worst {len(summary['worst'])} frames:")
     for item in summary["worst"]:
         out.append(f"  {item['summary']}")
