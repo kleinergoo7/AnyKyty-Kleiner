@@ -1765,7 +1765,7 @@ bool CommandProcessor::TryDeferLabelWrite(uint64_t address, uint32_t bytes, uint
 				publication->store(true, std::memory_order_release);
 				m_pipeline->NotifyLabelProgress();
 			}, address, bytes, value, dma ? Producer::DmaData : Producer::WriteData);
-			if (dma) textures.NoteMetaFill(address, bytes, static_cast<uint32_t>(value), false);
+			if (dma && (value & 0xfu) == 0) textures.DropPendingMetaClears(address, bytes);
 			buffers.NoteWaitLabel(address, bytes, tick);
 			Common::FrameProfile::Count(Common::FrameProfile::Counter::LabelDeferredWrite);
 		}
