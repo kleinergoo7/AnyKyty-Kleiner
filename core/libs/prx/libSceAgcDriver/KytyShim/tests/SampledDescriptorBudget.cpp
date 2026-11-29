@@ -140,6 +140,58 @@ int main() {
 	Require(sampler_overrun && sampler_overrun->samplers && sampler_overrun->total == 24u,
 	        "a sampler overrun was not reported as one");
 
+	constexpr uint64_t RuntimeTables = 262144;
+	ShaderModule runtime;
+	runtime.info.stage       = ShaderType::Compute;
+	runtime.info.shader_hash = 0x7ab1eu;
+	Bind(runtime, Kind::Buffers, 4);
+	Bind(runtime, Kind::Samplers, 2);
+	Bind(runtime, *IR::DescriptorBindingForImage(TableView(Prospero::TextureNumericClass::Float, ShaderRecompiler::Decoder::ImageDimension::Dim2D, false)),
+	     4142);
+	runtime.info.bindings.runtime_table_count = 1;
+	const std::array<const ShaderModule*, 1> runtime_compute {&runtime};
+	Require(SampledDescriptorsOverrun(runtime_compute, device).has_value(),
+	        "a program that reads run-time image tables fits a device without them");
+	auto tables                 = device;
+	tables.runtime_table_images = RuntimeTables;
+	Require(!SampledDescriptorsOverrun(runtime_compute, tables).has_value(),
+	        "a program with run-time image tables was refused within the device limits");
+	Require(!SampledDescriptorsOverrun(compute, tables).has_value() && !SampledDescriptorsOverrun(compute, device).has_value(),
+	        "the run-time table set was counted for a program that does not read it");
+	auto table_set                                = tables;
+	table_set.plain.maxDescriptorSetSampledImages = static_cast<uint32_t>(4142u + RuntimeTables - 1u);
+	const auto table_set_overrun                  = SampledDescriptorsOverrun(runtime_compute, table_set);
+	Require(table_set_overrun && table_set_overrun->total == 4142u + RuntimeTables,
+	        "the run-time table set was not counted in the set total");
+	auto table_stage                                     = tables;
+	table_stage.plain.maxPerStageDescriptorSampledImages = static_cast<uint32_t>(4142u + RuntimeTables - 1u);
+	Require(SampledDescriptorsOverrun(runtime_compute, table_stage).has_value(),
+	        "the run-time table set was not counted in the stage");
+	auto table_resources                       = tables;
+	table_resources.plain.maxPerStageResources = static_cast<uint32_t>(4142u + 4u + RuntimeTables - 1u);
+	Require(SampledDescriptorsOverrun(runtime_compute, table_resources).has_value(),
+	        "the run-time table set was not counted in the stage resources");
+	auto runtime_heap                      = runtime;
+	runtime_heap.info.info.uses_image_heap = true;
+	const std::array<const ShaderModule*, 1> runtime_heap_compute {&runtime_heap};
+	auto table_heap            = tables;
+	table_heap.heap_set_images = 4142u + RuntimeTables + IR::ImageHeapCapacity - 1u;
+	const auto table_heap_overrun = SampledDescriptorsOverrun(runtime_heap_compute, table_heap);
+	Require(table_heap_overrun && table_heap_overrun->total == 4142u + RuntimeTables + IR::ImageHeapCapacity,
+	        "the run-time table set was not counted next to the image heap");
+	Require(!SampledDescriptorsOverrun(runtime_compute, table_heap).has_value(),
+	        "the image heap was counted for a run-time table program that does not use it");
+	auto table_heap_stage              = tables;
+	table_heap_stage.heap_stage_images = 4142u + RuntimeTables + IR::ImageHeapCapacity - 1u;
+	Require(SampledDescriptorsOverrun(runtime_heap_compute, table_heap_stage).has_value() &&
+	            !SampledDescriptorsOverrun(runtime_compute, table_heap_stage).has_value(),
+	        "the run-time table set was not counted in the stage next to the image heap");
+	auto table_heap_resources                 = tables;
+	table_heap_resources.heap_stage_resources = 4142u + 4u + RuntimeTables + IR::ImageHeapCapacity - 1u;
+	Require(SampledDescriptorsOverrun(runtime_heap_compute, table_heap_resources).has_value() &&
+	            !SampledDescriptorsOverrun(runtime_compute, table_heap_resources).has_value(),
+	        "the run-time table set was not counted in the stage resources next to the image heap");
+
 	std::printf("kyty_shim_sampled_descriptor_budget: ok\n");
 	return 0;
 }

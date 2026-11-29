@@ -228,6 +228,21 @@ uint32_t F32ArrayType(EmitterState& state, uint32_t count) {
 	return state.builder.Type(spv::OpTypeArray, TypeF32(state), ConstantU32(state, count));
 }
 
+void DefineRuntimeImageArray(EmitterState& state, ImageDefinition& definition, const IR::ImageResource& image) {
+	definition.type     = ImageType(state, image);
+	const auto array    = state.builder.Type(spv::OpTypeRuntimeArray, definition.type);
+	definition.variable = state.builder.DefineGlobalVariable(
+	    TypePointer(state, spv::StorageClassUniformConstant, array), spv::StorageClassUniformConstant);
+	state.builder.AddAnnotation(spv::OpDecorate, definition.variable, spv::DecorationDescriptorSet, IR::RuntimeTableSet);
+	state.builder.AddAnnotation(spv::OpDecorate, definition.variable, spv::DecorationBinding, IR::RuntimeTableBinding);
+	definition.pointer_type = TypePointer(state, spv::StorageClassUniformConstant, definition.type);
+	state.builder.RequireVersion(0x00010500u);
+	state.builder.RequireCapability(spv::CapabilityRuntimeDescriptorArray);
+	state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
+	state.builder.RequireCapability(spv::CapabilitySampledImageArrayDynamicIndexing);
+	state.builder.RequireCapability(spv::CapabilitySampledImageArrayNonUniformIndexing);
+}
+
 void DefineImageArray(EmitterState& state, ImageDefinition& definition, const IR::ImageResource& image,
                       uint32_t count, uint32_t set, uint32_t binding) {
 	definition.type     = ImageType(state, image);
@@ -377,7 +392,11 @@ void DefineDescriptors(EmitterState& state) {
 	for (size_t index = 0; index < info.images.size(); ++index) {
 		auto& image                 = info.images[index];
 		image.table_descriptor_base = table_bases[index];
-		if (image.table_capacity != 0u) {
+		if (image.table_capacity == IR::RuntimeTableCapacity) {
+			auto& definition = state.runtime_table_images[IR::ImageBindingIndex(*IR::DescriptorBindingForImage(image))];
+			if (definition.variable == 0) DefineRuntimeImageArray(state, definition, image);
+			bindings.runtime_table_count = static_cast<uint32_t>(index + 1u);
+		} else if (image.table_capacity != 0u) {
 			image_tables[IR::ImageBindingIndex(*IR::DescriptorBindingForImage(image))] = true;
 		}
 	}

@@ -156,6 +156,7 @@ constexpr uint64_t MaxRecordTableElements = uint64_t {1} << 21u;
 std::atomic<size_t> g_compute_indirect_keys {MinIndirectMappingCapacity};
 std::atomic<size_t> g_compute_indirect_images {1u};
 std::atomic<bool> g_stable_indirect_layouts {false};
+std::atomic<uint32_t> g_runtime_image_table_limit {0};
 
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
@@ -2008,7 +2009,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		image.numeric_class = Prospero::SampledTextureNumericClass(
 		    depth_bits ? Prospero::BufferFormat::k16UNorm : Prospero::RemapTextureFormat(format));
 		if (!storage && format == Prospero::BufferFormat::k11_11_10UNorm) {
-			if (image.indirect_root != ImageResource::NoIndirectImage) {
+			if (image.indirect_root != ImageResource::NoIndirectImage || image.table_capacity != 0u) {
 				return SpecializationFail("packed UNorm sampling requires a direct image");
 			}
 			if (std::ranges::any_of(program.info.sampled_pairs,
@@ -2762,6 +2763,33 @@ bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> 
 		std::copy_n(snapshot.graphics_image_banks.begin(), layout.image_bank_count, shader_data.begin() + layout.ImageBankDword());
 	}
 	return true;
+}
+
+uint32_t RuntimeTableRanges(std::span<const ImageResource> images, const ResourceSnapshot& snapshot,
+                            std::vector<RuntimeTableRange>& ranges) {
+	ranges.clear();
+	uint32_t total = 0;
+	for (uint32_t root = 0; root < images.size(); ++root) {
+		const auto& image = images[root];
+		if (image.table_capacity != RuntimeTableCapacity) continue;
+		const auto kind  = DescriptorBindingForImage(image);
+		const auto known = std::ranges::find_if(ranges, [&](const RuntimeTableRange& range) {
+			const auto& other = images[range.root];
+			return range.first && range.table == image.table && other.skip_degamma == image.skip_degamma &&
+			       DescriptorBindingForImage(other) == kind;
+		});
+		if (known != ranges.end()) {
+			ranges.push_back({.root = root, .table = image.table, .base = known->base, .count = known->count});
+			continue;
+		}
+		const auto slots = image.table < snapshot.image_tables.size() && snapshot.image_tables[image.table]
+		                       ? snapshot.image_tables[image.table]->slots.size()
+		                       : size_t {0};
+		const auto count = static_cast<uint32_t>(std::max<size_t>(1u, slots));
+		ranges.push_back({.root = root, .table = image.table, .base = total, .count = count, .first = true});
+		total += count;
+	}
+	return total;
 }
 
 static bool GenericHeapSource(const ResourcePlan& plan, uint32_t index) {
@@ -3817,12 +3845,24 @@ static std::vector<uint32_t> RecordedCandidateSlots(const ResourcePlan& program,
 
 static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecialization& shape,
                                 std::span<const ResourceSpecialization* const> known) {
+	const bool runtime_tables = RuntimeImageTableLimit() != 0u;
+	const auto roots = std::min(program.info.images.size(), shape.images.size());
+	if (runtime_tables) {
+		for (uint32_t root = 0; root < roots; ++root) {
+			auto& image = shape.images[root];
+			if (image.table_capacity != 0u && !image.fmask &&
+			    program.info.images[root].resource_class == ImageResourceClass::Sampled)
+				image.table_capacity = RuntimeTableCapacity;
+		}
+	}
+	const auto fixed = [&](const ResourceSpecialization::Image& image) {
+		return image.table_capacity != 0u && image.table_capacity != RuntimeTableCapacity;
+	};
 	constexpr uint64_t Budget = 245760u;
-	const auto         roots  = std::min(program.info.images.size(), shape.images.size());
 	std::map<uint32_t, std::pair<uint32_t, uint32_t>> capacities;
 	for (uint32_t root = 0; root < roots; ++root) {
 		const auto& image = shape.images[root];
-		if (image.table_capacity == 0u) continue;
+		if (!fixed(image)) continue;
 		auto& [own, recorded] = capacities[image.table];
 		own                   = std::max(own, image.table_capacity);
 		for (const auto* other: known) {
@@ -3843,7 +3883,7 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 		for (uint32_t root = 0; root < roots; ++root) {
 			const auto& image    = shape.images[root];
 			const auto& resource = program.info.images[root];
-			if (image.table_capacity == 0u ||
+			if (!fixed(image) ||
 			    !bindings
 			         .emplace(image.table, image.dimension, image.cube, image.numeric_class, image.skip_degamma,
 			                  resource.resource_class, resource.depth_compare)
@@ -3857,7 +3897,7 @@ static void WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 	const uint32_t factor = sampled(0u) <= Budget ? 0u : sampled(2u) <= Budget ? 2u : 1u;
 	for (uint32_t root = 0; root < roots; ++root) {
 		auto& image = shape.images[root];
-		if (image.table_capacity != 0u) image.table_capacity = capacity(image.table, factor);
+		if (fixed(image)) image.table_capacity = capacity(image.table, factor);
 	}
 }
 
@@ -4140,6 +4180,14 @@ ImageResource ImageHeapResource(const ImageResource& root, uint32_t kind) {
 		resource.cube          = ((kind - 1u) & 1u) != 0u;
 	}
 	return resource;
+}
+
+void SetRuntimeImageTableLimit(uint32_t descriptors) {
+	g_runtime_image_table_limit.store(descriptors, std::memory_order_relaxed);
+}
+
+uint32_t RuntimeImageTableLimit() {
+	return g_runtime_image_table_limit.load(std::memory_order_relaxed);
 }
 
 void SetComputeIndirectFloors(size_t keys, size_t images) {
@@ -4913,6 +4961,22 @@ void SpreadBanks(const ResourceSpecialization& target, std::span<const BankPlace
 
 }
 
+static bool RuntimeTablesFit(const ResourceSnapshot& snapshot, const ResourceSpecialization& specialization,
+                             const ResourceSpecialization& target) {
+	uint64_t live = 0;
+	for (size_t i = 0; i < target.images.size() && i < specialization.images.size(); ++i) {
+		if (target.images[i].table_capacity != RuntimeTableCapacity) continue;
+		const auto table = specialization.images[i].table;
+		if (specialization.images[i].table_capacity == 0u || table >= snapshot.image_tables.size() ||
+		    !snapshot.image_tables[table])
+			continue;
+		const auto slots = std::max<size_t>(1u, snapshot.image_tables[table]->slots.size());
+		if (slots > MaxIndirectDescriptorProbes) return false;
+		live += slots;
+	}
+	return live <= RuntimeImageTableLimit();
+}
+
 bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                     const ResourceSpecialization& specialization, const ResourceSpecialization& target,
                     ResourceSnapshot* aligned) {
@@ -4932,6 +4996,7 @@ bool AlignResources(const ResourcePlan& program, const ResourceSnapshot& snapsho
 			return RefuseServe(ServeRefusal::Step::Buffer, index);
 		}
 	}
+	if (!RuntimeTablesFit(snapshot, specialization, target)) return RefuseServe(ServeRefusal::Step::TableView);
 	if (specialization.images == target.images && specialization.samplers == target.samplers) {
 		if (aligned != nullptr && aligned != &snapshot) *aligned = snapshot;
 		return true;

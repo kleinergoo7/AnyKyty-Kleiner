@@ -690,6 +690,13 @@ private:
 	uint64_t                              m_table_prepare_stamp   = 0;
 	uint64_t                              m_table_reset_stamp     = 0;
 	std::vector<vk::DescriptorImageInfo>  m_table_image_infos;
+	std::vector<ShaderRecompiler::IR::RuntimeTableRange> m_runtime_table_ranges;
+	[[nodiscard]] bool RuntimeTablesFit(const ShaderStageRuntime& stage);
+	vk::DescriptorSet                    m_runtime_table_set        = nullptr;
+	uint64_t                             m_runtime_table_generation = 0;
+	std::vector<vk::DescriptorImageInfo> m_runtime_table_infos;
+	std::vector<uint64_t>                m_runtime_table_serials;
+	std::vector<uint64_t>                m_runtime_table_live_serials;
 	std::unordered_map<const void*, TableBindingState> m_table_states;
 	size_t                                              m_table_state_bytes = 0;
 	std::vector<std::pair<uint64_t, uint64_t>>         m_table_changes;

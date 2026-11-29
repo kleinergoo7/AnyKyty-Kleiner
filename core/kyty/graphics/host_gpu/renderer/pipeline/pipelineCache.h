@@ -448,6 +448,7 @@ struct SampledDescriptorLimits {
 	uint64_t                 heap_set_images      = 0;
 	uint64_t                 heap_stage_images    = 0;
 	uint64_t                 heap_stage_resources = 0;
+	uint64_t                 runtime_table_images = 0;
 };
 struct SampledDescriptorDemand {
 	uint64_t samplers             = 0;
@@ -456,6 +457,7 @@ struct SampledDescriptorDemand {
 	uint64_t stage_sampled_images = 0;
 	uint64_t stage_resources      = 0;
 	bool     heap                 = false;
+	bool     runtime_tables       = false;
 	uint64_t shader_hash          = 0;
 };
 struct SampledDescriptorOverrun {
@@ -498,6 +500,7 @@ public:
 		bool                    uses_push_descriptors = false;
 		bool                    split_sets            = false;
 		bool                    uses_image_heap       = false;
+		bool                    uses_runtime_tables   = false;
 		bool                    stored                = false;
 		bool                    use_noted             = false;
 		bool                    native_bindings       = false;

@@ -76,6 +76,8 @@ bool DecodeResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 
 void SetComputeIndirectFloors(size_t keys, size_t images);
+void     SetRuntimeImageTableLimit(uint32_t descriptors);
+uint32_t RuntimeImageTableLimit();
 void NormalizeComputeTableMappings(ResourceSpecialization& shape, ResourceSnapshot* snapshot = nullptr);
 void OrderDenseCandidates(ResourceSpecialization& specialization);
 
@@ -202,6 +204,16 @@ bool FallbackRoomExceeded(const ResourcePlan& program, const ResourceSpecializat
 std::vector<uint32_t> GenericHeapKinds(const ImageResource& image);
 bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> buffers, const ResourceSnapshot& snapshot,
                         std::span<uint32_t> shader_data);
+
+struct RuntimeTableRange {
+	uint32_t root  = 0;
+	uint32_t table = 0;
+	uint32_t base  = 0;
+	uint32_t count = 0;
+	bool     first = false;
+};
+uint32_t RuntimeTableRanges(std::span<const ImageResource> images, const ResourceSnapshot& snapshot,
+                            std::vector<RuntimeTableRange>& ranges);
 bool WidenSpecialization(const ResourcePlan& program, const ResourceSnapshot& snapshot,
                          const ResourceSpecialization&                       specialization,
                          std::span<const ResourceSpecialization* const>      known,

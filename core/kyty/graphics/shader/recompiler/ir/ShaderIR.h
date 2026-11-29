@@ -171,6 +171,9 @@ inline constexpr uint32_t RuntimeBufferFormat    = 1u << 23u;
 inline constexpr uint32_t RuntimeTableMapping    = UINT32_MAX;
 inline constexpr uint32_t RuntimeImageBank       = UINT32_MAX - 1u;
 inline constexpr uint32_t ImageBankArmMask       = 0xffu;
+inline constexpr uint32_t RuntimeTableCapacity   = 1u << 30u;
+inline constexpr uint32_t RuntimeTableSet        = 2u;
+inline constexpr uint32_t RuntimeTableBinding    = 0u;
 inline constexpr uint32_t ImageBankSrgb8         = 1u << 8u;
 inline constexpr uint32_t ImageBankSrgb88        = 1u << 9u;
 inline constexpr uint32_t ImageBankSkipDegamma   = 1u << 10u;
@@ -635,9 +638,14 @@ DescriptorBindingForImage(const ImageResource& image) {
 		if (image.table_capacity == 0u) {
 			continue;
 		}
+		if (image.table_capacity == RuntimeTableCapacity) {
+			bases[i] = 0u;
+			continue;
+		}
 		const auto kind = *DescriptorBindingForImage(image);
 		for (size_t j = 0; j < i && bases[i] == UINT32_MAX; j++) {
-			if (bases[j] != UINT32_MAX && images[j].table == image.table && images[j].skip_degamma == image.skip_degamma &&
+			if (bases[j] != UINT32_MAX && images[j].table_capacity != RuntimeTableCapacity && images[j].table == image.table &&
+			    images[j].skip_degamma == image.skip_degamma &&
 			    DescriptorBindingForImage(images[j]) == kind) {
 				if (images[j].table_capacity != image.table_capacity) {
 					EXIT("shader binding layout failed: image table %u has two capacities",
@@ -668,6 +676,7 @@ struct Bindings {
 	uint32_t stride_count = 0;
 	uint32_t format_count = 0;
 	uint32_t image_bank_count = 0;
+	uint32_t runtime_table_count = 0;
 	bool generic_graphics = false;
 	bool     flattened_srt_uniform = false;
 	uint32_t flattened_srt_uniform_index = UINT32_MAX;
@@ -684,7 +693,9 @@ struct Bindings {
 	[[nodiscard]] uint32_t FormatDword() const { return StrideDword() + stride_count; }
 	[[nodiscard]] uint32_t ImageBankDword() const { return FormatDword() + format_count; }
 	[[nodiscard]] uint32_t TableBlockDword() const { return ImageBankDword() + image_bank_count; }
-	[[nodiscard]] uint32_t ClipPlaneDword() const { return TableBlockDword() + table_block_dwords; }
+	[[nodiscard]] uint32_t RuntimeTableDword() const { return TableBlockDword() + table_block_dwords; }
+	[[nodiscard]] uint32_t ClipPlaneDword() const { return RuntimeTableDword() + runtime_table_count; }
+	[[nodiscard]] bool     UsesRuntimeTables() const { return runtime_table_count != 0u; }
 	[[nodiscard]] uint32_t ShaderDataDwords() const { return ClipPlaneDword() + clip_plane_dwords; }
 	[[nodiscard]] bool UsesPushData() const {
 		return push_data_start_dword != PushData::NoStart;

@@ -1621,11 +1621,17 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 	}
 	const auto log = [&](const char* how) {
 		if (!ShaderVariantLog()) return;
-		PipelineCacheLog("[kyty-variant] fallback stage=CS shader={:016x} natural={:016x} images={}/{} {} @{}", params.hash,
+		PipelineCacheLog("[kyty-variant] fallback stage=CS shader={:016x} natural={:016x} images={}/{} run-time-tables={} {} @{}",
+		                 params.hash,
 		                 ResourceShapeFingerprint(natural != nullptr && natural->has_value() ? (*natural)->first
 		                                                                                      : program.specialization),
 		                 (natural != nullptr && natural->has_value() ? (*natural)->first : program.specialization).images.size(),
-		                 (natural != nullptr && natural->has_value() ? program.specialization : fallback).images.size(), how,
+		                 (natural != nullptr && natural->has_value() ? program.specialization : fallback).images.size(),
+		                 std::ranges::count_if((natural != nullptr && natural->has_value() ? program.specialization : fallback).images,
+		                                       [](const ShaderRecompiler::IR::ResourceSpecialization::Image& image) {
+			                                       return image.table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity;
+		                                       }),
+		                 how,
 		                 std::chrono::steady_clock::now().time_since_epoch().count());
 	};
 	if (natural != nullptr && program.modules.empty() &&
@@ -3691,7 +3697,8 @@ SampledDescriptorLimits ReadSampledDescriptorLimits(const GraphicContext& graphi
 	        .heap_images          = ShaderRecompiler::IR::ImageHeapCapacity,
 	        .heap_set_images      = heap_limits.maxDescriptorSetUpdateAfterBindSampledImages,
 	        .heap_stage_images    = heap_limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
-	        .heap_stage_resources = heap_limits.maxPerStageUpdateAfterBindResources};
+	        .heap_stage_resources = heap_limits.maxPerStageUpdateAfterBindResources,
+	        .runtime_table_images = graphics.runtime_table_limit};
 }
 
 SampledDescriptorDemand SampledDescriptorDemandOf(std::span<const ShaderModule* const> stages) {
@@ -3715,6 +3722,7 @@ SampledDescriptorDemand SampledDescriptorDemandOf(std::span<const ShaderModule* 
 		demand.stage_sampled_images = std::max(demand.stage_sampled_images, images);
 		demand.stage_resources      = std::max(demand.stage_resources, resources);
 		demand.heap                 = demand.heap || stage->info.info.uses_image_heap;
+		demand.runtime_tables       = demand.runtime_tables || bindings.UsesRuntimeTables();
 	}
 	return demand;
 }
@@ -3722,7 +3730,8 @@ SampledDescriptorDemand SampledDescriptorDemandOf(std::span<const ShaderModule* 
 std::optional<SampledDescriptorOverrun> SampledDescriptorsOverrun(const SampledDescriptorDemand& demand,
                                                                   const SampledDescriptorLimits& limits) {
 	const auto& plain = limits.plain;
-	const auto  heap  = demand.heap ? limits.heap_images : 0u;
+	const auto  heap   = demand.heap ? limits.heap_images : 0u;
+	const auto  tables = demand.runtime_tables ? limits.runtime_table_images : 0u;
 	const struct {
 		bool        samplers;
 		const char* limit;
@@ -3732,14 +3741,16 @@ std::optional<SampledDescriptorOverrun> SampledDescriptorsOverrun(const SampledD
 	} checks[] = {
 	    {true, "samplers per stage", demand.stage_samplers, plain.maxPerStageDescriptorSamplers, true},
 	    {true, "samplers per set", demand.samplers, plain.maxDescriptorSetSamplers, true},
-	    {false, "sampled images per stage", demand.stage_sampled_images, plain.maxPerStageDescriptorSampledImages, true},
-	    {false, "sampled images per set", demand.sampled_images, plain.maxDescriptorSetSampledImages, true},
-	    {false, "resources per stage", demand.stage_resources, plain.maxPerStageResources, true},
+	    {false, "run-time image tables, which the device does not provide", 1u, limits.runtime_table_images != 0u ? 1u : 0u,
+	     demand.runtime_tables},
+	    {false, "sampled images per stage", demand.stage_sampled_images + tables, plain.maxPerStageDescriptorSampledImages, true},
+	    {false, "sampled images per set", demand.sampled_images + tables, plain.maxDescriptorSetSampledImages, true},
+	    {false, "resources per stage", demand.stage_resources + tables, plain.maxPerStageResources, true},
 	    {false, "sampled images per pipeline layout with update after bind next to the image heap",
-	     demand.sampled_images + heap, limits.heap_set_images, demand.heap},
+	     demand.sampled_images + tables + heap, limits.heap_set_images, demand.heap},
 	    {false, "sampled images per stage with update after bind next to the image heap",
-	     demand.stage_sampled_images + heap, limits.heap_stage_images, demand.heap},
-	    {false, "resources per stage with update after bind next to the image heap", demand.stage_resources + heap,
+	     demand.stage_sampled_images + tables + heap, limits.heap_stage_images, demand.heap},
+	    {false, "resources per stage with update after bind next to the image heap", demand.stage_resources + tables + heap,
 	     limits.heap_stage_resources, demand.heap},
 	};
 	for (const auto& check: checks) {

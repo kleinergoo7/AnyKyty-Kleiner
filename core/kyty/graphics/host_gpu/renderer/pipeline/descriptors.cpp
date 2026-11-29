@@ -143,13 +143,13 @@ template <typename Fn>
 void ForEachImageTable(const std::vector<ShaderRecompiler::IR::ImageResource>& images, Fn&& fn) {
 	for (uint32_t i = 0; i < images.size(); i++) {
 		const auto& image = images[i];
-		if (image.table_capacity == 0u) {
+		if (image.table_capacity == 0u || image.table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity) {
 			continue;
 		}
 		const auto kind  = *ShaderRecompiler::IR::DescriptorBindingForImage(image);
 		bool       first = true;
 		for (uint32_t j = 0; j < i && first; j++) {
-			first = images[j].table_capacity == 0u ||
+			first = images[j].table_capacity == 0u || images[j].table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity ||
 			        images[j].table_descriptor_base != image.table_descriptor_base ||
 			        ShaderRecompiler::IR::DescriptorBindingForImage(images[j]) != kind;
 		}
@@ -2441,6 +2441,20 @@ PreparedBindings& RenderExecutor::PooledBindings(std::span<BindingSet> sets, con
 	return chosen.bindings;
 }
 
+bool RenderExecutor::RuntimeTablesFit(const ShaderStageRuntime& stage) {
+	const auto& program = stage.module->info;
+	if (!program.bindings.UsesRuntimeTables()) return true;
+	const auto live = ShaderRecompiler::IR::RuntimeTableRanges(program.info.images, *stage.resources, m_runtime_table_ranges);
+	const bool fits = live <= m_context.GetGraphics().runtime_table_limit &&
+	                  std::ranges::all_of(m_runtime_table_ranges, [](const ShaderRecompiler::IR::RuntimeTableRange& range) {
+		                  return range.count <= ShaderRecompiler::IR::MaxIndirectDescriptorProbes;
+	                  });
+	m_runtime_table_ranges.clear();
+	if (fits) return true;
+	Common::SkipLog::Fail(Common::SkipLog::Cause::UnresolvableResources, program.shader_hash);
+	return false;
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -2512,7 +2526,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	const auto stamp = ++m_table_prepare_stamp;
 	TableBindingState* table_state = nullptr;
 	if (std::ranges::any_of(program.info.images, [](const ShaderRecompiler::IR::ImageResource& image) {
-		    return image.table_capacity != 0u;
+		    return image.table_capacity != 0u && image.table_capacity != ShaderRecompiler::IR::RuntimeTableCapacity;
 	    })) {
 		if (!m_table_states.contains(&program)) {
 			(void)TrimTableBindings();
@@ -2621,6 +2635,28 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		}
 		values.insert(values.end(), padding, null_value);
 	});
+	prepared.runtime_table_images.clear();
+	prepared.runtime_table_sources.clear();
+	m_runtime_table_ranges.clear();
+	if (program.bindings.UsesRuntimeTables()) {
+		static constexpr ShaderRecompiler::IR::DescriptorValue null_value {.dword_count = 8u};
+		const auto total = ShaderRecompiler::IR::RuntimeTableRanges(program.info.images, snapshot, m_runtime_table_ranges);
+		EXIT_IF(total > m_context.GetGraphics().runtime_table_limit);
+		prepared.runtime_table_images.reserve(total);
+		prepared.runtime_table_sources.reserve(total);
+		for (const auto& range: m_runtime_table_ranges) {
+			if (!range.first) continue;
+			const auto& table      = *snapshot.image_tables.at(range.table);
+			auto&       resolution = FindTableResolution(program.info.images[range.root]);
+			for (uint32_t slot = 0; slot < range.count; ++slot) {
+				const auto& value   = slot != 0 && slot < table.slots.size() ? table.slots[slot] : null_value;
+				auto&       element = ResolveTableElement(resolution, value, stamp);
+				BindImage(element.texture.image_id, false);
+				prepared.runtime_table_images.push_back(&element.texture);
+				prepared.runtime_table_sources.push_back({&element.view, &value, range.root, element.version_slot});
+			}
+		}
+	}
 	if (!same_program || prepared.samplers.size() != program.info.samplers.size() ||
 	    prepared.last_samplers != snapshot.samplers) {
 		prepared.samplers.clear();
@@ -2638,6 +2674,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
 	}
 	prepared.shader_data.resize(program.bindings.ShaderDataDwords());
+	for (const auto& range: m_runtime_table_ranges) {
+		if (range.root < program.bindings.runtime_table_count)
+			prepared.shader_data[program.bindings.RuntimeTableDword() + range.root] = range.base;
+	}
 	if (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Gds)] != 0) {
 		prepared.gds.buffer = m_context.GetBufferCache().GetGdsBuffer()->Handle();
 	}
@@ -3290,11 +3330,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	const auto tick = m_context.GetTextureCache().m_gc_tick;
 	EXIT_IF(prepared.table_sources.size() != prepared.table_images.size());
 	const auto element_changed = [&](uint32_t slot) { BumpTableElementVersion(slot); };
-	for (size_t k = 0; k < prepared.table_images.size(); k++) {
-		const auto& source = prepared.table_sources[k];
-		auto& texture = *prepared.table_images[k];
-		auto& view    = *source.view;
-		if (stale_tables[k] || stale(texture)) {
+	const auto rebind_table = [&](TextureBinding& texture, const PreparedBindings::TableImageSource& source, bool was_stale) {
+		auto& view = *source.view;
+		if (was_stale || stale(texture)) {
 			if (auto* old_image = texture.TableImage().Get(texture_cache.m_slot_images)) {
 				old_image->binding = {};
 			}
@@ -3305,19 +3343,26 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		}
 		if (!texture.image_id) {
 			view.valid = false;
-			continue;
+			return;
 		}
 		if (auto* image = texture.TableImage().Get(texture_cache.m_slot_images);
 		    image != nullptr && TableViewCurrent(texture_cache, *image, texture, view)) {
 			image->tick_accessed_last = tick;
 			texture_cache.TouchImage(*image);
-			continue;
+			return;
 		}
 		texture.image_view = texture_cache.FindTexture(texture.image_id, texture.desc);
 		auto& image        = texture_cache.GetImage(texture.image_id);
 		view.state = ImageLookupState::Of(texture.image_id, image);
 		view.valid = TableViewKeepable(view.state, image);
 		element_changed(source.version);
+	};
+	for (size_t k = 0; k < prepared.table_images.size(); k++) {
+		rebind_table(*prepared.table_images[k], prepared.table_sources[k], stale_tables[k] != 0u);
+	}
+	EXIT_IF(prepared.runtime_table_sources.size() != prepared.runtime_table_images.size());
+	for (size_t k = 0; k < prepared.runtime_table_images.size(); k++) {
+		rebind_table(*prepared.runtime_table_images[k], prepared.runtime_table_sources[k], false);
 	}
 	if (prepared.tables_reused) {
 		RebindReusedTables(prepared);
@@ -3591,7 +3636,7 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 	m_table_fills.clear();
 	m_table_writes.clear();
 	const bool fill_writes = TableDescriptorWrites(m_context.GetGraphics().driver_id);
-	m_commit_capture_ok = m_commit_capture != nullptr && !m_commit_capture_failed;
+	m_commit_capture_ok = m_commit_capture != nullptr && !m_commit_capture_failed && !pipeline.uses_runtime_tables;
 	m_commit_capture_kinds.clear();
 	size_t image_cursor = 0;
 	vk::DescriptorBufferInfo address_buffer {};
@@ -3707,6 +3752,9 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			}
 		}
 		for (auto* binding: descriptors.table_images) {
+			transit(*binding);
+		}
+		for (auto* binding: descriptors.runtime_table_images) {
 			transit(*binding);
 		}
 		auto* table_state = static_cast<TableBindingState*>(descriptors.table_state);
@@ -4026,6 +4074,37 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 			vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, target.index, 1, &set,
 			                             0, nullptr);
 		}
+	}
+	if (pipeline.uses_runtime_tables) {
+		auto& heap = m_context.GetDescriptorHeap();
+		m_table_image_infos.clear();
+		m_runtime_table_live_serials.clear();
+		for (const auto* prepared: prepared_bindings) {
+			for (const auto* texture: prepared->runtime_table_images) {
+				m_table_image_infos.push_back(MakeImageInfo(*texture, 0u));
+				m_runtime_table_live_serials.push_back(texture->image_id ? texture->image_serial : 0u);
+			}
+		}
+		auto set = m_runtime_table_set;
+		if (set == nullptr || m_runtime_table_generation != heap.RuntimeTablePoolGeneration() ||
+		    m_runtime_table_infos != m_table_image_infos || m_runtime_table_serials != m_runtime_table_live_serials) {
+			set = heap.CommitRuntimeTable(static_cast<uint32_t>(std::max<size_t>(m_table_image_infos.size(), 1u)));
+			if (!m_table_image_infos.empty()) {
+				vk::WriteDescriptorSet write {};
+				write.dstSet          = set;
+				write.dstBinding      = ShaderRecompiler::IR::RuntimeTableBinding;
+				write.descriptorCount = static_cast<uint32_t>(m_table_image_infos.size());
+				write.descriptorType  = vk::DescriptorType::eSampledImage;
+				write.pImageInfo      = m_table_image_infos.data();
+				m_context.GetGraphics().device.updateDescriptorSets(1, &write, 0, nullptr);
+			}
+			m_runtime_table_set        = set;
+			m_runtime_table_generation = heap.RuntimeTablePoolGeneration();
+			m_runtime_table_infos      = m_table_image_infos;
+			m_runtime_table_serials    = m_runtime_table_live_serials;
+		}
+		vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout, ShaderRecompiler::IR::RuntimeTableSet, 1,
+		                             &set, 0, nullptr);
 	}
 }
 

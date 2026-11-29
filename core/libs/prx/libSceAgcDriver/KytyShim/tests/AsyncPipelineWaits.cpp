@@ -614,6 +614,10 @@ void CancelWakesWorkerWaits(GraphicContext& graphics, const std::vector<uint32_t
 	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
 	Require(Access::AsyncWorkersRunning(cache), "the pipeline cache started no async workers");
 	OpenGates opened;
+	{
+		std::lock_guard lock(g_gate.mutex);
+		g_gate.creators.clear();
+	}
 	const auto creations = ComputeEntered();
 	SetGate(false);
 	Access::QueueComputeAhead(cache, ahead.module);

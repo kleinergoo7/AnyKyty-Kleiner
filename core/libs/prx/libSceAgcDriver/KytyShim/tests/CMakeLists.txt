@@ -830,6 +830,9 @@ set_tests_properties(kyty_shim_compute_runtime_format_stores PROPERTIES TIMEOUT 
 add_test(NAME kyty_shim_compute_direct_image_banks COMMAND kyty_shim_compute_execution_tests direct-image-banks)
 set_tests_properties(kyty_shim_compute_direct_image_banks PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_compute_runtime_image_tables COMMAND kyty_shim_compute_execution_tests runtime-image-tables)
+set_tests_properties(kyty_shim_compute_runtime_image_tables PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_compute_narrow_image_atomic COMMAND kyty_shim_compute_execution_tests narrow-image-atomic)
 set_tests_properties(kyty_shim_compute_narrow_image_atomic PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
@@ -900,6 +903,9 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_descriptor_tables_bad COMMAND kyty_shim_descriptor_tables_tests bad)
     set_tests_properties(kyty_shim_descriptor_tables_bad PROPERTIES TIMEOUT 20 ENVIRONMENT "KYTY_TABLE_DESCRIPTOR_WRITES=2"
             PASS_REGULAR_EXPRESSION "invalid KYTY_TABLE_DESCRIPTOR_WRITES: 2" FAIL_REGULAR_EXPRESSION "did not stop")
+    add_test(NAME kyty_shim_runtime_image_table_bindings COMMAND kyty_shim_descriptor_tables_tests runtime-tables)
+    set_tests_properties(kyty_shim_runtime_image_table_bindings PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_runtime_image_table_bindings: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_descriptor_tables_draw COMMAND kyty_shim_descriptor_tables_tests draw)
     set_tests_properties(kyty_shim_descriptor_tables_draw PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77)
     add_test(NAME kyty_shim_image_heap_discovery COMMAND kyty_shim_descriptor_tables_tests heap-discovery)
@@ -1536,4 +1542,18 @@ target_link_libraries(kyty_shim_descriptor_pool_oversize_tests PRIVATE
         Kyty::gpu libkernel libc)
 add_test(NAME kyty_shim_descriptor_pool_oversize COMMAND kyty_shim_descriptor_pool_oversize_tests)
 set_tests_properties(kyty_shim_descriptor_pool_oversize PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77)
+add_test_executable(kyty_shim_runtime_table_pools_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/RuntimeTablePools.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_runtime_table_pools_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_runtime_table_pools_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_runtime_table_pools_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_runtime_table_pools_tests PRIVATE
+        "$<TARGET_GENEX_EVAL:kyty_shim_runtime_table_pools_tests,$<TARGET_PROPERTY:Kyty::gpu,INTERFACE_LINK_LIBRARIES>>"
+        Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_runtime_table_pools COMMAND kyty_shim_runtime_table_pools_tests)
+set_tests_properties(kyty_shim_runtime_table_pools PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_runtime_table_pools: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()

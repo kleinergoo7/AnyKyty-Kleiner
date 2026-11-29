@@ -315,8 +315,10 @@ uint32_t ImageTableSlot(EmitterState& state, uint32_t resource, uint32_t key) {
 	const auto slot = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpSelect, TypeU32(state), slot, in_range, mapped,
 	                          ConstantU32(state, 0));
-	return Binary(state, spv::OpIAdd, TypeU32(state), slot,
-	              ConstantU32(state, image.table_descriptor_base));
+	const auto table_base = image.table_capacity == IR::RuntimeTableCapacity
+	                            ? EmitShaderDataDwordLoad(state, state.program.bindings.RuntimeTableDword() + resource)
+	                            : ConstantU32(state, image.table_descriptor_base);
+	return Binary(state, spv::OpIAdd, TypeU32(state), slot, table_base);
 }
 
 uint32_t ImageTableElement(ValueEmitContext& ctx, const IR::Inst& inst,
@@ -1308,7 +1310,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		    image.dimension != ImageDimension::Dim2D ||
 		    mem.image_dimension != ImageDimension::Dim2D || mem.data_bits != 32u ||
 		    mem.image_sample_flags != Decoder::ImageSampleFlagLevelZero ||
-		    image.indirect_root != IR::ImageResource::NoIndirectImage ||
+		    image.indirect_root != IR::ImageResource::NoIndirectImage || image.table_capacity != 0u ||
 		    !state.program.info.samplers.at(mem.sampler).indirect_resources.empty()) {
 			ctx.Fail(inst, "packed UNorm sampling requires a direct 2D sample_lz");
 			return;

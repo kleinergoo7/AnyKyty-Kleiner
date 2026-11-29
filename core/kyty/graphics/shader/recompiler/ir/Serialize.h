@@ -273,7 +273,7 @@ KYTY_IO_FIELDS(ResourceSpecialization, a, b, c)
 template <class Stream, Is<Bindings> Object>
 void Io(Stream& io, Object& object) {
 	auto& [counts, mask, push, dispatch, ray_query, offset, table, clip, mips, strides,
-	       formats, banks, generic, uniform, uniform_index] = object;
+	       formats, banks, runtime_tables, generic, uniform, uniform_index] = object;
 	IoAll(io, counts, mask, push, dispatch, ray_query, offset, table);
 	IoExtendedResources(io, clip);
 	constexpr uint32_t extended = 1u << 31;
@@ -283,7 +283,7 @@ void Io(Stream& io, Object& object) {
 		strides = encoded_strides & ~extended;
 		generic = (encoded_strides & extended) != 0;
 	}
-	IoAll(io, formats, banks, uniform, uniform_index);
+	IoAll(io, formats, banks, runtime_tables, uniform, uniform_index);
 }
 KYTY_IO_FIELDS(TablePlan::Operand, a, b)
 KYTY_IO_FIELDS(TablePlan::Slot, a, b, c, d, e, f)
