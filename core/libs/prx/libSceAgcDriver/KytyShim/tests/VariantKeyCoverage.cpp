@@ -971,6 +971,42 @@ int main() {
 	FallbackBufferForms();
 	FallbackOnce();
 
+	{
+		const auto plan = CandidatePlan(ShaderType::Compute);
+
+		IR::ResourceSpecialization heap_spec;
+		{
+			IR::ResourceSpecialization::Image root;
+			root.indirect_root = 0;
+			root.heap = true;
+			root.dimension = Recompiler::Decoder::ImageDimension::Dim2D;
+			heap_spec.images.push_back(root);
+			heap_spec.images.push_back(root);
+		}
+
+		IR::ResourceSpecialization small_dense;
+		small_dense.images.resize(257);
+		small_dense.images[0].indirect_root = 0;
+		small_dense.images[0].dimension = Recompiler::Decoder::ImageDimension::Dim2D;
+		for (size_t i = 1; i < small_dense.images.size(); ++i) {
+			small_dense.images[i].indirect_root = 0;
+			small_dense.images[i].dimension = Recompiler::Decoder::ImageDimension::Dim2D;
+		}
+		Check(IR::CanRebindComputeImages(plan, heap_spec, small_dense),
+		      "heap compute dispatch can rebind to a dense fallback within 256 slots");
+
+		IR::ResourceSpecialization huge_dense;
+		huge_dense.images.resize(258);
+		huge_dense.images[0].indirect_root = 0;
+		huge_dense.images[0].dimension = Recompiler::Decoder::ImageDimension::Dim2D;
+		for (size_t i = 1; i < huge_dense.images.size(); ++i) {
+			huge_dense.images[i].indirect_root = 0;
+			huge_dense.images[i].dimension = Recompiler::Decoder::ImageDimension::Dim2D;
+		}
+		Check(!IR::CanRebindComputeImages(plan, heap_spec, huge_dense),
+		      "heap compute dispatch refuses dense fallback above 256 slots");
+	}
+
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
