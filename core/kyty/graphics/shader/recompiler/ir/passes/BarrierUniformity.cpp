@@ -50,7 +50,22 @@ size_t ImmediatePostdominator(const std::vector<std::vector<uint64_t>>& postdom,
 
 void DiagnoseBarrierUniformity(const Decoder::Program& decoded, const CFG::Graph& cfg,
                                const Program& program, ShaderStageInputInfo input) {
-	if (program.stage != ShaderType::TessellationControl && ShaderWorkgroupInput(program.stage, input) == nullptr) return;
+	const auto* workgroup = ShaderWorkgroupInput(program.stage, input);
+	if (program.stage != ShaderType::TessellationControl && workgroup == nullptr) return;
+	if (workgroup != nullptr) {
+		uint32_t remaining = program.wave_size;
+		bool     one_wave  = true;
+		for (size_t axis = 0; axis < 3u; axis++) {
+			const auto fallback  = axis < 2u ? 2u : 1u;
+			const auto dimension = workgroup->threads_num[axis] != 0u ? workgroup->threads_num[axis] : fallback;
+			if (dimension > remaining) {
+				one_wave = false;
+				break;
+			}
+			remaining /= dimension;
+		}
+		if (one_wave) return;
+	}
 	if (std::ranges::none_of(decoded.instructions, [](const Decoder::Instruction& inst) {
 		return inst.opcode == Decoder::Opcode::S_BARRIER;
 	})) return;
