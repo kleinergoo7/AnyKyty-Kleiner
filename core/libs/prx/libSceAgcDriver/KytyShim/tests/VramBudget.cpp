@@ -79,6 +79,7 @@ std::atomic<uint32_t> g_spill_requests {0};
 std::atomic<uint32_t> g_main_rejections {0};
 std::atomic<uint32_t> g_spill_rejections {0};
 std::atomic<uint32_t> g_dedicated_requests {0};
+std::atomic<uint32_t> g_main_allocations {0};
 std::atomic<bool> g_reject_all_main {false};
 std::atomic<bool> g_reject_first_spill {true};
 
@@ -115,6 +116,12 @@ VkResult VKAPI_CALL AllocateMainMemory(VkDevice device, const VkMemoryAllocateIn
 		g_main_rejections.fetch_add(1, std::memory_order_relaxed);
 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	}
+	return g_allocate_memory(device, info, callbacks, memory);
+}
+
+VkResult VKAPI_CALL CountMainMemory(VkDevice device, const VkMemoryAllocateInfo* info,
+                                    const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
+	g_main_allocations.fetch_add(1, std::memory_order_relaxed);
 	return g_allocate_memory(device, info, callbacks, memory);
 }
 
@@ -554,25 +561,34 @@ const char* CheckBudgetedBufferRetry(GraphicContext& graphics, bool spill_availa
 const char* CheckReportedBufferBudgetSpill(GraphicContext& graphics) {
 	g_unwrapped_memory_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2KHR>(
 	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties2);
-	if (g_unwrapped_memory_properties == nullptr) {
-		return "Vulkan memory budget properties query unavailable";
+	g_create_buffer = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer;
+	g_allocate_memory = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory;
+	if (g_unwrapped_memory_properties == nullptr || g_create_buffer == nullptr ||
+	    g_allocate_memory == nullptr) {
+		return "Vulkan memory budget or allocation query unavailable";
 	}
 	VmaVulkanFunctions functions {};
 	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
 	functions.vkGetPhysicalDeviceMemoryProperties2KHR = &ReportTinyDeviceLocalBudget;
+	VmaVulkanFunctions main_functions = functions;
+	main_functions.vkCreateBuffer = &CreateMainBuffer;
+	main_functions.vkAllocateMemory = &CountMainMemory;
 	VmaAllocatorCreateInfo create {};
 	create.instance         = graphics.instance;
 	create.physicalDevice   = graphics.physical_device;
 	create.device           = graphics.device;
-	create.pVulkanFunctions = &functions;
+	create.pVulkanFunctions = &main_functions;
 	create.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
 	create.flags            = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT |
 	                          VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	create.preferredLargeHeapBlockSize = ProbeBytes;
 	FaultAllocators allocators;
-	if (vmaCreateAllocator(&create, &allocators.main) != VK_SUCCESS ||
-	    vmaCreateAllocator(&create, &allocators.spill) != VK_SUCCESS) {
+	if (vmaCreateAllocator(&create, &allocators.main) != VK_SUCCESS) {
+		return "could not create the reported-budget test allocators";
+	}
+	create.pVulkanFunctions = &functions;
+	if (vmaCreateAllocator(&create, &allocators.spill) != VK_SUCCESS) {
 		return "could not create the reported-budget test allocators";
 	}
 	std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets {};
@@ -598,6 +614,8 @@ const char* CheckReportedBufferBudgetSpill(GraphicContext& graphics) {
 	fixture.memory_budget_ext_enabled         = true;
 	fixture.queue_family                      = graphics.queue_family;
 	const char* failure = nullptr;
+	g_main_requests.store(0, std::memory_order_relaxed);
+	g_main_allocations.store(0, std::memory_order_relaxed);
 	{
 		RenderContext renderer(graphics);
 		Buffer buffer(fixture, renderer.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0, AllFlags,
@@ -605,8 +623,15 @@ const char* CheckReportedBufferBudgetSpill(GraphicContext& graphics) {
 		const auto heap_count = graphics.physical_device_memory_properties.memoryHeapCount;
 		const auto main_count = AllocationCount(allocators.main, heap_count);
 		const auto spill_count = AllocationCount(allocators.spill, heap_count);
-		if (buffer.IsDeviceLocal() || main_count + spill_count != 1) {
-			failure = "64 MiB DeviceLocal buffer ignored the reported 1 MiB local heap budget";
+		std::fprintf(stderr, "reported-budget buffer: main creates=%u allocations=%u live=%" PRIu64
+		                     " spill live=%" PRIu64 " device-local=%u\n",
+		             g_main_requests.load(std::memory_order_relaxed),
+		             g_main_allocations.load(std::memory_order_relaxed), main_count, spill_count,
+		             static_cast<unsigned>(buffer.IsDeviceLocal()));
+		if (buffer.IsDeviceLocal() || main_count != 0 || spill_count != 1 ||
+		    g_main_requests.load(std::memory_order_relaxed) != 0 ||
+		    g_main_allocations.load(std::memory_order_relaxed) != 0) {
+			failure = "64 MiB DeviceLocal buffer allocated main memory before the 1 MiB budget spill";
 		}
 	}
 	allocators.Destroy();

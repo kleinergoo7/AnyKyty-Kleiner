@@ -108,7 +108,8 @@ private:
 		    !supported12.descriptorBindingUpdateUnusedWhilePending ||
 		    !supported12.descriptorBindingPartiallyBound || !supported12.hostQueryReset ||
 		    !supported12.timelineSemaphore || !supported12.bufferDeviceAddress ||
-		    !supported13.synchronization2 || !supported13.dynamicRendering) {
+		    !supported13.synchronization2 || !supported13.dynamicRendering ||
+		    !supported13.maintenance4) {
 			return false;
 		}
 		vk::PhysicalDeviceRobustness2FeaturesEXT robustness {.nullDescriptor = VK_TRUE};
@@ -124,7 +125,8 @@ private:
 		vk::PhysicalDeviceVulkan11Features features11 {
 		    .pNext = &features12, .storageBuffer16BitAccess = require_tiling};
 		const vk::PhysicalDeviceVulkan13Features features13 {
-		    .pNext = &features11, .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE};
+		    .pNext = &features11, .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE,
+		    .maintenance4 = VK_TRUE};
 		const bool sparse = sparse_buffers && supported.features.sparseBinding &&
 		                    supported.features.sparseResidencyBuffer &&
 		                    properties.properties.sparseProperties.residencyNonResidentStrict &&

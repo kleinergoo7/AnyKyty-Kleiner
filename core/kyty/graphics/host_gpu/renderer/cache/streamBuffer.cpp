@@ -270,9 +270,49 @@ void Buffer::Create(vk::BufferUsageFlags flags) {
 	const uint32_t    non_device_local_types =
 	    device_usage && graphics.spill_allocator != nullptr ? graphics.NonDeviceLocalMemoryTypes() : 0;
 	bool              spill_attempted = false;
-	auto              result        = static_cast<vk::Result>(vmaCreateBuffer(
-	    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
-	    &native_buffer, &m_allocation, &allocation_result));
+	bool              spill_first = false;
+	if (non_device_local_types != 0 && graphics.memory_budget_ext_enabled) {
+		const vk::DeviceBufferMemoryRequirements query {.pCreateInfo = &buffer_info};
+		const auto requirements = graphics.device.getBufferMemoryRequirements(query).memoryRequirements;
+		const auto& memory = graphics.physical_device_memory_properties;
+		uint32_t spill_types = requirements.memoryTypeBits & non_device_local_types;
+		if (usage == MemoryUsage::Stream) {
+			for (uint32_t type = 0; type < memory.memoryTypeCount; type++) {
+				if (!(memory.memoryTypes[type].propertyFlags & vk::MemoryPropertyFlagBits::eHostVisible)) {
+					spill_types &= ~(uint32_t {1} << type);
+				}
+			}
+		}
+		if (spill_types != 0) {
+			std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> budgets {};
+			vmaGetHeapBudgets(graphics.allocator, budgets.data());
+			uint32_t local_types = 0;
+			uint32_t fitting_local_types = 0;
+			for (uint32_t type = 0; type < memory.memoryTypeCount; type++) {
+				const auto bit = uint32_t {1} << type;
+				if ((requirements.memoryTypeBits & bit) == 0 ||
+				    (usage == MemoryUsage::Stream &&
+				     !(memory.memoryTypes[type].propertyFlags & vk::MemoryPropertyFlagBits::eHostVisible))) {
+					continue;
+				}
+				const auto heap = memory.memoryTypes[type].heapIndex;
+				if (!(memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+					continue;
+				}
+				local_types |= bit;
+				if (budgets[heap].usage <= budgets[heap].budget &&
+				    requirements.size <= budgets[heap].budget - budgets[heap].usage) {
+					fitting_local_types |= bit;
+				}
+			}
+			if (local_types != 0) {
+				spill_first = fitting_local_types == 0;
+				if (!spill_first) {
+					allocation_info.memoryTypeBits = fitting_local_types | spill_types;
+				}
+			}
+		}
+	}
 	const auto log_spill = [](uint64_t spilled_size) {
 		static std::atomic<uint32_t> reported {0};
 		if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -300,7 +340,21 @@ void Buffer::Create(vk::BufferUsageFlags flags) {
 		}
 		return spill_result;
 	};
-	if (result == vk::Result::eSuccess && non_device_local_types != 0 &&
+	auto result = vk::Result::eErrorOutOfDeviceMemory;
+	if (spill_first) {
+		spill_attempted = true;
+		result = try_host_spill(&native_buffer, &m_allocation, &allocation_result);
+		if (result == vk::Result::eSuccess) {
+			used_allocator = graphics.spill_allocator;
+			log_spill(size);
+		}
+	}
+	if (result != vk::Result::eSuccess) {
+		result = static_cast<vk::Result>(vmaCreateBuffer(
+		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+		    &native_buffer, &m_allocation, &allocation_result));
+	}
+	if (result == vk::Result::eSuccess && !spill_attempted && non_device_local_types != 0 &&
 	    graphics.memory_budget_ext_enabled) {
 		const auto& memory = graphics.physical_device_memory_properties;
 		const auto  heap   = memory.memoryTypes[allocation_result.memoryType].heapIndex;
@@ -323,7 +377,7 @@ void Buffer::Create(vk::BufferUsageFlags flags) {
 			}
 		}
 	}
-	if (result == vk::Result::eErrorOutOfDeviceMemory && device_usage &&
+	if (result == vk::Result::eErrorOutOfDeviceMemory && !spill_attempted && device_usage &&
 	    graphics.spill_allocator != nullptr) {
 		if (non_device_local_types != 0) {
 			spill_attempted = true;
