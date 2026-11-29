@@ -81,6 +81,11 @@ struct ImageHeapTestAccess {
 		return count;
 	}
 
+	static const Buffer* ListBuffer(const ImageHeap& heap, const void* owner) {
+		const auto list = heap.m_lists.find({owner, 0u});
+		return list == heap.m_lists.end() ? nullptr : list->second.buffer.get();
+	}
+
 	static const Buffer* ViewBuffer(const ImageHeap& heap, const ShaderRecompiler::IR::ImageHeapRequest& request) {
 		const auto memory = std::ranges::find_if(heap.m_memories, [&](const auto& item) { return item->base == request.base; });
 		if (memory == heap.m_memories.end()) return nullptr;
@@ -500,6 +505,74 @@ void CheckHeapReserve(GraphicContext& graphics, uint64_t address, uint64_t bytes
 	renderer.UnmapMemory(address, bytes);
 }
 
+void CheckHeapListEviction(GraphicContext& graphics, uint64_t address) {
+	RenderContext renderer(graphics);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto& heap = renderer.GetImageHeap();
+	IR::ImageResource root;
+	root.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto profile = IR::ImageTableHeapProfile(root, false);
+	constexpr uint32_t entries = IR::MaxIndirectDescriptorProbes;
+	const auto texture = HeapTexture(address + 0x4000u);
+	IR::ImageTableSnapshot table {.slots = {{}, texture}, .mapping = std::vector<uint32_t>(entries + 1u)};
+	table.mapping[0] = entries;
+	std::array<uint8_t, 9> owners {};
+	IR::ImageHeapView result;
+	const auto acquire = [&](size_t owner, uint32_t offset) {
+		table.offset = offset;
+		table.mapping.back() = owner == 0 || owner == 8 ? 1u : 0u;
+		return heap.AcquireList({.owner = &owners[owner], .root = &profile, .table = &table}, result);
+	};
+	heap.BeginDraw();
+	for (size_t owner = 0; owner < owners.size() - 1u; ++owner) {
+		Check(acquire(owner, 0u), "fill the table list budget with active lists");
+	}
+	Check(acquire(0, 32u) && result.slot_count == (entries - 1u) * 8u + 9u,
+	      "a full table fits with a nonzero aligned offset");
+	Check(acquire(1, 0u), "growing a table charges only its reserved slots");
+	Check(!acquire(8, 0u), "table list admission cannot evict a list used by this draw");
+	const auto* oldest = ImageHeapTestAccess::ListBuffer(heap, &owners[0]);
+	if (oldest == nullptr) return;
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "create the empty descriptor set layout");
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "create the table list pipeline layout");
+		return;
+	}
+	const auto expected = ImageHeapTestAccess::LiveSlot(heap, texture);
+	heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+	Buffer readback(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst,
+	                sizeof(uint32_t));
+	readback.CopyFrom(scheduler.Current(), *oldest, (entries - 1u) * 32u + 32u, 0, sizeof(uint32_t));
+
+	heap.BeginDraw();
+	Check(acquire(1, 0u), "refresh the second table list");
+	heap.BeginDraw();
+	for (size_t owner = 2; owner < owners.size() - 1u; ++owner) {
+		Check(acquire(owner, 0u), "reuse a resident table list");
+	}
+	Check(acquire(8, 0u) && ImageHeapTestAccess::ListBuffer(heap, &owners[0]) == nullptr,
+	      "table list admission reclaims the inactive list");
+	Check(ImageHeapTestAccess::LiveSlot(heap, texture) == expected,
+	      "eviction preserves the slot shared with the replacement list");
+	Check(acquire(1, 0u) && !acquire(0, 0u), "eviction preserves the newer list and all lists used by this draw");
+	scheduler.Finish();
+	readback.Invalidate(0, sizeof(uint32_t));
+	uint32_t last_slot = UINT32_MAX;
+	std::memcpy(&last_slot, readback.Mapped().data(), sizeof(last_slot));
+	Check(expected != 0u && last_slot == expected, "the evicted buffer remains valid for a recorded GPU read");
+	graphics.device.destroyPipelineLayout(layout.value);
+}
+
 void CheckHeapDiscovery(GraphicContext& graphics, uint64_t address, uint64_t bytes, bool verify) {
 	RenderContext renderer(graphics);
 	renderer.MapMemory(address, bytes);
@@ -655,6 +728,7 @@ int HeapReplay(bool discovery, bool verify = false) {
 	} else {
 		CheckHeapExhaustion(gpu.graphics, address, bytes);
 		CheckHeapReserve(gpu.graphics, address, bytes);
+		CheckHeapListEviction(gpu.graphics, address);
 	}
 	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");
 	return Finish();

@@ -55,7 +55,7 @@ thread_local std::vector<RecordBlocks> t_record_blocks;
 thread_local std::span<const ResourceSpecialization::Image> t_slot_views;
 thread_local bool t_fallback_forms = false;
 thread_local std::span<const uint32_t> t_fallback_slots;
-thread_local std::vector<uint8_t> t_fixed_heap_images;
+thread_local std::vector<uint8_t> t_fixed_images;
 
 struct FixedHeap {
 	std::vector<uint32_t>                      kinds;
@@ -78,13 +78,9 @@ FixedHeap GenericHeapViews(std::span<const ResourceSpecialization::Image> views,
 	return fixed;
 }
 
-void MarkFixedHeap(size_t index) {
-	if (t_fixed_heap_images.size() <= index) t_fixed_heap_images.resize(index + 1u, 0u);
-	t_fixed_heap_images[index] = 1u;
-}
-
-bool FixedHeapImage(size_t index) {
-	return index < t_fixed_heap_images.size() && t_fixed_heap_images[index] != 0u;
+void MarkFixedImage(size_t index) {
+	if (t_fixed_images.size() <= index) t_fixed_images.resize(index + 1u, 0u);
+	t_fixed_images[index] = 1u;
 }
 
 void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorValue>& descriptors,
@@ -93,14 +89,14 @@ void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorVal
 	auto root                    = fixed.views.front();
 	root.indirect_mapping_offset = static_cast<uint32_t>(flattened.size());
 	specializations[resource]    = root;
-	MarkFixedHeap(resource);
+	MarkFixedImage(resource);
 	flattened.insert(flattened.end(),
 	                 {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
 	for (size_t child = 1; child < fixed.views.size(); ++child) {
 		auto spec                    = fixed.views[child];
 		spec.indirect_mapping_offset = root.indirect_mapping_offset;
 		descriptors.push_back({.dword_count = 8u});
-		MarkFixedHeap(specializations.size());
+		MarkFixedImage(specializations.size());
 		specializations.push_back(spec);
 	}
 }
@@ -1090,10 +1086,15 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				ImageHeapView view;
 				const auto fixed_kinds = fixed_heap != nullptr ? std::span<const uint32_t>(fixed_heap->kinds)
 				                                               : std::span<const uint32_t> {};
-				if (image_heap && !avoid_heap && runtime.image_heap != nullptr &&
-				    image.resource_class == ImageResourceClass::Sampled &&
-				    image.mip_mode != ImageMipMode::Dynamic &&
-				    runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image, false, fixed_kinds, byte_keys},
+				const bool can_heap = image_heap && !avoid_heap && runtime.image_heap != nullptr &&
+				                      image.resource_class == ImageResourceClass::Sampled &&
+				                      image.mip_mode != ImageMipMode::Dynamic;
+				if (can_heap && count == 0u && fixed_heap != nullptr) {
+					if (!runtime.image_heap->NullSlots(view)) return false;
+					AppendFixedHeap(snapshot.flattened_srt, descriptors, specializations, resource_index, *fixed_heap, view);
+					return true;
+				}
+				if (can_heap && runtime.image_heap->Acquire({table_base, table_size, step, first, count, &image, false, fixed_kinds, byte_keys},
 				                                view)) {
 					snapshot.specialization_reads.emplace_back(table_base, table_size);
 					if (fixed_heap != nullptr) {
@@ -1935,9 +1936,11 @@ static void OrderDenseCandidates(ResourceSnapshot& snapshot, ResourceSpecializat
 }
 
 static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSnapshot& snapshot,
-                                        ResourceSpecialization& specialization) {
+                                        ResourceSpecialization& specialization,
+                                        std::span<const uint8_t> fixed_images = {}) {
+	const auto fixed_image = [&](size_t index) { return index < fixed_images.size() && fixed_images[index] != 0u; };
 	for (uint32_t i = 0; i < specialization.images.size(); i++) {
-		if (FixedHeapImage(i)) continue;
+		if (fixed_image(i)) continue;
 		const auto& descriptor = snapshot.images[i];
 		auto&       image      = specialization.images[i];
 		const auto  base_index = i < program.info.images.size() ? i : image.indirect_root;
@@ -2076,7 +2079,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 	}
 	for (uint32_t root_index = 0; root_index < specialization.images.size(); root_index++) {
 		auto& root = specialization.images[root_index];
-		if (root.indirect_root != root_index || FixedHeapImage(root_index)) {
+		if (root.indirect_root != root_index || fixed_image(root_index)) {
 			continue;
 		}
 		const auto key_count = root.indirect_mapping_offset < snapshot.flattened_srt.size()
@@ -3316,19 +3319,19 @@ static FixedCandidates GenericCandidates(std::span<const View> views, uint32_t r
 
 template <typename Specialization>
 static void AppendIdleCandidates(std::vector<uint32_t>& flattened_srt, std::vector<DescriptorValue>& descriptors,
-                                 std::vector<Specialization>& specializations, uint32_t resource,
-                                 uint32_t dword_count, FixedCandidates fixed) {
-	auto child          = specializations[resource];
-	child.indirect_root = resource;
-	for (uint32_t i = 0; i < fixed.children; ++i) {
+	                             std::vector<Specialization>& specializations, std::span<const Specialization> views,
+	                             uint32_t resource, uint32_t dword_count, uint32_t keys) {
+	auto& root                   = specializations[resource];
+	root                         = views[resource];
+	root.indirect_mapping_offset = static_cast<uint32_t>(flattened_srt.size());
+	flattened_srt.resize(flattened_srt.size() + 1u + keys * 2u, 0u);
+	if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) MarkFixedImage(resource);
+	for (size_t i = 0; i < views.size(); ++i) {
+		if (i == resource || views[i].indirect_root != resource) continue;
 		descriptors.push_back({.dword_count = dword_count});
-		specializations.push_back(child);
+		if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) MarkFixedImage(specializations.size());
+		specializations.push_back(views[i]);
 	}
-	auto& root                      = specializations[resource];
-	root.indirect_root              = resource;
-	root.indirect_mapping_offset    = static_cast<uint32_t>(flattened_srt.size());
-	root.indirect_search_iterations = std::bit_width(fixed.keys);
-	flattened_srt.resize(flattened_srt.size() + 1u + fixed.keys * 2u, 0u);
 }
 
 static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtRuntime& runtime,
@@ -3342,7 +3345,7 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 	t_indirect_buffer_failure = false;
 	t_indirect_sampler_failure = false;
 	t_record_blocks.clear();
-	t_fixed_heap_images.clear();
+	t_fixed_images.clear();
 	const SlotViews slot_views(program.stage == ShaderType::Compute ? views : std::span<const ResourceSpecialization::Image> {});
 	for (auto& keys: PlanScratch(program).selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) {
@@ -3563,7 +3566,8 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 			                                                : FixedHeap {};
 			if (!WalkedActive(program, image.source) || !WalkedImageActive(program, active_view)) {
 				if (fixed.keys != 0u)
-					AppendIdleCandidates(snapshot.flattened_srt, snapshot.images, specialization.images, i, 8u, fixed);
+					AppendIdleCandidates(snapshot.flattened_srt, snapshot.images, specialization.images,
+					                     std::span(fixed_layout->images), i, 8u, fixed.keys);
 				if (!fixed_heap.views.empty()) {
 					ImageHeapView idle;
 					if (runtime.image_heap == nullptr || !runtime.image_heap->NullSlots(idle)) return false;
@@ -3631,8 +3635,8 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 				                       ? GenericCandidates(std::span(fixed_layout->samplers), i) : FixedCandidates {};
 				if (!WalkedActive(program, source)) {
 					if (fixed.keys != 0u)
-						AppendIdleCandidates(snapshot.flattened_srt, snapshot.samplers, specialization.samplers, i, 4u,
-						                     fixed);
+						AppendIdleCandidates(snapshot.flattened_srt, snapshot.samplers, specialization.samplers,
+						                     std::span(fixed_layout->samplers), i, 4u, fixed.keys);
 				} else if (!MaterializeIndirectDescriptor(
 				        program, source, i, 4u, 4u, observed, snapshot, snapshot.samplers,
 				        specialization.samplers,
@@ -3699,7 +3703,7 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		}
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
-	return BuildResourceSpecialization(program, snapshot, specialization);
+	return BuildResourceSpecialization(program, snapshot, specialization, t_fixed_images);
 }
 
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,

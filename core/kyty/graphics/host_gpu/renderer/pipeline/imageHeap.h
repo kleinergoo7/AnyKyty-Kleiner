@@ -239,6 +239,7 @@ private:
 		size_t                  dirty_begin = 0;
 		size_t                  dirty_end   = 0;
 		size_t                  order       = 0;
+		uint64_t                draw        = 0;
 	};
 
 	struct Ring {
@@ -312,6 +313,7 @@ private:
 	bool     RangeUnchanged(Discovery& last);
 	bool     ReuseDcc(DccEntry& entry);
 	void     Invalidate(uint32_t profile);
+	bool     SelectTableListVictims(const ListKey& keep, size_t slots, std::vector<ListKey>& victims);
 	void     Assign(List& list, size_t slot, uint32_t entry);
 	void     Link(List& list, size_t slot, uint32_t entry);
 	void     Unlink(List& list, size_t slot, uint32_t entry);
