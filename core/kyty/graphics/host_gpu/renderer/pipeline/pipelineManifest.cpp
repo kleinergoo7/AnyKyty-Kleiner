@@ -328,7 +328,6 @@ struct PipelineCache::ManifestState {
 	std::vector<uint8_t>               module_failed;
 	std::vector<std::string>           module_failure;
 	std::unordered_map<uint64_t, std::string> refused_generics;
-	std::unordered_map<uint64_t, std::vector<uint32_t>> recorded_tables;
 	std::unordered_map<uint64_t, std::string> refused_recipes;
 	std::unordered_multimap<uint64_t, uint32_t> sampler_plan_modules;
 	std::unordered_set<uint64_t>       known_code;
@@ -1498,14 +1497,6 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			const auto index = static_cast<uint32_t>(state.warm_modules.size());
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
 			const auto& module = state.warm_modules.back();
-			if (!module.generic_graphics && module.stage != ShaderType::Compute) {
-				const auto& images = module.specialization.images;
-				if (std::ranges::any_of(images, [](const auto& image) { return image.table_capacity != 0u; })) {
-					auto& tables = state.recorded_tables[module.ProgramHash()];
-					if (tables.size() < images.size()) tables.resize(images.size(), 0u);
-					for (size_t i = 0; i < images.size(); ++i) tables[i] = std::max(tables[i], images[i].table_capacity);
-				}
-			}
 			state.missing_code.push_back(0);
 			state.module_rank.push_back(UseRank(module.ProgramHash()));
 			state.module_words.push_back(0);
@@ -3894,14 +3885,8 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		                                                     options);
 		plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 		if (record.generic_graphics) {
-			std::vector<uint32_t> recorded_tables;
-			{
-				std::scoped_lock lock(state.mutex);
-				if (const auto found = state.recorded_tables.find(record.ProgramHash()); found != state.recorded_tables.end())
-					recorded_tables = found->second;
-			}
 			const char* shape_refusal = "shape";
-			if (!ShaderRecompiler::IR::GenericGraphicsShape(*plan, specialization, &shape_refusal, recorded_tables)) {
+			if (!ShaderRecompiler::IR::GenericGraphicsShape(*plan, specialization, &shape_refusal)) {
 				refusal         = shape_refusal;
 				generic_refusal = true;
 				return;
