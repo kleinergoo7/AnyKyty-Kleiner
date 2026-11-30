@@ -135,7 +135,6 @@ void PipelineCache::StallScope::Stages(const std::array<const ShaderModule*, 4>&
 }
 
 void PipelineCache::NoteGenericServe(GenericServe state, uint64_t program) {
-	if (state == GenericServe::Served) Common::FrameProfile::Count(Common::FrameProfile::Counter::GenericServed);
 	if (state != GenericServe::Served && state != GenericServe::PipelineMissing &&
 	    t_draw_generic.state != GenericServe::Served) {
 		return;

@@ -23,6 +23,8 @@
 #endif
 #include <tuple>
 
+#include <vulkan/vulkan.hpp>
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -848,6 +850,15 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
         if (*seconds && !(**seconds >= 0.0 && **seconds <= 1.0e9)) seconds->reset();
     }
     for (auto* counter : {&o.shadersCompiled, &o.shadersFailed}) if (*counter < 0) *counter = 0;
+    for (auto& failure : o.renderFailures) {
+        failure.cause = SafeText(failure.cause, host).value_or("detail-unavailable");
+        failure.format = SafeText(failure.format, host).value_or("detail-unavailable");
+    }
+    std::ranges::sort(o.renderFailures, [](const auto& a, const auto& b) {
+        return a.count != b.count ? a.count > b.count :
+               std::tie(a.kind, a.cause, a.format) < std::tie(b.kind, b.cause, b.format);
+    });
+    if (o.renderFailures.size() > MaxListedFormats) o.renderFailures.resize(MaxListedFormats);
     if (o.cacheHits && *o.cacheHits < 0) o.cacheHits = 0;
 }
 
@@ -944,6 +955,21 @@ std::string RenderReport(const Report& report) {
     if (o.cacheHits) json.Int("cacheHits", o.cacheHits);
     if (o.shaderCompileMs) json.Number("compileMs", *o.shaderCompileMs);
     if (o.slowCompiles) json.Int("slowCompiles", o.slowCompiles);
+    if (o.renderFailureCount != 0) {
+        json.BeginObject("renderFailures");
+        json.Int("total", o.renderFailureCount);
+        json.BeginArray("causes");
+        for (const auto& failure : o.renderFailures) {
+            json.BeginObject();
+            json.String("kind", std::string_view(failure.kind));
+            json.String("cause", std::string_view(failure.cause));
+            json.String("format", std::string_view(failure.format));
+            json.Int("count", failure.count);
+            json.EndObject();
+        }
+        json.EndArray();
+        json.EndObject();
+    }
     json.BeginArray("unsupported");
     for (const auto& entry : o.unsupported) {
         json.BeginObject();
@@ -1029,15 +1055,17 @@ std::string Serialize(const Report& original, const HostIdentifiers& host) {
         auto text = RenderReport(report);
         if (text.size() <= MaxBytes) return text;
         auto& o = report.observed;
-        const std::size_t sizes[4] = {o.functions.size(), o.unsupported.size(), o.imageFormats.size(), o.descriptors.size()};
+        const std::array sizes{o.functions.size(), o.unsupported.size(), o.imageFormats.size(),
+                               o.descriptors.size(), o.renderFailures.size()};
         std::size_t longest = 0;
-        for (std::size_t index = 1; index < 4; ++index) if (sizes[index] > sizes[longest]) longest = index;
+        for (std::size_t index = 1; index < sizes.size(); ++index) if (sizes[index] > sizes[longest]) longest = index;
         if (sizes[longest] == 0) throw std::runtime_error("run report: the serialized report exceeds 65,536 bytes");
         switch (longest) {
             case 0: o.functions.pop_back(); ++o.truncated.functions; break;
             case 1: o.unsupported.pop_back(); ++o.truncated.unsupported; break;
             case 2: o.imageFormats.pop_back(); ++o.truncated.imageFormats; break;
-            default: o.descriptors.pop_back(); ++o.truncated.descriptors; break;
+            case 3: o.descriptors.pop_back(); ++o.truncated.descriptors; break;
+            default: o.renderFailures.pop_back(); break;
         }
     }
 }
@@ -1365,6 +1393,32 @@ struct Collector::GameState {
 
 constexpr std::size_t TrackedEntries = 512;
 
+constexpr std::array ExtraFailureFormats {
+    vk::Format::eA4R4G4B4UnormPack16, vk::Format::eA4B4G4R4UnormPack16, vk::Format::eA1B5G5R5UnormPack16
+};
+constexpr size_t CoreFailureFormats = static_cast<size_t>(vk::Format::eAstc12x12SrgbBlock) + 1;
+constexpr size_t OtherFailureFormat = CoreFailureFormats + ExtraFailureFormats.size();
+constexpr size_t FailureFormatCount = OtherFailureFormat + 1;
+
+size_t FailureFormatIndex(int32_t format) noexcept {
+    if (static_cast<uint32_t>(format) < CoreFailureFormats) return static_cast<size_t>(format);
+    switch (static_cast<vk::Format>(format)) {
+        case ExtraFailureFormats[0]: return CoreFailureFormats;
+        case ExtraFailureFormats[1]: return CoreFailureFormats + 1;
+        case ExtraFailureFormats[2]: return CoreFailureFormats + 2;
+        default: return OtherFailureFormat;
+    }
+}
+
+std::string FailureFormatName(size_t index) {
+    if (index == OtherFailureFormat) return "other Vulkan format";
+    const auto format = index < CoreFailureFormats ? static_cast<vk::Format>(index)
+                                                  : ExtraFailureFormats[index - CoreFailureFormats];
+    return vk::to_string(format);
+}
+
+static_assert(std::atomic<std::int64_t>::is_always_lock_free);
+
 struct Collector::Tables {
     std::timed_mutex mutex;
     std::vector<FunctionEntry> functions;
@@ -1374,6 +1428,9 @@ struct Collector::Tables {
     Truncated dropped;
     std::set<std::string> droppedFunctionKeys, droppedUnsupportedKeys, droppedFormatKeys;
     bool droppedSaturated = false;
+    std::array<std::array<std::array<std::atomic<std::int64_t>, FailureFormatCount>, FailureFormatCount>,
+               NullImageNames.size()> nullImages{};
+    std::array<std::array<std::atomic<std::int64_t>, SkipCauseNames.size()>, 2> skipped{};
 };
 
 Collector::Collector(Settings value) : settings(std::move(value)), game(std::make_shared<GameState>()), tables(std::make_shared<Tables>()) {
@@ -1538,6 +1595,25 @@ void Collector::NoteShader(int what) {
     (what == 0 ? compiled : what == 1 ? failedShaders : cacheHitCount).fetch_add(1, std::memory_order_relaxed);
 }
 
+void Collector::NoteRenderFailure(FailureKind kind, uint8_t cause, int32_t format, int32_t viewFormat) noexcept {
+    if (!started_) return;
+    switch (kind) {
+        case FailureKind::NullImage:
+            if (cause < NullImageNames.size()) {
+                tables->nullImages[cause][FailureFormatIndex(format)][FailureFormatIndex(viewFormat)]
+                    .fetch_add(1, std::memory_order_relaxed);
+            }
+            break;
+        case FailureKind::Draw:
+        case FailureKind::Dispatch:
+            if (cause < SkipCauseNames.size()) {
+                tables->skipped[kind == FailureKind::Draw ? 0 : 1][cause].fetch_add(1, std::memory_order_relaxed);
+            }
+            break;
+        case FailureKind::Count: break;
+    }
+}
+
 void Collector::NoteCompileTime(long long nanoseconds) {
     if (!started_ || nanoseconds < 0) return;
     compileNanos.fetch_add(nanoseconds, std::memory_order_relaxed);
@@ -1683,6 +1759,25 @@ Observations Collector::Observe() const {
         for (unsigned format = 0; format < formatCounterCount.load(); ++format) {
             const auto count = counters[format].load(std::memory_order_relaxed);
             if (count != 0) o.imageFormats.push_back({static_cast<std::int64_t>(format), std::nullopt, Status::Accepted, 5, static_cast<std::int64_t>(count)});
+        }
+    }
+    for (size_t cause = 0; cause < NullImageNames.size(); ++cause) {
+        for (size_t format = 0; format < FailureFormatCount; ++format) {
+            for (size_t view = 0; view < FailureFormatCount; ++view) {
+                const auto count = tables->nullImages[cause][format][view].load(std::memory_order_relaxed);
+                if (count == 0) continue;
+                o.renderFailureCount += count;
+                o.renderFailures.push_back({"null-image", std::string(NullImageNames[cause]),
+                                           FailureFormatName(format) + " as " + FailureFormatName(view), count});
+            }
+        }
+    }
+    for (size_t kind = 0; kind < tables->skipped.size(); ++kind) {
+        for (size_t cause = 0; cause < SkipCauseNames.size(); ++cause) {
+            const auto count = tables->skipped[kind][cause].load(std::memory_order_relaxed);
+            if (count == 0) continue;
+            o.renderFailureCount += count;
+            o.renderFailures.push_back({kind == 0 ? "draw" : "dispatch", std::string(SkipCauseNames[cause]), "n/a", count});
         }
     }
     std::unique_lock guard(tables->mutex, std::defer_lock);
@@ -1947,6 +2042,10 @@ extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept {
 
 extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept {
     if (collector != nullptr) collector->NoteShader(what);
+}
+
+extern "C" void LibcRunReportRenderFailure_nid_no_patch(uint8_t kind, uint8_t cause, int32_t format, int32_t viewFormat) noexcept {
+    if (collector != nullptr) collector->NoteRenderFailure(static_cast<RunReport::FailureKind>(kind), cause, format, viewFormat);
 }
 
 extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept {

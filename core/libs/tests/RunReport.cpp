@@ -1,6 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/RunReport.hpp"
+
+#include <vulkan/vulkan_core.h>
 #include "prx/libc/include/Shutdown.hpp"
 
 #include <atomic>
@@ -192,9 +194,29 @@ void FinishTests() {
     Require(SamePath(collector.ReportPath(), executable.path / "anyps5-report.json"), "the report is not next to the executable");
     Require(!fs::exists(collector.ReportPath()), "Start wrote a file");
     collector.NoteQuitRequested(true);
+    {
+        auto held = collector.LockTablesForTest();
+        collector.NoteRenderFailure(RunReport::FailureKind::NullImage, static_cast<uint8_t>(RunReport::NullImageCause::IncompatibleView),
+                                    VK_FORMAT_R16_UNORM, VK_FORMAT_R32_UINT);
+        collector.NoteRenderFailure(RunReport::FailureKind::NullImage, static_cast<uint8_t>(RunReport::NullImageCause::IncompatibleView),
+                                    VK_FORMAT_R16_UNORM, VK_FORMAT_R32_UINT);
+        collector.NoteRenderFailure(RunReport::FailureKind::Dispatch, static_cast<uint8_t>(RunReport::SkipCause::CompileCancelled));
+    }
+    const auto observed = collector.Snapshot(RunReport::Exit::Clean, {}, 3).observed;
+    Require(observed.renderFailureCount == 3 && observed.renderFailures.size() == 2,
+            "render failures were not counted");
+    Require(observed.renderFailures[0].kind == "null-image" &&
+                observed.renderFailures[0].format == "R16Unorm as R32Uint" &&
+                observed.renderFailures[0].count == 2 &&
+                observed.renderFailures[1].kind == "dispatch" &&
+                observed.renderFailures[1].cause == "compile-cancelled",
+            "render failure counts lost their cause or format");
     collector.Finish(RunReport::Exit::Clean, {RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, 3);
     const auto report = Read(collector.ReportPath());
     Require(Contains(report, "\"exit\": \"clean\"") && Contains(report, "\"exitCode\": 3") && Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "\"message\": \"The window was closed.\"") && Contains(report, "\"recovered\": false"), "the finished report is wrong: " + report);
+    Require(Contains(report, "\"renderFailures\"") && Contains(report, "\"total\": 3") &&
+                Contains(report, "\"kind\": \"null-image\"") && Contains(report, "\"kind\": \"dispatch\""),
+            "render failures are missing from the report");
     collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Other, RunReport::Reason::Crash, std::nullopt}, std::nullopt);
     Require(Read(collector.ReportPath()) == report, "a second finish changed the report");
     std::size_t files = 0;

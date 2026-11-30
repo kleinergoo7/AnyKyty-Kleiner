@@ -1,4 +1,5 @@
 #include "common/frameProfile.h"
+#include "common/skipLog.h"
 
 #include <atomic>
 #include <chrono>
@@ -94,6 +95,12 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "%s: FAILED: the profile is on before it starts\n", Name);
 		return 1;
 	}
+	const auto failures = Profile::FailureSerial();
+	Profile::Failure(Profile::EventKind::NullImage, Profile::OpKind::None, 0x99, "incompatible view");
+	if (Profile::FailureSerial() != failures) {
+		std::fprintf(stderr, "%s: FAILED: the disabled profile recorded a failure\n", Name);
+		return 1;
+	}
 	if (!Profile::Start(argv[1], 0, 300)) {
 		std::fprintf(stderr, "%s: FAILED: cannot start the profile in %s\n", Name, argv[1]);
 		return 1;
@@ -126,16 +133,18 @@ int main(int argc, char** argv) {
 			Profile::Event(Profile::EventKind::Stall, Profile::OpKind::Dispatch, 0x55, 0x66, 12.5,
 			               "compute-wait generic-unbound:cs");
 			for (int skip = 0; skip < 2; ++skip) {
-				Profile::Tally(Profile::EventKind::Skip, Profile::OpKind::Draw, 0x77, "NoPipeline");
+				Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoPipeline, 0x77);
 			}
+			Common::SkipLog::Request(0x78);
+			Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled);
+			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, 0x79);
 			for (int fallback = 0; fallback < 5000; ++fallback) {
 				Profile::Tally(Profile::EventKind::Fallback, Profile::OpKind::None, 0x88,
-				               "bindless table texture bound as null image");
+				               "buffer synchronized");
 			}
 			for (int image = 0; image < 3; ++image) {
-				Profile::Count(Counter::NullImages);
-				Profile::Tally(Profile::EventKind::NullImage, Profile::OpKind::None, 0x99, "incompatible view",
-				               "R8G8B8A8Unorm as R32Uint");
+				Profile::Failure(Profile::EventKind::NullImage, Profile::OpKind::None, 0x99, "incompatible view",
+				                 "R8G8B8A8Unorm as R32Uint");
 			}
 			{
 				const Scope flip(Stage::Flip);

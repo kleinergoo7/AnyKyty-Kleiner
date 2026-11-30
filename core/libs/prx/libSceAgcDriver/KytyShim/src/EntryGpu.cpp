@@ -13,6 +13,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libc/include/RunReport.hpp"
+#include "common/frameProfile.h"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #if defined(__linux__)
@@ -452,6 +453,7 @@ Libs::Graphics::RenderContext& Renderer() {
         s.startFailure = failure;
         std::rethrow_exception(failure);
     }
+    Common::FrameProfile::SetFailureSink(LibcRunReportRenderFailure_nid_no_patch);
     s.renderer.store(started, std::memory_order_release);
     started->GetPipelineCache().CancelCompileWaitsOn(LibcShutdownToken_nid_postfix());
     return *started;

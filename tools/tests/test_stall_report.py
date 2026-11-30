@@ -20,6 +20,17 @@ STATE = "cc=1 c0=R8G8B8A8Unorm depth=D32Sfloat m0=f"
 
 
 class StallReportTests(unittest.TestCase):
+    def test_session_includes_render_failures_from_the_run_report(self):
+        expected = {"total": 3, "causes": [
+            {"kind": "null-image", "cause": "incompatible view", "format": "R16Unorm as R16Unorm", "count": 2},
+            {"kind": "dispatch", "cause": "compile-cancelled", "format": "n/a", "count": 1},
+        ]}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "stderr.log").touch()
+            (root / "anyps5-report.json").write_text(json.dumps({"shaders": {"renderFailures": expected}}))
+            self.assertEqual(tool.Session(root / "stderr.log").summary()["failures"], expected)
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)

@@ -263,6 +263,8 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxPlainMutex.cpp
 )
 
+set_property(SOURCE src/RunReport.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}")
+
 find_package(Git QUIET)
 set(runReportRevisionRoot ${CMAKE_CURRENT_BINARY_DIR}/run_report_generated)
 add_custom_target(run_report_revision
@@ -364,7 +366,7 @@ endif()
 
 if(BUILD_TESTING)
     add_test_executable(run_report_tests ${LIBS_INCLUDE_DIR}/tests/RunReport.cpp)
-    target_include_directories(run_report_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_include_directories(run_report_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(run_report_tests PRIVATE libc)
     if(WIN32)
         target_link_libraries(run_report_tests PRIVATE shell32)

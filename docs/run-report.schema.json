@@ -154,6 +154,29 @@
         "cacheHits": { "$ref": "#/$defs/count" },
         "compileMs": { "type": "number", "minimum": 0, "maximum": 1000000000 },
         "slowCompiles": { "$ref": "#/$defs/count" },
+        "renderFailures": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "causes"],
+          "properties": {
+            "total": { "$ref": "#/$defs/positiveCount" },
+            "causes": {
+              "type": "array",
+              "maxItems": 100,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "cause", "format", "count"],
+                "properties": {
+                  "kind": { "enum": ["null-image", "draw", "dispatch"] },
+                  "cause": { "type": "string" },
+                  "format": { "type": "string" },
+                  "count": { "$ref": "#/$defs/positiveCount" }
+                }
+              }
+            }
+          }
+        },
         "unsupported": {
           "type": "array",
           "maxItems": 200,
