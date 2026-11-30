@@ -670,14 +670,17 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 					(reuse ? local_reuse_result : local_fallback_result) = local_result;
 					result = static_cast<vk::Result>(local_result);
 					if (result == vk::Result::eSuccess) {
-						static std::atomic<uint32_t> local_reported {0};
-						if (local_reported.fetch_add(1, std::memory_order_relaxed) < 8) {
+						static std::atomic<uint32_t> texture_reported {0};
+						static std::atomic<uint32_t> image_reported {0};
+						auto& reported = texture ? texture_reported : image_reported;
+						if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
 							std::fprintf(stderr,
 							             "[kyty-image-alloc] local fallback succeeded type=%u bytes=%" PRIu64
 							             " headroom=%" PRIu64 " growth=%" PRIu64
-							             " mode=%s reuse_slack=%" PRIu64 "\n",
+							             " mode=%s reuse_slack=%" PRIu64 " allocation=%u extent=%ux%u\n",
 							             info.memoryType, uint64_t {info.size}, plan.headroom, plan.growth,
-							             reuse ? "reuse" : "growth", plan.reuse_slack);
+							             reuse ? "reuse" : "growth", plan.reuse_slack, static_cast<unsigned>(allocation),
+							             create->extent.width, create->extent.height);
 						}
 					}
 				}
