@@ -311,6 +311,15 @@ int Run(GraphicContext& graphics) {
 		if (!binaries) {
 			result = RunFallbackOnly(graphics, dispatcher, big, directory);
 		} else {
+			vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDevicePipelineBinaryPropertiesKHR> binary_props;
+			graphics.physical_device.getProperties2(&binary_props.get<vk::PhysicalDeviceProperties2>());
+			const auto& bp = binary_props.get<vk::PhysicalDevicePipelineBinaryPropertiesKHR>();
+			const bool expected_disable = bp.pipelineBinaryInternalCache == VK_TRUE &&
+			                              bp.pipelineBinaryInternalCacheControl == VK_TRUE &&
+			                              bp.pipelineBinaryPrefersInternalCache == VK_FALSE;
+			Check(graphics.pipeline_binary_internal_cache_disabled == expected_disable,
+			      "pipeline_binary_internal_cache_disabled does not match physical device properties");
+
 			PipelineCache::Pipeline pipeline;
 			const auto              compile_started = std::chrono::steady_clock::now();
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,

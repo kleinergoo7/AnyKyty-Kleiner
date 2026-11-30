@@ -84,6 +84,7 @@ struct GraphicContext {
 	bool                               pipeline_library_enabled               = false;
 	bool                               pipeline_cache_persistent              = true;
 	bool                               compute_pipeline_binaries              = false;
+	bool                               pipeline_binary_internal_cache_disabled = false;
 	std::filesystem::path              compute_pipeline_binary_directory;
 #endif
 	bool                                      mesh_shader_enabled                   = false;
