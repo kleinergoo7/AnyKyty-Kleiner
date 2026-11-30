@@ -160,18 +160,12 @@ static int CopyEventFlagName(const char* name, std::string& copy) {
 }
 
 static bool StoreWaitCount(int* destination, int value) {
-    const int savedErrno = errno;
-    const bool stored = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
-    errno = savedErrno;
-    return stored;
+    return GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
 }
 
 static bool StoreResultPattern(uint64_t* destination, uint64_t value) {
     if (!destination) return true;
-    const int savedErrno = errno;
-    const bool stored = GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
-    errno = savedErrno;
-    return stored;
+    return GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
 }
 
 static bool WritableForWait(void* destination, std::size_t bytes) {
