@@ -401,6 +401,9 @@ void CheckRetainedImageTableMappings(IR::ResourcePlan& plan, IR::SrtRuntime runt
 			          std::ranges::all_of(flattened.subspan(offset + words, padded - words),
 			                              [](uint32_t word) { return word == 0u; }),
 			      "each flattened table preserves its mapping and zero padding at the shader's offset");
+			Check(padded > words && flattened.size() == offset + padded &&
+			          snapshot.flattened_srt.capacity() <= offset + padded,
+			      "a single padded image table retains no more than its prefix and padded mapping size");
 			if (std::ranges::find(captures, capture) == captures.end()) {
 				captures.push_back(capture);
 				raw_bytes += capture->raw.capacity() * sizeof(uint32_t);
@@ -457,6 +460,7 @@ void RebindTableAndHeap(bool on) {
 	Materialized table;
 	Materialized native_heap;
 	table.ok = IR::MaterializeResources(plan, runtime, table.snapshot, table.specialization);
+	const auto original_allow_direct = heap.allow_direct;
 	heap.allow_direct = true;
 	native_heap.ok = IR::MaterializeResources(plan, runtime, native_heap.snapshot, native_heap.specialization);
 	Check(table.ok && native_heap.ok, "the fixture materializes both table and heap addressing");
@@ -507,6 +511,7 @@ void RebindTableAndHeap(bool on) {
 	CheckRetainedImageTableMappings(plan, runtime, 65536u);
 	plan.info.images.front().r128 = original_width;
 	indirect->table_mask = original_mask;
+	heap.allow_direct = original_allow_direct;
 	CheckImageTableWidths(plan, runtime, heap, on);
 }
 
