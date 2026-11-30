@@ -44,14 +44,21 @@ def run_guarded(command, work, log, payload=None, env=None):
 def read_recipes(path, selection):
     rows = defaultdict(set)
     with path.open() as stream:
-        if stream.readline().strip() != 'kyty compute recipes 1':
+        header = stream.readline().strip()
+        if header not in ('kyty compute recipes 1', 'kyty compute recipes 2'):
             raise ValueError('unsupported recipe version')
+        per_program = header.endswith(' 2')
+        seen = set()
         for line in stream:
-            digest, *values = line.split()
-            if len(values) != 7 or not re.fullmatch('[0-9a-f]{16}', digest):
+            digest, values = line.strip().split(maxsplit=1)
+            if not re.fullmatch('[0-9a-f]{16}', digest) or per_program and digest in seen:
                 raise ValueError('invalid compute recipe')
+            seen.add(digest)
+            states = [tuple(map(int, row.split())) for row in (values.split(';') if per_program else [values])]
+            if any(len(state) != 7 or any(not 0 <= value <= 0xffffffff for value in state) for state in states):
+                raise ValueError('invalid compute recipe state')
             if selection is None or digest in selection:
-                rows[int(digest, 16)].add(tuple(map(int, values)))
+                rows[int(digest, 16)].update(states)
     return rows
 
 
@@ -79,6 +86,8 @@ def inventory(args, binary):
         bindings.append((image, mapping))
     command = [sys.executable, tools / 'compute_recipes.py', store, args.output / 'creation-records.bin',
                '--output', args.output / 'compute-recipes.txt']
+    if args.program_recipes:
+        command.append('--per-program')
     for image, mapping in bindings:
         command.extend(('--bindings', image, mapping))
     recipes = subprocess.run(command)
@@ -307,6 +316,8 @@ def main():
                       help='resolve detached shader headers with verified creation argument file offsets')
     scan.add_argument('--graphics-bundle', type=Path, metavar='ASSET',
                       help='also export shipped shader stage pairs and render-state selections from a readable effect bundle')
+    scan.add_argument('--program-recipes', action='store_true',
+                      help='require complete code-store header coverage and emit program-keyed compute recipes')
     select = commands.add_parser('select', help='select shipped compute pass programs for prepare --select')
     select.add_argument('inventory', type=Path, help='shipped effect inventory JSON')
     select.add_argument('recipes', type=Path, help='validated compute creation recipes')
@@ -318,7 +329,7 @@ def main():
     select.add_argument('--output', type=Path, metavar='FILE', help='write the selected program IDs to a new file')
     prep = commands.add_parser('prepare')
     prep.add_argument('store', type=Path)
-    prep.add_argument('recipes', type=Path)
+    prep.add_argument('recipes', type=Path, help='legacy or program-keyed compute recipes from inventory')
     prep.add_argument('--select', type=Path)
     prep.add_argument('--signatures', type=Path)
     graphics = commands.add_parser('prepare-graphics', help='prepare generic graphics modules and pipeline signatures')
