@@ -324,6 +324,14 @@ if(MINGW)
 endif()
 
 if(BUILD_TESTING)
+    add_test(NAME kyty_shader_store_stamp_boundaries COMMAND ${CMAKE_COMMAND}
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/tests/kyty_shader_store_stamp_boundaries"
+        "-DSTAMP_SCRIPT=${CMAKE_SOURCE_DIR}/core/kyty/cmake/shader_store_stamp.cmake"
+        "-DGUARD_SCRIPT=${CMAKE_SOURCE_DIR}/core/kyty/cmake/check_shader_store_sources.cmake"
+        "-DSOURCE_MODULE=${CMAKE_SOURCE_DIR}/core/kyty/cmake/ShaderStoreSources.cmake"
+        "-DACTUAL_SOURCE_ROOT=${CMAKE_SOURCE_DIR}/core/kyty"
+        -P "${CMAKE_SOURCE_DIR}/core/kyty/tools/tests/ShaderStoreStamp.cmake")
+    set_tests_properties(kyty_shader_store_stamp_boundaries PROPERTIES TIMEOUT 20)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     add_test_executable(pad_command_file_tests core/libs/prx/libScePad/tests/InputCommandFile.cpp)
     target_include_directories(pad_command_file_tests PRIVATE core/libs)

@@ -257,6 +257,8 @@ jobs:
           for test in $KYTY_REPLAY_TESTS; do
             ctest --test-dir build -R "^${test}$" --output-on-failure --no-tests=error
           done
+      - name: Verify shader store stamp boundaries
+        run: ctest --test-dir build -R '^kyty_shader_store_stamp_boundaries$' --output-on-failure --no-tests=error
       - name: Show the ccache statistics
         if: ${{ !cancelled() && steps.ccache.outcome == 'success' }}
         run: ccache -s
@@ -519,6 +521,8 @@ jobs:
           for test in $KYTY_REPLAY_TESTS; do
             ctest --test-dir build -R "^${test}$" --output-on-failure --no-tests=error
           done
+      - name: Verify shader store stamp boundaries
+        run: ctest --test-dir build -R '^kyty_shader_store_stamp_boundaries$' --output-on-failure --no-tests=error
       - name: Show the ccache statistics
         if: ${{ !cancelled() && steps.ccache.outcome == 'success' }}
         run: ccache -s
