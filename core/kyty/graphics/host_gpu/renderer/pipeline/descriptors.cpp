@@ -34,6 +34,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
+#include "prx/libc/include/RunReport.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -807,9 +808,15 @@ static bool MatchTextureMipView(ImageInfo& info, ImageInfo physical, uint32_t ph
 
 static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::ImageResource& resource,
                                                const ShaderTextureResource& descriptor) {
-	const auto unsupported = [](std::string reason) {
+	using RunReport::NullImageCause;
+	const auto unsupported = [](NullImageCause cause, std::string reason,
+	                            vk::Format format = vk::Format::eUndefined,
+	                            vk::Format view = vk::Format::eUndefined) {
 		TextureDescDerivation derived;
 		derived.unsupported = std::move(reason);
+		derived.refusal = cause;
+		derived.pixel_format = format;
+		derived.view_format = view;
 		return derived;
 	};
 	const bool storage = resource.written;
@@ -838,7 +845,7 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	     (base_level != 0 || last_level == 0 || last_level > 3 || max_mip != last_level ||
 	      !msaa_tile || (descriptor.MsaaDepth() && !depth_tile) ||
 	      (!msaa_array && (descriptor.Depth() != 0 || descriptor.BaseArray5() != 0))))) {
-		return unsupported(fmt::format(
+		return unsupported(NullImageCause::InvalidMipView, fmt::format(
 		    "unsupported texture mip view: base={} last={} levels={} max={} type={} tile={} "
 		    "class={} numeric={} dimension={} mip_mode={} read={} written={} "
 		    "dwords={:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}",
@@ -864,10 +871,11 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	                   Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
 	if (!storage && resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled &&
 	    !sampled_numeric_class) {
-		return unsupported(fmt::format("sampled image numeric class mismatch: numeric={} format={} "
+		return unsupported(NullImageCause::NumericClassMismatch, fmt::format("sampled image numeric class mismatch: numeric={} format={} "
 		                               "addr={:#018x}",
 		                               static_cast<uint32_t>(resource.numeric_class),
-		                               static_cast<uint32_t>(format), address));
+		                               static_cast<uint32_t>(format), address),
+		                   surface_format.vk_format, surface_format.vk_format);
 	}
 
 	const bool    volume       = type == Prospero::ImageType::kColor3D;
@@ -905,7 +913,8 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	}
 	const bool element_layout = desc.info.HasElementLayout();
 	if (!element_layout || !desc.info.HasTiledLayout()) {
-		auto derived = unsupported(fmt::format(
+		const auto cause = element_layout ? NullImageCause::UnsupportedTiling : NullImageCause::UnsupportedElementFormat;
+		auto derived = unsupported(cause, fmt::format(
 		    "{}: format={} tile={} type={} extent={}x{}x{} "
 		    "levels={} layers={} addr={:#018x} "
 		    "dwords={:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}",
@@ -915,7 +924,7 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 		    static_cast<uint32_t>(descriptor.Type()), width, height, depth, levels, image_layers,
 		    address, descriptor.fields[0], descriptor.fields[1], descriptor.fields[2],
 		    descriptor.fields[3], descriptor.fields[4], descriptor.fields[5], descriptor.fields[6],
-		    descriptor.fields[7]));
+		    descriptor.fields[7]), pixel_format, view_format);
 		derived.unknown_tiling = true;
 		derived.desc.info      = std::move(desc.info);
 		return derived;
@@ -926,11 +935,11 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 		                           view_base)) {
 			if (base_level >= physical_levels ||
 			    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
-				return unsupported(fmt::format(
+				return unsupported(NullImageCause::InvalidMipView, fmt::format(
 				    "unsupported texture mip view changes physical layout: base={} last={} max={} "
 				    "extent={}x{}x{} tile={}",
 				    base_level, last_level, max_mip, width, height, depth,
-				    static_cast<uint32_t>(tile)));
+				    static_cast<uint32_t>(tile)), pixel_format, view_format);
 			}
 			view_levels                = physical_levels - base_level;
 			desc.info.resources.levels = physical_levels;
@@ -943,12 +952,12 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	const auto alignment = desc.info.DataAlignment();
 	if (desc.info.data.size == 0 || alignment == 0 ||
 	    (address & (static_cast<uint64_t>(alignment) - 1u)) != 0) {
-		return unsupported(fmt::format(
+		return unsupported(NullImageCause::InvalidDataRange, fmt::format(
 		    "unsupported texture data range: addr={:#018x} size={:#x} alignment={:#x} "
 		    "dwords={:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x},{:08x}",
 		    address, desc.info.data.size, alignment, descriptor.fields[0], descriptor.fields[1],
 		    descriptor.fields[2], descriptor.fields[3], descriptor.fields[4], descriptor.fields[5],
-		    descriptor.fields[6], descriptor.fields[7]));
+		    descriptor.fields[6], descriptor.fields[7]), pixel_format, view_format);
 	}
 	if (storage) {
 		ValidateStorageTexture(resource, descriptor, desc.info.data.size);
@@ -964,7 +973,7 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	std::string view_unsupported;
 	if (!TextureViewInfo(resource, descriptor, view_format, surface_format, storage, view_levels,
 	                     desc.info.resources.layers, desc.view_info, view_unsupported)) {
-		return unsupported(std::move(view_unsupported));
+		return unsupported(NullImageCause::InvalidView, std::move(view_unsupported), pixel_format, view_format);
 	}
 	desc.view_info.base_level = view_base;
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
@@ -1092,15 +1101,21 @@ static void ReportDeclinedTiling(const ShaderRecompiler::IR::ImageResource&   re
 	             value.dwords[4], value.dwords[5], value.dwords[6], value.dwords[7]);
 }
 
-static void NoteNullImage(const char* why, vk::Format image_format, vk::Format view_format) {
-	const auto format = fmt::format("{} as {}", vk::to_string(image_format), vk::to_string(view_format));
-	Common::FrameProfile::Failure(Common::FrameProfile::EventKind::NullImage, Common::FrameProfile::OpKind::None,
-	                              Common::HackNotice::CurrentShaderSlot(), why, format.c_str());
+static void NoteNullImage(RunReport::NullImageCause cause, vk::Format image_format, vk::Format view_format) {
+	Common::FrameProfile::RecordFailure(static_cast<uint8_t>(RunReport::FailureKind::NullImage),
+	                                    static_cast<uint8_t>(cause), static_cast<int32_t>(image_format),
+	                                    static_cast<int32_t>(view_format));
+	if (Common::FrameProfile::On()) [[unlikely]] {
+		const auto format = fmt::format("{} as {}", vk::to_string(image_format), vk::to_string(view_format));
+		Common::FrameProfile::Failure(Common::FrameProfile::EventKind::NullImage, Common::FrameProfile::OpKind::None,
+		                              Common::HackNotice::CurrentShaderSlot(),
+		                              RunReport::NullImageNames[static_cast<size_t>(cause)], format);
+	}
 }
 
 static TextureBinding DeclineTableView(TextureCache::ImageDesc& desc, vk::Format image_format,
                                        vk::Format view_format) {
-	NoteNullImage("incompatible view", image_format, view_format);
+	NoteNullImage(RunReport::NullImageCause::IncompatibleView, image_format, view_format);
 	Common::HackNotice::Report(
 	    "bindless table texture bound as null image",
 	    "RenderExecutor::ResolveTexture (incompatible image view)", 0, 0,
@@ -1125,10 +1140,10 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 
 	auto& texture_cache = m_context.GetTextureCache();
 	if (descriptor.IsNull()) {
-		NoteNullImage("null guest descriptor", vk::Format::eUndefined, vk::Format::eUndefined);
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 
+	using RunReport::NullImageCause;
 	const auto key    = MakeTextureDescKey(resource, value);
 	auto       cached = m_texture_descs.find(key);
 	if (cached == m_texture_descs.end()) {
@@ -1151,30 +1166,29 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		EXIT("%s\n", derived.unsupported.c_str());
 	}
 	if (candidate) {
-		const auto& info     = derived.desc.info;
-		const char* declined = !derived.unsupported.empty() ? derived.unsupported.c_str()
-		                       : derived.unknown_tiling     ? "unsupported tiling"
-		                       : !info.data.Valid()         ? "data range outside guest memory"
-		                       : info.metadata.kind != ImageMetadataKind::None &&
-		                               !GuestRange {info.metadata.range.address,
-		                                            std::max<uint64_t>(info.metadata.range.size, 1)}
-		                                    .Valid()
-		                           ? "metadata range outside guest memory"
-		                           : nullptr;
-		if (declined != nullptr) {
+		const auto& info = derived.desc.info;
+		const auto cause = !derived.unsupported.empty() ? derived.refusal
+		                   : !info.data.Valid() ? NullImageCause::DataOutsideGuestMemory
+		                   : info.metadata.kind != ImageMetadataKind::None &&
+		                         !GuestRange {info.metadata.range.address, std::max<uint64_t>(info.metadata.range.size, 1)}.Valid()
+		                       ? NullImageCause::MetadataOutsideGuestMemory
+		                       : NullImageCause::Count;
+		if (cause != NullImageCause::Count) {
 			static std::atomic_bool reported {false};
 			if (!reported.exchange(true, std::memory_order_relaxed)) {
+				const auto* declined = derived.unsupported.empty() ? RunReport::NullImageNames[static_cast<size_t>(cause)].data()
+				                                                  : derived.unsupported.c_str();
 				LOGF("Texture: a T# candidate the host cannot view is bound as a null image "
 				     "(shader 0x%016" PRIx64 "): %s\n",
 				     Common::HackNotice::CurrentShaderSlot(), declined);
 			}
-			NoteNullImage(declined, derived.pixel_format, derived.view_format);
+			NoteNullImage(cause, derived.pixel_format, derived.view_format);
 			return {.layout = vk::ImageLayout::eGeneral};
 		}
 	}
 	if (resource.heap &&
 	    !m_context.IsMapped(derived.desc.info.data.address, derived.desc.info.data.size)) {
-		NoteNullImage("unmapped memory", derived.pixel_format, derived.view_format);
+		NoteNullImage(NullImageCause::UnmappedMemory, derived.pixel_format, derived.view_format);
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	const bool reusable = !table_candidate && !storage && examined == nullptr &&
@@ -1203,12 +1217,12 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	     (desc.info.metadata.kind != ImageMetadataKind::None &&
 	      !Libs::LibKernel::Memory::IsBackingReadable(desc.info.metadata.range.address,
 	                                                  desc.info.metadata.range.size)))) {
-		NoteNullImage("unreadable memory", pixel_format, view_format);
+		NoteNullImage(NullImageCause::UnreadableMemory, pixel_format, view_format);
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	desc.candidate = candidate;
 	ImageId     depth_source;
-	const char* refusal = "the texture cache declined it";
+	auto        refusal = NullImageCause::TextureCacheDeclined;
 	auto        id      = table_candidate
 	                          ? texture_cache.FindImageSpeculative(desc, shader_conversion, &depth_source, &refusal)
 	                          : texture_cache.FindImage(desc, shader_conversion, &refusal);
@@ -1220,7 +1234,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		if (table_candidate) {
 			Common::HackNotice::Report("bindless table texture bound as null image",
 			                           "RenderExecutor::ResolveTexture (texture cache declined)", 0, 0,
-			                           refusal, false);
+			                           RunReport::NullImageNames[static_cast<size_t>(refusal)], false);
 			return {id, nullptr, std::move(desc)};
 		}
 		return {.desc = std::move(desc), .layout = vk::ImageLayout::eGeneral};
@@ -1253,7 +1267,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 				     Common::HackNotice::CurrentShaderSlot(), desc.info.data.address,
 				     descriptor.fields[6], descriptor.fields[7]);
 			}
-			NoteNullImage("incompatible depth view", image->info.pixel_format, pixel_format);
+			NoteNullImage(NullImageCause::IncompatibleDepthView, image->info.pixel_format, pixel_format);
 			return {.layout = vk::ImageLayout::eGeneral};
 		}
 		ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format,

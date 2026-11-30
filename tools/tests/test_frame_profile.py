@@ -298,9 +298,13 @@ class EngineRun(unittest.TestCase):
             self.assertGreater(first["ops"][0]["us"], 1000)
             self.assertEqual(first["game"]["submits"], 1)
             self.assertEqual(first["stalls"][0]["cause"], "compute-wait generic-unbound:cs")
-            self.assertEqual(first["counts"]["skipped"], 2)
-            self.assertEqual(first["skipped"], [{"op": "draw", "shader": "0000000000000077", "cause": "no-pipeline",
-                                                "status": "failure", "format": "n/a", "n": 2}])
+            self.assertEqual(first["counts"]["skipped"], 3)
+            self.assertEqual(first["skipped"], [
+                {"op": "draw", "shader": "0000000000000077", "cause": "no-pipeline",
+                 "status": "failure", "format": "n/a", "n": 2},
+                {"op": "dispatch", "shader": "0000000000000078", "cause": "compile-cancelled",
+                 "status": "failure", "format": "n/a", "n": 1},
+            ])
             self.assertEqual(first["fallbacks"][0]["n"], 5000)
             self.assertEqual(first["fallbacks_more"], 0)
             self.assertEqual(first["null_images"], [{"op": "other", "shader": "0000000000000099", "cause": "incompatible view",

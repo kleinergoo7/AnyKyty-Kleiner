@@ -35,7 +35,7 @@ extern "C" bool LibcRunReportEnabled_nid_no_patch() noexcept;
 extern "C" void LibcRunReportMilestone_nid_no_patch(int milestone) noexcept;
 extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept;
 extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept;
-extern "C" void LibcRunReportRenderFailure_nid_no_patch(const char* kind, const char* cause, const char* format) noexcept;
+extern "C" void LibcRunReportRenderFailure_nid_no_patch(uint8_t kind, uint8_t cause, int32_t format, int32_t viewFormat) noexcept;
 extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept;
 extern "C" void LibcRunReportUnsupportedInstruction_nid_no_patch(const char* encoding, const char* opcode, long long opcodeValue, const char* file, int line) noexcept;
 extern "C" void LibcRunReportImageFormat_nid_no_patch(unsigned format, const char* name, int status, int usage) noexcept;
@@ -45,6 +45,96 @@ extern "C" void LibcRunReportSetFormatCounters_nid_no_patch(const std::atomic<un
 extern "C" void LibcRunReportSetGpu_nid_no_patch(unsigned vendorId, const char* name, const char* driver, unsigned apiVersion) noexcept;
 
 namespace RunReport {
+
+enum class FailureKind : uint8_t { NullImage, Draw, Dispatch, Count };
+
+enum class NullImageCause : uint8_t {
+    TextureCacheDeclined,
+    IncompatibleView,
+    IncompatibleDepthView,
+    InvalidMipView,
+    NumericClassMismatch,
+    UnsupportedTiling,
+    UnsupportedElementFormat,
+    InvalidDataRange,
+    InvalidView,
+    DataOutsideGuestMemory,
+    MetadataOutsideGuestMemory,
+    UnmappedMemory,
+    UnreadableMemory,
+    BoundDepthTarget,
+    DepthImageShape,
+    SmallerImage,
+    HeapImageExtent,
+    Count
+};
+
+inline constexpr std::array<std::string_view, static_cast<size_t>(NullImageCause::Count)> NullImageNames {
+    "the texture cache declined it",
+    "incompatible view",
+    "incompatible depth view",
+    "unsupported texture mip view",
+    "sampled image numeric class mismatch",
+    "unsupported tiling",
+    "unsupported texture element format",
+    "unsupported texture data range",
+    "unsupported texture view",
+    "data range outside guest memory",
+    "metadata range outside guest memory",
+    "unmapped memory",
+    "unreadable memory",
+    "a bound depth target holds its address",
+    "a depth image of another shape holds its address",
+    "a smaller image of its format holds its address",
+    "a GPU-written heap image of another extent holds its address",
+};
+
+enum class SkipCause : uint8_t {
+    Unknown,
+    UnresolvableResources,
+    CallTables,
+    UnsupportedCall,
+    RecompilerStopped,
+    StageNotPrepared,
+    FailedVariant,
+    ModuleNotBuilt,
+    NoPipeline,
+    TessellationOff,
+    TessellationWithGeometry,
+    TessellationLayout,
+    MeshLimits,
+    CompileCancelled,
+    ProgramUnavailable,
+    RuntimeTableLimit,
+    UnsupportedTopology,
+    NoFramebuffer,
+    MissingVertexExports,
+    MissingComputeProgram,
+    Count
+};
+
+inline constexpr std::array<std::string_view, static_cast<size_t>(SkipCause::Count)> SkipCauseNames {
+    "unknown",
+    "unresolvable-resources",
+    "call-tables",
+    "unsupported-call",
+    "recompiler-stopped",
+    "stage-not-prepared",
+    "failed-variant",
+    "module-not-built",
+    "no-pipeline",
+    "tessellation-off",
+    "tessellation-with-geometry",
+    "tessellation-layout",
+    "mesh-limits",
+    "compile-cancelled",
+    "program-unavailable",
+    "runtime-table-limit",
+    "unsupported-topology",
+    "no-framebuffer",
+    "missing-vertex-exports",
+    "missing-compute-program",
+};
 
 inline constexpr std::size_t MaxBytes = 65536;
 inline constexpr std::size_t MaxListedFunctions = 200;
@@ -298,7 +388,7 @@ public:
     std::vector<double> FrameTimesMilliseconds() const;
     void NoteMissingFunction(std::string_view library, std::string_view name, std::string_view source);
     void NoteShader(int what);
-    void NoteRenderFailure(std::string_view kind, std::string_view cause, std::string_view format);
+    void NoteRenderFailure(FailureKind kind, uint8_t cause, int32_t format = 0, int32_t viewFormat = 0) noexcept;
     void NoteCompileTime(long long nanoseconds);
     double CompileMilliseconds() const;
     void NoteUnsupportedInstruction(std::optional<std::string> encoding, std::optional<std::string> opcode, std::optional<std::int64_t> opcodeValue, std::string_view source);

@@ -8,6 +8,7 @@
 #include "common/hackNotice.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "prx/libc/include/RunReport.hpp"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
@@ -2297,7 +2298,7 @@ bool TextureCache::CarryStencilContent(Image& source, const ImageInfo& plane, Im
 	return true;
 }
 
-ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, const char** refusal) {
+ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, RunReport::NullImageCause* refusal) {
 	if (GuestGpu::IsGpuThread()) {
 		m_buffer_cache.MaterializeWaitLabels(desc.info.data.address, desc.info.data.size);
 	}
@@ -2305,7 +2306,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, const char**
 }
 
 ImageId TextureCache::FindImageSpeculative(ImageDesc& desc, bool exact_format,
-                                           ImageId* depth_source, const char** refusal) {
+                                           ImageId* depth_source, RunReport::NullImageCause* refusal) {
 	return FindImageImpl(desc, exact_format, true, depth_source, refusal);
 }
 
@@ -2744,8 +2745,8 @@ void TextureCache::ReleaseStencilCopies(ImageId association) {
 }
 
 ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool speculative,
-                                    ImageId* depth_source, const char** refusal) {
-	const auto refuse = [refusal](const char* why) {
+                                    ImageId* depth_source, RunReport::NullImageCause* refusal) {
+	const auto refuse = [refusal](RunReport::NullImageCause why) {
 		if (refusal != nullptr) *refusal = why;
 		return ImageId {};
 	};
@@ -2841,15 +2842,15 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 				const auto  overlap = ResolveOverlap(merged_info, desc, candidate, result, speculative);
 				if (overlap.rejected) {
 					if (overlap.bound_depth) {
-						(void)refuse("a bound depth target holds its address");
+						(void)refuse(RunReport::NullImageCause::BoundDepthTarget);
 						return NullForBoundDepth(desc, m_slot_images[candidate]);
 					}
 					if (depth_source != nullptr) {
 						*depth_source = overlap.depth_source;
 					}
 					return refuse(m_slot_images[candidate].info.IsDepth() || desc.info.IsDepth()
-					                  ? "a depth image of another shape holds its address"
-					                  : "a smaller image of its format holds its address");
+					                  ? RunReport::NullImageCause::DepthImageShape
+					                  : RunReport::NullImageCause::SmallerImage);
 				}
 				if (overlap.image) {
 					result = overlap.image;
@@ -2870,7 +2871,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 					       (image->IsGpuModified() || image->binding.is_target ||
 					        image->binding.shader_write || image->usage.render_target);
 			    })) {
-				return refuse("a GPU-written heap image of another extent holds its address");
+				return refuse(RunReport::NullImageCause::HeapImageExtent);
 			}
 		} else if (block_alias) {
 			for (const auto candidate: candidates) {
@@ -2890,7 +2891,7 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 				result = {};
 			} else if (resolved.info.resources < desc.info.resources) {
 				if (KeepsBoundDepth(desc.type, resolved)) {
-					(void)refuse("a bound depth target holds its address");
+					(void)refuse(RunReport::NullImageCause::BoundDepthTarget);
 					return NullForBoundDepth(desc, resolved);
 				}
 				if (resolved.IsGpuModified() && RefreshesAsCopySource(resolved) &&

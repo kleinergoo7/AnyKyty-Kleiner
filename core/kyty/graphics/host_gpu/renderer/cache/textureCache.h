@@ -27,6 +27,10 @@
 #include <utility>
 #include <vector>
 
+namespace RunReport {
+enum class NullImageCause : uint8_t;
+}
+
 namespace Libs::Graphics {
 
 struct GraphicContext;
@@ -67,10 +71,10 @@ public:
 	~TextureCache();
 	KYTY_CLASS_NO_COPY(TextureCache);
 
-	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false, const char** refusal = nullptr);
+	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false, RunReport::NullImageCause* refusal = nullptr);
 	[[nodiscard]] ImageId FindImageSpeculative(ImageDesc& desc, bool exact_format = false,
 	                                           ImageId* depth_source = nullptr,
-	                                           const char** refusal = nullptr);
+	                                           RunReport::NullImageCause* refusal = nullptr);
 	[[nodiscard]] ImageId FindDepthCopy(ImageId source_id, const ImageInfo& requested);
 	[[nodiscard]] bool DepthCopyStale(const Image& image) const;
 	[[nodiscard]] bool DepthCopyCurrent(const Image& image) const;
@@ -457,7 +461,7 @@ private:
 	    KYTY_REQUIRES(m_lock);
 	[[nodiscard]] ImageId       FindImageImpl(ImageDesc& desc, bool exact_format, bool speculative,
 	                                          ImageId* depth_source = nullptr,
-	                                          const char** refusal = nullptr);
+	                                          RunReport::NullImageCause* refusal = nullptr);
 	[[nodiscard]] static bool   DepthOverlapNeedsRecreate(const ImageInfo& requested,
 	                                                      BindingType binding, const Image& cached);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, const ImageDesc& desc,

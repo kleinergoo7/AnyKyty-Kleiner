@@ -4371,7 +4371,11 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
                                                             bool                   allow_async,
                                                             bool                   native_bindings, bool ready_only) {
 	KYTY_FRAME_STAGE(PipelineLookup);
-	if (m_foreground_compile.Cancelled()) return nullptr;
+	if (m_foreground_compile.Cancelled()) {
+		const auto* module = state.ps_active ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
+		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
+		return nullptr;
+	}
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -4677,7 +4681,11 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		std::chrono::steady_clock::time_point wait_from;
 #endif
 		for (;;) {
-			if (m_foreground_compile.Cancelled()) return nullptr;
+			if (m_foreground_compile.Cancelled()) {
+				const auto* module = stages[3] != nullptr ? stages[3] : stages[0];
+				Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
+				return nullptr;
+			}
 			if (auto node = m_async_ready.extract(key); !node.empty()) {
 				lock.unlock();
 #if defined(ANYPS5_KYTY)
@@ -4910,7 +4918,11 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 #endif
 		return created;
 	});
-	if (!compiled) return false;
+	if (!compiled) {
+		const auto* module = stages[3] != nullptr ? stages[3] : stages[0];
+		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
+		return false;
+	}
 #if defined(ANYPS5_KYTY)
 	PipelineRouteNote() = compiled->route;
 #endif
@@ -5168,7 +5180,11 @@ bool PipelineCache::GetGenericCheckStage(const ShaderStageRuntime& exact, Shader
 
 PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComputeInputInfo& input_info) {
 	KYTY_FRAME_STAGE(PipelineLookup);
-	if (m_foreground_compile.Cancelled()) return nullptr;
+	if (m_foreground_compile.Cancelled()) {
+		const auto* module = input_info.stage.module;
+		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
+		return nullptr;
+	}
 	const auto& module = *input_info.stage.module;
 	if (const auto found = m_compute_pipelines.find(module.id); found != m_compute_pipelines.end()) {
 		return &found->second;
@@ -5210,7 +5226,11 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Compute)", profiler::colors::RedA100);
 	KYTY_FRAME_STAGE(PipelineLookup);
 
-	if (m_foreground_compile.Cancelled()) return nullptr;
+	if (m_foreground_compile.Cancelled()) {
+		const auto* module = input_info.stage.module;
+		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module != nullptr ? module->info.shader_hash : 0);
+		return nullptr;
+	}
 	const auto& module = *input_info.stage.module;
 
 	const ShaderModule* const stages[] = {&module};
@@ -5227,7 +5247,10 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 	if (m_async_handoff) {
 		std::unique_lock lock(m_async_mutex);
 		for (;;) {
-			if (m_foreground_compile.Cancelled()) return nullptr;
+			if (m_foreground_compile.Cancelled()) {
+				Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module.info.shader_hash);
+				return nullptr;
+			}
 			if (auto node = m_async_ready_compute.extract(module.id); !node.empty()) {
 #if defined(ANYPS5_KYTY)
 				m_installed_compute_ready.insert(module.id);
@@ -5319,7 +5342,10 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 #endif
 			return created;
 		});
-		if (!compiled) return nullptr;
+		if (!compiled) {
+			Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, module.info.shader_hash);
+			return nullptr;
+		}
 		pipeline = std::move(compiled->pipeline);
 	}
 #if defined(ANYPS5_KYTY)

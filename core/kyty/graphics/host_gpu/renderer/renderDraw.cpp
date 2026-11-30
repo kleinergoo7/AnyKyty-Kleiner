@@ -2226,7 +2226,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		return;
 	}
 	const auto  vertex_stages = state.VertexStages();
-	const auto  failures = Common::FrameProfile::FailureSerial();
+	const bool  profiling = Common::FrameProfile::On();
+	const auto  failures  = profiling ? Common::FrameProfile::FailureSerial() : 0;
 	const bool  mesh_active   = state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh;
 	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
 	const auto& mesh          = state.vertex_info[0].mesh;
@@ -2294,6 +2295,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		pipeline_ptr = static_cast<PipelineCache::Pipeline*>(state_template->pipeline);
 	}
 	if (pipeline_ptr == nullptr) {
+		Common::SkipLog::Request(0);
 		pipeline_ptr = m_context.GetPipelineCache().GetGraphicsPipeline(
 		    buffer, state, *m_draw_targets,
 		    Config::AsyncPipelinesEnabled() && DrawOnlyChangesPicture(m_context, state, *m_draw_targets, vertex_stages) &&
@@ -2301,7 +2303,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	if (pipeline_ptr == nullptr) {
 		const auto* stage = state.ps_active ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
-		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoPipeline, stage != nullptr ? stage->info.shader_hash : 0);
+		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Draw, stage != nullptr ? stage->info.shader_hash : 0);
 		return;
 	}
 	auto& pipeline = *pipeline_ptr;
@@ -2548,7 +2550,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
 		                       emit.indirect.count, emit.indirect.stride);
 	}
-	if (Common::FrameProfile::On() && failures == Common::FrameProfile::FailureSerial()) {
+	if (profiling && failures == Common::FrameProfile::FailureSerial()) {
 		const auto generic = [](const ShaderStageRuntime& stage) {
 			return stage.module->info.bindings.generic_graphics;
 		};

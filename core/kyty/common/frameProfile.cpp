@@ -1112,15 +1112,17 @@ uint64_t FailureSerial() noexcept {
 	return t_failure_serial;
 }
 
-void Failure(EventKind kind, OpKind op, uint64_t shader, const char* cause, const char* format) noexcept {
-	++t_failure_serial;
-	const bool null_image = kind == EventKind::NullImage;
-	if (On()) [[unlikely]] {
-		Count(null_image ? Counter::NullImages : Counter::Skipped);
-		Tally(kind, op, shader, cause, null_image ? std::string_view(format) : std::string_view {});
-	}
+void RecordFailure(uint8_t kind, uint8_t cause, int32_t format, int32_t view_format) noexcept {
 	if (const auto sink = g_failure_sink.load(std::memory_order_acquire)) {
-		sink(null_image ? "null-image" : OpNames[static_cast<size_t>(op)].data(), cause, format);
+		sink(kind, cause, format, view_format);
+	}
+}
+
+void Failure(EventKind kind, OpKind op, uint64_t shader, std::string_view cause, std::string_view format) noexcept {
+	if (On()) [[unlikely]] {
+		++t_failure_serial;
+		Detail::Add(kind == EventKind::NullImage ? Counter::NullImages : Counter::Skipped, 1);
+		Detail::Tally(kind, op, shader, cause, format);
 	}
 }
 

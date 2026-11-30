@@ -2,18 +2,21 @@
 #include "RenderExecutorTestAccess.h"
 #include "TestVulkanDevice.h"
 #include "common/emulatorConfig.h"
+#include "common/frameProfile.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "kernel/memory.h"
+#include "prx/libc/include/RunReport.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <spirv-tools/libspirv.hpp>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstdint>
@@ -678,8 +681,27 @@ void CheckFixedTableMetadataBacking(GraphicContext& graphics, uint64_t address, 
 		Check(false, "unmap DCC metadata backing");
 		return;
 	}
-	Check(!RenderExecutorTestAccess::ResolveTableSlot(executor, root, dcc),
-	      "fixed table slot is null while its DCC metadata is unmapped");
+	namespace Profile = Common::FrameProfile;
+	static std::atomic<unsigned> failures {0};
+	failures.store(0, std::memory_order_relaxed);
+	Profile::SetFailureSink([](uint8_t kind, uint8_t cause, int32_t format, int32_t view) noexcept {
+		if (kind == static_cast<uint8_t>(RunReport::FailureKind::NullImage) &&
+		    cause == static_cast<uint8_t>(RunReport::NullImageCause::UnreadableMemory) &&
+		    format == VK_FORMAT_R8_UNORM && view == format) {
+			failures.fetch_add(1, std::memory_order_relaxed);
+		} else {
+			failures.fetch_add(2, std::memory_order_relaxed);
+		}
+	});
+	const auto profile_failures = Profile::FailureSerial();
+	Check(!Profile::On(), "the frame profiler is off");
+	const IR::DescriptorValue empty {.dword_count = 8u};
+	Check(!executor.ResolveTexture(root, empty).image_id && failures == 0,
+	      "an empty guest texture returns a null image without reporting a failure");
+	Check(!RenderExecutorTestAccess::ResolveTableSlot(executor, root, dcc) && failures == 1,
+	      "unreadable DCC metadata reports a null image failure with the requested format");
+	Check(Profile::FailureSerial() == profile_failures, "the disabled frame profiler recorded no failures");
+	Profile::SetFailureSink(nullptr);
 
 	void* metadata_backing = reinterpret_cast<void*>(metadata);
 	if (sceKernelMapFlexibleMemory(&metadata_backing, Page, 3, 0x90) != 0 ||

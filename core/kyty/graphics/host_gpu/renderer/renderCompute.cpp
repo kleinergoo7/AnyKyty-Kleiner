@@ -621,10 +621,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const auto& program   = input_info.stage.module->info;
 		const auto& resources = *input_info.stage.resources;
 		buffer.EndRendering();
+		Common::SkipLog::Request(0);
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 		if (!compiled) {
-			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
-			                      input_info.stage.module->info.shader_hash);
+			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 			return;
 		}
 		auto& pipeline = *compiled;
@@ -1034,10 +1034,10 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		(void)TryConsumeComputeMetaClear(input_info, buffer);
 	}
 	buffer.EndRendering();
+	Common::SkipLog::Request(0);
 	auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	if (!compiled) {
-		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
-		                      input_info.stage.module->info.shader_hash);
+		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 		return;
 	}
 	auto& pipeline = *compiled;
@@ -1174,10 +1174,10 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const auto record = [&](ShaderComputeInputInfo& input_info, uint32_t rt_pass) {
 		buffer.EndRendering();
+		Common::SkipLog::Request(0);
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
 		if (!compiled) {
-			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
-			                      input_info.stage.module->info.shader_hash);
+			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, input_info.stage.module->info.shader_hash);
 			return;
 		}
 		auto& pipeline = *compiled;

@@ -54,7 +54,8 @@ struct TextureDescDerivation {
 	vk::Format              view_format       = vk::Format::eUndefined;
 	uint64_t                size              = 0;
 	std::string unsupported;
-	bool        unknown_tiling = false;
+	RunReport::NullImageCause refusal {};
+	bool                      unknown_tiling = false;
 	struct Found {
 		TableImageRef           image;
 		TextureCache::ImageDesc desc;

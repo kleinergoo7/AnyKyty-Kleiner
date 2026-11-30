@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define KYTY_DLL_ABI_VERSION 5u
+#define KYTY_DLL_ABI_VERSION 6u
 #define KYTY_DLL_CREATE_SYMBOL "KytyDllCreate"
 #define KYTY_DLL_FILE_NAME L"kyty_gpu.prx"
 
@@ -151,7 +151,7 @@ typedef struct KytyDllHost {
     void (*kernel_resume_guest_clock)(void);
     void (*run_report_set_gpu)(uint32_t vendor_id, const char* name, const char* driver, uint32_t api_version);
     void (*run_report_frame_presented)(void);
-    void (*run_report_render_failure)(const char* kind, const char* cause, const char* format);
+    void (*run_report_render_failure)(uint8_t kind, uint8_t cause, int32_t format, int32_t view_format);
 
     KytyDllStatus (*equeue_add_event)(int64_t eq, const KytyDllEqueueEvent* event, int* result);
     KytyDllStatus (*equeue_delete_event)(int64_t eq, uintptr_t ident, int16_t filter, int* result);

@@ -118,30 +118,8 @@ Window Flush(State& state, int64_t now, uint64_t frame) {
 }
 
 std::string_view CauseName(Cause cause) {
-	switch (cause) {
-		case Cause::Unknown: return "unknown";
-		case Cause::UnresolvableResources: return "unresolvable-resources";
-		case Cause::CallTables: return "call-tables";
-		case Cause::UnsupportedCall: return "unsupported-call";
-		case Cause::RecompilerStopped: return "recompiler-stopped";
-		case Cause::StageNotPrepared: return "stage-not-prepared";
-		case Cause::FailedVariant: return "failed-variant";
-		case Cause::ModuleNotBuilt: return "module-not-built";
-		case Cause::NoPipeline: return "no-pipeline";
-		case Cause::TessellationOff: return "tessellation-off";
-		case Cause::TessellationWithGeometry: return "tessellation-with-geometry";
-		case Cause::TessellationLayout: return "tessellation-layout";
-		case Cause::MeshLimits: return "mesh-limits";
-		case Cause::CompileCancelled: return "compile-cancelled";
-		case Cause::ProgramUnavailable: return "program-unavailable";
-		case Cause::RuntimeTableLimit: return "runtime-table-limit";
-		case Cause::UnsupportedTopology: return "unsupported-topology";
-		case Cause::NoFramebuffer: return "no-framebuffer";
-		case Cause::MissingVertexExports: return "missing-vertex-exports";
-		case Cause::MissingComputeProgram: return "missing-compute-program";
-		case Cause::Count: break;
-	}
-	return "unknown";
+	const auto index = static_cast<size_t>(cause);
+	return index < RunReport::SkipCauseNames.size() ? RunReport::SkipCauseNames[index] : "unknown";
 }
 
 void Request(uint64_t shader_hash) {
@@ -179,13 +157,22 @@ void Lost(Kind kind) {
 	Lost(kind, t_cause, t_hash);
 }
 
+void LostAfterLookup(Kind kind, uint64_t shader_hash) {
+	Lost(kind, t_cause == Cause::Unknown ? Cause::NoPipeline : t_cause,
+	     t_hash != 0 ? t_hash : shader_hash);
+}
+
 void Lost(Kind kind, Cause cause, uint64_t shader_hash) {
 	t_hash  = 0;
 	t_cause = Cause::Unknown;
 	if (cause == Cause::Unknown) cause = Cause::ProgramUnavailable;
-	FrameProfile::Failure(FrameProfile::EventKind::Skip,
-	                      kind == Kind::Draw ? FrameProfile::OpKind::Draw : FrameProfile::OpKind::Dispatch,
-	                      shader_hash, CauseName(cause).data());
+	const bool draw = kind == Kind::Draw;
+	FrameProfile::RecordFailure(static_cast<uint8_t>(draw ? RunReport::FailureKind::Draw : RunReport::FailureKind::Dispatch),
+	                            static_cast<uint8_t>(cause));
+	if (FrameProfile::On()) [[unlikely]] {
+		FrameProfile::Failure(FrameProfile::EventKind::Skip, draw ? FrameProfile::OpKind::Draw : FrameProfile::OpKind::Dispatch,
+		                      shader_hash, CauseName(cause));
+	}
 	auto& state = Get();
 	{
 		std::scoped_lock lock(state.mutex);
