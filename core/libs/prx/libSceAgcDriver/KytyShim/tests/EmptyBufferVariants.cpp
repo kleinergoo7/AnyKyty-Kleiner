@@ -92,11 +92,12 @@ struct Materialized {
 };
 
 Materialized Materialize(const IR::ResourcePlan& plan, const Sharp& source, const Sharp& target,
-                         bool runtime_stride, bool fallback = false) {
+                         bool runtime_stride, bool fallback = false, bool runtime_address = false) {
 	std::array<uint32_t, 16> user_data {};
 	std::copy(source.begin(), source.end(), user_data.begin());
 	std::copy(target.begin(), target.end(), user_data.begin() + 4);
-	const IR::SrtRuntime runtime {.user_data = user_data, .runtime_stride = runtime_stride};
+	const IR::SrtRuntime runtime {.user_data = user_data, .runtime_stride = runtime_stride,
+	                              .runtime_compute_buffer_addresses = runtime_address};
 	Materialized         result;
 	result.ok = fallback ? IR::MaterializeFallbackResources(plan, runtime, result.snapshot, result.specialization)
 	                     : IR::MaterializeResources(plan, runtime, result.snapshot, result.specialization);
@@ -209,6 +210,29 @@ void RawSlot(bool sharing) {
 	IR::ShareNullBufferVariants(program.plan, recorded, false);
 	Check(recorded.buffers[slot].zero_stride_oob, "raw: a baked-stride program keeps its recorded empty form");
 	Check(recorded.buffers[slot].scalar_empty == sharing, "raw: a recorded empty form reads back marked empty");
+}
+
+void RuntimeAddressing() {
+	const auto program = Translate(Shader(LoadRaw));
+	const auto slot = SourceSlot(program.plan);
+	Check(slot != UINT32_MAX, "runtime addressing: the source buffer is planned");
+	if (slot == UINT32_MAX) return;
+	const auto target = MakeSharp(TargetAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	const auto exact = MakeSharp(SourceAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	auto swizzled = MakeSharp(SourceAddress, Records, Format32UInt, SwizzleXyzw, 0, 16);
+	swizzled[1] |= 1u << 31u;
+	swizzled[3] |= (2u << 21u) | (1u << 23u);
+	const auto natural = Materialize(program.plan, exact, target, false, false, true);
+	const auto live = Materialize(program.plan, swizzled, target, false, false, true);
+	const auto fallback = Materialize(program.plan, Sharp {}, target, false, true, true);
+	Check(natural.ok && live.ok && fallback.ok, "runtime addressing: each descriptor materializes");
+	if (!natural.ok || !live.ok || !fallback.ok) return;
+	Check(natural.specialization == live.specialization && natural.specialization == fallback.specialization,
+	      "runtime addressing: stride, swizzle, ADD_TID and bounds use one recipe");
+	auto old = Materialize(program.plan, swizzled, target, false);
+	IR::ReadComputeBufferAddressesAtRunTime(program.plan, old.specialization);
+	Check(old.ok && old.specialization == natural.specialization,
+	      "runtime addressing: a legacy recipe prepares the same module");
 }
 
 uint32_t StrideWordBounds(const Sharp& sharp) {
@@ -336,6 +360,7 @@ int main() {
 	const bool  sharing = setting == nullptr || std::strcmp(setting, "0") != 0;
 	Check(IR::SharesEmptyBuffers() == sharing, "the setting is read");
 	RawSlot(sharing);
+	RuntimeAddressing();
 	StrideWord(sharing);
 	FormattedSlot(sharing);
 	EmptyReads();

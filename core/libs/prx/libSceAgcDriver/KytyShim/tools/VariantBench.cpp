@@ -15,6 +15,7 @@
 #include <deque>
 #include <fstream>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <ranges>
 #include <set>
@@ -925,6 +926,7 @@ struct Tally {
 	int                        failed     = 0;
 	int                        missing    = 0;
 	int                        recipes    = 0;
+	size_t                     buffer_recipes_saved = 0;
 	int                        exact      = 0;
 	int                        benched    = 0;
 	int                        unbenched  = 0;
@@ -956,6 +958,7 @@ struct Tally {
 		failed += other.failed;
 		missing += other.missing;
 		recipes += other.recipes;
+		buffer_recipes_saved += other.buffer_recipes_saved;
 		exact += other.exact;
 		benched += other.benched;
 		unbenched += other.unbenched;
@@ -1512,6 +1515,7 @@ std::string SpecText(const ManifestModule& recipe, const Spec& specialization) {
 struct Bench {
 	const std::unordered_map<uint64_t, std::vector<uint32_t>>& code;
 	const std::unordered_set<uint64_t>&                         runtime_stride;
+	bool                                                         count_buffer_recipes = false;
 	bool                                                         verbose = false;
 	bool                                                         serve   = false;
 	bool                                                         rebuild = false;
@@ -1582,6 +1586,20 @@ struct Bench {
 		auto plan = IR::ExtractResourcePlan(translated_program->program);
 		if (adjust_plan) adjust_plan(plan);
 		++tally.translated;
+		if (count_buffer_recipes) {
+			using Recipe = std::pair<uint32_t, Spec>;
+			std::vector<Recipe> before;
+			std::vector<Recipe> after;
+			for (const auto* recipe: group.recipes) {
+				Recipe shape {recipe->push_data_cursor, recipe->specialization};
+				if (std::ranges::find(before, shape) == before.end()) before.push_back(shape);
+				if (IR::ResourceSpecializationFits(translated_program->program, shape.second))
+					IR::ReadComputeBufferAddressesAtRunTime(plan, shape.second);
+				if (std::ranges::find(after, shape) == after.end()) after.push_back(std::move(shape));
+			}
+			tally.buffer_recipes_saved += before.size() - after.size();
+			return;
+		}
 		if (verbose) {
 			for (uint32_t b = 0; b < plan.control_flow.size(); ++b) {
 				const auto& block = plan.control_flow[b];
@@ -2133,12 +2151,13 @@ int SelfTest(uint32_t threads) {
 int main(int argc, char** argv) {
 	if (argc >= 2 && std::string_view(argv[1]) == "--self-test") return SelfTest(1);
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N]\n");
+		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N] [--count-buffer-recipes]\n");
 		return 2;
 	}
 	uint64_t only    = 0;
 	uint32_t threads = 1;
 	bool     serve   = false;
+	bool     count_buffer_recipes = false;
 	size_t   bases   = 3;
 	std::string rebuild;
 	std::string spirv;
@@ -2159,6 +2178,7 @@ int main(int argc, char** argv) {
 		if (arg == "--program" && i + 1 < argc) only = std::stoull(argv[++i], nullptr, 16);
 		else if (arg == "--threads" && i + 1 < argc) threads = static_cast<uint32_t>(std::stoul(argv[++i]));
 		else if (arg == "--serve") serve = true;
+		else if (arg == "--count-buffer-recipes") count_buffer_recipes = true;
 		else if (arg == "--bases" && i + 1 < argc) bases = std::stoul(argv[++i]);
 		else if (arg == "--rebuild" && i + 1 < argc) rebuild = argv[++i];
 		else if (arg == "--spirv" && i + 1 < argc) spirv = argv[++i];
@@ -2233,7 +2253,8 @@ int main(int argc, char** argv) {
 		            "depend on the queue and keep two keys\n", recorded_async, both, kept);
 	}
 	std::printf("modules %zu skipped %u compute groups %zu\n", manifest.modules.size(), skipped, groups.size());
-	const Bench           bench {.code = code, .runtime_stride = runtime_stride, .verbose = only != 0u && !serve,
+	const Bench           bench {.code = code, .runtime_stride = runtime_stride,
+	                             .count_buffer_recipes = count_buffer_recipes, .verbose = only != 0u && !serve,
 	                             .serve = serve || !rebuild.empty() || !spirv.empty(), .rebuild = !rebuild.empty(),
 	                             .vary = serve, .spirv_dir = spirv, .bases_per_program = bases,
 	                             .leave_one_out = leave_one_out, .shared_recipes = against.empty() ? nullptr : &shared,
@@ -2249,6 +2270,13 @@ int main(int argc, char** argv) {
 	for (auto& worker: workers) worker.join();
 	Tally total;
 	for (const auto& tally: tallies) total.Merge(tally);
+	if (count_buffer_recipes) {
+		const size_t before = std::accumulate(groups.begin(), groups.end(), size_t {0},
+		    [](size_t count, const Group* group) { return count + group->recipes.size(); });
+		std::printf("compute recipes %zu -> %zu across %zu groups (%d translated, %d failed, %d missing code)\n",
+		            before, before - total.buffer_recipes_saved, groups.size(), total.translated, total.failed, total.missing);
+		return 0;
+	}
 	std::printf("translated %d failed %d missing code %d recipes %d exact %d\n", total.translated, total.failed,
 	            total.missing, total.recipes, total.exact);
 	for (const auto& [kind, count]: total.outcomes) std::printf("%6d %s\n", count, kind.c_str());

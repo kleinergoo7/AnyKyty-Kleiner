@@ -168,6 +168,7 @@ inline constexpr uint32_t RuntimeBufferStride    = BufferStrideMask;
 inline constexpr uint32_t StructuredBufferBounds = 1u << 21u;
 inline constexpr uint32_t ExactBufferBounds      = 1u << 22u;
 inline constexpr uint32_t RuntimeBufferFormat    = 1u << 23u;
+inline constexpr uint32_t RuntimeBufferAddressing = 1u << 24u;
 inline constexpr uint32_t RuntimeTableMapping    = UINT32_MAX;
 inline constexpr uint32_t RuntimeImageBank       = UINT32_MAX - 1u;
 inline constexpr uint32_t ImageBankArmMask       = 0xffu;

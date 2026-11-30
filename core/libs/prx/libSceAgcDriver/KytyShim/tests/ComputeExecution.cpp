@@ -492,11 +492,13 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	if (stored_word) *stored_word = StoredWord(translated.program);
 	const bool lane_local         = translated.program.lane_local;
 	const auto plan               = Recompiler::IR::ExtractResourcePlan(translated.program);
-	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data};
+	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data,
+	                                                .runtime_compute_buffer_addresses = true};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
 	if (dispatch.fallback_from != nullptr) {
-		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from};
+		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from,
+		                                              .runtime_compute_buffer_addresses = true};
 		Recompiler::IR::ResourceSnapshot       first_snapshot;
 		Recompiler::IR::ResourceSnapshot       live;
 		Recompiler::IR::ResourceSpecialization natural;
@@ -570,9 +572,6 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		written[index]    = resource.written;
 		std::memcpy(buffers[index].mapped, host, bytes);
 		shader_data[layout.MemorySizeDword() + index] = static_cast<uint32_t>(bytes);
-		if (index < layout.stride_count && Recompiler::IR::HasRuntimeStride(resource.packed_stride)) {
-			shader_data[layout.StrideDword() + index] = Recompiler::IR::RuntimeStrideData(descriptor);
-		}
 	}
 	for (uint32_t index = 0; index < buffer_count; index++) {
 		Require(static_cast<bool>(buffers[index].buffer), what + ": buffer descriptor " + std::to_string(index) + " has no resource");

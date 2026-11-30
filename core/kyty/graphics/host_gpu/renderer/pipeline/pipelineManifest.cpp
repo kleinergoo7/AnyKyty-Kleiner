@@ -3796,8 +3796,13 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 		                              std::chrono::steady_clock::now() - start)
 		                              .count());
-		const bool recording = !state.record_path.empty();
-		const auto identity  = recording ? ManifestModuleIdentity(record, StaticKey(record)) : 0u;
+		std::optional<ManifestModule> recorded;
+		uint64_t identity = 0;
+		if (!state.record_path.empty() && module != nullptr) {
+			recorded = record;
+			if (record.stage == ShaderType::Compute) recorded->specialization = module->specialization;
+			identity = ManifestModuleIdentity(*recorded, StaticKey(*recorded));
+		}
 		{
 			std::scoped_lock lock(state.mutex);
 			state.modules[index] = module;
@@ -3822,11 +3827,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 					}
 					state.module_time.Add(static_cast<double>(elapsed) / 1e9);
 				}
-				if (recording) {
+				if (recorded) {
 					const auto [found, inserted] = state.module_index.try_emplace(
 					    identity, static_cast<uint32_t>(state.recorded.modules.size()));
 					if (inserted) {
-						state.recorded.modules.push_back(record);
+						state.recorded.modules.push_back(std::move(*recorded));
 					}
 					state.module_records[module->id] = {found->second, false};
 					if (module->plain != nullptr) {
@@ -3895,8 +3900,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			refusal = "specialization_does_not_fit";
 			return;
 		}
-		if (RuntimeStride(record.stage, key.hash)) {
+		const auto recorded_addresses = specialization;
+		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(*plan, specialization);
+		if (RuntimeStride(record.stage, key.hash))
 			ShaderRecompiler::IR::ReadStridesAtRunTime(*plan, specialization);
+		if (specialization != recorded_addresses) {
 			LockPrograms();
 			compiled = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
 			                              record.function_code);

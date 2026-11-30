@@ -3914,19 +3914,6 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		}
 	}
 	EXIT_IF(!ShaderRecompiler::IR::WriteSnapshotWords(layout, program.info.buffers, snapshot, prepared.shader_data));
-	if (layout.stride_count != 0u) {
-		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-			const auto index = program.info.buffers[i].descriptor_index;
-			if (index >= layout.stride_count || i >= snapshot.buffers.size() ||
-			    !ShaderRecompiler::IR::HasRuntimeStride(program.info.buffers[i].packed_stride)) {
-				continue;
-			}
-			ShaderBufferResource descriptor;
-			std::copy_n(snapshot.buffers[i].dwords.begin(), std::size(descriptor.fields), descriptor.fields);
-			prepared.shader_data[layout.StrideDword() + index] =
-			    ShaderRecompiler::IR::RuntimeStrideData(descriptor);
-		}
-	}
 	for (uint32_t i = 0; i < layout.mip_stats_count; i++) {
 		const auto& resource = program.info.images[i];
 		const auto& value    = snapshot.images[i];

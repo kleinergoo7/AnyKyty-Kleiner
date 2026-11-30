@@ -376,7 +376,11 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				collect_element(memory.resource);
 				for (const auto child: info.buffers[memory.resource].indirect_resources)
 					collect_element(child);
-				if ((info.buffers[memory.resource].packed_stride & (1u << 20u)) != 0u) {
+				const auto packed = info.buffers[memory.resource].packed_stride;
+				const auto* compute = program.stage == ShaderType::Compute ? input_info.compute : nullptr;
+				const bool narrow_subgroups = compute != nullptr && compute->host_subgroup_size != 0u &&
+				                              compute->host_subgroup_size < 32u;
+				if ((packed & (1u << 20u)) != 0u || ((packed & RuntimeBufferAddressing) != 0u && !narrow_subgroups)) {
 					if (program.stage != ShaderType::Compute) {
 						return Fail(fmt::format(
 						    "buffer ADD_TID is only valid for compute shaders: hash=0x{:016x} "
@@ -700,7 +704,7 @@ static void CollectProvenBufferWrites(Program& program, const ShaderComputeInput
 			const auto& buffer = program.info.buffers[mem.resource];
 			if (buffer.indirect_root != BufferResource::NoIndirectBuffer ||
 			    !buffer.indirect_resources.empty() || buffer.indirect_write_table ||
-			    (buffer.packed_stride & ((1u << 14u) | (1u << 20u))) != 0) {
+			    (buffer.packed_stride & (RuntimeBufferAddressing | (1u << 14u) | (1u << 20u))) != 0) {
 				return;
 			}
 			const auto index = inst.Arg(1).Resolve();

@@ -95,6 +95,21 @@ uint32_t BufferLane(EmitterState& state) {
 	return Binary(state, spv::OpBitwiseAnd, TypeU32(state), id, ConstantU32(state, 63));
 }
 
+uint32_t RuntimeBufferLane(EmitterState& state, EmitterState::BufferBounds& bounds) {
+	auto& lane = bounds.lane[state.lane_half];
+	if (lane == 0u) {
+		lane = state.builder.InFunctionPrologue([&] {
+			const auto subgroup_size = state.input_info.compute->host_subgroup_size;
+			const auto index = subgroup_size != 0u && subgroup_size < 32u
+			    ? Binary(state, spv::OpBitwiseAnd, TypeU32(state), EmitLocalInvocationIndex(state),
+			             ConstantU32(state, state.program.wave_size - 1u))
+			    : BufferLane(state);
+			return Select(state, TypeU32(state), bounds.add_tid, index, ConstantU32(state, 0));
+		});
+	}
+	return lane;
+}
+
 uint32_t BufferStrideValue(EmitterState& state, const IR::MemoryInfo& mem, uint32_t packed) {
 	const auto stride = packed & IR::BufferStrideMask;
 	const bool swizzle = stride != 0u && (packed & (1u << 14u)) != 0u;
@@ -119,6 +134,13 @@ uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 	const auto packed = StorageBufferPackedStride(state, mem);
 	const auto stride = packed & IR::BufferStrideMask;
 	auto       index  = ctx.Arg(inst, 1);
+	if ((packed & IR::RuntimeBufferAddressing) != 0u) {
+		const auto binding = state.program.info.buffers[mem.resource].descriptor_index;
+		auto& bounds = state.memory_bounds[binding];
+		index = EmitAddU32(state, index, RuntimeBufferLane(state, bounds));
+		return CalculateBufferAddress(state, index, ctx.Arg(inst, 2), ctx.Arg(inst, 3), mem.offset,
+		                              state.memory_strides[binding], bounds.swizzle, bounds.index_stride).byte;
+	}
 	if ((packed & (1u << 20u)) != 0u) {
 		index = Binary(state, spv::OpIAdd, TypeU32(state), index, BufferLane(state));
 	}
@@ -728,12 +750,13 @@ uint32_t LiveBufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst, co
 	const auto& buffer = state.program.info.buffers[mem.resource];
 	const auto binding = buffer.descriptor_index;
 	auto& bounds = state.memory_bounds[binding];
-	const bool add_tid = (buffer.packed_stride & (1u << 20u)) != 0u;
+	const bool static_add_tid = (buffer.packed_stride & (1u << 20u)) != 0u;
+	const auto live_lane = bounds.add_tid != 0u ? RuntimeBufferLane(state, bounds) : 0u;
 	const auto width = element_bits / 8u;
 	const auto u32 = TypeU32(state);
 	const auto boolean = TypeBool(state);
 	const auto stride = state.memory_strides[binding];
-	auto [record, fresh] = bounds.records.try_emplace({width, add_tid ? state.lane_half : 0u});
+	auto [record, fresh] = bounds.records.try_emplace({width, static_add_tid || live_lane != 0u ? state.lane_half : 0u});
 	if (fresh) {
 		record->second = state.builder.InFunctionPrologue([&] {
 			const auto bytes = Binary(state, spv::OpBitwiseAnd, u32, state.memory_byte_sizes[binding],
@@ -743,8 +766,8 @@ uint32_t LiveBufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst, co
 			const auto range = Binary(state, spv::OpISub, u32, bytes, base);
 			auto last = Binary(state, spv::OpUDiv, u32, Binary(state, spv::OpISub, u32, range, ConstantU32(state, 1u)),
 			                   EmitUMax32(state, stride, ConstantU32(state, 1u)));
-			if (add_tid) {
-				const auto lane = BufferLane(state);
+			if (static_add_tid || live_lane != 0u) {
+				const auto lane = live_lane != 0u ? live_lane : BufferLane(state);
 				available = AndCondition(state, available, Binary(state, spv::OpUGreaterThanEqual, boolean, last, lane));
 				last = Binary(state, spv::OpISub, u32, last, lane);
 			}
@@ -827,9 +850,11 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	    EmitUMax32(state, stride, ConstantU32(state, 1u)));
 	auto index = ctx.Arg(inst, 1);
 	auto in_bounds = payload_in_bounds;
-	if ((buffer.packed_stride & (1u << 20u)) != 0u) {
+	if ((buffer.packed_stride & (IR::RuntimeBufferAddressing | (1u << 20u))) != 0u) {
 		const auto original = index;
-		index = Binary(state, spv::OpIAdd, TypeU32(state), index, BufferLane(state));
+		const auto lane = (buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u
+		    ? RuntimeBufferLane(state, state.memory_bounds[binding]) : BufferLane(state);
+		index = EmitAddU32(state, index, lane);
 		in_bounds = AndCondition(state, in_bounds,
 		                         Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), index, original));
 	}
