@@ -150,7 +150,9 @@ static void RequireInvalidWaitPointers() {
     auto* bad = reinterpret_cast<KernelUseconds*>(0x10);
     Require(sceKernelWaitSema(sem, 3, bad) == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelWaitSema(sem, 1, bad) == SCE_OK);
+    errno = 12345;
     Require(sceKernelWaitSema(sem, 1, bad) == SCE_KERNEL_ERROR_EFAULT);
+    Require(errno == 12345);
     Require(WaiterCount(sem) == 0);
 
     KernelUseconds* readOnly = MapTimeout();
@@ -167,13 +169,19 @@ static void RequireInvalidWaitPointers() {
     KernelUseconds* lateTimeout = MapTimeout();
     *lateTimeout = 5000000;
     int lateResult = SCE_OK;
-    std::thread lateWait([&] { lateResult = sceKernelWaitSema(sem, 1, lateTimeout); });
+    int lateErrno = 0;
+    std::thread lateWait([&] {
+        errno = 12345;
+        lateResult = sceKernelWaitSema(sem, 1, lateTimeout);
+        lateErrno = errno;
+    });
     for (int i = 0; i < 5000 && WaiterCount(sem) != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Require(WaiterCount(sem) == 1);
     MakeReadOnly(lateTimeout);
     Require(sceKernelSignalSema(sem, 1) == SCE_OK);
     lateWait.join();
     Require(lateResult == SCE_KERNEL_ERROR_EFAULT);
+    Require(lateErrno == 12345);
     Require(WaiterCount(sem) == 0);
     Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
     UnmapTimeout(lateTimeout);
@@ -181,12 +189,18 @@ static void RequireInvalidWaitPointers() {
     KernelUseconds* expiryTimeout = MapTimeout();
     *expiryTimeout = 1000000;
     int expiryResult = SCE_OK;
-    std::thread expiryWait([&] { expiryResult = sceKernelWaitSema(sem, 1, expiryTimeout); });
+    int expiryErrno = 0;
+    std::thread expiryWait([&] {
+        errno = 12345;
+        expiryResult = sceKernelWaitSema(sem, 1, expiryTimeout);
+        expiryErrno = errno;
+    });
     for (int i = 0; i < 5000 && WaiterCount(sem) != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Require(WaiterCount(sem) == 1);
     MakeReadOnly(expiryTimeout);
     expiryWait.join();
     Require(expiryResult == SCE_KERNEL_ERROR_EFAULT);
+    Require(expiryErrno == 12345);
     Require(WaiterCount(sem) == 0);
     UnmapTimeout(expiryTimeout);
     Require(sceKernelSignalSema(sem, 1) == SCE_OK);
