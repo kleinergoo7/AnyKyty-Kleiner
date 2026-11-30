@@ -91,6 +91,9 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 
 	auto module = state.builder.Build();
 	ForwardMaskedSelects(module, ForwardingMinBodyWords, state.fault_buffer_variable);
+	if (split_hints == nullptr && !Canonicalize(module)) {
+		Fail(program, "cannot canonicalize emitted module");
+	}
 	return module;
 }
 

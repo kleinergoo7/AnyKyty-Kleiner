@@ -2752,6 +2752,7 @@ uint32_t GetBdaPointer(EmitterState& state, uint32_t address, uint32_t extent) {
 		state.builder.AddFunction(spv::OpFunctionCall, TypeU64(state), result, state.bda_dword_function, address);
 		return result;
 	}
+	if (state.bda_pointer_function == 0u) state.bda_pointer_function = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpFunctionCall, TypeU64(state), result,
 	                          state.bda_pointer_function, address, ConstantU32(state, extent));
 	return result;
@@ -3216,9 +3217,9 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 }
 
 void DefineGetBdaPointerMasked(EmitterState& state) {
+	if (state.bda_masked_function == 0u) return;
 	const auto type          = TypeU64(state);
 	const auto function_type = state.builder.Type(spv::OpTypeFunction, type, type, TypeBool(state), TypeU32(state));
-	state.bda_masked_function = state.builder.AllocateId();
 	const auto address        = state.builder.AllocateId();
 	const auto active         = state.builder.AllocateId();
 	const auto extent         = state.builder.AllocateId();
@@ -3234,6 +3235,7 @@ void DefineGetBdaPointerMasked(EmitterState& state) {
 }
 
 void DefineBdaDwordPointers(EmitterState& state) {
+	if (state.bda_dword_function == 0u && state.bda_dword_masked_function == 0u) return;
 	const auto u64 = TypeU64(state), boolean = TypeBool(state);
 	const auto define = [&](uint32_t function, bool masked) {
 		if (function == 0u) return;
@@ -3254,8 +3256,27 @@ void DefineBdaDwordPointers(EmitterState& state) {
 	define(state.bda_dword_masked_function, true);
 }
 
+static void DefineGetBdaPointer(EmitterState& state) {
+	if (state.bda_pointer_function == 0u) return;
+	const auto type            = TypeU64(state);
+	const auto function_type   = state.builder.Type(spv::OpTypeFunction, type, type, TypeU32(state));
+	const auto address         = state.builder.AllocateId();
+	const auto extent          = state.builder.AllocateId();
+	const auto entry_label     = state.builder.AllocateId();
+	state.builder.AddName(state.bda_pointer_function, "get_bda_pointer");
+	state.builder.AddFunction(spv::OpFunction, type, state.bda_pointer_function,
+	                          SharedHelperControl(state), function_type);
+	state.builder.AddFunction(spv::OpFunctionParameter, type, address);
+	state.builder.AddFunction(spv::OpFunctionParameter, TypeU32(state), extent);
+	EmitLabel(state, entry_label);
+	state.builder.AddFunction(spv::OpReturnValue, EmitMirrorDeviceAddress(state, address, ConstantBool(state, true), extent));
+	state.builder.AddFunction(spv::OpFunctionEnd);
+}
+
 void DefineBdaLoads(EmitterState& state) {
 	state.current_block = nullptr;
+	DefineGetBdaPointer(state);
+	DefineGetBdaPointerMasked(state);
 	DefineBdaDwordPointers(state);
 	if (state.bda_load_functions.empty()) return;
 	const auto u32 = TypeU32(state), u64 = TypeU64(state), boolean = TypeBool(state);
@@ -3288,30 +3309,6 @@ void DefineBdaLoads(EmitterState& state) {
 	}
 }
 
-void DefineGetBdaPointer(EmitterState& state) {
-	if (!state.program.info.uses_dma) {
-		return;
-	}
-	const auto type            = TypeU64(state);
-	const auto function_type   = state.builder.Type(spv::OpTypeFunction, type, type, TypeU32(state));
-	state.bda_pointer_function = state.builder.AllocateId();
-	const auto address         = state.builder.AllocateId();
-	const auto extent          = state.builder.AllocateId();
-	const auto entry_label     = state.builder.AllocateId();
-	state.builder.AddName(state.bda_pointer_function, "get_bda_pointer");
-	state.builder.AddFunction(spv::OpFunction, type, state.bda_pointer_function,
-	                          SharedHelperControl(state), function_type);
-	state.builder.AddFunction(spv::OpFunctionParameter, type, address);
-	state.builder.AddFunction(spv::OpFunctionParameter, TypeU32(state), extent);
-	EmitLabel(state, entry_label);
-
-	state.builder.AddFunction(spv::OpReturnValue, EmitMirrorDeviceAddress(state, address, ConstantBool(state, true), extent));
-	state.builder.AddFunction(spv::OpFunctionEnd);
-	if (state.converged_calls) {
-		DefineGetBdaPointerMasked(state);
-	}
-}
-
 uint32_t GetBdaPointerMasked(EmitterState& state, uint32_t address, uint32_t active, uint32_t extent) {
 	const auto result = state.builder.AllocateId();
 	if (extent == sizeof(uint32_t)) {
@@ -3320,6 +3317,7 @@ uint32_t GetBdaPointerMasked(EmitterState& state, uint32_t address, uint32_t act
 		                          active);
 		return result;
 	}
+	if (state.bda_masked_function == 0u) state.bda_masked_function = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpFunctionCall, TypeU64(state), result, state.bda_masked_function, address,
 	                          active, ConstantU32(state, extent));
 	return result;

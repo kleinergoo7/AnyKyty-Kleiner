@@ -47,6 +47,8 @@ inline constexpr Profile DefaultProfile {};
 
 struct SplitHints;
 
+[[nodiscard]] bool Canonicalize(std::vector<uint32_t>& words);
+
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   uint32_t       push_data_start_dword = 0,
                                   const Profile& profile               = DefaultProfile,

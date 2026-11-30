@@ -723,7 +723,6 @@ void DeclareMirrorMetadata(EmitterState& state);
 void StoreMirrorMetadata(EmitterState& state);
 void FlushDeferredCounts(EmitterState& state);
 uint32_t EmitGuestHostAddress(EmitterState& state, uint32_t offset, uint32_t size, uint32_t extent, bool in_page);
-void DefineGetBdaPointer(EmitterState& state);
 void DefineBdaLoads(EmitterState& state);
 uint32_t RayStatsEnabled(EmitterState& state);
 void EmitGuestRayCount(EmitterState& state, uint32_t count);
