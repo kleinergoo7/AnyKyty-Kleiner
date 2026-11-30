@@ -316,6 +316,7 @@ int main() {
     int retiredPolicy = -1;
     KernelSchedParam retiredParam{};
     *__error_nid_postfix() = 1234;
+    Require(scePthreadGetschedparam(nullptr, &retiredPolicy, &retiredParam) == SCE_KERNEL_ERROR_ESRCH);
     Require(scePthreadGetschedparam(retired, &retiredPolicy, &retiredParam) == SCE_KERNEL_ERROR_ESRCH);
     Require(scePthreadSetschedparam(nullptr, GUEST_SCHED_FIFO, &validParam) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadSetschedparam(retired, GUEST_SCHED_FIFO, &validParam) == SCE_KERNEL_ERROR_ESRCH);
