@@ -470,18 +470,14 @@ void GuestGpu::ExecutionThread() {
 #if defined(ANYPS5_KYTY)
 	PipelineCache::BeginExecuteThread();
 #endif
-	constexpr uint32_t NotifyInterval = 16;
-	uint32_t           unnotified     = 0;
-	auto&              operations     = m_resolving ? m_resolved : m_operations;
+	auto& operations = m_resolving ? m_resolved : m_operations;
 	for (;;) {
 		if (m_urgent_pending.load(std::memory_order_relaxed) != 0) {
 			RunUrgentCommands();
 		}
 		auto operation = operations.TryPop();
 		if (!operation) {
-			m_executed.Notify();
-			unnotified = 0;
-			operation  = operations.Pop();
+			operation = operations.Pop();
 			if (!operation) {
 				if (operations.IsStopped()) {
 					break;
@@ -496,17 +492,13 @@ void GuestGpu::ExecutionThread() {
 		operation->processor->Execute(*operation);
 		const auto sequence = operation->sequence;
 		operation.reset();
-		m_executed.Publish(sequence);
+		m_executed.Advance(sequence);
 		if ((sequence & 1023u) == 0) {
 			BufferCache::LogReadbackSummary();
 			m_renderer.GetRenderExecutor().LogResolveSummary();
 #if defined(ANYPS5_KYTY)
 			CommandProcessor::LogLabelSummary();
 #endif
-		}
-		if (++unnotified >= NotifyInterval) {
-			m_executed.Notify();
-			unnotified = 0;
 		}
 	}
 	m_executed.Notify();
