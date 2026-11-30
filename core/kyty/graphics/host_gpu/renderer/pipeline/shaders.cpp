@@ -267,21 +267,14 @@ struct ComputeBinaryKey {
 };
 
 ComputeBinaryKey ComputeBinaryDeviceKey(const GraphicContext& graphics) {
-	vk::PipelineBinaryKeyKHR global;
-	if (graphics.device.getPipelineKeyKHR(nullptr, &global) != vk::Result::eSuccess ||
-	    global.keySize == 0 || global.keySize > global.key.size()) return {};
 	const auto&    properties = graphics.physical_device_properties;
 	const uint32_t ids[] {properties.vendorID, properties.deviceID, properties.driverVersion,
 	                      static_cast<uint32_t>(graphics.driver_id)};
-	std::array<uint8_t, VK_UUID_SIZE + VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR> identity {};
-	std::memcpy(identity.data(), properties.pipelineCacheUUID.data(), VK_UUID_SIZE);
-	std::memcpy(identity.data() + VK_UUID_SIZE, global.key.data(), global.keySize);
-	const auto     digest = XXH3_128bits(identity.data(), VK_UUID_SIZE + global.keySize);
 	ComputeBinaryKey key;
-	static_assert(sizeof(ids) + sizeof(digest) == VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR);
+	static_assert(sizeof(ids) + VK_UUID_SIZE == VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR);
 	key.size = VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR;
 	std::memcpy(key.bytes.data(), ids, sizeof(ids));
-	std::memcpy(key.bytes.data() + sizeof(ids), &digest, sizeof(digest));
+	std::memcpy(key.bytes.data() + sizeof(ids), properties.pipelineCacheUUID.data(), VK_UUID_SIZE);
 	return key;
 }
 
@@ -615,8 +608,7 @@ bool PipelineBinariesUsable(const GraphicContext& graphics) {
 
 uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics) {
 	if (!graphics.compute_pipeline_binaries || VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineKeyKHR == nullptr) return 0;
-	const auto key = ComputeBinaryDeviceKey(graphics);
-	return key.Valid() ? key.Hash() : 0;
+	return ComputeBinaryDeviceKey(graphics).Hash();
 }
 
 #endif
