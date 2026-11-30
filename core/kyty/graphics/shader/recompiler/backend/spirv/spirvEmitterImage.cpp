@@ -1481,13 +1481,11 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				           state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), old, pointer,
 				                                     ConstantU32(state, spv::ScopeDevice),
 				                                     ConstantU32(state, spv::MemorySemanticsMaskNone), value);
-				           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
 				           return Binary(state, spv::OpBitwiseAnd, TypeU32(state), old,
 				                         ConstantU32(state, 0xffu));
 			           }
-			           const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
-			           return old;
+			           return EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice,
+			                                      spv::MemorySemanticsMaskNone);
 		           }));
 		return;
 	}

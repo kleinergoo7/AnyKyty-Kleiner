@@ -169,21 +169,32 @@ std::vector<uint32_t> CompileCompute(uint32_t host_subgroup_size) {
 	return compiled.spirv;
 }
 
-struct WorkgroupAtomicLoadStats {
-	uint32_t total = 0;
-	uint32_t with_acquire_workgroup = 0;
-	uint32_t with_other_semantics = 0;
+struct WorkgroupSubwordAtomicStats {
+	uint32_t workgroup_atomic_loads = 0;
+	uint32_t memory_barriers        = 0;
+	uint32_t workgroup_seed_or      = 0;
+	uint32_t workgroup_cas_ordered  = 0;
+	uint32_t workgroup_cas_other    = 0;
 };
 
-WorkgroupAtomicLoadStats InspectWorkgroupAtomicLoads(const std::vector<uint32_t>& words) {
+WorkgroupSubwordAtomicStats InspectWorkgroupSubwordAtomics(const std::vector<uint32_t>& words) {
 	std::unordered_map<uint32_t, uint32_t> pointer_storage;
 	std::unordered_map<uint32_t, uint32_t> value_type;
 	std::unordered_map<uint32_t, uint32_t> u32_constants;
 	uint32_t                               u32_type = 0;
-	WorkgroupAtomicLoadStats               stats {};
+	WorkgroupSubwordAtomicStats            stats {};
 
-	const uint32_t ExpectedSemantics =
+	const uint32_t ExpectedEqual =
+	    spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask;
+	const uint32_t ExpectedUnequal =
 	    spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask;
+
+	const auto is_workgroup_ptr = [&](uint32_t ptr_id) {
+		const auto type_it = value_type.find(ptr_id);
+		const auto storage_it =
+		    type_it != value_type.end() ? pointer_storage.find(type_it->second) : pointer_storage.end();
+		return storage_it != pointer_storage.end() && storage_it->second == spv::StorageClassWorkgroup;
+	};
 
 	for (size_t at = 5; at < words.size();) {
 		const uint32_t count  = words[at] >> 16u;
@@ -202,18 +213,25 @@ WorkgroupAtomicLoadStats InspectWorkgroupAtomicLoads(const std::vector<uint32_t>
 		            opcode == spv::OpInBoundsAccessChain) &&
 		           count >= 4) {
 			value_type[word(2)] = word(1);
-		} else if (opcode == spv::OpAtomicLoad && count == 6) {
-			const auto type_it = value_type.find(word(3));
-			const auto storage_it =
-			    type_it != value_type.end() ? pointer_storage.find(type_it->second) : pointer_storage.end();
-			if (storage_it != pointer_storage.end() && storage_it->second == spv::StorageClassWorkgroup) {
-				stats.total++;
-				const auto sem_it = u32_constants.find(word(5));
-				if (sem_it != u32_constants.end() && sem_it->second == ExpectedSemantics) {
-					stats.with_acquire_workgroup++;
-				} else {
-					stats.with_other_semantics++;
-				}
+		} else if (opcode == spv::OpMemoryBarrier) {
+			stats.memory_barriers++;
+		} else if (opcode == spv::OpAtomicLoad && count == 6 && is_workgroup_ptr(word(3))) {
+			stats.workgroup_atomic_loads++;
+		} else if (opcode == spv::OpAtomicOr && count == 7 && is_workgroup_ptr(word(3))) {
+			const auto sem_it = u32_constants.find(word(5));
+			const auto val_it = u32_constants.find(word(6));
+			if (sem_it != u32_constants.end() && sem_it->second == spv::MemorySemanticsMaskNone &&
+			    val_it != u32_constants.end() && val_it->second == 0u) {
+				stats.workgroup_seed_or++;
+			}
+		} else if (opcode == spv::OpAtomicCompareExchange && count == 9 && is_workgroup_ptr(word(3))) {
+			const auto eq_it  = u32_constants.find(word(5));
+			const auto neq_it = u32_constants.find(word(6));
+			if (eq_it != u32_constants.end() && eq_it->second == ExpectedEqual &&
+			    neq_it != u32_constants.end() && neq_it->second == ExpectedUnequal) {
+				stats.workgroup_cas_ordered++;
+			} else {
+				stats.workgroup_cas_other++;
 			}
 		}
 		at += count;
@@ -223,15 +241,19 @@ WorkgroupAtomicLoadStats InspectWorkgroupAtomicLoads(const std::vector<uint32_t>
 
 void VerifyCodegen() {
 	for (const uint32_t subgroup: {32u, 64u}) {
-		const auto mesh = InspectWorkgroupAtomicLoads(CompileMesh(subgroup));
-		Require(mesh.total > 0u, "mesh shader with ds_write_b8 emitted no workgroup OpAtomicLoad");
-		Require(mesh.with_other_semantics == 0u && mesh.with_acquire_workgroup == mesh.total,
-		        "mesh workgroup OpAtomicLoad must use Acquire | WorkgroupMemory semantics");
+		const auto mesh = InspectWorkgroupSubwordAtomics(CompileMesh(subgroup));
+		Require(mesh.workgroup_atomic_loads == 0u, "mesh ds_write_b8 must not emit workgroup OpAtomicLoad");
+		Require(mesh.memory_barriers == 0u, "mesh ds_write_b8 must not emit OpMemoryBarrier");
+		Require(mesh.workgroup_seed_or > 0u, "mesh ds_write_b8 must seed CAS with OpAtomicOr(..., 0)");
+		Require(mesh.workgroup_cas_ordered > 0u && mesh.workgroup_cas_other == 0u,
+		        "mesh ds_write_b8 CAS must use AcquireRelease / Acquire WorkgroupMemory semantics");
 
-		const auto compute = InspectWorkgroupAtomicLoads(CompileCompute(subgroup));
-		Require(compute.total > 0u, "compute shader with ds_write_b8 emitted no workgroup OpAtomicLoad");
-		Require(compute.with_other_semantics == 0u && compute.with_acquire_workgroup == compute.total,
-		        "compute workgroup OpAtomicLoad must use Acquire | WorkgroupMemory semantics");
+		const auto compute = InspectWorkgroupSubwordAtomics(CompileCompute(subgroup));
+		Require(compute.workgroup_atomic_loads == 0u, "compute ds_write_b8 must not emit workgroup OpAtomicLoad");
+		Require(compute.memory_barriers == 0u, "compute ds_write_b8 must not emit OpMemoryBarrier");
+		Require(compute.workgroup_seed_or > 0u, "compute ds_write_b8 must seed CAS with OpAtomicOr(..., 0)");
+		Require(compute.workgroup_cas_ordered > 0u && compute.workgroup_cas_other == 0u,
+		        "compute ds_write_b8 CAS must use AcquireRelease / Acquire WorkgroupMemory semantics");
 	}
 }
 
