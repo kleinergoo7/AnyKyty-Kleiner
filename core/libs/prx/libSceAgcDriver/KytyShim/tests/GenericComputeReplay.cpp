@@ -520,6 +520,12 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     const auto run = [&](const char* scenario, const char* phase, bool wait_manifest) {
         return preparedReplay(tool, root, scenario, phase, dispatches, wait_manifest, false);
     };
+    const auto loadedUseOrder = [](const Replay& result, const std::filesystem::path& path) {
+        const auto start = result.log.find("1 shaders used in 1 earlier sessions go first");
+        if (start == std::string::npos) return false;
+        const auto line = std::string_view(result.log).substr(start, result.log.find('\n', start) - start);
+        return line.find("(" + path.string() + ")") != std::string_view::npos;
+    };
 
     setVariable("KYTY_PIPELINE_MANIFEST", "0");
     setVariable("KYTY_RECORD_PIPELINE_MANIFEST", "0");
@@ -580,9 +586,7 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     writeFile(normal_use, "# kyty shader use order v1\nS\n1111111111111111\n");
     const auto manifest_seed = run("manifest", "normal-seed", false);
     require(manifest_seed.completed &&
-                manifest_seed.log.find("1 shaders used in 1 earlier sessions go first (" +
-                                       (std::filesystem::path("_PipelineCache") / normal_use.filename()).string()) !=
-                    std::string::npos,
+                loadedUseOrder(manifest_seed, std::filesystem::path("_PipelineCache") / normal_use.filename()),
             "the normal manifest run did not read its use order", manifest_seed);
     const auto default_manifest = cache / "PREP00001_01.00.kpm";
     const auto default_code = cache / "PREP00001_01.00.code";
@@ -597,9 +601,7 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     const auto manifest_stats = run("manifest", "stats", false);
     require(manifest_stats.completed && manifest_stats.dump == manifest_seed.dump &&
                 cacheFiles(cache) == normal_manifest_files &&
-                manifest_stats.log.find("1 shaders used in 1 earlier sessions go first (" +
-                                        (std::filesystem::path("_PipelineCache") / "rt-stats" /
-                                         stats_use.filename()).string()) != std::string::npos &&
+                loadedUseOrder(manifest_stats, std::filesystem::path("_PipelineCache") / "rt-stats" / stats_use.filename()) &&
                 manifest_stats.log.find("Vulkan pipeline cache: initializing " + stats_driver) != std::string::npos &&
                 readFile(default_manifest) == manifest_bytes && readFile(default_code) == code_bytes &&
                 std::filesystem::is_regular_file(cache / "rt-stats" / "PREP00001_01.00.kpm") &&
