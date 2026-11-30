@@ -31,11 +31,18 @@ namespace Recompiler = Libs::Graphics::ShaderRecompiler;
 namespace IR         = Recompiler::IR;
 using Spec           = IR::ResourceSpecialization;
 
+int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_bytes,
+                    const std::unordered_map<uint64_t, std::vector<uint32_t>>& code);
+
 namespace {
 
 std::vector<uint8_t> ReadAll(const char* path) {
-	std::ifstream in(path, std::ios::binary);
-	return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+	std::ifstream in(path, std::ios::binary | std::ios::ate);
+	const auto size = in.tellg();
+	if (size <= 0 || !in.seekg(0)) return {};
+	std::vector<uint8_t> bytes(static_cast<size_t>(size));
+	if (!in.read(reinterpret_cast<char*>(bytes.data()), size)) return {};
+	return bytes;
 }
 
 std::unordered_map<uint64_t, std::vector<uint32_t>> ReadStore(const std::vector<uint8_t>& store) {
@@ -49,6 +56,7 @@ std::unordered_map<uint64_t, std::vector<uint32_t>> ReadStore(const std::vector<
 		std::memcpy(&packed, store.data() + at + 12, 4);
 		at += 16;
 		if (at + packed > store.size()) break;
+		if (ZSTD_getFrameContentSize(store.data() + at, packed) != words * 4ull) break;
 		std::vector<uint32_t> text(words);
 		if (ZSTD_decompress(text.data(), words * 4ull, store.data() + at, packed) == words * 4ull)
 			code.emplace(digest, std::move(text));
@@ -2132,6 +2140,15 @@ int SelfTest(uint32_t threads) {
 
 int main(int argc, char** argv) {
 	if (argc >= 2 && std::string_view(argv[1]) == "--self-test") return SelfTest(1);
+	if (argc >= 2 && std::string_view(argv[1]) == "--dry-run") {
+		if (argc < 5) {
+			std::fprintf(stderr, "usage: kyty_variant_bench --dry-run MANIFEST CODE REFERENCE.shaders "
+			                     "[--history LOG]... [--threads N] [--cold] [--table-limit N] "
+			                     "[--sampler-limit N] [--rt-oracle N] [--rt-emulation] [--no-native-rt]\n");
+			return 2;
+		}
+		return RunShaderDryRun(argc, argv, ReadAll(argv[2]), ReadStore(ReadAll(argv[3])));
+	}
 	if (argc < 3) {
 		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N]\n");
 		return 2;

@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/presentation/precompileNotice.h"
 #include "graphics/presentation/window.h"
 
@@ -92,6 +93,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelin
 	const auto admitted = std::chrono::steady_clock::now();
 	const auto result = g_create_compute_pipelines(device, cache, count, infos, allocator, pipelines);
 	const auto finished = std::chrono::steady_clock::now();
+	Libs::Graphics::RecordPipelineDriverDuration(finished - admitted);
 	const auto lookup = std::ranges::all_of(std::span(infos, count), [](const auto& info) {
 		return (info.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0;
 	});

@@ -2242,6 +2242,7 @@ PipelineCache::~PipelineCache() {
 			MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
 		}
 	}
+	LogDriverCompileSummary("session");
 	for (const auto& optimized: m_optimized_deferred) {
 		MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
 	}
