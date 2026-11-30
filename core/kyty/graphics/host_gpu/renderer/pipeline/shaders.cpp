@@ -566,6 +566,10 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 }
 
 #if defined(ANYPS5_KYTY)
+uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics) {
+	return ComputeBinaryDeviceKey(graphics).Hash();
+}
+
 static bool PipelineBinariesUsable(const GraphicContext& graphics) {
 	const auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
 	return graphics.compute_pipeline_binaries && !graphics.compute_pipeline_binary_directory.empty() &&

@@ -79,16 +79,6 @@ std::string DeviceSignature(const vk::PhysicalDeviceProperties& properties) {
 	return ids + uuid;
 }
 
-uint64_t DeviceKey(const Libs::Graphics::GraphicContext& graphics) {
-	const auto& properties = graphics.GetPhysicalDeviceProperties();
-	const uint32_t ids[] {properties.vendorID, properties.deviceID, properties.driverVersion,
-	                      static_cast<uint32_t>(graphics.driver_id)};
-	uint8_t bytes[sizeof(ids) + VK_UUID_SIZE];
-	std::memcpy(bytes, ids, sizeof(ids));
-	std::memcpy(bytes + sizeof(ids), properties.pipelineCacheUUID.data(), VK_UUID_SIZE);
-	return XXH3_64bits(bytes, sizeof(bytes));
-}
-
 unsigned EnvCount(const char* name, unsigned fallback) {
 	const char* value = std::getenv(name);
 	const int   count = value != nullptr ? std::atoi(value) : 0;
@@ -496,6 +486,10 @@ int main(int argc, char** argv) {
 	sigemptyset(&stop.sa_mask);
 	sigaction(SIGTERM, &stop, nullptr);
 	sigaction(SIGINT, &stop, nullptr);
+	if (setenv("__GL_SHADER_DISK_CACHE", "0", 1) != 0) {
+		std::perror("kyty_precache: could not disable the NVIDIA shader disk cache");
+		return 3;
+	}
 	Common::InitializeThreads();
 	KytyShim::StartRuntime();
 	GraphicContext graphics;
@@ -507,7 +501,7 @@ int main(int argc, char** argv) {
 	const auto& properties = graphics.GetPhysicalDeviceProperties();
 	const auto signature = DeviceSignature(properties);
 	const auto driver_id = static_cast<uint32_t>(graphics.driver_id);
-	const auto device_key = DeviceKey(graphics);
+	const auto device_key = ComputeBinaryDeviceKeyHash(graphics);
 	std::fprintf(stderr, "kyty_precache: device key %016llx, signature %s, driver id %u\n",
 	             static_cast<unsigned long long>(device_key), signature.c_str(), driver_id);
 	if (expected_device && signature != expected_device) {
@@ -615,5 +609,5 @@ int main(int argc, char** argv) {
 	std::fprintf(stderr, "kyty_precache: compute_driver_peak=%u\n", g_jobs_peak);
 	std::fprintf(stderr, "kyty_precache: done\n");
 	std::fflush(stderr);
-	std::_Exit(stopped ? 128 + stopped : drained && binaries_complete && (expected_device || completed) ? 0 : 124);
+	std::_Exit(stopped ? 128 + stopped : drained && binaries_complete && completed ? 0 : 124);
 }
