@@ -948,8 +948,14 @@ struct Tally {
 	std::vector<const ManifestModule*>                  dead;
 	std::vector<std::pair<const ManifestModule*, Spec>> normalized;
 	std::vector<ManifestModule>                         fallback_recipes;
+	std::map<std::string, int>                          image_roots;
+	int                                                 image_recipes_before = 0;
+	int                                                 image_recipes_after  = 0;
 
 	void Merge(const Tally& other) {
+		for (const auto& [kind, count]: other.image_roots) image_roots[kind] += count;
+		image_recipes_before += other.image_recipes_before;
+		image_recipes_after += other.image_recipes_after;
 		for (const auto& [kind, count]: other.outcomes) outcomes[kind] += count;
 		for (const auto& [kind, count]: other.differences) differences[kind] += count;
 		translated += other.translated;
@@ -1531,6 +1537,37 @@ struct Bench {
 		return found != shared_recipes->end() && std::ranges::find(found->second, spec) != found->second.end();
 	}
 
+	static void CountImageRoots(const IR::ResourcePlan& plan, const Group& group, Tally& tally) {
+		const auto roots = plan.info.images.size();
+		for (uint32_t index = 0; index < roots; ++index) {
+			const auto& image = plan.info.images[index];
+			const auto* source = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
+			const char* kind = IR::ComputeHeapImage(plan, index)              ? "heap"
+			                   : image.atomic                                 ? "atomic"
+			                   : image.resource_class == IR::ImageResourceClass::Storage ? "storage"
+			                   : image.mip_mode != IR::ImageMipMode::None     ? "dynamic-mip"
+			                   : image.paired_view != IR::ImageResource::NoIndirectImage ? "paired-view"
+			                   : source != nullptr && source->indirect_descriptor ? "indirect-form"
+			                                                                      : "other";
+			++tally.image_roots[kind];
+		}
+		std::vector<IR::ResourceSpecialization> before, after;
+		for (const auto* module: group.recipes) {
+			const auto& spec = module->specialization;
+			auto        kept = spec;
+			kept.images.clear();
+			for (size_t index = 0; index < spec.images.size(); ++index) {
+				const auto root = index < roots ? static_cast<uint32_t>(index) : spec.images[index].indirect_root;
+				if (root < roots && IR::ComputeHeapImage(plan, root)) continue;
+				kept.images.push_back(spec.images[index]);
+			}
+			if (std::ranges::find(before, spec) == before.end()) before.push_back(spec);
+			if (std::ranges::find(after, kept) == after.end()) after.push_back(std::move(kept));
+		}
+		tally.image_recipes_before += static_cast<int>(before.size());
+		tally.image_recipes_after += static_cast<int>(after.size());
+	}
+
 	void Run(const Group& group, Tally& tally) const {
 		const auto& key   = group.key;
 		const auto& first = *group.recipes.front();
@@ -1582,6 +1619,7 @@ struct Bench {
 		auto plan = IR::ExtractResourcePlan(translated_program->program);
 		if (adjust_plan) adjust_plan(plan);
 		++tally.translated;
+		CountImageRoots(plan, group, tally);
 		if (verbose) {
 			for (uint32_t b = 0; b < plan.control_flow.size(); ++b) {
 				const auto& block = plan.control_flow[b];
@@ -2251,6 +2289,10 @@ int main(int argc, char** argv) {
 	for (const auto& tally: tallies) total.Merge(tally);
 	std::printf("translated %d failed %d missing code %d recipes %d exact %d\n", total.translated, total.failed,
 	            total.missing, total.recipes, total.exact);
+	std::printf("compute image roots:");
+	for (const auto& [kind, count]: total.image_roots) std::printf(" %s %d", kind.c_str(), count);
+	std::printf("; distinct recipes %d, with heap images left out of the key %d\n", total.image_recipes_before,
+	            total.image_recipes_after);
 	for (const auto& [kind, count]: total.outcomes) std::printf("%6d %s\n", count, kind.c_str());
 	std::printf("differences:\n");
 	std::vector<std::pair<int, std::string>> sorted;

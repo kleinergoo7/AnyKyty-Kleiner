@@ -378,7 +378,17 @@ ImageHeap::Shape& ImageHeap::FindShape(uint64_t step, uint64_t first, uint32_t p
 	return *shape;
 }
 
-ImageHeap::Shape& ImageHeap::ListShape(uint32_t profile) {
+ImageHeap::Shape& ImageHeap::ListShape(uint32_t profile, std::span<const uint32_t> fixed) {
+	if (!fixed.empty()) {
+		auto& shape = m_fixed_list_shapes[{.profile = profile, .fixed = {fixed.begin(), fixed.end()}}];
+		if (shape == nullptr) {
+			shape = std::make_unique<Shape>(Shape {.profile = profile});
+			shape->kind_keys.assign(fixed.begin(), fixed.end());
+			shape->kinds.assign(fixed.size(), DescriptorValue {.dword_count = 8u});
+			shape->fixed = true;
+		}
+		return *shape;
+	}
 	auto& shape = m_list_shapes[profile];
 	if (shape == nullptr) shape = std::make_unique<Shape>(Shape {.profile = profile});
 	return *shape;
@@ -672,7 +682,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		}
 	}
 	const auto profile = Profile(table != nullptr ? *list.root : IR::ImageHeapResource(*list.root, 0u), table != nullptr);
-	auto&      shape   = ListShape(profile);
+	auto&      shape   = ListShape(profile, table != nullptr ? std::span<const uint32_t> {} : list.fixed_kinds);
 	const ListKey key {list.owner, list.resource};
 	const auto    slots = first + (count == 0 ? 0 : (count - 1u) * step + 1u) + 1u;
 	std::vector<ListKey> victims;
@@ -685,7 +695,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		auto       value = table != nullptr ? table->slots[table->mapping[index + 1u]] : list.values[index];
 		const auto kind  = table != nullptr ? IR::ImageTableHeapKind(m_profiles[profile], value)
 		                                    : IR::ImageHeapKind(m_profiles[profile], value);
-		if (kind == 0u) continue;
+		if (kind == 0u || (shape.fixed && std::ranges::find(shape.kind_keys, kind) == shape.kind_keys.end())) continue;
 		const auto element = InternList(shape, kind, {.value = value, .profile = m_key_profiles[profile]});
 		if (table != nullptr && element == 0u) {
 			complete = false;

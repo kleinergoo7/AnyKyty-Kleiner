@@ -618,6 +618,7 @@ uint32_t EmitRecordTableIndex(EmitterState& state, uint32_t key, uint32_t elemen
                               uint32_t mapping_offset, uint32_t search_iterations);
 bool IsRecordTableSource(const EmitterState& state, uint32_t source);
 bool IsImageTableArraySource(const EmitterState& state, uint32_t source);
+bool IsDirectHeapImage(const EmitterState& state, const IR::ImageResource& image);
 uint32_t EmitImageTableHeapKey(EmitterState& state, uint32_t source, uint32_t key);
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset);
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,

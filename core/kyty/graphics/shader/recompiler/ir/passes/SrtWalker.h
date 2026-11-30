@@ -57,6 +57,7 @@ struct ImageHeapList {
 	const ImageResource*             root     = nullptr;
 	std::span<const DescriptorValue> values;
 	const ImageTableSnapshot*        table = nullptr;
+	std::span<const uint32_t>        fixed_kinds;
 };
 
 class ImageHeapSource {

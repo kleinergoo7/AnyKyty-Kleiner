@@ -792,6 +792,26 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	const auto& image = state.program.info.images.at(view);
 	if (image.table_capacity != 0u) return emit(view, ImageTableElement(ctx, inst, view, key_override));
 	if (image.indirect_root != view) return emit(view, 0u);
+	const auto heap_arms = [&](uint32_t entry) {
+		EmitHeapRead(state, entry);
+		const auto kinds = static_cast<uint32_t>(image.indirect_resources.size()) - 1u;
+		if (kinds == 1u) return emit(image.indirect_resources[1], entry);
+		const auto element = Binary(state, spv::OpBitwiseAnd, TypeU32(state), entry,
+		                            ConstantU32(state, (1u << IR::ImageHeapKindShift) - 1u));
+		const auto EmitKind = [&](uint32_t kind) {
+			return emit(image.indirect_resources[kind + 1u], element);
+		};
+		return EmitIndexSwitch(state,
+		                       Binary(state, spv::OpShiftRightLogical, TypeU32(state), entry,
+		                              ConstantU32(state, IR::ImageHeapKindShift)),
+		                       kinds, result_type, EmitKind);
+	};
+	if (image.heap && IsDirectHeapImage(state, image)) {
+		if (state.flattened_srt_variable == 0 || image.indirect_resources.size() < 2u) {
+			ctx.Fail(inst, "has no image heap mapping");
+		}
+		return heap_arms(EmitImageHeapEntry(state, ConstantU32(state, 4u), image.indirect_mapping_offset));
+	}
 	if ((state.program.generic_graphics || image.indirect_mapping_offset == IR::RuntimeImageBank) &&
 	    image.indirect_search_iterations == 0u && !image.heap) {
 		auto bank = EmitShaderDataDwordLoad(state, state.program.bindings.ImageBankDword() + view);
@@ -826,18 +846,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		                                ConstantU32(state, 2u)),
 		                         image.indirect_mapping_offset - 3u)
 		    : EmitImageHeapEntry(state, heap_key, image.indirect_mapping_offset);
-		EmitHeapRead(state, entry);
-		const auto kinds = static_cast<uint32_t>(image.indirect_resources.size()) - 1u;
-		if (kinds == 1u) return emit(image.indirect_resources[1], entry);
-		const auto element = Binary(state, spv::OpBitwiseAnd, TypeU32(state), entry,
-		                            ConstantU32(state, (1u << IR::ImageHeapKindShift) - 1u));
-		const auto EmitKind = [&](uint32_t kind) {
-			return emit(image.indirect_resources[kind + 1u], element);
-		};
-		return EmitIndexSwitch(state,
-		                       Binary(state, spv::OpShiftRightLogical, TypeU32(state), entry,
-		                              ConstantU32(state, IR::ImageHeapKindShift)),
-		                       kinds, result_type, EmitKind);
+		return heap_arms(entry);
 	}
 	const auto selected = IsRecordTableSource(state, image.source)
 	    ? EmitRecordTableIndex(state, key, ctx.Def(handle->Arg(1)), image.indirect_mapping_offset,
@@ -1722,7 +1731,7 @@ bool IsImageKeySampleLod(const EmitterState& state, const IR::Inst& inst) {
 	                       ? image.table_descriptor_base != UINT32_MAX
 	                       : image.indirect_root == mem.resource && image.indirect_resources.size() >= 2u &&
 	                             image.indirect_mapping_offset != IR::RuntimeImageBank &&
-	                             !IsRecordTableSource(state, image.source);
+	                             !IsRecordTableSource(state, image.source) && !IsDirectHeapImage(state, image);
 	return keyed && mem.image_sample_flags == Decoder::ImageSampleFlagLod && mem.data_bits == 32u &&
 	       image.dimension == ImageDimension::Dim2D && !image.cube &&
 	       image.numeric_class == Prospero::TextureNumericClass::Float &&
