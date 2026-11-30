@@ -228,8 +228,9 @@ class KytyPipelineStallTests(unittest.TestCase):
         report = json.loads(result.stdout)
         gap, = report["gaps"]
         self.assertEqual((gap["from_flip"], gap["to_flip"], gap["frame_ms"]), (32, 33, 40))
-        self.session_log("[kyty-gpl] translate 0.010 s 0x0123456789abcdef @")
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+        bad_log = self.session_log("[kyty-gpl] translate 0.010 s 0x0123456789abcdef @")
+        bad_command = [sys.executable, "-B", tool.__file__, str(telemetry), str(bad_log), "--top", "1", "--json"]
+        result = subprocess.run(bad_command, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertTrue(result.stderr)
