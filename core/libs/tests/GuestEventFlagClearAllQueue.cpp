@@ -252,6 +252,24 @@ int main() {
     require("flag still usable poll", sceKernelPollEventFlag(flag, 16, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_ALL,
                                                             &remaining), 0);
     require("flag still usable pattern", remaining, 16);
+
+    std::atomic<int> expiredTimeoutResult{0};
+    KernelUseconds* expiringTimeout = MapWritableTimeout();
+    *expiringTimeout = 1'000'000;
+    std::thread expiringWait([&] {
+        expiredTimeoutResult = sceKernelWaitEventFlag(flag, 32, EVF_WAITMODE_OR, nullptr, expiringTimeout);
+    });
+    require("expiring timeout registered", WaitForWaiters(flag, 1), 1);
+    MakeReadOnly(expiringTimeout);
+    expiringWait.join();
+    require("expired timeout result", static_cast<std::uint32_t>(expiredTimeoutResult.load()), efault);
+    require("expired timeout waiter count", APS5_Test_GetEventFlagWaiterCount(flag), 0);
+    UnmapTimeout(expiringTimeout);
+    require("flag usable after expiry set", sceKernelSetEventFlag(flag, 32), 0);
+    remaining = 0;
+    require("flag usable after expiry poll", sceKernelPollEventFlag(flag, 32, EVF_WAITMODE_OR | EVF_WAITMODE_CLEAR_ALL,
+                                                                   &remaining), 0);
+    require("flag usable after expiry pattern", remaining, 32);
     require("delete", sceKernelDeleteEventFlag(flag), 0);
     return 0;
 }

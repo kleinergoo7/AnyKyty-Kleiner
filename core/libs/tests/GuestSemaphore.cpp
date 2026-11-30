@@ -177,6 +177,20 @@ static void RequireInvalidWaitPointers() {
     Require(WaiterCount(sem) == 0);
     Require(sceKernelPollSema(sem, 1) == SCE_KERNEL_ERROR_EBUSY);
     UnmapTimeout(lateTimeout);
+
+    KernelUseconds* expiryTimeout = MapTimeout();
+    *expiryTimeout = 1000000;
+    int expiryResult = SCE_OK;
+    std::thread expiryWait([&] { expiryResult = sceKernelWaitSema(sem, 1, expiryTimeout); });
+    for (int i = 0; i < 5000 && WaiterCount(sem) != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    Require(WaiterCount(sem) == 1);
+    MakeReadOnly(expiryTimeout);
+    expiryWait.join();
+    Require(expiryResult == SCE_KERNEL_ERROR_EFAULT);
+    Require(WaiterCount(sem) == 0);
+    UnmapTimeout(expiryTimeout);
+    Require(sceKernelSignalSema(sem, 1) == SCE_OK);
+    Require(sceKernelPollSema(sem, 1) == SCE_OK);
     Require(sceKernelDeleteSema(sem) == SCE_OK);
 }
 
