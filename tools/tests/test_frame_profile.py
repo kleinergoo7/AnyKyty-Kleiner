@@ -97,6 +97,8 @@ class SyntheticRuns(unittest.TestCase):
             self.assertEqual(summary["events"]["stalls"], 1)
             self.assertEqual(summary["events"]["skipped"], 3)
             self.assertEqual(summary["events"]["null_images"], 4)
+            self.assertEqual(summary["rendering"], {"status": "failed", "failure_frames": [2]})
+            self.assertIn("rendering: failed", result.stdout.splitlines()[0])
             headline = next(item["summary"] for item in summary["worst"] if item["frame"] == 2)
             self.assertIn("65 % tables", headline)
             self.assertIn("61000 table slots", headline)
@@ -117,6 +119,29 @@ class SyntheticRuns(unittest.TestCase):
             ElementTree.parse(Path(directory) / "flame.svg")
             folded = (Path(directory) / "frames.folded").read_text().splitlines()
             self.assertIn("execute;wait_gpu 3990000", folded)
+
+    def test_rendering_failures_include_overflow_and_unpresented_frames(self):
+        for key in ("skipped", "null_images"):
+            for overflow in (False, True):
+                with self.subTest(key=key, overflow=overflow):
+                    line = frame(1, 10.0, {"dispatch": 10.0}, partial=True)
+                    if overflow:
+                        line[f"{key}_more"] = 2
+                    else:
+                        line[key] = [{"op": "draw", "shader": "00000000000000cc", "cause": "missing", "n": 2}]
+                    summary = frame_profile.summarize(META["meta"], [line])
+                    self.assertTrue(summary["check"]["ok"])
+                    self.assertEqual(summary["rendering"], {"status": "failed", "failure_frames": [1]})
+                    self.assertEqual(summary["events"][key], 2)
+
+    def test_rendering_status_distinguishes_missing_evidence_and_fallbacks(self):
+        line = frame(1, 10.0, {"dispatch": 10.0})
+        line["fallbacks_more"] = 2
+        for lines, status in (([], "unverified"), ([line], "no_failures_observed"),
+                              ([frame(1, 10.0, {"dispatch": 10.0}, partial=True)], "unverified")):
+            with self.subTest(status=status, frames=len(lines)):
+                summary = frame_profile.summarize(META["meta"], lines)
+                self.assertEqual(summary["rendering"], {"status": status, "failure_frames": []})
 
     def test_reads_the_rotated_file_first(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -139,6 +164,7 @@ class SyntheticRuns(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             summary = json.loads((Path(directory) / "summary.json").read_text())
             self.assertIn("record", summary["totals"]["by_thread"])
+            self.assertEqual(summary["rendering"], {"status": "unverified", "failure_frames": []})
 
     def test_rejects_a_bad_line(self):
         with tempfile.TemporaryDirectory() as directory:

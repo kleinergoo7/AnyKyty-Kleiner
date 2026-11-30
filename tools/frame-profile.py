@@ -249,9 +249,12 @@ def headline(line):
         items = line.get(key) or []
         total = sum(item["n"] for item in items) + line.get(f"{key}_more", 0)
         if total:
-            first = items[0]
-            detail = f" {first['detail']}" if first.get("detail") else ""
-            parts.append(f"{total} {name} ({first['op']} {first['shader']}: {first['cause']}{detail})")
+            detail = ""
+            if items:
+                first = items[0]
+                extra = f" {first['detail']}" if first.get("detail") else ""
+                detail = f" ({first['op']} {first['shader']}: {first['cause']}{extra})"
+            parts.append(f"{total} {name}{detail}")
     stalls = line.get("stalls") or []
     if stalls:
         count = len(stalls) + line.get("stalls_more", 0)
@@ -395,7 +398,12 @@ def summarize(meta, lines):
             "null_images": line["null_images"][:5],
         })
     over = sum(1 for value in deviations if value > TOLERANCE)
+    failure_frames = [line["frame"] for line in frames if any(
+        sum(item["n"] for item in line[key]) + line[f"{key}_more"] for key in ("skipped", "null_images"))]
+    rendering_status = "failed" if failure_frames else (
+        "no_failures_observed" if full and meta["version"] >= 3 else "unverified")
     return {
+        "rendering": {"status": rendering_status, "failure_frames": failure_frames},
         "frames": len(full),
         "partial_lines": sum(1 for line in lines if line.get("partial")),
         "unpresented_frames": sorted(set(partial) - set(full)),
@@ -527,6 +535,15 @@ def joined(values, limit, unit=" ms"):
 
 def report(summary, drawer, run):
     out = []
+    status = summary["rendering"]["status"]
+    if status == "failed":
+        events = summary["events"]
+        out.append(f"rendering: failed ({events['skipped']} skipped operations, {events['null_images']} null images); "
+                   "FPS does not demonstrate a rendering improvement")
+    elif status == "unverified":
+        out.append("rendering: unverified (no presented frames with all rendering-failure counters)")
+    else:
+        out.append("rendering: no skipped operations or null images observed; image correctness is not checked")
     wall = summary["wall_ms"]
     out.append(f"frame profile of {run}: {summary['frames']} frames in {summary['seconds']} s"
                f" ({summary['fps']} fps), {summary['partial_lines']} partial lines, {summary['dropped']} dropped")
