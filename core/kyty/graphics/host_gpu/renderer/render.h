@@ -351,8 +351,8 @@ private:
 	void ConfigureTableResolutions();
 	void RetireTableResolution(TableResolution& table);
 	void TrimTableResolutions();
-	[[nodiscard]] size_t TrimTableBindings();
-	void LogTableSummary(size_t binding_slots);
+	[[nodiscard]] std::pair<size_t, size_t> TrimTableBindings();
+	void LogTableSummary(size_t binding_slots, size_t binding_bytes);
 
 	[[nodiscard]] TableElementResolution&
 	ResolveTableElement(TableResolution& table, const ShaderRecompiler::IR::DescriptorValue& value,
@@ -391,7 +391,6 @@ private:
 			uint32_t element = 0;
 		};
 		std::vector<Range>                   ranges;
-		std::vector<ShaderRecompiler::IR::DescriptorValue> values;
 		std::vector<Element>                 elements;
 		std::vector<uint32_t>                slots;
 		std::vector<vk::DescriptorImageInfo> infos;

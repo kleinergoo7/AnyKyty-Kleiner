@@ -55,8 +55,9 @@ namespace {
 
 using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
 
-constexpr size_t MaxTableElements   = size_t {1} << 16u;
-constexpr size_t TableElementBudget = 8 * MaxTableElements;
+constexpr size_t MaxTableElements       = size_t {1} << 16u;
+constexpr size_t TableElementBudget     = 8 * MaxTableElements;
+constexpr size_t TableBindingByteBudget = 64 * 1024 * 1024;
 
 constexpr auto TableOversized = [](const auto& table) { return table.elements.size() > MaxTableElements; };
 
@@ -1299,13 +1300,25 @@ void RenderExecutor::TrimTableResolutions() {
 	}
 }
 
-size_t RenderExecutor::TrimTableBindings() {
+std::pair<size_t, size_t> RenderExecutor::TrimTableBindings() {
+	const auto vector_bytes = [](const auto& entries) { return entries.capacity() * sizeof(entries[0]); };
+	const auto retained_bytes = [&](const TableBindingState& state) {
+		return sizeof(state) + vector_bytes(state.ranges) + vector_bytes(state.elements) +
+		       vector_bytes(state.slots) + vector_bytes(state.infos) + vector_bytes(state.slot_infos) +
+		       vector_bytes(state.element_slot_begin) + vector_bytes(state.element_slots) +
+		       vector_bytes(state.spans) + vector_bytes(state.always) + vector_bytes(state.unchecked_backing) +
+		       vector_bytes(state.marks) + vector_bytes(state.checked) + vector_bytes(state.ring) +
+		       vector_bytes(state.slot_log);
+	};
 	size_t slots = 0;
+	size_t bytes = 0;
 	for (const auto& [program, state]: m_table_states) {
-		slots += state.values.capacity();
+		slots += state.slots.capacity();
+		bytes += retained_bytes(state);
 	}
-	if (slots <= TableElementBudget) {
-		return slots;
+	const auto within_budget = [&] { return slots <= TableElementBudget && bytes <= TableBindingByteBudget; };
+	if (within_budget()) {
+		return {slots, bytes};
 	}
 	constexpr uint64_t RecentPreparations = 256;
 	std::vector<std::pair<uint64_t, const void*>> candidates;
@@ -1315,14 +1328,14 @@ size_t RenderExecutor::TrimTableBindings() {
 		}
 	}
 	if (candidates.empty()) {
-		return slots;
+		return {slots, bytes};
 	}
 	std::ranges::sort(candidates, {}, &decltype(candidates)::value_type::first);
 	auto& semaphore = m_context.GetCommandScheduler().GetMasterSemaphore();
 	auto& heap      = m_context.GetDescriptorHeap();
 	semaphore.Refresh();
 	for (const auto& [stamp, program]: candidates) {
-		if (slots <= TableElementBudget) {
+		if (within_budget()) {
 			break;
 		}
 		const auto found = m_table_states.find(program);
@@ -1335,14 +1348,15 @@ size_t RenderExecutor::TrimTableBindings() {
 		for (const auto& entry: state.ring) {
 			heap.ReleasePersistent(entry.set);
 		}
-		slots -= state.values.capacity();
+		slots -= state.slots.capacity();
+		bytes -= retained_bytes(state);
 		m_table_states.erase(found);
 		m_table_stats.retired_bindings++;
 	}
-	return slots;
+	return {slots, bytes};
 }
 
-void RenderExecutor::LogTableSummary(size_t binding_slots) {
+void RenderExecutor::LogTableSummary(size_t binding_slots, size_t binding_bytes) {
 	auto&      stats = m_table_stats;
 	const auto now   = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                  std::chrono::steady_clock::now().time_since_epoch())
@@ -1369,13 +1383,13 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    "a size mismatch); table cache of {} entries, one generation per entry: {} lookups, {} hits, {} new keys, "
 	    "{} keys made again after an eviction, {} evictions, {} cleared past {} elements, {} cleared for the element "
 	    "budget, {} generation bumps; {} entries in use, {} keys seen, {} elements; "
-	    "{} shader bindings retained with {} slots, {} bindings retired\n",
+	    "{} shader bindings retained with {} slots, {} bindings retired, {} bytes of binding storage\n",
 	    seconds, taken.prepared, taken.bindings, taken.reused, taken.prepared - taken.reused, taken.unfinished,
 	    taken.renewed, taken.layout, taken.left_renewed + taken.left_size, taken.left_renewed, taken.left_size,
 	    m_table_resolutions.Capacity(), cache.lookups, cache.hits, cache.created, cache.recreated, cache.evicted,
 	    cache.overflowed, MaxTableElements, cache.trimmed, cache.generations, m_table_resolutions.Size(),
 	    m_table_resolutions.KnownKeys(), m_table_element_count, m_table_states.size(), binding_slots,
-	    taken.retired_bindings));
+	    taken.retired_bindings, binding_bytes));
 }
 
 RenderExecutor::TableResolution&
@@ -1805,7 +1819,6 @@ void RenderExecutor::PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderI
 		const auto& value = changed.index != 0u && changed.index < table.slots.size()
 		                        ? table.slots[changed.index]
 		                        : null_value;
-		state.values[changed.slot] = value;
 		auto&                   resolution = *range.resolution;
 		auto&                   memo       = resolution.slots[changed.index];
 		TableElementResolution* element    = nullptr;
@@ -1922,8 +1935,11 @@ void RenderExecutor::FinishTableBindings(TableBindingState& state,
 		UnpinTableBindings(state);
 		return;
 	}
-	if (state.elements.size() != m_table_image_infos.size() ||
-	    state.values.size() != prepared.table_slots.size()) {
+	size_t slot_count = 0;
+	for (const auto& range: state.ranges) {
+		slot_count += range.capacity;
+	}
+	if (state.elements.size() != m_table_image_infos.size() || slot_count != prepared.table_slots.size()) {
 		m_table_stats.left_size++;
 		UnpinTableBindings(state);
 		return;
@@ -1999,7 +2015,7 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 		for (uint32_t slot = 0; slot < root.table_capacity; slot++) {
 			const auto& value =
 			    slot != 0u && slot < table.slots.size() ? table.slots[slot] : null_value;
-			if (!(state.values[slot_index] == value)) {
+			if (!(state.elements[state.slots[slot_index]].source == value)) {
 				m_table_changed_slots.push_back(
 				    {static_cast<uint32_t>(slot_index), static_cast<uint32_t>(range_index - 1), slot});
 			}
@@ -2266,7 +2282,8 @@ void RenderExecutor::ResetBindings() {
 	}
 	if ((++m_table_stats.resets & 255u) == 0) {
 		m_context.GetDescriptorHeap().TrimCompletedPools();
-		LogTableSummary(TrimTableBindings());
+		const auto [slots, bytes] = TrimTableBindings();
+		LogTableSummary(slots, bytes);
 	}
 	auto& texture_cache = m_context.GetTextureCache();
 	for (const auto ref: m_bound_images) {
@@ -2369,7 +2386,6 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			table_state->set_epoch     = m_context.GetTextureCache().ImageSetEpoch();
 			table_state->backing_epoch = Libs::LibKernel::Memory::BackingEpoch();
 			table_state->ranges.clear();
-			table_state->values.clear();
 			table_state->elements.clear();
 		}
 	}
@@ -2452,12 +2468,6 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		const auto padding = root.table_capacity - present;
 		const auto null_index = prepared.table_slots[first_slot];
 		prepared.table_slots.insert(prepared.table_slots.end(), padding, null_index);
-		auto& values = table_state->values;
-		values.push_back(null_value);
-		if (present > 1) {
-			values.insert(values.end(), table.slots.begin() + 1, table.slots.begin() + present);
-		}
-		values.insert(values.end(), padding, null_value);
 	});
 	if (!same_program || prepared.samplers.size() != program.info.samplers.size() ||
 	    prepared.last_samplers != snapshot.samplers) {

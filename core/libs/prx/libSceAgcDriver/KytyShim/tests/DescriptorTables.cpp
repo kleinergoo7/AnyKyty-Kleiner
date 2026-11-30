@@ -223,7 +223,6 @@ void CheckHeapExhaustion(GraphicContext& graphics, uint64_t address, uint64_t by
 	module.info.bindings.descriptor_mask = uint64_t {1} << static_cast<size_t>(kind);
 	const IR::ResourceSnapshot fallback {.images = {{.dword_count = 8u}},
 	                                     .image_tables = {std::make_shared<IR::ImageTableSnapshot>(table)}};
-	const ShaderStageRuntime runtime {&module, &fallback};
 	const vk::DescriptorSetLayoutBinding binding {
 	    IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eSampledImage,
 	    fallback_descriptors, vk::ShaderStageFlagBits::eCompute};
@@ -252,14 +251,15 @@ void CheckHeapExhaustion(GraphicContext& graphics, uint64_t address, uint64_t by
 	                                       .push_stages = vk::ShaderStageFlagBits::eCompute};
 	PreparedBindings prepared;
 	auto& executor = renderer.GetRenderExecutor();
-	const auto bind_fallback = [&] {
+	const auto bind_fallback = [&](const IR::ResourceSnapshot& resources) {
+		const ShaderStageRuntime runtime {&module, &resources};
 		RenderExecutorTestAccess::Reset(executor);
 		executor.PrepareBindings(runtime, prepared);
 		executor.RebindImages(prepared);
 		std::array stages {&prepared};
 		executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipeline, stages);
 	};
-	bind_fallback();
+	bind_fallback(fallback);
 	sample_memory();
 	std::array<ImageId, 4> fallback_images {};
 	for (size_t i = 1; i < fallback_images.size() && i < prepared.table_slots.size(); ++i) {
@@ -267,6 +267,21 @@ void CheckHeapExhaustion(GraphicContext& graphics, uint64_t address, uint64_t by
 	}
 	Check(std::ranges::all_of(std::span(fallback_images).subspan(1), [](ImageId id) { return static_cast<bool>(id); }),
 	      "the fallback resolved all three non-null descriptors");
+	auto shorter_table = std::make_shared<IR::ImageTableSnapshot>();
+	shorter_table->slots = {texture_c, texture_b};
+	shorter_table->slots_id = table.slots_id + 1u;
+	auto shorter = fallback;
+	shorter.image_tables[0] = std::move(shorter_table);
+	const std::array changed_slots {1u, 2u, 3u};
+	bind_fallback(shorter);
+	Check(prepared.tables_reused && std::ranges::equal(prepared.table_moved_slots, changed_slots),
+	      "a shorter snapshot patches changed slots and leaves slot zero and padding null");
+	bind_fallback(shorter);
+	Check(prepared.tables_reused && prepared.table_moved_slots.empty(),
+	      "an unchanged shorter snapshot does not patch the table again");
+	bind_fallback(fallback);
+	Check(prepared.tables_reused && std::ranges::equal(prepared.table_moved_slots, changed_slots),
+	      "restoring the longer snapshot rebinds the three original textures");
 	const auto retry = [&](uint32_t repeats) {
 		std::chrono::nanoseconds direct {}, binding_time {};
 		uint32_t failures = 0;
@@ -278,7 +293,7 @@ void CheckHeapExhaustion(GraphicContext& graphics, uint64_t address, uint64_t by
 			direct += after_direct - start;
 			if (!acquired) {
 				++failures;
-				bind_fallback();
+				bind_fallback(fallback);
 				binding_time += std::chrono::steady_clock::now() - after_direct;
 			}
 			if ((i + 1u) % 64u == 0u) {
@@ -321,7 +336,7 @@ void CheckHeapExhaustion(GraphicContext& graphics, uint64_t address, uint64_t by
 		device.destroyDescriptorSetLayout(set_layout.value);
 		return;
 	}
-	bind_fallback();
+	bind_fallback(fallback);
 	SubmitInfo submit;
 	submit.AddWait(gate.value);
 	const auto fallback_tick = scheduler.CurrentTick();
