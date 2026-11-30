@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <atomic>
 #include <iterator>
+#include <string>
+#include <utility>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -123,23 +125,42 @@ constexpr std::string_view Names[] = {
 static_assert(std::ranges::is_sorted(Names));
 static_assert(std::ranges::adjacent_find(Names) == std::end(Names));
 
+std::string MatchName(std::string_view name) {
+    std::string result(name);
+#ifdef _WIN32
+    for (auto& letter : result) {
+        if (letter >= 'a' && letter <= 'z') letter = static_cast<char>(letter - 'a' + 'A');
+    }
+#endif
+    return result;
+}
+
 }
 
 bool Read(std::string_view name) {
-    return std::ranges::binary_search(Names, name);
+    const auto match = MatchName(name);
+    return std::ranges::binary_search(Names, std::string_view(match));
 }
 
 std::vector<std::string> UnreadLines(const std::vector<std::string>& environment) {
-    std::vector<std::string> unread;
+    std::vector<std::pair<std::string, std::string>> unread;
     for (const auto& entry : environment) {
         const std::string_view name = std::string_view(entry).substr(0, entry.find('='));
-        if (name.starts_with(Prefix) && !Read(name)) unread.emplace_back(name);
+        auto match = MatchName(name);
+        if (match.starts_with(Prefix) &&
+            !std::ranges::binary_search(Names, std::string_view(match))) {
+            unread.emplace_back(std::move(match), name);
+        }
     }
     std::ranges::sort(unread);
-    unread.erase(std::ranges::unique(unread).begin(), unread.end());
+    unread.erase(std::ranges::unique(unread, [](const auto& left, const auto& right) {
+        return left.first == right.first;
+    }).begin(), unread.end());
     std::vector<std::string> lines;
     lines.reserve(unread.size());
-    for (const auto& name : unread) lines.push_back("[kyty] " + name + " is set but not read by this build\n");
+    for (const auto& [match, name] : unread) {
+        lines.push_back("[kyty] " + name + " is set but not read by this build\n");
+    }
     return lines;
 }
 
