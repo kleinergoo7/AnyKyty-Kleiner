@@ -838,8 +838,8 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	const auto& image = state.program.info.images.at(view);
 	if (image.table_capacity != 0u) return emit(view, ImageTableElement(ctx, inst, view, key_override));
 	if (image.indirect_root != view) return emit(view, 0u);
-	const auto heap_arms = [&](uint32_t entry) {
-		EmitHeapRead(state, entry);
+	const auto heap_arms = [&](uint32_t entry, bool marked = true) {
+		if (marked) EmitHeapRead(state, entry);
 		const auto kinds = static_cast<uint32_t>(image.indirect_resources.size()) - 1u;
 		if (kinds == 1u) return emit(image.indirect_resources[1], entry);
 		const auto element = Binary(state, spv::OpBitwiseAnd, TypeU32(state), entry,
@@ -856,7 +856,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		if (state.flattened_srt_variable == 0 || image.indirect_resources.size() < 2u) {
 			ctx.Fail(inst, "has no image heap mapping");
 		}
-		return heap_arms(EmitImageHeapEntry(state, ConstantU32(state, 4u), image.indirect_mapping_offset));
+		return heap_arms(EmitImageHeapEntry(state, ConstantU32(state, 4u), image.indirect_mapping_offset), false);
 	}
 	if ((state.program.generic_graphics || image.indirect_mapping_offset == IR::RuntimeImageBank) &&
 	    image.indirect_search_iterations == 0u && !image.heap) {
