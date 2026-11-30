@@ -488,7 +488,7 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 }
 
 #if defined(_WIN32)
-struct LocalTextureSpillPlan {
+struct LocalImageSpillPlan {
 	uint32_t types       = 0;
 	uint32_t reuse_types = 0;
 	uint64_t required    = 0;
@@ -497,8 +497,8 @@ struct LocalTextureSpillPlan {
 	uint64_t reuse_slack = 0;
 };
 
-static LocalTextureSpillPlan LocalTextureSpillTypes(const GraphicContext& graphics,
-                                                  const vk::ImageCreateInfo& image_info) {
+static LocalImageSpillPlan LocalImageSpillTypes(const GraphicContext& graphics,
+                                               const vk::ImageCreateInfo& image_info) {
 	constexpr auto unsupported_flags = vk::ImageCreateFlagBits::eSparseBinding |
 	                                   vk::ImageCreateFlagBits::eSparseResidency |
 	                                   vk::ImageCreateFlagBits::eSparseAliased |
@@ -517,8 +517,8 @@ static LocalTextureSpillPlan LocalTextureSpillTypes(const GraphicContext& graphi
 	                                                               vk::MemoryDedicatedRequirements>(query);
 	const auto& requirements = details.get<vk::MemoryRequirements2>().memoryRequirements;
 	const bool can_reuse = !details.get<vk::MemoryDedicatedRequirements>().requiresDedicatedAllocation;
-	LocalTextureSpillPlan plan {.required = requirements.size,
-	                           .growth = std::max<uint64_t>(requirements.size, LargeHeapBlockSize)};
+	LocalImageSpillPlan plan {.required = requirements.size,
+	                         .growth = std::max<uint64_t>(requirements.size, LargeHeapBlockSize)};
 	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
 	vk::PhysicalDeviceMemoryProperties2 memory {.pNext = &budget};
 	graphics.physical_device.getMemoryProperties2(&memory);
@@ -648,23 +648,23 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 				result = static_cast<vk::Result>(unrestricted_fallback_result);
 			}
 #if defined(_WIN32)
-			if (texture && category != MemoryTelemetry::Kind::Depth && main_retry_result == VK_ERROR_OUT_OF_DEVICE_MEMORY &&
-			    host_fallback_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
+			if (category != MemoryTelemetry::Kind::Depth && (image_info.usage & vk::ImageUsageFlagBits::eSampled) &&
+			    main_retry_result == VK_ERROR_OUT_OF_DEVICE_MEMORY && host_fallback_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
 				static std::mutex local_spill_mutex;
 				std::scoped_lock lock(local_spill_mutex);
-				const auto plan = LocalTextureSpillTypes(*this, image_info);
-				local_fallback_types = plan.types;
+				const auto plan = LocalImageSpillTypes(*this, image_info);
+				local_fallback_types = texture ? plan.types : 0;
 				local_reuse_types = plan.reuse_types;
 				local_fallback_headroom = plan.headroom;
 				local_fallback_growth = plan.growth;
 				local_required = plan.required;
 				local_reuse_slack = plan.reuse_slack;
-				const bool reuse = plan.types == 0;
-				if (!reuse || plan.reuse_types != 0) {
+				const bool reuse = local_fallback_types == 0;
+				if (!reuse || local_reuse_types != 0) {
 					spill_info.flags = reuse ? VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT
 					                         : VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
 					spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
-					spill_info.memoryTypeBits = reuse ? plan.reuse_types : plan.types;
+					spill_info.memoryTypeBits = reuse ? local_reuse_types : local_fallback_types;
 					const auto local_result =
 					    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
 					(reuse ? local_reuse_result : local_fallback_result) = local_result;
