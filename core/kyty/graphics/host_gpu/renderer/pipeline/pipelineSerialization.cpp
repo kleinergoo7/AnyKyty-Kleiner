@@ -139,13 +139,18 @@ struct PipelineCache::StoreRecord {
 
 size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header) {
 	AssumeProgramsConfined();
-	auto       records  = bytes;
-	const bool reusable =
-	    records.size() >= header.size() && std::ranges::equal(records.first(header.size()), header);
-	if (reusable) {
-		records = records.subspan(header.size());
-		std::vector<std::span<const uint8_t>> frames;
-		for (auto rest = records; rest.size() >= sizeof(Frame);) {
+	if (bytes.size() < header.size() || !std::ranges::equal(bytes.first(header.size()), header)) {
+		return 0;
+	}
+	auto records = bytes.subspan(header.size());
+	constexpr size_t RestoreBatchSize = 4096;
+	const auto threads = Common::ParallelThreads();
+	std::vector<std::span<const uint8_t>> frames;
+	std::vector<StoreRecord> loaded;
+	std::vector<uint8_t> read;
+	while (records.size() >= sizeof(Frame)) {
+		frames.clear();
+		for (auto rest = records; frames.size() < RestoreBatchSize && rest.size() >= sizeof(Frame);) {
 			Frame frame;
 			std::memcpy(&frame, rest.data(), sizeof(frame));
 			if (rest.size() - sizeof(frame) < frame.compressed_size) {
@@ -154,10 +159,10 @@ size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::s
 			frames.push_back(rest.first(sizeof(frame) + frame.compressed_size));
 			rest = rest.subspan(frames.back().size());
 		}
-		std::vector<StoreRecord> loaded(frames.size());
-		std::vector<uint8_t>     read(frames.size());
-		Common::ParallelFor(frames.size(), [&](size_t i) { read[i] = ReadRecord(frames[i], loaded[i]) ? 1 : 0; },
-		                    Common::ParallelThreads());
+		if (frames.empty()) break;
+		loaded.resize(frames.size());
+		read.resize(frames.size());
+		Common::ParallelFor(frames.size(), [&](size_t i) { read[i] = ReadRecord(frames[i], loaded[i]) ? 1 : 0; }, threads);
 		size_t kept = 0;
 		while (kept < frames.size() && read[kept] != 0 && AddRecord(loaded[kept])) {
 			records = records.subspan(frames[kept].size());
@@ -170,8 +175,10 @@ size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::s
 				DestroyModule(entry.module);
 			}
 		}
+		if (kept != frames.size()) break;
+		loaded.clear();
 	}
-	return reusable ? bytes.size() - records.size() : 0;
+	return bytes.size() - records.size();
 }
 
 static uint32_t StoredRayTracingMode(const ShaderModule& module) {
