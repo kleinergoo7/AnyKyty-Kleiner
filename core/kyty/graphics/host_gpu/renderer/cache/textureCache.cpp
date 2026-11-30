@@ -78,10 +78,20 @@ constexpr uint64_t PartialUploadChunk = uint64_t {64} << 20;
 }
 
 [[nodiscard]] bool SameR8GuestLayout(const ImageInfo& left, const ImageInfo& right) {
+	const bool same_metadata =
+	    (!left.HasMetadata() && !right.HasMetadata()) ||
+	    (left.metadata.kind == ImageMetadataKind::Dcc &&
+	     right.metadata.kind == ImageMetadataKind::Dcc &&
+	     left.metadata.range == right.metadata.range &&
+	     left.metadata.compression == right.metadata.compression &&
+	     left.metadata.dcc_alpha_msb == right.metadata.dcc_alpha_msb &&
+	     left.metadata.clear_register_valid == right.metadata.clear_register_valid &&
+	     left.metadata.clear_word == right.metadata.clear_word &&
+	     !left.metadata.stencil_compressed && !right.metadata.stencil_compressed);
 	return left.data == right.data && left.type == right.type && left.extent == right.extent &&
 	       left.resources == right.resources && left.pitch == right.pitch &&
 	       left.tile_mode == right.tile_mode && left.samples == 1 && right.samples == 1 &&
-	       !left.HasMetadata() && !right.HasMetadata() && !left.HasStencil() &&
+	       same_metadata && !left.HasStencil() &&
 	       !right.HasStencil() && left.mip_layout == right.mip_layout &&
 	       left.linear_slice_stride == right.linear_slice_stride &&
 	       left.tiled_slice_stride == right.tiled_slice_stride;
@@ -2033,12 +2043,17 @@ bool TextureCache::UploadImageLayers(Image& image) {
 
 void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
                                        uint32_t metadata_base_layer) {
+	const bool promoted_r8_dcc = IsPromotedR8(desc.info) &&
+	                             desc.info.metadata.kind == ImageMetadataKind::Dcc;
 	if (desc.info.metadata.kind != ImageMetadataKind::Dcc &&
 	    desc.info.metadata.kind != ImageMetadataKind::Cmask) {
 		return;
 	}
 	const auto  range = desc.info.metadata.range;
 	const auto& view  = desc.view_info;
+	if (promoted_r8_dcc && (range.size == 0 || view.level_count != 1)) {
+		EXIT("TextureCache: unsupported promoted R8 DCC view or metadata range\n");
+	}
 	{
 		Common::ScopedLock lock {m_lock};
 		auto& image         = m_slot_images[id];
@@ -2064,6 +2079,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		EXIT("TextureCache: color view exceeds its native metadata slices\n");
 	}
 	const auto slice_size = range.size / layers;
+	if (promoted_r8_dcc && slice_size > UINT32_MAX) {
+		EXIT("TextureCache: promoted R8 DCC metadata slice is too large\n");
+	}
 	TileSizeOffset mip {.size = static_cast<uint32_t>(slice_size)};
 	if (desc.info.metadata.kind == ImageMetadataKind::Dcc && desc.info.resources.levels > 1) {
 		std::array<TileSizeOffset, 16> mips {};
@@ -2074,11 +2092,58 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		mip = mips[view.base_level];
 	}
 	if (mip.size == 0) {
+		if (promoted_r8_dcc) {
+			EXIT("TextureCache: promoted R8 DCC mip has no metadata\n");
+		}
 		return;
+	}
+	if (promoted_r8_dcc && (mip.offset > slice_size || mip.size > slice_size - mip.offset)) {
+		EXIT("TextureCache: promoted R8 DCC mip exceeds metadata slice\n");
 	}
 	const GuestRange viewed {range.address + slice_size * first + mip.offset,
 	                         slice_size * (count - 1) + mip.size};
 	const auto run = [&](uint32_t slice) { return viewed.address + slice_size * slice; };
+	if (promoted_r8_dcc) {
+		if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
+			Common::DebugCounters::ScopedTimer timer(
+			    Common::DebugCounters::Counter::ColorMetadataReadbacks,
+			    Common::DebugCounters::Counter::ColorMetadataReadbackNs);
+			m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
+		}
+		std::vector<std::vector<uint8_t>> slices;
+		slices.reserve(count);
+		for (uint32_t slice = 0; slice < count; slice++) {
+			auto& bytes = slices.emplace_back(mip.size);
+			if (!LibKernel::Memory::TryReadBacking(run(slice), bytes.data(), bytes.size())) {
+				EXIT("TextureCache: failed to read promoted R8 DCC metadata\n");
+			}
+			const bool clear = std::all_of(bytes.begin(), bytes.end(),
+			                               [](uint8_t byte) { return byte == 0; });
+			const bool uncompressed = std::all_of(bytes.begin(), bytes.end(),
+			                                      [](uint8_t byte) { return byte == 0xff; });
+			if (!clear && !uncompressed) {
+				EXIT("TextureCache: unsupported promoted R8 DCC metadata code\n");
+			}
+		}
+		for (uint32_t slice = 0; slice < count; slice++) {
+			auto& bytes = slices[slice];
+			if (bytes[0] == 0xff) {
+				continue;
+			}
+			{
+				Common::ScopedLock lock {m_lock};
+				vk::ClearValue clear {};
+				EXIT_IF(!DecodeColorClear(desc, 0x00, clear.color));
+				ClearImage(m_scheduler.Current(), id, view.format,
+				           {vk::ImageAspectFlagBits::eColor, view.base_level, 1,
+				            image_first + slice, 1}, clear);
+			}
+			std::fill(bytes.begin(), bytes.end(), uint8_t {0xff});
+			m_buffer_cache.InvalidateMemory(run(slice), bytes.size());
+			LibKernel::Memory::WriteBacking(run(slice), bytes.data(), bytes.size());
+		}
+		return;
+	}
 	if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
 		std::array<vk::ClearAttachment, TileManager::ColorClearSlots> clears {};
 		uint32_t keys = 0;
@@ -2752,6 +2817,10 @@ void TextureCache::ReleaseStencilCopies(ImageId association) {
 
 ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool speculative,
                                     ImageId* depth_source) {
+	if (desc.candidate && IsPromotedR8(desc.info) &&
+	    desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+		return {};
+	}
 	ValidateImageViewDesc(desc);
 	EXIT_IF(desc.info.data.Empty());
 	const auto metadata_base_layer = desc.view_info.base_layer;

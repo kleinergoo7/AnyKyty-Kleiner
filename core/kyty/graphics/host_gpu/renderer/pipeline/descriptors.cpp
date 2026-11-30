@@ -859,8 +859,8 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	    storage ? StorageViewFormat(resource, format, pixel_format) : pixel_format;
 	const auto block_bytes   = Prospero::BlockCompressedBytesPerBlock(format);
 	const bool meta_compress = block_bytes == 0 && !resource.r128 && descriptor.MetaCompress();
-	if (r8_atomic_or && meta_compress) {
-		return unsupported("R8 atomic storage with compressed metadata is unsupported");
+	if (r8_atomic_or && meta_compress && tile == Prospero::TileMode::kDepth) {
+		return unsupported("R8 atomic storage with non-DCC metadata is unsupported");
 	}
 	TextureCache::ImageDesc desc {};
 	desc.info.data         = {address, 0};
