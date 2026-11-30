@@ -2506,7 +2506,8 @@ void DirectImageBanks(const Gpu& gpu) {
 			fallback.bank           = &bank;
 			fallback.storage_texels = &fallback_texels;
 			Require(Run(gpu, fallback), name + ": the fallback variant did not run");
-			Check(bank == arm, name + ": the dispatch takes arm " + std::to_string(arm) + ", not " + std::to_string(bank));
+			const auto word = arm | (Recompiler::IR::ShaderImageIdentitySwizzle << Recompiler::IR::ImageBankSwizzleShift);
+			Check(bank == word, name + ": the dispatch takes bank word " + std::to_string(word) + ", not " + std::to_string(bank));
 			Check(natural_texels.size() == 1u && fallback_texels.size() == 2u, name + ": one storage image per class");
 			if (natural_texels.size() != 1u) continue;
 			uint32_t written = 0;
