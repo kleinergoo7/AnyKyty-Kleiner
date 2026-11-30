@@ -306,8 +306,8 @@ public:
 		s_driver = nullptr;
 		MemoryTracker::DeferredProtects().clear();
 		m_deferred_by_tid.clear();
-		m_tracker.reset();
-		m_pages.reset();
+		(void)m_tracker.release();
+		(void)m_pages.release();
 	}
 
 	static Driver* s_driver;
@@ -421,8 +421,24 @@ public:
 			std::fprintf(stderr, "[replay cpp] call result mismatch at seq %" PRIu64 " op %u\n", view.Seq(), view.op);
 		}
 		std::vector<uint64_t> expected;
+		uint64_t next_window_ordinal[4] = {};
 		view.ForEachEvent([&](uint8_t kind, const uint64_t* words, size_t words_count) {
 			if (kind == static_cast<uint8_t>(TT::Ev::Time)) return;
+			if (kind == static_cast<uint8_t>(TT::Ev::Window)) {
+				if (words_count != 3) {
+					m_mismatches++;
+					return;
+				}
+				const auto slot = words[0] & 0xFFu;
+				const auto ordinal = words[0] >> 8;
+				if (slot >= std::size(frame.ordinals) || ordinal >= frame.ordinals[slot] ||
+				    ordinal < next_window_ordinal[slot] || words[1] == UINT64_MAX || words[2] < words[1]) {
+					m_mismatches++;
+					return;
+				}
+				next_window_ordinal[slot] = ordinal + 1;
+				return;
+			}
 			expected.push_back(static_cast<uint64_t>(kind) | (static_cast<uint64_t>(words_count) << 8));
 			expected.insert(expected.end(), words, words + words_count);
 		});
@@ -451,7 +467,7 @@ public:
 			m_loose++;
 			return;
 		}
-		if (kind == static_cast<uint8_t>(TT::Ev::Time)) return;
+		if (kind == static_cast<uint8_t>(TT::Ev::Time) || kind == static_cast<uint8_t>(TT::Ev::Window)) return;
 		auto& events = m_frames.back()->trace_events;
 		events.push_back(static_cast<uint64_t>(kind) | (static_cast<uint64_t>(count) << 8));
 		if (count != 0) events.insert(events.end(), words, words + count);
@@ -1269,6 +1285,41 @@ void CaptureThreadFixture() {
 	        !tracker.DeferredProtectionPending(FixtureAddress), "thread fixture final tracker state is wrong");
 }
 
+void CaptureInterleavedWindowFixture() {
+	PageManager pages;
+	MemoryTracker tracker(pages);
+	std::atomic<uint32_t> phase {0};
+	std::thread worker([&] {
+		while (phase.load(std::memory_order_acquire) == 0) std::this_thread::yield();
+		if (phase.load(std::memory_order_acquire) != 1) return;
+		(void)pages.IsWatched(FixtureAddress);
+		phase.store(2, std::memory_order_release);
+	});
+	tracker.ForEachUploadRange(FixtureAddress, TRACKER_PAGE_SIZE, false,
+	                           [](uint64_t, uint64_t) noexcept {}, [&]() noexcept {
+		                           if (phase.load(std::memory_order_acquire) != 0) return;
+		                           phase.store(1, std::memory_order_release);
+		                           while (phase.load(std::memory_order_acquire) != 2) std::this_thread::yield();
+	                           });
+	if (phase.load(std::memory_order_acquire) == 0) phase.store(3, std::memory_order_release);
+	worker.join();
+	Require(phase.load(std::memory_order_acquire) == 2, "interleaved window callback was not reached");
+	for (unsigned attempt = 0; attempt < 4 && pages.IsWatched(FixtureAddress); ++attempt) {
+		pages.UpdatePageWatchers<false, false>(FixtureAddress, TRACKER_PAGE_SIZE);
+	}
+	Require(!pages.IsWatched(FixtureAddress), "interleaved fixture left a watched page");
+}
+
+void CaptureLiveFixture() {
+	auto pages = std::make_unique<PageManager>();
+	auto tracker = std::make_unique<MemoryTracker>(*pages);
+	pages->UpdatePageWatchers<true, false>(FixtureAddress, TRACKER_PAGE_SIZE);
+	Require(pages->IsWatched(FixtureAddress), "live fixture page was not watched");
+	TT::Finalize();
+	(void)tracker.release();
+	(void)pages.release();
+}
+
 void CheckFixture(const Trace& trace, const Index& index) {
 	std::vector<uint64_t> cpu;
 	std::vector<uint64_t> gpu;
@@ -1434,6 +1485,40 @@ void CheckQueuedDeferredFixture(const Trace& trace, const Index& index, bool app
 	        "queued deferred fixture did not record its thread handoff and final state");
 }
 
+void CheckInterleavedWindowFixture(const Trace& trace, const Index& index) {
+	bool interleaved = false;
+	for (const auto& [seq, offset]: index.top) {
+		const auto view = Decode(trace.words + offset);
+		if (view.op != static_cast<uint8_t>(TT::Op::ForEachUploadRange)) continue;
+		view.ForEachEvent([&](uint8_t kind, const uint64_t* words, size_t count) {
+			if (kind != static_cast<uint8_t>(TT::Ev::Window) || count != 3 ||
+			    (words[0] & 0xFFu) != static_cast<uint64_t>(TT::Callback::Upload)) return;
+			for (const auto& [other_seq, other_offset]: index.top) {
+				const auto other = Decode(trace.words + other_offset);
+				if (other_seq > words[1] && other_seq <= words[2] && other.Tid() != view.Tid() &&
+				    other.op == static_cast<uint8_t>(TT::Op::IsWatched)) interleaved = true;
+			}
+		});
+	}
+	Require(index.skipped == 0 && index.overflows == 0 && index.stop == UINT64_MAX && interleaved,
+	        "interleaved fixture did not record another thread inside an upload window");
+}
+
+void CheckLiveFixture(const Trace& trace, const Index& index) {
+	bool pages = false, tracker = false, watched = false, destroyed = false;
+	for (const auto& [seq, offset]: index.top) {
+		const auto view = Decode(trace.words + offset);
+		if (view.op == static_cast<uint8_t>(TT::Op::PageManagerCreate)) pages = true;
+		if (view.op == static_cast<uint8_t>(TT::Op::TrackerCreate)) tracker = true;
+		if (view.op == static_cast<uint8_t>(TT::Op::IsWatched) && view.results == 1 && view.Results()[0] == 1) watched = true;
+		if (view.op == static_cast<uint8_t>(TT::Op::PageManagerDestroy) ||
+		    view.op == static_cast<uint8_t>(TT::Op::TrackerDestroy)) destroyed = true;
+	}
+	Require(trace.complete && index.skipped == 0 && index.overflows == 0 && index.stop == UINT64_MAX &&
+	        pages && tracker && watched && !destroyed,
+	        "live fixture did not finalize with a watched page and no destroy records");
+}
+
 void WriteLegacyFixture(const std::filesystem::path& path) {
 	static_assert(std::endian::native == std::endian::little);
 	std::vector<uint64_t> words(8, 0);
@@ -1575,23 +1660,28 @@ int SelfTest(const char* executable) {
 	const auto root = std::filesystem::temp_directory_path() / ("kyty-tracker-replay-" + std::to_string(id));
 	Require(std::filesystem::create_directory(root), "cannot make tracker replay test directory");
 	const auto tool = '"' + std::filesystem::absolute(executable).string() + '"';
-	for (const int fixture: {0, 1, 2, 3, 4, 5}) {
+	for (const int fixture: {0, 1, 2, 3, 4, 5, 6, 7}) {
 #if defined(_WIN32)
 		const auto path = root / (fixture == 1 ? L"hot-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 2 ? L"deferred-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 3 ? L"threads-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 4 ? L"queued-\u8ffd\u8de1-\u03a9.bin" :
-		                          fixture == 5 ? L"dropped-\u8ffd\u8de1-\u03a9.bin" : L"cold-\u8ffd\u8de1-\u03a9.bin");
+		                          fixture == 5 ? L"dropped-\u8ffd\u8de1-\u03a9.bin" :
+		                          fixture == 6 ? L"interleaved-\u8ffd\u8de1-\u03a9.bin" :
+		                          fixture == 7 ? L"live-\u8ffd\u8de1-\u03a9.bin" : L"cold-\u8ffd\u8de1-\u03a9.bin");
 #else
 		const auto path = root / (fixture == 1 ? "hot.bin" : fixture == 2 ? "deferred.bin" :
 		                          fixture == 3 ? "threads.bin" : fixture == 4 ? "queued.bin" :
-		                          fixture == 5 ? "dropped.bin" : "cold.bin");
+		                          fixture == 5 ? "dropped.bin" : fixture == 6 ? "interleaved.bin" :
+		                          fixture == 7 ? "live.bin" : "cold.bin");
 #endif
 		SetTracePath(path);
 		const auto capture = tool + (fixture == 1 ? " --capture-hot" : fixture == 2 ? " --capture-deferred" :
 		                             fixture == 3 ? " --capture-threads" :
 		                             fixture == 4 ? " --capture-queued-deferred" :
-		                             fixture == 5 ? " --capture-dropped-deferred" : " --capture");
+		                             fixture == 5 ? " --capture-dropped-deferred" :
+		                             fixture == 6 ? " --capture-interleaved-window" :
+		                             fixture == 7 ? " --capture-live" : " --capture");
 		const auto result = std::system(capture.c_str());
 		SetTracePath({});
 		Require(result == 0, "enabled tracker recorder fixture failed");
@@ -1603,6 +1693,8 @@ int SelfTest(const char* executable) {
 			else if (fixture == 2) CheckDeferredFixture(trace, index);
 			else if (fixture == 3) CheckThreadFixture(trace, index);
 			else if (fixture == 4 || fixture == 5) CheckQueuedDeferredFixture(trace, index, fixture == 4);
+			else if (fixture == 6) CheckInterleavedWindowFixture(trace, index);
+			else if (fixture == 7) CheckLiveFixture(trace, index);
 			else CheckFixture(trace, index);
 			{
 				Driver driver(trace, index, nullptr, false, UINT64_MAX, true);
@@ -1677,6 +1769,16 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--capture-dropped-deferred") {
 			SetHotMode(false);
 			CaptureQueuedDeferredFixture(false);
+			return 0;
+		}
+		if (argc == 2 && std::string_view(argv[1]) == "--capture-interleaved-window") {
+			SetHotMode(false);
+			CaptureInterleavedWindowFixture();
+			return 0;
+		}
+		if (argc == 2 && std::string_view(argv[1]) == "--capture-live") {
+			SetHotMode(false);
+			CaptureLiveFixture();
 			return 0;
 		}
 		if (argc == 2 && std::string_view(argv[1]) == "--self-test") return SelfTest(argv[0]);
