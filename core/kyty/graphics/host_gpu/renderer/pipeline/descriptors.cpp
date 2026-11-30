@@ -2015,7 +2015,10 @@ bool RenderExecutor::ReuseTableBindings(const ShaderRecompiler::IR::CompiledShad
 		for (uint32_t slot = 0; slot < root.table_capacity; slot++) {
 			const auto& value =
 			    slot != 0u && slot < table.slots.size() ? table.slots[slot] : null_value;
-			if (!(state.elements[state.slots[slot_index]].source == value)) {
+			const auto& previous = state.elements[state.slots[slot_index]].source;
+			if (!(previous == value) &&
+			    (ShaderRecompiler::IR::ImageTableSlotCompatible(root, previous) ||
+			     ShaderRecompiler::IR::ImageTableSlotCompatible(root, value))) {
 				m_table_changed_slots.push_back(
 				    {static_cast<uint32_t>(slot_index), static_cast<uint32_t>(range_index - 1), slot});
 			}

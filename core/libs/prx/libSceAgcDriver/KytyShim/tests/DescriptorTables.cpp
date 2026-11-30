@@ -282,6 +282,29 @@ void CheckHeapExhaustion(GraphicContext& graphics, uint64_t address, uint64_t by
 	bind_fallback(fallback);
 	Check(prepared.tables_reused && std::ranges::equal(prepared.table_moved_slots, changed_slots),
 	      "restoring the longer snapshot rebinds the three original textures");
+	auto incompatible = texture_c;
+	incompatible.dwords[3] = (incompatible.dwords[3] & 0x0fffffffu) |
+	                         (static_cast<uint32_t>(Prospero::ImageType::kCube) << 28u);
+	Check(!IR::ImageTableSlotCompatible(fallback_root, incompatible),
+	      "the cube descriptor is incompatible with the 2D root");
+	auto mixed_table = std::make_shared<IR::ImageTableSnapshot>();
+	mixed_table->slots = {{}, texture_a, texture_b, incompatible};
+	mixed_table->slots_id = table.slots_id + 2u;
+	auto mixed = fallback;
+	mixed.image_tables[0] = mixed_table;
+	bind_fallback(mixed);
+	const std::array nullified_slot {3u};
+	Check(prepared.tables_reused && std::ranges::equal(prepared.table_moved_slots, nullified_slot),
+	      "changing a compatible descriptor to an incompatible descriptor patches its slot");
+	auto changed_table = std::make_shared<IR::ImageTableSnapshot>(*mixed_table);
+	changed_table->slots[1] = texture_b;
+	++changed_table->slots_id;
+	mixed.image_tables[0] = std::move(changed_table);
+	bind_fallback(mixed);
+	const std::array moved_slot {1u};
+	Check(prepared.tables_reused && std::ranges::equal(prepared.table_moved_slots, moved_slot),
+	      "changing a compatible descriptor leaves an unrelated null binding untouched");
+	bind_fallback(fallback);
 	const auto retry = [&](uint32_t repeats) {
 		std::chrono::nanoseconds direct {}, binding_time {};
 		uint32_t failures = 0;
