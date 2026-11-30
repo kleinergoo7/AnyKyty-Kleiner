@@ -352,6 +352,8 @@ void CheckRetainedImageTableMappings(IR::ResourcePlan& plan, IR::SrtRuntime runt
 	auto& root = plan.info.images.front();
 	root.r128 = true;
 	plan.descriptor_sources[root.source].indirect_descriptor->table_mask = user[6] - 1u;
+	TestImageHeap heap;
+	runtime.image_heap = &heap;
 	runtime.user_data = user;
 	runtime.userdata = &backing;
 	runtime.read_specialization_memory = [](void* userdata, uint64_t address, std::span<uint32_t> words) {
@@ -392,9 +394,8 @@ void CheckRetainedImageTableMappings(IR::ResourcePlan& plan, IR::SrtRuntime runt
 
 			const auto offset = specialization.images.front().table_mapping_offset;
 			const auto flattened = std::span(snapshot.flattened_srt);
-			constexpr size_t stable_words = 4096u;
 			const auto words = capture->mapping.size();
-			const auto padded = (words + stable_words - 1u) / stable_words * stable_words;
+			const auto padded = (words + IR::StableSrtWords - 1u) / IR::StableSrtWords * IR::StableSrtWords;
 			Check(offset <= flattened.size() && padded <= flattened.size() - offset &&
 			          std::ranges::equal(flattened.subspan(offset, words), capture->mapping) &&
 			          std::ranges::all_of(flattened.subspan(offset + words, padded - words),
@@ -502,7 +503,6 @@ void RebindTableAndHeap(bool on) {
 	      "an undersized table rejects the existing slots");
 	const auto original_width = plan.info.images.front().r128;
 	const auto original_mask = indirect->table_mask;
-	heap.allow_direct = false;
 	CheckRetainedImageTableMappings(plan, runtime, 4096u);
 	CheckRetainedImageTableMappings(plan, runtime, 65536u);
 	plan.info.images.front().r128 = original_width;

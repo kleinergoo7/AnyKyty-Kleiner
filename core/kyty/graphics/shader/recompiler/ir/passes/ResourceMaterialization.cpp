@@ -43,7 +43,6 @@ struct DescriptorValueHash {
 	}
 };
 
-constexpr size_t StableSrtWords = 4096u;
 struct RecordBlocks {
 	size_t                mapping_offset = 0;
 	size_t                entries        = 0;
