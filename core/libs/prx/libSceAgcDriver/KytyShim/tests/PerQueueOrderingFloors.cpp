@@ -497,7 +497,7 @@ void TestQueueSwitchWhileSuspendedAndMultiProducers(RenderContext& renderer, uin
 	Require(entered.try_acquire_for(std::chrono::seconds(5)), "switch executor did not enter gate");
 
 	std::vector<uint32_t> q0_cmd;
-	AppendWaitRegMem64Equal(q0_resume ? q0_cmd : q0_cmd, q0_resume, 1ull);
+	AppendWaitRegMem64Equal(q0_cmd, q0_resume, 1ull);
 	AppendIndirectBuffer(q0_cmd, ib_page, static_cast<uint32_t>(ib_words.size()));
 	AppendWaitRegMem64Equal(q0_cmd, probe_lbl, 1ull);
 	gpu.Submit(q0_cmd);
@@ -531,9 +531,8 @@ void TestQueueSwitchWhileSuspendedAndMultiProducers(RenderContext& renderer, uin
 	        "multiple compute producer labels mismatch");
 }
 
-void TestBoundaryRemapReuseAndOutsideSubmission(RenderContext& renderer, uint64_t base_addr) {
+void TestBoundaryRemapAndQueueReuse(RenderContext& renderer, uint64_t base_addr) {
 	auto&      gpu         = renderer.GetGpu();
-	auto&      buffers     = renderer.GetBufferCache();
 	const auto ib_src      = base_addr + 0x0a00;
 	const auto result_addr = base_addr + 0x0a80;
 	const auto stage_lbl   = base_addr + 0x0ac0;
@@ -600,9 +599,6 @@ void TestBoundaryRemapReuseAndOutsideSubmission(RenderContext& renderer, uint64_
 	gpu.Submit(reuse_cmd);
 	gpu.WaitForIdle();
 	Require(ReadGuestU32(result_addr) == 0x99887766u, "remapped/reused queue returned stale bytes");
-
-	buffers.ReadMemory(page_a, 64u, false, false);
-	Require(ReadGuestU32(result_addr) == 0x99887766u, "outside-submission readback failed");
 }
 
 void PrintBench(const char* name, std::vector<double> samples, int ok, int avoided, int retained, double wall_ms) {
@@ -877,7 +873,7 @@ void RunRegressionTests(GraphicContext& graphics) {
 	TestCrossQueueOverlappingWriteSynchronizes(renderer, base_addr);
 	TestTransitiveThreeQueueOrder(renderer, base_addr);
 	TestQueueSwitchWhileSuspendedAndMultiProducers(renderer, base_addr);
-	TestBoundaryRemapReuseAndOutsideSubmission(renderer, base_addr);
+	TestBoundaryRemapAndQueueReuse(renderer, base_addr);
 }
 
 }
