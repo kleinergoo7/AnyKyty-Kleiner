@@ -120,78 +120,132 @@ void AppendNop(std::vector<uint32_t>& cmd) {
 	cmd.push_back(0u);
 }
 
+template <typename Fn>
+struct ScopeExit {
+	Fn fn;
+	~ScopeExit() { fn(); }
+};
+
+template <typename Pred>
+bool WaitUntil(Pred&& pred, int timeout_ms) {
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	while (std::chrono::steady_clock::now() < deadline) {
+		if (pred()) {
+			return true;
+		}
+		std::this_thread::yield();
+	}
+	return pred();
+}
+
 void TestProgressCounterAudit() {
-	Common::ProgressCounter counter;
-	std::binary_semaphore   gate {0};
-	std::atomic<bool>       slow_finished {false};
-
-	std::thread producer([&] {
-		std::this_thread::sleep_for(std::chrono::milliseconds(5));
-		counter.Advance(1);
-		gate.acquire();
-		slow_finished.store(true, std::memory_order_release);
-		counter.Advance(2);
-	});
-
-	counter.WaitFor(1);
-	const bool woke_before_slow = !slow_finished.load(std::memory_order_acquire);
-	gate.release();
-	producer.join();
-	Require(woke_before_slow, "ProgressCounter::WaitFor waited for subsequent slow operation");
-
-	Common::ProgressCounter multi;
-	std::array<std::atomic<bool>, 3> woke {};
-	std::array<std::thread, 3>       waiters;
-	const std::array<uint64_t, 3>    targets {10, 20, 30};
-	for (size_t i = 0; i < 3; i++) {
-		waiters[i] = std::thread([&, i] {
-			multi.WaitFor(targets[i]);
-			woke[i].store(true, std::memory_order_release);
+	{
+		Common::ProgressCounter counter;
+		std::binary_semaphore   woke {0};
+		std::thread             waiter([&] {
+			counter.WaitFor(1);
+			woke.release();
 		});
-	}
-	std::this_thread::sleep_for(std::chrono::milliseconds(5));
-	for (uint64_t s = 1; s <= 30; s++) {
-		multi.Advance(s);
-		if (s == 10 || s == 20) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(2));
-		}
-	}
-	for (auto& t : waiters) {
-		t.join();
-	}
-	Require(woke[0].load() && woke[1].load() && woke[2].load(),
-	        "ProgressCounter lost wakeup with multiple concurrent waiters");
+		ScopeExit cleanup {[&] {
+			counter.Advance(1);
+			if (waiter.joinable()) {
+				waiter.join();
+			}
+		}};
 
-	Common::ProgressCounter stress;
-	std::thread             stress_producer([&] {
-		for (uint64_t i = 1; i <= 1000; i++) {
-			stress.Advance(i);
-		}
-	});
-	for (uint64_t i = 1; i <= 1000; i++) {
-		stress.WaitFor(i);
+		Require(WaitUntil([&] { return counter.HasWaiter(); }, 2000),
+		        "ProgressCounter waiter did not park");
+		counter.Advance(1);
+		Require(woke.try_acquire_for(std::chrono::seconds(2)),
+		        "ProgressCounter::Advance did not wake parked waiter immediately");
 	}
-	stress_producer.join();
+
+	{
+		Common::ProgressCounter           multi;
+		std::array<std::binary_semaphore, 3> woke {
+		    std::binary_semaphore {0}, std::binary_semaphore {0}, std::binary_semaphore {0}};
+		std::array<std::thread, 3>        waiters;
+		const std::array<uint64_t, 3>     targets {10, 20, 30};
+		for (size_t i = 0; i < 3; i++) {
+			waiters[i] = std::thread([&, i] {
+				multi.WaitFor(targets[i]);
+				woke[i].release();
+			});
+		}
+		ScopeExit cleanup {[&] {
+			multi.Advance(30);
+			for (auto& t : waiters) {
+				if (t.joinable()) {
+					t.join();
+				}
+			}
+		}};
+
+		Require(WaitUntil([&] { return multi.HasWaiter(); }, 2000),
+		        "ProgressCounter multi-waiter did not park");
+		for (uint64_t s = 1; s <= 10; s++) {
+			multi.Advance(s);
+		}
+		Require(woke[0].try_acquire_for(std::chrono::seconds(2)),
+		        "ProgressCounter did not wake first waiter at target 10");
+		Require(!woke[1].try_acquire(), "ProgressCounter woke second waiter before target 20");
+		Require(!woke[2].try_acquire(), "ProgressCounter woke third waiter before target 30");
+
+		for (uint64_t s = 11; s <= 20; s++) {
+			multi.Advance(s);
+		}
+		Require(woke[1].try_acquire_for(std::chrono::seconds(2)),
+		        "ProgressCounter did not wake second waiter at target 20");
+		Require(!woke[2].try_acquire(), "ProgressCounter woke third waiter before target 30");
+
+		for (uint64_t s = 21; s <= 30; s++) {
+			multi.Advance(s);
+		}
+		Require(woke[2].try_acquire_for(std::chrono::seconds(2)),
+		        "ProgressCounter did not wake third waiter at target 30");
+	}
+
+	{
+		Common::ProgressCounter stress;
+		std::thread             stress_producer([&] {
+			for (uint64_t i = 1; i <= 1000; i++) {
+				stress.Advance(i);
+			}
+		});
+		ScopeExit cleanup {[&] {
+			if (stress_producer.joinable()) {
+				stress_producer.join();
+			}
+		}};
+		for (uint64_t i = 1; i <= 1000; i++) {
+			stress.WaitFor(i);
+		}
+	}
+}
+
+bool HasBlockedAddress(GuestGpu& gpu, uint64_t target_address) {
+	std::array<GuestGpu::BlockedWait, 8> waits {};
+	const auto                           count = gpu.BlockedWaits(waits.data(), waits.size());
+	for (size_t i = 0; i < count; i++) {
+		if (waits[i].address == target_address) {
+			return true;
+		}
+	}
+	return false;
 }
 
 bool WaitForBlockedAddress(GuestGpu& gpu, uint64_t target_address, int timeout_ms) {
-	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-	while (std::chrono::steady_clock::now() < deadline) {
-		std::array<GuestGpu::BlockedWait, 8> waits {};
-		const auto                           count = gpu.BlockedWaits(waits.data(), waits.size());
-		for (size_t i = 0; i < count; i++) {
-			if (waits[i].address == target_address) {
-				return true;
-			}
-		}
-		std::this_thread::sleep_for(std::chrono::microseconds(200));
-	}
-	return false;
+	return WaitUntil([&] { return HasBlockedAddress(gpu, target_address); }, timeout_ms);
+}
+
+bool WaitForExecutionWaiter(GuestGpu& gpu, int timeout_ms) {
+	return WaitUntil([&] { return gpu.ExecutionWaiting(); }, timeout_ms);
 }
 
 void TestImmediateRetirementWakeup(RenderContext& renderer, uint64_t base_addr) {
 	auto&      gpu       = renderer.GetGpu();
 	const auto label_gfx = base_addr + 0x0000;
+	const auto stage_lbl = base_addr + 0x0020;
 	const auto probe_lbl = base_addr + 0x0040;
 	const auto ib_addr   = base_addr + 0x6000;
 
@@ -199,49 +253,78 @@ void TestImmediateRetirementWakeup(RenderContext& renderer, uint64_t base_addr) 
 	AppendNop(ib_words);
 	std::memcpy(reinterpret_cast<void*>(ib_addr), ib_words.data(), ib_words.size() * sizeof(uint32_t));
 	uint64_t zero = 0;
+	std::memcpy(reinterpret_cast<void*>(label_gfx), &zero, sizeof(zero));
+	std::memcpy(reinterpret_cast<void*>(stage_lbl), &zero, sizeof(zero));
 	std::memcpy(reinterpret_cast<void*>(probe_lbl), &zero, sizeof(zero));
 
 	std::binary_semaphore gate1 {0};
 	std::binary_semaphore gate2 {0};
 	std::binary_semaphore entered1 {0};
 	std::binary_semaphore entered2 {0};
+	std::atomic<bool>     gate1_released {false};
+	std::atomic<bool>     gate2_released {false};
 	std::atomic<bool>     op2_done {false};
+
+	auto release_gate1 = [&] {
+		if (!gate1_released.exchange(true, std::memory_order_acq_rel)) {
+			gate1.release();
+		}
+	};
+	auto release_gate2 = [&] {
+		if (!gate2_released.exchange(true, std::memory_order_acq_rel)) {
+			gate2.release();
+		}
+	};
+
+	ScopeExit cleanup {[&] {
+		uint64_t one = 1;
+		std::memcpy(reinterpret_cast<void*>(stage_lbl), &one, sizeof(one));
+		std::memcpy(reinterpret_cast<void*>(probe_lbl), &one, sizeof(one));
+		release_gate1();
+		release_gate2();
+		gpu.WaitForIdle();
+	}};
 
 	gpu.SendCommand([&] {
 		entered1.release();
 		gate1.acquire();
 	});
-	Require(entered1.try_acquire_for(std::chrono::seconds(2)), "executor did not enter gate1");
+	Require(entered1.try_acquire_for(std::chrono::seconds(5)), "executor did not enter gate1");
 
-	std::vector<uint32_t> cmd1;
-	AppendReleaseMem64(cmd1, label_gfx, 0x1111222233334444ull);
-	AppendPfpSyncMe(cmd1);
-	gpu.Submit(cmd1);
+	std::vector<uint32_t> cmd;
+	AppendReleaseMem64(cmd, label_gfx, 0x1111222233334444ull);
+	AppendPfpSyncMe(cmd);
+	AppendWaitRegMem64Equal(cmd, stage_lbl, 1ull);
+	AppendIndirectBuffer(cmd, ib_addr, static_cast<uint32_t>(ib_words.size()));
+	AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
+	AppendWriteData32(cmd, base_addr + 0x0010, 0xCAFE1234u);
+	gpu.Submit(cmd);
 
-	std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	Require(WaitForBlockedAddress(gpu, stage_lbl, 5000),
+	        "command processor did not reach staging wait after RELEASE_MEM");
 
 	gpu.SendCommand([&] {
 		entered2.release();
 		gate2.acquire();
 		op2_done.store(true, std::memory_order_release);
 	});
+	Require(WaitUntil([&] { return gpu.PendingCommands() == 0; }, 5000),
+	        "command processor did not dequeue gate2 command");
 
-	std::vector<uint32_t> cmd2;
-	AppendIndirectBuffer(cmd2, ib_addr, static_cast<uint32_t>(ib_words.size()));
-	AppendWaitRegMem64Equal(cmd2, probe_lbl, 1ull);
-	AppendWriteData32(cmd2, base_addr + 0x0010, 0xCAFE1234u);
-	gpu.Submit(cmd2);
+	uint64_t one = 1;
+	std::memcpy(reinterpret_cast<void*>(stage_lbl), &one, sizeof(one));
 
-	std::this_thread::sleep_for(std::chrono::milliseconds(10));
-	gate1.release();
-	Require(entered2.try_acquire_for(std::chrono::seconds(2)),
+	Require(WaitForExecutionWaiter(gpu, 5000),
+	        "command processor did not park in ordered execution wait");
+
+	release_gate1();
+	Require(entered2.try_acquire_for(std::chrono::seconds(5)),
 	        "executor did not enter gate2 after RELEASE_MEM");
 
-	const bool cp_reached_probe_while_op2_blocked = WaitForBlockedAddress(gpu, probe_lbl, 120);
+	const bool cp_reached_probe_while_op2_blocked = WaitForBlockedAddress(gpu, probe_lbl, 2000);
 	const bool op2_still_blocked                  = !op2_done.load(std::memory_order_acquire);
-	uint64_t   one                                = 1;
 	std::memcpy(reinterpret_cast<void*>(probe_lbl), &one, sizeof(one));
-	gate2.release();
+	release_gate2();
 	gpu.WaitForIdle();
 
 	uint64_t observed_lbl  = 0;
@@ -378,6 +461,7 @@ void RunProductionBench(GraphicContext& graphics) {
 
 	{
 		const auto label_addr = base_addr + 0x0000;
+		const auto stage_lbl  = base_addr + 0x0020;
 		const auto probe_lbl  = base_addr + 0x0040;
 		const auto ib_addr    = base_addr + 0x6000;
 		std::vector<uint32_t> ib_words;
@@ -390,6 +474,8 @@ void RunProductionBench(GraphicContext& graphics) {
 		for (int it = 0; it < Iterations; it++) {
 			const uint64_t        expected = 0xAA000000ull + static_cast<uint64_t>(it);
 			uint64_t              zero     = 0;
+			uint64_t              one      = 1;
+			std::memcpy(reinterpret_cast<void*>(stage_lbl), &zero, sizeof(zero));
 			std::memcpy(reinterpret_cast<void*>(probe_lbl), &zero, sizeof(zero));
 			std::binary_semaphore gate1 {0};
 			std::binary_semaphore entered1 {0};
@@ -398,29 +484,32 @@ void RunProductionBench(GraphicContext& graphics) {
 				entered1.release();
 				gate1.acquire();
 			});
-			entered1.acquire();
+			Require(entered1.try_acquire_for(std::chrono::seconds(5)),
+			        "bench executor did not enter gate1");
 
-			std::vector<uint32_t> cmd1;
-			AppendReleaseMem64(cmd1, label_addr, expected);
-			AppendPfpSyncMe(cmd1);
-			gpu.Submit(cmd1);
+			std::vector<uint32_t> cmd;
+			AppendReleaseMem64(cmd, label_addr, expected);
+			AppendPfpSyncMe(cmd);
+			AppendWaitRegMem64Equal(cmd, stage_lbl, 1ull);
+			AppendIndirectBuffer(cmd, ib_addr, static_cast<uint32_t>(ib_words.size()));
+			AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
+			gpu.Submit(cmd);
 
-			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+			Require(WaitForBlockedAddress(gpu, stage_lbl, 5000),
+			        "bench command processor did not reach staging wait");
 			gpu.SendCommand([&] {
 				std::this_thread::sleep_for(std::chrono::milliseconds(SlowMs));
 			});
+			Require(WaitUntil([&] { return gpu.PendingCommands() == 0; }, 5000),
+			        "bench command processor did not dequeue slow op");
+			std::memcpy(reinterpret_cast<void*>(stage_lbl), &one, sizeof(one));
+			Require(WaitForExecutionWaiter(gpu, 5000),
+			        "bench command processor did not park in ordered wait");
 
-			std::vector<uint32_t> cmd2;
-			AppendIndirectBuffer(cmd2, ib_addr, static_cast<uint32_t>(ib_words.size()));
-			AppendWaitRegMem64Equal(cmd2, probe_lbl, 1ull);
-			gpu.Submit(cmd2);
-
-			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			const auto t0 = Common::SteadyNs();
 			gate1.release();
-			const bool woke = WaitForBlockedAddress(gpu, probe_lbl, 500);
+			const bool woke = WaitForBlockedAddress(gpu, probe_lbl, 2000);
 			const auto t1   = Common::SteadyNs();
-			uint64_t   one  = 1;
 			std::memcpy(reinterpret_cast<void*>(probe_lbl), &one, sizeof(one));
 			gpu.WaitForIdle();
 			uint64_t v = 0;

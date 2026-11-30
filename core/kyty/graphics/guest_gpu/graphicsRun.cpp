@@ -618,6 +618,7 @@ void GuestGpu::ExecutionThread() {
 		}
 		auto operation = operations.TryPop();
 		if (!operation) {
+			m_executed.Notify();
 			{
 				KYTY_FRAME_STAGE(Idle);
 				operation = operations.Pop();
