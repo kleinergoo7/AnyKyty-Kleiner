@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineLinkedStore.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 #endif
 
 #include "common/assert.h"
@@ -1447,6 +1448,15 @@ bool ShaderVariantLog() {
 		return value != nullptr && std::strcmp(value, "1") == 0;
 	}();
 	return on;
+}
+
+void NoteWholeGraphicsCompile(const std::array<const ShaderModule*, 4>& stages,
+                              std::chrono::steady_clock::time_point started) {
+	if (!GraphicsDefects::Drawing()) return;
+	const auto* route = PipelineRouteNote();
+	const auto* stage = stages[3] != nullptr ? stages[3] : stages[0];
+	GraphicsDefects::Note(GraphicsDefects::Kind::Whole, route != nullptr ? route : "whole",
+	                      std::chrono::steady_clock::now() - started, stage != nullptr ? stage->info.shader_hash : 0u);
 }
 
 void LogRuntimePipelineMiss(const char* kind, const char* route, uint64_t variant, uint64_t shader) {
@@ -3760,9 +3770,14 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 #endif
 			} else {
 #if defined(ANYPS5_KYTY)
-				if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages))
-#endif
+				if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages)) {
+					const auto whole = std::chrono::steady_clock::now();
 					CreatePipelineInternal(m_graphics, pipeline, job.key, job.stages, m_driver_cache);
+					NoteWholeGraphicsCompile(job.stages, whole);
+				}
+#else
+				CreatePipelineInternal(m_graphics, pipeline, job.key, job.stages, m_driver_cache);
+#endif
 			}
 		}
 		const bool created = pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
@@ -4899,9 +4914,14 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 		created.pipeline.native_bindings = native;
 #if defined(ANYPS5_KYTY)
 		PipelineRouteNote() = nullptr;
-		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages))
-#endif
+		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages)) {
+			const auto whole = std::chrono::steady_clock::now();
 			CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache);
+			NoteWholeGraphicsCompile(stages, whole);
+		}
+#else
+		CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache);
+#endif
 #if defined(ANYPS5_KYTY)
 		created.route = PipelineRouteNote();
 #endif
@@ -4970,8 +4990,10 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		return true;
 	}
 	route = "whole-failed-link";
+	const auto whole  = std::chrono::steady_clock::now();
 	const auto result = CreateGraphicsPipelineWhole(m_graphics, pipeline, key, stages, m_driver_cache, {},
 	                                                pipeline.pipeline);
+	NoteWholeGraphicsCompile(stages, whole);
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, vs 0x%016" PRIx64 ", ps 0x%016" PRIx64 "\n",
 		     vk::to_string(result).c_str(), stages[0]->info.shader_hash, stages[3]->info.shader_hash);

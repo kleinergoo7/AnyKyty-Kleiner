@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLinkedStore.h"
@@ -10,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -1058,6 +1060,24 @@ void StageLibraryStatesFollowTheRecordedPipelines() {
             "without recorded pipelines the default state is not prepared");
 }
 
+void GraphicsCompilesAfterTheFirstDrawAreDefects() {
+    using namespace std::chrono_literals;
+    using GraphicsDefects::Kind;
+    Require(!GraphicsDefects::Drawing() && GraphicsDefects::Total() == 0, "graphics defects were counted before any draw");
+    GraphicsDefects::Note(Kind::FragmentShader, "recorded", 1600ms, 1);
+    Require(GraphicsDefects::Total() == 0, "a library compiled at startup was counted as a defect");
+    GraphicsDefects::NoteDrawing();
+    GraphicsDefects::Note(Kind::FragmentShader, "link", 1500ms, 1);
+    GraphicsDefects::Note(Kind::PreRasterization, "ahead", 800ms, 2);
+    GraphicsDefects::Note(Kind::Whole, "whole-no-pixel", 2000ms, 3);
+    Require(GraphicsDefects::Count(Kind::FragmentShader) == 1 && GraphicsDefects::Count(Kind::PreRasterization) == 1 &&
+                GraphicsDefects::Count(Kind::Whole) == 1 && GraphicsDefects::Total() == 3,
+            "graphics compiles after the first draw are not each counted as a defect of their kind");
+    Require(GraphicsDefects::Summary() ==
+                "graphics compiles after the first draw: 3 pr 1 (800.0 ms) fs 1 (1500.0 ms) whole 1 (2000.0 ms)",
+            "the defect summary does not report each kind with its driver time");
+}
+
 int main() {
     StageLibraryStatesFollowTheRecordedPipelines();
     FragmentResourcesMoveToTheirOwnSet();
@@ -1081,6 +1101,7 @@ int main() {
     NativeGraphicsRequiresExactTableStages();
     StoredComputeModuleSelection();
     LinkedComputeStoreServesStoredLayout();
+    GraphicsCompilesAfterTheFirstDrawAreDefects();
     std::puts("kyty_shim_shader_store_encode: ok");
     return 0;
 }

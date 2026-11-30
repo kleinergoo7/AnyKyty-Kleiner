@@ -45,6 +45,7 @@ constexpr std::uint32_t EndProgram = 0xbf810000;
 constexpr std::string_view BuildLine = "[kyty-variant] build stage=";
 constexpr std::string_view PipelineLine = "[kyty-startup] runtime_pipeline";
 constexpr std::string_view FirstDraw = "[kyty-startup] first_draw";
+constexpr std::string_view DefectLine = "[kyty-defect] graphics-compile";
 
 constexpr std::array<std::uint32_t, 16> VertexWords{
     0x7e000d05, 0x080200f4, 0x10020300, 0x100202f4, 0x060202f3, 0x060400f3, 0x10040500, 0x060404f3,
@@ -320,9 +321,11 @@ int main(int argc, char** argv) {
                 "the generic table form must draw the float table exactly as its exact variant does", served);
         require(first_draw != std::string::npos && served.log.find(BuildLine, first_draw) == std::string::npos &&
                     served.log.find(PipelineLine) == std::string::npos,
-                "a table past 256 slots of another texture kind must be drawn by the generic form sized from the "
-                "recorded table, without building a stage or a pipeline",
+                "a table past 256 slots of another texture kind must be drawn by the generic form through the image "
+                "heap, without building a stage or a pipeline",
                 served);
+        require(served.log.find(DefectLine, first_draw) == std::string::npos,
+                "a draw served by the generic form must not count a graphics compile after the first draw", served);
 
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
             std::filesystem::remove_all(root);
