@@ -24,6 +24,10 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace KytyShim {
 namespace {
 
@@ -220,6 +224,13 @@ NativeRt::DeviceSupport QueryDeviceSupport(vk::PhysicalDevice device) {
 void StartRuntime() {
     static std::once_flag started;
     std::call_once(started, [] {
+#ifdef _WIN32
+        if (!SetEnvironmentVariableA("__GL_SHADER_DISK_CACHE", "0")) {
+#else
+        if (setenv("__GL_SHADER_DISK_CACHE", "0", 1) != 0) {
+#endif
+            std::fputs("[kyty] could not disable the NVIDIA shader disk cache\n", stderr);
+        }
         std::string applied;
         const auto options = OptionsFromEnvironment(applied);
         Common::Ab::Start();

@@ -50,13 +50,6 @@ def private_cache(source, target):
     return binaries
 
 
-def game_environment(script):
-    output = subprocess.run(["bash", "-c", '. "$1" >/dev/null && env -0', "gate", str(script)], check=True,
-                            capture_output=True).stdout
-    values = dict(item.split("=", 1) for item in output.decode().split("\0") if "=" in item)
-    return {key: value for key, value in values.items() if key.startswith("__GL_")}
-
-
 def cache_identity(cache):
     stems = [name[:-len(".shared.kpm")] for name in os.listdir(cache) if name.endswith(".shared.kpm")]
     if len(stems) != 1 or "_" not in stems[0]:
@@ -158,8 +151,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Replay a precooked pipeline cache without a window and count driver compilations")
     parser.add_argument("--tool", required=True, type=Path, help="directory holding kyty_precache and kytyShaderStoreStamp.h")
     parser.add_argument("--cache", required=True, type=Path, help="precooked _PipelineCache to replay (left untouched)")
-    parser.add_argument("--game-env", required=True, type=Path, help="script the game sources for its driver disk cache")
-    parser.add_argument("--nvcache", type=Path, help="driver disk cache to copy instead of the one the script names")
+    parser.add_argument("--game-env", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--nvcache", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--work", required=True, type=Path, help="new directory for the private copies and the log")
     parser.add_argument("--lock", required=True, type=Path, help="game lock, held shared by the caller")
     parser.add_argument("--tree", type=Path, help="source tree of the tool, for its HEAD")
@@ -182,17 +175,10 @@ def main(argv=None):
     if stamp != built_for:
         print("startup gate: FAIL: the tool was not built for this store")
         return 1
-    driver_env = game_environment(args.game_env)
-    nvcache = args.nvcache or Path(driver_env.get("__GL_SHADER_DISK_CACHE_PATH", ""))
-    if not driver_env.get("__GL_SHADER_DISK_CACHE_APP_NAME") or not nvcache.is_dir():
-        print(f"startup gate: FAIL: {args.game_env} names no application or no disk cache ({nvcache})")
-        return 1
     args.work.mkdir(parents=True)
     binaries = private_cache(args.cache, args.work / "_PipelineCache")
-    shutil.copytree(nvcache, args.work / "nvcache", symlinks=True)
     env = {key: value for key, value in os.environ.items() if key not in DROPPED_ENV and not key.startswith("__GL_")}
-    env.update(driver_env)
-    env.update({"__GL_SHADER_DISK_CACHE_PATH": str(args.work / "nvcache"),
+    env.update({"__GL_SHADER_DISK_CACHE": "0",
                 "KYTY_RT_EMULATION": env.get("KYTY_RT_EMULATION", "0"), "KYTY_RT_STATS": "0"})
     log = args.work / "gate.log"
     started = time.monotonic()
