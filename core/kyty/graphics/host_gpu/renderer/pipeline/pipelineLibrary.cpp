@@ -373,7 +373,7 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 	const auto slot   = library->part == PipelineLibraryPart::FragmentShader ? 0u : 1u;
 	const auto started = std::chrono::steady_clock::now();
 	BuiltGraphicsPipelineLibrary built;
-	if (!cached || (cache != nullptr && m_graphics.pipeline_cache_lookup_enabled)) {
+	if (!cached || PipelineBinariesUsable(m_graphics) || (cache != nullptr && m_graphics.pipeline_cache_lookup_enabled)) {
 		built = CreateGraphicsPipelineLibrary(
 		    m_graphics, library->layout, library->native, library->key, library->stages, library->part, cache,
 		    cached ? vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired)
@@ -635,11 +635,17 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 		return true;
 	}
 	bool done = true;
-	for (const auto part: {PipelineLibraryPart::FragmentShader, PipelineLibraryPart::PreRasterization}) {
+	const auto prepare = [&](PipelineLibraryPart part) {
 		auto       part_key = PartKey(part, key, stages, layouts.Of(part));
 		const auto library =
 		    Request(part, std::string(part_key), key, stages, false, layouts.Of(part), false, Origin::Recorded);
 		done = BuildRecorded(library, part_key, compile) && done;
+	};
+	prepare(PipelineLibraryPart::FragmentShader);
+	prepare(PipelineLibraryPart::PreRasterization);
+	if (m_cache.m_retention == PipelineRetention::ReleaseSaved && PipelineBinariesUsable(m_graphics)) {
+		if (stages[0]->info.stage != ShaderType::Mesh) prepare(PipelineLibraryPart::VertexInput);
+		prepare(PipelineLibraryPart::FragmentOutput);
 	}
 	return done;
 }
