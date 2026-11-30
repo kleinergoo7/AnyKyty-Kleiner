@@ -499,7 +499,14 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
-	if (dispatch.fallback_from != nullptr) {
+	if (dispatch.fallback_from != nullptr && plan.stage == ShaderType::Pixel) {
+		Require(Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, specialization),
+		        what + ": the program's resources were not materialized");
+		if (dispatch.refused != nullptr) {
+			*dispatch.refused = snapshot.graphics_image_banks.empty();
+			if (*dispatch.refused) return false;
+		}
+	} else if (dispatch.fallback_from != nullptr) {
 		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from};
 		Recompiler::IR::ResourceSnapshot       first_snapshot;
 		Recompiler::IR::ResourceSnapshot       live;
