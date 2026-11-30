@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <unordered_set>
 
 namespace {
 
@@ -125,6 +126,66 @@ void MemoryPause() {
 	      "an unavailable memory sample preserves configured limits");
 }
 
+void PipelineAdmission() {
+	using Claim = ManifestPipelineClaim;
+	constexpr uint64_t key = 1;
+	std::mutex mutex;
+	std::unordered_set<uint64_t> claimed;
+	std::unordered_set<uint64_t> pending;
+	std::stop_source stop;
+	bool owns = false;
+	const auto claim = [&](auto probe, auto wait) {
+		return ClaimManifestPipeline(key, mutex, claimed, pending, stop.get_token(), owns, probe, wait);
+	};
+	int probes = 0;
+	int waits = 0;
+	Check(claim([&] {
+		++probes;
+		std::unique_lock lock(mutex, std::try_to_lock);
+		Check(lock.owns_lock() && claimed.contains(key) && pending.contains(key),
+		      "the cache probe has a pending claim without holding its mutex");
+		return true;
+	}, [&] {
+		++waits;
+		return false;
+	}) == Claim::Claimed && owns && probes == 1 && waits == 0,
+	      "a cached pipeline bypasses memory admission");
+	claimed.clear();
+	pending.clear();
+	Check(claim([&] {
+		++probes;
+		return false;
+	}, [&] {
+		++waits;
+		std::jthread foreground([&] {
+			std::unique_lock lock(mutex, std::try_to_lock);
+			Check(lock.owns_lock() && !claimed.contains(key) && !pending.contains(key),
+			      "a cache miss releases its claim before memory admission");
+			claimed.insert(key);
+			pending.insert(key);
+		});
+		return true;
+	}) == Claim::Known && !owns && probes == 2 && waits == 1,
+	      "foreground can claim a missed pipeline during memory admission");
+	Check(claim([&] { ++probes; return false; }, [&] { ++waits; return false; }) == Claim::Known &&
+	      probes == 2 && waits == 1, "already claimed pipelines skip the probe and admission");
+	claimed.clear();
+	pending.clear();
+	Check(claim([] { return false; }, [] { return false; }) == Claim::Stopped && !owns &&
+	      claimed.empty() && pending.empty(),
+	      "cancelled memory admission leaves the pipeline unclaimed");
+	Check(claim([] { return false; }, [&] {
+		stop.request_stop();
+		return true;
+	}) == Claim::Stopped && !owns && claimed.empty() && pending.empty(), "shutdown cannot leave a pending pipeline");
+	stop = std::stop_source {};
+	Check(claim([] { return false; }, [&] {
+		Check(claimed.empty() && pending.empty(), "memory admission sees no pending claim");
+		return true;
+	}) == Claim::Claimed && owns && claimed.contains(key) && pending.contains(key),
+	      "admitted warmup claims and marks the pipeline pending");
+}
+
 }
 
 int main() {
@@ -132,5 +193,6 @@ int main() {
 	ModuleScheduling();
 	VideoWait();
 	MemoryPause();
+	PipelineAdmission();
 	return 0;
 }

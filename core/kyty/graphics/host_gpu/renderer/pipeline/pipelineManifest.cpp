@@ -3230,28 +3230,34 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		state.pipelines_failed++;
 		return;
 	}
-	{
-		std::scoped_lock lock(m_async_mutex);
-		if (!m_claimed_graphics.insert(key).second) {
-			std::scoped_lock manifest_lock(state.mutex);
-			state.pipelines_known++;
-			return;
-		}
-		m_async_pending_graphics.insert(key);
-	}
 	const auto start = std::chrono::steady_clock::now();
 	Pipeline   pipeline;
 	const auto key_hash = static_cast<uint64_t>(GraphicsPipelineKeyHash {}(key));
 	const auto what     = fmt::format("pipeline {:016x}", key_hash);
 	bool cache_hit = false;
+	bool owns_claim = false;
+	auto claim = ManifestPipelineClaim::Stopped;
 	const bool ran = RunDroppable(state.dropped, from_assets, stages[0]->info.shader_hash,
 	                              key_hash, what, [&] {
+		claim = ClaimManifestPipeline(key, m_async_mutex, m_claimed_graphics, m_async_pending_graphics, stop,
+		                              owns_claim,
+		                              [&] {
 #if defined(ANYPS5_KYTY)
-		cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, false);
-		if (cache_hit) return;
+				cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, false);
 #endif
-		if (state.WaitForMemory(stop)) CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+				return cache_hit;
+		                              },
+		                              [&] { return state.WaitForMemory(stop); });
+		if (claim == ManifestPipelineClaim::Claimed && !cache_hit) {
+			CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		}
 	});
+	if (claim == ManifestPipelineClaim::Known) {
+		std::scoped_lock lock(state.mutex);
+		state.pipelines_known++;
+		return;
+	}
+	if (claim == ManifestPipelineClaim::Stopped && ran) return;
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created) {
 		if (!stored) StorePipeline(key);
@@ -3262,12 +3268,12 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		std::scoped_lock lock(m_async_mutex);
 		if (created) {
 			m_async_ready.try_emplace(key, pipeline);
-		} else if (ran) {
+		} else if (ran && owns_claim) {
 			m_async_failed_graphics.insert(key);
-		} else {
+		} else if (owns_claim) {
 			m_claimed_graphics.erase(key);
 		}
-		m_async_pending_graphics.erase(key);
+		if (owns_claim) m_async_pending_graphics.erase(key);
 	}
 #if defined(ANYPS5_KYTY)
 	if (created && m_libraries != nullptr) m_libraries->NotePreparedPipeline(key, stages);
@@ -3289,27 +3295,29 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 
 void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop) {
 	if (!m_compile_compute_pipelines) return;
+	auto& state = *m_manifest;
 #if defined(ANYPS5_KYTY)
 	std::atomic_ref<bool>(module.pipeline_requested).store(true, std::memory_order_relaxed);
 #endif
-	{
-		std::scoped_lock lock(m_async_mutex);
-		if (!m_claimed_compute.insert(module.id).second) {
-			return;
-		}
-		m_async_pending_compute.insert(module.id);
-	}
 	const auto start = std::chrono::steady_clock::now();
 	Pipeline   pipeline;
-	auto&      state = *m_manifest;
 	const auto what  = fmt::format("compute pipeline {:016x}", module.info.shader_hash);
 	bool cache_hit = false;
+	bool owns_claim = false;
+	auto claim = ManifestPipelineClaim::Stopped;
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
-		cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache);
-		if (!cache_hit && state.WaitForMemory(stop)) {
-			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+		claim = ClaimManifestPipeline(module.id, m_async_mutex, m_claimed_compute, m_async_pending_compute, stop,
+		                              owns_claim,
+		                              [&] {
+				cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache);
+				return cache_hit;
+		                              },
+		                              [&] { return state.WaitForMemory(stop); });
+		if (claim == ManifestPipelineClaim::Claimed) {
+			if (!cache_hit) CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
 		}
 	});
+	if (claim == ManifestPipelineClaim::Known || (claim == ManifestPipelineClaim::Stopped && ran)) return;
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created && !cache_hit) {
 		NoteCreatedPipeline(start);
@@ -3318,10 +3326,10 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		std::scoped_lock lock(m_async_mutex);
 		if (created) {
 			m_async_ready_compute.try_emplace(module.id, pipeline);
-		} else if (!ran) {
+		} else if (!ran && owns_claim) {
 			m_claimed_compute.erase(module.id);
 		}
-		m_async_pending_compute.erase(module.id);
+		if (owns_claim) m_async_pending_compute.erase(module.id);
 	}
 	std::scoped_lock lock(state.mutex);
 	state.compute += created && !cache_hit ? 1u : 0u;
