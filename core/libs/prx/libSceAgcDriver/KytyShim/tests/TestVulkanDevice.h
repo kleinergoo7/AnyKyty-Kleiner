@@ -17,6 +17,26 @@
 
 namespace KytyShimTests {
 
+inline std::vector<vk::PhysicalDevice> SelectPhysicalDevicesForFixture(std::vector<vk::PhysicalDevice> devices) {
+	const char* requested = std::getenv("ANYPS5_GPU");
+	const std::string filter = Common::ToLower(requested != nullptr ? requested : "");
+	if (filter.empty()) return devices;
+	std::vector<vk::PhysicalDevice> selected;
+	std::string names;
+	for (const auto device: devices) {
+		const std::string name = device.getProperties().deviceName.data();
+		names += names.empty() ? "" : ", ";
+		names += name;
+		if (Common::ToLower(name).find(filter) != std::string::npos) selected.push_back(device);
+	}
+	if (selected.empty()) {
+		std::fprintf(stderr, "Kyty shim test: FAILED: ANYPS5_GPU=\"%s\" matches no Vulkan device; devices: %s\n",
+		             requested, names.empty() ? "(none)" : names.c_str());
+		std::exit(1);
+	}
+	return selected;
+}
+
 struct TestVulkanDevice {
 	vk::detail::DynamicLoader loader;
 	Libs::Graphics::GraphicContext graphics;
@@ -43,29 +63,14 @@ struct TestVulkanDevice {
 			return "Vulkan device enumeration failed";
 		}
 		const char* requested = std::getenv("ANYPS5_GPU");
-		const std::string filter = Common::ToLower(requested != nullptr ? requested : "");
-		std::string names;
-		bool matched = false;
-		for (const auto device : devices.value) {
-			const std::string name = device.getProperties().deviceName.data();
-			names += names.empty() ? "" : ", ";
-			names += name;
-			if (!filter.empty() && Common::ToLower(name).find(filter) == std::string::npos) {
-				continue;
-			}
-			matched = true;
+		for (const auto device : SelectPhysicalDevicesForFixture(devices.value)) {
 			if (InitializeDevice(device, require_tiling, sparse, report_budget, measure_acceleration_storage, markers)) {
 				std::fprintf(stderr, "Kyty shim test: selected Vulkan device %s\n",
 				             graphics.physical_device_properties.deviceName.data());
 				return nullptr;
 			}
 		}
-		if (!filter.empty() && !matched) {
-			std::fprintf(stderr, "Kyty shim test: FAILED: ANYPS5_GPU=\"%s\" matches no Vulkan device; devices: %s\n",
-			             requested, names.empty() ? "(none)" : names.c_str());
-			std::exit(1);
-		}
-		return filter.empty() ? "no Vulkan device supports the fixture"
+		return requested == nullptr || *requested == '\0' ? "no Vulkan device supports the fixture"
 		                      : "matching Vulkan device does not support the fixture";
 	}
 

@@ -2025,7 +2025,8 @@ int OpenDevice(DrawDevice& out) {
 	out.instance = created.value;
 	dispatch.init(out.instance);
 
-	for (const auto candidate: Checked(out.instance.enumeratePhysicalDevices(), "device enumeration")) {
+	for (const auto candidate: KytyShimTests::SelectPhysicalDevicesForFixture(
+	         Checked(out.instance.enumeratePhysicalDevices(), "device enumeration"))) {
 		const auto extensions = Checked(candidate.enumerateDeviceExtensionProperties(), "extension enumeration");
 		const bool has_robustness2 = std::ranges::any_of(extensions, [](const vk::ExtensionProperties& extension) {
 			return std::strcmp(extension.extensionName.data(), VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) == 0;
