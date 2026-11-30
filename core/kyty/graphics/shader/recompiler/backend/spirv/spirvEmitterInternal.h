@@ -196,6 +196,10 @@ struct EmitterState {
 		uint32_t structured = 0;
 		uint32_t raw = 0;
 		uint32_t relaxed = 0;
+		uint32_t swizzle = 0;
+		uint32_t index_stride = 0;
+		uint32_t add_tid = 0;
+		std::array<uint32_t, 2> lane {};
 		struct Records { uint32_t last, available; };
 		std::map<std::pair<uint32_t, uint32_t>, Records> records;
 		std::map<std::pair<uint32_t, uint64_t>, uint32_t> offsets;
