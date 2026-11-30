@@ -92,33 +92,6 @@ struct PipelineCacheTestAccess {
 		return cache.WaitGraphicsPipeline(lock, key, until);
 	}
 	static void StopAsync(PipelineCache& cache) { cache.StopAsyncPipelines(); }
-	struct FallbackAfterWait {
-		bool waited    = false;
-		bool pending   = false;
-		bool known     = false;
-		bool in_flight = false;
-	};
-	static FallbackAfterWait WaitForFallback(PipelineCache& cache, uint64_t hash, bool started, bool with_module)
-	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
-		PipelineCache::ProgramKey key {.stage = ShaderType::Compute, .hash = hash};
-		ShaderRecompiler::IR::ResourceSpecialization shape;
-		shape.images.emplace_back();
-		cache.LockPrograms();
-		auto& program            = cache.m_program_cache[key];
-		program.fallback_known   = true;
-		program.fallback_pending = shape;
-		if (with_module) program.modules.emplace_back();
-		cache.m_in_flight.emplace(key, started ? std::nullopt : std::optional<std::stop_source>(std::in_place));
-		FallbackAfterWait after;
-		after.waited    = cache.WaitForCompile(key);
-		after.pending   = program.fallback_pending.has_value();
-		after.known     = program.fallback_known;
-		after.in_flight = cache.m_in_flight.contains(key);
-		cache.m_in_flight.erase(key);
-		cache.m_program_cache.erase(key);
-		cache.UnlockPrograms();
-		return after;
-	}
 	static bool CompileGraphics(PipelineCache& cache, PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                            const std::array<const ShaderModule*, 4>& stages) {
 		return cache.CompileGraphicsPipeline(pipeline, key, stages);
@@ -742,22 +715,6 @@ void GraphicsWaitWokenAtTheEnd(PipelineCache& cache) {
 	const auto ready_from = std::chrono::steady_clock::now();
 	Check(Access::WaitGraphics(cache, key, ready_from + Woken) && std::chrono::steady_clock::now() - ready_from < 1s,
 	      "a timed graphics wait on a finished pipeline slept");
-}
-
-void BackgroundFallbackNeverWaited(PipelineCache& cache) {
-	const auto cancelled = Access::WaitForFallback(cache, 0xfa11b0001u, false, false);
-	Check(!cancelled.waited && !cancelled.in_flight, "the queued fallback of a program without module was not cancelled");
-	Check(!cancelled.pending && !cancelled.known,
-	      "a cancelled fallback was still recorded as queued, so it would never be queued again");
-	auto running = std::async(std::launch::async, [&] { return Access::WaitForFallback(cache, 0xfa11b0002u, true, true); });
-	Require(running.wait_for(Woken) == std::future_status::ready,
-	        "a dispatch of a program with a module waited for its fallback compiled in the background");
-	const auto served = running.get();
-	Check(!served.waited && served.in_flight && served.pending && served.known,
-	      "a dispatch served by its natural variant cancelled or waited for the background fallback");
-	const auto queued = Access::WaitForFallback(cache, 0xfa11b0003u, false, true);
-	Check(!queued.waited && queued.in_flight && queued.pending,
-	      "a dispatch served by its natural variant cancelled the queued fallback");
 }
 
 void StopWakesEveryWait(PipelineCache& cache, GraphicContext& graphics, const std::vector<uint32_t>& code) {
@@ -1474,7 +1431,6 @@ int Run(GraphicContext& graphics) {
 		TranslateBeforeWorkerAdmission(cache);
 		ComputeWaitWokenByWorker(cache, graphics, code);
 		GraphicsWaitWokenAtTheEnd(cache);
-		BackgroundFallbackNeverWaited(cache);
 		StopWakesEveryWait(cache, graphics, code);
 		SaveDriverCache(cache, graphics);
 		CancelForegroundCompile(cache, foreground);

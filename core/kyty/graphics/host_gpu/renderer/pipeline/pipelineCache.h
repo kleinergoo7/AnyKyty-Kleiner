@@ -647,10 +647,6 @@ private:
 		size_t                     served_module = SIZE_MAX;
 		uint64_t                   served_logged = 0;
 		std::vector<uint64_t>      unserved_logged;
-		uint32_t                   fallback_wait  = 0;
-		bool                       fallback_known = false;
-		std::optional<ShaderRecompiler::IR::ResourceSpecialization> fallback_shape;
-		std::optional<ShaderRecompiler::IR::ResourceSpecialization> fallback_pending;
 
 		[[nodiscard]] bool Failed(const ShaderRecompiler::IR::ResourceSpecialization& candidate,
 		                          uint32_t push_data_cursor) const;
@@ -817,8 +813,7 @@ private:
 	                  const ShaderRecompiler::IR::ResourceSpecialization* specialization,
 	                  bool                                                guest_traversal = false,
 	                  bool                                                speculative     = false,
-	                  bool                                                lane_pairs      = false,
-	                  bool                                                own_source      = false)
+	                  bool                                                lane_pairs      = false)
 	    KYTY_REQUIRES(m_program_lock);
 	bool WaitForCompile(const ProgramKey& key) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
@@ -837,20 +832,14 @@ private:
 	                               bool rematerialize = false, const ShaderRecompiler::IR::SrtRuntime* runtime = nullptr);
 	ShaderModule* ServeComputeVariant(Program& program, const ShaderRecompiler::IR::SrtRuntime& runtime,
 	                                  uint32_t push_data_cursor, const ShaderModule* exact);
-	void          SpecializeComputeVariant(const ProgramKey& key, Program& program, const ShaderParams& params,
-	                                       const ShaderComputeInputInfo&                       input_info,
-	                                       const ShaderRecompiler::IR::ResourceSpecialization& specialization,
-	                                       uint32_t push_data_cursor) KYTY_REQUIRES(m_program_lock);
-	void          WidenComputeVariant(const ProgramKey& key, Program& program, const ShaderParams& params,
-	                                  const ShaderComputeInputInfo& input_info, uint32_t push_data_cursor,
+	void          WidenComputeVariant(Program& program, uint64_t hash, uint32_t push_data_cursor,
 	                                  std::optional<std::pair<ShaderRecompiler::IR::ResourceSpecialization,
 	                                                          ShaderRecompiler::IR::ResourceSnapshot>>& natural)
 	    KYTY_REQUIRES(m_program_lock);
-	bool          FallbackComputeVariant(const ProgramKey& key, Program& program, const ShaderParams& params,
-	                                     const ShaderComputeInputInfo&           input_info,
+	void          FallbackComputeVariant(Program& program, uint64_t hash,
 	                                     const ShaderRecompiler::IR::SrtRuntime& runtime, uint32_t push_data_cursor,
 	                                     std::optional<std::pair<ShaderRecompiler::IR::ResourceSpecialization,
-	                                                             ShaderRecompiler::IR::ResourceSnapshot>>* natural)
+	                                                             ShaderRecompiler::IR::ResourceSnapshot>>& natural)
 	    KYTY_REQUIRES(m_program_lock);
 #endif
 
