@@ -55,9 +55,8 @@ namespace {
 
 using BindingKind = ShaderRecompiler::IR::DescriptorBindingKind;
 
-constexpr size_t MaxTableElements       = size_t {1} << 16u;
-constexpr size_t TableElementBudget     = 8 * MaxTableElements;
-constexpr size_t TableBindingByteBudget = 64 * 1024 * 1024;
+constexpr size_t MaxTableElements   = size_t {1} << 16u;
+constexpr size_t TableElementBudget = 8 * MaxTableElements;
 
 constexpr auto TableOversized = [](const auto& table) { return table.elements.size() > MaxTableElements; };
 
@@ -1316,8 +1315,7 @@ std::pair<size_t, size_t> RenderExecutor::TrimTableBindings() {
 		slots += state.slots.capacity();
 		bytes += retained_bytes(state);
 	}
-	const auto within_budget = [&] { return slots <= TableElementBudget && bytes <= TableBindingByteBudget; };
-	if (within_budget()) {
+	if (slots <= TableElementBudget) {
 		return {slots, bytes};
 	}
 	constexpr uint64_t RecentPreparations = 256;
@@ -1335,7 +1333,7 @@ std::pair<size_t, size_t> RenderExecutor::TrimTableBindings() {
 	auto& heap      = m_context.GetDescriptorHeap();
 	semaphore.Refresh();
 	for (const auto& [stamp, program]: candidates) {
-		if (within_budget()) {
+		if (slots <= TableElementBudget) {
 			break;
 		}
 		const auto found = m_table_states.find(program);
