@@ -3,8 +3,10 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
 
+#include <chrono>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -14,6 +16,8 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash, const std::vec
                          bool maintenance8_enabled);
 void NoteStoreRefused(ShaderType stage, uint64_t hash, const ShaderRecompiler::IR::EncodeFailure& failure);
 #if defined(ANYPS5_KYTY)
+void RecordPipelineDriverDuration(std::chrono::steady_clock::duration elapsed);
+void LogDriverCompileSummary(std::string_view scope);
 enum class PipelineWorkSource : uint8_t { Title, Startup, Promoted };
 void        SetPipelineWorkSource(PipelineWorkSource source);
 const char* PipelineWorkSourceName();
