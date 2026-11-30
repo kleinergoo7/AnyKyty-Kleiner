@@ -23,11 +23,13 @@ namespace Libs::Graphics {
 void LogShaderVariantBuild(const char* stage, uint64_t shader_hash, uint32_t user_data_count,
                            const std::vector<uint32_t>& static_state, uint32_t push_data_cursor,
                            const ShaderModule& module) {
-	static const bool enabled = [] {
+	static const unsigned detail = [] {
 		const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		if (value != nullptr && std::strcmp(value, "1") == 0) return 1u;
+		if (value != nullptr && std::strcmp(value, "2") == 0) return 2u;
+		return 0u;
 	}();
-	if (!enabled || module.module == nullptr) return;
+	if (detail == 0 || module.module == nullptr) return;
 
 	ShaderRecompiler::IR::Writer writer;
 	const auto fingerprint = [&writer](const auto& fields) {
@@ -41,15 +43,29 @@ void LogShaderVariantBuild(const char* stage, uint64_t shader_hash, uint32_t use
 	                              ? fmt::format(" plain_module={:016x} plain_spirv_words={}",
 	                                            module.plain->id, module.plain->spirv_words)
 	                              : std::string {};
+	std::string key_details;
+	if (detail == 2) {
+		key_details = " static_words=[";
+		for (size_t index = 0; index < static_state.size(); ++index) {
+			if (index != 0) key_details += ',';
+			key_details += fmt::format("{}:{:08x}", index, static_state[index]);
+		}
+		key_details += "] image_keys=[";
+		for (size_t index = 0; index < specialization.images.size(); ++index) {
+			if (index != 0) key_details += ',';
+			key_details += fmt::format("{}:{:016x}", index, fingerprint(specialization.images[index]));
+		}
+		key_details += ']';
+	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-variant] build stage={} shader={:016x} module={:016x} user_data_count={} "
 	    "static={:016x} push_start={} push_cursor={} buffers={:016x} images={:016x} "
-	    "samplers={:016x} linked_code={:016x} table={} spirv_words={}{} @{}\n",
+	    "samplers={:016x} linked_code={:016x} table={} spirv_words={}{}{} @{}\n",
 	    stage, shader_hash, module.id, user_data_count, fingerprint(static_state),
 	    module.info.bindings.push_data_start_dword, push_data_cursor,
 	    fingerprint(specialization.buffers), fingerprint(specialization.images),
 	    fingerprint(specialization.samplers), XXH3_64bits(functions.data(), functions.size() * sizeof(uint32_t)),
-	    module.info.table_mode, module.spirv_words, plain_fields,
+	    module.info.table_mode, module.spirv_words, plain_fields, key_details,
 	    std::chrono::steady_clock::now().time_since_epoch().count()));
 }
 #endif
