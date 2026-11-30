@@ -3121,11 +3121,16 @@ void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSp
 	if (program.stage != ShaderType::Compute) return;
 	for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
 		auto& buffer = specialization.buffers[i];
-		if (!DirectBufferSlot(program, i, buffer) || program.info.buffers[i].formatted ||
+		if (!DirectBufferSlot(program, i, buffer) ||
 		    i >= program.buffer_vector_access.size() || !program.buffer_vector_access[i] ||
 		    (i < program.buffer_feeds_descriptors.size() && program.buffer_feeds_descriptors[i]))
 			continue;
-		buffer = {.packed_stride = RuntimeBufferStride | RuntimeBufferAddressing};
+		const auto has_format = program.info.buffers[i].formatted &&
+		    std::ranges::any_of(program.memory_info, [i](const MemoryInfo& memory) {
+			    return memory.kind == ResourceKind::Buffer && memory.resource == i && memory.formatted && !memory.typed;
+		    });
+		const auto format = has_format ? RuntimeBufferFormat : 0u;
+		buffer = {.packed_stride = RuntimeBufferStride | RuntimeBufferAddressing | format};
 	}
 }
 
@@ -4071,6 +4076,7 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 	}
 	if (ok) {
 		for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
+			if ((specialization.buffers[i].packed_stride & RuntimeBufferAddressing) != 0u) continue;
 #if defined(ANYPS5_KYTY)
 			ChooseFallbackBuffer(program, snapshot, i, known, specialization.buffers[i]);
 #else

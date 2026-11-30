@@ -208,7 +208,13 @@ void EmitMemoryBindings(EmitterState& state) {
 	state.memory_byte_sizes.resize(count);
 	state.memory_strides.assign(count, 0u);
 	state.memory_bounds.assign(count, {});
+	state.memory_formats.assign(count, 0u);
 	for (const auto& buffer: state.program.info.buffers) {
+		constexpr auto live_format = IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat;
+		if (buffer.descriptor_index < count && (buffer.packed_stride & live_format) == live_format) {
+			state.memory_formats[buffer.descriptor_index] =
+			    EmitShaderDataDwordLoad(state, state.program.bindings.FormatDword() + buffer.descriptor_index);
+		}
 		if (buffer.descriptor_index < count && IR::HasRuntimeStride(buffer.packed_stride) &&
 		    state.memory_strides[buffer.descriptor_index] == 0u) {
 			const auto binding = buffer.descriptor_index;

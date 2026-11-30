@@ -329,6 +329,19 @@ void FormattedSlot(bool sharing) {
 		      name + ": precook coverage requires identical image forms");
 		Check(!IR::EmptyBuffersServe(program.plan, other.snapshot, other.specialization, bound.specialization),
 		      name + ": a bound slot of another format never takes the module");
+		const auto live_sharp = MakeSharp(SourceAddress, Records, test.format, test.swizzle, 3, 1);
+		const auto live = Materialize(program.plan, live_sharp, target, false, false, true);
+		const auto live_other = Materialize(program.plan,
+		    MakeSharp(SourceAddress + 4u, Records, Format32UInt, SwizzleXyzw, 0, 4), target, false, false, true);
+		const auto live_empty = Materialize(program.plan, Sharp {}, target, false, false, true);
+		auto migrated = bound.specialization;
+		IR::ReadComputeBufferAddressesAtRunTime(program.plan, migrated);
+		constexpr auto runtime = IR::RuntimeBufferFormat | IR::RuntimeBufferAddressing | IR::RuntimeBufferStride;
+		Check(live.ok && live_other.ok && live_empty.ok &&
+		          live.specialization.buffers[slot].packed_stride == runtime &&
+		          live.specialization == live_other.specialization &&
+		          live.specialization == live_empty.specialization && live.specialization == migrated,
+		      name + ": live formats, bounds and migrated recipes use one key");
 	}
 }
 

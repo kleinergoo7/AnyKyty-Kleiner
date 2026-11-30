@@ -206,6 +206,7 @@ struct EmitterState {
 		std::array<uint32_t, 4> elements {};
 	};
 	std::vector<BufferBounds>                       memory_bounds;
+	std::vector<uint32_t>                           memory_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
 	std::array<uint32_t, 4>                          mirror_metadata {};
 	uint32_t                                         deferred_host_accesses = 0;
@@ -222,6 +223,8 @@ struct EmitterState {
 	uint64_t                                         block_epoch             = 0;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
+	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
+	uint32_t                                         formatted_store_fields = 0;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;
 	uint32_t                                         bvh_intersect_function  = 0;
 	uint32_t                                         bvh_triangle_function   = 0;
