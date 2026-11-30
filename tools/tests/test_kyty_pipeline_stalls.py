@@ -213,8 +213,9 @@ class KytyPipelineStallTests(unittest.TestCase):
                 result = subprocess.run(invalid, capture_output=True, text=True, encoding="utf-8")
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stdout, "")
-        self.session_log("[kyty-gpl] compute-driver 0.010000 s 0x0123456789abcdef module=7 spirv_words=900 mode=create result=Success @\n")
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+        bad_log = self.session_log("[kyty-gpl] compute-driver 0.010000 s 0x0123456789abcdef module=7 spirv_words=900 mode=create result=Success @\n")
+        bad_command = [sys.executable, "-B", tool.__file__, "--compute-creates", str(bad_log)]
+        result = subprocess.run(bad_command, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertIn("malformed Kyty compute-driver record", result.stderr)
