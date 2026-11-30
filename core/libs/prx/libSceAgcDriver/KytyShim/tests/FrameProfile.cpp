@@ -1,4 +1,5 @@
 #include "common/frameProfile.h"
+#include "common/skipLog.h"
 
 #include <atomic>
 #include <chrono>
@@ -126,16 +127,15 @@ int main(int argc, char** argv) {
 			Profile::Event(Profile::EventKind::Stall, Profile::OpKind::Dispatch, 0x55, 0x66, 12.5,
 			               "compute-wait generic-unbound:cs");
 			for (int skip = 0; skip < 2; ++skip) {
-				Profile::Tally(Profile::EventKind::Skip, Profile::OpKind::Draw, 0x77, "NoPipeline");
+				Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoPipeline, 0x77);
 			}
 			for (int fallback = 0; fallback < 5000; ++fallback) {
 				Profile::Tally(Profile::EventKind::Fallback, Profile::OpKind::None, 0x88,
-				               "bindless table texture bound as null image");
+				               "buffer synchronized");
 			}
 			for (int image = 0; image < 3; ++image) {
-				Profile::Count(Counter::NullImages);
-				Profile::Tally(Profile::EventKind::NullImage, Profile::OpKind::None, 0x99, "incompatible view",
-				               "R8G8B8A8Unorm as R32Uint");
+				Profile::Failure(Profile::EventKind::NullImage, Profile::OpKind::None, 0x99, "incompatible view",
+				                 "R8G8B8A8Unorm as R32Uint");
 			}
 			{
 				const Scope flip(Stage::Flip);

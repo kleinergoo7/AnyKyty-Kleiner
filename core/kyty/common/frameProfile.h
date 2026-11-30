@@ -142,6 +142,12 @@ enum class EventKind : uint8_t { Stall, Skip, Fallback, NullImage, Count };
 
 enum class OpKind : uint8_t { None, Draw, Dispatch, Callback, Count };
 
+using FailureSink = void (*)(const char* kind, const char* cause, const char* format) noexcept;
+void SetFailureSink(FailureSink sink) noexcept;
+void Failure(EventKind kind, OpKind op, uint64_t shader, const char* cause,
+             const char* format = "n/a") noexcept;
+uint64_t FailureSerial() noexcept;
+
 enum class ThreadKind : uint8_t { Other, Guest, Execute, Resolve, Record, SubmitAhead, Mirror, Compile, Count };
 
 enum class GpuOp : uint8_t { Begin, End, Dispatch, Draw, Copy, Barrier, Pass, Other, Count };

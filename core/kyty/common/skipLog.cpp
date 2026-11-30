@@ -132,6 +132,13 @@ std::string_view CauseName(Cause cause) {
 		case Cause::TessellationWithGeometry: return "tessellation-with-geometry";
 		case Cause::TessellationLayout: return "tessellation-layout";
 		case Cause::MeshLimits: return "mesh-limits";
+		case Cause::CompileCancelled: return "compile-cancelled";
+		case Cause::ProgramUnavailable: return "program-unavailable";
+		case Cause::RuntimeTableLimit: return "runtime-table-limit";
+		case Cause::UnsupportedTopology: return "unsupported-topology";
+		case Cause::NoFramebuffer: return "no-framebuffer";
+		case Cause::MissingVertexExports: return "missing-vertex-exports";
+		case Cause::MissingComputeProgram: return "missing-compute-program";
 		case Cause::Count: break;
 	}
 	return "unknown";
@@ -142,23 +149,25 @@ void Request(uint64_t shader_hash) {
 	t_cause = Cause::Unknown;
 }
 
-void Note(std::string_view hack, uint64_t shader_hash) {
+bool Note(std::string_view hack, uint64_t shader_hash) {
 	struct Known {
 		std::string_view prefix;
 		Cause            cause;
 	};
-	static constexpr std::array<Known, 4> Causes {{
+	static constexpr std::array<Known, 5> Causes {{
 	    {"draw or dispatch with unresolvable resources", Cause::UnresolvableResources},
 	    {"dispatch whose call tables do not expand", Cause::CallTables},
+	    {"async compute dispatch of a program that reads its queue id skipped", Cause::StageNotPrepared},
 	    {"draw or dispatch skipped: the shader recompiler stopped", Cause::RecompilerStopped},
 	    {"draw or dispatch skipped: its shader stage could not be prepared", Cause::StageNotPrepared},
 	}};
 	for (const auto& known: Causes) {
 		if (hack.starts_with(known.prefix)) {
 			Fail(known.cause, shader_hash);
-			return;
+			return true;
 		}
 	}
+	return false;
 }
 
 void Fail(Cause cause, uint64_t shader_hash) {
@@ -173,12 +182,10 @@ void Lost(Kind kind) {
 void Lost(Kind kind, Cause cause, uint64_t shader_hash) {
 	t_hash  = 0;
 	t_cause = Cause::Unknown;
-	if (FrameProfile::On()) [[unlikely]] {
-		FrameProfile::Count(FrameProfile::Counter::Skipped);
-		FrameProfile::Tally(FrameProfile::EventKind::Skip,
-		                    kind == Kind::Draw ? FrameProfile::OpKind::Draw : FrameProfile::OpKind::Dispatch, shader_hash,
-		                    CauseName(cause));
-	}
+	if (cause == Cause::Unknown) cause = Cause::ProgramUnavailable;
+	FrameProfile::Failure(FrameProfile::EventKind::Skip,
+	                      kind == Kind::Draw ? FrameProfile::OpKind::Draw : FrameProfile::OpKind::Dispatch,
+	                      shader_hash, CauseName(cause).data());
 	auto& state = Get();
 	{
 		std::scoped_lock lock(state.mutex);

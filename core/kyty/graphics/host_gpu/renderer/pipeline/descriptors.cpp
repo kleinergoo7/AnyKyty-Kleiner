@@ -1092,12 +1092,10 @@ static void ReportDeclinedTiling(const ShaderRecompiler::IR::ImageResource&   re
 	             value.dwords[4], value.dwords[5], value.dwords[6], value.dwords[7]);
 }
 
-static void NoteNullImage(std::string_view why, vk::Format image_format, vk::Format view_format) {
-	if (!Common::FrameProfile::On()) [[likely]] return;
-	Common::FrameProfile::Count(Common::FrameProfile::Counter::NullImages);
-	Common::FrameProfile::Tally(Common::FrameProfile::EventKind::NullImage, Common::FrameProfile::OpKind::None,
-	                            Common::HackNotice::CurrentShaderSlot(), why,
-	                            fmt::format("{} as {}", vk::to_string(image_format), vk::to_string(view_format)));
+static void NoteNullImage(const char* why, vk::Format image_format, vk::Format view_format) {
+	const auto format = fmt::format("{} as {}", vk::to_string(image_format), vk::to_string(view_format));
+	Common::FrameProfile::Failure(Common::FrameProfile::EventKind::NullImage, Common::FrameProfile::OpKind::None,
+	                              Common::HackNotice::CurrentShaderSlot(), why, format.c_str());
 }
 
 static TextureBinding DeclineTableView(TextureCache::ImageDesc& desc, vk::Format image_format,
@@ -1107,7 +1105,7 @@ static TextureBinding DeclineTableView(TextureCache::ImageDesc& desc, vk::Format
 	    "bindless table texture bound as null image",
 	    "RenderExecutor::ResolveTexture (incompatible image view)", 0, 0,
 	    fmt::format("texture 0x{:016x} image format {} view format {}", desc.info.data.address,
-	                static_cast<int>(image_format), static_cast<int>(view_format)));
+	                static_cast<int>(image_format), static_cast<int>(view_format)), false);
 	TextureBinding binding {ImageId {}, nullptr, std::move(desc)};
 	binding.declined = true;
 	return binding;
@@ -1127,6 +1125,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 
 	auto& texture_cache = m_context.GetTextureCache();
 	if (descriptor.IsNull()) {
+		NoteNullImage("null guest descriptor", vk::Format::eUndefined, vk::Format::eUndefined);
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 
@@ -1154,6 +1153,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (candidate) {
 		const auto& info     = derived.desc.info;
 		const char* declined = !derived.unsupported.empty() ? derived.unsupported.c_str()
+		                       : derived.unknown_tiling     ? "unsupported tiling"
 		                       : !info.data.Valid()         ? "data range outside guest memory"
 		                       : info.metadata.kind != ImageMetadataKind::None &&
 		                               !GuestRange {info.metadata.range.address,
@@ -1174,6 +1174,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	}
 	if (resource.heap &&
 	    !m_context.IsMapped(derived.desc.info.data.address, derived.desc.info.data.size)) {
+		NoteNullImage("unmapped memory", derived.pixel_format, derived.view_format);
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	const bool reusable = !table_candidate && !storage && examined == nullptr &&
@@ -1210,16 +1211,16 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	const char* refusal = "the texture cache declined it";
 	auto        id      = table_candidate
 	                          ? texture_cache.FindImageSpeculative(desc, shader_conversion, &depth_source, &refusal)
-	                          : texture_cache.FindImage(desc, shader_conversion);
+	                          : texture_cache.FindImage(desc, shader_conversion, &refusal);
 	if (!id && depth_source) {
 		id = texture_cache.FindDepthCopy(depth_source, desc.info);
 	}
 	if (!id) {
+		NoteNullImage(refusal, pixel_format, view_format);
 		if (table_candidate) {
-			NoteNullImage(refusal, pixel_format, view_format);
 			Common::HackNotice::Report("bindless table texture bound as null image",
 			                           "RenderExecutor::ResolveTexture (texture cache declined)", 0, 0,
-			                           refusal);
+			                           refusal, false);
 			return {id, nullptr, std::move(desc)};
 		}
 		return {.desc = std::move(desc), .layout = vk::ImageLayout::eGeneral};
@@ -1252,6 +1253,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 				     Common::HackNotice::CurrentShaderSlot(), desc.info.data.address,
 				     descriptor.fields[6], descriptor.fields[7]);
 			}
+			NoteNullImage("incompatible depth view", image->info.pixel_format, pixel_format);
 			return {.layout = vk::ImageLayout::eGeneral};
 		}
 		ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format,
@@ -1285,11 +1287,9 @@ TextureBinding RenderExecutor::ResolveTableTexture(
     const ShaderRecompiler::IR::DescriptorValue& value, TableTextureRanges* examined) {
 	if (ShaderRecompiler::IR::ImageTableSlotCompatible(root, value)) {
 		auto texture = ResolveTexture(root, value, true, examined);
-		if (texture.image_id) {
-			return texture;
-		}
+		if (texture.image_id) return texture;
 	}
-	return ResolveTexture(root, ShaderRecompiler::IR::DescriptorValue {.dword_count = 8u});
+	return {.layout = vk::ImageLayout::eGeneral};
 }
 
 size_t RenderExecutor::TableDescriptorHash::operator()(
@@ -2567,7 +2567,7 @@ bool RenderExecutor::RuntimeTablesFit(const ShaderStageRuntime& stage) {
 	                  });
 	m_runtime_table_ranges.clear();
 	if (fits) return true;
-	Common::SkipLog::Fail(Common::SkipLog::Cause::UnresolvableResources, program.shader_hash);
+	Common::SkipLog::Fail(Common::SkipLog::Cause::RuntimeTableLimit, program.shader_hash);
 	return false;
 }
 

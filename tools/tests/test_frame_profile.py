@@ -99,11 +99,21 @@ class SyntheticRuns(unittest.TestCase):
             self.assertEqual(summary["events"]["null_images"], 4)
             self.assertEqual(summary["rendering"], {"status": "failed", "failure_frames": [2]})
             self.assertIn("rendering: failed", result.stdout.splitlines()[0])
+            self.assertEqual(summary["failures"], {"total": 7, "causes": [
+                {"kind": "null-image", "cause": "incompatible view", "format": "R8G8B8A8Unorm as R32Uint", "count": 4},
+                {"kind": "draw", "cause": "NoPipeline", "format": "n/a", "count": 3},
+            ]})
+            report = (Path(directory) / "report.md").read_text()
+            self.assertIn("rendering: failed (3 skipped operations, 4 null images); "
+                          "FPS does not demonstrate a rendering improvement", report.splitlines()[1])
+            self.assertEqual(report.count("3 skipped operations, 4 null images"), 1)
+            self.assertIn("failure x4: null-image | incompatible view | R8G8B8A8Unorm as R32Uint", report)
+            self.assertIn("failure x3: draw | NoPipeline | n/a", report)
             headline = next(item["summary"] for item in summary["worst"] if item["frame"] == 2)
             self.assertIn("65 % tables", headline)
             self.assertIn("61000 table slots", headline)
-            self.assertIn("3 skipped (draw 00000000000000cc: NoPipeline)", headline)
-            self.assertIn("4 null images (other 00000000000000ee: incompatible view R8G8B8A8Unorm as R32Uint)", headline)
+            self.assertIn("3 skipped operations failed (draw 00000000000000cc: NoPipeline)", headline)
+            self.assertIn("4 null image binds failed (other 00000000000000ee: incompatible view R8G8B8A8Unorm as R32Uint)", headline)
             self.assertIn("1 blocking compile", headline)
             self.assertIn("graphics-link generic-unbound:ps", headline)
             self.assertIn("2 submits (2 flush)", headline)
@@ -122,13 +132,16 @@ class SyntheticRuns(unittest.TestCase):
 
     def test_rendering_failures_include_overflow_and_unpresented_frames(self):
         for key in ("skipped", "null_images"):
-            for overflow in (False, True):
-                with self.subTest(key=key, overflow=overflow):
+            for source in ("overflow", "tally", "counter"):
+                with self.subTest(key=key, source=source):
                     line = frame(1, 10.0, {"dispatch": 10.0}, partial=True)
-                    if overflow:
+                    if source == "overflow":
                         line[f"{key}_more"] = 2
-                    else:
+                    elif source == "tally":
                         line[key] = [{"op": "draw", "shader": "00000000000000cc", "cause": "missing", "n": 2}]
+                        line["counts"][key] = 2
+                    else:
+                        line["counts"][key] = 2
                     summary = frame_profile.summarize(META["meta"], [line])
                     self.assertTrue(summary["check"]["ok"])
                     self.assertEqual(summary["rendering"], {"status": "failed", "failure_frames": [1]})
@@ -142,6 +155,30 @@ class SyntheticRuns(unittest.TestCase):
             with self.subTest(status=status, frames=len(lines)):
                 summary = frame_profile.summarize(META["meta"], lines)
                 self.assertEqual(summary["rendering"], {"status": status, "failure_frames": []})
+
+    def test_legacy_null_notice_counts_once_and_shutdown_skip_retains_provenance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            bad = frame(3, 10.0, {"dispatch": 10.0})
+            null = {"op": "other", "shader": "0000000000000000", "n": 2}
+            bad["null_images"] = [{**null, "cause": "conversion declined", "detail": "R16Unorm as R16Unorm"}]
+            bad["fallbacks"] = [{**null, "cause": "bindless table texture bound as null image"}]
+            bad["skipped"] = [{**null, "op": "draw", "cause": "unknown", "n": 4}]
+            earlier = frame(1, 10.0, {"dispatch": 10.0})
+            earlier["skipped"] = [{**null, "op": "draw", "cause": "unknown", "n": 1}]
+            clean = frame(2, 10.0, {"dispatch": 10.0})
+            partial = frame(3, 5.0, {"dispatch": 5.0}, partial=True)
+            path = write(directory, [META, earlier, clean, partial, bad])
+            (directory / "autopilot.log").write_text("2020-01-01T00:00:00Z arrêt (SIGTERM)\n")
+            (directory / "stderr.log").write_text("[kyty] GPU teardown: device idle\n")
+            meta, lines = frame_profile.load(path)
+            summary = frame_profile.summarize(meta, lines)
+            self.assertEqual(summary["events"]["fallbacks"], 0)
+            self.assertEqual(summary["failures"], {"total": 7, "causes": [
+                {"kind": "draw", "cause": "compile-cancelled (inferred)", "format": "n/a", "count": 4},
+                {"kind": "null-image", "cause": "conversion declined", "format": "R16Unorm as R16Unorm", "count": 2},
+                {"kind": "draw", "cause": "cause-unrecorded", "format": "n/a", "count": 1},
+            ]})
 
     def test_reads_the_rotated_file_first(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -261,11 +298,14 @@ class EngineRun(unittest.TestCase):
             self.assertGreater(first["ops"][0]["us"], 1000)
             self.assertEqual(first["game"]["submits"], 1)
             self.assertEqual(first["stalls"][0]["cause"], "compute-wait generic-unbound:cs")
-            self.assertEqual(first["skipped"], [{"op": "draw", "shader": "0000000000000077", "cause": "NoPipeline", "n": 2}])
+            self.assertEqual(first["counts"]["skipped"], 2)
+            self.assertEqual(first["skipped"], [{"op": "draw", "shader": "0000000000000077", "cause": "no-pipeline",
+                                                "status": "failure", "format": "n/a", "n": 2}])
             self.assertEqual(first["fallbacks"][0]["n"], 5000)
             self.assertEqual(first["fallbacks_more"], 0)
             self.assertEqual(first["null_images"], [{"op": "other", "shader": "0000000000000099", "cause": "incompatible view",
-                                                     "detail": "R8G8B8A8Unorm as R32Uint", "n": 3}])
+                                                     "detail": "R8G8B8A8Unorm as R32Uint",
+                                                     "status": "failure", "format": "R8G8B8A8Unorm as R32Uint", "n": 3}])
             self.assertNotIn("events_lost", first)
             self.assertTrue(all(not line["fallbacks"] for line in full[1:]))
             detailed, plain = full[1]["gpu"], full[2]["gpu"]

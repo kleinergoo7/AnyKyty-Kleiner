@@ -848,6 +848,14 @@ void NormalizeObservations(Observations& o, const HostIdentifiers& host) {
         if (*seconds && !(**seconds >= 0.0 && **seconds <= 1.0e9)) seconds->reset();
     }
     for (auto* counter : {&o.shadersCompiled, &o.shadersFailed}) if (*counter < 0) *counter = 0;
+    for (auto& failure : o.renderFailures) {
+        failure.cause = SafeText(failure.cause, host).value_or("detail-unavailable");
+        failure.format = SafeText(failure.format, host).value_or("detail-unavailable");
+    }
+    std::ranges::sort(o.renderFailures, [](const auto& a, const auto& b) {
+        return a.count != b.count ? a.count > b.count :
+               std::tie(a.kind, a.cause, a.format) < std::tie(b.kind, b.cause, b.format);
+    });
     if (o.cacheHits && *o.cacheHits < 0) o.cacheHits = 0;
 }
 
@@ -944,6 +952,21 @@ std::string RenderReport(const Report& report) {
     if (o.cacheHits) json.Int("cacheHits", o.cacheHits);
     if (o.shaderCompileMs) json.Number("compileMs", *o.shaderCompileMs);
     if (o.slowCompiles) json.Int("slowCompiles", o.slowCompiles);
+    if (o.renderFailureCount != 0) {
+        json.BeginObject("renderFailures");
+        json.Int("total", o.renderFailureCount);
+        json.BeginArray("causes");
+        for (const auto& failure : o.renderFailures) {
+            json.BeginObject();
+            json.String("kind", std::string_view(failure.kind));
+            json.String("cause", std::string_view(failure.cause));
+            json.String("format", std::string_view(failure.format));
+            json.Int("count", failure.count);
+            json.EndObject();
+        }
+        json.EndArray();
+        json.EndObject();
+    }
     json.BeginArray("unsupported");
     for (const auto& entry : o.unsupported) {
         json.BeginObject();
@@ -1029,15 +1052,17 @@ std::string Serialize(const Report& original, const HostIdentifiers& host) {
         auto text = RenderReport(report);
         if (text.size() <= MaxBytes) return text;
         auto& o = report.observed;
-        const std::size_t sizes[4] = {o.functions.size(), o.unsupported.size(), o.imageFormats.size(), o.descriptors.size()};
+        const std::array sizes{o.functions.size(), o.unsupported.size(), o.imageFormats.size(),
+                               o.descriptors.size(), o.renderFailures.size()};
         std::size_t longest = 0;
-        for (std::size_t index = 1; index < 4; ++index) if (sizes[index] > sizes[longest]) longest = index;
+        for (std::size_t index = 1; index < sizes.size(); ++index) if (sizes[index] > sizes[longest]) longest = index;
         if (sizes[longest] == 0) throw std::runtime_error("run report: the serialized report exceeds 65,536 bytes");
         switch (longest) {
             case 0: o.functions.pop_back(); ++o.truncated.functions; break;
             case 1: o.unsupported.pop_back(); ++o.truncated.unsupported; break;
             case 2: o.imageFormats.pop_back(); ++o.truncated.imageFormats; break;
-            default: o.descriptors.pop_back(); ++o.truncated.descriptors; break;
+            case 3: o.descriptors.pop_back(); ++o.truncated.descriptors; break;
+            default: o.renderFailures.pop_back(); break;
         }
     }
 }
@@ -1374,6 +1399,8 @@ struct Collector::Tables {
     Truncated dropped;
     std::set<std::string> droppedFunctionKeys, droppedUnsupportedKeys, droppedFormatKeys;
     bool droppedSaturated = false;
+    std::atomic<std::int64_t> renderFailureCount{0};
+    std::vector<RenderFailure> renderFailures;
 };
 
 Collector::Collector(Settings value) : settings(std::move(value)), game(std::make_shared<GameState>()), tables(std::make_shared<Tables>()) {
@@ -1538,6 +1565,20 @@ void Collector::NoteShader(int what) {
     (what == 0 ? compiled : what == 1 ? failedShaders : cacheHitCount).fetch_add(1, std::memory_order_relaxed);
 }
 
+void Collector::NoteRenderFailure(std::string_view kind, std::string_view cause, std::string_view format) {
+    if (!started_) return;
+    std::lock_guard guard(tables->mutex);
+    tables->renderFailureCount.fetch_add(1, std::memory_order_relaxed);
+    const auto entry = std::ranges::find_if(tables->renderFailures, [&](const auto& failure) {
+        return failure.kind == kind && failure.cause == cause && failure.format == format;
+    });
+    if (entry != tables->renderFailures.end()) {
+        ++entry->count;
+    } else if (tables->renderFailures.size() < MaxListedFormats) {
+        tables->renderFailures.push_back({std::string(kind), std::string(cause), std::string(format), 1});
+    }
+}
+
 void Collector::NoteCompileTime(long long nanoseconds) {
     if (!started_ || nanoseconds < 0) return;
     compileNanos.fetch_add(nanoseconds, std::memory_order_relaxed);
@@ -1687,6 +1728,8 @@ Observations Collector::Observe() const {
     }
     std::unique_lock guard(tables->mutex, std::defer_lock);
     if (guard.try_lock_for(settings.tableWait)) {
+        o.renderFailureCount = tables->renderFailureCount.load(std::memory_order_relaxed);
+        o.renderFailures = tables->renderFailures;
         o.functions = tables->functions;
         o.unsupported = tables->unsupported;
         o.imageFormats.insert(o.imageFormats.end(), tables->imageFormats.begin(), tables->imageFormats.end());
@@ -1694,6 +1737,7 @@ Observations Collector::Observe() const {
         o.truncated = tables->dropped;
         if (tables->droppedSaturated) o.lostObservations = true;
     } else {
+        o.renderFailureCount = tables->renderFailureCount.load(std::memory_order_relaxed);
         o.coverage.missing = o.coverage.unsupported = o.coverage.imageFormats = o.coverage.descriptors = false;
     }
     if (lost[0] != 0 && o.coverage.missing) o.truncated.functions += 1;
@@ -1947,6 +1991,13 @@ extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept {
 
 extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept {
     if (collector != nullptr) collector->NoteShader(what);
+}
+
+extern "C" void LibcRunReportRenderFailure_nid_no_patch(const char* kind, const char* cause, const char* format) noexcept {
+    try {
+        if (collector != nullptr) collector->NoteRenderFailure(kind, cause, format);
+    } catch (...) {
+    }
 }
 
 extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept {

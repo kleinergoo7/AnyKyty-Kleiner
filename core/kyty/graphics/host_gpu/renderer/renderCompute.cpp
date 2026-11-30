@@ -500,6 +500,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	Common::LockGuard lock(m_context.GetMutex());
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::MissingComputeProgram, 0);
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
 		     thread_group_x, thread_group_y, thread_group_z, mode);
@@ -621,9 +622,16 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		const auto& resources = *input_info.stage.resources;
 		buffer.EndRendering();
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
-		if (!compiled) return;
+		if (!compiled) {
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
+			                      input_info.stage.module->info.shader_hash);
+			return;
+		}
 		auto& pipeline = *compiled;
-		if (!RuntimeTablesFit(input_info.stage)) return;
+		if (!RuntimeTablesFit(input_info.stage)) {
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
+			return;
+		}
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
 		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
@@ -1003,6 +1011,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	Common::LockGuard lock(m_context.GetMutex());
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::MissingComputeProgram, 0);
 		return;
 	}
 	ShaderComputeInputInfo input_info {};
@@ -1026,9 +1035,16 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	}
 	buffer.EndRendering();
 	auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
-	if (!compiled) return;
+	if (!compiled) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
+		                      input_info.stage.module->info.shader_hash);
+		return;
+	}
 	auto& pipeline = *compiled;
-	if (!RuntimeTablesFit(input_info.stage)) return;
+	if (!RuntimeTablesFit(input_info.stage)) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
+		return;
+	}
 	auto& bindings = ComputeBindings(input_info.stage);
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
@@ -1128,6 +1144,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	}
 	const auto& cs_regs = buffer.GetShaders().GetCs();
 	if (cs_regs.cs_regs.data_addr == 0) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::MissingComputeProgram, 0);
 		return;
 	}
 	const ThinOperation thin_operation(*this, Thin::OperationKind::Indirect);
@@ -1158,9 +1175,16 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const auto record = [&](ShaderComputeInputInfo& input_info, uint32_t rt_pass) {
 		buffer.EndRendering();
 		auto* compiled = m_context.GetPipelineCache().GetComputePipeline(input_info);
-		if (!compiled) return;
+		if (!compiled) {
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::NoPipeline,
+			                      input_info.stage.module->info.shader_hash);
+			return;
+		}
 		auto& pipeline = *compiled;
-		if (!RuntimeTablesFit(input_info.stage)) return;
+		if (!RuntimeTablesFit(input_info.stage)) {
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch);
+			return;
+		}
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
 		PreparedBindings* descriptor_stage = &bindings;

@@ -103,10 +103,10 @@ void Summarize() {
 }
 
 bool Report(const char* hack, const char* site, uint64_t shader_hash, uint64_t where,
-            std::string_view detail) {
+            std::string_view detail, bool profile_fallback) {
 	if (shader_hash == 0) shader_hash = CurrentShaderSlot();
-	SkipLog::Note(hack, shader_hash);
-	if (FrameProfile::On()) [[unlikely]] {
+	const bool skipped = SkipLog::Note(hack, shader_hash);
+	if (profile_fallback && !skipped && FrameProfile::On()) [[unlikely]] {
 		FrameProfile::Count(FrameProfile::Counter::Fallbacks);
 		FrameProfile::Tally(FrameProfile::EventKind::Fallback, FrameProfile::OpKind::None, shader_hash, hack);
 	}

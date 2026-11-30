@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -399,9 +400,35 @@ def key_difference(wanted, prepared):
     return best or []
 
 
+def session_failures(directory):
+    report = directory / "anyps5-report.json"
+    if report.is_file():
+        try:
+            document = json.loads(report.read_text(encoding="utf-8"))
+            failures = document.get("shaders", {}).get("renderFailures")
+            if failures is not None:
+                return failures
+        except (OSError, ValueError, AttributeError) as error:
+            print(f"stall-report: {report}: {error}", file=sys.stderr)
+    frames = directory / "frames.jsonl"
+    if frames.is_file():
+        spec = importlib.util.spec_from_file_location("frame_profile", Path(__file__).with_name("frame-profile.py"))
+        profile = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(profile)
+        try:
+            _, lines = profile.load(frames)
+        except (OSError, profile.SchemaError) as error:
+            print(f"stall-report: {frames}: {error}", file=sys.stderr)
+        else:
+            failures, _ = profile.failure_summary(profile.frames_of(lines)[0])
+            return failures
+    return None
+
+
 class Session:
     def __init__(self, log, session_manifest=None, shared_manifest=None, code_store=None):
         self.log = Path(log)
+        self.failures = session_failures(self.log.parent)
         self.guest_entry = None
         self.refused = {}
         self.unresolved = defaultdict(Counter)
@@ -805,6 +832,7 @@ class Session:
         unknown = [wait for wait in self.waits if wait.family == "unknown-program"]
         return {
             "log": str(self.log),
+            "failures": self.failures,
             "waits": len(self.waits),
             "seconds": round(sum(wait.seconds for wait in self.waits), 3),
             "known_waits": len(known),
@@ -855,6 +883,14 @@ def print_report(session, detail, limit):
     source = "computed by the engine" if summary["engine_causes"] == summary["waits"] and summary["waits"] else \
         f"computed by the engine for {summary['engine_causes']} waits, inferred from the manifests for the others"
     print(f"waits: {summary['waits']}, {summary['seconds']:.1f} s; causes {source}")
+    failures = summary["failures"]
+    if failures is not None:
+        print(f"render failures: {failures['total']}")
+        for row in failures["causes"]:
+            print(f"  failure x{row['count']}: {row['kind']} | {row['cause']} | {row['format']}")
+        unlisted = failures["total"] - sum(row["count"] for row in failures["causes"])
+        if unlisted > 0:
+            print(f"  failure x{unlisted}: detail unavailable")
     if summary["nested_translations"]:
         print(f"{summary['nested_translations']} translations nested in another one of the same program are left out, "
               "their time is in the outer one")

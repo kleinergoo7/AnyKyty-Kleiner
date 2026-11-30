@@ -1771,8 +1771,11 @@ const ShaderModule* PipelineCache::GetRuntimeSamplerProgram(const ShaderParams& 
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               uint32_t& push_data_cursor, bool prefer_generic) {
-	if (m_foreground_compile.Cancelled()) return nullptr;
 	Common::SkipLog::Request(params.hash);
+	if (m_foreground_compile.Cancelled()) {
+		Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled, params.hash);
+		return nullptr;
+	}
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,

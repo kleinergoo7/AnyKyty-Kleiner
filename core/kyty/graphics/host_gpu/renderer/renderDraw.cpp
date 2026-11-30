@@ -12,6 +12,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/spscQueue.h"
@@ -1916,6 +1917,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 
 	if (m_draw_targets->color_count == 0 && !m_draw_targets->depth.image_id && !state.ps_active) {
 		LogFramebufferSkip(draw.Name(), m_draw_targets->depth, buffer, draw.index_count, 0);
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoFramebuffer,
+		                      state.vertex_info[0].stage.module->info.shader_hash);
 		return false;
 	}
 
@@ -2223,6 +2226,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		return;
 	}
 	const auto  vertex_stages = state.VertexStages();
+	const auto  failures = Common::FrameProfile::FailureSerial();
 	const bool  mesh_active   = state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh;
 	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
 	const auto& mesh          = state.vertex_info[0].mesh;
@@ -2544,6 +2548,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
 		                       emit.indirect.count, emit.indirect.stride);
 	}
+	if (Common::FrameProfile::On() && failures == Common::FrameProfile::FailureSerial()) {
+		const auto generic = [](const ShaderStageRuntime& stage) {
+			return stage.module->info.bindings.generic_graphics;
+		};
+		if ((state.ps_active && generic(state.ps_input_info.stage)) ||
+		    std::ranges::any_of(vertex_stages, generic, &ShaderVertexInputInfo::stage)) {
+			Common::FrameProfile::Count(Common::FrameProfile::Counter::GenericServed);
+		}
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 	const auto thin_refuse = [](bool condition, Thin::Refusal refusal) {
@@ -2675,6 +2688,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 	state.indirect_offsets = args.indirect.offsets;
 	state.indirect_draw    = args.indirect.address != 0;
 	if (!GetDrawTopology(ucfg, state.topology)) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::UnsupportedTopology, 0);
 		return true;
 	}
 
@@ -2776,6 +2790,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	state.indirect_offsets = args.indirect.offsets;
 	state.indirect_draw    = args.indirect.address != 0;
 	if (!GetDrawTopology(ucfg, state.topology)) {
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::UnsupportedTopology, 0);
 		ResetBindings();
 		return true;
 	}
@@ -2794,6 +2809,8 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 			     state.ps_input_info.input_num, sh_ctx.GetPs().ps_regs.data_addr,
 			     sh_ctx.GetVs().es_regs.data_addr, sh_ctx.GetVs().gs_regs.data_addr);
 		}
+		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::MissingVertexExports,
+		                      state.vertex_info[0].stage.module->info.shader_hash);
 		NoteThinRefused(Thin::Refusal::CpuConsumed, false);
 		ResetBindings();
 		return true;

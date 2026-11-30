@@ -40,6 +40,9 @@ std::atomic<bool> g_gpu_ops {false};
 
 namespace {
 
+std::atomic<FailureSink> g_failure_sink {nullptr};
+thread_local uint64_t t_failure_serial = 0;
+
 constexpr size_t   MaxThreads   = 256;
 constexpr size_t   MaxNodes     = 192;
 constexpr size_t   MaxSamples   = 8192;
@@ -763,11 +766,16 @@ private:
 			std::ranges::sort(list, [](const Item& a, const Item& b) { return a.n > b.n; });
 			out += fmt::format(",\"{}\":[", name);
 			uint64_t shown = 0;
-			for (size_t index = 0; index < std::min(list.size(), ListCap); ++index) {
+			const auto limit = kind == EventKind::Fallback ? std::min(list.size(), ListCap) : list.size();
+			for (size_t index = 0; index < limit; ++index) {
 				const auto& [entry, n] = list[index];
 				out += fmt::format("{}{{\"op\":\"{}\",\"shader\":\"{:016x}\",\"cause\":{}", index == 0 ? "" : ",",
 				                   OpNames[entry->op < OpNames.size() ? entry->op : 0], entry->shader, Quote(entry->cause));
 				if (entry->detail[0] != '\0') out += fmt::format(",\"detail\":{}", Quote(entry->detail));
+				if (kind == EventKind::Skip || kind == EventKind::NullImage) {
+					out += fmt::format(",\"status\":\"failure\",\"format\":{}",
+					                   Quote(entry->detail[0] != '\0' ? entry->detail : "n/a"));
+				}
 				out += fmt::format(",\"n\":{}}}", n);
 				shown += n;
 			}
@@ -1041,7 +1049,7 @@ std::string MetaLine(const State& state) {
 		}
 		return out + "]";
 	};
-	return fmt::format("{{\"meta\":{{\"version\":3,\"gpu_every\":{},\"partial_ms\":{},\"stages\":{},\"waits\":{},"
+	return fmt::format("{{\"meta\":{{\"version\":3,\"render_failure_accounting\":true,\"gpu_every\":{},\"partial_ms\":{},\"stages\":{},\"waits\":{},"
 	                   "\"contexts\":{},\"counts\":{},\"threads\":{},\"gauges\":{},\"ops\":{},\"gpu_ops\":{}}}}}\n",
 	                   state.gpu_every, state.partial_ms, list(StageNames), stage_list(WaitStages), stage_list(ContextStages),
 	                   list(CounterNames), list(KindNames), list(GaugeNames), list(OpNames),
@@ -1094,6 +1102,26 @@ ThreadKind KindOfThreadName(std::string_view name) {
 	if (name == "Thread_GuestMirror") return ThreadKind::Mirror;
 	if (name.starts_with("Thread_Pipeline") || name == "Thread_ShaderCompile") return ThreadKind::Compile;
 	return ThreadKind::Other;
+}
+
+void SetFailureSink(FailureSink sink) noexcept {
+	g_failure_sink.store(sink, std::memory_order_release);
+}
+
+uint64_t FailureSerial() noexcept {
+	return t_failure_serial;
+}
+
+void Failure(EventKind kind, OpKind op, uint64_t shader, const char* cause, const char* format) noexcept {
+	++t_failure_serial;
+	const bool null_image = kind == EventKind::NullImage;
+	if (On()) [[unlikely]] {
+		Count(null_image ? Counter::NullImages : Counter::Skipped);
+		Tally(kind, op, shader, cause, null_image ? std::string_view(format) : std::string_view {});
+	}
+	if (const auto sink = g_failure_sink.load(std::memory_order_acquire)) {
+		sink(null_image ? "null-image" : OpNames[static_cast<size_t>(op)].data(), cause, format);
+	}
 }
 
 namespace Detail {

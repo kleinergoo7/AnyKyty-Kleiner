@@ -22,6 +22,13 @@ enum class Cause : uint8_t {
 	TessellationWithGeometry,
 	TessellationLayout,
 	MeshLimits,
+	CompileCancelled,
+	ProgramUnavailable,
+	RuntimeTableLimit,
+	UnsupportedTopology,
+	NoFramebuffer,
+	MissingVertexExports,
+	MissingComputeProgram,
 	Count
 };
 
@@ -29,7 +36,7 @@ enum class Cause : uint8_t {
 
 void Request(uint64_t shader_hash);
 
-void Note(std::string_view hack, uint64_t shader_hash);
+bool Note(std::string_view hack, uint64_t shader_hash);
 
 void Fail(Cause cause, uint64_t shader_hash = 0);
 

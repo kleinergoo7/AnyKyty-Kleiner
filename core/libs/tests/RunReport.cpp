@@ -192,9 +192,24 @@ void FinishTests() {
     Require(SamePath(collector.ReportPath(), executable.path / "anyps5-report.json"), "the report is not next to the executable");
     Require(!fs::exists(collector.ReportPath()), "Start wrote a file");
     collector.NoteQuitRequested(true);
+    collector.NoteRenderFailure("null-image", "incompatible view", "R16Unorm as R16Unorm");
+    collector.NoteRenderFailure("null-image", "incompatible view", "R16Unorm as R16Unorm");
+    collector.NoteRenderFailure("dispatch", "compile-cancelled", "n/a");
+    const auto observed = collector.Snapshot(RunReport::Exit::Clean, {}, 3).observed;
+    Require(observed.renderFailureCount == 3 && observed.renderFailures.size() == 2,
+            "render failures were not counted");
+    Require(observed.renderFailures[0].kind == "null-image" &&
+                observed.renderFailures[0].format == "R16Unorm as R16Unorm" &&
+                observed.renderFailures[0].count == 2 &&
+                observed.renderFailures[1].kind == "dispatch" &&
+                observed.renderFailures[1].cause == "compile-cancelled",
+            "render failure counts lost their cause or format");
     collector.Finish(RunReport::Exit::Clean, {RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, 3);
     const auto report = Read(collector.ReportPath());
     Require(Contains(report, "\"exit\": \"clean\"") && Contains(report, "\"exitCode\": 3") && Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "\"message\": \"The window was closed.\"") && Contains(report, "\"recovered\": false"), "the finished report is wrong: " + report);
+    Require(Contains(report, "\"renderFailures\"") && Contains(report, "\"total\": 3") &&
+                Contains(report, "\"kind\": \"null-image\"") && Contains(report, "\"kind\": \"dispatch\""),
+            "render failures are missing from the report");
     collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Other, RunReport::Reason::Crash, std::nullopt}, std::nullopt);
     Require(Read(collector.ReportPath()) == report, "a second finish changed the report");
     std::size_t files = 0;

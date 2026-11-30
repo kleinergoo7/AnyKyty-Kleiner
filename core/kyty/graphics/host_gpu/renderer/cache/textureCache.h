@@ -67,7 +67,7 @@ public:
 	~TextureCache();
 	KYTY_CLASS_NO_COPY(TextureCache);
 
-	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false);
+	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false, const char** refusal = nullptr);
 	[[nodiscard]] ImageId FindImageSpeculative(ImageDesc& desc, bool exact_format = false,
 	                                           ImageId* depth_source = nullptr,
 	                                           const char** refusal = nullptr);

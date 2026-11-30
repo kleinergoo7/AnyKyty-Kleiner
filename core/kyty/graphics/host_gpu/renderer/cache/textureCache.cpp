@@ -1337,7 +1337,7 @@ static ImageId NullForBoundDepth(const TextureCache::ImageDesc& desc, const Imag
 	              depth.info.resources.layers);
 	Common::HackNotice::Report("view that would replace the bound depth target bound as null image",
 	                           "TextureCache::FindImageImpl", 0,
-	                           static_cast<uint64_t>(desc.type), detail);
+	                           static_cast<uint64_t>(desc.type), detail, false);
 	return {};
 }
 
@@ -2297,11 +2297,11 @@ bool TextureCache::CarryStencilContent(Image& source, const ImageInfo& plane, Im
 	return true;
 }
 
-ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
+ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, const char** refusal) {
 	if (GuestGpu::IsGpuThread()) {
 		m_buffer_cache.MaterializeWaitLabels(desc.info.data.address, desc.info.data.size);
 	}
-	return FindImageImpl(desc, exact_format, false);
+	return FindImageImpl(desc, exact_format, false, nullptr, refusal);
 }
 
 ImageId TextureCache::FindImageSpeculative(ImageDesc& desc, bool exact_format,
