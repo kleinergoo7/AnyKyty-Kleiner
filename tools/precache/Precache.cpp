@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/floatMinMaxProbe.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
@@ -266,9 +267,10 @@ bool HasComputeProbeInputs() {
 	const auto stem = g_title + "_" + g_version;
 	const auto manifest = directory / (stem + ".shared.kpm");
 	const auto code = directory / (stem + ".code");
+	const auto store = directory / (g_title + ".shaders");
 	std::error_code error;
 	for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
-		if (it->path() != manifest && it->path() != code) return false;
+		if (it->path() != manifest && it->path() != code && it->path() != store) return false;
 	}
 	if (error || !std::filesystem::is_regular_file(code, error)) return false;
 	std::ifstream input(manifest);
@@ -485,7 +487,7 @@ int main(int argc, char** argv) {
 		return 2;
 	}
 	if (compute_key_probe && !HasComputeProbeInputs()) {
-		std::fprintf(stderr, "kyty_precache: key probe requires a fresh cache with code and a compute-only manifest\n");
+		std::fprintf(stderr, "kyty_precache: key probe requires code and a compute-only manifest in the probe cache\n");
 		return 65;
 	}
 	struct sigaction stop {};
@@ -518,6 +520,7 @@ int main(int argc, char** argv) {
 		return 77;
 	}
 	KytyShim::ReportNativeRayTracing(graphics);
+	if (compute_key_probe) static_cast<void>(ProbeFloatMinMax(graphics));
 	const unsigned cpus = UsableCpus();
 	const auto threads = std::min(cpus, std::max(1u, std::thread::hardware_concurrency() / 2));
 	const auto* legacy_jobs = std::getenv("KYTY_PRECACHE_DRIVER_JOBS");
