@@ -378,7 +378,10 @@ void DefineDescriptors(EmitterState& state) {
 			}
 			auto& definition = state.heap_images[IR::ImageBindingIndex(*kind)];
 			if (image.indirect_resources.empty() && definition.variable == 0) {
-				DefineImageArray(state, definition, image, IR::ImageHeapCapacity, IR::ImageHeapSet, 0u);
+				const auto heap_capacity = state.profile.image_heap_capacity != 0u
+				                               ? state.profile.image_heap_capacity
+				                               : IR::ImageHeapCapacity;
+				DefineImageArray(state, definition, image, heap_capacity, IR::ImageHeapSet, 0u);
 			}
 			continue;
 		}

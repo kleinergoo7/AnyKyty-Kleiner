@@ -997,6 +997,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	LOGF("Vulkan compute pipeline binaries: %s\n", graphics.compute_pipeline_binaries ? "true" : "false");
 #endif
 	RequireVulkanSuccess(created, "vkCreateDevice");
+	graphics.image_heap_descriptor_indexing = true;
 	if (mesh_lds_padding) {
 		graphics.fn_get_shader_info =
 		    reinterpret_cast<PFN_vkGetShaderInfoAMD>(device.getProcAddr("vkGetShaderInfoAMD"));

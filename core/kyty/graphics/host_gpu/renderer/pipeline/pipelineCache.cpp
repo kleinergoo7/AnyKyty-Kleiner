@@ -3806,7 +3806,8 @@ SampledDescriptorLimits ReadSampledDescriptorLimits(const GraphicContext& graphi
 	properties.pNext = &heap_limits;
 	graphics.physical_device.getProperties2(&properties);
 	return {.plain                = graphics.GetPhysicalDeviceProperties().limits,
-	        .heap_images          = ShaderRecompiler::IR::ImageHeapCapacity,
+	        .heap_images          = graphics.image_heap_capacity != 0u ? graphics.image_heap_capacity
+	                                                                   : ShaderRecompiler::IR::ImageHeapCapacity,
 	        .heap_set_images      = heap_limits.maxDescriptorSetUpdateAfterBindSampledImages,
 	        .heap_stage_images    = heap_limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
 	        .heap_stage_resources = heap_limits.maxPerStageUpdateAfterBindResources,
@@ -3862,8 +3863,8 @@ std::optional<SampledDescriptorOverrun> SampledDescriptorsOverrun(const SampledD
 	     demand.sampled_images + tables + heap, limits.heap_set_images, demand.heap},
 	    {false, "sampled images per stage with update after bind next to the image heap",
 	     demand.stage_sampled_images + tables + heap, limits.heap_stage_images, demand.heap},
-	    {false, "resources per stage with update after bind next to the image heap", demand.stage_resources + tables + heap,
-	     limits.heap_stage_resources, demand.heap},
+	    {false, "resources per stage with update after bind next to the image heap",
+	     demand.stage_resources + tables + heap + (demand.heap ? 1u : 0u), limits.heap_stage_resources, demand.heap},
 	};
 	for (const auto& check: checks) {
 		if (check.applies && check.needed > check.allowed) {

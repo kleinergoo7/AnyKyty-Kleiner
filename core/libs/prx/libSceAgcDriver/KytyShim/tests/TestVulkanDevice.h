@@ -64,10 +64,14 @@ private:
 		vk::PhysicalDeviceVulkan11Properties properties11 {.pNext = &limits};
 		vk::PhysicalDeviceProperties2 properties {.pNext = &properties11};
 		physical.getProperties2(&properties);
+		const uint32_t pool_limit =
+		    limits.maxUpdateAfterBindDescriptorsInAllPools > 1u ? limits.maxUpdateAfterBindDescriptorsInAllPools - 1u : 0u;
+		const uint32_t stage_limit =
+		    limits.maxPerStageUpdateAfterBindResources > 1u ? limits.maxPerStageUpdateAfterBindResources - 1u : 0u;
 		if (properties.properties.apiVersion < Libs::Graphics::VULKAN_TARGET_API_VERSION ||
 		    std::min({limits.maxDescriptorSetUpdateAfterBindSampledImages,
-		              limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
-		              limits.maxPerStageUpdateAfterBindResources}) < Libs::Graphics::ShaderRecompiler::IR::ImageHeapCapacity) {
+		              limits.maxPerStageDescriptorUpdateAfterBindSampledImages, stage_limit, pool_limit}) <
+		        Libs::Graphics::ShaderRecompiler::IR::MinImageHeapCapacity) {
 			return false;
 		}
 		const auto families = physical.getQueueFamilyProperties();
@@ -224,6 +228,9 @@ private:
 		graphics.physical_device = physical;
 		graphics.runtime_descriptor_arrays = features12.runtimeDescriptorArray && features12.descriptorBindingVariableDescriptorCount &&
 		                                     core_features.shaderSampledImageArrayDynamicIndexing;
+		graphics.image_heap_descriptor_indexing = features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+		                                          features12.descriptorBindingPartiallyBound == VK_TRUE &&
+		                                          features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE;
 		graphics.memory_budget_ext_enabled = budget;
 		graphics.maintenance4_enabled = features13.maintenance4 == VK_TRUE;
 		graphics.unified_image_layouts_enabled = layouts.unifiedImageLayouts;
