@@ -1,4 +1,5 @@
 #include "TestVulkanDevice.h"
+#include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -14,12 +15,14 @@
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -76,7 +79,8 @@ namespace {
 using namespace Libs::Graphics;
 
 constexpr uint64_t Page = 0x10000;
-constexpr uint64_t GuestBytes = 6 * Page;
+constexpr uint64_t GuestBytes = 11 * Page;
+constexpr uint64_t DccBytes = 0x1000;
 constexpr uint32_t Width = 256;
 constexpr uint32_t Height = 256;
 constexpr uint32_t Format8UInt = 5;
@@ -105,11 +109,17 @@ struct GpuWritesCleanup {
 	BufferCache& cache;
 	uint64_t image_a;
 	uint64_t image_b;
+	uint64_t image_c;
+	uint64_t image_d;
 	uint64_t output;
+	uint64_t metadata;
 	~GpuWritesCleanup() {
 		BufferCacheTestAccess::DiscardGpuWrites(cache, image_a, Page);
 		BufferCacheTestAccess::DiscardGpuWrites(cache, image_b, Page);
+		BufferCacheTestAccess::DiscardGpuWrites(cache, image_c, Page);
+		BufferCacheTestAccess::DiscardGpuWrites(cache, image_d, Page);
 		BufferCacheTestAccess::DiscardGpuWrites(cache, output, Page);
+		BufferCacheTestAccess::DiscardGpuWrites(cache, metadata, Page);
 	}
 };
 
@@ -147,6 +157,31 @@ ImageInfo ImageDescription(uint64_t address, vk::Format format) {
 	return info;
 }
 
+ImageInfo DccImageDescription(uint64_t address, vk::Format format, uint64_t metadata) {
+	auto info = ImageDescription(address, format);
+	TileSizeAlign size {};
+	Require(TileGetDccSize(Width, Height, 1, 1, 1, info.tile_mode, size) &&
+	        size.size == DccBytes, "the R8 DCC fixture has an unexpected metadata size");
+	info.metadata.kind = ImageMetadataKind::Dcc;
+	info.metadata.range = {metadata, size.size};
+	info.metadata.dcc_alpha_msb = false;
+	return info;
+}
+
+void SetMetadata(uint64_t address, uint8_t value) {
+	std::array<uint8_t, DccBytes> bytes {};
+	bytes.fill(value);
+	Require(Libs::LibKernel::Memory::TryWriteBacking(address, bytes.data(), bytes.size()),
+	        "could not initialize the R8 DCC metadata");
+}
+
+void CheckMetadata(uint64_t address, uint8_t value) {
+	std::array<uint8_t, DccBytes> bytes {};
+	Require(Libs::LibKernel::Memory::TryReadBacking(address, bytes.data(), bytes.size()) &&
+	        std::all_of(bytes.begin(), bytes.end(), [value](uint8_t byte) { return byte == value; }),
+	        "the R8 DCC metadata did not hold the expected code");
+}
+
 void InitializeImage(uint64_t address) {
 	const auto info = ImageDescription(address, vk::Format::eR8Uint);
 	const auto& block = info.tiling.block;
@@ -161,10 +196,14 @@ void InitializeImage(uint64_t address) {
 	        "could not initialize the R8 guest tile");
 }
 
-void Dispatch(CommandProcessor& processor, uint64_t code, uint64_t image, uint64_t output) {
+void Dispatch(CommandProcessor& processor, uint64_t code, uint64_t image, uint64_t output,
+              uint64_t metadata = 0) {
 	constexpr uint32_t BufferControl = (0x01016facu & ~(0x7fu << 12u)) |
 	                                   (Format32UInt << 12u) | (3u << 28u);
 	const uint32_t width_minus_one = Width - 1;
+	Require((metadata & 0xffu) == 0, "the R8 DCC metadata address is not aligned");
+	const auto meta_field = metadata >> 8u;
+	const auto meta_flags = metadata == 0 ? 0u : 3u << 20u;
 	std::vector<uint32_t> commands {
 		KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(code >> 8u),
 		static_cast<uint32_t>(code >> 40u),
@@ -179,7 +218,8 @@ void Dispatch(CommandProcessor& processor, uint64_t code, uint64_t image, uint64
 		(static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u) |
 		    (static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u) |
 		    DstSel(4, 5, 6, 7),
-		0, 0, 0, 0,
+		0, 0, static_cast<uint32_t>((meta_field & 0xffu) << 24u) | meta_flags,
+		static_cast<uint32_t>(meta_field >> 8u),
 		static_cast<uint32_t>(output), static_cast<uint32_t>((output >> 32u) & 0xffffu),
 		2 * sizeof(uint32_t), BufferControl,
 		KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, DispatchMode,
@@ -274,6 +314,44 @@ void CheckAtomicResult(GraphicContext& graphics, RenderContext& renderer, uint64
 	}
 	Require(textures.WriteBackTick(image_address + 4, sizeof(uint32_t)) == 0,
 	        "the promoted image write-back remained pending");
+}
+
+void CheckCompressedAtomicResult(GraphicContext& graphics, RenderContext& renderer,
+                                 uint64_t image_address, uint64_t metadata_address,
+                                 uint64_t output_address,
+                                 std::array<uint32_t, 2> expected_old,
+                                 std::array<uint8_t, 4> expected_pixels) {
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers = renderer.GetBufferCache();
+	auto& textures = renderer.GetTextureCache();
+	std::array<uint32_t, 2> old_values {};
+	buffers.ReadMemory(output_address, sizeof(old_values));
+	Require(Libs::LibKernel::Memory::TryReadBacking(output_address, old_values.data(),
+	                                                sizeof(old_values)) &&
+	        old_values == expected_old, "the compressed R8 atomics returned wrong old values");
+	const auto id = textures.FindImageFromRange(image_address, Page);
+	Require(static_cast<bool>(id), "the compressed R8 atomic image was not registered");
+	auto& image = textures.GetImage(id);
+	Require(image.info.pixel_format == vk::Format::eR32Uint &&
+	        image.info.metadata.kind == ImageMetadataKind::Dcc &&
+	        image.info.metadata.range == GuestRange {metadata_address, DccBytes},
+	        "the compressed R8 atomic image lost its guest metadata layout");
+	const auto pixels = ReadPixels<uint32_t>(graphics, scheduler, image);
+	for (uint32_t x = 0; x < expected_pixels.size(); ++x) {
+		Require(pixels[x] == expected_pixels[x],
+		        "the compressed R8 image lost an atomic update or an untouched pixel");
+	}
+	CheckMetadata(metadata_address, 0xff);
+	TextureCache::ImageDesc alias {
+	    .info = DccImageDescription(image_address, vk::Format::eR8Uint, metadata_address)};
+	alias.view_info.format = vk::Format::eR8Uint;
+	const auto alias_id = textures.FindImage(alias, true);
+	Require(static_cast<bool>(alias_id) && alias_id != id &&
+	        static_cast<bool>(textures.FindTexture(alias_id, alias)),
+	        "the compressed R8 sampled alias was not acquired");
+	const auto alias_pixels = ReadPixels<uint8_t>(graphics, scheduler, textures.GetImage(alias_id));
+	Require(alias_pixels == expected_pixels,
+	        "the compressed R8 sampled alias lost the atomic result");
 }
 
 void CheckOddByteConversion(GraphicContext& graphics, RenderContext& renderer) {
@@ -394,13 +472,26 @@ void Probe(GraphicContext& graphics) {
 	const auto code = reinterpret_cast<uint64_t>(guest);
 	const auto image_a = (code + 2 * Page - 1) & ~(Page - 1);
 	const auto image_b = image_a + Page;
-	const auto output = image_b + Page;
-	Require(output + Page <= code + GuestBytes, "the synthetic guest mapping is too small");
+	const auto image_c = image_b + Page;
+	const auto image_d = image_c + Page;
+	const auto image_e = image_d + Page;
+	const auto output = image_e + Page;
+	const auto metadata_c = output + Page;
+	const auto metadata_d = metadata_c + DccBytes;
+	const auto metadata_e = metadata_d + DccBytes;
+	Require(metadata_e + DccBytes <= code + GuestBytes,
+	        "the synthetic guest mapping is too small");
 	std::memcpy(reinterpret_cast<void*>(code), AtomicShader.data(), AtomicShader.size() * sizeof(uint32_t));
 	ShaderMapUserData(code, {.type = Prospero::ShaderBinaryType::kCs,
 	                         .code_size_bytes = static_cast<uint32_t>(AtomicShader.size() * sizeof(uint32_t))});
 	InitializeImage(image_a);
 	InitializeImage(image_b);
+	InitializeImage(image_c);
+	InitializeImage(image_d);
+	InitializeImage(image_e);
+	SetMetadata(metadata_c, 0xff);
+	SetMetadata(metadata_d, 0xff);
+	SetMetadata(metadata_e, 0x00);
 	{
 		RenderContext renderer(graphics);
 		renderer.InitializeGpu(nullptr);
@@ -408,7 +499,8 @@ void Probe(GraphicContext& graphics) {
 		processor.Reset();
 		auto& scheduler = renderer.GetCommandScheduler();
 		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
-		GpuWritesCleanup cleanup {renderer.GetBufferCache(), image_a, image_b, output};
+		GpuWritesCleanup cleanup {renderer.GetBufferCache(), image_a, image_b,
+		                         image_c, image_d, output, metadata_c};
 		Dispatch(processor, code, image_a, output);
 		Complete(scheduler);
 		CheckAtomicResult(graphics, renderer, image_a, output, true);
@@ -423,6 +515,58 @@ void Probe(GraphicContext& graphics) {
 		Dispatch(processor, code, image_b, output + 8);
 		Complete(scheduler);
 		CheckAtomicResult(graphics, renderer, image_b, output + 8, false);
+		TextureCache::ImageDesc seed_c {
+		    .info = DccImageDescription(image_c, vk::Format::eR8Uint, metadata_c)};
+		seed_c.view_info.format = vk::Format::eR8Uint;
+		const auto seed_c_id = textures.FindImage(seed_c, true);
+		Require(static_cast<bool>(seed_c_id) &&
+		        static_cast<bool>(textures.FindTexture(seed_c_id, seed_c)),
+		        "could not seed a compressed native R8 sampled image");
+		CheckMetadata(metadata_c, 0xff);
+		auto sampled_pixels = ReadPixels<uint8_t>(graphics, scheduler, textures.GetImage(seed_c_id));
+		Require(sampled_pixels == InitialPixels,
+		        "the sampled R8 image did not hold its uncompressed guest texels");
+		renderer.GetBufferCache().FillBuffer(metadata_c, DccBytes, 0, false);
+		Complete(scheduler);
+		Dispatch(processor, code, image_c, output + 16, metadata_c);
+		Complete(scheduler);
+		CheckCompressedAtomicResult(graphics, renderer, image_c, metadata_c,
+		                            output + 16, {0, 0}, {0, 4, 8, 0});
+		TextureCache::ImageDesc seed_d {
+		    .info = DccImageDescription(image_d, vk::Format::eR8Uint, metadata_d)};
+		seed_d.view_info.format = vk::Format::eR8Uint;
+		const auto seed_d_id = textures.FindImage(seed_d, true);
+		Require(static_cast<bool>(seed_d_id) &&
+		        static_cast<bool>(textures.FindTexture(seed_d_id, seed_d)),
+		        "could not seed a compressed native R8 sampled image");
+		Dispatch(processor, code, image_d, output + 24, metadata_d);
+		Complete(scheduler);
+		CheckCompressedAtomicResult(graphics, renderer, image_d, metadata_d,
+		                            output + 24, {InitialPixels[1], InitialPixels[2]},
+		                            UpdatedPixels);
+		TextureCache::ImageDesc candidate {
+		    .info = DccImageDescription(image_e, vk::Format::eR32Uint, metadata_e)};
+		candidate.view_info.format = vk::Format::eR32Uint;
+		candidate.type = TextureCache::BindingType::Storage;
+		candidate.candidate = true;
+		Require(!textures.FindImageSpeculative(candidate, true),
+		        "the compressed R8 candidate was speculatively materialized");
+		CheckMetadata(metadata_e, 0x00);
+		candidate.candidate = false;
+		uint8_t mixed = 0x20;
+		Require(Libs::LibKernel::Memory::TryWriteBacking(metadata_e + 1, &mixed, 1),
+		        "could not write mixed R8 DCC metadata");
+		bool rejected = false;
+		{
+			const Common::SoftExitScope soft;
+			try {
+				(void)textures.FindImage(candidate, true);
+			} catch (const Common::SoftExitError& error) {
+				rejected = std::string_view {error.what()}.find(
+				               "unsupported promoted R8 DCC metadata code") != std::string_view::npos;
+			}
+		}
+		Require(rejected, "mixed R8 DCC metadata was not rejected");
 		CheckOddByteConversion(graphics, renderer);
 		CheckLinearExactEnd(graphics, renderer, output + Page / 2);
 	}
