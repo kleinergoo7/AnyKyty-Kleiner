@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
+#include <string_view>
 #include <thread>
 
 namespace Libs::Graphics {
@@ -23,6 +25,14 @@ constexpr auto ImportHandle = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocat
 constexpr auto ImportUsage  = vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eStorageBuffer |
                              vk::BufferUsageFlagBits::eTransferSrc;
 constexpr auto TableUsage   = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+
+bool HostImportAuditEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_HOST_IMPORT_AUDIT");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return enabled;
+}
 
 uint32_t PickType(const vk::PhysicalDeviceMemoryProperties& memory, uint32_t bits) {
 	constexpr auto wanted = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
@@ -73,6 +83,7 @@ GuestHostView::~GuestHostView() {
 	for (auto& [guest, import]: m_imports) Destroy(import);
 	for (auto& import: m_arrivals) Destroy(import);
 	for (auto& [tick, import]: m_retired) Destroy(import);
+	if (HostImportAuditEnabled() && m_enabled) ReportImportAudit(true);
 }
 
 GuestHostView::TeardownStats GuestHostView::Teardown() {
@@ -248,11 +259,16 @@ void GuestHostView::Destroy(Imported& import) {
 		m_graphics.device.freeMemory(import.memory);
 		import.charge.Release();
 		MemoryTelemetry::imported.fetch_sub(import.bytes, std::memory_order_relaxed);
+		if (import.audit != nullptr) {
+			import.audit->live_allocations.fetch_sub(1, std::memory_order_relaxed);
+			import.audit->live_bytes.fetch_sub(import.bytes, std::memory_order_relaxed);
+			ReportImportAudit();
+		}
 	}
 	import = {};
 }
 
-bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import) {
+bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import, ImportAudit* audit) {
 	const auto pointer = reinterpret_cast<uintptr_t>(host);
 	auto       first   = pointer;
 	auto       last    = pointer + bytes;
@@ -299,6 +315,14 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, I
 		import.bytes = bytes;
 		import.charge.Add(MemoryTelemetry::Kind::Other, m_graphics.IsLocalMemoryType(type), bytes);
 		MemoryTelemetry::imported.fetch_add(bytes, std::memory_order_relaxed);
+		if (audit != nullptr) {
+			import.audit = audit;
+			audit->allocations.fetch_add(1, std::memory_order_relaxed);
+			audit->allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);
+			audit->live_allocations.fetch_add(1, std::memory_order_relaxed);
+			audit->live_bytes.fetch_add(bytes, std::memory_order_relaxed);
+			ReportImportAudit();
+		}
 	}
 	if (allocated != vk::Result::eSuccess || device.bindBufferMemory(import.buffer, import.memory, 0) != vk::Result::eSuccess) {
 		Destroy(import);
@@ -312,11 +336,17 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, I
 	return true;
 }
 
-void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made) {
+void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made, ImportAudit* audit) {
+	if (audit == nullptr && HostImportAuditEnabled()) {
+		audit = &m_unchecked_import_audit;
+		audit->runs.fetch_add(1, std::memory_order_relaxed);
+		audit->run_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		ReportImportAudit();
+	}
 	while (bytes != 0) {
 		const auto piece = std::min(bytes, PieceBytes - (guest & (PieceBytes - 1)));
 		Imported   import;
-		if (ImportPiece(host, guest, piece, import)) made.push_back(import);
+		if (ImportPiece(host, guest, piece, import, audit)) made.push_back(import);
 		host += piece;
 		guest += piece;
 		bytes -= piece;
@@ -326,17 +356,58 @@ void GuestHostView::ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std
 void GuestHostView::ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
                                     std::vector<HoleRun>& holes) {
 	std::vector<std::pair<uint64_t, uint64_t>> runs;
-	if (!LibKernel::Memory::TryGetPopulatedRuns(host, bytes, JoinBytes, runs)) {
-		ImportRun(host, guest, bytes, made);
+	const bool available = LibKernel::Memory::TryGetPopulatedRuns(host, bytes, JoinBytes, runs);
+	ImportAudit* audit   = nullptr;
+	if (HostImportAuditEnabled()) {
+		audit = available ? &m_populated_import_audit : &m_fallback_import_audit;
+		audit->checks.fetch_add(1, std::memory_order_relaxed);
+		audit->checked_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		uint64_t run_bytes = bytes;
+		if (available) {
+			run_bytes = 0;
+			for (const auto& run: runs) run_bytes += run.second;
+		}
+		audit->runs.fetch_add(available ? runs.size() : 1, std::memory_order_relaxed);
+		audit->run_bytes.fetch_add(run_bytes, std::memory_order_relaxed);
+		ReportImportAudit();
+	}
+	if (!available) {
+		ImportRun(host, guest, bytes, made, audit);
 		return;
 	}
 	uint64_t done = 0;
 	for (const auto& [offset, run]: runs) {
 		if (done < offset) holes.push_back({.guest = guest + done, .end = guest + offset, .host = host + done});
-		ImportRun(host + offset, guest + offset, run, made);
+		ImportRun(host + offset, guest + offset, run, made, audit);
 		done = offset + run;
 	}
 	if (done < bytes) holes.push_back({.guest = guest + done, .end = guest + bytes, .host = host + done});
+}
+
+void GuestHostView::ReportImportAudit(bool final) {
+	using namespace std::chrono;
+	if (!final) {
+		const auto now = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+		auto       next = m_next_import_audit_ms.load(std::memory_order_relaxed);
+		if (now < next || !m_next_import_audit_ms.compare_exchange_strong(next, now + 250, std::memory_order_relaxed)) return;
+	}
+	const auto unix_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+	const auto fields = [](std::string_view path, const ImportAudit& audit) {
+		return fmt::format(" {}_checks={} {}_checked_bytes={} {}_runs={} {}_run_bytes={} {}_allocations={} {}_allocated_bytes={}"
+		                   " {}_live_allocations={} {}_live_bytes={}",
+		                   path, audit.checks.load(std::memory_order_relaxed),
+		                   path, audit.checked_bytes.load(std::memory_order_relaxed),
+		                   path, audit.runs.load(std::memory_order_relaxed),
+		                   path, audit.run_bytes.load(std::memory_order_relaxed),
+		                   path, audit.allocations.load(std::memory_order_relaxed),
+		                   path, audit.allocated_bytes.load(std::memory_order_relaxed),
+		                   path, audit.live_allocations.load(std::memory_order_relaxed),
+		                   path, audit.live_bytes.load(std::memory_order_relaxed));
+	};
+	::Log::WriteToConsoleAndLog(fmt::format("[kyty-host-import] unix_ms={} final={}{}{}{}\n", unix_ms, final,
+	                                      fields("fallback", m_fallback_import_audit),
+	                                      fields("populated", m_populated_import_audit),
+	                                      fields("unchecked", m_unchecked_import_audit)));
 }
 
 void GuestHostView::Import(uint64_t vaddr, uint64_t size) {

@@ -139,8 +139,20 @@ private:
 		uint8_t* host  = nullptr;
 	};
 
+	struct ImportAudit {
+		std::atomic<uint64_t> checks {};
+		std::atomic<uint64_t> checked_bytes {};
+		std::atomic<uint64_t> runs {};
+		std::atomic<uint64_t> run_bytes {};
+		std::atomic<uint64_t> allocations {};
+		std::atomic<uint64_t> allocated_bytes {};
+		std::atomic<uint64_t> live_allocations {};
+		std::atomic<uint64_t> live_bytes {};
+	};
+
 	struct Imported {
 		MemoryTelemetry::Allocation charge;
+		ImportAudit*     audit   = nullptr;
 		vk::Buffer       buffer  = nullptr;
 		vk::DeviceMemory memory  = nullptr;
 		uint64_t         address = 0;
@@ -149,14 +161,16 @@ private:
 		uint8_t*         host    = nullptr;
 	};
 
-	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made);
+	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
+	                             ImportAudit* audit = nullptr);
 	void               ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
 	                                   std::vector<HoleRun>& holes);
+	void               ReportImportAudit(bool final = false);
 	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
 	                                   uint64_t epoch);
 	void               DropHolesLocked(uint64_t begin, uint64_t end);
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
-	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
+	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import, ImportAudit* audit);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
@@ -202,6 +216,10 @@ private:
 	};
 	QuietRefresh          m_quiet;
 	bool                  m_refusal_logged = false;
+	ImportAudit   m_fallback_import_audit;
+	ImportAudit   m_populated_import_audit;
+	ImportAudit   m_unchecked_import_audit;
+	std::atomic<int64_t>   m_next_import_audit_ms {};
 };
 
 }
