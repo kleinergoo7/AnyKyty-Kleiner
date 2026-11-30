@@ -271,6 +271,7 @@ private:
 		uint64_t overflows       = 0;
 		uint64_t fallback_reads  = 0;
 		uint64_t stale_fallbacks = 0;
+		uint64_t peak            = 0;
 		uint32_t reported        = 0;
 	};
 

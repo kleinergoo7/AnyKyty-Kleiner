@@ -2529,9 +2529,31 @@ alignas(256) std::array<uint8_t, TableTextures * 0x100u> g_table_texels {};
 alignas(256) std::array<uint32_t, 0x80u>                  g_tables {};
 alignas(256) std::array<uint32_t, TableLanes * 4u>        g_table_output {};
 
+bool ReadHostMemory(void*, uint64_t address, std::span<uint32_t> values);
+
 struct RefusingImageHeap final: Recompiler::IR::ImageHeapSource {
 	bool Acquire(const Recompiler::IR::ImageHeapRequest&, Recompiler::IR::ImageHeapView&) override { return false; }
 };
+
+struct FixedKindHeap final: Recompiler::IR::ImageHeapSource {
+	bool fixed = true;
+	bool Acquire(const Recompiler::IR::ImageHeapRequest& request, Recompiler::IR::ImageHeapView& view) override {
+		fixed = fixed && !request.table && request.fixed_kinds.size() == 3u;
+		view  = {.slots = 0x1000u, .slot_count = static_cast<uint32_t>(request.size / 4u)};
+		return true;
+	}
+};
+
+bool ComputeTableOnHeap(Recompiler::IR::ResourcePlan& plan, std::span<const uint32_t> user) {
+	FixedKindHeap                          heap;
+	const Recompiler::IR::SrtRuntime       runtime {.user_data = user, .read_specialization_memory = ReadHostMemory,
+	                                                .image_heap = &heap};
+	Recompiler::IR::ResourceSnapshot       snapshot;
+	Recompiler::IR::ResourceSpecialization specialization;
+	return Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization) && heap.fixed &&
+	       snapshot.image_tables.empty() && !specialization.images.empty() &&
+	       std::ranges::all_of(specialization.images, [](const auto& image) { return image.heap && image.table_capacity == 0u; });
+}
 
 bool ReadHostMemory(void*, uint64_t address, std::span<uint32_t> values) {
 	if (address == 0u) return false;
@@ -2605,6 +2627,8 @@ void RuntimeImageTables(const Gpu& gpu) {
 	indirect.table_mask   = 0x7fu;
 	indirect.table_offset = 0;
 	translated.program.descriptor_sources = plan.descriptor_sources;
+	Require(ComputeTableOnHeap(plan, first_user), "run-time image tables: a compute table reads the image heap");
+	plan.stage = ShaderType::Pixel;
 	Recompiler::IR::SetRuntimeImageTableLimit(TableLimit);
 	Recompiler::IR::SetComputeIndirectFloors(256, 8);
 	RefusingImageHeap                      heap;
@@ -2618,8 +2642,9 @@ void RuntimeImageTables(const Gpu& gpu) {
 	const bool built = first_built && Recompiler::IR::MaterializeResources(plan, runtime, live, natural);
 	const bool aligned = built && Recompiler::IR::AlignResources(plan, live, natural, fallback, &snapshot);
 	Recompiler::IR::SetRuntimeImageTableLimit(0u);
+	plan.stage = ShaderType::Compute;
 	Require(built && fallback.images.size() == 1u && fallback.images[0].table_capacity == Recompiler::IR::RuntimeTableCapacity,
-	        "run-time image tables: the fallback reads its table from a run-time sized array");
+	        "run-time image tables: the graphics fallback reads its table from a run-time sized array");
 	Require(aligned, "run-time image tables: the fallback serves a dispatch with a longer table");
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, fallback, 0u);
 	RequireValid(compiled.spirv, "run-time image tables");
@@ -3172,6 +3197,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	auto [fallback_program, plan] = translate();
 	auto natural_program          = std::move(translate().first);
 	const bool lane_local = fallback_program.program.lane_local;
+	Require(ComputeTableOnHeap(plan, first_user), "table cost: a compute table reads the image heap");
+	plan.stage = ShaderType::Pixel;
 	Recompiler::IR::SetRuntimeImageTableLimit(TableCostLimit);
 	Recompiler::IR::SetComputeIndirectFloors(256, 8);
 	RefusingImageHeap                      heap;
@@ -3185,6 +3212,7 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	const bool built   = first_built && Recompiler::IR::MaterializeResources(plan, runtime, live, natural);
 	const bool aligned = built && Recompiler::IR::AlignResources(plan, live, natural, fallback, &snapshot);
 	Recompiler::IR::SetRuntimeImageTableLimit(0u);
+	plan.stage = ShaderType::Compute;
 	Require(built && aligned && fallback.images.size() == 1u &&
 	            fallback.images[0].table_capacity == Recompiler::IR::RuntimeTableCapacity,
 	        "table cost: the fallback reads its table from a run-time sized array and serves the dispatch");

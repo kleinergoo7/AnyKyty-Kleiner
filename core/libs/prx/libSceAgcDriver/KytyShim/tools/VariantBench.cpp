@@ -220,6 +220,17 @@ public:
 		view.kinds      = kinds;
 		return true;
 	}
+	bool AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& view) override {
+		if (mode == HeapMode::Refuse || list.root == nullptr || list.table != nullptr || list.fixed_kinds.empty()) return false;
+		++acquired;
+		view.slots      = 0x0000006000000000ull + acquired * 0x100000ull;
+		view.slot_count = static_cast<uint32_t>(list.values.size() + 1u);
+		return true;
+	}
+	bool NullSlots(IR::ImageHeapView& view) override {
+		view = {.slots = 0x0000005f00000000ull, .slot_count = 1u};
+		return true;
+	}
 	void Reset() { m_kinds.clear(); }
 
 private:
@@ -1543,6 +1554,7 @@ struct Bench {
 			const auto& image = plan.info.images[index];
 			const auto* source = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
 			const char* kind = IR::ComputeHeapImage(plan, index)              ? "heap"
+			                   : IR::ComputeBankImage(plan, index)            ? "bank"
 			                   : image.atomic                                 ? "atomic"
 			                   : image.resource_class == IR::ImageResourceClass::Storage ? "storage"
 			                   : image.mip_mode != IR::ImageMipMode::None     ? "dynamic-mip"
@@ -1558,8 +1570,22 @@ struct Bench {
 			kept.images.clear();
 			for (size_t index = 0; index < spec.images.size(); ++index) {
 				const auto root = index < roots ? static_cast<uint32_t>(index) : spec.images[index].indirect_root;
-				if (root < roots && IR::ComputeHeapImage(plan, root)) continue;
+				if (root < roots && (IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root))) continue;
 				kept.images.push_back(spec.images[index]);
+			}
+			for (uint32_t index = 0; index < roots && index < spec.images.size(); ++index) {
+				const auto& image = plan.info.images[index];
+				if (image.resource_class != IR::ImageResourceClass::Storage) continue;
+				const auto& view  = spec.images[index];
+				const auto  stem  = std::string(image.atomic ? "atomic" : "storage");
+				++tally.image_roots[stem + "-recipes"];
+				if (view.conversion_format != Prospero::BufferFormat::kInvalid)
+					++tally.image_roots[stem + "-conversion-" + std::to_string(static_cast<uint32_t>(view.conversion_format))];
+				if (view.shader_swizzle != IR::ShaderImageIdentitySwizzle) ++tally.image_roots[stem + "-swizzled"];
+				if (view.cube) ++tally.image_roots[stem + "-cube"];
+				if (view.dimension != image.dimension) ++tally.image_roots[stem + "-other-dimension"];
+				if (view.mip_count != 1u) ++tally.image_roots[stem + "-mips"];
+				if (view.indirect_root != IR::ImageResource::NoIndirectImage) ++tally.image_roots[stem + "-banked-or-indirect"];
 			}
 			if (std::ranges::find(before, spec) == before.end()) before.push_back(spec);
 			if (std::ranges::find(after, kept) == after.end()) after.push_back(std::move(kept));
@@ -2291,7 +2317,7 @@ int main(int argc, char** argv) {
 	            total.missing, total.recipes, total.exact);
 	std::printf("compute image roots:");
 	for (const auto& [kind, count]: total.image_roots) std::printf(" %s %d", kind.c_str(), count);
-	std::printf("; distinct recipes %d, with heap images left out of the key %d\n", total.image_recipes_before,
+	std::printf("; distinct recipes %d, with heap and bank images left out of the key %d\n", total.image_recipes_before,
 	            total.image_recipes_after);
 	for (const auto& [kind, count]: total.outcomes) std::printf("%6d %s\n", count, kind.c_str());
 	std::printf("differences:\n");

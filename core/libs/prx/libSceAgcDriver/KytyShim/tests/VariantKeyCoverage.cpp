@@ -271,6 +271,80 @@ bool HeapWords(const Candidates& dispatch, uint32_t root, uint32_t count, uint64
 	       flat[mapping + 2u] == static_cast<uint32_t>(slots >> 32u);
 }
 
+IR::ResourcePlan StoragePlan(const IR::DescriptorValue& texture, bool atomic) {
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	auto& source                    = plan.descriptor_sources.emplace_back();
+	source.dword_count              = 8u;
+	for (uint32_t i = 0; i < 8u; ++i) source.dwords[i] = IR::Value(texture.dwords[i]);
+	IR::ImageResource image;
+	image.resource_class = IR::ImageResourceClass::Storage;
+	image.written        = true;
+	image.atomic         = atomic;
+	image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+	image.source         = 0u;
+	plan.info.images.push_back(image);
+	IR::CompileSrtWalker(plan);
+	return plan;
+}
+
+IR::DescriptorValue StorageTexture(Prospero::BufferFormat format, uint32_t swizzle = SwizzleXyzw) {
+	auto value      = TextureAt(TextureAddress(0), false);
+	value.dwords[1] = (static_cast<uint32_t>(format) << 20u) | (3u << 30u);
+	value.dwords[3] = (value.dwords[3] & ~0xfffu) | swizzle;
+	return value;
+}
+
+void StorageImagesByData() {
+	constexpr uint32_t Bgra = 6u | (5u << 3u) | (4u << 6u) | (7u << 9u);
+	struct Case {
+		const char*            name;
+		Prospero::BufferFormat format;
+		uint32_t               swizzle;
+		uint32_t               arm;
+	};
+	const std::array cases {Case {"unorm", Prospero::BufferFormat::k8_8_8_8UNorm, SwizzleXyzw, 0u},
+	                        Case {"uint", Prospero::BufferFormat::k32UInt, SwizzleXyzw, 1u},
+	                        Case {"swizzled", Prospero::BufferFormat::k8_8_8_8UNorm, Bgra, 0u}};
+	std::vector<Candidates> results;
+	for (const auto& test: cases) {
+		const auto texture = StorageTexture(test.format, test.swizzle);
+		const auto plan    = StoragePlan(texture, false);
+		Check(IR::ComputeBankImage(plan, 0u), std::string("storage ") + test.name + ": the image is bound in a bank");
+		auto& result = results.emplace_back();
+		result.ok = IR::MaterializeResources(plan, {}, result.snapshot, result.specialization);
+		const auto& images = result.specialization.images;
+		const auto& banks  = result.snapshot.graphics_image_banks;
+		Check(result.ok && images.size() == 2u && banks.size() == 1u && result.snapshot.images.size() == 2u,
+		      std::string("storage ") + test.name + ": two typed arms and one bank word");
+		if (!result.ok || images.size() != 2u || banks.size() != 1u || result.snapshot.images.size() != 2u) continue;
+		Check(images[0].numeric_class == Prospero::TextureNumericClass::Float &&
+		          images[1].numeric_class == Prospero::TextureNumericClass::Uint && images[0].indirect_root == 0u &&
+		          images[1].indirect_root == 0u && images[0].indirect_mapping_offset == IR::RuntimeImageBank,
+		      std::string("storage ") + test.name + ": the arms are Float and Uint");
+		Check((banks[0] >> IR::ImageBankSwizzleShift) == test.swizzle && (banks[0] & IR::ImageBankArmMask) == test.arm,
+		      std::string("storage ") + test.name + ": the bank word carries the arm and the swizzle");
+		for (uint32_t arm = 0; arm < 2u; ++arm) {
+			const bool bound = result.snapshot.images[arm].dwords[0] != 0u;
+			Check(bound == (arm == test.arm), std::string("storage ") + test.name + ": only the chosen arm is bound");
+		}
+	}
+	for (const auto& result: results)
+		Check(result.ok && result.specialization == results.front().specialization,
+		      "storage images of every format and swizzle share one variant");
+	const auto scaled_plan = StoragePlan(StorageTexture(Prospero::BufferFormat::k8UScaled), false);
+	Candidates scaled;
+	scaled.ok = IR::MaterializeResources(scaled_plan, {}, scaled.snapshot, scaled.specialization);
+	Check(scaled.ok && scaled.specialization.images.size() == 1u &&
+	          scaled.specialization.images[0].conversion_format == Prospero::BufferFormat::k8UScaled &&
+	          scaled.snapshot.images[0].dwords[0] != 0u,
+	      "a storage format without a host view keeps its conversion in the variant and stays bound");
+	Check(!IR::ComputeBankImage(StoragePlan(StorageTexture(Prospero::BufferFormat::k32UInt), true), 0u),
+	      "an atomic storage image keeps its own form");
+}
+
 void CandidateOrder(const Plan& program) {
 	IR::SetComputeIndirectFloors(1u, 1u);
 	const auto plan = CandidatePlan(ShaderType::Compute);
@@ -813,6 +887,7 @@ int main() {
 		      "a fixed stride keeps exact bounds in the key");
 	}
 
+	StorageImagesByData();
 	CandidateOrder(program);
 	MixedComputeTables(program);
 	TablePositionsAtRunTime();

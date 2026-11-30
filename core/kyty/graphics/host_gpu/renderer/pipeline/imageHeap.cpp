@@ -1032,11 +1032,13 @@ uint32_t ImageHeap::Allocate(uint32_t reserve) {
 		}
 		m_elements.emplace_back();
 		m_uses.emplace_back();
+		m_stats.peak = std::max<uint64_t>(m_stats.peak, m_elements.size() - m_free.size());
 		return static_cast<uint32_t>(m_elements.size() - 1u);
 	}
 	const auto index = m_free.back();
 	m_free.pop_back();
 	m_elements[index] = {};
+	m_stats.peak      = std::max<uint64_t>(m_stats.peak, m_elements.size() - m_free.size());
 	return index;
 }
 
@@ -2217,7 +2219,7 @@ void ImageHeap::Report() {
 	if (m_frame < m_stats.reported + ReportFrames) return;
 	m_stats.reported = m_frame;
 	if (m_stats.reads + m_stats.discoveries + m_stats.fills + m_stats.late + m_stats.null_misses +
-	        m_stats.fallback_reads == 0u) {
+	        m_stats.fallback_reads + m_stats.peak == 0u) {
 		return;
 	}
 	std::fprintf(stderr,
@@ -2225,11 +2227,13 @@ void ImageHeap::Report() {
 	             " changed, %" PRIu64 " unstable, %" PRIu64 " unchanged runs), %" PRIu64 " discoveries (%" PRIu64
 	             " probes), %" PRIu64
 	             " fills (%" PRIu64 " groups), %" PRIu64 " late misses, %" PRIu64 " null misses, %" PRIu64
-	             " ring overflows, %" PRIu64 " fallback reads (%" PRIu64 " stale), %" PRIu64 " overflowed views\n",
+	             " ring overflows, %" PRIu64 " fallback reads (%" PRIu64 " stale), %" PRIu64
+	             " overflowed views; slots in use %zu, peak %" PRIu64 " of %u\n",
 	             m_stats.reads, m_stats.read_bytes, m_stats.changed_bytes, m_stats.unstable, m_stats.unchanged,
 	             m_stats.discoveries,
 	             m_stats.probes, m_stats.fills, m_stats.groups, m_stats.late, m_stats.null_misses,
-	             m_stats.ring_overflows, m_stats.fallback_reads, m_stats.stale_fallbacks, m_stats.overflows);
+	             m_stats.ring_overflows, m_stats.fallback_reads, m_stats.stale_fallbacks, m_stats.overflows,
+	             m_elements.size() - m_free.size(), m_stats.peak, IR::ImageHeapCapacity);
 }
 
 void ImageHeap::WatchTables() {

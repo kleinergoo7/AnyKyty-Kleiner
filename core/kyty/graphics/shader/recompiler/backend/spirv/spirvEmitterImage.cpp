@@ -682,10 +682,56 @@ uint32_t SamplePackedUnormLz(ValueEmitContext& ctx, const IR::MemoryInfo& mem, u
 	return result;
 }
 
+uint32_t StoreBankedTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t data, bool integer,
+                          uint32_t root) {
+	auto&      state  = ctx.state;
+	const auto u32    = TypeU32(state);
+	const auto scalar = integer ? u32 : TypeF32(state);
+	const auto zero   = integer ? ConstantU32(state, 0u) : ZeroF32(state);
+	const auto bank   = EmitShaderDataDwordLoad(state, state.program.bindings.ImageBankDword() + root);
+	const auto dmask  = mem.dmask != 0u ? mem.dmask : 1u;
+	std::array<uint32_t, 4> sources {};
+	for (uint32_t source = 0; source < 4u; source++) {
+		if (((dmask >> source) & 1u) == 0u) continue;
+		const auto packed_index = DmaskComponentIndex(dmask, source);
+		auto       raw          = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, u32, raw, data,
+		                          mem.data_bits == 16u ? packed_index / 2u : packed_index);
+		if (mem.data_bits == 16u) {
+			if ((packed_index & 1u) != 0u) raw = Binary(state, spv::OpShiftRightLogical, u32, raw, ConstantU32(state, 16u));
+			raw = Binary(state, spv::OpBitwiseAnd, u32, raw, ConstantU32(state, 0xffffu));
+		}
+		sources[source] = integer ? raw
+		                  : mem.data_bits == 16u ? EmitF16BitsToF32(state, raw)
+		                                         : Unary(state, spv::OpBitcast, TypeF32(state), raw);
+	}
+	uint32_t values[4] {zero, zero, zero, zero};
+	for (uint32_t component = 0; component < 4u; component++) {
+		for (uint32_t source = 4u; source-- > 0u;) {
+			if (sources[source] == 0u) continue;
+			const auto selector = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpBitFieldUExtract, u32, selector, bank,
+			                          ConstantU32(state, IR::ImageBankSwizzleShift + source * 3u), ConstantU32(state, 3u));
+			const auto hit = Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 4u + component));
+			values[component] = Select(state, scalar, hit, sources[source], values[component]);
+		}
+	}
+	const auto texel = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, integer ? TypeU32Vector(state, 4) : TypeF32Vector(state, 4),
+	                          texel, values[0], values[1], values[2], values[3]);
+	return texel;
+}
+
 uint32_t StoreTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t data, bool integer) {
-	const auto swizzle = ctx.state.program.info.images[mem.resource].shader_swizzle;
+	const auto& image   = ctx.state.program.info.images[mem.resource];
+	const auto swizzle = image.shader_swizzle;
 	const auto info = ImageConversionFormat(ctx.state, mem);
 	const bool converted = info.format != Prospero::BufferFormat::kInvalid;
+	if (!converted && image.resource_class == IR::ImageResourceClass::Storage &&
+	    image.indirect_root < ctx.state.program.info.images.size() &&
+	    image.indirect_mapping_offset == IR::RuntimeImageBank &&
+	    ctx.state.program.info.images[image.indirect_root].indirect_mapping_offset == IR::RuntimeImageBank)
+		return StoreBankedTexel(ctx, mem, data, integer, image.indirect_root);
 	const bool packed = info.packed_bitfield;
 	EXIT_IF(converted && info.type != Format::ComponentType::Sint &&
 	        (!packed || (info.type != Format::ComponentType::Uint &&
