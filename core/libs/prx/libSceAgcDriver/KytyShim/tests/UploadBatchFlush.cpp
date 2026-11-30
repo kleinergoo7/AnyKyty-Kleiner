@@ -50,12 +50,20 @@ struct UploadBatchFlushTestAccess {
 	}
 };
 
+struct StreamBufferTestAccess {
+	static std::array<uint64_t, 7> State(const StreamBuffer& buffer) {
+		return {buffer.m_offset, buffer.m_mapped_size, buffer.m_lap, buffer.m_current_watch_cursor,
+		        buffer.m_wait_cursor, buffer.m_wait_bound, buffer.m_invalidation_mark.value_or(SIZE_MAX)};
+	}
+};
+
 }
 
 namespace {
 
 using namespace Libs::Graphics;
 using Access = UploadBatchFlushTestAccess;
+using StreamAccess = StreamBufferTestAccess;
 
 constexpr uint64_t MiB          = 1024ull * 1024;
 constexpr uint64_t Region       = TRACKER_REGION_SIZE;
@@ -87,6 +95,43 @@ void FillRegion(uint64_t address, uint32_t round, size_t region_index) {
 	Libs::LibKernel::Memory::WriteBacking(address, words.data(), Region);
 }
 
+const char* CheckTryCopy(GraphicContext& graphics, CommandScheduler& scheduler) {
+	StreamBuffer ring(graphics, scheduler, MemoryUsage::Upload, 64 * 1024);
+	const auto [reserved, initial_offset] = ring.Map(ring.Size(), 16);
+	if (reserved == nullptr || initial_offset != 0) {
+		return "could not reserve the speculative upload ring";
+	}
+	std::memset(reserved, 0x5a, static_cast<size_t>(ring.Size()));
+	ring.Commit();
+	const auto tick = scheduler.CurrentTick();
+	if (scheduler.IsFree(tick)) {
+		return "the reserved upload ring has no pending watch";
+	}
+	const auto before = StreamAccess::State(ring);
+	std::array<uint8_t, 17> payload {};
+	for (size_t i = 0; i < payload.size(); ++i) {
+		payload[i] = static_cast<uint8_t>(i + 1);
+	}
+	if (ring.TryCopy(payload.data(), payload.size(), 16).has_value()) {
+		return "TryCopy waited for a busy upload ring";
+	}
+	if (StreamAccess::State(ring) != before) {
+		return "a refused TryCopy advanced the upload ring";
+	}
+	for (const auto byte: ring.Mapped()) {
+		if (byte != 0x5a) {
+			return "a refused TryCopy modified the upload ring";
+		}
+	}
+	scheduler.Wait(tick);
+	const auto copied = ring.TryCopy(payload.data(), payload.size(), 16);
+	if (!copied.has_value() || *copied != 0 || ring.Lap() != 1 ||
+	    std::memcmp(ring.Mapped().data(), payload.data(), payload.size()) != 0) {
+		return "TryCopy did not copy at offset zero after the watch completed";
+	}
+	return nullptr;
+}
+
 const char* VerifyBuffers(CommandScheduler& scheduler, BufferCache& buffers, Buffer& download,
                           uint64_t base, uint32_t round, size_t count) {
 	for (size_t r = 0; r < count; ++r) {
@@ -116,6 +161,9 @@ const char* CheckUploadBatchFlush(GraphicContext& graphics, uint64_t base) {
 	auto& scheduler = renderer.GetCommandScheduler();
 	auto& buffers   = renderer.GetBufferCache();
 	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	if (const char* fail = CheckTryCopy(graphics, scheduler)) {
+		return fail;
+	}
 
 	if (Access::StagingSize(buffers) < 2 * Region) {
 		return "staging buffer is smaller than expected";
