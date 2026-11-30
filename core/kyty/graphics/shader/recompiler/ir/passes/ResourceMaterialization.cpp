@@ -2880,6 +2880,8 @@ static bool SelectedSource(const ResourcePlan& plan, uint32_t index) {
 	       !plan.descriptor_sources[index].indirect_descriptor->table_array;
 }
 
+static void ReadBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
+
 bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal) {
 	const auto refuse = [&](const char* reason) {
 		if (refusal != nullptr) *refusal = reason;
@@ -2917,6 +2919,7 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 		if (buffer.formatted && (buffer.written || buffer.atomic)) return refuse("formatted_buffer_written");
 	}
 	ReadStridesAtRunTime(plan, shape);
+	ReadBufferAddressesAtRunTime(plan, shape);
 	auto flattened = static_cast<uint32_t>(plan.srt_reads.size());
 	for (const auto& image: plan.info.images) {
 		const bool table = image.source == table_source && table_source != UINT32_MAX;
@@ -3033,6 +3036,10 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 		ShaderBufferResource descriptor;
 		if (!DecodeBufferDescriptor(snapshot.buffers[i], descriptor)) return false;
 		if ((resource.written || resource.atomic) && (!descriptor.Base48() || !descriptor.GetSize())) return false;
+		if ((generic.buffers[i].packed_stride & RuntimeBufferAddressing) != 0u) {
+			if (descriptor.AddTid() || buffer.indirect_root != BufferResource::NoIndirectBuffer) return false;
+			continue;
+		}
 		if (HasRuntimeStride(generic.buffers[i].packed_stride) && ReadsStrideAtRunTime(plan, i, buffer))
 			buffer.packed_stride = RuntimeStrideKey(buffer.packed_stride);
 		if (resource.formatted) {
@@ -3087,8 +3094,7 @@ static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
 	       base.indirect_root == BufferResource::NoIndirectBuffer && base.indirect_resources.empty();
 }
 
-void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization) {
-	if (program.stage != ShaderType::Compute) return;
+static void ReadBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization) {
 	for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
 		auto& buffer = specialization.buffers[i];
 		if (!DirectBufferSlot(program, i, buffer) || program.info.buffers[i].formatted ||
@@ -3097,6 +3103,10 @@ void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSp
 			continue;
 		buffer = {.packed_stride = RuntimeBufferStride | RuntimeBufferAddressing};
 	}
+}
+
+void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization) {
+	if (program.stage == ShaderType::Compute) ReadBufferAddressesAtRunTime(program, specialization);
 }
 
 #if defined(ANYPS5_KYTY)

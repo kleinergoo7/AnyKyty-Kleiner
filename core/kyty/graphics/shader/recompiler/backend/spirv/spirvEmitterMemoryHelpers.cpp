@@ -226,7 +226,7 @@ void EmitMemoryBindings(EmitterState& state) {
 				bounds.structured = flag(IR::StructuredBufferBounds, spv::OpINotEqual);
 				if ((buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u) {
 					bounds.swizzle = flag(1u << 14u, spv::OpINotEqual);
-					bounds.add_tid = flag(1u << 20u, spv::OpINotEqual);
+					if (state.program.stage == ShaderType::Compute) bounds.add_tid = flag(1u << 20u, spv::OpINotEqual);
 					bounds.index_stride = EmitBitFieldUExtract(state, word, ConstantU32(state, 16), ConstantU32(state, 2));
 				}
 				const auto raw = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word,

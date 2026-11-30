@@ -380,7 +380,8 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				const auto* compute = program.stage == ShaderType::Compute ? input_info.compute : nullptr;
 				const bool narrow_subgroups = compute != nullptr && compute->host_subgroup_size != 0u &&
 				                              compute->host_subgroup_size < 32u;
-				if ((packed & (1u << 20u)) != 0u || ((packed & RuntimeBufferAddressing) != 0u && !narrow_subgroups)) {
+				if ((packed & (1u << 20u)) != 0u ||
+				    ((packed & RuntimeBufferAddressing) != 0u && compute != nullptr && !narrow_subgroups)) {
 					if (program.stage != ShaderType::Compute) {
 						return Fail(fmt::format(
 						    "buffer ADD_TID is only valid for compute shaders: hash=0x{:016x} "
