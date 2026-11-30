@@ -1,3 +1,4 @@
+#include "TestVulkanDevice.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterRayQueryShared.h"
 
@@ -101,7 +102,8 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 	dispatch.init(gpu.instance);
 	const std::array<const char*, 3> extensions {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME,
 	                                             VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
-	for (const auto candidate: Checked(gpu.instance.enumeratePhysicalDevices(), "device enumeration")) {
+	for (const auto candidate: KytyShimTests::SelectPhysicalDevicesForFixture(
+	         Checked(gpu.instance.enumeratePhysicalDevices(), "device enumeration"))) {
 		if (candidate.getProperties().apiVersion < VK_API_VERSION_1_3) continue;
 		const auto available = Checked(candidate.enumerateDeviceExtensionProperties(), "extension enumeration");
 		const bool has_all   = std::ranges::all_of(extensions, [&](const char* name) {

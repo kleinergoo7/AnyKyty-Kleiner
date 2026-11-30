@@ -1,3 +1,4 @@
+#include "TestVulkanDevice.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
@@ -219,7 +220,8 @@ int DrawGplGeneratedModuleLifetime() {
 	uint32_t                                   family                 = 0;
 	bool                                       has_barycentric        = false;
 	bool                                       lacking_device_features = false;
-	for (const auto candidate: Checked(instance.enumeratePhysicalDevices(), "device enumeration")) {
+	for (const auto candidate: KytyShimTests::SelectPhysicalDevicesForFixture(
+	         Checked(instance.enumeratePhysicalDevices(), "device enumeration"))) {
 		const auto extensions = Checked(candidate.enumerateDeviceExtensionProperties(nullptr),
 		                                "device extension enumeration");
 		const auto has_ext    = [&](const char* ext) {

@@ -1,4 +1,5 @@
 #include "SamplerSpillProgram.hpp"
+#include "TestVulkanDevice.h"
 #include "common/assert.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -117,7 +118,8 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 	gpu.instance = created.value;
 	dispatch.init(gpu.instance);
 
-	for (const auto candidate: Checked(gpu.instance.enumeratePhysicalDevices(), "device enumeration")) {
+	for (const auto candidate: KytyShimTests::SelectPhysicalDevicesForFixture(
+	         Checked(gpu.instance.enumeratePhysicalDevices(), "device enumeration"))) {
 		if (candidate.getProperties().apiVersion < VK_API_VERSION_1_3) continue;
 		const auto families = candidate.getQueueFamilyProperties();
 		const auto compute  = std::ranges::find_if(families, [](const auto& queue) {
