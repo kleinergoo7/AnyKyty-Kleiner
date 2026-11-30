@@ -1131,7 +1131,7 @@ ShaderModule* PipelineCache::Program::ShareModule(const ShaderRecompiler::IR::Re
 		shared.shared_variant = true;
 		static const bool logged = [] {
 			const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
-			return value != nullptr && std::strcmp(value, "1") == 0;
+			return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0);
 		}();
 		if (logged) {
 			PipelineCacheLog("[kyty-variant] share stage={} shader={:016x} module={:016x} @{}",
@@ -1316,7 +1316,7 @@ bool SpecializesComputeInBackground() {
 bool ShaderVariantLog() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0);
 	}();
 	return on;
 }

@@ -95,7 +95,8 @@ void PrepareGuestEntry_nid_no_patch() noexcept {
     }
     const char* shaderLog = std::getenv("KYTY_SHADER_VARIANT_LOG");
     const char* driverAudit = std::getenv("KYTY_PIPELINE_COMPILE_AUDIT");
-    if (shaderLog != nullptr && std::string_view(shaderLog) == "1" &&
+    if (shaderLog != nullptr &&
+        (std::string_view(shaderLog) == "1" || std::string_view(shaderLog) == "2") &&
         driverAudit != nullptr && std::string_view(driverAudit) == "1") {
         std::fputs("[kyty-startup] precook_audit shader_variants=1 driver_pipeline=1\n", stderr);
     }
