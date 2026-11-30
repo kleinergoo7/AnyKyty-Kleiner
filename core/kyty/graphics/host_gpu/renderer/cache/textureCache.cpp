@@ -3050,6 +3050,13 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	return image.FindView(desc.view_info);
 }
 
+vk::ImageView TextureCache::FindImageView(ImageId id, const ImageViewInfo& view_info) {
+	Common::ScopedLock lock {m_lock};
+	auto&              image = m_slot_images[id];
+	TouchImage(image);
+	return image.FindView(view_info);
+}
+
 vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, ImageId* stencil) {
 	CollectHotPagesOf(id);
 	if (desc.info.HasMetadata() && m_pending_meta_count.load(std::memory_order_acquire) != 0 &&

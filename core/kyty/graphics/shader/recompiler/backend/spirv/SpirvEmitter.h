@@ -13,6 +13,8 @@ namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
 inline constexpr uint32_t MeshAllocationLengthSpecId = 0;
 inline constexpr uint32_t MeshAllocationBaseDwords   = 2;
+inline constexpr uint32_t MeshLayerBaseSpecId        = 1;
+inline constexpr uint32_t MeshLayerCountSpecId       = 2;
 
 struct Profile {
 	bool maintenance8         = false;

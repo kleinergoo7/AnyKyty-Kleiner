@@ -368,9 +368,67 @@ std::optional<uint32_t> QueryMeshLdsWgpPadDwords(const GraphicContext& graphics,
 	return MeshLdsWgpPadDwords(usage.ldsUsageSizeInBytes, usage.ldsSizePerLocalWorkGroup, budget);
 }
 
+struct MeshLayerSpecialization {
+	std::array<vk::SpecializationMapEntry, 3> mesh_entries {};
+	std::array<uint32_t, 3>                   mesh_data {};
+	vk::SpecializationInfo                    mesh_info {};
+	vk::SpecializationMapEntry                fragment_entry {};
+	uint32_t                                  fragment_data = 0;
+	vk::SpecializationInfo                    fragment_info {};
+
+	void Configure(uint32_t layer_base, uint32_t layer_count, bool fragment_reads_layer,
+	               uint32_t allocation_dwords = 0) {
+		uint32_t mesh_count = 0;
+		const auto add_mesh = [&](uint32_t id, uint32_t value) {
+			mesh_entries[mesh_count] = {.constantID = id,
+			                            .offset     = mesh_count * static_cast<uint32_t>(sizeof(uint32_t)),
+			                            .size       = sizeof(uint32_t)};
+			mesh_data[mesh_count]    = value;
+			mesh_count++;
+		};
+		if (allocation_dwords != 0u) {
+			add_mesh(ShaderRecompiler::Spirv::MeshAllocationLengthSpecId, allocation_dwords);
+		}
+		if (layer_count != 0u) {
+			add_mesh(ShaderRecompiler::Spirv::MeshLayerBaseSpecId, layer_base);
+			add_mesh(ShaderRecompiler::Spirv::MeshLayerCountSpecId, layer_count);
+		}
+		mesh_info = {.mapEntryCount = mesh_count,
+		             .pMapEntries   = mesh_entries.data(),
+		             .dataSize      = mesh_count * sizeof(uint32_t),
+		             .pData         = mesh_data.data()};
+
+		fragment_entry = {.constantID = ShaderRecompiler::Spirv::MeshLayerBaseSpecId,
+		                  .offset     = 0,
+		                  .size       = sizeof(uint32_t)};
+		fragment_data  = layer_base;
+		fragment_info  = {.mapEntryCount =
+		                      layer_count != 0u && layer_base != 0u && fragment_reads_layer ? 1u : 0u,
+		                  .pMapEntries = &fragment_entry,
+		                  .dataSize    = sizeof(uint32_t),
+		                  .pData       = &fragment_data};
+	}
+
+	[[nodiscard]] const vk::SpecializationInfo* Mesh() const {
+		return mesh_info.mapEntryCount != 0u ? &mesh_info : nullptr;
+	}
+
+	[[nodiscard]] const vk::SpecializationInfo* Fragment() const {
+		return fragment_info.mapEntryCount != 0u ? &fragment_info : nullptr;
+	}
+};
+
+static bool FragmentReadsLayer(const ShaderModule* pixel) {
+	return pixel != nullptr &&
+	       std::ranges::any_of(pixel->info.info.inputs, [](const auto& input) {
+		       return input.kind == ShaderRecompiler::IR::StageInputKind::Layer;
+	       });
+}
+
 static vk::Result PadMeshPipeline(const GraphicContext& graphics, const ShaderModule& module,
                                   vk::PipelineShaderStageCreateInfo& mesh_stage, vk::PipelineCache cache,
-                                  const vk::GraphicsPipelineCreateInfo& info, vk::Pipeline& pipeline) {
+                                  const vk::GraphicsPipelineCreateInfo& info, vk::Pipeline& pipeline,
+                                  uint32_t layer_base, uint32_t layer_count) {
 	uint32_t total_pad = 0;
 	for (unsigned attempt = 0;; ++attempt) {
 		const auto pad = QueryMeshLdsWgpPadDwords(graphics, pipeline, module, total_pad, total_pad == 0);
@@ -379,14 +437,13 @@ static vk::Result PadMeshPipeline(const GraphicContext& graphics, const ShaderMo
 		pipeline = nullptr;
 		if (!pad || attempt == 2) return vk::Result::eErrorInitializationFailed;
 		total_pad += *pad;
-		const uint32_t length = ShaderRecompiler::Spirv::MeshAllocationBaseDwords + total_pad;
-		const vk::SpecializationMapEntry entry {.constantID = ShaderRecompiler::Spirv::MeshAllocationLengthSpecId,
-		                                        .offset = 0, .size = sizeof(length)};
-		const vk::SpecializationInfo spec {.mapEntryCount = 1, .pMapEntries = &entry,
-		                                   .dataSize = sizeof(length), .pData = &length};
-		mesh_stage.pSpecializationInfo = &spec;
+		MeshLayerSpecialization padded;
+		padded.Configure(layer_base, layer_count, false,
+		                 ShaderRecompiler::Spirv::MeshAllocationBaseDwords + total_pad);
+		const auto* saved              = mesh_stage.pSpecializationInfo;
+		mesh_stage.pSpecializationInfo = padded.Mesh();
 		const auto result = graphics.device.createGraphicsPipelines(cache, 1, &info, nullptr, &pipeline);
-		mesh_stage.pSpecializationInfo = nullptr;
+		mesh_stage.pSpecializationInfo = saved;
 		if (result != vk::Result::eSuccess) return result;
 	}
 }
@@ -445,11 +502,24 @@ public:
 			tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
 		}
 
+		if (mesh && static_params.mesh_layer_count != 0u) {
+			layer_spec.Configure(static_params.mesh_layer_base, static_params.mesh_layer_count,
+			                     FragmentReadsLayer(pixel));
+		}
+
 		for (const auto* stage: stages) {
 			if (stage != nullptr) {
-				shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
-				                                       .module = stage->module,
-				                                       .pName  = "main"};
+				const auto                    native = NativeShaderStage(stage->info.stage);
+				const vk::SpecializationInfo* spec   = nullptr;
+				if (native == vk::ShaderStageFlagBits::eMeshEXT) {
+					spec = layer_spec.Mesh();
+				} else if (native == vk::ShaderStageFlagBits::eFragment) {
+					spec = layer_spec.Fragment();
+				}
+				shader_stages[shader_stage_count++] = {.stage               = native,
+				                                       .module              = stage->module,
+				                                       .pName               = "main",
+				                                       .pSpecializationInfo = spec};
 			}
 		}
 		if (task_module) {
@@ -618,7 +688,9 @@ public:
 			pipeline_info.flags = create_flags;
 			const auto result = m_graphics.device.createGraphicsPipelines(cache, 1, &pipeline_info, nullptr, &out);
 			if (result == vk::Result::eSuccess && m_graphics.fn_get_shader_info && mesh && m_stages[3]) {
-				return PadMeshPipeline(m_graphics, *m_stages[0], shader_stages[0], cache, pipeline_info, out);
+				return PadMeshPipeline(m_graphics, *m_stages[0], shader_stages[0], cache, pipeline_info, out,
+				                       m_key.static_params.mesh_layer_base,
+				                       m_key.static_params.mesh_layer_count);
 			}
 			return result;
 		};
@@ -706,6 +778,7 @@ public:
 	vk::ShaderModule                           tess_control_shader_module = nullptr;
 	vk::ShaderModule                           tess_eval_shader_module    = nullptr;
 	vk::ShaderModule                           task_module                = nullptr;
+	MeshLayerSpecialization                    layer_spec;
 	std::array<vk::PipelineShaderStageCreateInfo, 6> shader_stages {};
 	uint32_t                                         shader_stage_count = 0;
 	vk::VertexInputAttributeDescription input_attr[ShaderVertexInputInfo::RES_MAX] {};
@@ -837,13 +910,27 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
 	}
 
+	MeshLayerSpecialization layer_spec;
+	if (mesh && static_params.mesh_layer_count != 0u) {
+		layer_spec.Configure(static_params.mesh_layer_base, static_params.mesh_layer_count,
+		                     FragmentReadsLayer(pixel));
+	}
+
 	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
 	uint32_t                          shader_stage_count = 0;
 	for (const auto* stage: stages) {
 		if (stage != nullptr) {
-			shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
-			                                       .module = stage->module,
-			                                       .pName  = "main"};
+			const auto                    native = NativeShaderStage(stage->info.stage);
+			const vk::SpecializationInfo* spec   = nullptr;
+			if (native == vk::ShaderStageFlagBits::eMeshEXT) {
+				spec = layer_spec.Mesh();
+			} else if (native == vk::ShaderStageFlagBits::eFragment) {
+				spec = layer_spec.Fragment();
+			}
+			shader_stages[shader_stage_count++] = {.stage               = native,
+			                                       .module              = stage->module,
+			                                       .pName               = "main",
+			                                       .pSpecializationInfo = spec};
 		}
 	}
 	if (task_module) {
@@ -1035,7 +1122,8 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		                                                 &pipeline.pipeline);
 	}
 	if (result == vk::Result::eSuccess && graphics.fn_get_shader_info && mesh && pixel) {
-		result = PadMeshPipeline(graphics, vertex, shader_stages[0], driver_cache, pipeline_info, pipeline.pipeline);
+		result = PadMeshPipeline(graphics, vertex, shader_stages[0], driver_cache, pipeline_info, pipeline.pipeline,
+		                         static_params.mesh_layer_base, static_params.mesh_layer_count);
 	}
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, %s 0x%016" PRIx64 ", hs 0x%016" PRIx64

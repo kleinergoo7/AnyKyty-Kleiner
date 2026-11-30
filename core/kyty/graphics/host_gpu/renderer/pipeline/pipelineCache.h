@@ -287,6 +287,8 @@ struct PipelineStaticParameters {
 #if defined(ANYPS5_KYTY)
 	uint32_t                   merged_hull                                        = 0;
 #endif
+	uint32_t                   mesh_layer_base                                    = 0;
+	uint32_t                   mesh_layer_count                                   = 0;
 };
 
 struct PipelineRenderingState {
@@ -368,6 +370,11 @@ struct OptimizedGraphicsPipeline {
 [[nodiscard]] std::optional<uint32_t> QueryMeshLdsWgpPadDwords(const GraphicContext& graphics, vk::Pipeline pipeline,
                                                             const ShaderModule& module, uint32_t existing_pad_dwords = 0,
                                                             bool allow_missing_statistics = false);
+
+struct MeshLayerWindow {
+	uint32_t base  = 0;
+	uint32_t count = 0;
+};
 
 struct DrawTargets {
 	RenderDepthInfo depth;
@@ -484,7 +491,7 @@ public:
 
 	Pipeline* GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets, bool allow_async = false,
-	                              bool native_bindings = false);
+	                              bool native_bindings = false, MeshLayerWindow layer_window = {});
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool PreparesGraphicsLibraries() const;
 	void SetRenderContext(RenderContext* context) { m_render = context; }

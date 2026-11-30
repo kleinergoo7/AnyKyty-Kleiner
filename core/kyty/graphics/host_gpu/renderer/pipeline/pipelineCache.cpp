@@ -3842,7 +3842,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
                                                             const DrawRenderState& state,
                                                             const DrawTargets&     targets,
                                                             bool                   allow_async,
-                                                            bool                   native_bindings) {
+                                                            bool                   native_bindings,
+                                                            MeshLayerWindow        layer_window) {
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -4009,6 +4010,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #endif
 	} else if (!mesh && static_params.topology == vk::PrimitiveTopology::ePatchList) {
 		static_params.patch_control_points = 3;
+	}
+	if (mesh && layer_window.count != 0u) {
+		static_params.mesh_layer_base  = layer_window.base;
+		static_params.mesh_layer_count = layer_window.count;
 	}
 
 	if (!mesh) {
