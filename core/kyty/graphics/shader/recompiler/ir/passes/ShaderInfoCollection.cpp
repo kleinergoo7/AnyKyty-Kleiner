@@ -704,7 +704,7 @@ static void CollectProvenBufferWrites(Program& program, const ShaderComputeInput
 			const auto& buffer = program.info.buffers[mem.resource];
 			if (buffer.indirect_root != BufferResource::NoIndirectBuffer ||
 			    !buffer.indirect_resources.empty() || buffer.indirect_write_table ||
-			    (buffer.packed_stride & (RuntimeBufferAddressing | (1u << 14u) | (1u << 20u))) != 0) {
+			    (buffer.packed_stride & ((1u << 14u) | (1u << 20u))) != 0) {
 				return;
 			}
 			const auto index = inst.Arg(1).Resolve();

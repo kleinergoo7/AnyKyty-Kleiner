@@ -271,8 +271,9 @@ int main(int argc, char** argv) {
         } else if (sharing && (builds != 3 || shares == 0)) {
             failure = "an empty buffer slot built a variant of its own (" + std::to_string(builds) + " builds, " +
                       std::to_string(shares) + " shared)";
-        } else if (!sharing && (builds != 4 || shares != 0)) {
-            failure = "with sharing off, each null slot should build its own variant (" + std::to_string(builds) +
+        } else if (!sharing && (builds != 3 || shares != 0)) {
+            failure = "with sharing off, only the formatted null slot should build its own variant (" +
+                      std::to_string(builds) +
                       " builds, " + std::to_string(shares) + " shared)";
         }
         if (!failure.empty()) {
