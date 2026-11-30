@@ -248,7 +248,9 @@ bool GuestGpu::PostReadbackCommand(Common::UniqueFunction<void>&& command) {
 uint64_t GuestGpu::WaitForOrderedOperations(uint64_t begin, uint64_t end) {
 	EXIT_IF(!g_cp_thread);
 	ForgetExecutedWrites();
-	uint64_t needed = m_cp_ordered;
+	uint64_t needed = g_current_execution != nullptr
+	                      ? m_queue_ordered[m_current_queue]
+	                      : *std::max_element(m_queue_ordered.begin(), m_queue_ordered.end());
 	for (size_t i = 0; i < m_pending_count; i++) {
 		const auto& write = m_pending_writes[(m_pending_first + i) % PendingWriteCapacity];
 		if (write.address < end && begin < write.address + write.size) {
