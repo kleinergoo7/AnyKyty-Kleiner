@@ -23,6 +23,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/trackerTrace.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
@@ -270,18 +271,18 @@ void EnsureDriverMemory() {
     std::call_once(once, MapDriverMemory);
 }
 
-void StopGpu() {
+bool StopGpu() {
     auto& s = state();
     JoinPrestart(false);
     std::unique_lock gate(s.gate, std::defer_lock);
     const bool exclusive = gate.try_lock_for(StopGateTimeout);
     s.stopped.store(true, std::memory_order_release);
     std::lock_guard start(s.startMutex);
-    if (s.renderer.load(std::memory_order_acquire) == nullptr) return;
+    if (s.renderer.load(std::memory_order_acquire) == nullptr) return true;
     if (!exclusive) {
         std::fprintf(stderr, "[kyty] GPU shutdown: a submission was still inside the GPU 2 s into the shutdown; leaving the Kyty GPU running until the process exits\n");
         std::fflush(stderr);
-        return;
+        return false;
     }
     std::exception_ptr failure;
     auto* renderer = s.renderer.load(std::memory_order_acquire);
@@ -294,6 +295,7 @@ void StopGpu() {
     });
     thread.join();
     if (failure) std::rethrow_exception(failure);
+    return true;
 }
 
 void ReportPrestartFailure() {
@@ -313,19 +315,40 @@ void ReportPrestartFailure() {
 }
 
 void StopGpuAtExit() {
+    bool stopped = false;
     try {
-        StopGpu();
+        stopped = StopGpu();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[kyty] GPU shutdown failed: %s\n", error.what());
         std::fflush(stderr);
+    } catch (...) {
+        std::fputs("[kyty] GPU shutdown failed\n", stderr);
+        std::fflush(stderr);
     }
     ReportPrestartFailure();
+    if (!stopped) Libs::Graphics::TrackerTrace::MarkIncomplete();
+    Libs::Graphics::TrackerTrace::Finalize();
 }
 
 void RegisterStopAtExit() {
     static std::once_flag registered;
     std::call_once(registered, [] { LibcRegisterShutdown_nid_postfix(&StopGpuAtExit); });
 }
+
+#if defined(ANYPS5_KYTY_TRACKER_TRACE) && !defined(ANYPS5_KYTY_DLL)
+const bool g_tracker_trace_shutdown_registered = [] {
+    LibcRegisterShutdown_nid_postfix(&Libs::Graphics::TrackerTrace::Finalize);
+    return true;
+}();
+#elif !defined(ANYPS5_KYTY_TRACKER_TRACE)
+const bool g_tracker_trace_unavailable_reported = [] {
+    if (const char* value = std::getenv("KYTY_TRACKER_TRACE"); value != nullptr && value[0] != '\0') {
+        std::fputs("[kyty-tracker-trace] KYTY_TRACKER_TRACE requires an instrumented build\n", stderr);
+        std::fflush(stderr);
+    }
+    return true;
+}();
+#endif
 
 std::uint32_t* AcquireFlipSlot() {
     auto& slots = state().flipSlots;

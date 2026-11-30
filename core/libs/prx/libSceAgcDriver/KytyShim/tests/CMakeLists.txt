@@ -251,6 +251,27 @@ if(NOT WIN32)
             PASS_REGULAR_EXPRESSION "kyty_shim_tracker_transitions: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
+if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    add_test_executable(kyty_shim_tracker_replay_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/TrackerReplay.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/TrackerReplayStubs.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/pageManager.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/memoryTracker.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/trackerTrace.cpp)
+    target_include_directories(kyty_shim_tracker_replay_tests PRIVATE ${LIBS_INCLUDE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR} $<TARGET_PROPERTY:Kyty::gpu,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(kyty_shim_tracker_replay_tests PRIVATE
+            ANYPS5_KYTY_TRACKER_TRACE=1 ANYPS5_KYTY_TRACKER_REPLAY=1 FMT_HEADER_ONLY=1)
+    add_dependencies(kyty_shim_tracker_replay_tests kyty_gpu)
+    if(WIN32)
+        target_link_libraries(kyty_shim_tracker_replay_tests PRIVATE synchronization)
+    endif()
+    configure_host_test_executable(kyty_shim_tracker_replay_tests)
+    add_test(NAME kyty_shim_tracker_replay COMMAND kyty_shim_tracker_replay_tests --self-test)
+    set_tests_properties(kyty_shim_tracker_replay PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "kyty_shim_tracker_replay: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+endif()
+
 if(NOT ANYPS5_KYTY_DLL)
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/TableResolutionCache.cpp)
     add_test_executable(kyty_shim_table_resolution_cache_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableResolutionCacheMain.cpp)
@@ -306,6 +327,13 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_image_write_back_alias PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_WRITE_BACK_IMAGES=1;KYTY_COMPARE_WRITE_BACK=1"
             PASS_REGULAR_EXPRESSION "kyty_shim_image_write_back_alias: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    if(NOT ANYPS5_KYTY_TRACKER_TRACE)
+        add_test(NAME kyty_shim_tracker_trace_off_warning COMMAND kyty_shim_image_write_back_alias_tests)
+        set_tests_properties(kyty_shim_tracker_trace_off_warning PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
+                ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_WRITE_BACK_IMAGES=1;KYTY_COMPARE_WRITE_BACK=1;KYTY_TRACKER_TRACE=tracker-trace-test.bin"
+                PASS_REGULAR_EXPRESSION "KYTY_TRACKER_TRACE requires an instrumented build"
+                FAIL_REGULAR_EXPRESSION "FAILED")
+    endif()
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/BufferCachePages.cpp)
     add_test_executable(kyty_shim_buffer_cache_pages_tests ${CMAKE_CURRENT_SOURCE_DIR}/BufferCachePagesMain.cpp)
     configure_host_test_executable(kyty_shim_buffer_cache_pages_tests)
