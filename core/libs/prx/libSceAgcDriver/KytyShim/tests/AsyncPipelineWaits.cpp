@@ -581,6 +581,53 @@ std::future<ComputeWait> WaitCompute(PipelineCache& cache, const Module& module)
 	});
 }
 
+struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
+	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
+		return false;
+	}
+};
+
+std::atomic<uint64_t> g_compile_defect_hash;
+
+void PrecookedDispatchDoesNotWait(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	NoImageHeap heap;
+	Module cooked(graphics, code, 0xa5c0010u);
+	Module missing(graphics, SizedComputeShader(2), 0xa5c0011u);
+	cooked.module.info.shader_hash = 0xa5c0010u;
+	missing.module.info.shader_hash = 0xa5c0011u;
+	graphics.report_compute_compile_defect = [](uint64_t hash) noexcept {
+		g_compile_defect_hash.store(hash, std::memory_order_relaxed);
+	};
+	{
+		PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+		Access::QueueStartupCompute(cache, cooked.module);
+		Access::StartStartupJobs(cache);
+		const auto deadline = std::chrono::steady_clock::now() + Woken;
+		while (!Access::ComputeReady(cache, cooked.module.id) && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(1ms);
+		}
+		Require(Access::ComputeReady(cache, cooked.module.id), "the precooked program did not load at startup");
+		Check(g_compile_defect_hash.load() == 0, "startup reported a compute compile defect");
+		uint32_t done = 0, total = 0;
+		bool paused = false;
+		Require(cache.WaitForStartupManifest(250ms, done, total, paused), "startup did not release the guest");
+		const auto entered = ComputeEntered();
+		SetGate(false);
+		auto dispatch = WaitCompute(cache, cooked);
+		const bool ready = dispatch.wait_for(Woken) == std::future_status::ready;
+		SetGate(true);
+		Require(ready, "a dispatch of a precooked program waited for compilation");
+		Check(dispatch.get().pipeline != nullptr && ComputeEntered() == entered,
+		      "a dispatch of a precooked program did not use the precooked pipeline");
+		Check(g_compile_defect_hash.load() == 0, "a precooked dispatch reported a compute compile defect");
+		Check(cache.GetComputePipeline(missing.input) != nullptr, "the missing program did not recover by compiling");
+		Check(g_compile_defect_hash.load() == missing.module.info.shader_hash,
+		      "the post-startup compile did not report its program hash");
+	}
+	graphics.guest_pipelines_started.store(false, std::memory_order_relaxed);
+	graphics.report_compute_compile_defect = nullptr;
+}
+
 struct GraphicsWait {
 	bool   finished = false;
 	double cpu_ms   = 0.0;
@@ -845,12 +892,6 @@ private:
 		const vk::ShaderModuleCreateInfo info {.codeSize = code.size() * sizeof(uint32_t), .pCode = code.data()};
 		Require(graphics.device.createShaderModule(&info, nullptr, &module.module) == vk::Result::eSuccess,
 		        "could not create a graphics shader module");
-	}
-};
-
-struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
-	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
-		return false;
 	}
 };
 
@@ -1424,6 +1465,7 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = GatedCreateComputePipelines;
 	g_create_graphics_pipelines = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = GatedCreateGraphicsPipelines;
+	PrecookedDispatchDoesNotWait(graphics, code);
 	{
 		NoImageHeap   heap;
 		const Module foreground(graphics, code, 0xa5c0003u);

@@ -576,6 +576,14 @@ void LibcRunReportFramePresented_nid_no_patch() noexcept {
     Host(__func__)->run_report_frame_presented();
 }
 
+bool LibcRunReportEnabled_nid_no_patch() noexcept {
+    return Host(__func__)->run_report_compute_compile_defect != nullptr;
+}
+
+void LibcRunReportComputeCompileDefect_nid_no_patch(std::uint64_t programHash) noexcept {
+    if (const auto report = Host(__func__)->run_report_compute_compile_defect) report(programHash);
+}
+
 KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq) {
     auto* queue = Host(__func__)->equeue_pin(eq);
     if (queue == nullptr) return {};

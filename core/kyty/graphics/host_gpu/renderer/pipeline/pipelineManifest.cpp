@@ -3601,13 +3601,19 @@ bool PipelineCache::WaitForStartupManifest(std::chrono::milliseconds timeout, ui
 		                                  [&] { return !state.startup; });
 		if (state.startup) {
 			const auto reason = state.startup_wait->ReleaseReason(std::chrono::steady_clock::now());
-			if (!reason.empty()) state.ReleaseGuest(reason);
+			if (!reason.empty()) {
+#if defined(ANYPS5_KYTY)
+				m_graphics.BeginGuestPipelines();
+#endif
+				state.ReleaseGuest(reason);
+			}
 		}
 	}
-	if (!state.startup) {
-		state.ReleaseGuest(state.startup_result);
-	} else if (wait.count() == 0) {
-		state.ReleaseGuest("background");
+	if (!state.startup || wait.count() == 0) {
+#if defined(ANYPS5_KYTY)
+		m_graphics.BeginGuestPipelines();
+#endif
+		state.ReleaseGuest(state.startup ? "background" : state.startup_result);
 	}
 	done          = state.startup_done;
 	total         = state.startup_total;

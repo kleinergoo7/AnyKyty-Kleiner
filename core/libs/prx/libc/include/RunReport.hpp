@@ -36,6 +36,7 @@ extern "C" void LibcRunReportMilestone_nid_no_patch(int milestone) noexcept;
 extern "C" void LibcRunReportFramePresented_nid_no_patch() noexcept;
 extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept;
 extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept;
+extern "C" void LibcRunReportComputeCompileDefect_nid_no_patch(std::uint64_t programHash) noexcept;
 extern "C" void LibcRunReportUnsupportedInstruction_nid_no_patch(const char* encoding, const char* opcode, long long opcodeValue, const char* file, int line) noexcept;
 extern "C" void LibcRunReportImageFormat_nid_no_patch(unsigned format, const char* name, int status, int usage) noexcept;
 extern "C" void LibcRunReportDescriptor_nid_no_patch(int type, int status, int usage) noexcept;
@@ -50,6 +51,7 @@ inline constexpr std::size_t MaxListedFunctions = 200;
 inline constexpr std::size_t MaxListedFormats = 100;
 inline constexpr std::size_t MaxTextCharacters = 300;
 inline constexpr std::size_t FrameTimeWindow = 2048;
+inline constexpr std::size_t MaxComputeCompileDefects = 128;
 inline constexpr long long SlowCompileNanoseconds = 100000000LL;
 
 template <typename TValue, std::size_t TCapacity>
@@ -150,6 +152,8 @@ struct Observations {
     std::optional<std::int64_t> cacheHits;
     std::optional<double> shaderCompileMs;
     std::optional<std::int64_t> slowCompiles;
+    std::int64_t computeCompileDefects = 0;
+    std::vector<std::uint64_t> computeCompilePrograms;
     std::vector<FunctionEntry> functions;
     std::vector<UnsupportedEntry> unsupported;
     std::vector<FormatEntry> imageFormats;
@@ -291,6 +295,7 @@ public:
     void NoteMissingFunction(std::string_view library, std::string_view name, std::string_view source);
     void NoteShader(int what);
     void NoteCompileTime(long long nanoseconds);
+    void NoteComputeCompileDefect(std::uint64_t programHash) noexcept;
     double CompileMilliseconds() const;
     void NoteUnsupportedInstruction(std::optional<std::string> encoding, std::optional<std::string> opcode, std::optional<std::int64_t> opcodeValue, std::string_view source);
     void NoteImageFormat(std::int64_t format, std::optional<std::string> name, Status status, int usage);
@@ -331,6 +336,9 @@ private:
     std::atomic<std::int64_t> firstFrameNanos{-1};
     std::atomic<std::int64_t> lastFrameNanos{-1};
     std::atomic<std::int64_t> compiled{0}, failedShaders{0}, cacheHitCount{0}, compileNanos{0}, slowCompileCount{0};
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::atomic<std::uint64_t> computeCompileDefects{0};
+    std::array<std::atomic<std::uint64_t>, MaxComputeCompileDefects> computeCompilePrograms{};
     std::atomic<int> lost[4];
     std::atomic<const std::atomic<unsigned long long>*> descriptorCounters{nullptr};
     std::atomic<const std::atomic<unsigned long long>*> formatCounters{nullptr};

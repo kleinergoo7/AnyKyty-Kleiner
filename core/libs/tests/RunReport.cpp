@@ -1294,6 +1294,23 @@ void SlowCompileTest() {
     Require(Contains(Read(collector.ReportPath()), "\"slowCompiles\": 2"), "compiles above 100 ms must be counted, exactly 100 ms is not slow");
 }
 
+void ComputeCompileDefectsTest() {
+    Directory executable, user;
+    auto settings = SettingsFor(executable.path, user.path, IdA);
+    settings.coverage = RunReport::BackendCoverage(true);
+    RunReport::Collector collector(std::move(settings));
+    for (std::uint64_t index = 0; index < RunReport::MaxComputeCompileDefects + 1; ++index) {
+        collector.NoteComputeCompileDefect(0xabcdefULL + index);
+    }
+    const auto snapshot = collector.Snapshot(RunReport::Exit::Clean, {}, 0);
+    const auto json = RunReport::Serialize(snapshot, {});
+    Require(snapshot.observed.computeCompileDefects == RunReport::MaxComputeCompileDefects + 1,
+            "the total missed a post-startup compile");
+    Require(Contains(json, "\"computeCompileDefects\"") && Contains(json, "\"severity\": \"DEFECT\"") &&
+            Contains(json, "\"0000000000abcdef\"") && Contains(json, "\"unlisted\": 1"),
+            "the run report omitted the compute defect, its shader hash, or its unlisted count");
+}
+
 void RecipeRedactionTest() {
     RunReport::HostIdentifiers host;
     host.users.push_back("alice");
@@ -1671,6 +1688,7 @@ int main(int argc, char** argv) {
         Run("compile-time-total", CompileTimeTest);
         Run("compile-time-report", CompileTimeReportTest);
         Run("slow-compile-count", SlowCompileTest);
+        Run("compute-compile-defects", ComputeCompileDefectsTest);
         Run("recipe-redaction", RecipeRedactionTest);
         Run("recipe-environment", RecipeEnvironmentTest);
         Run("recipe-serialize", RecipeSerializeTest);

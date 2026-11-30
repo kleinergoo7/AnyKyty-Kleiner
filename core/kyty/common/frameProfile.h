@@ -133,12 +133,13 @@ enum class Counter : uint8_t {
 	LabelsReleased,
 	LabelsReleasedData,
 	LabelsReleasedClock,
+	ComputeCompileDefects,
 	Count
 };
 
 enum class Gauge : uint8_t { VramUsageMib, VramBudgetMib, MirrorResidentMib, Pipelines, Count };
 
-enum class EventKind : uint8_t { Stall, Skip, Fallback, NullImage, Count };
+enum class EventKind : uint8_t { Stall, Skip, Fallback, NullImage, Defect, Count };
 
 enum class OpKind : uint8_t { None, Draw, Dispatch, Callback, Count };
 
