@@ -374,7 +374,7 @@ private:
 	std::unordered_map<ShapeKey, std::unique_ptr<Shape>, ShapeKeyHash> m_shapes;
 	std::vector<Shape*>                                                 m_shape_ids;
 	std::unordered_map<uint32_t, std::unique_ptr<Shape>>               m_list_shapes;
-	std::unordered_map<ShapeKey, std::unique_ptr<Shape>, ShapeKeyHash> m_fixed_list_shapes;
+	std::unordered_map<uint32_t, std::unique_ptr<Shape>>               m_fixed_list_shapes;
 	std::unordered_map<ListKey, List, ListKeyHash>                      m_lists;
 	std::vector<View*>                                                  m_active;
 	std::vector<List*>                                                  m_active_lists;

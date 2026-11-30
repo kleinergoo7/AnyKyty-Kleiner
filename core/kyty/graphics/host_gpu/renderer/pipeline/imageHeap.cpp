@@ -380,7 +380,7 @@ ImageHeap::Shape& ImageHeap::FindShape(uint64_t step, uint64_t first, uint32_t p
 
 ImageHeap::Shape& ImageHeap::ListShape(uint32_t profile, std::span<const uint32_t> fixed) {
 	if (!fixed.empty()) {
-		auto& shape = m_fixed_list_shapes[{.profile = profile, .fixed = {fixed.begin(), fixed.end()}}];
+		auto& shape = m_fixed_list_shapes[profile];
 		if (shape == nullptr) {
 			shape = std::make_unique<Shape>(Shape {.profile = profile});
 			shape->kind_keys.assign(fixed.begin(), fixed.end());
@@ -683,6 +683,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	}
 	const auto profile = Profile(table != nullptr ? *list.root : IR::ImageHeapResource(*list.root, 0u), table != nullptr);
 	auto&      shape   = ListShape(profile, table != nullptr ? std::span<const uint32_t> {} : list.fixed_kinds);
+	if (shape.fixed && !std::ranges::equal(shape.kind_keys, list.fixed_kinds)) return false;
 	const ListKey key {list.owner, list.resource};
 	const auto    slots = first + (count == 0 ? 0 : (count - 1u) * step + 1u) + 1u;
 	std::vector<ListKey> victims;
