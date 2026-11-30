@@ -1324,7 +1324,8 @@ uint32_t EmitNarrowImageAtomic(ValueEmitContext& ctx, const IR::Inst& inst, cons
 	const auto stored = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), stored, updated, zero, zero, zero);
 	state.builder.AddFunction(spv::OpImageWrite, descriptor, coord, stored);
-	EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
+	state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice),
+	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsImageMemoryMask));
 	const auto update_exit = state.current_label;
 	state.builder.AddFunction(spv::OpBranch, join);
 	EmitLabel(state, join);
@@ -1721,9 +1722,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 					                                   op == IR::ValueOpcode::ImageAtomicFMax32);
 				                               });
 			           }
-			           const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
-			           return old;
+			           return EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice,
+			                                      spv::MemorySemanticsMaskNone);
 		           }));
 		return;
 	}

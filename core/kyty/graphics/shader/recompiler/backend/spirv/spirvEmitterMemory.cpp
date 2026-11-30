@@ -2074,10 +2074,11 @@ uint32_t AtomicIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 			return EmitValueOrZeroIfCondition(state, present, [&]() {
 				const auto pointer = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
-				const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-				WriteThroughGuest(state, aligned, bda,
-				                  [&](uint32_t host) { (void)EmitAtomicOperation(ctx, inst, host, spv::ScopeDevice); });
-				EmitAtomicMemoryBarrier(state, IR::ResourceKind::IndirectBuffer);
+				const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice,
+				                                     spv::MemorySemanticsMaskNone);
+				WriteThroughGuest(state, aligned, bda, [&](uint32_t host) {
+					(void)EmitAtomicOperation(ctx, inst, host, spv::ScopeDevice, spv::MemorySemanticsMaskNone);
+				});
 				RecordBdaWrite(state, BdaPageIndex(state, aligned));
 				return old;
 			});
@@ -2219,8 +2220,7 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	const auto snapshot = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAtomicLoad, TypeU64(state), snapshot, pointer,
 	                          ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireMask |
-	                                                 spv::MemorySemanticsUniformMemoryMask));
+	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
 	const std::array<uint32_t, 4> words {
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(0u)),
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(1u))};
@@ -2600,9 +2600,7 @@ static void StoreRawBufferPair(ValueEmitContext& ctx, const IR::Inst& inst, cons
 	const auto value   = Binary(state, spv::OpBitwiseOr, TypeU64(state), low,
 	                            Binary(state, spv::OpShiftLeftLogical, TypeU64(state), high, ConstantU32(state, 32)));
 	state.builder.AddFunction(spv::OpAtomicStore, pointer, ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsReleaseMask |
-	                                                 spv::MemorySemanticsUniformMemoryMask),
-	                          value);
+	                          ConstantU32(state, spv::MemorySemanticsMaskNone), value);
 	state.builder.AddFunction(spv::OpBranch, merge);
 	EmitLabel(state, scalar_label);
 	scalar();
@@ -4146,11 +4144,15 @@ uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 			    spv::OpStore, pointer, EmitPrivateAtomic32Value(ctx, inst, old));
 			return old;
 		}
+		const bool workgroup_lds =
+		    mem.kind == IR::ResourceKind::Lds && ctx.state.lds_storage_class == spv::StorageClassWorkgroup;
 		const auto scope =
 		    mem.kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
-		const auto old = EmitAtomicOperation(ctx, inst, pointer, scope);
-		EmitAtomicMemoryBarrier(ctx.state, mem.kind);
-		return old;
+		const auto semantics =
+		    workgroup_lds
+		        ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
+		        : spv::MemorySemanticsMaskNone;
+		return EmitAtomicOperation(ctx, inst, pointer, scope, semantics);
 	});
 }
 
@@ -4171,9 +4173,8 @@ uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 		        ConstantU64(state, 0), [&]() {
 			        const auto pointer = EmitStorageBufferElementPointer(
 			            state, resource, index, TypeStorageBufferElementPointer(state, 64));
-			        const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			        EmitAtomicMemoryBarrier(state, mem.kind);
-			        return old;
+			        return EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice,
+			                                   spv::MemorySemanticsMaskNone);
 		        });
 	    });
 }
@@ -4191,11 +4192,10 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto active = EmitLogicalAndBool(state, ctx.Arg(inst, inst.NumArgs() - 1), in_bounds);
 	const auto emit = [&]() {
 		auto native_index = index;
-		auto semantics = spv::MemorySemanticsWorkgroupMemoryMask;
+		const bool workgroup_lds = state.lds_storage_class == spv::StorageClassWorkgroup;
 		if (state.lds_storage_class == spv::StorageClassStorageBuffer) {
 			native_index = EmitAddU32(state, index, EmitBinaryU32(
 			    state, spv::OpShiftRightLogical, state.lds_base_dwords, ConstantU32(state, 1)));
-			semantics = spv::MemorySemanticsUniformMemoryMask;
 		}
 		const auto pointer = state.builder.AllocateId();
 		state.builder.AddFunction(
@@ -4235,16 +4235,21 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 			return old;
 		}
 		const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
-		const auto acquire_release =
-		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | semantics);
+		const auto equal_semantics = ConstantU32(
+		    state,
+		    workgroup_lds
+		        ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
+		        : spv::MemorySemanticsMaskNone);
+		const auto unequal_semantics = ConstantU32(
+		    state,
+		    workgroup_lds ? spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask
+		                  : spv::MemorySemanticsMaskNone);
 		if (opcode == spv::OpAtomicCompareExchange) {
-			state.builder.AddFunction(
-			    opcode, TypeU64(state), old, pointer, scope, acquire_release,
-			    ConstantU32(state, spv::MemorySemanticsAcquireMask | semantics),
-			    ctx.Arg(inst, 2), ctx.Arg(inst, 1));
+			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope, equal_semantics,
+			                          unequal_semantics, ctx.Arg(inst, 2), ctx.Arg(inst, 1));
 		} else {
-			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope,
-			                          acquire_release, ctx.Arg(inst, 1));
+			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope, equal_semantics,
+			                          ctx.Arg(inst, 1));
 		}
 		return old;
 	};
