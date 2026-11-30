@@ -1155,7 +1155,7 @@ private:
 	void CodeStoreThread(const std::stop_token& stop);
 	bool ScanGameFiles(const std::stop_token&                                          stop,
 	                   const std::function<void(uint64_t, std::span<const uint32_t>)>& append);
-	void ManifestWorker(const std::stop_token& stop, bool allow_large);
+	void ManifestWorker(const std::stop_token& stop, bool allow_large, bool prefer_translation);
 	void StartManifestWorkers();
 	bool WantManifestGraphics(const GraphicsPipelineKey& key);
 	bool WantManifestCompute(uint64_t module_id);
@@ -1193,8 +1193,11 @@ private:
 		bool     memory_paused   = false;
 		uint64_t modules_done    = 0;
 		uint64_t modules_total   = 0;
+		uint64_t compute_done    = 0;
+		uint64_t compute_total   = 0;
 		uint64_t failures        = 0;
 		uint64_t pipelines_done  = 0;
+		uint64_t pipelines_total = 0;
 		uint32_t threads         = 0;
 		double   module_seconds   = 0.0;
 		double   pipeline_seconds = 0.0;
@@ -1208,7 +1211,7 @@ private:
 		uint32_t deferred_waiting  = 0;
 		uint32_t deferred_running  = 0;
 	};
-	[[nodiscard]] ManifestBacklog GetManifestBacklog() const;
+	[[nodiscard]] ManifestBacklog GetManifestBacklog(bool detailed = false) const;
 
 	struct UseOrder;
 	struct UseOrderDeleter {
