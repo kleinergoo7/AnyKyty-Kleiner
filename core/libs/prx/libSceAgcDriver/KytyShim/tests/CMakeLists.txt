@@ -739,6 +739,9 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_recompiler_sampler_spill_phi COMMAND kyty_shim_recompiler_robustness_tests sampler-spill-phi)
     set_tests_properties(kyty_shim_recompiler_sampler_spill_phi PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "sampler-spill-phi: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_recompiler_image_spill_other_lane COMMAND kyty_shim_recompiler_robustness_tests image-spill-other-lane)
+    set_tests_properties(kyty_shim_recompiler_image_spill_other_lane PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "image-spill-other-lane: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_recompiler_phi_reachability COMMAND kyty_shim_recompiler_robustness_tests phi-reachability)
     set_tests_properties(kyty_shim_recompiler_phi_reachability PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "phi-reachability: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
