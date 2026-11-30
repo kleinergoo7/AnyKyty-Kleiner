@@ -74,6 +74,11 @@ struct TestVulkanDevice {
 		                      : "matching Vulkan device does not support the fixture";
 	}
 
+	const char* InitializeForDriverCache() {
+		driverCacheProbe = true;
+		return Initialize();
+	}
+
 	~TestVulkanDevice() {
 		if (graphics.allocator != nullptr) {
 			graphics.DestroyAllocator();
@@ -87,6 +92,8 @@ struct TestVulkanDevice {
 	}
 
 private:
+	bool driverCacheProbe = false;
+
 	bool InitializeDevice(vk::PhysicalDevice physical, bool require_tiling, bool sparse, bool report_budget, bool measure_acceleration_storage, bool markers) {
 		vk::PhysicalDeviceVulkan12Properties limits {};
 		vk::PhysicalDeviceVulkan11Properties properties11 {.pNext = &limits};
@@ -167,8 +174,9 @@ private:
 		vk::PhysicalDeviceVulkan11Features features11 {
 		    .pNext = &features12, .storageBuffer16BitAccess = require_tiling};
 		const vk::PhysicalDeviceVulkan13Features features13 {
-		    .pNext = &features11, .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE,
-		    .maintenance4 = supported13.maintenance4};
+		    .pNext = &features11,
+		    .pipelineCreationCacheControl = driverCacheProbe ? supported13.pipelineCreationCacheControl : VK_FALSE,
+		    .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE, .maintenance4 = supported13.maintenance4};
 		vk::PhysicalDeviceFeatures core_features {
 		    .sampleRateShading = VK_TRUE,
 		    .textureCompressionBC = supported.features.textureCompressionBC,
@@ -240,8 +248,31 @@ private:
 			robustness.pNext = &layouts;
 		}
 		if (host_memory) enabled_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+		bool disable_internal_cache = false;
+		if (features13.pipelineCreationCacheControl && has_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
+		    has_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+			vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDevicePipelineBinaryPropertiesKHR> binary_properties;
+			physical.getProperties2(&binary_properties.get<vk::PhysicalDeviceProperties2>());
+			vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceMaintenance5FeaturesKHR,
+			                   vk::PhysicalDevicePipelineBinaryFeaturesKHR> binary_features;
+			physical.getFeatures2(&binary_features.get<vk::PhysicalDeviceFeatures2>());
+			disable_internal_cache =
+			    binary_properties.get<vk::PhysicalDevicePipelineBinaryPropertiesKHR>().pipelineBinaryInternalCacheControl &&
+			    binary_features.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5 &&
+			    binary_features.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries;
+			if (disable_internal_cache) {
+				enabled_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+				enabled_extensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+			}
+		}
+		vk::DevicePipelineBinaryInternalCacheControlKHR internal_cache_control {
+		    .pNext = &features13, .disableInternalCache = VK_TRUE};
+		vk::PhysicalDevicePipelineBinaryFeaturesKHR pipeline_binary {
+		    .pNext = &internal_cache_control, .pipelineBinaries = VK_TRUE};
+		const vk::PhysicalDeviceMaintenance5FeaturesKHR maintenance5 {.pNext = &pipeline_binary, .maintenance5 = VK_TRUE};
+		const void* enabled_features = disable_internal_cache ? static_cast<const void*>(&maintenance5) : &features13;
 		const vk::DeviceCreateInfo device_info {
-		    .pNext = &features13, .queueCreateInfoCount = queue_count, .pQueueCreateInfos = queue_infos.data(),
+		    .pNext = enabled_features, .queueCreateInfoCount = queue_count, .pQueueCreateInfos = queue_infos.data(),
 		    .enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size()),
 		    .ppEnabledExtensionNames = enabled_extensions.data(),
 		    .pEnabledFeatures = &core_features};
@@ -254,6 +285,8 @@ private:
 		                                     core_features.shaderSampledImageArrayDynamicIndexing;
 		graphics.memory_budget_ext_enabled = budget;
 		graphics.maintenance4_enabled = features13.maintenance4 == VK_TRUE;
+		graphics.pipeline_cache_lookup_enabled = features13.pipelineCreationCacheControl == VK_TRUE;
+		graphics.pipeline_binary_internal_cache_disabled = disable_internal_cache;
 		graphics.unified_image_layouts_enabled = layouts.unifiedImageLayouts;
 		graphics.physical_device_properties = properties.properties;
 		graphics.subgroup_supported_stages = properties11.subgroupSupportedStages;
