@@ -7,8 +7,10 @@
 #include <deque>
 #include <filesystem>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -118,6 +120,23 @@ struct ManifestMemoryPause {
 		if (worker == id) worker = {};
 	}
 };
+
+enum class ManifestPipelineClaim { Claimed, Known, Stopped };
+
+template <typename Keys, typename Wait>
+ManifestPipelineClaim ClaimManifestPipeline(const typename Keys::key_type& key, std::mutex& mutex,
+                                            Keys& claimed, Keys& pending, const std::stop_token& stop, Wait wait) {
+	{
+		std::scoped_lock lock(mutex);
+		if (claimed.contains(key)) return ManifestPipelineClaim::Known;
+	}
+	if (!wait()) return ManifestPipelineClaim::Stopped;
+	std::scoped_lock lock(mutex);
+	if (stop.stop_requested()) return ManifestPipelineClaim::Stopped;
+	if (!claimed.insert(key).second) return ManifestPipelineClaim::Known;
+	pending.insert(key);
+	return ManifestPipelineClaim::Claimed;
+}
 
 inline std::pair<size_t, size_t> ManifestWorkerLimits(size_t total_threads, uint64_t total_ram, size_t max_large) {
 	if (total_ram != 0 && total_ram <= LowHostRam) {

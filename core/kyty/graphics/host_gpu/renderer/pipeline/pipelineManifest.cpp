@@ -270,6 +270,7 @@ struct PipelineCache::ManifestState {
 	uint32_t startup_total = 0;
 	uint32_t startup_done  = 0;
 	bool startup = false;
+	bool limit_background_memory = false;
 
 	std::optional<ManifestStartupWait> startup_wait;
 	std::chrono::steady_clock::time_point next_memory_sample;
@@ -287,7 +288,7 @@ struct PipelineCache::ManifestState {
 
 	bool WaitForMemory(const std::stop_token& stop) {
 		std::unique_lock lock(mutex);
-		while (startup && !stop.stop_requested()) {
+		while ((startup || limit_background_memory) && !stop.stop_requested()) {
 			const auto now = std::chrono::steady_clock::now();
 			if (now >= next_memory_sample) {
 				next_memory_sample = now + std::chrono::milliseconds(250);
@@ -306,7 +307,8 @@ struct PipelineCache::ManifestState {
 				if (memory.worker != previous) ManifestLog("Pipeline manifest: resuming one job under memory pressure");
 				break;
 			}
-			startup_finished.wait_until(lock, stop, next_memory_sample, [&] { return !startup || !memory.since; });
+			startup_finished.wait_until(lock, stop, next_memory_sample,
+			                            [&] { return (!startup && !limit_background_memory) || !memory.since; });
 		}
 		return !stop.stop_requested();
 	}
@@ -789,6 +791,10 @@ void PipelineCache::OpenManifest() {
 	state.startup_done = state.found;
 	state.scanning.store(!state.code.empty(), std::memory_order_relaxed);
 	state.startup = state.startup_total != state.startup_done && Config::StartupWaitSeconds() != 0;
+	const auto* capture = std::getenv("APS5_FRAME_CAPTURE");
+	state.limit_background_memory = !Config::PipelineManifestStrict() && !Config::PipelineManifestRecord() &&
+	                                (capture == nullptr || *capture == '\0') &&
+	                                std::getenv("APS5_REPLAY_WAIT_MANIFEST") == nullptr;
 	const auto memory_sample = Common::ReadSystemMemory();
 	const auto [workers, large_workers] =
 	    ManifestWorkerLimits(Common::ParallelThreads(), memory_sample ? memory_sample->total : 0,
@@ -3230,14 +3236,13 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		state.pipelines_failed++;
 		return;
 	}
-	{
-		std::scoped_lock lock(m_async_mutex);
-		if (!m_claimed_graphics.insert(key).second) {
-			std::scoped_lock manifest_lock(state.mutex);
-			state.pipelines_known++;
-			return;
-		}
-		m_async_pending_graphics.insert(key);
+	const auto claim = ClaimManifestPipeline(key, m_async_mutex, m_claimed_graphics, m_async_pending_graphics, stop,
+	                                         [&] { return state.WaitForMemory(stop); });
+	if (claim == ManifestPipelineClaim::Stopped) return;
+	if (claim == ManifestPipelineClaim::Known) {
+		std::scoped_lock lock(state.mutex);
+		state.pipelines_known++;
+		return;
 	}
 	const auto start = std::chrono::steady_clock::now();
 	Pipeline   pipeline;
@@ -3250,7 +3255,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, false);
 		if (cache_hit) return;
 #endif
-		if (state.WaitForMemory(stop)) CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+		CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
 	});
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 	if (created) {
@@ -3289,24 +3294,21 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 
 void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop) {
 	if (!m_compile_compute_pipelines) return;
+	auto& state = *m_manifest;
+	if (ClaimManifestPipeline(module.id, m_async_mutex, m_claimed_compute, m_async_pending_compute, stop,
+	                          [&] { return state.WaitForMemory(stop); }) != ManifestPipelineClaim::Claimed) {
+		return;
+	}
 #if defined(ANYPS5_KYTY)
 	std::atomic_ref<bool>(module.pipeline_requested).store(true, std::memory_order_relaxed);
 #endif
-	{
-		std::scoped_lock lock(m_async_mutex);
-		if (!m_claimed_compute.insert(module.id).second) {
-			return;
-		}
-		m_async_pending_compute.insert(module.id);
-	}
 	const auto start = std::chrono::steady_clock::now();
 	Pipeline   pipeline;
-	auto&      state = *m_manifest;
 	const auto what  = fmt::format("compute pipeline {:016x}", module.info.shader_hash);
 	bool cache_hit = false;
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
 		cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache);
-		if (!cache_hit && state.WaitForMemory(stop)) {
+		if (!cache_hit) {
 			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
 		}
 	});
@@ -3349,7 +3351,8 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog() const {
 	backlog.running   = state.running;
 	backlog.startup_total = state.startup ? state.startup_total : 0;
 	backlog.startup_done  = state.startup_done;
-	backlog.memory_paused = state.startup && state.memory.since.has_value();
+	backlog.memory_paused = (state.startup || state.limit_background_memory) && state.running != 0 &&
+	                        state.memory.since.has_value();
 	backlog.scanning  = state.scanning.load(std::memory_order_acquire);
 	for (const auto index: state.module_jobs) {
 		backlog.compute_modules += state.warm_modules[index].stage == ShaderType::Compute ? 1u : 0u;

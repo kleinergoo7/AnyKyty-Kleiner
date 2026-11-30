@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <unordered_set>
 
 namespace {
 
@@ -125,6 +126,40 @@ void MemoryPause() {
 	      "an unavailable memory sample preserves configured limits");
 }
 
+void PipelineAdmission() {
+	using Claim = ManifestPipelineClaim;
+	constexpr uint64_t key = 1;
+	std::mutex mutex;
+	std::unordered_set<uint64_t> claimed;
+	std::unordered_set<uint64_t> pending;
+	std::stop_source stop;
+	const auto claim = [&](auto wait) {
+		return ClaimManifestPipeline(key, mutex, claimed, pending, stop.get_token(), wait);
+	};
+	Check(claim([&] {
+		std::jthread foreground([&] {
+			std::unique_lock lock(mutex, std::try_to_lock);
+			Check(lock.owns_lock() && !claimed.contains(key) && !pending.contains(key),
+			      "foreground can claim a pipeline while speculative warmup waits for memory");
+			claimed.insert(key);
+			pending.insert(key);
+		});
+		return true;
+	}) == Claim::Known, "a speculative pipeline checks for a foreground claim after admission");
+	Check(claim([] { return false; }) == Claim::Known, "already claimed pipelines need no memory wait");
+	claimed.clear();
+	pending.clear();
+	Check(claim([] { return false; }) == Claim::Stopped && claimed.empty() && pending.empty(),
+	      "cancelled memory admission leaves the pipeline unclaimed");
+	Check(claim([&] {
+		stop.request_stop();
+		return true;
+	}) == Claim::Stopped && claimed.empty() && pending.empty(), "shutdown cannot leave a pending pipeline");
+	stop = std::stop_source {};
+	Check(claim([] { return true; }) == Claim::Claimed && claimed.contains(key) && pending.contains(key),
+	      "admitted warmup claims and marks the pipeline pending");
+}
+
 }
 
 int main() {
@@ -132,5 +167,6 @@ int main() {
 	ModuleScheduling();
 	VideoWait();
 	MemoryPause();
+	PipelineAdmission();
 	return 0;
 }
