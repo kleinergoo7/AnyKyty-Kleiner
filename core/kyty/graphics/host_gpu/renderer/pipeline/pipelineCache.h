@@ -492,6 +492,7 @@ public:
 	~PipelineCache();
 	KYTY_CLASS_NO_COPY(PipelineCache);
 	void Save();
+	void FlushDriverCache();
 	static bool HasStartupPipelineData();
 	bool WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done, uint32_t& total,
 	                            bool& memory_paused);
@@ -716,9 +717,11 @@ private:
 	vk::PipelineCache             m_driver_cache = nullptr;
 	std::filesystem::path         m_driver_cache_path;
 	std::mutex                    m_driver_cache_mutex;
+	std::mutex                    m_driver_cache_write_mutex;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	std::chrono::steady_clock::time_point m_driver_cache_posted;
 	bool                          m_driver_cache_dirty = false;
+	size_t                        m_driver_cache_pending = 0;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_native_graphics_pipelines;
 	struct ForegroundPipeline {
