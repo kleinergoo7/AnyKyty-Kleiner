@@ -808,7 +808,8 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 	if (ordered) {
 		const auto started = SteadyNs();
 		const auto skipped = gpu.WaitForOrderedOperations(
-		    Common::AlignDown(vaddr, TRACKER_PAGE_SIZE), Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) + ReadAheadLimit);
+		    Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
+		    Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) + (guest_fault ? ReadAheadLimit : 0));
 		auto& stats = g_readback_stats;
 		stats.cp_ordered.fetch_add(1, std::memory_order_relaxed);
 		stats.cp_ordered_ns.fetch_add(static_cast<uint64_t>(SteadyNs() - started), std::memory_order_relaxed);
