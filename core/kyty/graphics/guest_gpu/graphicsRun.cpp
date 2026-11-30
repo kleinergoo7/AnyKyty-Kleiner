@@ -477,6 +477,7 @@ void GuestGpu::ExecutionThread() {
 		}
 		auto operation = operations.TryPop();
 		if (!operation) {
+			m_executed.Notify();
 			operation = operations.Pop();
 			if (!operation) {
 				if (operations.IsStopped()) {
