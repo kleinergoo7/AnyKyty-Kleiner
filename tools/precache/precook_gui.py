@@ -36,6 +36,21 @@ def duration(seconds):
     return f"{hours}h {minutes:02d}m" if hours else f"{minutes}m {seconds:02d}s"
 
 
+def progress_phase(sample, done, total):
+    if sample["scanning"]:
+        return f"Reading manifests    {done:,} / {total:,}"
+    if not total or done < total:
+        return f"Building modules and pipelines    {done:,} / {total:,}"
+
+    queued = sample.get("queued")
+    running = sample["running"]
+    if queued == 0 and running == 0:
+        return "Saving the Vulkan cache"
+    workers = f"{running:,} assigned to workers"
+    remaining = f"{queued:,} queued · {workers}" if queued is not None else workers
+    return f"Finishing pipeline work    {remaining}"
+
+
 def defaults():
     root = Path(__file__).resolve().parents[2]
     name = "kyty_precache.exe" if os.name == "nt" else "kyty_precache"
@@ -332,7 +347,8 @@ class Dashboard:
                 self.update_sample(value)
             elif kind == "log":
                 if value == "kyty_precache: draining and saving":
-                    self.phase.config(text="Finishing active work and saving the cache")
+                    if not self.stop_signal.exists():
+                        self.phase.config(text="Saving the Vulkan cache")
                 elif match := SAVED.search(value):
                     self.batches.appendleft(f"Cache saved · {match[1]} MB")
                     self.batch_text.config(text="\n".join(self.batches))
@@ -344,7 +360,7 @@ class Dashboard:
                           130: "Preparation stopped and saved"}
                 status = finish.get(value, f"Preparation exited with code {value}") if kind == "exit" else value
                 self.phase.config(text=status)
-                if value == 0:
+                if kind == "exit" and value == 0:
                     self.percent.config(text="100%")
                     self.paint_bar(self.total, 1, COLORS[1])
                 if self.closing:
@@ -359,10 +375,9 @@ class Dashboard:
         total = max(done, sum(pair[1] for pair in counts))
         fraction = done / total if total else 0
         self.percent.config(text=f"{min(99, int(fraction * 100))}%")
-        self.paint_bar(self.total, fraction, COLORS[0])
+        self.paint_bar(self.total, min(.99, fraction), COLORS[0])
         if not self.stop_signal.exists():
-            phase = "Reading manifests" if sample["scanning"] else "Building modules and pipelines"
-            self.phase.config(text=f"{phase}    {done:,} / {total:,}")
+            self.phase.config(text=progress_phase(sample, done, total))
 
         self.samples.append((second, *(pair[0] for pair in counts)))
         while len(self.samples) > 1 and self.samples[1][0] <= second - 1800:

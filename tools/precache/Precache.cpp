@@ -230,12 +230,13 @@ template <typename Backlog>
 void ReportProgress(unsigned second, const Backlog& backlog, const Common::HostStats& stats) {
 	const auto row = fmt::format(
 	    "precook-progress {{\"seconds\":{},\"compute\":[{},{}],\"graphics\":[{},{}],\"pipelines\":[{},{}],"
-	    "\"running\":{},\"workers\":{},\"scanning\":{},\"memory_paused\":{},\"failures\":{},"
+	    "\"queued\":{},\"running\":{},\"workers\":{},\"scanning\":{},\"memory_paused\":{},\"failures\":{},"
 	    "\"system_cores\":{},\"system_cpu\":{:.1f},\"process_cpu\":{:.1f},\"ram_total\":{},\"ram_free\":{},\"process_ram\":{}}}\n",
 	    second, backlog.compute_done, backlog.compute_total,
 	    backlog.modules_done - std::min(backlog.modules_done, backlog.compute_done),
 	    backlog.modules_total - backlog.compute_total, backlog.pipelines_done, backlog.pipelines_total,
-	    backlog.running, backlog.threads, backlog.scanning, backlog.memory_paused, backlog.failures,
+	    static_cast<uint64_t>(backlog.modules) + backlog.pipelines, backlog.running, backlog.threads,
+	    backlog.scanning, backlog.memory_paused, backlog.failures,
 	    stats.logical_cores, stats.system_cpu_percent.value_or(0), stats.process_cpu_percent.value_or(0),
 	    stats.system_memory_total.value_or(0), stats.system_free.value_or(0), stats.process_memory.value_or(0));
 	std::fputs(row.c_str(), stderr);
