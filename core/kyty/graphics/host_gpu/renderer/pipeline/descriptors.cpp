@@ -69,12 +69,24 @@ constexpr auto TableOversized = [](const auto& table) {
 	return table.elements.size() > (table.element_limit != 0u ? size_t {table.element_limit} : MaxTableElements);
 };
 
-constexpr uint64_t RuntimeStateDescriptorBudget = uint64_t {1} << 24u;
 constexpr size_t   MaxRuntimeStates             = 64;
 constexpr size_t   MaxRuntimeRingSets           = 8;
 constexpr uint32_t MinRuntimeStateCapacity      = 4096;
 constexpr uint32_t RuntimeResolutionElements    = 1u << 18u;
 constexpr uint64_t IdleTableFrames              = 8;
+
+uint64_t RuntimeStateDescriptorBudget() {
+	static const bool legacy = [] {
+		const char* value = std::getenv("KYTY_RUNTIME_TABLE_LEGACY_BUDGET");
+		if (value == nullptr || value[0] == '\0' || std::string_view(value) == "0") return false;
+		if (std::string_view(value) != "1") {
+			EXIT("invalid KYTY_RUNTIME_TABLE_LEGACY_BUDGET: %s (0 or 1)\n", value);
+		}
+		::Log::WriteToConsoleAndLog("[kyty-runtime-tables] legacy retention budget enabled (2097152 descriptors)\n");
+		return true;
+	}();
+	return uint64_t {1} << (legacy ? 21u : 24u);
+}
 
 #if defined(_WIN32)
 bool ExactLargeRuntimeTableCapacity(const GraphicContext& graphics) {
@@ -3050,13 +3062,14 @@ void RenderExecutor::TrimRuntimeTableStates() {
 			return true;
 		});
 	}
-	if (m_runtime_state_descriptors <= RuntimeStateDescriptorBudget && m_runtime_states.size() <= MaxRuntimeStates) return;
+	const auto budget = RuntimeStateDescriptorBudget();
+	if (m_runtime_state_descriptors <= budget && m_runtime_states.size() <= MaxRuntimeStates) return;
 	std::vector<std::pair<uint64_t, uint64_t>> oldest;
 	oldest.reserve(m_runtime_states.size());
 	for (const auto& [key, state]: m_runtime_states) oldest.emplace_back(state.last_used, key);
 	std::ranges::sort(oldest);
 	for (const auto& [used, key]: oldest) {
-		if (m_runtime_state_descriptors <= RuntimeStateDescriptorBudget / 4u * 3u && m_runtime_states.size() <= MaxRuntimeStates) {
+		if (m_runtime_state_descriptors <= budget / 4u * 3u && m_runtime_states.size() <= MaxRuntimeStates) {
 			break;
 		}
 		if (used == m_runtime_state_clock) continue;
