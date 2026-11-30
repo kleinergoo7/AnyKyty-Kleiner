@@ -379,7 +379,7 @@ BoundBufferWrites(const ShaderRecompiler::IR::BufferResource& resource, uint64_t
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
-                    uint64_t invocations_x) {
+                    uint64_t invocations_x, bool use_proven_writes) {
 	buffer_offset = 0;
 
 	const auto& [address, size] = source;
@@ -400,7 +400,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	const bool counters = queries.PrepareRead(address, size);
 	auto& cache = context.GetBufferCache();
 	auto [buffer, offset] = [&] {
-		if (!resource.proven_writes.empty()) {
+		if (use_proven_writes) {
 			const auto writes = BoundBufferWrites(resource, address, size, invocations_x);
 			if (!writes.empty()) {
 				return cache.ObtainRangeWithProvenWrites(address, size, writes);
@@ -3860,7 +3860,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
-	for (const auto& resource: program.info.buffers) {
+	for (size_t i = 0; i < program.info.buffers.size(); ++i) {
+		const auto& resource = program.info.buffers[i];
 		const auto index = resource.descriptor_index;
 		if (index == UINT32_MAX) continue;
 		uint32_t buffer_offset = 0;
@@ -3894,7 +3895,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 			prepared.buffers[index] = shared->view;
 			buffer_offset           = shared->offset;
 		} else {
-			prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x);
+			bool use_proven_writes = !resource.proven_writes.empty();
+			if (use_proven_writes && (resource.packed_stride & ShaderRecompiler::IR::RuntimeBufferAddressing) != 0u) {
+				const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
+				use_proven_writes = !descriptor.AddTid() &&
+				                    (descriptor.Stride() == 0u || !descriptor.SwizzleEnabled()) &&
+				                    descriptor.OutOfBounds() != 0u;
+			}
+			prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
+			                                             use_proven_writes);
 			if (share && m_draw_buffer_view_count < m_draw_buffer_views.size()) {
 				m_draw_buffer_views[m_draw_buffer_view_count++] = {source.address, source.size, flags, buffer_offset,
 				                                                   prepared.buffers[index]};

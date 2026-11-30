@@ -2593,13 +2593,12 @@ uint32_t EmitIndirectConversion(EmitterState& state, const std::vector<Format::B
 	const auto u32 = TypeU32(state), f32 = TypeF32(state);
 	std::vector<Kind> kinds;
 	for (const auto& info: conversions) kinds.push_back(IndirectConversionKindOf(info));
-	const auto uses = [&](Kind a, Kind b) { return std::ranges::any_of(kinds, [&](Kind k) { return k == a || k == b; }); };
 	uint32_t as_unsigned = 0, as_signed = 0;
-	if (uses(Kind::Uscaled, Kind::Unorm)) {
+	if (std::ranges::find(kinds, Kind::Uscaled) != kinds.end()) {
 		as_unsigned = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpConvertUToF, f32, as_unsigned, raw);
 	}
-	if (uses(Kind::Sscaled, Kind::Snorm)) {
+	if (std::ranges::find(kinds, Kind::Sscaled) != kinds.end()) {
 		as_signed = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpConvertSToF, f32, as_signed, Unary(state, spv::OpBitcast, TypeI32(state), raw));
 	}
@@ -2638,20 +2637,8 @@ uint32_t EmitIndirectConversion(EmitterState& state, const std::vector<Format::B
 		switch (kinds[index]) {
 			case Kind::Uscaled: value = EmitBitcastF32ToU32(state, as_unsigned); break;
 			case Kind::Sscaled: value = EmitBitcastF32ToU32(state, as_signed); break;
-			case Kind::Unorm: {
-				const auto divisor = static_cast<float>((1u << info.component_bits[0]) - 1u);
-				value = EmitBitcastF32ToU32(state, Binary(state, spv::OpFDiv, f32, as_unsigned, ConstantF32Value(state, divisor)));
-				break;
-			}
-			case Kind::Snorm: {
-				const auto divisor = static_cast<float>((1u << (info.component_bits[0] - 1u)) - 1u);
-				const auto clamped = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpExtInst, f32, clamped, GlslStd450(state), GLSLstd450FMax,
-				                          Binary(state, spv::OpFDiv, f32, as_signed, ConstantF32Value(state, divisor)),
-				                          ConstantF32Value(state, -1.0f));
-				value = EmitBitcastF32ToU32(state, clamped);
-				break;
-			}
+			case Kind::Unorm:
+			case Kind::Snorm: value = NormalizeFormatComponent(state, info, 0u, raw); break;
 			case Kind::Half: value = EmitBitcastF32ToU32(state, EmitF16BitsToF32(state, raw)); break;
 			case Kind::UFloat:
 				value = wide_index == UINT32_MAX
