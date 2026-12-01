@@ -85,7 +85,6 @@ bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std
     const ShaderRecompiler::CompileOptions& options, std::string& refusal);
 [[nodiscard]] bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
                                                  const ShaderRecompiler::IR::ResourcePlan& plan,
-                                                 std::span<const uint32_t> recorded_tables,
                                                  ShaderRecompiler::IR::ResourceSpecialization& specialization,
                                                  std::string& refusal);
 

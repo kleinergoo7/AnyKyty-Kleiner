@@ -85,6 +85,13 @@ void MarkFixedImage(size_t index) {
 	t_fixed_images[index] = 1u;
 }
 
+void WriteHeapWords(std::vector<uint32_t>& flattened, size_t offset, const ImageHeapView& view) {
+	if (flattened.size() < offset + 3u) flattened.resize(offset + 3u, 0u);
+	flattened[offset]      = view.slot_count;
+	flattened[offset + 1u] = static_cast<uint32_t>(view.slots);
+	flattened[offset + 2u] = static_cast<uint32_t>(view.slots >> 32u);
+}
+
 void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorValue>& descriptors,
                      std::vector<ResourceSpecialization::Image>& specializations, uint32_t resource,
                      const FixedHeap& fixed, const ImageHeapView& view) {
@@ -99,8 +106,7 @@ void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorVal
 	root.indirect_mapping_offset = static_cast<uint32_t>(flattened.size());
 	specializations[resource]    = root;
 	MarkFixedImage(resource);
-	flattened.insert(flattened.end(),
-	                 {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
+	WriteHeapWords(flattened, root.indirect_mapping_offset, view);
 	for (size_t child = 1; child < fixed.views.size(); ++child) {
 		auto spec                    = fixed.views[child];
 		spec.indirect_mapping_offset = root.indirect_mapping_offset;
@@ -1581,12 +1587,10 @@ bool SamplerSkipsDegamma(const ResourcePlan& program, const ResourceSnapshot& sn
 }
 
 #if defined(ANYPS5_KYTY)
-bool MaterializeImageTableHeap(const ResourcePlan& program,
-                               const DescriptorSource::IndirectDescriptor& indirect,
-                               const DescriptorValue& table_value, uint32_t image_index,
-                               const SrtRuntime& runtime, ResourceSnapshot& snapshot,
-                               ResourceSpecialization& specialization,
-                               const ImageTableSnapshot* captured = nullptr) {
+bool AcquireImageTableHeap(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
+                           const DescriptorValue& table_value, uint32_t image_index, const SrtRuntime& runtime,
+                           ResourceSnapshot& snapshot, const ImageTableSnapshot* captured, ImageHeapView& view,
+                           DescriptorValue& exemplar, bool placeholder = false) {
 	const auto&          root = program.info.images[image_index];
 	ShaderBufferResource table;
 	if (root.resource_class != ImageResourceClass::Sampled ||
@@ -1600,12 +1604,13 @@ bool MaterializeImageTableHeap(const ResourcePlan& program,
 	const auto entries = std::min<uint64_t>(
 	    {size > indirect.table_offset ? (size - indirect.table_offset) / 32u : 0u,
 	     uint64_t {indirect.table_mask >> 5u} + 1u, MaxIndirectDescriptorProbes});
+	view     = {};
+	exemplar = {.dword_count = 8u};
 	if (entries == 0u) {
-		return false;
+		if (!placeholder) return false;
+		return runtime.image_heap == nullptr || runtime.image_heap->NullSlots(view);
 	}
 	const auto profile = ImageTableHeapProfile(root, SamplerSkipsDegamma(program, snapshot, image_index));
-	ImageHeapView   view;
-	DescriptorValue exemplar {.dword_count = 8u};
 	if (captured != nullptr) {
 		if (runtime.image_heap == nullptr ||
 		    !captured->Matches(base, size, indirect.table_offset, indirect.table_mask >> 5u, root.r128))
@@ -1627,11 +1632,12 @@ bool MaterializeImageTableHeap(const ResourcePlan& program,
 		                                  .root  = &profile,
 		                                  .table = true},
 		                                 view) ||
-		    view.kinds.size() != 1u || !ImageTableHeapExemplar(profile, view.kinds[0])) {
+		    (view.kinds.empty() ? !placeholder
+		                        : view.kinds.size() != 1u || !ImageTableHeapExemplar(profile, view.kinds[0]))) {
 			return false;
 		}
 		snapshot.specialization_reads.emplace_back(base, size);
-		exemplar = view.kinds[0];
+		if (!view.kinds.empty()) exemplar = view.kinds[0];
 	} else {
 		static thread_local std::vector<uint32_t> words;
 		words.resize(static_cast<size_t>(entries) * 8u);
@@ -1645,10 +1651,25 @@ bool MaterializeImageTableHeap(const ResourcePlan& program,
 			found = ImageTableSlotCompatible(profile, exemplar) && ImageTableHeapExemplar(profile, exemplar);
 		}
 		if (!found) {
-			return false;
+			if (!placeholder) return false;
+			exemplar = {.dword_count = 8u};
 		}
 		view.slot_count = static_cast<uint32_t>((size & ~uint64_t {3}) / 4u);
 	}
+	return true;
+}
+
+bool MaterializeImageTableHeap(const ResourcePlan& program,
+                               const DescriptorSource::IndirectDescriptor& indirect,
+                               const DescriptorValue& table_value, uint32_t image_index,
+                               const SrtRuntime& runtime, ResourceSnapshot& snapshot,
+                               ResourceSpecialization& specialization,
+                               const ImageTableSnapshot* captured = nullptr) {
+	ImageHeapView   view;
+	DescriptorValue exemplar;
+	if (!AcquireImageTableHeap(program, indirect, table_value, image_index, runtime, snapshot, captured, view,
+	                           exemplar))
+		return false;
 	auto heap_root                      = specialization.images[image_index];
 	heap_root.indirect_root             = image_index;
 	heap_root.indirect_mapping_offset   = static_cast<uint32_t>(snapshot.flattened_srt.size());
@@ -3001,35 +3022,9 @@ static bool SelectedSource(const ResourcePlan& plan, uint32_t index) {
 	       !plan.descriptor_sources[index].indirect_descriptor->table_array;
 }
 
-constexpr uint64_t GenericTableBudget       = 245760u;
-constexpr uint32_t GenericTableCeilingFloor = 32768u;
+static void ReadBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
 
-static uint32_t GenericTableCapacity(const ResourcePlan& plan, const ResourceSpecialization& shape,
-                                     std::span<const uint32_t> recorded_tables) {
-	uint32_t                                            recorded = 0;
-	std::set<std::pair<bool, DescriptorBindingKind>> bindings;
-	for (size_t i = 0; i < plan.info.images.size(); ++i) {
-		const auto& view = shape.images[i];
-		if (view.table_capacity == 0u) continue;
-		if (i < recorded_tables.size()) recorded = std::max(recorded, recorded_tables[i]);
-		auto image          = plan.info.images[i];
-		image.numeric_class = view.numeric_class;
-		image.dimension     = view.dimension;
-		image.cube          = view.cube;
-		image.skip_degamma  = view.skip_degamma;
-		if (const auto kind = DescriptorBindingForImage(image)) bindings.emplace(view.skip_degamma, *kind);
-	}
-	const auto floor = ImageTableCapacity(0);
-	auto capacity = recorded < GenericTableCeilingFloor ? std::max(floor, std::bit_ceil(recorded))
-	                                                    : MaxIndirectDescriptorProbes;
-	for (; capacity > floor; capacity /= 2u) {
-		if (shape.images.size() + bindings.size() * uint64_t {capacity} <= GenericTableBudget) return capacity;
-	}
-	return floor;
-}
-
-bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal,
-                          std::span<const uint32_t> recorded_tables) {
+bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal) {
 	const auto refuse = [&](const char* reason) {
 		if (refusal != nullptr) *refusal = reason;
 		return false;
@@ -3063,9 +3058,16 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 	shape = {};
 	shape.buffers.resize(plan.info.buffers.size());
 	for (const auto& buffer: plan.info.buffers) {
-		if (buffer.formatted && (buffer.written || buffer.atomic)) return refuse("formatted_buffer_written");
+		if (buffer.formatted && buffer.atomic) return refuse("formatted_buffer_atomic");
 	}
 	ReadStridesAtRunTime(plan, shape);
+	ReadBufferAddressesAtRunTime(plan, shape);
+	for (uint32_t i = 0; i < plan.info.buffers.size(); ++i) {
+		constexpr auto live_format = RuntimeBufferAddressing | RuntimeBufferFormat;
+		if (plan.info.buffers[i].formatted && plan.info.buffers[i].written &&
+		    (shape.buffers[i].packed_stride & live_format) != live_format)
+			return refuse("formatted_buffer_written");
+	}
 	auto flattened = static_cast<uint32_t>(plan.srt_reads.size());
 	for (const auto& image: plan.info.images) {
 		const bool table = image.source == table_source && table_source != UINT32_MAX;
@@ -3076,14 +3078,9 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 			return refuse("table_image_not_plain_sampled");
 		const auto index = static_cast<uint32_t>(shape.images.size());
 		auto& view = shape.images.emplace_back();
-		if (table) {
-			view.table = 0;
-			view.table_capacity = ImageTableCapacity(0);
-			view.table_entry_mask = plan.descriptor_sources[table_source].indirect_descriptor->table_mask >> 5u;
-			view.skip_degamma = image.skip_degamma;
-		} else if (image.source < plan.descriptor_sources.size() &&
-		           plan.descriptor_sources[image.source].indirect_descriptor &&
-		           GenericHeapSource(plan, image.source)) {
+		if (table || (image.source < plan.descriptor_sources.size() &&
+		              plan.descriptor_sources[image.source].indirect_descriptor &&
+		              GenericHeapSource(plan, image.source))) {
 			view.indirect_root           = index;
 			view.indirect_mapping_offset = flattened;
 			view.heap                    = true;
@@ -3100,7 +3097,12 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 	}
 	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
 		if (shape.images[i].heap) {
-			for (const auto kind: GenericHeapKinds(plan.info.images[i])) {
+			const auto& image = plan.info.images[i];
+			const auto  kinds = image.source == table_source
+			                        ? std::vector<uint32_t> {1u + static_cast<uint32_t>(Prospero::TextureNumericClass::Float) * 2u +
+			                                                 (image.cube ? 1u : 0u)}
+			                        : GenericHeapKinds(image);
+			for (const auto kind: kinds) {
 				auto child          = shape.images[i];
 				child.numeric_class = static_cast<Prospero::TextureNumericClass>((kind - 1u) / 2u);
 				child.cube          = ((kind - 1u) & 1u) != 0u;
@@ -3116,8 +3118,8 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 	}
 	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
 		const auto& resource = plan.info.images[i];
-		if (resource.depth_compare || resource.atomic || shape.images[i].table_capacity != 0u ||
-		    shape.images[i].indirect_search_iterations != 0u || shape.images[i].heap)
+		if (resource.depth_compare || resource.atomic || shape.images[i].indirect_search_iterations != 0u ||
+		    shape.images[i].heap)
 			continue;
 		shape.images[i].indirect_root = i;
 		auto view = shape.images[i];
@@ -3142,9 +3144,21 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 		for (uint32_t sampler = 1; sampler < GenericSelectedSamplers; ++sampler)
 			shape.samplers.push_back({.indirect_root = i});
 	}
-	const auto capacity = GenericTableCapacity(plan, shape, recorded_tables);
-	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
-		if (shape.images[i].table_capacity != 0u) shape.images[i].table_capacity = capacity;
+	return true;
+}
+
+static bool LiveFormattedBindable(const ResourcePlan& plan, uint32_t index, uint32_t packed,
+                                  const ShaderBufferResource& descriptor) {
+	if ((packed & RuntimeBufferFormat) == 0u) return ((descriptor.Base48() | descriptor.GetSize()) & 3u) == 0u;
+	if (descriptor.NumRecords() == 0u) return true;
+	const auto format = Format::GetFormatInfo(descriptor.Format());
+	if (format.type == Format::ComponentType::Unknown) return false;
+	const auto components = FormattedReadComponents(plan, index);
+	for (uint32_t component = 0; component < 4u; ++component) {
+		if ((components & (1u << component)) != 0u &&
+		    Format::ResolveFormattedSource(format, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
+		        Format::FormattedSourceKind::Invalid)
+			return false;
 	}
 	return true;
 }
@@ -3168,16 +3182,6 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 		if (root >= plan.info.images.size()) return false;
 		const auto& image = plan.info.images[root];
 		auto expected = generic.images[i];
-		if (expected.table_capacity != 0u) {
-			const auto& observed = live.images[i];
-			if (observed.table >= snapshot.image_tables.size() || observed.table != expected.table)
-				return false;
-			const auto& table = snapshot.image_tables[observed.table];
-			if (!table || table->slots.size() > expected.table_capacity || table->mapping.size() < 2u) return false;
-			expected.table_capacity       = observed.table_capacity;
-			expected.table_mapping_offset = observed.table_mapping_offset;
-			snapshot.graphics_image_banks[i] = observed.table_mapping_offset;
-		}
 		if (expected.indirect_root == i && expected.indirect_search_iterations == 0u && !expected.heap) {
 			expected.indirect_root = ImageResource::NoIndirectImage;
 			if (live.images[i].numeric_class == Prospero::TextureNumericClass::Uint ||
@@ -3196,6 +3200,12 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 		ShaderBufferResource descriptor;
 		if (!DecodeBufferDescriptor(snapshot.buffers[i], descriptor)) return false;
 		if ((resource.written || resource.atomic) && (!descriptor.Base48() || !descriptor.GetSize())) return false;
+		if ((generic.buffers[i].packed_stride & RuntimeBufferAddressing) != 0u) {
+			if (descriptor.AddTid() || buffer.indirect_root != BufferResource::NoIndirectBuffer ||
+			    (resource.formatted && !LiveFormattedBindable(plan, i, generic.buffers[i].packed_stride, descriptor)))
+				return false;
+			continue;
+		}
 		if (HasRuntimeStride(generic.buffers[i].packed_stride) && ReadsStrideAtRunTime(plan, i, buffer))
 			buffer.packed_stride = RuntimeStrideKey(buffer.packed_stride);
 		if (resource.formatted) {
@@ -3250,8 +3260,7 @@ static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
 	       base.indirect_root == BufferResource::NoIndirectBuffer && base.indirect_resources.empty();
 }
 
-void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization) {
-	if (program.stage != ShaderType::Compute) return;
+static void ReadBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization) {
 	for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
 		auto& buffer = specialization.buffers[i];
 		if (!DirectBufferSlot(program, i, buffer) ||
@@ -3265,6 +3274,10 @@ void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSp
 		const auto format = has_format ? RuntimeBufferFormat : 0u;
 		buffer = {.packed_stride = RuntimeBufferStride | RuntimeBufferAddressing | format};
 	}
+}
+
+void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization) {
+	if (program.stage == ShaderType::Compute) ReadBufferAddressesAtRunTime(program, specialization);
 }
 
 #if defined(ANYPS5_KYTY)
@@ -3728,6 +3741,7 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 	std::vector<uint32_t> table_mappings;
 #if defined(ANYPS5_KYTY)
 	std::vector<uint32_t> deferred_tables;
+	std::vector<uint32_t> deferred_heaps;
 #endif
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 		if (heap_words[i] != UINT32_MAX) AddComputeHeapImage(program, i, heap_words[i], snapshot, specialization);
@@ -3779,6 +3793,11 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 			const auto& indirect = *source->indirect_descriptor;
 			if (indirect.table_array) {
 #if defined(ANYPS5_KYTY)
+				if (!fixed_heap.views.empty()) {
+					AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, i, fixed_heap, {});
+					deferred_heaps.push_back(i);
+					continue;
+				}
 				deferred_tables.push_back(i);
 #else
 				DescriptorValue table;
@@ -3869,6 +3888,16 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		if (banked[i] != 0u) FillComputeBankImage(program, i, snapshot, specialization);
 	}
 #if defined(ANYPS5_KYTY)
+	for (const auto i: deferred_heaps) {
+		const auto&     indirect = *Source(program, program.info.images[i].source)->indirect_descriptor;
+		DescriptorValue table;
+		ImageHeapView   heap_view;
+		DescriptorValue exemplar;
+		if (!WalkedDescriptor(program, indirect.table_source, table) ||
+		    !AcquireImageTableHeap(program, indirect, table, i, observed, snapshot, nullptr, heap_view, exemplar, true))
+			return false;
+		WriteHeapWords(snapshot.flattened_srt, specialization.images[i].indirect_mapping_offset, heap_view);
+	}
 	for (const auto i: deferred_tables) {
 		const auto&     indirect = *Source(program, program.info.images[i].source)->indirect_descriptor;
 		DescriptorValue table;

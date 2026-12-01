@@ -532,8 +532,9 @@ void GenericGraphics() {
 	plan.buffer_vector_access.push_back(1);
 	IR::ResourceSpecialization shape;
 	Check(IR::GenericGraphicsShape(plan, shape) && shape.buffers.size() == 1 &&
-	          shape.buffers.front().packed_stride == IR::RuntimeBufferStride,
-	      "generic graphics: the buffer reads its stride at run time, without bounds in the key");
+	          shape.buffers.front().packed_stride == (IR::RuntimeBufferStride | IR::RuntimeBufferAddressing) &&
+	          !shape.buffers.front().zero_stride_oob && !shape.buffers.front().scalar_empty,
+	      "generic graphics: the buffer reads its stride, swizzle and bounds at run time, without any of them in the key");
 	if (shape.buffers.size() != 1) return;
 	struct Draw {
 		const char* name;
@@ -557,12 +558,27 @@ void GenericGraphics() {
 		Check(LiveBounds(draw.sharp) == (draw.stride & BoundsBits),
 		      std::string("generic graphics: ") + draw.name + " reach the module in the stride word");
 	}
-	IR::ResourceSpecialization swizzled;
-	swizzled.buffers.emplace_back().packed_stride = 16u | (1u << 14u) | IR::StructuredBufferBounds;
-	IR::ResourceSnapshot snapshot;
-	snapshot.buffers.emplace_back().dword_count = 4;
-	Check(!IR::BindGenericGraphics(plan, snapshot, swizzled, shape),
-	      "generic graphics: a buffer whose stride stays fixed keeps its own variant");
+	const auto bind = [&](const Sharp& sharp, uint32_t packed, bool zero_stride_oob) {
+		IR::ResourceSpecialization live;
+		live.buffers.emplace_back().packed_stride = packed;
+		live.buffers.front().zero_stride_oob      = zero_stride_oob;
+		IR::ResourceSnapshot snapshot;
+		auto&                value = snapshot.buffers.emplace_back();
+		value.dword_count          = 4;
+		std::copy(sharp.begin(), sharp.end(), value.dwords.begin());
+		return IR::BindGenericGraphics(plan, snapshot, live, shape);
+	};
+	auto swizzled = MakeSharp(SourceAddress, Records, 0, 16);
+	swizzled[3] |= (1u << 21u);
+	swizzled[1] |= (1u << 31u);
+	Check(bind(swizzled, 16u | (1u << 14u) | (1u << 16u) | IR::StructuredBufferBounds, false),
+	      "generic graphics: a swizzled buffer is served by the module prepared from the code alone");
+	Check(bind(MakeSharp(SourceAddress, Records * 4u, 0, 0), 0u, true),
+	      "generic graphics: a buffer of zero stride without bounds checks is served by the same module");
+	auto lanes = MakeSharp(SourceAddress, Records, 0, 16);
+	lanes[3] |= (1u << 23u);
+	Check(!bind(lanes, 16u | (1u << 20u) | IR::StructuredBufferBounds, false),
+	      "generic graphics: a buffer adding the thread index, which only compute shaders may use, keeps its own variant");
 }
 
 constexpr uint32_t Format16UInt = static_cast<uint32_t>(Prospero::BufferFormat::k16UInt);
