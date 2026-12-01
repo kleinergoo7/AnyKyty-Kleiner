@@ -163,25 +163,10 @@ set(KYTY_GIT_REVISION "${KYTY_UPSTREAM_REVISION}")
 configure_file("${KYTY_DIR}/cmake/kytyGitVersion.h.in" "${KYTY_GENERATED_DIR}/kytyGitVersion.h")
 
 set(kytyPipelineDir "${KYTY_DIR}/graphics/host_gpu/renderer/pipeline")
-set(kytyStorePipelineSources
-    pipelineCache.cpp
-    pipelineLinkedStore.h
-    pipelineManifest.cpp
-    pipelineProgramHash.cpp
-    pipelineSerialization.cpp
-    pipelineShaderModule.cpp
-    pipelineShaderOptions.h
-    pipelineStoreFormat.h
-    pipelineStoreRecord.cpp
-    pipelineStoreTypes.h)
-list(TRANSFORM kytyStorePipelineSources PREPEND "${kytyPipelineDir}/")
-file(GLOB_RECURSE KYTY_SHADER_STORE_SOURCES CONFIGURE_DEPENDS
-    "${KYTY_DIR}/graphics/shader/*.cpp" "${KYTY_DIR}/graphics/shader/*.h" "${KYTY_DIR}/graphics/shader/*.inc")
-list(APPEND KYTY_SHADER_STORE_SOURCES ${kytyStorePipelineSources}
-    "${KYTY_DIR}/graphics/host_gpu/renderer/renderTargetLimits.h")
+include("${KYTY_DIR}/cmake/ShaderStoreSources.cmake")
+kyty_shader_store_sources(KYTY_SHADER_STORE_SOURCES "${KYTY_DIR}")
 file(GLOB_RECURSE kytyStoreCheckSources CONFIGURE_DEPENDS
     "${kytyPipelineDir}/*.cpp" "${kytyPipelineDir}/*.h" "${kytyPipelineDir}/*.inc")
-list(SORT KYTY_SHADER_STORE_SOURCES)
 string(JOIN "\n" kytyShaderStoreList ${KYTY_SHADER_STORE_SOURCES})
 file(CONFIGURE OUTPUT "${KYTY_GENERATED_DIR}/kytyShaderStoreSources.txt" CONTENT "${kytyShaderStoreList}\n")
 add_custom_command(
