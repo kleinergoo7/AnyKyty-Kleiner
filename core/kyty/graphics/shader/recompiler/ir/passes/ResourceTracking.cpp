@@ -758,6 +758,41 @@ private:
 		Value planning_handle;
 	};
 
+	struct HandlePcKey {
+		const Inst* handle = nullptr;
+		uint32_t    pc     = 0;
+		bool        operator==(const HandlePcKey&) const = default;
+	};
+
+	struct HandlePcKeyHash {
+		size_t operator()(const HandlePcKey& key) const noexcept {
+			size_t hash = std::hash<const Inst*> {}(key.handle);
+			hash ^= std::hash<uint32_t> {}(key.pc) + 0x9e3779b9u + (hash << 6u) + (hash >> 2u);
+			return hash;
+		}
+	};
+
+	struct SrtSlotKey {
+		ValueOpcode  opcode      = ValueOpcode::Void;
+		ResourceKind kind        = ResourceKind::None;
+		uint32_t     offset      = 0;
+		uint32_t     num_args    = 0;
+		uint32_t     arg1_u32    = 0;
+		bool         arg1_is_imm = false;
+		bool         operator==(const SrtSlotKey&) const = default;
+	};
+
+	struct SrtSlotKeyHash {
+		size_t operator()(const SrtSlotKey& key) const noexcept {
+			size_t hash = static_cast<size_t>(key.opcode);
+			hash ^= static_cast<size_t>(key.kind) * 0x9e3779b9u + (hash << 6u) + (hash >> 2u);
+			hash ^= size_t {key.offset} + 0x9e3779b9u + (hash << 6u) + (hash >> 2u);
+			hash ^= size_t {key.num_args} + 0x9e3779b9u + (hash << 6u) + (hash >> 2u);
+			hash ^= (size_t {key.arg1_u32} << 1u) + size_t {key.arg1_is_imm} + 0x9e3779b9u + (hash << 6u) + (hash >> 2u);
+			return hash;
+		}
+	};
+
 	struct ScalarReadStep {
 		Value    value;
 		uint32_t use_pc;
@@ -985,11 +1020,9 @@ private:
 
 	void MakeSource(const Inst& handle, uint32_t width, bool sampler, bool sample_adjust,
 	                uint32_t base_reg, DescriptorSource& descriptor, uint32_t pc) {
-		const auto resolved = std::ranges::find_if(m_resolved_handles, [&](const auto& entry) {
-			return entry.handle == &handle && entry.pc == pc;
-		});
-		if (resolved != m_resolved_handles.end()) {
-			descriptor = resolved->source;
+		if (const auto resolved = m_resolved_handle_index.find(HandlePcKey {&handle, pc});
+		    resolved != m_resolved_handle_index.end()) {
+			descriptor = m_resolved_handles[resolved->second].source;
 			return;
 		}
 		if (handle.NumArgs() != width) {
@@ -1010,6 +1043,7 @@ private:
 		    (dword0.U32() & SamplerBorderClampMask) == 0) {
 			descriptor.dwords[3] = Value(0u);
 		}
+		m_resolved_handle_index.emplace(HandlePcKey {&handle, pc}, m_resolved_handles.size());
 		m_resolved_handles.push_back({&handle, pc, descriptor, {}});
 	}
 
@@ -1148,7 +1182,9 @@ private:
 			if (resolved.IsImmediate()) continue;
 			auto* inst = resolved.TryInstruction();
 			if (inst == nullptr) Fail(step.use_pc, "invalid typed planning value");
-			if (!m_srt_visited.insert(inst).second) continue;
+			if (inst->Definition(1) != 0u) continue;
+			inst->SetDefinition(1, 1u);
+			m_srt_visited_list.push_back(inst);
 			uint32_t         memory_index = 0;
 			const auto*      memory       = ScalarReadMemory(*inst, memory_index);
 			const size_t     first_arg    = memory != nullptr ? 1u : 0u;
@@ -1177,114 +1213,196 @@ private:
 	void PlanScalarReads() {
 		m_program.srt_plan_complete = false;
 		m_program.srt_reads.clear();
-		for (auto* block: m_program.blocks) {
-			for (auto& inst: *block) {
-				const auto op = inst.GetOpcode();
-				const auto image = ImageOpcodeInfoOf(op);
-				if (BufferAccessOf(op) == BufferAccess::None &&
-				    AddressOpcodeInfoOf(op).access == AddressAccess::None &&
-				    image.access == ImageAccess::None) continue;
-				const auto flags = inst.Flags<MemoryFlags>();
-				if (flags.index >= m_program.memory_info.size())
-					Fail(flags.pc, "memory metadata index is out of range");
-				if (inst.NumArgs() < (image.needs_sampler ? 2u : 1u))
-					Fail(flags.pc, "memory operation has no resource handle");
-				const auto& memory = m_program.memory_info[flags.index];
-				if ((op == ValueOpcode::LoadAddressU32 && memory.kind == ResourceKind::ScalarBuffer) ||
-				    (op == ValueOpcode::ReadConstBuffer && memory.kind == ResourceKind::ScalarAddress))
-					Fail(flags.pc, "scalar read has incompatible scalar memory metadata");
-				for (uint32_t arg = 0; arg < (image.needs_sampler ? 2u : 1u); ++arg) {
-					const auto* handle = inst.Arg(arg).Resolve().TryInstruction();
-					if (handle == nullptr) continue;
-					const auto kind = handle->GetOpcode();
-					const bool sampler = kind == ValueOpcode::GetSamplerResource;
-					const uint32_t width = kind == ValueOpcode::GetImageResource ? 8u
-					                     : kind == ValueOpcode::GetAddressResource ? 2u
-					                     : kind == ValueOpcode::GetBufferResource || sampler ? 4u : 0u;
-					if (width == 0u) continue;
-					const auto base = width == 2u
-					    ? (memory.kind == ResourceKind::ScalarAddress ? ScalarReadBase(inst) : UINT32_MAX)
-					    : (sampler ? memory.sampler : memory.resource) * 4u;
-					DescriptorSource source;
-					MakeSource(*handle, width, sampler,
-					           sampler && (memory.image_sample_flags & Decoder::ImageSampleFlagAdjust) != 0,
-					           base, source, flags.pc);
-					for (uint32_t word = 0; word < width; ++word)
-						CollectScalarRead(source.dwords[word], flags.pc);
+		{
+			struct SrtVisitedGuard {
+				std::vector<const Inst*>& visited;
+				~SrtVisitedGuard() {
+					for (const auto* inst: visited) inst->SetDefinition(1, 0u);
+					visited.clear();
+				}
+			};
+			SrtVisitedGuard srt_visited_guard {m_srt_visited_list};
+			for (auto* block: m_program.blocks) {
+				for (auto& inst: *block) {
+					const auto op = inst.GetOpcode();
+					const auto image = ImageOpcodeInfoOf(op);
+					if (BufferAccessOf(op) == BufferAccess::None &&
+					    AddressOpcodeInfoOf(op).access == AddressAccess::None &&
+					    image.access == ImageAccess::None) continue;
+					const auto flags = inst.Flags<MemoryFlags>();
+					if (flags.index >= m_program.memory_info.size())
+						Fail(flags.pc, "memory metadata index is out of range");
+					if (inst.NumArgs() < (image.needs_sampler ? 2u : 1u))
+						Fail(flags.pc, "memory operation has no resource handle");
+					const auto& memory = m_program.memory_info[flags.index];
+					if ((op == ValueOpcode::LoadAddressU32 && memory.kind == ResourceKind::ScalarBuffer) ||
+					    (op == ValueOpcode::ReadConstBuffer && memory.kind == ResourceKind::ScalarAddress))
+						Fail(flags.pc, "scalar read has incompatible scalar memory metadata");
+					for (uint32_t arg = 0; arg < (image.needs_sampler ? 2u : 1u); ++arg) {
+						const auto* handle = inst.Arg(arg).Resolve().TryInstruction();
+						if (handle == nullptr) continue;
+						const auto kind = handle->GetOpcode();
+						const bool sampler = kind == ValueOpcode::GetSamplerResource;
+						const uint32_t width = kind == ValueOpcode::GetImageResource ? 8u
+						                     : kind == ValueOpcode::GetAddressResource ? 2u
+						                     : kind == ValueOpcode::GetBufferResource || sampler ? 4u : 0u;
+						if (width == 0u) continue;
+						const auto base = width == 2u
+						    ? (memory.kind == ResourceKind::ScalarAddress ? ScalarReadBase(inst) : UINT32_MAX)
+						    : (sampler ? memory.sampler : memory.resource) * 4u;
+						DescriptorSource source;
+						MakeSource(*handle, width, sampler,
+						           sampler && (memory.image_sample_flags & Decoder::ImageSampleFlagAdjust) != 0,
+						           base, source, flags.pc);
+						for (uint32_t word = 0; word < width; ++word)
+							CollectScalarRead(source.dwords[word], flags.pc);
+					}
+				}
+			}
+			for (auto* block: m_program.blocks) {
+				for (auto& inst: *block) {
+					uint32_t index = 0;
+					if (inst.GetOpcode() == ValueOpcode::LoadAddressU32 &&
+					    ScalarReadMemory(inst, index) != nullptr && inst.Arg(1).Resolve().IsImmediate() &&
+					    ValidateRuntimeValue(m_program, Value(&inst)))
+						CollectScalarRead(Value(&inst), inst.Flags<MemoryFlags>().pc);
 				}
 			}
 		}
-		for (auto* block: m_program.blocks) {
-			for (auto& inst: *block) {
-				uint32_t index = 0;
-				if (inst.GetOpcode() == ValueOpcode::LoadAddressU32 &&
-				    ScalarReadMemory(inst, index) != nullptr && inst.Arg(1).Resolve().IsImmediate() &&
-				    ValidateRuntimeValue(m_program, Value(&inst)))
-					CollectScalarRead(Value(&inst), inst.Flags<MemoryFlags>().pc);
+		struct ScalarReadIndexGuard {
+			std::vector<Inst*>& reads;
+			~ScalarReadIndexGuard() {
+				for (const auto* read: reads) {
+					if (read != nullptr) read->SetDefinition(0, 0u);
+				}
+			}
+		};
+		ScalarReadIndexGuard scalar_read_index_guard {m_scalar_reads};
+		const size_t         read_count = m_scalar_reads.size();
+		for (size_t i = 0; i < read_count; ++i) {
+			m_scalar_reads[i]->SetDefinition(0, static_cast<uint32_t>(i + 1u));
+		}
+		std::vector<std::vector<std::pair<size_t, uint32_t>>> handle_refs(read_count);
+		for (size_t entry_idx = 0; entry_idx < m_resolved_handles.size(); ++entry_idx) {
+			const auto& entry = m_resolved_handles[entry_idx];
+			for (uint32_t word = 0; word < entry.source.dword_count; ++word) {
+				if (const auto* target = entry.source.dwords[word].Resolve().TryInstruction();
+				    target != nullptr && target->Definition(0) != 0u) {
+					handle_refs[target->Definition(0) - 1u].emplace_back(entry_idx, word);
+				}
 			}
 		}
-		for (auto* read: m_scalar_reads) {
-			const auto flags = read->Flags<MemoryFlags>();
-			auto& memory = m_program.memory_info[flags.index];
+		std::vector<std::vector<Value*>> block_refs(read_count);
+		std::vector<Block::iterator>     read_iterators(read_count);
+		std::vector<uint8_t>             read_found(read_count, 0u);
+		for (auto* block: m_program.blocks) {
+			if (const auto* target = block->condition.Resolve().TryInstruction();
+			    target != nullptr && target->Definition(0) != 0u) {
+				block_refs[target->Definition(0) - 1u].push_back(&block->condition);
+			}
+			if (const auto* target = block->indirect_target.Resolve().TryInstruction();
+			    target != nullptr && target->Definition(0) != 0u) {
+				block_refs[target->Definition(0) - 1u].push_back(&block->indirect_target);
+			}
+			for (auto it = block->begin(); it != block->end(); ++it) {
+				if (const uint32_t slot = it->Definition(0); slot != 0u) {
+					read_iterators[slot - 1u] = it;
+					read_found[slot - 1u]     = 1u;
+				}
+			}
+		}
+		std::unordered_map<SrtSlotKey, std::vector<uint32_t>, SrtSlotKeyHash> srt_buckets;
+		for (size_t read_idx = 0; read_idx < read_count; ++read_idx) {
+			auto*      read   = m_scalar_reads[read_idx];
+			const auto flags  = read->Flags<MemoryFlags>();
+			auto&      memory = m_program.memory_info[flags.index];
 			const auto* handle = read->Arg(0).Resolve().TryInstruction();
-			auto resolved = std::ranges::find_if(m_resolved_handles, [&](const auto& entry) {
-				return entry.handle == handle && entry.pc == flags.pc;
-			});
-			EXIT_IF(resolved == m_resolved_handles.end());
+			const auto  resolved_index = m_resolved_handle_index.find(HandlePcKey {handle, flags.pc});
+			EXIT_IF(resolved_index == m_resolved_handle_index.end());
+			auto&    resolved  = m_resolved_handles[resolved_index->second];
 			uint32_t bad_dword = 0;
-			if (!ValidateSource(resolved->source, bad_dword)) continue;
+			if (!ValidateSource(resolved.source, bad_dword)) continue;
 			memory.planning_only = true;
-			uint32_t slot = 0;
-			for (; slot < m_program.srt_reads.size(); ++slot) {
-				const auto* other = m_program.srt_reads[slot].value.Resolve().TryInstruction();
-				if (other->GetOpcode() != read->GetOpcode() ||
-				    m_program.memory_info[other->Flags<MemoryFlags>().index] != memory) continue;
+			bool     arg1_is_imm = false;
+			uint32_t arg1_u32    = 0;
+			if (read->NumArgs() > 1u) {
+				const auto arg1 = read->Arg(1).Resolve();
+				if (arg1.IsImmediate() && arg1.GetType() == Type::U32) {
+					arg1_is_imm = true;
+					arg1_u32    = arg1.U32();
+				}
+			}
+			const SrtSlotKey bucket_key {
+			    .opcode      = read->GetOpcode(),
+			    .kind        = memory.kind,
+			    .offset      = memory.offset,
+			    .num_args    = static_cast<uint32_t>(read->NumArgs()),
+			    .arg1_u32    = arg1_u32,
+			    .arg1_is_imm = arg1_is_imm,
+			};
+			auto&    candidates = srt_buckets[bucket_key];
+			uint32_t slot       = static_cast<uint32_t>(m_program.srt_reads.size());
+			for (const uint32_t candidate: candidates) {
+				const auto* other = m_program.srt_reads[candidate].value.Resolve().TryInstruction();
+				if (m_program.memory_info[other->Flags<MemoryFlags>().index] != memory) continue;
 				const auto* other_handle = other->Arg(0).Resolve().TryInstruction();
-				bool same = true;
-				for (uint32_t word = 0; word < resolved->source.dword_count; ++word)
-					same &= EquivalentValue(m_program, resolved->source.dwords[word], other_handle->Arg(word));
-				for (size_t arg = 1; arg < read->NumArgs(); ++arg)
-					same &= EquivalentValue(m_program, read->Arg(arg), other->Arg(arg));
-				if (same) break;
+				bool        same         = true;
+				for (uint32_t word = 0; word < resolved.source.dword_count; ++word) {
+					if (!EquivalentValue(m_program, resolved.source.dwords[word], other_handle->Arg(word))) {
+						same = false;
+						break;
+					}
+				}
+				if (!same) continue;
+				for (size_t arg = 1; arg < read->NumArgs(); ++arg) {
+					if (!EquivalentValue(m_program, read->Arg(arg), other->Arg(arg))) {
+						same = false;
+						break;
+					}
+				}
+				if (same) {
+					slot = candidate;
+					break;
+				}
 			}
 			const bool keep = slot == m_program.srt_reads.size();
-			if (keep) m_program.srt_reads.push_back({Value(read), slot});
+			if (keep) {
+				candidates.push_back(slot);
+				m_program.srt_reads.push_back({Value(read), slot});
+			}
 			auto* block = read->Parent();
-			auto& list = block->Instructions();
-			const auto where = std::ranges::find_if(list, [&](const Inst& inst) {
-				return &inst == read;
-			});
+			auto& list  = block->Instructions();
+			const auto where = read_found[read_idx] != 0u
+			                       ? read_iterators[read_idx]
+			                       : std::ranges::find_if(list, [&](const Inst& inst) { return &inst == read; });
 			const auto resource = Value(&*block->PrependNewInst(where, ValueOpcode::GetSrtResource));
 			const auto flat = Value(&*block->PrependNewInst(where, ValueOpcode::ReadConst,
 			    {resource, Value(slot)}, read->Flags<uint64_t>()));
 			const auto uses = read->Uses();
 			for (const auto& use: uses) use.user->SetArg(use.operand, flat);
-			for (auto& entry: m_resolved_handles) {
-				for (uint32_t word = 0; word < entry.source.dword_count; ++word)
-					if (entry.source.dwords[word].Resolve() == Value(read))
-						entry.source.dwords[word] = flat;
+			for (const auto [entry_idx, word]: handle_refs[read_idx]) {
+				m_resolved_handles[entry_idx].source.dwords[word] = flat;
 			}
-			for (auto* block: m_program.blocks) {
-				if (block->condition.Resolve() == Value(read)) block->condition = flat;
-				if (block->indirect_target.Resolve() == Value(read)) block->indirect_target = flat;
-			}
+			for (Value* ref: block_refs[read_idx]) *ref = flat;
 			if (keep) {
-				if (resolved->planning_handle.IsEmpty()) {
+				if (resolved.planning_handle.IsEmpty()) {
 					bool unchanged = true;
-					for (uint32_t word = 0; word < resolved->source.dword_count; ++word)
-						unchanged &= handle->Arg(word).Resolve() == resolved->source.dwords[word].Resolve();
-					resolved->planning_handle = read->Arg(0);
+					for (uint32_t word = 0; word < resolved.source.dword_count; ++word)
+						unchanged &= handle->Arg(word).Resolve() == resolved.source.dwords[word].Resolve();
+					resolved.planning_handle = read->Arg(0);
 					if (!unchanged) {
 						auto& retained = m_program.value_storage.emplace_back(handle->GetOpcode());
-						for (uint32_t word = 0; word < resolved->source.dword_count; ++word)
-							retained.SetArg(word, resolved->source.dwords[word]);
-						resolved->planning_handle = Value(&retained);
+						for (uint32_t word = 0; word < resolved.source.dword_count; ++word)
+							retained.SetArg(word, resolved.source.dwords[word]);
+						resolved.planning_handle = Value(&retained);
 					}
 				}
-				read->SetArg(0, resolved->planning_handle);
+				read->SetArg(0, resolved.planning_handle);
 				read->SetParent(nullptr);
 				m_program.value_storage.splice(m_program.value_storage.end(), list, where);
 			} else {
+				read->SetDefinition(0, 0u);
+				m_scalar_reads[read_idx] = nullptr;
 				list.erase(where);
 			}
 		}
@@ -1994,13 +2112,8 @@ private:
 		if (indexed) {
 			read = IndexedMaterialRead(read, active, selector);
 			if (read == nullptr || m_program.stage != ShaderType::Compute ||
-			    (heap && std::ranges::any_of(m_program.blocks, [](const Block* block) {
-				    return std::ranges::any_of(*block, [](const Inst& inst) {
-					    const auto op = inst.GetOpcode();
-					    return ImageOpcodeInfoOf(op).resource_class == ImageResourceClass::Storage ||
-					           AddressOpcodeInfoOf(op).access == AddressAccess::Write;
-				    });
-			    })) || !MakeRuntimeTableSource(*read, material_source)) return false;
+			    (heap && HasStorageImageOrAddressWrite()) || !MakeRuntimeTableSource(*read, material_source))
+				return false;
 			AffineOffset row;
 			if (MatchAffineOffset(read->Arg(1), active, row) && row.stride != 0u) {
 				selector.first_record = static_cast<uint32_t>(row.offset);
@@ -4543,6 +4656,7 @@ private:
 
 	void PlanIndirectDescriptors() {
 		m_loop_proofs.clear();
+		m_has_storage_image_or_address_write.reset();
 		for (auto* block: m_program.blocks) {
 			for (auto& inst: *block) {
 				if ((ImageOpcodeInfoOf(inst.GetOpcode()).access == ImageAccess::None &&
@@ -5857,26 +5971,41 @@ private:
 		return source < m_sources.size() ? &m_sources[source] : nullptr;
 	}
 
-	Program&                                   m_program;
-	const Decoder::Program&                    m_decoded;
-	const CFG::Graph&                          m_native_cfg;
-	ShaderStageInputInfo                       m_input;
-	bool                                       m_runtime_buffer_descriptors = false;
-	bool                                       m_runtime_sampler_descriptors = false;
-	std::vector<Program::ScalarWrite>          m_scalar_writes;
-	std::vector<ResolvedHandle>                m_resolved_handles;
-	std::vector<ScalarReadStep>                m_srt_walk;
-	std::unordered_set<const Inst*>            m_srt_visited;
-	std::vector<MemoryIndexUse>                m_memory_index_uses;
-	std::vector<Inst*>                         m_scalar_reads;
-	ShaderInfo                                 m_info;
-	std::vector<DescriptorSource>              m_sources;
-	std::vector<HandlePatch>                   m_handle_patches;
-	std::vector<std::pair<Inst*, uint32_t>>     m_view_uses;
-	std::vector<MemoryPatch>                   m_memory_patches;
-	std::vector<IndirectDescriptorPlan>             m_indirect_descriptors;
-	std::map<const Inst*, Value>              m_descriptor_values;
-	mutable std::unordered_map<const Inst*, bool>   m_loop_proofs;
+	bool HasStorageImageOrAddressWrite() const {
+		if (!m_has_storage_image_or_address_write) {
+			m_has_storage_image_or_address_write = std::ranges::any_of(m_program.blocks, [](const Block* block) {
+				return std::ranges::any_of(*block, [](const Inst& inst) {
+					const auto op = inst.GetOpcode();
+					return ImageOpcodeInfoOf(op).resource_class == ImageResourceClass::Storage ||
+					       AddressOpcodeInfoOf(op).access == AddressAccess::Write;
+				});
+			});
+		}
+		return *m_has_storage_image_or_address_write;
+	}
+
+	Program&                                                        m_program;
+	const Decoder::Program&                                         m_decoded;
+	const CFG::Graph&                                               m_native_cfg;
+	ShaderStageInputInfo                                            m_input;
+	bool                                                            m_runtime_buffer_descriptors = false;
+	bool                                                            m_runtime_sampler_descriptors = false;
+	std::vector<Program::ScalarWrite>                               m_scalar_writes;
+	std::vector<ResolvedHandle>                                     m_resolved_handles;
+	std::unordered_map<HandlePcKey, size_t, HandlePcKeyHash>        m_resolved_handle_index;
+	std::vector<ScalarReadStep>                                     m_srt_walk;
+	std::vector<const Inst*>                                        m_srt_visited_list;
+	std::vector<MemoryIndexUse>                                     m_memory_index_uses;
+	std::vector<Inst*>                                              m_scalar_reads;
+	ShaderInfo                                                      m_info;
+	std::vector<DescriptorSource>                                   m_sources;
+	std::vector<HandlePatch>                                        m_handle_patches;
+	std::vector<std::pair<Inst*, uint32_t>>                         m_view_uses;
+	std::vector<MemoryPatch>                                        m_memory_patches;
+	std::vector<IndirectDescriptorPlan>                             m_indirect_descriptors;
+	std::map<const Inst*, Value>                                    m_descriptor_values;
+	mutable std::unordered_map<const Inst*, bool>                   m_loop_proofs;
+	mutable std::optional<bool>                                     m_has_storage_image_or_address_write;
 	struct IndirectWriteTable {
 		uint32_t source = 0;
 		uint32_t offset = 0;
