@@ -80,16 +80,16 @@ class StartupGateTests(unittest.TestCase):
         script.chmod(script.stat().st_mode | stat.S_IEXEC)
         return tool
 
-    def run_gate(self, tool, cache, script, *extra):
+    def run_gate(self, tool, cache, *extra):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            code = main(["--tool", str(tool), "--cache", str(cache), "--game-env", str(script), "--work",
+            code = main(["--tool", str(tool), "--cache", str(cache), "--work",
                          str(self.root / "work"), "--lock", str(self.lock), "--min-found", "1000", *extra])
         return code, out.getvalue()
 
     def gate(self, lines, *extra, code=0, sleep=0):
-        cache, script = self.source()
-        return self.run_gate(self.tool(lines, code=code, sleep=sleep), cache, script, *extra)
+        cache, _ = self.source()
+        return self.run_gate(self.tool(lines, code=code, sleep=sleep), cache, *extra)
 
     def test_private_copy_leaves_the_source_alone(self):
         cache, _ = self.source()
@@ -116,17 +116,16 @@ class StartupGateTests(unittest.TestCase):
         self.assertEqual(summary["unresolved_reasons"], {("compute", "traversal_failed"): 1})
         self.assertEqual(summary["startup"], (0, 900, 0, 0, 700, 0, 0, 500, 0))
 
-    def test_passes_without_compilations_with_the_game_environment(self):
+    def test_passes_without_compilations_or_driver_disk_cache(self):
         code, out = self.gate(good())
         self.assertEqual(code, 0, out)
         self.assertIn("startup gate: PASS", out)
         self.assertIn("store stamp 0x1234abcd5678ef01, tool stamp 0x1234abcd5678ef01", out)
         env = dict(line.split("=", 1) for line in (self.root / "work" / "env.txt").read_text().splitlines() if "=" in line)
-        self.assertEqual(env["__GL_SHADER_DISK_CACHE_APP_NAME"], "App")
-        self.assertEqual(env["__GL_SHADER_DISK_CACHE_SKIP_CLEANUP"], "1")
-        self.assertEqual(env["__GL_SHADER_DISK_CACHE_PATH"], str(self.root / "work" / "nvcache"))
+        self.assertEqual(env["__GL_SHADER_DISK_CACHE"], "0")
+        self.assertNotIn("__GL_SHADER_DISK_CACHE_PATH", env)
         self.assertNotIn("DISPLAY", env)
-        self.assertTrue((self.root / "work" / "nvcache" / "GLCache" / "T0.toc").is_file())
+        self.assertFalse((self.root / "work" / "nvcache").exists())
 
     def test_fails_on_a_compilation(self):
         code, out = self.gate([COMPILE.format("graphics"), *good()])
@@ -180,7 +179,7 @@ class StartupGateTests(unittest.TestCase):
 
     def test_refuses_another_stamp(self):
         cache, script = self.source(stamp=STAMP + 1)
-        code, out = self.run_gate(self.tool(good()), cache, script)
+        code, out = self.run_gate(self.tool(good()), cache, "--game-env", str(script))
         self.assertEqual(code, 1)
         self.assertIn("the tool was not built for this store", out)
         self.assertFalse((self.root / "work").exists())

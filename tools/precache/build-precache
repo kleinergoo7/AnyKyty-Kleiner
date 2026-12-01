@@ -3,9 +3,13 @@ set -euo pipefail
 tool=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$tool/../.." && pwd)
 build=$(realpath "${1:-$root/build-kyty}")
-out="$build/precache-tool"
+out=$(realpath -m "${2:-$build/precache-tool}")
 shim="$root/core/libs/prx/libSceAgcDriver/KytyShim"
+configured_root=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$build/CMakeCache.txt")
+test -n "$configured_root" && test "$(realpath "$configured_root")" = "$root" || exit 2
 mkdir -p "$out"
+stage=$(mktemp -d "$out/.build.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
 defs=(-DANYPS5_KYTY=1 -DAPS5_ENABLE_TIMING_LOG=0 -DTRACY_DELAYED_INIT -DTRACY_ENABLE -DTRACY_MANUAL_LIFETIME -DTRACY_NO_CRASH_HANDLER -DTRACY_ON_DEMAND -DXBYAK_NO_EXCEPTION)
 inc=("-I$root/core/libs" "-I$root/3rdparty/zstd/lib" "-I$build/core/libs/prx/libSceAgcDriver/generated" "-I$root/core/kyty" "-I$shim/include" "-I$build/core/kyty/generated")
 for dir in SPIRV-Tools/include Vulkan-Headers/include VulkanMemoryAllocator/include SPIRV-Headers/include fmt/include xxHash xbyak magic_enum/include/magic_enum tracy/public; do
@@ -13,11 +17,12 @@ for dir in SPIRV-Tools/include Vulkan-Headers/include VulkanMemoryAllocator/incl
 done
 objects=()
 for source in "$tool/Precache.cpp" "$tool/ComputeRecipe.cpp" "$shim/src/Config.cpp" "$shim/src/NativeRt.cpp" "$shim/src/Log.cpp"; do
-    object="$out/$(basename "$source" .cpp).o"
+    object="$stage/$(basename "$source" .cpp).o"
     "${CXX:-g++-14}" "${defs[@]}" "${inc[@]}" -O2 -DNDEBUG -std=c++20 -fPIE -c "$source" -o "$object"
     objects+=("$object")
 done
-cp "$build/core/libs/libs/unpatched/libc.prx" "$build/core/libs/libs/unpatched/libkernel.prx" "$out/"
+cp -p "$build/core/libs/libs/unpatched/libc.prx" "$build/core/libs/libs/unpatched/libkernel.prx" \
+    "$build/core/kyty/generated/kytyShaderStoreStamp.h" "$stage/"
 archives=("$build/core/kyty/libkyty_gpu.a")
 if grep -qx 'KYTY_THIN_LTO:BOOL=OFF' "$build/core/kyty/CMakeCache.txt"; then
     archives+=("$build/core/kyty/libzarchive.a")
@@ -25,5 +30,8 @@ if grep -qx 'KYTY_THIN_LTO:BOOL=OFF' "$build/core/kyty/CMakeCache.txt"; then
         archives+=("$build/core/kyty/3rdparty/$lib")
     done
 fi
-"${CXX:-g++-14}" -O2 -Wl,--gc-sections -Wl,--no-as-needed -fPIE -pie "${objects[@]}" '-Wl,-rpath,$ORIGIN' -L"$out" -l:libc.prx "${archives[@]}" -l:libkernel.prx -ldl -lpthread -o "$out/kyty_precache.new"
-mv "$out/kyty_precache.new" "$out/kyty_precache"
+"${CXX:-g++-14}" -O2 -Wl,--gc-sections -Wl,--no-as-needed -fPIE -pie "${objects[@]}" '-Wl,-rpath,$ORIGIN' -L"$stage" -l:libc.prx "${archives[@]}" -l:libkernel.prx -ldl -lpthread -o "$stage/kyty_precache"
+mv -fT -- "$stage/libc.prx" "$out/libc.prx"
+mv -fT -- "$stage/libkernel.prx" "$out/libkernel.prx"
+mv -fT -- "$stage/kytyShaderStoreStamp.h" "$out/kytyShaderStoreStamp.h"
+mv -fT -- "$stage/kyty_precache" "$out/kyty_precache"

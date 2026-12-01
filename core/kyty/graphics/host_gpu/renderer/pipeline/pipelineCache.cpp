@@ -2401,17 +2401,26 @@ void PipelineCache::PostDueDriverCache(bool force) {
 		m_driver_cache_dirty     = false;
 		m_driver_cache_posted    = now;
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
-		m_store.Post([this] { WriteDriverCache(true); });
+		++m_driver_cache_pending;
+		m_store.Post([this] {
+			WriteDriverCache(true);
+			std::lock_guard lock(m_driver_cache_mutex);
+			--m_driver_cache_pending;
+		});
 	}
 }
 
 void PipelineCache::Save() {
 	m_driver_cache_timer = {};
 	m_store.Finish();
+	FlushDriverCache();
+}
+
+void PipelineCache::FlushDriverCache() {
 	bool dirty = false;
 	{
 		std::lock_guard lock(m_driver_cache_mutex);
-		dirty = std::exchange(m_driver_cache_dirty, false);
+		dirty = std::exchange(m_driver_cache_dirty, false) || m_driver_cache_pending != 0;
 	}
 	if (dirty) {
 		WriteDriverCache(false);
@@ -2419,6 +2428,7 @@ void PipelineCache::Save() {
 }
 
 void PipelineCache::WriteDriverCache(bool checkpoint) {
+	std::lock_guard write(m_driver_cache_write_mutex);
 	size_t                     size = 0;
 	vk::Result                 result;
 	std::unique_ptr<uint8_t[]> payload;
