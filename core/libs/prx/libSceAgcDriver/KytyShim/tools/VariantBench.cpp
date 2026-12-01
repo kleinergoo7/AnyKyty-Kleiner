@@ -1567,16 +1567,7 @@ struct Bench {
 	}
 
 	static std::vector<uint8_t> DataImages(const IR::ResourcePlan& plan, const Spec& spec) {
-		const auto           roots = plan.info.images.size();
-		std::vector<uint8_t> data(roots, 0u);
-		for (uint32_t root = 0; root < roots; ++root)
-			data[root] = IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root);
-		for (size_t index = 0; index < spec.images.size(); ++index) {
-			const auto root = index < roots ? static_cast<uint32_t>(index) : spec.images[index].indirect_root;
-			if (root < roots && data[root] != 0u && !IR::ComputeImageViewHeapable(plan, root, spec.images[index]))
-				data[root] = 0u;
-		}
-		return data;
+		return IR::ComputeDataImages(plan, spec);
 	}
 
 	static Spec WithoutDataImages(const IR::ResourcePlan& plan, const Spec& spec) {
@@ -1786,6 +1777,8 @@ struct Bench {
 			uint32_t    unresolved   = 0;
 			bool        materialized = false;
 			Spec        natural;
+			Spec        game_key;
+			bool        game_keyed     = false;
 			uint32_t    chosen_entries = 0;
 			IR::ResourceSnapshot kept;
 			std::vector<Placement> kept_placements;
@@ -1817,6 +1810,11 @@ struct Bench {
 				IR::ResourceSnapshot snapshot;
 				Spec                 attempt;
 				const bool done = IR::MaterializeResources(plan, runtime, snapshot, attempt);
+				auto       game = runtime;
+				game.runtime_compute_buffer_addresses = true;
+				IR::ResourceSnapshot game_snapshot;
+				Spec                 game_attempt;
+				const bool game_done = done && IR::MaterializeResources(plan, game, game_snapshot, game_attempt);
 				t_guest = nullptr;
 				if (g_trace)
 					std::fprintf(stderr, "entries %u materialized %d difference %s\n", entries, done ? 1 : 0,
@@ -1830,6 +1828,8 @@ struct Bench {
 					kept            = snapshot;
 					kept_placements = dispatch.placements;
 					natural      = std::move(attempt);
+					game_key     = std::move(game_attempt);
+					game_keyed   = game_done;
 					unresolved   = dispatch.unresolved;
 					materialized = true;
 					failure.clear();
@@ -1843,16 +1843,19 @@ struct Bench {
 			}
 			if (g_spirv_all && !emitted_all) emitted_all = emit(natural, "all") != 0u;
 			{
-				auto runtime_key  = natural;
-				auto recorded_key = expected;
-				IR::NormalizeComputeRecipe(plan, runtime_key);
-				IR::NormalizeComputeRecipe(plan, recorded_key);
+				const auto& runtime_key  = game_key;
+				auto        recorded_key = expected;
+				std::string refusal;
 				++tally.runtime_keys;
-				if (runtime_key == recorded_key) {
+				if (!game_keyed) {
+					tally.runtime_key_differences[(calls ? "calls " : "") + std::string("run-time key not materialized")]++;
+				} else if (!ResolveManifestSpecialization(*recipe, translated_program->program, plan, recorded_key, refusal)) {
+					tally.runtime_key_differences[(calls ? "calls " : "") + std::string("recorded recipe refused: ") + refusal]++;
+				} else if (runtime_key == recorded_key) {
 					++tally.runtime_keys_agree;
 				} else {
 					const auto difference = DescribeDifference(runtime_key, recorded_key);
-					tally.runtime_key_differences[difference]++;
+					tally.runtime_key_differences[(calls ? "calls " : "") + difference]++;
 					if (g_list) {
 						const bool kept = std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(plan.info.images.size())),
 						                                      [&](uint32_t root) {
