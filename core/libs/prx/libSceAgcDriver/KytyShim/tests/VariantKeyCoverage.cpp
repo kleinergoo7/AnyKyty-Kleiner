@@ -1440,6 +1440,60 @@ int main() {
 		}
 	}
 
+	{
+		IR::ResourcePlan ps_table_plan;
+		ps_table_plan.stage                      = ShaderType::Pixel;
+		ps_table_plan.resource_tracking_complete = true;
+		ps_table_plan.srt_plan_complete          = true;
+		const auto make_imm = [](std::span<const uint32_t> words) {
+			IR::DescriptorSource source;
+			source.dword_count = static_cast<uint32_t>(words.size());
+			for (size_t idx = 0; idx < words.size(); ++idx) source.dwords[idx] = IR::Value(words[idx]);
+			return source;
+		};
+		const auto table_sharp = MakeSharp(TableAddress, 0u, 3u, 32u * 300u);
+		const std::array<uint32_t, 4> sampler_words {0x80000012u, 0u, 0u, 0u};
+		IR::DescriptorSource table_img;
+		table_img.dword_count         = 8u;
+		table_img.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
+		    .table_source = 0u,
+		    .table_offset = 0u,
+		    .table_mask   = 0x7ffffffu << 5u,
+		    .table_array  = true,
+		};
+		ps_table_plan.descriptor_sources.push_back(make_imm(table_sharp));
+		ps_table_plan.descriptor_sources.push_back(std::move(table_img));
+		ps_table_plan.descriptor_sources.push_back(make_imm(sampler_words));
+		IR::ImageResource img;
+		img.source         = 1u;
+		img.resource_class = IR::ImageResourceClass::Sampled;
+		img.read           = true;
+		img.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		ps_table_plan.info.images.push_back(img);
+		IR::SamplerResource smp;
+		smp.source = 2u;
+		ps_table_plan.info.samplers.push_back(smp);
+		ps_table_plan.info.sampled_pairs.push_back({.image = 0u, .sampler = 0u});
+		ps_table_plan.control_flow = {{.condition = IR::Value(0u), .successors = {1u, 2u}}, {.images = {0u}}, {}};
+		IR::CompileSrtWalker(ps_table_plan);
+
+		const std::array<uint32_t, 1> recorded_heap_floor {IR::MaxIndirectDescriptorProbes / 2u};
+		IR::ResourceSpecialization    table_shape;
+		Check(IR::GenericGraphicsShape(ps_table_plan, table_shape, nullptr, recorded_heap_floor) &&
+		          table_shape.images.size() == 1u &&
+		          table_shape.images[0].table_capacity == IR::MaxIndirectDescriptorProbes,
+		      "generic graphics widens table capacity to ceiling when exact variant used image heap floor");
+
+		IR::ResourceSnapshot     inactive_snap;
+		IR::ResourceSpecialization inactive_live;
+		Check(IR::MaterializeGenericGraphics(ps_table_plan, {}, inactive_snap, inactive_live, table_shape) &&
+		          inactive_snap.image_tables.size() == 1u && inactive_snap.image_tables[0] &&
+		          inactive_snap.image_tables[0]->slots.size() == 1u &&
+		          inactive_snap.graphics_image_banks.size() == 1u &&
+		          inactive_snap.graphics_image_banks[0] + 2u <= inactive_snap.flattened_srt.size(),
+		      "generic graphics binds inactive table_array root with empty table fallback");
+	}
+
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);

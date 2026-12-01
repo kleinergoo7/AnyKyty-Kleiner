@@ -3018,13 +3018,34 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 		auto expected = generic.images[i];
 		if (expected.table_capacity != 0u) {
 			const auto& observed = live.images[i];
-			if (observed.table >= snapshot.image_tables.size() || observed.table != expected.table)
-				return false;
-			const auto& table = snapshot.image_tables[observed.table];
-			if (!table || table->slots.size() > expected.table_capacity || table->mapping.size() < 2u) return false;
-			expected.table_capacity       = observed.table_capacity;
-			expected.table_mapping_offset = observed.table_mapping_offset;
-			snapshot.graphics_image_banks[i] = observed.table_mapping_offset;
+			if (observed.table == ImageResource::NoImageTable && observed.table_capacity == 0u &&
+			    observed.indirect_root == ImageResource::NoIndirectImage && !observed.heap) {
+				static const auto empty_table = [] {
+					ImageTableSnapshot table {.slots_id = UINT64_MAX};
+					table.slots.push_back(DescriptorValue {.dword_count = 8u});
+					table.mapping = {1u, 0u};
+					return std::make_shared<const ImageTableSnapshot>(std::move(table));
+				}();
+				if (snapshot.image_tables.size() <= expected.table) snapshot.image_tables.resize(expected.table + 1u);
+				if (!snapshot.image_tables[expected.table]) snapshot.image_tables[expected.table] = empty_table;
+				const auto offset = static_cast<uint32_t>(snapshot.flattened_srt.size());
+				snapshot.flattened_srt.push_back(1u);
+				snapshot.flattened_srt.push_back(0u);
+				snapshot.graphics_image_banks[i] = offset;
+				expected.table                   = observed.table;
+				expected.table_capacity          = 0u;
+				expected.table_mapping_offset    = 0u;
+				expected.table_entry_mask        = 0u;
+				expected.skip_degamma            = observed.skip_degamma;
+			} else {
+				if (observed.table >= snapshot.image_tables.size() || observed.table != expected.table)
+					return false;
+				const auto& table = snapshot.image_tables[observed.table];
+				if (!table || table->slots.size() > expected.table_capacity || table->mapping.size() < 2u) return false;
+				expected.table_capacity          = observed.table_capacity;
+				expected.table_mapping_offset    = observed.table_mapping_offset;
+				snapshot.graphics_image_banks[i] = observed.table_mapping_offset;
+			}
 		}
 		if (expected.indirect_root == i && expected.indirect_search_iterations == 0u && !expected.heap) {
 			expected.indirect_root = ImageResource::NoIndirectImage;
