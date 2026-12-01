@@ -1416,6 +1416,7 @@ if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
     add_test(NAME kyty_shim_rt_stats_cache_isolation COMMAND kyty_shim_generic_compute_replay_tests
             $<TARGET_FILE:agc_frame_replay> --rt-stats-cache)
     set_tests_properties(kyty_shim_rt_stats_cache_isolation PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+            ENVIRONMENT "__GL_SHADER_DISK_CACHE=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_rt_stats_cache_isolation: ok")
 endif()
 add_test_executable(kyty_shim_call_program_replay_tests ${CMAKE_CURRENT_SOURCE_DIR}/CallProgramReplay.cpp
