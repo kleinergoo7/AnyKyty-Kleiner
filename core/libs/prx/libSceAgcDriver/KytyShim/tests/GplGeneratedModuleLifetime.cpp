@@ -493,14 +493,32 @@ int DrawGplGeneratedModuleLifetime() {
 		};
 		for (const auto part: {PipelineLibraryPart::PreRasterization, PipelineLibraryPart::FragmentShader,
 		                       PipelineLibraryPart::VertexInput, PipelineLibraryPart::FragmentOutput}) {
-			const auto capture = CreateGraphicsPipelineLibrary(
+			const bool probed = part == PipelineLibraryPart::PreRasterization || part == PipelineLibraryPart::FragmentShader;
+			const auto on_disk = [&] {
+				return GraphicsPipelineLibraryOnDisk(graphics, rect_pipeline.pipeline_layout, rect_key, rect_stages, part);
+			};
+			const auto file_count = [&] {
+				std::error_code missing;
+				if (!fs::exists(directory, missing)) return size_t {0};
+				return static_cast<size_t>(std::distance(fs::directory_iterator(directory), fs::directory_iterator {}));
+			};
+			const auto before       = file_count();
+			const bool found_before = on_disk();
+			const auto capture      = CreateGraphicsPipelineLibrary(
 			    graphics, rect_pipeline.pipeline_layout, true, rect_key, rect_stages, part, {}, {});
 			Require(static_cast<bool>(capture.pipeline), "could not build a graphics pipeline library");
+			const bool wrote = file_count() > before;
+			Require(capture.restored != wrote, wrote ? "a compiled graphics pipeline library was counted as restored"
+			                                         : "a library created from a binary already on disk was not counted as restored");
+			Require(!probed || found_before != wrote, "the probe before the capture disagrees with the binaries on disk");
 			destroy(capture);
+			Require(on_disk() == probed, probed ? "a captured stage library was not found on disk"
+			                                    : "a state library was probed on disk");
 			const auto restore = CreateGraphicsPipelineLibrary(
 			    graphics, rect_pipeline.pipeline_layout, true, rect_key, rect_stages, part, {},
 			    vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 			Require(static_cast<bool>(restore.pipeline), "could not restore a graphics pipeline library");
+			Require(restore.restored, "a graphics pipeline library restored from its binary was not counted as restored");
 			destroy(restore);
 		}
 		graphics.compute_pipeline_binaries = false;

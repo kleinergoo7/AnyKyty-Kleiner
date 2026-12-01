@@ -1331,7 +1331,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache);
-enum class ComputePipelineCacheMode { Full, Lookup, KnownMiss };
+enum class ComputePipelineCacheMode { Full, Lookup, KnownMiss, Probe };
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache,
                             ComputePipelineCacheMode cache_mode = ComputePipelineCacheMode::Full);
@@ -1342,6 +1342,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                          const ShaderModule& module, vk::PipelineCache cache, vk::Result* lookup_result = nullptr);
 #if defined(ANYPS5_KYTY)
+[[nodiscard]] bool ComputePipelineOnDisk(GraphicContext& graphics, const ShaderModule& module);
 [[nodiscard]] bool PipelineBinariesUsable(const GraphicContext& graphics);
 [[nodiscard]] uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics);
 #endif

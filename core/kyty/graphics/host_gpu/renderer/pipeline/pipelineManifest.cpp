@@ -1201,7 +1201,8 @@ int PipelineCache::KnownProgram(uint64_t program) const {
 	    std::ranges::any_of(state.warm_modules, [&](const ManifestModule& module) { return module.ProgramHash() == program; })) {
 		return 1;
 	}
-	return state.known_code_read ? 0 : -1;
+	if (!state.known_code_read) return -1;
+	return state.known_code.empty() ? ProgramWaitFacts::CodeStoreEmpty : 0;
 }
 #endif
 
@@ -4844,6 +4845,9 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 	const auto  hash     = stage != nullptr ? stage->info.shader_hash : 0u;
 	bool        deferred = false;
 	(void)RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
+		const std::array<const ShaderModule*, 1> used {stage};
+		if (!resumed && !m_graphics.precache_rebuild_vulkan && !StartupStages(used) &&
+		    m_libraries->StageOnDisk(job.key, job.stages, job.native)) return;
 		if (!resumed && !m_graphics.precache_rebuild_vulkan &&
 		    m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
 		if (const auto ticket = state.Admit(stop, stage != nullptr ? stage->spirv_words : 0u, true,
@@ -4905,6 +4909,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	const auto key_hash = static_cast<uint64_t>(GraphicsPipelineKeyHash {}(key));
 	const auto what     = fmt::format("pipeline {:016x}", key_hash);
 	bool cache_hit = false;
+	bool on_disk   = false;
 	bool admitted  = true;
 #if defined(ANYPS5_KYTY)
 	const bool libraries = m_libraries != nullptr && RecordedLibrariesWanted(stages);
@@ -4916,6 +4921,13 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	                              key_hash, what, [&] {
 #if defined(ANYPS5_KYTY)
 		if (!resumed) {
+			if (m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages)) {
+				Pipeline probe;
+				CreateGraphicsPipelineLayout(m_graphics, probe, key, stages);
+				on_disk = GraphicsPipelineWholeOnDisk(m_graphics, probe.pipeline_layout, key, stages);
+				DestroyPreparedPipeline(probe);
+				if (on_disk) return;
+			}
 			cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, GraphicsProbe::Whole);
 			if (cache_hit) return;
 		}
@@ -4942,14 +4954,14 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		state.graphics_promotion.End(key);
 	}
 	const bool created = ran && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
-	if (created) {
+	if (created || on_disk) {
 		if (!stored) StorePipeline(key);
 		pipeline.stored = true;
-		if (!cache_hit) NoteCreatedPipeline(start);
+		if (created && !cache_hit) NoteCreatedPipeline(start);
 	}
 #if defined(ANYPS5_KYTY)
 	const bool release =
-	    created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages)));
+	    on_disk || (created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages))));
 #endif
 	{
 		std::scoped_lock lock(m_async_mutex);
@@ -4977,7 +4989,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	}
 #if defined(ANYPS5_KYTY)
 	if (release) {
-		DestroyPreparedPipeline(pipeline);
+		if (created) DestroyPreparedPipeline(pipeline);
 		MemoryTelemetry::released_pipelines.fetch_add(1, std::memory_order_relaxed);
 	}
 #endif
@@ -4990,9 +5002,11 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	{
 		const auto elapsed = std::chrono::steady_clock::now() - start;
 		std::scoped_lock lock(state.mutex);
-		state.ResolvePipeline(manifest_index, created);
-		if (!created) ManifestLog("[kyty-startup] unresolved_graphics key={:016x} reason=creation_failed", key_hash);
-		if (cache_hit) {
+		state.ResolvePipeline(manifest_index, created || on_disk);
+		if (!created && !on_disk) {
+			ManifestLog("[kyty-startup] unresolved_graphics key={:016x} reason=creation_failed", key_hash);
+		}
+		if (cache_hit || on_disk) {
 			state.pipelines_known++;
 		} else {
 			(created ? state.pipelines : state.pipelines_failed)++;
@@ -5055,10 +5069,19 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	                                   state.checkpoint_predictions.contains(module.info.shader_hash);
 	bool checkpoint_skipped = false;
 	bool cache_hit = false;
+	bool on_disk   = false;
 	bool admitted  = true;
 	bool       deferred = false;
+	[[maybe_unused]] const ShaderModule* const stages[] = {&module};
 	const bool ran   = RunDroppable(state.dropped, from_assets, module.info.shader_hash, 0, what, [&] {
 		if (!resumed && !m_graphics.precache_rebuild_vulkan) {
+#if defined(ANYPS5_KYTY)
+			if ((m_retention == PipelineRetention::ReleaseSaved || !StartupStages(stages)) &&
+			    ComputePipelineOnDisk(m_graphics, module)) {
+				on_disk = true;
+				return;
+			}
+#endif
 			vk::Result lookup_result = vk::Result::eSuccess;
 			cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
 			                                checkpoint_prediction ? &lookup_result : nullptr);
@@ -5101,9 +5124,8 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		NoteCreatedPipeline(start);
 	}
 #if defined(ANYPS5_KYTY)
-	const ShaderModule* const stages[] = {&module};
 	const bool release =
-	    created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages)));
+	    on_disk || (created && (m_retention == PipelineRetention::ReleaseSaved || (cache_hit && !StartupStages(stages))));
 #endif
 	{
 		std::scoped_lock lock(m_async_mutex);
@@ -5132,7 +5154,7 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 	}
 #if defined(ANYPS5_KYTY)
 	if (release) {
-		DestroyPreparedPipeline(pipeline);
+		if (created) DestroyPreparedPipeline(pipeline);
 		MemoryTelemetry::released_pipelines.fetch_add(1, std::memory_order_relaxed);
 	}
 #endif
@@ -5144,8 +5166,8 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		return;
 	}
 	state.compute += created && !cache_hit ? 1u : 0u;
-	state.compute_cached += cache_hit ? 1u : 0u;
-	if (!created) {
+	state.compute_cached += cache_hit || on_disk ? 1u : 0u;
+	if (!created && !on_disk) {
 		++state.compute_failed;
 		ManifestLog("[kyty-startup] unresolved_compute shader={:016x} module={:016x} reason=creation_failed",
 		            module.info.shader_hash, module.id);

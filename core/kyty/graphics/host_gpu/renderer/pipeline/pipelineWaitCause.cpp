@@ -106,6 +106,7 @@ std::string DescribeProgramWait(const ProgramWaitFacts& facts) {
 	if (!facts.recipe_refusal.empty()) return "generic-refused:" + facts.recipe_refusal;
 	if (!facts.other_keys.empty()) return "other-key:" + facts.other_keys;
 	if (facts.known == 0) return "unknown-program";
+	if (facts.known == ProgramWaitFacts::CodeStoreEmpty) return "unknown-program:code-store-empty";
 	if (facts.calls) return "generic-not-prepared:calls";
 	return facts.known < 0 ? "generic-not-prepared:code-store-unread" : "generic-not-prepared:no-recipe";
 }

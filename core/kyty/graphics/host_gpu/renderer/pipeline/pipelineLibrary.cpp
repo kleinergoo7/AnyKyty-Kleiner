@@ -306,8 +306,9 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 		m_done.notify_all();
 		return false;
 	}
-	const auto elapsed = Elapsed(started);
-	if (!cached && built.pipeline &&
+	const auto elapsed  = Elapsed(started);
+	const bool compiled = !cached && !built.restored;
+	if (compiled && built.pipeline &&
 	    (library->part == PipelineLibraryPart::PreRasterization || library->part == PipelineLibraryPart::FragmentShader)) {
 		const bool fragment = library->part == PipelineLibraryPart::FragmentShader;
 		const auto* stage   = library->stages[fragment ? 3 : 0];
@@ -319,7 +320,10 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 		                                                         : "link",
 		                      std::chrono::nanoseconds(elapsed), stage != nullptr ? stage->info.shader_hash : 0u, modules);
 	}
-	switch (mode) {
+	const auto counted = !built.restored                      ? mode
+	                     : mode == BuildMode::RecordedCompile ? BuildMode::RecordedCached
+	                                                          : BuildMode::Cached;
+	switch (counted) {
 		case BuildMode::Compile:
 			m_build_ns[index].fetch_add(elapsed, std::memory_order_relaxed);
 			m_built[index].fetch_add(1, std::memory_order_relaxed);
@@ -345,7 +349,7 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 	}
 	settle.settled = true;
 	m_done.notify_all();
-	if (!cached && built.pipeline) {
+	if (compiled && built.pipeline) {
 		m_cache.CheckpointDriverCache();
 	}
 	return built.pipeline != nullptr;
@@ -607,6 +611,20 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 	return BuildRecorded(library, part_key, compile);
 }
 
+bool PipelineLibraries::StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
+	const bool fragment = stages[3] != nullptr;
+	if (fragment == (stages[0] != nullptr) || key.static_params.patch_control_points != 0 ||
+	    !PipelineBinariesUsable(m_graphics)) {
+		return false;
+	}
+	const auto part   = fragment ? PipelineLibraryPart::FragmentShader : PipelineLibraryPart::PreRasterization;
+	const auto layout = LibraryLayout(part, stages, native);
+	if (layout == nullptr || !GraphicsPipelineLibraryOnDisk(m_graphics, layout, key, stages, part)) return false;
+	m_stage_requested[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+	m_stage_on_disk[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unused) {
 	const auto                                now = std::chrono::steady_clock::now();
 	std::vector<BuiltGraphicsPipelineLibrary> released;
@@ -764,8 +782,9 @@ void PipelineLibraries::LogStats() {
 		std::lock_guard lock(m_mutex);
 		kept = m_recorded_kept;
 	}
-	Log::WriteToConsoleAndLog(fmt::format("[kyty-gpl] stage libraries requested: fs {} pr {}\n",
-	                                      load(m_stage_requested[0]), load(m_stage_requested[1])));
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-gpl] stage libraries requested: fs {} pr {}; on disk, created at their first use: fs {} pr {}\n",
+	    load(m_stage_requested[0]), load(m_stage_requested[1]), load(m_stage_on_disk[0]), load(m_stage_on_disk[1])));
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-gpl] recorded libraries: fs {} pr {} from the driver cache ({:.1f} ms avg); compiled fs {} ({:.1f} ms "
 	    "avg) pr {} ({:.1f} ms avg); kept {} of {}; over the cap {}; linked later {}; from the driver cache at a "

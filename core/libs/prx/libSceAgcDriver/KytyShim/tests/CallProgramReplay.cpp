@@ -285,6 +285,7 @@ int main(int argc, char** argv) {
                 "the leaf called by the seed dispatch did not write its value", seed);
         require(count(seed.log, "compute-sync") == 1 && count(seed.log, "[kyty-gpl] translate ") == 1 &&
                     count(seed.log, " cause=unknown-program variant=") +
+                            count(seed.log, " cause=unknown-program:code-store-empty variant=") +
                             count(seed.log, " cause=generic-not-prepared:code-store-unread variant=") == 2,
                 "the first dispatch of a program never seen must wait once, named as an unknown program", seed);
         require(std::filesystem::is_regular_file(manifest) && recipes() == 1 &&
