@@ -2977,6 +2977,184 @@ void ForEachFrostbiteShaderEntry(const std::vector<std::vector<uint8_t>>& tocs, 
 	}
 }
 
+template <typename Search>
+uint32_t SearchZstdFrames(ZSTD_DCtx* context, std::vector<uint8_t>& frame, std::span<const uint8_t> chunk, Search&& search) {
+	constexpr std::string_view Magic("\x28\xb5\x2f\xfd", 4);
+	constexpr uint64_t         MaxFrame = 64u << 20u;
+	const std::string_view     text(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+	uint32_t                   shaders = 0;
+	for (size_t at = text.find(Magic); at != std::string_view::npos && context != nullptr; at = text.find(Magic, at + 1)) {
+		const auto stored = ZSTD_findFrameCompressedSize(chunk.data() + at, chunk.size() - at);
+		if (ZSTD_isError(stored) != 0) {
+			continue;
+		}
+		const auto size = ZSTD_getFrameContentSize(chunk.data() + at, stored);
+		if (size == ZSTD_CONTENTSIZE_UNKNOWN || size == ZSTD_CONTENTSIZE_ERROR || size > MaxFrame) {
+			continue;
+		}
+		frame.resize(size);
+		const auto done = ZSTD_decompressDCtx(context, frame.data(), frame.size(), chunk.data() + at, stored);
+		if (ZSTD_isError(done) == 0) {
+			shaders += search(std::span<const uint8_t>(frame).first(done));
+			at += stored - 1;
+		}
+	}
+	return shaders;
+}
+
+struct InventorySink {
+	struct Program {
+		uint64_t             hash;
+		uint32_t             words;
+		std::vector<uint8_t> packed;
+	};
+	struct Record {
+		uint64_t             hash;
+		std::vector<uint8_t> bytes;
+	};
+	std::unordered_set<uint64_t> program_hashes;
+	std::unordered_set<uint64_t> record_hashes;
+	std::vector<Program>         programs;
+	std::vector<Record>          records;
+	std::vector<uint8_t>         compressed;
+	bool                         failed = false;
+
+	uint32_t operator()(std::span<const uint8_t> chunk) {
+		const auto found = FindShaderPrograms(chunk, [&](std::span<const uint8_t> program) {
+			const auto hash = XXH3_64bits(program.data(), program.size());
+			if (!program_hashes.insert(hash).second) return;
+			compressed.resize(ZSTD_compressBound(program.size()));
+			const auto size = ZSTD_compress(compressed.data(), compressed.size(), program.data(), program.size(), 3);
+			if (ZSTD_isError(size) != 0 || size > UINT32_MAX) {
+				failed = true;
+				return;
+			}
+			programs.push_back({hash, static_cast<uint32_t>(program.size() / sizeof(uint32_t)),
+			                    std::vector<uint8_t>(compressed.begin(), compressed.begin() + static_cast<std::ptrdiff_t>(size))});
+		});
+		FindShaderCreationRecords(chunk, [&](std::span<const uint8_t> record) {
+			const auto hash = XXH3_64bits(record.data(), record.size());
+			if (record_hashes.insert(hash).second) records.push_back({hash, std::vector<uint8_t>(record.begin(), record.end())});
+		});
+		return found;
+	}
+};
+
+struct RawScanStats {
+	uint64_t bytes          = 0;
+	uint32_t files          = 0;
+	uint32_t raw_files      = 0;
+	uint32_t read_failures  = 0;
+};
+
+uint32_t InventoryThreads(uint32_t requested, size_t tasks) {
+	constexpr uint64_t PerThread = 640ull << 20u;
+	uint32_t           limit     = requested;
+	if (limit == 0) {
+		const auto cpus = std::max(1u, std::thread::hardware_concurrency());
+		limit           = cpus > 4 ? cpus - 4 : 1;
+		std::ifstream meminfo("/proc/meminfo");
+		for (std::string key, unit; meminfo >> key;) {
+			uint64_t kilobytes = 0;
+			meminfo >> kilobytes >> unit;
+			if (key == "MemAvailable:") {
+				limit = std::min<uint32_t>(limit, static_cast<uint32_t>(std::max<uint64_t>(1, kilobytes * 1024 / 2 / PerThread)));
+				break;
+			}
+		}
+	}
+	return static_cast<uint32_t>(std::max<size_t>(1, std::min<size_t>(limit, tasks)));
+}
+
+template <typename Merge>
+RawScanStats ScanRawFiles(std::span<const std::filesystem::path> paths, uint32_t requested_threads, Merge&& merge) {
+	constexpr uint32_t Piece      = 64u << 20u;
+	constexpr uint64_t RangeBytes = 32ull * Piece;
+	struct Task {
+		const std::filesystem::path* path;
+		uint64_t                     begin;
+		uint64_t                     end;
+	};
+	RawScanStats stats;
+	std::vector<Task> tasks;
+	for (const auto& path: paths) {
+		Common::File file;
+		if (!file.Open(path, Common::File::Mode::Read)) {
+			stats.read_failures++;
+			continue;
+		}
+		stats.files++;
+		stats.raw_files++;
+		const auto size = file.Size();
+		for (uint64_t begin = 0; begin < size; begin += RangeBytes) {
+			tasks.push_back({&path, begin, std::min(size, begin + RangeBytes)});
+		}
+	}
+	const auto threads = InventoryThreads(requested_threads, tasks.size());
+	std::fprintf(stderr, "kyty_precache: inventory: %zu files, %zu ranges, %u threads\n", paths.size(), tasks.size(), threads);
+	std::mutex                                  mutex;
+	std::vector<std::unique_ptr<InventorySink>> done(tasks.size());
+	size_t                                      next_merge = 0;
+	std::atomic_size_t                          next_task  = 0;
+	std::atomic_bool                            broken     = false;
+	const auto                                  work       = [&] {
+		std::vector<uint8_t> data;
+		std::vector<uint8_t> frame;
+		const std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> context(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+		for (auto index = next_task++; index < tasks.size() && !broken; index = next_task++) {
+			const auto&  task = tasks[index];
+			auto         sink = std::make_unique<InventorySink>();
+			RawScanStats local;
+			Common::File file;
+			bool         ok = file.Open(*task.path, Common::File::Mode::Read);
+			size_t       kept = 0;
+			if (ok && task.begin != 0) {
+				data.resize(Piece);
+				uint32_t read = 0;
+				ok            = file.Seek(task.begin - Piece);
+				if (ok) file.Read(data.data(), Piece, &read);
+				ok   = ok && read == Piece;
+				kept = Piece;
+			}
+			for (uint64_t at = task.begin; ok && at < task.end;) {
+				const auto size = static_cast<uint32_t>(std::min<uint64_t>(task.end - at, Piece));
+				data.resize(kept + size);
+				uint32_t read = 0;
+				if (at == task.begin && !file.Seek(at)) {
+					ok = false;
+					break;
+				}
+				file.Read(data.data() + kept, size, &read);
+				if (read != size) {
+					ok = false;
+					break;
+				}
+				at += size;
+				local.bytes += size;
+				(*sink)(data);
+				SearchZstdFrames(context.get(), frame, data, *sink);
+				kept = std::min<size_t>(data.size(), Piece);
+				std::memmove(data.data(), data.data() + data.size() - kept, kept);
+			}
+			if (!ok) local.read_failures++;
+			std::scoped_lock lock(mutex);
+			stats.bytes += local.bytes;
+			stats.read_failures += local.read_failures;
+			done[index] = std::move(sink);
+			for (; next_merge < done.size() && done[next_merge] != nullptr; next_merge++) {
+				if (!merge(*done[next_merge])) broken = true;
+				done[next_merge].reset();
+			}
+		}
+	};
+	{
+		std::vector<std::jthread> helpers;
+		for (auto i = threads; i > 1; i--) helpers.emplace_back(work);
+		work();
+	}
+	return stats;
+}
+
 struct ShaderScanStats {
 	uint64_t bytes = 0;
 	uint32_t files = 0;
@@ -2992,7 +3170,8 @@ template <typename Search, typename Stop, typename Known, typename Provided, typ
 ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::stop_token& stop,
                                 Search&& search, Stop&& nothing_missing, Known&& known, Provided&& provided,
                                 Recipe&& recipe, bool exhaustive,
-                                std::span<const std::filesystem::path> images = {}) {
+                                std::span<const std::filesystem::path> images = {},
+                                std::vector<std::filesystem::path>* deferred = nullptr) {
 	constexpr uint32_t SampleFiles = 32;
 	constexpr uint64_t SampleBytes = 256ull << 20u;
 	constexpr uint32_t Piece   = 64u << 20u;
@@ -3014,28 +3193,7 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 	const std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> frames(ZSTD_createDCtx(), &ZSTD_freeDCtx);
 	std::vector<uint8_t>                                       frame;
 	const auto search_frames = [&](std::span<const uint8_t> chunk) {
-		constexpr std::string_view Magic("\x28\xb5\x2f\xfd", 4);
-		constexpr uint64_t         MaxFrame = 64u << 20u;
-		const std::string_view     text(reinterpret_cast<const char*>(chunk.data()), chunk.size());
-		uint32_t                   shaders = 0;
-		for (size_t at = text.find(Magic); at != std::string_view::npos && frames != nullptr;
-		     at        = text.find(Magic, at + 1)) {
-			const auto stored = ZSTD_findFrameCompressedSize(chunk.data() + at, chunk.size() - at);
-			if (ZSTD_isError(stored) != 0) {
-				continue;
-			}
-			const auto size = ZSTD_getFrameContentSize(chunk.data() + at, stored);
-			if (size == ZSTD_CONTENTSIZE_UNKNOWN || size == ZSTD_CONTENTSIZE_ERROR || size > MaxFrame) {
-				continue;
-			}
-			frame.resize(size);
-			const auto done = ZSTD_decompressDCtx(frames.get(), frame.data(), frame.size(), chunk.data() + at, stored);
-			if (ZSTD_isError(done) == 0) {
-				shaders += search(std::span<const uint8_t>(frame).first(done));
-				at += stored - 1;
-			}
-		}
-		return shaders;
+		return SearchZstdFrames(frames.get(), frame, chunk, search);
 	};
 	const auto read_run = [&](Common::File& file, uint64_t from, uint64_t reach, uint64_t quiet,
 	                          uint64_t end, uint32_t piece, uint64_t quiet_after) {
@@ -3104,6 +3262,10 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 		return done == size;
 	};
 	const auto scan_file = [&](const std::filesystem::path& path, bool manifest) {
+		if (!manifest && deferred != nullptr) {
+			deferred->push_back(path);
+			return;
+		}
 		Common::File file;
 		if (!file.Open(path, Common::File::Mode::Read)) {
 			stats.read_failures++;
@@ -3356,6 +3518,9 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 		} else {
 			entries = Common::File::GetDirEntries(folder);
 		}
+		if (exhaustive) {
+			std::ranges::sort(entries, {}, &Common::File::DirEntry::name);
+		}
 		for (const auto& entry: entries) {
 			if (stop.stop_requested() || nothing_missing()) {
 				break;
@@ -3468,33 +3633,30 @@ ShaderScanStats ScanShaderFiles(const std::filesystem::path& root, const std::st
 
 bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std::filesystem::path> images,
                           std::ostream& code_store,
-                          std::ostream& creation_records, std::ostream& shipped_recipes, std::ostream& report) {
+                          std::ostream& creation_records, std::ostream& shipped_recipes, std::ostream& report,
+                          uint32_t threads) {
+	const auto start = std::chrono::steady_clock::now();
 	code_store.write(reinterpret_cast<const char*>(&CodeStoreMagic), sizeof(CodeStoreMagic));
 	std::unordered_set<uint64_t> programs;
 	std::unordered_set<uint64_t> records;
-	std::vector<uint8_t> compressed;
-	const auto search = [&](std::span<const uint8_t> chunk) {
-		const auto found = FindShaderPrograms(chunk, [&](std::span<const uint8_t> program) {
-			const auto hash = XXH3_64bits(program.data(), program.size());
-			if (!programs.insert(hash).second) return;
-			compressed.resize(ZSTD_compressBound(program.size()));
-			const auto size = ZSTD_compress(compressed.data(), compressed.size(), program.data(), program.size(), 3);
-			if (ZSTD_isError(size) != 0 || size > UINT32_MAX) {
-				code_store.setstate(std::ios::failbit);
-				return;
-			}
-			const CodeRecord record {hash, static_cast<uint32_t>(program.size() / sizeof(uint32_t)),
-			                         static_cast<uint32_t>(size)};
+	const auto merge = [&](const InventorySink& sink) {
+		if (sink.failed) {
+			code_store.setstate(std::ios::failbit);
+		}
+		for (const auto& program: sink.programs) {
+			if (!programs.insert(program.hash).second) continue;
+			const CodeRecord record {program.hash, program.words, static_cast<uint32_t>(program.packed.size())};
 			code_store.write(reinterpret_cast<const char*>(&record), sizeof(record));
-			code_store.write(reinterpret_cast<const char*>(compressed.data()), size);
-		});
-		FindShaderCreationRecords(chunk, [&](std::span<const uint8_t> record) {
-			if (records.insert(XXH3_64bits(record.data(), record.size())).second) {
-				creation_records.write(reinterpret_cast<const char*>(record.data()), record.size());
-			}
-		});
-		return found;
+			code_store.write(reinterpret_cast<const char*>(program.packed.data()), static_cast<std::streamsize>(program.packed.size()));
+		}
+		for (const auto& record: sink.records) {
+			if (!records.insert(record.hash).second) continue;
+			creation_records.write(reinterpret_cast<const char*>(record.bytes.data()), static_cast<std::streamsize>(record.bytes.size()));
+		}
+		return static_cast<bool>(code_store) && static_cast<bool>(creation_records);
 	};
+	InventorySink main_sink;
+	const auto search = [&](std::span<const uint8_t> chunk) { return main_sink(chunk); };
 	PipelineManifest packaged;
 	uint32_t packaged_manifests = 0;
 	uint32_t invalid_manifests = 0;
@@ -3520,9 +3682,20 @@ bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std
 		packaged.tessellation_layouts.insert(packaged.tessellation_layouts.end(), loaded.tessellation_layouts.begin(),
 		                                     loaded.tessellation_layouts.end());
 	};
-	const auto found_count = [&] { return programs.size(); };
-	const auto should_stop = [&] { return !code_store || !creation_records; };
-	const auto stats = ScanShaderFiles(root, {}, search, should_stop, found_count, found_count, recipe, true, images);
+	const auto found_count = [&] { return main_sink.programs.size(); };
+	const auto should_stop = [&] { return !code_store || !creation_records || main_sink.failed; };
+	std::vector<std::filesystem::path> raw;
+	auto stats = ScanShaderFiles(root, {}, search, should_stop, found_count, found_count, recipe, true, images, &raw);
+	merge(main_sink);
+	std::sort(raw.begin() + static_cast<std::ptrdiff_t>(std::min(raw.size(), images.size())), raw.end());
+	const auto scanned = ScanRawFiles(raw, threads, merge);
+	stats.bytes += scanned.bytes;
+	stats.files += scanned.files;
+	stats.raw_files += scanned.raw_files;
+	stats.read_failures += scanned.read_failures;
+	std::fprintf(stderr, "kyty_precache: inventory: %.1f s, %.2f GB read\n",
+	             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+	             static_cast<double>(stats.bytes) / 1e9);
 	const auto serialized = SaveManifest(packaged);
 	shipped_recipes.write(reinterpret_cast<const char*>(serialized.data()), serialized.size());
 	report << fmt::format("{{\"shader_programs\":{},\"creation_records\":{},\"files_read\":{},\"bytes_read\":{},"

@@ -7,6 +7,7 @@ import json
 import mmap
 import os
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -70,27 +71,59 @@ def zstd_decoder():
     return decompress
 
 
+def reuse_inventory(args):
+    source = args.reuse_inventory
+    for name in ('shaders.code', 'creation-records.bin'):
+        if not (source / name).is_file() or (source / name).stat().st_size == 0:
+            print(f'precache: {source} has no {name}: not a finished inventory', file=sys.stderr)
+            return None
+    if args.program_recipes:
+        recipes = source / 'compute-recipes.txt'
+        if not recipes.is_file() or not recipes.read_text().startswith('kyty compute recipes 2'):
+            print(f'precache: {source} has no program-keyed compute-recipes.txt', file=sys.stderr)
+            return None
+    args.output.mkdir()
+    for entry in sorted(source.iterdir()):
+        if not entry.is_file() or entry.name.startswith('graphics-'):
+            continue
+        try:
+            os.link(entry, args.output / entry.name)
+        except OSError:
+            shutil.copy2(entry, args.output / entry.name)
+    return [(image, None) for image in (*args.auto_bindings, *(image for image, _ in args.bindings))]
+
+
 def inventory(args, binary):
     images = dict.fromkeys([*args.image, *args.auto_bindings, *(image for image, _ in args.bindings)])
-    scan = subprocess.run([binary, '--inventory', args.assets, args.output, *images])
-    if scan.returncode != 0:
-        return scan.returncode
     tools = Path(__file__).resolve().parents[1]
     store = args.output / 'shaders.code'
-    bindings = list(args.bindings)
-    for number, image in enumerate(args.auto_bindings):
-        mapping = args.output / f'elf-bindings-{number}.map'
-        extract = subprocess.run([sys.executable, tools / 'kyty_elf_shader_bindings.py', image, store, '--output', mapping])
-        if extract.returncode != 0:
-            return extract.returncode
-        bindings.append((image, mapping))
-    command = [sys.executable, tools / 'compute_recipes.py', store, args.output / 'creation-records.bin',
-               '--output', args.output / 'compute-recipes.txt']
-    if args.program_recipes:
-        command.append('--per-program')
-    for image, mapping in bindings:
-        command.extend(('--bindings', image, mapping))
-    recipes = subprocess.run(command)
+    if args.reuse_inventory is not None:
+        if args.graphics_bundle is None:
+            print('precache: --reuse-inventory needs --graphics-bundle', file=sys.stderr)
+            return 64
+        bindings = reuse_inventory(args)
+        if bindings is None:
+            return 66
+        recipes = subprocess.CompletedProcess([], 0)
+    else:
+        jobs = [] if args.jobs is None else [f'--jobs={args.jobs}']
+        scan = subprocess.run([binary, '--inventory', *jobs, args.assets, args.output, *images])
+        if scan.returncode != 0:
+            return scan.returncode
+        bindings = list(args.bindings)
+        for number, image in enumerate(args.auto_bindings):
+            mapping = args.output / f'elf-bindings-{number}.map'
+            extract = subprocess.run([sys.executable, tools / 'kyty_elf_shader_bindings.py', image, store, '--output', mapping])
+            if extract.returncode != 0:
+                return extract.returncode
+            bindings.append((image, mapping))
+        command = [sys.executable, tools / 'compute_recipes.py', store, args.output / 'creation-records.bin',
+                   '--output', args.output / 'compute-recipes.txt']
+        if args.program_recipes:
+            command.append('--per-program')
+        for image, mapping in bindings:
+            command.extend(('--bindings', image, mapping))
+        recipes = subprocess.run(command)
     if recipes.returncode != 0 or args.graphics_bundle is None:
         return recipes.returncode
     graphics = [sys.executable, tools / 'graphics-precache/bundle.py', args.graphics_bundle,
@@ -363,6 +396,10 @@ def main():
     scan.add_argument('--graphics-bundle', type=Path, metavar='ASSET',
                       help='also export shipped shader stage pairs and render-state selections from a readable effect bundle, '
                            'and the graphics stage states for prepare-graphics --effects (code alone, code and effects)')
+    scan.add_argument('--jobs', type=int, metavar='N', help='scan threads (default: logical CPUs minus 4, bounded by available memory)')
+    scan.add_argument('--reuse-inventory', type=Path, metavar='DIR',
+                      help='skip the title scan: link the finished inventory DIR (same executables and options) into the new output '
+                           'directory and only derive the graphics states with --graphics-bundle')
     scan.add_argument('--program-recipes', action='store_true',
                       help='require complete code-store header coverage and emit program-keyed compute recipes')
     select = commands.add_parser('select', help='select shipped compute pass programs for prepare --select')

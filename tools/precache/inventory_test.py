@@ -103,6 +103,57 @@ def run(binary, source):
         assert failed.returncode != 0
         assert (output / 'creation-records.bin').read_bytes() == shader
         program_recipes(binary, wrapper, work, assets, shader)
+        parallel_ranges(binary, wrapper, work, shader)
+
+
+def parallel_ranges(binary, wrapper, work, shader):
+    piece = 64 << 20
+    split = 2 << 30
+    assets = work / 'ranges'
+    assets.mkdir()
+
+    def variant(number):
+        body = bytearray(shader)
+        body[-60:-56] = struct.pack('<I', number)
+        return bytes(body)
+
+    placed = {split - 40: variant(1), piece - 40: variant(2), 1 << 30: variant(3), split + piece + (5 << 20): variant(4)}
+    with (assets / 'wide.bin').open('wb') as stream:
+        for offset, body in sorted(placed.items()):
+            stream.seek(offset)
+            stream.write(body)
+        stream.truncate(split + 3 * piece)
+    (assets / 'small.bin').write_bytes(variant(5) + variant(6))
+    outputs = []
+    for jobs in (1, 4):
+        output = work / f'ranges-{jobs}'
+        subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', assets, output, '--jobs', str(jobs)], check=True)
+        outputs.append(output)
+    counts = json.loads((outputs[0] / 'report.json').read_text())
+    assert counts['shader_programs'] == 6 and counts['creation_records'] == 6, counts
+    assert counts['files_read'] == 2 and counts['raw_files'] == 2, counts
+    assert counts['bytes_read'] == split + 3 * piece + len(variant(1)) * 2, counts
+    for name in ('shaders.code', 'creation-records.bin', 'shipped.kpm', 'report.json'):
+        assert (outputs[0] / name).read_bytes() == (outputs[1] / name).read_bytes(), name
+
+
+def reuse_inventory(binary, wrapper, work, source):
+    missing_assets = work / 'no-such-assets'
+    base = [sys.executable, wrapper, '--binary', binary, 'inventory', missing_assets]
+    refused = subprocess.run([*base, work / 'reuse-none', '--reuse-inventory', source], capture_output=True, text=True)
+    assert refused.returncode == 64 and 'needs --graphics-bundle' in refused.stderr, refused.stderr
+    empty = work / 'empty-inventory'
+    empty.mkdir()
+    refused = subprocess.run([*base, work / 'reuse-empty', '--reuse-inventory', empty, '--graphics-bundle', work / 'no-bundle'],
+                             capture_output=True, text=True)
+    assert refused.returncode == 66 and 'not a finished inventory' in refused.stderr, refused.stderr
+    assert not (work / 'reuse-empty').exists()
+    reused = work / 'reuse-output'
+    failed = subprocess.run([*base, reused, '--reuse-inventory', source, '--program-recipes',
+                             '--graphics-bundle', work / 'no-bundle'], capture_output=True, text=True)
+    assert failed.returncode != 0
+    for name in ('shaders.code', 'creation-records.bin', 'compute-recipes.txt', 'shipped.kpm', 'report.json'):
+        assert (reused / name).read_bytes() == (source / name).read_bytes(), name
 
 
 def program_recipes(binary, wrapper, work, assets, shader):
@@ -121,6 +172,7 @@ def program_recipes(binary, wrapper, work, assets, shader):
     assert marker == 'kyty compute recipes 2' and len(rows) == 1, rows
     digest, *fields = rows[0].split()
     assert fields == ['8', '4', '1', '0', '0', '0', '0'], rows
+    reuse_inventory(binary, wrapper, work, output)
     prepared = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code', recipes],
                               capture_output=True, text=True)
     lines = prepared.stdout.splitlines()
