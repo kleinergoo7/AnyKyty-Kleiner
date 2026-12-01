@@ -1132,6 +1132,8 @@ private:
 	std::vector<DeferredWalker>                            m_deferred_walkers;
 	std::unique_ptr<ShaderRecompiler::IR::SrtWalkerWarmer> m_walker_warmer;
 	size_t RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header);
+	size_t RestoreShaderStore(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t stamp,
+	                          bool& used_index, bool& read_failed, std::string& mismatch_reason);
 	std::shared_ptr<const StoreFile> m_store_file;
 	struct StoreRecord;
 	bool ReadRecord(std::span<const uint8_t> frame, uint64_t offset, StoreRecord& record) const;
@@ -1277,6 +1279,8 @@ std::filesystem::path ShaderStorePath();
 std::filesystem::path PipelineCacheDirectory();
 std::string PipelineCacheTitleStem(const std::string& title);
 uint64_t ShaderStoreBuildStamp();
+std::filesystem::path SelectShaderStorePath(const std::filesystem::path& path, std::span<const uint8_t> header,
+                                            uint64_t current_stamp);
 std::string StoreMismatch(std::span<const uint8_t> bytes, std::span<const uint8_t> header, uint64_t current_stamp);
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp);
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
