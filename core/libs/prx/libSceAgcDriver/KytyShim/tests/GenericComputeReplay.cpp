@@ -760,7 +760,7 @@ int run(const std::filesystem::path& tool, const std::filesystem::path& root) {
     return 0;
 }
 
-enum FormProgram : std::uint32_t { SelectRead, WriteMip, ReadMip, FormProgramCount };
+enum FormProgram : std::uint32_t { SelectRead, WriteMip, ReadMip, AtomicAdd, FormProgramCount };
 
 const std::array<std::vector<std::uint32_t>, FormProgramCount> FormCode{{
     {0x7e020280u, 0x7e040280u, 0x7da8000cu, 0xbf880015u, 0xe0302000u, 0x80010200u, 0xbe94047eu, 0xbf8c3f70u,
@@ -769,6 +769,7 @@ const std::array<std::vector<std::uint32_t>, FormProgramCount> FormCode{{
      0x8002040au, 0xbf810000u},
     {0x7e020280u, 0x7e04020cu, 0x4a06000du, 0xf0241108u, 0x00000300u, 0xbf810000u},
     {0x7e020280u, 0x7e04020cu, 0xf0041f08u, 0x00000400u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002040au, 0xbf810000u},
+    {0x7e020280u, 0x4a080081u, 0xf0443108u, 0x00000400u, 0x34140084u, 0xbf8c3f70u, 0xe0701000u, 0x8002040au, 0xbf810000u},
 }};
 
 std::array<std::uint32_t, 4> bufferWords(std::uint64_t address, std::uint32_t stride, std::uint32_t records,
@@ -804,7 +805,8 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
     constexpr std::uint64_t Materials = GuestBase + 0x7400;
     constexpr std::uint64_t Selected = GuestBase + 0x10000;
     constexpr std::uint64_t Mipped = GuestBase + 0x48000;
-    constexpr std::uint32_t Rows = 8;
+    constexpr std::uint64_t Atomics = GuestBase + 0x60000;
+    constexpr std::uint32_t Rows = 12;
     constexpr std::uint32_t TableEntries = 8;
     constexpr std::uint32_t UintTextures = 4;
     constexpr std::uint32_t SelectedTextures = 6;
@@ -871,6 +873,28 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
     load(five, 4u, 5u);
     load(five, 0u, 6u);
     load(three, 0u, 7u);
+    const Texture counters{Atomics, R32UInt, Image2D, Lanes, 1};
+    const Texture signed_counters{Atomics + 0x1000u, R32SInt, Image2D, Lanes, 1};
+    auto moved_x = counters;
+    moved_x.swizzle = 4u << 3u | 1u << 9u;
+    std::array<std::uint32_t, Lanes> counter_texels{};
+    std::array<std::int32_t, Lanes> signed_texels{};
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        counter_texels[lane] = lane * 0x100u;
+        signed_texels[lane] = -5 * static_cast<std::int32_t>(lane) - 7;
+    }
+    write(memory, counters.address, std::span<const std::uint32_t>(counter_texels));
+    write(memory, signed_counters.address, std::span<const std::int32_t>(signed_texels));
+    const auto add = [&](const Texture& texture, std::uint32_t row) {
+        std::array<std::uint32_t, 16> user{};
+        std::ranges::copy(tsharp(texture), user.begin());
+        std::ranges::copy(bufferWords(Output + std::uint64_t{row} * RowBytes, 0u, RowBytes), user.begin() + 8);
+        steps.push_back({AtomicAdd, user});
+    };
+    add(counters, 8u);
+    add(moved_x, 9u);
+    add(signed_counters, 10u);
+    add(signed_counters, 11u);
     std::vector<std::uint32_t> filled(Rows * RowBytes / 4u, Fill);
     write(memory, Output, std::span<const std::uint32_t>(filled));
     for (std::uint32_t program = 0; program < FormProgramCount; ++program) {
@@ -951,6 +975,12 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
     check(5, "store at mip 4 of five levels", Lanes >> 4u, [](std::uint32_t lane) { return 0x2000u + lane; });
     check(6, "level 0 left untouched by a store at mip 4", Lanes, [](std::uint32_t) { return 0u; });
     check(7, "level 0 left untouched by a store past the last level", Lanes, [](std::uint32_t) { return 0u; });
+    check(8, "Uint atomic add", Lanes, [&](std::uint32_t lane) { return counter_texels[lane]; });
+    check(9, "Uint atomic add through a T# with X in another slot", Lanes,
+          [&](std::uint32_t lane) { return counter_texels[lane] + lane + 1u; });
+    check(10, "Sint atomic add", Lanes, [&](std::uint32_t lane) { return static_cast<std::uint32_t>(signed_texels[lane]); });
+    check(11, "second Sint atomic add", Lanes,
+          [&](std::uint32_t lane) { return static_cast<std::uint32_t>(signed_texels[lane]) + lane + 1u; });
     const auto builds = buildsByShader(result.log);
     std::uint32_t heap_programs = 0;
     for (const auto& [shader, entry]: builds) {
@@ -962,10 +992,10 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
     }
     if (failure.empty() && (builds.size() != FormProgramCount || heap_programs != 2u)) {
         failure = std::to_string(builds.size()) + " programs built, " + std::to_string(heap_programs) +
-                  " of them read the heap; the selected table and the mip reader should read it, the mip writer should not";
+                  " of them read the heap; the selected table and the mip reader should read it, the mip writer and the atomic should not";
     }
     if (failure.empty() && result.log.find("takes the exact path") != std::string::npos) {
-        failure = "an image of the replay left the heap for the exact path";
+        failure = "an image of the replay left the heap or the bank for the exact path";
     }
     if (!failure.empty()) {
         std::cerr << "compute heap form replay files: " << root << '\n';
@@ -974,7 +1004,7 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
         return 1;
     }
     if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) std::filesystem::remove_all(root);
-    std::cout << "kyty_shim_compute_heap_forms: ok (selected table through the heap, storage mips as bank data, "
+    std::cout << "kyty_shim_compute_heap_forms: ok (selected table through the heap, storage mips and atomics as bank data, "
               << builds.size() << " programs, one module each)\n";
     return 0;
 }
