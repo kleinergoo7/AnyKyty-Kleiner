@@ -306,6 +306,10 @@ public:
 	uint32_t         registrations      = 0;
 	uint64_t         tick_accessed_last = 0;
 	size_t           lru_id             = 0;
+	[[nodiscard]] bool HasPendingHtileClear() const noexcept {
+		return pending_htile_clear.load(std::memory_order_acquire);
+	}
+	std::atomic<bool>     pending_htile_clear {false};
 	std::atomic<uint32_t> heap_refs {0};
 	uint64_t         lru_tick           = 0;
 	uint32_t         table_pins         = 0;
