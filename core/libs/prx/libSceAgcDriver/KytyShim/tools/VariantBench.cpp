@@ -1679,6 +1679,7 @@ struct Bench {
 		std::vector<std::tuple<Spec, uint32_t, const ManifestModule*>> every;
 		std::vector<Spec>                                              shared_ready;
 		std::vector<Spec>                                              unreproduced;
+		bool                                                           emitted_all = false;
 		for (const auto* recipe: group.recipes) {
 			++tally.recipes;
 			if (!IR::ResourceSpecializationFits(translated_program->program, recipe->specialization)) {
@@ -1771,6 +1772,7 @@ struct Bench {
 				if (g_list) std::printf("failed %016llx %s\n", static_cast<unsigned long long>(key.program), failure.c_str());
 				continue;
 			}
+			if (g_spirv_all && !emitted_all) emitted_all = emit(natural, "all") != 0u;
 			if (natural == expected) {
 				++tally.exact;
 				tally.outcomes["exact"]++;
@@ -1919,12 +1921,6 @@ struct Bench {
 					}
 				}
 			}
-		}
-		if (g_spirv_all && !spirv_dir.empty()) {
-			Realized first;
-			const auto& [first_base, first_entries, first_recipe] = bases.front();
-			const Mutation original {.family = "base", .target = first_base, .entries = first_entries};
-			if (Realize(plan, stride_at_run_time, original, first)) emit(first.natural, "all");
 		}
 		if (g_trace) {
 			for (const auto& mem: plan.memory_info) {
