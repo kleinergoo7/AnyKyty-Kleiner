@@ -1158,7 +1158,8 @@ private:
 	void FinishStartupIfIdle();
 	void CreateManifestPipeline(uint32_t index, const std::stop_token& stop);
 	void CreateManifestGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
-	                                    bool from_assets, bool stored, const std::stop_token& stop, bool resumed = false);
+	                                    bool from_assets, bool stored, const std::stop_token& stop, bool resumed = false,
+	                                    uint32_t manifest_index = UINT32_MAX);
 	void CreateManifestComputePipeline(const ShaderModule& module, bool from_assets, const std::stop_token& stop,
 	                                   bool resumed = false);
 	static ProgramKey ManifestProgramKey(const ManifestModule& record, bool guest_traversal,
