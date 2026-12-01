@@ -341,8 +341,31 @@ void StorageImagesByData() {
 	          scaled.specialization.images[0].conversion_format == Prospero::BufferFormat::k8UScaled &&
 	          scaled.snapshot.images[0].dwords[0] != 0u,
 	      "a storage format without a host view keeps its conversion in the variant and stays bound");
-	Check(!IR::ComputeBankImage(StoragePlan(StorageTexture(Prospero::BufferFormat::k32UInt), true), 0u),
-	      "an atomic storage image keeps its own form");
+	constexpr uint32_t      MovedX = (4u << 3u) | (1u << 9u);
+	std::vector<Candidates> atomics;
+	for (const auto& [format, swizzle]: {std::pair {Prospero::BufferFormat::k32UInt, SwizzleXyzw},
+	                                     std::pair {Prospero::BufferFormat::k32SInt, MovedX}}) {
+		const auto plan = StoragePlan(StorageTexture(format, swizzle), true);
+		Check(IR::ComputeBankImage(plan, 0u), "an atomic storage image is bound in a bank");
+		auto& result = atomics.emplace_back();
+		result.ok    = IR::MaterializeResources(plan, {}, result.snapshot, result.specialization);
+		const auto& images = result.specialization.images;
+		Check(result.ok && images.size() == 1u && images[0].numeric_class == Prospero::TextureNumericClass::Uint &&
+		          images[0].indirect_root == 0u && images[0].indirect_mapping_offset == IR::RuntimeImageBank &&
+		          result.snapshot.images.size() == 1u && result.snapshot.images[0].dwords[0] != 0u &&
+		          result.snapshot.graphics_image_banks.size() == 1u &&
+		          (result.snapshot.graphics_image_banks[0] & IR::ImageBankArmMask) == 0u,
+		      "an R32 integer atomic image is bound through its only Uint arm");
+	}
+	Check(atomics.size() == 2u && atomics[0].ok && atomics[1].ok && atomics[0].specialization == atomics[1].specialization,
+	      "R32 Uint and Sint atomic images of any swizzle share one variant");
+	const auto other_plan = StoragePlan(StorageTexture(Prospero::BufferFormat::k32Float), true);
+	Candidates other;
+	other.ok = IR::MaterializeResources(other_plan, {}, other.snapshot, other.specialization);
+	Check(other.ok && other.specialization.images.size() == 1u &&
+	          other.specialization.images[0].indirect_mapping_offset != IR::RuntimeImageBank &&
+	          other.snapshot.images[0].dwords[0] != 0u,
+	      "an atomic image of another format takes the exact path and stays bound");
 }
 
 void CandidateOrder(const Plan& program) {
