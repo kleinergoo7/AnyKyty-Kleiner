@@ -72,6 +72,14 @@ public:
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
+	struct AppliedColorClear {
+		uint32_t            level       = 0;
+		uint32_t            first_layer = 0;
+		uint32_t            layer_count = 0;
+		vk::Format          format      = vk::Format::eUndefined;
+		vk::ClearColorValue color {};
+	};
+
 	[[nodiscard]] vk::ImageView FindView(
 	    const ImageViewInfo& view_info,
 	    std::source_location caller = std::source_location::current());
@@ -79,9 +87,11 @@ public:
 	[[nodiscard]] Barriers GetBarriers(vk::ImageLayout                      destination_layout,
 	                                   vk::AccessFlags2                     destination_access,
 	                                   vk::PipelineStageFlags2              destination_stage,
-	                                   std::optional<ImageSubresourceRange> range);
+	                                   std::optional<ImageSubresourceRange> range,
+	                                   bool                                 from_color_clear = false);
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
-	             std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer);
+	             std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer,
+	             bool from_color_clear = false);
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
 	            uint64_t size);
 	void Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
@@ -293,8 +303,10 @@ public:
 	std::vector<std::pair<uint64_t, uint64_t>> untracked_holes;
 	bool             partial_candidate = false;
 	ImageId          depth_id {};
-	uint64_t         write_count        = 0;
-	uint64_t         gpu_write_sequence = 0;
+	uint64_t                       write_count            = 0;
+	uint64_t                       gpu_write_sequence     = 0;
+	uint64_t                       applied_clears_version = 0;
+	std::vector<AppliedColorClear> applied_clears;
 	bool             is_depth_copy      = false;
 	ImageId          depth_copy_source {};
 	uint64_t         depth_copy_writes  = UINT64_MAX;

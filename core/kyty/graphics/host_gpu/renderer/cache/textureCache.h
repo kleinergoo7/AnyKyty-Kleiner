@@ -133,7 +133,7 @@ public:
 	}
 	std::atomic<uint64_t> m_meta_epoch {0};
 	std::atomic<uint64_t> m_surface_meta_insert_epoch {1};
-	void                    ForgetSettledMetadata(uint64_t vaddr, uint64_t size);
+	void                    ForgetSettledMetadata(uint64_t vaddr, uint64_t size, bool force = false);
 	void                    NoteSettledMetadata(GuestRange range);
 	SettledMetadataTracker  m_settled;
 	[[nodiscard]] uint64_t ResolutionEpoch() const { return m_image_set_epoch; }
@@ -142,6 +142,10 @@ public:
 	[[nodiscard]] uint64_t CurrentFrame() const noexcept { return m_gc_tick; }
 	[[nodiscard]] uint64_t SurfaceMetaInsertEpoch() const noexcept {
 		return m_surface_meta_insert_epoch.load(std::memory_order_acquire);
+	}
+	template <typename Function>
+	[[nodiscard]] bool ForEachColorClearChangeSince(uint64_t epoch, Function&& function) const {
+		return m_settled.ForEachForgetSince(epoch, std::forward<Function>(function));
 	}
 	[[nodiscard]] bool     RegistrationsSince(uint64_t address, uint64_t size, uint64_t epoch) {
         return ImageEpochInRegion(address, size) > epoch;
@@ -155,17 +159,55 @@ public:
 		});
 		return overlap;
 	}
+	enum class ColorClearViewError : uint8_t {
+		None,
+		InvalidBlocks,
+		ExceedsSlices,
+	};
+
+	struct ColorClearView {
+		GuestRange          viewed {};
+		uint64_t            slice_size  = 0;
+		uint32_t            mip_size    = 0;
+		uint32_t            image_first = 0;
+		uint32_t            count       = 0;
+		ColorClearViewError error       = ColorClearViewError::None;
+	};
+
+	[[nodiscard]] static ColorClearView ComputeColorClearView(const ImageDesc& desc,
+	                                                          uint32_t         metadata_base_layer);
 	[[nodiscard]] bool IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool storage_dcc);
 	[[nodiscard]] uint64_t ColorClearEpoch() const noexcept { return m_settled.Epoch(); }
-	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc);
-	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc, uint64_t& memo) {
+	[[nodiscard]] bool ColorClearSettled(const ImageDesc&      desc,
+	                                     const ColorClearView* precomputed_view = nullptr);
+	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc, uint64_t& memo,
+	                                     const ColorClearView* precomputed_view = nullptr) {
 		const auto epoch = m_settled.Epoch();
 		if (memo == epoch) return true;
-		const bool settled = ColorClearSettled(desc);
+		const bool settled = ColorClearSettled(desc, precomputed_view);
 		if (settled && m_settled.Epoch() == epoch) memo = epoch;
 		return settled;
 	}
-	[[nodiscard]] bool ColorClearApplied(ImageId id, const ImageDesc& desc);
+	enum class ColorClearFailReason : uint8_t {
+		None,
+		HotPages,
+		GpuOwned,
+		KeyMiss,
+		NotApplied,
+		BufMod,
+		NotGpu,
+		VerDiff,
+		GpuEpoch,
+		Backing,
+		ReadFail,
+		MetaMismatch,
+	};
+	[[nodiscard]] bool ColorClearApplied(ImageId id, const ImageDesc& desc, bool* settled_out = nullptr,
+	                                     ColorClearFailReason* fail_out = nullptr,
+	                                     const ColorClearView* precomputed_view = nullptr,
+	                                     const uint64_t*       expected_serial  = nullptr,
+	                                     bool*                 fast_cpu_out     = nullptr,
+	                                     uint8_t*              fast_fail_out    = nullptr);
 	void NoteMetadataWrite(uint64_t vaddr, uint64_t size) {
 		DropPendingMetaClears(vaddr, size);
 		if (m_settled.MaybeSettled(vaddr, size)) {
@@ -220,12 +262,14 @@ private:
 	};
 	struct ColorClearMemo {
 		ColorClearKey key {};
-		uint64_t clear_epoch = 0, cpu_epoch = 0, gpu_epoch = 0, mapping = 0, writes = 0;
+		uint64_t clear_epoch = 0, cpu_epoch = 0, gpu_epoch = 0, mapping = 0;
 		uint64_t viewed_stamp = 0, image_stamp = 0, content_version = 0;
 		bool settled = false, applied_clear = false, sole_backing = false, viewed_sole = false, has_stamps = false;
 		std::vector<uint8_t> codes;
 	};
 	using ColorClearMemos = std::array<ColorClearMemo, 65536>;
+	[[nodiscard]] bool ColorClearEpochKept(uint64_t memo_clear_epoch, uint64_t clear_epoch,
+	                                       GuestRange viewed) const;
 	std::unique_ptr<ColorClearMemos> m_clear_memos = std::make_unique<ColorClearMemos>();
 	struct DetileCopy {
 		uint64_t serial, destination, source, size, cpu_epoch, mapping, image_set, registration, writes;
@@ -469,10 +513,11 @@ private:
 		vk::ClearValue clear;
 	};
 	void ClearImageLayers(CommandBuffer& command, ImageId id, vk::Format format,
-	                      const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs) KYTY_REQUIRES(m_lock);
+	                      const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs,
+	                      bool preserve_clear_content = false) KYTY_REQUIRES(m_lock);
 	vk::Rect2D BeginColorRendering(Image& image, vk::Format format, uint32_t level,
 	                               uint32_t layer, uint32_t layers, const vk::ClearValue* clear,
-	                               const CommandRecorder& command);
+	                               const CommandRecorder& command, bool from_color_clear = false);
 	void RefreshCopySource(ImageId id) KYTY_REQUIRES(m_lock);
 	void MaterializeHtileClear(ImageId id, uint32_t first = 0, uint32_t count = UINT32_MAX)
 	    KYTY_REQUIRES(m_lock);
