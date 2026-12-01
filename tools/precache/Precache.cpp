@@ -35,6 +35,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -294,8 +295,15 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 }
 
 int PrepareComputeRecipe(const char* signatures);
+int WidenComputeRecipeImages(const char* signatures, const char* output, std::string_view from_capacity);
 
 int PrecacheMain(int argc, char** argv) {
+	if (argc > 1 && std::strcmp(argv[1], "--widen-compute-image-slots") == 0) {
+		if (argc == 5) return WidenComputeRecipeImages(argv[2], argv[3], argv[4]);
+		std::fputs("usage: kyty_precache --widen-compute-image-slots <signatures.kpm> <new-output.kpm> <source-capacity>\n",
+		           stderr);
+		return 64;
+	}
 	if (argc > 1 && std::strcmp(argv[1], "--inventory") == 0) {
 		if (argc >= 4) return InventoryShaders(argv[2], argv[3], {argv + 4, static_cast<size_t>(argc - 4)});
 		std::fprintf(stderr, "usage: kyty_precache --inventory <assets-directory> <new-output-directory> [image ...]\n");

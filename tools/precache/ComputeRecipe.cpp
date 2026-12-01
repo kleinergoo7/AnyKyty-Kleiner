@@ -9,9 +9,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <charconv>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
+#include <string_view>
 
 using namespace Libs::Graphics;
 
@@ -28,6 +31,78 @@ struct DispatchMode {
 constexpr std::array DispatchModes {DispatchMode {false, false}, DispatchMode {true, false},
                                     DispatchMode {true, true}};
 
+bool PredictDenseComputeImages(ManifestModule& module, uint32_t capacity) {
+	if (module.stage != ShaderType::Compute) return false;
+	auto& images = module.specialization.images;
+	const size_t children = capacity - 1u;
+	size_t insertion = images.size();
+	bool found = false;
+	ResourceSpecialization::Image padding;
+
+	for (size_t root = 0; root < images.size(); ++root) {
+		const auto& view = images[root];
+		if (view.indirect_root != root || view.heap || view.table_capacity != 0u ||
+		    view.indirect_search_iterations != 0u || view.indirect_mapping_offset == IR::RuntimeImageBank) {
+			continue;
+		}
+		auto child = view;
+		child.indirect_mapping_offset = 0;
+		const auto first = std::find(images.begin() + root + 1, images.end(), child);
+		if (first == images.end() || static_cast<size_t>(images.end() - first) < children ||
+		    !std::all_of(first, first + children, [&](const auto& candidate) { return candidate == child; }) ||
+		    std::ranges::count(images, root, &ResourceSpecialization::Image::indirect_root) != capacity) {
+			continue;
+		}
+		if (found) return false;
+		found = true;
+		insertion = static_cast<size_t>(first - images.begin()) + children;
+		padding = child;
+	}
+	if (!found || std::ranges::any_of(images, [&](const auto& view) {
+		    return view.indirect_root != IR::ImageResource::NoIndirectImage && view.indirect_root >= insertion;
+	    })) {
+		return false;
+	}
+	images.insert(images.begin() + insertion, capacity, padding);
+	return true;
+}
+
+}
+
+int WidenComputeRecipeImages(const char* signatures, const char* output, std::string_view from_capacity) {
+	uint32_t capacity = 0;
+	const auto parsed = std::from_chars(from_capacity.data(), from_capacity.data() + from_capacity.size(), capacity);
+	if (parsed.ec != std::errc {} || parsed.ptr != from_capacity.data() + from_capacity.size() ||
+	    capacity < 2u || capacity > IR::MaxIndirectDescriptorProbes / 2u || !std::has_single_bit(capacity)) {
+		std::fputs("source image capacity must be a power of two between 2 and half the probe limit\n", stderr);
+		return 64;
+	}
+	std::ifstream file(signatures, std::ios::binary);
+	const std::vector<uint8_t> bytes {std::istreambuf_iterator<char>(file), {}};
+	PipelineManifest input;
+	uint32_t skipped = 0;
+	if (!LoadManifest(bytes, input, &skipped) || skipped != 0u) {
+		std::fprintf(stderr, "could not read all compute signatures from %s\n", signatures);
+		return 65;
+	}
+	PipelineManifest predictions;
+	for (auto& module: input.modules) {
+		if (PredictDenseComputeImages(module, capacity)) predictions.modules.push_back(std::move(module));
+	}
+	if (predictions.modules.empty()) return 66;
+	const auto manifest = SaveManifest(predictions);
+	auto* destination = std::fopen(output, "wbx");
+	if (destination == nullptr) {
+		std::perror(output);
+		return 74;
+	}
+	const bool written = std::fwrite(manifest.data(), 1, manifest.size(), destination) == manifest.size();
+	const bool closed = std::fclose(destination) == 0;
+	if (!written || !closed) {
+		std::remove(output);
+		return 74;
+	}
+	return 0;
 }
 
 int PrepareComputeRecipe(const char* signatures) {
