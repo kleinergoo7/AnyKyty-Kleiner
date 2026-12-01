@@ -863,6 +863,7 @@ void PresentLayers(Libs::Graphics::Presenter& presenter, Libs::Graphics::Present
     }
     noticeOnScreen = noticeInFrame;
     if (noticeOnScreen) nextRepeat = Clock::now() + RepeatAfter;
+    if (!previous && gameImageShown) Libs::Graphics::MarkGameRunning();
     if (guestImage) LibcRunReportFramePresented_nid_no_patch();
 }
 

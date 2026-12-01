@@ -929,6 +929,8 @@ private:
 #if defined(ANYPS5_KYTY)
 		uint64_t                              hash = 0;
 		std::chrono::steady_clock::time_point hash_since;
+		const char*                           what = nullptr;
+		const char*                           why  = nullptr;
 #endif
 	};
 	class GuestClockHold {
@@ -972,6 +974,8 @@ private:
 		const StallScope* scope;
 		uint64_t hash;
 		std::chrono::steady_clock::time_point since;
+		const char* what;
+		const char* why;
 	};
 	std::vector<ShaderWait> m_shader_waits;
 	struct StallStats {
