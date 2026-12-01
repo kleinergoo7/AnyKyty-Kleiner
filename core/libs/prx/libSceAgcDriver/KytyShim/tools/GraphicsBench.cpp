@@ -15,6 +15,7 @@
 #include <set>
 #include <regex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -391,12 +392,14 @@ int main(int argc, char** argv) {
 	generic_of.resize(all.modules.size(), ManifestNoStage);
 
 	std::vector<int8_t>             accepted(all.modules.size(), -1);
+	std::vector<std::string>        refusal_of(all.modules.size());
 	std::map<std::string, uint32_t> refusal_counts;
 	for (uint32_t i = 0; i < all.modules.size(); ++i) {
 		const auto& module = all.modules[i];
 		if (!Graphics(module.stage) || !module.generic_graphics) continue;
 		const auto reason = Refusal(module, code);
 		accepted[i]       = reason.empty() ? 1 : 0;
+		refusal_of[i]     = reason;
 		refusal_counts[reason.empty() ? "accepted" : reason]++;
 	}
 	const auto generic_stage = [&](uint32_t index) {
@@ -547,6 +550,69 @@ int main(int argc, char** argv) {
 	std::printf("startup libraries ahead: %u generic or mixed pipelines need %zu pre-rasterization and %zu fragment "
 	            "shader libraries (layout counted per stage set, an upper bound)\n",
 	            wanting, pre_rasterization.size(), fragment_shader.size());
+	{
+		using Raster   = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, uint32_t, bool, bool, uint32_t>;
+		using Fragment = std::tuple<uint32_t, uint32_t, bool, bool>;
+		std::set<Raster>                                                                raster, raster_exact;
+		std::set<Fragment>                                                              fragment, fragment_exact;
+		std::unordered_set<uint64_t>                                                    vertex_programs, pixel_programs;
+		std::unordered_set<uint32_t>                                                    vertex_modules, pixel_modules;
+		std::map<std::string, std::pair<std::set<uint32_t>, std::set<uint32_t>>>       exact_causes;
+		std::unordered_set<GraphicsPipelineKey, PipelineCache::GraphicsPipelineKeyHash> whole;
+		uint32_t                                                                        library_pipelines = 0;
+		const auto exact_cause = [&](uint32_t stage) -> std::string {
+			const auto generic = generic_of[stage];
+			if (generic == ManifestNoStage) return "no generic record";
+			if (accepted[generic] == 1) return "generic accepted, exact kept by its recorded pipeline";
+			return "generic refused: " + refusal_of[generic];
+		};
+		for (const auto& pipeline: all.pipelines) {
+			if (!prepared.contains(ManifestPipelineIdentity(pipeline))) continue;
+			const auto vertex = pipeline.stages[0];
+			const auto pixel  = pipeline.stages[3];
+			if (vertex == ManifestNoStage || !Graphics(all.modules[vertex].stage)) continue;
+			GraphicsPipelineKey key {};
+			const auto          stages = modules_of(pipeline, key);
+			if (!RecordedLibrariesWanted(stages)) {
+				whole.insert(key);
+				continue;
+			}
+			++library_pipelines;
+			const auto& params = pipeline.key.static_params;
+			const Raster pr {pipeline.stages[0], pipeline.stages[1], pipeline.stages[2], params.negative_one_to_one,
+			                 params.depth_clip_enable, params.patch_control_points, params.merged_hull,
+			                 params.provoking_vtx_last, static_cast<uint32_t>(params.polygon_mode)};
+			raster.insert(pr);
+			bool exact_raster = false;
+			for (size_t slot = 0; slot < 3; ++slot) {
+				const auto stage = pipeline.stages[slot];
+				if (stage == ManifestNoStage || all.modules[stage].generic_graphics) continue;
+				exact_raster = true;
+				exact_causes[exact_cause(stage)].first.insert(stage);
+			}
+			if (exact_raster) raster_exact.insert(pr);
+			vertex_programs.insert(all.modules[vertex].ProgramHash());
+			vertex_modules.insert(vertex);
+			if (pixel == ManifestNoStage) continue;
+			const Fragment fs {pixel, params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable};
+			fragment.insert(fs);
+			if (!all.modules[pixel].generic_graphics) {
+				fragment_exact.insert(fs);
+				exact_causes[exact_cause(pixel)].second.insert(pixel);
+			}
+			pixel_programs.insert(all.modules[pixel].ProgramHash());
+			pixel_modules.insert(pixel);
+		}
+		std::printf("libraries keyed as the runtime keys them (the stage modules of the part, which fix its layout, and "
+		            "the part's static state): %u generic or mixed pipelines need pr %zu (%zu with an exact stage) and "
+		            "fs %zu (%zu with an exact pixel stage); %zu vertex or mesh modules of %zu programs, %zu pixel modules "
+		            "of %zu programs; plus %zu exact pipelines built whole\n",
+		            library_pipelines, raster.size(), raster_exact.size(), fragment.size(), fragment_exact.size(),
+		            vertex_modules.size(), vertex_programs.size(), pixel_modules.size(), pixel_programs.size(), whole.size());
+		std::printf("exact stage modules in those libraries, by cause (vertex or mesh, pixel):\n");
+		for (const auto& [cause, modules]: exact_causes)
+			std::printf("  %-70s %zu %zu\n", cause.c_str(), modules.first.size(), modules.second.size());
+	}
 	for (const auto& path: sessions) {
 		PipelineManifest loaded;
 		if (!LoadManifest(ReadAll(path.c_str()), loaded)) {

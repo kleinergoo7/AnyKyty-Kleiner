@@ -144,6 +144,11 @@ bool IsRecordTableSource(const EmitterState& state, uint32_t source) {
 	return indirect && indirect->pointer_table && indirect->pointer_table->buffer;
 }
 
+bool IsDirectHeapImage(const EmitterState& state, const IR::ImageResource& image) {
+	return image.heap && image.source < state.program.descriptor_sources.size() &&
+	       !state.program.descriptor_sources[image.source].indirect_descriptor.has_value();
+}
+
 bool IsImageTableArraySource(const EmitterState& state, uint32_t source) {
 	if (source >= state.program.descriptor_sources.size()) return false;
 	const auto& indirect = state.program.descriptor_sources[source].indirect_descriptor;
@@ -233,7 +238,7 @@ void EmitMemoryBindings(EmitterState& state) {
 				bounds.structured = flag(IR::StructuredBufferBounds, spv::OpINotEqual);
 				if ((buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u) {
 					bounds.swizzle = flag(1u << 14u, spv::OpINotEqual);
-					bounds.add_tid = flag(1u << 20u, spv::OpINotEqual);
+					if (state.program.stage == ShaderType::Compute) bounds.add_tid = flag(1u << 20u, spv::OpINotEqual);
 					bounds.index_stride = EmitBitFieldUExtract(state, word, ConstantU32(state, 16), ConstantU32(state, 2));
 				}
 				const auto raw = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word,

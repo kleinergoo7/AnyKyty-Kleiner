@@ -493,7 +493,17 @@ ImageHeap::Shape& ImageHeap::FindShape(uint64_t step, uint64_t first, uint32_t p
 	return *shape;
 }
 
-ImageHeap::Shape& ImageHeap::ListShape(uint32_t profile) {
+ImageHeap::Shape& ImageHeap::ListShape(uint32_t profile, std::span<const uint32_t> fixed) {
+	if (!fixed.empty()) {
+		auto& shape = m_fixed_list_shapes[profile];
+		if (shape == nullptr) {
+			shape = std::make_unique<Shape>(Shape {.profile = profile});
+			shape->kind_keys.assign(fixed.begin(), fixed.end());
+			shape->kinds.assign(fixed.size(), DescriptorValue {.dword_count = 8u});
+			shape->fixed = true;
+		}
+		return *shape;
+	}
 	auto& shape = m_list_shapes[profile];
 	if (shape == nullptr) shape = std::make_unique<Shape>(Shape {.profile = profile});
 	return *shape;
@@ -788,7 +798,8 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		}
 	}
 	const auto profile = Profile(table != nullptr ? *list.root : IR::ImageHeapResource(*list.root, 0u), table != nullptr);
-	auto&      shape   = ListShape(profile);
+	auto&      shape   = ListShape(profile, table != nullptr ? std::span<const uint32_t> {} : list.fixed_kinds);
+	if (shape.fixed && !std::ranges::equal(shape.kind_keys, list.fixed_kinds)) return false;
 	const ListKey key {list.owner, list.resource};
 	const auto    slots = first + (count == 0 ? 0 : (count - 1u) * step + 1u) + 1u;
 	std::vector<ListKey> victims;
@@ -796,16 +807,31 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		return false;
 	}
 	m_scratch.assign(slots, 0u);
-	bool complete = true;
+	bool       complete = true;
+	const auto touched  = shape.fixed ? ReadStamp(std::chrono::steady_clock::now()) : 0u;
+	bool       unparked = false;
 	for (size_t index = 0; index < count; ++index) {
 		auto       value = table != nullptr ? table->slots[table->mapping[index + 1u]] : list.values[index];
 		const auto kind  = table != nullptr ? IR::ImageTableHeapKind(m_profiles[profile], value)
 		                                    : IR::ImageHeapKind(m_profiles[profile], value);
-		if (kind == 0u) continue;
-		const auto element = InternList(shape, kind, {.value = value, .profile = m_key_profiles[profile]});
+		if (kind == 0u || (shape.fixed && std::ranges::find(shape.kind_keys, kind) == shape.kind_keys.end())) continue;
+		const Key element_key {.value = value, .profile = m_key_profiles[profile]};
+		if (shape.fixed) {
+			if (const auto found = m_index.find(element_key); found != m_index.end() && m_elements[found->second].parked) {
+				m_elements[found->second].parked = false;
+				++m_read_stats.unparked;
+				Mark(found->second, State::Stale);
+				unparked = true;
+			}
+		}
+		const auto element = InternList(shape, kind, element_key);
 		if (table != nullptr && element == 0u) {
 			complete = false;
 			break;
+		}
+		if (shape.fixed && (element & ElementMask) != 0u) {
+			auto& held_element = m_elements[element & ElementMask];
+			held_element.since = std::max(held_element.since, touched);
 		}
 		m_scratch[first + index * step] = element;
 	}
@@ -851,6 +877,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	result = {.slots      = held.buffer->BufferDeviceAddress(),
 	          .slot_count = static_cast<uint32_t>(slots - 1u),
 	          .kinds      = shape.kinds};
+	if (unparked) Repoint();
 	return true;
 }
 
@@ -2402,7 +2429,7 @@ void ImageHeap::Report() {
 	if (m_frame < m_stats.reported + ReportFrames) return;
 	m_stats.reported = m_frame;
 	if (m_stats.reads + m_stats.discoveries + m_stats.fills + m_stats.late + m_stats.null_misses +
-	        m_stats.fallback_reads == 0u) {
+	        m_stats.fallback_reads + m_heap_stats.allocations == 0u) {
 		return;
 	}
 	std::fprintf(stderr,

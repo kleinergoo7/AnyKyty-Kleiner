@@ -92,33 +92,6 @@ struct PipelineCacheTestAccess {
 		return cache.WaitGraphicsPipeline(lock, key, until);
 	}
 	static void StopAsync(PipelineCache& cache) { cache.StopAsyncPipelines(); }
-	struct FallbackAfterWait {
-		bool waited    = false;
-		bool pending   = false;
-		bool known     = false;
-		bool in_flight = false;
-	};
-	static FallbackAfterWait WaitForFallback(PipelineCache& cache, uint64_t hash, bool started, bool with_module)
-	    KYTY_NO_THREAD_SAFETY_ANALYSIS {
-		PipelineCache::ProgramKey key {.stage = ShaderType::Compute, .hash = hash};
-		ShaderRecompiler::IR::ResourceSpecialization shape;
-		shape.images.emplace_back();
-		cache.LockPrograms();
-		auto& program            = cache.m_program_cache[key];
-		program.fallback_known   = true;
-		program.fallback_pending = shape;
-		if (with_module) program.modules.emplace_back();
-		cache.m_in_flight.emplace(key, started ? std::nullopt : std::optional<std::stop_source>(std::in_place));
-		FallbackAfterWait after;
-		after.waited    = cache.WaitForCompile(key);
-		after.pending   = program.fallback_pending.has_value();
-		after.known     = program.fallback_known;
-		after.in_flight = cache.m_in_flight.contains(key);
-		cache.m_in_flight.erase(key);
-		cache.m_program_cache.erase(key);
-		cache.UnlockPrograms();
-		return after;
-	}
 	static bool CompileGraphics(PipelineCache& cache, PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                            const std::array<const ShaderModule*, 4>& stages) {
 		return cache.CompileGraphicsPipeline(pipeline, key, stages);
@@ -220,6 +193,14 @@ void Check(bool condition, const std::string& what) {
 
 void Require(bool condition, const std::string& what) {
 	if (!condition) throw std::runtime_error(what);
+}
+
+bool WaitForGuestRelease(PipelineCache& cache, uint32_t& done, uint32_t& total, bool& paused) {
+	const auto deadline = std::chrono::steady_clock::now() + Woken;
+	while (!cache.WaitForStartupManifest(250ms, done, total, paused)) {
+		if (std::chrono::steady_clock::now() >= deadline) return false;
+	}
+	return true;
 }
 
 double ThreadCpuMs() {
@@ -581,6 +562,53 @@ std::future<ComputeWait> WaitCompute(PipelineCache& cache, const Module& module)
 	});
 }
 
+struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
+	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
+		return false;
+	}
+};
+
+std::atomic<uint64_t> g_compile_defect_hash;
+
+void PrecookedDispatchDoesNotWait(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	NoImageHeap heap;
+	Module cooked(graphics, code, 0xa5c0010u);
+	Module missing(graphics, SizedComputeShader(2), 0xa5c0011u);
+	cooked.module.info.shader_hash = 0xa5c0010u;
+	missing.module.info.shader_hash = 0xa5c0011u;
+	graphics.report_compute_compile_defect = [](uint64_t hash) noexcept {
+		g_compile_defect_hash.store(hash, std::memory_order_relaxed);
+	};
+	{
+		PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+		Access::QueueStartupCompute(cache, cooked.module);
+		Access::StartStartupJobs(cache);
+		const auto deadline = std::chrono::steady_clock::now() + Woken;
+		while (!Access::ComputeReady(cache, cooked.module.id) && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(1ms);
+		}
+		Require(Access::ComputeReady(cache, cooked.module.id), "the precooked program did not load at startup");
+		Check(g_compile_defect_hash.load() == 0, "startup reported a compute compile defect");
+		uint32_t done = 0, total = 0;
+		bool paused = false;
+		Require(WaitForGuestRelease(cache, done, total, paused), "startup did not release the guest");
+		const auto entered = ComputeEntered();
+		SetGate(false);
+		auto dispatch = WaitCompute(cache, cooked);
+		const bool ready = dispatch.wait_for(Woken) == std::future_status::ready;
+		SetGate(true);
+		Require(ready, "a dispatch of a precooked program waited for compilation");
+		Check(dispatch.get().pipeline != nullptr && ComputeEntered() == entered,
+		      "a dispatch of a precooked program did not use the precooked pipeline");
+		Check(g_compile_defect_hash.load() == 0, "a precooked dispatch reported a compute compile defect");
+		Check(cache.GetComputePipeline(missing.input) != nullptr, "the missing program did not recover by compiling");
+		Check(g_compile_defect_hash.load() == missing.module.info.shader_hash,
+		      "the post-startup compile did not report its program hash");
+	}
+	graphics.guest_pipelines_started.store(false, std::memory_order_relaxed);
+	graphics.report_compute_compile_defect = nullptr;
+}
+
 struct GraphicsWait {
 	bool   finished = false;
 	double cpu_ms   = 0.0;
@@ -695,22 +723,6 @@ void GraphicsWaitWokenAtTheEnd(PipelineCache& cache) {
 	const auto ready_from = std::chrono::steady_clock::now();
 	Check(Access::WaitGraphics(cache, key, ready_from + Woken) && std::chrono::steady_clock::now() - ready_from < 1s,
 	      "a timed graphics wait on a finished pipeline slept");
-}
-
-void BackgroundFallbackNeverWaited(PipelineCache& cache) {
-	const auto cancelled = Access::WaitForFallback(cache, 0xfa11b0001u, false, false);
-	Check(!cancelled.waited && !cancelled.in_flight, "the queued fallback of a program without module was not cancelled");
-	Check(!cancelled.pending && !cancelled.known,
-	      "a cancelled fallback was still recorded as queued, so it would never be queued again");
-	auto running = std::async(std::launch::async, [&] { return Access::WaitForFallback(cache, 0xfa11b0002u, true, true); });
-	Require(running.wait_for(Woken) == std::future_status::ready,
-	        "a dispatch of a program with a module waited for its fallback compiled in the background");
-	const auto served = running.get();
-	Check(!served.waited && served.in_flight && served.pending && served.known,
-	      "a dispatch served by its natural variant cancelled or waited for the background fallback");
-	const auto queued = Access::WaitForFallback(cache, 0xfa11b0003u, false, true);
-	Check(!queued.waited && queued.in_flight && queued.pending,
-	      "a dispatch served by its natural variant cancelled the queued fallback");
 }
 
 void StopWakesEveryWait(PipelineCache& cache, GraphicContext& graphics, const std::vector<uint32_t>& code) {
@@ -845,12 +857,6 @@ private:
 		const vk::ShaderModuleCreateInfo info {.codeSize = code.size() * sizeof(uint32_t), .pCode = code.data()};
 		Require(graphics.device.createShaderModule(&info, nullptr, &module.module) == vk::Result::eSuccess,
 		        "could not create a graphics shader module");
-	}
-};
-
-struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
-	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
-		return false;
 	}
 };
 
@@ -1064,7 +1070,7 @@ void StartupJobsYieldToTheTitle(GraphicContext& graphics, const std::vector<uint
 	uint32_t   done = 0, total = 0;
 	bool       paused   = false;
 	const auto released = std::chrono::steady_clock::now();
-	Check(cache.WaitForStartupManifest(250ms, done, total, paused), "the title waited for the startup jobs");
+	Check(WaitForGuestRelease(cache, done, total, paused), "the title waited for the startup jobs");
 	const auto release_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - released).count();
 	Check(release_ms < 100.0, "the title waited " + std::to_string(release_ms) + " ms for the startup jobs");
 	Check(total == count && done == 0, "the startup jobs were not all pending when the title started");
@@ -1169,7 +1175,7 @@ void StartupLoadsPassTheCompiles(GraphicContext& graphics) {
 	Access::StartStartupJobs(cache);
 	uint32_t done = 0, total = 0;
 	bool     paused = false;
-	Check(cache.WaitForStartupManifest(250ms, done, total, paused) && total == count,
+	Check(WaitForGuestRelease(cache, done, total, paused) && total == count,
 	      "the title waited for the startup jobs");
 	const auto loaded = [&] {
 		return static_cast<uint32_t>(std::ranges::count_if(hits, [&](const auto& module) {
@@ -1424,6 +1430,7 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = GatedCreateComputePipelines;
 	g_create_graphics_pipelines = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = GatedCreateGraphicsPipelines;
+	PrecookedDispatchDoesNotWait(graphics, code);
 	{
 		NoImageHeap   heap;
 		const Module foreground(graphics, code, 0xa5c0003u);
@@ -1432,7 +1439,6 @@ int Run(GraphicContext& graphics) {
 		TranslateBeforeWorkerAdmission(cache);
 		ComputeWaitWokenByWorker(cache, graphics, code);
 		GraphicsWaitWokenAtTheEnd(cache);
-		BackgroundFallbackNeverWaited(cache);
 		StopWakesEveryWait(cache, graphics, code);
 		SaveDriverCache(cache, graphics);
 		CancelForegroundCompile(cache, foreground);

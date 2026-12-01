@@ -90,8 +90,7 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
                                   ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                                   std::span<const ResourceSpecialization* const> known = {});
 
-bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal = nullptr,
-                          std::span<const uint32_t> recorded_tables = {});
+bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal = nullptr);
 bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runtime, ResourceSnapshot& snapshot,
                                 ResourceSpecialization& live, const ResourceSpecialization& generic);
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
@@ -200,9 +199,9 @@ ComputeServeChoice ServeComputeDispatch(const ResourcePlan& program, std::span<c
                                         uint32_t push_data_cursor, const ComputeModuleProbe* probe = nullptr);
 bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization);
 bool ComputeFallbackFirst(const ResourcePlan& program, const ResourceSpecialization& specialization);
-bool FallbackRoomExceeded(const ResourcePlan& program, const ResourceSpecialization& fallback,
-                          const ResourceSpecialization& natural);
 std::vector<uint32_t> GenericHeapKinds(const ImageResource& image);
+bool ComputeHeapImage(const ResourcePlan& plan, uint32_t index);
+bool ComputeBankImage(const ResourcePlan& plan, uint32_t index);
 bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> buffers, const ResourceSnapshot& snapshot,
                         std::span<uint32_t> shader_data);
 

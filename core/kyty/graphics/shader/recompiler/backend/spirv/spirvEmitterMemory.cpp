@@ -167,7 +167,7 @@ uint32_t BufferByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 	if ((packed & IR::RuntimeBufferAddressing) != 0u) {
 		const auto binding = state.program.info.buffers[mem.resource].descriptor_index;
 		auto& bounds = state.memory_bounds[binding];
-		index = EmitAddU32(state, index, RuntimeBufferLane(state, bounds));
+		if (bounds.add_tid != 0u) index = EmitAddU32(state, index, RuntimeBufferLane(state, bounds));
 		return RuntimeBufferAddress(state, bounds, index, ctx.Arg(inst, 2), ctx.Arg(inst, 3), mem.offset,
 		                            state.memory_strides[binding]);
 	}
@@ -902,7 +902,8 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	    EmitUMax32(state, stride, ConstantU32(state, 1u)));
 	auto index = ctx.Arg(inst, 1);
 	auto in_bounds = payload_in_bounds;
-	if ((buffer.packed_stride & (IR::RuntimeBufferAddressing | (1u << 20u))) != 0u) {
+	if ((buffer.packed_stride & (1u << 20u)) != 0u ||
+	    ((buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u && state.memory_bounds[binding].add_tid != 0u)) {
 		const auto original = index;
 		const auto lane = (buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u
 		    ? RuntimeBufferLane(state, state.memory_bounds[binding]) : BufferLane(state);

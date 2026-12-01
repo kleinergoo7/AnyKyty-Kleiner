@@ -24,7 +24,8 @@ NULL_NOTICES = {
     "bindless table texture bound as null image",
     "view that would replace the bound depth target bound as null image",
 }
-FAILURE_KEYS = ("skipped", "null_images")
+FAILURE_KEYS = {"skipped": "skipped", "null_images": "null_images", "defects": "compute_compile_defects"}
+FAILURE_KINDS = {"null_images": "null-image", "defects": "compute-compile"}
 
 
 class SchemaError(ValueError):
@@ -121,6 +122,8 @@ def validate(line, meta):
             raise SchemaError(f"{key} is not an object of numbers")
     for key in ("stalls", "skipped", "fallbacks", "null_images"):
         check_list(line, key)
+    if "defects" in line:
+        check_list(line, "defects")
     if line.get("partial"):
         if "open_op" in line and not isinstance(line["open_op"], dict):
             raise SchemaError("open_op is not an object")
@@ -206,6 +209,8 @@ def normalize_failures(directory, meta, lines):
     legacy = not meta.get("render_failure_accounting")
     cancelled = shutdown_tail(directory, lines) if legacy and any(line["skipped"] for line in lines) else set()
     for line in lines:
+        line.setdefault("defects", [])
+        line.setdefault("defects_more", 0)
         if legacy:
             if "generic_served" in line["counts"]:
                 line["counts"]["generic_attempted"] = line["counts"].pop("generic_served")
@@ -224,7 +229,7 @@ def normalize_failures(directory, meta, lines):
                 if item["n"] > duplicate:
                     line["null_images"].append({**item, "n": item["n"] - duplicate})
             line["fallbacks"] = fallbacks
-        for key in FAILURE_KEYS:
+        for key in ("skipped", "null_images"):
             for item in line[key]:
                 item["status"] = "failure"
                 item.setdefault("format", item.get("detail", "n/a" if key == "skipped" else "unavailable"))
@@ -238,17 +243,18 @@ def failure_summary(frames):
     failure_frames = []
     for line in frames:
         has_failure = False
-        for key in FAILURE_KEYS:
+        for key, count_key in FAILURE_KEYS.items():
             shown = 0
-            for item in line[key]:
-                kind = item["op"] if key == "skipped" else "null-image"
-                counts[kind, item["cause"], item.get("format", item.get("detail", "n/a"))] += item["n"]
+            for item in line.get(key, []):
+                kind = FAILURE_KINDS.get(key, item["op"])
+                format_ = item["shader"] if key == "defects" else item.get("format", item.get("detail", "n/a"))
+                counts[kind, item["cause"], format_] += item["n"]
                 shown += item["n"]
-            total = max(shown + line[f"{key}_more"], line["counts"].get(key, 0))
+            total = max(shown + line.get(f"{key}_more", 0), line["counts"].get(count_key, 0))
             has_failure |= total > 0
             if total > shown:
-                kind = "skip" if key == "skipped" else "null-image"
-                counts[kind, "detail-unavailable", "n/a" if key == "skipped" else "unavailable"] += total - shown
+                kind = FAILURE_KINDS.get(key, "skip")
+                counts[kind, "detail-unavailable", "unavailable" if key == "null_images" else "n/a"] += total - shown
         if has_failure:
             failure_frames.append(line["frame"])
     return {"total": counts.total(), "causes": [
@@ -329,11 +335,11 @@ def headline(line):
         total = sum(submits.values())
         parts.append(f"{total} submits (" + ", ".join(f"{n} {why}" for why, n in list(submits.items())[:3]) + ")")
     for key, name in (("skipped", "skipped operations failed"), ("fallbacks", "served by a fallback"),
-                      ("null_images", "null image binds failed")):
+                      ("null_images", "null image binds failed"), ("defects", "compute compiles after startup")):
         items = line.get(key) or []
         total = sum(item["n"] for item in items) + line.get(f"{key}_more", 0)
         if key in FAILURE_KEYS:
-            total = max(total, line["counts"].get(key, 0))
+            total = max(total, line["counts"].get(FAILURE_KEYS[key], 0))
         if total:
             detail = ""
             if items:
@@ -421,7 +427,7 @@ def summarize(meta, lines):
                 into = gpu_top.setdefault(f"{op['op']} {op['shader']}", [0.0, 0])
                 into[0] += op["ms"]
                 into[1] += op["n"]
-    events = {"stalls": 0, "stall_ms": 0.0, "skipped": 0, "fallbacks": 0, "null_images": 0}
+    events = {"stalls": 0, "stall_ms": 0.0, "skipped": 0, "fallbacks": 0, "null_images": 0, "defects": 0}
     causes = {}
     shaders = {}
     for line in frames:
@@ -439,10 +445,13 @@ def summarize(meta, lines):
             entry["slots"] += op["slots"]
     failures, failure_frames = failure_summary(frames)
     events["null_images"] = sum(row["count"] for row in failures["causes"] if row["kind"] == "null-image")
-    events["skipped"] = failures["total"] - events["null_images"]
-    for key in ("fallbacks", *FAILURE_KEYS):
-        if key in count_totals:
-            count_totals[key] = events[key]
+    events["defects"] = sum(row["count"] for row in failures["causes"] if row["kind"] == "compute-compile")
+    events["skipped"] = failures["total"] - events["null_images"] - events["defects"]
+    for key, count_key in (("fallbacks", "fallbacks"), *FAILURE_KEYS.items()):
+        if count_key in count_totals:
+            count_totals[count_key] = events[key]
+    defect_programs = sorted({row["format"] for row in failures["causes"]
+                              if row["kind"] == "compute-compile" and row["cause"] != "detail-unavailable"})
     compiles = {"background": 0, "driver_ms": 0.0, "words": 0}
     game = {"submits": 0, "flips": 0, "flip_wait_ms": 0.0, "max_flips_behind": 0}
     memory = {}
@@ -489,6 +498,7 @@ def summarize(meta, lines):
             "skipped": line["skipped"][:5],
             "fallbacks": line["fallbacks"][:5],
             "null_images": line["null_images"][:5],
+            "defects": line.get("defects", [])[:5],
         })
     over = sum(1 for value in deviations if value > TOLERANCE)
     rendering_status = "failed" if failure_frames else (
@@ -534,6 +544,7 @@ def summarize(meta, lines):
         "stage_shares": shares,
         "events": events,
         "failures": failures,
+        "compute_compile_defects": {"count": events["defects"], "programs": defect_programs},
         "top_causes": [[name, count] for name, count in sorted(causes.items(), key=lambda item: -item[1])[:20]],
         "costliest_shaders": [[name, round(entry["us"] / 1000, 3), entry["times"], entry["slots"]]
                               for name, entry in sorted(shaders.items(), key=lambda item: -item[1]["us"])[:20]],
@@ -630,7 +641,8 @@ def report(summary, drawer, run):
     status = summary["rendering"]["status"]
     if status == "failed":
         events = summary["events"]
-        out.append(f"rendering: failed ({events['skipped']} skipped operations, {events['null_images']} null images); "
+        defects = f", {events['defects']} compute compiles after startup" if events["defects"] else ""
+        out.append(f"rendering: failed ({events['skipped']} skipped operations, {events['null_images']} null images{defects}); "
                    "FPS does not demonstrate a rendering improvement")
     elif status == "unverified":
         out.append("rendering: unverified (no presented frames with all rendering-failure counters)")
@@ -667,6 +679,12 @@ def report(summary, drawer, run):
     counts = summary["totals"]["counts"]
     out.append("counts: " + ", ".join(f"{key} {value}" for key, value in counts.items()))
     events = summary["events"]
+    defects = summary["compute_compile_defects"]
+    if defects["count"]:
+        programs = defects["programs"]
+        listed = ", ".join(programs[:10]) + (f" and {len(programs) - 10} more" if len(programs) > 10 else "")
+        out.append(f"DEFECT: {defects['count']} compute pipeline compiles after startup"
+                   + (f", programs {listed}" if programs else ", programs unavailable"))
     for failure in summary["failures"]["causes"]:
         out.append(f"  failure x{failure['count']}: {failure['kind']} | {failure['cause']} | {failure['format']}")
     out.append(f"blocking compiles {events['stalls']} ({events['stall_ms']} ms), "

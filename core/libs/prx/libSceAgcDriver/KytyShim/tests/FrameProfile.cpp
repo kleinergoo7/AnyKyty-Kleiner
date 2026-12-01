@@ -132,6 +132,9 @@ int main(int argc, char** argv) {
 		if (frame == 0) {
 			Profile::Event(Profile::EventKind::Stall, Profile::OpKind::Dispatch, 0x55, 0x66, 12.5,
 			               "compute-wait generic-unbound:cs");
+			Profile::Count(Counter::ComputeCompileDefects);
+			Profile::Tally(Profile::EventKind::Defect, Profile::OpKind::Dispatch, 0xaa,
+			               "DEFECT: compute pipeline compiled after startup");
 			for (int skip = 0; skip < 2; ++skip) {
 				Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoPipeline, 0x77);
 			}

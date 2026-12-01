@@ -147,6 +147,43 @@ class SyntheticRuns(unittest.TestCase):
                     self.assertEqual(summary["rendering"], {"status": "failed", "failure_frames": [1]})
                     self.assertEqual(summary["events"][key], 2)
 
+    def test_compute_compile_defects_fail_the_verdict_with_their_programs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cause = "DEFECT: compute pipeline compiled after startup"
+            lines = [META, frame(1, 10.0, {"dispatch": 10.0}), frame(2, 10.0, {"dispatch": 10.0}),
+                     frame(3, 10.0, {"dispatch": 10.0})]
+            lines[1]["defects"] = [{"op": "dispatch", "shader": "00000000000000aa", "cause": cause, "n": 2},
+                                   {"op": "dispatch", "shader": "00000000000000bb", "cause": cause, "n": 1}]
+            lines[1]["defects_more"] = 0
+            lines[3]["defects"] = [{"op": "dispatch", "shader": "00000000000000aa", "cause": cause, "n": 1}]
+            lines[3]["defects_more"] = 1
+            write(directory, lines)
+            result = run_tool(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads((Path(directory) / "summary.json").read_text())
+            self.assertEqual(summary["rendering"], {"status": "failed", "failure_frames": [1, 3]})
+            self.assertEqual(summary["events"]["defects"], 5)
+            self.assertEqual(summary["events"]["skipped"], 0)
+            self.assertEqual(summary["compute_compile_defects"],
+                             {"count": 5, "programs": ["00000000000000aa", "00000000000000bb"]})
+            self.assertIn({"kind": "compute-compile", "cause": cause, "format": "00000000000000aa", "count": 3},
+                          summary["failures"]["causes"])
+            self.assertIn({"kind": "compute-compile", "cause": "detail-unavailable", "format": "n/a", "count": 1},
+                          summary["failures"]["causes"])
+            first = result.stdout.splitlines()[0]
+            self.assertIn("rendering: failed (0 skipped operations, 0 null images, 5 compute compiles after startup)", first)
+            self.assertIn("DEFECT: 5 compute pipeline compiles after startup, programs 00000000000000aa, 00000000000000bb",
+                          result.stdout)
+            headline = next(item["summary"] for item in summary["worst"] if item["frame"] == 1)
+            self.assertIn("3 compute compiles after startup (dispatch 00000000000000aa: " + cause + ")", headline)
+        line = frame(1, 10.0, {"dispatch": 10.0})
+        line["counts"]["compute_compile_defects"] = 2
+        meta = {**META["meta"], "counts": META["meta"]["counts"] + ["compute_compile_defects"]}
+        summary = frame_profile.summarize(meta, [line])
+        self.assertEqual(summary["rendering"], {"status": "failed", "failure_frames": [1]})
+        self.assertEqual(summary["totals"]["counts"]["compute_compile_defects"], 2)
+        self.assertEqual(summary["compute_compile_defects"], {"count": 2, "programs": []})
+
     def test_rendering_status_distinguishes_missing_evidence_and_fallbacks(self):
         line = frame(1, 10.0, {"dispatch": 10.0})
         line["fallbacks_more"] = 2
@@ -279,6 +316,9 @@ class EngineRun(unittest.TestCase):
             self.assertEqual(first["counts"]["table_slots_resolved"], 400)
             self.assertEqual(first["counts"]["descriptors_written"], 20)
             self.assertEqual(first["counts"]["null_images"], 3)
+            self.assertEqual(first["counts"]["compute_compile_defects"], 1)
+            self.assertEqual(first["defects"], [{"op": "dispatch", "shader": "00000000000000aa",
+                                                 "cause": "DEFECT: compute pipeline compiled after startup", "n": 1}])
             if sys.platform in ("linux", "win32"):
                 self.assertIsInstance(first["memory"]["rss_mib"], int)
             if sys.platform == "win32":

@@ -1,4 +1,7 @@
+import ctypes
+import ctypes.util
 import json
+import runpy
 import struct
 import subprocess
 import sys
@@ -11,6 +14,46 @@ PRECACHE = Path(__file__).resolve().parents[1] / 'precache' / 'precache'
 
 
 class PrecacheSelectionTest(unittest.TestCase):
+    def test_program_recipes_preserve_static_state_and_require_complete_headers(self):
+        create_shader = runpy.run_path(str(PRECACHE.with_name('inventory_test.py')))['create_compute_shader']
+        shader = bytearray(create_shader())
+        struct.pack_into('<I', shader, 96 + 3 * 8 + 4, 0xc3 << 12 | 7)
+        struct.pack_into('<I', shader, 96 + 4 * 8 + 4, 6 << 15 | 2 << 1)
+        struct.pack_into('<I', shader, len(shader) - 68, 1 << 15)
+        other_wave = bytearray(shader)
+        struct.pack_into('<I', other_wave, len(shader) - 68, 0)
+        same_state = bytearray(shader)
+        struct.pack_into('<I', same_state, len(shader) - 68, 1 << 15 | 1 << 5)
+        graphics = bytearray(shader)
+        graphics[90] = 1
+        graphics[-59] = 42
+
+        lib = ctypes.CDLL(ctypes.util.find_library('xxhash') or 'libxxhash.so.0')
+        lib.XXH3_64bits.argtypes = (ctypes.c_void_p, ctypes.c_size_t)
+        lib.XXH3_64bits.restype = ctypes.c_uint64
+        compute_hash, graphics_hash = [lib.XXH3_64bits(bytes(record[-64:-48]), 16) for record in (shader, graphics)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / 'fixture.code'
+            store.write_bytes(struct.pack('<Q', 0x3145444F4359544B) +
+                              b''.join(struct.pack('<QII', code, 4, 1) + b'x' for code in (compute_hash, graphics_hash)))
+            headers = root / 'headers.bin'
+            output = root / 'recipes.txt'
+            command = [sys.executable, str(PRECACHE.parents[1] / 'compute_recipes.py'), str(store),
+                       str(headers), '--per-program', '--output', str(output)]
+            headers.write_bytes(shader + other_wave + same_state)
+            failed = subprocess.run(command, capture_output=True, text=True)
+            self.assertIn('1 store programs lack creation headers', failed.stderr)
+            self.assertFalse(output.exists())
+            headers.write_bytes(shader + other_wave + same_state + graphics)
+            subprocess.run(command, check=True, capture_output=True)
+            self.assertEqual(output.read_text().splitlines(), [
+                'kyty compute recipes 2',
+                f'{compute_hash:016x} 8 4 1 798720 196612 0 0 ; 8 4 1 798720 196612 32768 0',
+            ])
+            reader = runpy.run_path(str(PRECACHE))['read_recipes']
+            self.assertEqual(len(reader(output, None)[compute_hash]), 2)
+
     def test_generic_draws_preserve_render_signatures(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

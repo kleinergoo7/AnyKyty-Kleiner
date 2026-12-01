@@ -328,7 +328,6 @@ struct PipelineCache::ManifestState {
 	std::vector<uint8_t>               module_failed;
 	std::vector<std::string>           module_failure;
 	std::unordered_map<uint64_t, std::string> refused_generics;
-	std::unordered_map<uint64_t, std::vector<uint32_t>> recorded_tables;
 	std::unordered_map<uint64_t, std::string> refused_recipes;
 	std::unordered_multimap<uint64_t, uint32_t> sampler_plan_modules;
 	std::unordered_set<uint64_t>       known_code;
@@ -1511,14 +1510,6 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			const auto index = static_cast<uint32_t>(state.warm_modules.size());
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
 			const auto& module = state.warm_modules.back();
-			if (!module.generic_graphics && module.stage != ShaderType::Compute) {
-				const auto& images = module.specialization.images;
-				if (std::ranges::any_of(images, [](const auto& image) { return image.table_capacity != 0u; })) {
-					auto& tables = state.recorded_tables[module.ProgramHash()];
-					if (tables.size() < images.size()) tables.resize(images.size(), 0u);
-					for (size_t i = 0; i < images.size(); ++i) tables[i] = std::max(tables[i], images[i].table_capacity);
-				}
-			}
 			state.missing_code.push_back(0);
 			state.module_rank.push_back(UseRank(module.ProgramHash()));
 			state.module_words.push_back(0);
@@ -3614,13 +3605,19 @@ bool PipelineCache::WaitForStartupManifest(std::chrono::milliseconds timeout, ui
 		                                  [&] { return !state.startup; });
 		if (state.startup) {
 			const auto reason = state.startup_wait->ReleaseReason(std::chrono::steady_clock::now());
-			if (!reason.empty()) state.ReleaseGuest(reason);
+			if (!reason.empty()) {
+#if defined(ANYPS5_KYTY)
+				m_graphics.BeginGuestPipelines();
+#endif
+				state.ReleaseGuest(reason);
+			}
 		}
 	}
-	if (!state.startup) {
-		state.ReleaseGuest(state.startup_result);
-	} else if (wait.count() == 0) {
-		state.ReleaseGuest("background");
+	if (!state.startup || wait.count() == 0) {
+#if defined(ANYPS5_KYTY)
+		m_graphics.BeginGuestPipelines();
+#endif
+		state.ReleaseGuest(state.startup ? "background" : state.startup_result);
 	}
 	done          = state.startup_done;
 	total         = state.startup_total;
@@ -3786,12 +3783,11 @@ std::optional<ShaderRecompiler::ShaderSource> PrepareManifestShader(
 
 bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
                                    const ShaderRecompiler::IR::ResourcePlan& plan,
-                                   std::span<const uint32_t> recorded_tables,
                                    ShaderRecompiler::IR::ResourceSpecialization& specialization,
                                    std::string& refusal) {
 	if (record.generic_graphics) {
 		const char* shape_refusal = "shape";
-		if (ShaderRecompiler::IR::GenericGraphicsShape(plan, specialization, &shape_refusal, recorded_tables)) return true;
+		if (ShaderRecompiler::IR::GenericGraphicsShape(plan, specialization, &shape_refusal)) return true;
 		refusal = shape_refusal;
 	} else {
 		if (ShaderRecompiler::IR::ResourceSpecializationFits(program, specialization)) return true;
@@ -4020,13 +4016,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		auto translated = ShaderRecompiler::TranslateProgram(source->linked ? source->linked->decoded : source->decoded,
 		                                                     options);
 		plan = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
-		std::vector<uint32_t> recorded_tables;
-		if (record.generic_graphics) {
-			std::scoped_lock lock(state.mutex);
-			if (const auto found = state.recorded_tables.find(record.ProgramHash()); found != state.recorded_tables.end())
-				recorded_tables = found->second;
-		}
-		if (!ResolveManifestSpecialization(record, translated.program, *plan, recorded_tables, specialization, refusal)) {
+		if (!ResolveManifestSpecialization(record, translated.program, *plan, specialization, refusal)) {
 			generic_refusal = record.generic_graphics;
 			return;
 		}
