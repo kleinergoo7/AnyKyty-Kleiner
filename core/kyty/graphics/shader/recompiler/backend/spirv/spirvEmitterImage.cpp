@@ -748,10 +748,7 @@ void EmitHeapRead(EmitterState& state, uint32_t entry) {
 	const auto u32     = TypeU32(state);
 	const auto boolean = TypeBool(state);
 	const auto scope   = ConstantU32(state, spv::ScopeSubgroup);
-	const auto heap_capacity = state.profile.image_heap_capacity != 0u
-	                               ? state.profile.image_heap_capacity
-	                               : IR::ImageHeapCapacity;
-	const auto element = Binary(state, spv::OpBitwiseAnd, u32, entry, ConstantU32(state, heap_capacity - 1u));
+	const auto element = Binary(state, spv::OpBitwiseAnd, u32, entry, ConstantU32(state, (1u << IR::ImageHeapKindShift) - 1u));
 	const auto mark    = [&] {
 		const auto pointer = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,

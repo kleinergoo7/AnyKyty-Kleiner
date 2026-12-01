@@ -200,9 +200,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .subgroup_quad       = bool(operations & vk::SubgroupFeatureFlagBits::eQuad),
 	        .subgroup_stages     = SubgroupStages(graphics.subgroup_supported_stages),
 	        .shader_resource_min_lod = graphics.shader_resource_min_lod_enabled,
-	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr,
-	        .image_heap_capacity = graphics.image_heap_capacity != 0u ? graphics.image_heap_capacity
-	                                                                  : ShaderRecompiler::IR::ImageHeapCapacity};
+	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr};
 }
 
 bool PipelineCache::ResolveTessellationLayout(const HW::ShaderRegisters& sh, const ShaderParams& ls,

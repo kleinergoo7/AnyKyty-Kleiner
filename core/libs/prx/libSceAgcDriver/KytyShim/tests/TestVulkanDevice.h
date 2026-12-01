@@ -228,7 +228,8 @@ private:
 		graphics.physical_device = physical;
 		graphics.runtime_descriptor_arrays = features12.runtimeDescriptorArray && features12.descriptorBindingVariableDescriptorCount &&
 		                                     core_features.shaderSampledImageArrayDynamicIndexing;
-		graphics.image_heap_descriptor_indexing = features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+		graphics.image_heap_descriptor_indexing = features12.runtimeDescriptorArray == VK_TRUE &&
+		                                          features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
 		                                          features12.descriptorBindingPartiallyBound == VK_TRUE &&
 		                                          features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE;
 		graphics.memory_budget_ext_enabled = budget;
