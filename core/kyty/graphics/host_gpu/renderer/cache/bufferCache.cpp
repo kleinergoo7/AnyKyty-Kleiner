@@ -896,11 +896,11 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		stats.cp_not_waited.fetch_add(skipped, std::memory_order_relaxed);
 	}
 	const bool page_fault = guest_fault && size == 1;
-	const auto load_size = page_fault && !is_write ? g_readback_replay.load_size : 0;
+	const auto load_size  = page_fault && !is_write ? g_readback_replay.load_size : 0;
 	if (trace) trace->decoded_load_bytes = load_size;
-	if (page_fault && !command_processor) {
+	bool joined = false;
+	if (page_fault) {
 		const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-		bool joined = false;
 		for (const auto& slot: m_readback_slots) {
 			if (auto previous = slot.publication.Find(page)) {
 				const auto start = trace ? SteadyNs() : 0;
@@ -910,13 +910,13 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 				break;
 			}
 		}
-		if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
-			if (trace) {
-				trace->path = joined ? "joined_copy" : "clean_fault";
-				trace->total = SteadyNs() - request_start;
-			}
-			return;
+	}
+	if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+		if (trace) {
+			trace->path  = joined ? "joined_copy" : "clean_fault";
+			trace->total = SteadyNs() - request_start;
 		}
+		return;
 	}
 	bool capture_load = false;
 	auto&      split          = g_readback_stats;
