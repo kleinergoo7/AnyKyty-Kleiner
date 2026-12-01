@@ -111,6 +111,7 @@ IR::ImageResource ResolutionProfile(const IR::ImageResource& root, bool skip_deg
 	resolved.mip_mode                   = IR::ImageMipMode::None;
 	resolved.unfiltered_access_only     = false;
 	resolved.sample_access_only         = false;
+	resolved.numeric_class              = Prospero::TextureNumericClass::Unsupported;
 	resolved.cube                       = false;
 	resolved.skip_degamma               = skip_degamma;
 	resolved.depth_compare              = depth_compare;
@@ -408,16 +409,16 @@ uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table, bool boun
 	const auto profile = static_cast<uint32_t>(m_profiles.size() - 1u);
 	m_key_profiles.push_back({.base = profile, .skip_degamma = profile, .depth_compare = profile});
 	const auto base_root = ResolutionProfile(root, false, false);
-	const auto base      = (!bounded && base_root == root) ? profile : Profile(base_root, table, false);
+	const auto base      = (!table && !bounded && base_root == root) ? profile : Profile(base_root, false, false);
 	uint32_t   skip_degamma = base;
 	if (root.skip_degamma) {
 		const auto degamma_root = ResolutionProfile(root, true, false);
-		skip_degamma            = (!bounded && degamma_root == root) ? profile : Profile(degamma_root, table, false);
+		skip_degamma            = (!table && !bounded && degamma_root == root) ? profile : Profile(degamma_root, false, false);
 	}
 	uint32_t depth_compare = base;
 	if (root.depth_compare) {
 		const auto depth_root = ResolutionProfile(root, false, true);
-		depth_compare         = (!bounded && depth_root == root) ? profile : Profile(depth_root, table, false);
+		depth_compare         = (!table && !bounded && depth_root == root) ? profile : Profile(depth_root, false, false);
 	}
 	m_key_profiles[profile] = {.base = base, .skip_degamma = skip_degamma, .depth_compare = depth_compare};
 	return profile;
@@ -508,7 +509,7 @@ ImageHeap::Refusal ImageHeap::AdmitKey(Shape& shape, const Slots::KeyWordArray& 
 		if (known == nullptr) (void)m_directory.Insert(key.value.dwords, shape.profile, 0u, Slots::NegativeFlag);
 		return unreadable;
 	}
-	const auto index = Entry(key, kind, true, ReserveFor(shape.profile));
+	const auto index = Entry(key, kind, true, ReserveFor(shape.profile), table);
 	if (index != 0u && m_elements[index].table && !m_elements[index].freed) {
 		auto& element = m_elements[index];
 		element.born = m_frame;
@@ -563,7 +564,7 @@ void ImageHeap::AdmitLate(const Slots::Miss& miss) {
 }
 
 uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key) {
-	const auto index = Entry(key, kind, false, 0u);
+	const auto index = Entry(key, kind, false, 0u, m_table_profiles[shape.profile]);
 	if (index == 0u) return 0u;
 	uint32_t   arm   = 0;
 	(void)Arm(shape, kind, key.value, UINT32_MAX, arm);
@@ -571,7 +572,7 @@ uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key) {
 	return arm << IR::ImageHeapKindShift | index;
 }
 
-uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve) {
+uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative) {
 	auto [found, inserted] = m_index.try_emplace(key, 0u);
 	if (inserted) {
 		const auto index = Allocate(reserve);
@@ -583,10 +584,20 @@ uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t re
 		++m_insertions;
 		found->second = index;
 		auto& element = m_elements[index];
-		element.key   = key;
-		element.kind  = kind;
-		element.born  = m_frame;
+		element.key         = key;
+		element.kind        = kind;
+		element.born        = m_frame;
+		element.speculative = speculative;
 		m_pending.push_back(index);
+	} else {
+		auto& element = m_elements[found->second];
+		if (element.speculative && !speculative) {
+			element.speculative = false;
+			if (!element.image && !element.parked &&
+			    std::ranges::find(m_pending, found->second) == m_pending.end()) {
+				m_pending.push_back(found->second);
+			}
+		}
 	}
 	const auto index   = found->second;
 	auto&      element = m_elements[index];
@@ -955,10 +966,15 @@ void ImageHeap::Repoint() {
 
 void ImageHeap::Requeue() {
 	for (const auto index: m_requeue) {
-		const auto key  = m_elements[index].key;
-		const auto kind = m_elements[index].kind;
-		auto profiles = std::move(m_elements[index].table_profiles);
-		const auto replacement = Entry(key, kind, true, ReserveFor(key.profile));
+		const auto key         = m_elements[index].key;
+		const auto kind        = m_elements[index].kind;
+		const bool speculative = m_elements[index].speculative;
+		auto       profiles    = std::move(m_elements[index].table_profiles);
+		uint32_t   reserve     = ReserveFor(key.profile);
+		for (const auto profile: profiles) {
+			reserve = std::max(reserve, ReserveFor(profile));
+		}
+		const auto replacement = Entry(key, kind, true, reserve, speculative);
 		if (replacement != 0u) {
 			auto& element = m_elements[replacement];
 			for (const auto profile: profiles) {
@@ -1783,7 +1799,7 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
 	const auto& info = desc.info;
 	Discovery last {index, info.data, info.metadata.range, 0, mappings, backing, {}};
 	if (info.data.Empty() || info.IsDepth() || info.HasStencil() || (!image && info.IsBlock())) return last;
-	if (m_table_profiles[m_elements[index].key.profile] &&
+	if (m_elements[index].speculative &&
 	    (!LibKernel::Memory::IsBackingReadable(info.data.address, info.data.size) ||
 	     (info.HasMetadata() && !info.metadata.range.Valid()))) return last;
 	auto& textures = m_context.GetTextureCache();
@@ -1915,12 +1931,10 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	});
 	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
 	const auto resolve = [&](const Element& element) {
-		const auto& profile = m_profiles[element.key.profile];
-		if (m_table_profiles[element.key.profile]) {
-			return executor.ResolveTexture(IR::ImageTableHeapResource(profile, element.key.value),
-			                               element.key.value, true);
-		}
-		return executor.ResolveTexture(IR::ImageHeapResource(profile, element.kind), element.key.value);
+		const auto& profile        = m_profiles[element.key.profile];
+		auto        resource       = IR::ImageHeapResource(profile, element.kind);
+		resource.conversion_format = profile.conversion_format;
+		return executor.ResolveTexture(resource, element.key.value, element.speculative);
 	};
 	const auto retry = [&](Discovery& last, DccEntry* dcc, bool* settled_out = nullptr) {
 		if (settled_out != nullptr) *settled_out = false;

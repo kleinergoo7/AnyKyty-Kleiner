@@ -136,9 +136,10 @@ private:
 		uint32_t refs     = 0;
 		uint32_t born     = 0;
 		uint32_t since    = 0;
-		State    state    = State::Live;
-		bool     table    = false;
-		bool     hashed   = false;
+		State    state       = State::Live;
+		bool     table       = false;
+		bool     speculative = false;
+		bool     hashed      = false;
 		bool     freed       = false;
 		bool     evicting    = false;
 		bool     parked      = false;
@@ -312,7 +313,7 @@ private:
 	void     AppendJobs(View& view);
 	void     AdvanceSweep();
 	uint32_t InternList(Shape& shape, uint32_t kind, const Key& key);
-	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve);
+	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative);
 	bool     Arm(Shape& shape, uint32_t kind, const DescriptorValue& value, uint32_t limit, uint32_t& arm);
 	void     Hash(uint32_t index);
 	void     Settle(uint32_t index);

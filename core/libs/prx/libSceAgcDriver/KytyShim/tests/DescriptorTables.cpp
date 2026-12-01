@@ -782,12 +782,15 @@ void CheckHeapProfileDedup(GraphicContext& graphics, uint64_t address, uint64_t 
 	auto&      buffers = renderer.GetBufferCache();
 	auto&      executor = renderer.GetRenderExecutor();
 	const auto aligned = (address + 0xffffu) & ~uint64_t {0xffffu};
-	const auto table_addr = aligned;
-	const auto list_addr  = aligned + 0x1000u;
+	const auto table_addr       = aligned;
+	const auto list_addr        = aligned + 0x1000u;
+	const auto array_table_addr = aligned + 0x2000u;
 	const auto unorm_a = DedupTexture(aligned + 0x20000u, Prospero::BufferFormat::k8_8_8_8UNorm);
 	const auto srgb_b  = DedupTexture(aligned + 0x40000u, Prospero::BufferFormat::k8_8_8_8Srgb);
 	const auto depth_c = DedupTexture(aligned + 0x60000u, Prospero::BufferFormat::k32Float, Prospero::TileMode::kDepth);
 	const auto unorm_d = DedupTexture(aligned + 0x80000u, Prospero::BufferFormat::k8UNorm);
+	const auto array_e = DedupTexture(aligned + 0xa0000u, Prospero::BufferFormat::k8_8_8_8UNorm,
+	                                  Prospero::TileMode::kLinear, Prospero::ImageType::kColor2DArray);
 	const std::array values {unorm_a, srgb_b, depth_c, unorm_d};
 	std::vector<uint32_t> pattern(64u * 64u, 0x3f800000u);
 	for (size_t i = 0; i < values.size(); ++i) {
@@ -797,8 +800,13 @@ void CheckHeapProfileDedup(GraphicContext& graphics, uint64_t address, uint64_t 
 		Libs::LibKernel::Memory::WriteBacking(table_addr + i * 32u, values[i].dwords.data(), sizeof(values[i].dwords));
 	}
 	buffers.InvalidateMemory(table_addr, values.size() * 32u);
+	Libs::LibKernel::Memory::WriteBacking(aligned + 0xa0000u, pattern.data(), pattern.size() * sizeof(uint32_t));
+	buffers.InvalidateMemory(aligned + 0xa0000u, pattern.size() * sizeof(uint32_t));
 	Libs::LibKernel::Memory::WriteBacking(list_addr, unorm_a.dwords.data(), sizeof(unorm_a.dwords));
-	buffers.InvalidateMemory(list_addr, sizeof(unorm_a.dwords));
+	Libs::LibKernel::Memory::WriteBacking(list_addr + 32u, array_e.dwords.data(), sizeof(array_e.dwords));
+	buffers.InvalidateMemory(list_addr, 64u);
+	Libs::LibKernel::Memory::WriteBacking(array_table_addr, array_e.dwords.data(), sizeof(array_e.dwords));
+	buffers.InvalidateMemory(array_table_addr, sizeof(array_e.dwords));
 
 	IR::ImageResource base_root;
 	base_root.dimension              = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
@@ -889,17 +897,53 @@ void CheckHeapProfileDedup(GraphicContext& graphics, uint64_t address, uint64_t 
 	                                     .root = &base_root, .table = false, .bounded = false};
 	IR::ImageHeapRequest list_bounded = list_unbounded;
 	list_bounded.bounded              = true;
-	IR::ImageHeapView unbounded_view, bounded_view;
+	IR::ImageHeapRequest array_table_e {.base = array_table_addr, .size = 32u, .step = 32u, .count = 1u,
+	                                    .root = &array_profile, .table = true};
+	IR::ImageHeapRequest array_unbounded {.base = list_addr + 32u, .size = 32u, .step = 32u, .count = 1u,
+	                                      .root = &array_root, .table = false, .bounded = false};
+	IR::ImageHeapView unbounded_view, bounded_view, array_table_e_view, array_unbounded_view;
 	Check(heap.Acquire(list_unbounded, unbounded_view), "profile dedup: acquire unbounded non-table view");
-	Check(ImageHeapTestAccess::Occupied(heap) == 12u, "profile dedup: non-table view allocates 1 slot");
+	Check(ImageHeapTestAccess::Occupied(heap) == 11u &&
+	          ImageHeapTestAccess::DirectorySlot(heap, list_unbounded, unorm_a) ==
+	              ImageHeapTestAccess::DirectorySlot(heap, base_req, unorm_a),
+	      "profile dedup: unbounded non-table view shares slots with table view");
 	Check(heap.Acquire(list_bounded, bounded_view), "profile dedup: acquire bounded non-table view");
-	Check(ImageHeapTestAccess::Occupied(heap) == 12u &&
+	Check(ImageHeapTestAccess::Occupied(heap) == 11u &&
 	          ImageHeapTestAccess::DirectorySlot(heap, list_bounded, unorm_a) ==
 	              ImageHeapTestAccess::DirectorySlot(heap, list_unbounded, unorm_a),
 	      "profile dedup: bounded and unbounded non-table views share key slots");
+	Check(heap.Acquire(array_table_e, array_table_e_view), "profile dedup: acquire table Dim2DArray kColor2DArray view");
+	Check(ImageHeapTestAccess::Occupied(heap) == 12u, "profile dedup: Dim2DArray kColor2DArray allocates 1 slot");
+	Check(heap.Acquire(array_unbounded, array_unbounded_view),
+	      "profile dedup: acquire non-table Dim2DArray view");
+	Check(ImageHeapTestAccess::Occupied(heap) == 12u &&
+	          ImageHeapTestAccess::DirectorySlot(heap, array_unbounded, array_e) ==
+	              ImageHeapTestAccess::DirectorySlot(heap, array_table_e, array_e) &&
+	          ImageHeapTestAccess::DirectorySlot(heap, array_unbounded, array_e) !=
+	              ImageHeapTestAccess::DirectorySlot(heap, base_req, unorm_a),
+	      "profile dedup: non-table Dim2DArray shares slots with table Dim2DArray and stays separated from Dim2D");
 
 	heap.Rebind(executor);
 	auto&      textures        = renderer.GetTextureCache();
+	const auto base_unorm_slot  = ImageHeapTestAccess::DirectorySlot(heap, base_req, unorm_a);
+	const auto array_unorm_slot = ImageHeapTestAccess::DirectorySlot(heap, array_table_e, array_e);
+	const auto base_unorm_id    = ImageHeapTestAccess::ElementImage(heap, base_unorm_slot);
+	const auto array_unorm_id   = ImageHeapTestAccess::ElementImage(heap, array_unorm_slot);
+	Check(base_unorm_id && array_unorm_id, "profile dedup: Rebind resolves both Dim2D and Dim2DArray slots");
+	if (base_unorm_id) {
+		vk::ImageView dim2d_view = nullptr;
+		for (const auto& cached: textures.GetImage(base_unorm_id).views) {
+			if (cached.info.type == vk::ImageViewType::e2D) dim2d_view = cached.view;
+		}
+		Check(static_cast<bool>(dim2d_view), "profile dedup: Dim2D view resolves a valid 2D VkImageView");
+	}
+	if (array_unorm_id) {
+		vk::ImageView array_view_h = nullptr;
+		for (const auto& cached: textures.GetImage(array_unorm_id).views) {
+			if (cached.info.type == vk::ImageViewType::e2DArray) array_view_h = cached.view;
+		}
+		Check(static_cast<bool>(array_view_h), "profile dedup: Dim2DArray view resolves a valid 2DArray VkImageView");
+	}
 	const auto base_srgb_slot  = ImageHeapTestAccess::DirectorySlot(heap, base_req, srgb_b);
 	const auto degam_srgb_slot = ImageHeapTestAccess::DirectorySlot(heap, degamma_req, srgb_b);
 	const auto base_srgb_id    = ImageHeapTestAccess::ElementImage(heap, base_srgb_slot);
@@ -952,7 +996,8 @@ void CheckHeapProfileDedup(GraphicContext& graphics, uint64_t address, uint64_t 
 		return;
 	}
 	heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
-	const auto check_slot_buffer = [&](const std::string& label, const IR::ImageHeapRequest& req) {
+	const auto check_slot_buffer = [&](const std::string& label, const IR::ImageHeapRequest& req,
+	                                   std::span<const IR::DescriptorValue> items) {
 		const auto* slots_buffer = ImageHeapTestAccess::ViewBuffer(heap, req);
 		Check(slots_buffer != nullptr, label + ": view buffer exists");
 		if (slots_buffer == nullptr) return;
@@ -963,17 +1008,23 @@ void CheckHeapProfileDedup(GraphicContext& graphics, uint64_t address, uint64_t 
 		std::vector<uint32_t> slots(slot_bytes / sizeof(uint32_t));
 		std::memcpy(slots.data(), readback.Mapped().data(), slot_bytes);
 		constexpr uint32_t Element = (1u << IR::ImageHeapKindShift) - 1u;
-		for (size_t i = 0; i < values.size(); ++i) {
-			const auto expected = ImageHeapTestAccess::DirectorySlot(heap, req, values[i]);
+		for (size_t i = 0; i < items.size(); ++i) {
+			const auto expected = ImageHeapTestAccess::DirectorySlot(heap, req, items[i]);
 			const auto actual   = (i * 8u < slots.size()) ? (slots[i * 8u] & Element) : 0u;
 			Check(expected != 0u && actual == expected, label + ": filled slot word matches directory",
 			      static_cast<uint32_t>(i));
 		}
 	};
-	check_slot_buffer("base", base_req);
-	check_slot_buffer("degamma", degamma_req);
-	check_slot_buffer("depth", depth_req);
-	check_slot_buffer("both", both_req);
+	check_slot_buffer("base", base_req, values);
+	check_slot_buffer("degamma", degamma_req, values);
+	check_slot_buffer("depth", depth_req, values);
+	check_slot_buffer("both", both_req, values);
+	check_slot_buffer("array", array_req, values);
+	check_slot_buffer("list-unbounded", list_unbounded, std::span {values}.first(1));
+	check_slot_buffer("list-bounded", list_bounded, std::span {values}.first(1));
+	const std::array array_items {array_e};
+	check_slot_buffer("array-table-e", array_table_e, array_items);
+	check_slot_buffer("array-unbounded", array_unbounded, array_items);
 
 	scheduler.Finish();
 	graphics.device.destroyPipelineLayout(layout.value);
