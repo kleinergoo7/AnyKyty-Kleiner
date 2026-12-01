@@ -1549,6 +1549,35 @@ bool SpecializesComputeInBackground() {
 	return on;
 }
 
+bool UsesRuntimeComputeTables(const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	return std::ranges::any_of(specialization.images, [](const ShaderRecompiler::IR::ResourceSpecialization::Image& image) {
+		return image.table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity;
+	});
+}
+
+template <typename Modules>
+bool CoveredByRuntimeTableFallback(const Modules& modules,
+                                   const ShaderRecompiler::IR::ResourcePlan& plan, bool has_calls,
+                                   const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                                   const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                   uint32_t push_data_cursor) {
+	if (!ShaderRecompiler::IR::GenericComputeVariants() || has_calls) return false;
+	for (const auto& module: modules) {
+		const auto& layout = module.info.bindings;
+		if (module.shared_variant || module.linked_prepared || !HasShaderModule(module) ||
+		    !UsesRuntimeComputeTables(module.specialization) ||
+		    layout.push_data_start_dword !=
+		        ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords())) {
+			continue;
+		}
+		if (ShaderRecompiler::IR::AlignResources(plan, resources, specialization, module.specialization, nullptr) ||
+		    ShaderRecompiler::IR::CanRebindComputeImages(plan, specialization, module.specialization, &resources)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool ShaderVariantLog() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
@@ -1897,7 +1926,9 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		program.specialization = std::move(fallback);
 		program.resources      = std::move(resources);
 		log("built");
-		SpecializeComputeVariant(key, program, params, input_info, (*natural)->first, push_data_cursor);
+		if (!UsesRuntimeComputeTables(program.specialization)) {
+			SpecializeComputeVariant(key, program, params, input_info, (*natural)->first, push_data_cursor);
+		}
 		return true;
 	}
 	if (m_in_flight.contains(key)) return false;
@@ -2176,7 +2207,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 			if (generic && module != nullptr && !ComputePipelineReady(*module)) {
 				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, module)) {
-					if (SpecializesComputeInBackground() && !CanCoverEmptyComputePipeline(*module, *served)) {
+					if (SpecializesComputeInBackground() && !CanCoverEmptyComputePipeline(*module, *served) &&
+					    (served->linked_prepared || !UsesRuntimeComputeTables(served->specialization))) {
 						CreateComputePipelineAhead(*module);
 					}
 					return bind(*served);
@@ -2184,8 +2216,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			} else if (generic && module == nullptr) {
 				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, nullptr)) {
 					if (served->linked_prepared ||
-					    !ShaderRecompiler::IR::PopulatedBuffersCoverEmptySpecialization(
-					        cached.resource_plan, cached.specialization, served->specialization)) {
+					    (!UsesRuntimeComputeTables(served->specialization) &&
+					     !ShaderRecompiler::IR::PopulatedBuffersCoverEmptySpecialization(
+					         cached.resource_plan, cached.specialization, served->specialization))) {
 						SpecializeComputeVariant(entry->first, cached, params, input_info, cached.specialization,
 						                         push_data_cursor);
 					}
@@ -3369,7 +3402,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		}
 		if (ShaderRecompiler::IR::GenericComputeVariants() && (exact == nullptr || !ComputePipelineReady(*exact, true)) &&
 		    (FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true) != SIZE_MAX ||
-		     FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true, true) != SIZE_MAX)) {
+		     FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true, true) != SIZE_MAX ||
+		     (exact == nullptr &&
+		      CoveredByRuntimeTableFallback(program->modules, program->resource_plan, program->call_source != nullptr,
+		                                    resources, specialization, push_data_cursor)))) {
 			ahead.reads.Fail(AheadRefusal::Variant);
 			return nullptr;
 		}

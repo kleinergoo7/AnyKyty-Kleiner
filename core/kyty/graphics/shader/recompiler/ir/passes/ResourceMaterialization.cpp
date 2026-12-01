@@ -5336,7 +5336,10 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 		const auto from = Addressing(live);
 		const auto to = Addressing(served);
 		const bool to_slots = from == ImageAddressing::Heap && DenseRoot(served, index);
-		if (!to_slots && !(DenseRoot(live, index) && DenseRoot(served, index)) && ImageViewForm(live) != ImageViewForm(served)) return RefuseServe(ServeRefusal::Step::ImageView, index);
+		const bool from_slots = DenseRoot(live, index) && to == ImageAddressing::Heap;
+		if (!to_slots && !from_slots && !(DenseRoot(live, index) && DenseRoot(served, index)) &&
+		    ImageViewForm(live) != ImageViewForm(served))
+			return RefuseServe(ServeRefusal::Step::ImageView, index);
 		if (from == to) {
 			const auto slots = [&](const ResourceSpecialization& shape) {
 				return std::ranges::count(std::span(shape.images).subspan(roots), index, &ResourceSpecialization::Image::indirect_root);
@@ -5345,8 +5348,9 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 			continue;
 		}
 		const auto* source = Source(program, program.info.images[index].source);
-		if (to_slots) {
-			if (source == nullptr || !source->indirect_descriptor || source->indirect_descriptor->table_array) {
+		if (to_slots || from_slots) {
+			if (source == nullptr || !source->indirect_descriptor || source->indirect_descriptor->table_array ||
+			    (from_slots && !IsBoundedDescriptorTable(program, *source->indirect_descriptor))) {
 				return RefuseServe(ServeRefusal::Step::ImageAddressing, index);
 			}
 			const auto holds = [&](const ResourceSpecialization::Image& kind) {
