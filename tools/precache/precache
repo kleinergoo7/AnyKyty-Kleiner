@@ -103,7 +103,7 @@ def inventory(args, binary):
     for name, extra in (('graphics-code.kpm', ['--headers-only']),
                         ('graphics-effects.kpm', ['--pipelines', args.output / 'graphics-pipelines.jsonl'])):
         states = [sys.executable, tools / 'graphics-precache/effects.py', store, args.graphics_bundle,
-                  '--manifest', args.output / name, *extra]
+                  '--manifest', args.output / name, '--stage-libraries', *extra]
         for image in images:
             states.extend(('--embedded-image', image))
         derived = subprocess.run(states)
