@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/pipeline/binaryCaptureGate.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #endif
@@ -37,12 +38,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <mutex>
 #include <optional>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <xxhash.h>
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -193,12 +192,7 @@ struct LastBinaryLookup {
 
 thread_local LastBinaryLookup t_last_binary_lookup;
 
-struct BinaryCaptureStripe {
-	std::mutex                                          mutex;
-	std::unordered_map<std::filesystem::path, uint64_t> generations;
-};
-
-std::array<BinaryCaptureStripe, 256> g_binary_capture;
+BinaryCaptureGate<256> g_binary_capture;
 
 std::string DriverCreationName() {
 	std::string text;
@@ -508,16 +502,23 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	}
 	const auto path = graphics.compute_pipeline_binary_directory /
 	                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash());
-	auto& stripe = g_binary_capture[std::filesystem::hash_value(path) % g_binary_capture.size()];
-	const std::lock_guard lock(stripe.mutex);
-	const auto published = stripe.generations.find(path);
-	const uint64_t generation = published == stripe.generations.end() ? 0 : published->second;
+	std::optional<BinaryCaptureGate<256>::CaptureLease> capture_lease;
+	uint64_t                                            generation       = 0;
+	bool                                                waited_published = false;
+	if (cache_mode == ComputePipelineCacheMode::Lookup) {
+		generation = g_binary_capture.Generation(path);
+	} else {
+		capture_lease.emplace(g_binary_capture.AcquireCapture(path));
+		generation       = capture_lease->Generation();
+		waited_published = capture_lease->WaitedPublished();
+	}
 	constexpr const char* kind = std::is_same_v<CreateInfo, vk::ComputePipelineCreateInfo> ? "compute" : "graphics";
 	const auto            name = path.filename().string();
 	BinaryLookup          lookup {.reason = "skipped"};
-	auto& last = t_last_binary_lookup;
-	const bool same_lookup = last.path == path;
-	const bool retry_published = same_lookup && last.pending_known_miss && last.generation != generation;
+	auto&                 last            = t_last_binary_lookup;
+	const bool            same_lookup     = last.path == path;
+	const bool            retry_published = waited_published ||
+	                                        (same_lookup && last.pending_known_miss && last.generation != generation);
 	if (cache_mode != ComputePipelineCacheMode::KnownMiss || retry_published) {
 		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup);
 		if (PipelineCompileAuditEnabled()) {
@@ -594,7 +595,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		return std::nullopt;
 	}
 	const bool saved = SaveComputeBinary(device, path, header, pipeline);
-	if (saved) stripe.generations.insert_or_assign(path, generation + 1);
+	if (capture_lease) capture_lease->Finish(saved);
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
 	static_cast<void>(device.releaseCapturedPipelineDataKHR(&release, nullptr));
