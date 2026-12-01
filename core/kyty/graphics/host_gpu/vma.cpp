@@ -515,7 +515,7 @@ static LocalImageSpillPlan LocalImageSpillTypes(const GraphicContext& graphics,
 	if (device.vendorID != 0x10de || device.deviceType != vk::PhysicalDeviceType::eDiscreteGpu ||
 	    !graphics.memory_budget_ext_enabled || !graphics.maintenance4_enabled || image_info.pNext != nullptr ||
 	    image_info.tiling != vk::ImageTiling::eOptimal || (image_info.flags & unsupported_flags) ||
-	    !(image_info.usage & vk::ImageUsageFlagBits::eSampled)) {
+	    !(image_info.usage & (vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eDepthStencilAttachment))) {
 		return {};
 	}
 
@@ -655,12 +655,13 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 				result = static_cast<vk::Result>(unrestricted_fallback_result);
 			}
 #if defined(_WIN32)
-			if (category != MemoryTelemetry::Kind::Depth && (image_info.usage & vk::ImageUsageFlagBits::eSampled) &&
+			const bool depth_attachment = category == MemoryTelemetry::Kind::Depth;
+			if ((depth_attachment || (image_info.usage & vk::ImageUsageFlagBits::eSampled)) &&
 			    main_retry_result == VK_ERROR_OUT_OF_DEVICE_MEMORY && host_fallback_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) {
 				static std::mutex local_spill_mutex;
 				std::scoped_lock lock(local_spill_mutex);
 				const auto plan = LocalImageSpillTypes(*this, image_info);
-				local_fallback_types = texture ? plan.types : 0;
+				local_fallback_types = texture || depth_attachment ? plan.types : 0;
 				local_reuse_types = plan.reuse_types;
 				local_fallback_headroom = plan.headroom;
 				local_fallback_growth = plan.growth;
