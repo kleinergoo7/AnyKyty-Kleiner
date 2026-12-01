@@ -65,6 +65,13 @@ struct RenderExecutorTestAccess {
 	}
 	static uint64_t FixedCandidates(const RenderExecutor& executor) { return executor.m_table_stats.candidates; }
 	static size_t            RuntimeStates(const RenderExecutor& executor) { return executor.m_runtime_states.size(); }
+	static size_t            RuntimeAlwaysWatchedCount(const RenderExecutor& executor) {
+		return executor.m_runtime_last_state != nullptr ? executor.m_runtime_last_state->always_watched.size() : 0u;
+	}
+	static size_t FixedAlwaysWatchedCount(const RenderExecutor&, const PreparedBindings& prepared) {
+		const auto* state = static_cast<const RenderExecutor::TableBindingState*>(prepared.table_state);
+		return state != nullptr ? state->always_watched.size() : 0u;
+	}
 	static std::vector<vk::DescriptorImageInfo> RuntimeInfos(const RenderExecutor& executor) {
 		return executor.m_runtime_last_state != nullptr ? executor.m_runtime_last_state->infos
 		                                                : std::vector<vk::DescriptorImageInfo> {};
