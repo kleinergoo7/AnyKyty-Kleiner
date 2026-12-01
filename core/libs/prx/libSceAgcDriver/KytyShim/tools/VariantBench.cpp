@@ -24,6 +24,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <zstd.h>
 
@@ -1566,25 +1567,38 @@ struct Bench {
 		return found != shared_recipes->end() && std::ranges::find(found->second, spec) != found->second.end();
 	}
 
+	static std::vector<uint8_t> DataImages(const IR::ResourcePlan& plan, const Spec& spec) {
+		return IR::ComputeDataImages(plan, spec);
+	}
+
 	static Spec WithoutDataImages(const IR::ResourcePlan& plan, const Spec& spec) {
 		const auto roots = plan.info.images.size();
+		const auto data  = DataImages(plan, spec);
 		auto       kept  = spec;
 		kept.images.clear();
 		for (size_t index = 0; index < spec.images.size(); ++index) {
 			const auto root = index < roots ? static_cast<uint32_t>(index) : spec.images[index].indirect_root;
-			if (root < roots && (IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root))) continue;
+			if (root < roots && data[root] != 0u) continue;
 			kept.images.push_back(spec.images[index]);
 		}
 		return kept;
 	}
 
 	static void CountImageRoots(const IR::ResourcePlan& plan, const Group& group, Tally& tally) {
-		const auto roots = plan.info.images.size();
+		const auto           roots = plan.info.images.size();
+		std::vector<uint8_t> unviewable(roots, 0u);
+		for (const auto* module: group.recipes) {
+			const auto data = DataImages(plan, module->specialization);
+			for (uint32_t root = 0; root < roots; ++root)
+				unviewable[root] |= data[root] == 0u && (IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root));
+		}
 		const bool keyed = std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(roots)), [&](uint32_t index) {
-			return !IR::ComputeHeapImage(plan, index) && !IR::ComputeBankImage(plan, index);
+			return unviewable[index] != 0u || (!IR::ComputeHeapImage(plan, index) && !IR::ComputeBankImage(plan, index));
 		});
 		if (roots != 0u) ++tally.image_roots["programs-with-images"];
 		if (keyed) ++tally.image_roots["programs-keeping-image-fields"];
+		for (uint32_t index = 0; index < roots; ++index)
+			if (unviewable[index] != 0u) ++tally.image_roots["no-host-view"];
 		for (uint32_t index = 0; index < roots; ++index) {
 			const auto& image = plan.info.images[index];
 			const auto* source = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
@@ -1764,6 +1778,8 @@ struct Bench {
 			uint32_t    unresolved   = 0;
 			bool        materialized = false;
 			Spec        natural;
+			Spec        game_key;
+			bool        game_keyed     = false;
 			uint32_t    chosen_entries = 0;
 			IR::ResourceSnapshot kept;
 			std::vector<Placement> kept_placements;
@@ -1795,6 +1811,15 @@ struct Bench {
 				IR::ResourceSnapshot snapshot;
 				Spec                 attempt;
 				const bool done = IR::MaterializeResources(plan, runtime, snapshot, attempt);
+				auto       game = runtime;
+				game.runtime_compute_buffer_addresses = true;
+				IR::ResourceSnapshot game_snapshot;
+				Spec                 game_attempt;
+				auto       recorded_roots    = std::exchange(heap.scalar_roots, std::nullopt);
+				auto       recorded_profiles = std::exchange(heap.table_profiles, std::nullopt);
+				const bool game_done = done && IR::MaterializeResources(plan, game, game_snapshot, game_attempt);
+				heap.scalar_roots    = std::move(recorded_roots);
+				heap.table_profiles  = std::move(recorded_profiles);
 				t_guest = nullptr;
 				if (g_trace)
 					std::fprintf(stderr, "entries %u materialized %d difference %s\n", entries, done ? 1 : 0,
@@ -1808,6 +1833,8 @@ struct Bench {
 					kept            = snapshot;
 					kept_placements = dispatch.placements;
 					natural      = std::move(attempt);
+					game_key     = std::move(game_attempt);
+					game_keyed   = game_done;
 					unresolved   = dispatch.unresolved;
 					materialized = true;
 					failure.clear();
@@ -1821,16 +1848,19 @@ struct Bench {
 			}
 			if (g_spirv_all && !emitted_all) emitted_all = emit(natural, "all") != 0u;
 			{
-				auto runtime_key  = natural;
-				auto recorded_key = expected;
-				IR::NormalizeComputeRecipe(plan, runtime_key);
-				IR::NormalizeComputeRecipe(plan, recorded_key);
+				const auto& runtime_key  = game_key;
+				auto        recorded_key = expected;
+				std::string refusal;
 				++tally.runtime_keys;
-				if (runtime_key == recorded_key) {
+				if (!game_keyed) {
+					tally.runtime_key_differences[(calls ? "calls " : "") + std::string("run-time key not materialized")]++;
+				} else if (!ResolveManifestSpecialization(*recipe, translated_program->program, plan, recorded_key, refusal)) {
+					tally.runtime_key_differences[(calls ? "calls " : "") + std::string("recorded recipe refused: ") + refusal]++;
+				} else if (runtime_key == recorded_key) {
 					++tally.runtime_keys_agree;
 				} else {
 					const auto difference = DescribeDifference(runtime_key, recorded_key);
-					tally.runtime_key_differences[difference]++;
+					tally.runtime_key_differences[(calls ? "calls " : "") + difference]++;
 					if (g_list) {
 						const bool kept = std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(plan.info.images.size())),
 						                                      [&](uint32_t root) {
@@ -2396,6 +2426,9 @@ int main(int argc, char** argv) {
 		std::printf("compute recipes with heap and bank images left out of the key %zu -> %zu; %d of %d programs with images keep image fields\n",
 		            before, before - total.buffer_image_recipes_saved, total.image_roots["programs-keeping-image-fields"],
 		            total.image_roots["programs-with-images"]);
+		std::printf("compute image roots:");
+		for (const auto& [kind, count]: total.image_roots) std::printf(" %s %d", kind.c_str(), count);
+		std::printf("\n");
 		return 0;
 	}
 	std::printf("translated %d failed %d missing code %d recipes %d exact %d\n", total.translated, total.failed,

@@ -108,6 +108,25 @@ inline std::vector<std::array<uint32_t, 4>> GenericStageProjections(const std::a
 	return projections;
 }
 
+template <typename Accepted>
+[[nodiscard]] std::array<uint32_t, 4> GenericStageUpgrade(const std::array<uint32_t, 4>& stages,
+                                                          std::span<const uint32_t> generic_of, Accepted&& accepted) {
+	auto upgraded = stages;
+	for (auto& stage: upgraded) {
+		if (stage == ManifestNoStage || stage >= generic_of.size()) continue;
+		const auto generic = generic_of[stage];
+		if (generic != ManifestNoStage && accepted(generic)) stage = generic;
+	}
+	return upgraded;
+}
+
+template <typename Accepted, typename Prepared>
+[[nodiscard]] bool ExactStagesSuperseded(const std::array<uint32_t, 4>& stages, std::span<const uint32_t> generic_of,
+                                         Accepted&& accepted, Prepared&& prepared) {
+	const auto upgraded = GenericStageUpgrade(stages, generic_of, accepted);
+	return upgraded != stages && prepared(upgraded);
+}
+
 inline void AddManifestStage(uint8_t& missing, ManifestStage stage) {
 	if (stage == ManifestStage::Failed) {
 		missing = ManifestPipelineFailed;

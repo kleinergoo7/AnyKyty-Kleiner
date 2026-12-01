@@ -1,5 +1,6 @@
 #include "common/frameProfile.h"
 #include "common/skipLog.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 
 #include <atomic>
 #include <chrono>
@@ -135,6 +136,9 @@ int main(int argc, char** argv) {
 			Profile::Count(Counter::ComputeCompileDefects);
 			Profile::Tally(Profile::EventKind::Defect, Profile::OpKind::Dispatch, 0xaa,
 			               "DEFECT: compute pipeline compiled after startup");
+			Libs::Graphics::GraphicsDefects::NoteDrawing();
+			Libs::Graphics::GraphicsDefects::Note(Libs::Graphics::GraphicsDefects::Kind::FragmentShader, "link",
+			                                      std::chrono::milliseconds(3), 0xbb);
 			for (int skip = 0; skip < 2; ++skip) {
 				Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoPipeline, 0x77);
 			}

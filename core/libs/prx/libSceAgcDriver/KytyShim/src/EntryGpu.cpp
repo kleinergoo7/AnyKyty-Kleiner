@@ -25,6 +25,7 @@ extern "C" void KernelEnableHostTermination_nid_no_patch();
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/presentation/presenter.h"
@@ -165,6 +166,7 @@ void Initialize() {
     auto& presenter = WindowInit(width, height);
     if (LibcRunReportEnabled_nid_no_patch()) {
         presenter.Renderer().GetGraphics().report_compute_compile_defect = LibcRunReportComputeCompileDefect_nid_no_patch;
+        Libs::Graphics::GraphicsDefects::SetReport(LibcRunReportGraphicsCompileDefect_nid_no_patch);
     }
     KytyShim::ReportNativeRayTracing(presenter.Renderer().GetGraphics());
     KytyShim::Entry::NoteRunReportGpu(presenter.Renderer().GetGraphics());

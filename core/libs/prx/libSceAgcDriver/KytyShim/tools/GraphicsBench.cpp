@@ -25,6 +25,8 @@ using namespace Libs::Graphics;
 namespace Recompiler = Libs::Graphics::ShaderRecompiler;
 namespace IR         = Recompiler::IR;
 
+int RunEffectsCoverage(int argc, char** argv);
+
 namespace {
 
 std::vector<uint8_t> ReadAll(const char* path) {
@@ -36,7 +38,39 @@ bool Graphics(ShaderType stage) {
 	return stage == ShaderType::Vertex || stage == ShaderType::Pixel || stage == ShaderType::Mesh;
 }
 
-std::string Refusal(const ManifestModule& module, const std::unordered_map<uint64_t, std::vector<uint32_t>>& code) {
+using ImageRoots = std::map<std::string, uint32_t>;
+
+void CountImageRoots(const IR::ResourcePlan& plan, const IR::ResourceSpecialization& shape, ImageRoots& roots,
+                     uint32_t& keyed_modules) {
+	bool keyed = false;
+	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
+		const auto& image  = plan.info.images[i];
+		const auto& view   = shape.images[i];
+		const bool  direct = image.source < plan.descriptor_sources.size() &&
+		                    !plan.descriptor_sources[image.source].indirect_descriptor;
+		std::string form;
+		if (view.heap) {
+			form = direct ? "heap, direct T#" : "heap, table";
+		} else if (view.indirect_mapping_offset == IR::RuntimeImageBank) {
+			form = image.atomic ? "atomic, one Uint arm in a bank word" : "storage arms in a bank word";
+		} else if (view.indirect_search_iterations != 0u) {
+			form = "selected candidates";
+		} else {
+			keyed = true;
+			form  = std::string("image fields in the key: ") +
+			       (image.atomic                                           ? "atomic"
+			        : image.resource_class == IR::ImageResourceClass::Storage ? (image.cube ? "cube storage" : "storage")
+			        : image.dimension == Recompiler::Decoder::ImageDimension::Unknown ? "sampled, unknown dimension"
+			        : direct                                                    ? "sampled"
+			                                                                    : "sampled, indirect");
+		}
+		roots[form]++;
+	}
+	keyed_modules += keyed;
+}
+
+std::string Refusal(const ManifestModule& module, const std::unordered_map<uint64_t, std::vector<uint32_t>>& code,
+                    ImageRoots& roots, uint32_t& keyed_modules) {
 	const auto text = code.find(module.code_hash);
 	if (text == code.end()) return "code_missing";
 	std::span<const uint32_t> back;
@@ -65,7 +99,9 @@ std::string Refusal(const ManifestModule& module, const std::unordered_map<uint6
 		const auto  plan       = IR::ExtractResourcePlan(translated.program);
 		IR::ResourceSpecialization shape;
 		const char* reason = "shape";
-		return IR::GenericGraphicsShape(plan, shape, &reason) ? std::string() : std::string(reason);
+		if (!IR::GenericGraphicsShape(plan, shape, &reason)) return std::string(reason);
+		CountImageRoots(plan, shape, roots, keyed_modules);
+		return {};
 	} catch (const std::exception& error) {
 		return std::string("translation_failed");
 	}
@@ -316,6 +352,7 @@ int StoreStudy(const char* path, const std::vector<std::pair<uint64_t, uint64_t>
 }
 
 int main(int argc, char** argv) {
+	if (argc >= 2 && std::strcmp(argv[1], "--effects-coverage") == 0) return RunEffectsCoverage(argc, argv);
 	for (int i = 1; i + 1 < argc; ++i) {
 		if (std::strcmp(argv[i], "--store") != 0) continue;
 		std::vector<std::pair<uint64_t, uint64_t>> pairs;
@@ -394,10 +431,12 @@ int main(int argc, char** argv) {
 	std::vector<int8_t>             accepted(all.modules.size(), -1);
 	std::vector<std::string>        refusal_of(all.modules.size());
 	std::map<std::string, uint32_t> refusal_counts;
+	ImageRoots                      image_roots;
+	uint32_t                        keyed_modules = 0;
 	for (uint32_t i = 0; i < all.modules.size(); ++i) {
 		const auto& module = all.modules[i];
 		if (!Graphics(module.stage) || !module.generic_graphics) continue;
-		const auto reason = Refusal(module, code);
+		const auto reason = Refusal(module, code, image_roots, keyed_modules);
 		accepted[i]       = reason.empty() ? 1 : 0;
 		refusal_of[i]     = reason;
 		refusal_counts[reason.empty() ? "accepted" : reason]++;
@@ -406,8 +445,28 @@ int main(int argc, char** argv) {
 		return index != ManifestNoStage && all.modules[index].generic_graphics;
 	};
 
-	std::unordered_set<uint64_t> prepared;
-	uint32_t                     skipped_refused = 0, skipped_mixed = 0, candidates = 0;
+	std::vector<uint32_t> served_by(generic_of.size(), ManifestNoStage);
+	for (uint32_t i = 0; i < generic_of.size(); ++i)
+		if (ManifestServedByGenericForm(all.modules[i])) served_by[i] = generic_of[i];
+	std::unordered_set<uint64_t> prepared, all_ids;
+	for (const auto& pipeline: all.pipelines) all_ids.insert(ManifestPipelineIdentity(pipeline));
+	const auto accepted_generic = [&](uint32_t generic) { return accepted[generic] == 1; };
+	const auto superseded_by    = [&](const ManifestPipeline& pipeline) {
+		return ExactStagesSuperseded(pipeline.stages, served_by, accepted_generic,
+		                             [&](const std::array<uint32_t, 4>& stages) {
+			                             auto upgraded   = pipeline;
+			                             upgraded.stages = stages;
+			                             return all_ids.contains(ManifestPipelineIdentity(upgraded));
+		                             });
+	};
+	uint32_t                     skipped_refused = 0, skipped_mixed = 0, candidates = 0, superseded = 0;
+	std::set<uint32_t>           exact_before, exact_after;
+	const auto                   exact_graphics = [&](const ManifestPipeline& pipeline, std::set<uint32_t>& into) {
+		for (const auto stage: pipeline.stages) {
+			if (stage != ManifestNoStage && Graphics(all.modules[stage].stage) && !all.modules[stage].generic_graphics)
+				into.insert(stage);
+		}
+	};
 	for (const auto& pipeline: all.pipelines) {
 		const auto id        = ManifestPipelineIdentity(pipeline);
 		const bool candidate = !recorded_ids.contains(id);
@@ -426,10 +485,34 @@ int main(int argc, char** argv) {
 			++skipped_mixed;
 			continue;
 		}
+		exact_graphics(pipeline, exact_before);
+		if (superseded_by(pipeline)) {
+			++superseded;
+			continue;
+		}
+		exact_graphics(pipeline, exact_after);
 		prepared.insert(id);
 	}
+	const auto exact_split = [&](const std::set<uint32_t>& modules) {
+		uint32_t vertex = 0, pixel = 0, with_generic = 0, runtime = 0;
+		for (const auto stage: modules) {
+			(all.modules[stage].stage == ShaderType::Pixel ? pixel : vertex)++;
+			with_generic += generic_of[stage] != ManifestNoStage && accepted[generic_of[stage]] == 1;
+			runtime += all.modules[stage].runtime_samplers || all.modules[stage].runtime_buffers;
+		}
+		return std::tuple {vertex, pixel, with_generic, runtime};
+	};
+	{
+		const auto [vertex_before, pixel_before, generic_before, runtime_before] = exact_split(exact_before);
+		const auto [vertex_after, pixel_after, generic_after, runtime_after]    = exact_split(exact_after);
+		std::printf("exact stages served by their accepted generic forms: %u pipelines no longer prepared; exact "
+		            "graphics stages prepared %zu -> %zu (vertex or mesh %u -> %u, pixel %u -> %u; with an accepted "
+		            "generic form %u -> %u; run-time sampler or buffer recipes, kept, %u -> %u)\n",
+		            superseded, exact_before.size(), exact_after.size(), vertex_before, vertex_after, pixel_before,
+		            pixel_after, generic_before, generic_after, runtime_before, runtime_after);
+	}
 
-	uint32_t                               graphics = 0, gg_without_exact = 0, plain = 0;
+	uint32_t                               graphics = 0, gg_without_exact = 0, plain = 0, served_generic = 0;
 	std::unordered_set<uint64_t>           reachable;
 	std::map<std::string, uint32_t>        missing_kinds;
 	std::unordered_map<uint64_t, uint32_t> missing_by_pixel;
@@ -464,6 +547,10 @@ int main(int argc, char** argv) {
 						combination.stages = {a, b, c, d};
 						const auto id      = ManifestPipelineIdentity(combination);
 						if (!reachable.insert(id).second || prepared.contains(id)) continue;
+						if (superseded_by(combination)) {
+							++served_generic;
+							continue;
+						}
 						uint32_t generic_stages = 0, present = 0;
 						for (const auto stage: combination.stages) {
 							present += stage != ManifestNoStage;
@@ -494,14 +581,26 @@ int main(int argc, char** argv) {
 		return total;
 	}());
 	for (const auto& [reason, value]: refusal_counts) std::printf("  %-40s %u\n", reason.c_str(), value);
+	{
+		uint32_t roots = 0, keyed = 0;
+		for (const auto& [form, value]: image_roots) {
+			roots += value;
+			keyed += form.starts_with("image fields in the key") ? value : 0u;
+		}
+		std::printf("image roots of the accepted generic graphics modules: %u, %u with image fields in the library key "
+		            "(%u modules)\n",
+		            roots, keyed, keyed_modules);
+		for (const auto& [form, value]: image_roots) std::printf("  %-50s %u\n", form.c_str(), value);
+	}
 	std::printf("recorded graphics pipelines: %u (%u plain, %u with a recorded generic stage and no exact fallback "
 	            "in that record)\n",
 	            graphics, plain, gg_without_exact);
 	std::printf("pipelines left out of the prepared set: %u with a refused generic stage, %u derived mixed pipelines "
 	            "dropped by --all-generic-only\n",
 	            skipped_refused, skipped_mixed);
-	std::printf("stage-form combinations: %zu reachable, %zu prepared, %u not prepared\n", reachable.size(),
-	            reachable.size() - missing, missing);
+	std::printf("stage-form combinations: %zu reachable, %zu prepared, %u served by the accepted generic forms of "
+	            "their exact stages, %u not prepared\n",
+	            reachable.size(), reachable.size() - missing - served_generic, served_generic, missing);
 	for (const auto& [kind, value]: missing_kinds) std::printf("  %-28s %u\n", kind.c_str(), value);
 	for (const auto& line: listed) std::puts(line.c_str());
 	std::printf("this is a lower bound: it does not model the sampler and image budgets, specialization_does_not_fit, "
@@ -553,6 +652,7 @@ int main(int argc, char** argv) {
 	{
 		using Raster   = std::tuple<uint32_t, uint32_t, uint32_t, bool, bool, uint32_t, bool, bool, uint32_t>;
 		using Fragment = std::tuple<uint32_t, uint32_t, bool, bool>;
+		uint32_t whole_exact = 0, whole_no_pixel = 0, whole_other = 0;
 		std::set<Raster>                                                                raster, raster_exact;
 		std::set<Fragment>                                                              fragment, fragment_exact;
 		std::unordered_set<uint64_t>                                                    vertex_programs, pixel_programs;
@@ -574,7 +674,12 @@ int main(int argc, char** argv) {
 			GraphicsPipelineKey key {};
 			const auto          stages = modules_of(pipeline, key);
 			if (!RecordedLibrariesWanted(stages)) {
-				whole.insert(key);
+				if (whole.insert(key).second) {
+					const bool any_generic = std::ranges::any_of(pipeline.stages, [&](uint32_t stage) {
+						return stage != ManifestNoStage && all.modules[stage].generic_graphics;
+					});
+					(!any_generic ? whole_exact : pixel == ManifestNoStage ? whole_no_pixel : whole_other)++;
+				}
 				continue;
 			}
 			++library_pipelines;
@@ -594,7 +699,13 @@ int main(int argc, char** argv) {
 			vertex_programs.insert(all.modules[vertex].ProgramHash());
 			vertex_modules.insert(vertex);
 			if (pixel == ManifestNoStage) continue;
-			const Fragment fs {pixel, params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable};
+			const auto* pixel_input = std::get_if<ShaderPixelInputInfo>(&all.modules[pixel].input);
+			const bool  reads_samples =
+			    pixel_input != nullptr && (pixel_input->ps_sample_shading || pixel_input->ps_ancillary);
+			const Fragment fs = FragmentLibraryMultisample(params, reads_samples)
+			                        ? Fragment {pixel, params.samples, params.sample_shading_enable,
+			                                    params.alpha_to_coverage_enable}
+			                        : Fragment {pixel, 0u, false, false};
 			fragment.insert(fs);
 			if (!all.modules[pixel].generic_graphics) {
 				fragment_exact.insert(fs);
@@ -609,6 +720,9 @@ int main(int argc, char** argv) {
 		            "of %zu programs; plus %zu exact pipelines built whole\n",
 		            library_pipelines, raster.size(), raster_exact.size(), fragment.size(), fragment_exact.size(),
 		            vertex_modules.size(), vertex_programs.size(), pixel_modules.size(), pixel_programs.size(), whole.size());
+		std::printf("exact pipelines built whole: %u with only exact stages, %u generic without a pixel stage, %u "
+		            "other\n",
+		            whole_exact, whole_no_pixel, whole_other);
 		std::printf("exact stage modules in those libraries, by cause (vertex or mesh, pixel):\n");
 		for (const auto& [cause, modules]: exact_causes)
 			std::printf("  %-70s %zu %zu\n", cause.c_str(), modules.first.size(), modules.second.size());

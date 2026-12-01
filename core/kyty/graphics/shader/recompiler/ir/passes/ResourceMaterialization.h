@@ -206,6 +206,8 @@ bool ComputeFallbackFirst(const ResourcePlan& program, const ResourceSpecializat
 std::vector<uint32_t> GenericHeapKinds(const ImageResource& image);
 bool ComputeHeapImage(const ResourcePlan& plan, uint32_t index);
 bool ComputeBankImage(const ResourcePlan& plan, uint32_t index);
+bool ComputeImageViewHeapable(const ResourcePlan& plan, uint32_t index, const ResourceSpecialization::Image& view);
+std::vector<uint8_t> ComputeDataImages(const ResourcePlan& plan, const ResourceSpecialization& specialization);
 bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> buffers, const ResourceSnapshot& snapshot,
                         std::span<uint32_t> shader_data);
 
@@ -237,6 +239,8 @@ bool ResourceSpecializationFits(const Program& program, const ResourceSpecializa
 bool     ImageDescriptorIsNull(const DescriptorValue& descriptor);
 bool     BoundedTableDropsImage(const ImageResource& root, const DescriptorValue& descriptor);
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value);
+uint32_t ComputeHeapKind(const ImageResource& root, DescriptorValue& value);
+void     SetHostSrgbViews(bool r8, bool r8g8);
 ImageResource ImageTableHeapProfile(const ImageResource& root, bool skip_degamma);
 uint32_t ImageTableHeapKind(const ImageResource& profile, DescriptorValue& value);
 bool ImageTableHeapExemplar(const ImageResource& profile, const DescriptorValue& value);

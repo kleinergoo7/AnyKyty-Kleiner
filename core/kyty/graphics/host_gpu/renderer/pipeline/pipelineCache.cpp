@@ -482,6 +482,13 @@ thread_local bool t_ahead_unlocked = false;
 thread_local PipelineCache::ChainRefusal t_chain_refusal = PipelineCache::ChainRefusal::Attempts;
 thread_local bool t_execute_unlocked = false;
 thread_local bool t_ahead_missing    = false;
+struct TranslatedModule {
+	uint64_t id       = 0;
+	uint64_t plain    = 0;
+	uint64_t shader   = 0;
+	bool     fragment = false;
+};
+thread_local TranslatedModule t_translated_module;
 #endif
 
 bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t> values) {
@@ -1377,6 +1384,12 @@ void PipelineCache::AddedModule(const ProgramKey& key, const Program& program,
 	}
 #if defined(ANYPS5_KYTY)
 	NoteWaitCause(key, program, module);
+	if (key.stage != ShaderType::Compute) {
+		t_translated_module = {.id       = module.id,
+		                       .plain    = module.plain != nullptr ? module.plain->id : 0u,
+		                       .shader   = module.info.shader_hash,
+		                       .fragment = key.stage == ShaderType::Pixel};
+	}
 #endif
 }
 
@@ -1447,8 +1460,11 @@ void NoteWholeGraphicsCompile(const std::array<const ShaderModule*, 4>& stages,
 	if (!GraphicsDefects::Drawing()) return;
 	const auto* route = PipelineRouteNote();
 	const auto* stage = stages[3] != nullptr ? stages[3] : stages[0];
+	std::array<uint64_t, 4> modules {};
+	for (size_t i = 0; i < modules.size(); ++i) modules[i] = stages[i] != nullptr ? stages[i]->id : 0u;
 	GraphicsDefects::Note(GraphicsDefects::Kind::Whole, route != nullptr ? route : "whole",
-	                      std::chrono::steady_clock::now() - started, stage != nullptr ? stage->info.shader_hash : 0u);
+	                      std::chrono::steady_clock::now() - started, stage != nullptr ? stage->info.shader_hash : 0u,
+	                      modules);
 }
 
 void LogRuntimePipelineMiss(const char* kind, const char* route, uint64_t variant, uint64_t shader) {
@@ -1891,6 +1907,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				return value != nullptr ? std::strtoll(value, nullptr, 10) : 100;
 			}());
 			const auto now   = std::chrono::steady_clock::now();
+			if (const auto translated = std::exchange(t_translated_module, {}); translated.id != 0) {
+				GraphicsDefects::NoteTranslation(translated.fragment, now - started, translated.shader, translated.id,
+				                                 translated.plain);
+			}
 			auto       cause = TakeAddedCause();
 			if (cause.empty() && (retry_samplers || retry_buffers)) {
 				cause = retry_samplers ? " cause=other-key:rs" : " cause=other-key:rb";
@@ -1903,6 +1923,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 	} const translate_scope {params.hash, retry_runtime_buffers, retry_runtime_samplers};
 	(void)TakeAddedCause();
+	t_translated_module = {};
 #endif
 	if (m_queue_only) {
 		if (!m_in_flight.contains(m_lookup_key)) {
@@ -2868,6 +2889,92 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 	return true;
 }
 
+bool DeferredImageHeap::Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
+                                ShaderRecompiler::IR::ImageHeapView&          view) {
+	if (request.root == nullptr || (!request.table && request.fixed_kinds.empty())) return false;
+	auto& entry = Add(DeferredHeapRequest::Kind::Table, view);
+	entry.root  = *request.root;
+	entry.fixed_kinds.assign(request.fixed_kinds.begin(), request.fixed_kinds.end());
+	entry.table             = request;
+	entry.table.root        = nullptr;
+	entry.table.fixed_kinds = {};
+	return true;
+}
+
+bool DeferredImageHeap::AcquireList(const ShaderRecompiler::IR::ImageHeapList& list, ShaderRecompiler::IR::ImageHeapView& view) {
+	if (list.root == nullptr || list.table != nullptr || list.fixed_kinds.empty()) return false;
+	auto& entry    = Add(DeferredHeapRequest::Kind::List, view);
+	entry.root     = *list.root;
+	entry.owner    = list.owner;
+	entry.resource = list.resource;
+	entry.fixed_kinds.assign(list.fixed_kinds.begin(), list.fixed_kinds.end());
+	entry.values.assign(list.values.begin(), list.values.end());
+	return true;
+}
+
+bool DeferredImageHeap::NullSlots(ShaderRecompiler::IR::ImageHeapView& view) {
+	Add(DeferredHeapRequest::Kind::Null, view);
+	return true;
+}
+
+DeferredHeapRequest& DeferredImageHeap::Add(DeferredHeapRequest::Kind kind, ShaderRecompiler::IR::ImageHeapView& view) {
+	view        = {.slots = m_requests.size(), .slot_count = Slots};
+	auto& entry = m_requests.emplace_back();
+	entry.kind  = kind;
+	return entry;
+}
+
+bool PlaceDeferredHeap(const ShaderModule& module, const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                       std::vector<DeferredHeapRequest>& requests) {
+	const auto& images = module.info.info.images;
+	const auto& flat   = resources.flattened_srt;
+	for (uint32_t root = 0; root < images.size(); ++root) {
+		const auto& image = images[root];
+		if (!image.heap || image.indirect_root != root) continue;
+		const auto offset = image.indirect_mapping_offset;
+		if (offset >= flat.size() || flat.size() - offset < 3u || flat[offset] != DeferredImageHeap::Slots ||
+		    flat[offset + 2u] != 0u || flat[offset + 1u] >= requests.size() ||
+		    requests[flat[offset + 1u]].offset != UINT32_MAX)
+			return false;
+		requests[flat[offset + 1u]].offset = offset;
+	}
+	return true;
+}
+
+bool ProgramResolution::AcquireDeferredHeap(ShaderRecompiler::IR::ImageHeapSource& heap) {
+	for (uint32_t stage = 0; stage < stages; ++stage) {
+		auto& flat = resources[stage].flattened_srt;
+		for (auto& request: heap_requests[stage]) {
+			if (request.offset == UINT32_MAX) continue;
+			ShaderRecompiler::IR::ImageHeapView view;
+			bool                                acquired = false;
+			if (request.kind == DeferredHeapRequest::Kind::Null) {
+				acquired = heap.NullSlots(view);
+			} else if (request.kind == DeferredHeapRequest::Kind::List) {
+				acquired = heap.AcquireList({.owner       = request.owner,
+				                             .resource    = request.resource,
+				                             .root        = &request.root,
+				                             .values      = request.values,
+				                             .fixed_kinds = request.fixed_kinds},
+				                            view);
+			} else {
+				auto table        = request.table;
+				table.root        = &request.root;
+				table.fixed_kinds = request.fixed_kinds;
+				acquired          = heap.Acquire(table, view) &&
+				           (!table.table || view.kinds.empty() ||
+				            (view.kinds.size() == 1u &&
+				             ShaderRecompiler::IR::ImageTableHeapExemplar(request.root, view.kinds[0])));
+			}
+			if (!acquired || request.offset >= flat.size() || flat.size() - request.offset < 3u) return false;
+			flat[request.offset]      = view.slot_count;
+			flat[request.offset + 1u] = static_cast<uint32_t>(view.slots);
+			flat[request.offset + 2u] = static_cast<uint32_t>(view.slots >> 32u);
+		}
+	}
+	return true;
+}
+
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInfo& input_info,
                                             uint32_t& push_data_cursor, ProgramResolution& ahead) {
@@ -2926,8 +3033,9 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		    entry == m_program_cache.end()                ? AheadRefusal::Compiling
 		    : ahead.stages == ProgramResolution::MaxStages || entry->second.skip_dispatch ? AheadRefusal::Shape
 		    : entry->second.call_source                   ? AheadRefusal::Calls
-		    : std::ranges::any_of(entry->second.modules,
-		                          [](const ShaderModule& module) { return module.info.info.uses_image_heap; })
+		    : generic == nullptr &&
+		            std::ranges::any_of(entry->second.modules,
+		                                [](const ShaderModule& module) { return module.info.info.uses_image_heap; })
 		        ? AheadRefusal::ImageHeap
 		        : AheadRefusal::None;
 		if (refusal != AheadRefusal::None) {
@@ -2942,11 +3050,15 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	ahead.plans[stage_index] = &program->resource_plan;
 	ahead.reads.SetStage(stage_index, generic ? nullptr : &program->resource_plan);
 	const auto pending_write = t_ahead_guest_writes.writes.empty() ? nullptr : AheadPendingWrite;
+	auto&             heap_requests = ahead.heap_requests[stage_index];
+	DeferredImageHeap deferred_heap(heap_requests);
+	heap_requests.clear();
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = std::span(params.user_data).first(params.user_data_count),
 	    .shader_base                = params.Base(),
 	    .userdata                   = &ahead.reads,
 	    .read_specialization_memory = ReadAheadStrict,
+	    .image_heap                 = generic != nullptr && generic->info.info.uses_image_heap ? &deferred_heap : nullptr,
 	    .record_load                = RecordAheadLoad,
 	    .record_loads               = RecordAheadLoads,
 	    .gpu_produced               = AheadGpuProduced,
@@ -2981,6 +3093,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	ahead.reads.NoteAroundLoads(ShaderRecompiler::IR::SrtAroundLoadsOfThread());
 #endif
 	NoteAheadWrites(program->resource_plan, resources);
+	if (generic && generic->info.info.uses_image_heap && !PlaceDeferredHeap(*generic, resources, heap_requests)) {
+		ahead.reads.Fail(AheadRefusal::ImageHeap);
+		return nullptr;
+	}
 	if (generic) {
 		input_info.stage = {.module = generic, .resources = &resources};
 		generic->info.bindings.AdvancePushData(push_data_cursor);
@@ -4894,7 +5010,8 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 	NoteWholeGraphicsCompile(stages, whole);
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, vs 0x%016" PRIx64 ", ps 0x%016" PRIx64 "\n",
-		     vk::to_string(result).c_str(), stages[0]->info.shader_hash, stages[3]->info.shader_hash);
+		     vk::to_string(result).c_str(), stages[0]->info.shader_hash,
+		     stages[3] != nullptr ? stages[3]->info.shader_hash : uint64_t {0});
 	}
 	return true;
 }

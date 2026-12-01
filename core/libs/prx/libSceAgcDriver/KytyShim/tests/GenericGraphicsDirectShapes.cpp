@@ -1,0 +1,160 @@
+#include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/shaderCompiler.h"
+
+#include <spirv-tools/libspirv.hpp>
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <exception>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace Libs::Graphics;
+namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+namespace IR         = Recompiler::IR;
+
+constexpr std::array<uint32_t, 12> SamplePixel {
+    0x7e0402f0u, 0x7e0602f0u, 0xf0800f08u, 0x00400402u, 0xbf8c3f70u, 0x7e100280u,
+    0xe0781000u, 0x80030408u, 0x7e1202f2u, 0xf800180fu, 0x09090909u, 0xbf810000u,
+};
+
+constexpr std::array<uint32_t, 13> ComparePixel {
+    0x7e0202f2u, 0x7e0402f0u, 0x7e0602f0u, 0xf0bc0108u, 0x00400401u, 0xbf8c3f70u, 0x7e100280u,
+    0xe0701000u, 0x80030408u, 0x7e1202f2u, 0xf800180fu, 0x09090909u, 0xbf810000u,
+};
+
+constexpr std::array<uint32_t, 21> SampleVertex {
+    0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u,
+    0x060404f3u, 0x7e0c02f0u, 0x7e0e02f0u, 0xf09c0f08u, 0x00820806u, 0xbf8c3f70u, 0x7e180280u,
+    0xe0781000u, 0x8005080cu, 0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030201u, 0xbf810000u,
+};
+
+constexpr std::array<uint32_t, 13> StorePixel {
+    0x7e040280u, 0x7e060280u, 0x7e0802f2u, 0x7e0a02f0u, 0x7e0c02ffu, 0x3e800000u, 0x7e0e02f2u,
+    0xf0201f08u, 0x00000402u, 0x7e1202f2u, 0xf800180fu, 0x09090909u, 0xbf810000u,
+};
+
+constexpr std::array<uint32_t, 9> AtomicPixel {
+    0x7e040280u, 0x7e060280u, 0x7e080281u, 0xf0441108u, 0x00000402u, 0x7e1202f2u, 0xf800180fu, 0x09090909u, 0xbf810000u,
+};
+
+const char* g_name     = "kyty_shim_generic_graphics_direct_shapes";
+int         g_failures = 0;
+
+void Check(bool condition, const std::string& what) {
+	if (condition) return;
+	std::fprintf(stderr, "%s: FAILED %s\n", g_name, what.c_str());
+	g_failures++;
+}
+
+struct Stage {
+	IR::ResourcePlan           plan;
+	IR::ResourceSpecialization shape;
+	std::vector<uint32_t>      spirv;
+	std::string                refusal;
+	bool                       accepted = false;
+};
+
+Stage Compile(ShaderType stage, std::span<const uint32_t> code, uint64_t hash) {
+	ShaderVertexInputInfo vertex {};
+	ShaderPixelInputInfo  pixel {};
+	pixel.target_output_mode[0] = 1;
+	const std::vector<uint32_t> user(16, 0u);
+	Recompiler::CompileOptions  options;
+	options.stage            = stage;
+	options.dump_ir          = false;
+	options.user_data        = user;
+	options.shader_hash      = hash;
+	options.generic_graphics = true;
+	if (stage == ShaderType::Vertex) {
+		options.wave_size         = vertex.wave_size;
+		options.user_data_base    = 8;
+		options.input_info.vertex = &vertex;
+	} else {
+		options.input_info.pixel = &pixel;
+	}
+	Stage       result;
+	const auto  source     = Recompiler::PrepareShaderSource(code, options);
+	auto        translated = Recompiler::TranslateProgram(source.decoded, options);
+	result.plan            = IR::ExtractResourcePlan(translated.program);
+	const char* reason     = nullptr;
+	result.accepted        = IR::GenericGraphicsShape(result.plan, result.shape, &reason);
+	result.refusal         = reason != nullptr ? reason : "";
+	if (result.accepted) result.spirv = Recompiler::CompileProgram(std::move(translated), options, result.shape, 0).spirv;
+	return result;
+}
+
+std::string Validate(const std::vector<uint32_t>& spirv, bool& valid) {
+	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+	std::string          messages;
+	tools.SetMessageConsumer([&messages](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+		messages += message;
+		messages += '\n';
+	});
+	spvtools::ValidatorOptions options;
+	options.SetUniformBufferStandardLayout(true);
+	options.SetScalarBlockLayout(true);
+	valid = tools.Validate(spirv.data(), spirv.size(), options);
+	return messages;
+}
+
+void CheckStage(ShaderType type, std::span<const uint32_t> code, uint64_t hash, const char* name, bool storage,
+                size_t arms) {
+	const auto        stage = Compile(type, code, hash);
+	const std::string label = name;
+	Check(stage.accepted, label + ": the generic form is accepted: " + stage.refusal);
+	if (!stage.accepted) return;
+	Check(stage.plan.info.images.size() == 1u, label + ": the program reads or writes one direct image");
+	if (stage.plan.info.images.size() != 1u) return;
+	const auto& root = stage.shape.images[0];
+	if (storage) {
+		const auto first = stage.plan.info.images[0].atomic ? Prospero::TextureNumericClass::Uint
+		                                                    : Prospero::TextureNumericClass::Float;
+		Check(!root.heap && root.indirect_root == 0u && root.indirect_mapping_offset == IR::RuntimeImageBank &&
+		          root.numeric_class == first,
+		      label + ": the direct storage image is an arm chosen by a bank word");
+	} else {
+		Check(root.heap && root.indirect_root == 0u && root.indirect_mapping_offset == stage.plan.srt_reads.size(),
+		      label + ": the direct T# is read through the heap words placed after the SRT");
+	}
+	Check(stage.shape.images.size() == 1u + arms,
+	      label + ": the image has " + std::to_string(arms) + " fixed arms, it has " +
+	          std::to_string(stage.shape.images.size() - 1u));
+	for (size_t i = 1; i < stage.shape.images.size(); ++i) {
+		const auto& arm = stage.shape.images[i];
+		Check(arm.indirect_root == 0u && arm.heap == root.heap && arm.indirect_mapping_offset == root.indirect_mapping_offset,
+		      label + ": every arm belongs to the root image");
+	}
+	Check(!stage.spirv.empty(), label + ": the generic module compiles");
+	if (stage.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = Validate(stage.spirv, valid);
+	Check(valid, label + ": the module validates with the uniform buffer standard and scalar block layouts: " + messages);
+	std::printf("%s: %s: %zu arms, generic module of %zu words\n", g_name, name, arms, stage.spirv.size());
+}
+
+}
+
+int main() {
+	try {
+		ShaderInit();
+		CheckStage(ShaderType::Pixel, SamplePixel, 0xd1a1u, "pixel sample", false, 3u);
+		CheckStage(ShaderType::Pixel, ComparePixel, 0xd1a2u, "pixel depth compare", false, 1u);
+		CheckStage(ShaderType::Vertex, SampleVertex, 0xd1a3u, "vertex sample", false, 3u);
+		CheckStage(ShaderType::Pixel, StorePixel, 0xd1a4u, "pixel storage", true, 1u);
+		CheckStage(ShaderType::Pixel, AtomicPixel, 0xd1a5u, "pixel atomic", true, 0u);
+	} catch (const std::exception& error) {
+		Check(false, std::string("stopped: ") + error.what());
+	}
+	if (g_failures != 0) {
+		std::fprintf(stderr, "%s: %d failure(s)\n", g_name, g_failures);
+		return 1;
+	}
+	std::printf("%s: ok\n", g_name);
+	return 0;
+}

@@ -97,7 +97,19 @@ def inventory(args, binary):
                 '--output', args.output / 'graphics-passes.json']
     for image in dict.fromkeys(image for image, _ in bindings):
         graphics.extend(('--embedded-image', image))
-    return subprocess.run(graphics).returncode
+    passes = subprocess.run(graphics)
+    if passes.returncode != 0:
+        return passes.returncode
+    for name, extra in (('graphics-code.kpm', ['--headers-only']),
+                        ('graphics-effects.kpm', ['--pipelines', args.output / 'graphics-pipelines.jsonl'])):
+        states = [sys.executable, tools / 'graphics-precache/effects.py', store, args.graphics_bundle,
+                  '--manifest', args.output / name, '--stage-libraries', *extra]
+        for image in images:
+            states.extend(('--embedded-image', image))
+        derived = subprocess.run(states)
+        if derived.returncode != 0:
+            return derived.returncode
+    return 0
 
 
 def existing_compute_programs(paths):
@@ -178,12 +190,18 @@ def prepare(args, binary):
     signatures = compute_signatures(args.signatures) if args.signatures else {}
     if not recipes or selected is not None and len(recipes) != len(selected):
         raise ValueError('missing selected recipes')
+    unprepared = sorted(set(signatures) - set(recipes)) if selected is None else []
     root = Path(tempfile.mkdtemp(prefix='compute-', dir=binary.parent))
     print(root, flush=True)
+    if unprepared:
+        (root / 'unprepared.txt').write_text(''.join(f'{digest:016x}\n' for digest in unprepared))
+        print(f'warning: {len(unprepared)} compute programs of the signatures have no header recipe and are not prepared, '
+              f'listed in {root / "unprepared.txt"}', file=sys.stderr, flush=True)
     cache = root / '_PipelineCache'
     cache.mkdir()
     modules = set()
     counts = Counter()
+    dropped = 0
     decompress = zstd_decoder()
     with args.store.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data, \
          (cache / args.store.name).open('xb') as store, (root / 'results.tsv').open('w', buffering=1) as report:
@@ -219,6 +237,8 @@ def prepare(args, binary):
                         command.append(recorded)
                     status = run_guarded(command, work, log, payload)
                 counts[status] += 1
+                if (work / 'compute.dropped').exists():
+                    dropped += int((work / 'compute.dropped').read_text())
                 print(f'{digest:016x}', index, status, sep='\t', file=report)
                 if status == 0:
                     header, *lines = (work / 'compute.kpm').read_text().splitlines()
@@ -232,7 +252,14 @@ def prepare(args, binary):
         raise ValueError(f'{len(recipes)} code records unavailable')
     manifest = cache / (args.store.stem + '.compute.kpm')
     manifest.write_text('# kyty pipeline manifest v1\n' + ''.join(line + '\n' for line in sorted(modules)))
-    print(f'{len(modules)} modules, recipe status {dict(sorted(counts.items()))}')
+    if dropped:
+        print(f'warning: {dropped} prepared compute modules produced no SPIR-V', file=sys.stderr, flush=True)
+    summary = f'{len(modules)} modules, recipe status {dict(sorted(counts.items()))}'
+    if dropped:
+        summary += f', {dropped} modules without SPIR-V'
+    if unprepared:
+        summary += f', {len(unprepared)} signature programs without header recipe'
+    print(summary)
     return int(not modules or (selected is not None and counts[65] != 0) or any(k not in (0, 65) for k in counts))
 
 
@@ -334,7 +361,8 @@ def main():
     scan.add_argument('--bindings', type=Path, nargs=2, action='append', default=[], metavar=('IMAGE', 'MAP'),
                       help='resolve detached shader headers with verified creation argument file offsets')
     scan.add_argument('--graphics-bundle', type=Path, metavar='ASSET',
-                      help='also export shipped shader stage pairs and render-state selections from a readable effect bundle')
+                      help='also export shipped shader stage pairs and render-state selections from a readable effect bundle, '
+                           'and the graphics stage states for prepare-graphics --effects (code alone, code and effects)')
     scan.add_argument('--program-recipes', action='store_true',
                       help='require complete code-store header coverage and emit program-keyed compute recipes')
     select = commands.add_parser('select', help='select shipped compute pass programs for prepare --select')
@@ -353,8 +381,10 @@ def main():
     prep.add_argument('--signatures', type=Path)
     graphics = commands.add_parser('prepare-graphics', help='prepare generic graphics modules and pipeline signatures')
     graphics.add_argument('store', type=Path)
-    graphics.add_argument('signatures', type=Path)
+    graphics.add_argument('signatures', type=Path, nargs='?', help='recorded pipeline manifest')
     graphics.add_argument('output', type=Path, help='new graphics-* directory beside the driver tool')
+    graphics.add_argument('--effects', type=Path, action='append', default=[],
+                          help='effect state manifest from graphics-precache/effects.py')
     gpu = commands.add_parser('driver')
     gpu.add_argument('work', type=Path)
     gpu.add_argument('--modules-only', action='store_true')
@@ -372,8 +402,13 @@ def main():
         except (KeyError, OSError, ValueError) as error:
             select.error(str(error))
     if args.command == 'prepare-graphics':
+        if args.signatures is None and not args.effects:
+            graphics.error('give recorded signatures, --effects or both')
         script = Path(__file__).resolve().parents[1] / 'graphics-precache/generic.py'
-        return subprocess.run([sys.executable, script, args.store, args.signatures, args.output]).returncode
+        command = [sys.executable, script, args.store, *([args.signatures] if args.signatures else []), args.output]
+        for path in args.effects:
+            command.extend(('--effects', path))
+        return subprocess.run(command).returncode
     binary = args.binary.resolve(strict=True)
     if args.command == 'inventory':
         return inventory(args, binary)

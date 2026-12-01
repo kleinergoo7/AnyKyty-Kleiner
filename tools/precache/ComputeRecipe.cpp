@@ -33,8 +33,9 @@ int PrepareComputeRecipe(const char* signatures) {
 		const std::vector<uint8_t> bytes {std::istreambuf_iterator<char>(file), {}};
 		PipelineManifest library;
 		uint32_t skipped = 0;
-		if (!LoadManifest(bytes, library, &skipped) || library.modules.empty()) return 64;
+		if (!LoadManifest(bytes, library, &skipped)) return 64;
 		if (skipped != 0) std::fprintf(stderr, "Ignored %u incompatible signature records\n", skipped);
+		if (library.modules.empty()) std::fprintf(stderr, "No readable signature record, the program is synthesized\n");
 		for (auto& record: library.modules) {
 			if (record.stage == ShaderType::Compute && record.code_hash == input.hash) recorded.push_back(std::move(record));
 		}
@@ -45,6 +46,7 @@ int PrepareComputeRecipe(const char* signatures) {
 		return 65;
 	}
 	PipelineManifest manifest;
+	uint32_t         dropped = 0;
 	for (size_t index = 0; index < prepared.modules.size(); ++index) {
 		const auto& module = prepared.modules[index];
 		auto        info   = std::get<ShaderComputeInputInfo>(module.input);
@@ -63,12 +65,23 @@ int PrepareComputeRecipe(const char* signatures) {
 			    auto translated   = ShaderRecompiler::TranslateProgram(source.decoded, options);
 			    result = ShaderRecompiler::CompileProgram(std::move(translated), options, module.specialization,
 			                                              module.push_data_cursor);
-		    }) || result.spirv.empty()) continue;
+		    }) || result.spirv.empty()) {
+			std::fprintf(stderr, "Compute module %zu of %016llx produced no SPIR-V\n", index,
+			             static_cast<unsigned long long>(input.hash));
+			++dropped;
+			continue;
+		}
 		std::ofstream spv("compute-" + std::to_string(index) + ".spv", std::ios::binary);
 		spv.write(reinterpret_cast<const char*>(result.spirv.data()), result.spirv.size() * sizeof(uint32_t));
 		spv.close();
 		if (!spv) return 74;
 		manifest.modules.push_back(module);
+	}
+	if (dropped != 0) {
+		std::ofstream count("compute.dropped");
+		count << dropped << '\n';
+		count.close();
+		if (!count) return 74;
 	}
 	if (manifest.modules.empty()) return 66;
 	const auto bytes = SaveManifest(manifest);

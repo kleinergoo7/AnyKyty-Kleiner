@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -10,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
@@ -449,6 +451,317 @@ void printTail(const std::string& log) {
     std::cerr << (log.size() > TailBytes ? log.substr(log.size() - TailBytes) : log) << '\n';
 }
 
+namespace heap_images {
+
+constexpr std::uint64_t Bytes = 0x80000;
+constexpr std::uint64_t Headers = GuestBase + 0x100;
+constexpr std::uint64_t Codes = GuestBase + 0x1000;
+constexpr std::uint64_t Commands = GuestBase + 0x6000;
+constexpr std::uint64_t Images = GuestBase + 0x10000;
+constexpr std::uint64_t RowImages = GuestBase + 0x8000;
+constexpr std::uint64_t Output = GuestBase + 0x30000;
+constexpr std::uint64_t Msaa = GuestBase + 0x40000;
+constexpr std::uint32_t RowCount = 15;
+constexpr std::uint32_t Rgba8Srgb = 130;
+constexpr std::uint32_t R8Srgb = 128;
+constexpr std::uint32_t R32UInt = 20;
+constexpr std::uint32_t R32SInt = 21;
+constexpr std::uint32_t R32Float = 22;
+constexpr std::uint32_t Image2D = 9;
+constexpr std::uint32_t Image3D = 10;
+constexpr std::uint32_t ImageCube = 11;
+constexpr std::uint32_t Image2DArray = 13;
+constexpr std::uint32_t Image2DMsaa = 14;
+constexpr std::uint32_t RenderTargetTile = 0x1b;
+
+enum Program : std::uint32_t { WriteCube, Write3D, WriteLayers, WriteMips, WriteMsaa, ReadCube, Read3D, ReadLayers, ReadMips,
+                               ReadMsaa, ReadSint, ReadSrgb, ReadDepth, ProgramCount };
+
+const std::array<std::vector<std::uint32_t>, ProgramCount> Code{{
+    {0xbe9403ffu, 0x40010000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0x34040088u, 0x4a040414u, 0xf0201118u, 0x00000206u, 0xbf810000u},
+    {0xbe9403ffu, 0x40020000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0x34040088u, 0x4a040414u, 0xf0201110u, 0x00000206u, 0xbf810000u},
+    {0xbe9403ffu, 0x40030000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0x34040088u, 0x4a040414u, 0xf0201128u, 0x00000206u, 0xbf810000u},
+    {0xbe9403ffu, 0x40040000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0x34040088u, 0x4a040414u, 0xf0241108u, 0x00000206u, 0xbf810000u},
+    {0xbe9403ffu, 0x40050000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0x34040088u, 0x4a040414u, 0xf0201130u, 0x00000206u, 0xbf810000u},
+    {0xbe9403ffu, 0x40060000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0xf0001f18u, 0x00000206u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002020au, 0xbf810000u},
+    {0xbe9403ffu, 0x40070000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0xf0001f10u, 0x00000206u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002020au, 0xbf810000u},
+    {0xbe9403ffu, 0x40080000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0xf0001f28u, 0x00000206u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002020au, 0xbf810000u},
+    {0xbe9403ffu, 0x40090000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0xf0041f08u, 0x00000206u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002020au, 0xbf810000u},
+    {0xbe9403ffu, 0x400a0000u, 0x360c0083u, 0xd5480007u, 0x02090500u, 0x2c100084u, 0xf0001f30u, 0x00000206u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002020au, 0xbf810000u},
+    {0xbe9403ffu, 0x400b0000u, 0x7e0c0300u, 0x7e0e0280u, 0xf0001f08u, 0x00000206u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002020au, 0xbf810000u},
+    {0xbe9403ffu, 0x400c0000u, 0x7e0c0300u, 0x7e0e0280u, 0xf0001f08u, 0x00000206u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002020au, 0xbf810000u},
+    {0xbe9403ffu, 0x400d0000u, 0x7e0e0d00u, 0x060e0ef0u, 0x100e0effu, 0x3c800000u, 0x7e1002f0u, 0x7e0c02f2u, 0x7e060280u, 0x7e080280u,
+     0x7e0a0280u, 0xf0bc0108u, 0x00600206u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002020au, 0xbf810000u},
+}};
+
+struct Texture {
+    std::uint64_t address;
+    std::uint32_t format;
+    std::uint32_t type;
+    std::uint32_t width;
+    std::uint32_t height;
+    std::uint32_t depth = 1;
+    std::uint32_t last_level = 0;
+    std::uint32_t tile = 0;
+    std::uint32_t swizzle = 0xfacu;
+};
+
+std::array<std::uint32_t, 8> tsharp(const Texture& texture) {
+    const auto base = texture.address >> 8u;
+    return {static_cast<std::uint32_t>(base),
+            static_cast<std::uint32_t>((base >> 32u) & 0xffu) | (texture.format << 20u) | (((texture.width - 1u) & 3u) << 30u),
+            ((texture.width - 1u) >> 2u) | ((texture.height - 1u) << 14u),
+            texture.swizzle | (texture.last_level << 16u) | (texture.tile << 20u) | (texture.type << 28u),
+            texture.depth - 1u, texture.last_level << 4u, 0u, 0u};
+}
+
+std::array<std::uint32_t, 16> userData(const Texture& texture, std::uint32_t row, std::uint32_t compare = 0u) {
+    std::array<std::uint32_t, 16> words{};
+    const auto image = tsharp(texture);
+    std::ranges::copy(image, words.begin());
+    const auto address = Output + std::uint64_t{row} * RowBytes;
+    words[8] = static_cast<std::uint32_t>(address);
+    words[9] = static_cast<std::uint32_t>((address >> 32u) & 0xffffu);
+    words[10] = RowBytes;
+    words[11] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+    words[12] = 0x12u | (compare << 12u);
+    return words;
+}
+
+std::uint32_t written(Program writer, std::uint32_t lane) {
+    return 0x40010000u + static_cast<std::uint32_t>(writer) * 0x10000u + (lane << 8u);
+}
+
+float srgbToLinear(std::uint8_t value) {
+    const float c = static_cast<float>(value) / 255.0f;
+    return c <= 0.04045f ? c / 12.92f : static_cast<float>(std::pow((c + 0.055) / 1.055, 2.4));
+}
+
+struct Step {
+    Program program;
+    Texture texture;
+    std::uint32_t row = UINT32_MAX;
+    std::uint32_t compare = 0u;
+};
+
+struct Expect {
+    std::uint32_t row;
+    const char* what;
+    std::function<bool(std::uint32_t, const std::uint32_t*, std::string&)> lane;
+};
+
+int run(const std::filesystem::path& tool, const std::filesystem::path& root) {
+    using AgcDriver::FrameCallKind;
+    setVariable("KYTY_SHADER_VARIANT_LOG", "1");
+    setVariable("KYTY_GENERIC_COMPUTE_VARIANT", "0");
+    setVariable("KYTY_GENERIC_COMPUTE_SPECIALIZE", "0");
+    setVariable("KYTY_ASYNC_PIPELINES", "0");
+    setVariable("KYTY_GPU_PIPELINE", "0");
+    setVariable("ANYPS5_NO_SHADER_CACHE", "1");
+    auto memory = std::vector<std::byte>(Bytes);
+    const auto image = [](std::uint32_t slot) { return Images + std::uint64_t{slot} * 0x8000u; };
+    const auto row_image = [](std::uint32_t slot) { return RowImages + std::uint64_t{slot} * 0x1000u; };
+    const auto pair = [&](Program writer, Program reader, Texture uint_image, std::uint32_t row, std::vector<Step>& steps) {
+        auto float_image = uint_image;
+        float_image.address += 0x4000u;
+        if (uint_image.tile == RenderTargetTile) float_image.address = uint_image.address + 0x10000u;
+        float_image.format = R32Float;
+        steps.push_back({writer, uint_image});
+        steps.push_back({writer, float_image});
+        steps.push_back({reader, uint_image, row});
+        steps.push_back({reader, float_image, row + 1u});
+    };
+    std::vector<Step> steps;
+    pair(WriteCube, ReadCube, {image(0), R32UInt, ImageCube, 4, 4}, 0, steps);
+    pair(Write3D, Read3D, {image(1), R32UInt, Image3D, 4, 4, 4}, 2, steps);
+    pair(WriteLayers, ReadLayers, {image(2), R32UInt, Image2DArray, 4, 4, 4}, 4, steps);
+    pair(WriteMips, ReadMips, {image(3), R32UInt, Image2D, 32, 32, 1, 3}, 6, steps);
+    pair(WriteMsaa, ReadMsaa, {Msaa, R32UInt, Image2DMsaa, 4, 4, 1, 2, RenderTargetTile}, 8, steps);
+    const Texture sint{row_image(0), R32SInt, Image2D, Lanes, 1};
+    const Texture uint{row_image(1), R32UInt, Image2D, Lanes, 1};
+    const Texture rgba{row_image(2), Rgba8Srgb, Image2D, Lanes, 1};
+    const Texture red{row_image(3), R8Srgb, Image2D, Lanes, 1};
+    const Texture depth{row_image(4), R32Float, Image2D, Lanes, 8, 1, 0, 0, 0x204u};
+    steps.push_back({ReadSint, sint, 10});
+    steps.push_back({ReadSint, uint, 11});
+    steps.push_back({ReadSrgb, rgba, 12});
+    steps.push_back({ReadSrgb, red, 13});
+    steps.push_back({ReadDepth, depth, 14, 2u});
+    std::array<std::int32_t, Lanes> sint_texels{};
+    std::array<std::uint32_t, Lanes> uint_texels{};
+    std::array<std::uint8_t, Lanes * 4u> rgba_texels{};
+    std::array<std::uint8_t, Lanes> red_texels{};
+    std::array<float, Lanes * 8u> depth_texels{};
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        sint_texels[lane] = -1000 + 37 * static_cast<std::int32_t>(lane);
+        uint_texels[lane] = 0x12345600u + lane;
+        rgba_texels[lane * 4u] = static_cast<std::uint8_t>(lane * 4u);
+        rgba_texels[lane * 4u + 1u] = static_cast<std::uint8_t>(255u - lane * 4u);
+        rgba_texels[lane * 4u + 2u] = static_cast<std::uint8_t>((lane * 7u) & 0xffu);
+        rgba_texels[lane * 4u + 3u] = 128u;
+        red_texels[lane] = static_cast<std::uint8_t>(lane * 4u + 1u);
+        for (std::uint32_t y = 0; y < 8u; ++y) depth_texels[y * Lanes + lane] = (lane & 1u) != 0u ? 1.0f : 0.25f;
+    }
+    write(memory, sint.address, std::span<const std::int32_t>(sint_texels));
+    write(memory, uint.address, std::span<const std::uint32_t>(uint_texels));
+    write(memory, rgba.address, std::span<const std::uint8_t>(rgba_texels));
+    write(memory, red.address, std::span<const std::uint8_t>(red_texels));
+    write(memory, depth.address, std::span<const float>(depth_texels));
+    std::vector<std::uint32_t> filled(RowCount * RowBytes / 4u, Fill);
+    write(memory, Output, std::span<const std::uint32_t>(filled));
+    for (std::uint32_t program = 0; program < ProgramCount; ++program) {
+        writeShader(memory, Code[program], Headers + program * 0x100u, Codes + program * 0x400u);
+    }
+    std::vector<std::uint32_t> commands;
+    for (const auto& step: steps) {
+        appendDirectDispatch(commands, Codes + step.program * 0x400u,
+                             userData(step.texture, step.row == UINT32_MAX ? RowCount : step.row, step.compare));
+    }
+    write(memory, Commands, std::span<const std::uint32_t>(commands));
+
+    const auto capture = root / "heap-images" / "capture";
+    std::filesystem::create_directories(capture.parent_path());
+    {
+        AgcDriver::FrameCaptureWriter writer(capture);
+        writer.WriteRange(GuestBase, memory.size(), AgcDriver::FrameRangeKind::Watched, 0, 7);
+        const auto snapshot = writer.WriteSnapshot(GuestBase, memory);
+        std::uint64_t ordinal = 0;
+        const auto emit = [&](AgcDriver::FrameCall call) {
+            call.ordinal = ++ordinal;
+            call.timeNs = ordinal * 1000u;
+            call.thread = 1;
+            writer.WriteCall(call);
+        };
+        for (std::uint32_t program = 0; program < ProgramCount; ++program) {
+            emit({.kind = FrameCallKind::RegisterShader, .address = Headers + program * 0x100u});
+        }
+        emit({.kind = FrameCallKind::RegisterVideoOutput, .values = {7}});
+        emit({.kind = FrameCallKind::DisplayBuffer, .address = Output,
+              .values = {0, 0x8000000022000000ull, Width, RowCount * RowBytes / (Width * 4u), 0, 0, 0, 0, 0}});
+        emit({.kind = FrameCallKind::FrameStart, .values = {1}});
+        emit({.kind = FrameCallKind::Submit, .address = Commands, .size = commands.size()});
+        emit({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
+        emit({.kind = FrameCallKind::End, .accepted = 2});
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
+                      "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":" +
+                      std::to_string(ProgramCount + 2u) + ",\"ranges\":1,\"snapshot_bytes\":" + std::to_string(snapshot) +
+                      ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
+    }
+    const auto log = root / "heap-images" / "replay.log";
+    const auto frames = root / "heap-images" / "frames";
+    const auto dump = root / "heap-images" / "output.bin";
+    const auto command = quote(tool) + " " + quote(capture) + " --strict --no-synthesize --repeat 1 --cold-pipelines --frames " +
+                         quote(frames) + " --dump \"" + std::to_string(Output) + ":" + std::to_string(RowCount * RowBytes) + ":" +
+                         dump.string() + "\" > " + quote(log) + " 2>&1";
+    std::fflush(nullptr);
+#ifdef _WIN32
+    const int status = std::system(('"' + command + '"').c_str());
+#else
+    const int status = std::system(command.c_str());
+#endif
+    Replay result;
+    result.status = status;
+    result.log = readFile(log);
+    result.dump = readFile(dump);
+    result.completed = status == 0 && result.dump.size() == RowCount * RowBytes;
+    if (!result.completed) {
+        std::cerr << "compute heap image replay files: " << root << '\n';
+        printTail(result.log);
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr && vulkanUnavailable(result)) return 77;
+        std::cerr << "the compute heap image replay did not complete\n";
+        return 1;
+    }
+    std::vector<std::uint32_t> words(RowCount * RowBytes / 4u);
+    std::memcpy(words.data(), result.dump.data(), RowCount * RowBytes);
+    const auto near = [](std::uint32_t bits, float expected) {
+        float value = 0.0f;
+        std::memcpy(&value, &bits, sizeof(value));
+        return std::fabs(value - expected) <= std::max(1e-5f, std::fabs(expected) * 0.01f);
+    };
+    std::vector<Expect> expects;
+    const std::array<std::pair<Program, const char*>, 5> stored{{{WriteCube, "cube"}, {Write3D, "3D"}, {WriteLayers, "layers"},
+                                                                  {WriteMips, "mips"}, {WriteMsaa, "MSAA"}}};
+    for (std::uint32_t index = 0; index < stored.size(); ++index) {
+        const auto writer = stored[index].first;
+        for (std::uint32_t half = 0; half < 2u; ++half) {
+            expects.push_back({index * 2u + half, stored[index].second, [writer](std::uint32_t lane, const std::uint32_t* texel, std::string& seen) {
+                seen = std::to_string(texel[0]);
+                return texel[0] == written(writer, lane);
+            }});
+        }
+    }
+    expects.push_back({10, "Sint", [&](std::uint32_t lane, const std::uint32_t* texel, std::string& seen) {
+        seen = std::to_string(static_cast<std::int32_t>(texel[0]));
+        return static_cast<std::int32_t>(texel[0]) == sint_texels[lane];
+    }});
+    expects.push_back({11, "Uint", [&](std::uint32_t lane, const std::uint32_t* texel, std::string& seen) {
+        seen = std::to_string(texel[0]);
+        return texel[0] == uint_texels[lane];
+    }});
+    expects.push_back({12, "sRGB RGBA8", [&](std::uint32_t lane, const std::uint32_t* texel, std::string& seen) {
+        seen = std::to_string(texel[0]) + "," + std::to_string(texel[1]) + "," + std::to_string(texel[2]) + "," + std::to_string(texel[3]);
+        return near(texel[0], srgbToLinear(rgba_texels[lane * 4u])) && near(texel[1], srgbToLinear(rgba_texels[lane * 4u + 1u])) &&
+               near(texel[2], srgbToLinear(rgba_texels[lane * 4u + 2u])) && near(texel[3], 128.0f / 255.0f);
+    }});
+    expects.push_back({13, "sRGB R8", [&](std::uint32_t lane, const std::uint32_t* texel, std::string& seen) {
+        seen = std::to_string(texel[0]);
+        return near(texel[0], srgbToLinear(red_texels[lane]));
+    }});
+    expects.push_back({14, "depth compare", [&](std::uint32_t lane, const std::uint32_t* texel, std::string& seen) {
+        seen = std::to_string(texel[0]);
+        return near(texel[0], (lane & 1u) != 0u ? 1.0f : 0.0f);
+    }});
+    std::string failure;
+    for (const auto& expect: expects) {
+        for (std::uint32_t lane = 0; lane < Lanes && failure.empty(); ++lane) {
+            std::string seen;
+            if (!expect.lane(lane, words.data() + (expect.row * RowBytes) / 4u + lane * 4u, seen)) {
+                failure = std::string(expect.what) + " row " + std::to_string(expect.row) + " lane " + std::to_string(lane) +
+                          " read " + seen;
+            }
+        }
+    }
+    std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> builds;
+    for (auto at = result.log.find(BuildLine); at != std::string::npos; at = result.log.find(BuildLine, at + 1u)) {
+        const auto end = result.log.find('\n', at);
+        const auto line = result.log.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        const auto shader = line.find(" shader=");
+        const auto heap = line.find(" heap_images=");
+        if (shader == std::string::npos || heap == std::string::npos) continue;
+        auto& entry = builds[line.substr(shader + 8u, 16u)];
+        ++entry.first;
+        entry.second = std::max<std::uint32_t>(entry.second, static_cast<std::uint32_t>(std::stoul(line.substr(heap + 13u))));
+    }
+    std::uint32_t heap_programs = 0;
+    for (const auto& [shader, entry]: builds) {
+        if (entry.second == 0u) continue;
+        ++heap_programs;
+        if (entry.first != 1u && failure.empty()) {
+            failure = "the heap program " + shader + " built " + std::to_string(entry.first) +
+                      " modules for images of two numeric classes";
+        }
+    }
+    constexpr std::uint32_t Readers = ProgramCount - ReadCube;
+    if (failure.empty() && heap_programs != Readers) {
+        failure = std::to_string(heap_programs) + " of the " + std::to_string(Readers) + " reading programs read the image heap";
+    }
+    if (failure.empty() && result.log.find("takes the exact path") != std::string::npos) {
+        failure = "an image of the replay left the heap for the exact path";
+    }
+    if (!failure.empty()) {
+        std::cerr << "compute heap image replay files: " << root << '\n';
+        printTail(result.log);
+        std::cerr << failure << '\n';
+        return 1;
+    }
+    if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) std::filesystem::remove_all(root);
+    std::cout << "kyty_shim_compute_heap_images: ok (" << Readers << " programs read the heap: cube, 3D, layers, mips, MSAA, "
+              << "Sint, sRGB, depth compare; cube storage on the exact path)\n";
+    return 0;
+}
+
+}
+
 std::uint64_t manifestCompute(const std::string& log) {
     const auto at = log.rfind("; compute pipelines ");
     unsigned built = 0, cached = 0, failed = 0;
@@ -733,14 +1046,16 @@ int main(int argc, char** argv) {
     try {
         if (argc == 4 && std::strcmp(argv[2], "--direct-captures") == 0) return directCaptures(argv[3]);
         if (argc != 2 && (argc != 3 || (std::strcmp(argv[2], "--prepared") != 0 &&
-                                          std::strcmp(argv[2], "--rt-stats-cache") != 0))) {
-            throw std::runtime_error("usage: kyty_shim_generic_compute_replay_tests <agc_frame_replay> [--prepared|--rt-stats-cache]");
+                                          std::strcmp(argv[2], "--rt-stats-cache") != 0 &&
+                                          std::strcmp(argv[2], "--heap-images") != 0))) {
+            throw std::runtime_error("usage: kyty_shim_generic_compute_replay_tests <agc_frame_replay> [--prepared|--rt-stats-cache|--heap-images]");
         }
         const std::filesystem::path tool = argv[1];
         const auto root = std::filesystem::temp_directory_path() /
                           ("kyty-generic-compute-replay-" +
                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(root);
+        if (argc == 3 && std::strcmp(argv[2], "--heap-images") == 0) return heap_images::run(tool, root);
         if (argc == 3) return std::strcmp(argv[2], "--prepared") == 0 ? prepared(tool, root) : rtStatsCache(tool, root);
         const bool vulkan_required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
         setVariable("KYTY_SHADER_VARIANT_LOG", "1");
