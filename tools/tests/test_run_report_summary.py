@@ -102,6 +102,26 @@ class RunReportSummaryTests(unittest.TestCase):
         self.assertNotIn("fixture::function_5", summary)
         self.assertNotIn("fixture: instruction_5", summary)
 
+    def test_compute_compile_defects_are_reported_with_their_programs(self):
+        report = self.report("stop-none.json")
+        self.assertNotIn("DEFECT", render(report))
+        programs = [f"{index:016x}" for index in range(7)]
+        report["shaders"]["computeCompileDefects"] = {"severity": "DEFECT", "count": 12, "programs": programs, "unlisted": 3}
+        summary = render(report)
+        self.assertIn("DEFECT: 12 compute pipeline compiles after startup across 7 listed programs", summary)
+        self.assertIn("  - program 0000000000000004", summary)
+        self.assertNotIn("program 0000000000000005", summary)
+        self.assertIn("  - 2 more programs in the full report", summary)
+        self.assertIn("  - 3 compiles of programs beyond the list", summary)
+        report["shaders"]["computeCompileDefects"] = {"severity": "DEFECT", "count": 1, "programs": ["\x1b[31m"], "unlisted": 0}
+        summary = render(report)
+        self.assertIn("DEFECT: 1 compute pipeline compile after startup across 1 listed program", summary)
+        self.assertNotIn("\x1b", summary)
+        self.assertNotIn("beyond the list", summary)
+        report["shaders"]["computeCompileDefects"] = {"count": 1, "programs": "0000000000000001"}
+        with self.assertRaises(ValueError):
+            render(report)
+
     def test_summary_marks_uncollected_sections(self):
         report = self.report("stop-missing-function.json")
         report["coverage"]["milestones"] = False
