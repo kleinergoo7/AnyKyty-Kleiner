@@ -3119,6 +3119,7 @@ static bool GraphicsHeapViewable(const ResourcePlan& program, uint32_t index, co
 	    !WalkedDescriptor(program, image.source, value) || NullImageDescriptor(value) ||
 	    !ValidImageDescriptor(value, image.r128))
 		return true;
+	if (value.dword_count >= 8u && ((value.dwords[5] >> 25u) & 1u) != 0u) return false;
 	value.dword_count    = 8u;
 	auto profile         = image;
 	profile.skip_degamma = SamplerSkipsDegamma(program, snapshot, index);
