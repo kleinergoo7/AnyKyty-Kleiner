@@ -993,6 +993,10 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			     ir.shader_hash, refusal.c_str());
 			spirv.clear();
 		} else {
+			if (!Spirv::Canonicalize(spirv)) {
+				LOGF("ShaderRecompiler %s wave64 split kept without canonical form: hash=0x%016" PRIx64 "\n", stage,
+				     ir.shader_hash);
+			}
 			LOGF("ShaderRecompiler %s wave64 split across subgroups: hash=0x%016" PRIx64 " threads=%u\n", stage,
 			     ir.shader_hash,
 			     std::max(group->threads_num[0], 1u) * std::max(group->threads_num[1], 1u) *

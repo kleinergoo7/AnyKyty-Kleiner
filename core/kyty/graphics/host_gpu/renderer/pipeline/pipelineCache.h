@@ -1239,8 +1239,8 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                          const ShaderModule& module, vk::PipelineCache cache);
 #if defined(ANYPS5_KYTY)
+[[nodiscard]] bool PipelineBinariesUsable(const GraphicContext& graphics);
 [[nodiscard]] uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics);
-[[nodiscard]] bool CanUseComputeBinaries(const GraphicContext& graphics, const ShaderModule& module);
 #endif
 struct DriverCreations {
 	uint32_t running = 0;

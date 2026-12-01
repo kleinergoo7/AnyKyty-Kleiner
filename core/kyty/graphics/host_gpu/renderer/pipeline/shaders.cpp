@@ -188,7 +188,6 @@ void AuditBinaryCreation(const char* kind, uint64_t variant, bool lookup, std::s
 
 constexpr uint32_t                MaxComputeBinaryCount = 16;
 constexpr uint32_t                MaxComputeBinaryBytes = 32u << 20;
-constexpr uint32_t                MinComputeBinaryWords = 50'000;
 constexpr std::array<char, 8>     ComputeBinaryMagic {'K', 'Y', 'T', 'Y', 'C', 'B', '1', '\0'};
 std::atomic<uint64_t>             g_compute_binary_files {0};
 
@@ -346,7 +345,7 @@ struct ComputeBinaryHandles {
 template <class CreateInfo>
 std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::filesystem::path& path,
                                                 const ComputeBinaryHeader& expected, CreateInfo info,
-                                                vk::Pipeline& pipeline, BinaryLookup& lookup) {
+                                                vk::Pipeline& pipeline, BinaryLookup& lookup, bool allow_empty) {
 	lookup = {};
 	std::ifstream file(path, std::ios::binary | std::ios::ate);
 	if (!file) {
@@ -368,9 +367,27 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	std::memcpy(&header, bytes.data(), sizeof(header));
 	lookup.reason = "header";
 	if (header.magic != ComputeBinaryMagic || !header.device.Valid() || !header.pipeline.Valid() ||
-	    header.device != expected.device || header.pipeline != expected.pipeline || header.count == 0 ||
+	    header.device != expected.device || header.pipeline != expected.pipeline ||
+	    (header.count == 0 && !allow_empty) ||
 	    header.count > MaxComputeBinaryCount) {
 		return std::nullopt;
+	}
+	const auto instantiate = [&]() -> std::optional<vk::Result> {
+		const auto result = MemoryTelemetry::Create(device, nullptr, info, pipeline);
+		if (result == vk::Result::eSuccess && pipeline) {
+			lookup = {.reason = "restored"};
+			return result;
+		}
+		if (pipeline) {
+			MemoryTelemetry::Destroy(device, pipeline);
+			pipeline = nullptr;
+		}
+		if (result == vk::Result::eErrorDeviceLost) return result;
+		lookup = {.reason = "driver-pipeline", .result = result};
+		return std::nullopt;
+	};
+	if (header.count == 0) {
+		return bytes.size() == sizeof(header) ? instantiate() : std::nullopt;
 	}
 	size_t offset = sizeof(header);
 	lookup.reason = "records";
@@ -411,7 +428,7 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	ComputeBinaryHandles                   handles(device, header.count);
 	vk::PipelineBinaryHandlesInfoKHR       created {.pipelineBinaryCount = header.count,
 	                                                .pPipelineBinaries   = handles.handles.data()};
-	auto result = device.createPipelineBinariesKHR(&create, nullptr, &created);
+	const auto result = device.createPipelineBinariesKHR(&create, nullptr, &created);
 	if (result == vk::Result::eErrorDeviceLost) {
 		return result;
 	}
@@ -423,20 +440,7 @@ std::optional<vk::Result> RestorePipelineBinary(vk::Device device, const std::fi
 	                                    .binaryCount       = header.count,
 	                                    .pPipelineBinaries = handles.handles.data()};
 	info.pNext = &binaries;
-	result     = MemoryTelemetry::Create(device, nullptr, info, pipeline);
-	if (result == vk::Result::eSuccess && pipeline) {
-		lookup = {.reason = "restored"};
-		return result;
-	}
-	if (pipeline) {
-		MemoryTelemetry::Destroy(device, pipeline);
-		pipeline = nullptr;
-	}
-	if (result == vk::Result::eErrorDeviceLost) {
-		return result;
-	}
-	lookup = {.reason = "driver-pipeline", .result = result};
-	return std::nullopt;
+	return instantiate();
 }
 
 uint64_t ProcessId() {
@@ -460,8 +464,10 @@ bool WriteComputeBinaryFile(const std::filesystem::path& path, const ComputeBina
 		std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
 		if (file) {
 			file.write(reinterpret_cast<const char*>(&header), sizeof(header));
-			file.write(reinterpret_cast<const char*>(records.data()),
-			           static_cast<std::streamsize>(records.size_bytes()));
+			if (!records.empty()) {
+				file.write(reinterpret_cast<const char*>(records.data()),
+				           static_cast<std::streamsize>(records.size_bytes()));
+			}
 			for (const auto& blob: blobs) {
 				file.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
 			}
@@ -480,13 +486,14 @@ bool WriteComputeBinaryFile(const std::filesystem::path& path, const ComputeBina
 }
 
 bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, ComputeBinaryHeader header,
-                       vk::Pipeline pipeline) {
+                       vk::Pipeline pipeline, bool allow_empty) {
 	const vk::PipelineBinaryCreateInfoKHR create {.pipeline = pipeline};
 	vk::PipelineBinaryHandlesInfoKHR      counted {};
 	if (device.createPipelineBinariesKHR(&create, nullptr, &counted) != vk::Result::eSuccess ||
-	    counted.pipelineBinaryCount == 0 || counted.pipelineBinaryCount > MaxComputeBinaryCount) {
+	    counted.pipelineBinaryCount > MaxComputeBinaryCount) {
 		return false;
 	}
+	if (counted.pipelineBinaryCount == 0) return allow_empty && WriteComputeBinaryFile(path, header, {}, {});
 	ComputeBinaryHandles             handles(device, counted.pipelineBinaryCount);
 	vk::PipelineBinaryHandlesInfoKHR created {.pipelineBinaryCount = counted.pipelineBinaryCount,
 	                                          .pPipelineBinaries   = handles.handles.data()};
@@ -524,8 +531,9 @@ bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, Com
 
 template <class CreateInfo>
 std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphics, CreateInfo info,
-                                                   vk::PipelineCache driver_cache, ComputePipelineCacheMode cache_mode,
-                                                   vk::Pipeline& pipeline, const char*& mode, uint64_t shader_hash) {
+                                                  ComputePipelineCacheMode cache_mode, vk::Pipeline& pipeline,
+                                                  const char*& mode, const char* kind, bool allow_empty = false,
+                                                  uint64_t shader_hash = 0) {
 	const auto device = graphics.device;
 	info.flags &= ~vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 	vk::PipelineBinaryKeyKHR  exact {};
@@ -539,12 +547,11 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	}
 	const auto path = graphics.compute_pipeline_binary_directory /
 	                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash());
-	constexpr const char* kind = std::is_same_v<CreateInfo, vk::ComputePipelineCreateInfo> ? "compute" : "graphics";
 	const auto            name = path.filename().string();
 	const auto            hash = header.pipeline.Hash();
 	BinaryLookup          lookup {.reason = "skipped"};
 	if (cache_mode != ComputePipelineCacheMode::KnownMiss) {
-		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup);
+		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup, allow_empty);
 		if (restored) {
 			mode = "binary";
 			return restored;
@@ -559,27 +566,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	if (cache_mode == ComputePipelineCacheMode::Lookup) {
 		return std::nullopt;
 	}
-	if (driver_cache && !graphics.pipeline_cache_lookup_enabled) {
-		return std::nullopt;
-	}
 	const char* cache = cache_mode == ComputePipelineCacheMode::KnownMiss ? "miss" : "none";
-	if (cache_mode == ComputePipelineCacheMode::Full && driver_cache) {
-		auto probe = info;
-		probe.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
-		const auto found = MemoryTelemetry::Create(device, driver_cache, probe, pipeline);
-		if (found == vk::Result::eSuccess && pipeline) {
-			mode = "lookup";
-			return found;
-		}
-		if (pipeline) {
-			MemoryTelemetry::Destroy(device, pipeline);
-			pipeline = nullptr;
-		}
-		if (found == vk::Result::eErrorDeviceLost) {
-			return found;
-		}
-		cache = "miss";
-	}
 	const vk::PipelineCreateFlags2CreateInfoKHR flags {
 	    .pNext = info.pNext,
 	    .flags = vk::PipelineCreateFlags2KHR(static_cast<VkPipelineCreateFlags2KHR>(
@@ -603,7 +590,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		}
 		return std::nullopt;
 	}
-	const bool saved = SaveComputeBinary(device, path, header, pipeline);
+	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty);
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
 	static_cast<void>(device.releaseCapturedPipelineDataKHR(&release, nullptr));
@@ -633,11 +620,7 @@ void LogDriverCompileSummary(std::string_view scope) {
 	}
 }
 
-uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics) {
-	return ComputeBinaryDeviceKey(graphics).Hash();
-}
-
-static bool PipelineBinariesUsable(const GraphicContext& graphics) {
+bool PipelineBinariesUsable(const GraphicContext& graphics) {
 	const auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
 	return graphics.compute_pipeline_binaries && !graphics.compute_pipeline_binary_directory.empty() &&
 	       dispatcher.vkGetPipelineKeyKHR != nullptr &&
@@ -645,8 +628,9 @@ static bool PipelineBinariesUsable(const GraphicContext& graphics) {
 	       dispatcher.vkGetPipelineBinaryDataKHR != nullptr && dispatcher.vkReleaseCapturedPipelineDataKHR != nullptr;
 }
 
-bool CanUseComputeBinaries(const GraphicContext& graphics, const ShaderModule& module) {
-	return module.spirv_words >= MinComputeBinaryWords && PipelineBinariesUsable(graphics);
+uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics) {
+	if (!graphics.compute_pipeline_binaries || VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineKeyKHR == nullptr) return 0;
+	return ComputeBinaryDeviceKey(graphics).Hash();
 }
 
 #endif
@@ -1223,6 +1207,20 @@ public:
 		for (const auto* stage: m_stages) {
 			t_driver_creation.words += stage != nullptr ? stage->spirv_words : 0;
 		}
+		if (PipelineBinariesUsable(m_graphics) && !(m_graphics.fn_get_shader_info && mesh && m_stages[3])) {
+			const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+			const char* mode = "none";
+			pipeline_info.flags = flags;
+			const auto binary = CreatePipelineWithBinary(
+			    m_graphics, pipeline_info, lookup ? ComputePipelineCacheMode::Lookup : ComputePipelineCacheMode::Full,
+			    out, mode, "graphics");
+			if (binary) {
+				AuditBinaryCreation("graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key), lookup, mode, *binary);
+				return *binary;
+			}
+		}
+		if ((flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired) &&
+		    (!cache || !m_graphics.pipeline_cache_lookup_enabled)) return vk::Result::ePipelineCompileRequired;
 		const auto create = [&](vk::PipelineCreateFlags create_flags) {
 			pipeline_info.flags = create_flags;
 			const auto result = CreateLoggedGraphicsPipeline(m_graphics.device, cache, pipeline_info, out);
@@ -1292,12 +1290,25 @@ public:
 			const ScopedDriverCreation creation(
 			    {Name(0, "vs-lib"), Name(1, "hs-lib"), Name(2, "ds-lib"), Name(3, "ps-lib")},
 			    {Hash(0), Hash(1), Hash(2), Hash(3)});
+			const auto flags = create.flags | extra;
+			const auto key = PipelineCache::GraphicsPipelineKeyHash {}(m_key);
+			const bool lookup = static_cast<bool>(extra & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+			std::optional<vk::Result> binary;
+			if (PipelineBinariesUsable(m_graphics)) {
+				const char* mode = "none";
+				create.flags = flags;
+				binary = CreatePipelineWithBinary(
+				    m_graphics, create, lookup ? ComputePipelineCacheMode::Lookup : ComputePipelineCacheMode::Full,
+				    handle, mode, "graphics_library", create.stageCount == 0);
+				if (binary) AuditBinaryCreation("graphics_library", key, lookup, mode, *binary);
+			}
 			const auto build = [&](vk::PipelineCreateFlags flags) {
 				create.flags = flags;
 				return CreateLoggedGraphicsPipeline(m_graphics.device, cache, create, handle, "graphics_library");
 			};
-			result = CreateAuditedPipeline(m_graphics, "graphics_library", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
-			                               create.flags | extra, handle, build);
+			result = binary ? *binary
+			         : lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled) ? vk::Result::ePipelineCompileRequired
+			         : CreateAuditedPipeline(m_graphics, "graphics_library", key, flags, handle, build);
 		}
 		if (result != vk::Result::eSuccess && result != vk::Result::ePipelineCompileRequired) {
 			Log::WriteToConsoleAndLog(fmt::format("[kyty-gpl] graphics pipeline library {} failed: {}\n",
@@ -1757,8 +1768,8 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		t_driver_creation.module = module.id;
 		const bool driver_lookup = lookup && graphics.pipeline_cache_lookup_enabled && driver_cache;
 		std::optional<vk::Result> binary;
-		if (CanUseComputeBinaries(graphics, module)) {
-			binary = CreatePipelineWithBinary(graphics, info, driver_cache, cache_mode, pipeline.pipeline, mode,
+		if (PipelineBinariesUsable(graphics)) {
+			binary = CreatePipelineWithBinary(graphics, info, cache_mode, pipeline.pipeline, mode, "compute", false,
 			                                  module.info.shader_hash);
 		}
 		if (binary) {
@@ -1774,9 +1785,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 				ReportComputeCompileDefect(graphics, module.info.shader_hash);
 				DriverClock::duration elapsed {};
 				const auto result = TimeDriverCall(call, elapsed);
-				const char* binary_state = !PipelineBinariesUsable(graphics)                  ? "off"
-				                           : module.spirv_words < MinComputeBinaryWords ? "small"
-				                                                                          : "failed";
+				const char* binary_state = PipelineBinariesUsable(graphics) ? "failed" : "off";
 				const char* cache = cache_mode == ComputePipelineCacheMode::KnownMiss ? "miss"
 				                    : driver_cache                                     ? "direct"
 				                                                                       : "none";
@@ -1824,7 +1833,7 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
                          const ShaderModule& module, vk::PipelineCache cache) {
 	const bool driver_lookup = graphics.pipeline_cache_lookup_enabled && cache != nullptr;
 #if defined(ANYPS5_KYTY)
-	if (!driver_lookup && !CanUseComputeBinaries(graphics, module)) {
+	if (!driver_lookup && !PipelineBinariesUsable(graphics)) {
 		return false;
 	}
 #else

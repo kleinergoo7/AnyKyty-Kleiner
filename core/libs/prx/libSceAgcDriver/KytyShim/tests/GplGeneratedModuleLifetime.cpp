@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <ranges>
@@ -221,6 +222,7 @@ int DrawGplGeneratedModuleLifetime() {
 	vk::PhysicalDeviceMeshShaderPropertiesEXT  selected_mesh_props {};
 	uint32_t                                   family                 = 0;
 	bool                                       has_barycentric        = false;
+	bool                                       has_binaries           = false;
 	bool                                       lacking_device_features = false;
 	for (const auto candidate: Checked(instance.enumeratePhysicalDevices(), "device enumeration")) {
 		const auto extensions = Checked(candidate.enumerateDeviceExtensionProperties(nullptr),
@@ -239,8 +241,12 @@ int DrawGplGeneratedModuleLifetime() {
 			continue;
 		}
 		const bool candidate_bary = has_ext(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+		const bool candidate_binaries = has_ext(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
+		                                has_ext(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
 
 		vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_features;
+		vk::PhysicalDevicePipelineBinaryFeaturesKHR             binary_features;
+		vk::PhysicalDeviceMaintenance5FeaturesKHR              maintenance5;
 		vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT   gpl_features;
 		vk::PhysicalDeviceMeshShaderFeaturesEXT                mesh_features;
 		vk::PhysicalDeviceDepthClipControlFeaturesEXT          depth_clip_control;
@@ -255,6 +261,11 @@ int DrawGplGeneratedModuleLifetime() {
 		depth_clip_control.pNext = &depth_clip_enable;
 		depth_clip_enable.pNext  = candidate_bary ? &bary_features : nullptr;
 		features.pNext           = &v13_features;
+		if (candidate_binaries) {
+			maintenance5.pNext = depth_clip_enable.pNext;
+			binary_features.pNext = &maintenance5;
+			depth_clip_enable.pNext = &binary_features;
+		}
 		candidate.getFeatures2(&features);
 
 		const auto families = candidate.getQueueFamilyProperties();
@@ -288,6 +299,7 @@ int DrawGplGeneratedModuleLifetime() {
 		selected_mesh_props = mesh_props;
 		family              = static_cast<uint32_t>(graphics - families.begin());
 		has_barycentric     = candidate_bary && bary_features.fragmentShaderBarycentric;
+		has_binaries        = candidate_binaries && binary_features.pipelineBinaries && maintenance5.maintenance5;
 		if (!software) break;
 	}
 	if (!physical) {
@@ -311,6 +323,10 @@ int DrawGplGeneratedModuleLifetime() {
 	if (has_barycentric) {
 		enabled_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
 	}
+	if (has_binaries) {
+		enabled_extensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+		enabled_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+	}
 	const float               priority = 1.0f;
 	vk::DeviceQueueCreateInfo queue_info;
 	queue_info.queueFamilyIndex = family;
@@ -319,6 +335,10 @@ int DrawGplGeneratedModuleLifetime() {
 
 	vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR bary_features;
 	bary_features.fragmentShaderBarycentric = VK_TRUE;
+	vk::PhysicalDevicePipelineBinaryFeaturesKHR binary_features;
+	binary_features.pipelineBinaries = VK_TRUE;
+	vk::PhysicalDeviceMaintenance5FeaturesKHR maintenance5;
+	maintenance5.maintenance5 = VK_TRUE;
 	vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gpl_features;
 	gpl_features.graphicsPipelineLibrary = VK_TRUE;
 	vk::PhysicalDeviceMeshShaderFeaturesEXT mesh_features;
@@ -339,6 +359,11 @@ int DrawGplGeneratedModuleLifetime() {
 	gpl_features.pNext            = &depth_clip_control;
 	depth_clip_control.pNext      = &depth_clip_enable;
 	depth_clip_enable.pNext       = has_barycentric ? &bary_features : nullptr;
+	if (has_binaries) {
+		maintenance5.pNext = depth_clip_enable.pNext;
+		binary_features.pNext = &maintenance5;
+		depth_clip_enable.pNext = &binary_features;
+	}
 	vk::PhysicalDeviceFeatures2 features;
 	features.features.shaderInt64        = VK_TRUE;
 	features.features.tessellationShader = VK_TRUE;
@@ -430,6 +455,37 @@ int DrawGplGeneratedModuleLifetime() {
 	PipelineCache::Pipeline rect_pipeline {};
 	rect_pipeline.native_bindings = true;
 	CreateGraphicsPipelineLayout(graphics, rect_pipeline, rect_key, rect_stages);
+
+	if (has_binaries) {
+		namespace fs = std::filesystem;
+		const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+		const auto directory = fs::temp_directory_path() / ("kyty-gpl-binaries-" + std::to_string(nonce));
+		graphics.compute_pipeline_binaries = true;
+		graphics.compute_pipeline_binary_directory = directory;
+		graphics.driver_id = driver.driverID;
+		const auto destroy = [&](const BuiltGraphicsPipelineLibrary& library) {
+			MemoryTelemetry::Destroy(device, library.pipeline);
+			for (auto module: library.owned_modules) device.destroyShaderModule(module, nullptr);
+		};
+		for (const auto part: {PipelineLibraryPart::PreRasterization, PipelineLibraryPart::FragmentShader,
+		                       PipelineLibraryPart::VertexInput, PipelineLibraryPart::FragmentOutput}) {
+			const auto capture = CreateGraphicsPipelineLibrary(
+			    graphics, rect_pipeline.pipeline_layout, true, rect_key, rect_stages, part, {}, {});
+			Require(static_cast<bool>(capture.pipeline), "could not build a graphics pipeline library");
+			destroy(capture);
+			const auto restore = CreateGraphicsPipelineLibrary(
+			    graphics, rect_pipeline.pipeline_layout, true, rect_key, rect_stages, part, {},
+			    vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+			Require(static_cast<bool>(restore.pipeline), "could not restore a graphics pipeline library");
+			destroy(restore);
+		}
+		graphics.compute_pipeline_binaries = false;
+		graphics.compute_pipeline_binary_directory.clear();
+		const auto files = static_cast<size_t>(std::distance(fs::directory_iterator(directory), fs::directory_iterator {}));
+		Require(files >= 2 && files <= 4, "graphics pipeline library files are missing or duplicated");
+		fs::remove_all(directory);
+		std::printf("%s: captured and restored four library parts using %zu files\n", Name, files);
+	}
 
 	g_spy.real_create           = dispatch.vkCreateShaderModule;
 	g_spy.real_destroy          = dispatch.vkDestroyShaderModule;

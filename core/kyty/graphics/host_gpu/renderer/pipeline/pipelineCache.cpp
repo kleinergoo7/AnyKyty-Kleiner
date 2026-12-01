@@ -2217,12 +2217,14 @@ bool PipelineCache::InitializeDriverCache() {
 	}
 #if defined(ANYPS5_KYTY)
 	if (m_graphics.pipeline_cache_persistent) {
-		m_driver_cache_path = DriverCachePath(title_id, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)));
 		if (m_graphics.compute_pipeline_binaries && !Config::GraphicsDebugDumpEnabled()) {
 			m_graphics.compute_pipeline_binary_directory =
 			    PipelineCacheDirectory() / (PipelineCacheTitleStem(title_id) + ".compute-v1");
-			PipelineCacheLog("Vulkan compute pipeline binaries: {}",
+			PipelineCacheLog("Vulkan pipeline binaries: {}",
 			                 Common::PathToString(m_graphics.compute_pipeline_binary_directory));
+		}
+		if (!PipelineBinariesUsable(m_graphics)) {
+			m_driver_cache_path = DriverCachePath(title_id, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)));
 		}
 	}
 #else
@@ -3635,7 +3637,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 		bool reused    = false;
 #if defined(ANYPS5_KYTY)
 		if (job.compute) {
-			cache_hit = (job.module->linked_prepared || CanUseComputeBinaries(m_graphics, *job.module)) &&
+			cache_hit = (job.module->linked_prepared || PipelineBinariesUsable(m_graphics)) &&
 			            FindComputePipeline(m_graphics, pipeline, *job.module, m_driver_cache);
 			reused    = cache_hit;
 		} else {
@@ -4836,7 +4838,8 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 #if defined(ANYPS5_KYTY)
 bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
                                               const std::array<const ShaderModule*, 4>& stages, bool allow_link) {
-	const bool cached = m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr;
+	const bool cached = PipelineBinariesUsable(m_graphics) ||
+	                    (m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr);
 	const bool linked = allow_link && m_libraries != nullptr && PipelineLibraries::Eligible(stages);
 	if (!cached && !linked) {
 		return false;
@@ -4872,7 +4875,7 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		return false;
 	}
 	CreateGraphicsPipelineLayout(m_graphics, pipeline, key, stages);
-	if (m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr) {
+	if (PipelineBinariesUsable(m_graphics) || (m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr)) {
 		vk::Pipeline cached = nullptr;
 		if (CreateGraphicsPipelineWhole(m_graphics, pipeline, key, stages, m_driver_cache,
 		                                vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired,
@@ -5210,7 +5213,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			return &pipeline;
 		}
 	}
-	if ((module.linked_prepared || CanUseComputeBinaries(m_graphics, module)) &&
+	if ((module.linked_prepared || PipelineBinariesUsable(m_graphics)) &&
 	    FindComputePipeline(m_graphics, pipeline, module, m_driver_cache)) {
 		NoteInstalledComputeReady(module.id, pipeline);
 		NoteUse(pipeline, stages);
