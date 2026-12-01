@@ -805,13 +805,13 @@ uint32_t EmitGetDispatchThreadExtent(ValueEmitContext& ctx, const IR::Inst& inst
 	return EmitValueIfElse(
 	    state, indirect, u32,
 	    [&] {
-		    const auto base    = PackU64(state, EmitShaderDataDwordLoad(state, start + 1u),
-		                                 EmitShaderDataDwordLoad(state, start + 2u));
+		    const auto base    = PackU64(state, EmitShaderDataDwordLoad(state, start + IR::DispatchExtentAddressDword),
+		                                 EmitShaderDataDwordLoad(state, start + IR::DispatchExtentAddressDword + 1u));
 		    const auto address = Binary(state, spv::OpIAdd, TypeU64(state), base, ConstantU64(state, axis * 4u));
 		    const auto value   = state.builder.AllocateId();
-		    state.builder.AddFunction(spv::OpAtomicLoad, u32, value,
+		    state.builder.AddFunction(spv::OpLoad, u32, value,
 		                              Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address),
-		                              ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone));
+		                              spv::MemoryAccessAlignedMask, 4u);
 		    return value;
 	    },
 	    [&] { return Unary(state, spv::OpNot, u32, word); });

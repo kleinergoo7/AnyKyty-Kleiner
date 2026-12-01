@@ -215,21 +215,25 @@ struct Device::State {
         return subgroup_control && host_subgroup >= min_subgroup && host_subgroup <= max_subgroup;
     }
 
-    HostBuffer CreateHostBuffer(std::uint64_t bytes, Cleanup& cleanup) const {
+    HostBuffer CreateHostBuffer(std::uint64_t bytes, Cleanup& cleanup,
+                                vk::BufferUsageFlags usage = vk::BufferUsageFlagBits::eStorageBuffer) const {
         HostBuffer result;
         vk::BufferCreateInfo info;
         result.bytes = std::max<std::uint64_t>((bytes + 15u) & ~std::uint64_t {15u}, 16u);
         info.size = result.bytes;
-        info.usage = vk::BufferUsageFlagBits::eStorageBuffer;
+        info.usage = usage;
         result.buffer = Checked(device.createBuffer(info), "buffer creation");
         cleanup.Add([this, buffer = result.buffer] { device.destroyBuffer(buffer); });
         const auto needs = device.getBufferMemoryRequirements(result.buffer);
         const auto flags = vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent;
         for (std::uint32_t type = 0; type < memory.memoryTypeCount && !result.memory; type++) {
             if ((needs.memoryTypeBits >> type & 1u) == 0u || (memory.memoryTypes[type].propertyFlags & flags) != flags) continue;
+            vk::MemoryAllocateFlagsInfo addressable;
+            addressable.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
             vk::MemoryAllocateInfo allocate;
             allocate.allocationSize = needs.size;
             allocate.memoryTypeIndex = type;
+            if (usage & vk::BufferUsageFlagBits::eShaderDeviceAddress) allocate.pNext = &addressable;
             result.memory = Checked(device.allocateMemory(allocate), "memory allocation");
             cleanup.Add([this, memory = result.memory] { device.freeMemory(memory); });
         }
@@ -466,9 +470,13 @@ std::vector<std::uint32_t> Device::Run(const Kernel& kernel, const Program& prog
         Require(static_cast<bool>(buffers[index].buffer), "buffer descriptor " + std::to_string(index) + " has no resource");
     }
     if (layout.dispatch_thread_dword != Recompiler::IR::PushData::NoStart) {
-        shader_data[layout.dispatch_thread_dword] = Recompiler::IR::DispatchExtentWord(threads);
-        shader_data[layout.dispatch_thread_dword + 1u] = Recompiler::IR::DispatchExtentWord(1u);
-        shader_data[layout.dispatch_thread_dword + 2u] = Recompiler::IR::DispatchExtentWord(1u);
+        const auto readable = s.CreateHostBuffer(16u, cleanup, vk::BufferUsageFlagBits::eStorageBuffer |
+                                                                   vk::BufferUsageFlagBits::eShaderDeviceAddress);
+        vk::BufferDeviceAddressInfo address_info;
+        address_info.buffer = readable.buffer;
+        const std::uint32_t extent[3] {threads, 1u, 1u};
+        Recompiler::IR::WriteDispatchExtent(shader_data.data() + layout.dispatch_thread_dword, extent,
+                                            s.device.getBufferAddress(address_info));
     }
     Recompiler::IR::PushData push;
     Require(layout.push_data_start_dword + shader_data.size() <= push.dwords.size(), "the push data overflows");

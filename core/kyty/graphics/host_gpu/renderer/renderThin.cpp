@@ -168,10 +168,11 @@ bool RenderExecutor::TryThinDispatch(CommandBuffer& buffer, const HW::ComputeSha
 
 static bool ThinPushLayout(const ShaderRecompiler::IR::CompiledShaderInfo& program, std::span<const uint32_t> user_data,
                            const uint32_t (&dispatch_threads)[3], std::span<const uint32_t> shader_data,
-                           Thin::PushPlan& plan) {
+                           uint64_t extent_address, Thin::PushPlan& plan) {
 	if (!Thin::MakePushPlan(program, static_cast<uint32_t>(user_data.size()), plan)) {
 		return false;
 	}
+	plan.extent_address = extent_address;
 	ShaderRecompiler::IR::PushData packed;
 	Thin::PackPushData(plan, user_data, dispatch_threads, packed);
 	return Thin::SamePushData(plan, shader_data, packed);
@@ -198,7 +199,8 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	auto&               plan = entry.plan;
 	const auto user_sgprs = std::min<uint32_t>(cs_regs.cs_regs.user_sgpr, HW::UserSgprInfo::SGPRS_MAX);
 	facts.push_layout     = ThinPushLayout(program, std::span<const uint32_t> {cs_regs.cs_user_sgpr.value, user_sgprs},
-	                                       input_info.dispatch_threads_num, bindings.shader_data, plan.push);
+	                                       input_info.dispatch_threads_num, bindings.shader_data,
+	                                       m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress(), plan.push);
 	entry.refusals         = Thin::Classify(facts);
 	entry.learned          = m_context.FrameNumber();
 	plan.pipeline          = pipeline.pipeline;
@@ -241,7 +243,7 @@ void RenderExecutor::ClassifyThinDraw(std::span<PreparedBindings* const> stages,
 		facts.lds_storage    = prepared->shared_memory.buffer != nullptr;
 		facts.indirect_args_on_cpu = op->m_kind == Thin::OperationKind::IndirectDraw;
 		Thin::PushPlan plan;
-		facts.push_layout = ThinPushLayout(program, runtime.resources->user_data, no_threads, prepared->shader_data, plan);
+		facts.push_layout = ThinPushLayout(program, runtime.resources->user_data, no_threads, prepared->shader_data, 0u, plan);
 		refusals |= Thin::Classify(facts);
 	}
 	op->m_refusals = refusals;

@@ -433,7 +433,7 @@ void DefineDescriptors(EmitterState& state) {
 	bindings.memory_offset_dword = static_cast<uint32_t>(info.user_data_registers.size());
 	if (info.uses_dispatch_threads) {
 		bindings.dispatch_thread_dword = bindings.memory_offset_dword;
-		bindings.memory_offset_dword += 3u;
+		bindings.memory_offset_dword += IR::DispatchExtentDwords;
 	}
 	if (info.ray_query_mirror) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;

@@ -179,7 +179,7 @@ bool MakePushPlan(const ShaderRecompiler::IR::CompiledShaderInfo& program, uint3
 	plan.dwords           = bindings.ShaderDataDwords();
 	plan.dispatch_thread  = bindings.dispatch_thread_dword;
 	plan.count            = static_cast<uint32_t>(registers.size());
-	const uint32_t threads = plan.dispatch_thread != PushData::NoStart ? 3u : 0u;
+	const uint32_t threads = plan.dispatch_thread != PushData::NoStart ? ShaderRecompiler::IR::DispatchExtentDwords : 0u;
 	if (bindings.ray_query_dword != PushData::NoStart || registers.size() > plan.sgprs.size()) {
 		return false;
 	}
@@ -212,7 +212,7 @@ void PackPushData(const PushPlan& plan, std::span<const uint32_t> user_sgpr, con
 		words[index]    = sgpr < user_sgpr.size() ? user_sgpr[sgpr] : 0u;
 	}
 	if (plan.dispatch_thread != PushData::NoStart) {
-		std::ranges::transform(dispatch_threads, words + plan.dispatch_thread, ShaderRecompiler::IR::DispatchExtentWord);
+		ShaderRecompiler::IR::WriteDispatchExtent(words + plan.dispatch_thread, dispatch_threads, plan.extent_address);
 	}
 }
 

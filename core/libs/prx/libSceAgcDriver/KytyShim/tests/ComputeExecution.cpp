@@ -602,23 +602,18 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	        what + ": the snapshot has no bank word for an image");
 	HostBuffer extent_buffer;
 	if (layout.dispatch_thread_dword != Recompiler::IR::PushData::NoStart) {
-		auto* words = shader_data.data() + layout.dispatch_thread_dword;
-		if (dispatch.indirect_threads) {
-			extent_buffer = CreateHostBuffer(gpu, 16u, vk::BufferUsageFlagBits::eStorageBuffer |
-			                                               vk::BufferUsageFlagBits::eShaderDeviceAddress);
-			const std::array<uint32_t, 3> extent {dispatch.extent, 1u, 1u};
-			std::memcpy(extent_buffer.mapped, extent.data(), sizeof(extent));
-			vk::BufferDeviceAddressInfo address_info;
-			address_info.buffer    = extent_buffer.buffer;
-			const uint64_t address = gpu.device.getBufferAddress(address_info);
-			words[0] = Recompiler::IR::DispatchExtentAddressMarker;
-			words[1] = static_cast<uint32_t>(address);
-			words[2] = static_cast<uint32_t>(address >> 32u);
-		} else if (dispatch.thread_dimensions) {
-			words[0] = Recompiler::IR::DispatchExtentWord(dispatch.extent);
-			words[1] = Recompiler::IR::DispatchExtentWord(1u);
-			words[2] = Recompiler::IR::DispatchExtentWord(1u);
-		}
+		auto* words   = shader_data.data() + layout.dispatch_thread_dword;
+		extent_buffer = CreateHostBuffer(gpu, 16u, vk::BufferUsageFlagBits::eStorageBuffer |
+		                                               vk::BufferUsageFlagBits::eShaderDeviceAddress);
+		const std::array<uint32_t, 4> extent {dispatch.indirect_threads ? dispatch.extent : 0u, 1u, 1u, 0u};
+		std::memcpy(extent_buffer.mapped, extent.data(), sizeof(extent));
+		vk::BufferDeviceAddressInfo address_info;
+		address_info.buffer    = extent_buffer.buffer;
+		const uint64_t address = gpu.device.getBufferAddress(address_info);
+		const uint32_t direct[3] {dispatch.thread_dimensions ? dispatch.extent : 0u, dispatch.thread_dimensions ? 1u : 0u,
+		                          dispatch.thread_dimensions ? 1u : 0u};
+		if (dispatch.indirect_threads) Recompiler::IR::WriteDispatchExtentAddress(words, address);
+		else Recompiler::IR::WriteDispatchExtent(words, direct, address);
 	}
 	Recompiler::IR::PushData push;
 	if (layout.UsesPushData()) {
