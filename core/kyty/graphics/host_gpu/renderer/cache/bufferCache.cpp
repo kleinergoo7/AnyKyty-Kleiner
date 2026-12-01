@@ -883,6 +883,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 	uint64_t          pages_begin = 0;
 	uint64_t          pages_end   = 0;
 	ReadbackQueueRead queue_read;
+	std::vector<ReadbackPublication::Ticket> joined_publications;
 	const auto request_start = m_trace_writers ? SteadyNs() : 0;
 	auto trace = m_trace_writers ? std::make_shared<ReadbackTrace>(vaddr, size, command_processor, guest_fault, is_write) : nullptr;
 	if (command_processor) {
@@ -939,7 +940,17 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		read_size    = guest_fault && !command_processor ? ReadAheadSize(vaddr, size) : size;
 		pages_begin  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 		pages_end    = Common::AlignUp(vaddr + read_size, TRACKER_PAGE_SIZE);
-		tick         = InFlightReadbackTick(pages_begin, pages_end);
+		tick         = FindInFlightReadback(pages_begin, pages_end, joined_publications);
+		if (guest_fault && tick == 0 && !joined_publications.empty() &&
+		    !m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
+			if (trace) trace->path = "joined_inflight";
+			m_readback_count++;
+			return;
+		}
+		if (!joined_publications.empty()) {
+			tick = std::max(tick, InFlightReadbackTick(pages_begin, pages_end));
+			joined_publications.clear();
+		}
 		if (trace && tick != 0) trace->path = "inflight";
 		m_readback_count++;
 		const bool guest_read = guest_fault && !is_write;
@@ -990,6 +1001,17 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 	});
 	if (trace) trace->dispatch_call = SteadyNs() - dispatch_start;
 	note_split(split.other_dispatch_ns, dispatch_start);
+	if (!joined_publications.empty()) {
+		const auto join_start = trace ? SteadyNs() : 0;
+		for (const auto& publication: joined_publications) {
+			ReadbackPublication::Wait(publication);
+		}
+		if (trace) {
+			trace->join += SteadyNs() - join_start;
+			trace->total = SteadyNs() - request_start;
+		}
+		return;
+	}
 	if (tick == 0) {
 		if (trace) trace->total = SteadyNs() - request_start;
 		return;
@@ -1241,8 +1263,15 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	read.slot           = slot;
 	read.needed         = needed;
 	read.recorded       = m_scheduler.CurrentTick();
-	read.publication    = slot->publication.Begin(pages_begin, pages_end);
-	m_inflight_readbacks.push_back({pages_begin, pages_end, read.recorded});
+	std::vector<uint64_t> follower_pages;
+	if (!read.followers.empty()) {
+		follower_pages.reserve(read.followers.size());
+		for (const auto& follower: read.followers) {
+			follower_pages.push_back(follower.page);
+		}
+	}
+	read.publication    = slot->publication.Begin(pages_begin, pages_end, std::move(follower_pages));
+	m_inflight_readbacks.push_back({pages_begin, pages_end, read.recorded, read.publication});
 	if (read.followers.empty()) {
 		m_scheduler.DeferPriorityOperation(
 		    [request = read.publication] { request->copied.wait(false, std::memory_order_acquire); },
@@ -1253,7 +1282,7 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	ranges.reserve(read.followers.size() + 1);
 	ranges.emplace_back(pages_begin, pages_end - pages_begin);
 	for (const auto& follower: read.followers) {
-		m_inflight_readbacks.push_back({follower.page, follower.page + TRACKER_PAGE_SIZE, read.recorded});
+		m_inflight_readbacks.push_back({follower.page, follower.page + TRACKER_PAGE_SIZE, read.recorded, read.publication});
 		ranges.emplace_back(follower.page, TRACKER_PAGE_SIZE);
 	}
 	m_scheduler.DeferPriorityOperation(
@@ -1331,6 +1360,23 @@ uint64_t BufferCache::InFlightReadbackTick(uint64_t begin, uint64_t end) const {
 	for (const auto& readback: m_inflight_readbacks) {
 		if (readback.begin < end && begin < readback.end) {
 			tick = std::max(tick, readback.tick);
+		}
+	}
+	return tick;
+}
+
+uint64_t BufferCache::FindInFlightReadback(uint64_t begin, uint64_t end,
+                                           std::vector<ReadbackPublication::Ticket>& publications) const {
+	uint64_t tick = 0;
+	for (const auto& readback: m_inflight_readbacks) {
+		if (readback.begin < end && begin < readback.end) {
+			if (readback.publication) {
+				if (std::find(publications.begin(), publications.end(), readback.publication) == publications.end()) {
+					publications.push_back(readback.publication);
+				}
+			} else {
+				tick = std::max(tick, readback.tick);
+			}
 		}
 	}
 	return tick;

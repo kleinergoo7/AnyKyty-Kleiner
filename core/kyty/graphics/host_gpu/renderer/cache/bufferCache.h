@@ -388,6 +388,8 @@ private:
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
 	void ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault, bool command_processor);
 	[[nodiscard]] uint64_t InFlightReadbackTick(uint64_t begin, uint64_t end) const;
+	[[nodiscard]] uint64_t FindInFlightReadback(uint64_t begin, uint64_t end,
+	                                            std::vector<ReadbackPublication::Ticket>& publications) const;
 	void ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
 	                     uint64_t tick, bool is_write);
 	struct CopyFeedback;
@@ -519,9 +521,10 @@ private:
 	WriteTicks                                        m_write_ticks;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_pending_writes;
 	struct InFlightReadback {
-		uint64_t begin = 0;
-		uint64_t end   = 0;
-		uint64_t tick  = 0;
+		uint64_t                    begin = 0;
+		uint64_t                    end   = 0;
+		uint64_t                    tick  = 0;
+		ReadbackPublication::Ticket publication;
 	};
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
 	uint64_t                                          m_device_address_tick    = 0;
