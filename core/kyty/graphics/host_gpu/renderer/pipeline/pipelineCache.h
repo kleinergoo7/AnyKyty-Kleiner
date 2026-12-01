@@ -199,6 +199,18 @@ private:
 #endif
 };
 
+struct DeferredHeapRequest {
+	enum class Kind : uint8_t { Null, Table, List };
+	Kind                                               kind = Kind::Null;
+	ShaderRecompiler::IR::ImageResource                root;
+	std::vector<uint32_t>                              fixed_kinds;
+	std::vector<ShaderRecompiler::IR::DescriptorValue> values;
+	ShaderRecompiler::IR::ImageHeapRequest             table;
+	const void*                                        owner    = nullptr;
+	uint32_t                                           resource = 0;
+	uint32_t                                           offset   = UINT32_MAX;
+};
+
 struct ProgramResolution {
 	static constexpr uint32_t MaxStages = 4;
 
@@ -206,15 +218,18 @@ struct ProgramResolution {
 	std::array<ShaderRecompiler::IR::ResourceSpecialization, MaxStages> specializations;
 	std::array<const ShaderRecompiler::IR::ResourcePlan*, MaxStages>    plans {};
 	GuestReadLog                                                        reads;
+	std::array<std::vector<DeferredHeapRequest>, MaxStages>             heap_requests;
 	uint32_t                                                            stages = 0;
 	bool                                                                refreshed_words = false;
 	bool                                                                translate_only  = false;
 
 	void Reset() {
 		reads.Clear();
+		for (auto& requests: heap_requests) requests.clear();
 		stages          = 0;
 		refreshed_words = false;
 	}
+	[[nodiscard]] bool AcquireDeferredHeap(ShaderRecompiler::IR::ImageHeapSource& heap);
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool Revalidate(bool gpu_flat_loads = false,
 	                              const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr) {
@@ -238,6 +253,25 @@ struct ProgramResolution {
 	}
 #endif
 };
+
+class DeferredImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
+public:
+	static constexpr uint32_t Slots = UINT32_MAX;
+
+	explicit DeferredImageHeap(std::vector<DeferredHeapRequest>& requests): m_requests(requests) {}
+
+	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request, ShaderRecompiler::IR::ImageHeapView& view) override;
+	bool AcquireList(const ShaderRecompiler::IR::ImageHeapList& list, ShaderRecompiler::IR::ImageHeapView& view) override;
+	bool NullSlots(ShaderRecompiler::IR::ImageHeapView& view) override;
+
+private:
+	DeferredHeapRequest& Add(DeferredHeapRequest::Kind kind, ShaderRecompiler::IR::ImageHeapView& view);
+
+	std::vector<DeferredHeapRequest>& m_requests;
+};
+
+[[nodiscard]] bool PlaceDeferredHeap(const ShaderModule& module, const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                                     std::vector<DeferredHeapRequest>& requests);
 
 class CommandScheduler;
 struct GpuGuestWrite;

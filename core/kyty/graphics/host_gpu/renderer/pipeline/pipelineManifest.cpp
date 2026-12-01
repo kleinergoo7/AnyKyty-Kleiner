@@ -615,7 +615,7 @@ struct PipelineCache::ManifestState {
 		for (size_t i = 0; i < stages.size(); ++i) {
 			if (pipeline.stages[i] != ManifestPipeline::NoStage) stages[i] = modules[pipeline.stages[i]];
 		}
-		if (pipeline.plain_pixel && stages[3] != nullptr) stages[3] = stages[3]->plain.get();
+		if (pipeline.plain_pixel && stages[3] != nullptr && stages[3]->plain != nullptr) stages[3] = stages[3]->plain.get();
 		return stages;
 	}
 
