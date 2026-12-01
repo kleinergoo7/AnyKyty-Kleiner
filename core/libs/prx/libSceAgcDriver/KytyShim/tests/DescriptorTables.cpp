@@ -2197,11 +2197,60 @@ std::string TableIdShader(uint32_t binding, uint32_t count, uint32_t base) {
 )";
 }
 
+struct FailFirstFixedTableSet {
+	inline static PFN_vkAllocateDescriptorSets original = nullptr;
+	inline static uint32_t calls = 0;
+
+	FailFirstFixedTableSet() {
+		original = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateDescriptorSets;
+		calls = 0;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateDescriptorSets = Allocate;
+	}
+
+	~FailFirstFixedTableSet() { VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateDescriptorSets = original; }
+
+	static VKAPI_ATTR VkResult VKAPI_CALL Allocate(VkDevice device, const VkDescriptorSetAllocateInfo* info,
+	                                              VkDescriptorSet* sets) {
+		if (++calls == 1) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		return original(device, info, sets);
+	}
+};
+
+void CheckFixedTableRingRecovery(GraphicContext& graphics) {
+	const vk::DescriptorSetLayoutBinding binding {0, vk::DescriptorType::eSampledImage, 512,
+	                                              vk::ShaderStageFlagBits::eCompute};
+	const auto layout = Checked(graphics.device.createDescriptorSetLayout({.bindingCount = 1, .pBindings = &binding}),
+	                            "descriptor pressure layout");
+	DescriptorHeap::RegisterLayout(layout, std::span(&binding, 1));
+	{
+		RenderContext context(graphics);
+		auto& executor = context.GetRenderExecutor();
+		auto& timeline = context.GetCommandScheduler().GetMasterSemaphore();
+		using Access = RenderExecutorTestAccess;
+		const auto pending = timeline.CurrentTick();
+		Require(Access::AllocateFixedTableRing(executor, 1, 1, 0, layout), "old completed set exists");
+		Require(Access::AllocateFixedTableRing(executor, 2, 2, pending, layout), "unfinished set exists");
+		Require(Access::AllocateFixedTableRing(executor, 3, 4, 0, layout), "active table set exists");
+		Access::FinishFixedTablePreparations(executor, 3);
+		{
+			const FailFirstFixedTableSet failure;
+			Check(Access::AllocateFixedTableRing(executor, 4, 5, pending, layout),
+			      "set allocation retries after reclaiming an old completed ring");
+			Check(FailFirstFixedTableSet::calls == 2, "one bounded pressure retry");
+		}
+		Check(Access::FixedTableRingCount(executor, 1) == 0, "completed inactive ring released");
+		Check(Access::FixedTableRingCount(executor, 2) == 1, "uncompleted ring retained");
+		Check(Access::FixedTableRingCount(executor, 3) == 1, "currently prepared table retained");
+	}
+	graphics.device.destroyDescriptorSetLayout(layout);
+}
+
 int FixedTablesContent() {
 	g_name = "kyty_shim_fixed_image_table_content";
 	constexpr uint32_t Images = 600, Slots = 300, Capacity = 512, Programs = 8, Rounds = 4;
 	RuntimeTableDevice device;
 	if (const auto code = device.Open(RuntimeTableTextures::Bytes(Images) + 0x20000u); code != 0) return code == 77 ? 77 : Finish();
+	CheckFixedTableRingRecovery(device.gpu.graphics);
 	{
 		RenderContext renderer(device.gpu.graphics);
 		renderer.MapMemory(device.address, device.bytes);
