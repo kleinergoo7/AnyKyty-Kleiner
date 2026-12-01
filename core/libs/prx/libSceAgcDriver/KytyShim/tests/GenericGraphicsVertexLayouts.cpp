@@ -80,8 +80,8 @@ struct Layout {
     std::array<Binding, 3> bindings;
 };
 
-constexpr Layout LayoutA{{{{0, 75, 4, 0, false}, {1, 20, 1, 4, true}}}, {{{16, Vertices}, {8, 1}, {4, 0}}}};
-constexpr Layout LayoutB{{{{2, 56, 3, 4, false}, {0, 27, 2, 2, false}}}, {{{6, Vertices}, {4, 0}, {12, 2}}}};
+constexpr Layout LayoutA{{{{0, 75, 4, 0, false}, {1, 27, 2, 4, true}}}, {{{16, Vertices}, {8, 1}, {4, 0}}}};
+constexpr Layout LayoutB{{{{2, 56, 3, 4, false}, {0, 11, 1, 2, false}}}, {{{6, Vertices}, {4, 0}, {12, 2}}}};
 
 struct Region {
     std::uint64_t attributes = 0;
@@ -264,15 +264,15 @@ void writeLayout(std::span<std::byte> memory, const Layout& layout, const Region
                 case 75:
                     for (std::uint32_t c = 0; c < 4; ++c) writeValue(memory, at + 4u * c, 0x1000u + 0x10u * v + c);
                     break;
-                case 20: writeValue(memory, at, 0xabcd0001u); break;
+                case 27:
+                    writeValue(memory, at, static_cast<std::uint16_t>(0xabcdu + v));
+                    writeValue(memory, at + 2u, static_cast<std::uint16_t>(0x0001u + v));
+                    break;
                 case 56:
                     for (std::uint32_t c = 0; c < 4; ++c)
                         writeValue(memory, at + c, static_cast<std::uint8_t>((v + c) % 2u == 0u ? 0xffu : 0x00u));
                     break;
-                case 27:
-                    writeValue(memory, at, static_cast<std::uint16_t>(0x1234u + v));
-                    writeValue(memory, at + 2u, static_cast<std::uint16_t>(0xbeefu - v));
-                    break;
+                case 11: writeValue(memory, at, static_cast<std::uint16_t>(0x1234u + v)); break;
                 default: throw std::runtime_error("fixture format without data");
             }
         }
@@ -293,17 +293,17 @@ std::array<std::uint32_t, Vertices * 8u> expected(const Layout& layout) {
                 case 75:
                     for (std::uint32_t c = 0; c < 4; ++c) item[c] = inside ? 0x1000u + 0x10u * index + c : 0u;
                     break;
-                case 20: item[0] = inside ? 0xabcd0001u : 0u; item[3] = 1u; break;
+                case 27:
+                    item[0] = inside ? 0xabcdu + index : 0u;
+                    item[1] = inside ? 0x0001u + index : 0u;
+                    item[3] = 1u;
+                    break;
                 case 56:
                     for (std::uint32_t c = 0; c < 3; ++c)
                         item[c] = inside && (index + c) % 2u == 0u ? bits(1.0f) : 0u;
                     item[3] = bits(1.0f);
                     break;
-                case 27:
-                    item[0] = inside ? 0x1234u + index : 0u;
-                    item[1] = inside ? 0xbeefu - index : 0u;
-                    item[3] = 1u;
-                    break;
+                case 11: item[0] = inside ? 0x1234u + index : 0u; item[3] = 1u; break;
                 default: break;
             }
         }
