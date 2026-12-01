@@ -812,52 +812,6 @@ bool IsCodeTableLoad(const CFG::Graph& cfg, uint32_t pc) {
 	return std::ranges::find(cfg.code_table_load_pcs, pc) != cfg.code_table_load_pcs.end();
 }
 
-const EmbeddedFetchLoad* FindEmbeddedFetchLoad(const EmbeddedFetchPlan* plan, uint32_t pc) {
-	if (plan == nullptr) {
-		return nullptr;
-	}
-	const auto found = std::ranges::find(plan->loads, pc, &EmbeddedFetchLoad::pc);
-	return found != plan->loads.end() ? &*found : nullptr;
-}
-
-int ResolveEmbeddedFetchResource(const ShaderVertexInputInfo& input,
-                                 const EmbeddedFetchLoad&     load) {
-	if (load.attrib_id >= 0 && load.attrib_id < input.resources_num &&
-	    input.resources_dst[load.attrib_id].attr_id == load.attrib_id) {
-		return load.attrib_id;
-	}
-	for (int index = 0; index < input.resources_num; index++) {
-		const auto& destination = input.resources_dst[index];
-		if (destination.attr_id == load.attrib_id &&
-		    load.components <= static_cast<uint32_t>(std::max(destination.registers_num, 1))) {
-			return index;
-		}
-	}
-	for (int index = 0; index < input.resources_num; index++) {
-		if (input.resources_dst[index].attr_id == load.attrib_id) {
-			return index;
-		}
-	}
-	return -1;
-}
-
-bool IsBufferDwordLoad(Decoder::Opcode opcode) {
-	switch (opcode) {
-		case Decoder::Opcode::BUFFER_LOAD_DWORD:
-		case Decoder::Opcode::BUFFER_LOAD_DWORDX2:
-		case Decoder::Opcode::BUFFER_LOAD_DWORDX3:
-		case Decoder::Opcode::BUFFER_LOAD_DWORDX4:
-		case Decoder::Opcode::BUFFER_LOAD_FORMAT_X:
-		case Decoder::Opcode::BUFFER_LOAD_FORMAT_XY:
-		case Decoder::Opcode::BUFFER_LOAD_FORMAT_XYZ:
-		case Decoder::Opcode::BUFFER_LOAD_FORMAT_XYZW:
-		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_X:
-		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_XY:
-		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_XYZ:
-		case Decoder::Opcode::TBUFFER_LOAD_FORMAT_XYZW: return true;
-		default: return false;
-	}
-}
 
 void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_t& vector_limit) {
 	const auto include_vector = [&](const Decoder::Operand& operand, uint32_t count = 1u) {
@@ -1002,10 +956,6 @@ void ValidateTranslateOptions(const TranslateOptions& options) {
 	if (options.wave_size != 32u && options.wave_size != 64u) {
 		EXIT("shader translation requires wave32 or wave64, got %u", options.wave_size);
 	}
-	if (options.embedded_fetch != nullptr && options.stage != ShaderType::Vertex &&
-	    options.stage != ShaderType::Local) {
-		EXIT("embedded fetch requires a vertex or local shader");
-	}
 }
 
 }
@@ -1048,10 +998,6 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			     static_cast<uint32_t>(options.stage));
 	}
 	result.dispatcher_fallback = cfg.irreducible || cfg.unsupported;
-	if (options.embedded_fetch != nullptr) {
-		result.info.vertex_offset_sgpr   = options.embedded_fetch->vertex_offset_sgpr;
-		result.info.instance_offset_sgpr = options.embedded_fetch->instance_offset_sgpr;
-	}
 
 	LaneSpills lane_spills;
 	lane_spills.fill({UINT32_MAX, 0u});
@@ -1485,21 +1431,6 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
-				continue;
-			}
-			const auto* embedded = FindEmbeddedFetchLoad(options.embedded_fetch, instruction.pc);
-			if (embedded != nullptr && IsBufferDwordLoad(instruction.opcode) &&
-			    instruction.data_dwords == embedded->components &&
-			    instruction.dst.kind == Decoder::OperandKind::Vgpr) {
-				const auto resource =
-				    ResolveEmbeddedFetchResource(*options.input_info.vertex, *embedded);
-				if (resource < 0 || resource >= options.input_info.vertex->resources_num) {
-					EXIT("embedded vertex fetch at 0x%08x has no resource for attribute %d",
-					     instruction.pc, embedded->attrib_id);
-				}
-				translator.TranslateEmbeddedFetch(instruction, static_cast<uint32_t>(resource),
-				                                  embedded->components,
-				                                  options.input_info.vertex->resources[resource]);
 				continue;
 			}
 			const auto literal = std::ranges::lower_bound(decoded.runtime_literals, instruction.pc, {},

@@ -176,135 +176,6 @@ static ShaderParams GetShaderParams(uint64_t shader_addr, uint64_t hash,
 	return params;
 }
 
-static void ShaderDetectBuffers(ShaderVertexInputInfo& info) {
-	KYTY_PROFILER_FUNCTION();
-
-	info.buffers_num = 0;
-
-	for (int ri = 0; ri < info.resources_num; ri++) {
-		const auto& r = info.resources[ri];
-
-		auto& destination = info.resources_dst[ri];
-		int bi = 0;
-		for (; bi < info.buffers_num; bi++) {
-			auto& b = info.buffers[bi];
-
-			uint64_t stride = b.stride;
-
-			if (stride == r.Stride() &&
-			    b.fetch_index == destination.fetch_index) {
-				uint64_t rbase   = r.Base48();
-				uint64_t base    = std::min(rbase, b.addr);
-				uint64_t offset1 = rbase - base;
-				uint64_t offset2 = b.addr - base;
-
-				if (offset1 < stride && offset2 < stride) {
-					EXIT_NOT_IMPLEMENTED(b.num_records != r.NumRecords());
-					b.addr = base;
-					break;
-				}
-			}
-		}
-
-		if (bi == info.buffers_num) {
-			EXIT_NOT_IMPLEMENTED(info.buffers_num >= ShaderVertexInputInfo::RES_MAX);
-			info.buffers[bi] = {.addr = r.Base48(),
-			                    .stride = r.Stride(),
-			                    .num_records = r.NumRecords(),
-			                    .fetch_index = destination.fetch_index};
-			info.buffers_num++;
-		}
-		destination.buffer_index = bi;
-	}
-}
-
-thread_local ShaderGuestReader t_guest_reader          = nullptr;
-thread_local void*             t_guest_reader_userdata = nullptr;
-
-ShaderGuestReaderScope::ShaderGuestReaderScope(ShaderGuestReader reader, void* userdata)
-    : m_previous_reader(t_guest_reader), m_previous_userdata(t_guest_reader_userdata) {
-	t_guest_reader          = reader;
-	t_guest_reader_userdata = userdata;
-}
-
-ShaderGuestReaderScope::~ShaderGuestReaderScope() {
-	t_guest_reader          = m_previous_reader;
-	t_guest_reader_userdata = m_previous_userdata;
-}
-
-static void ReadShaderGuest(const void* address, void* data, size_t size) {
-	if (t_guest_reader == nullptr) {
-		std::memcpy(data, address, size);
-	} else if (!t_guest_reader(t_guest_reader_userdata, reinterpret_cast<uint64_t>(address), data,
-	                           size)) {
-		std::memset(data, 0, size);
-	}
-}
-
-static void ShaderApplyAttribSemantics(ShaderVertexInputInfo& info,
-                                       std::span<const ShaderSemantic> input_semantics,
-                                       const uint32_t* attrib, const uint32_t* buffer) {
-	KYTY_PROFILER_FUNCTION();
-
-	EXIT_IF(attrib == nullptr || buffer == nullptr);
-
-	const bool debug_dump = Config::GraphicsDebugDumpEnabled();
-
-	for (uint32_t i = 0; i < input_semantics.size(); i++) {
-		const auto& in = input_semantics[i];
-
-		EXIT_NOT_IMPLEMENTED(in.static_vb_index == 1 || in.static_attribute == 1);
-
-		uint32_t reg  = in.hardware_mapping;
-		uint32_t size = in.size_in_elements;
-
-		uint32_t attribute = 0;
-		ReadShaderGuest(&attrib[in.semantic], &attribute, sizeof(attribute));
-		if (debug_dump) {
-			LOGF("reg = %u, size = %u, va[%u] = 0x%08" PRIx32 "\n", reg, size, i, attribute);
-		}
-
-		size_t   index  = attribute & 0x1fu;
-		auto     format = static_cast<Prospero::VertexAttribFormat>((attribute >> 5u) & 0x1ffu);
-		uint32_t offset = (attribute >> 14u) & 0xfffu;
-		uint32_t fetch_index = (attribute >> 26u) & 0x1u;
-
-		EXIT_NOT_IMPLEMENTED(index >= ShaderVertexInputInfo::RES_MAX);
-
-		uint32_t sharp[4] {};
-		ReadShaderGuest(&buffer[index * 4], sharp, sizeof(sharp));
-
-		EXIT_NOT_IMPLEMENTED(info.resources_num >= ShaderVertexInputInfo::RES_MAX);
-
-		auto& r           = info.resources[info.resources_num];
-		auto& rd          = info.resources_dst[info.resources_num];
-		rd.register_start = static_cast<int>(reg);
-		rd.registers_num  = static_cast<int>(size);
-		rd.attr_id        = static_cast<int>(in.semantic);
-		rd.fetch_index    = fetch_index;
-		r.fields[0]       = sharp[0];
-		r.fields[1]       = sharp[1];
-		r.fields[2]       = sharp[2];
-		r.fields[3]       = sharp[3];
-		EXIT_NOT_IMPLEMENTED(r.AddTid());
-		EXIT_NOT_IMPLEMENTED(r.SwizzleEnabled());
-		if (format != Prospero::VertexAttribFormat::kInvalid) {
-			const auto                   format_raw    = static_cast<uint32_t>(format);
-			const auto                   buffer_format = format_raw >> 2u;
-			const auto                   channels      = (format_raw & 3u) + 1u;
-			r.fields[3] = (r.fields[3] & ~((0x7fu << 12u) | 0xfffu)) |
-			              (buffer_format << 12u) |
-			              DstSel(4, channels > 1u ? 5u : 0u, channels > 2u ? 6u : 0u,
-			                     channels > 3u ? 7u : 1u);
-		}
-		if (offset != 0) {
-			r.UpdateAddress48(r.Base48() + offset);
-		}
-
-		info.resources_num++;
-	}
-}
-
 static uint32_t ShaderCalcPsSystemInputBase(const HW::ShaderRegisters& regs) {
 	constexpr uint32_t ps_input_persp_sample    = 0x00000001u;
 	constexpr uint32_t ps_input_persp_center    = 0x00000002u;
@@ -361,8 +232,8 @@ static uint32_t ShaderCalcPsSystemInputBase(const HW::ShaderRegisters& regs) {
 	return reg;
 }
 
-static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserSgprInfo& user_sgpr,
-                                           uint32_t user_sgpr_num, const HW::ShaderRegisters& sh,
+static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, uint32_t user_sgpr_num,
+                                           const HW::ShaderRegisters& sh,
                                            const ShaderMapData&   data,
                                            ShaderVertexInputInfo& info) {
 	KYTY_PROFILER_FUNCTION();
@@ -388,21 +259,6 @@ static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserS
 		info.has_dynamic_vertex_fetch = true;
 		info.fetch_attrib_reg         = metadata.vertex_attrib_reg;
 		info.fetch_buffer_reg         = metadata.vertex_buffer_reg;
-
-		const auto* attrib = reinterpret_cast<const uint32_t*>(
-		    static_cast<uint64_t>(user_sgpr.value[metadata.vertex_attrib_reg]) |
-		    (static_cast<uint64_t>(user_sgpr.value[metadata.vertex_attrib_reg + 1]) << 32u));
-		const auto* buffer = reinterpret_cast<const uint32_t*>(
-		    static_cast<uint64_t>(user_sgpr.value[metadata.vertex_buffer_reg]) |
-		    (static_cast<uint64_t>(user_sgpr.value[metadata.vertex_buffer_reg + 1]) << 32u));
-
-		if (attrib == nullptr || buffer == nullptr) {
-			LOGF("ShaderGetVertexInputInfo(): null vertex table pointer shader=0x%016" PRIx64 "\n",
-			     shader_addr);
-			return false;
-		}
-		ShaderApplyAttribSemantics(info, metadata.input_semantics, attrib, buffer);
-		ShaderDetectBuffers(info);
 	}
 	return true;
 }
@@ -662,8 +518,8 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	    std::span<const uint32_t>(regs.gs_user_sgpr.value, regs.gs_regs.rsrc2.user_sgpr), data,
 	    merged || native_ngg ? 8u : 0u);
 	if (!merged && !native_ngg) {
-		if (!ShaderGetStaticVertexInputInfo(regs.es_regs.data_addr, regs.gs_user_sgpr,
-		                                    regs.gs_regs.rsrc2.user_sgpr, sh, data, info)) {
+		if (!ShaderGetStaticVertexInputInfo(regs.es_regs.data_addr, regs.gs_regs.rsrc2.user_sgpr, sh,
+		                                    data, info)) {
 			EXIT("failed to prepare vertex shader program\n");
 		}
 		info.wave_size = (context.GetShaderStages() & 0x00400000u) != 0 ? 32u : 64u;
@@ -786,13 +642,13 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 
 #if defined(ANYPS5_KYTY)
 	if (!merged_hull &&
-	    !ShaderGetStaticVertexInputInfo(regs.ls_regs.data_addr, regs.hs_user_sgpr,
-	                                    regs.hs_regs.rsrc2.user_sgpr, sh, local, input_info[0])) {
+	    !ShaderGetStaticVertexInputInfo(regs.ls_regs.data_addr, regs.hs_regs.rsrc2.user_sgpr, sh,
+	                                    local, input_info[0])) {
 		EXIT("failed to prepare local shader program\n");
 	}
 #else
-	if (!ShaderGetStaticVertexInputInfo(regs.ls_regs.data_addr, regs.hs_user_sgpr,
-	                                    regs.hs_regs.rsrc2.user_sgpr, sh, local, input_info[0])) {
+	if (!ShaderGetStaticVertexInputInfo(regs.ls_regs.data_addr, regs.hs_regs.rsrc2.user_sgpr, sh,
+	                                    local, input_info[0])) {
 		EXIT("failed to prepare local shader program\n");
 	}
 #endif

@@ -247,6 +247,7 @@ struct EmitterState {
 	uint32_t                                         indirect_format_geometry_function = 0;
 	uint32_t                                         indirect_format_table = 0;
 	uint32_t                                         buffer_component_function = 0;
+	uint32_t                                         formatted_element_function = 0;
 	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
 	uint32_t                                         formatted_store_fields = 0;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;

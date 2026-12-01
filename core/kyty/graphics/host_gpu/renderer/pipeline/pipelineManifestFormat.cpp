@@ -406,68 +406,6 @@ void VisitVertexInput(V& v, ShaderVertexInputInfo& info, const ShaderVertexInput
 	v.Dec("tdom", domain, base.tess.domain);
 	v.Dec("tpart", partitioning, base.tess.partitioning);
 	v.Dec("ttopo", output_topology, base.tess.output_topology);
-	if constexpr (!V::Reading) {
-		if (resources_num > 0) {
-			std::string text;
-			for (int i = 0; i < resources_num; i++) {
-				const auto& [fields] = resources[i];
-				const auto& [register_start, registers_num, attr_id, fetch_index, buffer_index] =
-				    resources_dst[i];
-				text += fmt::format("{}{:x}.{}.{:x}.{}.{}.{}.{}.{}", i == 0 ? "" : ",", fields[1],
-				                    fields[2], fields[3], register_start, registers_num, attr_id,
-				                    fetch_index, buffer_index);
-			}
-			v.Value("attr", text);
-		}
-		if (buffers_num > 0) {
-			std::string text;
-			for (int i = 0; i < buffers_num; i++) {
-				const auto& [addr, stride, num_records, fetch_index] = buffers[i];
-				text +=
-				    fmt::format("{}{}.{}.{}", i == 0 ? "" : ",", stride, num_records, fetch_index);
-			}
-			v.Value("vbuf", text);
-		}
-	} else {
-		const auto tuples = [&](std::string_view key, auto&& parse) -> int {
-			const auto text = v.Find(key);
-			if (!text) return 0;
-			const auto items = Split(*text, ',');
-			v.ok             = v.ok && items.size() <= ShaderVertexInputInfo::RES_MAX;
-			for (size_t i = 0; v.ok && i < items.size(); i++) {
-				parse(i, Split(items[i], '.'));
-			}
-			return static_cast<int>(items.size());
-		};
-		resources_num = tuples("attr", [&](size_t i, const std::vector<std::string_view>& parts) {
-			uint64_t words[3] {};
-			int64_t  dst[5] {0, 0, -1, 0, 0};
-			v.ok = parts.size() <= 8;
-			for (size_t j = 0; v.ok && j < parts.size(); j++) {
-				v.ok = j < 3 ? ParseNumber(parts[j], words[j], j == 1 ? 10 : 16)
-				             : ParseSigned(parts[j], dst[j - 3]);
-			}
-			resources[i].fields[0] = 0;
-			resources[i].fields[1] = static_cast<uint32_t>(words[0]);
-			resources[i].fields[2] = static_cast<uint32_t>(words[1]);
-			resources[i].fields[3] = static_cast<uint32_t>(words[2]);
-			resources_dst[i]       = {.register_start = static_cast<int>(dst[0]),
-			                          .registers_num  = static_cast<int>(dst[1]),
-			                          .attr_id        = static_cast<int>(dst[2]),
-			                          .fetch_index    = static_cast<uint32_t>(dst[3]),
-			                          .buffer_index   = static_cast<int>(dst[4])};
-		});
-		buffers_num   = tuples("vbuf", [&](size_t i, const std::vector<std::string_view>& parts) {
-			uint64_t values[3] {};
-			v.ok = parts.size() <= 3;
-			for (size_t j = 0; v.ok && j < parts.size(); j++) {
-				v.ok = ParseNumber(parts[j], values[j]);
-			}
-			buffers[i] = {.stride      = static_cast<uint32_t>(values[0]),
-			              .num_records = static_cast<uint32_t>(values[1]),
-			              .fetch_index = static_cast<uint32_t>(values[2])};
-		});
-	}
 }
 
 template <class V>
@@ -969,25 +907,6 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	w.Dec("pcp", control_points, 0u);
 	w.Dec("ms", samples, 1u);
 	if (s.polygon_mode != vk::PolygonMode::eFill) w.Value("poly", VkName(s.polygon_mode));
-	const auto& input = pipeline.key.vertex_input;
-	if (input.binding_count > 0) {
-		std::string bindings;
-		for (uint32_t i = 0; i < input.binding_count; i++) {
-			bindings +=
-			    fmt::format("{}{}.{}", i == 0 ? "" : ",", uint32_t {input.bindings[i].stride},
-			                uint32_t {input.bindings[i].instance});
-		}
-		w.Value("vb", bindings);
-	}
-	if (input.attribute_count > 0) {
-		std::string attributes;
-		for (uint32_t i = 0; i < input.attribute_count; i++) {
-			attributes +=
-			    fmt::format("{}{}.{}", i == 0 ? "" : ",", uint32_t {input.attributes[i].offset},
-			                uint32_t {input.attributes[i].binding});
-		}
-		w.Value("va", attributes);
-	}
 	return text;
 }
 
@@ -1102,29 +1021,6 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 		r.ok           = r.ok && ParseVk(*text, mode);
 		s.polygon_mode = mode;
 	}
-	auto&      input = pipeline.key.vertex_input;
-	const auto pairs = [&](std::string_view key, auto&& store) -> uint8_t {
-		const auto text = r.Find(key);
-		if (!text) return 0;
-		const auto items = Split(*text, ',');
-		r.ok             = r.ok && items.size() <= ShaderVertexInputInfo::RES_MAX;
-		for (size_t i = 0; r.ok && i < items.size(); i++) {
-			const auto parts = Split(items[i], '.');
-			uint64_t   values[2] {};
-			r.ok = parts.size() == 2 && ParseNumber(parts[0], values[0]) &&
-			       ParseNumber(parts[1], values[1]);
-			store(i, values);
-		}
-		return static_cast<uint8_t>(items.size());
-	};
-	input.binding_count   = pairs("vb", [&](size_t i, const uint64_t* values) {
-		input.bindings[i] = {.stride   = static_cast<uint32_t>(values[0]),
-		                     .instance = static_cast<uint8_t>(values[1])};
-	});
-	input.attribute_count = pairs("va", [&](size_t i, const uint64_t* values) {
-		input.attributes[i] = {.offset  = static_cast<uint32_t>(values[0]),
-		                       .binding = static_cast<uint8_t>(values[1])};
-	});
 	return r.ok;
 }
 

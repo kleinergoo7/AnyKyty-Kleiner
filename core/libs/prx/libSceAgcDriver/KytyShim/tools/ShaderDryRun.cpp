@@ -223,6 +223,7 @@ struct Options {
 	bool native_rt = true;
 	bool rt_emulation = false;
 	bool cold = false;
+	std::string spirv_dir;
 };
 
 struct Output {
@@ -281,6 +282,13 @@ struct Translator {
 		}
 		spirv = Digest(result.spirv);
 		plain = Digest(result.spirv_plain);
+		if (!settings.spirv_dir.empty() && !guest) {
+			char name[64];
+			std::snprintf(name, sizeof(name), "/%d.%016llx.%016llx.spv", static_cast<int>(recipe.stage),
+			              static_cast<unsigned long long>(recipe.ProgramHash()), static_cast<unsigned long long>(spirv.hash));
+			std::ofstream out(settings.spirv_dir + name, std::ios::binary);
+			out.write(reinterpret_cast<const char*>(result.spirv.data()), static_cast<std::streamsize>(result.spirv.size() * 4u));
+		}
 		const auto key = ManifestShaderProgramKey(recipe, guest, std::get_if<ShaderComputeInputInfo>(&recipe.input));
 		const auto info = std::move(result.program).TakeCompiledInfo();
 		IR::Writer identity;
@@ -349,6 +357,10 @@ int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_byt
 			continue;
 		}
 		if (i + 1 == argc) return 2;
+		if (arg == "--spirv") {
+			settings.spirv_dir = argv[++i];
+			continue;
+		}
 		if (arg == "--history") {
 			if (history.Read(argv[++i])) continue;
 			std::fprintf(stderr, "dry-run: cannot read compile log %s\n", argv[i]);
