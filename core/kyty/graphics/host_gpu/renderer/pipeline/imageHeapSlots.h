@@ -1,8 +1,11 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGEHEAPSLOTS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGEHEAPSLOTS_H_
 
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <span>
 #include <utility>
@@ -17,7 +20,7 @@ inline constexpr uint32_t BucketCount  = 1u << BucketBits;
 inline constexpr uint32_t BucketMask   = BucketCount - 1u;
 inline constexpr uint32_t MaxDistance  = 64u;
 inline constexpr uint32_t MaxArms      = 8u;
-inline constexpr uint32_t KindShift    = 16u;
+inline constexpr uint32_t KindShift    = 20u;
 inline constexpr uint32_t IndexMask    = (1u << KindShift) - 1u;
 inline constexpr uint32_t ArmShift     = 20u;
 inline constexpr uint32_t GroupProbes  = 64u;
@@ -80,7 +83,7 @@ struct Push {
 	uint32_t group_offset  = 0;
 	uint32_t frame         = 0;
 	uint32_t ring_capacity = RingCapacity;
-	uint32_t pad           = 0;
+	uint32_t bucket_mask   = BucketMask;
 };
 static_assert(sizeof(Push) == 56u);
 
@@ -113,12 +116,13 @@ inline KeyWordArray ReadKey(std::span<const uint32_t> table, uint64_t slot, uint
 
 class Directory {
 public:
-	Directory(): m_buckets(BucketCount), m_marked(BucketCount, uint8_t {0}) {}
+	explicit Directory(uint32_t bucket_count = BucketCount)
+	    : m_buckets(bucket_count), m_marked(bucket_count, uint8_t {0}), m_bucket_mask(bucket_count - 1u) {}
 
 	[[nodiscard]] const Bucket* Find(const KeyWordArray& words, uint32_t profile) const {
 		const auto home = KeyHash(words, profile);
 		for (uint32_t distance = 0; distance < MaxDistance; ++distance) {
-			const auto& bucket = m_buckets[(home + distance) & BucketMask];
+			const auto& bucket = m_buckets[(home + distance) & m_bucket_mask];
 			if (bucket.profile == EmptyProfile) return nullptr;
 			if (bucket.profile == profile && bucket.words == words) return &bucket;
 		}
@@ -128,7 +132,7 @@ public:
 	bool Insert(const KeyWordArray& words, uint32_t profile, uint32_t value, uint32_t flags) {
 		const auto home = KeyHash(words, profile);
 		for (uint32_t distance = 0; distance < MaxDistance; ++distance) {
-			const auto at     = (home + distance) & BucketMask;
+			const auto at     = (home + distance) & m_bucket_mask;
 			auto&      bucket = m_buckets[at];
 			const bool empty  = bucket.profile == EmptyProfile;
 			if (!empty && (bucket.profile != profile || bucket.words != words)) continue;
@@ -148,7 +152,7 @@ public:
 	bool Erase(const KeyWordArray& words, uint32_t profile) {
 		const auto home = KeyHash(words, profile);
 		for (uint32_t distance = 0; distance < MaxDistance; ++distance) {
-			const auto  at     = (home + distance) & BucketMask;
+			const auto  at     = (home + distance) & m_bucket_mask;
 			const auto& bucket = m_buckets[at];
 			if (bucket.profile == EmptyProfile) return false;
 			if (bucket.profile == profile && bucket.words == words) {
@@ -181,7 +185,7 @@ public:
 			for (const auto at: m_dirty) m_marked[at] = 0u;
 			m_dirty.clear();
 			m_all = false;
-			fn(uint32_t {0}, BucketCount);
+			fn(uint32_t {0}, static_cast<uint32_t>(m_buckets.size()));
 			return;
 		}
 		std::ranges::sort(m_dirty);
@@ -198,6 +202,8 @@ public:
 	[[nodiscard]] bool                    Dirty() const noexcept { return m_all || !m_dirty.empty(); }
 	[[nodiscard]] size_t                  Size() const noexcept { return m_size; }
 	[[nodiscard]] size_t                  Negative() const noexcept { return m_negative; }
+	[[nodiscard]] uint32_t                BucketCountValue() const noexcept { return static_cast<uint32_t>(m_buckets.size()); }
+	[[nodiscard]] uint32_t                BucketMaskValue() const noexcept { return m_bucket_mask; }
 	[[nodiscard]] std::span<const Bucket> Buckets() const noexcept { return m_buckets; }
 
 private:
@@ -210,10 +216,10 @@ private:
 	void Remove(uint32_t hole) {
 		--m_size;
 		if ((m_buckets[hole].flags & NegativeFlag) != 0u) --m_negative;
-		for (auto next = (hole + 1u) & BucketMask; m_buckets[next].profile != EmptyProfile;
-		     next = (next + 1u) & BucketMask) {
-			const auto home = KeyHash(m_buckets[next].words, m_buckets[next].profile) & BucketMask;
-			if (((next - home) & BucketMask) >= ((next - hole) & BucketMask)) {
+		for (auto next = (hole + 1u) & m_bucket_mask; m_buckets[next].profile != EmptyProfile;
+		     next = (next + 1u) & m_bucket_mask) {
+			const auto home = KeyHash(m_buckets[next].words, m_buckets[next].profile) & m_bucket_mask;
+			if (((next - home) & m_bucket_mask) >= ((next - hole) & m_bucket_mask)) {
 				m_buckets[hole] = m_buckets[next];
 				Mark(hole);
 				hole = next;
@@ -226,9 +232,10 @@ private:
 	std::vector<Bucket>   m_buckets;
 	std::vector<uint8_t>  m_marked;
 	std::vector<uint32_t> m_dirty;
-	size_t                m_size     = 0;
-	size_t                m_negative = 0;
-	bool                  m_all      = true;
+	uint32_t              m_bucket_mask = BucketMask;
+	size_t                m_size        = 0;
+	size_t                m_negative    = 0;
+	bool                  m_all         = true;
 };
 
 struct Lookup {
@@ -253,6 +260,89 @@ inline Lookup ExpectedSlot(const Directory& directory, std::span<const uint32_t>
 	const auto slot = uint64_t {job.first_word} + uint64_t {probe} * job.step_words;
 	return Resolve(directory, ReadKey(table, slot, job.key_words), job.profile,
 	               std::span(job.kinds).first(std::min(job.arm_count, MaxArms)));
+}
+
+inline constexpr uint64_t EstimatedDescriptorBytes = 64u;
+inline constexpr uint64_t HeapBudgetDivisor        = 100u;
+
+struct DeviceDescriptorLimits {
+	uint32_t max_set_update_after_bind_sampled_images       = 0;
+	uint32_t max_per_stage_update_after_bind_sampled_images = 0;
+	uint32_t max_per_stage_update_after_bind_resources      = 0;
+	uint32_t max_update_after_bind_descriptors_in_all_pools = 0;
+	bool     sampled_image_update_after_bind                = true;
+	bool     partially_bound                                = true;
+	bool     update_unused_while_pending                    = true;
+};
+
+[[nodiscard]] inline constexpr uint32_t DeviceDescriptorLimit(const DeviceDescriptorLimits& limits) noexcept {
+	if (!limits.sampled_image_update_after_bind || !limits.partially_bound || !limits.update_unused_while_pending) {
+		return 0u;
+	}
+	const uint32_t stage_resources = limits.max_per_stage_update_after_bind_resources > 1u
+	                                     ? limits.max_per_stage_update_after_bind_resources - 1u
+	                                     : 0u;
+	const uint32_t pool_descriptors = limits.max_update_after_bind_descriptors_in_all_pools > 1u
+	                                      ? limits.max_update_after_bind_descriptors_in_all_pools - 1u
+	                                      : 0u;
+	return std::min({limits.max_set_update_after_bind_sampled_images,
+	                 limits.max_per_stage_update_after_bind_sampled_images, stage_resources, pool_descriptors});
+}
+
+struct HeapBudget {
+	uint32_t target_capacity       = ShaderRecompiler::IR::ImageHeapCapacity;
+	uint32_t min_capacity          = ShaderRecompiler::IR::MinImageHeapCapacity;
+	uint32_t device_limit          = 0;
+	uint64_t local_memory_budget   = 0;
+	uint64_t heap_budget_cap_bytes = 0;
+	uint32_t effective_capacity    = 0;
+	uint32_t directory_buckets     = 0;
+	uint64_t estimated_heap_bytes  = 0;
+};
+
+[[nodiscard]] inline constexpr uint32_t DirectoryBucketsForCapacity(uint32_t capacity) noexcept {
+	if (capacity == 0u) return 0u;
+	return std::bit_ceil(capacity) * 2u;
+}
+
+[[nodiscard]] inline constexpr uint64_t EstimatedHeapDeviceBytes(uint32_t capacity) noexcept {
+	if (capacity == 0u) return 0u;
+	const uint64_t buckets = DirectoryBucketsForCapacity(capacity);
+	return uint64_t {capacity} * EstimatedDescriptorBytes + buckets * sizeof(Bucket) +
+	       uint64_t {capacity} * sizeof(uint32_t) + uint64_t {capacity} / 8u;
+}
+
+[[nodiscard]] inline constexpr HeapBudget PlanHeapBudget(
+    uint32_t device_limit, uint64_t local_memory_budget,
+    uint32_t max_capacity = ShaderRecompiler::IR::ImageHeapCapacity) noexcept {
+	HeapBudget     budget {};
+	budget.min_capacity        = ShaderRecompiler::IR::MinImageHeapCapacity;
+	budget.device_limit        = device_limit;
+	budget.local_memory_budget = local_memory_budget;
+	if (max_capacity < ShaderRecompiler::IR::MinImageHeapCapacity ||
+	    device_limit < ShaderRecompiler::IR::MinImageHeapCapacity) {
+		return budget;
+	}
+	const uint32_t clamped_max = std::min(max_capacity, ShaderRecompiler::IR::ImageHeapCapacity);
+	budget.target_capacity     = std::bit_floor(clamped_max);
+	const uint32_t device_cap  = std::min(budget.target_capacity, std::bit_floor(device_limit));
+	uint32_t       selected    = device_cap;
+	if (local_memory_budget == 0u) {
+		selected = std::min(device_cap, ShaderRecompiler::IR::DefaultFallbackImageHeapCapacity);
+	} else {
+		if (local_memory_budget < EstimatedHeapDeviceBytes(ShaderRecompiler::IR::MinImageHeapCapacity)) {
+			return budget;
+		}
+		budget.heap_budget_cap_bytes = local_memory_budget / HeapBudgetDivisor;
+		while (selected > ShaderRecompiler::IR::MinImageHeapCapacity &&
+		       EstimatedHeapDeviceBytes(selected) > budget.heap_budget_cap_bytes) {
+			selected >>= 1u;
+		}
+	}
+	budget.effective_capacity   = selected;
+	budget.directory_buckets    = DirectoryBucketsForCapacity(selected);
+	budget.estimated_heap_bytes = EstimatedHeapDeviceBytes(selected);
+	return budget;
 }
 
 inline void PushJob(std::vector<Job>& jobs, std::vector<uint32_t>& groups, Job job) {

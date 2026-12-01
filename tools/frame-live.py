@@ -6,7 +6,6 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
-from queue import Empty, SimpleQueue
 import select
 import threading
 import time
@@ -205,6 +204,21 @@ class FrameView:
     mtime: Optional[float]
 
 
+class LatestView:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.view = None
+
+    def put(self, view):
+        with self.lock:
+            self.view = view
+
+    def take(self):
+        with self.lock:
+            view, self.view = self.view, None
+        return view
+
+
 def read_frames(path, updates, stop):
     tail, feed = FrameTail(path), FrameFeed()
     while not stop.is_set():
@@ -399,7 +413,7 @@ class LiveWindow:
     def __init__(self, tk, root, directory, alive):
         self.tk, self.root = tk, root
         self.alive = alive
-        self.updates = SimpleQueue()
+        self.updates = LatestView()
         self.stop = threading.Event()
         self.view = None
         self.family = root.tk.call("font", "actual", "TkDefaultFont", "-family")
@@ -648,12 +662,7 @@ class LiveWindow:
             self.root.destroy()
             return
 
-        view = self.view
-        try:
-            while True:
-                view = self.updates.get_nowait()
-        except Empty:
-            pass
+        view = self.updates.take() or self.view
         if view is not self.view:
             self.view = view
             if view.latest is not None:

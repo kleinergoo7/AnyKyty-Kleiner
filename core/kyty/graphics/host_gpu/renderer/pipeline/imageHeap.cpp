@@ -35,39 +35,79 @@ namespace {
 namespace IR    = ShaderRecompiler::IR;
 namespace Slots = ImageHeapSlots;
 
-constexpr uint64_t MinTableBytes        = 64ull * 1024ull;
-constexpr uint32_t LargeTableIdleFrames = 32;
-constexpr uint32_t ElementMask          = (1u << IR::ImageHeapKindShift) - 1u;
-constexpr uint32_t SlotsKeptFromTables  = IR::ImageHeapCapacity / 8u;
-constexpr uint32_t SlotsKeptForLists    = IR::ImageHeapCapacity / 64u;
-constexpr uint32_t RefillFrames         = 16;
-constexpr uint32_t EvictFrames          = 64;
-constexpr uint32_t SweepFrames          = 32;
-constexpr uint32_t CheckReportFrames    = 300;
-constexpr size_t   MaxChecks            = 256;
-constexpr size_t   MaxRangesPerView     = 32;
-constexpr uint32_t DirectoryGap         = 16;
-constexpr size_t   MaxGpuRuns           = 64;
-constexpr uint64_t StampBytes           = uint64_t {IR::ImageHeapCapacity} * sizeof(uint32_t);
-constexpr size_t   MaxFoundRanges       = 64;
-constexpr uint32_t ReportFrames         = 300;
-constexpr uint64_t CompareBytes         = 32;
-constexpr uint64_t ReadsBytes           = uint64_t {IR::ImageHeapCapacity} / 8u;
-constexpr size_t   MaxReadbacks         = 4;
-constexpr uint32_t UnreadMs             = 60'000;
-constexpr uint32_t ParkCheckMs          = 1'000;
-constexpr uint64_t ParkPercent          = 60;
-constexpr uint64_t ParkStopPercent      = 50;
-constexpr uint64_t MaxParkBytes         = uint64_t {512} << 20u;
-constexpr size_t   MaxParks             = 1024;
-constexpr uint32_t CrowdedUnreadMs      = 2'000;
-constexpr uint32_t CrowdedCheckMs       = 250;
-constexpr uint64_t MaxCrowdedParkBytes  = uint64_t {1} << 30u;
-constexpr size_t   MaxCrowdedParks      = 4096;
-constexpr uint32_t ReleaseFrames        = 2;
-constexpr uint32_t ReportReadsMs        = 10'000;
+constexpr uint64_t MinTableBytes            = 64ull * 1024ull;
+constexpr uint32_t LargeTableIdleFrames     = 32;
+constexpr uint32_t ElementMask              = (1u << IR::ImageHeapKindShift) - 1u;
+constexpr uint32_t RefillFrames             = 16;
+constexpr uint32_t EvictFrames              = 64;
+constexpr uint32_t PressureEvictFrames      = RefillFrames + 2u;
+static_assert(PressureEvictFrames > RefillFrames);
+constexpr uint32_t SweepFrames              = 32;
+constexpr uint32_t CheckReportFrames        = 300;
+constexpr size_t   MaxChecks                = 256;
+constexpr size_t   MaxRangesPerView         = 32;
+constexpr uint32_t DirectoryGap             = 16;
+constexpr size_t   MaxGpuRuns               = 64;
+constexpr size_t   MaxFoundRanges           = 64;
+constexpr uint32_t ReportFrames             = 300;
+constexpr uint64_t CompareBytes             = 32;
+constexpr size_t   MaxReadbacks             = 4;
+constexpr uint32_t UnreadMs                 = 60'000;
+constexpr uint32_t ParkCheckMs              = 1'000;
+constexpr uint64_t ParkPercent              = 60;
+constexpr uint64_t ParkStopPercent          = 50;
+constexpr uint64_t MaxParkBytes             = uint64_t {512} << 20u;
+constexpr size_t   MaxParks                 = 1024;
+constexpr uint32_t CrowdedUnreadMs          = 2'000;
+constexpr uint32_t CrowdedCheckMs           = 250;
+constexpr uint64_t MaxCrowdedParkBytes      = uint64_t {1} << 30u;
+constexpr size_t   MaxCrowdedParks          = 4096;
+constexpr uint32_t ReleaseFrames            = 2;
+constexpr uint32_t ReportReadsMs            = 10'000;
 static_assert(Slots::ArmShift == IR::ImageHeapKindShift);
 static_assert(IR::ImageHeapCapacity - 1u <= Slots::IndexMask);
+static_assert(std::has_single_bit(IR::ImageHeapCapacity));
+static_assert(std::has_single_bit(IR::MinImageHeapCapacity));
+static_assert(std::has_single_bit(IR::DefaultFallbackImageHeapCapacity));
+
+bool IsRecoverablePoolError(vk::Result result) noexcept {
+	return result == vk::Result::eErrorOutOfDeviceMemory || result == vk::Result::eErrorOutOfHostMemory ||
+	       result == vk::Result::eErrorOutOfPoolMemory || result == vk::Result::eErrorFragmentedPool;
+}
+
+constexpr bool FrameBefore(uint32_t a, uint32_t b) noexcept {
+	return static_cast<int32_t>(a - b) < 0;
+}
+
+constexpr bool FrameWithin(uint32_t now, uint32_t then, uint32_t age) noexcept {
+	return static_cast<int32_t>(now - then) <= static_cast<int32_t>(age);
+}
+
+constexpr uint32_t FrameAge(uint32_t now, uint32_t then) noexcept {
+	const auto diff = static_cast<int32_t>(now - then);
+	return diff <= 0 ? 0u : static_cast<uint32_t>(diff);
+}
+
+vk::Result TryCreateLayout(vk::Device device, uint32_t capacity, vk::DescriptorSetLayout& layout) {
+	const std::array<vk::DescriptorBindingFlags, 2> binding_flags {
+	    vk::DescriptorBindingFlagBits::ePartiallyBound | vk::DescriptorBindingFlagBits::eUpdateAfterBind |
+	        vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending,
+	    vk::DescriptorBindingFlags {}};
+	vk::DescriptorSetLayoutBindingFlagsCreateInfo flags_info {};
+	flags_info.bindingCount  = static_cast<uint32_t>(binding_flags.size());
+	flags_info.pBindingFlags = binding_flags.data();
+	const std::array<vk::DescriptorSetLayoutBinding, 2> bindings {
+	    vk::DescriptorSetLayoutBinding {0, vk::DescriptorType::eSampledImage, capacity,
+	                                    vk::ShaderStageFlagBits::eAll, nullptr},
+	    vk::DescriptorSetLayoutBinding {IR::ImageHeapReadsBinding, vk::DescriptorType::eStorageBuffer, 1u,
+	                                    vk::ShaderStageFlagBits::eAll, nullptr}};
+	vk::DescriptorSetLayoutCreateInfo layout_info {};
+	layout_info.pNext        = &flags_info;
+	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
+	layout_info.bindingCount = static_cast<uint32_t>(bindings.size());
+	layout_info.pBindings    = bindings.data();
+	return device.createDescriptorSetLayout(&layout_info, nullptr, &layout);
+}
 
 void Widen(size_t& begin, size_t& end, size_t first, size_t last) {
 	const bool empty = begin == end;
@@ -156,46 +196,137 @@ size_t ImageHeap::KeyHash::operator()(const Key& key) const noexcept {
 	return XXH3_64bits_withSeed(key.value.dwords.data(), sizeof(key.value.dwords), key.profile);
 }
 
-ImageHeap::ImageHeap(RenderContext& context): m_context(context), m_check(SlotCheckRequested()) {
-	auto& graphics = context.GetGraphics();
+uint32_t ImageHeap::DirectoryBucketsForCapacity(uint32_t capacity) noexcept {
+	return Slots::DirectoryBucketsForCapacity(capacity);
+}
+
+uint64_t ImageHeap::EstimatedHeapDeviceBytes(uint32_t capacity) noexcept {
+	return Slots::EstimatedHeapDeviceBytes(capacity);
+}
+
+ImageHeap::Budget ImageHeap::PlanBudget(uint32_t device_limit, uint64_t local_memory_budget,
+                                        uint32_t max_capacity) noexcept {
+	return Slots::PlanHeapBudget(device_limit, local_memory_budget, max_capacity);
+}
+
+std::atomic<uint8_t>  ImageHeap::s_test_fail_stage {0u};
+std::atomic<uint32_t> ImageHeap::s_test_fail_above {0u};
+
+ImageHeap::Budget ImageHeap::PlanBudget(const GraphicContext& graphics, uint32_t max_capacity) {
 	vk::PhysicalDeviceVulkan12Properties limits {};
 	vk::PhysicalDeviceProperties2        properties {};
 	properties.pNext = &limits;
 	graphics.physical_device.getProperties2(&properties);
-	EXIT_NOT_IMPLEMENTED(std::min({limits.maxDescriptorSetUpdateAfterBindSampledImages,
-	                               limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
-	                               limits.maxPerStageUpdateAfterBindResources}) <
-	                     IR::ImageHeapCapacity);
+	vk::PhysicalDeviceVulkan12Features features12 {};
+	vk::PhysicalDeviceFeatures2        features {};
+	features.pNext = &features12;
+	graphics.physical_device.getFeatures2(&features);
+	const uint32_t device_limit = Slots::DeviceDescriptorLimit({
+	    .max_set_update_after_bind_sampled_images       = limits.maxDescriptorSetUpdateAfterBindSampledImages,
+	    .max_per_stage_update_after_bind_sampled_images = limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
+	    .max_per_stage_update_after_bind_resources      = limits.maxPerStageUpdateAfterBindResources,
+	    .max_update_after_bind_descriptors_in_all_pools = limits.maxUpdateAfterBindDescriptorsInAllPools,
+	    .sampled_image_update_after_bind                = graphics.image_heap_descriptor_indexing &&
+	                                       features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE,
+	    .partially_bound                                = graphics.image_heap_descriptor_indexing &&
+	                                       features12.descriptorBindingPartiallyBound == VK_TRUE,
+	    .update_unused_while_pending                    = graphics.image_heap_descriptor_indexing &&
+	                                       features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE,
+	});
+	uint64_t local_budget = graphics.GetLocalMemoryUsage().target;
+	if (local_budget == 0u) {
+		const auto& memory = graphics.physical_device_memory_properties;
+		for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
+			if (memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+				local_budget += memory.memoryHeaps[heap].size;
+			}
+		}
+	}
+	return PlanBudget(device_limit, local_budget, max_capacity);
+}
 
-	m_layout = CreateLayout(graphics.device);
-	const std::array<vk::DescriptorPoolSize, 2> pool_sizes {
-	    vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, IR::ImageHeapCapacity},
-	    vk::DescriptorPoolSize {vk::DescriptorType::eStorageBuffer, 1u}};
-	vk::DescriptorPoolCreateInfo pool_info {};
-	pool_info.flags         = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind;
-	pool_info.maxSets       = 1;
-	pool_info.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
-	pool_info.pPoolSizes    = pool_sizes.data();
-	EXIT_IF(MemoryTelemetry::Create(graphics.device, pool_info, m_pool) !=
-	        vk::Result::eSuccess);
-	vk::DescriptorSetAllocateInfo allocate {};
-	allocate.descriptorPool     = m_pool;
-	allocate.descriptorSetCount = 1;
-	allocate.pSetLayouts        = &m_layout;
-	EXIT_IF(graphics.device.allocateDescriptorSets(&allocate, &m_set) != vk::Result::eSuccess);
-	graphics.image_heap_layout = m_layout;
+ImageHeap::ImageHeap(RenderContext& context): m_context(context), m_check(SlotCheckRequested()) {
+	auto&          graphics = context.GetGraphics();
+	const uint32_t max_cap  = graphics.image_heap_capacity != 0u ? graphics.image_heap_capacity
+	                                                             : IR::ImageHeapCapacity;
+	m_budget = PlanBudget(graphics, max_cap);
+	EXIT_NOT_IMPLEMENTED(m_budget.effective_capacity < IR::MinImageHeapCapacity);
+
+	const auto     fail_stage = static_cast<TestFailureStage>(s_test_fail_stage.load(std::memory_order_relaxed));
+	const uint32_t fail_above = s_test_fail_above.load(std::memory_order_relaxed);
+	uint32_t       capacity   = m_budget.effective_capacity;
+	while (true) {
+		vk::DescriptorSetLayout layout = nullptr;
+		vk::DescriptorPool      pool   = nullptr;
+		vk::DescriptorSet       set    = nullptr;
+		auto                    result =
+		    fail_stage == TestFailureStage::Layout && capacity > fail_above
+		        ? vk::Result::eErrorOutOfDeviceMemory
+		        : TryCreateLayout(graphics.device, capacity, layout);
+		if (result == vk::Result::eSuccess) {
+			if (fail_stage == TestFailureStage::Pool && capacity > fail_above) {
+				result = vk::Result::eErrorOutOfDeviceMemory;
+			} else {
+				const std::array<vk::DescriptorPoolSize, 2> pool_sizes {
+				    vk::DescriptorPoolSize {vk::DescriptorType::eSampledImage, capacity},
+				    vk::DescriptorPoolSize {vk::DescriptorType::eStorageBuffer, 1u}};
+				vk::DescriptorPoolCreateInfo pool_info {};
+				pool_info.flags         = vk::DescriptorPoolCreateFlagBits::eUpdateAfterBind;
+				pool_info.maxSets       = 1;
+				pool_info.poolSizeCount = static_cast<uint32_t>(pool_sizes.size());
+				pool_info.pPoolSizes    = pool_sizes.data();
+				result                  = MemoryTelemetry::Create(graphics.device, pool_info, pool);
+			}
+		}
+		if (result == vk::Result::eSuccess) {
+			if (fail_stage == TestFailureStage::Set && capacity > fail_above) {
+				result = vk::Result::eErrorOutOfPoolMemory;
+			} else {
+				vk::DescriptorSetAllocateInfo allocate {};
+				allocate.descriptorPool     = pool;
+				allocate.descriptorSetCount = 1;
+				allocate.pSetLayouts        = &layout;
+				result                      = graphics.device.allocateDescriptorSets(&allocate, &set);
+			}
+		}
+		if (result == vk::Result::eSuccess) {
+			m_layout   = layout;
+			m_pool     = pool;
+			m_set      = set;
+			m_capacity = capacity;
+			break;
+		}
+		if (pool) MemoryTelemetry::Destroy(graphics.device, pool);
+		if (layout) graphics.device.destroyDescriptorSetLayout(layout, nullptr);
+		EXIT_IF(!IsRecoverablePoolError(result) || capacity <= IR::MinImageHeapCapacity);
+		++m_heap_stats.pool_fallbacks;
+		capacity >>= 1u;
+	}
+
+	m_budget.effective_capacity   = m_capacity;
+	m_budget.directory_buckets    = DirectoryBucketsForCapacity(m_capacity);
+	m_budget.estimated_heap_bytes = EstimatedHeapDeviceBytes(m_capacity);
+	m_slots_kept_from_tables      = m_capacity / 8u;
+	m_slots_kept_for_lists        = m_capacity / 64u;
+	m_stamp_bytes                 = uint64_t {m_capacity} * sizeof(uint32_t);
+	m_reads_bytes                 = uint64_t {m_capacity} / 8u;
+	m_directory                   = Slots::Directory(m_budget.directory_buckets);
+	graphics.image_heap_layout    = m_layout;
+	graphics.image_heap_capacity  = m_capacity;
+
 	m_elements.emplace_back();
 	m_elements.front().freed = true;
 	m_uses.emplace_back();
+	m_heap_stats.peak_occupied = 1u;
 	m_writes.push_back({0u, {nullptr, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal}});
 	WriteDescriptors();
 	m_epoch = std::chrono::steady_clock::now();
-	m_read_stamps.Resize(IR::ImageHeapCapacity);
+	m_read_stamps.Resize(m_capacity);
 	m_reads = std::make_unique<Buffer>(graphics, context.GetCommandScheduler(), MemoryUsage::DeviceLocal, 0,
 	                                   vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc |
 	                                       vk::BufferUsageFlagBits::eStorageBuffer,
-	                                   ReadsBytes);
-	const vk::DescriptorBufferInfo reads {m_reads->Handle(), 0, ReadsBytes};
+	                                   m_reads_bytes);
+	const vk::DescriptorBufferInfo reads {m_reads->Handle(), 0, m_reads_bytes};
 	vk::WriteDescriptorSet         write {};
 	write.dstSet          = m_set;
 	write.dstBinding      = IR::ImageHeapReadsBinding;
@@ -205,32 +336,16 @@ ImageHeap::ImageHeap(RenderContext& context): m_context(context), m_check(SlotCh
 	graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
 }
 
-vk::DescriptorSetLayout ImageHeap::CreateLayout(vk::Device device) {
-	const std::array<vk::DescriptorBindingFlags, 2> binding_flags {
-	    vk::DescriptorBindingFlagBits::ePartiallyBound | vk::DescriptorBindingFlagBits::eUpdateAfterBind |
-	        vk::DescriptorBindingFlagBits::eUpdateUnusedWhilePending,
-	    vk::DescriptorBindingFlags {}};
-	vk::DescriptorSetLayoutBindingFlagsCreateInfo flags_info {};
-	flags_info.bindingCount  = static_cast<uint32_t>(binding_flags.size());
-	flags_info.pBindingFlags = binding_flags.data();
-	const std::array<vk::DescriptorSetLayoutBinding, 2> bindings {
-	    vk::DescriptorSetLayoutBinding {0, vk::DescriptorType::eSampledImage, IR::ImageHeapCapacity,
-	                                    vk::ShaderStageFlagBits::eAll, nullptr},
-	    vk::DescriptorSetLayoutBinding {IR::ImageHeapReadsBinding, vk::DescriptorType::eStorageBuffer, 1u,
-	                                    vk::ShaderStageFlagBits::eAll, nullptr}};
-	vk::DescriptorSetLayoutCreateInfo layout_info {};
-	layout_info.pNext        = &flags_info;
-	layout_info.flags        = vk::DescriptorSetLayoutCreateFlagBits::eUpdateAfterBindPool;
-	layout_info.bindingCount = static_cast<uint32_t>(bindings.size());
-	layout_info.pBindings    = bindings.data();
+vk::DescriptorSetLayout ImageHeap::CreateLayout(vk::Device device, uint32_t capacity) {
 	vk::DescriptorSetLayout layout = nullptr;
-	EXIT_IF(device.createDescriptorSetLayout(&layout_info, nullptr, &layout) != vk::Result::eSuccess);
+	EXIT_IF(TryCreateLayout(device, capacity, layout) != vk::Result::eSuccess);
 	return layout;
 }
 
 ImageHeap::~ImageHeap() {
-	auto& graphics             = m_context.GetGraphics();
-	graphics.image_heap_layout = nullptr;
+	auto& graphics               = m_context.GetGraphics();
+	graphics.image_heap_layout   = nullptr;
+	graphics.image_heap_capacity = 0;
 	if (m_fill_pipeline) MemoryTelemetry::Destroy(graphics.device, m_fill_pipeline);
 	if (m_fill_layout) graphics.device.destroyPipelineLayout(m_fill_layout, nullptr);
 	MemoryTelemetry::Destroy(graphics.device, m_pool);
@@ -599,9 +714,10 @@ void ImageHeap::UnpinImage(uint32_t index) {
 }
 
 void ImageHeap::Free(uint32_t index) {
+	if (m_elements[index].freed) return;
 	UnpinImage(index);
 	m_elements[index].freed = true;
-	m_capacity_changed = true;
+	m_capacity_changed      = true;
 	m_released.push_back(index);
 }
 
@@ -791,7 +907,14 @@ void ImageHeap::Retire() {
 	std::erase_if(m_held, [&](const Discovery& entry) { return released(entry.index); });
 	std::erase_if(m_dcc, [&](const DccEntry& entry) { return released(entry.last.index); });
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
-	for (const auto index: m_released) m_retired.emplace_back(tick, index);
+	for (const auto index: m_released) {
+		if (m_retired.empty() || tick >= m_retired.back().first) {
+			m_retired.emplace_back(tick, index);
+		} else {
+			const auto pos = std::ranges::upper_bound(m_retired, tick, {}, &std::pair<uint64_t, uint32_t>::first);
+			m_retired.emplace(pos, tick, index);
+		}
+	}
 	m_released.clear();
 }
 
@@ -922,16 +1045,17 @@ ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
 }
 
 uint32_t ImageHeap::ReserveFor(uint32_t profile) const {
-	return m_table_profiles[profile] ? SlotsKeptFromTables : SlotsKeptForLists;
+	return m_table_profiles[profile] ? m_slots_kept_from_tables : m_slots_kept_for_lists;
 }
 
 size_t ImageHeap::FreeSlots(uint32_t reserve) const {
-	const auto available = IR::ImageHeapCapacity - m_elements.size() + m_free.size();
+	const auto available = m_capacity - m_elements.size() + m_free.size();
 	return available - std::min<size_t>(available, reserve);
 }
 
 void ImageHeap::ReclaimCompleted(uint64_t tick) {
-	while (!m_retired.empty() && m_retired.front().first <= tick) {
+	const auto current_tick = m_context.GetCommandScheduler().CurrentTick();
+	while (!m_retired.empty() && m_retired.front().first <= tick && m_retired.front().first < current_tick) {
 		m_free.push_back(m_retired.front().second);
 		m_retired.pop_front();
 	}
@@ -983,50 +1107,81 @@ bool ImageHeap::FitsFreeSlots(View& view) {
 	}
 	const auto required = CountUnique(m_absent);
 	if (required <= available) return true;
-	view.demand   = {m_insertions, required};
-	m_sweep_frame = std::min(m_sweep_frame, m_frame);
+	view.demand       = {m_insertions, required};
+	m_pressure_sweep  = true;
+	m_pressure_needed = std::max<uint32_t>(
+	    m_pressure_needed, static_cast<uint32_t>(std::min<size_t>(required - available, m_capacity)));
+	if (FrameBefore(m_frame, m_sweep_frame)) m_sweep_frame = m_frame;
 	return false;
 }
 
 uint32_t ImageHeap::Allocate(uint32_t reserve) {
-	auto& scheduler = m_context.GetCommandScheduler();
-	const auto reclaim = [&] {
-		while (!m_retired.empty() && scheduler.IsFree(m_retired.front().first)) {
+	auto&      scheduler = m_context.GetCommandScheduler();
+	const auto reclaim   = [&] {
+		const auto current_tick = scheduler.CurrentTick();
+		while (!m_retired.empty() && m_retired.front().first < current_tick &&
+		       scheduler.IsFree(m_retired.front().first)) {
 			m_free.push_back(m_retired.front().second);
 			m_retired.pop_front();
 		}
 	};
 	reclaim();
-	const auto retire_reserve = reserve == 0u ? SlotsKeptFromTables : reserve;
+	const auto retire_reserve = reserve == 0u ? m_slots_kept_from_tables : reserve;
 	if (FreeSlots(retire_reserve) == 0u) {
 		Retire();
 		reclaim();
-		if (reserve == 0u && m_free.empty() && m_elements.size() == IR::ImageHeapCapacity && !m_retired.empty() &&
+		if (reserve == 0u && m_free.empty() && m_elements.size() == m_capacity && !m_retired.empty() &&
 		    m_retired.front().first < scheduler.CurrentTick()) {
 			scheduler.Wait(m_retired.front().first);
 			reclaim();
 		}
 	}
-	if (FreeSlots(reserve) == 0u && reserve != 0u) return 0u;
+	if (FreeSlots(reserve) == 0u && reserve != 0u) {
+		++m_heap_stats.allocation_failures;
+		m_pressure_sweep  = true;
+		m_pressure_needed = std::max<uint32_t>(m_pressure_needed, 1u);
+		if (FrameBefore(m_frame, m_sweep_frame)) m_sweep_frame = m_frame;
+		return 0u;
+	}
 	if (m_free.empty()) {
-		if (m_elements.size() == IR::ImageHeapCapacity) {
+		if (m_elements.size() == m_capacity) {
+			++m_heap_stats.allocation_failures;
+			m_pressure_sweep  = true;
+			m_pressure_needed = std::max<uint32_t>(m_pressure_needed, 1u);
+			if (FrameBefore(m_frame, m_sweep_frame)) m_sweep_frame = m_frame;
 			if (reserve == 0u) {
 				static std::atomic_bool reported {false};
 				if (!reported.exchange(true, std::memory_order_relaxed)) {
 					LOGF("Image heap: all %u slots are in use; a heap view that needs another one is released and its "
 					     "draws bind their textures without the heap\n",
-					     IR::ImageHeapCapacity);
+					     m_capacity);
 				}
 			}
 			return 0u;
 		}
 		m_elements.emplace_back();
+		m_elements.back().generation = 1u;
 		m_uses.emplace_back();
+		++m_heap_stats.allocations;
+		m_heap_stats.peak_occupied = std::max(m_heap_stats.peak_occupied, m_elements.size() - m_free.size());
+		if (FreeSlots(m_slots_kept_from_tables) < m_capacity / 16u) {
+			m_pressure_sweep = true;
+			if (FrameBefore(m_frame, m_sweep_frame)) m_sweep_frame = m_frame;
+		}
 		return static_cast<uint32_t>(m_elements.size() - 1u);
 	}
 	const auto index = m_free.back();
 	m_free.pop_back();
-	m_elements[index] = {};
+	const auto next_generation   = m_elements[index].generation + 1u;
+	m_elements[index]            = {};
+	m_elements[index].generation = next_generation == 0u ? 1u : next_generation;
+	++m_heap_stats.allocations;
+	++m_heap_stats.reuses;
+	m_heap_stats.peak_occupied = std::max(m_heap_stats.peak_occupied, m_elements.size() - m_free.size());
+	if (FreeSlots(m_slots_kept_from_tables) < m_capacity / 16u) {
+		m_pressure_sweep = true;
+		if (FrameBefore(m_frame, m_sweep_frame)) m_sweep_frame = m_frame;
+	}
 	return index;
 }
 
@@ -1390,9 +1545,9 @@ void ImageHeap::PrepareGpu() {
 	const auto flags     = vk::BufferUsageFlagBits::eTransferDst | vk::BufferUsageFlagBits::eTransferSrc |
 	                   vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eShaderDeviceAddress;
 	m_buckets = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, flags,
-	                                     uint64_t {Slots::BucketCount} * sizeof(Slots::Bucket));
-	m_used    = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, flags, StampBytes);
-	m_used->Fill(0u, StampBytes, 0u);
+	                                     uint64_t {m_directory.BucketCountValue()} * sizeof(Slots::Bucket));
+	m_used    = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, flags, m_stamp_bytes);
+	m_used->Fill(0u, m_stamp_bytes, 0u);
 	const vk::PushConstantRange  push {vk::ShaderStageFlagBits::eCompute, 0, sizeof(Slots::Push)};
 	vk::PipelineLayoutCreateInfo layout_info {};
 	layout_info.pushConstantRangeCount = 1;
@@ -1474,13 +1629,14 @@ void ImageHeap::Dispatch(CommandBuffer& buffer) {
 		    std::memcpy(mapped + job_bytes, m_groups.data(), group_bytes);
 	    });
 	auto* feedback = CurrentRing().buffer.get();
-	Slots::Push push {.jobs    = source->BufferDeviceAddress() + offset,
-	                  .groups  = source->BufferDeviceAddress() + offset + job_bytes,
-	                  .buckets = m_buckets->BufferDeviceAddress(),
-	                  .ring    = feedback->BufferDeviceAddress(),
-	                  .used    = m_used->BufferDeviceAddress(),
-	                  .frame   = m_frame,
-	                  .ring_capacity = Slots::RingCapacity};
+	Slots::Push push {.jobs          = source->BufferDeviceAddress() + offset,
+	                  .groups        = source->BufferDeviceAddress() + offset + job_bytes,
+	                  .buckets       = m_buckets->BufferDeviceAddress(),
+	                  .ring          = feedback->BufferDeviceAddress(),
+	                  .used          = m_used->BufferDeviceAddress(),
+	                  .frame         = m_frame,
+	                  .ring_capacity = Slots::RingCapacity,
+	                  .bucket_mask   = m_directory.BucketMaskValue()};
 	const auto native = buffer.Handle();
 	GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess,
 	              vk::PipelineStageFlagBits::eComputeShader,
@@ -1498,11 +1654,11 @@ void ImageHeap::Dispatch(CommandBuffer& buffer) {
 }
 
 void ImageHeap::Snapshot(CommandBuffer& buffer, std::unique_ptr<Buffer>& target) {
-	if (target == nullptr) target = HostBuffer(m_context, StampBytes);
+	if (target == nullptr) target = HostBuffer(m_context, m_stamp_bytes);
 	const auto native = buffer.Handle();
 	GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess, vk::PipelineStageFlagBits::eTransfer,
 	              vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
-	const vk::BufferCopy copy {0, 0, StampBytes};
+	const vk::BufferCopy copy {0, 0, m_stamp_bytes};
 	native.copyBuffer(m_used->Handle(), target->Handle(), 1, &copy);
 	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
 	              vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
@@ -1524,25 +1680,53 @@ bool ImageHeap::StepSweep() {
 	auto& scheduler = m_context.GetCommandScheduler();
 	switch (m_sweep) {
 		case Sweep::Idle:
-			if (m_frame < m_sweep_frame) return false;
+			if (FrameBefore(m_frame, m_sweep_frame)) return false;
 			PurgeDirectory();
 			m_sweep    = Sweep::Snapshot;
 			m_sweep_at = m_frame;
 			return true;
 		case Sweep::Snapshot: {
 			if (m_sweep_tick == scheduler.CurrentTick() || !scheduler.IsFree(m_sweep_tick)) return false;
-			m_sweep_first->Invalidate(0, StampBytes);
-			m_stamps.resize(IR::ImageHeapCapacity);
-			std::memcpy(m_stamps.data(), m_sweep_first->Mapped().data(), StampBytes);
+			m_sweep_first->Invalidate(0, m_stamp_bytes);
+			m_stamps.resize(m_capacity);
+			std::memcpy(m_stamps.data(), m_sweep_first->Mapped().data(), m_stamp_bytes);
 			m_candidates.clear();
-			std::vector<bool> invalidate(m_profiles.size());
+			const bool     pressure = m_pressure_sweep || FreeSlots(m_slots_kept_from_tables) < m_capacity / 16u;
+			const uint32_t min_age  = pressure ? PressureEvictFrames : EvictFrames;
+			std::vector<uint32_t> eligible;
 			for (uint32_t index = 1; index < m_elements.size(); ++index) {
-				auto& element = m_elements[index];
+				const auto& element = m_elements[index];
 				if (element.freed || !element.table || !element.hashed || element.refs != 0u ||
-				    element.evicting || element.born + EvictFrames >= m_sweep_at ||
-				    m_stamps[index] + EvictFrames >= m_sweep_at) {
+				    element.evicting || FrameWithin(m_sweep_at, element.born, min_age) ||
+				    (m_stamps[index] != 0u && FrameWithin(m_sweep_at, m_stamps[index], min_age))) {
 					continue;
 				}
+				eligible.push_back(index);
+			}
+			if (pressure && !eligible.empty()) {
+				const size_t batch = std::max<size_t>(m_pressure_needed, m_capacity / 16u);
+				if (eligible.size() > batch) {
+					const auto age_of = [&](uint32_t index) {
+						const uint32_t born_age = FrameAge(m_sweep_at, m_elements[index].born);
+						if (m_stamps[index] == 0u) return born_age;
+						return std::min(born_age, FrameAge(m_sweep_at, m_stamps[index]));
+					};
+					const auto order = [&](uint32_t a, uint32_t b) {
+						const auto age_a = age_of(a);
+						const auto age_b = age_of(b);
+						if (age_a != age_b) return age_a > age_b;
+						const auto read_a = m_read_stamps.Stamp(a);
+						const auto read_b = m_read_stamps.Stamp(b);
+						if (read_a != read_b) return read_a < read_b;
+						return a < b;
+					};
+					std::ranges::nth_element(eligible, eligible.begin() + static_cast<ptrdiff_t>(batch), order);
+					eligible.resize(batch);
+				}
+			}
+			std::vector<bool> invalidate(m_profiles.size());
+			for (const auto index: eligible) {
+				auto& element    = m_elements[index];
 				element.evicting = true;
 				element.hashed   = false;
 				for (const auto profile: element.table_profiles) {
@@ -1553,7 +1737,7 @@ bool ImageHeap::StepSweep() {
 				    found != m_index.end() && found->second == index) {
 					m_index.erase(found);
 				}
-				m_candidates.push_back(index);
+				m_candidates.push_back({.index = index, .generation = element.generation});
 			}
 			for (uint32_t profile = 0; profile < invalidate.size(); ++profile) {
 				if (invalidate[profile]) Invalidate(profile);
@@ -1561,7 +1745,11 @@ bool ImageHeap::StepSweep() {
 			m_capacity_changed |= !m_candidates.empty();
 			if (m_candidates.empty()) {
 				m_sweep       = Sweep::Idle;
-				m_sweep_frame = m_frame + SweepFrames;
+				m_sweep_frame = m_frame + (pressure ? PressureEvictFrames : SweepFrames);
+				if (!pressure) {
+					m_pressure_sweep  = false;
+					m_pressure_needed = 0;
+				}
 				return false;
 			}
 			m_sweep = Sweep::Removed;
@@ -1570,31 +1758,36 @@ bool ImageHeap::StepSweep() {
 		case Sweep::Removed: return true;
 		case Sweep::Confirm: {
 			if (m_sweep_tick == scheduler.CurrentTick() || !scheduler.IsFree(m_sweep_tick)) return false;
-			m_sweep_second->Invalidate(0, StampBytes);
+			m_sweep_second->Invalidate(0, m_stamp_bytes);
 			const auto* second = reinterpret_cast<const uint32_t*>(m_sweep_second->Mapped().data());
-			for (const auto index: m_candidates) {
-				auto& element = m_elements[index];
-				if (!element.evicting) continue;
+			for (const auto candidate: m_candidates) {
+				if (candidate.index >= m_elements.size()) continue;
+				auto& element = m_elements[candidate.index];
+				if (element.generation != candidate.generation || !element.evicting) continue;
 				element.evicting = false;
 				if (element.freed || !element.table) continue;
 				uint32_t stamp = 0;
-				std::memcpy(&stamp, second + index, sizeof(stamp));
-				if (stamp == m_stamps[index]) {
+				std::memcpy(&stamp, second + candidate.index, sizeof(stamp));
+				if (stamp == m_stamps[candidate.index]) {
+					++m_heap_stats.evictions;
 					element.table = false;
-					Settle(index);
+					Settle(candidate.index);
 					continue;
 				}
-				if (m_index.try_emplace(element.key, index).second) {
-					Hash(index);
+				++m_heap_stats.eviction_aborts;
+				if (m_index.try_emplace(element.key, candidate.index).second) {
+					Hash(candidate.index);
 					continue;
 				}
 				element.table = false;
 				for (const auto profile: element.table_profiles) Invalidate(profile);
-				Settle(index);
+				Settle(candidate.index);
 			}
 			m_candidates.clear();
-			m_sweep       = Sweep::Idle;
-			m_sweep_frame = m_frame + SweepFrames;
+			m_sweep           = Sweep::Idle;
+			m_pressure_sweep  = false;
+			m_pressure_needed = 0;
+			m_sweep_frame     = m_frame + SweepFrames;
 			return false;
 		}
 	}
@@ -1611,7 +1804,7 @@ void ImageHeap::PurgeDirectory() {
 	}
 	m_capacity_changed |= !m_dead.empty();
 	m_dead.clear();
-	if (m_directory.Negative() <= Slots::BucketCount / 8u) return;
+	if (m_directory.Negative() <= m_directory.BucketCountValue() / 8u) return;
 	m_capacity_changed = true;
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) Invalidate(profile);
 	m_directory.Rebuild([](const Slots::Bucket& bucket) { return (bucket.flags & Slots::NegativeFlag) == 0u; },
@@ -1706,7 +1899,7 @@ void ImageHeap::FinishChecks() {
 ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc,
                                                ImageId image, uint64_t mappings, uint64_t backing) {
 	const auto& info = desc.info;
-	Discovery last {index, info.data, info.metadata.range, 0, mappings, backing, {}};
+	Discovery   last {index, m_elements[index].generation, info.data, info.metadata.range, 0, mappings, backing, {}};
 	if (info.data.Empty() || info.IsDepth() || info.HasStencil() || info.IsBlock()) return last;
 	if (m_table_profiles[m_elements[index].key.profile] &&
 	    (!LibKernel::Memory::IsBackingReadable(info.data.address, info.data.size) ||
@@ -1804,9 +1997,9 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		return executor.ResolveTexture(IR::ImageHeapResource(profile, element.kind), element.key.value);
 	};
 	const auto retry = [&](Discovery& last, DccEntry* dcc) {
-		const auto index = last.index;
+		const auto  index   = last.index;
 		const auto& element = m_elements[index];
-		if (element.state != State::Live || element.freed) return true;
+		if (element.generation != last.generation || element.state != State::Live || element.freed) return true;
 		if (element.evicting) return false;
 		const bool kept = dcc != nullptr ? ReuseDcc(*dcc) :
 		    RangeUnchanged(last) && textures.m_slot_images[last.sole_image].heap_refs.load(std::memory_order_relaxed) != 0;
@@ -2015,9 +2208,9 @@ void ImageHeap::TakeReads() {
 	while (!m_readbacks.empty()) {
 		auto& front = m_readbacks.front();
 		if (front.tick == scheduler.CurrentTick() || !scheduler.IsFree(front.tick)) break;
-		front.buffer->Invalidate(0, ReadsBytes);
+		front.buffer->Invalidate(0, m_reads_bytes);
 		m_read_stamps.MarkWords(
-		    std::span(reinterpret_cast<const uint32_t*>(front.buffer->Mapped().data()), ReadsBytes / sizeof(uint32_t)));
+		    std::span(reinterpret_cast<const uint32_t*>(front.buffer->Mapped().data()), m_reads_bytes / sizeof(uint32_t)));
 		m_read_stamps.Fold(front.stamp, [&](uint64_t index) {
 			if (index < m_elements.size() && m_elements[index].parked) m_unparked.push_back(static_cast<uint32_t>(index));
 		});
@@ -2047,7 +2240,7 @@ void ImageHeap::RecordReads(uint32_t stamp) {
 	buffer.EndRendering();
 	std::unique_ptr<Buffer> target;
 	if (m_free_readbacks.empty()) {
-		target = HostBuffer(m_context, ReadsBytes);
+		target = HostBuffer(m_context, m_reads_bytes);
 	} else {
 		target = std::move(m_free_readbacks.back());
 		m_free_readbacks.pop_back();
@@ -2055,9 +2248,11 @@ void ImageHeap::RecordReads(uint32_t stamp) {
 	const auto native = buffer.Handle();
 	GlobalBarrier(native, vk::PipelineStageFlagBits::eAllCommands, AnyAccess, vk::PipelineStageFlagBits::eTransfer,
 	              vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite);
-	const vk::BufferCopy copy {0, 0, ReadsBytes};
+	const vk::BufferCopy copy {0, 0, m_reads_bytes};
 	native.copyBuffer(m_reads->Handle(), target->Handle(), 1, &copy);
-	native.fillBuffer(m_reads->Handle(), 0, ReadsBytes, 0u);
+	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferRead,
+	              vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite);
+	native.fillBuffer(m_reads->Handle(), 0, m_reads_bytes, 0u);
 	GlobalBarrier(native, vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
 	              vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
 	              AnyAccess | vk::AccessFlagBits::eHostRead);
@@ -2211,15 +2406,20 @@ void ImageHeap::Report() {
 		return;
 	}
 	std::fprintf(stderr,
-	             "[kyty-image-heap] no gpu waits; %" PRIu64 " table reads (%" PRIu64 " bytes, %" PRIu64
+	             "[kyty-image-heap] capacity=%u (target=%u, buckets=%u, est_heap_mib=%.1f); "
+	             "peak=%zu alloc=%" PRIu64 " reuse=%" PRIu64 " evict=%" PRIu64 " abort=%" PRIu64
+	             " fail=%" PRIu64 "; %" PRIu64 " table reads (%" PRIu64 " bytes, %" PRIu64
 	             " changed, %" PRIu64 " unstable, %" PRIu64 " unchanged runs), %" PRIu64 " discoveries (%" PRIu64
 	             " probes), %" PRIu64
 	             " fills (%" PRIu64 " groups), %" PRIu64 " late misses, %" PRIu64 " null misses, %" PRIu64
 	             " ring overflows, %" PRIu64 " fallback reads (%" PRIu64 " stale), %" PRIu64 " overflowed views\n",
-	             m_stats.reads, m_stats.read_bytes, m_stats.changed_bytes, m_stats.unstable, m_stats.unchanged,
-	             m_stats.discoveries,
-	             m_stats.probes, m_stats.fills, m_stats.groups, m_stats.late, m_stats.null_misses,
-	             m_stats.ring_overflows, m_stats.fallback_reads, m_stats.stale_fallbacks, m_stats.overflows);
+	             m_capacity, m_budget.target_capacity, m_budget.directory_buckets,
+	             static_cast<double>(m_budget.estimated_heap_bytes) / (1024.0 * 1024.0), m_heap_stats.peak_occupied,
+	             m_heap_stats.allocations, m_heap_stats.reuses, m_heap_stats.evictions, m_heap_stats.eviction_aborts,
+	             m_heap_stats.allocation_failures, m_stats.reads, m_stats.read_bytes, m_stats.changed_bytes,
+	             m_stats.unstable, m_stats.unchanged, m_stats.discoveries, m_stats.probes, m_stats.fills, m_stats.groups,
+	             m_stats.late, m_stats.null_misses, m_stats.ring_overflows, m_stats.fallback_reads,
+	             m_stats.stale_fallbacks, m_stats.overflows);
 }
 
 void ImageHeap::WatchTables() {
