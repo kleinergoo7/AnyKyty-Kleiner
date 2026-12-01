@@ -83,6 +83,13 @@ void MarkFixedImage(size_t index) {
 	t_fixed_images[index] = 1u;
 }
 
+void WriteHeapWords(std::vector<uint32_t>& flattened, size_t offset, const ImageHeapView& view) {
+	if (flattened.size() < offset + 3u) flattened.resize(offset + 3u, 0u);
+	flattened[offset]      = view.slot_count;
+	flattened[offset + 1u] = static_cast<uint32_t>(view.slots);
+	flattened[offset + 2u] = static_cast<uint32_t>(view.slots >> 32u);
+}
+
 void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorValue>& descriptors,
                      std::vector<ResourceSpecialization::Image>& specializations, uint32_t resource,
                      const FixedHeap& fixed, const ImageHeapView& view) {
@@ -90,8 +97,7 @@ void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorVal
 	root.indirect_mapping_offset = static_cast<uint32_t>(flattened.size());
 	specializations[resource]    = root;
 	MarkFixedImage(resource);
-	flattened.insert(flattened.end(),
-	                 {view.slot_count, static_cast<uint32_t>(view.slots), static_cast<uint32_t>(view.slots >> 32u)});
+	WriteHeapWords(flattened, root.indirect_mapping_offset, view);
 	for (size_t child = 1; child < fixed.views.size(); ++child) {
 		auto spec                    = fixed.views[child];
 		spec.indirect_mapping_offset = root.indirect_mapping_offset;
@@ -1574,7 +1580,7 @@ bool SamplerSkipsDegamma(const ResourcePlan& program, const ResourceSnapshot& sn
 bool AcquireImageTableHeap(const ResourcePlan& program, const DescriptorSource::IndirectDescriptor& indirect,
                            const DescriptorValue& table_value, uint32_t image_index, const SrtRuntime& runtime,
                            ResourceSnapshot& snapshot, const ImageTableSnapshot* captured, ImageHeapView& view,
-                           DescriptorValue& exemplar) {
+                           DescriptorValue& exemplar, bool placeholder = false) {
 	const auto&          root = program.info.images[image_index];
 	ShaderBufferResource table;
 	if (root.resource_class != ImageResourceClass::Sampled ||
@@ -1588,12 +1594,13 @@ bool AcquireImageTableHeap(const ResourcePlan& program, const DescriptorSource::
 	const auto entries = std::min<uint64_t>(
 	    {size > indirect.table_offset ? (size - indirect.table_offset) / 32u : 0u,
 	     uint64_t {indirect.table_mask >> 5u} + 1u, MaxIndirectDescriptorProbes});
+	view     = {};
+	exemplar = {.dword_count = 8u};
 	if (entries == 0u) {
-		return false;
+		if (!placeholder) return false;
+		return runtime.image_heap == nullptr || runtime.image_heap->NullSlots(view);
 	}
 	const auto profile = ImageTableHeapProfile(root, SamplerSkipsDegamma(program, snapshot, image_index));
-	view               = {};
-	exemplar           = {.dword_count = 8u};
 	if (captured != nullptr) {
 		if (runtime.image_heap == nullptr ||
 		    !captured->Matches(base, size, indirect.table_offset, indirect.table_mask >> 5u, root.r128))
@@ -1615,11 +1622,12 @@ bool AcquireImageTableHeap(const ResourcePlan& program, const DescriptorSource::
 		                                  .root  = &profile,
 		                                  .table = true},
 		                                 view) ||
-		    view.kinds.size() != 1u || !ImageTableHeapExemplar(profile, view.kinds[0])) {
+		    (view.kinds.empty() ? !placeholder
+		                        : view.kinds.size() != 1u || !ImageTableHeapExemplar(profile, view.kinds[0]))) {
 			return false;
 		}
 		snapshot.specialization_reads.emplace_back(base, size);
-		exemplar = view.kinds[0];
+		if (!view.kinds.empty()) exemplar = view.kinds[0];
 	} else {
 		static thread_local std::vector<uint32_t> words;
 		words.resize(static_cast<size_t>(entries) * 8u);
@@ -1633,7 +1641,8 @@ bool AcquireImageTableHeap(const ResourcePlan& program, const DescriptorSource::
 			found = ImageTableSlotCompatible(profile, exemplar) && ImageTableHeapExemplar(profile, exemplar);
 		}
 		if (!found) {
-			return false;
+			if (!placeholder) return false;
+			exemplar = {.dword_count = 8u};
 		}
 		view.slot_count = static_cast<uint32_t>((size & ~uint64_t {3}) / 4u);
 	}
@@ -3558,6 +3567,7 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 	std::vector<uint32_t> table_mappings;
 #if defined(ANYPS5_KYTY)
 	std::vector<uint32_t> deferred_tables;
+	std::vector<uint32_t> deferred_heaps;
 #endif
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
 		const auto& image = program.info.images[i];
@@ -3603,15 +3613,8 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 			if (indirect.table_array) {
 #if defined(ANYPS5_KYTY)
 				if (!fixed_heap.views.empty()) {
-					DescriptorValue table;
-					ImageHeapView   heap_view;
-					DescriptorValue exemplar;
-					if (!WalkedDescriptor(program, indirect.table_source, table) ||
-					    !AcquireImageTableHeap(program, indirect, table, i, observed, snapshot, nullptr, heap_view,
-					                           exemplar))
-						return false;
-					AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, i, fixed_heap,
-					                heap_view);
+					AppendFixedHeap(snapshot.flattened_srt, snapshot.images, specialization.images, i, fixed_heap, {});
+					deferred_heaps.push_back(i);
 					continue;
 				}
 				deferred_tables.push_back(i);
@@ -3698,6 +3701,16 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		}
 	}
 #if defined(ANYPS5_KYTY)
+	for (const auto i: deferred_heaps) {
+		const auto&     indirect = *Source(program, program.info.images[i].source)->indirect_descriptor;
+		DescriptorValue table;
+		ImageHeapView   heap_view;
+		DescriptorValue exemplar;
+		if (!WalkedDescriptor(program, indirect.table_source, table) ||
+		    !AcquireImageTableHeap(program, indirect, table, i, observed, snapshot, nullptr, heap_view, exemplar, true))
+			return false;
+		WriteHeapWords(snapshot.flattened_srt, specialization.images[i].indirect_mapping_offset, heap_view);
+	}
 	for (const auto i: deferred_tables) {
 		const auto&     indirect = *Source(program, program.info.images[i].source)->indirect_descriptor;
 		DescriptorValue table;

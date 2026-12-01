@@ -354,6 +354,163 @@ PixelTable CompilePixelTable(Recompiler::Decoder::ImageDimension dimension, uint
 	return result;
 }
 
+constexpr uint32_t FormatSrgb8888 = 130;
+const uint64_t     NullSlotsAddress = GuestRegion + 0x3e000u;
+
+struct RecordingHeap final: IR::ImageHeapSource {
+	std::array<IR::DescriptorValue, 1> kinds;
+	bool                               no_kind = false;
+	std::vector<bool>                  skips;
+	uint32_t                           nulls = 0;
+
+	bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) override {
+		if (!request.table || request.root == nullptr) return false;
+		skips.push_back(request.root->skip_degamma);
+		result = {.slots      = HeapSlots,
+		          .slot_count = static_cast<uint32_t>(request.size / 4u),
+		          .kinds      = no_kind ? std::span<const IR::DescriptorValue> {} : std::span<const IR::DescriptorValue>(kinds)};
+		return true;
+	}
+	bool NullSlots(IR::ImageHeapView& result) override {
+		++nulls;
+		result = {.slots = NullSlotsAddress, .slot_count = 1u};
+		return true;
+	}
+};
+
+struct PixelTablePlan {
+	IR::ResourcePlan           plan;
+	IR::ResourceSpecialization shape;
+	bool                       ok = false;
+};
+
+PixelTablePlan MakePixelTablePlan() {
+	ShaderPixelInputInfo pixel {};
+	pixel.target_output_mode[0] = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const auto                  code = PixelTableCode(Recompiler::Decoder::ImageDimension::Dim2D);
+	Recompiler::CompileOptions  options;
+	options.stage            = ShaderType::Pixel;
+	options.dump_ir          = false;
+	options.user_data        = plan_user_data;
+	options.input_info.pixel = &pixel;
+	options.shader_hash      = 0x7ac0u;
+	options.generic_graphics = true;
+	PixelTablePlan result;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	result.plan           = IR::ExtractResourcePlan(translated.program);
+	result.ok = result.plan.info.images.size() == 1u && result.plan.info.samplers.size() == 1u &&
+	            std::ranges::any_of(result.plan.info.sampled_pairs,
+	                                [](const auto& pair) { return pair.image == 0u && pair.sampler == 0u; }) &&
+	            IR::GenericGraphicsShape(result.plan, result.shape) && result.shape.images.size() == 2u &&
+	            result.shape.images[0].heap;
+	return result;
+}
+
+std::array<uint32_t, 16> WritePixelTable(uint32_t entries, uint32_t format, uint32_t sampler_word0, bool null_slots = false) {
+	g_guest.fill(0u);
+	for (uint32_t entry = 0; entry < entries && !null_slots; ++entry) {
+		auto texture = MakeTexture(TextureA + entry * 0x100u, format);
+		texture[3]   = 0xfacu | (9u << 28u);
+		for (uint32_t i = 0; i < texture.size(); ++i) Poke(TableAddress + entry * 32u + i * 4u, texture[i]);
+	}
+	const std::array<uint32_t, 4> sampler {sampler_word0, 0x1000u, 0u, 0u};
+	for (uint32_t i = 0; i < sampler.size(); ++i) Poke(SamplerAddress + i * 4u, sampler[i]);
+	std::array<uint32_t, 16> user {};
+	user[0] = static_cast<uint32_t>(TableAddress);
+	user[1] = static_cast<uint32_t>(TableAddress >> 32u);
+	user[2] = entries * 32u;
+	user[3] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	user[8] = static_cast<uint32_t>(SamplerAddress);
+	user[9] = static_cast<uint32_t>(SamplerAddress >> 32u);
+	return user;
+}
+
+IR::DescriptorValue Descriptor(const Texture& words) {
+	IR::DescriptorValue value {.dword_count = 8u};
+	std::copy(words.begin(), words.end(), value.dwords.begin());
+	return value;
+}
+
+bool HeapWordsAt(const IR::ResourceSnapshot& snapshot, uint32_t offset, uint32_t slot_count, uint64_t slots) {
+	return offset + 3u <= snapshot.flattened_srt.size() && snapshot.flattened_srt[offset] == slot_count &&
+	       snapshot.flattened_srt[offset + 1u] == static_cast<uint32_t>(slots) &&
+	       snapshot.flattened_srt[offset + 2u] == static_cast<uint32_t>(slots >> 32u);
+}
+
+void CheckTableDegamma() {
+	constexpr uint32_t entries = 6u;
+	const auto         fixture = MakePixelTablePlan();
+	Check(fixture.ok, "table degamma: the pixel fixture samples one table image with one sampler through the heap form");
+	if (!fixture.ok) return;
+	RecordingHeap heap;
+	heap.kinds[0] = Descriptor(MakeTexture(TextureA, FormatSrgb8888));
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization live;
+	const auto offset = fixture.shape.images[0].indirect_mapping_offset;
+	const auto draw   = [&](uint32_t sampler_word0) {
+		const auto user = WritePixelTable(entries, FormatSrgb8888, sampler_word0);
+		const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &heap};
+		const auto before = heap.skips.size();
+		const bool bound  = IR::MaterializeGenericGraphics(fixture.plan, runtime, snapshot, live, fixture.shape);
+		return std::pair {bound && heap.skips.size() == before + 1u && live.images.size() == 2u &&
+		                      live.images[0] == fixture.shape.images[0] &&
+		                      HeapWordsAt(snapshot, offset, entries * 8u, HeapSlots),
+		                  heap.skips.empty() ? false : static_cast<bool>(heap.skips.back())};
+	};
+	const auto first  = draw(1u << 31u);
+	const auto second = draw(0u);
+	const auto third  = draw(1u << 31u);
+	Check(first.first && second.first && third.first,
+	      "table degamma: each draw acquires the sRGB table once and writes its heap words at the offset fixed by the form");
+	Check(first.second, "table degamma: the first draw of the program uses the degamma skip of its own sampler");
+	Check(!second.second, "table degamma: a draw whose sampler clears the degamma skip does not reuse the previous draw's");
+	Check(third.second, "table degamma: a draw whose sampler sets the degamma skip again does not reuse the previous draw's");
+	std::printf("%s: table degamma: skip %d, %d, %d over three draws of one program\n", g_name, first.second ? 1 : 0,
+	            second.second ? 1 : 0, third.second ? 1 : 0);
+}
+
+void CheckTablePlaceholder() {
+	const auto fixture = MakePixelTablePlan();
+	Check(fixture.ok, "table placeholder: the pixel fixture samples one table image through the heap form");
+	if (!fixture.ok) return;
+	const auto offset = fixture.shape.images[0].indirect_mapping_offset;
+	const auto bind   = [&](RecordingHeap* heap, const std::array<uint32_t, 16>& user, IR::ResourceSnapshot& snapshot) {
+		const IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = heap};
+		IR::ResourceSpecialization live;
+		return IR::MaterializeGenericGraphics(fixture.plan, runtime, snapshot, live, fixture.shape) &&
+		       live.images.size() == 2u && live.images[0] == fixture.shape.images[0];
+	};
+	{
+		RecordingHeap        heap;
+		IR::ResourceSnapshot snapshot;
+		heap.no_kind = true;
+		Check(bind(&heap, WritePixelTable(4u, Format8888, 0u, true), snapshot) && HeapWordsAt(snapshot, offset, 32u, HeapSlots),
+		      "table placeholder: a table of null slots binds the generic form with no float kind");
+	}
+	{
+		RecordingHeap        heap;
+		IR::ResourceSnapshot snapshot;
+		heap.no_kind = true;
+		Check(bind(&heap, WritePixelTable(4u, Format8888UInt, 0u), snapshot) && HeapWordsAt(snapshot, offset, 32u, HeapSlots),
+		      "table placeholder: a table without a float slot binds the generic form with no float kind");
+	}
+	{
+		RecordingHeap        heap;
+		IR::ResourceSnapshot snapshot;
+		Check(bind(&heap, WritePixelTable(0u, Format8888, 0u), snapshot) && heap.nulls == 1u && heap.skips.empty() &&
+		          HeapWordsAt(snapshot, offset, 1u, NullSlotsAddress),
+		      "table placeholder: an empty table binds the generic form on the null heap slots");
+	}
+	{
+		IR::ResourceSnapshot snapshot;
+		Check(bind(nullptr, WritePixelTable(4u, Format8888UInt, 0u), snapshot),
+		      "table placeholder: without the heap, a table without a float slot binds the generic form");
+	}
+	std::printf("%s: table placeholder: null, integer-only and empty tables bind the generic form\n", g_name);
+}
+
 std::string ValidationMessages(const std::vector<uint32_t>& spirv, bool& valid) {
 	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
 	std::string          messages;
@@ -606,6 +763,8 @@ int main() {
 		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim2D, "2D");
 		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim1D, "1D");
 		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim3D, "3D");
+		CheckTableDegamma();
+		CheckTablePlaceholder();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}
