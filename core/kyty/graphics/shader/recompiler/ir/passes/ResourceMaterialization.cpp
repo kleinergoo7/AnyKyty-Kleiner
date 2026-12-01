@@ -3417,12 +3417,28 @@ static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
 }
 
 static void ReadBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization) {
+	const bool compute = program.stage == ShaderType::Compute;
 	for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
 		auto& buffer = specialization.buffers[i];
-		if (!DirectBufferSlot(program, i, buffer) ||
-		    i >= program.buffer_vector_access.size() || !program.buffer_vector_access[i] ||
-		    (i < program.buffer_feeds_descriptors.size() && program.buffer_feeds_descriptors[i]))
+		if (!DirectBufferSlot(program, i, buffer)) {
+			if (compute) {
+				buffer.zero_stride_oob = false;
+				buffer.scalar_empty    = false;
+			}
 			continue;
+		}
+		if (i >= program.buffer_vector_access.size() || !program.buffer_vector_access[i]) {
+			if (compute) {
+				buffer.packed_stride   = 0u;
+				buffer.zero_stride_oob = false;
+				if (!program.info.buffers[i].formatted) {
+					buffer.descriptor_format  = Prospero::BufferFormat::kInvalid;
+					buffer.descriptor_swizzle = DstSel(4, 5, 6, 7);
+				}
+			}
+			continue;
+		}
+		if (!compute && i < program.buffer_feeds_descriptors.size() && program.buffer_feeds_descriptors[i]) continue;
 		const auto has_format = program.info.buffers[i].formatted &&
 		    std::ranges::any_of(program.memory_info, [i](const MemoryInfo& memory) {
 			    return memory.kind == ResourceKind::Buffer && memory.resource == i && memory.formatted && !memory.typed;
@@ -4898,6 +4914,10 @@ void SetComputeIndirectFloors(size_t keys, size_t images) {
 }
 
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization) {
+	return ResourceSpecializationFits(program.info, specialization);
+}
+
+bool ResourceSpecializationFits(const ShaderInfo& info, const ResourceSpecialization& specialization) {
 	const auto fits = [](size_t count, const auto& elements, uint32_t none) {
 		if (count > elements.size()) return false;
 		for (size_t index = 0; index < elements.size(); index++) {
@@ -4906,9 +4926,9 @@ bool ResourceSpecializationFits(const Program& program, const ResourceSpecializa
 		}
 		return true;
 	};
-	return fits(program.info.buffers.size(), specialization.buffers, BufferResource::NoIndirectBuffer) &&
-	       fits(program.info.images.size(), specialization.images, ImageResource::NoIndirectImage) &&
-	       fits(program.info.samplers.size(), specialization.samplers,
+	return fits(info.buffers.size(), specialization.buffers, BufferResource::NoIndirectBuffer) &&
+	       fits(info.images.size(), specialization.images, ImageResource::NoIndirectImage) &&
+	       fits(info.samplers.size(), specialization.samplers,
 	            SamplerResource::NoIndirectSampler);
 }
 

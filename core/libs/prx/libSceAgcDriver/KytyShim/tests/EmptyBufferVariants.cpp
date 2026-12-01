@@ -366,6 +366,33 @@ void EmptyReads() {
 	Check(!IR::EmptyBufferReadBits(reserved, 0).has_value(), "reads: a reserved selector has no value");
 }
 
+void DescriptorFeedingBuffer() {
+	auto       program = Translate(Shader(LoadRaw));
+	const auto slot    = SourceSlot(program.plan);
+	Check(slot != UINT32_MAX && slot < program.plan.buffer_feeds_descriptors.size(), "feeding: the source buffer is planned");
+	if (slot == UINT32_MAX || slot >= program.plan.buffer_feeds_descriptors.size()) return;
+	program.plan.buffer_feeds_descriptors[slot] = 1u;
+	const auto target     = MakeSharp(TargetAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	const auto exact      = MakeSharp(SourceAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	const auto structured = MakeSharp(SourceAddress, Records, Format32UInt, SwizzleXyzw, 0, 16);
+	const auto live_exact       = Materialize(program.plan, exact, target, false, false, true);
+	const auto live_structured  = Materialize(program.plan, structured, target, false, false, true);
+	const auto baked_exact      = Materialize(program.plan, exact, target, false);
+	const auto baked_structured = Materialize(program.plan, structured, target, false);
+	Check(live_exact.ok && live_structured.ok && baked_exact.ok && baked_structured.ok,
+	      "feeding: each descriptor materializes");
+	if (!live_exact.ok || !live_structured.ok || !baked_exact.ok || !baked_structured.ok) return;
+	Check((live_exact.specialization.buffers[slot].packed_stride & IR::RuntimeBufferAddressing) != 0u,
+	      "feeding: a buffer that also feeds descriptors reads its addressing at run time");
+	Check(live_exact.specialization == live_structured.specialization,
+	      "feeding: stride and bounds of a buffer that feeds descriptors use one recipe");
+	Check(!(baked_exact.specialization == baked_structured.specialization),
+	      "feeding: without run-time addressing the stride stays in the key");
+	auto legacy = baked_structured.specialization;
+	IR::ReadComputeBufferAddressesAtRunTime(program.plan, legacy);
+	Check(legacy == live_exact.specialization, "feeding: a legacy recipe prepares the run-time module");
+}
+
 }
 
 int main() {
@@ -377,6 +404,7 @@ int main() {
 	StrideWord(sharing);
 	FormattedSlot(sharing);
 	EmptyReads();
+	DescriptorFeedingBuffer();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
 		return 1;

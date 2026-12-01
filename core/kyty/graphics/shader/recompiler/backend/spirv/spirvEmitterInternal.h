@@ -199,6 +199,8 @@ struct EmitterState {
 		uint32_t swizzle = 0;
 		uint32_t index_stride = 0;
 		uint32_t add_tid = 0;
+		uint32_t swizzle_shift = 0;
+		uint32_t swizzle_mask = 0;
 		std::array<uint32_t, 2> lane {};
 		struct Records { uint32_t last, available; };
 		std::map<std::pair<uint32_t, uint32_t>, Records> records;
@@ -207,6 +209,26 @@ struct EmitterState {
 	};
 	std::vector<BufferBounds>                       memory_bounds;
 	std::vector<uint32_t>                           memory_formats;
+	struct LiveFormat {
+		uint32_t format = 0;
+		uint32_t geometry = 0;
+		uint32_t known_format = 0;
+		uint32_t bytes = 0;
+		uint32_t unknown = 0;
+		uint32_t last_byte = 0;
+		uint32_t count = 0;
+		uint32_t step = 0;
+		uint32_t base_mask = 0;
+		uint32_t load_width = 0;
+		uint32_t store_width = 0;
+		uint32_t is_uint = 0;
+		uint32_t is_sint = 0;
+		uint32_t integer = 0;
+		std::array<uint32_t, 4> offset {};
+		std::array<uint32_t, 4> entry {};
+		std::array<uint32_t, 4> convert {};
+		std::array<uint32_t, 4> constant {};
+	};
 	uint32_t                                         fault_buffer_variable   = 0;
 	std::array<uint32_t, 4>                          mirror_metadata {};
 	uint32_t                                         deferred_host_accesses = 0;
@@ -223,6 +245,8 @@ struct EmitterState {
 	uint64_t                                         block_epoch             = 0;
 	uint32_t                                         indirect_format_function = 0;
 	uint32_t                                         indirect_format_geometry_function = 0;
+	uint32_t                                         indirect_format_table = 0;
+	uint32_t                                         buffer_component_function = 0;
 	std::array<uint32_t, 2>                          formatted_store_encode_functions {};
 	uint32_t                                         formatted_store_fields = 0;
 	std::map<std::array<uint32_t, 4>, uint32_t>        indirect_buffer_load_functions;

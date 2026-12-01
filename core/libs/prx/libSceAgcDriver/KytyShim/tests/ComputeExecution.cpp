@@ -2356,6 +2356,77 @@ void RuntimeFormatLoads16(const Gpu& gpu) {
 	}
 }
 
+void RuntimeSwizzledAddressing(const Gpu& gpu) {
+	using F = Prospero::BufferFormat;
+	constexpr std::array<uint32_t, 10> raw_load {0x34040082u, 0x3604048cu, 0x7e020300u, 0xe0303004u, 0x80000301u,
+	                                             0x34080082u, 0xbf8c3f70u, 0xe0701000u, 0x80010304u, 0xbf810000u};
+	constexpr std::array<uint32_t, 10> format_load {0x34040082u, 0x3604048cu, 0x7e020300u, 0xe0043004u, 0x80000301u,
+	                                                0x340a0083u, 0xbf8c3f70u, 0xe0741000u, 0x80010305u, 0xbf810000u};
+	constexpr std::array<uint32_t, 10> format_store {0x34040082u, 0x3604048cu, 0x7e020300u, 0x340a0083u, 0xe0341000u,
+	                                                 0x80000305u, 0xbf8c3f70u, 0xe0143004u, 0x80010301u, 0xbf810000u};
+	struct Shape {
+		uint32_t stride;
+		bool     swizzle;
+		uint32_t index_stride;
+		bool     add_tid;
+		uint32_t oob;
+		uint32_t records;
+	};
+	constexpr std::array shapes {
+	    Shape {16u, false, 0u, false, 0u, 4096u}, Shape {16u, true, 0u, false, 0u, 4096u},
+	    Shape {16u, true, 1u, false, 0u, 4096u},  Shape {16u, true, 2u, false, 0u, 4096u},
+	    Shape {16u, true, 3u, false, 0u, 4096u},  Shape {12u, true, 1u, false, 3u, 4096u},
+	    Shape {16u, true, 2u, true, 0u, 4096u},   Shape {16u, false, 0u, true, 1u, 4096u},
+	    Shape {16u, true, 1u, false, 0u, 40u},    Shape {8u, false, 0u, false, 0u, 40u},
+	    Shape {20u, true, 3u, true, 3u, 100u},    Shape {4u, true, 2u, false, 1u, 4096u},
+	};
+	alignas(256) static std::array<uint32_t, 32768> memory {};
+	alignas(256) static std::array<uint32_t, 32768> natural_output {};
+	alignas(256) static std::array<uint32_t, 32768> runtime_output {};
+	const auto sharp = [](const void* data, const Shape& shape, F format) {
+		auto words = BufferDescriptor(data, shape.records, shape.stride,
+		                              0xfacu | (static_cast<uint32_t>(format) << 12u) | (shape.index_stride << 21u) |
+		                                  (shape.add_tid ? 1u << 23u : 0u) | (1u << 24u) | (shape.oob << 28u));
+		if (shape.swizzle) words[1] |= 1u << 31u;
+		return words;
+	};
+	const auto linear = [](const void* data) {
+		return BufferDescriptor(data, static_cast<uint32_t>(memory.size() * 4u), 0u,
+		                        0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u));
+	};
+	for (uint32_t kind = 0; kind < 3u; ++kind) {
+		for (uint32_t index = 0; index < shapes.size(); ++index) {
+			const auto& shape = shapes[index];
+			const auto  name  = std::string(kind == 0u ? "run-time swizzled raw load" : kind == 1u ? "run-time swizzled format load"
+			                                                                                       : "run-time swizzled format store") +
+			                  " shape " + std::to_string(index);
+			for (const bool runtime: {false, true}) {
+				for (uint32_t word = 0; word < memory.size(); ++word) memory[word] = word * 0x9e3779b1u ^ (word << 7u);
+				auto& output = runtime ? runtime_output : natural_output;
+				output.fill(0xdeadbeefu);
+				Dispatch dispatch;
+				dispatch.name               = name.c_str();
+				dispatch.code               = kind == 0u ? std::span<const uint32_t>(raw_load)
+				                              : kind == 1u ? std::span<const uint32_t>(format_load)
+				                                           : std::span<const uint32_t>(format_store);
+				dispatch.threads            = Threads;
+				dispatch.specialize_buffers = !runtime;
+				const auto format = kind == 0u ? F::k32UInt : F::k16_16UNorm;
+				dispatch.user_data = kind == 2u ? TwoBuffers(linear(memory.data()), sharp(output.data(), shape, format))
+				                                : TwoBuffers(sharp(memory.data(), shape, format), linear(output.data()));
+				Require(Run(gpu, dispatch), name + ": the dispatch did not run");
+			}
+			uint32_t mismatches = 0;
+			for (uint32_t word = 0; word < natural_output.size() && mismatches < 4u; ++word) {
+				if (natural_output[word] == runtime_output[word]) continue;
+				++mismatches;
+				Check(false, name + ": word " + std::to_string(word) + " specialized " + Hex(natural_output[word]) +
+				                 " run-time " + Hex(runtime_output[word]));
+			}
+		}
+	}
+}
+
 void DirectImageBanks(const Gpu& gpu) {
 	using F = Prospero::BufferFormat;
 	constexpr std::array<uint32_t, 8> load {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
@@ -3364,6 +3435,7 @@ int main(int argc, char** argv) {
 	} else if (test == "runtime-format-stores") {
 		RuntimeFormatStores(*gpu);
 		RuntimeFormatLoads16(*gpu);
+		RuntimeSwizzledAddressing(*gpu);
 	} else if (test == "direct-image-banks") {
 		DirectImageBanks(*gpu);
 	} else if (test == "runtime-image-tables") {
