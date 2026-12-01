@@ -333,6 +333,7 @@ struct Replay {
     bool completed = false;
     std::string log;
     std::string frame;
+    std::string profile;
 };
 
 Replay replay(const std::filesystem::path& tool, const std::filesystem::path& root, const Case& test,
@@ -342,6 +343,12 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
     makeCapture(directory / "capture", test.variant);
     const auto log = directory / "replay.log";
     const auto frames = directory / "frames";
+    const auto profile = directory / "profile";
+#ifdef _WIN32
+    _putenv_s("KYTY_FRAME_PROFILE", profile.string().c_str());
+#else
+    setenv("KYTY_FRAME_PROFILE", profile.c_str(), 1);
+#endif
     const auto command = quote(tool) + " " + quote(directory / "capture") +
                          " --strict --no-synthesize --repeat 1 " + std::string(options) + " --frames " + quote(frames) + " > " +
                          quote(log) + " 2>&1";
@@ -354,6 +361,7 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
     Replay result;
     result.log = readFile(log);
     result.frame = readFile(frames / "replay-0.bmp");
+    result.profile = readFile(profile / "frames.jsonl");
     result.completed = status == 0 && !result.frame.empty();
     return result;
 }
@@ -439,6 +447,9 @@ int main(int argc, char** argv) {
             } else if (test.notice != (result.log.find(Notice) != std::string::npos)) {
                 failure = test.notice ? "no null-image notice for a view that overlaps the bound depth target"
                                       : "unexpected null-image notice";
+            } else if (test.notice && (result.profile.find("\"cause\":\"a bound depth target holds its address\"") == std::string::npos ||
+                                       result.profile.find("\"status\":\"failure\",\"format\":") == std::string::npos)) {
+                failure = "the null image binding was not counted as a failure with its cause and format";
             } else if (test.variant == Variant::Sample && result.frame != control_frame) {
                 failure = "the raw depth read differs from the native-format control";
             } else if (test.variant == Variant::StencilEmpty && result.frame == stencil_filled_frame) {

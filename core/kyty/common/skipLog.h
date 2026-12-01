@@ -1,6 +1,8 @@
 #ifndef KYTY_COMMON_SKIP_LOG_H_
 #define KYTY_COMMON_SKIP_LOG_H_
 
+#include "prx/libc/include/RunReport.hpp"
+
 #include <cstdint>
 #include <string_view>
 
@@ -8,34 +10,21 @@ namespace Common::SkipLog {
 
 enum class Kind : uint8_t { Draw, Dispatch, Count };
 
-enum class Cause : uint8_t {
-	Unknown,
-	UnresolvableResources,
-	CallTables,
-	UnsupportedCall,
-	RecompilerStopped,
-	StageNotPrepared,
-	FailedVariant,
-	ModuleNotBuilt,
-	NoPipeline,
-	TessellationOff,
-	TessellationWithGeometry,
-	TessellationLayout,
-	MeshLimits,
-	Count
-};
+using Cause = RunReport::SkipCause;
 
 [[nodiscard]] std::string_view CauseName(Cause cause);
 
 void Request(uint64_t shader_hash);
 
-void Note(std::string_view hack, uint64_t shader_hash);
+bool Note(std::string_view hack, uint64_t shader_hash);
 
 void Fail(Cause cause, uint64_t shader_hash = 0);
 
 void Lost(Kind kind);
 
 void Lost(Kind kind, Cause cause, uint64_t shader_hash);
+
+void LostAfterLookup(Kind kind, uint64_t shader_hash);
 
 void Summarize(uint64_t frame);
 

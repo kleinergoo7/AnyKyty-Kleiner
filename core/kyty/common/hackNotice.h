@@ -7,7 +7,7 @@
 namespace Common::HackNotice {
 
 bool Report(const char* hack, const char* site, uint64_t shader_hash, uint64_t where,
-            std::string_view detail = {});
+            std::string_view detail = {}, bool profile_fallback = true);
 
 inline uint64_t& CurrentShaderSlot() {
 	static thread_local uint64_t shader_hash = 0;

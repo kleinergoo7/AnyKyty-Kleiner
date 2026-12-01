@@ -122,6 +122,13 @@ def render(report):
         lines.append(f"Shaders: {number_text(shaders.get('compiled', 0))} compiled, {count_text(shaders.get('failed', 0), 'failure')}")
     else:
         lines.append("Shaders: compilation data was not collected")
+    if failures := shaders.get("renderFailures"):
+        lines.append(f"Rendering: {count_text(failures['total'], 'failure')}")
+        for entry in failures["causes"]:
+            lines.append(f"  - {entry['kind']}, {entry['cause']}, {entry['format']} ({entry['count']})")
+        unlisted = failures["total"] - total_count(failures["causes"], "count")
+        if unlisted > 0:
+            lines.append(f"  - {count_text(unlisted, 'failure')} with unavailable detail")
     if coverage.get("unsupported"):
         unsupported = diagnostic_entries(report, "shaders", "unsupported")
         total = total_count(unsupported, "count")

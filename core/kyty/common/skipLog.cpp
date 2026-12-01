@@ -118,23 +118,8 @@ Window Flush(State& state, int64_t now, uint64_t frame) {
 }
 
 std::string_view CauseName(Cause cause) {
-	switch (cause) {
-		case Cause::Unknown: return "unknown";
-		case Cause::UnresolvableResources: return "unresolvable-resources";
-		case Cause::CallTables: return "call-tables";
-		case Cause::UnsupportedCall: return "unsupported-call";
-		case Cause::RecompilerStopped: return "recompiler-stopped";
-		case Cause::StageNotPrepared: return "stage-not-prepared";
-		case Cause::FailedVariant: return "failed-variant";
-		case Cause::ModuleNotBuilt: return "module-not-built";
-		case Cause::NoPipeline: return "no-pipeline";
-		case Cause::TessellationOff: return "tessellation-off";
-		case Cause::TessellationWithGeometry: return "tessellation-with-geometry";
-		case Cause::TessellationLayout: return "tessellation-layout";
-		case Cause::MeshLimits: return "mesh-limits";
-		case Cause::Count: break;
-	}
-	return "unknown";
+	const auto index = static_cast<size_t>(cause);
+	return index < RunReport::SkipCauseNames.size() ? RunReport::SkipCauseNames[index] : "unknown";
 }
 
 void Request(uint64_t shader_hash) {
@@ -142,23 +127,25 @@ void Request(uint64_t shader_hash) {
 	t_cause = Cause::Unknown;
 }
 
-void Note(std::string_view hack, uint64_t shader_hash) {
+bool Note(std::string_view hack, uint64_t shader_hash) {
 	struct Known {
 		std::string_view prefix;
 		Cause            cause;
 	};
-	static constexpr std::array<Known, 4> Causes {{
+	static constexpr std::array<Known, 5> Causes {{
 	    {"draw or dispatch with unresolvable resources", Cause::UnresolvableResources},
 	    {"dispatch whose call tables do not expand", Cause::CallTables},
+	    {"async compute dispatch of a program that reads its queue id skipped", Cause::StageNotPrepared},
 	    {"draw or dispatch skipped: the shader recompiler stopped", Cause::RecompilerStopped},
 	    {"draw or dispatch skipped: its shader stage could not be prepared", Cause::StageNotPrepared},
 	}};
 	for (const auto& known: Causes) {
 		if (hack.starts_with(known.prefix)) {
 			Fail(known.cause, shader_hash);
-			return;
+			return true;
 		}
 	}
+	return false;
 }
 
 void Fail(Cause cause, uint64_t shader_hash) {
@@ -170,14 +157,21 @@ void Lost(Kind kind) {
 	Lost(kind, t_cause, t_hash);
 }
 
+void LostAfterLookup(Kind kind, uint64_t shader_hash) {
+	Lost(kind, t_cause == Cause::Unknown ? Cause::NoPipeline : t_cause,
+	     t_hash != 0 ? t_hash : shader_hash);
+}
+
 void Lost(Kind kind, Cause cause, uint64_t shader_hash) {
 	t_hash  = 0;
 	t_cause = Cause::Unknown;
+	if (cause == Cause::Unknown) cause = Cause::ProgramUnavailable;
+	const bool draw = kind == Kind::Draw;
+	FrameProfile::RecordFailure(static_cast<uint8_t>(draw ? RunReport::FailureKind::Draw : RunReport::FailureKind::Dispatch),
+	                            static_cast<uint8_t>(cause));
 	if (FrameProfile::On()) [[unlikely]] {
-		FrameProfile::Count(FrameProfile::Counter::Skipped);
-		FrameProfile::Tally(FrameProfile::EventKind::Skip,
-		                    kind == Kind::Draw ? FrameProfile::OpKind::Draw : FrameProfile::OpKind::Dispatch, shader_hash,
-		                    CauseName(cause));
+		FrameProfile::Failure(FrameProfile::EventKind::Skip, draw ? FrameProfile::OpKind::Draw : FrameProfile::OpKind::Dispatch,
+		                      shader_hash, CauseName(cause));
 	}
 	auto& state = Get();
 	{
