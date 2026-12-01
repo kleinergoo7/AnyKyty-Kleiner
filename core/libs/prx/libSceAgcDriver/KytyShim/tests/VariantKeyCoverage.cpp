@@ -371,9 +371,28 @@ void CandidateOrder(const Plan& program) {
 	const auto pixel_plan   = CandidatePlan(ShaderType::Pixel);
 	const auto pixel_first  = Choose(pixel_plan, first_order);
 	const auto pixel_second = Choose(pixel_plan, second_order);
-	Check(pixel_first.ok && pixel_second.ok && !(pixel_first.specialization == pixel_second.specialization) &&
-	          Follows(pixel_first, first_order) && Follows(pixel_second, second_order),
-	      "a graphics stage keeps the candidates in their order in memory");
+	const auto pixel_last   = Choose(pixel_plan, integer_last);
+	Check(pixel_first.ok && pixel_second.ok && pixel_last.ok, "the graphics image candidates materialize");
+	if (!pixel_first.ok || !pixel_second.ok || !pixel_last.ok) return;
+	Check(pixel_first.specialization == pixel_second.specialization &&
+	          pixel_first.specialization == pixel_last.specialization,
+	      "candidate order and padding do not change the graphics variant");
+	Check(Follows(pixel_first, first_order) && Follows(pixel_second, second_order) && Follows(pixel_last, integer_last),
+	      "graphics candidate remapping preserves the selected texture and its numeric type");
+
+	ManifestModule pixel_recipe {.stage = ShaderType::Pixel, .code_hash = CodeHash,
+	                             .input = ShaderPixelInputInfo {}, .specialization = pixel_first.specialization};
+	NormalizeManifestInput(pixel_recipe);
+	auto pixel_legacy = pixel_recipe;
+	if (pixel_legacy.specialization.images.size() < 3u) return;
+	std::ranges::reverse(pixel_legacy.specialization.images | std::views::drop(1));
+	Check(pixel_legacy.specialization != pixel_recipe.specialization, "the legacy graphics recipe orders candidates differently");
+	const auto pixel_loaded = Reload({pixel_recipe, pixel_legacy});
+	Check(pixel_loaded.size() == 2u, "both graphics recipes load");
+	for (const auto& module: pixel_loaded) {
+		Check(module.specialization == pixel_first.specialization && Identity(module) == Identity(pixel_recipe),
+		      "graphics recipes with different candidate orders load as the same live variant");
+	}
 }
 
 void MixedComputeTables(const Plan& program) {
