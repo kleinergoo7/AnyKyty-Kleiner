@@ -4611,6 +4611,10 @@ void PipelineCache::RecordModule(const ProgramKey&                       key,
 	if (m_manifest == nullptr || m_manifest->record_path.empty()) {
 		return;
 	}
+	constexpr size_t MaxRecordedSpecializationImages = 8192u;
+	if (!options.generic_graphics && module.specialization.images.size() > MaxRecordedSpecializationImages) {
+		return;
+	}
 	ManifestModule record {.stage            = key.stage,
 	                       .code_hash        = key.hash,
 	                       .user_data_count  = key.user_data_count,
