@@ -377,23 +377,26 @@ void GuestGpu::RunUrgentCommands() {
 	if (m_urgent_pending.load(std::memory_order_acquire) == 0) {
 		return;
 	}
-	m_renderer.GetRenderExecutor().InvalidateRenderTargetMemo();
-	m_renderer.GetRenderExecutor().FlushDeferredDispatchBarrier();
 	std::vector<Common::UniqueFunction<void>> commands;
-	bool                                      drain = false;
-	{
-		std::lock_guard lock(m_urgent_mutex);
-		commands.swap(m_urgent_commands);
-		drain = std::exchange(m_urgent_drains, 0) != 0;
-		m_urgent_pending.store(0, std::memory_order_relaxed);
-	}
-	if (drain) {
-		if (auto* copies = m_renderer.GetCommandScheduler().HostCopies(); copies != nullptr) {
-			copies->Drain();
+	for (uint32_t pass = 0; pass < 8 && m_urgent_pending.load(std::memory_order_acquire) != 0; pass++) {
+		m_renderer.GetRenderExecutor().InvalidateRenderTargetMemo();
+		m_renderer.GetRenderExecutor().FlushDeferredDispatchBarrier();
+		commands.clear();
+		bool drain = false;
+		{
+			std::lock_guard lock(m_urgent_mutex);
+			commands.swap(m_urgent_commands);
+			drain = std::exchange(m_urgent_drains, 0) != 0;
+			m_urgent_pending.store(0, std::memory_order_relaxed);
 		}
-	}
-	for (auto& command: commands) {
-		command();
+		if (drain) {
+			if (auto* copies = m_renderer.GetCommandScheduler().HostCopies(); copies != nullptr) {
+				copies->Drain();
+			}
+		}
+		for (auto& command: commands) {
+			command();
+		}
 	}
 }
 
