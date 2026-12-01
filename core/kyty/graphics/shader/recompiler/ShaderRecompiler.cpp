@@ -519,8 +519,10 @@ bool SelectInsideDispatchBound(IR::Program& program) {
 	bool changed = false;
 	for (auto* block: program.blocks) {
 		for (auto it = block->begin(); it != block->end(); ++it) {
-			const auto op = it->GetOpcode();
-			if (op != IR::ValueOpcode::SelectU32 && op != IR::ValueOpcode::SelectF32 && op != IR::ValueOpcode::SelectF64)
+			constexpr uint64_t RelativeWrite = IR::RelativeVgprMark | IR::RelativeVgprWrite;
+			const auto         flags         = it->Flags<uint64_t>();
+			if (it->GetOpcode() != IR::ValueOpcode::SelectU32 ||
+			    (flags != IR::ExecMaskedWrite && (flags & RelativeWrite) != RelativeWrite))
 				continue;
 			bool                   bounded = false;
 			std::vector<IR::Value> others;

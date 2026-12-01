@@ -536,6 +536,7 @@ struct PushData {
 static_assert(sizeof(PushData) == 128);
 constexpr uint32_t NativePushConstantSize = sizeof(PushData);
 
+constexpr uint64_t ExecMaskedWrite             = uint64_t {1} << 61u;
 constexpr uint32_t DispatchExtentAddressMarker = UINT32_MAX;
 constexpr uint32_t DispatchExtentAddressDword  = 3u;
 constexpr uint32_t DispatchExtentDwords        = 5u;
