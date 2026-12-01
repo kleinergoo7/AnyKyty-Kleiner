@@ -272,8 +272,7 @@ struct Translator {
 		const bool runtime_stride = recipe.stage == ShaderType::Vertex || recipe.stage == ShaderType::Mesh ||
 		                            recipe.stage == ShaderType::Pixel ||
 		                            (recipe.stage == ShaderType::Compute && runtime_strides.contains(recipe.ProgramHash()));
-		if (runtime_stride) IR::ReadStridesAtRunTime(plan, specialization);
-		if (recipe.stage == ShaderType::Compute) IR::ShareNullBufferVariants(plan, specialization, runtime_stride);
+		NormalizeManifestSpecialization(recipe, plan, runtime_stride, specialization);
 		const auto bvh = translated.bvh;
 		auto result = Recompiler::CompileProgram(std::move(translated), options, specialization, recipe.push_data_cursor);
 		if (result.spirv.empty()) {
