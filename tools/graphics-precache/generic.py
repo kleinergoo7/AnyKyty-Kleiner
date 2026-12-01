@@ -9,17 +9,43 @@ from recipe_coverage import remap_pipeline
 from session import pipeline_modules, read_manifest, subset_store
 
 
-def prepare_graphics(store, signatures, output):
+def effect_states(paths, shapes, codes):
+    pipelines = []
+    for path in paths:
+        with path.open() as source:
+            if source.readline().rstrip() != "# kyty pipeline manifest v1":
+                raise ValueError(f"unsupported effect state manifest {path}")
+        modules, rows = read_manifest(path)
+        for ident, (stage, fields, line) in modules.items():
+            if stage not in STAGE_CURSOR or "gg" not in fields or "code" not in fields:
+                raise ValueError(f"{path}: effect module {ident} is not a generic graphics stage")
+            if shapes.setdefault(ident, line.split(maxsplit=2)[2]) != line.split(maxsplit=2)[2]:
+                raise ValueError(f"{path}: effect module identifier collision {ident}")
+            codes.add(fields["code"])
+        for line in rows:
+            if not set(pipeline_modules(line)) <= modules.keys():
+                raise ValueError(f"{path}: pipeline state refers to a missing module")
+            pipelines.append(line)
+    return pipelines
+
+
+def prepare_graphics(store, signatures, output, effects=()):
     if store.suffix != ".code":
         raise ValueError("expected a .code shader store")
-    with signatures.open() as source:
-        if source.readline().rstrip() != "# kyty pipeline manifest v1":
-            raise ValueError("unsupported pipeline manifest")
-    modules, pipelines = read_manifest(signatures)
+    if signatures is None and not effects:
+        raise ValueError("expected recorded signatures or effect states")
     hash64 = xxhash()
     mapping = {}
     shapes = {}
     codes = set()
+    effect_pipelines = effect_states(effects, shapes, codes)
+    if signatures is None:
+        modules, pipelines = {}, []
+    else:
+        with signatures.open() as source:
+            if source.readline().rstrip() != "# kyty pipeline manifest v1":
+                raise ValueError("unsupported pipeline manifest")
+        modules, pipelines = read_manifest(signatures)
     for ident, (stage, fields, _) in modules.items():
         if stage not in STAGE_CURSOR:
             continue
@@ -41,7 +67,7 @@ def prepare_graphics(store, signatures, output):
         mapping[ident] = new_id
     if not shapes:
         raise ValueError("no graphics module recipes")
-    ready = {}
+    ready = {tuple(sorted(line.split()[1:])): line for line in effect_pipelines}
     unsupported = 0
     for line in pipelines:
         stages = pipeline_modules(line)
@@ -66,14 +92,16 @@ def prepare_graphics(store, signatures, output):
                 print(line, file=manifest)
         root.rename(output)
     print(f"{len(mapping)} stage requests, {len(shapes)} generic modules, "
-          f"{len(pipelines) - unsupported} pipeline requests, {len(ready)} signatures, "
-          f"{unsupported} unsupported or unlinked pipelines")
+          f"{len(pipelines) - unsupported} pipeline requests, {len(effect_pipelines)} effect pipeline states, "
+          f"{len(ready)} signatures, {unsupported} unsupported or unlinked pipelines")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("store", type=Path)
-    parser.add_argument("signatures", type=Path)
+    parser.add_argument("signatures", type=Path, nargs="?")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--effects", type=Path, action="append", default=[],
+                        help="effect state manifest written by effects.py")
     args = parser.parse_args()
-    prepare_graphics(args.store, args.signatures, args.output)
+    prepare_graphics(args.store, args.signatures, args.output, args.effects)
