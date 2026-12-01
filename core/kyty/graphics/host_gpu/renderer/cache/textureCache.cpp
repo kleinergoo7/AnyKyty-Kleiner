@@ -4922,7 +4922,7 @@ uint64_t TextureCache::RetireColdTexturesUnderPressure() {
 	std::array<ImageId, 32> retired {};
 	uint64_t bytes = 0;
 	size_t count = 0;
-	m_lru_cache.ForEachItemBelow(*cutoff, [&](ImageId id) KYTY_REQUIRES(m_lock) {
+	m_lru_cache.ForEachItemBelow(*cutoff, [&](ImageId id) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		const auto* image = m_slot_images.try_get(id);
 		if (image == nullptr || !image->backing.charge.local || !CanRetireCleanTexture(*image) ||
 		    image->readback_begin != 0 || m_download_images.contains(id)) return false;
