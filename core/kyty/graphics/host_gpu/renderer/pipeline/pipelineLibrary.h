@@ -55,7 +55,8 @@ BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
     const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part, vk::PipelineCache cache = nullptr,
     vk::PipelineCreateFlags flags = {});
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
-                                  const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries);
+                                  const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries,
+                                  vk::PipelineCreateFlags flags = {});
 
 void PlaceBackgroundCompileThread(bool low_priority);
 
@@ -121,8 +122,9 @@ public:
 	static constexpr size_t RecordedKept = 6144;
 
 	[[nodiscard]] static bool Eligible(const Stages& stages);
+	enum class LinkMode { Build, Ready, CacheOnly };
 	bool Link(PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key, const Stages& stages,
-	          bool ready_only = false);
+	          LinkMode mode = LinkMode::Build);
 	[[nodiscard]] bool Linkable(const GraphicsPipelineKey& key, const Stages& stages);
 	void Prepare(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
@@ -149,7 +151,7 @@ private:
 		vk::PipelineLayout  layout = nullptr;
 	};
 
-	enum class Origin : uint8_t { Link, Ahead, Recorded };
+	enum class Origin : uint8_t { Link, Ahead, Recorded, CacheOnly };
 	enum class BuildMode : uint8_t { Compile, Cached, RecordedCompile, RecordedCached };
 
 	std::shared_ptr<Library> Request(PipelineLibraryPart part, std::string&& key,
@@ -158,7 +160,7 @@ private:
 	vk::Pipeline             Await(const std::shared_ptr<Library>& library);
 	void                     BuildIfQueued(const std::shared_ptr<Library>& library);
 	bool                     Build(const std::shared_ptr<Library>& library, BuildMode mode = BuildMode::Compile);
-	bool                     ReadyFromCache(const std::shared_ptr<Library>& library);
+	bool                     ReadyFromCache(const std::shared_ptr<Library>& library, bool claim_background = true);
 	bool                     BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile);
 	struct PartLayouts {
 		vk::PipelineLayout pre_rasterization = nullptr;
@@ -170,10 +172,11 @@ private:
 			                                                       : vk::PipelineLayout {};
 		}
 	};
-	PartLayouts              Layouts(const Stages& stages, bool native);
+	PartLayouts              Layouts(const Stages& stages, bool native, bool existing_only = false);
 	bool                     SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native,
 	                                            const PartLayouts& layouts);
-	vk::PipelineLayout       LibraryLayout(PipelineLibraryPart part, const Stages& stages, bool native);
+	vk::PipelineLayout       LibraryLayout(PipelineLibraryPart part, const Stages& stages, bool native,
+	                                      bool existing_only = false);
 	void                     Worker();
 	void                     OptimizedWorker(const std::stop_token& stop);
 

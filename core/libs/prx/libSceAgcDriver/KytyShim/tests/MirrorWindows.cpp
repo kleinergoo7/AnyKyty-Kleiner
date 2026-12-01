@@ -784,6 +784,7 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 	auto* guest = reinterpret_cast<uint32_t*>(address);
 	for (uint64_t index = 0; index < GuestBytes / sizeof(uint32_t); index++) guest[index] = Pattern(index);
 	const auto by_collector = address;
+	const auto recently_used = address + block;
 	const auto by_operation = address + 2 * block;
 	const auto spilled      = address + 4 * block;
 	const auto age          = [&] {
@@ -793,25 +794,38 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
         }
         std::this_thread::sleep_for(Aged);
 	};
+	const auto mark_recent_use = [&] {
+		renderer.PrepareBda(false, false);
+		const auto bit = BufferCache::GuestOffset(recently_used) >> BufferCache::MIRROR_BLOCK_BITS;
+		buffers.GetFaultBuffer()->Fill(BufferCache::USE_BITMAP_OFFSET + bit / 32u * sizeof(uint32_t),
+		                              sizeof(uint32_t), uint32_t {1} << (bit % 32u));
+	};
+	const auto request_block = [&](uint64_t at) {
+		return buffers.ObtainRange(at, block, false, false).first->Handle() == mirror->Handle();
+	};
 
-	buffers.RequestDeviceRange(by_collector, block);
+	if (!request_block(by_collector) || !request_block(recently_used)) return "a requested block did not use the mirror";
 	Finish(scheduler);
-	if (!Bound(*mirror, by_collector, block)) return "a requested block was not bound";
+	if (!Bound(*mirror, by_collector, block) || !Bound(*mirror, recently_used, block)) return "a requested block was not bound";
 	age();
 	if (!mirror->IsBound(by_collector)) return "a block was given back while the device had room";
+	mark_recent_use();
 	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB);
 	buffers.RunGarbageCollector();
 	if (mirror->IsBound(by_collector)) return "the collector did not give back an old block when the device reached its target";
+	if (!mirror->IsBound(recently_used)) return "the collector gave back a block with a new device-address use";
 
 	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
-	buffers.RequestDeviceRange(by_operation, block);
+	if (!request_block(by_operation)) return "a block requested after an eviction did not use the mirror";
 	Finish(scheduler);
 	if (!Bound(*mirror, by_operation, block)) return "a block requested after an eviction was not bound";
 	if (mirror->Totals().spilled_chunks != 0) return "a chunk went to host memory while the device had room";
 	age();
+	mark_recent_use();
 	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB);
 	producer.EmitHostCommand([] {});
 	if (mirror->IsBound(by_operation)) return "an operation did not give back an old block when the device reached its target";
+	if (!mirror->IsBound(recently_used)) return "an operation gave back a block with a new device-address use";
 
 	const auto [range, offset] = buffers.ObtainRange(spilled, block, false);
 	if (range->Handle() != mirror->Handle()) return "a range of the pressure check is not served from the mirror";

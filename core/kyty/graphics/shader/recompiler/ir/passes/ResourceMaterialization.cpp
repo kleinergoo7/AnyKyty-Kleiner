@@ -5677,6 +5677,12 @@ ResourceSpecialization::Image ImageViewForm(ResourceSpecialization::Image image)
 	return image;
 }
 
+ResourceSpecialization::Image TableHeapViewForm(ResourceSpecialization::Image image) {
+	image = ImageViewForm(image);
+	image.skip_degamma = false;
+	return image;
+}
+
 enum class ImageAddressing { Plain, Search, Heap, Table };
 
 ImageAddressing Addressing(const ResourceSpecialization::Image& image) {
@@ -5714,7 +5720,13 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 		const auto from = Addressing(live);
 		const auto to = Addressing(served);
 		const bool to_slots = from == ImageAddressing::Heap && DenseRoot(served, index);
-		if (!to_slots && !(DenseRoot(live, index) && DenseRoot(served, index)) && ImageViewForm(live) != ImageViewForm(served)) return RefuseServe(ServeRefusal::Step::ImageView, index);
+		const bool to_table = to == ImageAddressing::Table && from == ImageAddressing::Heap;
+		const bool to_heap = from == ImageAddressing::Table && to == ImageAddressing::Heap;
+		const bool view_match =
+		    (to_table || to_heap) ? TableHeapViewForm(live) == TableHeapViewForm(served)
+		                          : ImageViewForm(live) == ImageViewForm(served);
+		if (!to_slots && !(DenseRoot(live, index) && DenseRoot(served, index)) && !view_match)
+			return RefuseServe(ServeRefusal::Step::ImageView, index);
 		if (from == to) {
 			const auto slots = [&](const ResourceSpecialization& shape) {
 				return std::ranges::count(std::span(shape.images).subspan(roots), index, &ResourceSpecialization::Image::indirect_root);
@@ -5738,8 +5750,6 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 			changes_addressing = true;
 			continue;
 		}
-		const bool to_table = to == ImageAddressing::Table && from == ImageAddressing::Heap;
-		const bool to_heap = from == ImageAddressing::Table && to == ImageAddressing::Heap;
 		if (!to_table && !to_heap) return RefuseServe(ServeRefusal::Step::ImageAddressing, index);
 		if (source == nullptr || !source->indirect_descriptor || !source->indirect_descriptor->table_array ||
 		    program.info.images[index].resource_class != ImageResourceClass::Sampled ||
@@ -5749,7 +5759,7 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 		const auto& heap = to_table ? specialization.images : target.images;
 		const auto children = std::span(heap).subspan(roots);
 		const auto child = std::ranges::find(children, index, &ResourceSpecialization::Image::indirect_root);
-		if (child == children.end() || ImageViewForm(*child) != ImageViewForm(to_table ? served : live) ||
+		if (child == children.end() || TableHeapViewForm(*child) != TableHeapViewForm(to_table ? served : live) ||
 		    std::find_if(std::next(child), children.end(), [&](const auto& other) {
 			    return other.indirect_root == index;
 		    }) != children.end()) return RefuseServe(ServeRefusal::Step::HeapKinds, index);

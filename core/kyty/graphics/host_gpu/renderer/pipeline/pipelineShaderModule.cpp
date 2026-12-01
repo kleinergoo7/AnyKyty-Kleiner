@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 
 #include "common/debugCounters.h"
@@ -201,6 +202,19 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .subgroup_stages     = SubgroupStages(graphics.subgroup_supported_stages),
 	        .shader_resource_min_lod = graphics.shader_resource_min_lod_enabled,
 	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr};
+}
+
+std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp) {
+	if (stamp == 0) {
+		return {};
+	}
+	ShaderRecompiler::IR::Writer header;
+	const auto profile               = SpirvProfile(graphics);
+	const auto limit                 = graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+	const auto subgroup_size         = graphics.subgroup_size;
+	const auto compute_subgroup_size = graphics.ComputeHostSubgroupSize();
+	ShaderStoreFormat::IoStoreHeader(header, stamp, profile, limit, subgroup_size, compute_subgroup_size);
+	return std::move(header.bytes);
 }
 
 bool PipelineCache::ResolveTessellationLayout(const HW::ShaderRegisters& sh, const ShaderParams& ls,

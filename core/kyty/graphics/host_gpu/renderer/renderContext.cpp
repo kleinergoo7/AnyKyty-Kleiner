@@ -1472,7 +1472,7 @@ void RenderContext::PrepareBda(bool may_write, bool full_sync, BdaWriteTracking 
 		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
 		return true;
 	}();
-	m_buffer_cache.PrepareFaultBuffer(may_write);
+	m_buffer_cache.PrepareBdaFaultBuffer(may_write);
 	if (may_write) {
 		m_buffer_cache.NoteDeviceAddressUse(tracking);
 		m_indirect_write_tables.TrackWriteBitmap();

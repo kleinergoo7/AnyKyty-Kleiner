@@ -1794,6 +1794,121 @@ int RuntimeTablesIncremental() {
 		scheduler.Wait(scheduler.CurrentTick());
 		renderer.UnmapMemory(device.address, device.bytes);
 	}
+	{
+		RenderContext renderer(device.gpu.graphics);
+		renderer.MapMemory(device.address, device.bytes);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		{
+			constexpr uint32_t         Roots = 3u;
+			RuntimeTableRig            rig(device.gpu.graphics, renderer, scheduler, Roots);
+			const RuntimeTableTextures textures(device.address + 0x100000u, Images, Stride);
+			const IR::DescriptorValue  null_value {.dword_count = 8u};
+			const std::vector<IR::DescriptorValue> null_images(Roots, null_value);
+			const auto snapshot_of = [&](uint32_t slots, uint64_t slots_id) {
+				auto table     = RuntimeTable(textures, slots, 0u, slots_id, device.address);
+				auto copy      = *table;
+				copy.size      = 0x100000u;
+				auto table_ptr = std::make_shared<const IR::ImageTableSnapshot>(std::move(copy));
+				return IR::ResourceSnapshot {.images = null_images, .image_tables = {table_ptr, table_ptr, table_ptr}};
+			};
+			const auto settle = [&] {
+				scheduler.Flush();
+				scheduler.Wait(scheduler.CurrentTick());
+			};
+			const auto dispatch = [&](const IR::ResourceSnapshot& snapshot, std::array<uint32_t, Roots>& bases) {
+				PreparedBindings prepared;
+				const ShaderStageRuntime stage {&rig.module, &snapshot};
+				const auto before = RenderExecutorTestAccess::RuntimeStats(rig.executor);
+				rig.executor.PrepareBindings(stage, prepared);
+				const auto base_dword = rig.module.info.bindings.RuntimeTableDword();
+				for (uint32_t root = 0; root < Roots; ++root) {
+					bases[root] = prepared.shader_data[base_dword + root];
+				}
+				rig.executor.RebindImages(prepared);
+				std::array stages {&prepared};
+				rig.executor.CommitBindings(scheduler.Current(), vk::PipelineBindPoint::eCompute, rig.pipeline, stages);
+				RenderExecutorTestAccess::Reset(rig.executor);
+				auto delta          = RenderExecutorTestAccess::RuntimeStats(rig.executor);
+				delta.slots_checked -= before.slots_checked;
+				delta.slots_written -= before.slots_written;
+				delta.untouched     -= before.untouched;
+				delta.built         -= before.built;
+				delta.patched       -= before.patched;
+				delta.rewritten     -= before.rewritten;
+				return delta;
+			};
+			const auto snap_300  = snapshot_of(300u, 601u);
+			const auto snap_320  = snapshot_of(320u, 602u);
+			const auto snap_350  = snapshot_of(350u, 603u);
+			const auto snap_310  = snapshot_of(310u, 604u);
+			const auto snap_1020 = snapshot_of(1020u, 605u);
+			const auto snap_1030 = snapshot_of(1030u, 606u);
+			const auto snap_1040 = snapshot_of(1040u, 607u);
+			std::array<uint32_t, Roots> bases {};
+			const auto init = dispatch(snap_300, bases);
+			Check(init.built == 1u && RenderExecutorTestAccess::RuntimeStates(rig.executor) == 1u &&
+			          bases == std::array<uint32_t, Roots> {0u, 1024u, 2048u},
+			      "multi-root table pads intermediate ranges to keep stable bases");
+			const auto set = RenderExecutorTestAccess::RuntimeTableSet(rig.executor);
+			settle();
+			(void)dispatch(snap_300, bases);
+			settle();
+			const auto grow_1 = dispatch(snap_320, bases);
+			Check(grow_1.built == 0u && grow_1.patched == 1u && grow_1.slots_checked == Roots * 20u &&
+			          grow_1.slots_written == Roots * 20u && bases == std::array<uint32_t, Roots> {0u, 1024u, 2048u} &&
+			          RenderExecutorTestAccess::RuntimeTableSet(rig.executor) == set &&
+			          RenderExecutorTestAccess::RuntimeStates(rig.executor) == 1u,
+			      "growing within a padded stride patches only new slots in place");
+			settle();
+			(void)dispatch(snap_320, bases);
+			settle();
+			const auto grow_2 = dispatch(snap_350, bases);
+			Check(grow_2.built == 0u && grow_2.patched == 1u && grow_2.slots_checked == Roots * 30u &&
+			          grow_2.slots_written == Roots * 30u && bases == std::array<uint32_t, Roots> {0u, 1024u, 2048u} &&
+			          RenderExecutorTestAccess::RuntimeTableSet(rig.executor) == set &&
+			          RenderExecutorTestAccess::RuntimeStates(rig.executor) == 1u,
+			      "a second incremental growth reuses the same settled descriptor set");
+			settle();
+			const auto shrink = dispatch(snap_310, bases);
+			Check(shrink.built == 0u && shrink.slots_checked == 0u && shrink.slots_written == 0u &&
+			          bases == std::array<uint32_t, Roots> {0u, 1024u, 2048u} &&
+			          RenderExecutorTestAccess::RuntimeStates(rig.executor) == 1u &&
+			          RenderExecutorTestAccess::RuntimeImages(rig.executor).size() == 2048u + 310u,
+			      "shrinking within a padded stride keeps bases and trims trailing slots");
+			settle();
+			renderer.GetTextureCache().UnmapMemory(textures.Address(340u), Stride);
+			const auto after_shrink_unmap = dispatch(snap_310, bases);
+			Check(after_shrink_unmap.built == 0u && after_shrink_unmap.slots_checked == 0u &&
+			          after_shrink_unmap.slots_written == 0u,
+			      "unmapping a shrunk slot's backing leaves the active runtime table undisturbed");
+			settle();
+			const auto near_boundary = dispatch(snap_1020, bases);
+			Check(near_boundary.built == 0u && bases == std::array<uint32_t, Roots> {0u, 1024u, 2048u} &&
+			          RenderExecutorTestAccess::RuntimeStates(rig.executor) == 1u,
+			      "growing up to the padded bucket edge still avoids a state rebuild");
+			settle();
+			const auto cross_boundary = dispatch(snap_1030, bases);
+			Check(cross_boundary.built == 1u && bases == std::array<uint32_t, Roots> {0u, 2048u, 4096u} &&
+			          RenderExecutorTestAccess::RuntimeStates(rig.executor) == 1u,
+			      "crossing a padded bucket boundary rebuilds the state in place without leaking");
+			settle();
+			(void)dispatch(snap_1030, bases);
+			settle();
+			const auto post_cross_grow = dispatch(snap_1040, bases);
+			Check(post_cross_grow.built == 0u && post_cross_grow.slots_checked == Roots * 10u &&
+			          post_cross_grow.slots_written == Roots * 10u &&
+			          bases == std::array<uint32_t, Roots> {0u, 2048u, 4096u} &&
+			          RenderExecutorTestAccess::RuntimeStates(rig.executor) == 1u,
+			      "further growth in the new bucket patches incrementally in place");
+			RenderExecutorTestAccess::Reset(rig.executor);
+		}
+		scheduler.Finish();
+		scheduler.Wait(scheduler.CurrentTick());
+		renderer.UnmapMemory(device.address, device.bytes);
+	}
 	return Finish();
 }
 
