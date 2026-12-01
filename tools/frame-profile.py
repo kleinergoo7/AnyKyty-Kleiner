@@ -229,8 +229,8 @@ def normalize_failures(directory, meta, lines):
                 if item["n"] > duplicate:
                     line["null_images"].append({**item, "n": item["n"] - duplicate})
             line["fallbacks"] = fallbacks
-        for key in FAILURE_KEYS:
-            for item in line.get(key, []):
+        for key in ("skipped", "null_images"):
+            for item in line[key]:
                 item["status"] = "failure"
                 item.setdefault("format", item.get("detail", "n/a" if key == "skipped" else "unavailable"))
         for item in line["skipped"]:
