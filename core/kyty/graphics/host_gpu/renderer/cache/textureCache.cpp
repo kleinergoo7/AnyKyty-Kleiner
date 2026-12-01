@@ -771,7 +771,7 @@ bool TextureCache::ArmDccMetadataWatch(GuestRange viewed, uint64_t expected_view
 		}
 		return false;
 	}
-	std::scoped_lock                           lock {m_dcc_watch_lock};
+	Common::ScopedLock                         lock {m_dcc_watch_lock};
 	std::vector<std::pair<uint64_t, uint64_t>> runs;
 	size_t                                     missing = 0;
 	for (const auto page: pages) {
@@ -826,7 +826,7 @@ bool TextureCache::IsDccMetadataWatched(GuestRange viewed, const ColorClearWatch
 			return false;
 		}
 	}
-	std::scoped_lock lock {m_dcc_watch_lock};
+	Common::ScopedLock lock {m_dcc_watch_lock};
 	const auto       pages_present = [&](GuestRange range) {
 		const auto first = Common::AlignDown(range.address, TRACKER_PAGE_SIZE);
 		const auto end   = Common::AlignUp(range.End(), TRACKER_PAGE_SIZE);
@@ -865,7 +865,7 @@ void TextureCache::DisarmDccMetadataWatch(uint64_t address, uint64_t size, bool 
 	std::vector<std::pair<uint64_t, uint64_t>> runs;
 	std::vector<GuestRange>                    forgotten;
 	{
-		std::scoped_lock lock {m_dcc_watch_lock};
+		Common::ScopedLock lock {m_dcc_watch_lock};
 		auto it     = m_dcc_watched_pages.lower_bound(first);
 		auto it_end = end == UINT64_MAX ? m_dcc_watched_pages.end() : m_dcc_watched_pages.lower_bound(end);
 		if (it == it_end) {
@@ -907,7 +907,7 @@ void TextureCache::ClearDccMetadataWatch() {
 	if (m_dcc_watch_count.load(std::memory_order_acquire) == 0) {
 		return;
 	}
-	std::scoped_lock lock {m_dcc_watch_lock};
+	Common::ScopedLock lock {m_dcc_watch_lock};
 	if (m_dcc_watched_pages.empty()) {
 		return;
 	}

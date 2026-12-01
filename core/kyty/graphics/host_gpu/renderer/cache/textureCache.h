@@ -740,7 +740,7 @@ private:
 	struct DccWatchPage {
 		std::vector<GuestRange> targets;
 	};
-	mutable std::mutex                                m_dcc_watch_lock;
+	mutable Common::AnnotatedMutex                    m_dcc_watch_lock;
 	std::map<uint64_t, DccWatchPage>                  m_dcc_watched_pages KYTY_GUARDED_BY(m_dcc_watch_lock);
 	std::atomic<uint64_t>                             m_dcc_watch_begin {UINT64_MAX};
 	std::atomic<uint64_t>                             m_dcc_watch_end {0};
