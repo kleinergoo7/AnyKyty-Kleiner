@@ -297,6 +297,54 @@ IR::DescriptorValue StorageTexture(Prospero::BufferFormat format, uint32_t swizz
 	return value;
 }
 
+void RecordedViewWithoutHeapArm() {
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	auto volume                     = TextureAt(TextureAddress(0), false);
+	volume.dwords[3]                = SwizzleXyzw | (10u << 28u);
+	const std::array textures {volume, TextureAt(TextureAddress(1), false)};
+	for (uint32_t index = 0; index < textures.size(); ++index) {
+		auto& source       = plan.descriptor_sources.emplace_back();
+		source.dword_count = 8u;
+		for (uint32_t word = 0; word < 8u; ++word) source.dwords[word] = IR::Value(textures[index].dwords[word]);
+		IR::ImageResource image;
+		image.resource_class = IR::ImageResourceClass::Sampled;
+		image.read           = true;
+		image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		image.source         = index;
+		plan.info.images.push_back(image);
+	}
+	IR::CompileSrtWalker(plan);
+	Check(IR::ComputeHeapImage(plan, 0u) && IR::ComputeHeapImage(plan, 1u), "both direct sampled images may take the heap");
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization key;
+	Check(IR::MaterializeResources(plan, {.runtime_compute_buffer_addresses = true}, snapshot, key) && key.images.size() > 2u,
+	      "the dispatch with an image of another dimension materializes");
+	if (key.images.size() <= 2u) return;
+	const auto words = static_cast<uint32_t>(plan.srt_reads.size());
+	Check(!key.images[0].heap && key.images[1].heap && key.images[1].indirect_mapping_offset == words,
+	      "the image without a host view keeps its fields and the heap words go to the next image");
+	Check(IR::ComputeDataImages(plan, key) == std::vector<uint8_t> {0u, 1u},
+	      "the recorded view without a heap arm keeps its root in the key");
+	auto normalized = key;
+	IR::NormalizeComputeRecipe(plan, normalized);
+	Check(normalized == key, "the normalization leaves the run-time key unchanged");
+	auto natural = key;
+	natural.images.resize(2u);
+	natural.images[1] = {.numeric_class = Prospero::TextureNumericClass::Float,
+	                     .dimension     = Recompiler::Decoder::ImageDimension::Dim2D};
+	IR::NormalizeComputeRecipe(plan, natural);
+	Check(natural == key, "a recipe recorded before the heap normalizes to the run-time key");
+	auto viewable = natural;
+	viewable.images[0] = natural.images[1];
+	IR::NormalizeComputeRecipe(plan, viewable);
+	Check(viewable.images[0].heap && viewable.images[0].indirect_mapping_offset == words &&
+	          viewable.images[1].indirect_mapping_offset == words + 3u,
+	      "two heap roots take consecutive heap words");
+}
+
 void StorageImagesByData() {
 	constexpr uint32_t Bgra = 6u | (5u << 3u) | (4u << 6u) | (7u << 9u);
 	struct Case {
@@ -904,6 +952,7 @@ int main() {
 	}
 
 	StorageImagesByData();
+	RecordedViewWithoutHeapArm();
 	CandidateOrder(program);
 	MixedComputeTables(program);
 	TablePositionsAtRunTime();

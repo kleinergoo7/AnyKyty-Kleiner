@@ -1463,9 +1463,8 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		}
 		auto shape = sample.specialization;
 		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, shape);
-		const auto fixed_image = [&](uint32_t root) {
-			return ShaderRecompiler::IR::ComputeHeapImage(plan, root) || ShaderRecompiler::IR::ComputeBankImage(plan, root);
-		};
+		const auto data        = ShaderRecompiler::IR::ComputeDataImages(plan, shape);
+		const auto fixed_image = [&](uint32_t root) { return root < data.size() && data[root] != 0u; };
 		const auto none = [](uint32_t) { return false; };
 		if (!roots_fit(shape.images, plan.info.images, ShaderRecompiler::IR::ImageResource::NoIndirectImage, fixed_image) ||
 		    !roots_fit(shape.samplers, plan.info.samplers, ShaderRecompiler::IR::SamplerResource::NoIndirectSampler, none) ||

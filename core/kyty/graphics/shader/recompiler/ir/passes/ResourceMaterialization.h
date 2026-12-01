@@ -206,6 +206,7 @@ std::vector<uint32_t> GenericHeapKinds(const ImageResource& image);
 bool ComputeHeapImage(const ResourcePlan& plan, uint32_t index);
 bool ComputeBankImage(const ResourcePlan& plan, uint32_t index);
 bool ComputeImageViewHeapable(const ResourcePlan& plan, uint32_t index, const ResourceSpecialization::Image& view);
+std::vector<uint8_t> ComputeDataImages(const ResourcePlan& plan, const ResourceSpecialization& specialization);
 bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> buffers, const ResourceSnapshot& snapshot,
                         std::span<uint32_t> shader_data);
 

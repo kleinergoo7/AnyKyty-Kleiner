@@ -4352,10 +4352,7 @@ void AddComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnaps
 void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words) {
 	const auto roots = static_cast<uint32_t>(plan.info.images.size());
 	if (plan.stage != ShaderType::Compute || specialization.images.size() < roots) return;
-	std::vector<uint8_t> fixed(roots, 0u);
-	for (uint32_t root = 0; root < roots; ++root) {
-		fixed[root] = ComputeHeapImage(plan, root) ? 1u : ComputeBankImage(plan, root) ? 2u : 0u;
-	}
+	const auto fixed = ComputeDataImages(plan, specialization);
 	if (std::ranges::none_of(fixed, [](uint8_t kind) { return kind != 0u; })) return;
 	std::vector<ResourceSpecialization::Image> images(specialization.images.begin(), specialization.images.begin() + roots);
 	std::vector<ResourceSpecialization::Image> appended;
@@ -4445,6 +4442,21 @@ bool ComputeImageViewHeapable(const ResourcePlan& plan, uint32_t index, const Re
 	return view.numeric_class == Prospero::TextureNumericClass::Float ||
 	       (!image.depth_compare && (view.numeric_class == Prospero::TextureNumericClass::Uint ||
 	                                 view.numeric_class == Prospero::TextureNumericClass::Sint));
+}
+
+std::vector<uint8_t> ComputeDataImages(const ResourcePlan& plan, const ResourceSpecialization& specialization) {
+	const auto           roots = static_cast<uint32_t>(plan.info.images.size());
+	std::vector<uint8_t> data(roots, 0u);
+	for (uint32_t root = 0; root < roots; ++root)
+		data[root] = ComputeHeapImage(plan, root) ? 1u : ComputeBankImage(plan, root) ? 2u : 0u;
+	for (size_t index = 0; index < specialization.images.size(); ++index) {
+		const auto root = index < roots ? static_cast<uint32_t>(index) : specialization.images[index].indirect_root;
+		if (root >= roots || data[root] == 0u ||
+		    plan.descriptor_sources[plan.info.images[root].source].indirect_descriptor)
+			continue;
+		if (!ComputeImageViewHeapable(plan, root, specialization.images[index])) data[root] = 0u;
+	}
+	return data;
 }
 
 void FillComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnapshot& snapshot,
