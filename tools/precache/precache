@@ -13,7 +13,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 
@@ -236,11 +237,19 @@ def prepare(args, binary):
     counts = Counter()
     dropped = 0
     decompress = zstd_decoder()
-    with args.store.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data, \
-         (cache / args.store.name).open('xb') as store, (root / 'results.tsv').open('w', buffering=1) as report:
-        if data[:8] != struct.pack('<Q', 0x3145444F4359544B):
-            raise ValueError('invalid code store')
-        store.write(data[:8])
+    def translate(digest, index, recipe, words, code):
+        work = root / f'{digest:016x}-{index}'
+        work.mkdir()
+        with (work / 'translate.log').open('wb') as log:
+            payload = struct.pack('<Q8I', digest, *recipe, words) + code
+            command = [binary, '--prepare-compute']
+            if digest in signatures:
+                recorded = work / 'signatures.kpm'
+                recorded.write_text('# kyty pipeline manifest v1\n' + ''.join(signatures[digest]))
+                command.append(recorded)
+            return run_guarded(command, work, log, payload), work
+
+    def jobs():
         offset = 8
         while recipes and offset < len(data):
             digest, words, compressed = struct.unpack_from('<QII', data, offset)
@@ -257,32 +266,51 @@ def prepare(args, binary):
             code = ctypes.create_string_buffer(4 * words)
             if decompress(code, len(code), data[start:end], compressed) != len(code):
                 raise ValueError('corrupt code')
-            keep = False
-            for index, recipe in enumerate(sorted(variants)):
-                work = root / f'{digest:016x}-{index}'
-                work.mkdir()
-                with (work / 'translate.log').open('wb') as log:
-                    payload = struct.pack('<Q8I', digest, *recipe, words) + code.raw
-                    command = [binary, '--prepare-compute']
-                    if digest in signatures:
-                        recorded = work / 'signatures.kpm'
-                        recorded.write_text('# kyty pipeline manifest v1\n' + ''.join(signatures[digest]))
-                        command.append(recorded)
-                    status = run_guarded(command, work, log, payload)
-                counts[status] += 1
-                if (work / 'compute.dropped').exists():
-                    dropped += int((work / 'compute.dropped').read_text())
-                print(f'{digest:016x}', index, status, sep='\t', file=report)
-                if status == 0:
-                    header, *lines = (work / 'compute.kpm').read_text().splitlines()
-                    if header != '# kyty pipeline manifest v1' or not lines or not all(x.startswith('M ') for x in lines):
-                        raise ValueError('invalid generated manifest')
-                    modules.update(lines)
-                    keep = True
-            if keep:
-                store.write(data[start-16:end])
-    if recipes:
-        raise ValueError(f'{len(recipes)} code records unavailable')
+            ordered = sorted(variants)
+            for index, recipe in enumerate(ordered):
+                yield digest, index, recipe, words, code.raw, index == len(ordered) - 1, start, end
+
+    with args.store.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data, \
+         (cache / args.store.name).open('xb') as store, (root / 'results.tsv').open('w', buffering=1) as report, \
+         ThreadPoolExecutor(max_workers=args.jobs) as pool:
+        if data[:8] != struct.pack('<Q', 0x3145444F4359544B):
+            raise ValueError('invalid code store')
+        store.write(data[:8])
+        pending = deque()
+        keep = False
+
+        def finish():
+            nonlocal keep, dropped
+            digest, index, last, start, end, future = pending.popleft()
+            status, work = future.result()
+            counts[status] += 1
+            if (work / 'compute.dropped').exists():
+                dropped += int((work / 'compute.dropped').read_text())
+            print(f'{digest:016x}', index, status, sep='\t', file=report)
+            if status == 0:
+                header, *lines = (work / 'compute.kpm').read_text().splitlines()
+                if header != '# kyty pipeline manifest v1' or not lines or not all(x.startswith('M ') for x in lines):
+                    raise ValueError('invalid generated manifest')
+                modules.update(lines)
+                keep = True
+            if last:
+                if keep:
+                    store.write(data[start-16:end])
+                keep = False
+
+        try:
+            for digest, index, recipe, words, code, last, start, end in jobs():
+                pending.append((digest, index, last, start, end, pool.submit(translate, digest, index, recipe, words, code)))
+                while len(pending) >= 4 * args.jobs:
+                    finish()
+            while pending:
+                finish()
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+    unavailable = len(recipes)
+    if unavailable:
+        raise ValueError(f'{unavailable} code records unavailable')
     manifest = cache / (args.store.stem + '.compute.kpm')
     manifest.write_text('# kyty pipeline manifest v1\n' + ''.join(line + '\n' for line in sorted(modules)))
     if dropped:
@@ -416,6 +444,7 @@ def main():
     prep.add_argument('recipes', type=Path, help='legacy or program-keyed compute recipes from inventory')
     prep.add_argument('--select', type=Path)
     prep.add_argument('--signatures', type=Path)
+    prep.add_argument('--jobs', type=int, metavar='N', help='programs translated at once (default: logical CPUs minus 4)')
     graphics = commands.add_parser('prepare-graphics', help='prepare generic graphics modules and pipeline signatures')
     graphics.add_argument('store', type=Path)
     graphics.add_argument('signatures', type=Path, nargs='?', help='recorded pipeline manifest')
@@ -450,6 +479,10 @@ def main():
     if args.command == 'inventory':
         return inventory(args, binary)
     if args.command == 'prepare':
+        if args.jobs is None:
+            args.jobs = max(1, (os.cpu_count() or 1) - 4)
+        elif args.jobs < 1:
+            prep.error('--jobs must be positive')
         return prepare(args, binary)
     return driver(args, binary)
 

@@ -135,6 +135,35 @@ def parallel_ranges(binary, wrapper, work, shader):
     assert counts['bytes_read'] == split + 3 * piece + len(variant(1)) * 2, counts
     for name in ('shaders.code', 'creation-records.bin', 'shipped.kpm', 'report.json'):
         assert (outputs[0] / name).read_bytes() == (outputs[1] / name).read_bytes(), name
+    parallel_prepare(binary, wrapper, outputs[0])
+
+
+def prepare_tree(root):
+    return {str(path.relative_to(root)): path.read_bytes() for path in sorted(root.rglob('*')) if path.is_file()}
+
+
+def parallel_prepare(binary, wrapper, inventory):
+    trees = []
+    for jobs in (1, 4):
+        prepared = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', inventory / 'shaders.code',
+                                   inventory / 'compute-recipes.txt', '--jobs', str(jobs)], capture_output=True, text=True)
+        lines = prepared.stdout.splitlines()
+        assert lines, prepared.stderr
+        root = Path(lines[0])
+        try:
+            assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+            assert lines[-1] == '6 modules, recipe status {0: 6}', lines
+            trees.append((prepare_tree(root), lines[1:]))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+    sequential, parallel = trees
+    assert len(sequential[0]['results.tsv'].splitlines()) == 6
+    assert sequential[0].keys() == parallel[0].keys()
+    for name, content in sequential[0].items():
+        if not name.endswith('translate.log'):
+            assert content == parallel[0][name], name
+    assert sequential[1] == parallel[1]
+    assert sum(name.endswith('compute.kpm') for name in sequential[0]) == 7
 
 
 def reuse_inventory(binary, wrapper, work, source):
