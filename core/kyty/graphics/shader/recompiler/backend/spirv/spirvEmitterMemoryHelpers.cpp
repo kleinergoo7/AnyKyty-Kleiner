@@ -717,7 +717,7 @@ spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode) {
 }
 
 uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
-                             uint32_t scope) {
+                             uint32_t scope, uint32_t semantics) {
 	const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
 	const auto old    = ctx.state.builder.AllocateId();
 	const bool wide   = inst.GetType() == IR::Type::U64;
@@ -728,33 +728,21 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
 		if (inst.GetOpcode() == IR::ValueOpcode::SharedAtomicCmpSwap32) {
 			std::swap(desired, comparator);
 		}
-		ctx.state.builder.AddFunction(
-		    spv::OpAtomicCompareExchange, TypeU32(ctx.state), old, pointer,
-		    ConstantU32(ctx.state, scope), ConstantU32(ctx.state, spv::MemorySemanticsMaskNone),
-		    ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), desired, comparator);
+		const auto unequal_semantics =
+		    (semantics & spv::MemorySemanticsAcquireReleaseMask) != 0
+		        ? (semantics & ~spv::MemorySemanticsAcquireReleaseMask) |
+		              spv::MemorySemanticsAcquireMask
+		        : ((semantics & spv::MemorySemanticsReleaseMask) != 0 ? spv::MemorySemanticsMaskNone
+		                                                              : semantics);
+		ctx.state.builder.AddFunction(spv::OpAtomicCompareExchange, TypeU32(ctx.state), old, pointer,
+		                              ConstantU32(ctx.state, scope), ConstantU32(ctx.state, semantics),
+		                              ConstantU32(ctx.state, unequal_semantics), desired, comparator);
 	} else {
 		const auto value = ctx.Arg(inst, inst.NumArgs() - 2);
-		ctx.state.builder.AddFunction(opcode, type, old, pointer,
-		                              ConstantU32(ctx.state, scope),
-		                              ConstantU32(ctx.state, spv::MemorySemanticsMaskNone), value);
+		ctx.state.builder.AddFunction(opcode, type, old, pointer, ConstantU32(ctx.state, scope),
+		                              ConstantU32(ctx.state, semantics), value);
 	}
 	return old;
-}
-
-void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
-	const auto scope  = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
-	const auto memory = [&] {
-		switch (kind) {
-			case IR::ResourceKind::Lds:
-				return state.lds_storage_class == spv::StorageClassStorageBuffer
-				           ? spv::MemorySemanticsUniformMemoryMask
-				           : spv::MemorySemanticsWorkgroupMemoryMask;
-			case IR::ResourceKind::Image: return spv::MemorySemanticsImageMemoryMask;
-			default: return spv::MemorySemanticsUniformMemoryMask;
-		}
-	}();
-	state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, scope),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
 }
 
 namespace {
