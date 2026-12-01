@@ -384,6 +384,14 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_image_heap_fill PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_fill: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapBudget.cpp)
+    add_test_executable(kyty_shim_image_heap_budget_tests ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapBudgetMain.cpp)
+    configure_host_test_executable(kyty_shim_image_heap_budget_tests)
+    target_link_libraries(kyty_shim_image_heap_budget_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_image_heap_budget COMMAND kyty_shim_image_heap_budget_tests)
+    set_tests_properties(kyty_shim_image_heap_budget PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_budget: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/StoredSpirvRecord.cpp)
     add_test_executable(kyty_shim_stored_spirv_record_tests ${CMAKE_CURRENT_SOURCE_DIR}/StoredSpirvRecordMain.cpp)
     configure_host_test_executable(kyty_shim_stored_spirv_record_tests)
@@ -1034,6 +1042,10 @@ if(NOT ANYPS5_KYTY_DLL)
     set_tests_properties(kyty_shim_image_heap_fixed_arms PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_fixed_arms: ok"
             FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_format_reads COMMAND kyty_shim_image_heap_reads_tests formats)
+    set_tests_properties(kyty_shim_image_heap_format_reads PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_format_reads: ok"
+            FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_image_heap_reads_crowded COMMAND kyty_shim_image_heap_reads_tests crowded)
     set_tests_properties(kyty_shim_image_heap_reads_crowded PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_reads_crowded: ok"
