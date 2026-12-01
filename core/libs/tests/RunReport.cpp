@@ -5,6 +5,7 @@
 #include <vulkan/vulkan_core.h>
 #include "prx/libc/include/Shutdown.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <clocale>
@@ -1344,6 +1345,41 @@ void ComputeCompileDefectsTest() {
             "the run report omitted the compute defect, its shader hash, or its unlisted count");
 }
 
+void GraphicsCompileDefectsTest() {
+    Directory executable, user;
+    auto settings = SettingsFor(executable.path, user.path, IdA);
+    settings.coverage = RunReport::BackendCoverage(true);
+    RunReport::Collector collector(std::move(settings));
+    collector.NoteGraphicsCompileDefect(1, 0xfeedULL);
+    collector.NoteGraphicsCompileDefect(1, 0xfeedULL);
+    collector.NoteGraphicsCompileDefect(0, 0xfeedULL);
+    collector.NoteGraphicsCompileDefect(2, 0xbeefULL);
+    for (std::uint64_t index = 0; index < RunReport::MaxGraphicsCompileDefects + 1; ++index) {
+        collector.NoteGraphicsCompileDefect(0, 0x100000ULL + index);
+    }
+    collector.NoteGraphicsCompileDefect(7, 0xabcULL);
+    collector.NoteGraphicsCompileDefect(2, 0);
+    const auto snapshot = collector.Snapshot(RunReport::Exit::Clean, {}, 0);
+    const auto json = RunReport::Serialize(snapshot, {});
+    const auto& programs = snapshot.observed.graphicsCompilePrograms;
+    Require(snapshot.observed.graphicsCompileDefects == RunReport::MaxGraphicsCompileDefects + 7,
+            "the total missed a graphics compile after the first draw");
+    Require(programs[0].size() == RunReport::MaxGraphicsCompileDefects && programs[1] == std::vector<std::uint64_t>{0xfeedULL} &&
+            programs[2] == std::vector<std::uint64_t>{0xbeefULL},
+            "each stage must list its programs once, up to the cap, apart from the other stages");
+    Require(programs[0].front() == 0xfeedULL &&
+            std::ranges::find(programs[0], 0x100000ULL + RunReport::MaxGraphicsCompileDefects - 1) == programs[0].end(),
+            "a program past the cap of its stage must not be listed");
+    Require(snapshot.observed.graphicsCompileUnlisted == 4,
+            "compiles past the cap, of an unknown stage or without a program must be counted as unlisted");
+    Require(Contains(json, "\"graphicsCompileDefects\"") && Contains(json, "\"pr\": [") && Contains(json, "\"fs\": [") &&
+            Contains(json, "\"whole\": [") && Contains(json, "\"000000000000beef\"") && Contains(json, "\"unlisted\": 4"),
+            "the run report omitted the graphics defects, a stage, a shader hash, or the unlisted count");
+    RunReport::Collector quiet(SettingsFor(executable.path, user.path, IdA));
+    Require(!Contains(RunReport::Serialize(quiet.Snapshot(RunReport::Exit::Clean, {}, 0), {}), "graphicsCompileDefects"),
+            "a run without graphics defects must not report the block");
+}
+
 void RecipeRedactionTest() {
     RunReport::HostIdentifiers host;
     host.users.push_back("alice");
@@ -1461,6 +1497,9 @@ void Dump(const fs::path& directory) {
     o.computeCompileDefects = 5;
     o.computeCompilePrograms = {0x0123456789abcdefULL, 0x00000000000000ffULL};
     o.computeCompileUnlisted = 1;
+    o.graphicsCompileDefects = 6;
+    o.graphicsCompilePrograms = {std::vector<std::uint64_t>{0x1111222233334444ULL}, std::vector<std::uint64_t>{0x00000000000000aaULL, 0x00000000000000bbULL}, std::vector<std::uint64_t>{}};
+    o.graphicsCompileUnlisted = 2;
     auto zero = SampleReport();
     zero.observed.coverage = {true, true, true, true, true, true};
     zero.observed.loaded = 1.0; zero.observed.started = 1.2; zero.observed.firstDraw = 3.0;
@@ -1725,6 +1764,7 @@ int main(int argc, char** argv) {
         Run("compile-time-report", CompileTimeReportTest);
         Run("slow-compile-count", SlowCompileTest);
         Run("compute-compile-defects", ComputeCompileDefectsTest);
+        Run("graphics-compile-defects", GraphicsCompileDefectsTest);
         Run("recipe-redaction", RecipeRedactionTest);
         Run("recipe-environment", RecipeEnvironmentTest);
         Run("recipe-serialize", RecipeSerializeTest);

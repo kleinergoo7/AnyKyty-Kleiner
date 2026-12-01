@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <map>
 #include <tuple>
@@ -411,11 +412,13 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 	    (library->part == PipelineLibraryPart::PreRasterization || library->part == PipelineLibraryPart::FragmentShader)) {
 		const bool fragment = library->part == PipelineLibraryPart::FragmentShader;
 		const auto* stage   = library->stages[fragment ? 3 : 0];
+		std::array<uint64_t, 4> modules {};
+		for (size_t i = 0; i < modules.size(); ++i) modules[i] = library->stages[i] != nullptr ? library->stages[i]->id : 0u;
 		GraphicsDefects::Note(fragment ? GraphicsDefects::Kind::FragmentShader : GraphicsDefects::Kind::PreRasterization,
 		                      mode == BuildMode::RecordedCompile ? "recorded"
 		                      : library->ahead                   ? "ahead"
 		                                                         : "link",
-		                      std::chrono::nanoseconds(elapsed), stage != nullptr ? stage->info.shader_hash : 0u);
+		                      std::chrono::nanoseconds(elapsed), stage != nullptr ? stage->info.shader_hash : 0u, modules);
 	}
 	switch (mode) {
 		case BuildMode::Compile:

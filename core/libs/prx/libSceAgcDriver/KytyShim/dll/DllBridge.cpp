@@ -588,6 +588,10 @@ void LibcRunReportComputeCompileDefect_nid_no_patch(std::uint64_t programHash) n
     if (const auto report = Host(__func__)->run_report_compute_compile_defect) report(programHash);
 }
 
+void LibcRunReportGraphicsCompileDefect_nid_no_patch(std::uint32_t stage, std::uint64_t programHash) noexcept {
+    if (const auto report = Host(__func__)->run_report_graphics_compile_defect) report(stage, programHash);
+}
+
 KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq) {
     auto* queue = Host(__func__)->equeue_pin(eq);
     if (queue == nullptr) return {};

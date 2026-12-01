@@ -345,6 +345,28 @@ class RejectionTests(ReportTests):
                 document["shaders"]["computeCompileDefects"] = changed
                 self.assertRejected(document)
 
+    def test_graphics_compile_defects(self):
+        block = {"severity": "DEFECT", "count": 4,
+                 "programs": {"pr": ["0123456789abcdef"], "fs": [], "whole": ["00000000000000ff"]}, "unlisted": 2}
+        document = load("stop-none")
+        document["shaders"]["graphicsCompileDefects"] = copy.deepcopy(block)
+        self.assertEqual(self.errors(document), [])
+        document["shaders"]["graphicsCompileDefects"]["programs"]["fs"] = ["%016x" % index for index in range(128)]
+        self.assertEqual(self.errors(document), [])
+        changes = (lambda b: b.update(severity="WARNING"), lambda b: b.update(count=0), lambda b: b.update(unlisted=-1),
+                   lambda b: b["programs"].update(pr=["0123456789ABCDEF"]), lambda b: b["programs"].update(fs=["abcdef"]),
+                   lambda b: b["programs"].update(whole=["%016x" % index for index in range(129)]),
+                   lambda b: b["programs"].update(cs=[]), lambda b: b["programs"].pop("whole"),
+                   lambda b: b.update(programs=["0123456789abcdef"]), lambda b: b.update(extra=1),
+                   lambda b: b.pop("programs"), lambda b: b.pop("unlisted"), lambda b: b.pop("severity"))
+        for index, change in enumerate(changes):
+            with self.subTest(change=index):
+                document = load("stop-none")
+                changed = copy.deepcopy(block)
+                change(changed)
+                document["shaders"]["graphicsCompileDefects"] = changed
+                self.assertRejected(document)
+
     def test_recovered_without_incomplete_is_rejected(self):
         document = load("killed-recovered")
         document["run"]["incomplete"] = False
