@@ -241,13 +241,26 @@ if(NOT ANYPS5_KYTY_DLL)
             PASS_REGULAR_EXPRESSION "kyty_shim_cpu_only_map_hooks: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
-if(NOT WIN32)
-    add_test_executable(kyty_shim_tracker_transitions_tests ${CMAKE_CURRENT_SOURCE_DIR}/TrackerTransitions.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
-    target_include_directories(kyty_shim_tracker_transitions_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(kyty_shim_tracker_transitions_tests PRIVATE Kyty::gpu libkernel libc)
+if(NOT WIN32 OR NOT ANYPS5_KYTY_DLL)
+    if(WIN32)
+        add_test_executable(kyty_shim_tracker_transitions_tests ${CMAKE_CURRENT_SOURCE_DIR}/TrackerTransitions.cpp
+                ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/pageManager.cpp
+                ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/memoryTracker.cpp
+                ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/trackerTrace.cpp)
+        target_include_directories(kyty_shim_tracker_transitions_tests PRIVATE ${LIBS_INCLUDE_DIR}
+                $<TARGET_PROPERTY:Kyty::gpu,INTERFACE_INCLUDE_DIRECTORIES>)
+        target_compile_definitions(kyty_shim_tracker_transitions_tests PRIVATE FMT_HEADER_ONLY=1)
+        add_dependencies(kyty_shim_tracker_transitions_tests kyty_gpu)
+        target_link_libraries(kyty_shim_tracker_transitions_tests PRIVATE synchronization)
+        configure_host_test_executable(kyty_shim_tracker_transitions_tests)
+    else()
+        add_test_executable(kyty_shim_tracker_transitions_tests ${CMAKE_CURRENT_SOURCE_DIR}/TrackerTransitions.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+        target_include_directories(kyty_shim_tracker_transitions_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(kyty_shim_tracker_transitions_tests PRIVATE Kyty::gpu libkernel libc)
+    endif()
     add_test(NAME kyty_shim_tracker_transitions COMMAND kyty_shim_tracker_transitions_tests)
-    set_tests_properties(kyty_shim_tracker_transitions PROPERTIES TIMEOUT 60
+    set_tests_properties(kyty_shim_tracker_transitions PROPERTIES TIMEOUT 30
             PASS_REGULAR_EXPRESSION "kyty_shim_tracker_transitions: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
