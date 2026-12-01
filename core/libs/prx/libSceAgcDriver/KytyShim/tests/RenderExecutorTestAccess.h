@@ -62,7 +62,9 @@ struct RenderExecutorTestAccess {
 	static std::vector<ImageId> RuntimeImages(const RenderExecutor& executor) {
 		std::vector<ImageId> images;
 		if (executor.m_runtime_last_state == nullptr) return images;
-		for (const auto* element: executor.m_runtime_last_state->elements) images.push_back(element->texture.image_id);
+		for (const auto* element: executor.m_runtime_last_state->elements) {
+			images.push_back(element != nullptr ? element->texture.image_id : ImageId {});
+		}
 		return images;
 	}
 	static size_t TableStateBytesTotal(const RenderExecutor& executor) {

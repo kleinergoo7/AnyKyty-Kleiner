@@ -833,6 +833,7 @@ private:
 		uint64_t                                            settled_set_epoch     = 0;
 		uint64_t                                            version       = 1;
 		uint64_t                                            log_floor     = 1;
+		uint64_t                                            grow_version  = 1;
 		uint64_t                                            last_used     = 0;
 		uint64_t                                            last_frame    = 0;
 		uint32_t                                            capacity      = 0;
@@ -869,12 +870,14 @@ private:
 		uint64_t frame         = 0;
 		uint64_t resets        = 0;
 	};
+	[[nodiscard]] uint32_t LayoutRuntimeTableRanges(const ShaderRecompiler::IR::CompiledShaderInfo& program,
+	                                                const ShaderRecompiler::IR::ResourceSnapshot&     snapshot);
 	void PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                          const ShaderRecompiler::IR::ResourceSnapshot& snapshot, uint64_t stamp,
 	                          PreparedBindings& prepared);
 	void BuildRuntimeTableState(RuntimeTableState& state, uint32_t total, uint64_t stamp);
 	void DiffRuntimeTable(RuntimeTableState& state, size_t range, const ShaderRecompiler::IR::ImageTableSnapshotPtr& table,
-	                      uint64_t stamp, PreparedBindings& prepared);
+	                      uint32_t count, uint64_t stamp, PreparedBindings& prepared);
 	static void MarkRuntimeSlot(RuntimeTableState& state, PreparedBindings& prepared, uint32_t slot);
 	void        MarkRuntimePages(RuntimeTableState& state, PreparedBindings& prepared, uint64_t address, uint64_t size);
 	static void AddRuntimeSpans(RuntimeTableState& state, uint32_t slot);
