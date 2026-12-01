@@ -710,23 +710,6 @@ static vk::BlendOp GetBlendOp(uint32_t op) {
 	return vk::BlendOp::eAdd;
 }
 
-static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
-                              const ShaderRecompiler::IR::CompiledShaderInfo& program,
-                              vk::ShaderStageFlagBits stage, bool native_bindings) {
-	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
-	for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
-		const auto index = std::countr_zero(mask);
-		const auto kind = static_cast<Kind>(index);
-		const auto native = NativeDescriptorType(program.bindings, kind);
-		const auto type   = !native_bindings || (kind != Kind::FlattenedSrt && kind != Kind::ShaderData)
-		                        ? native
-		                    : native == vk::DescriptorType::eUniformBuffer ? vk::DescriptorType::eUniformBufferDynamic
-		                                                                   : vk::DescriptorType::eStorageBufferDynamic;
-		descriptor_bindings.push_back({ShaderRecompiler::IR::NativeBinding(program.stage, kind), type,
-		                               program.bindings.descriptor_counts[index], stage, nullptr});
-	}
-}
-
 static uint64_t CheckLayoutLimits(GraphicContext& graphics, const PipelineCache::Pipeline& pipeline,
                                   std::span<const vk::DescriptorSetLayoutBinding> bindings) {
 	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
@@ -937,7 +920,7 @@ struct GraphicsLayoutBindings {
 			const auto* stage = stages[index];
 			if (stage == nullptr) continue;
 			const auto flag = NativeShaderStage(stage->info.stage);
-			AddLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
+			AddGraphicsLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
 			whole_push_stages |= flag;
 			image_heap |= stage->info.info.uses_image_heap;
 		}
@@ -1338,40 +1321,6 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 }
 
-namespace {
-
-void AppendBindings(std::string& key, std::span<const vk::DescriptorSetLayoutBinding> bindings) {
-	const auto append = [&](uint32_t word) { key.append(reinterpret_cast<const char*>(&word), sizeof(word)); };
-	append(static_cast<uint32_t>(bindings.size()));
-	for (const auto& binding: bindings) {
-		append(binding.binding);
-		append(static_cast<uint32_t>(binding.descriptorType));
-		append(binding.descriptorCount);
-		append(static_cast<uint32_t>(binding.stageFlags));
-	}
-}
-
-}
-
-std::string GraphicsLayoutKey(const PipelineLibraries::Stages& stages, bool native) {
-	const GraphicsLayoutBindings layout(stages, native);
-	std::string key;
-	key.push_back(native ? '\1' : '\0');
-	key.push_back(layout.image_heap ? '\1' : '\0');
-	AppendBindings(key, layout.pre_rasterization);
-	AppendBindings(key, layout.fragment);
-	return key;
-}
-
-std::string GraphicsLibraryLayoutKey(const PipelineLibraries::Stages& stages, bool native, PipelineLibraryPart part) {
-	const GraphicsLayoutBindings layout(stages, native);
-	std::string key;
-	key.push_back(native ? '\1' : '\0');
-	key.push_back(static_cast<char>(part));
-	AppendBindings(key, part == PipelineLibraryPart::FragmentShader ? layout.fragment : layout.pre_rasterization);
-	return key;
-}
-
 void CreateGraphicsLibraryLayout(GraphicContext& graphics, PipelineCache::Pipeline& layout,
                                  const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part) {
 	GraphicsLayoutBindings(stages, layout.native_bindings).ApplyLibrary(graphics, layout, part);
@@ -1690,7 +1639,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
 	pipeline.native_bindings = module.info.table_mode;
-	AddLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute, module.info.table_mode);
+	AddGraphicsLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute, module.info.table_mode);
 	pipeline.uses_image_heap     = module.info.info.uses_image_heap;
 	pipeline.uses_runtime_tables = module.info.bindings.UsesRuntimeTables();
 	pipeline.push_stages         = vk::ShaderStageFlagBits::eCompute;

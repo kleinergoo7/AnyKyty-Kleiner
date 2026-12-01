@@ -158,39 +158,6 @@ TableResolutionSettings ReadTableResolutionSettings() {
 	return settings;
 }
 
-vk::DescriptorType NativeDescriptorType(BindingKind kind) {
-	const auto image_class = ShaderRecompiler::IR::ImageBindingResourceClass(kind);
-	if (image_class == ShaderRecompiler::IR::ImageResourceClass::Sampled) {
-		return vk::DescriptorType::eSampledImage;
-	}
-	if (image_class == ShaderRecompiler::IR::ImageResourceClass::Storage) {
-		return vk::DescriptorType::eStorageImage;
-	}
-	switch (kind) {
-		case BindingKind::Samplers: return vk::DescriptorType::eSampler;
-		case BindingKind::Buffers:
-		case BindingKind::Gds:
-		case BindingKind::FaultBuffer:
-		case BindingKind::FlattenedSrt:
-		case BindingKind::ShaderData:
-		case BindingKind::SharedMemory:
-		case BindingKind::MipStats: return vk::DescriptorType::eStorageBuffer;
-		case BindingKind::UniformBuffers: return vk::DescriptorType::eUniformBuffer;
-#if defined(ANYPS5_KYTY)
-		case BindingKind::PackedTargets: return vk::DescriptorType::eStorageImage;
-#endif
-		case BindingKind::Count: EXIT("invalid native descriptor binding kind");
-	}
-	EXIT("invalid native descriptor binding kind");
-}
-
-vk::DescriptorType NativeDescriptorType(const ShaderRecompiler::IR::Bindings& bindings, BindingKind kind) {
-	if (kind == BindingKind::FlattenedSrt && bindings.flattened_srt_uniform) {
-		return vk::DescriptorType::eUniformBuffer;
-	}
-	return NativeDescriptorType(kind);
-}
-
 template <typename Fn>
 void ForEachImageTable(const std::vector<ShaderRecompiler::IR::ImageResource>& images, Fn&& fn) {
 	for (uint32_t i = 0; i < images.size(); i++) {

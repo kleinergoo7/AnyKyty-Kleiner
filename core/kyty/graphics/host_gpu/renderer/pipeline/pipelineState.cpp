@@ -1,9 +1,92 @@
+#include "common/assert.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
+
+#include <bit>
+#include <cstring>
+
+namespace Libs::Graphics {
+
+vk::ShaderStageFlagBits NativeShaderStage(ShaderType stage) {
+	switch (stage) {
+		case ShaderType::Local:
+		case ShaderType::Vertex: return vk::ShaderStageFlagBits::eVertex;
+		case ShaderType::Mesh: return vk::ShaderStageFlagBits::eMeshEXT;
+		case ShaderType::TessellationControl: return vk::ShaderStageFlagBits::eTessellationControl;
+		case ShaderType::TessellationEvaluation:
+			return vk::ShaderStageFlagBits::eTessellationEvaluation;
+		case ShaderType::Pixel: return vk::ShaderStageFlagBits::eFragment;
+		case ShaderType::Compute: return vk::ShaderStageFlagBits::eCompute;
+		default: EXIT("unknown native shader stage\n");
+	}
+}
+
+vk::DescriptorType NativeDescriptorType(ShaderRecompiler::IR::DescriptorBindingKind kind) {
+	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+	const auto image_class = ShaderRecompiler::IR::ImageBindingResourceClass(kind);
+	if (image_class == ShaderRecompiler::IR::ImageResourceClass::Sampled) {
+		return vk::DescriptorType::eSampledImage;
+	}
+	if (image_class == ShaderRecompiler::IR::ImageResourceClass::Storage) {
+		return vk::DescriptorType::eStorageImage;
+	}
+	switch (kind) {
+		case Kind::Samplers: return vk::DescriptorType::eSampler;
+		case Kind::Buffers:
+		case Kind::Gds:
+		case Kind::FaultBuffer:
+		case Kind::FlattenedSrt:
+		case Kind::ShaderData:
+		case Kind::SharedMemory:
+		case Kind::MipStats: return vk::DescriptorType::eStorageBuffer;
+		case Kind::UniformBuffers: return vk::DescriptorType::eUniformBuffer;
+#if defined(ANYPS5_KYTY)
+		case Kind::PackedTargets: return vk::DescriptorType::eStorageImage;
+#endif
+		case Kind::Count: EXIT("invalid native descriptor binding kind");
+	}
+	EXIT("invalid native descriptor binding kind");
+}
+
+vk::DescriptorType NativeDescriptorType(const ShaderRecompiler::IR::Bindings&        bindings,
+                                        ShaderRecompiler::IR::DescriptorBindingKind kind) {
+	if (kind == ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt && bindings.flattened_srt_uniform) {
+		return vk::DescriptorType::eUniformBuffer;
+	}
+	return NativeDescriptorType(kind);
+}
+
+void AddGraphicsLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
+                               const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                               vk::ShaderStageFlagBits stage, bool native_bindings) {
+	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+	for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
+		const auto index  = std::countr_zero(mask);
+		const auto kind   = static_cast<Kind>(index);
+		const auto native = NativeDescriptorType(program.bindings, kind);
+		const auto type   = !native_bindings || (kind != Kind::FlattenedSrt && kind != Kind::ShaderData)
+		                        ? native
+		                    : native == vk::DescriptorType::eUniformBuffer ? vk::DescriptorType::eUniformBufferDynamic
+		                                                                   : vk::DescriptorType::eStorageBufferDynamic;
+		descriptor_bindings.push_back({ShaderRecompiler::IR::NativeBinding(program.stage, kind), type,
+		                               program.bindings.descriptor_counts[index], stage, nullptr});
+	}
+}
+
+}
+
 #if defined(ANYPS5_KYTY)
 
-#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 
-#include <cstring>
+#include <algorithm>
+#include <map>
+#include <ranges>
+#include <tuple>
+#include <type_traits>
 
 namespace Libs::Graphics {
 
@@ -65,6 +148,162 @@ PipelineStaticParameters LibraryStaticParameters(const HW::Context& context, con
 
 bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
 	return std::memcmp(this, &other, sizeof(*this)) == 0;
+}
+
+namespace {
+
+template <typename T>
+void Append(std::string& key, const T& value) {
+	static_assert(std::is_trivially_copyable_v<T>);
+	key.append(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+void AppendBindings(std::string& key, std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+	const auto append = [&](uint32_t word) { key.append(reinterpret_cast<const char*>(&word), sizeof(word)); };
+	append(static_cast<uint32_t>(bindings.size()));
+	for (const auto& binding: bindings) {
+		append(binding.binding);
+		append(static_cast<uint32_t>(binding.descriptorType));
+		append(binding.descriptorCount);
+		append(static_cast<uint32_t>(binding.stageFlags));
+	}
+}
+
+void CollectLayoutBindings(const std::array<const ShaderModule*, 4>& stages, bool native,
+                           std::vector<vk::DescriptorSetLayoutBinding>& pre_rasterization,
+                           std::vector<vk::DescriptorSetLayoutBinding>& fragment, bool& image_heap) {
+	for (size_t index = 0; index < stages.size(); index++) {
+		const auto* stage = stages[index];
+		if (stage == nullptr) continue;
+		const auto flag = NativeShaderStage(stage->info.stage);
+		AddGraphicsLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
+		image_heap |= stage->info.info.uses_image_heap;
+	}
+}
+
+}
+
+std::string GraphicsLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native) {
+	std::vector<vk::DescriptorSetLayoutBinding> pre_rasterization;
+	std::vector<vk::DescriptorSetLayoutBinding> fragment;
+	bool                                        image_heap = false;
+	CollectLayoutBindings(stages, native, pre_rasterization, fragment, image_heap);
+	std::string key;
+	key.push_back(native ? '\1' : '\0');
+	key.push_back(image_heap ? '\1' : '\0');
+	AppendBindings(key, pre_rasterization);
+	AppendBindings(key, fragment);
+	return key;
+}
+
+std::string GraphicsLibraryLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native,
+                                     PipelineLibraryPart part) {
+	std::vector<vk::DescriptorSetLayoutBinding> pre_rasterization;
+	std::vector<vk::DescriptorSetLayoutBinding> fragment;
+	bool                                        image_heap = false;
+	CollectLayoutBindings(stages, native, pre_rasterization, fragment, image_heap);
+	std::string key;
+	key.push_back(native ? '\1' : '\0');
+	key.push_back(static_cast<char>(part));
+	AppendBindings(key, part == PipelineLibraryPart::FragmentShader ? fragment : pre_rasterization);
+	return key;
+}
+
+StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded) {
+	using Raster   = std::tuple<bool, bool, uint32_t, bool, uint32_t>;
+	using Fragment = std::tuple<uint32_t, bool, bool>;
+	std::map<Raster, size_t>   raster;
+	std::map<Fragment, size_t> fragment;
+	for (const auto& key: recorded) {
+		const auto& params = key.static_params;
+		raster[{params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
+		        static_cast<uint32_t>(params.polygon_mode)}]++;
+		fragment[{params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable}]++;
+	}
+	const auto ranked = [&](const auto& counts, size_t kept) {
+		using Entry = std::pair<typename std::decay_t<decltype(counts)>::key_type, size_t>;
+		std::vector<Entry> entries(counts.begin(), counts.end());
+		std::ranges::stable_sort(entries, std::ranges::greater {}, &Entry::second);
+		std::vector<typename Entry::first_type> chosen;
+		for (const auto& [state, count]: entries) {
+			if (chosen.size() == kept || (!chosen.empty() && count * StageLibraryStates::MinimumShare < recorded.size())) {
+				break;
+			}
+			chosen.push_back(state);
+		}
+		return chosen;
+	};
+	StageLibraryStates states;
+	for (const auto& state: ranked(raster, StageLibraryStates::PreRasterizationKept)) {
+		auto&    params  = states.pre_rasterization.emplace_back().static_params;
+		uint32_t polygon = 0;
+		std::tie(params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
+		         polygon)   = state;
+		params.polygon_mode = static_cast<vk::PolygonMode>(polygon);
+	}
+	for (const auto& state: ranked(fragment, StageLibraryStates::FragmentKept)) {
+		auto& params = states.fragment.emplace_back().static_params;
+		std::tie(params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable) = state;
+	}
+	if (states.pre_rasterization.empty()) states.pre_rasterization.emplace_back();
+	if (states.fragment.empty()) states.fragment.emplace_back();
+	return states;
+}
+
+std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
+                           const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout) {
+	const auto& params = key.static_params;
+	std::string result;
+	switch (part) {
+		case PipelineLibraryPart::VertexInput:
+			Append(result, key.vertex_input);
+			Append(result, params.topology);
+			Append(result, params.primitive_restart_enable);
+			for (uint32_t index = 0; index < key.vertex_input.attribute_count; index++) {
+				Append(result, stages[0]->vertex_formats[index]);
+			}
+			break;
+		case PipelineLibraryPart::PreRasterization:
+			Append(result, static_cast<VkPipelineLayout>(layout));
+			for (size_t i = 0; i < 3; ++i) Append(result, key.stage_ids[i]);
+			if (params.patch_control_points != 0 && stages[1] == nullptr && stages[3] != nullptr) {
+				for (const auto& parameter: stages[3]->rect_parameters) {
+					Append(result, parameter.input_location);
+					Append(result, parameter.output_location);
+					Append(result, parameter.flat);
+				}
+			}
+			Append(result, params.negative_one_to_one);
+			Append(result, params.depth_clip_enable);
+			Append(result, params.patch_control_points);
+			Append(result, params.merged_hull);
+			Append(result, params.provoking_vtx_last);
+			Append(result, params.polygon_mode);
+			break;
+		case PipelineLibraryPart::FragmentShader:
+			Append(result, static_cast<VkPipelineLayout>(layout));
+			Append(result, key.stage_ids[3]);
+			Append(result, params.samples);
+			Append(result, params.sample_shading_enable);
+			Append(result, params.alpha_to_coverage_enable);
+			break;
+		case PipelineLibraryPart::FragmentOutput:
+			Append(result, key.rendering);
+			Append(result, params.samples);
+			Append(result, params.sample_shading_enable);
+			Append(result, params.alpha_to_coverage_enable);
+			Append(result, params.color_mask);
+			Append(result, params.blend_enable);
+			Append(result, params.color_srcblend);
+			Append(result, params.color_destblend);
+			Append(result, params.color_comb_fcn);
+			Append(result, params.separate_alpha_blend);
+			Append(result, params.alpha_srcblend);
+			Append(result, params.alpha_destblend);
+			Append(result, params.alpha_comb_fcn);
+			break;
+	}
+	return result;
 }
 
 }
