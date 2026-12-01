@@ -188,6 +188,7 @@ void StoredShaderDataLayoutRoundTrips() {
     layout.image_bank_count = 2;
     layout.table_block_dwords = 4;
     layout.clip_plane_dwords = 8;
+    layout.draw_word_count = 2;
     Writer writer;
     IoAll(writer, layout);
     Reader reader {writer.bytes};
@@ -195,8 +196,9 @@ void StoredShaderDataLayoutRoundTrips() {
     IoAll(reader, restored);
     Require(reader.ok && reader.bytes.empty() && restored == layout && !restored.generic_graphics &&
                 restored.ImageBankDword() == layout.ImageBankDword() && restored.TableBlockDword() == layout.TableBlockDword() &&
+                restored.DrawWordDword() == layout.DrawWordDword() &&
                 restored.ShaderDataDwords() == layout.ShaderDataDwords(),
-            "a non-generic module lost the buffer formats or table positions of its shader data");
+            "a non-generic module lost the buffer formats, table positions or draw words of its shader data");
 }
 
 void LinkedComputeStoreServesStoredLayout() {
