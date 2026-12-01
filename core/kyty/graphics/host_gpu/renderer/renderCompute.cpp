@@ -371,18 +371,26 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 }
 
 static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
+	const auto& info = stage.module->info.info;
+	if (info.address_bases.empty() && info.user_address_bases.empty()) return;
 	const auto back = [&context](uint32_t low, uint32_t high) {
 		const auto base = low | uint64_t {high} << 32u;
+		if (base == 0) return;
 		for (uint64_t index = 0; index <= 2; ++index) {
-			const auto page = base + index * BufferCache::CACHING_PAGESIZE;
+			const auto offset = index * BufferCache::CACHING_PAGESIZE;
+			if (base > UINT64_MAX - offset) break;
+			const auto page = base + offset;
 			if (context.IsMapped(page, 1)) context.GetBufferCache().RequestDeviceRange(page, 1);
 		}
 	};
-	const auto& info = stage.module->info.info;
 	const auto& flat = stage.resources->flattened_srt;
 	const auto& user = stage.resources->user_data;
-	for (const auto [low, high]: info.address_bases) back(flat[low], flat[high]);
-	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
+	for (const auto [low, high]: info.address_bases) {
+		if (low < flat.size() && high < flat.size()) back(flat[low], flat[high]);
+	}
+	for (const auto [low, high]: info.user_address_bases) {
+		if (low < user.size() && high < user.size()) back(user[low], user[high]);
+	}
 }
 
 static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& stage,

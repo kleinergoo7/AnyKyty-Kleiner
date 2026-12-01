@@ -1721,6 +1721,8 @@ bool BufferCache::IsResident(uint64_t vaddr) const noexcept {
 }
 
 void BufferCache::NotePromotion(uint64_t begin, uint64_t end) {
+	if (begin < TRACKER_PAGE_SIZE) begin = TRACKER_PAGE_SIZE;
+	if (begin >= end) return;
 	m_memory_tracker.MarkRegionAsCpuModified(begin, end - begin);
 	if (m_guest_stores) m_promoted.push_back({begin, end, m_scheduler.CurrentTick()});
 }
