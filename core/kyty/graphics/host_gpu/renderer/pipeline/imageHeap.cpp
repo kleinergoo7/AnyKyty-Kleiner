@@ -38,7 +38,7 @@ namespace Slots = ImageHeapSlots;
 constexpr uint64_t MinTableBytes        = 64ull * 1024ull;
 constexpr uint32_t LargeTableIdleFrames = 32;
 constexpr uint32_t ElementMask          = (1u << IR::ImageHeapKindShift) - 1u;
-constexpr uint32_t SlotsKeptFromTables  = IR::ImageHeapCapacity / 8u;
+constexpr uint32_t SlotsKeptFromTables  = IR::ImageHeapCapacity / 4u;
 constexpr uint32_t SlotsKeptForLists    = IR::ImageHeapCapacity / 64u;
 constexpr uint32_t RefillFrames         = 16;
 constexpr uint32_t EvictFrames          = 64;
@@ -139,6 +139,20 @@ bool SlotCheckRequested() {
 	return value != nullptr && value[0] == '1';
 }
 
+uint32_t TableReserve() {
+	const char* value = std::getenv("KYTY_IMAGE_HEAP_TABLE_RESERVE");
+	if (value == nullptr || *value == '\0') {
+		return SlotsKeptFromTables;
+	}
+	char*             end    = nullptr;
+	const unsigned long parsed = std::strtoul(value, &end, 10);
+	if (end == value || *end != '\0') {
+		return SlotsKeptFromTables;
+	}
+	return std::clamp<uint32_t>(static_cast<uint32_t>(std::min<unsigned long>(parsed, IR::ImageHeapCapacity)),
+	                            SlotsKeptForLists, IR::ImageHeapCapacity / 2u);
+}
+
 template <typename Native>
 void GlobalBarrier(const Native& native, vk::PipelineStageFlags source, vk::AccessFlags source_access,
                    vk::PipelineStageFlags destination, vk::AccessFlags destination_access) {
@@ -156,7 +170,8 @@ size_t ImageHeap::KeyHash::operator()(const Key& key) const noexcept {
 	return XXH3_64bits_withSeed(key.value.dwords.data(), sizeof(key.value.dwords), key.profile);
 }
 
-ImageHeap::ImageHeap(RenderContext& context): m_context(context), m_check(SlotCheckRequested()) {
+ImageHeap::ImageHeap(RenderContext& context):
+    m_context(context), m_table_reserve(TableReserve()), m_check(SlotCheckRequested()) {
 	auto& graphics = context.GetGraphics();
 	vk::PhysicalDeviceVulkan12Properties limits {};
 	vk::PhysicalDeviceProperties2        properties {};
@@ -932,7 +947,7 @@ ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
 }
 
 uint32_t ImageHeap::ReserveFor(uint32_t profile) const {
-	return m_table_profiles[profile] ? SlotsKeptFromTables : SlotsKeptForLists;
+	return m_table_profiles[profile] ? m_table_reserve : SlotsKeptForLists;
 }
 
 size_t ImageHeap::FreeSlots(uint32_t reserve) const {
@@ -1007,7 +1022,7 @@ uint32_t ImageHeap::Allocate(uint32_t reserve) {
 		}
 	};
 	reclaim();
-	const auto retire_reserve = reserve == 0u ? SlotsKeptFromTables : reserve;
+	const auto retire_reserve = reserve == 0u ? m_table_reserve : reserve;
 	if (FreeSlots(retire_reserve) == 0u) {
 		Retire();
 		reclaim();
