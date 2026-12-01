@@ -74,7 +74,6 @@ public:
 
 	std::unordered_map<Inst*, Location> locations;
 	std::vector<Location*>              pending;
-	std::unordered_set<Inst*> lowered_ancillary;
 	std::vector<Inst*> phis;
 
 private:
@@ -562,7 +561,6 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 						    {Value(static_cast<uint32_t>(field.kind)), Value(0u)});
 						set_arg(0, Value(&*input));
 						set_arg(1, Value(offset.U32() - field.start));
-						worklist.lowered_ancillary.insert(source);
 						return;
 					}
 				}
@@ -1215,22 +1213,6 @@ void ConstantPropagationPass(const BlockList& blocks, uint32_t wave_size) {
 	bool normalized;
 	do {
 		normalized = FoldReachablePhis(blocks, worklist);
-		for (auto* source: worklist.lowered_ancillary) {
-			if (source->GetOpcode() == ValueOpcode::Identity) continue;
-			const bool retained_only = std::ranges::all_of(source->Uses(), [](const Use& use) {
-				const auto& user = *use.user;
-				if (!user.HasUses() && !user.MayHaveSideEffects()) {
-					return true;
-				}
-				return user.GetOpcode() == ValueOpcode::Phi ||
-				       (user.GetOpcode() == ValueOpcode::SelectU32 && use.operand == 2u);
-			});
-			if (retained_only) {
-				worklist.QueueUsers(source->Uses());
-				Replace(*source, Value(0u));
-				normalized = true;
-			}
-		}
 		drain();
 	} while (normalized);
 	std::unordered_map<const Inst*, Inst*> bitcasts;

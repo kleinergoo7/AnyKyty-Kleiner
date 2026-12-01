@@ -701,7 +701,7 @@ int main(int argc, char** argv) {
 			if (pixel == ManifestNoStage) continue;
 			const auto* pixel_input = std::get_if<ShaderPixelInputInfo>(&all.modules[pixel].input);
 			const bool  reads_samples =
-			    pixel_input != nullptr && (pixel_input->ps_sample_shading || pixel_input->ps_ancillary);
+			    pixel_input != nullptr && pixel_input->ps_sample_shading;
 			const Fragment fs = FragmentLibraryMultisample(params, reads_samples)
 			                        ? Fragment {pixel, params.samples, params.sample_shading_enable,
 			                                    params.alpha_to_coverage_enable}

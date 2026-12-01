@@ -150,7 +150,7 @@ void GraphicsStageDataRoundTrips() {
     for (uint32_t size = 1; size <= PushData::DwordCount; ++size) {
         const auto v = PushData::StartFor(vertex, size);
         const auto p = PushData::StartFor(pixel, size);
-        Require(v == PushData::NoStart || (v >= PushData::MeshDrawDwordCount && v + size <= pixel),
+        Require(v == PushData::NoStart || (v >= PushData::DrawDwordCount && v + size <= pixel),
                 "vertex data overlaps draw or pixel data");
         Require(p == PushData::NoStart || (p == pixel && p + size <= PushData::DwordCount),
                 "pixel data exceeds push constants");

@@ -1546,6 +1546,29 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 	}
 }
 
+static uint32_t AncillaryPrimitiveType(const HW::UserConfig& ucfg, const DrawRenderState& state, bool mesh_active) {
+	if (mesh_active) {
+		return state.vertex_info[0].mesh.output_primitive_size - 1u;
+	}
+	const auto type = ucfg.GetPrimType();
+	if (Prospero::IsRectList(type)) {
+		return 3u;
+	}
+	if (type == Prospero::PrimitiveType::kPatch) {
+		const auto topology = state.VertexStages().back().tess.output_topology;
+		return topology >= 2u ? 2u : topology;
+	}
+	switch (type) {
+		case Prospero::PrimitiveType::kPointList: return 0u;
+		case Prospero::PrimitiveType::kLineList:
+		case Prospero::PrimitiveType::kLineStrip:
+		case Prospero::PrimitiveType::kLineListAdjacency:
+		case Prospero::PrimitiveType::kLineStripAdjacency:
+		case Prospero::PrimitiveType::kLineLoop: return 1u;
+		default: return 2u;
+	}
+}
+
 static bool GetDrawTopology(const HW::UserConfig& ucfg, vk::PrimitiveTopology& topology) {
 
 	topology = vk::PrimitiveTopology::ePointList;
@@ -2481,10 +2504,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		CommitIndexBuffer(vk_buffer, index_binding);
 	}
 	using ShaderRecompiler::IR::PushData;
+	const bool ancillary = state.ps_active && state.ps_input_info.ps_ancillary;
 	const auto draw_dwords =
-	    PushData::GraphicsDrawDwords(mesh_active, state.ps_input_info.object_primitive_id);
+	    PushData::GraphicsDrawDwords(mesh_active, state.ps_input_info.object_primitive_id, ancillary);
 	if (draw_dwords != 0) {
-		std::array<uint32_t, PushData::MeshDrawDwordCount> draw_data {};
+		std::array<uint32_t, PushData::DrawDwordCount> draw_data {};
 		if (mesh_task) {
 			draw_data[0] = static_cast<uint32_t>(task_params);
 			draw_data[1] = static_cast<uint32_t>(task_params >> 32u);
@@ -2497,6 +2521,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			             0u};
 		} else {
 			draw_data[0] = buffer.GetUserConfig().GetObjectId();
+		}
+		if (ancillary) {
+			draw_data[PushData::AncillaryDrawDword] = AncillaryPrimitiveType(ucfg, state, mesh_active);
 		}
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
 		                        draw_dwords * sizeof(uint32_t), draw_data.data());

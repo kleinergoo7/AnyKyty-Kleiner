@@ -506,8 +506,10 @@ struct PushData {
 	static constexpr uint32_t NoStart    = UINT32_MAX;
 	std::array<uint32_t, DwordCount> dwords {};
 
+	static constexpr uint32_t AncillaryDrawDword = MeshDrawDwordCount;
+	static constexpr uint32_t DrawDwordCount = AncillaryDrawDword + 1;
 	static constexpr uint32_t VertexWindow = DwordCount + 1;
-	static constexpr uint32_t PixelStart = MeshDrawDwordCount + (DwordCount - MeshDrawDwordCount) / 2;
+	static constexpr uint32_t PixelStart = DrawDwordCount + (DwordCount - DrawDwordCount) / 2;
 
 	[[nodiscard]] static constexpr uint32_t GraphicsStageCursor(ShaderType stage) {
 		switch (stage) {
@@ -519,8 +521,8 @@ struct PushData {
 		}
 	}
 
-	[[nodiscard]] static constexpr uint32_t GraphicsDrawDwords(bool mesh, bool object_id) {
-		return mesh ? MeshDrawDwordCount : static_cast<uint32_t>(object_id);
+	[[nodiscard]] static constexpr uint32_t GraphicsDrawDwords(bool mesh, bool object_id, bool ancillary) {
+		return ancillary ? DrawDwordCount : mesh ? MeshDrawDwordCount : static_cast<uint32_t>(object_id);
 	}
 
 	[[nodiscard]] static constexpr bool CanFit(uint32_t start, uint32_t size) {
@@ -528,7 +530,7 @@ struct PushData {
 	}
 	[[nodiscard]] static constexpr uint32_t StartFor(uint32_t cursor, uint32_t size) {
 		if (cursor == VertexWindow) {
-			return size != 0 && size <= PixelStart - MeshDrawDwordCount ? MeshDrawDwordCount : NoStart;
+			return size != 0 && size <= PixelStart - DrawDwordCount ? DrawDwordCount : NoStart;
 		}
 		return CanFit(cursor, size) ? cursor : NoStart;
 	}
