@@ -1146,6 +1146,24 @@ void GraphicsCompilesAfterTheFirstDrawAreDefects() {
     Require(GraphicsDefects::Summary() ==
                 "graphics compiles after the first draw: 3 pr 1 (800.0 ms) fs 1 (1500.0 ms) whole 1 (2000.0 ms)",
             "the defect summary does not report each kind with its driver time");
+    static std::vector<std::pair<std::uint32_t, std::uint64_t>> reported;
+    GraphicsDefects::SetReport([](std::uint32_t kind, std::uint64_t shader) noexcept { reported.emplace_back(kind, shader); });
+    GraphicsDefects::NoteTranslation(true, 400ms, 4, 0x41, 0x42);
+    GraphicsDefects::NoteTranslation(false, 100ms, 5, 0x51, 0);
+    const std::array<std::uint64_t, 4> plain_pixel {0x61, 0, 0, 0x42};
+    GraphicsDefects::Note(Kind::FragmentShader, "link", 300ms, 4, plain_pixel);
+    const std::array<std::uint64_t, 4> whole {0x51, 0, 0, 0x71};
+    GraphicsDefects::Note(Kind::Whole, "whole", 200ms, 5, whole);
+    GraphicsDefects::Note(Kind::FragmentShader, "link", 50ms, 4, plain_pixel);
+    GraphicsDefects::SetReport(nullptr);
+    Require(GraphicsDefects::Count(Kind::FragmentShader) == 3 && GraphicsDefects::Count(Kind::PreRasterization) == 2 &&
+                GraphicsDefects::Count(Kind::Whole) == 1 && GraphicsDefects::Total() == 6,
+            "a translated stage and the first library or pipeline its draw builds must count as one defect");
+    Require(reported == std::vector<std::pair<std::uint32_t, std::uint64_t>> {{1, 4}, {0, 5}, {1, 4}},
+            "each counted graphics defect must reach the run report with its kind and shader");
+    Require(GraphicsDefects::Summary() ==
+                "graphics compiles after the first draw: 6 pr 2 (900.0 ms) fs 3 (2250.0 ms) whole 1 (2200.0 ms)",
+            "the compile time after a translation must add to its kind without counting again");
 }
 
 int main() {

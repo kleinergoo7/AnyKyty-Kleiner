@@ -38,6 +38,7 @@ extern "C" void LibcRunReportShader_nid_no_patch(int what) noexcept;
 extern "C" void LibcRunReportRenderFailure_nid_no_patch(uint8_t kind, uint8_t cause, int32_t format, int32_t viewFormat) noexcept;
 extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept;
 extern "C" void LibcRunReportComputeCompileDefect_nid_no_patch(std::uint64_t programHash) noexcept;
+extern "C" void LibcRunReportGraphicsCompileDefect_nid_no_patch(std::uint32_t stage, std::uint64_t programHash) noexcept;
 extern "C" void LibcRunReportUnsupportedInstruction_nid_no_patch(const char* encoding, const char* opcode, long long opcodeValue, const char* file, int line) noexcept;
 extern "C" void LibcRunReportImageFormat_nid_no_patch(unsigned format, const char* name, int status, int usage) noexcept;
 extern "C" void LibcRunReportDescriptor_nid_no_patch(int type, int status, int usage) noexcept;
@@ -143,6 +144,8 @@ inline constexpr std::size_t MaxListedFormats = 100;
 inline constexpr std::size_t MaxTextCharacters = 300;
 inline constexpr std::size_t FrameTimeWindow = 2048;
 inline constexpr std::size_t MaxComputeCompileDefects = 128;
+inline constexpr std::size_t GraphicsCompileStages = 3;
+inline constexpr std::size_t MaxGraphicsCompileDefects = 128;
 inline constexpr long long SlowCompileNanoseconds = 100000000LL;
 
 template <typename TValue, std::size_t TCapacity>
@@ -253,6 +256,9 @@ struct Observations {
     std::int64_t computeCompileDefects = 0;
     std::vector<std::uint64_t> computeCompilePrograms;
     std::int64_t computeCompileUnlisted = 0;
+    std::int64_t graphicsCompileDefects = 0;
+    std::array<std::vector<std::uint64_t>, GraphicsCompileStages> graphicsCompilePrograms;
+    std::int64_t graphicsCompileUnlisted = 0;
     std::vector<FunctionEntry> functions;
     std::vector<UnsupportedEntry> unsupported;
     std::vector<FormatEntry> imageFormats;
@@ -396,6 +402,7 @@ public:
     void NoteRenderFailure(FailureKind kind, uint8_t cause, int32_t format = 0, int32_t viewFormat = 0) noexcept;
     void NoteCompileTime(long long nanoseconds);
     void NoteComputeCompileDefect(std::uint64_t programHash) noexcept;
+    void NoteGraphicsCompileDefect(std::uint32_t stage, std::uint64_t programHash) noexcept;
     double CompileMilliseconds() const;
     void NoteUnsupportedInstruction(std::optional<std::string> encoding, std::optional<std::string> opcode, std::optional<std::int64_t> opcodeValue, std::string_view source);
     void NoteImageFormat(std::int64_t format, std::optional<std::string> name, Status status, int usage);
@@ -440,6 +447,9 @@ private:
     std::atomic<std::uint64_t> computeCompileDefects{0};
     std::atomic<std::uint64_t> computeCompileUnlisted{0};
     std::array<std::atomic<std::uint64_t>, MaxComputeCompileDefects> computeCompilePrograms{};
+    std::atomic<std::uint64_t> graphicsCompileDefects{0};
+    std::atomic<std::uint64_t> graphicsCompileUnlisted{0};
+    std::array<std::array<std::atomic<std::uint64_t>, MaxGraphicsCompileDefects>, GraphicsCompileStages> graphicsCompilePrograms{};
     std::atomic<int> lost[4];
     std::atomic<const std::atomic<unsigned long long>*> descriptorCounters{nullptr};
     std::atomic<const std::atomic<unsigned long long>*> formatCounters{nullptr};

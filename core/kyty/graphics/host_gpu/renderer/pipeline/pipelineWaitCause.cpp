@@ -118,7 +118,7 @@ std::string DescribeStallWait(const StallWaitFacts& facts) {
 		parts += parts.empty() ? "fs" : "+fs";
 	}
 	if (parts.empty()) parts = route.starts_with("linked") ? "vi+fo" : "pipeline";
-	if (facts.draw == GenericServe::Unbound) return "generic-unbound:exact-stages-prepared+" + parts;
+	if (facts.draw == GenericServe::Unbound) return "generic-unbound:exact-stages-at-draw+" + parts;
 	if (facts.draw == GenericServe::NoModule && !facts.generic_refusal.empty()) return "generic-refused:" + facts.generic_refusal;
 	return (facts.draw == GenericServe::PipelineMissing ? "library-missing:generic-pipeline+" : "library-missing:") + parts;
 }

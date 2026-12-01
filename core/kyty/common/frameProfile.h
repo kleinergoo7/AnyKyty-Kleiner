@@ -134,6 +134,7 @@ enum class Counter : uint8_t {
 	LabelsReleasedData,
 	LabelsReleasedClock,
 	ComputeCompileDefects,
+	GraphicsCompileDefects,
 	Count
 };
 

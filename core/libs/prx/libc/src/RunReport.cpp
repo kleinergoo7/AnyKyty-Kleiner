@@ -984,6 +984,25 @@ std::string RenderReport(const Report& report) {
         json.Int("unlisted", o.computeCompileUnlisted);
         json.EndObject();
     }
+    if (o.graphicsCompileDefects != 0) {
+        json.BeginObject("graphicsCompileDefects");
+        json.String("severity", std::string_view("DEFECT"));
+        json.Int("count", o.graphicsCompileDefects);
+        json.BeginObject("programs");
+        constexpr std::array<const char*, RunReport::GraphicsCompileStages> stages{"pr", "fs", "whole"};
+        for (std::size_t stage = 0; stage < stages.size(); ++stage) {
+            json.BeginArray(stages[stage]);
+            for (const auto hash : o.graphicsCompilePrograms[stage]) {
+                char text[17];
+                std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+                json.String(nullptr, std::string_view(text));
+            }
+            json.EndArray();
+        }
+        json.EndObject();
+        json.Int("unlisted", o.graphicsCompileUnlisted);
+        json.EndObject();
+    }
     json.BeginArray("unsupported");
     for (const auto& entry : o.unsupported) {
         json.BeginObject();
@@ -1747,6 +1766,18 @@ void Collector::NoteComputeCompileDefect(std::uint64_t programHash) noexcept {
     computeCompileUnlisted.fetch_add(1, std::memory_order_relaxed);
 }
 
+void Collector::NoteGraphicsCompileDefect(std::uint32_t stage, std::uint64_t programHash) noexcept {
+    graphicsCompileDefects.fetch_add(1, std::memory_order_relaxed);
+    if (programHash != 0 && stage < graphicsCompilePrograms.size()) {
+        for (auto& slot : graphicsCompilePrograms[stage]) {
+            auto seen = slot.load(std::memory_order_relaxed);
+            if (seen == 0 && slot.compare_exchange_strong(seen, programHash, std::memory_order_relaxed)) return;
+            if (seen == programHash) return;
+        }
+    }
+    graphicsCompileUnlisted.fetch_add(1, std::memory_order_relaxed);
+}
+
 Observations Collector::Observe() const {
     Observations o;
     o.coverage = settings.coverage;
@@ -1775,6 +1806,15 @@ Observations Collector::Observe() const {
         o.computeCompilePrograms.push_back(hash);
     }
     o.computeCompileUnlisted = static_cast<std::int64_t>(computeCompileUnlisted.load(std::memory_order_relaxed));
+    o.graphicsCompileDefects = static_cast<std::int64_t>(graphicsCompileDefects.load(std::memory_order_relaxed));
+    for (std::size_t stage = 0; stage < graphicsCompilePrograms.size(); ++stage) {
+        for (const auto& slot : graphicsCompilePrograms[stage]) {
+            const auto hash = slot.load(std::memory_order_relaxed);
+            if (hash == 0) break;
+            o.graphicsCompilePrograms[stage].push_back(hash);
+        }
+    }
+    o.graphicsCompileUnlisted = static_cast<std::int64_t>(graphicsCompileUnlisted.load(std::memory_order_relaxed));
     if (settings.coverage.shaders) {
         o.cacheHits = cacheHitCount.load();
         o.shaderCompileMs = CompileMilliseconds();
@@ -2087,6 +2127,10 @@ extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanosecond
 
 extern "C" void LibcRunReportComputeCompileDefect_nid_no_patch(std::uint64_t programHash) noexcept {
     if (collector != nullptr) collector->NoteComputeCompileDefect(programHash);
+}
+
+extern "C" void LibcRunReportGraphicsCompileDefect_nid_no_patch(std::uint32_t stage, std::uint64_t programHash) noexcept {
+    if (collector != nullptr) collector->NoteGraphicsCompileDefect(stage, programHash);
 }
 
 extern "C" void LibcRunReportUnsupportedInstruction_nid_no_patch(const char* encoding, const char* opcode, long long opcodeValue, const char* file, int line) noexcept {

@@ -482,6 +482,13 @@ thread_local bool t_ahead_unlocked = false;
 thread_local PipelineCache::ChainRefusal t_chain_refusal = PipelineCache::ChainRefusal::Attempts;
 thread_local bool t_execute_unlocked = false;
 thread_local bool t_ahead_missing    = false;
+struct TranslatedModule {
+	uint64_t id       = 0;
+	uint64_t plain    = 0;
+	uint64_t shader   = 0;
+	bool     fragment = false;
+};
+thread_local TranslatedModule t_translated_module;
 #endif
 
 bool ReadShaderGuestMemory(void* userdata, uint64_t address, std::span<uint32_t> values) {
@@ -1377,6 +1384,12 @@ void PipelineCache::AddedModule(const ProgramKey& key, const Program& program,
 	}
 #if defined(ANYPS5_KYTY)
 	NoteWaitCause(key, program, module);
+	if (key.stage != ShaderType::Compute) {
+		t_translated_module = {.id       = module.id,
+		                       .plain    = module.plain != nullptr ? module.plain->id : 0u,
+		                       .shader   = module.info.shader_hash,
+		                       .fragment = key.stage == ShaderType::Pixel};
+	}
 #endif
 }
 
@@ -1447,8 +1460,11 @@ void NoteWholeGraphicsCompile(const std::array<const ShaderModule*, 4>& stages,
 	if (!GraphicsDefects::Drawing()) return;
 	const auto* route = PipelineRouteNote();
 	const auto* stage = stages[3] != nullptr ? stages[3] : stages[0];
+	std::array<uint64_t, 4> modules {};
+	for (size_t i = 0; i < modules.size(); ++i) modules[i] = stages[i] != nullptr ? stages[i]->id : 0u;
 	GraphicsDefects::Note(GraphicsDefects::Kind::Whole, route != nullptr ? route : "whole",
-	                      std::chrono::steady_clock::now() - started, stage != nullptr ? stage->info.shader_hash : 0u);
+	                      std::chrono::steady_clock::now() - started, stage != nullptr ? stage->info.shader_hash : 0u,
+	                      modules);
 }
 
 void LogRuntimePipelineMiss(const char* kind, const char* route, uint64_t variant, uint64_t shader) {
@@ -1891,6 +1907,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				return value != nullptr ? std::strtoll(value, nullptr, 10) : 100;
 			}());
 			const auto now   = std::chrono::steady_clock::now();
+			if (const auto translated = std::exchange(t_translated_module, {}); translated.id != 0) {
+				GraphicsDefects::NoteTranslation(translated.fragment, now - started, translated.shader, translated.id,
+				                                 translated.plain);
+			}
 			auto       cause = TakeAddedCause();
 			if (cause.empty() && (retry_samplers || retry_buffers)) {
 				cause = retry_samplers ? " cause=other-key:rs" : " cause=other-key:rb";
@@ -1903,6 +1923,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 	} const translate_scope {params.hash, retry_runtime_buffers, retry_runtime_samplers};
 	(void)TakeAddedCause();
+	t_translated_module = {};
 #endif
 	if (m_queue_only) {
 		if (!m_in_flight.contains(m_lookup_key)) {
