@@ -536,6 +536,12 @@ struct PushData {
 static_assert(sizeof(PushData) == 128);
 constexpr uint32_t NativePushConstantSize = sizeof(PushData);
 
+constexpr uint32_t DispatchExtentAddressMarker = UINT32_MAX;
+[[nodiscard]] constexpr uint32_t DispatchExtentWord(uint32_t threads) {
+	return threads == 0u ? 0u : ~threads;
+}
+[[nodiscard]] bool IsDispatchBoundTest(Value value);
+
 [[nodiscard]] constexpr uint32_t NativeBinding(ShaderType stage, DescriptorBindingKind kind) {
 	const uint32_t group = stage == ShaderType::Pixel                    ? 1u
 	                       : stage == ShaderType::TessellationControl    ? 2u

@@ -482,6 +482,61 @@ Decoder::Program DecodeFusedProgram(std::span<const uint32_t> front, std::span<c
 
 namespace {
 
+bool DispatchBoundOnly(IR::Value value, std::vector<const IR::Inst*>& visiting) {
+	value = value.Resolve();
+	if (value == IR::Value(true) || IR::IsDispatchBoundTest(value)) return true;
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || visiting.size() > 32u) return false;
+	const auto op = inst->GetOpcode();
+	if (op != IR::ValueOpcode::LogicalAnd && (op != IR::ValueOpcode::Phi || inst->GetType() != IR::Type::U1)) return false;
+	if (std::ranges::find(visiting, inst) != visiting.end()) return true;
+	visiting.push_back(inst);
+	bool bound = true;
+	for (size_t index = 0; bound && index < inst->NumArgs(); ++index) bound = DispatchBoundOnly(inst->Arg(index), visiting);
+	visiting.pop_back();
+	return bound;
+}
+
+void CollectConjunction(IR::Value value, bool& bounded, std::vector<IR::Value>& others) {
+	value = value.Resolve();
+	if (value == IR::Value(true)) return;
+	std::vector<const IR::Inst*> visiting;
+	if (DispatchBoundOnly(value, visiting)) {
+		bounded = true;
+		return;
+	}
+	const auto* inst = value.TryInstruction();
+	if (inst != nullptr && inst->GetOpcode() == IR::ValueOpcode::LogicalAnd) {
+		CollectConjunction(inst->Arg(0), bounded, others);
+		CollectConjunction(inst->Arg(1), bounded, others);
+		return;
+	}
+	others.push_back(value);
+}
+
+bool SelectInsideDispatchBound(IR::Program& program) {
+	if (program.stage != ShaderType::Compute) return false;
+	bool changed = false;
+	for (auto* block: program.blocks) {
+		for (auto it = block->begin(); it != block->end(); ++it) {
+			const auto op = it->GetOpcode();
+			if (op != IR::ValueOpcode::SelectU32 && op != IR::ValueOpcode::SelectF32 && op != IR::ValueOpcode::SelectF64)
+				continue;
+			bool                   bounded = false;
+			std::vector<IR::Value> others;
+			CollectConjunction(it->Arg(0), bounded, others);
+			if (!bounded) continue;
+			auto condition = others.empty() ? IR::Value(true) : others.front();
+			for (size_t index = 1; index < others.size(); ++index) {
+				condition = IR::Value(&*block->PrependNewInst(it, IR::ValueOpcode::LogicalAnd, {condition, others[index]}));
+			}
+			it->SetArg(0, condition);
+			changed = true;
+		}
+	}
+	return changed;
+}
+
 std::mutex                                  g_ray_tracing_programs_mutex;
 std::array<std::unordered_set<uint64_t>, static_cast<size_t>(RayTracingProgramKind::Count)> g_ray_tracing_programs;
 RayTracingPrograms                          g_ray_tracing_counts;
@@ -721,6 +776,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		IR::EliminateDeadCode(ir.blocks);
 	};
 	simplify();
+	if (SelectInsideDispatchBound(ir)) simplify();
 	IR::DiagnoseBarrierUniformity(decoded, cfg, ir, options.input_info);
 	const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
 	IR::ReleaseUndefinedLaneSpills(ir);

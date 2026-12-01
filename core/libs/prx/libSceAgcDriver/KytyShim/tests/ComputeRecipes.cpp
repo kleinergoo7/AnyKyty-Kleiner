@@ -80,7 +80,7 @@ void CheckFormattedBufferAndAsyncGating() {
 	Check(std::ranges::all_of(fallback, [](const ComputeRecipeVariant& v) {
 		      return !v.input.dispatch_thread_dimensions && !v.input.dispatch_indirect_threads;
 	      }),
-	      "a program without recorded recipes gets the plain dispatch mode only");
+	      "a synthesized variant carries no dispatch mode");
 	if (!fallback.empty()) {
 		auto recorded       = fallback.front().specialization;
 		recorded.buffers[0] = {.packed_stride = 4u, .descriptor_format = Prospero::BufferFormat::k32UInt};
@@ -169,23 +169,24 @@ void CheckDonorSignaturesAndRejections() {
 	Check(synthesized.size() == 1u, "accepts only the compatible recorded recipe and rejects incompatible ones");
 	if (synthesized.size() == 1u) {
 		const auto& v = synthesized[0];
-		Check(v.input.dispatch_thread_dimensions && v.input.dispatch_indirect_threads,
-		      "keeps the recorded dispatch mode");
+		Check(!v.input.dispatch_thread_dimensions && !v.input.dispatch_indirect_threads,
+		      "drops the recorded dispatch mode");
 		Check(!v.input.async_compute, "drops the recorded queue");
 		Check((v.specialization.buffers[0].packed_stride & (IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat)) ==
 		              (IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat) &&
 		          v.specialization.buffers[0].descriptor_format == Prospero::BufferFormat::kInvalid,
 		      "normalizes the recorded formatted buffer to the run-time format");
 
-		std::vector<uint32_t> expected_key;
-		auto                  witness_input = base_input;
-		witness_input.dispatch_thread_dimensions = true;
-		witness_input.dispatch_indirect_threads  = true;
-		BuildStageStaticKey(witness_input, expected_key);
-
 		std::vector<uint32_t> synthesized_key;
 		BuildStageStaticKey(v.input, synthesized_key);
-		Check(synthesized_key == expected_key, "synthesized static key matches runtime witness key");
+		for (const auto [dimensions, indirect]: {std::pair {false, false}, std::pair {true, false}, std::pair {true, true}}) {
+			std::vector<uint32_t> expected_key;
+			auto                  witness_input      = base_input;
+			witness_input.dispatch_thread_dimensions = dimensions;
+			witness_input.dispatch_indirect_threads  = indirect;
+			BuildStageStaticKey(witness_input, expected_key);
+			Check(synthesized_key == expected_key, "every dispatch mode has the synthesized static key");
+		}
 
 		PipelineManifest manifest;
 		ManifestModule   entry {};
@@ -194,15 +195,18 @@ void CheckDonorSignaturesAndRejections() {
 		entry.user_data_count = 8u;
 		entry.input           = v.input;
 		entry.specialization  = v.specialization;
+		std::get<ShaderComputeInputInfo>(entry.input).dispatch_thread_dimensions = true;
+		std::get<ShaderComputeInputInfo>(entry.input).dispatch_indirect_threads  = true;
+		entry.push_data_cursor = IR::PushData::NoStart;
 		manifest.modules.push_back(std::move(entry));
 		const auto       bytes = SaveManifest(manifest);
 		PipelineManifest loaded;
 		Check(LoadManifest(bytes, loaded) && loaded.modules.size() == 1u, "manifest round-trip succeeds");
 		if (loaded.modules.size() == 1u) {
 			const auto* loaded_input = std::get_if<ShaderComputeInputInfo>(&loaded.modules[0].input);
-			Check(loaded_input != nullptr && loaded_input->dispatch_thread_dimensions &&
-			          loaded_input->dispatch_indirect_threads,
-			      "manifest round-trip preserves dispatch_thread_dimensions and dispatch_indirect_threads");
+			Check(loaded_input != nullptr && !loaded_input->dispatch_thread_dimensions &&
+			          !loaded_input->dispatch_indirect_threads && loaded.modules[0].push_data_cursor == 0u,
+			      "a recorded dispatch mode and its push data cursor leave the loaded recipe");
 		}
 	}
 }

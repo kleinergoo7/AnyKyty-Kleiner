@@ -5927,8 +5927,7 @@ UniformFillPlan RecognizePatternFill(Program& program, const Decoder::Program& d
 	const auto pattern = std::ranges::find_if(patterns, [&](const Pattern& candidate) {
 		return candidate.code_words == words && candidate.hash == hash;
 	});
-	if (pattern == patterns.end() || (program.wave_size & pattern->wave_size_mask) == 0 ||
-	    cs.dispatch_thread_dimensions != !pattern->bounded) return {};
+	if (pattern == patterns.end() || (program.wave_size & pattern->wave_size_mask) == 0) return {};
 	std::array<Value, 10> userdata;
 	for (auto* block: program.blocks) {
 		for (auto& inst: *block) {
@@ -5965,7 +5964,7 @@ UniformFillPlan RecognizeReplicateFill(Program& program, const Decoder::Program&
 	const auto& cs = *input.compute;
 	if (cs.workgroup_register != 12 || cs.thread_ids_num != 1 || !cs.group_id[0] ||
 	    cs.group_id[1] || cs.group_id[2] || cs.threads_num[0] != 64 || cs.threads_num[1] != 1 ||
-	    cs.threads_num[2] != 1 || cs.dispatch_thread_dimensions)
+	    cs.threads_num[2] != 1)
 		return {};
 	const auto&  last  = decoded.instructions.back();
 	const size_t words = last.pc / sizeof(uint32_t) + last.word_count;

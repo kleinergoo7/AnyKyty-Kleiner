@@ -212,7 +212,7 @@ void PackPushData(const PushPlan& plan, std::span<const uint32_t> user_sgpr, con
 		words[index]    = sgpr < user_sgpr.size() ? user_sgpr[sgpr] : 0u;
 	}
 	if (plan.dispatch_thread != PushData::NoStart) {
-		std::copy(std::begin(dispatch_threads), std::end(dispatch_threads), words + plan.dispatch_thread);
+		std::ranges::transform(dispatch_threads, words + plan.dispatch_thread, ShaderRecompiler::IR::DispatchExtentWord);
 	}
 }
 

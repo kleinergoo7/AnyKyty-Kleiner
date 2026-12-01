@@ -791,11 +791,30 @@ uint32_t EmitGetBuiltin(ValueEmitContext& ctx, IR::Value kind, IR::Value index) 
 }
 
 uint32_t EmitGetDispatchThreadExtent(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto start = ctx.state.program.bindings.dispatch_thread_dword;
+	auto&      state = ctx.state;
+	const auto start = state.program.bindings.dispatch_thread_dword;
 	if (start == IR::PushData::NoStart || !inst.Arg(0).IsImmediate() || inst.Arg(0).U32() >= 3u) {
 		ctx.Fail(inst, "invalid dispatch thread extent");
 	}
-	return EmitShaderDataDwordLoad(ctx.state, start + inst.Arg(0).U32());
+	const auto axis     = inst.Arg(0).U32();
+	const auto u32      = TypeU32(state);
+	const auto marker   = EmitShaderDataDwordLoad(state, start);
+	const auto word     = axis == 0u ? marker : EmitShaderDataDwordLoad(state, start + axis);
+	const auto indirect = Binary(state, spv::OpIEqual, TypeBool(state), marker,
+	                             ConstantU32(state, IR::DispatchExtentAddressMarker));
+	return EmitValueIfElse(
+	    state, indirect, u32,
+	    [&] {
+		    const auto base    = PackU64(state, EmitShaderDataDwordLoad(state, start + 1u),
+		                                 EmitShaderDataDwordLoad(state, start + 2u));
+		    const auto address = Binary(state, spv::OpIAdd, TypeU64(state), base, ConstantU64(state, axis * 4u));
+		    const auto value   = state.builder.AllocateId();
+		    state.builder.AddFunction(spv::OpAtomicLoad, u32, value,
+		                              Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), address),
+		                              ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone));
+		    return value;
+	    },
+	    [&] { return Unary(state, spv::OpNot, u32, word); });
 }
 
 uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {

@@ -392,6 +392,7 @@ private:
 			}
 		}
 		if (require_uniform && !m_active_mask.IsEmpty() && value == m_active_mask) return true;
+		if (IsDispatchBoundTest(value)) return true;
 		auto&      validated = require_uniform ? m_validated_uniform : m_validated_dependencies;
 		const bool cacheable = !require_uniform || m_active_mask.IsEmpty();
 		if (cacheable && validated.contains(inst)) return true;
@@ -933,6 +934,7 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 	}
 	const auto mask = m_masks[context];
 	if (context != 0 && value == mask) return {{Kind::Constant, 1u}, true};
+	if (IsDispatchBoundTest(value)) return {{Kind::Constant, 1u}};
 	const auto* inst = value.TryInstruction();
 	if (inst == nullptr) return {};
 	const auto op = inst->GetOpcode();
@@ -2123,6 +2125,17 @@ bool WalkedActive(const ResourcePlan& plan, uint32_t source) {
 
 bool WalkedImageActive(const ResourcePlan& plan, uint32_t image) {
 	return Scratch(plan)[ActiveOffset(plan) + plan.descriptor_sources.size() + image] != 0u;
+}
+
+bool IsDispatchBoundTest(Value value) {
+	const auto* test = value.Resolve().TryInstruction();
+	if (test == nullptr || test->GetOpcode() != ValueOpcode::ULessThan32) return false;
+	const auto* global = test->Arg(0).Resolve().TryInstruction();
+	const auto* extent = test->Arg(1).Resolve().TryInstruction();
+	return global != nullptr && extent != nullptr && global->GetOpcode() == ValueOpcode::GetBuiltin &&
+	       global->Arg(0).Resolve() == Value(static_cast<uint32_t>(StageInputKind::GlobalInvocationId)) &&
+	       extent->GetOpcode() == ValueOpcode::GetDispatchThreadExtent &&
+	       global->Arg(1).Resolve() == extent->Arg(0).Resolve();
 }
 
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value, RuntimeValueType type) {

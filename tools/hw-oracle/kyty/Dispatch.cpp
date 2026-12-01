@@ -466,9 +466,9 @@ std::vector<std::uint32_t> Device::Run(const Kernel& kernel, const Program& prog
         Require(static_cast<bool>(buffers[index].buffer), "buffer descriptor " + std::to_string(index) + " has no resource");
     }
     if (layout.dispatch_thread_dword != Recompiler::IR::PushData::NoStart) {
-        shader_data[layout.dispatch_thread_dword] = threads;
-        shader_data[layout.dispatch_thread_dword + 1u] = 1u;
-        shader_data[layout.dispatch_thread_dword + 2u] = 1u;
+        shader_data[layout.dispatch_thread_dword] = Recompiler::IR::DispatchExtentWord(threads);
+        shader_data[layout.dispatch_thread_dword + 1u] = Recompiler::IR::DispatchExtentWord(1u);
+        shader_data[layout.dispatch_thread_dword + 2u] = Recompiler::IR::DispatchExtentWord(1u);
     }
     Recompiler::IR::PushData push;
     Require(layout.push_data_start_dword + shader_data.size() <= push.dwords.size(), "the push data overflows");

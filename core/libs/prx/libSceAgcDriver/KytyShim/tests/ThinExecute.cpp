@@ -367,7 +367,8 @@ std::vector<uint32_t> ReferenceShaderData(const IR::CompiledShaderInfo& program,
 	}
 	shader_data.resize(program.bindings.ShaderDataDwords());
 	if (program.bindings.dispatch_thread_dword != IR::PushData::NoStart) {
-		std::copy(std::begin(threads), std::end(threads), shader_data.begin() + program.bindings.dispatch_thread_dword);
+		std::ranges::transform(threads, shader_data.begin() + program.bindings.dispatch_thread_dword,
+		                       IR::DispatchExtentWord);
 	}
 	return shader_data;
 }
