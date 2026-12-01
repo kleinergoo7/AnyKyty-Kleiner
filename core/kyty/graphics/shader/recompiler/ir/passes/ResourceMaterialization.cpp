@@ -3121,10 +3121,20 @@ void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSp
 	if (program.stage != ShaderType::Compute) return;
 	for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
 		auto& buffer = specialization.buffers[i];
-		if (!DirectBufferSlot(program, i, buffer) ||
-		    i >= program.buffer_vector_access.size() || !program.buffer_vector_access[i] ||
-		    (i < program.buffer_feeds_descriptors.size() && program.buffer_feeds_descriptors[i]))
+		if (!DirectBufferSlot(program, i, buffer)) {
+			buffer.zero_stride_oob = false;
+			buffer.scalar_empty    = false;
 			continue;
+		}
+		if (i >= program.buffer_vector_access.size() || !program.buffer_vector_access[i]) {
+			buffer.packed_stride   = 0u;
+			buffer.zero_stride_oob = false;
+			if (!program.info.buffers[i].formatted) {
+				buffer.descriptor_format  = Prospero::BufferFormat::kInvalid;
+				buffer.descriptor_swizzle = DstSel(4, 5, 6, 7);
+			}
+			continue;
+		}
 		const auto has_format = program.info.buffers[i].formatted &&
 		    std::ranges::any_of(program.memory_info, [i](const MemoryInfo& memory) {
 			    return memory.kind == ResourceKind::Buffer && memory.resource == i && memory.formatted && !memory.typed;
