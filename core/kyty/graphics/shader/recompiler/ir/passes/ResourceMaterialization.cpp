@@ -3667,6 +3667,13 @@ bool HasIndirectBuffers(const ResourcePlan& program) {
 	});
 }
 
+bool HasIndirectSamplers(const ResourcePlan& program) {
+	return std::ranges::any_of(program.info.samplers, [&](const SamplerResource& sampler) {
+		const auto* descriptor = sampler.runtime_descriptor ? nullptr : Source(program, sampler.source);
+		return descriptor != nullptr && descriptor->indirect_descriptor && descriptor->indirect_descriptor->sources.empty();
+	});
+}
+
 DescriptorValue RuntimeSamplerCandidate(const SamplerResource& sampler) {
 	constexpr std::array<uint32_t, SamplerResource::RuntimeAddressClasses> clamps {0u, 1u, 2u, 6u};
 	auto key = sampler.runtime_key;

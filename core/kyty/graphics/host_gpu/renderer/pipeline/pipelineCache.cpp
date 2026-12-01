@@ -4557,8 +4557,7 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	const auto        params      = PrepareProgram(regs, input_info);
 #endif
 	SetComputeLdsStorage(input_info);
-	uint32_t push_data_cursor =
-	    input_info.dispatch_indirect_threads ? ShaderRecompiler::IR::PushData::NoStart : 0u;
+	uint32_t push_data_cursor = 0u;
 	const ProgramLockGuard lock(m_program_lock);
 	m_guest_traversal             = guest_traversal;
 	const auto*            module = GetProgram(params, input_info, push_data_cursor);
@@ -4581,8 +4580,7 @@ const ShaderModule* PipelineCache::GetComputeProgramQueued(const HW::ComputeShad
 	const auto params = PrepareProgram(regs, input_info);
 #endif
 	SetComputeLdsStorage(input_info);
-	uint32_t push_data_cursor =
-	    input_info.dispatch_indirect_threads ? ShaderRecompiler::IR::PushData::NoStart : 0u;
+	uint32_t push_data_cursor = 0u;
 	const ProgramLockGuard lock(m_program_lock);
 	m_guest_traversal  = guest_traversal;
 	m_lane_pairs       = lane_pairs;
@@ -4716,8 +4714,7 @@ const ShaderModule* PipelineCache::GetComputeProgramAhead(const HW::ComputeShade
 	const auto params             = PrepareProgram(regs, input_info);
 #endif
 	SetComputeLdsStorage(input_info);
-	uint32_t push_data_cursor =
-	    input_info.dispatch_indirect_threads ? ShaderRecompiler::IR::PushData::NoStart : 0u;
+	uint32_t push_data_cursor = 0u;
 #if defined(ANYPS5_KYTY)
 	if (!t_ahead_unlocked && ProgramLock::Narrow()) {
 		SyncAheadWrites(AheadWritesSequence());

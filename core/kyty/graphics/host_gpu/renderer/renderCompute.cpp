@@ -643,8 +643,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
 		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
-			std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
-			          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
+			ShaderRecompiler::IR::WriteDispatchExtent(&bindings.shader_data[program.bindings.dispatch_thread_dword],
+			                                          input_info.dispatch_threads_num,
+			                                          m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress());
 		}
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheDmaBases(m_context, input_info.stage);
@@ -1038,7 +1039,6 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		return;
 	}
 	const auto& program = input_info.stage.module->info;
-	EXIT_IF(program.bindings.UsesPushData());
 	if (input_info.stage.resources->specialization_reads.empty()) {
 		(void)TryConsumeComputeMetaClear(input_info, buffer);
 	}
@@ -1079,18 +1079,18 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	const auto [args_buffer, args_offset] =
 	    m_context.GetBufferCache().ObtainRange(args_addr, ArgsSize, false);
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
+	auto&                         stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+	const std::array<uint32_t, 8> scratch_init {};
+	constexpr uint32_t            LimitIndex = 4;
+	const auto                    scratch_offset =
+	    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
+	if (const auto dword = program.bindings.dispatch_thread_dword; dword != ShaderRecompiler::IR::PushData::NoStart) {
+		ShaderRecompiler::IR::WriteDispatchExtentAddress(
+		    &bindings.shader_data[dword], stream.BufferDeviceAddress() + scratch_offset + LimitIndex * sizeof(uint32_t));
+	}
 	RebindBuffers(bindings);
 	m_context.GetOcclusionQueries().WriteForReaders();
 	PrepareNativeRayTracing(m_context, buffer.Handle(), cs_regs, bindings);
-	const auto& shader_data = bindings.shader_data_buffer;
-	const bool  thread_limit =
-	    program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart;
-	EXIT_IF(thread_limit && shader_data.buffer == nullptr);
-
-	auto&      stream  = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-	const std::array<uint32_t, 8> scratch_init {};
-	const auto scratch_offset =
-	    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
 
 	auto&      pass      = ThreadPass(m_indirect_thread_pass, m_context);
 	const auto vk_buffer = buffer.Handle();
@@ -1099,9 +1099,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	const vk::DescriptorBufferInfo infos[] {
 	    {args_buffer->Handle(), args_base, args_offset - args_base + ArgsSize},
 	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
-	    thread_limit
-	        ? vk::DescriptorBufferInfo {shader_data.buffer, shader_data.offset, shader_data.range}
-	        : vk::DescriptorBufferInfo {stream.Handle(), scratch_offset, sizeof(scratch_init)},
+	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
 	};
 	IndirectThreadPass::Push push {};
 	push.local_size[0]  = std::max(cs_regs.cs_regs.num_thread_x, 1u);
@@ -1109,7 +1107,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	push.local_size[2]  = std::max(cs_regs.cs_regs.num_thread_z, 1u);
 	push.args_index     = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
 	push.groups_index   = 0;
-	push.limit_index    = thread_limit ? program.bindings.dispatch_thread_dword : 4u;
+	push.limit_index    = LimitIndex;
 	push.shared_groups  = shared_groups;
 	pass.Record(vk_buffer, infos, push, program.shader_hash);
 
@@ -1197,10 +1195,15 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		}
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
+		const auto& program = input_info.stage.module->info;
+		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+			ShaderRecompiler::IR::WriteDispatchExtent(&bindings.shader_data[program.bindings.dispatch_thread_dword],
+			                                          input_info.dispatch_threads_num,
+			                                          m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress());
+		}
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheDmaBases(m_context, input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
-		const auto& program = input_info.stage.module->info;
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
 		                             PrepareSelfSizedBuffers(m_context, input_info.stage);
 		if (!program.info.uses_dma &&

@@ -129,9 +129,7 @@ void CollectComputeInputs(const ShaderComputeInputInfo* compute, ShaderInfo& inf
 	if (compute->thread_ids_num > 0 || compute->tg_size_en) {
 		AddInput(info, StageInputKind::LocalInvocationIndex, 0, 1, "gl_LocalInvocationIndex");
 	}
-	if (compute->dispatch_thread_dimensions) {
-		AddInput(info, StageInputKind::GlobalInvocationId, 0, 3, "gl_GlobalInvocationID");
-	}
+	AddInput(info, StageInputKind::GlobalInvocationId, 0, 3, "gl_GlobalInvocationID");
 }
 
 void AddBuiltinInput(ShaderInfo& info, StageInputKind kind) {

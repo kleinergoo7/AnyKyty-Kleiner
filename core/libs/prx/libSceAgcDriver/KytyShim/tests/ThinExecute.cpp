@@ -347,7 +347,7 @@ IR::CompiledShaderInfo Program(const Layout& layout) {
 	bindings.memory_offset_dword     = static_cast<uint32_t>(layout.registers.size());
 	if (layout.threads) {
 		bindings.dispatch_thread_dword = bindings.memory_offset_dword;
-		bindings.memory_offset_dword += 3u;
+		bindings.memory_offset_dword += IR::DispatchExtentDwords;
 	}
 	if (layout.ray_query) {
 		bindings.ray_query_dword = bindings.memory_offset_dword;
@@ -360,14 +360,17 @@ IR::CompiledShaderInfo Program(const Layout& layout) {
 }
 
 std::vector<uint32_t> ReferenceShaderData(const IR::CompiledShaderInfo& program, const std::vector<uint32_t>& user_data,
-                                          const uint32_t (&threads)[3]) {
+                                          const uint32_t (&threads)[3], uint64_t extent_address) {
 	std::vector<uint32_t> shader_data;
 	for (const auto reg: program.info.user_data_registers) {
 		shader_data.push_back(user_data[reg - program.user_data_base]);
 	}
 	shader_data.resize(program.bindings.ShaderDataDwords());
 	if (program.bindings.dispatch_thread_dword != IR::PushData::NoStart) {
-		std::copy(std::begin(threads), std::end(threads), shader_data.begin() + program.bindings.dispatch_thread_dword);
+		auto* words = shader_data.data() + program.bindings.dispatch_thread_dword;
+		std::ranges::transform(threads, words, IR::DispatchExtentWord);
+		words[IR::DispatchExtentAddressDword]      = static_cast<uint32_t>(extent_address);
+		words[IR::DispatchExtentAddressDword + 1u] = static_cast<uint32_t>(extent_address >> 32u);
 	}
 	return shader_data;
 }
@@ -414,7 +417,8 @@ void PushPacking() {
 			continue;
 		}
 		planned++;
-		const auto reference_data = ReferenceShaderData(program, user_data, threads);
+		plan.extent_address       = (uint64_t {next()} << 32u | next()) & ~uint64_t {3};
+		const auto reference_data = ReferenceShaderData(program, user_data, threads, plan.extent_address);
 		const auto reference      = ReferencePush(program, reference_data);
 		IR::PushData packed;
 		Thin::PackPushData(plan, std::span<const uint32_t> {user_data.data(), sgprs}, threads, packed);

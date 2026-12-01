@@ -332,7 +332,7 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 				value = IR::U32(ir.Emit(IR::ValueOpcode::DppUpdateU32, {value, old, ir.GetExec()},
 				                        DppFlags(operand)));
 			} else {
-				value = ir.Select(ir.GetExec(), value, old);
+				value = IR::U32(ir.Emit(IR::ValueOpcode::SelectU32, {ir.GetExec(), value, old}, IR::ExecMaskedWrite));
 			}
 			ir.SetVectorReg(reg, value);
 			break;
@@ -1168,8 +1168,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                                  IR::U32(IR::Value(total_threads)));
 			}
 		}
-		if (options.stage == ShaderType::Compute &&
-		    options.input_info.compute->dispatch_thread_dimensions) {
+		if (options.stage == ShaderType::Compute) {
 			for (uint32_t axis = 0; axis < 3u; axis++) {
 				const auto extent = IR::U32(entry_ir.Emit(
 				    IR::ValueOpcode::GetDispatchThreadExtent, {IR::Value(axis)}));

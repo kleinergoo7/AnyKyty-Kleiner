@@ -149,6 +149,7 @@ struct PushPlan {
 	uint32_t                                                    dwords          = 0;
 	uint32_t                                                    dispatch_thread = ShaderRecompiler::IR::PushData::NoStart;
 	uint32_t                                                    count           = 0;
+	uint64_t                                                    extent_address  = 0;
 	std::array<uint8_t, ShaderRecompiler::IR::PushData::DwordCount> sgprs {};
 };
 

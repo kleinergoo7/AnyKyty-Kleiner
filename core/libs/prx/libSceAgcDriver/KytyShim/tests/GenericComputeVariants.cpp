@@ -61,8 +61,9 @@ void CheckComputeQueueKeys() {
 	regs.cs_regs.data_addr = reinterpret_cast<uintptr_t>(code.data());
 	const auto key = [&](bool async, bool indirect) {
 		ShaderComputeInputInfo input {};
-		input.async_compute = async;
-		input.dispatch_indirect_threads = indirect;
+		input.async_compute              = async;
+		input.dispatch_thread_dimensions = indirect;
+		input.dispatch_indirect_threads  = indirect;
 		PrepareProgram(regs, input);
 		std::vector<uint32_t> words;
 		BuildStageStaticKey(input, words);
@@ -73,7 +74,7 @@ void CheckComputeQueueKeys() {
 		ShaderMapUserData(regs.cs_regs.data_addr, {.type = Prospero::ShaderBinaryType::kCs,
 		                                          .code_size_bytes = sizeof(code)});
 		Check(key(false, false) == key(true, false), "the compute queue stays out of the program key");
-		Check(key(false, false) != key(false, true), "indirect dispatch keeps its own program key");
+		Check(key(false, false) == key(false, true), "the dispatch mode stays out of the program key");
 	}
 }
 

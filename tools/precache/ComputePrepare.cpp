@@ -33,11 +33,9 @@ ShaderComputeInputInfo ComputeHeaderInput(const ComputeHeader& header) {
 }
 
 bool SameComputeHeader(const ShaderComputeInputInfo& recorded, const ShaderComputeInputInfo& header) {
-	auto shape                       = recorded;
-	shape.host_subgroup_size         = header.host_subgroup_size;
-	shape.async_compute              = header.async_compute;
-	shape.dispatch_thread_dimensions = header.dispatch_thread_dimensions;
-	shape.dispatch_indirect_threads  = header.dispatch_indirect_threads;
+	auto shape               = recorded;
+	shape.host_subgroup_size = header.host_subgroup_size;
+	shape.async_compute      = header.async_compute;
 	std::vector<uint32_t> left;
 	std::vector<uint32_t> right;
 	BuildStageStaticKey(shape, left);
@@ -58,7 +56,9 @@ PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint3
 	options.input_info.compute = &info;
 	const auto source = ShaderRecompiler::PrepareShaderSource(code, options);
 	if (source.HasCalls() || source.unsupported_call_pc != UINT32_MAX || source.decoded.has_swap_pc) {
-		prepared.refusal = "calls";
+		prepared.refusal = source.expand_calls ? "calls:memory-target"
+		                   : source.calls.empty() ? "calls:unresolved-target"
+		                                          : "calls:user-data-target";
 		return prepared;
 	}
 	for (const auto& inst: source.decoded.instructions) {
@@ -69,11 +69,18 @@ PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint3
 	struct Group {
 		bool                        runtime_buffers  = false;
 		bool                        runtime_samplers = false;
-		bool                        dimensions       = false;
-		bool                        indirect_threads = false;
+		bool                        from_records     = false;
 		std::vector<ManifestModule> records;
 	};
 	std::vector<Group> groups;
+	const auto add_group = [&](bool runtime_buffers, bool runtime_samplers) {
+		const auto found = std::ranges::find_if(groups, [&](const Group& group) {
+			return group.runtime_buffers == runtime_buffers && group.runtime_samplers == runtime_samplers;
+		});
+		if (found != groups.end()) return found;
+		groups.push_back({.runtime_buffers = runtime_buffers, .runtime_samplers = runtime_samplers});
+		return std::prev(groups.end());
+	};
 	for (const auto& record: recorded) {
 		const auto* input = std::get_if<ShaderComputeInputInfo>(&record.input);
 		if (record.stage != ShaderType::Compute || input == nullptr || record.code_hash != hash || record.back_hash != 0 ||
@@ -81,50 +88,43 @@ PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint3
 		    record.user_data_count != user_data.size() || !SameComputeHeader(*input, info)) {
 			continue;
 		}
-		auto found = std::ranges::find_if(groups, [&](const Group& group) {
-			return group.runtime_buffers == record.runtime_buffers && group.runtime_samplers == record.runtime_samplers &&
-			       group.dimensions == input->dispatch_thread_dimensions &&
-			       group.indirect_threads == input->dispatch_indirect_threads;
-		});
-		if (found == groups.end()) {
-			groups.push_back({.runtime_buffers  = record.runtime_buffers,
-			                  .runtime_samplers = record.runtime_samplers,
-			                  .dimensions       = input->dispatch_thread_dimensions,
-			                  .indirect_threads = input->dispatch_indirect_threads});
-			found = std::prev(groups.end());
-		}
-		found->records.push_back(record);
+		const auto group    = add_group(record.runtime_buffers, record.runtime_samplers);
+		group->from_records = true;
+		group->records.push_back(record);
 	}
-	const bool from_records = !groups.empty();
-	if (!from_records) groups.emplace_back();
+	if (groups.empty()) groups.emplace_back();
+	info.dispatch_thread_dimensions = false;
+	info.dispatch_indirect_threads  = false;
+	info.async_compute              = false;
 	std::unordered_set<uint64_t> identities;
 	for (size_t index = 0; index < groups.size(); ++index) {
-		const auto group                = groups[index];
-		info.dispatch_thread_dimensions = group.dimensions;
-		info.dispatch_indirect_threads  = group.indirect_threads;
-		info.async_compute              = false;
+		const auto group                    = groups[index];
 		options.runtime_buffer_descriptors  = group.runtime_buffers;
 		options.runtime_sampler_descriptors = group.runtime_samplers;
 		std::vector<ComputeRecipeVariant> variants;
-		if (!Common::Fallback::Run("incompatible compute dispatch mode", "PrepareComputeModules", hash, index, true, [&] {
+		bool                              indirect_buffers  = false;
+		bool                              indirect_samplers = false;
+		if (!Common::Fallback::Run("incompatible compute descriptor mode", "PrepareComputeModules", hash, index, true, [&] {
 			    const auto translated = ShaderRecompiler::TranslateProgram(source.decoded, options);
 			    const auto plan       = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+			    indirect_buffers      = ShaderRecompiler::IR::HasIndirectBuffers(plan);
+			    indirect_samplers     = ShaderRecompiler::IR::HasIndirectSamplers(plan);
 			    variants              = SynthesizeComputeVariants(info, translated.program, plan, group.records);
 		    })) {
-			const bool sampler_stop = ShaderRecompiler::IR::TakeRuntimeSamplerStop();
-			if (!from_records && sampler_stop && !group.runtime_samplers) {
-				auto retry             = group;
-				retry.runtime_samplers = true;
-				groups.push_back(std::move(retry));
+			if (ShaderRecompiler::IR::TakeRuntimeSamplerStop() && !group.runtime_samplers) {
+				add_group(group.runtime_buffers, true);
 			}
 			prepared.refusal = "translation";
 			continue;
 		}
+		static_cast<void>(ShaderRecompiler::IR::TakeRuntimeSamplerStop());
+		if (indirect_buffers && !group.runtime_buffers) add_group(true, group.runtime_samplers);
+		if (indirect_samplers && !group.runtime_samplers) add_group(group.runtime_buffers, true);
 		for (auto& variant: variants) {
 			ManifestModule module {.stage            = ShaderType::Compute,
 			                       .code_hash        = hash,
 			                       .user_data_count  = static_cast<uint32_t>(user_data.size()),
-			                       .push_data_cursor = group.indirect_threads ? ShaderRecompiler::IR::PushData::NoStart : 0u,
+			                       .push_data_cursor = 0u,
 			                       .runtime_buffers  = group.runtime_buffers,
 			                       .runtime_samplers = group.runtime_samplers,
 			                       .input            = variant.input,
@@ -133,7 +133,7 @@ PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint3
 			BuildStageStaticKey(variant.input, state);
 			if (!identities.insert(ManifestModuleIdentity(module, state)).second) continue;
 			prepared.modules.push_back(std::move(module));
-			prepared.recorded.push_back(from_records ? 1u : 0u);
+			prepared.recorded.push_back(group.from_records ? 1u : 0u);
 		}
 	}
 	if (!prepared.modules.empty()) prepared.refusal.clear();

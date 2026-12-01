@@ -214,9 +214,12 @@ HostBuffer CreateHostBuffer(const Gpu& gpu, uint64_t bytes,
 	for (uint32_t type = 0; type < gpu.memory.memoryTypeCount && !result.memory; type++) {
 		if ((needs.memoryTypeBits >> type & 1u) == 0u || (gpu.memory.memoryTypes[type].propertyFlags & flags) != flags)
 			continue;
+		vk::MemoryAllocateFlagsInfo addressable;
+		addressable.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
 		vk::MemoryAllocateInfo allocate;
 		allocate.allocationSize  = needs.size;
 		allocate.memoryTypeIndex = type;
+		if (usage & vk::BufferUsageFlagBits::eShaderDeviceAddress) allocate.pNext = &addressable;
 		result.memory            = Checked(gpu.device.allocateMemory(allocate), "memory allocation");
 	}
 	Require(static_cast<bool>(result.memory), "the device has no host-visible memory for a buffer");
@@ -431,6 +434,10 @@ struct Dispatch {
 	bool*                              refused        = nullptr;
 	bool*                              runtime_read   = nullptr;
 	bool                               specialize_buffers = false;
+	bool                               thread_dimensions  = false;
+	bool                               indirect_threads   = false;
+	uint32_t                           extent             = 0;
+	std::vector<uint32_t>*             spirv              = nullptr;
 };
 
 struct ClassTexture {
@@ -481,6 +488,8 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	compute.wave_size          = dispatch.wave_size;
 	compute.host_subgroup_size = HostSubgroup;
 	compute.thread_ids_num     = 1;
+	compute.dispatch_thread_dimensions = dispatch.thread_dimensions;
+	compute.dispatch_indirect_threads  = dispatch.indirect_threads;
 	Recompiler::CompileOptions options;
 	options.stage                 = ShaderType::Compute;
 	options.wave_size             = dispatch.wave_size;
@@ -553,6 +562,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	}
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
 	RequireValid(compiled.spirv, what);
+	if (dispatch.spirv != nullptr) *dispatch.spirv = compiled.spirv;
 	const auto info = std::move(compiled.program).TakeCompiledInfo();
 	const auto subgroup32 = ComputeSubgroup32(gpu, dispatch.threads);
 	if (dispatch.cube_array) Require(lane_local, what + ": the shader needs a host subgroup of 32");
@@ -592,10 +602,20 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	}
 	Require(Recompiler::IR::WriteSnapshotWords(layout, info.info.buffers, snapshot, shader_data),
 	        what + ": the snapshot has no bank word for an image");
+	HostBuffer extent_buffer;
 	if (layout.dispatch_thread_dword != Recompiler::IR::PushData::NoStart) {
-		shader_data[layout.dispatch_thread_dword]      = dispatch.threads;
-		shader_data[layout.dispatch_thread_dword + 1u] = 1u;
-		shader_data[layout.dispatch_thread_dword + 2u] = 1u;
+		auto* words   = shader_data.data() + layout.dispatch_thread_dword;
+		extent_buffer = CreateHostBuffer(gpu, 16u, vk::BufferUsageFlagBits::eStorageBuffer |
+		                                               vk::BufferUsageFlagBits::eShaderDeviceAddress);
+		const std::array<uint32_t, 4> extent {dispatch.indirect_threads ? dispatch.extent : 0u, 1u, 1u, 0u};
+		std::memcpy(extent_buffer.mapped, extent.data(), sizeof(extent));
+		vk::BufferDeviceAddressInfo address_info;
+		address_info.buffer    = extent_buffer.buffer;
+		const uint64_t address = gpu.device.getBufferAddress(address_info);
+		const uint32_t direct[3] {dispatch.thread_dimensions ? dispatch.extent : 0u, dispatch.thread_dimensions ? 1u : 0u,
+		                          dispatch.thread_dimensions ? 1u : 0u};
+		if (dispatch.indirect_threads) Recompiler::IR::WriteDispatchExtentAddress(words, address);
+		else Recompiler::IR::WriteDispatchExtent(words, direct, address);
 	}
 	Recompiler::IR::PushData push;
 	if (layout.UsesPushData()) {
@@ -885,6 +905,7 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		gpu.device.destroyImage(made.image);
 		gpu.device.freeMemory(made.memory);
 	}
+	if (extent_buffer.buffer) DestroyHostBuffer(gpu, extent_buffer);
 	if (storage) {
 		const auto* bytes = static_cast<const uint8_t*>(readback.mapped);
 		dispatch.image_texels->assign(bytes, bytes + uint64_t {storage->width} * storage->height);
@@ -1004,6 +1025,43 @@ void SumOfAbsoluteDifferences(const Gpu& gpu) {
 			CheckResult(Test, Names[j], tid, in, g_output[tid * Results + j], expected[j]);
 		}
 	}
+}
+
+void DispatchModesShareOneModule(const Gpu& gpu) {
+	constexpr const char* Test = "dispatch modes";
+	struct Mode {
+		const char* name;
+		bool        dimensions;
+		bool        indirect;
+		uint32_t    extent;
+	};
+	constexpr std::array modes {Mode {"direct", false, false, Threads}, Mode {"thread dimensions", true, false, 37u},
+	                            Mode {"indirect thread dimensions", true, true, 21u}};
+	std::array<std::vector<uint32_t>, modes.size()> spirv;
+	FillInput(0x9e3779b97f4a7c15ull, SadEdges, true);
+	for (size_t index = 0; index < modes.size(); ++index) {
+		const auto& mode = modes[index];
+		g_output.fill(0xdeadbeefu);
+		Dispatch dispatch;
+		dispatch.name              = mode.name;
+		dispatch.code              = SadCode;
+		dispatch.threads           = Threads;
+		dispatch.user_data         = TwoBuffers(BufferDescriptor(g_input.data(), Threads * Inputs, 4u, StrideWord3),
+		                                        BufferDescriptor(g_output.data(), Threads * Results, 4u, StrideWord3));
+		dispatch.thread_dimensions = mode.dimensions;
+		dispatch.indirect_threads  = mode.indirect;
+		dispatch.extent            = mode.extent;
+		dispatch.spirv             = &spirv[index];
+		if (!Run(gpu, dispatch)) return;
+		for (uint32_t tid = 0; tid < Threads; ++tid) {
+			const auto*    in       = &g_input[tid * Inputs];
+			const uint32_t expected = tid < mode.extent ? Sad(in[0], in[1], 8u, false) + in[2] : 0xdeadbeefu;
+			CheckResult(Test, mode.name, tid, in, g_output[tid * Results], expected);
+		}
+	}
+	Check(spirv[0] == spirv[1] && spirv[0] == spirv[2], std::string(Test) + ": the three modes compile to different modules");
+	std::printf("%s: one module of %zu words ran %u, %u and %u threads\n", Test, spirv[0].size(), modes[0].extent,
+	            modes[1].extent, modes[2].extent);
 }
 
 constexpr uint32_t LerpLiteral = 0x01fe01feu;
@@ -3438,6 +3496,8 @@ int main(int argc, char** argv) {
 		RuntimeFormatStores(*gpu);
 		RuntimeFormatLoads16(*gpu);
 		RuntimeSwizzledAddressing(*gpu);
+	} else if (test == "dispatch-modes") {
+		DispatchModesShareOneModule(*gpu);
 	} else if (test == "direct-image-banks") {
 		DirectImageBanks(*gpu);
 	} else if (test == "runtime-image-tables") {

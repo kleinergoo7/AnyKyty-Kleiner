@@ -106,6 +106,42 @@ Built BuildKey(const ManifestModule& module, std::span<const uint32_t> code, boo
 	return out;
 }
 
+struct DescriptorNeeds {
+	bool buffers  = true;
+	bool samplers = true;
+};
+
+DescriptorNeeds RuntimeDescriptorNeeds(const ManifestModule& module, std::span<const uint32_t> code) {
+	DescriptorNeeds needs;
+	auto            plain  = module;
+	plain.runtime_buffers  = false;
+	plain.runtime_samplers = false;
+	auto input              = std::get<ShaderComputeInputInfo>(plain.input);
+	input.host_subgroup_size = 32;
+	const std::vector<uint32_t> user_data(plain.user_data_count);
+	Recompiler::CompileOptions options;
+	options.wave_size          = input.wave_size;
+	options.shader_hash        = plain.ProgramHash();
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &input;
+	std::string refusal;
+	bool        translated_plan = false;
+	const bool  ran = Common::Fallback::Run("prepare coverage translation failed", "PrepareCoverage", plain.ProgramHash(), 1, true, [&] {
+		    auto source = PrepareManifestShader(plain, code, options, refusal);
+		    if (!source) return;
+		    auto translated = Recompiler::TranslateProgram(source->linked ? source->linked->decoded : source->decoded, options);
+		    const auto plan = IR::ExtractResourcePlan(translated.program);
+		    needs.buffers   = IR::HasIndirectBuffers(plan);
+		    needs.samplers  = IR::HasIndirectSamplers(plan);
+		    translated_plan = true;
+	    });
+	const bool sampler_stop = IR::TakeRuntimeSamplerStop();
+	if (!ran || !translated_plan) return {.buffers = true, .samplers = true};
+	needs.samplers = needs.samplers || sampler_stop;
+	return needs;
+}
+
 struct Keyed {
 	ManifestModule module;
 	uint64_t       identity = 0;
@@ -344,14 +380,20 @@ struct Coverage {
 				if (list) tally.lines.push_back(fmt::format("miss {:016x} {}", hash, reason));
 				continue;
 			}
-			const auto built = BuildKey(record, text->second, runtime_stride);
+			auto requested = record;
+			if (requested.runtime_buffers || requested.runtime_samplers) {
+				const auto needs           = RuntimeDescriptorNeeds(record, text->second);
+				requested.runtime_buffers  = requested.runtime_buffers && needs.buffers;
+				requested.runtime_samplers = requested.runtime_samplers && needs.samplers;
+			}
+			const auto built = BuildKey(requested, text->second, runtime_stride);
 			if (!built.ok) {
 				reason = "record-" + built.refusal;
 				++tally.misses[reason];
-				if (list) tally.lines.push_back(fmt::format("miss {:016x} {}", hash, reason));
+				if (list) tally.lines.push_back(fmt::format("miss {:016x} {} {}", hash, reason, Text(requested)));
 				continue;
 			}
-			const auto wanted = KeyOf(record, built.specialization);
+			const auto wanted = KeyOf(requested, built.specialization);
 			tally.record_keys.insert(wanted.identity);
 			const auto found = by_identity.find(wanted.identity);
 			if (found != by_identity.end()) {
@@ -361,7 +403,7 @@ struct Coverage {
 				used[found->second] = 1u;
 				continue;
 			}
-			reason = MissReason(record, wanted, keyed);
+			reason = MissReason(requested, wanted, keyed);
 			++tally.misses[reason];
 			if (list) {
 				tally.lines.push_back(fmt::format("miss {:016x} {} {}", hash, reason, Text(wanted.module)));

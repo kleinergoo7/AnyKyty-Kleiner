@@ -1248,10 +1248,13 @@ void NormalizeManifestInput(ManifestModule& module) {
 	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&module.input)) {
 		pixel->stage = {};
 	} else {
-		auto& compute              = std::get<ShaderComputeInputInfo>(module.input);
-		compute.host_subgroup_size = 0;
-		compute.async_compute      = false;
-		compute.lds_storage        = false;
+		auto& compute                      = std::get<ShaderComputeInputInfo>(module.input);
+		compute.host_subgroup_size         = 0;
+		compute.async_compute              = false;
+		compute.lds_storage                = false;
+		compute.dispatch_thread_dimensions = false;
+		compute.dispatch_indirect_threads  = false;
+		module.push_data_cursor            = 0;
 		std::ranges::fill(compute.dispatch_threads_num, 0u);
 		std::ranges::fill(compute.workgroup_counts, 0u);
 		compute.indirect_args_address = 0;
@@ -1508,9 +1511,7 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, shape);
 		ShaderRecompiler::IR::ReadStridesAtRunTime(plan, shape);
 		const bool duplicate = std::ranges::any_of(variants, [&](const ComputeRecipeVariant& existing) {
-			return existing.input.dispatch_thread_dimensions == input.dispatch_thread_dimensions &&
-			       existing.input.dispatch_indirect_threads == input.dispatch_indirect_threads &&
-			       existing.specialization == shape;
+			return existing.specialization == shape;
 		});
 		if (!duplicate) {
 			variants.push_back({.input = input, .specialization = std::move(shape)});
@@ -1543,10 +1544,8 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		    !roots_fit(shape.buffers, plan.info.buffers, ShaderRecompiler::IR::BufferResource::NoIndirectBuffer, none)) {
 			continue;
 		}
-		auto input                       = base_input;
-		input.dispatch_thread_dimensions = sample_input->dispatch_thread_dimensions;
-		input.dispatch_indirect_threads  = sample_input->dispatch_indirect_threads;
-		input.async_compute              = false;
+		auto input          = base_input;
+		input.async_compute = false;
 		add_variant(input, shape);
 	}
 	if (!variants.empty()) {

@@ -30,6 +30,18 @@ namespace {
 constexpr uint32_t SamplerBorderClampMask    = (1u << 2u) | (1u << 5u) | (1u << 8u);
 constexpr uint32_t SamplerDword3ReservedMask = 0x3ffff000u;
 
+Value WithoutDispatchBound(Value value, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (IsDispatchBoundTest(value)) return Value(true);
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || inst->GetOpcode() != ValueOpcode::LogicalAnd || depth > 16u) return value;
+	const auto left  = WithoutDispatchBound(inst->Arg(0), depth + 1u);
+	const auto right = WithoutDispatchBound(inst->Arg(1), depth + 1u);
+	if (left == Value(true)) return right;
+	if (right == Value(true)) return left;
+	return value;
+}
+
 std::vector<Value> PhiWeb(Value value) {
 	std::vector<Value> web;
 	std::unordered_set<const Inst*> seen;
@@ -1673,7 +1685,7 @@ private:
 
 	Value SimplifyGuard(Value guard) const {
 		const auto invariant = ResolveInvariantPhi(m_program, guard);
-		return (invariant.IsEmpty() ? guard : invariant).Resolve();
+		return WithoutDispatchBound(invariant.IsEmpty() ? guard : invariant);
 	}
 
 	bool Implies(Value guard, Value required, bool allow_phi = true) const {
@@ -5927,8 +5939,7 @@ UniformFillPlan RecognizePatternFill(Program& program, const Decoder::Program& d
 	const auto pattern = std::ranges::find_if(patterns, [&](const Pattern& candidate) {
 		return candidate.code_words == words && candidate.hash == hash;
 	});
-	if (pattern == patterns.end() || (program.wave_size & pattern->wave_size_mask) == 0 ||
-	    cs.dispatch_thread_dimensions != !pattern->bounded) return {};
+	if (pattern == patterns.end() || (program.wave_size & pattern->wave_size_mask) == 0) return {};
 	std::array<Value, 10> userdata;
 	for (auto* block: program.blocks) {
 		for (auto& inst: *block) {
@@ -5965,7 +5976,7 @@ UniformFillPlan RecognizeReplicateFill(Program& program, const Decoder::Program&
 	const auto& cs = *input.compute;
 	if (cs.workgroup_register != 12 || cs.thread_ids_num != 1 || !cs.group_id[0] ||
 	    cs.group_id[1] || cs.group_id[2] || cs.threads_num[0] != 64 || cs.threads_num[1] != 1 ||
-	    cs.threads_num[2] != 1 || cs.dispatch_thread_dimensions)
+	    cs.threads_num[2] != 1)
 		return {};
 	const auto&  last  = decoded.instructions.back();
 	const size_t words = last.pc / sizeof(uint32_t) + last.word_count;

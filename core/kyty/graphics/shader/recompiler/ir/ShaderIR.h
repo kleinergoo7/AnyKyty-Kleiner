@@ -537,6 +537,27 @@ struct PushData {
 static_assert(sizeof(PushData) == 128);
 constexpr uint32_t NativePushConstantSize = sizeof(PushData);
 
+constexpr uint64_t ExecMaskedWrite             = uint64_t {1} << 61u;
+constexpr uint32_t DispatchExtentAddressMarker = UINT32_MAX;
+constexpr uint32_t DispatchExtentAddressDword  = 3u;
+constexpr uint32_t DispatchExtentDwords        = 5u;
+[[nodiscard]] constexpr uint32_t DispatchExtentWord(uint32_t threads) {
+	return threads == 0u ? 0u : ~threads;
+}
+constexpr void WriteDispatchExtent(uint32_t* words, const uint32_t (&threads)[3], uint64_t readable_address) {
+	for (uint32_t axis = 0; axis < 3u; ++axis) words[axis] = DispatchExtentWord(threads[axis]);
+	words[DispatchExtentAddressDword]      = static_cast<uint32_t>(readable_address);
+	words[DispatchExtentAddressDword + 1u] = static_cast<uint32_t>(readable_address >> 32u);
+}
+constexpr void WriteDispatchExtentAddress(uint32_t* words, uint64_t extent_address) {
+	words[0]                               = DispatchExtentAddressMarker;
+	words[1]                               = 0u;
+	words[2]                               = 0u;
+	words[DispatchExtentAddressDword]      = static_cast<uint32_t>(extent_address);
+	words[DispatchExtentAddressDword + 1u] = static_cast<uint32_t>(extent_address >> 32u);
+}
+[[nodiscard]] bool IsDispatchBoundTest(Value value);
+
 [[nodiscard]] constexpr uint32_t NativeBinding(ShaderType stage, DescriptorBindingKind kind) {
 	const uint32_t group = stage == ShaderType::Pixel                    ? 1u
 	                       : stage == ShaderType::TessellationControl    ? 2u
