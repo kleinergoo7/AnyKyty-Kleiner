@@ -282,12 +282,17 @@ struct Synthetics {
 	Synthetics(const Synthetics&)            = delete;
 	Synthetics& operator=(const Synthetics&) = delete;
 
-	vk::Result Create(vk::PipelineCache cache, uint32_t index, bool lookup) const {
+	vk::Result Create(vk::PipelineCache cache, uint32_t index, bool lookup, bool renderer = false) const {
 		vk::ComputePipelineCreateInfo info {
 		    .stage  = {.stage = vk::ShaderStageFlagBits::eCompute, .module = modules[index], .pName = "main"},
 		    .layout = layout};
 		if (lookup) info.flags = vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 		vk::Pipeline pipeline;
+		if (renderer) {
+			const auto result = MemoryTelemetry::Create(device, cache, info, pipeline);
+			MemoryTelemetry::Destroy(device, pipeline);
+			return result;
+		}
 		const auto   result = device.createComputePipelines(cache, 1, &info, nullptr, &pipeline);
 		if (pipeline) device.destroyPipeline(pipeline, nullptr);
 		return result;
@@ -345,6 +350,7 @@ std::vector<fs::path> Seeds() {
 std::optional<int> GpuRoundTrip(const fs::path& dir) {
 	const auto seeds = Seeds();
 	const auto path  = dir / "driver.bin";
+	const auto renderer_path = dir / "renderer.bin";
 	std::string signature;
 	uint64_t    saved_size = 0;
 	{
@@ -371,6 +377,12 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 			             Seconds(started));
 		}
 		const Synthetics synthetics(device);
+		MemoryTelemetry::OpenRendererPipelineCache(device, first.graphics.GetPhysicalDeviceProperties(),
+		                                          renderer_path, first.graphics.pipeline_cache_lookup_enabled);
+		const auto renderer_result = synthetics.Create({}, 0, false, true);
+		MemoryTelemetry::CloseRendererPipelineCache(device);
+		Check(renderer_result == vk::Result::eSuccess && fs::is_regular_file(renderer_path),
+		      "the uncached renderer pipeline did not save its driver cache");
 		for (uint32_t i = 0; i < Synthetic; i++) {
 			Require(synthetics.Create(cache, i, false) == vk::Result::eSuccess, "a synthetic pipeline did not compile");
 		}
@@ -395,6 +407,11 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 	uint32_t         control        = 0;
 	if (lookup_enabled) {
 		auto empty = CreateCache(device, {});
+		MemoryTelemetry::OpenRendererPipelineCache(device, second.graphics.GetPhysicalDeviceProperties(),
+		                                          renderer_path, lookup_enabled);
+		const auto result = synthetics.Create({}, 0, true, true);
+		MemoryTelemetry::CloseRendererPipelineCache(device);
+		Check(result == vk::Result::eSuccess, "the renderer pipeline did not restore without driver compilation");
 		control    = synthetics.Found(empty);
 		device.destroyPipelineCache(empty, nullptr);
 	}

@@ -1462,6 +1462,10 @@ if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
             $<TARGET_FILE:agc_frame_replay> --rt-stats-cache)
     set_tests_properties(kyty_shim_rt_stats_cache_isolation PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_rt_stats_cache_isolation: ok")
+    add_test(NAME kyty_shim_warmup_release COMMAND kyty_shim_generic_compute_replay_tests
+            $<TARGET_FILE:agc_frame_replay> --warmup-release)
+    set_tests_properties(kyty_shim_warmup_release PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_warmup_release: ok")
 endif()
 add_test_executable(kyty_shim_call_program_replay_tests ${CMAKE_CURRENT_SOURCE_DIR}/CallProgramReplay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
@@ -1664,7 +1668,7 @@ if(WIN32)
             kyty_shim_cross_queue_label_dma_write
             APPEND PROPERTY ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
-        set_property(TEST kyty_shim_prepared_variant_first_use kyty_shim_rt_stats_cache_isolation
+        set_property(TEST kyty_shim_prepared_variant_first_use kyty_shim_rt_stats_cache_isolation kyty_shim_warmup_release
                 kyty_shim_call_program_replay kyty_shim_known_pipeline_first_use
                 APPEND PROPERTY ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")

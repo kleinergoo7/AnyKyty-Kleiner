@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -1409,6 +1410,14 @@ void WindowContext::CreateVulkan() {
 	                                        precache_compat ? "runtime-precache-compat" : "runtime");
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	MemoryTelemetry::CountShaderModules();
+	if (KYTY_BUILD == KYTY_BUILD_RELEASE && graphic_ctx.pipeline_cache_persistent && Config::ShaderCacheEnabled()) {
+		const auto title = PipelineCacheTitleId();
+		if (!title.empty()) {
+			MemoryTelemetry::OpenRendererPipelineCache(
+			    graphic_ctx.device, graphic_ctx.GetPhysicalDeviceProperties(),
+			    PipelineCacheDirectory() / (title + ".renderer.bin"), graphic_ctx.pipeline_cache_lookup_enabled);
+		}
+	}
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1)) {
@@ -1640,6 +1649,7 @@ WindowContext::~WindowContext() {
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
+		MemoryTelemetry::CloseRendererPipelineCache(graphic_ctx.device);
 		graphic_ctx.DestroyAllocator();
 		graphic_ctx.device.destroy(nullptr);
 		graphic_ctx.device = nullptr;

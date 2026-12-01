@@ -3,14 +3,19 @@
 #include "common/assert.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/pipelineInputAudit.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
 
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
+#include <utility>
 
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
@@ -19,6 +24,77 @@ namespace Libs::Graphics {
 namespace MemoryTelemetry {
 
 namespace {
+struct RendererPipelineCache {
+	vk::PipelineCache     cache;
+	std::filesystem::path path;
+	std::string           signature;
+	bool                  lookup = false;
+};
+
+std::mutex g_renderer_cache_mutex;
+std::unordered_map<VkDevice, RendererPipelineCache> g_renderer_caches;
+
+bool PipelineAuditEnabled();
+
+void SaveRendererPipelineCache(vk::Device device, const RendererPipelineCache& cache) {
+	static std::mutex save_mutex;
+	const std::scoped_lock lock(save_mutex);
+	size_t size = 0;
+	if (device.getPipelineCacheData(cache.cache, &size, nullptr) != vk::Result::eSuccess || size == 0) return;
+	std::unique_ptr<uint8_t[]> bytes(new (std::nothrow) uint8_t[size]);
+	if (!bytes) return;
+	if (device.getPipelineCacheData(cache.cache, &size, bytes.get()) != vk::Result::eSuccess || size == 0) return;
+	std::error_code error;
+	if (!cache.path.parent_path().empty()) std::filesystem::create_directories(cache.path.parent_path(), error);
+	if (!error) {
+		const auto result = DriverCacheFile::Write(cache.path, cache.signature, {bytes.get(), size});
+		if (result != DriverCacheFile::WriteResult::Written) {
+			std::fprintf(stderr, "Vulkan renderer pipeline cache: could not save %zu bytes\n", size);
+		}
+	}
+}
+
+template <class Info>
+vk::Result CreateRendererPipeline(vk::Device device, vk::PipelineCache cache, const Info& info,
+                                   vk::Pipeline& handle, uint64_t identity, const char* kind, auto&& create) {
+	if (cache) return create(cache, info);
+	for (auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next != nullptr; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR ||
+		    next->sType == VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR) return create(cache, info);
+	}
+
+	std::unique_lock lock(g_renderer_cache_mutex);
+	const auto found = g_renderer_caches.find(static_cast<VkDevice>(device));
+	if (found == g_renderer_caches.end()) {
+		lock.unlock();
+		return create(cache, info);
+	}
+	const RendererPipelineCache renderer = found->second;
+	lock.unlock();
+	constexpr auto no_compile = vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+	if (info.flags & no_compile) return create(renderer.cache, info);
+	auto probe = info;
+	probe.flags |= no_compile;
+	const auto result = renderer.lookup ? create(renderer.cache, probe) : vk::Result::eErrorFeatureNotPresent;
+	const bool hit = result == vk::Result::eSuccess && handle;
+	const bool needs_compile = result == vk::Result::ePipelineCompileRequired;
+	if (PipelineAuditEnabled()) {
+		const auto timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+		    std::chrono::steady_clock::now().time_since_epoch()).count();
+		std::fprintf(stderr,
+		             "[kyty-driver-pipeline] kind=%s variant=%016llx mode=create event=%s result=%s source=auxiliary monotonic_ns=%lld\n",
+		             kind, static_cast<unsigned long long>(identity),
+		             hit ? "no_compile" : needs_compile ? "compile_required" : "unverified",
+		             hit ? "Success" : needs_compile ? "PipelineCompileRequired" : "ProbeFailed",
+		             static_cast<long long>(timestamp));
+	}
+	if (hit || result == vk::Result::eErrorDeviceLost) return result;
+	if (handle) device.destroyPipeline(std::exchange(handle, {}), nullptr);
+	const auto compiled = create(renderer.cache, info);
+	if (renderer.cache && compiled == vk::Result::eSuccess && handle) SaveRendererPipelineCache(device, renderer);
+	return compiled;
+}
+
 bool PipelineAuditEnabled() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_PIPELINE_COMPILE_AUDIT");
@@ -49,14 +125,19 @@ vk::Result Create(vk::Device device, const vk::PipelineCacheCreateInfo& info, vk
 }
 
 vk::Result Create(vk::Device device, vk::PipelineCache cache, const vk::GraphicsPipelineCreateInfo& info, vk::Pipeline& handle) {
-	const auto result = device.createGraphicsPipelines(cache, 1, &info, nullptr, &handle);
+	const auto result = CreateRendererPipeline(device, cache, info, handle, 0, "aux_graphics",
+	    [&](vk::PipelineCache selected, const auto& candidate) { return device.createGraphicsPipelines(selected, 1, &candidate, nullptr, &handle); });
 	if (result == vk::Result::eSuccess) live_objects<vk::Pipeline>.fetch_add(1, std::memory_order_relaxed);
 	return result;
 }
 
 vk::Result Create(vk::Device device, vk::PipelineCache cache, const vk::ComputePipelineCreateInfo& info, vk::Pipeline& handle) {
-	const auto result = PipelineAuditEnabled() ? CreateAuditedCompute(device, cache, info, handle)
-	                                           : device.createComputePipelines(cache, 1, &info, nullptr, &handle);
+	const auto result = PipelineAuditEnabled()
+	    ? CreateAuditedCompute(device, cache, info, handle)
+	    : CreateRendererPipeline(device, cache, info, handle, 0, "aux_compute",
+	        [&](vk::PipelineCache selected, const auto& candidate) {
+		        return device.createComputePipelines(selected, 1, &candidate, nullptr, &handle);
+	        });
 	if (result == vk::Result::eSuccess) live_objects<vk::Pipeline>.fetch_add(1, std::memory_order_relaxed);
 	return result;
 }
@@ -207,7 +288,8 @@ vk::Result CreateAuditedCompute(vk::Device device, vk::PipelineCache cache,
 	}
 	auto audited = info;
 	if (!has_feedback) audited.pNext = &feedback_info;
-	const auto result = device.createComputePipelines(cache, 1, &audited, nullptr, &handle);
+	const auto result = CreateRendererPipeline(device, cache, audited, handle, spirv.value_or(0), "aux_compute",
+	    [&](vk::PipelineCache selected, const auto& candidate) { return device.createComputePipelines(selected, 1, &candidate, nullptr, &handle); });
 	const bool feedback_valid = result == vk::Result::eSuccess && feedback != nullptr &&
 	                            (feedback->flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT) != 0;
 	std::fprintf(stderr,
@@ -226,6 +308,37 @@ vk::Result CreateAuditedCompute(vk::Device device, vk::PipelineCache cache,
 	return result;
 }
 
+}
+
+void OpenRendererPipelineCache(vk::Device device, const vk::PhysicalDeviceProperties& properties,
+                               const std::filesystem::path& path, bool pipeline_cache_lookup) {
+	auto signature = fmt::format("KytyRenderer1:{:08x}:{:08x}:{:08x}:", properties.vendorID, properties.deviceID,
+	                             properties.driverVersion);
+	for (const auto byte: properties.pipelineCacheUUID) signature += fmt::format("{:02x}", byte);
+	DriverCacheFile::Payload initial;
+	std::error_code error;
+	if (std::filesystem::is_regular_file(path, error)) (void)DriverCacheFile::Read(path, signature, initial);
+	vk::PipelineCacheCreateInfo info {.initialDataSize = initial.size, .pInitialData = initial.data.get()};
+	vk::PipelineCache cache;
+	if (Create(device, info, cache) != vk::Result::eSuccess && initial.size != 0) {
+		initial = {};
+		info = {};
+		if (Create(device, info, cache) != vk::Result::eSuccess) cache = nullptr;
+	}
+	if (cache || PipelineAuditEnabled()) {
+		const std::scoped_lock lock(g_renderer_cache_mutex);
+		const auto [position, inserted] = g_renderer_caches.try_emplace(
+		    static_cast<VkDevice>(device), RendererPipelineCache {cache, path, std::move(signature), pipeline_cache_lookup});
+		if (!inserted) Destroy(device, cache);
+	}
+}
+
+void CloseRendererPipelineCache(vk::Device device) {
+	const std::scoped_lock lock(g_renderer_cache_mutex);
+	const auto found = g_renderer_caches.find(static_cast<VkDevice>(device));
+	if (found == g_renderer_caches.end()) return;
+	Destroy(device, found->second.cache);
+	g_renderer_caches.erase(found);
 }
 
 void CountShaderModules() {

@@ -65,9 +65,9 @@ void PlaceBackgroundCompileThread(bool low_priority);
                                          const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout);
 
 struct StageLibraryStates {
-	static constexpr size_t PreRasterizationKept = 3;
-	static constexpr size_t FragmentKept         = 2;
-	static constexpr size_t MinimumShare         = 50;
+	static constexpr size_t PreRasterizationKept = 8;
+	static constexpr size_t FragmentKept         = 4;
+	static constexpr size_t MinimumShare         = 200;
 
 	std::vector<GraphicsPipelineKey> pre_rasterization;
 	std::vector<GraphicsPipelineKey> fragment;
@@ -76,9 +76,7 @@ struct StageLibraryStates {
 [[nodiscard]] StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded);
 
 [[nodiscard]] inline bool RecordedLibrariesWanted(const std::array<const ShaderModule*, 4>& stages) {
-	return stages[0] != nullptr && stages[3] != nullptr && std::ranges::any_of(stages, [](const ShaderModule* stage) {
-		       return stage != nullptr && stage->info.bindings.generic_graphics;
-	       });
+	return stages[0] != nullptr && stages[3] != nullptr;
 }
 
 template <typename Parts>

@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <string_view>
 
@@ -37,29 +38,13 @@ bool WarmUpSharedCache(const GraphicContext& graphics) {
 	return graphics.GetPhysicalDeviceProperties().vendorID != NvidiaVendor;
 }
 
+bool WarmUpRelease() {
+	const char* value = std::getenv("KYTY_PIPELINE_WARMUP_RELEASE");
+	return value == nullptr || std::string_view(value) != "0";
+}
+
 }
 #endif
-
-ShaderStoreWriter::ShaderStoreWriter() {
-	m_thread = std::jthread([this](std::stop_token stop) {
-		std::unique_lock lock(m_mutex);
-		while (m_ready.wait(lock, stop, [this] { return !m_jobs.empty(); })) {
-			const auto job = std::move(m_jobs.front());
-			m_jobs.pop();
-			lock.unlock();
-			job();
-			lock.lock();
-		}
-	});
-}
-
-void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
-	{
-		std::scoped_lock lock(m_mutex);
-		m_jobs.push(std::move(job));
-	}
-	m_ready.notify_one();
-}
 
 void PipelineCache::CollectDeferredWalkers() {
 	m_deferred_walkers.clear();
@@ -122,31 +107,44 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 		if (store->Read(linked, header)) m_linked_store = std::move(store);
 	}
 #endif
-	const auto           start = std::chrono::steady_clock::now();
-	std::vector<uint8_t> bytes;
-	bool read_store = false;
-	const bool existed = Common::File::IsFileExisting(path);
-	if (Common::File file; existed && file.Open(path, Common::File::Mode::Read)) {
-		bytes.resize(file.Size());
-		uint32_t read = 0;
-		file.Read(bytes.data(), static_cast<uint32_t>(bytes.size()), &read);
-		read_store = read == bytes.size();
-		bytes.resize(read);
+	const auto start      = std::chrono::steady_clock::now();
+	const auto store_path = SelectShaderStorePath(path, header, stamp);
+	if (store_path != path) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: preserving {} (different profile); using {}\n", Common::PathToString(path),
+		    Common::PathToString(store_path)));
+	}
+	const bool existed = Common::File::IsFileExisting(store_path);
+	uint64_t   store_bytes = 0;
+	if (Common::File file; existed && file.Open(store_path, Common::File::Mode::Read)) {
+		store_bytes = file.Size();
+		file.Close();
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
-	    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0,
+	    "Shader cache: loading shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
+	    Common::PathToString(store_path), static_cast<double>(store_bytes) / 1'000'000.0,
 	    Common::ParallelThreads()));
 
-	m_store_file = read_store ? StoreFile::Open(path) : nullptr;
-	const auto kept = RestoreStoreRecords(bytes, header);
+	bool        used_index      = false;
+	bool        read_failed     = false;
+	std::string mismatch_reason;
+	const auto  kept = RestoreShaderStore(store_path, header, stamp, used_index, read_failed, mismatch_reason);
 	CollectDeferredWalkers();
 	if (kept == 0) m_store_file.reset();
 	if (kept == 0 && existed) {
-		const auto reason = read_store ? StoreMismatch(bytes, header, stamp) : "could not read the store";
-		Log::WriteToConsoleAndLog(fmt::format("Shader cache: replacing {}: {}\n", Common::PathToString(path), reason));
+		if (read_failed) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Shader cache: could not read {}; leaving existing store untouched\n",
+			    Common::PathToString(store_path)));
+		} else {
+			Log::WriteToConsoleAndLog(fmt::format("Shader cache: replacing {}: {}\n",
+			                                     Common::PathToString(store_path), mismatch_reason));
+		}
 	}
-	m_store.Open(path, header, kept);
+	if (!read_failed) {
+		m_store.Open(store_path, header, kept);
+		if (kept > 0) m_store.SeedSeenPrograms(RestoredProgramKeys());
+	}
 	WarmUpNativePipelines();
 	const auto modules = MapModules();
 #if defined(ANYPS5_KYTY)
@@ -173,12 +171,24 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 				}
 			}
 		}
-		Log::WriteToConsoleAndLog(fmt::format("Shader cache: restored {} modules, {} pipeline handles to resolve\n",
-		                                     modules.size() - 1, m_restore_jobs.size()));
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: restored {} modules, {} pipeline handles to resolve in {} ms ({})\n",
+		    modules.size() - 1, m_restore_jobs.size(),
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
+		    used_index ? "from index" : "from store"));
 		return;
 	}
 	const bool shared = m_graphics.precache_rebuild_vulkan || WarmUpSharedCache(m_graphics);
 	const bool lookup = driver_cache_restored && !shared && m_graphics.pipeline_cache_lookup_enabled;
+	const bool release = WarmUpRelease();
+	std::vector<const ShaderModule*> dropped;
+	std::mutex dropped_mutex;
+	const auto drop = [this, release, &dropped, &dropped_mutex](Pipeline& pipeline, const ShaderModule* module) {
+		if (!release || !pipeline.pipeline || !pipeline.pipeline_layout) return;
+		DestroyPreparedPipeline(pipeline);
+		std::scoped_lock lock(dropped_mutex);
+		dropped.push_back(module);
+	};
 	std::vector<std::function<void(vk::PipelineCache)>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
 	for (auto& node: m_graphics_pipelines) {
@@ -199,10 +209,13 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 			module->pipeline_requested = true;
 			auto& pipeline = m_compute_pipelines[module->id];
 			if (!lookup || !FindComputePipeline(m_graphics, pipeline, *module, m_driver_cache)) {
-				jobs.emplace_back([this, module, &pipeline, lookup](vk::PipelineCache cache) {
+				jobs.emplace_back([this, module, &pipeline, lookup, &drop](vk::PipelineCache cache) {
 					const auto mode = lookup ? ComputePipelineCacheMode::KnownMiss : ComputePipelineCacheMode::Full;
 					CreatePipelineInternal(m_graphics, pipeline, *module, cache, mode);
+					drop(pipeline, module);
 				});
+			} else {
+				drop(pipeline, module);
 			}
 		}
 	}
@@ -248,6 +261,18 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: {} pipelines created on {} threads, {}, stamp {:016x}\n", jobs.size(), threads,
 	    shared ? "one shared pipeline cache" : "one pipeline cache per thread", stamp));
+	if (!dropped.empty()) {
+		std::scoped_lock lock(m_async_mutex);
+		for (const auto* module: dropped) {
+			m_compute_pipelines.erase(module->id);
+			m_released_compute.insert(module->id);
+			m_released_compute_modules[module->id] = module;
+		}
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: {} compute pipelines released after filling the driver cache; each is created again from "
+		    "the cache at its first dispatch\n",
+		    dropped.size()));
+	}
 #else
 	std::vector<Common::UniqueFunction<void>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());

@@ -1011,13 +1011,15 @@ void RecordedGenericPipelinesServeNewOutputStates() {
     pixel.info.stage = generic_pixel.info.stage = ShaderType::Pixel;
     generic_vertex.info.bindings.generic_graphics = true;
     generic_pixel.info.bindings.generic_graphics = true;
-    Require(!RecordedLibrariesWanted({&vertex, nullptr, nullptr, &pixel}),
-            "an exact recorded pipeline asked for libraries ahead");
+    Require(RecordedLibrariesWanted({&vertex, nullptr, nullptr, &pixel}),
+            "an exact recorded pipeline did not ask for its libraries");
     Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, &generic_pixel}),
             "a generic recorded pipeline did not ask for its libraries");
     Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, &pixel}) &&
                 RecordedLibrariesWanted({&vertex, nullptr, nullptr, &generic_pixel}),
             "a mixed recorded pipeline did not ask for its libraries");
+    Require(!RecordedLibrariesWanted({nullptr, nullptr, nullptr, &pixel}),
+            "a recorded pipeline without a vertex stage asked for libraries it cannot link");
     Require(!RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, nullptr}),
             "a recorded pipeline without a pixel stage asked for libraries it cannot link");
 
@@ -1130,9 +1132,9 @@ void StageLibraryStatesFollowTheRecordedPipelines() {
         return key;
     };
     std::vector<GraphicsPipelineKey> keys;
-    for (int i = 0; i < 70; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 1, false));
-    for (int i = 0; i < 20; i++) keys.push_back(recorded(false, vk::PolygonMode::eFill, 1, false));
-    for (int i = 0; i < 8; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true));
+    for (int i = 0; i < 700; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 1, false));
+    for (int i = 0; i < 200; i++) keys.push_back(recorded(false, vk::PolygonMode::eFill, 1, false));
+    for (int i = 0; i < 80; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true));
     keys.push_back(recorded(false, vk::PolygonMode::eLine, 1, true));
     keys.push_back(recorded(true, vk::PolygonMode::ePoint, 1, false));
     const auto states = ChooseStageLibraryStates(keys);

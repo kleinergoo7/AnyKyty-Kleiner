@@ -686,13 +686,15 @@ struct GrowthRun {
 	uint64_t measured_estimate = 0;
 };
 
-GrowthRun RunWithGrowth(uint64_t game_growth_per_tick, uint64_t real_per_job, int first_thread) {
+GrowthRun RunWithGrowth(uint64_t game_growth_per_tick, uint64_t real_per_job, int first_thread, bool playing = false) {
 	constexpr uint64_t GiB   = ManifestAdmission::GiB;
 	constexpr size_t   Words = 150'000;
-	constexpr int      Jobs  = 4;
+	const int          Jobs  = playing ? 2 : 4;
 	const auto         id    = std::this_thread::get_id();
 	ManifestAdmission  measured(16, SimulatedThreadBytes);
 	ManifestAdmission  blind(16, nullptr);
+	measured.SetPlaying(playing);
+	blind.SetPlaying(playing);
 	g_thread_bytes.clear();
 	uint64_t process = 20 * GiB;
 	auto     now     = ManifestAdmission::Clock::time_point {};
@@ -752,6 +754,19 @@ void CompilationGrowthStillLearned() {
 	const auto unmeasured = RunWithGrowth(0, Real, 0);
 	Check(unmeasured.measured_per_word == unmeasured.blind_per_word,
 	      "a job whose thread cannot be measured is learned from the process memory as before");
+}
+
+void PlayingGrowthIsNotLearnedWithoutThreadMeasure() {
+	constexpr uint64_t GiB  = ManifestAdmission::GiB;
+	constexpr uint64_t MiB  = ManifestAdmission::MiB;
+	constexpr uint64_t Real = 512 * MiB;
+	const double       prior = ManifestAdmission().BytesPerWord();
+	const auto before_play = RunWithGrowth(3 * GiB, Real, 0, false);
+	Check(before_play.blind_per_word > 8192.0, "before the title runs, unmeasured growth is learned from the process memory");
+	const auto playing = RunWithGrowth(3 * GiB, Real, 0, true);
+	Check(playing.blind_per_word == prior, "while the title runs, a job without a thread measure learns nothing");
+	const auto measured = RunWithGrowth(3 * GiB, Real, 101, true);
+	Check(measured.measured_per_word < 4096.0, "while the title runs, a measured job still learns what it took");
 }
 
 void LargeJobsDoNotStarve() {
@@ -887,6 +902,7 @@ int main() {
 	GameGrowthIsNotLearned();
 	GuestGrowthDoesNotSpendReservations();
 	CompilationGrowthStillLearned();
+	PlayingGrowthIsNotLearnedWithoutThreadMeasure();
 	LargeJobsDoNotStarve();
 	GenericRefusalSkipsPipelines();
 	GenericProjectionsCoverMixedPairs();
