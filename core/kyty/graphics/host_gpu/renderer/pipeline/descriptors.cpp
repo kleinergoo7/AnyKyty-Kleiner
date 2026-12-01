@@ -198,6 +198,8 @@ vk::DescriptorImageInfo MakeImageInfo(const TextureBinding& texture, uint32_t el
 		}
 	} else if (element < texture.mip_views.size()) {
 		view = texture.mip_views[element];
+	} else if (texture.bank_mip_views) {
+		return {nullptr, nullptr, vk::ImageLayout::eGeneral};
 	}
 	EXIT_IF(view == nullptr || texture.layout == vk::ImageLayout::eUndefined);
 	return {nullptr, view, texture.layout};
@@ -4565,11 +4567,16 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		auto& binding = images[i];
 		binding.mip_views.clear();
 		const auto& resource = program.info.images[i];
+		binding.bank_mip_views = false;
 		if (resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
-			EXIT_IF(resource.mip_count == 0u ||
-			        resource.mip_count != binding.desc.view_info.level_count);
-			binding.mip_views.reserve(resource.mip_count);
-			for (uint32_t mip = 0; mip < resource.mip_count; mip++) {
+			const auto levels = binding.desc.view_info.level_count;
+			binding.bank_mip_views = resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
+			                         resource.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank &&
+			                         resource.mip_count == ShaderRecompiler::IR::ImageBankMipViews;
+			EXIT_IF(resource.mip_count == 0u || levels == 0u || levels > resource.mip_count ||
+			        (levels != resource.mip_count && !binding.bank_mip_views));
+			binding.mip_views.reserve(levels);
+			for (uint32_t mip = 0; mip < levels; mip++) {
 				auto desc = binding.desc;
 				desc.view_info.base_level += mip;
 				desc.view_info.level_count = 1;

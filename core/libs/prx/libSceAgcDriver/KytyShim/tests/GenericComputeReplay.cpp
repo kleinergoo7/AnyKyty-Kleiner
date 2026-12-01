@@ -760,6 +760,255 @@ int run(const std::filesystem::path& tool, const std::filesystem::path& root) {
     return 0;
 }
 
+enum FormProgram : std::uint32_t { SelectRead, WriteMip, ReadMip, AtomicAdd, FormProgramCount };
+
+const std::array<std::vector<std::uint32_t>, FormProgramCount> FormCode{{
+    {0x7e020280u, 0x7e040280u, 0x7da8000cu, 0xbf880015u, 0xe0302000u, 0x80010200u, 0xbe94047eu, 0xbf8c3f70u,
+     0x7ed40502u, 0x7d8404f9u, 0x06868e6au, 0xbe90240eu, 0x8f6a856au, 0xf42c0600u, 0xd4000000u, 0xbf8cc07fu,
+     0xf0001f08u, 0x00060400u, 0x8afe0e10u, 0xbf89fff4u, 0xbefe0414u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u,
+     0x8002040au, 0xbf810000u},
+    {0x7e020280u, 0x7e04020cu, 0x4a06000du, 0xf0241108u, 0x00000300u, 0xbf810000u},
+    {0x7e020280u, 0x7e04020cu, 0xf0041f08u, 0x00000400u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002040au, 0xbf810000u},
+    {0x7e020280u, 0x4a080081u, 0xf0443108u, 0x00000400u, 0x34140084u, 0xbf8c3f70u, 0xe0701000u, 0x8002040au, 0xbf810000u},
+}};
+
+std::array<std::uint32_t, 4> bufferWords(std::uint64_t address, std::uint32_t stride, std::uint32_t records,
+                                         std::uint32_t bounds = 3u) {
+    return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (stride << 16u), records,
+            0xfacu | (Format32UInt << 12u) | (1u << 24u) | (bounds << 28u)};
+}
+
+std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> buildsByShader(const std::string& log) {
+    std::map<std::string, std::pair<std::uint32_t, std::uint32_t>> builds;
+    for (auto at = log.find(BuildLine); at != std::string::npos; at = log.find(BuildLine, at + 1u)) {
+        const auto end = log.find('\n', at);
+        const auto line = log.substr(at, end == std::string::npos ? std::string::npos : end - at);
+        const auto shader = line.find(" shader=");
+        const auto heap = line.find(" heap_images=");
+        if (shader == std::string::npos || heap == std::string::npos) continue;
+        auto& entry = builds[line.substr(shader + 8u, 16u)];
+        ++entry.first;
+        entry.second = std::max<std::uint32_t>(entry.second, static_cast<std::uint32_t>(std::stoul(line.substr(heap + 13u))));
+    }
+    return builds;
+}
+
+int forms(const std::filesystem::path& tool, const std::filesystem::path& root) {
+    using AgcDriver::FrameCallKind;
+    setVariable("KYTY_SHADER_VARIANT_LOG", "1");
+    setVariable("KYTY_GENERIC_COMPUTE_VARIANT", "0");
+    setVariable("KYTY_GENERIC_COMPUTE_SPECIALIZE", "0");
+    setVariable("KYTY_ASYNC_PIPELINES", "0");
+    setVariable("KYTY_GPU_PIPELINE", "0");
+    setVariable("ANYPS5_NO_SHADER_CACHE", "1");
+    constexpr std::uint64_t Table = GuestBase + 0x7000;
+    constexpr std::uint64_t Materials = GuestBase + 0x7400;
+    constexpr std::uint64_t Selected = GuestBase + 0x10000;
+    constexpr std::uint64_t Mipped = GuestBase + 0x48000;
+    constexpr std::uint64_t Atomics = GuestBase + 0x60000;
+    constexpr std::uint32_t Rows = 12;
+    constexpr std::uint32_t TableEntries = 8;
+    constexpr std::uint32_t UintTextures = 4;
+    constexpr std::uint32_t SelectedTextures = 6;
+    auto memory = std::vector<std::byte>(Bytes);
+    const auto selected = [&](std::uint32_t texture) {
+        return Texture{Selected + std::uint64_t{texture} * 0x1000u, texture < UintTextures ? R32UInt : R32Float, Image2D, Lanes, 1};
+    };
+    const auto selected_texel = [](std::uint32_t texture, std::uint32_t lane) {
+        if (texture < UintTextures) return 0x50000000u + (texture << 16u) + lane;
+        const float value = static_cast<float>(texture * 100u + lane) + 0.5f;
+        std::uint32_t bits = 0;
+        std::memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    };
+    std::array<std::uint32_t, TableEntries * 8u> table{};
+    for (std::uint32_t texture = 0; texture < SelectedTextures; ++texture) {
+        std::ranges::copy(tsharp(selected(texture)), table.begin() + texture * 8u);
+        std::array<std::uint32_t, Lanes> texels{};
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) texels[lane] = selected_texel(texture, lane);
+        write(memory, selected(texture).address, std::span<const std::uint32_t>(texels));
+    }
+    write(memory, Table, std::span<const std::uint32_t>(table));
+    const std::array<std::function<std::uint32_t(std::uint32_t)>, 3> choices{
+        [](std::uint32_t lane) { return lane % 2u; },
+        [](std::uint32_t lane) { return lane * 3u % 5u; },
+        [](std::uint32_t) { return 5u; },
+    };
+    std::vector<std::pair<FormProgram, std::array<std::uint32_t, 16>>> steps;
+    for (std::uint32_t row = 0; row < choices.size(); ++row) {
+        std::array<std::uint32_t, Lanes> material{};
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) material[lane] = choices[row](lane);
+        const auto address = Materials + std::uint64_t{row} * 0x100u;
+        write(memory, address, std::span<const std::uint32_t>(material));
+        std::array<std::uint32_t, 16> user{};
+        std::ranges::copy(bufferWords(Table, 0u, TableEntries * 32u), user.begin());
+        std::ranges::copy(bufferWords(address, 4u, Lanes, 0u), user.begin() + 4);
+        std::ranges::copy(bufferWords(Output + std::uint64_t{row} * RowBytes, 0u, RowBytes), user.begin() + 8);
+        user[12] = Lanes;
+        steps.push_back({SelectRead, user});
+    }
+    const Texture three{Mipped, R32UInt, Image2D, Lanes, 1, 1, 2};
+    const Texture single{Mipped + 0x8000u, R32Float, Image2D, Lanes, 1};
+    const Texture five{Mipped + 0x10000u, R32UInt, Image2D, Lanes, 1, 1, 4};
+    const auto store = [&](const Texture& texture, std::uint32_t mip, std::uint32_t marker) {
+        std::array<std::uint32_t, 16> user{};
+        std::ranges::copy(tsharp(texture), user.begin());
+        user[12] = mip;
+        user[13] = marker;
+        steps.push_back({WriteMip, user});
+    };
+    const auto load = [&](const Texture& texture, std::uint32_t mip, std::uint32_t row) {
+        std::array<std::uint32_t, 16> user{};
+        std::ranges::copy(tsharp(texture), user.begin());
+        std::ranges::copy(bufferWords(Output + std::uint64_t{row} * RowBytes, 0u, RowBytes), user.begin() + 8);
+        user[12] = mip;
+        steps.push_back({ReadMip, user});
+    };
+    store(three, 2u, 0x1000u);
+    store(single, 0u, 0x3f800000u);
+    store(five, 4u, 0x2000u);
+    store(three, 3u, 0x5000u);
+    load(three, 2u, 3u);
+    load(single, 0u, 4u);
+    load(five, 4u, 5u);
+    load(five, 0u, 6u);
+    load(three, 0u, 7u);
+    const Texture counters{Atomics, R32UInt, Image2D, Lanes, 1};
+    const Texture signed_counters{Atomics + 0x1000u, R32SInt, Image2D, Lanes, 1};
+    auto moved_x = counters;
+    moved_x.swizzle = 4u << 3u | 1u << 9u;
+    std::array<std::uint32_t, Lanes> counter_texels{};
+    std::array<std::int32_t, Lanes> signed_texels{};
+    for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+        counter_texels[lane] = lane * 0x100u;
+        signed_texels[lane] = -5 * static_cast<std::int32_t>(lane) - 7;
+    }
+    write(memory, counters.address, std::span<const std::uint32_t>(counter_texels));
+    write(memory, signed_counters.address, std::span<const std::int32_t>(signed_texels));
+    const auto add = [&](const Texture& texture, std::uint32_t row) {
+        std::array<std::uint32_t, 16> user{};
+        std::ranges::copy(tsharp(texture), user.begin());
+        std::ranges::copy(bufferWords(Output + std::uint64_t{row} * RowBytes, 0u, RowBytes), user.begin() + 8);
+        steps.push_back({AtomicAdd, user});
+    };
+    add(counters, 8u);
+    add(moved_x, 9u);
+    add(signed_counters, 10u);
+    add(signed_counters, 11u);
+    std::vector<std::uint32_t> filled(Rows * RowBytes / 4u, Fill);
+    write(memory, Output, std::span<const std::uint32_t>(filled));
+    for (std::uint32_t program = 0; program < FormProgramCount; ++program) {
+        writeShader(memory, FormCode[program], Headers + program * 0x100u, Codes + program * 0x400u);
+    }
+    std::vector<std::uint32_t> commands;
+    for (const auto& [program, user]: steps) appendDirectDispatch(commands, Codes + program * 0x400u, user);
+    write(memory, Commands, std::span<const std::uint32_t>(commands));
+
+    const auto directory = root / "heap-forms";
+    const auto capture = directory / "capture";
+    std::filesystem::create_directories(directory);
+    {
+        AgcDriver::FrameCaptureWriter writer(capture);
+        writer.WriteRange(GuestBase, memory.size(), AgcDriver::FrameRangeKind::Watched, 0, 7);
+        const auto snapshot = writer.WriteSnapshot(GuestBase, memory);
+        std::uint64_t ordinal = 0;
+        const auto emit = [&](AgcDriver::FrameCall call) {
+            call.ordinal = ++ordinal;
+            call.timeNs = ordinal * 1000u;
+            call.thread = 1;
+            writer.WriteCall(call);
+        };
+        for (std::uint32_t program = 0; program < FormProgramCount; ++program) {
+            emit({.kind = FrameCallKind::RegisterShader, .address = Headers + program * 0x100u});
+        }
+        emit({.kind = FrameCallKind::RegisterVideoOutput, .values = {7}});
+        emit({.kind = FrameCallKind::DisplayBuffer, .address = Output,
+              .values = {0, 0x8000000022000000ull, Width, Rows * RowBytes / (Width * 4u), 0, 0, 0, 0, 0}});
+        emit({.kind = FrameCallKind::FrameStart, .values = {1}});
+        emit({.kind = FrameCallKind::Submit, .address = Commands, .size = commands.size()});
+        emit({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
+        emit({.kind = FrameCallKind::End, .accepted = 2});
+        writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
+                      "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":" +
+                      std::to_string(FormProgramCount + 2u) + ",\"ranges\":1,\"snapshot_bytes\":" + std::to_string(snapshot) +
+                      ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
+    }
+    const auto log = directory / "replay.log";
+    const auto dump = directory / "output.bin";
+    const auto command = quote(tool) + " " + quote(capture) + " --strict --no-synthesize --repeat 1 --cold-pipelines --frames " +
+                         quote(directory / "frames") + " --dump \"" + std::to_string(Output) + ":" +
+                         std::to_string(Rows * RowBytes) + ":" + dump.string() + "\" > " + quote(log) + " 2>&1";
+    std::fflush(nullptr);
+#ifdef _WIN32
+    const int status = std::system(('"' + command + '"').c_str());
+#else
+    const int status = std::system(command.c_str());
+#endif
+    Replay result;
+    result.status = status;
+    result.log = readFile(log);
+    result.dump = readFile(dump);
+    if (status != 0 || result.dump.size() != Rows * RowBytes) {
+        std::cerr << "compute heap form replay files: " << root << '\n';
+        printTail(result.log);
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr && vulkanUnavailable(result)) return 77;
+        std::cerr << "the compute heap form replay did not complete\n";
+        return 1;
+    }
+    std::vector<std::uint32_t> words(Rows * RowBytes / 4u);
+    std::memcpy(words.data(), result.dump.data(), Rows * RowBytes);
+    std::string failure;
+    const auto check = [&](std::uint32_t row, const char* what, std::uint32_t lanes, const std::function<std::uint32_t(std::uint32_t)>& expected) {
+        for (std::uint32_t lane = 0; lane < lanes && failure.empty(); ++lane) {
+            const auto seen = words[(row * RowBytes) / 4u + lane * 4u];
+            if (seen != expected(lane)) {
+                failure = std::string(what) + " row " + std::to_string(row) + " lane " + std::to_string(lane) + " read " +
+                          std::to_string(seen) + " instead of " + std::to_string(expected(lane));
+            }
+        }
+    };
+    for (std::uint32_t row = 0; row < choices.size(); ++row) {
+        check(row, "selected table texel", Lanes, [&](std::uint32_t lane) { return selected_texel(choices[row](lane), lane); });
+    }
+    check(3, "store at mip 2 of three levels", Lanes >> 2u, [](std::uint32_t lane) { return 0x1000u + lane; });
+    check(4, "Float store at the only level", Lanes, [](std::uint32_t lane) { return 0x3f800000u + lane; });
+    check(5, "store at mip 4 of five levels", Lanes >> 4u, [](std::uint32_t lane) { return 0x2000u + lane; });
+    check(6, "level 0 left untouched by a store at mip 4", Lanes, [](std::uint32_t) { return 0u; });
+    check(7, "level 0 left untouched by a store past the last level", Lanes, [](std::uint32_t) { return 0u; });
+    check(8, "Uint atomic add", Lanes, [&](std::uint32_t lane) { return counter_texels[lane]; });
+    check(9, "Uint atomic add through a T# with X in another slot", Lanes,
+          [&](std::uint32_t lane) { return counter_texels[lane] + lane + 1u; });
+    check(10, "Sint atomic add", Lanes, [&](std::uint32_t lane) { return static_cast<std::uint32_t>(signed_texels[lane]); });
+    check(11, "second Sint atomic add", Lanes,
+          [&](std::uint32_t lane) { return static_cast<std::uint32_t>(signed_texels[lane]) + lane + 1u; });
+    const auto builds = buildsByShader(result.log);
+    std::uint32_t heap_programs = 0;
+    for (const auto& [shader, entry]: builds) {
+        heap_programs += entry.second != 0u ? 1u : 0u;
+        if (entry.first != 1u && failure.empty()) {
+            failure = "the program " + shader + " built " + std::to_string(entry.first) +
+                      " modules for table selections, mip counts or numeric classes that are data";
+        }
+    }
+    if (failure.empty() && (builds.size() != FormProgramCount || heap_programs != 2u)) {
+        failure = std::to_string(builds.size()) + " programs built, " + std::to_string(heap_programs) +
+                  " of them read the heap; the selected table and the mip reader should read it, the mip writer and the atomic should not";
+    }
+    if (failure.empty() && result.log.find("takes the exact path") != std::string::npos) {
+        failure = "an image of the replay left the heap or the bank for the exact path";
+    }
+    if (!failure.empty()) {
+        std::cerr << "compute heap form replay files: " << root << '\n';
+        printTail(result.log);
+        std::cerr << failure << '\n';
+        return 1;
+    }
+    if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) std::filesystem::remove_all(root);
+    std::cout << "kyty_shim_compute_heap_forms: ok (selected table through the heap, storage mips and atomics as bank data, "
+              << builds.size() << " programs, one module each)\n";
+    return 0;
+}
+
 }
 
 std::uint64_t manifestCompute(const std::string& log) {
@@ -1113,9 +1362,10 @@ int main(int argc, char** argv) {
         if (argc != 2 && (argc != 3 || (std::strcmp(argv[2], "--prepared") != 0 &&
                                           std::strcmp(argv[2], "--rt-stats-cache") != 0 &&
                                           std::strcmp(argv[2], "--warmup-release") != 0 &&
-                                          std::strcmp(argv[2], "--heap-images") != 0))) {
+                                          std::strcmp(argv[2], "--heap-images") != 0 &&
+                                          std::strcmp(argv[2], "--heap-forms") != 0))) {
             throw std::runtime_error("usage: kyty_shim_generic_compute_replay_tests <agc_frame_replay> "
-                                     "[--prepared|--rt-stats-cache|--warmup-release|--heap-images]");
+                                     "[--prepared|--rt-stats-cache|--warmup-release|--heap-images|--heap-forms]");
         }
         const std::filesystem::path tool = argv[1];
         const auto root = std::filesystem::temp_directory_path() /
@@ -1124,6 +1374,7 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(root);
         if (argc == 3) {
             if (std::strcmp(argv[2], "--heap-images") == 0) return heap_images::run(tool, root);
+            if (std::strcmp(argv[2], "--heap-forms") == 0) return heap_images::forms(tool, root);
             if (std::strcmp(argv[2], "--prepared") == 0) return prepared(tool, root);
             if (std::strcmp(argv[2], "--warmup-release") == 0) return warmupRelease(tool, root);
             return rtStatsCache(tool, root);

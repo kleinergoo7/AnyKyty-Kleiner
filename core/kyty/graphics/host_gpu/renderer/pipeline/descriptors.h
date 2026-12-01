@@ -62,6 +62,7 @@ struct TextureBinding {
 	TextureDescDerivation* lookup = nullptr;
 	bool                   reused   = false;
 	bool                   declined = false;
+	bool                   bank_mip_views = false;
 	uint64_t               image_serial = 0;
 	const TextureDescDerivation* copied_from     = nullptr;
 	uint64_t                     copied_revision = 0;
