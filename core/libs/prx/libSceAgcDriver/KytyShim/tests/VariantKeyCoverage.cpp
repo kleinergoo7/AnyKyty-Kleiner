@@ -1580,6 +1580,48 @@ int main() {
 		baked_target.buffers[0].packed_stride   = 4u | IR::ExactBufferBounds;
 		Check(!IR::AlignResources(translated.plan, populated_snap, mismatched, baked_target, nullptr),
 		      "CompatibleComputeBuffer still rejects mismatched non-empty baked strides");
+		ShaderVertexInputInfo direct_a {};
+		direct_a.logical_stage    = ShaderType::Vertex;
+		direct_a.indirect_draw    = false;
+		direct_a.indirect_offsets = {.vertex = 0, .instance = 0};
+		ShaderVertexInputInfo direct_b = direct_a;
+		direct_b.indirect_offsets      = {.vertex = 4, .instance = 7};
+		std::vector<uint32_t> key_a;
+		std::vector<uint32_t> key_b;
+		BuildStageStaticKey(direct_a, key_a);
+		BuildStageStaticKey(direct_b, key_b);
+		Check(key_a == key_b, "direct vertex static key ignores unused indirect_offsets");
+
+		direct_a.indirect_draw = true;
+		direct_b.indirect_draw = true;
+		BuildStageStaticKey(direct_a, key_a);
+		BuildStageStaticKey(direct_b, key_b);
+		Check(key_a != key_b, "indirect vertex static key distinguishes indirect_offsets");
+
+		ShaderPixelInputInfo pixel_a {};
+		pixel_a.ps_front_face          = false;
+		pixel_a.ps_front_face_all_bits = false;
+		pixel_a.input_num              = 0;
+		pixel_a.parameter_mode         = ShaderPixelParameterMode::FirstVertex;
+		ShaderPixelInputInfo pixel_b   = pixel_a;
+		pixel_b.ps_front_face_all_bits = true;
+		pixel_b.parameter_mode         = ShaderPixelParameterMode::Rectangle;
+		BuildStageStaticKey(pixel_a, key_a);
+		BuildStageStaticKey(pixel_b, key_b);
+		Check(key_a == key_b, "pixel static key ignores inactive front-face-all-bits and parameter-mode");
+
+		pixel_a.ps_front_face = true;
+		pixel_b.ps_front_face = true;
+		BuildStageStaticKey(pixel_a, key_a);
+		BuildStageStaticKey(pixel_b, key_b);
+		Check(key_a != key_b, "pixel static key keeps front-face-all-bits when front-face is enabled");
+
+		pixel_b.ps_front_face_all_bits = false;
+		pixel_a.input_num              = 1;
+		pixel_b.input_num              = 1;
+		BuildStageStaticKey(pixel_a, key_a);
+		BuildStageStaticKey(pixel_b, key_b);
+		Check(key_a != key_b, "pixel static key keeps parameter_mode when inputs exist");
 	}
 
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
