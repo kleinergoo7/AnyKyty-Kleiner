@@ -827,7 +827,7 @@ bool TextureCache::IsDccMetadataWatched(GuestRange viewed, const ColorClearWatch
 		}
 	}
 	Common::ScopedLock lock {m_dcc_watch_lock};
-	const auto       pages_present = [&](GuestRange range) {
+	const auto         pages_present = [&](GuestRange range) KYTY_REQUIRES(m_dcc_watch_lock) {
 		const auto first = Common::AlignDown(range.address, TRACKER_PAGE_SIZE);
 		const auto end   = Common::AlignUp(range.End(), TRACKER_PAGE_SIZE);
 		auto       it    = m_dcc_watched_pages.lower_bound(first);
