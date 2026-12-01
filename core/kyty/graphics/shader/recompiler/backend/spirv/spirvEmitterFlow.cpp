@@ -41,6 +41,17 @@ bool UserDataDwordIndex(const EmitterState& state, IR::ScalarReg reg, uint32_t& 
 }
 
 uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t component) {
+	if (kind == IR::StageInputKind::PackedAncillary) {
+		const auto primitive = EmitPushDataLoad(state, ConstantU32(state, IR::PushData::AncillaryDrawDword));
+		const auto sample = EmitBinaryU32(state, spv::OpShiftLeftLogical,
+		                                  EmitBuiltinU32(state, IR::StageInputKind::SampleId, 0),
+		                                  ConstantU32(state, 8));
+		const auto layer = EmitBinaryU32(state, spv::OpShiftLeftLogical,
+		                                 EmitBuiltinU32(state, IR::StageInputKind::Layer, 0),
+		                                 ConstantU32(state, 16));
+		return EmitBinaryU32(state, spv::OpBitwiseOr, primitive,
+		                     EmitBinaryU32(state, spv::OpBitwiseOr, sample, layer));
+	}
 	if (kind == IR::StageInputKind::LocalInvocationIndex) {
 		return EmitLocalInvocationIndex(state);
 	}

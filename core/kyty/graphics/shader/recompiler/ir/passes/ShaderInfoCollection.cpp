@@ -472,7 +472,15 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			const auto component = inst.Arg(1).U32();
 			switch (kind) {
 				case StageInputKind::PackedAncillary:
-					return Fail("packed pixel ancillary input has an unsupported live use");
+					if (program.stage != ShaderType::Pixel || component != 0u ||
+					    !input_info.pixel->ps_ancillary) {
+						return Fail("packed pixel ancillary input is invalid");
+					}
+					inputs.AddBuiltin(StageInputKind::Layer);
+					if (input_info.pixel->ps_sample_shading) {
+						inputs.AddBuiltin(StageInputKind::SampleId);
+					}
+					break;
 				case StageInputKind::Layer:
 				case StageInputKind::SampleId:
 					if (program.stage != ShaderType::Pixel || component != 0u) {
@@ -515,7 +523,10 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 				case StageInputKind::Parameter:
 				default: return Fail("typed builtin kind is invalid");
 			}
-			inputs.AddBuiltin(kind);
+			if (kind != StageInputKind::SampleId || program.stage != ShaderType::Pixel ||
+			    input_info.pixel->ps_sample_shading) {
+				inputs.AddBuiltin(kind);
+			}
 			break;
 		}
 		case ValueOpcode::SetAttribute: {

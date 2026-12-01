@@ -126,7 +126,7 @@ std::map<std::string, std::string> Fields(const ManifestModule& module) {
 
 bool ReadsSamples(const ManifestModule& module) {
 	const auto* pixel = std::get_if<ShaderPixelInputInfo>(&module.input);
-	return pixel != nullptr && (pixel->ps_sample_shading || pixel->ps_ancillary);
+	return pixel != nullptr && pixel->ps_sample_shading;
 }
 
 std::string RectInputs(const ManifestModule& module) {
