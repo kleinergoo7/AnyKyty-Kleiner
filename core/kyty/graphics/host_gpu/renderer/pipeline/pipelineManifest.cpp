@@ -957,7 +957,14 @@ void PipelineCache::DecideRuntimeStrides(std::span<PipelineManifest*> manifests)
 				continue;
 			}
 			const auto hash = module.ProgramHash();
-			listed.insert(hash);
+			const bool has_baked_stride = std::ranges::any_of(module.specialization.buffers, [](const auto& buffer) {
+				return buffer.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
+				       !buffer.zero_stride_oob && (buffer.packed_stride & (1u << 14u)) == 0u &&
+				       buffer.packed_stride != 0u && !ShaderRecompiler::IR::HasRuntimeStride(buffer.packed_stride);
+			});
+			if (has_baked_stride) {
+				listed.insert(hash);
+			}
 			if (std::ranges::any_of(module.specialization.buffers, [](const auto& buffer) {
 				    return ShaderRecompiler::IR::HasRuntimeStride(buffer.packed_stride);
 			    })) {

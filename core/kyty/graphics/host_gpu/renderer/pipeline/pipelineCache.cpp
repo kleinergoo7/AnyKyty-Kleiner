@@ -4008,6 +4008,11 @@ const ShaderModule* PipelineCache::ChainModule(const ShaderParams& params, Input
 			    .record_load                = RecordAheadLoad,
 			    .record_loads               = RecordAheadLoads,
 			};
+			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				runtime.workgroup_counts      = input_info.workgroup_counts;
+				runtime.indirect_args_address = input_info.indirect_args_address;
+			}
+			runtime.runtime_stride = RuntimeStride(key.stage, params.hash);
 			if (!ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources,
 			                                                specialization)) {
 				t_chain_refusal = ChainRefusal::NotReadableAhead;

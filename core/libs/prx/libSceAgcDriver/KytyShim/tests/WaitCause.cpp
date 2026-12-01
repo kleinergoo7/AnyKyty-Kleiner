@@ -54,6 +54,16 @@ void Differences() {
 	stride.buffers[2].scalar_empty  = true;
 	Same(Difference(stride, prepared), "buffer-bounds-bits+buffer-empty+buffer-stride", "buffer fields are listed in order");
 
+	auto runtime_format = prepared;
+	runtime_format.buffers[0].packed_stride |= IR::RuntimeBufferFormat;
+	Same(Difference(runtime_format, prepared), "buffer-format",
+	     "runtime buffer format bit alone is reported as buffer-format");
+
+	auto format_and_stride = runtime_format;
+	format_and_stride.buffers[0].packed_stride += 4u;
+	Same(Difference(format_and_stride, prepared), "buffer-format+buffer-stride",
+	     "runtime buffer format bit alongside stride reports both");
+
 	auto heap = prepared;
 	heap.images[1].table          = IR::ImageResource::NoImageTable;
 	heap.images[1].table_capacity = 0;
