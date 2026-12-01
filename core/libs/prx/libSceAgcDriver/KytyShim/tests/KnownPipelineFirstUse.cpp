@@ -241,6 +241,13 @@ std::vector<std::string> compiledPrograms(const std::string& log) {
     return found;
 }
 
+constexpr std::string_view ComputeCreation = "[kyty-driver-pipeline] kind=compute ";
+constexpr std::string_view StartupReleased = " pipelines found in the cache and released until their first use";
+
+std::size_t creationsBefore(const std::string& log, std::size_t end) {
+    return count(log.substr(0, end), ComputeCreation);
+}
+
 void appendSession(const std::filesystem::path& use, const std::vector<std::string>& hashes, bool in_first_minute) {
     std::ofstream stream(use, std::ios::binary | std::ios::app);
     stream << "S\nT\n";
@@ -259,7 +266,9 @@ int main(int argc, char** argv) {
         const auto root = std::filesystem::temp_directory_path() /
                           ("kyty-known-pipeline-first-use-" +
                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-        std::filesystem::create_directories(root);
+        std::filesystem::create_directories(root / "driver-cache");
+        setVariable("__GL_SHADER_DISK_CACHE_PATH", (root / "driver-cache").string().c_str());
+        setVariable("MESA_SHADER_CACHE_DIR", (root / "driver-cache").string().c_str());
         setVariable("KYTY_PIPELINE_MANIFEST", "1");
         setVariable("KYTY_RECORD_PIPELINE_MANIFEST", "0");
         setVariable("KYTY_ASYNC_PIPELINES", "0");
@@ -293,6 +302,7 @@ int main(int argc, char** argv) {
                 "the seed did not store the module of its one program", seed);
 
         appendSession(use, seen, false);
+        setVariable("KYTY_PIPELINE_COMPILE_AUDIT", "1");
         const auto first = replay(tool, root, "released", true);
         require(first.completed && wrote(first, One) && first.dump == seed.dump,
                 "the replay that creates its pipeline at first use wrote other bytes", first);
@@ -308,6 +318,16 @@ int main(int argc, char** argv) {
         require(count(first.log, "[kyty-pipeline-compile]") == 0 && first.log.find("compute-sync") == std::string::npos &&
                     first.log.find("released_pipeline_missed") == std::string::npos,
                 "the first use of a known pipeline must not compile it", first);
+        const bool binaries = first.log.find("Vulkan pipeline binaries: ") != std::string::npos;
+        if (binaries) {
+            const auto startup_end = first.log.find(StartupReleased);
+            require(startup_end != std::string::npos && creationsBefore(first.log, startup_end) == 0,
+                    "a pipeline whose binary is on disk must not be created at startup", first);
+            require(count(first.log, ComputeCreation) == 1 && first.log.find("event=compile_required") == std::string::npos,
+                    "the first use must create the pipeline once from its binary, with no compilation", first);
+        } else {
+            std::cout << "pipeline binaries are off on this device; the creation from the binary is not checked\n";
+        }
 
         appendSession(use, seen, true);
         const auto kept = replay(tool, root, "kept", true);
@@ -319,14 +339,20 @@ int main(int argc, char** argv) {
         require(kept_use.checked == 0 && kept_use.reused == 0 && kept_use.missed == 0 &&
                     count(kept.log, "[kyty-pipeline-compile]") == 0 && kept.log.find("compute-sync") == std::string::npos,
                 "a pipeline kept from startup must serve its first use without a creation", kept);
+        if (binaries) {
+            const auto startup_end = kept.log.find(StartupReleased);
+            require(startup_end != std::string::npos && creationsBefore(kept.log, startup_end) == 1 &&
+                        count(kept.log, ComputeCreation) == 1 && kept.log.find("event=compile_required") == std::string::npos,
+                    "a pipeline of the first minute must be created once at startup from its binary", kept);
+        }
 
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
             std::filesystem::remove_all(root);
         } else {
             std::cout << "known pipeline first use files: " << root << '\n';
         }
-        std::cout << "kyty_shim_known_pipeline_first_use: ok (released at startup, created again from the cache at first "
-                     "use with no compilation; kept when used in the first minute)\n";
+        std::cout << "kyty_shim_known_pipeline_first_use: ok (found on disk at startup and created from its binary at "
+                     "first use with no compilation; created at startup when used in the first minute)\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

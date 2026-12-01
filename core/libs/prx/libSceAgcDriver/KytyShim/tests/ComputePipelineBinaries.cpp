@@ -262,6 +262,7 @@ vk::Result Create(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, c
 void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module, const fs::path& path,
                  const std::vector<char>& bytes, const std::string& what, uint32_t seed) {
 	WriteFile(path, bytes);
+	if (what != "corrupted") Check(!ComputePipelineOnDisk(graphics, module), "a " + what + " file was found on disk");
 	PipelineCache::Pipeline pipeline;
 	Check(!Restore(graphics, pipeline, module), "a " + what + " file was restored");
 	Check(!pipeline.pipeline, "a refused " + what + " file left a pipeline behind");
@@ -278,6 +279,7 @@ void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderM
 int RunFallbackOnly(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& big, const fs::path& directory) {
 	PipelineCache::Pipeline pipeline;
 	Check(!Restore(graphics, pipeline, big), "a lookup without binaries or a Vulkan pipeline cache succeeded");
+	Check(!ComputePipelineOnDisk(graphics, big), "a binary was found on disk without the extensions");
 	Destroy(graphics, pipeline);
 	Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
 	      "the large pipeline was not created without binaries");
@@ -324,6 +326,11 @@ int Run(GraphicContext& graphics) {
 			            std::to_string(files.temporary) + " temporary files");
 			const auto path      = files.last;
 			const auto file_size = fs::file_size(path);
+			const auto captured  = fs::last_write_time(path);
+			Check(ComputePipelineOnDisk(graphics, big), "the binary of the large pipeline was not found on disk");
+			Check(!ComputePipelineOnDisk(graphics, small), "a binary was found on disk for a pipeline never created");
+			Check(ListFiles(directory).binaries == 1 && fs::last_write_time(path) == captured,
+			      "a probe of the binaries wrote a file");
 
 			const auto restore_started = std::chrono::steady_clock::now();
 			Check(Restore(graphics, pipeline, big), "the large pipeline was not restored from its binary");
@@ -372,6 +379,7 @@ int Run(GraphicContext& graphics) {
 			Destroy(graphics, pipeline);
 
 			graphics.compute_pipeline_binaries = false;
+			Check(!ComputePipelineOnDisk(graphics, big), "a binary was found on disk while the extensions are off");
 			Check(!Restore(graphics, pipeline, big), "a binary was restored while the extensions are off");
 			Destroy(graphics, pipeline);
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,

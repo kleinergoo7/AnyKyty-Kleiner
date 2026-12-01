@@ -276,6 +276,40 @@ std::vector<double> lastNumbers(const std::string& log, const std::regex& line) 
 const std::regex RecordedStats(R"(recorded libraries: fs (\d+) pr (\d+) from the driver cache \(([0-9.]+) ms avg\); compiled fs (\d+) \(([0-9.]+) ms avg\) pr (\d+) \(([0-9.]+) ms avg\))");
 const std::regex DrawCacheStats(R"(from the driver cache at a draw (\d+))");
 const std::regex StageStats(R"(stage libraries requested: fs (\d+) pr (\d+))");
+const std::regex OnDiskStats(R"(stage libraries requested: fs (\d+) pr (\d+); on disk, created at their first use: fs (\d+) pr (\d+))");
+constexpr std::string_view LibraryCreation = "[kyty-driver-pipeline] kind=graphics";
+constexpr std::string_view ReleasedAtStartup = " pipelines found in the cache and released until their first use";
+constexpr std::string_view LibraryCompile = "[kyty-pipeline-compile] kind=graphics_library ";
+constexpr std::string_view WholeCompile = "[kyty-pipeline-compile] kind=graphics ";
+
+std::size_t compiledLibraries(std::string_view log) {
+    std::size_t found = 0;
+    for (auto at = log.find(LibraryCreation); at != std::string_view::npos; at = log.find(LibraryCreation, at + 1)) {
+        const auto line = log.substr(at, log.find('\n', at) - at);
+        const bool link = line.find("kind=graphics_link ") != std::string_view::npos;
+        found += !link && line.find(" event=no_compile ") == std::string_view::npos ? 1u : 0u;
+    }
+    return found;
+}
+
+void dropRecordedPipelines(const std::filesystem::path& manifest) {
+    std::istringstream lines(readFile(manifest));
+    std::string        kept;
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind("P ", 0) != 0) kept += line + "\n";
+    }
+    std::ofstream(manifest, std::ios::binary | std::ios::trunc) << kept;
+}
+
+void appendSessionAfterFirstMinute(const std::filesystem::path& use) {
+    std::istringstream lines(readFile(use));
+    std::string        session = "S\nT\nW\n";
+    for (std::string line; std::getline(lines, line);) {
+        if (line.size() == 16 && line.find_first_not_of("0123456789abcdef") == std::string::npos) session += line + "\n";
+    }
+    std::ofstream(use, std::ios::binary | std::ios::app) << session;
+}
+
 const std::regex BuiltStats(R"(libraries built vi (\d+) \(([0-9.]+) ms avg\) fo (\d+) \(([0-9.]+) ms avg\) pr (\d+) \(([0-9.]+) ms avg\) fs (\d+) \(([0-9.]+) ms avg\); linked (\d+) \(([0-9.]+) ms avg\))");
 
 }
@@ -404,6 +438,47 @@ int main(int argc, char** argv) {
         require(unrecorded_after.find(BuildLine) == std::string_view::npos && count(unrecorded_after, LinkedRoute) == 1 &&
                     stage_built.size() == 10 && stage_built[4] == 0 && stage_built[6] == 0,
                 "a pair never recorded together must be served by a link of the libraries prepared per stage", unrecorded);
+
+        driver_cache("lazy-seed-driver-cache");
+        const auto lazy_seed = replay(tool, root, "lazy", "seed", recorded, false);
+        require(lazy_seed.completed, "the seed of the lazy restore must draw", lazy_seed);
+        dropRecordedPipelines(root / "lazy" / "_PipelineCache" / "GLNK00001_01.00.kpm");
+        setVariable("KYTY_RECORD_PIPELINE_MANIFEST", "0");
+        setVariable("ANYPS5_NO_SHADER_CACHE", "0");
+        driver_cache("lazy-driver-cache");
+        const auto lazy_store = replay(tool, root, "lazy", "store", other, true);
+        require(lazy_store.completed && lazy_store.frame == control.frame,
+                "the replay that stores the stage library binaries must draw the control frame", lazy_store);
+        if (lazy_store.log.find("Vulkan pipeline binaries: ") == std::string::npos) {
+            std::cout << "pipeline binaries are off on this device; the lazy restore check is skipped\n";
+        } else {
+            appendSessionAfterFirstMinute(root / "lazy" / "_PipelineCache" / "GLNK00001_01.00.use");
+            setVariable("KYTY_PIPELINE_COMPILE_AUDIT", "1");
+            const auto lazy = replay(tool, root, "lazy", "restore", other, true);
+            const auto lazy_start = lazy.log.find(StartupDone);
+            require(lazy.completed && lazy.frame == control.frame && lazy_start != std::string::npos,
+                    "stage libraries created at their first use must draw the control frame", lazy);
+            const auto on_disk = lastNumbers(lazy.log, OnDiskStats);
+            require(on_disk.size() == 4 && on_disk[2] >= 1 && on_disk[3] >= 1,
+                    "the startup must find the fragment shader and pre-rasterization binaries on disk", lazy);
+            const std::string_view before = std::string_view(lazy.log).substr(0, lazy_start);
+            const std::string_view lazy_after = std::string_view(lazy.log).substr(lazy_start);
+            const auto released_at = lazy.log.find(ReleasedAtStartup);
+            const auto released_start = released_at == std::string::npos ? released_at : lazy.log.rfind(": ", released_at);
+            require(count(before, LibraryCreation) == 0 && count(before, LibraryCompile) == 0 &&
+                        count(before, WholeCompile) == 0 && released_start != std::string::npos &&
+                        std::strtol(lazy.log.c_str() + released_start + 2, nullptr, 10) >= 1,
+                    "pipelines and stage libraries found on disk must not be created at startup", lazy);
+            const auto lazy_built = lastNumbers(lazy.log, BuiltStats);
+            require(count(lazy_after, LibraryCreation) >= 1 && compiledLibraries(lazy.log) == 0 &&
+                        count(lazy.log, LibraryCompile) == 0 && count(lazy.log, WholeCompile) == 0 &&
+                        lazy_after.find(BuildLine) == std::string_view::npos &&
+                        lazy_built.size() == 10 && lazy_built[4] == 0 && lazy_built[6] == 0,
+                    "the first draw must create its pipeline from binaries without a compilation", lazy);
+            std::cout << "lazy restore: fs " << on_disk[2] << " pr " << on_disk[3]
+                      << " stage libraries left on disk at startup, " << count(lazy_after, LibraryCreation)
+                      << " pipelines created from their binaries at the first draw\n";
+        }
 
         std::cout << "first startup: fs " << recorded_stats[3] << " compiled (" << recorded_stats[4] << " ms avg), pr "
                   << recorded_stats[5] << " compiled (" << recorded_stats[6] << " ms avg); new state: vi " << built[0]

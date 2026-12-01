@@ -13,6 +13,8 @@ namespace Libs::Graphics {
 enum class GenericServe : uint8_t { Served, NoModule, Unbound, PipelineMissing };
 
 struct ProgramWaitFacts {
+	static constexpr int CodeStoreEmpty = -2;
+
 	bool         compute          = false;
 	GenericServe draw             = GenericServe::Served;
 	bool         generic_prepared = false;

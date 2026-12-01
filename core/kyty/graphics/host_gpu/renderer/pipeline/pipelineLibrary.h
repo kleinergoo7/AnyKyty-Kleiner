@@ -48,12 +48,20 @@ vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineC
 struct BuiltGraphicsPipelineLibrary {
 	vk::Pipeline                    pipeline = nullptr;
 	std::array<vk::ShaderModule, 3> owned_modules {};
+	bool                            restored = false;
 };
 
 BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
     GraphicContext& graphics, vk::PipelineLayout layout, bool native_bindings, const GraphicsPipelineKey& key,
     const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part, vk::PipelineCache cache = nullptr,
     vk::PipelineCreateFlags flags = {});
+[[nodiscard]] bool GraphicsPipelineWholeOnDisk(GraphicContext& graphics, vk::PipelineLayout layout,
+                                               const GraphicsPipelineKey&                 key,
+                                               const std::array<const ShaderModule*, 4>& stages);
+[[nodiscard]] bool GraphicsPipelineLibraryOnDisk(GraphicContext& graphics, vk::PipelineLayout layout,
+                                                 const GraphicsPipelineKey&                 key,
+                                                 const std::array<const ShaderModule*, 4>& stages,
+                                                 PipelineLibraryPart                        part);
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
                                   const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries);
 
@@ -128,6 +136,7 @@ public:
 	void PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	[[nodiscard]] bool PrepareRecorded(const GraphicsPipelineKey& key, const Stages& stages, bool compile);
 	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile);
+	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused);
 	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
 	                    const Stages& stages);
@@ -222,6 +231,7 @@ private:
 	std::atomic<uint64_t>                m_from_cache_ns {0};
 	std::atomic<uint64_t>                m_released {0};
 	std::array<std::atomic<uint64_t>, 2> m_stage_requested {};
+	std::array<std::atomic<uint64_t>, 2> m_stage_on_disk {};
 	size_t                               m_recorded_kept = 0;
 };
 
