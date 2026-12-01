@@ -16,6 +16,7 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1321,15 +1322,25 @@ void ComputeCompileDefectsTest() {
     auto settings = SettingsFor(executable.path, user.path, IdA);
     settings.coverage = RunReport::BackendCoverage(true);
     RunReport::Collector collector(std::move(settings));
+    collector.NoteComputeCompileDefect(0xabcdefULL);
+    collector.NoteComputeCompileDefect(0xabcdefULL);
     for (std::uint64_t index = 0; index < RunReport::MaxComputeCompileDefects + 1; ++index) {
         collector.NoteComputeCompileDefect(0xabcdefULL + index);
     }
+    collector.NoteComputeCompileDefect(0xabcdefULL + RunReport::MaxComputeCompileDefects);
+    collector.NoteComputeCompileDefect(0xabcdefULL + 5);
     const auto snapshot = collector.Snapshot(RunReport::Exit::Clean, {}, 0);
     const auto json = RunReport::Serialize(snapshot, {});
-    Require(snapshot.observed.computeCompileDefects == RunReport::MaxComputeCompileDefects + 1,
+    Require(snapshot.observed.computeCompileDefects == RunReport::MaxComputeCompileDefects + 5,
             "the total missed a post-startup compile");
+    Require(snapshot.observed.computeCompilePrograms.size() == RunReport::MaxComputeCompileDefects,
+            "the program list must hold each program once, up to the cap");
+    std::set<std::uint64_t> distinct(snapshot.observed.computeCompilePrograms.begin(), snapshot.observed.computeCompilePrograms.end());
+    Require(distinct.size() == snapshot.observed.computeCompilePrograms.size() && distinct.count(0xabcdefULL) == 1 &&
+            distinct.count(0xabcdefULL + RunReport::MaxComputeCompileDefects) == 0,
+            "a program that compiled twice must be listed once, and a program past the cap not at all");
     Require(Contains(json, "\"computeCompileDefects\"") && Contains(json, "\"severity\": \"DEFECT\"") &&
-            Contains(json, "\"0000000000abcdef\"") && Contains(json, "\"unlisted\": 1"),
+            Contains(json, "\"0000000000abcdef\"") && Contains(json, "\"unlisted\": 2"),
             "the run report omitted the compute defect, its shader hash, or its unlisted count");
 }
 
@@ -1447,6 +1458,9 @@ void Dump(const fs::path& directory) {
     o.unsupported = {{std::string("VOP3"), std::string("V_CVT_PK_U8_F32"), 256, std::vector<std::string>{"clamp"}, 150}, {std::nullopt, std::nullopt, 4000, std::nullopt, 2}};
     o.imageFormats = {{1, std::string("GuestFormat1"), RunReport::Status::Rejected, 0, 100}, {2, std::nullopt, RunReport::Status::Unknown, 5, 3}};
     o.descriptors = {{0, RunReport::Status::Accepted, 0, 900}, {6, RunReport::Status::Unknown, 3, 2}};
+    o.computeCompileDefects = 5;
+    o.computeCompilePrograms = {0x0123456789abcdefULL, 0x00000000000000ffULL};
+    o.computeCompileUnlisted = 1;
     auto zero = SampleReport();
     zero.observed.coverage = {true, true, true, true, true, true};
     zero.observed.loaded = 1.0; zero.observed.started = 1.2; zero.observed.firstDraw = 3.0;

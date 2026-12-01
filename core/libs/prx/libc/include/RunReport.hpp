@@ -252,6 +252,7 @@ struct Observations {
     std::vector<RenderFailure> renderFailures;
     std::int64_t computeCompileDefects = 0;
     std::vector<std::uint64_t> computeCompilePrograms;
+    std::int64_t computeCompileUnlisted = 0;
     std::vector<FunctionEntry> functions;
     std::vector<UnsupportedEntry> unsupported;
     std::vector<FormatEntry> imageFormats;
@@ -437,6 +438,7 @@ private:
     std::atomic<std::int64_t> compiled{0}, failedShaders{0}, cacheHitCount{0}, compileNanos{0}, slowCompileCount{0};
     static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     std::atomic<std::uint64_t> computeCompileDefects{0};
+    std::atomic<std::uint64_t> computeCompileUnlisted{0};
     std::array<std::atomic<std::uint64_t>, MaxComputeCompileDefects> computeCompilePrograms{};
     std::atomic<int> lost[4];
     std::atomic<const std::atomic<unsigned long long>*> descriptorCounters{nullptr};

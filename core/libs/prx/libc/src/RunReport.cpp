@@ -981,7 +981,7 @@ std::string RenderReport(const Report& report) {
             json.String(nullptr, std::string_view(text));
         }
         json.EndArray();
-        json.Int("unlisted", o.computeCompileDefects - static_cast<std::int64_t>(o.computeCompilePrograms.size()));
+        json.Int("unlisted", o.computeCompileUnlisted);
         json.EndObject();
     }
     json.BeginArray("unsupported");
@@ -1736,8 +1736,15 @@ void Collector::NoteMissingFunction(std::string_view library, std::string_view n
 }
 
 void Collector::NoteComputeCompileDefect(std::uint64_t programHash) noexcept {
-    const auto index = computeCompileDefects.fetch_add(1, std::memory_order_relaxed);
-    if (index < computeCompilePrograms.size()) computeCompilePrograms[index].store(programHash, std::memory_order_relaxed);
+    computeCompileDefects.fetch_add(1, std::memory_order_relaxed);
+    if (programHash != 0) {
+        for (auto& slot : computeCompilePrograms) {
+            auto seen = slot.load(std::memory_order_relaxed);
+            if (seen == 0 && slot.compare_exchange_strong(seen, programHash, std::memory_order_relaxed)) return;
+            if (seen == programHash) return;
+        }
+    }
+    computeCompileUnlisted.fetch_add(1, std::memory_order_relaxed);
 }
 
 Observations Collector::Observe() const {
@@ -1762,10 +1769,12 @@ Observations Collector::Observe() const {
     o.shadersCompiled = compiled;
     o.shadersFailed = failedShaders;
     o.computeCompileDefects = static_cast<std::int64_t>(computeCompileDefects.load(std::memory_order_relaxed));
-    for (std::size_t index = 0; index < std::min<std::uint64_t>(o.computeCompileDefects, computeCompilePrograms.size()); ++index) {
-        const auto hash = computeCompilePrograms[index].load(std::memory_order_relaxed);
-        if (hash != 0) o.computeCompilePrograms.push_back(hash);
+    for (const auto& slot : computeCompilePrograms) {
+        const auto hash = slot.load(std::memory_order_relaxed);
+        if (hash == 0) break;
+        o.computeCompilePrograms.push_back(hash);
     }
+    o.computeCompileUnlisted = static_cast<std::int64_t>(computeCompileUnlisted.load(std::memory_order_relaxed));
     if (settings.coverage.shaders) {
         o.cacheHits = cacheHitCount.load();
         o.shaderCompileMs = CompileMilliseconds();

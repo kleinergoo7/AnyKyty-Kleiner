@@ -177,6 +177,21 @@
             }
           }
         },
+        "computeCompileDefects": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["severity", "count", "programs", "unlisted"],
+          "properties": {
+            "severity": { "const": "DEFECT" },
+            "count": { "$ref": "#/$defs/positiveCount" },
+            "programs": {
+              "type": "array",
+              "maxItems": 128,
+              "items": { "type": "string", "pattern": "^[0-9a-f]{16}$" }
+            },
+            "unlisted": { "$ref": "#/$defs/count" }
+          }
+        },
         "unsupported": {
           "type": "array",
           "maxItems": 200,
