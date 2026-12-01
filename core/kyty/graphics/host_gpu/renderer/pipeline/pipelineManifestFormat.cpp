@@ -834,8 +834,8 @@ bool ReadModule(std::span<const std::string_view> tokens, ManifestModule& module
 		}
 	}
 	ReadElements(r, "si", images);
+	ShaderRecompiler::IR::OrderDenseCandidates(module.specialization);
 	if (stage == ShaderType::Compute) {
-		ShaderRecompiler::IR::OrderDenseCandidates(module.specialization);
 		ShaderRecompiler::IR::NormalizeComputeTableMappings(module.specialization);
 	}
 	ReadElements(r, "ss", samplers);

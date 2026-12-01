@@ -2197,9 +2197,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			}
 		}
 	}
-	if (program.stage == ShaderType::Compute) {
-		OrderDenseCandidates(snapshot, specialization);
-		if (!snapshot.image_tables.empty()) NormalizeComputeTableMappings(specialization, &snapshot);
+	OrderDenseCandidates(snapshot, specialization);
+	if (program.stage == ShaderType::Compute && !snapshot.image_tables.empty()) {
+		NormalizeComputeTableMappings(specialization, &snapshot);
 	}
 	CompactImages(snapshot.images, [&](size_t index) { return !specialization.images[index].fmask; });
 	return true;
