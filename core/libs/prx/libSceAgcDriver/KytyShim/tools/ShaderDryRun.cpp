@@ -269,6 +269,7 @@ struct Translator {
 			if (recipe.generic_graphics) refusal.insert(0, "generic_");
 			return false;
 		}
+		IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
 		const bool runtime_stride = recipe.stage == ShaderType::Vertex || recipe.stage == ShaderType::Mesh ||
 		                            recipe.stage == ShaderType::Pixel ||
 		                            (recipe.stage == ShaderType::Compute && runtime_strides.contains(recipe.ProgramHash()));
