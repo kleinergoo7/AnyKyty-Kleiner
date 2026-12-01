@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/localMemoryBudget.h"
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -86,6 +87,14 @@ struct GraphicContext {
 	bool                               pipeline_cache_persistent              = true;
 	bool                               compute_pipeline_binaries              = false;
 	std::filesystem::path              compute_pipeline_binary_directory;
+	std::atomic<bool>                   guest_pipelines_started                 {false};
+	void (*report_compute_compile_defect)(uint64_t) noexcept = nullptr;
+
+	void BeginGuestPipelines() noexcept {
+		if (!guest_pipelines_started.load(std::memory_order_relaxed)) {
+			guest_pipelines_started.store(true, std::memory_order_release);
+		}
+	}
 #endif
 	bool                                      mesh_shader_enabled                   = false;
 	bool                                      shader_float16_enabled                = false;

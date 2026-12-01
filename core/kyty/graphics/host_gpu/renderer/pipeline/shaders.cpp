@@ -121,14 +121,17 @@ bool PipelineCompileAuditEnabled() {
 }
 
 vk::Result CreateAuditedPipeline(const GraphicContext& graphics, const char* kind, uint64_t variant,
-                                 vk::PipelineCreateFlags flags, vk::Pipeline& out, auto&& create) {
-	if (!PipelineCompileAuditEnabled()) {
+                                 vk::PipelineCreateFlags flags, vk::Pipeline& out, auto&& create,
+                                 bool verify = false) {
+	const bool audit = PipelineCompileAuditEnabled();
+	if (!audit && !verify) {
 		return create(flags);
 	}
 
 	constexpr auto no_compile = vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 	const bool     lookup     = static_cast<bool>(flags & no_compile);
 	const auto     log        = [&](const char* event, vk::Result result) {
+		if (!audit) return;
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-driver-pipeline] kind={} variant={:016x} mode={} event={} result={} source={} monotonic_ns={}\n",
 		    kind, variant, lookup ? "lookup" : "create", event, vk::to_string(result), PipelineWorkSourceName(),
@@ -154,6 +157,21 @@ vk::Result CreateAuditedPipeline(const GraphicContext& graphics, const char* kin
 		out = nullptr;
 	}
 	return create(flags);
+}
+
+bool GuestComputeCompileDiagnosticsOn(const GraphicContext& graphics) {
+	return graphics.guest_pipelines_started.load(std::memory_order_acquire) &&
+	       (graphics.report_compute_compile_defect != nullptr || Common::FrameProfile::On());
+}
+
+void ReportComputeCompileDefect(const GraphicContext& graphics, uint64_t hash) {
+	if (!GuestComputeCompileDiagnosticsOn(graphics)) return;
+	if (graphics.report_compute_compile_defect != nullptr) graphics.report_compute_compile_defect(hash);
+	if (Common::FrameProfile::On()) [[unlikely]] {
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::ComputeCompileDefects);
+		Common::FrameProfile::Tally(Common::FrameProfile::EventKind::Defect, Common::FrameProfile::OpKind::Dispatch,
+		                           hash, "DEFECT: compute pipeline compiled after startup");
+	}
 }
 
 void AuditBinaryCreation(const char* kind, uint64_t variant, bool lookup, std::string_view mode,
@@ -507,7 +525,7 @@ bool SaveComputeBinary(vk::Device device, const std::filesystem::path& path, Com
 template <class CreateInfo>
 std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphics, CreateInfo info,
                                                    vk::PipelineCache driver_cache, ComputePipelineCacheMode cache_mode,
-                                                   vk::Pipeline& pipeline, const char*& mode) {
+                                                   vk::Pipeline& pipeline, const char*& mode, uint64_t shader_hash) {
 	const auto device = graphics.device;
 	info.flags &= ~vk::PipelineCreateFlags(vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 	vk::PipelineBinaryKeyKHR  exact {};
@@ -569,6 +587,9 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	             vk::PipelineCreateFlagBits2KHR::eCaptureDataKHR};
 	auto capture  = info;
 	capture.pNext = &flags;
+	if constexpr (std::is_same_v<CreateInfo, vk::ComputePipelineCreateInfo>) {
+		ReportComputeCompileDefect(graphics, shader_hash);
+	}
 	DriverClock::duration elapsed {};
 	const auto result = TimeDriverCall([&] { return MemoryTelemetry::Create(device, nullptr, capture, pipeline); }, elapsed);
 	if (result != vk::Result::eSuccess || !pipeline) {
@@ -1737,7 +1758,8 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		const bool driver_lookup = lookup && graphics.pipeline_cache_lookup_enabled && driver_cache;
 		std::optional<vk::Result> binary;
 		if (CanUseComputeBinaries(graphics, module)) {
-			binary = CreatePipelineWithBinary(graphics, info, driver_cache, cache_mode, pipeline.pipeline, mode);
+			binary = CreatePipelineWithBinary(graphics, info, driver_cache, cache_mode, pipeline.pipeline, mode,
+			                                  module.info.shader_hash);
 		}
 		if (binary) {
 			AuditBinaryCreation("compute", module.id, lookup, mode, *binary);
@@ -1749,6 +1771,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 				info.flags = flags;
 				const auto call = [&] { return MemoryTelemetry::Create(graphics.device, driver_cache, info, pipeline.pipeline); };
 				if (flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired) return call();
+				ReportComputeCompileDefect(graphics, module.info.shader_hash);
 				DriverClock::duration elapsed {};
 				const auto result = TimeDriverCall(call, elapsed);
 				const char* binary_state = !PipelineBinariesUsable(graphics)                  ? "off"
@@ -1760,7 +1783,9 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 				LogDriverCompile("compute", "-", binary_state, cache, elapsed, result, false);
 				return result;
 			};
-			result = CreateAuditedPipeline(graphics, "compute", module.id, info.flags, pipeline.pipeline, create);
+			const bool verify = !lookup && cache_mode == ComputePipelineCacheMode::Full && driver_cache &&
+			                    GuestComputeCompileDiagnosticsOn(graphics);
+			result = CreateAuditedPipeline(graphics, "compute", module.id, info.flags, pipeline.pipeline, create, verify);
 		}
 #else
 		result = MemoryTelemetry::Create(graphics.device, driver_cache, info, pipeline.pipeline);

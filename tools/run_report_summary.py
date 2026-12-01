@@ -129,6 +129,19 @@ def render(report):
         unlisted = failures["total"] - total_count(failures["causes"], "count")
         if unlisted > 0:
             lines.append(f"  - {count_text(unlisted, 'failure')} with unavailable detail")
+    if defects := shaders.get("computeCompileDefects"):
+        if not isinstance(defects, dict) or not isinstance(defects.get("programs", []), list):
+            raise ValueError("report field 'shaders.computeCompileDefects' must be an object with a programs array")
+        programs = defects.get("programs", [])
+        lines.append(f"DEFECT: {count_text(defects.get('count'), 'compute pipeline compile')} after startup "
+                     f"across {count_text(len(programs), 'listed program')}")
+        for program in programs[:DIAGNOSTIC_PREVIEW_LIMIT]:
+            lines.append(f"  - program {text(program)}")
+        if len(programs) > DIAGNOSTIC_PREVIEW_LIMIT:
+            remaining = len(programs) - DIAGNOSTIC_PREVIEW_LIMIT
+            lines.append(f"  - {remaining} more program{'' if remaining == 1 else 's'} in the full report")
+        if defects.get("unlisted"):
+            lines.append(f"  - {count_text(defects['unlisted'], 'compile')} of programs beyond the list")
     if coverage.get("unsupported"):
         unsupported = diagnostic_entries(report, "shaders", "unsupported")
         total = total_count(unsupported, "count")

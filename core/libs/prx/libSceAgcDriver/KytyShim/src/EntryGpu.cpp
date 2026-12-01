@@ -163,6 +163,9 @@ void Initialize() {
     const auto width = Config::GetScreenWidth();
     const auto height = Config::GetScreenHeight();
     auto& presenter = WindowInit(width, height);
+    if (LibcRunReportEnabled_nid_no_patch()) {
+        presenter.Renderer().GetGraphics().report_compute_compile_defect = LibcRunReportComputeCompileDefect_nid_no_patch;
+    }
     KytyShim::ReportNativeRayTracing(presenter.Renderer().GetGraphics());
     KytyShim::Entry::NoteRunReportGpu(presenter.Renderer().GetGraphics());
     if (hostReport) KytyShim::Entry::ReportKytyHost(presenter.Renderer().GetGraphics());

@@ -970,6 +970,20 @@ std::string RenderReport(const Report& report) {
         json.EndArray();
         json.EndObject();
     }
+    if (o.computeCompileDefects != 0) {
+        json.BeginObject("computeCompileDefects");
+        json.String("severity", std::string_view("DEFECT"));
+        json.Int("count", o.computeCompileDefects);
+        json.BeginArray("programs");
+        for (const auto hash : o.computeCompilePrograms) {
+            char text[17];
+            std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
+            json.String(nullptr, std::string_view(text));
+        }
+        json.EndArray();
+        json.Int("unlisted", o.computeCompileUnlisted);
+        json.EndObject();
+    }
     json.BeginArray("unsupported");
     for (const auto& entry : o.unsupported) {
         json.BeginObject();
@@ -1721,6 +1735,18 @@ void Collector::NoteMissingFunction(std::string_view library, std::string_view n
     }
 }
 
+void Collector::NoteComputeCompileDefect(std::uint64_t programHash) noexcept {
+    computeCompileDefects.fetch_add(1, std::memory_order_relaxed);
+    if (programHash != 0) {
+        for (auto& slot : computeCompilePrograms) {
+            auto seen = slot.load(std::memory_order_relaxed);
+            if (seen == 0 && slot.compare_exchange_strong(seen, programHash, std::memory_order_relaxed)) return;
+            if (seen == programHash) return;
+        }
+    }
+    computeCompileUnlisted.fetch_add(1, std::memory_order_relaxed);
+}
+
 Observations Collector::Observe() const {
     Observations o;
     o.coverage = settings.coverage;
@@ -1742,6 +1768,13 @@ Observations Collector::Observe() const {
     }
     o.shadersCompiled = compiled;
     o.shadersFailed = failedShaders;
+    o.computeCompileDefects = static_cast<std::int64_t>(computeCompileDefects.load(std::memory_order_relaxed));
+    for (const auto& slot : computeCompilePrograms) {
+        const auto hash = slot.load(std::memory_order_relaxed);
+        if (hash == 0) break;
+        o.computeCompilePrograms.push_back(hash);
+    }
+    o.computeCompileUnlisted = static_cast<std::int64_t>(computeCompileUnlisted.load(std::memory_order_relaxed));
     if (settings.coverage.shaders) {
         o.cacheHits = cacheHitCount.load();
         o.shaderCompileMs = CompileMilliseconds();
@@ -2050,6 +2083,10 @@ extern "C" void LibcRunReportRenderFailure_nid_no_patch(uint8_t kind, uint8_t ca
 
 extern "C" void LibcRunReportShaderCompileTime_nid_no_patch(long long nanoseconds) noexcept {
     if (collector != nullptr) collector->NoteCompileTime(nanoseconds);
+}
+
+extern "C" void LibcRunReportComputeCompileDefect_nid_no_patch(std::uint64_t programHash) noexcept {
+    if (collector != nullptr) collector->NoteComputeCompileDefect(programHash);
 }
 
 extern "C" void LibcRunReportUnsupportedInstruction_nid_no_patch(const char* encoding, const char* opcode, long long opcodeValue, const char* file, int line) noexcept {

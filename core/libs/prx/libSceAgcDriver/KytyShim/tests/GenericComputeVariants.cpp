@@ -527,8 +527,6 @@ void CheckBufferBounds(const IR::ResourcePlan& plan, const Texture& texture, boo
 }
 
 void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on);
-void FallbackRoom(const IR::ResourcePlan& plan);
-void FallbackRoomHysteresis(const IR::ResourcePlan& plan);
 
 void Generic(bool on) {
 	const auto program = Translate();
@@ -626,55 +624,6 @@ void Generic(bool on) {
 	      "the widened module serves the plain shape");
 	LazyReadiness(plan, floats.specialization, widened, a, c, on);
 	FallbackFirstOnlyBeyondArms(plan, floats.specialization, on);
-	FallbackRoom(plan);
-	FallbackRoomHysteresis(plan);
-}
-
-void FallbackRoomHysteresis(const IR::ResourcePlan& plan) {
-	const auto table_of = [](uint32_t candidates) {
-		std::vector<Texture> textures;
-		for (uint32_t index = 0; index < candidates; ++index)
-			textures.push_back(MakeTexture(TextureA + uint64_t {index} * 0x1000u, Format8888));
-		return textures;
-	};
-	std::array<uint32_t, 16> user_data {};
-	auto                     first = Materialize(plan, table_of(2u), 0, 3, &user_data);
-	Check(first.ok, "the first dispatch of two candidates materializes");
-	if (!first.ok) return;
-	IR::ResourceSpecialization fallback;
-	{
-		const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
-		IR::ResourceSnapshot snapshot;
-		Check(IR::MaterializeFallbackResources(plan, runtime, snapshot, fallback), "the first fallback materializes");
-	}
-	uint32_t rebuilds = 0;
-	for (const uint32_t candidates: {3u, 9u, 10u, 8u, 9u, 10u, 8u}) {
-		auto dispatch = Materialize(plan, table_of(candidates), 0, 3, &user_data);
-		if (!dispatch.ok) continue;
-		if (!IR::FallbackRoomExceeded(plan, fallback, dispatch.specialization)) continue;
-		++rebuilds;
-		const std::array<const IR::ResourceSpecialization*, 1> known {&dispatch.specialization};
-		const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
-		IR::ResourceSnapshot snapshot;
-		IR::ResourceSpecialization rebuilt;
-		if (IR::MaterializeFallbackResources(plan, runtime, snapshot, rebuilt, known)) fallback = std::move(rebuilt);
-	}
-	Check(rebuilds == 1u, "candidates growing to nine then moving by one rebuild the fallback once, not " + std::to_string(rebuilds));
-}
-
-void FallbackRoom(const IR::ResourcePlan& plan) {
-	std::vector<Texture> many;
-	for (uint32_t index = 0; index < 9u; ++index) many.push_back(MakeTexture(TextureA + uint64_t {index} * 0x1000u, Format8888));
-	const auto small = Materialize(plan, {MakeTexture(TextureA, Format8888), MakeTexture(TextureB, Format8888)});
-	const auto large = Materialize(plan, many);
-	Check(small.ok && large.ok && large.specialization.images.size() > small.specialization.images.size(),
-	      "nine distinct candidates need more slots than two");
-	if (!small.ok || !large.ok) return;
-	Check(IR::FallbackRoomExceeded(plan, small.specialization, large.specialization),
-	      "a dispatch with more candidates than the fallback has slots exceeds the fallback's room");
-	Check(!IR::FallbackRoomExceeded(plan, large.specialization, small.specialization) &&
-	          !IR::FallbackRoomExceeded(plan, small.specialization, small.specialization),
-	      "a dispatch that fits the fallback's slots does not exceed its room");
 }
 
 void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::ResourceSpecialization& table_spec, bool on) {
