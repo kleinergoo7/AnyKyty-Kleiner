@@ -1550,6 +1550,11 @@ struct Bench {
 
 	static void CountImageRoots(const IR::ResourcePlan& plan, const Group& group, Tally& tally) {
 		const auto roots = plan.info.images.size();
+		const bool keyed = std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(roots)), [&](uint32_t index) {
+			return !IR::ComputeHeapImage(plan, index) && !IR::ComputeBankImage(plan, index);
+		});
+		if (roots != 0u) ++tally.image_roots["programs-with-images"];
+		if (keyed) ++tally.image_roots["programs-keeping-image-fields"];
 		for (uint32_t index = 0; index < roots; ++index) {
 			const auto& image = plan.info.images[index];
 			const auto* source = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
