@@ -112,6 +112,7 @@ void RenderContext::ShutdownGpu() {
 	m_video_out = nullptr;
 	m_render_executor.ReportThin();
 	m_pipeline_cache.FlushManifestRecording();
+	m_pipeline_cache.FlushDriverCache();
 }
 
 bool RenderContext::CloseGuestMemory() {

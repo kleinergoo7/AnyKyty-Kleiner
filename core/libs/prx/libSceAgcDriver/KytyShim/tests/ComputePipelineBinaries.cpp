@@ -344,7 +344,10 @@ int Run(GraphicContext& graphics) {
 			Check(fs::last_write_time(path) != old_time, "a creation for a known miss read the binary instead of compiling");
 
 			const auto valid = ReadFile(path);
-			Require(valid.size() == file_size, "the binary file changed size when written again");
+			Require(valid.size() > HeaderSize, "the binary file written again is empty or truncated");
+			Require(Restore(graphics, pipeline, big), "the binary file written again was not restored");
+			Check(dispatcher.Run(pipeline, 11u) == Expected(11u, BigSteps), "the pipeline written again computes a wrong value");
+			Destroy(graphics, pipeline);
 			auto flipped = valid;
 			flipped.back() = static_cast<char>(flipped.back() ^ 0x5a);
 			RefusedFile(graphics, dispatcher, big, path, flipped, "corrupted", 13u);

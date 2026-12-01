@@ -3768,6 +3768,50 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 	}
 }
 
+std::optional<ShaderRecompiler::ShaderSource> PrepareManifestShader(
+    const ManifestModule& record, std::span<const uint32_t> code,
+    const ShaderRecompiler::CompileOptions& options, std::string& refusal) {
+	auto source = ShaderRecompiler::PrepareShaderSource(code, options);
+	if (source.unsupported_call_pc != UINT32_MAX) {
+		refusal = fmt::format("unsupported_call_pc_{:x}", source.unsupported_call_pc);
+	} else if (source.calls.empty() != record.function_code.empty()) {
+		refusal = source.calls.empty() ? "function_code_without_calls" : fmt::format("calls_{}", source.calls.size());
+	} else if (!source.calls.empty() && !ShaderRecompiler::LinkShaderSource(source, record.function_code)) {
+		refusal = "function_code_does_not_fit";
+	} else {
+		return source;
+	}
+	return {};
+}
+
+bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
+                                   const ShaderRecompiler::IR::ResourcePlan& plan,
+                                   std::span<const uint32_t> recorded_tables,
+                                   ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                   std::string& refusal) {
+	if (record.generic_graphics) {
+		const char* shape_refusal = "shape";
+		if (ShaderRecompiler::IR::GenericGraphicsShape(plan, specialization, &shape_refusal, recorded_tables)) return true;
+		refusal = shape_refusal;
+	} else {
+		if (ShaderRecompiler::IR::ResourceSpecializationFits(program, specialization)) return true;
+		refusal = "specialization_does_not_fit";
+	}
+	return false;
+}
+
+void NormalizeManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
+                                     bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                     ShaderRecompiler::IR::ResourceSpecialization* addressed) {
+	const bool compute = record.stage == ShaderType::Compute && !record.generic_graphics;
+	if (compute) ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
+	if (runtime_stride) ShaderRecompiler::IR::ReadStridesAtRunTime(plan, specialization);
+	if (addressed != nullptr) *addressed = specialization;
+#if defined(ANYPS5_KYTY)
+	if (compute) ShaderRecompiler::IR::ShareNullBufferVariants(plan, specialization, runtime_stride);
+#endif
+}
+
 void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t> code,
                                         std::span<const uint32_t> back_code, const std::stop_token& stop, bool guest_traversal) {
 	auto&       state  = *m_manifest;
@@ -3892,12 +3936,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	const bool runtime_stride = RuntimeStride(record.stage, key.hash);
 	const auto normalize = [&](const ShaderRecompiler::IR::ResourcePlan& known, ShaderRecompiler::IR::ResourceSpecialization& shape,
 	                           ShaderRecompiler::IR::ResourceSpecialization& addressed) {
-		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(known, shape);
-		if (runtime_stride) ShaderRecompiler::IR::ReadStridesAtRunTime(known, shape);
-		addressed = shape;
-#if defined(ANYPS5_KYTY)
-		ShaderRecompiler::IR::ShareNullBufferVariants(known, shape, runtime_stride);
-#endif
+		NormalizeManifestSpecialization(record, known, runtime_stride, shape, &addressed);
 	};
 	bool claimed_translation = false;
 	bool claimed_shape       = false;
@@ -3976,68 +4015,34 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	std::unique_ptr<ShaderRecompiler::ShaderSource>   call_source;
 	const auto what = fmt::format("module {:016x}", record.code_hash);
 	const bool ran = RunDroppable(state.dropped, record.from_assets, record.code_hash, 0, what, [&] {
-		auto source = ShaderRecompiler::PrepareShaderSource(code, options);
-		if (source.unsupported_call_pc != UINT32_MAX) {
-			refusal = fmt::format("unsupported_call_pc_{:x}", source.unsupported_call_pc);
-			return;
-		}
-		if (source.calls.empty() != record.function_code.empty()) {
-			refusal = source.calls.empty() ? "function_code_without_calls" : fmt::format("calls_{}", source.calls.size());
-			return;
-		}
-		if (!source.calls.empty() && !ShaderRecompiler::LinkShaderSource(source, record.function_code)) {
-			refusal = "function_code_does_not_fit";
-			return;
-		}
-		auto translated = ShaderRecompiler::TranslateProgram(source.linked ? source.linked->decoded : source.decoded,
+		auto source = PrepareManifestShader(record, code, options, refusal);
+		if (!source) return;
+		auto translated = ShaderRecompiler::TranslateProgram(source->linked ? source->linked->decoded : source->decoded,
 		                                                     options);
 		plan = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+		std::vector<uint32_t> recorded_tables;
 		if (record.generic_graphics) {
-			std::vector<uint32_t> recorded_tables;
-			{
-				std::scoped_lock lock(state.mutex);
-				if (const auto found = state.recorded_tables.find(record.ProgramHash()); found != state.recorded_tables.end())
-					recorded_tables = found->second;
-			}
-			const char* shape_refusal = "shape";
-			if (!ShaderRecompiler::IR::GenericGraphicsShape(*plan, specialization, &shape_refusal, recorded_tables)) {
-				refusal         = shape_refusal;
-				generic_refusal = true;
-				return;
-			}
-		} else if (!ShaderRecompiler::IR::ResourceSpecializationFits(translated.program, record.specialization)) {
-			refusal = "specialization_does_not_fit";
+			std::scoped_lock lock(state.mutex);
+			if (const auto found = state.recorded_tables.find(record.ProgramHash()); found != state.recorded_tables.end())
+				recorded_tables = found->second;
+		}
+		if (!ResolveManifestSpecialization(record, translated.program, *plan, recorded_tables, specialization, refusal)) {
+			generic_refusal = record.generic_graphics;
 			return;
 		}
-		const auto recorded_addresses = specialization;
-		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(*plan, specialization);
-		if (RuntimeStride(record.stage, key.hash))
-			ShaderRecompiler::IR::ReadStridesAtRunTime(*plan, specialization);
-		if (specialization != recorded_addresses) {
-			LockPrograms();
-			compiled = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
-			                              record.function_code);
-			UnlockPrograms();
-			if (compiled != nullptr) {
-				return;
-			}
-		}
-#if defined(ANYPS5_KYTY)
 		const auto recorded = specialization;
-		if (!record.generic_graphics && record.stage == ShaderType::Compute) {
-			ShaderRecompiler::IR::ShareNullBufferVariants(
-			    *plan, specialization, RuntimeStride(record.stage, key.hash));
-		}
-		if (specialization != recorded) {
+		ShaderRecompiler::IR::ResourceSpecialization addressed;
+		NormalizeManifestSpecialization(record, *plan, runtime_stride, specialization, &addressed);
+		for (const auto* shape: {&addressed, &specialization}) {
+			if (*shape == recorded || (shape == &specialization && specialization == addressed)) continue;
 			LockPrograms();
-			compiled = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
+			compiled = FindCompiledModule(key, *shape, record.push_data_cursor, record.generic_graphics,
 			                              record.function_code);
 			UnlockPrograms();
 			if (compiled != nullptr) {
 				return;
 			}
 		}
-#endif
 		if (claimed_translation) {
 			std::scoped_lock lock(state.mutex);
 			state.translated_plans.emplace(key, plan);
@@ -4047,7 +4052,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		module          = BuildModule(key, options, std::move(translated), specialization, record.function_code,
 		                              record.push_data_cursor, spirv, plain_spirv, &build_refusal);
 		if (!module) refusal = build_refusal.empty() ? "build_refused" : fmt::format("build_{}", build_refusal);
-		if (module && source.linked) call_source = std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source));
+		if (module && source->linked) call_source = std::make_unique<ShaderRecompiler::ShaderSource>(std::move(*source));
 	});
 	admitted.Reset();
 	if (!ran) refusal = "dropped_after_fatal_error";
@@ -4546,12 +4551,13 @@ void PipelineCache::ManifestProgress(bool force) {
 	ManifestLog("Pipeline manifest: {} at {:.1f} s: {} modules compiled ({:.0f} ms), {} compiled "
 	            "already, {} failed, {} waiting for their shaders; {} pipelines and {} compute "
 	            "pipelines created ({:.0f} ms), {} created already, {} failed; {} compute failed; {} records dropped "
-	            "after a fatal error",
+	            "after a fatal error (creation time includes admission)",
 	            idle ? "idle" : "stopped", Seconds(now - state.start), state.built,
 	            Milliseconds(state.build_ns), state.found, state.failed, waiting, state.pipelines,
 	            state.compute, Milliseconds(state.pipeline_ns), state.pipelines_known,
 	            state.pipelines_failed, state.compute_failed, state.dropped.load(std::memory_order_relaxed));
 #if defined(ANYPS5_KYTY)
+	LogDriverCompileSummary("manifest");
 	ManifestLog("Pipeline manifest: {} pipelines found in the cache and released until their first use; the pipelines "
 	            "of the {} shaders of the last session's first minute stay created",
 	            MemoryTelemetry::released_pipelines.load(std::memory_order_relaxed), m_use_order != nullptr ? m_use_order->startup : 0u);

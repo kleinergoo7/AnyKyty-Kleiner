@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <functional>
 #include <iosfwd>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -78,6 +79,15 @@ struct PipelineManifest {
 bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std::filesystem::path> images,
                           std::ostream& code_store,
                           std::ostream& creation_records, std::ostream& shipped_recipes, std::ostream& report);
+
+[[nodiscard]] std::optional<ShaderRecompiler::ShaderSource> PrepareManifestShader(
+    const ManifestModule& record, std::span<const uint32_t> code,
+    const ShaderRecompiler::CompileOptions& options, std::string& refusal);
+[[nodiscard]] bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
+                                                 const ShaderRecompiler::IR::ResourcePlan& plan,
+                                                 std::span<const uint32_t> recorded_tables,
+                                                 ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                                 std::string& refusal);
 
 void NormalizeManifestInput(ManifestModule& module);
 
