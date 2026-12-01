@@ -82,6 +82,10 @@ public:
 
 	[[nodiscard]] uint64_t Load() const noexcept { return m_value.load(std::memory_order_acquire); }
 
+	[[nodiscard]] bool HasWaiter() const noexcept {
+		return m_wait_target.load(std::memory_order_acquire) != NoTarget;
+	}
+
 	void Publish(uint64_t value) noexcept { m_value.store(value, std::memory_order_release); }
 
 	void Notify() noexcept {

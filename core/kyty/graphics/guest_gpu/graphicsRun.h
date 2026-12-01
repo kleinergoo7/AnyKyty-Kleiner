@@ -68,6 +68,10 @@ public:
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
 	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
 	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
+	[[nodiscard]] bool ExecutionWaiting() const noexcept { return m_executed.HasWaiter(); }
+	[[nodiscard]] uint32_t PendingCommands() const noexcept {
+		return m_pending_commands.load(std::memory_order_acquire);
+	}
 #if defined(ANYPS5_KYTY)
 	void NoteBlockedWait(uint64_t address, uint64_t size, uint64_t reference, uint64_t mask,
 	                     uint32_t function);
