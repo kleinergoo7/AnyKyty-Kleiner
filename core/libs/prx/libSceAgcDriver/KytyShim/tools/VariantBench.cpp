@@ -24,6 +24,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #include <zstd.h>
 
@@ -1814,7 +1815,11 @@ struct Bench {
 				game.runtime_compute_buffer_addresses = true;
 				IR::ResourceSnapshot game_snapshot;
 				Spec                 game_attempt;
+				auto       recorded_roots    = std::exchange(heap.scalar_roots, std::nullopt);
+				auto       recorded_profiles = std::exchange(heap.table_profiles, std::nullopt);
 				const bool game_done = done && IR::MaterializeResources(plan, game, game_snapshot, game_attempt);
+				heap.scalar_roots    = std::move(recorded_roots);
+				heap.table_profiles  = std::move(recorded_profiles);
 				t_guest = nullptr;
 				if (g_trace)
 					std::fprintf(stderr, "entries %u materialized %d difference %s\n", entries, done ? 1 : 0,
