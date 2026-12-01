@@ -144,6 +144,7 @@ struct Tally {
 	size_t                        modules_max       = 0;
 	size_t                        programs          = 0;
 	size_t                        programs_prepared = 0;
+	size_t                        runtime_states    = 0;
 	size_t                        extra_modes       = 0;
 	size_t                        extra_descriptors = 0;
 	size_t                        extra_shapes      = 0;
@@ -169,6 +170,7 @@ struct Tally {
 		modules_max = std::max(modules_max, other.modules_max);
 		programs += other.programs;
 		programs_prepared += other.programs_prepared;
+		runtime_states += other.runtime_states;
 		extra_modes += other.extra_modes;
 		extra_descriptors += other.extra_descriptors;
 		extra_shapes += other.extra_shapes;
@@ -269,23 +271,43 @@ struct Coverage {
 					++tally.refusals[refusal];
 					continue;
 				}
-				++tally.per_state[result.modules.size()];
-				tally.modules += result.modules.size();
-				tally.modules_max = std::max(tally.modules_max, result.modules.size());
-				std::set<std::pair<bool, bool>> modes;
-				std::set<std::tuple<bool, bool, bool, bool>> descriptors;
 				for (size_t i = 0; i < result.modules.size(); ++i) {
-					const auto& input = std::get<ShaderComputeInputInfo>(result.modules[i].input);
-					modes.emplace(input.dispatch_thread_dimensions, input.dispatch_indirect_threads);
-					descriptors.emplace(input.dispatch_thread_dimensions, input.dispatch_indirect_threads,
-					                    result.modules[i].runtime_buffers, result.modules[i].runtime_samplers);
+					const auto identity = KeyOf(result.modules[i], result.modules[i].specialization).identity;
+					if (std::ranges::any_of(prepared, [&](const ManifestModule& module) {
+						    return KeyOf(module, module.specialization).identity == identity;
+					    }))
+						continue;
 					prepared.push_back(result.modules[i]);
 					origin.push_back(result.recorded[i]);
 					tally.modules_recorded += result.recorded[i];
 				}
+			}
+			std::map<std::pair<uint32_t, std::vector<uint32_t>>, std::vector<const ManifestModule*>> by_state;
+			for (const auto& module: prepared) {
+				auto input                       = std::get<ShaderComputeInputInfo>(module.input);
+				input.host_subgroup_size         = 0;
+				input.dispatch_thread_dimensions = false;
+				input.dispatch_indirect_threads  = false;
+				std::vector<uint32_t> state;
+				BuildStageStaticKey(input, state);
+				by_state[{module.user_data_count, std::move(state)}].push_back(&module);
+			}
+			tally.runtime_states += by_state.size();
+			for (const auto& [state, modules]: by_state) {
+				++tally.per_state[modules.size()];
+				tally.modules += modules.size();
+				tally.modules_max = std::max(tally.modules_max, modules.size());
+				std::set<std::pair<bool, bool>> modes;
+				std::set<std::tuple<bool, bool, bool, bool>> descriptors;
+				for (const auto* module: modules) {
+					const auto& input = std::get<ShaderComputeInputInfo>(module->input);
+					modes.emplace(input.dispatch_thread_dimensions, input.dispatch_indirect_threads);
+					descriptors.emplace(input.dispatch_thread_dimensions, input.dispatch_indirect_threads,
+					                    module->runtime_buffers, module->runtime_samplers);
+				}
 				tally.extra_modes += modes.size() - 1u;
 				tally.extra_descriptors += descriptors.size() - modes.size();
-				tally.extra_shapes += result.modules.size() - descriptors.size();
+				tally.extra_shapes += modules.size() - descriptors.size();
 			}
 			if (!prepared.empty()) ++tally.programs_prepared;
 		}
@@ -430,11 +452,12 @@ int RunPrepareCoverage(int argc, char** argv) {
 	            "records %s\n",
 	            programs.rows, total.programs, total.states, total.states_refused, total.programs_prepared,
 	            use_records ? "used" : "ignored");
-	std::printf("modules: %zu for %zu prepared states, %.3f per state, max %zu; %zu from recorded recipes, %zu synthesized\n",
-	            total.modules, prepared_states,
-	            prepared_states ? static_cast<double>(total.modules) / static_cast<double>(prepared_states) : 0.0,
+	std::printf("modules: %zu distinct for %zu prepared header states and %zu run-time static states, %.3f per run-time "
+	            "state, max %zu; %zu from recorded recipes, %zu synthesized\n",
+	            total.modules, prepared_states, total.runtime_states,
+	            total.runtime_states ? static_cast<double>(total.modules) / static_cast<double>(total.runtime_states) : 0.0,
 	            total.modules_max, total.modules_recorded, total.modules - total.modules_recorded);
-	std::printf("modules per state:");
+	std::printf("modules per run-time state:");
 	for (const auto& [count, states]: total.per_state) std::printf(" %zu:%zu", count, states);
 	std::printf("\nextra modules beyond one per state: %zu dispatch modes, %zu descriptor modes, %zu resource shapes\n",
 	            total.extra_modes, total.extra_descriptors, total.extra_shapes);

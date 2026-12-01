@@ -141,10 +141,10 @@ def program_recipes(binary, wrapper, work, assets, shader):
         shutil.rmtree(root, ignore_errors=True)
     signatures = work / 'signatures.kpm'
     signatures.write_text('# kyty pipeline manifest v1\n'
-                          f'M a cs code={digest} t=8,4,1 tid=1 dims\n'
-                          f'M b cs code={digest} cur=4294967295 t=8,4,1 tid=1 dims ithreads\n'
-                          f'M c cs code={digest} t=8,4,1 tid=1 dims async\n'
-                          f'M d cs code={digest} t=16,4,1 tid=1\n'
+                          f'M a cs code={digest} t=8,4,1 fm=0 tid=1 dims\n'
+                          f'M b cs code={digest} cur=4294967295 t=8,4,1 fm=0 tid=1 dims ithreads\n'
+                          f'M c cs code={digest} t=8,4,1 fm=0 tid=1 dims async\n'
+                          f'M d cs code={digest} t=16,4,1 fm=0 tid=1\n'
                           'M e cs code=0123456789abcdef t=8,4,1 tid=1\n')
     recorded = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code', recipes,
                                '--signatures', signatures], capture_output=True, text=True)

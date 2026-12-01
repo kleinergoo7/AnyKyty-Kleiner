@@ -1444,9 +1444,9 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 			variants.push_back({.input = input, .specialization = std::move(shape)});
 		}
 	};
-	const auto roots_fit = [&](const auto& slots, const auto& resources, uint32_t none) {
+	const auto roots_fit = [&](const auto& slots, const auto& resources, uint32_t none, auto fixed) {
 		for (size_t i = 0; i < resources.size(); ++i) {
-			if (slots[i].indirect_root == none) continue;
+			if (slots[i].indirect_root == none || fixed(static_cast<uint32_t>(i))) continue;
 			const auto source = resources[i].source;
 			if (slots[i].indirect_root != i || source >= plan.descriptor_sources.size() ||
 			    !plan.descriptor_sources[source].indirect_descriptor) {
@@ -1461,10 +1461,15 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		    !ShaderRecompiler::IR::ResourceSpecializationFits(program, sample.specialization)) {
 			continue;
 		}
-		const auto& shape = sample.specialization;
-		if (!roots_fit(shape.images, plan.info.images, ShaderRecompiler::IR::ImageResource::NoIndirectImage) ||
-		    !roots_fit(shape.samplers, plan.info.samplers, ShaderRecompiler::IR::SamplerResource::NoIndirectSampler) ||
-		    !roots_fit(shape.buffers, plan.info.buffers, ShaderRecompiler::IR::BufferResource::NoIndirectBuffer)) {
+		auto shape = sample.specialization;
+		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, shape);
+		const auto fixed_image = [&](uint32_t root) {
+			return ShaderRecompiler::IR::ComputeHeapImage(plan, root) || ShaderRecompiler::IR::ComputeBankImage(plan, root);
+		};
+		const auto none = [](uint32_t) { return false; };
+		if (!roots_fit(shape.images, plan.info.images, ShaderRecompiler::IR::ImageResource::NoIndirectImage, fixed_image) ||
+		    !roots_fit(shape.samplers, plan.info.samplers, ShaderRecompiler::IR::SamplerResource::NoIndirectSampler, none) ||
+		    !roots_fit(shape.buffers, plan.info.buffers, ShaderRecompiler::IR::BufferResource::NoIndirectBuffer, none)) {
 			continue;
 		}
 		auto input                       = base_input;
