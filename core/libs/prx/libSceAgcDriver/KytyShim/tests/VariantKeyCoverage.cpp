@@ -1817,7 +1817,13 @@ int main() {
 		std::vector<uint32_t> key_b;
 		BuildStageStaticKey(direct_a, key_a);
 		BuildStageStaticKey(direct_b, key_b);
-		Check(key_a == key_b, "direct vertex static key ignores unused indirect_offsets");
+		Check(key_a != key_b, "direct vertex static key keeps indirect_offsets because its module also serves indirect draws");
+
+		std::vector<uint32_t> key_indirect;
+		ShaderVertexInputInfo indirect_b = direct_b;
+		indirect_b.indirect_draw         = true;
+		BuildStageStaticKey(indirect_b, key_indirect);
+		Check(key_b == key_indirect, "vertex static key leaves the indirect flag to the draw words");
 
 		direct_a.indirect_draw = true;
 		direct_b.indirect_draw = true;
@@ -1848,7 +1854,15 @@ int main() {
 		pixel_b.input_num              = 1;
 		BuildStageStaticKey(pixel_a, key_a);
 		BuildStageStaticKey(pixel_b, key_b);
-		Check(key_a != key_b, "pixel static key keeps parameter_mode when inputs exist");
+		Check(key_a == key_b, "pixel static key leaves a rectangle parameter_mode without aliased inputs to the draw words");
+
+		pixel_a.input_num                = 2;
+		pixel_b.input_num                = 2;
+		pixel_a.interpolator_settings[1] = 0x400u;
+		pixel_b.interpolator_settings[1] = 0x400u;
+		BuildStageStaticKey(pixel_a, key_a);
+		BuildStageStaticKey(pixel_b, key_b);
+		Check(key_a != key_b, "pixel static key keeps a rectangle parameter_mode when inputs alias");
 	}
 
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
