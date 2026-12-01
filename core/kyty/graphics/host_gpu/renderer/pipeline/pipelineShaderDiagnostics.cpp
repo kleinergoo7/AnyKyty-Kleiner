@@ -54,6 +54,9 @@ void LogShaderVariantBuild(const char* stage, uint64_t shader_hash, uint32_t use
 	};
 	const auto& specialization = module.specialization;
 	const auto& functions      = module.function_code;
+	size_t      heap_images    = 0;
+	for (size_t index = 0; index < specialization.images.size(); ++index)
+		heap_images += specialization.images[index].heap && specialization.images[index].indirect_root == index;
 	const auto plain_fields = module.plain != nullptr
 	                              ? fmt::format(" plain_module={:016x} plain_spirv_words={}",
 	                                            module.plain->id, module.plain->spirv_words)
@@ -61,12 +64,12 @@ void LogShaderVariantBuild(const char* stage, uint64_t shader_hash, uint32_t use
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-variant] build stage={} shader={:016x} module={:016x} user_data_count={} "
 	    "static={:016x} push_start={} push_cursor={} buffers={:016x} images={:016x} "
-	    "samplers={:016x} linked_code={:016x} table={} spirv_words={}{} source={} @{}\n",
+	    "samplers={:016x} linked_code={:016x} table={} heap_images={} spirv_words={}{} source={} @{}\n",
 	    stage, shader_hash, module.id, user_data_count, fingerprint(static_state),
 	    module.info.bindings.push_data_start_dword, push_data_cursor,
 	    fingerprint(specialization.buffers), fingerprint(specialization.images),
 	    fingerprint(specialization.samplers), XXH3_64bits(functions.data(), functions.size() * sizeof(uint32_t)),
-	    module.info.table_mode, module.spirv_words, plain_fields, PipelineWorkSourceName(),
+	    module.info.table_mode, heap_images, module.spirv_words, plain_fields, PipelineWorkSourceName(),
 	    std::chrono::steady_clock::now().time_since_epoch().count()));
 }
 #endif
