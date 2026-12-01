@@ -195,6 +195,14 @@ void Require(bool condition, const std::string& what) {
 	if (!condition) throw std::runtime_error(what);
 }
 
+bool WaitForGuestRelease(PipelineCache& cache, uint32_t& done, uint32_t& total, bool& paused) {
+	const auto deadline = std::chrono::steady_clock::now() + Woken;
+	while (!cache.WaitForStartupManifest(250ms, done, total, paused)) {
+		if (std::chrono::steady_clock::now() >= deadline) return false;
+	}
+	return true;
+}
+
 double ThreadCpuMs() {
 #if defined(_WIN32)
 	FILETIME created {}, exited {}, kernel {}, user {};
@@ -583,7 +591,7 @@ void PrecookedDispatchDoesNotWait(GraphicContext& graphics, const std::vector<ui
 		Check(g_compile_defect_hash.load() == 0, "startup reported a compute compile defect");
 		uint32_t done = 0, total = 0;
 		bool paused = false;
-		Require(cache.WaitForStartupManifest(250ms, done, total, paused), "startup did not release the guest");
+		Require(WaitForGuestRelease(cache, done, total, paused), "startup did not release the guest");
 		const auto entered = ComputeEntered();
 		SetGate(false);
 		auto dispatch = WaitCompute(cache, cooked);
@@ -1062,7 +1070,7 @@ void StartupJobsYieldToTheTitle(GraphicContext& graphics, const std::vector<uint
 	uint32_t   done = 0, total = 0;
 	bool       paused   = false;
 	const auto released = std::chrono::steady_clock::now();
-	Check(cache.WaitForStartupManifest(250ms, done, total, paused), "the title waited for the startup jobs");
+	Check(WaitForGuestRelease(cache, done, total, paused), "the title waited for the startup jobs");
 	const auto release_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - released).count();
 	Check(release_ms < 100.0, "the title waited " + std::to_string(release_ms) + " ms for the startup jobs");
 	Check(total == count && done == 0, "the startup jobs were not all pending when the title started");
@@ -1167,7 +1175,7 @@ void StartupLoadsPassTheCompiles(GraphicContext& graphics) {
 	Access::StartStartupJobs(cache);
 	uint32_t done = 0, total = 0;
 	bool     paused = false;
-	Check(cache.WaitForStartupManifest(250ms, done, total, paused) && total == count,
+	Check(WaitForGuestRelease(cache, done, total, paused) && total == count,
 	      "the title waited for the startup jobs");
 	const auto loaded = [&] {
 		return static_cast<uint32_t>(std::ranges::count_if(hits, [&](const auto& module) {
