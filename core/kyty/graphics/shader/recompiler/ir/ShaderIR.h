@@ -179,6 +179,7 @@ inline constexpr uint32_t ImageBankSrgb8         = 1u << 8u;
 inline constexpr uint32_t ImageBankSrgb88        = 1u << 9u;
 inline constexpr uint32_t ImageBankSkipDegamma   = 1u << 10u;
 inline constexpr uint32_t ImageBankSwizzleShift  = 12u;
+inline constexpr uint32_t ImageBankMipViews      = 16u;
 [[nodiscard]] constexpr bool HasRuntimeStride(uint32_t packed_stride) {
 	return (packed_stride & BufferStrideMask) == RuntimeBufferStride;
 }

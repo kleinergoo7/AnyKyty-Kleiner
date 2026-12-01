@@ -1010,7 +1010,7 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	if (sources.empty()) {
 		if (selector == nullptr) keys.clear();
 		DescriptorValue material_value;
-		if ((selector != nullptr && (byte_keys || !selector_keys->resolved) &&
+		if ((selector != nullptr && fixed_heap == nullptr && (byte_keys || !selector_keys->resolved) &&
 		     !WalkedDescriptor(program, selector->source, material_value)) ||
 		    !WalkedDescriptor(program, indirect.table_source, table_value)) {
 			return false;
@@ -1028,8 +1028,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			return false;
 		}
 		if (byte_keys && table_size > UINT32_MAX) return failed("table geometry");
-		bool use_selector = selector != nullptr;
-		if (byte_keys && selector != nullptr) {
+		bool use_selector = selector != nullptr && fixed_heap == nullptr;
+		if (byte_keys && use_selector) {
 			ShaderBufferResource material;
 			if (!DecodeBufferDescriptor(material_value, material)) return false;
 			use_selector = CanReadIndexedSelector(material, selector->offset);
@@ -2863,10 +2863,10 @@ uint32_t RuntimeTableRanges(std::span<const ImageResource> images, const Resourc
 	return total;
 }
 
-static bool GenericHeapSource(const ResourcePlan& plan, uint32_t index) {
+static bool GenericHeapSource(const ResourcePlan& plan, uint32_t index, bool selector = false) {
 	const auto& source   = plan.descriptor_sources[index];
 	const auto& indirect = *source.indirect_descriptor;
-	if (!indirect.table_scalar || indirect.selector || indirect.table_array || !indirect.sources.empty() ||
+	if (!indirect.table_scalar || (indirect.selector && !selector) || indirect.table_array || !indirect.sources.empty() ||
 	    indirect.pointer_table || indirect.workgroup_axis != UINT32_MAX || source.dword_count != 8u ||
 	    !IsBoundedDescriptorTable(plan, indirect))
 		return false;
@@ -2908,7 +2908,7 @@ bool ComputeHeapImage(const ResourcePlan& plan, uint32_t index) {
 	const auto& source = plan.descriptor_sources[image.source];
 	if (!source.indirect_descriptor) return source.dword_count == 4u || source.dword_count == 8u;
 	if (source.indirect_descriptor->table_array) return source.dword_count == 8u;
-	return GenericHeapSource(plan, image.source);
+	return GenericHeapSource(plan, image.source, true);
 }
 
 static ResourceSpecialization::Image ComputeHeapRoot(const ImageResource& image, uint32_t root, uint32_t offset) {
@@ -4305,7 +4305,7 @@ bool ComputeBankImage(const ResourcePlan& plan, uint32_t index) {
 	if (plan.stage != ShaderType::Compute || index >= plan.info.images.size()) return false;
 	const auto& image = plan.info.images[index];
 	if (image.resource_class != ImageResourceClass::Storage || image.cube || image.atomic || image.depth_compare || image.r128 ||
-	    image.mip_mode != ImageMipMode::None || image.paired_view != ImageResource::NoIndirectImage ||
+	    image.paired_view != ImageResource::NoIndirectImage ||
 	    image.dimension == Decoder::ImageDimension::Unknown || image.source >= plan.descriptor_sources.size())
 		return false;
 	const auto& source = plan.descriptor_sources[image.source];
@@ -4320,6 +4320,7 @@ void AddComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnaps
 		auto view                    = BankArm(image, kinds[arm]);
 		view.indirect_root           = index;
 		view.indirect_mapping_offset = RuntimeImageBank;
+		if (image.mip_mode == ImageMipMode::Dynamic) view.mip_count = ImageBankMipViews;
 		if (arm == 0u) {
 			MarkFixedImage(index);
 			specialization.images[index] = view;
@@ -4373,7 +4374,7 @@ bool ComputeImageViewHeapable(const ResourcePlan& plan, uint32_t index, const Re
 	const auto& image = plan.info.images[index];
 	if (view.fmask || view.conversion_format != Prospero::BufferFormat::kInvalid) return false;
 	if (image.resource_class == ImageResourceClass::Storage)
-		return !view.cube && view.dimension == image.dimension &&
+		return !view.cube && view.dimension == image.dimension && view.mip_count <= ImageBankMipViews &&
 		       (view.numeric_class == Prospero::TextureNumericClass::Float ||
 		        view.numeric_class == Prospero::TextureNumericClass::Uint);
 	const bool flat_2d = image.dimension == Decoder::ImageDimension::Dim2DArray &&
@@ -5403,8 +5404,12 @@ bool LiftBanks(const ResourcePlan& program, const ResourceSpecialization& live, 
 		auto       wanted = live.images[root];
 		const auto bits   = BankBits(wanted);
 		uint32_t   chosen = UINT32_MAX;
-		for (uint32_t arm = 0; arm < arms.size() && chosen == UINT32_MAX; ++arm)
-			if (Unbanked(target.images[arms[arm]]) == wanted) chosen = arm;
+		for (uint32_t arm = 0; arm < arms.size() && chosen == UINT32_MAX; ++arm) {
+			auto form = wanted;
+			if (program.info.images[root].mip_mode == ImageMipMode::Dynamic && form.mip_count <= ImageBankMipViews)
+				form.mip_count = target.images[arms[arm]].mip_count;
+			if (Unbanked(target.images[arms[arm]]) == form) chosen = arm;
+		}
 		if (chosen == UINT32_MAX) {
 			if (refused != nullptr) *refused = root;
 			return false;
