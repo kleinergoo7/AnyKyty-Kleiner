@@ -1797,9 +1797,9 @@ struct Bench {
 				Recipe without_images {shape.first, WithoutDataImages(plan, shape.second)};
 				if (std::ranges::find(combined, without_images) == combined.end()) combined.push_back(std::move(without_images));
 				if (std::ranges::find(after, shape) == after.end()) after.push_back(shape);
-				if (IR::ResourceSpecializationFits(translated_program->program, shape.second)) {
-					if (runtime_stride.contains(key.program)) IR::ReadStridesAtRunTime(plan, shape.second);
-					IR::ShareNullBufferVariants(plan, shape.second, runtime_stride.contains(key.program));
+				if (IR::ResourceSpecializationFits(translated_program->program, recipe->specialization)) {
+					shape.second = recipe->specialization;
+					NormalizeManifestSpecialization(*recipe, plan, runtime_stride.contains(key.program), shape.second);
 				}
 				if (std::ranges::find(full, shape) == full.end()) full.push_back(std::move(shape));
 			}
