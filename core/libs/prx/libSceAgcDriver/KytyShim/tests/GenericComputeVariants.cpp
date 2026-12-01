@@ -866,6 +866,14 @@ void RebindTableAndHeap(bool on) {
 		Check(!IR::CanRebindComputeImages(bounded_plan, uint_dense, heap_shape.specialization),
 		      "dense-to-heap bridge rejects missing child kinds");
 		Check(refused(Step::HeapKinds, 0), "a missing dense child kind is named as HeapKinds");
+		IR::ClearServeRefusal();
+		bounded_heap.allow_direct = false;
+		IR::ResourceSnapshot unavailable_rebound;
+		Check(!IR::RebindComputeImages(bounded_plan, bounded_runtime, dense_shape.snapshot, dense_shape.specialization,
+		                               heap_shape.specialization, unavailable_rebound),
+		      "dense-to-heap bridge fails fast when heap acquisition fails");
+		Check(refused(Step::HeapUnavailable, 0), "failed bounded heap acquisition is named as HeapUnavailable");
+		bounded_heap.allow_direct = true;
 	}
 }
 

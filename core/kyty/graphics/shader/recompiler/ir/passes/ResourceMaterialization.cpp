@@ -726,7 +726,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
                                    std::vector<DescriptorValue>& descriptors,
                                    std::vector<Specialization>&  specializations,
                                    Normalize&& normalize, uint32_t fixed_keys = 0u,
-                                   uint32_t fixed_children = 0u, const FixedHeap* fixed_heap = nullptr) {
+                                   uint32_t fixed_children = 0u, const FixedHeap* fixed_heap = nullptr,
+                                   uint32_t* unavailable_heap = nullptr) {
 	const auto& indirect = *program.descriptor_sources[source_index].indirect_descriptor;
 	const auto  descriptor_bytes = read_dwords * sizeof(uint32_t);
 	const auto& sources = indirect.sources;
@@ -1115,6 +1116,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						specializations.push_back(root);
 					}
 					return true;
+				}
+				if (unavailable_heap != nullptr && resource_index < t_slot_views.size() &&
+				    t_slot_views[resource_index].heap) {
+					*unavailable_heap = resource_index;
+					return false;
 				}
 			}
 			if (fixed_heap != nullptr) return false;
@@ -3606,8 +3612,10 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 				             DescriptorImageSwizzle(value) == 0u))
 					        value.dwords.fill(0u);
 				        return true;
-			        }, fixed.keys, fixed.children, fixed_heap.views.empty() ? nullptr : &fixed_heap)) {
-				return fixed.keys != 0u || !fixed_heap.views.empty()
+			        }, fixed.keys, fixed.children, fixed_heap.views.empty() ? nullptr : &fixed_heap,
+			           unavailable_heap)) {
+				return fixed.keys != 0u || !fixed_heap.views.empty() ||
+				               (unavailable_heap != nullptr && *unavailable_heap != UINT32_MAX)
 				           ? false
 				           : resource_failed("image", i, image.source, snapshot.images.size());
 			}
