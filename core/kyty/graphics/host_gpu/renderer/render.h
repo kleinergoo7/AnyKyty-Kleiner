@@ -413,7 +413,6 @@ private:
 		uint64_t full_scans   = 0;
 		uint64_t resets       = 0;
 		uint64_t ring_reused_inflight = 0;
-		uint64_t ring_reused_clean    = 0;
 		uint64_t ring_patched         = 0;
 		uint64_t ring_log_expired     = 0;
 		uint64_t ring_cold_alloc      = 0;

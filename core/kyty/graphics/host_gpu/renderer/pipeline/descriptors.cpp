@@ -1567,7 +1567,7 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    "budget, {} generation bumps; {} entries in use, {} keys seen, {} elements; "
 	    "{} shader bindings retained with {} slots ({:.1f} MiB of a {} MiB ceiling), {} bindings retired; {} reused "
 	    "tables rebound over {} elements, "
-	    "{} elements checked, {} full scans; ring: inflight={} clean={} patched={} expired={} alloc={} evicted={} "
+	    "{} elements checked, {} full scans; ring: inflight={} patched={} expired={} alloc={} evicted={} "
 	    "ring_transient={} copied_slots={} max_ring={}; watch_visits: pending={} untracked={} img={} elem={} bound={}; "
 	    "pending_stay: depth={} storage={} target={} view={} layout={} other={}; "
 	    "rebind_depth=(dc={} sc={} di={} sp={}) view_why=(htile={} unreg={} dirty={} state={})\n",
@@ -1578,7 +1578,7 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    m_table_resolutions.KnownKeys(), m_table_element_count, m_table_states.size(), binding_slots,
 	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u), TableStateBudgetBytes >> 20u,
 	    taken.retired_bindings, taken.rebinds, taken.elements, taken.candidates, taken.full_scans,
-	    taken.ring_reused_inflight, taken.ring_reused_clean, taken.ring_patched, taken.ring_log_expired,
+	    taken.ring_reused_inflight, taken.ring_patched, taken.ring_log_expired,
 	    taken.ring_cold_alloc, taken.ring_evicted, taken.ring_transient, taken.copy_descriptors, max_ring,
 	    taken.cand_pending, taken.cand_untracked, taken.cand_img_journal, taken.cand_elem_journal, taken.cand_bound,
 	    taken.pending_depth, taken.pending_storage, taken.pending_target, taken.pending_view, taken.pending_layout,
@@ -5540,19 +5540,17 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 						non_table_hash = XXH3_64bits(m_table_non_table_bytes.data(), m_table_non_table_bytes.size());
 						if (m_slot_set_writes.empty() && ring_state->slot_version != 0u) {
 							for (auto& entry: ring_state->ring) {
-								if (entry.signature == sig_key && entry.placement == placement &&
+								if (!m_context.GetCommandScheduler().GetMasterSemaphore().IsFree(entry.tick) &&
+								    entry.signature == sig_key && entry.placement == placement &&
 								    entry.version == ring_state->slot_version &&
 								    entry.non_table_hash == non_table_hash &&
 								    entry.non_table_bytes.size() == m_table_non_table_bytes.size() &&
 								    (m_table_non_table_bytes.empty() ||
 								     std::memcmp(entry.non_table_bytes.data(), m_table_non_table_bytes.data(),
 								                 m_table_non_table_bytes.size()) == 0)) {
-									const bool was_inflight =
-									    !m_context.GetCommandScheduler().GetMasterSemaphore().IsFree(entry.tick);
 									entry.tick              = m_context.GetCommandScheduler().CurrentTick();
 									entry.last_used_prepare = m_table_prepare_stamp;
-									(was_inflight ? m_table_stats.ring_reused_inflight
-									              : m_table_stats.ring_reused_clean)++;
+									m_table_stats.ring_reused_inflight++;
 									vk_buffer.bindDescriptorSets(pipeline_bind_point, pipeline.pipeline_layout,
 									                             target.index, 1, &entry.set, 0, nullptr);
 									ring_bound_exact = true;
