@@ -4282,6 +4282,12 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 }
 
 #if defined(ANYPS5_KYTY)
+namespace {
+
+constexpr uint64_t NativeStageLibrary = 0x9e3779b97f4a7c15ull;
+
+}
+
 void PipelineCache::ChooseStageLibraryKeys() {
 	auto&                            state = *m_manifest;
 	std::vector<GraphicsPipelineKey> recorded;
@@ -4309,7 +4315,6 @@ void PipelineCache::ChooseStageLibraryKeys() {
 }
 
 void PipelineCache::QueueStageLibrary(const ShaderModule& module, bool native) {
-	constexpr uint64_t NativeStageLibrary = 0x9e3779b97f4a7c15ull;
 	if (m_libraries == nullptr || (!native && !module.info.bindings.generic_graphics)) return;
 	const auto stage = module.info.stage;
 	const bool pixel = stage == ShaderType::Pixel;
@@ -4350,20 +4355,34 @@ void PipelineCache::QueueStoredStageLibraries() {
 			if (variant.module) modules.emplace_back(&*variant.module, true);
 		}
 	}
+	const bool tables = !m_table_programs.empty();
 	UnlockPrograms();
+	{
+		auto&            state = *m_manifest;
+		std::scoped_lock lock(state.mutex);
+		for (const bool native: {false, true}) {
+			if ((native && !tables) || !m_stage_library_queued.insert(native ? NativeStageLibrary : 0u).second) continue;
+			for (const auto& key: m_stage_fragment_keys) {
+				m_restore_jobs.push_back({.native = native, .key = key, .library = true});
+				if (state.startup) state.startup_total++;
+			}
+		}
+	}
 	std::ranges::stable_sort(modules, std::ranges::less {},
 	                         [&](const auto& entry) { return UseRank(entry.first->info.shader_hash); });
 	for (const auto& [module, native]: modules) QueueStageLibrary(*module, native);
+	m_manifest->available.notify_all();
 }
 
 void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed) {
 	auto&       state    = *m_manifest;
 	const auto* stage    = job.stages[3] != nullptr ? job.stages[3] : job.stages[0];
+	const auto  hash     = stage != nullptr ? stage->info.shader_hash : 0u;
 	bool        deferred = false;
-	(void)RunDroppable(state.dropped, false, stage->info.shader_hash, 0,
-	                   fmt::format("library of stage {:016x}", stage->info.shader_hash), [&] {
+	(void)RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
 		if (!resumed && m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
-		if (const auto ticket = state.Admit(stop, stage->spirv_words, true, ManifestState::Source::Manifest, {},
+		if (const auto ticket = state.Admit(stop, stage != nullptr ? stage->spirv_words : 0u, true,
+		                                    ManifestState::Source::Manifest, {},
 		                                    Deferrable(&deferred))) {
 			(void)m_libraries->PrepareStage(job.key, job.stages, job.native, true);
 		}

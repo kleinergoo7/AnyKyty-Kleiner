@@ -683,10 +683,10 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 }
 
 bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile) {
-	const bool fragment = stages[3] != nullptr;
-	if (fragment == (stages[0] != nullptr) || key.static_params.patch_control_points != 0) {
+	if ((stages[0] != nullptr && stages[3] != nullptr) || key.static_params.patch_control_points != 0) {
 		return true;
 	}
+	const bool fragment = stages[0] == nullptr;
 	const auto part   = fragment ? PipelineLibraryPart::FragmentShader : PipelineLibraryPart::PreRasterization;
 	const auto layout = LibraryLayout(part, stages, native);
 	if (layout == nullptr) {

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -138,6 +139,27 @@ struct ModuleSpyState {
 };
 
 ModuleSpyState g_spy;
+
+PFN_vkCreateGraphicsPipelines g_real_create_graphics = nullptr;
+std::atomic<uint32_t>         g_fragment_libraries {0};
+
+VKAPI_ATTR VkResult VKAPI_CALL SpyCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                          const VkGraphicsPipelineCreateInfo* infos,
+                                                          const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+	const auto result = g_real_create_graphics(device, cache, count, infos, allocator, pipelines);
+	if (result == VK_SUCCESS) {
+		for (uint32_t i = 0; i < count; i++) {
+			for (auto* next = static_cast<const VkBaseInStructure*>(infos[i].pNext); next != nullptr; next = next->pNext) {
+				if (next->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT &&
+				    (reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(next)->flags &
+				     VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0) {
+					g_fragment_libraries++;
+				}
+			}
+		}
+	}
+	return result;
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL SpyCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo,
                                                      const VkAllocationCallbacks* pAllocator,
@@ -502,6 +524,8 @@ int DrawGplGeneratedModuleLifetime() {
 	dispatch.vkCreateShaderModule  = SpyCreateShaderModule;
 	dispatch.vkDestroyShaderModule = SpyDestroyShaderModule;
 	dispatch.vkDestroyPipeline     = SpyDestroyPipeline;
+	g_real_create_graphics         = dispatch.vkCreateGraphicsPipelines;
+	dispatch.vkCreateGraphicsPipelines = SpyCreateGraphicsPipelines;
 
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -571,8 +595,16 @@ int DrawGplGeneratedModuleLifetime() {
 	PipelineCache::Pipeline         depth_pipeline {};
 	depth_pipeline.native_bindings = true;
 	CreateGraphicsPipelineLayout(graphics, depth_pipeline, depth_key, depth_stages);
+	const auto before_prepare = g_fragment_libraries.load();
+	Require(libraries->PrepareStage(GraphicsPipelineKey {}, PipelineLibraries::Stages {}, true, true),
+	        "the fragment library without a pixel stage did not build");
+	const auto prepared_fragment = g_fragment_libraries.load();
+	Require(prepared_fragment > before_prepare,
+	        "preparing the fragment library without a pixel stage must create a fragment library");
 	Require(PipelineLibraries::Eligible(depth_stages) && libraries->Link(depth_pipeline, depth_key, depth_stages),
 	        "PipelineLibraries::Link failed for a pipeline without a pixel stage");
+	Require(g_fragment_libraries.load() == prepared_fragment,
+	        "a draw without a pixel stage must link the fragment library prepared ahead");
 
 	const auto memory_types = physical.getMemoryProperties();
 	const auto allocate = [&](const vk::MemoryRequirements& needs, vk::MemoryPropertyFlags flags,
