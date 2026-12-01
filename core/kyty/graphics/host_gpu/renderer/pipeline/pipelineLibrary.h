@@ -61,6 +61,17 @@ void PlaceBackgroundCompileThread(bool low_priority);
 
 [[nodiscard]] const char*& PipelineRouteNote();
 
+[[nodiscard]] inline bool FragmentReadsSamples(const ShaderModule* pixel) {
+	return pixel != nullptr && std::ranges::any_of(pixel->info.info.inputs, [](const auto& input) {
+		       return input.kind == ShaderRecompiler::IR::StageInputKind::SampleId ||
+		              input.kind == ShaderRecompiler::IR::StageInputKind::BaryCoordSmoothSample;
+	       });
+}
+
+[[nodiscard]] inline bool FragmentLibraryMultisample(const PipelineStaticParameters& params, bool reads_samples) {
+	return params.sample_shading_enable || reads_samples;
+}
+
 [[nodiscard]] std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
                                          const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout);
 

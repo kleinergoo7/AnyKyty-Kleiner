@@ -86,9 +86,11 @@ std::string PartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
 		case PipelineLibraryPart::FragmentShader:
 			Append(result, static_cast<VkPipelineLayout>(layout));
 			Append(result, key.stage_ids[3]);
-			Append(result, params.samples);
-			Append(result, params.sample_shading_enable);
-			Append(result, params.alpha_to_coverage_enable);
+			if (FragmentLibraryMultisample(params, FragmentReadsSamples(stages[3]))) {
+				Append(result, params.samples);
+				Append(result, params.sample_shading_enable);
+				Append(result, params.alpha_to_coverage_enable);
+			}
 			break;
 		case PipelineLibraryPart::FragmentOutput:
 			Append(result, key.rendering);
@@ -227,11 +229,15 @@ StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey>
 	using Fragment = std::tuple<uint32_t, bool, bool>;
 	std::map<Raster, size_t>   raster;
 	std::map<Fragment, size_t> fragment;
+	std::map<Fragment, std::map<Fragment, size_t>> fragment_forms;
 	for (const auto& key: recorded) {
 		const auto& params = key.static_params;
 		raster[{params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
 		        static_cast<uint32_t>(params.polygon_mode)}]++;
-		fragment[{params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable}]++;
+		const Fragment state {params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable};
+		const Fragment form = params.sample_shading_enable ? state : Fragment {};
+		fragment[form]++;
+		fragment_forms[form][state]++;
 	}
 	const auto ranked = [&](const auto& counts, size_t kept) {
 		using Entry = std::pair<typename std::decay_t<decltype(counts)>::key_type, size_t>;
@@ -254,8 +260,10 @@ StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey>
 		         polygon)   = state;
 		params.polygon_mode = static_cast<vk::PolygonMode>(polygon);
 	}
-	for (const auto& state: ranked(fragment, StageLibraryStates::FragmentKept)) {
-		auto& params = states.fragment.emplace_back().static_params;
+	for (const auto& form: ranked(fragment, StageLibraryStates::FragmentKept)) {
+		const auto& forms = fragment_forms[form];
+		const auto  state = std::ranges::max_element(forms, {}, [](const auto& entry) { return entry.second; })->first;
+		auto&       params = states.fragment.emplace_back().static_params;
 		std::tie(params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable) = state;
 	}
 	if (states.pre_rasterization.empty()) states.pre_rasterization.emplace_back();
