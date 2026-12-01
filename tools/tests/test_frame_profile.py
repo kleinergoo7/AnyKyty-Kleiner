@@ -279,6 +279,9 @@ class EngineRun(unittest.TestCase):
             self.assertEqual(first["counts"]["table_slots_resolved"], 400)
             self.assertEqual(first["counts"]["descriptors_written"], 20)
             self.assertEqual(first["counts"]["null_images"], 3)
+            self.assertEqual(first["counts"]["compute_compile_defects"], 1)
+            self.assertEqual(first["defects"], [{"op": "dispatch", "shader": "00000000000000aa",
+                                                 "cause": "DEFECT: compute pipeline compiled after startup", "n": 1}])
             if sys.platform in ("linux", "win32"):
                 self.assertIsInstance(first["memory"]["rss_mib"], int)
             if sys.platform == "win32":

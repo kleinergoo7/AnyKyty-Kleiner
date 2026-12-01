@@ -128,6 +128,34 @@ def write_discovered_store(path, discovered):
             temp.unlink(missing_ok=True)
 
 
+def write_recipes(path, recipes, per_program):
+    rows = defaultdict(set)
+    for digest, x, y, z, rsrc1, rsrc2, mode, scratch in recipes:
+        if per_program:
+            rsrc1 &= 0xff << 12
+            rsrc2 &= (0x1f << 1) | (0x3f << 7) | (0x1ff << 15)
+            mode &= 1 << 15
+        rows[digest].add((x, y, z, rsrc1, rsrc2, mode, scratch))
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as out:
+        temp = Path(out.name)
+        try:
+            print(f"kyty compute recipes {2 if per_program else 1}", file=out)
+            for digest, variants in sorted(rows.items()):
+                states = [" ".join(map(str, state)) for state in sorted(variants)]
+                if per_program:
+                    print(f"{digest:016x}", " ; ".join(states), file=out)
+                else:
+                    for state in states:
+                        print(f"{digest:016x}", state, file=out)
+            out.flush()
+            os.fsync(out.fileno())
+            out.close()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+    return sum(map(len, rows.values()))
+
+
 def main():
     parser = argparse.ArgumentParser(description="Index verified shader creation headers by program hash")
     parser.add_argument("store", type=Path)
@@ -137,7 +165,11 @@ def main():
                         help="read header and code file offsets from verified shader creation arguments (two integers per line)")
     parser.add_argument("--discovered-store", type=Path,
                         help="also catalog compute programs found outside the input store and save their code in a separate store")
+    parser.add_argument("--per-program", action="store_true",
+                        help="require headers for the whole code store and group static compute states by program")
     args = parser.parse_args()
+    if args.per_program and args.discovered_store:
+        parser.error("--per-program requires recipes for the input store only")
     inputs = {p.resolve() for p in [args.store, *args.files, *(p for pair in args.bindings for p in pair)]}
     outputs = [p.resolve() for p in [args.output, args.discovered_store] if p is not None]
     if any(p in inputs for p in outputs) or len(set(outputs)) != len(outputs):
@@ -158,23 +190,19 @@ def main():
             header, code = row.split()
             pairs.append((int(header, 0), int(code, 0)))
         scan(image, index, hash_code, stages, recipes, pairs, discovered)
+    counts = Counter(stage for found in stages.values() for stage in found)
+    compute_programs = {r[0] for r in recipes}
+    if args.per_program:
+        missing = len(index.keys() - stages.keys())
+        incomplete = counts[0] - len(compute_programs)
+        if missing or incomplete:
+            parser.error(f"{missing} store programs lack creation headers, {incomplete} compute programs lack static state")
     if args.discovered_store:
         write_discovered_store(args.discovered_store, discovered)
-    with tempfile.NamedTemporaryFile("w", dir=args.output.parent, delete=False) as out:
-        temp = Path(out.name)
-        try:
-            print("kyty compute recipes 1", file=out)
-            for digest, *values in sorted(recipes):
-                print(f"{digest:016x}", *values, file=out)
-            out.flush()
-            os.fsync(out.fileno())
-            out.close()
-            os.replace(temp, args.output)
-        finally:
-            temp.unlink(missing_ok=True)
-    counts = Counter(stage for found in stages.values() for stage in found)
+    states = write_recipes(args.output, recipes, args.per_program)
+    tail = f"{len(compute_programs)} recipes, {states} static states" if args.per_program else f"{states} recipes"
     print(f"{len(stages.keys() & index.keys())}/{len(index)} store programs with creation headers, {counts[0]} compute, "
-          f"{len({r[0] for r in recipes})} with complete inputs, {len(recipes)} recipes")
+          f"{len(compute_programs)} with complete inputs, {tail}")
 
 
 if __name__ == "__main__":

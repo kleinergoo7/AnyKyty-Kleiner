@@ -244,14 +244,13 @@ struct Replay {
 };
 
 Replay replay(const std::filesystem::path& tool, const std::filesystem::path& root, const char* name,
-              const char* generic, const char* specialize) {
+              const char* generic) {
     const auto directory = root / name;
     std::filesystem::create_directories(directory);
     makeCapture(directory / "capture", Dispatches);
     const auto log = directory / "replay.log";
     const auto frames = directory / "frames";
     setVariable("KYTY_GENERIC_COMPUTE_VARIANT", generic);
-    setVariable("KYTY_GENERIC_COMPUTE_SPECIALIZE", specialize);
     const auto command = quote(tool) + " " + quote(directory / "capture") +
                          " --strict --no-synthesize --repeat 1 --cold-pipelines --frames " + quote(frames) + " > " +
                          quote(log) + " 2>&1";
@@ -369,7 +368,6 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
     setVariable("KYTY_PIPELINE_MANIFEST", "1");
     setVariable("KYTY_RECORD_PIPELINE_MANIFEST", "1");
     setVariable("KYTY_GENERIC_COMPUTE_VARIANT", "0");
-    setVariable("KYTY_GENERIC_COMPUTE_SPECIALIZE", "0");
     setVariable("KYTY_SHADER_VARIANT_LOG", "1");
     setVariable("KYTY_ASYNC_PIPELINES", "0");
     setVariable("KYTY_GPU_PIPELINE", "0");
@@ -457,7 +455,6 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
                 changedOutput(std::string_view(bounds_seed.dump).substr(0, RowBytes)),
             "the two bounds modes must produce different results for writes past the first record", exact);
     setVariable("KYTY_GENERIC_COMPUTE_VARIANT", "1");
-    setVariable("KYTY_GENERIC_COMPUTE_SPECIALIZE", "1");
     setVariable("KYTY_ASYNC_PIPELINES", "1");
     const auto served = preparedReplay(tool, root, "bounds", "first-use", structured, true);
     require(served.completed && served.dump == exact.dump && served.frame == exact.frame,
@@ -509,7 +506,6 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     setVariable("KYTY_NATIVE_RT", "1");
     setVariable("KYTY_RT_STATS", "0");
     setVariable("KYTY_GENERIC_COMPUTE_VARIANT", "0");
-    setVariable("KYTY_GENERIC_COMPUTE_SPECIALIZE", "0");
     setVariable("KYTY_SHADER_VARIANT_LOG", "1");
     setVariable("KYTY_ASYNC_PIPELINES", "0");
     setVariable("KYTY_GPU_PIPELINE", "0");
@@ -632,17 +628,15 @@ int main(int argc, char** argv) {
         std::filesystem::create_directories(root);
         if (argc == 3) return std::strcmp(argv[2], "--prepared") == 0 ? prepared(tool, root) : rtStatsCache(tool, root);
         const bool vulkan_required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
-        const char* setting = std::getenv("KYTY_GENERIC_COMPUTE_SPECIALIZE");
-        const bool specialize = setting == nullptr || std::strcmp(setting, "0") != 0;
         setVariable("KYTY_SHADER_VARIANT_LOG", "1");
-        const auto expected = replay(tool, root, "specialized", "0", "0");
+        const auto expected = replay(tool, root, "specialized", "0");
         if (!expected.completed) {
             std::cerr << "specialized replay did not complete" << (vulkan_required ? "" : "; skipping (no usable Vulkan device?)")
                       << '\n';
             printTail(expected.log);
             return vulkan_required ? 1 : 77;
         }
-        const auto result = replay(tool, root, "generic", "1", specialize ? "1" : "0");
+        const auto result = replay(tool, root, "generic", "1");
         const auto builds = count(result.log, BuildLine);
         const auto serves = count(result.log, ServeLine);
         const auto widens = count(result.log, WidenLine);
@@ -654,14 +648,10 @@ int main(int argc, char** argv) {
         } else if (count(expected.log, BuildLine) != 4 || count(expected.log, ServeLine) != 0) {
             failure = "with generic variants off, the four shapes should build four modules and serve none (" +
                       std::to_string(count(expected.log, BuildLine)) + " builds)";
-        } else if (!specialize && (builds != 2 || serves != 2 || widens != 1)) {
+        } else if (builds != 2 || serves != 2 || widens != 1) {
             failure = "the plain tables and the mixed table should run on built modules, and the first Uint table "
                       "should build the widened shape (" + std::to_string(builds) + " builds, " +
                       std::to_string(serves) + " serves, " + std::to_string(widens) + " widened)";
-        } else if (specialize && (builds < 2 || serves == 0 || widens != 1)) {
-            failure = "dispatches should run on generic variants while their own modules build (" +
-                      std::to_string(builds) + " builds, " + std::to_string(serves) + " serves, " +
-                      std::to_string(widens) + " widened)";
         }
         if (!failure.empty()) {
             std::cerr << failure << '\n';
@@ -669,7 +659,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::filesystem::remove_all(root);
-        std::cout << "kyty_shim_generic_compute_replay" << (specialize ? "" : "_wide") << ": ok (" << builds
+        std::cout << "kyty_shim_generic_compute_replay: ok (" << builds
                   << " builds, " << serves << " serves, " << widens << " widened)\n";
         return 0;
     } catch (const std::exception& error) {

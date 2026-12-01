@@ -377,6 +377,9 @@ void GuestGpu::Submit(std::span<const uint32_t> commands) {
 	if (commands.empty()) {
 		return;
 	}
+#if defined(ANYPS5_KYTY)
+	m_renderer.GetGraphics().BeginGuestPipelines();
+#endif
 	Submission submission;
 	submission.type     = SubmissionType::Commands;
 	submission.queue_id = 0;
@@ -391,6 +394,9 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands)
 
 	EXIT_NOT_IMPLEMENTED(queue < ComputeQueueBase || queue >= ComputeQueueBase + ComputeQueueCount);
 
+#if defined(ANYPS5_KYTY)
+	m_renderer.GetGraphics().BeginGuestPipelines();
+#endif
 	const auto compute_queue = queue - ComputeQueueBase;
 	Submission submission;
 	submission.type     = SubmissionType::Commands;
