@@ -2997,6 +2997,9 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 	return true;
 }
 
+static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
+                             const ResourceSpecialization::Buffer& buffer);
+
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
                          const ResourceSpecialization& live, const ResourceSpecialization& generic) {
 	size_t selected_views = 0;
@@ -3044,18 +3047,38 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 		ShaderBufferResource descriptor;
 		if (!DecodeBufferDescriptor(snapshot.buffers[i], descriptor)) return false;
 		if ((resource.written || resource.atomic) && (!descriptor.Base48() || !descriptor.GetSize())) return false;
-		if (HasRuntimeStride(generic.buffers[i].packed_stride) && ReadsStrideAtRunTime(plan, i, buffer))
-			buffer.packed_stride = RuntimeStrideKey(buffer.packed_stride);
+		const bool empty_records = descriptor.NumRecords() == 0u;
+		if (HasRuntimeStride(generic.buffers[i].packed_stride)) {
+			if (ReadsStrideAtRunTime(plan, i, buffer)) {
+				buffer.packed_stride = RuntimeStrideKey(buffer.packed_stride);
+			}
+#if defined(ANYPS5_KYTY)
+			else if (empty_records && SharesEmptyBuffers() && buffer.zero_stride_oob &&
+			         (buffer.packed_stride & (1u << 14u)) == 0u && DirectBufferSlot(plan, i, buffer)) {
+				buffer.packed_stride   = RuntimeStrideKey(buffer.packed_stride);
+				buffer.zero_stride_oob = false;
+				buffer.scalar_empty    = false;
+			}
+#endif
+		}
+#if defined(ANYPS5_KYTY)
+		else if (empty_records && SharesEmptyBuffers() && buffer.scalar_empty && !buffer.zero_stride_oob &&
+		         !resource.scalar && DirectBufferSlot(plan, i, buffer)) {
+			buffer.scalar_empty = false;
+		}
+#endif
 		if (resource.formatted) {
 			if (((descriptor.Base48() | descriptor.GetSize()) & 3u) != 0u) return false;
 			const auto components = FormattedReadComponents(plan, i);
 			if (components != 0u) {
 				const auto format = Format::GetFormatInfo(buffer.descriptor_format);
-				if (format.type == Format::ComponentType::Unknown) return false;
-				for (uint32_t component = 0; component < 4u; ++component) {
-					if ((components & (1u << component)) != 0u &&
-					    Format::ResolveFormattedSource(format, GetDstSel(buffer.descriptor_swizzle, component)).kind ==
-					        Format::FormattedSourceKind::Invalid) return false;
+				if (!empty_records && format.type == Format::ComponentType::Unknown) return false;
+				if (format.type != Format::ComponentType::Unknown) {
+					for (uint32_t component = 0; component < 4u; ++component) {
+						if ((components & (1u << component)) != 0u &&
+						    Format::ResolveFormattedSource(format, GetDstSel(buffer.descriptor_swizzle, component)).kind ==
+						        Format::FormattedSourceKind::Invalid) return false;
+					}
 				}
 			}
 			buffer.descriptor_format = Prospero::BufferFormat::kInvalid;
@@ -4949,7 +4972,11 @@ bool CompatibleComputeBuffer(const ResourcePlan& plan, uint32_t index, ResourceS
 		constexpr uint32_t runtime = BufferStrideMask | StructuredBufferBounds | ExactBufferBounds;
 		live.packed_stride = (live.packed_stride & ~runtime) | (served.packed_stride & runtime);
 	}
-	return live == served;
+	if (live == served) return true;
+#if defined(ANYPS5_KYTY)
+	if (snapshot != nullptr && EmptyBufferServes(plan, *snapshot, index, live, served)) return true;
+#endif
+	return false;
 }
 
 }

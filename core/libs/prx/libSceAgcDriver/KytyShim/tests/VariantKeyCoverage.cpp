@@ -1440,6 +1440,78 @@ int main() {
 		}
 	}
 
+	{
+		IR::ResourcePlan ps_plan;
+		ps_plan.stage                      = ShaderType::Pixel;
+		ps_plan.resource_tracking_complete = true;
+		ps_plan.srt_plan_complete          = true;
+		ps_plan.descriptor_sources.emplace_back();
+		auto& buf     = ps_plan.info.buffers.emplace_back();
+		buf.source    = 0;
+		buf.formatted = true;
+		ps_plan.buffer_vector_access.push_back(1);
+		IR::MemoryInfo mem {};
+		mem.kind        = IR::ResourceKind::Buffer;
+		mem.resource    = 0;
+		mem.formatted   = true;
+		mem.data_bits   = 32;
+		mem.data_dwords = 4;
+		ps_plan.memory_info.push_back(mem);
+		IR::ResourceSpecialization ps_shape;
+		Check(IR::GenericGraphicsShape(ps_plan, ps_shape) && !ps_shape.buffers.empty(),
+		      "generic pixel shape built for empty formatted buffer binding test");
+
+		IR::ResourceSnapshot empty_snap;
+		empty_snap.buffers.push_back({.dword_count = 4});
+		IR::ResourceSpecialization empty_live;
+		auto&                      empty_buf = empty_live.buffers.emplace_back();
+		empty_buf.packed_stride              = 0u;
+		empty_buf.zero_stride_oob            = true;
+		empty_buf.scalar_empty               = true;
+		empty_buf.descriptor_format          = Prospero::BufferFormat::kInvalid;
+		empty_buf.descriptor_swizzle         = DstSel(0, 0, 0, 0);
+		Check(IR::BindGenericGraphics(ps_plan, empty_snap, empty_live, ps_shape),
+		      "generic graphics binds empty buffer without stalling on buffer-stride");
+	}
+
+	{
+		const auto           translated = Translate();
+		IR::ResourceSnapshot snapshot;
+		snapshot.buffers.resize(2);
+		snapshot.buffers[0] = {.dword_count = 4};
+		const auto out_sharp = MakeSharp(TargetAddress, Records, 3u, 4u);
+		snapshot.buffers[1].dword_count = 4;
+		std::copy(out_sharp.begin(), out_sharp.end(), snapshot.buffers[1].dwords.begin());
+
+		IR::ResourceSpecialization empty_live;
+		empty_live.buffers.resize(2);
+		empty_live.buffers[0].packed_stride     = 0u;
+		empty_live.buffers[0].zero_stride_oob   = true;
+		empty_live.buffers[0].scalar_empty      = true;
+		empty_live.buffers[1].packed_stride     = 4u | IR::ExactBufferBounds;
+		empty_live.buffers[1].descriptor_format = Prospero::BufferFormat::k32UInt;
+		empty_live.buffers[1].descriptor_swizzle = SwizzleXyzw;
+
+		IR::ResourceSpecialization populated_target = empty_live;
+		populated_target.buffers[0].packed_stride   = IR::RuntimeBufferStride | 4u | IR::ExactBufferBounds;
+		populated_target.buffers[0].zero_stride_oob = false;
+		populated_target.buffers[0].scalar_empty    = false;
+		Check(IR::AlignResources(translated.plan, snapshot, empty_live, populated_target, nullptr),
+		      "CompatibleComputeBuffer lets populated runtime-stride variant serve empty buffer");
+
+		IR::ResourceSnapshot populated_snap = snapshot;
+		const auto in_sharp = MakeSharp(SourceAddress, Records, 3u, 8u);
+		std::copy(in_sharp.begin(), in_sharp.end(), populated_snap.buffers[0].dwords.begin());
+		IR::ResourceSpecialization mismatched = populated_target;
+		mismatched.buffers[0].packed_stride   = 8u | IR::ExactBufferBounds;
+		mismatched.buffers[0].zero_stride_oob = false;
+		mismatched.buffers[0].scalar_empty    = false;
+		IR::ResourceSpecialization baked_target = populated_target;
+		baked_target.buffers[0].packed_stride   = 4u | IR::ExactBufferBounds;
+		Check(!IR::AlignResources(translated.plan, populated_snap, mismatched, baked_target, nullptr),
+		      "CompatibleComputeBuffer still rejects mismatched non-empty baked strides");
+	}
+
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
