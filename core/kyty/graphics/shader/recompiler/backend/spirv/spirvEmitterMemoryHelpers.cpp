@@ -208,7 +208,13 @@ void EmitMemoryBindings(EmitterState& state) {
 	state.memory_byte_sizes.resize(count);
 	state.memory_strides.assign(count, 0u);
 	state.memory_bounds.assign(count, {});
+	state.memory_formats.assign(count, 0u);
 	for (const auto& buffer: state.program.info.buffers) {
+		constexpr auto live_format = IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat;
+		if (buffer.descriptor_index < count && (buffer.packed_stride & live_format) == live_format) {
+			state.memory_formats[buffer.descriptor_index] =
+			    EmitShaderDataDwordLoad(state, state.program.bindings.FormatDword() + buffer.descriptor_index);
+		}
 		if (buffer.descriptor_index < count && IR::HasRuntimeStride(buffer.packed_stride) &&
 		    state.memory_strides[buffer.descriptor_index] == 0u) {
 			const auto binding = buffer.descriptor_index;
@@ -222,7 +228,13 @@ void EmitMemoryBindings(EmitterState& state) {
 					const auto value = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word, ConstantU32(state, mask));
 					return Binary(state, compare, TypeBool(state), value, ConstantU32(state, 0u));
 				};
-				state.memory_bounds[binding].structured = flag(IR::StructuredBufferBounds, spv::OpINotEqual);
+				auto& bounds = state.memory_bounds[binding];
+				bounds.structured = flag(IR::StructuredBufferBounds, spv::OpINotEqual);
+				if ((buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u) {
+					bounds.swizzle = flag(1u << 14u, spv::OpINotEqual);
+					bounds.add_tid = flag(1u << 20u, spv::OpINotEqual);
+					bounds.index_stride = EmitBitFieldUExtract(state, word, ConstantU32(state, 16), ConstantU32(state, 2));
+				}
 				const auto raw = Binary(state, spv::OpBitwiseAnd, TypeU32(state), word,
 				                        ConstantU32(state, IR::ExactBufferBounds | IR::BufferStrideMask));
 				state.memory_bounds[binding].raw = Binary(state, spv::OpIEqual, TypeBool(state), raw,

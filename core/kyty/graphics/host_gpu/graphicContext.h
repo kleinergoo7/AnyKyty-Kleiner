@@ -38,6 +38,7 @@ inline constexpr uint32_t VULKAN_TARGET_API_VERSION = VK_API_VERSION_1_3;
 
 struct GraphicContext {
 	friend struct ImageHeapReadsTestAccess;
+	friend struct ImageHeapBudgetTestAccess;
 	friend struct MirrorWindowsTestAccess;
 	vk::Instance                       instance                              = nullptr;
 	vk::DebugUtilsMessengerEXT         debug_messenger                       = nullptr;
@@ -99,6 +100,8 @@ struct GraphicContext {
 	uint32_t                           max_push_descriptors                  = 0;
 	uint32_t                           device_clock_period_ps                = 0;
 	vk::DescriptorSetLayout            image_heap_layout                     = nullptr;
+	uint32_t                           image_heap_capacity                   = 0;
+	bool                               image_heap_descriptor_indexing        = false;
 	vk::DescriptorSetLayout            runtime_table_layout                  = nullptr;
 	vk::DescriptorSetLayout            empty_set_layout                      = nullptr;
 	uint32_t                           runtime_table_limit                   = 0;

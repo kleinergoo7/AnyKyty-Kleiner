@@ -2765,8 +2765,27 @@ static bool GenericSelectedSource(const ResourcePlan& plan, uint32_t index) {
 	return used;
 }
 
+static uint32_t RuntimeBufferAddressData(const ShaderBufferResource& descriptor) {
+	auto address = descriptor.PackedStride();
+	if (descriptor.Stride() == 0u) address &= ~(1u << 14u);
+	if (descriptor.OutOfBounds() == 0u) address |= StructuredBufferBounds;
+	if (descriptor.OutOfBounds() == 3u || descriptor.NumRecords() == 0u) address |= ExactBufferBounds;
+	return address;
+}
+
 bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> buffers, const ResourceSnapshot& snapshot,
                         std::span<uint32_t> shader_data) {
+	if (layout.stride_count != 0u) {
+		for (size_t i = 0; i < buffers.size() && i < snapshot.buffers.size(); ++i) {
+			const auto& buffer = buffers[i];
+			if (buffer.descriptor_index >= layout.stride_count || !HasRuntimeStride(buffer.packed_stride)) continue;
+			ShaderBufferResource descriptor;
+			std::copy_n(snapshot.buffers[i].dwords.begin(), std::size(descriptor.fields), descriptor.fields);
+			shader_data[layout.StrideDword() + buffer.descriptor_index] =
+			    (buffer.packed_stride & RuntimeBufferAddressing) != 0u
+			        ? RuntimeBufferAddressData(descriptor) : RuntimeStrideData(descriptor);
+		}
+	}
 	if (layout.format_count != 0) {
 		for (size_t i = 0; i < buffers.size() && i < snapshot.buffers.size(); ++i) {
 			const auto& buffer = buffers[i];
@@ -3096,6 +3115,23 @@ static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
 	return base.source < program.descriptor_sources.size() &&
 	       !program.descriptor_sources[base.source].indirect_descriptor.has_value() &&
 	       base.indirect_root == BufferResource::NoIndirectBuffer && base.indirect_resources.empty();
+}
+
+void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization) {
+	if (program.stage != ShaderType::Compute) return;
+	for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
+		auto& buffer = specialization.buffers[i];
+		if (!DirectBufferSlot(program, i, buffer) ||
+		    i >= program.buffer_vector_access.size() || !program.buffer_vector_access[i] ||
+		    (i < program.buffer_feeds_descriptors.size() && program.buffer_feeds_descriptors[i]))
+			continue;
+		const auto has_format = program.info.buffers[i].formatted &&
+		    std::ranges::any_of(program.memory_info, [i](const MemoryInfo& memory) {
+			    return memory.kind == ResourceKind::Buffer && memory.resource == i && memory.formatted && !memory.typed;
+		    });
+		const auto format = has_format ? RuntimeBufferFormat : 0u;
+		buffer = {.packed_stride = RuntimeBufferStride | RuntimeBufferAddressing | format};
+	}
 }
 
 #if defined(ANYPS5_KYTY)
@@ -3534,6 +3570,7 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 		}
 #endif
 	}
+	if (runtime.runtime_compute_buffer_addresses) ReadComputeBufferAddressesAtRunTime(program, specialization);
 	snapshot.images.resize(program.info.images.size());
 	specialization.images.resize(program.info.images.size());
 	auto previous_tables = std::move(snapshot.image_tables);
@@ -4039,6 +4076,7 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 	}
 	if (ok) {
 		for (uint32_t i = 0; i < specialization.buffers.size(); ++i) {
+			if ((specialization.buffers[i].packed_stride & RuntimeBufferAddressing) != 0u) continue;
 #if defined(ANYPS5_KYTY)
 			ChooseFallbackBuffer(program, snapshot, i, known, specialization.buffers[i]);
 #else

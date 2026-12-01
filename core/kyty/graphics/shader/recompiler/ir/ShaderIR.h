@@ -168,6 +168,7 @@ inline constexpr uint32_t RuntimeBufferStride    = BufferStrideMask;
 inline constexpr uint32_t StructuredBufferBounds = 1u << 21u;
 inline constexpr uint32_t ExactBufferBounds      = 1u << 22u;
 inline constexpr uint32_t RuntimeBufferFormat    = 1u << 23u;
+inline constexpr uint32_t RuntimeBufferAddressing = 1u << 24u;
 inline constexpr uint32_t RuntimeTableMapping    = UINT32_MAX;
 inline constexpr uint32_t RuntimeImageBank       = UINT32_MAX - 1u;
 inline constexpr uint32_t ImageBankArmMask       = 0xffu;
@@ -462,10 +463,12 @@ inline constexpr uint32_t FirstImageBinding           = 1u;
 inline constexpr uint32_t FirstComparisonImageBinding = 22u;
 inline constexpr uint32_t FirstStorageImageBinding    = 29u;
 inline constexpr uint32_t ImageBindingCount           = 50u;
-inline constexpr uint32_t ImageHeapSet                = 1u;
-inline constexpr uint32_t ImageHeapReadsBinding       = 1u;
-inline constexpr uint32_t ImageHeapCapacity           = 65536u;
-inline constexpr uint32_t ImageHeapKindShift          = 20u;
+inline constexpr uint32_t ImageHeapSet                     = 1u;
+inline constexpr uint32_t ImageHeapReadsBinding            = 1u;
+inline constexpr uint32_t ImageHeapCapacity                = 262144u;
+inline constexpr uint32_t MinImageHeapCapacity             = 4096u;
+inline constexpr uint32_t DefaultFallbackImageHeapCapacity = 65536u;
+inline constexpr uint32_t ImageHeapKindShift               = 20u;
 
 enum class DescriptorBindingKind : uint32_t {
 	Buffers  = 0u,

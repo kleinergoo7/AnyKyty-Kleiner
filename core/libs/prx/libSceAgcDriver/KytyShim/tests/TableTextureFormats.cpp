@@ -14,6 +14,7 @@
 #include "kernel/memory.h"
 #include "prx/libkernel/include/Api.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -81,11 +82,12 @@ IR::ImageResource Sampled(bool depth_compare, bool array) {
 	return resource;
 }
 
-enum class Path { HeapTable, PipelineTable, Exact };
+enum class Path { HeapTable, TypedHeap, PipelineTable, Exact };
 
 const char* PathName(Path path) {
 	switch (path) {
 		case Path::HeapTable: return "image heap table";
+		case Path::TypedHeap: return "typed image heap";
 		case Path::PipelineTable: return "pipeline table";
 		case Path::Exact: return "exact path";
 	}
@@ -137,11 +139,15 @@ struct Fixture {
 
 	TextureBinding Resolve(Path path, const IR::ImageResource& root, const Texture& texture) {
 		auto&      executor = renderer.GetRenderExecutor();
-		const auto value    = Value(texture);
+		auto       value    = Value(texture);
 		switch (path) {
 			case Path::HeapTable: {
 				const auto profile = IR::ImageTableHeapProfile(root, false);
 				return executor.ResolveTexture(IR::ImageTableHeapResource(profile, value), value, true);
+			}
+			case Path::TypedHeap: {
+				const auto kind = IR::ImageHeapKind(root, value);
+				return executor.ResolveTexture(IR::ImageHeapResource(root, kind), value);
 			}
 			case Path::PipelineTable: return executor.ResolveTexture(root, value, true);
 			case Path::Exact: return executor.ResolveTexture(root, value);
@@ -227,7 +233,14 @@ void Run(Fixture& fixture, const Scenario& scenario) {
 	};
 	const auto exact = resolve(Path::Exact);
 	Check(exact.bound, std::string(scenario.name) + ": the exact path binds the texture");
-	for (const auto path: {Path::HeapTable, Path::PipelineTable}) {
+	for (const auto path: {Path::HeapTable, Path::TypedHeap, Path::PipelineTable}) {
+		if (path == Path::HeapTable && scenario.root.numeric_class != Prospero::TextureNumericClass::Float) continue;
+		if (path == Path::TypedHeap) {
+			auto       value = Value(scenario.texture);
+			const auto kinds = IR::GenericHeapKinds(scenario.root);
+			Check(std::ranges::find(kinds, IR::ImageHeapKind(scenario.root, value)) != kinds.end(),
+			      std::string(scenario.name) + ": the typed image heap has a fixed arm for the texture");
+		}
 		const auto table = resolve(path);
 		Check(Same(table, exact), std::string(scenario.name) + ": the " + PathName(path) + " binds " + Show(table) +
 		                              " where the exact path binds " + Show(exact));
@@ -325,7 +338,7 @@ int Replay() {
 	if (!gpu.graphics.CreateAllocator()) return 1;
 	const bool bc = gpu.graphics.physical_device.getFeatures().textureCompressionBC;
 	void*              guest = nullptr;
-	constexpr uint64_t bytes = 0x2000000u;
+	constexpr uint64_t bytes = 0x4000000u;
 	if (sceKernelMapFlexibleMemory(&guest, bytes, 3, 0) != 0 || guest == nullptr) {
 		Check(false, "map backing for the textures");
 		return 1;
@@ -340,6 +353,10 @@ int Replay() {
 
 	const auto color   = Sampled(false, false);
 	const auto compare = Sampled(true, false);
+	auto uint_color          = color;
+	uint_color.numeric_class = Prospero::TextureNumericClass::Uint;
+	auto sint_color          = color;
+	sint_color.numeric_class = Prospero::TextureNumericClass::Sint;
 	const auto texture = [&](Texture value) { return value; };
 	const auto exact_first = [](const IR::ImageResource& root) {
 		return [root](Fixture& fixture, const Texture& value) {
@@ -354,6 +371,10 @@ int Replay() {
 	};
 
 	std::vector<Scenario> scenarios {
+	    {"R16Uint with mips", uint_color,
+	     texture({.address = base, .format = Prospero::BufferFormat::k16UInt, .max_mip = 6, .swizzle = 0x204u}), {}},
+	    {"R16Sint with mips", sint_color,
+	     texture({.address = base, .format = Prospero::BufferFormat::k16SInt, .max_mip = 6, .swizzle = 0x204u}), {}},
 	    {"R16Unorm alone", color, texture({.address = base, .format = Prospero::BufferFormat::k16UNorm, .max_mip = 6}), {}},
 	    {"R16Unorm over itself", color,
 	     texture({.address = base, .format = Prospero::BufferFormat::k16UNorm, .max_mip = 6}), exact_first(color)},
@@ -401,6 +422,14 @@ int Replay() {
 	                     texture({.address = base, .format = Prospero::BufferFormat::k16UNorm, .max_mip = 6}),
 	                     heap_image(color, 128u, 128u)});
 	if (bc) {
+		scenarios.push_back({"Bc3SrgbBlock with mips", color,
+		                     texture({.address = base, .format = Prospero::BufferFormat::kBc3Srgb, .max_mip = 6}), {}});
+		scenarios.push_back({"Bc6HUfloatBlock with mips", color,
+		                     texture({.address = base, .format = Prospero::BufferFormat::kBc6UFloat, .max_mip = 6}), {}});
+		scenarios.push_back({"Bc6HSfloatBlock with mips", color,
+		                     texture({.address = base, .format = Prospero::BufferFormat::kBc6SFloat, .max_mip = 6}), {}});
+		scenarios.push_back({"Bc7SrgbBlock with mips", color,
+		                     texture({.address = base, .format = Prospero::BufferFormat::kBc7Srgb, .max_mip = 6}), {}});
 		scenarios.push_back({"Bc1RgbaSrgbBlock beside a clean heap image of another extent", color,
 		                     texture({.address = base, .format = Prospero::BufferFormat::kBc1Srgb, .max_mip = 6}),
 		                     heap_image(color, 128u, 128u)});
@@ -417,7 +446,7 @@ int Replay() {
 			                     (void)fixture.Resolve(Path::Exact, color, unorm);
 		                     }});
 	} else {
-		std::printf("%s: no BC texture support, BC1 cases skipped\n", g_name);
+		std::printf("%s: no BC texture support, BC cases skipped\n", g_name);
 	}
 	{
 		Fixture fixture(gpu.graphics, base, bytes - (base - mapped));

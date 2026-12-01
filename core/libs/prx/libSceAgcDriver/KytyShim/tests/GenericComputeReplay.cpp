@@ -489,9 +489,18 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
             "the empty formatted buffer must read zero for each lane", empty);
     const auto normalized = preparedReplay(tool, root, "formats", "normalized", only_a, true, true, Format8888);
     const auto integer = preparedReplay(tool, root, "formats", "integer", only_a, true, true, Format32UInt);
-    require(normalized.completed && normalized.dump == formatted_control.dump && count(normalized.log, ServeLine) != 0 &&
-                integer.completed && integer.dump == integer_control.dump && count(integer.log, ServeLine) != 0,
-            "the fallback recorded with an empty buffer must serve both populated formats", normalized);
+    const auto normalized_ready = readyPipelineIds(normalized.log);
+    const auto integer_ready = readyPipelineIds(integer.log);
+    require(normalized.completed && normalized.dump == formatted_control.dump &&
+                manifestCompute(normalized.log) == 1 && normalized_ready.size() == 1 &&
+                normalized.log.find("compute-sync") == std::string::npos &&
+                normalized.log.find("compute-wait") == std::string::npos,
+            "the module recorded with an empty buffer must serve the normalized format on first use", normalized);
+    require(integer.completed && integer.dump == integer_control.dump &&
+                manifestCompute(integer.log) == 1 && integer_ready == normalized_ready &&
+                integer.log.find("compute-sync") == std::string::npos &&
+                integer.log.find("compute-wait") == std::string::npos,
+            "the same module must serve the integer format on first use", integer);
 
     if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
         std::filesystem::remove_all(root);
