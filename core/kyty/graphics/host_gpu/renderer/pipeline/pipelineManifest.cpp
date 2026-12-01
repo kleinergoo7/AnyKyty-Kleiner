@@ -3939,7 +3939,10 @@ bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRec
 		refusal = shape_refusal;
 	} else {
 		if (ShaderRecompiler::IR::ResourceSpecializationFits(program, specialization)) {
-			if (record.stage == ShaderType::Compute) ShaderRecompiler::IR::NormalizeComputeRecipe(plan, specialization);
+			if (record.stage == ShaderType::Compute && record.function_code.empty())
+				ShaderRecompiler::IR::NormalizeComputeRecipe(plan, specialization);
+			else if (record.stage == ShaderType::Compute)
+				ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
 			return true;
 		}
 		refusal = "specialization_does_not_fit";
