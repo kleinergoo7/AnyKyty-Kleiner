@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <fmt/format.h>
 #include <span>
 #include <string>
@@ -48,6 +49,9 @@ struct ShaderModuleTotals {
 	uint64_t bytes = 0;
 };
 
+void OpenRendererPipelineCache(vk::Device device, const vk::PhysicalDeviceProperties& properties,
+                               const std::filesystem::path& path, bool pipeline_cache_lookup);
+void CloseRendererPipelineCache(vk::Device device);
 void CountShaderModules();
 [[nodiscard]] ShaderModuleTotals LiveShaderModules();
 
