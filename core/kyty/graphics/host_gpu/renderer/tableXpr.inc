@@ -102,7 +102,6 @@ struct TableRoleSide {
 struct RenderExecutor::TableVariant {
 	uint64_t                       state          = 0;
 	const PipelineCache::Pipeline* pipeline       = nullptr;
-	bool                           fetch_embedded = false;
 	bool                           refused        = false;
 	uint32_t                       colors         = 0;
 	bool                           has_depth      = false;
@@ -1965,20 +1964,12 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	if (!same_index) vk_buffer.bindIndexBuffer(indices.first->Handle(), indices.second, index_type);
 	if (direct != nullptr && !vertex_arguments) {
-		const auto& vertex = *pair.programs[0];
-		const auto  word   = [&](int32_t sgpr) {
-			const auto index = int64_t {sgpr} - vertex.user_data_base;
-			return index >= 0 && index < static_cast<int64_t>(user_data[0].size()) ? user_data[0][index] : 0u;
-		};
-		const uint32_t index_offset   = buffer.GetUserConfig().GetIndexOffset();
-		const uint32_t vertex_offset  = variant.fetch_embedded && index_offset == 0 ? word(vertex.info.vertex_offset_sgpr)
-		                                                                            : index_offset;
-		const uint32_t first_instance = variant.fetch_embedded ? word(vertex.info.instance_offset_sgpr) : 0u;
+		const uint32_t vertex_offset = buffer.GetUserConfig().GetIndexOffset();
 		if (indexed)
 			vk_buffer.drawIndexed(direct->index_count, direct->instance_count, 0,
-			                      static_cast<int32_t>(vertex_offset) + direct->base_vertex, first_instance);
+			                      static_cast<int32_t>(vertex_offset) + direct->base_vertex, 0);
 		else
-			vk_buffer.draw(direct->index_count, direct->instance_count, vertex_offset, first_instance);
+			vk_buffer.draw(direct->index_count, direct->instance_count, vertex_offset, 0);
 	}
 	for (uint32_t group = 0; group < groups; ++group) {
 		if (vertex_arguments)
@@ -2331,7 +2322,6 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 	variant->colors         = rendering.num_color_attachments;
 	variant->has_depth      = rendering.depth_stencil_attachment.has_depth;
 	variant->has_stencil    = rendering.depth_stencil_attachment.has_stencil;
-	variant->fetch_embedded = state.vertex_info[0].has_dynamic_vertex_fetch;
 	NativeXprCaptureState(state, rendering, table.store_state, dynamic_state);
 }
 

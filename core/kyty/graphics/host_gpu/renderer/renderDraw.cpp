@@ -76,36 +76,6 @@
 
 namespace Libs::Graphics {
 
-std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
-	                                           const ShaderVertexInputInfo& vs_input_info) {
-	auto     vertex_offset   = static_cast<int32_t>(index_offset);
-	uint32_t instance_offset = 0;
-	if (!vs_input_info.has_dynamic_vertex_fetch) {
-		return {vertex_offset, instance_offset};
-	}
-
-	EXIT_IF(!vs_input_info.stage);
-	const auto& program   = vs_input_info.stage.module->info;
-	const auto& resources = *vs_input_info.stage.resources;
-	if (index_offset == 0 &&
-	    program.info.vertex_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.vertex_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			vertex_offset = static_cast<int32_t>(resources.user_data[index]);
-		}
-	}
-	if (program.info.instance_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.instance_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			instance_offset = resources.user_data[index];
-		}
-	}
-
-	return {vertex_offset, instance_offset};
-}
-
 static std::atomic<uint32_t> g_draw_state_log_count   = 0;
 static std::atomic<uint32_t> g_draw_input_log_count   = 0;
 static std::atomic<uint32_t> g_mrt_state_log_count    = 0;
@@ -2611,7 +2581,6 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
                                                    const ShaderVertexInputInfo& vs,
                                                    DrawOffsetSource             source,
                                                    int32_t                      first_vertex,
-                                                   uint32_t                     first_instance,
                                                    const DrawIndirectArgs&      indirect) {
 	if ((indirect.address != 0 || source == DrawOffsetSource::IndirectArgs) &&
 	    ucfg.GetIndexOffset() != 0) {
@@ -2631,10 +2600,9 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 		return DrawEmitInfo {.indirect = indirect};
 	}
 	if (source == DrawOffsetSource::IndirectArgs) {
-		return vs.has_dynamic_vertex_fetch ? DrawEmitInfo {first_vertex, first_instance} : DrawEmitInfo {};
+		return DrawEmitInfo {};
 	}
-	const auto [vertex_offset, instance_offset] = ResolveDrawOffsets(ucfg.GetIndexOffset(), vs);
-	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
+	return DrawEmitInfo {static_cast<int32_t>(ucfg.GetIndexOffset()) + first_vertex, 0};
 }
 
 namespace {
@@ -2743,7 +2711,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 
 	LogDrawStateIfNeeded(buffer, draw, state, *m_draw_targets, args.index_type_and_size, args.index_addr);
 	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
-	                                  args.base_vertex, args.first_instance, args.indirect);
+	                                  args.base_vertex, args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
 	}
@@ -2837,8 +2805,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 
 	LogDrawStateIfNeeded(buffer, draw, state, *m_draw_targets, 0, nullptr);
 	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
-	                                  static_cast<int32_t>(args.first_vertex), args.first_instance,
-	                                  args.indirect);
+	                                  static_cast<int32_t>(args.first_vertex), args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
 	}
