@@ -700,7 +700,8 @@ void GenericScalarTableHeap() {
     ResourceSpecialization shape;
     const char* reason = nullptr;
     Require(GenericGraphicsShape(plan, shape, &reason), "an image of a bounded scalar table was refused");
-    Require(shape.images.size() == 10, "a scalar table image does not get one heap view per fixed kind");
+    Require(shape.images.size() == 11,
+            "a scalar table image does not get one heap view per fixed kind, nor the direct image three");
     Require(shape.images[0].heap && shape.images[0].indirect_root == 0 && shape.images[0].indirect_mapping_offset == 4 &&
                 shape.images[0].indirect_search_iterations == 0 && !shape.images[0].cube &&
                 shape.images[0].numeric_class == Prospero::TextureNumericClass::Float,
@@ -715,16 +716,25 @@ void GenericScalarTableHeap() {
                     child.numeric_class == kinds[kind].first && child.cube == kinds[kind].second,
                 "a heap view is not the fixed kind of its arm");
     }
-    Require(shape.images[1].indirect_root == 1 && shape.images[8].indirect_root == 1 && shape.images[9].indirect_root == 1,
-            "the direct image lost its typed banks after the heap views");
+    Require(shape.images[1].heap && shape.images[1].indirect_root == 1 && shape.images[1].indirect_mapping_offset == 7 &&
+                shape.images[1].numeric_class == Prospero::TextureNumericClass::Float && !shape.images[1].cube,
+            "the direct image does not read its own heap words after those of the table");
+    const std::array<Prospero::TextureNumericClass, 3> direct_kinds {
+        Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint, Prospero::TextureNumericClass::Sint};
+    for (uint32_t kind = 0; kind < direct_kinds.size(); ++kind) {
+        const auto& child = shape.images[8 + kind];
+        Require(child.heap && child.indirect_root == 1 && child.indirect_mapping_offset == 7 &&
+                    child.numeric_class == direct_kinds[kind] && !child.cube,
+                "a heap view of the direct image is not the fixed kind of its arm");
+    }
 
     ResourceSpecialization flat;
-    Require(GenericGraphicsShape(plan_of(ImageDimension::Dim2D), flat) && flat.images.size() == 7,
-            "a 2D scalar table image does not get three heap views");
+    Require(GenericGraphicsShape(plan_of(ImageDimension::Dim2D), flat) && flat.images.size() == 8,
+            "a 2D scalar table image and a direct image do not get three heap views each");
     auto compared = plan_of(ImageDimension::Dim2DArray);
     compared.info.images[0].depth_compare = true;
     ResourceSpecialization depth;
-    Require(GenericGraphicsShape(compared, depth) && depth.images.size() == 6 &&
+    Require(GenericGraphicsShape(compared, depth) && depth.images.size() == 7 &&
                 depth.images[2].numeric_class == Prospero::TextureNumericClass::Float &&
                 depth.images[3].numeric_class == Prospero::TextureNumericClass::Float,
             "a compared scalar table image is not limited to float views");
@@ -752,8 +762,7 @@ void GenericScalarTableHeap() {
 
     const auto live_of = [&] {
         ResourceSpecialization live;
-        live.images.assign(shape.images.begin(), shape.images.begin() + 8);
-        live.images[1].indirect_root = ImageResource::NoIndirectImage;
+        live.images = shape.images;
         return live;
     };
     const auto snapshot_of = [](size_t images) {
@@ -762,24 +771,24 @@ void GenericScalarTableHeap() {
         snapshot.images[1].dwords[0] = 7;
         return snapshot;
     };
-    auto snapshot = snapshot_of(8);
+    auto snapshot = snapshot_of(11);
     Require(BindGenericGraphics(plan, snapshot, live_of(), shape), "fixed heap views were refused");
     Require(snapshot.images.size() == shape.images.size() && snapshot.images[1].dwords[0] == 7,
             "the direct image moved during the generic binding of heap views");
 
     auto moved = live_of();
     for (uint32_t i: {0u, 2u, 3u, 4u, 5u, 6u, 7u}) moved.images[i].indirect_mapping_offset = 5;
-    snapshot = snapshot_of(8);
+    snapshot = snapshot_of(11);
     Require(!BindGenericGraphics(plan, snapshot, moved, shape), "heap slots at another offset were bound");
 
     auto swapped = live_of();
     std::swap(swapped.images[2], swapped.images[4]);
-    snapshot = snapshot_of(8);
+    snapshot = snapshot_of(11);
     Require(!BindGenericGraphics(plan, snapshot, swapped, shape), "heap views in another kind order were bound");
 
     auto fewer = live_of();
     fewer.images.pop_back();
-    snapshot = snapshot_of(7);
+    snapshot = snapshot_of(10);
     Require(!BindGenericGraphics(plan, snapshot, fewer, shape), "a missing heap view was bound");
 }
 
@@ -822,7 +831,7 @@ void GenericImageTablesThroughHeap() {
     };
     const auto table_form = [](const ResourcePlan& plan, const ResourceSpecialization& shape) {
         const auto roots = plan.info.images.size() - 1u;
-        if (shape.images.size() != plan.info.images.size() + roots + 2u) return false;
+        if (shape.images.size() != plan.info.images.size() + roots + 3u) return false;
         for (uint32_t i = 0; i < roots; ++i) {
             const auto& root  = shape.images[i];
             const auto& child = shape.images[plan.info.images.size() + i];
@@ -835,8 +844,19 @@ void GenericImageTablesThroughHeap() {
                 return false;
         }
         const auto direct = static_cast<uint32_t>(roots);
-        return shape.images[direct].indirect_root == direct && shape.images[direct].table_capacity == 0u &&
-               shape.images[2 * roots + 1].indirect_root == direct && shape.images[2 * roots + 2].indirect_root == direct;
+        const auto offset = 4u + 3u * direct;
+        const auto& view  = shape.images[direct];
+        if (!view.heap || view.indirect_root != direct || view.indirect_mapping_offset != offset || view.table_capacity != 0u)
+            return false;
+        const std::array<Prospero::TextureNumericClass, 3> kinds {
+            Prospero::TextureNumericClass::Float, Prospero::TextureNumericClass::Uint, Prospero::TextureNumericClass::Sint};
+        for (uint32_t kind = 0; kind < kinds.size(); ++kind) {
+            const auto& child = shape.images[2 * roots + 1 + kind];
+            if (!child.heap || child.indirect_root != direct || child.indirect_mapping_offset != offset ||
+                child.numeric_class != kinds[kind] || child.cube)
+                return false;
+        }
+        return true;
     };
     const auto plan = plan_of({{ImageDimension::Dim2DArray, false}, {ImageDimension::Dim2D, false},
                                {ImageDimension::Dim2D, false}, {ImageDimension::Dim2DArray, true}});
@@ -850,8 +870,7 @@ void GenericImageTablesThroughHeap() {
 
     const auto live_of = [&] {
         ResourceSpecialization live;
-        live.images.assign(shape.images.begin(), shape.images.begin() + 9);
-        live.images[4].indirect_root = ImageResource::NoIndirectImage;
+        live.images = shape.images;
         return live;
     };
     const auto snapshot_of = [](size_t images) {
@@ -860,36 +879,36 @@ void GenericImageTablesThroughHeap() {
         snapshot.images[4].dwords[0] = 9;
         return snapshot;
     };
-    auto snapshot = snapshot_of(9);
+    auto snapshot = snapshot_of(12);
     Require(BindGenericGraphics(plan, snapshot, live_of(), shape), "fixed table heap views were refused");
     Require(snapshot.images.size() == shape.images.size() && snapshot.images[4].dwords[0] == 9,
             "the direct image moved during the generic binding of table heap views");
 
     auto moved = live_of();
     for (uint32_t i: {1u, 6u}) moved.images[i].indirect_mapping_offset = 5;
-    snapshot = snapshot_of(9);
+    snapshot = snapshot_of(12);
     Require(!BindGenericGraphics(plan, snapshot, moved, shape), "table heap slots at another offset were bound");
 
     auto uint_view = live_of();
     uint_view.images[6].numeric_class = Prospero::TextureNumericClass::Uint;
-    snapshot = snapshot_of(9);
+    snapshot = snapshot_of(12);
     Require(!BindGenericGraphics(plan, snapshot, uint_view, shape), "a table read as integers was bound as float");
 
     auto flat_cube = live_of();
     flat_cube.images[8].cube = false;
-    snapshot = snapshot_of(9);
+    snapshot = snapshot_of(12);
     Require(!BindGenericGraphics(plan, snapshot, flat_cube, shape), "a cube table image was bound as a flat array");
 
     auto fewer = live_of();
     fewer.images.pop_back();
-    snapshot = snapshot_of(8);
+    snapshot = snapshot_of(11);
     Require(!BindGenericGraphics(plan, snapshot, fewer, shape), "a missing table heap view was bound");
 
     auto table_form_live = live_of();
     table_form_live.images[2].heap = false;
     table_form_live.images[2].table = 0;
     table_form_live.images[2].table_capacity = 65536;
-    snapshot = snapshot_of(9);
+    snapshot = snapshot_of(12);
     Require(!BindGenericGraphics(plan, snapshot, table_form_live, shape), "a table bound through a descriptor array was bound");
 
     const auto wide_plan = plan_of({{ImageDimension::Dim1D, false}, {ImageDimension::Dim1D, false, false, true},
