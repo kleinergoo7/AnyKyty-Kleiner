@@ -775,6 +775,7 @@ void TextureCache::DeleteImage(ImageId id) {
 		}
 	}
 	m_download_images.erase(id);
+	image.pending_htile_clear.store(false, std::memory_order_release);
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
 		const auto metadata = m_surface_metas.find(image.info.metadata.range.address);
 		if (metadata != m_surface_metas.end() && metadata->second.owner == id) {
@@ -1651,7 +1652,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, const Imag
 	    replacement.info.metadata.range.address == cached.info.metadata.range.address) {
 		const auto meta = m_surface_metas.find(cached.info.metadata.range.address);
 		if (meta != m_surface_metas.end() && meta->second.owner == cached_id) {
+			cached.pending_htile_clear.store(false, std::memory_order_release);
 			meta->second.owner = replacement_id;
+			SyncPendingHtileClear(replacement, meta->second);
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
@@ -2092,7 +2095,14 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		auto& image         = m_slot_images[id];
 		serial = image.serial;
 		image_data = image.info.data;
-		const bool erased = m_surface_metas.erase(range.address) != 0;
+		bool erased = false;
+		if (const auto meta = m_surface_metas.find(range.address); meta != m_surface_metas.end()) {
+			if (auto* owner = m_slot_images.try_get(meta->second.owner)) {
+				owner->pending_htile_clear.store(false, std::memory_order_release);
+			}
+			m_surface_metas.erase(meta);
+			erased = true;
+		}
 		if (erased || image.info.metadata != desc.info.metadata) {
 			image.info.metadata = desc.info.metadata;
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -2658,9 +2668,13 @@ void TextureCache::ParkImage(ImageId id) {
 	ReleaseDepthCopies(id);
 	ReleaseDepthFeedbackCopy(id);
 	m_download_images.erase(id);
+	image.pending_htile_clear.store(false, std::memory_order_release);
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
 		const auto meta = m_surface_metas.find(image.info.metadata.range.address);
 		if (meta != m_surface_metas.end() && (!meta->second.owner || meta->second.owner == id)) {
+			if (auto* owner = m_slot_images.try_get(meta->second.owner)) {
+				owner->pending_htile_clear.store(false, std::memory_order_release);
+			}
 			m_surface_metas.erase(meta);
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -3404,6 +3418,11 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
 		if (inserted) m_surface_meta_insert_epoch.fetch_add(1, std::memory_order_release);
+		if (!inserted && metadata->second.owner && metadata->second.owner != id) {
+			if (auto* old_owner = m_slot_images.try_get(metadata->second.owner)) {
+				old_owner->pending_htile_clear.store(false, std::memory_order_release);
+			}
+		}
 		if (inserted || metadata->second.owner != id) {
 			metadata->second.clear_mask.reset();
 			ApplyPendingMetaClears(image.info, metadata->second);
@@ -3415,7 +3434,10 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, I
 		}
 		metadata->second.owner = id;
 		metadata->second.clear_value = clear;
+		SyncPendingHtileClear(image, metadata->second);
 		m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		image.pending_htile_clear.store(false, std::memory_order_release);
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -4379,6 +4401,23 @@ TextureCache::MetaSlices TextureCache::FindMetaSlices(GuestRange written) {
 	return {&found->second, static_cast<uint32_t>(first), static_cast<uint32_t>(end - first)};
 }
 
+void TextureCache::SyncPendingHtileClear(Image& image, const MetaDataInfo& meta) noexcept {
+	bool pending =
+	    image.info.metadata.kind == ImageMetadataKind::Htile && image.info.IsDepth() &&
+	    !image.depth_id && !meta.clear_mask.none();
+	if (pending) {
+		pending           = false;
+		const auto layers = std::min<uint32_t>(image.backing.layers, meta.clear_mask.size());
+		for (uint32_t layer = 0; layer < layers; ++layer) {
+			if (meta.clear_mask.test(layer)) {
+				pending = true;
+				break;
+			}
+		}
+	}
+	image.pending_htile_clear.store(pending, std::memory_order_release);
+}
+
 bool TextureCache::ClearMeta(GuestRange written) {
 	Common::ScopedLock lock {m_lock};
 	const auto [meta, first, count] = FindMetaSlices(written);
@@ -4389,6 +4428,7 @@ bool TextureCache::ClearMeta(GuestRange written) {
 		meta->clear_mask.set(layer);
 	}
 	auto& owner = m_slot_images[meta->owner];
+	SyncPendingHtileClear(owner, *meta);
 	++owner.write_count;
 	owner.HeapChanged();
 	m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
@@ -4404,25 +4444,14 @@ TextureCache::MetaDataInfo* TextureCache::OwnedHtile(ImageId id, const Image& im
 	return found != m_surface_metas.end() && found->second.owner == id ? &found->second : nullptr;
 }
 
-bool TextureCache::HasPendingHtileClear(ImageId id, const Image& image) {
-	if (image.info.metadata.kind != ImageMetadataKind::Htile) {
-		return false;
-	}
-	Common::ScopedLock lock {m_lock};
-	const auto* meta = OwnedHtile(id, image);
-	if (meta == nullptr || meta->clear_mask.none()) {
-		return false;
-	}
-	const auto layers = std::min<uint32_t>(image.backing.layers, meta->clear_mask.size());
-	for (uint32_t layer = 0; layer < layers; ++layer) {
-		if (meta->clear_mask.test(layer)) return true;
-	}
-	return false;
+bool TextureCache::HasPendingHtileClear(ImageId, const Image& image) const noexcept {
+	return image.info.metadata.kind == ImageMetadataKind::Htile && image.HasPendingHtileClear();
 }
 
 bool TextureCache::ConsumeHtileClear(ImageId id, const ImageViewInfo& view) {
 	Common::ScopedLock lock {m_lock};
-	auto* meta = OwnedHtile(id, m_slot_images[id]);
+	auto&              image = m_slot_images[id];
+	auto*              meta  = OwnedHtile(id, image);
 	if (meta == nullptr || meta->clear_mask.none() || view.layer_count == 0) {
 		return false;
 	}
@@ -4437,6 +4466,7 @@ bool TextureCache::ConsumeHtileClear(ImageId id, const ImageViewInfo& view) {
 			for (auto layer = uint64_t {view.base_layer}; layer < end; ++layer) {
 				mask.reset(layer);
 			}
+			SyncPendingHtileClear(image, *meta);
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 			return true;
 		}
@@ -4446,8 +4476,8 @@ bool TextureCache::ConsumeHtileClear(ImageId id, const ImageViewInfo& view) {
 }
 
 void TextureCache::MaterializeHtileClear(ImageId id, uint32_t first_layer, uint32_t count) {
-	const auto& image = m_slot_images[id];
-	auto* meta = OwnedHtile(id, image);
+	auto& image = m_slot_images[id];
+	auto* meta  = OwnedHtile(id, image);
 	if (meta == nullptr || meta->clear_mask.none()) {
 		return;
 	}
@@ -4476,6 +4506,7 @@ void TextureCache::MaterializeHtileClear(ImageId id, uint32_t first_layer, uint3
 		cleared = true;
 	}
 	if (cleared) {
+		SyncPendingHtileClear(image, *meta);
 		m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 	}
 }
@@ -4752,8 +4783,14 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	Common::ScopedLock lock {m_lock};
 	DiscardParkedImages(address, size);
-	m_surface_metas.erase(m_surface_metas.lower_bound(address),
-	                      m_surface_metas.lower_bound(address + size));
+	const auto meta_first = m_surface_metas.lower_bound(address);
+	const auto meta_last  = m_surface_metas.lower_bound(address + size);
+	for (auto it = meta_first; it != meta_last; ++it) {
+		if (auto* owner = m_slot_images.try_get(it->second.owner)) {
+			owner->pending_htile_clear.store(false, std::memory_order_release);
+		}
+	}
+	m_surface_metas.erase(meta_first, meta_last);
 	DropPendingMetaClears(address, size);
 	m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 	Common::SmallVector<ImageId, 16> deleted_images;

@@ -111,7 +111,7 @@ public:
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t first, uint32_t count = 1);
 	[[nodiscard]] bool ClearMeta(GuestRange written);
 	[[nodiscard]] bool CoversMeta(uint64_t address, uint64_t size);
-	[[nodiscard]] bool HasPendingHtileClear(ImageId id, const Image& image);
+	[[nodiscard]] bool HasPendingHtileClear(ImageId id, const Image& image) const noexcept;
 	[[nodiscard]] bool ConsumeHtileClear(ImageId id, const ImageViewInfo& view);
 	void               NoteMetaFill(uint64_t address, uint64_t size, uint32_t value, bool in_memory);
 	void               DropPendingMetaClears(uint64_t address, uint64_t size);
@@ -257,6 +257,7 @@ private:
 
 	[[nodiscard]] MetaSlices FindMetaSlices(GuestRange written) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] MetaDataInfo* OwnedHtile(ImageId id, const Image& image) KYTY_REQUIRES(m_lock);
+	static void SyncPendingHtileClear(Image& image, const MetaDataInfo& meta) noexcept;
 
 	struct OverlapResult {
 		ImageId image;

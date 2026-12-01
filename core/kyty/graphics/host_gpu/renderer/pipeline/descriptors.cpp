@@ -1731,7 +1731,7 @@ static bool TableTextureStale(const TextureBinding& texture, const Image* image)
 
 static bool TableViewKeepable(const ImageLookupState& state, const Image& image) {
 	return !state.cpu_dirty && !state.buffer_modified &&
-	       image.info.metadata.kind != ImageMetadataKind::Htile && !image.is_stencil_copy &&
+	       !image.HasPendingHtileClear() && !image.is_stencil_copy &&
 	       (!image.info.data.Empty() || image.is_depth_copy);
 }
 
@@ -1739,6 +1739,7 @@ static bool TableViewCurrent(const TextureCache& texture_cache, const Image& ima
                              const TextureBinding& texture, const TableViewMemo& view) {
 	return view.valid && texture.image_view &&
 	       ImageLookupState::Of(texture.image_id, image) == view.state &&
+	       !image.HasPendingHtileClear() &&
 	       (!image.is_depth_copy || texture_cache.DepthCopyCurrent(image));
 }
 
@@ -2388,6 +2389,7 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 		       (image->info.data.Empty() ||
 		        (image->registered && view.valid &&
 		         ImageLookupState::Of(texture.image_id, *image) == view.state)) &&
+		       !image->HasPendingHtileClear() &&
 		       (!image->is_depth_copy || texture_cache.DepthCopyCurrent(*image)) && TableImageReady(*image, texture);
 	};
 	const auto bound_stamp = ++m_bound_image_stamp;
@@ -2459,7 +2461,7 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 	m_table_stats.full_scans += full ? 1 : 0;
 	const auto check_count = static_cast<uint32_t>(m_table_checks.size());
 	m_table_flags.assign(check_count, 0);
-	GetExecHelpers().ParallelFor(check_count, 256, [&](uint32_t begin, uint32_t end) {
+	GetExecHelpers().ParallelFor(check_count, 1024, [&](uint32_t begin, uint32_t end) {
 		for (uint32_t check = begin; check < end; check++) {
 			const auto index   = m_table_checks[check];
 			auto&      checked = state.checked[index];
