@@ -769,6 +769,19 @@ void RebindTableAndHeap(bool on) {
 	output.packed_stride ^= IR::ExactBufferBounds;
 	Check(IR::RebindComputeImages(plan, runtime, table.snapshot, table.specialization, dynamic_heap, rebound) == on,
 	      "a table dispatch can bind a ready heap with a different dynamic output bound");
+	{
+		auto degamma_table = table.specialization;
+		degamma_table.images[0].skip_degamma = true;
+		Check(!IR::CanRebindComputeImages(plan, table.specialization, degamma_table),
+		      "table-to-table rebind still rejects differing degamma state");
+		Check(IR::CanRebindComputeImages(plan, native_heap.specialization, degamma_table) == on &&
+		          IR::CanRebindComputeImages(plan, degamma_table, native_heap.specialization) == on,
+		      "heap-table conversion allows skip_degamma mismatch pending rematerialization");
+		Check(IR::RebindComputeImages(plan, runtime, table.snapshot, degamma_table, native_heap.specialization, rebound) == on,
+		      "table with skip_degamma rematerializes cleanly onto a heap target");
+		Check(!IR::RebindComputeImages(plan, runtime, native_heap.snapshot, native_heap.specialization, degamma_table, rebound),
+		      "heap-to-table rebind still rejects after rematerialize when live sampler does not skip degamma");
+	}
 	using Step = IR::ServeRefusal::Step;
 	const auto refused = [&](Step step, uint32_t index = UINT32_MAX, bool after_rebind = false) {
 		const auto refusal = IR::ClosestServeRefusal();
