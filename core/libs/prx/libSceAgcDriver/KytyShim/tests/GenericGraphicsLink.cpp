@@ -264,6 +264,22 @@ std::size_t count(std::string_view text, std::string_view needle) {
     return found;
 }
 
+std::size_t dropPipelines(const std::filesystem::path& manifest) {
+    std::istringstream lines(readFile(manifest));
+    std::string        kept;
+    std::size_t        dropped = 0;
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind("P ", 0) == 0) {
+            ++dropped;
+            continue;
+        }
+        kept += line + "\n";
+    }
+    if (kept.find("\nM ") == std::string::npos) return 0;
+    std::ofstream(manifest, std::ios::binary | std::ios::trunc) << kept;
+    return dropped;
+}
+
 std::vector<double> lastNumbers(const std::string& log, const std::regex& line) {
     std::vector<double> numbers;
     for (auto match = std::sregex_iterator(log.begin(), log.end(), line); match != std::sregex_iterator(); ++match) {
@@ -370,21 +386,8 @@ int main(int argc, char** argv) {
         const auto stage_seed = replay(tool, root, "stage", "seed", recorded, false);
         require(stage_seed.completed, "the seed of the unrecorded pair must draw", stage_seed);
         const auto stage_manifest = root / "stage" / "_PipelineCache" / "GLNK00001_01.00.kpm";
-        {
-            std::istringstream lines(readFile(stage_manifest));
-            std::string        kept;
-            size_t             dropped = 0;
-            for (std::string line; std::getline(lines, line);) {
-                if (line.rfind("P ", 0) == 0) {
-                    ++dropped;
-                    continue;
-                }
-                kept += line + "\n";
-            }
-            require(dropped != 0 && kept.find("\nM ") != std::string::npos,
-                    "the seed must record its modules and at least one pipeline", stage_seed);
-            std::ofstream(stage_manifest, std::ios::binary | std::ios::trunc) << kept;
-        }
+        require(dropPipelines(stage_manifest) != 0, "the seed must record its modules and at least one pipeline",
+                stage_seed);
         driver_cache("stage-driver-cache");
         const auto unrecorded = replay(tool, root, "stage", "unrecorded", other, true);
         const auto unrecorded_start = unrecorded.log.find(StartupDone);
@@ -405,11 +408,49 @@ int main(int argc, char** argv) {
                     stage_built.size() == 10 && stage_built[4] == 0 && stage_built[6] == 0,
                 "a pair never recorded together must be served by a link of the libraries prepared per stage", unrecorded);
 
+        driver_cache("precook-seed-driver-cache");
+        const auto precook_seed = replay(tool, root, "precook", "seed", recorded, false);
+        require(precook_seed.completed, "the seed of the precooked title must draw", precook_seed);
+        const auto precook_manifest = root / "precook" / "_PipelineCache" / "GLNK00001_01.00.kpm";
+        const auto precook_driver   = root / "precook" / "_PipelineCache" / "GLNK00001.bin";
+        require(dropPipelines(precook_manifest) != 0, "the seed must record its modules and at least one pipeline",
+                precook_seed);
+        std::filesystem::remove(precook_driver);
+        driver_cache("precook-driver-cache");
+        const auto precook = replay(tool, root, "precook", "precook", other, true);
+        require(dropPipelines(precook_manifest) != 0, "the precook draw must record its pipeline", precook);
+        const auto precook_recorded = lastNumbers(precook.log, RecordedStats);
+        const auto precook_requested = lastNumbers(precook.log, StageStats);
+        require(precook.completed && precook_requested.size() == 2 && precook_requested[0] >= 1 &&
+                    precook_requested[1] >= 1 && precook_recorded.size() == 7 &&
+                    precook_recorded[0] + precook_recorded[3] >= 1 && precook_recorded[1] + precook_recorded[5] >= 1,
+                "the precook startup must build a fragment shader and a pre-rasterization library per stage", precook);
+        const auto first = replay(tool, root, "precook", "first-launch", recorded, true);
+        const auto first_start = first.log.find(StartupDone);
+        require(first.completed && first.frame == precook_seed.frame && first_start != std::string::npos &&
+                    first.log.find(FirstDraw, first_start) != std::string::npos,
+                "the first launch after the precook must finish its startup and draw the seed frame", first);
+        const std::string_view first_after = std::string_view(first.log).substr(first_start);
+        const auto first_recorded = lastNumbers(first.log, RecordedStats);
+        const auto first_built = lastNumbers(first.log, BuiltStats);
+        const auto first_draw = lastNumbers(first.log, DrawCacheStats);
+        require(first_recorded.size() == 7 && first_recorded[0] >= 1 && first_recorded[1] >= 1 &&
+                    first_recorded[3] == 0 && first_recorded[5] == 0,
+                "the first launch must take the precooked stage libraries from the driver cache without compiling",
+                first);
+        require(first.log.find("[kyty-defect] graphics-compile") == std::string::npos &&
+                    first_after.find(BuildLine) == std::string_view::npos && count(first_after, LinkedRoute) == 1 &&
+                    first_built.size() == 10 && first_built[4] == 0 && first_built[6] == 0 && first_draw.size() == 1 &&
+                    first_draw[0] == 0,
+                "the first draw must link the precooked libraries without compiling one", first);
+
         std::cout << "first startup: fs " << recorded_stats[3] << " compiled (" << recorded_stats[4] << " ms avg), pr "
                   << recorded_stats[5] << " compiled (" << recorded_stats[6] << " ms avg); new state: vi " << built[0]
                   << " (" << built[1] << " ms avg), fo " << built[2] << " (" << built[3] << " ms avg), linked "
                   << built[8] << " (" << built[9] << " ms avg); second startup: fs " << warm_stats[0] << " pr "
-                  << warm_stats[1] << " from the driver cache (" << warm_stats[2] << " ms avg)\n";
+                  << warm_stats[1] << " from the driver cache (" << warm_stats[2] << " ms avg); first launch after the "
+                  << "precook: fs " << first_recorded[0] << " pr " << first_recorded[1] << " from the driver cache, "
+                  << "nothing compiled\n";
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
             std::filesystem::remove_all(root);
         } else {

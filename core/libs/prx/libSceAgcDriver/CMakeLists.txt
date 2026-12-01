@@ -109,7 +109,8 @@ if(BUILD_TESTING)
     set_tests_properties(kyty_shim_system_content PROPERTIES TIMEOUT 20)
     endif()
     add_test_executable(kyty_variant_bench KytyShim/tools/VariantBench.cpp KytyShim/tools/ShaderDryRun.cpp
-            KytyShim/tools/PrepareCoverage.cpp ${CMAKE_SOURCE_DIR}/tools/precache/ComputePrepare.cpp KytyShim/src/Log.cpp)
+            KytyShim/tools/PrepareCoverage.cpp KytyShim/tools/KeyCensus.cpp ${CMAKE_SOURCE_DIR}/tools/precache/ComputePrepare.cpp
+            KytyShim/src/Log.cpp)
     target_include_directories(kyty_variant_bench PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
             ${CMAKE_SOURCE_DIR}/tools/precache)
     configure_host_test_executable(kyty_variant_bench)

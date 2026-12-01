@@ -259,11 +259,9 @@ Need KeysOf(Registry& registry, const PipelineManifest& all, const std::vector<u
 	    LibraryPartKey(PipelineLibraryPart::PreRasterization, need.key, fake,
 	                   registry.Layout(PipelineLibraryPart::PreRasterization, fake)) +
 	        rect);
-	if (fake[3] != nullptr) {
-		set(PipelineLibraryPart::FragmentShader,
-		    LibraryPartKey(PipelineLibraryPart::FragmentShader, need.key, fake,
-		                   registry.Layout(PipelineLibraryPart::FragmentShader, fake)));
-	}
+	set(PipelineLibraryPart::FragmentShader,
+	    LibraryPartKey(PipelineLibraryPart::FragmentShader, need.key, fake,
+	                   registry.Layout(PipelineLibraryPart::FragmentShader, fake)));
 	if (all.modules[stages[0]].stage != ShaderType::Mesh) {
 		set(PipelineLibraryPart::VertexInput,
 		    LibraryPartKey(PipelineLibraryPart::VertexInput, need.key, fake, {}) +
@@ -320,7 +318,7 @@ void Produce(Registry& registry, Source& source, const std::vector<int8_t>* acce
 			if (need.wanted[part]) source.produced[part].insert(need.keys[part]);
 		}
 		source.rasters[need.identity[0]].push_back(need.raster);
-		if (need.stage[3] != ManifestNoStage) source.fragments[need.identity[3]].push_back(need.key);
+		source.fragments[need.identity[3]].push_back(need.key);
 		source.fo_blend.push_back(FragmentOutputBlend(need.key));
 		if (pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage)
 			state_keys.push_back(pipeline.key);
@@ -328,6 +326,14 @@ void Produce(Registry& registry, Source& source, const std::vector<int8_t>* acce
 	std::ranges::sort(source.fo_blend);
 	source.fo_blend.erase(std::unique(source.fo_blend.begin(), source.fo_blend.end()), source.fo_blend.end());
 	const auto states = ChooseStageLibraryStates(state_keys);
+	for (const auto& state: states.fragment) {
+		const std::array<const ShaderModule*, 4> none {};
+		source.produced[static_cast<size_t>(PipelineLibraryPart::FragmentShader)].insert(
+		    LibraryPartKey(PipelineLibraryPart::FragmentShader, state, none,
+		                   registry.Layout(PipelineLibraryPart::FragmentShader, none)));
+		source.fragments[0].push_back(state);
+		++source.stage_libraries;
+	}
 	for (uint32_t i = 0; i < source.all.modules.size(); ++i) {
 		const auto& module = source.all.modules[i];
 		if (!module.generic_graphics || !Graphics(module.stage)) continue;
