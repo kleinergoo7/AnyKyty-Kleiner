@@ -523,7 +523,10 @@ int main(int argc, char** argv) {
 	sigemptyset(&stop.sa_mask);
 	sigaction(SIGTERM, &stop, nullptr);
 	sigaction(SIGINT, &stop, nullptr);
-	if (setenv("__GL_SHADER_DISK_CACHE", "0", 1) != 0) {
+	const char* driver_disk_cache = std::getenv("KYTY_PRECOOK_DRIVER_DISK_CACHE");
+	const bool  keep_driver_cache = driver_disk_cache != nullptr && std::strcmp(driver_disk_cache, "1") == 0 &&
+	                               std::getenv("__GL_SHADER_DISK_CACHE_PATH") != nullptr;
+	if (!keep_driver_cache && setenv("__GL_SHADER_DISK_CACHE", "0", 1) != 0) {
 		std::perror("kyty_precache: could not disable the NVIDIA shader disk cache");
 		return 3;
 	}
