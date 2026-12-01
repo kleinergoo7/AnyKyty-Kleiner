@@ -41,9 +41,9 @@ static_assert(sizeof(ShaderComputeInputInfo) == 104, "name the new field");
 static_assert(sizeof(PipelineRenderingState) == 44, "name the new field");
 static_assert(sizeof(PipelineVertexInputState) == 322, "name the new field");
 #if defined(ANYPS5_KYTY)
-static_assert(sizeof(PipelineStaticParameters) == 122, "name the new field");
+static_assert(sizeof(PipelineStaticParameters) == 130, "name the new field");
 #else
-static_assert(sizeof(PipelineStaticParameters) == 118, "name the new field");
+static_assert(sizeof(PipelineStaticParameters) == 126, "name the new field");
 #endif
 
 std::string_view TrimPrefix(std::string_view name, std::string_view prefix) {
@@ -834,10 +834,10 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	    pipeline.key.vertex_input;
 #if defined(ANYPS5_KYTY)
 	[[maybe_unused]] const auto& [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-	                              s16, s17, s18, s19, s20] = pipeline.key.static_params;
+	                              s16, s17, s18, s19, s20, s21, s22] = pipeline.key.static_params;
 #else
 	[[maybe_unused]] const auto& [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-	                              s16, s17, s18, s19] = pipeline.key.static_params;
+	                              s16, s17, s18, s19, s20, s21] = pipeline.key.static_params;
 #endif
 	std::string text                                  = "P";
 	TextWriter  w(text);
@@ -910,8 +910,12 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	if (s.topology != PipelineStaticParameters {}.topology) w.Value("topo", VkName(s.topology));
 	uint32_t control_points = s.patch_control_points;
 	uint32_t samples        = s.samples;
+	uint32_t mesh_layer_base  = s.mesh_layer_base;
+	uint32_t mesh_layer_count = s.mesh_layer_count;
 	w.Dec("pcp", control_points, 0u);
 	w.Dec("ms", samples, 1u);
+	w.Dec("mlb", mesh_layer_base, 0u);
+	w.Dec("mlc", mesh_layer_count, 0u);
 	if (s.polygon_mode != vk::PolygonMode::eFill) w.Value("poly", VkName(s.polygon_mode));
 	const auto& input = pipeline.key.vertex_input;
 	if (input.binding_count > 0) {
@@ -1031,12 +1035,18 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 		r.ok       = r.ok && ParseVk(*text, topology);
 		s.topology = topology;
 	}
-	uint32_t control_points = 0;
-	uint32_t samples        = 1;
+	uint32_t control_points   = 0;
+	uint32_t samples          = 1;
+	uint32_t mesh_layer_base  = 0;
+	uint32_t mesh_layer_count = 0;
 	r.Dec("pcp", control_points, 0u);
 	r.Dec("ms", samples, 1u);
+	r.Dec("mlb", mesh_layer_base, 0u);
+	r.Dec("mlc", mesh_layer_count, 0u);
 	s.patch_control_points = control_points;
 	s.samples              = samples;
+	s.mesh_layer_base      = mesh_layer_base;
+	s.mesh_layer_count     = mesh_layer_count;
 	if (const auto text = r.Find("poly")) {
 		vk::PolygonMode mode {};
 		r.ok           = r.ok && ParseVk(*text, mode);
@@ -1122,6 +1132,10 @@ std::string PipelineLinkError(const ManifestPipeline&         pipeline,
 		                   merged != 0 ? "split" : "merged");
 	}
 #endif
+	if ((s.mesh_layer_base != 0u || s.mesh_layer_count != 0u) && (!mesh || s.mesh_layer_count == 0u)) {
+		return fmt::format("mesh layer window {}+{} on a {} pipeline", s.mesh_layer_base,
+		                   s.mesh_layer_count, StageName(stages[0]));
+	}
 	return {};
 }
 

@@ -69,16 +69,27 @@ std::string PartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
 			Append(result, params.depth_clip_enable);
 			Append(result, params.patch_control_points);
 			Append(result, params.merged_hull);
+			Append(result, params.mesh_layer_base);
+			Append(result, params.mesh_layer_count);
 			Append(result, params.provoking_vtx_last);
 			Append(result, params.polygon_mode);
 			break;
-		case PipelineLibraryPart::FragmentShader:
+		case PipelineLibraryPart::FragmentShader: {
 			Append(result, static_cast<VkPipelineLayout>(layout));
 			Append(result, key.stage_ids[3]);
 			Append(result, params.samples);
 			Append(result, params.sample_shading_enable);
 			Append(result, params.alpha_to_coverage_enable);
+			const bool reads_layer =
+			    stages[3] != nullptr &&
+			    std::ranges::any_of(stages[3]->info.info.inputs, [](const auto& input) {
+				    return input.kind == ShaderRecompiler::IR::StageInputKind::Layer;
+			    });
+			const uint32_t fragment_layer_base =
+			    params.mesh_layer_count != 0u && reads_layer ? params.mesh_layer_base : 0u;
+			Append(result, fragment_layer_base);
 			break;
+		}
 		case PipelineLibraryPart::FragmentOutput:
 			Append(result, key.rendering);
 			Append(result, params.samples);
