@@ -4251,7 +4251,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	                              key_hash, what, [&] {
 #if defined(ANYPS5_KYTY)
 		if (!resumed) {
-			cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, false);
+			cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, GraphicsProbe::Whole);
 			if (cache_hit) return;
 		}
 #endif
