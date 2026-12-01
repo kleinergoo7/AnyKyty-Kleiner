@@ -52,7 +52,7 @@ constexpr std::uint32_t DepthClipDisabled = 3u << 26u;
 constexpr std::uint32_t ModeControl = 0x240;
 constexpr std::uint32_t ProvokingLast = 1u << 19u;
 constexpr std::uint32_t ColorInfo = 0x28628;
-constexpr std::uint32_t AlternateSwap = 1u << 11u;
+constexpr std::uint32_t ReversedAlternateSwap = 3u << 11u;
 constexpr std::string_view BuildLine = "[kyty-variant] build stage=";
 constexpr std::string_view PipelineLine = "[kyty-startup] runtime_pipeline";
 constexpr std::string_view FirstDraw = "[kyty-startup] first_draw";
@@ -75,7 +75,7 @@ struct Draw {
     bool indirect = false;
     bool provoking_last = false;
     bool depth_clip_disabled = false;
-    bool alternate_swap = false;
+    bool reversed_swap = false;
 };
 
 std::uint32_t low(std::uint64_t address) {
@@ -111,7 +111,7 @@ std::vector<std::uint32_t> drawWords(const Draw& draw) {
         {0x206, 0x43f}, {0x204, ClipControl | (draw.depth_clip_disabled ? DepthClipDisabled : 0u)},
         {0x205, ModeControl | (draw.provoking_last ? ProvokingLast : 0u)},
         {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
-        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, ColorInfo | (draw.alternate_swap ? AlternateSwap : 0u)},
+        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, ColorInfo | (draw.reversed_swap ? ReversedAlternateSwap : 0u)},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)},
         {0x3b8, 0x906c000}, {0x1e0, 0},
         {0xc, 0}, {0xd, (Height << 16u) | Width},
@@ -370,7 +370,7 @@ int main(int argc, char** argv) {
             {"indirect", {.indirect = true}, true, true},
             {"provoking", {.provoking_last = true}, false, false},
             {"clip", {.depth_clip_disabled = true}, true, true},
-            {"swap", {.alternate_swap = true}, false, false},
+            {"swap", {.reversed_swap = true}, false, false},
         }};
         for (const auto& scenario : scenarios) {
             const std::string name = scenario.name;
