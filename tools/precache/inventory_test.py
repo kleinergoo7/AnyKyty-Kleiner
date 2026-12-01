@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -101,6 +102,44 @@ def run(binary, source):
         failed = subprocess.run([binary, '--inventory', assets, output], capture_output=True)
         assert failed.returncode != 0
         assert (output / 'creation-records.bin').read_bytes() == shader
+        program_recipes(binary, wrapper, work, assets, shader)
+
+
+def program_recipes(binary, wrapper, work, assets, shader):
+    incomplete = subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', assets, work / 'incomplete',
+                                 '--program-recipes'], capture_output=True, text=True)
+    assert incomplete.returncode != 0 and 'store programs lack creation headers' in incomplete.stderr, incomplete.stderr
+    assert not (work / 'incomplete' / 'compute-recipes.txt').exists()
+    complete = work / 'complete'
+    complete.mkdir()
+    (complete / 'pack.ushaderbytecode').write_bytes(create_archive(shader))
+    output = work / 'per-program'
+    subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', complete, output, '--program-recipes'],
+                   check=True)
+    recipes = output / 'compute-recipes.txt'
+    marker, *rows = recipes.read_text().splitlines()
+    assert marker == 'kyty compute recipes 2' and len(rows) == 1, rows
+    digest, *fields = rows[0].split()
+    assert fields == ['8', '4', '1', '0', '0', '0', '0'], rows
+    prepared = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code', recipes],
+                              capture_output=True, text=True)
+    lines = prepared.stdout.splitlines()
+    assert lines, prepared.stderr
+    root = Path(lines[0])
+    try:
+        assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+        assert root.parent == binary.parent and root.name.startswith('compute-'), root
+        assert (root / 'results.tsv').read_text().splitlines() == [f'{digest}\t0\t0']
+        cache = root / '_PipelineCache'
+        marker, *modules = (cache / 'shaders.compute.kpm').read_text().splitlines()
+        assert marker == '# kyty pipeline manifest v1'
+        assert len(modules) == 3 and all(f' cs code={digest} ' in module for module in modules), modules
+        assert sum(' ithreads' in module for module in modules) == 1, modules
+        assert sum(' dims' in module for module in modules) == 2, modules
+        assert (cache / 'shaders.code').read_bytes() == (output / 'shaders.code').read_bytes()
+        assert lines[-1] == '3 modules, recipe status {0: 1}', lines
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 if __name__ == '__main__':
