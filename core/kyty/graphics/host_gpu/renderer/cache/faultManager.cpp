@@ -202,11 +202,16 @@ void FaultManager::ProcessWriteBuffer(PagesHandler&& handler) {
 	Process(m_writes, BufferCache::WRITE_BITMAP_OFFSET, std::move(handler));
 }
 
-void FaultManager::ProcessUseBuffer(PagesHandler&& handler) {
-	Process(m_uses, BufferCache::USE_BITMAP_OFFSET, std::move(handler));
+bool FaultManager::ProcessUseBuffer(PagesHandler&& handler, bool before_eviction) {
+	if (before_eviction) {
+		if (!m_cleared) return true;
+		if (!m_scheduler.Active() || !m_scheduler.Recording() || CommandScheduler::InDeferredOperation() ||
+		    std::ranges::any_of(m_uses.ticks, [](uint64_t tick) { return tick != 0; })) return false;
+	}
+	return Process(m_uses, BufferCache::USE_BITMAP_OFFSET, std::move(handler), before_eviction);
 }
 
-void FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&& handler) {
+bool FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&& handler, bool before_eviction) {
 	if (const auto wait_tick = reader.ticks[reader.current]; wait_tick != 0) {
 		KYTY_FRAME_STAGE(Fault);
 		m_scheduler.Wait(wait_tick);
@@ -277,12 +282,12 @@ void FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&
 	command.pipelineBarrier2(dependency);
 
 	const auto area = reader.current;
-	Common::UniqueFunction<void> scan = [&reader, mapped, offset, area, area_size, page_writes,
-	                                     handler = std::move(handler)] {
+	auto scan = [&reader, mapped, offset, area, area_size, page_writes, handler = std::move(handler)] {
 		reader.download.Invalidate(offset, area_size);
 		const auto* entries = std::bit_cast<const uint64_t*>(mapped);
 		const auto capacity = area_size / sizeof(uint64_t) - 1;
-		const auto count    = std::min<uint64_t>(static_cast<uint32_t>(entries[0]), capacity);
+		const auto reported = static_cast<uint32_t>(entries[0]);
+		const auto count    = std::min<uint64_t>(reported, capacity);
 		std::vector<uint64_t> pages;
 		pages.reserve(count);
 		for (uint64_t index = 1; index <= count; ++index) {
@@ -293,15 +298,22 @@ void FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&
 			handler(pages);
 		}
 		reader.ticks[area] = 0;
+		return reported < capacity;
 	};
+	if (before_eviction) {
+		m_scheduler.Wait(m_scheduler.CurrentTick());
+		return scan();
+	}
+	auto deferred = [scan = std::move(scan)] { (void)scan(); };
 	if (&reader == &m_writes) {
-		m_scheduler.DeferOperation(std::move(scan));
+		m_scheduler.DeferOperation(std::move(deferred));
 	} else {
-		m_scheduler.DeferHostOperation(std::move(scan));
+		m_scheduler.DeferHostOperation(std::move(deferred));
 	}
 
 	reader.ticks[reader.current++] = m_scheduler.CurrentTick();
 	reader.current %= MaxPendingFaults;
+	return true;
 }
 
 }

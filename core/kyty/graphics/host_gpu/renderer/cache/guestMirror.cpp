@@ -686,6 +686,22 @@ void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims,
 	}
 }
 
+void GuestMirror::FilterAgeVictims(Runs& victims) const {
+	Runs cold;
+	for (const auto& [begin, end]: victims) {
+		for (auto address = begin; address < end; address += BlockSize()) {
+			const auto block = (address - m_base) >> m_block_bits;
+			if (m_used.Pending(block)) continue;
+			if (!cold.empty() && cold.back().second == address) {
+				cold.back().second += BlockSize();
+			} else {
+				cold.emplace_back(address, address + BlockSize());
+			}
+		}
+	}
+	victims.swap(cold);
+}
+
 void GuestMirror::Release(const Runs& runs) {
 	if (m_size == 0 || runs.empty()) return;
 	Flush();

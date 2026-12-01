@@ -213,9 +213,10 @@ public:
 	[[nodiscard]] bool IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) const;
 	[[nodiscard]] StreamBuffer& GetTableUploadBuffer();
 	void               PrepareFaultBuffer(bool may_write = false);
+	void               PrepareBdaFaultBuffer(bool may_write);
 	void               ProcessFaultBuffer();
 	bool               ProcessHackMarks() { return m_fault_manager.ProcessHackMarkBuffer(); }
-	void               ProcessUseBuffer();
+	bool               ProcessUseBuffer(bool before_eviction = false);
 	void ProcessWriteBuffer(FaultManager::PagesHandler&& handler) {
 		m_fault_manager.ProcessWriteBuffer(std::move(handler));
 	}
@@ -589,6 +590,7 @@ private:
 	GuestMirror::Runs            m_fresh;
 	GuestMirror::Runs            m_victims;
 	MirrorEviction::Pacer        m_mirror_pacer;
+	bool                         m_tracks_bda_uses    = false;
 	uint64_t                     m_guest_mirror_line   = 0;
 	uint64_t                     m_guest_mirror_frames = 0;
 	uint64_t                     m_guest_mirror_evictions = 0;
