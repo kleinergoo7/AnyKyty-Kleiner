@@ -25,6 +25,21 @@ struct RenderExecutorTestAccess {
 	static size_t RingSets(const RenderExecutor&, const PreparedBindings& prepared) {
 		return static_cast<const RenderExecutor::TableBindingState*>(prepared.table_state)->ring.size();
 	}
+	static bool AllocateFixedTableRing(RenderExecutor& executor, uint64_t key, uint64_t stamp,
+	                                   uint64_t tick, vk::DescriptorSetLayout layout) {
+		auto& state = executor.m_table_states[key];
+		state.last_prepared = stamp;
+		auto* ring = executor.AcquireTableRingSet(state, layout, 1, 1);
+		if (ring == nullptr) return false;
+		ring->tick = tick;
+		return true;
+	}
+	static size_t FixedTableRingCount(RenderExecutor& executor, uint64_t key) {
+		return executor.m_table_states.at(key).ring.size();
+	}
+	static void FinishFixedTablePreparations(RenderExecutor& executor, uint64_t stamp) {
+		executor.m_table_reset_stamp = stamp;
+	}
 	static size_t TableStates(const RenderExecutor& executor) { return executor.m_table_states.size(); }
 	static bool   RuntimeTablesFit(RenderExecutor& executor, const ShaderStageRuntime& stage) {
 		return executor.RuntimeTablesFit(stage);

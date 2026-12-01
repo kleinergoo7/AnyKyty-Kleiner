@@ -4560,35 +4560,55 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 		entry.version   = 0;
 		return &entry;
 	};
-	if (state.ring.size() < ring_limit) {
-		const auto set = heap.CommitPersistent(layout);
-		if (!set) return nullptr;
-		auto& entry       = state.ring.emplace_back();
-		entry.set         = set;
-		entry.descriptors = heap.LayoutDescriptors(layout);
-		m_table_state_bytes += entry.descriptors * PersistentDescriptorBytes;
-		return assign(entry);
+	if (state.ring.size() >= ring_limit) {
+		auto oldest = state.ring.end();
+		for (auto entry = state.ring.begin(); entry != state.ring.end(); ++entry) {
+			if (!semaphore.IsFree(entry->tick)) continue;
+			if (entry->signature == signature) return assign(*entry);
+			if (oldest == state.ring.end() || entry->tick < oldest->tick) oldest = entry;
+		}
+		if (oldest == state.ring.end()) return nullptr;
+		heap.ReleasePersistent(oldest->set);
+		m_table_state_bytes -= std::min(m_table_state_bytes, oldest->descriptors * PersistentDescriptorBytes);
+		state.ring.erase(oldest);
 	}
-	TableBindingState::RingSet* oldest = nullptr;
-	for (auto& entry: state.ring) {
-		if (!semaphore.IsFree(entry.tick)) continue;
-		if (entry.signature == signature) return assign(entry);
-		if (oldest == nullptr || entry.tick < oldest->tick) oldest = &entry;
+
+	const auto descriptors = heap.LayoutDescriptors(layout);
+	auto set = heap.CommitPersistent(layout);
+	if (!set) {
+		semaphore.Refresh();
+		std::vector<TableBindingState*> candidates;
+		for (auto& [key, table]: m_table_states) {
+			if (table.last_prepared <= m_table_reset_stamp && !table.ring.empty()) {
+				candidates.push_back(&table);
+			}
+		}
+		std::ranges::sort(candidates, {}, &TableBindingState::last_prepared);
+		uint64_t reclaimed = 0;
+		for (auto* table: candidates) {
+			std::erase_if(table->ring, [&](const TableBindingState::RingSet& entry) {
+				if (reclaimed >= descriptors || !semaphore.IsFree(entry.tick)) return false;
+				heap.ReleasePersistent(entry.set);
+				reclaimed += entry.descriptors;
+				return true;
+			});
+			if (reclaimed >= descriptors) break;
+		}
+		m_table_state_bytes -= std::min(m_table_state_bytes, reclaimed * PersistentDescriptorBytes);
+		if (reclaimed != 0) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-descriptors] reclaimed {} completed fixed table descriptors before retrying {}\n",
+			    reclaimed, descriptors));
+			set = heap.CommitPersistent(layout);
+		}
 	}
-	if (oldest == nullptr) {
-		return nullptr;
-	}
-	const uint64_t old_descriptors = oldest->descriptors;
-	heap.ReleasePersistent(oldest->set);
-	m_table_state_bytes -= std::min(m_table_state_bytes, old_descriptors * PersistentDescriptorBytes);
-	oldest->set = heap.CommitPersistent(layout);
-	if (!oldest->set) {
-		state.ring.erase(state.ring.begin() + (oldest - state.ring.data()));
-		return nullptr;
-	}
-	oldest->descriptors = heap.LayoutDescriptors(layout);
-	m_table_state_bytes += oldest->descriptors * PersistentDescriptorBytes;
-	return assign(*oldest);
+	if (!set) return nullptr;
+
+	auto& entry       = state.ring.emplace_back();
+	entry.set         = set;
+	entry.descriptors = descriptors;
+	m_table_state_bytes += descriptors * PersistentDescriptorBytes;
+	return assign(entry);
 }
 
 bool RenderExecutor::ProveTableSlotsLive(const TableBindingState& state) {
