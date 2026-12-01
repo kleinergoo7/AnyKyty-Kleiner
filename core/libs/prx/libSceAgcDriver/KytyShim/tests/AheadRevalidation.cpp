@@ -320,6 +320,109 @@ void SelfSizedHeaderWords() {
 	      "with the count of the dispatch time no lane reaches the loop guard");
 }
 
+struct RecordingHeap final: IR::ImageHeapSource {
+	bool                         fail = false;
+	uint32_t                     calls = 0;
+	const void*                  owner = nullptr;
+	uint32_t                     resource = 0;
+	std::vector<uint32_t>        kinds;
+	std::vector<IR::DescriptorValue> values;
+	IR::ImageResource            root;
+	uint64_t                     table_base = 0;
+	bool                         table = false;
+
+	bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) override {
+		if (fail || request.root == nullptr) return false;
+		root       = *request.root;
+		table_base = request.base;
+		table      = request.table;
+		kinds.assign(request.fixed_kinds.begin(), request.fixed_kinds.end());
+		view = {.slots = 0x1111222233330000ull + ++calls, .slot_count = 7u};
+		return true;
+	}
+	bool AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& view) override {
+		if (fail || list.root == nullptr) return false;
+		owner    = list.owner;
+		resource = list.resource;
+		root     = *list.root;
+		kinds.assign(list.fixed_kinds.begin(), list.fixed_kinds.end());
+		values.assign(list.values.begin(), list.values.end());
+		view = {.slots = 0x4444555566660000ull + ++calls, .slot_count = 2u};
+		return true;
+	}
+	bool NullSlots(IR::ImageHeapView& view) override {
+		if (fail) return false;
+		view = {.slots = 0x7777000000000000ull + ++calls, .slot_count = 1u};
+		return true;
+	}
+};
+
+void WriteView(std::vector<uint32_t>& flat, uint32_t offset, const IR::ImageHeapView& view) {
+	flat[offset]      = view.slot_count;
+	flat[offset + 1u] = static_cast<uint32_t>(view.slots);
+	flat[offset + 2u] = static_cast<uint32_t>(view.slots >> 32u);
+}
+
+void DeferredHeapAcquisition() {
+	using Libs::Graphics::DeferredImageHeap;
+	Libs::Graphics::ProgramResolution ahead;
+	ahead.Reset();
+	ahead.stages = 1;
+	auto& flat   = ahead.resources[0].flattened_srt;
+	flat.assign(12u, 0u);
+	DeferredImageHeap recorder(ahead.heap_requests[0]);
+	IR::ImageResource root;
+	root.heap         = true;
+	root.skip_degamma = true;
+	const std::array<uint32_t, 3> kinds {1u, 3u, 5u};
+	IR::DescriptorValue           texture {.dword_count = 8u};
+	texture.dwords[0] = 0x12345678u;
+	IR::ImageHeapView view;
+	Check(!recorder.AcquireList({.owner = &ahead, .resource = 3u, .root = &root, .values = std::span(&texture, 1u)}, view),
+	      "a list without fixed arms is not deferred");
+	Check(recorder.AcquireList({.owner       = &ahead,
+	                            .resource    = 3u,
+	                            .root        = &root,
+	                            .values      = std::span(&texture, 1u),
+	                            .fixed_kinds = kinds},
+	                           view) &&
+	          view.slot_count == DeferredImageHeap::Slots,
+	      "a fixed list is deferred with a placeholder view");
+	WriteView(flat, 2u, view);
+	Check(recorder.Acquire({.base = 0x10000u, .size = 0x100u, .step = 32u, .first = 0u, .count = 4u, .root = &root, .table = true},
+	                       view),
+	      "a table is deferred");
+	WriteView(flat, 6u, view);
+	Check(recorder.NullSlots(view), "null slots are deferred");
+	WriteView(flat, 9u, view);
+	Libs::Graphics::ShaderModule module;
+	module.info.info.images.resize(3u);
+	const std::array<uint32_t, 3> offsets {2u, 6u, 9u};
+	for (uint32_t i = 0; i < 3u; ++i) {
+		module.info.info.images[i].heap                    = true;
+		module.info.info.images[i].indirect_root           = i;
+		module.info.info.images[i].indirect_mapping_offset = offsets[i];
+	}
+	Check(Libs::Graphics::PlaceDeferredHeap(module, ahead.resources[0], ahead.heap_requests[0]),
+	      "each heap root of the module finds its deferred request");
+	RecordingHeap heap;
+	Check(ahead.AcquireDeferredHeap(heap), "the deferred requests are acquired at the draw");
+	Check(heap.calls == 3u && flat[2] == 2u && flat[3] == 0x66660001u && flat[4] == 0x44445555u && flat[6] == 7u &&
+	          flat[7] == 0x33330002u && flat[8] == 0x11112222u && flat[9] == 1u && flat[10] == 3u && flat[11] == 0x77770000u,
+	      "the views of the heap replace the placeholders at the offsets of the heap roots");
+	Check(heap.owner == &ahead && heap.resource == 3u && heap.values.size() == 1u && heap.values[0].dwords[0] == 0x12345678u &&
+	          heap.root.skip_degamma && heap.table && heap.table_base == 0x10000u,
+	      "the heap receives the recorded owner, resource, T# values, profile and table");
+	RecordingHeap full;
+	full.fail = true;
+	Check(!ahead.AcquireDeferredHeap(full), "a failed acquisition at the draw refuses the resolution ahead");
+	auto stale = ahead.resources[0];
+	stale.flattened_srt[6] = 0u;
+	auto requests = ahead.heap_requests[0];
+	for (auto& request: requests) request.offset = UINT32_MAX;
+	Check(!Libs::Graphics::PlaceDeferredHeap(module, stale, requests), "a heap root without a deferred request is refused");
+}
+
 }
 
 extern "C" int RunKytyAheadRevalidationTest() {
@@ -331,6 +434,7 @@ extern "C" int RunKytyAheadRevalidationTest() {
 	OtherWordWrite();
 	AroundAddressOutsideReads();
 	SelfSizedHeaderWords();
+	DeferredHeapAcquisition();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_ahead_revalidation: %d failures\n", g_failures);
 		return 1;
