@@ -726,7 +726,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
                                    std::vector<DescriptorValue>& descriptors,
                                    std::vector<Specialization>&  specializations,
                                    Normalize&& normalize, uint32_t fixed_keys = 0u,
-                                   uint32_t fixed_children = 0u, const FixedHeap* fixed_heap = nullptr) {
+                                   uint32_t fixed_children = 0u, const FixedHeap* fixed_heap = nullptr,
+                                   uint32_t* unavailable_heap = nullptr) {
 	const auto& indirect = *program.descriptor_sources[source_index].indirect_descriptor;
 	const auto  descriptor_bytes = read_dwords * sizeof(uint32_t);
 	const auto& sources = indirect.sources;
@@ -1115,6 +1116,11 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 						specializations.push_back(root);
 					}
 					return true;
+				}
+				if (unavailable_heap != nullptr && resource_index < t_slot_views.size() &&
+				    t_slot_views[resource_index].heap) {
+					*unavailable_heap = resource_index;
+					return false;
 				}
 			}
 			if (fixed_heap != nullptr) return false;
@@ -3627,8 +3633,10 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 				             DescriptorImageSwizzle(value) == 0u))
 					        value.dwords.fill(0u);
 				        return true;
-			        }, fixed.keys, fixed.children, fixed_heap.views.empty() ? nullptr : &fixed_heap)) {
-				return fixed.keys != 0u || !fixed_heap.views.empty()
+			        }, fixed.keys, fixed.children, fixed_heap.views.empty() ? nullptr : &fixed_heap,
+			           unavailable_heap)) {
+				return fixed.keys != 0u || !fixed_heap.views.empty() ||
+				               (unavailable_heap != nullptr && *unavailable_heap != UINT32_MAX)
 				           ? false
 				           : resource_failed("image", i, image.source, snapshot.images.size());
 			}
@@ -5357,7 +5365,10 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 		const auto from = Addressing(live);
 		const auto to = Addressing(served);
 		const bool to_slots = from == ImageAddressing::Heap && DenseRoot(served, index);
-		if (!to_slots && !(DenseRoot(live, index) && DenseRoot(served, index)) && ImageViewForm(live) != ImageViewForm(served)) return RefuseServe(ServeRefusal::Step::ImageView, index);
+		const bool from_slots = DenseRoot(live, index) && to == ImageAddressing::Heap;
+		if (!to_slots && !from_slots && !(DenseRoot(live, index) && DenseRoot(served, index)) &&
+		    ImageViewForm(live) != ImageViewForm(served))
+			return RefuseServe(ServeRefusal::Step::ImageView, index);
 		if (from == to) {
 			const auto slots = [&](const ResourceSpecialization& shape) {
 				return std::ranges::count(std::span(shape.images).subspan(roots), index, &ResourceSpecialization::Image::indirect_root);
@@ -5366,8 +5377,9 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 			continue;
 		}
 		const auto* source = Source(program, program.info.images[index].source);
-		if (to_slots) {
-			if (source == nullptr || !source->indirect_descriptor || source->indirect_descriptor->table_array) {
+		if (to_slots || from_slots) {
+			if (source == nullptr || !source->indirect_descriptor || source->indirect_descriptor->table_array ||
+			    (from_slots && !IsBoundedDescriptorTable(program, *source->indirect_descriptor))) {
 				return RefuseServe(ServeRefusal::Step::ImageAddressing, index);
 			}
 			const auto holds = [&](const ResourceSpecialization::Image& kind) {
