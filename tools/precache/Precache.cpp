@@ -542,12 +542,23 @@ int main(int argc, char** argv) {
 	sigemptyset(&stop.sa_mask);
 	sigaction(SIGTERM, &stop, nullptr);
 	sigaction(SIGINT, &stop, nullptr);
-	const char* driver_disk_cache = std::getenv("KYTY_PRECOOK_DRIVER_DISK_CACHE");
-	const bool  keep_driver_cache = driver_disk_cache != nullptr && std::strcmp(driver_disk_cache, "1") == 0 &&
-	                               std::getenv("__GL_SHADER_DISK_CACHE_PATH") != nullptr;
-	if (!keep_driver_cache && setenv("__GL_SHADER_DISK_CACHE", "0", 1) != 0) {
+	const char* driver_cache_path = std::getenv("__GL_SHADER_DISK_CACHE_PATH");
+	const char* driver_cache_app  = std::getenv("__GL_SHADER_DISK_CACHE_APP_NAME");
+	const char* driver_cache_on   = std::getenv("__GL_SHADER_DISK_CACHE");
+	const bool  keep_driver_cache = driver_cache_path != nullptr && *driver_cache_path != '\0' &&
+	                               driver_cache_app != nullptr && *driver_cache_app != '\0' &&
+	                               (driver_cache_on == nullptr || std::strcmp(driver_cache_on, "0") != 0);
+	if (keep_driver_cache) {
+		if (unsetenv("DISPLAY") != 0 || unsetenv("XAUTHORITY") != 0) {
+			std::perror("kyty_precache: could not clear DISPLAY for the shared NVIDIA shader disk cache");
+			return 3;
+		}
+		std::fprintf(stderr, "kyty_precache: driver disk cache %s, application %s\n", driver_cache_path, driver_cache_app);
+	} else if (setenv("__GL_SHADER_DISK_CACHE", "0", 1) != 0) {
 		std::perror("kyty_precache: could not disable the NVIDIA shader disk cache");
 		return 3;
+	} else {
+		std::fprintf(stderr, "kyty_precache: driver disk cache off\n");
 	}
 	Common::InitializeThreads();
 	KytyShim::StartRuntime();
@@ -588,9 +599,7 @@ int main(int argc, char** argv) {
 	const auto threads = std::min(cpus, std::max(1u, std::thread::hardware_concurrency() / 2));
 	const auto* legacy_jobs = std::getenv("KYTY_PRECACHE_DRIVER_JOBS");
 	const unsigned legacy_limit = legacy_jobs ? static_cast<unsigned>(std::clamp(std::atoi(legacy_jobs), 1, 6)) : 0;
-	const long online = sysconf(_SC_NPROCESSORS_ONLN);
-	const unsigned budget = online > 4 ? static_cast<unsigned>(online - 4) : cpus;
-	const unsigned workers = std::min(cpus, EnvCount("KYTY_PRECACHE_WORKERS", legacy_limit ? threads : budget));
+	const unsigned workers = std::min(cpus, EnvCount("KYTY_PRECACHE_WORKERS", legacy_limit ? threads : cpus));
 	g_jobs_limit = legacy_limit ? std::min(workers, legacy_limit) : workers;
 	g_four_job_marker = std::getenv("KYTY_PRECACHE_FOUR_JOB_MARKER");
 	auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
