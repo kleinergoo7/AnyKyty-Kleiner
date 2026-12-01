@@ -3319,10 +3319,47 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
 	ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
 #endif
-	const bool materialized = generic
+	const auto read_mark = generic != nullptr ? std::optional {ahead.reads.Mark()} : std::nullopt;
+	bool materialized = generic
 	    ? ShaderRecompiler::IR::MaterializeGenericGraphics(program->resource_plan, runtime, resources,
 	                                                       specialization, generic->specialization)
 	    : ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources, specialization);
+	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		if (generic != nullptr && !materialized && !t_ahead_unknown_write && !ahead.reads.Failed()) {
+			Program* exact_program = nullptr;
+			{
+				const ProgramLockMaybe lock(m_program_lock, unlocked);
+				const auto             exact_entry = m_program_cache.find(key);
+				if (exact_entry != m_program_cache.end() && !exact_entry->second.skip_dispatch &&
+				    exact_entry->second.call_source == nullptr &&
+				    !std::ranges::any_of(exact_entry->second.modules, [](const ShaderModule& module) {
+					    return module.info.info.uses_image_heap;
+				    })) {
+#if defined(ANYPS5_KYTY)
+					RecordRehydrateGraphics(nullptr, exact_entry->second.modules);
+#endif
+					exact_program = &exact_entry->second;
+				}
+			}
+			if (exact_program != nullptr) {
+				program                  = exact_program;
+				generic                  = nullptr;
+				resources                = {};
+				specialization           = {};
+				t_ahead_unread_load      = false;
+				t_ahead_unknown_write    = false;
+				ahead.reads.Rollback(*read_mark);
+				ahead.plans[stage_index] = &program->resource_plan;
+				ahead.reads.SetStage(stage_index, &program->resource_plan);
+#if defined(ANYPS5_KYTY)
+				ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
+				ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
+#endif
+				materialized = ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources,
+				                                                          specialization);
+			}
+		}
+	}
 	if (!materialized || t_ahead_unknown_write) {
 		ahead.reads.Fail(AheadRefusal::Materialize);
 		return nullptr;
