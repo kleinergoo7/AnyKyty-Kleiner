@@ -2356,26 +2356,30 @@ void LiveFormatReadComponent(EmitterState& state, const IR::MemoryInfo& mem, Emi
 	});
 }
 
-void LiveFormatStoreComponents(EmitterState& state, EmitterState::LiveFormat& live) {
-	if (live.store_kind[0] != 0u) return;
-	state.builder.InFunctionPrologue([&] {
-		const auto u32 = TypeU32(state);
-		const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
-		for (uint32_t component = 0; component < live.store_kind.size(); ++component) {
-			const auto pointer = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPrivate, u32), pointer,
-			                          state.formatted_store_fields,
-			                          Binary(state, spv::OpIAdd, u32,
-			                                 Binary(state, spv::OpShiftLeftLogical, u32, live.known_format, constant(2)),
-			                                 constant(component)));
-			const auto field = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpLoad, u32, field, pointer);
-			live.store_kind[component] = EmitBitFieldUExtract(state, field, constant(11), constant(6));
-			live.store_size[component] = EmitBitFieldUExtract(state, field, constant(0), constant(6));
-			live.store_offset[component] = EmitBitFieldUExtract(state, field, constant(6), constant(5));
-		}
-		return 0u;
-	});
+struct LiveStoreFields {
+	std::array<uint32_t, 4> kind {};
+	std::array<uint32_t, 4> size {};
+	std::array<uint32_t, 4> offset {};
+};
+
+LiveStoreFields LiveFormatStoreFields(EmitterState& state, const EmitterState::LiveFormat& live) {
+	const auto u32 = TypeU32(state);
+	const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
+	LiveStoreFields fields;
+	for (uint32_t component = 0; component < fields.kind.size(); ++component) {
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPrivate, u32), pointer,
+		                          state.formatted_store_fields,
+		                          Binary(state, spv::OpIAdd, u32,
+		                                 Binary(state, spv::OpShiftLeftLogical, u32, live.known_format, constant(2)),
+		                                 constant(component)));
+		const auto field = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, field, pointer);
+		fields.kind[component]   = EmitBitFieldUExtract(state, field, constant(11), constant(6));
+		fields.size[component]   = EmitBitFieldUExtract(state, field, constant(0), constant(6));
+		fields.offset[component] = EmitBitFieldUExtract(state, field, constant(6), constant(5));
+	}
+	return fields;
 }
 
 uint32_t LoadLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
@@ -2663,12 +2667,12 @@ void StoreLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::M
 	const auto b = TypeBool(state);
 	const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
 	auto& live = LiveFormatFields(state, mem);
-	LiveFormatStoreComponents(state, live);
 	const auto known = Unary(state, spv::OpLogicalNot, b, live.unknown);
 	const auto start = ByteAddress(ctx, inst, mem, resource.byte_offset);
 	const auto valid = AndCondition(state, known,
 	                                RuntimeFormattedInBounds(ctx, inst, mem, resource, start, live.bytes, live.last_byte));
 	EmitIfCondition(state, valid, [&]() {
+		const auto fields = LiveFormatStoreFields(state, live);
 		const auto base = Binary(state, spv::OpBitwiseAnd, u32, start, live.base_mask);
 		const auto given = std::min(FormattedStoreDataCount(mem, components), 4u);
 		std::array<uint32_t, 4> encoded {};
@@ -2679,15 +2683,15 @@ void StoreLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::M
 			}
 			encoded[component] = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpFunctionCall, u32, encoded[component],
-			    state.formatted_store_encode_functions[mem.data_bits == 16u ? 0u : 1u], live.store_kind[component],
+			    state.formatted_store_encode_functions[mem.data_bits == 16u ? 0u : 1u], fields.kind[component],
 			    FormattedStoreData(state, mem, composite, components, component));
 		}
 		const auto element = [&](uint32_t width) {
 			if (width == 0u) {
 				auto packed = constant(0);
 				for (uint32_t component = 0; component < encoded.size(); ++component) {
-					packed = EmitBitFieldInsert(state, packed, encoded[component], live.store_offset[component],
-					                            live.store_size[component]);
+					packed = EmitBitFieldInsert(state, packed, encoded[component], fields.offset[component],
+					                            fields.size[component]);
 				}
 				StoreWordInBounds(ctx, resource, Binary(state, spv::OpShiftRightLogical, u32, base, constant(2)), packed);
 				return;

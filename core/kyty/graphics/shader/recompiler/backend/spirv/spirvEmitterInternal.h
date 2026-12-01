@@ -228,9 +228,6 @@ struct EmitterState {
 		std::array<uint32_t, 4> entry {};
 		std::array<uint32_t, 4> convert {};
 		std::array<uint32_t, 4> constant {};
-		std::array<uint32_t, 4> store_kind {};
-		std::array<uint32_t, 4> store_size {};
-		std::array<uint32_t, 4> store_offset {};
 	};
 	std::vector<LiveFormat>                         memory_live_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
