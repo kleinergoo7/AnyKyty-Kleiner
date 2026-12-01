@@ -288,6 +288,23 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
             PASS_REGULAR_EXPRESSION "kyty_shim_tracker_replay: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
+if(WIN32 AND NOT ANYPS5_KYTY_DLL)
+    add_library(kyty_shim_fatal_exit_module SHARED ${CMAKE_CURRENT_SOURCE_DIR}/FatalExitModule.cpp)
+    set_target_properties(kyty_shim_fatal_exit_module PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${ANYPS5_TEST_OUTPUT_DIRECTORY}>")
+    add_test_executable(kyty_shim_fatal_exit_tests ${CMAKE_CURRENT_SOURCE_DIR}/FatalExit.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/common/assert.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/common/subsystems.cpp)
+    target_include_directories(kyty_shim_fatal_exit_tests PRIVATE ${LIBS_INCLUDE_DIR}
+            $<TARGET_PROPERTY:Kyty::gpu,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(kyty_shim_fatal_exit_tests PRIVATE FMT_HEADER_ONLY=1)
+    add_dependencies(kyty_shim_fatal_exit_tests kyty_gpu)
+    target_link_libraries(kyty_shim_fatal_exit_tests PRIVATE kyty_shim_fatal_exit_module libc)
+    add_test(NAME kyty_shim_fatal_exit COMMAND kyty_shim_fatal_exit_tests)
+    set_tests_properties(kyty_shim_fatal_exit PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "kyty_shim_fatal_exit: ok" FAIL_REGULAR_EXPRESSION "FAILED"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+endif()
+
 if(NOT ANYPS5_KYTY_DLL)
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/TableResolutionCache.cpp)
     add_test_executable(kyty_shim_table_resolution_cache_tests ${CMAKE_CURRENT_SOURCE_DIR}/TableResolutionCacheMain.cpp)
