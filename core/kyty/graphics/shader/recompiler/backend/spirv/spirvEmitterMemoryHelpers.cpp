@@ -214,7 +214,6 @@ void EmitMemoryBindings(EmitterState& state) {
 	state.memory_strides.assign(count, 0u);
 	state.memory_bounds.assign(count, {});
 	state.memory_formats.assign(count, 0u);
-	state.memory_live_formats.assign(count, {});
 	for (const auto& buffer: state.program.info.buffers) {
 		constexpr auto live_format = IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat;
 		if (buffer.descriptor_index < count && (buffer.packed_stride & live_format) == live_format) {

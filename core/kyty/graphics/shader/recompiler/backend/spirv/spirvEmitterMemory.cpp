@@ -772,12 +772,10 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 struct BufferAccessSize {
 	uint32_t bytes = 0;
 	uint32_t dynamic = 0;
-	bool     hoisted = false;
 };
 
 uint32_t LiveBufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
-                                 uint32_t element_bits, uint32_t payload, uint32_t access_bytes,
-                                 uint32_t dynamic_bytes = 0u) {
+                                 uint32_t element_bits, uint32_t payload, uint32_t access_bytes) {
 	auto& state = ctx.state;
 	const auto& buffer = state.program.info.buffers[mem.resource];
 	const auto binding = buffer.descriptor_index;
@@ -812,23 +810,6 @@ uint32_t LiveBufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst, co
 		return AndCondition(state, payload, AndCondition(state, index_ok,
 		    Binary(state, spv::OpULessThan, boolean, Unary(state, spv::OpUConvert, TypeU64(state), ctx.Arg(inst, 2)), limit)));
 	};
-	if (dynamic_bytes != 0u) {
-		auto [limit, missing] = bounds.dynamic_offsets.try_emplace({record->second.available, dynamic_bytes, mem.offset}, 0u);
-		if (missing) {
-			limit->second = state.builder.InFunctionPrologue([&] {
-				const auto required = mem.offset == 0u ? dynamic_bytes
-				    : Binary(state, spv::OpIAdd, u32, dynamic_bytes, ConstantU32(state, mem.offset));
-				const auto fits = AndCondition(state, record->second.available,
-				                               Binary(state, spv::OpUGreaterThanEqual, boolean, stride, required));
-				const auto end = Binary(state, spv::OpISub, u32, stride,
-				                        Binary(state, spv::OpISub, u32, required, ConstantU32(state, 1u)));
-				return Select(state, TypeU64(state), bounds.structured,
-				              Unary(state, spv::OpUConvert, TypeU64(state), Select(state, u32, fits, end, ConstantU32(state, 0u))),
-				              ConstantU64(state, uint64_t{1} << 32u));
-			});
-		}
-		return offset_ok(limit->second);
-	}
 	const uint64_t extent = uint64_t{mem.offset} + std::max(access_bytes, 1u);
 	auto [offset, missing] = bounds.offsets.try_emplace({record->second.available, extent});
 	if (missing) {
@@ -889,17 +870,22 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	    sources[buffer.source].indirect_descriptor->indexed;
 	const auto live_bounds = !indexed && binding < state.memory_bounds.size()
 	    ? state.memory_bounds[binding].structured : 0u;
-	if (live_bounds != 0u && (size.dynamic == 0u || size.hoisted) && !resource.non_uniform && !resource.physical)
-		return bound_raw(LiveBufferIndexInBounds(ctx, inst, mem, size.dynamic != 0u ? 8u : resource.element_bits,
-		                                         payload_in_bounds, size.bytes, size.dynamic));
+	if (live_bounds != 0u && size.dynamic == 0u && !resource.non_uniform && !resource.physical)
+		return bound_raw(LiveBufferIndexInBounds(ctx, inst, mem, resource.element_bits, payload_in_bounds, size.bytes));
 	if (!structured && !indexed && live_bounds == 0u) return bound_raw(payload_in_bounds);
 	const auto stride = BufferStrideValue(state, mem, buffer.packed_stride);
 	const auto bytes = size.dynamic != 0u && !resource.physical ? resource.byte_size
 	    : Binary(state, spv::OpIMul, TypeU32(state), resource.length, ConstantU32(state, resource.element_bits / 8u));
 	const auto available = Binary(state, spv::OpISub, TypeU32(state), bytes, resource.byte_offset);
-	const auto last_record = Binary(state, spv::OpUDiv, TypeU32(state),
-	    Binary(state, spv::OpISub, TypeU32(state), available, ConstantU32(state, 1u)),
-	    EmitUMax32(state, stride, ConstantU32(state, 1u)));
+	const auto last_byte = Unary(state, spv::OpUConvert, TypeU64(state),
+	                             Binary(state, spv::OpISub, TypeU32(state), available, ConstantU32(state, 1u)));
+	const auto record_bytes = Unary(state, spv::OpUConvert, TypeU64(state), EmitUMax32(state, stride, ConstantU32(state, 1u)));
+	const auto record_fits = [&](uint32_t record) {
+		return Binary(state, spv::OpULessThanEqual, TypeBool(state),
+		              Binary(state, spv::OpIMul, TypeU64(state), Unary(state, spv::OpUConvert, TypeU64(state), record),
+		                     record_bytes),
+		              last_byte);
+	};
 	auto index = ctx.Arg(inst, 1);
 	auto in_bounds = payload_in_bounds;
 	if ((buffer.packed_stride & (1u << 20u)) != 0u ||
@@ -921,7 +907,7 @@ uint32_t BufferIndexInBounds(ValueEmitContext& ctx, const IR::Inst& inst,
 	in_bounds = AndCondition(state, in_bounds,
 	    AndCondition(state,
 	        Binary(state, spv::OpUGreaterThan, TypeBool(state), bytes, resource.byte_offset),
-	        Binary(state, spv::OpULessThanEqual, TypeBool(state), index, last_record)));
+	        record_fits(index)));
 	if (!structured && live_bounds == 0u) return bound_raw(in_bounds);
 	const auto offset_in_bounds = size.dynamic == 0u && size.bytes == 0u
 	    ? Binary(state, spv::OpULessThan, TypeBool(state), offset, stride)
@@ -2286,75 +2272,66 @@ uint32_t RuntimeFormattedInBounds(ValueEmitContext& ctx, const IR::Inst& inst, c
 	    ? Binary(state, spv::OpULessThan, b, end, resource.byte_size)
 	    : EmitMemoryElementInBounds(state, resource, Binary(state, spv::OpShiftRightLogical, u32, end, ConstantU32(state, 2)));
 	return BufferIndexInBounds(ctx, inst, mem, resource,
-	    AndCondition(state, Binary(state, spv::OpUGreaterThanEqual, b, end, start), fits),
-	    {.dynamic = bytes, .hoisted = UsesLiveFormat(state, mem)});
+	    AndCondition(state, Binary(state, spv::OpUGreaterThanEqual, b, end, start), fits), {.dynamic = bytes});
 }
 
 constexpr uint32_t LiveFormatCount = static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32Float) + 1u;
 
-EmitterState::LiveFormat& LiveFormatFields(EmitterState& state, const IR::MemoryInfo& mem) {
+EmitterState::LiveFormat LiveFormatFields(EmitterState& state, const IR::MemoryInfo& mem) {
 	const auto binding = state.program.info.buffers[mem.resource].descriptor_index;
-	auto& live = state.memory_live_formats[binding];
-	if (live.format != 0u) return live;
-	state.builder.InFunctionPrologue([&] {
-		const auto u32 = TypeU32(state);
-		const auto b = TypeBool(state);
-		const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
-		live.format = EmitBitFieldUExtract(state, state.memory_formats[binding], constant(12), constant(7));
-		live.known_format = Select(state, u32, Binary(state, spv::OpULessThan, b, live.format, constant(LiveFormatCount)),
-		                           live.format, constant(0));
-		const auto geometry = RuntimeFormatGeometry(state, live.format);
-		live.bytes = ExtractU32(state, geometry, 0);
-		live.unknown = Binary(state, spv::OpIEqual, b, live.bytes, constant(0));
-		live.last_byte = Binary(state, spv::OpISub, u32, EmitUMax32(state, live.bytes, constant(1)), constant(1));
-		live.count = ExtractU32(state, geometry, 1);
-		live.step = ExtractU32(state, geometry, 2);
-		const auto shape = ExtractU32(state, geometry, 3);
-		live.base_mask = Unary(state, spv::OpNot, u32, EmitAndConstant(state, shape, 3u));
-		live.load_width = Select(state, u32, Binary(state, spv::OpIEqual, b, live.step, constant(0u)), constant(2u),
-		                         Binary(state, spv::OpShiftRightLogical, u32, live.step, constant(1u)));
-		live.store_width = Binary(state, spv::OpISub, u32, live.step,
-		    Select(state, u32, Binary(state, spv::OpIEqual, b, live.step, constant(4)), constant(1), constant(0)));
-		const auto kind = Binary(state, spv::OpShiftRightLogical, u32, shape, constant(2u));
-		live.is_uint = Binary(state, spv::OpIEqual, b, kind, constant(1u));
-		live.is_sint = Binary(state, spv::OpIEqual, b, kind, constant(2u));
-		live.integer = Binary(state, spv::OpLogicalOr, b, live.is_uint, live.is_sint);
-		return 0u;
-	});
+	EmitterState::LiveFormat live;
+	live.format   = EmitBitFieldUExtract(state, state.memory_formats[binding], ConstantU32(state, 12), ConstantU32(state, 7));
+	live.geometry = RuntimeFormatGeometry(state, live.format);
+	live.bytes    = ExtractU32(state, live.geometry, 0);
+	const auto u32 = TypeU32(state);
+	const auto b = TypeBool(state);
+	const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
+	live.known_format = Select(state, u32, Binary(state, spv::OpULessThan, b, live.format, constant(LiveFormatCount)),
+	                           live.format, constant(0));
+	live.unknown = Binary(state, spv::OpIEqual, b, live.bytes, constant(0));
+	live.last_byte = Binary(state, spv::OpISub, u32, EmitUMax32(state, live.bytes, constant(1)), constant(1));
+	live.count = ExtractU32(state, live.geometry, 1);
+	live.step = ExtractU32(state, live.geometry, 2);
+	const auto shape = ExtractU32(state, live.geometry, 3);
+	live.base_mask = Unary(state, spv::OpNot, u32, EmitAndConstant(state, shape, 3u));
+	live.load_width = Select(state, u32, Binary(state, spv::OpIEqual, b, live.step, constant(0u)), constant(2u),
+	                         Binary(state, spv::OpShiftRightLogical, u32, live.step, constant(1u)));
+	live.store_width = Binary(state, spv::OpISub, u32, live.step,
+	    Select(state, u32, Binary(state, spv::OpIEqual, b, live.step, constant(4)), constant(1), constant(0)));
+	const auto kind = Binary(state, spv::OpShiftRightLogical, u32, shape, constant(2u));
+	live.is_uint = Binary(state, spv::OpIEqual, b, kind, constant(1u));
+	live.is_sint = Binary(state, spv::OpIEqual, b, kind, constant(2u));
+	live.integer = Binary(state, spv::OpLogicalOr, b, live.is_uint, live.is_sint);
 	return live;
 }
 
 void LiveFormatReadComponent(EmitterState& state, const IR::MemoryInfo& mem, EmitterState::LiveFormat& live,
                              uint32_t output) {
-	if (live.entry[output] != 0u) return;
 	const auto binding = state.program.info.buffers[mem.resource].descriptor_index;
-	state.builder.InFunctionPrologue([&] {
-		const auto u32 = TypeU32(state);
-		const auto b = TypeBool(state);
-		const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
-		const auto selector = EmitBitFieldUExtract(state, state.memory_formats[binding], constant(output * 3u), constant(3u));
-		const auto component = Binary(state, spv::OpUMod, u32, Binary(state, spv::OpISub, u32, selector, constant(4)), live.count);
-		live.offset[output] = Binary(state, spv::OpIMul, u32, component, live.step);
-		const auto slot = Select(state, u32, Binary(state, spv::OpULessThan, b, component, constant(4)), component, constant(0));
-		const auto pointer = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPrivate, u32), pointer,
-		                          state.indirect_format_table,
-		                          Binary(state, spv::OpIAdd, u32, Binary(state, spv::OpShiftLeftLogical, u32, live.known_format, constant(2)), slot));
-		const auto entry = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpLoad, u32, entry, pointer);
-		live.entry[output] = entry;
-		const auto flag = [&](IndirectFormatField position) {
-			return Binary(state, spv::OpINotEqual, b,
-			              EmitBitFieldUExtract(state, entry, constant(position.offset), constant(position.bits)), constant(0));
-		};
-		const auto unknown = flag(IndirectFormatUnknown);
-		const auto one = Select(state, u32, flag(IndirectFormatIntegerOne), constant(1), constant(0x3f800000u));
-		const auto fixed = Select(state, u32, Binary(state, spv::OpIEqual, b, selector, constant(1)), one, constant(0));
-		live.constant[output] = Select(state, u32, unknown, constant(0), fixed);
-		live.convert[output] = AndCondition(state, Unary(state, spv::OpLogicalNot, b, unknown),
-		                                    Binary(state, spv::OpUGreaterThanEqual, b, selector, constant(4)));
-		return 0u;
-	});
+	const auto u32 = TypeU32(state);
+	const auto b = TypeBool(state);
+	const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
+	const auto selector = EmitBitFieldUExtract(state, state.memory_formats[binding], constant(output * 3u), constant(3u));
+	const auto component = Binary(state, spv::OpUMod, u32, Binary(state, spv::OpISub, u32, selector, constant(4)), live.count);
+	live.offset[output] = Binary(state, spv::OpIMul, u32, component, live.step);
+	const auto slot = Select(state, u32, Binary(state, spv::OpULessThan, b, component, constant(4)), component, constant(0));
+	const auto pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPrivate, u32), pointer,
+	                          state.indirect_format_table,
+	                          Binary(state, spv::OpIAdd, u32, Binary(state, spv::OpShiftLeftLogical, u32, live.known_format, constant(2)), slot));
+	const auto entry = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, u32, entry, pointer);
+	live.entry[output] = entry;
+	const auto flag = [&](IndirectFormatField position) {
+		return Binary(state, spv::OpINotEqual, b,
+		              EmitBitFieldUExtract(state, entry, constant(position.offset), constant(position.bits)), constant(0));
+	};
+	const auto unknown = flag(IndirectFormatUnknown);
+	const auto one = Select(state, u32, flag(IndirectFormatIntegerOne), constant(1), constant(0x3f800000u));
+	const auto fixed = Select(state, u32, Binary(state, spv::OpIEqual, b, selector, constant(1)), one, constant(0));
+	live.constant[output] = Select(state, u32, unknown, constant(0), fixed);
+	live.convert[output] = AndCondition(state, Unary(state, spv::OpLogicalNot, b, unknown),
+	                                    Binary(state, spv::OpUGreaterThanEqual, b, selector, constant(4)));
 }
 
 struct LiveStoreFields {
@@ -2388,7 +2365,7 @@ uint32_t LoadLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR
 	auto&      state = ctx.state;
 	const auto u32   = TypeU32(state);
 	const auto b     = TypeBool(state);
-	auto&      live  = LiveFormatFields(state, mem);
+	auto       live  = LiveFormatFields(state, mem);
 	const bool half  = mem.data_bits == 16u;
 	const auto count = half ? mem.component_count : components;
 	for (uint32_t output = 0; output < count; output++) LiveFormatReadComponent(state, mem, live, output);
@@ -2667,7 +2644,7 @@ void StoreLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::M
 	const auto u32 = TypeU32(state);
 	const auto b = TypeBool(state);
 	const auto constant = [&](uint32_t value) { return ConstantU32(state, value); };
-	auto& live = LiveFormatFields(state, mem);
+	const auto live = LiveFormatFields(state, mem);
 	const auto known = Unary(state, spv::OpLogicalNot, b, live.unknown);
 	const auto start = ByteAddress(ctx, inst, mem, resource.byte_offset);
 	const auto valid = AndCondition(state, known,

@@ -205,13 +205,13 @@ struct EmitterState {
 		struct Records { uint32_t last, available; };
 		std::map<std::pair<uint32_t, uint32_t>, Records> records;
 		std::map<std::pair<uint32_t, uint64_t>, uint32_t> offsets;
-		std::map<std::array<uint32_t, 3>, uint32_t> dynamic_offsets;
 		std::array<uint32_t, 4> elements {};
 	};
 	std::vector<BufferBounds>                       memory_bounds;
 	std::vector<uint32_t>                           memory_formats;
 	struct LiveFormat {
 		uint32_t format = 0;
+		uint32_t geometry = 0;
 		uint32_t known_format = 0;
 		uint32_t bytes = 0;
 		uint32_t unknown = 0;
@@ -229,7 +229,6 @@ struct EmitterState {
 		std::array<uint32_t, 4> convert {};
 		std::array<uint32_t, 4> constant {};
 	};
-	std::vector<LiveFormat>                         memory_live_formats;
 	uint32_t                                         fault_buffer_variable   = 0;
 	std::array<uint32_t, 4>                          mirror_metadata {};
 	uint32_t                                         deferred_host_accesses = 0;
