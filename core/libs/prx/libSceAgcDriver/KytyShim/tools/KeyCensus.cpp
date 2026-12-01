@@ -200,8 +200,40 @@ std::string StageKind(const ManifestModule& module) {
 	}
 }
 
+struct StrideSlot {
+	std::string        kind;
+	std::set<uint32_t> values;
+};
+
+std::string StrideSlotKind(const IR::ResourcePlan& plan, const IR::ResourceSpecialization& shape, uint32_t index) {
+	if (index >= plan.info.buffers.size()) {
+		const auto root = index < shape.buffers.size() ? shape.buffers[index].indirect_root : UINT32_MAX;
+		return root < plan.info.buffers.size() ? "indirect-child" : "child-without-root";
+	}
+	const auto& buffer   = plan.info.buffers[index];
+	const auto* source   = buffer.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[buffer.source] : nullptr;
+	const bool  indirect = source != nullptr && source->indirect_descriptor.has_value();
+	std::string kind     = indirect ? "indirect"
+	                       : buffer.indirect_root != IR::BufferResource::NoIndirectBuffer || !buffer.indirect_resources.empty()
+	                           ? "indirect-root"
+	                           : "direct";
+	kind += index < plan.buffer_vector_access.size() && plan.buffer_vector_access[index] ? "/vector" : "/scalar";
+	if (index < plan.buffer_feeds_descriptors.size() && plan.buffer_feeds_descriptors[index]) kind += "/feeds";
+	if (buffer.formatted) kind += "/formatted";
+	if (indirect) {
+		const auto& table = *source->indirect_descriptor;
+		if (table.table_scalar) kind += "/table-scalar";
+		if (table.selector) kind += "/selector";
+		if (table.pointer_table) kind += "/pointer";
+		if (table.table_array) kind += "/array";
+		if (table.indexed) kind += "/indexed";
+	}
+	return kind;
+}
+
 struct Census {
 	std::unordered_map<uint64_t, std::vector<uint32_t>> code;
+	std::map<std::pair<uint64_t, bool>, std::map<uint32_t, StrideSlot>> stride_slots;
 	std::mutex                                          mutex;
 	std::unordered_map<uint64_t, RawModule>             modules;
 	std::unordered_map<uint64_t, PipeRecord>            pipes;
@@ -277,6 +309,7 @@ int RunKeyCensus(int argc, char** argv) {
 	std::vector<std::string> stores, recorded_paths, prepared_paths;
 	std::string              programs_path, dump_path;
 	uint32_t                 threads = 4, list = 0;
+	bool                     strides = false;
 	const auto add_paths = [](std::vector<std::string>& into, const std::string& arg) {
 		if (!arg.empty() && arg[0] == '@') {
 			std::ifstream in(arg.substr(1));
@@ -294,11 +327,12 @@ int RunKeyCensus(int argc, char** argv) {
 		else if (arg == "--dump" && i + 1 < argc) dump_path = argv[++i];
 		else if (arg == "--threads" && i + 1 < argc) threads = std::max(1u, static_cast<uint32_t>(std::stoul(argv[++i])));
 		else if (arg == "--list" && i + 1 < argc) list = static_cast<uint32_t>(std::stoul(argv[++i]));
+		else if (arg == "--strides") strides = true;
 		else add_paths(recorded_paths, std::string(arg));
 	}
 	if (stores.empty() || recorded_paths.empty()) {
 		std::fprintf(stderr, "usage: kyty_variant_bench --census --store CODE [--store CODE]... [--threads N] [--list N] "
-		                     "[--prepared KPM|@LIST]... [--programs LIST] [--dump TSV] KPM|@LIST...\n");
+		                     "[--prepared KPM|@LIST]... [--programs LIST] [--dump TSV] [--strides] KPM|@LIST...\n");
 		return 2;
 	}
 	IR::SetRuntimeImageTableLimit(262144u);
@@ -383,18 +417,24 @@ int RunKeyCensus(int argc, char** argv) {
 						}
 					}
 					std::vector<std::pair<uint64_t, std::string>> keys;
+					std::map<uint32_t, StrideSlot>               slots;
 					for (const auto id: ids) {
 						auto        module = census.modules.at(id).module;
 						const char* form   = "untranslated";
 						if (plan) {
-							if (IR::ResourceSpecializationFits(program->program, module.specialization)) {
-								if (module.function_code.empty())
-									IR::NormalizeComputeRecipe(*plan, module.specialization);
-								else
-									IR::ReadComputeBufferAddressesAtRunTime(*plan, module.specialization);
+							std::string refusal;
+							if (ResolveManifestSpecialization(module, program->program, *plan, module.specialization, refusal)) {
 								form = "normalized";
 							} else {
 								form = "unfit";
+							}
+						}
+						if (strides && (census.modules.at(id).sources & Recorded) && std::string_view(form) != "unfit") {
+							for (uint32_t b = 0; b < module.specialization.buffers.size(); ++b) {
+								auto& slot = slots[b];
+								if (slot.kind.empty())
+									slot.kind = plan ? StrideSlotKind(*plan, module.specialization, b) : "untranslated";
+								slot.values.insert(module.specialization.buffers[b].packed_stride);
 							}
 						}
 						NormalizeManifestInput(module);
@@ -402,6 +442,14 @@ int RunKeyCensus(int argc, char** argv) {
 					}
 					(plan ? translated : untranslated) += 1;
 					std::scoped_lock lock(census.mutex);
+					if (strides) {
+						auto& program_slots = census.stride_slots[{first.ProgramHash(), first.runtime_buffers}];
+						for (auto& [b, slot]: slots) {
+							auto& into = program_slots[b];
+							if (into.kind.empty()) into.kind = slot.kind;
+							into.values.insert(slot.values.begin(), slot.values.end());
+						}
+					}
 					for (auto& [id, text]: keys) {
 						auto&      out  = normalized.at(id);
 						const auto line = text.find('\n');
@@ -551,6 +599,35 @@ int RunKeyCensus(int argc, char** argv) {
 		std::printf("%-4s %-22s %9u %12llu %10llu%s\n", row.kind.c_str(), row.name.c_str(), row.tally.programs,
 		            static_cast<unsigned long long>(row.tally.keys), static_cast<unsigned long long>(row.tally.saved),
 		            examples.c_str());
+	}
+
+	if (strides) {
+		std::map<std::string, std::pair<std::set<uint64_t>, uint32_t>> by_kind;
+		std::map<std::string, std::vector<std::string>>                 examples;
+		std::set<uint64_t>                                              varying_programs;
+		for (const auto& [program, slots]: census.stride_slots) {
+			const auto hash = program.first;
+			std::set<std::string> kinds;
+			for (const auto& [b, slot]: slots) {
+				if (slot.values.size() < 2) continue;
+				kinds.insert(slot.kind);
+				by_kind[slot.kind].second++;
+				if (examples[slot.kind].size() < list) {
+					std::string values;
+					for (const auto value: slot.values) values += fmt::format("{}{:#x}", values.empty() ? "" : ",", value);
+					examples[slot.kind].push_back(fmt::format("{:016x}#{}={}", hash, b, values));
+				}
+			}
+			for (const auto& kind: kinds) by_kind[kind].first.insert(hash);
+			if (!kinds.empty()) varying_programs.insert(hash);
+		}
+		std::printf("compute buffer slots whose stride word varies between keys of one program and rb mode: %zu programs\n",
+		            varying_programs.size());
+		std::printf("%-56s %9s %7s\n", "slot kind", "programs", "slots");
+		for (const auto& [kind, count]: by_kind) {
+			std::printf("%-56s %9zu %7u\n", kind.c_str(), count.first.size(), count.second);
+			for (const auto& example: examples[kind]) std::printf("    %s\n", example.c_str());
+		}
 	}
 
 	if (!programs_path.empty()) {
