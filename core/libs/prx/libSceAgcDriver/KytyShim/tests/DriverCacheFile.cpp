@@ -282,12 +282,17 @@ struct Synthetics {
 	Synthetics(const Synthetics&)            = delete;
 	Synthetics& operator=(const Synthetics&) = delete;
 
-	vk::Result Create(vk::PipelineCache cache, uint32_t index, bool lookup) const {
+	vk::Result Create(vk::PipelineCache cache, uint32_t index, bool lookup, bool renderer = false) const {
 		vk::ComputePipelineCreateInfo info {
 		    .stage  = {.stage = vk::ShaderStageFlagBits::eCompute, .module = modules[index], .pName = "main"},
 		    .layout = layout};
 		if (lookup) info.flags = vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 		vk::Pipeline pipeline;
+		if (renderer) {
+			const auto result = MemoryTelemetry::Create(device, cache, info, pipeline);
+			MemoryTelemetry::Destroy(device, pipeline);
+			return result;
+		}
 		const auto   result = device.createComputePipelines(cache, 1, &info, nullptr, &pipeline);
 		if (pipeline) device.destroyPipeline(pipeline, nullptr);
 		return result;
@@ -295,7 +300,12 @@ struct Synthetics {
 
 	uint32_t Found(vk::PipelineCache cache) const {
 		uint32_t found = 0;
-		for (uint32_t i = 0; i < Synthetic; i++) found += Create(cache, i, true) == vk::Result::eSuccess;
+		for (uint32_t i = 0; i < Synthetic; i++) {
+			const auto result = Create(cache, i, true);
+			Check(result == vk::Result::eSuccess || result == vk::Result::ePipelineCompileRequired,
+			      "a synthetic cache lookup returned " + vk::to_string(result));
+			found += result == vk::Result::eSuccess;
+		}
 		return found;
 	}
 };
@@ -340,11 +350,12 @@ std::vector<fs::path> Seeds() {
 std::optional<int> GpuRoundTrip(const fs::path& dir) {
 	const auto seeds = Seeds();
 	const auto path  = dir / "driver.bin";
+	const auto renderer_path = dir / "renderer.bin";
 	std::string signature;
 	uint64_t    saved_size = 0;
 	{
 		KytyShimTests::TestVulkanDevice first;
-		if (const auto* unavailable = first.Initialize()) {
+		if (const auto* unavailable = first.InitializeForDriverCache()) {
 			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr || !seeds.empty();
 			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", Name, required ? "FAILED" : "GPU part skipped",
 			             unavailable);
@@ -366,6 +377,12 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 			             Seconds(started));
 		}
 		const Synthetics synthetics(device);
+		MemoryTelemetry::OpenRendererPipelineCache(device, first.graphics.GetPhysicalDeviceProperties(),
+		                                          renderer_path, first.graphics.pipeline_cache_lookup_enabled);
+		const auto renderer_result = synthetics.Create({}, 0, false, true);
+		MemoryTelemetry::CloseRendererPipelineCache(device);
+		Check(renderer_result == vk::Result::eSuccess && fs::is_regular_file(renderer_path),
+		      "the uncached renderer pipeline did not save its driver cache");
 		for (uint32_t i = 0; i < Synthetic; i++) {
 			Require(synthetics.Create(cache, i, false) == vk::Result::eSuccess, "a synthetic pipeline did not compile");
 		}
@@ -381,14 +398,23 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 		if (!seeds.empty()) Check(saved_size > FourGiB, "the seeded cache is larger than 4 GiB");
 	}
 	KytyShimTests::TestVulkanDevice second;
-	Require(second.Initialize() == nullptr, "the second device did not open");
+	Require(second.InitializeForDriverCache() == nullptr, "the second device did not open");
 	const auto device = second.graphics.device;
 	Require(DeviceSignature(second.graphics.GetPhysicalDeviceProperties()) == signature,
 	        "the second device has another signature");
 	const Synthetics synthetics(device);
-	auto             empty   = CreateCache(device, {});
-	const auto       control = synthetics.Found(empty);
-	device.destroyPipelineCache(empty, nullptr);
+	const bool       lookup_enabled = second.graphics.pipeline_cache_lookup_enabled;
+	uint32_t         control        = 0;
+	if (lookup_enabled) {
+		auto empty = CreateCache(device, {});
+		MemoryTelemetry::OpenRendererPipelineCache(device, second.graphics.GetPhysicalDeviceProperties(),
+		                                          renderer_path, lookup_enabled);
+		const auto result = synthetics.Create({}, 0, true, true);
+		MemoryTelemetry::CloseRendererPipelineCache(device);
+		Check(result == vk::Result::eSuccess, "the renderer pipeline did not restore without driver compilation");
+		control    = synthetics.Found(empty);
+		device.destroyPipelineCache(empty, nullptr);
+	}
 	DriverCacheFile::Payload data;
 	auto                     started = std::chrono::steady_clock::now();
 	Require(DriverCacheFile::Read(path, signature, data) == DriverCacheFile::ReadResult::Loaded, "read the driver cache");
@@ -397,20 +423,28 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 	started            = std::chrono::steady_clock::now();
 	auto       cache   = CreateCache(device, data.Bytes());
 	const auto created = Seconds(started);
-	const auto found   = synthetics.Found(cache);
+	const auto found   = lookup_enabled ? synthetics.Found(cache) : 0;
 	auto       again   = CacheData(device, cache);
 	device.destroyPipelineCache(cache, nullptr);
-	const bool nvidia = second.graphics.GetPhysicalDeviceProperties().vendorID == 0x10de;
-	std::fprintf(stderr,
-	             "%s: driver loaded the cache in %.1f s; %u of %u synthetic pipelines found without compiling, %u in an "
-	             "empty cache; re-serialized %zu bytes, %s\n",
-	             Name, created, found, Synthetic, control, again.size(), Same(data, again) ? "identical" : "different bytes");
+	std::fprintf(stderr, "%s: driver loaded the cache in %.1f s and re-serialized %zu bytes (%s)\n", Name, created,
+	             again.size(), Same(data, again) ? "identical" : "different bytes");
 	Check(again.size() == data.size, "the reloaded cache re-serializes to the saved size");
-	if (control == 0) {
-		Check(found == Synthetic, "every synthetic pipeline is found in the reloaded cache");
+	if (!lookup_enabled) {
+		std::fprintf(stderr, "%s: cache lookup check unavailable because pipelineCreationCacheControl is unsupported\n",
+		             Name);
 	} else {
-		Check(!nvidia, "an empty cache found pipelines on NVIDIA; run with __GL_SHADER_DISK_CACHE=0");
-		std::fprintf(stderr, "%s: this driver serves pipelines without the cache, lookups not checked\n", Name);
+		const bool isolated = second.graphics.pipeline_binary_internal_cache_disabled;
+		std::fprintf(stderr,
+		             "%s: %u of %u synthetic pipelines found without compiling, %u in an empty cache "
+		             "(driver internal cache control %s)\n",
+		             Name, found, Synthetic, control, isolated ? "enabled" : "unavailable");
+		if (isolated) Check(control == 0, "an empty cache found pipelines while the internal cache was disabled");
+		if (control == 0) {
+			Check(found == Synthetic, "every synthetic pipeline is found in the reloaded cache");
+		} else if (!isolated) {
+			std::fprintf(stderr, "%s: cache lookup check unavailable because the driver populated the empty control\n",
+			             Name);
+		}
 	}
 	fs::remove(path);
 	return std::nullopt;

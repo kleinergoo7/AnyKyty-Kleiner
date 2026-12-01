@@ -43,9 +43,9 @@ constexpr std::array<std::uint32_t, 7> CopyWords{
 
 using Sharp = std::array<std::uint32_t, 4>;
 
-enum class Variant { Zero, Bound, Logged, Small, Straddle, RawFour, RawSix, RawSoffset, StructuredZero, StructuredNext,
-                     StructuredBound, IndexCarry, OffsetCarry, IndexedZero, IndexedNext, IndexedWrap, NoStore, StoreZero,
-                     StoreNext, AtomicZero, AtomicNext };
+enum class Variant { Zero, Bound, PageZero, Logged, Small, Straddle, CpuOnly, RawFour, RawSix, RawSoffset,
+                     StructuredZero, StructuredNext, StructuredBound, IndexCarry, OffsetCarry, IndexedZero,
+                     IndexedNext, IndexedWrap, NoStore, StoreZero, StoreNext, AtomicZero, AtomicNext };
 
 struct Case {
     const char* name;
@@ -56,9 +56,11 @@ struct Case {
 constexpr std::array Cases{
     Case{"zero", Variant::Zero, false},
     Case{"bound", Variant::Bound, false},
+    Case{"page-zero", Variant::PageZero, true},
     Case{"logged", Variant::Logged, true},
     Case{"small", Variant::Small, true},
     Case{"straddle", Variant::Straddle, true},
+    Case{"cpu-only", Variant::CpuOnly, true},
     Case{"raw-four", Variant::RawFour, false},
     Case{"raw-six", Variant::RawSix, false},
     Case{"raw-soffset", Variant::RawSoffset, false},
@@ -101,9 +103,11 @@ Sharp sourceSharp(Variant variant) {
         case Variant::StoreNext:
         case Variant::AtomicZero:
         case Variant::AtomicNext: return sharp(Input, Lanes * 4u);
+        case Variant::PageZero: return sharp(0x9c3u, 0x3500u);
         case Variant::Logged: return {0x402bd800u, 0x3ef38000u, 0x3e5e0000u, 0x00016204u};
         case Variant::Small: return {0x402bd800u, 0x00008000u, 0x3e5e0000u, 0x30016204u};
         case Variant::Straddle: return sharp((std::uint64_t{1} << 40u) - 0x1000u, 0x10000u);
+        case Variant::CpuOnly: return sharp((std::uint64_t{1} << 40u) + Block, Lanes * 4u);
         case Variant::RawFour: return sharp(Input, 4u);
         case Variant::RawSix: return sharp(Input, 6u);
         case Variant::RawSoffset: return sharp(Input, 4u);

@@ -32,6 +32,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <winioctl.h>
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -482,6 +483,108 @@ std::recursive_mutex& HookMutex() {
 Shim::RangeHook g_map_hook = nullptr;
 Shim::RangeHook g_unmap_hook = nullptr;
 
+struct DirectMapping {
+	uint64_t vaddr = 0;
+	uint64_t bytes = 0;
+	uint64_t offset = 0;
+};
+
+std::mutex& DirectMappingsMutex() {
+	static auto* mutex = new std::mutex;
+	return *mutex;
+}
+
+std::vector<DirectMapping>& DirectMappings() {
+	static auto* mappings = new std::vector<DirectMapping>;
+	return *mappings;
+}
+
+void CollectPhysicalOverlaps(const std::vector<DirectMapping>& mappings, uint64_t phys_begin, uint64_t phys_end,
+                             std::vector<std::pair<uint64_t, uint64_t>>& out) {
+	if (phys_end <= phys_begin) return;
+	for (const auto& m: mappings) {
+		if (m.offset >= phys_end || m.offset + m.bytes <= phys_begin) continue;
+		const auto ov_begin = std::max(m.offset, phys_begin);
+		const auto ov_end = std::min(m.offset + m.bytes, phys_end);
+		out.emplace_back(m.vaddr + (ov_begin - m.offset), ov_end - ov_begin);
+	}
+}
+
+void EraseDirectMappings(uint64_t address, uint64_t bytes, std::vector<std::pair<uint64_t, uint64_t>>& alias_peers) {
+	if (bytes == 0) return;
+	auto& mappings = DirectMappings();
+	const uint64_t end = address + bytes;
+	auto first = std::lower_bound(mappings.begin(), mappings.end(), address,
+	                              [](const DirectMapping& m, uint64_t addr) {
+		                              return m.vaddr + m.bytes <= addr;
+	                              });
+	if (first == mappings.end() || first->vaddr >= end) return;
+	std::vector<std::pair<uint64_t, uint64_t>> removed_phys;
+	std::vector<DirectMapping> replacements;
+	auto last = first;
+	for (; last != mappings.end() && last->vaddr < end; ++last) {
+		const uint64_t m_end = last->vaddr + last->bytes;
+		const uint64_t ov_start = std::max(last->vaddr, address);
+		const uint64_t ov_end = std::min(m_end, end);
+		removed_phys.emplace_back(last->offset + (ov_start - last->vaddr), last->offset + (ov_end - last->vaddr));
+		if (last->vaddr < address) {
+			replacements.push_back({last->vaddr, address - last->vaddr, last->offset});
+		}
+		if (m_end > end) {
+			replacements.push_back({end, m_end - end, last->offset + (end - last->vaddr)});
+		}
+	}
+	const auto insert_at = mappings.erase(first, last);
+	mappings.insert(insert_at, replacements.begin(), replacements.end());
+	for (const auto& [phys_begin, phys_end]: removed_phys) {
+		CollectPhysicalOverlaps(mappings, phys_begin, phys_end, alias_peers);
+	}
+}
+
+void InsertDirectMapping(uint64_t address, uint64_t bytes, uint64_t offset,
+                         std::vector<std::pair<uint64_t, uint64_t>>& alias_peers) {
+	if (bytes == 0) return;
+	auto& mappings = DirectMappings();
+	CollectPhysicalOverlaps(mappings, offset, offset + bytes, alias_peers);
+	auto pos = std::lower_bound(mappings.begin(), mappings.end(), address,
+	                            [](const DirectMapping& m, uint64_t addr) { return m.vaddr < addr; });
+	if (pos != mappings.begin()) {
+		auto prev = std::prev(pos);
+		if (prev->vaddr + prev->bytes == address && prev->offset + prev->bytes == offset) {
+			prev->bytes += bytes;
+			if (pos != mappings.end() && prev->vaddr + prev->bytes == pos->vaddr &&
+			    prev->offset + prev->bytes == pos->offset) {
+				prev->bytes += pos->bytes;
+				mappings.erase(pos);
+			}
+			return;
+		}
+	}
+	if (pos != mappings.end() && address + bytes == pos->vaddr && offset + bytes == pos->offset) {
+		pos->vaddr = address;
+		pos->offset = offset;
+		pos->bytes += bytes;
+		return;
+	}
+	mappings.insert(pos, DirectMapping {address, bytes, offset});
+}
+
+void BumpBackingPeers(std::vector<std::pair<uint64_t, uint64_t>>& peers) noexcept {
+	if (peers.empty()) return;
+	std::sort(peers.begin(), peers.end());
+	std::pair<uint64_t, uint64_t> cur = peers.front();
+	for (size_t i = 1; i < peers.size(); ++i) {
+		const auto& next = peers[i];
+		if (next.first <= cur.first + cur.second) {
+			cur.second = std::max(cur.first + cur.second, next.first + next.second) - cur.first;
+		} else {
+			BumpBackingEpoch(cur.first, cur.second);
+			cur = next;
+		}
+	}
+	BumpBackingEpoch(cur.first, cur.second);
+}
+
 bool ValidRange(uint64_t vaddr, uint64_t size) {
 	return size != 0 && UINT64_MAX - vaddr >= size;
 }
@@ -759,9 +862,15 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 	if (offset == DirectMemoryViewReplacing) {
 		if (pages.AnyMapped(address, bytes)) {
 			if (g_unmap_hook != nullptr) g_unmap_hook(address, bytes);
-			ReleaseShares(address, bytes);
-			pages.Store(address, bytes, 0, false);
+			std::vector<std::pair<uint64_t, uint64_t>> peers;
+			{
+				GuestDeliveryLock map_lock(DirectMappingsMutex());
+				ReleaseShares(address, bytes);
+				pages.Store(address, bytes, 0, false);
+				EraseDirectMappings(address, bytes, peers);
+			}
 			BumpBackingEpoch(address, bytes);
+			BumpBackingPeers(peers);
 		}
 		GuestArena::GuestArenaNoteHostProtection_nid_no_patch(address, bytes, true);
 		return;
@@ -769,9 +878,15 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 	if (offset == DirectMemoryViewUnmapped) {
 		const bool mapped = pages.AnyMapped(address, bytes);
 		if (mapped && g_unmap_hook != nullptr) g_unmap_hook(address, bytes);
-		ReleaseShares(address, bytes);
-		pages.Store(address, bytes, 0, false);
+		std::vector<std::pair<uint64_t, uint64_t>> peers;
+		{
+			GuestDeliveryLock map_lock(DirectMappingsMutex());
+			ReleaseShares(address, bytes);
+			pages.Store(address, bytes, 0, false);
+			EraseDirectMappings(address, bytes, peers);
+		}
 		BumpBackingEpoch(address, bytes);
+		BumpBackingPeers(peers);
 		GuestArena::GuestArenaNoteHostProtection_nid_no_patch(address, bytes, true);
 		return;
 	}
@@ -784,14 +899,23 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 		first = static_cast<uint32_t>(offset >> PageBits) + 1u;
 		step = true;
 	}
-	ReleaseShares(address, bytes);
-	pages.Store(address, bytes, first, step);
-	if (step) {
-		for (uint64_t page = 0; page < bytes >> PageBits; ++page) {
-			Shares().Change(first + static_cast<uint32_t>(page), true);
+	std::vector<std::pair<uint64_t, uint64_t>> peers;
+	{
+		GuestDeliveryLock map_lock(DirectMappingsMutex());
+		ReleaseShares(address, bytes);
+		pages.Store(address, bytes, first, step);
+		if (step) {
+			for (uint64_t page = 0; page < bytes >> PageBits; ++page) {
+				Shares().Change(first + static_cast<uint32_t>(page), true);
+			}
+		}
+		EraseDirectMappings(address, bytes, peers);
+		if (step) {
+			InsertDirectMapping(address, bytes, offset, peers);
 		}
 	}
 	BumpBackingEpoch(address, bytes);
+	BumpBackingPeers(peers);
 	if (g_map_hook != nullptr) g_map_hook(address, bytes);
 }
 
@@ -840,6 +964,9 @@ void EnableViewOnce() {
 #endif
 	DirectMemoryWatchProtections_nid_no_patch(&OnProtectionChange);
 	state.enabled.store(true, std::memory_order_release);
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+	if (WindowsSparseDirectShadowEnabled()) DirectMemoryEnableWindowsSparseShadow_nid_no_patch();
+#endif
 }
 
 }
@@ -1049,12 +1176,14 @@ bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::p
 	return true;
 }
 
-bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs,
+                         PopulatedRunsCursor& cursor_cache) {
 	runs.clear();
 #ifdef _WIN32
 	static_cast<void>(host);
 	static_cast<void>(size);
 	static_cast<void>(join);
+	static_cast<void>(cursor_cache);
 	return false;
 #else
 	const auto& state = State();
@@ -1067,13 +1196,28 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 		const auto file = guest ? state.guest_file : state.direct_file;
 		const auto file_start = guest ? 0 : state.guest_bytes;
 		const auto file_stop = guest ? std::min(end, state.guest_bytes) : end;
+		auto&      empty_begin = guest ? cursor_cache.guest_empty_begin : cursor_cache.direct_empty_begin;
+		auto&      empty_end   = guest ? cursor_cache.guest_empty_end : cursor_cache.direct_empty_end;
 		const auto seek = [&](uint64_t at, uint64_t& data) {
+			if (at >= empty_begin && at < empty_end) {
+				data = empty_end == UINT64_MAX ? PopulatedRuns::None : empty_end;
+				return true;
+			}
 			const auto found = ::lseek(file, static_cast<off_t>(at - file_start), SEEK_DATA);
 			if (found < 0) {
 				data = PopulatedRuns::None;
-				return errno == ENXIO;
+				if (errno == ENXIO) {
+					empty_begin = at;
+					empty_end   = UINT64_MAX;
+					return true;
+				}
+				return false;
 			}
 			data = file_start + static_cast<uint64_t>(found);
+			if (data > at) {
+				empty_begin = at;
+				empty_end   = data;
+			}
 			return true;
 		};
 		if (!PopulatedRuns::Append(seek, PageSize, join, offset, end, cursor, file_stop, runs)) return false;
@@ -1082,6 +1226,113 @@ bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std:
 	return true;
 #endif
 }
+
+bool TryGetPopulatedRuns(const uint8_t* host, uint64_t size, uint64_t join, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+	PopulatedRunsCursor cursor_cache;
+	return TryGetPopulatedRuns(host, size, join, runs, cursor_cache);
+}
+
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+static std::string_view WindowsSparseDirectMode() noexcept {
+	static const std::string_view mode = [] {
+		const auto* value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");
+		if (value != nullptr && std::string_view(value) == "1") return std::string_view("1");
+		if (value != nullptr && std::string_view(value) == "observe") return std::string_view("observe");
+		if (value != nullptr && std::string_view(value) == "transient") return std::string_view("transient");
+		return std::string_view {};
+	}();
+	return mode;
+}
+
+bool WindowsSparseDirectShadowEnabled() noexcept {
+	return !WindowsSparseDirectMode().empty();
+}
+
+bool WindowsSparseDirectImportsEnabled() noexcept {
+	return WindowsSparseDirectMode() == "1" || WindowsSparseDirectTransientUploadsEnabled();
+}
+
+bool WindowsSparseDirectTransientUploadsEnabled() noexcept {
+	return WindowsSparseDirectMode() == "transient";
+}
+
+void* AcquireWindowsSparseDirectUploadAlias(const void* host, uint64_t bytes) {
+	if (host == nullptr || bytes < 64 * 1024 || (bytes & HostPageMask) != 0) return nullptr;
+	void* file = nullptr;
+	uint64_t offset = 0;
+	uint64_t owner = 0;
+	const auto* start = static_cast<const uint8_t*>(host);
+	if (!ResolveWindowsSparseDirectBacking_nid_no_patch(start, bytes, &offset, &file, &owner)) return nullptr;
+	CloseHandle(file);
+	void* alias = nullptr;
+	if (!AcquireWindowsSparseDirectBackingAlias_nid_no_patch(start, bytes, offset, owner, HostPageSize, &alias)) return nullptr;
+	return alias;
+}
+
+void ReleaseWindowsSparseDirectUploadAlias(void* alias) noexcept {
+	(void)ReleaseWindowsSparseDirectBackingAlias_nid_no_patch(alias);
+}
+
+bool QueryWindowsSparseDirectShadow(const uint8_t* host, uint64_t size, uint64_t join, WindowsSparseDirectShadow& shadow,
+                                    std::vector<std::pair<uint64_t, uint64_t>>* runs) {
+	shadow = {};
+	if (runs != nullptr) runs->clear();
+	if (!WindowsSparseDirectShadowEnabled() || size == 0 || (size & PageMask) != 0) return false;
+	const auto epoch = BackingEpoch();
+	void* file = nullptr;
+	uint64_t offset = 0;
+	uint64_t owner = 0;
+	if (!ResolveWindowsSparseDirectBacking_nid_no_patch(host, size, &offset, &file, &owner)) return false;
+	constexpr auto max_offset = static_cast<uint64_t>(INT64_MAX);
+	if ((offset & PageMask) != 0 || offset > max_offset || size > max_offset - offset) {
+		CloseHandle(file);
+		return false;
+	}
+	shadow.owner = owner;
+	shadow.offset = offset;
+	FILE_ALLOCATED_RANGE_BUFFER request {};
+	request.FileOffset.QuadPart = static_cast<LONGLONG>(offset);
+	request.Length.QuadPart = static_cast<LONGLONG>(size);
+	std::array<FILE_ALLOCATED_RANGE_BUFFER, 512> extents;
+	DWORD returned = 0;
+	const auto queried = DeviceIoControl(file, FSCTL_QUERY_ALLOCATED_RANGES, &request, sizeof(request), extents.data(),
+	                                     sizeof(extents), &returned, nullptr);
+	CloseHandle(file);
+	if (!queried || returned > sizeof(extents) || returned % sizeof(extents[0]) != 0 || BackingEpoch() != epoch) return false;
+
+	WindowsSparseDirectShadow result {owner, offset, 0, 0, 0};
+	std::vector<std::pair<uint64_t, uint64_t>> planned;
+	uint64_t last_extent = 0;
+	uint64_t last_candidate = 0;
+	for (size_t index = 0; index < returned / sizeof(extents[0]); ++index) {
+		const auto& extent = extents[index];
+		if (extent.FileOffset.QuadPart < 0 || extent.Length.QuadPart <= 0) return false;
+		const auto first = static_cast<uint64_t>(extent.FileOffset.QuadPart);
+		const auto length = static_cast<uint64_t>(extent.Length.QuadPart);
+		if (first < last_extent || length > max_offset - first) return false;
+		last_extent = first + length;
+		const auto clipped_start = std::max(offset, first);
+		const auto clipped_end = std::min(offset + size, last_extent);
+		if (clipped_start >= clipped_end) return false;
+		result.allocated_bytes += clipped_end - clipped_start;
+
+		const auto begin = (clipped_start - offset) & ~PageMask;
+		const auto end = ((clipped_end - offset) + PageMask) & ~PageMask;
+		if (result.candidate_runs == 0 || (begin > last_candidate && begin - last_candidate > join)) {
+			++result.candidate_runs;
+			result.candidate_bytes += end - begin;
+			if (runs != nullptr) planned.emplace_back(begin, end - begin);
+		} else if (end > last_candidate) {
+			result.candidate_bytes += end - last_candidate;
+			if (runs != nullptr) planned.back().second = end - planned.back().first;
+		}
+		last_candidate = end;
+	}
+	shadow = result;
+	if (runs != nullptr) *runs = std::move(planned);
+	return true;
+}
+#endif
 
 bool TryGetZeroRuns(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
 	runs.clear();
@@ -1135,21 +1386,88 @@ uint64_t BackingEpoch() noexcept {
 	return g_backing_epoch.load(std::memory_order_acquire);
 }
 
-BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
+namespace {
+
+BackingShare ScanBackingStamp(uint64_t vaddr, uint64_t size, bool stop_on_alias, uint64_t* stamp) {
 	if (!ValidRange(vaddr, size) || !Shim::ViewEnabled()) return BackingShare::Unmapped;
-	const auto& pages = Pages();
-	const auto& shares = Shares();
-	uint64_t mixed = 0xcbf29ce484222325ull;
+	const auto& pages   = Pages();
+	const auto& shares  = Shares();
+	uint64_t    mixed   = 0xcbf29ce484222325ull;
+	bool        aliased = false;
 	for (auto page = vaddr >> PageBits; page <= (vaddr + size - 1u) >> PageBits; ++page) {
 		const auto entry = pages.Load(page);
 		if (entry == 0) return BackingShare::Unmapped;
 		if (entry == PrivateEntry || entry == ZeroEntry) return BackingShare::Private;
 		const auto word = shares.Load(entry);
-		if ((word & ShareTable::CountMask) != 1u) return BackingShare::Aliased;
+		if ((word & ShareTable::CountMask) != 1u) {
+			if (stop_on_alias) return BackingShare::Aliased;
+			aliased = true;
+		}
 		mixed = (mixed ^ ((uint64_t {entry} << 32u) | word)) * 0x100000001b3ull;
 	}
-	*stamp = mixed;
-	return BackingShare::Sole;
+	if (stamp != nullptr) *stamp = mixed;
+	return aliased ? BackingShare::Aliased : BackingShare::Sole;
+}
+
+}
+
+BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
+	return ScanBackingStamp(vaddr, size, true, stamp);
+}
+
+BackingShare BackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
+	return ScanBackingStamp(vaddr, size, false, stamp);
+}
+
+BackingShare CollectBackingAliases(uint64_t vaddr, uint64_t size,
+                                   std::vector<std::pair<uint64_t, uint64_t>>& aliases,
+                                   uint64_t* stamp, size_t max_aliases) {
+	aliases.clear();
+	if (!ValidRange(vaddr, size) || !Shim::ViewEnabled()) return BackingShare::Unmapped;
+	GuestDeliveryLock lock(DirectMappingsMutex());
+	const auto share = ScanBackingStamp(vaddr, size, false, stamp);
+	if (share != BackingShare::Sole && share != BackingShare::Aliased) return share;
+	if (share == BackingShare::Sole) {
+		aliases.emplace_back(vaddr, size);
+		return share;
+	}
+	const auto& mappings = DirectMappings();
+	const uint64_t end = vaddr + size;
+	uint64_t cursor = vaddr;
+	std::vector<std::pair<uint64_t, uint64_t>> phys_pieces;
+	auto it = std::lower_bound(mappings.begin(), mappings.end(), cursor,
+	                           [](const DirectMapping& m, uint64_t addr) {
+		                           return m.vaddr + m.bytes <= addr;
+	                           });
+	while (cursor < end) {
+		if (it == mappings.end() || it->vaddr > cursor) {
+			return BackingShare::Aliased;
+		}
+		const uint64_t piece_end = std::min(end, it->vaddr + it->bytes);
+		phys_pieces.emplace_back(it->offset + (cursor - it->vaddr), it->offset + (piece_end - it->vaddr));
+		cursor = piece_end;
+		++it;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> raw;
+	raw.emplace_back(vaddr, size);
+	for (const auto& [phys_begin, phys_end]: phys_pieces) {
+		CollectPhysicalOverlaps(mappings, phys_begin, phys_end, raw);
+	}
+	std::sort(raw.begin(), raw.end());
+	std::vector<std::pair<uint64_t, uint64_t>> merged;
+	merged.reserve(raw.size());
+	for (const auto& [addr, len]: raw) {
+		if (len == 0) continue;
+		if (!merged.empty() && addr <= merged.back().first + merged.back().second) {
+			const uint64_t cur_end = std::max(merged.back().first + merged.back().second, addr + len);
+			merged.back().second = cur_end - merged.back().first;
+		} else {
+			merged.emplace_back(addr, len);
+		}
+	}
+	if (merged.size() > max_aliases) return BackingShare::Aliased;
+	aliases = std::move(merged);
+	return BackingShare::Aliased;
 }
 
 bool BackingChangesSince(uint64_t epoch, std::vector<std::pair<uint64_t, uint64_t>>& changes) {

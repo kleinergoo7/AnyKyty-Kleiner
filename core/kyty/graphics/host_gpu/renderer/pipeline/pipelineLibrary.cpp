@@ -47,68 +47,6 @@ bool EnvironmentSwitch(const char* name) {
 	return value == nullptr || std::string_view(value) != "0";
 }
 
-template <typename T>
-void Append(std::string& key, const T& value) {
-	static_assert(std::is_trivially_copyable_v<T>);
-	key.append(reinterpret_cast<const char*>(&value), sizeof(value));
-}
-
-std::string PartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
-                    const PipelineLibraries::Stages& stages, vk::PipelineLayout layout) {
-	const auto& params = key.static_params;
-	std::string result;
-	switch (part) {
-		case PipelineLibraryPart::VertexInput:
-			Append(result, key.vertex_input);
-			Append(result, params.topology);
-			Append(result, params.primitive_restart_enable);
-			for (uint32_t index = 0; index < key.vertex_input.attribute_count; index++) {
-				Append(result, stages[0]->vertex_formats[index]);
-			}
-			break;
-		case PipelineLibraryPart::PreRasterization:
-			Append(result, static_cast<VkPipelineLayout>(layout));
-			for (size_t i = 0; i < 3; ++i) Append(result, key.stage_ids[i]);
-			if (params.patch_control_points != 0 && stages[1] == nullptr && stages[3] != nullptr) {
-				for (const auto& parameter: stages[3]->rect_parameters) {
-					Append(result, parameter.input_location);
-					Append(result, parameter.output_location);
-					Append(result, parameter.flat);
-				}
-			}
-			Append(result, params.negative_one_to_one);
-			Append(result, params.depth_clip_enable);
-			Append(result, params.patch_control_points);
-			Append(result, params.merged_hull);
-			Append(result, params.provoking_vtx_last);
-			Append(result, params.polygon_mode);
-			break;
-		case PipelineLibraryPart::FragmentShader:
-			Append(result, static_cast<VkPipelineLayout>(layout));
-			Append(result, key.stage_ids[3]);
-			Append(result, params.samples);
-			Append(result, params.sample_shading_enable);
-			Append(result, params.alpha_to_coverage_enable);
-			break;
-		case PipelineLibraryPart::FragmentOutput:
-			Append(result, key.rendering);
-			Append(result, params.samples);
-			Append(result, params.sample_shading_enable);
-			Append(result, params.alpha_to_coverage_enable);
-			Append(result, params.color_mask);
-			Append(result, params.blend_enable);
-			Append(result, params.color_srcblend);
-			Append(result, params.color_destblend);
-			Append(result, params.color_comb_fcn);
-			Append(result, params.separate_alpha_blend);
-			Append(result, params.alpha_srcblend);
-			Append(result, params.alpha_destblend);
-			Append(result, params.alpha_comb_fcn);
-			break;
-	}
-	return result;
-}
-
 uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                 std::chrono::steady_clock::now() - started)
@@ -220,52 +158,6 @@ void PipelineLibraries::Stop() {
 
 bool PipelineLibraries::Eligible(const Stages& stages) {
 	return stages[0] != nullptr && stages[3] != nullptr;
-}
-
-StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded) {
-	using Raster   = std::tuple<bool, bool, uint32_t, bool, uint32_t>;
-	using Fragment = std::tuple<uint32_t, bool, bool>;
-	std::map<Raster, size_t>   raster;
-	std::map<Fragment, size_t> fragment;
-	for (const auto& key: recorded) {
-		const auto& params = key.static_params;
-		raster[{params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
-		        static_cast<uint32_t>(params.polygon_mode)}]++;
-		fragment[{params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable}]++;
-	}
-	const auto ranked = [&](const auto& counts, size_t kept) {
-		using Entry = std::pair<typename std::decay_t<decltype(counts)>::key_type, size_t>;
-		std::vector<Entry> entries(counts.begin(), counts.end());
-		std::ranges::stable_sort(entries, std::ranges::greater {}, &Entry::second);
-		std::vector<typename Entry::first_type> chosen;
-		for (const auto& [state, count]: entries) {
-			if (chosen.size() == kept || (!chosen.empty() && count * StageLibraryStates::MinimumShare < recorded.size())) {
-				break;
-			}
-			chosen.push_back(state);
-		}
-		return chosen;
-	};
-	StageLibraryStates states;
-	for (const auto& state: ranked(raster, StageLibraryStates::PreRasterizationKept)) {
-		auto&    params  = states.pre_rasterization.emplace_back().static_params;
-		uint32_t polygon = 0;
-		std::tie(params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
-		         polygon)   = state;
-		params.polygon_mode = static_cast<vk::PolygonMode>(polygon);
-	}
-	for (const auto& state: ranked(fragment, StageLibraryStates::FragmentKept)) {
-		auto& params = states.fragment.emplace_back().static_params;
-		std::tie(params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable) = state;
-	}
-	if (states.pre_rasterization.empty()) states.pre_rasterization.emplace_back();
-	if (states.fragment.empty()) states.fragment.emplace_back();
-	return states;
-}
-
-std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
-                           const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout) {
-	return PartKey(part, key, stages, layout);
 }
 
 bool PipelineLibraries::SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native,
@@ -509,7 +401,7 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 	m_last_link.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
 	m_active.store(true, std::memory_order_relaxed);
 	const auto request = [&](PipelineLibraryPart part) {
-		return Request(part, PartKey(part, key, stages, layouts.Of(part)), key, stages, native, layouts.Of(part), true,
+		return Request(part, LibraryPartKey(part, key, stages, layouts.Of(part)), key, stages, native, layouts.Of(part), true,
 		               Origin::Link);
 	};
 	const bool mesh              = stages[0]->info.stage == ShaderType::Mesh;
@@ -588,7 +480,7 @@ bool PipelineLibraries::Linkable(const GraphicsPipelineKey& key, const Stages& s
 		return false;
 	}
 	const auto request = [&](PipelineLibraryPart part) {
-		return Request(part, PartKey(part, key, stages, layouts.Of(part)), key, stages, false, layouts.Of(part), false,
+		return Request(part, LibraryPartKey(part, key, stages, layouts.Of(part)), key, stages, false, layouts.Of(part), false,
 		               Origin::Link);
 	};
 	const auto fragment_shader         = request(PipelineLibraryPart::FragmentShader);
@@ -647,7 +539,7 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 	}
 	bool done = true;
 	const auto prepare = [&](PipelineLibraryPart part) {
-		auto       part_key = PartKey(part, key, stages, layouts.Of(part));
+		auto       part_key = LibraryPartKey(part, key, stages, layouts.Of(part));
 		const auto library =
 		    Request(part, std::string(part_key), key, stages, false, layouts.Of(part), false, Origin::Recorded);
 		done = BuildRecorded(library, part_key, compile) && done;
@@ -674,7 +566,7 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 	if (!compile) {
 		m_stage_requested[fragment ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
 	}
-	auto       part_key = PartKey(part, key, stages, layout);
+	auto       part_key = LibraryPartKey(part, key, stages, layout);
 	const auto library  = Request(part, std::string(part_key), key, stages, native, layout, false, Origin::Recorded);
 	return BuildRecorded(library, part_key, compile);
 }
@@ -716,7 +608,7 @@ void PipelineLibraries::Prepare(const GraphicsPipelineKey& key, const Stages& st
 		return;
 	}
 	for (const auto part: {PipelineLibraryPart::FragmentShader, PipelineLibraryPart::PreRasterization}) {
-		(void)Request(part, PartKey(part, key, stages, layouts.Of(part)), key, stages, native, layouts.Of(part), false,
+		(void)Request(part, LibraryPartKey(part, key, stages, layouts.Of(part)), key, stages, native, layouts.Of(part), false,
 		              Origin::Ahead);
 	}
 }
@@ -742,11 +634,11 @@ void PipelineLibraries::PrepareNow(const GraphicsPipelineKey& key, const Stages&
 		return;
 	}
 	const auto fragment_shader = Request(PipelineLibraryPart::FragmentShader,
-	                                     PartKey(PipelineLibraryPart::FragmentShader, key, stages, layouts.fragment), key,
+	                                     LibraryPartKey(PipelineLibraryPart::FragmentShader, key, stages, layouts.fragment), key,
 	                                     stages, native, layouts.fragment, false, Origin::Ahead);
 	const auto pre_rasterization = Request(
 	    PipelineLibraryPart::PreRasterization,
-	    PartKey(PipelineLibraryPart::PreRasterization, key, stages, layouts.pre_rasterization), key, stages, native,
+	    LibraryPartKey(PipelineLibraryPart::PreRasterization, key, stages, layouts.pre_rasterization), key, stages, native,
 	    layouts.pre_rasterization, false, Origin::Ahead);
 	BuildIfQueued(fragment_shader);
 	BuildIfQueued(pre_rasterization);

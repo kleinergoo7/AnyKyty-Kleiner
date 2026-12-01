@@ -134,6 +134,10 @@ enum class Counter : uint8_t {
 	LabelsReleasedData,
 	LabelsReleasedClock,
 	ComputeCompileDefects,
+	HostImportQueries,
+	HostImportRequestedBytes,
+	HostImportFallbacks,
+	HostImportFallbackBytes,
 	Count
 };
 

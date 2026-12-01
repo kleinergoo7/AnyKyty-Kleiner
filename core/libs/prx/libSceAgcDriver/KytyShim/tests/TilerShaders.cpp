@@ -1,3 +1,4 @@
+#include "TestVulkanDevice.h"
 #include "gpu_tiler_shaders/gpu_tiler_color_clear_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_color_transform_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_demote_d16_spv.h"
@@ -297,13 +298,15 @@ int RunGpuChecks() {
 	} instance_guard {instance};
 
 	const auto devices = instance.enumeratePhysicalDevices();
-	if (devices.result != vk::Result::eSuccess || devices.value.empty()) {
+	if (devices.result != vk::Result::eSuccess) {
 		return NoDevice("no Vulkan physical device");
 	}
+	const auto selected = KytyShimTests::SelectPhysicalDevicesForFixture(devices.value);
+	if (selected.empty()) return NoDevice("no Vulkan physical device");
 
 	vk::PhysicalDevice chosen      = nullptr;
 	uint32_t           queue_index = UINT32_MAX;
-	for (const auto physical : devices.value) {
+	for (const auto physical : selected) {
 		const auto props = physical.getProperties();
 		if (props.apiVersion < VULKAN_TARGET_API_VERSION) continue;
 

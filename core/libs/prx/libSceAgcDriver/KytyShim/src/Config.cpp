@@ -8,6 +8,7 @@
 #include "common/logging/log.h"
 #include "common/runtimeSwitches.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <magic_enum.hpp>
@@ -23,6 +24,16 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace KytyShim {
 namespace {
@@ -215,17 +226,84 @@ NativeRt::DeviceSupport QueryDeviceSupport(vk::PhysicalDevice device) {
     return support;
 }
 
+void ConfigureDriverShaderDiskCache(bool persistentPipelineCache) {
+#ifdef _WIN32
+    const auto getEnv = [](const wchar_t* name) -> std::wstring {
+        const DWORD len = GetEnvironmentVariableW(name, nullptr, 0);
+        if (len == 0) return {};
+        std::wstring value(len, L'\0');
+        const DWORD copied = GetEnvironmentVariableW(name, value.data(), len);
+        if (copied == 0 || copied >= len) return {};
+        value.resize(copied);
+        return value;
+    };
+    const auto diskCacheEnabledW = getEnv(L"__GL_SHADER_DISK_CACHE");
+    const auto customPathW = getEnv(L"__GL_SHADER_DISK_CACHE_PATH");
+    const char* diskCacheEnabledEnv = diskCacheEnabledW == L"0" ? "0" : std::getenv("__GL_SHADER_DISK_CACHE");
+    const char* customPathEnv = customPathW.empty() ? std::getenv("__GL_SHADER_DISK_CACHE_PATH") : "1";
+    if (!ShouldIsolateDriverShaderDiskCache(Config::ShaderCacheEnabled(), Config::GraphicsDebugDumpEnabled(),
+                                            persistentPipelineCache, diskCacheEnabledEnv, customPathEnv)) {
+        return;
+    }
+    std::error_code ec;
+    const auto dir = std::filesystem::absolute(
+        Libs::Graphics::PipelineCacheDirectory() / std::filesystem::path(kDriverShaderDiskCacheSubdir), ec);
+    if (ec || dir.empty()) return;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return;
+    const auto toWide = [](std::string_view text) { return std::wstring(text.begin(), text.end()); };
+    const auto setIfUnset = [&](const wchar_t* name, const wchar_t* value) {
+        if (!getEnv(name).empty()) return;
+        if (SetEnvironmentVariableW(name, value) != 0) {
+            (void)_wputenv_s(name, value);
+        }
+    };
+    const auto appNameW = toWide(kDriverShaderDiskCacheAppName);
+    const auto sizeBytesW = toWide(kDriverShaderDiskCacheSizeBytes);
+    const auto skipCleanupW = toWide(kDriverShaderDiskCacheSkipCleanup);
+    setIfUnset(L"__GL_SHADER_DISK_CACHE_PATH", dir.c_str());
+    setIfUnset(L"__GL_SHADER_DISK_CACHE_APP_NAME", appNameW.c_str());
+    setIfUnset(L"__GL_SHADER_DISK_CACHE_SIZE", sizeBytesW.c_str());
+    setIfUnset(L"__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", skipCleanupW.c_str());
+#else
+    if (!ShouldIsolateDriverShaderDiskCache(Config::ShaderCacheEnabled(), Config::GraphicsDebugDumpEnabled(),
+                                            persistentPipelineCache, std::getenv("__GL_SHADER_DISK_CACHE"),
+                                            std::getenv("__GL_SHADER_DISK_CACHE_PATH"))) {
+        return;
+    }
+    std::error_code ec;
+    const auto dir = std::filesystem::absolute(
+        Libs::Graphics::PipelineCacheDirectory() / std::filesystem::path(kDriverShaderDiskCacheSubdir), ec);
+    if (ec || dir.empty()) return;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return;
+    const auto setIfUnset = [](const char* name, const char* value) {
+        if (const char* current = std::getenv(name); current != nullptr && *current != '\0') return;
+        (void)setenv(name, value, 1);
+    };
+    const auto dirStr = dir.string();
+    const std::string appName(kDriverShaderDiskCacheAppName);
+    const std::string sizeBytes(kDriverShaderDiskCacheSizeBytes);
+    const std::string skipCleanup(kDriverShaderDiskCacheSkipCleanup);
+    setIfUnset("__GL_SHADER_DISK_CACHE_PATH", dirStr.c_str());
+    setIfUnset("__GL_SHADER_DISK_CACHE_APP_NAME", appName.c_str());
+    setIfUnset("__GL_SHADER_DISK_CACHE_SIZE", sizeBytes.c_str());
+    setIfUnset("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", skipCleanup.c_str());
+#endif
 }
 
-void StartRuntime() {
+}
+
+void StartRuntime(bool persistentPipelineCache) {
     static std::once_flag started;
-    std::call_once(started, [] {
+    std::call_once(started, [persistentPipelineCache] {
         std::string applied;
         const auto options = OptionsFromEnvironment(applied);
         Common::Ab::Start();
         Config::Initialize();
         Config::Load(options);
         Log::Initialize();
+        ConfigureDriverShaderDiskCache(persistentPipelineCache);
         std::fprintf(stderr, "[kyty] runtime started, settings: %s\n", applied.empty() ? "Kyty's defaults" : applied.c_str());
     });
 }

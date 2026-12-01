@@ -101,6 +101,12 @@ private:
 		bool operator==(const Key&) const = default;
 	};
 
+	struct KeyProfiles {
+		uint32_t base          = 0;
+		uint32_t skip_degamma  = 0;
+		uint32_t depth_compare = 0;
+	};
+
 	struct KeyHash {
 		size_t operator()(const Key& key) const noexcept;
 	};
@@ -150,18 +156,20 @@ private:
 		std::vector<uint32_t> table_profiles;
 		Key      key;
 		ImageId  image;
-		uint64_t serial     = 0;
-		uint32_t kind       = 0;
-		uint32_t refs       = 0;
-		uint32_t born       = 0;
-		uint32_t since      = 0;
-		uint32_t generation = 0;
-		State    state      = State::Live;
-		bool     table      = false;
-		bool     hashed     = false;
-		bool     freed      = false;
-		bool     evicting   = false;
-		bool     parked     = false;
+		uint64_t serial      = 0;
+		uint32_t kind        = 0;
+		uint32_t refs        = 0;
+		uint32_t born        = 0;
+		uint32_t since       = 0;
+		uint32_t generation  = 0;
+		State    state       = State::Live;
+		bool     table       = false;
+		bool     speculative = false;
+		bool     hashed      = false;
+		bool     freed       = false;
+		bool     evicting    = false;
+		bool     parked      = false;
+		bool     dcc_settled = false;
 	};
 
 	struct Candidate {
@@ -183,6 +191,7 @@ private:
 	struct DccEntry {
 		Discovery               last;
 		TextureCache::ImageDesc desc;
+		uint64_t                clear_memo = 0;
 	};
 
 	struct Readback {
@@ -306,6 +315,20 @@ private:
 		uint32_t reported        = 0;
 	};
 
+	struct RebindStats {
+		uint64_t rebinds           = 0;
+		uint64_t changes           = 0;
+		uint64_t away_pending      = 0;
+		uint64_t pending           = 0;
+		uint64_t writes            = 0;
+		uint64_t dcc_settled_skips = 0;
+		uint64_t dcc_settled_scans = 0;
+		uint64_t dcc_active_checks = 0;
+		uint64_t held_skips        = 0;
+		uint64_t held_scans        = 0;
+		uint64_t window_ns         = 0;
+	};
+
 	struct CheckStats {
 		uint64_t views      = 0;
 		uint64_t slots      = 0;
@@ -316,6 +339,9 @@ private:
 		uint32_t reported   = 0;
 	};
 
+	[[nodiscard]] static ShaderRecompiler::IR::ImageResource TableProfile(
+	    const ShaderRecompiler::IR::ImageResource& root);
+	[[nodiscard]] uint32_t KeyProfileFor(uint32_t profile, const ImageHeapSlots::KeyWordArray& words) const;
 	uint32_t Profile(const ShaderRecompiler::IR::ImageResource& root, bool table, bool bounded = false);
 	Shape&   FindShape(uint64_t step, uint64_t first, uint32_t profile, std::span<const uint32_t> fixed = {});
 	Shape&   ListShape(uint32_t profile, std::span<const uint32_t> fixed = {});
@@ -333,17 +359,32 @@ private:
 	void     AppendJobs(View& view);
 	void     AdvanceSweep();
 	uint32_t InternList(Shape& shape, uint32_t kind, const Key& key);
-	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve);
+	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative);
 	bool     Arm(Shape& shape, uint32_t kind, const DescriptorValue& value, uint32_t limit, uint32_t& arm);
 	void     Hash(uint32_t index);
+	bool     PublishProfile(uint32_t index, uint32_t profile);
 	void     Settle(uint32_t index);
 	void     Free(uint32_t index);
 	void     Forget(uint32_t index);
 	void     UnpinImage(uint32_t index);
+	struct RangeEpochCache {
+		uint64_t img_from  = 0;
+		uint64_t img_to    = 0;
+		bool     img_valid = false;
+		bool     img_known = false;
+		uint64_t bak_from  = 0;
+		uint64_t bak_to    = 0;
+		bool     bak_valid = false;
+		bool     bak_known = false;
+	};
 	Discovery RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc, ImageId image,
 	                   uint64_t mappings, uint64_t backing);
-	bool     RangeUnchanged(Discovery& last);
-	bool     ReuseDcc(DccEntry& entry);
+	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
+	bool     ReuseDcc(DccEntry& entry, bool& settled, RangeEpochCache* epoch_cache = nullptr);
+	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
+	void               RebuildDccSettledBounds() noexcept;
+	void               RebuildHeldBounds() noexcept;
+	void               LogRebindStats();
 	void     Invalidate(uint32_t profile);
 	bool     SelectTableListVictims(const ListKey& keep, size_t slots, std::vector<ListKey>& victims);
 	void     Assign(List& list, size_t slot, uint32_t entry);
@@ -385,7 +426,7 @@ private:
 	Ring&    CurrentRing();
 	void     Snapshot(CommandBuffer& buffer, std::unique_ptr<Buffer>& target);
 	bool     StepSweep();
-	void     PurgeDirectory();
+	void     PurgeDirectory(bool force = false);
 	void     RecordChecks(CommandBuffer& buffer);
 	void     FinishChecks();
 	void     CollectAt(std::chrono::steady_clock::time_point now);
@@ -418,7 +459,7 @@ private:
 	std::vector<ShaderRecompiler::IR::ImageResource>                    m_profiles;
 	std::vector<bool>                                                   m_table_profiles;
 	std::vector<bool>                                                   m_bounded_profiles;
-	std::vector<uint32_t>                                               m_key_profiles;
+	std::vector<KeyProfiles>                                            m_key_profiles;
 	std::vector<Element>                                                m_elements;
 	std::vector<std::vector<Use>>                                       m_uses;
 	std::vector<uint32_t>                                               m_marked;
@@ -432,10 +473,29 @@ private:
 	std::vector<uint32_t>                                               m_released;
 	std::vector<Discovery>                                              m_held;
 	std::vector<uint32_t>                                               m_declined;
-	std::vector<DccEntry>                                               m_dcc;
+	std::vector<DccEntry>                                               m_dcc_active;
+	std::vector<DccEntry>                                               m_dcc_settled;
+	std::vector<std::pair<uint64_t, uint64_t>>                          m_image_set_changes;
+	std::vector<std::pair<uint64_t, uint64_t>>                          m_cached_backing_changes;
+	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
+	bool                                                                m_dcc_settled_dirty         = false;
+	uint64_t                                                            m_dcc_settled_image_epoch   = 0;
+	uint64_t                                                            m_dcc_settled_mapping_epoch = 0;
+	uint64_t                                                            m_dcc_settled_backing_epoch = 0;
+	uint64_t                                                            m_dcc_settled_clear_epoch   = 0;
+	uint64_t                                                            m_dcc_settled_meta_epoch    = 0;
+	uint64_t                                                            m_dcc_settled_gc_tick       = 0;
+	GuestPageFilter                                                     m_dcc_settled_filter;
 	std::vector<uint32_t>                                               m_requeue;
 	std::vector<std::pair<uint64_t, ImageId>>                           m_away;
-	uint64_t                                                            m_held_serial = 0;
+	uint64_t                                                            m_held_serial         = 0;
+	uint64_t                                                            m_held_image_epoch    = 0;
+	uint64_t                                                            m_held_mapping_epoch  = 0;
+	uint64_t                                                            m_held_backing_epoch  = 0;
+	bool                                                                m_held_dirty          = false;
+	bool                                                                m_held_has_unsoled    = false;
+	GuestPageFilter                                                     m_held_filter;
+	RebindStats                                                         m_rebind_stats;
 	std::unordered_map<uint64_t, std::vector<uint32_t>>                 m_by_serial;
 	std::vector<uint32_t>                                               m_changed;
 	bool                                                                m_verify_discovery = false;

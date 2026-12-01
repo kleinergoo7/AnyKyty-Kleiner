@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
 
+#include "common/hostStats.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
@@ -11,6 +12,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/presentation/precompileNotice.h"
 #include "graphics/presentation/window.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <fmt/format.h>
 #include <xxhash.h>
@@ -223,9 +225,10 @@ void ShowPrecompileNotice(const PrecompileNotice&) {}
 void HidePrecompileNotice() {}
 void ShowManifestProgress(const ManifestProgress&) {}
 void HideManifestProgress() {}
+bool ManifestProgressVisible() noexcept { return false; }
 
 struct PipelineCacheTestAccess {
-	static PipelineCache::ManifestBacklog Backlog(const PipelineCache& cache) { return cache.GetManifestBacklog(); }
+	static PipelineCache::ManifestBacklog Backlog(const PipelineCache& cache) { return cache.GetManifestBacklog(true); }
 	static void Progress(PipelineCache& cache) { cache.ManifestProgress(true); }
 	static std::vector<const ShaderModule*> ComputeModules(PipelineCache& cache, bool requested_only) {
 		std::vector<const ShaderModule*> modules;
@@ -258,6 +261,22 @@ using namespace Libs::Graphics;
 struct NoImageHeap final: ShaderRecompiler::IR::ImageHeapSource {
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override { return false; }
 };
+
+template <typename Backlog>
+void ReportProgress(unsigned second, const Backlog& backlog, const Common::HostStats& stats) {
+	const auto row = fmt::format(
+	    "precook-progress {{\"seconds\":{},\"compute\":[{},{}],\"graphics\":[{},{}],\"pipelines\":[{},{}],"
+	    "\"queued\":{},\"running\":{},\"workers\":{},\"scanning\":{},\"memory_paused\":{},\"failures\":{},"
+	    "\"system_cores\":{},\"system_cpu\":{:.1f},\"process_cpu\":{:.1f},\"ram_total\":{},\"ram_free\":{},\"process_ram\":{}}}\n",
+	    second, backlog.compute_done, backlog.compute_total,
+	    backlog.modules_done - std::min(backlog.modules_done, backlog.compute_done),
+	    backlog.modules_total - backlog.compute_total, backlog.pipelines_done, backlog.pipelines_total,
+	    static_cast<uint64_t>(backlog.modules) + backlog.pipelines, backlog.running, backlog.threads,
+	    backlog.scanning, backlog.memory_paused, backlog.failures,
+	    stats.logical_cores, stats.system_cpu_percent.value_or(0), stats.process_cpu_percent.value_or(0),
+	    stats.system_memory_total.value_or(0), stats.system_free.value_or(0), stats.process_memory.value_or(0));
+	std::fputs(row.c_str(), stderr);
+}
 
 bool HasComputeProbeInputs() {
 	const auto directory = std::filesystem::path("_PipelineCache");
@@ -536,9 +555,14 @@ int main(int argc, char** argv) {
 	}
 	GraphicContext graphics;
 	std::string error;
-	if (!CreateHeadlessVulkan(graphics, nullptr, error)) {
+	if (!CreatePrecacheVulkan(graphics, error)) {
 		std::fprintf(stderr, "kyty_precache: %s\n", error.c_str());
 		return 3;
+	}
+	const char* rebuild_vulkan = std::getenv("KYTY_PRECACHE_REBUILD_VULKAN");
+	graphics.precache_rebuild_vulkan = rebuild_vulkan != nullptr && std::string_view(rebuild_vulkan) == "1";
+	if (graphics.precache_rebuild_vulkan) {
+		std::fputs("kyty_precache: populating the explicit Vulkan cache through pipeline creation\n", stderr);
 	}
 	const auto& properties = graphics.GetPhysicalDeviceProperties();
 	const auto signature = DeviceSignature(properties);
@@ -576,6 +600,7 @@ int main(int argc, char** argv) {
 	}
 	std::fprintf(stderr, "kyty_precache: GPU %s, store %s\n", properties.deviceName.data(), shader_store.string().c_str());
 	std::fprintf(stderr, "kyty_precache: manifest workers=%u compute driver limit=%u\n", workers, g_jobs_limit);
+	ShaderRecompiler::IR::SetComputeIndirectFloors(256, 8);
 	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
 	NoImageHeap heap;
 	bool drained = false;
@@ -591,6 +616,7 @@ int main(int argc, char** argv) {
 		                    g_jobs_limit, workers, PipelineRetention::ReleaseSaved);
 		std::fprintf(stderr, "kyty_precache: WarmUp done after %.1f s\n",
 		             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+		Common::HostStatsSampler stats;
 		uint32_t idle = 0;
 		bool draining = false;
 		for (int second = 0; ; second++) {
@@ -601,6 +627,7 @@ int main(int argc, char** argv) {
 			}
 			const auto backlog = PipelineCacheTestAccess::Backlog(cache);
 			const bool empty = backlog.modules == 0 && backlog.pipelines == 0 && backlog.running == 0 && !backlog.scanning;
+			ReportProgress(static_cast<unsigned>(second), backlog, stats.Sample());
 			if (second % 5 == 0 || empty || draining) {
 				std::fprintf(stderr,
 				             "kyty_precache: %d s, modules en file %u (dont calculs %u), pipelines en file %u, en cours %u, scan %d, "

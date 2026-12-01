@@ -536,6 +536,19 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
                 control.log.find("\"unfinished\":0") != std::string::npos,
             "omitting the second variant did not expose its first-use pipeline miss", control);
 
+    const auto recooked = preparedReplay(tool, root, "one", "recooked", only_b, true);
+    const auto recooked_release = recooked.log.find("[kyty-startup] manifest_release");
+    const auto recooked_dispatch = recooked.log.find("[kyty-startup] first_dispatch");
+    require(recooked.completed && recooked.dump == control.dump && recooked.frame == control.frame &&
+                manifestCompute(recooked.log) == 2 && readyPipelineIds(recooked.log).size() == 1 &&
+                recooked_dispatch != std::string::npos && recooked_release < recooked_dispatch &&
+                recooked.log.find(BuildLine, recooked_release) == std::string::npos &&
+                recooked.log.find("compute-sync") == std::string::npos &&
+                recooked.log.find("compute-wait") == std::string::npos &&
+                recooked.log.find("\"dispatches\":1.0") != std::string::npos &&
+                recooked.log.find("\"unfinished\":0") != std::string::npos,
+            "the observed variant was not recooked before its next first use", recooked);
+
     const auto refused_seed = preparedReplay(tool, root, "refused", "seed", only_a, false);
     require(refused_seed.completed && count(refused_seed.log, UnservedLine) == 0,
             "the seed of the refused variant did not complete", refused_seed);
@@ -601,7 +614,59 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
     } else {
         std::cout << "prepared replay files: " << root << '\n';
     }
-    std::cout << "kyty_shim_prepared_variant_first_use: ok (2 prepared native hits, 0 waits; omitted variant: 1 compute-sync miss)\n";
+    std::cout << "kyty_shim_prepared_variant_first_use: ok (2 prepared native hits, 0 waits; omitted variant: 1 compute-sync miss; "
+                 "recook: ready before first use, identical output, 0 waits)\n";
+    return 0;
+}
+
+int warmupRelease(const std::filesystem::path& tool, const std::filesystem::path& root) {
+    setVariable("KYTY_PIPELINE_MANIFEST", "0");
+    setVariable("KYTY_RECORD_PIPELINE_MANIFEST", "0");
+    setVariable("ANYPS5_NO_SHADER_CACHE", "0");
+    setVariable("KYTY_GENERIC_COMPUTE_VARIANT", "0");
+    setVariable("KYTY_SHADER_VARIANT_LOG", "1");
+    setVariable("KYTY_ASYNC_PIPELINES", "0");
+    setVariable("KYTY_GPU_PIPELINE", "0");
+    constexpr std::string_view Released = " compute pipelines released after filling the driver cache";
+    const auto require = [&](bool condition, const char* message, const Replay& result) {
+        if (condition) return;
+        std::cerr << "warm-up release replay files: " << root << '\n';
+        printTail(result.log);
+        throw std::runtime_error(message);
+    };
+    const auto run = [&](const char* phase) {
+        return preparedReplay(tool, root, "store", phase, PreparedDispatches, false, false);
+    };
+    const auto seed = run("seed");
+    if (!seed.completed) {
+        std::cerr << "warm-up release replay files: " << root << '\n';
+        printTail(seed.log);
+        if (vulkanUnavailable(seed)) return 77;
+        throw std::runtime_error("the shader-store seed replay did not complete");
+    }
+    require(std::filesystem::is_regular_file(root / "store" / "_PipelineCache" / "PREP00001.shaders") &&
+                seed.log.find(Released) == std::string::npos,
+            "the seed replay did not save a shader store, or released pipelines without one", seed);
+
+    const auto released = run("release");
+    require(released.completed && released.dump == seed.dump &&
+                released.log.find("Shader cache: loaded ") != std::string::npos &&
+                released.log.find("Shader cache: loaded 0 programs") == std::string::npos &&
+                released.log.find(Released) != std::string::npos,
+            "the warm replay did not release its warmed compute pipelines and give the same output", released);
+
+    setVariable("KYTY_PIPELINE_WARMUP_RELEASE", "0");
+    const auto kept = run("keep");
+    require(kept.completed && kept.dump == seed.dump && kept.log.find(Released) == std::string::npos,
+            "with KYTY_PIPELINE_WARMUP_RELEASE=0 the warm replay released pipelines or changed its output", kept);
+
+    if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
+        std::filesystem::remove_all(root);
+    } else {
+        std::cout << "warm-up release replay files: " << root << '\n';
+    }
+    std::cout << "kyty_shim_warmup_release: ok (warmed compute pipelines released and created again with the same "
+                 "output; kept with the setting off)\n";
     return 0;
 }
 
@@ -733,15 +798,21 @@ int main(int argc, char** argv) {
     try {
         if (argc == 4 && std::strcmp(argv[2], "--direct-captures") == 0) return directCaptures(argv[3]);
         if (argc != 2 && (argc != 3 || (std::strcmp(argv[2], "--prepared") != 0 &&
-                                          std::strcmp(argv[2], "--rt-stats-cache") != 0))) {
-            throw std::runtime_error("usage: kyty_shim_generic_compute_replay_tests <agc_frame_replay> [--prepared|--rt-stats-cache]");
+                                          std::strcmp(argv[2], "--rt-stats-cache") != 0 &&
+                                          std::strcmp(argv[2], "--warmup-release") != 0))) {
+            throw std::runtime_error("usage: kyty_shim_generic_compute_replay_tests <agc_frame_replay> "
+                                     "[--prepared|--rt-stats-cache|--warmup-release]");
         }
         const std::filesystem::path tool = argv[1];
         const auto root = std::filesystem::temp_directory_path() /
                           ("kyty-generic-compute-replay-" +
                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         std::filesystem::create_directories(root);
-        if (argc == 3) return std::strcmp(argv[2], "--prepared") == 0 ? prepared(tool, root) : rtStatsCache(tool, root);
+        if (argc == 3) {
+            if (std::strcmp(argv[2], "--prepared") == 0) return prepared(tool, root);
+            if (std::strcmp(argv[2], "--warmup-release") == 0) return warmupRelease(tool, root);
+            return rtStatsCache(tool, root);
+        }
         const bool vulkan_required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
         setVariable("KYTY_SHADER_VARIANT_LOG", "1");
         const auto expected = replay(tool, root, "specialized", "0");

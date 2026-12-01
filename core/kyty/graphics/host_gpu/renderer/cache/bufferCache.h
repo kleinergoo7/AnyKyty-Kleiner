@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
+#include "graphics/host_gpu/renderer/cache/gpuWriteEpochs.h"
 #include "graphics/host_gpu/renderer/cache/mirrorEviction.h"
 #include "graphics/host_gpu/renderer/cache/readbackPublication.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -140,8 +141,8 @@ public:
 	static void            LogWriteBlockSummary();
 	static void            NoteStagedCommandProcessorRead();
 	void CacheFaultedMemory(uint64_t vaddr, uint64_t size);
-	void RequestDeviceRange(uint64_t vaddr, uint64_t size);
-	void RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch);
+	void RequestDeviceRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested = nullptr);
+	uint64_t RequestUnimportedRanges(const RangeSet& mapped, uint64_t mapping_epoch, bool measure_expansion);
 	void RequestUnimportedRange(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t ImportGeneration();
 	void ImportGuestMemory(uint64_t vaddr, uint64_t size);
@@ -191,12 +192,18 @@ public:
 	[[nodiscard]] bool IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool NeverGpuWritten(uint64_t vaddr, uint64_t size) const noexcept;
 	[[nodiscard]] bool NoGpuBytesNow(uint64_t vaddr, uint64_t size) const noexcept;
+	struct ReadbackBulkStore {
+		uint64_t begin;
+		uint64_t size;
+	};
+	static ReadbackBulkStore ExchangeReadbackBulkStore(ReadbackBulkStore store) noexcept;
 	static void NoteReplayedRead();
 	static void AllowReplayAfterReadback(uint8_t load_size) noexcept;
 	static bool TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied) noexcept;
 	static void NoteReplayAfterReadback(bool replayed) noexcept;
 	void        WaitReadbackRelease();
 	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size);
+	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);
 	}
@@ -274,7 +281,10 @@ public:
 	bool ScatterUploadBatch(const CommandRecorder& native);
 	[[nodiscard]] uint64_t RegisterEpoch() const { return m_register_epoch; }
 	[[nodiscard]] bool HasKeptPages() const noexcept { return m_kept_pages; }
-	[[nodiscard]] uint64_t GpuWriteGeneration() const noexcept { return m_gpu_write_generation; }
+	[[nodiscard]] uint64_t GpuWriteGeneration() const noexcept { return m_gpu_write_epochs.Generation(); }
+	[[nodiscard]] bool GpuUnwrittenSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const noexcept {
+		return m_gpu_write_epochs.UnwrittenSince(epoch, vaddr, size) || NeverGpuWritten(vaddr, size);
+	}
 	[[nodiscard]] uint64_t CpuDirtyEpoch(uint64_t vaddr, uint64_t size) const {
 		uint64_t epoch = 0;
 		for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size;
@@ -335,7 +345,7 @@ private:
 	                                                                   bool       is_texel_buffer,
 	                                                                   ObtainFrom from = ObtainFrom::Any,
 	                                                                   HeapWriteSource writer = HeapWriteSource::Immediate);
-	void                   RequestRange(uint64_t vaddr, uint64_t size);
+	void                   RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested = nullptr);
 	void                   SetResident(uint64_t begin, uint64_t end, bool resident);
 	void                   NoteBlockRegions(uint64_t begin, uint64_t end, bool insert);
 	[[nodiscard]] bool     Holds(uint64_t vaddr, uint64_t size) const noexcept { return m_guest_mirror->Owned(vaddr, size); }
@@ -360,13 +370,26 @@ private:
 	void RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffer source);
 	void SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t>> ranges);
 	[[nodiscard]] bool SynchronizeRangeFromImage(uint64_t vaddr, uint64_t size);
+	struct ReadbackTrace;
+	struct ReadbackCopyBytes {
+		uint64_t requested = 0;
+		uint64_t read_ahead = 0;
+		uint64_t followers = 0;
+		uint64_t bulk_store = 0;
+	};
+	void AccumulateReadbackCopies(ReadbackCopyBytes& bytes, uint64_t address, uint64_t size,
+	                              uint64_t decoded_load_bytes, std::span<const vk::BufferCopy> copies,
+	                              bool follower, ReadbackBulkStore bulk_store = {0, 0}) const;
+	void RecordReadbackTraceState(ReadbackTrace& trace, uint64_t address, uint64_t size);
 	template <bool async>
-	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace = nullptr);
 	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t ReadAheadSize(uint64_t vaddr, uint64_t size) const;
 	void ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault);
 	void ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault, bool command_processor);
 	[[nodiscard]] uint64_t InFlightReadbackTick(uint64_t begin, uint64_t end) const;
+	[[nodiscard]] uint64_t FindInFlightReadback(uint64_t begin, uint64_t end,
+	                                            std::vector<ReadbackPublication::Ticket>& publications) const;
 	void ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
 	                     uint64_t tick, bool is_write);
 	struct CopyFeedback;
@@ -380,7 +403,6 @@ private:
 	void CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vector<vk::BufferCopy>& copies,
 	                           uint64_t& total_size);
 	struct ReadbackQueueRead;
-	struct ReadbackTrace;
 	[[nodiscard]] bool StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t pages_begin,
 	                                          uint64_t pages_end, ReadbackQueueRead& read, bool followers);
 	struct GuestReadPage {
@@ -395,8 +417,11 @@ private:
 	void FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace* trace, uint64_t fault, uint8_t load_size);
 	void WaitReadbackQueueCopies();
 	void DrainHostCopies();
+	void WriteStreamLabel(uint64_t address, const void* data, uint64_t size);
 	void WriteWaitLabel(uint64_t address, uint32_t value);
+	void InvalidateGpuOrderedLabels(uint64_t vaddr, uint64_t size);
 	void NoteWrite(uint64_t vaddr, uint64_t size, HeapWriteSource writer = HeapWriteSource::Immediate) {
+		InvalidateGpuOrderedLabels(vaddr, size);
 		if (!m_wait_labels.empty()) {
 			m_wait_labels.erase(m_wait_labels.lower_bound(vaddr & ~uint64_t {3}),
 			                    m_wait_labels.lower_bound(vaddr + size));
@@ -491,14 +516,15 @@ private:
 	std::array<std::atomic<uint64_t>, StaleRingSize * 2> m_stale_ring {};
 	std::atomic<uint32_t>                             m_stale_ring_next {0};
 	MemoryTracker                                     m_memory_tracker;
-	uint64_t                                           m_gpu_write_generation = 0;
+	GpuWriteEpochTracker                              m_gpu_write_epochs {TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE, TRACKER_REGION_SIZE};
 	uint64_t                                          m_readback_count = 0;
 	WriteTicks                                        m_write_ticks;
 	std::vector<std::pair<uint64_t, uint64_t>>        m_pending_writes;
 	struct InFlightReadback {
-		uint64_t begin = 0;
-		uint64_t end   = 0;
-		uint64_t tick  = 0;
+		uint64_t                    begin = 0;
+		uint64_t                    end   = 0;
+		uint64_t                    tick  = 0;
+		ReadbackPublication::Ticket publication;
 	};
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
 	uint64_t                                          m_device_address_tick    = 0;
@@ -517,7 +543,7 @@ private:
 		ReadbackPublication publication;
 		std::atomic<bool> busy {false};
 	};
-	std::array<ReadbackQueueSlot, 4> m_readback_slots;
+	std::array<ReadbackQueueSlot, 12> m_readback_slots;
 	struct ReadbackQueueRead {
 		ReadbackQueueSlot*                 slot = nullptr;
 		std::vector<vk::BufferCopy>        copies;
@@ -644,6 +670,7 @@ private:
 	uint32_t m_device_sync_pass = 0;
 	uint32_t m_device_full_pass = 0;
 	bool     m_kept_pages       = false;
+	bool     m_windows_transient_uploads = false;
 };
 
 }

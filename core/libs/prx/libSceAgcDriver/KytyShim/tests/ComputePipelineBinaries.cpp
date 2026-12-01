@@ -3,12 +3,14 @@
 
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/pipeline/binaryCaptureGate.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
 
 #include <spirv-tools/libspirv.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -259,6 +261,92 @@ vk::Result Create(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, c
 	return CreateComputePipeline(graphics, pipeline, module, nullptr, mode);
 }
 
+struct ApplicationCacheCreateProbe {
+	inline static ApplicationCacheCreateProbe* active = nullptr;
+	PFN_vkCreateComputePipelines               previous = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
+	vk::PipelineCache                          expected;
+	uint32_t                                   calls = 0;
+	bool                                       direct = true;
+
+	explicit ApplicationCacheCreateProbe(vk::PipelineCache cache): expected(cache) {
+		active = this;
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = Observe;
+	}
+	~ApplicationCacheCreateProbe() {
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = previous;
+		active = nullptr;
+	}
+
+	static VKAPI_ATTR VkResult VKAPI_CALL Observe(VkDevice device, VkPipelineCache cache, uint32_t count,
+	                                             const VkComputePipelineCreateInfo* infos,
+	                                             const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
+		auto& probe = *active;
+		probe.calls += count;
+		probe.direct &= cache == static_cast<VkPipelineCache>(probe.expected);
+		for (uint32_t i = 0; i < count; ++i) {
+			VkPipelineCreateFlags2KHR flags = infos[i].flags;
+			for (auto* next = static_cast<const VkBaseInStructure*>(infos[i].pNext); next; next = next->pNext) {
+				if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR) {
+					flags = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(next)->flags;
+				}
+				probe.direct &= next->sType != VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR;
+			}
+			probe.direct &= (flags & (VK_PIPELINE_CREATE_2_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT_KHR |
+			                          VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR)) == 0;
+		}
+		return probe.previous(device, cache, count, infos, allocator, pipelines);
+	}
+};
+
+void RebuildApplicationCache(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module,
+                             const fs::path& existing_binary) {
+	const auto saved_binary = ReadFile(existing_binary);
+	const auto saved_time = fs::last_write_time(existing_binary);
+	const vk::PipelineCacheCreateInfo empty {};
+	vk::PipelineCache application_cache;
+	Require(graphics.device.createPipelineCache(&empty, nullptr, &application_cache) == vk::Result::eSuccess,
+	        "could not create the application pipeline cache");
+
+	graphics.precache_rebuild_vulkan = true;
+	PipelineCache::Pipeline pipeline;
+	{
+		ApplicationCacheCreateProbe probe(application_cache);
+		Check(!FindComputePipeline(graphics, pipeline, module, application_cache),
+		      "rebuild mode accepted a lookup while a compute sidecar was present");
+		Destroy(graphics, pipeline);
+		Check(probe.calls == 0, "rebuild mode probed Vulkan instead of taking the application-cache fill path");
+		Require(CreateComputePipeline(graphics, pipeline, module, application_cache, ComputePipelineCacheMode::Full) ==
+		            vk::Result::eSuccess,
+		        "the large pipeline did not build into the application cache");
+		Check(probe.calls == 1 && probe.direct, "the rebuild did not issue exactly one direct application-cache create");
+	}
+	Check(dispatcher.Run(pipeline, 43u) == Expected(43u, BigSteps), "the rebuilt pipeline computes a wrong value");
+	Destroy(graphics, pipeline);
+	graphics.precache_rebuild_vulkan = false;
+	Check(ReadFile(existing_binary) == saved_binary && fs::last_write_time(existing_binary) == saved_time,
+	      "the application-cache rebuild rewrote the compute sidecar");
+
+	if (graphics.pipeline_cache_lookup_enabled && graphics.pipeline_binary_internal_cache_disabled) {
+		size_t size = 0;
+		Require(graphics.device.getPipelineCacheData(application_cache, &size, nullptr) == vk::Result::eSuccess && size != 0,
+		        "could not size the rebuilt application cache");
+		std::vector<uint8_t> data(size);
+		Require(graphics.device.getPipelineCacheData(application_cache, &size, data.data()) == vk::Result::eSuccess,
+		        "could not serialize the rebuilt application cache");
+		vk::PipelineCache restored;
+		const vk::PipelineCacheCreateInfo populated {.initialDataSize = size, .pInitialData = data.data()};
+		Require(graphics.device.createPipelineCache(&populated, nullptr, &restored) == vk::Result::eSuccess,
+		        "could not reload the rebuilt application cache");
+		graphics.compute_pipeline_binaries = false;
+		Check(FindComputePipeline(graphics, pipeline, module, restored),
+		      "the serialized application cache could not restore the exact compute pipeline without compilation");
+		Destroy(graphics, pipeline);
+		graphics.compute_pipeline_binaries = true;
+		graphics.device.destroyPipelineCache(restored, nullptr);
+	}
+	graphics.device.destroyPipelineCache(application_cache, nullptr);
+}
+
 void RefusedFile(GraphicContext& graphics, Dispatcher& dispatcher, const ShaderModule& module, const fs::path& path,
                  const std::vector<char>& bytes, const std::string& what, uint32_t seed) {
 	WriteFile(path, bytes);
@@ -290,7 +378,90 @@ int RunFallbackOnly(GraphicContext& graphics, Dispatcher& dispatcher, const Shad
 	return 0;
 }
 
+void TestBinaryCaptureGate() {
+	BinaryCaptureGate<1> gate;
+	const fs::path       first  = "a.bin";
+	const fs::path       second = "b.bin";
+	const fs::path       third  = "c.bin";
+
+	{
+		auto lease_first = gate.AcquireCapture(first);
+		Check(lease_first.Generation() == 0, "fresh capture generation is not 0");
+		Check(!lease_first.WaitedPublished(), "uncontended capture reported waited_published");
+
+		std::atomic<bool>     other_finished {false};
+		std::atomic<uint64_t> first_generation {UINT64_MAX};
+		std::atomic<uint64_t> second_generation {UINT64_MAX};
+		std::thread           lookup_thread([&] {
+			first_generation.store(gate.Generation(first), std::memory_order_relaxed);
+			second_generation.store(gate.Generation(second), std::memory_order_relaxed);
+			auto lease_second = gate.AcquireCapture(second);
+			Check(lease_second.Generation() == 0, "unrelated path saw wrong initial generation");
+			Check(!lease_second.WaitedPublished(), "unrelated path blocked on collided stripe");
+			lease_second.Finish(true);
+			other_finished.store(true, std::memory_order_release);
+		});
+		lookup_thread.join();
+		Check(other_finished.load(std::memory_order_acquire),
+		      "unrelated path in the same stripe blocked during active capture");
+		Check(first_generation.load(std::memory_order_relaxed) == 0, "in-flight generation lookup changed prematurely");
+		Check(second_generation.load(std::memory_order_relaxed) == 0, "unrelated path lookup returned nonzero generation");
+		Check(gate.Generation(second) == 1, "published unrelated path did not advance generation");
+
+		std::atomic<bool>     same_entered {false};
+		std::atomic<bool>     same_finished {false};
+		std::atomic<uint64_t> same_generation {0};
+		std::atomic<bool>     same_waited_published {false};
+		std::thread           same_path_thread([&] {
+			same_entered.store(true, std::memory_order_release);
+			auto waited_lease = gate.AcquireCapture(first);
+			same_generation.store(waited_lease.Generation(), std::memory_order_relaxed);
+			same_waited_published.store(waited_lease.WaitedPublished(), std::memory_order_relaxed);
+			waited_lease.Finish(false);
+			same_finished.store(true, std::memory_order_release);
+		});
+		while (!same_entered.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		Check(!same_finished.load(std::memory_order_acquire), "same path capture did not wait for active owner");
+		lease_first.Finish(true);
+		same_path_thread.join();
+		Check(same_finished.load(std::memory_order_acquire), "same path capture did not finish after owner released");
+		Check(same_waited_published.load(std::memory_order_relaxed), "same path waiter missed published update");
+		Check(same_generation.load(std::memory_order_relaxed) == 1, "same path waiter saw wrong generation");
+	}
+
+	{
+		auto                  lease_third = gate.AcquireCapture(third);
+		std::atomic<bool>     failed_entered {false};
+		std::atomic<bool>     failed_finished {false};
+		std::atomic<uint64_t> failed_generation {UINT64_MAX};
+		std::atomic<bool>     failed_waited_published {true};
+		std::thread           failed_waiter([&] {
+			failed_entered.store(true, std::memory_order_release);
+			auto next_lease = gate.AcquireCapture(third);
+			failed_generation.store(next_lease.Generation(), std::memory_order_relaxed);
+			failed_waited_published.store(next_lease.WaitedPublished(), std::memory_order_relaxed);
+			failed_finished.store(true, std::memory_order_release);
+		});
+		while (!failed_entered.load(std::memory_order_acquire)) {
+			std::this_thread::yield();
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		Check(!failed_finished.load(std::memory_order_acquire), "same path waiter did not block on failed capture owner");
+		lease_third.Finish(false);
+		failed_waiter.join();
+		Check(failed_finished.load(std::memory_order_acquire), "waiter stayed blocked after failed capture");
+		Check(!failed_waited_published.load(std::memory_order_relaxed),
+		      "failed capture falsely reported waited_published");
+		Check(failed_generation.load(std::memory_order_relaxed) == 0, "failed capture advanced generation");
+		Check(gate.Generation(third) == 0, "generation changed after failed capture");
+	}
+}
+
 int Run(GraphicContext& graphics) {
+	TestBinaryCaptureGate();
 	const auto directory = fs::temp_directory_path() / ("kyty-compute-binaries-" + std::to_string(
 	                                                        std::chrono::steady_clock::now().time_since_epoch().count()));
 	std::error_code error;
@@ -311,6 +482,15 @@ int Run(GraphicContext& graphics) {
 		if (!binaries) {
 			result = RunFallbackOnly(graphics, dispatcher, big, directory);
 		} else {
+			vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDevicePipelineBinaryPropertiesKHR> binary_props;
+			graphics.physical_device.getProperties2(&binary_props.get<vk::PhysicalDeviceProperties2>());
+			const auto& bp = binary_props.get<vk::PhysicalDevicePipelineBinaryPropertiesKHR>();
+			const bool expected_disable = bp.pipelineBinaryInternalCache == VK_TRUE &&
+			                              bp.pipelineBinaryInternalCacheControl == VK_TRUE &&
+			                              bp.pipelineBinaryPrefersInternalCache == VK_FALSE;
+			Check(graphics.pipeline_binary_internal_cache_disabled == expected_disable,
+			      "pipeline_binary_internal_cache_disabled does not match physical device properties");
+
 			PipelineCache::Pipeline pipeline;
 			const auto              compile_started = std::chrono::steady_clock::now();
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
@@ -331,17 +511,19 @@ int Run(GraphicContext& graphics) {
 			Check(dispatcher.Run(pipeline, 11u) == Expected(11u, BigSteps),
 			      "the restored pipeline computes a wrong value");
 			Destroy(graphics, pipeline);
+			RebuildApplicationCache(graphics, dispatcher, big, path);
 
 			const auto old_time = fs::file_time_type::clock::now() - std::chrono::hours(1);
 			fs::last_write_time(path, old_time);
+			const auto stored_time = fs::last_write_time(path);
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
 			      "a full creation with a valid binary failed");
 			Destroy(graphics, pipeline);
-			Check(fs::last_write_time(path) == old_time, "a full creation compiled although a valid binary exists");
+			Check(fs::last_write_time(path) == stored_time, "a full creation compiled although a valid binary exists");
 			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::KnownMiss) == vk::Result::eSuccess,
 			      "a creation for a known miss failed");
 			Destroy(graphics, pipeline);
-			Check(fs::last_write_time(path) != old_time, "a creation for a known miss read the binary instead of compiling");
+			Check(fs::last_write_time(path) != stored_time, "a creation for a known miss read the binary instead of compiling");
 
 			const auto valid = ReadFile(path);
 			Require(valid.size() > HeaderSize, "the binary file written again is empty or truncated");
@@ -404,6 +586,71 @@ int Run(GraphicContext& graphics) {
 			Check(dispatcher.Run(pipeline, 41u) == Expected(41u, BigSteps),
 			      "the pipeline restored after concurrent captures computes a wrong value");
 			Destroy(graphics, pipeline);
+
+			constexpr uint32_t BigStepsOther = BigSteps + 1;
+			const auto         other_code    = ChainShader(BigStepsOther);
+			ShaderModule       big2;
+			MakeModule(graphics, big2, other_code, 0x5102);
+			PipelineCache::Pipeline writer_pipeline;
+			vk::Result              writer_result = vk::Result::eErrorUnknown;
+			std::atomic<bool>       writer_done {false};
+			std::thread             writer([&] {
+				writer_result = Create(graphics, writer_pipeline, big2, ComputePipelineCacheMode::KnownMiss);
+				writer_done.store(true, std::memory_order_release);
+			});
+			size_t lookup_iterations = 0;
+			do {
+				PipelineCache::Pipeline restored_big;
+				const bool              restored = Restore(graphics, restored_big, big);
+				Check(restored, "cached lookup failed while another compute pipeline was capturing");
+				if (restored) {
+					Check(dispatcher.Run(restored_big, 47u) == Expected(47u, BigSteps),
+					      "cached lookup during concurrent capture computed a wrong value");
+					Destroy(graphics, restored_big);
+				}
+				if (++lookup_iterations >= 8u) {
+					std::this_thread::yield();
+				}
+			} while (!writer_done.load(std::memory_order_acquire) && lookup_iterations < 128u);
+			writer.join();
+			Check(writer_result == vk::Result::eSuccess,
+			      "uncached capture failed during concurrent cached lookups");
+			if (writer_result == vk::Result::eSuccess) {
+				Check(dispatcher.Run(writer_pipeline, 53u) == Expected(53u, BigStepsOther),
+				      "uncached pipeline captured during concurrent lookups computes a wrong value");
+			}
+			Destroy(graphics, writer_pipeline);
+			Check(Restore(graphics, pipeline, big2),
+			      "uncached pipeline captured during concurrent lookups is not restored");
+			Destroy(graphics, pipeline);
+			graphics.device.destroyShaderModule(big2.module, nullptr);
+			const auto after_concurrent_lookup = ListFiles(directory);
+			Check(after_concurrent_lookup.binaries == 3 && after_concurrent_lookup.temporary == 0,
+			      "concurrent lookup during capture left " +
+			          std::to_string(after_concurrent_lookup.binaries) + " binary files and " +
+			          std::to_string(after_concurrent_lookup.temporary) + " temporary files");
+
+#if defined(_WIN32)
+			constexpr size_t CacheDirectoryLength = 220;
+			Require(directory.native().size() + 1 < CacheDirectoryLength, "the temporary root is too long for the path test");
+			const auto long_directory =
+			    directory / std::string(CacheDirectoryLength - directory.native().size() - 1, 'a');
+			fs::create_directories(long_directory);
+			graphics.compute_pipeline_binary_directory = fs::proximate(long_directory, fs::current_path());
+			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+			      "creating a compute pipeline in the long cache directory failed");
+			Destroy(graphics, pipeline);
+			const auto long_files = ListFiles(long_directory);
+			Check(long_files.binaries == 1 && long_files.temporary == 0,
+			      "the long cache directory did not save exactly one binary with no temporary files");
+			const bool restored = Restore(graphics, pipeline, big);
+			Check(restored, "the compute pipeline binary in the long cache directory was not restored");
+			if (restored) {
+				Check(dispatcher.Run(pipeline, 43u) == Expected(43u, BigSteps),
+				      "the compute pipeline restored from the long cache directory computes a wrong value");
+			}
+			Destroy(graphics, pipeline);
+#endif
 
 			if (g_failures == 0) {
 				std::printf("%s: ok (%s, %u words, file %ju bytes, compile %.1f ms, restore %.1f ms)\n", Name,

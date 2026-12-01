@@ -93,6 +93,33 @@ void VideoWait() {
 	Check(wait.ReleaseReason(start + 900s) == "timed out", "progress cannot extend the maximum wait");
 }
 
+void SetVariable(const char* name, const char* value) {
+#if defined(_WIN32)
+	_putenv_s(name, value);
+#else
+	setenv(name, value, 1);
+#endif
+}
+
+void AdmissionSettings() {
+	constexpr const char* Name = "KYTY_ADMISSION_TEST_MB";
+	Check(ManifestAdmission::SettingMiB(Name) == 0, "an unset admission setting keeps the default");
+	SetVariable(Name, "3072");
+	Check(ManifestAdmission::SettingMiB(Name) == 3072 * ManifestAdmission::MiB, "an admission setting is read in MiB");
+	SetVariable(Name, "3072x");
+	Check(ManifestAdmission::SettingMiB(Name) == 0, "an admission setting that is not a whole number keeps the default");
+	SetVariable(Name, "-1");
+	Check(ManifestAdmission::SettingMiB(Name) == 0, "a negative admission setting keeps the default");
+	SetVariable(Name, "18446744073709551616");
+	Check(ManifestAdmission::SettingMiB(Name) == 0, "an out-of-range admission setting keeps the default");
+	SetVariable(Name, "8796093022208");
+	Check(ManifestAdmission::SettingMiB(Name) == 0, "an admission setting too large for the signed budget keeps the default");
+	SetVariable(Name, "17592186044416");
+	Check(ManifestAdmission::SettingMiB(Name) == 0, "an admission setting that overflows bytes keeps the default");
+	SetVariable(Name, "");
+	Check(ManifestAdmission::SettingMiB(Name) == 0, "an empty admission setting keeps the default");
+}
+
 void MemoryAdmission() {
 	constexpr uint64_t GiB = ManifestAdmission::GiB;
 	constexpr size_t   Words = 150'000;
@@ -147,11 +174,63 @@ void MemoryAdmission() {
 	Check(fitting.has_value(), "a lone waiting compilation resumes when its estimate fits");
 	admission.Finish(*fitting);
 
+	constexpr size_t Huge = 400'000'000;
+	admission.Sample(low + 35s, {.total = 32 * GiB, .available = 5 * GiB, .process = 4 * GiB, .busy_cpus = 0.0, .cpus = 32});
+	Check(admission.Estimate(Huge, true) > 5 * GiB, "the estimate of a huge compilation reaches its cap");
+	Check(!admission.Admit(low + 35s, Huge, true, first, low + 35s), "a capped estimate still waits for the lone delay");
+	const auto capped = admission.Admit(low + 66s, Huge, true, first, low + 35s);
+	Check(capped.has_value(), "a lone compilation whose estimate is only its cap runs after 30 s while the lone margin is free");
+	Check(!admission.Admit(low + 66s, Words, true, second, low + 66s), "and nothing joins it");
+	admission.Finish(*capped);
+	admission.Sample(low + 67s, {.total = 32 * GiB, .available = GiB, .process = 4 * GiB, .busy_cpus = 0.0, .cpus = 32});
+	Check(!admission.Admit(low + 98s, Huge, true, first, low + 67s), "a capped estimate does not run without the lone margin");
+	Check(!admission.AdmitForeground(low + 80s, Huge, true, first, low + 67s), "a compilation the title waits for waits for the lone delay too");
+	const auto waited_for = admission.AdmitForeground(low + 98s, Huge, true, first, low + 67s);
+	Check(waited_for.has_value(), "a compilation the title waits for runs alone after 30 s whatever memory is left");
+	Check(!admission.AdmitForeground(low + 98s, Words, true, second, low + 98s), "and nothing joins it");
+	admission.Finish(*waited_for);
+
 	admission.Sample(low + 40s, {.total = 60 * GiB, .available = 30 * GiB, .process = 4 * GiB, .busy_cpus = 0.0, .cpus = 32});
 	Check(admission.Admit(low + 40s, Words, true, second, low + 40s).has_value(), "work resumes when memory comes back");
 	admission.Close();
 	Check(!admission.Admit(low + 41s, 1, false, first, low + 41s) && admission.LastRefusal() == ManifestAdmission::Refusal::Closed,
 	      "a closed admission takes no new work");
+}
+
+void AwaitedDriverAdmission() {
+	constexpr size_t Words = 75'000;
+	const auto now = ManifestAdmission::Clock::time_point {};
+	const auto caller = std::this_thread::get_id();
+	const std::thread::id other;
+	ManifestAdmission admission(2, nullptr);
+	ManifestAdmissionSample sample {.total = 32 * ManifestAdmission::GiB, .process = ManifestAdmission::GiB, .cpus = 8};
+	sample.available = admission.Estimate(Words, true) + ManifestAdmission::AwaitedMargin;
+	admission.Sample(now, sample);
+	Check(!admission.AdmitAwaitedForeground(now, Words, caller, now), "startup retains its normal memory margin");
+	admission.SetPlaying(true);
+	Check(!admission.Admit(now, Words, true, caller, now), "the wake-up margin does not admit background compilation");
+	Check(!admission.AdmitForeground(now, Words, true, caller, now), "the wake-up margin does not admit speculative title work");
+	Check(!admission.AdmitPromoted(now, Words, true, caller, now), "the wake-up margin does not admit promoted startup work");
+	admission.NotePromotedWaiting(true);
+	Check(!admission.AdmitAwaitedForeground(now, Words, caller, now) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "an awaited draw respects a promoted job's priority");
+	admission.NotePromotedWaiting(false);
+
+	--sample.available;
+	admission.Sample(now, sample);
+	Check(!admission.AdmitAwaitedForeground(now, Words, caller, now), "an awaited draw retains 512 MiB after its estimate");
+	++sample.available;
+	admission.Sample(now, sample);
+	const auto ticket = admission.AdmitAwaitedForeground(now, Words, caller, now);
+	Check(ticket.has_value(), "a lone awaited draw with 512 MiB of headroom can compile immediately");
+	Check(!admission.AdmitAwaitedForeground(now, Words, other, now), "the lower margin cannot admit a second compilation");
+
+	const auto starved = now + ManifestAdmission::StarveWait;
+	Check(!admission.Admit(starved, Words, true, other, now) && admission.Reserved().has_value(),
+	      "background work can reserve room while the awaited draw is running");
+	admission.Finish(*ticket);
+	Check(!admission.AdmitAwaitedForeground(starved, Words, caller, starved), "an awaited draw respects an existing reservation");
 }
 
 void TitleJobsDoNotWaitForStartupJobs() {
@@ -275,6 +354,9 @@ void PromotedJobsKeepTheCap() {
 	Check(admission.PromotedWaiting() == 1, "the waiting promoted pipeline is counted");
 	Check(!admission.Admit(now, Small, true, id, now) && admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
 	      "background driver compilations wait while a promoted pipeline waits for the driver");
+	Check(!admission.AdmitForeground(now, Large, true, id, now) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "foreground driver compilations wait while a promoted pipeline waits for the driver");
 	const auto light = admission.Admit(now, 100'000, false, id, now);
 	Check(light.has_value(), "translations still run while a promoted pipeline waits for the driver");
 	running.push_back(*light);
@@ -287,6 +369,9 @@ void PromotedJobsKeepTheCap() {
 	const auto background = admission.Admit(now, Small, true, id, now);
 	Check(background.has_value(), "background driver compilations resume once the promoted pipeline started");
 	running.push_back(*background);
+	const auto foreground = admission.AdmitForeground(now, Small, true, id, now);
+	Check(foreground.has_value(), "foreground driver compilations resume once promoted waiting clears");
+	running.push_back(*foreground);
 	for (const auto ticket: running) admission.Finish(ticket);
 
 	ManifestAdmission waiting(2, nullptr);
@@ -302,6 +387,19 @@ void PromotedJobsKeepTheCap() {
 	waiting.Finish(*held);
 	waiting.Finish(*first);
 	Check(waiting.Running() == 0 && waiting.ForegroundRunning() == 0, "promoted and title jobs are counted together");
+
+	const auto starved = now + ManifestAdmission::StarveWait;
+	waiting.Sample(now, {.total = 32 * GiB, .available = 16 * GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	const auto light_job = waiting.Admit(now, Small, false, id, now);
+	Check(light_job.has_value(), "a translation is running when the foreground compile runs short of memory");
+	waiting.Sample(starved, {.total = 32 * GiB, .available = GiB, .process = GiB, .busy_cpus = 0.0, .cpus = 32});
+	Check(!waiting.AdmitForeground(starved, Large, true, id, now) && waiting.Reserved().has_value(),
+	      "a foreground compile can already have a memory reservation when a pipeline is promoted");
+	waiting.NotePromotedWaiting(true);
+	Check(!waiting.AdmitForeground(starved, Large, true, id, now) && !waiting.Reserved().has_value() &&
+	          waiting.LastRefusal() == ManifestAdmission::Refusal::Driver,
+	      "a foreground compile gives up its memory reservation while the promoted pipeline waits");
+	if (light_job) waiting.Finish(*light_job);
 }
 
 void LargeDriverJobsAreReserved() {
@@ -404,6 +502,16 @@ void CompileQueueKeepsLoadsAndTitleFirst() {
 	queue.Done();
 	const auto third = queue.Next(false, nobody);
 	Check(third && queue.Take(*third) == 3 && queue.Empty(), "the older compile job runs once a background place frees");
+	queue.Push(10);
+	queue.Push(20);
+	queue.Push(30);
+	const auto running_before = queue.Running();
+	Check(!queue.Steal([](int job) { return job == 99; }).has_value(), "stealing an absent job returns nothing");
+	const auto stolen = queue.Steal([](int job) { return job == 20; });
+	Check(stolen.has_value() && *stolen == 20 && queue.Running() == running_before && queue.Size() == 2u,
+	      "stealing removes the matching queued job without taking a worker slot");
+	Check(queue.Take(*queue.Front()) == 10 && queue.Take(*queue.Front()) == 30 && queue.Empty(),
+	      "remaining queued jobs stay in order after a steal");
 	queue.SetWorkers(4);
 	Check(queue.BackgroundLimit() == 3, "four workers keep one for driver cache loads");
 	queue.SetWorkers(2);
@@ -578,13 +686,15 @@ struct GrowthRun {
 	uint64_t measured_estimate = 0;
 };
 
-GrowthRun RunWithGrowth(uint64_t game_growth_per_tick, uint64_t real_per_job, int first_thread) {
+GrowthRun RunWithGrowth(uint64_t game_growth_per_tick, uint64_t real_per_job, int first_thread, bool playing = false) {
 	constexpr uint64_t GiB   = ManifestAdmission::GiB;
 	constexpr size_t   Words = 150'000;
-	constexpr int      Jobs  = 4;
+	const int          Jobs  = playing ? 2 : 4;
 	const auto         id    = std::this_thread::get_id();
 	ManifestAdmission  measured(16, SimulatedThreadBytes);
 	ManifestAdmission  blind(16, nullptr);
+	measured.SetPlaying(playing);
+	blind.SetPlaying(playing);
 	g_thread_bytes.clear();
 	uint64_t process = 20 * GiB;
 	auto     now     = ManifestAdmission::Clock::time_point {};
@@ -644,6 +754,19 @@ void CompilationGrowthStillLearned() {
 	const auto unmeasured = RunWithGrowth(0, Real, 0);
 	Check(unmeasured.measured_per_word == unmeasured.blind_per_word,
 	      "a job whose thread cannot be measured is learned from the process memory as before");
+}
+
+void PlayingGrowthIsNotLearnedWithoutThreadMeasure() {
+	constexpr uint64_t GiB  = ManifestAdmission::GiB;
+	constexpr uint64_t MiB  = ManifestAdmission::MiB;
+	constexpr uint64_t Real = 512 * MiB;
+	const double       prior = ManifestAdmission().BytesPerWord();
+	const auto before_play = RunWithGrowth(3 * GiB, Real, 0, false);
+	Check(before_play.blind_per_word > 8192.0, "before the title runs, unmeasured growth is learned from the process memory");
+	const auto playing = RunWithGrowth(3 * GiB, Real, 0, true);
+	Check(playing.blind_per_word == prior, "while the title runs, a job without a thread measure learns nothing");
+	const auto measured = RunWithGrowth(3 * GiB, Real, 101, true);
+	Check(measured.measured_per_word < 4096.0, "while the title runs, a measured job still learns what it took");
 }
 
 void LargeJobsDoNotStarve() {
@@ -761,7 +884,9 @@ int main() {
 	ManifestDiscovery();
 	ModuleScheduling();
 	VideoWait();
+	AdmissionSettings();
 	MemoryAdmission();
+	AwaitedDriverAdmission();
 	TitleJobsDoNotWaitForStartupJobs();
 	DriverCompilationsCappedWhileTitleRuns();
 	PromotedJobsKeepTheCap();
@@ -777,6 +902,7 @@ int main() {
 	GameGrowthIsNotLearned();
 	GuestGrowthDoesNotSpendReservations();
 	CompilationGrowthStillLearned();
+	PlayingGrowthIsNotLearnedWithoutThreadMeasure();
 	LargeJobsDoNotStarve();
 	GenericRefusalSkipsPipelines();
 	GenericProjectionsCoverMixedPairs();

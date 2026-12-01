@@ -371,18 +371,26 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 }
 
 static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
+	const auto& info = stage.module->info.info;
+	if (info.address_bases.empty() && info.user_address_bases.empty()) return;
 	const auto back = [&context](uint32_t low, uint32_t high) {
 		const auto base = low | uint64_t {high} << 32u;
+		if (base == 0) return;
 		for (uint64_t index = 0; index <= 2; ++index) {
-			const auto page = base + index * BufferCache::CACHING_PAGESIZE;
+			const auto offset = index * BufferCache::CACHING_PAGESIZE;
+			if (base > UINT64_MAX - offset) break;
+			const auto page = base + offset;
 			if (context.IsMapped(page, 1)) context.GetBufferCache().RequestDeviceRange(page, 1);
 		}
 	};
-	const auto& info = stage.module->info.info;
 	const auto& flat = stage.resources->flattened_srt;
 	const auto& user = stage.resources->user_data;
-	for (const auto [low, high]: info.address_bases) back(flat[low], flat[high]);
-	for (const auto [low, high]: info.user_address_bases) back(user[low], user[high]);
+	for (const auto [low, high]: info.address_bases) {
+		if (low < flat.size() && high < flat.size()) back(flat[low], flat[high]);
+	}
+	for (const auto [low, high]: info.user_address_bases) {
+		if (low < user.size() && high < user.size()) back(user[low], user[high]);
+	}
 }
 
 static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& stage,
@@ -393,7 +401,7 @@ static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& st
 	const auto& flat       = stage.resources->flattened_srt;
 	const auto [low, high] = program.info.ray_query_tlas;
 	const auto address =
-	    context.GetRayTracing()->Prepare(flat[low] | uint64_t {flat[high]} << 32u, context.GetGpu().GetFrameNum());
+	    context.GetRayTracing()->Prepare(flat[low] | uint64_t {flat[high]} << 32u, context.GetGpu().GetFrameNum(), program.shader_hash);
 	bindings.shader_data[dword]     = static_cast<uint32_t>(address);
 	bindings.shader_data[dword + 1] = static_cast<uint32_t>(address >> 32u);
 }
@@ -757,6 +765,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 0 : 2);
 		if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
+		pipeline.last_use = PipelineCache::UseClock();
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 		m_context.NoteFirstGuestCommand(true);
 		constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
@@ -1120,6 +1129,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		ShaderWriteHazardBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
+	pipeline.last_use = PipelineCache::UseClock();
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.NoteFirstGuestCommand(true);
 	vk_buffer.dispatchIndirect(stream.Handle(), scratch_offset);
@@ -1296,6 +1306,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			                          1, &barrier, 0, nullptr, 0, nullptr);
 		}
 		if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
+		pipeline.last_use = PipelineCache::UseClock();
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 0 : 2);
 		m_context.NoteFirstGuestCommand(true);
