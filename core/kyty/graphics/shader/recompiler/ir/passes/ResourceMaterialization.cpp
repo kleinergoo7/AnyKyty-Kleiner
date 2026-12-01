@@ -4231,6 +4231,8 @@ static uint32_t BankKind(const ResourceSpecialization::Image& view) {
 }
 
 static std::vector<uint32_t> BankKinds(const ImageResource& image) {
+	if (image.resource_class == ImageResourceClass::Storage && image.atomic)
+		return {BankKind(Prospero::TextureNumericClass::Uint, false)};
 	if (image.resource_class == ImageResourceClass::Storage)
 		return {BankKind(Prospero::TextureNumericClass::Float, false), BankKind(Prospero::TextureNumericClass::Uint, false)};
 	return GenericHeapKinds(image);
@@ -4304,12 +4306,12 @@ static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snap
 bool ComputeBankImage(const ResourcePlan& plan, uint32_t index) {
 	if (plan.stage != ShaderType::Compute || index >= plan.info.images.size()) return false;
 	const auto& image = plan.info.images[index];
-	if (image.resource_class != ImageResourceClass::Storage || image.cube || image.atomic || image.depth_compare || image.r128 ||
+	if (image.resource_class != ImageResourceClass::Storage || image.cube || image.atomic64 || image.depth_compare || image.r128 ||
 	    image.paired_view != ImageResource::NoIndirectImage ||
 	    image.dimension == Decoder::ImageDimension::Unknown || image.source >= plan.descriptor_sources.size())
 		return false;
 	const auto& source = plan.descriptor_sources[image.source];
-	return !source.indirect_descriptor && source.dword_count == 8u && BankKinds(image).size() == 2u;
+	return !source.indirect_descriptor && source.dword_count == 8u;
 }
 
 void AddComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnapshot& snapshot,
@@ -4335,6 +4337,7 @@ void AddComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnaps
 
 static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& value, uint32_t& swizzle) {
 	const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
+	if (image.atomic && format != Prospero::BufferFormat::k32UInt && format != Prospero::BufferFormat::k32SInt) return UINT32_MAX;
 	const auto raw_sint   = RawSignedStorageFormat(image, format);
 	auto       conversion = ImageConversionFormat(format);
 	if (raw_sint != Prospero::BufferFormat::kInvalid && raw_sint != Prospero::BufferFormat::k32UInt) conversion = format;
@@ -4344,8 +4347,10 @@ static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& va
 	    Prospero::IsFmaskTextureFormat(format) || conversion != Prospero::BufferFormat::kInvalid ||
 	    (numeric != Prospero::TextureNumericClass::Float && numeric != Prospero::TextureNumericClass::Uint))
 		return UINT32_MAX;
-	swizzle = CanonicalStorageSwizzle(DescriptorImageSwizzle(value), format);
-	return numeric == Prospero::TextureNumericClass::Float ? 0u : 1u;
+	swizzle         = CanonicalStorageSwizzle(DescriptorImageSwizzle(value), format);
+	const auto kinds = BankKinds(image);
+	const auto arm   = std::ranges::find(kinds, BankKind(numeric, false));
+	return arm == kinds.end() ? UINT32_MAX : static_cast<uint32_t>(arm - kinds.begin());
 }
 
 bool ComputeImageViewable(const ResourcePlan& plan, uint32_t index) {
@@ -4361,11 +4366,19 @@ bool ComputeImageViewable(const ResourcePlan& plan, uint32_t index) {
 	                          ? StorageArm(image, value, swizzle) != UINT32_MAX
 	                          : std::ranges::find(kinds, ComputeHeapKind(image, value)) != kinds.end();
 	if (!viewable) {
-		static std::atomic_flag reported[1u << 9u] {};
-		const auto format = (value.dwords[1] >> 20u) & 0x1ffu;
-		if (!reported[format].test_and_set(std::memory_order_relaxed))
-			std::fprintf(stderr, "[kyty] compute image %u of format %u has no host view and keeps its format in the variant\n",
-			             index, format);
+		static std::mutex                                mutex;
+		static std::set<std::pair<uint64_t, uint32_t>> reported;
+		const auto                                     format = (value.dwords[1] >> 20u) & 0x1ffu;
+		bool                                           first  = false;
+		{
+			std::lock_guard lock(mutex);
+			first = reported.emplace(plan.shader_hash, index).second;
+		}
+		if (first)
+			std::fprintf(stderr,
+			             "[kyty] compute shader 0x%016llx: image %u of format %u has no %s arm and takes the exact path\n",
+			             static_cast<unsigned long long>(plan.shader_hash), index, format,
+			             image.atomic ? "atomic bank" : image.resource_class == ImageResourceClass::Storage ? "storage bank" : "heap");
 	}
 	return viewable;
 }
@@ -4375,8 +4388,8 @@ bool ComputeImageViewHeapable(const ResourcePlan& plan, uint32_t index, const Re
 	if (view.fmask || view.conversion_format != Prospero::BufferFormat::kInvalid) return false;
 	if (image.resource_class == ImageResourceClass::Storage)
 		return !view.cube && view.dimension == image.dimension && view.mip_count <= ImageBankMipViews &&
-		       (view.numeric_class == Prospero::TextureNumericClass::Float ||
-		        view.numeric_class == Prospero::TextureNumericClass::Uint);
+		       (view.numeric_class == Prospero::TextureNumericClass::Uint ||
+		        (view.numeric_class == Prospero::TextureNumericClass::Float && !image.atomic));
 	const bool flat_2d = image.dimension == Decoder::ImageDimension::Dim2DArray &&
 	                     view.dimension == Decoder::ImageDimension::Dim2D && !view.cube;
 	if ((view.dimension != image.dimension && !flat_2d) ||
