@@ -235,7 +235,7 @@ jobs:
       - name: Build
         run: |
           targets=(kyty_gpu libs relinker kyty_rt_probe agc_frame_replay agc_frame_replay_inspection_tests)
-          mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
+          mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
           echo "Shim test targets: ${tests[*]}"
           targets+=("${tests[@]}")
           set -o pipefail
@@ -251,7 +251,7 @@ jobs:
           echo "core_pattern was $(cat /proc/sys/kernel/core_pattern), core limit $(ulimit -c)"
           sudo sysctl -w vm.unprivileged_userfaultfd=1 vm.max_map_count=2147483642 kernel.core_pattern=core
           ulimit -c 0
-          ctest --test-dir build -R '^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|agc_kyty_shaders|guest_clock_pause(_scaled)?)$' --output-on-failure --timeout 300 --no-tests=error
+          ctest --test-dir build -R '^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|guest_semaphore|guest_event_flag_clear_all_queue|agc_kyty_shaders|guest_clock_pause(_scaled)?)$' --output-on-failure --timeout 300 --no-tests=error
       - name: Run the replay tool tests
         run: |
           for test in $KYTY_REPLAY_TESTS; do
@@ -282,7 +282,7 @@ jobs:
     env:
       GPU_TESTS: >-
         ^(kyty_shim_(packed_unorm_blend|compute_execution|wave64_cross_lane|empty_buffer_replay|empty_buffer_replay_off|depth_target_alias|frame_capture_round_trip|buffer_null_range|descriptor_tables_draw|image_heap_exhaustion|merged_hull_draw|tiler_shaders_gpu|compute_sampler_spill|compute_correlated_phi|mesh_per_primitive_block_draw|mesh_lds_atomic_load_draw|mesh_lds_wgp_pad_draw|gpl_generated_module_lifetime_draw|image_write_back_alias|buffer_cache_pages|image_heap_layout_limits|stale_texture_binding))$
-      CPU_TESTS: ^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|agc_kyty_shaders|guest_clock_pause(_scaled)?)$
+      CPU_TESTS: ^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|guest_semaphore|guest_event_flag_clear_all_queue|agc_kyty_shaders|guest_clock_pause(_scaled)?)$
     steps:
       - uses: actions/checkout@v7
         with:
@@ -370,7 +370,7 @@ jobs:
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Build the Kyty core and the CPU shim tests
         run: |
-          mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
+          mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
           echo "Test targets: ${tests[*]}"
           cmake --build build --target kyty_gpu "${tests[@]}" --parallel "$(nproc)"
       - name: Run the CPU tests under the sanitizer
@@ -507,7 +507,7 @@ jobs:
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Build
         run: |
-          mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
+          mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_clock_pause_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests):' | tr -d ':' | sort -u)
           echo "Shim test targets: ${tests[*]}"
           cmake --build build --target kyty_gpu libs relinker kyty_rt_probe agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$NUMBER_OF_PROCESSORS"
       - name: Check the GCC emulated TLS imports of the modules
@@ -515,7 +515,7 @@ jobs:
           python3 tools/tests/test_check_emutls_imports.py
           python3 tools/check_emutls_imports.py build/core/libs/libs
       - name: Run the shim tests
-        run: ctest --test-dir build -R '^(kyty_shim_.*|guest_clock_pause(_scaled)?)$' --output-on-failure --timeout 300 --no-tests=error
+        run: ctest --test-dir build -R '^(kyty_shim_.*|guest_clock_pause(_scaled)?|guest_semaphore|guest_event_flag_clear_all_queue)$' --output-on-failure --timeout 300 --no-tests=error
       - name: Run the replay tool tests
         run: |
           for test in $KYTY_REPLAY_TESTS; do
