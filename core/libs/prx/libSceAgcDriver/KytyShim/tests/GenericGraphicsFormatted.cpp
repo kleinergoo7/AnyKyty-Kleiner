@@ -23,9 +23,10 @@ using namespace Libs::Graphics;
 namespace Recompiler = Libs::Graphics::ShaderRecompiler;
 namespace IR         = Recompiler::IR;
 
-constexpr std::array<uint32_t, 18> VertexWords {
-    0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u, 0xe00c2000u,
-    0x80000605u, 0xbf8c3f70u, 0xe01c2000u, 0x80010605u, 0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030201u, 0xbf810000u,
+constexpr std::array<uint32_t, 19> VertexWords {
+    0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u, 0x4c140a82u,
+    0xe00c2000u, 0x8002060au, 0xbf8c3f70u, 0xe01c2000u, 0x80030605u, 0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030201u,
+    0xbf810000u,
 };
 
 constexpr std::array<uint32_t, 10> PixelWords {
@@ -63,6 +64,7 @@ Stage Compile(ShaderType stage, std::span<const uint32_t> code) {
 	options.generic_graphics = true;
 	if (stage == ShaderType::Vertex) {
 		options.wave_size          = vertex.wave_size;
+		options.user_data_base     = 8;
 		options.input_info.vertex = &vertex;
 	} else {
 		options.input_info.pixel = &pixel;

@@ -513,7 +513,7 @@ void GenericShapeRefusalsNameTheirReason() {
         memory.formatted = true;
         memory.typed = typed;
         memory.data_format = 4;
-        memory.number_format = 7;
+        memory.number_format = 1;
         return plan;
     };
     const auto live_shape = [](const ResourcePlan& plan, ResourceSpecialization& shape) {
@@ -528,8 +528,9 @@ void GenericShapeRefusalsNameTheirReason() {
             "a direct formatted buffer read through its live format was refused");
     Require(refusal(direct_formatted(true, true, false)) == "formatted_buffer_atomic",
             "an atomic formatted buffer was not named");
-    Require(refusal(direct_formatted(true, false, true)) == "formatted_buffer_written",
-            "a typed formatted write without a live format was not named");
+    const auto typed_write = refusal(direct_formatted(true, false, true));
+    Require(typed_write == "formatted_buffer_written",
+            ("a typed formatted write without a live format was not named: " + typed_write).c_str());
 
     const auto bind = [&](bool typed, uint64_t base, uint32_t records, uint32_t format) {
         const auto plan = direct_formatted(false, false, typed);

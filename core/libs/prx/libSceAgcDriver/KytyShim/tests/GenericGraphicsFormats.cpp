@@ -47,9 +47,10 @@ constexpr std::string_view PipelineLine = "[kyty-startup] runtime_pipeline";
 constexpr std::string_view FirstDraw = "[kyty-startup] first_draw";
 constexpr std::string_view DefectLine = "[kyty-defect] graphics-compile";
 
-constexpr std::array<std::uint32_t, 18> VertexWords{
-    0x7e000d05, 0x080200f4, 0x10020300, 0x100202f4, 0x060202f3, 0x060400f3, 0x10040500, 0x060404f3, 0xe00c2000,
-    0x80000605, 0xbf8c3f70, 0xe01c2000, 0x80010605, 0x7e060280, 0x7e0802f2, 0xf80008cf, 0x04030201, 0xbf810000,
+constexpr std::array<std::uint32_t, 19> VertexWords{
+    0x7e000d05, 0x080200f4, 0x10020300, 0x100202f4, 0x060202f3, 0x060400f3, 0x10040500, 0x060404f3, 0x4c140a82,
+    0xe00c2000, 0x8002060a, 0xbf8c3f70, 0xe01c2000, 0x80030605, 0x7e060280, 0x7e0802f2, 0xf80008cf, 0x04030201,
+    0xbf810000,
 };
 
 constexpr std::array<std::uint32_t, 10> PixelWords{
@@ -233,16 +234,16 @@ std::string readFile(const std::filesystem::path& path) {
     return {std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
 }
 
-bool hasGenericStages(const std::filesystem::path& manifest) {
+bool recordsSeedFormats(const std::filesystem::path& manifest) {
     std::istringstream lines(readFile(manifest));
     bool vertex = false, pixel = false;
     for (std::string line; std::getline(lines, line);) {
         std::istringstream fields(line);
         std::string kind, id, stage;
         fields >> kind >> id >> stage;
-        if (kind != "M" || (" " + line + " ").find(" gg ") == std::string::npos) continue;
-        vertex |= stage == "vs";
-        pixel |= stage == "ps";
+        if (kind != "M") continue;
+        vertex |= stage == "vs" && line.find("f:32UInt") != std::string::npos;
+        pixel |= stage == "ps" && line.find("f:32_32_32_32Float") != std::string::npos;
     }
     return vertex && pixel;
 }
@@ -323,7 +324,7 @@ bool untouchedFrom(const std::string& bytes, std::size_t first) {
 
 bool seedValues(const Replay& result) {
     for (std::uint32_t i = 0; i < Vertices; ++i)
-        if (at<std::uint32_t>(result.vertex, i * 4u) != SeedVertex[i]) return false;
+        if (at<std::uint32_t>(result.vertex, i * 4u) != SeedVertex[Vertices - 1u - i]) return false;
     const std::array<float, 4> pixel{0.5f, -2.0f, 8.0f, 0.75f};
     for (std::uint32_t i = 0; i < pixel.size(); ++i)
         if (at<std::uint32_t>(result.pixel, i * 4u) != bits(pixel[i])) return false;
@@ -332,7 +333,7 @@ bool seedValues(const Replay& result) {
 
 bool liveValues(const Replay& result) {
     for (std::uint32_t i = 0; i < Vertices; ++i)
-        if (at<std::uint16_t>(result.vertex, i * 8u) != LiveVertex[i]) return false;
+        if (at<std::uint16_t>(result.vertex, i * 8u) != LiveVertex[Vertices - 1u - i]) return false;
     return at<std::uint16_t>(result.pixel, 0) == LivePixel[2] && at<std::uint16_t>(result.pixel, 2) == LivePixel[3] &&
            untouchedFrom(result.vertex, Vertices * 8u) && untouchedFrom(result.pixel, 8u);
 }
@@ -376,8 +377,8 @@ int main(int argc, char** argv) {
         require(seedValues(seed),
                 "the exact stages must copy the 32-bit formatted vertex and pixel buffers element by element", seed);
         const auto manifest = root / "formats" / "_PipelineCache" / "GFMT00001_01.00.kpm";
-        require(std::filesystem::is_regular_file(manifest) && hasGenericStages(manifest),
-                "the seed must record the generic forms of the vertex and pixel stages", seed);
+        require(std::filesystem::is_regular_file(manifest) && recordsSeedFormats(manifest),
+                "the seed must record exact vertex and pixel stages that fix the 32-bit buffer formats", seed);
 
         const auto control = replay(tool, root, "control", "run", LiveFormats, true, false);
         require(control.completed && liveValues(control),
