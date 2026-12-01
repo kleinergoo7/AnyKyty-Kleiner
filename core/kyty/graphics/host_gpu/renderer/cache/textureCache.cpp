@@ -221,65 +221,13 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 	return true;
 }
 
-enum class ColorClearViewError : uint8_t {
-	None,
-	InvalidBlocks,
-	ExceedsSlices,
-};
-
-struct ColorClearView {
-	GuestRange          viewed {};
-	uint64_t            slice_size  = 0;
-	uint32_t            mip_size    = 0;
-	uint32_t            image_first = 0;
-	uint32_t            count       = 0;
-	ColorClearViewError error       = ColorClearViewError::None;
-};
-
-[[nodiscard]] ColorClearView ComputeColorClearView(const TextureCache::ImageDesc& desc,
-                                                   uint32_t metadata_base_layer) {
-	const auto         range             = desc.info.metadata.range;
-	const auto&        view              = desc.view_info;
-	const auto         layers            = desc.info.TransferLayers();
-	constexpr uint64_t MetadataBlockSize = 0x1000;
-	if (!range.Valid() || range.address % MetadataBlockSize != 0 || layers == 0 ||
-	    range.size % layers != 0 || (range.size / layers) % MetadataBlockSize != 0) {
-		return {.error = ColorClearViewError::InvalidBlocks};
-	}
-	const bool volume_texture = desc.info.IsVolume() && view.type == vk::ImageViewType::e3D;
-	const auto first          = volume_texture ? 0u : metadata_base_layer;
-	const auto image_first    = volume_texture ? 0u : view.base_layer;
-	const auto count =
-	    volume_texture ? std::max(desc.info.extent.depth >> view.base_level, 1u) : view.layer_count;
-	if (first >= layers || count > layers - first) {
-		return {.error = ColorClearViewError::ExceedsSlices};
-	}
-	const auto     slice_size = range.size / layers;
-	TileSizeOffset mip {.size = static_cast<uint32_t>(slice_size)};
-	if (desc.info.metadata.kind == ImageMetadataKind::Dcc && desc.info.resources.levels > 1) {
-		std::array<TileSizeOffset, 16> mips {};
-		TileSizeAlign                  total {};
-		(void)TileGetDccSize(desc.info.extent.width, desc.info.extent.height, layers,
-		                     desc.info.bytes_per_block, desc.info.resources.levels,
-		                     desc.info.tile_mode, total, 0, mips.data());
-		mip = mips[view.base_level];
-	}
-	if (mip.size == 0) {
-		return {.slice_size = slice_size, .mip_size = 0, .image_first = image_first, .count = count};
-	}
-	const GuestRange viewed {range.address + slice_size * first + mip.offset,
-	                         slice_size * (count - 1) + mip.size};
-	return {.viewed      = viewed,
-	        .slice_size  = slice_size,
-	        .mip_size    = mip.size,
-	        .image_first = image_first,
-	        .count       = count};
-}
-
 [[nodiscard]] size_t ColorClearMemoSlot(ImageId id, uint32_t base_level, uint32_t image_first,
-                                        uint32_t count, vk::Format format, size_t capacity) noexcept {
+                                        uint32_t count, vk::Format format, TextureCache::BindingType type,
+                                        bool candidate, size_t capacity) noexcept {
 	const uint64_t slot = ((uint64_t {id.index} << 24u) ^ (uint64_t {base_level} << 16u) ^
 	                       (uint64_t {image_first} << 8u) ^ count ^
+	                       (((static_cast<uint64_t>(type) << 1u) | static_cast<uint64_t>(candidate)) *
+	                        0x9e3779b97f4a7c15ull) ^
 	                       (static_cast<uint64_t>(format) * 0x517cc1b727220a95ull)) *
 	                      0x9E3779B97F4A7C15ull;
 	return static_cast<size_t>((slot >> 32u) % capacity);
@@ -376,6 +324,50 @@ struct ColorClearView {
 	return IsUniformBytes(bytes.data(), bytes.size(), code) ? code : 0xff;
 }
 
+void AppendWatchedPage(std::vector<std::pair<uint64_t, uint64_t>>& runs, uint64_t page) {
+	if (!runs.empty() && runs.back().first + runs.back().second == page) {
+		runs.back().second += TRACKER_PAGE_SIZE;
+	} else {
+		runs.emplace_back(page, TRACKER_PAGE_SIZE);
+	}
+}
+
+[[nodiscard]] bool SameSrgbUnormPair(vk::Format a, vk::Format b) noexcept {
+	const auto pair = [&](vk::Format u, vk::Format s) {
+		return (a == u && b == s) || (a == s && b == u);
+	};
+	return pair(vk::Format::eR8G8B8A8Unorm, vk::Format::eR8G8B8A8Srgb) ||
+	       pair(vk::Format::eB8G8R8A8Unorm, vk::Format::eB8G8R8A8Srgb) ||
+	       pair(vk::Format::eA8B8G8R8UnormPack32, vk::Format::eA8B8G8R8SrgbPack32) ||
+	       pair(vk::Format::eR8Unorm, vk::Format::eR8Srgb) ||
+	       pair(vk::Format::eR8G8Unorm, vk::Format::eR8G8Srgb);
+}
+
+[[nodiscard]] bool ColorClearCompatible(vk::Format a, vk::Format b) noexcept {
+	return a == b || SameSrgbUnormPair(a, b);
+}
+
+[[nodiscard]] bool ColorClearCompatible(vk::Format a, const vk::ClearColorValue& ca, vk::Format b,
+                                        const vk::ClearColorValue& cb) noexcept {
+	if (a == b) {
+		return std::memcmp(&ca, &cb, sizeof(vk::ClearColorValue)) == 0;
+	}
+	const bool a_zero =
+	    ca.uint32[0] == 0u && ca.uint32[1] == 0u && ca.uint32[2] == 0u && ca.uint32[3] == 0u;
+	const bool b_zero =
+	    cb.uint32[0] == 0u && cb.uint32[1] == 0u && cb.uint32[2] == 0u && cb.uint32[3] == 0u;
+	if (a_zero && b_zero) {
+		return true;
+	}
+	if (!SameSrgbUnormPair(a, b) || std::memcmp(&ca, &cb, sizeof(vk::ClearColorValue)) != 0) {
+		return false;
+	}
+	for (const float c: ca.float32) {
+		if (c != 0.0f && c != 1.0f) return false;
+	}
+	return true;
+}
+
 }
 
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
@@ -409,6 +401,7 @@ TextureCache::~TextureCache() {
 		Common::ScopedLock pending {m_pending_meta_lock};
 		ErasePendingMetaClearsLocked(m_pending_meta_clears.begin(), m_pending_meta_clears.end());
 	}
+	ClearDccMetadataWatch();
 	m_slot_images.ForEach([&](ImageId id, const Image& image) KYTY_NO_THREAD_SAFETY_ANALYSIS {
 		if (image.registered) {
 			UnregisterImage(id);
@@ -589,14 +582,55 @@ bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool
 	return true;
 }
 
-bool TextureCache::ColorClearSettled(const ImageDesc& desc) {
+TextureCache::ColorClearView TextureCache::ComputeColorClearView(const ImageDesc& desc,
+                                                                  uint32_t         metadata_base_layer) {
+	const auto         range             = desc.info.metadata.range;
+	const auto&        view              = desc.view_info;
+	const auto         layers            = desc.info.TransferLayers();
+	constexpr uint64_t MetadataBlockSize = 0x1000;
+	if (!range.Valid() || range.address % MetadataBlockSize != 0 || layers == 0 ||
+	    range.size % layers != 0 || (range.size / layers) % MetadataBlockSize != 0) {
+		return {.error = ColorClearViewError::InvalidBlocks};
+	}
+	const bool volume_texture = desc.info.IsVolume() && view.type == vk::ImageViewType::e3D;
+	const auto first          = volume_texture ? 0u : metadata_base_layer;
+	const auto image_first    = volume_texture ? 0u : view.base_layer;
+	const auto count =
+	    volume_texture ? std::max(desc.info.extent.depth >> view.base_level, 1u) : view.layer_count;
+	if (first >= layers || count > layers - first) {
+		return {.error = ColorClearViewError::ExceedsSlices};
+	}
+	const auto     slice_size = range.size / layers;
+	TileSizeOffset mip {.size = static_cast<uint32_t>(slice_size)};
+	if (desc.info.metadata.kind == ImageMetadataKind::Dcc && desc.info.resources.levels > 1) {
+		std::array<TileSizeOffset, 16> mips {};
+		TileSizeAlign                  total {};
+		(void)TileGetDccSize(desc.info.extent.width, desc.info.extent.height, layers,
+		                     desc.info.bytes_per_block, desc.info.resources.levels,
+		                     desc.info.tile_mode, total, 0, mips.data());
+		mip = mips[view.base_level];
+	}
+	if (mip.size == 0) {
+		return {.slice_size = slice_size, .mip_size = 0, .image_first = image_first, .count = count};
+	}
+	const GuestRange viewed {range.address + slice_size * first + mip.offset,
+	                         slice_size * (count - 1) + mip.size};
+	return {.viewed      = viewed,
+	        .slice_size  = slice_size,
+	        .mip_size    = mip.size,
+	        .image_first = image_first,
+	        .count       = count};
+}
+
+bool TextureCache::ColorClearSettled(const ImageDesc& desc, const ColorClearView* precomputed_view) {
 	const auto  range = desc.info.metadata.range;
 	const auto& view  = desc.view_info;
 	if ((desc.info.metadata.kind != ImageMetadataKind::Dcc && desc.info.metadata.kind != ImageMetadataKind::Cmask) ||
 	    range.size == 0 || view.level_count != 1) {
 		return true;
 	}
-	const auto clear_view = ComputeColorClearView(desc, view.base_layer);
+	const auto clear_view =
+	    precomputed_view != nullptr ? *precomputed_view : ComputeColorClearView(desc, view.base_layer);
 	if (clear_view.error != ColorClearViewError::None) {
 		return false;
 	}
@@ -638,9 +672,255 @@ void TextureCache::NoteSettledMetadata(GuestRange range) {
 	m_settled.Note(range.address, range.size);
 }
 
-void TextureCache::ForgetSettledMetadata(uint64_t vaddr, uint64_t size) {
-	if (m_settled.Forget(vaddr, size)) {
+void TextureCache::ForgetSettledMetadata(uint64_t vaddr, uint64_t size, bool force) {
+	if (m_settled.Forget(vaddr, size, force)) {
 		m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+TextureCache::DccWatchDiag TextureCache::TakeDccWatchDiag() noexcept {
+	return {
+	    .ok          = m_dcc_watch_diag.ok.exchange(0, std::memory_order_relaxed),
+	    .fail_hot    = m_dcc_watch_diag.fail_hot.exchange(0, std::memory_order_relaxed),
+	    .fail_share  = m_dcc_watch_diag.fail_share.exchange(0, std::memory_order_relaxed),
+	    .fail_empty  = m_dcc_watch_diag.fail_empty.exchange(0, std::memory_order_relaxed),
+	    .fail_stamp  = m_dcc_watch_diag.fail_stamp.exchange(0, std::memory_order_relaxed),
+	    .fail_maxa   = m_dcc_watch_diag.fail_maxa.exchange(0, std::memory_order_relaxed),
+	    .fail_gpu    = m_dcc_watch_diag.fail_gpu.exchange(0, std::memory_order_relaxed),
+	    .fail_read   = m_dcc_watch_diag.fail_read.exchange(0, std::memory_order_relaxed),
+	    .fail_pages  = m_dcc_watch_diag.fail_pages.exchange(0, std::memory_order_relaxed),
+	    .fail_cap    = m_dcc_watch_diag.fail_cap.exchange(0, std::memory_order_relaxed),
+	    .max_pages   = m_dcc_watch_diag.max_pages.exchange(0, std::memory_order_relaxed),
+	    .watched_pgs = m_dcc_watch_count.load(std::memory_order_relaxed),
+	};
+}
+
+bool TextureCache::ArmDccMetadataWatch(GuestRange viewed, uint64_t expected_viewed_stamp,
+                                       ColorClearWatchAliases& extra_aliases) {
+	extra_aliases = {};
+	if (viewed.size == 0 || !viewed.Valid() || m_page_manager.HasHotPages()) {
+		m_dcc_watch_diag.fail_hot.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> raw_aliases;
+	uint64_t                                   stamp = 0;
+	const auto                                 share = LibKernel::Memory::CollectBackingAliases(
+        viewed.address, viewed.size, raw_aliases, &stamp, ColorClearWatchAliases::Max + 1u);
+	if (share != LibKernel::Memory::BackingShare::Sole && share != LibKernel::Memory::BackingShare::Aliased) {
+		m_dcc_watch_diag.fail_share.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (raw_aliases.empty()) {
+		m_dcc_watch_diag.fail_empty.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (stamp != expected_viewed_stamp) {
+		m_dcc_watch_diag.fail_stamp.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	std::vector<GuestRange> watch_ranges;
+	watch_ranges.reserve(raw_aliases.size() + 1u);
+	watch_ranges.push_back(viewed);
+	for (const auto& [addr, len]: raw_aliases) {
+		const GuestRange candidate {addr, len};
+		if (!candidate.Valid() || candidate.size == 0) {
+			extra_aliases = {};
+			m_dcc_watch_diag.fail_maxa.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		if (candidate.address >= viewed.address && candidate.End() <= viewed.End()) {
+			continue;
+		}
+		if (extra_aliases.count >= ColorClearWatchAliases::Max) {
+			extra_aliases = {};
+			m_dcc_watch_diag.fail_maxa.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+		extra_aliases.ranges[extra_aliases.count++] = candidate;
+		watch_ranges.push_back(candidate);
+	}
+	if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
+		extra_aliases = {};
+		m_dcc_watch_diag.fail_gpu.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	for (const auto& range: watch_ranges) {
+		if (!LibKernel::Memory::IsBackingReadable(range.address, range.size)) {
+			extra_aliases = {};
+			m_dcc_watch_diag.fail_read.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
+	}
+	std::vector<uint64_t> pages;
+	for (const auto& range: watch_ranges) {
+		const auto first = Common::AlignDown(range.address, TRACKER_PAGE_SIZE);
+		const auto end   = Common::AlignUp(range.End(), TRACKER_PAGE_SIZE);
+		for (auto page = first; page < end; page += TRACKER_PAGE_SIZE) {
+			pages.push_back(page);
+		}
+	}
+	std::ranges::sort(pages);
+	const auto [unique_first, unique_last] = std::ranges::unique(pages);
+	pages.erase(unique_first, unique_last);
+	if (pages.empty() || pages.size() > 1024u) {
+		extra_aliases = {};
+		m_dcc_watch_diag.fail_pages.fetch_add(1, std::memory_order_relaxed);
+		uint64_t       cur = m_dcc_watch_diag.max_pages.load(std::memory_order_relaxed);
+		const uint64_t np  = pages.size();
+		while (np > cur && !m_dcc_watch_diag.max_pages.compare_exchange_weak(cur, np, std::memory_order_relaxed)) {
+		}
+		return false;
+	}
+	std::scoped_lock                           lock {m_dcc_watch_lock};
+	std::vector<std::pair<uint64_t, uint64_t>> runs;
+	size_t                                     missing = 0;
+	for (const auto page: pages) {
+		if (!m_dcc_watched_pages.contains(page)) {
+			++missing;
+		}
+	}
+	if (m_dcc_watched_pages.size() + missing > MaxDccWatchedPages) {
+		extra_aliases = {};
+		m_dcc_watch_diag.fail_cap.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	for (const auto page: pages) {
+		auto [it, inserted] = m_dcc_watched_pages.try_emplace(page);
+		if (inserted) {
+			AppendWatchedPage(runs, page);
+		}
+		auto& targets = it->second.targets;
+		if (std::ranges::find(targets, viewed) == targets.end()) {
+			targets.push_back(viewed);
+		}
+	}
+	m_dcc_watch_begin.store(m_dcc_watched_pages.begin()->first, std::memory_order_release);
+	m_dcc_watch_end.store(m_dcc_watched_pages.rbegin()->first + TRACKER_PAGE_SIZE, std::memory_order_release);
+	m_dcc_watch_count.store(m_dcc_watched_pages.size(), std::memory_order_release);
+	for (const auto& [begin, span]: runs) {
+		m_page_manager.UpdatePageWatchers<true>(begin, span);
+	}
+	m_dcc_watch_diag.ok.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
+bool TextureCache::IsDccMetadataWatched(GuestRange viewed, const ColorClearWatchAliases& extra_aliases) const {
+	if (viewed.size == 0 || !viewed.Valid() || m_dcc_watch_count.load(std::memory_order_acquire) == 0) {
+		return false;
+	}
+	const auto watch_begin     = m_dcc_watch_begin.load(std::memory_order_acquire);
+	const auto watch_end       = m_dcc_watch_end.load(std::memory_order_acquire);
+	const auto range_in_bounds = [&](GuestRange range) noexcept {
+		if (range.size == 0 || !range.Valid()) {
+			return false;
+		}
+		const auto first = Common::AlignDown(range.address, TRACKER_PAGE_SIZE);
+		const auto end   = Common::AlignUp(range.End(), TRACKER_PAGE_SIZE);
+		return first >= watch_begin && end <= watch_end;
+	};
+	if (!range_in_bounds(viewed)) {
+		return false;
+	}
+	for (uint8_t i = 0; i < extra_aliases.count; ++i) {
+		if (!range_in_bounds(extra_aliases.ranges[i])) {
+			return false;
+		}
+	}
+	std::scoped_lock lock {m_dcc_watch_lock};
+	const auto       pages_present = [&](GuestRange range) {
+		const auto first = Common::AlignDown(range.address, TRACKER_PAGE_SIZE);
+		const auto end   = Common::AlignUp(range.End(), TRACKER_PAGE_SIZE);
+		auto       it    = m_dcc_watched_pages.lower_bound(first);
+		for (auto page = first; page < end; page += TRACKER_PAGE_SIZE, ++it) {
+			if (it == m_dcc_watched_pages.end() || it->first != page) {
+				return false;
+			}
+		}
+		return true;
+	};
+	if (!pages_present(viewed)) {
+		return false;
+	}
+	for (uint8_t i = 0; i < extra_aliases.count; ++i) {
+		if (!pages_present(extra_aliases.ranges[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+void TextureCache::DisarmDccMetadataWatch(uint64_t address, uint64_t size, bool forget_settled) {
+	if (size == 0 || m_dcc_watch_count.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	const auto first   = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto raw_end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+	const auto end     = raw_end > UINT64_MAX - (TRACKER_PAGE_SIZE - 1)
+	                         ? UINT64_MAX
+	                         : Common::AlignUp(raw_end, TRACKER_PAGE_SIZE);
+	if (end <= m_dcc_watch_begin.load(std::memory_order_acquire) ||
+	    first >= m_dcc_watch_end.load(std::memory_order_acquire)) {
+		return;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> runs;
+	std::vector<GuestRange>                    forgotten;
+	{
+		std::scoped_lock lock {m_dcc_watch_lock};
+		auto it     = m_dcc_watched_pages.lower_bound(first);
+		auto it_end = end == UINT64_MAX ? m_dcc_watched_pages.end() : m_dcc_watched_pages.lower_bound(end);
+		if (it == it_end) {
+			return;
+		}
+		while (it != it_end) {
+			AppendWatchedPage(runs, it->first);
+			for (const auto& target: it->second.targets) {
+				if (std::ranges::find(forgotten, target) == forgotten.end()) {
+					forgotten.push_back(target);
+				}
+			}
+			it = m_dcc_watched_pages.erase(it);
+		}
+		if (m_dcc_watched_pages.empty()) {
+			m_dcc_watch_begin.store(UINT64_MAX, std::memory_order_release);
+			m_dcc_watch_end.store(0, std::memory_order_release);
+			m_dcc_watch_count.store(0, std::memory_order_release);
+		} else {
+			m_dcc_watch_begin.store(m_dcc_watched_pages.begin()->first, std::memory_order_release);
+			m_dcc_watch_end.store(m_dcc_watched_pages.rbegin()->first + TRACKER_PAGE_SIZE, std::memory_order_release);
+			m_dcc_watch_count.store(m_dcc_watched_pages.size(), std::memory_order_release);
+		}
+		for (const auto& [begin, span]: runs) {
+			m_page_manager.UpdatePageWatchers<false>(begin, span);
+		}
+	}
+	if (forget_settled) {
+		for (const auto& [begin, span]: runs) {
+			ForgetSettledMetadata(begin, span, true);
+		}
+		for (const auto& target: forgotten) {
+			ForgetSettledMetadata(target.address, target.size, true);
+		}
+	}
+}
+
+void TextureCache::ClearDccMetadataWatch() {
+	if (m_dcc_watch_count.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	std::scoped_lock lock {m_dcc_watch_lock};
+	if (m_dcc_watched_pages.empty()) {
+		return;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> runs;
+	for (const auto& [page, info]: m_dcc_watched_pages) {
+		AppendWatchedPage(runs, page);
+	}
+	m_dcc_watched_pages.clear();
+	m_dcc_watch_begin.store(UINT64_MAX, std::memory_order_release);
+	m_dcc_watch_end.store(0, std::memory_order_release);
+	m_dcc_watch_count.store(0, std::memory_order_release);
+	for (const auto& [begin, span]: runs) {
+		m_page_manager.UpdatePageWatchers<false>(begin, span);
 	}
 }
 
@@ -2104,7 +2384,10 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			erased = true;
 		}
 		if (erased || image.info.metadata != desc.info.metadata) {
-			image.info.metadata = desc.info.metadata;
+			if (image.info.metadata != desc.info.metadata) {
+				image.info.metadata = desc.info.metadata;
+				image.ContentChanged();
+			}
 			m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 		}
 		if (range.size == 0 || view.level_count != 1) {
@@ -2132,7 +2415,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	    view.format, desc.info.guest_format, desc.info.metadata.kind, desc.type, desc.info.IsDepth(),
 	    desc.info.metadata.dcc_alpha_msb, desc.info.metadata.clear_register_valid, desc.candidate};
 	auto& memo = (*m_clear_memos)[ColorClearMemoSlot(id, view.base_level, image_first, count, view.format,
-	                                                 m_clear_memos->size())];
+	                                                 desc.type, desc.candidate, m_clear_memos->size())];
 	const auto clear_epoch = ColorClearEpoch();
 	const auto mapping = LibKernel::Memory::BackingEpoch();
 	std::optional<bool> kept_backing;
@@ -2144,42 +2427,88 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		return *kept_backing;
 	};
 	const bool gpu_owned = m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size);
+	const auto cur_hot_gen = m_page_manager.HotPromotionCount();
 	bool       reuse_viewed_sole  = false;
 	bool       viewed_sole_cached = false;
 	bool       can_path_a         = false;
+	bool       can_watched_path   = false;
 	uint64_t   saved_cpu_epoch    = 0;
+	uint64_t   saved_clear_epoch  = 0;
+	ColorClearWatchAliases saved_aliases {};
 	{
 		Common::ScopedLock lock {m_lock};
 		if (memo.key.serial == serial && memo.key.viewed == viewed && memo.has_stamps && backing_kept()) {
 			reuse_viewed_sole  = true;
 			viewed_sole_cached = memo.viewed_sole;
 		}
-		if (!gpu_owned && memo.sole_backing && memo.clear_epoch == clear_epoch && memo.cpu_epoch != 0 &&
-		    memo.key == key &&
-		    m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, viewed.address, viewed.size) &&
-		    backing_kept() && LibKernel::Memory::BackingEpoch() == mapping) {
-			can_path_a      = true;
-			saved_cpu_epoch = memo.cpu_epoch;
+		const bool base_memo_ok = !gpu_owned && memo.key == key &&
+		                          m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, viewed.address, viewed.size) &&
+		                          backing_kept() && LibKernel::Memory::BackingEpoch() == mapping;
+		if (base_memo_ok && memo.has_stamps && memo.watched && memo.hot_gen == cur_hot_gen &&
+		    !m_page_manager.HasHotPages() && memo.watch_aliases.size() <= ColorClearWatchAliases::Max) {
+			bool aliases_unwritten = true;
+			for (const auto& alias: memo.watch_aliases) {
+				if (!m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, alias.address, alias.size)) {
+					aliases_unwritten = false;
+					break;
+				}
+			}
+			if (aliases_unwritten) {
+				for (const auto& alias: memo.watch_aliases) {
+					saved_aliases.ranges[saved_aliases.count++] = alias;
+				}
+				can_watched_path  = true;
+				saved_clear_epoch = memo.clear_epoch;
+			}
+		}
+		if (base_memo_ok && memo.sole_backing && memo.cpu_epoch != 0) {
+			can_path_a        = true;
+			saved_cpu_epoch   = memo.cpu_epoch;
+			saved_clear_epoch = memo.clear_epoch;
 		}
 	}
+	if ((can_path_a || can_watched_path) && !ColorClearEpochKept(saved_clear_epoch, clear_epoch, viewed)) {
+		can_path_a       = false;
+		can_watched_path = false;
+	}
+	const bool watched_fast = can_watched_path && !m_page_manager.HasHotPages() &&
+	                          m_page_manager.HotPromotionCount() == cur_hot_gen &&
+	                          IsDccMetadataWatched(viewed, saved_aliases);
 	const auto cpu_epoch =
-	    (!gpu_owned && (!reuse_viewed_sole || viewed_sole_cached))
+	    (!watched_fast && !gpu_owned && (!reuse_viewed_sole || viewed_sole_cached))
 	        ? TrackedCpuEpoch(m_buffer_cache, m_page_manager, viewed)
 	        : 0;
 	std::vector<uint8_t> codes;
-	if (can_path_a && cpu_epoch != 0 && cpu_epoch == saved_cpu_epoch) {
+	if (watched_fast || (can_path_a && cpu_epoch != 0 && cpu_epoch == saved_cpu_epoch)) {
+		const auto gpu_gen = m_buffer_cache.GpuWriteGeneration();
 		Common::ScopedLock lock {m_lock};
 		const auto& image = m_slot_images[id];
-		if (memo.sole_backing && memo.clear_epoch == clear_epoch && memo.cpu_epoch == cpu_epoch &&
-		    memo.key == key &&
+		bool        match = watched_fast ? (memo.watched && memo.hot_gen == cur_hot_gen)
+		                                 : (memo.sole_backing && memo.cpu_epoch == cpu_epoch);
+		if (match && watched_fast) {
+			for (const auto& alias: memo.watch_aliases) {
+				if (!m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, alias.address, alias.size)) {
+					match = false;
+					break;
+				}
+			}
+		}
+		if (match && m_settled.Epoch() == clear_epoch &&
+		    (memo.clear_epoch == saved_clear_epoch || memo.clear_epoch == clear_epoch) && memo.key == key &&
 		    m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, viewed.address, viewed.size) &&
 		    backing_kept() && LibKernel::Memory::BackingEpoch() == mapping) {
-			memo.mapping = mapping;
-			if (memo.settled) return;
+			memo.mapping     = mapping;
+			memo.clear_epoch = clear_epoch;
+			if (memo.settled) {
+				memo.gpu_epoch = gpu_gen;
+				return;
+			}
 			if (memo.applied_clear && FullyWatched(image) && !image.IsCpuDirty() && !image.IsBufferModified() &&
 			    image.IsGpuModified() && memo.content_version == image.ContentVersion() &&
-			    memo.writes == image.write_count &&
-			    m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size)) return;
+			    m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size)) {
+				memo.gpu_epoch = gpu_gen;
+				return;
+			}
 			codes = memo.codes;
 		}
 	}
@@ -2312,7 +2641,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		                     image.IsGpuModified() &&
 		                     m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size) &&
 		                     memo.key == key && memo.content_version == image.ContentVersion() &&
-		                     memo.writes == image.write_count && memo.codes == codes && backing_kept();
+		                     memo.codes == codes && backing_kept();
 		if (!settled && !applied) {
 			std::vector<ClearLayers> runs;
 			const bool depth = image.info.IsDepth();
@@ -2330,7 +2659,8 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			if (!runs.empty()) {
 				ClearImageLayers(m_scheduler.Current(), id, depth ? image.backing.format : view.format,
 				                 {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
-				                  view.base_level, 1, image_first, count}, runs);
+				                  view.base_level, 1, image_first, count},
+				                 runs, true);
 			}
 		}
 		if (memo.key != key || !backing_kept() || !memo.has_stamps) {
@@ -2342,6 +2672,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		}
 		memo.key = key;
 		memo.cpu_epoch = tracked && both_sole && (settled || !expand) ? cpu_epoch : 0;
+		memo.watched = false;
+		memo.watch_aliases.clear();
+		memo.hot_gen = 0;
 		memo.settled = settled;
 		memo.applied_clear = can_reuse_applied && FullyWatched(image) && !image.IsCpuDirty() &&
 		                     !image.IsBufferModified() && image.IsGpuModified();
@@ -2349,7 +2682,6 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		memo.clear_epoch = clear_epoch;
 		memo.mapping = mapping;
 		memo.content_version = image.ContentVersion();
-		memo.writes = image.write_count;
 		if (!expand) memo.codes = std::move(codes);
 	}
 	if (expand && !settled) {
@@ -2361,67 +2693,223 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	}
 }
 
-bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc) {
+bool TextureCache::ColorClearEpochKept(uint64_t memo_clear_epoch, uint64_t clear_epoch, GuestRange viewed) const {
+	if (memo_clear_epoch == clear_epoch) {
+		return true;
+	}
+	bool       overlaps = false;
+	const bool known    = ForEachColorClearChangeSince(memo_clear_epoch, [&](uint64_t start, uint64_t size) {
+		overlaps |= ImageRangeOverlaps(viewed.address, viewed.size, start, size);
+	});
+	return known && !overlaps && m_settled.Epoch() == clear_epoch;
+}
+
+bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* settled_out,
+                                     ColorClearFailReason* fail_out,
+                                     const ColorClearView* precomputed_view,
+                                     const uint64_t*       expected_serial,
+                                     bool*                 fast_cpu_out,
+                                     uint8_t*              fast_fail_out,
+                                     ColorClearWatchAliases* watch_aliases_out) {
+	if (settled_out != nullptr) {
+		*settled_out = false;
+	}
+	if (fail_out != nullptr) {
+		*fail_out = ColorClearFailReason::None;
+	}
+	if (fast_cpu_out != nullptr) {
+		*fast_cpu_out = false;
+	}
+	if (fast_fail_out != nullptr) {
+		*fast_fail_out = 0;
+	}
+	if (watch_aliases_out != nullptr) {
+		*watch_aliases_out = {};
+	}
+	const auto fail = [&](ColorClearFailReason reason) {
+		if (fail_out != nullptr) {
+			*fail_out = reason;
+		}
+		return false;
+	};
 	if (!id || !desc.candidate || desc.type == BindingType::VideoOut ||
 	    (desc.info.metadata.kind != ImageMetadataKind::Dcc &&
 	     desc.info.metadata.kind != ImageMetadataKind::Cmask)) {
-		return false;
+		return fail(ColorClearFailReason::KeyMiss);
 	}
 	const auto  range = desc.info.metadata.range;
 	const auto& view  = desc.view_info;
 	if (range.size == 0 || view.level_count != 1) {
-		return false;
+		return fail(ColorClearFailReason::KeyMiss);
 	}
-	const auto clear_view = ComputeColorClearView(desc, view.base_layer);
+	const auto clear_view =
+	    precomputed_view != nullptr ? *precomputed_view : ComputeColorClearView(desc, view.base_layer);
 	if (clear_view.error != ColorClearViewError::None || clear_view.mip_size == 0) {
-		return false;
+		return fail(ColorClearFailReason::KeyMiss);
 	}
 	const auto viewed = clear_view.viewed;
-	if (m_page_manager.HasHotPages() || m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
-		return false;
+	if (m_page_manager.HasHotPages()) {
+		return fail(ColorClearFailReason::HotPages);
+	}
+	if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
+		return fail(ColorClearFailReason::GpuOwned);
 	}
 	const auto clear_epoch = ColorClearEpoch();
 	const auto mapping     = LibKernel::Memory::BackingEpoch();
+	const auto gpu_gen     = m_buffer_cache.GpuWriteGeneration();
+	const auto cur_hot_gen = m_page_manager.HotPromotionCount();
 	Common::SmallVector<uint8_t, 16> expected;
-	bool                             check_sole_cpu = false;
-	uint64_t                         memo_cpu_epoch = 0;
+	bool                             memo_fmt_ok       = false;
+	bool                             memo_has_stamps   = false;
+	bool                             memo_watched      = false;
+	bool                             check_sole_cpu    = false;
+	bool                             is_memo_settled   = false;
+	bool                             memo_can_rearm    = false;
+	uint64_t                         memo_viewed_stamp = 0;
+	uint64_t                         memo_cpu_epoch    = 0;
+	uint64_t                         memo_clear_epoch  = 0;
+	vk::Format                       matched_format    = view.format;
+	ColorClearKey                    matched_key {};
+	ColorClearWatchAliases           memo_aliases {};
+	auto                             lock_fail = ColorClearFailReason::None;
 	{
 		Common::ScopedLock lock {m_lock};
 		const auto*        image = m_slot_images.try_get(id);
-		if (image == nullptr || !image->registered || !FullyWatched(*image) || image->IsCpuDirty() ||
-		    image->IsBufferModified() || !image->IsGpuModified()) {
-			return false;
-		}
-		const auto          image_data = image->info.data;
-		const ColorClearKey key {
-		    image->serial, viewed, clear_view.slice_size, desc.info.metadata.clear_word,
-		    clear_view.image_first, clear_view.count, view.base_level, view.format,
-		    desc.info.guest_format, desc.info.metadata.kind, desc.type, desc.info.IsDepth(),
-		    desc.info.metadata.dcc_alpha_msb, desc.info.metadata.clear_register_valid, desc.candidate};
-		auto& memo = (*m_clear_memos)[ColorClearMemoSlot(id, view.base_level, clear_view.image_first,
-		                                                 clear_view.count, view.format, m_clear_memos->size())];
-		if (memo.settled || !memo.applied_clear || !(memo.key == key) ||
-		    memo.content_version != image->ContentVersion() || memo.writes != image->write_count ||
-		    memo.codes.size() != clear_view.count ||
-		    !m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, viewed.address, viewed.size) ||
-		    !m_buffer_cache.GpuUnwrittenSince(memo.gpu_epoch, image_data.address, image_data.size) ||
-		    !ColorClearBackingKept(memo.mapping, memo.has_stamps, memo.viewed_stamp, memo.image_stamp,
-		                           viewed, image_data, mapping) ||
-		    LibKernel::Memory::BackingEpoch() != mapping) {
-			return false;
-		}
-		memo.mapping = mapping;
-		if (memo.sole_backing && memo.cpu_epoch != 0 && memo.clear_epoch == clear_epoch) {
-			check_sole_cpu = true;
-			memo_cpu_epoch = memo.cpu_epoch;
-		}
-		for (const auto code: memo.codes) {
-			expected.push_back(code);
+		if (image == nullptr) {
+			lock_fail = ColorClearFailReason::KeyMiss;
+		} else if (expected_serial != nullptr &&
+		           (image->serial != *expected_serial || image->info.metadata != desc.info.metadata ||
+		            m_surface_metas.contains(desc.info.metadata.range.address))) {
+			lock_fail = ColorClearFailReason::MetaMismatch;
+		} else {
+			const auto image_data = image->info.data;
+			const auto make_key   = [&](vk::Format fmt) {
+				return ColorClearKey {
+				    image->serial, viewed, clear_view.slice_size, desc.info.metadata.clear_word,
+				    clear_view.image_first, clear_view.count, view.base_level, fmt,
+				    desc.info.guest_format, desc.info.metadata.kind, desc.type, desc.info.IsDepth(),
+				    desc.info.metadata.dcc_alpha_msb, desc.info.metadata.clear_register_valid, desc.candidate};
+			};
+			matched_key = make_key(view.format);
+			ColorClearMemo* found = &(*m_clear_memos)[ColorClearMemoSlot(
+			    id, view.base_level, clear_view.image_first, clear_view.count, view.format, desc.type,
+			    desc.candidate, m_clear_memos->size())];
+			if (!(found->key == matched_key) && desc.type == BindingType::Texture &&
+			    view.format != desc.info.pixel_format) {
+				const auto alt_key = make_key(desc.info.pixel_format);
+				auto*      alt     = &(*m_clear_memos)[ColorClearMemoSlot(
+				    id, view.base_level, clear_view.image_first, clear_view.count, desc.info.pixel_format,
+				    desc.type, desc.candidate, m_clear_memos->size())];
+				if (alt->key == alt_key) {
+					found          = alt;
+					matched_key    = alt_key;
+					matched_format = desc.info.pixel_format;
+				}
+			}
+			if (!(found->key == matched_key) || found->codes.size() != clear_view.count) {
+				lock_fail = ColorClearFailReason::KeyMiss;
+			} else if (!m_buffer_cache.GpuUnwrittenSince(found->gpu_epoch, viewed.address, viewed.size)) {
+				lock_fail = ColorClearFailReason::GpuOwned;
+			} else if (!ColorClearBackingKept(found->mapping, found->has_stamps, found->viewed_stamp,
+			                                  found->image_stamp, viewed, image_data, mapping) ||
+			           LibKernel::Memory::BackingEpoch() != mapping) {
+				lock_fail = ColorClearFailReason::Backing;
+			} else if (!found->settled && (!found->applied_clear || !image->registered ||
+			                               !FullyWatched(*image) || image->IsCpuDirty())) {
+				lock_fail = ColorClearFailReason::NotApplied;
+			} else if (!found->settled && image->IsBufferModified()) {
+				lock_fail = ColorClearFailReason::BufMod;
+			} else if (!found->settled && !image->IsGpuModified()) {
+				lock_fail = ColorClearFailReason::NotGpu;
+			} else if (!found->settled && found->content_version != image->ContentVersion()) {
+				lock_fail = ColorClearFailReason::VerDiff;
+			} else if (!found->settled &&
+			           !m_buffer_cache.GpuUnwrittenSince(found->gpu_epoch, image_data.address, image_data.size)) {
+				lock_fail = ColorClearFailReason::GpuEpoch;
+			} else {
+				const bool fmt_ok = ColorClearCompatible(view.format, matched_format) || found->settled;
+				is_memo_settled   = found->settled;
+				bool aliases_unwritten = found->watch_aliases.size() <= ColorClearWatchAliases::Max;
+				if (found->watched && aliases_unwritten) {
+					for (const auto& alias: found->watch_aliases) {
+						if (!m_buffer_cache.GpuUnwrittenSince(found->gpu_epoch, alias.address, alias.size)) {
+							aliases_unwritten = false;
+							break;
+						}
+					}
+				}
+				if (found->watched && !aliases_unwritten) {
+					found->watched = false;
+					found->watch_aliases.clear();
+					lock_fail = ColorClearFailReason::GpuOwned;
+				} else {
+					if (found->watched) {
+						for (const auto& alias: found->watch_aliases) {
+							memo_aliases.ranges[memo_aliases.count++] = alias;
+						}
+					}
+					found->mapping    = mapping;
+					found->gpu_epoch  = gpu_gen;
+					const bool disjoint = image_data.End() <= viewed.address || viewed.End() <= image_data.address;
+					memo_fmt_ok       = fmt_ok;
+					memo_has_stamps   = found->has_stamps;
+					memo_viewed_stamp = found->viewed_stamp;
+					memo_watched      = fmt_ok && found->has_stamps && found->watched && found->hot_gen == cur_hot_gen;
+					memo_can_rearm    = found->sole_backing && (disjoint || found->cpu_epoch != 0);
+					memo_cpu_epoch    = found->cpu_epoch;
+					memo_clear_epoch  = found->clear_epoch;
+					check_sole_cpu    = fmt_ok && found->sole_backing && found->cpu_epoch != 0;
+					for (const auto code: found->codes) {
+						expected.push_back(code);
+					}
+				}
+			}
 		}
 	}
-	if (check_sole_cpu && TrackedCpuEpoch(m_buffer_cache, m_page_manager, viewed) == memo_cpu_epoch) {
+	if (lock_fail != ColorClearFailReason::None) {
+		return fail(lock_fail);
+	}
+	const bool watched_fast = memo_watched &&
+	                          ColorClearEpochKept(memo_clear_epoch, clear_epoch, viewed) &&
+	                          !m_page_manager.HasHotPages() && m_page_manager.HotPromotionCount() == cur_hot_gen &&
+	                          IsDccMetadataWatched(viewed, memo_aliases);
+	const bool cpu_fast = !watched_fast && check_sole_cpu && ColorClearEpochKept(memo_clear_epoch, clear_epoch, viewed) &&
+	                      TrackedCpuEpoch(m_buffer_cache, m_page_manager, viewed) == memo_cpu_epoch;
+	if (watched_fast || cpu_fast) {
+		if (memo_clear_epoch != clear_epoch && m_settled.Epoch() == clear_epoch) {
+			Common::ScopedLock lock {m_lock};
+			auto& memo = (*m_clear_memos)[ColorClearMemoSlot(
+			    id, view.base_level, clear_view.image_first, clear_view.count, matched_format,
+			    desc.type, desc.candidate, m_clear_memos->size())];
+			if (memo.key == matched_key && memo.clear_epoch == memo_clear_epoch) {
+				memo.clear_epoch = clear_epoch;
+			}
+		}
+		NoteSettledMetadata(viewed);
+		if (is_memo_settled && settled_out != nullptr) {
+			*settled_out = true;
+		}
+		if (fast_cpu_out != nullptr) {
+			*fast_cpu_out = watched_fast;
+		}
+		if (watched_fast && watch_aliases_out != nullptr) {
+			*watch_aliases_out = memo_aliases;
+		}
 		return true;
 	}
+	const bool             can_arm = memo_fmt_ok && memo_has_stamps && !m_page_manager.HasHotPages();
+	ColorClearWatchAliases armed_aliases {};
+	const bool             armed_watch   = can_arm && ArmDccMetadataWatch(viewed, memo_viewed_stamp, armed_aliases);
+	const uint64_t         watch_hot_gen = m_page_manager.HotPromotionCount();
+	if (armed_watch) {
+		NoteSettledMetadata(viewed);
+		for (uint8_t i = 0; i < armed_aliases.count; ++i) {
+			NoteSettledMetadata(armed_aliases.ranges[i]);
+		}
+	}
+	const uint64_t watch_clear_epoch = m_settled.Epoch();
+	const uint64_t pre_cpu_epoch =
+	    (!armed_watch && memo_can_rearm) ? TrackedCpuEpoch(m_buffer_cache, m_page_manager, viewed) : 0;
 	std::vector<uint8_t> bytes;
 	for (uint32_t slice = 0; slice < clear_view.count; ++slice) {
 		bool           readable = true;
@@ -2429,11 +2917,91 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc) {
 		const auto     code = ReadUniformColorClearCode(desc, viewed.address + clear_view.slice_size * slice,
 		                                                clear_view.mip_size, bytes, clear, readable);
 		if (!readable || code != expected.begin()[slice]) {
-			return false;
+			return fail(ColorClearFailReason::ReadFail);
 		}
 	}
-	return LibKernel::Memory::BackingEpoch() == mapping &&
-	       !m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size);
+	if (LibKernel::Memory::BackingEpoch() != mapping) {
+		return fail(ColorClearFailReason::Backing);
+	}
+	if (m_buffer_cache.IsRegionGpuModified(viewed.address, viewed.size)) {
+		return fail(ColorClearFailReason::GpuOwned);
+	}
+	bool all_aliases_gpu_clean = true;
+	if (armed_watch) {
+		for (uint8_t i = 0; i < armed_aliases.count; ++i) {
+			const auto& alias = armed_aliases.ranges[i];
+			if (!m_buffer_cache.GpuUnwrittenSince(gpu_gen, alias.address, alias.size)) {
+				all_aliases_gpu_clean = false;
+				break;
+			}
+		}
+	}
+	if (armed_watch && !all_aliases_gpu_clean) {
+		return fail(ColorClearFailReason::GpuOwned);
+	}
+	if (armed_watch && all_aliases_gpu_clean && !m_page_manager.HasHotPages() &&
+	    m_page_manager.HotPromotionCount() == watch_hot_gen &&
+	    ColorClearEpochKept(watch_clear_epoch, m_settled.Epoch(), viewed) &&
+	    IsDccMetadataWatched(viewed, armed_aliases)) {
+		const auto post_clear_epoch = m_settled.Epoch();
+		{
+			Common::ScopedLock lock {m_lock};
+			auto& memo = (*m_clear_memos)[ColorClearMemoSlot(
+			    id, view.base_level, clear_view.image_first, clear_view.count, matched_format,
+			    desc.type, desc.candidate, m_clear_memos->size())];
+			if (memo.key == matched_key && memo.has_stamps && memo.viewed_stamp == memo_viewed_stamp) {
+				memo.watched     = true;
+				memo.hot_gen     = watch_hot_gen;
+				memo.clear_epoch = post_clear_epoch;
+				memo.mapping     = mapping;
+				memo.watch_aliases.assign(armed_aliases.ranges.begin(),
+				                          armed_aliases.ranges.begin() + armed_aliases.count);
+			}
+		}
+		if (is_memo_settled && settled_out != nullptr) {
+			*settled_out = true;
+		}
+		if (fast_cpu_out != nullptr) {
+			*fast_cpu_out = true;
+		}
+		if (watch_aliases_out != nullptr) {
+			*watch_aliases_out = armed_aliases;
+		}
+	} else {
+		if (fast_fail_out != nullptr) {
+			if (!memo_fmt_ok) {
+				*fast_fail_out = 1;
+			} else if (!memo_has_stamps) {
+				*fast_fail_out = 2;
+			} else if (!armed_watch) {
+				*fast_fail_out = 3;
+			} else {
+				*fast_fail_out = 4;
+			}
+		}
+		if (!armed_watch && memo_can_rearm && pre_cpu_epoch != 0 &&
+		    TrackedCpuEpoch(m_buffer_cache, m_page_manager, viewed) == pre_cpu_epoch) {
+			NoteSettledMetadata(viewed);
+			const auto post_clear_epoch = m_settled.Epoch();
+			if (post_clear_epoch == clear_epoch) {
+				{
+					Common::ScopedLock lock {m_lock};
+					auto& memo = (*m_clear_memos)[ColorClearMemoSlot(
+					    id, view.base_level, clear_view.image_first, clear_view.count, matched_format,
+					    desc.type, desc.candidate, m_clear_memos->size())];
+					if (memo.key == matched_key && memo.sole_backing) {
+						memo.clear_epoch = post_clear_epoch;
+						memo.cpu_epoch   = pre_cpu_epoch;
+						memo.mapping     = mapping;
+					}
+				}
+				if (is_memo_settled && settled_out != nullptr) {
+					*settled_out = true;
+				}
+			}
+		}
+	}
+	return true;
 }
 
 void TextureCache::RefreshImage(ImageId id) {
@@ -3585,8 +4153,50 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 }
 
 void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Format format,
-                                    const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs) {
-	auto& image = m_slot_images[id];
+                                    const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs,
+                                    bool preserve_clear_content) {
+	auto&      image = m_slot_images[id];
+	const bool already_clean_gpu =
+	    preserve_clear_content && !image.info.IsDepth() && image.IsGpuModified() &&
+	    !image.IsBufferModified() && !image.IsCpuDirty();
+	bool keep_clear_content = false;
+	if (already_clean_gpu) {
+		const auto cv = image.ContentVersion();
+		if (image.applied_clears_version != cv) {
+			image.applied_clears.clear();
+			image.applied_clears_version = cv;
+		}
+		bool             conflict         = false;
+		constexpr size_t MaxAppliedClears = 512;
+		for (const auto& run: runs) {
+			const uint32_t run_end = run.first + run.count;
+			for (const auto& prev: image.applied_clears) {
+				if (prev.level != range.baseMipLevel) continue;
+				const uint32_t prev_end = prev.first_layer + prev.layer_count;
+				if (run.first < prev_end && prev.first_layer < run_end &&
+				    !ColorClearCompatible(prev.format, prev.color, format, run.clear.color)) {
+					conflict = true;
+					break;
+				}
+			}
+			if (conflict) break;
+		}
+		if (!conflict && image.applied_clears.size() + runs.size() <= MaxAppliedClears) {
+			keep_clear_content = true;
+			for (const auto& run: runs) {
+				const bool exists = std::ranges::any_of(
+				    image.applied_clears, [&](const Image::AppliedColorClear& prev) {
+					    return prev.level == range.baseMipLevel && prev.first_layer == run.first &&
+					           prev.layer_count == run.count &&
+					           ColorClearCompatible(prev.format, prev.color, format, run.clear.color);
+				    });
+				if (!exists) {
+					image.applied_clears.push_back(
+					    {range.baseMipLevel, run.first, run.count, format, run.clear.color});
+				}
+			}
+		}
+	}
 	const auto aspects = image.info.IsDepth() ? ImageViewOps::DepthAspectMask(image.backing.format)
 	                                          : vk::ImageAspectFlagBits::eColor;
 	EXIT_IF(range.baseMipLevel >= image.info.resources.levels);
@@ -3638,7 +4248,8 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 			const bool uniform = runs.size() == 1 && runs.front().first <= first &&
 			                     runs.front().first + runs.front().count >= first + count;
 			const auto area = BeginColorRendering(image, format, range.baseMipLevel, first, count,
-			                                      uniform ? &runs.front().clear : nullptr, native);
+			                                      uniform ? &runs.front().clear : nullptr, native,
+			                                      keep_clear_content);
 			if (!uniform) {
 				for (const auto& run: runs) {
 					const auto begin = std::max(run.first, first);
@@ -3658,7 +4269,7 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 			const ImageSubresourceRange cleared {range.baseMipLevel, range.levelCount, run.first, run.count};
 			const auto run_barriers =
 			    image.GetBarriers(image.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
-			                      vk::PipelineStageFlagBits2::eTransfer, cleared);
+			                      vk::PipelineStageFlagBits2::eTransfer, cleared, keep_clear_content);
 			barriers.insert(barriers.end(), run_barriers.begin(), run_barriers.end());
 			if (image.info.IsVolume()) {
 				break;
@@ -3682,13 +4293,20 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 			}
 		}
 	}
-	CommitGpuWrite(image);
+	if (keep_clear_content && image.IsGpuModified() && !image.IsBufferModified() && !image.IsCpuDirty()) {
+		image.LayoutChanged(false);
+		image.gpu_write_sequence = Image::gpu_write_sequences.fetch_add(1u, std::memory_order_relaxed) + 1u;
+		DropPendingMetaClears(image.info.data.address, image.info.data.size);
+	} else {
+		CommitGpuWrite(image);
+	}
 }
 
 vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, uint32_t level,
                                              uint32_t layer, uint32_t layers,
                                              const vk::ClearValue* clear,
-                                             const CommandRecorder& command) {
+                                             const CommandRecorder& command,
+                                             bool from_color_clear) {
 	ImageViewInfo view {};
 	view.format      = format;
 	view.type        = layers == 1 ? vk::ImageViewType::e2D : vk::ImageViewType::e2DArray;
@@ -3699,7 +4317,7 @@ vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, ui
 	image.Transit(image.PreferredLayout(vk::ImageLayout::eColorAttachmentOptimal),
 	              vk::AccessFlagBits2::eColorAttachmentRead |
 	                  vk::AccessFlagBits2::eColorAttachmentWrite,
-	              {}, command);
+	              {}, command, from_color_clear);
 	vk::RenderingAttachmentInfo attachment {};
 	attachment.imageView   = image.FindView(view);
 	attachment.imageLayout = image.PreferredLayout(vk::ImageLayout::eColorAttachmentOptimal);
@@ -4280,6 +4898,7 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool inc
 }
 
 bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
+	DisarmDccMetadataWatch(address, size, true);
 	DropPendingMetaClearsAround(address, size);
 	if (m_settled.MaybeSettled(address, size)) {
 		ForgetSettledMetadata(address, size);
@@ -4791,6 +5410,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		}
 	}
 	m_surface_metas.erase(meta_first, meta_last);
+	DisarmDccMetadataWatch(address, size, true);
 	DropPendingMetaClears(address, size);
 	m_meta_epoch.fetch_add(1, std::memory_order_relaxed);
 	Common::SmallVector<ImageId, 16> deleted_images;
