@@ -1272,7 +1272,9 @@ public:
 				library.flags = Flag::eFragmentShader;
 				library.pNext = &view_only;
 				pick(true);
-				create.pMultisampleState  = &multisampling;
+				create.pMultisampleState =
+				    FragmentLibraryMultisample(m_key.static_params, FragmentReadsSamples(m_stages[3])) ? &multisampling
+				                                                                                       : nullptr;
 				create.pDepthStencilState = &depth_stencil_info;
 				create.layout             = layout;
 				break;

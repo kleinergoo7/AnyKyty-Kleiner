@@ -61,6 +61,17 @@ void PlaceBackgroundCompileThread(bool low_priority);
 
 [[nodiscard]] const char*& PipelineRouteNote();
 
+[[nodiscard]] inline bool FragmentReadsSamples(const ShaderModule* pixel) {
+	return pixel != nullptr && std::ranges::any_of(pixel->info.info.inputs, [](const auto& input) {
+		       return input.kind == ShaderRecompiler::IR::StageInputKind::SampleId ||
+		              input.kind == ShaderRecompiler::IR::StageInputKind::BaryCoordSmoothSample;
+	       });
+}
+
+[[nodiscard]] inline bool FragmentLibraryMultisample(const PipelineStaticParameters& params, bool reads_samples) {
+	return params.sample_shading_enable || reads_samples;
+}
+
 [[nodiscard]] std::string LibraryPartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
                                          const std::array<const ShaderModule*, 4>& stages, vk::PipelineLayout layout);
 
@@ -76,7 +87,7 @@ struct StageLibraryStates {
 [[nodiscard]] StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded);
 
 [[nodiscard]] inline bool RecordedLibrariesWanted(const std::array<const ShaderModule*, 4>& stages) {
-	return stages[0] != nullptr && stages[3] != nullptr && std::ranges::any_of(stages, [](const ShaderModule* stage) {
+	return stages[0] != nullptr && std::ranges::any_of(stages, [](const ShaderModule* stage) {
 		       return stage != nullptr && stage->info.bindings.generic_graphics;
 	       });
 }

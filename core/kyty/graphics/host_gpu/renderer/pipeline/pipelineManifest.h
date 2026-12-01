@@ -97,6 +97,9 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest,
 [[nodiscard]] uint64_t ManifestModuleIdentity(const ManifestModule&     module,
                                               std::span<const uint32_t> static_state);
 [[nodiscard]] uint64_t ManifestPipelineIdentity(const ManifestPipeline& pipeline);
+[[nodiscard]] bool           ManifestHasGenericForm(const ManifestModule& module);
+[[nodiscard]] ManifestModule ManifestGenericForm(const ManifestModule& module);
+[[nodiscard]] bool           ManifestServedByGenericForm(const ManifestModule& module);
 void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
                          std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
                          PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
