@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -168,6 +169,7 @@ struct PipeRecord {
 	bool                    neg = false, clip = true, mhull = false, pvlast = false, sshade = false, a2c = false;
 	uint32_t                pcp = 0, poly = 0, samples = 1;
 	uint8_t                 sources = 0;
+	bool                    stage_only = false;
 };
 
 struct Normalized {
@@ -255,6 +257,45 @@ struct Census {
 			                              record.pvlast, record.sshade, record.a2c, record.pcp, record.poly, record.samples);
 			records.emplace_back(XXH3_64bits(text.data(), text.size()), record);
 		}
+		if (source == Prepared) {
+			std::vector<GraphicsPipelineKey> keys;
+			for (const auto& pipeline: manifest.pipelines) {
+				const bool generic = std::ranges::any_of(pipeline.stages, [&](uint32_t stage) {
+					return stage < manifest.modules.size() && manifest.modules[stage].generic_graphics;
+				});
+				if (generic && pipeline.key.static_params.patch_control_points == 0 &&
+				    pipeline.stages[1] == ManifestPipeline::NoStage)
+					keys.push_back(pipeline.key);
+			}
+			const auto states = ChooseStageLibraryStates(keys);
+			const auto stage_library = [&](size_t slot, uint64_t id, const GraphicsPipelineKey& state) {
+				PipeRecord record;
+				if (id != 0) record.stages[slot] = id;
+				const auto& p     = state.static_params;
+				record.neg        = p.negative_one_to_one;
+				record.clip       = p.depth_clip_enable;
+				record.mhull      = p.merged_hull != 0;
+				record.pvlast     = p.provoking_vtx_last;
+				record.sshade     = p.sample_shading_enable;
+				record.a2c        = p.alpha_to_coverage_enable;
+				record.poly       = static_cast<uint32_t>(p.polygon_mode);
+				record.samples    = p.samples;
+				record.stage_only = true;
+				const auto text   = fmt::format("stage.{}.{:x}.{}{}{}{}{}{}.{}.{}", slot, id, record.neg, record.clip,
+				                                record.mhull, record.pvlast, record.sshade, record.a2c, record.poly,
+				                                record.samples);
+				records.emplace_back(XXH3_64bits(text.data(), text.size()), record);
+			};
+			for (size_t i = 0; i < manifest.modules.size(); ++i) {
+				const auto& module = manifest.modules[i];
+				if (!module.generic_graphics) continue;
+				const bool pixel = module.stage == ShaderType::Pixel;
+				if (!pixel && module.stage != ShaderType::Vertex && module.stage != ShaderType::Mesh) continue;
+				for (const auto& state: pixel ? states.fragment : states.pre_rasterization)
+					stage_library(pixel ? 3 : 0, ids[i], state);
+			}
+			for (const auto& state: states.fragment) stage_library(3, 0, state);
+		}
 		std::scoped_lock lock(mutex);
 		for (auto& [id, module]: fresh) {
 			auto [slot, inserted] = modules.try_emplace(id);
@@ -277,6 +318,7 @@ int RunKeyCensus(int argc, char** argv) {
 	std::vector<std::string> stores, recorded_paths, prepared_paths;
 	std::string              programs_path, dump_path;
 	uint32_t                 threads = 4, list = 0;
+	bool                     dynamic_clip = true;
 	const auto add_paths = [](std::vector<std::string>& into, const std::string& arg) {
 		if (!arg.empty() && arg[0] == '@') {
 			std::ifstream in(arg.substr(1));
@@ -294,14 +336,16 @@ int RunKeyCensus(int argc, char** argv) {
 		else if (arg == "--dump" && i + 1 < argc) dump_path = argv[++i];
 		else if (arg == "--threads" && i + 1 < argc) threads = std::max(1u, static_cast<uint32_t>(std::stoul(argv[++i])));
 		else if (arg == "--list" && i + 1 < argc) list = static_cast<uint32_t>(std::stoul(argv[++i]));
+		else if (arg == "--static-depth-clip") dynamic_clip = false;
 		else add_paths(recorded_paths, std::string(arg));
 	}
 	if (stores.empty() || recorded_paths.empty()) {
 		std::fprintf(stderr, "usage: kyty_variant_bench --census --store CODE [--store CODE]... [--threads N] [--list N] "
-		                     "[--prepared KPM|@LIST]... [--programs LIST] [--dump TSV] KPM|@LIST...\n");
+		                     "[--prepared KPM|@LIST]... [--programs LIST] [--dump TSV] [--static-depth-clip] KPM|@LIST...\n");
 		return 2;
 	}
 	IR::SetRuntimeImageTableLimit(262144u);
+	SetDynamicDepthClip(dynamic_clip);
 	Census census;
 	for (const auto& store: stores) ReadCodeStore(ReadFile(store), census.code);
 	std::vector<std::pair<std::string, uint8_t>> jobs;
@@ -438,13 +482,15 @@ int RunKeyCensus(int argc, char** argv) {
 		};
 		const auto* first = stage(0);
 		const auto* pixel = stage(3);
+		if (pipe.stage_only && ((pipe.stages[0] != 0 && first == nullptr) || (pipe.stages[3] != 0 && pixel == nullptr)))
+			continue;
 		if (first != nullptr) {
 			Fields pr;
 			Prefixed(pr, first->kind + ":", first->fields);
 			if (const auto* hull = stage(1)) Prefixed(pr, "hs:", hull->fields);
 			if (const auto* domain = stage(2)) Prefixed(pr, "ds:", domain->fields);
 			pr["neg"]    = pipe.neg ? "1" : "0";
-			pr["noclip"] = pipe.clip ? "0" : "1";
+			if (!DynamicDepthClip()) pr["noclip"] = pipe.clip ? "0" : "1";
 			pr["pcp"]    = std::to_string(pipe.pcp);
 			pr["mhull"]  = pipe.mhull ? "1" : "0";
 			pr["pvlast"] = pipe.pvlast ? "1" : "0";
@@ -460,6 +506,7 @@ int RunKeyCensus(int argc, char** argv) {
 			if (pipe.sources & Recorded) program.recorded.emplace(Serialize(fields), &fields);
 			if (pipe.sources & Prepared) program.prepared.emplace(Serialize(fields), &fields);
 		}
+		if (pipe.stage_only && first != nullptr) continue;
 		Fields fs;
 		if (pixel != nullptr) Prefixed(fs, "ps:", pixel->fields);
 		const bool reads_samples = pixel != nullptr && (pixel->fields.contains("sample") || pixel->fields.contains("sshade"));
