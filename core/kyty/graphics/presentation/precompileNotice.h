@@ -7,21 +7,14 @@
 
 namespace Libs::Graphics {
 
-enum class PrecompileNoticeState : uint32_t {
-	Waiting,
-	Compiling,
-};
-
 struct PrecompileNotice {
-	bool                  visible = false;
-	PrecompileNoticeState state   = PrecompileNoticeState::Waiting;
-	uint32_t done     = 0;
-	uint32_t total    = 0;
-	uint32_t shaders  = 0;
-	uint32_t waited_pipelines = 0;
-	uint32_t seconds_waited   = 0;
-	uint64_t waiting_hash     = 0;
-	uint32_t waiting_seconds  = 0;
+	bool        visible         = false;
+	uint32_t    waiting_threads = 0;
+	uint32_t    seconds         = 0;
+	uint64_t    waiting_hash    = 0;
+	uint32_t    hash_seconds    = 0;
+	const char* cause           = nullptr;
+	const char* why             = nullptr;
 };
 
 void ShowPrecompileNotice(const PrecompileNotice& notice);
@@ -38,6 +31,7 @@ struct ManifestProgress {
 };
 
 void ShowManifestProgress(const ManifestProgress& progress);
+void MarkGameRunning();
 void HideManifestProgress();
 [[nodiscard]] bool ManifestProgressVisible() noexcept;
 

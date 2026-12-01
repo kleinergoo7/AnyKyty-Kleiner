@@ -35,7 +35,6 @@ constexpr std::int32_t ScreenLinesPerScale = 180;
 constexpr auto RateWindow = std::chrono::seconds(10);
 constexpr auto EstimatePeriod = std::chrono::seconds(1);
 constexpr auto EstimateSpan = std::chrono::seconds(2);
-constexpr auto WaitingLinger = std::chrono::seconds(2);
 
 constexpr std::array<std::array<std::uint8_t, GlyphHeight>, 95> Glyphs{{
     {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},
@@ -135,13 +134,6 @@ constexpr std::array<std::array<std::uint8_t, GlyphHeight>, 95> Glyphs{{
     {0x00, 0x00, 0x00, 0x00, 0x08, 0x15, 0x02, 0x00, 0x00},
 }};
 
-struct Notice {
-    Libs::Graphics::PrecompileNotice data;
-    Clock::time_point since;
-    std::uint64_t waitingHash = 0;
-    std::uint32_t waitingSeconds = 0;
-    Clock::time_point waitingAt;
-};
 
 struct Manifest {
     Libs::Graphics::ManifestProgress data;
@@ -153,8 +145,9 @@ struct Manifest {
 
 struct NoticeState {
     std::mutex mutex;
-    std::optional<Notice> notice;
+    std::optional<Libs::Graphics::PrecompileNotice> notice;
     std::optional<Manifest> manifest;
+    bool gameRunning = false;
 };
 
 NoticeState& State() {
@@ -165,7 +158,7 @@ NoticeState& State() {
 std::atomic<std::uint64_t> visualRevision{0};
 
 void PublishVisibility(const NoticeState& state) {
-    const bool visible = state.notice.has_value() || state.manifest.has_value();
+    const bool visible = state.notice.has_value() || (state.manifest.has_value() && !state.gameRunning);
     const auto revision = visualRevision.load(std::memory_order_relaxed);
     if (visible != ((revision & 1u) != 0)) visualRevision.store(revision + 1, std::memory_order_release);
 }
@@ -239,43 +232,25 @@ struct Snapshot {
     std::uint32_t total = 0;
     double elapsed = 0.0;
     bool manifest = false;
-    std::uint64_t cached = 0;
-    std::uint64_t translated = 0;
-    std::uint64_t compiled = 0;
     std::optional<double> remaining;
-    std::uint64_t waitingHash = 0;
-    std::uint32_t waitingSeconds = 0;
+    std::optional<Libs::Graphics::PrecompileNotice> blocking;
 };
 
-std::optional<Snapshot> Take() {
+std::optional<Snapshot> Take(bool loading) {
     auto& state = State();
     std::lock_guard lock(state.mutex);
-    if (!state.notice.has_value() && !state.manifest.has_value()) return std::nullopt;
-    const auto now = Clock::now();
+    const bool manifest = loading && state.manifest.has_value();
+    if (!state.notice.has_value() && !manifest) return std::nullopt;
     Snapshot shot;
-    if (state.manifest.has_value()) {
-        const auto& manifest = *state.manifest;
+    if (manifest) {
+        const auto& progress = *state.manifest;
         shot.manifest = true;
-        shot.done = manifest.data.done;
-        shot.total = std::max(manifest.data.total, manifest.data.done);
-        shot.elapsed = std::chrono::duration<double>(now - manifest.since).count();
-        shot.cached = manifest.data.cached;
-        shot.translated = manifest.data.translated;
-        shot.compiled = manifest.data.compiled;
-        shot.remaining = manifest.remaining;
+        shot.done = progress.data.done;
+        shot.total = std::max(progress.data.total, progress.data.done);
+        shot.elapsed = std::chrono::duration<double>(Clock::now() - progress.since).count();
+        shot.remaining = progress.remaining;
     }
-    if (state.notice.has_value()) {
-        const auto& notice = *state.notice;
-        if (!shot.manifest) {
-            shot.done = notice.data.done;
-            shot.total = std::max(notice.data.total, notice.data.done);
-            shot.elapsed = std::chrono::duration<double>(now - notice.since).count();
-        }
-        if (notice.waitingHash != 0 && now - notice.waitingAt < WaitingLinger) {
-            shot.waitingHash = notice.waitingHash;
-            shot.waitingSeconds = notice.waitingSeconds;
-        }
-    }
+    shot.blocking = state.notice;
     return shot;
 }
 
@@ -284,8 +259,20 @@ std::string Counts(const Snapshot& shot) {
 }
 
 std::string Waiting(const Snapshot& shot) {
-    if (shot.waitingHash == 0) return {};
-    return std::string("Waiting for shader ") + Hex(shot.waitingHash) + " (" + std::to_string(shot.waitingSeconds) + " s)";
+    if (!shot.blocking.has_value() || shot.blocking->waiting_hash == 0) return {};
+    return std::string("Waiting for shader ") + Hex(shot.blocking->waiting_hash) + " (" + std::to_string(shot.blocking->hash_seconds) + " s)";
+}
+
+std::string Cause(const Snapshot& shot) {
+    if (!shot.blocking.has_value() || shot.blocking->cause == nullptr) return {};
+    std::string text = std::string("Cause: ") + shot.blocking->cause;
+    if (shot.blocking->why != nullptr) text += std::string(", ") + shot.blocking->why;
+    return text;
+}
+
+std::string Fit(std::string text, std::int32_t columns) {
+    if (static_cast<std::int32_t>(text.size()) > columns) text.resize(static_cast<std::size_t>(columns));
+    return text;
 }
 
 std::string Remaining(const Snapshot& shot) {
@@ -307,12 +294,10 @@ void Bar(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::int32_t le
 void LayOutScreen(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::int32_t width, std::int32_t height) {
     std::vector<std::string> lines;
     const auto percent = shot.total != 0 ? static_cast<std::uint64_t>(shot.done) * 100 / shot.total : 0;
-    lines.push_back(shot.total != 0 ? Counts(shot) + "  (" + std::to_string(percent) + " %)" : std::string());
-    lines.push_back(shot.manifest ? "Shaders loaded from cache: " + std::to_string(shot.cached) : std::string());
-    lines.push_back(shot.manifest ? "Shaders translated: " + std::to_string(shot.translated) : std::string());
-    lines.push_back(shot.manifest ? "Pipelines compiled by the driver: " + std::to_string(shot.compiled) : std::string());
-    lines.push_back("Elapsed: " + Duration(shot.elapsed) + (shot.manifest ? "   Remaining: " + Remaining(shot) : std::string()));
-    lines.push_back(Waiting(shot));
+    if (shot.total != 0) lines.push_back(Counts(shot) + "  (" + std::to_string(percent) + " %)");
+    if (shot.manifest) lines.push_back("Elapsed: " + Duration(shot.elapsed) + "   Remaining: " + Remaining(shot));
+    if (const auto waiting = Waiting(shot); !waiting.empty()) lines.push_back(Fit(waiting, ScreenColumns));
+    if (const auto cause = Cause(shot); !cause.empty()) lines.push_back(Fit(cause, ScreenColumns));
     const std::string title = "Compiling shaders";
     const auto contentWidth = ScreenColumns * Advance - 1;
     const auto panelWidth = contentWidth + 2 * Padding;
@@ -338,17 +323,14 @@ void LayOutScreen(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::i
 
 void LayOutCompact(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::int32_t width, std::int32_t height) {
     std::vector<std::string> lines;
-    std::string first = "Compiling shaders";
-    if (shot.total != 0) first += ": " + Counts(shot);
-    first += " (" + Duration(shot.elapsed) + ")";
-    lines.push_back(first);
-    if (shot.manifest) lines.push_back("Remaining: " + Remaining(shot));
-    if (const auto waiting = Waiting(shot); !waiting.empty()) lines.push_back(waiting);
+    const auto seconds = shot.blocking.has_value() ? shot.blocking->seconds : 0u;
+    lines.push_back("Compiling shaders (" + std::to_string(seconds) + " s)");
+    if (const auto waiting = Waiting(shot); !waiting.empty()) lines.push_back(Fit(waiting, CompactColumns));
+    if (const auto cause = Cause(shot); !cause.empty()) lines.push_back(Fit(cause, CompactColumns));
     const auto count = static_cast<std::int32_t>(lines.size());
     const auto contentWidth = CompactColumns * Advance - 1;
     const auto panelWidth = contentWidth + 2 * Padding;
-    const auto bar = shot.manifest ? Padding + BarHeight : 0;
-    const auto panelHeight = 2 * Padding + count * GlyphHeight + (count - 1) * (LinePitch - GlyphHeight) + bar;
+    const auto panelHeight = 2 * Padding + count * GlyphHeight + (count - 1) * (LinePitch - GlyphHeight);
     auto scale = Scale(height, CompactLinesPerScale);
     while (scale > 1 && ((panelWidth + 2 * Margin) * scale > width || (panelHeight + 2 * Margin) * scale > height)) --scale;
     const auto left = Margin * scale;
@@ -360,11 +342,6 @@ void LayOutCompact(AgcDriver::OverlayLayout& layout, const Snapshot& shot, std::
         if (index != 0) y += (LinePitch - GlyphHeight) * scale;
         Text(layout, lines[static_cast<std::size_t>(index)], contentLeft, y, scale, index == 0 ? AgcDriver::OverlayColor::Accent : AgcDriver::OverlayColor::Text);
         y += GlyphHeight * scale;
-        if (index == 0 && shot.manifest) {
-            y += Padding * scale;
-            Bar(layout, shot, contentLeft, y, contentWidth * scale, BarHeight * scale);
-            y += BarHeight * scale;
-        }
     }
 }
 
@@ -376,7 +353,7 @@ std::uint64_t Revision() noexcept {
 
 bool LayOut(AgcDriver::OverlayLayout& layout, VkExtent2D extent, bool loading) {
     if (extent.width == 0 || extent.height == 0) return false;
-    const auto shot = Take();
+    const auto shot = Take(loading);
     if (!shot.has_value()) return false;
     const auto width = static_cast<std::int32_t>(extent.width);
     const auto height = static_cast<std::int32_t>(extent.height);
@@ -415,20 +392,16 @@ void HideManifestProgress() {
 void ShowPrecompileNotice(const PrecompileNotice& notice) {
     auto& state = KytyShim::CompileNotice::State();
     std::lock_guard lock(state.mutex);
-    if (!notice.visible) {
-        state.notice.reset();
-        KytyShim::CompileNotice::PublishVisibility(state);
-        return;
-    }
-    const auto now = KytyShim::CompileNotice::Clock::now();
-    if (!state.notice.has_value()) state.notice = KytyShim::CompileNotice::Notice{notice, now};
-    state.notice->data = notice;
+    if (notice.visible) state.notice = notice;
+    else state.notice.reset();
     KytyShim::CompileNotice::PublishVisibility(state);
-    if (notice.waiting_hash != 0) {
-        state.notice->waitingHash = notice.waiting_hash;
-        state.notice->waitingSeconds = notice.waiting_seconds;
-        state.notice->waitingAt = now;
-    }
+}
+
+void MarkGameRunning() {
+    auto& state = KytyShim::CompileNotice::State();
+    std::lock_guard lock(state.mutex);
+    state.gameRunning = true;
+    KytyShim::CompileNotice::PublishVisibility(state);
 }
 
 void HidePrecompileNotice() {
