@@ -156,9 +156,26 @@ def select_compute_programs(args):
     return 0
 
 
+def compute_signatures(path):
+    rows = defaultdict(list)
+    with path.open() as stream:
+        if stream.readline().strip() != '# kyty pipeline manifest v1':
+            raise ValueError(f'unsupported pipeline manifest {path}')
+        for line in stream:
+            parts = line.split(maxsplit=3)
+            if len(parts) < 3 or parts[0] != 'M' or parts[2] != 'cs':
+                continue
+            match = re.search(r'(?:^|\s)code=([0-9a-f]{16})(?:\s|$)', line)
+            if match is None:
+                raise ValueError(f'invalid compute module in {path}')
+            rows[int(match[1], 16)].append(line if line.endswith('\n') else line + '\n')
+    return rows
+
+
 def prepare(args, binary):
     selected = set(args.select.read_text().split()) if args.select else None
     recipes = read_recipes(args.recipes, selected)
+    signatures = compute_signatures(args.signatures) if args.signatures else {}
     if not recipes or selected is not None and len(recipes) != len(selected):
         raise ValueError('missing selected recipes')
     root = Path(tempfile.mkdtemp(prefix='compute-', dir=binary.parent))
@@ -196,8 +213,10 @@ def prepare(args, binary):
                 with (work / 'translate.log').open('wb') as log:
                     payload = struct.pack('<Q8I', digest, *recipe, words) + code.raw
                     command = [binary, '--prepare-compute']
-                    if args.signatures:
-                        command.append(args.signatures.resolve(strict=True))
+                    if digest in signatures:
+                        recorded = work / 'signatures.kpm'
+                        recorded.write_text('# kyty pipeline manifest v1\n' + ''.join(signatures[digest]))
+                        command.append(recorded)
                     status = run_guarded(command, work, log, payload)
                 counts[status] += 1
                 print(f'{digest:016x}', index, status, sep='\t', file=report)
