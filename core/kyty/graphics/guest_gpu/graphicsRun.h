@@ -40,7 +40,10 @@ public:
 	[[nodiscard]] bool PostReadbackCommand(Common::UniqueFunction<void>&& command);
 	void PostUrgentCommand(Common::UniqueFunction<void>&& command, bool drain_copies);
 	uint64_t WaitForOrderedOperations(uint64_t begin, uint64_t end);
-	void NoteOrderedSequence(uint64_t sequence) noexcept { m_cp_ordered = std::max(m_cp_ordered, sequence); }
+	void NoteOrderedSequence(uint64_t sequence) noexcept {
+		auto& floor = m_queue_ordered[m_current_queue];
+		floor       = std::max(floor, sequence);
+	}
 
 	void Submit(std::span<const uint32_t> commands);
 	void SubmitCompute(uint32_t queue, std::span<const uint32_t> commands);
@@ -202,8 +205,8 @@ private:
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
 	size_t                        m_pending_first = 0;
 	size_t                        m_pending_count = 0;
-	void                          ForgetExecutedWrites();
-	uint64_t                      m_cp_ordered = 0;
+	void                             ForgetExecutedWrites();
+	std::array<uint64_t, QueueCount> m_queue_ordered {};
 	void PostUrgentCommandSync(Common::UniqueFunction<void>&& command, bool drain_copies);
 	void                                      RunUrgentCommands();
 	std::mutex                                m_urgent_mutex;

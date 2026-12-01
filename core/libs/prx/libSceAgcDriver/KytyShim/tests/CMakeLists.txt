@@ -206,6 +206,14 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_ordered_readback PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=1"
             PASS_REGULAR_EXPRESSION "kyty_shim_ordered_readback: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/PerQueueOrderingFloors.cpp)
+    add_test_executable(kyty_shim_per_queue_ordering_floors_tests ${CMAKE_CURRENT_SOURCE_DIR}/PerQueueOrderingFloorsMain.cpp)
+    configure_host_test_executable(kyty_shim_per_queue_ordering_floors_tests)
+    target_link_libraries(kyty_shim_per_queue_ordering_floors_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_per_queue_ordering_floors COMMAND kyty_shim_per_queue_ordering_floors_tests)
+    set_tests_properties(kyty_shim_per_queue_ordering_floors PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=1"
+            PASS_REGULAR_EXPRESSION "kyty_shim_per_queue_ordering_floors: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
