@@ -2294,7 +2294,7 @@ int main(int argc, char** argv) {
 		if (argc < 5) {
 			std::fprintf(stderr, "usage: kyty_variant_bench --dry-run MANIFEST CODE REFERENCE.shaders "
 			                     "[--history LOG]... [--threads N] [--cold] [--table-limit N] "
-			                     "[--sampler-limit N] [--rt-oracle N] [--rt-emulation] [--no-native-rt]\n");
+			                     "[--sampler-limit N] [--rt-oracle N] [--rt-emulation] [--no-native-rt] [--spirv DIR]\n");
 			return 2;
 		}
 		return RunShaderDryRun(argc, argv, ReadAll(argv[2]), ReadStore(ReadAll(argv[3])));
