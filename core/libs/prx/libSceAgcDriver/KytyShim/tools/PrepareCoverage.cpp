@@ -390,7 +390,7 @@ struct Coverage {
 			if (!built.ok) {
 				reason = "record-" + built.refusal;
 				++tally.misses[reason];
-				if (list) tally.lines.push_back(fmt::format("miss {:016x} {}", hash, reason));
+				if (list) tally.lines.push_back(fmt::format("miss {:016x} {} {}", hash, reason, Text(requested)));
 				continue;
 			}
 			const auto wanted = KeyOf(requested, built.specialization);
