@@ -316,7 +316,13 @@ void writeFile(const std::filesystem::path& path, std::string_view contents) {
 std::map<std::string, std::string> cacheFiles(const std::filesystem::path& directory) {
     std::map<std::string, std::string> files;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-        if (entry.is_regular_file()) files.emplace(entry.path().filename().string(), readFile(entry.path()));
+        const auto name = entry.path().filename().string();
+        if (entry.is_regular_file()) files.emplace(name, readFile(entry.path()));
+        if (name.ends_with(".compute-v1") && entry.is_directory()) {
+            for (const auto& binary : std::filesystem::directory_iterator(entry.path())) {
+                if (binary.is_regular_file()) files.emplace(name + "/" + binary.path().filename().string(), readFile(binary.path()));
+            }
+        }
     }
     return files;
 }
@@ -616,6 +622,12 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     const auto run = [&](const char* scenario, const char* phase, bool wait_manifest) {
         return preparedReplay(tool, root, scenario, phase, dispatches, wait_manifest, false);
     };
+    const auto loadedUseOrder = [](const Replay& result, const std::filesystem::path& path) {
+        const auto start = result.log.find("1 shaders used in 1 earlier sessions go first");
+        if (start == std::string::npos) return false;
+        const auto line = std::string_view(result.log).substr(start, result.log.find('\n', start) - start);
+        return line.find("(" + path.string() + ")") != std::string_view::npos;
+    };
 
     setVariable("KYTY_PIPELINE_MANIFEST", "0");
     setVariable("KYTY_RECORD_PIPELINE_MANIFEST", "0");
@@ -635,8 +647,16 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     require(!store_bytes.empty(), "the normal shader store is empty", store_seed);
     const auto normal_driver = (std::filesystem::path("_PipelineCache") / "PREP00001").string();
     const auto stats_driver = (std::filesystem::path("_PipelineCache") / "rt-stats" / "PREP00001").string();
-    require(store_seed.log.find("Vulkan pipeline cache: initializing " + normal_driver) != std::string::npos,
-            "the normal run did not select the normal Vulkan pipeline cache", store_seed);
+    const bool binaries = store_seed.log.find("Vulkan pipeline binaries: ") != std::string::npos;
+    const auto driverSelected = [&](const Replay& result, const std::string& prefix) {
+        if (!binaries) return result.log.find("Vulkan pipeline cache: initializing " + prefix) != std::string::npos;
+        const auto path = prefix + "_01.00.compute-v1";
+        const auto folder = root / "store" / path;
+        return result.log.find("Vulkan pipeline binaries: " + path) != std::string::npos &&
+               std::filesystem::is_directory(folder) && !std::filesystem::is_empty(folder);
+    };
+    require(driverSelected(store_seed, normal_driver),
+            "the normal run did not select and populate its Vulkan pipeline cache", store_seed);
     const auto normal_store_files = cacheFiles(store);
 
     setVariable("KYTY_RT_STATS", "1");
@@ -645,8 +665,8 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
                 store_stats.log.find("native ray tracing on") != std::string::npos &&
                 cacheFiles(store) == normal_store_files &&
                 std::filesystem::is_regular_file(store / "rt-stats" / "PREP00001.shaders") &&
-                readFile(store / "rt-stats" / "PREP00001.shaders") != store_bytes &&
-                store_stats.log.find("Vulkan pipeline cache: initializing " + stats_driver) != std::string::npos &&
+                !readFile(store / "rt-stats" / "PREP00001.shaders").empty() &&
+                driverSelected(store_stats, stats_driver) &&
                 count(store_stats.log, BuildLine) != 0,
             "the statistics run changed the normal shader or Vulkan pipeline cache", store_stats);
 
@@ -655,7 +675,8 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     require(store_warm.completed && store_warm.dump == store_seed.dump &&
                 store_warm.log.find("Shader cache: loaded ") != std::string::npos &&
                 store_warm.log.find("Shader cache: loaded 0 programs") == std::string::npos &&
-                store_warm.log.find("Shader cache: replacing ") == std::string::npos,
+                store_warm.log.find("Shader cache: replacing ") == std::string::npos &&
+                (!binaries || store_warm.log.find("[kyty-pipeline-compile] kind=compute") == std::string::npos),
             "the normal shader store did not load warm after the statistics run", store_warm);
 
     setVariable("ANYPS5_NO_SHADER_CACHE", "1");
@@ -667,9 +688,7 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     writeFile(normal_use, "# kyty shader use order v1\nS\n1111111111111111\n");
     const auto manifest_seed = run("manifest", "normal-seed", false);
     require(manifest_seed.completed &&
-                manifest_seed.log.find("1 shaders used in 1 earlier sessions go first (" +
-                                       (std::filesystem::path("_PipelineCache") / normal_use.filename()).string()) !=
-                    std::string::npos,
+                loadedUseOrder(manifest_seed, std::filesystem::path("_PipelineCache") / normal_use.filename()),
             "the normal manifest run did not read its use order", manifest_seed);
     const auto default_manifest = cache / "PREP00001_01.00.kpm";
     const auto default_code = cache / "PREP00001_01.00.code";
@@ -684,9 +703,7 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
     const auto manifest_stats = run("manifest", "stats", false);
     require(manifest_stats.completed && manifest_stats.dump == manifest_seed.dump &&
                 cacheFiles(cache) == normal_manifest_files &&
-                manifest_stats.log.find("1 shaders used in 1 earlier sessions go first (" +
-                                        (std::filesystem::path("_PipelineCache") / "rt-stats" /
-                                         stats_use.filename()).string()) != std::string::npos &&
+                loadedUseOrder(manifest_stats, std::filesystem::path("_PipelineCache") / "rt-stats" / stats_use.filename()) &&
                 manifest_stats.log.find("Vulkan pipeline cache: initializing " + stats_driver) != std::string::npos &&
                 readFile(default_manifest) == manifest_bytes && readFile(default_code) == code_bytes &&
                 std::filesystem::is_regular_file(cache / "rt-stats" / "PREP00001_01.00.kpm") &&

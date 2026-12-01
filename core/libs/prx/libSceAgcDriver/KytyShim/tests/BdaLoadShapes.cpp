@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <set>
 #include <span>
@@ -239,13 +241,61 @@ void CheckConversion(const Function& function, const std::string& program) {
 	Check(blocks.size() + to_merge + 1u == cases, what + " shares one block between the two small float widths");
 }
 
-void Program(const char* program, std::span<const uint32_t> words, uint64_t hash, std::set<std::string> loads, bool conversion) {
+void CheckCanonicalDeclarations() {
+	const spvtools::SpirvTools tools(SPV_ENV_UNIVERSAL_1_4);
+	const auto build = [&](bool call_helper, bool changed_helper) {
+		std::string source = R"(
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint GLCompute %main "main" %scratch
+OpExecutionMode %main LocalSize 1 1 1
+OpName %helper "helper"
+OpName %scratch "scratch"
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%uint = OpTypeInt 32 0
+)";
+		if (changed_helper) source += "%value = OpConstant %uint 23\n";
+		source += R"(
+%pointer = OpTypePointer Private %uint
+%scratch = OpVariable %pointer Private
+%helper = OpFunction %void None %fn
+%helper_entry = OpLabel
+)";
+		if (changed_helper) source += "OpStore %scratch %value\n";
+		source += R"(
+OpReturn
+OpFunctionEnd
+%main = OpFunction %void None %fn
+%entry = OpLabel
+)";
+		if (call_helper) source += "%call = OpFunctionCall %void %helper\n";
+		source += "OpReturn\nOpFunctionEnd\n";
+		std::vector<uint32_t> words;
+		Check(tools.Assemble(source, &words), "assembled canonicalization fixture");
+		Check(Recompiler::Spirv::Canonicalize(words), "canonicalized fixture");
+		Check(tools.Validate(words), "validated canonical fixture");
+		auto again = words;
+		Check(Recompiler::Spirv::Canonicalize(again) && again == words, "canonicalization is idempotent");
+		return words;
+	};
+	Check(build(false, false) == build(false, true), "helper and declarations disappear when unreachable");
+	Check(build(true, false) != build(true, true), "a reachable helper edit changes the emitted bytes");
+}
+
+void Program(const char* program, std::span<const uint32_t> words, uint64_t hash, std::set<std::string> loads,
+             bool conversion, const std::filesystem::path& output) {
 	try {
 		const auto spirv = Compile(words, hash);
 		Check(!spirv.empty(), std::string(program) + ": compiled");
 		if (spirv.empty()) return;
 		std::string message;
 		Check(Valid(spirv, message), std::string(program) + ": spirv-val: " + message);
+		if (!output.empty()) {
+			std::ofstream file(output / (std::to_string(hash) + ".spv"), std::ios::binary);
+			file.write(reinterpret_cast<const char*>(spirv.data()), spirv.size() * sizeof(uint32_t));
+			Check(static_cast<bool>(file), std::string(program) + ": wrote canonical SPIR-V");
+		}
 		bool converted = false;
 		for (const auto& function: Functions(spirv)) {
 			if (loads.erase(function.name) != 0u) CheckBdaLoad(function, program);
@@ -264,13 +314,16 @@ void Program(const char* program, std::span<const uint32_t> words, uint64_t hash
 
 }
 
-int main() {
+int main(int argc, char** argv) {
 	Common::SoftExitScope soft;
-	Program("formatted load through a V# read on the GPU", FormatLoadCode, 0xbda10001u, {"bda_load_u32_g"}, true);
-	Program("coherent raw load through a V# read on the GPU", CoherentRawLoadCode, 0xbda10002u, {"bda_load_u32_coherent_g"}, false);
-	Program("dword load by address", AddressLoadCode, 0xbda10003u, {}, false);
-	Program("byte load by address", ByteAddressLoadCode, 0xbda10004u, {"bda_load_u32"}, false);
-	Program("coherent byte load by address", CoherentByteAddressLoadCode, 0xbda10005u, {"bda_load_u32_coherent"}, false);
+	if (argc > 2) return 2;
+	const std::filesystem::path output = argc == 2 ? argv[1] : "";
+	CheckCanonicalDeclarations();
+	Program("formatted load through a V# read on the GPU", FormatLoadCode, 0xbda10001u, {"bda_load_u32_g"}, true, output);
+	Program("coherent raw load through a V# read on the GPU", CoherentRawLoadCode, 0xbda10002u, {"bda_load_u32_coherent_g"}, false, output);
+	Program("dword load by address", AddressLoadCode, 0xbda10003u, {}, false, output);
+	Program("byte load by address", ByteAddressLoadCode, 0xbda10004u, {"bda_load_u32"}, false, output);
+	Program("coherent byte load by address", CoherentByteAddressLoadCode, 0xbda10005u, {"bda_load_u32_coherent"}, false, output);
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d failure(s)\n", g_failures);
 		return 1;

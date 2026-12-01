@@ -365,7 +365,11 @@ int Run(GraphicContext& graphics) {
 			      "the small pipeline was not created");
 			Check(dispatcher.Run(pipeline, 5u) == Expected(5u, SmallSteps), "the small pipeline computes a wrong value");
 			Destroy(graphics, pipeline);
-			Check(ListFiles(directory).binaries == 1, "a module below 50,000 words was written as a binary");
+			Check(ListFiles(directory).binaries == 2, "a module below 50,000 words did not produce its own binary");
+			Check(Restore(graphics, pipeline, small), "the small pipeline was not restored from its binary");
+			Check(dispatcher.Run(pipeline, 31u) == Expected(31u, SmallSteps),
+			      "the restored small pipeline computes a wrong value");
+			Destroy(graphics, pipeline);
 
 			graphics.compute_pipeline_binaries = false;
 			Check(!Restore(graphics, pipeline, big), "a binary was restored while the extensions are off");
@@ -393,7 +397,7 @@ int Run(GraphicContext& graphics) {
 				Destroy(graphics, created[i]);
 			}
 			const auto concurrent = ListFiles(directory);
-			Check(concurrent.binaries == 1 && concurrent.temporary == 0,
+			Check(concurrent.binaries == 2 && concurrent.temporary == 0,
 			      "concurrent captures left " + std::to_string(concurrent.binaries) + " binary files and " +
 			          std::to_string(concurrent.temporary) + " temporary files");
 			Check(Restore(graphics, pipeline, big), "the binary written by concurrent captures is not restored");

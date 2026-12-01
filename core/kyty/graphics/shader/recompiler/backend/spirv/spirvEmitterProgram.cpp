@@ -1887,7 +1887,6 @@ void EmitProgram(EmitterState& state) {
 		state.pair_shared = FindPairSharedValues(program);
 	}
 	DeclareMirrorMetadata(state);
-	DefineGetBdaPointer(state);
 	DefineIndirectBufferLoads(ctx);
 	DefineBvhIntersect(state);
 	DefineTrinityFunctions(state);

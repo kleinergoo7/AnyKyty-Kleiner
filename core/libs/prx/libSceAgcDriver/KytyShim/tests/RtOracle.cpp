@@ -206,7 +206,6 @@ void TriangleIndexSpirv() {
     Emit::EmitterState state(program, {.compute = &compute}, profile);
     Emit::ValueEmitContext ctx(state);
     Emit::DefineModule(state);
-    Emit::DefineGetBdaPointer(state);
     Emit::DefineIndirectBufferLoads(ctx);
     auto& builder = state.builder;
     builder.AddFunction(spv::OpFunction, Emit::TypeVoid(state), state.main_func,
