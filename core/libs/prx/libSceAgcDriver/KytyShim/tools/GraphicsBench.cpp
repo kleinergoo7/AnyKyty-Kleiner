@@ -36,7 +36,39 @@ bool Graphics(ShaderType stage) {
 	return stage == ShaderType::Vertex || stage == ShaderType::Pixel || stage == ShaderType::Mesh;
 }
 
-std::string Refusal(const ManifestModule& module, const std::unordered_map<uint64_t, std::vector<uint32_t>>& code) {
+using ImageRoots = std::map<std::string, uint32_t>;
+
+void CountImageRoots(const IR::ResourcePlan& plan, const IR::ResourceSpecialization& shape, ImageRoots& roots,
+                     uint32_t& keyed_modules) {
+	bool keyed = false;
+	for (uint32_t i = 0; i < plan.info.images.size(); ++i) {
+		const auto& image  = plan.info.images[i];
+		const auto& view   = shape.images[i];
+		const bool  direct = image.source < plan.descriptor_sources.size() &&
+		                    !plan.descriptor_sources[image.source].indirect_descriptor;
+		std::string form;
+		if (view.heap) {
+			form = direct ? "heap, direct T#" : "heap, table";
+		} else if (view.indirect_mapping_offset == IR::RuntimeImageBank) {
+			form = image.atomic ? "atomic, one Uint arm in a bank word" : "storage arms in a bank word";
+		} else if (view.indirect_search_iterations != 0u) {
+			form = "selected candidates";
+		} else {
+			keyed = true;
+			form  = std::string("image fields in the key: ") +
+			       (image.atomic                                           ? "atomic"
+			        : image.resource_class == IR::ImageResourceClass::Storage ? (image.cube ? "cube storage" : "storage")
+			        : image.dimension == Recompiler::Decoder::ImageDimension::Unknown ? "sampled, unknown dimension"
+			        : direct                                                    ? "sampled"
+			                                                                    : "sampled, indirect");
+		}
+		roots[form]++;
+	}
+	keyed_modules += keyed;
+}
+
+std::string Refusal(const ManifestModule& module, const std::unordered_map<uint64_t, std::vector<uint32_t>>& code,
+                    ImageRoots& roots, uint32_t& keyed_modules) {
 	const auto text = code.find(module.code_hash);
 	if (text == code.end()) return "code_missing";
 	std::span<const uint32_t> back;
@@ -65,7 +97,9 @@ std::string Refusal(const ManifestModule& module, const std::unordered_map<uint6
 		const auto  plan       = IR::ExtractResourcePlan(translated.program);
 		IR::ResourceSpecialization shape;
 		const char* reason = "shape";
-		return IR::GenericGraphicsShape(plan, shape, &reason) ? std::string() : std::string(reason);
+		if (!IR::GenericGraphicsShape(plan, shape, &reason)) return std::string(reason);
+		CountImageRoots(plan, shape, roots, keyed_modules);
+		return {};
 	} catch (const std::exception& error) {
 		return std::string("translation_failed");
 	}
@@ -394,10 +428,12 @@ int main(int argc, char** argv) {
 	std::vector<int8_t>             accepted(all.modules.size(), -1);
 	std::vector<std::string>        refusal_of(all.modules.size());
 	std::map<std::string, uint32_t> refusal_counts;
+	ImageRoots                      image_roots;
+	uint32_t                        keyed_modules = 0;
 	for (uint32_t i = 0; i < all.modules.size(); ++i) {
 		const auto& module = all.modules[i];
 		if (!Graphics(module.stage) || !module.generic_graphics) continue;
-		const auto reason = Refusal(module, code);
+		const auto reason = Refusal(module, code, image_roots, keyed_modules);
 		accepted[i]       = reason.empty() ? 1 : 0;
 		refusal_of[i]     = reason;
 		refusal_counts[reason.empty() ? "accepted" : reason]++;
@@ -542,6 +578,17 @@ int main(int argc, char** argv) {
 		return total;
 	}());
 	for (const auto& [reason, value]: refusal_counts) std::printf("  %-40s %u\n", reason.c_str(), value);
+	{
+		uint32_t roots = 0, keyed = 0;
+		for (const auto& [form, value]: image_roots) {
+			roots += value;
+			keyed += form.starts_with("image fields in the key") ? value : 0u;
+		}
+		std::printf("image roots of the accepted generic graphics modules: %u, %u with image fields in the library key "
+		            "(%u modules)\n",
+		            roots, keyed, keyed_modules);
+		for (const auto& [form, value]: image_roots) std::printf("  %-50s %u\n", form.c_str(), value);
+	}
 	std::printf("recorded graphics pipelines: %u (%u plain, %u with a recorded generic stage and no exact fallback "
 	            "in that record)\n",
 	            graphics, plain, gg_without_exact);
