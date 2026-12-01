@@ -168,7 +168,7 @@
                 "additionalProperties": false,
                 "required": ["kind", "cause", "format", "count"],
                 "properties": {
-                  "kind": { "enum": ["null-image", "draw", "dispatch"] },
+                  "kind": { "enum": ["null-image", "draw", "dispatch", "buffer"] },
                   "cause": { "type": "string" },
                   "format": { "type": "string" },
                   "count": { "$ref": "#/$defs/positiveCount" }

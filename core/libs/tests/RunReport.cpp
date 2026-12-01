@@ -1560,6 +1560,21 @@ void Dump(const fs::path& directory) {
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
     collector.Finish(RunReport::Exit::Clean, {}, 0);
     fs::copy_file(collector.ReportPath(), directory / "collector-clean.json", fs::copy_options::overwrite_existing);
+    Directory bufferExecutable, bufferUser;
+    RunReport::Collector buffers(Covered(bufferExecutable.path, bufferUser.path, IdB));
+    buffers.Start();
+    {
+        auto held = buffers.LockTablesForTest();
+        buffers.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(RunReport::BufferDefect::UndecodableFormat, 79),
+                                  static_cast<std::int32_t>(0x89abcdefu), static_cast<std::int32_t>(0x01234567u));
+        buffers.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(RunReport::BufferDefect::ReservedDstSel, 30),
+                                  static_cast<std::int32_t>(0x89abcdefu), static_cast<std::int32_t>(0x01234567u));
+    }
+    buffers.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto bufferReport = Read(buffers.ReportPath());
+    Require(Contains(bufferReport, "\"kind\": \"buffer\"") && Contains(bufferReport, "undecodable buffer format"),
+            "a buffer defect is missing from the written report: " + bufferReport);
+    fs::copy_file(buffers.ReportPath(), directory / "collector-buffer-defects.json", fs::copy_options::overwrite_existing);
 }
 
 #ifndef _WIN32
