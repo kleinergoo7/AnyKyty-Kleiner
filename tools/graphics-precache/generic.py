@@ -59,7 +59,7 @@ def prepare_graphics(store, signatures, output, effects=()):
             common.append(f"ud={fields['ud']}")
         common.extend((f"cur={STAGE_CURSOR[stage]}", "gg"))
         static = [f"{k}={v}" if v else k for k, v in fields.items()
-                  if k not in (*RESOURCES, "code", "back", "ud", "cur")]
+                  if k not in (*RESOURCES, "code", "back", "ud", "cur", "attr", "vbuf")]
         shape = " ".join([stage, *common, *sorted(static)])
         raw = shape.encode()
         new_id = f"{hash64(raw, len(raw)) >> 16:012x}"

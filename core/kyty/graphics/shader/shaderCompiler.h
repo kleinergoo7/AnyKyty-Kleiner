@@ -41,20 +41,6 @@ ShaderParams PrepareProgram(
     ShaderPixelInputInfo&                               input_info);
 ShaderParams PrepareProgram(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& input_info);
 
-using ShaderGuestReader = bool (*)(void* userdata, uint64_t address, void* data, uint64_t size);
-
-class ShaderGuestReaderScope {
-public:
-	ShaderGuestReaderScope(ShaderGuestReader reader, void* userdata);
-	~ShaderGuestReaderScope();
-	ShaderGuestReaderScope(const ShaderGuestReaderScope&)            = delete;
-	ShaderGuestReaderScope& operator=(const ShaderGuestReaderScope&) = delete;
-
-private:
-	ShaderGuestReader m_previous_reader;
-	void*             m_previous_userdata;
-};
-
 }
 
 #endif

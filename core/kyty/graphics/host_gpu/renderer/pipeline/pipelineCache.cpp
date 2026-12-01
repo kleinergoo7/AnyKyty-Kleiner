@@ -183,14 +183,6 @@ bool ReadAheadStrict(void* userdata, uint64_t address, std::span<uint32_t> value
 	                                                                     values.size_bytes(), true);
 }
 
-bool ReadAheadShaderState(void* userdata, uint64_t address, void* data, uint64_t size) {
-	if (address < 0x40000u && size != 0u) {
-		std::memset(data, 0, size);
-		return true;
-	}
-	return static_cast<GuestReadLog*>(userdata)->Read(address, data, size, false);
-}
-
 struct AheadWrites {
 	static constexpr size_t   Capacity        = 256;
 	static constexpr uint64_t BlockShift      = 16;
@@ -2499,9 +2491,6 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		SyncAheadWrites(AheadWritesSequence());
 	}
 #endif
-	const ShaderGuestReaderScope reader(ahead != nullptr ? ReadAheadShaderState
-	                                   : !t_ahead_guest_writes.writes.empty() ? ReadOrderedShaderState : nullptr,
-	                                    ahead != nullptr ? &ahead->reads : nullptr);
 	std::array<ShaderParams, 3> vertex_params;
 	if (tess_active) {
 #if defined(ANYPS5_KYTY)
