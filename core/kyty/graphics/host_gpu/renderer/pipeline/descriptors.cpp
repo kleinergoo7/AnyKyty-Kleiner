@@ -4110,10 +4110,11 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				    (graphics.StorageMinAlignment() - 1);
 				size = std::min(std::min(size, uint64_t {256} * 1024 * 1024), limit);
 			}
-			if (size >= (uint64_t {1} << 30u) || descriptor.NumRecords() == UINT32_MAX ||
-			    !GuestRange {address, size}.Valid()) {
+			if (address < BufferCache::CACHING_PAGESIZE || size >= (uint64_t {1} << 30u) ||
+			    descriptor.NumRecords() == UINT32_MAX || !GuestRange {address, size}.Valid()) {
 #if defined(ANYPS5_KYTY)
-				if (!GuestRange {address, 1}.Valid() || !Libs::LibKernel::Memory::IsFullyMapped(address, 1)) {
+				if (address < TRACKER_PAGE_SIZE || !GuestRange {address, 1}.Valid() ||
+				    !Libs::LibKernel::Memory::IsFullyMapped(address, 1)) {
 					if (!NullBufferNoticed(program.shader_hash)) {
 						::Log::WriteToConsoleAndLog(fmt::format(
 						    "Buffer: a V# whose base is outside guest memory is bound as a null buffer "
@@ -4126,7 +4127,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 					continue;
 				}
 #endif
-				if (!GuestRange {address, 1}.Valid()) {
+				if (address < TRACKER_PAGE_SIZE || !GuestRange {address, 1}.Valid()) {
 					source = {};
 					continue;
 				}
