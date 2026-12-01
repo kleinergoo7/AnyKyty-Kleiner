@@ -37,6 +37,8 @@ std::unordered_map<VkDevice, RendererPipelineCache> g_renderer_caches;
 bool PipelineAuditEnabled();
 
 void SaveRendererPipelineCache(vk::Device device, const RendererPipelineCache& cache) {
+	static std::mutex save_mutex;
+	const std::scoped_lock lock(save_mutex);
 	size_t size = 0;
 	if (device.getPipelineCacheData(cache.cache, &size, nullptr) != vk::Result::eSuccess || size == 0) return;
 	std::unique_ptr<uint8_t[]> bytes(new (std::nothrow) uint8_t[size]);
@@ -67,7 +69,8 @@ vk::Result CreateRendererPipeline(vk::Device device, vk::PipelineCache cache, co
 		lock.unlock();
 		return create(cache, info);
 	}
-	const auto& renderer = found->second;
+	const RendererPipelineCache renderer = found->second;
+	lock.unlock();
 	constexpr auto no_compile = vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 	if (info.flags & no_compile) return create(renderer.cache, info);
 	auto probe = info;
