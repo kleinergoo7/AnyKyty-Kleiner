@@ -1,3 +1,4 @@
+#include "TestVulkanDevice.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
@@ -293,7 +294,8 @@ int DrawMeshLdsWgpPad() {
 	bool                                       lacking_device_features = false;
 	std::string                                llvmpipe_info;
 
-	for (const auto candidate: Checked(instance.enumeratePhysicalDevices(), "device enumeration")) {
+	for (const auto candidate: KytyShimTests::SelectPhysicalDevicesForFixture(
+	         Checked(instance.enumeratePhysicalDevices(), "device enumeration"))) {
 		vk::PhysicalDeviceDriverProperties driver_props;
 		vk::PhysicalDeviceProperties2      base_props;
 		base_props.pNext = &driver_props;

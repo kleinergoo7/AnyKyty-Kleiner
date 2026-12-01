@@ -8,6 +8,8 @@
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -96,6 +98,19 @@ struct PipelineCacheTestAccess {
 	                            const std::array<const ShaderModule*, 4>& stages) {
 		return cache.CompileGraphicsPipeline(pipeline, key, stages);
 	}
+	static bool FindGraphics(PipelineCache& cache, PipelineCache::Pipeline& pipeline, const GraphicsPipelineKey& key,
+	                         const std::array<const ShaderModule*, 4>& stages) {
+		return cache.CreateGraphicsPipelineNow(pipeline, key, stages, PipelineCache::GraphicsProbe::Whole);
+	}
+	static bool WarmGraphicsShaderLibraries(PipelineCache& cache, const GraphicsPipelineKey& key,
+	                                        const PipelineLibraries::Stages& stages) {
+		return cache.m_libraries->PrepareRecorded(key, stages, true) && cache.m_libraries->Linkable(key, stages);
+	}
+	static void QueueAwaitedGraphics(PipelineCache& cache, const GraphicsPipelineKey& key,
+	                                 const PipelineLibraries::Stages& stages) {
+		MarkGraphicsPending(cache, key);
+		cache.QueueAsyncPipeline({.key = key, .stages = stages, .awaited = true});
+	}
 	static std::shared_ptr<void> HoldBackgroundSlots(PipelineCache& cache, uint32_t count, std::stop_token stop) {
 		auto held = std::make_shared<std::vector<std::unique_ptr<PipelineCache::CompilationTicket>>>();
 		for (uint32_t i = 0; i < count; ++i) {
@@ -116,6 +131,7 @@ struct PipelineCacheTestAccess {
 		cache.m_async_handoff = true;
 		cache.StartManifestWorkers();
 	}
+	static void CloseManifest(PipelineCache& cache) { cache.CloseManifest(); }
 	static bool ComputePending(PipelineCache& cache, uint64_t id) {
 		std::lock_guard lock(cache.m_async_mutex);
 		return cache.m_async_pending_compute.contains(id);
@@ -166,6 +182,12 @@ struct PipelineCacheTestAccess {
 	static std::pair<uint32_t, uint32_t> StartupJobs(const PipelineCache& cache) {
 		const auto backlog = cache.GetManifestBacklog();
 		return {backlog.startup_done, backlog.startup_total};
+	}
+	static bool ContainsRuntimeStride(const PipelineCache& cache, uint64_t hash) {
+		return cache.RuntimeStride(ShaderType::Compute, hash);
+	}
+	static void ApplyDecideRuntimeStrides(PipelineCache& cache, std::span<PipelineManifest*> manifests) {
+		cache.DecideRuntimeStrides(manifests);
 	}
 };
 
@@ -287,12 +309,18 @@ VKAPI_ATTR VkResult VKAPI_CALL GatedCreateGraphicsPipelines(VkDevice device, VkP
 }
 
 struct StartupGate {
+	enum class GraphicsProbe { Native, LibraryHit, LibraryMiss };
+
 	std::mutex                                           mutex;
 	std::condition_variable                              changed;
 	std::unordered_set<VkShaderModule>                   created;
 	bool                                                 graphics_open    = true;
 	uint32_t                                             graphics_entered = 0;
 	uint32_t                                             graphics_created = 0;
+	uint32_t                                             graphics_lookups = 0;
+	uint32_t                                             graphics_link_lookups = 0;
+	GraphicsProbe                                        graphics_probe = GraphicsProbe::Native;
+	VkPipelineCache                                      graphics_cache   = VK_NULL_HANDLE;
 
 	void Reset() {
 		std::lock_guard lock(mutex);
@@ -300,6 +328,10 @@ struct StartupGate {
 		graphics_open    = true;
 		graphics_entered = 0;
 		graphics_created = 0;
+		graphics_lookups = 0;
+		graphics_link_lookups = 0;
+		graphics_probe = GraphicsProbe::Native;
+		graphics_cache   = VK_NULL_HANDLE;
 	}
 	void SetGraphics(bool open) {
 		{
@@ -340,14 +372,38 @@ VKAPI_ATTR VkResult VKAPI_CALL StartupGatedCreateGraphicsPipelines(VkDevice devi
                                                                    const VkGraphicsPipelineCreateInfo* infos,
                                                                    const VkAllocationCallbacks*        allocator,
                                                                    VkPipeline*                         pipelines) {
+	StartupGate::GraphicsProbe probe;
 	{
 		std::unique_lock lock(g_startup_gate.mutex);
 		++g_startup_gate.graphics_entered;
 		g_startup_gate.changed.notify_all();
 		g_startup_gate.changed.wait(lock, [] { return g_startup_gate.graphics_open; });
 		g_startup_gate.graphics_created += count;
+		g_startup_gate.graphics_cache = cache;
+		probe = g_startup_gate.graphics_probe;
+		for (uint32_t i = 0; i < count; ++i) {
+			if (!(infos[i].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) continue;
+			++g_startup_gate.graphics_lookups;
+			const auto* chain = static_cast<const VkBaseInStructure*>(infos[i].pNext);
+			if (chain != nullptr && chain->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR)
+				++g_startup_gate.graphics_link_lookups;
+		}
 	}
 	g_startup_gate.changed.notify_all();
+	if (probe != StartupGate::GraphicsProbe::Native && count == 1 &&
+	    (infos[0].flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT)) {
+		const auto* chain = static_cast<const VkBaseInStructure*>(infos[0].pNext);
+		const bool library_or_link = chain != nullptr &&
+		    (chain->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT ||
+		     chain->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR);
+		if (!library_or_link || probe == StartupGate::GraphicsProbe::LibraryMiss) {
+			pipelines[0] = VK_NULL_HANDLE;
+			return VK_PIPELINE_COMPILE_REQUIRED;
+		}
+		auto info = infos[0];
+		info.flags &= ~VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
+		return g_create_graphics_pipelines(device, cache, count, &info, allocator, pipelines);
+	}
 	return g_create_graphics_pipelines(device, cache, count, infos, allocator, pipelines);
 }
 
@@ -1420,6 +1476,94 @@ void SaveDriverCache(PipelineCache& cache, GraphicContext& graphics) {
 	std::filesystem::remove_all(root);
 }
 
+void RebuildGraphicsApplicationCache(GraphicContext& graphics) {
+	if (!graphics.pipeline_cache_lookup_enabled) return;
+	const WholePipelines  whole(graphics);
+	const GraphicsModules draw(graphics);
+	auto                  key = draw.key;
+	key.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+	NoImageHeap           heap;
+	struct Restore {
+		GraphicContext& graphics;
+		const bool rebuild = graphics.precache_rebuild_vulkan;
+		const PFN_vkCreateGraphicsPipelines create = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
+		~Restore() {
+			graphics.precache_rebuild_vulkan = rebuild;
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = create;
+		}
+	} restore {graphics};
+	g_startup_gate.Reset();
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = StartupGatedCreateGraphicsPipelines;
+	graphics.precache_rebuild_vulkan = true;
+	PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+	Require(Access::UseDriverCache(cache), "could not initialize the graphics application cache");
+	Access::QueueStartupGraphics(cache, key, draw.stages);
+	Access::StartStartupJobs(cache);
+	const auto deadline = std::chrono::steady_clock::now() + Woken;
+	while (!Access::GraphicsReady(cache, key) && std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(1ms);
+	const bool ready = Access::GraphicsReady(cache, key);
+	Access::CloseManifest(cache);
+	Check(ready, "the graphics rebuild did not prepare its application-cache pipeline");
+	{
+		std::lock_guard lock(g_startup_gate.mutex);
+		Check(g_startup_gate.graphics_created == 1 && g_startup_gate.graphics_lookups == 0 &&
+		          g_startup_gate.graphics_cache != VK_NULL_HANDLE,
+		      "the graphics rebuild did not issue exactly one direct application-cache create");
+	}
+	graphics.precache_rebuild_vulkan = false;
+	PipelineCache::Pipeline pipeline;
+	Check(Access::FindGraphics(cache, pipeline, key, draw.stages),
+	      "the rebuilt graphics pipeline did not pass a protected warm lookup");
+	draw.Destroy(pipeline);
+	std::lock_guard lock(g_startup_gate.mutex);
+	Check(g_startup_gate.graphics_created == 2 && g_startup_gate.graphics_lookups == 1,
+	      "the warm graphics replay did not issue exactly one protected lookup");
+}
+
+void CacheOnlyGraphicsLinksSkipAdmission(GraphicContext& graphics) {
+	if (!graphics.pipeline_library_enabled || !graphics.pipeline_cache_lookup_enabled) return;
+	const GraphicsModules draw(graphics);
+	auto key = draw.key;
+	key.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+	NoImageHeap heap;
+	struct Restore {
+		const PFN_vkCreateGraphicsPipelines create = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
+		~Restore() { VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = create; }
+	} restore;
+	for (const auto probe: {StartupGate::GraphicsProbe::LibraryHit, StartupGate::GraphicsProbe::LibraryMiss}) {
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = restore.create;
+		PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+		Require(Access::UseDriverCache(cache), "could not initialize the graphics application cache");
+		Require(Access::WarmGraphicsShaderLibraries(cache, key, draw.stages),
+		        "could not prepare the test's graphics shader libraries");
+		g_startup_gate.Reset();
+		{
+			std::lock_guard lock(g_startup_gate.mutex);
+			g_startup_gate.graphics_probe = probe;
+		}
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = StartupGatedCreateGraphicsPipelines;
+		auto held = Access::HoldCompilationSlot(cache);
+		Require(static_cast<bool>(held), "could not reserve the compilation slot");
+		Access::QueueAwaitedGraphics(cache, key, draw.stages);
+		const bool hit = probe == StartupGate::GraphicsProbe::LibraryHit;
+		const bool seen = g_startup_gate.WaitGraphicsEntered(2);
+		const auto deadline = std::chrono::steady_clock::now() + (hit ? Woken : Asleep);
+		const bool finished = seen && Access::WaitGraphics(cache, key, deadline);
+		{
+			std::lock_guard lock(g_startup_gate.mutex);
+			Check(g_startup_gate.graphics_link_lookups == uint32_t {hit} &&
+			          g_startup_gate.graphics_lookups == (hit ? 4u : 2u) &&
+			          g_startup_gate.graphics_created == g_startup_gate.graphics_lookups,
+			      "probing warm graphics libraries must not compile a pipeline");
+		}
+		held.Reset();
+		Check(seen && finished == hit, "only the protected graphics link hit should bypass compilation admission");
+		Check(Access::WaitGraphics(cache, key, std::chrono::steady_clock::now() + Woken) &&
+		          Access::GraphicsReady(cache, key), "the graphics worker did not publish the linked pipeline");
+	}
+}
+
 int Run(GraphicContext& graphics) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
 	const auto code = EmptyComputeShader();
@@ -1452,6 +1596,30 @@ int Run(GraphicContext& graphics) {
 	FirstUseSkipsTheQueue(graphics);
 	PrecookReleasesSavedPipelines(graphics);
 	SpilledModulesComeBack(graphics);
+	RebuildGraphicsApplicationCache(graphics);
+	{
+		NoImageHeap   heap;
+		PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+		PipelineManifest manifest;
+		ManifestModule   empty_only {};
+		empty_only.stage     = ShaderType::Compute;
+		empty_only.code_hash = 0x1111000011110001ull;
+		empty_only.specialization.buffers.push_back({.packed_stride = 0u, .zero_stride_oob = true, .scalar_empty = true});
+		ManifestModule baked_direct {};
+		baked_direct.stage     = ShaderType::Compute;
+		baked_direct.code_hash = 0x1111000011110002ull;
+		baked_direct.specialization.buffers.push_back(
+		    {.packed_stride = 16u | ShaderRecompiler::IR::StructuredBufferBounds});
+		manifest.modules.push_back(empty_only);
+		manifest.modules.push_back(baked_direct);
+		std::array<PipelineManifest*, 1> manifests {&manifest};
+		Access::ApplyDecideRuntimeStrides(cache, manifests);
+		Check(Access::ContainsRuntimeStride(cache, empty_only.ProgramHash()),
+		      "empty-only compute manifest keeps runtime stride enabled");
+		Check(!Access::ContainsRuntimeStride(cache, baked_direct.ProgramHash()),
+		      "baked direct compute manifest disables runtime stride");
+	}
+	CacheOnlyGraphicsLinksSkipAdmission(graphics);
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;

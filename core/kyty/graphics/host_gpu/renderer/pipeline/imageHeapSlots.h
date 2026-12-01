@@ -15,7 +15,7 @@ namespace Libs::Graphics::ImageHeapSlots {
 
 inline constexpr uint32_t KeyWords     = 8u;
 inline constexpr uint32_t EmptyProfile = 0xffffffffu;
-inline constexpr uint32_t BucketBits   = 18u;
+inline constexpr uint32_t BucketBits   = 20u;
 inline constexpr uint32_t BucketCount  = 1u << BucketBits;
 inline constexpr uint32_t BucketMask   = BucketCount - 1u;
 inline constexpr uint32_t MaxDistance  = 64u;

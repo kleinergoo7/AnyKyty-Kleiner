@@ -229,14 +229,24 @@ public:
 	void Push(Job job) { m_jobs.push_back(std::move(job)); }
 
 	template <class Wanted>
-	[[nodiscard]] std::optional<size_t> Next(bool any_wanted, Wanted&& wanted) const {
+	[[nodiscard]] std::optional<size_t> NextWanted(bool any_wanted, Wanted&& wanted) const {
 		if (any_wanted && m_running < BackgroundLimit() + m_promoted) {
 			for (size_t i = 0; i < m_jobs.size(); ++i) {
 				if (wanted(m_jobs[i])) return i;
 			}
 		}
+		return std::nullopt;
+	}
+
+	[[nodiscard]] std::optional<size_t> NextBackground() const {
 		if (!m_jobs.empty() && m_running < BackgroundLimit()) return size_t {0};
 		return std::nullopt;
+	}
+
+	template <class Wanted>
+	[[nodiscard]] std::optional<size_t> Next(bool any_wanted, Wanted&& wanted) const {
+		if (const auto promoted = NextWanted(any_wanted, std::forward<Wanted>(wanted))) return promoted;
+		return NextBackground();
 	}
 
 	[[nodiscard]] std::optional<size_t> Front() const {
@@ -248,6 +258,18 @@ public:
 		m_jobs.erase(m_jobs.begin() + static_cast<std::ptrdiff_t>(index));
 		++m_running;
 		return job;
+	}
+
+	template <class Matches>
+	[[nodiscard]] std::optional<Job> Steal(Matches&& matches) {
+		for (size_t i = 0; i < m_jobs.size(); ++i) {
+			if (matches(m_jobs[i])) {
+				auto job = std::move(m_jobs[i]);
+				m_jobs.erase(m_jobs.begin() + static_cast<std::ptrdiff_t>(i));
+				return job;
+			}
+		}
+		return std::nullopt;
 	}
 
 	void Done() {

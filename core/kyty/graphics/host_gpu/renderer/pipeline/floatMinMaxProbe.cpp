@@ -129,7 +129,6 @@ ShaderRecompiler::Spirv::FloatMinMax RunProbe(const GraphicContext& graphics) {
 	void* mapped = nullptr;
 	RequireVulkanSuccess(graphics.device.mapMemory(memory, 0, VK_WHOLE_SIZE, {}, &mapped), "map min/max probe memory");
 	std::memcpy(mapped, kProbePairs.data(), byte_size);
-	const auto module = CompileSPV(kProbeModule, graphics.device);
 
 	std::array<vk::DescriptorSetLayoutBinding, 2> bindings = {{
 	    {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},
@@ -179,14 +178,7 @@ ShaderRecompiler::Spirv::FloatMinMax RunProbe(const GraphicContext& graphics) {
 	RequireVulkanSuccess(graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr, &pipeline_layout),
 	                     "create min/max probe pipeline layout");
 
-	vk::ComputePipelineCreateInfo pipeline_info {};
-	pipeline_info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
-	pipeline_info.stage.module = module;
-	pipeline_info.stage.pName  = "main";
-	pipeline_info.layout       = pipeline_layout;
-	vk::Pipeline pipeline      = nullptr;
-	RequireVulkanSuccess(graphics.device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr, &pipeline),
-	                     "create min/max probe pipeline");
+	const auto pipeline = CreateComputePipeline(graphics.device, kProbeModule, pipeline_layout, "create min/max probe pipeline");
 
 	vk::CommandPoolCreateInfo command_pool_info {};
 	command_pool_info.flags            = vk::CommandPoolCreateFlagBits::eResetCommandBuffer;
@@ -239,11 +231,10 @@ ShaderRecompiler::Spirv::FloatMinMax RunProbe(const GraphicContext& graphics) {
 	graphics.device.destroyFence(fence, nullptr);
 	graphics.device.freeCommandBuffers(command_pool, 1, &command);
 	graphics.device.destroyCommandPool(command_pool, nullptr);
-	graphics.device.destroyPipeline(pipeline, nullptr);
+	MemoryTelemetry::Destroy(graphics.device, pipeline);
 	graphics.device.destroyPipelineLayout(pipeline_layout, nullptr);
 	graphics.device.destroyDescriptorPool(pool, nullptr);
 	graphics.device.destroyDescriptorSetLayout(layout, nullptr);
-	graphics.device.destroyShaderModule(module, nullptr);
 	graphics.device.unmapMemory(memory);
 	graphics.device.destroyBuffer(buffer, nullptr);
 	graphics.device.freeMemory(memory, nullptr);

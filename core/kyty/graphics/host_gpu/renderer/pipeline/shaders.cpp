@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #if defined(ANYPS5_KYTY)
+#include "graphics/host_gpu/renderer/pipeline/binaryCaptureGate.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #endif
@@ -137,6 +138,11 @@ vk::Result CreateAuditedPipeline(const GraphicContext& graphics, const char* kin
 		    kind, variant, lookup ? "lookup" : "create", event, vk::to_string(result), PipelineWorkSourceName(),
 		    SteadyNs()));
 	};
+	if (graphics.precache_rebuild_vulkan) {
+		const auto result = create(flags);
+		log("unverified", result);
+		return result;
+	}
 	if (!graphics.pipeline_cache_lookup_enabled) {
 		log("unverified", vk::Result::eErrorFeatureNotPresent);
 		return create(flags);
@@ -197,11 +203,15 @@ struct BinaryLookup {
 };
 
 struct LastBinaryLookup {
-	uint64_t     pipeline = 0;
-	BinaryLookup lookup;
+	std::filesystem::path path;
+	uint64_t              generation = 0;
+	BinaryLookup          lookup;
+	bool                  pending_known_miss = false;
 };
 
 thread_local LastBinaryLookup t_last_binary_lookup;
+
+BinaryCaptureGate<256> g_binary_capture;
 
 std::string DriverCreationName() {
 	std::string text;
@@ -265,9 +275,9 @@ void LogDriverCompile(const char* kind, std::string_view file, std::string_view 
 	    std::chrono::duration<double, std::milli>(elapsed).count(), vk::to_string(result), saved ? 1 : 0, t_driver_creation.module));
 }
 
-void LogBinaryRefused(const char* kind, std::string_view file, uint64_t pipeline, const BinaryLookup& lookup) {
+void LogBinaryRefused(const char* kind, std::string_view file, const std::filesystem::path& path, const BinaryLookup& lookup) {
 	const auto& last = t_last_binary_lookup;
-	if (last.pipeline == pipeline && last.lookup.reason == lookup.reason && last.lookup.result == lookup.result) {
+	if (last.path == path && std::string_view(last.lookup.reason) == lookup.reason && last.lookup.result == lookup.result) {
 		return;
 	}
 	Log::WriteToConsoleAndLog(fmt::format("[kyty-pipeline-binary] refused kind={} {} words={} file={} reason={}\n", kind,
@@ -451,6 +461,23 @@ uint64_t ProcessId() {
 #endif
 }
 
+std::filesystem::path BinaryCachePath(const std::filesystem::path& path) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	auto native = path;
+	native.make_preferred();
+	if (native.native().starts_with(LR"(\\?\)") || native.native().starts_with(LR"(\\.\)")) return native;
+	std::error_code error;
+	const auto absolute = std::filesystem::absolute(native, error);
+	if (error) return native;
+	const auto normalized = absolute.lexically_normal();
+	const auto& full = normalized.native();
+	if (full.starts_with(LR"(\\)")) return std::filesystem::path(LR"(\\?\UNC\)" + full.substr(2));
+	return std::filesystem::path(LR"(\\?\)" + full);
+#else
+	return path;
+#endif
+}
+
 bool WriteComputeBinaryFile(const std::filesystem::path& path, const ComputeBinaryHeader& header,
                             std::span<const ComputeBinaryRecord> records,
                             std::span<const std::vector<uint8_t>> blobs) {
@@ -545,23 +572,53 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	if (!header.device.Valid() || !header.pipeline.Valid()) {
 		return std::nullopt;
 	}
-	const auto path = graphics.compute_pipeline_binary_directory /
-	                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash());
+	const auto path = BinaryCachePath(graphics.compute_pipeline_binary_directory /
+	                                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash()));
+	std::optional<BinaryCaptureGate<256>::CaptureLease> capture_lease;
+	uint64_t                                            generation       = 0;
+	bool                                                waited_published = false;
+	if (cache_mode == ComputePipelineCacheMode::Lookup) {
+		generation = g_binary_capture.Generation(path);
+	} else {
+		capture_lease.emplace(g_binary_capture.AcquireCapture(path));
+		generation       = capture_lease->Generation();
+		waited_published = capture_lease->WaitedPublished();
+	}
 	const auto            name = path.filename().string();
-	const auto            hash = header.pipeline.Hash();
 	BinaryLookup          lookup {.reason = "skipped"};
-	if (cache_mode != ComputePipelineCacheMode::KnownMiss) {
+	auto&                 last            = t_last_binary_lookup;
+	const bool            same_lookup     = last.path == path;
+	const bool            retry_published = waited_published ||
+	                                        (same_lookup && last.pending_known_miss && last.generation != generation);
+	if (cache_mode != ComputePipelineCacheMode::KnownMiss || retry_published) {
 		const auto restored = RestorePipelineBinary(device, path, header, info, pipeline, lookup, allow_empty);
+		if (PipelineCompileAuditEnabled()) {
+			std::string key;
+			for (uint32_t i = 0; i < header.pipeline.size; i++) {
+				key += fmt::format("{:02x}", header.pipeline.bytes[i]);
+			}
+			const auto result = restored ? vk::to_string(*restored) : "none";
+			std::fprintf(stderr,
+			             "[kyty-pipeline-binary-lookup] kind=%s %s file=%s key_size=%u key=%s opened=%d "
+			             "restored=%d reason=%s result=%s\n",
+			             kind, DriverCreationName().c_str(), name.c_str(), header.pipeline.size, key.c_str(),
+			             std::string_view(lookup.reason) != "absent" ? 1 : 0,
+			             restored && *restored == vk::Result::eSuccess ? 1 : 0,
+			             BinaryLookupText(lookup).c_str(), result.c_str());
+		}
 		if (restored) {
+			last.pending_known_miss = false;
 			mode = "binary";
 			return restored;
 		}
 		if (std::string_view(lookup.reason) != "absent") {
-			LogBinaryRefused(kind, name, hash, lookup);
+			LogBinaryRefused(kind, name, path, lookup);
 		}
-		t_last_binary_lookup = {.pipeline = hash, .lookup = lookup};
-	} else if (t_last_binary_lookup.pipeline == hash) {
-		lookup = t_last_binary_lookup.lookup;
+		last = {.path = path, .generation = generation, .lookup = lookup,
+		        .pending_known_miss = cache_mode == ComputePipelineCacheMode::Lookup};
+	} else if (same_lookup) {
+		lookup = last.lookup;
+		last.pending_known_miss = false;
 	}
 	if (cache_mode == ComputePipelineCacheMode::Lookup) {
 		return std::nullopt;
@@ -591,6 +648,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		return std::nullopt;
 	}
 	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty);
+	if (capture_lease) capture_lease->Finish(saved);
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
 	static_cast<void>(device.releaseCapturedPipelineDataKHR(&release, nullptr));
@@ -622,8 +680,8 @@ void LogDriverCompileSummary(std::string_view scope) {
 
 bool PipelineBinariesUsable(const GraphicContext& graphics) {
 	const auto& dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
-	return graphics.compute_pipeline_binaries && !graphics.compute_pipeline_binary_directory.empty() &&
-	       dispatcher.vkGetPipelineKeyKHR != nullptr &&
+	return !graphics.precache_rebuild_vulkan && graphics.compute_pipeline_binaries &&
+	       !graphics.compute_pipeline_binary_directory.empty() && dispatcher.vkGetPipelineKeyKHR != nullptr &&
 	       dispatcher.vkCreatePipelineBinariesKHR != nullptr && dispatcher.vkDestroyPipelineBinaryKHR != nullptr &&
 	       dispatcher.vkGetPipelineBinaryDataKHR != nullptr && dispatcher.vkReleaseCapturedPipelineDataKHR != nullptr;
 }
@@ -705,23 +763,6 @@ static vk::BlendOp GetBlendOp(uint32_t op) {
 		default: EXIT("unknown op: %u\n", op);
 	}
 	return vk::BlendOp::eAdd;
-}
-
-static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
-                              const ShaderRecompiler::IR::CompiledShaderInfo& program,
-                              vk::ShaderStageFlagBits stage, bool native_bindings) {
-	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
-	for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
-		const auto index = std::countr_zero(mask);
-		const auto kind = static_cast<Kind>(index);
-		const auto native = NativeDescriptorType(program.bindings, kind);
-		const auto type   = !native_bindings || (kind != Kind::FlattenedSrt && kind != Kind::ShaderData)
-		                        ? native
-		                    : native == vk::DescriptorType::eUniformBuffer ? vk::DescriptorType::eUniformBufferDynamic
-		                                                                   : vk::DescriptorType::eStorageBufferDynamic;
-		descriptor_bindings.push_back({ShaderRecompiler::IR::NativeBinding(program.stage, kind), type,
-		                               program.bindings.descriptor_counts[index], stage, nullptr});
-	}
 }
 
 static uint64_t CheckLayoutLimits(GraphicContext& graphics, const PipelineCache::Pipeline& pipeline,
@@ -952,7 +993,7 @@ struct GraphicsLayoutBindings {
 			const auto* stage = stages[index];
 			if (stage == nullptr) continue;
 			const auto flag = NativeShaderStage(stage->info.stage);
-			AddLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
+			AddGraphicsLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
 			whole_push_stages |= flag;
 			image_heap |= stage->info.info.uses_image_heap;
 		}
@@ -1375,40 +1416,6 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 }
 
-namespace {
-
-void AppendBindings(std::string& key, std::span<const vk::DescriptorSetLayoutBinding> bindings) {
-	const auto append = [&](uint32_t word) { key.append(reinterpret_cast<const char*>(&word), sizeof(word)); };
-	append(static_cast<uint32_t>(bindings.size()));
-	for (const auto& binding: bindings) {
-		append(binding.binding);
-		append(static_cast<uint32_t>(binding.descriptorType));
-		append(binding.descriptorCount);
-		append(static_cast<uint32_t>(binding.stageFlags));
-	}
-}
-
-}
-
-std::string GraphicsLayoutKey(const PipelineLibraries::Stages& stages, bool native) {
-	const GraphicsLayoutBindings layout(stages, native);
-	std::string key;
-	key.push_back(native ? '\1' : '\0');
-	key.push_back(layout.image_heap ? '\1' : '\0');
-	AppendBindings(key, layout.pre_rasterization);
-	AppendBindings(key, layout.fragment);
-	return key;
-}
-
-std::string GraphicsLibraryLayoutKey(const PipelineLibraries::Stages& stages, bool native, PipelineLibraryPart part) {
-	const GraphicsLayoutBindings layout(stages, native);
-	std::string key;
-	key.push_back(native ? '\1' : '\0');
-	key.push_back(static_cast<char>(part));
-	AppendBindings(key, part == PipelineLibraryPart::FragmentShader ? layout.fragment : layout.pre_rasterization);
-	return key;
-}
-
 void CreateGraphicsLibraryLayout(GraphicContext& graphics, PipelineCache::Pipeline& layout,
                                  const std::array<const ShaderModule*, 4>& stages, PipelineLibraryPart part) {
 	GraphicsLayoutBindings(stages, layout.native_bindings).ApplyLibrary(graphics, layout, part);
@@ -1445,7 +1452,8 @@ BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
 }
 
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
-                                  const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries) {
+                                  const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries,
+                                  vk::PipelineCreateFlags flags) {
 	vk::PipelineLibraryCreateInfoKHR linked {};
 	linked.libraryCount = static_cast<uint32_t>(libraries.size());
 	linked.pLibraries   = libraries.data();
@@ -1453,13 +1461,14 @@ vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout l
 	create.pNext        = &linked;
 	create.layout       = layout;
 	vk::Pipeline handle = nullptr;
-	const auto link = [&](vk::PipelineCreateFlags flags) {
-		create.flags = flags;
+	const auto link = [&](vk::PipelineCreateFlags create_flags) {
+		create.flags = create_flags;
 		return CreateLoggedGraphicsPipeline(graphics.device, nullptr, create, handle, "graphics_link");
 	};
 	const auto result = CreateAuditedPipeline(graphics, "graphics_link", PipelineCache::GraphicsPipelineKeyHash {}(key),
-	                                         {}, handle, link);
+	                                         flags, handle, link);
 	if (result != vk::Result::eSuccess) {
+		MemoryTelemetry::Destroy(graphics.device, handle);
 		return {};
 	}
 	return handle;
@@ -1727,7 +1736,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
 	pipeline.native_bindings = module.info.table_mode;
-	AddLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute, module.info.table_mode);
+	AddGraphicsLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute, module.info.table_mode);
 	pipeline.uses_image_heap     = module.info.info.uses_image_heap;
 	pipeline.uses_runtime_tables = module.info.bindings.UsesRuntimeTables();
 	pipeline.push_stages         = vk::ShaderStageFlagBits::eCompute;
@@ -1810,6 +1819,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		*driver_time = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed);
 	}
 #if defined(ANYPS5_KYTY)
+	if (lookup && result == vk::Result::eSuccess) t_last_binary_lookup.pending_known_miss = false;
 	if (log_ms && std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() >= *log_ms) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-gpl] compute-driver {:.6f} s 0x{:016x} module={} spirv_words={} mode={} result={} @{}\n",
@@ -1832,7 +1842,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 }
 
 bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                         const ShaderModule& module, vk::PipelineCache cache) {
+                         const ShaderModule& module, vk::PipelineCache cache, vk::Result* lookup_result) {
+	if (lookup_result != nullptr) *lookup_result = vk::Result::eErrorFeatureNotPresent;
+	if (graphics.precache_rebuild_vulkan) return false;
 	const bool driver_lookup = graphics.pipeline_cache_lookup_enabled && cache != nullptr;
 #if defined(ANYPS5_KYTY)
 	if (!driver_lookup && !PipelineBinariesUsable(graphics)) {
@@ -1843,9 +1855,25 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 		return false;
 	}
 #endif
-	if (CreateComputePipeline(graphics, pipeline, module, cache, ComputePipelineCacheMode::Lookup) ==
-	        vk::Result::eSuccess &&
-	    pipeline.pipeline != nullptr) {
+#if defined(ANYPS5_KYTY)
+	if (lookup_result != nullptr) t_last_binary_lookup.pending_known_miss = false;
+#endif
+	const auto result = CreateComputePipeline(graphics, pipeline, module, cache, ComputePipelineCacheMode::Lookup);
+	if (lookup_result != nullptr) {
+		*lookup_result = result;
+#if defined(ANYPS5_KYTY)
+		const auto binary_result = t_last_binary_lookup.pending_known_miss ? t_last_binary_lookup.lookup.result
+		                                                                  : vk::Result::eSuccess;
+		if (result == vk::Result::ePipelineCompileRequired) {
+			if (static_cast<VkResult>(binary_result) < VK_SUCCESS) {
+				*lookup_result = binary_result;
+			} else if (!driver_lookup && binary_result != vk::Result::ePipelineCompileRequired) {
+				*lookup_result = vk::Result::eErrorFeatureNotPresent;
+			}
+		}
+#endif
+	}
+	if (result == vk::Result::eSuccess && pipeline.pipeline != nullptr) {
 		return true;
 	}
 	MemoryTelemetry::Destroy(graphics.device, pipeline.pipeline);

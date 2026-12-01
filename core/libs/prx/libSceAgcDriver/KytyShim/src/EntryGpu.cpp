@@ -79,7 +79,7 @@ void DllReportHost(const void* properties, const void* driver, const void* memor
 
 namespace KytyShim {
 
-void StartRuntime();
+void StartRuntime(bool persistentPipelineCache = true);
 void ReportNativeRayTracing(const Libs::Graphics::GraphicContext& graphics);
 void RouteInterrupts(Libs::Graphics::RenderContext& renderer);
 void InstallFaultChain();
@@ -302,9 +302,7 @@ void StopGpu() {
     std::exception_ptr failure;
     auto thread = Libc::StartHostThread([&failure, renderer] {
         try {
-            const bool closed = renderer->CloseGuestMemory();
-            renderer->ShutdownGpu();
-            if (closed) renderer->ReleaseDeviceMemory();
+            if (renderer->ShutdownGpu(true)) renderer->ReleaseDeviceMemory();
         } catch (...) {
             failure = std::current_exception();
         }
@@ -445,7 +443,7 @@ Libs::Graphics::RenderContext& Renderer() {
     Libs::Graphics::RenderContext* started = nullptr;
     auto thread = Libc::StartHostThread([&failure, &started] {
         try {
-            KytyShim::StartRuntime();
+            KytyShim::StartRuntime(!KytyShim::Replay::Tracking() || std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr);
             Common::InitializeThreads();
             Libs::Graphics::Initialize();
             started = g_renderer;
@@ -631,7 +629,7 @@ extern "C" void AgcDriverSuspendPoint_nid_postfix() try {
 }
 
 extern "C" bool AgcDriverHasStartupPipelineData_nid_postfix() {
-    KytyShim::StartRuntime();
+    KytyShim::StartRuntime(!KytyShim::Replay::Tracking() || std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr);
     return Libs::Graphics::PipelineCache::HasStartupPipelineData();
 }
 
@@ -640,7 +638,13 @@ extern "C" bool AgcDriverWaitForStartupManifest_nid_postfix(std::uint32_t* done,
     std::shared_lock gate(s.gate);
     KytyShim::Entry::CheckStopping();
     auto& cache = KytyShim::Entry::Renderer().GetPipelineCache();
-    return cache.WaitForStartupManifest(std::chrono::milliseconds(250), *done, *total, *memoryPaused);
+    const char* requireReady = std::getenv("KYTY_STARTUP_REQUIRE_READY");
+    const bool strict = requireReady != nullptr && std::string_view(requireReady) == "1";
+    std::string failure;
+    const bool ready = cache.WaitForStartupManifest(std::chrono::milliseconds(250), *done, *total, *memoryPaused,
+                                                    strict ? &failure : nullptr);
+    if (!failure.empty()) throw std::runtime_error(failure);
+    return ready;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
 }

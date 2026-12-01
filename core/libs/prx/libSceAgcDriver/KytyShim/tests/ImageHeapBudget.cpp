@@ -93,9 +93,10 @@ struct ImageHeapBudgetTestAccess {
 	static const Buffer* ViewBuffer(const ImageHeap& heap, const ShaderRecompiler::IR::ImageHeapRequest& request) {
 		const auto memory = std::ranges::find_if(heap.m_memories, [&](const auto& item) { return item->base == request.base; });
 		if (memory == heap.m_memories.end()) return nullptr;
-		const auto view = std::ranges::find_if((*memory)->views, [&](const auto& item) {
+		const auto expected = request.table ? ImageHeap::TableProfile(*request.root) : *request.root;
+		const auto view     = std::ranges::find_if((*memory)->views, [&](const auto& item) {
 			return item->shape.first == request.first && item->shape.step == request.step &&
-			       heap.m_profiles[item->shape.profile] == *request.root;
+			       heap.m_profiles[item->shape.profile] == expected;
 		});
 		return view == (*memory)->views.end() ? nullptr : (*view)->buffer.get();
 	}

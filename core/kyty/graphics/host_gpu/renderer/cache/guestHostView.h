@@ -16,12 +16,18 @@
 #include <utility>
 #include <vector>
 
+namespace Libs::LibKernel::Memory {
+struct PopulatedRunsCursor;
+}
+
 namespace Libs::Graphics {
 
 struct GraphicContext;
 class Buffer;
 class CommandScheduler;
 class StreamBuffer;
+
+[[nodiscard]] bool HostImportAuditEnabled() noexcept;
 
 class GuestHostView {
 public:
@@ -82,7 +88,7 @@ public:
 	void Reap();
 	void NoteReach() noexcept { m_reached = true; }
 	void NoteStore(uint64_t tick) noexcept { m_store_tick = tick; }
-	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation; }
+	[[nodiscard]] uint64_t Generation() const noexcept { return m_generation.load(std::memory_order_acquire); }
 	void NoteOrderedCopy(uint64_t bytes) noexcept { m_stats.ordered += bytes; }
 	HoleChecks TakeHoleChecks();
 
@@ -131,32 +137,60 @@ private:
 		uint64_t blocks        = UINT64_MAX;
 		uint64_t direct_blocks = UINT64_MAX;
 		uint64_t epoch         = UINT64_MAX;
+		bool deferred         = false;
 	};
 
 	struct HoleRun {
 		uint64_t guest = 0;
 		uint64_t end   = 0;
 		uint8_t* host  = nullptr;
+		bool deferred  = false;
+	};
+
+	struct Backing {
+		uint64_t owner;
+		uint64_t offset;
+	};
+
+	struct ImportAudit {
+		std::atomic<uint64_t> checks {};
+		std::atomic<uint64_t> checked_bytes {};
+		std::atomic<uint64_t> runs {};
+		std::atomic<uint64_t> run_bytes {};
+		std::atomic<uint64_t> allocations {};
+		std::atomic<uint64_t> allocated_bytes {};
+		std::atomic<uint64_t> live_allocations {};
+		std::atomic<uint64_t> live_bytes {};
 	};
 
 	struct Imported {
 		MemoryTelemetry::Allocation charge;
+		ImportAudit*     audit   = nullptr;
 		vk::Buffer       buffer  = nullptr;
 		vk::DeviceMemory memory  = nullptr;
 		uint64_t         address = 0;
 		uint64_t         guest   = 0;
 		uint64_t         bytes   = 0;
 		uint8_t*         host    = nullptr;
+		void*            alias   = nullptr;
+		Backing          backing {};
 	};
 
-	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made);
+	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
+	                             Backing backing = {0, 0}, ImportAudit* audit = nullptr);
+#if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
+	[[nodiscard]] bool ImportWindowsDirect(uint8_t* host, uint64_t guest, uint64_t bytes,
+	                                       std::vector<Imported>& made, std::vector<HoleRun>& holes);
+#endif
 	void               ImportPopulated(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
-	                                   std::vector<HoleRun>& holes);
+	                                   std::vector<HoleRun>& holes,
+	                                   LibKernel::Memory::PopulatedRunsCursor* cursor_cache = nullptr);
+	void               ReportImportAudit(bool final = false);
 	void               KeepHolesLocked(const std::vector<HoleRun>& holes, uint64_t guest_blocks, uint64_t direct_blocks,
 	                                   uint64_t epoch);
 	void               DropHolesLocked(uint64_t begin, uint64_t end);
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
-	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Imported& import);
+	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
@@ -176,7 +210,7 @@ private:
 	std::vector<std::unique_ptr<Buffer>> m_chunks;
 	std::map<uint64_t, Imported>         m_imports;
 	std::vector<uint64_t>                m_words;
-	uint64_t                             m_generation = 0;
+	std::atomic<uint64_t>                m_generation {0};
 	bool                                 m_reached    = false;
 	uint64_t                             m_store_tick = 0;
 	Stats                                m_stats;
@@ -202,6 +236,10 @@ private:
 	};
 	QuietRefresh          m_quiet;
 	bool                  m_refusal_logged = false;
+	ImportAudit   m_fallback_import_audit;
+	ImportAudit   m_populated_import_audit;
+	ImportAudit   m_unchecked_import_audit;
+	std::atomic<int64_t>   m_next_import_audit_ms {};
 };
 
 }

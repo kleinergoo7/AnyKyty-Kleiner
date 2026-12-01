@@ -35,7 +35,10 @@ std::string SpecializationDifference(const ShaderRecompiler::IR::ResourceSpecial
 			if (now == before) continue;
 			distance++;
 			if (now.packed_stride != before.packed_stride) {
-				fields |= 1u << (((now.packed_stride ^ before.packed_stride) & ~bounds) == 0u ? BufferBounds : BufferStride);
+				const uint32_t diff = now.packed_stride ^ before.packed_stride;
+				if ((diff & ShaderRecompiler::IR::RuntimeBufferFormat) != 0u) fields |= 1u << BufferFormat;
+				const uint32_t rest = diff & ~ShaderRecompiler::IR::RuntimeBufferFormat;
+				if (rest != 0u) fields |= 1u << ((rest & ~bounds) == 0u ? BufferBounds : BufferStride);
 			}
 			if (now.descriptor_format != before.descriptor_format || now.descriptor_swizzle != before.descriptor_swizzle) {
 				fields |= 1u << BufferFormat;

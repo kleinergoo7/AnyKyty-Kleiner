@@ -5,7 +5,10 @@
 
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 
+#include <fmt/format.h>
+
 #include <cstddef>
+#include <cstring>
 #include <istream>
 #include <string>
 #include <utility>
@@ -63,9 +66,20 @@ bool ValidTableModule(const ShaderProgramKey& key, uint32_t cursor, const Shader
 
 }
 
+bool DecodeTableModuleRecord(ShaderRecompiler::IR::Reader& reader, ShaderProgramKey& key,
+                             uint32_t& cursor, ShaderModule& module, std::vector<uint32_t>& spirv,
+                             std::vector<uint32_t>& plain_spirv) {
+	IoStoreTableModule(reader, key, cursor, module, spirv, plain_spirv);
+	return reader.ok && reader.bytes.empty() && ValidTableModule(key, cursor, module, spirv, plain_spirv);
+}
+
+}
+
 bool EncodeTableModuleRecord(const ShaderProgramKey& key, uint32_t cursor, const ShaderModule& module,
                              const std::vector<uint32_t>& spirv, const std::vector<uint32_t>& plain_spirv,
                              std::vector<uint8_t>& record) {
+	using namespace ShaderStoreFormat;
+
 	if (!ValidTableModule(key, cursor, module, spirv, plain_spirv)) return false;
 	ShaderRecompiler::IR::Writer writer;
 	ShaderRecompiler::IR::IoAll(writer, Record::TableModule);
@@ -76,15 +90,6 @@ bool EncodeTableModuleRecord(const ShaderProgramKey& key, uint32_t cursor, const
 	}
 	record = std::move(writer.bytes);
 	return true;
-}
-
-bool DecodeTableModuleRecord(ShaderRecompiler::IR::Reader& reader, ShaderProgramKey& key,
-                             uint32_t& cursor, ShaderModule& module, std::vector<uint32_t>& spirv,
-                             std::vector<uint32_t>& plain_spirv) {
-	IoStoreTableModule(reader, key, cursor, module, spirv, plain_spirv);
-	return reader.ok && reader.bytes.empty() && ValidTableModule(key, cursor, module, spirv, plain_spirv);
-}
-
 }
 
 bool ValidNativeGraphicsStages(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages) {
@@ -125,6 +130,231 @@ bool EncodeModuleRecord(ShaderType stage, uint64_t hash, uint32_t user_data_coun
 	}
 	record = std::move(writer.bytes);
 	return true;
+}
+
+namespace {
+
+bool UnpackStoreFrame(std::span<const uint8_t> frame_bytes, const uint64_t* expected_checksum,
+                      uint64_t& frame_checksum, std::vector<uint8_t>& raw) {
+	using namespace ShaderStoreFormat;
+
+	if (frame_bytes.size() < sizeof(Frame)) return false;
+	Frame frame;
+	std::memcpy(&frame, frame_bytes.data(), sizeof(frame));
+	if (expected_checksum != nullptr && frame.checksum != *expected_checksum) return false;
+	if (frame_bytes.size() - sizeof(frame) != frame.compressed_size) return false;
+	frame_checksum = frame.checksum;
+	return ShaderStoreFormat::DecodeShaderStoreFrame(frame, frame_bytes.subspan(sizeof(frame)), raw);
+}
+
+bool ReadStoreRawRecord(ShaderStoreFormat::Record type, ShaderRecompiler::IR::Reader& reader, DecodedStoreRecord& record,
+                        std::vector<uint8_t>* plan_bytes, bool load_plan) {
+	using ShaderRecompiler::IR::IoAll;
+	using namespace ShaderStoreFormat;
+
+	const auto complete = [&] { return reader.ok && reader.bytes.empty(); };
+	switch (type) {
+		case Record::Module: {
+			record.kind = StoreRecordKind::Module;
+			std::vector<uint8_t> plan;
+			IoStoreModule(reader, record.key, record.module, plan, record.spirv, record.plain_spirv);
+			if (!complete()) return false;
+			record.key.guest_traversal = record.module.guest_traversal;
+			if (plan_bytes != nullptr) {
+				*plan_bytes = plan;
+			}
+			if (load_plan) {
+				record.plan_loaded = ShaderRecompiler::IR::LoadResourcePlan(plan, record.plan);
+			}
+			return true;
+		}
+		case Record::TableModule: {
+			record.kind              = StoreRecordKind::TableModule;
+			reader.allocation_budget = 64u << 20;
+			return DecodeTableModuleRecord(reader, record.key, record.table_cursor, record.module, record.spirv,
+			                               record.plain_spirv);
+		}
+		case Record::GraphicsPipeline:
+		case Record::NativeGraphicsPipeline: {
+			record.kind = type == Record::NativeGraphicsPipeline ? StoreRecordKind::NativeGraphicsPipeline
+			                                                     : StoreRecordKind::GraphicsPipeline;
+			reader.Raw(&record.pipeline, sizeof(record.pipeline));
+			return complete();
+		}
+		case Record::TessellationLayout: {
+			record.kind = StoreRecordKind::TessellationLayout;
+			IoAll(reader, record.layout_key, record.layout);
+			return complete();
+		}
+		default: return false;
+	}
+}
+
+}
+
+bool ReadStoreHeaderStamp(std::span<const uint8_t> bytes, uint64_t& stamp) {
+	ShaderRecompiler::IR::Reader reader {bytes};
+	ShaderRecompiler::IR::IoAll(reader, stamp);
+	return reader.ok;
+}
+
+bool FormatStoreHeaderDiff(std::span<const uint8_t> stored_header, std::span<const uint8_t> expected_header,
+                           std::string& diff) {
+	uint64_t                         stored_stamp = 0, expected_stamp = 0;
+	ShaderRecompiler::Spirv::Profile stored_profile {}, expected_profile {};
+	uint32_t                         stored_limit = 0, expected_limit = 0;
+	uint32_t                         stored_sg = 0, expected_sg = 0;
+	uint32_t                         stored_csg = 0, expected_csg = 0;
+	ShaderRecompiler::IR::Reader     stored_reader {stored_header};
+	ShaderRecompiler::IR::Reader     expected_reader {expected_header};
+	ShaderStoreFormat::IoStoreHeader(stored_reader, stored_stamp, stored_profile, stored_limit, stored_sg, stored_csg);
+	ShaderStoreFormat::IoStoreHeader(expected_reader, expected_stamp, expected_profile, expected_limit, expected_sg,
+	                                 expected_csg);
+	if (!stored_reader.ok || !expected_reader.ok) return false;
+	diff.clear();
+	const auto check = [&](const char* name, auto a, auto b) {
+		if (a == b) return;
+		if (!diff.empty()) diff += ", ";
+		diff += fmt::format("{} ({} -> {})", name, a, b);
+	};
+	check("ray_query", stored_profile.ray_query, expected_profile.ray_query);
+	check("relaxed_float", stored_profile.relaxed_float, expected_profile.relaxed_float);
+	check("lds_lane_sync", stored_profile.lds_lane_sync, expected_profile.lds_lane_sync);
+	check("f32_product_no_contraction", stored_profile.f32_product_no_contraction,
+	      expected_profile.f32_product_no_contraction);
+	check("maintenance8", stored_profile.maintenance8, expected_profile.maintenance8);
+	check("float_min_max", static_cast<uint32_t>(stored_profile.float_min_max),
+	      static_cast<uint32_t>(expected_profile.float_min_max));
+	check("native_float16", stored_profile.native_float16, expected_profile.native_float16);
+	check("robust_buffer_access", stored_profile.robust_buffer_access, expected_profile.robust_buffer_access);
+	check("compute_derivative_quads", stored_profile.compute_derivative_quads,
+	      expected_profile.compute_derivative_quads);
+	check("compute_derivative_linear", stored_profile.compute_derivative_linear,
+	      expected_profile.compute_derivative_linear);
+	check("mesh_lds_padding", stored_profile.mesh_lds_padding, expected_profile.mesh_lds_padding);
+	check("max_shared_memory", stored_limit, expected_limit);
+	check("subgroup_size", stored_sg, expected_sg);
+	check("compute_subgroup_size", stored_csg, expected_csg);
+	return !diff.empty();
+}
+
+bool EncodeStoreFrame(std::span<const uint8_t> record, std::vector<uint8_t>& framed, uint64_t* checksum) {
+	using ShaderStoreFormat::Frame;
+
+	framed.resize(sizeof(Frame) + ZSTD_compressBound(record.size()));
+	const auto size = ZSTD_compress(framed.data() + sizeof(Frame), framed.size() - sizeof(Frame),
+	                                record.data(), record.size(), 3);
+	if (ZSTD_isError(size)) {
+		framed.clear();
+		return false;
+	}
+	const Frame frame {.compressed_size = static_cast<uint32_t>(size),
+	                   .raw_size        = static_cast<uint32_t>(record.size()),
+	                   .checksum        = XXH3_64bits(framed.data() + sizeof(Frame), size)};
+	std::memcpy(framed.data(), &frame, sizeof(frame));
+	framed.resize(sizeof(Frame) + size);
+	if (checksum != nullptr) *checksum = frame.checksum;
+	return true;
+}
+
+bool NextStoreFrame(std::span<const uint8_t> bytes, std::span<const uint8_t>& frame, uint64_t* checksum) {
+	using ShaderStoreFormat::Frame;
+
+	if (bytes.size() < sizeof(Frame)) return false;
+	Frame header;
+	std::memcpy(&header, bytes.data(), sizeof(header));
+	if (bytes.size() - sizeof(header) < header.compressed_size) return false;
+	frame = bytes.first(sizeof(header) + header.compressed_size);
+	if (checksum != nullptr) *checksum = header.checksum;
+	return true;
+}
+
+bool EncodePipelineRecord(const GraphicsPipelineKey& key, bool native, std::vector<uint8_t>& record) {
+	using namespace ShaderStoreFormat;
+
+	ShaderRecompiler::IR::Writer writer;
+	ShaderRecompiler::IR::IoAll(writer, native ? Record::NativeGraphicsPipeline : Record::GraphicsPipeline);
+	writer.Raw(&key, sizeof(key));
+	if (writer.failure.Failed()) return false;
+	record = std::move(writer.bytes);
+	return true;
+}
+
+bool EncodeLayoutRecord(uint64_t key, const ShaderTessellationInputInfo& layout, std::vector<uint8_t>& record) {
+	using namespace ShaderStoreFormat;
+
+	ShaderRecompiler::IR::Writer writer;
+	ShaderRecompiler::IR::IoAll(writer, Record::TessellationLayout, key, layout);
+	if (writer.failure.Failed()) return false;
+	record = std::move(writer.bytes);
+	return true;
+}
+
+bool EncodeStoreModuleMeta(const ShaderProgramKey& key, const ShaderModule& module,
+                           std::span<const uint8_t> plan_bytes, std::vector<uint8_t>& meta) {
+	ShaderRecompiler::IR::Writer writer;
+	const std::vector<uint32_t>  empty_spirv;
+	std::vector<uint8_t>         plan(plan_bytes.begin(), plan_bytes.end());
+	auto                         meta_key    = key;
+	auto                         meta_module = module;
+	ShaderStoreFormat::IoStoreModule(writer, meta_key, meta_module, plan, empty_spirv, empty_spirv);
+	if (writer.failure.Failed()) return false;
+	meta = std::move(writer.bytes);
+	return true;
+}
+
+bool DecodeStoreModuleMeta(std::span<const uint8_t> meta, bool load_plan, ShaderProgramKey& key,
+                           ShaderModule& module, ShaderRecompiler::IR::ResourcePlan& plan,
+                           bool& plan_loaded) {
+	ShaderRecompiler::IR::Reader reader {meta};
+	std::vector<uint8_t>         plan_bytes;
+	std::vector<uint32_t>        empty_spirv;
+	std::vector<uint32_t>        empty_plain;
+	ShaderStoreFormat::IoStoreModule(reader, key, module, plan_bytes, empty_spirv, empty_plain);
+	if (!reader.ok || !reader.bytes.empty()) return false;
+	key.guest_traversal = module.guest_traversal;
+	plan_loaded         = load_plan && ShaderRecompiler::IR::LoadResourcePlan(plan_bytes, plan);
+	return true;
+}
+
+bool DecodeStoredSpirv(std::span<const uint8_t> frame_bytes, uint64_t checksum, bool plain,
+                       std::vector<uint32_t>& spirv) {
+	using ShaderRecompiler::IR::IoAll;
+	using ShaderRecompiler::IR::Reader;
+	using namespace ShaderStoreFormat;
+
+	uint64_t             frame_checksum = 0;
+	std::vector<uint8_t> raw;
+	if (!UnpackStoreFrame(frame_bytes, &checksum, frame_checksum, raw)) return false;
+	Reader reader {raw};
+	Record type = Record::Module;
+	IoAll(reader, type);
+	if (!reader.ok || type != Record::Module) return false;
+	ShaderProgramKey      key;
+	ShaderModule          module;
+	std::vector<uint8_t>  plan;
+	std::vector<uint32_t> code;
+	std::vector<uint32_t> plain_code;
+	IoStoreModule(reader, key, module, plan, code, plain_code);
+	if (!reader.ok || !reader.bytes.empty()) return false;
+	spirv = std::move(plain ? plain_code : code);
+	return !spirv.empty();
+}
+
+bool DecodeStoreRawRecord(std::span<const uint8_t> raw, DecodedStoreRecord& record,
+                          std::vector<uint8_t>* plan_bytes, bool load_plan) {
+	ShaderRecompiler::IR::Reader reader {raw};
+	ShaderStoreFormat::Record    type = ShaderStoreFormat::Record::Module;
+	ShaderRecompiler::IR::IoAll(reader, type);
+	if (!reader.ok) return false;
+	return ReadStoreRawRecord(type, reader, record, plan_bytes, load_plan);
+}
+
+bool DecodeStoreRecord(std::span<const uint8_t> frame_bytes, DecodedStoreRecord& record,
+                       std::vector<uint8_t>* plan_bytes) {
+	std::vector<uint8_t> raw;
+	if (!UnpackStoreFrame(frame_bytes, nullptr, record.checksum, raw)) return false;
+	return DecodeStoreRawRecord(raw, record, plan_bytes, true);
 }
 
 #if defined(ANYPS5_KYTY)

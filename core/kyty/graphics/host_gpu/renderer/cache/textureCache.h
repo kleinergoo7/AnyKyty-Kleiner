@@ -10,11 +10,13 @@
 #include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/cacheGcHistory.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
+#include "graphics/host_gpu/renderer/cache/settledMetadata.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <bitset>
@@ -47,6 +49,73 @@ namespace BcAlias {
 [[nodiscard]] bool Publish(TextureCache& cache, Image& image);
 void Resolve(TextureCache& cache, ImageId cached, ImageId merged);
 }
+
+class GuestPageFilter final {
+public:
+	static constexpr uint32_t PageBits      = 20u;
+	static constexpr uint32_t PageBuckets   = 16384u;
+	static constexpr uint64_t MaxRangePages = 256u;
+
+	void Reset() noexcept {
+		m_min_addr = UINT64_MAX;
+		m_max_end  = 0;
+		m_has_wide = false;
+		m_pages.fill(0);
+	}
+
+	void Expand(GuestRange range) noexcept {
+		if (range.size == 0 || range.size > UINT64_MAX - range.address) {
+			return;
+		}
+		m_min_addr                = std::min(m_min_addr, range.address);
+		m_max_end                 = std::max(m_max_end, range.address + range.size);
+		const uint64_t first_page = range.address >> PageBits;
+		const uint64_t last_page  = (range.address + range.size - 1u) >> PageBits;
+		if (last_page - first_page >= MaxRangePages) {
+			m_has_wide = true;
+			return;
+		}
+		for (uint64_t page = first_page; page <= last_page; ++page) {
+			const uint32_t bucket = static_cast<uint32_t>(page & (PageBuckets - 1u));
+			m_pages[bucket >> 6u] |= uint64_t {1} << (bucket & 63u);
+		}
+	}
+
+	[[nodiscard]] bool     Empty() const noexcept { return m_min_addr >= m_max_end; }
+	[[nodiscard]] uint64_t MinAddr() const noexcept { return m_min_addr; }
+	[[nodiscard]] uint64_t MaxEnd() const noexcept { return m_max_end; }
+
+	[[nodiscard]] bool Overlaps(GuestRange range) const noexcept {
+		if (range.size == 0 || m_min_addr >= m_max_end) {
+			return false;
+		}
+		const uint64_t end = range.size > UINT64_MAX - range.address ? UINT64_MAX : range.address + range.size;
+		if (end <= m_min_addr || range.address >= m_max_end) {
+			return false;
+		}
+		if (m_has_wide) {
+			return true;
+		}
+		const uint64_t first_page = range.address >> PageBits;
+		const uint64_t last_page  = (end - 1u) >> PageBits;
+		if (last_page - first_page >= MaxRangePages) {
+			return true;
+		}
+		for (uint64_t page = first_page; page <= last_page; ++page) {
+			const uint32_t bucket = static_cast<uint32_t>(page & (PageBuckets - 1u));
+			if ((m_pages[bucket >> 6u] & (uint64_t {1} << (bucket & 63u))) != 0u) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+private:
+	uint64_t                                 m_min_addr = UINT64_MAX;
+	uint64_t                                 m_max_end  = 0;
+	std::array<uint64_t, PageBuckets / 64u> m_pages {};
+	bool                                     m_has_wide = false;
+};
 
 class TextureCache {
 public:
@@ -113,7 +182,7 @@ public:
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t first, uint32_t count = 1);
 	[[nodiscard]] bool ClearMeta(GuestRange written);
 	[[nodiscard]] bool CoversMeta(uint64_t address, uint64_t size);
-	[[nodiscard]] bool HasPendingHtileClear(ImageId id, const Image& image);
+	[[nodiscard]] bool HasPendingHtileClear(ImageId id, const Image& image) const noexcept;
 	[[nodiscard]] bool ConsumeHtileClear(ImageId id, const ImageViewInfo& view);
 	void               NoteMetaFill(uint64_t address, uint64_t size, uint32_t value, bool in_memory);
 	void               DropPendingMetaClears(uint64_t address, uint64_t size);
@@ -134,30 +203,34 @@ public:
 		       Image::CpuDirtyEpoch();
 	}
 	std::atomic<uint64_t> m_meta_epoch {0};
-	void                    ForgetSettledMetadata(uint64_t vaddr, uint64_t size);
+	std::atomic<uint64_t> m_surface_meta_insert_epoch {1};
+	void                    ForgetSettledMetadata(uint64_t vaddr, uint64_t size, bool force = false);
 	void                    NoteSettledMetadata(GuestRange range);
-	static constexpr size_t MaxSettledMetadata = 256;
-	std::mutex              m_settled_lock;
-	std::vector<GuestRange> m_settled_ranges;
-	std::atomic<uint64_t>   m_settled_begin {UINT64_MAX};
-	std::atomic<uint64_t>   m_settled_end {0};
-	std::atomic<uint64_t>   m_color_clear_epoch {1};
-	static constexpr uint32_t                 SettledGranuleBits = 16;
-	std::array<std::atomic<uint64_t>, 64> m_settled_granules {};
-	[[nodiscard]] bool MaybeSettled(uint64_t vaddr, uint64_t size) const {
-		const auto first = vaddr >> SettledGranuleBits;
-		const auto last  = (vaddr + size - 1) >> SettledGranuleBits;
-		if (last - first >= 64) return true;
-		for (auto granule = first; granule <= last; ++granule) {
-			const auto bit = granule & 4095u;
-			if (((m_settled_granules[bit >> 6u].load(std::memory_order_acquire) >> (bit & 63u)) & 1u) != 0) return true;
-		}
-		return false;
-	}
+	SettledMetadataTracker  m_settled;
 	[[nodiscard]] uint64_t ResolutionEpoch() const { return m_image_set_epoch; }
 	[[nodiscard]] uint64_t StartEpoch() const { return m_image_set_epoch; }
 	[[nodiscard]] uint64_t GcTick() const noexcept { return m_gc_tick; }
 	[[nodiscard]] uint64_t CurrentFrame() const noexcept { return m_gc_tick; }
+	[[nodiscard]] uint64_t SurfaceMetaInsertEpoch() const noexcept {
+		return m_surface_meta_insert_epoch.load(std::memory_order_acquire);
+	}
+	template <typename Function>
+	[[nodiscard]] bool ForEachSurfaceMetaInsertSince(uint64_t epoch, Function&& function) {
+		Common::ScopedLock lock {m_lock};
+		const auto         current = m_surface_meta_insert_epoch.load(std::memory_order_acquire);
+		if (epoch > current || current - epoch > SurfaceMetaInsertHistory) {
+			return false;
+		}
+		for (auto change = epoch + 1u; change <= current; ++change) {
+			const auto& range = m_surface_meta_inserts[change % SurfaceMetaInsertHistory];
+			function(range.first, range.second);
+		}
+		return true;
+	}
+	template <typename Function>
+	[[nodiscard]] bool ForEachColorClearChangeSince(uint64_t epoch, Function&& function) const {
+		return m_settled.ForEachForgetSince(epoch, std::forward<Function>(function));
+	}
 	[[nodiscard]] bool     RegistrationsSince(uint64_t address, uint64_t size, uint64_t epoch) {
         return ImageEpochInRegion(address, size) > epoch;
 	}
@@ -170,22 +243,93 @@ public:
 		});
 		return overlap;
 	}
+	enum class ColorClearViewError : uint8_t {
+		None,
+		InvalidBlocks,
+		ExceedsSlices,
+	};
+
+	struct ColorClearView {
+		GuestRange          viewed {};
+		uint64_t            slice_size  = 0;
+		uint32_t            mip_size    = 0;
+		uint32_t            image_first = 0;
+		uint32_t            count       = 0;
+		ColorClearViewError error       = ColorClearViewError::None;
+	};
+
+	[[nodiscard]] static ColorClearView ComputeColorClearView(const ImageDesc& desc,
+	                                                          uint32_t         metadata_base_layer);
 	[[nodiscard]] bool IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool storage_dcc);
-	[[nodiscard]] uint64_t ColorClearEpoch() const noexcept {
-		return m_color_clear_epoch.load(std::memory_order_acquire);
-	}
-	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc);
-	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc, uint64_t& memo) {
-		const auto epoch = m_color_clear_epoch.load(std::memory_order_acquire);
+	[[nodiscard]] uint64_t ColorClearEpoch() const noexcept { return m_settled.Epoch(); }
+	[[nodiscard]] bool ColorClearSettled(const ImageDesc&      desc,
+	                                     const ColorClearView* precomputed_view = nullptr);
+	[[nodiscard]] bool ColorClearSettled(const ImageDesc& desc, uint64_t& memo,
+	                                     const ColorClearView* precomputed_view = nullptr) {
+		const auto epoch = m_settled.Epoch();
 		if (memo == epoch) return true;
-		const bool settled = ColorClearSettled(desc);
-		if (settled) memo = epoch;
+		const bool settled = ColorClearSettled(desc, precomputed_view);
+		if (settled && m_settled.Epoch() == epoch) memo = epoch;
 		return settled;
 	}
+	enum class ColorClearFailReason : uint8_t {
+		None,
+		HotPages,
+		GpuOwned,
+		KeyMiss,
+		NotApplied,
+		BufMod,
+		NotGpu,
+		VerDiff,
+		GpuEpoch,
+		Backing,
+		ReadFail,
+		MetaMismatch,
+	};
+	struct ColorClearWatchAliases {
+		static constexpr size_t Max = 8;
+		std::array<GuestRange, Max> ranges {};
+		uint8_t                     count = 0;
+		[[nodiscard]] bool          operator==(const ColorClearWatchAliases& other) const noexcept {
+			if (count != other.count) {
+				return false;
+			}
+			for (uint8_t i = 0; i < count; ++i) {
+				if (!(ranges[i] == other.ranges[i])) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+	struct DccWatchDiag {
+		uint64_t ok          = 0;
+		uint64_t fail_hot    = 0;
+		uint64_t fail_share  = 0;
+		uint64_t fail_empty  = 0;
+		uint64_t fail_stamp  = 0;
+		uint64_t fail_maxa   = 0;
+		uint64_t fail_gpu    = 0;
+		uint64_t fail_read   = 0;
+		uint64_t fail_pages  = 0;
+		uint64_t fail_cap    = 0;
+		uint64_t max_pages   = 0;
+		uint64_t watched_pgs = 0;
+	};
+	[[nodiscard]] DccWatchDiag TakeDccWatchDiag() noexcept;
+	[[nodiscard]] bool ColorClearApplied(ImageId id, const ImageDesc& desc, bool* settled_out = nullptr,
+	                                     ColorClearFailReason* fail_out = nullptr,
+	                                     const ColorClearView* precomputed_view = nullptr,
+	                                     const uint64_t*       expected_serial  = nullptr,
+	                                     bool*                 fast_cpu_out     = nullptr,
+	                                     uint8_t*              fast_fail_out    = nullptr,
+	                                     ColorClearWatchAliases* watch_aliases_out = nullptr);
+	[[nodiscard]] bool     HasHotPages() const noexcept { return m_page_manager.HasHotPages(); }
+	[[nodiscard]] uint64_t HotPromotionCount() const noexcept { return m_page_manager.HotPromotionCount(); }
 	void NoteMetadataWrite(uint64_t vaddr, uint64_t size) {
+		DisarmDccMetadataWatch(vaddr, size, true);
 		DropPendingMetaClears(vaddr, size);
-		if (vaddr < m_settled_end.load(std::memory_order_acquire) &&
-		    vaddr + size > m_settled_begin.load(std::memory_order_acquire) && MaybeSettled(vaddr, size)) {
+		if (m_settled.MaybeSettled(vaddr, size)) {
 			ForgetSettledMetadata(vaddr, size);
 		}
 	}
@@ -219,6 +363,7 @@ public:
 	void UnpinImage(TableImageRef ref);
 	void EvictUnread(ImageId id, uint64_t serial);
 	void RunGarbageCollector();
+	[[nodiscard]] uint64_t RetireColdTexturesUnderPressure();
 
 private:
 	struct ColorClearKey {
@@ -236,13 +381,16 @@ private:
 	};
 	struct ColorClearMemo {
 		ColorClearKey key {};
-		uint64_t clear_epoch = 0, cpu_epoch = 0, gpu_epoch = 0, mapping = 0, writes = 0;
-		uint64_t viewed_stamp = 0, image_stamp = 0;
-		uint32_t version = 0;
-		bool settled = false, sole_image = false, sole_backing = false;
+		uint64_t clear_epoch = 0, cpu_epoch = 0, gpu_epoch = 0, mapping = 0;
+		uint64_t viewed_stamp = 0, image_stamp = 0, content_version = 0, hot_gen = 0;
+		bool settled = false, applied_clear = false, sole_backing = false, viewed_sole = false, has_stamps = false;
+		bool watched = false;
+		std::vector<GuestRange> watch_aliases;
 		std::vector<uint8_t> codes;
 	};
 	using ColorClearMemos = std::array<ColorClearMemo, 65536>;
+	[[nodiscard]] bool ColorClearEpochKept(uint64_t memo_clear_epoch, uint64_t clear_epoch,
+	                                       GuestRange viewed) const;
 	std::unique_ptr<ColorClearMemos> m_clear_memos = std::make_unique<ColorClearMemos>();
 	struct DetileCopy {
 		uint64_t serial, destination, source, size, cpu_epoch, mapping, image_set, registration, writes;
@@ -274,6 +422,7 @@ private:
 
 	[[nodiscard]] MetaSlices FindMetaSlices(GuestRange written) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] MetaDataInfo* OwnedHtile(ImageId id, const Image& image) KYTY_REQUIRES(m_lock);
+	static void SyncPendingHtileClear(Image& image, const MetaDataInfo& meta) noexcept;
 
 	struct OverlapResult {
 		ImageId image;
@@ -462,6 +611,7 @@ private:
 	[[nodiscard]] ImageId       FindImageImpl(ImageDesc& desc, bool exact_format, bool speculative,
 	                                          ImageId* depth_source = nullptr,
 	                                          RunReport::NullImageCause* refusal = nullptr);
+	void TrimToBaseLevel(ImageDesc& desc, std::optional<ImageInfo>& full) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] static bool   DepthOverlapNeedsRecreate(const ImageInfo& requested,
 	                                                      BindingType binding, const Image& cached);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, const ImageDesc& desc,
@@ -485,10 +635,11 @@ private:
 		vk::ClearValue clear;
 	};
 	void ClearImageLayers(CommandBuffer& command, ImageId id, vk::Format format,
-	                      const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs) KYTY_REQUIRES(m_lock);
+	                      const vk::ImageSubresourceRange& range, std::span<const ClearLayers> runs,
+	                      bool preserve_clear_content = false) KYTY_REQUIRES(m_lock);
 	vk::Rect2D BeginColorRendering(Image& image, vk::Format format, uint32_t level,
 	                               uint32_t layer, uint32_t layers, const vk::ClearValue* clear,
-	                               const CommandRecorder& command);
+	                               const CommandRecorder& command, bool from_color_clear = false);
 	void RefreshCopySource(ImageId id) KYTY_REQUIRES(m_lock);
 	void MaterializeHtileClear(ImageId id, uint32_t first = 0, uint32_t count = UINT32_MAX)
 	    KYTY_REQUIRES(m_lock);
@@ -589,6 +740,36 @@ private:
 	std::atomic<uint64_t>                             m_pending_meta_end {0};
 	static constexpr uint32_t                         PendingMetaGranuleBits = 16;
 	std::array<std::atomic<uint64_t>, 64>             m_pending_meta_granules {};
+	static constexpr size_t                           MaxDccWatchedPages = 131072;
+	struct DccWatchPage {
+		std::vector<GuestRange> targets;
+	};
+	mutable Common::AnnotatedMutex                    m_dcc_watch_lock;
+	std::map<uint64_t, DccWatchPage>                  m_dcc_watched_pages KYTY_GUARDED_BY(m_dcc_watch_lock);
+	std::atomic<uint64_t>                             m_dcc_watch_begin {UINT64_MAX};
+	std::atomic<uint64_t>                             m_dcc_watch_end {0};
+	std::atomic<uint64_t>                             m_dcc_watch_count {0};
+	struct DccWatchDiagCounters {
+		std::atomic<uint64_t> ok {0};
+		std::atomic<uint64_t> fail_hot {0};
+		std::atomic<uint64_t> fail_share {0};
+		std::atomic<uint64_t> fail_empty {0};
+		std::atomic<uint64_t> fail_stamp {0};
+		std::atomic<uint64_t> fail_maxa {0};
+		std::atomic<uint64_t> fail_gpu {0};
+		std::atomic<uint64_t> fail_read {0};
+		std::atomic<uint64_t> fail_pages {0};
+		std::atomic<uint64_t> fail_cap {0};
+		std::atomic<uint64_t> max_pages {0};
+	};
+	DccWatchDiagCounters                              m_dcc_watch_diag {};
+	bool                                              ArmDccMetadataWatch(GuestRange viewed, uint64_t expected_viewed_stamp,
+	                                                                      ColorClearWatchAliases& extra_aliases);
+	[[nodiscard]] bool                                IsDccMetadataWatched(GuestRange viewed,
+	                                                                       const ColorClearWatchAliases& extra_aliases) const;
+	void                                              DisarmDccMetadataWatch(uint64_t address, uint64_t size,
+	                                                                         bool forget_settled);
+	void                                              ClearDccMetadataWatch();
 	uint64_t                                          m_memory_budget      = 0;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_stop_gc_memory  = 0;
@@ -597,11 +778,15 @@ private:
 	bool             m_collecting = false;
 	std::vector<std::pair<ImageId, uint64_t>> m_unread_images KYTY_GUARDED_BY(m_lock);
 	void             UpdateMemoryThresholds(uint64_t budget_bytes);
+	static bool      CanRetireCleanTexture(const Image& image);
 	void             EvictUnreadImages(uint64_t& used) KYTY_REQUIRES(m_lock);
 	CacheGcHistory<160> m_gc_history KYTY_GUARDED_BY(m_lock);
 	void CollectAt(std::chrono::steady_clock::time_point now);
+	std::chrono::steady_clock::time_point m_next_pressure_retirement {};
 	uint64_t         m_gc_tick                = 0;
 	std::atomic<uint32_t> m_partial_candidates {0};
+	static constexpr uint64_t SurfaceMetaInsertHistory = 1024;
+	std::array<std::pair<uint64_t, uint64_t>, SurfaceMetaInsertHistory> m_surface_meta_inserts {};
 	uint64_t         m_image_set_epoch        = 0;
 	static constexpr uint64_t ImageSetChangeHistory = 1024;
 	std::array<std::pair<uint64_t, uint64_t>, ImageSetChangeHistory> m_image_set_changes {};

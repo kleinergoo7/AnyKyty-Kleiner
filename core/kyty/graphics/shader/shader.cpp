@@ -529,8 +529,11 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	words.push_back(info.lds_size_dwords);
 	words.push_back(info.pa_cl_vs_out_cntl);
 	words.push_back(info.user_clip_planes);
-	words.push_back(info.indirect_offsets.vertex | (uint32_t {info.indirect_offsets.instance} << 8u) |
-	                (uint32_t {info.indirect_draw} << 16u));
+	const uint32_t indirect_word =
+	    info.indirect_draw
+	        ? (info.indirect_offsets.vertex | (uint32_t {info.indirect_offsets.instance} << 8u) | (1u << 16u))
+	        : 0u;
+	words.push_back(indirect_word);
 	words.push_back(static_cast<uint32_t>(info.clip_space.enabled));
 	if (info.clip_space.enabled) {
 		for (const float value: info.clip_space.scale) {
@@ -594,10 +597,10 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	words.push_back(static_cast<uint32_t>(info.ps_pos_z));
 	words.push_back(static_cast<uint32_t>(info.ps_pos_w));
 	words.push_back(static_cast<uint32_t>(info.ps_front_face));
-	words.push_back(static_cast<uint32_t>(info.ps_front_face_all_bits));
+	words.push_back(static_cast<uint32_t>(info.ps_front_face && info.ps_front_face_all_bits));
 	words.push_back(static_cast<uint32_t>(info.ps_ancillary));
 	words.push_back(static_cast<uint32_t>(info.ps_no_perspective));
-	words.push_back(static_cast<uint32_t>(info.parameter_mode));
+	words.push_back(info.input_num != 0 ? static_cast<uint32_t>(info.parameter_mode) : 0u);
 	words.push_back(static_cast<uint32_t>(info.ps_pixel_kill_enable));
 	words.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
 	words.push_back(static_cast<uint32_t>(info.ps_sample_mask_export_enable));

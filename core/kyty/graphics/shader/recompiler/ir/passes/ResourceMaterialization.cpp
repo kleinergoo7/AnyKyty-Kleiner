@@ -2233,9 +2233,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			}
 		}
 	}
-	if (program.stage == ShaderType::Compute) {
-		OrderDenseCandidates(snapshot, specialization);
-		if (!snapshot.image_tables.empty()) NormalizeComputeTableMappings(specialization, &snapshot);
+	OrderDenseCandidates(snapshot, specialization);
+	if (program.stage == ShaderType::Compute && !snapshot.image_tables.empty()) {
+		NormalizeComputeTableMappings(specialization, &snapshot);
 	}
 	CompactImages(snapshot.images, [&](size_t index) { return !specialization.images[index].fmask; });
 	return true;
@@ -3309,6 +3309,9 @@ static bool LiveFormattedBindable(const ResourcePlan& plan, uint32_t index, uint
 	return true;
 }
 
+static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
+                             const ResourceSpecialization::Buffer& buffer);
+
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
                          const ResourceSpecialization& live, const ResourceSpecialization& generic) {
 	const auto bank_root = [&](size_t root) {
@@ -3362,18 +3365,38 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 				return false;
 			continue;
 		}
-		if (HasRuntimeStride(generic.buffers[i].packed_stride) && ReadsStrideAtRunTime(plan, i, buffer))
-			buffer.packed_stride = RuntimeStrideKey(buffer.packed_stride);
+		const bool empty_records = descriptor.NumRecords() == 0u;
+		if (HasRuntimeStride(generic.buffers[i].packed_stride)) {
+			if (ReadsStrideAtRunTime(plan, i, buffer)) {
+				buffer.packed_stride = RuntimeStrideKey(buffer.packed_stride);
+			}
+#if defined(ANYPS5_KYTY)
+			else if (empty_records && SharesEmptyBuffers() && buffer.zero_stride_oob &&
+			         (buffer.packed_stride & (1u << 14u)) == 0u && DirectBufferSlot(plan, i, buffer)) {
+				buffer.packed_stride   = RuntimeStrideKey(buffer.packed_stride);
+				buffer.zero_stride_oob = false;
+				buffer.scalar_empty    = false;
+			}
+#endif
+		}
+#if defined(ANYPS5_KYTY)
+		else if (empty_records && SharesEmptyBuffers() && buffer.scalar_empty && !buffer.zero_stride_oob &&
+		         !resource.scalar && DirectBufferSlot(plan, i, buffer)) {
+			buffer.scalar_empty = false;
+		}
+#endif
 		if (resource.formatted) {
 			if (((descriptor.Base48() | descriptor.GetSize()) & 3u) != 0u) return false;
 			const auto components = FormattedReadComponents(plan, i);
 			if (components != 0u) {
 				const auto format = Format::GetFormatInfo(buffer.descriptor_format);
-				if (format.type == Format::ComponentType::Unknown) return false;
-				for (uint32_t component = 0; component < 4u; ++component) {
-					if ((components & (1u << component)) != 0u &&
-					    Format::ResolveFormattedSource(format, GetDstSel(buffer.descriptor_swizzle, component)).kind ==
-					        Format::FormattedSourceKind::Invalid) return false;
+				if (!empty_records && format.type == Format::ComponentType::Unknown) return false;
+				if (format.type != Format::ComponentType::Unknown) {
+					for (uint32_t component = 0; component < 4u; ++component) {
+						if ((components & (1u << component)) != 0u &&
+						    Format::ResolveFormattedSource(format, GetDstSel(buffer.descriptor_swizzle, component)).kind ==
+						        Format::FormattedSourceKind::Invalid) return false;
+					}
 				}
 			}
 			buffer.descriptor_format = Prospero::BufferFormat::kInvalid;
@@ -5530,7 +5553,11 @@ bool CompatibleComputeBuffer(const ResourcePlan& plan, uint32_t index, ResourceS
 		constexpr uint32_t runtime = BufferStrideMask | StructuredBufferBounds | ExactBufferBounds;
 		live.packed_stride = (live.packed_stride & ~runtime) | (served.packed_stride & runtime);
 	}
-	return live == served;
+	if (live == served) return true;
+#if defined(ANYPS5_KYTY)
+	if (snapshot != nullptr && EmptyBufferServes(plan, *snapshot, index, live, served)) return true;
+#endif
+	return false;
 }
 
 }
@@ -5880,6 +5907,12 @@ ResourceSpecialization::Image ImageViewForm(ResourceSpecialization::Image image)
 	return image;
 }
 
+ResourceSpecialization::Image TableHeapViewForm(ResourceSpecialization::Image image) {
+	image = ImageViewForm(image);
+	image.skip_degamma = false;
+	return image;
+}
+
 enum class ImageAddressing { Plain, Search, Heap, Table };
 
 ImageAddressing Addressing(const ResourceSpecialization::Image& image) {
@@ -5917,7 +5950,13 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 		const auto from = Addressing(live);
 		const auto to = Addressing(served);
 		const bool to_slots = from == ImageAddressing::Heap && DenseRoot(served, index);
-		if (!to_slots && !(DenseRoot(live, index) && DenseRoot(served, index)) && ImageViewForm(live) != ImageViewForm(served)) return RefuseServe(ServeRefusal::Step::ImageView, index);
+		const bool to_table = to == ImageAddressing::Table && from == ImageAddressing::Heap;
+		const bool to_heap = from == ImageAddressing::Table && to == ImageAddressing::Heap;
+		const bool view_match =
+		    (to_table || to_heap) ? TableHeapViewForm(live) == TableHeapViewForm(served)
+		                          : ImageViewForm(live) == ImageViewForm(served);
+		if (!to_slots && !(DenseRoot(live, index) && DenseRoot(served, index)) && !view_match)
+			return RefuseServe(ServeRefusal::Step::ImageView, index);
 		if (from == to) {
 			const auto slots = [&](const ResourceSpecialization& shape) {
 				return std::ranges::count(std::span(shape.images).subspan(roots), index, &ResourceSpecialization::Image::indirect_root);
@@ -5941,8 +5980,6 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 			changes_addressing = true;
 			continue;
 		}
-		const bool to_table = to == ImageAddressing::Table && from == ImageAddressing::Heap;
-		const bool to_heap = from == ImageAddressing::Table && to == ImageAddressing::Heap;
 		if (!to_table && !to_heap) return RefuseServe(ServeRefusal::Step::ImageAddressing, index);
 		if (source == nullptr || !source->indirect_descriptor || !source->indirect_descriptor->table_array ||
 		    program.info.images[index].resource_class != ImageResourceClass::Sampled ||
@@ -5952,7 +5989,7 @@ bool CanRebindComputeImages(const ResourcePlan& program, const ResourceSpecializ
 		const auto& heap = to_table ? specialization.images : target.images;
 		const auto children = std::span(heap).subspan(roots);
 		const auto child = std::ranges::find(children, index, &ResourceSpecialization::Image::indirect_root);
-		if (child == children.end() || ImageViewForm(*child) != ImageViewForm(to_table ? served : live) ||
+		if (child == children.end() || TableHeapViewForm(*child) != TableHeapViewForm(to_table ? served : live) ||
 		    std::find_if(std::next(child), children.end(), [&](const auto& other) {
 			    return other.indirect_root == index;
 		    }) != children.end()) return RefuseServe(ServeRefusal::Step::HeapKinds, index);

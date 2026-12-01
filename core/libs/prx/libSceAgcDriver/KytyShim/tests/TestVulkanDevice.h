@@ -1,16 +1,41 @@
 #ifndef KYTY_SHIM_TESTS_TEST_VULKAN_DEVICE_H_
 #define KYTY_SHIM_TESTS_TEST_VULKAN_DEVICE_H_
 
+#include "common/stringUtils.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
 namespace KytyShimTests {
+
+inline std::vector<vk::PhysicalDevice> SelectPhysicalDevicesForFixture(std::vector<vk::PhysicalDevice> devices) {
+	const char* requested = std::getenv("ANYPS5_GPU");
+	const std::string filter = Common::ToLower(requested != nullptr ? requested : "");
+	if (filter.empty()) return devices;
+	std::vector<vk::PhysicalDevice> selected;
+	std::string names;
+	for (const auto device: devices) {
+		const std::string name = device.getProperties().deviceName.data();
+		names += names.empty() ? "" : ", ";
+		names += name;
+		if (Common::ToLower(name).find(filter) != std::string::npos) selected.push_back(device);
+	}
+	if (selected.empty()) {
+		std::fprintf(stderr, "Kyty shim test: FAILED: ANYPS5_GPU=\"%s\" matches no Vulkan device; devices: %s\n",
+		             requested, names.empty() ? "(none)" : names.c_str());
+		std::exit(1);
+	}
+	return selected;
+}
 
 struct TestVulkanDevice {
 	vk::detail::DynamicLoader loader;
@@ -37,13 +62,21 @@ struct TestVulkanDevice {
 		if (devices.result != vk::Result::eSuccess) {
 			return "Vulkan device enumeration failed";
 		}
-		for (const auto device : devices.value) {
+		const char* requested = std::getenv("ANYPS5_GPU");
+		for (const auto device : SelectPhysicalDevicesForFixture(devices.value)) {
 			if (InitializeDevice(device, require_tiling, sparse, report_budget, measure_acceleration_storage, markers)) {
+				std::fprintf(stderr, "Kyty shim test: selected Vulkan device %s\n",
+				             graphics.physical_device_properties.deviceName.data());
 				return nullptr;
 			}
 		}
-		return sparse ? "no Vulkan device supports the scheduler fixture with sparse buffers"
-		              : "no Vulkan device supports the scheduler fixture";
+		return requested == nullptr || *requested == '\0' ? "no Vulkan device supports the fixture"
+		                      : "matching Vulkan device does not support the fixture";
+	}
+
+	const char* InitializeForDriverCache() {
+		driverCacheProbe = true;
+		return Initialize();
 	}
 
 	~TestVulkanDevice() {
@@ -59,6 +92,8 @@ struct TestVulkanDevice {
 	}
 
 private:
+	bool driverCacheProbe = false;
+
 	bool InitializeDevice(vk::PhysicalDevice physical, bool require_tiling, bool sparse, bool report_budget, bool measure_acceleration_storage, bool markers) {
 		vk::PhysicalDeviceVulkan12Properties limits {};
 		vk::PhysicalDeviceVulkan11Properties properties11 {.pNext = &limits};
@@ -143,8 +178,9 @@ private:
 		vk::PhysicalDeviceVulkan11Features features11 {
 		    .pNext = &features12, .storageBuffer16BitAccess = require_tiling};
 		const vk::PhysicalDeviceVulkan13Features features13 {
-		    .pNext = &features11, .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE,
-		    .maintenance4 = supported13.maintenance4};
+		    .pNext = &features11,
+		    .pipelineCreationCacheControl = driverCacheProbe ? supported13.pipelineCreationCacheControl : VK_FALSE,
+		    .synchronization2 = VK_TRUE, .dynamicRendering = VK_TRUE, .maintenance4 = supported13.maintenance4};
 		vk::PhysicalDeviceFeatures core_features {
 		    .sampleRateShading = VK_TRUE,
 		    .textureCompressionBC = supported.features.textureCompressionBC,
@@ -216,8 +252,31 @@ private:
 			robustness.pNext = &layouts;
 		}
 		if (host_memory) enabled_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+		bool disable_internal_cache = false;
+		if (features13.pipelineCreationCacheControl && has_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
+		    has_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+			vk::StructureChain<vk::PhysicalDeviceProperties2, vk::PhysicalDevicePipelineBinaryPropertiesKHR> binary_properties;
+			physical.getProperties2(&binary_properties.get<vk::PhysicalDeviceProperties2>());
+			vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceMaintenance5FeaturesKHR,
+			                   vk::PhysicalDevicePipelineBinaryFeaturesKHR> binary_features;
+			physical.getFeatures2(&binary_features.get<vk::PhysicalDeviceFeatures2>());
+			disable_internal_cache =
+			    binary_properties.get<vk::PhysicalDevicePipelineBinaryPropertiesKHR>().pipelineBinaryInternalCacheControl &&
+			    binary_features.get<vk::PhysicalDeviceMaintenance5FeaturesKHR>().maintenance5 &&
+			    binary_features.get<vk::PhysicalDevicePipelineBinaryFeaturesKHR>().pipelineBinaries;
+			if (disable_internal_cache) {
+				enabled_extensions.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+				enabled_extensions.push_back(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME);
+			}
+		}
+		vk::DevicePipelineBinaryInternalCacheControlKHR internal_cache_control {
+		    .pNext = &features13, .disableInternalCache = VK_TRUE};
+		vk::PhysicalDevicePipelineBinaryFeaturesKHR pipeline_binary {
+		    .pNext = &internal_cache_control, .pipelineBinaries = VK_TRUE};
+		const vk::PhysicalDeviceMaintenance5FeaturesKHR maintenance5 {.pNext = &pipeline_binary, .maintenance5 = VK_TRUE};
+		const void* enabled_features = disable_internal_cache ? static_cast<const void*>(&maintenance5) : &features13;
 		const vk::DeviceCreateInfo device_info {
-		    .pNext = &features13, .queueCreateInfoCount = queue_count, .pQueueCreateInfos = queue_infos.data(),
+		    .pNext = enabled_features, .queueCreateInfoCount = queue_count, .pQueueCreateInfos = queue_infos.data(),
 		    .enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size()),
 		    .ppEnabledExtensionNames = enabled_extensions.data(),
 		    .pEnabledFeatures = &core_features};
@@ -234,6 +293,8 @@ private:
 		                                          features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE;
 		graphics.memory_budget_ext_enabled = budget;
 		graphics.maintenance4_enabled = features13.maintenance4 == VK_TRUE;
+		graphics.pipeline_cache_lookup_enabled = features13.pipelineCreationCacheControl == VK_TRUE;
+		graphics.pipeline_binary_internal_cache_disabled = disable_internal_cache;
 		graphics.unified_image_layouts_enabled = layouts.unifiedImageLayouts;
 		graphics.physical_device_properties = properties.properties;
 		graphics.subgroup_supported_stages = properties11.subgroupSupportedStages;

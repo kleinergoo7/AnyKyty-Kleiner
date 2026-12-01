@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
+#include "common/parallelFor.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
@@ -61,13 +62,13 @@ std::string VkName(E value) {
 }
 
 template <class E>
-const std::unordered_map<std::string, E>& VkNames() {
-	static const auto names = [] {
-		std::unordered_map<std::string, E> map;
-		const auto                         add = [&](int64_t value) {
+const std::unordered_map<std::string_view, E>& VkNames() {
+	static const auto storage = [] {
+		std::vector<std::pair<std::string, E>> entries;
+		const auto                             add = [&](int64_t value) {
 			const auto name = vk::to_string(static_cast<E>(value));
 			if (!name.empty() && name.find_first_of(" (") == std::string::npos) {
-				map.emplace(name, static_cast<E>(value));
+				entries.emplace_back(name, static_cast<E>(value));
 			}
 		};
 		for (int64_t value = 0; value < 512; value++) {
@@ -77,6 +78,14 @@ const std::unordered_map<std::string, E>& VkNames() {
 			for (int64_t offset = 0; offset < 100; offset++) {
 				add(1000000000 + extension * 1000 + offset);
 			}
+		}
+		return entries;
+	}();
+	static const auto names = [] {
+		std::unordered_map<std::string_view, E> map;
+		map.reserve(storage.size());
+		for (const auto& [name, value]: storage) {
+			map.emplace(name, value);
 		}
 		return map;
 	}();
@@ -110,7 +119,7 @@ bool ParseVk(std::string_view text, E& value) {
 		return true;
 	}
 	const auto& names = VkNames<E>();
-	const auto  found = names.find(std::string(text));
+	const auto  found = names.find(text);
 	if (found == names.end()) return false;
 	value = found->second;
 	return true;
@@ -128,9 +137,17 @@ bool ParseBufferFormat(std::string_view text, Prospero::BufferFormat& format) {
 		format = static_cast<Prospero::BufferFormat>(number);
 		return true;
 	}
-	const auto value = magic_enum::enum_cast<Prospero::BufferFormat>("k" + std::string(text));
-	if (!value) return false;
-	format = *value;
+	static const auto names = [] {
+		std::unordered_map<std::string_view, Prospero::BufferFormat> map;
+		for (const auto value: magic_enum::enum_values<Prospero::BufferFormat>()) {
+			const auto name = magic_enum::enum_name(value);
+			if (!name.empty()) map.emplace(TrimPrefix(name, "k"), value);
+		}
+		return map;
+	}();
+	const auto found = names.find(text);
+	if (found == names.end()) return false;
+	format = found->second;
 	return true;
 }
 
@@ -141,13 +158,18 @@ std::string DimensionName(ShaderRecompiler::Decoder::ImageDimension dimension) {
 }
 
 bool ParseDimension(std::string_view text, ShaderRecompiler::Decoder::ImageDimension& dimension) {
-	for (const auto value: magic_enum::enum_values<ShaderRecompiler::Decoder::ImageDimension>()) {
-		if (DimensionName(value) == text) {
-			dimension = value;
-			return true;
+	static const auto names = [] {
+		std::unordered_map<std::string_view, ShaderRecompiler::Decoder::ImageDimension> map;
+		for (const auto value: magic_enum::enum_values<ShaderRecompiler::Decoder::ImageDimension>()) {
+			const auto name = magic_enum::enum_name(value);
+			if (!name.empty()) map.emplace(TrimPrefix(name, "Dim"), value);
 		}
-	}
-	return false;
+		return map;
+	}();
+	const auto found = names.find(text);
+	if (found == names.end()) return false;
+	dimension = found->second;
+	return true;
 }
 
 template <class E>
@@ -834,8 +856,8 @@ bool ReadModule(std::span<const std::string_view> tokens, ManifestModule& module
 		}
 	}
 	ReadElements(r, "si", images);
+	ShaderRecompiler::IR::OrderDenseCandidates(module.specialization);
 	if (stage == ShaderType::Compute) {
-		ShaderRecompiler::IR::OrderDenseCandidates(module.specialization);
 		ShaderRecompiler::IR::NormalizeComputeTableMappings(module.specialization);
 	}
 	ReadElements(r, "ss", samplers);
@@ -1346,7 +1368,8 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 		if (skipped != nullptr) *skipped = bad;
 	};
 	const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-	std::vector<std::vector<std::string_view>> lines;
+	std::vector<std::string_view> raw_lines;
+	bool header_checked = false;
 	for (size_t start = 0; start < text.size();) {
 		const auto end = text.find('\n', start);
 		if (end == std::string_view::npos) {
@@ -1356,7 +1379,7 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 		auto line = text.substr(start, end - start);
 		start     = end + 1;
 		if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
-		if (lines.empty()) {
+		if (!header_checked) {
 			if (line.empty()) continue;
 			uint64_t format = 0;
 			if (!line.starts_with(ManifestHeader) ||
@@ -1365,40 +1388,76 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 				set_skipped();
 				return false;
 			}
+			header_checked = true;
+			continue;
 		}
-		std::vector<std::string_view> tokens;
-		for (const auto token: Split(line, ' ')) {
-			if (!token.empty()) tokens.push_back(token);
-		}
-		lines.push_back(std::move(tokens));
+		if (!line.empty() && line[0] != '#') raw_lines.push_back(line);
 	}
-	if (lines.empty()) {
+	if (!header_checked) {
 		set_skipped();
 		return false;
 	}
+	(void)VkNames<vk::Format>();
+	(void)VkNames<vk::PrimitiveTopology>();
+	(void)VkNames<vk::PolygonMode>();
+	const auto tokenize = [](std::string_view line, std::vector<std::string_view>& out) {
+		out.clear();
+		for (const auto token: Split(line, ' ')) {
+			if (!token.empty()) out.push_back(token);
+		}
+	};
+	std::vector<std::string_view> module_lines;
+	std::vector<std::string_view> other_lines;
+	for (const auto line: raw_lines) {
+		if (line.starts_with("M ")) {
+			module_lines.push_back(line);
+		} else if (line.starts_with("P ") || line.starts_with("T ")) {
+			other_lines.push_back(line);
+		}
+	}
+	struct ParsedModule {
+		std::string_view id;
+		ManifestModule   module;
+		bool             ok = false;
+	};
+	std::vector<ParsedModule> parsed_modules(module_lines.size());
+	Common::ParallelFor(module_lines.size(), [&](size_t i) {
+		std::vector<std::string_view> tokens;
+		tokenize(module_lines[i], tokens);
+		if (tokens.size() < 2 || tokens[0] != "M") return;
+		parsed_modules[i].id = tokens[1];
+		parsed_modules[i].ok = ReadModule(std::span(tokens).subspan(2), parsed_modules[i].module);
+	});
 	std::unordered_map<std::string_view, uint32_t> modules;
-	for (const auto& tokens: lines) {
-		if (tokens.size() < 2 || tokens[0] != "M") continue;
-		ManifestModule module;
-		if (!ReadModule(std::span(tokens).subspan(2), module) ||
-		    !modules.emplace(tokens[1], static_cast<uint32_t>(manifest.modules.size())).second) {
+	modules.reserve(module_lines.size());
+	manifest.modules.reserve(module_lines.size());
+	for (auto& item: parsed_modules) {
+		if (!item.ok || !modules.emplace(item.id, static_cast<uint32_t>(manifest.modules.size())).second) {
 			bad++;
 			continue;
 		}
-		manifest.modules.push_back(std::move(module));
+		manifest.modules.push_back(std::move(item.module));
 	}
-	for (const auto& tokens: lines) {
-		if (tokens.empty() || tokens[0].starts_with("#") || tokens[0] == "M") continue;
+	struct ParsedOther {
+		enum class Kind : uint8_t { Invalid, Pipeline, Layout };
+		Kind                                             kind = Kind::Invalid;
+		ManifestPipeline                                 pipeline;
+		std::pair<uint64_t, ShaderTessellationInputInfo> layout;
+		std::string                                      unlinked_note;
+	};
+	std::vector<ParsedOther> parsed_other(other_lines.size());
+	Common::ParallelFor(other_lines.size(), [&](size_t i) {
+		std::vector<std::string_view> tokens;
+		tokenize(other_lines[i], tokens);
+		if (tokens.empty()) return;
 		if (tokens[0] == "P") {
 			ManifestPipeline pipeline;
 			if (!ReadPipeline(std::span(tokens).subspan(1), modules, pipeline) ||
 			    pipeline.stages[0] == ManifestPipeline::NoStage ||
 			    (pipeline.plain_pixel && pipeline.stages[3] == ManifestPipeline::NoStage)) {
-				bad++;
-				continue;
+				return;
 			}
 			if (auto error = PipelineLinkError(pipeline, manifest.modules); !error.empty()) {
-				bad++;
 				if (unlinked != nullptr) {
 					std::string ids;
 					for (const auto token: std::span(tokens).subspan(1)) {
@@ -1408,17 +1467,30 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 							ids += fmt::format("{}{}", ids.empty() ? "" : " ", token);
 						}
 					}
-					unlinked->push_back(fmt::format("{} ({})", ids, error));
+					parsed_other[i].unlinked_note = fmt::format("{} ({})", ids, error);
 				}
-				continue;
+				return;
 			}
-			manifest.pipelines.push_back(pipeline);
+			parsed_other[i].kind     = ParsedOther::Kind::Pipeline;
+			parsed_other[i].pipeline = pipeline;
 		} else if (tokens[0] == "T") {
 			std::pair<uint64_t, ShaderTessellationInputInfo> layout;
 			if (ReadLayout(std::span(tokens).subspan(1), layout)) {
-				manifest.tessellation_layouts.push_back(layout);
-			} else {
-				bad++;
+				parsed_other[i].kind   = ParsedOther::Kind::Layout;
+				parsed_other[i].layout = layout;
+			}
+		}
+	});
+	manifest.pipelines.reserve(other_lines.size());
+	for (auto& item: parsed_other) {
+		if (item.kind == ParsedOther::Kind::Pipeline) {
+			manifest.pipelines.push_back(item.pipeline);
+		} else if (item.kind == ParsedOther::Kind::Layout) {
+			manifest.tessellation_layouts.push_back(item.layout);
+		} else {
+			bad++;
+			if (unlinked != nullptr && !item.unlinked_note.empty()) {
+				unlinked->push_back(std::move(item.unlinked_note));
 			}
 		}
 	}

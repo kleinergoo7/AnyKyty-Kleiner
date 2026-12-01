@@ -13,6 +13,7 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -233,6 +234,50 @@ struct VramBudgetTestAccess {
 		const auto*        image = cache.m_slot_images.try_get(id);
 		return image != nullptr && image->registered;
 	}
+
+	static bool CheckColdTexturePressure(GraphicContext& graphics, RenderContext& renderer, ImageInfo info) {
+		constexpr uint64_t GiB = 1ull << 30u;
+		auto& cache = renderer.GetTextureCache();
+		auto& executor = renderer.GetRenderExecutor();
+		const auto cold = CreateImage(cache, info);
+		info.data.address += info.data.size;
+		const auto pinned = CreateImage(cache, info);
+		info.data.address += info.data.size;
+		const auto written = CreateImage(cache, info);
+		{
+			Common::ScopedLock lock {cache.m_lock};
+			cache.m_slot_images[pinned].table_pins++;
+		}
+		MarkMixedOwnership(cache, written);
+		const auto now = std::chrono::steady_clock::now();
+		for (int pass = 0; pass < 3; pass++) {
+			CollectAt(cache, now + std::chrono::milliseconds(pass));
+		}
+		info.data.address += info.data.size;
+		const auto recent = CreateImage(cache, info);
+
+		SetReportedMemory(graphics, 6 * GiB, 4 * GiB);
+		executor.BeginGuestOperation(0, false, true, false);
+		const bool retained_below_pressure = IsImageRegistered(cache, cold);
+		cache.m_next_pressure_retirement = {};
+		SetReportedMemory(graphics, 6 * GiB, 5 * GiB);
+		executor.BeginGuestOperation(0, false, true, false);
+		bool passed = false;
+		{
+			Common::ScopedLock lock {cache.m_lock};
+			passed = retained_below_pressure && cache.m_slot_images.try_get(cold) == nullptr &&
+			         cache.m_slot_images[pinned].registered && cache.m_slot_images[written].registered &&
+			         cache.m_slot_images[recent].registered;
+			cache.m_slot_images[pinned].table_pins--;
+			for (const auto id: {cold, pinned, written, recent}) {
+				if (cache.m_slot_images.try_get(id) != nullptr) cache.FreeImage(id);
+			}
+		}
+		renderer.GetCommandScheduler().Finish();
+		graphics.TrimRecycledImages();
+		SetReportedMemory(graphics, 6 * GiB, 0);
+		return passed;
+	}
 };
 
 }
@@ -244,8 +289,8 @@ using namespace Libs::Graphics;
 constexpr uint64_t MiB = 1024ull * 1024;
 constexpr uint64_t GiB          = 1024ull * 1024 * 1024;
 constexpr uint64_t GuestBytes   = 0x20000;
-constexpr uint64_t LazyCaseOffset = 192 * 1024;
-constexpr uint64_t SpillGuestBytes = LazyCaseOffset + 2 * 256 * 256 * sizeof(uint32_t);
+constexpr uint64_t LazyCaseOffset = 256 * 1024;
+constexpr uint64_t SpillGuestBytes = LazyCaseOffset + 3 * 256 * 256 * sizeof(uint32_t);
 constexpr int      CpuReadWrite = 0x03;
 
 const char* CheckDescriptorPoolRetirement(GraphicContext& graphics) {
@@ -428,7 +473,8 @@ const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& schedu
 	desc.view_info.format = desc.info.pixel_format;
 	desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
 	const auto bytes = desc.info.data.size;
-	std::vector<uint8_t> expected(2 * bytes, 0xa5);
+	std::vector<uint8_t> expected(3 * bytes, 0xa5);
+	std::fill(expected.begin() + 2 * bytes, expected.end(), 0x3c);
 	Libs::LibKernel::Memory::WriteBacking(address, expected.data(), expected.size());
 	for (size_t i = 0; i < bytes; ++i) expected[i] = static_cast<uint8_t>((i * 37) ^ (i >> 7));
 
@@ -441,7 +487,8 @@ const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& schedu
 	Buffer upload(graphics, scheduler, MemoryUsage::Upload, 0, vk::BufferUsageFlagBits::eTransferSrc, bytes);
 	std::memcpy(upload.Mapped().data(), expected.data(), bytes);
 	upload.Flush(0, bytes);
-	image.Upload(desc.info.BufferCopies(), upload.Handle(), 0, bytes);
+	const auto first_layer_copies = desc.info.BufferCopies();
+	image.Upload(first_layer_copies, upload.Handle(), 0, bytes);
 
 	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 5 * GiB);
 	desc.type = TextureCache::BindingType::Texture;
@@ -454,33 +501,67 @@ const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& schedu
 	const auto replacement = textures.FindImage(desc);
 	const auto view = textures.FindTexture(replacement, desc);
 	auto& expanded = textures.GetImage(replacement);
-	const bool placed = !CanSpill(graphics, expanded.backing) ||
-	                    (expanded.backing.spilled && !expanded.backing.charge.local);
-	std::printf("texture with %u levels, %llu bytes per layer: %s -> %s\n", levels,
-	            static_cast<unsigned long long>(bytes), source_local ? "local" : "system",
-	            expanded.backing.charge.local ? "local" : "system");
+	const bool spilled_to_system = expanded.backing.spilled && !expanded.backing.charge.local;
+	const bool placed = !CanSpill(graphics, expanded.backing) || spilled_to_system;
+	const bool expanded_local = expanded.backing.charge.local;
 	Buffer download(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, expected.size());
-	expanded.Download(desc.info.BufferCopies(), download.Handle(), 0, expected.size());
-	textures.ProcessDownloadImages();
-	const auto tick = scheduler.CurrentTick();
-	scheduler.Wait(tick);
-	scheduler.WaitPriorityOperations(tick);
-	download.Invalidate(0, expected.size());
+	const auto matches_gpu_texels = [&](Image& current, size_t size) {
+		current.Download(desc.info.BufferCopies(), download.Handle(), 0, size);
+		textures.ProcessDownloadImages();
+		const auto tick = scheduler.CurrentTick();
+		scheduler.Wait(tick);
+		scheduler.WaitPriorityOperations(tick);
+		download.Invalidate(0, size);
+		return std::memcmp(download.Mapped().data(), expected.data(), size) == 0;
+	};
+	const bool expanded_matches = matches_gpu_texels(expanded, 2 * bytes);
 	if (source == replacement || !view || !placed || VramBudgetTestAccess::IsImageRegistered(textures, source)) {
 		return "cache did not replace the image with the requested backing";
 	}
-	if (std::memcmp(download.Mapped().data(), expected.data(), expected.size()) != 0) {
+	if (!expanded_matches) {
 		return "replacement image lost texels or changed the added layer";
 	}
+
 	textures.FlushLazyReadback(address, bytes);
-	std::vector<uint8_t> guest(expected.size());
-	if (!Libs::LibKernel::Memory::TryReadBacking(address, guest.data(), guest.size()) || guest != expected) {
+	std::vector<uint8_t> guest(2 * bytes);
+	if (!Libs::LibKernel::Memory::TryReadBacking(address, guest.data(), guest.size()) ||
+	    std::memcmp(guest.data(), expected.data(), guest.size()) != 0) {
 		return "replacement lost guest readback of GPU-written texels";
+	}
+
+	for (size_t i = 0; i < bytes; ++i) expected[i] ^= 0xff;
+	std::memcpy(upload.Mapped().data(), expected.data(), bytes);
+	upload.Flush(0, bytes);
+	expanded.Upload(first_layer_copies, upload.Handle(), 0, bytes);
+	textures.MarkGpuWritten(replacement);
+
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 0);
+	desc.info.data.size = 0;
+	desc.info.resources.layers = 3;
+	desc.info.UpdateSize();
+	desc.view_info.layer_count = 3;
+	const auto recovered = textures.FindImage(desc);
+	const auto recovered_view = textures.FindTexture(recovered, desc);
+	auto& recovered_image = textures.GetImage(recovered);
+	const bool recovered_local = recovered_image.backing.charge.local;
+	std::printf("texture with %u levels, %llu bytes per layer: %s -> %s -> %s\n", levels,
+	            static_cast<unsigned long long>(bytes), source_local ? "local" : "system",
+	            expanded_local ? "local" : "system", recovered_local ? "local" : "system");
+	const bool recovered_matches = matches_gpu_texels(recovered_image, expected.size());
+	if (recovered == replacement || !recovered_view || VramBudgetTestAccess::IsImageRegistered(textures, replacement)) {
+		return "cache did not replace the image after the budget recovered";
+	}
+	if (spilled_to_system && source_local && !recovered_local) {
+		return "replacement remained in system memory after the budget recovered";
+	}
+	if (!recovered_matches) {
+		return "recovered image lost texels or changed the added layer";
 	}
 	return nullptr;
 }
 
-const char* CheckGuestEviction(GraphicContext& graphics, TextureCache& textures, uint64_t address) {
+const char* CheckGuestEviction(GraphicContext& graphics, RenderContext& renderer, uint64_t address) {
+	auto& textures = renderer.GetTextureCache();
 	if (!VramBudgetTestAccess::CheckParkedDepth(textures, address)) return "parked depth image budget or reuse";
 	ImageInfo info;
 	info.data.address = address;
@@ -489,6 +570,9 @@ const char* CheckGuestEviction(GraphicContext& graphics, TextureCache& textures,
 	info.extent       = vk::Extent3D {64, 64, 1};
 	info.pitch        = 64;
 	info.UpdateSize();
+	if (!VramBudgetTestAccess::CheckColdTexturePressure(graphics, renderer, info)) {
+		return "operation-boundary pressure trim did not retire only the cold clean texture";
+	}
 
 	TextureCache::ImageDesc desc {.info = info};
 	desc.view_info.format = info.pixel_format;
@@ -724,7 +808,7 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 		return CheckSpillContent(graphics, scheduler, textures, address + LazyCaseOffset, 256, 1);
 	}
 	const auto* failure = address == 0 ? CheckVramBudget(graphics, textures, renderer.GetBufferCache())
-	                                  : CheckGuestEviction(graphics, textures, address);
+	                                  : CheckGuestEviction(graphics, renderer, address);
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
 	scheduler.WaitPriorityOperations(last);
@@ -803,6 +887,76 @@ extern "C" int RunKytyVramBudgetTest(bool guest_eviction, bool wait_for_minute) 
 extern "C" int RunKytyTextureSpillContentTest() {
 	return RunVramTest(true, false, true);
 }
+
+#if defined(_WIN32)
+extern "C" int RunKytyDepthAttachmentSpillTest() {
+	constexpr const char* Name = "kyty_shim_depth_attachment_spill";
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* reason = gpu.Initialize(false, false, true)) {
+		std::fprintf(stderr, "%s: %s\n", Name, reason);
+		return std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr ? 1 : 77;
+	}
+	auto& graphics = gpu.graphics;
+	const auto& properties = graphics.GetPhysicalDeviceProperties();
+	if (properties.vendorID != 0x10de || properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu ||
+	    !graphics.memory_budget_ext_enabled || !graphics.maintenance4_enabled || graphics.NonDeviceLocalMemoryTypes() == 0) {
+		std::fprintf(stderr, "%s: skipped, no compatible Windows device-local fallback\n", Name);
+		return 77;
+	}
+	const vk::ImageCreateInfo image_info {
+	    .imageType = vk::ImageType::e2D, .format = vk::Format::eD24UnormS8Uint, .extent = {1024, 1024, 1},
+	    .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+	    .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
+	    .sharingMode = vk::SharingMode::eExclusive, .initialLayout = vk::ImageLayout::eUndefined};
+	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
+	const auto requirements = graphics.device.getImageMemoryRequirements<vk::MemoryRequirements2, vk::MemoryDedicatedRequirements>(query);
+	if (!(requirements.get<vk::MemoryRequirements2>().memoryRequirements.memoryTypeBits &
+	      graphics.NonDeviceLocalMemoryTypes())) {
+		std::fprintf(stderr, "%s: skipped, depth format has no compatible host memory type\n", Name);
+		return 77;
+	}
+	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits {};
+	limits.fill(1);
+	VmaVulkanFunctions functions {};
+	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
+	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	VmaAllocatorCreateInfo create {};
+	create.instance = graphics.instance;
+	create.physicalDevice = graphics.physical_device;
+	create.device = graphics.device;
+	create.pVulkanFunctions = &functions;
+	create.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
+	create.flags = VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+	create.preferredLargeHeapBlockSize = 64 * MiB;
+	create.pHeapSizeLimit = limits.data();
+	if (vmaCreateAllocator(&create, &graphics.allocator) != VK_SUCCESS) {
+		std::fprintf(stderr, "%s: FAILED: could not create the limited allocator\n", Name);
+		return 1;
+	}
+	for (uint32_t heap = 0; heap < graphics.physical_device_memory_properties.memoryHeapCount; ++heap) {
+		if (graphics.physical_device_memory_properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			limits[heap] = VK_WHOLE_SIZE;
+		}
+	}
+	if (vmaCreateAllocator(&create, &graphics.spill_allocator) != VK_SUCCESS) {
+		std::fprintf(stderr, "%s: FAILED: could not create the spill allocator\n", Name);
+		return 1;
+	}
+	VulkanImage image {};
+	const bool created = graphics.CreateImage(image_info, image);
+	const bool spilled_local = created && image.spilled && image.charge.local;
+	if (created) graphics.DeleteImage(image);
+	if (!spilled_local) {
+		std::fprintf(stderr, "%s: FAILED: a depth attachment could not use the bounded local fallback\n", Name);
+		return 1;
+	}
+	std::printf("%s: ok\n", Name);
+	return 0;
+}
+#endif
 
 extern "C" int RunKytyBufferBudgetPreflightTest() {
 	constexpr const char* Name = "kyty_shim_buffer_budget_preflight";

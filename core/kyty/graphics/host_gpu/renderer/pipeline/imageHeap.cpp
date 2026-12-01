@@ -6,6 +6,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "gpu_tiler_shaders/image_heap_fill_spv.h"
+#include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/guestMirror.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -132,7 +133,7 @@ std::unique_ptr<Buffer> SlotBuffer(RenderContext& context, uint64_t size) {
 	    std::bit_ceil(size + 4u));
 }
 
-IR::ImageResource ResolutionProfile(const IR::ImageResource& root) {
+IR::ImageResource ResolutionProfile(const IR::ImageResource& root, bool skip_degamma, bool depth_compare) {
 	auto resolved                       = root;
 	resolved.source                     = 0;
 	resolved.descriptor_index           = UINT32_MAX;
@@ -146,8 +147,25 @@ IR::ImageResource ResolutionProfile(const IR::ImageResource& root) {
 	resolved.table_mapping_offset       = 0;
 	resolved.table_entry_mask           = 0;
 	resolved.table_descriptor_base      = UINT32_MAX;
+	resolved.paired_view                = IR::ImageResource::NoIndirectImage;
+	resolved.mip_mode                   = IR::ImageMipMode::None;
 	resolved.unfiltered_access_only     = false;
 	resolved.sample_access_only         = false;
+	resolved.numeric_class              = Prospero::TextureNumericClass::Unsupported;
+	resolved.cube                       = false;
+	resolved.skip_degamma               = skip_degamma;
+	resolved.depth_compare              = depth_compare;
+	switch (resolved.dimension) {
+		case ShaderRecompiler::Decoder::ImageDimension::Dim1D:
+		case ShaderRecompiler::Decoder::ImageDimension::Dim2DMsaa:
+			resolved.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+			break;
+		case ShaderRecompiler::Decoder::ImageDimension::Dim1DArray:
+		case ShaderRecompiler::Decoder::ImageDimension::Dim2DMsaaArray:
+			resolved.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2DArray;
+			break;
+		default: break;
+	}
 	return resolved;
 }
 
@@ -391,7 +409,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		WatchTables();
 	}
 	(*memory)->draw    = m_draw;
-	const auto profile = Profile(request.table ? *request.root : IR::ImageHeapResource(*request.root, 0u),
+	const auto profile = Profile(request.table ? TableProfile(*request.root) : IR::ImageHeapResource(*request.root, 0u),
 	                             request.table, request.bounded, !request.table && !request.fixed_kinds.empty());
 	const auto bytes   = (*memory)->size;
 	const auto probes  = Probes(size, request.first, request.step);
@@ -458,6 +476,42 @@ bool ImageHeap::NullSlots(IR::ImageHeapView& result) {
 	return true;
 }
 
+IR::ImageResource ImageHeap::TableProfile(const IR::ImageResource& root) {
+	auto profile                       = root;
+	profile.source                     = 0;
+	profile.descriptor_index           = UINT32_MAX;
+	profile.first_use_pc               = 0;
+	profile.indirect_root              = IR::ImageResource::NoIndirectImage;
+	profile.indirect_mapping_offset    = 0;
+	profile.indirect_search_iterations = 0;
+	profile.indirect_resources.clear();
+	profile.table                      = IR::ImageResource::NoImageTable;
+	profile.table_capacity             = 0;
+	profile.table_mapping_offset       = 0;
+	profile.table_entry_mask           = 0;
+	profile.table_descriptor_base      = UINT32_MAX;
+	profile.paired_view                = IR::ImageResource::NoIndirectImage;
+	profile.mip_mode                   = IR::ImageMipMode::None;
+	profile.unfiltered_access_only     = false;
+	profile.sample_access_only         = false;
+	return profile;
+}
+
+uint32_t ImageHeap::KeyProfileFor(uint32_t profile, const Slots::KeyWordArray& words) const {
+	const auto& keys = m_key_profiles[profile];
+	if (keys.skip_degamma == keys.base && keys.depth_compare == keys.base) {
+		return keys.base;
+	}
+	const auto format = static_cast<Prospero::BufferFormat>((words[1] >> 20u) & 0x1ffu);
+	if (keys.skip_degamma != keys.base && Prospero::IsSrgbFormat(format)) {
+		return keys.skip_degamma;
+	}
+	if (keys.depth_compare != keys.base && FindGuestDepthFormatPolicy(format) != nullptr) {
+		return keys.depth_compare;
+	}
+	return keys.base;
+}
+
 uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table, bool bounded, bool fixed) {
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) {
 		if (m_table_profiles[profile] == table && m_bounded_profiles[profile] == bounded &&
@@ -470,14 +524,25 @@ uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table, bool boun
 	m_bounded_profiles.push_back(bounded);
 	m_fixed_profiles.push_back(fixed);
 	const auto profile = static_cast<uint32_t>(m_profiles.size() - 1u);
-	m_key_profiles.push_back(profile);
+	m_key_profiles.push_back({.base = profile, .skip_degamma = profile, .depth_compare = profile});
 	if (fixed) {
 		const auto shared       = Profile(root, table, bounded, false);
 		m_key_profiles[profile] = m_key_profiles[shared];
-	} else if (auto resolved = ResolutionProfile(root); resolved != root) {
-		const auto key_profile  = Profile(resolved, table, bounded, false);
-		m_key_profiles[profile] = key_profile;
+		return profile;
 	}
+	const auto base_root = ResolutionProfile(root, false, false);
+	const auto base      = (!table && !bounded && base_root == root) ? profile : Profile(base_root, false, false);
+	uint32_t   skip_degamma = base;
+	if (root.skip_degamma) {
+		const auto degamma_root = ResolutionProfile(root, true, false);
+		skip_degamma            = (!table && !bounded && degamma_root == root) ? profile : Profile(degamma_root, false, false);
+	}
+	uint32_t depth_compare = base;
+	if (root.depth_compare) {
+		const auto depth_root = ResolutionProfile(root, false, true);
+		depth_compare         = (!table && !bounded && depth_root == root) ? profile : Profile(depth_root, false, false);
+	}
+	m_key_profiles[profile] = {.base = base, .skip_degamma = skip_degamma, .depth_compare = depth_compare};
 	return profile;
 }
 
@@ -554,7 +619,7 @@ ImageHeap::Refusal ImageHeap::AdmitKey(Shape& shape, const Slots::KeyWordArray& 
 	if (Slots::NullKey(words)) return Refusal::None;
 	const auto& profile = m_profiles[shape.profile];
 	const bool table = m_table_profiles[shape.profile];
-	const Key key {.value = {.dwords = words, .dword_count = 8u}, .profile = m_key_profiles[shape.profile]};
+	const Key key {.value = {.dwords = words, .dword_count = 8u}, .profile = KeyProfileFor(shape.profile, words)};
 	const auto* known = m_directory.Find(key.value.dwords, shape.profile);
 	const bool dropped    = shape.fixed && (!m_bounded_profiles[shape.profile] || table
 	                                           ? IR::ImageDescriptorIsNull(key.value)
@@ -578,17 +643,10 @@ ImageHeap::Refusal ImageHeap::AdmitKey(Shape& shape, const Slots::KeyWordArray& 
 		if (known == nullptr) (void)m_directory.Insert(key.value.dwords, shape.profile, 0u, Slots::NegativeFlag);
 		return unreadable;
 	}
-	const auto index = Entry(key, kind, true, ReserveFor(shape.profile));
-	if (index != 0u && m_elements[index].table && !m_elements[index].freed) {
-		auto& element = m_elements[index];
-		element.born = m_frame;
-		if (std::ranges::find(element.table_profiles, shape.profile) == element.table_profiles.end()) {
-			element.table_profiles.push_back(shape.profile);
-			element.hashed = false;
-		}
-		Hash(index);
-	}
-	if (index == 0u || !m_elements[index].hashed) return Refusal::Capacity;
+	const auto index = Entry(key, kind, true, ReserveFor(shape.profile), table);
+	if (index == 0u || !m_elements[index].table || m_elements[index].freed) return Refusal::Capacity;
+	m_elements[index].born = m_frame;
+	if (!PublishProfile(index, shape.profile)) return Refusal::Capacity;
 	uint32_t arm = 0;
 	return Arm(shape, kind, key.value, Slots::MaxArms, arm) ? Refusal::None : Refusal::Arms;
 }
@@ -633,7 +691,7 @@ void ImageHeap::AdmitLate(const Slots::Miss& miss) {
 }
 
 uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key) {
-	const auto index = Entry(key, kind, false, 0u);
+	const auto index = Entry(key, kind, false, 0u, m_table_profiles[shape.profile]);
 	if (index == 0u) return 0u;
 	uint32_t   arm   = 0;
 	(void)Arm(shape, kind, key.value, UINT32_MAX, arm);
@@ -641,7 +699,7 @@ uint32_t ImageHeap::InternList(Shape& shape, uint32_t kind, const Key& key) {
 	return arm << IR::ImageHeapKindShift | index;
 }
 
-uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve) {
+uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative) {
 	auto [found, inserted] = m_index.try_emplace(key, 0u);
 	if (inserted) {
 		const auto index = Allocate(reserve);
@@ -653,10 +711,20 @@ uint32_t ImageHeap::Entry(const Key& key, uint32_t kind, bool table, uint32_t re
 		++m_insertions;
 		found->second = index;
 		auto& element = m_elements[index];
-		element.key   = key;
-		element.kind  = kind;
-		element.born  = m_frame;
+		element.key         = key;
+		element.kind        = kind;
+		element.born        = m_frame;
+		element.speculative = speculative;
 		m_pending.push_back(index);
+	} else {
+		auto& element = m_elements[found->second];
+		if (element.speculative && !speculative) {
+			element.speculative = false;
+			if (!element.image && !element.parked &&
+			    std::ranges::find(m_pending, found->second) == m_pending.end()) {
+				m_pending.push_back(found->second);
+			}
+		}
 	}
 	const auto index   = found->second;
 	auto&      element = m_elements[index];
@@ -679,22 +747,53 @@ bool ImageHeap::Arm(Shape& shape, uint32_t kind, const DescriptorValue& value, u
 	return true;
 }
 
+bool ImageHeap::PublishProfile(uint32_t index, uint32_t profile) {
+	auto& element = m_elements[index];
+	if (element.freed || !element.table) return false;
+	if (!element.hashed && !element.table_profiles.empty()) Hash(index);
+	if (m_elements[index].freed || !m_elements[index].table) return false;
+	if (std::ranges::find(m_elements[index].table_profiles, profile) != m_elements[index].table_profiles.end()) {
+		return m_elements[index].hashed;
+	}
+	const auto insert = [&] {
+		const auto& current = m_elements[index];
+		return m_directory.Insert(current.key.value.dwords, profile, index | current.kind << Slots::KindShift, 0u);
+	};
+	if (!insert()) {
+		if (!m_dead.empty() || m_directory.Negative() != 0u) PurgeDirectory(true);
+		if (m_elements[index].freed || !insert()) {
+			if (!m_elements[index].freed && m_elements[index].table_profiles.empty()) {
+				m_elements[index].table = false;
+				Settle(index);
+			}
+			return false;
+		}
+	}
+	auto& current = m_elements[index];
+	current.table = true;
+	current.table_profiles.push_back(profile);
+	current.hashed = true;
+	return true;
+}
+
 void ImageHeap::Hash(uint32_t index) {
 	auto& element = m_elements[index];
 	if (element.hashed) return;
-	const auto publish = [&](uint32_t profile) {
-		return m_directory.Insert(element.key.value.dwords, profile, index | element.kind << Slots::KindShift, 0u);
-	};
-	if (std::ranges::all_of(element.table_profiles, publish)) {
-		element.hashed = true;
+	const auto profiles = std::move(element.table_profiles);
+	element.table_profiles.clear();
+	++element.refs;
+	for (const auto profile: profiles) {
+		m_elements[index].table = true;
+		if (!PublishProfile(index, profile)) Invalidate(profile);
+	}
+	auto& current = m_elements[index];
+	--current.refs;
+	if (!current.table_profiles.empty()) {
+		current.table  = true;
+		current.hashed = true;
 		return;
 	}
-	for (const auto profile: element.table_profiles) {
-		(void)m_directory.Erase(element.key.value.dwords, profile);
-		Invalidate(profile);
-	}
-	element.table_profiles.clear();
-	element.table = false;
+	current.table = false;
 	Settle(index);
 }
 
@@ -725,7 +824,10 @@ void ImageHeap::UnpinImage(uint32_t index) {
 	auto& textures = m_context.GetTextureCache();
 	if (auto* image = textures.m_slot_images.try_get(element.image);
 	    image != nullptr && image->serial == element.serial) {
-		image->heap_refs.fetch_sub(1u, std::memory_order_relaxed);
+		if (image->heap_refs.fetch_sub(1u, std::memory_order_relaxed) == 1u &&
+		    m_held_filter.Overlaps(image->info.data)) {
+			m_held_dirty = true;
+		}
 		image->tick_accessed_last = textures.m_gc_tick;
 	}
 }
@@ -734,6 +836,7 @@ void ImageHeap::Free(uint32_t index) {
 	if (m_elements[index].freed) return;
 	UnpinImage(index);
 	m_elements[index].freed = true;
+	if (m_elements[index].dcc_settled) m_dcc_settled_dirty = true;
 	m_capacity_changed      = true;
 	m_released.push_back(index);
 }
@@ -804,8 +907,8 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 			return false;
 		}
 	}
-	const auto profile = Profile(table != nullptr ? *list.root : IR::ImageHeapResource(*list.root, 0u), table != nullptr,
-	                             false, table == nullptr && !list.fixed_kinds.empty());
+	const auto profile = Profile(table != nullptr ? TableProfile(*list.root) : IR::ImageHeapResource(*list.root, 0u),
+	                             table != nullptr, false, table == nullptr && !list.fixed_kinds.empty());
 	auto&      shape   = ListShape(profile, table != nullptr ? std::span<const uint32_t> {} : list.fixed_kinds);
 	if (shape.fixed && !std::ranges::equal(shape.kind_keys, list.fixed_kinds)) return false;
 	const ListKey key {list.owner, list.resource};
@@ -824,7 +927,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		                   : shape.fixed    ? IR::ComputeHeapKind(m_profiles[profile], value)
 		                                    : IR::ImageHeapKind(m_profiles[profile], value);
 		if (kind == 0u || (shape.fixed && std::ranges::find(shape.kind_keys, kind) == shape.kind_keys.end())) continue;
-		const Key element_key {.value = value, .profile = m_key_profiles[profile]};
+		const Key element_key {.value = value, .profile = KeyProfileFor(profile, value.dwords)};
 		if (shape.fixed) {
 			if (const auto found = m_index.find(element_key); found != m_index.end() && m_elements[found->second].parked) {
 				m_elements[found->second].parked = false;
@@ -940,8 +1043,18 @@ void ImageHeap::Release(uint32_t entry) {
 void ImageHeap::Retire() {
 	if (m_released.empty()) return;
 	const auto released = [&](uint32_t index) { return m_elements[index].freed; };
-	std::erase_if(m_held, [&](const Discovery& entry) { return released(entry.index); });
-	std::erase_if(m_dcc, [&](const DccEntry& entry) { return released(entry.last.index); });
+	if (std::erase_if(m_held, [&](const Discovery& entry) { return released(entry.index); }) != 0u) {
+		RebuildHeldBounds();
+	}
+	std::erase_if(m_dcc_active, [&](const DccEntry& entry) { return released(entry.last.index); });
+	if (std::erase_if(m_dcc_settled, [&](const DccEntry& entry) {
+		    if (!released(entry.last.index)) return false;
+		    m_elements[entry.last.index].dcc_settled = false;
+		    return true;
+	    }) != 0u) {
+		m_dcc_settled_dirty = true;
+		RebuildDccSettledBounds();
+	}
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
 	for (const auto index: m_released) {
 		if (m_retired.empty() || tick >= m_retired.back().first) {
@@ -957,6 +1070,7 @@ void ImageHeap::Retire() {
 void ImageHeap::Mark(uint32_t index, State state) {
 	auto& element = m_elements[index];
 	element.state = state;
+	if (element.dcc_settled) m_dcc_settled_dirty = true;
 	if (!m_uses[index].empty()) m_marked.push_back(index);
 	if (const auto found = m_index.find(element.key);
 	    found != m_index.end() && found->second == index) {
@@ -1041,19 +1155,27 @@ void ImageHeap::Repoint() {
 
 void ImageHeap::Requeue() {
 	for (const auto index: m_requeue) {
-		const auto key  = m_elements[index].key;
-		const auto kind = m_elements[index].kind;
-		auto profiles = std::move(m_elements[index].table_profiles);
-		const auto replacement = Entry(key, kind, true, ReserveFor(key.profile));
+		const auto key         = m_elements[index].key;
+		const auto kind        = m_elements[index].kind;
+		const bool speculative = m_elements[index].speculative;
+		auto       profiles    = std::move(m_elements[index].table_profiles);
+		uint32_t   reserve     = ReserveFor(key.profile);
+		for (const auto profile: profiles) {
+			reserve = std::max(reserve, ReserveFor(profile));
+		}
+		const auto replacement = Entry(key, kind, true, reserve, speculative);
 		if (replacement != 0u) {
-			auto& element = m_elements[replacement];
+			++m_elements[replacement].refs;
 			for (const auto profile: profiles) {
-				if (std::ranges::find(element.table_profiles, profile) == element.table_profiles.end()) {
-					element.table_profiles.push_back(profile);
-				}
+				m_elements[replacement].table = true;
+				if (!PublishProfile(replacement, profile)) Invalidate(profile);
 			}
-			element.hashed = false;
-			Hash(replacement);
+			auto& element = m_elements[replacement];
+			--element.refs;
+			if (element.table_profiles.empty()) {
+				element.table = false;
+				Settle(replacement);
+			}
 		}
 	}
 	m_requeue.clear();
@@ -1134,7 +1256,7 @@ bool ImageHeap::FitsFreeSlots(View& view) {
 		for (auto probe = range.begin; probe < range.end; ++probe) {
 			const auto key = Slots::ReadKey(words, first + uint64_t {probe} * step, key_words);
 			if (Slots::NullKey(key)) continue;
-			const Key wanted {.value = {.dwords = key, .dword_count = 8u}, .profile = m_key_profiles[shape.profile]};
+			const Key wanted {.value = {.dwords = key, .dword_count = 8u}, .profile = KeyProfileFor(shape.profile, key)};
 			if (m_index.contains(wanted)) continue;
 			auto       value = wanted.value;
 			const auto kind  = table         ? IR::ImageTableHeapKind(profile, value)
@@ -1767,6 +1889,7 @@ bool ImageHeap::StepSweep() {
 				auto& element    = m_elements[index];
 				element.evicting = true;
 				element.hashed   = false;
+				if (element.dcc_settled) m_dcc_settled_dirty = true;
 				for (const auto profile: element.table_profiles) {
 					(void)m_directory.Erase(element.key.value.dwords, profile);
 					invalidate[profile] = true;
@@ -1803,6 +1926,7 @@ bool ImageHeap::StepSweep() {
 				auto& element = m_elements[candidate.index];
 				if (element.generation != candidate.generation || !element.evicting) continue;
 				element.evicting = false;
+				if (element.dcc_settled) m_dcc_settled_dirty = true;
 				if (element.freed || !element.table) continue;
 				uint32_t stamp = 0;
 				std::memcpy(&stamp, second + candidate.index, sizeof(stamp));
@@ -1832,7 +1956,7 @@ bool ImageHeap::StepSweep() {
 	return false;
 }
 
-void ImageHeap::PurgeDirectory() {
+void ImageHeap::PurgeDirectory(bool force) {
 	for (const auto& [words, profile]: m_dead) {
 		if (const auto* bucket = m_directory.Find(words, profile);
 		    bucket != nullptr && (bucket->flags & Slots::DeadFlag) != 0u) {
@@ -1842,7 +1966,8 @@ void ImageHeap::PurgeDirectory() {
 	}
 	m_capacity_changed |= !m_dead.empty();
 	m_dead.clear();
-	if (m_directory.Negative() <= m_directory.BucketCountValue() / 8u) return;
+	const auto limit = force ? size_t {0} : m_directory.BucketCountValue() / 8u;
+	if (m_directory.Negative() <= limit) return;
 	m_capacity_changed = true;
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) Invalidate(profile);
 	m_directory.Rebuild([](const Slots::Bucket& bucket) { return (bucket.flags & Slots::NegativeFlag) == 0u; },
@@ -1938,8 +2063,8 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
                                                ImageId image, uint64_t mappings, uint64_t backing) {
 	const auto& info = desc.info;
 	Discovery   last {index, m_elements[index].generation, info.data, info.metadata.range, 0, mappings, backing, {}};
-	if (info.data.Empty() || info.IsDepth() || info.HasStencil() || info.IsBlock()) return last;
-	if (m_table_profiles[m_elements[index].key.profile] &&
+	if (info.data.Empty() || info.IsDepth() || info.HasStencil() || (!image && info.IsBlock())) return last;
+	if (m_elements[index].speculative &&
 	    (!LibKernel::Memory::IsBackingReadable(info.data.address, info.data.size) ||
 	     (info.HasMetadata() && !info.metadata.range.Valid()))) return last;
 	auto& textures = m_context.GetTextureCache();
@@ -1947,9 +2072,9 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
 	uint32_t count = 0;
 	textures.ForEachImageInRegion(info.data.address, info.data.size, [&](ImageId id, Image& owner) {
 		++count;
-		if (owner.depth_id || owner.info.IsDepth() || owner.info.HasStencil() || owner.info.IsBlock()) return;
+		if (owner.depth_id || owner.info.IsDepth() || owner.info.HasStencil() || (!image && owner.info.IsBlock())) return;
 		if (image) {
-			if (id == image && TextureCache::SameBacking(owner.info, info, true)) last.sole_image = id;
+			if (id == image && TextureCache::SameBacking(owner.info, info, false)) last.sole_image = id;
 		} else if (desc.heap && owner.heap_refs.load(std::memory_order_relaxed) != 0u &&
 		           owner.info.data.address == info.data.address && owner.info.type == info.type &&
 		           owner.info.extent != info.extent) {
@@ -1961,15 +2086,34 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
 	return last;
 }
 
-bool ImageHeap::RangeUnchanged(Discovery& last) {
+bool ImageHeap::RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache) {
 	if (!last.sole_image) return false;
 	auto& textures = m_context.GetTextureCache();
 	const auto images = textures.ImageSetEpoch();
 	if (images != last.image_epoch) {
 		bool overlaps = false;
-		const bool known = textures.ForEachImageSetChangeSince(last.image_epoch, [&](uint64_t start, uint64_t size) {
-			overlaps |= ImageRangeOverlaps(last.data, {start, size});
-		});
+		bool known    = false;
+		if (epoch_cache != nullptr) {
+			if (!epoch_cache->img_valid || epoch_cache->img_from != last.image_epoch ||
+			    epoch_cache->img_to != images) {
+				m_image_set_changes.clear();
+				epoch_cache->img_known = textures.ForEachImageSetChangeSince(
+				    last.image_epoch, [&](uint64_t start, uint64_t size) {
+					    m_image_set_changes.emplace_back(start, size);
+				    });
+				epoch_cache->img_from  = last.image_epoch;
+				epoch_cache->img_to    = images;
+				epoch_cache->img_valid = true;
+			}
+			known    = epoch_cache->img_known;
+			overlaps = std::ranges::any_of(m_image_set_changes, [&](const auto& change) {
+				return ImageRangeOverlaps(last.data, {change.first, change.second});
+			});
+		} else {
+			known = textures.ForEachImageSetChangeSince(last.image_epoch, [&](uint64_t start, uint64_t size) {
+				overlaps |= ImageRangeOverlaps(last.data, {start, size});
+			});
+		}
 		if (!known || overlaps) return false;
 		last.image_epoch = images;
 	}
@@ -1980,20 +2124,92 @@ bool ImageHeap::RangeUnchanged(Discovery& last) {
 	}
 	const auto backing = LibKernel::Memory::BackingEpoch();
 	if (backing != last.backing_epoch) {
-		std::vector<std::pair<uint64_t, uint64_t>> changes;
-		if (!LibKernel::Memory::BackingChangesSince(last.backing_epoch, changes) ||
-		    std::ranges::any_of(changes, [&](const auto& change) {
-			    const GuestRange range {change.first, change.second};
-			    return ImageRangeOverlaps(last.data, range) ||
-			           (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
-		    })) return false;
+		bool known    = false;
+		bool overlaps = false;
+		if (epoch_cache != nullptr) {
+			if (!epoch_cache->bak_valid || epoch_cache->bak_from != last.backing_epoch ||
+			    epoch_cache->bak_to != backing) {
+				m_cached_backing_changes.clear();
+				epoch_cache->bak_known =
+				    LibKernel::Memory::BackingChangesSince(last.backing_epoch, m_cached_backing_changes);
+				epoch_cache->bak_from  = last.backing_epoch;
+				epoch_cache->bak_to    = backing;
+				epoch_cache->bak_valid = true;
+			}
+			known    = epoch_cache->bak_known;
+			overlaps = std::ranges::any_of(m_cached_backing_changes, [&](const auto& change) {
+				const GuestRange range {change.first, change.second};
+				return ImageRangeOverlaps(last.data, range) ||
+				       (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
+			});
+		} else {
+			m_backing_changes.clear();
+			known = LibKernel::Memory::BackingChangesSince(last.backing_epoch, m_backing_changes);
+			if (known) {
+				overlaps = std::ranges::any_of(m_backing_changes, [&](const auto& change) {
+					const GuestRange range {change.first, change.second};
+					return ImageRangeOverlaps(last.data, range) ||
+					       (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
+				});
+			}
+		}
+		if (!known || overlaps) return false;
 		last.backing_epoch = backing;
 	}
 	return true;
 }
 
-bool ImageHeap::ReuseDcc(DccEntry& entry) {
-	if (!RangeUnchanged(entry.last)) return false;
+void ImageHeap::ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept {
+	filter.Expand(last.data);
+	filter.Expand(last.metadata);
+}
+
+void ImageHeap::RebuildDccSettledBounds() noexcept {
+	m_dcc_settled_filter.Reset();
+	for (const auto& entry: m_dcc_settled) {
+		ExpandDiscoveryBounds(m_dcc_settled_filter, entry.last);
+	}
+}
+
+void ImageHeap::RebuildHeldBounds() noexcept {
+	m_held_filter.Reset();
+	m_held_has_unsoled = false;
+	for (const auto& entry: m_held) {
+		ExpandDiscoveryBounds(m_held_filter, entry);
+		if (!entry.sole_image) {
+			m_held_has_unsoled = true;
+		}
+	}
+}
+
+void ImageHeap::LogRebindStats() {
+	const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                             std::chrono::steady_clock::now().time_since_epoch())
+	                                             .count());
+	if (m_rebind_stats.window_ns == 0) {
+		m_rebind_stats.window_ns = now;
+		return;
+	}
+	if (now - m_rebind_stats.window_ns < 10'000'000'000ull) {
+		return;
+	}
+	const auto seconds = static_cast<double>(now - m_rebind_stats.window_ns) / 1e9;
+	const auto taken   = m_rebind_stats;
+	m_rebind_stats     = {.window_ns = now};
+	if (taken.rebinds == 0) {
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-image-heap-rebind] summary of the last {:.0f} s: rebinds={} changes={} away_pending={} pending={} "
+	    "writes={} dcc_settled={} (skips={} scans={}) dcc_active={} (checks={}) held={} (skips={} scans={}) "
+	    "elements={}\n",
+	    seconds, taken.rebinds, taken.changes, taken.away_pending, taken.pending, taken.writes,
+	    m_dcc_settled.size(), taken.dcc_settled_skips, taken.dcc_settled_scans, m_dcc_active.size(),
+	    taken.dcc_active_checks, m_held.size(), taken.held_skips, taken.held_scans, m_elements.size()));
+}
+
+bool ImageHeap::ReuseDcc(DccEntry& entry, bool& settled, RangeEpochCache* epoch_cache) {
+	if (!RangeUnchanged(entry.last, epoch_cache)) return false;
 	auto& textures = m_context.GetTextureCache();
 	const auto& desc = entry.desc;
 	{
@@ -2002,7 +2218,8 @@ bool ImageHeap::ReuseDcc(DccEntry& entry) {
 		if (image.serial != m_elements[entry.last.index].serial || image.info.metadata != desc.info.metadata ||
 		    textures.m_surface_metas.contains(desc.info.metadata.range.address)) return false;
 	}
-	if (!textures.ColorClearSettled(desc)) return false;
+	settled = textures.ColorClearSettled(desc, entry.clear_memo);
+	if (!settled && !textures.ColorClearApplied(entry.last.sole_image, desc)) return false;
 	textures.GetImage(entry.last.sole_image).tick_accessed_last = textures.m_gc_tick;
 	return true;
 }
@@ -2010,9 +2227,11 @@ bool ImageHeap::ReuseDcc(DccEntry& entry) {
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
 	KYTY_FRAME_STAGE(ImageHeap);
+	++m_rebind_stats.rebinds;
 	auto& textures = m_context.GetTextureCache();
 	if (m_check) FinishChecks();
 	TakeChanges();
+	m_rebind_stats.changes += m_changes.size();
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
 		const auto id = CurrentImage(change);
 		if (id) {
@@ -2027,20 +2246,23 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	});
 	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
 	const auto resolve = [&](const Element& element) {
-		const auto& profile = m_profiles[element.key.profile];
-		if (m_table_profiles[element.key.profile]) {
-			return executor.ResolveTexture(IR::ImageTableHeapResource(profile, element.key.value),
-			                               element.key.value, true);
-		}
-		return executor.ResolveTexture(IR::ImageHeapResource(profile, element.kind), element.key.value);
+		const auto& profile        = m_profiles[element.key.profile];
+		auto        resource       = IR::ImageHeapResource(profile, element.kind);
+		resource.conversion_format = profile.conversion_format;
+		return executor.ResolveTexture(resource, element.key.value, element.speculative);
 	};
-	const auto retry = [&](Discovery& last, DccEntry* dcc) {
-		const auto  index   = last.index;
+	RangeEpochCache epoch_cache {};
+	const auto      retry = [&](Discovery& last, DccEntry* dcc, bool* settled_out = nullptr,
+	                            RangeEpochCache* cache = nullptr) {
+		if (settled_out != nullptr) *settled_out = false;
+		const auto index = last.index;
 		const auto& element = m_elements[index];
 		if (element.generation != last.generation || element.state != State::Live || element.freed) return true;
 		if (element.evicting) return false;
-		const bool kept = dcc != nullptr ? ReuseDcc(*dcc) :
-		    RangeUnchanged(last) && textures.m_slot_images[last.sole_image].heap_refs.load(std::memory_order_relaxed) != 0;
+		bool settled = false;
+		const bool kept = dcc != nullptr ? ReuseDcc(*dcc, settled, cache) :
+		    RangeUnchanged(last, cache) && textures.m_slot_images[last.sole_image].heap_refs.load(std::memory_order_relaxed) != 0;
+		if (settled_out != nullptr) *settled_out = settled;
 		if (kept && !m_verify_discovery) return false;
 		const auto mappings = m_context.MappingEpoch();
 		const auto backing = LibKernel::Memory::BackingEpoch();
@@ -2056,7 +2278,10 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		if (same) {
 			if (!leaves) {
 				last = RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing);
-				if (dcc != nullptr) dcc->desc = binding.desc;
+				if (dcc != nullptr) {
+					dcc->desc       = binding.desc;
+					dcc->clear_memo = 0;
+				}
 			}
 			return leaves;
 		}
@@ -2064,14 +2289,211 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		stale = true;
 		return true;
 	};
-	std::erase_if(m_dcc, [&](DccEntry& entry) { return retry(entry.last, &entry); });
+	const auto settled_matches = [&](uint64_t image_epoch, uint64_t mapping_epoch, uint64_t backing_epoch,
+	                                 uint64_t clear_epoch, uint64_t meta_epoch, uint64_t gc_tick) {
+		return image_epoch == m_dcc_settled_image_epoch && mapping_epoch == m_dcc_settled_mapping_epoch &&
+		       backing_epoch == m_dcc_settled_backing_epoch && clear_epoch == m_dcc_settled_clear_epoch &&
+		       meta_epoch == m_dcc_settled_meta_epoch && gc_tick == m_dcc_settled_gc_tick;
+	};
+	const auto capture_settled_epochs = [&](uint64_t image_epoch, uint64_t mapping_epoch, uint64_t backing_epoch,
+	                                        uint64_t clear_epoch, uint64_t meta_epoch, uint64_t gc_tick) {
+		m_dcc_settled_image_epoch   = image_epoch;
+		m_dcc_settled_mapping_epoch = mapping_epoch;
+		m_dcc_settled_backing_epoch = backing_epoch;
+		m_dcc_settled_clear_epoch   = clear_epoch;
+		m_dcc_settled_meta_epoch    = meta_epoch;
+		m_dcc_settled_gc_tick       = gc_tick;
+		m_dcc_settled_dirty         = false;
+	};
+	std::vector<DccEntry> demoted;
+	{
+		const auto image_epoch   = textures.ImageSetEpoch();
+		const auto mapping_epoch = m_context.MappingEpoch();
+		const auto backing_epoch = LibKernel::Memory::BackingEpoch();
+		const auto clear_epoch   = textures.ColorClearEpoch();
+		const auto meta_epoch    = textures.SurfaceMetaInsertEpoch();
+		const auto gc_tick       = textures.m_gc_tick;
+		if (!m_dcc_settled.empty() && !m_verify_discovery && !m_dcc_settled_dirty &&
+		    !m_dcc_settled_filter.Empty()) {
+			const GuestRange bounds {m_dcc_settled_filter.MinAddr(),
+			                         m_dcc_settled_filter.MaxEnd() - m_dcc_settled_filter.MinAddr()};
+			if (image_epoch != m_dcc_settled_image_epoch) {
+				bool       overlaps = false;
+				const bool known    = textures.ForEachImageSetChangeSince(
+				    m_dcc_settled_image_epoch, [&](uint64_t start, uint64_t size) {
+					    overlaps |= m_dcc_settled_filter.Overlaps({start, size});
+				    });
+				if (known && !overlaps) m_dcc_settled_image_epoch = image_epoch;
+			}
+			if (mapping_epoch != m_dcc_settled_mapping_epoch &&
+			    !m_context.UnmappedSince(m_dcc_settled_mapping_epoch, bounds.address, bounds.size)) {
+				m_dcc_settled_mapping_epoch = mapping_epoch;
+			}
+			if (backing_epoch != m_dcc_settled_backing_epoch) {
+				m_backing_changes.clear();
+				if (LibKernel::Memory::BackingChangesSince(m_dcc_settled_backing_epoch, m_backing_changes) &&
+				    !std::ranges::any_of(m_backing_changes, [&](const auto& change) {
+					    return change.second != 0 && m_dcc_settled_filter.Overlaps({change.first, change.second});
+				    })) {
+					m_dcc_settled_backing_epoch = backing_epoch;
+				}
+			}
+			if (clear_epoch != m_dcc_settled_clear_epoch) {
+				bool       overlaps = false;
+				const bool known    = textures.ForEachColorClearChangeSince(
+				    m_dcc_settled_clear_epoch, [&](uint64_t start, uint64_t size) {
+					    overlaps |= m_dcc_settled_filter.Overlaps({start, size});
+				    });
+				if (known && !overlaps) m_dcc_settled_clear_epoch = clear_epoch;
+			}
+			if (meta_epoch != m_dcc_settled_meta_epoch) {
+				bool       overlaps = false;
+				const bool known    = textures.ForEachSurfaceMetaInsertSince(
+				    m_dcc_settled_meta_epoch, [&](uint64_t start, uint64_t size) {
+					    overlaps |= m_dcc_settled_filter.Overlaps({start, size});
+				    });
+				if (known && !overlaps) m_dcc_settled_meta_epoch = meta_epoch;
+			}
+			if (image_epoch == m_dcc_settled_image_epoch && mapping_epoch == m_dcc_settled_mapping_epoch &&
+			    backing_epoch == m_dcc_settled_backing_epoch && clear_epoch == m_dcc_settled_clear_epoch &&
+			    meta_epoch == m_dcc_settled_meta_epoch && gc_tick != m_dcc_settled_gc_tick) {
+				for (const auto& entry: m_dcc_settled) {
+					textures.GetImage(entry.last.sole_image).tick_accessed_last = gc_tick;
+				}
+				m_dcc_settled_gc_tick = gc_tick;
+			}
+		}
+		if (!m_dcc_settled.empty()) {
+			if (m_verify_discovery || m_dcc_settled_dirty ||
+			    !settled_matches(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick)) {
+				++m_rebind_stats.dcc_settled_scans;
+				const size_t before = m_dcc_settled.size();
+				std::erase_if(m_dcc_settled, [&](DccEntry& entry) {
+					bool settled = false;
+					if (retry(entry.last, &entry, &settled, &epoch_cache)) {
+						m_elements[entry.last.index].dcc_settled = false;
+						return true;
+					}
+					if (!settled || m_verify_discovery) {
+						m_elements[entry.last.index].dcc_settled = false;
+						demoted.push_back(std::move(entry));
+						return true;
+					}
+					return false;
+				});
+				if (m_dcc_settled.size() != before) RebuildDccSettledBounds();
+				const auto post_image_epoch   = textures.ImageSetEpoch();
+				const auto post_mapping_epoch = m_context.MappingEpoch();
+				const auto post_backing_epoch = LibKernel::Memory::BackingEpoch();
+				const auto post_clear_epoch   = textures.ColorClearEpoch();
+				const auto post_meta_epoch    = textures.SurfaceMetaInsertEpoch();
+				const auto post_gc_tick       = textures.m_gc_tick;
+				if (post_image_epoch == image_epoch && post_mapping_epoch == mapping_epoch &&
+				    post_backing_epoch == backing_epoch && post_clear_epoch == clear_epoch &&
+				    post_meta_epoch == meta_epoch && post_gc_tick == gc_tick) {
+					capture_settled_epochs(post_image_epoch, post_mapping_epoch, post_backing_epoch, post_clear_epoch,
+					                       post_meta_epoch, post_gc_tick);
+				} else {
+					m_dcc_settled_dirty = true;
+				}
+			} else {
+				++m_rebind_stats.dcc_settled_skips;
+			}
+		}
+	}
+	m_rebind_stats.dcc_active_checks += m_dcc_active.size();
+	std::erase_if(m_dcc_active, [&](DccEntry& entry) {
+		bool settled = false;
+		if (retry(entry.last, &entry, &settled, &epoch_cache)) return true;
+		if (settled && !m_verify_discovery) {
+			const auto image_epoch   = textures.ImageSetEpoch();
+			const auto mapping_epoch = m_context.MappingEpoch();
+			const auto backing_epoch = LibKernel::Memory::BackingEpoch();
+			const auto clear_epoch   = textures.ColorClearEpoch();
+			const auto meta_epoch    = textures.SurfaceMetaInsertEpoch();
+			const auto gc_tick       = textures.m_gc_tick;
+			if (m_dcc_settled.empty()) {
+				capture_settled_epochs(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick);
+				m_elements[entry.last.index].dcc_settled = true;
+				ExpandDiscoveryBounds(m_dcc_settled_filter, entry.last);
+				m_dcc_settled.push_back(std::move(entry));
+				return true;
+			}
+			if (!m_dcc_settled_dirty &&
+			    settled_matches(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick)) {
+				m_elements[entry.last.index].dcc_settled = true;
+				ExpandDiscoveryBounds(m_dcc_settled_filter, entry.last);
+				m_dcc_settled.push_back(std::move(entry));
+				return true;
+			}
+		}
+		return false;
+	});
+	if (!demoted.empty()) {
+		m_dcc_active.insert(m_dcc_active.end(), std::make_move_iterator(demoted.begin()),
+		                    std::make_move_iterator(demoted.end()));
+	}
 	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
-	    m_held_serial != serial) {
+	    m_held_serial != serial || m_held_dirty) {
+		const auto image_epoch   = textures.ImageSetEpoch();
+		const auto mapping_epoch = m_context.MappingEpoch();
+		const auto backing_epoch = LibKernel::Memory::BackingEpoch();
+		bool       skip_held     = false;
+		if (m_held.empty()) {
+			skip_held          = true;
+			m_held_dirty       = false;
+			m_held_has_unsoled = false;
+		} else if (!m_verify_discovery && !m_held_dirty && !m_held_has_unsoled && !m_held_filter.Empty()) {
+			if (image_epoch != m_held_image_epoch) {
+				bool       overlaps = false;
+				const bool known    = textures.ForEachImageSetChangeSince(
+				    m_held_image_epoch, [&](uint64_t start, uint64_t size) {
+					    overlaps |= m_held_filter.Overlaps({start, size});
+				    });
+				if (known && !overlaps) {
+					m_held_image_epoch = image_epoch;
+				}
+			}
+			if (mapping_epoch != m_held_mapping_epoch &&
+			    !m_context.UnmappedSince(m_held_mapping_epoch, m_held_filter.MinAddr(),
+			                             m_held_filter.MaxEnd() - m_held_filter.MinAddr())) {
+				m_held_mapping_epoch = mapping_epoch;
+			}
+			if (backing_epoch != m_held_backing_epoch) {
+				m_backing_changes.clear();
+				if (LibKernel::Memory::BackingChangesSince(m_held_backing_epoch, m_backing_changes) &&
+				    !std::ranges::any_of(m_backing_changes, [&](const auto& change) {
+					    return change.second != 0 && m_held_filter.Overlaps({change.first, change.second});
+				    })) {
+					m_held_backing_epoch = backing_epoch;
+				}
+			}
+			skip_held = (image_epoch == m_held_image_epoch && mapping_epoch == m_held_mapping_epoch &&
+			             backing_epoch == m_held_backing_epoch);
+		}
 		m_held_serial = serial;
-		std::erase_if(m_held, [&](Discovery& entry) { return retry(entry, nullptr); });
+		if (skip_held) {
+			++m_rebind_stats.held_skips;
+		} else {
+			++m_rebind_stats.held_scans;
+			const auto pre_img = textures.ImageSetEpoch();
+			const auto pre_map = m_context.MappingEpoch();
+			const auto pre_bak = LibKernel::Memory::BackingEpoch();
+			m_held_dirty       = false;
+			std::erase_if(m_held, [&](Discovery& entry) { return retry(entry, nullptr, nullptr, &epoch_cache); });
+			RebuildHeldBounds();
+			m_held_image_epoch   = pre_img;
+			m_held_mapping_epoch = pre_map;
+			m_held_backing_epoch = pre_bak;
+			if (textures.ImageSetEpoch() != pre_img || m_context.MappingEpoch() != pre_map ||
+			    LibKernel::Memory::BackingEpoch() != pre_bak) {
+				m_held_dirty = true;
+			}
+		}
 	}
 	if (stale) Repoint();
 	Requeue();
+	m_rebind_stats.pending += m_pending.size();
 	const auto stamp = m_pending.empty() ? 0u : ReadStamp(std::chrono::steady_clock::now());
 	for (const auto index: m_pending) {
 		if (m_elements[index].freed) continue;
@@ -2099,13 +2521,31 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
 			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
-				m_dcc.push_back({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing), binding.desc});
+				m_dcc_active.push_back({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing),
+				                        binding.desc, 0});
 			}
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (binding.declined) {
 			m_declined.push_back(index);
 		} else if (!binding.desc.info.data.Empty()) {
+			const auto push_img = textures.ImageSetEpoch();
+			const auto push_map = m_context.MappingEpoch();
+			const auto push_bak = LibKernel::Memory::BackingEpoch();
+			if (m_held.empty()) {
+				m_held_image_epoch   = push_img;
+				m_held_mapping_epoch = push_map;
+				m_held_backing_epoch = push_bak;
+				m_held_dirty         = false;
+				m_held_has_unsoled   = false;
+			} else if (push_img != m_held_image_epoch || push_map != m_held_mapping_epoch ||
+			           push_bak != m_held_backing_epoch) {
+				m_held_dirty = true;
+			}
 			m_held.push_back(RecordDiscovery(index, binding.desc, {}, mappings, backing));
+			ExpandDiscoveryBounds(m_held_filter, m_held.back());
+			if (!m_held.back().sole_image) {
+				m_held_has_unsoled = true;
+			}
 		}
 		m_writes.push_back({index, {nullptr, binding.image_view,
 		                             binding.image_view ? binding.layout : vk::ImageLayout::eGeneral}});
@@ -2118,7 +2558,10 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		m_declined.clear();
 		Repoint();
 	}
+	m_rebind_stats.writes += m_writes.size();
+	m_rebind_stats.away_pending += m_away.size();
 	WriteDescriptors();
+	LogRebindStats();
 }
 
 void ImageHeap::WriteDescriptors() {
@@ -2162,6 +2605,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	std::ranges::sort(m_away);
 	m_away.erase(std::ranges::unique(m_away).begin(), m_away.end());
 	auto& textures = m_context.GetTextureCache();
+	Image::Barriers pending;
 	std::erase_if(m_away, [&](const std::pair<uint64_t, ImageId>& away) {
 		auto* image = textures.m_slot_images.try_get(away.second);
 		if (image == nullptr || image->serial != away.first ||
@@ -2172,10 +2616,21 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		    image->binding.force_general) {
 			return false;
 		}
-		image->Transit(image->ReadLayout(), vk::AccessFlagBits2::eShaderRead, std::nullopt,
-		               buffer.Handle());
+		auto barriers = image->GetBarriers(
+		    image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
+		    std::nullopt);
+		if (!barriers.empty()) {
+			pending.insert(pending.end(), barriers.begin(), barriers.end());
+		}
 		return true;
 	});
+	if (!pending.empty()) {
+		buffer.EndRendering();
+		vk::DependencyInfo dependency {};
+		dependency.setImageMemoryBarriers(pending);
+		buffer.Handle().pipelineBarrier2(dependency);
+	}
 	buffer.Handle().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
 }

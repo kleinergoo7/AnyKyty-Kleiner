@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -31,6 +32,7 @@ public:
 	~GuestGpu();
 	KYTY_CLASS_NO_COPY(GuestGpu);
 
+	[[nodiscard]] bool DrainSubmissionsForShutdown(std::chrono::steady_clock::time_point deadline);
 	void               Shutdown();
 	[[nodiscard]] bool IsStopping();
 	void               SendCommand(Common::UniqueFunction<void>&& command);
@@ -50,6 +52,7 @@ public:
 	void NoteFrameSubmitted();
 #endif
 	void              WaitForIdle();
+	[[nodiscard]] bool WaitForIdleUntil(std::chrono::steady_clock::time_point deadline);
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
@@ -65,6 +68,10 @@ public:
 	void ReadDecisionMemory(const volatile void* address, void* value, size_t size);
 	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
 	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
+	[[nodiscard]] bool ExecutionWaiting() const noexcept { return m_executed.HasWaiter(); }
+	[[nodiscard]] uint32_t PendingCommands() const noexcept {
+		return m_pending_commands.load(std::memory_order_acquire);
+	}
 #if defined(ANYPS5_KYTY)
 	void NoteBlockedWait(uint64_t address, uint64_t size, uint64_t reference, uint64_t mask,
 	                     uint32_t function);
@@ -138,6 +145,7 @@ private:
 	bool                                           m_processing        = false;
 	bool                                           m_label_progress    = false;
 	bool                                           m_accepting         = true;
+	bool                                           m_accepting_submissions = true;
 	bool                                           m_stopping          = false;
 	bool                                           m_shutdown_complete = false;
 #if defined(ANYPS5_KYTY)
@@ -235,6 +243,7 @@ private:
 	struct SubmitAhead;
 	void                            ScanAhead(uint32_t queue_id, std::span<const uint32_t> commands);
 	void                            SubmitAheadThread(std::stop_token stop);
+	void                            RequestSubmitAheadStop();
 	void                            StopSubmitAhead();
 	std::unique_ptr<SubmitAhead>    m_submit_ahead;
 

@@ -467,7 +467,13 @@ void VideoOutDriver::WarmStartupPipelines() {
 }
 
 extern "C" void VideoOutWarmPipelinesBeforeGuest_nid_no_patch() {
-    if (!AgcDriverHasStartupPipelineData_nid_postfix()) return;
+    if (!AgcDriverHasStartupPipelineData_nid_postfix()) {
+        const char* requireReady = std::getenv("KYTY_STARTUP_REQUIRE_READY");
+        if (requireReady != nullptr && std::strcmp(requireReady, "1") == 0) {
+            throw std::runtime_error("startup shader store and pipeline manifests are unavailable");
+        }
+        return;
+    }
     std::fprintf(stderr, "[kyty-startup] preparing pipelines before guest entry\n");
     VideoOutDriver::Get().WarmStartupPipelines();
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -763,9 +769,15 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             }
         }
         timing.Mark("frame_limit");
-        OnMainThread([&] { window.Ensure(req.width, req.height); });
+        std::uint64_t frameNumber = 0;
+        OnMainThread([&] {
+            window.Ensure(req.width, req.height);
+            frameNumber = window.FrameNumber() + 1;
+        });
         const auto extensions = windowExtensions(window.Handle());
-        const AgcDriver::PresentationWindow target{window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height, req.timing, nullptr, [] { OnMainThread([] { SDL_PumpEvents(); }); }};
+        const AgcDriver::PresentationWindow target{
+            window.Handle(), extensions, &createWindowSurface, &windowDrawableSize, req.width, req.height,
+            req.timing, nullptr, [] { OnMainThread([] { SDL_PumpEvents(); }); }, nullptr, frameNumber};
         timing.Mark("window_prepare");
         const auto gpuReady = [](void* context) {
             auto& request = *static_cast<FlipRequest*>(context);

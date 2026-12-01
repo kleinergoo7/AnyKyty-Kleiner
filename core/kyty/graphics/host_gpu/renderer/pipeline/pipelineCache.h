@@ -436,20 +436,24 @@ struct DrawRenderState {
 class ShaderStoreWriter {
 public:
 	ShaderStoreWriter();
+	~ShaderStoreWriter();
 	void Open(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t kept);
 	explicit operator bool() const { return !m_file.IsInvalid(); }
+	void SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys);
 	void Append(std::vector<uint8_t>&& record);
 	void Post(Common::UniqueFunction<void>&& job);
-	void Finish() { m_thread = {}; }
+	void Finish();
 
 private:
 	friend struct PipelineCacheTestAccess;
+	struct IndexState;
 
 	Common::File                             m_file;
 	std::mutex                               m_mutex;
 	std::condition_variable_any              m_ready;
 	std::queue<Common::UniqueFunction<void>> m_jobs;
-	std::jthread m_thread;
+	std::jthread                             m_thread;
+	std::unique_ptr<IndexState>              m_index;
 };
 
 class PrecompileMean {
@@ -529,8 +533,9 @@ public:
 	void FlushDriverCache();
 	static bool HasStartupPipelineData();
 	bool WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done, uint32_t& total,
-	                            bool& memory_paused);
+	                            bool& memory_paused, std::string* strict_failure = nullptr);
 	void FlushManifestRecording();
+	void StopCompileWorkers();
 	void StopManifestAdmission();
 	void CancelCompileWaits();
 	void CancelCompileWaitsOn(std::stop_token stop);
@@ -548,6 +553,7 @@ public:
 		bool                    uses_runtime_tables   = false;
 		bool                    stored                = false;
 		bool                    use_noted             = false;
+		uint32_t                last_use              = 0;
 		bool                    native_bindings       = false;
 		bool                    linked_dispatch_noted = false;
 		ManifestFloatModes      float_modes {};
@@ -592,7 +598,9 @@ public:
 	                              bool native_bindings = false, bool ready_only = false);
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool PreparesGraphicsLibraries() const;
-	void SetRenderContext(RenderContext* context) { m_render = context; }
+	void SetRenderContext(RenderContext* context) { m_render.store(context, std::memory_order_release); }
+	[[nodiscard]] static uint32_t UseClock();
+	void LogPipelineUse();
 	enum class AsyncDraw : uint8_t {
 		Off,
 		WritesMemory,
@@ -659,8 +667,18 @@ private:
 	                                    MemoryTelemetry::PipelineAllocator<std::pair<const Key, Value>>>;
 
 	struct Program {
+		struct ExpandReadSnapshot {
+			uint64_t              address = 0;
+			std::vector<uint32_t> words;
+		};
+		struct ExpandCache {
+			uint64_t                        base = 0;
+			std::vector<uint32_t>           user_data;
+			std::vector<ExpandReadSnapshot> reads;
+		};
 		const ShaderModule* GenericModule(uint32_t cursor) const;
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
+		std::unique_ptr<ExpandCache>                   expand_cache;
 		ShaderRecompiler::IR::ResourcePlan           resource_plan;
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
@@ -703,6 +721,9 @@ private:
 #endif
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
+		static void RefreshExpandedShaderSource(ShaderRecompiler::ShaderSource& source,
+		                                        std::unique_ptr<ExpandCache>& cache,
+		                                        const ShaderRecompiler::IR::SrtRuntime& runtime);
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime);
 		template <bool HasCalls>
 		ShaderModule* FindModule(const ShaderRecompiler::IR::SrtRuntime& runtime,
@@ -759,7 +780,9 @@ private:
 		const char* route = nullptr;
 	};
 	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
+	std::chrono::steady_clock::time_point m_use_logged {};
 	std::optional<std::stop_callback<std::function<void()>>> m_cancel_on_stop;
+	bool m_compile_workers_stopped = false;
 	bool CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                             const std::array<const ShaderModule*, 4>& stages);
 	CacheMap<uint64_t, Pipeline>                                     m_compute_pipelines;
@@ -833,6 +856,11 @@ private:
 	                 const std::vector<uint32_t>& spirv, const std::vector<uint32_t>& plain_spirv,
 	                 const ShaderRecompiler::CompileOptions& options,
 	                 std::span<const uint32_t> code, uint32_t push_data_cursor);
+	void CountAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module);
+	void PersistAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module,
+	                        const std::vector<uint32_t>& spirv, const std::vector<uint32_t>& plain_spirv,
+	                        const ShaderRecompiler::CompileOptions& options,
+	                        std::span<const uint32_t> code, uint32_t push_data_cursor);
 	void DestroyModule(const ShaderModule& module) const;
 #if defined(ANYPS5_KYTY)
 	void LockPrograms(std::source_location where = std::source_location::current()) KYTY_ACQUIRE(m_program_lock);
@@ -897,11 +925,13 @@ private:
 	void RunTableJob(CompileJob& job, InputInfo& input_info);
 
 	struct AsyncPipelineJob {
-		bool                               compute = false;
-		bool                               native  = false;
+		bool                               compute  = false;
+		bool                               native   = false;
+		bool                               released = false;
 		GraphicsPipelineKey                key {};
 		std::array<const ShaderModule*, 4> stages {};
 		const ShaderModule*                module  = nullptr;
+		bool                               awaited = false;
 		bool                               library = false;
 	};
 	std::deque<AsyncPipelineJob> m_restore_jobs;
@@ -927,8 +957,17 @@ private:
 	CacheMap<uint64_t, Pipeline>                                     m_async_ready_compute;
 #if defined(ANYPS5_KYTY)
 	std::unordered_set<uint64_t>                                               m_installed_compute_ready;
+	struct ReleasedGraphicsEntry {
+		GraphicsPipelineKey                key {};
+		std::array<const ShaderModule*, 4> stages {};
+	};
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash>           m_released_graphics;
+	std::unordered_map<uint64_t, std::vector<ReleasedGraphicsEntry>>           m_released_graphics_by_stage;
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash>           m_async_released_graphics;
 	std::unordered_set<uint64_t>                                               m_released_compute;
+	std::unordered_map<uint64_t, const ShaderModule*>                          m_released_compute_modules;
+	size_t                                                                     m_pre_rehydrated = 0;
+	std::unordered_set<uint64_t>                                               m_rehydrating_compute;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash>           m_cached_ready_graphics;
 	std::unordered_set<uint64_t>                                               m_cached_ready_compute;
 	[[nodiscard]] bool StartupStages(std::span<const ShaderModule* const> stages) const;
@@ -937,6 +976,10 @@ private:
 	void               NoteReleasedReuse(bool reused, const char* kind, uint64_t key);
 	void               DestroyPreparedPipeline(Pipeline& pipeline) const;
 	size_t             ReleaseCachedReadyPipelines();
+	void               RehydrateReleasedComputeAhead(std::span<const ShaderModule* const> modules);
+	void               RehydrateReleasedGraphicsAhead(uint64_t stage_module_id);
+	size_t             QueueReleasedGraphicsRehydrates(uint64_t stage_module_id, size_t limit);
+	void               PreRehydrateWarmPipelines(bool has_headroom);
 #endif
 	std::unordered_set<uint64_t>                                               m_async_asked_compute;
 	std::mutex                                                       m_async_mutex;
@@ -948,6 +991,11 @@ private:
 	                          const ShaderModule* pixel);
 	bool                                                             m_async_stopping = false;
 	std::vector<std::jthread>                                        m_async_threads;
+#if defined(ANYPS5_KYTY)
+	std::condition_variable                                          m_rehydrate_available;
+	std::deque<AsyncPipelineJob>                                     m_rehydrate_jobs;
+	std::vector<std::jthread>                                        m_rehydrate_threads;
+#endif
 	bool                                                             m_async_handoff = false;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_claimed_graphics;
 	std::unordered_set<uint64_t>                                     m_claimed_compute;
@@ -1047,9 +1095,11 @@ private:
 	[[nodiscard]] AsyncDraw HeldDraw(const CommandBuffer& command, const DrawRenderState& state,
 	                                 const DrawTargets& targets) const;
 	[[nodiscard]] bool LiveTargets(const DrawTargets& targets) const;
-	RenderContext* m_render = nullptr;
+	std::atomic<RenderContext*> m_render {nullptr};
+	enum class GraphicsProbe { Whole, ReadyLibraries, CachedLibraries };
 	bool CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
-	                               const std::array<const ShaderModule*, 4>& stages, bool allow_link = true);
+	                               const std::array<const ShaderModule*, 4>& stages,
+	                               GraphicsProbe probe = GraphicsProbe::ReadyLibraries);
 	bool CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                                const std::array<const ShaderModule*, 4>& stages);
 	Pipeline* CachedReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
@@ -1082,11 +1132,15 @@ private:
 #endif
 	void QueueAsyncPipeline(const AsyncPipelineJob& job);
 	template <typename Matches>
-	bool TakeQueuedAsyncPipeline(Matches&& matches);
+	bool TakeQueuedAsyncPipeline(Matches&& matches, AsyncPipelineJob* taken = nullptr);
 	void AsyncPipelineWorker(const std::stop_token& stop);
+#if defined(ANYPS5_KYTY)
+	void RehydrateWorker(const std::stop_token& stop);
+#endif
 	void StopAsyncPipelines();
 	bool WaitGraphicsPipeline(std::unique_lock<std::mutex>& lock, const GraphicsPipelineKey& key,
 	                          std::optional<std::chrono::steady_clock::time_point> until);
+	void EaseMemoryWhileWaiting(std::unique_lock<std::mutex>& lock);
 	void CreateComputePipelineAhead(const ShaderModule& module);
 #if defined(ANYPS5_KYTY)
 	void RequestComputePipelineAhead(const ShaderModule& module);
@@ -1112,6 +1166,9 @@ private:
 	std::vector<DeferredWalker>                            m_deferred_walkers;
 	std::unique_ptr<ShaderRecompiler::IR::SrtWalkerWarmer> m_walker_warmer;
 	size_t RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header);
+	size_t RestoreShaderStore(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t stamp,
+	                          bool& used_index, bool& read_failed, std::string& mismatch_reason);
+	std::vector<ProgramKey> RestoredProgramKeys();
 	std::shared_ptr<const StoreFile> m_store_file;
 	struct StoreRecord;
 	bool ReadRecord(std::span<const uint8_t> frame, uint64_t offset, StoreRecord& record) const;
@@ -1154,7 +1211,7 @@ private:
 		uint64_t m_ticket = 0;
 	};
 
-	CompilationTicket AdmitWorker(const std::stop_token& stop, size_t words, bool driver);
+	CompilationTicket AdmitWorker(const std::stop_token& stop, size_t words, bool driver, bool awaited = false);
 	CompilationTicket AdmitOptimization(const std::stop_token& stop, size_t words);
 	struct ManifestStateDeleter {
 		void operator()(ManifestState* state) const;
@@ -1178,10 +1235,12 @@ private:
 	void CodeStoreThread(const std::stop_token& stop);
 	bool ScanGameFiles(const std::stop_token&                                          stop,
 	                   const std::function<void(uint64_t, std::span<const uint32_t>)>& append);
-	void ManifestWorker(const std::stop_token& stop, bool allow_large);
+	void ManifestWorker(const std::stop_token& stop, bool allow_large, bool prefer_translation);
 	void StartManifestWorkers();
 	bool WantManifestGraphics(const GraphicsPipelineKey& key);
 	bool WantManifestCompute(uint64_t module_id);
+	std::optional<bool> TakeQueuedManifestCompute(uint64_t module_id);
+	void CompleteQueuedManifestCompute(bool counted, bool compiled);
 	[[nodiscard]] bool ManifestStartupLoading() const;
 	bool LoadStartupComputeNow(const ShaderModule& module);
 	void NoteStartupFirstUseLoad();
@@ -1217,8 +1276,11 @@ private:
 		bool     memory_paused   = false;
 		uint64_t modules_done    = 0;
 		uint64_t modules_total   = 0;
+		uint64_t compute_done    = 0;
+		uint64_t compute_total   = 0;
 		uint64_t failures        = 0;
 		uint64_t pipelines_done  = 0;
+		uint64_t pipelines_total = 0;
 		uint32_t threads         = 0;
 		double   module_seconds   = 0.0;
 		double   pipeline_seconds = 0.0;
@@ -1232,7 +1294,7 @@ private:
 		uint32_t deferred_waiting  = 0;
 		uint32_t deferred_running  = 0;
 	};
-	[[nodiscard]] ManifestBacklog GetManifestBacklog() const;
+	[[nodiscard]] ManifestBacklog GetManifestBacklog(bool detailed = false) const;
 
 	struct UseOrder;
 	struct UseOrderDeleter {
@@ -1253,6 +1315,8 @@ std::filesystem::path ShaderStorePath();
 std::filesystem::path PipelineCacheDirectory();
 std::string PipelineCacheTitleStem(const std::string& title);
 uint64_t ShaderStoreBuildStamp();
+std::filesystem::path SelectShaderStorePath(const std::filesystem::path& path, std::span<const uint8_t> header,
+                                            uint64_t current_stamp);
 std::string StoreMismatch(std::span<const uint8_t> bytes, std::span<const uint8_t> header, uint64_t current_stamp);
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp);
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
@@ -1272,7 +1336,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
                                  ComputePipelineCacheMode cache_mode,
                                  std::chrono::nanoseconds* driver_time = nullptr);
 bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                         const ShaderModule& module, vk::PipelineCache cache);
+                         const ShaderModule& module, vk::PipelineCache cache, vk::Result* lookup_result = nullptr);
 #if defined(ANYPS5_KYTY)
 [[nodiscard]] bool PipelineBinariesUsable(const GraphicContext& graphics);
 [[nodiscard]] uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics);
@@ -1285,14 +1349,57 @@ struct DriverCreations {
 [[nodiscard]] DriverCreations GetDriverCreations(double slow_seconds);
 void DescribeDriverPipelineCreation(std::string& report);
 
+enum class StoreRecordKind : uint8_t { Module, GraphicsPipeline, TessellationLayout, TableModule, NativeGraphicsPipeline };
+
+struct DecodedStoreRecord {
+	StoreRecordKind                   kind         = StoreRecordKind::Module;
+	uint64_t                          checksum     = 0;
+	ShaderProgramKey                  key;
+	ShaderRecompiler::IR::ResourcePlan plan;
+	bool                              plan_loaded  = false;
+	ShaderModule                      module;
+	std::vector<uint32_t>             spirv;
+	std::vector<uint32_t>             plain_spirv;
+	uint32_t                          table_cursor = 0;
+	GraphicsPipelineKey               pipeline {};
+	uint64_t                          layout_key   = 0;
+	ShaderTessellationInputInfo       layout;
+};
+
+[[nodiscard]] bool ReadStoreHeaderStamp(std::span<const uint8_t> bytes, uint64_t& stamp);
+[[nodiscard]] bool FormatStoreHeaderDiff(std::span<const uint8_t> stored_header,
+                                         std::span<const uint8_t> expected_header, std::string& diff);
+[[nodiscard]] bool EncodeStoreFrame(std::span<const uint8_t> record, std::vector<uint8_t>& framed,
+                                    uint64_t* checksum = nullptr);
+[[nodiscard]] bool NextStoreFrame(std::span<const uint8_t> bytes, std::span<const uint8_t>& frame,
+                                  uint64_t* checksum = nullptr);
+[[nodiscard]] bool EncodePipelineRecord(const GraphicsPipelineKey& key, bool native, std::vector<uint8_t>& record);
+[[nodiscard]] bool EncodeLayoutRecord(uint64_t key, const ShaderTessellationInputInfo& layout,
+                                      std::vector<uint8_t>& record);
+[[nodiscard]] bool EncodeStoreModuleMeta(const ShaderProgramKey& key, const ShaderModule& module,
+                                         std::span<const uint8_t> plan_bytes, std::vector<uint8_t>& meta);
+[[nodiscard]] bool DecodeStoreModuleMeta(std::span<const uint8_t> meta, bool load_plan, ShaderProgramKey& key,
+                                         ShaderModule& module, ShaderRecompiler::IR::ResourcePlan& plan,
+                                         bool& plan_loaded);
 [[nodiscard]] bool EncodeModuleRecord(ShaderType stage, uint64_t hash, uint32_t user_data_count,
                                       const std::vector<uint32_t>&              static_state,
                                       const ShaderRecompiler::IR::ResourcePlan& plan,
                                       const ShaderModule& module, const std::vector<uint32_t>& spirv,
                                       const std::vector<uint32_t>& plain_spirv,
                                       std::vector<uint8_t>&        record);
+[[nodiscard]] bool EncodeTableModuleRecord(const ShaderProgramKey& key, uint32_t cursor, const ShaderModule& module,
+                                           const std::vector<uint32_t>& spirv,
+                                           const std::vector<uint32_t>& plain_spirv,
+                                           std::vector<uint8_t>&        record);
+void AddGraphicsLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
+                               const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                               vk::ShaderStageFlagBits stage, bool native_bindings);
 [[nodiscard]] bool DecodeStoredSpirv(std::span<const uint8_t> frame, uint64_t checksum, bool plain,
                                      std::vector<uint32_t>& spirv);
+[[nodiscard]] bool DecodeStoreRawRecord(std::span<const uint8_t> raw, DecodedStoreRecord& record,
+                                        std::vector<uint8_t>* plan_bytes = nullptr, bool load_plan = true);
+[[nodiscard]] bool DecodeStoreRecord(std::span<const uint8_t> frame, DecodedStoreRecord& record,
+                                     std::vector<uint8_t>* plan_bytes = nullptr);
 
 #if defined(ANYPS5_KYTY)
 [[nodiscard]] std::vector<uint8_t> ComputeShaderStoreHeader(const GraphicContext& graphics);

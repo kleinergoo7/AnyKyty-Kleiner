@@ -23,12 +23,13 @@ public:
 
 	[[nodiscard]] vk::DescriptorSet Commit(vk::DescriptorSetLayout layout);
 	[[nodiscard]] vk::DescriptorSet CommitPersistent(vk::DescriptorSetLayout layout);
-	[[nodiscard]] vk::DescriptorSet CommitRuntimeTable(uint32_t descriptors);
+	[[nodiscard]] vk::DescriptorSet CommitRuntimeTable(uint32_t descriptors, bool under_pressure = false);
 	[[nodiscard]] vk::DescriptorSet CommitPersistentRuntimeTable(uint32_t descriptors);
 	[[nodiscard]] uint64_t          RuntimeTablePoolGeneration() const { return m_table_generation; }
 	[[nodiscard]] uint64_t          LayoutDescriptors(vk::DescriptorSetLayout layout);
 	void ReleasePersistent(vk::DescriptorSet set);
 	void TrimCompletedPools();
+	[[nodiscard]] uint64_t PendingOneShotSampledImagesUnderPressure();
 
 	static void RegisterLayout(vk::DescriptorSetLayout                         layout,
 	                           std::span<const vk::DescriptorSetLayoutBinding> bindings);
@@ -40,6 +41,7 @@ public:
 	static constexpr uint64_t SpareIdleTrims        = 120;
 
 private:
+	friend struct DescriptorPoolOversizeTestAccess;
 	friend struct VramBudgetTestAccess;
 	friend struct RuntimeTablePoolsTestAccess;
 
@@ -56,14 +58,33 @@ private:
 		uint64_t                            retired_trim = 0;
 	};
 
+	struct OneShotAllocation {
+		vk::DescriptorSet set;
+		vk::Result        result;
+		const char*       operation;
+	};
+	struct OneShotPool {
+		vk::DescriptorPool pool;
+		uint32_t           sampled_images = 0;
+	};
+
 	[[nodiscard]] bool Allocate(vk::DescriptorSetLayout layout, Batch& batch);
+	[[nodiscard]] vk::DescriptorSet AllocateOneShot(vk::DescriptorSetLayout layout, vk::Result previous_result);
+	[[nodiscard]] vk::DescriptorSet AllocateOneShot(vk::DescriptorSetLayout layout,
+	                                               std::span<const vk::DescriptorPoolSize> sizes,
+	                                               const void* next, vk::Result previous_result);
+	[[nodiscard]] OneShotAllocation TryAllocateOneShot(vk::DescriptorSetLayout layout,
+	                                                   std::span<const vk::DescriptorPoolSize> sizes, const void* next);
+	[[nodiscard]] size_t ReclaimCompletedOneShotPools();
 	[[nodiscard]] const std::vector<vk::DescriptorPoolSize>&
 	     LayoutSizes(vk::DescriptorSetLayout layout);
 	void CreateDescriptorPool(std::span<const vk::DescriptorPoolSize> sizes);
 	void UsePool(Pool pool);
 	void RetireCurrentPool();
+	[[nodiscard]] size_t ReclaimCompletedPools();
+	[[nodiscard]] size_t ReclaimOneShotUnderPressure();
 	void CreateRuntimeTableLayout();
-	void NextRuntimeTablePool(uint32_t descriptors);
+	[[nodiscard]] vk::Result NextRuntimeTablePool(uint32_t descriptors);
 
 	struct TablePool {
 		vk::DescriptorPool pool        = nullptr;
@@ -76,6 +97,9 @@ private:
 	std::vector<vk::DescriptorPoolSize>                m_free;
 	uint32_t                                           m_free_sets = 0;
 	std::deque<std::pair<Pool, uint64_t>>              m_pending_pools;
+	std::deque<std::pair<OneShotPool, uint64_t>>        m_one_shot_pools;
+	uint64_t                                           m_one_shot_sampled_images = 0;
+	bool                                               m_one_shot_pressure = false;
 	uint64_t                                           m_trims = 0;
 	std::unordered_map<vk::DescriptorSet, vk::DescriptorPool> m_persistent_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Batch> m_sets;

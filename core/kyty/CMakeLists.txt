@@ -165,7 +165,6 @@ set(kytyPipelineDir "${KYTY_DIR}/graphics/host_gpu/renderer/pipeline")
 set(kytyStorePipelineSources
     pipelineLinkedStore.h
     pipelineProgramHash.cpp
-    pipelineSerialization.cpp
     pipelineShaderModule.cpp
     pipelineShaderOptions.h
     pipelineStoreFormat.h
@@ -174,6 +173,8 @@ set(kytyStorePipelineSources
 list(TRANSFORM kytyStorePipelineSources PREPEND "${kytyPipelineDir}/")
 file(GLOB_RECURSE KYTY_SHADER_STORE_SOURCES CONFIGURE_DEPENDS
     "${KYTY_DIR}/graphics/shader/*.cpp" "${KYTY_DIR}/graphics/shader/*.h" "${KYTY_DIR}/graphics/shader/*.inc")
+list(REMOVE_ITEM KYTY_SHADER_STORE_SOURCES
+    "${KYTY_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp")
 list(APPEND KYTY_SHADER_STORE_SOURCES ${kytyStorePipelineSources}
     "${KYTY_DIR}/graphics/guest_gpu/gpu_defs.h" "${KYTY_DIR}/graphics/guest_gpu/gpu_format.cpp"
     "${KYTY_DIR}/graphics/guest_gpu/gpu_format.h" "${KYTY_DIR}/graphics/host_gpu/renderer/renderTargetLimits.h")

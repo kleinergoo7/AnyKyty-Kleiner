@@ -29,7 +29,7 @@ public:
 	void                  ProcessFaultBuffer();
 	bool                  ProcessHackMarkBuffer() { return ProcessHackMarks(); }
 	void                  ProcessWriteBuffer(PagesHandler&& handler);
-	void                  ProcessUseBuffer(PagesHandler&& handler);
+	bool                  ProcessUseBuffer(PagesHandler&& handler, bool before_eviction);
 
 private:
 	struct Reader {
@@ -41,7 +41,7 @@ private:
 		uint32_t                              current = 0;
 	};
 
-	void Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&& handler);
+	bool Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&& handler, bool before_eviction = false);
 	bool ProcessHackMarks();
 
 	GraphicContext&         m_graphics;

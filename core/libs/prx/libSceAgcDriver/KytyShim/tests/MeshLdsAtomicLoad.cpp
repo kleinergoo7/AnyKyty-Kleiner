@@ -1,3 +1,4 @@
+#include "TestVulkanDevice.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 
@@ -256,7 +257,8 @@ int DrawMeshLdsAtomicLoad() {
 	bool               has_amd_shader_info = false;
 	bool               skipped_llvmpipe    = false;
 	std::string        llvmpipe_info;
-	for (const auto candidate: Checked(instance.enumeratePhysicalDevices(), "device enumeration")) {
+	for (const auto candidate: KytyShimTests::SelectPhysicalDevicesForFixture(
+	         Checked(instance.enumeratePhysicalDevices(), "device enumeration"))) {
 		const auto extensions = Checked(candidate.enumerateDeviceExtensionProperties(nullptr),
 		                                "device extension enumeration");
 		const auto has_ext    = [&](const char* ext) {

@@ -760,6 +760,10 @@ bool PageManager::HasHotPages() const noexcept {
 	return m_impl->hot_any.load(std::memory_order_acquire);
 }
 
+uint64_t PageManager::HotPromotionCount() const noexcept {
+	return m_impl->hot_promoted.load(std::memory_order_acquire);
+}
+
 void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
 	auto& impl = *m_impl;
 	if (!impl.hot_any.load(std::memory_order_acquire) || size == 0 || vaddr > UINT64_MAX - size) return;

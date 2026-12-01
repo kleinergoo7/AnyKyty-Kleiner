@@ -1,4 +1,5 @@
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/pipelineInputAudit.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -217,6 +218,51 @@ uint32_t ChildFor(const IR::ResourceSpecialization& specialization, const IR::Re
 
 bool SameTexture(const IR::DescriptorValue& value, const Texture& texture) {
 	return std::equal(texture.begin(), texture.end(), value.dwords.begin());
+}
+
+void ReadyModuleGuards(const IR::ResourcePlan& plan, const IR::ResourceSpecialization& widened,
+                       const Texture& a, const Texture& c) {
+	std::array<uint32_t, 16> user_data {};
+	const auto live = Materialize(plan, {a, c}, 0, 3, &user_data);
+	Check(live.ok, "the guarded dispatch materializes");
+	if (!live.ok) return;
+	const IR::SrtRuntime runtime {.user_data = user_data, .read_specialization_memory = ReadMemory};
+	constexpr uint32_t cursor = 4u;
+	const auto start = IR::PushData::StartFor(cursor, 0u);
+	std::array<IR::ComputeModuleState, 1> modules {{{.specialization = &widened, .push_start = start}}};
+	int ready_queries = 0;
+	const IR::ComputeModuleProbe probe {.built = [&](size_t index) { return modules[index].built; },
+	                                    .pipeline_ready = [&](size_t index) {
+		                                    ++ready_queries;
+		                                    return modules[index].pipeline_ready;
+	                                    }};
+	const auto serve = [&](bool calls = false) {
+		auto resources = live.snapshot;
+		ready_queries = 0;
+		const auto choice = IR::ServeComputeDispatch(plan, modules, SIZE_MAX, SIZE_MAX, calls, resources,
+		                                             live.specialization, runtime, cursor, &probe);
+		if (choice.index != SIZE_MAX) {
+			const auto child = ChildFor(widened, resources, 1u);
+			Check(child != 0u && child < resources.images.size() && SameTexture(resources.images[child], c),
+			      "ready reuse binds the Uint descriptor to the widened module's slot");
+		}
+		return choice.index;
+	};
+	Check(serve() == 0u && ready_queries == 1, "an absent exact variant reuses the ready compatible module");
+	modules[0].built = false;
+	Check(serve() == SIZE_MAX && ready_queries == 0, "an unbuilt module is rejected before pipeline lookup");
+	modules[0].built = true;
+	modules[0].push_start = start + 1u;
+	Check(serve() == SIZE_MAX && ready_queries == 0, "a wrong push layout is rejected before pipeline lookup");
+	modules[0].push_start = start;
+	modules[0].shared = true;
+	Check(serve() == SIZE_MAX && ready_queries == 0, "a shared module is excluded from compatible reuse");
+	modules[0].shared = false;
+	modules[0].pipeline_ready = false;
+	Check(serve() == SIZE_MAX && ready_queries == 1, "an unfinished pipeline is queried only once per dispatch");
+	modules[0].pipeline_ready = true;
+	Check(serve(true) == SIZE_MAX && ready_queries == 0, "a shader with calls cannot use compatible reuse");
+	Check(serve() == 0u && ready_queries == 1, "rejected dispatches do not poison a later ready reuse");
 }
 
 struct TestImageHeap final: IR::ImageHeapSource {
@@ -590,6 +636,20 @@ void Generic(bool on) {
 	      "a Float candidate never runs on Uint candidates");
 
 	IR::ResourceSpecialization                         widened;
+	if (!on) {
+		uint32_t readiness = 0;
+		const std::array modules {IR::ComputeModuleState {.specialization = &mixed.specialization}};
+		const IR::ComputeModuleProbe probe {
+		    .built = [&](size_t) { ++readiness; return true; },
+		    .pipeline_ready = [&](size_t) { ++readiness; return true; }};
+		auto snapshot = mixed.snapshot;
+		const auto choice = IR::ServeComputeDispatch(plan, modules, SIZE_MAX, SIZE_MAX, false, snapshot,
+		                                             mixed.specialization, IR::SrtRuntime {}, 0u, &probe);
+		Check(choice.index == SIZE_MAX && choice.align.step == IR::ServeRefusal::Step::Disabled &&
+		          choice.rebind.step == IR::ServeRefusal::Step::Disabled,
+		      "disabled compute variants reject a ready compatible module");
+		Check(readiness == 0u, "disabled compute variants never probe module readiness");
+	}
 	const std::array<const IR::ResourceSpecialization*, 1> known {&floats.specialization};
 	const bool widens = IR::WidenSpecialization(plan, mixed.snapshot, mixed.specialization, known, widened);
 	Check(widens == on, "a new shape widens over the known one");
@@ -623,6 +683,7 @@ void Generic(bool on) {
 	Check(IR::AlignResources(plan, plain.snapshot, plain.specialization, widened, nullptr),
 	      "the widened module serves the plain shape");
 	LazyReadiness(plan, floats.specialization, widened, a, c, on);
+	ReadyModuleGuards(plan, widened, a, c);
 	FallbackFirstOnlyBeyondArms(plan, floats.specialization, on);
 }
 
@@ -670,7 +731,57 @@ void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::R
 
 }
 
+static void CheckPipelineInputFingerprints() {
+	using namespace PipelineInputAudit;
+	VkDescriptorSetLayoutBinding binding {0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+	VkDescriptorSetLayoutCreateInfo set {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+	set.bindingCount = 1;
+	set.pBindings = &binding;
+	const auto original = DescriptorLayout(set);
+	const auto copy = binding;
+	set.pBindings = &copy;
+	Check(original && original == DescriptorLayout(set), "layout audit ignores host addresses");
+	set.pBindings = &binding;
+	binding.descriptorCount = 2;
+	Check(original != DescriptorLayout(set), "layout audit detects descriptor count changes");
+	binding = copy;
+	VkDescriptorBindingFlags flag = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+	VkDescriptorSetLayoutBindingFlagsCreateInfo flags {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
+	flags.bindingCount = 1;
+	flags.pBindingFlags = &flag;
+	set.pNext = &flags;
+	Check(original != DescriptorLayout(set), "layout audit includes binding flags");
+	VkBaseInStructure unknown {VK_STRUCTURE_TYPE_APPLICATION_INFO, nullptr};
+	set.pNext = &unknown;
+	Check(!DescriptorLayout(set), "unknown layout extensions are not equal to known inputs");
+	VkPushConstantRange range {VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+	VkDescriptorSetLayout fake_set = VK_NULL_HANDLE;
+	VkPipelineLayoutCreateInfo layout {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+	layout.setLayoutCount = 1;
+	layout.pSetLayouts = &fake_set;
+	layout.pushConstantRangeCount = 1;
+	layout.pPushConstantRanges = &range;
+	const auto lookup = [&](VkDescriptorSetLayout) { return original; };
+	const auto layout_hash = Layout(layout, lookup);
+	range.size = 32;
+	Check(layout_hash && layout_hash != Layout(layout, lookup), "layout audit includes push constant ranges");
+	Check(!Layout(layout, [](VkDescriptorSetLayout) { return std::optional<uint64_t> {}; }),
+	      "an untracked descriptor layout stays unknown");
+	uint32_t data = 64;
+	VkSpecializationMapEntry entry {0, 0, sizeof(data)};
+	VkSpecializationInfo spec {1, &entry, sizeof(data), &data};
+	const auto spec_hash = Specialization(&spec);
+	data = 32;
+	Check(spec_hash && spec_hash != Specialization(&spec), "specialization audit includes values");
+	data = 64;
+	entry.constantID = 1;
+	Check(spec_hash != Specialization(&spec), "specialization audit includes constant IDs");
+	entry.offset = sizeof(data);
+	Check(!Specialization(&spec), "invalid specialization ranges are rejected");
+}
+
 int main() {
+	CheckPipelineInputFingerprints();
 	const char* setting = std::getenv("KYTY_GENERIC_COMPUTE_VARIANT");
 	const bool  on      = setting == nullptr || std::strcmp(setting, "0") != 0;
 	IR::SetComputeIndirectFloors(256, 8);
