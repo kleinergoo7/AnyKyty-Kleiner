@@ -402,9 +402,13 @@ struct PipelineCache::ManifestState {
 		available.notify_all();
 	}
 
-	[[nodiscard]] std::optional<size_t> NextCompile() const {
+	[[nodiscard]] std::optional<size_t> NextWantedCompile() const {
 		const bool any_wanted = graphics_promotion.WantedCount() + compute_promotion.WantedCount() != 0;
-		return compile_queue.Next(any_wanted, [](const DeferredCompile& job) { return job.wanted && job.wanted(); });
+		return compile_queue.NextWanted(any_wanted, [](const DeferredCompile& job) { return job.wanted && job.wanted(); });
+	}
+
+	[[nodiscard]] std::optional<size_t> NextBackgroundCompile() const {
+		return compile_queue.NextBackground();
 	}
 
 	std::optional<ManifestStartupWait> startup_wait;
@@ -3746,7 +3750,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			if (!state.available.wait(lock, stop, [&] {
 				    if (state.admission_closed) return true;
 				    translate   = false;
-				    compile_job = state.NextCompile();
+				    compile_job = state.NextWantedCompile();
 				    if (compile_job) return true;
 				    if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
 					    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
@@ -3764,13 +3768,16 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				    };
 				    restore_job = restore_eligible(false);
 				    if (restore_job != m_restore_jobs.end()) return true;
-				    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(), prefer_large);
 				    pipeline_job = eligible(state.pipeline_jobs, [&](auto job) {
 					    return small_stages(state.PipelineStages(state.warm_pipelines[job]));
 				    });
-				    if (module_job != state.module_jobs.end() || pipeline_job != state.pipeline_jobs.end()) return true;
+				    if (pipeline_job != state.pipeline_jobs.end()) return true;
 				    restore_job = restore_eligible(true);
-				    return restore_job != m_restore_jobs.end();
+				    if (restore_job != m_restore_jobs.end()) return true;
+				    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(), prefer_large);
+				    if (module_job != state.module_jobs.end()) return true;
+				    compile_job = state.NextBackgroundCompile();
+				    return compile_job.has_value();
 			    }) || stop.stop_requested() || state.admission_closed) {
 				compile_job = state.compile_queue.Front();
 				if (!compile_job) return;
@@ -4108,10 +4115,7 @@ void PipelineCache::ChooseStageLibraryKeys() {
 	auto&                            state = *m_manifest;
 	std::vector<GraphicsPipelineKey> recorded;
 	for (const auto& pipeline: state.warm_pipelines) {
-		const bool generic = std::ranges::any_of(pipeline.stages, [&](uint32_t stage) {
-			return stage < state.warm_modules.size() && state.warm_modules[stage].generic_graphics;
-		});
-		if (generic && pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage) {
+		if (pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage) {
 			recorded.push_back(pipeline.key);
 		}
 	}
@@ -4119,11 +4123,7 @@ void PipelineCache::ChooseStageLibraryKeys() {
 		if (job.compute || job.library || job.stages[1] != nullptr || job.key.static_params.patch_control_points != 0) {
 			continue;
 		}
-		if (std::ranges::any_of(job.stages, [](const ShaderModule* stage) {
-			    return stage != nullptr && stage->info.bindings.generic_graphics;
-		    })) {
-			recorded.push_back(job.key);
-		}
+		recorded.push_back(job.key);
 	}
 	auto states           = ChooseStageLibraryStates(recorded);
 	m_stage_raster_keys   = std::move(states.pre_rasterization);
