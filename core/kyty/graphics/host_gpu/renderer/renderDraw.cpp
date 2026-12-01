@@ -1011,6 +1011,7 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 #endif
 	m_draw_resource_key =
 	    shaders_resolved && !resolved->programs.refreshed_words ? resolved->resource_key : 0;
+	m_resolved_programs = shaders_resolved ? &resolved->programs : nullptr;
 	if (shaders_resolved) {
 		return resolved->storage.state;
 	}
@@ -1858,6 +1859,22 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 #if defined(ANYPS5_KYTY)
 	if (prefer_generic) PipelineCache::NoteGenericServe(GenericServe::Served);
 #endif
+	auto* const resolved_programs = std::exchange(m_resolved_programs, nullptr);
+	if (shaders_resolved && resolved_programs != nullptr &&
+	    !resolved_programs->AcquireDeferredHeap(m_context.GetImageHeap())) {
+		const auto topology = state.topology;
+		const auto restart  = state.primitive_restart_enable;
+		const auto offsets  = state.indirect_offsets;
+		const bool indirect = state.indirect_draw;
+		ResetDrawRenderState(state, state.VertexStages().size() == 3);
+		state.topology                 = topology;
+		state.primitive_restart_enable = restart;
+		state.indirect_offsets         = offsets;
+		state.indirect_draw            = indirect;
+		m_draw_resource_key            = 0;
+		m_execute_cause                = ExecuteCause::Revalidation;
+		shaders_resolved               = false;
+	}
 	if (!shaders_resolved) {
 		const auto begin = Common::SteadyNs();
 		Common::SkipLog::Request(0);

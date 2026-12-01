@@ -861,6 +861,7 @@ private:
 	                                                                                nullptr};
 	std::unique_ptr<ResolvedDraw, void (*)(ResolvedDraw*)> m_translate_scratch {nullptr, nullptr};
 	ResolvedDraw*                                                  m_resolved_draw = nullptr;
+	ProgramResolution*                                             m_resolved_programs = nullptr;
 	[[nodiscard]] ExecuteCause MissingAheadCause() const noexcept;
 	[[nodiscard]] bool         RevalidateAhead(ResolvedDraw& resolved, bool dispatch);
 	const ShaderModule* ResolveComputeHere(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& input_info);
