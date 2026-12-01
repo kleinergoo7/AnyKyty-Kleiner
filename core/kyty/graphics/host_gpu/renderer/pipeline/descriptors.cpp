@@ -1765,7 +1765,7 @@ static bool ImageReadReady(const Image& image, const TextureBinding& texture) {
 }
 
 static bool TableImageReady(const Image& image, const TextureBinding& texture) {
-	return !image.binding.is_bound && !image.binding.is_target && !image.binding.force_general &&
+	return !image.binding.is_target && !image.binding.shader_write && !image.binding.force_general &&
 	       texture.desc.type != TextureCache::BindingType::Storage && ImageReadReady(image, texture);
 }
 
@@ -2270,6 +2270,11 @@ void RenderExecutor::RebindReusedTables(PreparedBindings& prepared) {
 	for (const auto ref: m_bound_images) {
 		const auto id = ref.id;
 		if (!id) {
+			continue;
+		}
+		const auto* image = ref.Get(texture_cache.m_slot_images);
+		if (image != nullptr && !image->binding.is_target && !image->binding.shader_write &&
+		    !image->binding.force_general && !image->binding.needs_rebind) {
 			continue;
 		}
 		if (id.index >= m_bound_image_marks.size()) {
