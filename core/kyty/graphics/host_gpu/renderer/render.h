@@ -412,6 +412,33 @@ private:
 		uint64_t candidates   = 0;
 		uint64_t full_scans   = 0;
 		uint64_t resets       = 0;
+		uint64_t ring_reused_inflight = 0;
+		uint64_t ring_reused_clean    = 0;
+		uint64_t ring_patched         = 0;
+		uint64_t ring_log_expired     = 0;
+		uint64_t ring_cold_alloc      = 0;
+		uint64_t ring_evicted         = 0;
+		uint64_t ring_transient       = 0;
+		uint64_t copy_descriptors     = 0;
+		uint64_t cand_pending         = 0;
+		uint64_t cand_untracked       = 0;
+		uint64_t cand_img_journal     = 0;
+		uint64_t cand_elem_journal    = 0;
+		uint64_t cand_bound           = 0;
+		uint64_t pending_depth        = 0;
+		uint64_t pending_storage      = 0;
+		uint64_t pending_target       = 0;
+		uint64_t pending_view         = 0;
+		uint64_t pending_layout       = 0;
+		uint64_t pending_other        = 0;
+		uint64_t pending_rebind_dc    = 0;
+		uint64_t pending_rebind_sc    = 0;
+		uint64_t pending_rebind_di    = 0;
+		uint64_t pending_rebind_sp    = 0;
+		uint64_t pending_view_htile   = 0;
+		uint64_t pending_view_unreg   = 0;
+		uint64_t pending_view_dirty   = 0;
+		uint64_t pending_view_state   = 0;
 		uint64_t window_ns    = 0;
 		bool     idle_logged  = false;
 	};
@@ -507,12 +534,16 @@ private:
 		struct RingSet {
 			vk::DescriptorSet       set;
 			vk::DescriptorSetLayout layout;
-			uint64_t                signature = 0;
-			uint64_t                placement = 0;
-			uint64_t                tick    = 0;
-			uint64_t                version = 0;
-			uint64_t                descriptors = 0;
+			uint64_t                signature         = 0;
+			uint64_t                placement         = 0;
+			uint64_t                tick              = 0;
+			uint64_t                version           = 0;
+			uint64_t                descriptors       = 0;
+			uint64_t                non_table_hash    = 0;
+			uint64_t                last_used_prepare = 0;
+			std::vector<uint8_t>    non_table_bytes;
 		};
+		enum class RingOutcome : uint8_t { MatchedFree, ColdAlloc, Evicted, TransientFallback };
 		std::vector<RingSet>                 ring;
 		uint64_t                             slot_version   = 1;
 		uint64_t                             slot_log_floor = 1;
@@ -521,7 +552,10 @@ private:
 	};
 	static void TrackTableElement(TableBindingState& state, uint32_t element);
 	[[nodiscard]] TableBindingState::RingSet* AcquireTableRingSet(TableBindingState& state, vk::DescriptorSetLayout layout,
-	                                                              uint64_t signature, uint64_t placement);
+	                                                              uint64_t signature, uint64_t placement,
+	                                                              TableBindingState::RingOutcome* outcome = nullptr);
+	void ReclaimIdleRingBytes(const TableBindingState* current_state, uint64_t current_signature,
+	                          uint64_t current_placement, size_t target_bytes);
 	std::vector<TableResolution*> m_fixed_resolutions;
 	[[nodiscard]] uint64_t FixedTableKey(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot);
@@ -545,6 +579,8 @@ private:
 	std::vector<uint32_t> m_table_ring_slots;
 	std::vector<uint64_t> m_table_ring_seen;
 	uint64_t              m_table_ring_stamp = 0;
+	std::vector<uint8_t>  m_table_non_table_bytes;
+	std::vector<std::pair<uint64_t, uint32_t>> m_table_log_compact;
 	void PatchTableSlots(const ShaderRecompiler::IR::CompiledShaderInfo& program,
 	                     const ShaderRecompiler::IR::ResourceSnapshot&   snapshot,
 	                     TableBindingState& state, PreparedBindings& prepared, uint64_t stamp);
@@ -882,6 +918,7 @@ private:
 	std::vector<uint8_t>                               m_table_flags;
 	std::vector<uint32_t>                              m_table_element_versions;
 	std::unique_ptr<TableElementJournal>               m_table_element_journal = std::make_unique<TableElementJournal>();
+	TableWatch::CollectScratch                         m_table_watch_scratch;
 	std::vector<uint32_t>                              m_bound_image_indices;
 	std::vector<uint32_t>                              m_table_patch_indices;
 	std::vector<uint32_t>                              m_free_table_element_versions;
