@@ -40,27 +40,6 @@ bool WarmUpSharedCache(const GraphicContext& graphics) {
 }
 #endif
 
-ShaderStoreWriter::ShaderStoreWriter() {
-	m_thread = std::jthread([this](std::stop_token stop) {
-		std::unique_lock lock(m_mutex);
-		while (m_ready.wait(lock, stop, [this] { return !m_jobs.empty(); })) {
-			const auto job = std::move(m_jobs.front());
-			m_jobs.pop();
-			lock.unlock();
-			job();
-			lock.lock();
-		}
-	});
-}
-
-void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
-	{
-		std::scoped_lock lock(m_mutex);
-		m_jobs.push(std::move(job));
-	}
-	m_ready.notify_one();
-}
-
 void PipelineCache::CollectDeferredWalkers() {
 	m_deferred_walkers.clear();
 	for (const auto& program: m_program_cache | std::views::values) {
@@ -158,6 +137,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	}
 	if (!read_failed) {
 		m_store.Open(store_path, header, kept);
+		if (kept > 0) m_store.SeedSeenPrograms(RestoredProgramKeys());
 	}
 	WarmUpNativePipelines();
 	const auto modules = MapModules();

@@ -403,20 +403,24 @@ struct DrawRenderState {
 class ShaderStoreWriter {
 public:
 	ShaderStoreWriter();
+	~ShaderStoreWriter();
 	void Open(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t kept);
 	explicit operator bool() const { return !m_file.IsInvalid(); }
+	void SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys);
 	void Append(std::vector<uint8_t>&& record);
 	void Post(Common::UniqueFunction<void>&& job);
-	void Finish() { m_thread = {}; }
+	void Finish();
 
 private:
 	friend struct PipelineCacheTestAccess;
+	struct IndexState;
 
 	Common::File                             m_file;
 	std::mutex                               m_mutex;
 	std::condition_variable_any              m_ready;
 	std::queue<Common::UniqueFunction<void>> m_jobs;
-	std::jthread m_thread;
+	std::jthread                             m_thread;
+	std::unique_ptr<IndexState>              m_index;
 };
 
 class PrecompileMean {
@@ -1134,6 +1138,7 @@ private:
 	size_t RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header);
 	size_t RestoreShaderStore(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t stamp,
 	                          bool& used_index, bool& read_failed, std::string& mismatch_reason);
+	std::vector<ProgramKey> RestoredProgramKeys();
 	std::shared_ptr<const StoreFile> m_store_file;
 	struct StoreRecord;
 	bool ReadRecord(std::span<const uint8_t> frame, uint64_t offset, StoreRecord& record) const;
@@ -1318,6 +1323,9 @@ void DescribeDriverPipelineCreation(std::string& report);
                                       const ShaderModule& module, const std::vector<uint32_t>& spirv,
                                       const std::vector<uint32_t>& plain_spirv,
                                       std::vector<uint8_t>&        record);
+void AddGraphicsLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
+                               const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                               vk::ShaderStageFlagBits stage, bool native_bindings);
 [[nodiscard]] bool DecodeStoredSpirv(std::span<const uint8_t> frame, uint64_t checksum, bool plain,
                                      std::vector<uint32_t>& spirv);
 

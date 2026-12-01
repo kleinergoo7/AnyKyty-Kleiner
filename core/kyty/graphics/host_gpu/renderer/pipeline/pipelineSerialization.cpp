@@ -17,7 +17,9 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
+#include <ranges>
 #include <system_error>
+#include <unordered_set>
 #include <xxhash.h>
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/renderer/pipeline/pipelineLinkedStore.h"
@@ -162,35 +164,6 @@ std::filesystem::path SelectShaderStorePath(const std::filesystem::path& path, s
 	                                        Common::PathToString(path.extension())));
 }
 
-void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const uint8_t> header,
-                             uint64_t kept) {
-	Common::File::CreateDirectories(path.parent_path());
-	if (kept == 0) {
-		if (m_file.Create(path)) {
-			m_file.Write(header.data(), static_cast<uint32_t>(header.size()));
-		}
-	} else if (m_file.Open(path, Common::File::Mode::ReadWrite)) {
-		m_file.Truncate(kept);
-		m_file.Seek(kept);
-	}
-}
-
-void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
-	MemoryTelemetry::PipelineBytes queued(record.capacity());
-	Post([this, record = std::move(record), queued = std::move(queued)] {
-		std::vector<uint8_t> bytes(sizeof(Frame) + ZSTD_compressBound(record.size()));
-		MemoryTelemetry::PipelineBytes compressed(bytes.capacity());
-		const auto size = ZSTD_compress(bytes.data() + sizeof(Frame), bytes.size() - sizeof(Frame),
-		                                record.data(), record.size(), 3);
-		EXIT_IF(ZSTD_isError(size));
-		const Frame frame {.compressed_size = static_cast<uint32_t>(size),
-		                   .raw_size        = static_cast<uint32_t>(record.size()),
-		                   .checksum        = XXH3_64bits(bytes.data() + sizeof(Frame), size)};
-		std::memcpy(bytes.data(), &frame, sizeof(frame));
-		m_file.Write(bytes.data(), static_cast<uint32_t>(sizeof(Frame) + size));
-	});
-}
-
 struct PipelineCache::StoreRecord {
 	Record                             type = Record::Module;
 	ProgramKey                         key;
@@ -278,65 +251,88 @@ bool ComputeStoreTailChecksum(const StoreFile& store_file, uint64_t kept_bytes, 
 	return true;
 }
 
-void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFile& store_file, uint64_t kept_bytes,
-                         std::span<const uint8_t> header, std::span<const StoreIndexEntry> entries) {
+struct SeenProgramHash {
+	size_t operator()(const ShaderProgramKey& key) const { return key.hash; }
+};
+
+using SeenProgramSet = std::unordered_set<ShaderProgramKey, SeenProgramHash>;
+
+void MakeModuleIndexEntry(const ShaderProgramKey& key, const ShaderModule& module,
+                          const std::vector<uint8_t>& plan_bytes, bool include_plan, uint64_t frame_offset,
+                          uint32_t frame_size, uint64_t frame_checksum, uint32_t plain_spirv_words,
+                          StoreIndexEntry& out) {
+	out.type              = Record::Module;
+	out.has_plan          = include_plan;
+	out.frame_offset      = frame_offset;
+	out.frame_size        = frame_size;
+	out.frame_checksum    = frame_checksum;
+	out.spirv_words       = module.spirv_words;
+	out.plain_spirv_words = plain_spirv_words;
+	out.mesh_shared_bytes = module.mesh_shared_bytes;
+	Writer                      meta;
+	const std::vector<uint32_t> empty_spirv;
+	const std::vector<uint8_t>  empty_plan;
+	auto                        meta_key    = key;
+	auto                        meta_module = module;
+	const auto&                 plan        = include_plan ? plan_bytes : empty_plan;
+	IoStoreModule(meta, meta_key, meta_module, plan, empty_spirv, empty_spirv);
+	out.module_meta = std::move(meta.bytes);
+}
+
+bool CompressIndexChunk(std::span<const StoreIndexEntry> entries, StoreIndexChunkDesc& desc,
+                        std::vector<uint8_t>& compressed) {
+	Writer payload;
+	for (const auto& entry: entries) {
+		IoAll(payload, entry.type);
+		switch (entry.type) {
+			case Record::Module:
+				IoAll(payload, entry.has_plan, entry.frame_offset, entry.frame_size, entry.frame_checksum,
+				      entry.spirv_words, entry.plain_spirv_words, entry.mesh_shared_bytes, entry.module_meta);
+				break;
+			case Record::TableModule:
+				IoAll(payload, entry.frame_offset, entry.frame_size);
+				break;
+			case Record::GraphicsPipeline:
+			case Record::NativeGraphicsPipeline:
+				payload.Raw(&entry.pipeline, sizeof(entry.pipeline));
+				break;
+			case Record::TessellationLayout:
+				IoAll(payload, entry.layout_key, entry.layout);
+				break;
+		}
+	}
+	compressed.resize(ZSTD_compressBound(payload.bytes.size()));
+	const auto compressed_size =
+	    ZSTD_compress(compressed.data(), compressed.size(), payload.bytes.data(), payload.bytes.size(), 1);
+	if (ZSTD_isError(compressed_size)) return false;
+	compressed.resize(compressed_size);
+	desc = {.entry_count     = static_cast<uint32_t>(entries.size()),
+	        .compressed_size = static_cast<uint32_t>(compressed.size()),
+	        .raw_size        = static_cast<uint32_t>(payload.bytes.size()),
+	        .checksum        = XXH3_64bits(compressed.data(), compressed.size())};
+	return true;
+}
+
+void WriteStoreIndexChunks(const std::filesystem::path& store_path, const StoreFile& store_file, uint64_t kept_bytes,
+                           std::span<const uint8_t> header, std::span<const StoreIndexChunkDesc> descs,
+                           std::span<const std::span<const uint8_t>> chunks) {
 	uint64_t tail_checksum = 0;
 	if (!ComputeStoreTailChecksum(store_file, kept_bytes, tail_checksum)) return;
-	const size_t chunk_count = (entries.size() + IndexChunkEntries - 1) / IndexChunkEntries;
-	std::vector<StoreIndexChunkDesc>  descs(chunk_count);
-	std::vector<std::vector<uint8_t>> chunks(chunk_count);
-	std::vector<uint8_t>              chunk_ok(chunk_count, 0);
-	const auto                        threads = Common::ParallelThreads();
-	Common::ParallelFor(chunk_count, [&](size_t c) {
-		const size_t begin = c * IndexChunkEntries;
-		const size_t end   = std::min(begin + IndexChunkEntries, entries.size());
-		Writer       payload;
-		for (size_t i = begin; i < end; ++i) {
-			const auto& entry = entries[i];
-			IoAll(payload, entry.type);
-			switch (entry.type) {
-				case Record::Module:
-					IoAll(payload, entry.has_plan, entry.frame_offset, entry.frame_size, entry.frame_checksum,
-					      entry.spirv_words, entry.plain_spirv_words, entry.mesh_shared_bytes, entry.module_meta);
-					break;
-				case Record::TableModule:
-					IoAll(payload, entry.frame_offset, entry.frame_size);
-					break;
-				case Record::GraphicsPipeline:
-				case Record::NativeGraphicsPipeline:
-					payload.Raw(&entry.pipeline, sizeof(entry.pipeline));
-					break;
-				case Record::TessellationLayout:
-					IoAll(payload, entry.layout_key, entry.layout);
-					break;
-			}
-		}
-		std::vector<uint8_t> compressed(ZSTD_compressBound(payload.bytes.size()));
-		const auto           compressed_size =
-		    ZSTD_compress(compressed.data(), compressed.size(), payload.bytes.data(), payload.bytes.size(), 1);
-		if (ZSTD_isError(compressed_size)) return;
-		compressed.resize(compressed_size);
-		descs[c]    = {.entry_count     = static_cast<uint32_t>(end - begin),
-		               .compressed_size = static_cast<uint32_t>(compressed.size()),
-		               .raw_size        = static_cast<uint32_t>(payload.bytes.size()),
-		               .checksum        = XXH3_64bits(compressed.data(), compressed.size())};
-		chunks[c]   = std::move(compressed);
-		chunk_ok[c] = 1;
-	}, threads);
-	if (std::ranges::any_of(chunk_ok, [](uint8_t ok) { return ok == 0; })) return;
+	uint32_t total_entries = 0;
+	for (const auto& desc: descs) total_entries += desc.entry_count;
 
 	StoreIndexHeader index_header;
 	index_header.store_kept_bytes = kept_bytes;
 	index_header.tail_checksum    = tail_checksum;
 	index_header.header_size      = static_cast<uint32_t>(header.size());
-	index_header.total_entries    = static_cast<uint32_t>(entries.size());
-	index_header.chunk_count      = static_cast<uint32_t>(chunk_count);
+	index_header.total_entries    = total_entries;
+	index_header.chunk_count      = static_cast<uint32_t>(descs.size());
 
 	const auto index_path = StoreIndexPath(store_path);
 	auto       temp_path  = index_path;
 	temp_path += fmt::format(".{}.tmp", std::chrono::steady_clock::now().time_since_epoch().count());
 	Common::File file;
-	bool         ok = file.Create(temp_path);
+	bool         ok        = file.Create(temp_path);
 	const auto   write_all = [&](const void* data, size_t size) {
 		const auto* ptr = static_cast<const uint8_t*>(data);
 		size_t      pos = 0;
@@ -360,6 +356,70 @@ void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFil
 		ok = !error;
 	}
 	if (!ok) std::filesystem::remove(temp_path, error);
+}
+
+void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFile& store_file, uint64_t kept_bytes,
+                         std::span<const uint8_t> header, std::span<const StoreIndexEntry> entries) {
+	const size_t chunk_count = (entries.size() + IndexChunkEntries - 1) / IndexChunkEntries;
+	std::vector<StoreIndexChunkDesc>  descs(chunk_count);
+	std::vector<std::vector<uint8_t>> chunks(chunk_count);
+	std::vector<uint8_t>              chunk_ok(chunk_count, 0);
+	const auto                        threads = Common::ParallelThreads();
+	Common::ParallelFor(chunk_count, [&](size_t c) {
+		const size_t begin = c * IndexChunkEntries;
+		const size_t end   = std::min(begin + IndexChunkEntries, entries.size());
+		if (CompressIndexChunk(entries.subspan(begin, end - begin), descs[c], chunks[c])) {
+			chunk_ok[c] = 1;
+		}
+	}, threads);
+	if (std::ranges::any_of(chunk_ok, [](uint8_t ok) { return ok == 0; })) return;
+	std::vector<std::span<const uint8_t>> views;
+	views.reserve(chunks.size());
+	for (const auto& chunk: chunks) views.emplace_back(chunk);
+	WriteStoreIndexChunks(store_path, store_file, kept_bytes, header, descs, views);
+}
+
+bool BuildStoreIndexEntryFromRaw(std::span<const uint8_t> raw, uint64_t frame_offset, uint32_t frame_size,
+                                 uint64_t frame_checksum, SeenProgramSet& seen_programs, StoreIndexEntry& out) {
+	Reader reader {raw};
+	Record type = Record::Module;
+	IoAll(reader, type);
+	if (!reader.ok) return false;
+	switch (type) {
+		case Record::Module: {
+			ShaderProgramKey      key;
+			ShaderModule          module;
+			std::vector<uint8_t>  plan;
+			std::vector<uint32_t> spirv;
+			std::vector<uint32_t> plain_spirv;
+			IoStoreModule(reader, key, module, plan, spirv, plain_spirv);
+			if (!reader.ok || !reader.bytes.empty()) return false;
+			key.guest_traversal   = module.guest_traversal;
+			module.spirv_words    = static_cast<uint32_t>(spirv.size());
+			if (module.info.stage == ShaderType::Mesh) {
+				module.mesh_shared_bytes = ShaderRecompiler::Spirv::MeshWorkgroupBytes(spirv);
+			}
+			const bool include_plan = seen_programs.insert(key).second;
+			MakeModuleIndexEntry(key, module, plan, include_plan, frame_offset, frame_size, frame_checksum,
+			                     static_cast<uint32_t>(plain_spirv.size()), out);
+			return true;
+		}
+		case Record::TableModule:
+			out.type         = Record::TableModule;
+			out.frame_offset = frame_offset;
+			out.frame_size   = frame_size;
+			return true;
+		case Record::GraphicsPipeline:
+		case Record::NativeGraphicsPipeline:
+			out.type = type;
+			reader.Raw(&out.pipeline, sizeof(out.pipeline));
+			return reader.ok && reader.bytes.empty();
+		case Record::TessellationLayout:
+			out.type = type;
+			IoAll(reader, out.layout_key, out.layout);
+			return reader.ok && reader.bytes.empty();
+	}
+	return false;
 }
 
 struct ParsedIndexFile {
@@ -417,6 +477,187 @@ bool OpenStoreIndexFile(const std::filesystem::path& store_path, const StoreFile
 	return true;
 }
 
+}
+
+struct ShaderStoreWriter::IndexState {
+	std::filesystem::path             path;
+	std::vector<uint8_t>              header;
+	uint64_t                          base_kept     = 0;
+	uint64_t                          written_bytes = 0;
+	bool                              write_failed  = false;
+	SeenProgramSet                    seen_programs;
+	std::vector<StoreIndexEntry>      pending_entries;
+	std::vector<StoreIndexChunkDesc>  new_descs;
+	std::vector<std::vector<uint8_t>> new_chunks;
+};
+
+ShaderStoreWriter::ShaderStoreWriter() {
+	m_thread = std::jthread([this](std::stop_token stop) {
+		std::unique_lock lock(m_mutex);
+		while (m_ready.wait(lock, stop, [this] { return !m_jobs.empty(); })) {
+			const auto job = std::move(m_jobs.front());
+			m_jobs.pop();
+			lock.unlock();
+			job();
+			lock.lock();
+		}
+	});
+}
+
+ShaderStoreWriter::~ShaderStoreWriter() {
+	Finish();
+}
+
+void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
+	{
+		std::scoped_lock lock(m_mutex);
+		m_jobs.push(std::move(job));
+	}
+	m_ready.notify_one();
+}
+
+void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t kept) {
+	m_index.reset();
+	Common::File::CreateDirectories(path.parent_path());
+	if (kept == 0) {
+		std::error_code error;
+		std::filesystem::remove(StoreIndexPath(path), error);
+		if (m_file.Create(path)) {
+			uint32_t written = 0;
+			m_file.Write(header.data(), static_cast<uint32_t>(header.size()), &written);
+			if (written == header.size()) {
+				m_index                = std::make_unique<IndexState>();
+				m_index->path          = path;
+				m_index->header.assign(header.begin(), header.end());
+				m_index->base_kept     = header.size();
+				m_index->written_bytes = header.size();
+			} else {
+				m_file.Close();
+			}
+		}
+	} else if (m_file.Open(path, Common::File::Mode::ReadWrite)) {
+		m_file.Truncate(kept);
+		m_file.Seek(kept);
+		m_index                = std::make_unique<IndexState>();
+		m_index->path          = path;
+		m_index->header.assign(header.begin(), header.end());
+		m_index->base_kept     = kept;
+		m_index->written_bytes = kept;
+	}
+}
+
+void ShaderStoreWriter::SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys) {
+	Post([this, keys = std::move(keys)] {
+		if (!m_index) return;
+		m_index->seen_programs.reserve(m_index->seen_programs.size() + keys.size());
+		for (const auto& key: keys) {
+			m_index->seen_programs.insert(key);
+		}
+	});
+}
+
+void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
+	MemoryTelemetry::PipelineBytes queued(record.capacity());
+	Post([this, record = std::move(record), queued = std::move(queued)] {
+		std::vector<uint8_t>           bytes(sizeof(Frame) + ZSTD_compressBound(record.size()));
+		MemoryTelemetry::PipelineBytes compressed(bytes.capacity());
+		const auto size = ZSTD_compress(bytes.data() + sizeof(Frame), bytes.size() - sizeof(Frame),
+		                                record.data(), record.size(), 3);
+		EXIT_IF(ZSTD_isError(size));
+		const Frame frame {.compressed_size = static_cast<uint32_t>(size),
+		                   .raw_size        = static_cast<uint32_t>(record.size()),
+		                   .checksum        = XXH3_64bits(bytes.data() + sizeof(Frame), size)};
+		std::memcpy(bytes.data(), &frame, sizeof(frame));
+		const auto total_size = static_cast<uint32_t>(sizeof(Frame) + size);
+		uint32_t   written    = 0;
+		m_file.Write(bytes.data(), total_size, &written);
+		if (!m_index || m_index->write_failed) return;
+		if (written != total_size) {
+			m_index->write_failed = true;
+			return;
+		}
+		const uint64_t frame_offset = m_index->written_bytes;
+		m_index->written_bytes += total_size;
+		StoreIndexEntry entry;
+		if (!BuildStoreIndexEntryFromRaw(record, frame_offset, total_size, frame.checksum, m_index->seen_programs, entry)) {
+			m_index->write_failed = true;
+			return;
+		}
+		m_index->pending_entries.push_back(std::move(entry));
+		if (m_index->pending_entries.size() >= IndexChunkEntries) {
+			StoreIndexChunkDesc  desc;
+			std::vector<uint8_t> chunk;
+			if (!CompressIndexChunk(m_index->pending_entries, desc, chunk)) {
+				m_index->write_failed = true;
+				return;
+			}
+			m_index->new_descs.push_back(desc);
+			m_index->new_chunks.push_back(std::move(chunk));
+			m_index->pending_entries.clear();
+		}
+	});
+}
+
+void ShaderStoreWriter::Finish() {
+	m_thread = {};
+	if (!m_index) {
+		m_file.Close();
+		return;
+	}
+	const auto index = std::move(m_index);
+	if (m_file.IsInvalid()) {
+		return;
+	}
+	if (index->write_failed || (index->pending_entries.empty() && index->new_chunks.empty())) {
+		m_file.Flush();
+		m_file.Close();
+		return;
+	}
+	if (!index->pending_entries.empty()) {
+		StoreIndexChunkDesc  desc;
+		std::vector<uint8_t> chunk;
+		if (!CompressIndexChunk(index->pending_entries, desc, chunk)) {
+			m_file.Flush();
+			m_file.Close();
+			return;
+		}
+		index->new_descs.push_back(desc);
+		index->new_chunks.push_back(std::move(chunk));
+		index->pending_entries.clear();
+	}
+	m_file.Flush();
+	m_file.Close();
+	const auto store_file = StoreFile::Open(index->path);
+	if (store_file == nullptr) {
+		return;
+	}
+	std::vector<StoreIndexChunkDesc>      all_descs;
+	std::vector<std::span<const uint8_t>> all_chunks;
+	ParsedIndexFile                       existing;
+	if (index->base_kept == index->header.size()) {
+		all_descs = index->new_descs;
+		all_chunks.reserve(index->new_chunks.size());
+		for (const auto& chunk: index->new_chunks) {
+			all_chunks.emplace_back(chunk);
+		}
+	} else {
+		if (!OpenStoreIndexFile(index->path, *store_file, index->written_bytes, index->header, existing) ||
+		    existing.kept_bytes != index->base_kept) {
+			return;
+		}
+		all_descs.reserve(existing.descs.size() + index->new_descs.size());
+		all_descs.insert(all_descs.end(), existing.descs.begin(), existing.descs.end());
+		all_descs.insert(all_descs.end(), index->new_descs.begin(), index->new_descs.end());
+		all_chunks.reserve(existing.descs.size() + index->new_chunks.size());
+		for (size_t c = 0; c < existing.descs.size(); ++c) {
+			all_chunks.push_back(
+			    std::span<const uint8_t>(existing.bytes).subspan(existing.chunk_offsets[c], existing.descs[c].compressed_size));
+		}
+		for (const auto& chunk: index->new_chunks) {
+			all_chunks.emplace_back(chunk);
+		}
+	}
+	WriteStoreIndexChunks(index->path, *store_file, index->written_bytes, index->header, all_descs, all_chunks);
 }
 
 size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header) {
@@ -504,41 +745,29 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 	const auto threads = Common::ParallelThreads();
 	const bool split   = SplitDescriptorSets(m_graphics);
 	const auto collect_entry = [](const StoreRecord& record, bool include_plan, StoreIndexEntry& out) {
-		out.type = record.type;
 		switch (record.type) {
-			case Record::Module: {
-				out.has_plan          = include_plan;
-				out.frame_offset      = record.frame_offset;
-				out.frame_size        = record.frame_size;
-				out.frame_checksum    = record.frame_checksum;
-				out.spirv_words       = record.module.spirv_words;
-				out.plain_spirv_words = record.plain_spirv_words;
-				out.mesh_shared_bytes = record.module.mesh_shared_bytes;
-				Writer                      meta;
-				const std::vector<uint32_t> empty_spirv;
-				const std::vector<uint8_t>  empty_plan;
-				auto                        key    = record.key;
-				auto                        module = record.module;
-				const auto&                 plan   = include_plan ? record.plan_bytes : empty_plan;
-				IoStoreModule(meta, key, module, plan, empty_spirv, empty_spirv);
-				out.module_meta = std::move(meta.bytes);
+			case Record::Module:
+				MakeModuleIndexEntry(record.key, record.module, record.plan_bytes, include_plan, record.frame_offset,
+				                     record.frame_size, record.frame_checksum, record.plain_spirv_words, out);
 				break;
-			}
 			case Record::TableModule:
+				out.type         = Record::TableModule;
 				out.frame_offset = record.frame_offset;
 				out.frame_size   = record.frame_size;
 				break;
 			case Record::GraphicsPipeline:
 			case Record::NativeGraphicsPipeline:
+				out.type     = record.type;
 				out.pipeline = record.pipeline;
 				break;
 			case Record::TessellationLayout:
+				out.type       = Record::TessellationLayout;
 				out.layout_key = record.layout_key;
 				out.layout     = record.layout;
 				break;
 		}
 	};
-	std::unordered_set<ProgramKey, ProgramKeyHash> seen_programs;
+	SeenProgramSet seen_programs;
 	const auto restore_span = [&](std::span<const uint8_t> span, uint64_t base_offset,
 	                              std::vector<StoreIndexEntry>* index_entries) -> size_t {
 		AssumeProgramsConfined();
@@ -992,6 +1221,16 @@ void PipelineCache::StoreLayout(uint64_t key, const ShaderTessellationInputInfo&
 	Writer record;
 	IoAll(record, Record::TessellationLayout, key, layout);
 	m_store.Append(std::move(record.bytes));
+}
+
+std::vector<PipelineCache::ProgramKey> PipelineCache::RestoredProgramKeys() {
+	AssumeProgramsConfined();
+	std::vector<ProgramKey> keys;
+	keys.reserve(m_program_cache.size());
+	for (const auto& key: m_program_cache | std::views::keys) {
+		keys.push_back(key);
+	}
+	return keys;
 }
 
 #if defined(ANYPS5_KYTY)
