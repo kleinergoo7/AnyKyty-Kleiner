@@ -883,6 +883,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 	uint64_t          pages_begin = 0;
 	uint64_t          pages_end   = 0;
 	ReadbackQueueRead queue_read;
+	std::vector<ReadbackPublication::Ticket> joined_publications;
 	const auto request_start = m_trace_writers ? SteadyNs() : 0;
 	auto trace = m_trace_writers ? std::make_shared<ReadbackTrace>(vaddr, size, command_processor, guest_fault, is_write) : nullptr;
 	if (command_processor) {
@@ -896,11 +897,11 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		stats.cp_not_waited.fetch_add(skipped, std::memory_order_relaxed);
 	}
 	const bool page_fault = guest_fault && size == 1;
-	const auto load_size = page_fault && !is_write ? g_readback_replay.load_size : 0;
+	const auto load_size  = page_fault && !is_write ? g_readback_replay.load_size : 0;
 	if (trace) trace->decoded_load_bytes = load_size;
-	if (page_fault && !command_processor) {
+	bool joined = false;
+	if (page_fault) {
 		const auto page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-		bool joined = false;
 		for (const auto& slot: m_readback_slots) {
 			if (auto previous = slot.publication.Find(page)) {
 				const auto start = trace ? SteadyNs() : 0;
@@ -910,13 +911,13 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 				break;
 			}
 		}
-		if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
-			if (trace) {
-				trace->path = joined ? "joined_copy" : "clean_fault";
-				trace->total = SteadyNs() - request_start;
-			}
-			return;
+	}
+	if (!m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
+		if (trace) {
+			trace->path  = joined ? "joined_copy" : "clean_fault";
+			trace->total = SteadyNs() - request_start;
 		}
+		return;
 	}
 	bool capture_load = false;
 	auto&      split          = g_readback_stats;
@@ -939,7 +940,17 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		read_size    = guest_fault && !command_processor ? ReadAheadSize(vaddr, size) : size;
 		pages_begin  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 		pages_end    = Common::AlignUp(vaddr + read_size, TRACKER_PAGE_SIZE);
-		tick         = InFlightReadbackTick(pages_begin, pages_end);
+		tick         = FindInFlightReadback(pages_begin, pages_end, joined_publications);
+		if (guest_fault && tick == 0 && !joined_publications.empty() &&
+		    !m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
+			if (trace) trace->path = "joined_inflight";
+			m_readback_count++;
+			return;
+		}
+		if (!joined_publications.empty()) {
+			tick = std::max(tick, InFlightReadbackTick(pages_begin, pages_end));
+			joined_publications.clear();
+		}
 		if (trace && tick != 0) trace->path = "inflight";
 		m_readback_count++;
 		const bool guest_read = guest_fault && !is_write;
@@ -990,6 +1001,17 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 	});
 	if (trace) trace->dispatch_call = SteadyNs() - dispatch_start;
 	note_split(split.other_dispatch_ns, dispatch_start);
+	if (!joined_publications.empty()) {
+		const auto join_start = trace ? SteadyNs() : 0;
+		for (const auto& publication: joined_publications) {
+			ReadbackPublication::Wait(publication);
+		}
+		if (trace) {
+			trace->join += SteadyNs() - join_start;
+			trace->total = SteadyNs() - request_start;
+		}
+		return;
+	}
 	if (tick == 0) {
 		if (trace) trace->total = SteadyNs() - request_start;
 		return;
@@ -1241,8 +1263,15 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	read.slot           = slot;
 	read.needed         = needed;
 	read.recorded       = m_scheduler.CurrentTick();
-	read.publication    = slot->publication.Begin(pages_begin, pages_end);
-	m_inflight_readbacks.push_back({pages_begin, pages_end, read.recorded});
+	std::vector<uint64_t> follower_pages;
+	if (!read.followers.empty()) {
+		follower_pages.reserve(read.followers.size());
+		for (const auto& follower: read.followers) {
+			follower_pages.push_back(follower.page);
+		}
+	}
+	read.publication    = slot->publication.Begin(pages_begin, pages_end, std::move(follower_pages));
+	m_inflight_readbacks.push_back({pages_begin, pages_end, read.recorded, read.publication});
 	if (read.followers.empty()) {
 		m_scheduler.DeferPriorityOperation(
 		    [request = read.publication] { request->copied.wait(false, std::memory_order_acquire); },
@@ -1253,7 +1282,7 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	ranges.reserve(read.followers.size() + 1);
 	ranges.emplace_back(pages_begin, pages_end - pages_begin);
 	for (const auto& follower: read.followers) {
-		m_inflight_readbacks.push_back({follower.page, follower.page + TRACKER_PAGE_SIZE, read.recorded});
+		m_inflight_readbacks.push_back({follower.page, follower.page + TRACKER_PAGE_SIZE, read.recorded, read.publication});
 		ranges.emplace_back(follower.page, TRACKER_PAGE_SIZE);
 	}
 	m_scheduler.DeferPriorityOperation(
@@ -1331,6 +1360,23 @@ uint64_t BufferCache::InFlightReadbackTick(uint64_t begin, uint64_t end) const {
 	for (const auto& readback: m_inflight_readbacks) {
 		if (readback.begin < end && begin < readback.end) {
 			tick = std::max(tick, readback.tick);
+		}
+	}
+	return tick;
+}
+
+uint64_t BufferCache::FindInFlightReadback(uint64_t begin, uint64_t end,
+                                           std::vector<ReadbackPublication::Ticket>& publications) const {
+	uint64_t tick = 0;
+	for (const auto& readback: m_inflight_readbacks) {
+		if (readback.begin < end && begin < readback.end) {
+			if (readback.publication) {
+				if (std::find(publications.begin(), publications.end(), readback.publication) == publications.end()) {
+					publications.push_back(readback.publication);
+				}
+			} else {
+				tick = std::max(tick, readback.tick);
+			}
 		}
 	}
 	return tick;
@@ -3823,30 +3869,40 @@ struct BufferCache::UploadBatch {
 };
 
 void BufferCache::SynchronizeBuffersInSpans(std::span<const std::pair<uint64_t, uint64_t>> spans) {
-	const UploadBatch batch {*this};
-	m_sync_spans.assign(spans.begin(), spans.end());
-	std::ranges::sort(m_sync_spans);
-	size_t merged = 0;
-	for (const auto& span: m_sync_spans) {
-		if (merged != 0 && span.first <= m_sync_spans[merged - 1].second) {
-			m_sync_spans[merged - 1].second = std::max(m_sync_spans[merged - 1].second, span.second);
-		} else {
-			m_sync_spans[merged++] = span;
-		}
+	if (spans.empty()) {
+		return;
 	}
-	m_sync_spans.resize(merged);
+	const UploadBatch batch {*this};
+	auto              active = spans;
+	if (spans.size() > 1) {
+		m_sync_spans.assign(spans.begin(), spans.end());
+		std::ranges::sort(m_sync_spans);
+		size_t merged = 0;
+		for (const auto& span: m_sync_spans) {
+			if (merged != 0 && span.first <= m_sync_spans[merged - 1].second) {
+				m_sync_spans[merged - 1].second = std::max(m_sync_spans[merged - 1].second, span.second);
+			} else {
+				m_sync_spans[merged++] = span;
+			}
+		}
+		m_sync_spans.resize(merged);
+		active = m_sync_spans;
+	}
 	m_span_ranges.clear();
 	RegionBits dirty;
 	uint64_t   dirty_region = UINT64_MAX;
 	bool       region_dirty = false;
-	for (const auto& [first, last]: m_sync_spans) {
+	for (const auto& [first, last]: active) {
 		for (auto at = first; at < last;) {
 			const auto index = at / TRACKER_REGION_SIZE;
 			const auto base  = index * TRACKER_REGION_SIZE;
 			const auto end   = std::min(last, base + TRACKER_REGION_SIZE);
 			if (index != dirty_region) {
-				dirty_region = index;
-				region_dirty = m_memory_tracker.CopyRegionCpuDirty(index, dirty);
+				dirty_region        = index;
+				const auto word     = index / 64;
+				const bool has_bufs = word < m_buffer_region_bits.size() &&
+				                      ((m_buffer_region_bits[word] & (uint64_t {1} << (index % 64))) != 0);
+				region_dirty = has_bufs && m_memory_tracker.CopyRegionCpuDirty(index, dirty);
 			}
 			const auto end_page = (end - base + TRACKER_PAGE_SIZE - 1) / TRACKER_PAGE_SIZE;
 			for (auto page = (at - base) / TRACKER_PAGE_SIZE; region_dirty && page < end_page;) {

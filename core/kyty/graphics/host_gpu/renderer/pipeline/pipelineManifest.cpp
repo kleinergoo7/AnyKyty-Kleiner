@@ -63,6 +63,10 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 #include <xxhash.h>
 #include <zstd.h>
 
@@ -1395,7 +1399,10 @@ void PipelineCache::OpenManifest() {
 		ManifestLog("Pipeline manifest: recording into {}",
 		            Common::PathToString(state.record_path));
 		state.saver = std::jthread([this](const std::stop_token& stop) {
-			constexpr auto Period = std::chrono::seconds(10);
+#if defined(__linux__)
+			pthread_setname_np(pthread_self(), "kytyManifestSav");
+#endif
+			constexpr auto Period = std::chrono::seconds(30);
 			auto           next   = std::chrono::steady_clock::now() + Period;
 			while (!stop.stop_requested()) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(250));

@@ -36,7 +36,16 @@ int PublishedValue() {
 
 	publication.Finish(second);
 	ReadbackPublication::Wait(second);
-	return publication.Find(page) ? 3 : 0;
+	if (publication.Find(page)) return 3;
+
+	auto third = publication.Begin(page, page + 4096, {page + 0x4000, page + 0x8000});
+	if (publication.Find(page + 0x4000) != third || publication.Find(page + 0x8000) != third ||
+	    publication.Find(page + 0x5000)) {
+		return 5;
+	}
+	publication.Finish(third);
+	ReadbackPublication::Wait(third);
+	return publication.Find(page + 0x4000) ? 6 : 0;
 }
 
 bool ConcurrentSlotReuse() {
