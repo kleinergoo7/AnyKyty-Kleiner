@@ -202,13 +202,48 @@ public:
 		ReadFail,
 		MetaMismatch,
 	};
+	struct ColorClearWatchAliases {
+		static constexpr size_t Max = 8;
+		std::array<GuestRange, Max> ranges {};
+		uint8_t                     count = 0;
+		[[nodiscard]] bool          operator==(const ColorClearWatchAliases& other) const noexcept {
+			if (count != other.count) {
+				return false;
+			}
+			for (uint8_t i = 0; i < count; ++i) {
+				if (!(ranges[i] == other.ranges[i])) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+	struct DccWatchDiag {
+		uint64_t ok          = 0;
+		uint64_t fail_hot    = 0;
+		uint64_t fail_share  = 0;
+		uint64_t fail_empty  = 0;
+		uint64_t fail_stamp  = 0;
+		uint64_t fail_maxa   = 0;
+		uint64_t fail_gpu    = 0;
+		uint64_t fail_read   = 0;
+		uint64_t fail_pages  = 0;
+		uint64_t fail_cap    = 0;
+		uint64_t max_pages   = 0;
+		uint64_t watched_pgs = 0;
+	};
+	[[nodiscard]] DccWatchDiag TakeDccWatchDiag() noexcept;
 	[[nodiscard]] bool ColorClearApplied(ImageId id, const ImageDesc& desc, bool* settled_out = nullptr,
 	                                     ColorClearFailReason* fail_out = nullptr,
 	                                     const ColorClearView* precomputed_view = nullptr,
 	                                     const uint64_t*       expected_serial  = nullptr,
 	                                     bool*                 fast_cpu_out     = nullptr,
-	                                     uint8_t*              fast_fail_out    = nullptr);
+	                                     uint8_t*              fast_fail_out    = nullptr,
+	                                     ColorClearWatchAliases* watch_aliases_out = nullptr);
+	[[nodiscard]] bool     HasHotPages() const noexcept { return m_page_manager.HasHotPages(); }
+	[[nodiscard]] uint64_t HotPromotionCount() const noexcept { return m_page_manager.HotPromotionCount(); }
 	void NoteMetadataWrite(uint64_t vaddr, uint64_t size) {
+		DisarmDccMetadataWatch(vaddr, size, true);
 		DropPendingMetaClears(vaddr, size);
 		if (m_settled.MaybeSettled(vaddr, size)) {
 			ForgetSettledMetadata(vaddr, size);
@@ -263,8 +298,10 @@ private:
 	struct ColorClearMemo {
 		ColorClearKey key {};
 		uint64_t clear_epoch = 0, cpu_epoch = 0, gpu_epoch = 0, mapping = 0;
-		uint64_t viewed_stamp = 0, image_stamp = 0, content_version = 0;
+		uint64_t viewed_stamp = 0, image_stamp = 0, content_version = 0, hot_gen = 0;
 		bool settled = false, applied_clear = false, sole_backing = false, viewed_sole = false, has_stamps = false;
+		bool watched = false;
+		std::vector<GuestRange> watch_aliases;
 		std::vector<uint8_t> codes;
 	};
 	using ColorClearMemos = std::array<ColorClearMemo, 65536>;
@@ -618,6 +655,36 @@ private:
 	std::atomic<uint64_t>                             m_pending_meta_end {0};
 	static constexpr uint32_t                         PendingMetaGranuleBits = 16;
 	std::array<std::atomic<uint64_t>, 64>             m_pending_meta_granules {};
+	static constexpr size_t                           MaxDccWatchedPages = 131072;
+	struct DccWatchPage {
+		std::vector<GuestRange> targets;
+	};
+	mutable std::mutex                                m_dcc_watch_lock;
+	std::map<uint64_t, DccWatchPage>                  m_dcc_watched_pages KYTY_GUARDED_BY(m_dcc_watch_lock);
+	std::atomic<uint64_t>                             m_dcc_watch_begin {UINT64_MAX};
+	std::atomic<uint64_t>                             m_dcc_watch_end {0};
+	std::atomic<uint64_t>                             m_dcc_watch_count {0};
+	struct DccWatchDiagCounters {
+		std::atomic<uint64_t> ok {0};
+		std::atomic<uint64_t> fail_hot {0};
+		std::atomic<uint64_t> fail_share {0};
+		std::atomic<uint64_t> fail_empty {0};
+		std::atomic<uint64_t> fail_stamp {0};
+		std::atomic<uint64_t> fail_maxa {0};
+		std::atomic<uint64_t> fail_gpu {0};
+		std::atomic<uint64_t> fail_read {0};
+		std::atomic<uint64_t> fail_pages {0};
+		std::atomic<uint64_t> fail_cap {0};
+		std::atomic<uint64_t> max_pages {0};
+	};
+	DccWatchDiagCounters                              m_dcc_watch_diag {};
+	bool                                              ArmDccMetadataWatch(GuestRange viewed, uint64_t expected_viewed_stamp,
+	                                                                      ColorClearWatchAliases& extra_aliases);
+	[[nodiscard]] bool                                IsDccMetadataWatched(GuestRange viewed,
+	                                                                       const ColorClearWatchAliases& extra_aliases) const;
+	void                                              DisarmDccMetadataWatch(uint64_t address, uint64_t size,
+	                                                                         bool forget_settled);
+	void                                              ClearDccMetadataWatch();
 	uint64_t                                          m_memory_budget      = 0;
 	uint64_t                                          m_total_used_memory  = 0;
 	uint64_t                                          m_stop_gc_memory  = 0;

@@ -1575,21 +1575,33 @@ const char* CheckAliasedCandidateColorClear(GraphicContext& graphics) {
 	auto& image = textures.GetImage(id);
 	const auto initial = image.write_count;
 	const char* failure = nullptr;
+	bool fast_cpu = false;
+	TextureCache::ColorClearWatchAliases watch_aliases {};
+	uint64_t watch_first = 0;
+	uint64_t watch_end = 0;
 	if (initial != 1) {
 		failure = "aliased candidate DCC clear did not perform initial clear";
-	} else if (!textures.ColorClearApplied(id, desc)) {
+	} else if (!textures.ColorClearApplied(id, desc, nullptr, nullptr, nullptr, nullptr, &fast_cpu, nullptr,
+	                                        &watch_aliases) ||
+	           !fast_cpu || watch_aliases.count != 1 || watch_aliases.ranges[0].address != meta2 ||
+	           watch_aliases.ranges[0].size != Slice || !renderer.WatchedSpan(meta2, Slice, &watch_first, &watch_end)) {
 		failure = "aliased candidate DCC clear did not report ColorClearApplied";
 	}
 	(void)image.GetBarriers(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead,
 	                      vk::PipelineStageFlagBits2::eFragmentShader, std::nullopt);
-	if (failure == nullptr && (!textures.ColorClearApplied(id, desc) || textures.FindImage(desc) != id ||
-	                           image.write_count != initial)) {
+	fast_cpu = false;
+	watch_aliases = {};
+	if (failure == nullptr &&
+	    (!textures.ColorClearApplied(id, desc, nullptr, nullptr, nullptr, nullptr, &fast_cpu, nullptr,
+	                                 &watch_aliases) ||
+	     !fast_cpu || watch_aliases.count != 1 || textures.FindImage(desc) != id || image.write_count != initial)) {
 		failure = "aliased candidate DCC clear repeated GPU clear after read-only layout barrier";
 	}
 
 	codes.fill(0xc0);
 	Libs::LibKernel::Memory::WriteBacking(meta2, codes.data(), codes.size());
-	if (failure == nullptr && textures.ColorClearApplied(id, desc)) {
+	const bool faulted_alias = renderer.HandleFault(PageFaultAccess::Write, meta2);
+	if (failure == nullptr && (!faulted_alias || textures.ColorClearApplied(id, desc))) {
 		failure = "aliased candidate DCC clear ignored silent metadata write through second mapping";
 	}
 	(void)textures.FindImage(desc);
@@ -1616,9 +1628,44 @@ const char* CheckAliasedCandidateColorClear(GraphicContext& graphics) {
 	     sceKernelMunmap(reinterpret_cast<uint64_t>(unrelated), 0x4000) != 0)) {
 		failure = "could not exercise unrelated BackingEpoch bump";
 	}
-	if (failure == nullptr && !textures.ColorClearApplied(id, desc)) {
+	fast_cpu = false;
+	watch_aliases = {};
+	if (failure == nullptr &&
+	    (!textures.ColorClearApplied(id, desc, nullptr, nullptr, nullptr, nullptr, &fast_cpu, nullptr,
+	                                 &watch_aliases) ||
+	     !fast_cpu || watch_aliases.count != 1)) {
 		failure = "aliased candidate DCC clear lost reuse across unrelated BackingEpoch change";
 	}
+
+	auto& buffers = renderer.GetBufferCache();
+	(void)buffers.ObtainRange(meta2, Slice, true, false);
+	buffers.FillBuffer(meta2, Slice, 0xc0c0c0c0u, false);
+	if (failure == nullptr &&
+	    (!buffers.IsRegionGpuModified(meta2, Slice) || buffers.IsRegionGpuModified(meta1, Slice))) {
+		failure = "aliased candidate DCC clear test did not mark only alias mapping GPU-modified";
+	}
+	(void)textures.FindImage(desc);
+	fast_cpu = false;
+	watch_aliases = {};
+	if (failure == nullptr &&
+	    (!textures.ColorClearApplied(id, desc, nullptr, nullptr, nullptr, nullptr, &fast_cpu, nullptr,
+	                                 &watch_aliases) ||
+	     !fast_cpu || watch_aliases.count != 1 || watch_aliases.ranges[0].address != meta2)) {
+		failure = "aliased candidate DCC clear failed with pre-existing GPU-modified alias";
+	}
+	buffers.FillBuffer(meta2, Slice, 0x00000000u, false);
+	auto gpu_fail = TextureCache::ColorClearFailReason::None;
+	fast_cpu = false;
+	watch_aliases = {};
+	if (failure == nullptr &&
+	    (textures.ColorClearApplied(id, desc, nullptr, &gpu_fail, nullptr, nullptr, &fast_cpu, nullptr,
+	                                &watch_aliases) ||
+	     gpu_fail != TextureCache::ColorClearFailReason::GpuOwned)) {
+		failure = "aliased candidate DCC clear ignored new GPU write on alias mapping";
+	}
+	scheduler.Finish();
+	BufferCacheTestAccess::DiscardGpuWrites(buffers, meta2, Slice);
+	(void)buffers.DropFreedRange(meta2, Slice);
 
 	if (sceKernelMunmap(va2, Bytes) != 0 && failure == nullptr) {
 		failure = "could not unmap second direct memory alias";
@@ -1631,6 +1678,8 @@ const char* CheckAliasedCandidateColorClear(GraphicContext& graphics) {
 		failure = "aliased candidate DCC clear kept stale stamps after alias unmap";
 	}
 	scheduler.Finish();
+	renderer.UnmapMemory(va2, Bytes);
+	renderer.UnmapMemory(va1, Bytes);
 	if (sceKernelMunmap(va1, Bytes) != 0 && failure == nullptr) {
 		failure = "could not unmap primary direct memory mapping";
 	}
