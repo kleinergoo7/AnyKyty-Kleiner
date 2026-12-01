@@ -91,10 +91,6 @@ void operator delete[](void* memory, std::size_t, std::align_val_t) noexcept {
 }
 
 #ifdef _WIN32
-extern "C" [[noreturn]] void LibcTerminate_nid_no_patch(int code) {
-	std::_Exit(code);
-}
-
 namespace Log {
 
 void Flush() {}
@@ -106,6 +102,10 @@ void WriteToSessionLog(std::string_view text) {
 }
 
 namespace Common {
+
+void TerminateWithoutTeardown(int code) {
+	std::_Exit(code);
+}
 
 void DbgExitHandler(const char*, int, std::string_view text) {
 	std::fprintf(stderr, "kyty_shim_tracker_transitions: FAILED %.*s\n", static_cast<int>(text.size()), text.data());
