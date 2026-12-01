@@ -114,8 +114,9 @@ public:
 			++running;
 			busy += job.words;
 		}
-		const auto jobs = cls == Class::Promoted ? PlayingDriverJobs : PlayingDriverJobs - PromotedDriverJobs;
-		return running == 0 || (running < jobs && busy + words <= PlayingDriverWords);
+		const auto limit = PlayingDriverJobsLimit();
+		const auto jobs  = cls == Class::Promoted ? limit : limit - PromotedDriverJobs;
+		return running == 0 || (running < jobs && busy + words <= PlayingDriverWordsLimit());
 	}
 	void Close() { m_closed = true; }
 
@@ -224,6 +225,30 @@ public:
 		if (parsed.ec != std::errc {} || parsed.ptr != end || count > std::numeric_limits<int64_t>::max() / MiB)
 			return 0;
 		return count * MiB;
+	}
+
+	[[nodiscard]] static uint32_t PlayingDriverJobsLimit() {
+		static const uint32_t setting = [] {
+			const char* value = std::getenv("KYTY_PLAYING_DRIVER_JOBS");
+			if (value == nullptr || *value == '\0') return PlayingDriverJobs;
+			char*      end    = nullptr;
+			const auto parsed = std::strtoull(value, &end, 10);
+			if (*end != '\0' || parsed == 0) return PlayingDriverJobs;
+			return static_cast<uint32_t>(std::clamp<uint64_t>(parsed, PromotedDriverJobs + 1u, 16u));
+		}();
+		return setting;
+	}
+
+	[[nodiscard]] static uint64_t PlayingDriverWordsLimit() {
+		static const uint64_t setting = [] {
+			const char* value = std::getenv("KYTY_PLAYING_DRIVER_WORDS");
+			if (value == nullptr || *value == '\0') return PlayingDriverWords;
+			char*      end    = nullptr;
+			const auto parsed = std::strtoull(value, &end, 10);
+			if (*end != '\0' || parsed == 0) return PlayingDriverWords;
+			return std::clamp<uint64_t>(parsed, 100'000u, 16'000'000u);
+		}();
+		return setting;
 	}
 
 	[[nodiscard]] uint64_t MaxDriverBytes() const {
@@ -345,7 +370,7 @@ private:
 		if (own) m_driver_reservation->seen = now;
 		if (m_promoted_waiting != 0 || (m_driver_reservation && !own)) return Refusal::Driver;
 		if (DriverFits(words, cls)) return Refusal::None;
-		if (!m_driver_reservation && (words > PlayingDriverWords || now - waiting_since >= DriverStarveWait)) {
+		if (!m_driver_reservation && (words > PlayingDriverWordsLimit() || now - waiting_since >= DriverStarveWait)) {
 			m_driver_reservation = DriverReservation {.caller = caller, .seen = now};
 		}
 		return Refusal::Driver;
