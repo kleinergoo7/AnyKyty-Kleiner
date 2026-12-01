@@ -34,7 +34,7 @@
 namespace Libs::Graphics {
 
 struct ImageHeapTestAccess {
-	static constexpr size_t TableLimit = ShaderRecompiler::IR::ImageHeapCapacity * 7u / 8u;
+	static constexpr size_t TableLimit = ShaderRecompiler::IR::ImageHeapCapacity * 3u / 4u;
 
 	static void VerifyDiscovery(ImageHeap& heap) { heap.m_verify_discovery = true; }
 

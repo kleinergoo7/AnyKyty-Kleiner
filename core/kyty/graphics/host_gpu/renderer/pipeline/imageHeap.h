@@ -466,6 +466,7 @@ private:
 	std::unique_ptr<Buffer>                                             m_sweep_second;
 	std::vector<uint32_t>                                               m_candidates;
 	std::vector<uint32_t>                                               m_stamps;
+	uint32_t                                                            m_table_reserve = 0;
 	bool                                                                m_check = false;
 	bool                                                                m_have_fallback = false;
 	std::deque<Check>                                                   m_checks;
