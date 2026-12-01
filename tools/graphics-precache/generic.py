@@ -1,5 +1,6 @@
 import argparse
 import tempfile
+from collections import Counter
 from pathlib import Path
 
 from bind import RESOURCES
@@ -67,7 +68,7 @@ def prepare_graphics(store, signatures, output, effects=()):
         mapping[ident] = new_id
     if not shapes:
         raise ValueError("no graphics module recipes")
-    ready = {tuple(sorted(line.split()[1:])): line for line in effect_pipelines}
+    ready = {}
     unsupported = 0
     for line in pipelines:
         stages = pipeline_modules(line)
@@ -91,9 +92,14 @@ def prepare_graphics(store, signatures, output, effects=()):
             for line in sorted(ready.values()):
                 print(line, file=manifest)
         root.rename(output)
+    stages = Counter(shape.split(maxsplit=1)[0] for shape in shapes.values())
+    pre_rasterization = stages["vs"] + stages["mesh"]
+    fragment = 2 * stages["ps"]
     print(f"{len(mapping)} stage requests, {len(shapes)} generic modules, "
-          f"{len(pipelines) - unsupported} pipeline requests, {len(effect_pipelines)} effect pipeline states, "
+          f"{len(pipelines) - unsupported} pipeline requests, {len(effect_pipelines)} effect pipeline states left out, "
           f"{len(ready)} signatures, {unsupported} unsupported or unlinked pipelines")
+    print(f"stage libraries per chosen state: pr {pre_rasterization} ({stages['vs']} vs, {stages['mesh']} mesh), "
+          f"fs {fragment} ({stages['ps']} ps with their plain variant), total {pre_rasterization + fragment}")
 
 
 if __name__ == "__main__":

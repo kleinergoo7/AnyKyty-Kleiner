@@ -133,8 +133,48 @@ class EffectStates(unittest.TestCase):
             lines = (output / "_PipelineCache" / "fixture_1.graphics.kpm").read_text().splitlines()
             self.assertEqual(lines[0], "# kyty pipeline manifest v1")
             self.assertEqual(sum(line.startswith("M ") for line in lines), 2)
-            self.assertEqual(sum(line.startswith("P ") for line in lines), 1)
+            self.assertFalse(any(line.startswith("P ") for line in lines))
             self.assertEqual((output / "_PipelineCache" / "fixture_1.code").read_bytes(), store.read_bytes())
+
+    def test_stage_libraries_from_the_code_alone_are_plain(self):
+        headers = {VS: [vertex_header()], PS: [pixel_header()]}
+        builder = effects.build([], headers, hash64, False, True)
+        self.assertEqual(len(modules(builder, "vs")), 1)
+        pixel, = modules(builder, "ps")
+        self.assertFalse({"param=Rectangle", "uint=2", "dual", "idraw"} & set(pixel.split()))
+
+    def test_stage_library_manifest_has_no_pipeline_state(self):
+        headers = {VS: [vertex_header()], PS: [pixel_header()]}
+        builder = effects.build(bundles(), headers, hash64, True, False)
+        self.assertTrue(builder.pipelines)
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / "stages.kpm"
+            effects.write_manifest(manifest, builder, False)
+            lines = manifest.read_text().splitlines()
+        self.assertEqual(sum(line.startswith("M ") for line in lines), len(builder.modules))
+        self.assertFalse(any(line.startswith("P ") for line in lines))
+
+    def test_prepare_graphics_dedupes_code_and_effect_modules(self):
+        headers = {VS: [vertex_header()], PS: [pixel_header()]}
+        code = effects.build([], headers, hash64, False, True)
+        passes = effects.build(bundles(), headers, hash64, True, False)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = []
+            for name, builder in (("code", code), ("effects", passes)):
+                paths.append(root / f"{name}.kpm")
+                effects.write_manifest(paths[-1], builder, False)
+            store = root / "fixture_1.code"
+            records = b"".join(int(c, 16).to_bytes(8, "little") + (1).to_bytes(4, "little") +
+                               (1).to_bytes(4, "little") + b"\0" for c in (VS, PS))
+            store.write_bytes((0x3145444F4359544B).to_bytes(8, "little") + records)
+            output = root / "prepared"
+            generic.prepare_graphics(store, None, output, paths)
+            lines = (output / "_PipelineCache" / "fixture_1.graphics.kpm").read_text().splitlines()
+        shapes = {line.split(maxsplit=2)[2] for line in lines if line.startswith("M ")}
+        self.assertEqual(shapes, set(code.modules.values()) | set(passes.modules.values()))
+        self.assertEqual(len(shapes), sum(line.startswith("M ") for line in lines))
+        self.assertFalse(any(line.startswith("P ") for line in lines))
 
 
 if __name__ == "__main__":
