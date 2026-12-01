@@ -1357,7 +1357,8 @@ BuiltGraphicsPipelineLibrary CreateGraphicsPipelineLibrary(
 }
 
 vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout layout,
-                                  const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries) {
+                                  const GraphicsPipelineKey& key, std::span<const vk::Pipeline> libraries,
+                                  vk::PipelineCreateFlags flags) {
 	vk::PipelineLibraryCreateInfoKHR linked {};
 	linked.libraryCount = static_cast<uint32_t>(libraries.size());
 	linked.pLibraries   = libraries.data();
@@ -1365,13 +1366,14 @@ vk::Pipeline LinkGraphicsPipeline(GraphicContext& graphics, vk::PipelineLayout l
 	create.pNext        = &linked;
 	create.layout       = layout;
 	vk::Pipeline handle = nullptr;
-	const auto link = [&](vk::PipelineCreateFlags flags) {
-		create.flags = flags;
+	const auto link = [&](vk::PipelineCreateFlags create_flags) {
+		create.flags = create_flags;
 		return MemoryTelemetry::Create(graphics.device, nullptr, create, handle);
 	};
 	const auto result = CreateAuditedPipeline(graphics, "graphics_link", PipelineCache::GraphicsPipelineKeyHash {}(key),
-	                                         {}, handle, link);
+	                                         flags, handle, link);
 	if (result != vk::Result::eSuccess) {
+		MemoryTelemetry::Destroy(graphics.device, handle);
 		return {};
 	}
 	return handle;

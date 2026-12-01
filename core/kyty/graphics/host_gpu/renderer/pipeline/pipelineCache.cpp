@@ -4365,7 +4365,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				m_async_pending_compute.erase(job.module->id);
 			}
 		} else {
-			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, false);
+			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, GraphicsProbe::Whole);
 			NoteReleasedReuse(cache_hit, "graphics", GraphicsPipelineKeyHash {}(job.key));
 			const bool ready = cache_hit && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 			if (ready) pipeline.stored = true;
@@ -4417,7 +4417,8 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 			            FindComputePipeline(m_graphics, pipeline, *job.module, m_driver_cache);
 			reused    = cache_hit;
 		} else {
-			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, false);
+			const auto probe = job.awaited ? GraphicsProbe::CachedLibraries : GraphicsProbe::Whole;
+			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, probe);
 			if (!cache_hit) pipeline.native_bindings = job.native;
 		}
 #endif
@@ -5464,7 +5465,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #if defined(ANYPS5_KYTY)
 	if (TakeReleasedGraphics(key)) {
 		Pipeline   created;
-		const bool reused = CreateGraphicsPipelineNow(created, key, stages, false);
+		const bool reused = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::Whole);
 		NoteReleasedReuse(reused, "graphics", GraphicsPipelineKeyHash {}(key));
 		if (reused) {
 			created.stored           = true;
@@ -5798,10 +5799,12 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 
 #if defined(ANYPS5_KYTY)
 bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
-                                              const std::array<const ShaderModule*, 4>& stages, bool allow_link) {
+                                              const std::array<const ShaderModule*, 4>& stages, GraphicsProbe probe) {
 	if (m_graphics.precache_rebuild_vulkan) return false;
 	const bool cached = m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr;
-	const bool linked = allow_link && m_libraries != nullptr && PipelineLibraries::Eligible(stages);
+	const bool link_cached = probe == GraphicsProbe::CachedLibraries;
+	const bool linked = probe != GraphicsProbe::Whole && (!link_cached || cached) &&
+	                    m_libraries != nullptr && PipelineLibraries::Eligible(stages);
 	if (!cached && !linked) {
 		return false;
 	}
@@ -5812,8 +5815,9 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 	    pipeline.pipeline) {
 		return true;
 	}
-	if (linked && m_libraries->Link(pipeline, key, stages, true)) {
-		m_libraries->QueueOptimized(pipeline, key, stages);
+	const auto link_mode = link_cached ? PipelineLibraries::LinkMode::CacheOnly : PipelineLibraries::LinkMode::Ready;
+	if (linked && m_libraries->Link(pipeline, key, stages, link_mode)) {
+		if (!link_cached) m_libraries->QueueOptimized(pipeline, key, stages);
 		return true;
 	}
 	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
@@ -5870,7 +5874,7 @@ PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const Graphi
 	{
 		StallScope stall(*this, "graphics-cache", shader_hash, "generic", false);
 		stall.Stages(stages);
-		made = CreateGraphicsPipelineNow(created, key, stages, false);
+		made = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::Whole);
 	}
 	if (released) NoteReleasedReuse(made, "graphics", GraphicsPipelineKeyHash {}(key));
 	{
@@ -5911,7 +5915,7 @@ PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const Graphics
 	{
 		StallScope stall(*this, "graphics-link", shader_hash, "ready-libraries");
 		stall.Stages(stages);
-		linked = m_libraries->Link(created, key, stages, true);
+		linked = m_libraries->Link(created, key, stages, PipelineLibraries::LinkMode::Ready);
 	}
 	if (!linked) {
 		DestroyPreparedPipeline(created);

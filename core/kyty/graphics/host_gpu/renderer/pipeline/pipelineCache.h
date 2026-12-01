@@ -1118,8 +1118,10 @@ private:
 	                                 const DrawTargets& targets) const;
 	[[nodiscard]] bool LiveTargets(const DrawTargets& targets) const;
 	std::atomic<RenderContext*> m_render {nullptr};
+	enum class GraphicsProbe { Whole, ReadyLibraries, CachedLibraries };
 	bool CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
-	                               const std::array<const ShaderModule*, 4>& stages, bool allow_link = true);
+	                               const std::array<const ShaderModule*, 4>& stages,
+	                               GraphicsProbe probe = GraphicsProbe::ReadyLibraries);
 	bool CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                                const std::array<const ShaderModule*, 4>& stages);
 	Pipeline* CachedReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
