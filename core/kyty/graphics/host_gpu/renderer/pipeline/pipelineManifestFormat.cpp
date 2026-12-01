@@ -2,6 +2,7 @@
 #include "common/parallelFor.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -1068,7 +1069,11 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 	r.Flag("neg", flag);
 	s.negative_one_to_one = flag;
 	r.Flag("noclip", flag, true);
+#if defined(ANYPS5_KYTY)
+	s.depth_clip_enable = flag || DynamicDepthClip();
+#else
 	s.depth_clip_enable = flag;
+#endif
 	r.Flag("restart", flag);
 	s.primitive_restart_enable = flag;
 	r.Flag("sshade", flag);
@@ -1244,8 +1249,13 @@ void NormalizeManifestInput(ManifestModule& module) {
 			vertex->mesh.host_subgroup_size = 0;
 		}
 		std::ranges::fill(vertex->clip_space.half_extent, 0.0f);
+		if (module.stage == ShaderType::Vertex) vertex->indirect_draw = false;
 		vertex->stage = {};
 	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&module.input)) {
+		pixel->parameter_mode = ShaderPixelParameterKeyMode(*pixel);
+		for (uint32_t index = 0; index < pixel->target_export_mapping.size(); index++) {
+			if (ShaderPixelExportMappingIsData(*pixel, index)) pixel->target_export_mapping[index] = {};
+		}
 		pixel->stage = {};
 	} else {
 		auto& compute                      = std::get<ShaderComputeInputInfo>(module.input);

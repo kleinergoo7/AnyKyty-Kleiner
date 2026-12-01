@@ -400,6 +400,7 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 	dynamic_state.SetDepthTestEnabled(depth.depth_test_enable);
 	dynamic_state.SetDepthWriteEnabled(depth.depth_write_enable);
 	dynamic_state.SetDepthCompareOp(depth.depth_compare_op);
+	dynamic_state.SetDepthClipEnabled(ctx.GetClipControl().IsZClipEnabled());
 #if !defined(__APPLE__)
 	dynamic_state.SetDepthBoundsTestEnabled(depth.depth_bounds_test_enable);
 	if (depth.depth_bounds_test_enable) {
@@ -2345,6 +2346,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		template_key  = DrawTemplateKey(m_draw_resource_key, pipeline_ptr, *m_draw_targets);
 		draw_template = FindDrawTemplate(template_key, runtimes);
 	}
+	const auto draw_words =
+	    ShaderDrawWords::Of(state.ps_active ? &state.ps_input_info : nullptr, &state.vertex_info[0]);
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
 		auto& vertex = GraphicsStageBindings(state.vertex_info[i].stage);
 		if (draw_template != nullptr) {
@@ -2352,13 +2355,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		} else {
 			PrepareBindings(state.vertex_info[i].stage, vertex);
 		}
-		const auto& layout = state.vertex_info[i].stage.module->info.bindings;
-		if (layout.clip_plane_dwords != 0) {
-			const auto& planes = buffer.GetRegisters().GetUserClipPlanes();
-			EXIT_IF(layout.clip_plane_dwords > planes.size());
-			std::copy_n(planes.begin(), layout.clip_plane_dwords,
-			            vertex.shader_data.begin() + layout.ClipPlaneDword());
-		}
+		CompleteShaderData(vertex, buffer.GetRegisters().GetUserClipPlanes(), draw_words);
 		descriptor_stages[stage_count++] = &vertex;
 	}
 	PreparedBindings* pixel = nullptr;
@@ -2369,6 +2366,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		} else {
 			PrepareBindings(state.ps_input_info.stage, *pixel);
 		}
+		CompleteShaderData(*pixel, {}, draw_words);
 		descriptor_stages[stage_count++] = pixel;
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};

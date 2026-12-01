@@ -4528,6 +4528,18 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 	}
 }
 
+void RenderExecutor::CompleteShaderData(PreparedBindings& prepared, std::span<const uint32_t> clip_planes,
+                                        std::span<const uint32_t> draw_words) {
+	const auto& layout = prepared.runtime->module->info.bindings;
+	if (layout.clip_plane_dwords == 0 && layout.draw_word_count == 0) return;
+	EXIT_IF(layout.clip_plane_dwords > clip_planes.size() || layout.draw_word_count > draw_words.size());
+	std::copy_n(clip_planes.begin(), layout.clip_plane_dwords, prepared.shader_data.begin() + layout.ClipPlaneDword());
+	std::copy_n(draw_words.begin(), layout.draw_word_count, prepared.shader_data.begin() + layout.DrawWordDword());
+	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
+		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
+	}
+}
+
 void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	KYTY_FRAME_STAGE(BindImages);

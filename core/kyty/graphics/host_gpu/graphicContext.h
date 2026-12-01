@@ -58,6 +58,7 @@ struct GraphicContext {
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;
 	bool                               provoking_vertex_last_enabled         = false;
+	bool                               dynamic_depth_clip_enabled            = false;
 	bool                               present_fences_enabled                = false;
 	bool                               checkpoints_enabled                   = false;
 	bool                               buffer_marker_enabled                 = false;

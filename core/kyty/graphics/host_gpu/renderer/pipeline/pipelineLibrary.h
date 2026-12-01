@@ -31,6 +31,8 @@ enum class PipelineLibraryPart : uint32_t {
 };
 
 [[nodiscard]] bool PipelineLibrariesWanted();
+void               SetDynamicDepthClip(bool dynamic);
+[[nodiscard]] bool DynamicDepthClip();
 
 std::string GraphicsLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native);
 std::string GraphicsLibraryLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native,

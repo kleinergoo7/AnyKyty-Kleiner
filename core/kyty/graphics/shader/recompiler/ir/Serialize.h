@@ -272,10 +272,10 @@ KYTY_IO_FIELDS(ResourceSpecialization::Sampler, a, b, c)
 KYTY_IO_FIELDS(ResourceSpecialization, a, b, c)
 template <class Stream, Is<Bindings> Object>
 void Io(Stream& io, Object& object) {
-	auto& [counts, mask, push, dispatch, ray_query, offset, table, clip, mips, strides,
+	auto& [counts, mask, push, dispatch, ray_query, offset, table, clip, draw_words, mips, strides,
 	       formats, banks, runtime_tables, generic, uniform, uniform_index] = object;
 	IoAll(io, counts, mask, push, dispatch, ray_query, offset, table);
-	IoExtendedResources(io, clip);
+	IoExtendedResources(io, clip, draw_words);
 	constexpr uint32_t extended = 1u << 31;
 	uint32_t encoded_strides = strides | (generic ? extended : 0u);
 	IoAll(io, mips, encoded_strides);

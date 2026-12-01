@@ -276,6 +276,23 @@ uint32_t ShaderPixelParameterLocation(const ShaderPixelInputInfo& info,
                                       std::span<const uint32_t> active_inputs, uint32_t input);
 bool     ShaderPixelParameterIsFlat(const ShaderPixelInputInfo& info, uint32_t input);
 bool     ShaderPixelParameterIsCustom(const ShaderPixelInputInfo& info, uint32_t input);
+bool     ShaderPixelParameterAliasing(const ShaderPixelInputInfo& info);
+ShaderPixelParameterMode ShaderPixelParameterKeyMode(const ShaderPixelInputInfo& info);
+bool     ShaderPixelExportMappingIsData(const ShaderPixelInputInfo& info, uint32_t export_index);
+
+struct ShaderDrawWords {
+	static constexpr uint32_t LastVertex = 1u;
+	static constexpr uint32_t Indirect   = 2u;
+	static constexpr uint32_t Flags      = 0u;
+	static constexpr uint32_t Max        = 3u;
+
+	[[nodiscard]] static constexpr uint32_t MappingWord(uint32_t export_index) { return (export_index + 1u) / 4u; }
+	[[nodiscard]] static constexpr uint32_t MappingShift(uint32_t export_index) {
+		return ((export_index + 1u) % 4u) * 8u;
+	}
+	[[nodiscard]] static std::array<uint32_t, Max> Of(const ShaderPixelInputInfo* pixel,
+	                                                  const ShaderVertexInputInfo* vertex);
+};
 
 struct ShaderSharp {
 	uint16_t offset_dw : 15;

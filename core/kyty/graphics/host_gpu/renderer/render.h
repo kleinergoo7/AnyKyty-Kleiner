@@ -297,6 +297,8 @@ public:
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
+	void CompleteShaderData(PreparedBindings& prepared, std::span<const uint32_t> clip_planes,
+	                        std::span<const uint32_t> draw_words);
 	PreparedBindings& ComputeBindings(const ShaderStageRuntime& runtime);
 	PreparedBindings& GraphicsStageBindings(const ShaderStageRuntime& runtime);
 	void FindBuffers(std::span<PreparedBindings* const> stages);

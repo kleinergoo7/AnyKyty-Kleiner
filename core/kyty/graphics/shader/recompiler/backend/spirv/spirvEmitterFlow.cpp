@@ -195,6 +195,35 @@ uint32_t LoadVertexParameter(EmitterState& state, const InputBinding& input, uin
 	return value;
 }
 
+uint32_t LoadProvokingParameter(EmitterState& state, const InputBinding& input, uint32_t chan) {
+	const auto last = Binary(state, spv::OpINotEqual, TypeBool(state),
+	                         Binary(state, spv::OpBitwiseAnd, TypeU32(state), EmitDrawWord(state, ShaderDrawWords::Flags),
+	                                ConstantU32(state, ShaderDrawWords::LastVertex)),
+	                         ConstantU32(state, 0));
+	return Select(state, TypeF32(state), last, LoadVertexParameter(state, input, 2, chan),
+	              LoadVertexParameter(state, input, 0, chan));
+}
+
+uint32_t MapExportComponents(EmitterState& state, uint32_t value, uint32_t vector_type, uint32_t export_index) {
+	const auto component_type = vector_type == TypeF32Vector(state, 4)   ? TypeF32(state)
+	                            : vector_type == TypeI32Vector(state, 4) ? TypeI32(state)
+	                                                                     : TypeU32(state);
+	const auto word  = EmitDrawWord(state, ShaderDrawWords::MappingWord(export_index));
+	const auto shift = ShaderDrawWords::MappingShift(export_index);
+	uint32_t   components[4] {};
+	for (uint32_t component = 0; component < 4u; component++) {
+		const auto select = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), select, word,
+		                          ConstantU32(state, shift + component * 2u), ConstantU32(state, 2));
+		components[component] = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpVectorExtractDynamic, component_type, components[component], value, select);
+	}
+	const auto mapped = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, vector_type, mapped, components[0], components[1],
+	                          components[2], components[3]);
+	return mapped;
+}
+
 uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint32_t attr,
                             uint32_t chan, std::optional<uint32_t> half) {
 	const auto select = [&](uint32_t value) {
@@ -219,9 +248,7 @@ uint32_t EmitPixelAttribute(EmitterState& state, const InputBinding& input, uint
 		return select(component);
 	}
 	if (PixelParameterIsFlat(state, attr)) {
-		const auto vertex =
-		    state.input_info.pixel->parameter_mode == ShaderPixelParameterMode::LastVertex ? 2u : 0u;
-		return select(LoadVertexParameter(state, input, vertex, chan));
+		return select(LoadProvokingParameter(state, input, chan));
 	}
 	const auto barycentric_kind = state.input_info.pixel->ps_no_perspective
 	                                  ? IR::StageInputKind::BaryCoordNoPerspective
@@ -270,12 +297,9 @@ uint32_t EmitInterpolationParameter(ValueEmitContext& ctx, uint32_t attr, uint32
 	if (!input->per_vertex) {
 		return EmitAttribute(ctx.state, attr, chan);
 	}
-	uint32_t selected_vertex = (mode + 1u) % 3u;
-	if (mode == 2u && PixelParameterIsFlat(state, attr)) {
-		selected_vertex =
-		    state.input_info.pixel->parameter_mode == ShaderPixelParameterMode::LastVertex ? 2u : 0u;
-	}
-	uint32_t value = LoadVertexParameter(state, *input, selected_vertex, chan);
+	uint32_t value = mode == 2u && PixelParameterIsFlat(state, attr)
+	                     ? LoadProvokingParameter(state, *input, chan)
+	                     : LoadVertexParameter(state, *input, (mode + 1u) % 3u, chan);
 	if (!PixelParameterIsCustom(state, attr) && mode < 2u) {
 		const auto delta = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpFSub, TypeF32(state), delta, value,
@@ -618,7 +642,9 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 #if defined(ANYPS5_KYTY)
 			const auto unmapped = value;
 #endif
-			if (!mapping.IsIdentity()) {
+			if (ShaderPixelExportMappingIsData(*state.input_info.pixel, exp.index)) {
+				value = MapExportComponents(state, value, vector_type, exp.index);
+			} else if (!mapping.IsIdentity()) {
 				const auto mapped = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpVectorShuffle, vector_type, mapped, value, value,
 				                          mapping.Map(0), mapping.Map(1), mapping.Map(2),
@@ -774,6 +800,19 @@ uint32_t EmitMeshDrawParameter(ValueEmitContext& ctx, const IR::Inst& inst) {
 	    pointer, state.mesh_payload, ConstantU32(state, index));
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
 	return value;
+}
+
+uint32_t EmitDrawWord(EmitterState& state, uint32_t word) {
+	if (word >= state.program.bindings.draw_word_count) return ConstantU32(state, 0);
+	return EmitShaderDataDwordLoad(state, state.program.bindings.DrawWordDword() + word);
+}
+
+uint32_t EmitGetDrawWord(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (!inst.Arg(0).IsImmediate() || inst.Arg(0).U32() >= ShaderDrawWords::Max ||
+	    inst.Arg(0).U32() >= ctx.state.program.bindings.draw_word_count) {
+		ctx.Fail(inst, "invalid draw word");
+	}
+	return EmitDrawWord(ctx.state, inst.Arg(0).U32());
 }
 
 uint32_t EmitGetUserData(EmitterState& state, IR::ScalarReg reg) {

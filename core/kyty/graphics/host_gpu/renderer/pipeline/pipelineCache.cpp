@@ -5006,7 +5006,11 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 
 	const auto& clip_control               = ctx.GetClipControl();
 	static_params.negative_one_to_one      = !clip_control.dx_clip_space;
+#if defined(ANYPS5_KYTY)
+	static_params.depth_clip_enable        = clip_control.IsZClipEnabled() || DynamicDepthClip();
+#else
 	static_params.depth_clip_enable        = clip_control.IsZClipEnabled();
+#endif
 	static_params.topology                 = state.topology;
 	static_params.primitive_restart_enable = state.primitive_restart_enable;
 	static_params.samples                  = attachment_samples;

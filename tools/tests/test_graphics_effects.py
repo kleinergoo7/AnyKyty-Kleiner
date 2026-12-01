@@ -76,10 +76,20 @@ class EffectStates(unittest.TestCase):
         headers = {VS: [vertex_header()], PS: [pixel_header()]}
         builder = effects.build(bundles(), headers, hash64, True, False)
         pixels = modules(builder, "ps")
+        self.assertEqual(sum("param=Rectangle" in text for text in pixels), 0)
+        self.assertEqual(sum("uint=2" in text for text in pixels), 1)
+        self.assertEqual(len(modules(builder, "vs")), 1)
+        self.assertEqual(sum("topo=PatchList pcp=3" in line for line in builder.pipelines), 2)
+
+    def test_rectangle_parameters_keep_a_module_only_for_aliased_inputs(self):
+        headers = {VS: [vertex_header()], PS: [pixel_header(inputs=(0x0, 0x400000))]}
+        builder = effects.build(bundles(), headers, hash64, True, False)
+        pixels = modules(builder, "ps")
+        self.assertIn("in=0,400", pixels[0].split())
         self.assertEqual(sum("param=Rectangle" in text for text in pixels), 2)
-        self.assertEqual(sum("uint=2" in text for text in pixels), 2)
-        self.assertEqual(len(modules(builder, "vs")), 2)
-        self.assertEqual(sum("topo=PatchList pcp=3" in line for line in builder.pipelines), 4)
+        self.assertTrue(effects.parameters_alias([0x0, 0x400], 0))
+        self.assertFalse(effects.parameters_alias([0x0, 0x400], 2))
+        self.assertFalse(effects.parameters_alias([0x0, 0x405], 0))
 
     def test_blended_wide_export_is_not_an_integer_candidate(self):
         self.assertEqual(effects.uint_candidates([4, 1], [0, 1], [dict(enable=0), dict(enable=1)], True), [0])
@@ -100,13 +110,13 @@ class EffectStates(unittest.TestCase):
         self.assertFalse(any("dual" in text.split() for text in modules(exact, "ps")))
         candidates = effects.build(bundles(), headers, hash64, True, False)
         duals = [text for text in modules(candidates, "ps") if "dual" in text.split()]
-        self.assertEqual(len(duals), 2)
+        self.assertEqual(len(duals), 1)
         self.assertTrue(all("omode=4,4" in text.split() for text in duals))
         declared = effects.build(bundles(blend_state()), headers, hash64, True, False)
         self.assertFalse(any("dual" in text.split() for text in modules(declared, "ps")))
         headers[PS] = [pixel_header(color_format=0x44, mask=0xff)]
         pair = effects.build(bundles(), headers, hash64, True, False)
-        self.assertEqual(sum("dual" in text.split() for text in modules(pair, "ps")), 2)
+        self.assertEqual(sum("dual" in text.split() for text in modules(pair, "ps")), 1)
 
     def test_alpha_to_coverage_turns_early_tests_off(self):
         headers = {VS: [vertex_header()], PS: [pixel_header()]}

@@ -351,6 +351,32 @@ void DefineImageArray(EmitterState& state, ImageDefinition& definition, const IR
 	return false;
 }
 
+[[nodiscard]] uint32_t DrawWordCount(const EmitterState& state) {
+	uint32_t count = 0;
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == IR::ValueOpcode::GetDrawWord && inst.Arg(0).IsImmediate()) {
+				count = std::max(count, inst.Arg(0).U32() + 1u);
+			}
+		}
+	}
+	if (state.program.stage == ShaderType::Pixel) {
+		for (const auto& input: state.inputs) {
+			if (input.kind == IR::StageInputKind::Parameter && input.per_vertex &&
+			    PixelParameterIsFlat(state, input.location)) {
+				count = std::max(count, ShaderDrawWords::Flags + 1u);
+			}
+		}
+		for (const auto& output: state.outputs) {
+			if (output.kind == IR::StageOutputKind::Mrt &&
+			    ShaderPixelExportMappingIsData(*state.input_info.pixel, output.index)) {
+				count = std::max(count, ShaderDrawWords::MappingWord(output.index) + 1u);
+			}
+		}
+	}
+	return std::min(count, ShaderDrawWords::Max);
+}
+
 void DefineDescriptors(EmitterState& state) {
 	using Kind = IR::DescriptorBindingKind;
 	auto& info = state.program.info;
@@ -461,6 +487,7 @@ void DefineDescriptors(EmitterState& state) {
 	}
 	bindings.table_block_dwords = table ? 2u : 0u;
 	bindings.clip_plane_dwords = 4u * std::bit_width(state.user_clip_planes);
+	bindings.draw_word_count   = DrawWordCount(state);
 	bindings.push_data_start_dword =
 	    IR::PushData::StartFor(bindings.push_data_start_dword, bindings.ShaderDataDwords());
 	counts[static_cast<size_t>(Kind::ShaderData)] =

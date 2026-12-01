@@ -698,6 +698,7 @@ struct Bindings {
 	uint32_t memory_offset_dword = 0;
 	uint32_t table_block_dwords  = 0;
 	uint32_t clip_plane_dwords   = 0;
+	uint32_t draw_word_count     = 0;
 	uint32_t mip_stats_count = 0;
 	uint32_t stride_count = 0;
 	uint32_t format_count = 0;
@@ -722,7 +723,8 @@ struct Bindings {
 	[[nodiscard]] uint32_t RuntimeTableDword() const { return TableBlockDword() + table_block_dwords; }
 	[[nodiscard]] uint32_t ClipPlaneDword() const { return RuntimeTableDword() + runtime_table_count; }
 	[[nodiscard]] bool     UsesRuntimeTables() const { return runtime_table_count != 0u; }
-	[[nodiscard]] uint32_t ShaderDataDwords() const { return ClipPlaneDword() + clip_plane_dwords; }
+	[[nodiscard]] uint32_t DrawWordDword() const { return ClipPlaneDword() + clip_plane_dwords; }
+	[[nodiscard]] uint32_t ShaderDataDwords() const { return DrawWordDword() + draw_word_count; }
 	[[nodiscard]] bool UsesPushData() const {
 		return push_data_start_dword != PushData::NoStart;
 	}

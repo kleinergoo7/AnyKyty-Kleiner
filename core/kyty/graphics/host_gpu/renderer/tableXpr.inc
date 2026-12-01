@@ -108,6 +108,7 @@ struct RenderExecutor::TableVariant {
 	bool                           has_depth      = false;
 	bool                           has_stencil    = false;
 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX> mapping {};
+	std::array<uint32_t, ShaderDrawWords::Max>                                draw_words {};
 };
 
 template <typename T>
@@ -1946,6 +1947,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 	}
 	ShaderRecompiler::IR::PushData push_data;
 	uint32_t                       push_dwords = 0;
+	auto draw_words = variant.draw_words;
+	if (direct == nullptr || direct->indirect) draw_words[ShaderDrawWords::Flags] |= ShaderDrawWords::Indirect;
 	for (uint32_t st = 0; st < stages; ++st) {
 		const auto& program  = *pair.programs[st];
 		const auto& bindings = program.bindings;
@@ -1960,6 +1963,8 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 				push_data.dwords[bindings.push_data_start_dword + bindings.MipStatsDword() + i] = table.lod_stats[i];
 		push_data.dwords[bindings.push_data_start_dword + bindings.TableBlockDword()]     = static_cast<uint32_t>(blocks[st]);
 		push_data.dwords[bindings.push_data_start_dword + bindings.TableBlockDword() + 1] = static_cast<uint32_t>(blocks[st] >> 32u);
+		std::copy_n(draw_words.begin(), std::min(bindings.draw_word_count, ShaderDrawWords::Max),
+		            push_data.dwords.begin() + bindings.push_data_start_dword + bindings.DrawWordDword());
 	}
 	if (push_dwords != 0)
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, push_dwords * sizeof(uint32_t),
@@ -2336,6 +2341,9 @@ void RenderExecutor::TableStore(CommandBuffer& buffer, const DrawRenderState& st
 	variant->has_depth      = rendering.depth_stencil_attachment.has_depth;
 	variant->has_stencil    = rendering.depth_stencil_attachment.has_stencil;
 	variant->fetch_embedded = state.vertex_info[0].has_dynamic_vertex_fetch;
+	variant->draw_words =
+	    ShaderDrawWords::Of(state.ps_active ? &state.ps_input_info : nullptr, &state.vertex_info[0]);
+	variant->draw_words[ShaderDrawWords::Flags] &= ~ShaderDrawWords::Indirect;
 	NativeXprCaptureState(state, rendering, table.store_state, dynamic_state);
 }
 
