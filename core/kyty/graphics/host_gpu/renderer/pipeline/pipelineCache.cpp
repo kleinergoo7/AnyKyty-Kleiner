@@ -3710,6 +3710,7 @@ const ShaderModule* PipelineCache::ChainModule(const ShaderParams& params, Input
 				runtime.indirect_args_address = input_info.indirect_args_address;
 			}
 			runtime.runtime_stride = RuntimeStride(key.stage, params.hash);
+			runtime.runtime_compute_buffer_addresses = key.stage == ShaderType::Compute;
 			if (!ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources,
 			                                                specialization)) {
 				t_chain_refusal = ChainRefusal::NotReadableAhead;

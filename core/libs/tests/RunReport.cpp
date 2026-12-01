@@ -21,6 +21,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <algorithm>
 #include <thread>
 #include <vector>
 
@@ -237,6 +238,46 @@ void SignalQuitTests() {
     collector.Finish(RunReport::Exit::Clean, {RunReport::Kind::None, RunReport::Reason::GuestExit, std::nullopt}, 0);
     const auto report = Read(collector.ReportPath());
     Require(Contains(report, "\"reason\": \"quit-requested\"") && Contains(report, "without its window being closed") && !Contains(report, "The window was closed."), "a quit without a window close was reported as a closed window: " + report);
+}
+
+void BufferDefectTests() {
+    Directory executable, user;
+    RunReport::Collector collector(SettingsFor(executable.path, user.path, IdA));
+    Require(collector.Start(), "the collector did not start");
+    const std::uint64_t first = 0x0123456789abcdefull;
+    const std::uint64_t second = 0xfedcba9876543210ull;
+    const auto note = [&](std::uint64_t program, RunReport::BufferDefect defect, std::uint32_t format) {
+        collector.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(defect, format),
+                                    static_cast<std::int32_t>(static_cast<std::uint32_t>(program)),
+                                    static_cast<std::int32_t>(static_cast<std::uint32_t>(program >> 32u)));
+    };
+    {
+        auto held = collector.LockTablesForTest();
+        for (int i = 0; i < 3; ++i) note(first, RunReport::BufferDefect::UndecodableFormat, 79);
+        note(second, RunReport::BufferDefect::ReservedDstSel, 30);
+        note(second, RunReport::BufferDefect::UndecodableFormat, 0);
+    }
+    const auto observed = collector.Snapshot(RunReport::Exit::Clean, {}, 0).observed;
+    Require(observed.renderFailureCount == 5 && observed.renderFailures.size() == 3, "buffer defects were not counted");
+    const auto has = [&](std::string_view cause, std::string_view where, std::int64_t count) {
+        return std::ranges::any_of(observed.renderFailures, [&](const RunReport::RenderFailure& failure) {
+            return failure.kind == "buffer" && failure.cause == cause && failure.format == where && failure.count == count;
+        });
+    };
+    Require(has("undecodable buffer format", "format 79 in program 0123456789abcdef", 3) &&
+                has("reserved buffer dst_sel", "format 30 in program fedcba9876543210", 1) &&
+                has("undecodable buffer format", "format 0 in program fedcba9876543210", 1),
+            "buffer defects lost their program, format or cause");
+    std::vector<std::thread> threads;
+    for (std::uint64_t thread = 0; thread < 4; ++thread) {
+        threads.emplace_back([&, thread] {
+            for (std::uint64_t program = 1; program <= 40; ++program)
+                note((thread << 40u) | program, RunReport::BufferDefect::ReservedDstSel, 5);
+        });
+    }
+    for (auto& thread : threads) thread.join();
+    const auto crowded = collector.Snapshot(RunReport::Exit::Clean, {}, 0).observed;
+    Require(crowded.renderFailureCount == 165, "buffer defects were lost when the program table filled up");
 }
 
 void ConcurrentFinishTests() {
@@ -1519,6 +1560,21 @@ void Dump(const fs::path& directory) {
     collector.NoteMissingFunction("libSceNpTrophy", "sceNpTrophyCreateContext", "core/libs/prx/libSceNpTrophy/a.cpp:10");
     collector.Finish(RunReport::Exit::Clean, {}, 0);
     fs::copy_file(collector.ReportPath(), directory / "collector-clean.json", fs::copy_options::overwrite_existing);
+    Directory bufferExecutable, bufferUser;
+    RunReport::Collector buffers(Covered(bufferExecutable.path, bufferUser.path, IdB));
+    buffers.Start();
+    {
+        auto held = buffers.LockTablesForTest();
+        buffers.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(RunReport::BufferDefect::UndecodableFormat, 79),
+                                  static_cast<std::int32_t>(0x89abcdefu), static_cast<std::int32_t>(0x01234567u));
+        buffers.NoteRenderFailure(RunReport::FailureKind::Buffer, RunReport::BufferDefectCause(RunReport::BufferDefect::ReservedDstSel, 30),
+                                  static_cast<std::int32_t>(0x89abcdefu), static_cast<std::int32_t>(0x01234567u));
+    }
+    buffers.Finish(RunReport::Exit::Clean, {}, 0);
+    const auto bufferReport = Read(buffers.ReportPath());
+    Require(Contains(bufferReport, "\"kind\": \"buffer\"") && Contains(bufferReport, "undecodable buffer format"),
+            "a buffer defect is missing from the written report: " + bufferReport);
+    fs::copy_file(buffers.ReportPath(), directory / "collector-buffer-defects.json", fs::copy_options::overwrite_existing);
 }
 
 #ifndef _WIN32
@@ -1710,6 +1766,7 @@ int main(int argc, char** argv) {
         Run("privacy", PrivacyTests);
         Run("serialize", SerializeTests);
         Run("finish", FinishTests);
+        Run("buffer-defects", BufferDefectTests);
         Run("signal-quit", SignalQuitTests);
         Run("concurrent-finish", ConcurrentFinishTests);
         Run("fallback", FallbackTests);

@@ -948,6 +948,11 @@ struct Tally {
 	int                        missing    = 0;
 	int                        recipes    = 0;
 	size_t                     buffer_recipes_saved = 0;
+	size_t                     buffer_surplus       = 0;
+	size_t                     buffer_recipes_shared = 0;
+	size_t                     buffer_variety        = 0;
+	std::map<std::string, int> buffer_variety_causes;
+	std::map<std::string, int> buffer_causes;
 	size_t                     buffer_image_recipes_saved = 0;
 	int                        exact      = 0;
 	int                        benched    = 0;
@@ -992,6 +997,11 @@ struct Tally {
 		missing += other.missing;
 		recipes += other.recipes;
 		buffer_recipes_saved += other.buffer_recipes_saved;
+		buffer_surplus += other.buffer_surplus;
+		buffer_recipes_shared += other.buffer_recipes_shared;
+		buffer_variety += other.buffer_variety;
+		for (const auto& [kind, count]: other.buffer_variety_causes) buffer_variety_causes[kind] += count;
+		for (const auto& [kind, count]: other.buffer_causes) buffer_causes[kind] += count;
 		buffer_image_recipes_saved += other.buffer_image_recipes_saved;
 		exact += other.exact;
 		benched += other.benched;
@@ -1545,10 +1555,94 @@ std::string SpecText(const ManifestModule& recipe, const Spec& specialization) {
 	return out;
 }
 
+std::string BufferSlotClass(const IR::ResourcePlan& plan, uint32_t index) {
+	if (index >= plan.info.buffers.size()) return "child";
+	const auto& base = plan.info.buffers[index];
+	if (base.indirect_root != IR::BufferResource::NoIndirectBuffer || !base.indirect_resources.empty()) return "indirect-root";
+	if (base.source < plan.descriptor_sources.size() && plan.descriptor_sources[base.source].indirect_descriptor)
+		return "indirect-source";
+	if (index >= plan.buffer_vector_access.size() || !plan.buffer_vector_access[index]) return "scalar";
+	if (index < plan.buffer_feeds_descriptors.size() && plan.buffer_feeds_descriptors[index]) return "feeds-descriptors";
+	return "direct";
+}
+
+void CountBufferSurplus(const IR::ResourcePlan& plan, const std::vector<std::pair<uint32_t, Spec>>& all, Tally& tally,
+                        bool ignore_images) {
+	std::vector<std::pair<uint32_t, Spec>> recipes;
+	for (const auto& [cursor, spec]: all) {
+		auto found = std::ranges::find_if(recipes, [&](const auto& seen) {
+			return seen.first == cursor && seen.second.buffers == spec.buffers &&
+			       (ignore_images || (seen.second.images == spec.images && seen.second.samplers == spec.samplers));
+		});
+		if (found == recipes.end()) recipes.emplace_back(cursor, spec);
+	}
+	if (!ignore_images) {
+		bool indirect = false, feeds = false;
+		for (uint32_t i = 0; i < plan.info.buffers.size(); ++i) {
+			const auto slot = BufferSlotClass(plan, i);
+			indirect |= slot == "indirect-root" || slot == "indirect-source";
+			feeds |= slot == "feeds-descriptors";
+		}
+		if (indirect) tally.outcomes["programs-with-indirect-buffers"]++;
+		if (feeds) tally.outcomes["programs-with-vector-descriptor-feeding-buffers"]++;
+		for (const auto& [cursor, spec]: recipes) {
+			if (spec.buffers.size() > plan.info.buffers.size()) tally.outcomes["recipes-with-indirect-children"]++;
+			for (uint32_t i = 0; i < spec.buffers.size(); ++i) {
+				const auto slot = BufferSlotClass(plan, i);
+				if ((spec.buffers[i].packed_stride & IR::RuntimeBufferAddressing) != 0u) tally.outcomes["slots-runtime-" + slot]++;
+				else tally.outcomes["slots-static-" + slot]++;
+			}
+		}
+	}
+	auto& surplus = ignore_images ? tally.buffer_variety : tally.buffer_surplus;
+	auto& causes_out = ignore_images ? tally.buffer_variety_causes : tally.buffer_causes;
+	std::vector<std::vector<const Spec*>> buckets;
+	std::vector<std::pair<uint32_t, const Spec*>> heads;
+	for (const auto& [cursor, spec]: recipes) {
+		auto found = std::ranges::find_if(heads, [&](const auto& head) {
+			return head.first == cursor &&
+			       (ignore_images || (head.second->images == spec.images && head.second->samplers == spec.samplers));
+		});
+		if (found == heads.end()) {
+			heads.emplace_back(cursor, &spec);
+			buckets.push_back({&spec});
+		} else {
+			buckets[static_cast<size_t>(found - heads.begin())].push_back(&spec);
+		}
+	}
+	for (const auto& bucket: buckets) {
+		if (bucket.size() < 2u) continue;
+		surplus += bucket.size() - 1u;
+		std::set<std::string> causes;
+		const auto& first = *bucket.front();
+		for (const auto* spec: bucket) {
+			if (spec->buffers.size() != first.buffers.size()) causes.insert("children-count");
+			const auto count = std::min(spec->buffers.size(), first.buffers.size());
+			for (uint32_t i = 0; i < count; ++i) {
+				const auto& a = first.buffers[i];
+				const auto& b = spec->buffers[i];
+				if (a == b) continue;
+				const auto slot = BufferSlotClass(plan, i);
+				if (a.packed_stride != b.packed_stride) causes.insert(slot + ":packed_stride");
+				if (a.descriptor_format != b.descriptor_format) causes.insert(slot + ":format");
+				if (a.descriptor_swizzle != b.descriptor_swizzle) causes.insert(slot + ":swizzle");
+				if (a.zero_stride_oob != b.zero_stride_oob) causes.insert(slot + ":zero_stride_oob");
+				if (a.scalar_empty != b.scalar_empty) causes.insert(slot + ":scalar_empty");
+				if (a.indirect_root != b.indirect_root) causes.insert(slot + ":indirect_root");
+				if (a.indirect_mapping_offset != b.indirect_mapping_offset) causes.insert(slot + ":mapping_offset");
+				if (a.indirect_search_iterations != b.indirect_search_iterations) causes.insert(slot + ":search_iterations");
+			}
+		}
+		for (const auto& cause: causes) causes_out[cause] += static_cast<int>(bucket.size() - 1u);
+	}
+}
+
 struct Bench {
 	const std::unordered_map<uint64_t, std::vector<uint32_t>>& code;
 	const std::unordered_set<uint64_t>&                         runtime_stride;
 	bool                                                         count_buffer_recipes = false;
+	std::string                                                  emit_recipes;
+	bool                                                         emit_first_only = false;
 	bool                                                         verbose = false;
 	bool                                                         serve   = false;
 	bool                                                         rebuild = false;
@@ -1693,6 +1787,7 @@ struct Bench {
 			using Recipe = std::pair<uint32_t, Spec>;
 			std::vector<Recipe> before;
 			std::vector<Recipe> after;
+			std::vector<Recipe> full;
 			std::vector<Recipe> combined;
 			for (const auto* recipe: group.recipes) {
 				Recipe shape {recipe->push_data_cursor, recipe->specialization};
@@ -1701,9 +1796,43 @@ struct Bench {
 					IR::ReadComputeBufferAddressesAtRunTime(plan, shape.second);
 				Recipe without_images {shape.first, WithoutDataImages(plan, shape.second)};
 				if (std::ranges::find(combined, without_images) == combined.end()) combined.push_back(std::move(without_images));
-				if (std::ranges::find(after, shape) == after.end()) after.push_back(std::move(shape));
+				if (std::ranges::find(after, shape) == after.end()) after.push_back(shape);
+				if (IR::ResourceSpecializationFits(translated_program->program, recipe->specialization)) {
+					shape.second = recipe->specialization;
+					NormalizeManifestSpecialization(*recipe, plan, runtime_stride.contains(key.program), shape.second);
+				}
+				if (std::ranges::find(full, shape) == full.end()) full.push_back(std::move(shape));
 			}
 			tally.buffer_recipes_saved += before.size() - after.size();
+			tally.buffer_recipes_shared += after.size() - full.size();
+			CountBufferSurplus(plan, full, tally, false);
+			CountBufferSurplus(plan, full, tally, true);
+			if (!emit_recipes.empty()) {
+				auto emit_options = StageCompileOptions(input, 32u);
+				emit_options.shader_hash                 = key.program;
+				emit_options.user_data                   = user_data;
+				emit_options.native_ray_tracing          = true;
+				emit_options.dump_ir                     = false;
+				emit_options.runtime_buffer_descriptors  = first.runtime_buffers;
+				emit_options.runtime_sampler_descriptors = first.runtime_samplers;
+				const auto& decoded = kept_source->linked ? kept_source->linked->decoded : kept_source->decoded;
+				for (uint32_t n = 0; n < (emit_first_only ? std::min<size_t>(full.size(), 1u) : full.size()); ++n) {
+					if (!IR::ResourceSpecializationFits(translated_program->program, full[n].second)) continue;
+					auto copy = Recompiler::TranslateProgram(decoded, emit_options);
+					const auto result = Recompiler::CompileProgram(std::move(copy), emit_options, full[n].second, full[n].first);
+					if (result.spirv.empty()) {
+						tally.outcomes["emit-failed"]++;
+						continue;
+					}
+					std::ofstream out(emit_recipes + "/" + fmt::format("{:016x}.u{}.c{}.{}", key.program, key.user_data,
+					                                                  key.function_code.size(), n) + ".spv",
+					                  std::ios::binary);
+					out.write(reinterpret_cast<const char*>(result.spirv.data()),
+					          static_cast<std::streamsize>(result.spirv.size() * 4u));
+					tally.outcomes["emitted"]++;
+					tally.generated += result.spirv.size();
+				}
+			}
 			tally.buffer_image_recipes_saved += before.size() - combined.size();
 			return;
 		}
@@ -2301,13 +2430,17 @@ int main(int argc, char** argv) {
 	}
 	if (argc >= 2 && std::string_view(argv[1]) == "--prepare-coverage") return RunPrepareCoverage(argc, argv);
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N] [--count-buffer-recipes]\n");
+		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N] [--count-buffer-recipes] [--emit-recipes dir [--largest N] [--first-recipe] [--programs list]]\n");
 		return 2;
 	}
 	uint64_t only    = 0;
 	uint32_t threads = 1;
 	bool     serve   = false;
 	bool     count_buffer_recipes = false;
+	std::string emit_recipes;
+	std::unordered_set<uint64_t> programs;
+	size_t      largest = 0;
+	bool        first_recipe = false;
 	size_t   bases   = 3;
 	std::string rebuild;
 	std::string spirv;
@@ -2328,6 +2461,19 @@ int main(int argc, char** argv) {
 		else if (arg == "--threads" && i + 1 < argc) threads = static_cast<uint32_t>(std::stoul(argv[++i]));
 		else if (arg == "--serve") serve = true;
 		else if (arg == "--count-buffer-recipes") count_buffer_recipes = true;
+		else if (arg == "--emit-recipes" && i + 1 < argc) {
+			count_buffer_recipes = true;
+			emit_recipes         = argv[++i];
+		} else if (arg == "--largest" && i + 1 < argc) {
+			largest = std::stoul(argv[++i]);
+		} else if (arg == "--first-recipe") {
+			first_recipe = true;
+		} else if (arg == "--programs" && i + 1 < argc) {
+			std::ifstream list(argv[++i]);
+			std::string   line;
+			while (std::getline(list, line))
+				if (!line.empty()) programs.insert(std::stoull(line, nullptr, 16));
+		}
 		else if (arg == "--bases" && i + 1 < argc) bases = std::stoul(argv[++i]);
 		else if (arg == "--rebuild" && i + 1 < argc) rebuild = argv[++i];
 		else if (arg == "--spirv" && i + 1 < argc) spirv = argv[++i];
@@ -2367,10 +2513,22 @@ int main(int argc, char** argv) {
 		for (const auto& module: reference.modules)
 			if (module.stage == ShaderType::Compute) shared[module.ProgramHash()].push_back(module.specialization);
 	}
+	if (largest != 0u) {
+		std::vector<std::pair<size_t, uint64_t>> sizes;
+		std::unordered_set<uint64_t>             seen;
+		for (const auto& module: manifest.modules) {
+			if (module.stage != ShaderType::Compute || !seen.insert(module.ProgramHash()).second) continue;
+			const auto found = code.find(module.code_hash);
+			if (found != code.end()) sizes.emplace_back(found->second.size(), module.ProgramHash());
+		}
+		std::ranges::sort(sizes, std::greater {});
+		for (size_t i = 0; i < sizes.size() && programs.size() < largest; ++i) programs.insert(sizes[i].second);
+	}
 	std::map<GroupKey, Group> grouped;
 	for (const auto& module: manifest.modules) {
 		if (module.stage != ShaderType::Compute) continue;
 		if (only != 0u && module.ProgramHash() != only) continue;
+		if (!programs.empty() && !programs.contains(module.ProgramHash())) continue;
 		const auto& input = std::get<ShaderComputeInputInfo>(module.input);
 		GroupKey key {.program = module.ProgramHash(), .user_data = module.user_data_count,
 		              .runtime_buffers = module.runtime_buffers, .runtime_samplers = module.runtime_samplers,
@@ -2402,7 +2560,7 @@ int main(int argc, char** argv) {
 	}
 	std::printf("modules %zu skipped %u compute groups %zu\n", manifest.modules.size(), skipped, groups.size());
 	const Bench           bench {.code = code, .runtime_stride = runtime_stride,
-	                             .count_buffer_recipes = count_buffer_recipes, .verbose = only != 0u && !serve,
+	                             .count_buffer_recipes = count_buffer_recipes, .emit_recipes = emit_recipes, .emit_first_only = first_recipe, .verbose = only != 0u && !serve,
 	                             .serve = serve || !rebuild.empty() || !spirv.empty(), .rebuild = !rebuild.empty(),
 	                             .vary = serve, .spirv_dir = spirv, .bases_per_program = bases,
 	                             .leave_one_out = leave_one_out, .shared_recipes = against.empty() ? nullptr : &shared,
@@ -2423,6 +2581,19 @@ int main(int argc, char** argv) {
 		    [](size_t count, const Group* group) { return count + group->recipes.size(); });
 		std::printf("compute recipes %zu -> %zu across %zu groups (%d translated, %d failed, %d missing code)\n",
 		            before, before - total.buffer_recipes_saved, groups.size(), total.translated, total.failed, total.missing);
+		std::printf("with run-time strides and shared empty buffers %zu; buffer-induced surplus %zu\n",
+		            before - total.buffer_recipes_saved - total.buffer_recipes_shared, total.buffer_surplus);
+		for (const auto& [kind, count]: total.outcomes) std::printf("%6d %s\n", count, kind.c_str());
+		if (!emit_recipes.empty()) std::printf("emitted words %zu\n", total.generated);
+		std::vector<std::pair<int, std::string>> causes;
+		for (const auto& [kind, count]: total.buffer_causes) causes.emplace_back(count, kind);
+		std::ranges::sort(causes, std::greater {});
+		for (const auto& [count, kind]: causes) std::printf("%6d %s\n", count, kind.c_str());
+		std::printf("buffer variety with images and samplers ignored %zu\n", total.buffer_variety);
+		causes.clear();
+		for (const auto& [kind, count]: total.buffer_variety_causes) causes.emplace_back(count, kind);
+		std::ranges::sort(causes, std::greater {});
+		for (const auto& [count, kind]: causes) std::printf("%6d %s\n", count, kind.c_str());
 		std::printf("compute recipes with heap and bank images left out of the key %zu -> %zu; %d of %d programs with images keep image fields\n",
 		            before, before - total.buffer_image_recipes_saved, total.image_roots["programs-keeping-image-fields"],
 		            total.image_roots["programs-with-images"]);

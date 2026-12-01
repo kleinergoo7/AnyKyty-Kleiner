@@ -28,8 +28,7 @@ bool DryRunSpecialization(const ManifestModule& recipe, const IR::Program& progr
                           bool runtime_stride, IR::ResourceSpecialization& specialization, std::string& refusal) {
 	specialization = recipe.specialization;
 	if (!ResolveManifestSpecialization(recipe, program, plan, specialization, refusal)) return false;
-	if (runtime_stride) IR::ReadStridesAtRunTime(plan, specialization);
-	if (recipe.stage == ShaderType::Compute) IR::ShareNullBufferVariants(plan, specialization, runtime_stride);
+	FinishManifestSpecialization(recipe, plan, runtime_stride, specialization);
 	return true;
 }
 

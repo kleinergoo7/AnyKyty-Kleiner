@@ -1111,6 +1111,26 @@ static void NoteNullImage(RunReport::NullImageCause cause, vk::Format image_form
 	}
 }
 
+static void NoteBufferFormatDefects(const ShaderModule& module, const ShaderRecompiler::IR::ResourceSnapshot& snapshot) {
+	namespace IR = ShaderRecompiler::IR;
+	const auto& buffers = module.info.info.buffers;
+	const auto  program = module.info.shader_hash;
+	for (uint32_t i = 0; i < buffers.size() && i < snapshot.buffers.size(); ++i) {
+		const auto& resource = buffers[i];
+		if (!resource.formatted || snapshot.buffers[i].dword_count != 4u) continue;
+		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
+		if (descriptor.NumRecords() == 0u) continue;
+		const auto found = IR::FindFormattedBufferDefect(module.plan, resource, i, descriptor);
+		if (found == IR::FormattedBufferDefect::None) continue;
+		const auto defect = found == IR::FormattedBufferDefect::UndecodableFormat ? RunReport::BufferDefect::UndecodableFormat
+		                                                                          : RunReport::BufferDefect::ReservedDstSel;
+		Common::FrameProfile::RecordFailure(static_cast<uint8_t>(RunReport::FailureKind::Buffer),
+		                                    RunReport::BufferDefectCause(defect, static_cast<uint32_t>(descriptor.Format())),
+		                                    static_cast<int32_t>(static_cast<uint32_t>(program)),
+		                                    static_cast<int32_t>(static_cast<uint32_t>(program >> 32u)));
+	}
+}
+
 static TextureBinding DeclineTableView(TextureCache::ImageDesc& desc, vk::Format image_format,
                                        vk::Format view_format) {
 	NoteNullImage(RunReport::NullImageCause::IncompatibleView, image_format, view_format);
@@ -4471,6 +4491,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		}
 	}
 	EXIT_IF(!ShaderRecompiler::IR::WriteSnapshotWords(layout, program.info.buffers, snapshot, prepared.shader_data));
+	if (Common::FrameProfile::FailureRecording()) [[unlikely]] NoteBufferFormatDefects(*prepared.runtime->module, snapshot);
 	for (uint32_t i = 0; i < layout.mip_stats_count; i++) {
 		const auto& resource = program.info.images[i];
 		const auto& value    = snapshot.images[i];

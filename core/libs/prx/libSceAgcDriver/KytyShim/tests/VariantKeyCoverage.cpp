@@ -56,28 +56,48 @@ struct Plan {
 	IR::ResourcePlan       plan;
 };
 
-Plan Translate() {
-	const std::vector<uint32_t> code {ShiftLane, LoadRaw[0], LoadRaw[1], WaitAll, StoreRaw[0], StoreRaw[1], EndProgram};
-	Plan                        result;
-	auto&                       info = result.info;
-	info.wave_size                   = 64;
-	info.host_subgroup_size          = 64;
-	info.threads_num[0]              = 64;
-	info.threads_num[1]              = 1;
-	info.threads_num[2]              = 1;
-	info.thread_ids_num              = 1;
-	const std::vector<uint32_t> user_data(16, 0u);
-	Recompiler::CompileOptions  options;
+Recompiler::CompileOptions ComputeOptions(ShaderComputeInputInfo& info, const std::vector<uint32_t>& user_data) {
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	Recompiler::CompileOptions options;
 	options.stage              = ShaderType::Compute;
 	options.wave_size          = 64;
 	options.shader_hash        = CodeHash;
 	options.dump_ir            = false;
 	options.user_data          = user_data;
 	options.input_info.compute = &info;
-	const auto source          = Recompiler::PrepareShaderSource(code, options);
-	auto       translated      = Recompiler::TranslateProgram(source.decoded, options);
-	result.plan                = IR::ExtractResourcePlan(translated.program);
+	return options;
+}
+
+Plan Translate(const std::vector<uint32_t>& code) {
+	Plan                       result;
+	const std::vector<uint32_t> user_data(16, 0u);
+	const auto                 options    = ComputeOptions(result.info, user_data);
+	const auto                 source     = Recompiler::PrepareShaderSource(code, options);
+	auto                       translated = Recompiler::TranslateProgram(source.decoded, options);
+	result.plan                           = IR::ExtractResourcePlan(translated.program);
 	return result;
+}
+
+std::vector<uint32_t> LoadThenStore(const std::array<uint32_t, 2>& load) {
+	return {ShiftLane, load[0], load[1], WaitAll, StoreRaw[0], StoreRaw[1], EndProgram};
+}
+
+Plan Translate() {
+	return Translate(LoadThenStore(LoadRaw));
+}
+
+std::vector<uint32_t> Compiled(const std::vector<uint32_t>& code, const IR::ResourceSpecialization& specialization) {
+	ShaderComputeInputInfo      info {};
+	const std::vector<uint32_t> user_data(16, 0u);
+	const auto                  options    = ComputeOptions(info, user_data);
+	const auto                  source     = Recompiler::PrepareShaderSource(code, options);
+	auto                        translated = Recompiler::TranslateProgram(source.decoded, options);
+	return Recompiler::CompileProgram(std::move(translated), options, specialization, 0u).spirv;
 }
 
 struct Request {
@@ -870,6 +890,267 @@ void FallbackOnce() {
 
 }
 
+IR::ResourcePlan ScalarSlotsPlan() {
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	for (uint32_t buffer = 0; buffer < 3u; ++buffer) {
+		auto& source       = plan.descriptor_sources.emplace_back();
+		source.dword_count = 4;
+		for (uint32_t i = 0; i < 4; ++i) {
+			auto& word = plan.value_storage.emplace_back(IR::ValueOpcode::GetUserData);
+			word.SetArg(0, IR::Value(static_cast<IR::ScalarReg>(buffer * 4u + i)));
+			source.dwords[i] = IR::Value(&word);
+		}
+		auto& resource  = plan.info.buffers.emplace_back();
+		resource.source = buffer;
+		resource.read   = true;
+	}
+	plan.info.buffers[0].scalar    = true;
+	plan.info.buffers[1].scalar    = true;
+	plan.info.buffers[1].formatted = true;
+	plan.info.buffers[2].written   = true;
+	plan.buffer_vector_access      = {0, 0, 1};
+	plan.buffer_feeds_descriptors  = {1, 0, 0};
+	IR::CompileSrtWalker(plan);
+	return plan;
+}
+
+void ScalarSlotsPrepareLikeRunTime() {
+	const auto plan = ScalarSlotsPlan();
+	struct Case {
+		const char* name;
+		Sharp       sharp;
+	};
+	const std::array cases {
+	    Case {"bound", MakeSharp(SourceAddress, Records * 4u, 3)},
+	    Case {"no records", MakeSharp(SourceAddress, 0u, 3)},
+	    Case {"null", Sharp {}},
+	    Case {"structured", MakeSharp(SourceAddress, Records, 0, 16)},
+	    Case {"zero stride without bounds", MakeSharp(SourceAddress, Records * 4u, 0)},
+	    Case {"another format", MakeSharp(SourceAddress, Records * 2u, 1, 0, Format16UInt)},
+	};
+	const auto materialize = [&](const std::array<uint32_t, 16>& user_data, bool runtime_stride, bool addresses,
+	                             IR::ResourceSpecialization& key) {
+		const IR::SrtRuntime runtime {.user_data = user_data, .runtime_stride = runtime_stride,
+		                              .runtime_compute_buffer_addresses = addresses};
+		IR::ResourceSnapshot snapshot;
+		return IR::MaterializeResources(plan, runtime, snapshot, key);
+	};
+	const auto prepare = [&](const IR::ResourceSpecialization& recorded) {
+		const ManifestModule module {.stage = ShaderType::Compute, .code_hash = CodeHash, .specialization = recorded};
+		auto prepared = recorded;
+		NormalizeManifestSpecialization(module, plan, true, prepared);
+		return prepared;
+	};
+	uint32_t scalar_differences = 0;
+	for (const auto& scalar: cases) {
+		for (const auto& vector: cases) {
+			const auto label = std::string("scalar slots ") + scalar.name + ", vector slot " + vector.name;
+			std::array<uint32_t, 16> user_data {};
+			std::copy(scalar.sharp.begin(), scalar.sharp.end(), user_data.begin());
+			std::copy(scalar.sharp.begin(), scalar.sharp.end(), user_data.begin() + 4);
+			std::copy(vector.sharp.begin(), vector.sharp.end(), user_data.begin() + 8);
+			IR::ResourceSpecialization live;
+			Check(materialize(user_data, true, true, live) && live.buffers.size() == 3u,
+			      label + ": the dispatch materializes");
+			if (live.buffers.size() != 3u) continue;
+			Check(live.buffers[0].packed_stride == 0u && live.buffers[1].packed_stride == 0u &&
+			          IR::HasRuntimeStride(live.buffers[2].packed_stride),
+			      label + ": the scalar slots keep no stride and the vector slot reads its stride at run time");
+			Check(prepare(live) == live, label + ": a recipe recorded with the run-time key prepares that key");
+			for (const bool stride: {false, true}) {
+				IR::ResourceSpecialization legacy;
+				Check(materialize(user_data, stride, false, legacy) && legacy.buffers.size() == 3u,
+				      label + ": the recipe without run-time addresses materializes");
+				if (legacy.buffers.size() != 3u) continue;
+				Check(prepare(legacy) == live,
+				      label + (stride ? ": a recipe with run-time strides" : ": a recipe with baked strides") +
+				          " prepares the run-time key");
+			}
+			auto old = live;
+			for (uint32_t slot = 0; slot < 2u; ++slot) {
+				ShaderBufferResource descriptor;
+				std::copy_n(scalar.sharp.begin(), std::size(descriptor.fields), descriptor.fields);
+				auto& buffer           = old.buffers[slot];
+				buffer.packed_stride   = descriptor.PackedStride();
+				buffer.zero_stride_oob = descriptor.OutOfBounds() == 0u && descriptor.Stride() == 0u;
+				if (IR::SharesEmptyBuffers()) buffer.scalar_empty = descriptor.GetSize() == 0u;
+			}
+			scalar_differences += old != live ? 1u : 0u;
+			Check(prepare(old) == live, label + ": a recipe recorded with raw scalar slot fields prepares the run-time key");
+		}
+	}
+	Check(scalar_differences != 0u, "scalar slots: some recorded scalar slot fields differ from the run-time key");
+}
+
+constexpr std::array<uint32_t, 2> LoadFormatX {0xe0001000u, 0x80000201u};
+constexpr std::array<uint32_t, 2> LoadTypedX {0xea201000u, 0x80000201u};
+
+uint32_t UndecodableFormat() {
+	for (uint32_t format = 1; format < 128u; ++format) {
+		if (Recompiler::Format::GetFormatInfo(static_cast<Prospero::BufferFormat>(format)).type == Recompiler::Format::ComponentType::Unknown) return format;
+	}
+	return 0u;
+}
+
+IR::FormattedBufferDefect DefectOf(const Plan& program, const Sharp& sharp) {
+	const auto slot = SourceSlot(program.plan);
+	ShaderBufferResource descriptor;
+	std::copy_n(sharp.begin(), std::size(descriptor.fields), descriptor.fields);
+	return slot == UINT32_MAX ? IR::FormattedBufferDefect::None
+	                          : IR::FindFormattedBufferDefect(&program.plan, program.plan.info.buffers[slot], slot, descriptor);
+}
+
+void TypedAccessesDoNotReadTheDescriptorFormat() {
+	const auto formatted = Translate(LoadThenStore(LoadFormatX));
+	const auto typed     = Translate(LoadThenStore(LoadTypedX));
+	const auto raw       = Translate();
+	const auto fs        = SourceSlot(formatted.plan);
+	const auto ts        = SourceSlot(typed.plan);
+	Check(fs != UINT32_MAX && ts != UINT32_MAX, "descriptor format: both programs plan a source buffer");
+	if (fs == UINT32_MAX || ts == UINT32_MAX) return;
+	Check(formatted.plan.info.buffers[fs].formatted && typed.plan.info.buffers[ts].formatted &&
+	          std::ranges::any_of(formatted.plan.memory_info, [](const IR::MemoryInfo& memory) {
+		          return memory.kind == IR::ResourceKind::Buffer && memory.formatted && !memory.typed;
+	          }) &&
+	          std::ranges::any_of(typed.plan.memory_info,
+	                              [](const IR::MemoryInfo& memory) {
+		                              return memory.kind == IR::ResourceKind::Buffer && memory.formatted && memory.typed;
+	                              }) &&
+	          std::ranges::none_of(typed.plan.memory_info,
+	                               [](const IR::MemoryInfo& memory) {
+		                               return memory.kind == IR::ResourceKind::Buffer && memory.formatted && !memory.typed;
+	                               }),
+	      "descriptor format: the fixtures read the buffer formatted from the descriptor and typed from the instruction");
+	const auto bad = UndecodableFormat();
+	Check(bad != 0u, "descriptor format: an undecodable format exists");
+	const auto undecodable = MakeSharp(SourceAddress, Records * 4u, 3, 0, bad);
+	auto       reserved    = MakeSharp(SourceAddress, Records * 4u, 3);
+	reserved[3]            = (reserved[3] & ~7u) | 2u;
+	const auto good        = MakeSharp(SourceAddress, Records * 4u, 3);
+	Check(DefectOf(formatted, undecodable) == IR::FormattedBufferDefect::UndecodableFormat,
+	      "descriptor format: a formatted access with an undecodable descriptor format is a defect");
+	Check(DefectOf(typed, undecodable) == IR::FormattedBufferDefect::None,
+	      "descriptor format: a typed access with an undecodable descriptor format is not a defect");
+	Check(DefectOf(formatted, reserved) == IR::FormattedBufferDefect::ReservedDstSel,
+	      "descriptor format: a formatted access with a reserved destination select is a defect");
+	Check(DefectOf(typed, reserved) == IR::FormattedBufferDefect::None,
+	      "descriptor format: a typed access with a reserved destination select is not a defect");
+	Check(DefectOf(formatted, good) == IR::FormattedBufferDefect::None && DefectOf(typed, good) == IR::FormattedBufferDefect::None,
+	      "descriptor format: a decodable descriptor is not a defect");
+	Check(DefectOf(raw, undecodable) == IR::FormattedBufferDefect::None,
+	      "descriptor format: a buffer that is not formatted is never a defect");
+}
+
+IR::ResourcePlan BufferKindsPlan() {
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	for (uint32_t buffer = 0; buffer < 6u; ++buffer) {
+		plan.descriptor_sources.emplace_back().dword_count = 4;
+		plan.info.buffers.emplace_back().source            = buffer;
+	}
+	plan.descriptor_sources[3].indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {.table_maximum = 1u};
+	plan.info.buffers[1].scalar                    = true;
+	plan.info.buffers[2].scalar                    = true;
+	plan.info.buffers[4].indirect_resources        = {5u};
+	plan.info.buffers[5].indirect_root             = 4u;
+	plan.buffer_vector_access                      = {1, 0, 0, 1, 1, 1};
+	plan.buffer_feeds_descriptors                  = {0, 1, 0, 0, 0, 0};
+	return plan;
+}
+
+void RemovedBufferFieldsAreOnlyKeptWhereTheyAreKeyed() {
+	const auto plan = BufferKindsPlan();
+	for (const bool oob: {false, true}) {
+		for (const bool empty: {false, true}) {
+			IR::ResourceSpecialization key;
+			key.buffers.resize(plan.info.buffers.size());
+			for (auto& buffer: key.buffers) {
+				buffer.packed_stride   = 16u;
+				buffer.zero_stride_oob = oob;
+				buffer.scalar_empty    = empty;
+			}
+			key.buffers[5].indirect_root = 4u;
+			IR::ReadComputeBufferAddressesAtRunTime(plan, key);
+			for (uint32_t slot = 0; slot < key.buffers.size(); ++slot) {
+				const auto label = "key fields: slot " + std::to_string(slot) + (oob ? " oob" : "") + (empty ? " empty" : "");
+				Check(!key.buffers[slot].zero_stride_oob, label + ": the zero stride flag never stays in a compute key");
+				const bool kept = (slot == 1u || slot == 2u) && empty;
+				Check(key.buffers[slot].scalar_empty == kept,
+				      label + ": the empty flag stays only for a direct slot with no vector access");
+			}
+		}
+	}
+}
+
+void RemovedBufferFieldsDoNotChangeTheCode() {
+	const auto code    = LoadThenStore(LoadRaw);
+	const auto program = Translate(code);
+	const auto slot    = SourceSlot(program.plan);
+	Check(slot != UINT32_MAX && program.plan.info.buffers.size() == 2u, "key fields: the program plans a source and a target buffer");
+	if (slot == UINT32_MAX) return;
+	struct Form {
+		const char* name;
+		Sharp       source;
+		Sharp       target;
+	};
+	const std::array forms {
+	    Form {"bound", MakeSharp(SourceAddress, Records * 4u, 3), MakeSharp(TargetAddress, Records * 4u, 3)},
+	    Form {"source zero stride without bounds", MakeSharp(SourceAddress, Records * 4u, 0), MakeSharp(TargetAddress, Records * 4u, 3)},
+	    Form {"target zero stride without bounds", MakeSharp(SourceAddress, Records * 4u, 3), MakeSharp(TargetAddress, Records * 4u, 0)},
+	    Form {"no records", MakeSharp(SourceAddress, 0u, 3), MakeSharp(TargetAddress, 0u, 3)},
+	    Form {"null", Sharp {}, Sharp {}},
+	};
+	const auto materialize = [&](const Form& form, bool addresses, IR::ResourceSpecialization& key) {
+		std::array<uint32_t, 16> user_data {};
+		const auto               first  = slot == 0u ? form.source : form.target;
+		const auto               second = slot == 0u ? form.target : form.source;
+		std::copy(first.begin(), first.end(), user_data.begin());
+		std::copy(second.begin(), second.end(), user_data.begin() + 4);
+		const IR::SrtRuntime runtime {.user_data = user_data, .runtime_stride = false,
+		                              .runtime_compute_buffer_addresses = addresses};
+		IR::ResourceSnapshot snapshot;
+		return IR::MaterializeResources(program.plan, runtime, snapshot, key);
+	};
+	const auto prepare = [&](const IR::ResourceSpecialization& recorded) {
+		const ManifestModule module {.stage = ShaderType::Compute, .code_hash = CodeHash, .specialization = recorded};
+		auto                 prepared = recorded;
+		NormalizeManifestSpecialization(module, program.plan, true, prepared);
+		return prepared;
+	};
+	std::vector<uint32_t> reference;
+	bool                  raw_code_differs = false;
+	std::vector<uint32_t> raw_reference;
+	for (const auto& form: forms) {
+		IR::ResourceSpecialization raw;
+		Check(materialize(form, false, raw) && raw.buffers.size() == 2u, std::string("key fields: ") + form.name + " materializes");
+		if (raw.buffers.size() != 2u) continue;
+		const bool flagged = std::ranges::any_of(raw.buffers, [](const IR::ResourceSpecialization::Buffer& buffer) {
+			return buffer.zero_stride_oob || buffer.scalar_empty;
+		});
+		const auto prepared = prepare(raw);
+		Check(std::ranges::none_of(prepared.buffers,
+		                           [](const IR::ResourceSpecialization::Buffer& buffer) {
+			                           return buffer.zero_stride_oob || buffer.scalar_empty;
+		                           }),
+		      std::string("key fields: ") + form.name + ": the prepared compute key has neither field set");
+		const auto spirv = Compiled(code, prepared);
+		Check(!spirv.empty(), std::string("key fields: ") + form.name + " compiles");
+		if (reference.empty()) reference = spirv;
+		Check(spirv == reference, std::string("key fields: ") + form.name +
+		                              (flagged ? " (fields set in the recorded key)" : "") +
+		                              " compiles to the same SPIR-V as a descriptor that sets neither field");
+		const auto raw_spirv = Compiled(code, raw);
+		if (raw_reference.empty()) raw_reference = raw_spirv;
+		raw_code_differs |= flagged && raw_spirv != raw_reference;
+	}
+	Check(raw_code_differs, "key fields: with the fields kept in a baked key the code does differ, so the check is not vacuous");
+}
+
 int main() {
 	GenericGraphics();
 	const auto program = Translate();
@@ -977,6 +1258,10 @@ int main() {
 	TablePositionsAtRunTime();
 	FallbackBufferForms();
 	FallbackOnce();
+	ScalarSlotsPrepareLikeRunTime();
+	TypedAccessesDoNotReadTheDescriptorFormat();
+	RemovedBufferFieldsAreOnlyKeptWhereTheyAreKeyed();
+	RemovedBufferFieldsDoNotChangeTheCode();
 
 	{
 		const auto plan = CandidatePlan(ShaderType::Compute);

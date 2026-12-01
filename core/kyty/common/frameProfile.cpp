@@ -1126,6 +1126,10 @@ uint64_t FailureSerial() noexcept {
 	return t_failure_serial;
 }
 
+bool FailureRecording() noexcept {
+	return g_failure_sink.load(std::memory_order_relaxed) != nullptr;
+}
+
 void RecordFailure(uint8_t kind, uint8_t cause, int32_t format, int32_t view_format) noexcept {
 	if (const auto sink = g_failure_sink.load(std::memory_order_acquire)) {
 		sink(kind, cause, format, view_format);

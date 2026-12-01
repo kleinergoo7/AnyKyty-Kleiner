@@ -105,6 +105,9 @@ void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization
 void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words = 0);
 [[nodiscard]] uint32_t RuntimeStrideData(const ShaderBufferResource& descriptor);
 uint32_t FormattedReadComponents(const ResourcePlan& program, uint32_t index);
+enum class FormattedBufferDefect : uint8_t { None, UndecodableFormat, ReservedDstSel };
+[[nodiscard]] FormattedBufferDefect FindFormattedBufferDefect(const ResourcePlan* plan, const BufferResource& resource,
+                                                               uint32_t index, const ShaderBufferResource& descriptor);
 #if defined(ANYPS5_KYTY)
 bool SharesEmptyBuffers();
 void ShareNullBufferVariants(const ResourcePlan& program, ResourceSpecialization& specialization,
@@ -234,6 +237,7 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
                                  uint32_t sampler_limit = UINT32_MAX);
 
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization);
+bool ResourceSpecializationFits(const ShaderInfo& info, const ResourceSpecialization& specialization);
 
 bool     ImageDescriptorIsNull(const DescriptorValue& descriptor);
 bool     BoundedTableDropsImage(const ImageResource& root, const DescriptorValue& descriptor);
