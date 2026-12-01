@@ -25,6 +25,8 @@ using namespace Libs::Graphics;
 namespace Recompiler = Libs::Graphics::ShaderRecompiler;
 namespace IR         = Recompiler::IR;
 
+int RunEffectsCoverage(int argc, char** argv);
+
 namespace {
 
 std::vector<uint8_t> ReadAll(const char* path) {
@@ -316,6 +318,7 @@ int StoreStudy(const char* path, const std::vector<std::pair<uint64_t, uint64_t>
 }
 
 int main(int argc, char** argv) {
+	if (argc >= 2 && std::strcmp(argv[1], "--effects-coverage") == 0) return RunEffectsCoverage(argc, argv);
 	for (int i = 1; i + 1 < argc; ++i) {
 		if (std::strcmp(argv[i], "--store") != 0) continue;
 		std::vector<std::pair<uint64_t, uint64_t>> pairs;

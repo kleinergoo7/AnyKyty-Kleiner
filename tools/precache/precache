@@ -334,8 +334,10 @@ def main():
     prep.add_argument('--signatures', type=Path)
     graphics = commands.add_parser('prepare-graphics', help='prepare generic graphics modules and pipeline signatures')
     graphics.add_argument('store', type=Path)
-    graphics.add_argument('signatures', type=Path)
+    graphics.add_argument('signatures', type=Path, nargs='?', help='recorded pipeline manifest')
     graphics.add_argument('output', type=Path, help='new graphics-* directory beside the driver tool')
+    graphics.add_argument('--effects', type=Path, action='append', default=[],
+                          help='effect state manifest from graphics-precache/effects.py')
     gpu = commands.add_parser('driver')
     gpu.add_argument('work', type=Path)
     gpu.add_argument('--modules-only', action='store_true')
@@ -353,8 +355,13 @@ def main():
         except (KeyError, OSError, ValueError) as error:
             select.error(str(error))
     if args.command == 'prepare-graphics':
+        if args.signatures is None and not args.effects:
+            graphics.error('give recorded signatures, --effects or both')
         script = Path(__file__).resolve().parents[1] / 'graphics-precache/generic.py'
-        return subprocess.run([sys.executable, script, args.store, args.signatures, args.output]).returncode
+        command = [sys.executable, script, args.store, *([args.signatures] if args.signatures else []), args.output]
+        for path in args.effects:
+            command.extend(('--effects', path))
+        return subprocess.run(command).returncode
     binary = args.binary.resolve(strict=True)
     if args.command == 'inventory':
         return inventory(args, binary)
