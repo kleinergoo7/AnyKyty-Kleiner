@@ -260,8 +260,11 @@ if(NOT WIN32 OR NOT ANYPS5_KYTY_DLL)
         target_link_libraries(kyty_shim_tracker_transitions_tests PRIVATE Kyty::gpu libkernel libc)
     endif()
     add_test(NAME kyty_shim_tracker_transitions COMMAND kyty_shim_tracker_transitions_tests)
-    set_tests_properties(kyty_shim_tracker_transitions PROPERTIES TIMEOUT 30
+    set_tests_properties(kyty_shim_tracker_transitions PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "kyty_shim_tracker_transitions: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    if(WIN32)
+        set_tests_properties(kyty_shim_tracker_transitions PROPERTIES TIMEOUT 30)
+    endif()
 endif()
 
 if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))

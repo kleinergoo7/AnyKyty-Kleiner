@@ -1,11 +1,13 @@
+#ifdef _WIN32
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/hotWriteWatch.h"
+#include "kernel/memory.h"
+#endif
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
-#include "kernel/memory.h"
 
 #include <algorithm>
 #include <array>
@@ -17,12 +19,12 @@
 #include <cstdlib>
 #include <new>
 #include <span>
-#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 #ifdef _WIN32
 #include <malloc.h>
+#include <string_view>
 #endif
 
 namespace {
