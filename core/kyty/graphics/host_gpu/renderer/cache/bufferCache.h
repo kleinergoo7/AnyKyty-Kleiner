@@ -540,7 +540,7 @@ private:
 		ReadbackPublication publication;
 		std::atomic<bool> busy {false};
 	};
-	std::array<ReadbackQueueSlot, 4> m_readback_slots;
+	std::array<ReadbackQueueSlot, 12> m_readback_slots;
 	struct ReadbackQueueRead {
 		ReadbackQueueSlot*                 slot = nullptr;
 		std::vector<vk::BufferCopy>        copies;
