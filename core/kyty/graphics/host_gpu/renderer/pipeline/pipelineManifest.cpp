@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/fileSystem.h"
 #include "loader/guestOodle.h"
@@ -91,6 +92,28 @@ thread_local bool t_manifest_deferred  = false;
 
 bool* Deferrable(bool* deferred) {
 	return t_manifest_worker && !t_manifest_compiling ? deferred : nullptr;
+}
+
+void NoteRecordedTables(std::unordered_map<uint64_t, std::vector<uint32_t>>& recorded_tables,
+                        uint64_t                                             program_hash,
+                        const ShaderRecompiler::IR::ResourceSpecialization&  specialization) {
+	constexpr uint32_t HeapTableFloor = ShaderRecompiler::IR::MaxIndirectDescriptorProbes / 2u;
+	const auto&        images         = specialization.images;
+	size_t             needed         = 0;
+	for (size_t i = 0; i < images.size(); ++i) {
+		const auto& image = images[i];
+		if (image.table_capacity != 0u || (image.heap && image.indirect_root == i)) needed = i + 1u;
+	}
+	if (needed == 0u) return;
+	auto& tables = recorded_tables[program_hash];
+	if (tables.size() < needed) tables.resize(needed, 0u);
+	for (size_t i = 0; i < needed; ++i) {
+		const auto&    image = images[i];
+		const uint32_t cap   = image.table_capacity != 0u
+		                           ? image.table_capacity
+		                           : (image.heap && image.indirect_root == i ? HeapTableFloor : 0u);
+		tables[i]            = std::max(tables[i], cap);
+	}
 }
 
 struct ManifestCpuCounters {
@@ -938,7 +961,14 @@ void PipelineCache::DecideRuntimeStrides(std::span<PipelineManifest*> manifests)
 				continue;
 			}
 			const auto hash = module.ProgramHash();
-			listed.insert(hash);
+			const bool has_baked_stride = std::ranges::any_of(module.specialization.buffers, [](const auto& buffer) {
+				return buffer.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
+				       !buffer.zero_stride_oob && (buffer.packed_stride & (1u << 14u)) == 0u &&
+				       buffer.packed_stride != 0u && !ShaderRecompiler::IR::HasRuntimeStride(buffer.packed_stride);
+			});
+			if (has_baked_stride) {
+				listed.insert(hash);
+			}
 			if (std::ranges::any_of(module.specialization.buffers, [](const auto& buffer) {
 				    return ShaderRecompiler::IR::HasRuntimeStride(buffer.packed_stride);
 			    })) {
@@ -1575,12 +1605,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
 			const auto& module = state.warm_modules.back();
 			if (!module.generic_graphics && module.stage != ShaderType::Compute) {
-				const auto& images = module.specialization.images;
-				if (std::ranges::any_of(images, [](const auto& image) { return image.table_capacity != 0u; })) {
-					auto& tables = state.recorded_tables[module.ProgramHash()];
-					if (tables.size() < images.size()) tables.resize(images.size(), 0u);
-					for (size_t i = 0; i < images.size(); ++i) tables[i] = std::max(tables[i], images[i].table_capacity);
-				}
+				NoteRecordedTables(state.recorded_tables, module.ProgramHash(), module.specialization);
 			}
 			state.missing_code.push_back(0);
 			state.module_rank.push_back(UseRank(module.ProgramHash()));
@@ -3456,6 +3481,12 @@ void PipelineCache::PrepareSamplerCandidatePlan(uint32_t index, std::span<const 
 		LockPrograms();
 		m_program_cache.try_emplace(std::move(key), Program {.resource_plan = std::move(*plan)});
 		UnlockPrograms();
+	} else if (!prepared && ShaderRecompiler::IR::TakeRuntimeSamplerStop()) {
+		LockPrograms();
+		m_program_cache.try_emplace(std::move(key), Program {.skip_dispatch          = true,
+		                                                     .serve_runtime_samplers = true,
+		                                                     .skip_cause             = Common::SkipLog::Cause::RecompilerStopped});
+		UnlockPrograms();
 	}
 }
 #endif
@@ -3466,6 +3497,18 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
 	std::unordered_set<uint64_t> stored;
 	std::unordered_set<uint64_t> not_in_files;
 	uint64_t                     valid = 0;
+	const bool had_sampler_plans = !state.sampler_plan_modules.empty();
+#if defined(ANYPS5_KYTY)
+	const auto prepare_sampler_plans = [&](uint64_t hash, std::span<const uint32_t> words) {
+		if (stop.stop_requested()) return;
+		const auto [first, last] = state.sampler_plan_modules.equal_range(hash);
+		if (first == last) return;
+		std::vector<uint32_t> indices;
+		for (auto plan = first; plan != last; ++plan) indices.push_back(plan->second);
+		state.sampler_plan_modules.erase(first, last);
+		for (const auto module_index: indices) PrepareSamplerCandidatePlan(module_index, words, stop);
+	};
+#endif
 	{
 		const auto bytes = ReadFile(state.code_path);
 		uint64_t   magic = 0;
@@ -3507,8 +3550,7 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
 			    ReadCodeRecord(record, compressed, code) && XXH3_64bits(code.data(), code.size() * sizeof(uint32_t)) == record.hash) {
 				provided += ProvideCode(record.hash, code, false) ? 1u : 0u;
 #if defined(ANYPS5_KYTY)
-				const auto [first, last] = state.sampler_plan_modules.equal_range(record.hash);
-				for (auto plan = first; plan != last; ++plan) PrepareSamplerCandidatePlan(plan->second, code, stop);
+				prepare_sampler_plans(record.hash, code);
 #endif
 			}
 		}
@@ -3519,11 +3561,14 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
 		std::scoped_lock lock(state.mutex);
 		state.known_code      = stored;
 		state.known_code_read = true;
-		if (state.startup && !state.sampler_plan_modules.empty()) ++state.startup_done;
+		if (state.startup && had_sampler_plans) ++state.startup_done;
 	}
 	Common::File file;
 	bool         opened = false;
 	const auto   append = [&](uint64_t hash, std::span<const uint32_t> code) {
+#if defined(ANYPS5_KYTY)
+		if (hash != 0) prepare_sampler_plans(hash, code);
+#endif
 		if (hash != 0 && !stored.insert(hash).second) {
 			return;
 		}
@@ -4615,7 +4660,18 @@ void PipelineCache::RecordModule(const ProgramKey&                       key,
                                  const ShaderRecompiler::CompileOptions& options,
                                  std::span<const uint32_t> code, uint32_t push_data_cursor,
                                  const ShaderModule& module) {
-	if (m_manifest == nullptr || m_manifest->record_path.empty()) {
+	if (m_manifest == nullptr) {
+		return;
+	}
+	if (!options.generic_graphics && key.stage != ShaderType::Compute) {
+		std::scoped_lock lock(m_manifest->mutex);
+		NoteRecordedTables(m_manifest->recorded_tables, key.hash, module.specialization);
+	}
+	if (m_manifest->record_path.empty()) {
+		return;
+	}
+	constexpr size_t MaxRecordedSpecializationImages = 8192u;
+	if (!options.generic_graphics && module.specialization.images.size() > MaxRecordedSpecializationImages) {
 		return;
 	}
 	ManifestModule record {.stage            = key.stage,

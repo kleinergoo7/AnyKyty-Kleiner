@@ -371,9 +371,28 @@ void CandidateOrder(const Plan& program) {
 	const auto pixel_plan   = CandidatePlan(ShaderType::Pixel);
 	const auto pixel_first  = Choose(pixel_plan, first_order);
 	const auto pixel_second = Choose(pixel_plan, second_order);
-	Check(pixel_first.ok && pixel_second.ok && !(pixel_first.specialization == pixel_second.specialization) &&
-	          Follows(pixel_first, first_order) && Follows(pixel_second, second_order),
-	      "a graphics stage keeps the candidates in their order in memory");
+	const auto pixel_last   = Choose(pixel_plan, integer_last);
+	Check(pixel_first.ok && pixel_second.ok && pixel_last.ok, "the graphics image candidates materialize");
+	if (!pixel_first.ok || !pixel_second.ok || !pixel_last.ok) return;
+	Check(pixel_first.specialization == pixel_second.specialization &&
+	          pixel_first.specialization == pixel_last.specialization,
+	      "candidate order and padding do not change the graphics variant");
+	Check(Follows(pixel_first, first_order) && Follows(pixel_second, second_order) && Follows(pixel_last, integer_last),
+	      "graphics candidate remapping preserves the selected texture and its numeric type");
+
+	ManifestModule pixel_recipe {.stage = ShaderType::Pixel, .code_hash = CodeHash,
+	                             .input = ShaderPixelInputInfo {}, .specialization = pixel_first.specialization};
+	NormalizeManifestInput(pixel_recipe);
+	auto pixel_legacy = pixel_recipe;
+	if (pixel_legacy.specialization.images.size() < 3u) return;
+	std::ranges::reverse(pixel_legacy.specialization.images | std::views::drop(1));
+	Check(pixel_legacy.specialization != pixel_recipe.specialization, "the legacy graphics recipe orders candidates differently");
+	const auto pixel_loaded = Reload({pixel_recipe, pixel_legacy});
+	Check(pixel_loaded.size() == 2u, "both graphics recipes load");
+	for (const auto& module: pixel_loaded) {
+		Check(module.specialization == pixel_first.specialization && Identity(module) == Identity(pixel_recipe),
+		      "graphics recipes with different candidate orders load as the same live variant");
+	}
 }
 
 void MixedComputeTables(const Plan& program) {
@@ -1438,6 +1457,171 @@ int main() {
 			          live.images[0].numeric_class == Prospero::TextureNumericClass::Uint,
 			      "direct image specialization derives the type after binding inactive views");
 		}
+	}
+
+	{
+		IR::ResourcePlan ps_table_plan;
+		ps_table_plan.stage                      = ShaderType::Pixel;
+		ps_table_plan.resource_tracking_complete = true;
+		ps_table_plan.srt_plan_complete          = true;
+		const auto make_imm = [](std::span<const uint32_t> words) {
+			IR::DescriptorSource source;
+			source.dword_count = static_cast<uint32_t>(words.size());
+			for (size_t idx = 0; idx < words.size(); ++idx) source.dwords[idx] = IR::Value(words[idx]);
+			return source;
+		};
+		const auto table_sharp = MakeSharp(TableAddress, 0u, 3u, 32u * 300u);
+		const std::array<uint32_t, 4> sampler_words {0x80000012u, 0u, 0u, 0u};
+		IR::DescriptorSource table_img;
+		table_img.dword_count         = 8u;
+		table_img.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
+		    .table_source = 0u,
+		    .table_offset = 0u,
+		    .table_mask   = 0x7ffffffu << 5u,
+		    .table_array  = true,
+		};
+		ps_table_plan.descriptor_sources.push_back(make_imm(table_sharp));
+		ps_table_plan.descriptor_sources.push_back(std::move(table_img));
+		ps_table_plan.descriptor_sources.push_back(make_imm(sampler_words));
+		IR::ImageResource img;
+		img.source         = 1u;
+		img.resource_class = IR::ImageResourceClass::Sampled;
+		img.read           = true;
+		img.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		ps_table_plan.info.images.push_back(img);
+		IR::SamplerResource smp;
+		smp.source = 2u;
+		ps_table_plan.info.samplers.push_back(smp);
+		ps_table_plan.info.sampled_pairs.push_back({.image = 0u, .sampler = 0u});
+		ps_table_plan.control_flow = {{.condition = IR::Value(0u), .successors = {1u, 2u}}, {.images = {0u}}, {}};
+		IR::CompileSrtWalker(ps_table_plan);
+
+		const std::array<uint32_t, 1> recorded_heap_floor {IR::MaxIndirectDescriptorProbes / 2u};
+		IR::ResourceSpecialization    table_shape;
+		Check(IR::GenericGraphicsShape(ps_table_plan, table_shape, nullptr, recorded_heap_floor) &&
+		          table_shape.images.size() == 1u &&
+		          table_shape.images[0].table_capacity == IR::MaxIndirectDescriptorProbes,
+		      "generic graphics widens table capacity to ceiling when exact variant used image heap floor");
+
+		IR::ResourceSnapshot     inactive_snap;
+		IR::ResourceSpecialization inactive_live;
+		Check(IR::MaterializeGenericGraphics(ps_table_plan, {}, inactive_snap, inactive_live, table_shape) &&
+		          inactive_snap.image_tables.size() == 1u && inactive_snap.image_tables[0] &&
+		          inactive_snap.image_tables[0]->slots.size() == 1u &&
+		          inactive_snap.graphics_image_banks.size() == 1u &&
+		          inactive_snap.graphics_image_banks[0] + 2u <= inactive_snap.flattened_srt.size(),
+		      "generic graphics binds inactive table_array root with empty table fallback");
+		IR::ResourcePlan ps_plan;
+		ps_plan.stage                      = ShaderType::Pixel;
+		ps_plan.resource_tracking_complete = true;
+		ps_plan.srt_plan_complete          = true;
+		ps_plan.descriptor_sources.emplace_back();
+		auto& buf     = ps_plan.info.buffers.emplace_back();
+		buf.source    = 0;
+		buf.formatted = true;
+		ps_plan.buffer_vector_access.push_back(1);
+		IR::MemoryInfo mem {};
+		mem.kind        = IR::ResourceKind::Buffer;
+		mem.resource    = 0;
+		mem.formatted   = true;
+		mem.data_bits   = 32;
+		mem.data_dwords = 4;
+		ps_plan.memory_info.push_back(mem);
+		IR::ResourceSpecialization ps_shape;
+		Check(IR::GenericGraphicsShape(ps_plan, ps_shape) && !ps_shape.buffers.empty(),
+		      "generic pixel shape built for empty formatted buffer binding test");
+
+		IR::ResourceSnapshot empty_snap;
+		empty_snap.buffers.push_back({.dword_count = 4});
+		IR::ResourceSpecialization empty_live;
+		auto&                      empty_buf = empty_live.buffers.emplace_back();
+		empty_buf.packed_stride              = 0u;
+		empty_buf.zero_stride_oob            = true;
+		empty_buf.scalar_empty               = true;
+		empty_buf.descriptor_format          = Prospero::BufferFormat::kInvalid;
+		empty_buf.descriptor_swizzle         = DstSel(0, 0, 0, 0);
+		Check(IR::BindGenericGraphics(ps_plan, empty_snap, empty_live, ps_shape),
+		      "generic graphics binds empty buffer without stalling on buffer-stride");
+	}
+
+	{
+		const auto           translated = Translate();
+		IR::ResourceSnapshot snapshot;
+		snapshot.buffers.resize(2);
+		snapshot.buffers[0] = {.dword_count = 4};
+		const auto out_sharp = MakeSharp(TargetAddress, Records, 3u, 4u);
+		snapshot.buffers[1].dword_count = 4;
+		std::copy(out_sharp.begin(), out_sharp.end(), snapshot.buffers[1].dwords.begin());
+
+		IR::ResourceSpecialization empty_live;
+		empty_live.buffers.resize(2);
+		empty_live.buffers[0].packed_stride     = 0u;
+		empty_live.buffers[0].zero_stride_oob   = true;
+		empty_live.buffers[0].scalar_empty      = true;
+		empty_live.buffers[1].packed_stride     = 4u | IR::ExactBufferBounds;
+		empty_live.buffers[1].descriptor_format = Prospero::BufferFormat::k32UInt;
+		empty_live.buffers[1].descriptor_swizzle = SwizzleXyzw;
+
+		IR::ResourceSpecialization populated_target = empty_live;
+		populated_target.buffers[0].packed_stride   = IR::RuntimeBufferStride | 4u | IR::ExactBufferBounds;
+		populated_target.buffers[0].zero_stride_oob = false;
+		populated_target.buffers[0].scalar_empty    = false;
+		Check(IR::AlignResources(translated.plan, snapshot, empty_live, populated_target, nullptr),
+		      "CompatibleComputeBuffer lets populated runtime-stride variant serve empty buffer");
+
+		IR::ResourceSnapshot populated_snap = snapshot;
+		const auto in_sharp = MakeSharp(SourceAddress, Records, 3u, 8u);
+		std::copy(in_sharp.begin(), in_sharp.end(), populated_snap.buffers[0].dwords.begin());
+		IR::ResourceSpecialization mismatched = populated_target;
+		mismatched.buffers[0].packed_stride   = 8u | IR::ExactBufferBounds;
+		mismatched.buffers[0].zero_stride_oob = false;
+		mismatched.buffers[0].scalar_empty    = false;
+		IR::ResourceSpecialization baked_target = populated_target;
+		baked_target.buffers[0].packed_stride   = 4u | IR::ExactBufferBounds;
+		Check(!IR::AlignResources(translated.plan, populated_snap, mismatched, baked_target, nullptr),
+		      "CompatibleComputeBuffer still rejects mismatched non-empty baked strides");
+		ShaderVertexInputInfo direct_a {};
+		direct_a.logical_stage    = ShaderType::Vertex;
+		direct_a.indirect_draw    = false;
+		direct_a.indirect_offsets = {.vertex = 0, .instance = 0};
+		ShaderVertexInputInfo direct_b = direct_a;
+		direct_b.indirect_offsets      = {.vertex = 4, .instance = 7};
+		std::vector<uint32_t> key_a;
+		std::vector<uint32_t> key_b;
+		BuildStageStaticKey(direct_a, key_a);
+		BuildStageStaticKey(direct_b, key_b);
+		Check(key_a == key_b, "direct vertex static key ignores unused indirect_offsets");
+
+		direct_a.indirect_draw = true;
+		direct_b.indirect_draw = true;
+		BuildStageStaticKey(direct_a, key_a);
+		BuildStageStaticKey(direct_b, key_b);
+		Check(key_a != key_b, "indirect vertex static key distinguishes indirect_offsets");
+
+		ShaderPixelInputInfo pixel_a {};
+		pixel_a.ps_front_face          = false;
+		pixel_a.ps_front_face_all_bits = false;
+		pixel_a.input_num              = 0;
+		pixel_a.parameter_mode         = ShaderPixelParameterMode::FirstVertex;
+		ShaderPixelInputInfo pixel_b   = pixel_a;
+		pixel_b.ps_front_face_all_bits = true;
+		pixel_b.parameter_mode         = ShaderPixelParameterMode::Rectangle;
+		BuildStageStaticKey(pixel_a, key_a);
+		BuildStageStaticKey(pixel_b, key_b);
+		Check(key_a == key_b, "pixel static key ignores inactive front-face-all-bits and parameter-mode");
+
+		pixel_a.ps_front_face = true;
+		pixel_b.ps_front_face = true;
+		BuildStageStaticKey(pixel_a, key_a);
+		BuildStageStaticKey(pixel_b, key_b);
+		Check(key_a != key_b, "pixel static key keeps front-face-all-bits when front-face is enabled");
+
+		pixel_b.ps_front_face_all_bits = false;
+		pixel_a.input_num              = 1;
+		pixel_b.input_num              = 1;
+		BuildStageStaticKey(pixel_a, key_a);
+		BuildStageStaticKey(pixel_b, key_b);
+		Check(key_a != key_b, "pixel static key keeps parameter_mode when inputs exist");
 	}
 
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());

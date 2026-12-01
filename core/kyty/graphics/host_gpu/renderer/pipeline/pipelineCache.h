@@ -105,6 +105,51 @@ public:
 		m_stage = stage;
 		m_plan  = plan;
 	}
+	struct Checkpoint {
+		size_t   entries          = 0;
+		size_t   bytes            = 0;
+		size_t   flat_loads       = 0;
+		size_t   words            = 0;
+		uint32_t last_size        = 0;
+		uint64_t last_watched     = 0;
+		uint32_t last_words_begin = 0;
+		uint32_t last_words_end   = 0;
+		bool     last_around      = false;
+		bool     gpu_written      = false;
+		bool     around           = false;
+	};
+	[[nodiscard]] Checkpoint Mark() const {
+		const bool has_entry = !m_entries.empty();
+		return {
+		    .entries          = m_entries.size(),
+		    .bytes            = m_bytes.size(),
+		    .flat_loads       = m_flat_loads.size(),
+		    .words            = m_words.size(),
+		    .last_size        = has_entry ? m_entries.back().size : 0,
+		    .last_watched     = has_entry ? m_entries.back().watched : 0,
+		    .last_words_begin = has_entry ? m_entries.back().words_begin : 0,
+		    .last_words_end   = has_entry ? m_entries.back().words_end : 0,
+		    .last_around      = has_entry ? m_entries.back().around : false,
+		    .gpu_written      = m_gpu_written,
+		    .around           = m_around,
+		};
+	}
+	void Rollback(const Checkpoint& mark) {
+		m_entries.resize(mark.entries);
+		if (mark.entries != 0) {
+			auto& last       = m_entries.back();
+			last.size        = mark.last_size;
+			last.watched     = mark.last_watched;
+			last.words_begin = mark.last_words_begin;
+			last.words_end   = mark.last_words_end;
+			last.around      = mark.last_around;
+		}
+		m_bytes.resize(mark.bytes);
+		m_flat_loads.resize(mark.flat_loads);
+		m_words.resize(mark.words);
+		m_gpu_written = mark.gpu_written;
+		m_around      = mark.around;
+	}
 	void Fail(AheadRefusal why = AheadRefusal::Read) {
 		if (!m_failed) m_refusal = why;
 		m_failed = true;

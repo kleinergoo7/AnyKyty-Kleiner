@@ -811,6 +811,70 @@ void RebindTableAndHeap(bool on) {
 	      "an undersized table rejects the existing slots");
 	Check(refused(Step::TableView, 0), "an undersized table is named as the refusal");
 	CheckImageTableWidths(plan, runtime, heap, on);
+
+	auto dense_fixture = Translate();
+	auto& bounded_plan = dense_fixture.plan;
+	auto& bounded_indirect = *bounded_plan.descriptor_sources[bounded_plan.info.images.front().source].indirect_descriptor;
+	bounded_indirect.table_source = bounded_plan.info.buffers.front().source;
+	bounded_indirect.table_scalar = true;
+	bounded_indirect.table_array = false;
+	bounded_indirect.table_maximum = 2u;
+	bounded_indirect.table_stride = 32u;
+	bounded_indirect.key_count = {};
+
+	std::fill_n(g_guest, GuestBytes / 4u, 0u);
+	for (uint32_t i = 0; i < a.size(); ++i) {
+		Poke(TableAddress + i * 4u, a[i]);
+		Poke(TableAddress + 32u + i * 4u, b[i]);
+	}
+	struct BoundedHeap final: IR::ImageHeapSource {
+		std::array<IR::DescriptorValue, 1> kinds {};
+		bool allow_direct = false;
+		bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) override {
+			if (!allow_direct || request.table || request.count == 0u) return false;
+			result = {.slots = TableAddress, .slot_count = 17u, .kinds = kinds};
+			return true;
+		}
+	} bounded_heap;
+	bounded_heap.kinds[0].dword_count = 8u;
+	std::copy(a.begin(), a.end(), bounded_heap.kinds[0].dwords.begin());
+	const IR::SrtRuntime bounded_runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &bounded_heap};
+	Materialized dense_shape;
+	bounded_heap.allow_direct = false;
+	dense_shape.ok = IR::MaterializeResources(bounded_plan, bounded_runtime, dense_shape.snapshot, dense_shape.specialization);
+	Materialized heap_shape;
+	bounded_heap.allow_direct = true;
+	heap_shape.ok = IR::MaterializeResources(bounded_plan, bounded_runtime, heap_shape.snapshot, heap_shape.specialization);
+	Check(dense_shape.ok && heap_shape.ok && dense_shape.specialization.images.size() >= 2u &&
+	          !dense_shape.specialization.images[0].heap && heap_shape.specialization.images[0].heap,
+	      "bounded table materializes both dense root and heap shapes");
+	if (dense_shape.ok && heap_shape.ok) {
+		Check(IR::CanRebindComputeImages(bounded_plan, dense_shape.specialization, heap_shape.specialization, &dense_shape.snapshot) == on,
+		      "ready heap shape can serve compatible dense root slots");
+		IR::ResourceSnapshot dense_rebound;
+		Check(IR::RebindComputeImages(bounded_plan, bounded_runtime, dense_shape.snapshot, dense_shape.specialization,
+		                              heap_shape.specialization, dense_rebound) == on,
+		      "dense root dispatch can rematerialize onto a ready heap module");
+		if (on) {
+			Check(dense_rebound.flattened_srt == heap_shape.snapshot.flattened_srt &&
+			          dense_rebound.images == heap_shape.snapshot.images,
+			      "dense-to-heap bridge produces the same resource shape as normal heap materialization");
+		}
+		IR::ClearServeRefusal();
+		auto uint_dense = dense_shape.specialization;
+		uint_dense.images.back().numeric_class = Prospero::TextureNumericClass::Uint;
+		Check(!IR::CanRebindComputeImages(bounded_plan, uint_dense, heap_shape.specialization),
+		      "dense-to-heap bridge rejects missing child kinds");
+		Check(refused(Step::HeapKinds, 0), "a missing dense child kind is named as HeapKinds");
+		IR::ClearServeRefusal();
+		bounded_heap.allow_direct = false;
+		IR::ResourceSnapshot unavailable_rebound;
+		Check(!IR::RebindComputeImages(bounded_plan, bounded_runtime, dense_shape.snapshot, dense_shape.specialization,
+		                               heap_shape.specialization, unavailable_rebound),
+		      "dense-to-heap bridge fails fast when heap acquisition fails");
+		Check(refused(Step::HeapUnavailable, 0), "failed bounded heap acquisition is named as HeapUnavailable");
+		bounded_heap.allow_direct = true;
+	}
 }
 
 void CheckBufferBounds(const IR::ResourcePlan& plan, const Texture& texture, bool on) {

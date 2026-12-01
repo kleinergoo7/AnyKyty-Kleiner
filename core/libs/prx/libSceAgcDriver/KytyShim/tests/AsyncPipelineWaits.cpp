@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
@@ -183,6 +184,12 @@ struct PipelineCacheTestAccess {
 	static std::pair<uint32_t, uint32_t> StartupJobs(const PipelineCache& cache) {
 		const auto backlog = cache.GetManifestBacklog();
 		return {backlog.startup_done, backlog.startup_total};
+	}
+	static bool ContainsRuntimeStride(const PipelineCache& cache, uint64_t hash) {
+		return cache.RuntimeStride(ShaderType::Compute, hash);
+	}
+	static void ApplyDecideRuntimeStrides(PipelineCache& cache, std::span<PipelineManifest*> manifests) {
+		cache.DecideRuntimeStrides(manifests);
 	}
 };
 
@@ -1395,6 +1402,28 @@ int Run(GraphicContext& graphics) {
 	StartupLoadsPassTheCompiles(graphics);
 	FirstUseSkipsTheQueue(graphics);
 	RebuildGraphicsApplicationCache(graphics);
+	{
+		NoImageHeap   heap;
+		PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+		PipelineManifest manifest;
+		ManifestModule   empty_only {};
+		empty_only.stage     = ShaderType::Compute;
+		empty_only.code_hash = 0x1111000011110001ull;
+		empty_only.specialization.buffers.push_back({.packed_stride = 0u, .zero_stride_oob = true, .scalar_empty = true});
+		ManifestModule baked_direct {};
+		baked_direct.stage     = ShaderType::Compute;
+		baked_direct.code_hash = 0x1111000011110002ull;
+		baked_direct.specialization.buffers.push_back(
+		    {.packed_stride = 16u | ShaderRecompiler::IR::StructuredBufferBounds});
+		manifest.modules.push_back(empty_only);
+		manifest.modules.push_back(baked_direct);
+		std::array<PipelineManifest*, 1> manifests {&manifest};
+		Access::ApplyDecideRuntimeStrides(cache, manifests);
+		Check(Access::ContainsRuntimeStride(cache, empty_only.ProgramHash()),
+		      "empty-only compute manifest keeps runtime stride enabled");
+		Check(!Access::ContainsRuntimeStride(cache, baked_direct.ProgramHash()),
+		      "baked direct compute manifest disables runtime stride");
+	}
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;

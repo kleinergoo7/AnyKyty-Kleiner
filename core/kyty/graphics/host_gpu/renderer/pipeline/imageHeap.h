@@ -76,6 +76,12 @@ private:
 		bool operator==(const Key&) const = default;
 	};
 
+	struct KeyProfiles {
+		uint32_t base          = 0;
+		uint32_t skip_degamma  = 0;
+		uint32_t depth_compare = 0;
+	};
+
 	struct KeyHash {
 		size_t operator()(const Key& key) const noexcept;
 	};
@@ -130,9 +136,10 @@ private:
 		uint32_t refs     = 0;
 		uint32_t born     = 0;
 		uint32_t since    = 0;
-		State    state    = State::Live;
-		bool     table    = false;
-		bool     hashed   = false;
+		State    state       = State::Live;
+		bool     table       = false;
+		bool     speculative = false;
+		bool     hashed      = false;
 		bool     freed       = false;
 		bool     evicting    = false;
 		bool     parked      = false;
@@ -300,6 +307,9 @@ private:
 		uint32_t reported   = 0;
 	};
 
+	[[nodiscard]] static ShaderRecompiler::IR::ImageResource TableProfile(
+	    const ShaderRecompiler::IR::ImageResource& root);
+	[[nodiscard]] uint32_t KeyProfileFor(uint32_t profile, const ImageHeapSlots::KeyWordArray& words) const;
 	uint32_t Profile(const ShaderRecompiler::IR::ImageResource& root, bool table, bool bounded = false);
 	Shape&   FindShape(uint64_t step, uint64_t first, uint32_t profile, std::span<const uint32_t> fixed = {});
 	Shape&   ListShape(uint32_t profile);
@@ -317,7 +327,7 @@ private:
 	void     AppendJobs(View& view);
 	void     AdvanceSweep();
 	uint32_t InternList(Shape& shape, uint32_t kind, const Key& key);
-	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve);
+	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative);
 	bool     Arm(Shape& shape, uint32_t kind, const DescriptorValue& value, uint32_t limit, uint32_t& arm);
 	void     Hash(uint32_t index);
 	void     Settle(uint32_t index);
@@ -415,7 +425,7 @@ private:
 	std::vector<ShaderRecompiler::IR::ImageResource>                    m_profiles;
 	std::vector<bool>                                                   m_table_profiles;
 	std::vector<bool>                                                   m_bounded_profiles;
-	std::vector<uint32_t>                                               m_key_profiles;
+	std::vector<KeyProfiles>                                            m_key_profiles;
 	std::vector<Element>                                                m_elements;
 	std::vector<std::vector<Use>>                                       m_uses;
 	std::vector<uint32_t>                                               m_marked;

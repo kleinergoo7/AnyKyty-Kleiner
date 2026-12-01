@@ -1571,6 +1571,35 @@ bool SpecializesComputeInBackground() {
 	return on;
 }
 
+bool UsesRuntimeComputeTables(const ShaderRecompiler::IR::ResourceSpecialization& specialization) {
+	return std::ranges::any_of(specialization.images, [](const ShaderRecompiler::IR::ResourceSpecialization::Image& image) {
+		return image.table_capacity == ShaderRecompiler::IR::RuntimeTableCapacity;
+	});
+}
+
+template <typename Modules>
+bool CoveredByRuntimeTableFallback(const Modules& modules,
+                                   const ShaderRecompiler::IR::ResourcePlan& plan, bool has_calls,
+                                   const ShaderRecompiler::IR::ResourceSnapshot& resources,
+                                   const ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                   uint32_t push_data_cursor) {
+	if (!ShaderRecompiler::IR::GenericComputeVariants() || has_calls) return false;
+	for (const auto& module: modules) {
+		const auto& layout = module.info.bindings;
+		if (module.shared_variant || module.linked_prepared || !HasShaderModule(module) ||
+		    !UsesRuntimeComputeTables(module.specialization) ||
+		    layout.push_data_start_dword !=
+		        ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords())) {
+			continue;
+		}
+		if (ShaderRecompiler::IR::AlignResources(plan, resources, specialization, module.specialization, nullptr) ||
+		    ShaderRecompiler::IR::CanRebindComputeImages(plan, specialization, module.specialization, &resources)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 bool ShaderVariantLog() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
@@ -1919,7 +1948,9 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		program.specialization = std::move(fallback);
 		program.resources      = std::move(resources);
 		log("built");
-		SpecializeComputeVariant(key, program, params, input_info, (*natural)->first, push_data_cursor);
+		if (!UsesRuntimeComputeTables(program.specialization)) {
+			SpecializeComputeVariant(key, program, params, input_info, (*natural)->first, push_data_cursor);
+		}
 		return true;
 	}
 	if (m_in_flight.contains(key)) return false;
@@ -2198,7 +2229,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 			if (generic && module != nullptr && !ComputePipelineReady(*module)) {
 				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, module)) {
-					if (SpecializesComputeInBackground() && !CanCoverEmptyComputePipeline(*module, *served)) {
+					if (SpecializesComputeInBackground() && !CanCoverEmptyComputePipeline(*module, *served) &&
+					    (served->linked_prepared || !UsesRuntimeComputeTables(served->specialization))) {
 						CreateComputePipelineAhead(*module);
 					}
 					return bind(*served);
@@ -2206,8 +2238,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			} else if (generic && module == nullptr) {
 				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, nullptr)) {
 					if (served->linked_prepared ||
-					    !ShaderRecompiler::IR::PopulatedBuffersCoverEmptySpecialization(
-					        cached.resource_plan, cached.specialization, served->specialization)) {
+					    (!UsesRuntimeComputeTables(served->specialization) &&
+					     !ShaderRecompiler::IR::PopulatedBuffersCoverEmptySpecialization(
+					         cached.resource_plan, cached.specialization, served->specialization))) {
 						SpecializeComputeVariant(entry->first, cached, params, input_info, cached.specialization,
 						                         push_data_cursor);
 					}
@@ -3256,9 +3289,166 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	key.hash            = params.hash;
 	key.user_data_count = params.user_data_count;
 	BuildStageStaticKey(input_info, key.static_state);
-	const bool unlocked = t_ahead_unlocked;
-	Program*   program  = nullptr;
-	const ShaderModule* generic = nullptr;
+	const bool          unlocked = t_ahead_unlocked;
+	Program*            program  = nullptr;
+	const ShaderModule* generic  = nullptr;
+#if defined(ANYPS5_KYTY)
+	if (ahead.translate_only) {
+		Program* check_program = nullptr;
+		{
+			const ProgramLockMaybe lock(m_program_lock, unlocked);
+			auto                   entry = m_program_cache.end();
+			if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				entry = FindGenericGraphicsProgram(m_program_cache, key);
+				if (entry != m_program_cache.end()) generic = entry->second.GenericModule(push_data_cursor);
+			}
+			if (!generic) entry = m_program_cache.find(key);
+			if (entry != m_program_cache.end()) {
+				if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+					RecordRehydrateCompute(entry->second.modules);
+				} else {
+					RecordRehydrateGraphics(generic, entry->second.modules);
+				}
+			}
+			if (ahead.reads.Failed()) {
+				m_submit_ahead.refused.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+			if (entry == m_program_cache.end()) {
+				if (m_in_flight.contains(key)) {
+					m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
+				} else if (m_speculative_failed_programs.contains(key)) {
+					m_submit_ahead.refused.fetch_add(1, std::memory_order_relaxed);
+				} else {
+					QueueCompile(key, params, input_info, push_data_cursor, nullptr, false, true, false, true);
+					NoteSubmitAheadRequest(key);
+				}
+				return nullptr;
+			}
+			if (m_in_flight.contains(key) || entry->second.skip_dispatch || entry->second.call_source != nullptr ||
+			    (!generic && std::ranges::any_of(entry->second.modules, [](const ShaderModule& candidate) {
+				     return candidate.info.info.uses_image_heap;
+			     }))) {
+				m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+			check_program = &entry->second;
+		}
+		GuestReadLog                                 local_reads;
+		ShaderRecompiler::IR::ResourceSnapshot       local_resources;
+		ShaderRecompiler::IR::ResourceSpecialization local_spec;
+		const auto                                   pending_write = t_ahead_guest_writes.writes.empty() ? nullptr : AheadPendingWrite;
+		ShaderRecompiler::IR::SrtRuntime             runtime {
+		                .user_data                  = std::span(params.user_data).first(params.user_data_count),
+		                .shader_base                = params.Base(),
+		                .userdata                   = &local_reads,
+		                .read_specialization_memory = ReadAheadStrict,
+		                .record_load                = RecordAheadLoad,
+		                .record_loads               = RecordAheadLoads,
+		                .gpu_produced               = AheadGpuProduced,
+		                .pending_write              = pending_write,
+		                .runtime_stride             = RuntimeStride(key.stage, params.hash),
+		                .defer_flat_loads           = true,
+		                .note_around_loads          = true,
+        };
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			runtime.workgroup_counts      = input_info.workgroup_counts;
+			runtime.indirect_args_address = input_info.indirect_args_address;
+		}
+		t_ahead_unread_load   = false;
+		t_ahead_unknown_write = false;
+		ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
+		ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
+		if (generic) {
+			const bool ok = ShaderRecompiler::IR::MaterializeGenericGraphics(
+			    check_program->resource_plan, runtime, local_resources, local_spec, generic->specialization);
+			if (ok && !t_ahead_unknown_write) {
+				m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+			{
+				const ProgramLockMaybe lock(m_program_lock, unlocked);
+				const auto             exact_entry = m_program_cache.find(key);
+				if (exact_entry == m_program_cache.end()) {
+					if (m_in_flight.contains(key)) {
+						m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
+					} else if (m_speculative_failed_programs.contains(key)) {
+						m_submit_ahead.refused.fetch_add(1, std::memory_order_relaxed);
+					} else {
+						QueueCompile(key, params, input_info, push_data_cursor, nullptr, false, true, false,
+						             true);
+						NoteSubmitAheadRequest(key);
+					}
+					return nullptr;
+				}
+				if (m_in_flight.contains(key) || exact_entry->second.skip_dispatch ||
+				    exact_entry->second.call_source != nullptr ||
+				    std::ranges::any_of(exact_entry->second.modules, [](const ShaderModule& candidate) {
+					    return candidate.info.info.uses_image_heap;
+				    })) {
+					m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
+					return nullptr;
+				}
+				check_program = &exact_entry->second;
+			}
+			local_reads.Clear();
+			local_resources       = {};
+			local_spec            = {};
+			t_ahead_unread_load   = false;
+			t_ahead_unknown_write = false;
+			ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
+			ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
+		}
+		const bool materialized =
+		    ShaderRecompiler::IR::MaterializeResources(check_program->resource_plan, runtime, local_resources, local_spec);
+		if (!materialized || t_ahead_unknown_write) {
+			m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
+			return nullptr;
+		}
+		{
+			const ProgramLockMaybe lock(m_program_lock, unlocked);
+			const auto             exact_entry = m_program_cache.find(key);
+			if (exact_entry == m_program_cache.end() || m_in_flight.contains(key) || exact_entry->second.skip_dispatch ||
+			    exact_entry->second.call_source != nullptr) {
+				m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+			auto& exact_program = exact_entry->second;
+			bool  covered       = std::ranges::any_of(exact_program.modules, [&](const ShaderModule& candidate) {
+                const auto& layout = candidate.info.bindings;
+                return layout.push_data_start_dword ==
+                           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor, layout.ShaderDataDwords()) &&
+                       candidate.specialization == local_spec;
+            });
+			if (!covered && exact_program.ShareModule(local_spec, local_resources, push_data_cursor, false)) {
+				covered = true;
+			}
+			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				if (!covered && ShaderRecompiler::IR::GenericComputeVariants() &&
+				    (FindReadyComputeVariant(exact_program, local_resources, local_spec, push_data_cursor, nullptr, true) !=
+				         SIZE_MAX ||
+				     FindReadyComputeVariant(exact_program, local_resources, local_spec, push_data_cursor, nullptr, true,
+				                             true) != SIZE_MAX)) {
+					covered = true;
+				}
+			}
+			if (covered || (!exact_program.failed_variants.empty() && exact_program.Failed(local_spec, push_data_cursor)) ||
+			    (!t_ahead_unread_load && local_reads.MayHaveReadGpuWrites())) {
+				m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
+				return nullptr;
+			}
+			auto promoted = local_spec;
+			exact_program.PromoteEmptyBuffers(local_resources, promoted, push_data_cursor);
+			if (TakesSpeculativeCompile(exact_program, key, promoted, push_data_cursor, t_ahead_unread_load)) {
+				QueueCompile(key, params, input_info, push_data_cursor, &promoted, false, true, false, true);
+				NoteSubmitAheadRequest(key);
+			} else {
+				m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		return nullptr;
+	}
+#endif
 	{
 		const ProgramLockMaybe lock(m_program_lock, unlocked);
 		auto entry = m_program_cache.end();
@@ -3274,19 +3464,6 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			} else {
 				RecordRehydrateGraphics(generic, entry->second.modules);
 			}
-		}
-		if (ahead.translate_only) {
-			if (ahead.reads.Failed()) {
-				m_submit_ahead.refused.fetch_add(1, std::memory_order_relaxed);
-			} else if (entry != m_program_cache.end() || m_in_flight.contains(key)) {
-				m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
-			} else if (m_speculative_failed_programs.contains(key)) {
-				m_submit_ahead.refused.fetch_add(1, std::memory_order_relaxed);
-			} else {
-				QueueCompile(key, params, input_info, push_data_cursor, nullptr, false, true);
-				NoteSubmitAheadRequest(key);
-			}
-			return nullptr;
 		}
 		NoteSubmitAheadLookup(key, entry != m_program_cache.end() ? &entry->second : nullptr);
 		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
@@ -3352,10 +3529,47 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
 	ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
 #endif
-	const bool materialized = generic
+	const auto read_mark = generic != nullptr ? std::optional {ahead.reads.Mark()} : std::nullopt;
+	bool materialized = generic
 	    ? ShaderRecompiler::IR::MaterializeGenericGraphics(program->resource_plan, runtime, resources,
 	                                                       specialization, generic->specialization)
 	    : ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources, specialization);
+	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		if (generic != nullptr && !materialized && !t_ahead_unknown_write && !ahead.reads.Failed()) {
+			Program* exact_program = nullptr;
+			{
+				const ProgramLockMaybe lock(m_program_lock, unlocked);
+				const auto             exact_entry = m_program_cache.find(key);
+				if (exact_entry != m_program_cache.end() && !exact_entry->second.skip_dispatch &&
+				    exact_entry->second.call_source == nullptr &&
+				    !std::ranges::any_of(exact_entry->second.modules, [](const ShaderModule& module) {
+					    return module.info.info.uses_image_heap;
+				    })) {
+#if defined(ANYPS5_KYTY)
+					RecordRehydrateGraphics(nullptr, exact_entry->second.modules);
+#endif
+					exact_program = &exact_entry->second;
+				}
+			}
+			if (exact_program != nullptr) {
+				program                  = exact_program;
+				generic                  = nullptr;
+				resources                = {};
+				specialization           = {};
+				t_ahead_unread_load      = false;
+				t_ahead_unknown_write    = false;
+				ahead.reads.Rollback(*read_mark);
+				ahead.plans[stage_index] = &program->resource_plan;
+				ahead.reads.SetStage(stage_index, &program->resource_plan);
+#if defined(ANYPS5_KYTY)
+				ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
+				ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
+#endif
+				materialized = ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources,
+				                                                          specialization);
+			}
+		}
+	}
 	if (!materialized || t_ahead_unknown_write) {
 		ahead.reads.Fail(AheadRefusal::Materialize);
 		return nullptr;
@@ -3402,7 +3616,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		}
 		if (ShaderRecompiler::IR::GenericComputeVariants() && (exact == nullptr || !ComputePipelineReady(*exact, true)) &&
 		    (FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true) != SIZE_MAX ||
-		     FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true, true) != SIZE_MAX)) {
+		     FindReadyComputeVariant(*program, resources, specialization, push_data_cursor, exact, true, true) != SIZE_MAX ||
+		     (exact == nullptr &&
+		      CoveredByRuntimeTableFallback(program->modules, program->resource_plan, program->call_source != nullptr,
+		                                    resources, specialization, push_data_cursor)))) {
 			ahead.reads.Fail(AheadRefusal::Variant);
 			return nullptr;
 		}
@@ -3856,6 +4073,11 @@ const ShaderModule* PipelineCache::ChainModule(const ShaderParams& params, Input
 			    .record_load                = RecordAheadLoad,
 			    .record_loads               = RecordAheadLoads,
 			};
+			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+				runtime.workgroup_counts      = input_info.workgroup_counts;
+				runtime.indirect_args_address = input_info.indirect_args_address;
+			}
+			runtime.runtime_stride = RuntimeStride(key.stage, params.hash);
 			if (!ShaderRecompiler::IR::MaterializeResources(program->resource_plan, runtime, resources,
 			                                                specialization)) {
 				t_chain_refusal = ChainRefusal::NotReadableAhead;
