@@ -4,9 +4,10 @@
 #include "kytyGitVersion.h"
 
 #include <cstdio>
-#include <cstdlib>
 #include <fmt/format.h>
 #include <string>
+
+extern "C" [[noreturn]] void LibcTerminate_nid_no_patch(int code);
 
 namespace Common {
 
@@ -34,7 +35,7 @@ static void ThrowIfSoft([[maybe_unused]] const std::string& text) {
 	                                      title, text, file, line));
 	Subsystems::EmergencyShutdownActive();
 	std::fflush(nullptr);
-	std::_Exit(321);
+	LibcTerminate_nid_no_patch(321);
 }
 
 void DbgExitIfHandler(const char* expr, const char* file, int line) {

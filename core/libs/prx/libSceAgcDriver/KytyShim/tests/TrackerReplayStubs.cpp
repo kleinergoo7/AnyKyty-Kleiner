@@ -12,6 +12,10 @@
 #include <cstdlib>
 #include <string>
 
+extern "C" [[noreturn]] void LibcTerminate_nid_no_patch(int code) {
+	std::_Exit(code);
+}
+
 namespace Log {
 
 void Flush() {}

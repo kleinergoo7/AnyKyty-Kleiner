@@ -91,6 +91,10 @@ void operator delete[](void* memory, std::size_t, std::align_val_t) noexcept {
 }
 
 #ifdef _WIN32
+extern "C" [[noreturn]] void LibcTerminate_nid_no_patch(int code) {
+	std::_Exit(code);
+}
+
 namespace Log {
 
 void Flush() {}

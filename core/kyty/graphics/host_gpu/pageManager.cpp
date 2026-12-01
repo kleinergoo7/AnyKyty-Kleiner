@@ -36,6 +36,8 @@
 #include <unistd.h>
 #endif
 
+extern "C" [[noreturn]] void LibcTerminate_nid_no_patch(int code);
+
 #if defined(ANYPS5_KYTY_TRACKER_REPLAY)
 namespace Replay {
 bool Active();
@@ -78,7 +80,7 @@ constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
 	std::fflush(stderr);
 	Log::WriteToSessionLog(std::string("PageManager fatal: ") + text + "\n");
 	Log::Flush();
-	std::_Exit(322);
+	LibcTerminate_nid_no_patch(322);
 }
 
 using SpinGuard = Common::ScopedLock<TrackingSpinLock>;
