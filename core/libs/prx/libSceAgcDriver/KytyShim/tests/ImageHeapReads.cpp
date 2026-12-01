@@ -172,7 +172,7 @@ IR::DescriptorValue HeapTexture(uint64_t address, Prospero::BufferFormat format 
 	return value;
 }
 
-std::string ShaderText(bool mark, bool fetch) {
+std::string ShaderText(bool mark, bool fetch, Prospero::TextureNumericClass numeric = Prospero::TextureNumericClass::Float) {
 	std::string text = R"(
 OpCapability Shader
 OpCapability GroupNonUniform
@@ -328,6 +328,15 @@ OpStore %out_ptr %result
 OpReturn
 OpFunctionEnd
 )";
+	if (numeric != Prospero::TextureNumericClass::Float) {
+		const std::string scalar = numeric == Prospero::TextureNumericClass::Uint ? "%u32" : "%i32";
+		for (const auto& [from, to]: {std::pair {std::string("%v4f = OpTypeVector %f32"), "%v4f = OpTypeVector " + scalar},
+		                             std::pair {std::string("%img = OpTypeImage %f32"), "%img = OpTypeImage " + scalar},
+		                             std::pair {std::string("%red = OpCompositeExtract %f32"), "%red = OpCompositeExtract " + scalar}}) {
+			const auto at = text.find(from);
+			if (at != std::string::npos) text.replace(at, from.size(), to);
+		}
+	}
 	return text;
 }
 
@@ -901,6 +910,115 @@ std::vector<uint32_t> SlotWords(CommandScheduler& scheduler, GraphicContext& gra
 	std::vector<uint32_t> words(count);
 	std::memcpy(words.data(), host.Mapped().data(), bytes);
 	return words;
+}
+
+void CheckFormatReads(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	if (!renderer.MapMemory(address, bytes)) {
+		Check(false, "map the format sampling fixture");
+		return;
+	}
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto& heap      = renderer.GetImageHeap();
+	auto& buffers   = renderer.GetBufferCache();
+	auto& executor  = renderer.GetRenderExecutor();
+	RenderExecutorTestAccess::Reset(executor);
+	Kernel kernel;
+	if (!MakeKernel(graphics, scheduler, kernel, Lanes)) {
+		Check(false, "create format sampling pipelines");
+		return;
+	}
+	using F = Prospero::BufferFormat;
+	using N = Prospero::TextureNumericClass;
+	constexpr std::array formats {F::k16UInt, F::k16SInt, F::k16UNorm, F::k8_8_8_8Srgb,
+	                             F::kBc1UNorm, F::kBc1Srgb, F::kBc3UNorm, F::kBc3Srgb};
+	for (size_t index = 0; index < formats.size(); ++index) {
+		const auto format     = formats[index];
+		const auto numeric    = Prospero::SampledTextureNumericClass(format);
+		const bool compressed = index >= 4u;
+		const bool srgb       = format == F::k8_8_8_8Srgb || format == F::kBc1Srgb || format == F::kBc3Srgb;
+		const float tolerance = compressed ? 0.005f : srgb ? 1.0f / 255.0f : 0.0001f;
+		std::array<uint8_t, 0x1000>      payload {};
+		std::array<uint32_t, TexelCount> expected {};
+		for (uint32_t x = 0; x < TexelCount; ++x) {
+			const uint16_t raw = numeric == N::Sint ? static_cast<uint16_t>(-1 - static_cast<int32_t>(x) * 2047) :
+			                     static_cast<uint16_t>(65535u - x * 4093u);
+			float red = static_cast<float>(raw) / 65535.0f;
+			if (compressed) {
+				const size_t block_size = index >= 6u ? 16u : 8u;
+				const auto block = (x / 4u) * block_size;
+				const auto color = block + (block_size == 16u ? 8u : 0u);
+				payload[block] = 255u;
+				payload[color] = 0u;
+				payload[color + 1u] = 128u;
+				payload[color + 2u] = 31u;
+				payload[color + 4u] = static_cast<uint8_t>((x / 4u) % 2u == 0u ? 0u : 85u);
+				red = (x / 4u) % 2u == 0u ? 132.0f / 255.0f : 0.0f;
+			} else if (format == F::k8_8_8_8Srgb) {
+				payload[x * 4u] = static_cast<uint8_t>(64u + x * 11u);
+				red = payload[x * 4u] / 255.0f;
+			} else {
+				std::memcpy(payload.data() + x * sizeof(raw), &raw, sizeof(raw));
+			}
+			if (srgb) red = red <= 0.04045f ? red / 12.92f : std::pow((red + 0.055f) / 1.055f, 2.4f);
+			if (numeric == N::Uint) expected[x] = raw;
+			else if (numeric == N::Sint) expected[x] = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+			else std::memcpy(&expected[x], &red, sizeof(red));
+		}
+		const auto base = address + 0x10000u + index * payload.size();
+		const auto value = HeapTexture(base, format);
+		Libs::LibKernel::Memory::WriteBacking(base, payload.data(), payload.size());
+		Libs::LibKernel::Memory::WriteBacking(address, value.dwords.data(), sizeof(value.dwords));
+		buffers.InvalidateMemory(address, bytes);
+		IR::ImageResource root;
+		root.resource_class = IR::ImageResourceClass::Sampled;
+		root.read           = true;
+		root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		const auto kinds = IR::GenericHeapKinds(root);
+		const IR::ImageHeapRequest request {.base = address, .size = 32u, .step = 32u, .count = 1u,
+		                                    .root = &root, .fixed_kinds = kinds};
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		if (!heap.Acquire(request, view)) {
+			Check(false, "admit the sampled format into the typed heap");
+			continue;
+		}
+		heap.Rebind(executor);
+		Access::Fill(heap, scheduler.Current());
+		const auto words = SlotWords(scheduler, graphics, heap, view.slots, 8u);
+		if (words.empty() || words[0] == 0u) {
+			Check(false, "the sampled format has a non-null heap slot: " + std::to_string(static_cast<uint32_t>(format)));
+			continue;
+		}
+		Check((words[0] >> IR::ImageHeapKindShift) == (numeric == N::Uint ? 1u : numeric == N::Sint ? 2u : 0u),
+		      "the sampled format selects its typed heap arm");
+		const auto pipeline = Pipeline(kernel, ShaderText(false, true, numeric));
+		Check(static_cast<bool>(pipeline), "assemble the typed fetch shader");
+		if (!pipeline) continue;
+		kernel.extra.push_back(pipeline);
+		const auto slot = words[0] & ((1u << IR::ImageHeapKindShift) - 1u);
+		Run(heap, scheduler, kernel, pipeline, slot, slot, 1u, 1u);
+		Wait(scheduler);
+		const auto actual = Lanes0(kernel);
+		for (uint32_t lane = 0; lane < Lanes; ++lane) {
+			const auto wanted = expected[lane % TexelCount];
+			float got_float = 0.0f, wanted_float = 0.0f;
+			std::memcpy(&got_float, &actual[lane], sizeof(got_float));
+			std::memcpy(&wanted_float, &wanted, sizeof(wanted_float));
+			Check(numeric == N::Float ? std::isfinite(got_float) && std::abs(got_float - wanted_float) <= tolerance :
+			                           actual[lane] == wanted,
+			      "sampled texel matches the format oracle: format=" + std::to_string(static_cast<uint32_t>(format)) +
+			      " lane=" + std::to_string(lane) + " actual=" + std::to_string(got_float) + " expected=" + std::to_string(wanted_float) +
+			      " actual_bits=" + std::to_string(actual[lane]) + " expected_bits=" + std::to_string(wanted));
+		}
+		std::printf("%s: sampled format=%u numeric=%u lanes=%u\n", g_name, static_cast<uint32_t>(format),
+		            static_cast<uint32_t>(numeric), Lanes);
+	}
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
 }
 
 void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
@@ -1500,6 +1618,8 @@ extern "C" int RunKytyImageHeapReadsTest(int argc, char** argv) {
 	const bool crowded = argc > 1 && std::strcmp(argv[1], "crowded") == 0;
 	const bool scale   = argc > 1 && std::strcmp(argv[1], "crowded-scale") == 0;
 	const bool fixed   = argc > 1 && std::strcmp(argv[1], "fixed") == 0;
+	const bool formats = argc > 1 && std::strcmp(argv[1], "formats") == 0;
+	if (formats) g_name = "kyty_shim_image_heap_format_reads";
 	if (fixed) g_name = "kyty_shim_image_heap_fixed_arms";
 	if (cost) g_name = "kyty_shim_image_heap_reads_cost";
 	if (crowded) g_name = "kyty_shim_image_heap_reads_crowded";
@@ -1528,7 +1648,9 @@ extern "C" int RunKytyImageHeapReadsTest(int argc, char** argv) {
 		std::fprintf(stderr, "%s: guest allocation at %p lies outside the GPU address ranges\n", g_name, guest);
 		return 77;
 	}
-	if (cost) {
+	if (formats) {
+		CheckFormatReads(gpu.graphics, address, bytes);
+	} else if (cost) {
 		MeasureCost(gpu.graphics, address, bytes);
 	} else if (crowded) {
 		CheckCrowded(gpu.graphics, address, bytes);

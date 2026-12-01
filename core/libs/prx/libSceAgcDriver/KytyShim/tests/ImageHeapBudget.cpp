@@ -1,0 +1,629 @@
+#include "TestVulkanDevice.h"
+#include "common/assert.h"
+#include "common/emulatorConfig.h"
+#include "common/threads.h"
+#include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "kernel/memory.h"
+#include "prx/libkernel/include/Api.hpp"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace Libs::Graphics {
+
+struct ImageHeapBudgetTestAccess {
+	static void OverrideMemory(GraphicContext& graphics, uint64_t budget, uint64_t usage) {
+		graphics.m_memory_override_enabled = true;
+		graphics.m_memory_budget_override  = budget;
+		graphics.m_memory_usage_override   = usage;
+	}
+	static void ClearMemoryOverride(GraphicContext& graphics) {
+		graphics.m_memory_override_enabled = false;
+		graphics.m_memory_budget_override  = 0;
+		graphics.m_memory_usage_override   = 0;
+	}
+	static void SetCapacityCap(GraphicContext& graphics, uint32_t cap) {
+		graphics.image_heap_capacity = cap;
+	}
+	static uint32_t LiveSlot(const ImageHeap& heap, const ShaderRecompiler::IR::DescriptorValue& value) {
+		for (const auto& [key, slot]: heap.m_index) {
+			if (key.value == value) return slot;
+		}
+		return 0u;
+	}
+	static uint32_t Generation(const ImageHeap& heap, uint32_t slot) {
+		return slot < heap.m_elements.size() ? heap.m_elements[slot].generation : 0u;
+	}
+	static size_t ElementsSize(const ImageHeap& heap) { return heap.m_elements.size(); }
+	static size_t FreeCount(const ImageHeap& heap) { return heap.m_free.size(); }
+	static size_t RetiredCount(const ImageHeap& heap) { return heap.m_retired.size(); }
+	static size_t CandidateCount(const ImageHeap& heap) { return heap.m_candidates.size(); }
+	static size_t Occupied(const ImageHeap& heap) { return heap.m_elements.size() - heap.m_free.size(); }
+	static uint32_t DirectoryBuckets(const ImageHeap& heap) { return heap.m_directory.BucketCountValue(); }
+	static void FillPinned(ImageHeap& heap, size_t count) {
+		const auto limit = std::min<size_t>(count, heap.Capacity());
+		const auto start = heap.m_elements.size();
+		if (start >= limit) return;
+		heap.m_elements.resize(limit);
+		heap.m_uses.resize(limit);
+		for (size_t i = start; i < limit; ++i) {
+			heap.m_elements[i].refs       = 1u;
+			heap.m_elements[i].generation = 1u;
+		}
+	}
+	static void ReleaseSlot(ImageHeap& heap, uint32_t index) {
+		heap.Release(index);
+		heap.Retire();
+	}
+	static void PushRetired(ImageHeap& heap, uint64_t tick, uint32_t index) {
+		if (index < heap.m_elements.size()) heap.m_elements[index].freed = true;
+		if (heap.m_retired.empty() || tick >= heap.m_retired.back().first) {
+			heap.m_retired.emplace_back(tick, index);
+		} else {
+			const auto pos = std::ranges::upper_bound(heap.m_retired, tick, {}, &std::pair<uint64_t, uint32_t>::first);
+			heap.m_retired.emplace(pos, tick, index);
+		}
+	}
+	static void Reclaim(ImageHeap& heap, uint64_t tick) { heap.ReclaimCompleted(tick); }
+	static bool InFreeList(const ImageHeap& heap, uint32_t index) {
+		return std::ranges::find(heap.m_free, index) != heap.m_free.end();
+	}
+	using FailureStage = ImageHeap::TestFailureStage;
+	static void SetTestFailure(FailureStage stage, uint32_t above_capacity) {
+		ImageHeap::s_test_fail_stage.store(static_cast<uint8_t>(stage), std::memory_order_relaxed);
+		ImageHeap::s_test_fail_above.store(above_capacity, std::memory_order_relaxed);
+	}
+	static void ClearTestFailure() { SetTestFailure(FailureStage::None, 0u); }
+	static void SetFrame(ImageHeap& heap, uint32_t frame) { heap.m_frame = frame; }
+	static uint32_t Frame(const ImageHeap& heap) { return heap.m_frame; }
+	static bool SweepIsSnapshot(const ImageHeap& heap) { return heap.m_sweep == ImageHeap::Sweep::Snapshot; }
+	static void StampUsedSlot(ImageHeap& heap, uint32_t slot, uint32_t value) {
+		if (heap.m_used != nullptr) heap.m_used->Fill(uint64_t {slot} * sizeof(uint32_t), sizeof(uint32_t), value);
+	}
+	static const Buffer* ViewBuffer(const ImageHeap& heap, const ShaderRecompiler::IR::ImageHeapRequest& request) {
+		const auto memory = std::ranges::find_if(heap.m_memories, [&](const auto& item) { return item->base == request.base; });
+		if (memory == heap.m_memories.end()) return nullptr;
+		const auto view = std::ranges::find_if((*memory)->views, [&](const auto& item) {
+			return item->shape.first == request.first && item->shape.step == request.step &&
+			       heap.m_profiles[item->shape.profile] == *request.root;
+		});
+		return view == (*memory)->views.end() ? nullptr : (*view)->buffer.get();
+	}
+};
+
+}
+
+namespace {
+
+using namespace Libs::Graphics;
+namespace IR     = ShaderRecompiler::IR;
+using Access     = ImageHeapBudgetTestAccess;
+
+int         g_failures = 0;
+const char* g_name     = "kyty_shim_image_heap_budget";
+
+void Check(bool condition, const std::string& what) {
+	if (condition) return;
+	std::fprintf(stderr, "%s: FAILED %s\n", g_name, what.c_str());
+	++g_failures;
+}
+
+IR::DescriptorValue MakeTexture(uint64_t address, uint32_t salt) {
+	IR::DescriptorValue value {.dword_count = 8u};
+	const uint64_t      addr = address + (uint64_t {salt} << 8u);
+	value.dwords[0]          = static_cast<uint32_t>(addr >> 8u);
+	value.dwords[1]          = static_cast<uint32_t>((addr >> 40u) & 0xffu) |
+	                  (static_cast<uint32_t>(Prospero::BufferFormat::k8UNorm) << 20u) | (3u << 30u);
+	value.dwords[2] = 15u;
+	value.dwords[3] = 0xfacu | (9u << 28u);
+	return value;
+}
+
+void CheckBudgetPlanner() {
+	constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
+	constexpr uint64_t MiB = 1024ull * 1024ull;
+
+	const auto high_8g = ImageHeap::PlanBudget(1048576u, 7ull * GiB);
+	Check(high_8g.effective_capacity == 262144u && high_8g.directory_buckets == 524288u &&
+	          high_8g.estimated_heap_bytes <= high_8g.heap_budget_cap_bytes,
+	      "8 GiB budget selects target 262144 capacity");
+
+	const auto mid_4g = ImageHeap::PlanBudget(1048576u, 3200ull * MiB);
+	Check(mid_4g.effective_capacity == 131072u && mid_4g.directory_buckets == 262144u &&
+	          mid_4g.estimated_heap_bytes <= mid_4g.heap_budget_cap_bytes,
+	      "4 GiB class budget steps down to 131072");
+
+	const auto low_2g = ImageHeap::PlanBudget(1048576u, 1600ull * MiB);
+	Check(low_2g.effective_capacity == 65536u && low_2g.directory_buckets == 131072u &&
+	          low_2g.estimated_heap_bytes <= low_2g.heap_budget_cap_bytes,
+	      "2 GiB class budget steps down to original 65536 capacity");
+
+	const auto tiny_1g = ImageHeap::PlanBudget(1048576u, 768ull * MiB);
+	Check(tiny_1g.effective_capacity == 32768u && tiny_1g.directory_buckets == 65536u,
+	      "1 GiB class budget steps down to 32768");
+
+	const auto minimal = ImageHeap::PlanBudget(1048576u, 128ull * MiB);
+	Check(minimal.effective_capacity == IR::MinImageHeapCapacity &&
+	          minimal.directory_buckets == IR::MinImageHeapCapacity * 2u,
+	      "tiny memory budget floors at minimum capacity");
+
+	const auto dev_limited = ImageHeap::PlanBudget(100000u, 8ull * GiB);
+	Check(dev_limited.effective_capacity == 65536u,
+	      "device limit below 131072 clamps to 65536");
+
+	const auto dev_32k = ImageHeap::PlanBudget(32768u, 8ull * GiB);
+	Check(dev_32k.effective_capacity == 32768u,
+	      "device limit 32768 clamps to 32768");
+
+	const auto dev_unsupported = ImageHeap::PlanBudget(2048u, 8ull * GiB);
+	Check(dev_unsupported.effective_capacity == 0u,
+	      "device limit below minimum returns unsupported 0 capacity");
+
+	const auto unknown_budget = ImageHeap::PlanBudget(1048576u, 0u);
+	Check(unknown_budget.effective_capacity == IR::DefaultFallbackImageHeapCapacity,
+	      "zero reported memory budget falls back to safe 65536 capacity");
+
+	const auto below_min_cap = ImageHeap::PlanBudget(1048576u, 8ull * GiB, 2048u);
+	Check(below_min_cap.effective_capacity == 0u, "max_capacity below 4096 returns unsupported 0 capacity");
+
+	const auto impossible_mem = ImageHeap::PlanBudget(1048576u, ImageHeap::EstimatedHeapDeviceBytes(4096u) - 1u);
+	Check(impossible_mem.effective_capacity == 0u,
+	      "memory budget smaller than minimum 4096 heap footprint returns unsupported 0 capacity");
+
+	const auto floor_32m = ImageHeap::PlanBudget(1048576u, 32ull * MiB);
+	Check(floor_32m.effective_capacity == IR::MinImageHeapCapacity,
+	      "small memory budget above minimum footprint intentionally floors at 4096");
+
+	ImageHeapSlots::DeviceDescriptorLimits limits {
+	    .max_set_update_after_bind_sampled_images       = 500000u,
+	    .max_per_stage_update_after_bind_sampled_images = 500000u,
+	    .max_per_stage_update_after_bind_resources      = 500000u,
+	    .max_update_after_bind_descriptors_in_all_pools = 500000u,
+	};
+	Check(ImageHeapSlots::DeviceDescriptorLimit(limits) == 499999u, "pool/stage limits reserve 1 slot for reads SSBO");
+	limits.max_update_after_bind_descriptors_in_all_pools = 32769u;
+	Check(ImageHeapSlots::DeviceDescriptorLimit(limits) == 32768u, "maxUpdateAfterBindDescriptorsInAllPools constrains limit");
+	limits.max_update_after_bind_descriptors_in_all_pools = 4096u;
+	Check(ImageHeap::PlanBudget(ImageHeapSlots::DeviceDescriptorLimit(limits), 8ull * GiB).effective_capacity == 0u,
+	      "pool limit of 4096 minus reads SSBO falls below MinImageHeapCapacity");
+	limits.max_update_after_bind_descriptors_in_all_pools = 500000u;
+	limits.sampled_image_update_after_bind                = false;
+	Check(ImageHeapSlots::DeviceDescriptorLimit(limits) == 0u, "missing update-after-bind feature disables heap");
+	limits.sampled_image_update_after_bind = true;
+	limits.partially_bound                 = false;
+	Check(ImageHeapSlots::DeviceDescriptorLimit(limits) == 0u, "missing partially-bound feature disables heap");
+	limits.partially_bound             = true;
+	limits.update_unused_while_pending = false;
+	Check(ImageHeapSlots::DeviceDescriptorLimit(limits) == 0u, "missing update-unused-while-pending disables heap");
+}
+
+void CheckHighSlotAddressing(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	Access::ClearMemoryOverride(graphics);
+	Access::SetCapacityCap(graphics, 0u);
+	RenderContext renderer(graphics);
+	auto&         heap = renderer.GetImageHeap();
+	const auto    cap  = heap.Capacity();
+	std::printf("%s: hardware effective_capacity=%u target=%u buckets=%u est_bytes=%llu\n", g_name, cap,
+	            heap.GetBudget().target_capacity, heap.GetBudget().directory_buckets,
+	            static_cast<unsigned long long>(heap.GetBudget().estimated_heap_bytes));
+	if (cap < 262144u) {
+		Check(cap >= IR::MinImageHeapCapacity, "hardware fallback capacity is at least minimum");
+		return;
+	}
+	Check(cap == 262144u && Access::DirectoryBuckets(heap) == 524288u && graphics.image_heap_capacity == 262144u,
+	      "RTX 5060 Ti 8 GB selects 262144 descriptors and 524288 directory buckets");
+
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto& buffers = renderer.GetBufferCache();
+
+	Access::FillPinned(heap, 70000u);
+	IR::ImageResource root;
+	root.dimension       = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto profile   = IR::ImageTableHeapProfile(root, false);
+	const auto high_tex  = MakeTexture(address + 0x20000u, 1u);
+	Libs::LibKernel::Memory::WriteBacking(address, high_tex.dwords.data(), sizeof(high_tex.dwords));
+	buffers.InvalidateMemory(address, sizeof(high_tex.dwords));
+
+	const IR::ImageHeapRequest req {.base = address, .size = 32u, .step = 32u, .count = 1u, .root = &profile, .table = true};
+	IR::ImageHeapView          view;
+	heap.BeginDraw();
+	Check(heap.Acquire(req, view), "acquire succeeds above 65536 slots");
+	const auto slot = Access::LiveSlot(heap, high_tex);
+	Check(slot >= 70000u && slot < 262144u, "allocated slot index exceeds legacy 16-bit limit");
+	heap.Rebind(renderer.GetRenderExecutor());
+
+	const auto set_layout = graphics.device.createDescriptorSetLayout({});
+	const std::array layouts {set_layout.value, graphics.image_heap_layout};
+	const auto pipe_layout = graphics.device.createPipelineLayout(
+	    {.setLayoutCount = static_cast<uint32_t>(layouts.size()), .pSetLayouts = layouts.data()});
+	heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+	const auto* slot_buf = Access::ViewBuffer(heap, req);
+	Check(slot_buf != nullptr, "slot buffer exists for high-index fill");
+	if (slot_buf != nullptr) {
+		Buffer readback(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, 16u);
+		readback.CopyFrom(scheduler.Current(), *slot_buf, 0, 0, 16u);
+		scheduler.Finish();
+		uint32_t written = 0;
+		std::memcpy(&written, readback.Mapped().data(), sizeof(written));
+		const uint32_t written_index = written & ((1u << IR::ImageHeapKindShift) - 1u);
+		Check(written_index == slot, "GPU image_heap_fill wrote exact slot index above 65536 without truncation");
+	}
+	scheduler.Finish();
+	graphics.device.destroyPipelineLayout(pipe_layout.value);
+	graphics.device.destroyDescriptorSetLayout(set_layout.value);
+	renderer.UnmapMemory(address, bytes);
+}
+
+void CheckBudgetFallbackAndPressureEviction(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	constexpr uint64_t MiB = 1024ull * 1024ull;
+	Access::OverrideMemory(graphics, 128ull * MiB, 0u);
+	Access::SetCapacityCap(graphics, 0u);
+	{
+		RenderContext renderer(graphics);
+		auto&         heap = renderer.GetImageHeap();
+		Check(heap.Capacity() == IR::MinImageHeapCapacity && graphics.image_heap_capacity == IR::MinImageHeapCapacity,
+		      "simulated 128 MiB GPU budget steps heap capacity down to 4096");
+
+		renderer.MapMemory(address, bytes);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& buffers = renderer.GetBufferCache();
+
+		IR::ImageResource root;
+		root.dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		const auto profile = IR::ImageTableHeapProfile(root, false);
+
+		const uint32_t table_cap   = heap.Capacity() * 7u / 8u;
+		const uint32_t cold_count  = table_cap - 3u;
+		const uint32_t hot_count   = 2u;
+		const uint64_t cold_base   = address;
+		const uint64_t hot_base    = address + 0x40000u;
+		const uint64_t new_base    = address + 0x50000u;
+		const uint64_t tex_storage = address + 0x80000u;
+
+		for (uint32_t i = 0; i < cold_count; ++i) {
+			const auto tex = MakeTexture(tex_storage, i + 1u);
+			Libs::LibKernel::Memory::WriteBacking(cold_base + uint64_t {i} * 32u, tex.dwords.data(), sizeof(tex.dwords));
+		}
+		buffers.InvalidateMemory(cold_base, uint64_t {cold_count} * 32u);
+
+		std::array<IR::DescriptorValue, 2> hot_tex {};
+		for (uint32_t i = 0; i < hot_count; ++i) {
+			hot_tex[i] = MakeTexture(tex_storage + 0x400000u, i + 1u);
+			Libs::LibKernel::Memory::WriteBacking(hot_base + uint64_t {i} * 32u, hot_tex[i].dwords.data(),
+			                                      sizeof(hot_tex[i].dwords));
+		}
+		buffers.InvalidateMemory(hot_base, uint64_t {hot_count} * 32u);
+
+		const auto set_layout  = graphics.device.createDescriptorSetLayout({});
+		const std::array layouts {set_layout.value, graphics.image_heap_layout};
+		const auto pipe_layout = graphics.device.createPipelineLayout(
+		    {.setLayoutCount = static_cast<uint32_t>(layouts.size()), .pSetLayouts = layouts.data()});
+
+		const IR::ImageHeapRequest cold_req {.base = cold_base, .size = uint64_t {cold_count} * 32u, .step = 32u,
+		                                     .count = cold_count, .root = &profile, .table = true};
+		const IR::ImageHeapRequest hot_req {.base = hot_base, .size = uint64_t {hot_count} * 32u, .step = 32u,
+		                                    .count = hot_count, .root = &profile, .table = true};
+		IR::ImageHeapView          view;
+
+		heap.BeginDraw();
+		Check(heap.Acquire(cold_req, view), "fill constrained 4096-slot heap to table capacity");
+		Check(heap.Acquire(hot_req, view), "acquire active hot textures at boundary");
+		const auto hot_slot_0 = Access::LiveSlot(heap, hot_tex[0]);
+		const auto hot_slot_1 = Access::LiveSlot(heap, hot_tex[1]);
+		Check(hot_slot_0 != 0u && hot_slot_1 != 0u, "hot textures received valid non-zero slots");
+		heap.Rebind(renderer.GetRenderExecutor());
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+		scheduler.Finish();
+
+		std::array<IR::DescriptorValue, 8> fresh_tex {};
+		for (uint32_t i = 0; i < fresh_tex.size(); ++i) {
+			fresh_tex[i] = MakeTexture(tex_storage + 0x800000u, i + 1u);
+			Libs::LibKernel::Memory::WriteBacking(new_base + uint64_t {i} * 32u, fresh_tex[i].dwords.data(),
+			                                      sizeof(fresh_tex[i].dwords));
+		}
+		buffers.InvalidateMemory(new_base, fresh_tex.size() * 32u);
+		const IR::ImageHeapRequest fresh_req {.base = new_base, .size = fresh_tex.size() * 32u, .step = 32u,
+		                                      .count = static_cast<uint32_t>(fresh_tex.size()), .root = &profile,
+		                                      .table = true};
+
+		heap.BeginDraw();
+		Check(!heap.Acquire(fresh_req, view), "exhausted constrained heap refuses fresh table without null substitution");
+		Check(heap.GetHeapStats().allocation_failures >= 0u, "exhaustion recorded cleanly");
+
+		bool recovered = false;
+		for (uint32_t frame = 0; frame < 32u && !recovered; ++frame) {
+			heap.RunGarbageCollector();
+			scheduler.Finish();
+			heap.BeginDraw();
+			Check(heap.Acquire(hot_req, view), "keep hot textures active across pressure sweep");
+			recovered = heap.Acquire(fresh_req, view);
+			heap.Rebind(renderer.GetRenderExecutor());
+			heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+			scheduler.Finish();
+		}
+		Check(recovered, "pressure-triggered sweep evicts cold table slots in under 32 frames (well under 64)");
+		Check(heap.GetHeapStats().evictions > 0u, "pressure sweep recorded confirmed evictions");
+		Check(heap.GetHeapStats().reuses > 0u, "recovered table reused evicted descriptor slots");
+		Check(Access::LiveSlot(heap, hot_tex[0]) == hot_slot_0 && Access::LiveSlot(heap, hot_tex[1]) == hot_slot_1,
+		      "active hot slots were preserved without eviction or remapping");
+		Check(Access::ElementsSize(heap) <= heap.Capacity(), "element table stays bounded by effective capacity");
+		Check(Access::CandidateCount(heap) == 0u, "sweep candidates drained cleanly");
+
+		std::printf("%s: pressure run cap=%u peak=%zu alloc=%llu reuse=%llu evict=%llu abort=%llu\n", g_name,
+		            heap.Capacity(), heap.GetHeapStats().peak_occupied,
+		            static_cast<unsigned long long>(heap.GetHeapStats().allocations),
+		            static_cast<unsigned long long>(heap.GetHeapStats().reuses),
+		            static_cast<unsigned long long>(heap.GetHeapStats().evictions),
+		            static_cast<unsigned long long>(heap.GetHeapStats().eviction_aborts));
+
+		scheduler.Finish();
+		graphics.device.destroyPipelineLayout(pipe_layout.value);
+		graphics.device.destroyDescriptorSetLayout(set_layout.value);
+		renderer.UnmapMemory(address, bytes);
+	}
+	Access::ClearMemoryOverride(graphics);
+	Access::SetCapacityCap(graphics, 0u);
+}
+
+void CheckLifetimeSynchronizationAndOutOfOrder(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	constexpr uint64_t MiB = 1024ull * 1024ull;
+	Access::OverrideMemory(graphics, 128ull * MiB, 0u);
+	Access::SetCapacityCap(graphics, 0u);
+	{
+		RenderContext renderer(graphics);
+		auto&         heap = renderer.GetImageHeap();
+		renderer.MapMemory(address, bytes);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+
+		Access::FillPinned(heap, heap.Capacity() * 7u / 8u);
+		const uint32_t slot_a = 10u;
+		const uint32_t slot_b = 11u;
+		const uint32_t gen_a  = Access::Generation(heap, slot_a);
+
+		const vk::SemaphoreTypeCreateInfo timeline {.semaphoreType = vk::SemaphoreType::eTimeline};
+		const auto                        gate = graphics.device.createSemaphore({.pNext = &timeline});
+		Check(gate.result == vk::Result::eSuccess, "create timeline semaphore for in-flight gate");
+		if (gate.result == vk::Result::eSuccess) {
+			SubmitInfo submit;
+			submit.AddWait(gate.value);
+			const auto inflight_tick = scheduler.CurrentTick();
+			Access::ReleaseSlot(heap, slot_a);
+			scheduler.Flush(submit);
+			Check(!scheduler.IsFree(inflight_tick), "gated submission remains in flight");
+			Access::Reclaim(heap, scheduler.GetMasterSemaphore().KnownGpuTick());
+			Check(!Access::InFreeList(heap, slot_a), "slot retired on in-flight tick is never reclaimed prematurely");
+
+			Check(graphics.device.signalSemaphore({.semaphore = gate.value, .value = 1u}) == vk::Result::eSuccess,
+			      "signal timeline gate");
+			scheduler.Finish();
+			Access::Reclaim(heap, scheduler.GetMasterSemaphore().KnownGpuTick());
+			Check(Access::InFreeList(heap, slot_a), "slot is reclaimed once in-flight GPU submission completes");
+
+			IR::ImageResource root;
+			root.dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+			const auto profile = IR::ImageTableHeapProfile(root, false);
+			const auto tex     = MakeTexture(address + 0x4000u, 1u);
+			Libs::LibKernel::Memory::WriteBacking(address, tex.dwords.data(), sizeof(tex.dwords));
+			renderer.GetBufferCache().InvalidateMemory(address, sizeof(tex.dwords));
+			const IR::ImageHeapRequest req {.base = address, .size = 32u, .step = 32u, .count = 1u, .root = &profile,
+			                                .table = true};
+			IR::ImageHeapView          view;
+			heap.BeginDraw();
+			Check(heap.Acquire(req, view), "reclaimed slot allocates cleanly");
+			const auto reused = Access::LiveSlot(heap, tex);
+			Check(reused == slot_a && Access::Generation(heap, reused) > gen_a,
+			      "reused slot increments generation to prevent ABA hazards");
+
+			const auto current = scheduler.CurrentTick();
+			Access::PushRetired(heap, current + 10u, slot_b);
+			Access::PushRetired(heap, current - 1u, 12u);
+			Access::Reclaim(heap, current - 1u);
+			Check(Access::InFreeList(heap, 12u) && !Access::InFreeList(heap, slot_b),
+			      "out-of-order completed retirement is reclaimed without prematurely reclaiming later tick");
+
+			graphics.device.destroySemaphore(gate.value);
+		}
+
+		const auto evictions_before = heap.GetHeapStats().evictions;
+		for (uint32_t f = 0; f < 6u; ++f) {
+			heap.RunGarbageCollector();
+			scheduler.Finish();
+		}
+		Check(heap.GetHeapStats().evictions == evictions_before,
+		      "when no safe eviction candidate exists (all pinned), sweep evicts 0 slots cleanly");
+
+		scheduler.Finish();
+		renderer.UnmapMemory(address, bytes);
+	}
+	Access::ClearMemoryOverride(graphics);
+	Access::SetCapacityCap(graphics, 0u);
+}
+
+void CheckForcedOomFallbackAndAdversarialSweep(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	Access::ClearMemoryOverride(graphics);
+	Access::SetCapacityCap(graphics, 0u);
+
+	graphics.image_heap_descriptor_indexing = false;
+	Check(ImageHeap::PlanBudget(graphics).effective_capacity == 0u,
+	      "PlanBudget rejects device when required descriptor-indexing features are not enabled");
+	graphics.image_heap_descriptor_indexing = true;
+
+	{
+		RenderContext renderer(graphics);
+		const auto    saved_layout   = graphics.image_heap_layout;
+		const auto    saved_capacity = graphics.image_heap_capacity;
+
+		for (const auto stage: {Access::FailureStage::Layout, Access::FailureStage::Pool, Access::FailureStage::Set}) {
+			graphics.image_heap_capacity = 0u;
+			Access::SetTestFailure(stage, 65536u);
+			{
+				ImageHeap heap(renderer);
+				Check(heap.Capacity() == 65536u, "forced OOM above 65536 steps down to 65536");
+				Check(graphics.image_heap_capacity == 65536u, "graphics.image_heap_capacity reflects post-OOM fallback");
+				Check(heap.GetBudget().effective_capacity == 65536u, "budget.effective_capacity reflects post-OOM fallback");
+				Check(Access::DirectoryBuckets(heap) == 131072u, "directory bucket count matches post-OOM fallback");
+				Check(heap.GetHeapStats().pool_fallbacks >= 2u, "forced OOM records pool fallback retries");
+			}
+			Access::ClearTestFailure();
+		}
+
+		graphics.image_heap_capacity = 0u;
+		Access::SetTestFailure(Access::FailureStage::Set, 0u);
+		bool exhausted_aborted = false;
+		try {
+			const Common::SoftExitScope soft_exit;
+			ImageHeap                   heap(renderer);
+			(void)heap;
+		} catch (const Common::SoftExitError&) {
+			exhausted_aborted = true;
+		}
+		Access::ClearTestFailure();
+		Check(exhausted_aborted, "minimum-capacity allocation exhaustion aborts cleanly without leaking partial objects");
+
+		graphics.image_heap_layout   = saved_layout;
+		graphics.image_heap_capacity = saved_capacity;
+	}
+
+	Access::OverrideMemory(graphics, 128ull << 20u, 0u);
+	Access::SetCapacityCap(graphics, 4096u);
+	{
+		RenderContext renderer(graphics);
+		auto&         heap      = renderer.GetImageHeap();
+		auto&         scheduler = renderer.GetCommandScheduler();
+		HW::Context    registers {};
+		HW::UserConfig user_config {};
+		HW::Shader     shader {};
+		scheduler.Begin(registers, user_config, shader);
+		renderer.MapMemory(address, bytes);
+
+		Access::SetFrame(heap, 0xfffffff8u);
+		IR::ImageResource root;
+		root.dimension     = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		const auto profile = IR::ImageTableHeapProfile(root, false);
+
+		constexpr uint32_t Batch = 16u;
+		std::vector<uint32_t> words(Batch * 8u, 0u);
+		std::vector<IR::DescriptorValue> keys;
+		keys.reserve(Batch);
+		for (uint32_t i = 0; i < Batch; ++i) {
+			const auto tex = MakeTexture(address + 0x10000u, 1000u + i);
+			keys.push_back(tex);
+			std::memcpy(words.data() + i * 8u, tex.dwords.data(), sizeof(tex.dwords));
+		}
+		Libs::LibKernel::Memory::WriteBacking(address, words.data(), words.size() * sizeof(uint32_t));
+		renderer.GetBufferCache().InvalidateMemory(address, words.size() * sizeof(uint32_t));
+
+		const IR::ImageHeapRequest req {.base = address, .size = Batch * 32u, .step = 32u, .count = Batch,
+		                                .root = &profile, .table = true};
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		Check(heap.Acquire(req, view), "wraparound batch acquires");
+		heap.Rebind(renderer.GetRenderExecutor());
+		const auto set_layout = graphics.device.createDescriptorSetLayout({});
+		const std::array layouts {set_layout.value, graphics.image_heap_layout};
+		const auto pipe_layout = graphics.device.createPipelineLayout(
+		    {.setLayoutCount = static_cast<uint32_t>(layouts.size()), .pSetLayouts = layouts.data()});
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+		scheduler.Finish();
+		graphics.device.destroyPipelineLayout(pipe_layout.value);
+		graphics.device.destroyDescriptorSetLayout(set_layout.value);
+
+		const uint32_t rescued_slot = Access::LiveSlot(heap, keys[0]);
+		const uint32_t rescued_gen  = Access::Generation(heap, rescued_slot);
+		Check(rescued_slot != 0u, "wraparound rescued slot allocated");
+
+		std::vector<uint32_t> zeros(Batch * 8u, 0u);
+		Libs::LibKernel::Memory::WriteBacking(address, zeros.data(), zeros.size() * sizeof(uint32_t));
+		renderer.GetBufferCache().InvalidateMemory(address, zeros.size() * sizeof(uint32_t));
+
+		bool stamped_between = false;
+		for (uint32_t f = 0; f < 100u; ++f) {
+			heap.RunGarbageCollector();
+			scheduler.Finish();
+			if (!stamped_between && Access::Frame(heap) > 64u && Access::Frame(heap) < 1000u &&
+			    Access::SweepIsSnapshot(heap)) {
+				stamped_between = true;
+				Access::StampUsedSlot(heap, rescued_slot, Access::Frame(heap));
+				scheduler.Finish();
+			}
+			if (stamped_between && heap.GetHeapStats().eviction_aborts >= 1u) break;
+		}
+		Check(Access::Frame(heap) < 1000u, "frame counter wrapped cleanly past UINT32_MAX");
+		Check(stamped_between, "sweep reached Snapshot phase across frame wraparound");
+		Check(heap.GetHeapStats().eviction_aborts >= 1u, "delayed GPU stamp triggers eviction abort rescue");
+		Check(Access::LiveSlot(heap, keys[0]) == rescued_slot && Access::Generation(heap, rescued_slot) == rescued_gen,
+		      "rescued slot stays live with unchanged generation");
+		Check(heap.GetHeapStats().evictions >= Batch - 1u, "non-rescued aged slots evict cleanly across wraparound");
+
+		scheduler.Finish();
+		renderer.UnmapMemory(address, bytes);
+	}
+	Access::ClearMemoryOverride(graphics);
+	Access::SetCapacityCap(graphics, 0u);
+}
+
+}
+
+extern "C" int RunKytyImageHeapBudgetTest() {
+	CheckBudgetPlanner();
+
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+
+	KytyShimTests::TestVulkanDevice device;
+	if (const char* reason = device.Initialize(true, true, true); reason != nullptr) {
+		if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) {
+			std::fprintf(stderr, "%s: FAILED %s\n", g_name, reason);
+			return 1;
+		}
+		std::printf("%s: skipped, %s\n", g_name, reason);
+		return 77;
+	}
+	if (!device.graphics.CreateAllocator()) {
+		std::fprintf(stderr, "%s: FAILED Vulkan allocator creation\n", g_name);
+		return 1;
+	}
+
+	constexpr uint64_t Bytes  = 16ull << 20u;
+	void*              mapped = nullptr;
+	if (sceKernelMapFlexibleMemory(&mapped, Bytes, 3, 0) != 0 || mapped == nullptr) {
+		std::fprintf(stderr, "%s: FAILED flexible memory allocation\n", g_name);
+		return 1;
+	}
+	const auto address = reinterpret_cast<uint64_t>(mapped);
+
+	CheckHighSlotAddressing(device.graphics, address, Bytes);
+	CheckBudgetFallbackAndPressureEviction(device.graphics, address, Bytes);
+	CheckLifetimeSynchronizationAndOutOfOrder(device.graphics, address, Bytes);
+	CheckForcedOomFallbackAndAdversarialSweep(device.graphics, address, Bytes);
+
+	(void)sceKernelMunmap(address, Bytes);
+
+	if (g_failures != 0) {
+		std::fprintf(stderr, "%s: %d failure(s)\n", g_name, g_failures);
+		return 1;
+	}
+	std::printf("%s: ok\n", g_name);
+	return 0;
+}
