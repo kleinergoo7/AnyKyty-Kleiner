@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <string_view>
 
@@ -35,6 +36,11 @@ bool WarmUpSharedCache(const GraphicContext& graphics) {
 		return std::string_view(value) == "1";
 	}
 	return graphics.GetPhysicalDeviceProperties().vendorID != NvidiaVendor;
+}
+
+bool WarmUpRelease() {
+	const char* value = std::getenv("KYTY_PIPELINE_WARMUP_RELEASE");
+	return value == nullptr || std::string_view(value) != "0";
 }
 
 }
@@ -179,6 +185,15 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	}
 	const bool shared = m_graphics.precache_rebuild_vulkan || WarmUpSharedCache(m_graphics);
 	const bool lookup = driver_cache_restored && !shared && m_graphics.pipeline_cache_lookup_enabled;
+	const bool release = WarmUpRelease();
+	std::vector<const ShaderModule*> dropped;
+	std::mutex dropped_mutex;
+	const auto drop = [this, release, &dropped, &dropped_mutex](Pipeline& pipeline, const ShaderModule* module) {
+		if (!release || !pipeline.pipeline || !pipeline.pipeline_layout) return;
+		DestroyPreparedPipeline(pipeline);
+		std::scoped_lock lock(dropped_mutex);
+		dropped.push_back(module);
+	};
 	std::vector<std::function<void(vk::PipelineCache)>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
 	for (auto& node: m_graphics_pipelines) {
@@ -199,10 +214,13 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 			module->pipeline_requested = true;
 			auto& pipeline = m_compute_pipelines[module->id];
 			if (!lookup || !FindComputePipeline(m_graphics, pipeline, *module, m_driver_cache)) {
-				jobs.emplace_back([this, module, &pipeline, lookup](vk::PipelineCache cache) {
+				jobs.emplace_back([this, module, &pipeline, lookup, &drop](vk::PipelineCache cache) {
 					const auto mode = lookup ? ComputePipelineCacheMode::KnownMiss : ComputePipelineCacheMode::Full;
 					CreatePipelineInternal(m_graphics, pipeline, *module, cache, mode);
+					drop(pipeline, module);
 				});
+			} else {
+				drop(pipeline, module);
 			}
 		}
 	}
@@ -248,6 +266,18 @@ void PipelineCache::WarmUp(const std::filesystem::path& path,
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: {} pipelines created on {} threads, {}, stamp {:016x}\n", jobs.size(), threads,
 	    shared ? "one shared pipeline cache" : "one pipeline cache per thread", stamp));
+	if (!dropped.empty()) {
+		std::scoped_lock lock(m_async_mutex);
+		for (const auto* module: dropped) {
+			m_compute_pipelines.erase(module->id);
+			m_released_compute.insert(module->id);
+			m_released_compute_modules[module->id] = module;
+		}
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: {} compute pipelines released after filling the driver cache; each is created again from "
+		    "the cache at its first dispatch\n",
+		    dropped.size()));
+	}
 #else
 	std::vector<Common::UniqueFunction<void>> jobs;
 	jobs.reserve(m_graphics_pipelines.size() + modules.size());
