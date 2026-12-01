@@ -195,7 +195,7 @@ bool ReadAheadShaderState(void* userdata, uint64_t address, void* data, uint64_t
 }
 
 struct AheadWrites {
-	static constexpr size_t   Capacity        = 256;
+	static constexpr size_t   Capacity        = 512;
 	static constexpr uint64_t BlockShift      = 16;
 	static constexpr size_t   FilterBits      = 12;
 	static constexpr uint64_t MaxFilterBlocks = 4096;
@@ -359,11 +359,18 @@ bool ReadOrderedShaderState(void*, uint64_t address, void* data, uint64_t size) 
 }
 
 struct GpuProducedBounds {
-	static constexpr size_t                     Capacity = 64;
+	static constexpr size_t                     Capacity = 256;
 	std::array<std::atomic<uint64_t>, Capacity> addresses {};
+	std::array<std::atomic<uint64_t>, 4>        bloom {};
 	std::atomic<uint32_t>                       count {0};
 
+	static uint64_t Mix(uint64_t address) {
+		return (address ^ (address >> 17u)) * 0x9e3779b97f4a7c15ull;
+	}
 	[[nodiscard]] bool Contains(uint64_t address) const {
+		const auto hash = Mix(address);
+		const auto bit  = uint64_t {1} << ((hash >> 58u) & 63u);
+		if ((bloom[(hash >> 56u) & 3u].load(std::memory_order_acquire) & bit) == 0) return false;
 		const auto known = std::min<size_t>(count.load(std::memory_order_acquire), Capacity);
 		for (size_t i = 0; i < known; i++) {
 			if (addresses[i].load(std::memory_order_relaxed) == address) return true;
@@ -375,6 +382,8 @@ struct GpuProducedBounds {
 		const auto index = count.load(std::memory_order_relaxed);
 		addresses[index % Capacity].store(address, std::memory_order_relaxed);
 		count.store(index + 1, std::memory_order_release);
+		const auto hash = Mix(address);
+		bloom[(hash >> 56u) & 3u].fetch_or(uint64_t {1} << ((hash >> 58u) & 63u), std::memory_order_release);
 	}
 };
 GpuProducedBounds g_gpu_produced_bounds;
