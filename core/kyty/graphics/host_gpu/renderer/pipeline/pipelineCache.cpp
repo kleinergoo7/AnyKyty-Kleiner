@@ -1888,6 +1888,12 @@ void PipelineCache::WidenComputeVariant(const ProgramKey& key, Program& program,
 	SpecializeComputeVariant(key, program, params, input_info, natural->first, push_data_cursor);
 }
 
+namespace {
+
+constexpr size_t MaxComputeFallbackImages = 8192u;
+
+}
+
 bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& program, const ShaderParams& params,
                                            const ShaderComputeInputInfo&           input_info,
                                            const ShaderRecompiler::IR::SrtRuntime& runtime, uint32_t push_data_cursor,
@@ -1896,6 +1902,10 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 	if (program.call_source != nullptr || !ShaderRecompiler::IR::GenericComputeVariants() ||
 	    !ShaderRecompiler::IR::NeedsComputeFallback(program.resource_plan, program.specialization)) {
 		return true;
+	}
+	if (program.specialization.images.size() > MaxComputeFallbackImages) {
+		program.fallback_shape.reset();
+		return false;
 	}
 	if (natural == nullptr) {
 		if (!SpecializesComputeInBackground()) return true;
@@ -1912,7 +1922,8 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		program.fallback_shape = program.specialization;
 		return true;
 	}
-	if (fallback == program.specialization || program.Failed(fallback, push_data_cursor)) {
+	if (fallback == program.specialization || fallback.images.size() > MaxComputeFallbackImages ||
+	    program.Failed(fallback, push_data_cursor)) {
 		program.fallback_shape = fallback;
 		return true;
 	}
@@ -2209,6 +2220,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
 			if (cached.fallback_pending && !m_in_flight.contains(entry->first)) cached.fallback_pending.reset();
 			if (generic && cached.fallback_known && !cached.fallback_pending && cached.fallback_shape &&
+			    cached.specialization.images.size() <= MaxComputeFallbackImages &&
 			    ShaderRecompiler::IR::FallbackRoomExceeded(cached.resource_plan, *cached.fallback_shape, cached.specialization)) {
 				cached.fallback_known = false;
 				cached.fallback_wait  = 0;
@@ -4365,7 +4377,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				m_async_pending_compute.erase(job.module->id);
 			}
 		} else {
-			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, false);
+			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, GraphicsProbe::Whole);
 			NoteReleasedReuse(cache_hit, "graphics", GraphicsPipelineKeyHash {}(job.key));
 			const bool ready = cache_hit && pipeline.pipeline != nullptr && pipeline.pipeline_layout != nullptr;
 			if (ready) pipeline.stored = true;
@@ -4417,7 +4429,8 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 			            FindComputePipeline(m_graphics, pipeline, *job.module, m_driver_cache);
 			reused    = cache_hit;
 		} else {
-			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, false);
+			const auto probe = job.awaited ? GraphicsProbe::CachedLibraries : GraphicsProbe::Whole;
+			cache_hit = CreateGraphicsPipelineNow(pipeline, job.key, job.stages, probe);
 			if (!cache_hit) pipeline.native_bindings = job.native;
 		}
 #endif
@@ -5464,7 +5477,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #if defined(ANYPS5_KYTY)
 	if (TakeReleasedGraphics(key)) {
 		Pipeline   created;
-		const bool reused = CreateGraphicsPipelineNow(created, key, stages, false);
+		const bool reused = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::Whole);
 		NoteReleasedReuse(reused, "graphics", GraphicsPipelineKeyHash {}(key));
 		if (reused) {
 			created.stored           = true;
@@ -5798,10 +5811,12 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 
 #if defined(ANYPS5_KYTY)
 bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
-                                              const std::array<const ShaderModule*, 4>& stages, bool allow_link) {
+                                              const std::array<const ShaderModule*, 4>& stages, GraphicsProbe probe) {
 	if (m_graphics.precache_rebuild_vulkan) return false;
 	const bool cached = m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr;
-	const bool linked = allow_link && m_libraries != nullptr && PipelineLibraries::Eligible(stages);
+	const bool link_cached = probe == GraphicsProbe::CachedLibraries;
+	const bool linked = probe != GraphicsProbe::Whole && (!link_cached || cached) &&
+	                    m_libraries != nullptr && PipelineLibraries::Eligible(stages);
 	if (!cached && !linked) {
 		return false;
 	}
@@ -5812,8 +5827,9 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 	    pipeline.pipeline) {
 		return true;
 	}
-	if (linked && m_libraries->Link(pipeline, key, stages, true)) {
-		m_libraries->QueueOptimized(pipeline, key, stages);
+	const auto link_mode = link_cached ? PipelineLibraries::LinkMode::CacheOnly : PipelineLibraries::LinkMode::Ready;
+	if (linked && m_libraries->Link(pipeline, key, stages, link_mode)) {
+		if (!link_cached) m_libraries->QueueOptimized(pipeline, key, stages);
 		return true;
 	}
 	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
@@ -5870,7 +5886,7 @@ PipelineCache::Pipeline* PipelineCache::CachedReadyGraphicsPipeline(const Graphi
 	{
 		StallScope stall(*this, "graphics-cache", shader_hash, "generic", false);
 		stall.Stages(stages);
-		made = CreateGraphicsPipelineNow(created, key, stages, false);
+		made = CreateGraphicsPipelineNow(created, key, stages, GraphicsProbe::Whole);
 	}
 	if (released) NoteReleasedReuse(made, "graphics", GraphicsPipelineKeyHash {}(key));
 	{
@@ -5911,7 +5927,7 @@ PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const Graphics
 	{
 		StallScope stall(*this, "graphics-link", shader_hash, "ready-libraries");
 		stall.Stages(stages);
-		linked = m_libraries->Link(created, key, stages, true);
+		linked = m_libraries->Link(created, key, stages, PipelineLibraries::LinkMode::Ready);
 	}
 	if (!linked) {
 		DestroyPreparedPipeline(created);

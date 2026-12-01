@@ -158,6 +158,7 @@ public:
 	};
 	void               PickVictims(uint64_t over, uint32_t older_than, Runs& victims,
 	                               const EvictionContext* context = nullptr);
+	void               FilterAgeVictims(Runs& victims) const;
 	void               Release(const Runs& runs);
 	[[nodiscard]] Wait Submit();
 	void               Flush();

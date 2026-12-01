@@ -1,7 +1,6 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
-#include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 
 #include "common/emulatorConfig.h"
@@ -11,18 +10,17 @@
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/Serialize.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <fmt/format.h>
-#include <fmt/ranges.h>
 #include <ranges>
 #include <system_error>
 #include <unordered_set>
 #include <xxhash.h>
 #if defined(ANYPS5_KYTY)
-#include "graphics/host_gpu/renderer/pipeline/pipelineLinkedStore.h"
 #include <fstream>
 #include "kytyShaderStoreStamp.h"
 
@@ -42,8 +40,6 @@ namespace Libs::Graphics {
 using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::Reader;
 using ShaderRecompiler::IR::Writer;
-
-using namespace ShaderStoreFormat;
 
 #if defined(ANYPS5_KYTY)
 uint64_t ShaderStoreBuildStamp() {
@@ -79,65 +75,18 @@ uint64_t ShaderStoreBuildStamp() {
 }
 #endif
 
-std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp) {
-	if (stamp == 0) {
-		return {};
-	}
-	Writer header;
-	const auto profile = SpirvProfile(graphics);
-	const auto limit = graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
-	const auto subgroup_size = graphics.subgroup_size;
-	const auto compute_subgroup_size = graphics.ComputeHostSubgroupSize();
-	IoStoreHeader(header, stamp, profile, limit, subgroup_size, compute_subgroup_size);
-	return std::move(header.bytes);
-}
-
 std::string StoreMismatch(std::span<const uint8_t> bytes, std::span<const uint8_t> header, uint64_t current_stamp) {
 	uint64_t stamp = 0;
-	Reader   reader {bytes};
-	IoAll(reader, stamp);
-	if (reader.ok && stamp != current_stamp) {
+	if (ReadStoreHeaderStamp(bytes, stamp) && stamp != current_stamp) {
 		return fmt::format("it was written by another build (stamp {:016x}, this build {:016x})", stamp,
 		                   current_stamp);
 	}
 	if (bytes.size() < header.size()) {
 		return fmt::format("its header is truncated ({} of {} bytes)", bytes.size(), header.size());
 	}
-	uint64_t                         stored_stamp = 0, expected_stamp = 0;
-	ShaderRecompiler::Spirv::Profile stored_profile {}, expected_profile {};
-	uint32_t                         stored_limit = 0, expected_limit = 0;
-	uint32_t                         stored_sg = 0, expected_sg = 0;
-	uint32_t                         stored_csg = 0, expected_csg = 0;
-	Reader                           stored_reader {bytes.first(header.size())};
-	Reader                           expected_reader {header};
-	IoStoreHeader(stored_reader, stored_stamp, stored_profile, stored_limit, stored_sg, stored_csg);
-	IoStoreHeader(expected_reader, expected_stamp, expected_profile, expected_limit, expected_sg, expected_csg);
-	if (stored_reader.ok && expected_reader.ok) {
-		std::vector<std::string> diffs;
-		const auto               check = [&](const char* name, auto a, auto b) {
-			if (a != b) diffs.push_back(fmt::format("{} ({} -> {})", name, a, b));
-		};
-		check("ray_query", stored_profile.ray_query, expected_profile.ray_query);
-		check("relaxed_float", stored_profile.relaxed_float, expected_profile.relaxed_float);
-		check("lds_lane_sync", stored_profile.lds_lane_sync, expected_profile.lds_lane_sync);
-		check("f32_product_no_contraction", stored_profile.f32_product_no_contraction,
-		      expected_profile.f32_product_no_contraction);
-		check("maintenance8", stored_profile.maintenance8, expected_profile.maintenance8);
-		check("float_min_max", static_cast<uint32_t>(stored_profile.float_min_max),
-		      static_cast<uint32_t>(expected_profile.float_min_max));
-		check("native_float16", stored_profile.native_float16, expected_profile.native_float16);
-		check("robust_buffer_access", stored_profile.robust_buffer_access, expected_profile.robust_buffer_access);
-		check("compute_derivative_quads", stored_profile.compute_derivative_quads,
-		      expected_profile.compute_derivative_quads);
-		check("compute_derivative_linear", stored_profile.compute_derivative_linear,
-		      expected_profile.compute_derivative_linear);
-		check("mesh_lds_padding", stored_profile.mesh_lds_padding, expected_profile.mesh_lds_padding);
-		check("max_shared_memory", stored_limit, expected_limit);
-		check("subgroup_size", stored_sg, expected_sg);
-		check("compute_subgroup_size", stored_csg, expected_csg);
-		if (!diffs.empty()) {
-			return fmt::format("header profile differs: {}", fmt::join(diffs, ", "));
-		}
+	std::string diff;
+	if (FormatStoreHeaderDiff(bytes.first(header.size()), header, diff) && !diff.empty()) {
+		return fmt::format("header profile differs: {}", diff);
 	}
 	return "its header was written for another device, other shader settings or another store layout";
 }
@@ -165,7 +114,7 @@ std::filesystem::path SelectShaderStorePath(const std::filesystem::path& path, s
 }
 
 struct PipelineCache::StoreRecord {
-	Record                             type = Record::Module;
+	StoreRecordKind                    type = StoreRecordKind::Module;
 	ProgramKey                         key;
 	ShaderRecompiler::IR::ResourcePlan plan;
 	std::vector<uint8_t>               plan_bytes;
@@ -205,7 +154,7 @@ struct StoreIndexChunkDesc {
 };
 
 struct StoreIndexEntry {
-	Record                      type = Record::Module;
+	StoreRecordKind             type = StoreRecordKind::Module;
 	bool                        has_plan = false;
 	uint64_t                    frame_offset = 0;
 	uint32_t                    frame_size = 0;
@@ -261,7 +210,7 @@ void MakeModuleIndexEntry(const ShaderProgramKey& key, const ShaderModule& modul
                           const std::vector<uint8_t>& plan_bytes, bool include_plan, uint64_t frame_offset,
                           uint32_t frame_size, uint64_t frame_checksum, uint32_t plain_spirv_words,
                           StoreIndexEntry& out) {
-	out.type              = Record::Module;
+	out.type              = StoreRecordKind::Module;
 	out.has_plan          = include_plan;
 	out.frame_offset      = frame_offset;
 	out.frame_size        = frame_size;
@@ -269,14 +218,11 @@ void MakeModuleIndexEntry(const ShaderProgramKey& key, const ShaderModule& modul
 	out.spirv_words       = module.spirv_words;
 	out.plain_spirv_words = plain_spirv_words;
 	out.mesh_shared_bytes = module.mesh_shared_bytes;
-	Writer                      meta;
-	const std::vector<uint32_t> empty_spirv;
-	const std::vector<uint8_t>  empty_plan;
-	auto                        meta_key    = key;
-	auto                        meta_module = module;
-	const auto&                 plan        = include_plan ? plan_bytes : empty_plan;
-	IoStoreModule(meta, meta_key, meta_module, plan, empty_spirv, empty_spirv);
-	out.module_meta = std::move(meta.bytes);
+	const std::span<const uint8_t> empty_plan;
+	if (!EncodeStoreModuleMeta(key, module, include_plan ? std::span<const uint8_t>(plan_bytes) : empty_plan,
+	                           out.module_meta)) {
+		out.module_meta.clear();
+	}
 }
 
 bool CompressIndexChunk(std::span<const StoreIndexEntry> entries, StoreIndexChunkDesc& desc,
@@ -285,18 +231,18 @@ bool CompressIndexChunk(std::span<const StoreIndexEntry> entries, StoreIndexChun
 	for (const auto& entry: entries) {
 		IoAll(payload, entry.type);
 		switch (entry.type) {
-			case Record::Module:
+			case StoreRecordKind::Module:
 				IoAll(payload, entry.has_plan, entry.frame_offset, entry.frame_size, entry.frame_checksum,
 				      entry.spirv_words, entry.plain_spirv_words, entry.mesh_shared_bytes, entry.module_meta);
 				break;
-			case Record::TableModule:
+			case StoreRecordKind::TableModule:
 				IoAll(payload, entry.frame_offset, entry.frame_size);
 				break;
-			case Record::GraphicsPipeline:
-			case Record::NativeGraphicsPipeline:
+			case StoreRecordKind::GraphicsPipeline:
+			case StoreRecordKind::NativeGraphicsPipeline:
 				payload.Raw(&entry.pipeline, sizeof(entry.pipeline));
 				break;
-			case Record::TessellationLayout:
+			case StoreRecordKind::TessellationLayout:
 				IoAll(payload, entry.layout_key, entry.layout);
 				break;
 		}
@@ -381,43 +327,35 @@ void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFil
 
 bool BuildStoreIndexEntryFromRaw(std::span<const uint8_t> raw, uint64_t frame_offset, uint32_t frame_size,
                                  uint64_t frame_checksum, SeenProgramSet& seen_programs, StoreIndexEntry& out) {
-	Reader reader {raw};
-	Record type = Record::Module;
-	IoAll(reader, type);
-	if (!reader.ok) return false;
-	switch (type) {
-		case Record::Module: {
-			ShaderProgramKey      key;
-			ShaderModule          module;
-			std::vector<uint8_t>  plan;
-			std::vector<uint32_t> spirv;
-			std::vector<uint32_t> plain_spirv;
-			IoStoreModule(reader, key, module, plan, spirv, plain_spirv);
-			if (!reader.ok || !reader.bytes.empty()) return false;
-			key.guest_traversal   = module.guest_traversal;
-			module.spirv_words    = static_cast<uint32_t>(spirv.size());
-			if (module.info.stage == ShaderType::Mesh) {
-				module.mesh_shared_bytes = ShaderRecompiler::Spirv::MeshWorkgroupBytes(spirv);
+	DecodedStoreRecord   decoded;
+	std::vector<uint8_t> plan;
+	if (!DecodeStoreRawRecord(raw, decoded, &plan, false)) return false;
+	switch (decoded.kind) {
+		case StoreRecordKind::Module: {
+			decoded.module.spirv_words = static_cast<uint32_t>(decoded.spirv.size());
+			if (decoded.module.info.stage == ShaderType::Mesh) {
+				decoded.module.mesh_shared_bytes = ShaderRecompiler::Spirv::MeshWorkgroupBytes(decoded.spirv);
 			}
-			const bool include_plan = seen_programs.insert(key).second;
-			MakeModuleIndexEntry(key, module, plan, include_plan, frame_offset, frame_size, frame_checksum,
-			                     static_cast<uint32_t>(plain_spirv.size()), out);
+			const bool include_plan = seen_programs.insert(decoded.key).second;
+			MakeModuleIndexEntry(decoded.key, decoded.module, plan, include_plan, frame_offset, frame_size,
+			                     frame_checksum, static_cast<uint32_t>(decoded.plain_spirv.size()), out);
 			return true;
 		}
-		case Record::TableModule:
-			out.type         = Record::TableModule;
+		case StoreRecordKind::TableModule:
+			out.type         = StoreRecordKind::TableModule;
 			out.frame_offset = frame_offset;
 			out.frame_size   = frame_size;
 			return true;
-		case Record::GraphicsPipeline:
-		case Record::NativeGraphicsPipeline:
-			out.type = type;
-			reader.Raw(&out.pipeline, sizeof(out.pipeline));
-			return reader.ok && reader.bytes.empty();
-		case Record::TessellationLayout:
-			out.type = type;
-			IoAll(reader, out.layout_key, out.layout);
-			return reader.ok && reader.bytes.empty();
+		case StoreRecordKind::GraphicsPipeline:
+		case StoreRecordKind::NativeGraphicsPipeline:
+			out.type     = decoded.kind;
+			out.pipeline = decoded.pipeline;
+			return true;
+		case StoreRecordKind::TessellationLayout:
+			out.type       = decoded.kind;
+			out.layout_key = decoded.layout_key;
+			out.layout     = decoded.layout;
+			return true;
 	}
 	return false;
 }
@@ -559,16 +497,12 @@ void ShaderStoreWriter::SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys) {
 void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
 	MemoryTelemetry::PipelineBytes queued(record.capacity());
 	Post([this, record = std::move(record), queued = std::move(queued)] {
-		std::vector<uint8_t>           bytes(sizeof(Frame) + ZSTD_compressBound(record.size()));
+		std::vector<uint8_t>           bytes;
+		uint64_t                       frame_checksum = 0;
+		const bool                     encoded        = EncodeStoreFrame(record, bytes, &frame_checksum);
 		MemoryTelemetry::PipelineBytes compressed(bytes.capacity());
-		const auto size = ZSTD_compress(bytes.data() + sizeof(Frame), bytes.size() - sizeof(Frame),
-		                                record.data(), record.size(), 3);
-		EXIT_IF(ZSTD_isError(size));
-		const Frame frame {.compressed_size = static_cast<uint32_t>(size),
-		                   .raw_size        = static_cast<uint32_t>(record.size()),
-		                   .checksum        = XXH3_64bits(bytes.data() + sizeof(Frame), size)};
-		std::memcpy(bytes.data(), &frame, sizeof(frame));
-		const auto total_size = static_cast<uint32_t>(sizeof(Frame) + size);
+		EXIT_IF(!encoded);
+		const auto total_size = static_cast<uint32_t>(bytes.size());
 		uint32_t   written    = 0;
 		m_file.Write(bytes.data(), total_size, &written);
 		if (!m_index || m_index->write_failed) return;
@@ -579,7 +513,7 @@ void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
 		const uint64_t frame_offset = m_index->written_bytes;
 		m_index->written_bytes += total_size;
 		StoreIndexEntry entry;
-		if (!BuildStoreIndexEntryFromRaw(record, frame_offset, total_size, frame.checksum, m_index->seen_programs, entry)) {
+		if (!BuildStoreIndexEntryFromRaw(record, frame_offset, total_size, frame_checksum, m_index->seen_programs, entry)) {
 			m_index->write_failed = true;
 			return;
 		}
@@ -671,16 +605,15 @@ size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::s
 	std::vector<std::span<const uint8_t>> frames;
 	std::vector<StoreRecord> loaded;
 	std::vector<uint8_t> read;
-	while (records.size() >= sizeof(Frame)) {
+	while (!records.empty()) {
 		frames.clear();
-		for (auto rest = records; frames.size() < RestoreBatchSize && rest.size() >= sizeof(Frame);) {
-			Frame frame;
-			std::memcpy(&frame, rest.data(), sizeof(frame));
-			if (rest.size() - sizeof(frame) < frame.compressed_size) {
+		for (auto rest = records; frames.size() < RestoreBatchSize;) {
+			std::span<const uint8_t> frame;
+			if (!NextStoreFrame(rest, frame)) {
 				break;
 			}
-			frames.push_back(rest.first(sizeof(frame) + frame.compressed_size));
-			rest = rest.subspan(frames.back().size());
+			frames.push_back(frame);
+			rest = rest.subspan(frame.size());
 		}
 		if (frames.empty()) break;
 		loaded.resize(frames.size());
@@ -697,7 +630,7 @@ size_t PipelineCache::RestoreStoreRecords(std::span<const uint8_t> bytes, std::s
 		for (size_t i = kept + 1; i < frames.size(); i++) {
 			const auto& entry = loaded[i];
 			if (read[i] != 0 && !entry.incompatible &&
-			    (entry.type == Record::Module || entry.type == Record::TableModule)) {
+			    (entry.type == StoreRecordKind::Module || entry.type == StoreRecordKind::TableModule)) {
 				DestroyModule(entry.module);
 			}
 		}
@@ -746,22 +679,22 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 	const bool split   = SplitDescriptorSets(m_graphics);
 	const auto collect_entry = [](const StoreRecord& record, bool include_plan, StoreIndexEntry& out) {
 		switch (record.type) {
-			case Record::Module:
+			case StoreRecordKind::Module:
 				MakeModuleIndexEntry(record.key, record.module, record.plan_bytes, include_plan, record.frame_offset,
 				                     record.frame_size, record.frame_checksum, record.plain_spirv_words, out);
 				break;
-			case Record::TableModule:
-				out.type         = Record::TableModule;
+			case StoreRecordKind::TableModule:
+				out.type         = StoreRecordKind::TableModule;
 				out.frame_offset = record.frame_offset;
 				out.frame_size   = record.frame_size;
 				break;
-			case Record::GraphicsPipeline:
-			case Record::NativeGraphicsPipeline:
+			case StoreRecordKind::GraphicsPipeline:
+			case StoreRecordKind::NativeGraphicsPipeline:
 				out.type     = record.type;
 				out.pipeline = record.pipeline;
 				break;
-			case Record::TessellationLayout:
-				out.type       = Record::TessellationLayout;
+			case StoreRecordKind::TessellationLayout:
+				out.type       = StoreRecordKind::TessellationLayout;
 				out.layout_key = record.layout_key;
 				out.layout     = record.layout;
 				break;
@@ -776,14 +709,13 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 		std::vector<std::span<const uint8_t>> frames;
 		std::vector<StoreRecord>              loaded;
 		std::vector<uint8_t>                  ok;
-		while (records.size() >= sizeof(Frame)) {
+		while (!records.empty()) {
 			frames.clear();
-			for (auto rest = records; frames.size() < RestoreBatchSize && rest.size() >= sizeof(Frame);) {
-				Frame frame;
-				std::memcpy(&frame, rest.data(), sizeof(frame));
-				if (rest.size() - sizeof(frame) < frame.compressed_size) break;
-				frames.push_back(rest.first(sizeof(frame) + frame.compressed_size));
-				rest = rest.subspan(frames.back().size());
+			for (auto rest = records; frames.size() < RestoreBatchSize;) {
+				std::span<const uint8_t> frame;
+				if (!NextStoreFrame(rest, frame)) break;
+				frames.push_back(frame);
+				rest = rest.subspan(frame.size());
 			}
 			if (frames.empty()) break;
 			loaded.resize(frames.size());
@@ -799,7 +731,7 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 				batch_entries.resize(frames.size());
 				for (size_t i = 0; i < frames.size(); ++i) {
 					if (ok[i] == 0) break;
-					if (!loaded[i].incompatible && loaded[i].type == Record::Module) {
+					if (!loaded[i].incompatible && loaded[i].type == StoreRecordKind::Module) {
 						include_plan[i] = seen_programs.insert(loaded[i].key).second ? 1 : 0;
 					}
 				}
@@ -820,7 +752,7 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 			for (size_t i = kept + 1; i < frames.size(); i++) {
 				const auto& entry = loaded[i];
 				if (ok[i] != 0 && !entry.incompatible &&
-				    (entry.type == Record::Module || entry.type == Record::TableModule)) {
+				    (entry.type == StoreRecordKind::Module || entry.type == StoreRecordKind::TableModule)) {
 					DestroyModule(entry.module);
 				}
 			}
@@ -849,13 +781,13 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 			Reader       reader {raw};
 			const size_t base = parsed_index.entry_offsets[c];
 			for (uint32_t j = 0; j < desc.entry_count; ++j) {
-				auto&  record = loaded[base + j];
-				Record type   = Record::Module;
+				auto&           record = loaded[base + j];
+				StoreRecordKind type   = StoreRecordKind::Module;
 				IoAll(reader, type);
 				if (!reader.ok) return;
 				record.type = type;
 				switch (type) {
-					case Record::Module: {
+					case StoreRecordKind::Module: {
 						bool                 has_plan = false;
 						uint64_t             frame_offset = 0;
 						uint32_t             frame_size = 0;
@@ -867,14 +799,11 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 						IoAll(reader, has_plan, frame_offset, frame_size, frame_checksum, spirv_words,
 						      plain_spirv_words, mesh_shared_bytes, module_meta);
 						if (!reader.ok) return;
-						Reader                meta_reader {module_meta};
-						std::vector<uint8_t>  plan;
-						std::vector<uint32_t> empty_spirv;
-						std::vector<uint32_t> empty_plain;
-						auto&                 module = record.module;
-						IoStoreModule(meta_reader, record.key, module, plan, empty_spirv, empty_plain);
-						if (!meta_reader.ok || !meta_reader.bytes.empty()) return;
-						record.key.guest_traversal = module.guest_traversal;
+						auto& module = record.module;
+						if (!DecodeStoreModuleMeta(module_meta, has_plan, record.key, module, record.plan,
+						                           record.plan_loaded)) {
+							return;
+						}
 						const auto& info           = module.info.info;
 						const bool  legacy_rt =
 						    module.bvh == ShaderBvh::None && (info.bvh || info.bvh8 || info.ray_query);
@@ -890,9 +819,6 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 						}
 						const std::array<const ShaderModule*, 1> stages {&module};
 						if (!SampledDescriptorBudgetFits(stages)) return;
-						if (has_plan) {
-							record.plan_loaded = ShaderRecompiler::IR::LoadResourcePlan(plan, record.plan);
-						}
 						module.spirv_words       = spirv_words;
 						module.mesh_shared_bytes = mesh_shared_bytes;
 						module.stored            = std::make_shared<StoredSpirv>(
@@ -914,7 +840,7 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 						ok[base + j] = 1;
 						break;
 					}
-					case Record::TableModule: {
+					case StoreRecordKind::TableModule: {
 						uint64_t frame_offset = 0;
 						uint32_t frame_size   = 0;
 						IoAll(reader, frame_offset, frame_size);
@@ -927,13 +853,13 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 						ok[base + j] = 1;
 						break;
 					}
-					case Record::GraphicsPipeline:
-					case Record::NativeGraphicsPipeline:
+					case StoreRecordKind::GraphicsPipeline:
+					case StoreRecordKind::NativeGraphicsPipeline:
 						reader.Raw(&record.pipeline, sizeof(record.pipeline));
 						if (!reader.ok) return;
 						ok[base + j] = 1;
 						break;
-					case Record::TessellationLayout:
+					case StoreRecordKind::TessellationLayout:
 						IoAll(reader, record.layout_key, record.layout);
 						if (!reader.ok) return;
 						ok[base + j] = 1;
@@ -988,59 +914,32 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 	return kept;
 }
 
-bool DecodeStoredSpirv(std::span<const uint8_t> frame_bytes, uint64_t checksum, bool plain, std::vector<uint32_t>& spirv) {
-	if (frame_bytes.size() < sizeof(Frame)) return false;
-	Frame frame;
-	std::memcpy(&frame, frame_bytes.data(), sizeof(frame));
-	if (frame.checksum != checksum || frame_bytes.size() - sizeof(frame) != frame.compressed_size) return false;
-	std::vector<uint8_t> raw;
-	if (!DecodeShaderStoreFrame(frame, frame_bytes.subspan(sizeof(frame)), raw)) return false;
-	Reader reader {raw};
-	Record type = Record::Module;
-	IoAll(reader, type);
-	if (!reader.ok || type != Record::Module) return false;
-	ShaderProgramKey      key;
-	ShaderModule          module;
-	std::vector<uint8_t>  plan;
-	std::vector<uint32_t> code;
-	std::vector<uint32_t> plain_code;
-	IoStoreModule(reader, key, module, plan, code, plain_code);
-	if (!reader.ok || !reader.bytes.empty()) return false;
-	spirv = std::move(plain ? plain_code : code);
-	return !spirv.empty();
-}
-
 static uint32_t StoredRayTracingMode(const ShaderModule& module) {
 	return RayTracingModuleMode(module.bvh, module.info.stage, RayTracing::NativeTraversals() && !module.guest_traversal,
 	                            Config::RayTracingEmulation(), Config::RayTracingOracle());
 }
 
 bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t offset, StoreRecord& record) const {
-	Frame frame;
-	std::memcpy(&frame, frame_bytes.data(), sizeof(frame));
-	const auto compressed = frame_bytes.subspan(sizeof(frame), frame.compressed_size);
-	std::vector<uint8_t> raw;
-	if (!DecodeShaderStoreFrame(frame, compressed, raw)) {
+	DecodedStoreRecord   decoded;
+	std::vector<uint8_t> plan_bytes;
+	if (!DecodeStoreRecord(frame_bytes, decoded, &plan_bytes)) {
 		return false;
 	}
-	Reader     reader {raw};
-	const auto complete = [&] { return reader.ok && reader.bytes.empty(); };
+	record.type           = decoded.kind;
 	record.frame_offset   = offset;
 	record.frame_size     = static_cast<uint32_t>(frame_bytes.size());
-	record.frame_checksum = frame.checksum;
-	IoAll(reader, record.type);
+	record.frame_checksum = decoded.checksum;
 	switch (record.type) {
-		case Record::Module: {
-			std::vector<uint8_t>  plan;
-			auto&                 module = record.module;
-			std::vector<uint32_t> spirv;
-			std::vector<uint32_t> plain_spirv;
-			IoStoreModule(reader, record.key, module, plan, spirv, plain_spirv);
-			if (!complete()) {
-				return false;
-			}
-			record.key.guest_traversal = module.guest_traversal;
-			const auto& info = module.info.info;
+		case StoreRecordKind::Module: {
+			record.key               = std::move(decoded.key);
+			record.module            = std::move(decoded.module);
+			record.plan              = std::move(decoded.plan);
+			record.plan_loaded       = decoded.plan_loaded;
+			record.plan_bytes        = std::move(plan_bytes);
+			auto&       module       = record.module;
+			const auto& spirv        = decoded.spirv;
+			const auto& plain_spirv  = decoded.plain_spirv;
+			const auto& info         = module.info.info;
 			const bool legacy_rt = module.bvh == ShaderBvh::None && (info.bvh || info.bvh8 || info.ray_query);
 			if (GpuBreadcrumbs::NeedsBvhPaths(module) || legacy_rt || module.rt_mode != StoredRayTracingMode(module) ||
 			    ShaderRecompiler::MarkedProgram(record.key.hash)) {
@@ -1049,8 +948,6 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 			}
 			const std::array<const ShaderModule*, 1> stages {&module};
 			if (!SampledDescriptorBudgetFits(stages)) return false;
-			record.plan_loaded       = ShaderRecompiler::IR::LoadResourcePlan(plan, record.plan);
-			record.plan_bytes        = std::move(plan);
 			module.spirv_words       = static_cast<uint32_t>(spirv.size());
 			record.plain_spirv_words = static_cast<uint32_t>(plain_spirv.size());
 			if (m_graphics.fn_get_shader_info != nullptr && module.info.stage == ShaderType::Mesh) {
@@ -1058,8 +955,8 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 			}
 			if (m_store_file != nullptr) {
 				const auto size = static_cast<uint32_t>(frame_bytes.size());
-				module.stored = std::make_shared<StoredSpirv>(m_store_file, offset, size, frame.checksum, false, &DecodeStoredSpirv,
-				                                              SplitDescriptorSets(m_graphics));
+				module.stored = std::make_shared<StoredSpirv>(m_store_file, offset, size, decoded.checksum, false,
+				                                              &DecodeStoredSpirv, SplitDescriptorSets(m_graphics));
 				if (!plain_spirv.empty()) {
 					auto plain             = std::make_shared<ShaderModule>();
 					plain->id              = module.id ^ PlainModuleIdXor;
@@ -1070,8 +967,8 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 					plain->vertex_formats  = module.vertex_formats;
 					plain->rect_parameters = module.rect_parameters;
 					plain->spirv_words     = static_cast<uint32_t>(plain_spirv.size());
-					plain->stored = std::make_shared<StoredSpirv>(m_store_file, offset, size, frame.checksum, true, &DecodeStoredSpirv,
-					                                              SplitDescriptorSets(m_graphics));
+					plain->stored = std::make_shared<StoredSpirv>(m_store_file, offset, size, decoded.checksum, true,
+					                                              &DecodeStoredSpirv, SplitDescriptorSets(m_graphics));
 					module.plain  = std::move(plain);
 				}
 				return true;
@@ -1086,11 +983,13 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 			}
 			return true;
 		}
-		case Record::TableModule: {
-			auto& module = record.module;
-			std::vector<uint32_t> spirv, plain_spirv;
-			reader.allocation_budget = 64u << 20;
-			if (!DecodeTableModuleRecord(reader, record.key, record.table_cursor, module, spirv, plain_spirv)) return false;
+		case StoreRecordKind::TableModule: {
+			record.key              = std::move(decoded.key);
+			record.table_cursor     = decoded.table_cursor;
+			record.module           = std::move(decoded.module);
+			auto&       module      = record.module;
+			const auto& spirv       = decoded.spirv;
+			const auto& plain_spirv = decoded.plain_spirv;
 			if (ShaderRecompiler::MarkedProgram(record.key.hash)) {
 				record.incompatible = true;
 				return true;
@@ -1109,14 +1008,15 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 			}
 			return true;
 		}
-		case Record::GraphicsPipeline:
-		case Record::NativeGraphicsPipeline: {
-			reader.Raw(&record.pipeline, sizeof(record.pipeline));
-			return complete();
+		case StoreRecordKind::GraphicsPipeline:
+		case StoreRecordKind::NativeGraphicsPipeline: {
+			record.pipeline = decoded.pipeline;
+			return true;
 		}
-		case Record::TessellationLayout: {
-			IoAll(reader, record.layout_key, record.layout);
-			return complete();
+		case StoreRecordKind::TessellationLayout: {
+			record.layout_key = decoded.layout_key;
+			record.layout     = decoded.layout;
+			return true;
 		}
 		default: return false;
 	}
@@ -1124,7 +1024,7 @@ bool PipelineCache::ReadRecord(std::span<const uint8_t> frame_bytes, uint64_t of
 
 bool PipelineCache::AddRecord(StoreRecord& record) {
 	switch (record.type) {
-		case Record::Module: {
+		case StoreRecordKind::Module: {
 			if (record.incompatible) return true;
 			const auto [program, inserted] = m_program_cache.try_emplace(std::move(record.key));
 			if (inserted) {
@@ -1139,7 +1039,7 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 			program->second.modules.back().plan = &program->second.resource_plan;
 			break;
 		}
-		case Record::TableModule: {
+		case StoreRecordKind::TableModule: {
 			if (record.incompatible) return true;
 			auto& variants = m_table_programs[std::move(record.key)];
 			if (std::ranges::any_of(variants, [&](const TableVariant& variant) {
@@ -1156,15 +1056,15 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 			variant.module = std::move(record.module);
 			break;
 		}
-		case Record::GraphicsPipeline: {
+		case StoreRecordKind::GraphicsPipeline: {
 			m_graphics_pipelines.try_emplace(record.pipeline);
 			break;
 		}
-		case Record::NativeGraphicsPipeline: {
+		case StoreRecordKind::NativeGraphicsPipeline: {
 			m_native_graphics_pipelines.try_emplace(record.pipeline);
 			break;
 		}
-		case Record::TessellationLayout: {
+		case StoreRecordKind::TessellationLayout: {
 			m_tess_layouts.try_emplace(record.layout_key, record.layout);
 			break;
 		}
@@ -1198,19 +1098,19 @@ void PipelineCache::StorePipeline(const GraphicsPipelineKey& key) {
 	if (!m_store) {
 		return;
 	}
-	Writer record;
-	IoAll(record, Record::GraphicsPipeline);
-	record.Raw(&key, sizeof(key));
-	m_store.Append(std::move(record.bytes));
+	std::vector<uint8_t> record;
+	if (EncodePipelineRecord(key, false, record)) {
+		m_store.Append(std::move(record));
+	}
 }
 
 void PipelineCache::StoreNativePipeline(const GraphicsPipelineKey& key,
                                         const std::array<const ShaderModule*, 4>& stages) {
 	if (!m_store || !ValidNativeGraphicsStages(key, stages)) return;
-	Writer record;
-	IoAll(record, Record::NativeGraphicsPipeline);
-	record.Raw(&key, sizeof(key));
-	m_store.Append(std::move(record.bytes));
+	std::vector<uint8_t> record;
+	if (EncodePipelineRecord(key, true, record)) {
+		m_store.Append(std::move(record));
+	}
 }
 
 void PipelineCache::StoreLayout(uint64_t key, const ShaderTessellationInputInfo& layout) {
@@ -1218,9 +1118,10 @@ void PipelineCache::StoreLayout(uint64_t key, const ShaderTessellationInputInfo&
 	if (!m_store) {
 		return;
 	}
-	Writer record;
-	IoAll(record, Record::TessellationLayout, key, layout);
-	m_store.Append(std::move(record.bytes));
+	std::vector<uint8_t> record;
+	if (EncodeLayoutRecord(key, layout, record)) {
+		m_store.Append(std::move(record));
+	}
 }
 
 std::vector<PipelineCache::ProgramKey> PipelineCache::RestoredProgramKeys() {

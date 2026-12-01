@@ -1118,8 +1118,10 @@ private:
 	                                 const DrawTargets& targets) const;
 	[[nodiscard]] bool LiveTargets(const DrawTargets& targets) const;
 	std::atomic<RenderContext*> m_render {nullptr};
+	enum class GraphicsProbe { Whole, ReadyLibraries, CachedLibraries };
 	bool CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
-	                               const std::array<const ShaderModule*, 4>& stages, bool allow_link = true);
+	                               const std::array<const ShaderModule*, 4>& stages,
+	                               GraphicsProbe probe = GraphicsProbe::ReadyLibraries);
 	bool CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
 	                                const std::array<const ShaderModule*, 4>& stages);
 	Pipeline* CachedReadyGraphicsPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
@@ -1367,17 +1369,57 @@ struct DriverCreations {
 [[nodiscard]] DriverCreations GetDriverCreations(double slow_seconds);
 void DescribeDriverPipelineCreation(std::string& report);
 
+enum class StoreRecordKind : uint8_t { Module, GraphicsPipeline, TessellationLayout, TableModule, NativeGraphicsPipeline };
+
+struct DecodedStoreRecord {
+	StoreRecordKind                   kind         = StoreRecordKind::Module;
+	uint64_t                          checksum     = 0;
+	ShaderProgramKey                  key;
+	ShaderRecompiler::IR::ResourcePlan plan;
+	bool                              plan_loaded  = false;
+	ShaderModule                      module;
+	std::vector<uint32_t>             spirv;
+	std::vector<uint32_t>             plain_spirv;
+	uint32_t                          table_cursor = 0;
+	GraphicsPipelineKey               pipeline {};
+	uint64_t                          layout_key   = 0;
+	ShaderTessellationInputInfo       layout;
+};
+
+[[nodiscard]] bool ReadStoreHeaderStamp(std::span<const uint8_t> bytes, uint64_t& stamp);
+[[nodiscard]] bool FormatStoreHeaderDiff(std::span<const uint8_t> stored_header,
+                                         std::span<const uint8_t> expected_header, std::string& diff);
+[[nodiscard]] bool EncodeStoreFrame(std::span<const uint8_t> record, std::vector<uint8_t>& framed,
+                                    uint64_t* checksum = nullptr);
+[[nodiscard]] bool NextStoreFrame(std::span<const uint8_t> bytes, std::span<const uint8_t>& frame,
+                                  uint64_t* checksum = nullptr);
+[[nodiscard]] bool EncodePipelineRecord(const GraphicsPipelineKey& key, bool native, std::vector<uint8_t>& record);
+[[nodiscard]] bool EncodeLayoutRecord(uint64_t key, const ShaderTessellationInputInfo& layout,
+                                      std::vector<uint8_t>& record);
+[[nodiscard]] bool EncodeStoreModuleMeta(const ShaderProgramKey& key, const ShaderModule& module,
+                                         std::span<const uint8_t> plan_bytes, std::vector<uint8_t>& meta);
+[[nodiscard]] bool DecodeStoreModuleMeta(std::span<const uint8_t> meta, bool load_plan, ShaderProgramKey& key,
+                                         ShaderModule& module, ShaderRecompiler::IR::ResourcePlan& plan,
+                                         bool& plan_loaded);
 [[nodiscard]] bool EncodeModuleRecord(ShaderType stage, uint64_t hash, uint32_t user_data_count,
                                       const std::vector<uint32_t>&              static_state,
                                       const ShaderRecompiler::IR::ResourcePlan& plan,
                                       const ShaderModule& module, const std::vector<uint32_t>& spirv,
                                       const std::vector<uint32_t>& plain_spirv,
                                       std::vector<uint8_t>&        record);
+[[nodiscard]] bool EncodeTableModuleRecord(const ShaderProgramKey& key, uint32_t cursor, const ShaderModule& module,
+                                           const std::vector<uint32_t>& spirv,
+                                           const std::vector<uint32_t>& plain_spirv,
+                                           std::vector<uint8_t>&        record);
 void AddGraphicsLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
                                const ShaderRecompiler::IR::CompiledShaderInfo& program,
                                vk::ShaderStageFlagBits stage, bool native_bindings);
 [[nodiscard]] bool DecodeStoredSpirv(std::span<const uint8_t> frame, uint64_t checksum, bool plain,
                                      std::vector<uint32_t>& spirv);
+[[nodiscard]] bool DecodeStoreRawRecord(std::span<const uint8_t> raw, DecodedStoreRecord& record,
+                                        std::vector<uint8_t>* plan_bytes = nullptr, bool load_plan = true);
+[[nodiscard]] bool DecodeStoreRecord(std::span<const uint8_t> frame, DecodedStoreRecord& record,
+                                     std::vector<uint8_t>* plan_bytes = nullptr);
 
 #if defined(ANYPS5_KYTY)
 [[nodiscard]] std::vector<uint8_t> ComputeShaderStoreHeader(const GraphicContext& graphics);

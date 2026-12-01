@@ -1754,6 +1754,11 @@ void BufferCache::PrepareFaultBuffer(bool may_write) {
 	m_guest_stores = m_guest_stores || (may_write && m_host_view->Enabled());
 }
 
+void BufferCache::PrepareBdaFaultBuffer(bool may_write) {
+	PrepareFaultBuffer(may_write);
+	m_tracks_bda_uses = true;
+}
+
 uint64_t BufferCache::ImportGeneration() {
 	m_host_view->Publish();
 	return m_host_view->Generation();
@@ -3619,13 +3624,18 @@ void BufferCache::EvictOldBlocks() {
 		    context = {Frame(), local.usage, local.target};
 		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks()};
 	    },
-	    [this, &context](uint64_t over, uint32_t older_than) -> const GuestMirror::Runs& {
+	    [this, &context](uint64_t over, uint32_t older_than) -> GuestMirror::Runs& {
 		    m_guest_mirror->PickVictims(over, older_than, m_victims, &context);
 		    return m_victims;
 	    },
-	    [this](const GuestMirror::Runs& victims) -> uint64_t {
+	    [this](GuestMirror::Runs& victims) -> uint64_t {
 		    if (victims.empty()) return 0;
 		    DrainHostCopies();
+		    if (m_tracks_bda_uses) {
+			    if (!ProcessUseBuffer(true)) return 0;
+			    m_guest_mirror->FilterAgeVictims(victims);
+			    if (victims.empty()) return 0;
+		    }
 		    EvictBlocks(victims);
 		    m_guest_mirror_evictions++;
 		    return victims.size();
@@ -3685,12 +3695,12 @@ void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
 }
 
-void BufferCache::ProcessUseBuffer() {
-	m_fault_manager.ProcessUseBuffer([this](std::span<const uint64_t> pages) {
+bool BufferCache::ProcessUseBuffer(bool before_eviction) {
+	return m_fault_manager.ProcessUseBuffer([this](std::span<const uint64_t> pages) {
 		for (const auto page: pages) {
 			m_guest_mirror->Use(page, MIRROR_BLOCK_SIZE);
 		}
-	});
+	}, before_eviction);
 }
 
 void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource writer) {
