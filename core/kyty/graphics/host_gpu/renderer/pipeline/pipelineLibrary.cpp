@@ -169,6 +169,7 @@ struct PipelineLibraries::Library {
 	bool                                  recorded     = false;
 	bool                                  background   = false;
 	bool                                  cache_missed = false;
+	bool                                  restoring    = false;
 	bool                                  kept         = false;
 	bool                                  linked       = false;
 	std::chrono::steady_clock::time_point built {};
@@ -372,7 +373,8 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 			if (settled) return;
 			{
 				std::lock_guard lock(owner.m_mutex);
-				library->state = Library::State::Failed;
+				library->state     = Library::State::Failed;
+				library->restoring = false;
 			}
 			owner.m_done.notify_all();
 		}
@@ -396,6 +398,7 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 			std::lock_guard lock(m_mutex);
 			library->state        = Library::State::Queued;
 			library->cache_missed = true;
+			library->restoring    = false;
 			if (library->background && !m_stopping && std::ranges::find(m_queue, library) == m_queue.end()) {
 				m_queue.push_back(library);
 				requeued = true;
@@ -444,9 +447,10 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 	}
 	{
 		std::lock_guard lock(m_mutex);
-		library->result = built;
-		library->built  = std::chrono::steady_clock::now();
-		library->state  = built.pipeline ? Library::State::Ready : Library::State::Failed;
+		library->result    = built;
+		library->built     = std::chrono::steady_clock::now();
+		library->state     = built.pipeline ? Library::State::Ready : Library::State::Failed;
+		library->restoring = false;
 	}
 	settle.settled = true;
 	m_done.notify_all();
@@ -458,12 +462,37 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 
 bool PipelineLibraries::ReadyFromCache(const std::shared_ptr<Library>& library) {
 	{
-		std::lock_guard lock(m_mutex);
+		std::unique_lock lock(m_mutex);
+		m_done.wait(lock, [&] { return library->state != Library::State::Building || !library->restoring; });
 		if (library->state == Library::State::Ready) return true;
 		if (library->state != Library::State::Queued || library->cache_missed) return false;
-		library->state = Library::State::Building;
+		library->state     = Library::State::Building;
+		library->restoring = true;
 	}
 	return Build(library, BuildMode::Cached);
+}
+
+bool PipelineLibraries::Restorable() const {
+	return PipelineBinariesUsable(m_graphics) ||
+	       (m_cache.m_driver_cache != nullptr && m_graphics.pipeline_cache_lookup_enabled);
+}
+
+bool PipelineLibraries::Claim(const std::shared_ptr<Library>& library) {
+	if (library->state != Library::State::Queued) return false;
+	library->state     = Library::State::Building;
+	library->restoring = !library->cache_missed && Restorable();
+	return true;
+}
+
+void PipelineLibraries::BuildClaimed(const std::shared_ptr<Library>& library, bool restore) {
+	if (restore) {
+		if (Build(library, BuildMode::Cached)) return;
+		std::lock_guard lock(m_mutex);
+		if (library->state != Library::State::Queued) return;
+		if (const auto queued = std::ranges::find(m_queue, library); queued != m_queue.end()) m_queue.erase(queued);
+		library->state = Library::State::Building;
+	}
+	Build(library);
 }
 
 vk::Pipeline PipelineLibraries::Await(const std::shared_ptr<Library>& library) {
@@ -494,6 +523,7 @@ void PipelineLibraries::Worker() {
 	PlaceBackgroundCompileThread(false);
 	for (;;) {
 		std::shared_ptr<Library> library;
+		bool                     restore = false;
 		{
 			std::unique_lock lock(m_mutex);
 			m_available.wait(lock, [&] { return m_stopping || !m_queue.empty(); });
@@ -502,12 +532,12 @@ void PipelineLibraries::Worker() {
 			}
 			library = std::move(m_queue.front());
 			m_queue.pop_front();
-			if (library->state != Library::State::Queued) {
+			if (!Claim(library)) {
 				continue;
 			}
-			library->state = Library::State::Building;
+			restore = library->restoring;
 		}
-		Build(library);
+		BuildClaimed(library, restore);
 	}
 }
 
@@ -622,7 +652,8 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 		if (!compile && library->cache_missed) {
 			return false;
 		}
-		library->state = Library::State::Building;
+		library->state     = Library::State::Building;
+		library->restoring = !compile;
 	}
 	if (!Build(library, compile ? BuildMode::RecordedCompile : BuildMode::RecordedCached)) {
 		return compile;
@@ -751,15 +782,16 @@ void PipelineLibraries::Prepare(const GraphicsPipelineKey& key, const Stages& st
 }
 
 void PipelineLibraries::BuildIfQueued(const std::shared_ptr<Library>& library) {
+	bool restore = false;
 	{
 		std::lock_guard lock(m_mutex);
-		if (library->state != Library::State::Queued) {
+		if (!Claim(library)) {
 			return;
 		}
-		library->state = Library::State::Building;
+		restore = library->restoring;
 	}
 	m_built_ahead.fetch_add(1, std::memory_order_relaxed);
-	Build(library);
+	BuildClaimed(library, restore);
 }
 
 void PipelineLibraries::PrepareNow(const GraphicsPipelineKey& key, const Stages& stages, bool native) {

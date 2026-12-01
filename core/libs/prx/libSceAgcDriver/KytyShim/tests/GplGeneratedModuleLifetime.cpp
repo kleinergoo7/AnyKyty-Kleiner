@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -138,6 +140,35 @@ struct ModuleSpyState {
 };
 
 ModuleSpyState g_spy;
+
+struct RestoreGate {
+	std::mutex                   mutex;
+	std::condition_variable      changed;
+	PFN_vkCreateGraphicsPipelines real_create = nullptr;
+	std::thread::id              owner;
+	bool                         armed  = false;
+	uint32_t                     inside = 0;
+	uint32_t                     held   = 0;
+};
+
+RestoreGate g_gate;
+
+VKAPI_ATTR VkResult VKAPI_CALL GatedCreateGraphicsPipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                           const VkGraphicsPipelineCreateInfo* infos,
+                                                           const VkAllocationCallbacks* allocator,
+                                                           VkPipeline* pipelines) {
+	{
+		std::unique_lock lock(g_gate.mutex);
+		if (g_gate.armed && std::this_thread::get_id() != g_gate.owner) {
+			++g_gate.inside;
+			++g_gate.held;
+			g_gate.changed.notify_all();
+			g_gate.changed.wait(lock, [] { return !g_gate.armed; });
+			--g_gate.inside;
+		}
+	}
+	return g_gate.real_create(device, cache, count, infos, allocator, pipelines);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL SpyCreateShaderModule(VkDevice device, const VkShaderModuleCreateInfo* pCreateInfo,
                                                      const VkAllocationCallbacks* pAllocator,
@@ -834,6 +865,98 @@ int DrawGplGeneratedModuleLifetime() {
 	        "PipelineLibraries teardown leaked " + std::to_string(remaining_live) + " generated shader module(s)");
 	Require(early_destroys == 0u,
 	        "PipelineLibraries destroyed a generated shader module before destroying its library pipeline");
+
+	if (has_binaries) {
+		namespace fs = std::filesystem;
+		const auto nonce     = std::chrono::steady_clock::now().time_since_epoch().count();
+		const auto directory = fs::temp_directory_path() / ("kyty-gpl-restore-" + std::to_string(nonce));
+		const auto file_count = [&] {
+			std::error_code missing;
+			if (!fs::exists(directory, missing)) return size_t {0};
+			return static_cast<size_t>(std::distance(fs::directory_iterator(directory), fs::directory_iterator {}));
+		};
+		graphics.compute_pipeline_binaries         = true;
+		graphics.compute_pipeline_binary_directory = directory;
+		graphics.driver_id                         = driver.driverID;
+		Config::Initialize();
+
+		auto restore_key                        = mesh_key;
+		restore_key.stage_ids                   = {501u, 0u, 0u, 502u};
+		restore_key.static_params.topology      = vk::PrimitiveTopology::eTriangleList;
+		const PipelineLibraries::Stages restore_stages {&rect_vs_mod, nullptr, nullptr, &solid_ps_mod};
+		const auto make_cache = [&] {
+			graphics.pipeline_library_enabled = false;
+			auto owner                        = std::make_unique<PipelineCache>(graphics, nullptr);
+			graphics.pipeline_library_enabled = true;
+			return owner;
+		};
+		const auto destroy_pipeline = [&](PipelineCache::Pipeline& pipeline) {
+			device.destroyPipeline(pipeline.pipeline);
+			device.destroyPipelineLayout(pipeline.pipeline_layout);
+			device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout);
+			device.destroyDescriptorSetLayout(pipeline.fragment_set_layout);
+		};
+
+		{
+			auto                    seed_cache     = make_cache();
+			auto                    seed_libraries = std::make_unique<PipelineLibraries>(*seed_cache);
+			PipelineCache::Pipeline seed {};
+			CreateGraphicsPipelineLayout(graphics, seed, restore_key, restore_stages);
+			Require(seed_libraries->Link(seed, restore_key, restore_stages),
+			        "the seed link of the restore check failed");
+			destroy_pipeline(seed);
+			seed_libraries.reset();
+			seed_cache.reset();
+		}
+		const auto seeded = file_count();
+		Require(seeded >= 2u, "the seed link did not write its stage library binaries");
+
+		auto lazy_cache     = make_cache();
+		auto lazy_libraries = std::make_unique<PipelineLibraries>(*lazy_cache);
+		{
+			std::lock_guard lock(g_gate.mutex);
+			g_gate.real_create = dispatch.vkCreateGraphicsPipelines;
+			g_gate.owner       = std::this_thread::get_id();
+			g_gate.armed       = true;
+			g_gate.inside      = 0;
+			g_gate.held        = 0;
+		}
+		dispatch.vkCreateGraphicsPipelines = GatedCreateGraphicsPipelines;
+		lazy_libraries->Prepare(restore_key, restore_stages, false);
+		bool both_held = false;
+		{
+			std::unique_lock lock(g_gate.mutex);
+			both_held = g_gate.changed.wait_for(lock, std::chrono::seconds(10), [] { return g_gate.inside == 2u; });
+		}
+		std::thread release([] {
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			std::lock_guard lock(g_gate.mutex);
+			g_gate.armed = false;
+			g_gate.changed.notify_all();
+		});
+		const auto asked    = std::chrono::steady_clock::now();
+		const bool linkable = both_held && lazy_libraries->Linkable(restore_key, restore_stages);
+		const auto waited   = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - asked);
+		release.join();
+		dispatch.vkCreateGraphicsPipelines = g_gate.real_create;
+		Require(both_held, "the background library threads did not take both stage libraries");
+		Require(linkable, "a stage library a background thread was restoring from its binary was refused by the "
+		                  "ready path instead of awaited");
+		PipelineCache::Pipeline ready {};
+		CreateGraphicsPipelineLayout(graphics, ready, restore_key, restore_stages);
+		Require(lazy_libraries->Link(ready, restore_key, restore_stages, true) && ready.pipeline,
+		        "the ready-only link of restored stage libraries failed");
+		destroy_pipeline(ready);
+		Require(file_count() == seeded, "the ready path compiled a stage library instead of restoring it");
+		lazy_libraries.reset();
+		lazy_cache.reset();
+		Config::Shutdown();
+		graphics.compute_pipeline_binaries = false;
+		graphics.compute_pipeline_binary_directory.clear();
+		fs::remove_all(directory);
+		std::printf("%s: the ready path awaited %u stage libraries restored in the background (%lld ms)\n", Name,
+		            g_gate.held, static_cast<long long>(waited.count()));
+	}
 
 	device.destroyShaderModule(solid_ps_mod.module);
 	device.destroyShaderModule(rect_vs_mod.module);
