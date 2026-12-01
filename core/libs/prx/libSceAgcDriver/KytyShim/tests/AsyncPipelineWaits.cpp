@@ -201,6 +201,26 @@ struct PipelineCacheTestAccess {
 	static void ApplyDecideRuntimeStrides(PipelineCache& cache, std::span<PipelineManifest*> manifests) {
 		cache.DecideRuntimeStrides(manifests);
 	}
+	static void AppendComputeModule(PipelineCache& cache, uint64_t hash, uint64_t id,
+	                                const std::vector<uint32_t>& spirv) {
+		ShaderModule module;
+		module.id               = id;
+		module.info.stage       = ShaderType::Compute;
+		module.info.shader_hash = hash;
+		module.bvh              = ShaderBvh::None;
+		module.rt_mode          = 0;
+		module.spirv_words      = static_cast<uint32_t>(spirv.size());
+		ShaderRecompiler::IR::ResourcePlan plan;
+		std::vector<uint8_t>               record;
+		if (EncodeModuleRecord(ShaderType::Compute, hash, 0u, {}, plan, module, spirv, {}, record)) {
+			cache.m_store.Append(std::move(record));
+		}
+	}
+	static size_t ComputeModuleCount(const PipelineCache& cache, uint64_t hash) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		const PipelineCache::ProgramKey key {.stage = ShaderType::Compute, .hash = hash};
+		const auto it = cache.m_program_cache.find(key);
+		return it != cache.m_program_cache.end() ? it->second.modules.size() : 0u;
+	}
 };
 
 }
@@ -1449,6 +1469,75 @@ void CacheOnlyGraphicsLinksSkipAdmission(GraphicContext& graphics) {
 	}
 }
 
+uint64_t ReadIndexKeptBytes(const std::filesystem::path& index_path) {
+	std::ifstream file(index_path, std::ios::binary);
+	uint64_t      magic      = 0;
+	uint64_t      kept_bytes = 0;
+	file.read(reinterpret_cast<char*>(&magic), sizeof(magic));
+	file.read(reinterpret_cast<char*>(&kept_bytes), sizeof(kept_bytes));
+	return file ? kept_bytes : 0u;
+}
+
+void TestShaderStoreIndexTailCatchup(GraphicContext& graphics) {
+	const auto dir = std::filesystem::temp_directory_path() /
+	                 ("kyty-store-tail-catchup-" +
+	                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+	std::error_code error;
+	std::filesystem::remove_all(dir, error);
+	std::filesystem::create_directories(dir, error);
+	const auto store_path  = dir / "tail.shaders";
+	const auto index_path  = dir / "tail.shaders.idx";
+	const auto saved_index = dir / "saved.idx";
+	const auto code        = EmptyComputeShader();
+	NoImageHeap heap;
+
+	{
+		PipelineCache cache(graphics, &heap, store_path, false, 1, 1);
+		Access::AppendComputeModule(cache, 0x5101ull, 0x101ull, code);
+	}
+	const auto size1 = std::filesystem::file_size(store_path, error);
+	Check(size1 > 0u && std::filesystem::exists(index_path, error),
+	      "first session did not write shader store and index");
+	Check(ReadIndexKeptBytes(index_path) == size1, "first session index kept_bytes did not match store size");
+	std::filesystem::copy_file(index_path, saved_index, std::filesystem::copy_options::overwrite_existing, error);
+	Require(!error, "could not snapshot initial shader store index");
+
+	{
+		PipelineCache cache(graphics, &heap, store_path, false, 1, 1);
+		Access::AppendComputeModule(cache, 0x5101ull, 0x102ull, code);
+		Access::AppendComputeModule(cache, 0x5102ull, 0x201ull, code);
+	}
+	const auto size2 = std::filesystem::file_size(store_path, error);
+	Check(size2 > size1, "second session did not append new records to shader store");
+	std::filesystem::copy_file(saved_index, index_path, std::filesystem::copy_options::overwrite_existing, error);
+	Require(!error, "could not restore stale shader store index");
+	Require(ReadIndexKeptBytes(index_path) == size1, "stale shader store index kept_bytes mismatch");
+
+	{
+		PipelineCache cache(graphics, &heap, store_path, false, 1, 1);
+		Check(Access::ComputeModuleCount(cache, 0x5101ull) == 2u,
+		      "tail catchup did not restore both modules for existing program");
+		Check(Access::ComputeModuleCount(cache, 0x5102ull) == 1u,
+		      "tail catchup did not restore new program from unindexed tail");
+		Check(ReadIndexKeptBytes(index_path) == size2,
+		      "startup did not update shader store index after loading unindexed tail");
+		Access::AppendComputeModule(cache, 0x5103ull, 0x301ull, code);
+	}
+	const auto size3 = std::filesystem::file_size(store_path, error);
+	Check(size3 > size2, "third session did not append new module after tail catchup");
+	Check(ReadIndexKeptBytes(index_path) == size3,
+	      "shutdown did not update shader store index after startup tail catchup");
+
+	{
+		PipelineCache cache(graphics, &heap, store_path, false, 1, 1);
+		Check(Access::ComputeModuleCount(cache, 0x5101ull) == 2u &&
+		          Access::ComputeModuleCount(cache, 0x5102ull) == 1u &&
+		          Access::ComputeModuleCount(cache, 0x5103ull) == 1u,
+		      "clean reload after tail catchup lost restored modules");
+	}
+	std::filesystem::remove_all(dir, error);
+}
+
 int Run(GraphicContext& graphics) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
 	const auto code = EmptyComputeShader();
@@ -1506,6 +1595,7 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;
+	TestShaderStoreIndexTailCatchup(graphics);
 	if (g_failures != 0) return 1;
 	std::printf("%s: ok\n", Name);
 	return 0;

@@ -304,13 +304,14 @@ void WriteStoreIndexChunks(const std::filesystem::path& store_path, const StoreF
 	if (!ok) std::filesystem::remove(temp_path, error);
 }
 
-void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFile& store_file, uint64_t kept_bytes,
-                         std::span<const uint8_t> header, std::span<const StoreIndexEntry> entries) {
+bool CompressIndexEntries(std::span<const StoreIndexEntry> entries, std::vector<StoreIndexChunkDesc>& descs,
+                          std::vector<std::vector<uint8_t>>& chunks) {
 	const size_t chunk_count = (entries.size() + IndexChunkEntries - 1) / IndexChunkEntries;
-	std::vector<StoreIndexChunkDesc>  descs(chunk_count);
-	std::vector<std::vector<uint8_t>> chunks(chunk_count);
-	std::vector<uint8_t>              chunk_ok(chunk_count, 0);
-	const auto                        threads = Common::ParallelThreads();
+	descs.resize(chunk_count);
+	chunks.resize(chunk_count);
+	if (chunk_count == 0) return true;
+	std::vector<uint8_t> chunk_ok(chunk_count, 0);
+	const auto           threads = Common::ParallelThreads();
 	Common::ParallelFor(chunk_count, [&](size_t c) {
 		const size_t begin = c * IndexChunkEntries;
 		const size_t end   = std::min(begin + IndexChunkEntries, entries.size());
@@ -318,7 +319,14 @@ void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFil
 			chunk_ok[c] = 1;
 		}
 	}, threads);
-	if (std::ranges::any_of(chunk_ok, [](uint8_t ok) { return ok == 0; })) return;
+	return std::ranges::all_of(chunk_ok, [](uint8_t ok) { return ok != 0; });
+}
+
+void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFile& store_file, uint64_t kept_bytes,
+                         std::span<const uint8_t> header, std::span<const StoreIndexEntry> entries) {
+	std::vector<StoreIndexChunkDesc>  descs;
+	std::vector<std::vector<uint8_t>> chunks;
+	if (!CompressIndexEntries(entries, descs, chunks)) return;
 	std::vector<std::span<const uint8_t>> views;
 	views.reserve(chunks.size());
 	for (const auto& chunk: chunks) views.emplace_back(chunk);
@@ -413,6 +421,26 @@ bool OpenStoreIndexFile(const std::filesystem::path& store_path, const StoreFile
 	out.kept_bytes    = index_header.store_kept_bytes;
 	out.total_entries = index_header.total_entries;
 	return true;
+}
+
+void AppendStoreIndexEntries(const std::filesystem::path& store_path, const StoreFile& store_file, uint64_t kept_bytes,
+                             std::span<const uint8_t> header, const ParsedIndexFile& existing,
+                             std::span<const StoreIndexEntry> delta_entries) {
+	std::vector<StoreIndexChunkDesc>  delta_descs;
+	std::vector<std::vector<uint8_t>> delta_chunks;
+	if (!CompressIndexEntries(delta_entries, delta_descs, delta_chunks)) return;
+	std::vector<StoreIndexChunkDesc> all_descs;
+	all_descs.reserve(existing.descs.size() + delta_descs.size());
+	all_descs.insert(all_descs.end(), existing.descs.begin(), existing.descs.end());
+	all_descs.insert(all_descs.end(), delta_descs.begin(), delta_descs.end());
+	std::vector<std::span<const uint8_t>> all_chunks;
+	all_chunks.reserve(existing.descs.size() + delta_chunks.size());
+	for (size_t c = 0; c < existing.descs.size(); ++c) {
+		all_chunks.push_back(
+		    std::span<const uint8_t>(existing.bytes).subspan(existing.chunk_offsets[c], existing.descs[c].compressed_size));
+	}
+	for (const auto& chunk: delta_chunks) all_chunks.emplace_back(chunk);
+	WriteStoreIndexChunks(store_path, store_file, kept_bytes, header, all_descs, all_chunks);
 }
 
 }
@@ -880,15 +908,25 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 			}
 		}
 		if (all_ok) {
-			used_index  = true;
-			size_t kept = static_cast<size_t>(parsed_index.kept_bytes);
+			used_index                        = true;
+			size_t                       kept = static_cast<size_t>(parsed_index.kept_bytes);
+			size_t                       delta_kept = 0;
+			std::vector<StoreIndexEntry> delta_entries;
 			if (file_size > parsed_index.kept_bytes) {
 				std::vector<uint8_t> delta;
 				if (ReadFileRange(file, parsed_index.kept_bytes, file_size - parsed_index.kept_bytes, delta)) {
-					kept += restore_span(delta, parsed_index.kept_bytes, nullptr);
+					seen_programs.reserve(m_program_cache.size());
+					for (const auto& program_key: m_program_cache | std::views::keys) {
+						seen_programs.insert(program_key);
+					}
+					delta_kept = restore_span(delta, parsed_index.kept_bytes, &delta_entries);
+					kept += delta_kept;
 				}
 			}
 			file.Close();
+			if (delta_kept != 0) {
+				AppendStoreIndexEntries(path, *m_store_file, kept, header, parsed_index, delta_entries);
+			}
 			return kept;
 		}
 		m_program_cache.clear();
