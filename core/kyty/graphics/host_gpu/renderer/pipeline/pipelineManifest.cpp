@@ -3800,9 +3800,9 @@ bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRec
 	return false;
 }
 
-void NormalizeManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
-                                     bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                     ShaderRecompiler::IR::ResourceSpecialization* addressed) {
+static void NormalizeManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
+                                            bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
+                                            ShaderRecompiler::IR::ResourceSpecialization* addressed) {
 	const bool compute = record.stage == ShaderType::Compute && !record.generic_graphics;
 	if (compute) ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
 	if (runtime_stride) ShaderRecompiler::IR::ReadStridesAtRunTime(plan, specialization);

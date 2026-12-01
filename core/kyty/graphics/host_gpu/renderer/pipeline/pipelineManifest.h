@@ -88,9 +88,6 @@ bool WriteShaderInventory(const std::filesystem::path& root, std::span<const std
                                                  std::span<const uint32_t> recorded_tables,
                                                  ShaderRecompiler::IR::ResourceSpecialization& specialization,
                                                  std::string& refusal);
-void NormalizeManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
-                                     bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                     ShaderRecompiler::IR::ResourceSpecialization* addressed = nullptr);
 
 void NormalizeManifestInput(ManifestModule& module);
 

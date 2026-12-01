@@ -1465,7 +1465,6 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		    !roots_fit(shape.buffers, plan.info.buffers, ShaderRecompiler::IR::BufferResource::NoIndirectBuffer)) {
 			continue;
 		}
-		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, shape);
 		ShaderRecompiler::IR::ReadStridesAtRunTime(plan, shape);
 		auto input                       = base_input;
 		input.dispatch_thread_dimensions = sample_input->dispatch_thread_dimensions;
@@ -1478,14 +1477,8 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 	}
 	ShaderRecompiler::IR::ResourceSpecialization base;
 	base.buffers.resize(plan.info.buffers.size());
-	ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, base);
+	const bool has_formatted = std::ranges::any_of(plan.info.buffers, [](const auto& buffer) { return buffer.formatted; });
 	ShaderRecompiler::IR::ReadStridesAtRunTime(plan, base);
-	const auto static_format = [&](size_t i) {
-		return plan.info.buffers[i].formatted &&
-		       (base.buffers[i].packed_stride & ShaderRecompiler::IR::RuntimeBufferFormat) == 0u;
-	};
-	bool has_formatted = false;
-	for (size_t i = 0; i < base.buffers.size(); ++i) has_formatted |= static_format(i);
 	base.samplers.resize(plan.info.samplers.size());
 	base.images.resize(plan.info.images.size());
 	using Format    = Prospero::BufferFormat;
@@ -1530,7 +1523,7 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 	for (const auto format: formats) {
 		if (has_formatted) {
 			for (size_t i = 0; i < base.buffers.size(); ++i) {
-				if (static_format(i)) base.buffers[i].descriptor_format = format;
+				if (plan.info.buffers[i].formatted) base.buffers[i].descriptor_format = format;
 			}
 		}
 		for (const auto storage: {Numeric::Float, Numeric::Uint, Numeric::Sint}) {
