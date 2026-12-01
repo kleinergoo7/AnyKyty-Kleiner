@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/alignment.h"
+#include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/timer.h"
 #include "common/virtualMemory.h"
@@ -78,7 +79,7 @@ constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
 	std::fflush(stderr);
 	Log::WriteToSessionLog(std::string("PageManager fatal: ") + text + "\n");
 	Log::Flush();
-	std::_Exit(322);
+	Common::TerminateWithoutTeardown(322);
 }
 
 using SpinGuard = Common::ScopedLock<TrackingSpinLock>;

@@ -28,6 +28,10 @@ void WriteToSessionLog(std::string_view text) {
 
 namespace Common {
 
+void TerminateWithoutTeardown(int code) {
+	std::_Exit(code);
+}
+
 void DbgExitHandler(char const*, int, std::string_view text) {
 	Replay::OnFatal(text);
 }

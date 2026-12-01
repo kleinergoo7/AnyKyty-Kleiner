@@ -103,6 +103,10 @@ void WriteToSessionLog(std::string_view text) {
 
 namespace Common {
 
+void TerminateWithoutTeardown(int code) {
+	std::_Exit(code);
+}
+
 void DbgExitHandler(const char*, int, std::string_view text) {
 	std::fprintf(stderr, "kyty_shim_tracker_transitions: FAILED %.*s\n", static_cast<int>(text.size()), text.data());
 	std::abort();
