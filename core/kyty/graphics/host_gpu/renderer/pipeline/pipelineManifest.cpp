@@ -3777,7 +3777,10 @@ bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRec
 		if (ShaderRecompiler::IR::GenericGraphicsShape(plan, specialization, &shape_refusal)) return true;
 		refusal = shape_refusal;
 	} else {
-		if (ShaderRecompiler::IR::ResourceSpecializationFits(program, specialization)) return true;
+		if (ShaderRecompiler::IR::ResourceSpecializationFits(program, specialization)) {
+			if (record.stage == ShaderType::Compute) ShaderRecompiler::IR::NormalizeComputeRecipe(plan, specialization);
+			return true;
+		}
 		refusal = "specialization_does_not_fit";
 	}
 	return false;
@@ -3919,11 +3922,9 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			generic_refusal = record.generic_graphics;
 			return;
 		}
-		const auto recorded_addresses = specialization;
-		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(*plan, specialization);
 		if (RuntimeStride(record.stage, key.hash))
 			ShaderRecompiler::IR::ReadStridesAtRunTime(*plan, specialization);
-		if (specialization != recorded_addresses) {
+		if (specialization != record.specialization) {
 			LockPrograms();
 			compiled = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
 			                              record.function_code);

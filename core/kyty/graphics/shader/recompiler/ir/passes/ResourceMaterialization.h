@@ -100,6 +100,9 @@ bool ReadsStrideAtRunTime(const ResourcePlan& program, uint32_t index,
                           const ResourceSpecialization::Buffer& buffer);
 void ReadStridesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
 void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
+void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization,
+                                uint32_t call_words = 0);
+void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words = 0);
 [[nodiscard]] uint32_t RuntimeStrideData(const ShaderBufferResource& descriptor);
 uint32_t FormattedReadComponents(const ResourcePlan& program, uint32_t index);
 #if defined(ANYPS5_KYTY)
