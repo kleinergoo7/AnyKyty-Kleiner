@@ -821,6 +821,11 @@ private:
 	                 const std::vector<uint32_t>& spirv, const std::vector<uint32_t>& plain_spirv,
 	                 const ShaderRecompiler::CompileOptions& options,
 	                 std::span<const uint32_t> code, uint32_t push_data_cursor);
+	void CountAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module);
+	void PersistAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module,
+	                        const std::vector<uint32_t>& spirv, const std::vector<uint32_t>& plain_spirv,
+	                        const ShaderRecompiler::CompileOptions& options,
+	                        std::span<const uint32_t> code, uint32_t push_data_cursor);
 	void DestroyModule(const ShaderModule& module) const;
 #if defined(ANYPS5_KYTY)
 	void LockPrograms(std::source_location where = std::source_location::current()) KYTY_ACQUIRE(m_program_lock);

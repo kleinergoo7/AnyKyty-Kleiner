@@ -1456,6 +1456,11 @@ void PipelineCache::AddedModule(const ProgramKey& key, const Program& program,
                                 const std::vector<uint32_t>&            plain_spirv,
                                 const ShaderRecompiler::CompileOptions& options,
                                 std::span<const uint32_t> code, uint32_t push_data_cursor) {
+	CountAddedModule(key, program, module);
+	PersistAddedModule(key, program, module, spirv, plain_spirv, options, code, push_data_cursor);
+}
+
+void PipelineCache::CountAddedModule(const ProgramKey& key, const Program& program, const ShaderModule& module) {
 	m_compiled[static_cast<size_t>(key.stage)]++;
 #if defined(ANYPS5_KYTY)
 	if (ProgramLock::Narrow()) {
@@ -1476,15 +1481,22 @@ void PipelineCache::AddedModule(const ProgramKey& key, const Program& program,
 	            m_compiled[static_cast<size_t>(ShaderType::Local)],
 	            m_compiled[static_cast<size_t>(ShaderType::TessellationControl)],
 	            m_compiled[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
+#if defined(ANYPS5_KYTY)
+	NoteWaitCause(key, program, module);
+#endif
+}
+
+void PipelineCache::PersistAddedModule(const ProgramKey& key, const Program& program,
+                                       const ShaderModule& module, const std::vector<uint32_t>& spirv,
+                                       const std::vector<uint32_t>&            plain_spirv,
+                                       const ShaderRecompiler::CompileOptions& options,
+                                       std::span<const uint32_t> code, uint32_t push_data_cursor) {
 	if (program.call_source == nullptr) {
 		StoreModule(key, program, module, spirv, plain_spirv);
 		RecordModule(key, options, code, push_data_cursor, module);
 	} else if (!program.call_source->expand_calls) {
 		RecordModule(key, options, code, push_data_cursor, module);
 	}
-#if defined(ANYPS5_KYTY)
-	NoteWaitCause(key, program, module);
-#endif
 }
 
 void PipelineCache::DestroyModule(const ShaderModule& module) const {
@@ -3611,6 +3623,8 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 		waiting->second.fallback_pending.reset();
 	}
 #endif
+	const Program*      added_program = nullptr;
+	const ShaderModule* added_module  = nullptr;
 	if (module) {
 		auto entry = m_program_cache.find(job.key);
 		if (entry == m_program_cache.end()) {
@@ -3631,11 +3645,9 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 		} else {
 			auto& added = modules.emplace_back(std::move(*module));
 			added.plan  = &entry->second.resource_plan;
-			AddedModule(job.key, entry->second, added, spirv, plain_spirv, options, job.params.code,
-			            job.push_data_cursor);
-			if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-				CreateComputePipelineAhead(added);
-			}
+			CountAddedModule(job.key, entry->second, added);
+			added_program = &entry->second;
+			added_module  = &added;
 		}
 	} else if (job.guest_traversal && plan) {
 #if defined(ANYPS5_KYTY)
@@ -3649,6 +3661,13 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 #endif
 	m_in_flight.erase(job.key);
 	UnlockPrograms();
+	if (added_module != nullptr) {
+		PersistAddedModule(job.key, *added_program, *added_module, spirv, plain_spirv, options,
+		                   job.params.code, job.push_data_cursor);
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			CreateComputePipelineAhead(*added_module);
+		}
+	}
 }
 
 void PipelineCache::CompileWorker(const std::stop_token& stop) {
