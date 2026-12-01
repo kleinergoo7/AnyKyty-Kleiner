@@ -1790,15 +1790,15 @@ bool ImageHeap::RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache) {
 		if (epoch_cache != nullptr) {
 			if (!epoch_cache->bak_valid || epoch_cache->bak_from != last.backing_epoch ||
 			    epoch_cache->bak_to != backing) {
-				m_backing_changes.clear();
+				m_cached_backing_changes.clear();
 				epoch_cache->bak_known =
-				    LibKernel::Memory::BackingChangesSince(last.backing_epoch, m_backing_changes);
+				    LibKernel::Memory::BackingChangesSince(last.backing_epoch, m_cached_backing_changes);
 				epoch_cache->bak_from  = last.backing_epoch;
 				epoch_cache->bak_to    = backing;
 				epoch_cache->bak_valid = true;
 			}
 			known    = epoch_cache->bak_known;
-			overlaps = std::ranges::any_of(m_backing_changes, [&](const auto& change) {
+			overlaps = std::ranges::any_of(m_cached_backing_changes, [&](const auto& change) {
 				const GuestRange range {change.first, change.second};
 				return ImageRangeOverlaps(last.data, range) ||
 				       (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));

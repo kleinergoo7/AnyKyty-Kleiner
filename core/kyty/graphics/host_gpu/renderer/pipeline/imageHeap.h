@@ -432,6 +432,7 @@ private:
 	std::vector<DccEntry>                                               m_dcc_active;
 	std::vector<DccEntry>                                               m_dcc_settled;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_image_set_changes;
+	std::vector<std::pair<uint64_t, uint64_t>>                          m_cached_backing_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
 	bool                                                                m_dcc_settled_dirty         = false;
 	uint64_t                                                            m_dcc_settled_image_epoch   = 0;
