@@ -726,6 +726,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    robustness2_props.robustStorageBufferAccessSizeAlignment == 1u;
 	graphics.r8_srgb_views   = graphics.SamplesFiltered(vk::Format::eR8Srgb);
 	graphics.r8g8_srgb_views = graphics.SamplesFiltered(vk::Format::eR8G8Srgb);
+	ShaderRecompiler::IR::SetHostSrgbViews(graphics.r8_srgb_views, graphics.r8g8_srgb_views);
 	constexpr auto blended_target = vk::FormatFeatureFlagBits::eColorAttachment |
 	                                vk::FormatFeatureFlagBits::eColorAttachmentBlend;
 	graphics.r4g4b4a4_render_targets =

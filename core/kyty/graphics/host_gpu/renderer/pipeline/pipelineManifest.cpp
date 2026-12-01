@@ -341,6 +341,17 @@ struct PipelineCache::ManifestState {
 	std::unordered_set<uint64_t>       known_code;
 	bool                               known_code_read = false;
 	std::vector<uint8_t>               module_refused;
+	enum class Hold : uint8_t { None, Held, Superseded, Released };
+	std::vector<uint32_t>              module_generic;
+	std::vector<Hold>                  module_hold;
+	std::vector<uint32_t>              held_open;
+	std::vector<uint8_t>               held_wanted;
+	std::vector<std::vector<uint32_t>> generic_pipelines;
+	std::vector<std::vector<uint32_t>> generic_exacts;
+	std::vector<uint8_t>               pipeline_open;
+	std::vector<uint8_t>               pipeline_decisions;
+	uint32_t                           superseded_modules   = 0;
+	uint32_t                           superseded_pipelines = 0;
 	std::vector<std::vector<uint32_t>> module_pipelines;
 	std::vector<uint8_t>               missing_modules;
 	std::vector<uint32_t>              module_rank;
@@ -707,6 +718,79 @@ struct PipelineCache::ManifestState {
 			                                                : value.second > words(job);
 		                     }),
 		    index);
+	}
+
+	[[nodiscard]] uint32_t ModulesDone() const { return built + found + failed + generic_refused + superseded_modules; }
+
+	[[nodiscard]] uint32_t PipelinesDone() const {
+		return pipelines + pipelines_known + pipelines_failed + pipelines_skipped + superseded_pipelines;
+	}
+
+	[[nodiscard]] bool Runnable(uint32_t index) const {
+		return module_hold[index] != Hold::Held && module_hold[index] != Hold::Superseded;
+	}
+
+	[[nodiscard]] bool GenericDecided(uint32_t generic) const {
+		return modules[generic] != nullptr || module_failed[generic] != 0 || module_refused[generic] != 0;
+	}
+
+	[[nodiscard]] bool PipelineSuperseded(const ManifestPipeline& pipeline) const {
+		return ExactStagesSuperseded(
+		    pipeline.stages, module_generic, [&](uint32_t generic) { return modules[generic] != nullptr; },
+		    [&](const std::array<uint32_t, 4>& stages) {
+			    auto upgraded   = pipeline;
+			    upgraded.stages = stages;
+			    return warm_pipeline_ids.contains(ManifestPipelineIdentity(upgraded));
+		    });
+	}
+
+	void DecideExact(uint32_t exact) {
+		if (module_hold[exact] != Hold::Held || held_open[exact] != 0) return;
+		const auto generic = module_generic[exact];
+		if (!GenericDecided(generic)) return;
+		if (modules[generic] == nullptr || held_wanted[exact] != 0) {
+			module_hold[exact] = Hold::Released;
+			if (missing_code[exact] == 0) QueueModule(exact);
+			return;
+		}
+		module_hold[exact] = Hold::Superseded;
+		++superseded_modules;
+		if (startup) ++startup_done;
+		const auto& module = warm_modules[exact];
+		for (const auto hash: {module.code_hash, module.back_hash}) {
+			if (hash == 0) continue;
+			auto& entry = code.at(hash);
+			if (entry.readers != 0 && --entry.readers == 0) entry.words = nullptr;
+		}
+	}
+
+	void SettleDecidedPipeline(uint32_t index) {
+		const auto& pipeline   = warm_pipelines[index];
+		const bool  superseded = PipelineSuperseded(pipeline);
+		for (const auto stage: pipeline.stages) {
+			if (stage == ManifestPipeline::NoStage || module_hold[stage] != Hold::Held) continue;
+			--held_open[stage];
+			if (!superseded) held_wanted[stage] = 1;
+			DecideExact(stage);
+		}
+		auto& missing = missing_modules[index];
+		if (superseded) {
+			if (SettleManifestStage(missing, ManifestStage::Refused).skipped > 0) {
+				++superseded_pipelines;
+				if (startup) ++startup_done;
+			}
+			return;
+		}
+		for (uint8_t i = 0; i < pipeline_decisions[index]; ++i) {
+			if (SettleManifestStage(missing, ManifestStage::Built).queue) QueuePipeline(index);
+		}
+	}
+
+	void DecideGeneric(uint32_t generic) {
+		for (const auto index: std::exchange(generic_pipelines[generic], {})) {
+			if (--pipeline_open[index] == 0) SettleDecidedPipeline(index);
+		}
+		for (const auto exact: std::exchange(generic_exacts[generic], {})) DecideExact(exact);
 	}
 };
 
@@ -1079,7 +1163,7 @@ void PipelineCache::StartManifestWorkers() {
 		                                            m_restore_jobs.size());
 		const bool prepare_samplers = !state.sampler_plan_modules.empty();
 		state.startup_total += prepare_samplers ? 1u : 0u;
-		state.startup_done = state.found;
+		state.startup_done = state.found + state.superseded_modules + state.superseded_pipelines;
 		state.scanning.store(!state.code.empty() || prepare_samplers, std::memory_order_relaxed);
 		state.startup = state.startup_total != state.startup_done;
 		if (state.startup) {
@@ -1229,6 +1313,26 @@ void PipelineCache::NoteStartupFirstUseLoad() {
 	++m_manifest->first_use_loads;
 }
 
+bool ManifestHasGenericForm(const ManifestModule& module) {
+	const auto stage = module.stage;
+	return !module.generic_graphics &&
+	       (stage == ShaderType::Vertex || stage == ShaderType::Pixel || stage == ShaderType::Mesh);
+}
+
+bool ManifestServedByGenericForm(const ManifestModule& module) {
+	return ManifestHasGenericForm(module) && !module.runtime_samplers && !module.runtime_buffers;
+}
+
+ManifestModule ManifestGenericForm(const ManifestModule& module) {
+	return {.stage            = module.stage,
+	        .code_hash        = module.code_hash,
+	        .back_hash        = module.back_hash,
+	        .user_data_count  = module.user_data_count,
+	        .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage),
+	        .generic_graphics = true,
+	        .input            = module.input};
+}
+
 void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
                          std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
                          PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
@@ -1253,16 +1357,8 @@ void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uin
 	for (size_t i = 0; i < loaded.modules.size(); i++) {
 		auto& module = loaded.modules[i];
 		if (host_input) host_input(module);
-		if (generic_forms && !module.generic_graphics &&
-		    (module.stage == ShaderType::Vertex || module.stage == ShaderType::Pixel || module.stage == ShaderType::Mesh)) {
-			ManifestModule generic {.stage            = module.stage,
-			                        .code_hash        = module.code_hash,
-			                        .back_hash        = module.back_hash,
-			                        .user_data_count  = module.user_data_count,
-			                        .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage),
-			                        .generic_graphics = true,
-			                        .input            = module.input};
-			generic_indices[i] = add_module(std::move(generic));
+		if (generic_forms && ManifestHasGenericForm(module)) {
+			generic_indices[i] = add_module(ManifestGenericForm(module));
 		}
 		const bool generic = module.generic_graphics;
 		indices[i]         = add_module(std::move(module));
@@ -1596,8 +1692,8 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 		std::scoped_lock lock(state.mutex);
 		state.unsupported += unsupported;
 		if (new_modules.empty() && new_pipelines.empty()) return {0, 0};
+		const auto first_module = static_cast<uint32_t>(state.warm_modules.size());
 		for (const auto loaded_index: new_modules) {
-			const auto index = static_cast<uint32_t>(state.warm_modules.size());
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
 			const auto& module = state.warm_modules.back();
 			state.missing_code.push_back(0);
@@ -1608,7 +1704,29 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			state.module_failure.emplace_back();
 			state.module_refused.push_back(0);
 			state.module_pipelines.emplace_back();
-			if (const auto* hit = cached[loaded_index]) {
+			state.module_generic.push_back(ManifestNoStage);
+			state.module_hold.push_back(ManifestState::Hold::None);
+			state.held_open.push_back(0);
+			state.held_wanted.push_back(0);
+			state.generic_pipelines.emplace_back();
+			state.generic_exacts.emplace_back();
+		}
+		std::vector<uint32_t> held;
+		for (uint32_t index = first_module; index < state.warm_modules.size(); ++index) {
+			const auto& module = state.warm_modules[index];
+			if (!ManifestServedByGenericForm(module)) continue;
+			const auto generic = ManifestGenericForm(module);
+			const auto found   = state.warm_index.find(ManifestModuleIdentity(generic, StaticKey(generic)));
+			if (found == state.warm_index.end() || found->second >= state.warm_modules.size()) continue;
+			state.module_generic[index] = found->second;
+			if (state.modules[index] != nullptr) continue;
+			state.module_hold[index] = ManifestState::Hold::Held;
+			held.push_back(index);
+			if (!state.GenericDecided(found->second)) state.generic_exacts[found->second].push_back(index);
+		}
+		for (uint32_t index = first_module; index < state.warm_modules.size(); ++index) {
+			const auto& module = state.warm_modules[index];
+			if (const auto* hit = state.modules[index]) {
 				const auto id = ManifestModuleIdentity(module, StaticKey(module));
 				const auto record = state.module_index.at(id);
 				state.module_records[hit->id] = {record, false};
@@ -1625,7 +1743,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 				code.waiting.push_back(index);
 				state.missing_code[index]++;
 			}
-			if (state.missing_code[index] == 0) {
+			if (state.missing_code[index] == 0 && state.Runnable(index)) {
 				state.QueueModule(index);
 			}
 		}
@@ -1643,14 +1761,52 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			}
 			const auto index = static_cast<uint32_t>(state.warm_pipelines.size());
 			state.warm_pipelines.push_back(pipeline);
-			auto& missing = state.missing_modules.emplace_back(0);
+			state.missing_modules.push_back(0);
+			state.pipeline_open.push_back(0);
+			state.pipeline_decisions.push_back(0);
+			std::array<uint32_t, 4> undecided {ManifestNoStage, ManifestNoStage, ManifestNoStage, ManifestNoStage};
+			bool                    exact_with_generic = false;
+			for (size_t slot = 0; slot < pipeline.stages.size(); ++slot) {
+				const auto stage = pipeline.stages[slot];
+				if (stage == ManifestPipeline::NoStage || state.module_generic[stage] == ManifestNoStage) continue;
+				exact_with_generic = true;
+				const auto generic = state.module_generic[stage];
+				if (!state.GenericDecided(generic) && std::ranges::find(undecided, generic) == undecided.end()) {
+					undecided[slot] = generic;
+				}
+			}
+			auto& missing = state.missing_modules[index];
+			for (const auto generic: undecided) {
+				if (generic == ManifestNoStage) continue;
+				state.generic_pipelines[generic].push_back(index);
+				++state.pipeline_open[index];
+				AddManifestStage(missing, ManifestStage::Pending);
+			}
+			state.pipeline_decisions[index] = state.pipeline_open[index];
+			if (exact_with_generic && state.pipeline_open[index] == 0) {
+				if (state.PipelineSuperseded(pipeline)) {
+					missing = ManifestPipelineSkipped;
+					++state.superseded_pipelines;
+					if (state.startup) ++state.startup_done;
+					continue;
+				}
+				for (const auto stage: pipeline.stages) {
+					if (stage != ManifestPipeline::NoStage && state.module_hold[stage] == ManifestState::Hold::Held) {
+						state.held_wanted[stage] = 1;
+					}
+				}
+			}
 			for (const auto stage: pipeline.stages) {
 				if (stage == ManifestPipeline::NoStage || state.modules[stage] != nullptr) continue;
 				if (state.module_failed[stage] != 0) {
 					AddManifestStage(missing, ManifestStage::Failed);
-				} else if (state.module_refused[stage] != 0) {
+				} else if (state.module_refused[stage] != 0 ||
+				           state.module_hold[stage] == ManifestState::Hold::Superseded) {
 					AddManifestStage(missing, ManifestStage::Refused);
 				} else {
+					if (state.pipeline_open[index] != 0 && state.module_hold[stage] == ManifestState::Hold::Held) {
+						++state.held_open[stage];
+					}
 					state.module_pipelines[stage].push_back(index);
 					AddManifestStage(missing, ManifestStage::Pending);
 				}
@@ -1660,6 +1816,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			if (state.startup) state.startup_done += change.skipped;
 			if (change.queue) state.QueuePipeline(index);
 		}
+		for (const auto index: held) state.DecideExact(index);
 		if (state.startup) {
 			state.startup_total += static_cast<uint32_t>(new_modules.size() + new_pipelines.size());
 		}
@@ -1805,10 +1962,11 @@ bool PipelineCache::ProvideCode(uint64_t hash, std::span<const uint32_t> code, b
 			if (from_guest) {
 				mapped_first(index);
 			}
-			if (--state.missing_code[index] == 0) {
+			if (--state.missing_code[index] == 0 && state.Runnable(index)) {
 				state.QueueModule(index);
 			}
 		}
+		if (entry.readers == 0) entry.words = nullptr;
 		if (!from_guest) {
 			entry.early = entry.waiting;
 		}
@@ -3655,7 +3813,8 @@ void PipelineCache::FinishStartupIfIdle() {
 		std::lock_guard lock(m_driver_cache_mutex);
 		PostDueDriverCache(true);
 	}
-	const auto unresolved_modules = std::ranges::count(state.modules, nullptr) - state.generic_refused;
+	const auto unresolved_modules = std::ranges::count(state.modules, nullptr) - state.generic_refused -
+	                                static_cast<std::ptrdiff_t>(state.superseded_modules);
 	const auto unresolved_graphics = std::ranges::count_if(state.missing_modules, ManifestPipelineUnresolved);
 	for (size_t i = 0; i < state.missing_modules.size(); ++i) {
 		if (!ManifestPipelineUnresolved(state.missing_modules[i])) continue;
@@ -3663,7 +3822,7 @@ void PipelineCache::FinishStartupIfIdle() {
 		            ManifestPipelineIdentity(state.warm_pipelines[i]));
 	}
 	for (size_t i = 0; i < state.modules.size(); ++i) {
-		if (state.modules[i] != nullptr) continue;
+		if (state.modules[i] != nullptr || state.module_hold[i] == ManifestState::Hold::Superseded) continue;
 		const auto& record = state.warm_modules[i];
 		if (state.module_refused[i] != 0) {
 			ManifestLog("[kyty-startup] generic_refused stage={} program={:016x} variant={:016x} reason={}",
@@ -3690,6 +3849,8 @@ void PipelineCache::FinishStartupIfIdle() {
 		ManifestLog("[kyty-startup] generic candidates refused modules={} pipelines_skipped={}",
 		            state.generic_refused, state.pipelines_skipped);
 	}
+	ManifestLog("[kyty-startup] exact stages served by their generic forms: modules={} pipelines={}",
+	            state.superseded_modules, state.superseded_pipelines);
 	ManifestLog("Pipeline manifest: startup modules {} built, {} cached, {} failed; graphics pipelines {} built, "
 	            "{} known, {} failed; compute pipelines {} built, {} cached, {} failed",
 	            state.built, state.found, state.failed, state.pipelines, state.pipelines_known, state.pipelines_failed,
@@ -4037,6 +4198,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 				if (state.startup) state.startup_done += change.skipped;
 				if (change.queue) state.QueuePipeline(pipeline);
 			}
+			state.DecideGeneric(index);
 		}
 		state.available.notify_all();
 		build_compute(module);
@@ -4571,7 +4733,7 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog(bool detailed) 
 	for (const auto index: state.module_jobs) {
 		backlog.compute_modules += state.warm_modules[index].stage == ShaderType::Compute ? 1u : 0u;
 	}
-	backlog.modules_done     = state.built + state.found + state.failed + state.generic_refused;
+	backlog.modules_done     = state.ModulesDone();
 	backlog.modules_total    = state.warm_modules.size();
 	if (detailed) {
 		for (size_t i = 0; i < state.warm_modules.size(); ++i) {
@@ -4585,7 +4747,7 @@ PipelineCache::ManifestBacklog PipelineCache::GetManifestBacklog(bool detailed) 
 	}
 	backlog.failures         = state.failed + state.pipelines_failed + state.compute_failed +
 	                           state.dropped.load(std::memory_order_relaxed);
-	backlog.pipelines_done   = state.pipelines + state.pipelines_known + state.pipelines_failed + state.pipelines_skipped;
+	backlog.pipelines_done   = state.PipelinesDone();
 	if (detailed) backlog.pipelines_done += state.compute + state.compute_cached + state.compute_failed;
 	backlog.threads          = static_cast<uint32_t>(state.threads.size());
 	backlog.module_seconds   = state.module_time.Get();
@@ -4614,9 +4776,9 @@ bool PipelineCache::WaitForManifestCompletion(std::chrono::milliseconds timeout)
 		                      state.module_jobs.empty() && state.pipeline_jobs.empty() &&
 		                      state.large_compute.empty() && m_restore_jobs.empty() && state.compile_queue.Empty() &&
 		                      state.running == 0 &&
-		                      state.built + state.found + state.failed + state.generic_refused ==
+		                      state.ModulesDone() ==
 		                          state.warm_modules.size() &&
-		                      state.pipelines + state.pipelines_known + state.pipelines_failed + state.pipelines_skipped ==
+		                      state.PipelinesDone() ==
 		                          state.warm_pipelines.size() + state.restored_graphics &&
 		                      std::ranges::all_of(state.missing_code, [](uint8_t missing) { return missing == 0; });
 		if (complete) {
@@ -4651,8 +4813,8 @@ void PipelineCache::ManifestProgress(bool force) {
 	if (!idle && !force) {
 		ManifestLog("Pipeline manifest: {}/{} modules, {}/{} pipelines ({} modules wait for "
 		            "their shaders) at {:.1f} s",
-		            state.built + state.found + state.failed + state.generic_refused, modules,
-		            state.pipelines + state.pipelines_known + state.pipelines_failed + state.pipelines_skipped, pipelines,
+		            state.ModulesDone(), modules,
+		            state.PipelinesDone(), pipelines,
 		            waiting, Seconds(now - state.start));
 		return;
 	}

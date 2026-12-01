@@ -1,6 +1,7 @@
 #include "common/emulatorConfig.h"
 #include "common/fallback.h"
 #include "common/logging/log.h"
+#include "graphics/host_gpu/renderer/pipeline/manifestStartup.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreFormat.h"
@@ -365,9 +366,9 @@ int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_byt
 		std::fprintf(stderr, "dry-run: cannot decode reference shader store %s\n", argv[4]);
 		return 3;
 	}
-	PipelineManifest manifest;
+	PipelineManifest recorded;
 	uint32_t skipped = 0;
-	if (code.empty() || !LoadManifest(manifest_bytes, manifest, &skipped) || manifest.modules.empty()) {
+	if (code.empty() || !LoadManifest(manifest_bytes, recorded, &skipped) || recorded.modules.empty()) {
 		std::fprintf(stderr, "dry-run: cannot read the manifest or code store\n");
 		return 3;
 	}
@@ -379,28 +380,73 @@ int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_byt
 	IR::SetComputeIndirectFloors(256, 8);
 	IR::SetRuntimeImageTableLimit(settings.table_limit);
 	Translator translator {code, host, settings};
-	for (auto& recipe: manifest.modules) {
+	for (auto& recipe: recorded.modules) {
 		host.Apply(recipe);
 		translator.Observe(recipe);
 	}
+	const auto recorded_modules = recorded.modules.size();
+	PipelineManifest manifest;
+	std::vector<uint32_t> generic_of;
+	{
+		std::unordered_map<uint64_t, uint32_t> module_index, pipeline_index;
+		std::unordered_set<uint32_t> mixed_float_modes;
+		std::vector<uint32_t> exact, generic;
+		MergeLoadedManifest(manifest, module_index, pipeline_index, mixed_float_modes, recorded, true, {}, &exact,
+		                    &generic);
+		generic_of.assign(manifest.modules.size(), ManifestNoStage);
+		for (size_t i = 0; i < exact.size(); ++i)
+			if (generic[i] != exact[i] && ManifestServedByGenericForm(manifest.modules[exact[i]]))
+				generic_of[exact[i]] = generic[i];
+	}
 	std::printf("dry-run: build=%016llx reference=%016llx manifest_modules=%zu stored_modules=%zu skipped_records=%u\n",
 	            static_cast<unsigned long long>(KYTY_SHADER_STORE_STAMP), static_cast<unsigned long long>(host.stamp),
-	            manifest.modules.size(), reference.size(), skipped);
+	            recorded_modules, reference.size(), skipped);
 	std::fflush(stdout);
 	std::vector<Output> results(manifest.modules.size());
-	std::atomic<size_t> next {0};
-	std::vector<std::jthread> workers;
-	for (uint32_t n = 0; n < settings.threads; ++n) {
-		workers.emplace_back([&] {
-			for (;;) {
-				const auto index = next.fetch_add(1, std::memory_order_relaxed);
-				if (index >= results.size()) return;
-				results[index] = translator.Run(manifest.modules[index]);
-			}
-		});
+	std::vector<uint8_t> translated(manifest.modules.size(), 0);
+	const auto translate = [&](const std::vector<uint32_t>& indices) {
+		std::atomic<size_t> next {0};
+		std::vector<std::jthread> workers;
+		for (uint32_t n = 0; n < settings.threads; ++n) {
+			workers.emplace_back([&] {
+				for (;;) {
+					const auto at = next.fetch_add(1, std::memory_order_relaxed);
+					if (at >= indices.size()) return;
+					results[indices[at]] = translator.Run(manifest.modules[indices[at]]);
+				}
+			});
+		}
+		workers.clear();
+		for (const auto index: indices) translated[index] = 1;
+	};
+	std::vector<uint32_t> first;
+	for (uint32_t i = 0; i < manifest.modules.size(); ++i)
+		if (generic_of[i] == ManifestNoStage) first.push_back(i);
+	translate(first);
+	std::unordered_set<uint64_t> pipeline_ids;
+	for (const auto& pipeline: manifest.pipelines) pipeline_ids.insert(ManifestPipelineIdentity(pipeline));
+	const auto accepted = [&](uint32_t generic) { return static_cast<bool>(results[generic].code); };
+	std::vector<uint8_t> superseded(manifest.pipelines.size(), 0);
+	std::vector<uint8_t> wanted(manifest.modules.size(), 0);
+	for (size_t i = 0; i < manifest.pipelines.size(); ++i) {
+		const auto& pipeline = manifest.pipelines[i];
+		const auto prepared = [&](const std::array<uint32_t, 4>& stages) {
+			auto upgraded = pipeline;
+			upgraded.stages = stages;
+			return pipeline_ids.contains(ManifestPipelineIdentity(upgraded));
+		};
+		superseded[i] = ExactStagesSuperseded(pipeline.stages, generic_of, accepted, prepared);
+		if (superseded[i]) continue;
+		for (const auto stage: pipeline.stages)
+			if (stage != ManifestNoStage) wanted[stage] = 1;
 	}
-	workers.clear();
+	std::vector<uint32_t> second;
+	for (uint32_t i = 0; i < manifest.modules.size(); ++i)
+		if (generic_of[i] != ManifestNoStage && (wanted[i] || !accepted(generic_of[i]))) second.push_back(i);
+	translate(second);
 	Config::Shutdown();
+	const auto superseded_modules = static_cast<uint32_t>(std::ranges::count(translated, uint8_t {0}));
+	const auto superseded_pipelines = static_cast<uint32_t>(std::ranges::count(superseded, uint8_t {1}));
 
 	const auto changed = [&](const ManifestModule& recipe, CodeDigest digest) {
 		return digest && !reference.contains({recipe.stage, recipe.ProgramHash(), digest});
@@ -412,6 +458,7 @@ int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_byt
 	std::map<std::string, uint32_t> refusals;
 	uint32_t unchanged = 0, changed_modules = 0, failed = 0, generic_refused = 0, partial = 0;
 	for (size_t i = 0; i < results.size(); ++i) {
+		if (!translated[i]) continue;
 		const auto& recipe = manifest.modules[i];
 		const auto& out = results[i];
 		if (!out.refusal.empty()) ++refusals[out.refusal];
@@ -431,7 +478,9 @@ int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_byt
 		count(out.guest, out.guest_variant);
 	}
 	uint32_t blocked_graphics = 0;
-	for (const auto& pipeline: manifest.pipelines) {
+	for (size_t i = 0; i < manifest.pipelines.size(); ++i) {
+		if (superseded[i]) continue;
+		const auto& pipeline = manifest.pipelines[i];
 		HistoryKey key;
 		auto pipeline_key = pipeline.key;
 		pipeline_key.stage_ids = {};
@@ -455,6 +504,8 @@ int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_byt
 	std::printf("changed_modules=%u unchanged_modules=%u generic_refused=%u failed_modules=%u "
 	            "partial_modules=%u blocked_graphics=%u\n",
 	            changed_modules, unchanged, generic_refused, failed, partial, blocked_graphics);
+	std::printf("generic_forms=%zu exact_superseded_modules=%u exact_superseded_pipelines=%u\n",
+	            manifest.modules.size() - recorded_modules, superseded_modules, superseded_pipelines);
 	for (const auto& [reason, count]: refusals) std::printf("refused=%s count=%u\n", reason.c_str(), count);
 	compute.Print("compute");
 	graphics.Print("graphics");

@@ -410,7 +410,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	}
 	(*memory)->draw    = m_draw;
 	const auto profile = Profile(request.table ? TableProfile(*request.root) : IR::ImageHeapResource(*request.root, 0u),
-	                             request.table, request.bounded);
+	                             request.table, request.bounded, !request.table && !request.fixed_kinds.empty());
 	const auto bytes   = (*memory)->size;
 	const auto probes  = Probes(size, request.first, request.step);
 	const auto limit   = request.count < probes ? request.count : UINT64_MAX;
@@ -512,17 +512,24 @@ uint32_t ImageHeap::KeyProfileFor(uint32_t profile, const Slots::KeyWordArray& w
 	return keys.base;
 }
 
-uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table, bool bounded) {
+uint32_t ImageHeap::Profile(const IR::ImageResource& root, bool table, bool bounded, bool fixed) {
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) {
-		if (m_table_profiles[profile] == table && m_bounded_profiles[profile] == bounded && m_profiles[profile] == root) {
+		if (m_table_profiles[profile] == table && m_bounded_profiles[profile] == bounded &&
+		    m_fixed_profiles[profile] == fixed && m_profiles[profile] == root) {
 			return profile;
 		}
 	}
 	m_profiles.push_back(root);
 	m_table_profiles.push_back(table);
 	m_bounded_profiles.push_back(bounded);
+	m_fixed_profiles.push_back(fixed);
 	const auto profile = static_cast<uint32_t>(m_profiles.size() - 1u);
 	m_key_profiles.push_back({.base = profile, .skip_degamma = profile, .depth_compare = profile});
+	if (fixed) {
+		const auto shared       = Profile(root, table, bounded, false);
+		m_key_profiles[profile] = m_key_profiles[shared];
+		return profile;
+	}
 	const auto base_root = ResolutionProfile(root, false, false);
 	const auto base      = (!table && !bounded && base_root == root) ? profile : Profile(base_root, false, false);
 	uint32_t   skip_degamma = base;
@@ -621,7 +628,9 @@ ImageHeap::Refusal ImageHeap::AdmitKey(Shape& shape, const Slots::KeyWordArray& 
 	if (known != nullptr && (known->flags & Slots::NegativeFlag) != 0u) return unreadable;
 	auto value = key.value;
 	kind = known != nullptr ? known->value >> Slots::KindShift
-	       : table ? IR::ImageTableHeapKind(profile, value) : IR::ImageHeapKind(profile, value);
+	       : table         ? IR::ImageTableHeapKind(profile, value)
+	       : shape.fixed   ? (dropped ? 0u : IR::ComputeHeapKind(profile, value))
+	                       : IR::ImageHeapKind(profile, value);
 	if (known != nullptr && kind != 0u) {
 		const auto armed = std::ranges::find(shape.kind_keys, kind);
 		if (armed != shape.kind_keys.end() &&
@@ -899,7 +908,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		}
 	}
 	const auto profile = Profile(table != nullptr ? TableProfile(*list.root) : IR::ImageHeapResource(*list.root, 0u),
-	                             table != nullptr);
+	                             table != nullptr, false, table == nullptr && !list.fixed_kinds.empty());
 	auto&      shape   = ListShape(profile, table != nullptr ? std::span<const uint32_t> {} : list.fixed_kinds);
 	if (shape.fixed && !std::ranges::equal(shape.kind_keys, list.fixed_kinds)) return false;
 	const ListKey key {list.owner, list.resource};
@@ -915,6 +924,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 	for (size_t index = 0; index < count; ++index) {
 		auto       value = table != nullptr ? table->slots[table->mapping[index + 1u]] : list.values[index];
 		const auto kind  = table != nullptr ? IR::ImageTableHeapKind(m_profiles[profile], value)
+		                   : shape.fixed    ? IR::ComputeHeapKind(m_profiles[profile], value)
 		                                    : IR::ImageHeapKind(m_profiles[profile], value);
 		if (kind == 0u || (shape.fixed && std::ranges::find(shape.kind_keys, kind) == shape.kind_keys.end())) continue;
 		const Key element_key {.value = value, .profile = KeyProfileFor(profile, value.dwords)};
@@ -927,7 +937,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 			}
 		}
 		const auto element = InternList(shape, kind, element_key);
-		if (table != nullptr && element == 0u) {
+		if ((table != nullptr || shape.fixed) && element == 0u) {
 			complete = false;
 			break;
 		}
@@ -1249,7 +1259,9 @@ bool ImageHeap::FitsFreeSlots(View& view) {
 			const Key wanted {.value = {.dwords = key, .dword_count = 8u}, .profile = KeyProfileFor(shape.profile, key)};
 			if (m_index.contains(wanted)) continue;
 			auto       value = wanted.value;
-			const auto kind  = table ? IR::ImageTableHeapKind(profile, value) : IR::ImageHeapKind(profile, value);
+			const auto kind  = table         ? IR::ImageTableHeapKind(profile, value)
+			                   : shape.fixed ? IR::ComputeHeapKind(profile, value)
+			                                 : IR::ImageHeapKind(profile, value);
 			if (kind != 0u) m_absent.push_back(key);
 		}
 	}

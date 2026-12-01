@@ -946,8 +946,12 @@ void SpeculationCoveredByRequestedLibraries() {
             "libraries of another rasterization covered a speculation");
     auto sampled = speculative;
     sampled.static_params.samples = 4;
-    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
-            "libraries of another sample count covered a speculation");
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
+            "libraries of another sample count did not cover a speculation that does not shade each sample");
+    auto shaded = sampled;
+    shaded.static_params.sample_shading_enable = true;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, shaded, stages, nullptr),
+            "libraries without sample shading covered a speculation that shades each sample");
 }
 
 
@@ -973,8 +977,10 @@ void RecordedGenericPipelinesServeNewOutputStates() {
             "a mixed recorded pipeline did not ask for its libraries");
     Require(!RecordedLibrariesWanted({nullptr, nullptr, nullptr, &pixel}),
             "a recorded pipeline without a vertex stage asked for libraries it cannot link");
-    Require(!RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, nullptr}),
-            "a recorded pipeline without a pixel stage asked for libraries it cannot link");
+    Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, nullptr}),
+            "a generic recorded pipeline without a pixel stage did not ask for its pre-rasterization library");
+    Require(!RecordedLibrariesWanted({&vertex, nullptr, nullptr, nullptr}),
+            "an exact recorded pipeline without a pixel stage asked for libraries ahead");
 
     const std::array<const ShaderModule*, 4> stages {&generic_vertex, nullptr, nullptr, &pixel};
     HW::Context context;
@@ -1011,8 +1017,13 @@ void RecordedGenericPipelinesServeNewOutputStates() {
             "the recorded libraries served another rasterization");
     auto sampled = recorded;
     sampled.static_params.samples = 4;
-    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
-            "the recorded libraries served another sample count");
+    sampled.static_params.alpha_to_coverage_enable = true;
+    Require(LibraryStateRequested(pre_rasterization, fragment_shader, sampled, stages, nullptr),
+            "the recorded libraries did not serve another sample count and alpha to coverage without sample shading");
+    auto shaded = sampled;
+    shaded.static_params.sample_shading_enable = true;
+    Require(!LibraryStateRequested(pre_rasterization, fragment_shader, shaded, stages, nullptr),
+            "the recorded libraries served a draw that shades each sample");
     auto other_pixel = recorded;
     other_pixel.stage_ids[3] = 4;
     Require(!LibraryStateRequested(pre_rasterization, fragment_shader, other_pixel,
@@ -1076,18 +1087,21 @@ void LibraryLayoutKeysFollowTheirOwnStage() {
 }
 
 void StageLibraryStatesFollowTheRecordedPipelines() {
-    const auto recorded = [](bool clip, vk::PolygonMode polygon, uint32_t samples, bool coverage) {
+    const auto recorded = [](bool clip, vk::PolygonMode polygon, uint32_t samples, bool coverage,
+                             bool shading = false) {
         GraphicsPipelineKey key {};
         key.static_params.depth_clip_enable        = clip;
         key.static_params.polygon_mode             = polygon;
         key.static_params.samples                  = samples;
         key.static_params.alpha_to_coverage_enable = coverage;
+        key.static_params.sample_shading_enable    = shading;
         return key;
     };
     std::vector<GraphicsPipelineKey> keys;
     for (int i = 0; i < 700; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 1, false));
     for (int i = 0; i < 200; i++) keys.push_back(recorded(false, vk::PolygonMode::eFill, 1, false));
-    for (int i = 0; i < 80; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true));
+    for (int i = 0; i < 80; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true, true));
+    for (int i = 0; i < 60; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 4, true));
     keys.push_back(recorded(false, vk::PolygonMode::eLine, 1, true));
     keys.push_back(recorded(true, vk::PolygonMode::ePoint, 1, false));
     const auto states = ChooseStageLibraryStates(keys);
@@ -1102,8 +1116,9 @@ void StageLibraryStatesFollowTheRecordedPipelines() {
     Require(states.fragment.size() == 2, "the fragment states over the share were not kept");
     Require(states.fragment[0].static_params.samples == 1 && !states.fragment[0].static_params.alpha_to_coverage_enable,
             "the most recorded fragment state is not first");
-    Require(states.fragment[1].static_params.samples == 4 && states.fragment[1].static_params.alpha_to_coverage_enable,
-            "the second fragment state is not the second most recorded");
+    const auto& second = states.fragment[1].static_params;
+    Require(second.samples == 4 && second.alpha_to_coverage_enable && second.sample_shading_enable,
+            "the second fragment state is not the second most recorded one that changes the fragment shader library");
     const auto rare = ChooseStageLibraryStates(std::vector<GraphicsPipelineKey>(
         {recorded(true, vk::PolygonMode::eFill, 1, false), recorded(true, vk::PolygonMode::eFill, 1, false)}));
     Require(rare.pre_rasterization.size() == 1 && rare.fragment.size() == 1, "a single recorded state was not kept alone");

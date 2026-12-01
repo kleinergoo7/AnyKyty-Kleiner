@@ -1095,6 +1095,10 @@ if(NOT ANYPS5_KYTY_DLL)
     set_tests_properties(kyty_shim_image_heap_fixed_arms PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_fixed_arms: ok"
             FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_reuse_in_flight COMMAND kyty_shim_image_heap_reads_tests reuse)
+    set_tests_properties(kyty_shim_image_heap_reuse_in_flight PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_reuse_in_flight: ok"
+            FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_image_heap_format_reads COMMAND kyty_shim_image_heap_reads_tests formats)
     set_tests_properties(kyty_shim_image_heap_format_reads PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_format_reads: ok"
@@ -1322,6 +1326,21 @@ if(WIN32)
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
 endif()
 
+add_test_executable(kyty_shim_generic_graphics_recorded_exact_tests ${CMAKE_CURRENT_SOURCE_DIR}/GenericGraphicsRecordedExact.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_generic_graphics_recorded_exact_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_generic_graphics_recorded_exact_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_generic_graphics_recorded_exact_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_generic_graphics_recorded_exact_tests)
+add_dependencies(kyty_shim_generic_graphics_recorded_exact_tests agc_frame_replay)
+add_test(NAME kyty_shim_generic_graphics_recorded_exact COMMAND kyty_shim_generic_graphics_recorded_exact_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_generic_graphics_recorded_exact PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_generic_graphics_recorded_exact: ok")
+if(WIN32)
+    set_property(TEST kyty_shim_generic_graphics_recorded_exact APPEND PROPERTY
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+endif()
+
 add_test_executable(kyty_shim_generic_graphics_formatted_tests ${CMAKE_CURRENT_SOURCE_DIR}/GenericGraphicsFormatted.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_generic_graphics_formatted_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_include_directories(kyty_shim_generic_graphics_formatted_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include
@@ -1512,6 +1531,10 @@ if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
             $<TARGET_FILE:agc_frame_replay> --warmup-release)
     set_tests_properties(kyty_shim_warmup_release PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_warmup_release: ok")
+    add_test(NAME kyty_shim_compute_heap_images COMMAND kyty_shim_generic_compute_replay_tests
+            $<TARGET_FILE:agc_frame_replay> --heap-images)
+    set_tests_properties(kyty_shim_compute_heap_images PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_compute_heap_images: ok")
 endif()
 add_test_executable(kyty_shim_call_program_replay_tests ${CMAKE_CURRENT_SOURCE_DIR}/CallProgramReplay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)

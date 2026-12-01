@@ -157,7 +157,7 @@ void PipelineLibraries::Stop() {
 }
 
 bool PipelineLibraries::Eligible(const Stages& stages) {
-	return stages[0] != nullptr && stages[3] != nullptr;
+	return stages[0] != nullptr;
 }
 
 bool PipelineLibraries::SpeculationCovered(const GraphicsPipelineKey& key, const Stages& stages, bool native,

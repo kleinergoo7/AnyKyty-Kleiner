@@ -342,7 +342,7 @@ private:
 	[[nodiscard]] static ShaderRecompiler::IR::ImageResource TableProfile(
 	    const ShaderRecompiler::IR::ImageResource& root);
 	[[nodiscard]] uint32_t KeyProfileFor(uint32_t profile, const ImageHeapSlots::KeyWordArray& words) const;
-	uint32_t Profile(const ShaderRecompiler::IR::ImageResource& root, bool table, bool bounded = false);
+	uint32_t Profile(const ShaderRecompiler::IR::ImageResource& root, bool table, bool bounded = false, bool fixed = false);
 	Shape&   FindShape(uint64_t step, uint64_t first, uint32_t profile, std::span<const uint32_t> fixed = {});
 	Shape&   ListShape(uint32_t profile, std::span<const uint32_t> fixed = {});
 	void     Discover(View& view);
@@ -459,6 +459,7 @@ private:
 	std::vector<ShaderRecompiler::IR::ImageResource>                    m_profiles;
 	std::vector<bool>                                                   m_table_profiles;
 	std::vector<bool>                                                   m_bounded_profiles;
+	std::vector<bool>                                                   m_fixed_profiles;
 	std::vector<KeyProfiles>                                            m_key_profiles;
 	std::vector<Element>                                                m_elements;
 	std::vector<std::vector<Use>>                                       m_uses;
