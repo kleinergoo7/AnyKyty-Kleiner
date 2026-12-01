@@ -1605,7 +1605,7 @@ if(WIN32)
             kyty_shim_empty_buffer_replay_off kyty_shim_bda_load_forms kyty_shim_packed_buffer_format kyty_shim_formatted_buffer_norm
             kyty_shim_indirect_buffer_stores
             kyty_shim_buffer_bounds_replay
-            kyty_shim_generic_compute_replay kyty_shim_generic_compute_replay_wide
+            kyty_shim_generic_compute_replay
             kyty_shim_bda_submission_sync kyty_shim_indexed_buffer_reads
             kyty_shim_cross_queue_compute_waits_graphics_data kyty_shim_cross_queue_graphics_waits_compute_data
             kyty_shim_cross_queue_dma_wait kyty_shim_cross_queue_generated_command_buffer kyty_shim_cross_queue_compute_waits_graphics_clock

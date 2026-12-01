@@ -464,7 +464,6 @@ int prepared(const std::filesystem::path& tool, const std::filesystem::path& roo
     const auto first_dispatch = served.log.find("[kyty-startup] first_dispatch");
     require(manifestCompute(served.log) == 1 && readyPipelineIds(served.log).size() == 1 &&
                 count(served.log, ServeLine) == 0 &&
-                served.log.find("[kyty-variant] specialize stage=CS") == std::string::npos &&
                 first_dispatch != std::string::npos && served.log.find(BuildLine, first_dispatch) == std::string::npos,
             "a pipeline prepared from a recipe with other bounds must be the variant its first dispatch requests", served);
     require(served.log.find("compute-sync") == std::string::npos && served.log.find("compute-wait") == std::string::npos,

@@ -5531,25 +5531,6 @@ bool ComputeFallbackFirst(const ResourcePlan& program, const ResourceSpecializat
 	});
 }
 
-bool FallbackRoomExceeded(const ResourcePlan& program, const ResourceSpecialization& fallback,
-                          const ResourceSpecialization& natural) {
-	const auto roots    = std::min({program.info.images.size(), fallback.images.size(), natural.images.size()});
-	const auto children = [&](const ResourceSpecialization& shape, uint32_t root) {
-		const auto first = std::min(shape.images.size(), program.info.images.size());
-		return std::ranges::count(std::span(shape.images).subspan(first), root, &ResourceSpecialization::Image::indirect_root);
-	};
-	for (uint32_t root = 0; root < roots; ++root) {
-		const auto& live   = natural.images[root];
-		const auto& served = fallback.images[root];
-		if (served.table_capacity != 0u && live.table_capacity > served.table_capacity) return true;
-		const bool live_slots   = live.indirect_root == root && !live.heap && live.table_capacity == 0u;
-		const bool served_slots = served.indirect_root == root && !served.heap && served.table_capacity == 0u &&
-		                          served.indirect_mapping_offset != RuntimeImageBank;
-		if (live_slots && served_slots && children(natural, root) > children(fallback, root)) return true;
-	}
-	return false;
-}
-
 bool NeedsComputeFallback(const ResourcePlan& program, const ResourceSpecialization& specialization) {
 	if (ComputeFallbackFirst(program, specialization)) return true;
 	for (uint32_t i = 0; i < specialization.images.size(); ++i)

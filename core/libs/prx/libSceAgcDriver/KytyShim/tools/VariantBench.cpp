@@ -942,7 +942,6 @@ struct Tally {
 	std::map<std::string, int> left_out_waits;
 	std::set<uint64_t>         unbenched_programs;
 	int                        fallbacks  = 0;
-	int                        rebuilt_fallbacks = 0;
 	int                        served_by_fallback = 0;
 	uint64_t                   table_serves = 0, table_descriptors = 0, table_descriptors_max = 0;
 	int                        variants   = 0;
@@ -974,7 +973,6 @@ struct Tally {
 		for (const auto& [kind, count]: other.left_out_waits) left_out_waits[kind] += count;
 		unbenched_programs.insert(other.unbenched_programs.begin(), other.unbenched_programs.end());
 		fallbacks += other.fallbacks;
-		rebuilt_fallbacks += other.rebuilt_fallbacks;
 		served_by_fallback += other.served_by_fallback;
 		table_serves += other.table_serves;
 		table_descriptors += other.table_descriptors;
@@ -1535,7 +1533,6 @@ struct Bench {
 	bool                                                         leave_one_out     = false;
 	const std::map<uint64_t, std::vector<Spec>>*                 shared_recipes    = nullptr;
 	bool                                                         fresh_fallback    = false;
-	bool                                                         keep_first_fallback = false;
 
 	bool IsShared(uint64_t program, const Spec& spec) const {
 		if (shared_recipes == nullptr) return true;
@@ -1936,21 +1933,6 @@ struct Bench {
 				for (uint32_t scenario = 0; scenario < 3; ++scenario) {
 					const auto verdict = Serve(plan, scenario == 0 ? ready : with_fallback, scenario == 0 ? SIZE_MAX : fallback,
 					                           scenario == 1, calls, realized);
-					if (scenario == 1 && fresh_fallback && !keep_first_fallback && verdict.kind == "ATTENTE" && fallback != SIZE_MAX &&
-					    IR::FallbackRoomExceeded(plan, with_fallback[fallback], realized.natural)) {
-						std::vector<const Spec*> recorded;
-						for (const auto& spec: ready) recorded.push_back(&spec);
-						recorded.push_back(&realized.natural);
-						IR::ResourceSnapshot rebuilt_snapshot;
-						Spec                 rebuilt;
-						t_guest          = &realized.dispatch.guest;
-						const bool built = IR::MaterializeFallbackResources(plan, realized.runtime, rebuilt_snapshot, rebuilt, recorded);
-						t_guest          = nullptr;
-						if (built) {
-							with_fallback[fallback] = std::move(rebuilt);
-							tally.rebuilt_fallbacks++;
-						}
-					}
 					tally.verdicts[scenario][verdict.kind]++;
 					if (scenario == 1 && verdict.table_descriptors != 0u) {
 						tally.table_serves++;
@@ -2182,7 +2164,6 @@ int main(int argc, char** argv) {
 	bool        gate_seen     = false;
 	bool        leave_one_out = false;
 	bool        fresh_fallback = false;
-	bool        keep_first_fallback = false;
 	std::string against;
 	uint32_t    gate_scenario = 1;
 	std::string baseline;
@@ -2203,7 +2184,6 @@ int main(int argc, char** argv) {
 		else if (arg == "--gate-seen") gate_seen = true;
 		else if (arg == "--leave-one-out") leave_one_out = true;
 		else if (arg == "--fresh-fallback") fresh_fallback = true;
-		else if (arg == "--keep-first-fallback") keep_first_fallback = true;
 		else if (arg == "--runtime-tables") IR::SetRuntimeImageTableLimit(RuntimeTableDescriptors);
 		else if (arg == "--heap-candidates" && i + 1 < argc) g_heap_candidates = static_cast<uint32_t>(std::stoul(argv[++i]));
 		else if (arg == "--against" && i + 1 < argc) against = argv[++i];
@@ -2275,7 +2255,7 @@ int main(int argc, char** argv) {
 	                             .serve = serve || !rebuild.empty() || !spirv.empty(), .rebuild = !rebuild.empty(),
 	                             .vary = serve, .spirv_dir = spirv, .bases_per_program = bases,
 	                             .leave_one_out = leave_one_out, .shared_recipes = against.empty() ? nullptr : &shared,
-	                             .fresh_fallback = fresh_fallback, .keep_first_fallback = keep_first_fallback};
+	                             .fresh_fallback = fresh_fallback};
 	std::atomic<size_t>   next {0};
 	std::vector<Tally>    tallies(std::max(threads, 1u));
 	std::vector<std::thread> workers;
@@ -2409,7 +2389,6 @@ int main(int argc, char** argv) {
 		unknown("truncated", static_cast<int>(total.truncated), "mutation beyond the per-program limit", {});
 	}
 	std::printf("unbenched programs count %d waits each, %d in all\n", per_program, total.unbenched * per_program);
-	if (fresh_fallback) std::printf("fallbacks rebuilt when a dispatch exceeded their room: %d\n", total.rebuilt_fallbacks);
 	if (total.table_serves != 0u) {
 		std::printf("scenario 1: %llu dispatches served by a fallback with image tables write %.0f table descriptors each on "
 		            "average, %llu at most\n",
