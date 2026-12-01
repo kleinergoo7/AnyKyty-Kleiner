@@ -1130,9 +1130,9 @@ void StageLibraryStatesFollowTheRecordedPipelines() {
         return key;
     };
     std::vector<GraphicsPipelineKey> keys;
-    for (int i = 0; i < 70; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 1, false));
-    for (int i = 0; i < 20; i++) keys.push_back(recorded(false, vk::PolygonMode::eFill, 1, false));
-    for (int i = 0; i < 8; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true));
+    for (int i = 0; i < 700; i++) keys.push_back(recorded(true, vk::PolygonMode::eFill, 1, false));
+    for (int i = 0; i < 200; i++) keys.push_back(recorded(false, vk::PolygonMode::eFill, 1, false));
+    for (int i = 0; i < 80; i++) keys.push_back(recorded(true, vk::PolygonMode::eLine, 4, true));
     keys.push_back(recorded(false, vk::PolygonMode::eLine, 1, true));
     keys.push_back(recorded(true, vk::PolygonMode::ePoint, 1, false));
     const auto states = ChooseStageLibraryStates(keys);
