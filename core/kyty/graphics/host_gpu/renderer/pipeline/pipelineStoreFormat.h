@@ -29,9 +29,6 @@ struct Key {
 	std::vector<uint32_t> static_state;
 };
 
-[[nodiscard]] bool EncodeTableModuleRecord(const ShaderProgramKey& key, uint32_t cursor,
-                                           const ShaderModule& module, const std::vector<uint32_t>& spirv,
-                                           const std::vector<uint32_t>& plain_spirv, std::vector<uint8_t>& record);
 [[nodiscard]] bool DecodeTableModuleRecord(ShaderRecompiler::IR::Reader& reader, ShaderProgramKey& key,
                                            uint32_t& cursor, ShaderModule& module, std::vector<uint32_t>& spirv,
                                            std::vector<uint32_t>& plain_spirv);

@@ -165,7 +165,6 @@ set(kytyPipelineDir "${KYTY_DIR}/graphics/host_gpu/renderer/pipeline")
 set(kytyStorePipelineSources
     pipelineLinkedStore.h
     pipelineProgramHash.cpp
-    pipelineSerialization.cpp
     pipelineShaderModule.cpp
     pipelineShaderOptions.h
     pipelineStoreFormat.h

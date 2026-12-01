@@ -1164,6 +1164,160 @@ void StageLibraryStatesFollowTheRecordedPipelines() {
             "without recorded pipelines the default state is not prepared");
 }
 
+void StoreCodecRoundTrips() {
+    uint64_t stamp = 0;
+    const std::array<uint8_t, 8> stamp_bytes {0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u};
+    Require(ReadStoreHeaderStamp(stamp_bytes, stamp) && stamp == 0x8877665544332211ull,
+            "ReadStoreHeaderStamp did not decode the header stamp");
+    Require(!ReadStoreHeaderStamp(std::span(stamp_bytes).first(7), stamp),
+            "ReadStoreHeaderStamp accepted a truncated header");
+
+    uint64_t                         header_stamp = 0x123456789abcdef0ull;
+    uint32_t                         header_limit = 65536u;
+    uint32_t                         header_sg = 32u;
+    uint32_t                         header_csg = 64u;
+    Writer                           stored_header_writer;
+    ShaderRecompiler::Spirv::Profile stored_profile {};
+    ShaderStoreFormat::IoStoreHeader(stored_header_writer, header_stamp, stored_profile, header_limit, header_sg,
+                                     header_csg);
+    Writer                           expected_header_writer;
+    ShaderRecompiler::Spirv::Profile expected_profile {};
+    expected_profile.ray_query     = true;
+    expected_profile.float_min_max = ShaderRecompiler::Spirv::FloatMinMax::Exact;
+    ShaderStoreFormat::IoStoreHeader(expected_header_writer, header_stamp, expected_profile, header_limit, header_sg,
+                                     header_csg);
+    std::string header_diff;
+    Require(FormatStoreHeaderDiff(stored_header_writer.bytes, expected_header_writer.bytes, header_diff) &&
+                header_diff.find("ray_query (false -> true)") != std::string::npos &&
+                header_diff.find("float_min_max (0 -> 2)") != std::string::npos,
+            "FormatStoreHeaderDiff did not report expected differences");
+
+    const std::vector<uint32_t> spirv {0x07230203u, 0x00010300u, 0u, 1u, 0u};
+    const std::vector<uint32_t> plain {0x07230203u, 0x00010300u, 0u, 2u, 0u};
+
+    ResourcePlan plan;
+    Fill(plan, Value(5u));
+    ShaderModule mod;
+    mod.id = 0x101u;
+    mod.info.stage = ShaderType::Pixel;
+    mod.info.shader_hash = 0x998877u;
+    std::vector<uint8_t> mod_record;
+    Require(EncodeModuleRecord(ShaderType::Pixel, 0x998877u, 3u, {10u, 20u}, plan, mod, spirv, plain, mod_record),
+            "could not encode module record for StoreCodecRoundTrips");
+
+    std::vector<uint8_t> mod_raw_plan;
+    DecodedStoreRecord   mod_raw;
+    Require(DecodeStoreRawRecord(mod_record, mod_raw, &mod_raw_plan, false) &&
+                mod_raw.kind == StoreRecordKind::Module && !mod_raw_plan.empty() && !mod_raw.plan_loaded &&
+                mod_raw.spirv == spirv && mod_raw.plain_spirv == plain,
+            "DecodeStoreRawRecord did not decode module payload");
+
+    std::vector<uint8_t> meta_bytes;
+    Require(EncodeStoreModuleMeta(mod_raw.key, mod, mod_raw_plan, meta_bytes),
+            "EncodeStoreModuleMeta failed");
+    ShaderProgramKey meta_key;
+    ShaderModule     meta_mod;
+    ResourcePlan     meta_plan;
+    bool             meta_plan_loaded = false;
+    Require(DecodeStoreModuleMeta(meta_bytes, true, meta_key, meta_mod, meta_plan, meta_plan_loaded) &&
+                meta_plan_loaded && meta_key == mod_raw.key && meta_mod.id == mod.id,
+            "DecodeStoreModuleMeta round-trip mismatch");
+
+    const ShaderProgramKey tbl_key {ShaderType::Vertex, 0x445566u, 2u, {7u, TableShaderKeyMarker}};
+    const auto cursor = PushData::GraphicsStageCursor(ShaderType::Vertex);
+    ShaderModule tbl_mod;
+    tbl_mod.info.stage = ShaderType::Vertex;
+    tbl_mod.info.shader_hash = tbl_key.hash;
+    tbl_mod.info.table_mode = true;
+    tbl_mod.info.bindings.table_block_dwords = 2;
+    tbl_mod.info.bindings.push_data_start_dword =
+        PushData::StartFor(cursor, tbl_mod.info.bindings.ShaderDataDwords());
+    Writer tbl_identity;
+    IoAll(tbl_identity, tbl_key.stage, tbl_key.hash, tbl_key.user_data_count, tbl_key.static_state,
+          tbl_mod.info.bindings.push_data_start_dword, tbl_mod.specialization);
+    tbl_mod.id = XXH3_64bits(tbl_identity.bytes.data(), tbl_identity.bytes.size());
+    std::vector<uint8_t> tbl_record;
+    Require(EncodeTableModuleRecord(tbl_key, cursor, tbl_mod, spirv, {}, tbl_record),
+            "could not encode table module record for StoreCodecRoundTrips");
+
+    GraphicsPipelineKey gfx_key {};
+    gfx_key.stage_ids = {1u, 0u, 0u, 2u};
+    gfx_key.static_params.polygon_mode = vk::PolygonMode::eLine;
+    std::vector<uint8_t> gfx_record;
+    Require(EncodePipelineRecord(gfx_key, false, gfx_record), "could not encode graphics pipeline record");
+
+    GraphicsPipelineKey native_key {};
+    native_key.stage_ids = {11u, 0u, 0u, 22u};
+    native_key.static_params.samples = 4u;
+    std::vector<uint8_t> native_record;
+    Require(EncodePipelineRecord(native_key, true, native_record),
+            "could not encode native graphics pipeline record");
+
+    ShaderTessellationInputInfo tess_layout {};
+    tess_layout.input_control_points = 3u;
+    tess_layout.output_control_points = 4u;
+    tess_layout.ls_stride = 16u;
+    tess_layout.hs_stride = 12u;
+    tess_layout.merged_hull = 1u;
+    std::vector<uint8_t> tess_record;
+    Require(EncodeLayoutRecord(0xabcdu, tess_layout, tess_record), "could not encode tessellation layout record");
+
+    std::vector<uint8_t> stream;
+    for (const auto& rec : {mod_record, tbl_record, gfx_record, native_record, tess_record}) {
+        std::vector<uint8_t> framed;
+        uint64_t             checksum = 0;
+        Require(EncodeStoreFrame(rec, framed, &checksum) && checksum != 0, "EncodeStoreFrame failed");
+        stream.insert(stream.end(), framed.begin(), framed.end());
+    }
+
+    std::vector<DecodedStoreRecord> decoded_records;
+    std::span<const uint8_t> rest = stream;
+    while (!rest.empty()) {
+        std::span<const uint8_t> frame;
+        uint64_t                 next_checksum = 0;
+        Require(NextStoreFrame(rest, frame, &next_checksum), "NextStoreFrame failed on valid stream");
+        DecodedStoreRecord decoded;
+        Require(DecodeStoreRecord(frame, decoded) && decoded.checksum == next_checksum,
+                "DecodeStoreRecord failed on valid frame");
+        decoded_records.push_back(std::move(decoded));
+        rest = rest.subspan(frame.size());
+    }
+    Require(decoded_records.size() == 5, "unexpected record count decoded from stream");
+    Require(decoded_records[0].kind == StoreRecordKind::Module && decoded_records[0].plan_loaded &&
+                decoded_records[0].module.id == mod.id && decoded_records[0].spirv == spirv &&
+                decoded_records[0].plain_spirv == plain,
+            "module record round-trip mismatch");
+    Require(decoded_records[1].kind == StoreRecordKind::TableModule && decoded_records[1].table_cursor == cursor &&
+                decoded_records[1].key == tbl_key && decoded_records[1].spirv == spirv,
+            "table module record round-trip mismatch");
+    Require(decoded_records[2].kind == StoreRecordKind::GraphicsPipeline &&
+                decoded_records[2].pipeline == gfx_key,
+            "graphics pipeline record round-trip mismatch");
+    Require(decoded_records[3].kind == StoreRecordKind::NativeGraphicsPipeline &&
+                decoded_records[3].pipeline == native_key,
+            "native graphics pipeline record round-trip mismatch");
+    Require(decoded_records[4].kind == StoreRecordKind::TessellationLayout &&
+                decoded_records[4].layout_key == 0xabcdu &&
+                decoded_records[4].layout.input_control_points == tess_layout.input_control_points &&
+                decoded_records[4].layout.output_control_points == tess_layout.output_control_points &&
+                decoded_records[4].layout.ls_stride == tess_layout.ls_stride &&
+                decoded_records[4].layout.hs_stride == tess_layout.hs_stride &&
+                decoded_records[4].layout.merged_hull == tess_layout.merged_hull,
+            "tessellation layout record round-trip mismatch");
+
+    std::span<const uint8_t> first_frame;
+    Require(NextStoreFrame(stream, first_frame), "could not slice first frame");
+    std::vector<uint8_t> corrupted(first_frame.begin(), first_frame.end());
+    corrupted.back() ^= 0x5au;
+    DecodedStoreRecord bad_record;
+    Require(!DecodeStoreRecord(corrupted, bad_record), "DecodeStoreRecord accepted corrupted payload");
+    Require(!DecodeStoreRecord(std::span(first_frame).first(first_frame.size() - 1), bad_record),
+            "DecodeStoreRecord accepted truncated frame");
+    std::span<const uint8_t> truncated_out;
+    Require(!NextStoreFrame(std::span(first_frame).first(first_frame.size() - 1), truncated_out),
+            "NextStoreFrame accepted truncated frame");
+}
+
 int main() {
     StageLibraryStatesFollowTheRecordedPipelines();
     FragmentResourcesMoveToTheirOwnSet();
@@ -1187,6 +1341,7 @@ int main() {
     NativeGraphicsRequiresExactTableStages();
     StoredComputeModuleSelection();
     LinkedComputeStoreServesStoredLayout();
+    StoreCodecRoundTrips();
     std::puts("kyty_shim_shader_store_encode: ok");
     return 0;
 }
