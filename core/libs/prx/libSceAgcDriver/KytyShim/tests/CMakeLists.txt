@@ -1242,6 +1242,34 @@ if(WIN32)
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
 endif()
 
+add_test_executable(kyty_shim_generic_graphics_formats_tests ${CMAKE_CURRENT_SOURCE_DIR}/GenericGraphicsFormats.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
+target_include_directories(kyty_shim_generic_graphics_formats_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+target_link_libraries(kyty_shim_generic_graphics_formats_tests PRIVATE libzstd_static)
+set_target_properties(kyty_shim_generic_graphics_formats_tests PROPERTIES CXX_EXTENSIONS OFF)
+configure_host_test_executable(kyty_shim_generic_graphics_formats_tests)
+add_dependencies(kyty_shim_generic_graphics_formats_tests agc_frame_replay)
+add_test(NAME kyty_shim_generic_graphics_formats COMMAND kyty_shim_generic_graphics_formats_tests $<TARGET_FILE:agc_frame_replay>)
+set_tests_properties(kyty_shim_generic_graphics_formats PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_generic_graphics_formats: ok")
+if(WIN32)
+    set_property(TEST kyty_shim_generic_graphics_formats APPEND PROPERTY
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+endif()
+
+add_test_executable(kyty_shim_generic_graphics_formatted_tests ${CMAKE_CURRENT_SOURCE_DIR}/GenericGraphicsFormatted.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_generic_graphics_formatted_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_generic_graphics_formatted_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include
+        ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Headers/include)
+configure_host_test_executable(kyty_shim_generic_graphics_formatted_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_generic_graphics_formatted_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_generic_graphics_formatted_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_generic_graphics_formatted COMMAND kyty_shim_generic_graphics_formatted_tests)
+set_tests_properties(kyty_shim_generic_graphics_formatted PROPERTIES TIMEOUT 60
+        PASS_REGULAR_EXPRESSION "kyty_shim_generic_graphics_formatted: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_generic_graphics_selectors_tests ${CMAKE_CURRENT_SOURCE_DIR}/GenericGraphicsSelectors.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
 target_include_directories(kyty_shim_generic_graphics_selectors_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)

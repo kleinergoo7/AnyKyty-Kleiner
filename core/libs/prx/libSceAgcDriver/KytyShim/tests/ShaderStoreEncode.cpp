@@ -496,6 +496,60 @@ void GenericShapeRefusalsNameTheirReason() {
     buffer.written = true;
     Require(refusal(written) == "formatted_buffer_written", "a written formatted buffer was not named");
 
+    const auto direct_formatted = [&](bool written_buffer, bool atomic, bool typed) {
+        auto plan = graphics();
+        plan.stage = ShaderType::Pixel;
+        plan.descriptor_sources.emplace_back().dword_count = 4;
+        auto& resource = plan.info.buffers.emplace_back();
+        resource.source = 0;
+        resource.formatted = true;
+        resource.read = true;
+        resource.written = written_buffer;
+        resource.atomic = atomic;
+        plan.buffer_vector_access.assign(1, true);
+        auto& memory = plan.memory_info.emplace_back();
+        memory.kind = ResourceKind::Buffer;
+        memory.resource = 0;
+        memory.formatted = true;
+        memory.typed = typed;
+        memory.data_format = 4;
+        memory.number_format = 7;
+        return plan;
+    };
+    const auto live_shape = [](const ResourcePlan& plan, ResourceSpecialization& shape) {
+        constexpr auto live = RuntimeBufferAddressing | RuntimeBufferFormat;
+        return GenericGraphicsShape(plan, shape) && shape.buffers.size() == 1 &&
+               (shape.buffers[0].packed_stride & live) == live;
+    };
+    ResourceSpecialization live;
+    Require(live_shape(direct_formatted(true, false, false), live),
+            "a direct formatted buffer written through its live format was refused");
+    Require(live_shape(direct_formatted(false, false, false), live),
+            "a direct formatted buffer read through its live format was refused");
+    Require(refusal(direct_formatted(true, true, false)) == "formatted_buffer_atomic",
+            "an atomic formatted buffer was not named");
+    Require(refusal(direct_formatted(true, false, true)) == "formatted_buffer_written",
+            "a typed formatted write without a live format was not named");
+
+    const auto bind = [&](bool typed, uint64_t base, uint32_t records, uint32_t format) {
+        const auto plan = direct_formatted(false, false, typed);
+        ResourceSpecialization shape;
+        if (!GenericGraphicsShape(plan, shape)) return false;
+        ResourceSnapshot snapshot;
+        auto& value = snapshot.buffers.emplace_back();
+        value.dword_count = 4;
+        value.dwords[0] = static_cast<uint32_t>(base);
+        value.dwords[1] = static_cast<uint32_t>(base >> 32u) | (2u << 16u);
+        value.dwords[2] = records;
+        value.dwords[3] = 0xfacu | (format << 12u) | (1u << 24u);
+        return BindGenericGraphics(plan, snapshot, shape, shape);
+    };
+    Require(bind(false, 0x10002u, 4, 11), "a live 16-bit format two bytes into a word did not bind the generic form");
+    Require(!bind(false, 0x10000u, 4, 0), "a populated buffer with an unknown live format bound the generic form");
+    Require(bind(false, 0x10000u, 0, 0), "an empty buffer with an unknown live format did not bind the generic form");
+    Require(!bind(true, 0x10002u, 4, 20), "a typed formatted buffer two bytes into a word bound the generic form");
+    Require(bind(true, 0x10000u, 4, 20), "an aligned typed formatted buffer did not bind the generic form");
+
     auto compute = graphics();
     compute.stage = ShaderType::Compute;
     Require(refusal(compute) == "stage", "a compute stage was not named");

@@ -2925,10 +2925,16 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 	shape = {};
 	shape.buffers.resize(plan.info.buffers.size());
 	for (const auto& buffer: plan.info.buffers) {
-		if (buffer.formatted && (buffer.written || buffer.atomic)) return refuse("formatted_buffer_written");
+		if (buffer.formatted && buffer.atomic) return refuse("formatted_buffer_atomic");
 	}
 	ReadStridesAtRunTime(plan, shape);
 	ReadBufferAddressesAtRunTime(plan, shape);
+	for (uint32_t i = 0; i < plan.info.buffers.size(); ++i) {
+		constexpr auto live_format = RuntimeBufferAddressing | RuntimeBufferFormat;
+		if (plan.info.buffers[i].formatted && plan.info.buffers[i].written &&
+		    (shape.buffers[i].packed_stride & live_format) != live_format)
+			return refuse("formatted_buffer_written");
+	}
 	auto flattened = static_cast<uint32_t>(plan.srt_reads.size());
 	for (const auto& image: plan.info.images) {
 		const bool table = image.source == table_source && table_source != UINT32_MAX;
@@ -3008,6 +3014,22 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 	return true;
 }
 
+static bool LiveFormattedBindable(const ResourcePlan& plan, uint32_t index, uint32_t packed,
+                                  const ShaderBufferResource& descriptor) {
+	if ((packed & RuntimeBufferFormat) == 0u) return ((descriptor.Base48() | descriptor.GetSize()) & 3u) == 0u;
+	if (descriptor.NumRecords() == 0u) return true;
+	const auto format = Format::GetFormatInfo(descriptor.Format());
+	if (format.type == Format::ComponentType::Unknown) return false;
+	const auto components = FormattedReadComponents(plan, index);
+	for (uint32_t component = 0; component < 4u; ++component) {
+		if ((components & (1u << component)) != 0u &&
+		    Format::ResolveFormattedSource(format, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
+		        Format::FormattedSourceKind::Invalid)
+			return false;
+	}
+	return true;
+}
+
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
                          const ResourceSpecialization& live, const ResourceSpecialization& generic) {
 	size_t selected_views = 0;
@@ -3046,7 +3068,9 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 		if (!DecodeBufferDescriptor(snapshot.buffers[i], descriptor)) return false;
 		if ((resource.written || resource.atomic) && (!descriptor.Base48() || !descriptor.GetSize())) return false;
 		if ((generic.buffers[i].packed_stride & RuntimeBufferAddressing) != 0u) {
-			if (descriptor.AddTid() || buffer.indirect_root != BufferResource::NoIndirectBuffer) return false;
+			if (descriptor.AddTid() || buffer.indirect_root != BufferResource::NoIndirectBuffer ||
+			    (resource.formatted && !LiveFormattedBindable(plan, i, generic.buffers[i].packed_stride, descriptor)))
+				return false;
 			continue;
 		}
 		if (HasRuntimeStride(generic.buffers[i].packed_stride) && ReadsStrideAtRunTime(plan, i, buffer))
