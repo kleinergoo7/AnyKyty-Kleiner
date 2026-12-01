@@ -977,7 +977,7 @@ void CheckFormatReads(GraphicContext& graphics, uint64_t address, uint64_t bytes
 		root.resource_class = IR::ImageResourceClass::Sampled;
 		root.read           = true;
 		root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
-		const std::array<uint32_t, 3> kinds {3u, 5u, 7u};
+		const auto kinds = IR::GenericHeapKinds(root);
 		const IR::ImageHeapRequest request {.base = address, .size = 32u, .step = 32u, .count = 1u,
 		                                    .root = &root, .fixed_kinds = kinds};
 		IR::ImageHeapView view;
