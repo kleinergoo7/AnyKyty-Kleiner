@@ -132,6 +132,11 @@ struct PipelineCacheTestAccess {
 		cache.StartManifestWorkers();
 	}
 	static void CloseManifest(PipelineCache& cache) { cache.CloseManifest(); }
+	static bool ComputeQueued(PipelineCache& cache, uint64_t id) {
+		std::lock_guard lock(cache.m_async_mutex);
+		return std::ranges::any_of(cache.m_async_jobs,
+		                           [id](const auto& job) { return job.compute && job.module->id == id; });
+	}
 	static bool ComputePending(PipelineCache& cache, uint64_t id) {
 		std::lock_guard lock(cache.m_async_mutex);
 		return cache.m_async_pending_compute.contains(id);
@@ -796,6 +801,11 @@ void StopWakesEveryWait(PipelineCache& cache, GraphicContext& graphics, const st
 	Require(optimizer.wait_for(Woken) == std::future_status::ready, "the stopped optimizer did not wake");
 	Check(!optimizer.get(), "the stopped optimizer acquired a ticket");
 	Access::QueueComputeAhead(cache, module.module);
+	const auto taken_by = std::chrono::steady_clock::now() + Woken;
+	while (Access::ComputeQueued(cache, module.module.id) && std::chrono::steady_clock::now() < taken_by) {
+		std::this_thread::sleep_for(1ms);
+	}
+	Require(!Access::ComputeQueued(cache, module.module.id), "no async worker took the queued compute pipeline");
 	auto graphics_waiter = WaitGraphics(cache, key);
 	auto compute_waiter  = WaitCompute(cache, module);
 	Check(graphics_waiter.wait_for(Asleep) == std::future_status::timeout,
