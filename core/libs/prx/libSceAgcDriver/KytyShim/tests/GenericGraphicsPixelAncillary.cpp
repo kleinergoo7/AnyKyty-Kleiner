@@ -328,8 +328,8 @@ int main(int argc, char** argv) {
             const auto error = check(Draws[i], result.out[i]);
             if (!error.empty()) fail(error);
         }
-        if (count(result.log, PixelBuildLine) != 2u) {
-            fail("the triangle and line draws must share one pixel module, the rect draw only adds its rect parameter variant");
+        if (count(result.log, PixelBuildLine) != 1u) {
+            fail("the triangle, line and rect draws must share one pixel module, the rect parameters being draw data");
         }
 
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
