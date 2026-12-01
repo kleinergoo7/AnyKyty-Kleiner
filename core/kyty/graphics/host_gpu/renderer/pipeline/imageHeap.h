@@ -10,6 +10,7 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <memory>
@@ -24,17 +25,41 @@ namespace Libs::Graphics {
 
 class Buffer;
 class CommandBuffer;
+struct GraphicContext;
 class RenderContext;
 class RenderExecutor;
 struct ImageHeapTestAccess;
 
 class ImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
 public:
+	using Budget = ImageHeapSlots::HeapBudget;
+
+	struct HeapStats {
+		uint64_t allocations         = 0;
+		uint64_t reuses              = 0;
+		uint64_t evictions           = 0;
+		uint64_t eviction_aborts     = 0;
+		uint64_t allocation_failures = 0;
+		uint64_t pool_fallbacks      = 0;
+		size_t   peak_occupied       = 0;
+	};
+
 	explicit ImageHeap(RenderContext& context);
 	~ImageHeap();
 	KYTY_CLASS_NO_COPY(ImageHeap);
 
-	[[nodiscard]] static vk::DescriptorSetLayout CreateLayout(vk::Device device);
+	[[nodiscard]] static uint32_t DirectoryBucketsForCapacity(uint32_t capacity) noexcept;
+	[[nodiscard]] static uint64_t EstimatedHeapDeviceBytes(uint32_t capacity) noexcept;
+	[[nodiscard]] static Budget   PlanBudget(uint32_t device_limit, uint64_t local_memory_budget,
+	                                         uint32_t max_capacity = ShaderRecompiler::IR::ImageHeapCapacity) noexcept;
+	[[nodiscard]] static Budget   PlanBudget(const GraphicContext& graphics,
+	                                         uint32_t max_capacity = ShaderRecompiler::IR::ImageHeapCapacity);
+	[[nodiscard]] static vk::DescriptorSetLayout CreateLayout(
+	    vk::Device device, uint32_t capacity = ShaderRecompiler::IR::ImageHeapCapacity);
+
+	[[nodiscard]] uint32_t         Capacity() const noexcept { return m_capacity; }
+	[[nodiscard]] const Budget&    GetBudget() const noexcept { return m_budget; }
+	[[nodiscard]] const HeapStats& GetHeapStats() const noexcept { return m_heap_stats; }
 
 	void BeginDraw();
 	uint64_t FillGroups() const { return m_stats.groups; }
@@ -125,21 +150,28 @@ private:
 		std::vector<uint32_t> table_profiles;
 		Key      key;
 		ImageId  image;
-		uint64_t serial   = 0;
-		uint32_t kind     = 0;
-		uint32_t refs     = 0;
-		uint32_t born     = 0;
-		uint32_t since    = 0;
-		State    state    = State::Live;
-		bool     table    = false;
-		bool     hashed   = false;
-		bool     freed    = false;
-		bool     evicting = false;
-		bool     parked   = false;
+		uint64_t serial     = 0;
+		uint32_t kind       = 0;
+		uint32_t refs       = 0;
+		uint32_t born       = 0;
+		uint32_t since      = 0;
+		uint32_t generation = 0;
+		State    state      = State::Live;
+		bool     table      = false;
+		bool     hashed     = false;
+		bool     freed      = false;
+		bool     evicting   = false;
+		bool     parked     = false;
+	};
+
+	struct Candidate {
+		uint32_t index      = 0;
+		uint32_t generation = 0;
 	};
 
 	struct Discovery {
-		uint32_t   index = 0;
+		uint32_t   index         = 0;
+		uint32_t   generation    = 0;
 		GuestRange data;
 		GuestRange metadata;
 		uint64_t   image_epoch = 0;
@@ -434,13 +466,22 @@ private:
 	uint64_t                                                            m_sweep_tick    = 0;
 	std::unique_ptr<Buffer>                                             m_sweep_first;
 	std::unique_ptr<Buffer>                                             m_sweep_second;
-	std::vector<uint32_t>                                               m_candidates;
+	std::vector<Candidate>                                              m_candidates;
 	std::vector<uint32_t>                                               m_stamps;
+	bool                                                                m_pressure_sweep  = false;
+	uint32_t                                                            m_pressure_needed = 0;
 	bool                                                                m_check = false;
 	bool                                                                m_have_fallback = false;
 	std::deque<Check>                                                   m_checks;
 	CheckStats                                                          m_check_stats;
 	Stats                                                               m_stats;
+	Budget                                                              m_budget;
+	HeapStats                                                           m_heap_stats;
+	uint32_t                                                            m_capacity               = ShaderRecompiler::IR::ImageHeapCapacity;
+	uint32_t                                                            m_slots_kept_from_tables = ShaderRecompiler::IR::ImageHeapCapacity / 8u;
+	uint32_t                                                            m_slots_kept_for_lists   = ShaderRecompiler::IR::ImageHeapCapacity / 64u;
+	uint64_t                                                            m_stamp_bytes            = uint64_t {ShaderRecompiler::IR::ImageHeapCapacity} * sizeof(uint32_t);
+	uint64_t                                                            m_reads_bytes            = uint64_t {ShaderRecompiler::IR::ImageHeapCapacity} / 8u;
 	vk::DescriptorSetLayout                                             m_layout = nullptr;
 	vk::DescriptorPool                                                  m_pool   = nullptr;
 	vk::DescriptorSet                                                   m_set    = nullptr;
@@ -465,6 +506,11 @@ private:
 
 	friend struct ImageHeapTestAccess;
 	friend struct ImageHeapReadsTestAccess;
+	friend struct ImageHeapBudgetTestAccess;
+
+	enum class TestFailureStage : uint8_t { None, Layout, Pool, Set };
+	static std::atomic<uint8_t>  s_test_fail_stage;
+	static std::atomic<uint32_t> s_test_fail_above;
 };
 
 }

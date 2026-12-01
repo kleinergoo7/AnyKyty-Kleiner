@@ -243,6 +243,18 @@ void DefineRuntimeImageArray(EmitterState& state, ImageDefinition& definition, c
 	state.builder.RequireCapability(spv::CapabilitySampledImageArrayNonUniformIndexing);
 }
 
+void DefineHeapImageArray(EmitterState& state, ImageDefinition& definition, const IR::ImageResource& image) {
+	definition.type     = ImageType(state, image);
+	const auto array    = state.builder.Type(spv::OpTypeRuntimeArray, definition.type);
+	definition.variable = state.builder.DefineGlobalVariable(
+	    TypePointer(state, spv::StorageClassUniformConstant, array), spv::StorageClassUniformConstant);
+	state.builder.AddAnnotation(spv::OpDecorate, definition.variable, spv::DecorationDescriptorSet, IR::ImageHeapSet);
+	state.builder.AddAnnotation(spv::OpDecorate, definition.variable, spv::DecorationBinding, 0u);
+	definition.pointer_type = TypePointer(state, spv::StorageClassUniformConstant, definition.type);
+	state.builder.RequireExtension("SPV_EXT_descriptor_indexing");
+	state.builder.RequireCapability(spv::CapabilityRuntimeDescriptorArray);
+}
+
 void DefineImageArray(EmitterState& state, ImageDefinition& definition, const IR::ImageResource& image,
                       uint32_t count, uint32_t set, uint32_t binding) {
 	definition.type     = ImageType(state, image);
@@ -378,7 +390,7 @@ void DefineDescriptors(EmitterState& state) {
 			}
 			auto& definition = state.heap_images[IR::ImageBindingIndex(*kind)];
 			if (image.indirect_resources.empty() && definition.variable == 0) {
-				DefineImageArray(state, definition, image, IR::ImageHeapCapacity, IR::ImageHeapSet, 0u);
+				DefineHeapImageArray(state, definition, image);
 			}
 			continue;
 		}

@@ -5,6 +5,7 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeapSlots.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
@@ -109,15 +110,44 @@ void DescriptorHeap::CreateRuntimeTableLayout() {
 	properties.pNext = &properties12;
 	m_graphics.physical_device.getProperties2(&properties);
 	const auto&    limits = properties.properties.limits;
-	const uint64_t fixed  = MaxSampledImages;
-	const uint64_t heap   = ShaderRecompiler::IR::ImageHeapCapacity;
+	const uint64_t fixed = MaxSampledImages;
+	uint64_t       heap  = m_graphics.image_heap_capacity;
+	if (heap == 0u) {
+		vk::PhysicalDeviceVulkan12Features features12 {};
+		vk::PhysicalDeviceFeatures2        features {};
+		features.pNext = &features12;
+		m_graphics.physical_device.getFeatures2(&features);
+		const uint32_t device_limit = ImageHeapSlots::DeviceDescriptorLimit({
+		    .max_set_update_after_bind_sampled_images       = properties12.maxDescriptorSetUpdateAfterBindSampledImages,
+		    .max_per_stage_update_after_bind_sampled_images = properties12.maxPerStageDescriptorUpdateAfterBindSampledImages,
+		    .max_per_stage_update_after_bind_resources      = properties12.maxPerStageUpdateAfterBindResources,
+		    .max_update_after_bind_descriptors_in_all_pools = properties12.maxUpdateAfterBindDescriptorsInAllPools,
+		    .sampled_image_update_after_bind                = m_graphics.image_heap_descriptor_indexing &&
+		                                       features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE,
+		    .partially_bound                                = m_graphics.image_heap_descriptor_indexing &&
+		                                       features12.descriptorBindingPartiallyBound == VK_TRUE,
+		    .update_unused_while_pending                    = m_graphics.image_heap_descriptor_indexing &&
+		                                       features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE,
+		});
+		uint64_t       local_budget = m_graphics.GetLocalMemoryUsage().target;
+		if (local_budget == 0u) {
+			const auto& memory = m_graphics.physical_device_memory_properties;
+			for (uint32_t h = 0; h < memory.memoryHeapCount; ++h) {
+				if (memory.memoryHeaps[h].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+					local_budget += memory.memoryHeaps[h].size;
+				}
+			}
+		}
+		heap = ImageHeapSlots::PlanHeapBudget(device_limit, local_budget).effective_capacity;
+	}
 	const auto     room   = [](uint64_t limit, uint64_t used) { return limit > used ? limit - used : uint64_t {0}; };
 	const auto     count  = std::min<uint64_t>(
         {uint64_t {MaxRuntimeTableImages}, room(limits.maxPerStageDescriptorSampledImages, fixed),
 	          room(limits.maxDescriptorSetSampledImages, fixed),
 	          room(properties12.maxPerStageDescriptorUpdateAfterBindSampledImages, fixed + heap),
 	          room(properties12.maxDescriptorSetUpdateAfterBindSampledImages, fixed + heap),
-	          room(limits.maxPerStageResources, fixed + heap), room(properties12.maxPerStageUpdateAfterBindResources, fixed + heap)});
+	          room(limits.maxPerStageResources, fixed + heap + 1u),
+	          room(properties12.maxPerStageUpdateAfterBindResources, fixed + heap + 1u)});
 	if (count < MinRuntimeTableImages) return;
 	const vk::DescriptorBindingFlags flags =
 	    vk::DescriptorBindingFlagBits::ePartiallyBound | vk::DescriptorBindingFlagBits::eVariableDescriptorCount;
