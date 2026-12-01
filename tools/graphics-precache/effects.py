@@ -166,6 +166,15 @@ def export_slots(mask):
     return [slot for slot in range(8) if mask >> (4 * slot) & 15]
 
 
+def parameters_alias(settings, custom):
+    flats = {}
+    for index, value in enumerate(settings):
+        flat = bool(value & 0x400) and not custom >> index & 1
+        if flats.setdefault(value & 0x1f, flat) != flat:
+            return True
+    return False
+
+
 def uint_candidates(modes, slots, targets, enabled):
     if not enabled:
         return [0]
@@ -195,7 +204,7 @@ class Builder:
     def vertex_variants(self, code, vertex):
         fields = vertex["fields"]
         variants = [dict(fields)]
-        if self.candidates:
+        if self.candidates and vertex["stage"] == "mesh":
             variants.append(dict(fields, idraw=""))
         return [self.module(vertex["stage"], code, variant) for variant in variants]
 
@@ -203,9 +212,12 @@ class Builder:
         targets = blend_targets(blend)
         slots = export_slots(int(pixel["fields"]["smask"], 16))
         fields = dict(pixel["fields"])
+        settings = []
         if pixel["inputs"]:
             outputs = vertex["outputs"] if vertex is not None else None
-            fields["in"] = ",".join(f"{interpolator(word, outputs):x}" for word in pixel["inputs"])
+            settings = [interpolator(word, outputs) for word in pixel["inputs"]]
+            fields["in"] = ",".join(f"{value:x}" for value in settings)
+        alias = parameters_alias(settings, int(fields.get("custom", "0"), 16))
         a2c = bool(blend["alpha_to_coverage"])
         if pixel["early"] and not (a2c and not pixel["alpha_to_mask_disable"]):
             fields["early"] = ""
@@ -233,7 +245,7 @@ class Builder:
             uints = [0] if dual else uint_candidates(pixel["modes"], slots, targets, self.candidates)
             for param, uint in itertools.product(params, uints):
                 variant = dict(shape)
-                if param:
+                if param and alias:
                     variant["param"] = param
                 if uint:
                     variant["uint"] = f"{uint:x}"
