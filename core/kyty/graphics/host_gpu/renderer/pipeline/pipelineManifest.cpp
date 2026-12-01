@@ -1496,6 +1496,15 @@ void PipelineCache::OpenManifest() {
 	if (files.empty()) {
 		ManifestLog("Pipeline manifest: none for {}", name);
 	}
+	if (const std::filesystem::path prepared = "_PipelineCache"; folders.back() != prepared) {
+		std::error_code error;
+		if (std::filesystem::exists(prepared / (stem + ".shared.kpm"), error) ||
+		    std::filesystem::exists(prepared / name, error)) {
+			ManifestLog("Pipeline manifest: ray tracing statistics keep their own cache in {}; the prepared cache in {} "
+			            "is not read, so its modules and libraries are built in game (KYTY_RT_STATS=0 to use it)",
+			            Common::PathToString(folders.back()), Common::PathToString(prepared));
+		}
+	}
 	if (record) {
 		state.record_path = folders.back() / name;
 		ManifestLog("Pipeline manifest: recording into {}",
