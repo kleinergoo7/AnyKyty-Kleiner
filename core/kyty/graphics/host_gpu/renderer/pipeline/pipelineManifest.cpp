@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderFunctions.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "kernel/fileSystem.h"
 #include "loader/guestOodle.h"
@@ -3444,6 +3445,12 @@ void PipelineCache::PrepareSamplerCandidatePlan(uint32_t index, std::span<const 
 		LockPrograms();
 		m_program_cache.try_emplace(std::move(key), Program {.resource_plan = std::move(*plan)});
 		UnlockPrograms();
+	} else if (!prepared && ShaderRecompiler::IR::TakeRuntimeSamplerStop()) {
+		LockPrograms();
+		m_program_cache.try_emplace(std::move(key), Program {.skip_dispatch          = true,
+		                                                     .serve_runtime_samplers = true,
+		                                                     .skip_cause             = Common::SkipLog::Cause::RecompilerStopped});
+		UnlockPrograms();
 	}
 }
 #endif
@@ -3454,6 +3461,18 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
 	std::unordered_set<uint64_t> stored;
 	std::unordered_set<uint64_t> not_in_files;
 	uint64_t                     valid = 0;
+	const bool had_sampler_plans = !state.sampler_plan_modules.empty();
+#if defined(ANYPS5_KYTY)
+	const auto prepare_sampler_plans = [&](uint64_t hash, std::span<const uint32_t> words) {
+		if (stop.stop_requested()) return;
+		const auto [first, last] = state.sampler_plan_modules.equal_range(hash);
+		if (first == last) return;
+		std::vector<uint32_t> indices;
+		for (auto plan = first; plan != last; ++plan) indices.push_back(plan->second);
+		state.sampler_plan_modules.erase(first, last);
+		for (const auto module_index: indices) PrepareSamplerCandidatePlan(module_index, words, stop);
+	};
+#endif
 	{
 		const auto bytes = ReadFile(state.code_path);
 		uint64_t   magic = 0;
@@ -3495,8 +3514,7 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
 			    ReadCodeRecord(record, compressed, code) && XXH3_64bits(code.data(), code.size() * sizeof(uint32_t)) == record.hash) {
 				provided += ProvideCode(record.hash, code, false) ? 1u : 0u;
 #if defined(ANYPS5_KYTY)
-				const auto [first, last] = state.sampler_plan_modules.equal_range(record.hash);
-				for (auto plan = first; plan != last; ++plan) PrepareSamplerCandidatePlan(plan->second, code, stop);
+				prepare_sampler_plans(record.hash, code);
 #endif
 			}
 		}
@@ -3507,11 +3525,14 @@ void PipelineCache::CodeStoreThread(const std::stop_token& stop) {
 		std::scoped_lock lock(state.mutex);
 		state.known_code      = stored;
 		state.known_code_read = true;
-		if (state.startup && !state.sampler_plan_modules.empty()) ++state.startup_done;
+		if (state.startup && had_sampler_plans) ++state.startup_done;
 	}
 	Common::File file;
 	bool         opened = false;
 	const auto   append = [&](uint64_t hash, std::span<const uint32_t> code) {
+#if defined(ANYPS5_KYTY)
+		if (hash != 0) prepare_sampler_plans(hash, code);
+#endif
 		if (hash != 0 && !stored.insert(hash).second) {
 			return;
 		}
