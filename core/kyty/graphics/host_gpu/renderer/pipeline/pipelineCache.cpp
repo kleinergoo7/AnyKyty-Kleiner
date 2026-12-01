@@ -4992,7 +4992,8 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 	NoteWholeGraphicsCompile(stages, whole);
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, vs 0x%016" PRIx64 ", ps 0x%016" PRIx64 "\n",
-		     vk::to_string(result).c_str(), stages[0]->info.shader_hash, stages[3]->info.shader_hash);
+		     vk::to_string(result).c_str(), stages[0]->info.shader_hash,
+		     stages[3] != nullptr ? stages[3]->info.shader_hash : uint64_t {0});
 	}
 	return true;
 }
