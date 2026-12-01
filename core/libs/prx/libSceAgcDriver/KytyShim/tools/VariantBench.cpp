@@ -2137,10 +2137,17 @@ int SelfTest(uint32_t threads) {
 		for (uint32_t i = 0; i < plan.info.images.size(); ++i)
 			std::fprintf(stderr, "image %u kind %s\n", i, plan.descriptor_sources[plan.info.images[i].source].indirect_descriptor ? IndirectKind(plan, plan.info.images[i].source).c_str() : "direct");
 	}
-	check(modules[0].specialization.images[0].table_capacity == 256u && modules[1].specialization.images[0].table_capacity == 512u,
-	      "the two table recipes record two capacity tiers");
-	check(modules[2].specialization.images[0].heap && modules[3].specialization.images[0].heap,
-	      "the heap recipes record the heap form");
+	check(std::ranges::all_of(modules,
+	                          [](const ManifestModule& module) {
+		                          return !module.specialization.images.empty() && module.specialization.images[0].heap &&
+		                                 module.specialization.images[0].table_capacity == 0u;
+	                          }),
+	      "every table recipe records the heap form, without a capacity tier");
+	check(std::ranges::all_of(modules,
+	                          [&](const ManifestModule& module) {
+		                          return module.specialization == modules.front().specialization;
+	                          }),
+	      "table size, table contents and the heap answer leave one module");
 	std::unordered_set<uint64_t> runtime_stride {TablesProgram, HeapProgram, TableOnlyProgram};
 	std::vector<Group> groups(3);
 	for (const auto& module: modules) {
@@ -2157,28 +2164,35 @@ int SelfTest(uint32_t threads) {
 	bench.Run(groups[0], tables);
 	bench.Run(groups[1], heap_only);
 	bench.Run(groups[2], table_only);
-	check(tables.recipes == 3 && tables.exact == 3 && heap_only.exact == 1, "every synthetic recipe is reproduced exactly");
-	check(tables.served_by_fallback == 1 && heap_only.served_by_fallback == 1 && table_only.served_by_fallback == 1,
-	      "each program has a fallback variant, built or already recorded");
-	check(heap_only.fallbacks == 1, "the fallback variant of the heap program is a new module");
-	if (g_trace) std::fprintf(stderr, "generated %zu/%zu variants %d/%d\n", tables.generated, heap_only.generated, tables.variants, heap_only.variants);
-	check(tables.generated > 10 && tables.variants >= 2 && heap_only.variants >= 2, "the bench produces varied dispatches");
-	const auto waits = [](const Tally& tally, uint32_t scenario, std::string_view family) {
-		const auto found = tally.waits[scenario].find(std::string(family));
-		return found == tally.waits[scenario].end() ? 0 : found->second.variants;
-	};
-	check(waits(heap_only, 0, "heap-refuse") == 1, "without a fallback, a refused heap makes the heap-only program wait");
-	check(waits(heap_only, 1, "heap-refuse") == 0, "the fallback variant serves the dispatch the heap refuses");
-	check(waits(heap_only, 2, "heap-refuse") == 1, "a fallback variant still compiling does not serve, the dispatch waits");
-	check(waits(tables, 1, "table-slots-seen") == 0 && waits(tables, 1, "heap-refuse") == 0 &&
-	          waits(tables, 1, "heap-accept") == 0,
-	      "with the fallback, no recorded table capacity and no heap state makes the table program wait");
-	check(waits(tables, 1, "table-slots-more") == 0, "the fallback keeps a capacity tier of room");
-	if (g_trace) std::fprintf(stderr, "table only: exact %d fallbacks %d variants %d\n", table_only.exact, table_only.fallbacks, table_only.variants);
-	check(table_only.exact == 1 && table_only.fallbacks == 1,
-	      "a program reached only through image tables gets a fallback variant");
-	check(waits(table_only, 0, "table-slots-more") >= 1 && waits(table_only, 1, "table-slots-more") == 0,
-	      "the fallback of a table-only program serves a table one capacity tier larger");
+	const std::array<const Tally*, 3> tallies {&tables, &heap_only, &table_only};
+	check(tables.recipes == 3 && tables.exact == 3 && heap_only.exact == 1 && table_only.exact == 1,
+	      "every synthetic recipe is reproduced exactly");
+	if (g_trace) {
+		for (const auto* tally: tallies) {
+			std::fprintf(stderr, "generated %zu variants %d fallbacks %d served by fallback %d; without effect:", tally->generated,
+			             tally->variants, tally->fallbacks, tally->served_by_fallback);
+			for (const auto& [family, count]: tally->no_effect) std::fprintf(stderr, " %s %d", family.c_str(), count);
+			std::fprintf(stderr, "; not realized:");
+			for (const auto& [family, count]: tally->unrealized) std::fprintf(stderr, " %s %d", family.c_str(), count);
+			std::fprintf(stderr, "\n");
+		}
+	}
+	check(std::ranges::all_of(tallies, [](const Tally* tally) { return tally->generated > 10; }),
+	      "the bench produces varied dispatches");
+	check(std::ranges::all_of(tallies,
+	                          [](const Tally* tally) {
+		                          return tally->no_effect.contains("heap-accept") && tally->no_effect.contains("heap-refuse");
+	                          }),
+	      "the heap accepting or refusing the table is realized and leaves the module unchanged");
+	check(std::ranges::all_of(tallies, [](const Tally* tally) { return tally->variants == 0; }),
+	      "no change of image descriptors, table size or heap answer makes another module");
+	check(std::ranges::all_of(tallies, [](const Tally* tally) { return tally->fallbacks == 0 && tally->served_by_fallback == 0; }),
+	      "no program needs a fallback variant");
+	check(std::ranges::all_of(tallies,
+	                          [](const Tally* tally) {
+		                          return std::ranges::all_of(tally->waits, [](const auto& waits) { return waits.empty(); });
+	                          }),
+	      "no dispatch waits for a module, with or without a fallback");
 	for (uint32_t scenario = 0; scenario < 3; ++scenario) {
 		for (const auto* tally: {&tables, &heap_only, &table_only}) {
 			for (const auto& [family, stats]: tally->waits[scenario]) {
