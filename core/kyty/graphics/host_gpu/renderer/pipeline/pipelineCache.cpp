@@ -73,7 +73,6 @@
 #include <ranges>
 #include <span>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 #include <xxhash.h>
@@ -2416,9 +2415,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	}
 	OpenManifest();
 	WarmSrtWalkers();
-	const uint32_t compile_workers =
-	    std::clamp<uint32_t>(std::thread::hardware_concurrency() / 2u, CompileWorkers, 16u);
-	for (uint32_t i = 0; i < compile_workers; i++) {
+	for (uint32_t i = 0; i < CompileWorkers; i++) {
 		m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
 	}
 #if defined(ANYPS5_KYTY)
@@ -2435,17 +2432,8 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	}
 #endif
 	if (Config::AsyncPipelinesEnabled()) {
-		const uint32_t async_threads = [] {
-			const uint32_t fallback =
-			    std::clamp<uint32_t>(std::thread::hardware_concurrency() / 4u, 3u, 8u);
-			const char* value = std::getenv("KYTY_ASYNC_PIPELINE_THREADS");
-			if (value == nullptr || *value == '\0') return fallback;
-			char*      end    = nullptr;
-			const auto parsed = std::strtoull(value, &end, 10);
-			return *end == '\0' && parsed != 0 ? static_cast<uint32_t>(std::clamp<uint64_t>(parsed, 1u, 16u))
-			                                   : fallback;
-		}();
-		for (uint32_t i = 0; i < async_threads; i++) {
+		constexpr uint32_t AsyncThreads = 3;
+		for (uint32_t i = 0; i < AsyncThreads; i++) {
 			m_async_threads.emplace_back([this](const std::stop_token& stop) { AsyncPipelineWorker(stop); });
 		}
 #if defined(ANYPS5_KYTY)

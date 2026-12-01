@@ -389,8 +389,7 @@ struct PipelineCache::ManifestState {
 		bool                                        counted           = false;
 	};
 	ManifestCompileQueue<DeferredCompile> compile_queue {
-	    ManifestAdmission::PlayingDriverJobsLimit() - ManifestAdmission::PromotedDriverJobs,
-	    ManifestAdmission::PromotedDriverJobs};
+	    ManifestAdmission::PlayingDriverJobs - ManifestAdmission::PromotedDriverJobs, ManifestAdmission::PromotedDriverJobs};
 	uint32_t                     deferred_compiles = 0;
 	uint32_t                     first_use_loads   = 0;
 	std::unordered_set<uint64_t> uncached_compute;
@@ -484,10 +483,10 @@ struct PipelineCache::ManifestState {
 		            gib(admission.Usage()), admission.BytesPerWord() / 1024.0, memory_blocked ? ", waiting for memory" : "",
 		            admission.Playing() ? fmt::format(", driver compilations at most {} ({} for startup jobs nobody waits for) and "
 		                                              "{} SPIR-V words while the title runs",
-		                                              ManifestAdmission::PlayingDriverJobsLimit(),
-		                                              ManifestAdmission::PlayingDriverJobsLimit() -
+		                                              ManifestAdmission::PlayingDriverJobs,
+		                                              ManifestAdmission::PlayingDriverJobs -
 		                                                  ManifestAdmission::PromotedDriverJobs,
-		                                              ManifestAdmission::PlayingDriverWordsLimit())
+		                                              ManifestAdmission::PlayingDriverWords)
 		                                : std::string {},
 		            finished.driver, finished.light, built - modules, created - previous);
 	}
