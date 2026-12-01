@@ -600,7 +600,14 @@ private:
 			const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Upload);
 			upload_func();
 		}
-		trace.Add(TrackerTrace::Ev::DeferredTaken, before, s_deferred.size());
+		const auto after = s_deferred.size();
+		trace.Add(TrackerTrace::Ev::DeferredTaken, before, after);
+		if (after != 0 && after < before) {
+			for (const auto& item: s_deferred) {
+				trace.Add(TrackerTrace::Ev::DeferredRetained, item.manager->CpuAddress() / TRACKER_REGION_SIZE,
+				          item.address, item.size);
+			}
+		}
 	}
 	struct DeferScope {
 		RegionManager*                          manager = nullptr;

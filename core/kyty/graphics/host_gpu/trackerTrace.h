@@ -86,6 +86,7 @@ enum class Ev : uint8_t {
 	HotWatch      = 15,
 	HotCollect    = 16,
 	HotPage       = 17,
+	DeferredRetained = 18,
 };
 
 enum class Callback : uint8_t { Range = 0, Upload = 1, Flush = 2, Hot = 3 };

@@ -284,6 +284,7 @@ struct Frame {
 	std::vector<HotWatch> hot_watches;
 	std::vector<HotCollect> hot_collects;
 	std::vector<std::array<uint64_t, 2>> deferred_counts;
+	std::vector<std::vector<std::array<uint64_t, 3>>> deferred_retained;
 	size_t                time_at        = 0;
 	size_t                protect_at     = 0;
 	size_t                hot_watch_at   = 0;
@@ -653,14 +654,49 @@ private:
 			m_mismatches++;
 			return;
 		}
-		const auto counts = frame.deferred_counts[frame.deferred_at++];
+		const auto index = frame.deferred_at++;
+		const auto counts = frame.deferred_counts[index];
+		const auto& retained = frame.deferred_retained[index];
 		const auto before = deferred.size();
 		if (before != counts[0]) m_mismatches++;
 		const auto snapshot = deferred;
 		for (const auto& item: deferred) m_regions[RegionIndexOf(item.manager)] = item.manager;
 		const auto applied_before = m_applied_deferred.size();
 		RunWindow(frame, TT::Callback::Upload);
-		if (deferred.size() != counts[1] && counts[1] == 0 && deferred.size() == before &&
+		for (const auto& item: deferred) m_regions[RegionIndexOf(item.manager)] = item.manager;
+		if (!retained.empty()) {
+			if (counts[1] == 0 || counts[1] >= counts[0] || retained.size() != counts[1]) {
+				m_mismatches++;
+			} else {
+				auto previous = std::move(deferred);
+				deferred.clear();
+				std::vector<bool> used(previous.size(), false);
+				for (const auto& identity: retained) {
+					size_t found = 0;
+					while (found < previous.size() &&
+					       (used[found] || RegionIndexOf(previous[found].manager) != identity[0] ||
+					        previous[found].address != identity[1] || previous[found].size != identity[2])) found++;
+					if (found == previous.size()) {
+						m_mismatches++;
+						continue;
+					}
+					used[found] = true;
+					deferred.push_back(previous[found]);
+				}
+				std::map<std::array<uint64_t, 3>, size_t> removed;
+				for (size_t at = 0; at < previous.size(); ++at) {
+					if (used[at]) continue;
+					const auto& item = previous[at];
+					const auto identity = std::array<uint64_t, 3> {RegionIndexOf(item.manager), item.address, item.size};
+					removed[identity]++;
+				}
+				for (size_t at = applied_before; at < m_applied_deferred.size(); ++at) {
+					const auto it = removed.find(m_applied_deferred[at]);
+					if (it != removed.end() && --it->second == 0) removed.erase(it);
+				}
+				for (const auto& [item, count]: removed) m_pending_deferred[item] += count;
+			}
+		} else if (deferred.size() != counts[1] && counts[1] == 0 && deferred.size() == before &&
 		    std::equal(deferred.begin(), deferred.end(), snapshot.begin(), [](const auto& a, const auto& b) {
 			    return a.manager == b.manager && a.address == b.address && a.size == b.size;
 		    })) {
@@ -692,8 +728,18 @@ private:
 			}
 			if (kind == static_cast<uint8_t>(TT::Ev::Time) && count >= 1) frame.times.push_back(words[0]);
 			if (kind == static_cast<uint8_t>(TT::Ev::DeferredTaken)) {
-				if (count == 2) frame.deferred_counts.push_back({words[0], words[1]});
+				if (count == 2) {
+					frame.deferred_counts.push_back({words[0], words[1]});
+					frame.deferred_retained.emplace_back();
+				}
 				else m_mismatches++;
+			}
+			if (kind == static_cast<uint8_t>(TT::Ev::DeferredRetained)) {
+				if (count == 3 && !frame.deferred_retained.empty()) {
+					frame.deferred_retained.back().push_back({words[0], words[1], words[2]});
+				} else {
+					m_mismatches++;
+				}
 			}
 			if (kind == static_cast<uint8_t>(TT::Ev::ProtectResult)) {
 				if (count == 1) frame.protect_answers.push_back(words[0] != 0);
@@ -1234,6 +1280,44 @@ void CaptureDeferredFixture() {
 	Require(!pages.IsWatched(FixtureAddress), "deferred fixture left a watched page");
 }
 
+void CapturePartialDeferredFixture(bool queue_removed) {
+	PageManager pages;
+	MemoryTracker tracker(pages);
+	const std::array<std::pair<uint64_t, uint64_t>, 2> ranges {{
+	    {FixtureAddress, TRACKER_PAGE_SIZE},
+	    {FixtureAddress + TRACKER_REGION_SIZE, TRACKER_PAGE_SIZE},
+	}};
+	bool saw_two = false;
+	MemoryTracker::DeferredProtect queued;
+	{
+		MemoryTracker::UploadScope scope;
+		tracker.ForEachUploadRanges(ranges, [](size_t, uint64_t, uint64_t) noexcept {}, [&]() noexcept {
+			auto& deferred = MemoryTracker::DeferredProtects();
+			saw_two = deferred.size() == 2;
+			if (!saw_two) return;
+			const auto item = deferred.back();
+			if (queue_removed) queued = item;
+			else item.manager->ApplyDeferredProtection(item.address, item.size);
+			deferred.pop_back();
+		});
+	}
+	Require(saw_two, "partial deferred fixture did not create two protections");
+	if (queue_removed) {
+		Require(tracker.DeferredProtectionPending(ranges[1].first),
+		        "partial deferred fixture did not retain the queued protection");
+		queued.manager->ApplyDeferredProtection(queued.address, queued.size);
+	}
+	for (const auto& [address, size]: ranges) {
+		Require(!tracker.DeferredProtectionPending(address) && !tracker.IsRegionCpuModified(address, size) &&
+		        !tracker.IsRegionGpuModified(address, size) && !pages.HasHotPages(),
+		        "partial deferred fixture final state is wrong");
+		for (unsigned attempt = 0; attempt < 4 && pages.IsWatched(address); ++attempt) {
+			pages.UpdatePageWatchers<false, false>(address, size);
+		}
+		Require(!pages.IsWatched(address), "partial deferred fixture left a watched page");
+	}
+}
+
 void CaptureQueuedDeferredFixture(bool apply) {
 	PageManager pages;
 	MemoryTracker tracker(pages);
@@ -1439,6 +1523,41 @@ void CheckDeferredFixture(const Trace& trace, const Index& index) {
 	        taken == 1 && applied != 0 && reapplied == applied && final_deferred == 0 &&
 	        final_cpu == 0 && final_gpu == 0 && final_watched == 0 && final_hot == 0,
 	        "deferred callback, nested applications or final state were not recorded");
+}
+
+void CheckPartialDeferredFixture(const Trace& trace, const Index& index, bool queue_removed) {
+	uint64_t taken = 0;
+	uint64_t retained = 0;
+	uint64_t nested_applied = 0;
+	uint64_t top_applied = 0;
+	uint64_t observed_pending = 0;
+	uint64_t final_deferred = UINT64_MAX;
+	for (const auto& [seq, offset]: index.top) {
+		const auto view = Decode(trace.words + offset);
+		if (view.op == static_cast<uint8_t>(TT::Op::ForEachUploadRanges)) {
+			view.ForEachEvent([&](uint8_t kind, const uint64_t* words, size_t count) {
+				if (kind == static_cast<uint8_t>(TT::Ev::DeferredTaken) && count == 2 &&
+				    words[0] == 2 && words[1] == 1) taken++;
+				if (kind == static_cast<uint8_t>(TT::Ev::DeferredRetained) && count == 3 &&
+				    words[0] == FixtureAddress / TRACKER_REGION_SIZE && words[1] == FixtureAddress &&
+				    words[2] == TRACKER_PAGE_SIZE) retained++;
+			});
+		}
+		if (view.op == static_cast<uint8_t>(TT::Op::ApplyDeferredProtection)) top_applied++;
+		if (view.op == static_cast<uint8_t>(TT::Op::DeferredProtectionPending) && view.results == 1) {
+			observed_pending += view.Results()[0];
+			final_deferred = view.Results()[0];
+		}
+	}
+	for (const auto& [parent, seq, offset]: index.nested) {
+		const auto view = Decode(trace.words + offset);
+		if (view.op == static_cast<uint8_t>(TT::Op::ApplyDeferredProtection)) nested_applied++;
+	}
+	Require(index.skipped == 0 && index.overflows == 0 && index.stop == UINT64_MAX &&
+	        taken == 1 && retained == 1 && nested_applied == (queue_removed ? 1 : 2) &&
+	        top_applied == (queue_removed ? 1 : 0) && observed_pending == (queue_removed ? 1 : 0) &&
+	        final_deferred == 0,
+	        "partial deferred callback and final state were not recorded");
 }
 
 void CheckThreadFixture(const Trace& trace, const Index& index) {
@@ -1660,7 +1779,7 @@ int SelfTest(const char* executable) {
 	const auto root = std::filesystem::temp_directory_path() / ("kyty-tracker-replay-" + std::to_string(id));
 	Require(std::filesystem::create_directory(root), "cannot make tracker replay test directory");
 	const auto tool = '"' + std::filesystem::absolute(executable).string() + '"';
-	for (const int fixture: {0, 1, 2, 3, 4, 5, 6, 7}) {
+	for (const int fixture: {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}) {
 #if defined(_WIN32)
 		const auto path = root / (fixture == 1 ? L"hot-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 2 ? L"deferred-\u8ffd\u8de1-\u03a9.bin" :
@@ -1668,12 +1787,15 @@ int SelfTest(const char* executable) {
 		                          fixture == 4 ? L"queued-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 5 ? L"dropped-\u8ffd\u8de1-\u03a9.bin" :
 		                          fixture == 6 ? L"interleaved-\u8ffd\u8de1-\u03a9.bin" :
-		                          fixture == 7 ? L"live-\u8ffd\u8de1-\u03a9.bin" : L"cold-\u8ffd\u8de1-\u03a9.bin");
+		                          fixture == 7 ? L"live-\u8ffd\u8de1-\u03a9.bin" :
+		                          fixture == 8 ? L"partial-deferred-\u8ffd\u8de1-\u03a9.bin" :
+		                          fixture == 9 ? L"partial-queued-\u8ffd\u8de1-\u03a9.bin" : L"cold-\u8ffd\u8de1-\u03a9.bin");
 #else
 		const auto path = root / (fixture == 1 ? "hot.bin" : fixture == 2 ? "deferred.bin" :
 		                          fixture == 3 ? "threads.bin" : fixture == 4 ? "queued.bin" :
 		                          fixture == 5 ? "dropped.bin" : fixture == 6 ? "interleaved.bin" :
-		                          fixture == 7 ? "live.bin" : "cold.bin");
+		                          fixture == 7 ? "live.bin" : fixture == 8 ? "partial-deferred.bin" :
+		                          fixture == 9 ? "partial-queued.bin" : "cold.bin");
 #endif
 		SetTracePath(path);
 		const auto capture = tool + (fixture == 1 ? " --capture-hot" : fixture == 2 ? " --capture-deferred" :
@@ -1681,7 +1803,9 @@ int SelfTest(const char* executable) {
 		                             fixture == 4 ? " --capture-queued-deferred" :
 		                             fixture == 5 ? " --capture-dropped-deferred" :
 		                             fixture == 6 ? " --capture-interleaved-window" :
-		                             fixture == 7 ? " --capture-live" : " --capture");
+		                             fixture == 7 ? " --capture-live" :
+		                             fixture == 8 ? " --capture-partial-deferred" :
+		                             fixture == 9 ? " --capture-partial-queued" : " --capture");
 		const auto result = std::system(capture.c_str());
 		SetTracePath({});
 		Require(result == 0, "enabled tracker recorder fixture failed");
@@ -1695,6 +1819,7 @@ int SelfTest(const char* executable) {
 			else if (fixture == 4 || fixture == 5) CheckQueuedDeferredFixture(trace, index, fixture == 4);
 			else if (fixture == 6) CheckInterleavedWindowFixture(trace, index);
 			else if (fixture == 7) CheckLiveFixture(trace, index);
+			else if (fixture == 8 || fixture == 9) CheckPartialDeferredFixture(trace, index, fixture == 9);
 			else CheckFixture(trace, index);
 			{
 				Driver driver(trace, index, nullptr, false, UINT64_MAX, true);
@@ -1754,6 +1879,16 @@ int main(int argc, char** argv) {
 		if (argc == 2 && std::string_view(argv[1]) == "--capture-deferred") {
 			SetHotMode(false);
 			CaptureDeferredFixture();
+			return 0;
+		}
+		if (argc == 2 && std::string_view(argv[1]) == "--capture-partial-deferred") {
+			SetHotMode(false);
+			CapturePartialDeferredFixture(false);
+			return 0;
+		}
+		if (argc == 2 && std::string_view(argv[1]) == "--capture-partial-queued") {
+			SetHotMode(false);
+			CapturePartialDeferredFixture(true);
 			return 0;
 		}
 		if (argc == 2 && std::string_view(argv[1]) == "--capture-threads") {
