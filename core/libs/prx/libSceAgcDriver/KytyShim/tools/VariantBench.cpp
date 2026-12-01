@@ -970,11 +970,17 @@ struct Tally {
 	std::vector<std::pair<const ManifestModule*, Spec>> normalized;
 	std::vector<ManifestModule>                         fallback_recipes;
 	std::map<std::string, int>                          image_roots;
+	std::map<std::string, int>                          kept_roots;
+	std::map<std::string, int>                          kept_programs;
+	std::map<std::string, size_t>                       recipes_if_data;
 	int                                                 image_recipes_before = 0;
 	int                                                 image_recipes_after  = 0;
 
 	void Merge(const Tally& other) {
 		for (const auto& [kind, count]: other.image_roots) image_roots[kind] += count;
+		for (const auto& [kind, count]: other.kept_roots) kept_roots[kind] += count;
+		for (const auto& [kind, count]: other.kept_programs) kept_programs[kind] += count;
+		for (const auto& [kind, count]: other.recipes_if_data) recipes_if_data[kind] += count;
 		image_recipes_before += other.image_recipes_before;
 		image_recipes_after += other.image_recipes_after;
 		for (const auto& [kind, count]: other.outcomes) outcomes[kind] += count;
@@ -1572,7 +1578,7 @@ struct Bench {
 		return data;
 	}
 
-	static Spec WithoutDataImages(const IR::ResourcePlan& plan, const Spec& spec) {
+	static Spec WithoutDataImages(const IR::ResourcePlan& plan, const Spec& spec, std::string_view also = {}) {
 		const auto roots = plan.info.images.size();
 		const auto data  = DataImages(plan, spec);
 		auto       kept  = spec;
@@ -1580,9 +1586,68 @@ struct Bench {
 		for (size_t index = 0; index < spec.images.size(); ++index) {
 			const auto root = index < roots ? static_cast<uint32_t>(index) : spec.images[index].indirect_root;
 			if (root < roots && data[root] != 0u) continue;
+			if (root < roots && !also.empty() && (KeptImageClass(plan, root) == also || KeptImageLabel(plan, root) == also)) continue;
 			kept.images.push_back(spec.images[index]);
 		}
 		return kept;
+	}
+
+	static std::string_view KeptImageClass(const IR::ResourcePlan& plan, uint32_t index) {
+		const auto& image  = plan.info.images[index];
+		const auto* source = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
+		if (IR::ComputeHeapImage(plan, index) || IR::ComputeBankImage(plan, index)) return "no-host-view";
+		if (image.atomic) return "atomic";
+		if (image.resource_class == IR::ImageResourceClass::Storage) return "storage";
+		if (image.mip_mode != IR::ImageMipMode::None) return "dynamic-mip";
+		if (source != nullptr && source->indirect_descriptor) return "indirect-form";
+		return "other";
+	}
+
+	static std::string KeptImageLabel(const IR::ResourcePlan& plan, uint32_t index) {
+		return std::string(KeptImageClass(plan, index)) + "[" + KeptImageDetail(plan, index) + "]";
+	}
+
+	static std::string KeptImageDetail(const IR::ResourcePlan& plan, uint32_t index) {
+		const auto& image    = plan.info.images[index];
+		const auto* source   = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
+		const auto* indirect = source != nullptr && source->indirect_descriptor ? &*source->indirect_descriptor : nullptr;
+		std::string detail;
+		const auto  tag = [&](bool hit, std::string_view name) {
+            if (!hit) return;
+            if (!detail.empty()) detail += '+';
+            detail += name;
+		};
+		tag(indirect != nullptr, "indirect");
+		tag(source != nullptr && source->dword_count != 8u, source != nullptr ? fmt::format("dwords{}", source->dword_count) : "");
+		tag(image.r128, "r128");
+		tag(image.depth_compare, "depth");
+		tag(image.mip_mode != IR::ImageMipMode::None, "mip");
+		tag(image.cube, "cube");
+		tag(image.atomic64, "atomic64");
+		tag(image.paired_view != IR::ImageResource::NoIndirectImage, "paired");
+		tag(image.dimension == Recompiler::Decoder::ImageDimension::Unknown, "unknown-dimension");
+		tag(image.resource_class == IR::ImageResourceClass::Sampled && image.written, "written");
+		if (indirect != nullptr) {
+			tag(indirect->selector.has_value(), "selector");
+			tag(indirect->pointer_table.has_value(), "pointer-table");
+			tag(indirect->workgroup_axis != UINT32_MAX, "workgroup-axis");
+			tag(!indirect->table_scalar, "vector-table");
+			tag(indirect->table_array, "table-array");
+			tag(!indirect->sources.empty(), "sources");
+			tag(std::ranges::any_of(plan.info.buffers, [&](const auto& buffer) { return buffer.source == image.source; }),
+			    "shared-buffer");
+			tag(std::ranges::any_of(plan.info.samplers, [&](const auto& sampler) { return sampler.source == image.source; }),
+			    "shared-sampler");
+			tag(std::ranges::any_of(plan.info.images,
+			                        [&](const auto& other) {
+				                        return other.source == image.source &&
+				                               (other.resource_class != IR::ImageResourceClass::Sampled || other.written ||
+				                                other.atomic || other.r128 || other.mip_mode != IR::ImageMipMode::None);
+			                        }) &&
+			        image.resource_class == IR::ImageResourceClass::Sampled,
+			    "shared-image");
+		}
+		return detail.empty() ? "plain" : detail;
 	}
 
 	static void CountImageRoots(const IR::ResourcePlan& plan, const Group& group, Tally& tally) {
@@ -1598,6 +1663,18 @@ struct Bench {
 		});
 		if (roots != 0u) ++tally.image_roots["programs-with-images"];
 		if (keyed) ++tally.image_roots["programs-keeping-image-fields"];
+		std::set<std::string_view> classes;
+		for (uint32_t index = 0; index < roots; ++index) {
+			const bool data = IR::ComputeHeapImage(plan, index) || IR::ComputeBankImage(plan, index);
+			if (data && unviewable[index] == 0u) continue;
+			const auto kept_class = KeptImageClass(plan, index);
+			classes.insert(kept_class);
+			++tally.kept_roots[KeptImageLabel(plan, index)];
+			if (g_list)
+				std::printf("kept-image %016llx root %u %s\n", static_cast<unsigned long long>(group.key.program), index,
+				            KeptImageLabel(plan, index).c_str());
+		}
+		for (const auto kept_class: classes) ++tally.kept_programs[std::string(kept_class)];
 		for (uint32_t index = 0; index < roots; ++index)
 			if (unviewable[index] != 0u) ++tally.image_roots["no-host-view"];
 		for (uint32_t index = 0; index < roots; ++index) {
@@ -1695,6 +1772,13 @@ struct Bench {
 			std::vector<Recipe> before;
 			std::vector<Recipe> after;
 			std::vector<Recipe> combined;
+			std::vector<std::string> classes {"atomic", "storage", "dynamic-mip", "indirect-form", "no-host-view", "other"};
+			for (uint32_t root = 0; root < plan.info.images.size(); ++root) {
+				if ((IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root))) continue;
+				auto label = KeptImageLabel(plan, root);
+				if (std::ranges::find(classes, label) == classes.end()) classes.push_back(std::move(label));
+			}
+			std::vector<std::vector<Recipe>> combined_without(classes.size());
 			for (const auto* recipe: group.recipes) {
 				Recipe shape {recipe->push_data_cursor, recipe->specialization};
 				if (std::ranges::find(before, shape) == before.end()) before.push_back(shape);
@@ -1702,10 +1786,17 @@ struct Bench {
 					IR::ReadComputeBufferAddressesAtRunTime(plan, shape.second);
 				Recipe without_images {shape.first, WithoutDataImages(plan, shape.second)};
 				if (std::ranges::find(combined, without_images) == combined.end()) combined.push_back(std::move(without_images));
+				for (size_t kind = 0; kind < classes.size(); ++kind) {
+					Recipe without_class {shape.first, WithoutDataImages(plan, shape.second, classes[kind])};
+					auto&  list = combined_without[kind];
+					if (std::ranges::find(list, without_class) == list.end()) list.push_back(std::move(without_class));
+				}
 				if (std::ranges::find(after, shape) == after.end()) after.push_back(std::move(shape));
 			}
 			tally.buffer_recipes_saved += before.size() - after.size();
 			tally.buffer_image_recipes_saved += before.size() - combined.size();
+			for (size_t kind = 0; kind < classes.size(); ++kind)
+				tally.recipes_if_data[classes[kind]] += combined.size() - combined_without[kind].size();
 			return;
 		}
 		if (verbose) {
@@ -2391,6 +2482,13 @@ int main(int argc, char** argv) {
 		std::printf("compute image roots:");
 		for (const auto& [kind, count]: total.image_roots) std::printf(" %s %d", kind.c_str(), count);
 		std::printf("\n");
+		std::printf("programs keeping image fields, by reason:");
+		for (const auto& [kind, count]: total.kept_programs) std::printf(" %s %d", kind.c_str(), count);
+		std::printf("\nrecipes saved if a reason became data:");
+		for (const auto& [kind, count]: total.recipes_if_data)
+			if (kind.find('[') == std::string::npos) std::printf(" %s %zu", kind.c_str(), count);
+		std::printf("\nimage roots kept in the key, and recipes saved if they became data:\n");
+		for (const auto& [kind, count]: total.kept_roots) std::printf("%6d %6zu %s\n", count, total.recipes_if_data[kind], kind.c_str());
 		return 0;
 	}
 	std::printf("translated %d failed %d missing code %d recipes %d exact %d\n", total.translated, total.failed,
