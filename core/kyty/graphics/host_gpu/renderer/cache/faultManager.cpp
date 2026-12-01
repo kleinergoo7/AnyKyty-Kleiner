@@ -260,7 +260,20 @@ void FaultManager::Process(Reader& reader, uint64_t bitmap_offset, PagesHandler&
 	const auto num_threads    = bitmap_size / 16;
 	const auto num_workgroups = (num_threads + 63) / 64;
 	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
-	dependency.pBufferMemoryBarriers = &post_barrier;
+	const std::array barriers {
+	    post_barrier,
+	    vk::BufferMemoryBarrier2 {
+	        .srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader,
+	        .srcAccessMask = vk::AccessFlagBits2::eShaderWrite,
+	        .dstStageMask  = vk::PipelineStageFlagBits2::eHost,
+	        .dstAccessMask = vk::AccessFlagBits2::eHostRead,
+	        .buffer        = reader.download.Handle(),
+	        .offset        = offset,
+	        .size          = area_size,
+	    },
+	};
+	dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
+	dependency.pBufferMemoryBarriers    = barriers.data();
 	command.pipelineBarrier2(dependency);
 
 	const auto area = reader.current;
