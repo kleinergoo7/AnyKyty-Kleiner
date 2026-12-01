@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <mutex>
 #include <string>
+#include <utility>
 
 namespace Libs::Graphics {
 namespace {
@@ -256,6 +257,7 @@ vk::DescriptorSet DescriptorHeap::CommitPersistentRuntimeTable(uint32_t descript
 	vk::DescriptorPool pool;
 	const auto pool_result = MemoryTelemetry::Create(m_graphics.device, create, pool);
 	if (pool_result != vk::Result::eSuccess) {
+		m_one_shot_pressure |= DescriptorMemoryPressure(pool_result);
 		ReportPersistentDescriptorFailure("runtime table pool creation", pool_result, sizes, m_persistent_pools.size());
 		return {};
 	}
@@ -270,6 +272,7 @@ vk::DescriptorSet DescriptorHeap::CommitPersistentRuntimeTable(uint32_t descript
 	vk::DescriptorSet set;
 	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, &set);
 	if (result != vk::Result::eSuccess) {
+		m_one_shot_pressure |= DescriptorMemoryPressure(result);
 		MemoryTelemetry::Destroy(m_graphics.device, pool);
 		ReportPersistentDescriptorFailure("runtime table set allocation", result, sizes, m_persistent_pools.size());
 		return {};
@@ -462,10 +465,11 @@ size_t DescriptorHeap::ReclaimCompletedOneShotPools() {
 }
 
 uint64_t DescriptorHeap::PendingOneShotSampledImagesUnderPressure() {
-	if (m_one_shot_sampled_images < OneShotSampledImageBudget) return 0;
+	const bool pressure = std::exchange(m_one_shot_pressure, false);
+	if (m_one_shot_sampled_images == 0 || (!pressure && m_one_shot_sampled_images < OneShotSampledImageBudget)) return 0;
 	m_master_semaphore.Refresh();
 	(void)ReclaimCompletedOneShotPools();
-	return m_one_shot_sampled_images >= OneShotSampledImageBudget ? m_one_shot_sampled_images : 0;
+	return pressure || m_one_shot_sampled_images >= OneShotSampledImageBudget ? m_one_shot_sampled_images : 0;
 }
 
 size_t DescriptorHeap::ReclaimCompletedPools() {
@@ -616,6 +620,7 @@ DescriptorHeap::OneShotAllocation DescriptorHeap::TryAllocateOneShot(
 	vk::DescriptorPool pool;
 	const auto pool_result = MemoryTelemetry::Create(m_graphics.device, create, pool);
 	if (pool_result != vk::Result::eSuccess) {
+		m_one_shot_pressure |= DescriptorMemoryPressure(pool_result);
 		return {nullptr, pool_result, "pool creation"};
 	}
 
@@ -627,6 +632,7 @@ DescriptorHeap::OneShotAllocation DescriptorHeap::TryAllocateOneShot(
 	vk::DescriptorSet set;
 	const auto result = m_graphics.device.allocateDescriptorSets(&allocate, &set);
 	if (result != vk::Result::eSuccess) {
+		m_one_shot_pressure |= DescriptorMemoryPressure(result);
 		MemoryTelemetry::Destroy(m_graphics.device, pool);
 		return {nullptr, result, "set allocation"};
 	}
