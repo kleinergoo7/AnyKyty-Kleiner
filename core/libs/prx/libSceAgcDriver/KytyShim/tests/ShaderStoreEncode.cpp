@@ -975,8 +975,10 @@ void RecordedGenericPipelinesServeNewOutputStates() {
     Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, &pixel}) &&
                 RecordedLibrariesWanted({&vertex, nullptr, nullptr, &generic_pixel}),
             "a mixed recorded pipeline did not ask for its libraries");
-    Require(!RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, nullptr}),
-            "a recorded pipeline without a pixel stage asked for libraries it cannot link");
+    Require(RecordedLibrariesWanted({&generic_vertex, nullptr, nullptr, nullptr}),
+            "a generic recorded pipeline without a pixel stage did not ask for its pre-rasterization library");
+    Require(!RecordedLibrariesWanted({&vertex, nullptr, nullptr, nullptr}),
+            "an exact recorded pipeline without a pixel stage asked for libraries ahead");
 
     const std::array<const ShaderModule*, 4> stages {&generic_vertex, nullptr, nullptr, &pixel};
     HW::Context context;

@@ -221,7 +221,7 @@ void PipelineLibraries::Stop() {
 }
 
 bool PipelineLibraries::Eligible(const Stages& stages) {
-	return stages[0] != nullptr && stages[3] != nullptr;
+	return stages[0] != nullptr;
 }
 
 StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded) {

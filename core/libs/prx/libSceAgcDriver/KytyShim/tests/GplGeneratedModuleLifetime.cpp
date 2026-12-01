@@ -505,6 +505,19 @@ int DrawGplGeneratedModuleLifetime() {
 		        "retiring a library must destroy its generated task shader after its pipeline");
 	}
 
+	auto depth_key                        = mesh_key;
+	depth_key.stage_ids                   = {401u, 0u, 0u, 0u};
+	depth_key.rendering.color_count       = 0u;
+	depth_key.rendering.depth_format      = vk::Format::eD32Sfloat;
+	depth_key.static_params.topology      = vk::PrimitiveTopology::eTriangleList;
+	depth_key.static_params.color_mask[0] = 0u;
+	const PipelineLibraries::Stages depth_stages {&rect_vs_mod, nullptr, nullptr, nullptr};
+	PipelineCache::Pipeline         depth_pipeline {};
+	depth_pipeline.native_bindings = true;
+	CreateGraphicsPipelineLayout(graphics, depth_pipeline, depth_key, depth_stages);
+	Require(PipelineLibraries::Eligible(depth_stages) && libraries->Link(depth_pipeline, depth_key, depth_stages),
+	        "PipelineLibraries::Link failed for a pipeline without a pixel stage");
+
 	const auto memory_types = physical.getMemoryProperties();
 	const auto allocate = [&](const vk::MemoryRequirements& needs, vk::MemoryPropertyFlags flags,
 	                          bool device_address = false) {
@@ -709,6 +722,10 @@ int DrawGplGeneratedModuleLifetime() {
 	device.freeMemory(image_memory);
 	device.destroyBuffer(indirect_buf);
 	device.freeMemory(indirect_mem);
+	device.destroyPipeline(depth_pipeline.pipeline);
+	device.destroyPipelineLayout(depth_pipeline.pipeline_layout);
+	device.destroyDescriptorSetLayout(depth_pipeline.descriptor_set_layout);
+	device.destroyDescriptorSetLayout(depth_pipeline.fragment_set_layout);
 	device.destroyPipeline(rect_pipeline.pipeline);
 	device.destroyPipelineLayout(rect_pipeline.pipeline_layout);
 	device.destroyDescriptorSetLayout(rect_pipeline.descriptor_set_layout);

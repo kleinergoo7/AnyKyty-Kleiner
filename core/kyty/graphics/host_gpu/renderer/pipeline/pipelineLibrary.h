@@ -87,7 +87,7 @@ struct StageLibraryStates {
 [[nodiscard]] StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded);
 
 [[nodiscard]] inline bool RecordedLibrariesWanted(const std::array<const ShaderModule*, 4>& stages) {
-	return stages[0] != nullptr && stages[3] != nullptr && std::ranges::any_of(stages, [](const ShaderModule* stage) {
+	return stages[0] != nullptr && std::ranges::any_of(stages, [](const ShaderModule* stage) {
 		       return stage != nullptr && stage->info.bindings.generic_graphics;
 	       });
 }
