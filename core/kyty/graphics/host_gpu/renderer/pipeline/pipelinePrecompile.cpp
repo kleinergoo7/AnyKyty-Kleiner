@@ -190,7 +190,10 @@ std::string PipelineCache::ProgramWaitCause(const ProgramKey& key, const Program
 			continue;
 		}
 		bool named = false;
-		for (const auto [marker, name]: {std::pair {RuntimeBuffersKey, "rb"}, std::pair {RuntimeSamplersKey, "rs"}}) {
+		for (const auto [marker, name]: {std::pair {RuntimeBuffersKey, "rb"},
+		                                 std::pair {RuntimeSamplersKey, "rs"},
+		                                 std::pair {TableShaderKeyMarker, "table"},
+		                                 std::pair {LanePairsKey, "lane-pairs"}}) {
 			if (has(other, marker) != has(key, marker)) {
 				keys.insert(name);
 				named = true;
