@@ -2378,7 +2378,6 @@ void LiveFormatStoreComponents(EmitterState& state, EmitterState::LiveFormat& li
 	});
 }
 
-
 uint32_t LoadLiveFormatted(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                            const MemoryResourceAccess& resource, uint32_t components) {
 	auto&      state = ctx.state;

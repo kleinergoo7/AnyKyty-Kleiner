@@ -69,14 +69,18 @@ void CheckFormattedBufferAndAsyncGating() {
 	Check(std::ranges::none_of(fallback, [](const ComputeRecipeVariant& v) { return v.input.async_compute; }),
 	      "synthesized variants carry no queue");
 
-	const auto has_format = [&](Prospero::BufferFormat format) {
-		return std::ranges::any_of(fallback, [&](const ComputeRecipeVariant& v) {
-			return v.specialization.buffers.size() == 2u &&
-			       v.specialization.buffers[0].descriptor_format == format;
-		});
-	};
-	Check(has_format(Prospero::BufferFormat::k32UInt), "fallback covers k32UInt formatted buffers");
-	Check(has_format(Prospero::BufferFormat::k32Float), "fallback retains k32Float formatted buffers");
+	constexpr auto live_format = IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat;
+	Check(fallback.size() == 1u, "a formatted buffer read at run time needs one synthesized variant, not one per format");
+	Check(std::ranges::all_of(fallback, [&](const ComputeRecipeVariant& v) {
+		      return v.specialization.buffers.size() == 2u &&
+		             (v.specialization.buffers[0].packed_stride & live_format) == live_format &&
+		             v.specialization.buffers[0].descriptor_format == Prospero::BufferFormat::kInvalid;
+	      }),
+	      "synthesized variants read the formatted buffer's format at run time");
+	auto recorded = fallback.front().specialization;
+	recorded.buffers[0] = {.packed_stride = 4u, .descriptor_format = Prospero::BufferFormat::k32Float};
+	IR::ReadComputeBufferAddressesAtRunTime(plan, recorded);
+	Check(recorded == fallback.front().specialization, "an old recipe of another format prepares the synthesized variant");
 
 	for (size_t i = 0; i < fallback.size(); ++i) {
 		auto v_input               = fallback[i].input;
@@ -161,8 +165,10 @@ void CheckDonorSignaturesAndRejections() {
 		Check(v.input.dispatch_thread_dimensions && v.input.dispatch_indirect_threads,
 		      "preserves dispatch_thread_dimensions and dispatch_indirect_threads from donor");
 		Check(!v.input.async_compute, "drops the donor queue");
-		Check(v.specialization.buffers[0].descriptor_format == Prospero::BufferFormat::k32UInt,
-		      "preserves donor formatted buffer format");
+		Check((v.specialization.buffers[0].packed_stride & (IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat)) ==
+		              (IR::RuntimeBufferAddressing | IR::RuntimeBufferFormat) &&
+		          v.specialization.buffers[0].descriptor_format == Prospero::BufferFormat::kInvalid,
+		      "normalizes the donor formatted buffer to the run-time format");
 
 		std::vector<uint32_t> expected_key;
 		auto                  witness_input = base_input;
