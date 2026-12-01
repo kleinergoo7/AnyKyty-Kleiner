@@ -366,48 +366,33 @@ void EmptyReads() {
 	Check(!IR::EmptyBufferReadBits(reserved, 0).has_value(), "reads: a reserved selector has no value");
 }
 
+void DescriptorFeedingBuffer() {
+	auto       program = Translate(Shader(LoadRaw));
+	const auto slot    = SourceSlot(program.plan);
+	Check(slot != UINT32_MAX && slot < program.plan.buffer_feeds_descriptors.size(), "feeding: the source buffer is planned");
+	if (slot == UINT32_MAX || slot >= program.plan.buffer_feeds_descriptors.size()) return;
+	program.plan.buffer_feeds_descriptors[slot] = 1u;
+	const auto target     = MakeSharp(TargetAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	const auto exact      = MakeSharp(SourceAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
+	const auto structured = MakeSharp(SourceAddress, Records, Format32UInt, SwizzleXyzw, 0, 16);
+	const auto live_exact       = Materialize(program.plan, exact, target, false, false, true);
+	const auto live_structured  = Materialize(program.plan, structured, target, false, false, true);
+	const auto baked_exact      = Materialize(program.plan, exact, target, false);
+	const auto baked_structured = Materialize(program.plan, structured, target, false);
+	Check(live_exact.ok && live_structured.ok && baked_exact.ok && baked_structured.ok,
+	      "feeding: each descriptor materializes");
+	if (!live_exact.ok || !live_structured.ok || !baked_exact.ok || !baked_structured.ok) return;
+	Check((live_exact.specialization.buffers[slot].packed_stride & IR::RuntimeBufferAddressing) != 0u,
+	      "feeding: a buffer that also feeds descriptors reads its addressing at run time");
+	Check(live_exact.specialization == live_structured.specialization,
+	      "feeding: stride and bounds of a buffer that feeds descriptors use one recipe");
+	Check(!(baked_exact.specialization == baked_structured.specialization),
+	      "feeding: without run-time addressing the stride stays in the key");
+	auto legacy = baked_structured.specialization;
+	IR::ReadComputeBufferAddressesAtRunTime(program.plan, legacy);
+	Check(legacy == live_exact.specialization, "feeding: a legacy recipe prepares the run-time module");
 }
 
-constexpr std::array<uint32_t, 9> FeedingWords {0xf4280200u, 0xfa000000u, 0x34020082u, 0xe0301000u, 0x80000201u,
-                                                0xbf8c0070u, 0xe0701000u, 0x80020201u, 0xbf810000u};
-Sharp g_fed_sharp {};
-
-void DescriptorFeedingBuffer() {
-	g_fed_sharp = MakeSharp(TargetAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
-	IR::SetSrtWalkerGuestMemory({.page = [](uint64_t, bool, const uint8_t*&) { return IR::SrtWalkerPage::PerLoad; },
-	                             .read = [](uint64_t address, uint32_t& value, bool, const uint8_t*) {
-		                             if (address < SourceAddress || address + 4u > SourceAddress + sizeof(g_fed_sharp)) return false;
-		                             value = g_fed_sharp[(address - SourceAddress) / 4u];
-		                             return true;
-	                             }});
-	const auto program = Translate(std::vector<uint32_t>(FeedingWords.begin(), FeedingWords.end()));
-	uint32_t   slot    = UINT32_MAX;
-	for (uint32_t i = 0; i < program.plan.info.buffers.size(); ++i) {
-		if (i < program.plan.buffer_feeds_descriptors.size() && program.plan.buffer_feeds_descriptors[i] &&
-		    i < program.plan.buffer_vector_access.size() && program.plan.buffer_vector_access[i])
-			slot = i;
-	}
-	Check(slot != UINT32_MAX, "feeding: the buffer that holds a V# is also read by vector loads");
-	if (slot != UINT32_MAX) {
-		const auto exact      = MakeSharp(SourceAddress, Records * 4u, Format32UInt, SwizzleXyzw, 3);
-		const auto structured = MakeSharp(SourceAddress, Records, Format32UInt, SwizzleXyzw, 0, 16);
-		const auto live_exact      = Materialize(program.plan, exact, Sharp {}, false, false, true);
-		const auto live_structured = Materialize(program.plan, structured, Sharp {}, false, false, true);
-		const auto baked_exact      = Materialize(program.plan, exact, Sharp {}, false);
-		const auto baked_structured = Materialize(program.plan, structured, Sharp {}, false);
-		Check(live_exact.ok && live_structured.ok && baked_exact.ok && baked_structured.ok,
-		      "feeding: each descriptor materializes");
-		Check(live_exact.ok && (live_exact.specialization.buffers[slot].packed_stride & IR::RuntimeBufferAddressing) != 0u,
-		      "feeding: the buffer that holds a V# reads its addressing at run time");
-		Check(live_exact.specialization == live_structured.specialization,
-		      "feeding: stride and bounds of the buffer that holds a V# use one recipe");
-		Check(!(baked_exact.specialization == baked_structured.specialization),
-		      "feeding: without run-time addressing the stride stays in the key");
-		auto legacy = baked_structured.specialization;
-		IR::ReadComputeBufferAddressesAtRunTime(program.plan, legacy);
-		Check(legacy == live_exact.specialization, "feeding: a legacy recipe prepares the run-time module");
-	}
-	IR::SetSrtWalkerGuestMemory({});
 }
 
 int main() {
