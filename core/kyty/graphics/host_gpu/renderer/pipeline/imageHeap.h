@@ -316,6 +316,7 @@ private:
 	uint32_t Entry(const Key& key, uint32_t kind, bool table, uint32_t reserve, bool speculative);
 	bool     Arm(Shape& shape, uint32_t kind, const DescriptorValue& value, uint32_t limit, uint32_t& arm);
 	void     Hash(uint32_t index);
+	bool     PublishProfile(uint32_t index, uint32_t profile);
 	void     Settle(uint32_t index);
 	void     Free(uint32_t index);
 	void     Forget(uint32_t index);
@@ -368,7 +369,7 @@ private:
 	Ring&    CurrentRing();
 	void     Snapshot(CommandBuffer& buffer, std::unique_ptr<Buffer>& target);
 	bool     StepSweep();
-	void     PurgeDirectory();
+	void     PurgeDirectory(bool force = false);
 	void     RecordChecks(CommandBuffer& buffer);
 	void     FinishChecks();
 	void     CollectAt(std::chrono::steady_clock::time_point now);

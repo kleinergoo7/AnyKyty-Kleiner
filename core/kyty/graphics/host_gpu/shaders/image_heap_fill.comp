@@ -6,7 +6,7 @@ layout(local_size_x = 64) in;
 
 const uint KeyWords     = 8u;
 const uint EmptyProfile = 0xffffffffu;
-const uint BucketMask   = (1u << 18) - 1u;
+const uint BucketMask   = (1u << 20) - 1u;
 const uint MaxDistance  = 64u;
 const uint MaxArms      = 8u;
 const uint KindShift    = 16u;

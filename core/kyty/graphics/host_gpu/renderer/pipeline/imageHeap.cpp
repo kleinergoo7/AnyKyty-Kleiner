@@ -510,16 +510,9 @@ ImageHeap::Refusal ImageHeap::AdmitKey(Shape& shape, const Slots::KeyWordArray& 
 		return unreadable;
 	}
 	const auto index = Entry(key, kind, true, ReserveFor(shape.profile), table);
-	if (index != 0u && m_elements[index].table && !m_elements[index].freed) {
-		auto& element = m_elements[index];
-		element.born = m_frame;
-		if (std::ranges::find(element.table_profiles, shape.profile) == element.table_profiles.end()) {
-			element.table_profiles.push_back(shape.profile);
-			element.hashed = false;
-		}
-		Hash(index);
-	}
-	if (index == 0u || !m_elements[index].hashed) return Refusal::Capacity;
+	if (index == 0u || !m_elements[index].table || m_elements[index].freed) return Refusal::Capacity;
+	m_elements[index].born = m_frame;
+	if (!PublishProfile(index, shape.profile)) return Refusal::Capacity;
 	uint32_t arm = 0;
 	return Arm(shape, kind, key.value, Slots::MaxArms, arm) ? Refusal::None : Refusal::Arms;
 }
@@ -620,22 +613,53 @@ bool ImageHeap::Arm(Shape& shape, uint32_t kind, const DescriptorValue& value, u
 	return true;
 }
 
+bool ImageHeap::PublishProfile(uint32_t index, uint32_t profile) {
+	auto& element = m_elements[index];
+	if (element.freed || !element.table) return false;
+	if (!element.hashed && !element.table_profiles.empty()) Hash(index);
+	if (m_elements[index].freed || !m_elements[index].table) return false;
+	if (std::ranges::find(m_elements[index].table_profiles, profile) != m_elements[index].table_profiles.end()) {
+		return m_elements[index].hashed;
+	}
+	const auto insert = [&] {
+		const auto& current = m_elements[index];
+		return m_directory.Insert(current.key.value.dwords, profile, index | current.kind << Slots::KindShift, 0u);
+	};
+	if (!insert()) {
+		if (!m_dead.empty() || m_directory.Negative() != 0u) PurgeDirectory(true);
+		if (m_elements[index].freed || !insert()) {
+			if (!m_elements[index].freed && m_elements[index].table_profiles.empty()) {
+				m_elements[index].table = false;
+				Settle(index);
+			}
+			return false;
+		}
+	}
+	auto& current = m_elements[index];
+	current.table = true;
+	current.table_profiles.push_back(profile);
+	current.hashed = true;
+	return true;
+}
+
 void ImageHeap::Hash(uint32_t index) {
 	auto& element = m_elements[index];
 	if (element.hashed) return;
-	const auto publish = [&](uint32_t profile) {
-		return m_directory.Insert(element.key.value.dwords, profile, index | element.kind << Slots::KindShift, 0u);
-	};
-	if (std::ranges::all_of(element.table_profiles, publish)) {
-		element.hashed = true;
+	const auto profiles = std::move(element.table_profiles);
+	element.table_profiles.clear();
+	++element.refs;
+	for (const auto profile: profiles) {
+		m_elements[index].table = true;
+		if (!PublishProfile(index, profile)) Invalidate(profile);
+	}
+	auto& current = m_elements[index];
+	--current.refs;
+	if (!current.table_profiles.empty()) {
+		current.table  = true;
+		current.hashed = true;
 		return;
 	}
-	for (const auto profile: element.table_profiles) {
-		(void)m_directory.Erase(element.key.value.dwords, profile);
-		Invalidate(profile);
-	}
-	element.table_profiles.clear();
-	element.table = false;
+	current.table = false;
 	Settle(index);
 }
 
@@ -976,14 +1000,17 @@ void ImageHeap::Requeue() {
 		}
 		const auto replacement = Entry(key, kind, true, reserve, speculative);
 		if (replacement != 0u) {
-			auto& element = m_elements[replacement];
+			++m_elements[replacement].refs;
 			for (const auto profile: profiles) {
-				if (std::ranges::find(element.table_profiles, profile) == element.table_profiles.end()) {
-					element.table_profiles.push_back(profile);
-				}
+				m_elements[replacement].table = true;
+				if (!PublishProfile(replacement, profile)) Invalidate(profile);
 			}
-			element.hashed = false;
-			Hash(replacement);
+			auto& element = m_elements[replacement];
+			--element.refs;
+			if (element.table_profiles.empty()) {
+				element.table = false;
+				Settle(replacement);
+			}
 		}
 	}
 	m_requeue.clear();
@@ -1692,7 +1719,7 @@ bool ImageHeap::StepSweep() {
 	return false;
 }
 
-void ImageHeap::PurgeDirectory() {
+void ImageHeap::PurgeDirectory(bool force) {
 	for (const auto& [words, profile]: m_dead) {
 		if (const auto* bucket = m_directory.Find(words, profile);
 		    bucket != nullptr && (bucket->flags & Slots::DeadFlag) != 0u) {
@@ -1702,7 +1729,8 @@ void ImageHeap::PurgeDirectory() {
 	}
 	m_capacity_changed |= !m_dead.empty();
 	m_dead.clear();
-	if (m_directory.Negative() <= Slots::BucketCount / 8u) return;
+	const auto limit = force ? size_t {0} : Slots::BucketCount / 8u;
+	if (m_directory.Negative() <= limit) return;
 	m_capacity_changed = true;
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) Invalidate(profile);
 	m_directory.Rebuild([](const Slots::Bucket& bucket) { return (bucket.flags & Slots::NegativeFlag) == 0u; },
