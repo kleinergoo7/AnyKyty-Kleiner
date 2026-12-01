@@ -1562,25 +1562,47 @@ struct Bench {
 		return found != shared_recipes->end() && std::ranges::find(found->second, spec) != found->second.end();
 	}
 
+	static std::vector<uint8_t> DataImages(const IR::ResourcePlan& plan, const Spec& spec) {
+		const auto           roots = plan.info.images.size();
+		std::vector<uint8_t> data(roots, 0u);
+		for (uint32_t root = 0; root < roots; ++root)
+			data[root] = IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root);
+		for (size_t index = 0; index < spec.images.size(); ++index) {
+			const auto root = index < roots ? static_cast<uint32_t>(index) : spec.images[index].indirect_root;
+			if (root < roots && data[root] != 0u && !IR::ComputeImageViewHeapable(plan, root, spec.images[index]))
+				data[root] = 0u;
+		}
+		return data;
+	}
+
 	static Spec WithoutDataImages(const IR::ResourcePlan& plan, const Spec& spec) {
 		const auto roots = plan.info.images.size();
+		const auto data  = DataImages(plan, spec);
 		auto       kept  = spec;
 		kept.images.clear();
 		for (size_t index = 0; index < spec.images.size(); ++index) {
 			const auto root = index < roots ? static_cast<uint32_t>(index) : spec.images[index].indirect_root;
-			if (root < roots && (IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root))) continue;
+			if (root < roots && data[root] != 0u) continue;
 			kept.images.push_back(spec.images[index]);
 		}
 		return kept;
 	}
 
 	static void CountImageRoots(const IR::ResourcePlan& plan, const Group& group, Tally& tally) {
-		const auto roots = plan.info.images.size();
+		const auto           roots = plan.info.images.size();
+		std::vector<uint8_t> unviewable(roots, 0u);
+		for (const auto* module: group.recipes) {
+			const auto data = DataImages(plan, module->specialization);
+			for (uint32_t root = 0; root < roots; ++root)
+				unviewable[root] |= data[root] == 0u && (IR::ComputeHeapImage(plan, root) || IR::ComputeBankImage(plan, root));
+		}
 		const bool keyed = std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(roots)), [&](uint32_t index) {
-			return !IR::ComputeHeapImage(plan, index) && !IR::ComputeBankImage(plan, index);
+			return unviewable[index] != 0u || (!IR::ComputeHeapImage(plan, index) && !IR::ComputeBankImage(plan, index));
 		});
 		if (roots != 0u) ++tally.image_roots["programs-with-images"];
 		if (keyed) ++tally.image_roots["programs-keeping-image-fields"];
+		for (uint32_t index = 0; index < roots; ++index)
+			if (unviewable[index] != 0u) ++tally.image_roots["no-host-view"];
 		for (uint32_t index = 0; index < roots; ++index) {
 			const auto& image = plan.info.images[index];
 			const auto* source = image.source < plan.descriptor_sources.size() ? &plan.descriptor_sources[image.source] : nullptr;
@@ -2386,6 +2408,9 @@ int main(int argc, char** argv) {
 		std::printf("compute recipes with heap and bank images left out of the key %zu -> %zu; %d of %d programs with images keep image fields\n",
 		            before, before - total.buffer_image_recipes_saved, total.image_roots["programs-keeping-image-fields"],
 		            total.image_roots["programs-with-images"]);
+		std::printf("compute image roots:");
+		for (const auto& [kind, count]: total.image_roots) std::printf(" %s %d", kind.c_str(), count);
+		std::printf("\n");
 		return 0;
 	}
 	std::printf("translated %d failed %d missing code %d recipes %d exact %d\n", total.translated, total.failed,
