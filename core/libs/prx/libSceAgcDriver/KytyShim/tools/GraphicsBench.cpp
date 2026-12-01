@@ -15,6 +15,7 @@
 #include <set>
 #include <regex>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -547,6 +548,35 @@ int main(int argc, char** argv) {
 	std::printf("startup libraries ahead: %u generic or mixed pipelines need %zu pre-rasterization and %zu fragment "
 	            "shader libraries (layout counted per stage set, an upper bound)\n",
 	            wanting, pre_rasterization.size(), fragment_shader.size());
+	{
+		using Raster   = std::tuple<uint32_t, bool, bool, uint32_t, bool, bool, uint32_t>;
+		using Fragment = std::tuple<uint32_t, bool, bool>;
+		std::set<std::pair<uint64_t, Raster>>   raster_libraries;
+		std::set<std::pair<uint64_t, Fragment>> fragment_libraries;
+		std::unordered_set<uint64_t>            vertex_programs, pixel_programs, exact_vertex, exact_pixel;
+		for (const auto& pipeline: all.pipelines) {
+			if (!prepared.contains(ManifestPipelineIdentity(pipeline))) continue;
+			const auto vertex = pipeline.stages[0];
+			const auto pixel  = pipeline.stages[3];
+			if (vertex == ManifestNoStage || pixel == ManifestNoStage || !Graphics(all.modules[vertex].stage)) continue;
+			const auto& params = pipeline.key.static_params;
+			const auto  vp     = all.modules[vertex].ProgramHash();
+			const auto  pp     = all.modules[pixel].ProgramHash();
+			vertex_programs.insert(vp);
+			pixel_programs.insert(pp);
+			if (!all.modules[vertex].generic_graphics) exact_vertex.insert(vertex);
+			if (!all.modules[pixel].generic_graphics) exact_pixel.insert(pixel);
+			raster_libraries.insert({vp, {static_cast<uint32_t>(all.modules[vertex].stage), params.negative_one_to_one,
+			                              params.depth_clip_enable, params.patch_control_points, params.merged_hull,
+			                              params.provoking_vtx_last, static_cast<uint32_t>(params.polygon_mode)}});
+			fragment_libraries.insert({pp, {params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable}});
+		}
+		std::printf("one library per stage and program: %zu vertex or mesh programs, %zu pixel programs in prepared "
+		            "pipelines with a pixel stage; keyed by program and real static state: pr %zu fs %zu; %zu exact "
+		            "vertex and %zu exact pixel modules still in them\n",
+		            vertex_programs.size(), pixel_programs.size(), raster_libraries.size(), fragment_libraries.size(),
+		            exact_vertex.size(), exact_pixel.size());
+	}
 	for (const auto& path: sessions) {
 		PipelineManifest loaded;
 		if (!LoadManifest(ReadAll(path.c_str()), loaded)) {

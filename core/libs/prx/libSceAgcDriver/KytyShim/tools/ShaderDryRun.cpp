@@ -230,19 +230,13 @@ struct Translator {
 	const HostProfile& host;
 	const Options& settings;
 	std::unordered_set<uint64_t> runtime_strides;
-	std::unordered_map<uint64_t, std::vector<uint32_t>> tables;
 
 	void Observe(const ManifestModule& recipe) {
-		if (recipe.stage == ShaderType::Compute) {
-			if (std::ranges::any_of(recipe.specialization.buffers, [](const auto& buffer) {
-				    return IR::HasRuntimeStride(buffer.packed_stride);
-			    })) runtime_strides.insert(recipe.ProgramHash());
-		} else if (!recipe.generic_graphics && !recipe.specialization.images.empty()) {
-			const auto& images = recipe.specialization.images;
-			auto& capacities = tables[recipe.ProgramHash()];
-			if (capacities.size() < images.size()) capacities.resize(images.size());
-			for (size_t i = 0; i < images.size(); ++i) capacities[i] = std::max(capacities[i], images[i].table_capacity);
-		}
+		if (recipe.stage == ShaderType::Compute &&
+		    std::ranges::any_of(recipe.specialization.buffers, [](const auto& buffer) {
+			    return IR::HasRuntimeStride(buffer.packed_stride);
+		    }))
+			runtime_strides.insert(recipe.ProgramHash());
 	}
 
 	bool Translate(const ManifestModule& recipe, std::span<const uint32_t> text, std::span<const uint32_t> back,
@@ -263,9 +257,7 @@ struct Translator {
 		auto translated = Recompiler::TranslateProgram(source->linked ? source->linked->decoded : source->decoded, options);
 		const auto plan = IR::ExtractResourcePlan(translated.program);
 		auto specialization = recipe.specialization;
-		const auto found = tables.find(recipe.ProgramHash());
-		const std::span<const uint32_t> recorded = found == tables.end() ? std::span<const uint32_t> {} : found->second;
-		if (!ResolveManifestSpecialization(recipe, translated.program, plan, recorded, specialization, refusal)) {
+		if (!ResolveManifestSpecialization(recipe, translated.program, plan, specialization, refusal)) {
 			if (recipe.generic_graphics) refusal.insert(0, "generic_");
 			return false;
 		}

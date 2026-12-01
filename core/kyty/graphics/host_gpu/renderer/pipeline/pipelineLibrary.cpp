@@ -7,6 +7,7 @@
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -398,6 +399,16 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 		return false;
 	}
 	const auto elapsed = Elapsed(started);
+	if (!cached && built.pipeline &&
+	    (library->part == PipelineLibraryPart::PreRasterization || library->part == PipelineLibraryPart::FragmentShader)) {
+		const bool fragment = library->part == PipelineLibraryPart::FragmentShader;
+		const auto* stage   = library->stages[fragment ? 3 : 0];
+		GraphicsDefects::Note(fragment ? GraphicsDefects::Kind::FragmentShader : GraphicsDefects::Kind::PreRasterization,
+		                      mode == BuildMode::RecordedCompile ? "recorded"
+		                      : library->ahead                   ? "ahead"
+		                                                         : "link",
+		                      std::chrono::nanoseconds(elapsed), stage != nullptr ? stage->info.shader_hash : 0u);
+	}
 	switch (mode) {
 		case BuildMode::Compile:
 			m_build_ns[index].fetch_add(elapsed, std::memory_order_relaxed);
@@ -843,6 +854,7 @@ void PipelineLibraries::LogStats() {
 	    m_claimed.load(std::memory_order_relaxed), m_failed.load(std::memory_order_relaxed), optimized,
 	    avg_ms(m_optimized_ns.load(std::memory_order_relaxed), optimized),
 	    m_built_ahead.load(std::memory_order_relaxed), m_ahead_covered.load(std::memory_order_relaxed)));
+	Log::WriteToConsoleAndLog(fmt::format("[kyty-gpl] defects: {}\n", GraphicsDefects::Summary()));
 }
 
 }
