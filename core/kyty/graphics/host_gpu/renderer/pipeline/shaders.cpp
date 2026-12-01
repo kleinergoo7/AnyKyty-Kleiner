@@ -416,6 +416,23 @@ uint64_t ProcessId() {
 #endif
 }
 
+std::filesystem::path BinaryCachePath(const std::filesystem::path& path) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	auto native = path;
+	native.make_preferred();
+	if (native.native().starts_with(LR"(\\?\)") || native.native().starts_with(LR"(\\.\)")) return native;
+	std::error_code error;
+	const auto absolute = std::filesystem::absolute(native, error);
+	if (error) return native;
+	const auto normalized = absolute.lexically_normal();
+	const auto& full = normalized.native();
+	if (full.starts_with(LR"(\\)")) return std::filesystem::path(LR"(\\?\UNC\)" + full.substr(2));
+	return std::filesystem::path(LR"(\\?\)" + full);
+#else
+	return path;
+#endif
+}
+
 bool WriteComputeBinaryFile(const std::filesystem::path& path, const ComputeBinaryHeader& header,
                             std::span<const ComputeBinaryRecord> records,
                             std::span<const std::vector<uint8_t>> blobs) {
@@ -506,8 +523,8 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	if (!header.device.Valid() || !header.pipeline.Valid()) {
 		return std::nullopt;
 	}
-	const auto path = graphics.compute_pipeline_binary_directory /
-	                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash());
+	const auto path = BinaryCachePath(graphics.compute_pipeline_binary_directory /
+	                                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash()));
 	auto& stripe = g_binary_capture[std::filesystem::hash_value(path) % g_binary_capture.size()];
 	const std::lock_guard lock(stripe.mutex);
 	const auto published = stripe.generations.find(path);

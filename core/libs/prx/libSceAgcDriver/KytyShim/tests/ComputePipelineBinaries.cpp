@@ -495,6 +495,28 @@ int Run(GraphicContext& graphics) {
 			      "the pipeline restored after concurrent captures computes a wrong value");
 			Destroy(graphics, pipeline);
 
+#if defined(_WIN32)
+			constexpr size_t CacheDirectoryLength = 220;
+			Require(directory.native().size() + 1 < CacheDirectoryLength, "the temporary root is too long for the path test");
+			const auto long_directory =
+			    directory / std::string(CacheDirectoryLength - directory.native().size() - 1, 'a');
+			fs::create_directories(long_directory);
+			graphics.compute_pipeline_binary_directory = fs::proximate(long_directory, fs::current_path());
+			Check(Create(graphics, pipeline, big, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
+			      "creating a compute pipeline in the long cache directory failed");
+			Destroy(graphics, pipeline);
+			const auto long_files = ListFiles(long_directory);
+			Check(long_files.binaries == 1 && long_files.temporary == 0,
+			      "the long cache directory did not save exactly one binary with no temporary files");
+			const bool restored = Restore(graphics, pipeline, big);
+			Check(restored, "the compute pipeline binary in the long cache directory was not restored");
+			if (restored) {
+				Check(dispatcher.Run(pipeline, 43u) == Expected(43u, BigSteps),
+				      "the compute pipeline restored from the long cache directory computes a wrong value");
+			}
+			Destroy(graphics, pipeline);
+#endif
+
 			if (g_failures == 0) {
 				std::printf("%s: ok (%s, %u words, file %ju bytes, compile %.1f ms, restore %.1f ms)\n", Name,
 				            graphics.physical_device_properties.deviceName.data(), big.spirv_words,
