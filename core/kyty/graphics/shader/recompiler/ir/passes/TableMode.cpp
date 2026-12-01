@@ -109,7 +109,8 @@ bool EnterTableMode(Program& program, std::string& reason) {
 	};
 	for (const auto& buffer: program.info.buffers) {
 		if (buffer.indirect_root != BufferResource::NoIndirectBuffer ||
-		    buffer.indirect_write_table || (buffer.packed_stride & ((1u << 14u) | (1u << 20u))) != 0)
+		    buffer.indirect_write_table ||
+		    (buffer.packed_stride & (RuntimeBufferAddressing | (1u << 14u) | (1u << 20u))) != 0)
 			return refuse("an aliased, indirect, swizzled or ADD_TID buffer");
 		if (!words_of(buffer.source, 4, plan.buffers.emplace_back()))
 			return refuse("a buffer descriptor table mode cannot evaluate");

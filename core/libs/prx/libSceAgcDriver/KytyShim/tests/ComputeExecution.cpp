@@ -428,6 +428,7 @@ struct Dispatch {
 	std::vector<std::pair<uint32_t, uint32_t>>* storage_texels = nullptr;
 	bool*                              refused        = nullptr;
 	bool*                              runtime_read   = nullptr;
+	bool                               specialize_buffers = false;
 };
 
 struct ClassTexture {
@@ -492,11 +493,13 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	if (stored_word) *stored_word = StoredWord(translated.program);
 	const bool lane_local         = translated.program.lane_local;
 	const auto plan               = Recompiler::IR::ExtractResourcePlan(translated.program);
-	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data};
+	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data,
+	                                                .runtime_compute_buffer_addresses = !dispatch.specialize_buffers};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
 	if (dispatch.fallback_from != nullptr) {
-		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from};
+		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from,
+		                                              .runtime_compute_buffer_addresses = !dispatch.specialize_buffers};
 		Recompiler::IR::ResourceSnapshot       first_snapshot;
 		Recompiler::IR::ResourceSnapshot       live;
 		Recompiler::IR::ResourceSpecialization natural;
@@ -570,9 +573,6 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		written[index]    = resource.written;
 		std::memcpy(buffers[index].mapped, host, bytes);
 		shader_data[layout.MemorySizeDword() + index] = static_cast<uint32_t>(bytes);
-		if (index < layout.stride_count && Recompiler::IR::HasRuntimeStride(resource.packed_stride)) {
-			shader_data[layout.StrideDword() + index] = Recompiler::IR::RuntimeStrideData(descriptor);
-		}
 	}
 	for (uint32_t index = 0; index < buffer_count; index++) {
 		Require(static_cast<bool>(buffers[index].buffer), what + ": buffer descriptor " + std::to_string(index) + " has no resource");
@@ -2199,7 +2199,7 @@ void RuntimeFormatStores(const Gpu& gpu) {
 	                              F::k32SInt,   F::k16Float,   F::k32Float,  F::k8UNorm,    F::k16UNorm,
 	                              F::k8SNorm,   F::k16SNorm,   F::k8UScaled, F::k16UScaled, F::k8SScaled,
 	                              F::k16SScaled, F::k16_16Float, F::k8_8_8_8UNorm, F::k32_32UInt, F::k8_8SNorm,
-	                              F::k16_16_16_16SInt, F::k8_8_8_8UScaled};
+	                              F::k16_16_16_16SInt, F::k8_8_8_8UScaled, F::k11_11_10UInt, F::k10_10_10_2UInt};
 	constexpr std::array<std::array<uint32_t, 7>, 4> codes16 {{
 	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe2101000u, 0x80010201u, 0xbf810000u},
 	    {0x34020084u, 0xe0381000u, 0x80000201u, 0xbf8c3f70u, 0xe2141000u, 0x80010201u, 0xbf810000u},
@@ -2231,7 +2231,7 @@ void RuntimeFormatStores(const Gpu& gpu) {
 			const auto name = std::string("runtime format store ") + std::to_string(static_cast<uint32_t>(format)) + " with " +
 			                  std::to_string(components) + " component(s)" + (data_bits == 16u ? " of 16 bits" : "");
 			expected.fill(0xa5u);
-			const auto bytes = info.component_bits[0] / 8u;
+			const auto bytes = info.packed_bitfield ? 4u : info.component_bits[0] / 8u;
 			const auto data_of = [&](uint32_t tid, uint32_t component) {
 				if (component >= components) return std::pair<uint32_t, bool> {0u, false};
 				if (data_bits == 32u) {
@@ -2243,10 +2243,20 @@ void RuntimeFormatStores(const Gpu& gpu) {
 				return std::pair<uint32_t, bool> {half, HalfIsNan(half)};
 			};
 			for (uint32_t tid = 0; tid < Threads; ++tid) {
+				uint32_t packed = 0;
 				for (uint32_t component = 0; component < info.component_count; ++component) {
-					const auto stored = ExpectedStoredComponent(info, data_of(tid, component).first, data_bits);
-					for (uint32_t byte = 0; byte < bytes; ++byte)
-						expected[tid * Lane + component * bytes + byte] = static_cast<uint8_t>(stored >> (byte * 8u));
+					auto component_info = info;
+					component_info.component_bits[0] = info.component_bits[component];
+					const auto stored = ExpectedStoredComponent(component_info, data_of(tid, component).first, data_bits);
+					if (info.packed_bitfield) {
+						packed |= stored << info.component_bit_offset[component];
+					} else {
+						for (uint32_t byte = 0; byte < bytes; ++byte)
+							expected[tid * Lane + component * bytes + byte] = static_cast<uint8_t>(stored >> (byte * 8u));
+					}
+				}
+				if (info.packed_bitfield) {
+					std::memcpy(expected.data() + tid * Lane, &packed, sizeof(packed));
 				}
 			}
 			bool runtime_format = false;
@@ -2257,14 +2267,14 @@ void RuntimeFormatStores(const Gpu& gpu) {
 				dispatch.name           = name.c_str();
 				dispatch.code           = data_bits == 16u ? codes16[components - 1u] : codes[components - 1u];
 				dispatch.threads        = Threads;
-				dispatch.fallback       = fallback;
+				dispatch.specialize_buffers = !fallback;
 				dispatch.runtime_format = fallback ? &runtime_format : nullptr;
 				dispatch.user_data =
 				    TwoBuffers(BufferDescriptor(input.data(), Threads * 16u, 0u, 0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)),
 				               BufferDescriptor(output.data(), Threads * Lane, 0u, word3));
 				Require(Run(gpu, dispatch), name + ": the dispatch did not run");
 			}
-			Check(runtime_format, name + ": the fallback reads the stored format at run time");
+			Check(runtime_format, name + ": the store reads the format at run time");
 			uint32_t mismatches = 0;
 			for (uint32_t byte = 0; byte < expected.size() && mismatches < 4u; ++byte) {
 				const auto tid       = byte / Lane;
@@ -2316,16 +2326,14 @@ void RuntimeFormatLoads16(const Gpu& gpu) {
 				dispatch.name         = name.c_str();
 				dispatch.code         = code;
 				dispatch.threads      = Threads;
-				dispatch.fallback     = fallback;
+				dispatch.specialize_buffers = !fallback;
 				dispatch.runtime_read = fallback ? &runtime_read : nullptr;
 				dispatch.user_data    = TwoBuffers(BufferDescriptor(input.data(), Threads * 16u, 0u, word3),
 				                                   BufferDescriptor(output.data(), Threads * 16u, 0u,
 				                                                    0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u)));
 				Require(Run(gpu, dispatch), name + ": the dispatch did not run");
 			}
-			const auto info   = Recompiler::Format::GetFormatInfo(format);
-			const bool narrow = info.component_bits[0] < 32u;
-			Check(runtime_read || narrow, name + ": the fallback reads the buffer format at run time");
+			Check(runtime_read, name + ": the load reads the format at run time");
 			uint32_t mismatches = 0;
 			for (uint32_t word = 0; word < natural_output.size() && mismatches < 4u; ++word) {
 				if (natural_output[word] == fallback_output[word]) continue;

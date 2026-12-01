@@ -89,6 +89,7 @@ std::vector<Dispatch> dispatches(bool reference) {
          reference ? sharp(Zeros, Lanes * 4u, Format8UNorm, SwizzleX001)
                    : Sharp{static_cast<std::uint32_t>(Input), static_cast<std::uint32_t>(Input >> 32u), Lanes * 4u, 0u},
          rowTarget(6)},
+        {FormattedCode, sharp(Input, Lanes * 4u, Format32UInt, SwizzleXyzw), rowTarget(7)},
     };
     if (!reference) list.push_back({RawCode, sharp(Input, Lanes * 4u), sharp(Output + 3 * Row, 0u)});
     return list;
@@ -268,12 +269,9 @@ int main(int argc, char** argv) {
             failure = "an empty buffer did not read as zero, or a write to an empty buffer landed";
         } else if (count(expected.log, BuildLine) != 2) {
             failure = "the reference replay did not build exactly one module per shader";
-        } else if (sharing && (builds != 3 || shares == 0)) {
-            failure = "an empty buffer slot built a variant of its own (" + std::to_string(builds) + " builds, " +
-                      std::to_string(shares) + " shared)";
-        } else if (!sharing && (builds != 4 || shares != 0)) {
-            failure = "with sharing off, each null slot should build its own variant (" + std::to_string(builds) +
-                      " builds, " + std::to_string(shares) + " shared)";
+        } else if (builds != 2 || shares != 0) {
+            failure = "expected one module per program across empty and populated buffers (" +
+                      std::to_string(builds) + " builds, " + std::to_string(shares) + " shared)";
         }
         if (!failure.empty()) {
             std::cerr << failure << '\n';

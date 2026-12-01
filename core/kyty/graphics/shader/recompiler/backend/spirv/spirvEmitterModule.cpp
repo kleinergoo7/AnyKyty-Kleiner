@@ -795,6 +795,13 @@ void DefineInputs(EmitterState& state) {
 	} else if (state.program.lane_local && state.program.info.subgroup_local_invocation_id) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 	}
+	if (state.program.stage == ShaderType::Compute && state.input_info.compute->host_subgroup_size != 0u &&
+	    state.input_info.compute->host_subgroup_size < 32u &&
+	    std::ranges::any_of(state.program.info.buffers, [](const auto& buffer) {
+		    return (buffer.packed_stride & IR::RuntimeBufferAddressing) != 0u;
+	    })) {
+		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
+	}
 	for (auto& input: state.inputs) {
 		if (state.program.stage == ShaderType::Pixel &&
 		    input.kind == IR::StageInputKind::Parameter) {
