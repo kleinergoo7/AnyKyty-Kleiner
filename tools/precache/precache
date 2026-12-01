@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import argparse
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
 import ctypes.util
@@ -9,13 +9,14 @@ import json
 import mmap
 import os
 import re
+import shutil
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from itertools import islice
 from pathlib import Path
 
@@ -156,29 +157,61 @@ def recipe_environment(binary):
     return None
 
 
+def reuse_inventory(args):
+    source = args.reuse_inventory
+    for name in ('shaders.code', 'creation-records.bin'):
+        if not (source / name).is_file() or (source / name).stat().st_size == 0:
+            print(f'precache: {source} has no {name}: not a finished inventory', file=sys.stderr)
+            return None
+    if args.program_recipes:
+        recipes = source / 'compute-recipes.txt'
+        if not recipes.is_file() or not recipes.read_text().startswith('kyty compute recipes 2'):
+            print(f'precache: {source} has no program-keyed compute-recipes.txt', file=sys.stderr)
+            return None
+    args.output.mkdir()
+    for entry in sorted(source.iterdir()):
+        if not entry.is_file() or entry.name.startswith('graphics-'):
+            continue
+        try:
+            os.link(entry, args.output / entry.name)
+        except OSError:
+            shutil.copy2(entry, args.output / entry.name)
+    return [(image, None) for image in (*args.auto_bindings, *(image for image, _ in args.bindings))]
+
+
 def inventory(args, binary):
     images = dict.fromkeys([*args.image, *args.auto_bindings, *(image for image, _ in args.bindings)])
-    scan = subprocess.run([binary, '--inventory', args.assets, args.output, *images])
-    if scan.returncode != 0:
-        return scan.returncode
     tools = Path(__file__).resolve().parents[1]
     store = args.output / 'shaders.code'
-    bindings = list(args.bindings)
     env = recipe_environment(binary)
-    for number, image in enumerate(args.auto_bindings):
-        mapping = args.output / f'elf-bindings-{number}.map'
-        extract = subprocess.run([sys.executable, tools / 'kyty_elf_shader_bindings.py', image, store, '--output', mapping],
-                                 env=env)
-        if extract.returncode != 0:
-            return extract.returncode
-        bindings.append((image, mapping))
-    command = [sys.executable, tools / 'compute_recipes.py', store, args.output / 'creation-records.bin',
-               '--output', args.output / 'compute-recipes.txt']
-    if args.program_recipes:
-        command.append('--per-program')
-    for image, mapping in bindings:
-        command.extend(('--bindings', image, mapping))
-    recipes = subprocess.run(command, env=env)
+    if args.reuse_inventory is not None:
+        if args.graphics_bundle is None:
+            print('precache: --reuse-inventory needs --graphics-bundle', file=sys.stderr)
+            return 64
+        bindings = reuse_inventory(args)
+        if bindings is None:
+            return 66
+        recipes = subprocess.CompletedProcess([], 0)
+    else:
+        jobs = [] if args.jobs is None else [f'--jobs={args.jobs}']
+        scan = subprocess.run([binary, '--inventory', *jobs, args.assets, args.output, *images])
+        if scan.returncode != 0:
+            return scan.returncode
+        bindings = list(args.bindings)
+        for number, image in enumerate(args.auto_bindings):
+            mapping = args.output / f'elf-bindings-{number}.map'
+            extract = subprocess.run([sys.executable, tools / 'kyty_elf_shader_bindings.py', image, store, '--output', mapping],
+                                     env=env)
+            if extract.returncode != 0:
+                return extract.returncode
+            bindings.append((image, mapping))
+        command = [sys.executable, tools / 'compute_recipes.py', store, args.output / 'creation-records.bin',
+                   '--output', args.output / 'compute-recipes.txt']
+        if args.program_recipes:
+            command.append('--per-program')
+        for image, mapping in bindings:
+            command.extend(('--bindings', image, mapping))
+        recipes = subprocess.run(command, env=env)
     if recipes.returncode != 0 or args.graphics_bundle is None:
         return recipes.returncode
     graphics = [sys.executable, tools / 'graphics-precache/bundle.py', args.graphics_bundle,
@@ -394,13 +427,15 @@ def compute_results(translate, inputs, jobs):
         return
     items = iter(inputs)
     with ThreadPoolExecutor(max_workers=jobs) as executor:
-        pending = {executor.submit(translate, item) for item in islice(items, jobs)}
-        while pending:
-            finished, pending = wait(pending, return_when=FIRST_COMPLETED)
-            for item in islice(items, len(finished)):
-                pending.add(executor.submit(translate, item))
-            for result in finished:
-                yield result.result()
+        try:
+            pending = deque(executor.submit(translate, item) for item in islice(items, 2 * jobs))
+            while pending:
+                result = pending.popleft().result()
+                pending.extend(executor.submit(translate, item) for item in islice(items, 1))
+                yield result
+        except BaseException:
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
 
 
 def prepare(args, binary):
@@ -585,6 +620,10 @@ def main():
     scan.add_argument('--graphics-bundle', type=Path, metavar='ASSET',
                       help='also export shipped shader stage pairs and render-state selections from a readable effect bundle, '
                            'and the graphics stage states for prepare-graphics --effects (code alone, code and effects)')
+    scan.add_argument('--jobs', type=int, metavar='N', help='scan threads (default: logical CPUs minus 4, bounded by available memory)')
+    scan.add_argument('--reuse-inventory', type=Path, metavar='DIR',
+                      help='skip the title scan: link the finished inventory DIR (same executables and options) into the new output '
+                           'directory and only derive the graphics states with --graphics-bundle')
     scan.add_argument('--program-recipes', action='store_true',
                       help='require complete code-store header coverage and emit program-keyed compute recipes')
     select = commands.add_parser('select', help='select shipped compute pass programs for prepare --select')
@@ -601,7 +640,7 @@ def main():
     prep.add_argument('recipes', type=Path, help='legacy or program-keyed compute recipes from inventory')
     prep.add_argument('--select', type=Path)
     prep.add_argument('--signatures', type=Path)
-    prep.add_argument('--jobs', type=int, default=1, help='maximum simultaneous CPU recipe translations')
+    prep.add_argument('--jobs', type=int, metavar='N', help='programs translated at once (default: logical CPUs minus 4)')
     prep.add_argument('--resume', type=Path, help='reuse successful recipes for identical inputs from a prior compute-* directory')
     graphics = commands.add_parser('prepare-graphics', help='prepare generic graphics modules and pipeline signatures')
     graphics.add_argument('store', type=Path)
@@ -633,12 +672,14 @@ def main():
         for path in args.effects:
             command.extend(('--effects', path))
         return subprocess.run(command, env=recipe_environment(args.binary)).returncode
-    if args.command == 'prepare' and args.jobs <= 0:
-        prep.error('--jobs must be positive')
     binary = args.binary.resolve(strict=True)
     if args.command == 'inventory':
         return inventory(args, binary)
     if args.command == 'prepare':
+        if args.jobs is None:
+            args.jobs = max(1, (os.cpu_count() or 1) - 4)
+        elif args.jobs < 1:
+            prep.error('--jobs must be positive')
         return prepare(args, binary)
     return driver(args, binary)
 

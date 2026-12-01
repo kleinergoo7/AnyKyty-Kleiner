@@ -424,7 +424,7 @@ bool EnsureComputeBinaries(GraphicContext& graphics, PipelineCache& cache, unsig
 	return complete;
 }
 
-int InventoryShaders(const char* assets, const char* destination, std::span<char*> input_images) {
+int InventoryShaders(const char* assets, const char* destination, std::span<char*> input_images, uint32_t threads) {
 	std::error_code error;
 	const auto root = std::filesystem::canonical(assets, error);
 	if (error || !std::filesystem::is_directory(root, error)) {
@@ -458,7 +458,7 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 	std::ofstream shipped_recipes(shipped_path, std::ios::binary);
 	std::ofstream report(report_path);
 	const bool written = code_store && creation_records && shipped_recipes && report &&
-	                     WriteShaderInventory(root, images, code_store, creation_records, shipped_recipes, report);
+	                     WriteShaderInventory(root, images, code_store, creation_records, shipped_recipes, report, threads);
 	code_store.close();
 	creation_records.close();
 	shipped_recipes.close();
@@ -479,8 +479,22 @@ int PrepareComputeRecipe(const char* signatures);
 
 int main(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "--inventory") == 0) {
-		if (argc >= 4) return InventoryShaders(argv[2], argv[3], {argv + 4, static_cast<size_t>(argc - 4)});
-		std::fprintf(stderr, "usage: kyty_precache --inventory <assets-directory> <new-output-directory> [image ...]\n");
+		int first = 2;
+		uint32_t threads = 0;
+		if (argc > first && std::strncmp(argv[first], "--jobs=", 7) == 0) {
+			char* end = nullptr;
+			const auto value = std::strtoul(argv[first] + 7, &end, 10);
+			if (end == argv[first] + 7 || *end != '\0' || value == 0 || value > 1024) {
+				std::fprintf(stderr, "kyty_precache: --jobs needs a count from 1 to 1024\n");
+				return 64;
+			}
+			threads = static_cast<uint32_t>(value);
+			first++;
+		}
+		if (argc >= first + 2) {
+			return InventoryShaders(argv[first], argv[first + 1], {argv + first + 2, static_cast<size_t>(argc - first - 2)}, threads);
+		}
+		std::fprintf(stderr, "usage: kyty_precache --inventory [--jobs=N] <assets-directory> <new-output-directory> [image ...]\n");
 		return 64;
 	}
 	if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "--prepare-compute") == 0) {
