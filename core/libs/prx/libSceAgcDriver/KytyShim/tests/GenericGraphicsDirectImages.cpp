@@ -286,7 +286,7 @@ struct Replay {
 };
 
 Replay replay(const std::filesystem::path& tool, const std::filesystem::path& root, const std::string& scenario,
-              const char* phase, Stage stage, const Kind& kind, bool wait_manifest) {
+              const std::string& phase, Stage stage, const Kind& kind, bool wait_manifest, bool ahead = false) {
     const auto directory = root / scenario;
     const auto run = directory / phase;
     std::filesystem::create_directories(directory / "app0" / "sce_sys");
@@ -306,12 +306,14 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
                          quote(log) + " 2>&1";
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(directory);
+    setVariable("KYTY_GPU_PIPELINE", ahead ? "1" : "0");
     std::fflush(nullptr);
 #ifdef _WIN32
     const int status = std::system(('"' + command + '"').c_str());
 #else
     const int status = std::system(command.c_str());
 #endif
+    setVariable("KYTY_GPU_PIPELINE", "0");
     std::filesystem::current_path(previous);
     Replay result;
     result.log = readFile(log);
@@ -459,6 +461,15 @@ int main(int argc, char** argv) {
                         std::string(item.name) + " " + kind.name +
                             ": the direct image must be served by the generic heap form without building a stage or a pipeline",
                         served);
+                const auto ahead = replay(tool, root, item.name, std::string(kind.name) + "-ahead", item.stage, kind, true, true);
+                const auto ahead_first = ahead.log.find(FirstDraw);
+                require(ahead.completed && matches(ahead.out, want, integer, seen) && ahead_first != std::string::npos &&
+                            ahead.log.find(ExactPath) == std::string::npos &&
+                            ahead.log.find(BuildLine, ahead_first) == std::string::npos,
+                        std::string(item.name) + " " + kind.name +
+                            ": resolved ahead by the operation pipeline, with its heap slots taken at the draw, the generic "
+                            "stage read " + seen,
+                        ahead);
                 ++served_kinds;
             }
         }
@@ -494,8 +505,8 @@ int main(int argc, char** argv) {
             std::cout << "generic graphics direct image replay files: " << root << '\n';
         }
         std::cout << "kyty_shim_generic_graphics_direct_images: ok (" << served_kinds
-                  << " direct VS and PS images of other kinds than the seed served through the heap; depth compare through "
-                     "the heap; a T# with no host view on the exact path)\n";
+                  << " direct VS and PS images of other kinds than the seed served through the heap, also resolved ahead; "
+                     "depth compare through the heap; a T# with no host view on the exact path)\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
