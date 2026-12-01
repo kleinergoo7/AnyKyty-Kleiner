@@ -116,7 +116,7 @@ struct ComputeRecipeVariant {
     const ShaderComputeInputInfo&             base_input,
     const ShaderRecompiler::IR::Program&      program,
     const ShaderRecompiler::IR::ResourcePlan& plan,
-    std::span<const ManifestModule>           signatures);
+    std::span<const ManifestModule>           recorded);
 
 }
 

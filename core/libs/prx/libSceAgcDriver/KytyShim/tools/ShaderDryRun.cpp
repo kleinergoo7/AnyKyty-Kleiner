@@ -24,6 +24,15 @@ namespace Recompiler = ShaderRecompiler;
 namespace IR = Recompiler::IR;
 namespace Store = ShaderStoreFormat;
 
+bool DryRunSpecialization(const ManifestModule& recipe, const IR::Program& program, const IR::ResourcePlan& plan,
+                          bool runtime_stride, IR::ResourceSpecialization& specialization, std::string& refusal) {
+	specialization = recipe.specialization;
+	if (!ResolveManifestSpecialization(recipe, program, plan, specialization, refusal)) return false;
+	if (runtime_stride) IR::ReadStridesAtRunTime(plan, specialization);
+	if (recipe.stage == ShaderType::Compute) IR::ShareNullBufferVariants(plan, specialization, runtime_stride);
+	return true;
+}
+
 namespace {
 
 struct HostProfile {
@@ -257,17 +266,14 @@ struct Translator {
 		if (!source) return false;
 		auto translated = Recompiler::TranslateProgram(source->linked ? source->linked->decoded : source->decoded, options);
 		const auto plan = IR::ExtractResourcePlan(translated.program);
-		auto specialization = recipe.specialization;
-		if (!ResolveManifestSpecialization(recipe, translated.program, plan, specialization, refusal)) {
-			if (recipe.generic_graphics) refusal.insert(0, "generic_");
-			return false;
-		}
-		IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
 		const bool runtime_stride = recipe.stage == ShaderType::Vertex || recipe.stage == ShaderType::Mesh ||
 		                            recipe.stage == ShaderType::Pixel ||
 		                            (recipe.stage == ShaderType::Compute && runtime_strides.contains(recipe.ProgramHash()));
-		if (runtime_stride) IR::ReadStridesAtRunTime(plan, specialization);
-		if (recipe.stage == ShaderType::Compute) IR::ShareNullBufferVariants(plan, specialization, runtime_stride);
+		IR::ResourceSpecialization specialization;
+		if (!DryRunSpecialization(recipe, translated.program, plan, runtime_stride, specialization, refusal)) {
+			if (recipe.generic_graphics) refusal.insert(0, "generic_");
+			return false;
+		}
 		const auto bvh = translated.bvh;
 		auto result = Recompiler::CompileProgram(std::move(translated), options, specialization, recipe.push_data_cursor);
 		if (result.spirv.empty()) {
