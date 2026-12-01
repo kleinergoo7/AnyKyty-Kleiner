@@ -4247,7 +4247,7 @@ static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snap
 bool ComputeBankImage(const ResourcePlan& plan, uint32_t index) {
 	if (plan.stage != ShaderType::Compute || index >= plan.info.images.size()) return false;
 	const auto& image = plan.info.images[index];
-	if (image.resource_class != ImageResourceClass::Storage || image.atomic || image.depth_compare || image.r128 ||
+	if (image.resource_class != ImageResourceClass::Storage || image.cube || image.atomic || image.depth_compare || image.r128 ||
 	    image.mip_mode != ImageMipMode::None || image.paired_view != ImageResource::NoIndirectImage ||
 	    image.dimension == Decoder::ImageDimension::Unknown || image.source >= plan.descriptor_sources.size())
 		return false;
@@ -4282,8 +4282,8 @@ static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& va
 	if (raw_sint != Prospero::BufferFormat::kInvalid && raw_sint != Prospero::BufferFormat::k32UInt) conversion = format;
 	auto numeric = Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
 	if (raw_sint != Prospero::BufferFormat::kInvalid) numeric = Prospero::TextureNumericClass::Uint;
-	if (DescriptorDimension(value, image.dimension) != image.dimension || Prospero::IsFmaskTextureFormat(format) ||
-	    conversion != Prospero::BufferFormat::kInvalid ||
+	if (DescriptorIsCube(value) || DescriptorDimension(value, image.dimension) != image.dimension ||
+	    Prospero::IsFmaskTextureFormat(format) || conversion != Prospero::BufferFormat::kInvalid ||
 	    (numeric != Prospero::TextureNumericClass::Float && numeric != Prospero::TextureNumericClass::Uint))
 		return UINT32_MAX;
 	swizzle = CanonicalStorageSwizzle(DescriptorImageSwizzle(value), format);
