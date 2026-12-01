@@ -154,10 +154,10 @@ def program_recipes(binary, wrapper, work, assets, shader):
     try:
         assert recorded.returncode == 0, recorded.stdout + recorded.stderr
         marker, *modules = (root / '_PipelineCache' / 'shaders.compute.kpm').read_text().splitlines()
-        assert len(modules) == 2 and all(f' cs code={digest} ' in module and ' dims' in module for module in modules), modules
-        assert sum(' ithreads' in module for module in modules) == 1, modules
-        assert not any(' t=16,4,1' in module for module in modules), modules
-        assert lines[-1] == '2 modules, recipe status {0: 1}', lines
+        assert len(modules) == 1 and f' cs code={digest} ' in modules[0], modules
+        assert ' dims' not in modules[0] and ' ithreads' not in modules[0] and ' cur=' not in modules[0], modules
+        assert ' t=16,4,1' not in modules[0], modules
+        assert lines[-1] == '1 modules, recipe status {0: 1}', lines
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

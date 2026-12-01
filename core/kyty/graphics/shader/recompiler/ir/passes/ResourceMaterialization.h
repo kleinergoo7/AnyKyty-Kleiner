@@ -82,6 +82,7 @@ void NormalizeComputeTableMappings(ResourceSpecialization& shape, ResourceSnapsh
 void OrderDenseCandidates(ResourceSpecialization& specialization);
 
 bool HasIndirectBuffers(const ResourcePlan& program);
+bool HasIndirectSamplers(const ResourcePlan& program);
 bool IndirectBufferMaterializationFailed();
 bool IndirectSamplerMaterializationFailed();
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
