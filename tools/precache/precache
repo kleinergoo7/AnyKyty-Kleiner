@@ -178,12 +178,18 @@ def prepare(args, binary):
     signatures = compute_signatures(args.signatures) if args.signatures else {}
     if not recipes or selected is not None and len(recipes) != len(selected):
         raise ValueError('missing selected recipes')
+    unprepared = sorted(set(signatures) - set(recipes)) if selected is None else []
     root = Path(tempfile.mkdtemp(prefix='compute-', dir=binary.parent))
     print(root, flush=True)
+    if unprepared:
+        (root / 'unprepared.txt').write_text(''.join(f'{digest:016x}\n' for digest in unprepared))
+        print(f'warning: {len(unprepared)} compute programs of the signatures have no header recipe and are not prepared, '
+              f'listed in {root / "unprepared.txt"}', file=sys.stderr, flush=True)
     cache = root / '_PipelineCache'
     cache.mkdir()
     modules = set()
     counts = Counter()
+    dropped = 0
     decompress = zstd_decoder()
     with args.store.open('rb') as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data, \
          (cache / args.store.name).open('xb') as store, (root / 'results.tsv').open('w', buffering=1) as report:
@@ -219,6 +225,8 @@ def prepare(args, binary):
                         command.append(recorded)
                     status = run_guarded(command, work, log, payload)
                 counts[status] += 1
+                if (work / 'compute.dropped').exists():
+                    dropped += int((work / 'compute.dropped').read_text())
                 print(f'{digest:016x}', index, status, sep='\t', file=report)
                 if status == 0:
                     header, *lines = (work / 'compute.kpm').read_text().splitlines()
@@ -232,7 +240,14 @@ def prepare(args, binary):
         raise ValueError(f'{len(recipes)} code records unavailable')
     manifest = cache / (args.store.stem + '.compute.kpm')
     manifest.write_text('# kyty pipeline manifest v1\n' + ''.join(line + '\n' for line in sorted(modules)))
-    print(f'{len(modules)} modules, recipe status {dict(sorted(counts.items()))}')
+    if dropped:
+        print(f'warning: {dropped} prepared compute modules produced no SPIR-V', file=sys.stderr, flush=True)
+    summary = f'{len(modules)} modules, recipe status {dict(sorted(counts.items()))}'
+    if dropped:
+        summary += f', {dropped} modules without SPIR-V'
+    if unprepared:
+        summary += f', {len(unprepared)} signature programs without header recipe'
+    print(summary)
     return int(not modules or (selected is not None and counts[65] != 0) or any(k not in (0, 65) for k in counts))
 
 

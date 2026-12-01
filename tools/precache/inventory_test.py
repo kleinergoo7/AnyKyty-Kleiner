@@ -157,7 +157,26 @@ def program_recipes(binary, wrapper, work, assets, shader):
         assert len(modules) == 2 and all(f' cs code={digest} ' in module and ' dims' in module for module in modules), modules
         assert sum(' ithreads' in module for module in modules) == 1, modules
         assert not any(' t=16,4,1' in module for module in modules), modules
-        assert lines[-1] == '2 modules, recipe status {0: 1}', lines
+        assert lines[-1] == '2 modules, recipe status {0: 1}, 1 signature programs without header recipe', lines
+        assert 'have no header recipe and are not prepared' in recorded.stderr, recorded.stderr
+        assert (root / 'unprepared.txt').read_text() == '0123456789abcdef\n'
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    unreadable = work / 'unreadable.kpm'
+    unreadable.write_text('# kyty pipeline manifest v1\n'
+                          f'M a cs code={digest} ud=zz t=8,4,1 fm=0 tid=1 dims\n')
+    synthesized = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code', recipes,
+                                  '--signatures', unreadable], capture_output=True, text=True)
+    lines = synthesized.stdout.splitlines()
+    assert lines, synthesized.stderr
+    root = Path(lines[0])
+    try:
+        assert synthesized.returncode == 0, synthesized.stdout + synthesized.stderr
+        log = (root / f'{digest}-0' / 'translate.log').read_text()
+        assert 'Ignored 1 incompatible signature records' in log and 'No readable signature record' in log, log
+        marker, *modules = (root / '_PipelineCache' / 'shaders.compute.kpm').read_text().splitlines()
+        assert len(modules) == 1 and ' dims' not in modules[0] and ' ithreads' not in modules[0], modules
+        assert lines[-1] == '1 modules, recipe status {0: 1}', lines
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
