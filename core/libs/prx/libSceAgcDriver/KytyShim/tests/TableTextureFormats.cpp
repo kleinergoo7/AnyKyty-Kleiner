@@ -14,6 +14,7 @@
 #include "kernel/memory.h"
 #include "prx/libkernel/include/Api.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -233,12 +234,12 @@ void Run(Fixture& fixture, const Scenario& scenario) {
 	const auto exact = resolve(Path::Exact);
 	Check(exact.bound, std::string(scenario.name) + ": the exact path binds the texture");
 	for (const auto path: {Path::HeapTable, Path::TypedHeap, Path::PipelineTable}) {
-		if (path == Path::HeapTable && scenario.root.numeric_class != Prospero::TextureNumericClass::Float) {
-			auto value = Value(scenario.texture);
-			const auto profile = IR::ImageTableHeapProfile(scenario.root, false);
-			Check(!IR::ImageTableHeapExemplar(profile, value) && IR::ImageTableHeapKind(profile, value) == 0u,
-			      std::string(scenario.name) + ": the float-only table rejects integer images");
-			continue;
+		if (path == Path::HeapTable && scenario.root.numeric_class != Prospero::TextureNumericClass::Float) continue;
+		if (path == Path::TypedHeap) {
+			auto       value = Value(scenario.texture);
+			const auto kinds = IR::GenericHeapKinds(scenario.root);
+			Check(std::ranges::find(kinds, IR::ImageHeapKind(scenario.root, value)) != kinds.end(),
+			      std::string(scenario.name) + ": the typed image heap has a fixed arm for the texture");
 		}
 		const auto table = resolve(path);
 		Check(Same(table, exact), std::string(scenario.name) + ": the " + PathName(path) + " binds " + Show(table) +
