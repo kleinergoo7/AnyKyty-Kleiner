@@ -222,9 +222,12 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 }
 
 [[nodiscard]] size_t ColorClearMemoSlot(ImageId id, uint32_t base_level, uint32_t image_first,
-                                        uint32_t count, vk::Format format, size_t capacity) noexcept {
+                                        uint32_t count, vk::Format format, TextureCache::BindingType type,
+                                        bool candidate, size_t capacity) noexcept {
 	const uint64_t slot = ((uint64_t {id.index} << 24u) ^ (uint64_t {base_level} << 16u) ^
 	                       (uint64_t {image_first} << 8u) ^ count ^
+	                       (((static_cast<uint64_t>(type) << 1u) | static_cast<uint64_t>(candidate)) *
+	                        0x9e3779b97f4a7c15ull) ^
 	                       (static_cast<uint64_t>(format) * 0x517cc1b727220a95ull)) *
 	                      0x9E3779B97F4A7C15ull;
 	return static_cast<size_t>((slot >> 32u) % capacity);
@@ -2402,7 +2405,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	    view.format, desc.info.guest_format, desc.info.metadata.kind, desc.type, desc.info.IsDepth(),
 	    desc.info.metadata.dcc_alpha_msb, desc.info.metadata.clear_register_valid, desc.candidate};
 	auto& memo = (*m_clear_memos)[ColorClearMemoSlot(id, view.base_level, image_first, count, view.format,
-	                                                 m_clear_memos->size())];
+	                                                 desc.type, desc.candidate, m_clear_memos->size())];
 	const auto clear_epoch = ColorClearEpoch();
 	const auto mapping = LibKernel::Memory::BackingEpoch();
 	std::optional<bool> kept_backing;
@@ -2779,13 +2782,14 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 			};
 			matched_key = make_key(view.format);
 			ColorClearMemo* found = &(*m_clear_memos)[ColorClearMemoSlot(
-			    id, view.base_level, clear_view.image_first, clear_view.count, view.format, m_clear_memos->size())];
+			    id, view.base_level, clear_view.image_first, clear_view.count, view.format, desc.type,
+			    desc.candidate, m_clear_memos->size())];
 			if (!(found->key == matched_key) && desc.type == BindingType::Texture &&
 			    view.format != desc.info.pixel_format) {
 				const auto alt_key = make_key(desc.info.pixel_format);
 				auto*      alt     = &(*m_clear_memos)[ColorClearMemoSlot(
 				    id, view.base_level, clear_view.image_first, clear_view.count, desc.info.pixel_format,
-				    m_clear_memos->size())];
+				    desc.type, desc.candidate, m_clear_memos->size())];
 				if (alt->key == alt_key) {
 					found          = alt;
 					matched_key    = alt_key;
@@ -2866,7 +2870,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 			Common::ScopedLock lock {m_lock};
 			auto& memo = (*m_clear_memos)[ColorClearMemoSlot(
 			    id, view.base_level, clear_view.image_first, clear_view.count, matched_format,
-			    m_clear_memos->size())];
+			    desc.type, desc.candidate, m_clear_memos->size())];
 			if (memo.key == matched_key && memo.clear_epoch == memo_clear_epoch) {
 				memo.clear_epoch = clear_epoch;
 			}
@@ -2934,7 +2938,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 			Common::ScopedLock lock {m_lock};
 			auto& memo = (*m_clear_memos)[ColorClearMemoSlot(
 			    id, view.base_level, clear_view.image_first, clear_view.count, matched_format,
-			    m_clear_memos->size())];
+			    desc.type, desc.candidate, m_clear_memos->size())];
 			if (memo.key == matched_key && memo.has_stamps && memo.viewed_stamp == memo_viewed_stamp) {
 				memo.watched     = true;
 				memo.hot_gen     = watch_hot_gen;
@@ -2974,7 +2978,7 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 					Common::ScopedLock lock {m_lock};
 					auto& memo = (*m_clear_memos)[ColorClearMemoSlot(
 					    id, view.base_level, clear_view.image_first, clear_view.count, matched_format,
-					    m_clear_memos->size())];
+					    desc.type, desc.candidate, m_clear_memos->size())];
 					if (memo.key == matched_key && memo.sole_backing) {
 						memo.clear_epoch = post_clear_epoch;
 						memo.cpu_epoch   = pre_cpu_epoch;
