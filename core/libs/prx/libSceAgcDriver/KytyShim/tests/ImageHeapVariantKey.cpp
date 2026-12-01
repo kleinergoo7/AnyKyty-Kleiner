@@ -36,6 +36,20 @@ public:
         return true;
     }
 
+    bool AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& view) override {
+        if (list.root == nullptr || list.values.size() != 1u) return false;
+        skip_degamma = list.root->skip_degamma;
+        value        = list.values[0];
+        kinds        = list.fixed_kinds.size();
+        view.slots      = 0x200001000ull;
+        view.slot_count = 2u;
+        return true;
+    }
+
+    bool                skip_degamma = false;
+    IR::DescriptorValue value;
+    size_t              kinds = 0;
+
 private:
     IR::DescriptorValue m_exemplar;
 };
@@ -132,7 +146,7 @@ int main() {
             "sRGB heap exemplar failed materialization");
     Require(IR::MaterializeResources(heap_plan, runtime_unorm, snap_unorm, spec_unorm),
             "UNorm heap exemplar failed materialization");
-    Require(spec_srgb.images.size() == 2u && spec_unorm.images.size() == 2u,
+    Require(spec_srgb.images.size() == 4u && spec_unorm.images.size() == 4u,
             "unexpected heap specialization image count");
     Require(spec_srgb == spec_unorm,
             "image heap specialization differed between sRGB and UNorm exemplars of the same kind");
@@ -141,16 +155,26 @@ int main() {
 
     const auto direct_srgb_plan  = MakeDirectPlan(Prospero::BufferFormat::k8Srgb);
     const auto direct_unorm_plan = MakeDirectPlan(Prospero::BufferFormat::k8UNorm);
-    IR::SrtRuntime             direct_runtime {};
+    MockImageHeapSource        direct_srgb_heap(srgb_t);
+    MockImageHeapSource        direct_unorm_heap(unorm_t);
+    IR::SrtRuntime             direct_srgb_runtime {.image_heap = &direct_srgb_heap};
+    IR::SrtRuntime             direct_unorm_runtime {.image_heap = &direct_unorm_heap};
     IR::ResourceSnapshot       direct_snap_srgb, direct_snap_unorm;
     IR::ResourceSpecialization direct_spec_srgb, direct_spec_unorm;
 
-    Require(IR::MaterializeResources(direct_srgb_plan, direct_runtime, direct_snap_srgb, direct_spec_srgb),
+    Require(IR::MaterializeResources(direct_srgb_plan, direct_srgb_runtime, direct_snap_srgb, direct_spec_srgb),
             "direct sRGB image failed materialization");
-    Require(IR::MaterializeResources(direct_unorm_plan, direct_runtime, direct_snap_unorm, direct_spec_unorm),
+    Require(IR::MaterializeResources(direct_unorm_plan, direct_unorm_runtime, direct_snap_unorm, direct_spec_unorm),
             "direct UNorm image failed materialization");
-    Require(direct_spec_srgb.images[0].skip_degamma && !direct_spec_unorm.images[0].skip_degamma,
-            "direct sampled image must preserve skip_degamma");
+    Require(direct_spec_srgb == direct_spec_unorm && direct_spec_srgb.images.size() == 4u &&
+                direct_spec_srgb.images[0].heap && !direct_spec_srgb.images[0].skip_degamma,
+            "a direct sampled image reads the heap with one variant for every format");
+    Require(direct_srgb_heap.skip_degamma && direct_srgb_heap.kinds == 3u && direct_srgb_heap.value.dwords == srgb_t.dwords,
+            "the heap view of a direct sRGB image skips degamma for a sampler that asks it");
+    const auto mapping = direct_spec_srgb.images[0].indirect_mapping_offset;
+    Require(mapping + 3u <= direct_snap_srgb.flattened_srt.size() && direct_snap_srgb.flattened_srt[mapping] == 2u &&
+                direct_snap_srgb.flattened_srt[mapping + 1u] == 0x1000u && direct_snap_srgb.flattened_srt[mapping + 2u] == 2u,
+            "the shader data of a direct image points at its heap slots");
 
     const auto unfiltered_plan = MakeHeapPlan(true);
     const auto depth16_t = MakeTextureDescriptor(

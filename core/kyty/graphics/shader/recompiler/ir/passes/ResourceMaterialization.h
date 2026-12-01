@@ -203,6 +203,8 @@ bool ComputeFallbackFirst(const ResourcePlan& program, const ResourceSpecializat
 bool FallbackRoomExceeded(const ResourcePlan& program, const ResourceSpecialization& fallback,
                           const ResourceSpecialization& natural);
 std::vector<uint32_t> GenericHeapKinds(const ImageResource& image);
+bool ComputeHeapImage(const ResourcePlan& plan, uint32_t index);
+bool ComputeBankImage(const ResourcePlan& plan, uint32_t index);
 bool WriteSnapshotWords(const Bindings& layout, std::span<const BufferResource> buffers, const ResourceSnapshot& snapshot,
                         std::span<uint32_t> shader_data);
 

@@ -60,6 +60,8 @@ thread_local std::vector<uint8_t> t_fixed_images;
 struct FixedHeap {
 	std::vector<uint32_t>                      kinds;
 	std::vector<ResourceSpecialization::Image> views;
+	uint32_t                                   offset  = UINT32_MAX;
+	bool*                                      written = nullptr;
 };
 
 uint32_t FixedHeapKind(const ResourceSpecialization::Image& view) {
@@ -86,6 +88,13 @@ void MarkFixedImage(size_t index) {
 void AppendFixedHeap(std::vector<uint32_t>& flattened, std::vector<DescriptorValue>& descriptors,
                      std::vector<ResourceSpecialization::Image>& specializations, uint32_t resource,
                      const FixedHeap& fixed, const ImageHeapView& view) {
+	if (fixed.offset != UINT32_MAX) {
+		flattened[fixed.offset]      = view.slot_count;
+		flattened[fixed.offset + 1u] = static_cast<uint32_t>(view.slots);
+		flattened[fixed.offset + 2u] = static_cast<uint32_t>(view.slots >> 32u);
+		if (fixed.written != nullptr) *fixed.written = true;
+		return;
+	}
 	auto root                    = fixed.views.front();
 	root.indirect_mapping_offset = static_cast<uint32_t>(flattened.size());
 	specializations[resource]    = root;
@@ -1079,7 +1088,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			    : 0u;
 			const bool large_fallback = t_fallback_forms &&
 			    (count * child_count > MaxFallbackDenseImages || forced_slots > MaxFallbackDenseImages);
-			const bool avoid_heap = !large_fallback && (t_fallback_forms || forced_slots != 0u);
+			const bool avoid_heap = (fixed_heap == nullptr || fixed_heap->offset == UINT32_MAX) && !large_fallback &&
+			                        (t_fallback_forms || forced_slots != 0u);
 			descriptors[resource_index] = {.dword_count = dword_count};
 			if constexpr (std::is_same_v<Specialization, ResourceSpecialization::Image>) {
 				const auto& image = program.info.images[resource_index];
@@ -2863,6 +2873,129 @@ std::vector<uint32_t> GenericHeapKinds(const ImageResource& image) {
 	return kinds;
 }
 
+bool ComputeHeapImage(const ResourcePlan& plan, uint32_t index) {
+	if (plan.stage != ShaderType::Compute || index >= plan.info.images.size()) return false;
+	const auto& image = plan.info.images[index];
+	if (image.resource_class != ImageResourceClass::Sampled || image.written || image.atomic ||
+	    image.mip_mode != ImageMipMode::None || image.paired_view != ImageResource::NoIndirectImage ||
+	    image.dimension == Decoder::ImageDimension::Unknown || image.source >= plan.descriptor_sources.size())
+		return false;
+	const auto& source = plan.descriptor_sources[image.source];
+	if (!source.indirect_descriptor) return source.dword_count == 4u || source.dword_count == 8u;
+	if (source.indirect_descriptor->table_array) return source.dword_count == 8u;
+	return GenericHeapSource(plan, image.source);
+}
+
+static ResourceSpecialization::Image ComputeHeapRoot(const ImageResource& image, uint32_t root, uint32_t offset) {
+	ResourceSpecialization::Image view;
+	view.numeric_class           = Prospero::TextureNumericClass::Float;
+	view.dimension               = image.dimension;
+	view.indirect_root           = root;
+	view.indirect_mapping_offset = offset;
+	view.heap                    = true;
+	return view;
+}
+
+static void AddComputeHeapImage(const ResourcePlan& plan, uint32_t index, uint32_t offset, ResourceSnapshot& snapshot,
+                                ResourceSpecialization& specialization) {
+	const auto& image = plan.info.images[index];
+	const auto  root  = ComputeHeapRoot(image, index, offset);
+	snapshot.images[index]       = {.dword_count = 8u};
+	specialization.images[index] = root;
+	MarkFixedImage(index);
+	for (const auto kind: GenericHeapKinds(image)) {
+		auto child          = root;
+		child.numeric_class = static_cast<Prospero::TextureNumericClass>((kind - 1u) / 2u);
+		child.cube          = ((kind - 1u) & 1u) != 0u;
+		MarkFixedImage(specialization.images.size());
+		snapshot.images.push_back({.dword_count = 8u});
+		specialization.images.push_back(child);
+	}
+}
+
+static bool FillComputeHeapImage(const ResourcePlan& program, uint32_t index, uint32_t offset, const SrtRuntime& runtime,
+                                 ResourceSnapshot& snapshot, ResourceSpecialization& specialization) {
+	const auto& image  = program.info.images[index];
+	const auto& source = program.descriptor_sources[image.source];
+	auto*       heap   = runtime.image_heap;
+	auto&       flat   = snapshot.flattened_srt;
+	bool        written = false;
+	const auto  write   = [&](const ImageHeapView& view) {
+        flat[offset]      = view.slot_count;
+        flat[offset + 1u] = static_cast<uint32_t>(view.slots);
+        flat[offset + 2u] = static_cast<uint32_t>(view.slots >> 32u);
+        written           = true;
+	};
+	if (heap == nullptr) return true;
+	auto profile         = image;
+	profile.skip_degamma = SamplerSkipsDegamma(program, snapshot, index);
+	const auto    kinds  = GenericHeapKinds(image);
+	const bool    active = WalkedActive(program, image.source) && WalkedImageActive(program, index);
+	ImageHeapView view;
+	if (!source.indirect_descriptor) {
+		DescriptorValue value {.dword_count = source.dword_count};
+		if (!active || !WalkedDescriptor(program, image.source, value) || !ValidImageDescriptor(value, image.r128))
+			value.dwords.fill(0u);
+		value.dword_count = 8u;
+		if (heap->AcquireList({.owner       = &program,
+		                       .resource    = index,
+		                       .root        = &profile,
+		                       .values      = std::span(&value, 1u),
+		                       .fixed_kinds = kinds},
+		                      view))
+			write(view);
+	} else if (const auto& indirect = *source.indirect_descriptor; indirect.table_array) {
+		DescriptorValue      table_value;
+		ShaderBufferResource table;
+		if (active && WalkedDescriptor(program, indirect.table_source, table_value) && table_value.dword_count == 4u &&
+		    DecodeBufferDescriptor(table_value, table) && (indirect.table_offset & 31u) == 0u) {
+			const auto base    = table.Base48();
+			const auto size    = table.GetSize();
+			const auto entries = std::min<uint64_t>({size > indirect.table_offset ? (size - indirect.table_offset) / 32u : 0u,
+			                                         uint64_t {indirect.table_mask >> 5u} + 1u, MaxIndirectDescriptorProbes});
+			if (entries != 0u && heap->Acquire({.base        = base,
+			                                    .size        = size,
+			                                    .step        = 32u,
+			                                    .first       = indirect.table_offset,
+			                                    .count       = entries,
+			                                    .root        = &profile,
+			                                    .fixed_kinds = kinds},
+			                                   view)) {
+				snapshot.specialization_reads.emplace_back(base, size);
+				write(view);
+			}
+		}
+	} else if (active) {
+		const auto images    = snapshot.images.size();
+		const auto views     = specialization.images.size();
+		const auto words     = flat.size();
+		const auto reads     = snapshot.specialization_reads.size();
+		const auto keep_root = specialization.images[index];
+		FixedHeap  fixed {.kinds = kinds, .views = {keep_root}, .offset = offset, .written = &written};
+		const bool bounded   = IsBoundedDescriptorTable(program, indirect);
+		const bool done      = MaterializeIndirectDescriptor(
+            program, image.source, index, 8u, 8u, runtime, snapshot, snapshot.images, specialization.images,
+            [&](DescriptorValue& value) {
+                if (bounded ? BoundedTableDropsImage(image, value)
+                            : NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128))
+                    value.dwords.fill(0u);
+                return true;
+            },
+            0u, 0u, &fixed);
+		if (!done || !written) {
+			written = false;
+			snapshot.images.resize(images);
+			specialization.images.resize(views);
+			flat.resize(words);
+			snapshot.specialization_reads.resize(reads);
+		}
+		snapshot.images[index]       = {.dword_count = 8u};
+		specialization.images[index] = keep_root;
+	}
+	if (!written && heap->NullSlots(view)) write(view);
+	return written;
+}
+
 static bool SelectedSource(const ResourcePlan& plan, uint32_t index) {
 	return index < plan.descriptor_sources.size() && plan.descriptor_sources[index].indirect_descriptor &&
 	       !plan.descriptor_sources[index].indirect_descriptor->table_array;
@@ -3377,6 +3510,12 @@ static void AppendIdleCandidates(std::vector<uint32_t>& flattened_srt, std::vect
 	}
 }
 
+void AddComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnapshot& snapshot,
+                         ResourceSpecialization& specialization);
+void FillComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnapshot& snapshot,
+                          const ResourceSpecialization& specialization);
+bool ComputeImageViewable(const ResourcePlan& plan, uint32_t index);
+
 static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtRuntime& runtime,
                                          ResourceSnapshot& snapshot, ResourceSpecialization& specialization,
                                          [[maybe_unused]] std::span<const ResourceSpecialization::Image> views,
@@ -3422,6 +3561,17 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 	}
 	snapshot.flattened_srt.insert(snapshot.flattened_srt.end(), runtime.call_words.begin(),
 	                              runtime.call_words.end());
+	std::vector<uint32_t> heap_words(program.info.images.size(), UINT32_MAX);
+	std::vector<uint8_t>  banked(program.info.images.size(), 0u);
+	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		const bool heap = ComputeHeapImage(program, i);
+		const bool bank = !heap && ComputeBankImage(program, i);
+		if ((!heap && !bank) || !ComputeImageViewable(program, i)) continue;
+		banked[i] = bank ? 1u : 0u;
+		if (!heap) continue;
+		heap_words[i] = static_cast<uint32_t>(snapshot.flattened_srt.size());
+		snapshot.flattened_srt.resize(snapshot.flattened_srt.size() + 3u, 0u);
+	}
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
 	std::array<uint32_t, 3> workgroup_counts {};
@@ -3580,6 +3730,13 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 	std::vector<uint32_t> deferred_tables;
 #endif
 	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		if (heap_words[i] != UINT32_MAX) AddComputeHeapImage(program, i, heap_words[i], snapshot, specialization);
+	}
+	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		if (banked[i] != 0u) AddComputeBankImage(program, i, snapshot, specialization);
+	}
+	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		if (heap_words[i] != UINT32_MAX || banked[i] != 0u) continue;
 		const auto& image = program.info.images[i];
 		const auto active_view = image.skip_degamma && image.paired_view != ImageResource::NoIndirectImage
 		                             ? image.paired_view : i;
@@ -3704,6 +3861,12 @@ static bool MaterializeResourcesForViews(const ResourcePlan& program, const SrtR
 				    "explicit-LOD gather requires None, unbiased Point, or unbiased Linear without mip snapping");
 			}
 		}
+	}
+	for (uint32_t i = 0; i < program.info.images.size(); ++i) {
+		if (heap_words[i] != UINT32_MAX &&
+		    !FillComputeHeapImage(program, i, heap_words[i], observed, snapshot, specialization))
+			return program_failed(fmt::format("image heap slots unavailable for image {}", i));
+		if (banked[i] != 0u) FillComputeBankImage(program, i, snapshot, specialization);
 	}
 #if defined(ANYPS5_KYTY)
 	for (const auto i: deferred_tables) {
@@ -4009,7 +4172,7 @@ static ResourceSpecialization::Image BankArm(const ImageResource& image, uint32_
 }
 
 static uint32_t BankBits(ResourceSpecialization::Image& view) {
-	uint32_t bits = 0;
+	uint32_t bits = ShaderImageIdentitySwizzle << ImageBankSwizzleShift;
 	if (view.numeric_class == Prospero::TextureNumericClass::Float) {
 		if (view.srgb_decode == Prospero::BufferFormat::k8Srgb) bits |= ImageBankSrgb8;
 		if (view.srgb_decode == Prospero::BufferFormat::k8_8Srgb) bits |= ImageBankSrgb88;
@@ -4050,6 +4213,97 @@ static void BankDirectImages(const ResourcePlan& program, ResourceSnapshot& snap
 		if (snapshot.graphics_image_banks.size() <= root) snapshot.graphics_image_banks.resize(root + 1u, 0u);
 		snapshot.graphics_image_banks[root] = chosen | bits;
 	}
+}
+
+bool ComputeBankImage(const ResourcePlan& plan, uint32_t index) {
+	if (plan.stage != ShaderType::Compute || index >= plan.info.images.size()) return false;
+	const auto& image = plan.info.images[index];
+	if (image.resource_class != ImageResourceClass::Storage || image.atomic || image.depth_compare || image.r128 ||
+	    image.mip_mode != ImageMipMode::None || image.paired_view != ImageResource::NoIndirectImage ||
+	    image.dimension == Decoder::ImageDimension::Unknown || image.source >= plan.descriptor_sources.size())
+		return false;
+	const auto& source = plan.descriptor_sources[image.source];
+	return !source.indirect_descriptor && source.dword_count == 8u && BankKinds(image).size() == 2u;
+}
+
+void AddComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnapshot& snapshot,
+                         ResourceSpecialization& specialization) {
+	const auto& image = plan.info.images[index];
+	const auto  kinds = BankKinds(image);
+	for (uint32_t arm = 0; arm < kinds.size(); ++arm) {
+		auto view                    = BankArm(image, kinds[arm]);
+		view.indirect_root           = index;
+		view.indirect_mapping_offset = RuntimeImageBank;
+		if (arm == 0u) {
+			MarkFixedImage(index);
+			specialization.images[index] = view;
+			snapshot.images[index]       = {.dword_count = 8u};
+		} else {
+			MarkFixedImage(specialization.images.size());
+			specialization.images.push_back(view);
+			snapshot.images.push_back({.dword_count = 8u});
+		}
+	}
+}
+
+static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& value, uint32_t& swizzle) {
+	const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
+	const auto raw_sint   = RawSignedStorageFormat(image, format);
+	auto       conversion = ImageConversionFormat(format);
+	if (raw_sint != Prospero::BufferFormat::kInvalid && raw_sint != Prospero::BufferFormat::k32UInt) conversion = format;
+	auto numeric = Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
+	if (raw_sint != Prospero::BufferFormat::kInvalid) numeric = Prospero::TextureNumericClass::Uint;
+	if (DescriptorDimension(value, image.dimension) != image.dimension || Prospero::IsFmaskTextureFormat(format) ||
+	    conversion != Prospero::BufferFormat::kInvalid ||
+	    (numeric != Prospero::TextureNumericClass::Float && numeric != Prospero::TextureNumericClass::Uint))
+		return UINT32_MAX;
+	swizzle = CanonicalStorageSwizzle(DescriptorImageSwizzle(value), format);
+	return numeric == Prospero::TextureNumericClass::Float ? 0u : 1u;
+}
+
+bool ComputeImageViewable(const ResourcePlan& plan, uint32_t index) {
+	const auto& image  = plan.info.images[index];
+	const auto& source = plan.descriptor_sources[image.source];
+	DescriptorValue value {.dword_count = 8u};
+	if (source.indirect_descriptor || !WalkedActive(plan, image.source) || !WalkedImageActive(plan, index) ||
+	    !WalkedDescriptor(plan, image.source, value) || NullImageDescriptor(value) || !ValidImageDescriptor(value, image.r128))
+		return true;
+	uint32_t   swizzle = 0;
+	const auto kinds   = GenericHeapKinds(image);
+	const bool viewable = image.resource_class == ImageResourceClass::Storage
+	                          ? StorageArm(image, value, swizzle) != UINT32_MAX
+	                          : std::ranges::find(kinds, ImageHeapKind(image, value)) != kinds.end();
+	if (!viewable) {
+		static std::atomic_flag reported[1u << 9u] {};
+		const auto format = (value.dwords[1] >> 20u) & 0x1ffu;
+		if (!reported[format].test_and_set(std::memory_order_relaxed))
+			std::fprintf(stderr, "[kyty] compute image %u of format %u has no host view and keeps its format in the variant\n",
+			             index, format);
+	}
+	return viewable;
+}
+
+void FillComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnapshot& snapshot,
+                          const ResourceSpecialization& specialization) {
+	const auto& image = plan.info.images[index];
+	uint32_t    arms[2] {index, UINT32_MAX};
+	for (size_t view = plan.info.images.size(); view < specialization.images.size(); ++view) {
+		if (specialization.images[view].indirect_root == index) {
+			arms[1] = static_cast<uint32_t>(view);
+			break;
+		}
+	}
+	if (snapshot.graphics_image_banks.size() <= index) snapshot.graphics_image_banks.resize(index + 1u, 0u);
+	snapshot.graphics_image_banks[index] = ShaderImageIdentitySwizzle << ImageBankSwizzleShift;
+	DescriptorValue value {.dword_count = 8u};
+	if (!WalkedActive(plan, image.source) || !WalkedImageActive(plan, index) ||
+	    !WalkedDescriptor(plan, image.source, value) || NullImageDescriptor(value) || !ValidImageDescriptor(value))
+		return;
+	uint32_t   swizzle = ShaderImageIdentitySwizzle;
+	const auto chosen  = StorageArm(image, value, swizzle);
+	if (chosen == UINT32_MAX || arms[chosen] == UINT32_MAX) return;
+	snapshot.images[arms[chosen]]        = value;
+	snapshot.graphics_image_banks[index] = chosen | (swizzle << ImageBankSwizzleShift);
 }
 
 bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime& runtime,

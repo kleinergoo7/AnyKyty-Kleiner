@@ -834,9 +834,12 @@ void CheckRuntimeTableLayout(GraphicContext& graphics, uint64_t address) {
 	const IR::SrtRuntime             runtime {.user_data = user, .read_specialization_memory = ReadRuntimeTable, .image_heap = &heap};
 	IR::ResourceSnapshot             snapshot;
 	IR::ResourceSpecialization       fallback;
-	if (!IR::MaterializeFallbackResources(plan, runtime, snapshot, fallback) || fallback.images.empty() ||
-	    fallback.images[0].table_capacity != IR::RuntimeTableCapacity) {
-		Check(false, "run-time table layout: the fallback reads its table at run time");
+	Check(IR::ComputeHeapImage(plan, 0u), "run-time table layout: a compute table reads the image heap");
+	plan.stage       = ShaderType::Pixel;
+	const bool built = IR::MaterializeFallbackResources(plan, runtime, snapshot, fallback);
+	plan.stage       = ShaderType::Compute;
+	if (!built || fallback.images.empty() || fallback.images[0].table_capacity != IR::RuntimeTableCapacity) {
+		Check(false, "run-time table layout: the graphics fallback reads its table at run time");
 		return;
 	}
 	auto compiled = ShaderRecompiler::CompileProgram(std::move(translated), options, fallback, 0u);

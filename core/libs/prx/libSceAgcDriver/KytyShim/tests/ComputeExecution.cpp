@@ -492,12 +492,23 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	auto       translated         = Recompiler::TranslateProgram(source.decoded, options);
 	if (stored_word) *stored_word = StoredWord(translated.program);
 	const bool lane_local         = translated.program.lane_local;
-	const auto plan               = Recompiler::IR::ExtractResourcePlan(translated.program);
+	auto       plan               = Recompiler::IR::ExtractResourcePlan(translated.program);
+	for (uint32_t image = 0; image < plan.info.images.size(); ++image) {
+		if (Recompiler::IR::ComputeHeapImage(plan, image) || Recompiler::IR::ComputeBankImage(plan, image))
+			plan.stage = ShaderType::Pixel;
+	}
 	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data,
 	                                                .runtime_compute_buffer_addresses = !dispatch.specialize_buffers};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
-	if (dispatch.fallback_from != nullptr) {
+	if (dispatch.fallback_from != nullptr && plan.stage == ShaderType::Pixel) {
+		Require(Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, specialization),
+		        what + ": the program's resources were not materialized");
+		if (dispatch.refused != nullptr) {
+			*dispatch.refused = snapshot.graphics_image_banks.empty();
+			if (*dispatch.refused) return false;
+		}
+	} else if (dispatch.fallback_from != nullptr) {
 		const Recompiler::IR::SrtRuntime       first {.user_data = *dispatch.fallback_from,
 		                                              .runtime_compute_buffer_addresses = !dispatch.specialize_buffers};
 		Recompiler::IR::ResourceSnapshot       first_snapshot;
@@ -2409,8 +2420,8 @@ void DirectImageBanks(const Gpu& gpu) {
 		fallback.fallback_from = &first;
 		fallback.bank          = &bank;
 		Require(Run(gpu, fallback), name + ": the fallback variant did not run");
-		Check(bank == (entry.arm | entry.bits), name + ": the dispatch takes bank word " + Hex(entry.arm | entry.bits) +
-		                                            ", not " + Hex(bank));
+		const auto word = entry.arm | entry.bits | (Recompiler::IR::ShaderImageIdentitySwizzle << Recompiler::IR::ImageBankSwizzleShift);
+		Check(bank == word, name + ": the dispatch takes bank word " + Hex(word) + ", not " + Hex(bank));
 		Check(natural_output == fallback_output && natural_output[0] != 0xdeadbeefu,
 		      name + ": natural " + Hex(natural_output[0]) + " " + Hex(natural_output[3]) + " fallback " +
 		          Hex(fallback_output[0]) + " " + Hex(fallback_output[3]));
@@ -2503,7 +2514,8 @@ void DirectImageBanks(const Gpu& gpu) {
 			fallback.bank           = &bank;
 			fallback.storage_texels = &fallback_texels;
 			Require(Run(gpu, fallback), name + ": the fallback variant did not run");
-			Check(bank == arm, name + ": the dispatch takes arm " + std::to_string(arm) + ", not " + std::to_string(bank));
+			const auto word = arm | (Recompiler::IR::ShaderImageIdentitySwizzle << Recompiler::IR::ImageBankSwizzleShift);
+			Check(bank == word, name + ": the dispatch takes bank word " + std::to_string(word) + ", not " + std::to_string(bank));
 			Check(natural_texels.size() == 1u && fallback_texels.size() == 2u, name + ": one storage image per class");
 			if (natural_texels.size() != 1u) continue;
 			uint32_t written = 0;
@@ -2537,9 +2549,31 @@ alignas(256) std::array<uint8_t, TableTextures * 0x100u> g_table_texels {};
 alignas(256) std::array<uint32_t, 0x80u>                  g_tables {};
 alignas(256) std::array<uint32_t, TableLanes * 4u>        g_table_output {};
 
+bool ReadHostMemory(void*, uint64_t address, std::span<uint32_t> values);
+
 struct RefusingImageHeap final: Recompiler::IR::ImageHeapSource {
 	bool Acquire(const Recompiler::IR::ImageHeapRequest&, Recompiler::IR::ImageHeapView&) override { return false; }
 };
+
+struct FixedKindHeap final: Recompiler::IR::ImageHeapSource {
+	bool fixed = true;
+	bool Acquire(const Recompiler::IR::ImageHeapRequest& request, Recompiler::IR::ImageHeapView& view) override {
+		fixed = fixed && !request.table && request.fixed_kinds.size() == 3u;
+		view  = {.slots = 0x1000u, .slot_count = static_cast<uint32_t>(request.size / 4u)};
+		return true;
+	}
+};
+
+bool ComputeTableOnHeap(Recompiler::IR::ResourcePlan& plan, std::span<const uint32_t> user) {
+	FixedKindHeap                          heap;
+	const Recompiler::IR::SrtRuntime       runtime {.user_data = user, .read_specialization_memory = ReadHostMemory,
+	                                                .image_heap = &heap};
+	Recompiler::IR::ResourceSnapshot       snapshot;
+	Recompiler::IR::ResourceSpecialization specialization;
+	return Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization) && heap.fixed &&
+	       snapshot.image_tables.empty() && !specialization.images.empty() &&
+	       std::ranges::all_of(specialization.images, [](const auto& image) { return image.heap && image.table_capacity == 0u; });
+}
 
 bool ReadHostMemory(void*, uint64_t address, std::span<uint32_t> values) {
 	if (address == 0u) return false;
@@ -2613,22 +2647,24 @@ void RuntimeImageTables(const Gpu& gpu) {
 	indirect.table_mask   = 0x7fu;
 	indirect.table_offset = 0;
 	translated.program.descriptor_sources = plan.descriptor_sources;
+	Require(ComputeTableOnHeap(plan, first_user), "run-time image tables: a compute table reads the image heap");
+	plan.stage = ShaderType::Pixel;
 	Recompiler::IR::SetRuntimeImageTableLimit(TableLimit);
 	Recompiler::IR::SetComputeIndirectFloors(256, 8);
 	RefusingImageHeap                      heap;
 	const Recompiler::IR::SrtRuntime       first {.user_data = first_user, .read_specialization_memory = ReadHostMemory,
 	                                              .image_heap = &heap};
-	Recompiler::IR::ResourceSnapshot       first_snapshot, live, snapshot;
+	Recompiler::IR::ResourceSnapshot       first_snapshot, snapshot;
 	Recompiler::IR::ResourceSpecialization fallback, natural;
 	const bool first_built = Recompiler::IR::MaterializeFallbackResources(plan, first, first_snapshot, fallback);
 	const auto user        = TableUserData(entries);
 	const Recompiler::IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadHostMemory, .image_heap = &heap};
-	const bool built = first_built && Recompiler::IR::MaterializeResources(plan, runtime, live, natural);
-	const bool aligned = built && Recompiler::IR::AlignResources(plan, live, natural, fallback, &snapshot);
+	const bool built = first_built && Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, natural);
 	Recompiler::IR::SetRuntimeImageTableLimit(0u);
+	plan.stage = ShaderType::Compute;
 	Require(built && fallback.images.size() == 1u && fallback.images[0].table_capacity == Recompiler::IR::RuntimeTableCapacity,
-	        "run-time image tables: the fallback reads its table from a run-time sized array");
-	Require(aligned, "run-time image tables: the fallback serves a dispatch with a longer table");
+	        "run-time image tables: the graphics fallback reads its table from a run-time sized array");
+	Require(natural == fallback, "run-time image tables: a longer table keeps the run-time sized variant");
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, fallback, 0u);
 	RequireValid(compiled.spirv, "run-time image tables");
 	const auto info   = std::move(compiled.program).TakeCompiledInfo();
@@ -3180,6 +3216,8 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	auto [fallback_program, plan] = translate();
 	auto natural_program          = std::move(translate().first);
 	const bool lane_local = fallback_program.program.lane_local;
+	Require(ComputeTableOnHeap(plan, first_user), "table cost: a compute table reads the image heap");
+	plan.stage = ShaderType::Pixel;
 	Recompiler::IR::SetRuntimeImageTableLimit(TableCostLimit);
 	Recompiler::IR::SetComputeIndirectFloors(256, 8);
 	RefusingImageHeap                      heap;
@@ -3190,9 +3228,12 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	const bool first_built = Recompiler::IR::MaterializeFallbackResources(plan, first, first_snapshot, fallback);
 	const auto user        = user_for(entries);
 	const Recompiler::IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadHostMemory, .image_heap = &heap};
+	Recompiler::IR::ResourceSpecialization live_fallback;
 	const bool built   = first_built && Recompiler::IR::MaterializeResources(plan, runtime, live, natural);
-	const bool aligned = built && Recompiler::IR::AlignResources(plan, live, natural, fallback, &snapshot);
+	const bool aligned = built && Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, live_fallback) &&
+	                     live_fallback == fallback;
 	Recompiler::IR::SetRuntimeImageTableLimit(0u);
+	plan.stage = ShaderType::Compute;
 	Require(built && aligned && fallback.images.size() == 1u &&
 	            fallback.images[0].table_capacity == Recompiler::IR::RuntimeTableCapacity,
 	        "table cost: the fallback reads its table from a run-time sized array and serves the dispatch");

@@ -74,9 +74,19 @@ Texture MakeTexture(uint64_t address, uint32_t format) {
 
 struct Heap final: IR::ImageHeapSource {
 	std::array<IR::DescriptorValue, 1> kinds;
+	std::vector<uint32_t>              fixed_kinds;
+	uint64_t                           count   = 0;
+	bool                               table   = false;
+	bool                               bounded = false;
+	int                                asked   = 0;
 
 	bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) override {
-		if (!request.table || request.count != 3u) return false;
+		++asked;
+		fixed_kinds.assign(request.fixed_kinds.begin(), request.fixed_kinds.end());
+		count   = request.count;
+		table   = request.table;
+		bounded = request.bounded;
+		if (request.table || request.fixed_kinds.empty() || request.count == 0u) return false;
 		result = {.slots = HeapSlots, .slot_count = 17, .kinds = kinds};
 		return true;
 	}
@@ -146,6 +156,8 @@ Compiled Compile(uint32_t host_subgroup) {
 		Check(false, "the fixture materializes on the image heap");
 		return result;
 	}
+	Check(heap.asked == 1 && !heap.table && heap.count == 3u && heap.fixed_kinds == IR::GenericHeapKinds(plan.info.images.front()),
+	      "the table of three textures is handed to the heap once, with the fixed typed kinds");
 	result.heap  = std::ranges::any_of(specialization.images, [](const auto& image) { return image.heap; });
 	result.spirv = Recompiler::CompileProgram(std::move(translated), options, specialization, 0).spirv;
 	return result;
@@ -529,21 +541,31 @@ void CheckBoundedTableDrops() {
 	user[1] = user[5] = static_cast<uint32_t>(TableAddress >> 32u);
 	user[2] = user[6] = static_cast<uint32_t>(entries.size() * 32u);
 	user[3] = user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
-	const IR::SrtRuntime       runtime {.user_data = user, .read_specialization_memory = ReadMemory};
+	Heap heap;
+	const IR::SrtRuntime       runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &heap};
 	IR::ResourceSnapshot       snapshot;
 	IR::ResourceSpecialization specialization;
 	if (!IR::MaterializeResources(plan, runtime, snapshot, specialization)) {
-		Check(false, "bounded table drops: the exact form of the table materializes without the heap");
+		Check(false, "bounded table drops: the bounded table materializes on the image heap");
 		return;
 	}
+	Check(heap.asked == 1 && !heap.table && heap.bounded && heap.count != 0u && heap.fixed_kinds == IR::GenericHeapKinds(root),
+	      "bounded table drops: the table is handed to the heap once, bounded, with the fixed typed kinds");
+	Check(!specialization.images.empty() && specialization.images.front().heap &&
+	          specialization.images.front().table_capacity == 0u,
+	      "bounded table drops: the image is read through the heap, without a table capacity");
 	const auto children = std::span(snapshot.images).subspan(plan.info.images.size());
+	const auto mapping  = specialization.images.empty() ? UINT32_MAX : specialization.images.front().indirect_mapping_offset;
+	Check(mapping != UINT32_MAX && mapping + 3u <= snapshot.flattened_srt.size() &&
+	          snapshot.flattened_srt[mapping + 1u] == static_cast<uint32_t>(HeapSlots) &&
+	          snapshot.flattened_srt[mapping + 2u] == static_cast<uint32_t>(HeapSlots >> 32u),
+	      "bounded table drops: the dispatch data carries the heap slots");
 	for (uint32_t entry = 0; entry < entries.size(); ++entry) {
 		const auto label = "bounded table drops: entry " + std::to_string(entry);
-		const bool kept  = std::ranges::find(children, entries[entry]) != children.end();
-		Check(kept != dropped[entry], label + (dropped[entry] ? ": the exact form reads a texture of another dimension as null"
-		                                                        : ": the exact form keeps a texture of the root dimension"));
+		Check(std::ranges::find(children, entries[entry]) == children.end(), label + ": no table entry is copied into the module");
 		Check(IR::BoundedTableDropsImage(root, entries[entry]) == dropped[entry],
-		      label + ": the heap drops exactly the textures the exact form reads as null");
+		      label + (dropped[entry] ? ": the heap reads a texture of another dimension as null"
+		                              : ": the heap keeps a texture of the root dimension"));
 	}
 	IR::DescriptorValue null {.dword_count = 8u};
 	Check(IR::BoundedTableDropsImage(root, null), "bounded table drops: a null descriptor is dropped");
@@ -551,7 +573,8 @@ void CheckBoundedTableDrops() {
 	packed.dwords[1] = (packed.dwords[1] & ~(0x1ffu << 20u)) | (static_cast<uint32_t>(Prospero::BufferFormat::k11_11_10UNorm) << 20u);
 	Check(!IR::BoundedTableDropsImage(root, packed),
 	      "bounded table drops: a texture the heap cannot type but the exact form renders is not dropped");
-	std::printf("%s: bounded table drops: %zu exact children for %zu entries\n", g_name, children.size(), entries.size());
+	std::printf("%s: bounded table drops: %zu fixed kinds for %zu entries, %llu slots requested\n", g_name, children.size(),
+	            entries.size(), static_cast<unsigned long long>(heap.count));
 }
 
 void CheckSmallGenericTable(const GenericTable& table) {

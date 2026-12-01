@@ -137,7 +137,8 @@ void write(std::span<std::byte> memory, std::uint64_t address, std::span<const T
     std::memcpy(memory.data() + offset, items.data(), items.size_bytes());
 }
 
-void writeShader(std::span<std::byte> memory, std::span<const std::uint32_t> code) {
+void writeShader(std::span<std::byte> memory, std::span<const std::uint32_t> code, std::uint64_t header_address = Header,
+                 std::uint64_t code_address = Code) {
     struct ShaderHeader {
         Shader shader{};
         ShaderUserData user{};
@@ -147,11 +148,11 @@ void writeShader(std::span<std::byte> memory, std::span<const std::uint32_t> cod
     header.shader.version = 0x18;
     header.shader.header_size = sizeof(ShaderHeader);
     header.shader.shader_size = static_cast<std::uint32_t>(code.size_bytes());
-    header.shader.code = reinterpret_cast<const void*>(Code);
+    header.shader.code = reinterpret_cast<const void*>(code_address);
     header.shader.type = 0;
-    header.shader.user_data = reinterpret_cast<ShaderUserData*>(Header + offsetof(ShaderHeader, user));
-    write(memory, Header, std::span<const ShaderHeader>(&header, 1));
-    write(memory, Code, code);
+    header.shader.user_data = reinterpret_cast<ShaderUserData*>(header_address + offsetof(ShaderHeader, user));
+    write(memory, header_address, std::span<const ShaderHeader>(&header, 1));
+    write(memory, code_address, code);
 }
 
 void makeCapture(const std::filesystem::path& path, std::span<const Dispatch> dispatches, int buffer_format = -1) {
@@ -201,6 +202,103 @@ void makeCapture(const std::filesystem::path& path, std::span<const Dispatch> di
                   "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":3,\"ranges\":1,"
                   "\"snapshot_bytes\":" + std::to_string(snapshot) +
                   ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
+}
+
+constexpr std::array<std::uint32_t, 8> DirectSample{0x7e0002f0u, 0x7e0202f0u, 0xf0800f08u, 0x00600200u,
+                                                    0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 8> DirectLoad{0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+                                                  0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbf810000u};
+constexpr std::array<std::uint32_t, 8> DirectCopy{0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+                                                  0xbf8c3f70u, 0xf0201f08u, 0x00020200u, 0xbf810000u};
+
+constexpr std::uint64_t ReadbackHeader = GuestBase + 0x500;
+constexpr std::uint64_t ReadbackCode   = GuestBase + 0x2000;
+
+void appendDirectDispatch(std::vector<std::uint32_t>& commands, std::uint64_t code, const std::array<std::uint32_t, 16>& user) {
+    append(commands, 0x76, {0x20c, static_cast<std::uint32_t>(code >> 8u), static_cast<std::uint32_t>(code >> 40u)});
+    append(commands, 0x76, {0x212, 0u});
+    append(commands, 0x76, {0x213, 16u << 1u});
+    append(commands, 0x76, {0x207, Lanes, 1u, 1u});
+    commands.push_back(0xc0000000u | (16u << 16u) | (0x76u << 8u));
+    commands.push_back(0x240);
+    commands.insert(commands.end(), user.begin(), user.end());
+    append(commands, 0x15, {1u, 1u, 1u, 0x41u});
+}
+
+void makeDirectCapture(const std::filesystem::path& path, std::span<const std::uint32_t> code,
+                       const std::array<std::uint32_t, 16>& user, std::span<const std::uint32_t> readback = {},
+                       const std::array<std::uint32_t, 16>& readback_user = {}) {
+    using AgcDriver::FrameCallKind;
+    auto memory = std::vector<std::byte>(GuestBytes);
+    std::vector<std::uint32_t> commands;
+    appendDirectDispatch(commands, Code, user);
+    if (!readback.empty()) appendDirectDispatch(commands, ReadbackCode, readback_user);
+    writeShader(memory, code);
+    if (!readback.empty()) writeShader(memory, readback, ReadbackHeader, ReadbackCode);
+    write(memory, Commands, std::span<const std::uint32_t>(commands));
+    for (std::uint32_t texture = 0; texture < 3u; ++texture) {
+        std::vector<std::uint32_t> texels(Lanes);
+        for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
+            texels[lane] = (0x9e3779b9u * (lane + 1u + texture * 97u)) ^ (0x01234567u << texture);
+        }
+        write(memory, textureAddress(static_cast<Texture>(texture)), std::span<const std::uint32_t>(texels));
+    }
+    std::vector<std::uint32_t> filled(Width * Rows, Fill);
+    write(memory, Output, std::span<const std::uint32_t>(filled));
+    AgcDriver::FrameCaptureWriter writer(path);
+    writer.WriteRange(GuestBase, memory.size(), AgcDriver::FrameRangeKind::Watched, 0, 7);
+    const auto snapshot = writer.WriteSnapshot(GuestBase, memory);
+    std::uint64_t ordinal = 0;
+    const auto emit = [&](AgcDriver::FrameCall call) {
+        call.ordinal = ++ordinal;
+        call.timeNs = ordinal * 1000u;
+        call.thread = 1;
+        writer.WriteCall(call);
+    };
+    emit({.kind = FrameCallKind::RegisterShader, .address = Header});
+    if (!readback.empty()) emit({.kind = FrameCallKind::RegisterShader, .address = ReadbackHeader});
+    emit({.kind = FrameCallKind::RegisterVideoOutput, .values = {7}});
+    emit({.kind = FrameCallKind::DisplayBuffer, .address = Output,
+          .values = {0, 0x8000000022000000ull, Width, Rows, 0, 0, 0, 0, 0}});
+    emit({.kind = FrameCallKind::FrameStart, .values = {1}});
+    emit({.kind = FrameCallKind::Submit, .address = Commands, .size = commands.size()});
+    emit({.kind = FrameCallKind::Flip, .accepted = 1, .cpuFlip = true, .values = {7, UINT64_MAX, 1, 0}});
+    emit({.kind = FrameCallKind::End, .accepted = 2});
+    const auto prologue = readback.empty() ? 3 : 4;
+    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"arena_base\":65536,\"arena_bytes\":1082331693056,"
+                  "\"start_boundary\":1,\"frames\":1,\"calls\":2,\"prologue_calls\":" + std::to_string(prologue) +
+                  ",\"ranges\":1,\"snapshot_bytes\":" + std::to_string(snapshot) +
+                  ",\"unreadable_bytes\":0,\"host_only_sample_bytes\":0,\"warnings\":[]}\n");
+}
+
+int directCaptures(const std::filesystem::path& root) {
+    const auto buffer = std::array<std::uint32_t, 4>{static_cast<std::uint32_t>(Output), static_cast<std::uint32_t>(Output >> 32u),
+                                                     16u, 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u)};
+    const auto target = [](std::uint32_t swizzle) {
+        const auto base = (Textures + 0x800u) >> 8u;
+        return std::array<std::uint32_t, 8>{static_cast<std::uint32_t>(base),
+                                            static_cast<std::uint32_t>((base >> 32u) & 0xffu) | (Format8888 << 20u) | (3u << 30u),
+                                            15u, swizzle | (9u << 28u), 0u, 0u, 0u, 0u};
+    };
+    const auto user = [](std::span<const std::uint32_t> first, std::span<const std::uint32_t> second,
+                         std::span<const std::uint32_t> third) {
+        std::array<std::uint32_t, 16> words{};
+        std::ranges::copy(first, words.begin());
+        std::ranges::copy(second, words.begin() + 8);
+        std::ranges::copy(third, words.begin() + 12);
+        return words;
+    };
+    const std::array<std::uint32_t, 4> sampler{0x12u, 0u, 0u, 0u};
+    const auto float_a = tsharp(FloatA);
+    const auto uint_c  = tsharp(UintC);
+    const auto bgra    = target(6u | (5u << 3u) | (4u << 6u) | (7u << 9u));
+    makeDirectCapture(root / "sample-float", DirectSample, user(float_a, buffer, sampler));
+    makeDirectCapture(root / "load-uint", DirectLoad, user(uint_c, buffer, {}));
+    const auto plain = target(0xfacu);
+    makeDirectCapture(root / "copy-bgra", DirectCopy, user(float_a, std::span(bgra).first(4), std::span(bgra).subspan(4, 4)),
+                      DirectLoad, user(plain, buffer, {}));
+    std::cout << "direct image captures written to " << root << '\n';
+    return 0;
 }
 
 std::string readFile(const std::filesystem::path& path) {
@@ -621,6 +719,7 @@ int rtStatsCache(const std::filesystem::path& tool, const std::filesystem::path&
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 4 && std::strcmp(argv[2], "--direct-captures") == 0) return directCaptures(argv[3]);
         if (argc != 2 && (argc != 3 || (std::strcmp(argv[2], "--prepared") != 0 &&
                                           std::strcmp(argv[2], "--rt-stats-cache") != 0))) {
             throw std::runtime_error("usage: kyty_shim_generic_compute_replay_tests <agc_frame_replay> [--prepared|--rt-stats-cache]");

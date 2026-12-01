@@ -318,7 +318,7 @@ private:
 
 	uint32_t Profile(const ShaderRecompiler::IR::ImageResource& root, bool table, bool bounded = false);
 	Shape&   FindShape(uint64_t step, uint64_t first, uint32_t profile, std::span<const uint32_t> fixed = {});
-	Shape&   ListShape(uint32_t profile);
+	Shape&   ListShape(uint32_t profile, std::span<const uint32_t> fixed = {});
 	void     Discover(View& view);
 	Refusal  AdmitKey(Shape& shape, const ImageHeapSlots::KeyWordArray& words, uint32_t& kind);
 	void     Refuse(View& view, Refusal refusal);
@@ -405,6 +405,7 @@ private:
 	std::unordered_map<ShapeKey, std::unique_ptr<Shape>, ShapeKeyHash> m_shapes;
 	std::vector<Shape*>                                                 m_shape_ids;
 	std::unordered_map<uint32_t, std::unique_ptr<Shape>>               m_list_shapes;
+	std::unordered_map<uint32_t, std::unique_ptr<Shape>>               m_fixed_list_shapes;
 	std::unordered_map<ListKey, List, ListKeyHash>                      m_lists;
 	std::vector<View*>                                                  m_active;
 	std::vector<List*>                                                  m_active_lists;

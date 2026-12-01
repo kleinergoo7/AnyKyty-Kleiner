@@ -144,6 +144,11 @@ bool IsRecordTableSource(const EmitterState& state, uint32_t source) {
 	return indirect && indirect->pointer_table && indirect->pointer_table->buffer;
 }
 
+bool IsDirectHeapImage(const EmitterState& state, const IR::ImageResource& image) {
+	return image.heap && image.source < state.program.descriptor_sources.size() &&
+	       !state.program.descriptor_sources[image.source].indirect_descriptor.has_value();
+}
+
 bool IsImageTableArraySource(const EmitterState& state, uint32_t source) {
 	if (source >= state.program.descriptor_sources.size()) return false;
 	const auto& indirect = state.program.descriptor_sources[source].indirect_descriptor;
