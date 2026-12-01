@@ -1888,6 +1888,12 @@ void PipelineCache::WidenComputeVariant(const ProgramKey& key, Program& program,
 	SpecializeComputeVariant(key, program, params, input_info, natural->first, push_data_cursor);
 }
 
+namespace {
+
+constexpr size_t MaxComputeFallbackImages = 8192u;
+
+}
+
 bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& program, const ShaderParams& params,
                                            const ShaderComputeInputInfo&           input_info,
                                            const ShaderRecompiler::IR::SrtRuntime& runtime, uint32_t push_data_cursor,
@@ -1896,6 +1902,10 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 	if (program.call_source != nullptr || !ShaderRecompiler::IR::GenericComputeVariants() ||
 	    !ShaderRecompiler::IR::NeedsComputeFallback(program.resource_plan, program.specialization)) {
 		return true;
+	}
+	if (program.specialization.images.size() > MaxComputeFallbackImages) {
+		program.fallback_shape.reset();
+		return false;
 	}
 	if (natural == nullptr) {
 		if (!SpecializesComputeInBackground()) return true;
@@ -1912,7 +1922,8 @@ bool PipelineCache::FallbackComputeVariant(const ProgramKey& key, Program& progr
 		program.fallback_shape = program.specialization;
 		return true;
 	}
-	if (fallback == program.specialization || program.Failed(fallback, push_data_cursor)) {
+	if (fallback == program.specialization || fallback.images.size() > MaxComputeFallbackImages ||
+	    program.Failed(fallback, push_data_cursor)) {
 		program.fallback_shape = fallback;
 		return true;
 	}
@@ -2209,6 +2220,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
 			if (cached.fallback_pending && !m_in_flight.contains(entry->first)) cached.fallback_pending.reset();
 			if (generic && cached.fallback_known && !cached.fallback_pending && cached.fallback_shape &&
+			    cached.specialization.images.size() <= MaxComputeFallbackImages &&
 			    ShaderRecompiler::IR::FallbackRoomExceeded(cached.resource_plan, *cached.fallback_shape, cached.specialization)) {
 				cached.fallback_known = false;
 				cached.fallback_wait  = 0;
