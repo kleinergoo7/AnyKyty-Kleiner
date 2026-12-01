@@ -30,6 +30,18 @@ namespace {
 constexpr uint32_t SamplerBorderClampMask    = (1u << 2u) | (1u << 5u) | (1u << 8u);
 constexpr uint32_t SamplerDword3ReservedMask = 0x3ffff000u;
 
+Value WithoutDispatchBound(Value value, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (IsDispatchBoundTest(value)) return Value(true);
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || inst->GetOpcode() != ValueOpcode::LogicalAnd || depth > 16u) return value;
+	const auto left  = WithoutDispatchBound(inst->Arg(0), depth + 1u);
+	const auto right = WithoutDispatchBound(inst->Arg(1), depth + 1u);
+	if (left == Value(true)) return right;
+	if (right == Value(true)) return left;
+	return value;
+}
+
 std::vector<Value> PhiWeb(Value value) {
 	std::vector<Value> web;
 	std::unordered_set<const Inst*> seen;
@@ -1673,7 +1685,7 @@ private:
 
 	Value SimplifyGuard(Value guard) const {
 		const auto invariant = ResolveInvariantPhi(m_program, guard);
-		return (invariant.IsEmpty() ? guard : invariant).Resolve();
+		return WithoutDispatchBound(invariant.IsEmpty() ? guard : invariant);
 	}
 
 	bool Implies(Value guard, Value required, bool allow_phi = true) const {
