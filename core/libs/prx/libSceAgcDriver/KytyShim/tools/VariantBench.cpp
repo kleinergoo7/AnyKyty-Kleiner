@@ -34,6 +34,7 @@ using Spec           = IR::ResourceSpecialization;
 
 int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_bytes,
                     const std::unordered_map<uint64_t, std::vector<uint32_t>>& code);
+int RunPrepareCoverage(int argc, char** argv);
 
 namespace {
 
@@ -972,8 +973,14 @@ struct Tally {
 	std::map<std::string, int>                          image_roots;
 	int                                                 image_recipes_before = 0;
 	int                                                 image_recipes_after  = 0;
+	int                                                 runtime_keys         = 0;
+	int                                                 runtime_keys_agree   = 0;
+	std::map<std::string, int>                          runtime_key_differences;
 
 	void Merge(const Tally& other) {
+		runtime_keys += other.runtime_keys;
+		runtime_keys_agree += other.runtime_keys_agree;
+		for (const auto& [kind, count]: other.runtime_key_differences) runtime_key_differences[kind] += count;
 		for (const auto& [kind, count]: other.image_roots) image_roots[kind] += count;
 		image_recipes_before += other.image_recipes_before;
 		image_recipes_after += other.image_recipes_after;
@@ -1813,6 +1820,15 @@ struct Bench {
 				continue;
 			}
 			if (g_spirv_all && !emitted_all) emitted_all = emit(natural, "all") != 0u;
+			{
+				auto runtime_key  = natural;
+				auto recorded_key = expected;
+				IR::NormalizeComputeRecipe(plan, runtime_key);
+				IR::NormalizeComputeRecipe(plan, recorded_key);
+				++tally.runtime_keys;
+				if (runtime_key == recorded_key) ++tally.runtime_keys_agree;
+				else tally.runtime_key_differences[DescribeDifference(runtime_key, recorded_key)]++;
+			}
 			if (natural == expected) {
 				++tally.exact;
 				tally.outcomes["exact"]++;
@@ -2240,6 +2256,7 @@ int main(int argc, char** argv) {
 		}
 		return RunShaderDryRun(argc, argv, ReadAll(argv[2]), ReadStore(ReadAll(argv[3])));
 	}
+	if (argc >= 2 && std::string_view(argv[1]) == "--prepare-coverage") return RunPrepareCoverage(argc, argv);
 	if (argc < 3) {
 		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N] [--count-buffer-recipes]\n");
 		return 2;
@@ -2375,6 +2392,14 @@ int main(int argc, char** argv) {
 	std::printf("; distinct recipes %d, with heap and bank images left out of the key %d\n", total.image_recipes_before,
 	            total.image_recipes_after);
 	for (const auto& [kind, count]: total.outcomes) std::printf("%6d %s\n", count, kind.c_str());
+	std::printf("recorded recipes normalized to the run-time key: %d of %d equal the key materialized from their "
+	            "descriptors\n", total.runtime_keys_agree, total.runtime_keys);
+	{
+		std::vector<std::pair<int, std::string>> ranked;
+		for (const auto& [kind, count]: total.runtime_key_differences) ranked.emplace_back(count, kind);
+		std::ranges::sort(ranked, std::greater {});
+		for (const auto& [count, kind]: ranked) std::printf("%6d run-time key differs: %s\n", count, kind.c_str());
+	}
 	std::printf("differences:\n");
 	std::vector<std::pair<int, std::string>> sorted;
 	for (const auto& [kind, count]: total.differences) sorted.emplace_back(count, kind);
