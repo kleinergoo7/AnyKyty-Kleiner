@@ -1,6 +1,10 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
+#include "common/logging/log.h"
+
 #include <algorithm>
+#include <atomic>
+#include <string>
 #include <spirv-tools/libspirv.hpp>
 #include <spirv/unified1/spirv.hpp>
 
@@ -28,6 +32,7 @@ struct Module {
 	std::vector<uint32_t> function_ends;
 	uint32_t offset = 5;
 	uint32_t function = 0;
+	std::string failure;
 
 	explicit Module(const std::vector<uint32_t>& source)
 	    : words(source), definitions(source[3]), function_ends(source[3]) {}
@@ -58,12 +63,20 @@ struct Module {
 			section = Section::Declaration;
 		}
 		if (opcode == spv::OpTypeForwardPointer || opcode == spv::OpDecorationGroup ||
-		    opcode == spv::OpDecorateId) return SPV_UNSUPPORTED;
+		    opcode == spv::OpDecorateId) {
+			module.failure = "unsupported opcode " + std::to_string(parsed->opcode) + " at word " +
+			                 std::to_string(module.offset);
+			return SPV_UNSUPPORTED;
+		}
 		const auto ids = static_cast<uint32_t>(module.id_offsets.size());
 		for (uint16_t i = 0; i < parsed->num_operands; i++) {
 			const auto& operand = parsed->operands[i];
 			if (operand.type >= SPV_OPERAND_TYPE_ID && operand.type <= SPV_OPERAND_TYPE_SCOPE_ID) {
-				if (parsed->words[operand.offset] >= module.definitions.size()) return SPV_ERROR_INVALID_ID;
+				if (parsed->words[operand.offset] >= module.definitions.size()) {
+					module.failure = "id " + std::to_string(parsed->words[operand.offset]) + " out of bound " +
+					                 std::to_string(module.definitions.size()) + " at word " + std::to_string(module.offset);
+					return SPV_ERROR_INVALID_ID;
+				}
 				module.id_offsets.push_back(operand.offset);
 			}
 		}
@@ -85,8 +98,22 @@ bool Canonicalize(std::vector<uint32_t>& words) {
 	if (words.size() < 5) return false;
 	thread_local const spvtools::Context context(SPV_ENV_UNIVERSAL_1_6);
 	Module module(words);
-	if (spvBinaryParse(context.CContext(), &module, words.data(), words.size(), nullptr,
-	                   Module::ParseInstruction, nullptr) != SPV_SUCCESS) return false;
+	spv_diagnostic diagnostic = nullptr;
+	const auto parsed = spvBinaryParse(context.CContext(), &module, words.data(), words.size(), nullptr,
+	                                   Module::ParseInstruction, &diagnostic);
+	if (parsed != SPV_SUCCESS) {
+		static std::atomic_flag reported;
+		if (!reported.test_and_set(std::memory_order_relaxed)) {
+			std::string reason = module.failure;
+			if (diagnostic != nullptr && diagnostic->error != nullptr) reason = diagnostic->error;
+			if (reason.empty()) reason = "parser result " + std::to_string(parsed);
+			LOGF("ShaderRecompiler cannot canonicalize SPIR-V, later parse failures are not reported: %s\n",
+			     reason.c_str());
+		}
+		spvDiagnosticDestroy(diagnostic);
+		return false;
+	}
+	spvDiagnosticDestroy(diagnostic);
 
 	std::vector<bool> live_functions(module.definitions.size());
 	std::vector<uint32_t> pending;
