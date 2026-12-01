@@ -1185,10 +1185,15 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		}
 		auto& bindings = ComputeBindings(input_info.stage);
 		PrepareBindings(input_info.stage, bindings);
+		const auto& program = input_info.stage.module->info;
+		if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
+			ShaderRecompiler::IR::WriteDispatchExtent(&bindings.shader_data[program.bindings.dispatch_thread_dword],
+			                                          input_info.dispatch_threads_num,
+			                                          m_context.GetBufferCache().GetNullBuffer().BufferDeviceAddress());
+		}
 		PreparedBindings* descriptor_stage = &bindings;
 		CacheDmaBases(m_context, input_info.stage);
 		FindBuffers(std::span {&descriptor_stage, 1u});
-		const auto& program = input_info.stage.module->info;
 		const bool indirect_writes = PrepareIndirectWriteTargets(m_context, bindings) |
 		                             PrepareSelfSizedBuffers(m_context, input_info.stage);
 		if (!program.info.uses_dma &&
