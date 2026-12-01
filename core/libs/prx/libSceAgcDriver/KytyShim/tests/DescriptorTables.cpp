@@ -35,7 +35,7 @@
 namespace Libs::Graphics {
 
 struct ImageHeapTestAccess {
-	static constexpr size_t TableLimit = ShaderRecompiler::IR::ImageHeapCapacity * 7u / 8u;
+	static size_t TableLimit(const ImageHeap& heap) { return static_cast<size_t>(heap.Capacity()) * 7u / 8u; }
 
 	static void VerifyDiscovery(ImageHeap& heap) { heap.m_verify_discovery = true; }
 
@@ -53,10 +53,14 @@ struct ImageHeapTestAccess {
 	}
 
 	static void Fill(ImageHeap& heap) {
+		const auto limit    = TableLimit(heap);
 		const auto occupied = heap.m_elements.size();
-		heap.m_elements.resize(TableLimit);
-		heap.m_uses.resize(TableLimit);
-		for (size_t i = occupied; i < TableLimit; ++i) heap.m_elements[i].refs = 1;
+		heap.m_elements.resize(limit);
+		heap.m_uses.resize(limit);
+		for (size_t i = occupied; i < limit; ++i) {
+			heap.m_elements[i].refs       = 1;
+			heap.m_elements[i].generation = 1;
+		}
 	}
 
 	static void Release(ImageHeap& heap, uint32_t index) {
@@ -66,7 +70,10 @@ struct ImageHeapTestAccess {
 
 	static size_t Pending(const ImageHeap& heap) { return heap.m_pending.size(); }
 	static size_t Occupied(const ImageHeap& heap) { return heap.m_elements.size() - heap.m_free.size(); }
-	static size_t TableSlotsFree(const ImageHeap& heap) { return TableLimit - std::min(TableLimit, Occupied(heap)); }
+	static size_t TableSlotsFree(const ImageHeap& heap) {
+		const auto limit = TableLimit(heap);
+		return limit - std::min(limit, Occupied(heap));
+	}
 	static size_t ViewBytes() { return sizeof(ImageHeap::View); }
 
 	static uint32_t LiveSlot(const ImageHeap& heap, const ShaderRecompiler::IR::DescriptorValue& value) {
@@ -501,7 +508,7 @@ void CheckHeapReserve(GraphicContext& graphics, uint64_t address, uint64_t bytes
 	Check(!heap.Acquire(request, result), "a descriptor table cannot consume the indirect reserve");
 	request.table = false;
 	request.root  = &root;
-	Check(heap.Acquire(request, result) && ImageHeapTestAccess::LiveSlot(heap, texture) >= ImageHeapTestAccess::TableLimit,
+	Check(heap.Acquire(request, result) && ImageHeapTestAccess::LiveSlot(heap, texture) >= ImageHeapTestAccess::TableLimit(heap),
 	      "a non-table indirect view can allocate from the indirect reserve");
 	heap.Rebind(renderer.GetRenderExecutor());
 	scheduler.Finish();

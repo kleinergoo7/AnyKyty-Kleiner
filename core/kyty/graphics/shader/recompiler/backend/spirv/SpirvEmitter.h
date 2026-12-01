@@ -41,6 +41,7 @@ struct Profile {
 	uint32_t subgroup_stages = ~0u;
 	bool shader_resource_min_lod = true;
 	bool mesh_lds_padding = false;
+	uint32_t image_heap_capacity = IR::ImageHeapCapacity;
 };
 
 inline constexpr Profile DefaultProfile {};

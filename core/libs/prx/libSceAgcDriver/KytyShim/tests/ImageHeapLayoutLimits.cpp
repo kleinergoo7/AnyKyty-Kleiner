@@ -21,8 +21,7 @@ namespace {
 
 using namespace Libs::Graphics;
 
-constexpr uint32_t ImageKind  = ShaderRecompiler::IR::FirstImageBinding;
-constexpr uint64_t HeapImages = ShaderRecompiler::IR::ImageHeapCapacity;
+constexpr uint32_t ImageKind = ShaderRecompiler::IR::FirstImageBinding;
 
 void Require(bool value, const std::string& what) {
 	if (!value) {
@@ -98,21 +97,25 @@ int Run(GraphicContext& graphics) {
 	                                      heap_limits.maxPerStageUpdateAfterBindResources});
 	const uint64_t plain_room = std::min({limits.maxDescriptorSetSampledImages,
 	                                      limits.maxPerStageDescriptorSampledImages, limits.maxPerStageResources});
-	const uint64_t within     = uint64_t {DescriptorHeap::MaxSampledImages} + 1u;
-	const uint64_t above      = heap_room - HeapImages + 1u;
-	if (within + HeapImages > heap_room || within > plain_room || above > plain_room || above <= within) {
+	const uint64_t heap_images = ImageHeap::PlanBudget(graphics).effective_capacity;
+	const uint64_t within      = uint64_t {DescriptorHeap::MaxSampledImages} + 1u;
+	const uint64_t above       = heap_room - heap_images + 1u;
+	if (heap_images == 0u || within + heap_images > heap_room || within > plain_room || above > plain_room ||
+	    above <= within) {
 		std::printf("kyty_shim_image_heap_layout_limits: skipped, the device allows %" PRIu64
 		            " sampled images or resources with update after bind and %" PRIu64 " without\n",
 		            heap_room, plain_room);
 		return 77;
 	}
 
-	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
-	const auto code            = EmptyComputeShader();
-	const auto accepted        = CreateHeapPipeline(graphics, code, within);
-	const auto refused         = CreateHeapPipeline(graphics, code, above);
+	graphics.image_heap_capacity = static_cast<uint32_t>(heap_images);
+	graphics.image_heap_layout   = ImageHeap::CreateLayout(graphics.device, graphics.image_heap_capacity);
+	const auto code              = EmptyComputeShader();
+	const auto accepted          = CreateHeapPipeline(graphics, code, within);
+	const auto refused           = CreateHeapPipeline(graphics, code, above);
 	graphics.device.destroyDescriptorSetLayout(graphics.image_heap_layout, nullptr);
-	graphics.image_heap_layout = nullptr;
+	graphics.image_heap_layout   = nullptr;
+	graphics.image_heap_capacity = 0;
 
 	Require(accepted.created && !accepted.stopped,
 	        "an image heap pipeline with " + std::to_string(within) +

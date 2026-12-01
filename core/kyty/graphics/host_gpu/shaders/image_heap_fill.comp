@@ -6,10 +6,9 @@ layout(local_size_x = 64) in;
 
 const uint KeyWords     = 8u;
 const uint EmptyProfile = 0xffffffffu;
-const uint BucketMask   = (1u << 18) - 1u;
 const uint MaxDistance  = 64u;
 const uint MaxArms      = 8u;
-const uint KindShift    = 16u;
+const uint KindShift    = 20u;
 const uint IndexMask    = (1u << KindShift) - 1u;
 const uint ArmShift     = 20u;
 const uint GroupProbes  = 64u;
@@ -86,7 +85,7 @@ layout(push_constant, std430) uniform Push {
 	uint     group_offset;
 	uint     frame;
 	uint     ring_capacity;
-	uint     pad;
+	uint     bucket_mask;
 } pc;
 
 uint Mix(uint value) {
@@ -124,7 +123,7 @@ void main() {
 		bool    found   = words[0] == 0u && (words[1] & 0xffu) == 0u;
 		uint    entry   = 0u;
 		for (uint distance = 0u; !found && distance < MaxDistance; distance++) {
-			const uint at = (hash + distance) & BucketMask;
+			const uint at = (hash + distance) & pc.bucket_mask;
 			const uint owner = buckets.v[at].profile;
 			if (owner == EmptyProfile) {
 				break;

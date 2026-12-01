@@ -462,10 +462,12 @@ inline constexpr uint32_t FirstImageBinding           = 1u;
 inline constexpr uint32_t FirstComparisonImageBinding = 22u;
 inline constexpr uint32_t FirstStorageImageBinding    = 29u;
 inline constexpr uint32_t ImageBindingCount           = 50u;
-inline constexpr uint32_t ImageHeapSet                = 1u;
-inline constexpr uint32_t ImageHeapReadsBinding       = 1u;
-inline constexpr uint32_t ImageHeapCapacity           = 65536u;
-inline constexpr uint32_t ImageHeapKindShift          = 20u;
+inline constexpr uint32_t ImageHeapSet                     = 1u;
+inline constexpr uint32_t ImageHeapReadsBinding            = 1u;
+inline constexpr uint32_t ImageHeapCapacity                = 262144u;
+inline constexpr uint32_t MinImageHeapCapacity             = 4096u;
+inline constexpr uint32_t DefaultFallbackImageHeapCapacity = 65536u;
+inline constexpr uint32_t ImageHeapKindShift               = 20u;
 
 enum class DescriptorBindingKind : uint32_t {
 	Buffers  = 0u,
