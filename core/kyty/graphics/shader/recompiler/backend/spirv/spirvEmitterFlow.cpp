@@ -465,10 +465,11 @@ void EmitAuxPositionExport(ValueEmitContext& ctx, uint32_t data, const IR::Expor
 				const auto layer = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), layer, raw,
 				                          ConstantU32(state, 0x7ffu));
-				const auto pointer = state.program.stage == ShaderType::Mesh
-				                         ? MeshOutputPointer(state, IR::StageOutputKind::Layer)
-				                         : state.layer_variable;
-				state.builder.AddFunction(spv::OpStore, pointer, layer);
+				if (state.program.stage == ShaderType::Mesh) {
+					EmitMeshLayerStore(state, layer);
+				} else {
+					state.builder.AddFunction(spv::OpStore, state.layer_variable, layer);
+				}
 			}
 			if (output.viewport) {
 				const auto viewport = state.builder.AllocateId();

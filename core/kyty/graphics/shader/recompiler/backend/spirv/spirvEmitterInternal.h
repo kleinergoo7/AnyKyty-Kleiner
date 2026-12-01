@@ -595,6 +595,7 @@ uint32_t EmitPackedUnormBlend(EmitterState& state, const ShaderPackedBlend& blen
 #endif
 uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32_t index = 0);
 uint32_t MeshPrimitivePointer(EmitterState& state);
+void     EmitMeshLayerStore(EmitterState& state, uint32_t layer);
 
 DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
 
