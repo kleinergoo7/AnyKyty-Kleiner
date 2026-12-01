@@ -2921,21 +2921,32 @@ static ResourceSpecialization::Image ComputeHeapRoot(const ImageResource& image,
 	return view;
 }
 
-static void AddComputeHeapImage(const ResourcePlan& plan, uint32_t index, uint32_t offset, ResourceSnapshot& snapshot,
-                                ResourceSpecialization& specialization) {
-	const auto& image = plan.info.images[index];
-	const auto  root  = ComputeHeapRoot(image, index, offset);
-	snapshot.images[index]       = {.dword_count = 8u};
-	specialization.images[index] = root;
-	MarkFixedImage(index);
+template <class Emit>
+static void ComputeHeapForms(const ImageResource& image, uint32_t index, uint32_t offset, Emit&& emit) {
+	const auto root = ComputeHeapRoot(image, index, offset);
+	emit(root);
 	for (const auto kind: GenericHeapKinds(image)) {
 		auto child          = root;
 		child.numeric_class = static_cast<Prospero::TextureNumericClass>((kind - 1u) / 2u);
 		child.cube          = ((kind - 1u) & 1u) != 0u;
+		emit(child);
+	}
+}
+
+static void AddComputeHeapImage(const ResourcePlan& plan, uint32_t index, uint32_t offset, ResourceSnapshot& snapshot,
+                                ResourceSpecialization& specialization) {
+	bool root = true;
+	ComputeHeapForms(plan.info.images[index], index, offset, [&](const ResourceSpecialization::Image& form) {
+		if (std::exchange(root, false)) {
+			snapshot.images[index]       = {.dword_count = 8u};
+			specialization.images[index] = form;
+			MarkFixedImage(index);
+			return;
+		}
 		MarkFixedImage(specialization.images.size());
 		snapshot.images.push_back({.dword_count = 8u});
-		specialization.images.push_back(child);
-	}
+		specialization.images.push_back(form);
+	});
 }
 
 static uint32_t ActiveView(const ResourcePlan& program, uint32_t index) {
@@ -4312,24 +4323,72 @@ bool ComputeBankImage(const ResourcePlan& plan, uint32_t index) {
 	return !source.indirect_descriptor && source.dword_count == 8u && BankKinds(image).size() == 2u;
 }
 
-void AddComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnapshot& snapshot,
-                         ResourceSpecialization& specialization) {
-	const auto& image = plan.info.images[index];
-	const auto  kinds = BankKinds(image);
-	for (uint32_t arm = 0; arm < kinds.size(); ++arm) {
-		auto view                    = BankArm(image, kinds[arm]);
+template <class Emit>
+static void ComputeBankForms(const ImageResource& image, uint32_t index, Emit&& emit) {
+	for (const auto kind: BankKinds(image)) {
+		auto view                    = BankArm(image, kind);
 		view.indirect_root           = index;
 		view.indirect_mapping_offset = RuntimeImageBank;
-		if (arm == 0u) {
+		emit(view);
+	}
+}
+
+void AddComputeBankImage(const ResourcePlan& plan, uint32_t index, ResourceSnapshot& snapshot,
+                         ResourceSpecialization& specialization) {
+	bool root = true;
+	ComputeBankForms(plan.info.images[index], index, [&](const ResourceSpecialization::Image& view) {
+		if (std::exchange(root, false)) {
 			MarkFixedImage(index);
 			specialization.images[index] = view;
 			snapshot.images[index]       = {.dword_count = 8u};
-		} else {
-			MarkFixedImage(specialization.images.size());
-			specialization.images.push_back(view);
-			snapshot.images.push_back({.dword_count = 8u});
+			return;
 		}
+		MarkFixedImage(specialization.images.size());
+		specialization.images.push_back(view);
+		snapshot.images.push_back({.dword_count = 8u});
+	});
+}
+
+void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words) {
+	const auto roots = static_cast<uint32_t>(plan.info.images.size());
+	if (plan.stage != ShaderType::Compute || specialization.images.size() < roots) return;
+	std::vector<uint8_t> fixed(roots, 0u);
+	for (uint32_t root = 0; root < roots; ++root) {
+		fixed[root] = ComputeHeapImage(plan, root) ? 1u : ComputeBankImage(plan, root) ? 2u : 0u;
 	}
+	if (std::ranges::none_of(fixed, [](uint8_t kind) { return kind != 0u; })) return;
+	std::vector<ResourceSpecialization::Image> images(specialization.images.begin(), specialization.images.begin() + roots);
+	std::vector<ResourceSpecialization::Image> appended;
+	auto offset = static_cast<uint32_t>(plan.srt_reads.size()) + call_words;
+	for (uint32_t root = 0; root < roots; ++root) {
+		if (fixed[root] != 1u) continue;
+		bool first = true;
+		ComputeHeapForms(plan.info.images[root], root, offset, [&](const ResourceSpecialization::Image& form) {
+			if (std::exchange(first, false)) images[root] = form;
+			else appended.push_back(form);
+		});
+		offset += 3u;
+	}
+	for (uint32_t root = 0; root < roots; ++root) {
+		if (fixed[root] != 2u) continue;
+		bool first = true;
+		ComputeBankForms(plan.info.images[root], root, [&](const ResourceSpecialization::Image& form) {
+			if (std::exchange(first, false)) images[root] = form;
+			else appended.push_back(form);
+		});
+	}
+	for (size_t index = roots; index < specialization.images.size(); ++index) {
+		const auto root = specialization.images[index].indirect_root;
+		if (root < roots && fixed[root] != 0u) continue;
+		appended.push_back(specialization.images[index]);
+	}
+	images.insert(images.end(), appended.begin(), appended.end());
+	specialization.images = std::move(images);
+}
+
+void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words) {
+	ReadComputeBufferAddressesAtRunTime(plan, specialization);
+	ReadComputeImagesAtRunTime(plan, specialization, call_words);
 }
 
 static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& value, uint32_t& swizzle) {

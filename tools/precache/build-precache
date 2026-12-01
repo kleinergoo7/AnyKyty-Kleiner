@@ -16,7 +16,7 @@ for dir in SPIRV-Tools/include Vulkan-Headers/include VulkanMemoryAllocator/incl
     inc+=(-isystem "$root/3rdparty/$dir")
 done
 objects=()
-for source in "$tool/Precache.cpp" "$tool/ComputeRecipe.cpp" "$shim/src/Config.cpp" "$shim/src/NativeRt.cpp" "$shim/src/Log.cpp"; do
+for source in "$tool/Precache.cpp" "$tool/ComputeRecipe.cpp" "$tool/ComputePrepare.cpp" "$shim/src/Config.cpp" "$shim/src/NativeRt.cpp" "$shim/src/Log.cpp"; do
     object="$stage/$(basename "$source" .cpp).o"
     "${CXX:-g++-14}" "${defs[@]}" "${inc[@]}" -O2 -DNDEBUG -std=c++20 -fPIE -c "$source" -o "$object"
     objects+=("$object")
