@@ -1478,6 +1478,10 @@ if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
             $<TARGET_FILE:agc_frame_replay> --heap-images)
     set_tests_properties(kyty_shim_compute_heap_images PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_compute_heap_images: ok")
+    add_test(NAME kyty_shim_compute_heap_forms COMMAND kyty_shim_generic_compute_replay_tests
+            $<TARGET_FILE:agc_frame_replay> --heap-forms)
+    set_tests_properties(kyty_shim_compute_heap_forms PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_compute_heap_forms: ok")
 endif()
 add_test_executable(kyty_shim_call_program_replay_tests ${CMAKE_CURRENT_SOURCE_DIR}/CallProgramReplay.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
