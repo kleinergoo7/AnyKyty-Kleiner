@@ -194,6 +194,7 @@ public:
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t ImageSetEpoch() const { return m_image_set_epoch; }
 	[[nodiscard]] bool     Collecting() const noexcept { return m_collecting; }
+	[[nodiscard]] uint64_t MemoryBudget() const noexcept { return m_memory_budget; }
 	[[nodiscard]] uint64_t ImagesEpoch() const {
 		return Image::StateEpoch() + m_image_set_epoch + m_meta_epoch.load(std::memory_order_relaxed) +
 		       Image::CpuDirtyEpoch();
