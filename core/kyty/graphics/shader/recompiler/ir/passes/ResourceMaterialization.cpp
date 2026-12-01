@@ -4288,6 +4288,10 @@ void SetComputeIndirectFloors(size_t keys, size_t images) {
 }
 
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization) {
+	return ResourceSpecializationFits(program.info, specialization);
+}
+
+bool ResourceSpecializationFits(const ShaderInfo& info, const ResourceSpecialization& specialization) {
 	const auto fits = [](size_t count, const auto& elements, uint32_t none) {
 		if (count > elements.size()) return false;
 		for (size_t index = 0; index < elements.size(); index++) {
@@ -4296,9 +4300,9 @@ bool ResourceSpecializationFits(const Program& program, const ResourceSpecializa
 		}
 		return true;
 	};
-	return fits(program.info.buffers.size(), specialization.buffers, BufferResource::NoIndirectBuffer) &&
-	       fits(program.info.images.size(), specialization.images, ImageResource::NoIndirectImage) &&
-	       fits(program.info.samplers.size(), specialization.samplers,
+	return fits(info.buffers.size(), specialization.buffers, BufferResource::NoIndirectBuffer) &&
+	       fits(info.images.size(), specialization.images, ImageResource::NoIndirectImage) &&
+	       fits(info.samplers.size(), specialization.samplers,
 	            SamplerResource::NoIndirectSampler);
 }
 

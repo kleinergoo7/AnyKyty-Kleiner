@@ -230,6 +230,7 @@ uint64_t ApplyResourceSpecialization(Program& program, const ResourceSpecializat
                                  uint32_t sampler_limit = UINT32_MAX);
 
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization);
+bool ResourceSpecializationFits(const ShaderInfo& info, const ResourceSpecialization& specialization);
 
 bool     ImageDescriptorIsNull(const DescriptorValue& descriptor);
 bool     BoundedTableDropsImage(const ImageResource& root, const DescriptorValue& descriptor);

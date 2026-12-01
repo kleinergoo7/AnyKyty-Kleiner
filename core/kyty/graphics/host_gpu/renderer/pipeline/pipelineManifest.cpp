@@ -406,6 +406,19 @@ struct PipelineCache::ManifestState {
 	uint32_t                     first_use_loads   = 0;
 	std::unordered_set<uint64_t> uncached_compute;
 
+	struct TranslatingShape {
+		uint32_t                                     owner = 0;
+		bool                                         guest_traversal = false;
+		ProgramKey                                   key;
+		uint32_t                                     push_data_cursor = 0;
+		std::vector<uint32_t>                        function_code;
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+	};
+	std::unordered_set<ProgramKey, ProgramKeyHash> translating_programs;
+	std::unordered_map<ProgramKey, std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan>, ProgramKeyHash>
+	                              translated_plans;
+	std::vector<TranslatingShape> translating_shapes;
+
 	void Defer(DeferredCompile job) {
 		std::scoped_lock lock(mutex);
 		job.counted = !std::exchange(t_manifest_deferred, true);
@@ -3875,9 +3888,90 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		finish(compiled, false);
 		return;
 	}
+	const bool shareable      = record.stage == ShaderType::Compute && !record.generic_graphics;
+	const bool runtime_stride = RuntimeStride(record.stage, key.hash);
+	const auto normalize = [&](const ShaderRecompiler::IR::ResourcePlan& known, ShaderRecompiler::IR::ResourceSpecialization& shape,
+	                           ShaderRecompiler::IR::ResourceSpecialization& addressed) {
+		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(known, shape);
+		if (runtime_stride) ShaderRecompiler::IR::ReadStridesAtRunTime(known, shape);
+		addressed = shape;
+#if defined(ANYPS5_KYTY)
+		ShaderRecompiler::IR::ShareNullBufferVariants(known, shape, runtime_stride);
+#endif
+	};
+	bool claimed_translation = false;
+	bool claimed_shape       = false;
+	const auto claim_shape = [&](const ShaderRecompiler::IR::ResourceSpecialization& shape) {
+		const auto same = std::ranges::find_if(state.translating_shapes, [&](const auto& pending) {
+			return pending.key == key && pending.push_data_cursor == record.push_data_cursor &&
+			       pending.function_code == record.function_code && pending.specialization == shape;
+		});
+		if (same != state.translating_shapes.end()) return false;
+		state.translating_shapes.push_back({.owner = index, .guest_traversal = guest_traversal, .key = key,
+		                                    .push_data_cursor = record.push_data_cursor,
+		                                    .function_code = record.function_code, .specialization = shape});
+		claimed_shape = true;
+		return true;
+	};
+	const auto release_claims = [&] {
+		if (!claimed_translation && !claimed_shape) return;
+		{
+			std::scoped_lock lock(state.mutex);
+			if (claimed_translation) {
+				state.translating_programs.erase(key);
+				state.translated_plans.erase(key);
+			}
+			if (claimed_shape) {
+				std::erase_if(state.translating_shapes, [&](const auto& shape) {
+					return shape.owner == index && shape.guest_traversal == guest_traversal;
+				});
+			}
+		}
+		claimed_translation = claimed_shape = false;
+		state.available.notify_all();
+	};
+	struct ClaimGuard {
+		const decltype(release_claims)& release;
+		~ClaimGuard() { release(); }
+	} claim_guard {release_claims};
+	while (shareable) {
+		std::optional<ShaderRecompiler::IR::ResourceSpecialization> shape;
+		LockPrograms();
+		if (const auto entry = m_program_cache.find(key);
+		    entry != m_program_cache.end() &&
+		    ShaderRecompiler::IR::ResourceSpecializationFits(entry->second.resource_plan.info, specialization)) {
+			ShaderRecompiler::IR::ResourceSpecialization addressed;
+			shape = specialization;
+			normalize(entry->second.resource_plan, *shape, addressed);
+			compiled = FindCompiledModule(key, addressed, record.push_data_cursor, false, record.function_code);
+			if (compiled == nullptr)
+				compiled = FindCompiledModule(key, *shape, record.push_data_cursor, false, record.function_code);
+		}
+		UnlockPrograms();
+		if (compiled != nullptr) {
+			finish(compiled, false);
+			return;
+		}
+		std::unique_lock lock(state.mutex);
+		if (!shape) {
+			if (const auto found = state.translated_plans.find(key);
+			    found != state.translated_plans.end() &&
+			    ShaderRecompiler::IR::ResourceSpecializationFits(found->second->info, specialization)) {
+				ShaderRecompiler::IR::ResourceSpecialization addressed;
+				shape = specialization;
+				normalize(*found->second, *shape, addressed);
+			}
+		}
+		if (shape ? claim_shape(*shape) : state.translating_programs.insert(key).second) {
+			claimed_translation = !shape;
+			break;
+		}
+		state.available.wait_for(lock, std::chrono::milliseconds(50));
+		if (stop.stop_requested()) return;
+	}
 	auto admitted = state.Admit(stop, code.size(), false);
 	if (!admitted) return;
-	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
+	std::shared_ptr<ShaderRecompiler::IR::ResourcePlan> plan;
 	std::optional<ShaderModule>                       module;
 	std::unique_ptr<ShaderRecompiler::ShaderSource>   call_source;
 	const auto what = fmt::format("module {:016x}", record.code_hash);
@@ -3897,7 +3991,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		}
 		auto translated = ShaderRecompiler::TranslateProgram(source.linked ? source.linked->decoded : source.decoded,
 		                                                     options);
-		plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		plan = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
 		if (record.generic_graphics) {
 			std::vector<uint32_t> recorded_tables;
 			{
@@ -3944,6 +4038,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			}
 		}
 #endif
+		if (claimed_translation) {
+			std::scoped_lock lock(state.mutex);
+			state.translated_plans.emplace(key, plan);
+			if (!claimed_shape) claim_shape(specialization);
+		}
 		std::string build_refusal;
 		module          = BuildModule(key, options, std::move(translated), specialization, record.function_code,
 		                              record.push_data_cursor, spirv, plain_spirv, &build_refusal);
@@ -3952,6 +4051,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	});
 	admitted.Reset();
 	if (!ran) refusal = "dropped_after_fatal_error";
+	if (compiled != nullptr || !module) release_claims();
 	if (compiled != nullptr) {
 		finish(compiled, false);
 		return;
@@ -3964,6 +4064,10 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		SpillShaderModules(m_graphics.device, *m_spill, SplitDescriptorSets(m_graphics), *module, spirv, plain_spirv);
 	}
 	bool added = false;
+	if (claimed_translation) {
+		std::scoped_lock lock(state.mutex);
+		state.translated_plans.erase(key);
+	}
 	{
 		LockPrograms();
 		const bool linked = call_source != nullptr;
@@ -3989,6 +4093,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		}
 		UnlockPrograms();
 	}
+	release_claims();
 	finish(compiled, added);
 #if defined(ANYPS5_KYTY)
 	if (added && compiled != nullptr) QueueStageLibrary(*compiled, false);
