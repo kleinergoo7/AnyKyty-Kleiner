@@ -90,6 +90,28 @@ bool* Deferrable(bool* deferred) {
 	return t_manifest_worker && !t_manifest_compiling ? deferred : nullptr;
 }
 
+void NoteRecordedTables(std::unordered_map<uint64_t, std::vector<uint32_t>>& recorded_tables,
+                        uint64_t                                             program_hash,
+                        const ShaderRecompiler::IR::ResourceSpecialization&  specialization) {
+	constexpr uint32_t HeapTableFloor = ShaderRecompiler::IR::MaxIndirectDescriptorProbes / 2u;
+	const auto&        images         = specialization.images;
+	size_t             needed         = 0;
+	for (size_t i = 0; i < images.size(); ++i) {
+		const auto& image = images[i];
+		if (image.table_capacity != 0u || (image.heap && image.indirect_root == i)) needed = i + 1u;
+	}
+	if (needed == 0u) return;
+	auto& tables = recorded_tables[program_hash];
+	if (tables.size() < needed) tables.resize(needed, 0u);
+	for (size_t i = 0; i < needed; ++i) {
+		const auto&    image = images[i];
+		const uint32_t cap   = image.table_capacity != 0u
+		                           ? image.table_capacity
+		                           : (image.heap && image.indirect_root == i ? HeapTableFloor : 0u);
+		tables[i]            = std::max(tables[i], cap);
+	}
+}
+
 struct ManifestCpuCounters {
 	std::vector<std::pair<uint64_t, uint64_t>> last;
 	std::chrono::steady_clock::time_point      read;
@@ -1569,12 +1591,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
 			const auto& module = state.warm_modules.back();
 			if (!module.generic_graphics && module.stage != ShaderType::Compute) {
-				const auto& images = module.specialization.images;
-				if (std::ranges::any_of(images, [](const auto& image) { return image.table_capacity != 0u; })) {
-					auto& tables = state.recorded_tables[module.ProgramHash()];
-					if (tables.size() < images.size()) tables.resize(images.size(), 0u);
-					for (size_t i = 0; i < images.size(); ++i) tables[i] = std::max(tables[i], images[i].table_capacity);
-				}
+				NoteRecordedTables(state.recorded_tables, module.ProgramHash(), module.specialization);
 			}
 			state.missing_code.push_back(0);
 			state.module_rank.push_back(UseRank(module.ProgramHash()));
@@ -4629,7 +4646,14 @@ void PipelineCache::RecordModule(const ProgramKey&                       key,
                                  const ShaderRecompiler::CompileOptions& options,
                                  std::span<const uint32_t> code, uint32_t push_data_cursor,
                                  const ShaderModule& module) {
-	if (m_manifest == nullptr || m_manifest->record_path.empty()) {
+	if (m_manifest == nullptr) {
+		return;
+	}
+	if (!options.generic_graphics && key.stage != ShaderType::Compute) {
+		std::scoped_lock lock(m_manifest->mutex);
+		NoteRecordedTables(m_manifest->recorded_tables, key.hash, module.specialization);
+	}
+	if (m_manifest->record_path.empty()) {
 		return;
 	}
 	constexpr size_t MaxRecordedSpecializationImages = 8192u;
