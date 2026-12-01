@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
 
@@ -1046,7 +1047,11 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 	r.Flag("neg", flag);
 	s.negative_one_to_one = flag;
 	r.Flag("noclip", flag, true);
+#if defined(ANYPS5_KYTY)
+	s.depth_clip_enable = flag || DynamicDepthClip();
+#else
 	s.depth_clip_enable = flag;
+#endif
 	r.Flag("restart", flag);
 	s.primitive_restart_enable = flag;
 	r.Flag("sshade", flag);

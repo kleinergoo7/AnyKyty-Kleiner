@@ -1,6 +1,7 @@
 #if defined(ANYPS5_KYTY)
 
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 
 #include <cstring>
@@ -35,7 +36,11 @@ PipelineStaticParameters LibraryStaticParameters(const HW::Context& context, con
 	const auto& clip_control = context.GetClipControl();
 	const bool  rect_list    = Prospero::IsRectList(user_config.GetPrimType());
 	params.negative_one_to_one = !clip_control.dx_clip_space;
+#if defined(ANYPS5_KYTY)
+	params.depth_clip_enable   = clip_control.IsZClipEnabled() || DynamicDepthClip();
+#else
 	params.depth_clip_enable   = clip_control.IsZClipEnabled();
+#endif
 	params.provoking_vtx_last  = mc.provoking_vtx_last;
 	params.polygon_mode = ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back);
 	if (tessellation) {
