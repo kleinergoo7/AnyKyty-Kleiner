@@ -1114,7 +1114,7 @@ static void NoteNullImage(RunReport::NullImageCause cause, vk::Format image_form
 }
 
 static void NoteBufferFormatDefects(const ShaderModule& module, const ShaderRecompiler::IR::ResourceSnapshot& snapshot) {
-	namespace Format = ShaderRecompiler::Format;
+	namespace IR = ShaderRecompiler::IR;
 	const auto& buffers = module.info.info.buffers;
 	const auto  program = module.info.shader_hash;
 	for (uint32_t i = 0; i < buffers.size() && i < snapshot.buffers.size(); ++i) {
@@ -1122,24 +1122,12 @@ static void NoteBufferFormatDefects(const ShaderModule& module, const ShaderReco
 		if (!resource.formatted || snapshot.buffers[i].dword_count != 4u) continue;
 		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
 		if (descriptor.NumRecords() == 0u) continue;
-		const auto info = Format::GetFormatInfo(descriptor.Format());
-		std::optional<RunReport::BufferDefect> defect;
-		if (info.type == Format::ComponentType::Unknown) {
-			defect = RunReport::BufferDefect::UndecodableFormat;
-		} else if (resource.read) {
-			const auto root = i < (module.plan != nullptr ? module.plan->info.buffers.size() : 0u) ? i : resource.indirect_root;
-			const auto reads = module.plan != nullptr && root < module.plan->info.buffers.size()
-			                       ? ShaderRecompiler::IR::FormattedReadComponents(*module.plan, root) : 0xfu;
-			for (uint32_t component = 0; component < 4u && !defect; ++component) {
-				if ((reads & (1u << component)) != 0u &&
-				    Format::ResolveFormattedSource(info, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
-				        Format::FormattedSourceKind::Invalid)
-					defect = RunReport::BufferDefect::ReservedDstSel;
-			}
-		}
-		if (!defect) continue;
+		const auto found = IR::FindFormattedBufferDefect(module.plan, resource, i, descriptor);
+		if (found == IR::FormattedBufferDefect::None) continue;
+		const auto defect = found == IR::FormattedBufferDefect::UndecodableFormat ? RunReport::BufferDefect::UndecodableFormat
+		                                                                          : RunReport::BufferDefect::ReservedDstSel;
 		Common::FrameProfile::RecordFailure(static_cast<uint8_t>(RunReport::FailureKind::Buffer),
-		                                    RunReport::BufferDefectCause(*defect, static_cast<uint32_t>(descriptor.Format())),
+		                                    RunReport::BufferDefectCause(defect, static_cast<uint32_t>(descriptor.Format())),
 		                                    static_cast<int32_t>(static_cast<uint32_t>(program)),
 		                                    static_cast<int32_t>(static_cast<uint32_t>(program >> 32u)));
 	}

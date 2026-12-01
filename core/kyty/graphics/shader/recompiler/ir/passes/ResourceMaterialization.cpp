@@ -3405,6 +3405,26 @@ uint32_t FormattedReadComponents(const ResourcePlan& program, uint32_t index) {
 	return mask;
 }
 
+FormattedBufferDefect FindFormattedBufferDefect(const ResourcePlan* plan, const BufferResource& resource,
+                                                uint32_t index, const ShaderBufferResource& descriptor) {
+	if (!resource.formatted) return FormattedBufferDefect::None;
+	const auto buffer_count = plan != nullptr ? plan->info.buffers.size() : 0u;
+	const auto root         = index < buffer_count ? index : resource.indirect_root;
+	const auto reads        = root < buffer_count ? FormattedReadComponents(*plan, root) : 0xfu;
+	if (reads == 0u) return FormattedBufferDefect::None;
+	const auto info = Format::GetFormatInfo(descriptor.Format());
+	if (info.type == Format::ComponentType::Unknown) return FormattedBufferDefect::UndecodableFormat;
+	if (!resource.read) return FormattedBufferDefect::None;
+	for (uint32_t component = 0; component < 4u; ++component) {
+		if ((reads & (1u << component)) != 0u &&
+		    Format::ResolveFormattedSource(info, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
+		        Format::FormattedSourceKind::Invalid) {
+			return FormattedBufferDefect::ReservedDstSel;
+		}
+	}
+	return FormattedBufferDefect::None;
+}
+
 static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
                              const ResourceSpecialization::Buffer& buffer) {
 	if (index >= program.info.buffers.size() || buffer.indirect_root != BufferResource::NoIndirectBuffer) {
