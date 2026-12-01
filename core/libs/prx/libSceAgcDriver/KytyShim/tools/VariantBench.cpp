@@ -36,6 +36,7 @@ using Spec           = IR::ResourceSpecialization;
 int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_bytes,
                     const std::unordered_map<uint64_t, std::vector<uint32_t>>& code);
 int RunPrepareCoverage(int argc, char** argv);
+int RunKeyCensus(int argc, char** argv);
 
 namespace {
 
@@ -2429,6 +2430,11 @@ int main(int argc, char** argv) {
 		return RunShaderDryRun(argc, argv, ReadAll(argv[2]), ReadStore(ReadAll(argv[3])));
 	}
 	if (argc >= 2 && std::string_view(argv[1]) == "--prepare-coverage") return RunPrepareCoverage(argc, argv);
+	if (argc >= 2 && std::string_view(argv[1]) == "--census") {
+		IR::SetComputeIndirectFloors(256, 8);
+		IR::SetSrtWalkerGuestMemory({.page = WalkerPage, .read = WalkerRead});
+		return RunKeyCensus(argc, argv);
+	}
 	if (argc < 3) {
 		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N] [--count-buffer-recipes] [--emit-recipes dir [--largest N] [--first-recipe] [--programs list]]\n");
 		return 2;
