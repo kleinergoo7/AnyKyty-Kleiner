@@ -93,6 +93,20 @@ struct ImageHeapReadsTestAccess {
 		return nullptr;
 	}
 	static bool Overridden(const GraphicContext& graphics) { return graphics.m_memory_override_enabled; }
+	static void FillPinned(ImageHeap& heap, size_t count) {
+		const auto start = heap.m_elements.size();
+		if (start >= count) return;
+		heap.m_elements.resize(count);
+		heap.m_uses.resize(count);
+		for (size_t i = start; i < count; ++i) {
+			heap.m_elements[i].refs       = 1u;
+			heap.m_elements[i].generation = 1u;
+		}
+	}
+	static void Vacate(ImageHeap& heap, uint32_t index) {
+		heap.m_elements[index].refs = 0u;
+		heap.m_free.push_back(index);
+	}
 	static bool CanSpill(const GraphicContext& graphics) { return graphics.spill_allocator != nullptr; }
 
 	static std::string Views(const ImageHeap& heap, uint32_t slot) {
@@ -1157,6 +1171,93 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	            fixed_words.size() < 2u ? 0u : fixed_words[1]);
 }
 
+void CheckReuseInFlight(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	constexpr uint32_t Count  = 16385u;
+	constexpr uint32_t Groups = 256u;
+	RenderContext renderer(graphics);
+	if (!renderer.MapMemory(address, bytes)) {
+		Check(false, "map the textures into the GPU mirror");
+		return;
+	}
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto& heap     = renderer.GetImageHeap();
+	auto& buffers  = renderer.GetBufferCache();
+	auto& executor = renderer.GetRenderExecutor();
+	RenderExecutorTestAccess::Reset(executor);
+	std::array<IR::DescriptorValue, 2> values {};
+	for (uint32_t texture = 0; texture < values.size(); ++texture) {
+		const auto base = address + 0x10000u + uint64_t {texture} * 0x4000u;
+		values[texture] = HeapTexture(base, Prospero::BufferFormat::k32UInt);
+		std::array<uint32_t, TexelCount> texels {};
+		texels.fill(texture + 1u);
+		Libs::LibKernel::Memory::WriteBacking(base, texels.data(), sizeof(texels));
+		buffers.InvalidateMemory(base, sizeof(texels));
+	}
+	Kernel kernel;
+	if (!MakeKernel(graphics, scheduler, kernel, Lanes * Groups)) {
+		Check(false, "build the reading kernels");
+		return;
+	}
+	auto       text = ShaderText(false, true, Prospero::TextureNumericClass::Uint);
+	const auto xor_at = text.find("OpBitwiseXor %u32 %old_acc %bits");
+	if (xor_at != std::string::npos) text.replace(xor_at, std::strlen("OpBitwiseXor"), "OpIAdd");
+	const auto sum = Pipeline(kernel, text);
+	kernel.extra.push_back(sum);
+	if (!sum) {
+		Check(false, "build the summing kernel");
+		return;
+	}
+	IR::ImageResource root;
+	root.resource_class = IR::ImageResourceClass::Sampled;
+	root.read           = true;
+	root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const std::array<uint32_t, 3> kinds {3u, 5u, 7u};
+	const int                     reader = 0, other = 0;
+	const IR::DescriptorValue     none {.dword_count = 8u};
+	const auto list = [&](const int& owner, const IR::DescriptorValue& value) {
+		return IR::ImageHeapList {.owner = &owner, .resource = 0u, .root = &root, .values = std::span(&value, 1u), .fixed_kinds = kinds};
+	};
+	constexpr uint32_t Vacant = 1000u;
+	Access::FillPinned(heap, heap.Capacity());
+	Access::Vacate(heap, Vacant);
+	heap.BeginDraw();
+	IR::ImageHeapView view;
+	Check(heap.AcquireList(list(reader, values[0]), view), "the only free slot takes the first texture");
+	const auto slot = Access::Slot(heap, values[0]);
+	Check(slot == Vacant, "the first texture holds the only free slot of the heap, not " + std::to_string(slot));
+	heap.Rebind(executor);
+	Run(heap, scheduler, kernel, sum, slot, slot, Count, Groups);
+	const auto reading = scheduler.CurrentTick();
+	scheduler.Flush();
+	Check(!scheduler.IsFree(reading), "the dispatch that reads the slot is still running when the slot is released");
+	heap.BeginDraw();
+	Check(heap.AcquireList(list(reader, none), view), "the reading list lets its texture go");
+	IR::ImageHeapView refused;
+	Check(!heap.AcquireList(list(other, values[1]), refused),
+	      "a full heap refuses a texture whose only slot is still read, rather than binding it as null");
+	scheduler.Flush();
+	heap.BeginDraw();
+	IR::ImageHeapView handed;
+	Check(heap.AcquireList(list(other, values[1]), handed), "the slot is handed over once its reader can complete");
+	Check(Access::Slot(heap, values[1]) == slot, "the second texture reuses the slot of the first");
+	Check(scheduler.IsFree(reading), "the slot is reused only after the dispatch that reads it has completed");
+	const auto first = Lanes0(kernel);
+	Check(std::ranges::all_of(first, [](uint32_t value) { return value == Count; }),
+	      "the dispatch in flight read only the first texture: lane 0 summed " + std::to_string(first[0]) + ", not " +
+	          std::to_string(Count));
+	heap.Rebind(executor);
+	Run(heap, scheduler, kernel, sum, slot, slot, 3u, 1u);
+	Wait(scheduler);
+	const auto second = Lanes0(kernel);
+	Check(std::ranges::all_of(second, [](uint32_t value) { return value == 6u; }),
+	      "a dispatch after the handover reads the second texture: lane 0 summed " + std::to_string(second[0]));
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
+}
+
 void CheckCrowded(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	RenderContext renderer(graphics);
 	renderer.MapMemory(address, bytes);
@@ -1619,6 +1720,8 @@ extern "C" int RunKytyImageHeapReadsTest(int argc, char** argv) {
 	const bool scale   = argc > 1 && std::strcmp(argv[1], "crowded-scale") == 0;
 	const bool fixed   = argc > 1 && std::strcmp(argv[1], "fixed") == 0;
 	const bool formats = argc > 1 && std::strcmp(argv[1], "formats") == 0;
+	const bool reuse   = argc > 1 && std::strcmp(argv[1], "reuse") == 0;
+	if (reuse) g_name = "kyty_shim_image_heap_reuse_in_flight";
 	if (formats) g_name = "kyty_shim_image_heap_format_reads";
 	if (fixed) g_name = "kyty_shim_image_heap_fixed_arms";
 	if (cost) g_name = "kyty_shim_image_heap_reads_cost";
@@ -1648,7 +1751,9 @@ extern "C" int RunKytyImageHeapReadsTest(int argc, char** argv) {
 		std::fprintf(stderr, "%s: guest allocation at %p lies outside the GPU address ranges\n", g_name, guest);
 		return 77;
 	}
-	if (formats) {
+	if (reuse) {
+		CheckReuseInFlight(gpu.graphics, address, bytes);
+	} else if (formats) {
 		CheckFormatReads(gpu.graphics, address, bytes);
 	} else if (cost) {
 		MeasureCost(gpu.graphics, address, bytes);
