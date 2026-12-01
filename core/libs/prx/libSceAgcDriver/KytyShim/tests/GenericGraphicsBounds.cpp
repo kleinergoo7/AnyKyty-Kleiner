@@ -361,8 +361,10 @@ int main(int argc, char** argv) {
                     mixed.log.find(BuildLine, mixed_draw) == std::string::npos && mixed.log.find(PipelineLine) == std::string::npos,
                 "a legacy exact recipe must serve live bounds when the generic pixel module cannot bind", mixed);
 
-        require(startupGraphicsPipelines(mixed.log) == 4 && !hasMixedPipeline(mixed_manifest),
-                "the startup must derive both mixed pipelines of the recorded pair so the first draw does not miss one",
+        require(startupGraphicsPipelines(mixed.log) == 1 && !hasMixedPipeline(mixed_manifest) &&
+                    mixed.log.find("exact stages served by their generic forms: modules=2 pipelines=3") != std::string::npos,
+                "the startup must prepare the generic pipeline of the recorded pair alone and leave the exact pair and "
+                "both mixed pipelines to the accepted generic forms",
                 mixed);
         const auto warmed = replay(tool, root, "mixed", "warmed", Bounds::Structured, true, true);
         const auto warmed_draw = warmed.log.find(FirstDraw);
