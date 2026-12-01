@@ -94,6 +94,20 @@ class EffectStates(unittest.TestCase):
         line, = builder.pipelines
         self.assertIn("b0=1.4.0.18.1.1", line.split())
 
+    def test_second_target_without_export_is_a_dual_source_candidate(self):
+        headers = {VS: [vertex_header()], PS: [pixel_header(color_format=0x4, mask=0xff)]}
+        exact = effects.build(bundles(), headers, hash64, False, False)
+        self.assertFalse(any("dual" in text.split() for text in modules(exact, "ps")))
+        candidates = effects.build(bundles(), headers, hash64, True, False)
+        duals = [text for text in modules(candidates, "ps") if "dual" in text.split()]
+        self.assertEqual(len(duals), 2)
+        self.assertTrue(all("omode=4,4" in text.split() for text in duals))
+        declared = effects.build(bundles(blend_state()), headers, hash64, True, False)
+        self.assertFalse(any("dual" in text.split() for text in modules(declared, "ps")))
+        headers[PS] = [pixel_header(color_format=0x44, mask=0xff)]
+        pair = effects.build(bundles(), headers, hash64, True, False)
+        self.assertEqual(sum("dual" in text.split() for text in modules(pair, "ps")), 2)
+
     def test_alpha_to_coverage_turns_early_tests_off(self):
         headers = {VS: [vertex_header()], PS: [pixel_header()]}
         blend = dict(blend_state(), alpha_to_coverage=1)

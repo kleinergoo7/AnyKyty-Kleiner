@@ -199,35 +199,45 @@ class Builder:
             variants.append(dict(fields, idraw=""))
         return [self.module(vertex["stage"], code, variant) for variant in variants]
 
-    def pixel_variants(self, code, pixel, vertex, blend, rectangle_possible):
+    def pixel_variants(self, code, pixel, vertex, blend, rectangle_possible, blend_declared=True):
         targets = blend_targets(blend)
         slots = export_slots(int(pixel["fields"]["smask"], 16))
         fields = dict(pixel["fields"])
-        modes = list(pixel["modes"])
         if pixel["inputs"]:
             outputs = vertex["outputs"] if vertex is not None else None
             fields["in"] = ",".join(f"{interpolator(word, outputs):x}" for word in pixel["inputs"])
         a2c = bool(blend["alpha_to_coverage"])
         if pixel["early"] and not (a2c and not pixel["alpha_to_mask_disable"]):
             fields["early"] = ""
-        if dual_source(targets[0]):
-            fields["dual"] = ""
-            modes[1] = modes[0]
-        while modes and modes[-1] == 0:
-            modes.pop()
-        if modes:
-            fields["omode"] = ",".join(map(str, modes))
+        duals = [dual_source(targets[0])]
+        exports = sum(mode != 0 for mode in pixel["modes"])
+        first, second = pixel["modes"][:2]
+        two_like = first and second == first and exports == 2
+        if self.candidates and not blend_declared and not duals[0] and first and \
+                (two_like or (not second and len(slots) > exports)):
+            duals.append(True)
         params = [None]
         if rectangle_possible and self.candidates:
             params.append("Rectangle")
         found = []
-        for param, uint in itertools.product(params, uint_candidates(pixel["modes"], slots, targets, self.candidates)):
-            variant = dict(fields)
-            if param:
-                variant["param"] = param
-            if uint:
-                variant["uint"] = f"{uint:x}"
-            found.append((param, self.module("ps", code, variant)))
+        for dual in duals:
+            modes = list(pixel["modes"])
+            shape = dict(fields)
+            if dual:
+                shape["dual"] = ""
+                modes[1] = modes[0]
+            while modes and modes[-1] == 0:
+                modes.pop()
+            if modes:
+                shape["omode"] = ",".join(map(str, modes))
+            uints = [0] if dual else uint_candidates(pixel["modes"], slots, targets, self.candidates)
+            for param, uint in itertools.product(params, uints):
+                variant = dict(shape)
+                if param:
+                    variant["param"] = param
+                if uint:
+                    variant["uint"] = f"{uint:x}"
+                found.append((param, self.module("ps", code, variant)))
         return found
 
     def pipeline(self, vertex_ident, vertex, pixel_ident, pixel, raster, blend, rectangle):
@@ -243,7 +253,10 @@ class Builder:
                 words.append(f"poly={POLYGON_MODES[raster['fill_mode']]}")
         if blend["alpha_to_coverage"]:
             words.append("a2c")
+        bound = set(export_slots(int(pixel["fields"]["smask"], 16))) if pixel is not None else set()
         for index, target in enumerate(blend_targets(blend)):
+            if index not in bound:
+                continue
             word = blend_word(target)
             if word:
                 words.append(f"b{index}={word}")
@@ -284,7 +297,7 @@ def build(bundles, headers, hash64, candidates, headers_only):
                 builder.vertex_variants(code, vertex)
         for code, pixels in pixel_of.items():
             for pixel in pixels:
-                builder.pixel_variants(code, pixel, None, DEFAULT_BLEND, True)
+                builder.pixel_variants(code, pixel, None, DEFAULT_BLEND, True, False)
         builder.counts["vertex_programs"] = sum(bool(v) for v in vertex_of.values())
         builder.counts["pixel_programs"] = sum(bool(p) for p in pixel_of.values())
         return builder
@@ -309,7 +322,7 @@ def build(bundles, headers, hash64, candidates, headers_only):
             vertex_idents = builder.vertex_variants(vs, vertex)
             rectangle_possible = vertex["stage"] == "vs"
             pixel_idents = [(None, None)] if pixel is None else \
-                builder.pixel_variants(ps, pixel, vertex, blend, rectangle_possible)
+                builder.pixel_variants(ps, pixel, vertex, blend, rectangle_possible, "blend" in states)
             if not pixel_idents:
                 builder.counts["pixel_unlinked"] += 1
                 continue
