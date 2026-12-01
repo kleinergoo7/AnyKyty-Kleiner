@@ -1609,6 +1609,7 @@ struct Bench {
 	const std::unordered_set<uint64_t>&                         runtime_stride;
 	bool                                                         count_buffer_recipes = false;
 	std::string                                                  emit_recipes;
+	bool                                                         emit_first_only = false;
 	bool                                                         verbose = false;
 	bool                                                         serve   = false;
 	bool                                                         rebuild = false;
@@ -1709,7 +1710,7 @@ struct Bench {
 				emit_options.runtime_buffer_descriptors  = first.runtime_buffers;
 				emit_options.runtime_sampler_descriptors = first.runtime_samplers;
 				const auto& decoded = kept_source->linked ? kept_source->linked->decoded : kept_source->decoded;
-				for (uint32_t n = 0; n < full.size(); ++n) {
+				for (uint32_t n = 0; n < (emit_first_only ? std::min<size_t>(full.size(), 1u) : full.size()); ++n) {
 					if (!IR::ResourceSpecializationFits(translated_program->program, full[n].second)) continue;
 					auto copy = Recompiler::TranslateProgram(decoded, emit_options);
 					const auto result = Recompiler::CompileProgram(std::move(copy), emit_options, full[n].second, full[n].first);
@@ -2279,7 +2280,7 @@ int SelfTest(uint32_t threads) {
 int main(int argc, char** argv) {
 	if (argc >= 2 && std::string_view(argv[1]) == "--self-test") return SelfTest(1);
 	if (argc < 3) {
-		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N] [--count-buffer-recipes]\n");
+		std::fprintf(stderr, "usage: kyty_variant_bench manifest store [--program H] [--threads N] [--serve] [--bases N] [--count-buffer-recipes] [--emit-recipes dir [--largest N] [--first-recipe] [--programs list]]\n");
 		return 2;
 	}
 	uint64_t only    = 0;
@@ -2288,6 +2289,8 @@ int main(int argc, char** argv) {
 	bool     count_buffer_recipes = false;
 	std::string emit_recipes;
 	std::unordered_set<uint64_t> programs;
+	size_t      largest = 0;
+	bool        first_recipe = false;
 	size_t   bases   = 3;
 	std::string rebuild;
 	std::string spirv;
@@ -2312,6 +2315,10 @@ int main(int argc, char** argv) {
 		else if (arg == "--emit-recipes" && i + 1 < argc) {
 			count_buffer_recipes = true;
 			emit_recipes         = argv[++i];
+		} else if (arg == "--largest" && i + 1 < argc) {
+			largest = std::stoul(argv[++i]);
+		} else if (arg == "--first-recipe") {
+			first_recipe = true;
 		} else if (arg == "--programs" && i + 1 < argc) {
 			std::ifstream list(argv[++i]);
 			std::string   line;
@@ -2358,6 +2365,17 @@ int main(int argc, char** argv) {
 		for (const auto& module: reference.modules)
 			if (module.stage == ShaderType::Compute) shared[module.ProgramHash()].push_back(module.specialization);
 	}
+	if (largest != 0u) {
+		std::vector<std::pair<size_t, uint64_t>> sizes;
+		std::unordered_set<uint64_t>             seen;
+		for (const auto& module: manifest.modules) {
+			if (module.stage != ShaderType::Compute || !seen.insert(module.ProgramHash()).second) continue;
+			const auto found = code.find(module.code_hash);
+			if (found != code.end()) sizes.emplace_back(found->second.size(), module.ProgramHash());
+		}
+		std::ranges::sort(sizes, std::greater {});
+		for (size_t i = 0; i < sizes.size() && programs.size() < largest; ++i) programs.insert(sizes[i].second);
+	}
 	std::map<GroupKey, Group> grouped;
 	for (const auto& module: manifest.modules) {
 		if (module.stage != ShaderType::Compute) continue;
@@ -2394,7 +2412,7 @@ int main(int argc, char** argv) {
 	}
 	std::printf("modules %zu skipped %u compute groups %zu\n", manifest.modules.size(), skipped, groups.size());
 	const Bench           bench {.code = code, .runtime_stride = runtime_stride,
-	                             .count_buffer_recipes = count_buffer_recipes, .emit_recipes = emit_recipes, .verbose = only != 0u && !serve,
+	                             .count_buffer_recipes = count_buffer_recipes, .emit_recipes = emit_recipes, .emit_first_only = first_recipe, .verbose = only != 0u && !serve,
 	                             .serve = serve || !rebuild.empty() || !spirv.empty(), .rebuild = !rebuild.empty(),
 	                             .vary = serve, .spirv_dir = spirv, .bases_per_program = bases,
 	                             .leave_one_out = leave_one_out, .shared_recipes = against.empty() ? nullptr : &shared,
