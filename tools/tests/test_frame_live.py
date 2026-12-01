@@ -3,8 +3,10 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 SPEC = importlib.util.spec_from_file_location("frame_live", Path(__file__).resolve().parents[1] / "frame-live.py")
@@ -146,6 +148,102 @@ class FrameTailTests(unittest.TestCase):
                     process.terminate()
                     process.wait(timeout=10)
                 self.assertFalse(alive())
+
+
+class PublishedViews(frame_live.LatestView):
+    def __init__(self):
+        super().__init__()
+        self.frames = []
+        self.published = threading.Condition()
+
+    def put(self, view):
+        super().put(view)
+        with self.published:
+            self.frames.append(view.latest["frame"] if view.latest else None)
+            self.published.notify_all()
+
+    def wait_for(self, frame):
+        with self.published:
+            return self.published.wait_for(lambda: frame in self.frames, timeout=10)
+
+
+class ReaderHandOffTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name) / "frames.jsonl"
+        patch = mock.patch.object(frame_live, "REFRESH_MS", 10)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.updates = PublishedViews()
+        self.stop = threading.Event()
+        self.reader = threading.Thread(target=frame_live.read_frames, args=(self.path, self.updates, self.stop),
+                                       daemon=True)
+        self.addCleanup(self.reader.join, 5)
+        self.addCleanup(self.stop.set)
+        self.reader.start()
+
+    def write_batches(self, batches, size=10):
+        for batch in range(batches):
+            first = batch * size + 1
+            with self.path.open("ab") as stream:
+                stream.write(b"".join(jsonl(record(frame)) for frame in range(first, first + size)))
+            self.assertTrue(self.updates.wait_for(first + size - 1))
+        return batches * size
+
+    def window(self, alive=lambda: True):
+        window = frame_live.LiveWindow.__new__(frame_live.LiveWindow)
+        window.updates, window.stop, window.alive, window.view = self.updates, self.stop, alive, None
+        window.root, window.status, window.render = mock.Mock(), mock.Mock(), mock.Mock()
+        return window
+
+    def assert_reader_ends(self):
+        self.reader.join(5)
+        self.assertFalse(self.reader.is_alive())
+
+    def test_stalled_viewer_keeps_only_the_newest_snapshot(self):
+        newest = self.write_batches(3)
+        self.assertGreaterEqual(len(self.updates.frames), 3)
+        view = self.updates.take()
+        self.assertEqual(view.latest["frame"], newest)
+        self.assertEqual(view.count, newest)
+        self.assertIsNone(self.updates.take())
+        self.stop.set()
+        self.assert_reader_ends()
+
+    def test_refresh_after_a_stall_shows_the_latest_lines(self):
+        window = self.window()
+        newest = self.write_batches(3)
+        window.refresh()
+        window.render.assert_called_once()
+        view = window.render.call_args.args[0]
+        self.assertIs(window.view, view)
+        self.assertEqual(view.latest["frame"], newest)
+        self.assertEqual(view.points[-1], frame_live.FramePoint(newest, 33, False))
+        window.status.configure.assert_called_with(text=f"Live · {newest} frames", fg=frame_live.GREEN)
+        window.root.after.assert_called_with(frame_live.REFRESH_MS, window.refresh)
+
+        window.refresh()
+        window.render.assert_called_once()
+        self.assertIs(window.view, view)
+
+    def test_viewer_closes_and_reader_ends_when_the_title_exits(self):
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as process:
+            with frame_live.watch_process(process.pid) as alive:
+                window = self.window(alive)
+                try:
+                    self.write_batches(1)
+                    window.refresh()
+                    window.root.destroy.assert_not_called()
+                    self.assertFalse(self.stop.is_set())
+                finally:
+                    process.terminate()
+                    process.wait(timeout=10)
+                window.refresh()
+        self.assertTrue(self.stop.is_set())
+        window.root.destroy.assert_called_once_with()
+        self.assertEqual(window.root.after.call_count, 1)
+        self.assert_reader_ends()
 
 
 if __name__ == "__main__":
