@@ -46,7 +46,21 @@ extern "C" void LibcRunReportSetGpu_nid_no_patch(unsigned vendorId, const char* 
 
 namespace RunReport {
 
-enum class FailureKind : uint8_t { NullImage, Draw, Dispatch, Count };
+enum class FailureKind : uint8_t { NullImage, Draw, Dispatch, Buffer, Count };
+
+enum class BufferDefect : uint8_t { UndecodableFormat, ReservedDstSel, Count };
+
+inline constexpr std::array<std::string_view, static_cast<size_t>(BufferDefect::Count)> BufferDefectNames {
+    "undecodable buffer format",
+    "reserved buffer dst_sel",
+};
+
+inline constexpr uint32_t BufferDefectFormatBits = 7;
+
+[[nodiscard]] inline constexpr uint8_t BufferDefectCause(BufferDefect defect, uint32_t bufferFormat) {
+    return static_cast<uint8_t>((static_cast<uint32_t>(defect) << BufferDefectFormatBits) |
+                                (bufferFormat & ((1u << BufferDefectFormatBits) - 1u)));
+}
 
 enum class NullImageCause : uint8_t {
     TextureCacheDeclined,

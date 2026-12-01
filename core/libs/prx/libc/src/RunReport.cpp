@@ -1431,7 +1431,36 @@ struct Collector::Tables {
     std::array<std::array<std::array<std::atomic<std::int64_t>, FailureFormatCount>, FailureFormatCount>,
                NullImageNames.size()> nullImages{};
     std::array<std::array<std::atomic<std::int64_t>, SkipCauseNames.size()>, 2> skipped{};
+    struct BufferDefectSlot {
+        std::atomic<std::uint64_t> key{0};
+        std::atomic<std::uint64_t> program{0};
+        std::atomic<std::uint8_t> cause{0};
+        std::atomic<std::int64_t> count{0};
+    };
+    std::array<BufferDefectSlot, 64> bufferDefects{};
+    std::array<std::atomic<std::int64_t>, BufferDefectNames.size()> otherBufferDefects{};
 };
+
+void NoteBufferDefect(Collector::Tables& tables, std::uint64_t program, std::uint8_t cause) noexcept {
+    const auto defect = cause >> BufferDefectFormatBits;
+    if (defect >= BufferDefectNames.size()) return;
+    const auto key = ((program ^ (std::uint64_t{cause} * 0x9e3779b97f4a7c15ull)) * 0xff51afd7ed558ccdull) | 1u;
+    auto& slots = tables.bufferDefects;
+    for (size_t probe = 0; probe < slots.size(); ++probe) {
+        auto& slot = slots[(key + probe) % slots.size()];
+        auto current = slot.key.load(std::memory_order_acquire);
+        if (current == 0 && slot.key.compare_exchange_strong(current, key, std::memory_order_acq_rel)) {
+            slot.program.store(program, std::memory_order_relaxed);
+            slot.cause.store(cause, std::memory_order_relaxed);
+            current = key;
+        }
+        if (current == key) {
+            slot.count.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    tables.otherBufferDefects[defect].fetch_add(1, std::memory_order_relaxed);
+}
 
 Collector::Collector(Settings value) : settings(std::move(value)), game(std::make_shared<GameState>()), tables(std::make_shared<Tables>()) {
     for (auto& nanos : milestoneNanos) nanos = -1;
@@ -1610,6 +1639,10 @@ void Collector::NoteRenderFailure(FailureKind kind, uint8_t cause, int32_t forma
                 tables->skipped[kind == FailureKind::Draw ? 0 : 1][cause].fetch_add(1, std::memory_order_relaxed);
             }
             break;
+        case FailureKind::Buffer:
+            NoteBufferDefect(*tables, (static_cast<std::uint64_t>(static_cast<std::uint32_t>(viewFormat)) << 32u) |
+                                          static_cast<std::uint32_t>(format), cause);
+            break;
         case FailureKind::Count: break;
     }
 }
@@ -1779,6 +1812,23 @@ Observations Collector::Observe() const {
             o.renderFailureCount += count;
             o.renderFailures.push_back({kind == 0 ? "draw" : "dispatch", std::string(SkipCauseNames[cause]), "n/a", count});
         }
+    }
+    for (const auto& slot : tables->bufferDefects) {
+        const auto count = slot.count.load(std::memory_order_relaxed);
+        if (count == 0) continue;
+        const auto cause = slot.cause.load(std::memory_order_relaxed);
+        char where[64];
+        std::snprintf(where, sizeof(where), "format %u in program %016llx",
+                      static_cast<unsigned>(cause & ((1u << BufferDefectFormatBits) - 1u)),
+                      static_cast<unsigned long long>(slot.program.load(std::memory_order_relaxed)));
+        o.renderFailureCount += count;
+        o.renderFailures.push_back({"buffer", std::string(BufferDefectNames[cause >> BufferDefectFormatBits]), where, count});
+    }
+    for (size_t defect = 0; defect < tables->otherBufferDefects.size(); ++defect) {
+        const auto count = tables->otherBufferDefects[defect].load(std::memory_order_relaxed);
+        if (count == 0) continue;
+        o.renderFailureCount += count;
+        o.renderFailures.push_back({"buffer", std::string(BufferDefectNames[defect]), "other programs", count});
     }
     std::unique_lock guard(tables->mutex, std::defer_lock);
     if (guard.try_lock_for(settings.tableWait)) {
