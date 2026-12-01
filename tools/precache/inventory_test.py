@@ -133,11 +133,31 @@ def program_recipes(binary, wrapper, work, assets, shader):
         cache = root / '_PipelineCache'
         marker, *modules = (cache / 'shaders.compute.kpm').read_text().splitlines()
         assert marker == '# kyty pipeline manifest v1'
-        assert len(modules) == 3 and all(f' cs code={digest} ' in module for module in modules), modules
-        assert sum(' ithreads' in module for module in modules) == 1, modules
-        assert sum(' dims' in module for module in modules) == 2, modules
+        assert len(modules) == 1 and f' cs code={digest} ' in modules[0], modules
+        assert ' ithreads' not in modules[0] and ' dims' not in modules[0], modules
         assert (cache / 'shaders.code').read_bytes() == (output / 'shaders.code').read_bytes()
-        assert lines[-1] == '3 modules, recipe status {0: 1}', lines
+        assert lines[-1] == '1 modules, recipe status {0: 1}', lines
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    signatures = work / 'signatures.kpm'
+    signatures.write_text('# kyty pipeline manifest v1\n'
+                          f'M a cs code={digest} t=8,4,1 tid=1 dims\n'
+                          f'M b cs code={digest} cur=4294967295 t=8,4,1 tid=1 dims ithreads\n'
+                          f'M c cs code={digest} t=8,4,1 tid=1 dims async\n'
+                          f'M d cs code={digest} t=16,4,1 tid=1\n'
+                          'M e cs code=0123456789abcdef t=8,4,1 tid=1\n')
+    recorded = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code', recipes,
+                               '--signatures', signatures], capture_output=True, text=True)
+    lines = recorded.stdout.splitlines()
+    assert lines, recorded.stderr
+    root = Path(lines[0])
+    try:
+        assert recorded.returncode == 0, recorded.stdout + recorded.stderr
+        marker, *modules = (root / '_PipelineCache' / 'shaders.compute.kpm').read_text().splitlines()
+        assert len(modules) == 2 and all(f' cs code={digest} ' in module and ' dims' in module for module in modules), modules
+        assert sum(' ithreads' in module for module in modules) == 1, modules
+        assert not any(' t=16,4,1' in module for module in modules), modules
+        assert lines[-1] == '2 modules, recipe status {0: 1}', lines
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

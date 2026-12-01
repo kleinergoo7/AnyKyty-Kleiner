@@ -1429,10 +1429,12 @@ bool LoadManifest(std::span<const uint8_t> bytes, PipelineManifest& manifest, ui
 std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeInputInfo&             base_input,
                                                             const ShaderRecompiler::IR::Program&      program,
                                                             const ShaderRecompiler::IR::ResourcePlan& plan,
-                                                            std::span<const ManifestModule>           signatures) {
+                                                            std::span<const ManifestModule>           recorded) {
 	std::vector<ComputeRecipeVariant> variants;
 	const auto add_variant = [&](const ShaderComputeInputInfo& input,
 	                             ShaderRecompiler::IR::ResourceSpecialization shape) {
+		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, shape);
+		ShaderRecompiler::IR::ReadStridesAtRunTime(plan, shape);
 		const bool duplicate = std::ranges::any_of(variants, [&](const ComputeRecipeVariant& existing) {
 			return existing.input.dispatch_thread_dimensions == input.dispatch_thread_dimensions &&
 			       existing.input.dispatch_indirect_threads == input.dispatch_indirect_threads &&
@@ -1453,91 +1455,46 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		}
 		return true;
 	};
-	for (const auto& sample: signatures) {
+	for (const auto& sample: recorded) {
 		const auto* sample_input = std::get_if<ShaderComputeInputInfo>(&sample.input);
 		if (sample.stage != ShaderType::Compute || sample_input == nullptr ||
 		    !ShaderRecompiler::IR::ResourceSpecializationFits(program, sample.specialization)) {
 			continue;
 		}
-		auto shape = sample.specialization;
+		const auto& shape = sample.specialization;
 		if (!roots_fit(shape.images, plan.info.images, ShaderRecompiler::IR::ImageResource::NoIndirectImage) ||
 		    !roots_fit(shape.samplers, plan.info.samplers, ShaderRecompiler::IR::SamplerResource::NoIndirectSampler) ||
 		    !roots_fit(shape.buffers, plan.info.buffers, ShaderRecompiler::IR::BufferResource::NoIndirectBuffer)) {
 			continue;
 		}
-		ShaderRecompiler::IR::ReadStridesAtRunTime(plan, shape);
 		auto input                       = base_input;
 		input.dispatch_thread_dimensions = sample_input->dispatch_thread_dimensions;
 		input.dispatch_indirect_threads  = sample_input->dispatch_indirect_threads;
 		input.async_compute              = false;
-		add_variant(input, std::move(shape));
+		add_variant(input, shape);
 	}
 	if (!variants.empty()) {
 		return variants;
 	}
-	ShaderRecompiler::IR::ResourceSpecialization base;
-	base.buffers.resize(plan.info.buffers.size());
-	const bool has_formatted = std::ranges::any_of(plan.info.buffers, [](const auto& buffer) { return buffer.formatted; });
-	ShaderRecompiler::IR::ReadStridesAtRunTime(plan, base);
-	base.samplers.resize(plan.info.samplers.size());
-	base.images.resize(plan.info.images.size());
-	using Format    = Prospero::BufferFormat;
 	using Numeric   = Prospero::TextureNumericClass;
 	using Dimension = ShaderRecompiler::Decoder::ImageDimension;
-	const auto mixed_output = [&]() -> std::optional<uint32_t> {
-		std::vector<uint32_t> outputs;
-		for (const auto& image: plan.info.images) {
-			if (image.source >= plan.descriptor_sources.size()) return std::nullopt;
-			const auto& source = plan.descriptor_sources[image.source];
-			if (source.indirect_descriptor) return std::nullopt;
-			if (image.resource_class != ShaderRecompiler::IR::ImageResourceClass::Storage) continue;
-			if (!image.written || image.read || image.atomic || source.dword_count <= 1u ||
-			    source.dwords[1].Resolve().IsImmediate()) return std::nullopt;
-			if (std::ranges::find(outputs, image.source) == outputs.end()) outputs.push_back(image.source);
-			if (outputs.size() > 2) return std::nullopt;
-		}
-		if (outputs.size() != 2 || std::ranges::any_of(plan.info.images, [&](const auto& image) {
-			    return image.resource_class != ShaderRecompiler::IR::ImageResourceClass::Storage &&
-			           std::ranges::find(outputs, image.source) != outputs.end();
-		    })) return std::nullopt;
-		return outputs.front();
-	}();
-	const auto add_image_variant = [&](Numeric storage, Numeric sampled, bool mixed = false) {
-		for (size_t i = 0; i < base.images.size(); ++i) {
-			const auto& resource = plan.info.images[i];
-			auto&       view     = base.images[i];
-			view.dimension = resource.dimension == Dimension::Unknown ? Dimension::Dim2D : resource.dimension;
-			const bool storage_view = resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Storage;
-			const auto storage_class = mixed && mixed_output == resource.source
-			                               ? (storage == Numeric::Float ? Numeric::Uint : Numeric::Float) : storage;
-			view.numeric_class = resource.atomic ? Numeric::Uint : storage_view ? storage_class : sampled;
-			view.cube = resource.cube;
-		}
-		auto input          = base_input;
-		input.async_compute = false;
-		add_variant(input, base);
-	};
-	const std::array<Format, 2> formatted_formats {Format::k32Float, Format::k32UInt};
-	const std::span<const Format> formats = has_formatted ? std::span<const Format>(formatted_formats)
-	                                                      : std::span<const Format>(formatted_formats).first(1);
-	for (const auto format: formats) {
-		if (has_formatted) {
-			for (size_t i = 0; i < base.buffers.size(); ++i) {
-				if (plan.info.buffers[i].formatted) base.buffers[i].descriptor_format = format;
-			}
-		}
-		for (const auto storage: {Numeric::Float, Numeric::Uint, Numeric::Sint}) {
-			for (const auto sampled: {Numeric::Float, Numeric::Uint, Numeric::Sint}) {
-				add_image_variant(storage, sampled);
-			}
-		}
-		if (mixed_output) {
-			for (const auto sampled: {Numeric::Float, Numeric::Uint, Numeric::Sint}) {
-				add_image_variant(Numeric::Float, sampled, true);
-				add_image_variant(Numeric::Uint, sampled, true);
-			}
-		}
+	ShaderRecompiler::IR::ResourceSpecialization base;
+	base.buffers.resize(plan.info.buffers.size());
+	for (size_t i = 0; i < base.buffers.size(); ++i) {
+		if (plan.info.buffers[i].formatted) base.buffers[i].descriptor_format = Prospero::BufferFormat::k32Float;
 	}
+	base.samplers.resize(plan.info.samplers.size());
+	base.images.resize(plan.info.images.size());
+	for (size_t i = 0; i < base.images.size(); ++i) {
+		const auto& resource = plan.info.images[i];
+		auto&       view     = base.images[i];
+		view.dimension       = resource.dimension == Dimension::Unknown ? Dimension::Dim2D : resource.dimension;
+		view.numeric_class   = resource.atomic ? Numeric::Uint : Numeric::Float;
+		view.cube            = resource.cube;
+	}
+	auto input          = base_input;
+	input.async_compute = false;
+	add_variant(input, std::move(base));
 	return variants;
 }
 
