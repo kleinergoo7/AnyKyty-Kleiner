@@ -851,6 +851,101 @@ void FallbackOnce() {
 
 }
 
+IR::ResourcePlan ScalarSlotsPlan() {
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	for (uint32_t buffer = 0; buffer < 3u; ++buffer) {
+		auto& source       = plan.descriptor_sources.emplace_back();
+		source.dword_count = 4;
+		for (uint32_t i = 0; i < 4; ++i) {
+			auto& word = plan.value_storage.emplace_back(IR::ValueOpcode::GetUserData);
+			word.SetArg(0, IR::Value(static_cast<IR::ScalarReg>(buffer * 4u + i)));
+			source.dwords[i] = IR::Value(&word);
+		}
+		auto& resource  = plan.info.buffers.emplace_back();
+		resource.source = buffer;
+		resource.read   = true;
+	}
+	plan.info.buffers[0].scalar    = true;
+	plan.info.buffers[1].scalar    = true;
+	plan.info.buffers[1].formatted = true;
+	plan.info.buffers[2].written   = true;
+	plan.buffer_vector_access      = {0, 0, 1};
+	plan.buffer_feeds_descriptors  = {1, 0, 0};
+	IR::CompileSrtWalker(plan);
+	return plan;
+}
+
+void ScalarSlotsPrepareLikeRunTime() {
+	const auto plan = ScalarSlotsPlan();
+	struct Case {
+		const char* name;
+		Sharp       sharp;
+	};
+	const std::array cases {
+	    Case {"bound", MakeSharp(SourceAddress, Records * 4u, 3)},
+	    Case {"no records", MakeSharp(SourceAddress, 0u, 3)},
+	    Case {"null", Sharp {}},
+	    Case {"structured", MakeSharp(SourceAddress, Records, 0, 16)},
+	    Case {"zero stride without bounds", MakeSharp(SourceAddress, Records * 4u, 0)},
+	    Case {"another format", MakeSharp(SourceAddress, Records * 2u, 1, 0, Format16UInt)},
+	};
+	const auto materialize = [&](const std::array<uint32_t, 16>& user_data, bool runtime_stride, bool addresses,
+	                             IR::ResourceSpecialization& key) {
+		const IR::SrtRuntime runtime {.user_data = user_data, .runtime_stride = runtime_stride,
+		                              .runtime_compute_buffer_addresses = addresses};
+		IR::ResourceSnapshot snapshot;
+		return IR::MaterializeResources(plan, runtime, snapshot, key);
+	};
+	const auto prepare = [&](const IR::ResourceSpecialization& recorded) {
+		const ManifestModule module {.stage = ShaderType::Compute, .code_hash = CodeHash, .specialization = recorded};
+		auto prepared = recorded;
+		NormalizeManifestSpecialization(module, plan, true, prepared);
+		return prepared;
+	};
+	uint32_t scalar_differences = 0;
+	for (const auto& scalar: cases) {
+		for (const auto& vector: cases) {
+			const auto label = std::string("scalar slots ") + scalar.name + ", vector slot " + vector.name;
+			std::array<uint32_t, 16> user_data {};
+			std::copy(scalar.sharp.begin(), scalar.sharp.end(), user_data.begin());
+			std::copy(scalar.sharp.begin(), scalar.sharp.end(), user_data.begin() + 4);
+			std::copy(vector.sharp.begin(), vector.sharp.end(), user_data.begin() + 8);
+			IR::ResourceSpecialization live;
+			Check(materialize(user_data, true, true, live) && live.buffers.size() == 3u,
+			      label + ": the dispatch materializes");
+			if (live.buffers.size() != 3u) continue;
+			Check(live.buffers[0].packed_stride == 0u && live.buffers[1].packed_stride == 0u &&
+			          IR::HasRuntimeStride(live.buffers[2].packed_stride),
+			      label + ": the scalar slots keep no stride and the vector slot reads its stride at run time");
+			Check(prepare(live) == live, label + ": a recipe recorded with the run-time key prepares that key");
+			for (const bool stride: {false, true}) {
+				IR::ResourceSpecialization legacy;
+				Check(materialize(user_data, stride, false, legacy) && legacy.buffers.size() == 3u,
+				      label + ": the recipe without run-time addresses materializes");
+				if (legacy.buffers.size() != 3u) continue;
+				Check(prepare(legacy) == live,
+				      label + (stride ? ": a recipe with run-time strides" : ": a recipe with baked strides") +
+				          " prepares the run-time key");
+			}
+			auto old = live;
+			for (uint32_t slot = 0; slot < 2u; ++slot) {
+				ShaderBufferResource descriptor;
+				std::copy_n(scalar.sharp.begin(), std::size(descriptor.fields), descriptor.fields);
+				auto& buffer           = old.buffers[slot];
+				buffer.packed_stride   = descriptor.PackedStride();
+				buffer.zero_stride_oob = descriptor.OutOfBounds() == 0u && descriptor.Stride() == 0u;
+				if (IR::SharesEmptyBuffers()) buffer.scalar_empty = descriptor.GetSize() == 0u;
+			}
+			scalar_differences += old != live ? 1u : 0u;
+			Check(prepare(old) == live, label + ": a recipe recorded with raw scalar slot fields prepares the run-time key");
+		}
+	}
+	Check(scalar_differences != 0u, "scalar slots: some recorded scalar slot fields differ from the run-time key");
+}
+
 int main() {
 	GenericGraphics();
 	const auto program = Translate();
@@ -958,6 +1053,7 @@ int main() {
 	TablePositionsAtRunTime();
 	FallbackBufferForms();
 	FallbackOnce();
+	ScalarSlotsPrepareLikeRunTime();
 
 	{
 		const auto plan = CandidatePlan(ShaderType::Compute);
