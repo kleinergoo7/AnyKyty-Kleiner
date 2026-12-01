@@ -638,6 +638,9 @@ uint32_t EncodeFormattedStoreComponent(EmitterState& state, const Format::Buffer
 		              EmitBinaryU32(state, spv::OpShiftRightLogical, half,
 		                            ConstantU32(state, 15u - bits)));
 	}
+	if (data_bits == 16u && bits == 16u && info.type == Format::ComponentType::Float) {
+		return EmitAndConstant(state, data, 0xffffu);
+	}
 	if (data_bits == 16u) {
 		if (info.type == Format::ComponentType::Uint) {
 			data = EmitBitFieldUExtract(state, data, ConstantU32(state, 0), ConstantU32(state, 16));

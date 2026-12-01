@@ -2196,6 +2196,7 @@ bool HalfIsNan(uint32_t half) {
 
 uint32_t ExpectedStoredComponent(const Recompiler::Format::BufferFormatInfo& info, uint32_t data, uint32_t data_bits) {
 	using T          = Recompiler::Format::ComponentType;
+	if (data_bits == 16u && info.type == T::Float && info.component_bits[0] == 16u) return data & 0xffffu;
 	if (data_bits == 16u) {
 		if (info.type == T::Uint) data &= 0xffffu;
 		else if (info.type == T::Sint) data = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(data & 0xffffu)));
@@ -2350,7 +2351,9 @@ void RuntimeFormatStores(const Gpu& gpu) {
 			for (uint32_t byte = 0; byte < expected.size() && mismatches < 4u; ++byte) {
 				const auto tid       = byte / Lane;
 				const auto component = (byte % Lane) / std::max(bytes, 1u);
-				const bool nan_float = info.type == Recompiler::Format::ComponentType::Float &&
+				const bool raw_half  = data_bits == 16u && component < info.component_count &&
+				                      info.component_bits[component] == 16u;
+				const bool nan_float = info.type == Recompiler::Format::ComponentType::Float && !raw_half &&
 				                       component < info.component_count && data_of(tid, component).second;
 				const bool same_paths     = natural_output[byte] == fallback_output[byte];
 				const bool expected_value = nan_float || natural_output[byte] == expected[byte];
