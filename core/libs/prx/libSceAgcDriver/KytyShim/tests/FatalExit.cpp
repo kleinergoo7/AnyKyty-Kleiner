@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "prx/libc/include/Shutdown.hpp"
 
 #include <windows.h>
 
@@ -34,8 +35,15 @@ int Fail(const char* reason) {
 	return 1;
 }
 
+void ExitDrain() {
+	const char text[] = "kyty_shim_fatal_exit: libc exit drain ran\n";
+	DWORD      written = 0;
+	WriteFile(GetStdHandle(STD_ERROR_HANDLE), text, sizeof(text) - 1, &written, nullptr);
+}
+
 int Child() {
 	KytyFatalExitModuleLoaded();
+	LibcSetExitDrain_nid_no_patch(&ExitDrain);
 	std::thread worker([] {
 		Common::DbgExitHandler(__FILE__, __LINE__, "kyty_shim_fatal_exit: forced fatal exit");
 	});
@@ -87,6 +95,9 @@ int Parent() {
 	if (!exited) return Fail("the process was still running 15 s after the fatal exit");
 	if (code != FatalExitCode) return Fail("the fatal exit did not end the process with code 321");
 	if (output.find("forced fatal exit") == std::string::npos) return Fail("no fatal error report");
+	if (output.find("libc exit drain ran") == std::string::npos) {
+		return Fail("the fatal exit did not go through LibcTerminate_nid_no_patch");
+	}
 	if (output.find("module teardown ran") != std::string::npos) {
 		return Fail("module teardown ran after the fatal exit");
 	}
