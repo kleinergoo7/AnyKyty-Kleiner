@@ -58,6 +58,7 @@ struct DynamicState {
 		bool blend_constants       : 1;
 		bool line_width            : 1;
 		bool feedback_loop_aspects : 1;
+		bool depth_clip_enabled    : 1;
 	} dirty_state {};
 
 	std::array<vk::Viewport, 16> viewports {};
@@ -94,6 +95,7 @@ struct DynamicState {
 	std::array<float, 4> blend_constants {};
 	float                line_width {};
 	vk::ImageAspectFlags feedback_loop_aspects {};
+	bool                 depth_clip_enabled {};
 	uint64_t             generation {};
 
 	void Commit(const GraphicContext& graphics, CommandRecorder cmdbuf);
@@ -118,6 +120,7 @@ struct DynamicState {
 		SetFrontFace(values.front_face);
 		SetLineWidth(values.line_width);
 		SetAttachmentFeedbackLoopAspects(values.feedback_loop_aspects);
+		SetDepthClipEnabled(values.depth_clip_enabled);
 	}
 
 	bool BiasTowardViewer(float units, float slope) {
@@ -300,6 +303,13 @@ struct DynamicState {
 		if (feedback_loop_aspects != aspects) {
 			feedback_loop_aspects             = aspects;
 			dirty_state.feedback_loop_aspects = true;
+		}
+	}
+
+	void SetDepthClipEnabled(const bool enabled) {
+		if (depth_clip_enabled != enabled) {
+			depth_clip_enabled             = enabled;
+			dirty_state.depth_clip_enabled = true;
 		}
 	}
 };

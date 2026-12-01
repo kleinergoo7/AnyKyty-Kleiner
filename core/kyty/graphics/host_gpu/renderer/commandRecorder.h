@@ -651,6 +651,13 @@ public:
 		m_stream->Record(
 		    [=](vk::CommandBuffer c) { c.setAttachmentFeedbackLoopEnableEXT(aspects); });
 	}
+	void setDepthClipEnableEXT(vk::Bool32 enable) const {
+		if (m_stream == nullptr) {
+			m_direct.setDepthClipEnableEXT(enable);
+			return;
+		}
+		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthClipEnableEXT(enable); });
+	}
 
 private:
 	class StampAfter {

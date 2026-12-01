@@ -190,7 +190,7 @@ struct Raster {
 			if (differs) text += std::string(text.empty() ? "" : "+") + name;
 		};
 		add(pcp != other.pcp, pcp != 0 ? "rect-list" : "not-rect-list");
-		add(clip != other.clip, "depth-clip");
+		add(!DynamicDepthClip() && clip != other.clip, "depth-clip");
 		add(neg != other.neg, "clip-range");
 		add(last != other.last, "provoking-vertex");
 		add(hull != other.hull, "merged-hull");
@@ -429,12 +429,13 @@ std::string MissReason(const Source& source, const PipelineManifest& recorded, c
 int RunEffectsCoverage(int argc, char** argv) {
 	if (argc < 4) {
 		std::fprintf(stderr, "usage: kyty_graphics_bench --effects-coverage CODE RECORDED.kpm [--source NAME=FILE.kpm]... "
-		                     "[--threads N] [--no-translate] [--list N]\n");
+		                     "[--threads N] [--no-translate] [--static-depth-clip] [--list N]\n");
 		return 2;
 	}
 	std::vector<std::pair<std::string, std::string>> sources;
 	uint32_t                                         threads   = 6;
 	bool                                             translate = true;
+	bool                                             dynamic_clip = true;
 	size_t                                           list      = 0;
 	for (int i = 4; i < argc; ++i) {
 		const std::string_view arg = argv[i];
@@ -447,12 +448,15 @@ int RunEffectsCoverage(int argc, char** argv) {
 			threads = static_cast<uint32_t>(std::stoul(argv[++i]));
 		} else if (arg == "--no-translate") {
 			translate = false;
+		} else if (arg == "--static-depth-clip") {
+			dynamic_clip = false;
 		} else if (arg == "--list" && i + 1 < argc) {
 			list = std::stoul(argv[++i]);
 		} else {
 			return 2;
 		}
 	}
+	SetDynamicDepthClip(dynamic_clip);
 	Code code;
 	if (!ReadCode(argv[2], code)) {
 		std::fprintf(stderr, "%s: unreadable code store\n", argv[2]);
@@ -532,9 +536,10 @@ int RunEffectsCoverage(int argc, char** argv) {
 	}
 
 	std::printf("recorded %s: %zu modules after the startup merge, %u graphics pipelines; %u use pipeline libraries, "
-	            "%u are built whole, %u have a refused generic stage%s\n",
+	            "%u are built whole, %u have a refused generic stage%s; depth clip %s\n",
 	            argv[3], recorded.all.modules.size(), graphics, static_cast<uint32_t>(needs.size()), whole,
-	            refused_generic, translate ? "" : " (generic forms not translated, all assumed accepted)");
+	            refused_generic, translate ? "" : " (generic forms not translated, all assumed accepted)",
+	            dynamic_clip ? "dynamic" : "static");
 	for (const auto& [cause, count]: whole_causes) std::printf("  built whole, %s: %u\n", cause.c_str(), count);
 	for (const auto& column: columns) {
 		std::printf("source %s: %zu modules, %u graphics pipeline states (%u with libraries), %u stage libraries, %u records "

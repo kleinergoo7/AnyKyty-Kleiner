@@ -591,6 +591,21 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		}
 	}
 	LOGF("Vulkan graphics pipeline libraries: %s\n", graphics.pipeline_library_enabled ? "true" : "false");
+#if !defined(__APPLE__)
+	if (HasExtension(available_extensions, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) {
+		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>
+		    dynamic_state3;
+		physical_device.getFeatures2(&dynamic_state3.get<vk::PhysicalDeviceFeatures2>());
+		graphics.dynamic_depth_clip_enabled =
+		    dynamic_state3.get<vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT>()
+		        .extendedDynamicState3DepthClipEnable == VK_TRUE;
+		if (graphics.dynamic_depth_clip_enabled) {
+			add(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+		}
+	}
+#endif
+	SetDynamicDepthClip(graphics.dynamic_depth_clip_enabled);
+	LOGF("Vulkan dynamic depth clip: %s\n", graphics.dynamic_depth_clip_enabled ? "true" : "false");
 	if (HasExtension(available_extensions, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME)) {
 		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT>
 		    interlock_features;
@@ -952,6 +967,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		auto& device_info       = create.get<vk::DeviceCreateInfo>();
 		interlock_enabled.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext       = &interlock_enabled;
+	}
+	vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT dynamic_depth_clip {.extendedDynamicState3DepthClipEnable = VK_TRUE};
+	if (graphics.dynamic_depth_clip_enabled) {
+		auto& device_info        = create.get<vk::DeviceCreateInfo>();
+		dynamic_depth_clip.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext        = &dynamic_depth_clip;
 	}
 #endif
 	if (graphics.present_fences_enabled) {

@@ -346,8 +346,11 @@ std::optional<ShaderModule> PipelineCache::BuildModule(const ProgramKey&        
 	if (key.stage == ShaderType::Vertex || key.stage == ShaderType::Local) {
 		module.vertex_formats = VertexInputFormats(*options.input_info.vertex, module.info);
 	} else if (key.stage == ShaderType::Pixel &&
-	           options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {
-		module.rect_parameters = RectListParameters(*options.input_info.pixel, module.info);
+	           (ShaderPixelParameterKeyMode(*options.input_info.pixel) == ShaderPixelParameterMode::Rectangle ||
+	            !ShaderPixelParameterAliasing(*options.input_info.pixel))) {
+		auto rectangle           = *options.input_info.pixel;
+		rectangle.parameter_mode = ShaderPixelParameterMode::Rectangle;
+		module.rect_parameters   = RectListParameters(rectangle, module.info);
 	} else if (key.stage == ShaderType::Mesh) {
 		module.mesh_task = options.input_info.vertex->indirect_draw;
 		if (profile.mesh_lds_padding) {

@@ -663,6 +663,7 @@ bool PairPureOpcode(IR::ValueOpcode op) {
 		case Op::GetUserData:
 		case Op::GetShaderBase:
 		case Op::GetDispatchThreadExtent:
+		case Op::GetDrawWord:
 		case Op::ReadConst:
 		case Op::LoadDeviceAddressU32: return true;
 		default: return false;

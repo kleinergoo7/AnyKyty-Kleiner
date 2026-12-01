@@ -142,6 +142,10 @@ void DynamicState::Commit(const GraphicContext& graphics, CommandRecorder cmdbuf
 		dirty_state.feedback_loop_aspects = false;
 		cmdbuf.setAttachmentFeedbackLoopEnableEXT(feedback_loop_aspects);
 	}
+	if (dirty_state.depth_clip_enabled && graphics.dynamic_depth_clip_enabled) {
+		dirty_state.depth_clip_enabled = false;
+		cmdbuf.setDepthClipEnableEXT(depth_clip_enabled);
+	}
 }
 
 }

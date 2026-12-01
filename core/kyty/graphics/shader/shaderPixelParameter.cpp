@@ -84,4 +84,46 @@ bool ShaderPixelParameterIsCustom(const ShaderPixelInputInfo& info, uint32_t inp
 	return input < 32u && (info.custom_interpolation_mask & (1u << input)) != 0;
 }
 
+bool ShaderPixelParameterAliasing(const ShaderPixelInputInfo& info) {
+	for (uint32_t input = 0; input < info.input_num; input++) {
+		for (uint32_t alias = input + 1u; alias < info.input_num; alias++) {
+			if (ShaderPixelParameterMappedLocation(info, input) == ShaderPixelParameterMappedLocation(info, alias) &&
+			    ShaderPixelParameterIsFlat(info, input) != ShaderPixelParameterIsFlat(info, alias)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+ShaderPixelParameterMode ShaderPixelParameterKeyMode(const ShaderPixelInputInfo& info) {
+	return info.parameter_mode == ShaderPixelParameterMode::Rectangle && ShaderPixelParameterAliasing(info)
+	           ? ShaderPixelParameterMode::Rectangle
+	           : ShaderPixelParameterMode::FirstVertex;
+}
+
+bool ShaderPixelExportMappingIsData(const ShaderPixelInputInfo& info, uint32_t export_index) {
+	return export_index < info.target_export_mapping.size() &&
+	       (info.target_packed_unorm_mask & (1u << export_index)) == 0u &&
+	       info.alpha_blend_source == ShaderAlphaBlendSource::None;
+}
+
+std::array<uint32_t, ShaderDrawWords::Max> ShaderDrawWords::Of(const ShaderPixelInputInfo*  pixel,
+                                                               const ShaderVertexInputInfo* vertex) {
+	std::array<uint32_t, Max> words {};
+	if (pixel != nullptr) {
+		if (pixel->parameter_mode == ShaderPixelParameterMode::LastVertex) words[Flags] |= LastVertex;
+		for (uint32_t index = 0; index < pixel->target_export_mapping.size(); index++) {
+			const auto mapping = ShaderPixelExportMappingIsData(*pixel, index)
+			                         ? pixel->target_export_mapping[index]
+			                         : Prospero::ColorComponentMapping {};
+			words[MappingWord(index)] |= uint32_t {mapping.packed} << MappingShift(index);
+		}
+	}
+	if (vertex != nullptr && vertex->logical_stage == ShaderType::Vertex && vertex->indirect_draw) {
+		words[Flags] |= Indirect;
+	}
+	return words;
+}
+
 }

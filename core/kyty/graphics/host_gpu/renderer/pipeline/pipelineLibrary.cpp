@@ -48,6 +48,8 @@ bool EnvironmentSwitch(const char* name) {
 	return value == nullptr || std::string_view(value) != "0";
 }
 
+std::atomic_bool g_dynamic_depth_clip = false;
+
 template <typename T>
 void Append(std::string& key, const T& value) {
 	static_assert(std::is_trivially_copyable_v<T>);
@@ -78,7 +80,7 @@ std::string PartKey(PipelineLibraryPart part, const GraphicsPipelineKey& key,
 				}
 			}
 			Append(result, params.negative_one_to_one);
-			Append(result, params.depth_clip_enable);
+			if (!DynamicDepthClip()) Append(result, params.depth_clip_enable);
 			Append(result, params.patch_control_points);
 			Append(result, params.merged_hull);
 			Append(result, params.provoking_vtx_last);
@@ -123,6 +125,14 @@ uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
 bool PipelineLibrariesWanted() {
 	static const bool wanted = EnvironmentSwitch("KYTY_PIPELINE_LIBRARIES");
 	return wanted;
+}
+
+void SetDynamicDepthClip(bool dynamic) {
+	g_dynamic_depth_clip.store(dynamic, std::memory_order_relaxed);
+}
+
+bool DynamicDepthClip() {
+	return g_dynamic_depth_clip.load(std::memory_order_relaxed);
 }
 
 const char*& PipelineRouteNote() {
@@ -233,8 +243,8 @@ StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey>
 	std::map<Fragment, std::map<Fragment, size_t>> fragment_forms;
 	for (const auto& key: recorded) {
 		const auto& params = key.static_params;
-		raster[{params.negative_one_to_one, params.depth_clip_enable, params.merged_hull, params.provoking_vtx_last,
-		        static_cast<uint32_t>(params.polygon_mode)}]++;
+		raster[{params.negative_one_to_one, params.depth_clip_enable || DynamicDepthClip(), params.merged_hull,
+		        params.provoking_vtx_last, static_cast<uint32_t>(params.polygon_mode)}]++;
 		const Fragment state {params.samples, params.sample_shading_enable, params.alpha_to_coverage_enable};
 		const Fragment form = params.sample_shading_enable ? state : Fragment {};
 		fragment[form]++;

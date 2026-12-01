@@ -1222,8 +1222,13 @@ void NormalizeManifestInput(ManifestModule& module) {
 			vertex->mesh.host_subgroup_size = 0;
 		}
 		std::ranges::fill(vertex->clip_space.half_extent, 0.0f);
+		if (module.stage == ShaderType::Vertex) vertex->indirect_draw = false;
 		vertex->stage = {};
 	} else if (auto* pixel = std::get_if<ShaderPixelInputInfo>(&module.input)) {
+		pixel->parameter_mode = ShaderPixelParameterKeyMode(*pixel);
+		for (uint32_t index = 0; index < pixel->target_export_mapping.size(); index++) {
+			if (ShaderPixelExportMappingIsData(*pixel, index)) pixel->target_export_mapping[index] = {};
+		}
 		pixel->stage = {};
 	} else {
 		auto& compute              = std::get<ShaderComputeInputInfo>(module.input);

@@ -1455,18 +1455,19 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                      IR::U32(IR::Value(options.wave_size << 12u)));
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3),
 			                      entry_ir.BitwiseOr(active_lane_count(), IR::U32(IR::Value(1u << 28u))));
-			const auto& offsets = options.input_info.vertex->indirect_offsets;
-			const auto  index   = [&](uint8_t slot, IR::StageInputKind kind,
-			                          IR::StageInputKind base_kind) {
-				if (!options.input_info.vertex->indirect_draw) {
-					return builtin(kind);
-				}
+			const auto& offsets  = options.input_info.vertex->indirect_offsets;
+			const auto  flags    = IR::U32(entry_ir.Emit(IR::ValueOpcode::GetDrawWord,
+			                                             {IR::Value(ShaderDrawWords::Flags)}));
+			const auto  indirect = entry_ir.INotEqual(
+			    entry_ir.BitwiseAnd(flags, IR::U32(IR::Value(ShaderDrawWords::Indirect))), IR::U32(IR::Value(0u)));
+			const auto  index    = [&](uint8_t slot, IR::StageInputKind kind,
+			                           IR::StageInputKind base_kind) {
 				const auto base = builtin(base_kind);
 				if (slot < options.user_data_count) {
-					entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(options.user_data_base + slot),
-					                      base);
+					const auto reg = static_cast<IR::ScalarReg>(options.user_data_base + slot);
+					entry_ir.SetScalarReg(reg, entry_ir.Select(indirect, base, entry_ir.GetUserData(reg)));
 				}
-				return entry_ir.ISub(builtin(kind), base);
+				return entry_ir.ISub(builtin(kind), entry_ir.Select(indirect, base, IR::U32(IR::Value(0u))));
 			};
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
 			                      index(offsets.vertex, IR::StageInputKind::VertexIndex,

@@ -530,7 +530,7 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	words.push_back(info.pa_cl_vs_out_cntl);
 	words.push_back(info.user_clip_planes);
 	words.push_back(info.indirect_offsets.vertex | (uint32_t {info.indirect_offsets.instance} << 8u) |
-	                (uint32_t {info.indirect_draw} << 16u));
+	                (uint32_t {info.indirect_draw && info.logical_stage == ShaderType::Mesh} << 16u));
 	words.push_back(static_cast<uint32_t>(info.clip_space.enabled));
 	if (info.clip_space.enabled) {
 		for (const float value: info.clip_space.scale) {
@@ -597,7 +597,7 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	words.push_back(static_cast<uint32_t>(info.ps_front_face_all_bits));
 	words.push_back(static_cast<uint32_t>(info.ps_ancillary));
 	words.push_back(static_cast<uint32_t>(info.ps_no_perspective));
-	words.push_back(static_cast<uint32_t>(info.parameter_mode));
+	words.push_back(static_cast<uint32_t>(ShaderPixelParameterKeyMode(info)));
 	words.push_back(static_cast<uint32_t>(info.ps_pixel_kill_enable));
 	words.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
 	words.push_back(static_cast<uint32_t>(info.ps_sample_mask_export_enable));
@@ -623,8 +623,9 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	for (uint32_t base = 0; base < info.target_export_mapping.size(); base += 4u) {
 		uint32_t packed = 0;
 		for (uint32_t i = 0; i < 4u; i++) {
-			packed |= static_cast<uint32_t>(info.target_export_mapping[base + i].packed)
-			          << (i * 8u);
+			const auto mapping = ShaderPixelExportMappingIsData(info, base + i) ? Prospero::ColorComponentMapping {}
+			                                                                     : info.target_export_mapping[base + i];
+			packed |= static_cast<uint32_t>(mapping.packed) << (i * 8u);
 		}
 		words.push_back(packed);
 	}

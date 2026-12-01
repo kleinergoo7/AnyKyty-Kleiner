@@ -1152,6 +1152,9 @@ public:
 		if (graphics.attachment_feedback_loop_enabled) {
 			dynamic_states.push_back(vk::DynamicState::eAttachmentFeedbackLoopEnableEXT);
 		}
+		if (graphics.dynamic_depth_clip_enabled) {
+			dynamic_states.push_back(vk::DynamicState::eDepthClipEnableEXT);
+		}
 		dynamic_state.dynamicStateCount = static_cast<uint32_t>(dynamic_states.size());
 		dynamic_state.pDynamicStates    = dynamic_states.data();
 
@@ -1649,6 +1652,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 #endif
 	if (graphics.attachment_feedback_loop_enabled) {
 		dynamic_states.push_back(vk::DynamicState::eAttachmentFeedbackLoopEnableEXT);
+	}
+	if (graphics.dynamic_depth_clip_enabled) {
+		dynamic_states.push_back(vk::DynamicState::eDepthClipEnableEXT);
 	}
 
 	vk::PipelineDynamicStateCreateInfo dynamic_state {};
