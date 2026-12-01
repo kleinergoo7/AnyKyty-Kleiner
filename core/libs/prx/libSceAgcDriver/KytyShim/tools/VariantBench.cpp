@@ -1826,8 +1826,21 @@ struct Bench {
 				IR::NormalizeComputeRecipe(plan, runtime_key);
 				IR::NormalizeComputeRecipe(plan, recorded_key);
 				++tally.runtime_keys;
-				if (runtime_key == recorded_key) ++tally.runtime_keys_agree;
-				else tally.runtime_key_differences[DescribeDifference(runtime_key, recorded_key)]++;
+				if (runtime_key == recorded_key) {
+					++tally.runtime_keys_agree;
+				} else {
+					const auto difference = DescribeDifference(runtime_key, recorded_key);
+					tally.runtime_key_differences[difference]++;
+					if (g_list) {
+						const bool kept = std::ranges::any_of(std::views::iota(0u, static_cast<uint32_t>(plan.info.images.size())),
+						                                      [&](uint32_t root) {
+							                                      return !IR::ComputeHeapImage(plan, root) &&
+							                                             !IR::ComputeBankImage(plan, root);
+						                                      });
+						std::printf("runtime-key-differs %016llx %s%s%s\n", static_cast<unsigned long long>(key.program),
+						            difference.c_str(), kept ? " keeps-image-fields" : "", calls ? " calls" : "");
+					}
+				}
 			}
 			if (natural == expected) {
 				++tally.exact;
