@@ -13,6 +13,7 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -886,6 +887,76 @@ extern "C" int RunKytyVramBudgetTest(bool guest_eviction, bool wait_for_minute) 
 extern "C" int RunKytyTextureSpillContentTest() {
 	return RunVramTest(true, false, true);
 }
+
+#if defined(_WIN32)
+extern "C" int RunKytyDepthAttachmentSpillTest() {
+	constexpr const char* Name = "kyty_shim_depth_attachment_spill";
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* reason = gpu.Initialize(false, false, true)) {
+		std::fprintf(stderr, "%s: %s\n", Name, reason);
+		return std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr ? 1 : 77;
+	}
+	auto& graphics = gpu.graphics;
+	const auto& properties = graphics.GetPhysicalDeviceProperties();
+	if (properties.vendorID != 0x10de || properties.deviceType != vk::PhysicalDeviceType::eDiscreteGpu ||
+	    !graphics.memory_budget_ext_enabled || !graphics.maintenance4_enabled || graphics.NonDeviceLocalMemoryTypes() == 0) {
+		std::fprintf(stderr, "%s: skipped, no compatible Windows device-local fallback\n", Name);
+		return 77;
+	}
+	const vk::ImageCreateInfo image_info {
+	    .imageType = vk::ImageType::e2D, .format = vk::Format::eD24UnormS8Uint, .extent = {1024, 1024, 1},
+	    .mipLevels = 1, .arrayLayers = 1, .samples = vk::SampleCountFlagBits::e1, .tiling = vk::ImageTiling::eOptimal,
+	    .usage = vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
+	    .sharingMode = vk::SharingMode::eExclusive, .initialLayout = vk::ImageLayout::eUndefined};
+	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
+	const auto requirements = graphics.device.getImageMemoryRequirements<vk::MemoryRequirements2, vk::MemoryDedicatedRequirements>(query);
+	if (!(requirements.get<vk::MemoryRequirements2>().memoryRequirements.memoryTypeBits &
+	      graphics.NonDeviceLocalMemoryTypes())) {
+		std::fprintf(stderr, "%s: skipped, depth format has no compatible host memory type\n", Name);
+		return 77;
+	}
+	std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits {};
+	limits.fill(1);
+	VmaVulkanFunctions functions {};
+	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
+	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	VmaAllocatorCreateInfo create {};
+	create.instance = graphics.instance;
+	create.physicalDevice = graphics.physical_device;
+	create.device = graphics.device;
+	create.pVulkanFunctions = &functions;
+	create.vulkanApiVersion = VULKAN_TARGET_API_VERSION;
+	create.flags = VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+	create.preferredLargeHeapBlockSize = 64 * MiB;
+	create.pHeapSizeLimit = limits.data();
+	if (vmaCreateAllocator(&create, &graphics.allocator) != VK_SUCCESS) {
+		std::fprintf(stderr, "%s: FAILED: could not create the limited allocator\n", Name);
+		return 1;
+	}
+	for (uint32_t heap = 0; heap < graphics.physical_device_memory_properties.memoryHeapCount; ++heap) {
+		if (graphics.physical_device_memory_properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+			limits[heap] = VK_WHOLE_SIZE;
+		}
+	}
+	if (vmaCreateAllocator(&create, &graphics.spill_allocator) != VK_SUCCESS) {
+		std::fprintf(stderr, "%s: FAILED: could not create the spill allocator\n", Name);
+		return 1;
+	}
+	VulkanImage image {};
+	const bool created = graphics.CreateImage(image_info, image);
+	const bool spilled_local = created && image.spilled && image.charge.local;
+	if (created) graphics.DeleteImage(image);
+	if (!spilled_local) {
+		std::fprintf(stderr, "%s: FAILED: a depth attachment could not use the bounded local fallback\n", Name);
+		return 1;
+	}
+	std::printf("%s: ok\n", Name);
+	return 0;
+}
+#endif
 
 extern "C" int RunKytyBufferBudgetPreflightTest() {
 	constexpr const char* Name = "kyty_shim_buffer_budget_preflight";

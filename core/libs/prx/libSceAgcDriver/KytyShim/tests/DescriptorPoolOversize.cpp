@@ -181,6 +181,13 @@ int main() {
 				status = 1;
 			}
 		}
+		if (heap.PendingOneShotSampledImagesUnderPressure() != OversizeCount ||
+		    heap.PendingOneShotSampledImagesUnderPressure() != 0 ||
+		    DescriptorPoolOversizeTestAccess::OneShots(heap) != 1) {
+			std::fprintf(stderr,
+			             "kyty_shim_descriptor_pool_oversize: FAILED allocation pressure did not request one boundary retirement below the budget\n");
+			status = 1;
+		}
 		heap.TrimCompletedPools();
 		if (DescriptorPoolOversizeTestAccess::OneShots(heap) != 1) {
 			std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED exact pool reclaimed before completion\n");

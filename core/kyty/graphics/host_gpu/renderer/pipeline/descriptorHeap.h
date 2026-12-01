@@ -99,6 +99,7 @@ private:
 	std::deque<std::pair<Pool, uint64_t>>              m_pending_pools;
 	std::deque<std::pair<OneShotPool, uint64_t>>        m_one_shot_pools;
 	uint64_t                                           m_one_shot_sampled_images = 0;
+	bool                                               m_one_shot_pressure = false;
 	uint64_t                                           m_trims = 0;
 	std::unordered_map<vk::DescriptorSet, vk::DescriptorPool> m_persistent_pools;
 	std::unordered_map<vk::DescriptorSetLayout, Batch> m_sets;

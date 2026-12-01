@@ -483,6 +483,108 @@ std::recursive_mutex& HookMutex() {
 Shim::RangeHook g_map_hook = nullptr;
 Shim::RangeHook g_unmap_hook = nullptr;
 
+struct DirectMapping {
+	uint64_t vaddr = 0;
+	uint64_t bytes = 0;
+	uint64_t offset = 0;
+};
+
+std::mutex& DirectMappingsMutex() {
+	static auto* mutex = new std::mutex;
+	return *mutex;
+}
+
+std::vector<DirectMapping>& DirectMappings() {
+	static auto* mappings = new std::vector<DirectMapping>;
+	return *mappings;
+}
+
+void CollectPhysicalOverlaps(const std::vector<DirectMapping>& mappings, uint64_t phys_begin, uint64_t phys_end,
+                             std::vector<std::pair<uint64_t, uint64_t>>& out) {
+	if (phys_end <= phys_begin) return;
+	for (const auto& m: mappings) {
+		if (m.offset >= phys_end || m.offset + m.bytes <= phys_begin) continue;
+		const auto ov_begin = std::max(m.offset, phys_begin);
+		const auto ov_end = std::min(m.offset + m.bytes, phys_end);
+		out.emplace_back(m.vaddr + (ov_begin - m.offset), ov_end - ov_begin);
+	}
+}
+
+void EraseDirectMappings(uint64_t address, uint64_t bytes, std::vector<std::pair<uint64_t, uint64_t>>& alias_peers) {
+	if (bytes == 0) return;
+	auto& mappings = DirectMappings();
+	const uint64_t end = address + bytes;
+	auto first = std::lower_bound(mappings.begin(), mappings.end(), address,
+	                              [](const DirectMapping& m, uint64_t addr) {
+		                              return m.vaddr + m.bytes <= addr;
+	                              });
+	if (first == mappings.end() || first->vaddr >= end) return;
+	std::vector<std::pair<uint64_t, uint64_t>> removed_phys;
+	std::vector<DirectMapping> replacements;
+	auto last = first;
+	for (; last != mappings.end() && last->vaddr < end; ++last) {
+		const uint64_t m_end = last->vaddr + last->bytes;
+		const uint64_t ov_start = std::max(last->vaddr, address);
+		const uint64_t ov_end = std::min(m_end, end);
+		removed_phys.emplace_back(last->offset + (ov_start - last->vaddr), last->offset + (ov_end - last->vaddr));
+		if (last->vaddr < address) {
+			replacements.push_back({last->vaddr, address - last->vaddr, last->offset});
+		}
+		if (m_end > end) {
+			replacements.push_back({end, m_end - end, last->offset + (end - last->vaddr)});
+		}
+	}
+	const auto insert_at = mappings.erase(first, last);
+	mappings.insert(insert_at, replacements.begin(), replacements.end());
+	for (const auto& [phys_begin, phys_end]: removed_phys) {
+		CollectPhysicalOverlaps(mappings, phys_begin, phys_end, alias_peers);
+	}
+}
+
+void InsertDirectMapping(uint64_t address, uint64_t bytes, uint64_t offset,
+                         std::vector<std::pair<uint64_t, uint64_t>>& alias_peers) {
+	if (bytes == 0) return;
+	auto& mappings = DirectMappings();
+	CollectPhysicalOverlaps(mappings, offset, offset + bytes, alias_peers);
+	auto pos = std::lower_bound(mappings.begin(), mappings.end(), address,
+	                            [](const DirectMapping& m, uint64_t addr) { return m.vaddr < addr; });
+	if (pos != mappings.begin()) {
+		auto prev = std::prev(pos);
+		if (prev->vaddr + prev->bytes == address && prev->offset + prev->bytes == offset) {
+			prev->bytes += bytes;
+			if (pos != mappings.end() && prev->vaddr + prev->bytes == pos->vaddr &&
+			    prev->offset + prev->bytes == pos->offset) {
+				prev->bytes += pos->bytes;
+				mappings.erase(pos);
+			}
+			return;
+		}
+	}
+	if (pos != mappings.end() && address + bytes == pos->vaddr && offset + bytes == pos->offset) {
+		pos->vaddr = address;
+		pos->offset = offset;
+		pos->bytes += bytes;
+		return;
+	}
+	mappings.insert(pos, DirectMapping {address, bytes, offset});
+}
+
+void BumpBackingPeers(std::vector<std::pair<uint64_t, uint64_t>>& peers) noexcept {
+	if (peers.empty()) return;
+	std::sort(peers.begin(), peers.end());
+	std::pair<uint64_t, uint64_t> cur = peers.front();
+	for (size_t i = 1; i < peers.size(); ++i) {
+		const auto& next = peers[i];
+		if (next.first <= cur.first + cur.second) {
+			cur.second = std::max(cur.first + cur.second, next.first + next.second) - cur.first;
+		} else {
+			BumpBackingEpoch(cur.first, cur.second);
+			cur = next;
+		}
+	}
+	BumpBackingEpoch(cur.first, cur.second);
+}
+
 bool ValidRange(uint64_t vaddr, uint64_t size) {
 	return size != 0 && UINT64_MAX - vaddr >= size;
 }
@@ -760,9 +862,15 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 	if (offset == DirectMemoryViewReplacing) {
 		if (pages.AnyMapped(address, bytes)) {
 			if (g_unmap_hook != nullptr) g_unmap_hook(address, bytes);
-			ReleaseShares(address, bytes);
-			pages.Store(address, bytes, 0, false);
+			std::vector<std::pair<uint64_t, uint64_t>> peers;
+			{
+				GuestDeliveryLock map_lock(DirectMappingsMutex());
+				ReleaseShares(address, bytes);
+				pages.Store(address, bytes, 0, false);
+				EraseDirectMappings(address, bytes, peers);
+			}
 			BumpBackingEpoch(address, bytes);
+			BumpBackingPeers(peers);
 		}
 		GuestArena::GuestArenaNoteHostProtection_nid_no_patch(address, bytes, true);
 		return;
@@ -770,9 +878,15 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 	if (offset == DirectMemoryViewUnmapped) {
 		const bool mapped = pages.AnyMapped(address, bytes);
 		if (mapped && g_unmap_hook != nullptr) g_unmap_hook(address, bytes);
-		ReleaseShares(address, bytes);
-		pages.Store(address, bytes, 0, false);
+		std::vector<std::pair<uint64_t, uint64_t>> peers;
+		{
+			GuestDeliveryLock map_lock(DirectMappingsMutex());
+			ReleaseShares(address, bytes);
+			pages.Store(address, bytes, 0, false);
+			EraseDirectMappings(address, bytes, peers);
+		}
 		BumpBackingEpoch(address, bytes);
+		BumpBackingPeers(peers);
 		GuestArena::GuestArenaNoteHostProtection_nid_no_patch(address, bytes, true);
 		return;
 	}
@@ -785,14 +899,23 @@ void OnViewChange(std::uintptr_t address, std::size_t bytes, std::uint64_t offse
 		first = static_cast<uint32_t>(offset >> PageBits) + 1u;
 		step = true;
 	}
-	ReleaseShares(address, bytes);
-	pages.Store(address, bytes, first, step);
-	if (step) {
-		for (uint64_t page = 0; page < bytes >> PageBits; ++page) {
-			Shares().Change(first + static_cast<uint32_t>(page), true);
+	std::vector<std::pair<uint64_t, uint64_t>> peers;
+	{
+		GuestDeliveryLock map_lock(DirectMappingsMutex());
+		ReleaseShares(address, bytes);
+		pages.Store(address, bytes, first, step);
+		if (step) {
+			for (uint64_t page = 0; page < bytes >> PageBits; ++page) {
+				Shares().Change(first + static_cast<uint32_t>(page), true);
+			}
+		}
+		EraseDirectMappings(address, bytes, peers);
+		if (step) {
+			InsertDirectMapping(address, bytes, offset, peers);
 		}
 	}
 	BumpBackingEpoch(address, bytes);
+	BumpBackingPeers(peers);
 	if (g_map_hook != nullptr) g_map_hook(address, bytes);
 }
 
@@ -1294,6 +1417,57 @@ BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
 
 BackingShare BackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp) {
 	return ScanBackingStamp(vaddr, size, false, stamp);
+}
+
+BackingShare CollectBackingAliases(uint64_t vaddr, uint64_t size,
+                                   std::vector<std::pair<uint64_t, uint64_t>>& aliases,
+                                   uint64_t* stamp, size_t max_aliases) {
+	aliases.clear();
+	if (!ValidRange(vaddr, size) || !Shim::ViewEnabled()) return BackingShare::Unmapped;
+	GuestDeliveryLock lock(DirectMappingsMutex());
+	const auto share = ScanBackingStamp(vaddr, size, false, stamp);
+	if (share != BackingShare::Sole && share != BackingShare::Aliased) return share;
+	if (share == BackingShare::Sole) {
+		aliases.emplace_back(vaddr, size);
+		return share;
+	}
+	const auto& mappings = DirectMappings();
+	const uint64_t end = vaddr + size;
+	uint64_t cursor = vaddr;
+	std::vector<std::pair<uint64_t, uint64_t>> phys_pieces;
+	auto it = std::lower_bound(mappings.begin(), mappings.end(), cursor,
+	                           [](const DirectMapping& m, uint64_t addr) {
+		                           return m.vaddr + m.bytes <= addr;
+	                           });
+	while (cursor < end) {
+		if (it == mappings.end() || it->vaddr > cursor) {
+			return BackingShare::Aliased;
+		}
+		const uint64_t piece_end = std::min(end, it->vaddr + it->bytes);
+		phys_pieces.emplace_back(it->offset + (cursor - it->vaddr), it->offset + (piece_end - it->vaddr));
+		cursor = piece_end;
+		++it;
+	}
+	std::vector<std::pair<uint64_t, uint64_t>> raw;
+	raw.emplace_back(vaddr, size);
+	for (const auto& [phys_begin, phys_end]: phys_pieces) {
+		CollectPhysicalOverlaps(mappings, phys_begin, phys_end, raw);
+	}
+	std::sort(raw.begin(), raw.end());
+	std::vector<std::pair<uint64_t, uint64_t>> merged;
+	merged.reserve(raw.size());
+	for (const auto& [addr, len]: raw) {
+		if (len == 0) continue;
+		if (!merged.empty() && addr <= merged.back().first + merged.back().second) {
+			const uint64_t cur_end = std::max(merged.back().first + merged.back().second, addr + len);
+			merged.back().second = cur_end - merged.back().first;
+		} else {
+			merged.emplace_back(addr, len);
+		}
+	}
+	if (merged.size() > max_aliases) return BackingShare::Aliased;
+	aliases = std::move(merged);
+	return BackingShare::Aliased;
 }
 
 bool BackingChangesSince(uint64_t epoch, std::vector<std::pair<uint64_t, uint64_t>>& changes) {

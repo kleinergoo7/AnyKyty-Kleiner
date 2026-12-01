@@ -208,6 +208,9 @@ bool                   IsBackingReadable(uint64_t vaddr, uint64_t size);
 enum class BackingShare : uint8_t { Sole, Aliased, Private, Unmapped };
 [[nodiscard]] BackingShare SoleBackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);
 [[nodiscard]] BackingShare BackingStamp(uint64_t vaddr, uint64_t size, uint64_t* stamp);
+[[nodiscard]] BackingShare CollectBackingAliases(uint64_t vaddr, uint64_t size,
+                                                 std::vector<std::pair<uint64_t, uint64_t>>& aliases,
+                                                 uint64_t* stamp, size_t max_aliases = 8);
 [[nodiscard]] bool BackingChangesSince(uint64_t epoch,
                                        std::vector<std::pair<uint64_t, uint64_t>>& changes);
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size);

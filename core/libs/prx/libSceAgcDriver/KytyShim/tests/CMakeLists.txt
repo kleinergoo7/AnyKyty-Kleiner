@@ -447,6 +447,11 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_buffer_budget_preflight PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0")
     add_test(NAME kyty_shim_texture_spill_content COMMAND kyty_shim_vram_budget_tests spill-content)
+    if(WIN32)
+        add_test(NAME kyty_shim_depth_attachment_spill COMMAND kyty_shim_vram_budget_tests depth-attachment-spill)
+        set_tests_properties(kyty_shim_depth_attachment_spill PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
+                PASS_REGULAR_EXPRESSION "kyty_shim_depth_attachment_spill: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    endif()
     set_tests_properties(kyty_shim_vram_budget kyty_shim_vram_budget_guest_eviction kyty_shim_texture_spill_content
             PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77 ENVIRONMENT "KYTY_GPU_PIPELINE=0")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/StaleTextureBinding.cpp)

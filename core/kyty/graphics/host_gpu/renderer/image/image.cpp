@@ -135,7 +135,8 @@ static bool AttachmentKeepsShaderRead(vk::ImageLayout layout, vk::AccessFlags2 a
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
                                    vk::AccessFlags2                     destination_access,
                                    vk::PipelineStageFlags2              destination_stage,
-                                   std::optional<ImageSubresourceRange> range) {
+                                   std::optional<ImageSubresourceRange> range,
+                                   bool                                 from_color_clear) {
 	constexpr vk::AccessFlags2 WriteAccess =
 	    vk::AccessFlagBits2::eShaderWrite | vk::AccessFlagBits2::eShaderStorageWrite |
 	    vk::AccessFlagBits2::eColorAttachmentWrite |
@@ -143,7 +144,9 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	    vk::AccessFlagBits2::eHostWrite | vk::AccessFlagBits2::eMemoryWrite;
 	if (destination_access & WriteAccess) {
 		write_count++;
-		ContentChanged();
+		if (!from_color_clear) {
+			ContentChanged();
+		}
 	}
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;
@@ -315,7 +318,8 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 }
 
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
-                    std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer) {
+                    std::optional<ImageSubresourceRange> range, CommandRecorder command_buffer,
+                    bool from_color_clear) {
 	const auto transfer_access =
 	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
 	vk::PipelineStageFlags2 destination_stage {};
@@ -328,7 +332,7 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
 	}
 	const auto barriers =
-	    GetBarriers(destination_layout, destination_access, destination_stage, range);
+	    GetBarriers(destination_layout, destination_access, destination_stage, range, from_color_clear);
 	if (barriers.empty()) {
 		return;
 	}

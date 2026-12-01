@@ -39,32 +39,113 @@ public:
 		return true;
 	}
 
+	struct CollectStats final {
+		uint64_t pending         = 0;
+		uint64_t untracked       = 0;
+		uint64_t image_journal   = 0;
+		uint64_t element_journal = 0;
+		uint64_t bound           = 0;
+	};
+
+	struct CollectScratch final {
+		std::vector<uint32_t> seen_images;
+		std::vector<uint32_t> seen_slots;
+		uint32_t              stamp = 0;
+
+		[[nodiscard]] uint32_t NextStamp() {
+			if (++stamp == 0u) {
+				std::ranges::fill(seen_images, 0u);
+				std::ranges::fill(seen_slots, 0u);
+				stamp = 1u;
+			}
+			return stamp;
+		}
+
+		[[nodiscard]] bool MarkImage(uint32_t image, uint32_t current) {
+			if (image >= seen_images.size()) {
+				seen_images.resize(size_t {image} + 1u, 0u);
+			}
+			if (seen_images[image] == current) {
+				return false;
+			}
+			seen_images[image] = current;
+			return true;
+		}
+
+		[[nodiscard]] bool MarkSlot(uint32_t slot, uint32_t current) {
+			if (slot >= seen_slots.size()) {
+				seen_slots.resize(size_t {slot} + 1u, 0u);
+			}
+			if (seen_slots[slot] == current) {
+				return false;
+			}
+			seen_slots[slot] = current;
+			return true;
+		}
+	};
+
 	template <typename Fn>
 	[[nodiscard]] bool Collect(const ImageChangeJournal& images, uint64_t image_head,
 	                           const TableElementJournal& elements, uint64_t element_head,
-	                           std::span<const uint32_t> bound_images, Fn&& visit) {
+	                           std::span<const uint32_t> bound_images, Fn&& visit, CollectStats* stats = nullptr,
+	                           CollectScratch* scratch = nullptr) {
 		if (!m_valid) {
 			return false;
 		}
 		for (const auto element: m_pending) {
 			if (element < m_is_pending.size() && m_is_pending[element] != 0) {
+				if (stats != nullptr) {
+					stats->pending++;
+				}
 				visit(element);
 			}
 		}
 		for (auto element = m_tracked; element < m_count; element++) {
+			if (stats != nullptr) {
+				stats->untracked++;
+			}
 			visit(element);
 		}
-		const auto visit_image = [&](uint32_t image) { m_images.ForEach(image, visit); };
-		if (!images.ForEach(m_image_seq, image_head, visit_image)) {
+		const uint32_t seen_stamp = scratch != nullptr ? scratch->NextStamp() : 0u;
+		if (!images.ForEach(m_image_seq, image_head, [&](uint32_t image) {
+			    if (m_images.Empty() || (scratch != nullptr && !scratch->MarkImage(image, seen_stamp))) {
+				    return;
+			    }
+			    m_images.ForEach(image, [&](uint32_t element) {
+				    if (stats != nullptr) {
+					    stats->image_journal++;
+				    }
+				    visit(element);
+			    });
+		    })) {
 			return false;
 		}
-		const bool known =
-		    elements.ForEach(m_element_seq, element_head, [&](uint32_t slot) { m_slots.ForEach(slot, visit); });
+		const bool known = elements.ForEach(m_element_seq, element_head, [&](uint32_t slot) {
+			if (m_slots.Empty() || (scratch != nullptr && !scratch->MarkSlot(slot, seen_stamp))) {
+				return;
+			}
+			m_slots.ForEach(slot, [&](uint32_t element) {
+				if (stats != nullptr) {
+					stats->element_journal++;
+				}
+				visit(element);
+			});
+		});
 		if (!known) {
 			return false;
 		}
-		for (const auto image: bound_images) {
-			visit_image(image);
+		if (!m_images.Empty()) {
+			for (const auto image: bound_images) {
+				if (scratch != nullptr && !scratch->MarkImage(image, seen_stamp)) {
+					continue;
+				}
+				m_images.ForEach(image, [&](uint32_t element) {
+					if (stats != nullptr) {
+						stats->bound++;
+					}
+					visit(element);
+				});
+			}
 		}
 		return true;
 	}
@@ -170,6 +251,8 @@ private:
 		std::unordered_map<uint32_t, uint32_t> heads;
 		std::vector<uint32_t>                  next;
 		std::vector<uint32_t>                  watched;
+
+		[[nodiscard]] bool Empty() const noexcept { return heads.empty(); }
 
 		void Resize(uint32_t count) {
 			next.resize(count, None);
