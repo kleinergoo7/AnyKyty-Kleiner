@@ -451,6 +451,22 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 		std::fprintf(stderr, "kyty_precache: inventory requires a readable assets directory\n");
 		return 66;
 	}
+	size_t symlinks = 0;
+	std::error_code walk_error;
+	for (std::filesystem::recursive_directory_iterator it(root, std::filesystem::directory_options::none, walk_error), end;
+	     !walk_error && it != end; it.increment(walk_error)) {
+		std::error_code link_error;
+		if (it->is_symlink(link_error) && !link_error) {
+			symlinks++;
+		}
+	}
+	if (symlinks != 0) {
+		std::fprintf(stderr,
+		             "kyty_precache: %s contains %zu symbolic link(s); inventory skips links inside the assets tree, "
+		             "pass the real assets directory instead\n",
+		             root.string().c_str(), symlinks);
+		return 66;
+	}
 	std::vector<std::filesystem::path> images;
 	for (const auto* image: input_images) {
 		auto path = std::filesystem::canonical(image, error);
@@ -697,8 +713,8 @@ static int PrecacheMain(int argc, char** argv) {
 			ReportProgress(static_cast<unsigned>(second), backlog, stats.Sample());
 			if (second % 5 == 0 || empty || draining) {
 				std::fprintf(stderr,
-				             "kyty_precache: %d s, modules en file %u (dont calculs %u), pipelines en file %u, en cours %u, scan %d, "
-				             "modules faits %llu, pipelines faits %llu\n",
+				             "kyty_precache: %d s, queued modules %u (compute %u), queued pipelines %u, running %u, scan %d, "
+				             "modules done %llu, pipelines done %llu\n",
 				             second, backlog.modules, backlog.compute_modules, backlog.pipelines, backlog.running,
 				             backlog.scanning ? 1 : 0, static_cast<unsigned long long>(backlog.modules_done),
 				             static_cast<unsigned long long>(backlog.pipelines_done));

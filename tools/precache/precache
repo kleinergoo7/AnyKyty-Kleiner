@@ -182,6 +182,31 @@ def reuse_inventory(args):
     return [(image, None) for image in (*args.auto_bindings, *(image for image, _ in args.bindings))]
 
 
+def find_assets_symlinks(root):
+    symlinks = []
+    roots = set()
+    all_have_root = True
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in (*dirnames, *filenames):
+            full = Path(dirpath) / name
+            if not full.is_symlink():
+                continue
+            rel = full.relative_to(root)
+            symlinks.append(rel)
+            real = Path(os.path.realpath(full))
+            rel_parts = rel.parts
+            if len(real.parts) > len(rel_parts) and real.parts[-len(rel_parts):] == rel_parts:
+                candidate = real
+                for _ in rel_parts:
+                    candidate = candidate.parent
+                if candidate.is_dir() and candidate != root:
+                    roots.add(candidate)
+                    continue
+            all_have_root = False
+    suggestion = next(iter(roots)) if symlinks and all_have_root and len(roots) == 1 else None
+    return symlinks, suggestion
+
+
 def inventory(args, binary):
     images = dict.fromkeys([*args.image, *args.auto_bindings, *(image for image, _ in args.bindings)])
     tools = Path(__file__).resolve().parents[1]
@@ -196,8 +221,19 @@ def inventory(args, binary):
             return 66
         recipes = subprocess.CompletedProcess([], 0)
     else:
+        if not args.assets.is_dir():
+            print(f'precache: assets directory not found: {args.assets}', file=sys.stderr)
+            return 66
+        resolved_assets = args.assets.resolve(strict=True)
+        symlinks, suggestion = find_assets_symlinks(resolved_assets)
+        if symlinks:
+            hint = f' (for example {suggestion})' if suggestion is not None else ''
+            print(f'precache: {args.assets} contains {len(symlinks)} symbolic link(s); '
+                  f'inventory skips links inside the assets tree. Point ASSETS at the real data folder{hint}.',
+                  file=sys.stderr)
+            return 66
         jobs = [] if args.jobs is None else [f'--jobs={args.jobs}']
-        scan = subprocess.run([binary, '--inventory', *jobs, args.assets, args.output, *images])
+        scan = subprocess.run([binary, '--inventory', *jobs, resolved_assets, args.output, *images])
         if scan.returncode != 0:
             return scan.returncode
         bindings = list(args.bindings)

@@ -1,12 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
-tool=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$tool/../.." && pwd)
+tool=$(dirname "$(realpath "$0")")
+root=$(realpath "$tool/../..")
 build=$(realpath "${1:-$root/build-kyty}")
 out=$(realpath -m "${2:-$build/precache-tool}")
 shim="$root/core/libs/prx/libSceAgcDriver/KytyShim"
+if [ ! -f "$build/CMakeCache.txt" ]; then
+    printf 'build-precache: %s/CMakeCache.txt not found\n' "$build" >&2
+    exit 2
+fi
 configured_root=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$build/CMakeCache.txt")
-test -n "$configured_root" && test "$(realpath "$configured_root")" = "$root" || exit 2
+if [ -z "$configured_root" ]; then
+    printf 'build-precache: CMAKE_HOME_DIRECTORY missing in %s/CMakeCache.txt\n' "$build" >&2
+    exit 2
+fi
+resolved_configured=$(realpath "$configured_root")
+if [ "$resolved_configured" != "$root" ]; then
+    printf 'build-precache: build %s belongs to %s, expected %s\n' "$build" "$resolved_configured" "$root" >&2
+    exit 2
+fi
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.build.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT

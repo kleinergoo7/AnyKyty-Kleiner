@@ -549,8 +549,13 @@ def cmd_import_stamp(args):
             if os.path.isfile(path):
                 copy_file(path, os.path.join(destination, name))
                 print(f"[cache] {destination}/{name}: {os.path.getsize(path) / 1e6:.1f} MB")
+        link = os.path.join(args.cache, store.compute_link)
+        already_linked = os.path.islink(link) and os.path.realpath(link) == os.path.realpath(store.compute_binaries)
         moved = link_compute_binaries(store, args.cache)
-        print(f"[cache] {store.compute_binaries}: {moved} compute binaries imported, {args.cache}/{store.compute_link} points there")
+        if already_linked:
+            print(f"[cache] {store.compute_binaries}: already linked from {link} (nothing to import)")
+        else:
+            print(f"[cache] {store.compute_binaries}: {moved} compute binaries imported, {link} points there")
 
 
 def store_frames_at(store_file, digest):

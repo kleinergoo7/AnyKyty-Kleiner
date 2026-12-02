@@ -1,7 +1,9 @@
 import ctypes
 import ctypes.util
 import json
+import os
 import runpy
+import stat
 import struct
 import subprocess
 import sys
@@ -173,6 +175,98 @@ class PrecacheSelectionTest(unittest.TestCase):
                     self.assertEqual(failed.returncode, 2)
                     self.assertIn('single safe cache stem', failed.stderr)
             self.assertFalse((Path(tmp) / 'new').exists())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX symlinks and shell scripts')
+    def test_inventory_refuses_symlinked_assets_tree_and_suggests_real_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            real = root / 'real-assets'
+            (real / 'sub').mkdir(parents=True)
+            (real / 'data.bin').write_bytes(b'data')
+            (real / 'sub' / 'more.bin').write_bytes(b'more')
+            marker = root / 'ran.txt'
+            fake_binary = root / 'fake-precache'
+            fake_binary.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > "{marker}"\nexit 99\n')
+            fake_binary.chmod(fake_binary.stat().st_mode | stat.S_IEXEC)
+
+            flat = root / 'app0-flat'
+            flat.mkdir()
+            (flat / 'param.json').write_text('{}')
+            (flat / 'data.bin').symlink_to(real / 'data.bin')
+            (flat / 'sub').symlink_to(real / 'sub')
+            flat_out = root / 'out-flat'
+            res = subprocess.run([sys.executable, str(PRECACHE), '--binary', str(fake_binary),
+                                  'inventory', str(flat), str(flat_out)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 66)
+            self.assertIn('2 symbolic link(s)', res.stderr)
+            self.assertIn(str(real), res.stderr)
+            self.assertFalse(marker.exists())
+            self.assertFalse(flat_out.exists())
+
+            nested = root / 'app0-nested'
+            (nested / 'sub').mkdir(parents=True)
+            (nested / 'param.json').write_text('{}')
+            (nested / 'sub' / 'more.bin').symlink_to(real / 'sub' / 'more.bin')
+            nested_out = root / 'out-nested'
+            res = subprocess.run([sys.executable, str(PRECACHE), '--binary', str(fake_binary),
+                                  'inventory', str(nested), str(nested_out)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 66)
+            self.assertIn('1 symbolic link(s)', res.stderr)
+            self.assertIn(str(real), res.stderr)
+            self.assertFalse(marker.exists())
+            self.assertFalse(nested_out.exists())
+
+            top_link = root / 'app0-link'
+            top_link.symlink_to(real)
+            top_out = root / 'out-top'
+            res = subprocess.run([sys.executable, str(PRECACHE), '--binary', str(fake_binary),
+                                  'inventory', str(top_link), str(top_out)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 99)
+            self.assertTrue(marker.exists())
+            self.assertIn(str(real), marker.read_text().splitlines())
+
+    @unittest.skipIf(os.name == 'nt', 'build-precache is a bash script')
+    def test_build_precache_handles_symlinked_root_and_reports_errors(self):
+        repo_root = PRECACHE.resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            repo_link = base / 'repo-link'
+            repo_link.symlink_to(repo_root)
+            script = repo_link / 'tools' / 'precache' / 'build-precache'
+
+            missing_build = base / 'missing-cache'
+            missing_build.mkdir()
+            res = subprocess.run(['bash', str(script), str(missing_build)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn('CMakeCache.txt not found', res.stderr)
+
+            empty_build = base / 'empty-cache'
+            empty_build.mkdir()
+            (empty_build / 'CMakeCache.txt').write_text('OTHER:INTERNAL=1\n')
+            res = subprocess.run(['bash', str(script), str(empty_build)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn('CMAKE_HOME_DIRECTORY missing', res.stderr)
+
+            other_src = base / 'other-src'
+            other_src.mkdir()
+            wrong_build = base / 'wrong-build'
+            wrong_build.mkdir()
+            (wrong_build / 'CMakeCache.txt').write_text(f'CMAKE_HOME_DIRECTORY:INTERNAL={other_src}\n')
+            res = subprocess.run(['bash', str(script), str(wrong_build)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 2)
+            self.assertIn('belongs to', res.stderr)
+            self.assertIn(str(repo_root), res.stderr)
+
+            matching_build = base / 'matching-build'
+            matching_build.mkdir()
+            (matching_build / 'CMakeCache.txt').write_text(f'CMAKE_HOME_DIRECTORY:INTERNAL={repo_root}\n')
+            custom_out = base / 'custom-out'
+            env = dict(os.environ, CXX='false')
+            res = subprocess.run(['bash', str(script), str(matching_build), str(custom_out)],
+                                 capture_output=True, text=True, env=env)
+            self.assertEqual(res.returncode, 1)
+            self.assertEqual(res.stderr, '')
+            self.assertTrue(custom_out.is_dir())
 
 
 if __name__ == '__main__':
