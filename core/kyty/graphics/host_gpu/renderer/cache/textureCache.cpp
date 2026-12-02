@@ -141,11 +141,6 @@ constexpr uint64_t GcPressuredAge = 8;
 	return false;
 }
 
-[[nodiscard]] bool IsPromotedR8(const ImageInfo& info) {
-	return info.guest_format == Prospero::BufferFormat::k8UInt &&
-	       info.pixel_format == vk::Format::eR32Uint && info.bytes_per_block == 1;
-}
-
 [[nodiscard]] bool IsR8AtomicAlias(const ImageInfo& left, const ImageInfo& right) {
 	return (IsPromotedR8(left) && right.guest_format == Prospero::BufferFormat::k8UInt &&
 	        right.pixel_format == vk::Format::eR8Uint && right.bytes_per_block == 1) ||
@@ -154,10 +149,20 @@ constexpr uint64_t GcPressuredAge = 8;
 }
 
 [[nodiscard]] bool SameR8GuestLayout(const ImageInfo& left, const ImageInfo& right) {
+	const bool same_metadata =
+	    (!left.HasMetadata() && !right.HasMetadata()) ||
+	    (left.metadata.kind == ImageMetadataKind::Dcc &&
+	     right.metadata.kind == ImageMetadataKind::Dcc &&
+	     left.metadata.range == right.metadata.range &&
+	     left.metadata.compression == right.metadata.compression &&
+	     left.metadata.dcc_alpha_msb == right.metadata.dcc_alpha_msb &&
+	     left.metadata.clear_register_valid == right.metadata.clear_register_valid &&
+	     left.metadata.clear_word == right.metadata.clear_word &&
+	     !left.metadata.stencil_compressed && !right.metadata.stencil_compressed);
 	return left.data == right.data && left.type == right.type && left.extent == right.extent &&
 	       left.resources == right.resources && left.pitch == right.pitch &&
 	       left.tile_mode == right.tile_mode && left.samples == 1 && right.samples == 1 &&
-	       !left.HasMetadata() && !right.HasMetadata() && !left.HasStencil() &&
+	       same_metadata && !left.HasStencil() &&
 	       !right.HasStencil() && left.mip_layout == right.mip_layout &&
 	       left.linear_slice_stride == right.linear_slice_stride &&
 	       left.tiled_slice_stride == right.tiled_slice_stride;
@@ -466,6 +471,12 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 		return 0xff;
 	}
 	return IsUniformBytes(bytes.data(), bytes.size(), code) ? code : 0xff;
+}
+
+[[nodiscard]] bool UncompressedColorCodes(uint64_t slice_addr, uint32_t mip_size, std::vector<uint8_t>& bytes) {
+	bytes.resize(mip_size);
+	return mip_size != 0 && LibKernel::Memory::TryReadBacking(slice_addr, bytes.data(), bytes.size()) &&
+	       IsUniformBytes(bytes.data(), bytes.size(), 0xffu);
 }
 
 void AppendWatchedPage(std::vector<std::pair<uint64_t, uint64_t>>& runs, uint64_t page) {
@@ -2179,6 +2190,9 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	if (!cached.registered) {
 		return {merged_id};
 	}
+	if ((IsPromotedR8(requested) || IsPromotedR8(cached.info)) && speculative) {
+		return {.rejected = true};
+	}
 	if (IsR8AtomicAlias(requested, cached.info)) {
 		if (!SameR8GuestLayout(requested, cached.info) || cached.depth_id || merged_id) {
 			EXIT("TextureCache: unsupported R8 atomic image alias at 0x%016" PRIx64 "\n",
@@ -2801,11 +2815,15 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
 	}
 	std::vector<uint8_t> bytes;
+	const bool promoted_r8_dcc = IsPromotedR8(desc.info) && desc.info.metadata.kind == ImageMetadataKind::Dcc;
 	const auto read_code = [&](uint32_t slice, vk::ClearValue& clear) -> uint8_t {
 		bool readable = true;
 		const auto code = ReadUniformColorClearCode(desc, run(slice), mip_size, bytes, clear, readable);
 		if (!readable) {
 			EXIT("TextureCache: failed to read color metadata backing\n");
+		}
+		if (promoted_r8_dcc && code == 0xff && !UncompressedColorCodes(run(slice), mip_size, bytes)) {
+			EXIT("TextureCache: unsupported promoted R8 DCC metadata code\n");
 		}
 		return code;
 	};
@@ -3846,6 +3864,9 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 		if (refusal != nullptr) *refusal = why;
 		return ImageId {};
 	};
+	if (desc.candidate && IsPromotedR8(desc.info) && desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+		return {};
+	}
 	ValidateImageViewDesc(desc);
 	EXIT_IF(desc.info.data.Empty());
 	const auto metadata_base_layer = desc.view_info.base_layer;
@@ -5253,8 +5274,8 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 		return source_modified;
 	});
 	if (image.depth_id || !image.SafeToDownload() || !CanDownload(image) || !info.IsTiled() ||
-	    info.IsVolume() || info.IsDepth() || info.HasMetadata() || address < info.data.address ||
-	    source_modified) {
+	    info.IsVolume() || info.IsDepth() || info.HasMetadata() || IsPromotedR8(info) ||
+	    address < info.data.address || source_modified) {
 		return false;
 	}
 	const auto layers  = info.resources.layers;
