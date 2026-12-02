@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -262,6 +263,12 @@ constexpr vk::BufferUsageFlags AsFlags =
 
 constexpr vk::PipelineStageFlags2 AsBuildStage =
     vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR;
+
+void StampBuild(const CommandRecorder& command) {
+	if (Common::FrameProfile::GpuOps()) [[unlikely]] {
+		FrameGpuTimer::StampActive(command, Common::FrameProfile::GpuOp::Other);
+	}
+}
 
 void MemoryBarrier(const CommandRecorder& command, vk::PipelineStageFlags2 src_stages,
                    vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stages,
@@ -1751,6 +1758,7 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 		}
 		c.buildAccelerationStructuresKHR(count, infos.data(), range_pointers.data());
 	});
+	StampBuild(command);
 	MemoryBarrier(command, AsBuildStage, vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
 	              AsBuildStage | vk::PipelineStageFlagBits2::eComputeShader |
 	                  vk::PipelineStageFlagBits2::eTransfer,
@@ -2099,6 +2107,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 			const auto* range_pointer = &range;
 			c.buildAccelerationStructuresKHR(1, &info, &range_pointer);
 		});
+		StampBuild(command);
 	}
 	MemoryBarrier(command, AsBuildStage | vk::PipelineStageFlagBits2::eComputeShader,
 	              vk::AccessFlagBits2::eAccelerationStructureWriteKHR | vk::AccessFlagBits2::eShaderWrite,
