@@ -64,13 +64,20 @@ bool Graphics(ShaderType stage) {
 	return stage == ShaderType::Vertex || stage == ShaderType::Pixel || stage == ShaderType::Mesh;
 }
 
-std::string GenericRefusal(const ManifestModule& module, const Code& code) {
+struct GenericFit {
+	std::string                refusal;
+	IR::ResourcePlan           plan;
+	IR::ResourceSpecialization shape;
+};
+
+GenericFit TranslateGeneric(const ManifestModule& module, const Code& code) {
+	GenericFit fit;
 	const auto text = code.find(module.code_hash);
-	if (text == code.end()) return "code_missing";
+	if (text == code.end()) return {.refusal = "code_missing"};
 	std::span<const uint32_t> back;
 	if (module.back_hash != 0) {
 		const auto found = code.find(module.back_hash);
-		if (found == code.end()) return "back_code_missing";
+		if (found == code.end()) return {.refusal = "back_code_missing"};
 		back = found->second;
 	}
 	auto copy = module;
@@ -88,15 +95,141 @@ std::string GenericRefusal(const ManifestModule& module, const Code& code) {
 	options.dump_ir          = false;
 	try {
 		auto source = Recompiler::PrepareShaderSource(text->second, options);
-		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return "calls";
+		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return {.refusal = "calls"};
 		auto        translated = Recompiler::TranslateProgram(source.decoded, options);
-		const auto  plan       = IR::ExtractResourcePlan(translated.program);
-		IR::ResourceSpecialization shape;
-		const char* reason = "shape";
-		return IR::GenericGraphicsShape(plan, shape, &reason) ? std::string() : std::string(reason);
+		const char* reason     = "shape";
+		fit.plan               = IR::ExtractResourcePlan(translated.program);
+		if (!IR::GenericGraphicsShape(fit.plan, fit.shape, &reason)) fit.refusal = reason;
 	} catch (const std::exception&) {
-		return "translation_failed";
+		fit.refusal = "translation_failed";
 	}
+	return fit;
+}
+
+std::string GenericRefusal(const ManifestModule& module, const Code& code) {
+	return TranslateGeneric(module, code).refusal;
+}
+
+using Image = IR::ResourceSpecialization::Image;
+
+std::string ImageFieldDiff(const Image& a, const Image& b) {
+	if (a.numeric_class != b.numeric_class) return "class";
+	if (a.dimension != b.dimension) return "dimension";
+	if (a.cube != b.cube) return "cube";
+	if (a.mip_count != b.mip_count) return "mips";
+	if (a.conversion_format != b.conversion_format) return "conversion";
+	if (a.shader_swizzle != b.shader_swizzle) return "swizzle";
+	if (a.srgb_decode != b.srgb_decode) return "srgb";
+	if (a.skip_degamma != b.skip_degamma) return "degamma";
+	if (a.fmask != b.fmask) return "fmask";
+	if (a.table_capacity != b.table_capacity || a.table != b.table) return "table";
+	return {};
+}
+
+Image Bare(Image view) {
+	view.indirect_root              = Recompiler::IR::ImageResource::NoIndirectImage;
+	view.indirect_mapping_offset    = 0;
+	view.indirect_search_iterations = 0;
+	view.heap                       = false;
+	return view;
+}
+
+uint32_t HeapKindOf(const Image& view) {
+	return 1u + static_cast<uint32_t>(view.numeric_class) * 2u + (view.cube ? 1u : 0u);
+}
+
+std::string RecipeUnbound(const IR::ResourcePlan& plan, const IR::ResourceSpecialization& shape,
+                          const IR::ResourceSpecialization& exact) {
+	const auto roots = plan.info.images.size();
+	if (exact.images.size() < roots || shape.images.size() < roots) return "image-roots";
+	const auto children = [&](const IR::ResourceSpecialization& from, uint32_t root) {
+		std::vector<Image> out;
+		for (size_t i = roots; i < from.images.size(); ++i) {
+			if (from.images[i].indirect_root == root) out.push_back(from.images[i]);
+		}
+		return out;
+	};
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto& image = plan.info.images[root];
+		const auto& form  = shape.images[root];
+		const auto& view  = exact.images[root];
+		const auto  kids  = children(exact, root);
+		const auto  forms = children(shape, root);
+		std::vector<Image> views {view};
+		views.insert(views.end(), kids.begin(), kids.end());
+		if (form.indirect_mapping_offset == IR::RuntimeImageBank && image.atomic) {
+			const bool narrow = view.conversion_format == Prospero::BufferFormat::k8UInt;
+			if (narrow && std::ranges::none_of(forms, [](const Image& arm) {
+				    return arm.conversion_format == Prospero::BufferFormat::k8UInt;
+			    }))
+				return "atomic-narrow";
+			if (!narrow && view.conversion_format != Prospero::BufferFormat::kInvalid) return "atomic-conversion";
+			if (view.cube || view.dimension != form.dimension) return "atomic-dimension";
+			if (view.shader_swizzle != IR::ShaderImageIdentitySwizzle) return "atomic-swizzle";
+			continue;
+		}
+		if (form.indirect_mapping_offset == IR::RuntimeImageBank || form.heap) {
+			std::vector<uint32_t> kinds;
+			if (form.indirect_mapping_offset == IR::RuntimeImageBank) kinds.push_back(HeapKindOf(form));
+			for (const auto& arm: forms) kinds.push_back(HeapKindOf(arm));
+			for (const auto& one: views) {
+				if (one.fmask) return form.heap ? "heap-fmask" : "bank-fmask";
+				if (one.conversion_format != Prospero::BufferFormat::kInvalid)
+					return form.heap ? "heap-conversion" : "bank-conversion";
+				if (std::ranges::find(kinds, HeapKindOf(one)) == kinds.end()) return form.heap ? "heap-kind" : "bank-kind";
+			}
+			continue;
+		}
+		if (form.indirect_search_iterations != 0u) {
+			if (view.indirect_search_iterations > form.indirect_search_iterations) return "selector-keys";
+			if (kids.size() > forms.size()) return "selector-views";
+			for (const auto& one: views) {
+				const auto diff = ImageFieldDiff(Bare(one), Bare(form));
+				if (!diff.empty()) return "selector-" + diff;
+			}
+			continue;
+		}
+		if (!kids.empty() || view.indirect_search_iterations != 0u) return "plain-indirect";
+		auto expected = Bare(form);
+		if (std::ranges::any_of(forms, [&](const Image& arm) { return arm.numeric_class == view.numeric_class; }))
+			expected.numeric_class = view.numeric_class;
+		const auto diff = ImageFieldDiff(Bare(view), expected);
+		if (!diff.empty()) return "plain-" + diff;
+	}
+	const auto sampler_roots = plan.info.samplers.size();
+	if (exact.samplers.size() < sampler_roots || shape.samplers.size() < sampler_roots) return "sampler-roots";
+	for (uint32_t root = 0; root < sampler_roots; ++root) {
+		const auto& form = shape.samplers[root];
+		const auto& view = exact.samplers[root];
+		const auto  count = [&](const IR::ResourceSpecialization& from) {
+			return std::ranges::count_if(from.samplers.begin() + static_cast<std::ptrdiff_t>(sampler_roots),
+			                             from.samplers.end(), [&](const auto& one) { return one.indirect_root == root; });
+		};
+		if (form.indirect_search_iterations == 0u) {
+			if (view.indirect_search_iterations != 0u || count(exact) != 0) return "sampler-indirect";
+			continue;
+		}
+		if (view.indirect_search_iterations > form.indirect_search_iterations) return "sampler-keys";
+		if (count(exact) > count(shape)) return "sampler-views";
+	}
+	return {};
+}
+
+std::string ImagesText(const IR::ResourceSpecialization& specialization) {
+	std::string text;
+	for (const auto& image: specialization.images) {
+		text += fmt::format("{}{}{}", text.empty() ? "" : ",", "FUSX"[std::min(static_cast<uint32_t>(image.numeric_class), 3u)],
+		                    static_cast<uint32_t>(image.dimension));
+		if (image.cube) text += "c";
+		if (image.mip_count != 1u) text += fmt::format("m{}", image.mip_count);
+		if (image.conversion_format != Prospero::BufferFormat::kInvalid)
+			text += fmt::format("f{}", static_cast<uint32_t>(image.conversion_format));
+		if (image.indirect_root != IR::ImageResource::NoIndirectImage) text += fmt::format("r{}", image.indirect_root);
+		if (image.indirect_mapping_offset == IR::RuntimeImageBank) text += "B";
+		if (image.indirect_search_iterations != 0u) text += fmt::format("s{}", image.indirect_search_iterations);
+		if (image.heap) text += "H";
+	}
+	return text;
 }
 
 uint64_t Identity(const ManifestModule& module) {
@@ -442,10 +575,59 @@ std::string MissReason(const Source& source, const PipelineManifest& recorded, c
 
 }
 
+static int RecipeFit(const Source& recorded, const Code& code, uint32_t threads, size_t list) {
+	std::vector<uint32_t> exact;
+	std::vector<uint32_t> generic;
+	for (uint32_t i = 0; i < recorded.all.modules.size(); ++i) {
+		const auto& module = recorded.all.modules[i];
+		if (module.generic_graphics || !Graphics(module.stage)) continue;
+		exact.push_back(i);
+		generic.push_back(recorded.generic_of[i] == ManifestNoStage ? i : recorded.generic_of[i]);
+	}
+	std::ranges::sort(generic);
+	generic.erase(std::unique(generic.begin(), generic.end()), generic.end());
+	std::vector<GenericFit>  fits(generic.size());
+	std::atomic<size_t>      next {0};
+	std::vector<std::thread> workers;
+	for (uint32_t t = 0; t < std::max(threads, 1u); ++t) {
+		workers.emplace_back([&] {
+			for (size_t n = next++; n < generic.size(); n = next++) fits[n] = TranslateGeneric(recorded.all.modules[generic[n]], code);
+		});
+	}
+	for (auto& worker: workers) worker.join();
+	std::map<std::string, std::set<uint64_t>> programs;
+	std::map<std::string, uint32_t>           modules;
+	std::vector<std::string>                  listed;
+	for (const auto index: exact) {
+		const auto& module = recorded.all.modules[index];
+		const bool  prepared = recorded.generic_of[index] != ManifestNoStage;
+		const auto  found    = std::ranges::lower_bound(generic, prepared ? recorded.generic_of[index] : index) - generic.begin();
+		const auto& fit      = fits[static_cast<size_t>(found)];
+		std::string verdict  = !fit.refusal.empty() ? "generic-refused:" + fit.refusal
+		                                            : RecipeUnbound(fit.plan, fit.shape, module.specialization);
+		if (!prepared) verdict = "no-gg " + verdict;
+		if (verdict.empty()) verdict = "fits";
+		if (module.runtime_samplers) verdict = "rs " + verdict;
+		if (module.runtime_buffers) verdict = "rb " + verdict;
+		programs[verdict].insert(module.ProgramHash());
+		++modules[verdict];
+		if (listed.size() < list)
+			listed.push_back(fmt::format("  {:016x} {}: {}\n    exact   {}\n    generic {}",
+			                             static_cast<unsigned long long>(module.ProgramHash()), module.stage == ShaderType::Pixel ? "ps" : module.stage == ShaderType::Mesh ? "ms" : "vs", verdict,
+			                             ImagesText(module.specialization), ImagesText(fit.shape)));
+	}
+	std::printf("recipe fit of %zu exact graphics modules (%zu generic forms translated)\n", exact.size(),
+	            generic.size());
+	for (const auto& [verdict, count]: modules)
+		std::printf("  %-40s modules %4u programs %4zu\n", verdict.c_str(), count, programs[verdict].size());
+	for (const auto& line: listed) std::printf("%s\n", line.c_str());
+	return 0;
+}
+
 int RunEffectsCoverage(int argc, char** argv) {
 	if (argc < 4) {
 		std::fprintf(stderr, "usage: kyty_graphics_bench --effects-coverage CODE RECORDED.kpm [--source NAME=FILE.kpm]... "
-		                     "[--threads N] [--no-translate] [--static-depth-clip] [--list N]\n");
+		                     "[--threads N] [--no-translate] [--static-depth-clip] [--list N] [--recipe-fit]\n");
 		return 2;
 	}
 	std::vector<std::pair<std::string, std::string>> sources;
@@ -453,6 +635,7 @@ int RunEffectsCoverage(int argc, char** argv) {
 	bool                                             translate = true;
 	bool                                             dynamic_clip = true;
 	size_t                                           list      = 0;
+	bool                                             fit       = false;
 	for (int i = 4; i < argc; ++i) {
 		const std::string_view arg = argv[i];
 		if (arg == "--source" && i + 1 < argc) {
@@ -464,6 +647,8 @@ int RunEffectsCoverage(int argc, char** argv) {
 			threads = static_cast<uint32_t>(std::stoul(argv[++i]));
 		} else if (arg == "--no-translate") {
 			translate = false;
+		} else if (arg == "--recipe-fit") {
+			fit = true;
 		} else if (arg == "--static-depth-clip") {
 			dynamic_clip = false;
 		} else if (arg == "--list" && i + 1 < argc) {
@@ -483,6 +668,7 @@ int RunEffectsCoverage(int argc, char** argv) {
 	Source                        recorded;
 	std::vector<ManifestPipeline> recorded_pipelines;
 	if (!LoadSource("recorded", argv[3], recorded, &recorded_pipelines)) return 3;
+	if (fit) return RecipeFit(recorded, code, threads, list);
 
 	std::vector<int8_t>      accepted(recorded.all.modules.size(), 1);
 	std::vector<std::string> refusal(recorded.all.modules.size());

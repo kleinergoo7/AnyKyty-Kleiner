@@ -291,9 +291,9 @@ bool HeapWords(const Candidates& dispatch, uint32_t root, uint32_t count, uint64
 	       flat[mapping + 2u] == static_cast<uint32_t>(slots >> 32u);
 }
 
-IR::ResourcePlan StoragePlan(const IR::DescriptorValue& texture, bool atomic) {
+IR::ResourcePlan StoragePlan(const IR::DescriptorValue& texture, bool atomic, ShaderType stage = ShaderType::Compute) {
 	IR::ResourcePlan plan;
-	plan.stage                      = ShaderType::Compute;
+	plan.stage                      = stage;
 	plan.resource_tracking_complete = true;
 	plan.srt_plan_complete          = true;
 	auto& source                    = plan.descriptor_sources.emplace_back();
@@ -434,6 +434,38 @@ void StorageImagesByData() {
 	          other.specialization.images[0].indirect_mapping_offset != IR::RuntimeImageBank &&
 	          other.snapshot.images[0].dwords[0] != 0u,
 	      "an atomic image of another format takes the exact path and stays bound");
+}
+
+void GraphicsAtomicsByData() {
+	std::vector<Candidates> results;
+	for (const auto& [format, arm]: {std::pair {Prospero::BufferFormat::k32UInt, 0u}, std::pair {Prospero::BufferFormat::k8UInt, 1u}}) {
+		const auto                 plan = StoragePlan(StorageTexture(format), true, ShaderType::Pixel);
+		IR::ResourceSpecialization shape;
+		const bool                 shaped = IR::GenericGraphicsShape(plan, shape) && shape.images.size() == 2u;
+		Check(shaped && shape.images[0].conversion_format == Prospero::BufferFormat::kInvalid &&
+		          shape.images[1].conversion_format == Prospero::BufferFormat::k8UInt &&
+		          shape.images[1].numeric_class == Prospero::TextureNumericClass::Uint && shape.images[1].indirect_root == 0u &&
+		          shape.images[1].indirect_mapping_offset == IR::RuntimeImageBank,
+		      "graphics atomic: the generic form has an R32 arm and an 8-bit arm chosen by the bank word");
+		if (!shaped) return;
+		auto& result = results.emplace_back();
+		result.ok    = IR::MaterializeGenericGraphics(plan, {}, result.snapshot, result.specialization, shape);
+		const auto& banks = result.snapshot.graphics_image_banks;
+		const auto  name  = std::string("graphics atomic of format ") + std::to_string(static_cast<uint32_t>(format));
+		Check(result.ok && result.snapshot.images.size() == 2u && !banks.empty() && (banks[0] & IR::ImageBankArmMask) == arm,
+		      name + ": the generic module binds it and the bank word names arm " + std::to_string(arm));
+		if (!result.ok || result.snapshot.images.size() != 2u) continue;
+		for (uint32_t view = 0; view < 2u; ++view)
+			Check((result.snapshot.images[view].dwords[0] != 0u) == (view == arm), name + ": only the chosen arm is bound");
+	}
+	Check(results.size() == 2u && results[0].ok && results[1].ok && results[0].specialization == results[1].specialization,
+	      "graphics atomic: R32 and 8-bit atomic images share one generic variant");
+	const auto                 other = StoragePlan(StorageTexture(Prospero::BufferFormat::k16UInt), true, ShaderType::Pixel);
+	IR::ResourceSpecialization shape;
+	Candidates                 refused;
+	Check(IR::GenericGraphicsShape(other, shape) &&
+	          !IR::MaterializeGenericGraphics(other, {}, refused.snapshot, refused.specialization, shape),
+	      "graphics atomic: a 16-bit atomic image has no arm and takes the exact path");
 }
 
 void CandidateOrder(const Plan& program) {
@@ -1176,6 +1208,7 @@ void RemovedBufferFieldsDoNotChangeTheCode() {
 
 int main() {
 	GenericGraphics();
+	GraphicsAtomicsByData();
 	const auto program = Translate();
 	const auto slot    = SourceSlot(program.plan);
 	Check(slot != UINT32_MAX, "the source buffer is planned");

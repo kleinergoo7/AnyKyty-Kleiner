@@ -3107,7 +3107,23 @@ static ResourceSpecialization::Image GraphicsAtomicArm(const ImageResource& imag
 	return arm;
 }
 
-static bool FillGraphicsAtomicImage(const ResourcePlan& program, uint32_t index, ResourceSnapshot& snapshot) {
+static ResourceSpecialization::Image GraphicsNarrowAtomicArm(const ImageResource& image, uint32_t index) {
+	auto arm              = GraphicsAtomicArm(image, index);
+	arm.conversion_format = Prospero::BufferFormat::k8UInt;
+	return arm;
+}
+
+static uint32_t GraphicsNarrowAtomicView(const ResourcePlan& program, uint32_t index,
+                                         const ResourceSpecialization& specialization) {
+	if (program.info.images[index].atomic64) return UINT32_MAX;
+	for (size_t view = program.info.images.size(); view < specialization.images.size(); ++view) {
+		if (specialization.images[view].indirect_root == index) return static_cast<uint32_t>(view);
+	}
+	return UINT32_MAX;
+}
+
+static bool FillGraphicsAtomicImage(const ResourcePlan& program, uint32_t index, ResourceSnapshot& snapshot,
+                                    const ResourceSpecialization& specialization) {
 	const auto& image = program.info.images[index];
 	if (snapshot.graphics_image_banks.size() <= index) snapshot.graphics_image_banks.resize(index + 1u, 0u);
 	snapshot.graphics_image_banks[index] = ShaderImageIdentitySwizzle << ImageBankSwizzleShift;
@@ -3116,13 +3132,15 @@ static bool FillGraphicsAtomicImage(const ResourcePlan& program, uint32_t index,
 	    !WalkedDescriptor(program, image.source, value) || NullImageDescriptor(value) || !ValidImageDescriptor(value))
 		return false;
 	const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
-	if (!Prospero::IsSupportedAtomicImageFormat(format, image.atomic64) ||
-	    (!image.atomic64 && format == Prospero::BufferFormat::k8UInt) || Prospero::IsFmaskTextureFormat(format) ||
-	    ImageConversionFormat(format) != Prospero::BufferFormat::kInvalid || DescriptorIsCube(value) ||
-	    DescriptorDimension(value, image.dimension) != image.dimension ||
+	const bool narrow = !image.atomic64 && format == Prospero::BufferFormat::k8UInt;
+	const auto view   = narrow ? GraphicsNarrowAtomicView(program, index, specialization) : index;
+	if ((!narrow && !Prospero::IsSupportedAtomicImageFormat(format, image.atomic64)) || view == UINT32_MAX ||
+	    Prospero::IsFmaskTextureFormat(format) || ImageConversionFormat(format) != Prospero::BufferFormat::kInvalid ||
+	    DescriptorIsCube(value) || DescriptorDimension(value, image.dimension) != image.dimension ||
 	    CanonicalStorageSwizzle(DescriptorImageSwizzle(value), format) != ShaderImageIdentitySwizzle)
 		return false;
-	snapshot.images[index] = value;
+	snapshot.images[view] = value;
+	snapshot.graphics_image_banks[index] |= narrow ? 1u : 0u;
 	return true;
 }
 
@@ -3260,7 +3278,10 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 			continue;
 		}
 		if (shape.images[i].indirect_mapping_offset == RuntimeImageBank) {
-			if (plan.info.images[i].atomic) continue;
+			if (plan.info.images[i].atomic) {
+				if (!plan.info.images[i].atomic64) shape.images.push_back(GraphicsNarrowAtomicArm(plan.info.images[i], i));
+				continue;
+			}
 			const auto kinds = BankKinds(plan.info.images[i]);
 			for (size_t arm = 1; arm < kinds.size(); ++arm) {
 				auto child                    = BankArm(plan.info.images[i], kinds[arm]);
@@ -4045,6 +4066,11 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			MarkFixedImage(i);
 			specialization.images[i] = GraphicsAtomicArm(program.info.images[i], i);
 			snapshot.images[i]       = {.dword_count = 8u};
+			if (!program.info.images[i].atomic64) {
+				MarkFixedImage(specialization.images.size());
+				specialization.images.push_back(GraphicsNarrowAtomicArm(program.info.images[i], i));
+				snapshot.images.push_back({.dword_count = 8u});
+			}
 			continue;
 		}
 		const auto& image = program.info.images[i];
@@ -4188,7 +4214,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			return false;
 		}
 		if (banked[i] == 2u) {
-			if (!FillGraphicsAtomicImage(program, i, snapshot)) return GraphicsImageExact(program, i);
+			if (!FillGraphicsAtomicImage(program, i, snapshot, specialization)) return GraphicsImageExact(program, i);
 			continue;
 		}
 		if (banked[i] != 0u && graphics && !GraphicsBankViewable(program, i)) return GraphicsImageExact(program, i);

@@ -3,7 +3,9 @@
 #include "graphics/shader/shaderCompiler.h"
 
 #include <spirv-tools/libspirv.hpp>
+#include <spirv/unified1/spirv.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -130,11 +132,25 @@ void CheckStage(ShaderType type, std::span<const uint32_t> code, uint64_t hash, 
 		Check(arm.indirect_root == 0u && arm.heap == root.heap && arm.indirect_mapping_offset == root.indirect_mapping_offset,
 		      label + ": every arm belongs to the root image");
 	}
+	if (stage.plan.info.images[0].atomic && stage.shape.images.size() == 2u)
+		Check(root.conversion_format == Prospero::BufferFormat::kInvalid &&
+		          stage.shape.images[1].conversion_format == Prospero::BufferFormat::k8UInt &&
+		          stage.shape.images[1].numeric_class == Prospero::TextureNumericClass::Uint,
+		      label + ": the atomic image has an R32 arm and an 8-bit arm");
 	Check(!stage.spirv.empty(), label + ": the generic module compiles");
 	if (stage.spirv.empty()) return;
 	bool       valid    = false;
 	const auto messages = Validate(stage.spirv, valid);
 	Check(valid, label + ": the module validates with the uniform buffer standard and scalar block layouts: " + messages);
+	if (stage.plan.info.images[0].atomic) {
+		const auto has = [&](spv::Op op) {
+			for (size_t at = 5; at < stage.spirv.size(); at += std::max<uint32_t>(stage.spirv[at] >> 16u, 1u))
+				if ((stage.spirv[at] & 0xffffu) == static_cast<uint32_t>(op)) return true;
+			return false;
+		};
+		Check(has(spv::OpSwitch) && has(spv::OpImageTexelPointer) && has(spv::OpImageRead) && has(spv::OpImageWrite),
+		      label + ": the module switches on the bank word between the R32 atomic and the 8-bit read-modify-write");
+	}
 	std::printf("%s: %s: %zu arms, generic module of %zu words\n", g_name, name, arms, stage.spirv.size());
 }
 
@@ -147,7 +163,7 @@ int main() {
 		CheckStage(ShaderType::Pixel, ComparePixel, 0xd1a2u, "pixel depth compare", false, 1u);
 		CheckStage(ShaderType::Vertex, SampleVertex, 0xd1a3u, "vertex sample", false, 3u);
 		CheckStage(ShaderType::Pixel, StorePixel, 0xd1a4u, "pixel storage", true, 1u);
-		CheckStage(ShaderType::Pixel, AtomicPixel, 0xd1a5u, "pixel atomic", true, 0u);
+		CheckStage(ShaderType::Pixel, AtomicPixel, 0xd1a5u, "pixel atomic", true, 1u);
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}
