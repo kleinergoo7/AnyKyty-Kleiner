@@ -26,8 +26,9 @@ constexpr const char* Name         = "kyty_shim_atomic_divergent_barrier";
 constexpr uint32_t    WaveSize     = 64u;
 constexpr uint32_t    Threads      = 128u;
 constexpr uint32_t    Workgroups   = 64u;
-constexpr uint32_t    OutputDwords = 128u;
+constexpr uint32_t    OutputDwords = 192u;
 constexpr uint32_t    ScratchIndex = 64u;
+constexpr uint32_t    CopyIndex    = 128u;
 constexpr uint32_t    RawBufWord3  = 0x30014000u | 0xfacu;
 
 void Require(bool condition, const std::string& message) {
@@ -80,13 +81,19 @@ enum class AtomicKind {
 	LdsOr,
 	LdsSubwordWrite,
 	BufferOr,
+	LastBlock,
 };
+
+uint32_t ThreadsOf(AtomicKind kind) {
+	return kind == AtomicKind::LastBlock ? WaveSize : Threads;
+}
 
 const char* AtomicKindName(AtomicKind kind) {
 	switch (kind) {
 		case AtomicKind::LdsOr: return "lds_or";
 		case AtomicKind::LdsSubwordWrite: return "lds_subword_write";
 		case AtomicKind::BufferOr: return "buffer_or";
+		case AtomicKind::LastBlock: return "last_block";
 	}
 	return "unknown";
 }
@@ -155,7 +162,15 @@ struct ShaderBuilder {
 	}
 };
 
+std::vector<uint32_t> BuildLastBlockCompute() {
+	return {0xbe850380u, 0xbe86047eu, 0x7da40080u, 0xbf88000fu, 0x7e020204u, 0x4a040281u, 0x34060282u, 0xe0701000u,
+	        0x80000203u, 0xbbfd0000u, 0x7e080281u, 0xe0c84100u, 0x80000400u, 0xbf8c3f70u, 0xe1c40000u, 0x00000000u,
+	        0xe1c80000u, 0x00000000u, 0x7e0a0504u, 0xbefe0406u, 0xbf06bf05u, 0xbf840008u, 0x7da800c0u, 0xbf880006u,
+	        0x34060082u, 0xe0305000u, 0x80000503u, 0xbf8c3f70u, 0xe0701200u, 0x80000503u, 0xbf810000u};
+}
+
 std::vector<uint32_t> BuildSymmetricDivergentCompute(AtomicKind kind) {
+	if (kind == AtomicKind::LastBlock) return BuildLastBlockCompute();
 	ShaderBuilder b;
 	const auto    emit_atomic = [&](uint32_t lds_offset) {
 		switch (kind) {
@@ -173,6 +188,7 @@ std::vector<uint32_t> BuildSymmetricDivergentCompute(AtomicKind kind) {
 				b.VMovImm(2u, 1u);
 				b.BufferAtomicOrOffset(2u, ScratchIndex * sizeof(uint32_t));
 				break;
+			case AtomicKind::LastBlock: break;
 		}
 	};
 
@@ -240,7 +256,7 @@ CompiledCase CompileComputeCase(AtomicKind kind, uint32_t host_subgroup_size,
 
 	ShaderComputeInputInfo compute {};
 	compute.lds_size_dwords    = 64u;
-	compute.threads_num[0]     = Threads;
+	compute.threads_num[0]     = ThreadsOf(kind);
 	compute.threads_num[1]     = 1u;
 	compute.threads_num[2]     = 1u;
 	compute.wave_size          = WaveSize;
@@ -372,6 +388,82 @@ AtomicSpirvStats InspectSpirv(const std::vector<uint32_t>& words) {
 	return stats;
 }
 
+struct FenceOrder {
+	uint32_t device_atomics         = 0;
+	uint32_t ordered_device_atomics = 0;
+	uint32_t release_before         = 0;
+	uint32_t acquire_after          = 0;
+	uint32_t acquire_release_fences = 0;
+};
+
+FenceOrder InspectFences(const std::vector<uint32_t>& words) {
+	std::unordered_map<uint32_t, uint32_t> pointer_storage;
+	std::unordered_map<uint32_t, uint32_t> value_type;
+	std::unordered_map<uint32_t, uint32_t> u32_constants;
+	uint32_t                               u32_type = 0;
+	struct Fence {
+		size_t   at;
+		uint32_t scope;
+		uint32_t semantics;
+	};
+	std::vector<Fence>  fences;
+	std::vector<size_t> atomics;
+	FenceOrder          order {};
+	const auto          constant = [&](uint32_t id) {
+		const auto it = u32_constants.find(id);
+		return it == u32_constants.end() ? UINT32_MAX : it->second;
+	};
+	for (size_t at = 5; at < words.size();) {
+		const uint32_t count  = words[at] >> 16u;
+		const auto     opcode = static_cast<spv::Op>(words[at] & 0xffffu);
+		if (count == 0 || at + count > words.size()) break;
+		const auto word = [&](uint32_t index) { return words[at + index]; };
+		if (opcode == spv::OpTypeInt && count == 4 && word(2) == 32u && word(3) == 0u) {
+			u32_type = word(1);
+		} else if (opcode == spv::OpConstant && count == 4 && word(1) == u32_type) {
+			u32_constants[word(2)] = word(3);
+		} else if (opcode == spv::OpTypePointer && count == 4) {
+			pointer_storage[word(1)] = word(2);
+		} else if ((opcode == spv::OpVariable || opcode == spv::OpAccessChain ||
+		            opcode == spv::OpInBoundsAccessChain) &&
+		           count >= 4) {
+			value_type[word(2)] = word(1);
+		} else if (opcode == spv::OpMemoryBarrier && count == 3) {
+			fences.push_back({at, constant(word(1)), constant(word(2))});
+		} else if (opcode == spv::OpControlBarrier && count == 4) {
+			fences.push_back({at, constant(word(2)), constant(word(3))});
+		} else if (opcode == spv::OpAtomicIAdd && count == 7) {
+			const auto type    = value_type.find(word(3));
+			const auto storage = type == value_type.end() ? pointer_storage.end() : pointer_storage.find(type->second);
+			if (storage != pointer_storage.end() && storage->second == spv::StorageClassStorageBuffer &&
+			    constant(word(4)) == spv::ScopeDevice) {
+				order.device_atomics++;
+				if (constant(word(5)) == spv::MemorySemanticsMaskNone) atomics.push_back(at);
+			}
+		}
+		at += count;
+	}
+	const auto device_fence = [](const Fence& fence, uint32_t ordering) {
+		return fence.scope == spv::ScopeDevice && (fence.semantics & spv::MemorySemanticsUniformMemoryMask) != 0u &&
+		       (fence.semantics & (ordering | spv::MemorySemanticsAcquireReleaseMask)) != 0u;
+	};
+	for (const auto& fence: fences) {
+		order.acquire_release_fences += (fence.semantics & spv::MemorySemanticsAcquireReleaseMask) != 0u ? 1u : 0u;
+	}
+	for (const auto atomic: atomics) {
+		const bool release = std::ranges::any_of(fences, [&](const Fence& fence) {
+			return fence.at < atomic && device_fence(fence, spv::MemorySemanticsReleaseMask);
+		});
+		const bool acquire = std::ranges::any_of(fences, [&](const Fence& fence) {
+			return fence.at > atomic && device_fence(fence, spv::MemorySemanticsAcquireMask);
+		});
+		order.release_before += release ? 1u : 0u;
+		order.acquire_after += acquire ? 1u : 0u;
+		order.ordered_device_atomics += release && acquire ? 1u : 0u;
+	}
+	return order;
+}
+
 uint32_t CountAmdIsaBarriers(std::string_view text) {
 	uint32_t count = 0;
 	size_t   pos   = 0;
@@ -435,6 +527,16 @@ void VerifyCodegen() {
 		        "buffer_atomic_or must use MemorySemanticsMaskNone without OpMemoryBarrier (none=" +
 		            std::to_string(buf_or.buffer_atomic_none) + " bad=" +
 		            std::to_string(buf_or.buffer_atomic_bad) + ")");
+
+		const auto last = InspectFences(CompileComputeCase(AtomicKind::LastBlock, subgroup, descriptor, 0x7004ull).spirv);
+		Require(last.device_atomics != 0u && last.ordered_device_atomics == last.device_atomics,
+		        "the guest release and acquire around buffer_atomic_add must reach the SPIR-V as device fences "
+		        "around a relaxed atomic (atomics=" +
+		            std::to_string(last.device_atomics) + " release=" + std::to_string(last.release_before) +
+		            " acquire=" + std::to_string(last.acquire_after) + ")");
+		Require(last.acquire_release_fences == 0u,
+		        "buffer_atomic_add must not add its own acquire-release fence (fences=" +
+		            std::to_string(last.acquire_release_fences) + ")");
 	}
 }
 
@@ -649,10 +751,11 @@ int RunGpu() {
 	const auto descriptor =
 	    BufferDescriptor(host_backing.data(), static_cast<uint32_t>(host_backing.size() * sizeof(uint32_t)));
 
-	const std::array<AtomicKind, 3> cases {
+	const std::array<AtomicKind, 4> cases {
 	    AtomicKind::LdsOr,
 	    AtomicKind::LdsSubwordWrite,
 	    AtomicKind::BufferOr,
+	    AtomicKind::LastBlock,
 	};
 	uint64_t hash = 0x7100ull;
 	for (const AtomicKind kind: cases) {
@@ -672,7 +775,7 @@ int RunGpu() {
 		}
 		shader_data[layout.MemorySizeDword()] = static_cast<uint32_t>(gpu_buffer.bytes);
 		if (layout.dispatch_thread_dword != Recompiler::IR::PushData::NoStart) {
-			shader_data[layout.dispatch_thread_dword]      = Threads * Workgroups;
+			shader_data[layout.dispatch_thread_dword]      = ThreadsOf(kind) * Workgroups;
 			shader_data[layout.dispatch_thread_dword + 1u] = 1u;
 			shader_data[layout.dispatch_thread_dword + 2u] = 1u;
 		}
@@ -769,14 +872,25 @@ int RunGpu() {
 		Checked(queue.waitIdle(), "queue waitIdle");
 
 		const auto* out     = static_cast<const uint32_t*>(gpu_buffer.mapped);
+		if (kind == AtomicKind::LastBlock) {
+			Require(out[ScratchIndex] == Workgroups, label + ": the counter holds " + std::to_string(out[ScratchIndex]) +
+			                                             " after " + std::to_string(Workgroups) + " workgroups");
+			uint32_t missing = 0;
+			for (uint32_t wg = 0; wg < Workgroups; ++wg) {
+				if (out[wg] != wg + 1u || out[CopyIndex + wg] != wg + 1u) missing++;
+			}
+			Require(missing == 0u, label + ": the last workgroup missed " + std::to_string(missing) + "/" +
+			                           std::to_string(Workgroups) + " released words (first copy=" +
+			                           std::to_string(out[CopyIndex]) + ")");
+		}
 		uint32_t    desyncs = 0;
-		for (uint32_t wg = 0; wg < Workgroups; ++wg) {
+		for (uint32_t wg = 0; wg < Workgroups && kind != AtomicKind::LastBlock; ++wg) {
 			if (out[wg] != 2u) desyncs++;
 		}
 		Require(desyncs == 0u, label + ": workgroup barrier desync in " + std::to_string(desyncs) + "/" +
 		                           std::to_string(Workgroups) + " workgroups (first=" + std::to_string(out[0]) +
 		                           ", expected=2, amd_s_barrier=" + std::to_string(amd_barriers) + ")");
-		if (check_amd_isa) {
+		if (check_amd_isa && kind != AtomicKind::LastBlock) {
 			Require(amd_barriers == 2u, label + ": expected 2 s_barrier instructions in AMD ISA, got " +
 			                                std::to_string(amd_barriers));
 		}
@@ -796,8 +910,8 @@ int RunGpu() {
 	device.destroyCommandPool(command_pool);
 	device.destroy();
 	instance.destroy();
-	std::printf("%s_gpu: ok, subgroup=%u amd_shader_info=%s cases=3 workgroups=%u on %s\n", Name, host_subgroup,
-	            check_amd_isa ? "on" : "off", Workgroups, gpu_name.c_str());
+	std::printf("%s_gpu: ok, subgroup=%u amd_shader_info=%s cases=%zu workgroups=%u on %s\n", Name, host_subgroup,
+	            check_amd_isa ? "on" : "off", cases.size(), Workgroups, gpu_name.c_str());
 	return 0;
 }
 
