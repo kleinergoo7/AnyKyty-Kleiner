@@ -462,6 +462,7 @@ int RunEffectsCoverage(int argc, char** argv) {
 			return 2;
 		}
 	}
+	IR::ConfigureRecompiler();
 	SetDynamicDepthClip(dynamic_clip);
 	Code code;
 	if (!ReadCode(argv[2], code)) {

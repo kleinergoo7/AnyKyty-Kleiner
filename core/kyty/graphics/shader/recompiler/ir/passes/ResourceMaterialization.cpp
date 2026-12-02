@@ -4977,6 +4977,10 @@ void SetComputeIndirectFloors(size_t keys, size_t images) {
 	g_stable_indirect_layouts.store(true, std::memory_order_relaxed);
 }
 
+void ConfigureRecompiler() {
+	SetComputeIndirectFloors(256u, 8u);
+}
+
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization) {
 	return ResourceSpecializationFits(program.info, specialization);
 }

@@ -438,6 +438,7 @@ int RunPrepareCoverage(int argc, char** argv) {
 		else if (arg == "--list") list = true;
 		else return 2;
 	}
+	IR::ConfigureRecompiler();
 	const auto read = [](const char* path) {
 		std::ifstream        in(path, std::ios::binary);
 		std::vector<uint8_t> bytes {std::istreambuf_iterator<char>(in), {}};

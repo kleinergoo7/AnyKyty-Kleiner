@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/presentation/window.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
 
@@ -128,6 +129,7 @@ int main(int argc, char** argv) {
 	}
 	Common::InitializeThreads();
 	KytyShim::StartRuntime();
+	ShaderRecompiler::IR::ConfigureRecompiler();
 	GraphicContext graphics;
 	std::string error;
 	if (!CreateHeadlessVulkan(graphics, nullptr, error) || !graphics.pipeline_library_enabled || !graphics.pipeline_cache_lookup_enabled) {

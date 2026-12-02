@@ -222,7 +222,7 @@ void SelfSizedStores() {
 
 int main() {
 	Common::SoftExitScope soft;
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	BoundRows();
 	RuntimeRows();
 	SelfSizedStores();

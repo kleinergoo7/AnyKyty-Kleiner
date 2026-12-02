@@ -241,7 +241,7 @@ void SamplerTableRead() {
 
 int main() {
 	Common::SoftExitScope soft;
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	ConstantRead();
 	TableRead();
 	SamplerTableRead();

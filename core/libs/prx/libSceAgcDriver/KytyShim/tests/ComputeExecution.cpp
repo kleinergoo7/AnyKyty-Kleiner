@@ -2898,7 +2898,7 @@ void RuntimeImageTables(const Gpu& gpu) {
 	Require(ComputeTableOnHeap(plan, first_user), "run-time image tables: a compute table reads the image heap");
 	plan.stage = ShaderType::Pixel;
 	Recompiler::IR::SetRuntimeImageTableLimit(TableLimit);
-	Recompiler::IR::SetComputeIndirectFloors(256, 8);
+	Recompiler::IR::ConfigureRecompiler();
 	RefusingImageHeap                      heap;
 	const Recompiler::IR::SrtRuntime       first {.user_data = first_user, .read_specialization_memory = ReadHostMemory,
 	                                              .image_heap = &heap};
@@ -3467,7 +3467,7 @@ void RuntimeImageTablesCost(const Gpu& gpu, uint32_t entries, uint32_t samples, 
 	Require(ComputeTableOnHeap(plan, first_user), "table cost: a compute table reads the image heap");
 	plan.stage = ShaderType::Pixel;
 	Recompiler::IR::SetRuntimeImageTableLimit(TableCostLimit);
-	Recompiler::IR::SetComputeIndirectFloors(256, 8);
+	Recompiler::IR::ConfigureRecompiler();
 	RefusingImageHeap                      heap;
 	const Recompiler::IR::SrtRuntime       first {.user_data = first_user, .read_specialization_memory = ReadHostMemory,
 	                                              .image_heap = &heap};

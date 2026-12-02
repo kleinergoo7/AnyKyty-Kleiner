@@ -76,6 +76,7 @@ bool DecodeResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 bool LoadResourcePlan(std::span<const uint8_t> bytes, ResourcePlan& plan);
 
 void SetComputeIndirectFloors(size_t keys, size_t images);
+void ConfigureRecompiler();
 void     SetRuntimeImageTableLimit(uint32_t descriptors);
 uint32_t RuntimeImageTableLimit();
 void NormalizeComputeTableMappings(ResourceSpecialization& shape, ResourceSnapshot* snapshot = nullptr);

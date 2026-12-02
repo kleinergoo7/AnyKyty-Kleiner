@@ -342,6 +342,7 @@ bool ParseShaderHash(std::string_view input, uint64_t& hash) {
 }
 
 int main(int argc, char** argv) {
+	Recompiler::IR::ConfigureRecompiler();
 	Settings settings;
 	std::vector<std::pair<const char*, Settings>> files;
 	const char* cachePath = nullptr;

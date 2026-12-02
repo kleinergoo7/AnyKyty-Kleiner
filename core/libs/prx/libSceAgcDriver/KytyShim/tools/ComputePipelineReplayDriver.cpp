@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include <cinttypes>
 #include <cstdio>
@@ -65,6 +66,7 @@ int ReplayComputePipeline(const std::filesystem::path& store, uint64_t moduleId,
 
     Common::SoftExitScope softExit;
     KytyShim::StartRuntime();
+    ShaderRecompiler::IR::ConfigureRecompiler();
     ReplayResources resources;
     auto& graphics = resources.graphics;
     std::string error;

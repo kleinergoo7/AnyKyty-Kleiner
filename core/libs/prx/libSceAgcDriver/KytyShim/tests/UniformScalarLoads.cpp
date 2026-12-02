@@ -683,7 +683,7 @@ void DeferredWalkerWarmer() {
 
 int main() {
 	Common::SoftExitScope soft;
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	RuntimeOffsetDescriptors(RecordIndex::UserData);
 	RuntimeOffsetDescriptors(RecordIndex::IndependentAlignment);
 	RuntimeOffsetDescriptors(RecordIndex::FirstLane);

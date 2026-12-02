@@ -1164,7 +1164,7 @@ void CheckRuntimeTableLayout(GraphicContext& graphics, uint64_t address) {
 	indirect.table_mask   = 0x7fu;
 	indirect.table_offset = 0;
 	translated.program.descriptor_sources = plan.descriptor_sources;
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	RefusingHeap                     heap;
 	const IR::SrtRuntime             runtime {.user_data = user, .read_specialization_memory = ReadRuntimeTable, .image_heap = &heap};
 	IR::ResourceSnapshot             snapshot;

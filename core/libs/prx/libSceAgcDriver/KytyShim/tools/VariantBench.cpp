@@ -2361,7 +2361,7 @@ int SelfTest(uint32_t threads) {
 		std::fprintf(stderr, "FAILED: %s\n", what.c_str());
 		++failures;
 	};
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	IR::SetSrtWalkerGuestMemory({.page = WalkerPage, .read = WalkerRead});
 	ShaderComputeInputInfo info {};
 	info.wave_size          = 64;
@@ -2528,7 +2528,6 @@ int main(int argc, char** argv) {
 	}
 	if (argc >= 2 && std::string_view(argv[1]) == "--prepare-coverage") return RunPrepareCoverage(argc, argv);
 	if (argc >= 2 && std::string_view(argv[1]) == "--census") {
-		IR::SetComputeIndirectFloors(256, 8);
 		IR::SetSrtWalkerGuestMemory({.page = WalkerPage, .read = WalkerRead});
 		return RunKeyCensus(argc, argv);
 	}
@@ -2594,7 +2593,7 @@ int main(int argc, char** argv) {
 		else if (arg == "--max-unbenched" && i + 1 < argc) max_unbenched = std::stoi(argv[++i]);
 		else if (arg == "--gate-scenario" && i + 1 < argc) gate_scenario = std::min<uint32_t>(std::stoul(argv[++i]), 2u);
 	}
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	IR::SetSrtWalkerGuestMemory({.page = WalkerPage, .read = WalkerRead});
 	const auto manifest_bytes = ReadAll(argv[1]);
 	const auto code           = ReadStore(ReadAll(argv[2]));

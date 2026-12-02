@@ -26,7 +26,7 @@ int PrepareComputeRecipe(const char* signatures) {
 	if (std::fread(code.data(), sizeof(uint32_t), code.size(), stdin) != code.size() ||
 	    std::fgetc(stdin) != EOF || XXH3_64bits(code.data(), code.size() * sizeof(uint32_t)) != input.hash) return 64;
 
-	ShaderRecompiler::IR::SetComputeIndirectFloors(256, 8);
+	ShaderRecompiler::IR::ConfigureRecompiler();
 	ComputeHeader header {.rsrc1 = input.rsrc1, .rsrc2 = input.rsrc2, .modifier = input.modifier, .scratch = input.scratch};
 	std::ranges::copy(input.threads, header.threads);
 	std::vector<ManifestModule> recorded;

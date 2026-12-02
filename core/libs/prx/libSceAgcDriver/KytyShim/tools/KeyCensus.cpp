@@ -378,6 +378,7 @@ int RunKeyCensus(int argc, char** argv) {
 		                     "[--prepared KPM|@LIST]... [--programs LIST] [--dump TSV] [--static-depth-clip] [--strides] KPM|@LIST...\n");
 		return 2;
 	}
+	IR::ConfigureRecompiler();
 	IR::SetRuntimeImageTableLimit(262144u);
 	SetDynamicDepthClip(dynamic_clip);
 	Census census;

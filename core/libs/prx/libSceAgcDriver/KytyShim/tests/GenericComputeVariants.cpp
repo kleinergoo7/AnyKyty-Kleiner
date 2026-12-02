@@ -785,7 +785,7 @@ int main() {
 	CheckPipelineInputFingerprints();
 	const char* setting = std::getenv("KYTY_GENERIC_COMPUTE_VARIANT");
 	const bool  on      = setting == nullptr || std::strcmp(setting, "0") != 0;
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	if (!MapGuest()) {
 		std::fprintf(stderr, "FAILED: the guest region could not be mapped\n");
 		return 1;

@@ -1459,7 +1459,7 @@ void WindowContext::CreateVulkan() {
 	}
 
 	graphic_ctx.StartMemoryMinutes();
-	ShaderRecompiler::IR::SetComputeIndirectFloors(256, 8);
+	ShaderRecompiler::IR::ConfigureRecompiler();
 	render_context = std::make_unique<RenderContext>(graphic_ctx);
 	LibKernel::Memory::InstallGpuResources(render_context.get());
 	presenter = std::make_unique<Presenter>(*this);

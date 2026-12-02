@@ -394,7 +394,7 @@ int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_byt
 	                              .rt_oracle = settings.rt_oracle};
 	Config::Load(config);
 	Log::Initialize();
-	IR::SetComputeIndirectFloors(256, 8);
+	IR::ConfigureRecompiler();
 	IR::SetRuntimeImageTableLimit(settings.table_limit);
 	Translator translator {code, host, settings};
 	for (auto& recipe: recorded.modules) {
