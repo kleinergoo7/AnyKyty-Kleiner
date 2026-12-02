@@ -174,6 +174,7 @@ std::atomic<uint32_t> g_runtime_image_table_limit {0};
 std::atomic<bool> g_host_r8_srgb_views {true};
 std::atomic<bool> g_host_r8g8_srgb_views {true};
 thread_local std::vector<uint32_t> t_exact_heap_images;
+thread_local bool t_fixed_form_overflow = false;
 
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
@@ -1318,7 +1319,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const auto selected_keys = byte_keys ? std::span<const uint32_t>(byte_offsets)
 	                                    : std::span<const uint32_t>(keys);
 	const auto key_count = sources.empty() ? selected_keys.size() : sources.size();
-	if (fixed_keys != 0u && key_count > fixed_keys) return false;
+	if (fixed_keys != 0u && key_count > fixed_keys) {
+		t_fixed_form_overflow = true;
+		return false;
+	}
 	const bool stable_layout = g_stable_indirect_layouts.load(std::memory_order_relaxed);
 	const auto key_capacity  = fixed_keys != 0u ? size_t {fixed_keys} : !stable_layout ? key_count : std::max<size_t>(
 	    program.stage == ShaderType::Compute ? g_compute_indirect_keys.load(std::memory_order_relaxed)
@@ -1358,7 +1362,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	}
 	if (fixed_keys != 0u) {
 		const auto children = descriptors.size() - children_begin;
-		if (children > fixed_children) return false;
+		if (children > fixed_children) {
+			t_fixed_form_overflow = true;
+			return false;
+		}
 		auto child          = root_resource;
 		child.indirect_root = resource_index;
 		for (auto padded = children; padded < fixed_children; ++padded) {
@@ -3789,9 +3796,14 @@ DescriptorValue RuntimeSamplerCandidate(const SamplerResource& sampler) {
 }
 
 thread_local bool t_indirect_sampler_failure = false;
+thread_local bool t_generic_sampler_failure  = false;
 
 bool IndirectSamplerMaterializationFailed() {
 	return t_indirect_sampler_failure;
+}
+
+bool GenericSamplerMaterializationFailed() {
+	return t_generic_sampler_failure;
 }
 
 struct FixedCandidates {
@@ -3881,6 +3893,8 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
                                      [[maybe_unused]] bool prefer_heap_tables) {
 	t_indirect_buffer_failure = false;
 	t_indirect_sampler_failure = false;
+	t_generic_sampler_failure  = false;
+	t_fixed_form_overflow      = false;
 	t_record_blocks.clear();
 	t_fixed_images.clear();
 	const SlotViews slot_views(program.stage == ShaderType::Compute ? views : std::span<const ResourceSpecialization::Image> {});
@@ -4248,6 +4262,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				        program, source, i, 4u, 4u, observed, snapshot, snapshot.samplers,
 				        specialization.samplers,
 				        [](DescriptorValue&) { return true; }, fixed.keys, fixed.children)) {
+					t_generic_sampler_failure = fixed_layout != nullptr && !t_fixed_form_overflow;
 					if (fixed.keys != 0u) return false;
 					t_indirect_sampler_failure = true;
 					return resource_failed("sampler", i, source, snapshot.samplers.size());

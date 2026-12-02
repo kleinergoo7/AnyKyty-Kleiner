@@ -51,6 +51,8 @@ constexpr std::string_view BuildLine = "[kyty-variant] build stage=";
 constexpr std::string_view PipelineLine = "[kyty-startup] runtime_pipeline";
 constexpr std::string_view FirstDraw = "[kyty-startup] first_draw";
 constexpr std::string_view RefusedLine = "[kyty-startup] generic_refused";
+constexpr std::string_view TranslateLine = "[kyty-gpl] translate ";
+constexpr std::string_view LinkedRoute = "route=linked fs=ready pr=ready";
 
 constexpr std::array<std::uint32_t, 16> VertexWords{
     0x7e000d05, 0x080200f4, 0x10020300, 0x100202f4, 0x060202f3, 0x060400f3, 0x10040500, 0x060404f3,
@@ -296,6 +298,15 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
     return result;
 }
 
+bool onlyLinkedPipelines(const std::string& log, std::size_t from) {
+    for (auto at = log.find(PipelineLine, from); at != std::string::npos; at = log.find(PipelineLine, at + 1)) {
+        const auto end = log.find('\n', at);
+        if (log.substr(at, end == std::string::npos ? std::string::npos : end - at).find(LinkedRoute) == std::string::npos)
+            return false;
+    }
+    return true;
+}
+
 void printTail(const std::string& log) {
     constexpr std::size_t TailBytes = 4000;
     std::cerr << (log.size() > TailBytes ? log.substr(log.size() - TailBytes) : log) << '\n';
@@ -339,6 +350,16 @@ int selectedSampler(const std::filesystem::path& tool, const std::filesystem::pa
                 served.log.find(PipelineLine) == std::string::npos,
             "the generic pipeline must draw a new selection without building a stage or a pipeline", served);
     const Keys long_records{{0u, 1u}, {0u, 0u}, true, true};
+    const auto sister = replay(tool, root, name, "sister", long_records, true);
+    require(sister.completed && sister.frame == control.frame,
+            "the gg+rs sister prepared from the code must draw a selection beyond the candidate limit", sister);
+    const auto sister_draw = sister.log.find(FirstDraw);
+    require(sister_draw != std::string::npos && sister.log.find(TranslateLine, sister_draw) == std::string::npos &&
+                sister.log.find(BuildLine, sister_draw) == std::string::npos,
+            "the gg+rs sister must serve a sampler the generic form cannot bind without translating or building a stage",
+            sister);
+    require(onlyLinkedPipelines(sister.log, sister_draw),
+            "the generic vertex stage and the gg+rs sister must draw with a pipeline linked from ready libraries", sister);
     const auto runtime_seed = replay(tool, root, "runtime-sampler", "seed", long_records, false);
     const auto runtime_manifest = root / "runtime-sampler" / "_PipelineCache" / manifest.filename();
     require(runtime_seed.completed && runtime_seed.frame == control.frame &&
@@ -347,7 +368,7 @@ int selectedSampler(const std::filesystem::path& tool, const std::filesystem::pa
             "a selector beyond the candidate limit must draw through the runtime sampler recipe", runtime_seed);
     const auto runtime = replay(tool, root, "runtime-sampler", "prepared", long_records, true);
     require(runtime.completed && runtime.frame == control.frame &&
-                runtime.log.find("[kyty-gpl] translate ") == std::string::npos,
+                runtime.log.find(TranslateLine) == std::string::npos,
             "an existing runtime sampler recipe must serve a failed candidate lookup without translating the ordinary program", runtime);
     const Keys short_records{{0u, 1u}, {0u, 0u}, false, true};
     const auto ordinary = replay(tool, root, "runtime-sampler", "ordinary", short_records, true);

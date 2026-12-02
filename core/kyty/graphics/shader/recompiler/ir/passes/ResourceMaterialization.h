@@ -87,6 +87,7 @@ bool HasIndirectBuffers(const ResourcePlan& program);
 bool HasIndirectSamplers(const ResourcePlan& program);
 bool IndirectBufferMaterializationFailed();
 bool IndirectSamplerMaterializationFailed();
+bool GenericSamplerMaterializationFailed();
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime& runtime,

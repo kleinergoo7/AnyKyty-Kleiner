@@ -1862,11 +1862,30 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					return module;
 				}
 #if defined(ANYPS5_KYTY)
-				if (module != nullptr && m_generic_unbound_logged.insert(params.hash).second) {
-					PipelineCacheLog("[kyty-gpl] generic unbound 0x{:016x}: {}", params.hash,
-					                 ShaderRecompiler::IR::TakeGenericGraphicsRefusal());
+				if (module != nullptr) {
+					const auto refusal = ShaderRecompiler::IR::TakeGenericGraphicsRefusal();
+					const auto unbound = [&]() KYTY_REQUIRES(m_program_lock) {
+						if (m_generic_unbound_logged.insert(params.hash).second) {
+							PipelineCacheLog("[kyty-gpl] generic unbound 0x{:016x}: {}", params.hash, refusal);
+						}
+						NoteGenericServe(GenericServe::Unbound, params.hash);
+					};
+					if (ShaderRecompiler::IR::GenericSamplerMaterializationFailed() &&
+					    ShaderRecompiler::IR::HasIndirectSamplers(program.resource_plan)) {
+						auto       sampler_key = WithRuntimeSamplers(m_lookup_key);
+						const auto exact       = m_program_cache.find(sampler_key);
+						const auto sister      = FindGenericGraphicsProgram(m_program_cache, sampler_key);
+						if ((sister != m_program_cache.end() && sister->second.GenericModule(push_data_cursor) != nullptr) ||
+						    (exact != m_program_cache.end() && !exact->second.modules.empty())) {
+							const auto* served = GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic);
+							if (served == nullptr || !served->info.bindings.generic_graphics) unbound();
+							return served;
+						}
+					}
+					unbound();
+				} else {
+					NoteGenericServe(GenericServe::NoModule, params.hash);
 				}
-				NoteGenericServe(module != nullptr ? GenericServe::Unbound : GenericServe::NoModule, params.hash);
 			} else {
 				NoteGenericServe(GenericServe::NoModule, params.hash);
 #endif
@@ -1997,6 +2016,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #endif
 		}
 		if (failed) {
+#if defined(ANYPS5_KYTY)
+			if (const auto* sister = serve_sampler_form()) return sister;
+#endif
 			skip_failure(cached.resource_plan);
 			if (retry_runtime_buffers) return GetRuntimeBufferProgram(params, input_info, push_data_cursor, prefer_generic);
 			return retry_runtime_samplers ? GetRuntimeSamplerProgram(params, input_info, push_data_cursor, prefer_generic) : nullptr;

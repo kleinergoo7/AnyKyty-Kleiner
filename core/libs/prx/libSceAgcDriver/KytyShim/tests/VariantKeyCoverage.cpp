@@ -1105,6 +1105,65 @@ void ComputeSelectionWordsMatchRunTime() {
 	g_words.clear();
 }
 
+void GenericSamplerFailure() {
+	constexpr uint64_t SamplerTable = 0x200f00000ull;
+	constexpr uint64_t SamplerKeys  = 0x200f10000ull;
+	constexpr uint32_t Entries      = 32u;
+	const auto         plan_for     = [](uint32_t keys) {
+		IR::ResourcePlan plan;
+		plan.stage                      = ShaderType::Pixel;
+		plan.resource_tracking_complete = true;
+		plan.srt_plan_complete          = true;
+		plan.descriptor_sources.push_back(Immediate(MakeSharp(SamplerTable, Entries, 3u, 16u)));
+		IR::DescriptorSource                     chosen;
+		IR::DescriptorSource::IndirectDescriptor table;
+		table.table_maximum        = Entries - 1u;
+		table.table_source         = 0u;
+		table.table_offset         = 0u;
+		table.table_stride         = 16u;
+		table.table_scalar         = false;
+		table.selector             = IR::DescriptorSource::IndirectDescriptor::SelectorRead {.source = 2u, .stride = 4u};
+		chosen.dword_count         = 4u;
+		chosen.indirect_descriptor = table;
+		plan.descriptor_sources.push_back(std::move(chosen));
+		plan.descriptor_sources.push_back(Immediate(MakeSharp(SamplerKeys, keys, 3u, 4u)));
+		plan.info.samplers.emplace_back().source = 1u;
+		plan.selector_groups.assign(plan.descriptor_sources.size(), UINT32_MAX);
+		plan.selector_groups[1] = 0u;
+		plan.selector_keys.resize(1u);
+		IR::CompileSrtWalker(plan);
+		return plan;
+	};
+	const auto bind = [](const IR::ResourcePlan& plan, IR::SrtMemoryReader read) {
+		IR::ResourceSpecialization generic;
+		if (!IR::GenericGraphicsShape(plan, generic)) return false;
+		IR::SrtRuntime runtime;
+		runtime.read_specialization_memory = read;
+		IR::ResourceSnapshot       snapshot;
+		IR::ResourceSpecialization live;
+		return IR::MaterializeGenericGraphics(plan, runtime, snapshot, live, generic);
+	};
+	g_words.clear();
+	for (uint32_t entry = 0; entry < Entries; ++entry) {
+		Poke(SamplerTable + entry * 16u, SamplerElement(entry));
+		const std::array<uint32_t, 1> key {entry};
+		Poke(SamplerKeys + entry * 4u, key);
+	}
+	const auto few = plan_for(4u);
+	IR::ResourceSpecialization shape;
+	Check(IR::HasIndirectSamplers(few) && IR::GenericGraphicsShape(few, shape) && shape.samplers.size() == 16u,
+	      "generic sampler failure: a sampler chosen in a table gets the fixed form of 16 views");
+	Check(bind(few, ReadWords) && !IR::GenericSamplerMaterializationFailed(),
+	      "generic sampler failure: four chosen samplers bind the fixed form");
+	const auto unreadable = [](void*, uint64_t, std::span<uint32_t>) { return false; };
+	Check(!bind(few, unreadable) && IR::GenericSamplerMaterializationFailed(),
+	      "generic sampler failure: a sampler table the generic form cannot read is a sampler failure");
+	const auto many = plan_for(17u);
+	Check(!bind(many, ReadWords) && !IR::GenericSamplerMaterializationFailed(),
+	      "generic sampler failure: 17 distinct samplers overflow the fixed form, which the exact form serves");
+	g_words.clear();
+}
+
 void GenericSamplerForm() {
 	ManifestModule sister {.stage            = ShaderType::Pixel,
 	                       .code_hash        = CodeHash,
@@ -2435,6 +2494,7 @@ int main() {
 	ComputeSelectionMatchesRunTime();
 	PaddingMatchesRunTime();
 	ComputeSelectionWordsMatchRunTime();
+	GenericSamplerFailure();
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
