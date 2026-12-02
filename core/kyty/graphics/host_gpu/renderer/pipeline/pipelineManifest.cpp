@@ -4271,8 +4271,11 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			};
 			if (!state.available.wait(lock, stop, [&] {
 				    if (state.admission_closed) return true;
-				    translate   = false;
-				    compile_job = state.NextWantedCompile();
+				    translate    = false;
+				    module_job   = state.module_jobs.end();
+				    pipeline_job = state.pipeline_jobs.end();
+				    restore_job  = m_restore_jobs.end();
+				    compile_job  = state.NextWantedCompile();
 				    if (compile_job) return true;
 				    if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
 					    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
