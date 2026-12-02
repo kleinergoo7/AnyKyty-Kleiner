@@ -2193,16 +2193,28 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	if ((IsPromotedR8(requested) || IsPromotedR8(cached.info)) && speculative) {
 		return {.rejected = true};
 	}
-	if (IsR8AtomicAlias(requested, cached.info)) {
-		if (!SameR8GuestLayout(requested, cached.info) || cached.depth_id || merged_id) {
-			EXIT("TextureCache: unsupported R8 atomic image alias at 0x%016" PRIx64 "\n",
-			     requested.data.address);
-		}
-		return {ExpandImage(requested, cached_id, desc.Allocation())};
-	}
 	if (IsPromotedR8(requested) || IsPromotedR8(cached.info)) {
-		EXIT("TextureCache: unsupported overlapping R8 atomic image at 0x%016" PRIx64 "\n",
-		     requested.data.address);
+		auto*      merged = merged_id ? &m_slot_images[merged_id] : nullptr;
+		const bool held   = cached.binding.is_bound || cached.binding.is_target || cached.depth_id ||
+		                  (merged != nullptr && (merged->binding.is_bound || merged->binding.is_target));
+		if (!held && !merged_id && IsR8AtomicAlias(requested, cached.info) &&
+		    SameR8GuestLayout(requested, cached.info)) {
+			return {ExpandImage(requested, cached_id, desc.Allocation())};
+		}
+		const bool publishable = (!cached.SafeToDownload() || CanDownload(cached)) &&
+		                         (merged == nullptr || !merged->SafeToDownload() || CanDownload(*merged));
+		if (held || !publishable) {
+			static std::atomic_bool reported {false};
+			if (!reported.exchange(true, std::memory_order_relaxed)) {
+				LOGF("TextureCache: an image on the bytes of an 8-bit atomic image held in 32-bit texels "
+				     "(0x%016" PRIx64 ") is bound as a null image: %s\n",
+				     requested.data.address,
+				     held ? "the other image is bound by the same command" : "the other image cannot be written back");
+			}
+			return {.rejected = true, .incompatible = true};
+		}
+		BcAlias::Resolve(*this, cached_id, merged_id);
+		return {merged_id};
 	}
 	const bool raw_view = binding == BindingType::Texture && !requested.IsBlock() &&
 	                      requested.type == cached.info.type &&
@@ -2823,7 +2835,13 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			EXIT("TextureCache: failed to read color metadata backing\n");
 		}
 		if (promoted_r8_dcc && code == 0xff && !UncompressedColorCodes(run(slice), mip_size, bytes)) {
-			EXIT("TextureCache: unsupported promoted R8 DCC metadata code\n");
+			static std::atomic_bool reported {false};
+			if (!reported.exchange(true, std::memory_order_relaxed)) {
+				LOGF("TextureCache: the DCC metadata of an 8-bit atomic image (0x%016" PRIx64
+				     ") holds codes that are neither one clear code nor uncompressed: its texels are read as "
+				     "uncompressed, as for other formats\n",
+				     desc.info.data.address);
+			}
 		}
 		return code;
 	};
@@ -3966,6 +3984,9 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 						(void)refuse(RunReport::NullImageCause::BoundDepthTarget);
 						return NullForBoundDepth(desc, m_slot_images[candidate]);
 					}
+					if (overlap.incompatible) {
+						return refuse(RunReport::NullImageCause::IncompatibleView);
+					}
 					if (depth_source != nullptr) {
 						*depth_source = overlap.depth_source;
 					}
@@ -4105,6 +4126,7 @@ bool TextureCache::QueueRefresh(ImageId id) {
 	}
 	const auto binding = UploadBinding(image);
 	if (image.info.samples > 1 || binding == BindingType::DepthTarget || image.IsPartiallyCpuDirty() ||
+	    IsPromotedR8(image.info) ||
 	    (!image.info.IsTiled() && image.info.GetColorTransform() != ColorTransform::None) ||
 	    (!image.IsBufferModified() && image.write_count == 0 && IsTargetImage(image) && WasDiscardedTarget(image))) {
 		InitializeImage(id);

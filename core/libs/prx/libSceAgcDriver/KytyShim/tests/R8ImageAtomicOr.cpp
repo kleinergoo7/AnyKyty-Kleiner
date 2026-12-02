@@ -366,6 +366,51 @@ void CheckCompressedAtomicResult(GraphicContext& graphics, RenderContext& render
 	        "the compressed R8 sampled alias lost the atomic result");
 }
 
+void CheckForeignViewRoundTrip(GraphicContext& graphics, RenderContext& renderer, CommandProcessor& processor,
+                               uint64_t code, uint64_t image_address, uint64_t output_address) {
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers = renderer.GetBufferCache();
+	auto& textures = renderer.GetTextureCache();
+	const auto promoted_id = textures.FindImageFromRange(image_address, Page);
+	Require(static_cast<bool>(promoted_id) && IsPromotedR8(textures.GetImage(promoted_id).info),
+	        "the foreign-view fixture does not start from a promoted R8 image");
+	TextureCache::ImageDesc unorm {.info = ImageDescription(image_address, vk::Format::eR8Unorm)};
+	unorm.info.guest_format = Prospero::BufferFormat::k8UNorm;
+	unorm.view_info.format = vk::Format::eR8Unorm;
+	ImageId unorm_id;
+	{
+		const Common::SoftExitScope soft;
+		try {
+			unorm_id = textures.FindImage(unorm, true);
+		} catch (const Common::SoftExitError&) {
+			Require(false, "an R8_UNORM view over a promoted R8 image exits");
+		}
+	}
+	Require(static_cast<bool>(unorm_id) && unorm_id != promoted_id &&
+	        textures.GetImage(unorm_id).info.pixel_format == vk::Format::eR8Unorm &&
+	        static_cast<bool>(textures.FindTexture(unorm_id, unorm)),
+	        "the R8_UNORM view over a promoted R8 image did not get its own image");
+	Require(textures.FindImageFromRange(image_address, Page) == unorm_id,
+	        "the promoted R8 image still holds the bytes of the R8_UNORM view");
+	const auto unorm_pixels = ReadPixels<uint8_t>(graphics, scheduler, textures.GetImage(unorm_id));
+	Require(unorm_pixels == UpdatedPixels,
+	        "the R8_UNORM view did not see the atomic result written back by the promoted image");
+	Dispatch(processor, code, image_address, output_address);
+	Complete(scheduler);
+	std::array<uint32_t, 2> old_values {};
+	buffers.ReadMemory(output_address, sizeof(old_values));
+	Require(Libs::LibKernel::Memory::TryReadBacking(output_address, old_values.data(), sizeof(old_values)) &&
+	            old_values == std::array<uint32_t, 2> {UpdatedPixels[1], UpdatedPixels[2]},
+	        "the atomics after an R8_UNORM view did not read the texels it held");
+	const auto again_id = textures.FindImageFromRange(image_address, Page);
+	Require(static_cast<bool>(again_id) && IsPromotedR8(textures.GetImage(again_id).info),
+	        "the atomic bind after an R8_UNORM view did not promote the image again");
+	const auto pixels = ReadPixels<uint32_t>(graphics, scheduler, textures.GetImage(again_id));
+	for (uint32_t x = 0; x < UpdatedPixels.size(); ++x) {
+		Require(pixels[x] == UpdatedPixels[x], "the atomics after an R8_UNORM view changed a texel");
+	}
+}
+
 void CheckOddByteConversion(GraphicContext& graphics, RenderContext& renderer) {
 	auto& scheduler = renderer.GetCommandScheduler();
 	auto& buffers = renderer.GetBufferCache();
@@ -568,17 +613,23 @@ void Probe(GraphicContext& graphics) {
 		uint8_t mixed = 0x20;
 		Require(Libs::LibKernel::Memory::TryWriteBacking(metadata_e + 1, &mixed, 1),
 		        "could not write mixed R8 DCC metadata");
-		bool rejected = false;
+		ImageId mixed_id;
 		{
 			const Common::SoftExitScope soft;
 			try {
-				(void)textures.FindImage(candidate, true);
-			} catch (const Common::SoftExitError& error) {
-				rejected = std::string_view {error.what()}.find(
-				               "unsupported promoted R8 DCC metadata code") != std::string_view::npos;
+				mixed_id = textures.FindImage(candidate, true);
+			} catch (const Common::SoftExitError&) {
+				Require(false, "mixed R8 DCC metadata exits");
 			}
 		}
-		Require(rejected, "mixed R8 DCC metadata was not rejected");
+		Require(static_cast<bool>(mixed_id) && IsPromotedR8(textures.GetImage(mixed_id).info),
+		        "mixed R8 DCC metadata did not give a promoted image");
+		const auto mixed_pixels = ReadPixels<uint32_t>(graphics, scheduler, textures.GetImage(mixed_id));
+		for (uint32_t x = 0; x < InitialPixels.size(); ++x) {
+			Require(mixed_pixels[x] == InitialPixels[x],
+			        "mixed R8 DCC metadata was not read as uncompressed texels, as for other formats");
+		}
+		CheckForeignViewRoundTrip(graphics, renderer, processor, code, image_b, output + 32);
 		CheckOddByteConversion(graphics, renderer);
 		CheckLinearExactEnd(graphics, renderer, output + Page / 2);
 	}

@@ -432,7 +432,8 @@ private:
 		int32_t layer = -1;
 		bool rejected = false;
 		ImageId depth_source;
-		bool    bound_depth = false;
+		bool    bound_depth  = false;
+		bool    incompatible = false;
 	};
 
 	struct WriteBack;
