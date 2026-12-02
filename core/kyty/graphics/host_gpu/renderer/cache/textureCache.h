@@ -651,6 +651,7 @@ private:
 	void                      TrackImageDownload(ImageId id, Image& image) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,
 	                                      bool exact_format);
+	[[nodiscard]] static bool PromotedR8Serves(const ImageInfo& promoted, const ImageInfo& requested);
 	[[nodiscard]] static BindingType UploadBinding(const Image& image);
 
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, const ImageDesc& desc,

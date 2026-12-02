@@ -1381,6 +1381,10 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		                        : descriptor.Format();
 		desc.view_info.format = SampledViewFormat(m_context.GetGraphics(), format, pixel_format,
 		                                          resource.skip_degamma);
+		if (IsPromotedR8(image->info) && !IsPromotedR8(desc.info) &&
+		    PromotedR8ViewFormat(desc.view_info.format) != vk::Format::eUndefined) {
+			desc.view_info = PromotedR8SampledView(desc.view_info);
+		}
 		if (table_candidate && !IsSupportedSampledColorView(image->info.pixel_format,
 		                                                    desc.view_info.format,
 		                                                    descriptor.DstSelXYZW())) {
