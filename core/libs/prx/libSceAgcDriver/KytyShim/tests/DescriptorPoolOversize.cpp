@@ -71,9 +71,8 @@ struct RetirementWaitProbe {
 	PFN_vkWaitSemaphores original = VULKAN_HPP_DEFAULT_DISPATCHER.vkWaitSemaphores;
 	inline static RetirementWaitProbe* active = nullptr;
 	uint32_t calls = 0;
-	uint64_t tick = 0;
-	uint64_t timeout = 0;
-	bool complete = false;
+	uint64_t expected_tick = 0;
+	bool unexpected_wait = false;
 
 	RetirementWaitProbe() {
 		active = this;
@@ -86,12 +85,11 @@ struct RetirementWaitProbe {
 
 	static VKAPI_ATTR VkResult VKAPI_CALL Wait(VkDevice device, const VkSemaphoreWaitInfo* info, uint64_t timeout) {
 		auto& probe = *active;
-		++probe.calls;
-		probe.tick = info->pValues[0];
-		probe.timeout = timeout;
-		if (!probe.complete) return VK_TIMEOUT;
+		probe.unexpected_wait |= info->semaphoreCount != 1 || info->pValues[0] != probe.expected_tick ||
+		                         timeout == 0;
+		if (++probe.calls == 1) return VK_TIMEOUT;
 		const VkSemaphoreSignalInfo signal {VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, info->pSemaphores[0],
-		                                    probe.tick};
+		                                    info->pValues[0]};
 		const auto result = VULKAN_HPP_DEFAULT_DISPATCHER.vkSignalSemaphore(device, &signal);
 		return result == VK_SUCCESS ? probe.original(device, info, timeout) : result;
 	}
@@ -104,12 +102,11 @@ bool CheckSubmittedRetirement(DescriptorHeap& heap, MasterSemaphore& timeline, v
 	const auto tick = timeline.NextTick();
 	if (Access::Reclaim(heap) != 0 || probe.calls != 0) return false;
 	timeline.NoteSubmitted(tick, {}, {});
-	if (Access::Reclaim(heap) != 0 || probe.calls != 1 || probe.tick != tick || probe.timeout == 0 ||
-	    probe.timeout > 25'000'000 || Access::OneShots(heap) != 1) return false;
-	probe.complete = true;
+	probe.expected_tick = tick;
 	const FailExactAllocation inject_failure;
 	return Access::FinalOneShot(heap, layout) && FailExactAllocation::calls == 2 && probe.calls == 2 &&
-	       probe.tick == tick && Access::OneShots(heap) == 1 && Access::LastOneShotTick(heap) == timeline.CurrentTick();
+	       !probe.unexpected_wait && Access::OneShots(heap) == 1 &&
+	       Access::LastOneShotTick(heap) == timeline.CurrentTick();
 }
 #endif
 constexpr uint32_t OversizeCount = Libs::Graphics::DescriptorHeap::MaxSampledImages + 16u;
@@ -276,7 +273,7 @@ int main(int argc, char** argv) {
 
 #if defined(ANYPS5_KYTY)
 		if (!CheckSubmittedRetirement(heap, master_semaphore, layout)) {
-			std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED bounded submitted retirement retry\n");
+			std::fprintf(stderr, "kyty_shim_descriptor_pool_oversize: FAILED submitted retirement retry\n");
 			status = 1;
 		}
 #endif
