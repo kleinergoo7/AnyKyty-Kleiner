@@ -5,6 +5,7 @@
 #include "common/frameProfile.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -19,6 +20,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +80,13 @@ struct ImageHeapTestAccess {
 
 	static size_t Pending(const ImageHeap& heap) { return heap.m_pending.size(); }
 	static size_t Occupied(const ImageHeap& heap) { return heap.m_elements.size() - heap.m_free.size(); }
+	static uint64_t Resolves(const ImageHeap& heap) { return heap.m_cost_total.resolves + heap.m_cost.resolves; }
+	static uint64_t Deferred(const ImageHeap& heap) { return heap.m_cost_total.deferred + heap.m_cost.deferred; }
+	static uint64_t Declines(const ImageHeap& heap) {
+		uint64_t count = 0;
+		for (const auto declines: heap.m_declines) count += declines;
+		return count;
+	}
 	static size_t TableSlotsFree(const ImageHeap& heap) {
 		const auto limit = TableLimit(heap);
 		return limit - std::min(limit, Occupied(heap));
@@ -1057,6 +1066,231 @@ void CheckHeapProfileDedup(GraphicContext& graphics, uint64_t address, uint64_t 
 	scheduler.Finish();
 	graphics.device.destroyPipelineLayout(layout.value);
 	renderer.UnmapMemory(address, bytes);
+}
+
+void CheckHeapDispatchBarriers(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	auto&      buffers  = renderer.GetBufferCache();
+	const auto finish   = [&](vk::PipelineLayout layout) {
+		scheduler.Finish();
+		if (layout) graphics.device.destroyPipelineLayout(layout);
+		renderer.UnmapMemory(address, bytes);
+	};
+	constexpr size_t   Images     = 8;
+	constexpr uint32_t Dispatches = 64;
+	const auto         base       = (address + 0xffffu) & ~uint64_t {0xffffu};
+	if (base + Images * 0x20000u > address + bytes) {
+		Check(false, "dispatch barriers: the guest mapping holds the DCC images");
+		finish(nullptr);
+		return;
+	}
+	std::array<IR::DescriptorValue, Images> values {};
+	std::array<uint8_t, 4096>               codes {};
+	for (size_t i = 0; i < Images; ++i) {
+		const auto data     = base + i * 0x20000u;
+		const auto metadata = data + 0x10000u;
+		values[i]           = HeapTexture(data);
+		values[i].dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		values[i].dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+		values[i].dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+		Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+		buffers.InvalidateMemory(metadata, codes.size());
+	}
+	IR::ImageResource root;
+	root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "dispatch barriers: empty descriptor set layout");
+		finish(nullptr);
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "dispatch barriers: pipeline layout");
+		finish(nullptr);
+		return;
+	}
+	const auto dispatch = [&] {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		return admitted;
+	};
+	Check(dispatch(), "dispatch barriers: the heap admits the DCC images a dispatch reads");
+	std::array<ImageId, Images> images {};
+	bool                        bound = true;
+	for (size_t i = 0; i < Images; ++i) {
+		images[i] = ImageHeapTestAccess::BoundImage(heap, values[i]);
+		bound     = bound && static_cast<bool>(images[i]);
+	}
+	Check(bound, "dispatch barriers: every DCC image binds through the heap");
+	if (!bound) {
+		finish(layout.value);
+		return;
+	}
+	const auto write = [&] {
+		for (const auto id: images) {
+			auto& image = textures.GetImage(id);
+			image.MarkGpuModified();
+			(void)image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+			                        vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+		}
+	};
+	const auto run = [&](uint32_t dispatches, uint64_t& barriers, uint64_t& resolves) {
+		const auto barriers_before = CommandRecorder::RecordedBarriers();
+		const auto resolves_before = ImageHeapTestAccess::Resolves(heap);
+		bool       admitted        = true;
+		for (uint32_t i = 0; i < dispatches; ++i) {
+			write();
+			admitted = dispatch() && admitted;
+		}
+		barriers = CommandRecorder::RecordedBarriers() - barriers_before;
+		resolves = ImageHeapTestAccess::Resolves(heap) - resolves_before;
+		return admitted;
+	};
+	uint64_t same_barriers = 0, same_resolves = 0;
+	Check(run(Dispatches, same_barriers, same_resolves), "dispatch barriers: every dispatch of the frame keeps its heap view");
+	std::array<uint8_t, 256> texels {};
+	texels.fill(0x5a);
+	Check(renderer.InvalidateMemoryForWrite(base, texels.size()), "dispatch barriers: the CPU write lands in mapped memory");
+	Libs::LibKernel::Memory::WriteBacking(base, texels.data(), texels.size());
+	const auto cpu_before = ImageHeapTestAccess::Resolves(heap);
+	Check(dispatch(), "dispatch barriers: the dispatch after a CPU write keeps its heap view");
+	const auto cpu_resolves = ImageHeapTestAccess::Resolves(heap) - cpu_before;
+	Check(cpu_resolves == 1u, "dispatch barriers: a CPU write to a DCC image is resolved in the frame it lands in");
+	heap.RunGarbageCollector();
+	uint64_t next_barriers = 0, next_resolves = 0;
+	Check(run(Dispatches, next_barriers, next_resolves), "dispatch barriers: every dispatch of the next frame keeps its heap view");
+	std::printf("%s: %u dispatches writing %zu DCC heap images: %" PRIu64 " barriers and %" PRIu64
+	            " resolutions in the frame that bound them, %" PRIu64 " barriers and %" PRIu64
+	            " resolutions in the next frame, %" PRIu64 " left for the next frame, %" PRIu64
+	            " resolutions after a CPU write\n",
+	            g_name, Dispatches, Images, same_barriers, same_resolves, next_barriers, next_resolves,
+	            ImageHeapTestAccess::Deferred(heap), cpu_resolves);
+	Check(same_resolves == 0u, "dispatch barriers: a DCC image is not resolved again in the frame that resolved it");
+	Check(next_resolves == Images, "dispatch barriers: each written DCC image is resolved again once in the next frame");
+	Check(same_barriers <= Dispatches * 2u && next_barriers <= Dispatches * 2u + Images * 4u,
+	      "dispatch barriers: the heap records a bounded number of barriers per dispatch, whatever the number of "
+	      "written DCC images");
+	bool kept = true;
+	for (size_t i = 0; i < Images; ++i) kept = kept && ImageHeapTestAccess::BoundImage(heap, values[i]) == images[i];
+	Check(kept, "dispatch barriers: the written DCC images keep their slots");
+	finish(layout.value);
+}
+
+void CheckHeapGlobalTable(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&              heap        = renderer.GetImageHeap();
+	auto&              buffers     = renderer.GetBufferCache();
+	constexpr uint32_t Entries     = 131072u;
+	constexpr uint64_t TableBytes  = uint64_t {Entries} * 32u;
+	const auto         table       = (address + TableBytes - 1u) & ~(TableBytes - 1u);
+	if (table + TableBytes > address + bytes) {
+		Check(false, "global table: the guest mapping holds the table");
+		scheduler.Finish();
+		renderer.UnmapMemory(address, bytes);
+		return;
+	}
+	if (ImageHeapTestAccess::TableLimit(heap) < Entries + 1u) {
+		std::printf("%s: a heap of %u slots cannot hold a table of %u textures on this device\n", g_name,
+		            heap.Capacity(), Entries);
+		Check(heap.Capacity() < ImageHeapSlots::HeapCapacity, "global table: only a device that limits the heap skips the table");
+		scheduler.Finish();
+		renderer.UnmapMemory(address, bytes);
+		return;
+	}
+	std::vector<uint32_t> words(size_t {Entries} * 8u);
+	for (uint32_t i = 0; i < Entries; ++i) {
+		const auto value = DedupTexture((uint64_t {1} << 36u) + (uint64_t {i} << 16u), Prospero::BufferFormat::k8_8_8_8UNorm);
+		std::memcpy(&words[size_t {i} * 8u], value.dwords.data(), sizeof(value.dwords));
+	}
+	Libs::LibKernel::Memory::WriteBacking(table, words.data(), TableBytes);
+	buffers.InvalidateMemory(table, TableBytes);
+	IR::ImageResource base_root;
+	base_root.dimension          = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	base_root.mip_mode           = IR::ImageMipMode::None;
+	base_root.sample_access_only = true;
+	auto access_root                   = base_root;
+	access_root.sample_access_only     = false;
+	access_root.unfiltered_access_only = true;
+	auto depth_root          = base_root;
+	depth_root.depth_compare = true;
+	auto mip_root     = base_root;
+	mip_root.mip_mode = IR::ImageMipMode::Dynamic;
+	const std::array<std::pair<const char*, IR::ImageResource>, 5> profiles {{
+	    {"sampled", IR::ImageTableHeapProfile(base_root, false)},
+	    {"unfiltered", IR::ImageTableHeapProfile(access_root, false)},
+	    {"sRGB without degamma", IR::ImageTableHeapProfile(base_root, true)},
+	    {"depth compare", IR::ImageTableHeapProfile(depth_root, false)},
+	    {"dynamic mips", IR::ImageTableHeapProfile(mip_root, false)},
+	}};
+	const auto occupied = ImageHeapTestAccess::Occupied(heap);
+	for (const auto& [name, profile]: profiles) {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		Check(heap.Acquire({.base = table, .size = TableBytes, .step = 32u, .count = Entries, .root = &profile, .table = true},
+		                   view),
+		      std::string("global table: the heap admits a table of 131072 textures read as ") + name);
+		Check(view.slot_count == TableBytes / 4u && ImageHeapTestAccess::Occupied(heap) == occupied + Entries,
+		      std::string("global table: the table read as ") + name + " shares the slots of the first one");
+	}
+	std::printf("%s: %u textures in one table take %zu of %u slots under %zu shader profiles\n", g_name, Entries,
+	            ImageHeapTestAccess::Occupied(heap) - occupied, heap.Capacity(), profiles.size());
+	Check(ImageHeapTestAccess::Declines(heap) == 0u, "global table: no heap view is refused");
+	scheduler.Finish();
+	renderer.UnmapMemory(address, bytes);
+}
+
+int HeapCost(bool global) {
+	g_name = global ? "kyty_shim_image_heap_global_table" : "kyty_shim_image_heap_dispatch_barriers";
+	Common::InitializeThreads();
+	Config::Initialize();
+	Config::Load(Config::ConfigOptions {});
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* unavailable = gpu.Initialize(true, true)) {
+		std::fprintf(stderr, "%s: %s\n", g_name, unavailable);
+		return std::getenv("ANYPS5_REQUIRE_VULKAN") ? 1 : 77;
+	}
+	if (!gpu.graphics.CreateAllocator()) return 1;
+	void*              guest = nullptr;
+	const uint64_t     bytes = global ? 0x1000000u : 0x400000u;
+	if (sceKernelMapFlexibleMemory(&guest, bytes, 3, 0) != 0 || guest == nullptr) {
+		Check(false, "map backing for the heap tables and textures");
+		return Finish();
+	}
+	const auto address = reinterpret_cast<uint64_t>(guest);
+	if (ClassifyGuestMapping(address, bytes) == GuestMappingSpace::CpuOnly) {
+		if (sceKernelMunmap(address, bytes) != 0) {
+			Check(false, "release the CPU-only guest allocation");
+			return Finish();
+		}
+		std::fprintf(stderr, "%s: guest allocation at %p lies outside the GPU address ranges\n", g_name, guest);
+		return 77;
+	}
+	if (global) {
+		CheckHeapGlobalTable(gpu.graphics, address, bytes);
+	} else {
+		CheckHeapDispatchBarriers(gpu.graphics, address, bytes);
+	}
+	Check(sceKernelMunmap(address, bytes) == 0, "unmap test backing");
+	return Finish();
 }
 
 int HeapReplay(bool discovery, bool verify = false) {
@@ -3285,6 +3519,8 @@ extern "C" int RunKytyDescriptorTablesTest(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "runtime-tables-incremental") == 0) return RuntimeTablesIncremental();
 	if (argc > 1 && std::strcmp(argv[1], "heap-discovery") == 0) return HeapReplay(true);
 	if (argc > 1 && std::strcmp(argv[1], "heap-discovery-checked") == 0) return HeapReplay(true, true);
+	if (argc > 1 && std::strcmp(argv[1], "heap-dispatch-barriers") == 0) return HeapCost(false);
+	if (argc > 1 && std::strcmp(argv[1], "heap-global-table") == 0) return HeapCost(true);
 	if (argc > 1 && std::strcmp(argv[1], "draw") == 0) return DrawTables();
 	if (argc > 1 && std::strcmp(argv[1], "copies") == 0) return CopiesSwitch();
 	if (argc > 1 && std::strcmp(argv[1], "bad") == 0) return BadSwitch();
