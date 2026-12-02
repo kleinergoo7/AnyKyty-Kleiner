@@ -597,12 +597,12 @@ void Generic(bool on) {
 	if (!floats.ok || !plain.ok || !mixed.ok) return;
 	Check(floats.specialization.images[0].indirect_root == 0u &&
 	          floats.specialization.images[0].indirect_search_iterations != 0u &&
-	          floats.specialization.images.size() == 8u,
-	      "two Float descriptors make a searched root with seven candidates");
+	          floats.specialization.images.size() == 16u,
+	      "two Float descriptors make a searched root with fifteen candidates");
 	Check(plain.specialization.images.size() == 1u &&
 	          plain.specialization.images[0].indirect_root == IR::ImageResource::NoIndirectImage,
 	      "one descriptor makes a plain root");
-	Check(mixed.specialization.images.size() == 8u &&
+	Check(mixed.specialization.images.size() == 16u &&
 	          mixed.specialization.images[1].numeric_class == Prospero::TextureNumericClass::Uint,
 	      "a Uint descriptor makes Uint candidates");
 	Check(!(plain.specialization == floats.specialization) && !(mixed.specialization == floats.specialization),
@@ -659,7 +659,7 @@ void Generic(bool on) {
 		return std::count_if(widened.images.begin() + 1, widened.images.end(),
 		                     [&](const auto& image) { return image.numeric_class == type; });
 	};
-	Check(count(Prospero::TextureNumericClass::Uint) == 15 && count(Prospero::TextureNumericClass::Float) == 7,
+	Check(count(Prospero::TextureNumericClass::Uint) == 31 && count(Prospero::TextureNumericClass::Float) == 15,
 	      "the widened shape holds the known Float candidates and room for twice the new Uint ones");
 	Check(widened.images[0].indirect_mapping_offset == floats.specialization.images[0].indirect_mapping_offset,
 	      "the widened table starts where the SRT ends");
