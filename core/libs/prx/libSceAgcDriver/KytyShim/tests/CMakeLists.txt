@@ -1147,6 +1147,9 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_recompiler_correlated_phi COMMAND kyty_shim_recompiler_robustness_tests correlated-phi)
     set_tests_properties(kyty_shim_recompiler_correlated_phi PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "correlated-phi: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_recompiler_uniform_image_query COMMAND kyty_shim_recompiler_robustness_tests uniform-image-query)
+    set_tests_properties(kyty_shim_recompiler_uniform_image_query PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "kyty_shim_recompiler_robustness: ok"
+            FAIL_REGULAR_EXPRESSION "terminate called|FAILED|spirv-val refuses")
 endif()
 
 add_test_executable(kyty_shim_compute_execution_tests ${CMAKE_CURRENT_SOURCE_DIR}/ComputeExecution.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)

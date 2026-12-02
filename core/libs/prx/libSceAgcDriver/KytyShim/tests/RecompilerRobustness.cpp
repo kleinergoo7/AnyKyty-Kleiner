@@ -1002,6 +1002,161 @@ bool CorrelatedPhi() {
 	return true;
 }
 
+bool UniformImageQuery() {
+	namespace Gfx        = KytyFuzz::Gfx;
+	namespace Recompiler = KytyFuzz::Recompiler;
+	namespace IR         = KytyFuzz::IR;
+	const auto compile = [](std::span<const uint32_t> words, bool runtime_sampler, bool subgroup_ballot,
+	                        uint32_t wave_size, uint32_t host_subgroup_size,
+	                        std::vector<uint32_t>& spirv) -> bool {
+		Common::SoftExitScope soft;
+		auto                  profile = KytyFuzz::Profile();
+		profile.subgroup_ballot       = subgroup_ballot;
+		const std::vector<uint32_t> user_data(16u, 0u);
+		Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = wave_size;
+		compute.host_subgroup_size = host_subgroup_size;
+		compute.threads_num[0]     = wave_size;
+		compute.threads_num[1]     = 1u;
+		compute.threads_num[2]     = 1u;
+		compute.thread_ids_num     = 2u;
+		compute.group_id[0] = compute.group_id[1] = compute.group_id[2] = true;
+		compute.workgroup_register = 16u;
+		Recompiler::CompileOptions options;
+		options.stage                       = KytyFuzz::ShaderType::Compute;
+		options.wave_size                   = wave_size;
+		options.shader_hash                 = 0x1234567812345678ull;
+		options.native_ray_tracing          = true;
+		options.runtime_sampler_descriptors = runtime_sampler;
+		options.profile                     = &profile;
+		options.user_data                   = user_data;
+		options.input_info.compute          = &compute;
+		const auto source     = Recompiler::PrepareShaderSource(words, options);
+		auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+		IR::ResourceSpecialization specialization;
+		specialization.buffers.resize(translated.program.info.buffers.size());
+		specialization.images.resize(translated.program.info.images.size());
+		specialization.samplers.resize(translated.program.info.samplers.size());
+		for (size_t k = 0; k < specialization.images.size(); ++k) {
+			specialization.images[k].numeric_class        = Gfx::Prospero::TextureNumericClass::Float;
+			specialization.images[k].dimension            = translated.program.info.images[k].dimension;
+			specialization.images[k].table                = 0u;
+			specialization.images[k].table_capacity       = 4u;
+			specialization.images[k].table_mapping_offset = 0u;
+			specialization.images[k].table_entry_mask     = 3u;
+		}
+		if (!IR::ResourceSpecializationFits(translated.program, specialization)) {
+			std::printf("uniform-image-query: FAILED specialization did not fit\n");
+			return false;
+		}
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		std::string validation;
+		if (compiled.spirv.empty() || !KytyFuzz::Valid(compiled.spirv, validation)) {
+			std::printf("uniform-image-query: FAILED invalid SPIR-V: %s\n", validation.c_str());
+			return false;
+		}
+		spirv = std::move(compiled.spirv);
+		return true;
+	};
+	const auto check_spirv = [](const std::vector<uint32_t>& spirv, bool expect_levels,
+	                            bool expect_sample, bool expect_waterfall) -> bool {
+		std::set<uint32_t>         nonuniform_ids;
+		std::map<uint32_t, uint32_t> load_pointer;
+		std::map<uint32_t, uint32_t> sampled_block;
+		uint32_t                   current_block       = 0u;
+		bool                       has_broadcast_first = false;
+		bool                       has_query_size_lod  = false;
+		bool                       has_query_levels    = false;
+		bool                       has_sample          = false;
+		for (size_t offset = 5u; offset < spirv.size();) {
+			const uint32_t count = spirv[offset] >> 16u;
+			if (count == 0u || count > spirv.size() - offset) return false;
+			const auto opcode = static_cast<spv::Op>(spirv[offset] & 0xffffu);
+			if (opcode == spv::OpDecorate && count >= 3u &&
+			    spirv[offset + 2u] == spv::DecorationNonUniform) {
+				nonuniform_ids.insert(spirv[offset + 1u]);
+			} else if (opcode == spv::OpLabel && count == 2u) {
+				current_block = spirv[offset + 1u];
+			} else if (opcode == spv::OpLoad && count >= 4u) {
+				load_pointer[spirv[offset + 2u]] = spirv[offset + 3u];
+			} else if (opcode == spv::OpGroupNonUniformBroadcastFirst) {
+				has_broadcast_first = true;
+			} else if (opcode == spv::OpImageQuerySizeLod && count >= 4u) {
+				has_query_size_lod = true;
+				const uint32_t image = spirv[offset + 3u];
+				const auto     ptr   = load_pointer.find(image);
+				if (expect_waterfall &&
+				    (nonuniform_ids.contains(image) ||
+				     (ptr != load_pointer.end() && nonuniform_ids.contains(ptr->second)))) {
+					std::printf("uniform-image-query: FAILED OpImageQuerySizeLod uses NonUniform image\n");
+					return false;
+				}
+			} else if (opcode == spv::OpImageQueryLevels && count >= 4u) {
+				has_query_levels = true;
+				const uint32_t image = spirv[offset + 3u];
+				const auto     ptr   = load_pointer.find(image);
+				if (expect_waterfall &&
+				    (nonuniform_ids.contains(image) ||
+				     (ptr != load_pointer.end() && nonuniform_ids.contains(ptr->second)))) {
+					std::printf("uniform-image-query: FAILED OpImageQueryLevels uses NonUniform image\n");
+					return false;
+				}
+			} else if (opcode == spv::OpSampledImage && count >= 5u) {
+				sampled_block[spirv[offset + 2u]] = current_block;
+			} else if ((opcode == spv::OpImageSampleImplicitLod ||
+			            opcode == spv::OpImageSampleExplicitLod ||
+			            opcode == spv::OpImageSampleDrefImplicitLod ||
+			            opcode == spv::OpImageSampleDrefExplicitLod) &&
+			           count >= 4u) {
+				has_sample = true;
+				const auto it = sampled_block.find(spirv[offset + 3u]);
+				if (it == sampled_block.end() || it->second != current_block) {
+					std::printf("uniform-image-query: FAILED OpSampledImage crosses basic block\n");
+					return false;
+				}
+			}
+			offset += count;
+		}
+		if (has_broadcast_first != expect_waterfall || !has_query_size_lod ||
+		    (expect_levels && !has_query_levels) || (expect_sample && !has_sample)) {
+			std::printf("uniform-image-query: FAILED missing ops (%d/%d/%d/%d)\n",
+			            has_broadcast_first, has_query_size_lod, has_query_levels, has_sample);
+			return false;
+		}
+		return true;
+	};
+	std::vector<uint32_t> sample_words {
+	    0x7e300500u, 0x7e340501u, 0x7e080d00u, 0x060808f0u, 0x100808ffu, 0x3c800000u, 0x7e0a02f0u, 0x340c0084u,
+	    0x7e100280u, 0x7e120280u, 0x7e140280u, 0x7e160280u, 0xbe830380u, 0xbf0a0203u, 0xbf84000du, 0x8f248503u,
+	    0xf40c0200u, 0x48000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00c20004u, 0xbf8c3f70u, 0x3a100108u, 0x3a120309u,
+	    0x3a14050au, 0x3a16070bu, 0x80038103u, 0xbf82fff1u, 0xe0781000u, 0x80010806u, 0xbf810000u,
+	};
+	std::vector<uint32_t> resinfo_words = sample_words;
+	resinfo_words[19]                   = 0xf0380f08u;
+	resinfo_words[20]                   = 0x00020004u;
+	std::vector<uint32_t> spirv_resinfo;
+	std::vector<uint32_t> spirv_sample;
+	std::vector<uint32_t> spirv_no_ballot;
+	std::vector<uint32_t> spirv_wave_split;
+	if (!compile(resinfo_words, false, true, 32u, 32u, spirv_resinfo) ||
+	    !check_spirv(spirv_resinfo, true, false, true)) {
+		return false;
+	}
+	if (!compile(sample_words, true, true, 32u, 32u, spirv_sample) ||
+	    !check_spirv(spirv_sample, false, true, true)) {
+		return false;
+	}
+	if (!compile(sample_words, true, false, 32u, 32u, spirv_no_ballot) ||
+	    !check_spirv(spirv_no_ballot, false, true, false)) {
+		return false;
+	}
+	if (!compile(sample_words, true, true, 64u, 32u, spirv_wave_split) ||
+	    !check_spirv(spirv_wave_split, false, true, false)) {
+		return false;
+	}
+	return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1121,6 +1276,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!MadNotFused()) return 1;
 		std::printf("mad-not-fused: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "uniform-image-query") {
+		found = true;
+		if (!UniformImageQuery()) return 1;
+		std::printf("uniform-image-query: ok\n");
 	}
 	if (!found) {
 		std::printf("kyty_shim_recompiler_robustness: unknown case %s\n", argv[1]);
