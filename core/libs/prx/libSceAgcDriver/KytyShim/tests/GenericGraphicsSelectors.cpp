@@ -52,6 +52,8 @@ constexpr std::string_view PipelineLine = "[kyty-startup] runtime_pipeline";
 constexpr std::string_view FirstDraw = "[kyty-startup] first_draw";
 constexpr std::string_view RefusedLine = "[kyty-startup] generic_refused";
 constexpr std::string_view TranslateLine = "[kyty-gpl] translate ";
+constexpr std::string_view ReleaseLine = "[kyty-startup] manifest_release";
+constexpr std::string_view UnboundLine = "[kyty-gpl] generic unbound";
 constexpr std::string_view LinkedRoute = "route=linked fs=ready pr=ready";
 
 constexpr std::array<std::uint32_t, 16> VertexWords{
@@ -350,15 +352,18 @@ int selectedSampler(const std::filesystem::path& tool, const std::filesystem::pa
                 served.log.find(PipelineLine) == std::string::npos,
             "the generic pipeline must draw a new selection without building a stage or a pipeline", served);
     const Keys long_records{{0u, 1u}, {0u, 0u}, true, true};
-    const auto sister = replay(tool, root, name, "sister", long_records, true);
+    const Keys table_long_records{{0u, 1u}, {0u, 0u}, true, false};
+    const auto sister = replay(tool, root, name, "sister", table_long_records, true);
     require(sister.completed && sister.frame == control.frame,
             "the gg+rs sister prepared from the code must draw a selection beyond the candidate limit", sister);
-    const auto sister_draw = sister.log.find(FirstDraw);
-    require(sister_draw != std::string::npos && sister.log.find(TranslateLine, sister_draw) == std::string::npos &&
-                sister.log.find(BuildLine, sister_draw) == std::string::npos,
+    const auto released = sister.log.find(ReleaseLine);
+    require(released != std::string::npos && sister.log.find(FirstDraw, released) != std::string::npos &&
+                sister.log.find(TranslateLine, released) == std::string::npos &&
+                sister.log.find(BuildLine, released) == std::string::npos &&
+                sister.log.find(UnboundLine) == std::string::npos,
             "the gg+rs sister must serve a sampler the generic form cannot bind without translating or building a stage",
             sister);
-    require(onlyLinkedPipelines(sister.log, sister_draw),
+    require(sister.log.find(PipelineLine, released) != std::string::npos && onlyLinkedPipelines(sister.log, released),
             "the generic vertex stage and the gg+rs sister must draw with a pipeline linked from ready libraries", sister);
     const auto runtime_seed = replay(tool, root, "runtime-sampler", "seed", long_records, false);
     const auto runtime_manifest = root / "runtime-sampler" / "_PipelineCache" / manifest.filename();
