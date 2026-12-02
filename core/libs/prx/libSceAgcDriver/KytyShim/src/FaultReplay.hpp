@@ -28,6 +28,7 @@ inline std::uint64_t* Register(CONTEXT& context, int index) {
 }
 
 inline std::uint64_t InstructionPointer(const CONTEXT& context) { return context.Rip; }
+inline void          SetInstructionPointer(CONTEXT& context, std::uint64_t rip) { context.Rip = rip; }
 inline std::uint64_t StackPointer(const CONTEXT& context) { return context.Rsp; }
 inline std::uint64_t Flags(const CONTEXT& context) { return context.EFlags; }
 inline void          SetFlags(CONTEXT& context, std::uint64_t flags) { context.EFlags = static_cast<DWORD>(flags); }
@@ -42,6 +43,7 @@ inline std::uint64_t* Register(ucontext_t& context, int index) {
 }
 
 inline std::uint64_t InstructionPointer(const ucontext_t& context) { return static_cast<std::uint64_t>(context.uc_mcontext.gregs[REG_RIP]); }
+inline void          SetInstructionPointer(ucontext_t& context, std::uint64_t rip) { context.uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(rip); }
 inline std::uint64_t StackPointer(const ucontext_t& context) { return static_cast<std::uint64_t>(context.uc_mcontext.gregs[REG_RSP]); }
 inline std::uint64_t Flags(const ucontext_t& context) { return static_cast<std::uint64_t>(context.uc_mcontext.gregs[REG_EFL]); }
 inline void          SetFlags(ucontext_t& context, std::uint64_t flags) { context.uc_mcontext.gregs[REG_EFL] = static_cast<greg_t>(flags); }
@@ -556,6 +558,19 @@ inline std::uint8_t PlainLoadSize(const std::uint8_t* code) {
     const bool rex = (code[0] & 0xf0u) == 0x40u;
     if (code[rex ? 1 : 0] != 0x8b) return 0;
     return rex && (code[0] & 8u) != 0 ? 8 : 4;
+}
+
+inline std::uint8_t AddressOnlyLength(const std::uint8_t* code) {
+    return code[0] == 0x0F && code[1] == 0x01 && code[2] == 0xFA ? 3 : 0;
+}
+
+template <typename Protected>
+bool StepAddressOnly(Context& context, std::uint64_t address, Protected&& protected_by_us) {
+    const auto rip    = InstructionPointer(context);
+    const auto length = AddressOnlyLength(reinterpret_cast<const std::uint8_t*>(rip));
+    if (length == 0 || !protected_by_us(address)) return false;
+    SetInstructionPointer(context, rip + length);
+    return true;
 }
 
 struct BulkStoreRange {

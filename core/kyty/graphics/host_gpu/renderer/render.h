@@ -29,6 +29,10 @@
 
 namespace Libs::Graphics {
 
+namespace ShaderRecompiler::IR {
+struct BufferReachDispatch;
+}
+
 namespace HW {
 class Context;
 class UserConfig;
@@ -303,7 +307,8 @@ public:
 	PreparedBindings& ComputeBindings(const ShaderStageRuntime& runtime);
 	PreparedBindings& GraphicsStageBindings(const ShaderStageRuntime& runtime);
 	void FindBuffers(std::span<PreparedBindings* const> stages);
-	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0);
+	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0,
+	                                             const ShaderRecompiler::IR::BufferReachDispatch* dispatch = nullptr);
 	void                           RebindImages(PreparedBindings& bindings);
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,

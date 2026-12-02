@@ -32,6 +32,20 @@ constexpr bool StoredPipelineKeyLayout(uint32_t version) {
 			       offsetof(PipelineStaticParameters, color_mask) == 17 &&
 			       offsetof(PipelineStaticParameters, color_srcblend) == 54 &&
 			       offsetof(PipelineStaticParameters, blend_enable) == 110;
+		case 2:
+			return sizeof(PipelineRenderingState) == 44 && sizeof(PipelineVertexInputState) == 322 &&
+#if defined(ANYPS5_KYTY)
+			       sizeof(PipelineStaticParameters) == 130 && sizeof(GraphicsPipelineKey) == 528 &&
+			       offsetof(PipelineStaticParameters, mesh_layer_base) == 122 &&
+#else
+			       sizeof(PipelineStaticParameters) == 126 && sizeof(GraphicsPipelineKey) == 524 &&
+			       offsetof(PipelineStaticParameters, mesh_layer_base) == 118 &&
+#endif
+			       offsetof(GraphicsPipelineKey, rendering) == 32 && offsetof(GraphicsPipelineKey, vertex_input) == 76 &&
+			       offsetof(GraphicsPipelineKey, static_params) == 398 &&
+			       offsetof(PipelineStaticParameters, color_mask) == 17 &&
+			       offsetof(PipelineStaticParameters, color_srcblend) == 54 &&
+			       offsetof(PipelineStaticParameters, blend_enable) == 110;
 		default: return false;
 	}
 }

@@ -234,6 +234,75 @@ const char* CheckCompletionWriteReachesGpuCopy(RenderContext& renderer, BufferCa
 	return failure;
 }
 
+enum class LaterGpuNote { BeforeQueued, ThenReadBack, ThenApplied };
+
+const char* ReplayedStoreAcrossGpuNote(RenderContext& renderer, BufferCache& buffers, uint64_t page, LaterGpuNote order) {
+	namespace Memory = Libs::LibKernel::Memory;
+	const auto     stored = page + 0x460;
+	const uint32_t older  = ~GameValue;
+	const uint32_t stale  = 0;
+	if (!Memory::TryWriteBacking(stored, &older, sizeof(older))) {
+		return "could not write the guest copy before the replayed store";
+	}
+	buffers.InvalidateMemory(page, Page, false);
+	(void)buffers.ObtainRange(page, 2 * BufferCache::CACHING_PAGESIZE, false, false);
+	if (buffers.IsRegionCpuDirty(page, Page)) {
+		return "a buffer read did not leave the page of the replayed store clean";
+	}
+	buffers.NoteGpuWrites(page, 64);
+	if (!buffers.IsRegionGpuModified(stored, sizeof(GameValue)) || !buffers.NoGpuBytesNow(stored, sizeof(GameValue))) {
+		return "a GPU write of one line did not leave the page of the replayed store GPU-dirty elsewhere";
+	}
+	if (order != LaterGpuNote::BeforeQueued) {
+		buffers.NoteGpuWrites(page, Page);
+	}
+	if (!Memory::TryWriteBacking(stored, &GameValue, sizeof(GameValue))) {
+		return "the replayed store could not reach the guest memory";
+	}
+	renderer.PublishReplayedWrite(stored, sizeof(GameValue));
+	if (order == LaterGpuNote::BeforeQueued) {
+		buffers.NoteGpuWrites(page, Page);
+		if (renderer.HasReplayedWrites()) {
+			return "a GPU write noted after a replayed store was queued left the store queued instead of copying it first";
+		}
+	} else if (order == LaterGpuNote::ThenReadBack) {
+		if (!BufferCacheTestAccess::Download(buffers, page, Page)) {
+			return "the page of the replayed store could not be read back";
+		}
+	} else {
+		renderer.ApplyReplayedWrites();
+	}
+	uint32_t memory = 0;
+	if (!Memory::TryReadBacking(stored, &memory, sizeof(memory)) || memory != GameValue) {
+		return order == LaterGpuNote::ThenReadBack
+		           ? "a readback of the page put the GPU copy back over a replayed store that a later GPU note covered"
+		           : "applying a replayed store that a later GPU note covered read the page back over the store";
+	}
+	if (!Memory::TryWriteBacking(stored, &stale, sizeof(stale))) {
+		return "could not overwrite the guest copy of the replayed store";
+	}
+	buffers.NoteGpuWrites(stored, sizeof(GameValue));
+	if (!BufferCacheTestAccess::Download(buffers, stored, sizeof(GameValue))) {
+		return "the GPU copy of the replayed store could not be read back";
+	}
+	if (!Memory::TryReadBacking(stored, &memory, sizeof(memory)) || memory != GameValue) {
+		return "a replayed store that a later GPU note covered did not reach the GPU copy";
+	}
+	return nullptr;
+}
+
+const char* CheckReplayedStoreAcrossGpuNote(RenderContext& renderer, BufferCache& buffers, uint64_t page, LaterGpuNote order) {
+	const auto* failure = ReplayedStoreAcrossGpuNote(renderer, buffers, page, order);
+	if (buffers.IsRegionGpuModified(page, Page) && !BufferCacheTestAccess::Download(buffers, page, Page)) {
+		return failure != nullptr ? failure : "the page of the replayed store could not be read back";
+	}
+	renderer.ApplyReplayedWrites();
+	if (failure == nullptr && buffers.IsRegionGpuModified(page, Page)) {
+		return "the page of the replayed store stayed GPU-dirty after its readback";
+	}
+	return failure;
+}
+
 const char* CheckMarkAheadStillMarks(BufferCache& buffers, uint64_t block) {
 	buffers.InvalidateFaultedPage(block + Page);
 	buffers.InvalidateFaultedPage(block + 2 * Page);
@@ -319,6 +388,14 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckCompletionWriteReachesGpuCopy(renderer, buffers, BlockAt(address, 2)));
+	}
+	if (failures == 0) {
+		const auto block = BlockAt(address, 2);
+		failures += Report(CheckReplayedStoreAcrossGpuNote(renderer, buffers, block + 4 * Page, LaterGpuNote::BeforeQueued));
+		failures += Report(CheckReplayedStoreAcrossGpuNote(renderer, buffers, block + 5 * Page, LaterGpuNote::ThenReadBack));
+		if (failures == 0) {
+			failures += Report(CheckReplayedStoreAcrossGpuNote(renderer, buffers, block + 6 * Page, LaterGpuNote::ThenApplied));
+		}
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

@@ -199,6 +199,19 @@ uint32_t Builder::DeclareConstant(spv::Op opcode, std::span<const uint32_t> key)
 	return id;
 }
 
+uint32_t Builder::SpecConstant(uint32_t type, uint32_t spec_id, uint32_t default_value) {
+	m_key.clear();
+	AppendOperands(m_key, spv::OpSpecConstant, type, spec_id, default_value);
+	if (const auto it = m_declaration_ids.find(m_key); it != m_declaration_ids.end()) {
+		return it->second;
+	}
+	const auto id = AllocateId();
+	AppendInstruction(m_declarations, spv::OpSpecConstant, type, id, default_value);
+	AppendInstruction(m_annotations, spv::OpDecorate, id, spv::DecorationSpecId, spec_id);
+	m_declaration_ids.emplace(m_key, id);
+	return id;
+}
+
 uint32_t Builder::DefineGlobalVariable(uint32_t pointer_type, spv::StorageClass storage_class) {
 	const auto id = AllocateId();
 	DefineGlobalVariable(id, pointer_type, storage_class);

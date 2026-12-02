@@ -759,6 +759,83 @@ const char* CheckCapacity(GraphicContext& graphics, uint64_t address) {
 	return nullptr;
 }
 
+const char* CheckStraddle(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t Window = GuestMirror::WindowSize;
+	const auto saved_size = graphics.mirror_size;
+	graphics.mirror_size = 36 * Window;
+	RenderContext renderer(graphics);
+	graphics.mirror_size = saved_size;
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block    = mirror->BlockSize();
+	const auto slots    = mirror->Size() / Window;
+	const auto boundary = address + 3 * block;
+	const auto occupant = boundary + slots * Window;
+	if ((boundary - mirror->Base()) % Window != 0 || (boundary - mirror->Base()) / Window % slots < 2 || GuestBytes < 6 * block) {
+		return "the straddle fixture needs a window boundary three blocks into the guest backing, away from the first slots";
+	}
+	struct Release {
+		RenderContext&    renderer;
+		CommandScheduler& scheduler;
+		uint64_t          address;
+		uint64_t          occupant;
+		uint64_t          block;
+		~Release() {
+			Finish(scheduler);
+			renderer.UnmapMemory(address, GuestBytes);
+			renderer.CancelMemoryAdmission(occupant, block);
+			Finish(scheduler);
+		}
+	} release {renderer, scheduler, address, occupant, block};
+	if (!renderer.AdmitMemory(occupant, block) || !renderer.MapMemory(address, 2 * block) ||
+	    !renderer.MapMemory(boundary + block, address + GuestBytes - boundary - block)) {
+		return "could not register the straddle fixture";
+	}
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t index = 0; index < GuestBytes / sizeof(uint32_t); index++) guest[index] = Pattern(index);
+	const auto lower_slot = mirror->Offset(boundary - 1) / Window;
+	const auto upper_slot = mirror->Offset(boundary) / Window;
+	if (mirror->Offset(occupant) / Window != lower_slot + 1 || upper_slot == lower_slot + 1) {
+		return "the fixture did not put the two windows of the boundary on non-adjacent slots";
+	}
+	const auto first = [&](uint64_t at) { return (at - address) / sizeof(uint32_t); };
+	const auto read  = [&](uint64_t at, uint64_t bytes) {
+		AddressReader reader(graphics, scheduler, bytes);
+		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), bytes);
+		Finish(scheduler);
+		return ReadsPattern(reader.Words(bytes), first(at));
+	};
+	static_cast<void>(buffers.ObtainRange(address, block, false));
+	Finish(scheduler);
+	if (!read(address, block)) return "the lower window does not read its guest bytes before the straddle";
+
+	const auto [range, offset] = buffers.ObtainRange(boundary - block, 3 * block, false);
+	Finish(scheduler);
+	if (range->Handle() != mirror->Handle() || offset != mirror->Offset(boundary - block)) return "the straddling range is not served from the mirror";
+	if (mirror->Offset(boundary + 2 * block - 1) - mirror->Offset(boundary - block) != 3 * block - 1) {
+		return "the straddling range is not contiguous in the mirror";
+	}
+	if (mirror->Offset(boundary - 1) / Window != lower_slot) return "the window used by the GPU moved";
+	if (!read(boundary - block, block) || !read(boundary + block, block)) return "the straddling range does not read its guest bytes";
+	AddressReader whole(graphics, scheduler, 3 * block);
+	whole.Record(scheduler, range->BufferDeviceAddress() + offset, 3 * block);
+	Finish(scheduler);
+	if (!ReadsPattern(whole.Words(3 * block), first(boundary - block))) {
+		return "one read through the straddling binding does not see the bytes of both windows";
+	}
+	if (!read(address, block)) return "the lower window lost its bytes";
+	const auto moved = mirror->Offset(occupant);
+	if (moved == UINT64_MAX || moved / Window == lower_slot + 1 || mirror->Address(moved) != occupant) {
+		return "the occupant window did not move to another slot of its own";
+	}
+	return nullptr;
+}
+
 const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 	constexpr uint64_t GiB = GuestMirror::GiB;
 	constexpr auto     Aged = std::chrono::milliseconds(MirrorEviction::YoungMs + 300);
@@ -1034,6 +1111,66 @@ const char* CheckLargeRequest(GraphicContext& graphics) {
 	if (!request(older, block)) return "a block given back for a large request did not use the mirror again";
 	Finish(scheduler);
 	if (!Bound(*mirror, older, block) || !reads_back(older)) return "a block given back for a large request did not come back";
+	renderer.UnmapMemory(Fixture, bytes);
+	Finish(scheduler);
+	return nullptr;
+}
+
+const char* CheckReach(GraphicContext& graphics) {
+	constexpr uint64_t GiB     = GuestMirror::GiB;
+	constexpr uint64_t Fixture = 962 * GiB;
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block = mirror->BlockSize();
+	const auto bytes = 2 * GuestMirror::WindowSize;
+	void*      guest = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
+		return "could not map the guest backing of the reach check";
+	}
+	struct Unmap {
+		uint64_t at;
+		uint64_t bytes;
+		~Unmap() { static_cast<void>(sceKernelMunmap(at, bytes)); }
+	} unmap {Fixture, bytes};
+	if (!renderer.MapMemory(Fixture, bytes)) return "could not register the windows of the reach check";
+	auto* words = reinterpret_cast<uint32_t*>(Fixture);
+	for (uint64_t index = 0; index < bytes / sizeof(uint32_t); index++) words[index] = Pattern(index);
+	const auto reads_back = [&](uint64_t base, uint64_t at) {
+		AddressReader reader(graphics, scheduler, block);
+		reader.Record(scheduler, mirror->DeviceAddress() + base + (at - Fixture), block);
+		Finish(scheduler);
+		return ReadsPattern(reader.Words(block), (at - Fixture) / sizeof(uint32_t));
+	};
+	const GuestRange read {Fixture + GuestMirror::WindowSize - block, 2 * block};
+	const auto [storage, base] = buffers.ObtainReach(Fixture, bytes, read, false, false, {});
+	Finish(scheduler);
+	if (storage->Handle() != mirror->Handle()) return "a reach binding did not use the mirror";
+	if (base != mirror->Offset(Fixture) || mirror->Offset(Fixture + bytes - block) != base + bytes - block) {
+		return "a reach binding does not see its whole range at one contiguous mirror offset";
+	}
+	if (!Bound(*mirror, read.address, read.size)) return "the reach of a binding was not bound";
+	if (mirror->IsBound(Fixture) || mirror->IsBound(Fixture + bytes - block)) return "a reach binding bound blocks outside its reach";
+	if (!reads_back(base, read.address) || !reads_back(base, read.address + block)) {
+		return "the reach of a binding does not read its guest bytes across a window boundary";
+	}
+	const GuestRange write {Fixture + 4 * block, block};
+	const GuestRange proven {write.address + 256, 64};
+	const auto [written, written_base] = buffers.ObtainReach(Fixture, bytes, write, true, false, std::span {&proven, 1});
+	Finish(scheduler);
+	if (written->Handle() != mirror->Handle() || written_base != base) return "a written reach binding moved its base";
+	if (!Bound(*mirror, write.address, write.size) || mirror->IsBound(Fixture + 6 * block)) {
+		return "a written reach binding bound blocks outside its reach";
+	}
+	if (!buffers.IsRegionGpuModified(proven.address, proven.size) || buffers.IsRegionGpuModified(Fixture + 6 * block, block)) {
+		return "a written reach binding marked GPU writes outside its proven writes";
+	}
+	MirrorWindowsTestAccess::DiscardGpuWrites(buffers, write.address, write.size);
 	renderer.UnmapMemory(Fixture, bytes);
 	Finish(scheduler);
 	return nullptr;
@@ -2128,6 +2265,8 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckStarvation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckLargeRequest(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckReach(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckStraddle(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDispatch(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDisabledRayTracingPreparation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);

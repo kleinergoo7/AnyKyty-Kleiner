@@ -162,20 +162,12 @@ bool HasBarrier(const Block& block) {
 	return std::ranges::any_of(block, [](const Inst& inst) { return inst.GetOpcode() == ValueOpcode::Barrier; });
 }
 
-bool ReachesBarrier(const Program& program, const Block& header) {
-	std::vector<bool>         seen(program.blocks.size());
-	std::vector<const Block*> stack {&header};
-	seen[BlockAt(program, &header)] = true;
-	while (!stack.empty()) {
-		const auto* at = stack.back();
-		stack.pop_back();
-		if (HasBarrier(*at)) return true;
-		for (const auto* next: at->ImmSuccessors()) {
-			const auto index = BlockAt(program, next);
-			if (index >= seen.size() || seen[index]) continue;
-			seen[index] = true;
-			stack.push_back(next);
-		}
+bool BodyHasBarrier(const Program& program, const Block& header) {
+	const auto first = BlockAt(program, &header);
+	const auto last  = BlockAt(program, header.terminator.continue_block);
+	if (first >= program.blocks.size() || last >= program.blocks.size() || last < first) return true;
+	for (auto at = first; at <= last; ++at) {
+		if (HasBarrier(*program.blocks[at])) return true;
 	}
 	return false;
 }
@@ -531,8 +523,8 @@ LoopGuards GuardComputeLoops(Program& program, uint32_t limit, bool several_wave
 			++guards.bounded;
 			continue;
 		}
-		const char* refusal = rendezvous && ReachesBarrier(program, *header)
-		                          ? "a barrier shared by several waves can follow the loop exit"
+		const char* refusal = rendezvous && BodyHasBarrier(program, *header)
+		                          ? "a barrier shared by several waves is inside the loop"
 		                          : GuardLoopImpl(program, *header, limit, LoopExit::Guard, fixed_tail);
 		if (refusal == nullptr) {
 			++guards.guarded;

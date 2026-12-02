@@ -3933,9 +3933,9 @@ int DrawTables() {
 	slot_values[300] = {.null = true, .image = 0u};
 	slot_values[511] = {.null = false, .image = (slot_values[511].image + 2u) % ImageCount};
 	refresh_infos();
-	const auto slot_writes = [&](vk::DescriptorSet set) {
+	const auto slot_writes = [&](vk::DescriptorSet set, std::span<const uint32_t> slots) {
 		std::vector<vk::WriteDescriptorSet> result;
-		for (const auto slot: changed_slots) {
+		for (const auto slot: slots) {
 			const auto& table     = slot >= TableCapacity ? tables[0] : tables[1];
 			auto        write     = binding_write;
 			write.dstSet          = set;
@@ -3949,23 +3949,45 @@ int DrawTables() {
 	const auto copied_again  = new_set();
 	const auto written_again = new_set();
 	const auto mixed_again   = new_set();
-	fill(copied_again, false, copy_persistent, {}, slot_writes(copy_persistent),
+	fill(copied_again, false, copy_persistent, {}, slot_writes(copy_persistent, changed_slots),
 	     "copy mode after a null, an image and a view-to-null change");
 	run(copied_again, "copy mode after three slots changed");
 	std::vector<uint8_t> live_again(SlotCount, 1);
 	for (const auto slot: changed_slots) live_again[slot] = 0;
 	live_again[10] = 0;
-	fill(mixed_again, true, write_persistent, live_again, slot_writes(write_persistent),
+	fill(mixed_again, true, write_persistent, live_again, slot_writes(write_persistent, changed_slots),
 	     "write mode after three slots changed, the changed slots not proven alive");
 	run(mixed_again, "write mode after three slots changed, the changed slots not proven alive");
 	fill(written_again, true, write_persistent, {}, {}, "write mode after three slots changed");
 	run(written_again, "write mode after three slots changed");
 	for (const auto set: {copied, written}) {
-		const auto catch_up = slot_writes(set);
+		const auto catch_up = slot_writes(set, changed_slots);
 		device.updateDescriptorSets(static_cast<uint32_t>(catch_up.size()), catch_up.data(), 0, nullptr);
 	}
 	run(copied, "the copy mode set caught up with the three changed slots");
 	run(written, "the write mode set caught up with the three changed slots");
+	const auto full_slots = slot_values;
+	std::vector<uint32_t> removed;
+	for (uint32_t slot = TableCapacity / 2; slot < TableCapacity; ++slot) {
+		if (slot_values[slot].null) continue;
+		slot_values[slot].null = true;
+		removed.push_back(slot);
+	}
+	refresh_infos();
+	const auto copy_shrunk = new_set();
+	const auto write_shrunk = new_set();
+	fill(copy_shrunk, false, copy_persistent, {}, slot_writes(copy_persistent, removed),
+	     "copy mode after shrinking a table");
+	run(copy_shrunk, "copy mode after shrinking a table");
+	for (const auto slot: removed) live_again[slot] = 0;
+	fill(write_shrunk, true, write_persistent, live_again, slot_writes(write_persistent, removed),
+	     "write mode after shrinking a table");
+	run(write_shrunk, "write mode after shrinking a table");
+	slot_values = full_slots;
+	refresh_infos();
+	const auto regrown = new_set();
+	fill(regrown, false, copy_persistent, {}, slot_writes(copy_persistent, removed), "copy mode after regrowing a table");
+	run(regrown, "copy mode after regrowing a table");
 
 	device.destroyPipeline(pipeline);
 	device.destroyShaderModule(module);

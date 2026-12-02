@@ -1193,6 +1193,42 @@ std::span<const uint32_t> PipelineCache::Program::FunctionCode() const {
 	    : std::span<const uint32_t>{};
 }
 
+void PipelineCache::Program::UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan plan) {
+	if (!call_source || call_source->expand_calls || !call_source->linked) {
+		resource_plan = std::move(plan);
+		return;
+	}
+	const auto code     = FunctionCode();
+	auto       previous = std::exchange(plan_code, std::vector<uint32_t>(code.begin(), code.end()));
+	auto       parked   = std::exchange(resource_plan, std::move(plan));
+	std::erase_if(linked_plans, [&](const LinkedPlan& kept) { return kept.function_code == plan_code; });
+	KeepLinkedPlan(previous, std::move(parked));
+}
+
+void PipelineCache::Program::KeepLinkedPlan(std::span<const uint32_t> code, ShaderRecompiler::IR::ResourcePlan plan) {
+	const auto same = [&](std::span<const uint32_t> other) { return std::ranges::equal(other, code); };
+	if (code.empty() || same(plan_code) || linked_plans.size() >= LinkedPlanCap ||
+	    std::ranges::any_of(linked_plans, [&](const LinkedPlan& kept) { return same(kept.function_code); })) {
+		return;
+	}
+	linked_plans.push_back({.function_code = {code.begin(), code.end()}, .plan = std::move(plan)});
+}
+
+bool PipelineCache::Program::RestoreLinkedPlan() {
+	if (!call_source || call_source->expand_calls || !call_source->linked || plan_code.empty()) return false;
+	const auto code = FunctionCode();
+	if (!std::ranges::equal(plan_code, code)) {
+		const auto found = std::ranges::find_if(linked_plans, [&](const LinkedPlan& kept) {
+			return std::ranges::equal(kept.function_code, code);
+		});
+		if (found == linked_plans.end()) return false;
+		std::swap(resource_plan, found->plan);
+		std::swap(plan_code, found->function_code);
+	}
+	resource_plan.source_reads = call_source->reads;
+	return true;
+}
+
 #if defined(ANYPS5_KYTY)
 bool PipelineCache::Program::Failed(const ShaderRecompiler::IR::ResourceSpecialization& candidate,
                                     uint32_t push_data_cursor) const {
@@ -1901,6 +1937,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (cached.call_source) {
 				source_changed     = cached.RefreshCallSource(runtime);
 				runtime.call_words = cached.call_source->call_words;
+				if (source_changed && !cached.call_source->refresh_failed) {
+					LockPrograms();
+					source_changed = !cached.RestoreLinkedPlan();
+					UnlockPrograms();
+				}
 				materialized       = !source_changed && !cached.call_source->refresh_failed;
 			}
 			if (materialized) {
@@ -1934,6 +1975,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				return nullptr;
 			}
 			runtime.call_words = cached.call_source->call_words;
+			if (source_changed && cached.RestoreLinkedPlan()) source_changed = false;
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data_cursor, failed);
 #if defined(ANYPS5_KYTY)
 			specialized = !source_changed;
@@ -1969,10 +2011,13 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #endif
 	}
 #if defined(ANYPS5_KYTY)
+	bool translating = false;
 	struct TranslateScope {
 		uint64_t                              hash;
 		const bool&                           retry_buffers;
 		const bool&                           retry_samplers;
+		const char*                           reason;
+		const bool&                           translated_now;
 		std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 		~TranslateScope() {
 			static const auto threshold = std::chrono::milliseconds([] {
@@ -1988,13 +2033,24 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (cause.empty() && (retry_samplers || retry_buffers)) {
 				cause = retry_samplers ? " cause=other-key:rs" : " cause=other-key:rb";
 			}
-			if (now - started >= threshold) {
+			if (cause.empty()) cause = fmt::format(" cause={}", reason);
+			if (translated_now) {
+				Common::FrameProfile::Count(Common::FrameProfile::Counter::Translations);
+				Common::FrameProfile::Count(
+				    Common::FrameProfile::Counter::TranslateUs,
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - started).count()));
+			}
+			if (translated_now || now - started >= threshold) {
 				PipelineCacheLog("[kyty-gpl] translate {:.3f} s 0x{:016x}{} @{}",
 				                 std::chrono::duration<double>(now - started).count(), hash, cause,
 				                 now.time_since_epoch().count());
 			}
 		}
-	} const translate_scope {params.hash, retry_runtime_buffers, retry_runtime_samplers};
+	} const translate_scope {params.hash, retry_runtime_buffers, retry_runtime_samplers,
+	                         entry == m_program_cache.end() ? "new-program"
+	                         : source_changed               ? "call-target"
+	                                                        : "no-module",
+	                         translating};
 	(void)TakeAddedCause();
 	t_translated_module = {};
 #endif
@@ -2077,6 +2133,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	} else {
 		translated = ShaderRecompiler::TranslateProgram(params.code, options);
 	}
+#if defined(ANYPS5_KYTY)
+	translating = true;
+#endif
 	if (entry == m_program_cache.end()) {
 		auto retained = source.HasCalls()
 		                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
@@ -2084,15 +2143,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		entry = m_program_cache.emplace(m_lookup_key, Program {
 		    .call_source   = std::move(retained),
 		    .expand_cache  = std::move(expand_cache),
-		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
+		program.UseLinkedPlan(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
 		if (!ShaderRecompiler::IR::MaterializeResources(program.resource_plan, runtime,
 		                                                program.resources, program.specialization)) {
 			return skip_failure(program.resource_plan);
 		}
 	} else if (source_changed) {
-		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		entry->second.UseLinkedPlan(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data_cursor, failed)) {
 			return bind(*module);
 		}
@@ -4937,7 +4996,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
                                                             const DrawRenderState& state,
                                                             const DrawTargets&     targets,
                                                             bool                   allow_async,
-                                                            bool                   native_bindings, bool ready_only) {
+                                                            bool                   native_bindings, bool ready_only,
+                                                            MeshLayerWindow        layer_window) {
 	KYTY_FRAME_STAGE(PipelineLookup);
 	if (m_foreground_compile.Cancelled()) {
 		const auto* module = state.ps_active ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
@@ -5114,6 +5174,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #endif
 	} else if (!mesh && static_params.topology == vk::PrimitiveTopology::ePatchList) {
 		static_params.patch_control_points = 3;
+	}
+	if (mesh && layer_window.count != 0u) {
+		static_params.mesh_layer_base  = layer_window.base;
+		static_params.mesh_layer_count = layer_window.count;
 	}
 
 	if (!mesh) {

@@ -329,6 +329,8 @@ struct PipelineStaticParameters {
 #if defined(ANYPS5_KYTY)
 	uint32_t                   merged_hull                                        = 0;
 #endif
+	uint32_t                   mesh_layer_base                                    = 0;
+	uint32_t                   mesh_layer_count                                   = 0;
 };
 
 struct PipelineRenderingState {
@@ -410,6 +412,11 @@ struct OptimizedGraphicsPipeline {
 [[nodiscard]] std::optional<uint32_t> QueryMeshLdsWgpPadDwords(const GraphicContext& graphics, vk::Pipeline pipeline,
                                                             const ShaderModule& module, uint32_t existing_pad_dwords = 0,
                                                             bool allow_missing_statistics = false);
+
+struct MeshLayerWindow {
+	uint32_t base  = 0;
+	uint32_t count = 0;
+};
 
 struct DrawTargets {
 	RenderDepthInfo depth;
@@ -599,7 +606,8 @@ public:
 
 	Pipeline* GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets, bool allow_async = false,
-	                              bool native_bindings = false, bool ready_only = false);
+	                              bool native_bindings = false, bool ready_only = false,
+	                              MeshLayerWindow layer_window = {});
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool PreparesGraphicsLibraries() const;
 	void SetRenderContext(RenderContext* context) { m_render.store(context, std::memory_order_release); }
@@ -724,7 +732,18 @@ private:
 		                                       uint32_t push_data_cursor) const;
 #endif
 
+		struct LinkedPlan {
+			std::vector<uint32_t>              function_code;
+			ShaderRecompiler::IR::ResourcePlan plan;
+		};
+		static constexpr size_t LinkedPlanCap = 32;
+		std::vector<uint32_t>   plan_code;
+		std::vector<LinkedPlan> linked_plans;
+
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
+		void UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan plan);
+		void KeepLinkedPlan(std::span<const uint32_t> code, ShaderRecompiler::IR::ResourcePlan plan);
+		[[nodiscard]] bool RestoreLinkedPlan();
 		static void RefreshExpandedShaderSource(ShaderRecompiler::ShaderSource& source,
 		                                        std::unique_ptr<ExpandCache>& cache,
 		                                        const ShaderRecompiler::IR::SrtRuntime& runtime);

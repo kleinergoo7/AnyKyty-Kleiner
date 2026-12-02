@@ -159,6 +159,8 @@ public:
 	                                                       HeapWriteSource writer = HeapWriteSource::Immediate);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainRangeWithProvenWrites(uint64_t vaddr, uint64_t size,
 	                                                                       std::span<const GuestRange> writes);
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReach(uint64_t vaddr, uint64_t size, GuestRange reach, bool is_written,
+	                                                       bool is_texel_buffer, std::span<const GuestRange> writes);
 	bool PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
@@ -514,6 +516,7 @@ private:
 	std::array<GpuLineRange, GpuLineMemo>         m_gpu_line_memo {};
 	size_t                                        m_gpu_line_memo_next = 0;
 	void NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept;
+	void ApplyPendingReplayedWrites();
 	void ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void UnmarkGpuModified(uint64_t vaddr, uint64_t size);
 	void HandOverGpuToCpu(uint64_t cpu_vaddr, uint64_t cpu_size, uint64_t gpu_begin, uint64_t gpu_end);

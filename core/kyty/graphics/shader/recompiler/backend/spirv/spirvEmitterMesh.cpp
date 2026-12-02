@@ -121,10 +121,8 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 		              layer ? mesh.max_vertices : state.lane_count);
 	}
 	if (state.profile.mesh_lds_padding) {
-		const auto allocation_length =
-		    state.builder.Constant(spv::OpSpecConstant, TypeU32(state), MeshAllocationBaseDwords);
-		state.builder.AddAnnotation(spv::OpDecorate, allocation_length, spv::DecorationSpecId,
-		                            MeshAllocationLengthSpecId);
+		const auto allocation_length = state.builder.SpecConstant(
+		    TypeU32(state), MeshAllocationLengthSpecId, MeshAllocationBaseDwords);
 		const auto allocation_array =
 		    state.builder.Type(spv::OpTypeArray, TypeU32(state), allocation_length);
 		state.mesh_allocation = state.builder.DefineGlobalVariable(
@@ -255,8 +253,7 @@ void EmitMeshEntryPoint(EmitterState& state) {
 			const auto culled = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), culled, null_bit,
 			                          ConstantU32(state, 0));
-			state.builder.AddFunction(
-			    spv::OpStore, MeshPrimitiveMember(state, TypeBool(state), index, 0), culled);
+			auto decision = culled;
 			for (const auto& output: state.outputs) {
 				if (output.kind != IR::StageOutputKind::Layer) {
 					continue;
@@ -264,9 +261,34 @@ void EmitMeshEntryPoint(EmitterState& state) {
 				const auto layer = MeshLoad(state, output.mesh_data_variable,
 				                            spv::StorageClassWorkgroup, TypeU32(state),
 				                            vertex[state.input_info.vertex->mesh.provoking_vertex]);
+				const auto base =
+				    state.builder.SpecConstant(TypeU32(state), MeshLayerBaseSpecId, 0u);
+				const auto count =
+				    state.builder.SpecConstant(TypeU32(state), MeshLayerCountSpecId, 0u);
+				const auto relative   = EmitBinaryU32(state, spv::OpISub, layer, base);
+				const auto unwindowed = state.builder.AllocateId();
+				const auto in_range   = state.builder.AllocateId();
+				const auto inside     = state.builder.AllocateId();
+				const auto outside    = state.builder.AllocateId();
+				const auto selected   = state.builder.AllocateId();
+				const auto discarded  = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpIEqual, TypeBool(state), unwindowed, count,
+				                          ConstantU32(state, 0));
+				state.builder.AddFunction(spv::OpULessThan, TypeBool(state), in_range, relative,
+				                          count);
+				state.builder.AddFunction(spv::OpLogicalOr, TypeBool(state), inside, unwindowed,
+				                          in_range);
+				state.builder.AddFunction(spv::OpLogicalNot, TypeBool(state), outside, inside);
+				state.builder.AddFunction(spv::OpSelect, TypeU32(state), selected, inside, relative,
+				                          ConstantU32(state, 0));
+				state.builder.AddFunction(spv::OpLogicalOr, TypeBool(state), discarded, decision,
+				                          outside);
+				decision = discarded;
 				state.builder.AddFunction(
-				    spv::OpStore, MeshPrimitiveMember(state, TypeU32(state), index, 1), layer);
+				    spv::OpStore, MeshPrimitiveMember(state, TypeU32(state), index, 1), selected);
 			}
+			state.builder.AddFunction(
+			    spv::OpStore, MeshPrimitiveMember(state, TypeBool(state), index, 0), decision);
 		});
 	}
 	state.lane_half = 0;

@@ -122,7 +122,7 @@ public:
 	[[nodiscard]] bool InOneWindow(uint64_t address, uint64_t bytes) const noexcept {
 		return Holds(address, bytes) && bytes <= WindowRemaining(address) && bytes <= m_size && Offset(address) <= m_size - bytes;
 	}
-	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size);
+	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size, bool pin = false);
 	void FreeWindow(uint64_t address);
 	[[nodiscard]] uint64_t ContiguousSize(uint64_t address, uint64_t bytes) const noexcept;
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }

@@ -395,10 +395,55 @@ BoundBufferWrites(const ShaderRecompiler::IR::BufferResource& resource, uint64_t
 	return writes;
 }
 
+static constexpr uint64_t BufferReachMinimum = uint64_t {4} << 20u;
+static constexpr uint64_t BufferReachNotice  = uint64_t {256} << 20u;
+
+static std::optional<GuestRange> BufferReachRange(const ShaderRecompiler::IR::CompiledShaderInfo& program, size_t index,
+                                                  const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
+                                                  const PreparedBindings::BufferSource& source,
+                                                  const ShaderRecompiler::IR::BufferReachDispatch& dispatch) {
+	namespace IR         = ShaderRecompiler::IR;
+	const auto& resource = program.info.buffers[index];
+	if (resource.reach.empty() || source.address == 0 || source.size < BufferReachMinimum || index >= snapshot.buffers.size()) {
+		return {};
+	}
+	const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[index]);
+	const auto packed     = resource.packed_stride;
+	if ((packed & IR::RuntimeBufferAddressing) != 0u &&
+	    ((descriptor.SwizzleEnabled() && descriptor.Stride() != 0u) || descriptor.AddTid())) {
+		return {};
+	}
+	const uint64_t stride = IR::HasRuntimeStride(packed) ? descriptor.Stride() : packed & IR::BufferStrideMask;
+	const auto     bytes  = IR::BufferReachBytes(resource.reach, stride, dispatch, snapshot.user_data, program.user_data_base);
+	if (!bytes) return {};
+	const auto high = std::min(bytes->second, source.size);
+	const auto low  = std::min(bytes->first, high);
+	if (low == 0 && high == source.size) return {};
+	if (low == high) return GuestRange {source.address, sizeof(uint32_t)};
+	return GuestRange {source.address + low, high - low};
+}
+
+static void NoteBufferReach(const ShaderRecompiler::IR::CompiledShaderInfo& program, size_t index,
+                            const PreparedBindings::BufferSource& source, const GuestRange& reach) {
+	static std::mutex                             mutex;
+	static std::unordered_map<uint64_t, uint64_t> noted;
+	{
+		std::lock_guard lock(mutex);
+		auto&           largest = noted[program.shader_hash ^ (uint64_t {index} * 0x9e3779b97f4a7c15ull)];
+		if (source.size <= largest) return;
+		largest = source.size;
+	}
+	::Log::WriteToConsoleAndLog(fmt::format("[kyty-mirror] shader 0x{:016x} resource {} reaches {:.1f} MiB at 0x{:x} of its "
+	                                        "{:.1f} MiB range at 0x{:x}\n",
+	                                        program.shader_hash, index, static_cast<double>(reach.size) / (1024.0 * 1024.0),
+	                                        reach.address, static_cast<double>(source.size) / (1024.0 * 1024.0),
+	                                        source.address));
+}
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
-                    uint64_t invocations_x, bool use_proven_writes) {
+                    uint64_t invocations_x, bool use_proven_writes, std::optional<GuestRange> reach = std::nullopt) {
 	buffer_offset = 0;
 
 	const auto& [address, size] = source;
@@ -419,6 +464,15 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	const bool counters = queries.PrepareRead(address, size);
 	auto& cache = context.GetBufferCache();
 	auto [buffer, offset] = [&] {
+		if (reach) {
+			auto writes = use_proven_writes ? BoundBufferWrites(resource, address, size, invocations_x) : std::vector<GuestRange> {};
+			if (!std::ranges::all_of(writes, [&](const GuestRange& write) {
+				    return write.address >= reach->address && write.End() <= reach->End();
+			    })) {
+				writes.clear();
+			}
+			return cache.ObtainReach(address, size, *reach, resource.written, resource.formatted, writes);
+		}
 		if (use_proven_writes) {
 			const auto writes = BoundBufferWrites(resource, address, size, invocations_x);
 			if (!writes.empty()) {
@@ -439,7 +493,8 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	buffer_offset = static_cast<uint32_t>(adjustment);
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
 	if (resource.written) {
-		context.GetTextureCache().InvalidateMemoryFromGPU(address, size);
+		const auto written = reach.value_or(GuestRange {address, size});
+		context.GetTextureCache().InvalidateMemoryFromGPU(written.address, written.size);
 	}
 	return result;
 }
@@ -687,7 +742,7 @@ static vk::Format SampledViewFormat(const GraphicContext& graphics, Prospero::Bu
 static vk::Format StorageViewFormat(const ShaderRecompiler::IR::ImageResource& resource,
                                     Prospero::BufferFormat format, vk::Format pixel_format) {
 	if (resource.atomic64) return vk::Format::eR64Uint;
-	if (resource.atomic && !ShaderRecompiler::IR::NarrowImageAtomic(resource)) return vk::Format::eR32Uint;
+	if (resource.atomic) return vk::Format::eR32Uint;
 	const auto raw_sint_format = ShaderRecompiler::IR::RawSignedStorageFormat(resource, format);
 	if (raw_sint_format != Prospero::BufferFormat::kInvalid) return VulkanFormat(raw_sint_format);
 	return SrgbUnormViewFormat(pixel_format);
@@ -905,7 +960,8 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 		image_layers = std::max(image_layers, 6u);
 	}
 	auto          view_base    = static_cast<uint32_t>(base_level);
-	auto pixel_format = surface_format.vk_format;
+	const bool    promoted_r8  = storage && ShaderRecompiler::IR::NarrowImageAtomic(resource);
+	auto pixel_format = promoted_r8 ? vk::Format::eR32Uint : surface_format.vk_format;
 	if (resource.depth_compare) {
 		if (const auto* depth_format = FindGuestDepthFormatPolicy(format)) {
 			pixel_format = depth_format->depth_attachment_format;
@@ -928,6 +984,13 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	desc.info.tile_mode = tile;
 	if (meta_compress && tile != Prospero::TileMode::kDepth) {
 		desc.info.metadata.kind = ImageMetadataKind::Dcc;
+	}
+	if (promoted_r8 && (samples != 1 || (meta_compress && desc.info.metadata.kind != ImageMetadataKind::Dcc))) {
+		return unsupported(NullImageCause::UnsupportedElementFormat,
+		                   fmt::format("8-bit atomic storage needs a single-sample image without non-DCC metadata: "
+		                               "samples={} tile={} addr={:#018x}",
+		                               samples, static_cast<uint32_t>(tile), address),
+		                   pixel_format, view_format);
 	}
 	const bool element_layout = desc.info.HasElementLayout();
 	if (!element_layout || !desc.info.HasTiledLayout()) {
@@ -4455,7 +4518,8 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	}
 }
 
-void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocations_x) {
+void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocations_x,
+                                   const ShaderRecompiler::IR::BufferReachDispatch* dispatch) {
 	KYTY_PROFILER_FUNCTION();
 	KYTY_FRAME_STAGE(BindBuffers);
 	const auto& program  = prepared.runtime->module->info;
@@ -4514,9 +4578,14 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				                    (descriptor.Stride() == 0u || !descriptor.SwizzleEnabled()) &&
 				                    descriptor.OutOfBounds() != 0u;
 			}
+			std::optional<GuestRange> reach;
+			if (dispatch != nullptr) {
+				reach = BufferReachRange(program, i, snapshot, source, *dispatch);
+				if (reach && source.size >= BufferReachNotice) NoteBufferReach(program, i, source, *reach);
+			}
 			prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
-			                                             use_proven_writes);
-			if (share && m_draw_buffer_view_count < m_draw_buffer_views.size()) {
+			                                             use_proven_writes, reach);
+			if (share && !reach && m_draw_buffer_view_count < m_draw_buffer_views.size()) {
 				m_draw_buffer_views[m_draw_buffer_view_count++] = {source.address, source.size, flags, buffer_offset,
 				                                                   prepared.buffers[index]};
 			}

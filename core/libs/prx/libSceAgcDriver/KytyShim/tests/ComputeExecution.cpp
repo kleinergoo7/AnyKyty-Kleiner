@@ -458,7 +458,7 @@ struct Dispatch {
 	uint32_t                           wave_size = WaveSize;
 	std::optional<uint32_t>            sampler_word;
 	bool                               cube_array = false;
-	std::vector<uint8_t>*              image_texels = nullptr;
+	std::vector<uint32_t>*             image_texels = nullptr;
 	const Recompiler::Spirv::Profile*  profile = nullptr;
 	bool                               fallback     = false;
 	bool*                              runtime_format = nullptr;
@@ -714,8 +714,9 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		        what + ": the image was not specialized as an 8-bit atomic");
 		ShaderTextureResource descriptor;
 		std::copy_n(snapshot.images.front().dwords.begin(), std::size(descriptor.fields), descriptor.fields);
-		storage  = CreateStorageTexture(gpu, descriptor.Width5() + 1u, descriptor.Height5() + 1u);
-		readback = CreateHostBuffer(gpu, uint64_t {storage->width} * storage->height, vk::BufferUsageFlagBits::eTransferDst);
+		storage  = CreateStorageTexture(gpu, descriptor.Width5() + 1u, descriptor.Height5() + 1u, vk::Format::eR32Uint);
+		readback = CreateHostBuffer(gpu, uint64_t {storage->width} * storage->height * sizeof(uint32_t),
+		                            vk::BufferUsageFlagBits::eTransferDst);
 	}
 	for (auto mask = layout.descriptor_mask; mask != 0; mask &= mask - 1u) {
 		const auto kind = static_cast<BindingKind>(std::countr_zero(mask));
@@ -972,8 +973,8 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	}
 	if (extent_buffer.buffer) DestroyHostBuffer(gpu, extent_buffer);
 	if (storage) {
-		const auto* bytes = static_cast<const uint8_t*>(readback.mapped);
-		dispatch.image_texels->assign(bytes, bytes + uint64_t {storage->width} * storage->height);
+		const auto* words = static_cast<const uint32_t*>(readback.mapped);
+		dispatch.image_texels->assign(words, words + uint64_t {storage->width} * storage->height);
 		DestroyHostBuffer(gpu, readback);
 		gpu.device.destroyImageView(storage->view);
 		gpu.device.destroyImage(storage->image);
@@ -1800,7 +1801,7 @@ alignas(256) constexpr std::array<uint32_t, 8> NarrowAtomicCode {
 void NarrowImageAtomic(const Gpu& gpu) {
 	for (const uint32_t wave: {32u, 64u}) {
 		const std::string    test = "8-bit image atomic or, wave" + std::to_string(wave);
-		std::vector<uint8_t> texels;
+		std::vector<uint32_t> texels;
 		Dispatch             dispatch;
 		dispatch.name      = test.c_str();
 		dispatch.code      = NarrowAtomicCode;
@@ -1819,6 +1820,89 @@ void NarrowImageAtomic(const Gpu& gpu) {
 			complete += texels[x] == 0xffu;
 		}
 		std::printf("%s: %u/%zu texels hold the or of their 8 lanes\n", test.c_str(), complete, texels.size());
+	}
+}
+
+alignas(256) constexpr std::array<uint32_t, 7> NarrowAtomicAddCode {
+    0x2c020083u, 0x7e040280u, 0x36060087u, 0x34060685u, 0xf0440108u, 0x00000301u, 0xbf810000u};
+alignas(256) constexpr std::array<uint32_t, 7> NarrowAtomicSMinCode {
+    0x2c020083u, 0x7e040280u, 0x36060087u, 0x34060685u, 0xf0500108u, 0x00000301u, 0xbf810000u};
+alignas(256) constexpr std::array<uint32_t, 7> NarrowAtomicSMaxCode {
+    0x2c020083u, 0x7e040280u, 0x36060087u, 0x34060685u, 0xf0580108u, 0x00000301u, 0xbf810000u};
+alignas(256) constexpr std::array<uint32_t, 9> NarrowAtomicUMaxCode {
+    0x2c020083u, 0x7e040280u, 0x36060087u, 0x34060685u, 0x380606ffu, 0x00000100u, 0xf05c0108u, 0x00000301u, 0xbf810000u};
+
+struct NarrowAtomicOp {
+	const char*               name;
+	std::span<const uint32_t> code;
+	uint32_t                  expected;
+};
+
+void NarrowImageAtomicOps(const Gpu& gpu) {
+	const std::array<NarrowAtomicOp, 4> ops {{{"add", NarrowAtomicAddCode, 0x80u},
+	                                          {"smin", NarrowAtomicSMinCode, 0x80u},
+	                                          {"smax", NarrowAtomicSMaxCode, 0x60u},
+	                                          {"umax", NarrowAtomicUMaxCode, 0xe0u}}};
+	for (const auto& op: ops) {
+		for (const uint32_t wave: {32u, 64u}) {
+			const std::string     test = std::string("8-bit image atomic ") + op.name + ", wave" + std::to_string(wave);
+			std::vector<uint32_t> texels;
+			Dispatch              dispatch;
+			dispatch.name      = test.c_str();
+			dispatch.code      = op.code;
+			dispatch.threads   = Threads;
+			dispatch.wave_size = wave;
+			const std::array<uint32_t, 8> descriptor {0x1000u, (5u << 20u) | (3u << 30u), 1u, 0xfacu | (9u << 28u),
+			                                          0u,      0u,                         0u, 0u};
+			std::ranges::copy(descriptor, dispatch.user_data.begin());
+			dispatch.image_texels = &texels;
+			if (!Run(gpu, dispatch)) continue;
+			Check(texels.size() == Threads / 8u, test + ": " + std::to_string(texels.size()) + " texels read back");
+			uint32_t exact = 0;
+			for (uint32_t x = 0; x < texels.size(); x++) {
+				Check(texels[x] == op.expected, test + ": texel " + std::to_string(x) + " holds " + Hex(texels[x]) +
+				                                    ", not the 8-bit result " + Hex(op.expected));
+				exact += texels[x] == op.expected;
+			}
+			std::printf("%s: %u/%zu texels hold the 8-bit result\n", test.c_str(), exact, texels.size());
+		}
+	}
+}
+
+alignas(256) constexpr std::array<uint32_t, 9> NarrowAtomicSharedCode {
+    0x36020087u, 0x7e040280u, 0x2c060083u, 0x36060687u, 0xd51a0003u, 0x00010303u, 0xf0640108u, 0x00000301u, 0xbf810000u};
+
+void NarrowImageAtomicAcrossSubgroups(const Gpu& gpu) {
+	constexpr uint32_t Lanes  = 1024u;
+	constexpr uint32_t Rounds = 16u;
+	for (const uint32_t wave: {32u, 64u}) {
+		const std::string test = "8-bit image atomic or across subgroups, wave" + std::to_string(wave);
+		uint32_t          complete_rounds = 0;
+		uint32_t          ran             = 0;
+		for (uint32_t round = 0; round < Rounds; round++) {
+			std::vector<uint32_t> texels;
+			Dispatch             dispatch;
+			dispatch.name      = test.c_str();
+			dispatch.code      = NarrowAtomicSharedCode;
+			dispatch.threads   = Lanes;
+			dispatch.wave_size = wave;
+			const std::array<uint32_t, 8> descriptor {0x1000u, (5u << 20u) | (3u << 30u), 1u, 0xfacu | (9u << 28u),
+			                                          0u,      0u,                         0u, 0u};
+			std::ranges::copy(descriptor, dispatch.user_data.begin());
+			dispatch.image_texels = &texels;
+			if (!Run(gpu, dispatch)) break;
+			ran++;
+			bool complete = texels.size() == 8u;
+			for (uint32_t x = 0; x < texels.size(); x++) complete &= texels[x] == 0xffu;
+			complete_rounds += complete ? 1u : 0u;
+			if (!complete) {
+				std::string held;
+				for (const auto texel: texels) held += " " + Hex(texel);
+				Check(false, test + ": round " + std::to_string(round) + " lost bits:" + held);
+			}
+		}
+		std::printf("%s: %u/%u rounds kept every bit of %u lanes in 8 texels\n", test.c_str(), complete_rounds, ran,
+		            Lanes);
 	}
 }
 
@@ -3843,6 +3927,10 @@ int main(int argc, char** argv) {
 		PortedOpcodeValues(*gpu);
 	} else if (test == "narrow-image-atomic") {
 		NarrowImageAtomic(*gpu);
+	} else if (test == "narrow-image-atomic-subgroups") {
+		NarrowImageAtomicAcrossSubgroups(*gpu);
+	} else if (test == "narrow-image-atomic-ops") {
+		NarrowImageAtomicOps(*gpu);
 	} else if (test == "runtime-format-stores") {
 		RuntimeFormatStores(*gpu);
 		RuntimeFormatLoads16(*gpu);

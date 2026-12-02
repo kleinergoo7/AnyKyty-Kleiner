@@ -56,8 +56,12 @@ void CheckUnmap() {
 void CheckWindows() {
 	MirrorWindowTable empty(8 * Window, 0);
 	Check(!empty.Map(0, 1), "empty mirror");
+	MirrorWindowTable moving(5 * Window + 8, 2 * Window + 4);
+	Check(moving.Map(2 * Window, 4) && moving.Offset(2 * Window) == 2 * Window, "window in the truncated last slot");
+	Check(moving.Map(2 * Window + 3, 2) && moving.Offset(2 * Window + 4) + 1 == moving.Offset(2 * Window + 5) &&
+	          moving.Offset(2 * Window + 5) < 2 * Window, "window without GPU use leaves the truncated slot");
 	MirrorWindowTable map(5 * Window + 8, 2 * Window + 4);
-	Check(map.Map(2 * Window, 4), "exact last four bytes of the mirror");
+	Check(map.Map(2 * Window, 4, true), "exact last four bytes of the mirror");
 	Check(map.Offset(2 * Window + 3) == 2 * Window + 3, "last translated byte");
 	Check(!map.Map(2 * Window + 3, 2) && map.Offset(2 * Window + 4) == UINT64_MAX, "truncated physical window");
 	Check(!map.Map(UINT64_MAX, 2) && !map.Map(1, UINT64_MAX) && !map.Map(0, 0), "overflow and empty requests");
@@ -69,8 +73,11 @@ void CheckWindows() {
 	Check(map.Offset(5 * Window) == slot, "invalid release preserves assignment");
 	map.Free(5 * Window);
 	Check(map.Offset(5 * Window) == UINT64_MAX && map.GuestOffset(slot) == UINT64_MAX, "bidirectional release");
+	MirrorWindowTable unused(8 * Window, 3 * Window);
+	Check(unused.Map(3 * Window, 1) && unused.Map(3 * Window - 1, 2), "window without GPU use leaves slot zero for its lower neighbour");
+	Check(unused.Offset(3 * Window) == unused.Offset(3 * Window - 1) + 1 && !unused.Pinned(3 * Window), "moved window stays unpinned");
 	MirrorWindowTable anchored(8 * Window, 3 * Window);
-	Check(anchored.Map(3 * Window, 1), "anchor in physical slot zero");
+	Check(anchored.Map(3 * Window, 1, true) && anchored.Pinned(3 * Window), "anchor in physical slot zero");
 	Check(!anchored.Map(3 * Window - 1, 2) && anchored.Offset(3 * Window - 1) == UINT64_MAX, "anchor underflow is atomic");
 	Check(anchored.Map(3 * Window, 3 * Window) && anchored.Map(4 * Window - 1, 2), "exact capacity and duplicate mapping");
 	Check(!anchored.Map(0, 1) && !anchored.Map(3 * Window, 3 * Window + 1), "capacity plus one");
@@ -79,44 +86,156 @@ void CheckWindows() {
 	Check(anchored.Offset(3 * Window) == 0 && anchored.Offset(5 * Window) == 2 * Window, "conflict preserves both anchors");
 }
 
+void CheckStraddle() {
+	MirrorWindowTable table(8 * Window, 4 * Window);
+	Check(table.Map(2 * Window, 1) && table.Map(5 * Window, 1) && table.Map(6 * Window + 4, 1), "three single windows");
+	Check(table.Offset(5 * Window) == Window && table.Offset(6 * Window) == 0 && table.Offset(2 * Window) == 2 * Window,
+	      "two neighbour windows on non-adjacent slots, the next slot of the lower one held by another window");
+	Check(table.Map(6 * Window - 8, 16), "a range across two windows on non-adjacent slots is mapped");
+	Check(table.Offset(6 * Window + 7) - table.Offset(6 * Window - 8) == 15, "the range is contiguous in the mirror");
+	Check(table.Offset(2 * Window) == 2 * Window, "the window outside the range keeps its slot");
+	for (const uint64_t window: {2, 5, 6}) {
+		Check(table.GuestOffset(table.Offset(window * Window)) == window * Window, "reverse lookup after the move");
+	}
+	Check(table.Map(6 * Window - 8, 16) && table.Offset(6 * Window + 7) - table.Offset(6 * Window - 8) == 15, "the range maps again");
+
+	MirrorWindowTable held(8 * Window, 4 * Window);
+	Check(held.Map(2 * Window, 1) && held.Map(5 * Window, 1, true) && held.Map(6 * Window + 4, 1), "lower window used by the GPU");
+	const auto lower = held.Offset(5 * Window);
+	Check(held.Map(6 * Window - 8, 16, true), "a range across a used window and a window on a non-adjacent slot is mapped");
+	Check(held.Offset(5 * Window) == lower && held.Offset(6 * Window) == lower + Window, "the used window keeps its slot");
+	Check(held.Pinned(5 * Window) && held.Pinned(6 * Window) && !held.Pinned(2 * Window), "the range is pinned, not the occupant");
+	Check(held.Offset(2 * Window) != UINT64_MAX && held.Offset(2 * Window) / Window != lower / Window + 1 &&
+	          held.GuestOffset(held.Offset(2 * Window)) == 2 * Window, "the occupant of the next slot moved and kept a slot");
+
+	MirrorWindowTable busy(8 * Window, 4 * Window);
+	Check(busy.Map(2 * Window, 1, true) && busy.Map(5 * Window, 1, true) && busy.Map(6 * Window + 4, 1), "occupant used by the GPU");
+	const std::array before {busy.Offset(2 * Window), busy.Offset(5 * Window), busy.Offset(6 * Window)};
+	Check(!busy.Map(6 * Window - 8, 16, true), "a used occupant of the next slot of a used window is not moved");
+	Check(std::array {busy.Offset(2 * Window), busy.Offset(5 * Window), busy.Offset(6 * Window)} == before && !busy.Pinned(6 * Window),
+	      "the refusal changes nothing");
+
+	MirrorWindowTable both(8 * Window, 4 * Window);
+	Check(both.Map(2 * Window, 1) && both.Map(5 * Window, 1, true) && both.Map(6 * Window + 4, 1, true), "both windows used by the GPU");
+	Check(!both.Map(6 * Window - 8, 16) && both.Offset(5 * Window) == Window && both.Offset(6 * Window) == 0,
+	      "two used windows on non-adjacent slots keep their slots");
+	both.Free(6 * Window);
+	Check(!both.Pinned(6 * Window) && both.Map(6 * Window - 8, 16) && both.Offset(6 * Window) == both.Offset(5 * Window) + Window,
+	      "a released window is placed again next to its neighbour");
+}
+
+void CheckRefusedRange() {
+	constexpr uint64_t Mirror = uint64_t{768} << 30;
+	constexpr uint64_t Slots = Mirror / Window;
+	constexpr uint64_t Address = 0x5084ea2c00, Bytes = 0x2c6500;
+	constexpr uint64_t Lower = Address / Window, Upper = Lower + 1, Occupant = Lower + Slots;
+	static_assert(Upper == (Address + Bytes - 1) / Window && Occupant % Slots == Lower);
+	for (const bool used: {false, true}) {
+		MirrorWindowTable table(End, Mirror);
+		Check(table.Map(Upper * Window, 1, used) && table.Offset(Upper * Window) == Upper * Window, "upper window on its home slot");
+		Check(table.Map(Occupant * Window, 1) && table.Offset(Occupant * Window) == Lower * Window, "another window on the home slot of the lower one");
+		Check(table.Map(Lower * Window, 1) && table.Offset(Lower * Window) == 0, "lower window pushed to the first free slot");
+		Check(table.Map(Address, Bytes, true), "the range refused in the session is mapped");
+		Check(table.Offset(Address + Bytes - 1) - table.Offset(Address) == Bytes - 1, "the refused range is contiguous");
+		Check(!used || table.Offset(Upper * Window) == Upper * Window, "the upper window used by the GPU keeps its slot");
+		Check(table.GuestOffset(table.Offset(Occupant * Window)) == Occupant * Window, "the other window keeps a slot");
+	}
+}
+
 void CheckSequences() {
 	constexpr unsigned guests = 9, slots = 4;
 	constexpr uint64_t capacity = (slots - 1) * Window + Window / 2;
+	constexpr uint64_t none = UINT64_MAX;
 	MirrorWindowTable table(guests * Window, capacity);
 	std::mt19937 random(153);
-	for (unsigned iteration = 0; iteration < 10000; ++iteration) {
+	unsigned moved = 0, refused = 0, evicted = 0;
+	for (unsigned iteration = 0; iteration < 40000; ++iteration) {
 		const unsigned first = random() % guests;
 		if (random() % 4 == 0) {
 			table.Free(first * Window);
-			Check(table.Offset(first * Window) == UINT64_MAX, "release removes the guest window");
+			Check(table.Offset(first * Window) == none && !table.Pinned(first * Window), "release removes the guest window and its pin");
 			continue;
 		}
+		const bool pin = random() % 3 == 0;
 		const unsigned count = 1 + random() % (guests - first);
 		const uint64_t start = first * Window + random() % Window;
 		const uint64_t finish = count == 1 ? start + 1 : (first + count - 1) * Window + 1 + random() % Window;
 		std::array<uint64_t, guests> before;
-		for (unsigned g = 0; g < guests; ++g) before[g] = table.Offset(g * Window);
-		bool possible = false;
-		for (unsigned s = 0; s + count <= slots; ++s) {
-			bool fits = s * Window + (finish - first * Window) <= capacity;
-			for (unsigned n = 0; n < count; ++n) {
-				const auto offset = (s + n) * Window;
-				const auto owner = table.GuestOffset(offset);
-				fits &= before[first + n] == UINT64_MAX || before[first + n] == offset;
-				fits &= owner == UINT64_MAX || owner == (first + n) * Window;
-			}
-			possible |= fits;
+		std::array<bool, guests> pinned;
+		std::array<uint64_t, slots> holder;
+		for (unsigned g = 0; g < guests; ++g) {
+			before[g] = table.Offset(g * Window);
+			pinned[g] = table.Pinned(g * Window);
+			Check(!pinned[g] || before[g] != none, "a pinned window has a slot");
 		}
-		const bool accepted = table.Map(start, finish - start);
-		Check(accepted == possible, "admission agrees with exhaustive slot placements");
+		unsigned free_slots = 0;
+		for (unsigned s = 0; s < slots; ++s) {
+			const auto guest = table.GuestOffset(s * Window);
+			holder[s] = guest == none ? none : guest / Window;
+			free_slots += guest == none;
+		}
+		const auto inside = [&](uint64_t g) { return g >= first && g < first + count; };
+		bool possible = true;
+		uint64_t anchor = none;
+		for (unsigned n = 0; n < count; ++n) {
+			if (!pinned[first + n]) continue;
+			const auto slot = before[first + n] / Window;
+			if (slot < n || (anchor != none && anchor != slot - n)) possible = false;
+			anchor = slot - n;
+		}
+		bool feasible = false;
+		for (unsigned s = 0; possible && s + count <= slots; ++s) {
+			if (anchor != none && s != anchor) continue;
+			bool fits = s * Window + (start - first * Window) + (finish - start) <= capacity;
+			unsigned available = free_slots, evictees = 0;
+			for (unsigned n = 0; n < count; ++n) {
+				const auto owner = holder[s + n];
+				if (owner == none) {
+					--available;
+				} else if (!inside(owner)) {
+					fits &= !pinned[owner];
+					++evictees;
+				}
+			}
+			for (unsigned n = 0; n < count; ++n) {
+				const auto slot = before[first + n] / Window;
+				if (before[first + n] != none && (slot < s || slot >= s + count)) ++available;
+			}
+			feasible |= fits && evictees <= available;
+		}
+		const bool accepted = table.Map(start, finish - start, pin);
+		Check(accepted == feasible, "admission agrees with exhaustive placements that move only windows without GPU use");
+		const auto base = accepted ? table.Offset(first * Window) / Window : none;
+		unsigned placed_before = 0, placed_after = 0;
 		for (unsigned g = 0; g < guests; ++g) {
 			const auto offset = table.Offset(g * Window);
-			if (!accepted || g < first || g >= first + count || before[g] != UINT64_MAX)
-				Check(offset == before[g], "failed or unrelated mapping preserves its assignment");
-			if (offset != UINT64_MAX) Check(table.GuestOffset(offset) == g * Window, "reverse lookup after a sequence");
+			placed_before += before[g] != none;
+			placed_after += offset != none;
+			if (pinned[g]) Check(offset == before[g] && table.Pinned(g * Window), "a window with GPU use never moves");
+			if (!accepted) Check(offset == before[g] && table.Pinned(g * Window) == pinned[g], "a refusal changes nothing");
+			if (accepted && !inside(g)) {
+				Check(table.Pinned(g * Window) == pinned[g], "a window outside the range keeps its pin");
+				if (offset != before[g]) {
+					Check(before[g] / Window - base < count && offset != none && !pinned[g], "only an unpinned occupant of the range's slots moves");
+					++evicted;
+				}
+			}
+			if (accepted && inside(g)) {
+				Check(offset / Window == base + (g - first), "every window of the range is on its slot");
+				Check(!pin || table.Pinned(g * Window), "a pinned range pins its windows");
+				moved += before[g] != none && before[g] != offset;
+			}
+			if (offset != none) Check(table.GuestOffset(offset) == g * Window, "reverse lookup after a sequence");
 		}
-		if (accepted) Check(table.Offset(finish - 1) - table.Offset(start) == finish - start - 1, "whole admitted span is contiguous");
+		refused += !accepted;
+		if (accepted) {
+			Check(table.Offset(finish - 1) - table.Offset(start) == finish - start - 1, "whole admitted span is contiguous");
+			unsigned fresh = 0;
+			for (unsigned n = 0; n < count; ++n) fresh += before[first + n] == none;
+			Check(placed_after == placed_before + fresh, "no window loses its slot");
+		}
 	}
+	Check(moved != 0 && evicted != 0 && refused != 0, "the sequences move range windows, move occupants and refuse");
 }
 
 MirrorWindowTable syscall_windows(End, Window);
@@ -177,6 +296,8 @@ void CheckKernelAdmission() {
 int main() {
 	CheckApertures();
 	CheckUnmap();
+	CheckStraddle();
+	CheckRefusedRange();
 	CheckWindows();
 	CheckSequences();
 	CheckKernelAdmission();

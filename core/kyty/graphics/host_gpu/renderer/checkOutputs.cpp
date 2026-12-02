@@ -69,6 +69,10 @@ bool CollectCheckOutputs(RenderContext& context, const PreparedBindings& binding
 			reason = "writes a depth or multisampled image";
 			return false;
 		}
+		if (IsPromotedR8(image.info)) {
+			reason = "writes an 8-bit image held in 32-bit texels";
+			return false;
+		}
 		outputs.push_back({.key = image.info.data.address, .size = image.info.LinearSize(), .kind = 1,
 		                   .image = binding.image_id.index});
 	}

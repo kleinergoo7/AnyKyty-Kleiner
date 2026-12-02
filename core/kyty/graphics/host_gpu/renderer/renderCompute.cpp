@@ -673,7 +673,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		BindSharedMemory(m_context, input_info, bindings);
 		const uint64_t invocations_x = use_thread_dimensions ? 0u
 		    : uint64_t {input_info.threads_num[0]} * thread_group_x;
-		RebindBuffers(bindings, invocations_x);
+		const ShaderRecompiler::IR::BufferReachDispatch reach_dispatch {
+		    .groups  = {thread_group_x, thread_group_y, thread_group_z},
+		    .threads = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]}};
+		RebindBuffers(bindings, invocations_x, rt_pass == 0 || rt_pass >= 5 ? &reach_dispatch : nullptr);
 		m_context.GetOcclusionQueries().WriteForReaders();
 
 		const auto vk_buffer = buffer.Handle();
