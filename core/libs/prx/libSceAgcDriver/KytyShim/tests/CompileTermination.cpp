@@ -97,11 +97,15 @@ int Cancel() {
     Check(std::chrono::steady_clock::now() - cancelled < 1s, "the cancelled caller waited for the compile");
     Check(!result, "the cancelled caller received a result");
     Check(!compile.Run([] { return 8; }), "a compile started after the cancellation");
+    Check(!compile.JoinUntil(std::chrono::steady_clock::now() + 100ms),
+          "JoinUntil returned true while an abandoned compile was still running");
     {
         std::lock_guard lock(mutex);
         released = true;
     }
     changed.notify_all();
+    Check(compile.JoinUntil(std::chrono::steady_clock::now() + 2s),
+          "JoinUntil returned false after the abandoned compile finished");
     compile.Join();
     const auto abandoned = compile.TakeAbandoned();
     Check(abandoned.size() == 1 && abandoned.front() == 7, "the abandoned result was not kept for destruction");

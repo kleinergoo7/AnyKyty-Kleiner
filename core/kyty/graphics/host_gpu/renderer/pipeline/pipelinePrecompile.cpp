@@ -424,7 +424,32 @@ PipelineCache::PipelineStall PipelineCache::GetPipelineStall() const {
 }
 
 void PipelineCache::StartPrecompile() {
-	m_precompile = std::jthread([this](const std::stop_token& stop) { Precompile(stop); });
+	std::lock_guard lock(m_precompile_mutex);
+	m_precompile_active = true;
+	m_precompile = std::jthread([this](const std::stop_token& stop) {
+		struct ActiveGuard {
+			PipelineCache& owner;
+			~ActiveGuard() {
+				{
+					std::lock_guard guard_lock(owner.m_precompile_mutex);
+					owner.m_precompile_active = false;
+				}
+				owner.m_precompile_done.notify_all();
+			}
+		};
+		const ActiveGuard active_guard {*this};
+		Precompile(stop);
+	});
+}
+
+void PipelineCache::RequestStopPrecompile() {
+	std::lock_guard lock(m_precompile_mutex);
+	if (m_precompile.joinable()) m_precompile.request_stop();
+}
+
+bool PipelineCache::WaitPrecompileUntil(std::chrono::steady_clock::time_point deadline) {
+	std::unique_lock lock(m_precompile_mutex);
+	return m_precompile_done.wait_until(lock, deadline, [this] { return !m_precompile_active; });
 }
 
 void PipelineCache::Precompile(const std::stop_token& stop) {

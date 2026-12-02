@@ -2,6 +2,7 @@
 #define KYTY_FOREGROUND_COMPILE_H
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
@@ -34,6 +35,7 @@ public:
 		if (m_idle >= m_queue.size()) {
 			m_changed.notify_all();
 		} else {
+			++m_active_workers;
 			m_workers.emplace_back([this] { Work(); });
 		}
 		m_changed.wait(lock, [&] { return job->finished || Cancelled(); });
@@ -67,6 +69,18 @@ public:
 		}
 	}
 
+	[[nodiscard]] bool JoinUntil(std::chrono::steady_clock::time_point deadline) {
+		Cancel();
+		{
+			std::unique_lock lock(m_mutex);
+			if (!m_changed.wait_until(lock, deadline, [this] { return m_active_workers == 0; })) {
+				return false;
+			}
+		}
+		Join();
+		return true;
+	}
+
 	std::vector<Result> TakeAbandoned() {
 		std::lock_guard lock(m_mutex);
 		return std::exchange(m_abandoned, {});
@@ -87,6 +101,17 @@ private:
 	};
 
 	void Work() {
+		struct ActiveGuard {
+			ForegroundCompile& owner;
+			~ActiveGuard() {
+				{
+					std::lock_guard guard_lock(owner.m_mutex);
+					--owner.m_active_workers;
+				}
+				owner.m_changed.notify_all();
+			}
+		};
+		const ActiveGuard active_guard {*this};
 		std::unique_lock lock(m_mutex);
 		for (;;) {
 			m_idle++;
@@ -115,6 +140,7 @@ private:
 	std::vector<std::thread>          m_workers;
 	std::vector<Result>               m_abandoned;
 	std::size_t                       m_idle = 0;
+	std::size_t                       m_active_workers = 0;
 	std::atomic<bool>                 m_cancelled {false};
 };
 

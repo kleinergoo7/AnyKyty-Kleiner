@@ -143,7 +143,7 @@ bool RenderContext::ShutdownGpu(bool closing_process) {
 			m_faults_closed.store(true, std::memory_order_release);
 		}
 		if (!drain_completions()) return defer("GPU completions from the final page faults");
-		m_pipeline_cache.StopCompileWorkers();
+		if (!m_pipeline_cache.StopCompileWorkersUntil(deadline)) return defer("shader compile workers");
 	}
 	if (m_gpu == nullptr) return true;
 	m_gpu->Shutdown();

@@ -535,6 +535,7 @@ public:
 	bool WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done, uint32_t& total,
 	                            bool& memory_paused, std::string* strict_failure = nullptr);
 	void FlushManifestRecording();
+	[[nodiscard]] bool StopCompileWorkersUntil(std::chrono::steady_clock::time_point deadline);
 	void StopCompileWorkers();
 	void StopManifestAdmission();
 	void CancelCompileWaits();
@@ -814,8 +815,10 @@ private:
 #endif
 	std::mutex                                               m_job_mutex;
 	std::condition_variable                                  m_job_available;
+	std::condition_variable                                  m_workers_done;
 	std::deque<std::unique_ptr<CompileJob>>                  m_jobs;
 	bool                                                     m_stopping = false;
+	size_t                                                   m_workers_active = 0;
 	std::vector<std::jthread>                                m_workers;
 
 	ShaderStoreWriter m_store;
@@ -884,6 +887,8 @@ private:
 	template <typename InputInfo>
 	void RunCompileJob(CompileJob& job, InputInfo& input_info);
 	void CompileWorker(const std::stop_token& stop);
+	void RequestStopWorkers();
+	[[nodiscard]] bool WaitWorkersUntil(std::chrono::steady_clock::time_point deadline);
 	void StopWorkers();
 #if defined(ANYPS5_KYTY)
 	bool ComputePipelineReady(const ShaderModule& module, bool ahead = false);
@@ -985,11 +990,13 @@ private:
 	std::mutex                                                       m_async_mutex;
 	std::condition_variable                                          m_async_available;
 	std::condition_variable                                          m_async_finished;
+	std::condition_variable                                          m_async_done;
 	std::deque<AsyncPipelineJob>                                     m_async_jobs;
 	std::deque<AsyncPipelineJob>                                     m_async_sibling_jobs;
 	void QueueSiblingPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
 	                          const ShaderModule* pixel);
 	bool                                                             m_async_stopping = false;
+	size_t                                                           m_async_active = 0;
 	std::vector<std::jthread>                                        m_async_threads;
 #if defined(ANYPS5_KYTY)
 	std::condition_variable                                          m_rehydrate_available;
@@ -1000,9 +1007,14 @@ private:
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_claimed_graphics;
 	std::unordered_set<uint64_t>                                     m_claimed_compute;
 
-	std::jthread m_precompile;
-	void         StartPrecompile();
-	void         Precompile(const std::stop_token& stop);
+	std::mutex              m_precompile_mutex;
+	std::condition_variable m_precompile_done;
+	bool                    m_precompile_active = false;
+	std::jthread            m_precompile;
+	void                    StartPrecompile();
+	void                    RequestStopPrecompile();
+	[[nodiscard]] bool      WaitPrecompileUntil(std::chrono::steady_clock::time_point deadline);
+	void                    Precompile(const std::stop_token& stop);
 
 	struct PipelineStall {
 		uint32_t                              threads = 0;
@@ -1117,8 +1129,10 @@ private:
 	struct ChainJob;
 	std::mutex                              m_chain_mutex;
 	std::condition_variable                 m_chain_available;
+	std::condition_variable                 m_chain_done;
 	std::deque<std::unique_ptr<ChainJob>>   m_chain_jobs;
 	bool                                    m_chain_stopping = false;
+	size_t                                  m_chain_active = 0;
 	std::vector<std::jthread>               m_chain_threads;
 	std::atomic<uint64_t> m_async_first_waits {0}, m_async_first_wait_ns {0}, m_async_first_ready {0},
 	    m_async_probes {0}, m_async_probe_ns {0}, m_async_created_now {0};
@@ -1128,6 +1142,8 @@ private:
 	void NoteFirstWait(std::chrono::steady_clock::time_point started, bool ready);
 	void QueueChain(std::unique_ptr<ChainJob>&& job);
 	void ChainWorker(uint32_t index);
+	void RequestStopChains();
+	[[nodiscard]] bool WaitChainsUntil(std::chrono::steady_clock::time_point deadline);
 	void StopChains();
 	void RunChain(ChainJob& job);
 	template <typename InputInfo>
@@ -1141,6 +1157,8 @@ private:
 #if defined(ANYPS5_KYTY)
 	void RehydrateWorker(const std::stop_token& stop);
 #endif
+	void RequestStopAsyncPipelines();
+	[[nodiscard]] bool WaitAsyncPipelinesUntil(std::chrono::steady_clock::time_point deadline);
 	void StopAsyncPipelines();
 	bool WaitGraphicsPipeline(std::unique_lock<std::mutex>& lock, const GraphicsPipelineKey& key,
 	                          std::optional<std::chrono::steady_clock::time_point> until);
@@ -1224,6 +1242,8 @@ private:
 	bool                           m_manifest_warm = false;
 
 	void OpenManifest();
+	void RequestStopManifest();
+	[[nodiscard]] bool WaitManifestUntil(std::chrono::steady_clock::time_point deadline);
 	void CloseManifest();
 	void RecordModule(const ProgramKey& key, const ShaderRecompiler::CompileOptions& options,
 	                  std::span<const uint32_t> code, uint32_t push_data_cursor,

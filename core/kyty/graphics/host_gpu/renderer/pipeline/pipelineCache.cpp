@@ -2219,14 +2219,22 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	WarmSrtWalkers();
 	const uint32_t compile_workers =
 	    std::clamp<uint32_t>(std::thread::hardware_concurrency() / 2u, CompileWorkers, 16u);
-	for (uint32_t i = 0; i < compile_workers; i++) {
-		m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
+	{
+		std::lock_guard lock(m_job_mutex);
+		for (uint32_t i = 0; i < compile_workers; i++) {
+			m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
+			++m_workers_active;
+		}
 	}
 #if defined(ANYPS5_KYTY)
 	if (m_libraries != nullptr) {
 		const auto& chain = PipelineChainThreads();
-		for (uint32_t i = 0; i < chain.threads; i++) {
-			m_chain_threads.emplace_back([this, i] { ChainWorker(i); });
+		{
+			std::lock_guard lock(m_chain_mutex);
+			for (uint32_t i = 0; i < chain.threads; i++) {
+				m_chain_threads.emplace_back([this, i] { ChainWorker(i); });
+				++m_chain_active;
+			}
 		}
 		if (chain.capped) {
 			PipelineCacheLog("[kyty-gpl] KYTY_PIPELINE_CHAIN_THREADS={} is above {}: {} pipeline chain threads run",
@@ -2246,17 +2254,22 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			return *end == '\0' && parsed != 0 ? static_cast<uint32_t>(std::clamp<uint64_t>(parsed, 1u, 16u))
 			                                   : fallback;
 		}();
-		for (uint32_t i = 0; i < async_threads; i++) {
-			m_async_threads.emplace_back([this](const std::stop_token& stop) { AsyncPipelineWorker(stop); });
-		}
-#if defined(ANYPS5_KYTY)
-		if (!m_graphics.precache_rebuild_vulkan) {
-			constexpr uint32_t RehydrateThreads = 6;
-			for (uint32_t i = 0; i < RehydrateThreads; i++) {
-				m_rehydrate_threads.emplace_back([this](const std::stop_token& stop) { RehydrateWorker(stop); });
+		{
+			std::lock_guard lock(m_async_mutex);
+			for (uint32_t i = 0; i < async_threads; i++) {
+				m_async_threads.emplace_back([this](const std::stop_token& stop) { AsyncPipelineWorker(stop); });
+				++m_async_active;
 			}
-		}
+#if defined(ANYPS5_KYTY)
+			if (!m_graphics.precache_rebuild_vulkan) {
+				constexpr uint32_t RehydrateThreads = 6;
+				for (uint32_t i = 0; i < RehydrateThreads; i++) {
+					m_rehydrate_threads.emplace_back([this](const std::stop_token& stop) { RehydrateWorker(stop); });
+					++m_async_active;
+				}
+			}
 #endif
+		}
 	}
 	m_async_handoff = !m_async_threads.empty() || m_manifest_warm;
 	StartPrecompile();
@@ -2272,6 +2285,35 @@ void PipelineCache::CancelCompileWaits() {
 
 void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
 	m_cancel_on_stop.emplace(std::move(stop), std::function<void()>([this] { CancelCompileWaits(); }));
+}
+
+bool PipelineCache::StopCompileWorkersUntil(std::chrono::steady_clock::time_point deadline) {
+	if (m_compile_workers_stopped) return true;
+	m_cancel_on_stop.reset();
+	CancelCompileWaits();
+	RequestStopPrecompile();
+#if defined(ANYPS5_KYTY)
+	RequestStopChains();
+#endif
+	RequestStopWorkers();
+	RequestStopManifest();
+	RequestStopAsyncPipelines();
+#if defined(ANYPS5_KYTY)
+	if (m_libraries != nullptr) m_libraries->RequestStop();
+#endif
+	if (!m_foreground_compile.JoinUntil(deadline)) return false;
+	if (!WaitPrecompileUntil(deadline)) return false;
+#if defined(ANYPS5_KYTY)
+	if (!WaitChainsUntil(deadline)) return false;
+#endif
+	if (!WaitWorkersUntil(deadline)) return false;
+	if (!WaitManifestUntil(deadline)) return false;
+	if (!WaitAsyncPipelinesUntil(deadline)) return false;
+#if defined(ANYPS5_KYTY)
+	if (m_libraries != nullptr && !m_libraries->StopUntil(deadline)) return false;
+#endif
+	StopCompileWorkers();
+	return true;
 }
 
 void PipelineCache::StopCompileWorkers() {
@@ -3531,6 +3573,17 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 }
 
 void PipelineCache::CompileWorker(const std::stop_token& stop) {
+	struct ActiveGuard {
+		PipelineCache& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard guard_lock(owner.m_job_mutex);
+				--owner.m_workers_active;
+			}
+			owner.m_workers_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_ShaderCompile");
 	for (;;) {
 		std::unique_ptr<CompileJob> job;
@@ -3572,12 +3625,24 @@ void PipelineCache::CompileWorker(const std::stop_token& stop) {
 	}
 }
 
-void PipelineCache::StopWorkers() {
+void PipelineCache::RequestStopWorkers() {
 	{
 		std::lock_guard lock(m_job_mutex);
 		m_stopping = true;
+		for (auto& thread: m_workers) {
+			thread.request_stop();
+		}
 	}
 	m_job_available.notify_all();
+}
+
+bool PipelineCache::WaitWorkersUntil(std::chrono::steady_clock::time_point deadline) {
+	std::unique_lock lock(m_job_mutex);
+	return m_workers_done.wait_until(lock, deadline, [this] { return m_workers_active == 0; });
+}
+
+void PipelineCache::StopWorkers() {
+	RequestStopWorkers();
 	m_workers.clear();
 }
 
@@ -3610,17 +3675,37 @@ void PipelineCache::QueueChain(std::unique_ptr<ChainJob>&& job) {
 	m_chain_available.notify_one();
 }
 
-void PipelineCache::StopChains() {
+void PipelineCache::RequestStopChains() {
 	{
 		std::lock_guard lock(m_chain_mutex);
 		m_chain_stopping = true;
 		m_chain_jobs.clear();
 	}
 	m_chain_available.notify_all();
+}
+
+bool PipelineCache::WaitChainsUntil(std::chrono::steady_clock::time_point deadline) {
+	std::unique_lock lock(m_chain_mutex);
+	return m_chain_done.wait_until(lock, deadline, [this] { return m_chain_active == 0; });
+}
+
+void PipelineCache::StopChains() {
+	RequestStopChains();
 	m_chain_threads.clear();
 }
 
 void PipelineCache::ChainWorker(uint32_t index) {
+	struct ActiveGuard {
+		PipelineCache& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard lock(owner.m_chain_mutex);
+				--owner.m_chain_active;
+			}
+			owner.m_chain_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineChain");
 	PlaceBackgroundCompileThread(false);
 	ShaderRecompiler::IR::UsePlanScratchSlot(ShaderRecompiler::IR::ResourcePlan::FirstChainScratchSlot + index);
@@ -3932,7 +4017,7 @@ void PipelineCache::LogPipelineUse() {
 	                 compute.s300, compute.never);
 }
 
-void PipelineCache::StopAsyncPipelines() {
+void PipelineCache::RequestStopAsyncPipelines() {
 	{
 		std::lock_guard lock(m_async_mutex);
 		m_async_stopping = true;
@@ -3940,13 +4025,28 @@ void PipelineCache::StopAsyncPipelines() {
 		m_async_sibling_jobs.clear();
 #if defined(ANYPS5_KYTY)
 		m_rehydrate_jobs.clear();
+		for (auto& thread: m_rehydrate_threads) {
+			thread.request_stop();
+		}
 #endif
+		for (auto& thread: m_async_threads) {
+			thread.request_stop();
+		}
 	}
 	m_async_available.notify_all();
 #if defined(ANYPS5_KYTY)
 	m_rehydrate_available.notify_all();
 #endif
 	m_async_finished.notify_all();
+}
+
+bool PipelineCache::WaitAsyncPipelinesUntil(std::chrono::steady_clock::time_point deadline) {
+	std::unique_lock lock(m_async_mutex);
+	return m_async_done.wait_until(lock, deadline, [this] { return m_async_active == 0; });
+}
+
+void PipelineCache::StopAsyncPipelines() {
+	RequestStopAsyncPipelines();
 	m_async_threads.clear();
 #if defined(ANYPS5_KYTY)
 	m_rehydrate_threads.clear();
@@ -3955,6 +4055,17 @@ void PipelineCache::StopAsyncPipelines() {
 
 #if defined(ANYPS5_KYTY)
 void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
+	struct ActiveGuard {
+		PipelineCache& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard lock(owner.m_async_mutex);
+				--owner.m_async_active;
+			}
+			owner.m_async_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineRehydrate");
 	for (;;) {
 		AsyncPipelineJob job;
@@ -4010,6 +4121,17 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 #endif
 
 void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
+	struct ActiveGuard {
+		PipelineCache& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard lock(owner.m_async_mutex);
+				--owner.m_async_active;
+			}
+			owner.m_async_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineAsync");
 	for (;;) {
 		AsyncPipelineJob job;

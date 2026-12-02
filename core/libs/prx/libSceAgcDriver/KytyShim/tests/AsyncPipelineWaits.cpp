@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/KytyShim/src/Runtime.hpp"
+#include "TestVulkanDevice.h"
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
@@ -11,6 +13,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/window.h"
@@ -836,6 +839,77 @@ void CancelForegroundCompile(PipelineCache& cache, const Module& module) {
 	SetGate(true);
 }
 
+void BoundedShutdownDefersOnBlockedCompiles(GraphicContext& graphics, const std::vector<uint32_t>& code) {
+	{
+		NoImageHeap  heap;
+		const Module foreground(graphics, code, 0xa5c00f0u);
+		PipelineCache cache(graphics, &heap, {}, true, 1, 1);
+		struct GateReset {
+			~GateReset() { SetGate(true); }
+		} gate_reset;
+		SetGate(false);
+		const auto entered = ComputeEntered();
+		auto waiter = WaitCompute(cache, foreground);
+		Require(WaitComputeEntered(entered), "the foreground compile did not enter the driver for bounded shutdown");
+		cache.CancelCompileWaits();
+		Require(waiter.wait_for(Woken) == std::future_status::ready,
+		        "cancelled foreground compile waiter did not wake while worker stayed blocked");
+		Check(waiter.get().pipeline == nullptr, "the cancelled compile wait received a pipeline");
+		const auto start = std::chrono::steady_clock::now();
+		const bool stopped = cache.StopCompileWorkersUntil(start + 120ms);
+		Check(!stopped, "StopCompileWorkersUntil returned true while a foreground compile was blocked");
+		Check(std::chrono::steady_clock::now() - start < 2s, "StopCompileWorkersUntil blocked past its deadline");
+		SetGate(true);
+		Require(cache.StopCompileWorkersUntil(std::chrono::steady_clock::now() + Woken),
+		        "StopCompileWorkersUntil did not drain after the compile unblocked");
+	}
+}
+
+void BoundedRendererShutdown() {
+	KytyShimTests::TestVulkanDevice gpu;
+	if (const auto* unavailable = gpu.Initialize(false, true)) {
+		Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, unavailable);
+		return;
+	}
+	Require(gpu.graphics.CreateAllocator(), "could not create the Vulkan allocator");
+	struct ComputeGateScope {
+		PFN_vkCreateComputePipelines previous;
+		PFN_vkCreateComputePipelines previous_real;
+
+		ComputeGateScope()
+		    : previous(VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines), previous_real(g_gate.real) {
+			g_gate.real                                            = previous;
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = GatedCreateComputePipelines;
+		}
+		~ComputeGateScope() {
+			SetGate(true);
+			VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = previous;
+			g_gate.real                                            = previous_real;
+		}
+	} gate_scope;
+	const auto    code = EmptyComputeShader();
+	const Module  blocked(gpu.graphics, code, 0xa5c00f1u);
+	RenderContext renderer(gpu.graphics, {});
+	struct GateReset {
+		~GateReset() { SetGate(true); }
+	} gate_reset;
+	Require(Access::AsyncWorkersRunning(renderer.GetPipelineCache()),
+	        "the renderer pipeline cache started no async workers");
+	renderer.InitializeGpu(nullptr);
+	SetGate(false);
+	const auto entered = ComputeEntered();
+	Access::QueueComputeAhead(renderer.GetPipelineCache(), blocked.module);
+	Require(WaitComputeEntered(entered), "the async worker did not enter the driver for renderer shutdown");
+	const auto start   = std::chrono::steady_clock::now();
+	const bool stopped = renderer.ShutdownGpu(true);
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+	Check(!stopped, "ShutdownGpu(true) completed while a compile worker was still blocked");
+	Check(elapsed < 4s, "ShutdownGpu(true) exceeded the 2 s budget while blocked in compile");
+	Check(!renderer.GetGpu().IsStopping(), "ShutdownGpu(true) stopped the GPU after deferring on compile workers");
+	SetGate(true);
+	Require(renderer.ShutdownGpu(true), "ShutdownGpu(true) did not complete after the compile unblocked");
+}
+
 struct GraphicsModules {
 	GraphicContext&                    graphics;
 	ShaderModule                       vertex;
@@ -1597,6 +1671,7 @@ int Run(GraphicContext& graphics) {
 		SaveDriverCache(cache, graphics);
 		CancelForegroundCompile(cache, foreground);
 	}
+	BoundedShutdownDefersOnBlockedCompiles(graphics, code);
 	CancelWakesWorkerWaits(graphics, code);
 	CancelWakesTranslationWait(graphics);
 	SyncCompilesRunTogether(graphics, code);
@@ -1633,9 +1708,7 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = g_create_graphics_pipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;
-	if (g_failures != 0) return 1;
-	std::printf("%s: ok\n", Name);
-	return 0;
+	return g_failures != 0 ? 1 : 0;
 }
 
 #if defined(__linux__)
@@ -1721,16 +1794,22 @@ extern "C" int RunKytyAsyncPipelineWaitsTest() {
 		const Common::SoftExitScope soft_exit;
 		Common::InitializeThreads();
 		KytyShim::StartRuntime();
-		Device      device;
-		std::string error;
-		if (!CreateHeadlessVulkan(device.graphics, nullptr, error)) {
-			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr &&
-			                      !error.starts_with("missing required Vulkan device extension ");
-			std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", Name, required ? "FAILED" : "skipped",
-			             error.c_str());
-			return required ? 1 : 77;
+		{
+			Device      device;
+			std::string error;
+			if (!CreateHeadlessVulkan(device.graphics, nullptr, error)) {
+				const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr &&
+				                      !error.starts_with("missing required Vulkan device extension ");
+				std::fprintf(stderr, "%s: %s, no usable Vulkan device (%s)\n", Name, required ? "FAILED" : "skipped",
+				             error.c_str());
+				return required ? 1 : 77;
+			}
+			if (Run(device.graphics) != 0) return 1;
 		}
-		return Run(device.graphics);
+		BoundedRendererShutdown();
+		if (g_failures != 0) return 1;
+		std::printf("%s: ok\n", Name);
+		return 0;
 	} catch (const std::exception& error) {
 		std::fprintf(stderr, "FAILED: %s: %s\n", Name, error.what());
 		return 1;

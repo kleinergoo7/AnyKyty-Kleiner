@@ -398,6 +398,11 @@ struct PipelineCache::ManifestState {
 	PrecompileMean                        module_time;
 	PrecompileMean                        pipeline_time;
 
+	std::condition_variable   workers_done;
+	size_t                    workers_active     = 0;
+	bool                      code_thread_active = false;
+	bool                      watcher_active     = false;
+	bool                      saver_active       = false;
 	std::vector<std::jthread> threads;
 	std::jthread              saver;
 
@@ -1270,11 +1275,26 @@ void PipelineCache::StartManifestWorkers() {
 	if (prefer_translation) {
 		ManifestLog("Pipeline manifest: {} spare workers prefer ready module translations", workers - driver_workers);
 	}
-	for (size_t i = 0; i < workers; i++) {
-		state.threads.emplace_back([this, i, driver_workers, prefer_translation](const std::stop_token& stop) {
-			const bool allow_large = i < driver_workers;
-			ManifestWorker(stop, allow_large, prefer_translation && !allow_large);
-		});
+	{
+		std::scoped_lock lock(state.mutex);
+		for (size_t i = 0; i < workers; i++) {
+			state.threads.emplace_back([this, i, driver_workers, prefer_translation](const std::stop_token& stop) {
+				struct ActiveGuard {
+					ManifestState& state_ref;
+					~ActiveGuard() {
+						{
+							std::scoped_lock guard_lock(state_ref.mutex);
+							--state_ref.workers_active;
+						}
+						state_ref.workers_done.notify_all();
+					}
+				};
+				const ActiveGuard active_guard {*m_manifest};
+				const bool allow_large = i < driver_workers;
+				ManifestWorker(stop, allow_large, prefer_translation && !allow_large);
+			});
+			++state.workers_active;
+		}
 	}
 }
 
@@ -1623,20 +1643,35 @@ void PipelineCache::OpenManifest() {
 		state.record_path = folders.back() / name;
 		ManifestLog("Pipeline manifest: recording into {}",
 		            Common::PathToString(state.record_path));
-		state.saver = std::jthread([this](const std::stop_token& stop) {
+		{
+			std::scoped_lock lock(state.mutex);
+			state.saver_active = true;
+			state.saver = std::jthread([this](const std::stop_token& stop) {
+				struct ActiveGuard {
+					ManifestState& state_ref;
+					~ActiveGuard() {
+						{
+							std::scoped_lock guard_lock(state_ref.mutex);
+							state_ref.saver_active = false;
+						}
+						state_ref.workers_done.notify_all();
+					}
+				};
+				const ActiveGuard active_guard {*m_manifest};
 #if defined(__linux__)
-			pthread_setname_np(pthread_self(), "kytyManifestSav");
+				pthread_setname_np(pthread_self(), "kytyManifestSav");
 #endif
-			constexpr auto Period = std::chrono::seconds(30);
-			auto           next   = std::chrono::steady_clock::now() + Period;
-			while (!stop.stop_requested()) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(250));
-				if (std::chrono::steady_clock::now() >= next) {
-					SaveManifestRecording();
-					next = std::chrono::steady_clock::now() + Period;
+				constexpr auto Period = std::chrono::seconds(30);
+				auto           next   = std::chrono::steady_clock::now() + Period;
+				while (!stop.stop_requested()) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(250));
+					if (std::chrono::steady_clock::now() >= next) {
+						SaveManifestRecording();
+						next = std::chrono::steady_clock::now() + Period;
+					}
 				}
-			}
-		});
+			});
+		}
 	}
 	if (!warm) {
 		return;
@@ -1674,25 +1709,54 @@ void PipelineCache::OpenManifest() {
 	QueueStoredStageLibraries();
 #endif
 	StartManifestWorkers();
-	state.code_path   = folders.back() / (stem + ".code");
-	state.code_thread = std::jthread([this](const std::stop_token& stop) { CodeStoreThread(stop); });
-	state.watcher = std::jthread([this](const std::stop_token& stop) {
-		KYTY_PROFILER_THREAD("Thread_PipelineManifestShared");
-		Common::Thread::LowerCurrentPriority();
-		constexpr auto Period = std::chrono::seconds(15);
-		auto           next   = std::chrono::steady_clock::now() + Period;
-		while (!stop.stop_requested()) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			{
-				std::scoped_lock lock(m_manifest->mutex);
-				m_manifest->SampleAdmission(std::chrono::steady_clock::now());
+	state.code_path = folders.back() / (stem + ".code");
+	{
+		std::scoped_lock lock(state.mutex);
+		state.code_thread_active = true;
+		state.code_thread = std::jthread([this](const std::stop_token& stop) {
+			struct ActiveGuard {
+				ManifestState& state_ref;
+				~ActiveGuard() {
+					{
+						std::scoped_lock guard_lock(state_ref.mutex);
+						state_ref.code_thread_active = false;
+					}
+					state_ref.workers_done.notify_all();
+				}
+			};
+			const ActiveGuard active_guard {*m_manifest};
+			CodeStoreThread(stop);
+		});
+		state.watcher_active = true;
+		state.watcher = std::jthread([this](const std::stop_token& stop) {
+			struct ActiveGuard {
+				ManifestState& state_ref;
+				~ActiveGuard() {
+					{
+						std::scoped_lock guard_lock(state_ref.mutex);
+						state_ref.watcher_active = false;
+					}
+					state_ref.workers_done.notify_all();
+				}
+			};
+			const ActiveGuard active_guard {*m_manifest};
+			KYTY_PROFILER_THREAD("Thread_PipelineManifestShared");
+			Common::Thread::LowerCurrentPriority();
+			constexpr auto Period = std::chrono::seconds(15);
+			auto           next   = std::chrono::steady_clock::now() + Period;
+			while (!stop.stop_requested()) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+				{
+					std::scoped_lock lock(m_manifest->mutex);
+					m_manifest->SampleAdmission(std::chrono::steady_clock::now());
+				}
+				if (std::chrono::steady_clock::now() >= next) {
+					ReloadSharedManifest();
+					next = std::chrono::steady_clock::now() + Period;
+				}
 			}
-			if (std::chrono::steady_clock::now() >= next) {
-				ReloadSharedManifest();
-				next = std::chrono::steady_clock::now() + Period;
-			}
-		}
-	});
+		});
+	}
 	ShaderSetMapListener(OnShaderMapped, this);
 }
 
@@ -1999,6 +2063,39 @@ void PipelineCache::ReloadSharedManifest() {
 	if (AddManifestRecords(loaded) != std::pair<uint32_t, uint32_t> {0, 0}) {
 		ShaderSetMapListener(OnShaderMapped, this);
 	}
+}
+
+void PipelineCache::RequestStopManifest() {
+	if (m_manifest == nullptr) {
+		return;
+	}
+	auto& state = *m_manifest;
+	if (m_manifest_warm) {
+		ShaderSetMapListener(nullptr, nullptr);
+	}
+	{
+		std::scoped_lock lock(state.mutex);
+		if (state.watcher.joinable()) state.watcher.request_stop();
+		if (state.saver.joinable()) state.saver.request_stop();
+		if (state.code_thread.joinable()) state.code_thread.request_stop();
+		for (auto& thread: state.threads) {
+			thread.request_stop();
+		}
+	}
+	state.admission_changed.notify_all();
+	state.available.notify_all();
+	state.code_available.notify_all();
+}
+
+bool PipelineCache::WaitManifestUntil(std::chrono::steady_clock::time_point deadline) {
+	if (m_manifest == nullptr) {
+		return true;
+	}
+	auto& state = *m_manifest;
+	std::unique_lock lock(state.mutex);
+	return state.workers_done.wait_until(lock, deadline, [&] {
+		return state.workers_active == 0 && !state.code_thread_active && !state.watcher_active && !state.saver_active;
+	});
 }
 
 void PipelineCache::CloseManifest() {
@@ -4299,6 +4396,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				    compile_job = state.NextBackgroundCompile();
 				    return compile_job.has_value();
 			    }) || stop.stop_requested() || state.admission_closed) {
+				if (stop.stop_requested()) return;
 				compile_job = state.compile_queue.Front();
 				if (!compile_job) return;
 			}
