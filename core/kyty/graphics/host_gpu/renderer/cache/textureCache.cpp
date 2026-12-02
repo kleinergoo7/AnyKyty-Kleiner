@@ -5688,7 +5688,7 @@ void TextureCache::CollectAt(std::chrono::steady_clock::time_point now) {
 		const bool critical   = used >= m_critical_gc_memory;
 		bool       pressured  = used >= m_pressure_gc_memory;
 		bool       aggressive = allow_aggressive && critical;
-		size_t deletions = aggressive ? 40 : pressured ? 20 : 10;
+		size_t deletions = aggressive ? 256 : pressured ? 64 : 10;
 		const auto cutoff = critical  ? m_gc_history.Cutoff<GcCriticalAge>(tick)
 		                  : pressured  ? m_gc_history.Cutoff<GcPressuredAge>(tick)
 		                               : m_gc_history.Cutoff<16>(tick);
