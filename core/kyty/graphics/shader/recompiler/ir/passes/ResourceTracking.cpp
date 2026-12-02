@@ -1378,10 +1378,7 @@ private:
 				}
 			}
 			const bool keep = slot == m_program.srt_reads.size();
-			if (keep) {
-				candidates.push_back(slot);
-				m_program.srt_reads.push_back({Value(read), slot});
-			}
+			if (keep) candidates.push_back(slot);
 			auto* block = read->Parent();
 			auto& list  = block->Instructions();
 			const auto where = read_found[read_idx] != 0u
@@ -1409,14 +1406,14 @@ private:
 						resolved.planning_handle = Value(&retained);
 					}
 				}
-				read->SetArg(0, resolved.planning_handle);
-				read->SetParent(nullptr);
-				m_program.value_storage.splice(m_program.value_storage.end(), list, where);
-			} else {
-				read->SetDefinition(0, 0u);
-				m_scalar_reads[read_idx] = nullptr;
-				list.erase(where);
+				auto& retained_read = m_program.value_storage.emplace_back(read->GetOpcode(), read->Flags<uint64_t>());
+				retained_read.SetArg(0, resolved.planning_handle);
+				for (size_t arg = 1; arg < read->NumArgs(); ++arg) retained_read.SetArg(arg, read->Arg(arg));
+				m_program.srt_reads.push_back({Value(&retained_read), slot});
 			}
+			read->SetDefinition(0, 0u);
+			m_scalar_reads[read_idx] = nullptr;
+			list.erase(where);
 		}
 		m_program.srt_plan_complete = true;
 	}
