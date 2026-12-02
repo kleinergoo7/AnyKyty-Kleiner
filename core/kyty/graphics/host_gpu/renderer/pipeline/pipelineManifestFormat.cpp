@@ -1499,7 +1499,23 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 	auto input          = base_input;
 	input.async_compute = false;
 	add_variant(input, base);
-	add_variant(input, std::move(base), true);
+	const auto before_selections = variants.size();
+	add_variant(input, base, true);
+	if (variants.size() > before_selections) {
+		const auto& selected  = variants.back().specialization;
+		auto        uint_base = base;
+		bool        changed   = false;
+		for (size_t i = 0; i < plan.info.images.size() && i < selected.images.size(); ++i) {
+			const auto& resource = plan.info.images[i];
+			const auto& view     = selected.images[i];
+			if (view.indirect_root == i && !view.heap && view.indirect_search_iterations != 0u &&
+			    !resource.atomic && !resource.depth_compare && resource.unfiltered_access_only) {
+				uint_base.images[i].numeric_class = Numeric::Uint;
+				changed                           = true;
+			}
+		}
+		if (changed) add_variant(input, std::move(uint_base), true);
+	}
 	return variants;
 }
 

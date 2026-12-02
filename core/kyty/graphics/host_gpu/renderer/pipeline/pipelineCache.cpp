@@ -2059,7 +2059,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			    cached.specialization.buffers.size() > cached.resource_plan.info.buffers.size() &&
 			    ShaderRecompiler::IR::HasIndirectBuffers(cached.resource_plan)) {
 				const auto prepared = m_program_cache.find(WithRuntimeBuffers(entry->first));
-				if (prepared != m_program_cache.end() && !prepared->second.modules.empty())
+				if (prepared != m_program_cache.end() && !prepared->second.modules.empty() &&
+				    prepared->second.resource_plan.resource_tracking_complete)
 					return GetRuntimeBufferProgram(params, input_info, push_data_cursor, prefer_generic);
 			}
 		}

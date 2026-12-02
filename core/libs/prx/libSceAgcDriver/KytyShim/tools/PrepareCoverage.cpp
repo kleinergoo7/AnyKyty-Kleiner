@@ -412,14 +412,51 @@ struct Coverage {
 				    return root != IR::BufferResource::NoIndirectBuffer && root < index;
 			    });
 			if (listed_buffers && !requested.runtime_buffers && !requested.runtime_samplers) {
+				std::vector<std::pair<uint32_t, uint32_t>> removed_buffers;
+				for (size_t index = 0; index < wanted.module.specialization.buffers.size(); ++index) {
+					const auto& buffer = wanted.module.specialization.buffers[index];
+					if (buffer.indirect_root == index && buffer.indirect_search_iterations != 0u) {
+						const auto words = 1u + (2u << (buffer.indirect_search_iterations - 1u));
+						removed_buffers.emplace_back(buffer.indirect_mapping_offset,
+						                             buffer.indirect_mapping_offset + words);
+					}
+				}
+				const auto shift = [&](uint32_t offset) {
+					uint32_t delta = 0u;
+					for (const auto& [start, end]: removed_buffers) {
+						if (end <= offset) delta += end - start;
+					}
+					return delta <= offset ? offset - delta : offset;
+				};
+				auto shifted_images   = wanted.module.specialization.images;
+				auto shifted_samplers = wanted.module.specialization.samplers;
+				for (size_t index = 0; index < shifted_images.size(); ++index) {
+					auto& view = shifted_images[index];
+					if (view.indirect_root == index && view.indirect_mapping_offset != IR::RuntimeImageBank &&
+					    (view.heap || view.indirect_search_iterations != 0u)) {
+						view.indirect_mapping_offset = shift(view.indirect_mapping_offset);
+					}
+				}
+				for (size_t index = 0; index < shifted_images.size(); ++index) {
+					auto& view = shifted_images[index];
+					if (view.indirect_root < index && view.heap && view.indirect_root < shifted_images.size()) {
+						view.indirect_mapping_offset = shifted_images[view.indirect_root].indirect_mapping_offset;
+					}
+				}
+				for (size_t index = 0; index < shifted_samplers.size(); ++index) {
+					auto& view = shifted_samplers[index];
+					if (view.indirect_root == index && view.indirect_search_iterations != 0u) {
+						view.indirect_mapping_offset = shift(view.indirect_mapping_offset);
+					}
+				}
 				const auto& input  = std::get<ShaderComputeInputInfo>(wanted.module.input);
 				const auto  served = std::ranges::find_if(keyed, [&](const Keyed& candidate) {
 					const auto& other = std::get<ShaderComputeInputInfo>(candidate.module.input);
 					return candidate.module.runtime_buffers && !candidate.module.runtime_samplers &&
 					       candidate.module.user_data_count == record.user_data_count && SameComputeHeader(input, other) &&
 					       SameMode(input, other) &&
-					       candidate.module.specialization.images == wanted.module.specialization.images &&
-					       candidate.module.specialization.samplers == wanted.module.specialization.samplers;
+					       candidate.module.specialization.images == shifted_images &&
+					       candidate.module.specialization.samplers == shifted_samplers;
 				});
 				if (served != keyed.end()) {
 					++tally.hits;
