@@ -945,17 +945,27 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state     = ctx.state;
 	const auto stage_bit = 1u << static_cast<uint32_t>(state.program.stage);
 	const bool has_ballot = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_ballot;
-	if (has_ballot && ctx.other_half == nullptr && !QuadLanes(state) && state.profile.subgroup_arithmetic &&
+	if (has_ballot && !QuadLanes(state) && state.profile.subgroup_arithmetic &&
 	    state.program.stage != ShaderType::Pixel) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformArithmetic);
 		const auto first   = ctx.FirstLane(ctx.Ballot(inst.Arg(1)));
 		const auto u32     = TypeU32(state);
+		auto       lane    = first;
+		auto       value   = ctx.Arg(inst, 0);
+		auto       invocation = EmitSubgroupLocalInvocationId(state);
+		if (ctx.other_half != nullptr) {
+			lane       = Binary(state, spv::OpBitwiseAnd, u32, first, ConstantU32(state, 31));
+			invocation = Binary(state, spv::OpBitwiseAnd, u32, invocation, ConstantU32(state, 31));
+			value      = Select(state, u32,
+			                    Binary(state, spv::OpINotEqual, TypeBool(state),
+			                           Binary(state, spv::OpBitwiseAnd, u32, first, ConstantU32(state, 32)),
+			                           ConstantU32(state, 0)),
+			                    ctx.HalfArg(inst, 0, 1), ctx.HalfArg(inst, 0, 0));
+		}
 		const auto is_first = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), is_first,
-		                          EmitSubgroupLocalInvocationId(state), first);
+		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), is_first, invocation, lane);
 		const auto part = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpSelect, u32, part, is_first, ctx.Arg(inst, 0),
-		                          ConstantU32(state, 0));
+		state.builder.AddFunction(spv::OpSelect, u32, part, is_first, value, ConstantU32(state, 0));
 		const auto result = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpGroupNonUniformBitwiseOr, u32, result,
 		                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
