@@ -4248,8 +4248,8 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				        program, source, i, 4u, 4u, observed, snapshot, snapshot.samplers,
 				        specialization.samplers,
 				        [](DescriptorValue&) { return true; }, fixed.keys, fixed.children)) {
-					if (fixed.keys != 0u) return false;
 					t_indirect_sampler_failure = true;
+					if (fixed.keys != 0u) return false;
 					return resource_failed("sampler", i, source, snapshot.samplers.size());
 				}
 			} else {

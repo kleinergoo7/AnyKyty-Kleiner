@@ -1850,24 +1850,38 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	const bool runtime_buffers  = switches.runtime_buffers;
 	const bool runtime_samplers = switches.runtime_samplers;
 	if constexpr (!std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-		if (prefer_generic && !runtime_buffers && !runtime_samplers) {
+		if (prefer_generic && !runtime_buffers) {
+			const auto bind_generic = [&](Program& program, const ShaderModule* module) -> const ShaderModule* {
+				if (module == nullptr || !ShaderRecompiler::IR::MaterializeGenericGraphics(program.resource_plan, runtime,
+				                                                                          program.resources, program.specialization,
+				                                                                          module->specialization))
+					return nullptr;
+				input_info.stage = {.module = module, .resources = &program.resources};
+				module->info.bindings.AdvancePushData(push_data_cursor);
+				return module;
+			};
 			const auto found = FindGenericGraphicsProgram(m_program_cache, m_lookup_key);
 			if (found != m_program_cache.end()) {
 				auto& program = found->second;
 				const auto* module = program.GenericModule(push_data_cursor);
-				if (module && ShaderRecompiler::IR::MaterializeGenericGraphics(program.resource_plan, runtime,
-				        program.resources, program.specialization, module->specialization)) {
-					input_info.stage = {.module = module, .resources = &program.resources};
-					module->info.bindings.AdvancePushData(push_data_cursor);
-					return module;
+				if (const auto* bound = bind_generic(program, module)) return bound;
+				if (module != nullptr && !runtime_samplers && ShaderRecompiler::IR::IndirectSamplerMaterializationFailed()) {
+					auto sampler_key = WithRuntimeSamplers(m_lookup_key);
+					const auto sister = FindGenericGraphicsProgram(m_program_cache, sampler_key);
+					if (sister != m_program_cache.end()) {
+						if (const auto* bound = bind_generic(sister->second, sister->second.GenericModule(push_data_cursor)))
+							return bound;
+					}
 				}
 #if defined(ANYPS5_KYTY)
-				if (module != nullptr && m_generic_unbound_logged.insert(params.hash).second) {
-					PipelineCacheLog("[kyty-gpl] generic unbound 0x{:016x}: {}", params.hash,
-					                 ShaderRecompiler::IR::TakeGenericGraphicsRefusal());
+				if (!runtime_samplers) {
+					if (module != nullptr && m_generic_unbound_logged.insert(params.hash).second) {
+						PipelineCacheLog("[kyty-gpl] generic unbound 0x{:016x}: {}", params.hash,
+						                 ShaderRecompiler::IR::TakeGenericGraphicsRefusal());
+					}
+					NoteGenericServe(module != nullptr ? GenericServe::Unbound : GenericServe::NoModule, params.hash);
 				}
-				NoteGenericServe(module != nullptr ? GenericServe::Unbound : GenericServe::NoModule, params.hash);
-			} else {
+			} else if (!runtime_samplers) {
 				NoteGenericServe(GenericServe::NoModule, params.hash);
 #endif
 			}

@@ -111,6 +111,11 @@ std::string GenericRefusal(const ManifestModule& module, const Code& code) {
 	return TranslateGeneric(module, code).refusal;
 }
 
+bool SamplerSister(const ManifestModule& module, const Code& code) {
+	const auto plain = TranslateGeneric(module, code);
+	return plain.refusal.empty() && IR::HasIndirectSamplers(plain.plan) && TranslateGeneric(module, code, true).refusal.empty();
+}
+
 using Image = IR::ResourceSpecialization::Image;
 
 std::string ImageFieldDiff(const Image& a, const Image& b) {
@@ -430,6 +435,49 @@ bool LoadSource(const std::string& name, const std::string& path, Source& source
 	}
 	if (recorded != nullptr) *recorded = loaded.pipelines;
 	return true;
+}
+
+uint32_t AddModule(Source& source, ManifestModule module) {
+	const auto identity = Identity(module);
+	if (!source.identities.insert(identity).second) {
+		const auto found = std::ranges::find(source.identity, identity);
+		return static_cast<uint32_t>(found - source.identity.begin());
+	}
+	const auto index = static_cast<uint32_t>(source.all.modules.size());
+	source.by_program[{module.stage, module.ProgramHash()}].push_back(index);
+	source.identity.push_back(identity);
+	source.generic_of.push_back(ManifestNoStage);
+	source.all.modules.push_back(std::move(module));
+	return index;
+}
+
+uint32_t AddSamplerSisters(Source& source, const Code& code, uint32_t threads) {
+	std::vector<uint32_t> forms;
+	for (uint32_t i = 0; i < source.all.modules.size(); ++i) {
+		const auto& module = source.all.modules[i];
+		if (module.generic_graphics && !module.runtime_samplers && !module.runtime_buffers && module.stage == ShaderType::Pixel)
+			forms.push_back(i);
+	}
+	std::vector<uint8_t>     sister(forms.size(), 0u);
+	std::atomic<size_t>      next {0};
+	std::vector<std::thread> workers;
+	for (uint32_t t = 0; t < std::max(threads, 1u); ++t) {
+		workers.emplace_back([&] {
+			for (size_t n = next++; n < forms.size(); n = next++)
+				sister[n] = SamplerSister(source.all.modules[forms[n]], code) ? 1u : 0u;
+		});
+	}
+	for (auto& worker: workers) worker.join();
+	uint32_t added = 0;
+	for (size_t n = 0; n < forms.size(); ++n) {
+		if (sister[n] == 0u) continue;
+		auto module             = source.all.modules[forms[n]];
+		module.runtime_samplers = true;
+		const auto before       = source.all.modules.size();
+		AddModule(source, std::move(module));
+		added += source.all.modules.size() != before ? 1u : 0u;
+	}
+	return added;
 }
 
 void Produce(Registry& registry, Source& source, const std::vector<int8_t>* accepted, const std::vector<uint32_t>* served) {
@@ -772,6 +820,22 @@ int RunEffectsCoverage(int argc, char** argv) {
 	for (uint32_t i = 0; i < served.size(); ++i) {
 		if (ManifestServedByGenericForm(recorded.all.modules[i])) served[i] = recorded.generic_of[i];
 	}
+	for (uint32_t i = 0, exact_count = static_cast<uint32_t>(served.size()); i < exact_count; ++i) {
+		const auto& module = recorded.all.modules[i];
+		if (!module.runtime_samplers || module.runtime_buffers || module.stage != ShaderType::Pixel || !ManifestHasGenericForm(module) ||
+		    recorded.generic_of[i] == ManifestNoStage)
+			continue;
+		auto sister             = ManifestGenericForm(module);
+		sister.runtime_samplers = true;
+		const auto index        = AddModule(recorded, std::move(sister));
+		if (index == accepted.size()) {
+			const auto& form = recorded.all.modules[recorded.generic_of[i]];
+			refusal.push_back(!translate || SamplerSister(form, code) ? std::string() : std::string("no sampler sister"));
+			accepted.push_back(refusal.back().empty() ? 1 : 0);
+			served.push_back(ManifestNoStage);
+		}
+		served[i] = index;
+	}
 
 	std::vector<Need>                needs;
 	std::unordered_set<uint64_t>     seen;
@@ -815,6 +879,9 @@ int RunEffectsCoverage(int argc, char** argv) {
 	for (size_t i = 0; i < sources.size(); ++i) {
 		if (!LoadSource(sources[i].first, sources[i].second, columns[i], nullptr)) return 3;
 		const bool same = sources[i].second == argv[3];
+		if (!same && translate)
+			std::printf("source %s: %u generic sampler sister forms prepared from the code\n", sources[i].first.c_str(),
+			            AddSamplerSisters(columns[i], code, threads));
 		Produce(registry, columns[i], same && translate ? &accepted : nullptr, same ? &served : nullptr);
 	}
 

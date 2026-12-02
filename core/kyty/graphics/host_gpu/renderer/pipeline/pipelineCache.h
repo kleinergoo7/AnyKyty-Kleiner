@@ -941,6 +941,7 @@ private:
 	std::unordered_set<uint64_t>     m_stage_library_queued;
 	void                             ChooseStageLibraryKeys();
 	void                             QueueStageLibrary(const ShaderModule& module, bool native);
+	void                             QueueGenericSamplerForm(const ManifestModule& form, std::span<const uint32_t> words);
 	void                         QueueStoredStageLibraries();
 	void CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed = false);
 	void PrepareManifestLibraries(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,

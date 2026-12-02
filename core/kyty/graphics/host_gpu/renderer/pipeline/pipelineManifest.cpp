@@ -4547,6 +4547,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			state.DecideGeneric(index);
 		}
 		state.available.notify_all();
+#if defined(ANYPS5_KYTY)
+		if (module != nullptr && record.generic_graphics && record.stage == ShaderType::Pixel && !record.runtime_samplers &&
+		    record.back_hash == 0 && module->plan != nullptr && ShaderRecompiler::IR::HasIndirectSamplers(*module->plan))
+			QueueGenericSamplerForm(record, code);
+#endif
 		build_compute(module);
 		if (native && record.stage == ShaderType::Compute &&
 		    (module == nullptr || module->info.info.ray_query)) {
@@ -4756,6 +4761,42 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	if (added && compiled != nullptr) QueueStageLibrary(*compiled, false);
 #endif
 }
+
+#if defined(ANYPS5_KYTY)
+void PipelineCache::QueueGenericSamplerForm(const ManifestModule& form, std::span<const uint32_t> words) {
+	auto sister             = form;
+	sister.runtime_samplers = true;
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	const auto [found, inserted] = state.warm_index.try_emplace(ManifestModuleIdentity(sister, StaticKey(sister)),
+	                                                            static_cast<uint32_t>(state.warm_modules.size()));
+	if (!inserted) return;
+	const auto index = found->second;
+	state.warm_modules.push_back(std::move(sister));
+	const auto& module = state.warm_modules.back();
+	state.missing_code.push_back(0);
+	state.module_rank.push_back(UseRank(module.ProgramHash()));
+	state.module_words.push_back(0);
+	state.modules.push_back(nullptr);
+	state.module_failed.push_back(0);
+	state.module_failure.emplace_back();
+	state.module_refused.push_back(0);
+	state.module_pipelines.emplace_back();
+	state.module_generic.push_back(ManifestNoStage);
+	state.module_hold.push_back(ManifestState::Hold::None);
+	state.held_open.push_back(0);
+	state.held_wanted.push_back(0);
+	state.generic_pipelines.emplace_back();
+	state.generic_exacts.emplace_back();
+	auto& code = state.code[module.code_hash];
+	code.readers++;
+	if (code.words == nullptr) code.words = std::make_shared<const std::vector<uint32_t>>(words.begin(), words.end());
+	code.mapped = true;
+	state.QueueModule(index);
+	if (state.startup) ++state.startup_total;
+	state.available.notify_all();
+}
+#endif
 
 #if defined(ANYPS5_KYTY)
 namespace {

@@ -26,12 +26,15 @@ void AppendShaderKeySwitches(std::vector<uint32_t>& static_state, const ShaderKe
 
 [[nodiscard]] ShaderProgramKey WithoutRuntimeSamplers(ShaderProgramKey key);
 [[nodiscard]] ShaderProgramKey WithRuntimeBuffers(ShaderProgramKey key);
+[[nodiscard]] ShaderProgramKey WithRuntimeSamplers(ShaderProgramKey key);
 
 template <typename Programs>
 auto FindGenericGraphicsProgram(Programs& programs, ShaderProgramKey& key) {
-	key.static_state.push_back(GenericGraphicsKey);
+	auto&      state    = key.static_state;
+	const bool samplers = !state.empty() && state.back() == RuntimeSamplersKey;
+	state.insert(state.end() - (samplers ? 1 : 0), GenericGraphicsKey);
 	auto found = programs.find(key);
-	key.static_state.pop_back();
+	state.erase(state.end() - (samplers ? 2 : 1));
 	return found;
 }
 

@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -715,6 +716,49 @@ void TablePositionsAtRunTime() {
 	      "the shader data points at the heap slots of each table");
 }
 
+void GenericSamplerForm() {
+	ManifestModule sister {.stage            = ShaderType::Pixel,
+	                       .code_hash        = CodeHash,
+	                       .user_data_count  = 4u,
+	                       .push_data_cursor = IR::PushData::GraphicsStageCursor(ShaderType::Pixel),
+	                       .runtime_samplers = true,
+	                       .generic_graphics = true};
+	sister.input        = ShaderPixelInputInfo {};
+	const auto reloaded = Reload({sister});
+	Check(reloaded.size() == 1u && reloaded[0].generic_graphics && reloaded[0].runtime_samplers,
+	      "generic sampler form: the gg+rs module reads back from the manifest");
+	auto buffers             = sister;
+	buffers.runtime_samplers = false;
+	buffers.runtime_buffers  = true;
+	PipelineManifest written;
+	written.modules = {buffers};
+	PipelineManifest loaded;
+	uint32_t         skipped = 0;
+	Check(LoadManifest(SaveManifest(written), loaded, &skipped) && loaded.modules.empty(),
+	      "generic sampler form: a generic module with run-time buffers is still refused");
+	auto plain             = sister;
+	plain.runtime_samplers = false;
+	auto exact             = plain;
+	exact.generic_graphics = false;
+	struct Programs {
+		std::vector<std::pair<ShaderProgramKey, int>> entries;
+		auto end() { return entries.end(); }
+		auto find(const ShaderProgramKey& key) {
+			return std::ranges::find_if(entries, [&](const auto& entry) { return entry.first == key; });
+		}
+	} programs;
+	programs.entries = {{ManifestShaderProgramKey(plain, false, nullptr), 1}, {ManifestShaderProgramKey(sister, false, nullptr), 2}};
+	auto       lookup         = ManifestShaderProgramKey(exact, false, nullptr);
+	const auto before         = lookup;
+	auto       sampler_lookup = WithRuntimeSamplers(lookup);
+	const auto found          = FindGenericGraphicsProgram(programs, lookup);
+	const auto sampler_found  = FindGenericGraphicsProgram(programs, sampler_lookup);
+	Check(found != programs.end() && found->second == 1 && lookup == before,
+	      "generic sampler form: the exact draw key finds the generic program");
+	Check(sampler_found != programs.end() && sampler_found->second == 2 && sampler_lookup == WithRuntimeSamplers(before),
+	      "generic sampler form: the run-time sampler draw key finds the gg+rs program");
+}
+
 void GenericGraphics() {
 	IR::ResourcePlan plan;
 	plan.stage                      = ShaderType::Pixel;
@@ -1258,6 +1302,7 @@ void RemovedBufferFieldsDoNotChangeTheCode() {
 }
 
 int main() {
+	GenericSamplerForm();
 	GenericGraphics();
 	GraphicsAtomicsByData();
 	MipCountsByData();
