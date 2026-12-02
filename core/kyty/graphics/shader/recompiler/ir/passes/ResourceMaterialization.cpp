@@ -4730,6 +4730,51 @@ void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& sp
 	ReadComputeImagesAtRunTime(plan, specialization, call_words);
 }
 
+void AddComputeSelectionForms(const ResourcePlan& plan, ResourceSpecialization& specialization) {
+	const auto roots = static_cast<uint32_t>(plan.info.images.size());
+	if (plan.stage != ShaderType::Compute || specialization.images.size() < roots) return;
+	auto offset = static_cast<uint32_t>(plan.srt_reads.size());
+	for (uint32_t root = 0; root < roots; ++root) offset += specialization.images[root].heap ? 3u : 0u;
+	const auto keys  = g_compute_indirect_keys.load(std::memory_order_relaxed);
+	const auto views = g_compute_indirect_images.load(std::memory_order_relaxed);
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto& image = plan.info.images[root];
+		auto&       view  = specialization.images[root];
+		if (view.indirect_root != ImageResource::NoIndirectImage || image.source >= plan.descriptor_sources.size() ||
+		    !plan.descriptor_sources[image.source].indirect_descriptor)
+			continue;
+		auto child                       = view;
+		child.indirect_root              = root;
+		view.indirect_root               = root;
+		view.indirect_mapping_offset     = offset;
+		view.indirect_search_iterations  = std::bit_width(keys);
+		offset += static_cast<uint32_t>(1u + keys * 2u);
+		specialization.images.insert(specialization.images.end(), views - 1u, child);
+	}
+}
+
+void PadComputeSelections(ResourceSpecialization& specialization) {
+	auto&      images = specialization.images;
+	const auto views  = g_compute_indirect_images.load(std::memory_order_relaxed);
+	size_t     roots  = 0;
+	while (roots < images.size() &&
+	       (images[roots].indirect_root == ImageResource::NoIndirectImage || images[roots].indirect_root >= roots))
+		++roots;
+	for (uint32_t root = 0; root < roots; ++root) {
+		if (images[root].indirect_root != root || images[root].heap || images[root].indirect_search_iterations == 0u) continue;
+		size_t children = 0;
+		size_t last     = 0;
+		for (size_t i = roots; i < images.size(); ++i) {
+			if (images[i].indirect_root != root) continue;
+			++children;
+			last = i;
+		}
+		if (children == 0u || children + 1u >= views) continue;
+		const auto child = images[last];
+		images.insert(images.begin() + static_cast<std::ptrdiff_t>(last + 1u), views - 1u - children, child);
+	}
+}
+
 static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& value, uint32_t& swizzle) {
 	const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
 	if (image.atomic && format != Prospero::BufferFormat::k32UInt && format != Prospero::BufferFormat::k32SInt) return UINT32_MAX;
@@ -5094,7 +5139,7 @@ void SetComputeIndirectFloors(size_t keys, size_t images) {
 }
 
 void ConfigureRecompiler() {
-	SetComputeIndirectFloors(256u, 8u);
+	SetComputeIndirectFloors(256u, 16u);
 }
 
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization) {

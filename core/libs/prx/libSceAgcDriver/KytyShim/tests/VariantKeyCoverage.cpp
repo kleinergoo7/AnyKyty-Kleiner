@@ -716,6 +716,44 @@ void TablePositionsAtRunTime() {
 	      "the shader data points at the heap slots of each table");
 }
 
+void ComputeSelectionForm() {
+	IR::ConfigureRecompiler();
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	plan.descriptor_sources.emplace_back().dword_count = 2u;
+	auto& selected                                     = plan.descriptor_sources.emplace_back();
+	selected.dword_count                               = 8u;
+	selected.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {.table_source = 0u, .table_stride = 32u};
+	IR::ImageResource image;
+	image.resource_class = IR::ImageResourceClass::Sampled;
+	image.read           = true;
+	image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+	image.source         = 1u;
+	plan.info.images.push_back(image);
+	IR::ResourceSpecialization shape;
+	shape.images.push_back({.numeric_class = Prospero::TextureNumericClass::Float,
+	                        .dimension     = Recompiler::Decoder::ImageDimension::Dim2D});
+	IR::AddComputeSelectionForms(plan, shape);
+	const auto children = [](const IR::ResourceSpecialization& key) {
+		return std::ranges::count_if(key.images, [](const auto& view) { return view.indirect_root == 0u; }) - 1;
+	};
+	Check(shape.images.size() == 16u && shape.images[0].indirect_root == 0u &&
+	          shape.images[0].indirect_search_iterations == std::bit_width(256u) &&
+	          shape.images[0].indirect_mapping_offset == plan.srt_reads.size() && children(shape) == 15,
+	      "compute selection form: an image chosen in a memory table gets the fixed form of 256 keys and 16 views");
+	auto recorded = shape;
+	recorded.images.resize(8u);
+	IR::PadComputeSelections(recorded);
+	Check(recorded == shape, "compute selection form: a key of 8 views from the former floor pads to the fixed form");
+	auto wide = shape;
+	wide.images.insert(wide.images.end(), 16u, wide.images.back());
+	const auto before = wide;
+	IR::PadComputeSelections(wide);
+	Check(wide == before, "compute selection form: a selection of more than 16 views keeps its own key");
+}
+
 void GenericSamplerForm() {
 	ManifestModule sister {.stage            = ShaderType::Pixel,
 	                       .code_hash        = CodeHash,
@@ -2042,6 +2080,7 @@ int main() {
 		Check(key_a != key_b, "pixel static key keeps a rectangle parameter_mode when inputs alias");
 	}
 
+	ComputeSelectionForm();
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);

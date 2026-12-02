@@ -1417,9 +1417,10 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
                                                             std::span<const ManifestModule>           recorded) {
 	std::vector<ComputeRecipeVariant> variants;
 	const auto add_variant = [&](const ShaderComputeInputInfo& input,
-	                             ShaderRecompiler::IR::ResourceSpecialization shape) {
+	                             ShaderRecompiler::IR::ResourceSpecialization shape, bool selections = false) {
 		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, shape);
 		ShaderRecompiler::IR::ReadStridesAtRunTime(plan, shape);
+		if (selections) ShaderRecompiler::IR::AddComputeSelectionForms(plan, shape);
 		const bool duplicate = std::ranges::any_of(variants, [&](const ComputeRecipeVariant& existing) {
 			return existing.specialization == shape;
 		});
@@ -1479,7 +1480,8 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 	}
 	auto input          = base_input;
 	input.async_compute = false;
-	add_variant(input, std::move(base));
+	add_variant(input, base);
+	add_variant(input, std::move(base), true);
 	return variants;
 }
 

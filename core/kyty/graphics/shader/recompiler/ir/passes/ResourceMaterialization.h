@@ -108,6 +108,8 @@ void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization
                                 uint32_t call_words = 0);
 void ReadComputeMipCountsAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization);
 void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words = 0);
+void AddComputeSelectionForms(const ResourcePlan& plan, ResourceSpecialization& specialization);
+void PadComputeSelections(ResourceSpecialization& specialization);
 [[nodiscard]] uint32_t RuntimeStrideData(const ShaderBufferResource& descriptor);
 uint32_t FormattedReadComponents(const ResourcePlan& program, uint32_t index);
 enum class FormattedBufferDefect : uint8_t { None, UndecodableFormat, ReservedDstSel };

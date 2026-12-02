@@ -396,7 +396,9 @@ struct Coverage {
 				if (list) tally.lines.push_back(fmt::format("miss {:016x} {} {}", hash, reason, Text(requested)));
 				continue;
 			}
-			const auto wanted = KeyOf(requested, built.specialization);
+			auto requested_shape = built.specialization;
+			IR::PadComputeSelections(requested_shape);
+			const auto wanted = KeyOf(requested, requested_shape);
 			tally.record_keys.insert(wanted.identity);
 			const auto found = by_identity.find(wanted.identity);
 			if (found != by_identity.end()) {
