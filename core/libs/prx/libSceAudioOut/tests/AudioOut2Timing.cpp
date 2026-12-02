@@ -2,6 +2,7 @@
 #include "prx/libSceAudioOut/include/InventoryExports.hpp"
 #include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
 #include "prx/libSceAudioOut/src/AudioOut2PadMix.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "SceTypes.hpp"
 
 #include <cerrno>
@@ -242,6 +243,56 @@ void TestBlockingPushWaitsForRoomWithoutADevice() {
         Require(level < queueDepth && available > 0);
     }
     Require(sceAudioOut2ContextDestroy(handle) == 0);
+}
+
+void TestGuestClockPauseHoldsThePlaybackClock() {
+    SetEnvironment("SDL_DISKAUDIOFILE", std::filesystem::temp_directory_path().string());
+    constexpr std::uint32_t paced = 1024;
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0);
+    params.num_grains = paced;
+    params.queue_depth = queueDepth;
+    AudioOut2ContextHandle handle = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &handle) == 0);
+    Require(reinterpret_cast<AudioOut2Context*>(handle)->device == 0);
+    for (std::uint32_t push = 0; push < queueDepth; push++) Require(sceAudioOut2ContextPush(handle, 0) == 0);
+    KernelPauseGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    std::uint32_t level = 99;
+    std::uint32_t available = 99;
+    Require(sceAudioOut2ContextGetQueueLevel(handle, &level, &available) == 0);
+    const bool held = level == queueDepth && available == 0;
+    const bool rejected = sceAudioOut2ContextPush(handle, 0) == queueFull;
+    KernelResumeGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    Require(sceAudioOut2ContextGetQueueLevel(handle, &level, &available) == 0);
+    Require(sceAudioOut2ContextDestroy(handle) == 0);
+    Require(held && rejected);
+    Require(level == 0 && available == queueDepth);
+}
+
+void TestGuestClockPauseHoldsTheDevice() {
+    Session session("anyps5_audio_out2_paused_device.raw");
+    auto& context = *reinterpret_cast<AudioOut2Context*>(session.context);
+    Require(context.device != 0);
+    session.Fill(0.5f);
+    session.Point(session.buffer.data());
+    for (std::uint32_t push = 0; push < cushionGrains * 4; push++) Require(sceAudioOut2ContextPush(session.context, 1) == 0);
+    const auto unplayed = [&] {
+        std::lock_guard lock(context.lock);
+        return context.output.size();
+    };
+    KernelPauseGuestClock_nid_no_patch();
+    const auto before = unplayed();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto paused = unplayed();
+    KernelResumeGuestClock_nid_no_patch();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto resumed = unplayed();
+    session.Point(nullptr);
+    session.Close();
+    Require(before > 0 && paused == before);
+    Require(resumed < before);
 }
 
 AudioOut2ContextHandle CreateContextOnATestClock() {
@@ -497,6 +548,8 @@ int main() {
     TestBlockingPushStaysBlockedUntilPlaybackFreesASlot();
     TestBlockingPushOnAFullQueueQueuesOnlyOnceASlotIsFree();
     TestBlockingPushWaitsForRoomWithoutADevice();
+    TestGuestClockPauseHoldsThePlaybackClock();
+    TestGuestClockPauseHoldsTheDevice();
     TestPrimingAfterRunningDry();
     TestLowLatencyCallsRejectBadArguments();
     TestLowLatencyReadsAtNextPush();

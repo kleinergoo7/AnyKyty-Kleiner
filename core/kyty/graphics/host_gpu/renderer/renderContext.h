@@ -279,6 +279,7 @@ private:
 	std::map<uint64_t, TracedProgram> m_traced_programs;
 	uint64_t m_bda_submit            = UINT64_MAX;
 	std::unique_ptr<GuestGpu> m_gpu;
+	[[nodiscard]] bool GpuBusyForGuest();
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;
 	bool                      m_hack_marks_pending    = false;

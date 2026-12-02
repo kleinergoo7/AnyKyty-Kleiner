@@ -514,7 +514,20 @@ uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 	operation.sequence  = sequence;
 	if (operation.memory_effects == GuestMemoryEffects::Unknown) m_untracked_guest_write = sequence;
 	m_operations.Push(std::move(operation));
+	m_emitted_published.store(sequence, std::memory_order_release);
 	return sequence;
+}
+
+bool GuestGpu::BusyForGuest() {
+	if (m_urgent_pending.load(std::memory_order_acquire) != 0 ||
+	    m_executed.HasWaiter() ||
+	    m_executed.Load() < m_emitted_published.load(std::memory_order_acquire)) {
+		return true;
+	}
+	Common::LockGuard lock(m_queue_mutex);
+	return m_processing || !m_commands.empty() || std::ranges::any_of(m_queues, [](const auto& queue) {
+		       return !queue.empty() && !queue.front().blocked;
+	       });
 }
 
 void GuestGpu::NotifyAfterExecution(uint64_t sequence) {

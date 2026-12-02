@@ -126,6 +126,10 @@ bool rangeChecked() {
     return ApplicationCompiledSdkVersion() >= RANGE_CHECKED_SDK_VERSION;
 }
 
+std::chrono::steady_clock::time_point guestSteadyNow() {
+    return std::chrono::steady_clock::now() - std::chrono::nanoseconds(KernelGuestClockLagNanos_nid_no_patch());
+}
+
 std::uint64_t currentTick(std::size_t clock = 0) {
     ClockState state;
     {
@@ -133,14 +137,16 @@ std::uint64_t currentTick(std::size_t clock = 0) {
         state = clocks[clock];
     }
     if (state.isSet) {
-        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - state.setAt).count();
+        const auto now = guestSteadyNow();
+        const auto elapsed = now > state.setAt ? std::chrono::duration_cast<std::chrono::microseconds>(now - state.setAt).count() : 0;
         const auto elapsedTicks = static_cast<std::uint64_t>(elapsed);
         return elapsedTicks > std::numeric_limits<std::uint64_t>::max() - state.tick
             ? std::numeric_limits<std::uint64_t>::max() : state.tick + elapsedTicks;
     }
     if (clock == 2 || clock == 3) return currentTick(1);
-    const auto now = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    return UNIX_EPOCH_TICK + static_cast<std::uint64_t>(now);
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count());
+    const auto lag = KernelGuestClockLagNanos_nid_no_patch() / 1000ULL;
+    return UNIX_EPOCH_TICK + (now > lag ? now - lag : 0);
 }
 
 int setCurrentTick(std::size_t clock, const RtcTick* tick) {
@@ -152,7 +158,7 @@ int setCurrentTick(std::size_t clock, const RtcTick* tick) {
     if (!copied) return SCE_RTC_ERROR_INVALID_POINTER;
     if (source.tick < UNIX_EPOCH_TICK) return SCE_RTC_ERROR_INVALID_VALUE;
     std::lock_guard lock(clockMutex);
-    clocks[clock] = ClockState{source.tick, std::chrono::steady_clock::now(), true};
+    clocks[clock] = ClockState{source.tick, guestSteadyNow(), true};
     return 0;
 }
 

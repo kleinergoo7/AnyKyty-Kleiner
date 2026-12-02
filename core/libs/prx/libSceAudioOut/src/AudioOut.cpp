@@ -350,6 +350,7 @@ static void queueAudio(Port& port, const void* data, std::unique_lock<std::mutex
         ? static_cast<std::uint32_t>((TARGET_LATENCY_US + bufferUs - 1) / bufferUs)
         : 2u;
     const std::uint32_t minQueued = queueSize * std::clamp(buffers, 2u, 16u);
+    while (KernelGuestClockPaused_nid_no_patch()) sleepUs(lock, DRAIN_SLEEP_US);
     const std::uint64_t waitStart = sceKernelGetProcessTime();
 
     while (SDL_GetQueuedAudioSize(port.device) > minQueued) {

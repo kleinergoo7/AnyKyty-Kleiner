@@ -18,6 +18,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libc/include/Shutdown.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "AudioOut2Internal.hpp"
 #include "prx/libScePad/include/HostVolumeControl.hpp"
 #include "AudioOutShutdown.hpp"
@@ -64,7 +65,7 @@ double AudioOut2TraceSeconds() {
 }
 
 static Clock::time_point Now(const AudioOut2Context& context) {
-    return context.clockForTest ? *context.clockForTest : Clock::now();
+    return context.clockForTest ? *context.clockForTest : Clock::now() - std::chrono::nanoseconds(KernelGuestClockLagNanos_nid_no_patch());
 }
 
 static std::mutex g_contextsLock;
@@ -276,6 +277,10 @@ static void DeviceCallback(void* userdata, Uint8* stream, int length) {
     const QueueLevelPublisher publication{context, lock};
     auto* out = reinterpret_cast<float*>(stream);
     const auto samples = static_cast<std::size_t>(length) / sizeof(float);
+    if (KernelGuestClockPaused_nid_no_patch()) {
+        std::fill(out, out + samples, 0.0f);
+        return;
+    }
     const auto cushionSamples = static_cast<std::size_t>(CushionGrains(context)) * context.grain * AUDIO_OUT2_OUTPUT_CHANNELS;
     if (context.priming && context.output.size() >= cushionSamples) context.priming = false;
     const auto count = context.priming ? 0 : std::min(samples, context.output.size());
@@ -314,6 +319,7 @@ static Clock::time_point WaitForRoom(AudioOut2Context& context, std::unique_lock
     auto now = Now(context);
     const auto waitStart = now;
     while (QueueLevel(context, now) >= context.queueDepth && now - waitStart <= FULL_WAIT_TIMEOUT) {
+        if (LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
 #ifdef _WIN32
         const bool timerOnly = context.device != 0;
 #endif
@@ -375,7 +381,7 @@ int APS5_VABI sceAudioOut2ContextCreate(const AudioOut2ContextParam* params, voi
     context->padSpeakerFallbackGain = padSpeakerFallbackGain;
     context->grain = guestParams.num_grains ? guestParams.num_grains : AUDIO_OUT2_DEFAULT_GRAIN;
     context->queueDepth = guestParams.queue_depth ? guestParams.queue_depth : 1;
-    context->playHead = Clock::now();
+    context->playHead = Now(*context);
     context->mix.assign(static_cast<std::size_t>(context->grain) * AUDIO_OUT2_OUTPUT_CHANNELS, 0.0f);
     AUDIOOUT2_TRACE("t=%.3f ContextCreate: max_ports=%u max_object_ports=%u guarantee_object_ports=%u queue_depth=%u num_grains=%u flags=0x%x buffer=%p size=%zu -> ctx %p: %u-sample grains (%.2f ms), %u queued, %u Hz stereo float output\n",
         AudioOut2TraceSeconds(), guestParams.max_ports, guestParams.max_object_ports, guestParams.guarantee_object_ports, guestParams.queue_depth, guestParams.num_grains, guestParams.flags, buffer, buffer_size,
