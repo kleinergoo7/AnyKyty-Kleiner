@@ -612,11 +612,11 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 }
 
 bool PipelineLibraries::StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
-	const bool fragment = stages[3] != nullptr;
-	if (fragment == (stages[0] != nullptr) || key.static_params.patch_control_points != 0 ||
+	if ((stages[0] != nullptr && stages[3] != nullptr) || key.static_params.patch_control_points != 0 ||
 	    !PipelineBinariesUsable(m_graphics)) {
 		return false;
 	}
+	const bool fragment = stages[0] == nullptr;
 	const auto part   = fragment ? PipelineLibraryPart::FragmentShader : PipelineLibraryPart::PreRasterization;
 	const auto layout = LibraryLayout(part, stages, native);
 	if (layout == nullptr || !GraphicsPipelineLibraryOnDisk(m_graphics, layout, key, stages, part)) return false;
