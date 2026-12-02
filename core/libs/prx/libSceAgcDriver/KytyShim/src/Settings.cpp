@@ -101,6 +101,7 @@ constexpr std::string_view Names[] = {
     "KYTY_RT_CHECK_STRIKES",
     "KYTY_RT_EMULATION",
     "KYTY_RT_ORACLE",
+    "KYTY_RT_PREPARE_LOG",
     "KYTY_RT_RESULTS",
     "KYTY_RT_STATS",
     "KYTY_RUNTIME_TABLE_LEGACY_BUDGET",

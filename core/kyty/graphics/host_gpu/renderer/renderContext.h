@@ -28,6 +28,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <span>
 #include <deque>
@@ -97,6 +98,9 @@ public:
 	LodStatsCounter&    GetLodStats() { return m_lod_stats; }
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
+	[[nodiscard]] bool PrepareReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
+	void               PublishReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
+	void               ApplyReplayedWrites();
 	void PrepareGpuWrite(const void* destination, uint64_t size) noexcept;
 	void WriteFromCompletion(void* destination, const void* data, uint64_t size) noexcept;
 	[[nodiscard]] bool PublishDeferredBufferReadback(uint64_t address, const void* data, uint64_t size) noexcept;
@@ -204,6 +208,10 @@ private:
 	std::atomic<bool>         m_reported_cancelled_readback {false};
 	std::atomic<bool>         m_faults_closed {false};
 	std::atomic<bool>         m_device_released {false};
+	std::mutex                m_replayed_writes_mutex;
+	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_writes;
+	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_writes_taken;
+	bool                      m_replayed_writes_posted = false;
 	RangeSet                  m_mapped_ranges;
 	uint64_t                  m_mapped_ranges_version = 0;
 	std::atomic<uint64_t>     m_mapping_epoch {0};
