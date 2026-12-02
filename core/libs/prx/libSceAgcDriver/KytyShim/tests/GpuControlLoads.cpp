@@ -250,7 +250,6 @@ bool GuestRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
 struct ExecuteWalk {
 	Walk                                       walk;
 	std::vector<std::pair<uint64_t, uint32_t>> deferred;
-	std::vector<std::pair<uint64_t, uint32_t>> loads;
 };
 
 std::vector<uint64_t> g_execute_loads;
@@ -259,28 +258,22 @@ void RecordExecuteLoads(void*, std::span<const uint64_t> loads) {
 	g_execute_loads.insert(g_execute_loads.end(), loads.begin(), loads.end());
 }
 
-ExecuteWalk MaterializeOnExecute(const IR::ResourcePlan& plan, uint32_t word, bool defer, bool produced = false,
-                                 Pointers pointers = Pointers::WordAndSharps) {
+ExecuteWalk MaterializeOnExecute(const IR::ResourcePlan& plan, uint32_t word, bool defer) {
 	g_guest.word = word;
-	g_produced   = produced ? reinterpret_cast<uint64_t>(&g_guest.word) : 0;
 	const auto word_address   = reinterpret_cast<uint64_t>(&g_guest.word);
 	const auto sharps_address = reinterpret_cast<uint64_t>(&g_guest.sharps);
-	std::array<uint32_t, 16> user_data {static_cast<uint32_t>(sharps_address), static_cast<uint32_t>(sharps_address >> 32u)};
-	if (pointers == Pointers::WordAndSharps) {
-		user_data = {static_cast<uint32_t>(word_address), static_cast<uint32_t>(word_address >> 32u),
-		             static_cast<uint32_t>(sharps_address), static_cast<uint32_t>(sharps_address >> 32u)};
-	}
+	const std::array<uint32_t, 16> user_data {static_cast<uint32_t>(word_address), static_cast<uint32_t>(word_address >> 32u),
+	                                          static_cast<uint32_t>(sharps_address),
+	                                          static_cast<uint32_t>(sharps_address >> 32u)};
 	IR::SrtDeferredLoadsOfThread().clear();
 	g_execute_loads.clear();
 	IR::SrtRuntime runtime {.user_data = user_data, .record_loads = RecordExecuteLoads};
 	runtime.defer_flat_loads = defer;
-	if (produced) runtime.gpu_produced = Produced;
 	ExecuteWalk result;
 	result.walk.ok      = IR::MaterializeResources(plan, runtime, result.walk.snapshot, result.walk.specialization);
 	const auto& skipped = IR::SrtDeferredLoadsOfThread();
 	for (size_t i = 0; i + 1 < g_execute_loads.size(); i += 2) {
 		const auto slot = static_cast<uint32_t>(g_execute_loads[i + 1] >> 32u);
-		result.loads.emplace_back(g_execute_loads[i], slot);
 		if (std::ranges::find(skipped, g_execute_loads[i]) != skipped.end()) result.deferred.emplace_back(g_execute_loads[i], slot);
 	}
 	IR::SrtDeferredLoadsOfThread().clear();
@@ -332,81 +325,11 @@ void ExecuteDefersGpuWrittenFlatWords() {
 	if (control_slot == UINT32_MAX) return;
 	const auto branch = MaterializeOnExecute(control, 7u, true);
 	Check(branch.walk.ok && branch.deferred.empty(),
-	      "on the execution thread, a branch word is never deferred as a data word");
+	      "on the execution thread, a word the GPU wrote that decides a branch is never left to the GPU");
 	Check(Holds(branch.walk, control_slot, target) &&
 	          std::ranges::find(branch.walk.snapshot.flattened_srt, 7u) != branch.walk.snapshot.flattened_srt.end(),
-	      "on the execution thread, a branch word the GPU did not produce is read exactly");
+	      "on the execution thread, a branch word the GPU wrote is read exactly");
 	g_gpu_written = 0;
-	g_produced    = 0;
-}
-
-const std::pair<uint64_t, uint32_t>* LoadOf(const ExecuteWalk& walk, uint64_t address) {
-	const auto found = std::ranges::find(walk.loads, address, &std::pair<uint64_t, uint32_t>::first);
-	return found != walk.loads.end() ? &*found : nullptr;
-}
-
-void ExecuteLeavesGpuProducedBranchWordsToTheGpu() {
-	IR::SetSrtWalkerGuestMemory({.page = GuestPage, .read = GuestRead});
-	const auto word_address = reinterpret_cast<uint64_t>(&g_guest.word);
-	const auto target       = StorageSharp(TargetAddress, Records * 4u);
-
-	const auto control = Translate({ShiftLane, LoadCount[0], LoadCount[1], LoadTarget[0], LoadTarget[1], WaitAll,
-	                                CountIsZero, SkipStore, MoveCount, StoreCount[0], StoreCount[1], EndProgram},
-	                               0x57u);
-	const auto slot = TargetSlot(control);
-	Check(slot != UINT32_MAX, "the stored buffer of the produced branch word is planned");
-	if (slot == UINT32_MAX) return;
-	g_guest.sharps[0] = target;
-	g_gpu_written     = word_address;
-
-	const auto taken   = MaterializeOnExecute(control, 7u, true);
-	const auto skipped = MaterializeOnExecute(control, 0u, true);
-	const auto word    = std::ranges::find(taken.walk.snapshot.flattened_srt, 7u);
-	Check(taken.walk.ok && Holds(taken.walk, slot, target) && word != taken.walk.snapshot.flattened_srt.end(),
-	      "on the execution thread, a nonzero branch word read exactly binds the stored buffer");
-	Check(skipped.walk.ok && !Holds(skipped.walk, slot, target),
-	      "on the execution thread, a zero branch word read exactly leaves the stored buffer out");
-	if (word == taken.walk.snapshot.flattened_srt.end()) return;
-	const auto flat_slot = static_cast<uint32_t>(word - taken.walk.snapshot.flattened_srt.begin());
-
-	const auto  produced = MaterializeOnExecute(control, 0u, true, true);
-	const auto* load     = LoadOf(produced, word_address);
-	Check(produced.walk.ok, "on the execution thread, a branch word the GPU produces materializes");
-	Check(Holds(produced.walk, slot, target),
-	      "on the execution thread, a branch word the GPU produces binds the buffer of both branches");
-	Check(produced.walk.specialization == taken.walk.specialization,
-	      "on the execution thread, leaving the branch word to the GPU keeps the variant of the taken branch");
-	Check(load != nullptr && (load->second & IR::UnreadFlatSlotFlag) != 0 &&
-	          (load->second & ~IR::UnreadFlatSlotFlag) == flat_slot,
-	      "on the execution thread, a produced branch word that is also shader data is recorded as an unread word of its slot");
-	Check(produced.walk.snapshot.flattened_srt[flat_slot] == 0u,
-	      "on the execution thread, a produced branch word is not read on the CPU");
-	Check(produced.deferred.empty(), "on the execution thread, a produced branch word is not a deferred data load");
-
-	const auto mask = Translate({0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xbf8cc07fu, 0xf4200302u,
-	                             0xfa000000u, 0xbf8cc07fu, 0xbf0d800cu, 0x858e80c1u, 0x7d8a0080u, 0x87ea6a0eu,
-	                             0xbe90246au, 0xbf880002u, 0xe0702000u, 0x80020000u, EndProgram},
-	                            0x58u);
-	const auto mask_slot = TargetSlot(mask);
-	Check(mask_slot != UINT32_MAX, "the stored buffer of the produced lane mask is planned");
-	if (mask_slot == UINT32_MAX) return;
-	g_guest.sharps[0] = StorageSharp(word_address, 16u);
-	g_guest.sharps[1] = target;
-	const auto mask_taken = MaterializeOnExecute(mask, 0xffff0001u, false, false, Pointers::SharpsOnly);
-	const auto mask_clear = MaterializeOnExecute(mask, 0xffff0000u, false, false, Pointers::SharpsOnly);
-	Check(mask_taken.walk.ok && Holds(mask_taken.walk, mask_slot, target),
-	      "on the execution thread, a mask with its first bit set binds the stored buffer");
-	Check(mask_clear.walk.ok && !Holds(mask_clear.walk, mask_slot, target),
-	      "on the execution thread, a mask with its first bit clear read exactly leaves the stored buffer out");
-	const auto mask_produced = MaterializeOnExecute(mask, 0xffff0000u, false, true, Pointers::SharpsOnly);
-	Check(mask_produced.walk.ok && LoadOf(mask_produced, word_address) == nullptr,
-	      "on the execution thread, a produced mask is left to the GPU, not read on the CPU");
-	Check(Holds(mask_produced.walk, mask_slot, target),
-	      "on the execution thread, a produced mask binds the buffer of both branches");
-	Check(mask_produced.walk.specialization == mask_taken.walk.specialization,
-	      "on the execution thread, leaving the mask to the GPU keeps the variant of the taken branch");
-	g_gpu_written = 0;
-	g_produced    = 0;
 }
 
 void WalkerCodePages() {
@@ -434,7 +357,6 @@ int main() {
 	ControlThroughLaneMask();
 	WalkerCodePages();
 	ExecuteDefersGpuWrittenFlatWords();
-	ExecuteLeavesGpuProducedBranchWordsToTheGpu();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
 		return 1;

@@ -791,7 +791,6 @@ struct ExecuteDeferredFlat {
 };
 thread_local ExecuteDeferredFlat t_execute_deferred_flat;
 thread_local std::vector<uint64_t> t_execute_walk_loads;
-thread_local bool                  t_execute_unread_control = false;
 
 static void RecordExecuteWalkLoads(void*, std::span<const uint64_t> loads) {
 	t_execute_walk_loads.insert(t_execute_walk_loads.end(), loads.begin(), loads.end());
@@ -809,32 +808,11 @@ static void ReadExecuteDeferredFlatNow() {
 	pending.words.clear();
 }
 
-static bool ExecuteGpuProduced(uint64_t address) {
-	if (!Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(uint32_t))) return false;
-	uint32_t value = 0;
-	if (PipelineCache::ReadExecuteGuestWord(address, value) ||
-	    Libs::LibKernel::Memory::TryReadAroundGpuWrites(address, &value, sizeof(value))) {
-		return false;
-	}
-	t_execute_unread_control = true;
-	return true;
-}
-
-static bool RetryExactExecuteWalk(ShaderRecompiler::IR::SrtRuntime& runtime) {
-	if (!std::exchange(t_execute_unread_control, false)) return false;
-	runtime.gpu_produced = nullptr;
-	ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
-	t_execute_walk_loads.clear();
-	return true;
-}
-
 static void BeginExecuteFlatDeferral(ShaderRecompiler::IR::SrtRuntime& runtime) {
 	ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
 	t_execute_walk_loads.clear();
 	runtime.defer_flat_loads = true;
 	runtime.record_loads     = RecordExecuteWalkLoads;
-	runtime.gpu_produced     = ExecuteGpuProduced;
-	t_execute_unread_control = false;
 }
 
 static void EndExecuteFlatDeferral(ShaderRecompiler::IR::SrtRuntime& runtime, ShaderRecompiler::IR::ResourceSnapshot& snapshot,
@@ -842,8 +820,6 @@ static void EndExecuteFlatDeferral(ShaderRecompiler::IR::SrtRuntime& runtime, Sh
 	namespace IR = ShaderRecompiler::IR;
 	runtime.defer_flat_loads = false;
 	runtime.record_loads     = nullptr;
-	runtime.gpu_produced     = nullptr;
-	t_execute_unread_control = false;
 	auto& deferred = IR::SrtDeferredLoadsOfThread();
 	auto& pending  = t_execute_deferred_flat;
 	if (pending.snapshot != nullptr && pending.snapshot != &snapshot) ReadExecuteDeferredFlatNow();
@@ -852,13 +828,14 @@ static void EndExecuteFlatDeferral(ShaderRecompiler::IR::SrtRuntime& runtime, Sh
 		pending.words.clear();
 		pending.snapshot = nullptr;
 		std::ranges::sort(deferred);
-		for (size_t i = 0; i + 1 < t_execute_walk_loads.size(); i += 2) {
+		for (size_t i = 0; !deferred.empty() && i + 1 < t_execute_walk_loads.size(); i += 2) {
 			const auto address = t_execute_walk_loads[i];
 			const auto slot    = static_cast<uint32_t>(t_execute_walk_loads[i + 1] >> 32u);
-			if (slot == IR::NoFlatSlot || slot == IR::ZeroTestSlot || IR::IsDescriptorSlot(slot)) continue;
-			const bool unread = (slot & IR::UnreadFlatSlotFlag) != 0;
-			if (!unread && !std::ranges::binary_search(deferred, address)) continue;
-			pending.words.push_back({.address = address, .slot = slot & ~IR::UnreadFlatSlotFlag, .count = 1});
+			if (slot == IR::NoFlatSlot || slot == IR::ZeroTestSlot || IR::IsDescriptorSlot(slot) ||
+			    (slot & IR::UnreadFlatSlotFlag) != 0 || !std::ranges::binary_search(deferred, address)) {
+				continue;
+			}
+			pending.words.push_back({.address = address, .slot = slot, .count = 1});
 		}
 		if (!pending.words.empty()) pending.snapshot = &snapshot;
 	}
@@ -2046,10 +2023,6 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				if constexpr (defer_flat) BeginExecuteFlatDeferral(runtime);
 				failed = !ShaderRecompiler::IR::MaterializeResources(cached.resource_plan, runtime, cached.resources,
 				                                                     cached.specialization);
-				if (failed && RetryExactExecuteWalk(runtime)) {
-					failed = !ShaderRecompiler::IR::MaterializeResources(cached.resource_plan, runtime, cached.resources,
-					                                                     cached.specialization);
-				}
 				if constexpr (defer_flat) EndExecuteFlatDeferral(runtime, cached.resources, true);
 			}
 			LockPrograms();
@@ -2085,7 +2058,6 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #endif
 				module = cached.FindModule<true>(runtime, push_data_cursor, failed);
 #if defined(ANYPS5_KYTY)
-				if (failed && RetryExactExecuteWalk(runtime)) module = cached.FindModule<true>(runtime, push_data_cursor, failed);
 				if constexpr (defer_flat) EndExecuteFlatDeferral(runtime, cached.resources, true);
 #endif
 			}
@@ -2098,7 +2070,6 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #endif
 			module = cached.FindModule<false>(runtime, push_data_cursor, failed);
 #if defined(ANYPS5_KYTY)
-			if (failed && RetryExactExecuteWalk(runtime)) module = cached.FindModule<false>(runtime, push_data_cursor, failed);
 			if constexpr (defer_flat) EndExecuteFlatDeferral(runtime, cached.resources, true);
 			specialized = true;
 #endif

@@ -320,13 +320,9 @@ void LoadGuest(Xbyak::CodeGenerator& code, size_t cache, [[maybe_unused]] uint32
 }
 
 uint64_t KYTY_SYSV_ABI ProbeGpuProducedLoad(uint64_t address) {
-#if defined(ANYPS5_KYTY)
-	return t_gpu_produced != nullptr && address >= GuestMemoryStart && t_gpu_produced(address) ? 1u : 0u;
-#else
 	return t_walker_ahead && t_gpu_produced != nullptr && address >= GuestMemoryStart && t_gpu_produced(address)
 	           ? 1u
 	           : 0u;
-#endif
 }
 
 void TestGpuProducedLoad(Xbyak::CodeGenerator& code, const Xbyak::RegExp& address) {
