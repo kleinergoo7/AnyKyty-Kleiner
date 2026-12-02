@@ -438,7 +438,7 @@ public:
 	ShaderStoreWriter();
 	~ShaderStoreWriter();
 	void Open(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t kept);
-	explicit operator bool() const { return !m_file.IsInvalid(); }
+	explicit operator bool() const { return m_open.load(std::memory_order_acquire); }
 	void SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys);
 	void Append(std::vector<uint8_t>&& record);
 	void Post(Common::UniqueFunction<void>&& job);
@@ -448,6 +448,8 @@ private:
 	friend struct PipelineCacheTestAccess;
 	struct IndexState;
 
+	std::atomic<bool>                        m_open {false};
+	bool                                     m_finished = false;
 	Common::File                             m_file;
 	std::mutex                               m_mutex;
 	std::condition_variable_any              m_ready;
@@ -475,6 +477,7 @@ private:
 class LinkedComputeStore;
 class StoreFile;
 class SpirvSpill;
+struct ManifestModule;
 
 struct ComputeServeMiss {
 	uint64_t                           shader = 0;
@@ -1289,6 +1292,7 @@ private:
 	    std::span<const uint32_t> function_code = {}) const KYTY_REQUIRES(m_program_lock);
 	void ManifestProgress(bool force);
 	void SaveManifestRecording();
+	void RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module);
 	struct ManifestBacklog {
 		uint32_t modules         = 0;
 		uint32_t compute_modules = 0;

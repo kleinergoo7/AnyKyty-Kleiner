@@ -2291,6 +2291,7 @@ bool PipelineCache::StopCompileWorkersUntil(std::chrono::steady_clock::time_poin
 	if (m_compile_workers_stopped) return true;
 	m_cancel_on_stop.reset();
 	CancelCompileWaits();
+	m_driver_cache_timer.request_stop();
 	RequestStopPrecompile();
 #if defined(ANYPS5_KYTY)
 	RequestStopChains();

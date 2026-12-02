@@ -197,6 +197,9 @@ struct PipelineCacheTestAccess {
 	static void ApplyDecideRuntimeStrides(PipelineCache& cache, std::span<PipelineManifest*> manifests) {
 		cache.DecideRuntimeStrides(manifests);
 	}
+	static void RecordManifestModule(PipelineCache& cache, const std::filesystem::path& path, ManifestModule module) {
+		cache.RecordManifestModuleForTest(path, std::move(module));
+	}
 };
 
 }
@@ -893,6 +896,25 @@ void BoundedRendererShutdown() {
 	struct GateReset {
 		~GateReset() { SetGate(true); }
 	} gate_reset;
+	const auto unique_id = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto record_path =
+	    std::filesystem::temp_directory_path() / ("kyty-deferred-shutdown-" + std::to_string(unique_id) + ".kpm");
+	struct TempFileCleanup {
+		std::filesystem::path path;
+		~TempFileCleanup() {
+			std::error_code error;
+			std::filesystem::remove(path, error);
+			auto tmp = path;
+			tmp += ".tmp";
+			std::filesystem::remove(tmp, error);
+		}
+	} cleanup {record_path};
+	ManifestModule recorded_module {};
+	recorded_module.stage     = ShaderType::Compute;
+	recorded_module.code_hash = 0xa5c00f1u;
+	recorded_module.input     = ShaderComputeInputInfo {};
+	NormalizeManifestInput(recorded_module);
+	Access::RecordManifestModule(renderer.GetPipelineCache(), record_path, recorded_module);
 	Require(Access::AsyncWorkersRunning(renderer.GetPipelineCache()),
 	        "the renderer pipeline cache started no async workers");
 	renderer.InitializeGpu(nullptr);
@@ -906,6 +928,21 @@ void BoundedRendererShutdown() {
 	Check(!stopped, "ShutdownGpu(true) completed while a compile worker was still blocked");
 	Check(elapsed < 4s, "ShutdownGpu(true) exceeded the 2 s budget while blocked in compile");
 	Check(!renderer.GetGpu().IsStopping(), "ShutdownGpu(true) stopped the GPU after deferring on compile workers");
+	Check(std::filesystem::exists(record_path),
+	      "deferred ShutdownGpu(true) did not write the manifest recording file");
+	if (std::filesystem::exists(record_path)) {
+		std::ifstream        in(record_path, std::ios::binary | std::ios::ate);
+		const auto           size = in.tellg();
+		std::vector<uint8_t> bytes(size > 0 ? static_cast<size_t>(size) : 0);
+		if (size > 0 && in.seekg(0)) {
+			in.read(reinterpret_cast<char*>(bytes.data()), size);
+		}
+		PipelineManifest loaded;
+		uint32_t         skipped = 0;
+		const bool loaded_ok = LoadManifest(bytes, loaded, &skipped);
+		Check(loaded_ok && skipped == 0 && loaded.modules.size() == 1 && loaded.modules[0].code_hash == 0xa5c00f1u,
+		      "deferred ShutdownGpu(true) wrote an unreadable or incomplete manifest recording");
+	}
 	SetGate(true);
 	Require(renderer.ShutdownGpu(true), "ShutdownGpu(true) did not complete after the compile unblocked");
 }

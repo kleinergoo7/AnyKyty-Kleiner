@@ -449,6 +449,7 @@ ShaderStoreWriter::~ShaderStoreWriter() {
 void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
 	{
 		std::scoped_lock lock(m_mutex);
+		if (m_finished) return;
 		m_jobs.push(std::move(job));
 	}
 	m_ready.notify_one();
@@ -456,6 +457,10 @@ void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
 
 void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t kept) {
 	m_index.reset();
+	{
+		std::scoped_lock lock(m_mutex);
+		m_finished = false;
+	}
 	Common::File::CreateDirectories(path.parent_path());
 	if (kept == 0) {
 		std::error_code error;
@@ -482,6 +487,7 @@ void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const 
 		m_index->base_kept     = kept;
 		m_index->written_bytes = kept;
 	}
+	m_open.store(!m_file.IsInvalid(), std::memory_order_release);
 }
 
 void ShaderStoreWriter::SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys) {
@@ -533,6 +539,11 @@ void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
 }
 
 void ShaderStoreWriter::Finish() {
+	m_open.store(false, std::memory_order_release);
+	{
+		std::scoped_lock lock(m_mutex);
+		m_finished = true;
+	}
 	m_thread = {};
 	if (!m_index) {
 		m_file.Close();

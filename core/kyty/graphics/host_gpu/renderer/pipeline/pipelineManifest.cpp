@@ -5558,6 +5558,18 @@ void PipelineCache::RecordLayout(uint64_t key, const ShaderTessellationInputInfo
 	}
 }
 
+void PipelineCache::RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module) {
+	if (m_manifest == nullptr) {
+		return;
+	}
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	state.record_path = path;
+	state.recorded.modules.push_back(std::move(module));
+	++state.added_modules;
+	state.dirty = true;
+}
+
 void PipelineCache::SaveManifestRecording() {
 	auto& state = *m_manifest;
 	if (state.record_path.empty()) {
