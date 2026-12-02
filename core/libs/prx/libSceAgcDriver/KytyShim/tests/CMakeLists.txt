@@ -59,6 +59,20 @@ if(Python3_Interpreter_FOUND)
             ${CMAKE_SOURCE_DIR}/tools/tests/test_frame_profile.py $<TARGET_FILE:kyty_shim_frame_profile_tests>)
     set_tests_properties(kyty_shim_frame_profile PROPERTIES TIMEOUT 60)
 endif()
+
+add_test_executable(kyty_shim_frame_profile_report_tests ${CMAKE_CURRENT_SOURCE_DIR}/FrameProfileReport.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_frame_profile_report_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_frame_profile_report_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_frame_profile_report_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_frame_profile_report_tests PRIVATE Kyty::gpu libkernel libc)
+foreach(mode unit default off explicit)
+    add_test(NAME kyty_shim_frame_profile_report_${mode} COMMAND kyty_shim_frame_profile_report_tests
+            ${CMAKE_CURRENT_BINARY_DIR}/frame_profile_report_scratch ${mode})
+    set_tests_properties(kyty_shim_frame_profile_report_${mode} PROPERTIES TIMEOUT 60
+            PASS_REGULAR_EXPRESSION "kyty_shim_frame_profile_report: ok ${mode}" FAIL_REGULAR_EXPRESSION "FAILED")
+endforeach()
 endif()
 
 if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))

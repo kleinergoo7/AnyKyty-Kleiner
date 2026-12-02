@@ -328,6 +328,18 @@ class EngineRun(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("kyty_shim_frame_profile: ok", result.stdout)
             meta, lines = frame_profile.load(Path(directory) / "frames.jsonl")
+            native = ElementTree.parse(Path(directory) / "flame.svg").getroot()
+            self.assertTrue(native.tag.endswith("svg"))
+            self.assertIn("wait_gpu", (Path(directory) / "flame.svg").read_text())
+            self.assertIn("frames in", (Path(directory) / "report.md").read_text())
+            native_stacks = {}
+            for text in (Path(directory) / "frames.folded").read_text().splitlines():
+                path, value = text.rsplit(" ", 1)
+                native_stacks[path] = int(value)
+            python_stacks = frame_profile.folded(lines)
+            self.assertEqual(sorted(native_stacks), sorted(python_stacks))
+            for path, value in python_stacks.items():
+                self.assertAlmostEqual(native_stacks[path], value, delta=60, msg=path)
             self.assertEqual(meta["partial_ms"], 300)
             self.assertEqual(meta["version"], 3)
             self.assertIn("wait_gpu", meta["waits"])
