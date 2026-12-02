@@ -1,8 +1,10 @@
 # Precook the shaders of a title
 
-A PS5 title ships its shaders as GPU machine code. AnyKyty translates each one to SPIR-V, builds the Vulkan pipelines that use them, and the GPU driver compiles those pipelines. Done while you play, this freezes the game for seconds to minutes. **Precooking** does all of it before the first launch, so the title starts with nothing left to compile.
+A PS5 title ships its shaders as GPU machine code. AnyKyty translates each one to SPIR-V, builds the Vulkan pipelines that use them, and the GPU driver compiles those pipelines. Done while you play, this freezes the game for seconds to minutes. **Precooking** moves that work ahead of play, before you start the title.
 
-This guide takes you from a converted title to a first launch with no compilation in game, and shows how to check it. [PRECOOK_INTERNALS.md](../dev/PRECOOK_INTERNALS.md) explains how the pieces fit, for contributors.
+A clean precook from the title's files alone prepares the compute pipelines and, when the title ships a readable effect bundle, the graphics stage libraries (step 3c). Because step 3c prepares stage libraries rather than full linked graphics pipelines, a first launch without a play manifest may still compile full graphics pipelines, auxiliary pipelines, and any shader that cannot be translated off line. Merging the session back into the store after you quit (step 8) records that play manifest (step 3d), and the next precook picks up those pipelines so later launches compile nothing.
+
+This guide takes you through building, storing, running, and auditing a precook. [PRECOOK_INTERNALS.md](../dev/PRECOOK_INTERNALS.md) explains how the pieces fit, for contributors.
 
 ## Contents
 
@@ -36,14 +38,14 @@ This guide takes you from a converted title to a first launch with no compilatio
 ## The steps at a glance
 
 1. Build the precook tool and read the **stamp** of your build.
-2. Find the title's **stem**, `<TITLE_ID>_<APP_VER>`.
+2. Find the title's **stem**, `<TITLE_ID>_<APP_VER>` (from `param.sfo` or `param.json`).
 3. **Collect**: scan the title's files for every shader, and prepare compute and graphics stages on the CPU.
 4. **Fill the store**: merge what you collected into one place that survives rebuilds.
 5. **Precook** on the GPU: build every module and pipeline, with the driver's cache on.
 6. **Recover** if the driver crashes on a shader.
 7. **Keep** the result under the stamp of your build.
 8. **Start** the title with it.
-9. **Check** that the title compiles nothing.
+9. **Check** what, if anything, still compiles in game.
 
 Steps 3 and 4 need no GPU. Step 5 uses the GPU for as long as it runs: do not start a game or another GPU test beside it.
 
@@ -54,9 +56,9 @@ ANYKYTY=$PWD                       # the AnyKyty source folder
 BUILD=$ANYKYTY/build               # its build folder
 STORE=$HOME/precook-store          # where the precook keeps everything it makes (step 4)
 GAME=$HOME/games/mytitle           # the folder you start the converted title from
-ASSETS=$GAME/app0                  # the title's data folder
-TITLE=<TITLE_ID>                   # for example the value of TITLE_ID in sce_sys/param.sfo
-VERSION=<APP_VER>                  # the value of APP_VER in the same file
+ASSETS=/path/to/title-data         # the title's real data folder (not a folder of symlinks such as $GAME/app0)
+TITLE=<TITLE_ID>                   # TITLE_ID in sce_sys/param.sfo, or titleId in sce_sys/param.json
+VERSION=<APP_VER>                  # APP_VER in sce_sys/param.sfo, or contentVersion in sce_sys/param.json
 STEM=${TITLE}_${VERSION}
 CS="python3 $ANYKYTY/tools/precache/cache_store.py --root $STORE --stem $STEM"
 ```
@@ -66,10 +68,10 @@ CS="python3 $ANYKYTY/tools/precache/cache_store.py --root $STORE --stem $STEM"
 Build AnyKyty as usual, then build the precook tool against that build:
 
 ```sh
-bash $ANYKYTY/tools/precache/build-precache $BUILD
+bash $ANYKYTY/tools/precache/build-precache $BUILD [output folder]
 ```
 
-It writes `$BUILD/precache-tool/kyty_precache` next to the copy of the build's `kytyShaderStoreStamp.h`. The tool and the game must come from the same build: the tool links the same translator and the same pipeline code the game uses.
+By default it writes `$BUILD/precache-tool/kyty_precache` next to the copy of the build's `kytyShaderStoreStamp.h`. Pass an optional second argument to write the tool, its runtime libraries, and `kytyShaderStoreStamp.h` to another folder instead (for example `$STORE/precache-tool`). The tool and the game must come from the same build: the tool links the same translator and the same pipeline code the game uses.
 
 Read the stamp:
 
@@ -85,13 +87,18 @@ STAMP=$(python3 $ANYKYTY/tools/precache/cache_store.py stamp $BUILD)
 
 ## 2. Name the title
 
-The shader store, the manifests and the driver caches are named after the title: `<TITLE_ID>_<APP_VER>` for the code and the manifests, `<TITLE_ID>` for the translated store and the driver cache. The values come from the title's `sce_sys/param.sfo` (`TITLE_ID` and `APP_VER`). If you have already started the title once, `ls $GAME/_PipelineCache` shows the names.
+The shader store, the manifests and the driver caches are named after the title: `<TITLE_ID>_<APP_VER>` for the code and the manifests, `<TITLE_ID>` for the translated store and the driver cache. Read both values from the title's metadata under `$ASSETS/sce_sys/`:
 
-A title that has no `APP_VER` uses `<TITLE_ID>` alone as its stem.
+- `sce_sys/param.sfo`: `TITLE_ID` and `APP_VER`.
+- `sce_sys/param.json`: `titleId` and `contentVersion` (converted PS5 titles often ship `param.json` instead of `param.sfo`).
+
+If you have already started the title once, `ls $GAME/_PipelineCache` shows the exact stem the title uses.
+
+A title that has no version (`APP_VER` or `contentVersion`) uses `<TITLE_ID>` alone as its stem.
 
 ## 3. Collect what to precook
 
-The precook cooks what you list. The list comes from the title's own files, so it does not depend on anyone having played the title before.
+The precook cooks what you list. The initial list comes from the title's own files, so you can precook before anyone has played the title.
 
 **3a. Scan the title.** `inventory` reads the data folder and the executable, finds every shader binary, and derives how each compute shader is created:
 
@@ -102,8 +109,9 @@ python3 $ANYKYTY/tools/precache/precache --binary $BUILD/precache-tool/kyty_prec
   --graphics-bundle $ASSETS/<effect bundle>
 ```
 
+- Point `ASSETS` at the title's **real** data folder, not a tree of symbolic links such as `$GAME/app0` when `app0` links into the dump: `inventory` does not follow links inside the assets tree and refuses a folder that contains them.
 - `--auto-bindings` takes the relinked executable of the title and recovers the shader headers that are not stored next to their code.
-- `--graphics-bundle` is the title's effect bundle, when it has a readable one. It lets the graphics stages be prepared too. Leave it out for a title with no such bundle: the graphics stages are then built in game when first drawn.
+- `--graphics-bundle` takes the title's `SGD5` effect bundle: a loose shader bundle file or shader archive inside `$ASSETS` holding 4096-byte-aligned `SGD5` shader/effect records (`sgaProg`). It lets the graphics stage libraries be prepared too. Leave it out for a title that ships no `SGD5` bundle: its graphics stages are then built in game when first drawn.
 - The output folder must not exist. A scan reads the whole data folder, so give it a fast disk (4 minutes on a fast SSD for a large title, up to a quarter of an hour on slower storage).
 
 The folder gets `shaders.code` (every shader binary found), `compute-recipes.txt` and, with the bundle, `graphics-code.kpm` and `graphics-effects.kpm`.
@@ -115,7 +123,7 @@ python3 $ANYKYTY/tools/precache/precache --binary $BUILD/precache-tool/kyty_prec
   prepare $STORE/inventory/shaders.code $STORE/inventory/compute-recipes.txt
 ```
 
-It prints the folder it made, `compute-<random>`, next to the tool. Its `_PipelineCache` holds `shaders.compute.kpm`. A few modules can end without SPIR-V; the summary line counts them. A program that calls functions cannot always be translated off line, and it is built in game instead (that is a known gap, see [Troubleshooting](#troubleshooting)).
+It prints the folder it made, `compute-<random>`, next to the tool. Its `_PipelineCache` holds `shaders.compute.kpm`. A few modules can end without SPIR-V (recipe status `66` on the summary line), and a program that calls functions cannot always be translated off line (status `65`, see [Troubleshooting](#troubleshooting)). When any recipe ends with status `66` or another failure, `prepare` exits with code **1** even though it still wrote every module that translated into `shaders.compute.kpm`. Check the summary line and verify that `compute-<random>/_PipelineCache/shaders.compute.kpm` exists and lists the translated modules: if only a few recipes were skipped, continue to step 3c and step 4 (those skipped shaders build in game when used; `compute-<random>/results.tsv` and `<hash>-<index>/translate.log` name them). Stop only if `0 modules` were written or `shaders.compute.kpm` is missing.
 
 **3c. Prepare the graphics stages**, if you scanned with a bundle:
 
@@ -125,9 +133,9 @@ python3 $ANYKYTY/tools/precache/precache --binary $BUILD/precache-tool/kyty_prec
   --effects $STORE/inventory/graphics-code.kpm --effects $STORE/inventory/graphics-effects.kpm
 ```
 
-The output folder must not exist and has to be next to the tool. Its `_PipelineCache/shaders.graphics.kpm` lists the stage libraries.
+The output folder must not exist and has to be next to the tool. Its `_PipelineCache/shaders.graphics.kpm` lists graphics stage libraries only, not full linked graphics pipelines.
 
-**3d. Optional: manifests from earlier play.** When the title ran before on this machine, `$GAME/_PipelineCache/<STEM>.kpm` lists the exact pipelines it created. Step 4 merges it. It is useful, but a title that nobody has played is the case this guide aims at, so do not rely on it.
+**3d. Optional: manifests from earlier play.** When the title ran before on this machine, `$GAME/_PipelineCache/<STEM>.kpm` lists the exact pipelines it created, including full graphics pipelines that step 3c alone cannot list. Step 4 merges it. You do not need it for the first precook; after your first session, `cache_store.py merge` (step 8) brings it into the shared store so the next precook picks up those pipelines.
 
 ## 4. Fill the store
 
@@ -164,7 +172,7 @@ export KYTY_RT_STATS=0
 
 `driver-cache-env` clears `DISPLAY` and `XAUTHORITY` (the driver's cache key depends on `DISPLAY`: a cache written without it is not read by a session that has it) and sets the cache folder to `$STORE/nvcache`. Put the same two lines in the script you start the title with, and start it without `DISPLAY` (a Wayland session needs none). Other drivers use their own cache folder (`MESA_SHADER_CACHE_DIR` on Mesa): give both runs the same one.
 
-`KYTY_RT_STATS=0` matters. With `1` the game and the tool use `_PipelineCache/rt-stats/` and the prepared cache is not read. Any other `KYTY_*` setting that changes the shaders you build, such as the ray tracing settings `KYTY_NATIVE_RT` and `KYTY_RT_EMULATION`, must be the same in the precook and in the game. With `KYTY_NATIVE_RT=0` the store keeps the result in its own `rt-emulated` folder.
+`KYTY_RT_STATS=0` matters. With `1` the game and the tool use `_PipelineCache/rt-stats/` and the prepared cache is not read. Any other `KYTY_*` setting that changes the shaders you build must have the same value in the precook and in the game: in particular, AnyKyty defaults to `KYTY_RT_EMULATION=1` (and native ray tracing on when supported, `KYTY_NATIVE_RT` unset), and the launcher passes the title's configured environment to both the precook and Play. If you start the title with a non-default value — for example `KYTY_RT_EMULATION=0` or `KYTY_NATIVE_RT=0` — export that exact same value here before running `kyty_precache` and again in step 8, otherwise ray tracing modules get a different ID and compile again in game. With `KYTY_NATIVE_RT=0` the store keeps the result in its own `rt-emulated` folder.
 
 If you have started the title before on this GPU, read the device it ran on, so the precook can refuse to run on another one:
 
@@ -201,7 +209,7 @@ It finishes when the log ends with `kyty_precache: done`. Read the exit code wit
 
 **To stop it, send one SIGTERM to `kyty_precache`** (`pkill -TERM -x kyty_precache`). It stops taking work, finishes the compilations that run, saves, and exits; running it again resumes. Never kill it hard, and never stop it twice in a row: the driver only writes the index of its disk cache when the process ends on its own, and a hard kill throws away hours of compilation.
 
-Progress is in the log: `kyty_precache: 125 s, modules en file …, pipelines en file …, modules faits …` every five seconds, and `Pipeline manifest: idle at …` with the totals when the queue is empty.
+Progress is in the log: `kyty_precache: 125 s, queued modules …, queued pipelines …, modules done …` every five seconds, and `Pipeline manifest: idle at …` with the totals when the queue is empty.
 
 ## 6. If the driver crashes
 
@@ -234,7 +242,7 @@ $CS index-binaries --stamp $STAMP --manifest $STORE/shared/${STEM}.shared.kpm $W
 $CS status
 ```
 
-`import-stamp` copies the translated store and the driver caches to `$STORE/by-stamp/$STAMP/`, and moves the compute binaries into `$STORE/compute-binaries/`, which every stamp shares. `index-binaries` writes the list of binaries this stamp needs. Stores of other stamps stay beside it, so you can go back to an earlier build.
+`import-stamp` copies the translated store and the driver caches to `$STORE/by-stamp/$STAMP/`. When `$WORK/_PipelineCache` was set up with `prepare` (step 5), its compute-binaries folder is already a symbolic link to `$STORE/compute-binaries/`, so `kyty_precache` wrote the binaries straight into the shared store and `import-stamp` has nothing to move (it only moves binaries out of a real folder, such as a cache created without `prepare`). `index-binaries` writes the list of binaries this stamp needs. Stores of other stamps stay beside it, so you can go back to an earlier build.
 
 To free disk later, once you no longer use older stamps:
 
@@ -298,7 +306,7 @@ The tool prints a JSON report and exits with 0 when the title built no shader an
 
 Exit code 1 means the log has no proof of zero compilation: either something compiled or the run never reached a draw or dispatch. Exit code 2 means the log cannot be read as a single run.
 
-For a faster check that needs no window, `tools/precache/startup_gate.py` replays a precooked cache with the precook tool and counts the compilations. It needs the tool of the same build (`--tool`), a copy of the cache (`--cache`, left untouched), a new work folder (`--work`) and a lock file held shared (`--lock`): `flock -s <lock file> python3 tools/precache/startup_gate.py …`.
+For a faster check that needs no window, `tools/precache/startup_gate.py` replays a precooked cache with the precook tool and counts the compilations. It needs the tool of the same build (`--tool`), a copy of the cache (`--cache`, left untouched), a new work folder (`--work`) and a lock file held shared (`--lock`): `flock -s <lock file> python3 tools/precache/startup_gate.py …`. Note that `startup_gate.py` defaults `KYTY_RT_EMULATION` to `0` when unset; pass the same `KYTY_RT_EMULATION` value used in step 5.
 
 ## When to precook again
 
@@ -308,7 +316,7 @@ The store keeps everything that does not depend on the build, so the next precoo
 |---|---|
 | The stamp | The translator changed, so every translated shader is out of date. `$CS binary-dir --stamp <new>` points to an empty folder until you precook |
 | The GPU or the driver version | The Vulkan cache, the compute binaries and the driver's disk cache are written for one device and one driver. A different device writes its own translated store beside the old one |
-| The title's version (`APP_VER`) | The stem changes and the store starts again |
+| The title's version (`APP_VER` or `contentVersion`) | The stem changes and the store starts again |
 | A build that changes the pipeline layout | A change to the number of sampled-image slots (the capacity of the image heap) or to another part of the pipeline layout changes every pipeline key without changing the stamp. After such an update the audit in step 9 shows compilations. Precook again |
 | `DISPLAY` set differently, or another application name for the driver cache | The driver's cache is not found, so everything compiles again |
 

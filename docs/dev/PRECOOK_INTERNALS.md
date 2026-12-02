@@ -119,7 +119,7 @@ The store is a folder: `shared/`, `by-stamp/<stamp>[/rt-emulated]/`, `compute-bi
 | `merge <cache> [--stamp S\|--build B] [--recover]` | Merges the `.code` and the recorded `.kpm` of a session folder into `shared/`; with a stamp, runs `checkpoint` too |
 | `checkpoint <cache> --stamp S [--recover]` | Keeps the progress of a session in `by-stamp/S/` |
 | `prepare <cache> --stamp S` | Fills a session folder: `.code`, a link to the shared manifest, an empty own manifest, the stamp's `.shaders`/`.bin`/`.linked`, the `.rt-profile` marker, the `.compute-v1` link |
-| `import-stamp <cache> --stamp S` | Copies the translated store and driver caches of a session folder into `by-stamp/S/` and moves its compute binaries into `compute-binaries/` |
+| `import-stamp <cache> --stamp S` | Copies the translated store and driver caches of a session folder into `by-stamp/S/` and ensures its compute binaries folder links to `compute-binaries/` (moving any files if it was a real folder) |
 | `refuse <hash> [reason]` | Appends to `shared/refused.txt` and removes the shader from `shared/` at once |
 | `drop <hash>… [--stamp S] [--cache C]… [--store F]… [--kpm F]…` | Removes the shader from the shared manifest, the listed manifests and the translated stores (its module records, then the pipeline records that name those modules); the rest is byte for byte as it was |
 | `signature <cache>` | Prints the device signature of the Vulkan cache a session wrote, for `--expected-device` |
@@ -153,7 +153,7 @@ It changes into `<work>`, opens a Vulkan device without a window, builds a `Pipe
 |---|---|
 | `kyty_precache: device key <16 hex>, signature <vendor:device:driver:uuid>, driver id N` | The device the cache is for. `--expected-device` compares the signature, and exits 12 on a mismatch |
 | `kyty_precache: driver disk cache <path>, application <name>` or `… off` | Whether `__GL_SHADER_DISK_CACHE_PATH` and `_APP_NAME` were both set. When they are, the tool clears `DISPLAY` and `XAUTHORITY` itself |
-| `kyty_precache: <n> s, modules en file …, pipelines en file …, en cours …, scan …, modules faits …, pipelines faits …` | Progress, every five seconds |
+| `kyty_precache: <n> s, queued modules …, queued pipelines …, running …, scan …, modules done …, pipelines done …` | Progress, every five seconds |
 | `Pipeline manifest: idle at <s>: <n> modules compiled, … <n> failed, … waiting for their shaders; … compute pipelines created …, <n> failed; <n> compute failed; <n> records dropped after a fatal error` | The summary of a drained run. A clean run has no failed, no waiting and no dropped record |
 | `kyty_precache: compute binaries: … complete` or `… incomplete` | The state of the binaries |
 | `kyty_precache: compute binary index <device key> <count>` then `compute binary key <name>` lines | Only when the index is complete; read by `cache_store.py index-binaries` |
