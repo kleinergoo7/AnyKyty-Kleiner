@@ -1349,36 +1349,39 @@ static bool ReadbackTraceOn() {
 
 #if defined(ANYPS5_KYTY)
 void CommandProcessor::WaitForRewind(bool valid, const uint32_t* control) {
-	if (!valid) {
-		if (g_gpu_state != nullptr) {
-			g_gpu_state->NoteBlockedRewind(reinterpret_cast<uint64_t>(control));
-		}
-		if (m_pipeline != nullptr && g_current_execution != nullptr &&
-		    g_current_execution->m_suspend_started == std::chrono::steady_clock::time_point {}) {
-			const auto  address = reinterpret_cast<uint64_t>(control);
-			const auto* writer  = m_pipeline->FindPendingWrite(address, sizeof(uint32_t));
-			if (writer != nullptr) Common::FrameProfile::Count(Common::FrameProfile::Counter::CpRewindKnownWriter);
-			if (ReadbackTraceOn()) {
-				uint32_t value = 0;
-				if (writer != nullptr && writer->known && writer->address <= address &&
-				    address + sizeof(uint32_t) <= writer->address + writer->size) {
-					std::memcpy(&value, writer->Bytes() + (address - writer->address), sizeof(value));
-				}
-				std::fputs(fmt::format("[kyty-cp-rewind] queue={} addr={:#x} time_ns={} writer={} known={} value={:#x}\n",
-				                       m_pipeline->m_current_queue, address,
-				                       std::chrono::duration_cast<std::chrono::nanoseconds>(
-				                           std::chrono::steady_clock::now().time_since_epoch())
-				                           .count(),
-				                       writer == nullptr ? -1 : static_cast<int>(writer->source),
-				                       writer != nullptr && writer->known, value)
-				               .c_str(),
-				           stderr);
-			}
-		}
-		SuspendPm4();
-	} else {
+	const auto  address = reinterpret_cast<uint64_t>(control);
+	const auto* writer  = m_pipeline != nullptr ? m_pipeline->FindPendingWrite(address, sizeof(uint32_t)) : nullptr;
+	if (valid && writer == nullptr) {
 		m_renderer.CollectHotPageWrites();
+		return;
 	}
+	if (writer != nullptr) {
+		if (!writer->publication) m_pipeline->NotifyAfterExecution(writer->sequence);
+	} else if (g_gpu_state != nullptr) {
+		g_gpu_state->NoteBlockedRewind(address);
+	}
+	if (m_pipeline != nullptr && g_current_execution != nullptr &&
+	    g_current_execution->m_suspend_started == std::chrono::steady_clock::time_point {}) {
+		if (writer != nullptr) Common::FrameProfile::Count(Common::FrameProfile::Counter::CpRewindKnownWriter);
+		if (ReadbackTraceOn()) {
+			uint32_t value = 0;
+			if (writer != nullptr && writer->known && writer->address <= address &&
+			    address + sizeof(uint32_t) <= writer->address + writer->size) {
+				std::memcpy(&value, writer->Bytes() + (address - writer->address), sizeof(value));
+			}
+			std::fputs(fmt::format("[kyty-cp-rewind] queue={} addr={:#x} time_ns={} writer={} known={} value={:#x} "
+			                       "valid={}\n",
+			                       m_pipeline->m_current_queue, address,
+			                       std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                           std::chrono::steady_clock::now().time_since_epoch())
+			                           .count(),
+			                       writer == nullptr ? -1 : static_cast<int>(writer->source),
+			                       writer != nullptr && writer->known, value, valid)
+			               .c_str(),
+			           stderr);
+		}
+	}
+	SuspendPm4();
 }
 #else
 void CommandProcessor::WaitForRewind(bool valid) {
@@ -2761,7 +2764,6 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		switch (opcode) {
 			case Pm4::IT_MEM_SEMAPHORE:
 			case Pm4::IT_SET_PREDICATION:
-			case Pm4::IT_REWIND:
 			case Pm4::IT_CP_DMA:
 			case Pm4::IT_GET_LOD_STATS:
 				if (!WaitForLabelOnCpu()) return;

@@ -182,6 +182,32 @@ std::vector<Stream> waitsOnOtherQueue(std::uint32_t writer, std::uint32_t waiter
     return {blocked, work, finishedClock()};
 }
 
+std::vector<Stream> rewindAfterLabel() {
+    Stream blocked;
+    wait(blocked.words, SharedLabel, WaitEqual, 1u);
+    append(blocked.words, 0x59, {0x80000000u});
+    dispatch(blocked.words, SharedLabel, DmaLabel, One);
+    releaseClock(blocked.words, ClockObserved);
+    dispatch(blocked.words, Middle, Output, One);
+    auto work = measuredWork(ComputeQueue, Middle);
+    releaseValue(work.words, SharedLabel, 1u);
+    return {work, blocked, finishedClock()};
+}
+
+std::vector<Stream> rewindWrittenByGpu() {
+    auto work = measuredWork(ComputeQueue, Middle);
+    releaseValue(work.words, SharedLabel, 1u);
+    Stream blocked;
+    wait(blocked.words, SharedLabel, WaitEqual, 1u);
+    const auto control = Streams + StreamBytes + (blocked.words.size() + 6u) * sizeof(std::uint32_t);
+    writeData(blocked.words, control, 0x80000000u);
+    append(blocked.words, 0x59, {0u});
+    dispatch(blocked.words, SharedLabel, DmaLabel, One);
+    releaseClock(blocked.words, ClockObserved);
+    dispatch(blocked.words, Middle, Output, One);
+    return {work, blocked, finishedClock()};
+}
+
 std::vector<Stream> generatedCommandBuffer() {
     Words child;
     wait(child, SharedLabel, WaitEqual, 1);
@@ -550,6 +576,15 @@ int main(int argc, char** argv) {
         } else if (scenario == "graphics_waits_compute_clock") {
             streams = waitsOnOtherQueue(ComputeQueue, GraphicsQueue);
             judge = [](const Replay& result) { return clockVerdict(result, "the graphics queue passed its wait"); };
+        } else if (scenario == "rewind_after_label_data") {
+            streams = rewindAfterLabel();
+            judge = dataVerdict;
+        } else if (scenario == "rewind_after_label_clock") {
+            streams = rewindAfterLabel();
+            judge = [](const Replay& result) { return clockVerdict(result, "the graphics queue passed its wait and rewind"); };
+        } else if (scenario == "rewind_written_by_gpu") {
+            streams = rewindWrittenByGpu();
+            judge = dataVerdict;
         } else if (scenario == "generated_command_buffer") {
             streams = generatedCommandBuffer();
             judge = [](const Replay& result) -> Verdict {
