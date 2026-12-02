@@ -91,7 +91,8 @@ constexpr std::array<std::string_view, CounterCount> CounterNames {
     "cp_wait_host_ready", "cp_wait_execution", "cp_wait_release_mem", "cp_wait_write_data", "cp_wait_dma_data", "cp_wait_fallback",
     "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock",
     "compute_compile_defects", "graphics_compile_defects",
-    "host_import_queries", "host_import_requested_bytes", "host_import_fallbacks", "host_import_fallback_bytes"};
+    "host_import_queries", "host_import_requested_bytes", "host_import_fallbacks", "host_import_fallback_bytes",
+    "translations", "translate_us"};
 
 constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram_budget_mib", "mirror_mib",
                                                                "pipelines"};
@@ -999,8 +1000,10 @@ private:
 		line += Gpu(gpu, missing);
 		if (now.dropped != 0) line += fmt::format(",\"dropped\":{}", now.dropped);
 		const auto at = [&](Counter counter) { return counts[static_cast<size_t>(counter)]; };
-		line += fmt::format(",\"compiles\":{{\"background\":{},\"driver_ms\":{:.3f},\"words\":{}}}", at(Counter::Compiles),
-		                    static_cast<double>(at(Counter::CompileUs)) / 1e3, at(Counter::CompileWords));
+		line += fmt::format(",\"compiles\":{{\"background\":{},\"driver_ms\":{:.3f},\"words\":{},\"translations\":{},"
+		                    "\"translate_ms\":{:.3f}}}",
+		                    at(Counter::Compiles), static_cast<double>(at(Counter::CompileUs)) / 1e3, at(Counter::CompileWords),
+		                    at(Counter::Translations), static_cast<double>(at(Counter::TranslateUs)) / 1e3);
 		const auto presented = partial ? now.frame - 1 : now.frame;
 		const auto requested = totals[static_cast<size_t>(Counter::GuestFlips)];
 		line += fmt::format(",\"game\":{{\"submits\":{},\"flips\":{},\"flip_wait_ms\":{:.3f},\"flips_behind\":{}}}",

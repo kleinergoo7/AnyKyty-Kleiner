@@ -4725,15 +4725,17 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		LockPrograms();
 		const bool linked = call_source != nullptr;
 		auto       entry  = m_program_cache.find(key);
-		if (entry == m_program_cache.end()) {
-			entry = m_program_cache.try_emplace(key, Program {.call_source   = std::move(call_source),
-			                                                  .resource_plan = std::move(*plan)}).first;
+		const bool created = entry == m_program_cache.end();
+		if (created) {
+			entry = m_program_cache.try_emplace(key, Program {.call_source = std::move(call_source)}).first;
+			entry->second.UseLinkedPlan(std::move(*plan));
 		}
 		auto& program = entry->second;
 		compiled      = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
 		                                   record.function_code);
 		const bool same_kind = linked ? program.call_source != nullptr && !program.call_source->expand_calls
 		                              : program.call_source == nullptr;
+		if (!created && linked && same_kind) program.KeepLinkedPlan(record.function_code, std::move(*plan));
 		if (compiled != nullptr || program.skip_dispatch || !same_kind) {
 			DestroyModule(*module);
 			if (compiled == nullptr) refusal = same_kind ? "program_skipped" : "program_links_differently";

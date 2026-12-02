@@ -743,7 +743,8 @@ class LiveWindow:
         rows = [f"Background · {compiles.get('background', 0):,} compiles, "
                 f"{compiles.get('driver_ms', 0):.1f} ms in the driver, {compiles.get('words', 0):,} words",
                 f"Blocking · {len(stalls) + line.get('stalls_more', 0):,} compiles, "
-                f"{human_ms(line.get('stall_ms', 0))}"]
+                f"{human_ms(line.get('stall_ms', 0))}",
+                f"Translations · {compiles.get('translations', 0):,}, {human_ms(compiles.get('translate_ms', 0))}"]
         rows.extend(f"  {item['op']} {item['shader']} · {human_ms(item['ms'])} · {item['cause']}" for item in stalls[:4])
         for key, name in EVENTS:
             rows.append(f"{name.capitalize()} · {event_count(line, key):,}")

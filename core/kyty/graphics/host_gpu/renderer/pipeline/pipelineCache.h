@@ -720,7 +720,18 @@ private:
 		                                       uint32_t push_data_cursor) const;
 #endif
 
+		struct LinkedPlan {
+			std::vector<uint32_t>              function_code;
+			ShaderRecompiler::IR::ResourcePlan plan;
+		};
+		static constexpr size_t LinkedPlanCap = 32;
+		std::vector<uint32_t>   plan_code;
+		std::vector<LinkedPlan> linked_plans;
+
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
+		void UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan plan);
+		void KeepLinkedPlan(std::span<const uint32_t> code, ShaderRecompiler::IR::ResourcePlan plan);
+		[[nodiscard]] bool RestoreLinkedPlan();
 		static void RefreshExpandedShaderSource(ShaderRecompiler::ShaderSource& source,
 		                                        std::unique_ptr<ExpandCache>& cache,
 		                                        const ShaderRecompiler::IR::SrtRuntime& runtime);

@@ -130,6 +130,30 @@ class SyntheticRuns(unittest.TestCase):
             folded = (Path(directory) / "frames.folded").read_text().splitlines()
             self.assertIn("execute;wait_gpu 3990000", folded)
 
+    def test_game_translations_are_summed_next_to_the_compiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lines = [META,
+                     frame(1, 30.0, {"dispatch": 30.0}),
+                     frame(2, 5600.0, {"dispatch": 5600.0}),
+                     frame(3, 6100.0, {"dispatch": 6100.0})]
+            lines[1]["compiles"].pop("translations", None)
+            lines[2]["compiles"].update({"translations": 1, "translate_ms": 5590.25})
+            lines[3]["compiles"].update({"translations": 2, "translate_ms": 6080.5})
+            write(directory, lines)
+            result = run_tool(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads((Path(directory) / "summary.json").read_text())
+            self.assertEqual(summary["compiles"], {"background": 3, "driver_ms": 6.0, "words": 900,
+                                                   "translations": 3, "translate_ms": 11670.75})
+            report = (Path(directory) / "report.md").read_text()
+            self.assertIn("DEFECT: 3 shader translations in the game (11670.75 ms)", report)
+            self.assertIn("translations 3 (11670.75 ms)", result.stdout)
+
+    def test_runs_without_translations_count_none(self):
+        summary = frame_profile.summarize(META["meta"], [frame(1, 10.0, {"dispatch": 10.0})])
+        self.assertEqual(summary["compiles"]["translations"], 0)
+        self.assertEqual(summary["compiles"]["translate_ms"], 0.0)
+
     def test_rendering_failures_include_overflow_and_unpresented_frames(self):
         for key in ("skipped", "null_images"):
             for source in ("overflow", "tally", "counter"):

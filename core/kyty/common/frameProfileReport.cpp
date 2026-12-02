@@ -336,8 +336,9 @@ std::string Digest::Report(std::string_view run) const {
 	}
 	counts.pop_back();
 	out.push_back(counts);
-	out.push_back(fmt::format("compiles: {} background, {:.1f} ms in the driver", count(Counter::Compiles),
-	                          static_cast<double>(count(Counter::CompileUs)) / 1000.0));
+	out.push_back(fmt::format("compiles: {} background, {:.1f} ms in the driver; translations: {}, {:.1f} ms",
+	                          count(Counter::Compiles), static_cast<double>(count(Counter::CompileUs)) / 1000.0,
+	                          count(Counter::Translations), static_cast<double>(count(Counter::TranslateUs)) / 1000.0));
 	out.push_back(fmt::format("memory peaks: rss {:.0f} MiB, vram {:.0f} MiB", m_rss_peak, m_vram_peak));
 	auto worst = m_worst;
 	std::ranges::sort(worst, [](const Worst& a, const Worst& b) { return a.wall_ms > b.wall_ms; });

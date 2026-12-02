@@ -140,6 +140,8 @@ enum class Counter : uint8_t {
 	HostImportRequestedBytes,
 	HostImportFallbacks,
 	HostImportFallbackBytes,
+	Translations,
+	TranslateUs,
 	Count
 };
 
