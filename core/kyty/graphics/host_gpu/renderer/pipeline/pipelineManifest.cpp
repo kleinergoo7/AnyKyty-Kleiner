@@ -338,7 +338,7 @@ struct PipelineCache::ManifestState {
 	std::vector<std::string>           module_failure;
 	std::unordered_map<uint64_t, std::string> refused_generics;
 	std::unordered_map<uint64_t, std::string> refused_recipes;
-	bool                                      adding_records = false;
+	uint32_t                                  adding_records = 0;
 	std::vector<std::pair<ManifestModule, std::vector<uint32_t>>> deferred_sampler_forms;
 	std::unordered_multimap<uint64_t, uint32_t> sampler_plan_modules;
 	std::unordered_set<uint64_t>       known_code;
@@ -1709,28 +1709,33 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	const auto supported = [&](const ManifestModule& module) {
 		return module.stage != ShaderType::Mesh || m_graphics.mesh_shader_enabled;
 	};
-	std::unique_lock records_lock(state.mutex);
-#if defined(ANYPS5_KYTY)
-	state.adding_records = true;
-#endif
-	auto next_module = static_cast<uint32_t>(state.warm_modules.size());
+	std::vector<uint64_t> identities(loaded.modules.size());
 	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
-		auto& module = loaded.modules[i];
+		const auto& module = loaded.modules[i];
+		identities[i]      = ManifestModuleIdentity(module, StaticKey(module));
 		if (!supported(module)) {
 			++unsupported;
 			ManifestLog("[kyty-startup] unresolved_module stage={} program={:016x} variant={:016x} reason=unsupported_stage",
-			            static_cast<unsigned>(module.stage), module.ProgramHash(),
-			            ManifestModuleIdentity(module, StaticKey(module)));
-			continue;
+			            static_cast<unsigned>(module.stage), module.ProgramHash(), identities[i]);
 		}
-		const auto [found, inserted] = state.warm_index.try_emplace(
-		    ManifestModuleIdentity(module, StaticKey(module)), next_module);
+	}
+	std::unique_lock records_lock(state.mutex);
+	const auto       locked = std::chrono::steady_clock::now();
+#if defined(ANYPS5_KYTY)
+	++state.adding_records;
+#endif
+	auto next_module = static_cast<uint32_t>(state.warm_modules.size());
+	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
+		if (!supported(loaded.modules[i])) continue;
+		const auto [found, inserted] = state.warm_index.try_emplace(identities[i], next_module);
 		if (inserted) {
 			new_modules.push_back(i);
 			next_module++;
 		}
 		indices[i] = found->second;
 	}
+	const auto lock_held = std::chrono::steady_clock::now() - locked;
+	records_lock.unlock();
 	for (uint32_t i = 0; i < loaded.pipelines.size(); i++) {
 		auto& pipeline = loaded.pipelines[i];
 		const bool unsupported_stage = std::ranges::any_of(pipeline.stages, [&](auto stage) {
@@ -1749,7 +1754,6 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			new_pipelines.push_back(i);
 		}
 	}
-	records_lock.unlock();
 	std::vector<const ShaderModule*> cached(loaded.modules.size());
 	uint32_t new_layouts = 0;
 	{
@@ -1979,9 +1983,9 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	state.available.notify_all();
 	if (state.watcher.joinable()) {
 		ManifestLog("Pipeline manifest: {} new modules, {} new pipelines and {} tessellation "
-		            "layouts from {}",
+		            "layouts from {} (the manifest lock was held {:.3f} ms to place the new modules)",
 		            new_modules.size(), new_pipelines.size(), new_layouts,
-		            Common::PathToString(state.shared_path));
+		            Common::PathToString(state.shared_path), Seconds(lock_held) * 1000.0);
 	}
 	return {static_cast<uint32_t>(new_modules.size()), static_cast<uint32_t>(new_pipelines.size())};
 }
@@ -4791,7 +4795,7 @@ void PipelineCache::QueueGenericSamplerForm(const ManifestModule& form, std::spa
 	sister.from_assets      = false;
 	auto&            state  = *m_manifest;
 	std::scoped_lock lock(state.mutex);
-	if (state.adding_records) {
+	if (state.adding_records != 0) {
 		state.deferred_sampler_forms.emplace_back(std::move(sister), std::vector<uint32_t>(words.begin(), words.end()));
 		return;
 	}
@@ -4800,8 +4804,8 @@ void PipelineCache::QueueGenericSamplerForm(const ManifestModule& form, std::spa
 }
 
 void PipelineCache::AddDeferredSamplerForms() {
-	auto& state          = *m_manifest;
-	state.adding_records = false;
+	auto& state = *m_manifest;
+	if (--state.adding_records != 0) return;
 	for (auto& [sister, words]: std::exchange(state.deferred_sampler_forms, {})) AddGenericSamplerForm(std::move(sister), words);
 }
 
