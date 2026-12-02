@@ -2485,6 +2485,22 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 	return {m_storage.get(), m_storage->Offset(vaddr)};
 }
 
+std::pair<Buffer*, uint64_t> BufferCache::ObtainReach(uint64_t vaddr, uint64_t size, GuestRange reach, bool is_written,
+                                                      bool is_texel_buffer, std::span<const GuestRange> writes) {
+	EXIT_IF(!(GuestRange {vaddr, size}.Valid()) || reach.size == 0 || reach.address < vaddr ||
+	        reach.End() > vaddr + size);
+	if (!m_guest_mirror->MapWindows(vaddr, size)) {
+		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
+	}
+	const auto [buffer, offset] =
+	    writes.empty() ? ObtainRange(reach.address, reach.size, is_written, is_texel_buffer, ObtainFrom::Mirror,
+	                                 HeapWriteSource::Shader)
+	                   : ObtainRangeWithProvenWrites(reach.address, reach.size, writes);
+	const auto base = m_storage->Offset(vaddr);
+	EXIT_IF(buffer != m_storage.get() || offset != base + (reach.address - vaddr));
+	return {m_storage.get(), base};
+}
+
 bool BufferCache::PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size) {
 	if (size == 0) {
 		return true;

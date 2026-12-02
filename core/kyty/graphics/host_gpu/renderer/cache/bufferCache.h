@@ -159,6 +159,8 @@ public:
 	                                                       HeapWriteSource writer = HeapWriteSource::Immediate);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainRangeWithProvenWrites(uint64_t vaddr, uint64_t size,
 	                                                                       std::span<const GuestRange> writes);
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReach(uint64_t vaddr, uint64_t size, GuestRange reach, bool is_written,
+	                                                       bool is_texel_buffer, std::span<const GuestRange> writes);
 	bool PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {

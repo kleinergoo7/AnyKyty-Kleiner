@@ -1039,6 +1039,62 @@ const char* CheckLargeRequest(GraphicContext& graphics) {
 	return nullptr;
 }
 
+const char* CheckReach(GraphicContext& graphics) {
+	constexpr uint64_t GiB     = GuestMirror::GiB;
+	constexpr uint64_t Fixture = 962 * GiB;
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block = mirror->BlockSize();
+	const auto bytes = 2 * GuestMirror::WindowSize;
+	void*      guest = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
+		return "could not map the guest backing of the reach check";
+	}
+	struct Unmap {
+		uint64_t at;
+		uint64_t bytes;
+		~Unmap() { static_cast<void>(sceKernelMunmap(at, bytes)); }
+	} unmap {Fixture, bytes};
+	if (!renderer.MapMemory(Fixture, bytes)) return "could not register the windows of the reach check";
+	auto* words = reinterpret_cast<uint32_t*>(Fixture);
+	for (uint64_t index = 0; index < bytes / sizeof(uint32_t); index++) words[index] = Pattern(index);
+	const auto reads_back = [&](uint64_t base, uint64_t at) {
+		AddressReader reader(graphics, scheduler, block);
+		reader.Record(scheduler, mirror->DeviceAddress() + base + (at - Fixture), block);
+		Finish(scheduler);
+		return ReadsPattern(reader.Words(block), (at - Fixture) / sizeof(uint32_t));
+	};
+	const GuestRange read {Fixture + GuestMirror::WindowSize - block, 2 * block};
+	const auto [storage, base] = buffers.ObtainReach(Fixture, bytes, read, false, false, {});
+	Finish(scheduler);
+	if (storage->Handle() != mirror->Handle()) return "a reach binding did not use the mirror";
+	if (base != mirror->Offset(Fixture) || mirror->Offset(Fixture + bytes - block) != base + bytes - block) {
+		return "a reach binding does not see its whole range at one contiguous mirror offset";
+	}
+	if (!Bound(*mirror, read.address, read.size)) return "the reach of a binding was not bound";
+	if (mirror->IsBound(Fixture) || mirror->IsBound(Fixture + bytes - block)) return "a reach binding bound blocks outside its reach";
+	if (!reads_back(base, read.address) || !reads_back(base, read.address + block)) {
+		return "the reach of a binding does not read its guest bytes across a window boundary";
+	}
+	const GuestRange write {Fixture + 4 * block, block};
+	const GuestRange proven {write.address + 256, 64};
+	const auto [written, written_base] = buffers.ObtainReach(Fixture, bytes, write, true, false, std::span {&proven, 1});
+	Finish(scheduler);
+	if (written->Handle() != mirror->Handle() || written_base != base) return "a written reach binding moved its base";
+	if (!Bound(*mirror, write.address, write.size) || mirror->IsBound(Fixture + 6 * block)) {
+		return "a written reach binding bound blocks outside its reach";
+	}
+	renderer.UnmapMemory(Fixture, bytes);
+	Finish(scheduler);
+	return nullptr;
+}
+
 const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -2113,6 +2169,7 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckStarvation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckLargeRequest(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckReach(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDispatch(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDisabledRayTracingPreparation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);
