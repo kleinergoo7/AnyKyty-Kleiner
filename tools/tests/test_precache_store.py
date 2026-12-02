@@ -119,7 +119,8 @@ class StampTest(unittest.TestCase):
 
     def test_binary_dir_follows_the_rt_profile(self):
         with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.dict(os.environ, {}, clear=False):
-            os.environ.pop("KYTY_NATIVE_RT", None)
+            for key in ("KYTY_NATIVE_RT", "KYTY_RT_EMULATION", "KYTY_RT_ORACLE", "KYTY_RT_RESULTS"):
+                os.environ.pop(key, None)
             self.assertEqual(run("--root", folder, "binary-dir", "--stamp", STAMP)[1].strip(),
                              os.path.join(os.path.abspath(folder), "by-stamp", STAMP))
             os.environ["KYTY_NATIVE_RT"] = "0"
@@ -255,7 +256,8 @@ class StampStoreTest(unittest.TestCase):
         patcher = unittest.mock.patch.dict(os.environ)
         patcher.start()
         self.addCleanup(patcher.stop)
-        os.environ.pop("KYTY_NATIVE_RT", None)
+        for key in ("KYTY_NATIVE_RT", "KYTY_RT_EMULATION", "KYTY_RT_ORACLE", "KYTY_RT_RESULTS"):
+            os.environ.pop(key, None)
 
     def write_bin(self, folder, size, signature=SIGNATURE):
         path = Path(folder) / (TITLE + ".bin")
@@ -416,6 +418,82 @@ class StampStoreTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("shared: 1 shaders, 1 modules, 0 pipelines", out)
         self.assertIn("by-stamp/" + STAMP, out)
+        self.assertIn("rt-settings [KYTY_NATIVE_RT=1 KYTY_RT_EMULATION=1 KYTY_RT_ORACLE=1 KYTY_RT_RESULTS=0]", out)
+
+    def test_linked_modules_round_trip_through_import_prepare_checkpoint_and_status(self):
+        linked = self.cache / (TITLE + ".linked-v1")
+        linked.mkdir()
+        first = "0123456789abcdef.bin"
+        second = "fedcba9876543210.bin"
+        (linked / first).write_bytes(b"linked-one")
+        (linked / "partial.bin.1.tmp").write_bytes(b"ignored")
+        self.write_store(self.cache)
+        code, out, err = run("--root", self.root, "import-stamp", self.cache, "--stamp", STAMP)
+        self.assertEqual(code, 0, err)
+        self.assertIn("1 linked modules", out)
+        stored = self.root / "by-stamp" / STAMP / (TITLE + ".linked-v1")
+        self.assertTrue((stored / first).is_file())
+        self.assertFalse((stored / "partial.bin.1.tmp").exists())
+        session = Path(self.folder.name) / "fresh" / "_PipelineCache"
+        code, out, err = run("--root", self.root, "prepare", session, "--stamp", STAMP)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(err, "")
+        self.assertIn(f"{TITLE}.linked-v1 (1)", out)
+        session_linked = session / (TITLE + ".linked-v1")
+        self.assertTrue(session_linked.is_dir() and not session_linked.is_symlink())
+        self.assertEqual(os.stat(session_linked / first).st_ino, os.stat(stored / first).st_ino)
+        (session_linked / second).write_bytes(b"linked-two")
+        self.assertFalse((stored / second).exists())
+        code, out, err = run("--root", self.root, "checkpoint", session, "--stamp", STAMP)
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"{TITLE}.linked-v1 (+1)", out)
+        self.assertEqual((stored / second).read_bytes(), b"linked-two")
+        code, out, err = run("--root", self.root, "status")
+        self.assertEqual(code, 0, err)
+        self.assertIn(f"{TITLE}.linked-v1 2 linked modules", out)
+        self.assertNotIn(first, out)
+
+    def test_rt_settings_mismatch_warns_on_prepare_and_status(self):
+        self.write_store(self.cache)
+        code, _, err = run("--root", self.root, "import-stamp", self.cache, "--stamp", STAMP)
+        self.assertEqual(code, 0, err)
+        os.environ["KYTY_RT_EMULATION"] = "0"
+        session = Path(self.folder.name) / "mismatch" / "_PipelineCache"
+        code, out, err = run("--root", self.root, "prepare", session, "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING: RT settings mismatch", err)
+        self.assertIn("precooked for KYTY_RT_EMULATION=1, requested KYTY_RT_EMULATION=0", err)
+        self.assertIn("WARNING: RT settings mismatch", out)
+        self.assertEqual((session / cache_store.RT_SETTINGS).read_text().strip(),
+                         "KYTY_NATIVE_RT=1 KYTY_RT_EMULATION=0 KYTY_RT_ORACLE=1 KYTY_RT_RESULTS=0")
+        code, out, err = run("--root", self.root, "status")
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING: RT settings mismatch", err)
+        self.assertIn("MISMATCH (precooked for KYTY_RT_EMULATION=1, requested KYTY_RT_EMULATION=0)", out)
+        (session / (TITLE + ".shaders")).write_bytes((session / (TITLE + ".shaders")).read_bytes() + b"more")
+        run("--root", self.root, "checkpoint", session, "--stamp", STAMP)
+        code, _, err = run("--root", self.root, "status")
+        self.assertEqual(code, 0)
+        self.assertIn("WARNING: RT settings mismatch", err)
+        code, _, err = run("--root", self.root, "import-stamp", session, "--stamp", STAMP)
+        self.assertEqual(code, 0, err)
+        code, out, err = run("--root", self.root, "prepare", Path(self.folder.name) / "ok" / "_PipelineCache", "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertNotIn("WARNING", out)
+        os.environ.pop("KYTY_RT_EMULATION", None)
+        code, out, err = run("--root", self.root, "prepare", Path(self.folder.name) / "orig" / "_PipelineCache", "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        fresh_cook = Path(self.folder.name) / "recook" / "_PipelineCache"
+        fresh_cook.mkdir(parents=True)
+        os.environ["KYTY_RT_EMULATION"] = "0"
+        (fresh_cook / (TITLE + ".shaders")).write_bytes(struct.pack("<Q", int(STAMP, 16)) + b"\x01" * 18)
+        run("--root", self.root, "import-stamp", fresh_cook, "--stamp", STAMP)
+        os.environ.pop("KYTY_RT_EMULATION", None)
+        code, _, err = run("--root", self.root, "prepare", Path(self.folder.name) / "after" / "_PipelineCache", "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertIn("precooked for KYTY_RT_EMULATION=0, requested KYTY_RT_EMULATION=1", err)
 
 
 @unittest.skipIf(os.name == "nt", "the store tool needs flock")
@@ -434,7 +512,8 @@ class BinaryIndexTest(unittest.TestCase):
         patcher = unittest.mock.patch.dict(os.environ)
         patcher.start()
         self.addCleanup(patcher.stop)
-        os.environ.pop("KYTY_NATIVE_RT", None)
+        for key in ("KYTY_NATIVE_RT", "KYTY_RT_EMULATION", "KYTY_RT_ORACLE", "KYTY_RT_RESULTS"):
+            os.environ.pop(key, None)
         self.kept = f"{self.DEVICE}-0000000000000001.bin"
         self.stale = f"{self.DEVICE}-0000000000000002.bin"
         self.foreign = "00000000000000d2-0000000000000003.bin"

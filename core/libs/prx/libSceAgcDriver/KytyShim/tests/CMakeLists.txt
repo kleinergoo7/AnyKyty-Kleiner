@@ -2247,4 +2247,29 @@ add_test(NAME kyty_shim_descriptor_pool_budget COMMAND kyty_shim_descriptor_pool
 set_tests_properties(kyty_shim_descriptor_pool_budget PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "kyty_shim_descriptor_pool_budget: ok"
         FAIL_REGULAR_EXPRESSION "FAILED")
+add_test_executable(kyty_shim_linked_compute_cache_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/LinkedComputeCache.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_linked_compute_cache_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_linked_compute_cache_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/xxHash ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+configure_host_test_executable(kyty_shim_linked_compute_cache_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_linked_compute_cache_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_linked_compute_cache_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_linked_compute_cache COMMAND kyty_shim_linked_compute_cache_tests)
+set_tests_properties(kyty_shim_linked_compute_cache PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_linked_compute_cache: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_r8_promoted_dcc_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/R8PromotedDcc.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_r8_promoted_dcc_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_r8_promoted_dcc_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_r8_promoted_dcc_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_r8_promoted_dcc_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_r8_promoted_dcc COMMAND kyty_shim_r8_promoted_dcc_tests)
+set_tests_properties(kyty_shim_r8_promoted_dcc PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_r8_promoted_dcc: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()

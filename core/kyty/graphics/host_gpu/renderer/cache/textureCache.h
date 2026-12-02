@@ -343,6 +343,12 @@ public:
 	}
 	[[nodiscard]] bool IsSampledDepthCurrent(ImageId, const ImageDesc&, uint64_t) { return false; }
 	[[nodiscard]] static bool ViewFitsImage(const ImageDesc&) { return true; }
+	[[nodiscard]] static bool PromotedR8Serves(const ImageInfo& promoted, const ImageInfo& requested);
+	[[nodiscard]] static bool DecodePromotedR8ColorClear(const ImageDesc& desc, uint8_t code,
+	                                                     vk::ClearColorValue& clear);
+	[[nodiscard]] static bool PromotedR8ColorClearFormatCompatible(const ImageInfo& image,
+	                                                               const ImageDesc& desc,
+	                                                               vk::Format       matched_format) noexcept;
 	void                      NoteMetaUse(uint64_t, uint32_t) {}
 	[[nodiscard]] bool IsSampledImageCurrent(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] static bool RefreshPending(const Image& image) {
@@ -654,7 +660,6 @@ private:
 	void                      TrackImageDownload(ImageId id, Image& image) KYTY_REQUIRES(m_lock);
 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,
 	                                      bool exact_format);
-	[[nodiscard]] static bool PromotedR8Serves(const ImageInfo& promoted, const ImageInfo& requested);
 	[[nodiscard]] static BindingType UploadBinding(const Image& image);
 
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, const ImageDesc& desc,
