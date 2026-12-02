@@ -140,7 +140,7 @@ ResourcePlan::ResourcePlan(ResourcePlan&&) noexcept = default;
 
 ResourcePlan::~ResourcePlan() {
 	for (auto& inst: value_storage) {
-		inst.Invalidate();
+		inst.DropArgs();
 	}
 }
 
