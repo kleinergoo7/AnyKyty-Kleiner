@@ -58,6 +58,9 @@ public:
 	               uint64_t tiled_offset, uint64_t tiled_capacity, uint32_t levels = 0);
 #endif
 	[[nodiscard]] Result GetScratchBuffer(uint64_t size, vk::Buffer input = nullptr);
+	[[nodiscard]] uint64_t DetileAlignment() const;
+	void DetileInto(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info, vk::Buffer target,
+	                uint64_t target_offset);
 	void                 TrimScratch();
 	void                 ConvertD16(Result source, Result target, D16Direction direction, bool d32,
 	                                const D16Layout& layout);
@@ -133,6 +136,9 @@ private:
 	void                 Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
 	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
 	                            const Tiling& tiling);
+	void                 Dispatch(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
+	                              vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
+	                              const Tiling& tiling);
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool TileThroughDevice(vk::Buffer linear, uint64_t linear_offset,
 	                                     uint64_t linear_capacity, const Buffer& tiled,

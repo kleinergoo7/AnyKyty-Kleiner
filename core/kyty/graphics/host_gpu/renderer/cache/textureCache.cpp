@@ -3835,6 +3835,185 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 	return result;
 }
 
+void TextureCache::RefreshImages(std::span<const ImageId> ids) {
+	if (ids.empty()) return;
+	Common::ScopedLock   lock {m_lock};
+	std::vector<ImageId> batch;
+	for (const auto id: ids) {
+		if (m_slot_images.try_get(id) != nullptr && QueueRefresh(id)) batch.push_back(id);
+	}
+	std::ranges::sort(batch, {}, &ImageId::index);
+	batch.erase(std::ranges::unique(batch).begin(), batch.end());
+	UploadImages(batch);
+}
+
+bool TextureCache::QueueRefresh(ImageId id) {
+	auto& image = m_slot_images[id];
+	if (image.depth_id) {
+		RefreshImage(id);
+		return false;
+	}
+	TrackImage(id);
+	if (image.IsMaybeCpuDirty()) {
+		image.ResolveMaybeCpuHash(image.HashGuestEdges());
+	}
+	const bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
+	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
+		if (cpu_dirty) {
+			EXIT("TextureCache: compressed guest image refresh is unsupported\n");
+		}
+		return false;
+	}
+	if (!cpu_dirty) {
+		return false;
+	}
+	const auto binding = UploadBinding(image);
+	if (image.info.samples > 1 || binding == BindingType::DepthTarget || image.IsPartiallyCpuDirty() ||
+	    (!image.info.IsTiled() && image.info.GetColorTransform() != ColorTransform::None) ||
+	    (!image.IsBufferModified() && image.write_count == 0 && IsTargetImage(image) && WasDiscardedTarget(image))) {
+		InitializeImage(id);
+		return false;
+	}
+	if ((binding == BindingType::RenderTarget || binding == BindingType::VideoOut) &&
+	    (image.info.resources.layers == 0 || image.info.data.size % image.info.resources.layers != 0 ||
+	     image.backing.samples != 1)) {
+		EXIT("TextureCache: invalid color-attachment upload\n");
+	}
+	return true;
+}
+
+void TextureCache::UploadImages(std::vector<ImageId>& ids) {
+	constexpr uint64_t RoundBytes   = 64ull * 1024 * 1024;
+	constexpr uint64_t ScratchBytes = 256ull * 1024 * 1024;
+	struct Item {
+		ImageId    id;
+		vk::Buffer source;
+		uint64_t   offset = 0;
+		uint64_t   linear = 0;
+		bool       tiled  = false;
+	};
+	const auto                           alignment = m_tiler.DetileAlignment();
+	std::vector<Item>                    items;
+	std::vector<ImageId>                 rest;
+	std::vector<vk::ImageMemoryBarrier2> barriers;
+	uint32_t                             restarts = 0;
+	while (!ids.empty()) {
+		items.clear();
+		auto     tick    = m_scheduler.CurrentTick();
+		uint64_t bytes   = 0;
+		uint64_t scratch = 0;
+		for (size_t next = 0; next < ids.size(); ++next) {
+			const auto& image  = m_slot_images[ids[next]];
+			const bool  tiled  = image.info.IsTiled();
+			const auto  linear = tiled ? Common::AlignUp(image.info.LinearSize(), alignment) : 0u;
+			if (!items.empty() && (bytes + image.info.data.size > RoundBytes || scratch + linear > ScratchBytes)) break;
+			const auto [source, offset] = m_buffer_cache.ObtainRangeForImage(image.info.data.address, image.info.data.size);
+			if (source == nullptr) {
+				EXIT("TextureCache: failed to obtain image upload source\n");
+			}
+			if (m_scheduler.CurrentTick() != tick) {
+				if (++restarts > 2) {
+					for (const auto id: ids) InitializeImage(id);
+					return;
+				}
+				tick = m_scheduler.CurrentTick();
+				items.clear();
+				bytes   = 0;
+				scratch = 0;
+				next    = static_cast<size_t>(-1);
+				continue;
+			}
+			items.push_back({ids[next], source->Handle(), offset, scratch, tiled});
+			bytes += image.info.data.size;
+			scratch += linear;
+		}
+		size_t                    done   = items.size();
+		const TileManager::Result target = scratch != 0 ? m_tiler.GetScratchBuffer(scratch) : TileManager::Result {};
+		m_scheduler.EndRendering();
+		if (scratch != 0) {
+			vk::MemoryBarrier2 before {};
+			before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
+			before.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+			before.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
+			before.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
+			                       vk::AccessFlagBits2::eUniformRead;
+			vk::DependencyInfo dependency {};
+			dependency.setMemoryBarriers(before);
+			m_scheduler.Current().Handle().pipelineBarrier2(dependency);
+			for (size_t i = 0; i < items.size(); ++i) {
+				if (!items[i].tiled) continue;
+				m_tiler.DetileInto(items[i].source, items[i].offset, m_slot_images[items[i].id].info, target.buffer,
+				                   target.offset + items[i].linear);
+				if (m_scheduler.CurrentTick() != tick) {
+					done = i;
+					break;
+				}
+			}
+		}
+		const size_t round = items.size();
+		rest.clear();
+		if (done != items.size() || m_scheduler.CurrentTick() != tick) {
+			if (++restarts > 2) {
+				for (const auto id: ids) InitializeImage(id);
+				return;
+			}
+			for (size_t i = 0; i < items.size(); ++i) {
+				if (i >= done || !items[i].tiled) rest.push_back(items[i].id);
+			}
+			std::erase_if(items, [&](const Item& item) {
+				return std::ranges::find(rest, item.id) != rest.end();
+			});
+		}
+		barriers.clear();
+		for (const auto& item: items) {
+			auto& image = m_slot_images[item.id];
+			const auto image_barriers = image.GetBarriers(image.TransferDstLayout(), vk::AccessFlagBits2::eTransferWrite,
+			                                              vk::PipelineStageFlagBits2::eCopy, {});
+			barriers.insert(barriers.end(), image_barriers.begin(), image_barriers.end());
+		}
+		if (!items.empty()) {
+			m_scheduler.EndRendering();
+			auto               command = m_scheduler.Current().Handle();
+			vk::MemoryBarrier2 sources {};
+			sources.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
+			sources.srcAccessMask = vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eHostWrite;
+			sources.dstStageMask  = vk::PipelineStageFlagBits2::eCopy;
+			sources.dstAccessMask = vk::AccessFlagBits2::eTransferRead;
+			vk::DependencyInfo dependency {};
+			dependency.dependencyFlags = vk::DependencyFlagBits::eByRegion;
+			dependency.setMemoryBarriers(sources);
+			dependency.setImageMemoryBarriers(barriers);
+			command.pipelineBarrier2(dependency);
+			for (const auto& item: items) {
+				auto&      image  = m_slot_images[item.id];
+				const auto buffer = item.tiled ? target.buffer : item.source;
+				const auto offset = item.tiled ? target.offset + item.linear : item.offset;
+				const auto copies = image.info.BufferCopies(offset);
+				command.copyBufferToImage(buffer, image.backing.image, image.TransferDstLayout(),
+				                          static_cast<uint32_t>(copies.size()), copies.data());
+			}
+			vk::MemoryBarrier2 after {};
+			after.srcStageMask  = vk::PipelineStageFlagBits2::eCopy;
+			after.srcAccessMask = vk::AccessFlagBits2::eTransferRead;
+			after.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+			after.dstAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+			vk::DependencyInfo release {};
+			release.setMemoryBarriers(after);
+			command.pipelineBarrier2(release);
+			for (const auto& item: items) {
+				auto& image = m_slot_images[item.id];
+				++image.uploads;
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
+				                           item.tiled ? image.info.LinearSize() : image.info.data.size);
+				image.ClearBufferModified();
+				image.RefreshComplete();
+			}
+		}
+		rest.insert(rest.end(), ids.begin() + static_cast<std::ptrdiff_t>(round), ids.end());
+		ids.swap(rest);
+	}
+}
+
 void TextureCache::UpdateImage(ImageId id) {
 	Common::ScopedLock lock {m_lock};
 	auto&            image = m_slot_images[id];

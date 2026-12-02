@@ -273,19 +273,6 @@ vk::Pipeline TileManager::CreatePipeline(std::span<const uint32_t>     code,
 void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
                          vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
                          const Tiling& tiling) {
-	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
-	const uint64_t descriptor_alignment =
-	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
-	const uint64_t source_descriptor_offset = Common::AlignDown(source_offset, descriptor_alignment);
-	const uint64_t target_descriptor_offset = Common::AlignDown(target_offset, descriptor_alignment);
-	const uint64_t source_base              = source_offset - source_descriptor_offset;
-	const uint64_t target_base              = target_offset - target_descriptor_offset;
-	const uint64_t source_range             = Common::AlignUp(source_base + source_capacity, 4);
-	const uint64_t target_range             = Common::AlignUp(target_base + target_capacity, 4);
-	EXIT_NOT_IMPLEMENTED(source_range > limits.maxStorageBufferRange ||
-	                     target_range > limits.maxStorageBufferRange || target_offset % 4 != 0 ||
-	                     target_capacity % 4 != 0);
-
 	m_scheduler.EndRendering();
 	auto                    command = m_scheduler.Current().Handle();
 	vk::BufferMemoryBarrier barriers[3] {};
@@ -310,7 +297,30 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	command.pipelineBarrier(
 	    vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost,
 	    vk::PipelineStageFlagBits::eComputeShader, {}, 0, nullptr, 3, barriers, 0, nullptr);
+	Dispatch(source, source_offset, source_capacity, target, target_offset, target_capacity, tiling);
+	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
+	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+	                                               vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
+	                                               &barriers[1], 0, nullptr);
+}
 
+void TileManager::Dispatch(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
+                           vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
+                           const Tiling& tiling) {
+	const auto&    limits = m_graphics.GetPhysicalDeviceProperties().limits;
+	const uint64_t descriptor_alignment =
+	    std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
+	const uint64_t source_descriptor_offset = Common::AlignDown(source_offset, descriptor_alignment);
+	const uint64_t target_descriptor_offset = Common::AlignDown(target_offset, descriptor_alignment);
+	const uint64_t source_base              = source_offset - source_descriptor_offset;
+	const uint64_t target_base              = target_offset - target_descriptor_offset;
+	const uint64_t source_range             = Common::AlignUp(source_base + source_capacity, 4);
+	const uint64_t target_range             = Common::AlignUp(target_base + target_capacity, 4);
+	EXIT_NOT_IMPLEMENTED(source_range > limits.maxStorageBufferRange ||
+	                     target_range > limits.maxStorageBufferRange || target_offset % 4 != 0 ||
+	                     target_capacity % 4 != 0);
+	auto command = m_scheduler.Current().Handle();
 	const vk::DescriptorBufferInfo source_info {source, source_descriptor_offset, source_range};
 	const vk::DescriptorBufferInfo target_info {target, target_descriptor_offset, target_range};
 	const vk::DescriptorBufferInfo params_info {m_stream_buffer.Handle(), tiling.params_offset,
@@ -333,12 +343,18 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
 	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
 	command.dispatch(groups_x, groups_y, 1);
+}
 
-	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
-	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-	                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 1,
-	                        &barriers[1], 0, nullptr);
+uint64_t TileManager::DetileAlignment() const {
+	const auto& limits = m_graphics.GetPhysicalDeviceProperties().limits;
+	return std::max<uint64_t>({limits.minStorageBufferOffsetAlignment, limits.optimalBufferCopyOffsetAlignment, 16});
+}
+
+void TileManager::DetileInto(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info, vk::Buffer target,
+                             uint64_t target_offset) {
+	const auto linear_capacity = info.LinearSize();
+	const auto tiling = Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, target_offset);
+	Dispatch(tiled, tiled_offset, info.data.size, target, target_offset, Common::AlignUp(linear_capacity, 4), tiling);
 }
 
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,

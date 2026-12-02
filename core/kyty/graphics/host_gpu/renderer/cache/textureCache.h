@@ -148,6 +148,7 @@ public:
 	[[nodiscard]] bool DepthCopyStale(const Image& image) const;
 	[[nodiscard]] bool DepthCopyCurrent(const Image& image) const;
 	void                        UpdateImage(ImageId id);
+	void                        RefreshImages(std::span<const ImageId> ids);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(
@@ -622,6 +623,8 @@ private:
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
+	bool                        QueueRefresh(ImageId id);
+	void                        UploadImages(std::vector<ImageId>& ids);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,

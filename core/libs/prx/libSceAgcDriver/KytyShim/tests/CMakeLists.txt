@@ -1094,6 +1094,14 @@ if(NOT ANYPS5_KYTY_DLL)
     set_tests_properties(kyty_shim_image_heap_dispatch_barriers PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_dispatch_barriers: ok"
             FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_dcc_epoch COMMAND kyty_shim_descriptor_tables_tests heap-dcc-epoch)
+    set_tests_properties(kyty_shim_image_heap_dcc_epoch PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_dcc_epoch: ok"
+            FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_slot_barriers COMMAND kyty_shim_descriptor_tables_tests heap-slot-barriers)
+    set_tests_properties(kyty_shim_image_heap_slot_barriers PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_slot_barriers: ok"
+            FAIL_REGULAR_EXPRESSION "FAILED")
     add_test(NAME kyty_shim_image_heap_global_table COMMAND kyty_shim_descriptor_tables_tests heap-global-table)
     set_tests_properties(kyty_shim_image_heap_global_table PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_global_table: ok"
