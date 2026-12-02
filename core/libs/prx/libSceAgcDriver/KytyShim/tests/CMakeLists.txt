@@ -56,7 +56,8 @@ endif()
 target_link_libraries(kyty_shim_frame_profile_tests PRIVATE Kyty::gpu libkernel libc)
 if(Python3_Interpreter_FOUND)
     add_test(NAME kyty_shim_frame_profile COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_SOURCE_DIR}/tools/tests/test_frame_profile.py $<TARGET_FILE:kyty_shim_frame_profile_tests>)
+            ${CMAKE_SOURCE_DIR}/tools/tests/test_frame_profile.py $<TARGET_FILE:kyty_shim_frame_profile_tests>
+            $<TARGET_FILE:kyty_shim_frame_profile_report_tests>)
     set_tests_properties(kyty_shim_frame_profile PROPERTIES TIMEOUT 60)
 endif()
 

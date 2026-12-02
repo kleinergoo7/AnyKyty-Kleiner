@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <algorithm>
@@ -75,6 +76,13 @@ bool WellFormed(const std::string& xml, std::string& problem) {
 			++at;
 			continue;
 		}
+		if (xml.compare(at, 9, "<![CDATA[") == 0) {
+			const auto end = xml.find("]]>", at);
+			if (end == std::string::npos) return problem = "unterminated CDATA section", false;
+			if (open.empty()) return problem = "CDATA outside the root", false;
+			at = end + 3;
+			continue;
+		}
 		if (xml.compare(at, 2, "<?") == 0) {
 			const auto end = xml.find("?>", at);
 			if (end == std::string::npos) return problem = "unterminated declaration", false;
@@ -113,6 +121,251 @@ bool WellFormed(const std::string& xml, std::string& problem) {
 	}
 	if (!open.empty()) return problem = "unclosed <" + open.back() + ">", false;
 	return root_seen || (problem = "no root element", false);
+}
+
+std::string NodeAttribute(const std::string& svg, const std::string& name, const std::string& attribute) {
+	const auto at = svg.find("data-n=\"" + name + "\"");
+	if (at == std::string::npos) return {};
+	const auto key = svg.find(" " + attribute + "=\"", at);
+	if (key == std::string::npos) return {};
+	const auto begin = key + attribute.size() + 3;
+	return svg.substr(begin, svg.find('"', begin) - begin);
+}
+
+struct Json {
+	enum class Kind { Null, Bool, Number, String, Array, Object } kind = Kind::Null;
+	double                                    number = 0;
+	bool                                      truth  = false;
+	std::string                               text;
+	std::vector<Json>                         items;
+	std::vector<std::string>                  keys;
+
+	[[nodiscard]] const Json* Find(std::string_view key) const {
+		for (size_t index = 0; index < keys.size(); ++index) {
+			if (keys[index] == key) return &items[index];
+		}
+		return nullptr;
+	}
+};
+
+struct JsonReader {
+	std::string_view text;
+	size_t           at = 0;
+	bool             ok = true;
+
+	void Space() {
+		while (at < text.size() && (text[at] == ' ' || text[at] == '\t' || text[at] == '\r' || text[at] == '\n')) ++at;
+	}
+
+	std::string String() {
+		std::string out;
+		++at;
+		while (at < text.size() && text[at] != '"') {
+			if (text[at] == '\\' && at + 1 < text.size()) {
+				const char next = text[++at];
+				if (next == 'u' && at + 4 < text.size()) {
+					const auto code = static_cast<uint32_t>(std::stoul(std::string(text.substr(at + 1, 4)), nullptr, 16));
+					if (code < 0x80u) {
+						out += static_cast<char>(code);
+					} else if (code < 0x800u) {
+						out += static_cast<char>(0xc0u | (code >> 6u));
+						out += static_cast<char>(0x80u | (code & 0x3fu));
+					} else {
+						out += static_cast<char>(0xe0u | (code >> 12u));
+						out += static_cast<char>(0x80u | ((code >> 6u) & 0x3fu));
+						out += static_cast<char>(0x80u | (code & 0x3fu));
+					}
+					at += 4;
+				} else {
+					out += next == 'n' ? '\n' : next == 't' ? '\t' : next == 'r' ? '\r' : next;
+				}
+			} else {
+				out += text[at];
+			}
+			++at;
+		}
+		ok = ok && at < text.size();
+		++at;
+		return out;
+	}
+
+	Json Value() {
+		Json value;
+		Space();
+		if (at >= text.size()) {
+			ok = false;
+			return value;
+		}
+		const char c = text[at];
+		if (c == '{') {
+			value.kind = Json::Kind::Object;
+			++at;
+			Space();
+			if (at < text.size() && text[at] == '}') {
+				++at;
+				return value;
+			}
+			while (ok) {
+				Space();
+				if (at >= text.size() || text[at] != '"') {
+					ok = false;
+					break;
+				}
+				auto key = String();
+				Space();
+				if (at >= text.size() || text[at] != ':') {
+					ok = false;
+					break;
+				}
+				++at;
+				value.keys.push_back(std::move(key));
+				value.items.push_back(Value());
+				Space();
+				if (at < text.size() && text[at] == ',') {
+					++at;
+					continue;
+				}
+				ok = ok && at < text.size() && text[at] == '}';
+				++at;
+				break;
+			}
+		} else if (c == '[') {
+			value.kind = Json::Kind::Array;
+			++at;
+			Space();
+			if (at < text.size() && text[at] == ']') {
+				++at;
+				return value;
+			}
+			while (ok) {
+				value.items.push_back(Value());
+				Space();
+				if (at < text.size() && text[at] == ',') {
+					++at;
+					continue;
+				}
+				ok = ok && at < text.size() && text[at] == ']';
+				++at;
+				break;
+			}
+		} else if (c == '"') {
+			value.kind = Json::Kind::String;
+			value.text = String();
+		} else if (text.substr(at, 4) == "true" || text.substr(at, 5) == "false") {
+			value.kind  = Json::Kind::Bool;
+			value.truth = c == 't';
+			at += value.truth ? 4 : 5;
+		} else if (text.substr(at, 4) == "null") {
+			at += 4;
+		} else {
+			value.kind        = Json::Kind::Number;
+			const auto begin  = at;
+			while (at < text.size() && std::string_view("+-0123456789.eE").find(text[at]) != std::string_view::npos) ++at;
+			ok = ok && at > begin;
+			value.number = ok ? std::stod(std::string(text.substr(begin, at - begin))) : 0.0;
+		}
+		return value;
+	}
+};
+
+double NumberOf(const Json* value, double fallback = 0.0) {
+	return value != nullptr && value->kind == Json::Kind::Number ? value->number : fallback;
+}
+
+int Replay(const fs::path& lines_path, const fs::path& folder) {
+	std::map<std::string, size_t> stage_index;
+	for (size_t stage = 0; stage < Profile::StageCount; ++stage) {
+		stage_index[std::string(Profile::StageName(static_cast<Stage>(stage)))] = stage;
+	}
+	std::map<std::string, size_t> counter_index;
+	for (size_t counter = 0; counter < Profile::CounterCount; ++counter) {
+		counter_index[std::string(Profile::CounterName(static_cast<Profile::Counter>(counter)))] = counter;
+	}
+	std::vector<fs::path> sources;
+	auto                  older = lines_path;
+	older.replace_extension(".1.jsonl");
+	if (fs::exists(older)) sources.push_back(older);
+	sources.push_back(lines_path);
+	Profile::Digest digest;
+	size_t          lines = 0;
+	for (const auto& source: sources) {
+		std::ifstream file(source, std::ios::binary);
+		std::string   text;
+		while (std::getline(file, text)) {
+			if (text.empty() || text == "\r") continue;
+			JsonReader reader {text};
+			const auto line = reader.Value();
+			if (!reader.ok || line.kind != Json::Kind::Object) {
+				if (file.peek() == std::char_traits<char>::eof()) break;
+				std::fprintf(stderr, "%s: FAILED: %s: a line is not a JSON object\n", Name, source.string().c_str());
+				return 1;
+			}
+			if (line.Find("meta") != nullptr) continue;
+			Profile::FrameFacts facts;
+			facts.number  = static_cast<uint64_t>(NumberOf(line.Find("frame")));
+			facts.t       = NumberOf(line.Find("t"));
+			facts.wall_ms = NumberOf(line.Find("wall_ms"));
+			facts.gpu_ms  = NumberOf(line.Find("gpu_ms"), -1.0);
+			if (const auto* stages = line.Find("stages")) {
+				for (size_t index = 0; index < stages->keys.size(); ++index) {
+					const auto it = stage_index.find(stages->keys[index]);
+					if (it != stage_index.end()) facts.stage_ms[it->second] = stages->items[index].number;
+				}
+			}
+			if (const auto* counts = line.Find("counts")) {
+				for (size_t index = 0; index < counts->keys.size(); ++index) {
+					const auto it = counter_index.find(counts->keys[index]);
+					if (it != counter_index.end()) facts.counts[it->second] = static_cast<uint64_t>(counts->items[index].number);
+				}
+			}
+			if (const auto* memory = line.Find("memory")) {
+				facts.rss_mib  = NumberOf(memory->Find("rss_mib"));
+				facts.vram_mib = NumberOf(memory->Find("vram_mib"));
+			}
+			std::map<std::string, double> stacks;
+			if (const auto* paths = line.Find("paths")) {
+				for (size_t index = 0; index < paths->keys.size(); ++index) stacks[paths->keys[index]] = paths->items[index].number;
+			}
+			facts.stacks       = &stacks;
+			const auto* partial = line.Find("partial");
+			digest.Add(facts, partial != nullptr && partial->kind == Json::Kind::Bool && partial->truth);
+			lines++;
+		}
+	}
+	fs::create_directories(folder);
+	if (!digest.Write(folder)) {
+		std::fprintf(stderr, "%s: FAILED: cannot write the report into %s\n", Name, folder.string().c_str());
+		return 1;
+	}
+	std::printf("%s: replayed %zu lines into %s\n", Name, lines, folder.string().c_str());
+	return 0;
+}
+
+int DrawFolded(char** argv) {
+	std::map<std::string, uint64_t> stacks;
+	std::ifstream                   file(argv[3], std::ios::binary);
+	std::string                     text;
+	while (std::getline(file, text)) {
+		const auto space = text.rfind(' ');
+		if (space == std::string::npos) continue;
+		stacks[text.substr(0, space)] = std::stoull(text.substr(space + 1));
+	}
+	const auto optional = [](const char* value) {
+		return std::string_view(value) == "-" ? std::optional<double>() : std::optional<double>(std::stod(value));
+	};
+	Profile::FlameHeader header;
+	header.run         = argv[5];
+	header.frames      = std::stoull(argv[6]);
+	header.open_frames = std::stoull(argv[7]);
+	header.wall_ms     = std::stod(argv[8]);
+	header.median_ms   = optional(argv[9]);
+	header.p90_ms      = optional(argv[10]);
+	header.seconds     = std::stod(argv[11]);
+	header.gpu_busy    = optional(argv[12]);
+	const auto    svg = Profile::FlameSvg(stacks, header);
+	std::ofstream out(argv[4], std::ios::binary);
+	out.write(svg.data(), static_cast<std::streamsize>(svg.size()));
+	return out.good() ? 0 : 1;
 }
 
 void Spin(std::chrono::microseconds span) {
@@ -189,13 +442,53 @@ int Unit(const fs::path& base) {
 
 	std::string problem;
 	std::map<std::string, uint64_t> stacks {{"execute;wait_gpu", 3000}, {"execute;tables", 1000}, {"record;a&b<c>", 500}};
-	const auto                      svg = Profile::FlameSvg(stacks, "run <1> & more");
+	Profile::FlameHeader            header;
+	header.run       = "run <1> & more";
+	header.frames    = 2;
+	header.wall_ms   = 4.5;
+	header.median_ms = 2.25;
+	header.p90_ms    = 2.5;
+	header.seconds   = 0.5;
+	header.gpu_busy  = 0.4;
+	const auto svg   = Profile::FlameSvg(stacks, header);
 	Require(WellFormed(svg, problem), "FlameSvg output is not well formed: " + problem);
-	Require(Contains(svg, "all (4.5 ms, 100.0 %)"), "the root carries the total");
-	Require(Contains(svg, "execute (4.0 ms, 88.9 %)"), "a thread node carries its share");
-	Require(Contains(svg, "record;a") == false && Contains(svg, "a&amp;b&lt;c&gt;"), "names are escaped");
-	Require(Contains(svg, "run &lt;1&gt; &amp; more"), "the title is escaped");
-	Require(WellFormed(Profile::FlameSvg({}, "empty"), problem), "an empty flame graph is well formed: " + problem);
+	Require(Contains(svg, "<rect id=\"bg\" width=\"100%\" height=\"100%\" fill=\"#0d0e12\"/>"), "the background is dark");
+	Require(Contains(svg, ">all threads \xc2\xb7 2.25 ms/frame</text>"), "the root carries the time per frame: " + svg);
+	Require(Contains(svg, ">execute \xc2\xb7 2.00 ms/frame \xc2\xb7 88.9 %</text>"), "a thread carries its time per frame and share");
+	Require(Contains(svg, "data-n=\"execute\" data-c=\"execute\" data-v=\"4000\" data-ms=\"2.00\" data-pct=\"88.9\" data-tot=\"4.0\""),
+	        "the run total is kept for the tooltip");
+	Require(NodeAttribute(svg, "wait_gpu", "data-c") == "wait" && NodeAttribute(svg, "wait_gpu", "fill") == "#fbbf24", "a GPU wait is amber");
+	Require(NodeAttribute(svg, "execute", "fill") == "#38bdf8" && NodeAttribute(svg, "all threads", "fill") == "#27272f",
+	        "a thread has its own colour");
+	Require(Contains(svg, "data-n=\"tables\" data-c=\"execute\""), "a stage without its own colour takes its thread's");
+	Require(Contains(svg, "data-n=\"a&amp;b&lt;c&gt;\" data-c=\"record\""), "names are escaped and keep their thread's colour");
+	Require(Contains(svg, ">run &lt;1&gt; &amp; more</text>"), "the run name is escaped");
+	Require(Contains(svg, "2 frames \xc2\xb7 median 2.2 ms \xc2\xb7 p90 2.5 ms \xc2\xb7 4.0 fps \xc2\xb7 run 0.5 s \xc2\xb7 GPU busy 40.0 %"),
+	        "the header: " + svg);
+	Require(Contains(svg, "<script><![CDATA[") && Contains(svg, "id=\"q\"") && Contains(svg, "id=\"reset\"") && Contains(svg, "id=\"idle\""),
+	        "the page carries its search, zoom and idle controls");
+	Require(svg.find("data-n=\"wait_gpu\"") < svg.find("data-n=\"tables\""), "the larger child comes first");
+	Require(WellFormed(Profile::FlameSvg({}, Profile::FlameHeader {}), problem), "an empty flame graph is well formed: " + problem);
+	Require(Contains(Profile::FlameSvg({}, Profile::FlameHeader {}), "0 frames \xc2\xb7 median n/a \xc2\xb7 p90 n/a \xc2\xb7 n/a fps"),
+	        "an empty run says what it lacks");
+
+	std::map<std::string, uint64_t> narrow {{"execute;dispatch", 500000}, {"execute;pipeline_lookup", 85034}, {"execute;urgent", 17000},
+	                                        {"execute;idle", 397966}, {"compile;compile_wait", 1}};
+	Profile::FlameHeader            narrow_header;
+	narrow_header.frames  = 10;
+	narrow_header.wall_ms = 1000.0;
+	const auto elided     = Profile::FlameSvg(narrow, narrow_header);
+	Require(Contains(elided, ">pipeline\xe2\x80\xa6</text>"), "a long name is elided at a word: " + elided);
+	Require(!Contains(elided, ">pipeline_l") && !Contains(elided, ">urg<") && Contains(elided, "data-n=\"urgent\""),
+	        "a name is never cut inside a word");
+	Require(Contains(elided, "data-n=\"urgent\" data-c=\"execute\" data-v=\"17000\" data-ms=\"1.70\" data-pct=\"1.7\" data-tot=\"17.0\"><rect"),
+	        "a box too narrow for its name stays, without a label");
+	Require(elided.find("data-n=\"idle\"") > elided.find("data-n=\"urgent\""), "idle comes last, after smaller boxes");
+	Require(NodeAttribute(elided, "idle", "fill") == "#3f3f46" && Contains(elided, "<g class=\"n q\" id=\"n5\" data-p=\"n1\" data-n=\"idle\""),
+	        "idle is muted: " + elided);
+	Require(NodeAttribute(elided, "compile_wait", "fill") == "#ef4444" && NodeAttribute(elided, "compile", "fill") == "#ef4444",
+	        "compiles are red");
+	Require(Contains(elided, " display=\"none\"><rect"), "a box under half a pixel is hidden until zoomed");
 
 	Profile::Digest digest;
 	Require(digest.Empty(), "a new digest is empty");
@@ -449,13 +742,19 @@ int Bench(const fs::path& base) {
 }
 
 int main(int argc, char** argv) {
+	const std::string mode = argc >= 3 ? argv[2] : "";
+	if (mode == "svg" && argc == 13) return DrawFolded(argv);
+	if (mode == "replay" && argc == 5) return Replay(argv[3], argv[4]);
 	if (argc != 3) {
-		std::fprintf(stderr, "usage: %s <scratch directory> unit|default|off|explicit\n", argv[0]);
+		std::fprintf(stderr,
+		             "usage: %s <scratch directory> unit|default|off|explicit\n"
+		             "       %s - replay <frames.jsonl> <run folder>\n"
+		             "       %s - svg <frames.folded> <flame.svg> <run> <frames> <open frames> <wall ms> <median|-> <p90|-> <seconds> <gpu busy|->\n",
+		             argv[0], argv[0], argv[0]);
 		return 2;
 	}
 	const fs::path base = fs::absolute(argv[1]);
 	fs::create_directories(base);
-	const std::string mode = argv[2];
 	#ifndef _WIN32
 	if (mode == "bench") {
 		const int result = Bench(base);
