@@ -97,7 +97,7 @@ int ReplayComputePipeline(const std::filesystem::path& store, uint64_t moduleId,
         std::fputs("Could not create an empty Vulkan pipeline cache\n", stderr);
         return 3;
     }
-    if (module.info.info.uses_image_heap) graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
+    if (module.info.info.uses_image_heap) graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
     module.module = CompileSPV(spirv, graphics.device);
     const bool binaries = !binaryCache.empty() && graphics.compute_pipeline_binaries;
     if (binaries) graphics.compute_pipeline_binary_directory = binaryCache;

@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
 	KytyShim::ReportNativeRayTracing(graphics);
 	createGraphicsPipelines = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = VerifyLink;
-	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
+	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
 	struct OfflineHeap final: ShaderRecompiler::IR::ImageHeapSource {
 		bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest&, ShaderRecompiler::IR::ImageHeapView&) override {
 			return false;

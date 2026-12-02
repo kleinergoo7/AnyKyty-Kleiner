@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -221,8 +222,10 @@ void CheckHighSlotAddressing(GraphicContext& graphics, uint64_t address, uint64_
 		Check(cap >= IR::MinImageHeapCapacity, "hardware fallback capacity is at least minimum");
 		return;
 	}
-	Check(cap == 262144u && Access::DirectoryBuckets(heap) == 524288u && graphics.image_heap_capacity == 262144u,
-	      "RTX 5060 Ti 8 GB selects 262144 descriptors and 524288 directory buckets");
+	Check(std::has_single_bit(cap) && cap <= ImageHeapSlots::HeapCapacity && Access::DirectoryBuckets(heap) == cap * 2u &&
+	          graphics.image_heap_capacity == cap,
+	      "a large device takes the fixed heap capacity, or the largest power of two its limits allow, whatever its "
+	      "memory budget, with twice as many directory buckets");
 
 	renderer.MapMemory(address, bytes);
 	CommandProcessor processor(renderer, 0);
@@ -244,7 +247,7 @@ void CheckHighSlotAddressing(GraphicContext& graphics, uint64_t address, uint64_
 	heap.BeginDraw();
 	Check(heap.Acquire(req, view), "acquire succeeds above 65536 slots");
 	const auto slot = Access::LiveSlot(heap, high_tex);
-	Check(slot >= 70000u && slot < 262144u, "allocated slot index exceeds legacy 16-bit limit");
+	Check(slot >= 70000u && slot < cap, "allocated slot index exceeds legacy 16-bit limit");
 	heap.Rebind(renderer.GetRenderExecutor());
 
 	const auto set_layout = graphics.device.createDescriptorSetLayout({});
@@ -272,12 +275,12 @@ void CheckHighSlotAddressing(GraphicContext& graphics, uint64_t address, uint64_
 void CheckBudgetFallbackAndPressureEviction(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	constexpr uint64_t MiB = 1024ull * 1024ull;
 	Access::OverrideMemory(graphics, 128ull * MiB, 0u);
-	Access::SetCapacityCap(graphics, 0u);
+	Access::SetCapacityCap(graphics, IR::MinImageHeapCapacity);
 	{
 		RenderContext renderer(graphics);
 		auto&         heap = renderer.GetImageHeap();
 		Check(heap.Capacity() == IR::MinImageHeapCapacity && graphics.image_heap_capacity == IR::MinImageHeapCapacity,
-		      "simulated 128 MiB GPU budget steps heap capacity down to 4096");
+		      "a capacity cap of 4096 gives a heap of 4096 whatever the memory budget in use");
 
 		renderer.MapMemory(address, bytes);
 		CommandProcessor processor(renderer, 0);

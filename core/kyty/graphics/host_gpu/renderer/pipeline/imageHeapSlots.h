@@ -289,6 +289,10 @@ struct DeviceDescriptorLimits {
 	                 limits.max_per_stage_update_after_bind_sampled_images, stage_resources, pool_descriptors});
 }
 
+inline constexpr uint32_t HeapCapacity = 1u << 19u;
+static_assert(std::has_single_bit(HeapCapacity) && HeapCapacity - 1u <= IndexMask &&
+              HeapCapacity >= ShaderRecompiler::IR::ImageHeapCapacity);
+
 struct HeapBudget {
 	uint32_t target_capacity       = ShaderRecompiler::IR::ImageHeapCapacity;
 	uint32_t min_capacity          = ShaderRecompiler::IR::MinImageHeapCapacity;
@@ -323,7 +327,7 @@ struct HeapBudget {
 	    device_limit < ShaderRecompiler::IR::MinImageHeapCapacity) {
 		return budget;
 	}
-	const uint32_t clamped_max = std::min(max_capacity, ShaderRecompiler::IR::ImageHeapCapacity);
+	const uint32_t clamped_max = std::min(max_capacity, HeapCapacity);
 	budget.target_capacity     = std::bit_floor(clamped_max);
 	const uint32_t device_cap  = std::min(budget.target_capacity, std::bit_floor(device_limit));
 	uint32_t       selected    = device_cap;

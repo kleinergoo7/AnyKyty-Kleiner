@@ -149,7 +149,7 @@ int Run(GraphicContext& graphics) {
 		return 77;
 	}
 
-	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
+	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
 	const auto code            = EmptyComputeShader();
 	module.spirv_words         = static_cast<uint32_t>(code.size());
 	const vk::ShaderModuleCreateInfo shader_info {.codeSize = code.size() * sizeof(uint32_t), .pCode = code.data()};

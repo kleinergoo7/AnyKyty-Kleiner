@@ -4,6 +4,7 @@
 #include "graphics/guest_gpu/command_processor/computeDispatchOrigin.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
@@ -4104,7 +4105,7 @@ SampledDescriptorLimits ReadSampledDescriptorLimits(const GraphicContext& graphi
 	graphics.physical_device.getProperties2(&properties);
 	return {.plain                = graphics.GetPhysicalDeviceProperties().limits,
 	        .heap_images          = graphics.image_heap_capacity != 0u ? graphics.image_heap_capacity
-	                                                                   : ShaderRecompiler::IR::ImageHeapCapacity,
+	                                                                   : ImageHeap::LayoutCapacity(graphics),
 	        .heap_set_images      = heap_limits.maxDescriptorSetUpdateAfterBindSampledImages,
 	        .heap_stage_images    = heap_limits.maxPerStageDescriptorUpdateAfterBindSampledImages,
 	        .heap_stage_resources = heap_limits.maxPerStageUpdateAfterBindResources,
