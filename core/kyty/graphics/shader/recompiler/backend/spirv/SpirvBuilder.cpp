@@ -3,6 +3,7 @@
 #include "common/assert.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
@@ -26,6 +27,9 @@ Builder::Builder(uint32_t version): m_version(version) {
 	m_annotations.reserve(InitialSpirvSectionReserve);
 	m_declarations.reserve(InitialSpirvSectionReserve);
 	m_functions.reserve(InitialSpirvFunctionSectionReserve);
+	m_decl_table.resize(256);
+	m_decl_pool.reserve(1024);
+	m_key.reserve(16);
 }
 
 uint32_t Builder::AllocateId() {
@@ -37,33 +41,129 @@ void Builder::RequireVersion(uint32_t version) {
 }
 
 void Builder::RequireCapability(spv::Capability capability) {
-	if (m_required_capabilities.insert(capability).second) {
-		AppendInstruction(m_capabilities, spv::OpCapability, capability);
+	const auto cap = static_cast<uint32_t>(capability);
+	if (cap < 128u) {
+		const uint64_t bit = uint64_t {1} << (cap & 63u);
+		auto&          word = m_capability_mask[cap >> 6u];
+		if ((word & bit) != 0) {
+			return;
+		}
+		word |= bit;
+	} else {
+		if (std::find(m_extra_capabilities.begin(), m_extra_capabilities.end(), capability) !=
+		    m_extra_capabilities.end()) {
+			return;
+		}
+		m_extra_capabilities.push_back(capability);
 	}
+	AppendInstruction(m_capabilities, spv::OpCapability, capability);
 }
 
 bool Builder::HasCapability(spv::Capability capability) const {
-	return m_required_capabilities.contains(capability);
+	const auto cap = static_cast<uint32_t>(capability);
+	if (cap < 128u) {
+		return (m_capability_mask[cap >> 6u] & (uint64_t {1} << (cap & 63u))) != 0;
+	}
+	return std::find(m_extra_capabilities.begin(), m_extra_capabilities.end(), capability) !=
+	       m_extra_capabilities.end();
 }
 
 void Builder::RequireExtension(const char* name) {
-	if (m_required_extensions.emplace(name).second) {
-		std::vector<uint32_t> operands;
-		AppendString(operands, name);
-		AppendInstruction(m_extensions, spv::OpExtension, operands);
+	const std::string_view sv(name != nullptr ? name : "");
+	for (const auto& existing: m_required_extensions) {
+		if (existing == sv) {
+			return;
+		}
 	}
+	m_required_extensions.emplace_back(sv);
+	const auto offset = m_extensions.size();
+	m_extensions.push_back(static_cast<uint32_t>(spv::OpExtension));
+	AppendString(m_extensions, name);
+	m_extensions[offset] |= static_cast<uint32_t>(m_extensions.size() - offset) << spv::WordCountShift;
 }
 
 uint32_t Builder::Import(const char* name) {
-	if (const auto it = m_import_ids.find(name); it != m_import_ids.end()) {
-		return it->second;
+	const std::string_view sv(name != nullptr ? name : "");
+	for (const auto& [existing, id]: m_import_ids) {
+		if (existing == sv) {
+			return id;
+		}
 	}
 	const auto id = AllocateId();
-	m_import_ids.emplace(name, id);
-	std::vector<uint32_t> operands = {id};
-	AppendString(operands, name);
-	AppendInstruction(m_ext_inst_imports, spv::OpExtInstImport, operands);
+	m_import_ids.emplace_back(sv, id);
+	const auto offset = m_ext_inst_imports.size();
+	m_ext_inst_imports.push_back(static_cast<uint32_t>(spv::OpExtInstImport));
+	m_ext_inst_imports.push_back(id);
+	AppendString(m_ext_inst_imports, name);
+	m_ext_inst_imports[offset] |=
+	    static_cast<uint32_t>(m_ext_inst_imports.size() - offset) << spv::WordCountShift;
 	return id;
+}
+
+uint32_t Builder::HashDeclKey(std::span<const uint32_t> key) {
+	uint32_t h = static_cast<uint32_t>(key.size()) * 0x9e3779b1u;
+	for (uint32_t w: key) {
+		w *= 0xcc9e2d51u;
+		w = std::rotl(w, 15);
+		w *= 0x1b873593u;
+		h ^= w;
+		h = std::rotl(h, 13);
+		h = h * 5u + 0xe6546b64u;
+	}
+	h ^= h >> 16;
+	h *= 0x85ebca6bu;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35u;
+	h ^= h >> 16;
+	return h;
+}
+
+uint32_t Builder::FindDeclaration(std::span<const uint32_t> key, uint32_t hash) const {
+	if (m_decl_table.empty()) {
+		return 0;
+	}
+	const size_t mask = m_decl_table.size() - 1u;
+	size_t       idx  = hash & mask;
+	for (;;) {
+		const auto& slot = m_decl_table[idx];
+		if (slot.id == 0) {
+			return 0;
+		}
+		if (slot.hash == hash && slot.length == key.size() &&
+		    std::memcmp(m_decl_pool.data() + slot.offset, key.data(), key.size_bytes()) == 0) {
+			return slot.id;
+		}
+		idx = (idx + 1u) & mask;
+	}
+}
+
+void Builder::InsertDeclaration(std::span<const uint32_t> key, uint32_t hash, uint32_t id) {
+	if (m_decl_table.empty()) {
+		m_decl_table.resize(256);
+	} else if ((m_decl_count + 1u) * 5u >= m_decl_table.size() * 3u) {
+		std::vector<DeclSlot> grown(m_decl_table.size() * 2u);
+		const size_t          grown_mask = grown.size() - 1u;
+		for (const auto& slot: m_decl_table) {
+			if (slot.id == 0) {
+				continue;
+			}
+			size_t idx = slot.hash & grown_mask;
+			while (grown[idx].id != 0) {
+				idx = (idx + 1u) & grown_mask;
+			}
+			grown[idx] = slot;
+		}
+		m_decl_table = std::move(grown);
+	}
+	const auto   offset = static_cast<uint32_t>(m_decl_pool.size());
+	m_decl_pool.insert(m_decl_pool.end(), key.begin(), key.end());
+	const size_t mask = m_decl_table.size() - 1u;
+	size_t       idx  = hash & mask;
+	while (m_decl_table[idx].id != 0) {
+		idx = (idx + 1u) & mask;
+	}
+	m_decl_table[idx] = {hash, offset, static_cast<uint32_t>(key.size()), id};
+	m_decl_count++;
 }
 
 uint32_t Builder::DeclareType(spv::Op opcode, std::initializer_list<TypeAnnotation> annotations) {
@@ -74,27 +174,28 @@ uint32_t Builder::DeclareType(spv::Op opcode, std::initializer_list<TypeAnnotati
 		m_key.push_back(static_cast<uint32_t>(annotation.operands.size()));
 		m_key.insert(m_key.end(), annotation.operands.begin(), annotation.operands.end());
 	}
-	if (const auto it = m_declaration_ids.find(m_key); it != m_declaration_ids.end()) {
-		return it->second;
+	const auto hash = HashDeclKey(m_key);
+	if (const auto existing = FindDeclaration(m_key, hash); existing != 0) {
+		return existing;
 	}
 	const auto id = AllocateId();
 	AppendInstruction(m_declarations, opcode, id,
 	                  std::span<const uint32_t>(m_key).subspan(2, operand_count));
-	m_declaration_ids.emplace(m_key, id);
+	InsertDeclaration(m_key, hash, id);
 	for (const auto& annotation: annotations) {
 		AppendInstruction(m_annotations, annotation.opcode, id, annotation.operands);
 	}
 	return id;
 }
 
-uint32_t Builder::DeclareConstant(spv::Op opcode) {
-	if (const auto it = m_declaration_ids.find(m_key); it != m_declaration_ids.end()) {
-		return it->second;
+uint32_t Builder::DeclareConstant(spv::Op opcode, std::span<const uint32_t> key) {
+	const auto hash = HashDeclKey(key);
+	if (const auto existing = FindDeclaration(key, hash); existing != 0) {
+		return existing;
 	}
 	const auto id = AllocateId();
-	AppendInstruction(m_declarations, opcode, m_key[1], id,
-	                  std::span<const uint32_t>(m_key).subspan(2));
-	m_declaration_ids.emplace(m_key, id);
+	AppendInstruction(m_declarations, opcode, key[1], id, key.subspan(2));
+	InsertDeclaration(key, hash, id);
 	return id;
 }
 
@@ -137,30 +238,36 @@ void Builder::AddMemoryModel(spv::AddressingModel addressing_model, spv::MemoryM
 
 void Builder::AddEntryPoint(spv::ExecutionModel execution_model, uint32_t entry_point,
                             const char* name, const std::vector<uint32_t>& interfaces) {
-	std::vector<uint32_t> operands;
-	AppendOperands(operands, execution_model, entry_point);
-	AppendString(operands, name);
-	operands.insert(operands.end(), interfaces.begin(), interfaces.end());
+	const auto begin = m_entry_points.size();
+	m_entry_points.push_back(static_cast<uint32_t>(spv::OpEntryPoint));
+	m_entry_points.push_back(static_cast<uint32_t>(execution_model));
+	m_entry_points.push_back(entry_point);
+	AppendString(m_entry_points, name);
+	const auto iface_begin = m_entry_points.size();
+	m_entry_points.insert(m_entry_points.end(), interfaces.begin(), interfaces.end());
 	if (m_version >= 0x00010400u) {
 		for (size_t offset = 0; offset < m_declarations.size();) {
 			const auto count = m_declarations[offset] >> spv::WordCountShift;
 			if ((m_declarations[offset] & spv::OpCodeMask) == spv::OpVariable) {
 				const auto id = m_declarations[offset + 2u];
-				if (std::find(interfaces.begin(), interfaces.end(), id) == interfaces.end()) {
-					operands.push_back(id);
+				if (std::find(m_entry_points.begin() + iface_begin, m_entry_points.end(), id) ==
+				    m_entry_points.end()) {
+					m_entry_points.push_back(id);
 				}
 			}
 			offset += count;
 		}
 	}
-	AppendInstruction(m_entry_points, spv::OpEntryPoint, operands);
+	m_entry_points[begin] |= static_cast<uint32_t>(m_entry_points.size() - begin) << spv::WordCountShift;
 }
 
 uint32_t Builder::AddString(const char* text) {
-	const auto id = AllocateId();
-	std::vector<uint32_t> operands = {id};
-	AppendString(operands, text);
-	AppendInstruction(m_debug, spv::OpString, operands);
+	const auto id     = AllocateId();
+	const auto offset = m_debug.size();
+	m_debug.push_back(static_cast<uint32_t>(spv::OpString));
+	m_debug.push_back(id);
+	AppendString(m_debug, text);
+	m_debug[offset] |= static_cast<uint32_t>(m_debug.size() - offset) << spv::WordCountShift;
 	return id;
 }
 
@@ -168,9 +275,11 @@ void Builder::AddName(uint32_t target, const char* name) {
 	if (!m_emit_names) {
 		return;
 	}
-	std::vector<uint32_t> operands = {target};
-	AppendString(operands, name);
-	AppendInstruction(m_debug, spv::OpName, operands);
+	const auto offset = m_debug.size();
+	m_debug.push_back(static_cast<uint32_t>(spv::OpName));
+	m_debug.push_back(target);
+	AppendString(m_debug, name);
+	m_debug[offset] |= static_cast<uint32_t>(m_debug.size() - offset) << spv::WordCountShift;
 }
 
 void Builder::AddFunction(std::span<const uint32_t> words) {
