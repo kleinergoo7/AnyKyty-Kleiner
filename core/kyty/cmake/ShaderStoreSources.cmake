@@ -8,7 +8,9 @@ function(kyty_shader_store_sources result kyty_dir)
         pipelineShaderOptions.h
         pipelineStoreFormat.h
         pipelineStoreRecord.cpp
-        pipelineStoreTypes.h)
+        pipelineStoreTypes.h
+        storedSpirv.cpp
+        storedSpirv.h)
     list(TRANSFORM pipeline_sources PREPEND "${pipeline}/")
     if(CMAKE_SCRIPT_MODE_FILE)
         file(GLOB_RECURSE sources
@@ -20,7 +22,8 @@ function(kyty_shader_store_sources result kyty_dir)
     list(REMOVE_ITEM sources "${kyty_dir}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp")
     list(APPEND sources ${pipeline_sources}
         "${kyty_dir}/graphics/guest_gpu/gpu_defs.h" "${kyty_dir}/graphics/guest_gpu/gpu_format.cpp"
-        "${kyty_dir}/graphics/guest_gpu/gpu_format.h" "${kyty_dir}/graphics/host_gpu/renderer/renderTargetLimits.h")
+        "${kyty_dir}/graphics/guest_gpu/gpu_format.h" "${kyty_dir}/graphics/host_gpu/renderer/renderTargetLimits.h"
+        "${kyty_dir}/graphics/host_gpu/shaders/gpu_mesh_indirect.task")
     list(SORT sources)
     set(${result} "${sources}" PARENT_SCOPE)
 endfunction()
