@@ -145,25 +145,6 @@ void CheckChoose() {
 	      "one pass gives back at most its cap");
 }
 
-void CheckChooseSizes() {
-	constexpr uint32_t slots = 8;
-	constexpr uint64_t block = 4 * MiB;
-	const std::vector<uint32_t> live {2, 8};
-	const std::vector<uint32_t> capacity {2, 0};
-	std::vector<MirrorEviction::Candidate> candidates;
-	for (uint64_t index = 0; index < 2; index++) candidates.push_back({index, 0, 10, false});
-	for (uint64_t index = 8; index < 16; index++) candidates.push_back({index, 1, 5, false});
-	std::vector<uint64_t> out;
-	MirrorEviction::Choose(candidates, live, slots, block, 16 * MiB, out, capacity);
-	Check(out.size() == 10 && out.front() == 0 && out.back() == 15, "a small chunk gives back only its own size");
-	MirrorEviction::Choose(candidates, live, slots, block, 8 * MiB, out, capacity);
-	Check(out.size() == 2 && out.back() == 1, "a small chunk that covers the need is enough");
-	const std::vector<uint32_t> half {1, 8};
-	candidates.erase(candidates.begin() + 1);
-	MirrorEviction::Choose(candidates, half, slots, block, 12 * MiB, out, capacity);
-	Check(out.size() == 9 && out.front() == 0 && out.back() == 15, "a partly used small chunk frees only its own size");
-}
-
 struct Device {
 	static constexpr uint64_t Total     = 16'384 * MiB;
 	static constexpr uint64_t Reserve   = 1'536 * MiB;
@@ -562,7 +543,6 @@ int main() {
 	CheckFrameFloor();
 	CheckCadence();
 	CheckChoose();
-	CheckChooseSizes();
 	CheckLocate();
 	CheckPick();
 	CheckReclaimCadence();

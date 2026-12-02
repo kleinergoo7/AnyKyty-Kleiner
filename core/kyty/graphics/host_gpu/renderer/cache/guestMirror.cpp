@@ -628,7 +628,7 @@ void GuestMirror::PickVictims(uint64_t over, uint32_t older_than, Runs& victims,
 	    [this](std::vector<MirrorEviction::ChunkState>& chunks) {
 		    chunks.resize(m_chunks.size());
 		    for (size_t index = 0; index < m_chunks.size(); index++) {
-			    chunks[index] = {m_chunks[index].memory ? m_chunks[index].used : 0u, m_chunks[index].local, m_chunks[index].slots};
+			    chunks[index] = {m_chunks[index].memory ? m_chunks[index].used : 0u, m_chunks[index].local};
 		    }
 	    },
 	    [&](std::span<const MirrorEviction::Candidate> candidates, std::span<const MirrorEviction::ChunkState> chunks) {
@@ -877,6 +877,7 @@ void GuestMirror::BinderThread(std::stop_token stop) {
 }
 
 GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
+	const auto slots = static_cast<uint32_t>(std::max<uint64_t>(ChunkBytes >> m_block_bits, 1));
 	if (const auto limit = s_test_block_limit.load(std::memory_order_relaxed); limit != 0) {
 		if (m_live_slots >= limit) {
 			m_last_failure = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -884,9 +885,9 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		}
 		wanted = std::min(wanted, limit - m_live_slots);
 	}
-	if (m_current_chunk != UINT32_MAX && m_chunks[m_current_chunk].next < m_chunks[m_current_chunk].slots) {
+	if (m_current_chunk != UINT32_MAX && m_chunks[m_current_chunk].next < slots) {
 		auto&      chunk = m_chunks[m_current_chunk];
-		const auto count = static_cast<uint32_t>(std::min<uint64_t>(wanted, chunk.slots - chunk.next));
+		const auto count = static_cast<uint32_t>(std::min<uint64_t>(wanted, slots - chunk.next));
 		const auto first = chunk.next;
 		chunk.next += count;
 		chunk.used += count;
@@ -901,7 +902,6 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		return {slot.chunk, slot.index, 1};
 	};
 	if (!m_free_slots.empty()) return take(m_free_slots);
-	const auto slots = static_cast<uint32_t>(std::max<uint64_t>(ChunkBytes >> m_block_bits, 1));
 	const VkMemoryRequirements requirements {.size = uint64_t {slots} << m_block_bits, .alignment = BlockSize(),
 	                                         .memoryTypeBits = m_memory_types};
 	uint32_t host_types = 0;
@@ -929,18 +929,6 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		result = vmaAllocateMemory(m_graphics.spill_allocator, &host, &host_allocation, &chunk.allocation, &info);
 		if (result == VK_SUCCESS) chunk.allocator = m_graphics.spill_allocator;
 	}
-	if (result != VK_SUCCESS && local && s_test_block_limit.load(std::memory_order_relaxed) == 0) {
-		VmaAllocationCreateInfo shared {};
-		shared.flags         = VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT;
-		shared.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-		const auto smallest  = std::max<uint64_t>(SharedChunkMin, BlockSize());
-		for (auto bytes = requirements.size; bytes >= smallest && result != VK_SUCCESS; bytes >>= 1u) {
-			auto fit = requirements;
-			fit.size = bytes;
-			result   = vmaAllocateMemory(chunk.allocator, &fit, &shared, &chunk.allocation, &info);
-		}
-		chunk.shared = result == VK_SUCCESS;
-	}
 	if (result != VK_SUCCESS) result = vmaAllocateMemory(chunk.allocator, &requirements, &allocation, &chunk.allocation, &info);
 	if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && m_graphics.spill_allocator != nullptr) {
 		chunk.allocator = m_graphics.spill_allocator;
@@ -951,10 +939,7 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 		m_last_failure = result;
 		return {};
 	}
-	EXIT_IF((info.offset & (BlockSize() - 1)) != 0 || (info.size & (BlockSize() - 1)) != 0 || info.size == 0);
-	chunk.offset = info.offset;
-	chunk.slots  = static_cast<uint32_t>(info.size >> m_block_bits);
-	if (chunk.shared) m_shared_bytes.fetch_add(info.size, std::memory_order_relaxed);
+	EXIT_IF(info.offset != 0);
 	chunk.local = m_graphics.IsLocalMemoryType(info.memoryType);
 	chunk.charge.Add(MemoryTelemetry::Kind::Mirror, chunk.local, info.size);
 	chunk.memory = info.deviceMemory;
@@ -1161,7 +1146,7 @@ void GuestMirror::Bind(const Command& command) {
 			m_binds.push_back({.resourceOffset = offset,
 			                   .size           = uint64_t {count} << m_block_bits,
 			                   .memory         = m_chunks[chunk].memory,
-			                   .memoryOffset   = m_chunks[chunk].offset + (uint64_t {index} << m_block_bits)});
+			                   .memoryOffset   = uint64_t {index} << m_block_bits});
 			for (uint32_t i = 0; i < count; i++) m_block_slots[block + i] = {chunk, index + i};
 			if (!m_chunks[chunk].local) {
 				for (uint32_t i = 0; i < count; i++) {
@@ -1238,17 +1223,16 @@ void GuestMirror::Unbind(const Command& command) {
 		}
 	}
 	std::vector<bool> emptied(m_chunks.size(), false);
+	const auto        chunk_bytes = std::max<uint64_t>(ChunkBytes >> m_block_bits, 1) << m_block_bits;
 	uint64_t          freed       = 0;
 	uint64_t          host_freed  = 0;
 	for (uint32_t index = 0; index < m_chunks.size(); index++) {
 		auto& chunk = m_chunks[index];
 		if (chunk.memory && chunk.used == 0) {
-			const auto chunk_bytes = uint64_t {chunk.slots} << m_block_bits;
-			if (chunk.shared) m_shared_bytes.fetch_sub(chunk_bytes, std::memory_order_relaxed);
 			vmaFreeMemory(chunk.allocator, chunk.allocation);
 			chunk.charge.Release();
 			if (chunk.local) {
-				if (!chunk.shared) freed += chunk_bytes;
+				freed += chunk_bytes;
 			} else {
 				m_spilled_chunks.fetch_sub(1, std::memory_order_relaxed);
 				host_freed += chunk_bytes;
@@ -1431,8 +1415,7 @@ GuestMirror::Stats GuestMirror::Totals() const {
 	        .starvations        = m_starvations.load(std::memory_order_relaxed),
 	        .starved_ns         = m_starved_ns.load(std::memory_order_relaxed),
 	        .early_unbinds      = m_early_unbinds.load(std::memory_order_relaxed),
-	        .spoiled_blocks     = m_spoiled_blocks.load(std::memory_order_relaxed),
-	        .shared_bytes       = m_shared_bytes.load(std::memory_order_relaxed)};
+	        .spoiled_blocks     = m_spoiled_blocks.load(std::memory_order_relaxed)};
 }
 
 GuestMirror::Stats GuestMirror::TakeStats() {

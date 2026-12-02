@@ -48,7 +48,6 @@ public:
 	static constexpr uint64_t Headroom        = 96 * GiB;
 	static constexpr uint32_t MinBlockBits    = 16;
 	static constexpr uint64_t ChunkBytes      = uint64_t {32} << 20u;
-	static constexpr uint64_t SharedChunkMin  = uint64_t {1} << 20u;
 	static constexpr uint32_t PageBits        = 14;
 	static constexpr size_t   MaxBindsPerCall = 256;
 
@@ -84,7 +83,6 @@ public:
 		uint64_t starved_ns         = 0;
 		uint64_t early_unbinds      = 0;
 		uint64_t spoiled_blocks     = 0;
-		uint64_t shared_bytes       = 0;
 	};
 
 	struct TeardownStats {
@@ -207,12 +205,9 @@ private:
 		vk::DeviceMemory memory     = nullptr;
 		VmaAllocator     allocator  = nullptr;
 		VmaAllocation    allocation = nullptr;
-		uint64_t         offset = 0;
-		uint32_t         slots  = 0;
 		uint32_t         used   = 0;
 		uint32_t         next   = 0;
 		bool             local  = true;
-		bool             shared = false;
 	};
 	struct Slot {
 		uint32_t chunk = 0;
@@ -325,7 +320,6 @@ private:
 	std::atomic<uint64_t>       m_starved_ns {0};
 	std::atomic<uint64_t>       m_early_unbinds {0};
 	std::atomic<uint64_t>       m_spoiled_blocks {0};
-	std::atomic<uint64_t>       m_shared_bytes {0};
 	inline static std::atomic<uint64_t> s_test_block_limit {0};
 
 	std::atomic<uint64_t> m_bound_blocks {0};
