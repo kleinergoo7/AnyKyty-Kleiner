@@ -514,6 +514,7 @@ private:
 	std::array<GpuLineRange, GpuLineMemo>         m_gpu_line_memo {};
 	size_t                                        m_gpu_line_memo_next = 0;
 	void NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept;
+	void ApplyPendingReplayedWrites();
 	void ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void UnmarkGpuModified(uint64_t vaddr, uint64_t size);
 	void UnmarkPagesWithoutGpuBytes(uint64_t vaddr, uint64_t size);

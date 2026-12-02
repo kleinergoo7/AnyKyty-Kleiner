@@ -143,6 +143,7 @@ struct WriteBlockStats {
 	std::atomic<uint64_t> replayed_copied {0};
 	std::atomic<uint64_t> replayed_marked {0};
 	std::atomic<uint64_t> replayed_read_back {0};
+	std::atomic<uint64_t> replayed_kept {0};
 	std::atomic<uint64_t> replayed_completions {0};
 	std::atomic<uint64_t> replayed_early {0};
 	std::atomic<int64_t>  last_line {0};
@@ -340,9 +341,16 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 	}
 }
 
+void BufferCache::ApplyPendingReplayedWrites() {
+	if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(0, UINT64_MAX);
+	}
+}
+
 template <bool async>
 bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace) {
 	KYTY_FRAME_STAGE(Readback);
+	ApplyPendingReplayedWrites();
 	const auto&                 buffer = *m_storage;
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
@@ -836,6 +844,7 @@ void BufferCache::LogWriteBlockSummary() {
 	const auto copied   = stats.replayed_copied.exchange(0, std::memory_order_relaxed);
 	const auto marked   = stats.replayed_marked.exchange(0, std::memory_order_relaxed);
 	const auto read_back = stats.replayed_read_back.exchange(0, std::memory_order_relaxed);
+	const auto kept      = stats.replayed_kept.exchange(0, std::memory_order_relaxed);
 	const auto completions = stats.replayed_completions.exchange(0, std::memory_order_relaxed);
 	const auto early       = stats.replayed_early.exchange(0, std::memory_order_relaxed);
 	if (replayed + completions != 0) {
@@ -843,9 +852,10 @@ void BufferCache::LogWriteBlockSummary() {
 		    "[kyty-write-replay] summary of the last {:.0f} s: {} guest stores on pages the GPU wrote elsewhere replayed on the "
 		    "backing view without waiting for a readback, {} writes the CPU completed for the GPU (labels, DMA immediates, "
 		    "EOP data, counters) on such pages queued for the GPU copy, {} of all these taken early by a command reading "
-		    "them; on the execution thread, {} merged ranges copied to the GPU copy, {} marked written because their page had "
-		    "no GPU bytes left, {} read back because the GPU wrote them in the meantime\n",
-		    seconds, replayed, completions, early, copied, marked, read_back));
+		    "them; on the execution thread, {} merged ranges copied to the GPU copy ({} of them over bytes a GPU write noted "
+		    "after the store), {} marked written because their page had no GPU bytes left, {} read back because no copy "
+		    "could be made\n",
+		    seconds, replayed, completions, early, copied, kept, marked, read_back));
 	}
 	if (address != 0) {
 		::Log::WriteToConsoleAndLog(fmt::format(
@@ -1170,6 +1180,7 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	if (!m_graphics.readback_queue || m_device_address_pending) {
 		return false;
 	}
+	ApplyPendingReplayedWrites();
 	uint64_t needed  = m_device_address_tick;
 	bool     unknown = false;
 	bool     written = false;
@@ -2439,6 +2450,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 	if (memo.Covers(now)) {
 		if (MirrorCheck()) CheckMirrorRange(vaddr, size);
 	} else {
+		NoteGpuLines(vaddr, size);
 		(void)SynchronizeRange(vaddr, size, true, is_texel_buffer);
 		memo = now;
 	}
@@ -2889,6 +2901,7 @@ bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t 
 	if (InFlightReadbackTick(vaddr, vaddr + size) != 0) {
 		return false;
 	}
+	ApplyPendingReplayedWrites();
 	for (const auto& [address, bytes]: m_pending_writes) {
 		if (address < vaddr + size && vaddr < address + bytes) {
 			return false;
@@ -3246,14 +3259,15 @@ void BufferCache::ApplyReplayedWrite(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	std::array<uint8_t, TRACKER_PAGE_SIZE> data;
-	if (m_gpu_modified_ranges.Intersects(begin, end - begin) ||
-	    !LibKernel::Memory::TryReadBacking(begin, data.data(), end - begin) ||
+	const bool noted_after = m_gpu_modified_ranges.Intersects(begin, end - begin);
+	if (!LibKernel::Memory::TryReadBacking(begin, data.data(), end - begin) ||
 	    !WriteAroundGpuWrites(begin, data.data(), end - begin, false)) {
 		stats.replayed_read_back.fetch_add(1, std::memory_order_relaxed);
 		InvalidateMemory(begin, end - begin, true);
 		return;
 	}
 	stats.replayed_copied.fetch_add(1, std::memory_order_relaxed);
+	if (noted_after) stats.replayed_kept.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing) {
@@ -3887,6 +3901,9 @@ bool BufferCache::ProcessUseBuffer(bool before_eviction) {
 void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource writer) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid GPU write range\n");
+	}
+	if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(vaddr, size);
 	}
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	m_scheduler.Context().CollectHotPageWrites(vaddr, size);
