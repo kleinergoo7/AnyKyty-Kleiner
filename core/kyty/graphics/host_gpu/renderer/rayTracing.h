@@ -226,6 +226,7 @@ private:
 		void       Free(const Allocation& allocation);
 		[[nodiscard]] uint64_t Used() const noexcept { return m_used; }
 		[[nodiscard]] uint64_t Reserved() const noexcept { return m_reserved; }
+		[[nodiscard]] uint64_t LocalReserved() const noexcept { return m_local_reserved; }
 		bool BeginDrain();
 		void EndDrain() noexcept { m_draining = nullptr; }
 		[[nodiscard]] const Buffer* Draining() const noexcept { return m_draining; }
@@ -237,12 +238,14 @@ private:
 			std::map<uint64_t, uint64_t> free_ranges;
 			uint64_t                     free_bytes = 0;
 			bool                         dedicated  = false;
+			bool                         local      = false;
 		};
 		GraphicContext&                     m_graphics;
 		CommandScheduler&                   m_scheduler;
 		std::vector<std::unique_ptr<Chunk>> m_chunks;
 		uint64_t                            m_used     = 0;
 		uint64_t                            m_reserved = 0;
+		uint64_t                            m_local_reserved = 0;
 		const Buffer*                       m_draining = nullptr;
 	};
 
@@ -254,7 +257,8 @@ private:
 		uint64_t vertices1 = 0;
 		uint64_t entries   = 0;
 		uint64_t scratch   = 0;
-		[[nodiscard]] uint64_t Total() const noexcept { return storage + vertices0 + vertices1 + entries; }
+		[[nodiscard]] uint64_t Total() const noexcept { return storage + entries; }
+		[[nodiscard]] uint64_t Vertices() const noexcept { return vertices0 + vertices1; }
 	};
 
 	struct Slot {
@@ -264,8 +268,6 @@ private:
 		uint32_t                     capacity0   = 0;
 		uint32_t                     capacity1   = 0;
 		uint32_t                     leaf_count  = 0;
-		Allocation                   vertices0;
-		Allocation                   vertices1;
 		Allocation                   entries;
 		Allocation                   storage;
 		vk::AccelerationStructureKHR handle      = nullptr;
@@ -294,7 +296,7 @@ private:
 		uint64_t                     tick       = 0;
 		uint64_t                     prepare_id = 0;
 		vk::AccelerationStructureKHR handle     = nullptr;
-		std::array<Allocation, 4>    allocations {};
+		std::array<Allocation, 2>    allocations {};
 		uint32_t                     slot       = UINT32_MAX;
 	};
 
@@ -318,6 +320,7 @@ private:
 		uint64_t                preparation = 0;
 		uint32_t                capacity    = 0;
 		bool                    timed       = false;
+		uint32_t                timed_batches = 0;
 	};
 	struct IncompleteRun {
 		uint32_t count = 0;
@@ -385,6 +388,7 @@ private:
 	std::unique_ptr<Buffer> m_jobs;
 	std::unique_ptr<Buffer> m_layouts;
 	std::unique_ptr<Buffer> m_build_scratch;
+	std::unique_ptr<Buffer> m_build_vertices;
 	std::unique_ptr<StreamBuffer> m_upload;
 	std::array<TlasObject, MaxContexts> m_tlases;
 	uint64_t                     m_tlas_scratch_size = 0;
