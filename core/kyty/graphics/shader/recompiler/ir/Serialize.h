@@ -175,7 +175,9 @@ template <class S, class T> void Io(S& io, T& value) {
 KYTY_IO_FIELDS(MemoryInfo, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x,
                y, z)
 KYTY_IO_FIELDS(BufferWriteSpan, a, b)
-KYTY_IO_FIELDS(BufferResource, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v)
+KYTY_IO_FIELDS(BufferReachAffine, a, b, c, d, e)
+KYTY_IO_FIELDS(BufferReachTerm, a, b, c, d)
+KYTY_IO_FIELDS(BufferResource, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w)
 template <class Stream, class... Fields>
 void IoExtendedResources(Stream& io, Fields&... fields) {
 	if constexpr (requires { io.shader_info_has_extended_resources; }) {

@@ -3659,6 +3659,54 @@ bool PopulatedBuffersCoverEmptySpecialization(const ResourcePlan& program, const
 }
 #endif
 
+std::optional<std::pair<uint64_t, uint64_t>> BufferReachBytes(std::span<const BufferReachTerm> reach, uint64_t stride,
+                                                             const BufferReachDispatch& dispatch,
+                                                             std::span<const uint32_t> user_data, uint32_t user_data_base) {
+	if (reach.empty()) return {};
+	std::array<uint64_t, 3> local {}, group {}, global {};
+	for (uint32_t axis = 0; axis < 3u; ++axis) {
+		if (dispatch.groups[axis] == 0u) return {};
+		const uint64_t threads = std::max(dispatch.threads[axis], 1u);
+		local[axis]            = threads - 1u;
+		group[axis]            = dispatch.groups[axis] - 1u;
+		global[axis]           = threads * dispatch.groups[axis] - 1u;
+	}
+	const auto add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
+	const auto mul = [](uint64_t a, uint64_t b) { return a != 0u && b > UINT64_MAX / a ? UINT64_MAX : a * b; };
+	uint64_t   low = UINT64_MAX, high = 0;
+	for (const auto& term: reach) {
+		std::array<uint64_t, 2> user {};
+		for (size_t slot = 0; slot < user.size(); ++slot) {
+			const auto reg = term.user_registers[slot];
+			if (reg == BufferReachTerm::NoUserData) continue;
+			if (reg < user_data_base || reg - user_data_base >= user_data.size()) return {};
+			user[slot] = user_data[reg - user_data_base];
+		}
+		const auto least = [&](const BufferReachAffine& form) {
+			uint64_t value = form.constant;
+			for (size_t slot = 0; slot < user.size(); ++slot) value = add(value, mul(form.user[slot], user[slot]));
+			return value;
+		};
+		const auto most = [&](const BufferReachAffine& form) {
+			uint64_t value = least(form);
+			for (uint32_t axis = 0; axis < 3u; ++axis) {
+				value = add(value, mul(form.local[axis], local[axis]));
+				value = add(value, mul(form.group[axis], group[axis]));
+				value = add(value, mul(form.global[axis], global[axis]));
+			}
+			return value;
+		};
+		const auto index = most(term.index);
+		const auto bytes = most(term.bytes);
+		if (index > UINT32_MAX || bytes > UINT32_MAX) return {};
+		const auto last = index * stride + bytes + term.width;
+		if (last > uint64_t {UINT32_MAX} + 1u) return {};
+		low  = std::min(low, (least(term.index) * stride + least(term.bytes)) & ~uint64_t {3});
+		high = std::max(high, last);
+	}
+	return std::pair {low, high};
+}
+
 uint32_t RuntimeStrideData(const ShaderBufferResource& descriptor) {
 	const uint32_t stride = descriptor.Stride();
 #if defined(ANYPS5_KYTY)

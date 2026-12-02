@@ -781,6 +781,17 @@ add_test(NAME kyty_shim_empty_buffer_variants_off COMMAND kyty_shim_empty_buffer
 set_tests_properties(kyty_shim_empty_buffer_variants_off PROPERTIES TIMEOUT 20 ENVIRONMENT "KYTY_SHARE_EMPTY_BUFFERS=0"
         PASS_REGULAR_EXPRESSION "kyty_shim_empty_buffer_variants_off: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_buffer_reach_tests ${CMAKE_CURRENT_SOURCE_DIR}/BufferReach.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_buffer_reach_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_buffer_reach_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_buffer_reach_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_buffer_reach_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_buffer_reach COMMAND kyty_shim_buffer_reach_tests)
+set_tests_properties(kyty_shim_buffer_reach PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_buffer_reach: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_manifest_startup_tests ${CMAKE_CURRENT_SOURCE_DIR}/ManifestStartup.cpp)
 configure_host_test_executable(kyty_shim_manifest_startup_tests)
 target_include_directories(kyty_shim_manifest_startup_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
