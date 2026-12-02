@@ -128,7 +128,9 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 bool RenderContext::ShutdownGpu(bool closing_process) {
 	if (closing_process) {
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-		const auto defer = [](const char* reason) {
+		const auto defer = [this](const char* reason) {
+			m_pipeline_cache.FlushManifestRecording();
+			m_pipeline_cache.Save();
 			std::fprintf(stderr, "[kyty] GPU shutdown: %s did not drain within the 2 s shutdown budget; leaving the GPU running until process exit\n",
 			             reason);
 			std::fflush(stderr);
@@ -152,7 +154,7 @@ bool RenderContext::ShutdownGpu(bool closing_process) {
 			m_faults_closed.store(true, std::memory_order_release);
 		}
 		if (!drain_completions()) return defer("GPU completions from the final page faults");
-		m_pipeline_cache.StopCompileWorkers();
+		if (!m_pipeline_cache.StopCompileWorkersUntil(deadline)) return defer("shader compile workers");
 	}
 	if (m_gpu == nullptr) return true;
 	m_gpu->Shutdown();
