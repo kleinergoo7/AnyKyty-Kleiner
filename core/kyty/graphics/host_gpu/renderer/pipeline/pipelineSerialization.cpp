@@ -13,11 +13,16 @@
 #include "graphics/shader/recompiler/ir/Serialize.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <fmt/format.h>
+#include <memory>
+#include <mutex>
 #include <ranges>
 #include <system_error>
+#include <thread>
 #include <unordered_set>
 #include <xxhash.h>
 #if defined(ANYPS5_KYTY)
@@ -304,13 +309,14 @@ void WriteStoreIndexChunks(const std::filesystem::path& store_path, const StoreF
 	if (!ok) std::filesystem::remove(temp_path, error);
 }
 
-void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFile& store_file, uint64_t kept_bytes,
-                         std::span<const uint8_t> header, std::span<const StoreIndexEntry> entries) {
+bool CompressIndexEntries(std::span<const StoreIndexEntry> entries, std::vector<StoreIndexChunkDesc>& descs,
+                          std::vector<std::vector<uint8_t>>& chunks) {
 	const size_t chunk_count = (entries.size() + IndexChunkEntries - 1) / IndexChunkEntries;
-	std::vector<StoreIndexChunkDesc>  descs(chunk_count);
-	std::vector<std::vector<uint8_t>> chunks(chunk_count);
-	std::vector<uint8_t>              chunk_ok(chunk_count, 0);
-	const auto                        threads = Common::ParallelThreads();
+	descs.resize(chunk_count);
+	chunks.resize(chunk_count);
+	if (chunk_count == 0) return true;
+	std::vector<uint8_t> chunk_ok(chunk_count, 0);
+	const auto           threads = Common::ParallelThreads();
 	Common::ParallelFor(chunk_count, [&](size_t c) {
 		const size_t begin = c * IndexChunkEntries;
 		const size_t end   = std::min(begin + IndexChunkEntries, entries.size());
@@ -318,7 +324,14 @@ void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFil
 			chunk_ok[c] = 1;
 		}
 	}, threads);
-	if (std::ranges::any_of(chunk_ok, [](uint8_t ok) { return ok == 0; })) return;
+	return std::ranges::all_of(chunk_ok, [](uint8_t ok) { return ok != 0; });
+}
+
+void WriteStoreIndexFile(const std::filesystem::path& store_path, const StoreFile& store_file, uint64_t kept_bytes,
+                         std::span<const uint8_t> header, std::span<const StoreIndexEntry> entries) {
+	std::vector<StoreIndexChunkDesc>  descs;
+	std::vector<std::vector<uint8_t>> chunks;
+	if (!CompressIndexEntries(entries, descs, chunks)) return;
 	std::vector<std::span<const uint8_t>> views;
 	views.reserve(chunks.size());
 	for (const auto& chunk: chunks) views.emplace_back(chunk);
@@ -415,6 +428,26 @@ bool OpenStoreIndexFile(const std::filesystem::path& store_path, const StoreFile
 	return true;
 }
 
+void AppendStoreIndexEntries(const std::filesystem::path& store_path, const StoreFile& store_file, uint64_t kept_bytes,
+                             std::span<const uint8_t> header, const ParsedIndexFile& existing,
+                             std::span<const StoreIndexEntry> delta_entries) {
+	std::vector<StoreIndexChunkDesc>  delta_descs;
+	std::vector<std::vector<uint8_t>> delta_chunks;
+	if (!CompressIndexEntries(delta_entries, delta_descs, delta_chunks)) return;
+	std::vector<StoreIndexChunkDesc> all_descs;
+	all_descs.reserve(existing.descs.size() + delta_descs.size());
+	all_descs.insert(all_descs.end(), existing.descs.begin(), existing.descs.end());
+	all_descs.insert(all_descs.end(), delta_descs.begin(), delta_descs.end());
+	std::vector<std::span<const uint8_t>> all_chunks;
+	all_chunks.reserve(existing.descs.size() + delta_chunks.size());
+	for (size_t c = 0; c < existing.descs.size(); ++c) {
+		all_chunks.push_back(
+		    std::span<const uint8_t>(existing.bytes).subspan(existing.chunk_offsets[c], existing.descs[c].compressed_size));
+	}
+	for (const auto& chunk: delta_chunks) all_chunks.emplace_back(chunk);
+	WriteStoreIndexChunks(store_path, store_file, kept_bytes, header, all_descs, all_chunks);
+}
+
 }
 
 struct ShaderStoreWriter::IndexState {
@@ -449,6 +482,7 @@ ShaderStoreWriter::~ShaderStoreWriter() {
 void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
 	{
 		std::scoped_lock lock(m_mutex);
+		if (m_finished) return;
 		m_jobs.push(std::move(job));
 	}
 	m_ready.notify_one();
@@ -456,6 +490,10 @@ void ShaderStoreWriter::Post(Common::UniqueFunction<void>&& job) {
 
 void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t kept) {
 	m_index.reset();
+	{
+		std::scoped_lock lock(m_mutex);
+		m_finished = false;
+	}
 	Common::File::CreateDirectories(path.parent_path());
 	if (kept == 0) {
 		std::error_code error;
@@ -482,6 +520,7 @@ void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const 
 		m_index->base_kept     = kept;
 		m_index->written_bytes = kept;
 	}
+	m_open.store(!m_file.IsInvalid(), std::memory_order_release);
 }
 
 void ShaderStoreWriter::SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys) {
@@ -533,6 +572,11 @@ void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
 }
 
 void ShaderStoreWriter::Finish() {
+	m_open.store(false, std::memory_order_release);
+	{
+		std::scoped_lock lock(m_mutex);
+		m_finished = true;
+	}
 	m_thread = {};
 	if (!m_index) {
 		m_file.Close();
@@ -709,6 +753,11 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 		std::vector<std::span<const uint8_t>> frames;
 		std::vector<StoreRecord>              loaded;
 		std::vector<uint8_t>                  ok;
+		std::vector<uint8_t>                  include_plan;
+		std::vector<StoreIndexEntry>          batch_entries;
+		if (index_entries != nullptr && span.size() > (1u << 20u) && seen_programs.empty()) {
+			seen_programs.reserve(4096);
+		}
 		while (!records.empty()) {
 			frames.clear();
 			for (auto rest = records; frames.size() < RestoreBatchSize;) {
@@ -724,10 +773,8 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 				const auto offset = base_offset + static_cast<uint64_t>(frames[i].data() - span.data());
 				ok[i] = ReadRecord(frames[i], offset, loaded[i]) ? 1 : 0;
 			}, threads);
-			std::vector<uint8_t>         include_plan;
-			std::vector<StoreIndexEntry> batch_entries;
 			if (index_entries != nullptr) {
-				include_plan.resize(frames.size(), 0);
+				include_plan.assign(frames.size(), 0);
 				batch_entries.resize(frames.size());
 				for (size_t i = 0; i < frames.size(); ++i) {
 					if (ok[i] == 0) break;
@@ -770,55 +817,67 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 		std::vector<StoreRecord> loaded(parsed_index.total_entries);
 		std::vector<uint8_t>     ok(parsed_index.total_entries, 0);
 		std::vector<uint8_t>     chunk_ok(parsed_index.descs.size(), 0);
-		Common::ParallelFor(parsed_index.descs.size(), [&](size_t c) {
+		const bool               native_rt = RayTracing::NativeTraversals();
+		const auto               rt_emu    = Config::RayTracingEmulation();
+		const auto               rt_oracle = Config::RayTracingOracle();
+		std::atomic_size_t       next_chunk {0};
+		std::atomic_bool         decode_failed {false};
+		std::atomic_size_t       approx_programs {0};
+		std::atomic_size_t       approx_pipelines {0};
+		const auto               decode_chunk = [&](size_t c, ZSTD_DCtx* dctx, std::vector<uint8_t>& raw,
+		                              size_t& local_programs, size_t& local_pipelines) -> bool {
 			const auto& desc = parsed_index.descs[c];
 			const auto  compressed =
 			    std::span<const uint8_t>(parsed_index.bytes).subspan(parsed_index.chunk_offsets[c], desc.compressed_size);
-			if (XXH3_64bits(compressed.data(), compressed.size()) != desc.checksum) return;
-			std::vector<uint8_t> raw(desc.raw_size);
-			const auto decoded = ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size());
-			if (ZSTD_isError(decoded) || decoded != raw.size()) return;
+			if (XXH3_64bits(compressed.data(), compressed.size()) != desc.checksum) return false;
+			raw.resize(desc.raw_size);
+			const auto decoded = dctx != nullptr
+			                         ? ZSTD_decompressDCtx(dctx, raw.data(), raw.size(), compressed.data(), compressed.size())
+			                         : ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size());
+			if (ZSTD_isError(decoded) || decoded != raw.size()) return false;
 			Reader       reader {raw};
 			const size_t base = parsed_index.entry_offsets[c];
 			for (uint32_t j = 0; j < desc.entry_count; ++j) {
 				auto&           record = loaded[base + j];
 				StoreRecordKind type   = StoreRecordKind::Module;
 				IoAll(reader, type);
-				if (!reader.ok) return;
+				if (!reader.ok) return false;
 				record.type = type;
 				switch (type) {
 					case StoreRecordKind::Module: {
-						bool                 has_plan = false;
-						uint64_t             frame_offset = 0;
-						uint32_t             frame_size = 0;
-						uint64_t             frame_checksum = 0;
-						uint32_t             spirv_words = 0;
-						uint32_t             plain_spirv_words = 0;
-						uint32_t             mesh_shared_bytes = 0;
-						std::vector<uint8_t> module_meta;
+						bool     has_plan          = false;
+						uint64_t frame_offset      = 0;
+						uint32_t frame_size        = 0;
+						uint64_t frame_checksum    = 0;
+						uint32_t spirv_words       = 0;
+						uint32_t plain_spirv_words = 0;
+						uint32_t mesh_shared_bytes = 0;
+						uint32_t meta_size         = 0;
 						IoAll(reader, has_plan, frame_offset, frame_size, frame_checksum, spirv_words,
-						      plain_spirv_words, mesh_shared_bytes, module_meta);
-						if (!reader.ok) return;
-						auto& module = record.module;
+						      plain_spirv_words, mesh_shared_bytes, meta_size);
+						const auto meta_count = reader.Count(meta_size, 1);
+						if (!reader.ok || meta_count > reader.bytes.size()) return false;
+						const auto module_meta = reader.bytes.first(meta_count);
+						reader.bytes           = reader.bytes.subspan(meta_count);
+						auto& module           = record.module;
 						if (!DecodeStoreModuleMeta(module_meta, has_plan, record.key, module, record.plan,
 						                           record.plan_loaded)) {
-							return;
+							return false;
 						}
-						const auto& info           = module.info.info;
-						const bool  legacy_rt =
-						    module.bvh == ShaderBvh::None && (info.bvh || info.bvh8 || info.ray_query);
+						const auto& info      = module.info.info;
+						const bool  legacy_rt = module.bvh == ShaderBvh::None && (info.bvh || info.bvh8 || info.ray_query);
 						if (GpuBreadcrumbs::NeedsBvhPaths(module) || legacy_rt ||
 						    module.rt_mode !=
-						        RayTracingModuleMode(module.bvh, module.info.stage,
-						                             RayTracing::NativeTraversals() && !module.guest_traversal,
-						                             Config::RayTracingEmulation(), Config::RayTracingOracle()) ||
+						        RayTracingModuleMode(module.bvh, module.info.stage, native_rt && !module.guest_traversal,
+						                             rt_emu, rt_oracle) ||
 						    ShaderRecompiler::MarkedProgram(record.key.hash)) {
 							record.incompatible = true;
 							ok[base + j]        = 1;
 							break;
 						}
 						const std::array<const ShaderModule*, 1> stages {&module};
-						if (!SampledDescriptorBudgetFits(stages)) return;
+						if (!SampledDescriptorBudgetFits(stages)) return false;
+						if (has_plan) ++local_programs;
 						module.spirv_words       = spirv_words;
 						module.mesh_shared_bytes = mesh_shared_bytes;
 						module.stored            = std::make_shared<StoredSpirv>(
@@ -844,11 +903,11 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 						uint64_t frame_offset = 0;
 						uint32_t frame_size   = 0;
 						IoAll(reader, frame_offset, frame_size);
-						if (!reader.ok) return;
+						if (!reader.ok) return false;
 						std::vector<uint8_t> frame_bytes(frame_size);
 						if (!m_store_file->Read(frame_offset, frame_bytes) ||
 						    !ReadRecord(frame_bytes, frame_offset, record)) {
-							return;
+							return false;
 						}
 						ok[base + j] = 1;
 						break;
@@ -856,22 +915,49 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 					case StoreRecordKind::GraphicsPipeline:
 					case StoreRecordKind::NativeGraphicsPipeline:
 						reader.Raw(&record.pipeline, sizeof(record.pipeline));
-						if (!reader.ok) return;
+						if (!reader.ok) return false;
+						if (type == StoreRecordKind::GraphicsPipeline) ++local_pipelines;
 						ok[base + j] = 1;
 						break;
 					case StoreRecordKind::TessellationLayout:
 						IoAll(reader, record.layout_key, record.layout);
-						if (!reader.ok) return;
+						if (!reader.ok) return false;
 						ok[base + j] = 1;
 						break;
-					default: return;
+					default: return false;
 				}
 			}
-			if (!reader.bytes.empty()) return;
+			if (!reader.bytes.empty()) return false;
 			chunk_ok[c] = 1;
-		}, threads);
+			return true;
+		};
+		const auto worker = [&] {
+			const std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx(ZSTD_createDCtx(), &ZSTD_freeDCtx);
+			std::vector<uint8_t>                                       raw;
+			size_t                                                     local_programs  = 0;
+			size_t                                                     local_pipelines = 0;
+			while (!decode_failed.load(std::memory_order_relaxed)) {
+				const size_t c = next_chunk.fetch_add(1, std::memory_order_relaxed);
+				if (c >= parsed_index.descs.size()) break;
+				if (!decode_chunk(c, dctx.get(), raw, local_programs, local_pipelines)) {
+					decode_failed.store(true, std::memory_order_relaxed);
+					break;
+				}
+			}
+			approx_programs.fetch_add(local_programs, std::memory_order_relaxed);
+			approx_pipelines.fetch_add(local_pipelines, std::memory_order_relaxed);
+		};
+		if (!parsed_index.descs.empty()) {
+			const size_t               worker_count = std::min<size_t>(parsed_index.descs.size(), threads);
+			std::vector<std::jthread>  helpers;
+			helpers.reserve(worker_count - 1);
+			for (size_t t = 1; t < worker_count; ++t) helpers.emplace_back(worker);
+			worker();
+		}
 		bool all_ok = std::ranges::all_of(chunk_ok, [](uint8_t v) { return v != 0; });
 		if (all_ok) {
+			m_program_cache.reserve(m_program_cache.size() + approx_programs.load(std::memory_order_relaxed));
+			m_graphics_pipelines.reserve(m_graphics_pipelines.size() + approx_pipelines.load(std::memory_order_relaxed));
 			for (size_t i = 0; i < loaded.size(); ++i) {
 				if (ok[i] == 0 || !AddRecord(loaded[i])) {
 					all_ok = false;
@@ -880,15 +966,25 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 			}
 		}
 		if (all_ok) {
-			used_index  = true;
-			size_t kept = static_cast<size_t>(parsed_index.kept_bytes);
+			used_index                        = true;
+			size_t                       kept = static_cast<size_t>(parsed_index.kept_bytes);
+			size_t                       delta_kept = 0;
+			std::vector<StoreIndexEntry> delta_entries;
 			if (file_size > parsed_index.kept_bytes) {
 				std::vector<uint8_t> delta;
 				if (ReadFileRange(file, parsed_index.kept_bytes, file_size - parsed_index.kept_bytes, delta)) {
-					kept += restore_span(delta, parsed_index.kept_bytes, nullptr);
+					seen_programs.reserve(m_program_cache.size());
+					for (const auto& program_key: m_program_cache | std::views::keys) {
+						seen_programs.insert(program_key);
+					}
+					delta_kept = restore_span(delta, parsed_index.kept_bytes, &delta_entries);
+					kept += delta_kept;
 				}
 			}
 			file.Close();
+			if (delta_kept != 0) {
+				AppendStoreIndexEntries(path, *m_store_file, kept, header, parsed_index, delta_entries);
+			}
 			return kept;
 		}
 		m_program_cache.clear();
@@ -898,16 +994,122 @@ size_t PipelineCache::RestoreShaderStore(const std::filesystem::path& path, std:
 		m_tess_layouts.clear();
 	}
 
-	std::vector<uint8_t> rest;
-	if (!ReadFileRange(file, header.size(), file_size - header.size(), rest)) {
-		file.Close();
+	constexpr uint64_t StreamChunkBytes = 64ull << 20u;
+	std::vector<StoreIndexEntry> index_entries;
+	size_t                       kept = header.size();
+	bool                         stream_read_failed = false;
+	if (file_size > header.size()) {
+		if (!file.Seek(header.size())) {
+			file.Close();
+			m_store_file.reset();
+			read_failed = true;
+			return 0;
+		}
+		std::mutex              io_mutex;
+		std::condition_variable io_cv;
+		std::vector<uint8_t>    ready_chunk;
+		std::vector<uint8_t>    free_chunk;
+		bool                    has_ready  = false;
+		bool                    io_done    = false;
+		bool                    io_error   = false;
+		bool                    io_cancel  = false;
+		std::jthread reader([&] {
+			uint64_t pos = header.size();
+			while (pos < file_size) {
+				std::vector<uint8_t> buf;
+				{
+					std::unique_lock lock(io_mutex);
+					io_cv.wait(lock, [&] { return io_cancel || !has_ready; });
+					if (io_cancel) break;
+					buf = std::move(free_chunk);
+				}
+				const auto want = static_cast<uint32_t>(std::min<uint64_t>(file_size - pos, StreamChunkBytes));
+				buf.resize(want);
+				uint32_t got = 0;
+				file.Read(buf.data(), want, &got);
+				if (got != want) {
+					std::scoped_lock lock(io_mutex);
+					io_error = true;
+					io_done  = true;
+					io_cv.notify_all();
+					return;
+				}
+				pos += want;
+				{
+					std::scoped_lock lock(io_mutex);
+					ready_chunk = std::move(buf);
+					has_ready   = true;
+				}
+				io_cv.notify_all();
+			}
+			std::scoped_lock lock(io_mutex);
+			io_done = true;
+			io_cv.notify_all();
+		});
+		std::vector<uint8_t> work;
+		std::vector<uint8_t> tail;
+		uint64_t             work_offset = header.size();
+		for (;;) {
+			std::vector<uint8_t> next;
+			bool                 finished = false;
+			{
+				std::unique_lock lock(io_mutex);
+				io_cv.wait(lock, [&] { return has_ready || io_done; });
+				if (io_error) {
+					stream_read_failed = true;
+					break;
+				}
+				if (has_ready) {
+					next      = std::move(ready_chunk);
+					has_ready = false;
+					io_cv.notify_all();
+				} else {
+					finished = true;
+				}
+			}
+			if (finished) break;
+			if (tail.empty()) {
+				work.swap(next);
+			} else {
+				work.resize(tail.size() + next.size());
+				std::memcpy(work.data(), tail.data(), tail.size());
+				std::memcpy(work.data() + tail.size(), next.data(), next.size());
+				tail.clear();
+			}
+			{
+				std::scoped_lock lock(io_mutex);
+				if (free_chunk.capacity() < next.capacity()) free_chunk = std::move(next);
+			}
+			const auto consumed = restore_span(work, work_offset, &index_entries);
+			kept += consumed;
+			const auto                remaining_span = std::span<const uint8_t>(work).subspan(consumed);
+			std::span<const uint8_t>  failed_frame;
+			if (NextStoreFrame(remaining_span, failed_frame)) {
+				std::scoped_lock lock(io_mutex);
+				io_cancel = true;
+				io_cv.notify_all();
+				break;
+			}
+			work_offset += consumed;
+			tail.assign(remaining_span.begin(), remaining_span.end());
+		}
+		if (stream_read_failed) {
+			std::scoped_lock lock(io_mutex);
+			io_cancel = true;
+			io_cv.notify_all();
+		}
+	}
+	file.Close();
+	if (stream_read_failed) {
+		m_program_cache.clear();
+		m_table_programs.clear();
+		m_graphics_pipelines.clear();
+		m_native_graphics_pipelines.clear();
+		m_tess_layouts.clear();
 		m_store_file.reset();
 		read_failed = true;
 		return 0;
 	}
-	file.Close();
-	std::vector<StoreIndexEntry> index_entries;
-	const auto kept = header.size() + restore_span(rest, header.size(), &index_entries);
 	if (kept > header.size()) {
 		WriteStoreIndexFile(path, *m_store_file, kept, header, index_entries);
 	}

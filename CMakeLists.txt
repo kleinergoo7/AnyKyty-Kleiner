@@ -299,6 +299,9 @@ if(ANYPS5_LTO)
 endif()
 if(ANYPS5_MARCH)
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-march=${ANYPS5_MARCH}>)
+    if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-Wa,-muse-unaligned-vector-move>)
+    endif()
 endif()
 if(ANYPS5_PGO STREQUAL "generate")
     add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fprofile-generate=${ANYPS5_PGO_DIR}>
@@ -324,6 +327,14 @@ if(MINGW)
 endif()
 
 if(BUILD_TESTING)
+    add_test(NAME kyty_shader_store_stamp_boundaries COMMAND ${CMAKE_COMMAND}
+        "-DTEST_ROOT=${CMAKE_CURRENT_BINARY_DIR}/tests/kyty_shader_store_stamp_boundaries"
+        "-DSTAMP_SCRIPT=${CMAKE_SOURCE_DIR}/core/kyty/cmake/shader_store_stamp.cmake"
+        "-DGUARD_SCRIPT=${CMAKE_SOURCE_DIR}/core/kyty/cmake/check_shader_store_sources.cmake"
+        "-DSOURCE_MODULE=${CMAKE_SOURCE_DIR}/core/kyty/cmake/ShaderStoreSources.cmake"
+        "-DACTUAL_SOURCE_ROOT=${CMAKE_SOURCE_DIR}/core/kyty"
+        -P "${CMAKE_SOURCE_DIR}/core/kyty/tools/tests/ShaderStoreStamp.cmake")
+    set_tests_properties(kyty_shader_store_stamp_boundaries PROPERTIES TIMEOUT 20)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     add_test_executable(pad_command_file_tests core/libs/prx/libScePad/tests/InputCommandFile.cpp)
     target_include_directories(pad_command_file_tests PRIVATE core/libs)
@@ -1005,9 +1016,18 @@ if(BUILD_TESTING)
         add_test(NAME kyty_startup_gate COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_startup_gate.py)
         set_tests_properties(kyty_startup_gate PROPERTIES TIMEOUT 30)
+        add_test(NAME kyty_precache_store COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_precache_store.py)
+        set_tests_properties(kyty_precache_store PROPERTIES TIMEOUT 60)
+        add_test(NAME kyty_precache_crash_gdb COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_precache_crash_gdb.py)
+        set_tests_properties(kyty_precache_crash_gdb PROPERTIES TIMEOUT 120)
         add_test(NAME kyty_stall_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_stall_report.py)
         set_tests_properties(kyty_stall_report PROPERTIES TIMEOUT 30)
+        add_test(NAME kyty_variant_diff COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_variant_diff.py)
+        set_tests_properties(kyty_variant_diff PROPERTIES TIMEOUT 30)
         add_test(NAME kyty_precache_selection COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_precache_selection.py)
         set_tests_properties(kyty_precache_selection PROPERTIES TIMEOUT 30)
@@ -1026,6 +1046,9 @@ if(BUILD_TESTING)
         add_test(NAME kyty_sampler_candidates COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_sampler_candidates.py)
         set_tests_properties(kyty_sampler_candidates PROPERTIES TIMEOUT 30)
+        add_test(NAME kyty_manifest_variants COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_manifest_variants.py)
+        set_tests_properties(kyty_manifest_variants PROPERTIES TIMEOUT 30)
         add_test(NAME kyty_pgo COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_pgo.py)
         set_tests_properties(kyty_pgo PROPERTIES TIMEOUT 30)

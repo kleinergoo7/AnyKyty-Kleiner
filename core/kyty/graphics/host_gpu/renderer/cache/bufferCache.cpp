@@ -13,6 +13,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/spscQueue.h"
+#include "common/timer.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -23,6 +24,7 @@
 #include "graphics/host_gpu/renderer/execHelpers.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/submitStats.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
@@ -36,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <source_location>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -46,6 +49,24 @@ namespace {
 
 constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
+
+vk::Result SubmitReadbackQueue(vk::Queue queue, const vk::SubmitInfo& submit, vk::Fence fence, uint64_t needed,
+                               std::source_location where = std::source_location::current()) {
+	if (!SubmitStats::Enabled()) {
+		return queue.submit(1, &submit, fence);
+	}
+	const auto start  = Common::SteadyNs();
+	const auto result = queue.submit(1, &submit, fence);
+	const auto end    = Common::SteadyNs();
+	SubmitStats::Record({.queue           = SubmitStats::Queue::Readback,
+	                     .batches         = 1,
+	                     .command_buffers = submit.commandBufferCount,
+	                     .waits           = submit.waitSemaphoreCount,
+	                     .call_ns         = end - start,
+	                     .tick            = needed,
+	                     .where           = where});
+	return result;
+}
 
 template <typename Flush = std::nullptr_t>
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
@@ -118,6 +139,13 @@ struct WriteBlockStats {
 	std::atomic<uint64_t> command_image {0};
 	std::atomic<uint64_t> address_bytes {0};
 	std::atomic<uint64_t> address_cpu_dirty_bytes {0};
+	std::atomic<uint64_t> replayed {0};
+	std::atomic<uint64_t> replayed_copied {0};
+	std::atomic<uint64_t> replayed_marked {0};
+	std::atomic<uint64_t> replayed_read_back {0};
+	std::atomic<uint64_t> replayed_kept {0};
+	std::atomic<uint64_t> replayed_completions {0};
+	std::atomic<uint64_t> replayed_early {0};
 	std::atomic<int64_t>  last_line {0};
 };
 
@@ -313,9 +341,16 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 	}
 }
 
+void BufferCache::ApplyPendingReplayedWrites() {
+	if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(0, UINT64_MAX);
+	}
+}
+
 template <bool async>
 bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* trace) {
 	KYTY_FRAME_STAGE(Readback);
+	ApplyPendingReplayedWrites();
 	const auto&                 buffer = *m_storage;
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
@@ -559,14 +594,22 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 		NoteGpuModifiedChange(first, last - first, false);
 	}
 	ForgetColorMetadataChecks(first, last - first);
-	UnmarkGpuModified(first, last - first);
-	m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+	HandOverGpuToCpu(vaddr, size, first, last);
 }
 
 void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noexcept {
 	if (GuestRange {vaddr, size}.Valid()) {
 		m_texture_cache.NoteMetadataWrite(vaddr, size);
 		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(vaddr, size);
+	}
+}
+
+void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size,
+                                              std::vector<std::pair<uint64_t, uint64_t>>& gpu_pages) noexcept {
+	if (GuestRange {vaddr, size}.Valid()) {
+		m_texture_cache.NoteMetadataWrite(vaddr, size);
+		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(
+		    vaddr, size, [&](uint64_t begin, uint64_t bytes) { gpu_pages.emplace_back(begin, bytes); });
 	}
 }
 
@@ -587,9 +630,11 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vad
 	const auto end  = block + FaultBlockSize;
 	uint64_t   mark = TRACKER_PAGE_SIZE;
 	if (!open_block && page >= TRACKER_PAGE_SIZE && GuestRange {page - TRACKER_PAGE_SIZE, end - page}.Valid() &&
-	    m_memory_tracker.IsRegionCpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) &&
-	    !m_memory_tracker.IsRegionGpuModified(page, end - page) && MayMarkAhead()) {
-		mark = end - page;
+	    m_memory_tracker.IsRegionCpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) && MayMarkAhead()) {
+		const auto clean = m_memory_tracker.CleanGpuPrefix(page, end - page);
+		if (clean > TRACKER_PAGE_SIZE) {
+			mark = clean;
+		}
 	}
 	m_texture_cache.NoteMetadataWrite(page, mark);
 	auto& stats   = g_write_block_stats;
@@ -605,11 +650,7 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vad
 		stats.pages.fetch_add(probe.opened, std::memory_order_relaxed);
 	}
 	if (!probe.done) {
-		if (mark == TRACKER_PAGE_SIZE) {
-			InvalidateMemory(vaddr, 1, true);
-		} else {
-			InvalidateMemory(page, mark, true);
-		}
+		InvalidateMemory(vaddr, 1, true);
 	}
 	return owner;
 }
@@ -625,10 +666,12 @@ BufferCache::WriteFaultOwner BufferCache::InvalidateFaultedPage(uint64_t vaddr) 
 	m_memory_tracker.NoteGuestWriteFault(page);
 	const auto end = Common::AlignDown(page, FaultBlockSize) + FaultBlockSize;
 	if (page >= TRACKER_PAGE_SIZE && GuestRange {page - TRACKER_PAGE_SIZE, end - page}.Valid() &&
-	    m_memory_tracker.IsRegionCpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) &&
-	    !m_memory_tracker.IsRegionGpuModified(page, end - page) && MayMarkAhead()) {
-		InvalidateMemory(page, end - page, true);
-		return WriteFaultOwner::Other;
+	    m_memory_tracker.IsRegionCpuModified(page - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE) && MayMarkAhead()) {
+		const auto clean = m_memory_tracker.CleanGpuPrefix(page, end - page);
+		if (clean > TRACKER_PAGE_SIZE) {
+			InvalidateMemory(page, clean, true);
+			return WriteFaultOwner::Other;
+		}
 	}
 	InvalidateMemory(vaddr, 1, true);
 	return WriteFaultOwner::Other;
@@ -710,9 +753,12 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		}
 		if (DownloadMemory<false>(vaddr, read_size, trace) ||
 		    !m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
-			UnmarkGpuModified(vaddr, read_size);
-		}
-		if (is_write) {
+			if (is_write) {
+				HandOverGpuToCpu(vaddr, size, pages_begin, pages_end);
+			} else {
+				UnmarkGpuModified(vaddr, read_size);
+			}
+		} else if (is_write) {
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 		}
 	}, false);
@@ -796,6 +842,23 @@ void BufferCache::LogWriteBlockSummary() {
 	const auto seconds  = static_cast<double>(now - last) / 1e9;
 	const auto address  = stats.address_bytes.exchange(0, std::memory_order_relaxed);
 	const auto dirty    = stats.address_cpu_dirty_bytes.exchange(0, std::memory_order_relaxed);
+	const auto replayed = stats.replayed.exchange(0, std::memory_order_relaxed);
+	const auto copied   = stats.replayed_copied.exchange(0, std::memory_order_relaxed);
+	const auto marked   = stats.replayed_marked.exchange(0, std::memory_order_relaxed);
+	const auto read_back = stats.replayed_read_back.exchange(0, std::memory_order_relaxed);
+	const auto kept      = stats.replayed_kept.exchange(0, std::memory_order_relaxed);
+	const auto completions = stats.replayed_completions.exchange(0, std::memory_order_relaxed);
+	const auto early       = stats.replayed_early.exchange(0, std::memory_order_relaxed);
+	if (replayed + completions != 0) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-write-replay] summary of the last {:.0f} s: {} guest stores on pages the GPU wrote elsewhere replayed on the "
+		    "backing view without waiting for a readback, {} writes the CPU completed for the GPU (labels, DMA immediates, "
+		    "EOP data, counters) on such pages queued for the GPU copy, {} of all these taken early by a command reading "
+		    "them; on the execution thread, {} merged ranges copied to the GPU copy ({} of them over bytes a GPU write noted "
+		    "after the store), {} marked written because their page had no GPU bytes left, {} read back because no copy "
+		    "could be made\n",
+		    seconds, replayed, completions, early, copied, kept, marked, read_back));
+	}
 	if (address != 0) {
 		::Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-address-writes] summary of the last {:.0f} s: {:.1f} MiB of resident mirror pages written by shaders through "
@@ -1034,8 +1097,8 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 				g_replay_trace_id = trace->id;
 			}
 			g_readback_replay.published = true;
-			g_readback_replay.begin     = vaddr;
-			g_readback_replay.end       = vaddr + (g_readback_replay.copied ? load_size : read_size);
+			g_readback_replay.begin     = g_readback_replay.copied ? vaddr : pages_begin;
+			g_readback_replay.end       = g_readback_replay.copied ? vaddr + load_size : pages_end;
 			split.released_async.fetch_add(1, std::memory_order_relaxed);
 		} else {
 			gpu.SendReadbackCommandSync(std::move(operation));
@@ -1119,6 +1182,7 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	if (!m_graphics.readback_queue || m_device_address_pending) {
 		return false;
 	}
+	ApplyPendingReplayedWrites();
 	uint64_t needed  = m_device_address_tick;
 	bool     unknown = false;
 	bool     written = false;
@@ -1256,7 +1320,7 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	submit.pWaitDstStageMask  = &wait_stage;
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers    = &command;
-	if (const auto result = m_graphics.readback_queue.submit(1, &submit, queue.fence); result != vk::Result::eSuccess) {
+	if (const auto result = SubmitReadbackQueue(m_graphics.readback_queue, submit, queue.fence, needed); result != vk::Result::eSuccess) {
 		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkQueueSubmit", "readback", needed);
 		EXIT("BufferCache: readback queue submission failed\n");
 	}
@@ -1607,9 +1671,10 @@ void BufferCache::ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_
 	    m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
 		return;
 	}
-	UnmarkGpuModified(pages_begin, pages_end - pages_begin);
 	if (is_write) {
-		m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+		HandOverGpuToCpu(vaddr, size, pages_begin, pages_end);
+	} else {
+		UnmarkGpuModified(pages_begin, pages_end - pages_begin);
 	}
 }
 
@@ -1899,13 +1964,15 @@ uint64_t BufferCache::Frame() const noexcept {
 
 void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
 	static_assert(GuestMirror::PageBits == CACHING_PAGEBITS);
-	if (!m_guest_mirror->MapWindows(vaddr, size)) {
+	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) RelieveGuestMirror();
+	if (!m_guest_mirror->MapWindows(vaddr, size, true)) {
 		EXIT("the GPU requested an unadmitted mirror range 0x%" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
 	}
 	m_guest_mirror->Use(vaddr, size);
 	if (m_guest_mirror->Owned(vaddr, size)) {
 		return;
 	}
+	AdmitMirrorGrowth(vaddr, size);
 	m_fresh.clear();
 	m_guest_mirror->NoteRange(vaddr, size, &m_fresh);
 	if (!m_fresh.empty() && !m_mirror_pacer.Pressured() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
@@ -2157,6 +2224,7 @@ vk::Buffer BufferCache::UploadCopies(std::vector<vk::BufferCopy>& copies, uint64
 		const bool in_ring =
 		    hand_over && mapped >= ring.data() && mapped < ring.data() + ring.size();
 		if (auto& deferred = MemoryTracker::DeferredProtects(); !deferred.empty()) {
+			MemoryTracker::CoalesceDeferredProtects();
 			bool queued = in_ring;
 			for (const auto& copy: copies) {
 				queued = queued && LibKernel::Memory::FindBackingPointer(buffer.GuestAddress(copy.dstOffset), copy.size) != nullptr;
@@ -2386,6 +2454,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainSynchronizedRange(uint64_t vaddr
 	if (memo.Covers(now)) {
 		if (MirrorCheck()) CheckMirrorRange(vaddr, size);
 	} else {
+		NoteGpuLines(vaddr, size);
 		(void)SynchronizeRange(vaddr, size, true, is_texel_buffer);
 		memo = now;
 	}
@@ -2418,6 +2487,22 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 		NoteWrite(range.address, range.size, HeapWriteSource::Shader);
 	}
 	return {m_storage.get(), m_storage->Offset(vaddr)};
+}
+
+std::pair<Buffer*, uint64_t> BufferCache::ObtainReach(uint64_t vaddr, uint64_t size, GuestRange reach, bool is_written,
+                                                      bool is_texel_buffer, std::span<const GuestRange> writes) {
+	EXIT_IF(!(GuestRange {vaddr, size}.Valid()) || reach.size == 0 || reach.address < vaddr ||
+	        reach.End() > vaddr + size);
+	if (!m_guest_mirror->MapWindows(vaddr, size)) {
+		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
+	}
+	const auto [buffer, offset] =
+	    writes.empty() ? ObtainRange(reach.address, reach.size, is_written, is_texel_buffer, ObtainFrom::Mirror,
+	                                 HeapWriteSource::Shader)
+	                   : ObtainRangeWithProvenWrites(reach.address, reach.size, writes);
+	const auto base = m_storage->Offset(vaddr);
+	EXIT_IF(buffer != m_storage.get() || offset != base + (reach.address - vaddr));
+	return {m_storage.get(), base};
 }
 
 bool BufferCache::PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size) {
@@ -2637,6 +2722,13 @@ void BufferCache::NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick)
 }
 
 void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
+	MaterializePendingLabels(address, bytes);
+	if (m_resources != nullptr && bytes != 0 && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(address, bytes);
+	}
+}
+
+void BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 	if (m_wait_labels.empty() || bytes == 0) return;
 	const auto end = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
 	const auto begin = Common::AlignDown(address, sizeof(uint32_t));
@@ -2829,6 +2921,7 @@ bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t 
 	if (InFlightReadbackTick(vaddr, vaddr + size) != 0) {
 		return false;
 	}
+	ApplyPendingReplayedWrites();
 	for (const auto& [address, bytes]: m_pending_writes) {
 		if (address < vaddr + size && vaddr < address + bytes) {
 			return false;
@@ -3049,7 +3142,7 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	submit.pWaitDstStageMask  = &wait_stage;
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers    = &command;
-	if (const auto result = m_graphics.readback_queue.submit(1, &submit, m_readback.fence); result != vk::Result::eSuccess) {
+	if (const auto result = SubmitReadbackQueue(m_graphics.readback_queue, submit, m_readback.fence, needed); result != vk::Result::eSuccess) {
 		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkQueueSubmit", "readback", needed);
 		EXIT("BufferCache: readback queue submission failed\n");
 	}
@@ -3161,7 +3254,43 @@ bool BufferCache::IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionGpuModified(vaddr, size);
 }
 
-bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size) {
+void BufferCache::NoteReplayedWrite() {
+	g_write_block_stats.replayed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void BufferCache::NoteReplayedCompletion() {
+	g_write_block_stats.replayed_completions.fetch_add(1, std::memory_order_relaxed);
+}
+
+void BufferCache::NoteReplayedEarly(uint64_t count) {
+	g_write_block_stats.replayed_early.fetch_add(count, std::memory_order_relaxed);
+}
+
+void BufferCache::ApplyReplayedWrite(uint64_t vaddr, uint64_t size) {
+	auto&      stats = g_write_block_stats;
+	const auto begin = Common::AlignDown(vaddr, uint64_t {4});
+	const auto end   = Common::AlignUp(vaddr + size, uint64_t {4});
+	if (size == 0 || end - begin > TRACKER_PAGE_SIZE || !GuestRange {begin, end - begin}.Valid()) {
+		return;
+	}
+	if (!m_memory_tracker.IsRegionGpuModified(begin, end - begin)) {
+		m_memory_tracker.MarkRegionAsCpuModified(begin, end - begin);
+		stats.replayed_marked.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	std::array<uint8_t, TRACKER_PAGE_SIZE> data;
+	const bool noted_after = m_gpu_modified_ranges.Intersects(begin, end - begin);
+	if (!LibKernel::Memory::TryReadBacking(begin, data.data(), end - begin) ||
+	    !WriteAroundGpuWrites(begin, data.data(), end - begin, false)) {
+		stats.replayed_read_back.fetch_add(1, std::memory_order_relaxed);
+		InvalidateMemory(begin, end - begin, true);
+		return;
+	}
+	stats.replayed_copied.fetch_add(1, std::memory_order_relaxed);
+	if (noted_after) stats.replayed_kept.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing) {
 	constexpr uint64_t MaxBytes = 4096;
 	if (size == 0 || size > MaxBytes || (vaddr & 3u) != 0 || (size & 3u) != 0 ||
 	    !GuestRange {vaddr, size}.Valid() || !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
@@ -3174,7 +3303,7 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 	if (buffer == nullptr && HasGpuDirtyBytes(vaddr, size)) {
 		return false;
 	}
-	if (!Libs::LibKernel::Memory::TryWriteBacking(vaddr, data, size)) {
+	if (write_backing && !Libs::LibKernel::Memory::TryWriteBacking(vaddr, data, size)) {
 		return false;
 	}
 	if (buffer == nullptr) {
@@ -3419,6 +3548,12 @@ void BufferCache::UnmarkGpuModified(uint64_t vaddr, uint64_t size) {
 	                      Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - Common::AlignDown(vaddr, TRACKER_PAGE_SIZE));
 }
 
+void BufferCache::HandOverGpuToCpu(uint64_t cpu_vaddr, uint64_t cpu_size, uint64_t gpu_begin, uint64_t gpu_end) {
+	m_memory_tracker.HandOverGpuToCpu(gpu_begin, gpu_end - gpu_begin, cpu_vaddr, cpu_size);
+	ForgetCurrentGpuLines(Common::AlignDown(gpu_begin, TRACKER_PAGE_SIZE),
+	                      Common::AlignUp(gpu_end, TRACKER_PAGE_SIZE) - Common::AlignDown(gpu_begin, TRACKER_PAGE_SIZE));
+}
+
 bool BufferCache::GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const noexcept {
 	if (size == 0 || m_gpu_line_overflow.load(std::memory_order_acquire)) {
 		return false;
@@ -3551,6 +3686,7 @@ void BufferCache::TickGuestMirror() {
 	    "in {} evictions by age; {} chunks in host memory; {} waits for the binder before an eviction; "
 	    "{} blocks noted outside the mirror; "
 	    "{} reads of unbound blocks; "
+	    "{} binds waited for device memory ({:.1f} ms), {} blocks given back early for them, {} blocks left unbound; "
 	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget); {} bind requests, {:.3f} ms from the request to the bound block on "
 	    "average (longest {:.2f} ms)\n",
 	    seconds, frames, stats.bound_blocks, block >> 10u, static_cast<double>(stats.bound_blocks * block) / static_cast<double>(MiB),
@@ -3558,7 +3694,8 @@ void BufferCache::TickGuestMirror() {
 	    per(stats.calls), per(stats.blocks), static_cast<double>(stats.call_ns) / 1e6, static_cast<double>(stats.done_ns) / 1e6,
 	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, stats.spilled_chunks, stats.settles,
 	    mirror.OutsideBlocks(),
-	    stats.unbound_reads, local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
+	    stats.unbound_reads, stats.starvations, static_cast<double>(stats.starved_ns) / 1e6, stats.early_unbinds, stats.spoiled_blocks,
+	    local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
 	    stats.requests != 0 ? static_cast<double>(stats.request_ns) / 1e6 / static_cast<double>(stats.requests) : 0.0,
 	    static_cast<double>(stats.request_longest_ns) / 1e6));
 	if (m_host_view->Enabled()) {
@@ -3604,11 +3741,90 @@ void BufferCache::RunGarbageCollector() {
 	m_guest_mirror->Age(stamp);
 	m_mirror_pacer.Fold(stamp);
 	TickGuestMirror();
-	EvictOldBlocks();
+	RelieveGuestMirror();
+	if (m_guest_mirror->Starved() == 0) EvictOldBlocks();
 }
 
 void BufferCache::PaceGuestMirror() {
-	if (m_mirror_pacer.Due(SteadyNs())) EvictOldBlocks();
+	RelieveGuestMirror();
+	if (m_guest_mirror->Starved() == 0 && m_mirror_pacer.Due(SteadyNs())) EvictOldBlocks();
+}
+
+void BufferCache::RelieveGuestMirror() {
+	if (m_guest_mirror->HasSpoiled()) {
+		const auto spoiled = m_guest_mirror->TakeSpoiled();
+		uint64_t   bytes   = 0;
+		for (const auto& [begin, end]: spoiled) bytes += end - begin;
+		if (!spoiled.empty()) {
+			ForgetBlocks(spoiled);
+			m_mirror_given_up += bytes;
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] {:.1f} MiB of requested blocks in {} ranges could not be backed by device memory (first 0x{:x}); "
+			    "the operations recorded meanwhile saw them unbound, they are uploaded again on their next request "
+			    "({:.1f} MiB so far)\n",
+			    static_cast<double>(bytes) / static_cast<double>(MiB), spoiled.size(), spoiled.front().first,
+			    static_cast<double>(m_mirror_given_up) / static_cast<double>(MiB)));
+		}
+	}
+	const auto starved = m_guest_mirror->Starved();
+	if (starved == 0) return;
+	const auto now = SteadyNs();
+	if (now - m_last_relief_ns < ReliefPeriodNs) return;
+	m_last_relief_ns = now;
+	(void)GiveBackColdBlocks(starved, "a bind waiting for device memory");
+}
+
+uint64_t BufferCache::GiveBackColdBlocks(uint64_t bytes, const char* reason) {
+	return GiveBackBlocks(bytes, m_mirror_pacer.Cutoff(m_mirror_pacer.StampAt(SteadyNs())), "cold clean blocks", reason);
+}
+
+uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char* what, const char* reason) {
+	if (cutoff == 0 || bytes == 0) return 0;
+	if (m_tracks_bda_uses && !ProcessUseBuffer(true)) return 0;
+	GuestMirror::Runs victims;
+	const auto block = m_guest_mirror->BlockSize();
+	m_guest_mirror->PickCold(bytes, cutoff, victims, [this, block](uint64_t address) {
+		return !m_memory_tracker.IsRegionGpuModified(address, block) && !m_gpu_modified_ranges.Intersects(address, block);
+	});
+	if (m_tracks_bda_uses) m_guest_mirror->FilterAgeVictims(victims);
+	uint64_t given = 0;
+	for (const auto& [begin, end]: victims) given += end - begin;
+	if (given == 0) return 0;
+	auto&      master    = m_scheduler.GetMasterSemaphore();
+	const auto submitted = master.SubmittedTick();
+	if (submitted != 0 && !master.IsFree(submitted)) master.Wait(submitted);
+	ForgetBlocks(victims);
+	m_guest_mirror_evictions++;
+	m_mirror_given_back += given;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-mirror] gave back {:.1f} MiB of {} in {} ranges for {} ({:.1f} MiB wanted, {:.1f} MiB given back so far)\n",
+	    static_cast<double>(given) / static_cast<double>(MiB), what, victims.size(), reason,
+	    static_cast<double>(bytes) / static_cast<double>(MiB), static_cast<double>(m_mirror_given_back) / static_cast<double>(MiB)));
+	return given;
+}
+
+void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
+	if (size < GuestMirror::ChunkBytes || !m_graphics.CanReportMemoryUsage()) return;
+	const auto growth = m_guest_mirror->UnrequestedBytes(vaddr, size);
+	if (growth < GuestMirror::ChunkBytes) return;
+	const auto local   = m_graphics.GetLocalMemoryUsage();
+	const auto ceiling = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
+	if (ceiling == 0) return;
+	const auto wanted = local.usage + growth + MirrorEviction::Margin;
+	if (wanted <= ceiling) return;
+	const auto over  = wanted - ceiling;
+	const auto cold  = GiveBackColdBlocks(over, "a large request");
+	const auto given = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
+	                                                        "clean blocks unused since the frame before", "a large request")
+	                                       : 0);
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} MiB, over the {:.1f} MiB target "
+	    "({:.1f} MiB budget): {:.1f} MiB of cold blocks and {:.1f} MiB of blocks unused since the frame before given back "
+	    "first, {:.1f} MiB still over\n",
+	    static_cast<double>(growth) / static_cast<double>(MiB), vaddr, static_cast<double>(wanted) / static_cast<double>(MiB),
+	    static_cast<double>(ceiling) / static_cast<double>(MiB), static_cast<double>(local.budget) / static_cast<double>(MiB),
+	    static_cast<double>(cold) / static_cast<double>(MiB), static_cast<double>(given - cold) / static_cast<double>(MiB),
+	    static_cast<double>(over - std::min(over, given)) / static_cast<double>(MiB)));
 }
 
 void BufferCache::EvictOldBlocks() {
@@ -3666,6 +3882,11 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs) {
 	m_scheduler.Wait(tick);
 	m_scheduler.WaitPriorityOperations(tick);
 	WaitReadbackQueueCopies();
+	ForgetBlocks(runs);
+}
+
+void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs) {
+	if (runs.empty()) return;
 	for (const auto& [begin, end]: runs) {
 		UnmarkGpuModified(begin, end - begin);
 		m_memory_tracker.MarkRegionAsCpuModified(begin, end - begin);
@@ -3706,6 +3927,9 @@ bool BufferCache::ProcessUseBuffer(bool before_eviction) {
 void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource writer) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		EXIT("BufferCache: invalid GPU write range\n");
+	}
+	if (m_resources != nullptr && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(vaddr, size);
 	}
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	m_scheduler.Context().CollectHotPageWrites(vaddr, size);

@@ -195,6 +195,27 @@ struct BufferWriteSpan {
 	auto operator<=>(const BufferWriteSpan&) const = default;
 };
 
+struct BufferReachAffine {
+	uint32_t                constant = 0;
+	std::array<uint32_t, 3> local {};
+	std::array<uint32_t, 3> group {};
+	std::array<uint32_t, 3> global {};
+	std::array<uint32_t, 2> user {};
+
+	auto operator<=>(const BufferReachAffine&) const = default;
+};
+
+struct BufferReachTerm {
+	static constexpr uint32_t NoUserData = UINT32_MAX;
+
+	BufferReachAffine       index;
+	BufferReachAffine       bytes;
+	std::array<uint32_t, 2> user_registers {NoUserData, NoUserData};
+	uint32_t                width = 0;
+
+	auto operator<=>(const BufferReachTerm&) const = default;
+};
+
 struct BufferResource {
 	static constexpr uint32_t NoIndirectBuffer = UINT32_MAX;
 
@@ -220,6 +241,7 @@ struct BufferResource {
 	bool                   indirect_write_table  = false;
 	uint32_t               indirect_table_offset = 0;
 	std::vector<BufferWriteSpan> proven_writes;
+	std::vector<BufferReachTerm> reach;
 
 	bool operator==(const BufferResource& other) const = default;
 };
@@ -616,7 +638,7 @@ DescriptorBindingForImage(const ImageResource& image) {
 			return std::nullopt;
 		}
 	} else if (image.resource_class == ImageResourceClass::Storage) {
-		if (image.atomic && !NarrowImageAtomic(image)) {
+		if (image.atomic) {
 			if (image.numeric_class != Prospero::TextureNumericClass::Uint) {
 				return std::nullopt;
 			}

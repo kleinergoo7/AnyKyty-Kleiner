@@ -56,7 +56,7 @@ static void NoteLinkedDispatch(const ShaderModule& module, PipelineCache::Pipeli
 	pipeline.linked_dispatch_noted = true;
 	static const bool trace = [] {
 		const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0);
 	}();
 	if (trace) Log::WriteToConsoleAndLog(fmt::format("[kyty-variant] linked-dispatch shader={:016x} module={:016x}\n",
 	                                                 module.info.shader_hash, module.id));
@@ -151,19 +151,11 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
-	auto& cache = buffer.GetContext().GetTextureCache();
-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource   = program.info.buffers[i];
-		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-		if ((!resource.written || resource.read) && cache.IsMeta(descriptor.Base48())) {
-			return false;
-		}
-	}
-
 	if (program.info.has_bitwise_xor) {
 		return false;
 	}
-	bool clears = false;
+	auto& cache  = buffer.GetContext().GetTextureCache();
+	bool  clears = false;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		if (!program.info.buffers[i].written) {
 			continue;
@@ -174,14 +166,26 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		}
 		clears = true;
 	}
-	for (uint32_t i = 0; clears && i < program.info.buffers.size(); i++) {
+	if (!clears) {
+		return false;
+	}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+		const auto& resource = program.info.buffers[i];
+		if (!resource.written || resource.read) {
+			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
+			if (cache.IsMeta(descriptor.Base48())) {
+				return false;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		if (program.info.buffers[i].written) {
 			const auto descriptor =
 			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
 			(void)cache.ClearMeta({descriptor.Base48(), descriptor.GetSize()});
 		}
 	}
-	return clears;
+	return true;
 }
 
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,
@@ -669,7 +673,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		BindSharedMemory(m_context, input_info, bindings);
 		const uint64_t invocations_x = use_thread_dimensions ? 0u
 		    : uint64_t {input_info.threads_num[0]} * thread_group_x;
-		RebindBuffers(bindings, invocations_x);
+		const ShaderRecompiler::IR::BufferReachDispatch reach_dispatch {
+		    .groups  = {thread_group_x, thread_group_y, thread_group_z},
+		    .threads = {input_info.threads_num[0], input_info.threads_num[1], input_info.threads_num[2]}};
+		RebindBuffers(bindings, invocations_x, rt_pass == 0 || rt_pass >= 5 ? &reach_dispatch : nullptr);
 		m_context.GetOcclusionQueries().WriteForReaders();
 
 		const auto vk_buffer = buffer.Handle();

@@ -401,6 +401,11 @@ struct PipelineCache::ManifestState {
 	PrecompileMean                        module_time;
 	PrecompileMean                        pipeline_time;
 
+	std::condition_variable   workers_done;
+	size_t                    workers_active     = 0;
+	bool                      code_thread_active = false;
+	bool                      watcher_active     = false;
+	bool                      saver_active       = false;
 	std::vector<std::jthread> threads;
 	std::jthread              saver;
 
@@ -434,9 +439,42 @@ struct PipelineCache::ManifestState {
 	ManifestCompileQueue<DeferredCompile> compile_queue {
 	    ManifestAdmission::PlayingDriverJobsLimit() - ManifestAdmission::PromotedDriverJobs,
 	    ManifestAdmission::PromotedDriverJobs};
-	uint32_t                     deferred_compiles = 0;
-	uint32_t                     first_use_loads   = 0;
-	std::unordered_set<uint64_t> uncached_compute;
+	uint32_t                            deferred_compiles    = 0;
+	uint32_t                            first_use_loads      = 0;
+	std::unordered_set<uint64_t>        uncached_compute;
+	const std::deque<AsyncPipelineJob>* restore_jobs         = nullptr;
+	bool                                defer_before_lookups = false;
+	uint32_t                            active_lookups       = 0;
+
+	struct ScopedLookup {
+		ManifestState* state = nullptr;
+
+		explicit ScopedLookup(ManifestState& target, bool already_locked = false) : state(&target) {
+			if (already_locked) {
+				++state->active_lookups;
+			} else {
+				std::scoped_lock lock(state->mutex);
+				++state->active_lookups;
+			}
+		}
+
+		~ScopedLookup() {
+			if (state == nullptr) return;
+			std::scoped_lock lock(state->mutex);
+			if (state->active_lookups != 0 && --state->active_lookups == 0 && !state->compile_queue.Empty()) {
+				state->available.notify_all();
+			}
+		}
+
+		ScopedLookup(const ScopedLookup&)            = delete;
+		ScopedLookup& operator=(const ScopedLookup&) = delete;
+	};
+
+	[[nodiscard]] bool HasPendingLookups() const {
+		return defer_before_lookups &&
+		       ((restore_jobs != nullptr && !restore_jobs->empty()) || !large_compute.empty() ||
+		        !pipeline_jobs.empty() || active_lookups != 0);
+	}
 
 	struct TranslatingShape {
 		uint32_t                                     owner = 0;
@@ -465,7 +503,8 @@ struct PipelineCache::ManifestState {
 	}
 
 	[[nodiscard]] std::optional<size_t> NextBackgroundCompile() const {
-		return compile_queue.NextBackground();
+		if (!admission.Playing() && HasPendingLookups()) return std::nullopt;
+		return compile_queue.NextBackground(!admission.Playing());
 	}
 
 	std::optional<ManifestStartupWait> startup_wait;
@@ -584,7 +623,7 @@ struct PipelineCache::ManifestState {
 				admission.Withdraw(caller);
 				unpark();
 			}
-			if (deferred != nullptr && !urgent && admission.Playing()) {
+			if (deferred != nullptr && !urgent && (admission.Playing() || (driver && HasPendingLookups()))) {
 				*deferred = true;
 				leave();
 				return {};
@@ -1274,11 +1313,26 @@ void PipelineCache::StartManifestWorkers() {
 	if (prefer_translation) {
 		ManifestLog("Pipeline manifest: {} spare workers prefer ready module translations", workers - driver_workers);
 	}
-	for (size_t i = 0; i < workers; i++) {
-		state.threads.emplace_back([this, i, driver_workers, prefer_translation](const std::stop_token& stop) {
-			const bool allow_large = i < driver_workers;
-			ManifestWorker(stop, allow_large, prefer_translation && !allow_large);
-		});
+	{
+		std::scoped_lock lock(state.mutex);
+		for (size_t i = 0; i < workers; i++) {
+			state.threads.emplace_back([this, i, driver_workers, prefer_translation](const std::stop_token& stop) {
+				struct ActiveGuard {
+					ManifestState& state_ref;
+					~ActiveGuard() {
+						{
+							std::scoped_lock guard_lock(state_ref.mutex);
+							--state_ref.workers_active;
+						}
+						state_ref.workers_done.notify_all();
+					}
+				};
+				const ActiveGuard active_guard {*m_manifest};
+				const bool allow_large = i < driver_workers;
+				ManifestWorker(stop, allow_large, prefer_translation && !allow_large);
+			});
+			++state.workers_active;
+		}
 	}
 }
 
@@ -1411,80 +1465,13 @@ void PipelineCache::NoteStartupFirstUseLoad() {
 	++m_manifest->first_use_loads;
 }
 
-bool ManifestHasGenericForm(const ManifestModule& module) {
-	const auto stage = module.stage;
-	return !module.generic_graphics &&
-	       (stage == ShaderType::Vertex || stage == ShaderType::Pixel || stage == ShaderType::Mesh);
-}
-
-bool ManifestServedByGenericForm(const ManifestModule& module) {
-	return ManifestHasGenericForm(module) && !module.runtime_samplers && !module.runtime_buffers;
-}
-
-ManifestModule ManifestGenericForm(const ManifestModule& module) {
-	return {.stage            = module.stage,
-	        .code_hash        = module.code_hash,
-	        .back_hash        = module.back_hash,
-	        .user_data_count  = module.user_data_count,
-	        .push_data_cursor = ShaderRecompiler::IR::PushData::GraphicsStageCursor(module.stage),
-	        .generic_graphics = true,
-	        .input            = module.input};
-}
-
-void MergeLoadedManifest(PipelineManifest& all, std::unordered_map<uint64_t, uint32_t>& module_index,
-                         std::unordered_map<uint64_t, uint32_t>& pipeline_index, std::unordered_set<uint32_t>& mixed_float_modes,
-                         PipelineManifest& loaded, bool generic_forms, const std::function<void(ManifestModule&)>& host_input,
-                         std::vector<uint32_t>* exact_map, std::vector<uint32_t>* generic_map) {
-	const auto add_module = [&](ManifestModule&& module) {
-		const auto [found, inserted] =
-		    module_index.try_emplace(ManifestModuleIdentity(module, StaticKey(module)), static_cast<uint32_t>(all.modules.size()));
-		if (inserted) all.modules.push_back(std::move(module));
-		return found->second;
-	};
-	const auto add_pipeline = [&](const ManifestPipeline& pipeline) {
-		const auto [found, inserted] =
-		    pipeline_index.try_emplace(ManifestPipelineIdentity(pipeline), static_cast<uint32_t>(all.pipelines.size()));
-		if (inserted) {
-			all.pipelines.push_back(pipeline);
-		} else if (MergeFloatModes(all.pipelines[found->second].float_modes, pipeline.float_modes).mixed) {
-			mixed_float_modes.insert(found->second);
-		}
-	};
-	std::vector<uint32_t> indices(loaded.modules.size());
-	std::vector<uint32_t> generic_indices(loaded.modules.size(), ManifestPipeline::NoStage);
-	for (size_t i = 0; i < loaded.modules.size(); i++) {
-		auto& module = loaded.modules[i];
-		if (host_input) host_input(module);
-		if (generic_forms && ManifestHasGenericForm(module)) {
-			generic_indices[i] = add_module(ManifestGenericForm(module));
-		}
-		const bool generic = module.generic_graphics;
-		indices[i]         = add_module(std::move(module));
-		if (generic) generic_indices[i] = indices[i];
-	}
-	static_assert(ManifestNoStage == ManifestPipeline::NoStage);
-	for (auto& pipeline: loaded.pipelines) {
-		const auto projections = GenericStageProjections(pipeline.stages, indices, generic_indices);
-		for (auto& stage: pipeline.stages) {
-			if (stage != ManifestPipeline::NoStage) stage = indices[stage];
-		}
-		for (const auto& stages: projections) {
-			auto candidate        = pipeline;
-			candidate.stages      = stages;
-			candidate.from_assets = false;
-			add_pipeline(candidate);
-		}
-		add_pipeline(pipeline);
-	}
-	if (exact_map != nullptr) *exact_map = std::move(indices);
-	if (generic_map != nullptr) *generic_map = std::move(generic_indices);
-}
-
 void PipelineCache::OpenManifest() {
 	const bool warm   = Config::PipelineManifestEnabled();
 	const bool record = Config::PipelineManifestRecord() || warm;
 	const auto title  = PipelineCacheTitleId();
 	m_manifest.reset(new ManifestState());
+	m_manifest->restore_jobs         = &m_restore_jobs;
+	m_manifest->defer_before_lookups = !m_graphics.precache_rebuild_vulkan;
 	auto& state = *m_manifest;
 	const auto workers = ManifestWorkerCount();
 	state.admission.SetLimit(static_cast<uint32_t>(workers));
@@ -1627,20 +1614,35 @@ void PipelineCache::OpenManifest() {
 		state.record_path = folders.back() / name;
 		ManifestLog("Pipeline manifest: recording into {}",
 		            Common::PathToString(state.record_path));
-		state.saver = std::jthread([this](const std::stop_token& stop) {
+		{
+			std::scoped_lock lock(state.mutex);
+			state.saver_active = true;
+			state.saver = std::jthread([this](const std::stop_token& stop) {
+				struct ActiveGuard {
+					ManifestState& state_ref;
+					~ActiveGuard() {
+						{
+							std::scoped_lock guard_lock(state_ref.mutex);
+							state_ref.saver_active = false;
+						}
+						state_ref.workers_done.notify_all();
+					}
+				};
+				const ActiveGuard active_guard {*m_manifest};
 #if defined(__linux__)
-			pthread_setname_np(pthread_self(), "kytyManifestSav");
+				pthread_setname_np(pthread_self(), "kytyManifestSav");
 #endif
-			constexpr auto Period = std::chrono::seconds(30);
-			auto           next   = std::chrono::steady_clock::now() + Period;
-			while (!stop.stop_requested()) {
-				std::this_thread::sleep_for(std::chrono::milliseconds(250));
-				if (std::chrono::steady_clock::now() >= next) {
-					SaveManifestRecording();
-					next = std::chrono::steady_clock::now() + Period;
+				constexpr auto Period = std::chrono::seconds(30);
+				auto           next   = std::chrono::steady_clock::now() + Period;
+				while (!stop.stop_requested()) {
+					std::this_thread::sleep_for(std::chrono::milliseconds(250));
+					if (std::chrono::steady_clock::now() >= next) {
+						SaveManifestRecording();
+						next = std::chrono::steady_clock::now() + Period;
+					}
 				}
-			}
-		});
+			});
+		}
 	}
 	if (!warm) {
 		return;
@@ -1678,25 +1680,54 @@ void PipelineCache::OpenManifest() {
 	QueueStoredStageLibraries();
 #endif
 	StartManifestWorkers();
-	state.code_path   = folders.back() / (stem + ".code");
-	state.code_thread = std::jthread([this](const std::stop_token& stop) { CodeStoreThread(stop); });
-	state.watcher = std::jthread([this](const std::stop_token& stop) {
-		KYTY_PROFILER_THREAD("Thread_PipelineManifestShared");
-		Common::Thread::LowerCurrentPriority();
-		constexpr auto Period = std::chrono::seconds(15);
-		auto           next   = std::chrono::steady_clock::now() + Period;
-		while (!stop.stop_requested()) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			{
-				std::scoped_lock lock(m_manifest->mutex);
-				m_manifest->SampleAdmission(std::chrono::steady_clock::now());
+	state.code_path = folders.back() / (stem + ".code");
+	{
+		std::scoped_lock lock(state.mutex);
+		state.code_thread_active = true;
+		state.code_thread = std::jthread([this](const std::stop_token& stop) {
+			struct ActiveGuard {
+				ManifestState& state_ref;
+				~ActiveGuard() {
+					{
+						std::scoped_lock guard_lock(state_ref.mutex);
+						state_ref.code_thread_active = false;
+					}
+					state_ref.workers_done.notify_all();
+				}
+			};
+			const ActiveGuard active_guard {*m_manifest};
+			CodeStoreThread(stop);
+		});
+		state.watcher_active = true;
+		state.watcher = std::jthread([this](const std::stop_token& stop) {
+			struct ActiveGuard {
+				ManifestState& state_ref;
+				~ActiveGuard() {
+					{
+						std::scoped_lock guard_lock(state_ref.mutex);
+						state_ref.watcher_active = false;
+					}
+					state_ref.workers_done.notify_all();
+				}
+			};
+			const ActiveGuard active_guard {*m_manifest};
+			KYTY_PROFILER_THREAD("Thread_PipelineManifestShared");
+			Common::Thread::LowerCurrentPriority();
+			constexpr auto Period = std::chrono::seconds(15);
+			auto           next   = std::chrono::steady_clock::now() + Period;
+			while (!stop.stop_requested()) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(250));
+				{
+					std::scoped_lock lock(m_manifest->mutex);
+					m_manifest->SampleAdmission(std::chrono::steady_clock::now());
+				}
+				if (std::chrono::steady_clock::now() >= next) {
+					ReloadSharedManifest();
+					next = std::chrono::steady_clock::now() + Period;
+				}
 			}
-			if (std::chrono::steady_clock::now() >= next) {
-				ReloadSharedManifest();
-				next = std::chrono::steady_clock::now() + Period;
-			}
-		}
-	});
+		});
+	}
 	ShaderSetMapListener(OnShaderMapped, this);
 }
 
@@ -2021,6 +2052,39 @@ void PipelineCache::ReloadSharedManifest() {
 	if (AddManifestRecords(loaded) != std::pair<uint32_t, uint32_t> {0, 0}) {
 		ShaderSetMapListener(OnShaderMapped, this);
 	}
+}
+
+void PipelineCache::RequestStopManifest() {
+	if (m_manifest == nullptr) {
+		return;
+	}
+	auto& state = *m_manifest;
+	if (m_manifest_warm) {
+		ShaderSetMapListener(nullptr, nullptr);
+	}
+	{
+		std::scoped_lock lock(state.mutex);
+		if (state.watcher.joinable()) state.watcher.request_stop();
+		if (state.saver.joinable()) state.saver.request_stop();
+		if (state.code_thread.joinable()) state.code_thread.request_stop();
+		for (auto& thread: state.threads) {
+			thread.request_stop();
+		}
+	}
+	state.admission_changed.notify_all();
+	state.available.notify_all();
+	state.code_available.notify_all();
+}
+
+bool PipelineCache::WaitManifestUntil(std::chrono::steady_clock::time_point deadline) {
+	if (m_manifest == nullptr) {
+		return true;
+	}
+	auto& state = *m_manifest;
+	std::unique_lock lock(state.mutex);
+	return state.workers_done.wait_until(lock, deadline, [&] {
+		return state.workers_active == 0 && !state.code_thread_active && !state.watcher_active && !state.saver_active;
+	});
 }
 
 void PipelineCache::CloseManifest() {
@@ -4268,6 +4332,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 		std::optional<AsyncPipelineJob> restore;
 		std::optional<ManifestState::ComputeJob> compute;
 		std::optional<ManifestState::DeferredCompile> deferred;
+		std::optional<ManifestState::ScopedLookup>    lookup_guard;
 		bool                                     lower = false;
 #if defined(ANYPS5_KYTY)
 		SetPipelineWorkSource(PipelineWorkSource::Startup);
@@ -4324,6 +4389,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				    compile_job = state.NextBackgroundCompile();
 				    return compile_job.has_value();
 			    }) || stop.stop_requested() || state.admission_closed) {
+				if (stop.stop_requested()) return;
 				compile_job = state.compile_queue.Front();
 				if (!compile_job) return;
 			}
@@ -4350,6 +4416,9 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				if (!pipeline) state.TakeModuleCode(index, code, back_code);
 			}
 			state.running++;
+			if (!deferred && state.defer_before_lookups && (compute || restore || pipeline)) {
+				lookup_guard.emplace(state, true);
+			}
 			lower = !background && state.admission.Playing();
 		}
 #if defined(ANYPS5_KYTY)
@@ -4383,6 +4452,7 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			                    back_code ? std::span<const uint32_t>(*back_code)
 			                              : std::span<const uint32_t> {}, stop);
 		}
+		lookup_guard.reset();
 		{
 			std::scoped_lock lock(state.mutex);
 			state.running--;
@@ -4397,70 +4467,6 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 		}
 		ManifestProgress(false);
 	}
-}
-
-std::optional<ShaderRecompiler::ShaderSource> PrepareManifestShader(
-    const ManifestModule& record, std::span<const uint32_t> code,
-    const ShaderRecompiler::CompileOptions& options, std::string& refusal) {
-	auto source = ShaderRecompiler::PrepareShaderSource(code, options);
-	if (source.unsupported_call_pc != UINT32_MAX) {
-		refusal = fmt::format("unsupported_call_pc_{:x}", source.unsupported_call_pc);
-	} else if (source.calls.empty() != record.function_code.empty()) {
-		refusal = source.calls.empty() ? "function_code_without_calls" : fmt::format("calls_{}", source.calls.size());
-	} else if (!source.calls.empty() && !ShaderRecompiler::LinkShaderSource(source, record.function_code)) {
-		refusal = "function_code_does_not_fit";
-	} else {
-		return source;
-	}
-	return {};
-}
-
-static void NormalizeManifestRecipe(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
-                                    ShaderRecompiler::IR::ResourceSpecialization& specialization) {
-	if (record.stage != ShaderType::Compute || record.generic_graphics) return;
-	if (record.function_code.empty())
-		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, specialization);
-	else {
-		ShaderRecompiler::IR::ReadComputeMipCountsAtRunTime(plan, specialization);
-		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
-	}
-	ShaderRecompiler::IR::PadComputeSelections(plan, specialization);
-}
-
-bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,
-                                   const ShaderRecompiler::IR::ResourcePlan& plan,
-                                   ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                   std::string& refusal) {
-	if (record.generic_graphics) {
-		const char* shape_refusal = "shape";
-		if (ShaderRecompiler::IR::GenericGraphicsShape(plan, specialization, &shape_refusal)) return true;
-		refusal = shape_refusal;
-	} else {
-		if (ShaderRecompiler::IR::ResourceSpecializationFits(program, specialization)) {
-			NormalizeManifestRecipe(record, plan, specialization);
-			return true;
-		}
-		refusal = "specialization_does_not_fit";
-	}
-	return false;
-}
-
-void FinishManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
-                                  bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                  ShaderRecompiler::IR::ResourceSpecialization* addressed) {
-	if (runtime_stride) ShaderRecompiler::IR::ReadStridesAtRunTime(plan, specialization);
-	if (addressed != nullptr) *addressed = specialization;
-#if defined(ANYPS5_KYTY)
-	if (record.stage == ShaderType::Compute && !record.generic_graphics)
-		ShaderRecompiler::IR::ShareNullBufferVariants(plan, specialization, runtime_stride);
-#endif
-}
-
-void NormalizeManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
-                                     bool runtime_stride, ShaderRecompiler::IR::ResourceSpecialization& specialization,
-                                     ShaderRecompiler::IR::ResourceSpecialization* addressed) {
-	NormalizeManifestRecipe(record, plan, specialization);
-	FinishManifestSpecialization(record, plan, runtime_stride, specialization, addressed);
 }
 
 void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t> code,
@@ -4760,15 +4766,17 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		LockPrograms();
 		const bool linked = call_source != nullptr;
 		auto       entry  = m_program_cache.find(key);
-		if (entry == m_program_cache.end()) {
-			entry = m_program_cache.try_emplace(key, Program {.call_source   = std::move(call_source),
-			                                                  .resource_plan = std::move(*plan)}).first;
+		const bool created = entry == m_program_cache.end();
+		if (created) {
+			entry = m_program_cache.try_emplace(key, Program {.call_source = std::move(call_source)}).first;
+			entry->second.UseLinkedPlan(std::move(*plan));
 		}
 		auto& program = entry->second;
 		compiled      = FindCompiledModule(key, specialization, record.push_data_cursor, record.generic_graphics,
 		                                   record.function_code);
 		const bool same_kind = linked ? program.call_source != nullptr && !program.call_source->expand_calls
 		                              : program.call_source == nullptr;
+		if (!created && linked && same_kind) program.KeepLinkedPlan(record.function_code, std::move(*plan));
 		if (compiled != nullptr || program.skip_dispatch || !same_kind) {
 			DestroyModule(*module);
 			if (compiled == nullptr) refusal = same_kind ? "program_skipped" : "program_links_differently";
@@ -5186,8 +5194,11 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 			}
 #endif
 			vk::Result lookup_result = vk::Result::eSuccess;
-			cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
-			                                checkpoint_prediction ? &lookup_result : nullptr);
+			{
+				const ManifestState::ScopedLookup inner_lookup(state);
+				cache_hit = FindComputePipeline(m_graphics, pipeline, module, m_driver_cache,
+				                                checkpoint_prediction ? &lookup_result : nullptr);
+			}
 			if (cache_hit) return;
 			if (checkpoint_prediction && lookup_result == vk::Result::ePipelineCompileRequired) {
 				std::scoped_lock lock(state.mutex);
@@ -5206,7 +5217,8 @@ void PipelineCache::CreateManifestComputePipeline(const ShaderModule& module, bo
 		                                Deferrable(&deferred));
 		admitted = static_cast<bool>(ticket);
 		if (admitted) {
-			const auto mode = m_graphics.precache_rebuild_vulkan ? ComputePipelineCacheMode::Full : ComputePipelineCacheMode::KnownMiss;
+			const auto mode = m_graphics.precache_rebuild_vulkan || resumed ? ComputePipelineCacheMode::Full
+			                                                               : ComputePipelineCacheMode::KnownMiss;
 			CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache, mode);
 		}
 	}) && admitted;
@@ -5560,6 +5572,18 @@ void PipelineCache::RecordLayout(uint64_t key, const ShaderTessellationInputInfo
 		state.recorded.tessellation_layouts.emplace_back(key, layout);
 		state.dirty = true;
 	}
+}
+
+void PipelineCache::RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module) {
+	if (m_manifest == nullptr) {
+		return;
+	}
+	auto&            state = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	state.record_path = path;
+	state.recorded.modules.push_back(std::move(module));
+	++state.added_modules;
+	state.dirty = true;
 }
 
 void PipelineCache::SaveManifestRecording() {

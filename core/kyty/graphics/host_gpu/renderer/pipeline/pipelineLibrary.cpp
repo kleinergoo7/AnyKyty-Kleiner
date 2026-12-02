@@ -48,8 +48,6 @@ bool EnvironmentSwitch(const char* name) {
 	return value == nullptr || std::string_view(value) != "0";
 }
 
-std::atomic_bool g_dynamic_depth_clip = false;
-
 uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                 std::chrono::steady_clock::now() - started)
@@ -61,14 +59,6 @@ uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
 bool PipelineLibrariesWanted() {
 	static const bool wanted = EnvironmentSwitch("KYTY_PIPELINE_LIBRARIES");
 	return wanted;
-}
-
-void SetDynamicDepthClip(bool dynamic) {
-	g_dynamic_depth_clip.store(dynamic, std::memory_order_relaxed);
-}
-
-bool DynamicDepthClip() {
-	return g_dynamic_depth_clip.load(std::memory_order_relaxed);
 }
 
 const char*& PipelineRouteNote() {
@@ -123,11 +113,19 @@ struct PipelineLibraries::Library {
 };
 
 PipelineLibraries::PipelineLibraries(PipelineCache& cache): m_cache(cache), m_graphics(cache.m_graphics) {
-	for (uint32_t i = 0; i < LibraryWorkers; i++) {
-		m_workers.emplace_back([this] { Worker(); });
+	{
+		std::lock_guard lock(m_mutex);
+		for (uint32_t i = 0; i < LibraryWorkers; i++) {
+			m_workers.emplace_back([this] { Worker(); });
+			++m_workers_active;
+		}
 	}
-	for (uint32_t i = 0; i < OptimizedWorkers; i++) {
-		m_optimized_workers.emplace_back([this](const std::stop_token& stop) { OptimizedWorker(stop); });
+	{
+		std::lock_guard lock(m_optimized_mutex);
+		for (uint32_t i = 0; i < OptimizedWorkers; i++) {
+			m_optimized_workers.emplace_back([this](const std::stop_token& stop) { OptimizedWorker(stop); });
+			++m_optimized_active;
+		}
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-gpl] graphics pipeline libraries on: {} library threads, {} background threads for the "
@@ -152,19 +150,44 @@ PipelineLibraries::~PipelineLibraries() {
 	}
 }
 
-void PipelineLibraries::Stop() {
+void PipelineLibraries::RequestStop() {
 	{
 		std::lock_guard lock(m_mutex);
 		m_stopping = true;
 	}
 	m_available.notify_all();
-	m_workers.clear();
 	{
 		std::lock_guard lock(m_optimized_mutex);
 		m_optimized_stopping = true;
 		m_optimized_jobs.clear();
+		for (auto& thread: m_optimized_workers) {
+			thread.request_stop();
+		}
 	}
 	m_optimized_available.notify_all();
+}
+
+bool PipelineLibraries::StopUntil(std::chrono::steady_clock::time_point deadline) {
+	RequestStop();
+	{
+		std::unique_lock lock(m_mutex);
+		if (!m_workers_done.wait_until(lock, deadline, [this] { return m_workers_active == 0; })) {
+			return false;
+		}
+	}
+	{
+		std::unique_lock lock(m_optimized_mutex);
+		if (!m_optimized_done.wait_until(lock, deadline, [this] { return m_optimized_active == 0; })) {
+			return false;
+		}
+	}
+	Stop();
+	return true;
+}
+
+void PipelineLibraries::Stop() {
+	RequestStop();
+	m_workers.clear();
 	m_optimized_workers.clear();
 }
 
@@ -419,6 +442,17 @@ vk::Pipeline PipelineLibraries::Await(const std::shared_ptr<Library>& library) {
 }
 
 void PipelineLibraries::Worker() {
+	struct ActiveGuard {
+		PipelineLibraries& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard lock(owner.m_mutex);
+				--owner.m_workers_active;
+			}
+			owner.m_workers_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineLibrary");
 	PlaceBackgroundCompileThread(false);
 	for (;;) {
@@ -576,12 +610,16 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 		return compile;
 	}
 	BuiltGraphicsPipelineLibrary released;
+	const bool                   vram_pressure = m_graphics.CanReportMemoryUsage() && [&] {
+		const auto local = m_graphics.GetLocalMemoryUsage();
+		return local.target != 0 && local.usage > local.target;
+	}();
 	{
 		std::lock_guard lock(m_mutex);
 		if (!library->recorded || library->kept || library->linked) {
 			return true;
 		}
-		if (m_recorded_kept < RecordedKept) {
+		if (!vram_pressure && m_recorded_kept < RecordedKept) {
 			library->kept = true;
 			m_recorded_kept++;
 			return true;
@@ -743,6 +781,17 @@ void PipelineLibraries::QueueOptimized(const PipelineCache::Pipeline& linked, co
 }
 
 void PipelineLibraries::OptimizedWorker(const std::stop_token& stop) {
+	struct ActiveGuard {
+		PipelineLibraries& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard lock(owner.m_optimized_mutex);
+				--owner.m_optimized_active;
+			}
+			owner.m_optimized_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineOptimized");
 	PlaceBackgroundCompileThread(true);
 	for (;;) {

@@ -492,13 +492,14 @@ def summarize(meta, lines):
     def defect_programs(kind):
         return sorted({row["format"] for row in failures["causes"]
                        if row["kind"] == kind and row["cause"] != "detail-unavailable"})
-    compiles = {"background": 0, "driver_ms": 0.0, "words": 0}
+    compiles = {"background": 0, "driver_ms": 0.0, "words": 0, "translations": 0, "translate_ms": 0.0}
     game = {"submits": 0, "flips": 0, "flip_wait_ms": 0.0, "max_flips_behind": 0}
     memory = {}
     for line in frames:
-        for key in ("background", "words"):
+        for key in ("background", "words", "translations"):
             compiles[key] += line["compiles"].get(key, 0)
-        compiles["driver_ms"] += line["compiles"].get("driver_ms", 0.0)
+        for key in ("driver_ms", "translate_ms"):
+            compiles[key] += line["compiles"].get(key, 0.0)
         for key in ("submits", "flips", "flip_wait_ms"):
             game[key] += line["game"].get(key, 0)
         game["max_flips_behind"] = max(game["max_flips_behind"], line["game"].get("flips_behind", 0))
@@ -506,6 +507,7 @@ def summarize(meta, lines):
             if value is not None:
                 memory[f"max_{key}"] = max(memory.get(f"max_{key}", 0), value)
     compiles["driver_ms"] = round(compiles["driver_ms"], 3)
+    compiles["translate_ms"] = round(compiles["translate_ms"], 3)
     game["flip_wait_ms"] = round(game["flip_wait_ms"], 3)
     events["stall_ms"] = round(events["stall_ms"], 3)
     seconds = (max(line["t"] for line in lines) - min(line["t"] - line["wall_ms"] / 1000 for line in lines)) if lines else 0
@@ -691,6 +693,9 @@ def report(summary, drawer, run):
         out.append("rendering: unverified (no presented frames with all rendering-failure counters)")
     else:
         out.append("rendering: no skipped operations or null images observed; image correctness is not checked")
+    unbound = summary["totals"]["counts"].get("unbound_draws", 0)
+    if unbound:
+        out.append(f"{unbound} draws without a bound framebuffer or pixel shader (not failures: nothing to render)")
     wall = summary["wall_ms"]
     out.append(f"frame profile of {run}: {summary['frames']} frames in {summary['seconds']} s"
                f" ({summary['fps']} fps), {summary['partial_lines']} partial lines, {summary['dropped']} dropped")
@@ -730,12 +735,16 @@ def report(summary, drawer, run):
             listed = ", ".join(programs[:10]) + (f" and {len(programs) - 10} more" if len(programs) > 10 else "")
             out.append(f"DEFECT: {defects['count']} {what}"
                        + (f", programs {listed}" if programs else ", programs unavailable"))
+    compiles = summary["compiles"]
+    if compiles["translations"]:
+        out.append(f"DEFECT: {compiles['translations']} shader translations in the game ({compiles['translate_ms']} ms)")
     for failure in summary["failures"]["causes"]:
         out.append(f"  failure x{failure['count']}: {failure['kind']} | {failure['cause']} | {failure['format']}")
     out.append(f"blocking compiles {events['stalls']} ({events['stall_ms']} ms), "
                f"fallbacks {events['fallbacks']}; background compiles "
-               f"{summary['compiles']['background']} ({summary['compiles']['driver_ms']} ms driver, "
-               f"{summary['compiles']['words']} words)")
+               f"{compiles['background']} ({compiles['driver_ms']} ms driver, "
+               f"{compiles['words']} words); translations {compiles['translations']} "
+               f"({compiles['translate_ms']} ms)")
     game = summary["game"]
     out.append(f"game: {game['submits']} submits, {game['flips']} flips, waited {game['flip_wait_ms']} ms on flips, "
                f"at most {game['max_flips_behind']} flips behind")

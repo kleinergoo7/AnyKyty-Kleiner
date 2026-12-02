@@ -2,6 +2,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
+#include <array>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -17,19 +18,26 @@ void RemoveIdentities(Program& program) {
 		block->condition       = block->condition.Resolve();
 		block->indirect_target = block->indirect_target.Resolve();
 	}
-	bool has_identities = false;
+	std::vector<std::pair<Block*, Block::iterator>> to_erase;
+	std::vector<Inst*>                              dirty_sources;
 	for (auto* block: program.blocks) {
-		for (auto& inst: *block) {
-			if (inst.GetOpcode() != ValueOpcode::Identity) {
+		for (auto it = block->begin(); it != block->end(); ++it) {
+			if (it->GetOpcode() != ValueOpcode::Identity) {
 				continue;
 			}
-			has_identities = true;
-			if (inst.uses.empty()) {
+			to_erase.emplace_back(block, it);
+			if (auto* direct = it->Arg(0).TryInstruction();
+			    direct != nullptr && (direct->Parent() == nullptr || direct->GetOpcode() != ValueOpcode::Identity) &&
+			    direct->Definition(0) == 0u) {
+				direct->SetDefinition(0, 1u);
+				dirty_sources.push_back(direct);
+			}
+			if (it->uses.empty()) {
 				continue;
 			}
-			const auto replacement = inst.Arg(0).Resolve();
+			const auto replacement = it->Arg(0).Resolve();
 			auto*      target      = replacement.TryInstruction();
-			const auto old_uses    = std::exchange(inst.uses, {});
+			const auto old_uses    = std::exchange(it->uses, {});
 			for (const auto& use: old_uses) {
 				if (use.user->Parent() != nullptr && use.user->GetOpcode() == ValueOpcode::Identity) {
 					continue;
@@ -41,83 +49,109 @@ void RemoveIdentities(Program& program) {
 			}
 		}
 	}
-	if (!has_identities) {
+	if (to_erase.empty()) {
 		return;
 	}
 	const auto is_identity_use = [](const Use& use) {
 		return use.user->Parent() != nullptr && use.user->GetOpcode() == ValueOpcode::Identity;
 	};
-	for (auto* block: program.blocks) {
-		for (auto& inst: *block) {
-			if (inst.GetOpcode() != ValueOpcode::Identity && !inst.uses.empty()) {
-				std::erase_if(inst.uses, is_identity_use);
-			}
+	for (auto* src: dirty_sources) {
+		src->SetDefinition(0, 0u);
+		if (!src->uses.empty()) {
+			std::erase_if(src->uses, is_identity_use);
 		}
 	}
-	for (auto& inst: program.value_storage) {
-		if (!inst.uses.empty()) {
-			std::erase_if(inst.uses, is_identity_use);
-		}
-	}
-	for (auto* block: program.blocks) {
-		auto& instructions = block->Instructions();
-		for (auto& inst: instructions) {
-			if (inst.GetOpcode() == ValueOpcode::Identity) {
-				inst.DropArgs();
-			}
-		}
-		std::erase_if(instructions, [](const Inst& inst) {
-			return inst.GetOpcode() == ValueOpcode::Identity;
-		});
+	for (const auto& [block, it]: to_erase) {
+		it->DropArgs();
+		block->Instructions().erase(it);
 	}
 }
 
 void EliminateDeadCode(const BlockList& blocks) {
-	bool changed;
+	std::vector<Inst*>                              pending;
+	std::vector<std::pair<Block*, Block::iterator>> dead_iters;
+	std::vector<Inst*>                              dirty_live;
+	bool                                            changed;
 	do {
-		std::vector<Inst*> pending;
+		pending.clear();
+		dead_iters.clear();
+		dirty_live.clear();
+		size_t total_insts = 0;
+		size_t live_count  = 0;
 		for (auto* block: blocks) {
 			for (auto& inst: *block) {
-				inst.live = inst.MayHaveSideEffects() || std::ranges::any_of(inst.Uses(),
-				    [](const Use& use) { return use.user->Parent() == nullptr; });
-				if (inst.live) pending.push_back(&inst);
-			}
-		}
-		while (!pending.empty()) {
-			const auto* inst = pending.back();
-			pending.pop_back();
-			for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
-				auto* input = inst->Arg(arg).TryInstruction();
-				if (input != nullptr && input->Parent() != nullptr && !input->live) {
-					input->live = true;
-					pending.push_back(input);
+				++total_insts;
+				inst.live = inst.MayHaveSideEffects();
+				if (inst.live) {
+					++live_count;
+					pending.push_back(&inst);
 				}
 			}
 		}
-		const auto is_dead_use = [](const Use& use) {
-			return use.user->Parent() != nullptr && !use.user->live;
-		};
-		for (auto* block: blocks) {
-			for (auto& inst: *block) {
-				if (inst.live && !inst.uses.empty()) {
-					std::erase_if(inst.uses, is_dead_use);
-				}
-			}
-		}
-		for (auto* block: blocks) {
-			for (auto& inst: *block) {
-				if (inst.live) continue;
-				for (size_t arg = 0; arg < inst.NumArgs(); ++arg) {
-					auto* input = inst.Arg(arg).TryInstruction();
-					if (input != nullptr && input->Parent() == nullptr) {
-						inst.RemoveUse(input, arg);
+		const auto drain_pending = [&] {
+			while (!pending.empty()) {
+				const auto* inst = pending.back();
+				pending.pop_back();
+				for (size_t arg = 0; arg < inst->NumArgs(); ++arg) {
+					auto* input = inst->Arg(arg).TryInstruction();
+					if (input != nullptr && input->Parent() != nullptr && !input->live) {
+						input->live = true;
+						++live_count;
+						pending.push_back(input);
 					}
 				}
-				inst.DropArgs();
+			}
+		};
+		drain_pending();
+		if (live_count < total_insts) {
+			for (auto* block: blocks) {
+				for (auto it = block->begin(); it != block->end(); ++it) {
+					if (it->live) {
+						continue;
+					}
+					if (std::ranges::any_of(it->Uses(), [](const Use& use) { return use.user->Parent() == nullptr; })) {
+						it->live = true;
+						++live_count;
+						pending.push_back(&*it);
+					} else {
+						dead_iters.emplace_back(block, it);
+					}
+				}
+			}
+			if (!pending.empty()) {
+				drain_pending();
+				std::erase_if(dead_iters, [](const auto& item) { return item.second->live; });
 			}
 		}
-		for (auto* block: blocks)
-			std::erase_if(block->Instructions(), [](const Inst& inst) { return !inst.live; });
+		if (!dead_iters.empty()) {
+			const auto is_dead_use = [](const Use& use) {
+				return use.user->Parent() != nullptr && !use.user->live;
+			};
+			for (const auto& [block, it]: dead_iters) {
+				for (size_t arg = 0; arg < it->NumArgs(); ++arg) {
+					auto* input = it->Arg(arg).TryInstruction();
+					if (input == nullptr) {
+						continue;
+					}
+					if (input->Parent() == nullptr) {
+						it->RemoveUse(input, arg);
+					} else if (input->live && input->Definition(0) == 0u) {
+						input->SetDefinition(0, 1u);
+						dirty_live.push_back(input);
+					}
+				}
+			}
+			for (auto* input: dirty_live) {
+				input->SetDefinition(0, 0u);
+				if (!input->uses.empty()) {
+					std::erase_if(input->uses, is_dead_use);
+				}
+			}
+			for (const auto& [block, it]: dead_iters) {
+				it->DropArgs();
+				block->Instructions().erase(it);
+			}
+		}
 
 		changed = false;
 		for (auto* block: blocks) {
@@ -353,13 +387,113 @@ bool IsPredicatedPerLane(const Inst& inst) {
 	       AddressOpcodeInfoOf(op).access != AddressAccess::None;
 }
 
-struct Demand {
-	bool                     reached = false;
-	bool                     changed = false;
-	std::vector<const Inst*> conditions;
+struct ConditionSet {
+	static constexpr size_t InlineCapacity = 4;
+
+	size_t size() const { return total; }
+	bool   empty() const { return total == 0; }
+	void   clear() {
+		total = 0;
+		overflow.clear();
+	}
+
+	const Inst* const* begin() const {
+		return total <= InlineCapacity ? inline_items.data() : overflow.data();
+	}
+	const Inst* const* end() const { return begin() + total; }
+
+	void insert_sorted(const Inst* inst) {
+		if (total <= InlineCapacity) {
+			for (size_t i = 0; i < total; ++i) {
+				if (inline_items[i] == inst) return;
+				if (inline_items[i] > inst) {
+					if (total < InlineCapacity) {
+						for (size_t j = total; j > i; --j) {
+							inline_items[j] = inline_items[j - 1];
+						}
+						inline_items[i] = inst;
+						++total;
+						return;
+					}
+					spill_and_insert(i, inst);
+					return;
+				}
+			}
+			if (total < InlineCapacity) {
+				inline_items[total++] = inst;
+				return;
+			}
+			spill_and_insert(total, inst);
+			return;
+		}
+		const auto found = std::ranges::lower_bound(overflow, inst);
+		if (found == overflow.end() || *found != inst) {
+			overflow.insert(found, inst);
+			total = overflow.size();
+		}
+	}
+
+	bool contains(const Inst* inst) const {
+		const auto* b = begin();
+		const auto* e = end();
+		if (total <= InlineCapacity) {
+			for (size_t i = 0; i < total; ++i) {
+				if (b[i] == inst) return true;
+			}
+			return false;
+		}
+		return std::binary_search(b, e, inst);
+	}
+
+	bool intersect_with(const ConditionSet& other) {
+		if (total == 0) return false;
+		const auto before = total;
+		if (total <= InlineCapacity) {
+			size_t write = 0;
+			for (size_t i = 0; i < total; ++i) {
+				if (other.contains(inline_items[i])) {
+					inline_items[write++] = inline_items[i];
+				}
+			}
+			total = write;
+			return total != before;
+		}
+		std::erase_if(overflow, [&](const Inst* c) { return !other.contains(c); });
+		total = overflow.size();
+		if (total <= InlineCapacity) {
+			for (size_t i = 0; i < total; ++i) {
+				inline_items[i] = overflow[i];
+			}
+			overflow.clear();
+		}
+		return total != before;
+	}
+
+	bool includes(const ConditionSet& other) const {
+		return std::includes(begin(), end(), other.begin(), other.end());
+	}
+
+private:
+	void spill_and_insert(size_t pos, const Inst* inst) {
+		overflow.reserve(InlineCapacity + 4);
+		overflow.assign(inline_items.begin(), inline_items.begin() + pos);
+		overflow.push_back(inst);
+		overflow.insert(overflow.end(), inline_items.begin() + pos, inline_items.begin() + total);
+		total = overflow.size();
+	}
+
+	std::array<const Inst*, InlineCapacity> inline_items {};
+	std::vector<const Inst*>                overflow;
+	size_t                                  total = 0;
 };
 
-void AddConditions(Value condition, std::vector<const Inst*>& conditions) {
+struct Demand {
+	bool         reached = false;
+	bool         changed = false;
+	ConditionSet conditions;
+};
+
+void AddConditions(Value condition, ConditionSet& conditions) {
 	condition = condition.Resolve();
 	if (condition.IsImmediate()) {
 		return;
@@ -373,37 +507,86 @@ void AddConditions(Value condition, std::vector<const Inst*>& conditions) {
 		AddConditions(inst->Arg(1), conditions);
 		return;
 	}
-	if (const auto found = std::ranges::lower_bound(conditions, inst);
-	    found == conditions.end() || *found != inst) {
-		conditions.insert(found, inst);
-	}
+	conditions.insert_sorted(inst);
+}
+
+bool IsSelectOpcode(ValueOpcode op) {
+	return op == ValueOpcode::SelectU1 || op == ValueOpcode::SelectU32 ||
+	       op == ValueOpcode::SelectF32 || op == ValueOpcode::SelectF64;
 }
 
 }
 
 uint32_t EliminateMaskedSelects(const BlockList& blocks) {
-	std::unordered_map<const Inst*, Demand> demands;
-	const auto meet = [&](Value value, const std::vector<const Inst*>& conditions) {
+	bool has_select = false;
+	for (auto* block: blocks) {
+		for (const auto& inst: *block) {
+			if (IsSelectOpcode(inst.GetOpcode())) {
+				has_select = true;
+				break;
+			}
+		}
+		if (has_select) {
+			break;
+		}
+	}
+	if (!has_select) {
+		return 0;
+	}
+	struct PassIndexReset {
+		const BlockList& blocks;
+		~PassIndexReset() {
+			for (auto* block: blocks) {
+				for (auto& inst: *block) {
+					inst.SetDefinition(0, 0u);
+				}
+			}
+		}
+	};
+	size_t inst_count = 0;
+	for (auto* block: blocks) {
+		for (auto& inst: *block) {
+			inst.SetDefinition(0, static_cast<uint32_t>(++inst_count));
+		}
+	}
+	const PassIndexReset                    reset {blocks};
+	std::vector<Demand>                     demands(inst_count);
+	std::vector<uint8_t>                    is_external(inst_count, 0u);
+	std::unordered_map<const Inst*, Demand> external_demands;
+	for (size_t idx = 0; auto* block: blocks) {
+		for (const auto& inst: *block) {
+			if (std::ranges::any_of(inst.Uses(), [](const Use& use) { return use.user->Parent() == nullptr; })) {
+				is_external[idx] = 1u;
+			}
+			++idx;
+		}
+	}
+	const auto demand_for = [&](const Inst* inst) -> Demand& {
+		const auto slot = inst->Definition(0);
+		if (slot != 0u && slot <= demands.size()) {
+			return demands[slot - 1u];
+		}
+		return external_demands[inst];
+	};
+	const auto meet = [&](Value value, const ConditionSet& conditions) {
 		value = value.Resolve();
 		const auto* inst = value.IsImmediate() ? nullptr : value.TryInstruction();
 		if (inst == nullptr) {
 			return false;
 		}
-		auto& demand = demands[inst];
+		auto& demand = demand_for(inst);
 		if (!demand.reached) {
 			demand = {true, true, conditions};
 			return true;
 		}
-		const auto before = demand.conditions.size();
-		std::erase_if(demand.conditions, [&](const Inst* condition) {
-			return !std::ranges::binary_search(conditions, condition);
-		});
-		const bool changed = demand.conditions.size() != before;
+		const bool changed = demand.conditions.intersect_with(conditions);
 		demand.changed |= changed;
 		return changed;
 	};
-	const std::vector<const Inst*> every_lane;
-	uint32_t                       replaced = 0;
+	const ConditionSet every_lane;
+	ConditionSet       scratch;
+	ConditionSet       scratch_chosen;
+	uint32_t           replaced = 0;
 	for (bool changed = true, first = true; changed; first = false) {
 		changed = false;
 		for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
@@ -412,36 +595,34 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 			}
 			auto& instructions = (*block)->Instructions();
 			for (auto inst = instructions.rbegin(); inst != instructions.rend(); ++inst) {
-				const auto op = inst->GetOpcode();
-				const bool external = std::ranges::any_of(inst->Uses(), [](const Use& use) {
-					return use.user->Parent() == nullptr;
-				});
+				const auto op       = inst->GetOpcode();
+				const auto slot     = inst->Definition(0);
+				const bool external = slot != 0u && slot <= is_external.size() && is_external[slot - 1u] != 0u;
 				if (IsLaneLocal(op) && !external) {
-					const auto found = demands.find(&*inst);
-					if (found == demands.end() || !found->second.changed) {
+					auto& entry = demand_for(&*inst);
+					if (!entry.reached || !entry.changed) {
 						continue;
 					}
-					found->second.changed = false;
-					const auto conditions = found->second.conditions;
-					const bool select = op == ValueOpcode::SelectU1 || op == ValueOpcode::SelectU32 ||
-					                    op == ValueOpcode::SelectF32 || op == ValueOpcode::SelectF64;
+					entry.changed = false;
+					scratch       = entry.conditions;
+					const bool select = IsSelectOpcode(op);
 					for (size_t arg = 0; arg < inst->NumArgs(); arg++) {
 						if (select && arg == 1) {
-							auto chosen = conditions;
-							AddConditions(inst->Arg(0), chosen);
-							changed |= meet(inst->Arg(arg), chosen);
+							scratch_chosen = scratch;
+							AddConditions(inst->Arg(0), scratch_chosen);
+							changed |= meet(inst->Arg(arg), scratch_chosen);
 						} else {
-							changed |= meet(inst->Arg(arg), conditions);
+							changed |= meet(inst->Arg(arg), scratch);
 						}
 					}
 				} else if (!first) {
 					continue;
 				} else if (IsPredicatedPerLane(*inst) && !external) {
 					const auto predicate = inst->Arg(inst->NumArgs() - 1);
-					std::vector<const Inst*> active;
-					AddConditions(predicate, active);
+					scratch.clear();
+					AddConditions(predicate, scratch);
 					for (size_t arg = 0; arg + 1 < inst->NumArgs(); arg++) {
-						changed |= meet(inst->Arg(arg), active);
+						changed |= meet(inst->Arg(arg), scratch);
 					}
 					changed |= meet(predicate, every_lane);
 				} else {
@@ -454,21 +635,20 @@ uint32_t EliminateMaskedSelects(const BlockList& blocks) {
 	}
 	for (auto* block: blocks) {
 		for (auto& inst: *block) {
-			const auto op = inst.GetOpcode();
-			if (op != ValueOpcode::SelectU1 && op != ValueOpcode::SelectU32 &&
-			    op != ValueOpcode::SelectF32 && op != ValueOpcode::SelectF64) {
+			if (!IsSelectOpcode(inst.GetOpcode())) {
 				continue;
 			}
-			const auto found = demands.find(&inst);
-			if (found == demands.end() || !found->second.reached ||
-			    std::ranges::any_of(inst.Uses(), [](const Use& use) {
-				    return use.user->Parent() == nullptr;
-			    })) {
+			const auto slot = inst.Definition(0);
+			if (slot != 0u && slot <= is_external.size() && is_external[slot - 1u] != 0u) {
 				continue;
 			}
-			std::vector<const Inst*> selected;
-			AddConditions(inst.Arg(0), selected);
-			if (!selected.empty() && std::ranges::includes(found->second.conditions, selected)) {
+			const auto& entry = demand_for(&inst);
+			if (!entry.reached) {
+				continue;
+			}
+			scratch.clear();
+			AddConditions(inst.Arg(0), scratch);
+			if (!scratch.empty() && entry.conditions.includes(scratch)) {
 				inst.ReplaceUsesWith(inst.Arg(1).Resolve());
 				replaced++;
 			}

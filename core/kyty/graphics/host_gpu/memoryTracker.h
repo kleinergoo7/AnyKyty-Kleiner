@@ -6,8 +6,10 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/trackerTrace.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -29,24 +31,26 @@ public:
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
-		if (size == 0 || size > TRACKER_ADDRESS_SIZE || vaddr > TRACKER_ADDRESS_SIZE - size) {
-			return true;
-		}
-		const auto last = (vaddr + size - 1) / TRACKER_REGION_SIZE;
-		for (auto index = vaddr / TRACKER_REGION_SIZE; index <= last && index < REGION_COUNT;
-		     index++) {
-			const auto* manager = m_regions[index].load(std::memory_order_acquire);
-			if (manager != nullptr && manager->HasGpuDirty()) {
-				return true;
+		TrackerTrace::Call trace(TrackerTrace::Op::MayBeGpuModified, vaddr, size);
+		const bool result = [&] {
+			if (size == 0 || size > TRACKER_ADDRESS_SIZE || vaddr > TRACKER_ADDRESS_SIZE - size) return true;
+			const auto last = (vaddr + size - 1) / TRACKER_REGION_SIZE;
+			for (auto index = vaddr / TRACKER_REGION_SIZE; index <= last && index < REGION_COUNT; index++) {
+				const auto* manager = m_regions[index].load(std::memory_order_acquire);
+				if (manager != nullptr && manager->HasGpuDirty()) return true;
 			}
-		}
-		return false;
+			return false;
+		}();
+		trace.Result(result);
+		return result;
 	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	void               HandOverGpuToCpu(uint64_t gpu_vaddr, uint64_t gpu_size, uint64_t cpu_vaddr, uint64_t cpu_size);
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
+		TrackerTrace::Call trace(TrackerTrace::Op::InvalidateRegion, vaddr, size);
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			const bool should_flush = [&] {
 				Common::ScopedLock lock(manager->lock);
@@ -57,6 +61,8 @@ public:
 				return false;
 			}();
 			if (should_flush) {
+				trace.Add(TrackerTrace::Ev::Flush, manager->CpuAddress() + offset, bytes);
+				const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Flush);
 				on_flush();
 			}
 		});
@@ -74,9 +80,15 @@ public:
 	template <bool clear, typename Func>
 	void ForEachDownloadRange(uint64_t vaddr, uint64_t size, Func&& func) {
 		static_assert(std::is_nothrow_invocable_v<Func&, uint64_t, uint64_t>);
+		TrackerTrace::Call trace(TrackerTrace::Op::ForEachDownloadRange, vaddr, size, clear);
+		const auto traced = [&](uint64_t address, uint64_t bytes) noexcept {
+			trace.Add(TrackerTrace::Ev::Range, address, bytes);
+			const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Range);
+			func(address, bytes);
+		};
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			Common::ScopedLock lock(manager->lock);
-			manager->ForEachModifiedRange<DirtySource::Gpu, false>(offset, bytes, func);
+			manager->ForEachModifiedRange<DirtySource::Gpu, false>(offset, bytes, traced);
 			if constexpr (clear) {
 				manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
 			}
@@ -84,14 +96,18 @@ public:
 	}
 
 	[[nodiscard]] uint32_t RegionKeptSync(uint64_t index) const {
+		TrackerTrace::Call trace(TrackerTrace::Op::RegionKeptSync, index);
 		if (index >= REGION_COUNT) {
 			EXIT("invalid memory tracker region\n");
 		}
 		const auto* manager = m_regions[index].load(std::memory_order_acquire);
-		return manager != nullptr ? manager->KeptSync() : 0;
+		const auto result = manager != nullptr ? manager->KeptSync() : 0;
+		trace.Result(result);
+		return result;
 	}
 
 	void NoteGuestWriteFault(uint64_t vaddr) {
+		TrackerTrace::Call trace(TrackerTrace::Op::NoteGuestWriteFault, vaddr);
 		const auto index = vaddr / TRACKER_REGION_SIZE;
 		if (index >= REGION_COUNT) {
 			return;
@@ -103,129 +119,207 @@ public:
 	}
 
 	[[nodiscard]] RegionManager::WriteBlockProbe OpenWriteBlock(uint64_t vaddr, uint64_t block_size, bool open_block) {
+		TrackerTrace::Call trace(TrackerTrace::Op::OpenWriteBlock, vaddr, block_size, open_block);
 		const auto index = vaddr / TRACKER_REGION_SIZE;
 		if (index >= REGION_COUNT) {
+			trace.Result(0, false, false);
 			return {};
 		}
 		auto* manager = m_regions[index].load(std::memory_order_acquire);
 		if (manager == nullptr) {
+			trace.Result(0, false, false);
 			return {};
 		}
 		Common::ScopedLock lock(manager->lock);
-		return manager->OpenWriteBlock(vaddr % TRACKER_REGION_SIZE, block_size, open_block);
+		const auto probe = manager->OpenWriteBlock(vaddr % TRACKER_REGION_SIZE, block_size, open_block);
+		trace.Result(probe.opened, probe.gpu, probe.tracked);
+		return probe;
 	}
 
 	[[nodiscard]] RegionManager::WriteFaultProbe FaultWrite(uint64_t vaddr, uint64_t block_size, bool open_block,
 	                                                        uint64_t mark_size) {
+		TrackerTrace::Call trace(TrackerTrace::Op::FaultWrite, vaddr, block_size, open_block, mark_size);
 		const auto index = vaddr / TRACKER_REGION_SIZE;
 		if (index >= REGION_COUNT) {
+			trace.Result(0, false, false, false);
 			return {};
 		}
 		auto* manager = m_regions[index].load(std::memory_order_acquire);
 		if (manager == nullptr) {
+			trace.Result(0, false, false, true);
 			return {.done = true};
 		}
 		Common::ScopedLock lock(manager->lock);
-		return manager->FaultWrite(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size);
+		const auto probe = manager->FaultWrite(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size);
+		trace.Result(probe.opened, probe.gpu, probe.tracked, probe.done);
+		return probe;
 	}
 
 	[[nodiscard]] bool WriteFaultFindsOpen(uint64_t vaddr, uint64_t block_size, bool open_block, uint64_t mark_size,
 	                                       bool* gpu) {
+		TrackerTrace::Call trace(TrackerTrace::Op::WriteFaultFindsOpen, vaddr, block_size, open_block, mark_size);
 		*gpu             = false;
 		const auto index = vaddr / TRACKER_REGION_SIZE;
 		if (index >= REGION_COUNT) {
+			trace.Result(false, *gpu);
 			return false;
 		}
 		auto* manager = m_regions[index].load(std::memory_order_acquire);
 		if (manager == nullptr) {
+			trace.Result(true, *gpu);
 			return true;
 		}
 		if (!manager->WriteFaultFindsOpen(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size, gpu)) {
+			trace.Result(false, *gpu);
 			return false;
 		}
 		manager->NoteCpuWriteOnOpenPage(vaddr % TRACKER_REGION_SIZE, block_size, open_block, mark_size);
+		trace.Result(true, *gpu);
 		return true;
 	}
 
 	[[nodiscard]] bool EverGpuWritten(uint64_t vaddr, uint64_t size) const {
-		if (size == 0 || !GuestRange {vaddr, size}.Valid()) {
+		TrackerTrace::Call trace(TrackerTrace::Op::EverGpuWritten, vaddr, size);
+		const bool result = [&] {
+			if (size == 0 || !GuestRange {vaddr, size}.Valid()) return false;
+			for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size; ++index) {
+				const auto* manager = m_regions[index].load(std::memory_order_acquire);
+				if (manager == nullptr) continue;
+				const auto begin = std::max(vaddr, index * TRACKER_REGION_SIZE);
+				const auto end   = std::min(vaddr + size, (index + 1) * TRACKER_REGION_SIZE);
+				if (manager->EverGpuWritten(begin - index * TRACKER_REGION_SIZE, end - begin)) return true;
+			}
 			return false;
+		}();
+		trace.Result(result);
+		return result;
+	}
+
+	[[nodiscard]] uint64_t CleanGpuPrefix(uint64_t vaddr, uint64_t size) const {
+		if (size == 0 || !GuestRange {vaddr, size}.Valid()) {
+			return 0;
 		}
+		uint64_t clean = 0;
 		for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size; ++index) {
+			const auto  begin   = std::max(vaddr, index * TRACKER_REGION_SIZE);
+			const auto  end     = std::min(vaddr + size, (index + 1) * TRACKER_REGION_SIZE);
+			const auto  bytes   = end - begin;
 			const auto* manager = m_regions[index].load(std::memory_order_acquire);
 			if (manager == nullptr) {
+				clean += bytes;
 				continue;
 			}
-			const auto begin = std::max(vaddr, index * TRACKER_REGION_SIZE);
-			const auto end   = std::min(vaddr + size, (index + 1) * TRACKER_REGION_SIZE);
-			if (manager->EverGpuWritten(begin - index * TRACKER_REGION_SIZE, end - begin)) {
-				return true;
+			const auto prefix = manager->CleanGpuPrefixUnlocked(begin - index * TRACKER_REGION_SIZE, bytes);
+			clean += prefix;
+			if (prefix < bytes) {
+				break;
 			}
 		}
-		return false;
+		return clean;
 	}
 
 	[[nodiscard]] bool TouchesCommandMemory(uint64_t vaddr, uint64_t size) const noexcept {
-		if (size == 0) {
-			return false;
-		}
-		for (auto block = vaddr & ~(CommandBlocks::BlockSize - 1); block < vaddr + size; block += CommandBlocks::BlockSize) {
-			if (m_command_blocks.Contains(block) || m_segment_blocks.Contains(block)) {
-				return true;
+		TrackerTrace::Call trace(TrackerTrace::Op::TouchesCommandMemory, vaddr, size);
+		const bool result = [&] {
+			if (size == 0) return false;
+			for (auto block = vaddr & ~(CommandBlocks::BlockSize - 1); block < vaddr + size; block += CommandBlocks::BlockSize) {
+				if (m_command_blocks.Contains(block) || m_segment_blocks.Contains(block)) return true;
 			}
-		}
-		return false;
+			return false;
+		}();
+		trace.Result(result);
+		return result;
 	}
 
-	void MarkCommandBlocks(uint64_t vaddr, uint64_t size) { m_command_blocks.Mark(vaddr, size); }
-	void MarkSegmentBlocks(uint64_t vaddr, uint64_t size) { m_segment_blocks.Mark(vaddr, size); }
+	void MarkCommandBlocks(uint64_t vaddr, uint64_t size) {
+		TrackerTrace::Call trace(TrackerTrace::Op::MarkCommandBlocks, vaddr, size);
+		m_command_blocks.Mark(vaddr, size);
+	}
+	void MarkSegmentBlocks(uint64_t vaddr, uint64_t size) {
+		TrackerTrace::Call trace(TrackerTrace::Op::MarkSegmentBlocks, vaddr, size);
+		m_segment_blocks.Mark(vaddr, size);
+	}
 	void ForgetCommandBlocks(uint64_t vaddr, uint64_t size) {
+		TrackerTrace::Call trace(TrackerTrace::Op::ForgetCommandBlocks, vaddr, size);
 		m_command_blocks.Forget(vaddr, size);
 		m_segment_blocks.Forget(vaddr, size);
 	}
-	[[nodiscard]] bool IsCommandBlock(uint64_t vaddr) const noexcept { return m_command_blocks.Contains(vaddr); }
-	[[nodiscard]] bool IsSegmentBlock(uint64_t vaddr) const noexcept { return m_segment_blocks.Contains(vaddr); }
+	[[nodiscard]] bool IsCommandBlock(uint64_t vaddr) const noexcept {
+		TrackerTrace::Call trace(TrackerTrace::Op::IsCommandBlock, vaddr);
+		const bool result = m_command_blocks.Contains(vaddr);
+		trace.Result(result);
+		return result;
+	}
+	[[nodiscard]] bool IsSegmentBlock(uint64_t vaddr) const noexcept {
+		TrackerTrace::Call trace(TrackerTrace::Op::IsSegmentBlock, vaddr);
+		const bool result = m_segment_blocks.Contains(vaddr);
+		trace.Result(result);
+		return result;
+	}
 
 	[[nodiscard]] bool TakeKeptPages() {
-		return m_kept_pages.exchange(false, std::memory_order_relaxed);
+		TrackerTrace::Call trace(TrackerTrace::Op::TakeKeptPages);
+		const bool result = m_kept_pages.exchange(false, std::memory_order_relaxed);
+		trace.Result(result);
+		return result;
 	}
 
 	[[nodiscard]] uint64_t RegionCpuDirtyEpoch(uint64_t index) const {
+		TrackerTrace::Call trace(TrackerTrace::Op::RegionCpuDirtyEpoch, index);
 		if (index >= REGION_COUNT) {
 			EXIT("invalid memory tracker region\n");
 		}
 		const auto* manager = m_regions[index].load(std::memory_order_acquire);
-		return manager != nullptr ? manager->RegionCpuDirtyEpoch() : 0;
+		const auto result = manager != nullptr ? manager->RegionCpuDirtyEpoch() : 0;
+		trace.Result(result);
+		return result;
 	}
 
 	[[nodiscard]] uint64_t CpuModificationEpoch(uint64_t vaddr, uint64_t size) const {
+		TrackerTrace::Call trace(TrackerTrace::Op::CpuModificationEpoch, vaddr, size);
 		if (size == 0 || !GuestRange {vaddr, size}.Valid() ||
 		    vaddr / TRACKER_REGION_SIZE != (vaddr + size - 1) / TRACKER_REGION_SIZE)
+		{
+			trace.Result(0);
 			return 0;
+		}
 		const auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
-		return manager == nullptr ? 0 : manager->CpuModificationEpoch();
+		const auto result = manager == nullptr ? 0 : manager->CpuModificationEpoch();
+		trace.Result(result);
+		return result;
 	}
 	[[nodiscard]] bool DeferredProtectionPending(uint64_t vaddr) const {
-		if (!GuestRange {vaddr, 1}.Valid()) return false;
+		TrackerTrace::Call trace(TrackerTrace::Op::DeferredProtectionPending, vaddr);
+		if (!GuestRange {vaddr, 1}.Valid()) {
+			trace.Result(false);
+			return false;
+		}
 		const auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
-		return manager != nullptr && manager->DeferredProtectionPending();
+		const bool result = manager != nullptr && manager->DeferredProtectionPending();
+		trace.Result(result);
+		return result;
 	}
 	void NoteHostWrite(uint64_t vaddr, uint64_t size) {
+		TrackerTrace::Call trace(TrackerTrace::Op::NoteHostWrite, vaddr, size);
 		if (size == 0 || !GuestRange {vaddr, size}.Valid()) return;
 		for (auto index = vaddr / TRACKER_REGION_SIZE; index * TRACKER_REGION_SIZE < vaddr + size; ++index)
 			if (auto* manager = m_regions[index].load(std::memory_order_acquire); manager != nullptr) manager->NoteHostWrite();
 	}
 
 	[[nodiscard]] uint64_t RegionGpuCleanEpoch(uint64_t index) const {
+		TrackerTrace::Call trace(TrackerTrace::Op::RegionGpuCleanEpoch, index);
 		if (index >= REGION_COUNT) {
 			EXIT("invalid memory tracker region\n");
 		}
 		const auto* manager = m_regions[index].load(std::memory_order_acquire);
-		return manager != nullptr ? manager->RegionGpuCleanEpoch() : 0;
+		const auto result = manager != nullptr ? manager->RegionGpuCleanEpoch() : 0;
+		trace.Result(result);
+		return result;
 	}
 
 	template <typename Func>
 	void ForEachCpuDirtySpan(uint64_t vaddr, uint64_t size, uint64_t max_gap, Func&& func) {
+		TrackerTrace::Call trace(TrackerTrace::Op::ForEachCpuDirtySpan, vaddr, size, max_gap);
 		ValidateRange(vaddr, size);
 		const auto                                  end = vaddr + size;
 		std::vector<std::pair<uint64_t, uint64_t>> spans;
@@ -259,11 +353,27 @@ public:
 			    [&](uint64_t address, uint64_t bytes) { add(address, address + bytes); });
 		}
 		for (const auto& [begin, finish]: spans) {
+			trace.Add(TrackerTrace::Ev::Range, begin, finish - begin);
+			const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Range);
 			func(begin, finish - begin);
 		}
 	}
 
 	bool CopyRegionCpuDirty(uint64_t index, RegionBits& pages) {
+		TrackerTrace::Call trace(TrackerTrace::Op::CopyRegionCpuDirty, index);
+		const bool result = CopyRegionCpuDirtyUntraced(index, pages);
+		trace.Result(result);
+		if (trace.Active() && result) {
+			std::array<uint64_t, TRACKER_REGION_PAGES / 64> words{};
+			for (size_t page = 0; page < TRACKER_REGION_PAGES; page++) {
+				words[page / 64] |= static_cast<uint64_t>(pages.Get(page)) << (page % 64);
+			}
+			TrackerTrace::Event(TrackerTrace::Ev::Bits, words.data(), words.size());
+		}
+		return result;
+	}
+
+	bool CopyRegionCpuDirtyUntraced(uint64_t index, RegionBits& pages) {
 		if (index >= REGION_COUNT) {
 			EXIT("invalid memory tracker region\n");
 		}
@@ -281,6 +391,7 @@ public:
 
 	template <typename Func>
 	void ConsumeCpuWrites(CpuWriteConsumer consumer, uint64_t vaddr, uint64_t size, Func&& func) {
+		TrackerTrace::Call trace(TrackerTrace::Op::ConsumeCpuWrites, static_cast<uint32_t>(consumer), vaddr, size);
 		std::vector<std::pair<uint64_t, uint64_t>> runs;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			Common::ScopedLock lock(manager->lock);
@@ -299,12 +410,15 @@ public:
 			const auto begin  = std::max(address, vaddr);
 			const auto finish = std::min(address + length, end);
 			if (begin < finish) {
+				trace.Add(TrackerTrace::Ev::Range, begin, finish - begin);
+				const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Range);
 				func(begin, finish - begin);
 			}
 		}
 	}
 
 	void MarkRegionAsCpuModifiedUnlessGpuDirty(uint64_t vaddr, uint64_t size) noexcept {
+		TrackerTrace::Call trace(TrackerTrace::Op::MarkRegionAsCpuModifiedUnlessGpuDirty, vaddr, size);
 		Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			Common::ScopedLock lock(manager->lock);
 			manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes);
@@ -312,7 +426,31 @@ public:
 	}
 
 	template <typename Func>
+	void MarkRegionAsCpuModifiedUnlessGpuDirty(uint64_t vaddr, uint64_t size, Func&& gpu_dirty) {
+		std::vector<std::pair<uint64_t, uint64_t>> runs;
+		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			Common::ScopedLock lock(manager->lock);
+			manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes, [&](uint64_t address, uint64_t length) {
+				if (!runs.empty() && runs.back().first + runs.back().second == address) {
+					runs.back().second += length;
+				} else {
+					runs.emplace_back(address, length);
+				}
+			});
+		});
+		const auto end = vaddr + size;
+		for (const auto& [address, length]: runs) {
+			const auto begin  = std::max(address, vaddr);
+			const auto finish = std::min(address + length, end);
+			if (begin < finish) {
+				gpu_dirty(begin, finish - begin);
+			}
+		}
+	}
+
+	template <typename Func>
 	void MarkRegionAsGpuModifiedUnlessCpuDirty(uint64_t vaddr, uint64_t size, Func&& func) {
+		TrackerTrace::Call trace(TrackerTrace::Op::MarkRegionAsGpuModifiedUnlessCpuDirty, vaddr, size);
 		std::vector<std::pair<uint64_t, uint64_t>> runs;
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			Common::ScopedLock lock(manager->lock);
@@ -321,6 +459,8 @@ public:
 			    [&](uint64_t address, uint64_t length) { runs.emplace_back(address, length); });
 		});
 		for (const auto& [address, length]: runs) {
+			trace.Add(TrackerTrace::Ev::Range, address, length);
+			const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Range);
 			func(address, length);
 		}
 	}
@@ -330,12 +470,19 @@ public:
 	                        UploadFunc&& upload_func, uint32_t device_sync = 0) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
+		const bool defer = !is_written && DeferProtections();
+		TrackerTrace::Call trace(TrackerTrace::Op::ForEachUploadRange, vaddr, size, is_written, device_sync, defer);
+		const auto traced_range = [&](uint64_t address, uint64_t bytes) noexcept {
+			trace.Add(TrackerTrace::Ev::Range, address, bytes);
+			const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Range);
+			range_func(address, bytes);
+		};
+		const auto traced_upload = [&]() noexcept { TracedUpload(trace, upload_func); };
 		if (is_written) {
 			s_written_uploads.fetch_add(1, std::memory_order_relaxed);
-			UploadWritten(vaddr, size, range_func, upload_func);
+			UploadWritten(vaddr, size, traced_range, traced_upload);
 			return;
 		}
-		const bool defer = DeferProtections();
 		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			if (!manager->IsModifiedUnlocked<DirtySource::Cpu>(offset, bytes)) {
 				return;
@@ -346,7 +493,7 @@ public:
 				DeferScope deferred(defer, manager);
 				if (manager->ConsumeCpuDirtyRangesKeepingBusy(
 				        std::span(&range, 1), device_sync,
-				        [&](size_t, uint64_t address, uint64_t run) noexcept { range_func(address, run); },
+			        [&](size_t, uint64_t address, uint64_t run) noexcept { traced_range(address, run); },
 				        deferred.Sink())) {
 					m_kept_pages.store(true, std::memory_order_relaxed);
 				}
@@ -354,9 +501,9 @@ public:
 			}
 			Common::ScopedLock lock(manager->lock);
 			DeferScope         deferred(defer, manager);
-			manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func, deferred.Sink());
+			manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, traced_range, deferred.Sink());
 		});
-		upload_func();
+		traced_upload();
 		ApplyDeferredProtections();
 	}
 
@@ -367,6 +514,10 @@ public:
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, size_t, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
 		const bool defer = DeferProtections();
+		TrackerTrace::Call trace(TrackerTrace::Op::ForEachUploadRanges, ranges.size(), device_sync, defer);
+		if (trace.Active()) {
+			for (const auto& [address, bytes]: ranges) trace.Add(TrackerTrace::Ev::ArgRange, address, bytes);
+		}
 		struct Piece {
 			uint64_t region;
 			uint64_t offset;
@@ -402,6 +553,8 @@ public:
 				Common::ScopedLock lock(manager->lock);
 				DeferScope       deferred(defer, manager);
 				const auto piece_func = [&](size_t piece, uint64_t address, uint64_t bytes) noexcept {
+					trace.Add(TrackerTrace::Ev::IndexedRange, pieces[first + piece].range, address, bytes);
+					const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Range);
 					range_func(pieces[first + piece].range, address, bytes);
 				};
 				const std::span<const std::pair<uint64_t, uint64_t>> region_ranges(offsets);
@@ -418,7 +571,7 @@ public:
 		offsets.clear();
 		spare_pieces  = std::move(pieces);
 		spare_offsets = std::move(offsets);
-		upload_func();
+		TracedUpload(trace, upload_func);
 		ApplyDeferredProtections();
 	}
 
@@ -428,9 +581,12 @@ public:
 		uint64_t locked  = 0;
 	};
 	[[nodiscard]] static WrittenUploadStats TakeWrittenUploadStats() noexcept {
-		return {.uploads = s_written_uploads.exchange(0, std::memory_order_relaxed),
-		        .again   = s_written_again.exchange(0, std::memory_order_relaxed),
-		        .locked  = s_written_locked.exchange(0, std::memory_order_relaxed)};
+		TrackerTrace::Call trace(TrackerTrace::Op::TakeWrittenUploadStats);
+		const WrittenUploadStats result {.uploads = s_written_uploads.exchange(0, std::memory_order_relaxed),
+		                                 .again   = s_written_again.exchange(0, std::memory_order_relaxed),
+		                                 .locked  = s_written_locked.exchange(0, std::memory_order_relaxed)};
+		trace.Result(result.uploads, result.again, result.locked);
+		return result;
 	}
 
 	struct DeferredProtect {
@@ -445,6 +601,24 @@ public:
 		UploadScope& operator=(const UploadScope&) = delete;
 	};
 	[[nodiscard]] static std::vector<DeferredProtect>& DeferredProtects() noexcept { return s_deferred; }
+	static void CoalesceDeferredProtects() {
+		if (s_deferred.size() <= 1) return;
+		std::sort(s_deferred.begin(), s_deferred.end(), [](const DeferredProtect& a, const DeferredProtect& b) {
+			return a.manager != b.manager ? a.manager < b.manager : a.address < b.address;
+		});
+		size_t write = 0;
+		for (size_t read = 1; read < s_deferred.size(); ++read) {
+			auto& cur  = s_deferred[write];
+			auto& next = s_deferred[read];
+			if (next.manager == cur.manager && next.address <= cur.address + cur.size) {
+				cur.size = std::max(cur.address + cur.size, next.address + next.size) - cur.address;
+				next.manager->CancelDeferredProtection();
+			} else if (++write != read) {
+				s_deferred[write] = next;
+			}
+		}
+		s_deferred.resize(write + 1);
+	}
 
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
@@ -458,6 +632,26 @@ private:
 	inline static thread_local std::vector<DeferredProtect> s_deferred;
 #endif
 	[[nodiscard]] static bool DeferProtections() noexcept { return s_upload_takes_protections; }
+	template <typename UploadFunc>
+	static void TracedUpload(TrackerTrace::Call& trace, UploadFunc& upload_func) noexcept {
+		if (!trace.Active()) {
+			upload_func();
+			return;
+		}
+		const auto before = s_deferred.size();
+		{
+			const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Upload);
+			upload_func();
+		}
+		const auto after = s_deferred.size();
+		trace.Add(TrackerTrace::Ev::DeferredTaken, before, after);
+		if (after != 0 && after < before) {
+			for (const auto& item: s_deferred) {
+				trace.Add(TrackerTrace::Ev::DeferredRetained, item.manager->CpuAddress() / TRACKER_REGION_SIZE,
+				          item.address, item.size);
+			}
+		}
+	}
 	struct DeferScope {
 		RegionManager*                          manager = nullptr;
 		std::vector<PageManager::DeferredRange> ranges;
@@ -468,8 +662,13 @@ private:
 		~DeferScope() {
 			if (manager == nullptr) return;
 			for (const auto& range: ranges) {
-				manager->BeginDeferredProtection();
-				s_deferred.push_back({manager, range.address, range.size});
+				if (!s_deferred.empty() && s_deferred.back().manager == manager &&
+				    s_deferred.back().address + s_deferred.back().size == range.address) {
+					s_deferred.back().size += range.size;
+				} else {
+					manager->BeginDeferredProtection();
+					s_deferred.push_back({manager, range.address, range.size});
+				}
 			}
 		}
 		DeferScope(const DeferScope&)            = delete;
@@ -528,6 +727,7 @@ private:
 	}
 
 	static void ApplyDeferredProtections() {
+		CoalesceDeferredProtects();
 		for (const auto& deferred: s_deferred) deferred.manager->ApplyDeferredProtection(deferred.address, deferred.size);
 		s_deferred.clear();
 	}

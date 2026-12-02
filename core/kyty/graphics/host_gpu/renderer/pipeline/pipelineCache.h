@@ -329,6 +329,8 @@ struct PipelineStaticParameters {
 #if defined(ANYPS5_KYTY)
 	uint32_t                   merged_hull                                        = 0;
 #endif
+	uint32_t                   mesh_layer_base                                    = 0;
+	uint32_t                   mesh_layer_count                                   = 0;
 };
 
 struct PipelineRenderingState {
@@ -411,6 +413,11 @@ struct OptimizedGraphicsPipeline {
                                                             const ShaderModule& module, uint32_t existing_pad_dwords = 0,
                                                             bool allow_missing_statistics = false);
 
+struct MeshLayerWindow {
+	uint32_t base  = 0;
+	uint32_t count = 0;
+};
+
 struct DrawTargets {
 	RenderDepthInfo depth;
 	RenderColorInfo colors[RENDER_COLOR_ATTACHMENTS_MAX];
@@ -438,7 +445,7 @@ public:
 	ShaderStoreWriter();
 	~ShaderStoreWriter();
 	void Open(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t kept);
-	explicit operator bool() const { return !m_file.IsInvalid(); }
+	explicit operator bool() const { return m_open.load(std::memory_order_acquire); }
 	void SeedSeenPrograms(std::vector<ShaderProgramKey>&& keys);
 	void Append(std::vector<uint8_t>&& record);
 	void Post(Common::UniqueFunction<void>&& job);
@@ -448,6 +455,8 @@ private:
 	friend struct PipelineCacheTestAccess;
 	struct IndexState;
 
+	std::atomic<bool>                        m_open {false};
+	bool                                     m_finished = false;
 	Common::File                             m_file;
 	std::mutex                               m_mutex;
 	std::condition_variable_any              m_ready;
@@ -475,6 +484,7 @@ private:
 class LinkedComputeStore;
 class StoreFile;
 class SpirvSpill;
+struct ManifestModule;
 
 struct ComputeServeMiss {
 	uint64_t                           shader = 0;
@@ -535,6 +545,7 @@ public:
 	bool WaitForStartupManifest(std::chrono::milliseconds timeout, uint32_t& done, uint32_t& total,
 	                            bool& memory_paused, std::string* strict_failure = nullptr);
 	void FlushManifestRecording();
+	[[nodiscard]] bool StopCompileWorkersUntil(std::chrono::steady_clock::time_point deadline);
 	void StopCompileWorkers();
 	void StopManifestAdmission();
 	void CancelCompileWaits();
@@ -595,7 +606,8 @@ public:
 
 	Pipeline* GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
 	                              const DrawTargets& targets, bool allow_async = false,
-	                              bool native_bindings = false, bool ready_only = false);
+	                              bool native_bindings = false, bool ready_only = false,
+	                              MeshLayerWindow layer_window = {});
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool PreparesGraphicsLibraries() const;
 	void SetRenderContext(RenderContext* context) { m_render.store(context, std::memory_order_release); }
@@ -720,7 +732,18 @@ private:
 		                                       uint32_t push_data_cursor) const;
 #endif
 
+		struct LinkedPlan {
+			std::vector<uint32_t>              function_code;
+			ShaderRecompiler::IR::ResourcePlan plan;
+		};
+		static constexpr size_t LinkedPlanCap = 32;
+		std::vector<uint32_t>   plan_code;
+		std::vector<LinkedPlan> linked_plans;
+
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
+		void UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan plan);
+		void KeepLinkedPlan(std::span<const uint32_t> code, ShaderRecompiler::IR::ResourcePlan plan);
+		[[nodiscard]] bool RestoreLinkedPlan();
 		static void RefreshExpandedShaderSource(ShaderRecompiler::ShaderSource& source,
 		                                        std::unique_ptr<ExpandCache>& cache,
 		                                        const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -815,8 +838,10 @@ private:
 #endif
 	std::mutex                                               m_job_mutex;
 	std::condition_variable                                  m_job_available;
+	std::condition_variable                                  m_workers_done;
 	std::deque<std::unique_ptr<CompileJob>>                  m_jobs;
 	bool                                                     m_stopping = false;
+	size_t                                                   m_workers_active = 0;
 	std::vector<std::jthread>                                m_workers;
 
 	ShaderStoreWriter m_store;
@@ -885,6 +910,8 @@ private:
 	template <typename InputInfo>
 	void RunCompileJob(CompileJob& job, InputInfo& input_info);
 	void CompileWorker(const std::stop_token& stop);
+	void RequestStopWorkers();
+	[[nodiscard]] bool WaitWorkersUntil(std::chrono::steady_clock::time_point deadline);
 	void StopWorkers();
 #if defined(ANYPS5_KYTY)
 	bool ComputePipelineReady(const ShaderModule& module, bool ahead = false);
@@ -989,11 +1016,13 @@ private:
 	std::mutex                                                       m_async_mutex;
 	std::condition_variable                                          m_async_available;
 	std::condition_variable                                          m_async_finished;
+	std::condition_variable                                          m_async_done;
 	std::deque<AsyncPipelineJob>                                     m_async_jobs;
 	std::deque<AsyncPipelineJob>                                     m_async_sibling_jobs;
 	void QueueSiblingPipeline(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
 	                          const ShaderModule* pixel);
 	bool                                                             m_async_stopping = false;
+	size_t                                                           m_async_active = 0;
 	std::vector<std::jthread>                                        m_async_threads;
 #if defined(ANYPS5_KYTY)
 	std::condition_variable                                          m_rehydrate_available;
@@ -1004,9 +1033,14 @@ private:
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_claimed_graphics;
 	std::unordered_set<uint64_t>                                     m_claimed_compute;
 
-	std::jthread m_precompile;
-	void         StartPrecompile();
-	void         Precompile(const std::stop_token& stop);
+	std::mutex              m_precompile_mutex;
+	std::condition_variable m_precompile_done;
+	bool                    m_precompile_active = false;
+	std::jthread            m_precompile;
+	void                    StartPrecompile();
+	void                    RequestStopPrecompile();
+	[[nodiscard]] bool      WaitPrecompileUntil(std::chrono::steady_clock::time_point deadline);
+	void                    Precompile(const std::stop_token& stop);
 
 	struct PipelineStall {
 		uint32_t                              threads = 0;
@@ -1121,8 +1155,10 @@ private:
 	struct ChainJob;
 	std::mutex                              m_chain_mutex;
 	std::condition_variable                 m_chain_available;
+	std::condition_variable                 m_chain_done;
 	std::deque<std::unique_ptr<ChainJob>>   m_chain_jobs;
 	bool                                    m_chain_stopping = false;
+	size_t                                  m_chain_active = 0;
 	std::vector<std::jthread>               m_chain_threads;
 	std::atomic<uint64_t> m_async_first_waits {0}, m_async_first_wait_ns {0}, m_async_first_ready {0},
 	    m_async_probes {0}, m_async_probe_ns {0}, m_async_created_now {0};
@@ -1132,6 +1168,8 @@ private:
 	void NoteFirstWait(std::chrono::steady_clock::time_point started, bool ready);
 	void QueueChain(std::unique_ptr<ChainJob>&& job);
 	void ChainWorker(uint32_t index);
+	void RequestStopChains();
+	[[nodiscard]] bool WaitChainsUntil(std::chrono::steady_clock::time_point deadline);
 	void StopChains();
 	void RunChain(ChainJob& job);
 	template <typename InputInfo>
@@ -1145,6 +1183,8 @@ private:
 #if defined(ANYPS5_KYTY)
 	void RehydrateWorker(const std::stop_token& stop);
 #endif
+	void RequestStopAsyncPipelines();
+	[[nodiscard]] bool WaitAsyncPipelinesUntil(std::chrono::steady_clock::time_point deadline);
 	void StopAsyncPipelines();
 	bool WaitGraphicsPipeline(std::unique_lock<std::mutex>& lock, const GraphicsPipelineKey& key,
 	                          std::optional<std::chrono::steady_clock::time_point> until);
@@ -1228,6 +1268,8 @@ private:
 	bool                           m_manifest_warm = false;
 
 	void OpenManifest();
+	void RequestStopManifest();
+	[[nodiscard]] bool WaitManifestUntil(std::chrono::steady_clock::time_point deadline);
 	void CloseManifest();
 	void RecordModule(const ProgramKey& key, const ShaderRecompiler::CompileOptions& options,
 	                  std::span<const uint32_t> code, uint32_t push_data_cursor,
@@ -1273,6 +1315,7 @@ private:
 	    std::span<const uint32_t> function_code = {}) const KYTY_REQUIRES(m_program_lock);
 	void ManifestProgress(bool force);
 	void SaveManifestRecording();
+	void RecordManifestModuleForTest(const std::filesystem::path& path, ManifestModule module);
 	struct ManifestBacklog {
 		uint32_t modules         = 0;
 		uint32_t compute_modules = 0;

@@ -1,4 +1,5 @@
 #include "common/frameProfile.h"
+#include "common/frameProfileReport.h"
 #include "common/hostStats.h"
 
 #include <algorithm>
@@ -56,6 +57,7 @@ constexpr uint16_t TrackerBit   = 0x8000u;
 constexpr uint64_t RotateBytes  = uint64_t {256} << 20u;
 constexpr uint64_t GpuPatience  = 2'000'000'000u;
 constexpr uint64_t CpuRefreshNs = 50'000'000u;
+constexpr uint64_t ReportEveryNs = 30'000'000'000u;
 constexpr double   MinListedMs  = 0.05;
 
 constexpr std::array<std::string_view, StageCount> StageNames {
@@ -71,7 +73,7 @@ constexpr std::array<std::string_view, StageCount> StageNames {
 constexpr std::array<std::string_view, CounterCount> CounterNames {
     "dispatches",   "draws",      "descriptors_written", "table_slots_resolved", "pipelines_missed",
     "waits",        "submits",    "callbacks",           "barriers",             "generic_served",
-    "skipped",      "fallbacks",  "null_images",         "compiles",             "compile_us",
+    "skipped",      "fallbacks",  "null_images",         "unbound_draws",        "compiles",             "compile_us",
     "compile_words", "game_submits", "game_flips",       "game_flip_wait_us",    "mirror_bound_kib",
     "mirror_unbound_kib", "label_gpu_graphics", "label_gpu_compute", "label_gpu_write", "label_gpu_dma", "label_submit_release",
     "label_submit_write",
@@ -89,7 +91,8 @@ constexpr std::array<std::string_view, CounterCount> CounterNames {
     "cp_wait_host_ready", "cp_wait_execution", "cp_wait_release_mem", "cp_wait_write_data", "cp_wait_dma_data", "cp_wait_fallback",
     "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock",
     "compute_compile_defects", "graphics_compile_defects",
-    "host_import_queries", "host_import_requested_bytes", "host_import_fallbacks", "host_import_fallback_bytes"};
+    "host_import_queries", "host_import_requested_bytes", "host_import_fallbacks", "host_import_fallback_bytes",
+    "translations", "translate_us"};
 
 constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram_budget_mib", "mirror_mib",
                                                                "pipelines"};
@@ -293,9 +296,11 @@ struct State {
 	uint64_t                       file_bytes = 0;
 	uint32_t                       gpu_every  = 30;
 	uint32_t                       partial_ms = 2000;
+	uint64_t                       rotate_bytes = RotateBytes;
 	uint64_t                       start_tsc  = 0;
 	uint64_t                       start_ns   = 0;
 	std::string                    path;
+	std::string                    directory;
 	std::string                    meta;
 	std::thread                    writer;
 };
@@ -576,6 +581,7 @@ public:
 				m_last_cpu_ns = now_ns;
 			}
 			bool wrote = Drain(stopping);
+			if (stopping || now_ns - m_last_report_ns >= ReportEveryNs) WriteReport();
 			if (!stopping && Empty() && SteadyNs() - m_last_line_ns >= uint64_t {m_state.partial_ms} * 1'000'000u) {
 				WritePartial();
 				wrote = true;
@@ -611,6 +617,14 @@ private:
 			if (PreciseKind(static_cast<ThreadKind>(state.kind.load(std::memory_order_relaxed)))) continue;
 			ReadCpu(state);
 		}
+	}
+
+	void WriteReport() {
+		m_last_report_ns = SteadyNs();
+		const auto revision = m_digest.Revision();
+		if (revision == m_reported_frames || m_digest.Empty()) return;
+		m_reported_frames = revision;
+		m_digest.Write(std::filesystem::path(m_state.directory));
 	}
 
 	void WritePartial() {
@@ -688,7 +702,7 @@ private:
 	}
 
 	void Rotate() {
-		if (m_state.file == nullptr || m_state.file_bytes < RotateBytes || SteadyNs() < m_rotate_after_ns) return;
+		if (m_state.file == nullptr || m_state.file_bytes < m_state.rotate_bytes || SteadyNs() < m_rotate_after_ns) return;
 		std::fclose(m_state.file);
 		const auto      previous = std::filesystem::path(m_state.path).replace_extension(".1.jsonl");
 		std::error_code error;
@@ -986,8 +1000,10 @@ private:
 		line += Gpu(gpu, missing);
 		if (now.dropped != 0) line += fmt::format(",\"dropped\":{}", now.dropped);
 		const auto at = [&](Counter counter) { return counts[static_cast<size_t>(counter)]; };
-		line += fmt::format(",\"compiles\":{{\"background\":{},\"driver_ms\":{:.3f},\"words\":{}}}", at(Counter::Compiles),
-		                    static_cast<double>(at(Counter::CompileUs)) / 1e3, at(Counter::CompileWords));
+		line += fmt::format(",\"compiles\":{{\"background\":{},\"driver_ms\":{:.3f},\"words\":{},\"translations\":{},"
+		                    "\"translate_ms\":{:.3f}}}",
+		                    at(Counter::Compiles), static_cast<double>(at(Counter::CompileUs)) / 1e3, at(Counter::CompileWords),
+		                    at(Counter::Translations), static_cast<double>(at(Counter::TranslateUs)) / 1e3);
 		const auto presented = partial ? now.frame - 1 : now.frame;
 		const auto requested = totals[static_cast<size_t>(Counter::GuestFlips)];
 		line += fmt::format(",\"game\":{{\"submits\":{},\"flips\":{},\"flip_wait_ms\":{:.3f},\"flips_behind\":{}}}",
@@ -1030,14 +1046,26 @@ private:
 		}
 		line += ",\"paths\":{";
 		first = true;
+		std::map<std::string, double> stacks_ms;
 		for (const auto& [path, ticks]: paths) {
 			const auto ms = Ms(ticks);
 			if (ms < 0.01) continue;
 			line += fmt::format("{}\"{}\":{:.3f}", first ? "" : ",", path, ms);
+			stacks_ms.emplace(path, ms);
 			first = false;
 		}
 		line += "}}\n";
 		Put(line);
+		FrameFacts facts;
+		facts.number   = now.frame;
+		facts.wall_ms  = Ms(wall);
+		facts.gpu_ms   = gpu ? gpu->busy_ms : -1.0;
+		facts.rss_mib  = memory.rss ? static_cast<double>(*memory.rss / bytes_per_mib) : 0.0;
+		facts.vram_mib = static_cast<double>(now.gauges[static_cast<size_t>(Gauge::VramUsageMib)]);
+		for (size_t stage = 0; stage < StageCount; ++stage) facts.stage_ms[stage] = Ms(stage_ticks[stage]);
+		facts.counts = counts;
+		facts.stacks = &stacks_ms;
+		m_digest.Add(facts, partial);
 	}
 
 	State&                    m_state;
@@ -1048,6 +1076,9 @@ private:
 	uint64_t                  m_last_line_ns     = 0;
 	uint64_t                  m_last_cpu_ns      = 0;
 	uint64_t                  m_rotate_after_ns  = 0;
+	uint64_t                  m_last_report_ns   = 0;
+	uint64_t                  m_reported_frames  = UINT64_MAX;
+	Digest                    m_digest;
 };
 
 std::string MetaLine(const State& state) {
@@ -1300,7 +1331,9 @@ uint64_t CurrentShader() noexcept {
 	           : 0;
 }
 
-bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms) {
+namespace {
+
+bool StartAt(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms, uint64_t rotate_bytes) {
 	std::scoped_lock lock(g_start_mutex);
 	if (g_state != nullptr) return false;
 	std::error_code error;
@@ -1322,6 +1355,8 @@ bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms
 	state->path       = path;
 	state->gpu_every  = gpu_every;
 	state->partial_ms = std::max<uint32_t>(partial_ms, 10);
+	state->rotate_bytes = rotate_bytes;
+	state->directory  = directory;
 	state->start_tsc  = Tsc();
 	state->start_ns   = SteadyNs();
 	state->meta       = MetaLine(*state);
@@ -1333,20 +1368,50 @@ bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms
 	Detail::g_on.store(true, std::memory_order_release);
 	std::fprintf(stderr,
 	             "[kyty-frame-profile] on: one line per flip in %s, GPU busy time on every frame and per operation on %s, "
-	             "partial lines every %u ms\n",
-	             path.c_str(), gpu_every != 0 ? fmt::format("one frame in {}", gpu_every).c_str() : "no frame",
-	             state->partial_ms);
+	             "partial lines every %u ms; flame.svg and report.md are rewritten in %s every 30 s and at exit\n",
+		             path.c_str(), gpu_every != 0 ? fmt::format("one frame in {}", gpu_every).c_str() : "no frame",
+		             state->partial_ms, directory.c_str());
 	return true;
+}
+
+uint32_t NumberFrom(const char* name, uint32_t fallback) {
+	const char* text = std::getenv(name);
+	if (text == nullptr || *text == '\0') return fallback;
+	return static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
+}
+
+}
+
+bool Start(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms) {
+	return StartAt(directory, gpu_every, partial_ms, RotateBytes);
 }
 
 void Configure() {
 	std::call_once(g_configure_once, [] {
-		const char* directory = std::getenv("KYTY_FRAME_PROFILE");
-		if (directory == nullptr || *directory == '\0') return;
-		uint32_t    every = 30;
-		const char* text  = std::getenv("KYTY_FRAME_PROFILE_GPU_EVERY");
-		if (text != nullptr && *text != '\0') every = static_cast<uint32_t>(std::strtoul(text, nullptr, 10));
-		Start(directory, every, 2000);
+		const auto target = ParseTarget(std::getenv("KYTY_FRAME_PROFILE"));
+		if (!target.on) {
+			std::fprintf(stderr, "[kyty-frame-profile] off: KYTY_FRAME_PROFILE=%s\n", std::getenv("KYTY_FRAME_PROFILE"));
+			return;
+		}
+		const auto every = NumberFrom("KYTY_FRAME_PROFILE_GPU_EVERY", 30);
+		if (!target.automatic) {
+			Start(target.folder, every, 2000);
+			return;
+		}
+		std::error_code error;
+		const auto      root = std::filesystem::current_path(error) / "_FrameProfile";
+		const auto      keep = NumberFrom("KYTY_FRAME_PROFILE_KEEP", DefaultKeepRuns);
+		if (keep == 0) {
+			PruneRuns(root, UINT32_MAX, 0);
+		} else {
+			PruneRuns(root, keep - 1, DefaultRunFolderBytes);
+		}
+		const auto folder = NewRunFolder(root, std::time(nullptr));
+		if (folder.empty()) {
+			std::fprintf(stderr, "[kyty-frame-profile] off: cannot create a run folder in %s\n", root.string().c_str());
+			return;
+		}
+		StartAt(folder.string(), every, 2000, AutomaticRotateBytes);
 	});
 }
 

@@ -139,6 +139,9 @@ bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size)
 bool                   TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size);
 [[nodiscard]] const void* FindBackingPointer(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool GuestViewRange(const uint8_t** base, uint64_t* guest_bytes, uint64_t* view_bytes);
+#ifdef __linux__
+[[nodiscard]] int ExportBackingDmaBuf(int exporter, const uint8_t* host, uint64_t size);
+#endif
 bool TryGetBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 bool TryGetSparseBackingPieces(uint64_t vaddr, uint64_t size, std::vector<std::pair<const uint8_t*, uint64_t>>& pieces);
 struct PopulatedRunsCursor {
@@ -183,6 +186,8 @@ void                   DropHotReadsBacking(uint64_t backing, uint64_t size);
 bool                   MayFaultOnGpuRead(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool ReplayableGpuRead(uint64_t vaddr, uint64_t size);
 void                   NoteReplayedGpuRead();
+[[nodiscard]] bool     ReplayableGpuWrite(uint64_t vaddr, uint64_t size);
+void                   PublishReplayedGpuWrite(uint64_t vaddr, uint64_t size);
 void                   AllowReplayAfterReadback(uint8_t load_size);
 [[nodiscard]] bool     TextureGpuModified(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool     TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied);

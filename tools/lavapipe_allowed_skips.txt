@@ -1,2 +1,2 @@
-kyty_shim_rt_corpus	needs KYTY_RT_CORPUS_DIR, a private folder of ray tracing shaders that no CI job has
-kyty_shim_hot_write_watch	needs asynchronous userfaultfd write protection, which unprivileged containers refuse
+kyty_shim_rt_corpus	KYTY_RT_CORPUS_DIR names no folder with a manifest.txt, skipped
+kyty_shim_hot_write_watch	skipped, asynchronous userfaultfd write protection is unavailable

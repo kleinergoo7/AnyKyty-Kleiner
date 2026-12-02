@@ -1,0 +1,914 @@
+#!/usr/bin/env python3
+import argparse
+import contextlib
+import ctypes
+import ctypes.util
+import fcntl
+import hashlib
+import os
+import re
+import shlex
+import shutil
+import struct
+import sys
+import tempfile
+
+MAGIC = 0x3145444F4359544B
+HEADER = "# kyty pipeline manifest v1"
+COMPUTE_BINARY = re.compile(r"[0-9a-f]{16}-[0-9a-f]{16}\.bin")
+STEM_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+STAMP_VALUE = re.compile(r"0x[0-9a-f]{16}")
+BINARY_INDEX = "compute-binary-keys.v1"
+STORE_FRAME = struct.Struct("<IIQ")
+STORE_RECORD_MODULE, STORE_RECORD_PIPELINE, STORE_RECORD_TABLE, STORE_RECORD_NATIVE = 0, 1, 3, 4
+PLAIN_MODULE_ID_XOR = 0x9E3779B97F4A7C15
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+class Store:
+    def __init__(self, root, stem=None, title=None):
+        self.title_override = title
+        self.root = os.path.abspath(root)
+        self.shared = os.path.join(self.root, "shared")
+        self.by_stamp = os.path.join(self.root, "by-stamp")
+        self.compute_binaries = os.path.join(self.root, "compute-binaries")
+        self.refused_path = os.path.join(self.shared, "refused.txt")
+        self.lock_path = os.path.join(self.shared, ".lock")
+        self.gc_lock_path = os.path.join(self.shared, ".compute-binary-gc.lock")
+        self.stem = stem
+
+    def use_stem(self, stem):
+        if not re.fullmatch(STEM_PATTERN, stem or ""):
+            raise SystemExit(f"expected a <title>_<version> stem, got {stem!r}")
+        self.stem = stem
+
+    def detect_stem(self, *folders):
+        if self.stem:
+            return
+        for folder in folders:
+            if folder and os.path.isdir(folder):
+                stems = sorted(name[:-len(".code")] for name in os.listdir(folder)
+                               if name.endswith(".code") and re.fullmatch(STEM_PATTERN + r"\.code", name))
+                if len(stems) == 1:
+                    self.stem = stems[0]
+                    return
+                if len(stems) > 1:
+                    raise SystemExit(f"several .code stores in {folder}: give --stem <title>_<version>")
+        raise SystemExit("no <title>_<version>.code found: give --stem <title>_<version>")
+
+    @property
+    def title(self):
+        if self.title_override:
+            return self.title_override
+        return self.stem.rsplit("_", 1)[0] if "_" in self.stem else self.stem
+
+    @property
+    def code(self):
+        return os.path.join(self.shared, self.stem + ".code")
+
+    @property
+    def kpm(self):
+        return os.path.join(self.shared, self.stem + ".shared.kpm")
+
+    @property
+    def compute_link(self):
+        return self.stem + ".compute-v1"
+
+    @contextlib.contextmanager
+    def locked(self):
+        os.makedirs(self.shared, exist_ok=True)
+        with open(self.lock_path, "a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+    def refused(self):
+        out = set()
+        if os.path.exists(self.refused_path):
+            with open(self.refused_path, encoding="utf-8") as refused_file:
+                for line in refused_file:
+                    word = line.split("#", 1)[0].strip().lower()
+                    if word:
+                        out.add(int(word, 16))
+        return out
+
+    def binary_dir(self, stamp, profile):
+        if not STAMP_VALUE.fullmatch(stamp):
+            raise ValueError("invalid shader store stamp")
+        base = os.path.join(self.by_stamp, stamp)
+        return os.path.join(base, "rt-emulated") if profile == "emulated" else base
+
+
+def requested_profile():
+    return "emulated" if os.environ.get("KYTY_NATIVE_RT") == "0" else "default"
+
+
+def session_profile(cache):
+    marker = os.path.join(cache, ".rt-profile")
+    if os.path.isfile(marker):
+        with open(marker, encoding="ascii") as source:
+            profile = source.read().strip()
+        if profile not in ("emulated", "default"):
+            raise ValueError(f"invalid RT profile in {marker}")
+        return profile
+    return "default"
+
+
+def read_code(path, records=None):
+    if records is None:
+        records = {}
+    if not os.path.exists(path):
+        return records
+    with open(path, "rb") as store:
+        if store.read(8) != struct.pack("<Q", MAGIC):
+            return records
+        length = os.fstat(store.fileno()).st_size
+        while len(header := store.read(16)) == 16:
+            hash_, words, size = struct.unpack("<QII", header)
+            if not words or size > length - store.tell():
+                break
+            if not hash_ or hash_ in records:
+                store.seek(size, os.SEEK_CUR)
+                continue
+            payload = store.read(size)
+            if len(payload) != size:
+                break
+            records[hash_] = header + payload
+    return records
+
+
+def write_code(path, records):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".code-")
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, "wb") as out:
+        out.write(struct.pack("<Q", MAGIC))
+        for hash_ in sorted(records):
+            out.write(records[hash_])
+    os.replace(tmp, path)
+
+
+def layout_fields(fields):
+    return sorted(fields[2:], key=lambda token: token.partition("=")[0])
+
+
+def read_kpm(path, layouts=None, complete_only=False):
+    modules, pipelines = {}, []
+    if layouts is None:
+        layouts = {}
+    if not os.path.exists(path):
+        return modules, pipelines
+    with open(path, encoding="utf-8") as manifest:
+        for line in manifest:
+            if complete_only and not line.endswith("\n"):
+                break
+            line = line.rstrip("\n")
+            if line.startswith("M "):
+                modules.setdefault(line.split()[1], line)
+            elif line.startswith("P "):
+                pipelines.append(line)
+            elif line.startswith("T "):
+                fields = line.split()
+                if len(fields) < 2 or not re.fullmatch(r"[0-9a-fA-F]+", fields[1]):
+                    raise SystemExit(f"invalid tessellation key in {path}")
+                key = int(fields[1], 16)
+                if key >= 1 << 64:
+                    raise SystemExit(f"tessellation key out of range in {path}")
+                previous = layouts.setdefault(key, line)
+                if previous != line and layout_fields(previous.split()) != layout_fields(fields):
+                    raise SystemExit(f"incompatible tessellation layouts for {key:016x} in {path}")
+    return modules, pipelines
+
+
+def module_hashes(line):
+    return [int(v, 16) for v in re.findall(r"\b(?:code|back)=([0-9a-f]{16})\b", line)]
+
+
+def filter_kpm(modules, pipelines, bad):
+    dropped = {mid for mid, line in modules.items() if any(h in bad for h in module_hashes(line))}
+    kept_modules = {mid: line for mid, line in modules.items() if mid not in dropped}
+    kept_pipelines = []
+    seen = set()
+    refused_pipelines = 0
+    for line in pipelines:
+        if line in seen:
+            continue
+        seen.add(line)
+        ids = set(re.findall(r"\b[a-z]+=([0-9a-f]{12})\b", line))
+        if ids & dropped:
+            refused_pipelines += 1
+            continue
+        kept_pipelines.append(line)
+    return kept_modules, kept_pipelines, len(dropped), refused_pipelines
+
+
+def write_kpm(path, modules, pipelines, layouts):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".kpm-")
+    os.fchmod(fd, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as out:
+        out.write(HEADER + "\n")
+        for line in modules.values():
+            out.write(line + "\n")
+        for line in pipelines:
+            out.write(line + "\n")
+        for line in layouts.values():
+            out.write(line + "\n")
+    os.replace(tmp, path)
+
+
+def stamp_of(build):
+    header = os.path.join(build, "core", "kyty", "generated", "kytyShaderStoreStamp.h")
+    try:
+        with open(header, encoding="utf-8") as source:
+            text = source.read()
+    except OSError as error:
+        raise SystemExit(f"cannot read {header}: {error.strerror}") from error
+    found = re.search(r"KYTY_SHADER_STORE_STAMP\s+(0x[0-9a-fA-F]+)", text)
+    if not found:
+        raise SystemExit(f"no stamp in {header}")
+    return f"0x{int(found.group(1), 16):016x}"
+
+
+def resolve_stamp(args):
+    if getattr(args, "stamp", None):
+        if not STAMP_VALUE.fullmatch(args.stamp):
+            raise SystemExit(f"invalid stamp {args.stamp!r}: expected 0x followed by 16 hex digits")
+        return args.stamp
+    if getattr(args, "build", None):
+        return stamp_of(args.build)
+    raise SystemExit("give --build <build folder> or --stamp <stamp>")
+
+
+def merge_into_shared(store, code_paths, kpm_paths, recovering=False):
+    bad = store.refused()
+    with store.locked():
+        records = read_code(store.code)
+        original_code = set(records)
+        before_code = len(records)
+        for path in code_paths:
+            read_code(path, records)
+        removed_code = [h for h in records if h in bad]
+        for h in removed_code:
+            del records[h]
+        layouts = {}
+        modules, pipelines = read_kpm(store.kpm, layouts)
+        original_layouts = len(layouts)
+        original_modules = modules.copy()
+        original_pipelines = pipelines.copy()
+        before_m, before_p = len(modules), len(pipelines)
+        for path in kpm_paths:
+            m, p = read_kpm(path, layouts, complete_only=recovering)
+            for mid, line in m.items():
+                modules.setdefault(mid, line)
+            pipelines.extend(p)
+        modules, pipelines, dm, dp = filter_kpm(modules, pipelines, bad)
+        if records.keys() != original_code:
+            write_code(store.code, records)
+        if modules != original_modules or pipelines != original_pipelines or len(layouts) != original_layouts:
+            write_kpm(store.kpm, modules, pipelines, layouts)
+    print(f"[cache] shared: {len(records)} shaders (+{len(records) - before_code + len(removed_code)}, "
+          f"{len(removed_code)} refused removed), {len(modules)} modules (before {before_m}), "
+          f"{len(pipelines)} pipelines (before {before_p}), refused removed from the manifest: {dm} modules, {dp} pipelines")
+
+
+def copy_file(src, dst):
+    tmp = dst + ".tmp"
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+def link_manifest(manifest, link):
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(link), prefix=".kpm-") as temp:
+        new_link = os.path.join(temp, "link")
+        os.symlink(manifest, new_link)
+        os.replace(new_link, link)
+
+
+def link_compute_binaries(store, cache):
+    os.makedirs(store.compute_binaries, exist_ok=True)
+    link = os.path.join(cache, store.compute_link)
+    if os.path.islink(link):
+        if os.path.realpath(link) == os.path.realpath(store.compute_binaries):
+            return 0
+        os.remove(link)
+    moved = 0
+    if os.path.isdir(link):
+        for name in os.listdir(link):
+            source = os.path.join(link, name)
+            if COMPUTE_BINARY.fullmatch(name) and os.path.isfile(source):
+                target = os.path.join(store.compute_binaries, name)
+                if os.path.exists(target):
+                    os.remove(source)
+                else:
+                    tmp = target + f".{os.getpid()}.import.tmp"
+                    shutil.copyfile(source, tmp)
+                    os.replace(tmp, target)
+                    os.remove(source)
+                    moved += 1
+        shutil.rmtree(link)
+    os.symlink(store.compute_binaries, link)
+    return moved
+
+
+def xxh3():
+    lib = ctypes.CDLL(ctypes.util.find_library("xxhash") or "libxxhash.so.0")
+    digest = lib.XXH3_64bits
+    digest.argtypes = [ctypes.c_char_p, ctypes.c_size_t]
+    digest.restype = ctypes.c_uint64
+    return digest
+
+
+def zstd_decompress():
+    lib = ctypes.CDLL(ctypes.util.find_library("zstd") or "libzstd.so.1")
+    lib.ZSTD_decompress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t]
+    lib.ZSTD_decompress.restype = ctypes.c_size_t
+    lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+    lib.ZSTD_isError.restype = ctypes.c_uint
+
+    def decompress(payload, raw_size):
+        out = ctypes.create_string_buffer(raw_size)
+        got = lib.ZSTD_decompress(out, raw_size, payload, len(payload))
+        if lib.ZSTD_isError(got):
+            return b""
+        return ctypes.string_at(out, got)
+
+    return decompress
+
+
+def follows_native_store(candidate, previous):
+    with open(candidate, "rb") as new, open(previous, "rb") as old:
+        for block in iter(lambda: old.read(1024 * 1024), b""):
+            if new.read(len(block)) != block:
+                return False
+        return True
+
+
+def complete_extension(path, offset):
+    digest = xxh3()
+    size_of_file = os.path.getsize(path)
+    with open(path, "rb") as f:
+        f.seek(offset)
+        while frame := f.read(16):
+            if len(frame) != 16:
+                return False
+            size, raw_size, checksum = struct.unpack("<IIQ", frame)
+            if not size or not raw_size or size > size_of_file - f.tell():
+                return False
+            payload = f.read(size)
+            if len(payload) != size or digest(payload, size) != checksum:
+                return False
+    return True
+
+
+def complete_shader_store(path):
+    with open(path, "rb") as store:
+        prefix = store.read(4096)
+    magic = prefix.find(ZSTD_MAGIC, 24)
+    return magic >= 24 and complete_extension(path, magic - 16)
+
+
+def driver_signature(path):
+    with open(path, "rb") as cache:
+        signature = cache.readline(128)
+    if (re.fullmatch(rb"KytyPC2:(?:[0-9a-f]{8}:){3}[0-9a-f]{32}\n", signature)
+            and os.path.getsize(path) > len(signature) + 8):
+        return signature
+    return None
+
+
+def store_files(title, names):
+    return [name for name in names
+            if re.fullmatch(re.escape(title) + r"(?:\.[0-9a-f]{16})?\.(?:shaders|linked|bin)", name)]
+
+
+def cmd_signature(args):
+    store = Store(args.root, args.stem, args.title)
+    store.detect_stem(args.cache, store.shared)
+    found = set()
+    for name in sorted(os.listdir(args.cache)):
+        path = os.path.join(args.cache, name)
+        if re.fullmatch(re.escape(store.title) + r"(?:\.[0-9a-f]{16})?\.bin", name) and os.path.isfile(path) and not os.path.islink(path):
+            signature = driver_signature(path)
+            if signature:
+                found.add(signature[len(b"KytyPC2:"):].decode().strip())
+    if not found:
+        raise SystemExit(f"no driver cache with a device signature in {args.cache}: run the title once on this GPU first")
+    for signature in sorted(found):
+        print(signature)
+
+
+def cmd_stamp(args):
+    print(stamp_of(args.build))
+
+
+def cmd_binary_dir(args):
+    store = Store(args.root)
+    print(store.binary_dir(resolve_stamp(args), requested_profile()))
+
+
+def cmd_init(args):
+    store = Store(args.root, args.stem, args.title)
+    if not store.stem:
+        for source in args.code + args.kpm:
+            name = re.sub(r"(?:\.shared)?\.(?:code|kpm)$", "", os.path.basename(source))
+            if "_" in name and re.fullmatch(STEM_PATTERN, name):
+                store.use_stem(name)
+                break
+    store.detect_stem(store.shared)
+    merge_into_shared(store, args.code, args.kpm)
+
+
+def cmd_merge(args):
+    store = Store(args.root, args.stem, args.title)
+    store.detect_stem(args.cache, store.shared)
+    own = os.path.join(args.cache, store.stem + ".kpm")
+    merge_into_shared(store, [os.path.join(args.cache, store.stem + ".code")],
+                      [own] if os.path.exists(own) and not os.path.islink(own) else [], recovering=args.recover)
+    if args.build or args.stamp:
+        checkpoint(store, args.cache, resolve_stamp(args), args.recover)
+
+
+def cmd_refuse(args):
+    store = Store(args.root, args.stem, args.title)
+    word = args.hash.lower().removeprefix("0x")
+    if not re.fullmatch(r"[0-9a-f]{1,16}", word):
+        raise SystemExit(f"invalid shader hash {args.hash!r}")
+    with store.locked():
+        with open(store.refused_path, "a", encoding="utf-8") as out:
+            out.write(f"{word}  # {' '.join(args.reason) or 'refused'}\n")
+    try:
+        store.detect_stem(store.shared)
+    except SystemExit:
+        print(f"[cache] {word} refused; no shared store yet, nothing to remove")
+        return
+    merge_into_shared(store, [], [])
+
+
+def checkpoint(store, cache, stamp, recovering):
+    profile = session_profile(cache)
+    target = store.binary_dir(stamp, profile)
+    native = os.path.join(cache, store.title + ".shaders")
+    if not os.path.isfile(native) or os.path.getsize(native) <= 8:
+        return
+    with open(native, "rb") as handle:
+        if handle.read(8) != struct.pack("<Q", int(stamp, 16)):
+            return
+    saved = []
+    with store.locked():
+        os.makedirs(target, exist_ok=True)
+        previous = os.path.join(target, os.path.basename(native))
+        if os.path.isfile(previous):
+            size = os.path.getsize(previous)
+            save_store = os.path.getsize(native) > size and follows_native_store(native, previous)
+            if save_store and (recovering or profile == "emulated"):
+                save_store = complete_extension(native, size)
+        else:
+            save_store = complete_shader_store(native) if profile == "emulated" else not recovering
+        if save_store:
+            copy_file(native, previous)
+            saved.append(os.path.basename(native))
+        for name in os.listdir(cache):
+            if not re.fullmatch(re.escape(store.title) + r"(?:\.[0-9a-f]{16})?\.bin", name):
+                continue
+            candidate = os.path.join(cache, name)
+            if not os.path.isfile(candidate):
+                continue
+            signature = driver_signature(candidate)
+            if signature is None:
+                continue
+            previous = os.path.join(target, name)
+            if os.path.isfile(previous) and (
+                    os.path.getsize(candidate) <= os.path.getsize(previous)
+                    or driver_signature(previous) != signature):
+                continue
+            copy_file(candidate, previous)
+            saved.append(name)
+    if saved:
+        print(f"[cache] {target}: progress kept in {', '.join(sorted(saved))}")
+
+
+def cmd_checkpoint(args):
+    store = Store(args.root, args.stem, args.title)
+    store.detect_stem(args.cache, store.shared)
+    checkpoint(store, args.cache, resolve_stamp(args), args.recover)
+
+
+def cmd_prepare(args):
+    store = Store(args.root, args.stem, args.title)
+    store.detect_stem(args.cache if os.path.isdir(args.cache) else None, store.shared)
+    if os.path.islink(args.cache):
+        raise SystemExit(f"{args.cache} is a link: give a real folder, the game writes into it")
+    if not os.path.exists(store.code):
+        raise SystemExit(f"{store.code} is missing: run init or merge first")
+    os.makedirs(args.cache, exist_ok=True)
+    stamp = resolve_stamp(args)
+    profile = requested_profile()
+    binary = store.binary_dir(stamp, profile)
+    with store.locked():
+        code = os.path.join(args.cache, store.stem + ".code")
+        if not os.path.exists(code):
+            copy_file(store.code, code)
+        os.makedirs(store.shared, exist_ok=True)
+        if not os.path.exists(store.kpm):
+            write_kpm(store.kpm, {}, [], {})
+        link_manifest(store.kpm, os.path.join(args.cache, store.stem + ".shared.kpm"))
+        own = os.path.join(args.cache, store.stem + ".kpm")
+        if not os.path.exists(own):
+            with open(own, "w", encoding="utf-8") as out:
+                out.write(HEADER + "\n")
+        copied = []
+        src = os.path.join(store.by_stamp, stamp)
+        if os.path.isdir(src):
+            names = set(os.listdir(binary)) if os.path.isdir(binary) else set()
+            names.update(name for name in os.listdir(src) if name.endswith(".bin"))
+            for name in sorted(store_files(store.title, names)):
+                source = os.path.join(binary, name)
+                if not os.path.isfile(source):
+                    source = os.path.join(src, name)
+                if os.path.isfile(source):
+                    copy_file(source, os.path.join(args.cache, name))
+                    copied.append(name)
+        with tempfile.NamedTemporaryFile(mode="w", dir=args.cache, delete=False) as out:
+            out.write(profile + "\n")
+        os.replace(out.name, os.path.join(args.cache, ".rt-profile"))
+        link_compute_binaries(store, args.cache)
+    print(f"[cache] {args.cache}: stamp {stamp}, RT profile {profile}, shared .code copied, shared manifest linked, "
+          + (f"precooked: {', '.join(sorted(copied))}" if copied else f"nothing precooked for this stamp (by-stamp/{stamp} absent)"))
+
+
+def cmd_import_stamp(args):
+    store = Store(args.root, args.stem, args.title)
+    store.detect_stem(args.cache, store.shared)
+    stamp = resolve_stamp(args)
+    destination = store.binary_dir(stamp, session_profile(args.cache))
+    with store.locked():
+        os.makedirs(destination, exist_ok=True)
+        for name in store_files(store.title, os.listdir(args.cache)):
+            path = os.path.join(args.cache, name)
+            if os.path.isfile(path):
+                copy_file(path, os.path.join(destination, name))
+                print(f"[cache] {destination}/{name}: {os.path.getsize(path) / 1e6:.1f} MB")
+        moved = link_compute_binaries(store, args.cache)
+        print(f"[cache] {store.compute_binaries}: {moved} compute binaries imported, {args.cache}/{store.compute_link} points there")
+
+
+def store_frames_at(store_file, digest):
+    end = os.fstat(store_file.fileno()).st_size
+    store_file.seek(0)
+    prefix = store_file.read(4096)
+    start = 8
+    while True:
+        magic = prefix.find(ZSTD_MAGIC, start + 16)
+        if magic < 0:
+            return None, []
+        offset = magic - 16
+        size, raw_size, checksum = STORE_FRAME.unpack_from(prefix, offset)
+        if size and raw_size and size <= end - magic:
+            store_file.seek(magic)
+            if digest(store_file.read(size), size) == checksum:
+                break
+        start = offset + 1
+    header_size, frames = offset, []
+    while offset + STORE_FRAME.size <= end:
+        store_file.seek(offset)
+        size, raw_size, checksum = STORE_FRAME.unpack(store_file.read(STORE_FRAME.size))
+        if not size or not raw_size or size > end - offset - STORE_FRAME.size:
+            break
+        payload = store_file.read(size)
+        if digest(payload, size) != checksum:
+            break
+        frames.append((offset, size, raw_size))
+        offset += STORE_FRAME.size + size
+    return header_size, frames
+
+
+def frame_raw(store_file, frame, decompress):
+    store_file.seek(frame[0] + STORE_FRAME.size)
+    return decompress(store_file.read(frame[1]), frame[2])
+
+
+def module_identity(raw):
+    if len(raw) < 21 or raw[0] not in (STORE_RECORD_MODULE, STORE_RECORD_TABLE):
+        return None
+    hash_ = struct.unpack_from("<Q", raw, 5)[0]
+    count = struct.unpack_from("<I", raw, 17)[0]
+    at = 21 + 4 * count
+    if raw[0] == STORE_RECORD_TABLE:
+        at += 4
+    else:
+        if len(raw) < at + 4:
+            return hash_, None
+        at += 4 + struct.unpack_from("<I", raw, at)[0]
+    return hash_, struct.unpack_from("<Q", raw, at)[0] if len(raw) >= at + 8 else None
+
+
+def drop_from_store(path, hashes):
+    digest = xxh3()
+    decompress = zstd_decompress()
+    with open(path, "rb") as handle:
+        header_size, frames = store_frames_at(handle, digest)
+        if header_size is None:
+            return None
+        end = os.fstat(handle.fileno()).st_size
+        drop, module_ids = set(), set()
+        for index, frame in enumerate(frames):
+            identity = module_identity(frame_raw(handle, frame, decompress))
+            if identity and identity[0] in hashes:
+                drop.add(index)
+                if identity[1] is not None:
+                    module_ids.update((identity[1], identity[1] ^ PLAIN_MODULE_ID_XOR))
+        pipelines = 0
+        if module_ids:
+            for index, frame in enumerate(frames):
+                if index in drop:
+                    continue
+                raw = frame_raw(handle, frame, decompress)[:33]
+                if len(raw) == 33 and raw[0] in (STORE_RECORD_PIPELINE, STORE_RECORD_NATIVE):
+                    if set(struct.unpack_from("<4Q", raw, 1)) & module_ids:
+                        drop.add(index)
+                        pipelines += 1
+        tail = end - (frames[-1][0] + STORE_FRAME.size + frames[-1][1] if frames else header_size)
+        if not drop:
+            return len(frames), 0, 0, tail
+        handle.seek(0)
+        header = handle.read(header_size)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".shaders-")
+        try:
+            os.fchmod(fd, os.stat(path).st_mode & 0o777)
+            with os.fdopen(fd, "wb") as out:
+                out.write(header)
+                for index, (offset, size, _) in enumerate(frames):
+                    if index not in drop:
+                        handle.seek(offset)
+                        out.write(handle.read(STORE_FRAME.size + size))
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
+    return len(frames), len(drop) - pipelines, pipelines, tail
+
+
+def drop_from_manifest(path, hashes):
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    layouts = {}
+    modules, pipelines = read_kpm(path, layouts)
+    kept, kept_pipelines, dm, _ = filter_kpm(modules, pipelines, hashes)
+    if dm or len(kept_pipelines) != len(pipelines):
+        write_kpm(path, kept, kept_pipelines, layouts)
+    return dm, len(pipelines) - len(kept_pipelines)
+
+
+def cmd_drop(args):
+    store = Store(args.root, args.stem, args.title)
+    store.detect_stem(store.shared, *args.cache)
+    hashes = {int(h.lower().removeprefix("0x"), 16) for h in args.hash}
+    names = ", ".join(f"{h:016x}" for h in sorted(hashes))
+    manifests = [store.kpm] + args.kpm
+    stores = list(args.store)
+    if args.stamp:
+        for profile in ("default", "emulated"):
+            stores.append(os.path.join(store.binary_dir(args.stamp, profile), store.title + ".shaders"))
+    for cache in args.cache:
+        stores.append(os.path.join(cache, store.title + ".shaders"))
+    with store.locked():
+        for path in dict.fromkeys(os.path.abspath(p) for p in manifests):
+            result = drop_from_manifest(path, hashes)
+            if result is not None:
+                print(f"[drop] {names}: {path}: {result[0]} modules, {result[1]} pipelines removed")
+        for path in dict.fromkeys(os.path.abspath(p) for p in stores):
+            if not os.path.isfile(path):
+                continue
+            result = drop_from_store(path, hashes)
+            if result is None:
+                print(f"[drop] {path}: no readable record, left as is")
+                continue
+            frames, modules, pipelines, tail = result
+            print(f"[drop] {names}: {path}: {modules} modules and {pipelines} pipelines removed out of {frames} records"
+                  + (f", {tail} bytes of incomplete tail removed" if tail and modules + pipelines else ""))
+
+
+def manifest_digest(path):
+    with open(path, "rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def binary_index_from_log(path):
+    device, count, names = None, 0, set()
+    with open(path, encoding="utf-8", errors="replace") as log:
+        for line in log:
+            header = re.fullmatch(r"kyty_precache: compute binary index ([0-9a-f]{16}) ([0-9]+)\n", line)
+            if header:
+                if device is not None:
+                    raise ValueError(f"binary index repeated in {path}")
+                device, count = header[1], int(header[2])
+            if line.startswith("kyty_precache: compute binary key "):
+                name = line.rsplit(maxsplit=1)[-1]
+                if not COMPUTE_BINARY.fullmatch(name) or not name.startswith(f"{device}-") or name in names:
+                    raise ValueError(f"invalid binary key in {path}")
+                names.add(name)
+    if device is None or count != len(names):
+        raise ValueError(f"incomplete binary index in {path}")
+    return device, names
+
+
+def cmd_index_binaries(args):
+    store = Store(args.root, args.stem, args.title)
+    store.detect_stem(store.shared)
+    with store.locked():
+        profile = requested_profile()
+        target = args.output or os.path.join(store.binary_dir(args.stamp, profile), BINARY_INDEX)
+        digest = manifest_digest(args.manifest)
+        if manifest_digest(store.kpm) != digest:
+            print("[cache] index ignored: the shared manifest changed", file=sys.stderr)
+            return 1
+        names, devices = set(), set()
+        try:
+            for log in args.logs:
+                device, keys = binary_index_from_log(log)
+                devices.add(device)
+                names.update(keys)
+            if len(devices) != 1:
+                raise ValueError("the index needs one device for all passes")
+        except ValueError as exc:
+            print(f"[cache] index ignored: {exc}", file=sys.stderr)
+            return 1
+        device = devices.pop()
+        directory = os.path.dirname(os.path.abspath(target))
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory) as staging:
+            temporary = os.path.join(staging, BINARY_INDEX)
+            with open(temporary, "w", encoding="ascii") as staged:
+                staged.write(f"{args.stamp} {digest} {profile} {device} {len(names)}\n")
+                staged.writelines(f"{name}\n" for name in sorted(names))
+            os.replace(temporary, target)
+    print(f"[cache] {len(names)} binary keys referenced for {args.stamp}, device {device}")
+    return 0
+
+
+def read_binary_index(path, stamp, digest, profile):
+    with open(path, encoding="ascii") as index:
+        fields = index.readline().split()
+        names = index.read().splitlines()
+    unique = set(names)
+    if (len(fields) != 5 or fields[:3] != [stamp, digest, profile]
+            or not re.fullmatch(r"[0-9a-f]{16}", fields[3]) or fields[4] != str(len(names))
+            or len(names) != len(unique)
+            or any(not COMPUTE_BINARY.fullmatch(name) or not name.startswith(fields[3] + "-") for name in names)):
+        raise ValueError(f"invalid or stale binary index: {path}")
+    return fields[3], unique
+
+
+def cmd_gc(args):
+    store = Store(args.root, args.stem, args.title)
+    store.detect_stem(store.shared)
+    targets = [(args.stamp, args.index), *args.also_index]
+    stamps = ", ".join(stamp for stamp, _ in targets)
+    requested = requested_profile()
+    os.makedirs(store.shared, exist_ok=True)
+    with contextlib.ExitStack() as locks:
+        gc_lock = locks.enter_context(open(store.gc_lock_path, "a"))
+        try:
+            fcntl.flock(gc_lock, (fcntl.LOCK_SH if args.dry_run else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SystemExit("[gc] another precook or gc holds the binary lock") from error
+        locks.enter_context(store.locked())
+        live, devices = set(), set()
+        try:
+            digest = manifest_digest(store.kpm)
+            for stamp, override in targets:
+                store.binary_dir(stamp, requested)
+                for profile in ("default", "emulated"):
+                    directory = store.binary_dir(stamp, profile)
+                    if profile != requested and not os.path.isfile(os.path.join(directory, store.title + ".shaders")):
+                        continue
+                    index = override if profile == requested and override else os.path.join(directory, BINARY_INDEX)
+                    device, names = read_binary_index(index, stamp, digest, profile)
+                    devices.add(device)
+                    live.update(names)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"[gc] no binary removed: {exc}") from exc
+        candidates = []
+        retained, other = 0, 0
+        entries = os.scandir(store.compute_binaries) if os.path.isdir(store.compute_binaries) else []
+        with contextlib.ExitStack() as scan:
+            if entries:
+                scan.enter_context(entries)
+            for entry in entries:
+                if not COMPUTE_BINARY.fullmatch(entry.name) or not entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.name.split("-", 1)[0] not in devices:
+                    other += 1
+                elif entry.name in live:
+                    retained += 1
+                else:
+                    candidates.append((entry.path, entry.stat(follow_symlinks=False).st_size))
+        print(f"[gc] {stamps}: {retained} referenced, {other} for other devices, "
+              f"{len(candidates)} to remove, {sum(size for _, size in candidates)} bytes", flush=True)
+        if not args.dry_run:
+            for path, _ in candidates:
+                os.unlink(path)
+            print(f"[gc] {len(candidates)} removed, {sum(size for _, size in candidates)} bytes")
+
+
+def cmd_status(args):
+    store = Store(args.root, args.stem, args.title)
+    store.detect_stem(store.shared)
+    records = read_code(store.code)
+    layouts = {}
+    modules, pipelines = read_kpm(store.kpm, layouts)
+    print(f"shared: {len(records)} shaders, {len(modules)} modules, {len(pipelines)} pipelines, "
+          f"{len(layouts)} tessellation layouts, refused {len(store.refused())}")
+    if os.path.isdir(store.compute_binaries):
+        names = [name for name in os.listdir(store.compute_binaries) if COMPUTE_BINARY.fullmatch(name)]
+        size = sum(os.path.getsize(os.path.join(store.compute_binaries, name)) for name in names)
+        print(f"compute-binaries: {len(names)} compute binaries, {size / 1e6:.1f} MB")
+    if os.path.isdir(store.by_stamp):
+        for stamp in sorted(os.listdir(store.by_stamp)):
+            for directory, _, files in sorted(os.walk(os.path.join(store.by_stamp, stamp))):
+                print(f"{os.path.relpath(directory, store.root)}: " + ", ".join(
+                    f"{f} {os.path.getsize(os.path.join(directory, f)) / 1e6:.1f} MB" for f in sorted(files)))
+
+
+def cmd_driver_cache_env(args):
+    root = os.path.abspath(args.root)
+    values = {
+        "__GL_SHADER_DISK_CACHE": "1",
+        "__GL_SHADER_DISK_CACHE_PATH": os.path.join(root, "nvcache"),
+        "__GL_SHADER_DISK_CACHE_APP_NAME": args.app_name,
+        "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1",
+        "__GL_SHADER_DISK_CACHE_SIZE": str(args.size_gib * 1024 ** 3),
+    }
+    print("unset DISPLAY XAUTHORITY")
+    for key, value in values.items():
+        print(f"export {key}={shlex.quote(value)}")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Generic store for precooked shader data: stamp, shared manifest, by-stamp store, crash recovery")
+    parser.add_argument("--root", default=os.environ.get("PRECOOK_CACHE_ROOT") or "precook-cache",
+                        help="store folder (default: $PRECOOK_CACHE_ROOT, else ./precook-cache)")
+    parser.add_argument("--stem", default=os.environ.get("PRECOOK_STEM"),
+                        help="<title id>_<APP_VER> of the title's param.sfo, read from the single .code store when omitted")
+    parser.add_argument("--title", default=os.environ.get("PRECOOK_TITLE"),
+                        help="title id when it is not what comes before the last underscore of the stem")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def add(name, func, *, cache=False, stamped=False):
+        p = sub.add_parser(name)
+        if cache:
+            p.add_argument("cache", help="a _PipelineCache folder")
+        if stamped:
+            p.add_argument("--build", help="build folder holding core/kyty/generated/kytyShaderStoreStamp.h")
+            p.add_argument("--stamp", help="stamp, 0x followed by 16 hex digits")
+        p.set_defaults(func=func)
+        return p
+
+    p = add("stamp", cmd_stamp)
+    p.add_argument("build")
+    p = add("binary-dir", cmd_binary_dir)
+    p.add_argument("--stamp", required=True)
+    p = add("init", cmd_init)
+    p.add_argument("--code", action="append", default=[])
+    p.add_argument("--kpm", action="append", default=[])
+    p = add("merge", cmd_merge, cache=True, stamped=True)
+    p.add_argument("--recover", action="store_true", help="after a crash: ignore a manifest line the game did not finish writing and keep only complete store growth")
+    p = add("checkpoint", cmd_checkpoint, cache=True, stamped=True)
+    p.add_argument("--recover", action="store_true")
+    add("prepare", cmd_prepare, cache=True, stamped=True)
+    add("import-stamp", cmd_import_stamp, cache=True, stamped=True)
+    add("signature", cmd_signature, cache=True)
+    p = add("refuse", cmd_refuse)
+    p.add_argument("hash")
+    p.add_argument("reason", nargs="*")
+    p = add("drop", cmd_drop)
+    p.add_argument("hash", nargs="+")
+    p.add_argument("--stamp")
+    p.add_argument("--cache", action="append", default=[])
+    p.add_argument("--store", action="append", default=[])
+    p.add_argument("--kpm", action="append", default=[])
+    p = add("index-binaries", cmd_index_binaries)
+    p.add_argument("--stamp", required=True)
+    p.add_argument("--manifest", required=True)
+    p.add_argument("--output")
+    p.add_argument("logs", nargs="+")
+    p = add("gc", cmd_gc)
+    p.add_argument("--stamp", required=True)
+    p.add_argument("--index")
+    p.add_argument("--also-index", nargs=2, action="append", default=[], metavar=("STAMP", "INDEX"))
+    p.add_argument("--dry-run", action="store_true")
+    add("status", cmd_status)
+    p = add("driver-cache-env", cmd_driver_cache_env)
+    p.add_argument("--app-name", default="precook")
+    p.add_argument("--size-gib", type=int, default=16)
+
+    args = parser.parse_args(argv)
+    return args.func(args) or 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

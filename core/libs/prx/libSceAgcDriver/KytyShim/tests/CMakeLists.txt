@@ -59,6 +59,20 @@ if(Python3_Interpreter_FOUND)
             ${CMAKE_SOURCE_DIR}/tools/tests/test_frame_profile.py $<TARGET_FILE:kyty_shim_frame_profile_tests>)
     set_tests_properties(kyty_shim_frame_profile PROPERTIES TIMEOUT 60)
 endif()
+
+add_test_executable(kyty_shim_frame_profile_report_tests ${CMAKE_CURRENT_SOURCE_DIR}/FrameProfileReport.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_frame_profile_report_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_frame_profile_report_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_frame_profile_report_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_frame_profile_report_tests PRIVATE Kyty::gpu libkernel libc)
+foreach(mode unit default off explicit)
+    add_test(NAME kyty_shim_frame_profile_report_${mode} COMMAND kyty_shim_frame_profile_report_tests
+            ${CMAKE_CURRENT_BINARY_DIR}/frame_profile_report_scratch ${mode})
+    set_tests_properties(kyty_shim_frame_profile_report_${mode} PROPERTIES TIMEOUT 60
+            PASS_REGULAR_EXPRESSION "kyty_shim_frame_profile_report: ok ${mode}" FAIL_REGULAR_EXPRESSION "FAILED")
+endforeach()
 endif()
 
 if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
@@ -112,17 +126,7 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test(NAME kyty_shim_image_atomic_formats COMMAND kyty_shim_image_atomic_formats_tests)
     add_test(NAME kyty_shim_image_atomic_bindings COMMAND kyty_shim_image_atomic_formats_tests --bindings)
     set_tests_properties(kyty_shim_image_atomic_formats kyty_shim_image_atomic_bindings PROPERTIES TIMEOUT 20)
-endif()
 
-find_package(Threads REQUIRED)
-add_test_executable(kyty_shim_readback_publication_tests ${CMAKE_CURRENT_SOURCE_DIR}/ReadbackPublication.cpp)
-configure_host_test_executable(kyty_shim_readback_publication_tests)
-target_include_directories(kyty_shim_readback_publication_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
-target_link_libraries(kyty_shim_readback_publication_tests PRIVATE Threads::Threads)
-add_test(NAME kyty_shim_readback_publication COMMAND kyty_shim_readback_publication_tests)
-set_tests_properties(kyty_shim_readback_publication PROPERTIES TIMEOUT 20)
-
-if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test_executable(kyty_shim_image_format_diagnostics_tests ${CMAKE_CURRENT_SOURCE_DIR}/ImageFormatDiagnostics.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
     target_include_directories(kyty_shim_image_format_diagnostics_tests PRIVATE ${LIBS_INCLUDE_DIR})
     configure_host_test_executable(kyty_shim_image_format_diagnostics_tests)
@@ -133,6 +137,14 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test(NAME kyty_shim_image_format_diagnostics COMMAND kyty_shim_image_format_diagnostics_tests)
     set_tests_properties(kyty_shim_image_format_diagnostics PROPERTIES TIMEOUT 20)
 endif()
+
+find_package(Threads REQUIRED)
+add_test_executable(kyty_shim_readback_publication_tests ${CMAKE_CURRENT_SOURCE_DIR}/ReadbackPublication.cpp)
+configure_host_test_executable(kyty_shim_readback_publication_tests)
+target_include_directories(kyty_shim_readback_publication_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
+target_link_libraries(kyty_shim_readback_publication_tests PRIVATE Threads::Threads)
+add_test(NAME kyty_shim_readback_publication COMMAND kyty_shim_readback_publication_tests)
+set_tests_properties(kyty_shim_readback_publication PROPERTIES TIMEOUT 20)
 
 add_test_executable(kyty_shim_replay_sampling_tests ${CMAKE_CURRENT_SOURCE_DIR}/ReplaySampling.cpp)
 configure_host_test_executable(kyty_shim_replay_sampling_tests)
@@ -266,6 +278,14 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_ordered_readback PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=1"
             PASS_REGULAR_EXPRESSION "kyty_shim_ordered_readback: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ExactNonFaultReadback.cpp)
+    add_test_executable(kyty_shim_exact_nonfault_readback_tests ${CMAKE_CURRENT_SOURCE_DIR}/ExactNonFaultReadbackMain.cpp)
+    configure_host_test_executable(kyty_shim_exact_nonfault_readback_tests)
+    target_link_libraries(kyty_shim_exact_nonfault_readback_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_exact_nonfault_readback COMMAND kyty_shim_exact_nonfault_readback_tests)
+    set_tests_properties(kyty_shim_exact_nonfault_readback PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=1"
+            PASS_REGULAR_EXPRESSION "kyty_shim_exact_nonfault_readback: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
@@ -314,14 +334,68 @@ if(NOT ANYPS5_KYTY_DLL)
             PASS_REGULAR_EXPRESSION "kyty_shim_write_fault_tracking: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
-if(NOT WIN32)
-    add_test_executable(kyty_shim_tracker_transitions_tests ${CMAKE_CURRENT_SOURCE_DIR}/TrackerTransitions.cpp
-            ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
-    target_include_directories(kyty_shim_tracker_transitions_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(kyty_shim_tracker_transitions_tests PRIVATE Kyty::gpu libkernel libc)
+if(NOT WIN32 OR NOT ANYPS5_KYTY_DLL)
+    if(WIN32)
+        add_test_executable(kyty_shim_tracker_transitions_tests ${CMAKE_CURRENT_SOURCE_DIR}/TrackerTransitions.cpp
+                ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/pageManager.cpp
+                ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/memoryTracker.cpp
+                ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/trackerTrace.cpp)
+        target_include_directories(kyty_shim_tracker_transitions_tests PRIVATE ${LIBS_INCLUDE_DIR}
+                $<TARGET_PROPERTY:Kyty::gpu,INTERFACE_INCLUDE_DIRECTORIES>)
+        target_compile_definitions(kyty_shim_tracker_transitions_tests PRIVATE FMT_HEADER_ONLY=1)
+        add_dependencies(kyty_shim_tracker_transitions_tests kyty_gpu)
+        target_link_libraries(kyty_shim_tracker_transitions_tests PRIVATE synchronization)
+        configure_host_test_executable(kyty_shim_tracker_transitions_tests)
+    else()
+        add_test_executable(kyty_shim_tracker_transitions_tests ${CMAKE_CURRENT_SOURCE_DIR}/TrackerTransitions.cpp
+                ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+        target_include_directories(kyty_shim_tracker_transitions_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(kyty_shim_tracker_transitions_tests PRIVATE Kyty::gpu libkernel libc)
+    endif()
     add_test(NAME kyty_shim_tracker_transitions COMMAND kyty_shim_tracker_transitions_tests)
     set_tests_properties(kyty_shim_tracker_transitions PROPERTIES TIMEOUT 60
             PASS_REGULAR_EXPRESSION "kyty_shim_tracker_transitions: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    if(WIN32)
+        set_tests_properties(kyty_shim_tracker_transitions PROPERTIES TIMEOUT 30)
+    endif()
+endif()
+
+if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+    add_test_executable(kyty_shim_tracker_replay_tests
+            ${CMAKE_CURRENT_SOURCE_DIR}/TrackerReplay.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/TrackerReplayStubs.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/pageManager.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/memoryTracker.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/graphics/host_gpu/trackerTrace.cpp)
+    target_include_directories(kyty_shim_tracker_replay_tests PRIVATE ${LIBS_INCLUDE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR} $<TARGET_PROPERTY:Kyty::gpu,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(kyty_shim_tracker_replay_tests PRIVATE
+            ANYPS5_KYTY_TRACKER_TRACE=1 ANYPS5_KYTY_TRACKER_REPLAY=1 FMT_HEADER_ONLY=1)
+    add_dependencies(kyty_shim_tracker_replay_tests kyty_gpu)
+    if(WIN32)
+        target_link_libraries(kyty_shim_tracker_replay_tests PRIVATE synchronization)
+    endif()
+    configure_host_test_executable(kyty_shim_tracker_replay_tests)
+    add_test(NAME kyty_shim_tracker_replay COMMAND kyty_shim_tracker_replay_tests --self-test)
+    set_tests_properties(kyty_shim_tracker_replay PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "kyty_shim_tracker_replay: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+endif()
+
+if(WIN32 AND NOT ANYPS5_KYTY_DLL)
+    add_library(kyty_shim_fatal_exit_module SHARED ${CMAKE_CURRENT_SOURCE_DIR}/FatalExitModule.cpp)
+    set_target_properties(kyty_shim_fatal_exit_module PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<1:${ANYPS5_TEST_OUTPUT_DIRECTORY}>")
+    add_test_executable(kyty_shim_fatal_exit_tests ${CMAKE_CURRENT_SOURCE_DIR}/FatalExit.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/common/assert.cpp
+            ${CMAKE_SOURCE_DIR}/core/kyty/common/subsystems.cpp)
+    target_include_directories(kyty_shim_fatal_exit_tests PRIVATE ${LIBS_INCLUDE_DIR}
+            $<TARGET_PROPERTY:Kyty::gpu,INTERFACE_INCLUDE_DIRECTORIES>)
+    target_compile_definitions(kyty_shim_fatal_exit_tests PRIVATE FMT_HEADER_ONLY=1)
+    add_dependencies(kyty_shim_fatal_exit_tests kyty_gpu)
+    target_link_libraries(kyty_shim_fatal_exit_tests PRIVATE kyty_shim_fatal_exit_module libc)
+    add_test(NAME kyty_shim_fatal_exit COMMAND kyty_shim_fatal_exit_tests)
+    set_tests_properties(kyty_shim_fatal_exit PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "kyty_shim_fatal_exit: ok" FAIL_REGULAR_EXPRESSION "FAILED"
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
@@ -409,6 +483,12 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_mirror_windows PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0"
             PASS_REGULAR_EXPRESSION "kyty_shim_mirror_windows: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME kyty_shim_guest_host_dma_buf_sparse COMMAND kyty_shim_mirror_windows_tests sparse-import)
+        set_tests_properties(kyty_shim_guest_host_dma_buf_sparse PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+                ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_HOST_IMPORT_DMA_BUF=1"
+                PASS_REGULAR_EXPRESSION "kyty_shim_mirror_windows: sparse import ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    endif()
     add_test(NAME kyty_shim_mirror_windows_checked COMMAND kyty_shim_mirror_windows_tests)
     set_tests_properties(kyty_shim_mirror_windows_checked PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_MIRROR_CHECK=1"
@@ -436,6 +516,13 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     add_test(NAME kyty_shim_stored_spirv_record COMMAND kyty_shim_stored_spirv_record_tests)
     set_tests_properties(kyty_shim_stored_spirv_record PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "kyty_shim_stored_spirv_record: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    if(NOT ANYPS5_KYTY_TRACKER_TRACE)
+        add_test(NAME kyty_shim_tracker_trace_off_warning COMMAND kyty_shim_image_write_back_alias_tests --tracker-trace-warning-only)
+        set_tests_properties(kyty_shim_tracker_trace_off_warning PROPERTIES TIMEOUT 25
+                ENVIRONMENT "KYTY_TRACKER_TRACE=tracker-trace-test.bin"
+                PASS_REGULAR_EXPRESSION "KYTY_TRACKER_TRACE requires an instrumented build[^~]*kyty_shim_tracker_trace_off_warning: ok"
+                FAIL_REGULAR_EXPRESSION "skipped|terminate called|FAILED")
+    endif()
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/BufferCachePages.cpp)
     add_test_executable(kyty_shim_buffer_cache_pages_tests ${CMAKE_CURRENT_SOURCE_DIR}/BufferCachePagesMain.cpp)
     configure_host_test_executable(kyty_shim_buffer_cache_pages_tests)
@@ -507,6 +594,14 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         set_tests_properties(kyty_shim_indirect_dispatch_dimensions PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
                 ENVIRONMENT "KYTY_GPU_PIPELINE=0"
                 PASS_REGULAR_EXPRESSION "kyty_shim_indirect_dispatch_dimensions: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+        target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/R8ImageAtomicOr.cpp)
+        add_test_executable(kyty_shim_r8_image_atomic_or_tests ${CMAKE_CURRENT_SOURCE_DIR}/R8ImageAtomicOrMain.cpp)
+        configure_host_test_executable(kyty_shim_r8_image_atomic_or_tests)
+        target_link_libraries(kyty_shim_r8_image_atomic_or_tests PRIVATE libSceAgcDriver libkernel libc)
+        add_test(NAME kyty_shim_r8_image_atomic_or COMMAND kyty_shim_r8_image_atomic_or_tests)
+        set_tests_properties(kyty_shim_r8_image_atomic_or PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+                ENVIRONMENT "KYTY_GPU_PIPELINE=0;KYTY_WRITE_BACK_IMAGES=1;KYTY_COMPARE_WRITE_BACK=1"
+                PASS_REGULAR_EXPRESSION "kyty_shim_r8_image_atomic_or: ok" FAIL_REGULAR_EXPRESSION "FAILED")
         add_test(NAME kyty_shim_bulk_clear_readback
                 COMMAND kyty_shim_indirect_dispatch_dimensions_tests bulk-clear-readback)
         set_tests_properties(kyty_shim_bulk_clear_readback PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
@@ -701,6 +796,17 @@ add_test(NAME kyty_shim_empty_buffer_variants_off COMMAND kyty_shim_empty_buffer
 set_tests_properties(kyty_shim_empty_buffer_variants_off PROPERTIES TIMEOUT 20 ENVIRONMENT "KYTY_SHARE_EMPTY_BUFFERS=0"
         PASS_REGULAR_EXPRESSION "kyty_shim_empty_buffer_variants_off: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_buffer_reach_tests ${CMAKE_CURRENT_SOURCE_DIR}/BufferReach.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_buffer_reach_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_buffer_reach_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_buffer_reach_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_buffer_reach_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_buffer_reach COMMAND kyty_shim_buffer_reach_tests)
+set_tests_properties(kyty_shim_buffer_reach PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_buffer_reach: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_manifest_startup_tests ${CMAKE_CURRENT_SOURCE_DIR}/ManifestStartup.cpp)
 configure_host_test_executable(kyty_shim_manifest_startup_tests)
 target_include_directories(kyty_shim_manifest_startup_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
@@ -767,10 +873,20 @@ if(NOT ANYPS5_KYTY_DLL)
     if(MINGW)
         target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE stdc++ gcc_eh)
     endif()
-    target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE Kyty::gpu libkernel libc)
+    if(WIN32)
+        target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE
+                "$<TARGET_GENEX_EVAL:kyty_shim_sampled_descriptor_budget_tests,$<TARGET_PROPERTY:Kyty::gpu,INTERFACE_LINK_LIBRARIES>>"
+                Kyty::gpu libSceAgcDriver libkernel libc)
+    else()
+        target_link_libraries(kyty_shim_sampled_descriptor_budget_tests PRIVATE Kyty::gpu libkernel libc)
+    endif()
     add_test(NAME kyty_shim_sampled_descriptor_budget COMMAND kyty_shim_sampled_descriptor_budget_tests)
     set_tests_properties(kyty_shim_sampled_descriptor_budget PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "kyty_shim_sampled_descriptor_budget: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    if(WIN32)
+        set_property(TEST kyty_shim_sampled_descriptor_budget APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+    endif()
 endif()
 
 add_test_executable(kyty_shim_gpu_control_loads_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuControlLoads.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
@@ -793,6 +909,13 @@ set_tests_properties(kyty_shim_speculative_compile PROPERTIES TIMEOUT 60 ENVIRON
 add_test(NAME kyty_shim_speculative_compile_required COMMAND kyty_shim_speculative_compile_tests required)
 set_tests_properties(kyty_shim_speculative_compile_required PROPERTIES TIMEOUT 60 ENVIRONMENT "KYTY_FALLBACKS=0"
         PASS_REGULAR_EXPRESSION "buffer descriptor has reserved dst_sel" FAIL_REGULAR_EXPRESSION "did not stop")
+target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/LinkedPlanSwitch.cpp)
+add_test_executable(kyty_shim_linked_plan_switch_tests ${CMAKE_CURRENT_SOURCE_DIR}/LinkedPlanSwitchMain.cpp)
+configure_host_test_executable(kyty_shim_linked_plan_switch_tests)
+target_link_libraries(kyty_shim_linked_plan_switch_tests PRIVATE libSceAgcDriver libkernel libc)
+add_test(NAME kyty_shim_linked_plan_switch COMMAND kyty_shim_linked_plan_switch_tests)
+set_tests_properties(kyty_shim_linked_plan_switch PROPERTIES TIMEOUT 60
+        PASS_REGULAR_EXPRESSION "kyty_shim_linked_plan_switch: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test_executable(kyty_shim_tiled_layout_tests ${CMAKE_CURRENT_SOURCE_DIR}/TiledLayout.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_tiled_layout_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(kyty_shim_tiled_layout_tests PRIVATE Kyty::gpu libkernel libc)
@@ -863,6 +986,21 @@ add_test(NAME kyty_shim_mesh_lds_atomic_load_draw COMMAND kyty_shim_mesh_lds_ato
 set_tests_properties(kyty_shim_mesh_lds_atomic_load_draw PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_mesh_lds_atomic_load_draw: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_atomic_divergent_barrier_tests ${CMAKE_CURRENT_SOURCE_DIR}/AtomicDivergentBarrier.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_atomic_divergent_barrier_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_atomic_divergent_barrier_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_atomic_divergent_barrier_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_atomic_divergent_barrier_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_atomic_divergent_barrier_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_atomic_divergent_barrier COMMAND kyty_shim_atomic_divergent_barrier_tests)
+set_tests_properties(kyty_shim_atomic_divergent_barrier PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_atomic_divergent_barrier: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_atomic_divergent_barrier_gpu COMMAND kyty_shim_atomic_divergent_barrier_tests gpu)
+set_tests_properties(kyty_shim_atomic_divergent_barrier_gpu PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_atomic_divergent_barrier_gpu: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 if(NOT ANYPS5_KYTY_DLL)
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/MeshLdsWgpPad.cpp)
     if(WIN32)
@@ -884,6 +1022,31 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_mesh_lds_wgp_pad_draw COMMAND kyty_shim_mesh_lds_wgp_pad_tests draw)
     set_tests_properties(kyty_shim_mesh_lds_wgp_pad_draw PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_mesh_lds_wgp_pad_draw: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/MeshOutputLayerWindows.cpp)
+    if(WIN32)
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/MeshOutputLayerWindows.cpp
+                TARGET_DIRECTORY libSceAgcDriver PROPERTIES
+                INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include"
+                COMPILE_OPTIONS "-fno-extern-tls-init")
+    else()
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/MeshOutputLayerWindows.cpp
+                TARGET_DIRECTORY libSceAgcDriver PROPERTIES
+                INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include")
+    endif()
+    add_test_executable(kyty_shim_mesh_output_layer_windows_tests ${CMAKE_CURRENT_SOURCE_DIR}/MeshOutputLayerWindowsMain.cpp)
+    configure_host_test_executable(kyty_shim_mesh_output_layer_windows_tests)
+    target_link_libraries(kyty_shim_mesh_output_layer_windows_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_mesh_output_layer_windows COMMAND kyty_shim_mesh_output_layer_windows_tests)
+    set_tests_properties(kyty_shim_mesh_output_layer_windows PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "kyty_shim_mesh_output_layer_windows: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_mesh_output_layer_windows_draw COMMAND kyty_shim_mesh_output_layer_windows_tests draw)
+    set_tests_properties(kyty_shim_mesh_output_layer_windows_draw PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_mesh_output_layer_windows_draw: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_mesh_output_layer_windows_draw_no_gpl COMMAND kyty_shim_mesh_output_layer_windows_tests draw)
+    set_tests_properties(kyty_shim_mesh_output_layer_windows_draw_no_gpl PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_PIPELINE_LIBRARIES=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_mesh_output_layer_windows_draw: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/GplGeneratedModuleLifetime.cpp)
     if(WIN32)
@@ -913,7 +1076,7 @@ if(NOT ANYPS5_KYTY_DLL)
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
-    add_test_executable(kyty_shim_recompiler_robustness_tests ${CMAKE_CURRENT_SOURCE_DIR}/RecompilerRobustness.cpp ${CMAKE_CURRENT_SOURCE_DIR}/FixedLoopTail.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+    add_test_executable(kyty_shim_recompiler_robustness_tests ${CMAKE_CURRENT_SOURCE_DIR}/RecompilerRobustness.cpp ${CMAKE_CURRENT_SOURCE_DIR}/FixedLoopTail.cpp ${CMAKE_CURRENT_SOURCE_DIR}/LoopGuardBarriers.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
     target_include_directories(kyty_shim_recompiler_robustness_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/../fuzz)
     target_include_directories(kyty_shim_recompiler_robustness_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
     configure_host_test_executable(kyty_shim_recompiler_robustness_tests)
@@ -924,6 +1087,9 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_recompiler_robustness COMMAND kyty_shim_recompiler_robustness_tests)
     set_tests_properties(kyty_shim_recompiler_robustness PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "kyty_shim_recompiler_robustness: ok"
             FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_recompiler_loop_guard_barriers COMMAND kyty_shim_recompiler_robustness_tests loop-guard-barriers)
+    set_tests_properties(kyty_shim_recompiler_loop_guard_barriers PROPERTIES TIMEOUT 60
+            PASS_REGULAR_EXPRESSION "loop-guard-barriers: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_recompiler_float_mode COMMAND kyty_shim_recompiler_robustness_tests float-mode-bits)
     set_tests_properties(kyty_shim_recompiler_float_mode PROPERTIES TIMEOUT 60 PASS_REGULAR_EXPRESSION "kyty_shim_recompiler_robustness: ok"
             FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
@@ -945,6 +1111,9 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_recompiler_sampler_spill_phi COMMAND kyty_shim_recompiler_robustness_tests sampler-spill-phi)
     set_tests_properties(kyty_shim_recompiler_sampler_spill_phi PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "sampler-spill-phi: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_recompiler_image_spill_other_lane COMMAND kyty_shim_recompiler_robustness_tests image-spill-other-lane)
+    set_tests_properties(kyty_shim_recompiler_image_spill_other_lane PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "image-spill-other-lane: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_recompiler_phi_reachability COMMAND kyty_shim_recompiler_robustness_tests phi-reachability)
     set_tests_properties(kyty_shim_recompiler_phi_reachability PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "phi-reachability: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
@@ -994,6 +1163,23 @@ set_tests_properties(kyty_shim_compute_runtime_image_table_wide PROPERTIES TIMEO
 add_test(NAME kyty_shim_compute_narrow_image_atomic COMMAND kyty_shim_compute_execution_tests narrow-image-atomic)
 set_tests_properties(kyty_shim_compute_narrow_image_atomic PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_compute_narrow_image_atomic_subgroups COMMAND kyty_shim_compute_execution_tests narrow-image-atomic-subgroups)
+set_tests_properties(kyty_shim_compute_narrow_image_atomic_subgroups PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_compute_narrow_image_atomic_ops COMMAND kyty_shim_compute_execution_tests narrow-image-atomic-ops)
+set_tests_properties(kyty_shim_compute_narrow_image_atomic_ops PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_r8_image_atomic_bindings_tests ${CMAKE_CURRENT_SOURCE_DIR}/R8ImageAtomicBindings.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_r8_image_atomic_bindings_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_r8_image_atomic_bindings_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_r8_image_atomic_bindings_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_r8_image_atomic_bindings_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_r8_image_atomic_bindings_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_r8_image_atomic_bindings COMMAND kyty_shim_r8_image_atomic_bindings_tests)
+set_tests_properties(kyty_shim_r8_image_atomic_bindings PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_r8_image_atomic_bindings: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_compute_cube_array COMMAND kyty_shim_compute_execution_tests cube-array)
 set_tests_properties(kyty_shim_compute_cube_array PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "cube array coordinates: 14 cases checked" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
@@ -1095,6 +1281,14 @@ if(NOT ANYPS5_KYTY_DLL)
     set_tests_properties(kyty_shim_image_heap_dispatch_barriers PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_dispatch_barriers: ok"
             FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_dcc_epoch COMMAND kyty_shim_descriptor_tables_tests heap-dcc-epoch)
+    set_tests_properties(kyty_shim_image_heap_dcc_epoch PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_dcc_epoch: ok"
+            FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_slot_barriers COMMAND kyty_shim_descriptor_tables_tests heap-slot-barriers)
+    set_tests_properties(kyty_shim_image_heap_slot_barriers PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_slot_barriers: ok"
+            FAIL_REGULAR_EXPRESSION "FAILED")
     add_test(NAME kyty_shim_image_heap_global_table COMMAND kyty_shim_descriptor_tables_tests heap-global-table)
     set_tests_properties(kyty_shim_image_heap_global_table PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_global_table: ok"
@@ -1128,7 +1322,9 @@ if(NOT ANYPS5_KYTY_DLL)
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
-    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapReads.cpp)
+    target_sources(libSceAgcDriver PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapReads.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapDepthAndBcFormats.cpp)
     add_test_executable(kyty_shim_image_heap_reads_tests ${CMAKE_CURRENT_SOURCE_DIR}/ImageHeapReadsMain.cpp)
     configure_host_test_executable(kyty_shim_image_heap_reads_tests)
     target_link_libraries(kyty_shim_image_heap_reads_tests PRIVATE libSceAgcDriver libkernel libc)
@@ -1147,6 +1343,10 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_image_heap_format_reads COMMAND kyty_shim_image_heap_reads_tests formats)
     set_tests_properties(kyty_shim_image_heap_format_reads PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_format_reads: ok"
+            FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_image_heap_depth_and_bc_reads COMMAND kyty_shim_image_heap_reads_tests depth-bc)
+    set_tests_properties(kyty_shim_image_heap_depth_and_bc_reads PROPERTIES TIMEOUT 90 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_depth_and_bc_reads: ok"
             FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
     add_test(NAME kyty_shim_image_heap_reads_crowded COMMAND kyty_shim_image_heap_reads_tests crowded)
     set_tests_properties(kyty_shim_image_heap_reads_crowded PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
@@ -1670,6 +1870,17 @@ add_test(NAME kyty_shim_uniform_scalar_loads COMMAND kyty_shim_uniform_scalar_lo
 set_tests_properties(kyty_shim_uniform_scalar_loads PROPERTIES TIMEOUT 60
         PASS_REGULAR_EXPRESSION "kyty_shim_uniform_scalar_loads: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_submit_stats_tests ${CMAKE_CURRENT_SOURCE_DIR}/SubmitStats.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_submit_stats_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_submit_stats_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_submit_stats_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_submit_stats_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_submit_stats COMMAND kyty_shim_submit_stats_tests)
+set_tests_properties(kyty_shim_submit_stats PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_submit_stats: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_ab_switches_tests ${CMAKE_CURRENT_SOURCE_DIR}/AbSwitches.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_ab_switches_tests PRIVATE ${LIBS_INCLUDE_DIR})
 configure_host_test_executable(kyty_shim_ab_switches_tests)
@@ -1917,7 +2128,8 @@ set_tests_properties(kyty_shim_cross_queue_recycled_label_serial PROPERTIES TIME
 if(WIN32)
     set_property(TEST kyty_shim_buffer_null_range kyty_shim_uniform_scalar_replay kyty_shim_empty_buffer_replay
             kyty_shim_empty_buffer_replay_off kyty_shim_bda_load_forms kyty_shim_packed_buffer_format kyty_shim_formatted_buffer_norm
-            kyty_shim_indirect_buffer_stores
+            kyty_shim_indirect_buffer_stores kyty_shim_indirect_format_loads kyty_shim_loop_guard_marks
+            kyty_shim_bda_pointer_chase kyty_shim_bda_guest_miss_last_word kyty_shim_bda_guest_miss_store_then_read
             kyty_shim_buffer_bounds_replay
             kyty_shim_generic_compute_replay
             kyty_shim_bda_submission_sync kyty_shim_indexed_buffer_reads
@@ -2007,4 +2219,8 @@ target_link_libraries(kyty_shim_runtime_table_pools_tests PRIVATE
 add_test(NAME kyty_shim_runtime_table_pools COMMAND kyty_shim_runtime_table_pools_tests)
 set_tests_properties(kyty_shim_runtime_table_pools PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_runtime_table_pools: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+add_test(NAME kyty_shim_descriptor_pool_budget COMMAND kyty_shim_descriptor_pool_oversize_tests budget)
+set_tests_properties(kyty_shim_descriptor_pool_budget PROPERTIES TIMEOUT 30
+        PASS_REGULAR_EXPRESSION "kyty_shim_descriptor_pool_budget: ok"
+        FAIL_REGULAR_EXPRESSION "FAILED")
 endif()

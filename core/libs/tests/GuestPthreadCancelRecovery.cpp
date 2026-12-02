@@ -351,7 +351,7 @@ static void DestroyedSignaledCondition(ConditionWaitMode mode, bool recursive, b
 #endif
     *context.slot = nullptr;
     InitializeSignaledCondition(context, recursive);
-    const std::weak_ptr<TimedWait::Condition> retained = (*context.slot)->_cv;
+    const std::weak_ptr<PthreadCondState> retained = (*context.slot)->_state;
     SignaledConditionWorker worker{&context, 0};
     Pthread thread = nullptr;
     Require(scePthreadCreate(&thread, nullptr, SignaledConditionWaiter, &worker, nullptr) == 0);

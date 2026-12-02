@@ -25,6 +25,7 @@ private:
 	bool m_previous;
 };
 
+[[noreturn]] void TerminateWithoutTeardown(int code);
 [[noreturn]] void DbgExitHandler(char const* file, int line, std::string_view text);
 [[noreturn]] void DbgExitIfHandler(char const* expr, char const* file, int line);
 [[noreturn]] void DbgNotImplementedHandler(char const* expr, char const* file, int line);

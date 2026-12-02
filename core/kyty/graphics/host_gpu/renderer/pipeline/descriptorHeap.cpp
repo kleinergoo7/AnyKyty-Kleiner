@@ -371,9 +371,16 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	if (!m_master_semaphore.IsFree(m_pending_pools.front().second)) {
 		m_master_semaphore.Refresh();
 	}
-	if (m_master_semaphore.IsFree(m_pending_pools.front().second) && Holds(m_pending_pools.front().first.sizes, needs)) {
-		auto pool = std::move(m_pending_pools.front().first);
-		m_pending_pools.pop_front();
+	auto reusable = m_pending_pools.end();
+	for (auto it = m_pending_pools.begin(); it != m_pending_pools.end() && m_master_semaphore.IsFree(it->second); ++it) {
+		if (Holds(it->first.sizes, needs)) {
+			reusable = it;
+			break;
+		}
+	}
+	if (reusable != m_pending_pools.end()) {
+		auto pool = std::move(reusable->first);
+		m_pending_pools.erase(reusable);
 		EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
 		UsePool(std::move(pool));
 	} else if (Holds(DescriptorPoolSizes, needs)) {
@@ -544,15 +551,12 @@ size_t DescriptorHeap::ReclaimOneShotUnderPressure() {
 		    reached, submitted, current, m_one_shot_pools.size(), m_pending_pools.size(), m_table_pending.size()));
 		return 0;
 	}
-	const auto semaphore = m_master_semaphore.Handle();
-	const vk::SemaphoreWaitInfo wait {.semaphoreCount = 1, .pSemaphores = &semaphore, .pValues = &target};
-	constexpr uint64_t WaitNs = 25'000'000;
-	const auto result = m_graphics.device.waitSemaphores(&wait, WaitNs);
-	const size_t reclaimed = result == vk::Result::eSuccess ? ReclaimCompletedPools() : 0;
+	m_master_semaphore.Wait(target);
+	const size_t reclaimed = ReclaimCompletedPools();
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-descriptors] waited for submitted retirement {} (GPU {}, submitted {}, current {}): {}; "
+	    "[kyty-descriptors] waited for submitted retirement {} (GPU {}, submitted {}, current {}); "
 	    "reclaimed {} descriptor pools\n",
-	    target, reached, submitted, current, vk::to_string(result), reclaimed));
+	    target, reached, submitted, current, reclaimed));
 	return reclaimed;
 #else
 	return completed;
@@ -631,7 +635,16 @@ vk::DescriptorSet DescriptorHeap::AllocateOneShot(vk::DescriptorSetLayout layout
 	    vk::to_string(previous_result), counts));
 
 	auto one_shot = TryAllocateOneShot(layout, sizes, next);
-	if (DescriptorMemoryPressure(one_shot.result) && ReclaimOneShotUnderPressure() != 0) {
+	bool trimmed  = false;
+	while (DescriptorMemoryPressure(one_shot.result)) {
+		if (ReclaimOneShotUnderPressure() == 0) {
+			if (trimmed) break;
+			trimmed = true;
+			m_graphics.TrimRecycledImages();
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-descriptors] one-shot {} still failed with {} after every submitted retirement; trimmed recycled images\n",
+			    one_shot.operation, vk::to_string(one_shot.result)));
+		}
 		one_shot = TryAllocateOneShot(layout, sizes, next);
 	}
 	if (one_shot.result != vk::Result::eSuccess) {
@@ -681,8 +694,21 @@ void DescriptorHeap::CreateDescriptorPool(std::span<const vk::DescriptorPoolSize
 	create.pPoolSizes    = sizes.data();
 	Pool pool;
 	pool.sizes.assign(sizes.begin(), sizes.end());
-	EXIT_IF(MemoryTelemetry::Create(m_graphics.device, create, pool.pool) !=
-	        vk::Result::eSuccess);
+	auto result  = MemoryTelemetry::Create(m_graphics.device, create, pool.pool);
+	bool trimmed = false;
+	while (DescriptorMemoryPressure(result)) {
+		if (ReclaimOneShotUnderPressure() == 0) {
+			if (trimmed) break;
+			trimmed = true;
+			m_graphics.TrimRecycledImages();
+		}
+		Log::WriteToConsoleAndLog(fmt::format("[kyty-descriptors] descriptor pool creation returned {}; retrying after reclaiming\n",
+		                                      vk::to_string(result)));
+		result = MemoryTelemetry::Create(m_graphics.device, create, pool.pool);
+	}
+	if (result != vk::Result::eSuccess) {
+		EXIT("descriptor pool creation failed: %s with nothing left to reclaim\n", vk::to_string(result).c_str());
+	}
 	UsePool(std::move(pool));
 }
 

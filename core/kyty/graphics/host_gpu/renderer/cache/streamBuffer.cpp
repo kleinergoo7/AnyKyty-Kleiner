@@ -238,6 +238,29 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 			log_spill(size);
 		}
 	}
+	if (result == vk::Result::eErrorOutOfDeviceMemory || result == vk::Result::eErrorOutOfHostMemory) {
+		LOGF("Buffer allocation failed with %s: size=%" PRIu64 ", memory_usage=%u; trimming recycled images and retrying\n",
+		     vk::to_string(result).c_str(), size, static_cast<unsigned>(usage));
+		graphics.TrimRecycledImages();
+		allocation_info.flags &= ~VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
+		result = static_cast<vk::Result>(
+		    vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &allocation_info,
+		                    &native_buffer, &m_allocation, &allocation_result));
+		m_allocator = graphics.allocator;
+		if (result != vk::Result::eSuccess && graphics.spill_allocator != nullptr) {
+			VmaAllocationCreateInfo spill_info = allocation_info;
+			spill_info.requiredFlags           = 0;
+			spill_info.pool                    = VK_NULL_HANDLE;
+			if (usage == MemoryUsage::DeviceLocal) spill_info.usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
+			result = static_cast<vk::Result>(
+			    vmaCreateBuffer(graphics.spill_allocator, static_cast<const VkBufferCreateInfo*>(buffer_info), &spill_info,
+			                    &native_buffer, &m_allocation, &allocation_result));
+			if (result == vk::Result::eSuccess) {
+				m_allocator = graphics.spill_allocator;
+				log_spill(size);
+			}
+		}
+	}
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 		EXIT("Buffer allocation failed: %s, size=%" PRIu64 ", memory_usage=%u, flags=0x%x\n",

@@ -571,26 +571,6 @@ std::string PipelineCacheTitleId() {
 	return title_id;
 }
 
-bool LdsLaneSyncEnabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY76_LDS_SYNC");
-		const bool  on    = value == nullptr || std::strcmp(value, "0") != 0;
-		Log::WriteToConsoleAndLog(on ? "76 LDS lane sync: on (wave64 halves)\n" : "76 LDS lane sync: off\n");
-		return on;
-	}();
-	return enabled;
-}
-
-bool F32ProductNoContractionEnabled() {
-	static const bool enabled = [] {
-		const char* value = std::getenv("KYTY_F32_PRODUCT_NO_CONTRACTION");
-		const bool  on    = value == nullptr || std::strcmp(value, "0") != 0;
-		Log::WriteToConsoleAndLog(on ? "f32 product NoContraction: on\n" : "f32 product NoContraction: off\n");
-		return on;
-	}();
-	return enabled;
-}
-
 std::filesystem::path PipelineCacheDirectory() {
 	std::filesystem::path directory = "_PipelineCache";
 	if (Config::RayTracingStatsEnabled() && RayTracing::NativeTraversals()) {
@@ -1207,14 +1187,46 @@ bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
 }
 #endif
 
-std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPipelineKey& key) const {
-	return XXH3_64bits(&key, sizeof(key));
-}
-
 std::span<const uint32_t> PipelineCache::Program::FunctionCode() const {
 	return call_source
 	    ? std::span<const uint32_t>(call_source->linked->code).subspan(call_source->code.size())
 	    : std::span<const uint32_t>{};
+}
+
+void PipelineCache::Program::UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan plan) {
+	if (!call_source || call_source->expand_calls || !call_source->linked) {
+		resource_plan = std::move(plan);
+		return;
+	}
+	const auto code     = FunctionCode();
+	auto       previous = std::exchange(plan_code, std::vector<uint32_t>(code.begin(), code.end()));
+	auto       parked   = std::exchange(resource_plan, std::move(plan));
+	std::erase_if(linked_plans, [&](const LinkedPlan& kept) { return kept.function_code == plan_code; });
+	KeepLinkedPlan(previous, std::move(parked));
+}
+
+void PipelineCache::Program::KeepLinkedPlan(std::span<const uint32_t> code, ShaderRecompiler::IR::ResourcePlan plan) {
+	const auto same = [&](std::span<const uint32_t> other) { return std::ranges::equal(other, code); };
+	if (code.empty() || same(plan_code) || linked_plans.size() >= LinkedPlanCap ||
+	    std::ranges::any_of(linked_plans, [&](const LinkedPlan& kept) { return same(kept.function_code); })) {
+		return;
+	}
+	linked_plans.push_back({.function_code = {code.begin(), code.end()}, .plan = std::move(plan)});
+}
+
+bool PipelineCache::Program::RestoreLinkedPlan() {
+	if (!call_source || call_source->expand_calls || !call_source->linked || plan_code.empty()) return false;
+	const auto code = FunctionCode();
+	if (!std::ranges::equal(plan_code, code)) {
+		const auto found = std::ranges::find_if(linked_plans, [&](const LinkedPlan& kept) {
+			return std::ranges::equal(kept.function_code, code);
+		});
+		if (found == linked_plans.end()) return false;
+		std::swap(resource_plan, found->plan);
+		std::swap(plan_code, found->function_code);
+	}
+	resource_plan.source_reads = call_source->reads;
+	return true;
 }
 
 #if defined(ANYPS5_KYTY)
@@ -1298,7 +1310,7 @@ ShaderModule* PipelineCache::Program::ShareModule(const ShaderRecompiler::IR::Re
 		shared.shared_variant = true;
 		static const bool logged = [] {
 			const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
-			return value != nullptr && std::strcmp(value, "1") == 0;
+			return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0);
 		}();
 		if (logged) {
 			PipelineCacheLog("[kyty-variant] share stage={} shader={:016x} module={:016x} @{}",
@@ -1547,7 +1559,7 @@ namespace {
 bool ShaderVariantLog() {
 	static const bool on = [] {
 		const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0);
 	}();
 	return on;
 }
@@ -1972,6 +1984,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (cached.call_source) {
 				source_changed     = cached.RefreshCallSource(runtime);
 				runtime.call_words = cached.call_source->call_words;
+				if (source_changed && !cached.call_source->refresh_failed) {
+					LockPrograms();
+					source_changed = !cached.RestoreLinkedPlan();
+					UnlockPrograms();
+				}
 				materialized       = !source_changed && !cached.call_source->refresh_failed;
 			}
 			if (materialized) {
@@ -2005,6 +2022,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				return nullptr;
 			}
 			runtime.call_words = cached.call_source->call_words;
+			if (source_changed && cached.RestoreLinkedPlan()) source_changed = false;
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data_cursor, failed);
 #if defined(ANYPS5_KYTY)
 			specialized = !source_changed;
@@ -2056,10 +2074,13 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (entry == m_program_cache.end()) {
 		if (const auto* sister = serve_sampler_form()) return sister;
 	}
+	bool translating = false;
 	struct TranslateScope {
 		uint64_t                              hash;
 		const bool&                           retry_buffers;
 		const bool&                           retry_samplers;
+		const char*                           reason;
+		const bool&                           translated_now;
 		std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
 		~TranslateScope() {
 			static const auto threshold = std::chrono::milliseconds([] {
@@ -2075,13 +2096,24 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (cause.empty() && (retry_samplers || retry_buffers)) {
 				cause = retry_samplers ? " cause=other-key:rs" : " cause=other-key:rb";
 			}
-			if (now - started >= threshold) {
+			if (cause.empty()) cause = fmt::format(" cause={}", reason);
+			if (translated_now) {
+				Common::FrameProfile::Count(Common::FrameProfile::Counter::Translations);
+				Common::FrameProfile::Count(
+				    Common::FrameProfile::Counter::TranslateUs,
+				    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(now - started).count()));
+			}
+			if (translated_now || now - started >= threshold) {
 				PipelineCacheLog("[kyty-gpl] translate {:.3f} s 0x{:016x}{} @{}",
 				                 std::chrono::duration<double>(now - started).count(), hash, cause,
 				                 now.time_since_epoch().count());
 			}
 		}
-	} const translate_scope {params.hash, retry_runtime_buffers, retry_runtime_samplers};
+	} const translate_scope {params.hash, retry_runtime_buffers, retry_runtime_samplers,
+	                         entry == m_program_cache.end() ? "new-program"
+	                         : source_changed               ? "call-target"
+	                                                        : "no-module",
+	                         translating};
 	(void)TakeAddedCause();
 	t_translated_module = {};
 #endif
@@ -2164,6 +2196,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	} else {
 		translated = ShaderRecompiler::TranslateProgram(params.code, options);
 	}
+#if defined(ANYPS5_KYTY)
+	translating = true;
+#endif
 	if (entry == m_program_cache.end()) {
 		auto retained = source.HasCalls()
 		                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
@@ -2171,15 +2206,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		entry = m_program_cache.emplace(m_lookup_key, Program {
 		    .call_source   = std::move(retained),
 		    .expand_cache  = std::move(expand_cache),
-		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
 		}).first;
 		auto& program = entry->second;
+		program.UseLinkedPlan(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
 		if (!ShaderRecompiler::IR::MaterializeResources(program.resource_plan, runtime,
 		                                                program.resources, program.specialization)) {
 			return skip_failure(program.resource_plan);
 		}
 	} else if (source_changed) {
-		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+		entry->second.UseLinkedPlan(ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
 		if (const auto* module = entry->second.FindModule<true>(runtime, push_data_cursor, failed)) {
 			return bind(*module);
 		}
@@ -2282,14 +2317,22 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	WarmSrtWalkers();
 	const uint32_t compile_workers =
 	    std::clamp<uint32_t>(std::thread::hardware_concurrency() / 2u, CompileWorkers, 16u);
-	for (uint32_t i = 0; i < compile_workers; i++) {
-		m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
+	{
+		std::lock_guard lock(m_job_mutex);
+		for (uint32_t i = 0; i < compile_workers; i++) {
+			m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
+			++m_workers_active;
+		}
 	}
 #if defined(ANYPS5_KYTY)
 	if (m_libraries != nullptr) {
 		const auto& chain = PipelineChainThreads();
-		for (uint32_t i = 0; i < chain.threads; i++) {
-			m_chain_threads.emplace_back([this, i] { ChainWorker(i); });
+		{
+			std::lock_guard lock(m_chain_mutex);
+			for (uint32_t i = 0; i < chain.threads; i++) {
+				m_chain_threads.emplace_back([this, i] { ChainWorker(i); });
+				++m_chain_active;
+			}
 		}
 		if (chain.capped) {
 			PipelineCacheLog("[kyty-gpl] KYTY_PIPELINE_CHAIN_THREADS={} is above {}: {} pipeline chain threads run",
@@ -2309,17 +2352,22 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			return *end == '\0' && parsed != 0 ? static_cast<uint32_t>(std::clamp<uint64_t>(parsed, 1u, 16u))
 			                                   : fallback;
 		}();
-		for (uint32_t i = 0; i < async_threads; i++) {
-			m_async_threads.emplace_back([this](const std::stop_token& stop) { AsyncPipelineWorker(stop); });
-		}
-#if defined(ANYPS5_KYTY)
-		if (!m_graphics.precache_rebuild_vulkan) {
-			constexpr uint32_t RehydrateThreads = 6;
-			for (uint32_t i = 0; i < RehydrateThreads; i++) {
-				m_rehydrate_threads.emplace_back([this](const std::stop_token& stop) { RehydrateWorker(stop); });
+		{
+			std::lock_guard lock(m_async_mutex);
+			for (uint32_t i = 0; i < async_threads; i++) {
+				m_async_threads.emplace_back([this](const std::stop_token& stop) { AsyncPipelineWorker(stop); });
+				++m_async_active;
 			}
-		}
+#if defined(ANYPS5_KYTY)
+			if (!m_graphics.precache_rebuild_vulkan) {
+				constexpr uint32_t RehydrateThreads = 6;
+				for (uint32_t i = 0; i < RehydrateThreads; i++) {
+					m_rehydrate_threads.emplace_back([this](const std::stop_token& stop) { RehydrateWorker(stop); });
+					++m_async_active;
+				}
+			}
 #endif
+		}
 	}
 	m_async_handoff = !m_async_threads.empty() || m_manifest_warm;
 	StartPrecompile();
@@ -2335,6 +2383,36 @@ void PipelineCache::CancelCompileWaits() {
 
 void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
 	m_cancel_on_stop.emplace(std::move(stop), std::function<void()>([this] { CancelCompileWaits(); }));
+}
+
+bool PipelineCache::StopCompileWorkersUntil(std::chrono::steady_clock::time_point deadline) {
+	if (m_compile_workers_stopped) return true;
+	m_cancel_on_stop.reset();
+	CancelCompileWaits();
+	m_driver_cache_timer.request_stop();
+	RequestStopPrecompile();
+#if defined(ANYPS5_KYTY)
+	RequestStopChains();
+#endif
+	RequestStopWorkers();
+	RequestStopManifest();
+	RequestStopAsyncPipelines();
+#if defined(ANYPS5_KYTY)
+	if (m_libraries != nullptr) m_libraries->RequestStop();
+#endif
+	if (!m_foreground_compile.JoinUntil(deadline)) return false;
+	if (!WaitPrecompileUntil(deadline)) return false;
+#if defined(ANYPS5_KYTY)
+	if (!WaitChainsUntil(deadline)) return false;
+#endif
+	if (!WaitWorkersUntil(deadline)) return false;
+	if (!WaitManifestUntil(deadline)) return false;
+	if (!WaitAsyncPipelinesUntil(deadline)) return false;
+#if defined(ANYPS5_KYTY)
+	if (m_libraries != nullptr && !m_libraries->StopUntil(deadline)) return false;
+#endif
+	StopCompileWorkers();
+	return true;
 }
 
 void PipelineCache::StopCompileWorkers() {
@@ -3594,6 +3672,17 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 }
 
 void PipelineCache::CompileWorker(const std::stop_token& stop) {
+	struct ActiveGuard {
+		PipelineCache& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard guard_lock(owner.m_job_mutex);
+				--owner.m_workers_active;
+			}
+			owner.m_workers_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_ShaderCompile");
 	for (;;) {
 		std::unique_ptr<CompileJob> job;
@@ -3635,12 +3724,24 @@ void PipelineCache::CompileWorker(const std::stop_token& stop) {
 	}
 }
 
-void PipelineCache::StopWorkers() {
+void PipelineCache::RequestStopWorkers() {
 	{
 		std::lock_guard lock(m_job_mutex);
 		m_stopping = true;
+		for (auto& thread: m_workers) {
+			thread.request_stop();
+		}
 	}
 	m_job_available.notify_all();
+}
+
+bool PipelineCache::WaitWorkersUntil(std::chrono::steady_clock::time_point deadline) {
+	std::unique_lock lock(m_job_mutex);
+	return m_workers_done.wait_until(lock, deadline, [this] { return m_workers_active == 0; });
+}
+
+void PipelineCache::StopWorkers() {
+	RequestStopWorkers();
 	m_workers.clear();
 }
 
@@ -3673,17 +3774,37 @@ void PipelineCache::QueueChain(std::unique_ptr<ChainJob>&& job) {
 	m_chain_available.notify_one();
 }
 
-void PipelineCache::StopChains() {
+void PipelineCache::RequestStopChains() {
 	{
 		std::lock_guard lock(m_chain_mutex);
 		m_chain_stopping = true;
 		m_chain_jobs.clear();
 	}
 	m_chain_available.notify_all();
+}
+
+bool PipelineCache::WaitChainsUntil(std::chrono::steady_clock::time_point deadline) {
+	std::unique_lock lock(m_chain_mutex);
+	return m_chain_done.wait_until(lock, deadline, [this] { return m_chain_active == 0; });
+}
+
+void PipelineCache::StopChains() {
+	RequestStopChains();
 	m_chain_threads.clear();
 }
 
 void PipelineCache::ChainWorker(uint32_t index) {
+	struct ActiveGuard {
+		PipelineCache& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard lock(owner.m_chain_mutex);
+				--owner.m_chain_active;
+			}
+			owner.m_chain_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineChain");
 	PlaceBackgroundCompileThread(false);
 	ShaderRecompiler::IR::UsePlanScratchSlot(ShaderRecompiler::IR::ResourcePlan::FirstChainScratchSlot + index);
@@ -3995,7 +4116,7 @@ void PipelineCache::LogPipelineUse() {
 	                 compute.s300, compute.never);
 }
 
-void PipelineCache::StopAsyncPipelines() {
+void PipelineCache::RequestStopAsyncPipelines() {
 	{
 		std::lock_guard lock(m_async_mutex);
 		m_async_stopping = true;
@@ -4003,13 +4124,28 @@ void PipelineCache::StopAsyncPipelines() {
 		m_async_sibling_jobs.clear();
 #if defined(ANYPS5_KYTY)
 		m_rehydrate_jobs.clear();
+		for (auto& thread: m_rehydrate_threads) {
+			thread.request_stop();
+		}
 #endif
+		for (auto& thread: m_async_threads) {
+			thread.request_stop();
+		}
 	}
 	m_async_available.notify_all();
 #if defined(ANYPS5_KYTY)
 	m_rehydrate_available.notify_all();
 #endif
 	m_async_finished.notify_all();
+}
+
+bool PipelineCache::WaitAsyncPipelinesUntil(std::chrono::steady_clock::time_point deadline) {
+	std::unique_lock lock(m_async_mutex);
+	return m_async_done.wait_until(lock, deadline, [this] { return m_async_active == 0; });
+}
+
+void PipelineCache::StopAsyncPipelines() {
+	RequestStopAsyncPipelines();
 	m_async_threads.clear();
 #if defined(ANYPS5_KYTY)
 	m_rehydrate_threads.clear();
@@ -4018,6 +4154,17 @@ void PipelineCache::StopAsyncPipelines() {
 
 #if defined(ANYPS5_KYTY)
 void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
+	struct ActiveGuard {
+		PipelineCache& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard lock(owner.m_async_mutex);
+				--owner.m_async_active;
+			}
+			owner.m_async_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineRehydrate");
 	for (;;) {
 		AsyncPipelineJob job;
@@ -4073,6 +4220,17 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 #endif
 
 void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
+	struct ActiveGuard {
+		PipelineCache& owner;
+		~ActiveGuard() {
+			{
+				std::lock_guard lock(owner.m_async_mutex);
+				--owner.m_async_active;
+			}
+			owner.m_async_done.notify_all();
+		}
+	};
+	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineAsync");
 	for (;;) {
 		AsyncPipelineJob job;
@@ -4162,10 +4320,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 }
 
 SampledDescriptorLimits ReadSampledDescriptorLimits(const GraphicContext& graphics) {
-	vk::PhysicalDeviceVulkan12Properties heap_limits {};
-	vk::PhysicalDeviceProperties2        properties {};
-	properties.pNext = &heap_limits;
-	graphics.physical_device.getProperties2(&properties);
+	const auto& heap_limits = graphics.GetVulkan12Properties();
 	return {.plain                = graphics.GetPhysicalDeviceProperties().limits,
 	        .heap_images          = graphics.image_heap_capacity != 0u ? graphics.image_heap_capacity
 	                                                                   : ImageHeap::LayoutCapacity(graphics),
@@ -4904,7 +5059,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
                                                             const DrawRenderState& state,
                                                             const DrawTargets&     targets,
                                                             bool                   allow_async,
-                                                            bool                   native_bindings, bool ready_only) {
+                                                            bool                   native_bindings, bool ready_only,
+                                                            MeshLayerWindow        layer_window) {
 	KYTY_FRAME_STAGE(PipelineLookup);
 	if (m_foreground_compile.Cancelled()) {
 		const auto* module = state.ps_active ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
@@ -5081,6 +5237,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #endif
 	} else if (!mesh && static_params.topology == vk::PrimitiveTopology::ePatchList) {
 		static_params.patch_control_points = 3;
+	}
+	if (mesh && layer_window.count != 0u) {
+		static_params.mesh_layer_base  = layer_window.base;
+		static_params.mesh_layer_count = layer_window.count;
 	}
 
 	if (!mesh) {
@@ -5943,7 +6103,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		auto compiled = m_foreground_compile.Run([this, &module] {
 			ForegroundPipeline created;
 #if defined(ANYPS5_KYTY)
-			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache, ComputePipelineCacheMode::KnownMiss);
+			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache, ComputePipelineCacheMode::Full);
 #else
 			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache);
 #endif

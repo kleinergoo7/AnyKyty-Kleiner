@@ -22,7 +22,7 @@ AnyKyty is this fork's default branch: AnyPS5 running PS5 titles with the Kyty g
 | `core/libs/prx/libSceAgcDriver/KytyShim/` | The glue between Kyty and AnyPS5: memory, faults, entry points, presentation, settings (`src/Config.cpp`), and most tests (`tests/`) |
 | `core/libs/prx/` | AnyPS5's reimplemented system libraries (`libc`, `libkernel`, `libSceAgc`, `libSceVideoOut`…) |
 | `core/relinker/` | The relinker, which converts a PS5 executable into a native Linux or Windows program |
-| `tools/` | Checks, measurement and analysis scripts |
+| `tools/` | Checks, measurement and analysis scripts. `tools/precache/` and `tools/graphics-precache/` precook a title's shaders ([PRECOOK_INTERNALS.md](PRECOOK_INTERNALS.md)) |
 | `docs/dev/`, `docs/user/` | Documentation; [ANYKYTY.md](../user/ANYKYTY.md) is the user page, [ANYKYTY_SETTINGS.md](ANYKYTY_SETTINGS.md) the settings for developers, [THIRD_PARTY_KYTY.md](THIRD_PARTY_KYTY.md) the full reference of the Kyty core and its settings |
 
 A frame goes through the stages in order, one thread each: the command processor decodes the title's command buffers, Resolve prepares resources ahead, Execute records each draw and dispatch (the CPU limit on GPU-driven titles), Record submits to Vulkan.
@@ -76,10 +76,10 @@ On Windows: `relinker --windows source/input.elf app.exe`, plus `--to-intel` on 
 Build the shim test executables and run them as the CI does (the exact list is the "Run the shim tests" step of the [AnyKyty workflow](../../.github/workflows/anykyty.yml)):
 
 ```sh
-mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|agc_kyty_shaders_tests):' | tr -d ':' | sort -u)
+mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
 cmake --build build --target "${tests[@]}" --parallel "$(nproc)"
 sudo sysctl -w vm.unprivileged_userfaultfd=1 vm.max_map_count=2147483642
-ctest --test-dir build -R '^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|agc_kyty_shaders)$' --output-on-failure --timeout 300
+ctest --test-dir build -R '^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|agc_kyty_shaders|guest_clock_pause(_scaled)?)$' --output-on-failure --timeout 300
 ```
 
 The GPU tests need a Vulkan GPU; without one they report a skip. For a change to the shader recompiler or the renderer, also run the tests you touched with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` on the base and on your change, and check that no new `VUID-` error appears.
@@ -106,9 +106,13 @@ Numbers are taken with the default settings, warm caches (play the scene once, t
 
 **A change that cannot be switched while running** (shader compile forms, the command processor thread, thread placement): two sessions, same scene, with the flip telemetry. Give each run a new `APS5_VIDEOOUT_TELEMETRY_DIR` and the same `APS5_VIDEOOUT_FLIP_TIMING=FIRST:COUNT`, then `python3 tools/videoout_flip_compare.py base/videoout.jsonl change/videoout.jsonl --baseline-revision <sha> --candidate-revision <sha>` ([more](../user/ANYKYTY.md#contributing)).
 
+**Where the time goes**: every run profiles itself by default into `_FrameProfile/<date>_<time>/` of the working directory, with a `flame.svg` and a short `report.md` written by the emulator itself, no Python needed. [PROFILING.md](PROFILING.md) says how to read them, how to open the live window and how to attach a run to an issue. `KYTY_FRAME_PROFILE=0` turns it off.
+
 **Stutters**: `KYTY_SESSION_LOG=<file>` with the flip telemetry, then `python3 tools/kyty_pipeline_stalls.py videoout.jsonl <file> --top 10`.
 
 **Shader waits**: `python3 tools/stall-report.py <session directory>` classifies every `[kyty-gpl] stall` and `translate` of a session by the reason no prepared form served it: the `cause=` the build writes on the line, or one inferred from the manifests of the session. `--variants` ranks the fields of the variant key by the variants they make.
+
+**Precook and compilations in game**: a title should start with nothing left to compile. [PRECOOK.md](../user/PRECOOK.md) is the user guide, [PRECOOK_INTERNALS.md](PRECOOK_INTERNALS.md) the pipeline, the stamp and what invalidates a precook. Run the title with `KYTY_PIPELINE_COMPILE_AUDIT=1 KYTY_SHADER_VARIANT_LOG=1` and pass its stderr to `python3 tools/kyty_precook_audit.py <log> --require-zero`; a change to the shader recompiler (`core/kyty/graphics/shader/`) changes the stamp and every precook, so say so in the pull request.
 
 You do not need every game: the maintainers run one title per engine family (Unity, Unreal Engine 4, an in-house engine designed for the PS5, an in-house engine of the PS4 era) on each integration.
 

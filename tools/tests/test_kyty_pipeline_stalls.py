@@ -162,6 +162,72 @@ class KytyPipelineStallTests(unittest.TestCase):
         self.assertEqual(gap["frame_ms"], 5)
         self.assertEqual(gap["overlaps"], {})
 
+    def test_ranks_successful_compute_creation_calls_without_grouping_variants(self):
+        log = self.session_log(
+            "[kyty-gpl] compute-driver 0.010000 s 0x1111111111111111 module=10 spirv_words=100 mode=create result=Success @200000000\n"
+            "[kyty-gpl] compute-driver 0.030000 s 0x1111111111111111 module=11 spirv_words=200 mode=create result=Success @300000000\n"
+            "[kyty-gpl] compute-driver 0.020000 s 0x2222222222222222 module=12 spirv_words=300 mode=create result=Success @400000000\n"
+            "[kyty-gpl] compute-driver 0.100000 s 0x3333333333333333 module=13 spirv_words=400 mode=create result=ErrorOutOfHostMemory @500000000\n"
+            "[kyty-gpl] compute-driver 0.200000 s 0x4444444444444444 module=14 spirv_words=500 mode=lookup result=Success @600000000\n"
+            "[kyty-gpl] translate 0.500 s 0x5555555555555555 @700000000\n"
+        )
+        report = tool.rank_kyty_compute_creates(log)
+        self.assertEqual(report["format"], "aps5-kyty-compute-creates/1")
+        self.assertEqual(report["recorded_successful_create_calls"], 3)
+        self.assertEqual(report["summed_create_call_ms"], 60)
+        self.assertEqual([(call["shader"], call["module"], call["spirv_words"], call["duration_ms"])
+                          for call in report["top_calls"]], [
+            ("1111111111111111", 11, 200, 30),
+            ("2222222222222222", 12, 300, 20),
+            ("1111111111111111", 10, 100, 10),
+        ])
+        limited = tool.rank_kyty_compute_creates(log, limit=2)
+        self.assertEqual(limited["top_calls"], report["top_calls"][:2])
+        self.assertEqual(limited["recorded_successful_create_calls"], 3)
+        self.assertEqual(limited["summed_create_call_ms"], 60)
+
+    def test_compute_creation_default_top_twenty_and_malformed_rows(self):
+        log = self.session_log("".join(
+            f"[kyty-gpl] compute-driver 0.{index:06d} s 0x{index:016x} module={index} spirv_words={index} mode=create result=Success @1000000000\n"
+            for index in range(1, 23)
+        ))
+        report = tool.rank_kyty_compute_creates(log)
+        self.assertEqual(report["recorded_successful_create_calls"], 22)
+        self.assertEqual(len(report["top_calls"]), 20)
+        self.assertEqual(report["top_calls"][0]["module"], 22)
+        self.assertEqual(report["top_calls"][-1]["module"], 3)
+        for row in (
+            "[kyty-gpl] compute-driver 0.010000 s 0x0123456789abcdef module=1 spirv_words=10 mode=create result=Success @\n",
+            "[kyty-gpl] compute-driver 0.010000 s 0x0123456789abcdef module=1 spirv_words=10 mode=create result=Success @100000000",
+        ):
+            with self.subTest(row=row), self.assertRaises(ValueError):
+                tool.rank_kyty_compute_creates(self.session_log(row))
+
+    def test_cli_compute_creation_mode_without_videoout(self):
+        log = self.session_log(
+            "[kyty-gpl] compute-driver 0.012345 s 0x0123456789abcdef module=7 spirv_words=900 mode=create result=Success @100000000\n"
+        )
+        command = [sys.executable, "-B", tool.__file__, "--compute-creates", str(log)]
+        result = subprocess.run([*command, "--json"], check=True, capture_output=True, text=True, encoding="utf-8")
+        report = json.loads(result.stdout)
+        self.assertEqual(report["recorded_successful_create_calls"], 1)
+        self.assertEqual(report["top_calls"][0]["duration_ms"], 12.345)
+        result = subprocess.run(command, check=True, capture_output=True, text=True, encoding="utf-8")
+        self.assertIn("summed creation call time 12.345 ms", result.stdout)
+        self.assertIn("concurrent call time, not wall time", result.stdout)
+        self.assertIn("0x0123456789abcdef | 7 | 900 | 12.345", result.stdout)
+        for invalid in ([sys.executable, "-B", tool.__file__, str(log)], [*command, str(log)]):
+            with self.subTest(invalid=invalid):
+                result = subprocess.run(invalid, capture_output=True, text=True, encoding="utf-8")
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+        bad_log = self.session_log("[kyty-gpl] compute-driver 0.010000 s 0x0123456789abcdef module=7 spirv_words=900 mode=create result=Success @\n")
+        bad_command = [sys.executable, "-B", tool.__file__, "--compute-creates", str(bad_log)]
+        result = subprocess.run(bad_command, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("malformed Kyty compute-driver record", result.stderr)
+
     def test_cli_json_and_input_failure(self):
         telemetry = self.telemetry([(100_000_000, 1_000), (120_000_000, 6_000), (160_000_000, 46_000)])
         log = self.session_log("")
@@ -170,8 +236,9 @@ class KytyPipelineStallTests(unittest.TestCase):
         report = json.loads(result.stdout)
         gap, = report["gaps"]
         self.assertEqual((gap["from_flip"], gap["to_flip"], gap["frame_ms"]), (32, 33, 40))
-        self.session_log("[kyty-gpl] translate 0.010 s 0x0123456789abcdef @")
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+        bad_log = self.session_log("[kyty-gpl] translate 0.010 s 0x0123456789abcdef @")
+        bad_command = [sys.executable, "-B", tool.__file__, str(telemetry), str(bad_log), "--top", "1", "--json"]
+        result = subprocess.run(bad_command, capture_output=True, text=True, encoding="utf-8")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
         self.assertTrue(result.stderr)

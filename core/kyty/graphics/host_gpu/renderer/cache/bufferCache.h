@@ -135,6 +135,8 @@ public:
 	}
 	bool                   DropFreedRange(uint64_t vaddr, uint64_t size);
 	void                   InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noexcept;
+	void                   InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size,
+	                                                   std::vector<std::pair<uint64_t, uint64_t>>& gpu_pages) noexcept;
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
 	                                  bool guest_fault = false);
 	static void            LogReadbackSummary();
@@ -157,6 +159,8 @@ public:
 	                                                       HeapWriteSource writer = HeapWriteSource::Immediate);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainRangeWithProvenWrites(uint64_t vaddr, uint64_t size,
 	                                                                       std::span<const GuestRange> writes);
+	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainReach(uint64_t vaddr, uint64_t size, GuestRange reach, bool is_written,
+	                                                       bool is_texel_buffer, std::span<const GuestRange> writes);
 	bool PrepareDeviceAddressRead(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
@@ -198,11 +202,15 @@ public:
 	};
 	static ReadbackBulkStore ExchangeReadbackBulkStore(ReadbackBulkStore store) noexcept;
 	static void NoteReplayedRead();
+	static void NoteReplayedWrite();
+	static void NoteReplayedCompletion();
+	static void NoteReplayedEarly(uint64_t count);
+	void        ApplyReplayedWrite(uint64_t vaddr, uint64_t size);
 	static void AllowReplayAfterReadback(uint8_t load_size) noexcept;
 	static bool TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied) noexcept;
 	static void NoteReplayAfterReadback(bool replayed) noexcept;
 	void        WaitReadbackRelease();
-	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size);
+	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing = true);
 	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);
@@ -335,6 +343,7 @@ public:
 	}
 
 private:
+	void MaterializePendingLabels(uint64_t address, uint64_t bytes);
 	friend struct BufferCacheTestAccess;
 	friend struct UploadBatchFlushTestAccess;
 	friend struct MirrorWindowsTestAccess;
@@ -353,6 +362,11 @@ private:
 	[[nodiscard]] uint64_t Frame() const noexcept;
 	void                   EvictOldBlocks();
 	void                   EvictBlocks(const GuestMirror::Runs& runs);
+	void                   ForgetBlocks(const GuestMirror::Runs& runs);
+	void                   RelieveGuestMirror();
+	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason);
+	uint64_t               GiveBackBlocks(uint64_t bytes, uint32_t older_than, const char* what, const char* reason);
+	void                   AdmitMirrorGrowth(uint64_t vaddr, uint64_t size);
 	void                   CheckMirrorRange(uint64_t vaddr, uint64_t size) noexcept;
 	void                   CheckMirrorCopies(std::span<const vk::BufferCopy> copies) noexcept;
 	WriteFaultOwner InvalidateGuestWriteFault(uint64_t vaddr);
@@ -502,8 +516,10 @@ private:
 	std::array<GpuLineRange, GpuLineMemo>         m_gpu_line_memo {};
 	size_t                                        m_gpu_line_memo_next = 0;
 	void NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept;
+	void ApplyPendingReplayedWrites();
 	void ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void UnmarkGpuModified(uint64_t vaddr, uint64_t size);
+	void HandOverGpuToCpu(uint64_t cpu_vaddr, uint64_t cpu_size, uint64_t gpu_begin, uint64_t gpu_end);
 	void UnmarkPagesWithoutGpuBytes(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const noexcept;
 	std::array<RangeSet, 16>                          m_checked_color_metadata;
@@ -594,6 +610,10 @@ private:
 	uint64_t                     m_guest_mirror_line   = 0;
 	uint64_t                     m_guest_mirror_frames = 0;
 	uint64_t                     m_guest_mirror_evictions = 0;
+	uint64_t                     m_mirror_given_back      = 0;
+	uint64_t                     m_mirror_given_up        = 0;
+	int64_t                      m_last_relief_ns         = 0;
+	static constexpr int64_t     ReliefPeriodNs           = 5'000'000;
 	void                      MarkMirrorLinesWritten(uint64_t vaddr, uint64_t size, uint64_t tick);
 	void                      AddMirrorLine(uint64_t line);
 	void                      RecordMirrorCopies(CommandBuffer& command);

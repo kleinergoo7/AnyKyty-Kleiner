@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "graphics/host_gpu/trackerTrace.h"
 
 namespace Libs::Graphics {
 
@@ -12,10 +13,28 @@ thread_local std::vector<MemoryTracker::DeferredProtect> MemoryTracker::s_deferr
 #endif
 
 MemoryTracker::MemoryTracker(PageManager& page_manager): m_page_manager(page_manager) {
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+	TrackerTrace::Call trace(TrackerTrace::Op::TrackerCreate, reinterpret_cast<uintptr_t>(this));
+#endif
 	m_regions = std::make_unique<std::atomic<RegionManager*>[]>(REGION_COUNT);
 }
 
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+MemoryTracker::~MemoryTracker() {
+	TrackerTrace::Call trace(TrackerTrace::Op::TrackerDestroy, reinterpret_cast<uintptr_t>(this));
+	if (trace.Active()) {
+		uint64_t digest = 0x6A09E667F3BCC908ull;
+		for (const auto& manager: m_region_storage) {
+			Common::ScopedLock lock(manager->lock);
+			digest = (digest ^ manager->TraceDigest()) * 0x100000001B3ull;
+		}
+		trace.Result(digest, m_region_storage.size());
+	}
+	m_region_storage.clear();
+}
+#else
 MemoryTracker::~MemoryTracker() = default;
+#endif
 
 #if KYTY_BUILD == KYTY_BUILD_DEBUG
 void MemoryTracker::ValidateGpuDirtyPages(const RangeSet& dirty, uint64_t vaddr, uint64_t size,
@@ -71,33 +90,42 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 }
 
 bool MemoryTracker::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
+	TrackerTrace::Call trace(TrackerTrace::Op::IsRegionCpuModified, vaddr, size);
 	ValidateRange(vaddr, size);
 	const auto last = (vaddr + size - 1) / TRACKER_REGION_SIZE;
 	for (auto index = vaddr / TRACKER_REGION_SIZE; index <= last; index++) {
 		const auto* manager = m_regions[index].load(std::memory_order_acquire);
 		if (manager == nullptr) {
+			trace.Result(true);
 			return true;
 		}
 		const auto begin = std::max(vaddr, index * TRACKER_REGION_SIZE);
 		const auto end   = std::min(vaddr + size, (index + 1) * TRACKER_REGION_SIZE);
 		if (manager->IsModifiedUnlocked<DirtySource::Cpu>(begin - index * TRACKER_REGION_SIZE, end - begin)) {
+			trace.Result(true);
 			return true;
 		}
 	}
+	trace.Result(false);
 	return false;
 }
 
 bool MemoryTracker::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
+	TrackerTrace::Call trace(TrackerTrace::Op::IsRegionGpuModified, vaddr, size);
 	if (!MayBeGpuModified(vaddr, size)) {
 		ValidateRange(vaddr, size);
+		trace.Result(false);
 		return false;
 	}
-	return Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+	const bool result = Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		return manager->IsModifiedUnlocked<DirtySource::Gpu>(offset, bytes);
 	});
+	trace.Result(result);
+	return result;
 }
 
 void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
+	TrackerTrace::Call trace(TrackerTrace::Op::MarkRegionAsCpuModified, vaddr, size);
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		Common::ScopedLock lock(manager->lock);
 		manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
@@ -105,10 +133,44 @@ void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
+	TrackerTrace::Call trace(TrackerTrace::Op::UnmarkRegionAsGpuModified, vaddr, size);
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		Common::ScopedLock lock(manager->lock);
 		manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
 	});
+}
+
+void MemoryTracker::HandOverGpuToCpu(uint64_t gpu_vaddr, uint64_t gpu_size, uint64_t cpu_vaddr, uint64_t cpu_size) {
+	ValidateRange(gpu_vaddr, gpu_size);
+	ValidateRange(cpu_vaddr, cpu_size);
+	const auto gpu_begin = Common::AlignDown(gpu_vaddr, TRACKER_PAGE_SIZE);
+	const auto gpu_end   = Common::AlignUp(gpu_vaddr + gpu_size, TRACKER_PAGE_SIZE);
+	const auto cpu_begin = Common::AlignDown(cpu_vaddr, TRACKER_PAGE_SIZE);
+	const auto cpu_end   = Common::AlignUp(cpu_vaddr + cpu_size, TRACKER_PAGE_SIZE);
+	if (cpu_begin < gpu_begin) {
+		MarkRegionAsCpuModified(cpu_begin, std::min(cpu_end, gpu_begin) - cpu_begin);
+	}
+	const auto last_index = (gpu_end - 1) / TRACKER_REGION_SIZE;
+	for (auto index = gpu_begin / TRACKER_REGION_SIZE; index <= last_index; index++) {
+		auto* manager = m_regions[index].load(std::memory_order_acquire);
+		if (manager == nullptr) continue;
+		const auto region_base = index * TRACKER_REGION_SIZE;
+		const auto chunk_begin = std::max(gpu_begin, region_base);
+		const auto chunk_end   = std::min(gpu_end, region_base + TRACKER_REGION_SIZE);
+		const auto ov_begin    = std::max(chunk_begin, cpu_begin);
+		const auto ov_end      = std::min(chunk_end, cpu_end);
+		Common::ScopedLock lock(manager->lock);
+		if (ov_begin < ov_end) {
+			manager->HandOverGpuToCpu(chunk_begin - region_base, chunk_end - chunk_begin,
+			                          ov_begin - region_base, ov_end - ov_begin);
+		} else {
+			manager->ChangeState<DirtySource::Gpu, false>(chunk_begin - region_base, chunk_end - chunk_begin);
+		}
+	}
+	if (cpu_end > gpu_end) {
+		const auto tail = std::max(cpu_begin, gpu_end);
+		MarkRegionAsCpuModified(tail, cpu_end - tail);
+	}
 }
 
 }

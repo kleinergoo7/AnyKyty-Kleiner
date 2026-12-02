@@ -3,6 +3,11 @@
 
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <array>
+#include <optional>
+#include <span>
+#include <utility>
+
 #if defined(ANYPS5_KYTY)
 #include <functional>
 #include <optional>
@@ -10,6 +15,8 @@
 #endif
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
+
+inline constexpr size_t StableSrtWords = 4096u;
 
 struct ResourceSpecialization {
 	struct Buffer {
@@ -112,6 +119,14 @@ void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& sp
 void AddComputeSelectionForms(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words = 0);
 void PadComputeSelections(const ResourcePlan& plan, ResourceSpecialization& specialization);
 [[nodiscard]] uint32_t RuntimeStrideData(const ShaderBufferResource& descriptor);
+struct BufferReachDispatch {
+	std::array<uint32_t, 3> groups {};
+	std::array<uint32_t, 3> threads {};
+};
+[[nodiscard]] std::optional<std::pair<uint64_t, uint64_t>> BufferReachBytes(std::span<const BufferReachTerm> reach, uint64_t stride,
+                                                                           const BufferReachDispatch& dispatch,
+                                                                           std::span<const uint32_t> user_data,
+                                                                           uint32_t user_data_base);
 uint32_t FormattedReadComponents(const ResourcePlan& program, uint32_t index);
 enum class FormattedBufferDefect : uint8_t { None, UndecodableFormat, ReservedDstSel };
 [[nodiscard]] FormattedBufferDefect FindFormattedBufferDefect(const ResourcePlan* plan, const BufferResource& resource,

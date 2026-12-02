@@ -1291,7 +1291,29 @@ void StoreWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 }
 
 void StoreWord(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInfo mem) {
-	if (HasPrivateArrays(ctx.state) && (mem.kind == IR::ResourceKind::Lds || mem.kind == IR::ResourceKind::Scratch)) {
+	if (mem.kind == IR::ResourceKind::Lds) {
+		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
+		if (resource.object_pointer == 0u) return;
+		const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
+		const auto in_bounds = EmitMemoryElementInBounds(ctx.state, resource, index);
+		const auto active = AndCondition(ctx.state, ctx.Arg(inst, inst.NumArgs() - 1), in_bounds);
+		if (HasPrivateArrays(ctx.state) && IsPrivateArray(ctx.state, resource)) {
+			StorePrivateArray(ctx, resource, index, active, ctx.Arg(inst, inst.NumArgs() - 2));
+			return;
+		}
+		const auto safe_index = Select(ctx.state, TypeU32(ctx.state), in_bounds, index, ConstantU32(ctx.state, 0));
+		const auto pointer = EmitMemoryElementPointer(ctx.state, resource, safe_index);
+		const auto data = ctx.Arg(inst, inst.NumArgs() - 2);
+		EmitIfCondition(ctx.state, active, [&]() {
+			EmitAccessStore(ctx.state, pointer,
+			                ctx.state.lds_last_lane_stores
+			                    ? LastLaneValueOfSharedAddress(ctx.state, index, data)
+			                    : data,
+			                resource);
+		});
+		return;
+	}
+	if (HasPrivateArrays(ctx.state) && mem.kind == IR::ResourceKind::Scratch) {
 		const auto resource = PrepareMemoryResourceAccess(ctx.state, mem);
 		if (IsPrivateArray(ctx.state, resource)) {
 			const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
@@ -2074,10 +2096,11 @@ uint32_t AtomicIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 			return EmitValueOrZeroIfCondition(state, present, [&]() {
 				const auto pointer = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer, bda);
-				const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-				WriteThroughGuest(state, aligned, bda,
-				                  [&](uint32_t host) { (void)EmitAtomicOperation(ctx, inst, host, spv::ScopeDevice); });
-				EmitAtomicMemoryBarrier(state, IR::ResourceKind::IndirectBuffer);
+				const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice,
+				                                     spv::MemorySemanticsMaskNone);
+				WriteThroughGuest(state, aligned, bda, [&](uint32_t host) {
+					(void)EmitAtomicOperation(ctx, inst, host, spv::ScopeDevice, spv::MemorySemanticsMaskNone);
+				});
 				RecordBdaWrite(state, BdaPageIndex(state, aligned));
 				return old;
 			});
@@ -2219,8 +2242,7 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	const auto snapshot = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAtomicLoad, TypeU64(state), snapshot, pointer,
 	                          ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireMask |
-	                                                 spv::MemorySemanticsUniformMemoryMask));
+	                          ConstantU32(state, spv::MemorySemanticsMaskNone));
 	const std::array<uint32_t, 4> words {
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(0u)),
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(1u))};
@@ -2600,9 +2622,7 @@ static void StoreRawBufferPair(ValueEmitContext& ctx, const IR::Inst& inst, cons
 	const auto value   = Binary(state, spv::OpBitwiseOr, TypeU64(state), low,
 	                            Binary(state, spv::OpShiftLeftLogical, TypeU64(state), high, ConstantU32(state, 32)));
 	state.builder.AddFunction(spv::OpAtomicStore, pointer, ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsReleaseMask |
-	                                                 spv::MemorySemanticsUniformMemoryMask),
-	                          value);
+	                          ConstantU32(state, spv::MemorySemanticsMaskNone), value);
 	state.builder.AddFunction(spv::OpBranch, merge);
 	EmitLabel(state, scalar_label);
 	scalar();
@@ -4146,11 +4166,15 @@ uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 			    spv::OpStore, pointer, EmitPrivateAtomic32Value(ctx, inst, old));
 			return old;
 		}
+		const bool workgroup_lds =
+		    mem.kind == IR::ResourceKind::Lds && ctx.state.lds_storage_class == spv::StorageClassWorkgroup;
 		const auto scope =
 		    mem.kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
-		const auto old = EmitAtomicOperation(ctx, inst, pointer, scope);
-		EmitAtomicMemoryBarrier(ctx.state, mem.kind);
-		return old;
+		const auto semantics =
+		    workgroup_lds
+		        ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
+		        : spv::MemorySemanticsMaskNone;
+		return EmitAtomicOperation(ctx, inst, pointer, scope, semantics);
 	});
 }
 
@@ -4171,9 +4195,8 @@ uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 		        ConstantU64(state, 0), [&]() {
 			        const auto pointer = EmitStorageBufferElementPointer(
 			            state, resource, index, TypeStorageBufferElementPointer(state, 64));
-			        const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			        EmitAtomicMemoryBarrier(state, mem.kind);
-			        return old;
+			        return EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice,
+			                                   spv::MemorySemanticsMaskNone);
 		        });
 	    });
 }
@@ -4191,11 +4214,10 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto active = EmitLogicalAndBool(state, ctx.Arg(inst, inst.NumArgs() - 1), in_bounds);
 	const auto emit = [&]() {
 		auto native_index = index;
-		auto semantics = spv::MemorySemanticsWorkgroupMemoryMask;
+		const bool workgroup_lds = state.lds_storage_class == spv::StorageClassWorkgroup;
 		if (state.lds_storage_class == spv::StorageClassStorageBuffer) {
 			native_index = EmitAddU32(state, index, EmitBinaryU32(
 			    state, spv::OpShiftRightLogical, state.lds_base_dwords, ConstantU32(state, 1)));
-			semantics = spv::MemorySemanticsUniformMemoryMask;
 		}
 		const auto pointer = state.builder.AllocateId();
 		state.builder.AddFunction(
@@ -4235,16 +4257,21 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 			return old;
 		}
 		const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
-		const auto acquire_release =
-		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | semantics);
+		const auto equal_semantics = ConstantU32(
+		    state,
+		    workgroup_lds
+		        ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
+		        : spv::MemorySemanticsMaskNone);
+		const auto unequal_semantics = ConstantU32(
+		    state,
+		    workgroup_lds ? spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask
+		                  : spv::MemorySemanticsMaskNone);
 		if (opcode == spv::OpAtomicCompareExchange) {
-			state.builder.AddFunction(
-			    opcode, TypeU64(state), old, pointer, scope, acquire_release,
-			    ConstantU32(state, spv::MemorySemanticsAcquireMask | semantics),
-			    ctx.Arg(inst, 2), ctx.Arg(inst, 1));
+			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope, equal_semantics,
+			                          unequal_semantics, ctx.Arg(inst, 2), ctx.Arg(inst, 1));
 		} else {
-			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope,
-			                          acquire_release, ctx.Arg(inst, 1));
+			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope, equal_semantics,
+			                          ctx.Arg(inst, 1));
 		}
 		return old;
 	};
@@ -4490,9 +4517,18 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	else if (mem.kind == IR::ResourceKind::ScalarAddress)
 		value = LoadBdaDword(ctx, GuestAddress(ctx, inst, mem));
 	else if (address_info.access == IR::AddressAccess::Read &&
-	         mem.kind != IR::ResourceKind::Scratch)
-		value = LoadBda(ctx, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
-		                address_info.data_bits, mem.coherent);
+	         mem.kind != IR::ResourceKind::Scratch) {
+		const size_t exec_index = inst.NumArgs() - 1u;
+		uint32_t     exec       = ctx.Arg(inst, exec_index);
+		if (ctx.state.lane_count == 2u && ctx.state.pair_shared.contains(&inst)) {
+			const auto exec_val = inst.Arg(exec_index).Resolve();
+			if (!exec_val.IsImmediate() && !ctx.state.pair_shared.contains(exec_val.TryInstruction())) {
+				exec = Binary(ctx.state, spv::OpLogicalOr, TypeBool(ctx.state), exec,
+				              ctx.HalfArg(inst, exec_index, 1u));
+			}
+		}
+		value = LoadBda(ctx, GuestAddress(ctx, inst, mem), exec, address_info.data_bits, mem.coherent);
+	}
 	else if (inst.GetType() == IR::Type::U8)
 		value = LoadSubword(ctx, inst, mem, 8);
 	else if (inst.GetType() == IR::Type::U16)

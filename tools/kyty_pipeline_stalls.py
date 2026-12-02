@@ -151,21 +151,67 @@ def correlate_kyty_pipeline_stalls(videoout_path, session_path, limit=10):
     }
 
 
+def rank_kyty_compute_creates(session_path, limit=20):
+    benchmark_integer(limit, "top creation count", MAX_GAPS)
+    if limit == 0:
+        raise ValueError("top creation count must be positive")
+
+    creates = [event for event in read_kyty_pipeline_events(session_path)
+               if event.kind == "compute-create" and event.details["result"] == "Success"]
+    ranked = sorted(creates, key=lambda event: (-event.duration_ns, event.end_ns,
+                                                event.shader, event.details["module"]))[:limit]
+    return {
+        "format": "aps5-kyty-compute-creates/1",
+        "recorded_successful_create_calls": len(creates),
+        "summed_create_call_ms": sum(event.duration_ns for event in creates) / 1_000_000,
+        "top_calls": [
+            {"shader": event.shader, "module": event.details["module"],
+             "spirv_words": event.details["spirv_words"], "duration_ms": event.duration_ns / 1_000_000,
+             "end_ns": event.end_ns}
+            for event in ranked
+        ],
+        "notes": [
+            "Only recorded compute-driver mode=create result=Success calls are counted; set KYTY_PIPELINE_STALL_LOG_MS=0 for full coverage.",
+            "The sum is concurrent creation call time, not elapsed wall time or isolated driver compilation time.",
+        ],
+    }
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Correlate Kyty pipeline events with completed flips from the same run.")
-    parser.add_argument("videoout", type=Path, help="videoout.jsonl from the measured Kyty run")
-    parser.add_argument("session_log", type=Path, help="KYTY_SESSION_LOG text from the same run")
-    parser.add_argument("--top", type=int, default=10, help="number of longest flip gaps to report (1-100)")
+    parser = argparse.ArgumentParser(description="Correlate Kyty pipeline events with flips or rank compute creation calls from a session log.")
+    parser.add_argument("inputs", nargs="+", type=Path, help="videoout.jsonl and session log, or only the session log with --compute-creates")
+    parser.add_argument("--compute-creates", action="store_true", help="rank successful compute creation calls without flip telemetry")
+    parser.add_argument("--top", type=int, help="number of longest gaps or calls to report (1-100; defaults: 10 gaps, 20 calls)")
     parser.add_argument("--json", action="store_true", help="print a machine-readable report")
     args = parser.parse_args(argv)
+    if len(args.inputs) != (1 if args.compute_creates else 2):
+        parser.error("--compute-creates requires one session log; gap mode requires videoout.jsonl and a session log")
     try:
-        report = correlate_kyty_pipeline_stalls(args.videoout, args.session_log, limit=args.top)
+        if args.compute_creates:
+            report = rank_kyty_compute_creates(args.inputs[0], limit=20 if args.top is None else args.top)
+        else:
+            report = correlate_kyty_pipeline_stalls(*args.inputs, limit=10 if args.top is None else args.top)
     except (OSError, ValueError) as error:
         print(f"kyty_pipeline_stalls: {error}", file=sys.stderr)
         return 2
 
     if args.json:
         print(json.dumps(report, indent=2, allow_nan=False))
+        return 0
+
+    if args.compute_creates:
+        print(f"{report['recorded_successful_create_calls']} recorded successful compute creation calls; "
+              f"summed creation call time {report['summed_create_call_ms']:.3f} ms "
+              "(concurrent call time, not wall time).")
+        print()
+        print("| Rank | Shader hash | Module | SPIR-V words | Creation call ms |")
+        print("| ---: | --- | ---: | ---: | ---: |")
+        for rank, call in enumerate(report["top_calls"], 1):
+            print(f"| {rank} | 0x{call['shader']} | {call['module']} | {call['spirv_words']} | "
+                  f"{call['duration_ms']:.3f} |")
+        print()
+        for note in report["notes"]:
+            print(f"- {note}")
         return 0
 
     window = report["window"]

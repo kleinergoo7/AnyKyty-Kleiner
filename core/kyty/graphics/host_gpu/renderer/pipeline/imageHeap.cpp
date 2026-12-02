@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <string>
 #include <tuple>
@@ -740,8 +741,20 @@ bool ImageHeap::Unseen(const Shape& shape, const Slots::KeyWordArray& words) {
 		unseen.index = index;
 		m_unseen_profiles.emplace(index, profile);
 	}
-	if (!m_directory.Insert(words, profile, unseen.index | shape.kind_keys.front() << Slots::KindShift, 0u)) return false;
-	unseen.keys.push_back(words);
+	const auto value = unseen.index | shape.kind_keys.front() << Slots::KindShift;
+	if (!m_directory.Insert(words, profile, value, 0u)) {
+		if (!m_dead.empty() || m_directory.Negative() != 0u) PurgeDirectory(true);
+		if (!m_directory.Insert(words, profile, value, 0u)) {
+			if (m_unseen[profile].keys.empty()) {
+				if (const auto index = std::exchange(m_unseen[profile].index, 0u); index != 0u) {
+					m_unseen_profiles.erase(index);
+					Release(index);
+				}
+			}
+			return false;
+		}
+	}
+	m_unseen[profile].keys.push_back(words);
 	++m_unseen_keys;
 	return true;
 }
@@ -755,8 +768,13 @@ void ImageHeap::SeeUnviewable(uint32_t profile) {
 	             "view: tables holding them take the exact path from now on\n",
 	             unseen.keys.size(), profile);
 	for (const auto& words: unseen.keys) (void)m_directory.Erase(words, profile);
+	m_unseen_keys -= unseen.keys.size();
 	unseen.keys.clear();
 	unseen.keys.shrink_to_fit();
+	if (const auto index = std::exchange(unseen.index, 0u); index != 0u) {
+		m_unseen_profiles.erase(index);
+		Release(index);
+	}
 	Invalidate(profile);
 }
 
@@ -1799,10 +1817,11 @@ void ImageHeap::RecordFills(CommandBuffer& buffer) {
 		view->full = false;
 		view->pending.clear();
 	}
-	if (m_jobs.empty() && m_cleared.empty() && !m_null_clear && !(m_check && !m_active.empty())) return;
+	if (std::exchange(m_reads_clear, false)) m_reads->Fill(0u, m_reads_bytes, 0u);
+	if (std::exchange(m_null_clear, false)) m_null_slots->Fill(0u, m_null_slots->Size(), 0u);
+	if (m_jobs.empty() && m_cleared.empty() && !(m_check && !m_active.empty())) return;
 	buffer.EndRendering();
 	PrepareGpu();
-	if (std::exchange(m_null_clear, false)) m_null_slots->Fill(0u, m_null_slots->Size(), 0u);
 	for (auto* view: m_cleared) view->buffer->Fill(0u, view->buffer->Size(), 0u);
 	FlushDirectory(buffer);
 	Dispatch(buffer);
@@ -2083,8 +2102,14 @@ void ImageHeap::PurgeDirectory(bool force) {
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) Invalidate(profile);
 	m_directory.Rebuild([](const Slots::Bucket& bucket) { return (bucket.flags & Slots::NegativeFlag) == 0u; },
 	                    [&](const Slots::Bucket& bucket) {
-		                    const auto index   = bucket.value & Slots::IndexMask;
-		                    auto&      element = m_elements[index];
+		                    const auto index = bucket.value & Slots::IndexMask;
+		                    if (const auto found = m_unseen_profiles.find(index);
+		                        found != m_unseen_profiles.end() && found->second == bucket.profile) {
+			                    m_unseen_keys -= std::erase(m_unseen[bucket.profile].keys, bucket.words);
+			                    Invalidate(bucket.profile);
+			                    return;
+		                    }
+		                    auto& element = m_elements[index];
 		                    std::erase(element.table_profiles, bucket.profile);
 		                    element.table  = !element.table_profiles.empty();
 		                    element.hashed = element.table;
@@ -2312,11 +2337,12 @@ void ImageHeap::LogRebindStats() {
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-image-heap-rebind] summary of the last {:.0f} s: rebinds={} changes={} away_pending={} pending={} "
-	    "writes={} dcc_settled={} (skips={} scans={}) dcc_active={} (checks={}) held={} (skips={} scans={}) "
+	    "writes={} dcc_settled={} (skips={} scans={}) dcc_active={} (checks={} skips={}) held={} (skips={} scans={}) "
 	    "elements={}\n",
 	    seconds, taken.rebinds, taken.changes, taken.away_pending, taken.pending, taken.writes,
 	    m_dcc_settled.size(), taken.dcc_settled_skips, taken.dcc_settled_scans, m_dcc_active.size(),
-	    taken.dcc_active_checks, m_held.size(), taken.held_skips, taken.held_scans, m_elements.size()));
+	    taken.dcc_active_checks, taken.dcc_active_skips, m_held.size(), taken.held_skips, taken.held_scans,
+	    m_elements.size()));
 }
 
 bool ImageHeap::ReuseDcc(DccEntry& entry, bool& settled, RangeEpochCache* epoch_cache) {
@@ -2350,6 +2376,91 @@ bool ImageHeap::ReuseDcc(DccEntry& entry, bool& settled, RangeEpochCache* epoch_
 		}
 	}
 	textures.GetImage(entry.last.sole_image).tick_accessed_last = textures.m_gc_tick;
+	return true;
+}
+
+uint64_t ImageHeap::CpuEpochOf(const Discovery& last) {
+	auto&    buffers = m_context.GetBufferCache();
+	uint64_t epoch   = buffers.CpuDirtyEpoch(last.data.address, last.data.size);
+	if (last.metadata.size != 0) epoch += buffers.CpuDirtyEpoch(last.metadata.address, last.metadata.size);
+	return epoch;
+}
+
+ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
+	DccStamp stamp;
+	if (!entry.last.sole_image || m_verify_discovery) return stamp;
+	auto&       textures = m_context.GetTextureCache();
+	const auto* image    = textures.m_slot_images.try_get(entry.last.sole_image);
+	if (image == nullptr || image->serial != m_elements[entry.last.index].serial) return stamp;
+	stamp.image     = entry.last.sole_image;
+	stamp.content   = image->ContentVersion();
+	stamp.uploads   = image->uploads;
+	stamp.gpu       = m_context.GetBufferCache().GpuWriteGeneration();
+	stamp.clears    = textures.ColorClearEpoch();
+	stamp.metas     = textures.SurfaceMetaInsertEpoch();
+	stamp.hot       = textures.HotPromotionCount();
+	stamp.hot_pages = textures.HasHotPages();
+	stamp.cpu       = CpuEpochOf(entry.last);
+	stamp.gc        = textures.m_gc_tick;
+	stamp.frame     = m_frame;
+	stamp.valid     = true;
+	return stamp;
+}
+
+bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
+	auto& stamp = entry.stamp;
+	if (!stamp.valid || stamp.frame != m_frame || stamp.image != entry.last.sole_image || m_verify_discovery) return false;
+	auto& textures = m_context.GetTextureCache();
+	if (stamp.hot_pages != textures.HasHotPages() || stamp.hot != textures.HotPromotionCount()) return false;
+	const auto* image = textures.m_slot_images.try_get(stamp.image);
+	if (image == nullptr || image->serial != m_elements[entry.last.index].serial ||
+	    image->ContentVersion() != stamp.content || image->uploads != stamp.uploads) {
+		return false;
+	}
+	if (!RangeUnchanged(entry.last, epoch_cache)) return false;
+	const auto& last     = entry.last;
+	const auto  overlaps = [&](const std::pair<uint64_t, uint64_t>& change) {
+		const GuestRange range {change.first, change.second};
+		return ImageRangeOverlaps(last.data, range) || (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
+	};
+	const auto unchanged = [&](EpochChanges& changes, uint64_t& since, uint64_t now, const auto& collect) {
+		if (since == now) return true;
+		if (!changes.valid || changes.from != since || changes.to != now) {
+			changes.ranges.clear();
+			changes.known = collect(since, changes.ranges);
+			changes.from  = since;
+			changes.to    = now;
+			changes.valid = true;
+		}
+		if (!changes.known || std::ranges::any_of(changes.ranges, overlaps)) return false;
+		since = now;
+		return true;
+	};
+	using Ranges = std::vector<std::pair<uint64_t, uint64_t>>;
+	if (!unchanged(m_dcc_clear_changes, stamp.clears, textures.ColorClearEpoch(), [&](uint64_t since, Ranges& ranges) {
+		    return textures.ForEachColorClearChangeSince(since, [&](uint64_t start, uint64_t size) { ranges.emplace_back(start, size); });
+	    })) {
+		return false;
+	}
+	if (!unchanged(m_dcc_meta_changes, stamp.metas, textures.SurfaceMetaInsertEpoch(), [&](uint64_t since, Ranges& ranges) {
+		    return textures.ForEachSurfaceMetaInsertSince(since,
+		                                                  [&](uint64_t start, uint64_t size) { ranges.emplace_back(start, size); });
+	    })) {
+		return false;
+	}
+	auto& buffers = m_context.GetBufferCache();
+	if (const auto gpu = buffers.GpuWriteGeneration(); gpu != stamp.gpu) {
+		if (!buffers.GpuUnwrittenSince(stamp.gpu, last.data.address, last.data.size) ||
+		    (last.metadata.size != 0 && !buffers.GpuUnwrittenSince(stamp.gpu, last.metadata.address, last.metadata.size))) {
+			return false;
+		}
+		stamp.gpu = gpu;
+	}
+	if (CpuEpochOf(last) != stamp.cpu) return false;
+	if (stamp.gc != textures.m_gc_tick) {
+		textures.GetImage(stamp.image).tick_accessed_last = textures.m_gc_tick;
+		stamp.gc                                          = textures.m_gc_tick;
+	}
 	return true;
 }
 
@@ -2521,6 +2632,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 					}
 					if (!settled || m_verify_discovery) {
 						m_elements[entry.last.index].dcc_settled = false;
+						entry.stamp                              = {};
 						demoted.push_back(std::move(entry));
 						return true;
 					}
@@ -2546,11 +2658,19 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			}
 		}
 	}
-	m_rebind_stats.dcc_active_checks += m_dcc_active.size();
-	cost.dcc += m_dcc_active.size();
 	std::erase_if(m_dcc_active, [&](DccEntry& entry) {
-		bool settled = false;
+		const auto& element = m_elements[entry.last.index];
+		if (element.generation == entry.last.generation && element.state == State::Live && !element.freed &&
+		    DccStampHolds(entry, &epoch_cache)) {
+			++m_rebind_stats.dcc_active_skips;
+			return false;
+		}
+		++m_rebind_stats.dcc_active_checks;
+		++cost.dcc;
+		const auto stamp   = StampDcc(entry);
+		bool       settled = false;
 		if (retry(entry.last, &entry, &settled, &epoch_cache)) return true;
+		entry.stamp = stamp;
 		if (settled && !m_verify_discovery) {
 			const auto image_epoch   = textures.ImageSetEpoch();
 			const auto mapping_epoch = m_context.MappingEpoch();
@@ -2644,37 +2764,46 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	m_rebind_stats.pending += m_pending.size();
 	cost.pending += m_pending.size();
 	const auto stamp = m_pending.empty() ? 0u : ReadStamp(std::chrono::steady_clock::now());
-	for (const auto index: m_pending) {
-		if (m_elements[index].freed) continue;
-		if (!m_parking.empty() && m_parking.erase(m_elements[index].key) != 0u) {
-			auto& element  = m_elements[index];
-			element.parked = true;
-			m_writes.push_back({index, {nullptr, nullptr, vk::ImageLayout::eGeneral}});
-			if (element.table) Hash(index);
-			continue;
-		}
-		const auto mappings = m_context.MappingEpoch();
-		const auto backing = LibKernel::Memory::BackingEpoch();
-		auto binding = resolve(m_elements[index]);
+	struct Bound {
+		uint32_t       index    = 0;
+		uint64_t       mappings = 0;
+		uint64_t       backing  = 0;
+		TextureBinding binding;
+	};
+	std::vector<Bound>   bound;
+	std::vector<ImageId> refresh;
+	const auto pin = [&](uint32_t index, TextureBinding& binding) {
 		auto& element = m_elements[index];
+		auto& image   = textures.GetImage(binding.image_id);
+		if (element.image != binding.image_id || element.serial != image.serial) {
+			UnpinImage(index);
+			m_by_serial[image.serial].push_back(index);
+			image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
+		}
+		element.image  = binding.image_id;
+		element.serial = image.serial;
+		element.since  = stamp;
+		binding.layout = image.ReadLayout();
+	};
+	const auto finish = [&](uint32_t index, TextureBinding& binding, uint64_t mappings, uint64_t backing) {
+		auto& image        = textures.GetImage(binding.image_id);
+		binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
+		if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+			m_dcc_active.push_back({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing),
+			                        binding.desc, 0, image.uploads, textures.ColorClearEpoch(), m_frame});
+		}
+		m_away.emplace_back(image.serial, binding.image_id);
+		m_writes.push_back({index, {nullptr, binding.image_view,
+		                            binding.image_view ? binding.layout : vk::ImageLayout::eGeneral}});
+		if (m_elements[index].table) Hash(index);
+	};
+	const auto place = [&](uint32_t index, TextureBinding binding, uint64_t mappings,
+	                       uint64_t backing) -> std::optional<TextureBinding> {
 		if (binding.image_id) {
-			auto& image = textures.GetImage(binding.image_id);
-			if (element.image != binding.image_id || element.serial != image.serial) {
-				UnpinImage(index);
-				m_by_serial[image.serial].push_back(index);
-				image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
-			}
-			element.image      = binding.image_id;
-			element.serial     = image.serial;
-			element.since      = stamp;
-			binding.layout     = image.ReadLayout();
-			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
-			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
-				m_dcc_active.push_back({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing),
-				                        binding.desc, 0, image.uploads, textures.ColorClearEpoch(), m_frame});
-			}
-			m_away.emplace_back(image.serial, binding.image_id);
-		} else if (binding.declined) {
+			pin(index, binding);
+			return binding;
+		}
+		if (binding.declined) {
 			m_declined.push_back(index);
 		} else if (!binding.desc.info.data.Empty()) {
 			const auto push_img = textures.ImageSetEpoch();
@@ -2696,9 +2825,40 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				m_held_has_unsoled = true;
 			}
 		}
-		m_writes.push_back({index, {nullptr, binding.image_view,
-		                             binding.image_view ? binding.layout : vk::ImageLayout::eGeneral}});
-		if (element.table) Hash(index);
+		m_writes.push_back({index, {nullptr, nullptr, vk::ImageLayout::eGeneral}});
+		if (m_elements[index].table) Hash(index);
+		return std::nullopt;
+	};
+	for (const auto index: m_pending) {
+		if (m_elements[index].freed) continue;
+		if (!m_parking.empty() && m_parking.erase(m_elements[index].key) != 0u) {
+			auto& element  = m_elements[index];
+			element.parked = true;
+			m_writes.push_back({index, {nullptr, nullptr, vk::ImageLayout::eGeneral}});
+			if (element.table) Hash(index);
+			continue;
+		}
+		const auto mappings = m_context.MappingEpoch();
+		const auto backing  = LibKernel::Memory::BackingEpoch();
+		if (auto binding = place(index, resolve(m_elements[index]), mappings, backing)) {
+			refresh.push_back(binding->image_id);
+			bound.push_back({index, mappings, backing, std::move(*binding)});
+		}
+	}
+	textures.RefreshImages(refresh);
+	for (auto& item: bound) {
+		const auto* image = textures.m_slot_images.try_get(item.binding.image_id);
+		if (image != nullptr && image->serial == item.binding.image_serial &&
+		    m_elements[item.index].image == item.binding.image_id && image->registered && !image->depth_id &&
+		    !image->binding.needs_rebind) {
+			finish(item.index, item.binding, item.mappings, item.backing);
+			continue;
+		}
+		const auto mappings = m_context.MappingEpoch();
+		const auto backing  = LibKernel::Memory::BackingEpoch();
+		if (auto binding = place(item.index, resolve(m_elements[item.index]), mappings, backing)) {
+			finish(item.index, *binding, mappings, backing);
+		}
 	}
 	m_pending.clear();
 	m_parking.clear();
@@ -2740,6 +2900,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		into += now - mark;
 		mark = now;
 	};
+	WriteDescriptors();
 	RecordFills(buffer);
 	lap(cost.fill_barriers);
 	cost.lists += m_active_lists.size();
@@ -2898,6 +3059,7 @@ void ImageHeap::RecordReads(uint32_t stamp) {
 	auto& scheduler = m_context.GetCommandScheduler();
 	auto& buffer    = scheduler.Current();
 	buffer.EndRendering();
+	if (std::exchange(m_reads_clear, false)) m_reads->Fill(0u, m_reads_bytes, 0u);
 	std::unique_ptr<Buffer> target;
 	if (m_free_readbacks.empty()) {
 		target = HostBuffer(m_context, m_reads_bytes);
@@ -2989,7 +3151,9 @@ void ImageHeap::ParkLeastRead(uint64_t wanted) {
 	for (const auto& [serial, slots]: m_by_serial) {
 		const auto& element = m_elements[slots.front()];
 		const auto* image   = textures.m_slot_images.try_get(element.image);
-		if (image == nullptr || image->serial != serial || !image->backing.charge.local || image->backing.charge.bytes == 0u) {
+		if (image == nullptr || image->serial != serial ||
+		    !m_context.GetGraphics().ImageCountsAgainstLocalBudget(image->backing) ||
+		    image->backing.charge.bytes == 0u) {
 			continue;
 		}
 		++m_read_stats.live;

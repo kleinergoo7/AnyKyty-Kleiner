@@ -20,6 +20,7 @@ set(KYTY_THIRD_PARTY_DIR "${ANYPS5_SOURCE_DIR}/3rdparty")
 set(KYTY_UPSTREAM_TAG "v24")
 set(KYTY_UPSTREAM_REVISION "40ddebbe21cd8a75f9da41fb66dad8104c341904")
 option(KYTY_DLL "Build kyty_gpu.prx: the Kyty core and the AgcDriver shim as one DLL with its own C++ runtime, behind KytyDll.h" OFF)
+option(KYTY_TRACKER_TRACE "Build the Kyty memory tracker recorder" OFF)
 if(KYTY_DLL AND NOT WIN32)
     message(FATAL_ERROR "KYTY_DLL is built for Windows only")
 endif()
@@ -162,25 +163,10 @@ set(KYTY_GIT_REVISION "${KYTY_UPSTREAM_REVISION}")
 configure_file("${KYTY_DIR}/cmake/kytyGitVersion.h.in" "${KYTY_GENERATED_DIR}/kytyGitVersion.h")
 
 set(kytyPipelineDir "${KYTY_DIR}/graphics/host_gpu/renderer/pipeline")
-set(kytyStorePipelineSources
-    pipelineLinkedStore.h
-    pipelineProgramHash.cpp
-    pipelineShaderModule.cpp
-    pipelineShaderOptions.h
-    pipelineStoreFormat.h
-    pipelineStoreRecord.cpp
-    pipelineStoreTypes.h)
-list(TRANSFORM kytyStorePipelineSources PREPEND "${kytyPipelineDir}/")
-file(GLOB_RECURSE KYTY_SHADER_STORE_SOURCES CONFIGURE_DEPENDS
-    "${KYTY_DIR}/graphics/shader/*.cpp" "${KYTY_DIR}/graphics/shader/*.h" "${KYTY_DIR}/graphics/shader/*.inc")
-list(REMOVE_ITEM KYTY_SHADER_STORE_SOURCES
-    "${KYTY_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp")
-list(APPEND KYTY_SHADER_STORE_SOURCES ${kytyStorePipelineSources}
-    "${KYTY_DIR}/graphics/guest_gpu/gpu_defs.h" "${KYTY_DIR}/graphics/guest_gpu/gpu_format.cpp"
-    "${KYTY_DIR}/graphics/guest_gpu/gpu_format.h" "${KYTY_DIR}/graphics/host_gpu/renderer/renderTargetLimits.h")
+include("${KYTY_DIR}/cmake/ShaderStoreSources.cmake")
+kyty_shader_store_sources(KYTY_SHADER_STORE_SOURCES "${KYTY_DIR}")
 file(GLOB_RECURSE kytyStoreCheckSources CONFIGURE_DEPENDS
     "${kytyPipelineDir}/*.cpp" "${kytyPipelineDir}/*.h" "${kytyPipelineDir}/*.inc")
-list(SORT KYTY_SHADER_STORE_SOURCES)
 string(JOIN "\n" kytyShaderStoreList ${KYTY_SHADER_STORE_SOURCES})
 file(CONFIGURE OUTPUT "${KYTY_GENERATED_DIR}/kytyShaderStoreSources.txt" CONTENT "${kytyShaderStoreList}\n")
 add_custom_command(
@@ -237,7 +223,7 @@ function(kyty_embed_shader directory name source)
     set(KYTY_SHADER_HEADERS ${KYTY_SHADER_HEADERS} "${header}" PARENT_SCOPE)
 endfunction()
 foreach(name IN ITEMS standard256 standard4 standard4_3d standard64 standard64_3d prt prt_3d render_target depth
-        promote_d16 demote_d16 color_transform color_clear)
+        promote_d16 demote_d16 promote_r8 demote_r8 color_transform color_clear)
     kyty_embed_shader(gpu_tiler_shaders gpu_tiler_${name} gpu_tiler_${name}.comp)
 endforeach()
 kyty_embed_shader(gpu_tiler_shaders fault_buffer_process fault_buffer_process.comp)
@@ -270,6 +256,7 @@ set(KYTY_GPU_EXCEPTIONS
     graphics/host_gpu/renderer/pipeline/pipelineCache.cpp
     graphics/host_gpu/renderer/pipeline/pipelineShaderDiagnostics.cpp
     graphics/host_gpu/renderer/pipeline/pipelineShaderModule.cpp
+    graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.cpp
     graphics/presentation/window/swapchain.cpp
 )
 list(TRANSFORM KYTY_GPU_EXCEPTIONS PREPEND "${KYTY_DIR}/")
@@ -312,6 +299,9 @@ target_link_libraries(kyty_gpu
     PRIVATE zarchive libzstd_static SPIRV-Tools-opt SPIRV-Tools-static)
 target_compile_features(kyty_gpu PUBLIC cxx_std_20)
 target_compile_definitions(kyty_gpu PUBLIC ANYPS5_KYTY=1)
+if(KYTY_TRACKER_TRACE)
+    target_compile_definitions(kyty_gpu PUBLIC ANYPS5_KYTY_TRACKER_TRACE=1)
+endif()
 
 option(KYTY_THREAD_SAFETY "Check the thread safety annotations of the Kyty core with Clang -Wthread-safety, as errors in the files of cmake/KytyThreadSafety.cmake (Linux only)" ON)
 if(KYTY_THREAD_SAFETY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")

@@ -29,6 +29,10 @@
 
 namespace Libs::Graphics {
 
+namespace ShaderRecompiler::IR {
+struct BufferReachDispatch;
+}
+
 namespace HW {
 class Context;
 class UserConfig;
@@ -118,6 +122,7 @@ struct SubmitInfo {
 	std::array<void*, MaxSemaphores>                  wait_gate_owners {};
 	uint32_t                                          num_wait_semaphores   = 0;
 	uint32_t                                          num_signal_semaphores = 0;
+	bool                                              ends_frame            = false;
 
 	void AddWait(vk::Semaphore semaphore, uint64_t tick = 1,
 	             vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands) {
@@ -302,7 +307,8 @@ public:
 	PreparedBindings& ComputeBindings(const ShaderStageRuntime& runtime);
 	PreparedBindings& GraphicsStageBindings(const ShaderStageRuntime& runtime);
 	void FindBuffers(std::span<PreparedBindings* const> stages);
-	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0);
+	void                           RebindBuffers(PreparedBindings& bindings, uint64_t invocations_x = 0,
+	                                             const ShaderRecompiler::IR::BufferReachDispatch* dispatch = nullptr);
 	void                           RebindImages(PreparedBindings& bindings);
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,

@@ -23,6 +23,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "graphics/host_gpu/trackerTrace.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -439,6 +440,13 @@ extern "C" KytyDllStatus KytyDllCreate(const KytyDllHost* host, const KytyDllApi
     if (api == nullptr || !KytyDllHostMatches(host)) return KYTY_DLL_ABI_MISMATCH;
     g_host = host;
     const auto status = Guard([&] {
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+        static std::once_flag trace_shutdown;
+        std::call_once(trace_shutdown, [] {
+            if (Libs::Graphics::TrackerTrace::Enabled())
+                LibcRegisterShutdown_nid_postfix(&Libs::Graphics::TrackerTrace::Finalize);
+        });
+#endif
         static std::once_flag view;
         std::call_once(view, [] { Libs::LibKernel::Memory::Shim::EnableView(); });
         const auto* table = MakeApi();

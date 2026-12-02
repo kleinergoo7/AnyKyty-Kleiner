@@ -17,6 +17,19 @@ struct RayTracingTestAccess {
         slot.dynamic_until   = dynamic_until;
         return slot.CanGather(slot.refit_seq);
     }
+    static bool BuildDue(bool built, bool replaced, uint64_t refit_seq, uint64_t built_refit_seq, uint64_t built_frame,
+                         uint64_t frame) {
+        RayTracing::Slot slot;
+        slot.built           = built;
+        slot.replaced        = replaced;
+        slot.refit_seq       = refit_seq;
+        slot.built_refit_seq = built_refit_seq;
+        slot.built_frame     = built_frame;
+        return slot.BuildDue(frame);
+    }
+    static uint32_t VerifyEpoch(bool psr, bool gathered, uint64_t frame, uint32_t prepare_id) {
+        return RayTracing::VerifyEpoch(psr, gathered, frame, prepare_id);
+    }
 };
 
 }
@@ -104,6 +117,23 @@ extern "C" int RunKytyRtRefitGuestTest() {
     Expect(!RayTracingTestAccess::CanGather(true, 8, 0), "a replacement during a consecutive refit needs a walk");
     Expect(RayTracingTestAccess::CanGather(false, 9, 1), "a dynamic mesh can gather again in the same refit");
     Expect(!RayTracingTestAccess::CanGather(true, 9, 1), "a replacement of a dynamic mesh needs a walk");
+    Expect(RayTracingTestAccess::BuildDue(false, false, 0, 0, UINT64_MAX, 7), "a BLAS never built is built at once");
+    Expect(RayTracingTestAccess::BuildDue(true, false, 0, 0, 6, 7), "a BLAS built in an earlier frame can be rebuilt");
+    Expect(!RayTracingTestAccess::BuildDue(true, false, 3, 3, 7, 7),
+           "a BLAS already built in this frame waits for the next one");
+    Expect(RayTracingTestAccess::BuildDue(true, true, 3, 3, 7, 7), "a BLAS the guest replaced is rebuilt in the same frame");
+    Expect(RayTracingTestAccess::BuildDue(true, false, 4, 3, 7, 7),
+           "a BLAS the guest refit after its build is rebuilt in the same frame");
+    const auto frame_epoch = RayTracingTestAccess::VerifyEpoch(false, false, 7, 100);
+    Expect(frame_epoch == RayTracingTestAccess::VerifyEpoch(false, false, 7, 101),
+           "every preparation of a frame stamps the BLASes it verifies alike, so each is verified once per frame");
+    Expect(frame_epoch != RayTracingTestAccess::VerifyEpoch(false, false, 8, 102), "the next frame verifies them again");
+    Expect(RayTracingTestAccess::VerifyEpoch(true, false, 7, 100) != RayTracingTestAccess::VerifyEpoch(true, false, 7, 101),
+           "a PSR header verifies its BLASes on every preparation");
+    Expect(RayTracingTestAccess::VerifyEpoch(false, true, 7, 101) != frame_epoch,
+           "a preparation that gathered verifies its BLASes again");
+    Expect(frame_epoch != 0 && RayTracingTestAccess::VerifyEpoch(false, false, 0x80000007ull, 5) != 5,
+           "a frame stamp never matches a cleared slot nor a preparation stamp");
     if (failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", failures);
         return 1;

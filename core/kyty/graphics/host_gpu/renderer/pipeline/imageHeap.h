@@ -189,6 +189,21 @@ private:
 		ImageId    sole_image;
 	};
 
+	struct DccStamp {
+		ImageId  image;
+		uint64_t content   = 0;
+		uint64_t uploads   = 0;
+		uint64_t gpu       = 0;
+		uint64_t clears    = 0;
+		uint64_t metas     = 0;
+		uint64_t hot       = 0;
+		uint64_t cpu       = 0;
+		uint64_t gc        = 0;
+		uint32_t frame     = 0;
+		bool     hot_pages = false;
+		bool     valid     = false;
+	};
+
 	struct DccEntry {
 		Discovery               last;
 		TextureCache::ImageDesc desc;
@@ -196,6 +211,15 @@ private:
 		uint64_t                uploads    = 0;
 		uint64_t                clears     = 0;
 		uint32_t                frame      = 0;
+		DccStamp                stamp;
+	};
+
+	struct EpochChanges {
+		uint64_t                                   from  = 0;
+		uint64_t                                   to    = 0;
+		bool                                       valid = false;
+		bool                                       known = false;
+		std::vector<std::pair<uint64_t, uint64_t>> ranges;
 	};
 
 	struct Unviewable {
@@ -366,6 +390,7 @@ private:
 		uint64_t dcc_settled_skips = 0;
 		uint64_t dcc_settled_scans = 0;
 		uint64_t dcc_active_checks = 0;
+		uint64_t dcc_active_skips  = 0;
 		uint64_t held_skips        = 0;
 		uint64_t held_scans        = 0;
 		uint64_t window_ns         = 0;
@@ -426,6 +451,9 @@ private:
 	                   uint64_t mappings, uint64_t backing);
 	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
 	bool     ReuseDcc(DccEntry& entry, bool& settled, RangeEpochCache* epoch_cache = nullptr);
+	[[nodiscard]] uint64_t CpuEpochOf(const Discovery& last);
+	DccStamp StampDcc(const DccEntry& entry);
+	bool     DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache);
 	static void        ExpandDiscoveryBounds(GuestPageFilter& filter, const Discovery& last) noexcept;
 	void               RebuildDccSettledBounds() noexcept;
 	void               RebuildHeldBounds() noexcept;
@@ -522,6 +550,8 @@ private:
 	std::vector<uint32_t>                                               m_declined;
 	std::vector<DccEntry>                                               m_dcc_active;
 	std::vector<DccEntry>                                               m_dcc_settled;
+	EpochChanges                                                        m_dcc_clear_changes;
+	EpochChanges                                                        m_dcc_meta_changes;
 	std::vector<ListCopy>                                               m_list_copies;
 	std::vector<Unviewable>                                             m_unseen;
 	std::unordered_map<uint32_t, uint32_t>                              m_unseen_profiles;
@@ -571,7 +601,8 @@ private:
 	std::unique_ptr<Buffer>                                             m_buckets;
 	std::unique_ptr<Buffer>                                             m_used;
 	std::unique_ptr<Buffer>                                             m_null_slots;
-	bool                                                                m_null_clear = false;
+	bool                                                                m_null_clear  = false;
+	bool                                                                m_reads_clear = true;
 	vk::PipelineLayout                                                  m_fill_layout   = nullptr;
 	vk::Pipeline                                                        m_fill_pipeline = nullptr;
 	Sweep                                                               m_sweep         = Sweep::Idle;

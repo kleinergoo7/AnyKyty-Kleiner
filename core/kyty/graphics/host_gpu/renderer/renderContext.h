@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/strictWatch.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
+#include "graphics/shader/shader.h"
 #include "kernel/eventQueue.h"
 
 #include <array>
@@ -28,6 +29,7 @@
 #include <chrono>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <span>
 #include <deque>
@@ -60,8 +62,15 @@ enum class BdaFullSyncReason : uint8_t {
 };
 
 struct BdaFullSyncCause {
+	struct RecordReachFailure {
+		const char* check = nullptr;
+		const char* reason = nullptr;
+		ShaderType stage = ShaderType::Unknown;
+	};
+
 	BdaFullSyncReason reason = BdaFullSyncReason::DirectRequest;
-	uint64_t shader_hash    = 0;
+	uint64_t          shader_hash = 0;
+	RecordReachFailure record_reach_failure {};
 };
 
 class RenderContext {
@@ -97,6 +106,13 @@ public:
 	LodStatsCounter&    GetLodStats() { return m_lod_stats; }
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
+	[[nodiscard]] bool PrepareReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
+	void               PublishReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
+	void               ApplyReplayedWrites();
+	void               ApplyReplayedWrites(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HasReplayedWrites() const noexcept {
+		return m_replayed_writes_queued.load(std::memory_order_acquire) != 0;
+	}
 	void PrepareGpuWrite(const void* destination, uint64_t size) noexcept;
 	void WriteFromCompletion(void* destination, const void* data, uint64_t size) noexcept;
 	[[nodiscard]] bool PublishDeferredBufferReadback(uint64_t address, const void* data, uint64_t size) noexcept;
@@ -158,13 +174,16 @@ public:
 
 private:
 	void ProfileFlip() noexcept;
+	void QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
+	void ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uint64_t>>& writes, bool early);
+	void NoteCompletionWrite(uint64_t vaddr, uint64_t size) noexcept;
 	bool ReserveMirrorRange(uint64_t address, uint64_t size);
 	[[nodiscard]] bool RayQueryMemoryReadable(uint64_t address, uint64_t size);
 	void CacheTlasMemory(const ShaderStageRuntime& runtime);
 	void CacheTlasMemory(const ShaderStageRuntime& runtime, const RayTracing::TlasSource& source, bool note_instances);
 	[[nodiscard]] bool SynchronizeDmaReach(std::span<const ShaderStageRuntime* const> stages, bool bind_spans,
 	                                       BdaFullSyncCause* cause = nullptr);
-	[[nodiscard]] bool AddRecordReach(const ShaderStageRuntime& runtime);
+	[[nodiscard]] BdaFullSyncCause::RecordReachFailure AddRecordReach(const ShaderStageRuntime& runtime);
 	[[nodiscard]] bool AddRayTracingReach(const ShaderStageRuntime& runtime);
 	[[nodiscard]] bool RayQueryTableVsharp(const ShaderStageRuntime& runtime, uint32_t table,
 	                                       ShaderBufferResource& vsharp);
@@ -204,6 +223,11 @@ private:
 	std::atomic<bool>         m_reported_cancelled_readback {false};
 	std::atomic<bool>         m_faults_closed {false};
 	std::atomic<bool>         m_device_released {false};
+	std::mutex                m_replayed_writes_mutex;
+	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_writes;
+	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_invalidations;
+	std::atomic<size_t>       m_replayed_writes_queued {0};
+	bool                      m_replayed_writes_posted = false;
 	RangeSet                  m_mapped_ranges;
 	uint64_t                  m_mapped_ranges_version = 0;
 	std::atomic<uint64_t>     m_mapping_epoch {0};

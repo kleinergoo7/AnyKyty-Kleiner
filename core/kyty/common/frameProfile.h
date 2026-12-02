@@ -72,6 +72,7 @@ enum class Counter : uint8_t {
 	Skipped,
 	Fallbacks,
 	NullImages,
+	UnboundDraws,
 	Compiles,
 	CompileUs,
 	CompileWords,
@@ -139,6 +140,8 @@ enum class Counter : uint8_t {
 	HostImportRequestedBytes,
 	HostImportFallbacks,
 	HostImportFallbackBytes,
+	Translations,
+	TranslateUs,
 	Count
 };
 

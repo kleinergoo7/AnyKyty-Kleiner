@@ -1,10 +1,9 @@
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <optional>
-#include <queue>
-
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -42,15 +41,17 @@ ChainResult SearchChain(Value value, uint32_t lane, uint32_t wave_size) {
 	}
 }
 
-bool IsPossibleToEliminate(Value source, uint32_t lane, uint32_t wave_size) {
-	std::queue<Value>         queue;
-	std::unordered_set<Inst*> visited;
-	queue.push(source);
-	bool written = false;
+bool IsPossibleToEliminate(Value source, uint32_t lane, uint32_t wave_size, std::vector<Value>& queue,
+                           std::vector<Inst*>& visited_vec, std::unordered_set<Inst*>& visited_set) {
+	queue.clear();
+	visited_vec.clear();
+	visited_set.clear();
+	queue.push_back(source);
+	size_t head    = 0;
+	bool   written = false;
 
-	while (!queue.empty()) {
-		const auto chain = SearchChain(queue.front(), lane, wave_size);
-		queue.pop();
+	while (head < queue.size()) {
+		const auto chain = SearchChain(queue[head++], lane, wave_size);
 		if (chain.write != nullptr) {
 			written = true;
 			continue;
@@ -62,11 +63,22 @@ bool IsPossibleToEliminate(Value source, uint32_t lane, uint32_t wave_size) {
 		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::Phi || inst->NumArgs() == 0) {
 			return false;
 		}
-		if (!visited.insert(inst).second) {
+		if (visited_set.empty()) {
+			if (std::find(visited_vec.begin(), visited_vec.end(), inst) != visited_vec.end()) {
+				continue;
+			}
+			if (visited_vec.size() < 32u) {
+				visited_vec.push_back(inst);
+			} else {
+				visited_set.insert(visited_vec.begin(), visited_vec.end());
+				visited_vec.clear();
+				visited_set.insert(inst);
+			}
+		} else if (!visited_set.insert(inst).second) {
 			continue;
 		}
 		for (size_t index = inst->NumArgs(); index-- > 0;) {
-			queue.push(inst->Arg(index));
+			queue.push_back(inst->Arg(index));
 		}
 	}
 	return written;
@@ -212,7 +224,8 @@ void MarkUndefinedLaneSpills(Program& program) {
 	if (program.blocks.empty() || !program.blocks.front()->ImmPredecessors().empty()) {
 		return;
 	}
-	std::map<uint32_t, bool> lane_only;
+	std::array<uint8_t, NumVectorRegs> lane_only {};
+	std::map<uint32_t, bool>           extra;
 	for (auto* block: program.blocks) {
 		for (auto& inst: *block) {
 			if (inst.GetOpcode() != ValueOpcode::SetVectorRegister) {
@@ -226,20 +239,29 @@ void MarkUndefinedLaneSpills(Program& program) {
 			const bool lane_write = read != nullptr &&
 			                        read->GetOpcode() == ValueOpcode::GetVectorRegister &&
 			                        read->Arg(0).VectorRegister() == reg;
-			const auto [entry, inserted] = lane_only.try_emplace(static_cast<uint32_t>(reg), lane_write);
-			entry->second = entry->second && lane_write;
+			const auto idx = static_cast<uint32_t>(reg);
+			if (idx < NumVectorRegs) {
+				auto& state = lane_only[idx];
+				state       = state == 0 ? (lane_write ? 1 : 2) : (state == 1 && lane_write ? 1 : 2);
+			} else {
+				const auto [entry, inserted] = extra.try_emplace(idx, lane_write);
+				entry->second                = entry->second && lane_write;
+			}
 		}
 	}
-	auto* entry_block = program.blocks.front();
-	const auto start  = entry_block->begin();
-	for (const auto& [reg, only_lanes]: lane_only) {
-		if (!only_lanes) {
-			continue;
-		}
+	auto*      entry_block = program.blocks.front();
+	const auto start       = entry_block->begin();
+	const auto emit_spill  = [&](uint32_t reg) {
 		auto& value = *entry_block->PrependNewInst(start, ValueOpcode::UndefU32);
 		value.SetFlags(UndefinedLaneSpillFlag);
 		entry_block->PrependNewInst(start, ValueOpcode::SetVectorRegister,
 		                            {Value(static_cast<VectorReg>(reg)), Value(&value)});
+	};
+	for (uint32_t idx = 0; idx < NumVectorRegs; idx++) {
+		if (lane_only[idx] == 1) emit_spill(idx);
+	}
+	for (const auto& [reg, only_lanes]: extra) {
+		if (only_lanes) emit_spill(reg);
 	}
 }
 
@@ -259,15 +281,19 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 		return stats;
 	}
 
+	std::vector<Value>        queue;
+	std::vector<Inst*>        visited_vec;
+	std::unordered_set<Inst*> visited_set;
+	PhiMap                    phi_map;
+
 	for (auto* block: program.blocks) {
-		for (auto& inst: *block) {
+		for (auto it = block->begin(); it != block->end(); ++it) {
+			auto&      inst   = *it;
 			const auto opcode = inst.GetOpcode();
 			if (const auto reduce = WaveReduction(opcode)) {
 				const auto seed = WaveReductionMatcher(block, opcode).Match(inst, wave_size);
 				if (!seed.IsEmpty()) {
-					const auto position = std::find_if(block->begin(), block->end(),
-					                                  [&](const Inst& candidate) { return &candidate == &inst; });
-					auto&      reduction = *block->PrependNewInst(position, *reduce, {seed});
+					auto& reduction = *block->PrependNewInst(it, *reduce, {seed});
 					inst.ReplaceUsesWith(Value(&reduction));
 					stats.rewritten_reductions++;
 				}
@@ -290,11 +316,11 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 			}
 			auto* producer = chain.value.TryInstruction();
 			if (producer == nullptr || producer->GetOpcode() != ValueOpcode::Phi ||
-			    !IsPossibleToEliminate(chain.value, lane, wave_size)) {
+			    !IsPossibleToEliminate(chain.value, lane, wave_size, queue, visited_vec, visited_set)) {
 				continue;
 			}
 
-			PhiMap phi_map;
+			phi_map.clear();
 			inst.ReplaceUsesWith(GetRealValue(phi_map, chain.value, lane, wave_size));
 			stats.rewritten_reads++;
 		}

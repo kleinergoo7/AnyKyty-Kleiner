@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
+#include "graphics/host_gpu/renderer/submitStats.h"
 #if defined(ANYPS5_KYTY)
 #include "graphics/guest_gpu/graphicsRun.h"
 #endif
@@ -269,9 +270,9 @@ void CommandScheduler::Begin(const HW::Context& registers, const HW::UserConfig&
 	BeginNext();
 }
 
-void CommandScheduler::Flush() {
+void CommandScheduler::Flush(std::source_location where) {
 	SubmitInfo submit;
-	Flush(submit);
+	Flush(submit, where);
 }
 
 void CommandScheduler::RecordLabelWaitBarrier() {
@@ -293,9 +294,9 @@ void CommandScheduler::RecordLabelWaitBarrier() {
 	m_label_barrier_position = m_stream.CommandCount();
 }
 
-void CommandScheduler::Flush(SubmitInfo& submit) {
+void CommandScheduler::Flush(SubmitInfo& submit, std::source_location where) {
 	KYTY_FRAME_STAGE(Flush);
-	Submit(submit);
+	Submit(submit, where);
 	BeginNext();
 }
 
@@ -308,21 +309,21 @@ void CommandScheduler::TrimCommandPool() {
 	}
 }
 
-void CommandScheduler::Finish() {
+void CommandScheduler::Finish(std::source_location where) {
 	CheckActive();
 	if (!m_command.IsInvalid()) {
-		Submit();
+		Submit({}, where);
 	}
 	m_master.Wait(CurrentTick() - 1);
 	BeginNext();
 	PopPendingOperations();
 }
 
-void CommandScheduler::Wait(uint64_t tick) {
+void CommandScheduler::Wait(uint64_t tick, std::source_location where) {
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
 		CheckActive();
-		const auto submitted_tick = Submit();
+		const auto submitted_tick = Submit({}, where);
 		EXIT_IF(submitted_tick != tick);
 		m_master.Wait(tick);
 		BeginNext();
@@ -505,21 +506,27 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&& operation, 
 		m_guest_writes.push_back(
 		    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
 		     label, priority, producer, words, gpu_ordered});
+		m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
 		if (gpu_ordered) {
 			m_gpu_ordered_labels.fetch_add(1, std::memory_order_release);
 		}
 	}
 	return [this, id, operation = std::move(operation)]() mutable {
 		operation();
-		Common::ScopedLock lock(m_guest_writes_mutex);
-		const auto it = std::find_if(m_guest_writes.begin(), m_guest_writes.end(),
-		                             [id](const GuestWrite& write) { return write.id == id; });
-		EXIT_IF(it == m_guest_writes.end());
-		if (it->gpu_ordered) {
-			m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+		bool notify = false;
+		{
+			Common::ScopedLock lock(m_guest_writes_mutex);
+			const auto it = std::find_if(m_guest_writes.begin(), m_guest_writes.end(),
+			                             [id](const GuestWrite& write) { return write.id == id; });
+			EXIT_IF(it == m_guest_writes.end());
+			if (it->gpu_ordered) {
+				m_gpu_ordered_labels.fetch_sub(1, std::memory_order_acq_rel);
+			}
+			m_guest_writes.erase(it);
+			m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
+			notify = m_guest_writes_waiters != 0;
 		}
-		m_guest_writes.erase(it);
-		m_guest_writes_changed.notify_all();
+		if (notify) m_guest_writes_changed.notify_all();
 	};
 }
 
@@ -551,18 +558,25 @@ CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&&            
 			    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
 			     std::nullopt, true});
 		}
+		m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
 	}
 	return [this, id, operation = std::move(operation)]() mutable {
 		operation();
-		Common::ScopedLock lock(m_guest_writes_mutex);
-		std::erase_if(m_guest_writes, [id](const GuestWrite& write) { return write.id == id; });
-		m_guest_writes_changed.notify_all();
+		bool notify = false;
+		{
+			Common::ScopedLock lock(m_guest_writes_mutex);
+			std::erase_if(m_guest_writes, [id](const GuestWrite& write) { return write.id == id; });
+			m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
+			notify = m_guest_writes_waiters != 0;
+		}
+		if (notify) m_guest_writes_changed.notify_all();
 	};
 }
 
 #if defined(ANYPS5_KYTY)
 uint64_t CommandScheduler::NewestPendingGuestOperation(uint64_t address, uint64_t size,
                                                         uint64_t after) {
+	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return 0;
 	const auto      end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	for (auto it = m_guest_writes.rbegin(); it != m_guest_writes.rend() && it->id > after; ++it) {
@@ -575,6 +589,7 @@ uint64_t CommandScheduler::NewestPendingGuestOperation(uint64_t address, uint64_
 #endif
 
 uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
+	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return 0;
 	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	for (auto it = m_guest_writes.rbegin(); it != m_guest_writes.rend(); ++it) {
@@ -584,8 +599,9 @@ uint64_t CommandScheduler::PendingGuestTick(uint64_t address, uint64_t size) {
 }
 
 CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t address, uint64_t size) {
-	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	GuestWriteFence fence;
+	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return fence;
+	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	for (const auto& write: m_guest_writes) {
 		if (write.begin >= end || address >= write.end) continue;
@@ -609,13 +625,18 @@ void CommandScheduler::WaitGuestWrites(uint64_t address, uint64_t size) {
 }
 
 void CommandScheduler::WaitGuestWritesUpTo(uint64_t address, uint64_t size, uint64_t id) {
+	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return;
 	const auto end = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	Common::UniqueLock lock(m_guest_writes_mutex);
-	m_guest_writes_changed.wait(lock.Native(), [&]() KYTY_REQUIRES(m_guest_writes_mutex) {
+	auto none_matching = [&]() KYTY_REQUIRES(m_guest_writes_mutex) {
 		return std::ranges::none_of(m_guest_writes, [&](const GuestWrite& write) {
 			return write.id <= id && write.begin < end && address < write.end;
 		});
-	});
+	};
+	if (none_matching()) return;
+	++m_guest_writes_waiters;
+	m_guest_writes_changed.wait(lock.Native(), none_matching);
+	--m_guest_writes_waiters;
 }
 
 bool CommandScheduler::HasPendingGuestOperations(uint64_t address, uint64_t size) {
@@ -624,6 +645,7 @@ bool CommandScheduler::HasPendingGuestOperations(uint64_t address, uint64_t size
 
 std::optional<CommandScheduler::PendingLabel> CommandScheduler::FindPendingLabel(uint64_t address,
                                                                                 uint32_t size) {
+	if (m_guest_write_count.load(std::memory_order_acquire) == 0) return std::nullopt;
 	const auto end = address + size;
 	Common::ScopedLock lock(m_guest_writes_mutex);
 	std::optional<PendingLabel> result;
@@ -669,6 +691,7 @@ void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& ope
 	Common::UniqueLock lock(m_operation_mutex);
 	if (m_operation_state == OperationState::Open) {
 		m_priority_operations.push({std::move(operation), CurrentTick()});
+		UpdateOldestPriorityTick();
 		lock.unlock();
 		m_operation_available.notify_one();
 		return;
@@ -684,15 +707,19 @@ void CommandScheduler::QueuePriorityOperation(Common::UniqueFunction<void>&& ope
 	operation();
 }
 
+void CommandScheduler::UpdateOldestPriorityTick() noexcept {
+	const uint64_t queued = m_priority_operations.empty() ? UINT64_MAX : m_priority_operations.front().tick;
+	m_oldest_priority_tick.store(
+	    m_priority_active_tick != 0 ? std::min(queued, m_priority_active_tick) : queued,
+	    std::memory_order_release);
+}
+
 bool CommandScheduler::HasPendingPriorityOperations() {
-	Common::ScopedLock lock(m_operation_mutex);
-	return !m_priority_operations.empty() || m_priority_active_tick != 0;
+	return m_oldest_priority_tick.load(std::memory_order_acquire) != UINT64_MAX;
 }
 
 uint64_t CommandScheduler::OldestPriorityTick() {
-	Common::ScopedLock lock(m_operation_mutex);
-	const uint64_t queued = m_priority_operations.empty() ? UINT64_MAX : m_priority_operations.front().tick;
-	return m_priority_active_tick != 0 ? std::min(queued, m_priority_active_tick) : queued;
+	return m_oldest_priority_tick.load(std::memory_order_acquire);
 }
 
 bool CommandScheduler::PriorityOperationsPendingThrough(uint64_t tick) {
@@ -713,6 +740,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 			operation = std::move(m_priority_operations.front());
 			m_priority_operations.pop();
 			m_priority_active_tick = operation.tick;
+			UpdateOldestPriorityTick();
 		}
 		m_master.Wait(operation.tick);
 		if (!stop.stop_requested()) {
@@ -721,6 +749,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 		{
 			Common::ScopedLock lock(m_operation_mutex);
 			m_priority_active_tick = 0;
+			UpdateOldestPriorityTick();
 		}
 		m_operation_available.notify_all();
 	}
@@ -728,6 +757,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 
 void CommandScheduler::DrainPriorityOperations() {
 	EXIT_IF(g_deferred_callback_scheduler == this);
+	if (!HasPendingPriorityOperations()) return;
 	KYTY_FRAME_STAGE(WaitOps);
 	Common::UniqueLock lock(m_operation_mutex);
 	m_operation_available.wait(
@@ -736,6 +766,7 @@ void CommandScheduler::DrainPriorityOperations() {
 
 bool CommandScheduler::DrainPriorityOperationsUntil(std::chrono::steady_clock::time_point deadline) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
+	if (!HasPendingPriorityOperations()) return true;
 	KYTY_FRAME_STAGE(WaitOps);
 	Common::UniqueLock lock(m_operation_mutex);
 	return m_operation_available.wait_until(
@@ -746,6 +777,7 @@ bool CommandScheduler::DrainPriorityOperationsUntil(std::chrono::steady_clock::t
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	EXIT_IF(g_deferred_callback_scheduler == this);
+	if (OldestPriorityTick() > tick) return;
 #if defined(ANYPS5_KYTY)
 	if (tick >= CurrentTick() && Active() && !m_command.IsInvalid() && GuestGpu::IsGpuThread() &&
 	    HasPendingPriorityOperations()) {
@@ -798,7 +830,7 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 	return m_command;
 }
 
-uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location where) {
 	EXIT_IF(m_command.IsInvalid());
 	Common::FrameProfile::NoteSubmit();
 	if (m_submit_hook != nullptr) {
@@ -815,17 +847,19 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		recorded->info = submit;
 		recorded->tick = tick;
 		recorded->host_copies = m_host_copies != nullptr ? m_host_copies->Flush() : 0;
+		recorded->where       = where;
 		m_stream.Publish();
 		m_command.m_open = false;
 		return tick;
 	}
 
-	QueueSubmit(m_command.m_buffer, submit, tick);
+	QueueSubmit(m_command.m_buffer, submit, tick, where);
 	m_command.m_buffer = nullptr;
 	return tick;
 }
 
-void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit, uint64_t tick) {
+void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit, uint64_t tick,
+                                   const std::source_location& where) {
 	KYTY_FRAME_STAGE(Submit);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Submits);
 	auto& graphics = m_graphics;
@@ -850,6 +884,10 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 	submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 	submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
+	const bool stats      = SubmitStats::Enabled();
+	const auto lock_start = stats ? Common::SteadyNs() : 0;
+	uint64_t   call_start = 0;
+	uint64_t   call_end   = 0;
 	vk::Result result;
 	EnterSubmit(SubmitStage::QueueLock, tick);
 	{
@@ -859,7 +897,9 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 		EnterSubmit(SubmitStage::Submit, tick);
 		m_master.NoteSubmitting(tick);
 		KYTY_FRAME_STAGE(VkSubmit);
-		result = graphics.queue.submit(1, &submit_info, nullptr);
+		call_start = stats ? Common::SteadyNs() : 0;
+		result     = graphics.queue.submit(1, &submit_info, nullptr);
+		call_end   = stats ? Common::SteadyNs() : 0;
 	}
 	EnterSubmit(SubmitStage::None, tick);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
@@ -879,6 +919,18 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 		m_flip_changed.notify_all();
 	}
 #endif
+	if (stats) {
+		const bool signal_only = submit_info.commandBufferCount == 0 && submit_info.waitSemaphoreCount == 0;
+		SubmitStats::Record({.queue           = SubmitStats::Queue::Graphics,
+		                     .batches         = 1,
+		                     .command_buffers = submit_info.commandBufferCount,
+		                     .signal_only     = signal_only ? 1u : 0u,
+		                     .waits           = submit_info.waitSemaphoreCount,
+		                     .lock_ns         = call_start - lock_start,
+		                     .call_ns         = call_end - call_start,
+		                     .tick            = tick,
+		                     .where           = where}, submit.ends_frame);
+	}
 }
 
 void CommandScheduler::RecordingThread() {
@@ -932,7 +984,7 @@ void CommandScheduler::SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_i
 	}
 	EnterRecord(RecordStage::Submitting, recorded.tick);
 	auto submit = recorded.info;
-	QueueSubmit(buffer, submit, recorded.tick);
+	QueueSubmit(buffer, submit, recorded.tick, recorded.where);
 	EnterRecord(RecordStage::Replaying, recorded.tick + 1);
 	if (buffer != nullptr) {
 		m_command_pool.Retire(buffer_index, recorded.tick);

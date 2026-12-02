@@ -130,6 +130,30 @@ class SyntheticRuns(unittest.TestCase):
             folded = (Path(directory) / "frames.folded").read_text().splitlines()
             self.assertIn("execute;wait_gpu 3990000", folded)
 
+    def test_game_translations_are_summed_next_to_the_compiles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lines = [META,
+                     frame(1, 30.0, {"dispatch": 30.0}),
+                     frame(2, 5600.0, {"dispatch": 5600.0}),
+                     frame(3, 6100.0, {"dispatch": 6100.0})]
+            lines[1]["compiles"].pop("translations", None)
+            lines[2]["compiles"].update({"translations": 1, "translate_ms": 5590.25})
+            lines[3]["compiles"].update({"translations": 2, "translate_ms": 6080.5})
+            write(directory, lines)
+            result = run_tool(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads((Path(directory) / "summary.json").read_text())
+            self.assertEqual(summary["compiles"], {"background": 3, "driver_ms": 6.0, "words": 900,
+                                                   "translations": 3, "translate_ms": 11670.75})
+            report = (Path(directory) / "report.md").read_text()
+            self.assertIn("DEFECT: 3 shader translations in the game (11670.75 ms)", report)
+            self.assertIn("translations 3 (11670.75 ms)", result.stdout)
+
+    def test_runs_without_translations_count_none(self):
+        summary = frame_profile.summarize(META["meta"], [frame(1, 10.0, {"dispatch": 10.0})])
+        self.assertEqual(summary["compiles"]["translations"], 0)
+        self.assertEqual(summary["compiles"]["translate_ms"], 0.0)
+
     def test_rendering_failures_include_overflow_and_unpresented_frames(self):
         for key in ("skipped", "null_images"):
             for source in ("overflow", "tally", "counter"):
@@ -240,6 +264,21 @@ class SyntheticRuns(unittest.TestCase):
                 summary = frame_profile.summarize(META["meta"], lines)
                 self.assertEqual(summary["rendering"], {"status": status, "failure_frames": []})
 
+    def test_draws_without_a_framebuffer_are_not_a_failure(self):
+        meta = {"meta": {**META["meta"], "counts": ["dispatches", "draws", "unbound_draws"]}}
+        line = frame(1, 10.0, {"dispatch": 10.0})
+        line["counts"]["unbound_draws"] = 46956
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frames.jsonl"
+            path.write_text(json.dumps(meta) + "\n" + json.dumps(line) + "\n", encoding="utf-8")
+            result = run_tool(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads((Path(directory) / "summary.json").read_text())
+            self.assertEqual(summary["rendering"], {"status": "no_failures_observed", "failure_frames": []})
+            report = (Path(directory) / "report.md").read_text()
+            self.assertNotIn("rendering: failed", report)
+            self.assertIn("46956 draws without a bound framebuffer or pixel shader (not failures", report)
+
     def test_legacy_null_notice_counts_once_and_shutdown_skip_retains_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -328,6 +367,18 @@ class EngineRun(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("kyty_shim_frame_profile: ok", result.stdout)
             meta, lines = frame_profile.load(Path(directory) / "frames.jsonl")
+            native = ElementTree.parse(Path(directory) / "flame.svg").getroot()
+            self.assertTrue(native.tag.endswith("svg"))
+            self.assertIn("wait_gpu", (Path(directory) / "flame.svg").read_text())
+            self.assertIn("frames in", (Path(directory) / "report.md").read_text())
+            native_stacks = {}
+            for text in (Path(directory) / "frames.folded").read_text().splitlines():
+                path, value = text.rsplit(" ", 1)
+                native_stacks[path] = int(value)
+            python_stacks = frame_profile.folded(lines)
+            self.assertEqual(sorted(native_stacks), sorted(python_stacks))
+            for path, value in python_stacks.items():
+                self.assertAlmostEqual(native_stacks[path], value, delta=60, msg=path)
             self.assertEqual(meta["partial_ms"], 300)
             self.assertEqual(meta["version"], 3)
             self.assertIn("wait_gpu", meta["waits"])
@@ -395,6 +446,7 @@ class EngineRun(unittest.TestCase):
             self.assertEqual(first["game"]["submits"], 1)
             self.assertEqual(first["stalls"][0]["cause"], "compute-wait generic-unbound:cs")
             self.assertEqual(first["counts"]["skipped"], 3)
+            self.assertEqual(first["counts"]["unbound_draws"], 5)
             self.assertEqual(first["skipped"], [
                 {"op": "draw", "shader": "0000000000000077", "cause": "no-pipeline",
                  "status": "failure", "format": "n/a", "n": 2},

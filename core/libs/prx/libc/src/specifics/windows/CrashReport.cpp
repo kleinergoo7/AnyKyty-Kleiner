@@ -11,6 +11,7 @@
 #include "prx/libc/include/LogFile.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
+#include "prx/libc/include/ClwbEmulation.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include <algorithm>
 #include <atomic>
@@ -194,23 +195,32 @@ void InstallWatch() {
 bool g_sse4aEmulation = true;
 bool g_sse4aTrace = false;
 std::atomic<unsigned long long> g_sse4aEmulated{0};
+bool g_clwbEmulation = true;
+bool g_clwbTrace = false;
+std::atomic<unsigned long long> g_clwbEmulated{0};
 
 bool IsEnvironmentSet(const char* name) {
     const char* value = std::getenv(name);
     return value != nullptr && *value != '\0' && !(value[0] == '0' && value[1] == '\0');
 }
 
-// Copies the bytes at `address` that are mapped; the read stays within readable pages.
 std::size_t ReadCode(std::uint64_t address, std::uint8_t* buffer, std::size_t size) {
     std::size_t count = 0;
     while (count < size) {
         const auto cursor = address + count;
-        if ((cursor & 0xfff) == 0 || count == 0) {
-            if (!IsReadable(cursor)) break;
-        }
-        buffer[count++] = *reinterpret_cast<const std::uint8_t*>(cursor);
+        if (cursor < address || !IsReadable(cursor)) break;
+        const auto length = std::min(size - count, 0x1000 - static_cast<std::size_t>(cursor & 0xfff));
+        SIZE_T copied = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(cursor), buffer + count, length, &copied)) break;
+        count += copied;
+        if (copied != length) break;
     }
     return count;
+}
+
+template <typename T>
+bool ReadCrashValue(std::uint64_t address, T& value) {
+    return ReadCode(address, reinterpret_cast<std::uint8_t*>(&value), sizeof(value)) == sizeof(value);
 }
 
 void TraceSse4a(std::uint64_t rip, const sse4a::Instruction& instruction, const sse4a::Field& field, unsigned long long count) {
@@ -236,6 +246,22 @@ void TraceSse4a(std::uint64_t rip, const sse4a::Instruction& instruction, const 
         std::snprintf(operands, sizeof(operands), "xmm%u, xmm%u", instruction.destination, instruction.source);
     }
     Report("[sse4a] #%llu %s %s (length %u, index %u, %u bytes) at %s on thread %lu\n", count, mnemonic, operands, field.length, field.index, static_cast<unsigned>(instruction.size), line, GetCurrentThreadId());
+}
+
+void TraceClwb(std::uint64_t rip, std::size_t size, unsigned long long count) {
+    static std::mutex mutex;
+    static std::uint64_t seen[128];
+    static std::size_t seenCount = 0;
+    {
+        std::lock_guard lock(mutex);
+        for (std::size_t i = 0; i < seenCount; ++i) {
+            if (seen[i] == rip) return;
+        }
+        if (seenCount < sizeof(seen) / sizeof(seen[0])) seen[seenCount++] = rip;
+    }
+    char line[MAX_PATH + 64];
+    DescribeAddress(rip, line, sizeof(line));
+    Report("[clwb] #%llu clwb (%u bytes) at %s on thread %lu\n", count, static_cast<unsigned>(size), line, GetCurrentThreadId());
 }
 
 constexpr DWORD GccExceptionMask = 0x20ffffffu;
@@ -289,23 +315,13 @@ void ReportStackWords(std::uint64_t rsp) {
     Report("  stack words from rsp 0x%016llx (APS5_CRASH_STACK_BYTES):\n", static_cast<unsigned long long>(rsp));
     const auto limit = std::min(first + bytes, stackHigh);
     std::uint64_t end = first;
-    std::uint64_t readablePage = 0;
     for (std::uint64_t at = first; at < limit; at += 32) {
         std::uint64_t words[4] = {};
-        int count = 0;
-        for (; count < 4; ++count) {
-            const auto slot = at + static_cast<std::uint64_t>(count) * 8;
-            const auto page = slot & ~std::uint64_t{0xfff};
-            if (page != readablePage) {
-                if (!IsReadable(slot)) break;
-                readablePage = page;
-            }
-            words[count] = *reinterpret_cast<const std::uint64_t*>(slot);
-        }
+        const auto count = ReadCode(at, reinterpret_cast<std::uint8_t*>(words), sizeof(words)) / sizeof(words[0]);
         if (count == 0) break;
         static char text[192];
         int used = std::snprintf(text, sizeof(text), "    +0x%04llx:", static_cast<unsigned long long>(at - first));
-        for (int k = 0; k < count && used > 0 && used < static_cast<int>(sizeof(text)); ++k) used += std::snprintf(text + used, sizeof(text) - static_cast<std::size_t>(used), " %016llx", static_cast<unsigned long long>(words[k]));
+        for (std::size_t k = 0; k < count && used > 0 && used < static_cast<int>(sizeof(text)); ++k) used += std::snprintf(text + used, sizeof(text) - static_cast<std::size_t>(used), " %016llx", static_cast<unsigned long long>(words[k]));
         Report("%s\n", text);
         end = at + static_cast<std::uint64_t>(count) * 8;
         if (count < 4) break;
@@ -314,12 +330,13 @@ void ReportStackWords(std::uint64_t rsp) {
     std::size_t seenCount = 0;
     Report("  data at stack words that point outside the stack (8 words each):\n");
     for (std::uint64_t slot = first; slot + 8 <= end && seenCount < std::size(seen); slot += 8) {
-        const auto value = *reinterpret_cast<const std::uint64_t*>(slot);
+        std::uint64_t value = 0;
+        if (!ReadCrashValue(slot, value)) break;
         if (value < 0x10000 || (value & 7) != 0 || value > 0x7fffffffffffull || (value >= stackLow && value < stackHigh)) continue;
         if (std::find(seen, seen + seenCount, value) != seen + seenCount) continue;
-        if (IsExecutable(value) || !IsReadable(value) || !IsReadable(value + 0x38)) continue;
+        std::uint64_t words[8] = {};
+        if (IsExecutable(value) || !ReadCrashValue(value, words)) continue;
         seen[seenCount++] = value;
-        const auto* words = reinterpret_cast<const std::uint64_t*>(value);
         Report("    [+0x%04llx] 0x%016llx: %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n", static_cast<unsigned long long>(slot - first), static_cast<unsigned long long>(value), words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
     }
 }
@@ -365,6 +382,23 @@ bool HandleSse4a(EXCEPTION_POINTERS* info) {
     return true;
 }
 
+bool HandleClwb(EXCEPTION_POINTERS* info) {
+    if (!g_clwbEmulation) return false;
+    const auto* record = info->ExceptionRecord;
+    if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return false;
+    auto* context = info->ContextRecord;
+    const auto rip = context->Rip;
+    std::uint8_t bytes[clwb::kMaxInstructionSize];
+    const std::size_t available = ReadCode(rip, bytes, sizeof(bytes));
+    std::uint64_t nextRip = rip;
+    std::size_t size = 0;
+    if (!clwb::EmulateRip(bytes, available, nextRip, &size)) return false;
+    context->Rip = nextRip;
+    const auto count = ++g_clwbEmulated;
+    if (g_clwbTrace) TraceClwb(rip, size, count);
+    return true;
+}
+
 void RefuseUnframedFault(const std::uintptr_t rip) {
     RedZoneGate::Range range;
     if (!RedZoneGate::InUnframedRange(rip, &range)) return;
@@ -379,7 +413,7 @@ void RefuseUnframedFault(const std::uintptr_t rip) {
 }
 
 LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
-    static std::atomic<bool> reported{false};
+    static std::atomic<DWORD> reportingThread{0};
     const auto unframedSite = RedZoneGate::FaultSite(info);
     const auto served = [&](const bool handled) {
         if (handled && unframedSite != 0) RefuseUnframedFault(unframedSite);
@@ -397,6 +431,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     if (served(GuestArena::GuestArenaRecoverWrite_nid_no_patch(info))) return EXCEPTION_CONTINUE_EXECUTION;
     if (FaultStorm::Handle(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleSse4a(info)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (HandleClwb(info)) return EXCEPTION_CONTINUE_EXECUTION;
     if (HandleHostFault(info)) return EXCEPTION_CONTINUE_EXECUTION;
     const auto* record = info->ExceptionRecord;
     if ((record->ExceptionCode & GccExceptionMask) == GccException) {
@@ -404,8 +439,10 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (!IsFatal(record->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;
-    if (reported.exchange(true)) {
-        // Another thread is already reporting; let it finish before this fault ends the process.
+    DWORD firstReporter = 0;
+    const DWORD currentThread = GetCurrentThreadId();
+    if (!reportingThread.compare_exchange_strong(firstReporter, currentThread)) {
+        if (firstReporter == currentThread) return EXCEPTION_CONTINUE_SEARCH;
         Sleep(INFINITE);
     }
     LibcRunEndFlush_nid_no_patch();
@@ -420,18 +457,23 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     DescribeAddress(context->Rip, line, sizeof(line));
     Report("  rip %s\n", line);
     if (record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
-        std::uint8_t bytes[8];
+        std::uint8_t bytes[clwb::kMaxInstructionSize];
         const std::size_t available = ReadCode(context->Rip, bytes, sizeof(bytes));
         char hex[3 * sizeof(bytes) + 1] = "";
         for (std::size_t i = 0; i < available; ++i) std::snprintf(hex + 3 * i, sizeof(hex) - 3 * i, "%02x ", bytes[i]);
-        Report("  bytes %s(sse4a emulation %s, %llu emulated so far)\n", hex, g_sse4aEmulation ? "on" : "off", g_sse4aEmulated.load());
+        Report("  bytes %s(sse4a emulation %s, %llu emulated so far; clwb emulation %s, %llu emulated so far)\n", hex, g_sse4aEmulation ? "on" : "off", g_sse4aEmulated.load(), g_clwbEmulation ? "on" : "off", g_clwbEmulated.load());
         if (const char* name = crash_text::AmdOnlyInstruction(bytes, available)) Report("  %s is an AMD-only instruction this CPU lacks: relink with --to-intel, which converts the executable and its modules but not code generated at run time\n", name);
+        else if (clwb::InstructionLength(bytes, available) != 0) Report("  CLWB is a cache-line write-back instruction this CPU lacks (emulation disabled by APS5_NO_CLWB_EMULATION)\n");
     }
-    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2) {
+    const bool inPageError = record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR;
+    if ((record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || inPageError) && record->NumberParameters >= 2) {
         const char* kind = record->ExceptionInformation[0] == 0 ? "read" : record->ExceptionInformation[0] == 1 ? "write" : "execute";
         Report("  %s of 0x%016llx\n", kind, static_cast<unsigned long long>(record->ExceptionInformation[1]));
+        if (inPageError && record->NumberParameters >= 3) {
+            Report("  in-page status 0x%08lx\n", static_cast<unsigned long>(record->ExceptionInformation[2]));
+        }
         std::uint8_t trap[2];
-        if (record->ExceptionInformation[0] == 0 && record->ExceptionInformation[1] == ~0ull && ReadCode(context->Rip, trap, sizeof(trap)) == sizeof(trap) && trap[0] == 0xcd) {
+        if (!inPageError && record->ExceptionInformation[0] == 0 && record->ExceptionInformation[1] == ~0ull && ReadCode(context->Rip, trap, sizeof(trap)) == sizeof(trap) && trap[0] == 0xcd) {
             if (trap[1] == 0x45) Report("  guest abort() (int 0x45)\n");
             else if (trap[1] == 0x41) Report("  guest assert/break (int 0x41)\n");
         }
@@ -446,8 +488,8 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         const bool indirectMemory = indirectLength > 1;
         const std::pair<const char*, std::uint64_t> pointers[] = {{"rax", context->Rax}, {"rbx", context->Rbx}, {"rcx", context->Rcx}, {"rdx", context->Rdx}, {"rsi", context->Rsi}, {"rdi", context->Rdi}, {"r12", context->R12}, {"r13", context->R13}, {"r14", context->R14}, {"r15", context->R15}};
         for (const auto& [name, value] : pointers) {
-            if (value < 0x10000 || (value & 7) != 0 || !IsReadable(value) || !IsReadable(value + 0x38)) continue;
-            const auto* words = reinterpret_cast<const std::uint64_t*>(value);
+            std::uint64_t words[8] = {};
+            if (value < 0x10000 || (value & 7) != 0 || !ReadCrashValue(value, words)) continue;
             Report("  [%s] %016llx %016llx %016llx %016llx %016llx %016llx %016llx %016llx\n", name, words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]);
             if (!indirectMemory) continue;
             for (std::size_t i = 0; i < 8; ++i) {
@@ -473,12 +515,14 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
     }
     Report("  frame pointer chain:\n");
     std::uint64_t frame = context->Rbp;
-    for (int depth = 0; depth < 32 && frame != 0 && (frame & 7) == 0 && IsReadable(frame) && IsReadable(frame + 8); ++depth) {
-        const auto returnAddress = reinterpret_cast<const std::uint64_t*>(frame)[1];
+    for (int depth = 0; depth < 32 && frame != 0 && (frame & 7) == 0; ++depth) {
+        std::uint64_t words[2] = {};
+        if (!ReadCrashValue(frame, words)) break;
+        const auto returnAddress = words[1];
         if (!IsExecutable(returnAddress)) break;
         DescribeAddress(returnAddress, line, sizeof(line));
         Report("    #%d %s\n", depth, line);
-        const auto next = reinterpret_cast<const std::uint64_t*>(frame)[0];
+        const auto next = words[0];
         if (next <= frame) break;
         frame = next;
     }
@@ -488,9 +532,10 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         // A jump into nothing usually follows a return through a clobbered frame; the frames that just
         // returned are still below rsp.
         Report("  recently popped return address candidates:\n");
-        for (std::uint64_t slot = context->Rsp - 8; slot >= context->Rsp - 0x800; slot -= 8) {
-            if (!IsReadable(slot)) break;
-            const auto value = *reinterpret_cast<const std::uint64_t*>(slot);
+        for (std::uint64_t offset = 8; offset <= 0x800 && offset <= context->Rsp; offset += 8) {
+            const auto slot = context->Rsp - offset;
+            std::uint64_t value = 0;
+            if (!ReadCrashValue(slot, value)) break;
             if (!IsExecutable(value)) continue;
             DescribeAddress(value, line, sizeof(line));
             Report("    [rsp-0x%llx] %s\n", static_cast<unsigned long long>(context->Rsp - slot), line);
@@ -502,8 +547,8 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
             Report("  code addresses above %s (0x%llx):\n", name, static_cast<unsigned long long>(value));
             int found = 0;
             for (std::uint64_t slot = value; found < 24 && slot < value + 0x1000; slot += 8) {
-                if (!IsReadable(slot)) break;
-                const auto candidate = *reinterpret_cast<const std::uint64_t*>(slot);
+                std::uint64_t candidate = 0;
+                if (!ReadCrashValue(slot, candidate)) break;
                 if (!IsExecutable(candidate)) continue;
                 DescribeAddress(candidate, line, sizeof(line));
                 Report("    [+0x%llx] %s\n", static_cast<unsigned long long>(slot - value), line);
@@ -553,11 +598,13 @@ void ReportCallTrace() {
 std::size_t CaptureFrames(const CONTEXT* context, std::uint64_t* frames, std::size_t capacity) {
     std::size_t count = 0;
     std::uint64_t frame = context->Rbp;
-    while (count < capacity && frame != 0 && (frame & 7) == 0 && IsReadable(frame) && IsReadable(frame + 8)) {
-        const auto returnAddress = reinterpret_cast<const std::uint64_t*>(frame)[1];
+    while (count < capacity && frame != 0 && (frame & 7) == 0) {
+        std::uint64_t words[2] = {};
+        if (!ReadCrashValue(frame, words)) break;
+        const auto returnAddress = words[1];
         if (!IsExecutable(returnAddress)) break;
         frames[count++] = returnAddress;
-        const auto next = reinterpret_cast<const std::uint64_t*>(frame)[0];
+        const auto next = words[0];
         if (next <= frame) break;
         frame = next;
     }
@@ -567,8 +614,8 @@ std::size_t CaptureFrames(const CONTEXT* context, std::uint64_t* frames, std::si
 std::size_t CaptureStackCandidates(std::uint64_t rsp, std::uint64_t* candidates, std::size_t capacity) {
     std::size_t count = 0;
     for (std::uint64_t slot = rsp; count < capacity && slot < rsp + 0x8000; slot += 8) {
-        if (!IsReadable(slot)) break;
-        const auto value = *reinterpret_cast<const std::uint64_t*>(slot);
+        std::uint64_t value = 0;
+        if (!ReadCrashValue(slot, value)) break;
         if (IsExecutable(value)) candidates[count++] = value;
     }
     return count;
@@ -670,8 +717,8 @@ void ReportStackCandidates(std::uint64_t rsp, int limit, std::uint64_t span) {
     Report("  stack return address candidates:\n");
     int printed = 0;
     for (std::uint64_t slot = rsp; printed < limit && slot < rsp + span; slot += 8) {
-        if (!IsReadable(slot)) break;
-        const auto value = *reinterpret_cast<const std::uint64_t*>(slot);
+        std::uint64_t value = 0;
+        if (!ReadCrashValue(slot, value)) break;
         if (!IsExecutable(value)) continue;
         DescribeAddress(value, line, sizeof(line));
         Report("    [rsp+0x%llx] %s\n", static_cast<unsigned long long>(slot - rsp), line);
@@ -717,6 +764,8 @@ struct ExitReporter {
 const bool g_crashReportInstalled = [] {
     g_sse4aEmulation = !IsEnvironmentSet("APS5_NO_SSE4A_EMULATION");
     g_sse4aTrace = IsEnvironmentSet("APS5_TRACE_SSE4A");
+    g_clwbEmulation = !IsEnvironmentSet("APS5_NO_CLWB_EMULATION");
+    g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
     AddVectoredExceptionHandler(1, ReportCrash);
     std::signal(SIGABRT, AbortSignalHandler);
     _set_invalid_parameter_handler(InvalidParameterHandler);

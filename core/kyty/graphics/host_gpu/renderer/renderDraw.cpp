@@ -1310,6 +1310,7 @@ bool RenderExecutor::TakeTemplateTargets(const DrawTemplate& found) {
 		image.binding.attachment_access = found.target_access[i];
 		image.write_count++;
 		image.ContentChanged();
+		image.NotifyDepthCopies();
 	};
 	for (uint32_t i = 0; i < targets.color_count; i++) {
 		const auto& target = targets.colors[i];
@@ -2274,6 +2275,45 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 	}
 
+	const bool mesh_exports_layer =
+	    mesh_active &&
+	    std::ranges::any_of(state.vertex_info[0].stage.module->info.info.outputs,
+	                        [](const auto& output) {
+		                        return output.kind == ShaderRecompiler::IR::StageOutputKind::Layer;
+	                        });
+	uint32_t render_layers = std::numeric_limits<uint32_t>::max();
+	for (uint32_t i = 0; i < m_draw_targets->color_count; i++) {
+		render_layers = std::min(render_layers, m_draw_targets->colors[i].desc.view_info.layer_count);
+	}
+	if (m_draw_targets->depth.image_id) {
+		render_layers = std::min(render_layers, m_draw_targets->depth.desc.view_info.layer_count);
+	}
+	if (render_layers == std::numeric_limits<uint32_t>::max()) {
+		render_layers = 1u;
+	}
+	const uint32_t max_mesh_layers   = limits.maxMeshOutputLayers;
+	bool           split_mesh_layers = mesh_exports_layer && render_layers > max_mesh_layers;
+	if (split_mesh_layers) {
+		EXIT_IF(max_mesh_layers == 0u);
+		const auto& mesh_program = state.vertex_info[0].stage.module->info;
+		const bool  mesh_writes_memory =
+		    mesh_program.has_address_writes || mesh_program.info.uses_gds ||
+		    std::ranges::any_of(mesh_program.info.buffers, [](const auto& b) { return b.written; }) ||
+		    std::ranges::any_of(mesh_program.info.images, [](const auto& img) { return img.written; });
+		const char* whole = m_draw_targets->depth.image_id ? "it has a depth target"
+		                    : mesh_writes_memory          ? "its mesh shader writes memory"
+		                                                  : nullptr;
+		if (whole != nullptr) {
+			split_mesh_layers = false;
+			static std::atomic_bool logged = false;
+			if (!logged.exchange(true, std::memory_order_relaxed)) {
+				std::printf("mesh layer windows: a draw of %u layers above the host limit of %u runs whole, since %s "
+				            "(hash=0x%016" PRIx64 ")\n",
+				            render_layers, max_mesh_layers, whole, mesh_program.shader_hash);
+			}
+		}
+	}
+
 #if defined(ANYPS5_KYTY)
 	if (state.ps_active && state.ps_input_info.target_packed_blend_mask != 0u) {
 		m_draw_resource_key = 0;
@@ -2302,21 +2342,43 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 	}
 
-	auto* pipeline_ptr = m_prepared_graphics_pipeline;
-	if (pipeline_ptr == nullptr && state_template != nullptr) {
-		pipeline_ptr = static_cast<PipelineCache::Pipeline*>(state_template->pipeline);
-	}
-	if (pipeline_ptr == nullptr) {
+	const bool allow_async =
+	    Config::AsyncPipelinesEnabled() && DrawOnlyChangesPicture(m_context, state, *m_draw_targets, vertex_stages) &&
+	    !SmallColorTargetDraw(buffer.GetRegisters());
+	std::vector<PipelineCache::Pipeline*> window_pipelines;
+	PipelineCache::Pipeline*              pipeline_ptr = nullptr;
+	if (split_mesh_layers) {
 		Common::SkipLog::Request(0);
-		pipeline_ptr = m_context.GetPipelineCache().GetGraphicsPipeline(
-		    buffer, state, *m_draw_targets,
-		    Config::AsyncPipelinesEnabled() && DrawOnlyChangesPicture(m_context, state, *m_draw_targets, vertex_stages) &&
-		        !SmallColorTargetDraw(buffer.GetRegisters()));
-	}
-	if (pipeline_ptr == nullptr) {
-		const auto* stage = state.ps_active ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
-		Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Draw, stage != nullptr ? stage->info.shader_hash : 0);
-		return;
+		bool all_ready = true;
+		for (uint32_t base = 0; base < render_layers; base += max_mesh_layers) {
+			const uint32_t count           = std::min(max_mesh_layers, render_layers - base);
+			auto* const    window_pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(
+			    buffer, state, *m_draw_targets, allow_async, false, false, {base, count});
+			if (window_pipeline == nullptr) {
+				all_ready = false;
+			}
+			window_pipelines.push_back(window_pipeline);
+		}
+		if (!all_ready) {
+			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Draw,
+			                                 state.vertex_info[0].stage.module->info.shader_hash);
+			return;
+		}
+		pipeline_ptr = window_pipelines.front();
+	} else {
+		pipeline_ptr = m_prepared_graphics_pipeline;
+		if (pipeline_ptr == nullptr && state_template != nullptr) {
+			pipeline_ptr = static_cast<PipelineCache::Pipeline*>(state_template->pipeline);
+		}
+		if (pipeline_ptr == nullptr) {
+			Common::SkipLog::Request(0);
+			pipeline_ptr = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, *m_draw_targets, allow_async);
+		}
+		if (pipeline_ptr == nullptr) {
+			const auto* stage = state.ps_active ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
+			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Draw, stage != nullptr ? stage->info.shader_hash : 0);
+			return;
+		}
 	}
 	auto& pipeline = *pipeline_ptr;
 	if (pipeline.uses_image_heap) {
@@ -2334,8 +2396,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
-	if (!state_templates && m_draw_resource_key != 0 && !pipeline.uses_image_heap &&
-	    DrawTemplateEligible(runtimes)) {
+	if (!state_templates && !split_mesh_layers && m_draw_resource_key != 0 &&
+	    !pipeline.uses_image_heap && DrawTemplateEligible(runtimes)) {
 		template_key  = DrawTemplateKey(m_draw_resource_key, pipeline_ptr, *m_draw_targets);
 		draw_template = FindDrawTemplate(template_key, runtimes);
 	}
@@ -2528,41 +2590,92 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			GpuBreadcrumbs::NoteProgram(state.ps_plain && module.info.stage == ShaderType::Pixel && module.plain ? *module.plain : module);
 		}
 	}
-	buffer.BeginRendering(rendering);
-	pipeline.last_use = PipelineCache::UseClock();
-	vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
-	m_context.NoteFirstGuestCommand(false);
-	if (mesh_task) {
-		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
-	} else if (mesh_active) {
-		const auto  rows   = MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
-		                                                limits.maxMeshWorkGroupTotalCount, mesh_groups);
-		MeshDrawSplit::ForEachDraw(draw.instance_count, rows, [&](uint32_t first, uint32_t count) {
-			if (first != 0) {
-				vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
-				                        (PushData::MeshDrawDwordCount - 1u) * sizeof(uint32_t),
-				                        sizeof(uint32_t), &first);
+	if (split_mesh_layers) {
+		auto&      cache = m_context.GetTextureCache();
+		const auto rows  = mesh_task
+		                       ? 0u
+		                       : MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
+		                                                    limits.maxMeshWorkGroupTotalCount, mesh_groups);
+		bool       reset_first_instance = false;
+		size_t     window_index         = 0;
+		m_context.NoteFirstGuestCommand(false);
+		for (uint32_t base = 0; base < render_layers; base += max_mesh_layers, window_index++) {
+			const uint32_t window_layers    = std::min(max_mesh_layers, render_layers - base);
+			auto&          window_pipeline  = *window_pipelines[window_index];
+			RenderState    window_rendering = rendering;
+			window_rendering.num_layers     = window_layers;
+			for (uint32_t i = 0; i < m_draw_targets->color_count; i++) {
+				const auto& target = m_draw_targets->colors[i];
+				if (window_rendering.color_attachments[target.target_slot].image_view == nullptr) {
+					continue;
+				}
+				auto window_view        = target.desc.view_info;
+				window_view.base_layer += base;
+				window_view.layer_count = window_layers;
+				window_view.type        = target.desc.view_info.type == vk::ImageViewType::e1DArray
+				                              ? vk::ImageViewType::e1DArray
+				                              : vk::ImageViewType::e2DArray;
+				window_rendering.color_attachments[target.target_slot].image_view =
+				    cache.FindImageView(target.image_id, window_view);
 			}
-			vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
-		});
-	} else if (args_buffer.first == nullptr) {
-		EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
-	} else if (count_buffer.first != nullptr) {
-		if (draw.indexed) {
-			vk_buffer.drawIndexedIndirectCount(args_buffer.first->Handle(), args_buffer.second,
-			                                   count_buffer.first->Handle(), count_buffer.second,
-			                                   emit.indirect.count, emit.indirect.stride);
-		} else {
-			vk_buffer.drawIndirectCount(args_buffer.first->Handle(), args_buffer.second,
-			                            count_buffer.first->Handle(), count_buffer.second,
-			                            emit.indirect.count, emit.indirect.stride);
+			buffer.BeginRendering(window_rendering);
+			window_pipeline.last_use = PipelineCache::UseClock();
+			vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, window_pipeline.pipeline);
+			if (mesh_task) {
+				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+			} else {
+				MeshDrawSplit::ForEachDraw(draw.instance_count, rows, [&](uint32_t first, uint32_t count) {
+					if (first != 0 || reset_first_instance) {
+						vk_buffer.pushConstants(window_pipeline.pipeline_layout,
+						                        window_pipeline.push_stages,
+						                        (PushData::MeshDrawDwordCount - 1u) * sizeof(uint32_t),
+						                        sizeof(uint32_t), &first);
+						reset_first_instance = false;
+					}
+					vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
+				});
+				if (draw.instance_count > rows) {
+					reset_first_instance = true;
+				}
+			}
 		}
-	} else if (draw.indexed) {
-		vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
-		                              emit.indirect.count, emit.indirect.stride);
 	} else {
-		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
-		                       emit.indirect.count, emit.indirect.stride);
+		buffer.BeginRendering(rendering);
+		pipeline.last_use = PipelineCache::UseClock();
+		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+		m_context.NoteFirstGuestCommand(false);
+		if (mesh_task) {
+			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+		} else if (mesh_active) {
+			const auto rows = MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
+			                                             limits.maxMeshWorkGroupTotalCount, mesh_groups);
+			MeshDrawSplit::ForEachDraw(draw.instance_count, rows, [&](uint32_t first, uint32_t count) {
+				if (first != 0) {
+					vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+					                        (PushData::MeshDrawDwordCount - 1u) * sizeof(uint32_t),
+					                        sizeof(uint32_t), &first);
+				}
+				vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
+			});
+		} else if (args_buffer.first == nullptr) {
+			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+		} else if (count_buffer.first != nullptr) {
+			if (draw.indexed) {
+				vk_buffer.drawIndexedIndirectCount(args_buffer.first->Handle(), args_buffer.second,
+				                                   count_buffer.first->Handle(), count_buffer.second,
+				                                   emit.indirect.count, emit.indirect.stride);
+			} else {
+				vk_buffer.drawIndirectCount(args_buffer.first->Handle(), args_buffer.second,
+				                            count_buffer.first->Handle(), count_buffer.second,
+				                            emit.indirect.count, emit.indirect.stride);
+			}
+		} else if (draw.indexed) {
+			vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
+			                              emit.indirect.count, emit.indirect.stride);
+		} else {
+			vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
+			                       emit.indirect.count, emit.indirect.stride);
+		}
 	}
 	if (profiling && failures == Common::FrameProfile::FailureSerial()) {
 		const auto generic = [](const ShaderStageRuntime& stage) {

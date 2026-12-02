@@ -188,6 +188,14 @@ void NoteReplayedGpuRead() {
 	Graphics::BufferCache::NoteReplayedRead();
 }
 
+bool ReplayableGpuWrite(uint64_t vaddr, uint64_t size) {
+	return g_gpu_resources != nullptr && size != 0 && IsGpuAddressRange(vaddr, size) && g_gpu_resources->PrepareReplayedWrite(vaddr, size);
+}
+
+void PublishReplayedGpuWrite(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources != nullptr) g_gpu_resources->PublishReplayedWrite(vaddr, size);
+}
+
 bool TextureGpuModified(uint64_t vaddr, uint64_t size) {
 	return g_gpu_resources != nullptr && g_gpu_resources->GetTextureCache().IsRegionGpuModified(vaddr, size);
 }
@@ -233,7 +241,7 @@ const uint8_t* FindAheadAroundBackingPage(uint64_t vaddr) {
 	constexpr uint64_t PageSize = 4096;
 	const auto         page     = vaddr & ~(PageSize - 1);
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(page, PageSize)) return nullptr;
-	if (GetGpuResources().GetTextureCache().MayHoldImages(page, PageSize)) {
+	if (GetGpuResources().GetTextureCache().MayHoldGpuModifiedImages(page, PageSize)) {
 		g_ahead_around.image_page.fetch_add(1, std::memory_order_relaxed);
 		return nullptr;
 	}

@@ -1,0 +1,552 @@
+from pathlib import Path
+import contextlib
+import ctypes
+import ctypes.util
+import io
+import os
+import struct
+import sys
+import tempfile
+import unittest
+import unittest.mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "precache"))
+
+if os.name != "nt":
+    import cache_store
+
+STEM = "TITLE0001_01.00"
+TITLE = "TITLE0001"
+STAMP = "0x1234abcd5678ef01"
+SIGNATURE = b"KytyPC2:10de2704:00000000:00000001:" + b"a" * 32 + b"\n"
+
+
+def run(*argv):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            code = cache_store.main([str(part) for part in argv])
+        except SystemExit as exit_:
+            code = exit_.code
+    return code, out.getvalue(), err.getvalue()
+
+
+def code_store(path, hashes):
+    with open(path, "wb") as out:
+        out.write(struct.pack("<Q", cache_store.MAGIC))
+        for hash_ in hashes:
+            payload = bytes(range(16))
+            out.write(struct.pack("<QII", hash_, 4, len(payload)) + payload)
+
+
+def manifest(path, modules, pipelines, tail=""):
+    with open(path, "w", encoding="utf-8") as out:
+        out.write(cache_store.HEADER + "\n")
+        for line in modules + pipelines:
+            out.write(line + "\n")
+        out.write(tail)
+
+
+def module(identity, code):
+    return f"M {identity:012x} cs code={code:016x}"
+
+
+def pipeline(*identities):
+    return "P " + " ".join(f"{name}={identity:012x}" for name, identity in zip("vhdp", identities))
+
+
+def libraries_available():
+    try:
+        cache_store.xxh3()
+        cache_store.zstd_decompress()
+    except OSError:
+        return False
+    return True
+
+
+def compress(raw):
+    lib = ctypes.CDLL(ctypes.util.find_library("zstd") or "libzstd.so.1")
+    lib.ZSTD_compressBound.argtypes = [ctypes.c_size_t]
+    lib.ZSTD_compressBound.restype = ctypes.c_size_t
+    lib.ZSTD_compress.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int]
+    lib.ZSTD_compress.restype = ctypes.c_size_t
+    out = ctypes.create_string_buffer(lib.ZSTD_compressBound(len(raw)))
+    size = lib.ZSTD_compress(out, len(out), raw, len(raw), 1)
+    return ctypes.string_at(out, size)
+
+
+def frame(raw):
+    payload = compress(raw)
+    return struct.pack("<IIQ", len(payload), len(raw), cache_store.xxh3()(payload, len(payload))) + payload
+
+
+def module_record(hash_, identity):
+    return (bytes([cache_store.STORE_RECORD_MODULE]) + struct.pack("<I", 0) + struct.pack("<Q", hash_)
+            + struct.pack("<I", 0) + struct.pack("<I", 0) + struct.pack("<I", 4) + b"spir"
+            + struct.pack("<Q", identity))
+
+
+def pipeline_record(*identities):
+    return bytes([cache_store.STORE_RECORD_PIPELINE]) + struct.pack("<4Q", *identities)
+
+
+def shader_store(path, stamp, records):
+    with open(path, "wb") as out:
+        out.write(struct.pack("<Q", int(stamp, 16)) + bytes(18))
+        for raw in records:
+            out.write(frame(raw))
+
+
+@unittest.skipIf(os.name == "nt", "the store tool needs flock")
+class StampTest(unittest.TestCase):
+    def test_reads_the_generated_header(self):
+        with tempfile.TemporaryDirectory() as folder:
+            generated = Path(folder) / "core" / "kyty" / "generated"
+            generated.mkdir(parents=True)
+            (generated / "kytyShaderStoreStamp.h").write_text("#define KYTY_SHADER_STORE_STAMP 0x1234ABCD5678EF01ULL\n")
+            self.assertEqual(run("stamp", folder), (0, STAMP + "\n", ""))
+
+    def test_missing_header_is_an_error(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _ = run("stamp", folder)
+            self.assertIsInstance(code, str)
+            self.assertIn("cannot read", code)
+
+    def test_rejects_a_malformed_stamp(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, _, _ = run("--root", folder, "binary-dir", "--stamp", "0x12")
+            self.assertIn("invalid stamp", code)
+
+    def test_binary_dir_follows_the_rt_profile(self):
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KYTY_NATIVE_RT", None)
+            self.assertEqual(run("--root", folder, "binary-dir", "--stamp", STAMP)[1].strip(),
+                             os.path.join(os.path.abspath(folder), "by-stamp", STAMP))
+            os.environ["KYTY_NATIVE_RT"] = "0"
+            self.assertEqual(run("--root", folder, "binary-dir", "--stamp", STAMP)[1].strip(),
+                             os.path.join(os.path.abspath(folder), "by-stamp", STAMP, "rt-emulated"))
+
+
+@unittest.skipIf(os.name == "nt", "the store tool needs flock")
+class SharedStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name) / "store"
+        self.session = Path(self.folder.name) / "session" / "_PipelineCache"
+        self.session.mkdir(parents=True)
+        code_store(self.session / (STEM + ".code"), [0xA1, 0xB2])
+        manifest(self.session / (STEM + ".kpm"), [module(1, 0xA1), module(2, 0xB2)], [pipeline(1, 2)])
+
+    def shared(self):
+        records = cache_store.read_code(str(self.root / "shared" / (STEM + ".code")))
+        modules, pipelines = cache_store.read_kpm(str(self.root / "shared" / (STEM + ".shared.kpm")))
+        return set(records), set(modules), pipelines
+
+    def test_merge_collects_a_session_and_is_idempotent(self):
+        self.assertEqual(run("--root", self.root, "merge", self.session)[0], 0)
+        self.assertEqual(self.shared(), ({0xA1, 0xB2}, {f"{1:012x}", f"{2:012x}"}, [pipeline(1, 2)]))
+        before = (self.root / "shared" / (STEM + ".shared.kpm")).read_bytes()
+        self.assertEqual(run("--root", self.root, "merge", self.session)[0], 0)
+        self.assertEqual((self.root / "shared" / (STEM + ".shared.kpm")).read_bytes(), before)
+
+    def test_merge_adds_a_second_session_without_losing_the_first(self):
+        run("--root", self.root, "merge", self.session)
+        other = self.session.parent / "other" / "_PipelineCache"
+        other.mkdir(parents=True)
+        code_store(other / (STEM + ".code"), [0xC3])
+        manifest(other / (STEM + ".kpm"), [module(3, 0xC3)], [pipeline(3, 1)])
+        run("--root", self.root, "merge", other)
+        codes, modules, pipelines = self.shared()
+        self.assertEqual(codes, {0xA1, 0xB2, 0xC3})
+        self.assertEqual(len(modules), 3)
+        self.assertEqual(len(pipelines), 2)
+
+    def test_recover_ignores_a_line_cut_by_a_crash(self):
+        manifest(self.session / (STEM + ".kpm"), [module(1, 0xA1)], [pipeline(1, 1)], tail="P v=000000")
+        run("--root", self.root, "merge", self.session, "--recover")
+        self.assertEqual(self.shared()[2], [pipeline(1, 1)])
+
+    def test_refused_shader_never_enters_the_shared_store(self):
+        self.assertEqual(run("--root", self.root, "refuse", "0xB2", "crashes", "the", "driver")[0], 0)
+        run("--root", self.root, "merge", self.session)
+        codes, modules, pipelines = self.shared()
+        self.assertEqual(codes, {0xA1})
+        self.assertEqual(modules, {f"{1:012x}"})
+        self.assertEqual(pipelines, [])
+        self.assertIn("crashes the driver", (self.root / "shared" / "refused.txt").read_text())
+
+    def test_refuse_removes_what_is_already_shared(self):
+        run("--root", self.root, "merge", self.session)
+        run("--root", self.root, "refuse", "a1")
+        self.assertEqual(self.shared()[0], {0xB2})
+
+    def test_refuse_before_any_shared_store_is_remembered(self):
+        code, out, _ = run("--root", self.root, "refuse", "dead", "hang")
+        self.assertEqual(code, 0)
+        self.assertIn("no shared store yet", out)
+        run("--root", self.root, "merge", self.session)
+        self.assertEqual(self.shared()[0], {0xA1, 0xB2})
+        run("--root", self.root, "refuse", "b2")
+        self.assertEqual(self.shared()[0], {0xA1})
+
+    def test_refuse_rejects_a_value_that_is_not_a_hash(self):
+        code, _, _ = run("--root", self.root, "refuse", "not-a-hash")
+        self.assertIn("invalid shader hash", code)
+
+    def test_init_takes_the_stem_from_the_file_names(self):
+        code, out, _ = run("--root", self.root, "init", "--code", self.session / (STEM + ".code"),
+                           "--kpm", self.session / (STEM + ".kpm"))
+        self.assertEqual(code, 0)
+        self.assertIn("2 shaders", out)
+
+    def test_init_needs_a_stem_when_the_files_are_not_named_after_the_title(self):
+        code_store(self.session / "shaders.code", [0xA1])
+        manifest(self.session / "shaders.compute.kpm", [module(1, 0xA1)], [])
+        args = ("--root", self.root, "init", "--code", self.session / "shaders.code",
+                "--kpm", self.session / "shaders.compute.kpm")
+        self.assertIn("--stem", run(*args)[0])
+        self.assertEqual(run("--root", self.root, "--stem", STEM, "init", *args[3:])[0], 0)
+        self.assertEqual(self.shared()[0], {0xA1})
+
+    def test_a_title_without_a_version_is_its_own_stem(self):
+        store = cache_store.Store(self.root, "NOVERSION")
+        self.assertEqual(store.title, "NOVERSION")
+        self.assertEqual(cache_store.Store(self.root, "A_B_01.00").title, "A_B")
+        self.assertEqual(cache_store.Store(self.root, "A_B_01.00", "A").title, "A")
+
+    def test_title_option_selects_the_store_file_names(self):
+        (self.session / "A_B_01.00.code").write_bytes((self.session / (STEM + ".code")).read_bytes())
+        (self.session / (STEM + ".code")).unlink()
+        run("--root", self.root, "--stem", "A_B_01.00", "merge", self.session)
+        (self.session / "A.shaders").write_bytes(struct.pack("<Q", int(STAMP, 16)) + bytes(18))
+        run("--root", self.root, "--stem", "A_B_01.00", "--title", "A", "checkpoint", self.session, "--stamp", STAMP)
+        self.assertTrue((self.root / "by-stamp" / STAMP / "A.shaders").is_file())
+
+    def test_several_stores_need_an_explicit_stem(self):
+        code_store(self.session / "OTHER0001_01.00.code", [1])
+        code, _, _ = run("--root", self.root, "merge", self.session)
+        self.assertIn("--stem", code)
+        self.assertEqual(run("--root", self.root, "--stem", STEM, "merge", self.session)[0], 0)
+
+    def test_tessellation_layouts_must_agree(self):
+        with open(self.session / (STEM + ".kpm"), "a", encoding="utf-8") as out:
+            out.write("T 00000000000000aa a=1 b=2\n")
+        run("--root", self.root, "merge", self.session)
+        other = self.session.parent / "other" / "_PipelineCache"
+        other.mkdir(parents=True)
+        code_store(other / (STEM + ".code"), [0xC3])
+        manifest(other / (STEM + ".kpm"), [], [], tail="T 00000000000000aa a=1 b=3\n")
+        code, _, _ = run("--root", self.root, "merge", other)
+        self.assertIn("incompatible tessellation", code)
+
+
+@unittest.skipIf(os.name == "nt", "the store tool needs flock")
+class StampStoreTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name) / "store"
+        self.cache = Path(self.folder.name) / "game" / "_PipelineCache"
+        self.cache.mkdir(parents=True)
+        code_store(self.cache / (STEM + ".code"), [0xA1])
+        manifest(self.cache / (STEM + ".kpm"), [module(1, 0xA1)], [])
+        run("--root", self.root, "merge", self.cache)
+        patcher = unittest.mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("KYTY_NATIVE_RT", None)
+
+    def write_bin(self, folder, size, signature=SIGNATURE):
+        path = Path(folder) / (TITLE + ".bin")
+        path.write_bytes(signature + bytes(size))
+        return path
+
+    def write_store(self, folder, stamp=STAMP, grow=0):
+        path = Path(folder) / (TITLE + ".shaders")
+        path.write_bytes(struct.pack("<Q", int(stamp, 16)) + bytes(18 + grow))
+        return path
+
+    def test_prepare_builds_a_session_folder_from_shared_and_by_stamp(self):
+        by_stamp = self.root / "by-stamp" / STAMP
+        by_stamp.mkdir(parents=True)
+        self.write_bin(by_stamp, 64)
+        self.write_store(by_stamp)
+        session = Path(self.folder.name) / "fresh" / "_PipelineCache"
+        code, out, _ = run("--root", self.root, "prepare", session, "--stamp", STAMP)
+        self.assertEqual(code, 0, out)
+        self.assertTrue((session / (STEM + ".code")).is_file())
+        self.assertTrue((session / (STEM + ".shared.kpm")).is_symlink())
+        self.assertTrue((session / (TITLE + ".bin")).is_file())
+        self.assertTrue((session / (TITLE + ".shaders")).is_file())
+        self.assertEqual((session / ".rt-profile").read_text().strip(), "default")
+        self.assertEqual(os.path.realpath(session / (STEM + ".compute-v1")), os.path.realpath(self.root / "compute-binaries"))
+        self.assertIn("precooked", out)
+
+    def test_prepare_says_so_when_nothing_is_precooked_for_the_stamp(self):
+        session = Path(self.folder.name) / "fresh" / "_PipelineCache"
+        code, out, _ = run("--root", self.root, "prepare", session, "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertIn("nothing precooked", out)
+
+    def test_prepare_refuses_a_linked_folder(self):
+        target = Path(self.folder.name) / "elsewhere"
+        target.mkdir()
+        link = Path(self.folder.name) / "link"
+        link.symlink_to(target)
+        code, _, _ = run("--root", self.root, "prepare", link, "--stamp", STAMP)
+        self.assertIn("is a link", code)
+
+    def test_prepare_needs_a_shared_store(self):
+        code, _, _ = run("--root", Path(self.folder.name) / "empty", "--stem", STEM, "prepare",
+                         Path(self.folder.name) / "x", "--stamp", STAMP)
+        self.assertIn("run init or merge first", code)
+
+    def test_checkpoint_keeps_the_progress_of_a_matching_stamp(self):
+        self.write_store(self.cache, grow=0)
+        self.write_bin(self.cache, 128)
+        self.assertEqual(run("--root", self.root, "checkpoint", self.cache, "--stamp", STAMP)[0], 0)
+        kept = self.root / "by-stamp" / STAMP
+        self.assertTrue((kept / (TITLE + ".shaders")).is_file())
+        self.assertEqual((kept / (TITLE + ".bin")).stat().st_size, len(SIGNATURE) + 128)
+
+    def test_checkpoint_ignores_a_store_of_another_stamp(self):
+        self.write_store(self.cache, stamp="0x00000000000000ff")
+        run("--root", self.root, "checkpoint", self.cache, "--stamp", STAMP)
+        self.assertFalse((self.root / "by-stamp" / STAMP).exists())
+
+    def test_checkpoint_never_replaces_a_bigger_binary_cache(self):
+        kept = self.root / "by-stamp" / STAMP
+        kept.mkdir(parents=True)
+        self.write_bin(kept, 500)
+        self.write_store(self.cache)
+        self.write_bin(self.cache, 100)
+        run("--root", self.root, "checkpoint", self.cache, "--stamp", STAMP)
+        self.assertEqual((kept / (TITLE + ".bin")).stat().st_size, len(SIGNATURE) + 500)
+
+    def test_checkpoint_ignores_a_binary_cache_without_a_driver_signature(self):
+        self.write_store(self.cache)
+        (self.cache / (TITLE + ".bin")).write_bytes(b"garbage" * 20)
+        run("--root", self.root, "checkpoint", self.cache, "--stamp", STAMP)
+        self.assertFalse((self.root / "by-stamp" / STAMP / (TITLE + ".bin")).exists())
+
+    def test_recover_does_not_save_a_first_store_that_may_be_cut(self):
+        self.write_store(self.cache)
+        self.write_bin(self.cache, 128)
+        run("--root", self.root, "checkpoint", self.cache, "--stamp", STAMP, "--recover")
+        kept = self.root / "by-stamp" / STAMP
+        self.assertFalse((kept / (TITLE + ".shaders")).exists())
+        self.assertTrue((kept / (TITLE + ".bin")).is_file())
+
+    def test_emulated_profile_has_its_own_folder(self):
+        (self.cache / ".rt-profile").write_text("emulated\n")
+        self.write_bin(self.cache, 64)
+        self.write_store(self.cache)
+        run("--root", self.root, "checkpoint", self.cache, "--stamp", STAMP)
+        self.assertTrue((self.root / "by-stamp" / STAMP / "rt-emulated" / (TITLE + ".bin")).is_file())
+        self.assertFalse((self.root / "by-stamp" / STAMP / (TITLE + ".bin")).exists())
+
+    def test_merge_with_a_build_stamp_also_checkpoints(self):
+        self.write_store(self.cache)
+        self.write_bin(self.cache, 64)
+        run("--root", self.root, "merge", self.cache, "--stamp", STAMP)
+        self.assertTrue((self.root / "by-stamp" / STAMP / (TITLE + ".bin")).is_file())
+
+    def test_import_stamp_moves_compute_binaries_into_the_shared_folder(self):
+        binaries = self.cache / (STEM + ".compute-v1")
+        binaries.mkdir()
+        name = "0123456789abcdef-fedcba9876543210.bin"
+        (binaries / name).write_bytes(b"binary")
+        (binaries / "notes.txt").write_bytes(b"left alone")
+        self.write_bin(self.cache, 64)
+        code, out, _ = run("--root", self.root, "import-stamp", self.cache, "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertIn("1 compute binaries imported", out)
+        self.assertEqual((self.root / "compute-binaries" / name).read_bytes(), b"binary")
+        self.assertTrue((self.cache / (STEM + ".compute-v1")).is_symlink())
+        self.assertTrue((self.root / "by-stamp" / STAMP / (TITLE + ".bin")).is_file())
+
+    def test_prepare_also_copies_a_store_written_for_another_device(self):
+        by_stamp = self.root / "by-stamp" / STAMP
+        by_stamp.mkdir(parents=True)
+        (by_stamp / (TITLE + ".00112233aabbccdd.shaders")).write_bytes(b"other device")
+        session = Path(self.folder.name) / "fresh" / "_PipelineCache"
+        run("--root", self.root, "prepare", session, "--stamp", STAMP)
+        self.assertTrue((session / (TITLE + ".00112233aabbccdd.shaders")).is_file())
+
+    def test_signature_reads_the_device_a_session_ran_on(self):
+        self.write_bin(self.cache, 64)
+        code, out, _ = run("--root", self.root, "signature", self.cache)
+        self.assertEqual(code, 0)
+        self.assertEqual(out.strip(), SIGNATURE[len(b"KytyPC2:"):].decode().strip())
+
+    def test_signature_without_a_driver_cache_is_an_error(self):
+        code, _, _ = run("--root", self.root, "signature", self.cache)
+        self.assertIn("no driver cache", code)
+
+    def test_status_lists_every_part(self):
+        self.write_bin(self.cache, 64)
+        run("--root", self.root, "import-stamp", self.cache, "--stamp", STAMP)
+        code, out, _ = run("--root", self.root, "status")
+        self.assertEqual(code, 0)
+        self.assertIn("shared: 1 shaders, 1 modules, 0 pipelines", out)
+        self.assertIn("by-stamp/" + STAMP, out)
+
+
+@unittest.skipIf(os.name == "nt", "the store tool needs flock")
+class BinaryIndexTest(unittest.TestCase):
+    DEVICE = "00000000000000d1"
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name) / "store"
+        session = Path(self.folder.name) / "game" / "_PipelineCache"
+        session.mkdir(parents=True)
+        code_store(session / (STEM + ".code"), [0xA1])
+        manifest(session / (STEM + ".kpm"), [module(1, 0xA1)], [])
+        run("--root", self.root, "merge", session)
+        patcher = unittest.mock.patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        os.environ.pop("KYTY_NATIVE_RT", None)
+        self.kept = f"{self.DEVICE}-0000000000000001.bin"
+        self.stale = f"{self.DEVICE}-0000000000000002.bin"
+        self.foreign = "00000000000000d2-0000000000000003.bin"
+        (self.root / "compute-binaries").mkdir()
+        for name in (self.kept, self.stale, self.foreign):
+            (self.root / "compute-binaries" / name).write_bytes(b"x" * 10)
+        (self.root / "by-stamp" / STAMP).mkdir(parents=True)
+        self.log = Path(self.folder.name) / "pass.log"
+        self.log.write_text(f"kyty_precache: compute binary index {self.DEVICE} 1\n"
+                            f"kyty_precache: compute binary key {self.kept}\n")
+        self.manifest = self.root / "shared" / (STEM + ".shared.kpm")
+
+    def index(self, *extra):
+        return run("--root", self.root, "index-binaries", "--stamp", STAMP, "--manifest", self.manifest, *extra, self.log)
+
+    def test_index_then_gc_removes_only_unreferenced_binaries_of_the_same_device(self):
+        code, out, _ = self.index()
+        self.assertEqual(code, 0, out)
+        index = self.root / "by-stamp" / STAMP / cache_store.BINARY_INDEX
+        self.assertEqual(index.read_text().splitlines()[1:], [self.kept])
+        self.assertEqual(run("--root", self.root, "gc", "--stamp", STAMP, "--dry-run")[0], 0)
+        self.assertTrue((self.root / "compute-binaries" / self.stale).exists())
+        code, out, _ = run("--root", self.root, "gc", "--stamp", STAMP)
+        self.assertIn("1 removed", out)
+        remaining = {path.name for path in (self.root / "compute-binaries").iterdir()}
+        self.assertEqual(remaining, {self.kept, self.foreign})
+
+    def test_gc_without_an_index_removes_nothing(self):
+        code, _, _ = run("--root", self.root, "gc", "--stamp", STAMP)
+        self.assertIn("no binary removed", code)
+        self.assertEqual(len(list((self.root / "compute-binaries").iterdir())), 3)
+
+    def test_index_is_refused_when_the_manifest_moved(self):
+        stale = Path(self.folder.name) / "old.kpm"
+        stale.write_text("# kyty pipeline manifest v1\n")
+        code, _, err = run("--root", self.root, "index-binaries", "--stamp", STAMP, "--manifest", stale, self.log)
+        self.assertEqual(code, 1)
+        self.assertIn("manifest changed", err)
+
+    def test_incomplete_log_is_refused(self):
+        self.log.write_text(f"kyty_precache: compute binary index {self.DEVICE} 2\n"
+                            f"kyty_precache: compute binary key {self.kept}\n")
+        code, _, err = self.index()
+        self.assertEqual(code, 1)
+        self.assertIn("incomplete binary index", err)
+
+    def test_stale_index_stops_gc(self):
+        self.index()
+        with open(self.manifest, "a", encoding="utf-8") as out:
+            out.write(module(9, 0xA1) + "\n")
+        code, _, _ = run("--root", self.root, "gc", "--stamp", STAMP)
+        self.assertIn("invalid or stale", code)
+
+
+@unittest.skipIf(os.name == "nt", "the store tool needs flock")
+@unittest.skipUnless(libraries_available(), "libzstd and libxxhash are needed")
+class DropTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name) / "store"
+        self.cache = Path(self.folder.name) / "game" / "_PipelineCache"
+        self.cache.mkdir(parents=True)
+        code_store(self.cache / (STEM + ".code"), [0xA1, 0xB2])
+        manifest(self.cache / (STEM + ".kpm"), [module(1, 0xA1), module(2, 0xB2)],
+                 [pipeline(1, 2), pipeline(2, 2)])
+        run("--root", self.root, "merge", self.cache)
+        self.store = self.cache / (TITLE + ".shaders")
+        shader_store(self.store, STAMP, [module_record(0xA1, 100), module_record(0xB2, 200),
+                                         pipeline_record(100, 0, 0, 0), pipeline_record(200, 0, 0, 0)])
+
+    def records(self, path):
+        digest, decompress = cache_store.xxh3(), cache_store.zstd_decompress()
+        with open(path, "rb") as handle:
+            header, frames = cache_store.store_frames_at(handle, digest)
+            return header, [cache_store.frame_raw(handle, item, decompress) for item in frames]
+
+    def test_drop_removes_the_module_its_pipelines_and_its_manifest_lines(self):
+        code, out, _ = run("--root", self.root, "drop", "a1", "--cache", self.cache)
+        self.assertEqual(code, 0, out)
+        header, raws = self.records(self.store)
+        self.assertEqual(header, 26)
+        self.assertEqual([raw[0] for raw in raws], [cache_store.STORE_RECORD_MODULE, cache_store.STORE_RECORD_PIPELINE])
+        self.assertEqual(struct.unpack_from("<Q", raws[0], 5)[0], 0xB2)
+        self.assertEqual(struct.unpack_from("<Q", raws[1], 1)[0], 200)
+        records = cache_store.read_code(str(self.root / "shared" / (STEM + ".code")))
+        modules, pipelines = cache_store.read_kpm(str(self.root / "shared" / (STEM + ".shared.kpm")))
+        self.assertEqual(set(modules), {f"{2:012x}"})
+        self.assertEqual(pipelines, [pipeline(2, 2)])
+        self.assertEqual(set(records), {0xA1, 0xB2})
+        self.assertIn("1 modules and 1 pipelines removed out of 4 records", out)
+
+    def test_drop_keeps_the_header_so_the_store_still_matches_its_stamp(self):
+        run("--root", self.root, "drop", "0xb2", "--store", self.store)
+        self.assertEqual(self.store.read_bytes()[:8], struct.pack("<Q", int(STAMP, 16)))
+        self.assertEqual(len(self.records(self.store)[1]), 2)
+
+    def test_drop_of_an_unknown_hash_leaves_the_store_byte_identical(self):
+        before = self.store.read_bytes()
+        run("--root", self.root, "drop", "ff", "--store", self.store)
+        self.assertEqual(self.store.read_bytes(), before)
+
+    def test_drop_cuts_an_incomplete_tail_when_it_rewrites_the_store(self):
+        with open(self.store, "ab") as out:
+            out.write(b"\x10\x00\x00")
+        code, out, _ = run("--root", self.root, "drop", "a1", "--store", self.store)
+        self.assertIn("bytes of incomplete tail removed", out)
+        self.assertEqual(len(self.records(self.store)[1]), 2)
+
+    def test_drop_by_stamp_reaches_the_kept_store(self):
+        kept = self.root / "by-stamp" / STAMP
+        kept.mkdir(parents=True)
+        shutil_copy = (kept / (TITLE + ".shaders"))
+        shutil_copy.write_bytes(self.store.read_bytes())
+        run("--root", self.root, "drop", "a1", "--stamp", STAMP)
+        self.assertEqual(len(self.records(shutil_copy)[1]), 2)
+        self.assertEqual(len(self.records(self.store)[1]), 4)
+
+
+@unittest.skipIf(os.name == "nt", "the store tool needs flock")
+class DriverCacheEnvTest(unittest.TestCase):
+    def test_exports_a_stable_key_and_drops_display(self):
+        with tempfile.TemporaryDirectory() as folder:
+            code, out, _ = run("--root", folder, "driver-cache-env", "--app-name", "anyapp", "--size-gib", "2")
+        lines = out.splitlines()
+        self.assertEqual(code, 0)
+        self.assertEqual(lines[0], "unset DISPLAY XAUTHORITY")
+        self.assertIn("export __GL_SHADER_DISK_CACHE_APP_NAME=anyapp", lines)
+        self.assertIn(f"export __GL_SHADER_DISK_CACHE_SIZE={2 * 1024 ** 3}", lines)
+        self.assertTrue(any(line.startswith("export __GL_SHADER_DISK_CACHE_PATH=") and line.endswith("nvcache") for line in lines))
+
+    def test_quotes_a_root_with_spaces(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = os.path.join(folder, "a b")
+            _, out, _ = run("--root", root, "driver-cache-env")
+        self.assertIn("'", [line for line in out.splitlines() if "CACHE_PATH" in line][0])
+
+
+if __name__ == "__main__":
+    unittest.main()

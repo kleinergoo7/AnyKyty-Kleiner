@@ -148,6 +148,7 @@ public:
 	[[nodiscard]] bool DepthCopyStale(const Image& image) const;
 	[[nodiscard]] bool DepthCopyCurrent(const Image& image) const;
 	void                        UpdateImage(ImageId id);
+	void                        RefreshImages(std::span<const ImageId> ids);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(
@@ -156,6 +157,7 @@ public:
 	[[nodiscard]] ImageId CopyDepthForFeedback(ImageId depth_id, const ImageSubresourceRange& range,
 	                                           vk::ImageAspectFlags aspects);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
+	[[nodiscard]] vk::ImageView FindImageView(ImageId id, const ImageViewInfo& view_info);
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc,
 	                                            ImageId* stencil = nullptr,
 	                                            vk::ClearDepthStencilValue clear = {});
@@ -177,6 +179,7 @@ public:
 	[[nodiscard]] bool HasGpuWrittenImages(uint64_t address, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t address, uint64_t size, bool include_depth_aliases = false);
 	[[nodiscard]] bool MayHoldImages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] bool MayHoldGpuModifiedImages(uint64_t address, uint64_t size) const noexcept;
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t first, uint32_t count = 1);
@@ -198,6 +201,8 @@ public:
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t ImageSetEpoch() const { return m_image_set_epoch; }
 	[[nodiscard]] bool     Collecting() const noexcept { return m_collecting; }
+	[[nodiscard]] uint64_t MemoryBudget() const noexcept { return m_memory_budget; }
+	[[nodiscard]] bool     CriticalPressure() const noexcept { return m_critical_pressure; }
 	[[nodiscard]] uint64_t ImagesEpoch() const {
 		return Image::StateEpoch() + m_image_set_epoch + m_meta_epoch.load(std::memory_order_relaxed) +
 		       Image::CpuDirtyEpoch();
@@ -430,7 +435,8 @@ private:
 		int32_t layer = -1;
 		bool rejected = false;
 		ImageId depth_source;
-		bool    bound_depth = false;
+		bool    bound_depth  = false;
+		bool    incompatible = false;
 	};
 
 	struct WriteBack;
@@ -468,6 +474,48 @@ private:
 		using Leaf                        = std::array<std::atomic<uint32_t>, kLeafSize>;
 
 		std::array<std::atomic<Leaf*>, ImagePageTable::kPageCount / kLeafSize> m_leaves {};
+	};
+
+	class GpuModifiedPageCounts final {
+	public:
+		static constexpr size_t   kPageBits         = 12;
+		static constexpr size_t   kAddressSpaceBits = ImagePageTable::kAddressSpaceBits;
+		static constexpr uint64_t kAddressSpaceSize = uint64_t {1} << kAddressSpaceBits;
+		static constexpr size_t   kLeafBits         = 10;
+		static constexpr size_t   kMidBits          = 10;
+		static constexpr size_t   kRootBits         = kAddressSpaceBits - kPageBits - kMidBits - kLeafBits;
+		static constexpr size_t   kLeafSize         = size_t {1} << kLeafBits;
+		static constexpr size_t   kMidSize          = size_t {1} << kMidBits;
+		static constexpr size_t   kRootSize         = size_t {1} << kRootBits;
+		static constexpr size_t   kMidPages         = size_t {1} << (kMidBits + kLeafBits);
+
+		static_assert(kRootBits + kMidBits + kLeafBits + kPageBits == kAddressSpaceBits);
+		static_assert(kRootSize == 4096);
+
+		GpuModifiedPageCounts() = default;
+		~GpuModifiedPageCounts();
+		KYTY_CLASS_NO_COPY(GpuModifiedPageCounts);
+
+		[[nodiscard]] static constexpr bool TryGetPageRange(uint64_t address, uint64_t size,
+		                                                    uint64_t& first,
+		                                                    uint64_t& last_exclusive) noexcept {
+			if (size == 0 || address >= kAddressSpaceSize || size > kAddressSpaceSize - address) {
+				return false;
+			}
+			const uint64_t end = address + size;
+			first              = address >> kPageBits;
+			last_exclusive     = ((end - 1) >> kPageBits) + 1;
+			return true;
+		}
+
+		void               AddRange(uint64_t address, uint64_t size, int32_t delta);
+		[[nodiscard]] bool Any(uint64_t first, uint64_t last_exclusive) const noexcept;
+
+	private:
+		using Leaf = std::array<std::atomic<uint32_t>, kLeafSize>;
+		using Mid  = std::array<std::atomic<Leaf*>, kMidSize>;
+
+		std::array<std::atomic<Mid*>, kRootSize> m_root {};
 	};
 
 	class ImageVersions final {
@@ -571,6 +619,7 @@ private:
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, ImageAllocation allocation) KYTY_REQUIRES(m_lock);
 	void                      RegisterImage(ImageId id) KYTY_REQUIRES(m_lock);
 	void                      UnregisterImage(ImageId id) KYTY_REQUIRES(m_lock);
+	void                      SyncGpuModifiedPages(Image& image);
 	void                      DeleteImage(ImageId id) KYTY_REQUIRES(m_lock);
 	void                      ReleaseDepthFeedbackCopy(ImageId depth_id);
 	void                      FreeImage(ImageId id) KYTY_REQUIRES(m_lock);
@@ -622,6 +671,8 @@ private:
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
+	bool                        QueueRefresh(ImageId id);
+	void                        UploadImages(std::vector<ImageId>& ids);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
@@ -706,6 +757,7 @@ private:
 	                    ImagePageTable::kFirstLevelBits>
 	    m_image_page_epochs;
 	RegisteredPageCounts                              m_registered_pages;
+	GpuModifiedPageCounts                             m_gpu_modified_pages;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache KYTY_GUARDED_BY(m_lock);
 	std::unordered_set<ImageId>                       m_download_images KYTY_GUARDED_BY(m_lock);
 	Common::AnnotatedMutex                            m_write_back_mutex;
@@ -776,6 +828,7 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
 	bool             m_collecting = false;
+	bool             m_critical_pressure = false;
 	std::vector<std::pair<ImageId, uint64_t>> m_unread_images KYTY_GUARDED_BY(m_lock);
 	void             UpdateMemoryThresholds(uint64_t budget_bytes);
 	static bool      CanRetireCleanTexture(const Image& image);

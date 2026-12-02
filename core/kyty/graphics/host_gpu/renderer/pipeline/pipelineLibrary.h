@@ -159,6 +159,8 @@ public:
 		return m_optimized_ready.load(std::memory_order_acquire);
 	}
 	std::vector<Optimized> TakeOptimized();
+	void                   RequestStop();
+	[[nodiscard]] bool     StopUntil(std::chrono::steady_clock::time_point deadline);
 	void                   Stop();
 	void                   LogStats();
 	void                   Tick();
@@ -211,17 +213,21 @@ private:
 	std::mutex                                                              m_mutex;
 	std::condition_variable                                                 m_available;
 	std::condition_variable                                                 m_done;
+	std::condition_variable                                                 m_workers_done;
 	std::array<std::unordered_map<std::string, std::shared_ptr<Library>>, 4> m_parts;
 	std::unordered_map<std::string, PipelineCache::Pipeline>                 m_layouts;
 	std::deque<std::shared_ptr<Library>>                                     m_queue;
 	bool                                                                     m_stopping = false;
+	size_t                                                                   m_workers_active = 0;
 	std::vector<std::jthread>                                                m_workers;
 
 	std::mutex                m_optimized_mutex;
 	std::condition_variable   m_optimized_available;
+	std::condition_variable   m_optimized_done;
 	std::deque<OptimizedJob>  m_optimized_jobs;
 	std::vector<Optimized>    m_optimized;
 	bool                      m_optimized_stopping = false;
+	size_t                    m_optimized_active = 0;
 	std::atomic<uint64_t>     m_optimized_ready {0};
 	std::vector<std::jthread> m_optimized_workers;
 

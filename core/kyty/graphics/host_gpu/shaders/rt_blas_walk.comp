@@ -251,6 +251,13 @@ void main() {
 				GatherTriangle(job, base, i - count0, 1u);
 			}
 		}
+		const uint tail0 = job.capacity0 - count0;
+		const uint tail1 = job.capacity1 - count1;
+		for (uint i = gl_WorkGroupID.y * gl_WorkGroupSize.x + lid; i < tail0 + tail1; i += stride) {
+			const uint64_t vertex = i < tail0 ? job.vertices0 + uint64_t(count0 + i) * 36
+			                                  : job.vertices1 + uint64_t(count1 + i - tail0) * 36;
+			TriangleRef(vertex).v[0] = uintBitsToFloat(0x7fc00000u);
+		}
 		if (lid == 0 && gl_WorkGroupID.y == 0) {
 			info.rebase = 0x80000000u | (pc.prepare_id & 0x7fffffffu);
 		}

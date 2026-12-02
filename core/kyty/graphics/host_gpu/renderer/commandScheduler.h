@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <source_location>
 #include <string>
 #include <thread>
 #include <utility>
@@ -43,14 +44,14 @@ public:
 	void           EndRendering() { m_command.EndRendering(); }
 	void           RecordLabelWaitBarrier();
 	[[nodiscard]] uint32_t MarkerSlot() const noexcept { return m_marker_slot; }
-	void           Flush();
-	void           Flush(SubmitInfo& submit);
-	void           Finish();
+	void           Flush(std::source_location where = std::source_location::current());
+	void           Flush(SubmitInfo& submit, std::source_location where = std::source_location::current());
+	void           Finish(std::source_location where = std::source_location::current());
 	void           TrimCommandPool();
 	CommandBuffer& BeginCommand();
-	uint64_t       Submit(SubmitInfo submit = {});
+	uint64_t       Submit(SubmitInfo submit = {}, std::source_location where = std::source_location::current());
 	void                      Shutdown();
-	void                      Wait(uint64_t tick);
+	void                      Wait(uint64_t tick, std::source_location where = std::source_location::current());
 	void                      PopPendingOperations();
 	void                      DrainPriorityOperations();
 	[[nodiscard]] bool        DrainPriorityOperationsUntil(std::chrono::steady_clock::time_point deadline);
@@ -173,19 +174,21 @@ private:
 		SubmitInfo info;
 		uint64_t   tick            = 0;
 		uint64_t   host_copies     = 0;
+		std::source_location where {};
 	};
 
 	void BeginNext();
 	void RecordingThread();
 	void SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_index,
 	                    const RecordedSubmit& recorded);
-	void QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit, uint64_t tick);
+	void QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit, uint64_t tick, const std::source_location& where);
 	enum class RecordStage : uint32_t { Commands, Replaying, HostCopies, Submitting };
 	enum class SubmitStage : uint32_t { None, QueueLock, Submit, WaitGates };
 	void        EnterRecord(RecordStage stage, uint64_t tick) noexcept;
 	void        EnterSubmit(SubmitStage stage, uint64_t tick) noexcept;
 	static void WriteSnapshot(void* self, std::FILE* file);
 	void PriorityOperationsThread(std::stop_token stop);
+	void UpdateOldestPriorityTick() noexcept KYTY_REQUIRES(m_operation_mutex);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 #if defined(ANYPS5_KYTY)
 	struct FlipCompletion {
@@ -218,6 +221,7 @@ private:
 	std::jthread                 m_priority_thread;
 	OperationState               m_operation_state KYTY_GUARDED_BY(m_operation_mutex) = OperationState::Open;
 	uint64_t                     m_priority_active_tick KYTY_GUARDED_BY(m_operation_mutex) = 0;
+	std::atomic<uint64_t>        m_oldest_priority_tick {UINT64_MAX};
 	struct GuestWrite {
 		uint64_t tick  = 0;
 		uint64_t id    = 0;
@@ -233,6 +237,8 @@ private:
 	std::condition_variable      m_guest_writes_changed;
 	std::vector<GuestWrite>      m_guest_writes KYTY_GUARDED_BY(m_guest_writes_mutex);
 	uint64_t                     m_next_guest_write KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
+	uint32_t                     m_guest_writes_waiters KYTY_GUARDED_BY(m_guest_writes_mutex) = 0;
+	std::atomic<size_t>          m_guest_write_count {0};
 	std::unique_ptr<HostCopyQueue> m_host_copies;
 	SubmitHook                     m_submit_hook      = nullptr;
 	void*                          m_submit_hook_data = nullptr;

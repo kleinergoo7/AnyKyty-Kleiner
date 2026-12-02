@@ -5,8 +5,7 @@
 
 #include <algorithm>
 #include <span>
-#include <unordered_map>
-#include <unordered_set>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
@@ -127,15 +126,86 @@ private:
 		uint32_t operand;
 	};
 
+	struct IdRange {
+		uint32_t begin = 0;
+		uint32_t end   = 0;
+		bool     exact = true;
+	};
+
+	struct ImpliesCache {
+		void Reset() {
+			if (keys.empty()) {
+				keys.assign(1024, 0);
+				vals.assign(1024, 0);
+			} else {
+				std::fill(vals.begin(), vals.end(), 0);
+			}
+			count = 0;
+		}
+
+		static uint32_t Hash(uint64_t key) {
+			key ^= key >> 33;
+			key *= 0xff51afd7ed558ccdull;
+			key ^= key >> 33;
+			key *= 0xc4ceb9fe1a85ec53ull;
+			key ^= key >> 33;
+			return static_cast<uint32_t>(key);
+		}
+
+		void Grow() {
+			const size_t          new_cap = keys.size() * 2;
+			const uint32_t        mask    = static_cast<uint32_t>(new_cap - 1);
+			std::vector<uint64_t> new_keys(new_cap, 0);
+			std::vector<uint8_t>  new_vals(new_cap, 0);
+			for (size_t i = 0; i < keys.size(); i++) {
+				if (vals[i] == 0) continue;
+				uint32_t slot = Hash(keys[i]) & mask;
+				while (new_vals[slot] != 0) slot = (slot + 1) & mask;
+				new_keys[slot] = keys[i];
+				new_vals[slot] = vals[i];
+			}
+			keys = std::move(new_keys);
+			vals = std::move(new_vals);
+		}
+
+		int Find(uint64_t key) const {
+			const uint32_t mask = static_cast<uint32_t>(keys.size() - 1);
+			uint32_t       slot = Hash(key) & mask;
+			for (;;) {
+				const auto v = vals[slot];
+				if (v == 0) return -1;
+				if (keys[slot] == key) return v - 1;
+				slot = (slot + 1) & mask;
+			}
+		}
+
+		void Insert(uint64_t key, bool value) {
+			if ((count + 1) * 10 >= keys.size() * 7) Grow();
+			const uint32_t mask = static_cast<uint32_t>(keys.size() - 1);
+			uint32_t       slot = Hash(key) & mask;
+			while (vals[slot] != 0 && keys[slot] != key) slot = (slot + 1) & mask;
+			if (vals[slot] == 0) count++;
+			keys[slot] = key;
+			vals[slot] = value ? 2 : 1;
+		}
+
+		std::vector<uint64_t> keys;
+		std::vector<uint8_t>  vals;
+		size_t                count = 0;
+	};
+
 	void Parse() {
 		auto&      w     = m_words;
 		const auto bound = w[3];
+		m_insts.reserve(w.size() / 4);
 		m_type.assign(bound, 0);
 		m_owner.assign(bound, None);
 		m_ptr_class.assign(bound, None);
 		m_def_index.assign(bound, None);
 		m_base.assign(bound, 0);
 		m_deco.assign(bound, 0);
+		m_lane_pure.assign(bound, 0);
+		m_has_select     = false;
 		bool in_function = false;
 		for (size_t i = 5; i < w.size();) {
 			Inst inst;
@@ -156,7 +226,10 @@ private:
 			inst.body = in_function && inst.op != spv::OpFunction && inst.op != spv::OpFunctionEnd &&
 			            inst.op != spv::OpFunctionParameter;
 			if (inst.op == spv::OpFunctionEnd) in_function = false;
-			if (inst.body) m_body_words += inst.count;
+			if (inst.body) {
+				m_body_words += inst.count;
+				if (inst.op == spv::OpSelect) m_has_select = true;
+			}
 			if (inst.op == spv::OpTypePointer && inst.result < bound) m_ptr_class[inst.result] = w[inst.first];
 			if (inst.op == spv::OpExtInstImport && w[inst.first] == 0x4c534c47u) m_glsl = inst.result;
 			if (inst.op == spv::OpDecorate && inst.count >= 3 && w[inst.first] < bound) {
@@ -171,7 +244,10 @@ private:
 			if (inst.result != 0 && inst.result < bound) {
 				m_def_index[inst.result] = static_cast<uint32_t>(m_insts.size());
 				if (inst.type != 0) m_type[inst.result] = inst.type;
-				if (inst.body) m_owner[inst.result] = static_cast<uint32_t>(m_insts.size());
+				if (inst.body) {
+					m_owner[inst.result] = static_cast<uint32_t>(m_insts.size());
+					if (IsLanePure(inst.op)) m_lane_pure[inst.result] = 1;
+				}
 			}
 			m_insts.push_back(inst);
 			i += inst.count;
@@ -182,22 +258,13 @@ private:
 	}
 
 	uint32_t& Operand(const Inst& inst, uint32_t index) { return m_words[inst.first + index]; }
+	uint32_t  Operand(const Inst& inst, uint32_t index) const { return m_words[inst.first + index]; }
 	uint32_t  Operands(const Inst& inst) const { return inst.offset + inst.count - inst.first; }
 
-	void IdOperands(const Inst& inst, std::vector<uint32_t>& out, bool& exact) {
-		out.clear();
-		exact          = true;
-		const auto n   = Operands(inst);
-		const auto all = [&](uint32_t from) {
-			for (uint32_t i = from; i < n; i++) out.push_back(i);
-		};
+	IdRange IdOperands(const Inst& inst) const {
+		const auto n = Operands(inst);
 		if (IsLanePure(inst.op)) {
-			if (inst.op == spv::OpCompositeExtract) {
-				out.push_back(0);
-			} else {
-				all(0);
-			}
-			return;
+			return {0, inst.op == spv::OpCompositeExtract ? std::min<uint32_t>(n, 1) : n, true};
 		}
 		switch (inst.op) {
 			case spv::OpPhi:
@@ -205,22 +272,16 @@ private:
 			case spv::OpAccessChain:
 			case spv::OpInBoundsAccessChain:
 			case spv::OpBranch:
-			case spv::OpReturnValue: all(0); return;
-			case spv::OpBranchConditional:
-				all(0);
-				out.resize(std::min<size_t>(out.size(), 3));
-				return;
+			case spv::OpReturnValue: return {0, n, true};
+			case spv::OpBranchConditional: return {0, std::min<uint32_t>(n, 3), true};
 			case spv::OpLoad:
-				out.push_back(0);
-				exact = n == 1 || (n >= 2 && (Operand(inst, 1) & ~uint32_t(spv::MemoryAccessAlignedMask)) == 0);
-				return;
+				return {0, std::min<uint32_t>(n, 1),
+				        n == 1 || (n >= 2 && (Operand(inst, 1) & ~uint32_t(spv::MemoryAccessAlignedMask)) == 0)};
 			case spv::OpStore:
-				out.push_back(0);
-				out.push_back(1);
-				exact = n == 2 || (n >= 3 && (Operand(inst, 2) & ~uint32_t(spv::MemoryAccessAlignedMask)) == 0);
-				return;
-			case spv::OpExtInst: all(2); return;
-			default: exact = false; all(0); return;
+				return {0, std::min<uint32_t>(n, 2),
+				        n == 2 || (n >= 3 && (Operand(inst, 2) & ~uint32_t(spv::MemoryAccessAlignedMask)) == 0)};
+			case spv::OpExtInst: return {std::min<uint32_t>(n, 2), n, true};
+			default: return {0, n, false};
 		}
 	}
 
@@ -241,12 +302,23 @@ private:
 		return false;
 	}
 
+	void BuildInexact() {
+		const auto bound = static_cast<uint32_t>(m_type.size());
+		m_inexact.assign(bound, 0);
+		for (const auto& inst: m_insts) {
+			if (!inst.body || inst.removed) continue;
+			const auto range = IdOperands(inst);
+			if (range.exact) continue;
+			for (uint32_t op = range.begin; op < range.end; op++) {
+				const auto id = Operand(inst, op);
+				if (id < bound) m_inexact[id] = 1;
+			}
+		}
+	}
+
 	void BuildUses() {
 		const auto bound = static_cast<uint32_t>(m_type.size());
 		m_use_begin.assign(bound + 2, 0);
-		m_inexact.assign(bound, 0);
-		std::vector<uint32_t> ids;
-		bool                  exact = true;
 		for (int pass = 0; pass < 2; pass++) {
 			if (pass == 1) {
 				uint32_t sum = 0;
@@ -261,13 +333,12 @@ private:
 			for (uint32_t index = 0; index < m_insts.size(); index++) {
 				const auto& inst = m_insts[index];
 				if (!inst.body || inst.removed) continue;
-				IdOperands(inst, ids, exact);
-				for (const auto operand: ids) {
+				const auto range = IdOperands(inst);
+				for (uint32_t operand = range.begin; operand < range.end; operand++) {
 					const auto id = Operand(inst, operand);
-					if (id >= bound) continue;
+					if (id >= bound || !m_lane_pure[id]) continue;
 					if (pass == 0) {
 						m_use_begin[id]++;
-						if (!exact) m_inexact[id] = 1;
 					} else {
 						m_use_list[m_use_fill[id]++] = {index, operand};
 					}
@@ -287,33 +358,37 @@ private:
 	}
 
 	void CancelBitcasts() {
-		BuildUses();
 		std::vector<uint32_t> defs(m_type.size(), None);
-		bool                  any = false;
+		bool                  any           = false;
+		bool                  built_inexact = false;
 		for (uint32_t index = 0; index < m_insts.size(); index++) {
 			auto& inst = m_insts[index];
 			if (!inst.body || inst.removed || inst.op != spv::OpBitcast) continue;
 			const auto source = Resolve(Operand(inst, 0));
 			if (source < defs.size() && defs[source] != None) {
 				const auto inner = Resolve(Operand(m_insts[defs[source]], 0));
-				if (inner < m_type.size() && m_type[inner] == inst.type && !m_inexact[inst.result]) {
-					m_repl[inst.result] = inner;
-					inst.removed        = true;
-					any                 = true;
-					continue;
+				if (inner < m_type.size() && m_type[inner] == inst.type) {
+					if (!built_inexact) {
+						BuildInexact();
+						built_inexact = true;
+					}
+					if (!m_inexact[inst.result]) {
+						m_repl[inst.result] = inner;
+						inst.removed        = true;
+						any                 = true;
+						continue;
+					}
 				}
 			}
 			defs[inst.result] = index;
 			Operand(inst, 0)  = source;
 		}
 		if (!any) return;
-		std::vector<uint32_t> ids;
-		bool                  exact = true;
 		for (auto& inst: m_insts) {
 			if (!inst.body || inst.removed) continue;
-			IdOperands(inst, ids, exact);
-			if (!exact) continue;
-			for (const auto operand: ids) {
+			const auto range = IdOperands(inst);
+			if (!range.exact) continue;
+			for (uint32_t operand = range.begin; operand < range.end; operand++) {
 				auto& id = Operand(inst, operand);
 				if (id < m_repl.size() && m_repl[id] != 0) id = Resolve(id);
 			}
@@ -330,55 +405,70 @@ private:
 		const auto& d = m_insts[m_owner[q]];
 		if (d.removed || d.op != spv::OpLogicalAnd || depth >= 16) return false;
 		const auto key = (static_cast<uint64_t>(q) << 32) | p;
-		if (const auto found = m_implies.find(key); found != m_implies.end()) return found->second;
+		if (const int found = m_implies.Find(key); found >= 0) return found != 0;
 		const bool result = Implies(Operand(d, 0), p, depth + 1) || Implies(Operand(d, 1), p, depth + 1);
-		m_implies[key]    = result;
+		m_implies.Insert(key, result);
 		return result;
 	}
 
 	void ForwardSelects() {
-		struct Allowed {
-			bool                  ok = false;
-			std::vector<uint32_t> predicates;
+		if (!m_has_select) return;
+		struct AllowedSpan {
+			uint32_t begin = 0;
+			uint32_t count = 0;
+			uint8_t  ok    = 0;
 		};
+		std::vector<AllowedSpan> allowed(m_type.size());
+		std::vector<uint32_t>    pred_pool;
+		std::vector<uint32_t>    scratch;
+		pred_pool.reserve(16384);
+		scratch.reserve(32);
 		for (int round = 0; round < MaxRounds; round++) {
 			BuildUses();
-			m_implies.clear();
-			std::vector<uint32_t> allowed_index(m_type.size(), None);
-			std::vector<Allowed>  pool;
+			m_implies.Reset();
+			std::fill(allowed.begin(), allowed.end(), AllowedSpan {});
+			pred_pool.clear();
 			for (size_t k = m_insts.size(); k-- > 0;) {
 				const auto& inst = m_insts[k];
 				if (!inst.body || inst.removed || inst.result == 0 || !IsLanePure(inst.op)) continue;
-				Allowed a;
-				a.ok = true;
+				scratch.clear();
+				bool ok = true;
 				for (const auto& use: UsesOf(inst.result)) {
 					const auto& user = m_insts[use.inst];
 					if (user.op == spv::OpSelect) {
 						if (use.operand == 1 && Operand(user, 0) != inst.result &&
 						    Operand(user, 2) != inst.result) {
-							a.predicates.push_back(Operand(user, 0));
+							scratch.push_back(Operand(user, 0));
 						} else {
-							a.ok = false;
+							ok = false;
 							break;
 						}
 					} else if (user.op == spv::OpLogicalAnd && Operand(user, 0) != Operand(user, 1)) {
-						a.predicates.push_back(Operand(user, 1 - use.operand));
+						scratch.push_back(Operand(user, 1 - use.operand));
 					} else if (IsLanePure(user.op) && user.result != 0) {
-						if (allowed_index[user.result] == None || !pool[allowed_index[user.result]].ok) {
-							a.ok = false;
+						const auto& target = allowed[user.result];
+						if (!target.ok) {
+							ok = false;
 							break;
 						}
-						const auto& other = pool[allowed_index[user.result]].predicates;
-						a.predicates.insert(a.predicates.end(), other.begin(), other.end());
+						pred_pool.reserve(pred_pool.size() + target.count);
+						scratch.insert(scratch.end(), pred_pool.data() + target.begin,
+						               pred_pool.data() + target.begin + target.count);
 					} else {
-						a.ok = false;
+						ok = false;
 						break;
 					}
 				}
-				std::sort(a.predicates.begin(), a.predicates.end());
-				a.predicates.erase(std::unique(a.predicates.begin(), a.predicates.end()), a.predicates.end());
-				allowed_index[inst.result] = static_cast<uint32_t>(pool.size());
-				pool.push_back(std::move(a));
+				if (ok) {
+					if (scratch.size() > 1) {
+						std::sort(scratch.begin(), scratch.end());
+						scratch.erase(std::unique(scratch.begin(), scratch.end()), scratch.end());
+					}
+					const auto begin = static_cast<uint32_t>(pred_pool.size());
+					const auto count = static_cast<uint32_t>(scratch.size());
+					pred_pool.insert(pred_pool.end(), scratch.begin(), scratch.end());
+					allowed[inst.result] = {begin, count, 1};
+				}
 			}
 			uint32_t forwarded = 0, skipped = 0;
 			for (uint32_t index = 0; index < m_insts.size(); index++) {
@@ -393,12 +483,20 @@ private:
 							Operand(user, 1) = value;
 							forwarded++;
 						}
-					} else if (IsLanePure(user.op) && user.result != 0 && allowed_index[user.result] != None) {
-						const auto& a = pool[allowed_index[user.result]];
-						if (a.ok && !a.predicates.empty() &&
-						    std::ranges::all_of(a.predicates, [&](uint32_t q2) { return Implies(q2, q); })) {
-							Operand(user, use.operand) = value;
-							forwarded++;
+					} else if (IsLanePure(user.op) && user.result != 0 && allowed[user.result].ok) {
+						const auto& a = allowed[user.result];
+						if (a.count != 0) {
+							bool all_implied = true;
+							for (uint32_t p = 0; p < a.count; p++) {
+								if (!Implies(pred_pool[a.begin + p], q)) {
+									all_implied = false;
+									break;
+								}
+							}
+							if (all_implied) {
+								Operand(user, use.operand) = value;
+								forwarded++;
+							}
 						}
 					}
 				}
@@ -420,10 +518,16 @@ private:
 	}
 
 	void RemoveDead() {
-		BuildUses();
 		const auto            bound = static_cast<uint32_t>(m_type.size());
 		std::vector<uint32_t> count(bound, 0);
-		for (uint32_t id = 0; id < bound; id++) count[id] = m_use_begin[id + 1] - m_use_begin[id];
+		for (const auto& inst: m_insts) {
+			if (!inst.body || inst.removed) continue;
+			const auto range = IdOperands(inst);
+			for (uint32_t operand = range.begin; operand < range.end; operand++) {
+				const auto id = Operand(inst, operand);
+				if (id < bound) count[id]++;
+			}
+		}
 		std::vector<uint32_t> stack;
 		for (uint32_t index = 0; index < m_insts.size(); index++) {
 			const auto& inst = m_insts[index];
@@ -431,8 +535,6 @@ private:
 				stack.push_back(index);
 			}
 		}
-		std::vector<uint32_t> ids;
-		bool                  exact = true;
 		while (!stack.empty()) {
 			const auto index = stack.back();
 			stack.pop_back();
@@ -440,8 +542,8 @@ private:
 			if (inst.removed) continue;
 			inst.removed = true;
 			if (inst.result < bound) m_gone[inst.result] = 1;
-			IdOperands(inst, ids, exact);
-			for (const auto operand: ids) {
+			const auto range = IdOperands(inst);
+			for (uint32_t operand = range.begin; operand < range.end; operand++) {
 				const auto id = Operand(inst, operand);
 				if (id >= bound || count[id] == 0) continue;
 				if (--count[id] == 0 && m_owner[id] != None && !m_insts[m_owner[id]].removed &&
@@ -500,23 +602,26 @@ private:
 
 	void FindFunctions() {
 		m_functions.clear();
-		std::unordered_map<uint32_t, uint32_t> index;
+		const auto bound = static_cast<uint32_t>(m_type.size());
+		m_entry_ids.assign(bound, 0);
+		std::vector<uint32_t> index(bound, None);
 		for (uint32_t i = 0; i < m_insts.size(); i++) {
 			const auto& inst = m_insts[i];
 			if (inst.op == spv::OpFunction) {
 				Function f;
 				f.id    = inst.result;
 				f.begin = i + 1;
-				index[f.id] = static_cast<uint32_t>(m_functions.size());
+				if (f.id < bound) index[f.id] = static_cast<uint32_t>(m_functions.size());
 				m_functions.push_back(std::move(f));
 			} else if (inst.op == spv::OpFunctionEnd && !m_functions.empty()) {
 				m_functions.back().end = i;
 			} else if (inst.op == spv::OpEntryPoint) {
-				m_entry_ids.insert(Operand(inst, 1));
+				const auto id = Operand(inst, 1);
+				if (id < bound) m_entry_ids[id] = 1;
 			}
 		}
 		for (auto& f: m_functions) {
-			f.entry = m_entry_ids.contains(f.id);
+			f.entry = f.id < bound && m_entry_ids[f.id] != 0;
 			for (uint32_t i = f.begin; i < f.end; i++) {
 				const auto& inst = m_insts[i];
 				if (inst.removed) continue;
@@ -550,8 +655,8 @@ private:
 			for (auto& f: m_functions) {
 				if (f.writes) continue;
 				for (const auto callee: f.callees) {
-					const auto found = index.find(callee);
-					if (found == index.end() || m_functions[found->second].writes) {
+					const auto ci = callee < bound ? index[callee] : None;
+					if (ci == None || m_functions[ci].writes) {
 						f.writes = true;
 						changed  = true;
 						break;
@@ -569,7 +674,7 @@ private:
 		return d.op == spv::OpTypeVector && depth < 2 && Scalarish(m_words[d.first], depth + 1);
 	}
 
-	bool BodyIsPure(const Function& f, const std::unordered_map<uint32_t, uint32_t>& index) {
+	bool BodyIsPure(const Function& f, const std::vector<uint32_t>& index) {
 		if (f.entry || f.begin == 0 || f.begin > m_insts.size()) return false;
 		const auto& head = m_insts[f.begin - 1];
 		if (!Scalarish(head.type)) return false;
@@ -613,9 +718,11 @@ private:
 				case spv::OpExtInst:
 					if (Operand(inst, 0) != m_glsl || Operand(inst, 1) == 35 || Operand(inst, 1) == 51) return false;
 					break;
-				case spv::OpFunctionCall:
-					if (!index.contains(Operand(inst, 0))) return false;
+				case spv::OpFunctionCall: {
+					const auto callee = Operand(inst, 0);
+					if (callee >= index.size() || index[callee] == None) return false;
 					break;
+				}
 				default:
 					if (IsGvnPure(inst.op)) break;
 					if (inst.op >= spv::OpAtomicLoad && inst.op <= spv::OpAtomicXor && IsFaultPointer(Operand(inst, 0))) break;
@@ -625,14 +732,15 @@ private:
 		return true;
 	}
 
-	void FindPureFunctions(const std::unordered_map<uint32_t, uint32_t>& index) {
+	void FindPureFunctions(const std::vector<uint32_t>& index) {
 		for (auto& f: m_functions) f.pure = BodyIsPure(f, index);
 		for (bool changed = true; changed;) {
 			changed = false;
 			for (auto& f: m_functions) {
 				if (!f.pure) continue;
 				for (const auto callee: f.callees) {
-					if (!m_functions[index.at(callee)].pure) {
+					const auto ci = callee < index.size() ? index[callee] : None;
+					if (ci == None || !m_functions[ci].pure) {
 						f.pure  = false;
 						changed = true;
 						break;
@@ -640,21 +748,22 @@ private:
 				}
 			}
 		}
-		m_pure_functions.clear();
+		m_pure_functions.assign(m_type.size(), 0);
 		for (const auto& f: m_functions) {
-			if (f.pure) m_pure_functions.insert(f.id);
+			if (f.pure && f.id < m_pure_functions.size()) m_pure_functions[f.id] = 1;
 		}
 	}
 
-	void FindBlocks(const Function& f, std::vector<Block>& blocks,
-	                std::unordered_map<uint32_t, uint32_t>& by_label) {
+	void FindBlocks(const Function& f, std::vector<Block>& blocks, std::vector<uint32_t>& by_label) {
+		for (const auto& blk: blocks) {
+			if (blk.label < by_label.size()) by_label[blk.label] = None;
+		}
 		blocks.clear();
-		by_label.clear();
 		for (uint32_t i = f.begin; i < f.end; i++) {
 			const auto& inst = m_insts[i];
 			if (inst.removed) continue;
 			if (inst.op == spv::OpLabel) {
-				by_label[inst.result] = static_cast<uint32_t>(blocks.size());
+				if (inst.result < by_label.size()) by_label[inst.result] = static_cast<uint32_t>(blocks.size());
 				blocks.push_back({inst.result, i + 1, i + 1, {}});
 				continue;
 			}
@@ -677,13 +786,13 @@ private:
 	}
 
 	void ValueNumbering() {
-		BuildUses();
+		BuildInexact();
 		FindFunctions();
-		m_repl.assign(m_type.size(), 0);
-		std::vector<Block>                      blocks;
-		std::unordered_map<uint32_t, uint32_t>  by_label;
-		std::vector<uint32_t>                   ids;
-		bool                                    exact = true;
+		const auto bound = static_cast<uint32_t>(m_type.size());
+		m_repl.assign(bound, 0);
+		std::vector<Block>    blocks;
+		std::vector<uint32_t> by_label(bound, None);
+		bool                  any_merged = false;
 		for (const auto& f: m_functions) {
 			FindBlocks(f, blocks, by_label);
 			if (blocks.empty()) continue;
@@ -691,15 +800,17 @@ private:
 			std::vector<std::vector<uint32_t>> succ(n), pred(n);
 			for (uint32_t b = 0; b < n; b++) {
 				for (const auto label: blocks[b].succ) {
-					const auto found = by_label.find(label);
-					if (found == by_label.end()) continue;
-					succ[b].push_back(found->second);
-					pred[found->second].push_back(b);
+					if (label >= bound || by_label[label] == None) continue;
+					const auto target = by_label[label];
+					succ[b].push_back(target);
+					pred[target].push_back(b);
 				}
 			}
 			std::vector<uint32_t> post;
-			std::vector<uint8_t>  seen(n, 0);
+			post.reserve(n);
+			std::vector<uint8_t>                   seen(n, 0);
 			std::vector<std::pair<uint32_t, size_t>> stack;
+			stack.reserve(n);
 			stack.push_back({0, 0});
 			seen[0] = 1;
 			while (!stack.empty()) {
@@ -718,7 +829,7 @@ private:
 			std::vector<uint32_t> rpo(post.rbegin(), post.rend());
 			std::vector<uint32_t> number(n, None), idom(n, None);
 			for (uint32_t i = 0; i < rpo.size(); i++) number[rpo[i]] = i;
-			idom[0] = 0;
+			idom[0]              = 0;
 			const auto intersect = [&](uint32_t a, uint32_t b) {
 				while (a != b) {
 					while (number[a] > number[b]) a = idom[a];
@@ -729,7 +840,7 @@ private:
 			for (bool changed = true; changed;) {
 				changed = false;
 				for (size_t i = 1; i < rpo.size(); i++) {
-					const auto b = rpo[i];
+					const auto b    = rpo[i];
 					uint32_t   best = None;
 					for (const auto p: pred[b]) {
 						if (idom[p] == None) continue;
@@ -745,54 +856,81 @@ private:
 			for (size_t i = 1; i < rpo.size(); i++) {
 				if (idom[rpo[i]] != None) children[idom[rpo[i]]].push_back(rpo[i]);
 			}
-			std::unordered_multimap<uint64_t, uint32_t> table;
-			std::vector<std::vector<std::unordered_multimap<uint64_t, uint32_t>::iterator>> added(n);
+			struct GvnEntry {
+				uint64_t hash;
+				uint32_t inst;
+				uint32_t prev;
+				uint32_t bucket;
+			};
+			size_t       cap  = 64;
+			const size_t want = static_cast<size_t>(f.end - f.begin) * 2;
+			while (cap < want) cap <<= 1;
+			std::vector<uint32_t> buckets(cap, None);
+			const uint32_t        mask = static_cast<uint32_t>(cap - 1);
+			std::vector<GvnEntry> entries;
+			entries.reserve(f.end - f.begin);
+			std::vector<uint32_t>                  marks(n, 0);
 			std::vector<std::pair<uint32_t, bool>> work;
+			work.reserve(n * 2);
 			work.push_back({0, true});
 			while (!work.empty()) {
 				const auto [b, enter] = work.back();
 				work.pop_back();
 				if (!enter) {
-					for (const auto it: added[b]) table.erase(it);
-					added[b].clear();
+					const auto target_size = marks[b];
+					while (entries.size() > target_size) {
+						const auto& e      = entries.back();
+						buckets[e.bucket] = e.prev;
+						entries.pop_back();
+					}
 					continue;
 				}
+				marks[b] = static_cast<uint32_t>(entries.size());
 				for (uint32_t i = blocks[b].begin; i < blocks[b].end; i++) {
 					auto& inst = m_insts[i];
 					if (inst.removed) continue;
-					IdOperands(inst, ids, exact);
-					if (exact) {
-						for (const auto operand: ids) {
+					const auto range = IdOperands(inst);
+					if (range.exact) {
+						for (uint32_t operand = range.begin; operand < range.end; operand++) {
 							auto& id = Operand(inst, operand);
 							if (id < m_repl.size() && m_repl[id] != 0) id = Resolve(id);
 						}
 					}
 					if (inst.result == 0 || !Mergeable(inst, f)) continue;
-					const auto hash = KeyHash(inst);
-					bool       merged = false;
-					for (auto [it, end] = table.equal_range(hash); it != end; ++it) {
-						if (!SameKey(m_insts[it->second], inst)) continue;
-						if (inst.result < m_inexact.size() && !m_inexact[inst.result]) {
-							m_repl[inst.result] = m_insts[it->second].result;
-							inst.removed        = true;
-							m_gone[inst.result] = 1;
-							merged              = true;
+					const auto     hash   = KeyHash(inst);
+					const uint32_t bkt    = static_cast<uint32_t>(hash) & mask;
+					bool           merged = false;
+					for (uint32_t e = buckets[bkt]; e != None; e = entries[e].prev) {
+						if (entries[e].hash == hash && SameKey(m_insts[entries[e].inst], inst)) {
+							if (inst.result < m_inexact.size() && !m_inexact[inst.result]) {
+								m_repl[inst.result] = m_insts[entries[e].inst].result;
+								inst.removed        = true;
+								m_gone[inst.result] = 1;
+								merged              = true;
+								any_merged          = true;
+							}
+							break;
 						}
-						break;
 					}
-					if (!merged) added[b].push_back(table.emplace(hash, i));
+					if (!merged) {
+						const uint32_t idx = static_cast<uint32_t>(entries.size());
+						entries.push_back({hash, i, buckets[bkt], bkt});
+						buckets[bkt] = idx;
+					}
 				}
 				work.push_back({b, false});
 				for (auto c = children[b].rbegin(); c != children[b].rend(); ++c) work.push_back({*c, true});
 			}
 		}
-		for (auto& inst: m_insts) {
-			if (!inst.body || inst.removed) continue;
-			IdOperands(inst, ids, exact);
-			if (!exact) continue;
-			for (const auto operand: ids) {
-				auto& id = Operand(inst, operand);
-				if (id < m_repl.size() && m_repl[id] != 0) id = Resolve(id);
+		if (any_merged) {
+			for (auto& inst: m_insts) {
+				if (!inst.body || inst.removed) continue;
+				const auto range = IdOperands(inst);
+				if (!range.exact) continue;
+				for (uint32_t operand = range.begin; operand < range.end; operand++) {
+					auto& id = Operand(inst, operand);
+					if (id < m_repl.size() && m_repl[id] != 0) id = Resolve(id);
+				}
 			}
 		}
 		std::fill(m_repl.begin(), m_repl.end(), 0);
@@ -804,7 +942,10 @@ private:
 			const auto number = Operand(inst, 1);
 			return Operand(inst, 0) == m_glsl && number != 35 && number != 51;
 		}
-		if (inst.op == spv::OpFunctionCall) return m_pure_functions.contains(Operand(inst, 0));
+		if (inst.op == spv::OpFunctionCall) {
+			const auto callee = Operand(inst, 0);
+			return callee < m_pure_functions.size() && m_pure_functions[callee] != 0;
+		}
 		if (inst.op == spv::OpLoad) {
 			const auto n = Operands(inst);
 			if (n > 1 && (Operand(inst, 1) & 0x39u) != 0) return false;
@@ -857,29 +998,31 @@ private:
 		m_words = std::move(out);
 	}
 
-	std::vector<uint32_t>&             m_words;
-	size_t                             m_min_body_words;
-	uint32_t                           m_fault_buffer = 0;
-	uint32_t                           m_glsl         = 0;
-	std::vector<uint32_t>              m_ptr_class;
-	std::vector<uint32_t>              m_base;
-	std::vector<uint64_t>              m_deco;
-	std::vector<Function>              m_functions;
-	std::unordered_set<uint32_t>       m_entry_ids;
-	std::unordered_set<uint32_t>       m_pure_functions;
-	std::vector<uint32_t>              m_def_index;
-	std::vector<Inst>                  m_insts;
-	std::vector<uint32_t>              m_type;
-	std::vector<uint32_t>              m_owner;
-	std::vector<uint32_t>              m_use_begin;
-	std::vector<uint32_t>              m_use_fill;
-	std::vector<Use>                   m_use_list;
-	std::vector<uint32_t>              m_repl;
-	std::vector<uint8_t>               m_inexact;
-	std::vector<uint8_t>               m_gone;
-	std::unordered_map<uint64_t, bool> m_implies;
-	size_t                             m_body_words = 0;
-	bool                               m_ok         = true;
+	std::vector<uint32_t>& m_words;
+	size_t                 m_min_body_words;
+	uint32_t               m_fault_buffer = 0;
+	uint32_t               m_glsl         = 0;
+	std::vector<uint32_t>  m_ptr_class;
+	std::vector<uint32_t>  m_base;
+	std::vector<uint64_t>  m_deco;
+	std::vector<Function>  m_functions;
+	std::vector<uint8_t>   m_entry_ids;
+	std::vector<uint8_t>   m_pure_functions;
+	std::vector<uint32_t>  m_def_index;
+	std::vector<Inst>      m_insts;
+	std::vector<uint32_t>  m_type;
+	std::vector<uint32_t>  m_owner;
+	std::vector<uint8_t>   m_lane_pure;
+	std::vector<uint32_t>  m_use_begin;
+	std::vector<uint32_t>  m_use_fill;
+	std::vector<Use>       m_use_list;
+	std::vector<uint32_t>  m_repl;
+	std::vector<uint8_t>   m_inexact;
+	std::vector<uint8_t>   m_gone;
+	ImpliesCache           m_implies;
+	size_t                 m_body_words = 0;
+	bool                   m_has_select = false;
+	bool                   m_ok         = true;
 };
 
 }

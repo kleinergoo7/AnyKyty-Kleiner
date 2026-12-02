@@ -146,6 +146,9 @@ int main(int argc, char** argv) {
 			for (int skip = 0; skip < 2; ++skip) {
 				Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoPipeline, 0x77);
 			}
+			for (int unbound = 0; unbound < 5; ++unbound) {
+				Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoFramebuffer, 0x66);
+			}
 			Common::SkipLog::Request(0x78);
 			Common::SkipLog::Fail(Common::SkipLog::Cause::CompileCancelled);
 			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, 0x79);

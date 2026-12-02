@@ -6,6 +6,7 @@
 #include "common/threadSafety.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/trackerTrace.h"
 
 #include <algorithm>
 #include <array>
@@ -195,8 +196,13 @@ public:
 	}
 
 	[[nodiscard]] static uint64_t CpuDirtyEpoch() {
-		return s_cpu_dirty_epoch.load(std::memory_order_acquire);
+		TrackerTrace::Call trace(TrackerTrace::Op::CpuDirtyEpoch);
+		const auto result = s_cpu_dirty_epoch.load(std::memory_order_acquire);
+		trace.Result(result);
+		return result;
 	}
+
+	[[nodiscard]] uint64_t CpuAddress() const noexcept { return m_cpu_addr; }
 
 	[[nodiscard]] uint64_t RegionCpuDirtyEpoch() const {
 		return m_cpu_dirty_epoch.load(std::memory_order_acquire);
@@ -212,14 +218,19 @@ public:
 		return m_deferred_protects.load(std::memory_order_acquire) != 0;
 	}
 	void ApplyDeferredProtection(uint64_t vaddr, uint64_t size) {
+		TrackerTrace::Call trace(TrackerTrace::Op::ApplyDeferredProtection, m_cpu_addr / TRACKER_REGION_SIZE, vaddr, size);
 		m_page_manager.ReapplyProtection(vaddr, size);
 		m_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
 	}
+	void CancelDeferredProtection() noexcept { m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel); }
 	void NoteHostWrite() noexcept { m_host_write_epoch.fetch_add(1, std::memory_order_release); }
 
 	[[nodiscard]] static uint64_t GpuCleanEpoch() {
-		return s_gpu_clean_epoch.load(std::memory_order_acquire);
+		TrackerTrace::Call trace(TrackerTrace::Op::GpuCleanEpoch);
+		const auto result = s_gpu_clean_epoch.load(std::memory_order_acquire);
+		trace.Result(result);
+		return result;
 	}
 
 	[[nodiscard]] uint64_t RegionGpuCleanEpoch() const {
@@ -244,6 +255,23 @@ public:
 		const bool any = source == DirtySource::Cpu ? m_has_cpu_dirty.load(std::memory_order_acquire)
 		                                            : m_has_gpu_dirty.load(std::memory_order_acquire);
 		return any && IsModified<source>(offset, size);
+	}
+
+	[[nodiscard]] uint64_t CleanGpuPrefix(uint64_t offset, uint64_t size) const KYTY_REQUIRES(lock) {
+		const auto [start, end] = GetPageRange(offset, size);
+		if (start >= end) {
+			return 0;
+		}
+		const auto dirty_first = m_gpu_dirty.FirstRangeFrom(start).first;
+		const auto clean_end   = std::min(end, dirty_first);
+		return std::min(size, (clean_end - start) * TRACKER_PAGE_SIZE);
+	}
+
+	[[nodiscard]] uint64_t CleanGpuPrefixUnlocked(uint64_t offset, uint64_t size) const KYTY_NO_THREAD_SAFETY_ANALYSIS {
+		if (!m_has_gpu_dirty.load(std::memory_order_acquire)) {
+			return size;
+		}
+		return CleanGpuPrefix(offset, size);
 	}
 
 	struct WriteBlockProbe {
@@ -286,9 +314,9 @@ public:
 			}
 			return probe;
 		}
-		const auto [start, end] = GetPageRange(offset, mark_size);
-		if (!m_gpu_dirty.Any(start, end)) {
-			ChangeState<DirtySource::Cpu, true>(offset, mark_size);
+		if (!m_gpu_dirty.Get(page)) {
+			const auto prefix = CleanGpuPrefix(offset, mark_size);
+			ChangeState<DirtySource::Cpu, true>(offset, prefix);
 			probe.done = true;
 		}
 		return probe;
@@ -335,7 +363,10 @@ public:
 	}
 
 	[[nodiscard]] static uint64_t TakeOpenedUploadBytes() noexcept {
-		return s_opened_upload_bytes.exchange(0, std::memory_order_relaxed);
+		TrackerTrace::Call trace(TrackerTrace::Op::TakeOpenedUploadBytes);
+		const auto result = s_opened_upload_bytes.exchange(0, std::memory_order_relaxed);
+		trace.Result(result);
+		return result;
 	}
 
 	template <DirtySource source, bool enable>
@@ -374,6 +405,37 @@ public:
 				m_gpu_written.SetRange(start, end);
 			}
 			UpdateProtection<enable, true>(changed);
+		}
+	}
+
+	void HandOverGpuToCpu(uint64_t gpu_offset, uint64_t gpu_size, uint64_t cpu_offset, uint64_t cpu_size)
+	    KYTY_REQUIRES(lock) {
+		const auto [g_start, g_end] = GetPageRange(gpu_offset, gpu_size);
+		const auto [c_start, c_end] = GetPageRange(cpu_offset, cpu_size);
+		RegionBits gpu_changed(m_gpu_dirty, g_start, g_end);
+		m_gpu_dirty.UnsetRange(g_start, g_end);
+		m_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
+		s_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
+		if (!gpu_changed.None()) {
+			m_has_gpu_dirty.store(!m_gpu_dirty.None(), std::memory_order_release);
+		}
+		if (m_gpu_dirty.Any(c_start, c_end)) {
+			EXIT("CPU dirty state conflicts with GPU dirty state\n");
+		}
+		RegionBits cpu_changed(~m_cpu_dirty, c_start, c_end);
+		m_cpu_dirty.SetRange(c_start, c_end);
+		for (auto& written: m_cpu_written) {
+			written.SetRangeAtomic(c_start, c_end);
+		}
+		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+		m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+		if (!gpu_changed.None() && !cpu_changed.None()) {
+			m_page_manager.UntrackReadAndWriteForRegion(m_cpu_addr, gpu_changed, cpu_changed);
+		} else if (!gpu_changed.None()) {
+			UpdateProtection<false, true>(gpu_changed);
+		} else if (!cpu_changed.None()) {
+			UpdateProtection<false, false>(cpu_changed);
 		}
 	}
 
@@ -531,7 +593,15 @@ public:
 	}
 
 	void MarkCpuDirtyUnlessGpuDirty(uint64_t offset, uint64_t size) KYTY_REQUIRES(lock) {
+		MarkCpuDirtyUnlessGpuDirty(offset, size, [](uint64_t, uint64_t) {});
+	}
+
+	template <typename Func>
+	void MarkCpuDirtyUnlessGpuDirty(uint64_t offset, uint64_t size, Func&& gpu_dirty) KYTY_REQUIRES(lock) {
 		const auto [start, end] = GetPageRange(offset, size);
+		for (const auto [first, last]: RegionBits(m_gpu_dirty, start, end)) {
+			gpu_dirty(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
+		}
 		for (const auto [first, last]: RegionBits(~m_gpu_dirty, start, end)) {
 			ChangeState<DirtySource::Cpu, true>(first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}
@@ -550,6 +620,44 @@ public:
 	[[nodiscard]] bool HasGpuDirty() const {
 		return m_has_gpu_dirty.load(std::memory_order_acquire);
 	}
+
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+	[[nodiscard]] uint64_t TraceDigest() const KYTY_REQUIRES(lock) {
+		uint64_t digest = 0x6A09E667F3BCC908ull;
+		const auto mix = [&](uint64_t value) { digest = (digest ^ value) * 0x100000001B3ull; };
+		const auto mix_bits = [&](const RegionBits& bits) {
+			for (size_t first = 0; first < TRACKER_REGION_PAGES; first += 64) {
+				uint64_t word = 0;
+				for (size_t bit = 0; bit < 64; ++bit) word |= uint64_t {bits.Get(first + bit)} << bit;
+				mix(word);
+			}
+		};
+		mix(m_cpu_addr);
+		mix_bits(m_cpu_dirty);
+		for (const auto& written: m_cpu_written) mix_bits(written);
+		mix_bits(m_gpu_dirty);
+		mix_bits(m_gpu_written);
+		mix_bits(m_gpu_noted);
+		mix_bits(m_block_opened);
+		mix(m_has_cpu_dirty.load(std::memory_order_acquire));
+		mix(m_has_gpu_dirty.load(std::memory_order_acquire));
+		mix(m_cpu_dirty_epoch.load(std::memory_order_acquire));
+		mix(m_gpu_clean_epoch.load(std::memory_order_acquire));
+		mix(m_kept_sync.load(std::memory_order_acquire));
+		mix(m_host_write_epoch.load(std::memory_order_acquire));
+		mix(m_deferred_protects.load(std::memory_order_acquire));
+		mix(m_any_block_opened);
+		mix(m_busy != nullptr);
+		mix(m_busy_published.load(std::memory_order_acquire) != nullptr);
+		if (m_busy != nullptr) {
+			for (const auto value: m_busy->seen) mix(value);
+			for (const auto value: m_busy->cleaned) mix(value);
+			for (const auto value: m_busy->writes) mix(value);
+			mix_bits(m_busy->faulted);
+		}
+		return digest;
+	}
+#endif
 
 	TrackingSpinLock lock {SpinLockClass::Tracker};
 

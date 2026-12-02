@@ -41,6 +41,7 @@ struct TestVulkanDevice {
 	vk::detail::DynamicLoader loader;
 	Libs::Graphics::GraphicContext graphics;
 	bool acceleration_storage = false;
+	bool host_pointer_import = true;
 
 	const char* Initialize(bool require_tiling = false, bool sparse = false, bool report_budget = false, bool measure_acceleration_storage = false, bool markers = false) {
 		if (!loader.success()) {
@@ -235,7 +236,7 @@ private:
 			if (graphics.buffer_marker_enabled) enabled_extensions.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
 			if (graphics.checkpoints_enabled) enabled_extensions.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
 		}
-		const bool host_memory = has_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+		const bool host_memory = host_pointer_import && has_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 		const bool budget = (report_budget || measure_acceleration_storage) && has_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 		if (budget) enabled_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 		acceleration_storage = structures.accelerationStructure;
@@ -252,6 +253,14 @@ private:
 			robustness.pNext = &layouts;
 		}
 		if (host_memory) enabled_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+#ifdef __linux__
+		if (const char* value = std::getenv("KYTY_HOST_IMPORT_DMA_BUF"); sparse && value != nullptr && std::string_view(value) == "1" &&
+		    has_extension(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) && has_extension(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+			enabled_extensions.push_back(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+			enabled_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+			graphics.external_memory_dma_buf_enabled = true;
+		}
+#endif
 		bool disable_internal_cache = false;
 		if (features13.pipelineCreationCacheControl && has_extension(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME) &&
 		    has_extension(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {

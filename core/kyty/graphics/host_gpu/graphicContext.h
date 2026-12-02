@@ -53,6 +53,7 @@ struct GraphicContext {
 	std::unique_ptr<DriverMemoryReport> driver_memory_report;
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               external_memory_host_enabled          = false;
+	bool                               external_memory_dma_buf_enabled       = false;
 	uint64_t                           host_pointer_alignment                = 0;
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
@@ -140,8 +141,19 @@ struct GraphicContext {
 		return bool(memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal);
 	}
 
+	[[nodiscard]] bool ImageCountsAgainstLocalBudget(const VulkanImage& image) const;
+
 	[[nodiscard]] const vk::PhysicalDeviceProperties& GetPhysicalDeviceProperties() const {
 		return physical_device_properties;
+	}
+
+	[[nodiscard]] const vk::PhysicalDeviceVulkan12Properties& GetVulkan12Properties() const {
+		std::call_once(m_vulkan12_properties_once, [this] {
+			vk::PhysicalDeviceProperties2 properties {};
+			properties.pNext = &m_vulkan12_properties;
+			physical_device.getProperties2(&properties);
+		});
+		return m_vulkan12_properties;
 	}
 
 	[[nodiscard]] vk::FormatProperties GetFormatProperties(vk::Format format) const {
@@ -245,6 +257,8 @@ private:
 	                            vk::ImageCreateFlags>,
 	                 std::pair<vk::Result, vk::ImageFormatProperties>>
 	    m_image_format_properties;
+	mutable std::once_flag                       m_vulkan12_properties_once;
+	mutable vk::PhysicalDeviceVulkan12Properties m_vulkan12_properties {};
 };
 
 struct VulkanImageState {
@@ -273,6 +287,19 @@ struct VulkanImage {
 	bool recyclable = false;
 	bool spilled    = false;
 };
+
+inline bool GraphicContext::ImageCountsAgainstLocalBudget(const VulkanImage& image) const {
+	if (image.charge.local) {
+		return true;
+	}
+#if defined(_WIN32)
+	if (image.spilled && physical_device_properties.vendorID == 0x10de &&
+	    physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
+		return true;
+	}
+#endif
+	return false;
+}
 
 
 

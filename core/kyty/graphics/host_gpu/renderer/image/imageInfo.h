@@ -154,6 +154,11 @@ struct ImageInfo {
 	[[nodiscard]] int32_t SliceOf(const ImageInfo& container, int32_t mip) const noexcept;
 };
 
+[[nodiscard]] inline bool IsPromotedR8(const ImageInfo& info) {
+	return info.guest_format == Prospero::BufferFormat::k8UInt && info.pixel_format == vk::Format::eR32Uint &&
+	       info.bytes_per_block == 1;
+}
+
 struct ImageViewInfo {
 	vk::Format           format      = vk::Format::eUndefined;
 	vk::ImageViewType    type        = vk::ImageViewType::e2D;

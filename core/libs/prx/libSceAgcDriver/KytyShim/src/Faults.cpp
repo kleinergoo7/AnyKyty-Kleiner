@@ -135,6 +135,28 @@ bool TryReplayOnBacking(FaultContext& context, std::uint64_t address) {
     return true;
 }
 
+bool StepAddressOnlyRead(FaultContext& context, std::uint64_t address) {
+    namespace Memory = Libs::LibKernel::Memory;
+    return FaultReplay::StepAddressOnly(context, address, [](std::uint64_t ea) {
+        return Memory::MayFaultOnGpuRead(ea, 1) || Memory::TextureGpuModified(ea, 1);
+    });
+}
+
+bool TryReplayWriteOnBacking(FaultContext& context, std::uint64_t address) {
+    namespace Memory = Libs::LibKernel::Memory;
+    if (!ReplayReady() || Libs::Graphics::GuestGpu::IsCommandProcessorThread()) return false;
+    const auto replayable = [](std::uint64_t ea, std::uint64_t size) { return Memory::ReplayableGpuWrite(ea, size); };
+    const auto backing    = [](std::uint64_t ea, std::uint64_t size) { return Memory::FindBackingPointer(ea, size); };
+    return FaultReplay::StartStore(context, address, replayable, backing);
+}
+
+void PublishReplayedWrite(const FaultReplay::StoreRange& stored) {
+    if (stored.size == 0) return;
+    const int saved_errno = errno;
+    Libs::LibKernel::Memory::PublishReplayedGpuWrite(stored.begin, stored.size);
+    errno = saved_errno;
+}
+
 bool ReplayAfterReadbackEnabled() {
     static const bool on = SwitchOn("KYTY_REPLAY_AFTER_READBACK");
     return on && ReplayReady();
@@ -163,7 +185,11 @@ void FinishReplayAfterReadback(FaultContext& context, std::uint64_t address) {
 
 #ifndef _WIN32
 void OnTrap(int signal, siginfo_t* info, void* native) {
-    if (native != nullptr && FaultReplay::Finish(*static_cast<ucontext_t*>(native))) return;
+    FaultReplay::StoreRange stored;
+    if (native != nullptr && FaultReplay::Finish(*static_cast<ucontext_t*>(native), true, &stored)) {
+        PublishReplayedWrite(stored);
+        return;
+    }
     if ((g_previous_trap.sa_flags & SA_SIGINFO) != 0) {
         if (g_previous_trap.sa_sigaction != nullptr) {
             g_previous_trap.sa_sigaction(signal, info, native);
@@ -200,7 +226,13 @@ bool ResolveFault(FaultContext& context, GpuAccess access, std::uint64_t address
         CompleteWalkerLoad(context, length, 0);
         return true;
     }
+    if (access == GpuAccess::Read && StepAddressOnlyRead(context, address)) {
+        return true;
+    }
     if (access == GpuAccess::Read && TryReplayOnBacking(context, address)) {
+        return true;
+    }
+    if (access == GpuAccess::Write && TryReplayWriteOnBacking(context, address)) {
         return true;
     }
     const bool ready = access == GpuAccess::Read && ReplayAfterReadbackEnabled();
@@ -227,7 +259,14 @@ bool HandleHostFault(void* exceptionPointers) {
     auto* exception = static_cast<EXCEPTION_POINTERS*>(exceptionPointers);
     if (exception == nullptr || exception->ExceptionRecord == nullptr || exception->ContextRecord == nullptr) return false;
     const auto& record = *exception->ExceptionRecord;
-    if (record.ExceptionCode == EXCEPTION_SINGLE_STEP) return FaultReplay::Finish(*exception->ContextRecord);
+    if (record.ExceptionCode == EXCEPTION_SINGLE_STEP) {
+        FaultReplay::StoreRange stored;
+        if (!FaultReplay::Finish(*exception->ContextRecord, true, &stored)) return false;
+        const DWORD lastError = GetLastError();
+        PublishReplayedWrite(stored);
+        SetLastError(lastError);
+        return true;
+    }
     const bool guardPage = record.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION;
     if ((record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION && !guardPage) || record.NumberParameters < 2) return false;
     const auto access = record.ExceptionInformation[0] == 8 ? GpuAccess::Execute : record.ExceptionInformation[0] == 1 ? GpuAccess::Write : GpuAccess::Read;

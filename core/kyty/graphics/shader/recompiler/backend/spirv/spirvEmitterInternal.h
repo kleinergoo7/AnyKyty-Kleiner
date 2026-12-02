@@ -695,9 +695,7 @@ uint32_t EncodePackedColorComponent(EmitterState& state, const Format::BufferFor
 spv::Op SpirvAtomicOpcode(IR::ValueOpcode opcode);
 
 uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t pointer,
-                             uint32_t scope);
-
-void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+                             uint32_t scope, uint32_t semantics);
 
 uint32_t EmitFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,
                                     bool max_value);
@@ -921,11 +919,15 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 		state.builder.AddFunction(spv::OpStore, pointer, desired(old));
 		return old;
 	}
+	const bool workgroup_lds =
+	    kind == IR::ResourceKind::Lds && state.lds_storage_class == spv::StorageClassWorkgroup;
 	const auto scope = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
-	const auto load_semantics =
-	    kind == IR::ResourceKind::Lds && state.lds_storage_class == spv::StorageClassWorkgroup
-	        ? spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask
-	        : spv::MemorySemanticsMaskNone;
+	const auto equal_semantics =
+	    workgroup_lds ? spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask
+	                  : spv::MemorySemanticsMaskNone;
+	const auto unequal_semantics =
+	    workgroup_lds ? spv::MemorySemanticsAcquireMask | spv::MemorySemanticsWorkgroupMemoryMask
+	                  : spv::MemorySemanticsMaskNone;
 	const auto preheader = state.builder.AllocateId();
 	const auto header    = state.builder.AllocateId();
 	const auto cont      = state.builder.AllocateId();
@@ -935,17 +937,24 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 	const auto exchanged = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpBranch, preheader);
 	EmitLabel(state, preheader);
-	state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), initial, pointer,
-	                          ConstantU32(state, scope), ConstantU32(state, load_semantics));
+	if (workgroup_lds) {
+		state.builder.AddFunction(spv::OpAtomicOr, TypeU32(state), initial, pointer,
+		                          ConstantU32(state, scope),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone),
+		                          ConstantU32(state, 0));
+	} else {
+		state.builder.AddFunction(spv::OpAtomicLoad, TypeU32(state), initial, pointer,
+		                          ConstantU32(state, scope),
+		                          ConstantU32(state, spv::MemorySemanticsMaskNone));
+	}
 	state.builder.AddFunction(spv::OpBranch, header);
 	EmitLabel(state, header);
 	state.builder.AddFunction(spv::OpPhi, TypeU32(state), observed, initial, preheader, exchanged,
 	                          cont);
 	const auto next = desired(observed);
 	state.builder.AddFunction(spv::OpAtomicCompareExchange, TypeU32(state), exchanged, pointer,
-	                          ConstantU32(state, scope),
-	                          ConstantU32(state, spv::MemorySemanticsMaskNone),
-	                          ConstantU32(state, spv::MemorySemanticsMaskNone), next, observed);
+	                          ConstantU32(state, scope), ConstantU32(state, equal_semantics),
+	                          ConstantU32(state, unequal_semantics), next, observed);
 	const auto success = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), success, exchanged, observed);
 	state.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
@@ -953,8 +962,15 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 	EmitLabel(state, cont);
 	state.builder.AddFunction(spv::OpBranch, header);
 	EmitLabel(state, merge);
-	EmitAtomicMemoryBarrier(state, kind);
 	return observed;
+}
+
+inline bool IsDispatchBoundOnly(IR::Value value, uint32_t depth = 0) {
+	value = value.Resolve();
+	if (value == IR::Value(true) || IR::IsDispatchBoundTest(value)) return true;
+	const auto* inst = value.TryInstruction();
+	if (inst == nullptr || inst->GetOpcode() != IR::ValueOpcode::LogicalAnd || depth > 16u) return false;
+	return IsDispatchBoundOnly(inst->Arg(0), depth + 1u) && IsDispatchBoundOnly(inst->Arg(1), depth + 1u);
 }
 
 }

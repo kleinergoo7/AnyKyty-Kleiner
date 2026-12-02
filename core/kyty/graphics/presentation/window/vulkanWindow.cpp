@@ -485,12 +485,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		LOGF("Vulkan GPU markers: VK_AMD_buffer_marker %s\n", graphics.buffer_marker_enabled ? "true" : "false");
 	}
 	vk::PhysicalDeviceDeviceMemoryReportFeaturesEXT report_feature {};
-	bool collect_driver_memory = true;
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (const char* value = std::getenv("KYTY_DISABLE_DEVICE_MEMORY_REPORT"); value != nullptr && std::string_view(value) == "1") {
-		collect_driver_memory = false;
-	}
-#endif
+	const char* disable_memory_report = std::getenv("KYTY_DISABLE_DEVICE_MEMORY_REPORT");
+	const bool collect_driver_memory = disable_memory_report == nullptr || std::string_view(disable_memory_report) != "1";
 	if (HasExtension(available_extensions, VK_EXT_DEVICE_MEMORY_REPORT_EXTENSION_NAME)) {
 		vk::PhysicalDeviceFeatures2 query {.pNext = &report_feature};
 		physical_device.getFeatures2(&query);
@@ -516,6 +512,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		graphics.host_pointer_alignment =
 		    host_properties.get<vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>().minImportedHostPointerAlignment;
 	}
+#ifdef __linux__
+	if (const char* value = std::getenv("KYTY_HOST_IMPORT_DMA_BUF"); value != nullptr && std::string_view(value) == "1" &&
+	    HasExtension(available_extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+	    HasExtension(available_extensions, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+		add(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+		graphics.external_memory_dma_buf_enabled = add(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+	}
+#endif
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence {};
 	if (HasExtension(available_extensions, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {

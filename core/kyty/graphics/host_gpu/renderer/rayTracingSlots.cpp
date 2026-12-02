@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -51,10 +52,13 @@ constexpr uint64_t BuildScratchSize = uint64_t {64} << 20u;
 constexpr uint64_t UploadSize       = uint64_t {64} << 20u;
 constexpr uint32_t MaxRetries       = 8;
 constexpr uint64_t LateRetryPrepares = 64;
-constexpr uint32_t DynamicPrepares  = 120;
+constexpr uint64_t DynamicFrames    = 2;
+constexpr uint32_t PhaseStamps      = 5;
+constexpr uint32_t ReadbackStamps   = PhaseStamps + 2 * MaxBuildBatches;
 constexpr uint64_t EvictScanPrepares = 8;
 constexpr uint32_t MaxEvictions     = 256;
 constexpr uint64_t MaxSlotTriangles = uint64_t {1} << 21u;
+constexpr uint64_t BuildVerticesSize = MaxSlotTriangles * 36 + 512;
 constexpr uint64_t MaxSlotBytes     = uint64_t {256} << 20u;
 constexpr uint64_t LruMinAge        = 60;
 constexpr uint64_t DefragMinWaste   = uint64_t {192} << 20u;
@@ -260,6 +264,12 @@ constexpr vk::BufferUsageFlags AsFlags =
 constexpr vk::PipelineStageFlags2 AsBuildStage =
     vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR;
 
+void StampBuild(const CommandRecorder& command) {
+	if (Common::FrameProfile::GpuOps()) [[unlikely]] {
+		FrameGpuTimer::StampActive(command, Common::FrameProfile::GpuOp::Other);
+	}
+}
+
 void MemoryBarrier(const CommandRecorder& command, vk::PipelineStageFlags2 src_stages,
                    vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stages,
                    vk::AccessFlags2 dst_access) {
@@ -356,6 +366,96 @@ struct RtStats {
 };
 
 RtStats g_rt_stats;
+
+struct PrepareStats {
+	RtCounter             prepares;
+	RtCounter             verified;
+	RtCounter             builds;
+	RtCounter             fast_builds;
+	RtCounter             gathers;
+	RtCounter             triangles;
+	RtCounter             deferred;
+	RtCounter             changed;
+	RtCounter             missing;
+	RtCounter             created;
+	RtCounter             refused;
+	RtCounter             retries;
+	RtCounter             count_overflows;
+	RtCounter             job_overflows;
+	RtCounter             incomplete;
+	RtCounter             guest_builds;
+	RtCounter             guest_rebuilds;
+	RtCounter             decompressed;
+	RtCounter             decompressed_again;
+	RtCounter             guest_refits;
+	RtCounter             host_created;
+	RtCounter             instances;
+	RtCounter             walks;
+	RtCounter             timed;
+	std::array<RtCounter, PhaseStamps - 1> phase_ns;
+	RtCounter             build_ns;
+	std::atomic<uint64_t> arena_used {0};
+	std::atomic<uint64_t> arena_local {0};
+	std::atomic<uint64_t> arena_host {0};
+	std::atomic<uint32_t> instances_max {0};
+	std::atomic<uint64_t> largest_refused {0};
+	std::atomic<uint32_t> unknown_max {0};
+	std::atomic<uint32_t> dynamic {0};
+	std::atomic<int64_t>  next_ns {0};
+};
+
+PrepareStats g_prepare_stats;
+
+bool PrepareLogEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_RT_PREPARE_LOG");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+void SummarizePreparations(uint64_t frame) {
+	if (!PrepareLogEnabled()) return;
+	auto&      stats = g_prepare_stats;
+	const auto now   = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+	auto next = stats.next_ns.load(std::memory_order_relaxed);
+	if (now < next || !stats.next_ns.compare_exchange_strong(next, now + RtSummaryNs) || next == 0) {
+		return;
+	}
+	const auto prepares = stats.prepares.TakeDelta();
+	if (prepares == 0) return;
+	const auto walks     = stats.walks.TakeDelta();
+	const auto instances = stats.instances.TakeDelta();
+	const auto setup_ns  = stats.phase_ns[0].TakeDelta();
+	const auto build_ns  = std::min(setup_ns, stats.build_ns.TakeDelta());
+	constexpr uint64_t MiB = uint64_t {1} << 20u;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[RT] preparations of the last 10 s (frame {}): {} prepares, {} BLAS verifications, {} BLAS builds ({} built "
+	    "for speed, {} gathers, {} triangles), {} rebuilds deferred to the next frame, {} dynamic BLASes, {} changed, "
+	    "{} missing reported, {} created, {} refused (largest {} triangles), {} retries, {} count overflows, {} build "
+	    "overflows, {} incomplete walks (up to {} instances without a built BLAS); guest: {} BLAS builds at new "
+	    "addresses, {} rebuilds in place, {} BLASes decompressed, {} decompressed again, {} refits; {} host slots "
+	    "created from them; TLAS walks: {}, {} instances on average, {} at most; GPU time of {} timed preparations: "
+	    "{:.1f} ms setup and BLAS walks, {:.1f} ms BLAS builds, {:.1f} ms TLAS walk, {:.1f} ms BLAS verification and "
+	    "TLAS build, {:.1f} ms readback copies; BLAS arena: {} MiB used, {} MiB in VRAM, {} MiB in host memory\n",
+	    frame, prepares, stats.verified.TakeDelta(), stats.builds.TakeDelta(), stats.fast_builds.TakeDelta(),
+	    stats.gathers.TakeDelta(), stats.triangles.TakeDelta(), stats.deferred.TakeDelta(),
+	    stats.dynamic.load(std::memory_order_relaxed),
+	    stats.changed.TakeDelta(), stats.missing.TakeDelta(), stats.created.TakeDelta(), stats.refused.TakeDelta(),
+	    stats.largest_refused.exchange(0, std::memory_order_relaxed), stats.retries.TakeDelta(),
+	    stats.count_overflows.TakeDelta(), stats.job_overflows.TakeDelta(), stats.incomplete.TakeDelta(),
+	    stats.unknown_max.exchange(0, std::memory_order_relaxed), stats.guest_builds.TakeDelta(),
+	    stats.guest_rebuilds.TakeDelta(), stats.decompressed.TakeDelta(), stats.decompressed_again.TakeDelta(),
+	    stats.guest_refits.TakeDelta(), stats.host_created.TakeDelta(), walks,
+	    walks == 0 ? uint64_t {0} : instances / walks, stats.instances_max.exchange(0, std::memory_order_relaxed),
+	    stats.timed.TakeDelta(), static_cast<double>(setup_ns - build_ns) / 1e6, static_cast<double>(build_ns) / 1e6,
+	    static_cast<double>(stats.phase_ns[1].TakeDelta()) / 1e6, static_cast<double>(stats.phase_ns[2].TakeDelta()) / 1e6,
+	    static_cast<double>(stats.phase_ns[3].TakeDelta()) / 1e6,
+	    stats.arena_used.load(std::memory_order_relaxed) / MiB, stats.arena_local.load(std::memory_order_relaxed) / MiB,
+	    stats.arena_host.load(std::memory_order_relaxed) / MiB));
+}
 
 std::string RtShader(uint64_t shader_hash) {
 	return shader_hash == 0 ? std::string("unknown") : fmt::format("0x{:016x}", shader_hash);
@@ -721,9 +821,14 @@ RayTracing::Allocation RayTracing::Arena::Allocate(uint64_t size, uint64_t align
 		Chunk*   best        = nullptr;
 		uint64_t best_offset = 0;
 		uint64_t best_length = 0;
+		const auto better = [&](const Chunk& chunk) {
+			if (best == nullptr || chunk.local != best->local) {
+				return best == nullptr || chunk.local;
+			}
+			return chunk.free_bytes < best->free_bytes;
+		};
 		for (auto& chunk: m_chunks) {
-			if (chunk->dedicated || chunk->buffer.get() == m_draining || chunk->free_bytes < size ||
-			    (best != nullptr && chunk->free_bytes >= best->free_bytes)) {
+			if (chunk->dedicated || chunk->buffer.get() == m_draining || chunk->free_bytes < size || !better(*chunk)) {
 				continue;
 			}
 			uint64_t offset = 0;
@@ -750,7 +855,9 @@ RayTracing::Allocation RayTracing::Arena::Allocate(uint64_t size, uint64_t align
 	                                            AsFlags, chunk->dedicated ? size : ChunkSize, MemoryTelemetry::Kind::Blas);
 	chunk->free_ranges.emplace(0, chunk->buffer->Size());
 	chunk->free_bytes = chunk->buffer->Size();
+	chunk->local      = chunk->buffer->IsDeviceLocal();
 	m_reserved += chunk->buffer->Size();
+	m_local_reserved += chunk->local ? chunk->buffer->Size() : 0;
 	m_chunks.push_back(std::move(chunk));
 	return carve(*m_chunks.back(), 0, m_chunks.back()->buffer->Size());
 }
@@ -791,6 +898,7 @@ void RayTracing::Arena::Free(const Allocation& allocation) {
 				m_draining = nullptr;
 			}
 			m_reserved -= chunk.buffer->Size();
+			m_local_reserved -= chunk.local ? chunk.buffer->Size() : 0;
 			m_chunks.erase(it);
 		}
 	}
@@ -849,6 +957,10 @@ void RayTracing::DestroySlots() {
 		return;
 	}
 	auto device = m_graphics.device;
+	if (m_phase_queries != nullptr) {
+		device.destroyQueryPool(m_phase_queries);
+		m_phase_queries = nullptr;
+	}
 	for (auto& slot: m_slot_list) {
 		if (slot && slot->handle) {
 			device.destroyAccelerationStructureKHR(slot->handle);
@@ -939,6 +1051,7 @@ void RayTracing::CreateBuffers() {
 	m_layouts        = make(uint64_t {LayoutCapacity} * 16, DataFlags, "RT build layouts");
 	m_host_keys.assign(HostTableEntries, 0);
 	m_build_scratch  = make(BuildScratchSize, AsFlags, "RT build scratch");
+	m_build_vertices = make(BuildVerticesSize, AsFlags, "RT build vertices");
 	m_hle_tlas_scratch = make(HleTlasScratchSize, DataFlags, "HLE TLAS bounds");
 	m_hle_jobs       = make(HleRefitJobsSize, DataFlags, "HLE refit jobs");
 	m_hle_pool       = make(uint64_t {HleRefitPoolCapacity} * 4, DataFlags, "HLE refit pool");
@@ -1035,14 +1148,14 @@ bool RayTracing::ComputeSlotSizes(uint32_t opaque, uint32_t alpha, SlotSizes& si
 	sizes.entries   = (AlphaRecordsOffset(sizes.capacity0, sizes.capacity1) + uint64_t {sizes.capacity1} * 32 + 255u) &
 	                ~uint64_t {255};
 	sizes.scratch   = build.buildScratchSize;
-	if (sizes.scratch > BuildScratchSize || sizes.Total() > MaxSlotBytes) {
+	if (sizes.scratch > BuildScratchSize || sizes.Vertices() > BuildVerticesSize || sizes.Total() > MaxSlotBytes) {
 		return false;
 	}
 	return m_budget == 0 || m_arena.Used() + sizes.Total() <= m_budget;
 }
 
 uint64_t RayTracing::SlotBytes(const Slot& slot) noexcept {
-	return slot.storage.size + slot.vertices0.size + slot.vertices1.size + slot.entries.size;
+	return slot.storage.size + slot.entries.size;
 }
 
 void RayTracing::AllocateSlot(Slot& slot, const SlotSizes& sizes) {
@@ -1050,8 +1163,6 @@ void RayTracing::AllocateSlot(Slot& slot, const SlotSizes& sizes) {
 	slot.capacity0     = sizes.capacity0;
 	slot.capacity1     = sizes.capacity1;
 	slot.storage       = m_arena.Allocate(sizes.storage, 256);
-	slot.vertices0     = m_arena.Allocate(sizes.vertices0, 256);
-	slot.vertices1     = m_arena.Allocate(sizes.vertices1, 256);
 	slot.entries       = m_arena.Allocate(sizes.entries, 256);
 	slot.build_scratch = sizes.scratch;
 	slot.built         = false;
@@ -1076,9 +1187,18 @@ bool RayTracing::CreateSlot(const PendingSlot& pending) {
 			}
 		}
 	}
+	const auto refuse = [&] {
+		g_prepare_stats.refused.Add(1);
+		const uint64_t triangles = uint64_t {pending.opaque} + pending.alpha;
+		for (auto seen = g_prepare_stats.largest_refused.load(std::memory_order_relaxed);
+		     seen < triangles &&
+		     !g_prepare_stats.largest_refused.compare_exchange_weak(seen, triangles, std::memory_order_relaxed);) {
+		}
+		return false;
+	};
 	SlotSizes sizes;
 	if (!ComputeSlotSizes(pending.opaque, pending.alpha, sizes)) {
-		return false;
+		return refuse();
 	}
 	uint32_t index = 0;
 	if (!m_free_slots.empty()) {
@@ -1088,8 +1208,9 @@ bool RayTracing::CreateSlot(const PendingSlot& pending) {
 		index = static_cast<uint32_t>(m_slot_list.size());
 		m_slot_list.emplace_back();
 	} else {
-		return false;
+		return refuse();
 	}
+	g_prepare_stats.created.Add(1);
 	auto slot            = std::make_unique<Slot>();
 	slot->blas_va        = pending.blas_va;
 	slot->root           = pending.root;
@@ -1110,11 +1231,11 @@ void RayTracing::RetireResources(Slot& slot, uint32_t slot_index) {
 	retired.tick        = m_scheduler.CurrentTick();
 	retired.prepare_id  = m_prepare_id;
 	retired.handle      = slot.handle;
-	retired.allocations = {slot.storage, slot.vertices0, slot.vertices1, slot.entries};
+	retired.allocations = {slot.storage, slot.entries};
 	retired.slot        = slot_index;
 	slot.handle         = nullptr;
 	slot.as_address     = 0;
-	slot.storage = slot.vertices0 = slot.vertices1 = slot.entries = {};
+	slot.storage = slot.entries = {};
 	for (const auto& allocation: retired.allocations) {
 		m_retired_bytes += allocation.size;
 	}
@@ -1218,8 +1339,7 @@ void RayTracing::Defragment(std::vector<uint32_t>& moved) {
 	for (uint32_t index = 0; index < m_slot_list.size() && moved.size() - before < MaxMoves; index++) {
 		auto* slot = m_slot_list[index].get();
 		if (slot == nullptr || slot->evicted || slot->handle == nullptr ||
-		    !(touches(slot->storage) || touches(slot->vertices0) || touches(slot->vertices1) ||
-		      touches(slot->entries))) {
+		    !(touches(slot->storage) || touches(slot->entries))) {
 			continue;
 		}
 		SlotSizes sizes;
@@ -1253,6 +1373,7 @@ void RayTracing::ReportAgain(uint64_t blas_va, uint32_t root, uint32_t table_ind
 		}
 		m_retries.clear();
 	}
+	g_prepare_stats.retries.Add(1);
 	auto& state       = m_retries[blas_va ^ (uint64_t {root} << 48u)];
 	state.table_index = table_index;
 	if (++state.count <= MaxRetries) {
@@ -1316,13 +1437,101 @@ bool RayTracing::Slot::CanGather(uint64_t sequence) const {
 	       (built_refit_seq + 1 == sequence || (built_refit_seq == sequence && dynamic_until != 0));
 }
 
+uint32_t RayTracing::VerifyEpoch(bool psr, bool gathered, uint64_t frame, uint32_t prepare_id) noexcept {
+	if (psr || gathered) {
+		return prepare_id & 0x7fffffffu;
+	}
+	return 0x80000000u | static_cast<uint32_t>(frame & 0x7fffffffu);
+}
+
+bool RayTracing::Slot::BuildDue(uint64_t frame) const {
+	return !built || replaced || refit_seq > built_refit_seq || built_frame != frame;
+}
+
+bool RayTracing::EnsurePhaseQueries() {
+	if (m_phase_queries != nullptr) {
+		return true;
+	}
+	if (m_phase_failed) {
+		return false;
+	}
+	m_phase_failed = true;
+	uint32_t count = 0;
+	m_graphics.physical_device.getQueueFamilyProperties(&count, nullptr);
+	std::vector<vk::QueueFamilyProperties> families(count);
+	m_graphics.physical_device.getQueueFamilyProperties(&count, families.data());
+	const uint32_t bits = m_graphics.queue_family < count ? families[m_graphics.queue_family].timestampValidBits : 0;
+	if (bits == 0) {
+		return false;
+	}
+	vk::QueryPoolCreateInfo info {.queryType  = vk::QueryType::eTimestamp,
+	                              .queryCount = static_cast<uint32_t>(m_readbacks.size()) * ReadbackStamps};
+	vk::QueryPool           pool = nullptr;
+	if (m_graphics.device.createQueryPool(&info, nullptr, &pool) != vk::Result::eSuccess) {
+		return false;
+	}
+	m_phase_queries = pool;
+	m_phase_mask    = bits >= 64 ? UINT64_MAX : (uint64_t {1} << bits) - 1;
+	m_phase_ns      = static_cast<double>(m_graphics.physical_device_properties.limits.timestampPeriod);
+	m_phase_failed  = false;
+	return true;
+}
+
+void RayTracing::StampPhase(const CommandRecorder& command, uint32_t phase) const {
+	if (!m_readbacks[m_readback_index].timed) {
+		return;
+	}
+	const auto pool  = m_phase_queries;
+	const auto first = m_readback_index * ReadbackStamps;
+	command.Custom([pool, first, phase](vk::CommandBuffer c) {
+		if (phase == 0) {
+			c.resetQueryPool(pool, first, ReadbackStamps);
+		}
+		c.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, first + phase);
+	});
+}
+
+void RayTracing::ReadPhases(const Readback& readback) {
+	if (!readback.timed || m_phase_queries == nullptr) {
+		return;
+	}
+	const auto first = static_cast<uint32_t>(&readback - m_readbacks.data()) * ReadbackStamps;
+	const auto count = PhaseStamps + 2 * std::min(readback.timed_batches, MaxBuildBatches);
+	std::array<uint64_t, ReadbackStamps> stamps {};
+	if (m_graphics.device.getQueryPoolResults(m_phase_queries, first, count, count * sizeof(uint64_t), stamps.data(),
+	                                          sizeof(uint64_t), vk::QueryResultFlagBits::e64) != vk::Result::eSuccess) {
+		return;
+	}
+	for (auto& stamp: stamps) {
+		stamp &= m_phase_mask;
+	}
+	if (!std::is_sorted(stamps.begin(), stamps.begin() + PhaseStamps)) {
+		return;
+	}
+	uint64_t build_ticks = 0;
+	for (uint32_t stamp = PhaseStamps; stamp + 1 < count; stamp += 2) {
+		if (stamps[stamp] < stamps[0] || stamps[stamp + 1] < stamps[stamp] || stamps[stamp + 1] > stamps[1]) {
+			return;
+		}
+		build_ticks += stamps[stamp + 1] - stamps[stamp];
+	}
+	g_prepare_stats.timed.Add(1);
+	for (uint32_t phase = 0; phase + 1 < PhaseStamps; phase++) {
+		g_prepare_stats.phase_ns[phase].Add(
+		    static_cast<uint64_t>(static_cast<double>(stamps[phase + 1] - stamps[phase]) * m_phase_ns));
+	}
+	g_prepare_stats.build_ns.Add(static_cast<uint64_t>(static_cast<double>(build_ticks) * m_phase_ns));
+}
+
 bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_only, bool& gathered_out) {
 	auto&                 readback  = m_readbacks[m_readback_index];
 	const uint32_t        first_job = readback.build_count;
 	std::vector<Job>      jobs, gather_jobs;
 	std::vector<uint32_t> slots, gather_slots;
 	uint64_t              scratch   = 0;
+	uint64_t              vertices  = 0;
 	uint64_t              pool_use  = 0;
+	const auto            vertex_base = m_build_vertices->BufferDeviceAddress();
 	std::vector<std::array<uint32_t, 4>> layouts;
 	constexpr uint64_t    Alignment = 256;
 	const auto gathers = [&](const Slot* slot) {
@@ -1356,8 +1565,16 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 				deferred.push_back(index);
 				continue;
 			}
-			const auto size  = (slot.build_scratch + Alignment - 1) & ~(Alignment - 1);
-			if (scratch + size > BuildScratchSize ||
+			if (!slot.BuildDue(m_walk_frame)) {
+				m_build_queue.pop_back();
+				deferred.push_back(index);
+				g_prepare_stats.deferred.Add(1);
+				continue;
+			}
+			const auto size      = (slot.build_scratch + Alignment - 1) & ~(Alignment - 1);
+			const auto vertices0 = (uint64_t {slot.capacity0} * 36 + Alignment - 1) & ~(Alignment - 1);
+			const auto vertices1 = (uint64_t {slot.capacity1} * 36 + Alignment - 1) & ~(Alignment - 1);
+			if (scratch + size > BuildScratchSize || vertices + vertices0 + vertices1 > BuildVerticesSize ||
 			    (!slot.layout.empty() && layouts.size() + slot.layout.size() > LayoutCapacity)) {
 				break;
 			}
@@ -1379,9 +1596,10 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 			slot.gathers         = gathered ? slot.gathers + 1 : 0;
 			slot.built_refit_seq = m_refit_seq;
 			scratch += size;
-			Job job {slot.blas_va, slot.root, index, slot.vertices0.address,
-			         slot.vertices1.address, slot.entries.address, slot.capacity0,
+			Job job {slot.blas_va, slot.root, index, vertex_base + vertices,
+			         vertex_base + vertices + vertices0, slot.entries.address, slot.capacity0,
 			         slot.capacity1, 0, 0, 0, 0, 0};
+			vertices += vertices0 + vertices1;
 			if (!slot.layout.empty()) {
 				job.header_layout = slot.header_layout;
 				job.layout        = m_layouts->BufferDeviceAddress() + uint64_t {layouts.size()} * 16;
@@ -1394,6 +1612,12 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 		m_build_queue.insert(m_build_queue.end(), deferred.rbegin(), deferred.rend());
 	}
 	const auto walk_count = static_cast<uint32_t>(jobs.size());
+	if (PrepareLogEnabled()) {
+		g_prepare_stats.builds.Add(jobs.size() + gather_jobs.size());
+		g_prepare_stats.gathers.Add(gather_jobs.size());
+		for (const auto& job: jobs) g_prepare_stats.triangles.Add(uint64_t {job.capacity0} + job.capacity1);
+		for (const auto& job: gather_jobs) g_prepare_stats.triangles.Add(uint64_t {job.capacity0} + job.capacity1);
+	}
 	jobs.insert(jobs.end(), gather_jobs.begin(), gather_jobs.end());
 	slots.insert(slots.end(), gather_slots.begin(), gather_slots.end());
 	if (jobs.empty()) {
@@ -1430,10 +1654,14 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 			             &encoded, sizeof(encoded));
 		}
 		if (!slot.layout.empty()) {
-			command.fillBuffer(slot.vertices0.buffer->Handle(), slot.vertices0.offset, slot.vertices0.size,
-			                   0x7fc00000u);
-			command.fillBuffer(slot.vertices1.buffer->Handle(), slot.vertices1.offset, slot.vertices1.size,
-			                   0x7fc00000u);
+			const uint64_t sizes[2] {uint64_t {slot.capacity0} * 36, uint64_t {slot.capacity1} * 36};
+			const uint64_t starts[2] {jobs[i].vertices0, jobs[i].vertices1};
+			for (uint32_t geometry = 0; geometry < 2; geometry++) {
+				if (sizes[geometry] != 0) {
+					command.fillBuffer(m_build_vertices->Handle(), starts[geometry] - vertex_base, sizes[geometry],
+					                   0x7fc00000u);
+				}
+			}
 			command.fillBuffer(slot.entries.buffer->Handle(), slot.entries.offset, slot.entries.size,
 			                   0xffffffffu);
 		}
@@ -1495,12 +1723,19 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 		auto&      slot = *m_slot_list[slots[i]];
 		const bool fast = slot.dynamic_until != 0;
 		slot.fast_built = fast;
-		records.push_back({slot.handle, slot.vertices0.address, slot.vertices1.address,
+		if (fast && PrepareLogEnabled()) g_prepare_stats.fast_builds.Add(1);
+		records.push_back({slot.handle, jobs[i].vertices0, jobs[i].vertices1,
 		                   scratch_base + scratch_offset, slot.capacity0, slot.capacity1, fast ? 1u : 0u});
 		scratch_offset += (slot.build_scratch + Alignment - 1) & ~(Alignment - 1);
 	}
 	const auto* copy  = command.CopyArray(records.data(), records.size());
 	const auto  count = static_cast<uint32_t>(records.size());
+	const auto  timed_batch = readback.timed && readback.timed_batches < MaxBuildBatches
+	                              ? PhaseStamps + 2 * readback.timed_batches++
+	                              : 0u;
+	if (timed_batch != 0) {
+		StampPhase(command, timed_batch);
+	}
 	command.Custom([copy, count](vk::CommandBuffer c) {
 		std::vector<vk::AccelerationStructureGeometryKHR>              geometries(count * 2);
 		std::vector<vk::AccelerationStructureBuildGeometryInfoKHR>     infos(count);
@@ -1523,12 +1758,16 @@ bool RayTracing::RecordBuildBatch(const CommandRecorder& command, bool urgent_on
 		}
 		c.buildAccelerationStructuresKHR(count, infos.data(), range_pointers.data());
 	});
+	StampBuild(command);
 	MemoryBarrier(command, AsBuildStage, vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
 	              AsBuildStage | vk::PipelineStageFlagBits2::eComputeShader |
 	                  vk::PipelineStageFlagBits2::eTransfer,
 	              vk::AccessFlagBits2::eAccelerationStructureReadKHR | vk::AccessFlagBits2::eShaderRead |
 	                  vk::AccessFlagBits2::eAccelerationStructureWriteKHR |
 	                  vk::AccessFlagBits2::eTransferWrite);
+	if (timed_batch != 0) {
+		StampPhase(command, timed_batch + 1);
+	}
 	constexpr uint32_t built = 1;
 	for (const auto index: slots) {
 		UpdateBuffer(command, *m_upload, m_slots->Handle(), uint64_t {index} * SlotStride + offsetof(SlotInfo, state),
@@ -1567,6 +1806,9 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	}
 	readback.build_count = 0;
 	readback.build_slots.clear();
+	readback.timed = PrepareLogEnabled() && EnsurePhaseQueries();
+	readback.timed_batches = 0;
+	StampPhase(command, 0);
 	const bool psr        = (source.layout[3] & PsrHeaderLayout) != 0;
 	const bool in_user    = HeaderInUserData(source);
 	const auto program_key = [&] { return 0xfe000000u | (m_program_keys.Key(source.program) & 0x00ffffffu); };
@@ -1587,6 +1829,11 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 		Common::LockGuard lock(m_mutex);
 		m_walk_frame = frame;
 		DestroyRetired();
+		if (PrepareLogEnabled()) {
+			g_prepare_stats.arena_used.store(m_arena.Used(), std::memory_order_relaxed);
+			g_prepare_stats.arena_local.store(m_arena.LocalReserved(), std::memory_order_relaxed);
+			g_prepare_stats.arena_host.store(m_arena.Reserved() - m_arena.LocalReserved(), std::memory_order_relaxed);
+		}
 		for (const auto index: m_give_up) {
 			if (index < m_slot_list.size() && m_slot_list[index] != nullptr && !m_slot_list[index]->evicted) {
 				evicted.push_back({index, m_slot_list[index]->table_index});
@@ -1655,7 +1902,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 				return true;
 			}
 			auto& slot = *released;
-			if (slot.dynamic_until <= m_prepare_id) {
+			if (slot.dynamic_until <= m_walk_frame) {
 				slot.dynamic_until = 0;
 				if (slot.fast_built && !slot.needs_build) {
 					slot.needs_build = true;
@@ -1669,6 +1916,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 			}
 			return false;
 		});
+		g_prepare_stats.dynamic.store(static_cast<uint32_t>(m_dynamic.size()), std::memory_order_relaxed);
 		const auto counted = std::exchange(m_next_instances, 0u);
 		if (counted != 0) {
 			m_cpu_counted_sources.insert(source_key);
@@ -1773,6 +2021,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	               (psr ? BlasPsrHeader : 0u);
 	const bool gathered = RecordBuilds(command);
 	m_walks_announced = false;
+	StampPhase(command, 1);
 
 	command.fillBuffer(m_instances->Handle(), 0, uint64_t {tlas_count} * InstanceStride, 0);
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
@@ -1781,17 +2030,9 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_tlas_layout, 0, WalkBindings,
 	                             writes.data());
 
-	bool verify = true;
-	if (in_user && !psr && given != 0) {
-		auto checked =
-		    std::ranges::find(m_checked_headers, given, &std::pair<uint64_t, uint64_t>::first);
-		if (checked == m_checked_headers.end()) {
-			checked        = m_checked_headers.begin() + m_checked_next;
-			m_checked_next = (m_checked_next + 1) % m_checked_headers.size();
-			*checked       = {given, UINT64_MAX};
-		}
-		verify          = gathered || checked->second != frame;
-		checked->second = frame;
+	if (PrepareLogEnabled()) {
+		g_prepare_stats.prepares.Add(1);
+		SummarizePreparations(frame);
 	}
 	const TlasPush tlas_push {
 	    .user_ptr_va       = user_pointer,
@@ -1809,9 +2050,8 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	    .root              = source.root,
 	    .instance_capacity = tlas_count,
 	    .table_mask        = TableEntries - 1,
-	    .prepare_id        = m_prepare_id,
-	    .verify            = (verify ? 1u : 0u) | (count_rays ? 2u : 0u) | (per_lane ? 4u : 0u) |
-	                         8u,
+	    .prepare_id        = VerifyEpoch(psr, gathered, frame, m_prepare_id),
+	    .verify            = 1u | (count_rays ? 2u : 0u) | (per_lane ? 4u : 0u) | 8u,
 	    .layout            = source.layout,
 	};
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_tlas_pipeline);
@@ -1823,6 +2063,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	                  AsBuildStage,
 	              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
 	                  vk::AccessFlagBits2::eIndirectCommandRead);
+	StampPhase(command, 2);
 
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_blas_pipeline);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_blas_layout, 0, WalkBindings,
@@ -1866,12 +2107,14 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 			const auto* range_pointer = &range;
 			c.buildAccelerationStructuresKHR(1, &info, &range_pointer);
 		});
+		StampBuild(command);
 	}
 	MemoryBarrier(command, AsBuildStage | vk::PipelineStageFlagBits2::eComputeShader,
 	              vk::AccessFlagBits2::eAccelerationStructureWriteKHR | vk::AccessFlagBits2::eShaderWrite,
 	              vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eTransfer,
 	              vk::AccessFlagBits2::eAccelerationStructureReadKHR | vk::AccessFlagBits2::eShaderRead |
 	                  vk::AccessFlagBits2::eTransferRead);
+	StampPhase(command, 3);
 
 	const std::array<vk::BufferCopy, 5> regions {{
 	    {0, 0, StateSize},
@@ -1888,6 +2131,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 	MemoryBarrier(command, vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferWrite,
 	              vk::PipelineStageFlagBits2::eAllCommands,
 	              vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+	StampPhase(command, 4);
 	readback.tick        = m_scheduler.CurrentTick();
 	readback.capacity    = tlas_count;
 	readback.preparation = m_preparations.load(std::memory_order_relaxed) + 1;
@@ -1897,6 +2141,7 @@ void RayTracing::Prepare(const CommandRecorder& command, uint64_t user_pointer,
 }
 
 void RayTracing::ProcessReadback(Readback& readback) {
+	ReadPhases(readback);
 	readback.buffer->Invalidate(0, ReadbackSize);
 	const auto* bytes = readback.buffer->Mapped().data();
 	RtState     state {};
@@ -1925,6 +2170,11 @@ void RayTracing::ProcessReadback(Readback& readback) {
 		if (complete) {
 			run.count = 0;
 		} else {
+			g_prepare_stats.incomplete.Add(1);
+			for (auto seen = g_prepare_stats.unknown_max.load(std::memory_order_relaxed);
+			     seen < state.unknown_blas &&
+			     !g_prepare_stats.unknown_max.compare_exchange_weak(seen, state.unknown_blas, std::memory_order_relaxed);) {
+			}
 			g_rt_stats.walks_incomplete.Add();
 			g_rt_stats.incomplete_instances.Add(state.unknown_blas);
 			g_rt_stats.last_incomplete.store(readback.shader_hash, std::memory_order_relaxed);
@@ -1947,9 +2197,22 @@ void RayTracing::ProcessReadback(Readback& readback) {
 		floor       = std::max(floor, (state.instance_count + 255u) & ~255u);
 	}
 	SummarizeRayTracing();
+	if (PrepareLogEnabled()) {
+		g_prepare_stats.walks.Add(1);
+		g_prepare_stats.instances.Add(state.instance_count);
+		for (auto seen = g_prepare_stats.instances_max.load(std::memory_order_relaxed);
+		     seen < state.instance_count &&
+		     !g_prepare_stats.instances_max.compare_exchange_weak(seen, state.instance_count, std::memory_order_relaxed);) {
+		}
+	}
+	g_prepare_stats.missing.Add(missing_count);
+	g_prepare_stats.verified.Add(std::min(state.verify_count, SlotCapacity));
 	for (uint32_t i = 0; i < missing_count; i++) {
 		MissingEntry entry {};
 		std::memcpy(&entry, bytes + ReadbackMissing + uint64_t {i} * MissingStride, sizeof(entry));
+		if (entry.flags != 0) {
+			g_prepare_stats.count_overflows.Add(1);
+		}
 		if (entry.flags != 0 || entry.leaf_count == 0) {
 			ReportAgain(entry.blas_va, entry.root, entry.table_index);
 			continue;
@@ -1961,6 +2224,7 @@ void RayTracing::ProcessReadback(Readback& readback) {
 		Job job {};
 		std::memcpy(&job, bytes + ReadbackJobs + uint64_t {i} * JobStride, sizeof(job));
 		if ((job.result & 1u) == 0 && ((job.result >> 1u) & 5u) != 0) {
+			g_prepare_stats.job_overflows.Add(1);
 			const auto index = readback.build_slots[i];
 			if (m_slot_list[index] != nullptr && !m_slot_list[index]->evicted) {
 				auto& slot = *m_slot_list[index];
@@ -2004,6 +2268,7 @@ void RayTracing::ProcessReadback(Readback& readback) {
 		}
 	}
 	const auto changed = std::min(state.changed_count, ChangedCapacity);
+	g_prepare_stats.changed.Add(changed);
 	for (uint32_t i = 0; i < changed; i++) {
 		uint32_t index = 0;
 		std::memcpy(&index, bytes + ReadbackChanged + uint64_t {i} * 4, sizeof(index));
@@ -2015,7 +2280,7 @@ void RayTracing::ProcessReadback(Readback& readback) {
 		if (slot.dynamic_until == 0) {
 			m_dynamic.push_back(index);
 		}
-		slot.dynamic_until = m_prepare_id + DynamicPrepares;
+		slot.dynamic_until = std::max(m_walk_frame, readback.frame) + DynamicFrames;
 		if (!slot.needs_build) {
 			slot.needs_build = true;
 			m_build_queue.push_back(index);
@@ -2145,12 +2410,14 @@ void RayTracing::NoteGuestBlasBuilds(std::span<const GuestBlasBuild> builds) {
 			slot.header_layout = build.header_layout;
 			slot.leaf_count = static_cast<uint32_t>(totals[0] + totals[1]);
 			slot.replaced   = true;
+			g_prepare_stats.guest_rebuilds.Add(1);
 			if (!slot.needs_build) {
 				slot.needs_build = true;
 				m_build_queue.push_back(index);
 			}
 			continue;
 		}
+		g_prepare_stats.guest_builds.Add(1);
 		SlotSizes sizes;
 		if (!ComputeSlotSizes(capacity0, capacity1, sizes, true)) {
 			continue;
@@ -2212,6 +2479,7 @@ uint32_t RayTracing::CreateHostSlot(uint64_t blas_va, const SlotSizes& sizes) {
 	m_slot_list[index] = std::move(slot);
 	m_host_keys[host]  = key;
 	m_host_table_writes.emplace_back(host, key, index + 1);
+	g_prepare_stats.host_created.Add(1);
 	return index;
 }
 
@@ -2226,6 +2494,7 @@ void RayTracing::NoteGuestBlasDecompressed(uint64_t blas_va, uint64_t memory_siz
 		slot.layout.clear();
 		slot.refit_seq = 0;
 		slot.replaced  = true;
+		g_prepare_stats.decompressed_again.Add(1);
 		if (!slot.needs_build) {
 			slot.needs_build = true;
 			m_build_queue.push_back(index);
@@ -2234,6 +2503,7 @@ void RayTracing::NoteGuestBlasDecompressed(uint64_t blas_va, uint64_t memory_siz
 	}
 	const auto bound = static_cast<uint32_t>(
 	    std::clamp<uint64_t>(memory_size / DecompressBytesPerTriangle, 1, MaxSlotTriangles / 2));
+	g_prepare_stats.decompressed.Add(1);
 	SlotSizes sizes;
 	if (memory_size == 0 || !ComputeSlotSizes(bound, bound, sizes, true)) {
 		return;
@@ -2286,6 +2556,7 @@ void RayTracing::RecordHleRefit(const CommandRecorder& command, std::span<const 
 	if (!arguments) {
 		Common::LockGuard lock(m_mutex);
 		m_refit_seq++;
+		g_prepare_stats.guest_refits.Add(blases.size());
 		for (const auto blas: blases) {
 			if (const auto it = m_slots_by_blas.find(blas); it != m_slots_by_blas.end()) {
 				for (const auto index: it->second) {
