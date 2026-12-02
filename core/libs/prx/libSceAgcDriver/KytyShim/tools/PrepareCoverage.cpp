@@ -16,6 +16,7 @@
 #include <fstream>
 #include <iterator>
 #include <map>
+#include <ranges>
 #include <set>
 #include <sstream>
 #include <string>
@@ -189,6 +190,7 @@ struct Tally {
 	size_t                        records           = 0;
 	size_t                        hits              = 0;
 	size_t                        hits_recorded     = 0;
+	size_t                        hits_runtime_buffers = 0;
 	size_t                        unused            = 0;
 	size_t                        unused_recorded   = 0;
 	std::set<uint64_t>            record_keys;
@@ -215,6 +217,7 @@ struct Tally {
 		records += other.records;
 		hits += other.hits;
 		hits_recorded += other.hits_recorded;
+		hits_runtime_buffers += other.hits_runtime_buffers;
 		unused += other.unused;
 		unused_recorded += other.unused_recorded;
 		record_keys.merge(other.record_keys);
@@ -403,6 +406,29 @@ struct Coverage {
 				used[found->second] = 1u;
 				continue;
 			}
+			const bool listed_buffers = std::ranges::any_of(
+			    std::views::iota(size_t {0}, wanted.module.specialization.buffers.size()), [&](size_t index) {
+				    const auto root = wanted.module.specialization.buffers[index].indirect_root;
+				    return root != IR::BufferResource::NoIndirectBuffer && root < index;
+			    });
+			if (listed_buffers && !requested.runtime_buffers && !requested.runtime_samplers) {
+				const auto& input  = std::get<ShaderComputeInputInfo>(wanted.module.input);
+				const auto  served = std::ranges::find_if(keyed, [&](const Keyed& candidate) {
+					const auto& other = std::get<ShaderComputeInputInfo>(candidate.module.input);
+					return candidate.module.runtime_buffers && !candidate.module.runtime_samplers &&
+					       candidate.module.user_data_count == record.user_data_count && SameComputeHeader(input, other) &&
+					       SameMode(input, other) &&
+					       candidate.module.specialization.images == wanted.module.specialization.images &&
+					       candidate.module.specialization.samplers == wanted.module.specialization.samplers;
+				});
+				if (served != keyed.end()) {
+					++tally.hits;
+					++tally.hits_runtime_buffers;
+					tally.hit_keys.insert(wanted.identity);
+					used[static_cast<size_t>(served - keyed.begin())] = 1u;
+					continue;
+				}
+			}
 			reason = MissReason(requested, wanted, keyed);
 			++tally.misses[reason];
 			if (list) {
@@ -509,9 +535,9 @@ int RunPrepareCoverage(int argc, char** argv) {
 	std::printf("\ndry run: %zu prepared modules, %zu change under the build normalization, %zu refused\n", total.modules,
 	            total.dry_run_changed, total.dry_run_refused);
 	std::printf("coverage: %zu recorded compute recipes (%zu distinct runtime keys), %zu hits (%zu from recorded recipes, "
-	            "%zu synthesized), %zu distinct keys hit, %zu misses\n",
+	            "%zu synthesized, %zu buffer lists served by the run-time buffer module), %zu distinct keys hit, %zu misses\n",
 	            total.records, total.record_keys.size(), total.hits, total.hits_recorded, total.hits - total.hits_recorded,
-	            total.hit_keys.size(), total.records - total.hits);
+	            total.hits_runtime_buffers, total.hit_keys.size(), total.records - total.hits);
 	std::vector<std::pair<size_t, std::string>> ranked;
 	for (const auto& [reason, count]: total.misses) ranked.emplace_back(count, reason);
 	std::ranges::sort(ranked, std::greater {});

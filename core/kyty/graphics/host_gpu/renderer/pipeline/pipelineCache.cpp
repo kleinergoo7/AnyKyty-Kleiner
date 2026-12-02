@@ -1985,6 +1985,15 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #endif
 		if (module != nullptr) return bind(*module);
 #if defined(ANYPS5_KYTY)
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			if (specialized && !runtime_buffers && !runtime_samplers &&
+			    cached.specialization.buffers.size() > cached.resource_plan.info.buffers.size() &&
+			    ShaderRecompiler::IR::HasIndirectBuffers(cached.resource_plan)) {
+				const auto prepared = m_program_cache.find(WithRuntimeBuffers(entry->first));
+				if (prepared != m_program_cache.end() && !prepared->second.modules.empty())
+					return GetRuntimeBufferProgram(params, input_info, push_data_cursor);
+			}
+		}
 		if (specialized && !cached.failed_variants.empty() &&
 		    cached.Failed(cached.specialization, push_data_cursor)) {
 			Common::SkipLog::Fail(Common::SkipLog::Cause::FailedVariant, params.hash);
