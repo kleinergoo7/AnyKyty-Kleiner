@@ -1002,6 +1002,74 @@ bool CorrelatedPhi() {
 	return true;
 }
 
+bool DppRowShiftBitFieldInsert() {
+	struct WaveCase {
+		uint8_t  mode;
+		uint8_t  shape;
+		uint32_t local_x;
+	};
+	const std::array<WaveCase, 2> cases {{{0x00u, 0x0fu, 64u}, {0x01u, 0x0bu, 32u}}};
+	for (const uint32_t modifier: {0xff010100u, 0xff011100u}) {
+		const std::vector<uint32_t> code = {
+		    0x7e0202fau, modifier, 0xe0701000u, 0x80010100u, 0xbf810000u,
+		};
+		for (const auto& entry: cases) {
+			std::string           refusal;
+			bool                  emitted = false;
+			std::vector<uint32_t> spirv;
+			KytyFuzz::Run(code, entry.mode, entry.shape, &refusal, &emitted, nullptr, &spirv, entry.local_x);
+			std::string validation;
+			if (!emitted || !KytyFuzz::Valid(spirv, validation)) {
+				std::printf("dpp-row-shift-bitfield-insert: FAILED mod=0x%08x wave=%u: %s %s\n",
+				            modifier, entry.local_x, refusal.c_str(), validation.c_str());
+				return false;
+			}
+			std::map<uint32_t, uint32_t> u32_consts;
+			std::set<uint32_t>           bitfield_inserts;
+			std::set<uint32_t>           lane_derived;
+			bool                         has_shuffle = false;
+			bool                         has_ballot_extract = false;
+			for (size_t offset = 5u; offset < spirv.size();) {
+				const uint32_t count = spirv[offset] >> 16u;
+				if (count == 0u || count > spirv.size() - offset) return false;
+				const auto opcode = static_cast<spv::Op>(spirv[offset] & 0xffffu);
+				if (opcode == spv::OpConstant && count == 4u) {
+					if (spirv[offset + 3u] == 0xfffffff0u) {
+						std::printf("dpp-row-shift-bitfield-insert: FAILED unexpected 0xfffffff0u mask\n");
+						return false;
+					}
+					u32_consts[spirv[offset + 2u]] = spirv[offset + 3u];
+				} else if (opcode == spv::OpBitFieldInsert && count == 7u) {
+					const auto off_it = u32_consts.find(spirv[offset + 5u]);
+					const auto cnt_it = u32_consts.find(spirv[offset + 6u]);
+					if (off_it != u32_consts.end() && off_it->second == 0u &&
+					    cnt_it != u32_consts.end() && cnt_it->second == 4u) {
+						bitfield_inserts.insert(spirv[offset + 2u]);
+						lane_derived.insert(spirv[offset + 2u]);
+					}
+				} else if (opcode == spv::OpBitwiseAnd && count == 5u &&
+				           (lane_derived.contains(spirv[offset + 3u]) ||
+				            lane_derived.contains(spirv[offset + 4u]))) {
+					lane_derived.insert(spirv[offset + 2u]);
+				} else if (opcode == spv::OpGroupNonUniformShuffle && count == 6u &&
+				           bitfield_inserts.contains(spirv[offset + 5u])) {
+					has_shuffle = true;
+				} else if (opcode == spv::OpGroupNonUniformBallotBitExtract && count == 6u &&
+				           lane_derived.contains(spirv[offset + 5u])) {
+					has_ballot_extract = true;
+				}
+				offset += count;
+			}
+			if (bitfield_inserts.empty() || !has_shuffle || !has_ballot_extract) {
+				std::printf("dpp-row-shift-bitfield-insert: FAILED mod=0x%08x wave=%u missing BitFieldInsert use (%zu/%d/%d)\n",
+				            modifier, entry.local_x, bitfield_inserts.size(), has_shuffle, has_ballot_extract);
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1121,6 +1189,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!MadNotFused()) return 1;
 		std::printf("mad-not-fused: ok\n");
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "dpp-row-shift-bitfield-insert") {
+		found = true;
+		if (!DppRowShiftBitFieldInsert()) return 1;
+		std::printf("dpp-row-shift-bitfield-insert: ok\n");
 	}
 	if (!found) {
 		std::printf("kyty_shim_recompiler_robustness: unknown case %s\n", argv[1]);
