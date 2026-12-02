@@ -164,18 +164,22 @@ void CheckStage(ShaderType type, std::span<const uint32_t> code, uint64_t hash, 
 	const auto messages = Validate(stage.spirv, valid);
 	Check(valid, label + ": the module validates with the uniform buffer standard and scalar block layouts: " + messages);
 	if (stage.plan.info.images[0].atomic) {
-		const auto has = [&](spv::Op op) {
+		const auto count = [&](spv::Op op) {
+			size_t found = 0;
 			for (size_t at = 5; at < stage.spirv.size(); at += std::max<uint32_t>(stage.spirv[at] >> 16u, 1u))
-				if ((stage.spirv[at] & 0xffffu) == static_cast<uint32_t>(op)) return true;
-			return false;
+				found += (stage.spirv[at] & 0xffffu) == static_cast<uint32_t>(op) ? 1u : 0u;
+			return found;
 		};
+		const auto has = [&](spv::Op op) { return count(op) != 0u; };
 		if (float_atomic)
 			Check(has(spv::OpSwitch) && has(spv::OpImageTexelPointer) && has(spv::OpAtomicCompareExchange) &&
 			          !has(spv::OpImageRead) && !has(spv::OpImageWrite),
 			      label + ": the float atomic updates the R32 arm and its 8-bit arm returns zero without touching the image");
 		else
-			Check(has(spv::OpSwitch) && has(spv::OpImageTexelPointer) && has(spv::OpImageRead) && has(spv::OpImageWrite),
-			      label + ": the module switches on the bank word between the R32 atomic and the 8-bit read-modify-write");
+			Check(has(spv::OpSwitch) && count(spv::OpImageTexelPointer) == 2u && !has(spv::OpImageRead) &&
+			          !has(spv::OpImageWrite) && !has(spv::OpGroupNonUniformElect),
+			      label + ": the module switches on the bank word between two 32-bit texel atomics, the 8-bit arm without a "
+			              "read-modify-write");
 	}
 	std::printf("%s: %s: %zu arms, generic module of %zu words\n", g_name, name, arms, stage.spirv.size());
 }
