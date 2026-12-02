@@ -4420,6 +4420,7 @@ static void NormalizeManifestRecipe(const ManifestModule& record, const ShaderRe
 		ShaderRecompiler::IR::ReadComputeMipCountsAtRunTime(plan, specialization);
 		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
 	}
+	ShaderRecompiler::IR::PadComputeSelections(plan, specialization);
 }
 
 bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,

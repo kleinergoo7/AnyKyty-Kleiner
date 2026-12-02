@@ -4730,49 +4730,99 @@ void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& sp
 	ReadComputeImagesAtRunTime(plan, specialization, call_words);
 }
 
-void AddComputeSelectionForms(const ResourcePlan& plan, ResourceSpecialization& specialization) {
+static bool ComputeSelectionSource(const ResourcePlan& plan, uint32_t source) {
+	if (source >= plan.descriptor_sources.size() || !plan.descriptor_sources[source].indirect_descriptor) return false;
+	const auto& indirect = *plan.descriptor_sources[source].indirect_descriptor;
+	if (indirect.pointer_table) return indirect.pointer_table->buffer;
+	return !indirect.table_array && (!IsBoundedDescriptorTable(plan, indirect) || indirect.selector.has_value());
+}
+
+template <class View>
+static std::optional<uint32_t> SearchedListEnd(const View& view) {
+	if (view.indirect_search_iterations == 0u) return std::nullopt;
+	return view.indirect_mapping_offset + 1u + (2u << (view.indirect_search_iterations - 1u));
+}
+
+void AddComputeSelectionForms(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words) {
 	const auto roots = static_cast<uint32_t>(plan.info.images.size());
-	if (plan.stage != ShaderType::Compute || specialization.images.size() < roots) return;
-	auto offset = static_cast<uint32_t>(plan.srt_reads.size());
-	for (uint32_t root = 0; root < roots; ++root) offset += specialization.images[root].heap ? 3u : 0u;
+	if (plan.stage != ShaderType::Compute || specialization.images.size() < roots ||
+	    specialization.buffers.size() < plan.info.buffers.size())
+		return;
+	const auto data   = ComputeDataImages(plan, specialization);
+	auto       offset = static_cast<uint32_t>(plan.srt_reads.size()) + call_words;
+	for (uint32_t root = 0; root < roots; ++root) offset += data[root] == 1u ? 3u : 0u;
+	for (uint32_t index = 0; index < plan.info.buffers.size(); ++index) {
+		const auto& buffer = specialization.buffers[index];
+		if (buffer.indirect_root != index) continue;
+		const auto end = SearchedListEnd(buffer);
+		if (!end || buffer.indirect_mapping_offset < offset) return;
+		offset = *end;
+	}
 	const auto keys  = g_compute_indirect_keys.load(std::memory_order_relaxed);
 	const auto views = g_compute_indirect_images.load(std::memory_order_relaxed);
+	std::vector<ResourceSpecialization::Image> children;
 	for (uint32_t root = 0; root < roots; ++root) {
-		const auto& image = plan.info.images[root];
-		auto&       view  = specialization.images[root];
-		if (view.indirect_root != ImageResource::NoIndirectImage || image.source >= plan.descriptor_sources.size() ||
-		    !plan.descriptor_sources[image.source].indirect_descriptor)
+		if (data[root] != 0u) continue;
+		auto& view = specialization.images[root];
+		if (view.indirect_root == root) {
+			const auto end = SearchedListEnd(view);
+			if (view.heap || !end || view.indirect_mapping_offset < offset) return;
+			offset = *end;
 			continue;
-		auto child                       = view;
-		child.indirect_root              = root;
-		view.indirect_root               = root;
-		view.indirect_mapping_offset     = offset;
-		view.indirect_search_iterations  = std::bit_width(keys);
+		}
+		if (view.indirect_root != ImageResource::NoIndirectImage || !ComputeSelectionSource(plan, plan.info.images[root].source))
+			continue;
+		auto& child                     = children.emplace_back(view);
+		child.indirect_root             = root;
+		view.indirect_root              = root;
+		view.indirect_mapping_offset    = offset;
+		view.indirect_search_iterations = std::bit_width(keys);
 		offset += static_cast<uint32_t>(1u + keys * 2u);
-		specialization.images.insert(specialization.images.end(), views - 1u, child);
+	}
+	for (const auto& child: children) specialization.images.insert(specialization.images.end(), views - 1u, child);
+}
+
+template <class Views, class Padded>
+static void PadSelectionLists(Views& views, size_t roots, size_t floor, Padded&& padded) {
+	if (views.size() < roots) return;
+	for (size_t root = 0; root < roots; ++root) {
+		if (views[root].indirect_root != root || !padded(static_cast<uint32_t>(root), views[root])) continue;
+		size_t children = 0;
+		size_t last     = 0;
+		for (size_t index = roots; index < views.size(); ++index) {
+			if (views[index].indirect_root != root) continue;
+			++children;
+			last = index;
+		}
+		if (children == 0u || children + 1u >= floor) continue;
+		const auto child = views[last];
+		views.insert(views.begin() + static_cast<std::ptrdiff_t>(last + 1u), floor - 1u - children, child);
 	}
 }
 
-void PadComputeSelections(ResourceSpecialization& specialization) {
-	auto&      images = specialization.images;
-	const auto views  = g_compute_indirect_images.load(std::memory_order_relaxed);
-	size_t     roots  = 0;
-	while (roots < images.size() &&
-	       (images[roots].indirect_root == ImageResource::NoIndirectImage || images[roots].indirect_root >= roots))
-		++roots;
-	for (uint32_t root = 0; root < roots; ++root) {
-		if (images[root].indirect_root != root || images[root].heap || images[root].indirect_search_iterations == 0u) continue;
-		size_t children = 0;
-		size_t last     = 0;
-		for (size_t i = roots; i < images.size(); ++i) {
-			if (images[i].indirect_root != root) continue;
-			++children;
-			last = i;
-		}
-		if (children == 0u || children + 1u >= views) continue;
-		const auto child = images[last];
-		images.insert(images.begin() + static_cast<std::ptrdiff_t>(last + 1u), views - 1u - children, child);
-	}
+void PadComputeSelections(const ResourcePlan& plan, ResourceSpecialization& specialization) {
+	if (plan.stage != ShaderType::Compute) return;
+	const auto floor = g_compute_indirect_images.load(std::memory_order_relaxed);
+	const auto indirect = [&](uint32_t source) -> const DescriptorSource::IndirectDescriptor* {
+		return source < plan.descriptor_sources.size() && plan.descriptor_sources[source].indirect_descriptor
+		           ? &*plan.descriptor_sources[source].indirect_descriptor : nullptr;
+	};
+	PadSelectionLists(specialization.images, plan.info.images.size(), floor,
+	                  [&](uint32_t root, const ResourceSpecialization::Image& view) {
+		                  const auto* table = indirect(plan.info.images[root].source);
+		                  return table != nullptr && !table->table_array && !view.heap &&
+		                         view.indirect_mapping_offset != RuntimeImageBank;
+	                  });
+	PadSelectionLists(specialization.buffers, plan.info.buffers.size(), floor,
+	                  [&](uint32_t root, const ResourceSpecialization::Buffer&) {
+		                  return indirect(plan.info.buffers[root].source) != nullptr;
+	                  });
+	PadSelectionLists(specialization.samplers, plan.info.samplers.size(), floor,
+	                  [&](uint32_t root, const ResourceSpecialization::Sampler& view) {
+		                  const auto* table = indirect(plan.info.samplers[root].source);
+		                  return table != nullptr && ((table->pointer_table && table->pointer_table->buffer) ||
+		                                              view.indirect_search_iterations == 0u);
+	                  });
 }
 
 static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& value, uint32_t& swizzle) {

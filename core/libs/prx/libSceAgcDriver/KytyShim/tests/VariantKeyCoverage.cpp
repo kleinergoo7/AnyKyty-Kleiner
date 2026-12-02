@@ -745,13 +745,120 @@ void ComputeSelectionForm() {
 	      "compute selection form: an image chosen in a memory table gets the fixed form of 256 keys and 16 views");
 	auto recorded = shape;
 	recorded.images.resize(8u);
-	IR::PadComputeSelections(recorded);
+	IR::PadComputeSelections(plan, recorded);
 	Check(recorded == shape, "compute selection form: a key of 8 views from the former floor pads to the fixed form");
 	auto wide = shape;
 	wide.images.insert(wide.images.end(), 16u, wide.images.back());
 	const auto before = wide;
-	IR::PadComputeSelections(wide);
+	IR::PadComputeSelections(plan, wide);
 	Check(wide == before, "compute selection form: a selection of more than 16 views keeps its own key");
+
+	const IR::ResourceSpecialization::Image plain {.numeric_class = Prospero::TextureNumericClass::Float,
+	                                               .dimension     = Recompiler::Decoder::ImageDimension::Dim2D};
+	IR::ResourceSpecialization called;
+	called.images.push_back(plain);
+	IR::AddComputeSelectionForms(plan, called, 6u);
+	Check(called.images.size() == 16u && called.images[0].indirect_mapping_offset == plan.srt_reads.size() + 6u,
+	      "compute selection form: the mapping words follow the call words");
+
+	auto& listed = plan;
+	listed.descriptor_sources.emplace_back().dword_count = 4u;
+	listed.descriptor_sources.back().indirect_descriptor =
+	    IR::DescriptorSource::IndirectDescriptor {.table_source = 0u, .table_stride = 16u};
+	listed.info.buffers.push_back({});
+	listed.info.buffers.back().source = 2u;
+	IR::ResourceSpecialization buffered;
+	buffered.images.push_back(plain);
+	buffered.buffers.resize(1u);
+	buffered.buffers[0].indirect_root              = 0u;
+	buffered.buffers[0].indirect_mapping_offset    = static_cast<uint32_t>(listed.srt_reads.size());
+	buffered.buffers[0].indirect_search_iterations = std::bit_width(256u);
+	buffered.buffers.insert(buffered.buffers.end(), 15u, IR::ResourceSpecialization::Buffer {.indirect_root = 0u});
+	IR::AddComputeSelectionForms(listed, buffered);
+	Check(buffered.images[0].indirect_mapping_offset == listed.srt_reads.size() + 1u + 2u * 256u,
+	      "compute selection form: the mapping words of an image follow those of a buffer list");
+	auto dense = buffered;
+	dense.images.assign(1u, plain);
+	dense.buffers[0].indirect_search_iterations = 0u;
+	const auto dense_before                     = dense;
+	IR::AddComputeSelectionForms(listed, dense);
+	Check(dense == dense_before, "compute selection form: no fixed form after a list whose length depends on the data");
+}
+
+void ComputeSelectionMatchesRunTime() {
+	IR::ConfigureRecompiler();
+	static constexpr uint64_t RecordBase = 0x200b00000ull;
+	static constexpr uint64_t RecordPtr  = 0x200b01000ull;
+	static constexpr uint64_t ElemBase   = 0x200b10000ull;
+	static constexpr uint32_t Elements   = 3u;
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	const auto immediate = [](std::span<const uint32_t> words) {
+		IR::DescriptorSource source;
+		source.dword_count = static_cast<uint32_t>(words.size());
+		for (size_t index = 0; index < words.size(); ++index) source.dwords[index] = IR::Value(words[index]);
+		return source;
+	};
+	plan.descriptor_sources.push_back(immediate(MakeSharp(RecordBase, 1u, 3u, 8u)));
+	for (uint32_t root = 0; root < 2u; ++root) {
+		IR::DescriptorSource chosen;
+		chosen.dword_count         = 8u;
+		chosen.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
+		    .pointer_table = IR::DescriptorSource::IndirectDescriptor::PointerTable {
+		        .offset = 0u, .buffer = true, .element_stride = 32u, .element_offset = 0u},
+		    .table_source = 0u,
+		    .table_offset = 0u,
+		    .table_stride = 8u,
+		    .table_scalar = true,
+		};
+		plan.descriptor_sources.push_back(std::move(chosen));
+		IR::ImageResource image;
+		image.resource_class = IR::ImageResourceClass::Sampled;
+		image.read           = true;
+		image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		image.source         = 1u + root;
+		plan.info.images.push_back(image);
+	}
+	IR::CompileSrtWalker(plan);
+	const auto read = [](void*, uint64_t address, std::span<uint32_t> values) {
+		const auto elements = MakeSharp(ElemBase, Elements, 3u, 32u);
+		for (size_t i = 0; i < values.size(); ++i) {
+			const auto at = address + i * 4u;
+			if (at == RecordBase) {
+				values[i] = static_cast<uint32_t>(RecordPtr);
+			} else if (at == RecordBase + 4u) {
+				values[i] = static_cast<uint32_t>(RecordPtr >> 32u);
+			} else if (at >= RecordPtr && at < RecordPtr + 16u) {
+				values[i] = elements[(at - RecordPtr) / 4u];
+			} else if (at >= ElemBase && at < ElemBase + size_t {Elements} * 32u) {
+				const auto element = static_cast<uint32_t>((at - ElemBase) / 32u);
+				values[i]          = TextureAt(TextureAddress(element), false).dwords[((at - ElemBase) / 4u) % 8u];
+			} else {
+				values[i] = 0u;
+			}
+		}
+		return true;
+	};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization live;
+	const bool                 ok = IR::MaterializeResources(plan, {.read_specialization_memory = read}, snapshot, live);
+	IR::NormalizeComputeRecipe(plan, live);
+	IR::ResourceSpecialization prepared;
+	prepared.images.resize(2u, {.numeric_class = Prospero::TextureNumericClass::Float,
+	                            .dimension     = Recompiler::Decoder::ImageDimension::Dim2D});
+	IR::NormalizeComputeRecipe(plan, prepared);
+	IR::AddComputeSelectionForms(plan, prepared);
+	const auto layout = [](const IR::ResourceSpecialization& key) {
+		std::vector<std::array<uint32_t, 3>> views;
+		for (const auto& view: key.images)
+			views.push_back({view.indirect_root, view.indirect_mapping_offset, view.indirect_search_iterations});
+		return views;
+	};
+	Check(ok && live.images.size() == 32u && layout(prepared) == layout(live),
+	      "compute selection form: two record-table images get the offsets, keys and views the run time gives them");
+	Check(ok && prepared.images == live.images, "compute selection form: the prepared key is the run-time key");
 }
 
 void GenericSamplerForm() {
@@ -2081,6 +2188,7 @@ int main() {
 	}
 
 	ComputeSelectionForm();
+	ComputeSelectionMatchesRunTime();
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);

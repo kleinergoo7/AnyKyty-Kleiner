@@ -1421,6 +1421,7 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, shape);
 		ShaderRecompiler::IR::ReadStridesAtRunTime(plan, shape);
 		if (selections) ShaderRecompiler::IR::AddComputeSelectionForms(plan, shape);
+		ShaderRecompiler::IR::PadComputeSelections(plan, shape);
 		const bool duplicate = std::ranges::any_of(variants, [&](const ComputeRecipeVariant& existing) {
 			return existing.specialization == shape;
 		});
