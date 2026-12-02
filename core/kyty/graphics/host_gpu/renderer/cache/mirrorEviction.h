@@ -270,6 +270,8 @@ struct MirrorEviction {
 			return std::min(OlderThan(now), m_folds[m_count % YoungFolds]);
 		}
 
+		[[nodiscard]] uint32_t Recent() const noexcept { return m_count == 0 ? 0u : m_folds[(m_count - 1) % YoungFolds]; }
+
 		void NoteFresh(uint64_t bytes) noexcept { m_fresh += bytes; }
 
 		[[nodiscard]] bool Pressured() const noexcept { return m_pressured; }

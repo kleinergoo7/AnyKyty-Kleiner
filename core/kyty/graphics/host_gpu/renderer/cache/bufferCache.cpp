@@ -3684,7 +3684,10 @@ void BufferCache::RelieveGuestMirror() {
 }
 
 uint64_t BufferCache::GiveBackColdBlocks(uint64_t bytes, const char* reason) {
-	const auto cutoff = m_mirror_pacer.Cutoff(m_mirror_pacer.StampAt(SteadyNs()));
+	return GiveBackBlocks(bytes, m_mirror_pacer.Cutoff(m_mirror_pacer.StampAt(SteadyNs())), "cold clean blocks", reason);
+}
+
+uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char* what, const char* reason) {
 	if (cutoff == 0 || bytes == 0) return 0;
 	if (m_tracks_bda_uses && !ProcessUseBuffer(true)) return 0;
 	GuestMirror::Runs victims;
@@ -3703,8 +3706,8 @@ uint64_t BufferCache::GiveBackColdBlocks(uint64_t bytes, const char* reason) {
 	m_guest_mirror_evictions++;
 	m_mirror_given_back += given;
 	::Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-mirror] gave back {:.1f} MiB of cold clean blocks in {} ranges for {} ({:.1f} MiB wanted, {:.1f} MiB given back so far)\n",
-	    static_cast<double>(given) / static_cast<double>(MiB), victims.size(), reason,
+	    "[kyty-mirror] gave back {:.1f} MiB of {} in {} ranges for {} ({:.1f} MiB wanted, {:.1f} MiB given back so far)\n",
+	    static_cast<double>(given) / static_cast<double>(MiB), what, victims.size(), reason,
 	    static_cast<double>(bytes) / static_cast<double>(MiB), static_cast<double>(m_mirror_given_back) / static_cast<double>(MiB)));
 	return given;
 }
@@ -3713,17 +3716,24 @@ void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	if (size < GuestMirror::ChunkBytes || !m_graphics.CanReportMemoryUsage()) return;
 	const auto growth = m_guest_mirror->UnrequestedBytes(vaddr, size);
 	if (growth < GuestMirror::ChunkBytes) return;
-	const auto local = m_graphics.GetLocalMemoryUsage();
-	if (local.budget == 0) return;
+	const auto local   = m_graphics.GetLocalMemoryUsage();
+	const auto ceiling = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
+	if (ceiling == 0) return;
 	const auto wanted = local.usage + growth + MirrorEviction::Margin;
-	if (wanted <= local.budget) return;
-	const auto given = GiveBackColdBlocks(wanted - local.budget, "a large request");
-	if (given == 0) return;
+	if (wanted <= ceiling) return;
+	const auto over  = wanted - ceiling;
+	const auto cold  = GiveBackColdBlocks(over, "a large request");
+	const auto given = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
+	                                                        "clean blocks unused since the frame before", "a large request")
+	                                       : 0);
 	::Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} of {:.1f} MiB: {:.1f} MiB of cold "
-	    "blocks given back first\n",
+	    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} MiB, over the {:.1f} MiB target "
+	    "({:.1f} MiB budget): {:.1f} MiB of cold blocks and {:.1f} MiB of blocks unused since the frame before given back "
+	    "first, {:.1f} MiB still over\n",
 	    static_cast<double>(growth) / static_cast<double>(MiB), vaddr, static_cast<double>(wanted) / static_cast<double>(MiB),
-	    static_cast<double>(local.budget) / static_cast<double>(MiB), static_cast<double>(given) / static_cast<double>(MiB)));
+	    static_cast<double>(ceiling) / static_cast<double>(MiB), static_cast<double>(local.budget) / static_cast<double>(MiB),
+	    static_cast<double>(cold) / static_cast<double>(MiB), static_cast<double>(given - cold) / static_cast<double>(MiB),
+	    static_cast<double>(over - std::min(over, given)) / static_cast<double>(MiB)));
 }
 
 void BufferCache::EvictOldBlocks() {
