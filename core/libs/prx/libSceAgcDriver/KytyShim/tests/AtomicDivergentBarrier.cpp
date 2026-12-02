@@ -393,7 +393,7 @@ struct FenceOrder {
 	uint32_t ordered_device_atomics = 0;
 	uint32_t release_before         = 0;
 	uint32_t acquire_after          = 0;
-	uint32_t acquire_release_fences = 0;
+	uint32_t fenced_atomics         = 0;
 };
 
 FenceOrder InspectFences(const std::vector<uint32_t>& words) {
@@ -409,6 +409,7 @@ FenceOrder InspectFences(const std::vector<uint32_t>& words) {
 	std::vector<Fence>  fences;
 	std::vector<size_t> atomics;
 	FenceOrder          order {};
+	bool                after_atomic = false;
 	const auto          constant = [&](uint32_t id) {
 		const auto it = u32_constants.find(id);
 		return it == u32_constants.end() ? UINT32_MAX : it->second;
@@ -430,6 +431,7 @@ FenceOrder InspectFences(const std::vector<uint32_t>& words) {
 			value_type[word(2)] = word(1);
 		} else if (opcode == spv::OpMemoryBarrier && count == 3) {
 			fences.push_back({at, constant(word(1)), constant(word(2))});
+			order.fenced_atomics += after_atomic ? 1u : 0u;
 		} else if (opcode == spv::OpControlBarrier && count == 4) {
 			fences.push_back({at, constant(word(2)), constant(word(3))});
 		} else if (opcode == spv::OpAtomicIAdd && count == 7) {
@@ -441,15 +443,13 @@ FenceOrder InspectFences(const std::vector<uint32_t>& words) {
 				if (constant(word(5)) == spv::MemorySemanticsMaskNone) atomics.push_back(at);
 			}
 		}
+		after_atomic = opcode == spv::OpAtomicIAdd;
 		at += count;
 	}
 	const auto device_fence = [](const Fence& fence, uint32_t ordering) {
 		return fence.scope == spv::ScopeDevice && (fence.semantics & spv::MemorySemanticsUniformMemoryMask) != 0u &&
 		       (fence.semantics & (ordering | spv::MemorySemanticsAcquireReleaseMask)) != 0u;
 	};
-	for (const auto& fence: fences) {
-		order.acquire_release_fences += (fence.semantics & spv::MemorySemanticsAcquireReleaseMask) != 0u ? 1u : 0u;
-	}
 	for (const auto atomic: atomics) {
 		const bool release = std::ranges::any_of(fences, [&](const Fence& fence) {
 			return fence.at < atomic && device_fence(fence, spv::MemorySemanticsReleaseMask);
@@ -534,9 +534,8 @@ void VerifyCodegen() {
 		        "around a relaxed atomic (atomics=" +
 		            std::to_string(last.device_atomics) + " release=" + std::to_string(last.release_before) +
 		            " acquire=" + std::to_string(last.acquire_after) + ")");
-		Require(last.acquire_release_fences == 0u,
-		        "buffer_atomic_add must not add its own acquire-release fence (fences=" +
-		            std::to_string(last.acquire_release_fences) + ")");
+		Require(last.fenced_atomics == 0u, "buffer_atomic_add must not be followed by a fence of its own (fenced=" +
+		                                       std::to_string(last.fenced_atomics) + ")");
 	}
 }
 
