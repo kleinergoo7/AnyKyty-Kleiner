@@ -42,7 +42,6 @@ std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
 std::atomic<bool> g_reporting{false};
 alignas(16) unsigned char g_alternateStack[64 * 1024];
-bool g_clwbEmulation = true;
 bool g_clwbTrace = false;
 std::atomic<unsigned long long> g_clwbEmulated{0};
 std::atomic<std::uint64_t> g_clwbTraceSeen[128]{};
@@ -194,7 +193,7 @@ void TraceClwb(std::uint64_t rip, std::size_t size, unsigned long long count) {
 }
 
 bool HandleClwb(int signal, void* context) {
-    if (!g_clwbEmulation || signal != SIGILL || context == nullptr) return false;
+    if (signal != SIGILL || context == nullptr) return false;
     const int savedErrno = errno;
     auto* ucontext = static_cast<ucontext_t*>(context);
     const auto rip = static_cast<std::uint64_t>(ucontext->uc_mcontext.gregs[REG_RIP]);
@@ -250,7 +249,7 @@ void Report(int signal, const siginfo_t* info, const ucontext_t* context) {
         std::size_t available = sizeof(bytes);
         while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
         if (const char* name = crash_text::AmdOnlyInstruction(bytes, available)) line.Text("  ").Text(name).Text(" is an AMD-only instruction this CPU lacks: relink with --to-intel, which converts the executable and its modules but not code generated at run time").Write();
-        else if (clwb::InstructionLength(bytes, available) != 0) line.Text("  CLWB is a cache-line write-back instruction this CPU lacks (emulation disabled by APS5_NO_CLWB_EMULATION)").Write();
+        else if (clwb::InstructionLength(bytes, available) != 0) line.Text("  CLWB is a cache-line write-back instruction this CPU lacks").Write();
     }
     if (signal == SIGSEGV && info->si_code == SI_KERNEL && registers[REG_TRAPNO] == 13) {
         std::uint8_t trap[2];
@@ -361,7 +360,6 @@ static_assert(FatalSignals[0] == SIGSEGV && FatalSignals[1] == SIGBUS);
 
 bool Install() {
     static const bool installed = [] {
-        g_clwbEmulation = !IsEnvironmentSet("APS5_NO_CLWB_EMULATION");
         g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
         stack_t alternate{};
         if (sigaltstack(nullptr, &alternate) != 0) {

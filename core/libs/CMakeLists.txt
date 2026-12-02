@@ -1139,11 +1139,6 @@ if(BUILD_TESTING)
             ENVIRONMENT "APS5_TRACE_CLWB=1"
             PASS_REGULAR_EXPRESSION "\\[clwb\\] #1 clwb \\(4 bytes\\)[^~]*\\[clwb\\] #2 clwb \\(10 bytes\\)[^~]*windows_clwb_emulation: ok"
             FAIL_REGULAR_EXPRESSION "FATAL|FAIL")
-        add_test(NAME windows_clwb_emulation_disabled COMMAND windows_clwb_emulation_tests $<TARGET_FILE:libc>)
-        set_tests_properties(windows_clwb_emulation_disabled PROPERTIES TIMEOUT 20
-            ENVIRONMENT "APS5_NO_CLWB_EMULATION=1"
-            PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc000001d[^~]*CLWB is a cache-line write-back instruction this CPU lacks"
-            FAIL_REGULAR_EXPRESSION "windows_clwb_emulation: ok")
     endif()
 
     add_test_executable(guest_kernel_sys_wait_tests tests/GuestKernelSysWait.cpp

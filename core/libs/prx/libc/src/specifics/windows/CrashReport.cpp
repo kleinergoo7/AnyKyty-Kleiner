@@ -195,7 +195,6 @@ void InstallWatch() {
 bool g_sse4aEmulation = true;
 bool g_sse4aTrace = false;
 std::atomic<unsigned long long> g_sse4aEmulated{0};
-bool g_clwbEmulation = true;
 bool g_clwbTrace = false;
 std::atomic<unsigned long long> g_clwbEmulated{0};
 
@@ -383,7 +382,6 @@ bool HandleSse4a(EXCEPTION_POINTERS* info) {
 }
 
 bool HandleClwb(EXCEPTION_POINTERS* info) {
-    if (!g_clwbEmulation) return false;
     const auto* record = info->ExceptionRecord;
     if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) return false;
     auto* context = info->ContextRecord;
@@ -461,9 +459,9 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         const std::size_t available = ReadCode(context->Rip, bytes, sizeof(bytes));
         char hex[3 * sizeof(bytes) + 1] = "";
         for (std::size_t i = 0; i < available; ++i) std::snprintf(hex + 3 * i, sizeof(hex) - 3 * i, "%02x ", bytes[i]);
-        Report("  bytes %s(sse4a emulation %s, %llu emulated so far; clwb emulation %s, %llu emulated so far)\n", hex, g_sse4aEmulation ? "on" : "off", g_sse4aEmulated.load(), g_clwbEmulation ? "on" : "off", g_clwbEmulated.load());
+        Report("  bytes %s(sse4a emulation %s, %llu emulated so far; %llu clwb emulated so far)\n", hex, g_sse4aEmulation ? "on" : "off", g_sse4aEmulated.load(), g_clwbEmulated.load());
         if (const char* name = crash_text::AmdOnlyInstruction(bytes, available)) Report("  %s is an AMD-only instruction this CPU lacks: relink with --to-intel, which converts the executable and its modules but not code generated at run time\n", name);
-        else if (clwb::InstructionLength(bytes, available) != 0) Report("  CLWB is a cache-line write-back instruction this CPU lacks (emulation disabled by APS5_NO_CLWB_EMULATION)\n");
+        else if (clwb::InstructionLength(bytes, available) != 0) Report("  CLWB is a cache-line write-back instruction this CPU lacks\n");
     }
     const bool inPageError = record->ExceptionCode == EXCEPTION_IN_PAGE_ERROR;
     if ((record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || inPageError) && record->NumberParameters >= 2) {
@@ -764,7 +762,6 @@ struct ExitReporter {
 const bool g_crashReportInstalled = [] {
     g_sse4aEmulation = !IsEnvironmentSet("APS5_NO_SSE4A_EMULATION");
     g_sse4aTrace = IsEnvironmentSet("APS5_TRACE_SSE4A");
-    g_clwbEmulation = !IsEnvironmentSet("APS5_NO_CLWB_EMULATION");
     g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
     AddVectoredExceptionHandler(1, ReportCrash);
     std::signal(SIGABRT, AbortSignalHandler);
