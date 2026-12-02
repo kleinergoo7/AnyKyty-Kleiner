@@ -80,8 +80,9 @@ unsigned UsableCpus() {
 	if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask) && process_mask != 0) {
 		return static_cast<unsigned>(std::popcount(static_cast<uintptr_t>(process_mask)));
 	}
-	const auto hw = std::thread::hardware_concurrency();
-	return hw > 0 ? hw : 1u;
+	SYSTEM_INFO info {};
+	GetSystemInfo(&info);
+	return info.dwNumberOfProcessors > 0 ? static_cast<unsigned>(info.dwNumberOfProcessors) : 1u;
 #else
 	cpu_set_t usable;
 	CPU_ZERO(&usable);
