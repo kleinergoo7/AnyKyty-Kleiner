@@ -759,6 +759,83 @@ const char* CheckCapacity(GraphicContext& graphics, uint64_t address) {
 	return nullptr;
 }
 
+const char* CheckStraddle(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t Window = GuestMirror::WindowSize;
+	const auto saved_size = graphics.mirror_size;
+	graphics.mirror_size = 36 * Window;
+	RenderContext renderer(graphics);
+	graphics.mirror_size = saved_size;
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block    = mirror->BlockSize();
+	const auto slots    = mirror->Size() / Window;
+	const auto boundary = address + 3 * block;
+	const auto occupant = boundary + slots * Window;
+	if ((boundary - mirror->Base()) % Window != 0 || (boundary - mirror->Base()) / Window % slots < 2 || GuestBytes < 6 * block) {
+		return "the straddle fixture needs a window boundary three blocks into the guest backing, away from the first slots";
+	}
+	struct Release {
+		RenderContext&    renderer;
+		CommandScheduler& scheduler;
+		uint64_t          address;
+		uint64_t          occupant;
+		uint64_t          block;
+		~Release() {
+			Finish(scheduler);
+			renderer.UnmapMemory(address, GuestBytes);
+			renderer.CancelMemoryAdmission(occupant, block);
+			Finish(scheduler);
+		}
+	} release {renderer, scheduler, address, occupant, block};
+	if (!renderer.AdmitMemory(occupant, block) || !renderer.MapMemory(address, 2 * block) ||
+	    !renderer.MapMemory(boundary + block, address + GuestBytes - boundary - block)) {
+		return "could not register the straddle fixture";
+	}
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t index = 0; index < GuestBytes / sizeof(uint32_t); index++) guest[index] = Pattern(index);
+	const auto lower_slot = mirror->Offset(boundary - 1) / Window;
+	const auto upper_slot = mirror->Offset(boundary) / Window;
+	if (mirror->Offset(occupant) / Window != lower_slot + 1 || upper_slot == lower_slot + 1) {
+		return "the fixture did not put the two windows of the boundary on non-adjacent slots";
+	}
+	const auto first = [&](uint64_t at) { return (at - address) / sizeof(uint32_t); };
+	const auto read  = [&](uint64_t at, uint64_t bytes) {
+		AddressReader reader(graphics, scheduler, bytes);
+		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), bytes);
+		Finish(scheduler);
+		return ReadsPattern(reader.Words(bytes), first(at));
+	};
+	static_cast<void>(buffers.ObtainRange(address, block, false));
+	Finish(scheduler);
+	if (!read(address, block)) return "the lower window does not read its guest bytes before the straddle";
+
+	const auto [range, offset] = buffers.ObtainRange(boundary - block, 3 * block, false);
+	Finish(scheduler);
+	if (range->Handle() != mirror->Handle() || offset != mirror->Offset(boundary - block)) return "the straddling range is not served from the mirror";
+	if (mirror->Offset(boundary + 2 * block - 1) - mirror->Offset(boundary - block) != 3 * block - 1) {
+		return "the straddling range is not contiguous in the mirror";
+	}
+	if (mirror->Offset(boundary - 1) / Window != lower_slot) return "the window used by the GPU moved";
+	if (!read(boundary - block, block) || !read(boundary + block, block)) return "the straddling range does not read its guest bytes";
+	AddressReader whole(graphics, scheduler, 3 * block);
+	whole.Record(scheduler, range->BufferDeviceAddress() + offset, 3 * block);
+	Finish(scheduler);
+	if (!ReadsPattern(whole.Words(3 * block), first(boundary - block))) {
+		return "one read through the straddling binding does not see the bytes of both windows";
+	}
+	if (!read(address, block)) return "the lower window lost its bytes";
+	const auto moved = mirror->Offset(occupant);
+	if (moved == UINT64_MAX || moved / Window == lower_slot + 1 || mirror->Address(moved) != occupant) {
+		return "the occupant window did not move to another slot of its own";
+	}
+	return nullptr;
+}
+
 const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 	constexpr uint64_t GiB = GuestMirror::GiB;
 	constexpr auto     Aged = std::chrono::milliseconds(MirrorEviction::YoungMs + 300);
@@ -2174,6 +2251,7 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckStarvation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckLargeRequest(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckReach(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckStraddle(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDispatch(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDisabledRayTracingPreparation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);

@@ -481,11 +481,44 @@ void GuestMirror::FreeWindow(uint64_t address) {
 	if (m_windows && address >= m_base) m_windows->Free(address - m_base);
 }
 
-bool GuestMirror::MapWindows(uint64_t address, uint64_t size) {
+bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 	if (!Holds(address, size)) return false;
-	if (!m_windows || m_windows->Map(address - m_base, size)) return true;
-	::Log::WriteToConsoleAndLog(fmt::format("[kyty-mirror] refused guest range {:#x}+{:#x}: no contiguous space in {}\n",
-	                                       address, size, Gib(m_size)));
+	if (!m_windows) return true;
+	constexpr auto bits  = MirrorWindowTable::WindowBits;
+	const auto     first = (address - m_base) >> bits;
+	const auto     last  = (address - m_base + size - 1) >> bits;
+	std::vector<MirrorWindowTable::Move> moves;
+	if (m_windows->Map(address - m_base, size, pin, &moves)) {
+		for (const auto& move: moves) {
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] guest range {:#x}+{:#x}: window {:#x} (no GPU use yet) moved from slot {:#x} to slot {:#x} {}\n", address,
+			    size, m_base + (uint64_t {move.window} << bits), move.from, move.to,
+			    move.window >= first && move.window <= last ? "to sit next to the other windows of the range"
+			                                                 : "to free a slot the range needs"));
+		}
+		return true;
+	}
+	const auto use = [&](uint64_t window) {
+		return m_windows->Pinned(window << bits) ? "GPU work" : "no GPU use yet";
+	};
+	const auto owner = [&](uint64_t slot) {
+		const auto guest = m_windows->GuestOffset(slot << bits);
+		if (guest == UINT64_MAX) return std::string("nothing");
+		return fmt::format("window {:#x} ({})", m_base + (guest & ~(WindowSize - 1)), use(guest >> bits));
+	};
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-mirror] refused guest range {:#x}+{:#x}: no run of adjacent free or movable slots of the {} mirror can hold its {} "
+	    "windows; windows with GPU work keep their slots\n",
+	    address, size, Gib(m_size), last - first + 1));
+	const auto slots = m_size >> bits;
+	for (auto window = first == 0 ? 0 : first - 1; window <= last + 1 && window <= first + 10 && (window << bits) < m_guest_span;
+	     window++) {
+		const auto offset = m_windows->Offset(window << bits);
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-mirror]   window {:#x}: {}; home slot {:#x} held by {}; next slot held by {}\n", m_base + (window << bits),
+		    offset == UINT64_MAX ? std::string("no slot") : fmt::format("slot {:#x} ({})", offset >> bits, use(window)),
+		    window % slots, owner(window % slots), offset == UINT64_MAX ? std::string("-") : owner((offset >> bits) + 1)));
+	}
 	return false;
 }
 
