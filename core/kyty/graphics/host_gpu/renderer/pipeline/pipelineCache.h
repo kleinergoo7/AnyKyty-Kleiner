@@ -953,8 +953,9 @@ private:
 		GraphicsPipelineKey                key {};
 		std::array<const ShaderModule*, 4> stages {};
 		const ShaderModule*                module  = nullptr;
-		bool                               awaited = false;
-		bool                               library = false;
+		bool                               awaited       = false;
+		bool                               library       = false;
+		bool                               pre_rehydrate = false;
 	};
 	std::deque<AsyncPipelineJob> m_restore_jobs;
 	std::vector<GraphicsPipelineKey> m_stage_raster_keys;
@@ -991,7 +992,14 @@ private:
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash>           m_async_released_graphics;
 	std::unordered_set<uint64_t>                                               m_released_compute;
 	std::unordered_map<uint64_t, const ShaderModule*>                          m_released_compute_modules;
-	size_t                                                                     m_pre_rehydrated = 0;
+	bool                                                                       m_pre_rehydrate_started = false;
+	bool                                                                       m_pre_rehydrate_logged = false;
+	size_t                                                                     m_pre_rehydrate_in_flight = 0;
+	std::chrono::steady_clock::time_point                                      m_pre_rehydrate_start {};
+	uint64_t                                                                   m_pre_rehydrate_ram_before = 0;
+	uint64_t                                                                   m_pre_rehydrate_rss_before = 0;
+	uint64_t                                                                   m_pre_rehydrated_graphics = 0;
+	uint64_t                                                                   m_pre_rehydrated_compute = 0;
 	std::unordered_set<uint64_t>                                               m_rehydrating_compute;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash>           m_cached_ready_graphics;
 	std::unordered_set<uint64_t>                                               m_cached_ready_compute;
@@ -1003,8 +1011,10 @@ private:
 	size_t             ReleaseCachedReadyPipelines();
 	void               RehydrateReleasedComputeAhead(std::span<const ShaderModule* const> modules);
 	void               RehydrateReleasedGraphicsAhead(uint64_t stage_module_id);
-	size_t             QueueReleasedGraphicsRehydrates(uint64_t stage_module_id, size_t limit);
+	size_t             QueueReleasedGraphicsRehydrates(uint64_t stage_module_id, size_t limit, bool pre_rehydrate = false);
+	[[nodiscard]] uint32_t GraphicsUseRank(const std::array<const ShaderModule*, 4>& stages) const;
 	void               PreRehydrateWarmPipelines(bool has_headroom);
+	void               LogPreRehydrateSummary(bool partial);
 #endif
 	std::unordered_set<uint64_t>                                               m_async_asked_compute;
 	std::mutex                                                       m_async_mutex;
@@ -1280,7 +1290,10 @@ private:
 	bool WantManifestCompute(uint64_t module_id);
 	std::optional<bool> TakeQueuedManifestCompute(uint64_t module_id);
 	void CompleteQueuedManifestCompute(bool counted, bool compiled);
-	[[nodiscard]] bool ManifestStartupLoading() const;
+	[[nodiscard]] bool     ManifestStartupLoading() const;
+	[[nodiscard]] bool     ManifestStartupIdle() const;
+	[[nodiscard]] uint64_t ManifestCommittedBytes() const;
+	[[nodiscard]] bool     ManifestMemoryBlocked() const;
 	bool LoadStartupComputeNow(const ShaderModule& module);
 	void NoteStartupFirstUseLoad();
 	std::pair<uint32_t, uint32_t> AddManifestRecords(PipelineManifest& loaded);

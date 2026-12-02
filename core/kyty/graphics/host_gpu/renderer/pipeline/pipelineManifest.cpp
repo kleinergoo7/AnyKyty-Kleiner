@@ -1393,6 +1393,27 @@ bool PipelineCache::ManifestStartupLoading() const {
 	return m_manifest->startup;
 }
 
+bool PipelineCache::ManifestStartupIdle() const {
+	if (!m_manifest_warm) return true;
+	if (m_manifest == nullptr) return false;
+	std::scoped_lock lock(m_manifest->mutex);
+	return !m_manifest->startup && !m_manifest->startup_result.empty() && m_manifest->running == 0 &&
+	       m_manifest->module_jobs.empty() && m_manifest->pipeline_jobs.empty() &&
+	       m_manifest->large_compute.empty() && m_restore_jobs.empty() && m_manifest->compile_queue.Empty();
+}
+
+uint64_t PipelineCache::ManifestCommittedBytes() const {
+	if (m_manifest == nullptr) return 0u;
+	std::scoped_lock lock(m_manifest->mutex);
+	return m_manifest->admission.Committed();
+}
+
+bool PipelineCache::ManifestMemoryBlocked() const {
+	if (m_manifest == nullptr) return false;
+	std::scoped_lock lock(m_manifest->mutex);
+	return m_manifest->memory_blocked;
+}
+
 bool PipelineCache::LoadStartupComputeNow(const ShaderModule& module) {
 	if (m_graphics.precache_rebuild_vulkan || m_manifest == nullptr || !m_manifest_warm ||
 	    !m_compile_compute_pipelines || !HasShaderModule(module)) return false;
