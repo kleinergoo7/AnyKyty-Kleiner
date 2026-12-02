@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <string>
 #include <tuple>
@@ -2739,37 +2740,46 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	m_rebind_stats.pending += m_pending.size();
 	cost.pending += m_pending.size();
 	const auto stamp = m_pending.empty() ? 0u : ReadStamp(std::chrono::steady_clock::now());
-	for (const auto index: m_pending) {
-		if (m_elements[index].freed) continue;
-		if (!m_parking.empty() && m_parking.erase(m_elements[index].key) != 0u) {
-			auto& element  = m_elements[index];
-			element.parked = true;
-			m_writes.push_back({index, {nullptr, nullptr, vk::ImageLayout::eGeneral}});
-			if (element.table) Hash(index);
-			continue;
-		}
-		const auto mappings = m_context.MappingEpoch();
-		const auto backing = LibKernel::Memory::BackingEpoch();
-		auto binding = resolve(m_elements[index]);
+	struct Bound {
+		uint32_t       index    = 0;
+		uint64_t       mappings = 0;
+		uint64_t       backing  = 0;
+		TextureBinding binding;
+	};
+	std::vector<Bound>   bound;
+	std::vector<ImageId> refresh;
+	const auto pin = [&](uint32_t index, TextureBinding& binding) {
 		auto& element = m_elements[index];
+		auto& image   = textures.GetImage(binding.image_id);
+		if (element.image != binding.image_id || element.serial != image.serial) {
+			UnpinImage(index);
+			m_by_serial[image.serial].push_back(index);
+			image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
+		}
+		element.image  = binding.image_id;
+		element.serial = image.serial;
+		element.since  = stamp;
+		binding.layout = image.ReadLayout();
+	};
+	const auto finish = [&](uint32_t index, TextureBinding& binding, uint64_t mappings, uint64_t backing) {
+		auto& image        = textures.GetImage(binding.image_id);
+		binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
+		if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+			m_dcc_active.push_back({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing),
+			                        binding.desc, 0, image.uploads, textures.ColorClearEpoch(), m_frame});
+		}
+		m_away.emplace_back(image.serial, binding.image_id);
+		m_writes.push_back({index, {nullptr, binding.image_view,
+		                            binding.image_view ? binding.layout : vk::ImageLayout::eGeneral}});
+		if (m_elements[index].table) Hash(index);
+	};
+	const auto place = [&](uint32_t index, TextureBinding binding, uint64_t mappings,
+	                       uint64_t backing) -> std::optional<TextureBinding> {
 		if (binding.image_id) {
-			auto& image = textures.GetImage(binding.image_id);
-			if (element.image != binding.image_id || element.serial != image.serial) {
-				UnpinImage(index);
-				m_by_serial[image.serial].push_back(index);
-				image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
-			}
-			element.image      = binding.image_id;
-			element.serial     = image.serial;
-			element.since      = stamp;
-			binding.layout     = image.ReadLayout();
-			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
-			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
-				m_dcc_active.push_back({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing),
-				                        binding.desc, 0, image.uploads, textures.ColorClearEpoch(), m_frame});
-			}
-			m_away.emplace_back(image.serial, binding.image_id);
-		} else if (binding.declined) {
+			pin(index, binding);
+			return binding;
+		}
+		if (binding.declined) {
 			m_declined.push_back(index);
 		} else if (!binding.desc.info.data.Empty()) {
 			const auto push_img = textures.ImageSetEpoch();
@@ -2791,9 +2801,39 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				m_held_has_unsoled = true;
 			}
 		}
-		m_writes.push_back({index, {nullptr, binding.image_view,
-		                             binding.image_view ? binding.layout : vk::ImageLayout::eGeneral}});
-		if (element.table) Hash(index);
+		m_writes.push_back({index, {nullptr, nullptr, vk::ImageLayout::eGeneral}});
+		if (m_elements[index].table) Hash(index);
+		return std::nullopt;
+	};
+	for (const auto index: m_pending) {
+		if (m_elements[index].freed) continue;
+		if (!m_parking.empty() && m_parking.erase(m_elements[index].key) != 0u) {
+			auto& element  = m_elements[index];
+			element.parked = true;
+			m_writes.push_back({index, {nullptr, nullptr, vk::ImageLayout::eGeneral}});
+			if (element.table) Hash(index);
+			continue;
+		}
+		const auto mappings = m_context.MappingEpoch();
+		const auto backing  = LibKernel::Memory::BackingEpoch();
+		if (auto binding = place(index, resolve(m_elements[index]), mappings, backing)) {
+			refresh.push_back(binding->image_id);
+			bound.push_back({index, mappings, backing, std::move(*binding)});
+		}
+	}
+	textures.RefreshImages(refresh);
+	for (auto& item: bound) {
+		const auto* image = textures.m_slot_images.try_get(item.binding.image_id);
+		if (image != nullptr && image->serial == item.binding.image_serial &&
+		    m_elements[item.index].image == item.binding.image_id) {
+			finish(item.index, item.binding, item.mappings, item.backing);
+			continue;
+		}
+		const auto mappings = m_context.MappingEpoch();
+		const auto backing  = LibKernel::Memory::BackingEpoch();
+		if (auto binding = place(item.index, resolve(m_elements[item.index]), mappings, backing)) {
+			finish(item.index, *binding, mappings, backing);
+		}
 	}
 	m_pending.clear();
 	m_parking.clear();
