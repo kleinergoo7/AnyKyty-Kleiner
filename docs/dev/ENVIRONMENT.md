@@ -172,7 +172,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
 | `ANYPS5_DATE_FORMAT` | string | `core/libs/prx/libSceSystemService/DateTimeLocale.hpp` | 1 | console date format returned by sceSystemServiceParamGetInt parameter 2: 0 year, month, day; 1 day, month, year (the default); 2 month, day, year; `auto` (any letter case) maps the host's short date pattern once per process and falls back to 1 with one stderr line; any other value throws |
-| `ANYPS5_LANGUAGE` | integer | `core/libs/prx/libSceSystemService/SystemService.hpp` | 1 | console language number from 0 to 30 returned by sceSystemServiceParamGetInt, defaulting to English US; `auto` (any letter case) maps the host's locale to a console language once per process and falls back to English US with one stderr line; any other value throws |
+| `ANYPS5_LANGUAGE` | integer | `core/libs/prx/libSceSystemService/SystemService.hpp` | auto | console language number from 0 to 30 returned by sceSystemServiceParamGetInt; unset, empty or `auto` (any letter case) maps the host's locale to a console language once per process and falls back to English US with one stderr line; any other value throws |
 | `ANYPS5_NOTICE_SKIP_PERSIST` | string | `core/libs/prx/libSceSystemService/NoticeScreenSkipStore.hpp` | 1 | `1`, empty or unset keeps the notice screen skip flag a title raises with `sceSystemServiceSetNoticeScreenSkipFlag` from one launch to the next, in `anyps5-notice-skip/<title ID>` in the directory the title runs from (a file holding `1`, written when the flag is raised; delete it to lower the flag), so the title's next `sceSystemServiceGetNoticeScreenSkipFlag` reports it raised from the start, as the console does for a title that raised it; `0` keeps it only for the running process, always lowered at launch, and reads and writes no file; any other value throws. A record that cannot be written leaves the flag raised for the running process and prints one stderr line |
 | `ANYPS5_OPEN_URLS` | string | `core/libs/prx/libSceSystemService/HostUrlPolicy.hpp` |  | `never`, `ask` or `always`: whether `sceSystemServiceLaunchWebBrowser` opens a valid http or https address in the host's default browser; unset, empty and `never` keep the call failing, `ask` shows the address in a confirmation box first, `always` opens it without asking; any other value throws |
 | `ANYPS5_TIME_FORMAT` | string | `core/libs/prx/libSceSystemService/DateTimeLocale.hpp` | 1 | console time format returned by sceSystemServiceParamGetInt parameter 3: 0 for 12-hour, 1 for 24-hour (the default); `auto` (any letter case) maps the host's time pattern once per process and falls back to 1 with one stderr line; any other value throws |
@@ -182,6 +182,12 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
 | `APS5_USB_STORAGE_PASSTHROUGH` | presence | `core/libs/prx/libSceUsbStorage/src/HostVolumes.cpp` |  | passes the FAT and exFAT volumes the host mounted from USB mass-storage devices through to the guest, read-only where the host mounted them read-only; unset, no host volume is scanned and the guest sees no USB storage device |
+
+### libSceUserService
+
+| Name | Kind | Source | Default | Description |
+|------|------|--------|---------|-------------|
+| `ANYPS5_SUBTITLES` | string | `core/libs/prx/libSceUserService/Export.cpp` | on | the player's subtitles game preset returned by sceUserServiceGetGamePresets: `on`, unset or empty reports 2 (show subtitles), `off` reports 1 (hide them), in any letter case; any other value throws |
 
 ### libSceVideoOut
 
