@@ -2070,11 +2070,14 @@ const char* CheckManyImports(GraphicContext& graphics) {
 }
 }
 
-extern "C" int RunKytyMirrorWindowsTest() {
+extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	Common::InitializeThreads();
 	Config::Initialize();
 	Config::Load(Config::ConfigOptions {});
 	KytyShimTests::TestVulkanDevice gpu;
+#ifdef __linux__
+	gpu.host_pointer_import = !sparse_import_only;
+#endif
 	auto&                           graphics = gpu.graphics;
 	if (const auto* unavailable = gpu.Initialize(false, true)) {
 		std::printf("%s: skipped, %s\n", Name, unavailable);
@@ -2083,6 +2086,18 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	if (!graphics.CreateAllocator()) {
 		std::fprintf(stderr, "%s: FAILED: could not create the allocator\n", Name);
 		return 1;
+	}
+	if (sparse_import_only) {
+		if (const auto* failure = CheckSparseImport(graphics)) {
+			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+			return 1;
+		}
+		if (!g_unchecked.empty()) {
+			std::printf("%s: skipped, %s\n", Name, g_unchecked.c_str());
+			return 77;
+		}
+		std::printf("%s: sparse import ok\n", Name);
+		return 0;
 	}
 #ifdef _WIN32
 	const auto* mode_value = std::getenv("ANYPS5_WINDOWS_SPARSE_DIRECT_SHADOW");

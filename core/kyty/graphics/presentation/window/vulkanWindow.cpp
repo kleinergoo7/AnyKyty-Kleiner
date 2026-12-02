@@ -516,6 +516,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		graphics.host_pointer_alignment =
 		    host_properties.get<vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>().minImportedHostPointerAlignment;
 	}
+#ifdef __linux__
+	if (const char* value = std::getenv("KYTY_HOST_IMPORT_DMA_BUF"); value != nullptr && std::string_view(value) == "1" &&
+	    HasExtension(available_extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+	    HasExtension(available_extensions, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
+		add(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+		graphics.external_memory_dma_buf_enabled = add(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+	}
+#endif
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence {};
 	if (HasExtension(available_extensions, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {
