@@ -14,16 +14,21 @@ def footer():
     return trailer
 
 
-def create_compute_shader():
-    registers = [(0x207, 8), (0x208, 4), (0x209, 1), (0x212, 0), (0x213, 0), (0x20C, 0), (0x20D, 0)]
+def create_compute_shader(code=(0xBF810000, 0, 0, 0), user_sgprs=0, stage=0):
+    registers = [(0x207, 8), (0x208, 4), (0x209, 1), (0x212, 0), (0x213, user_sgprs << 1), (0x20C, 0), (0x20D, 0)]
+    if stage:
+        registers = []
     header = bytearray(96 + len(registers) * 8 + 20)
     struct.pack_into('<2I', header, 0, 0x34333231, 24)
     struct.pack_into('<2q', header, 32, 96 - 32, 96 + len(registers) * 8 - 40)
-    struct.pack_into('<2I', header, 64, len(header), 16 + len(footer()))
+    struct.pack_into('<2I', header, 64, len(header), 4 * len(code) + len(footer()))
+    header[90] = stage
     header[92] = len(registers)
     for index, register in enumerate(registers):
         struct.pack_into('<2I', header, 96 + index * 8, *register)
-    return bytes(header + struct.pack('<4I', 0xBF810000, 0, 0, 0) + footer())
+    trailer = footer()
+    struct.pack_into('<I', trailer, 20, 4 * len(code))
+    return bytes(header + struct.pack(f'<{len(code)}I', *code) + trailer)
 
 
 def create_archive(shader):
@@ -104,6 +109,55 @@ def run(binary, source):
         assert (output / 'creation-records.bin').read_bytes() == shader
         program_recipes(binary, wrapper, work, assets, shader)
         parallel_ranges(binary, wrapper, work, shader)
+        call_recipes(binary, wrapper, work)
+
+
+CODE_END = 0xBF9F0000
+CALLER = (0xBE8E0308, 0xBE8F0309, 0xBE8E210E, 0xBE8E030A, 0xBE8F030B, 0xBE8E210E, 0xBF810000, CODE_END)
+LEAVES = ((0x4A020285, 0xBEFD210E, CODE_END, CODE_END), (0x4A020301, 0x4A020287, 0xBE80200E, CODE_END),
+          (0x4A020289, 0xBE802006, CODE_END, CODE_END))
+
+
+def prepare_calls(binary, wrapper, assets, output):
+    subprocess.run([sys.executable, wrapper, '--binary', binary, 'inventory', assets, output, '--program-recipes'],
+                   check=True)
+    marker, *rows = (output / 'compute-recipes.txt').read_text().splitlines()
+    assert marker == 'kyty compute recipes 2' and len(rows) == 1, rows
+    prepared = subprocess.run([sys.executable, wrapper, '--binary', binary, 'prepare', output / 'shaders.code',
+                               output / 'compute-recipes.txt'], capture_output=True, text=True)
+    lines = prepared.stdout.splitlines()
+    assert lines, prepared.stderr
+    return rows[0].split()[0], prepared, lines, Path(lines[0])
+
+
+def call_recipes(binary, wrapper, work):
+    alone = work / 'caller-alone'
+    alone.mkdir()
+    caller = create_compute_shader(CALLER, user_sgprs=12)
+    (alone / 'caller.bin').write_bytes(caller)
+    digest, prepared, lines, root = prepare_calls(binary, wrapper, alone, work / 'caller-alone-inventory')
+    try:
+        assert prepared.returncode == 1 and lines[-1] == '0 modules, recipe status {65: 1}', prepared.stdout + prepared.stderr
+        assert 'Compute recipe refused: calls:user-data-target' in (root / f'{digest}-0' / 'translate.log').read_text()
+        assert not (root / 'functions.bin').exists()
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+    linked = work / 'caller-leaves'
+    linked.mkdir()
+    (linked / 'caller.bin').write_bytes(caller + b''.join(create_compute_shader(leaf, stage=8) for leaf in LEAVES))
+    digest, prepared, lines, root = prepare_calls(binary, wrapper, linked, work / 'caller-leaves-inventory')
+    try:
+        assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+        assert (root / 'results.tsv').read_text().splitlines() == [f'{digest}\t0\t0']
+        assert len((root / 'functions.bin').read_bytes()) == sum(4 + 4 * len(leaf) for leaf in LEAVES)
+        marker, *modules = (root / '_PipelineCache' / 'shaders.compute.kpm').read_text().splitlines()
+        assert all(f' cs code={digest} ' in module and ' fn=' in module for module in modules), modules
+        codes = {module.split(' fn=')[1].split()[0] for module in modules}
+        words = [''.join(f'{word:08x}' for word in leaf[:end]) for leaf, end in zip(LEAVES, (2, 3))]
+        assert codes == {first + second for first in words for second in words}, codes
+        assert lines[-1] == f'{len(modules)} modules, recipe status {{0: 1}}', lines
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def parallel_ranges(binary, wrapper, work, shader):

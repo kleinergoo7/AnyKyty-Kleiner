@@ -177,6 +177,36 @@ const char* DecodeLeaf(Read&& read, std::vector<Decoder::Instruction>& function)
 	}
 }
 
+const char* LeafFits(const ShaderSource& source, const ShaderSource::Call& site,
+                     std::span<const Decoder::Instruction> function) {
+	const auto& call = source.decoded.instructions[site.instruction];
+	const uint32_t function_size = function.back().pc + function.back().word_count * sizeof(uint32_t);
+	for (const auto& inst: function) {
+		if (CFG::MayWriteScalarRegister(inst, call.dst.reg, source.wave_size) ||
+		    CFG::MayWriteScalarRegister(inst, call.dst.reg + 1u, source.wave_size))
+			return "leaf code writes its return address";
+		for (uint32_t code = 0; code < site.preserved_registers.size(); ++code) {
+			if (site.preserved_registers[code] && CFG::MayWriteScalarRegister(inst, code, source.wave_size))
+				return "leaf code clobbers a scalar target dependency";
+		}
+		if (inst.opcode == Decoder::Opcode::S_SETPC_B64) {
+			if (inst.src0.kind != Decoder::OperandKind::Sgpr || inst.src0.reg != call.dst.reg)
+				return "leaf code returns through another register";
+		} else if (Decoder::IsDirectBranch(inst.opcode) && inst.branch_target >= function_size) {
+			return "leaf code branches outside itself";
+		}
+	}
+	return nullptr;
+}
+
+const char* DecodeLeafWords(std::span<const uint32_t> code, std::vector<Decoder::Instruction>& function) {
+	return DecodeLeaf([&](uint32_t index, std::span<uint32_t> words) {
+		if (index > code.size() || words.size() > code.size() - index) return false;
+		std::copy_n(code.begin() + index, words.size(), words.begin());
+		return true;
+	}, function);
+}
+
 template <typename Leaf>
 const char* LinkCalls(ShaderSource& source, uint32_t& failed_pc, Leaf&& leaf) {
 	ShaderSource::Linked linked {.code = source.code, .decoded = source.decoded};
@@ -192,23 +222,13 @@ const char* LinkCalls(ShaderSource& source, uint32_t& failed_pc, Leaf&& leaf) {
 		const uint32_t function_size = function.back().pc + function.back().word_count * sizeof(uint32_t);
 		if (function_pc > UINT32_MAX - function_size) return "linked code is too long";
 		const auto function_offset = static_cast<uint32_t>(linked.code.size());
+		if (const char* misfit = LeafFits(source, site, function)) return misfit;
 		for (auto inst: function) {
-			if (CFG::MayWriteScalarRegister(inst, call.dst.reg, source.wave_size) ||
-			    CFG::MayWriteScalarRegister(inst, call.dst.reg + 1u, source.wave_size))
-				return "leaf code writes its return address";
-			for (uint32_t code = 0; code < site.preserved_registers.size(); ++code) {
-				if (site.preserved_registers[code] &&
-				    CFG::MayWriteScalarRegister(inst, code, source.wave_size))
-					return "leaf code clobbers a scalar target dependency";
-			}
 			linked.code.insert(linked.code.end(), inst.raw, inst.raw + inst.word_count);
 			if (inst.opcode == Decoder::Opcode::S_SETPC_B64) {
-				if (inst.src0.kind != Decoder::OperandKind::Sgpr || inst.src0.reg != call.dst.reg)
-					return "leaf code returns through another register";
 				inst.opcode = Decoder::Opcode::S_BRANCH;
 				inst.branch_target = call.pc + call.word_count * sizeof(uint32_t);
 			} else if (Decoder::IsDirectBranch(inst.opcode)) {
-				if (inst.branch_target >= function_size) return "leaf code branches outside itself";
 				inst.branch_target += function_pc;
 			}
 			inst.pc += function_pc;
@@ -339,13 +359,7 @@ bool LinkShaderSource(ShaderSource& source, std::span<const uint32_t> function_c
 	uint32_t failed_pc = 0;
 	const auto revision = source.revision;
 	const char* failure = LinkCalls(source, failed_pc, [&](size_t, std::vector<Decoder::Instruction>& function) -> const char* {
-		const auto leaf = function_code.subspan(offset);
-		const char* unread = DecodeLeaf([&](uint32_t index, std::span<uint32_t> words) {
-			if (index > leaf.size() || words.size() > leaf.size() - index) return false;
-			std::copy_n(leaf.begin() + index, words.size(), words.begin());
-			return true;
-		}, function);
-		if (unread != nullptr) return unread;
+		if (const char* unread = DecodeLeafWords(function_code.subspan(offset), function)) return unread;
 		offset += function.back().pc / sizeof(uint32_t) + function.back().word_count;
 		return nullptr;
 	});
@@ -354,6 +368,72 @@ bool LinkShaderSource(ShaderSource& source, std::span<const uint32_t> function_c
 		source.revision = revision;
 		return false;
 	}
+	return true;
+}
+
+uint32_t LeafFunctionWords(std::span<const uint32_t> code) {
+	std::vector<Decoder::Instruction> function;
+	if (DecodeLeafWords(code, function) != nullptr) return 0;
+	return function.back().pc / sizeof(uint32_t) + function.back().word_count;
+}
+
+bool CallFunctionCodes(ShaderSource& source, std::span<const std::span<const uint32_t>> leaves, size_t limit,
+                       std::vector<std::vector<uint32_t>>& codes) {
+	codes.clear();
+	if (source.calls.empty() || source.expand_calls || source.unsupported_call_pc != UINT32_MAX ||
+	    source.decoded.instructions.empty() ||
+	    source.decoded.instructions.back().opcode != Decoder::Opcode::S_ENDPGM) return true;
+	std::vector<std::vector<Decoder::Instruction>> decoded(leaves.size());
+	std::vector<std::span<const uint32_t>>         bodies(leaves.size());
+	for (size_t i = 0; i < leaves.size(); ++i) {
+		if (DecodeLeafWords(leaves[i], decoded[i]) != nullptr) continue;
+		const auto& last = decoded[i].back();
+		const auto  body = leaves[i].first(last.pc / sizeof(uint32_t) + last.word_count);
+		if (std::ranges::none_of(std::span(bodies).first(i), [&](auto known) { return std::ranges::equal(known, body); }))
+			bodies[i] = body;
+	}
+	std::vector<size_t> slot(source.calls.size());
+	std::vector<size_t> owners;
+	for (size_t site = 0; site < source.calls.size(); ++site) {
+		const auto& target = source.calls[site].target;
+		const auto  same   = std::ranges::find_if(owners, [&](size_t owner) {
+			const auto& other = source.calls[owner].target;
+			return IR::EquivalentValue(source.call_targets, target[0], other[0]) &&
+			       IR::EquivalentValue(source.call_targets, target[1], other[1]);
+		});
+		slot[site] = static_cast<size_t>(same - owners.begin());
+		if (same == owners.end()) owners.push_back(site);
+	}
+	std::vector<std::vector<size_t>> allowed(owners.size());
+	size_t                           combinations = 1;
+	for (size_t s = 0; s < owners.size(); ++s) {
+		for (size_t i = 0; i < leaves.size(); ++i) {
+			if (bodies[i].empty()) continue;
+			bool fits = true;
+			for (size_t site = 0; site < source.calls.size() && fits; ++site) {
+				fits = slot[site] != s || LeafFits(source, source.calls[site], decoded[i]) == nullptr;
+			}
+			if (fits) allowed[s].push_back(i);
+		}
+		if (allowed[s].empty()) return true;
+		if (allowed[s].size() > limit / combinations) return false;
+		combinations *= allowed[s].size();
+	}
+	auto                kept     = std::move(source.linked);
+	const auto          revision = source.revision;
+	std::vector<size_t> choice(owners.size());
+	for (size_t s = 0; s < choice.size();) {
+		std::vector<uint32_t> code;
+		for (size_t site = 0; site < source.calls.size(); ++site) {
+			const auto body = bodies[allowed[slot[site]][choice[slot[site]]]];
+			code.insert(code.end(), body.begin(), body.end());
+		}
+		if (LinkShaderSource(source, code)) codes.push_back(std::move(code));
+		source.linked.reset();
+		source.revision = revision;
+		for (s = 0; s < choice.size() && ++choice[s] == allowed[s].size(); ++s) choice[s] = 0;
+	}
+	source.linked = std::move(kept);
 	return true;
 }
 

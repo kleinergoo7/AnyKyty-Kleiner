@@ -127,6 +127,9 @@ bool                             NoteRayTracingProgram(RayTracingProgramKind kin
 	                                           const CompileOptions& options);
 const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtRuntime& runtime);
 [[nodiscard]] bool LinkShaderSource(ShaderSource& source, std::span<const uint32_t> function_code);
+[[nodiscard]] uint32_t LeafFunctionWords(std::span<const uint32_t> code);
+[[nodiscard]] bool CallFunctionCodes(ShaderSource& source, std::span<const std::span<const uint32_t>> leaves,
+                                     size_t limit, std::vector<std::vector<uint32_t>>& codes);
 [[nodiscard]] TranslateResult TranslateProgram(const Decoder::Program& decoded,
 	                                           const CompileOptions& options);
 

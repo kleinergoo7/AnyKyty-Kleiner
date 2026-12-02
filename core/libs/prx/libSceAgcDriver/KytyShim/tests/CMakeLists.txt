@@ -969,6 +969,9 @@ set_tests_properties(kyty_shim_compute_execution PROPERTIES TIMEOUT 20 SKIP_RETU
 add_test(NAME kyty_shim_compute_dispatch_modes COMMAND kyty_shim_compute_execution_tests dispatch-modes)
 set_tests_properties(kyty_shim_compute_dispatch_modes PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_compute_call_program COMMAND kyty_shim_compute_execution_tests call-program)
+set_tests_properties(kyty_shim_compute_call_program PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_compute_ported_opcodes COMMAND kyty_shim_compute_execution_tests ported-opcodes)
 set_tests_properties(kyty_shim_compute_ported_opcodes PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")

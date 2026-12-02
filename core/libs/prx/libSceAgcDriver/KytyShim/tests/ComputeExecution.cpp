@@ -450,6 +450,7 @@ struct Dispatch {
 	bool                               read_memory        = false;
 	bool                               scalar_reads_feed  = false;
 	SharedModule*                      shared             = nullptr;
+	std::span<const uint32_t>          function_code;
 };
 
 struct ClassTexture {
@@ -511,8 +512,16 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	options.user_data             = dispatch.user_data;
 	options.input_info.compute    = &compute;
 	if (dispatch.profile != nullptr) options.profile = dispatch.profile;
-	const auto source             = Recompiler::PrepareShaderSource(dispatch.code, options);
-	auto       translated         = Recompiler::TranslateProgram(source.decoded, options);
+	auto        source  = Recompiler::PrepareShaderSource(dispatch.code, options);
+	const auto* decoded = &source.decoded;
+	if (!dispatch.function_code.empty()) {
+		Require(Recompiler::LinkShaderSource(source, dispatch.function_code), what + ": the callee code does not link");
+		decoded = &source.linked->decoded;
+	} else if (source.HasCalls()) {
+		const Recompiler::IR::SrtRuntime reader {.user_data = dispatch.user_data, .read_specialization_memory = ReadHostMemory};
+		decoded = &Recompiler::RefreshShaderSource(source, reader);
+	}
+	auto       translated         = Recompiler::TranslateProgram(*decoded, options);
 	if (stored_word) *stored_word = StoredWord(translated.program);
 	const bool lane_local         = translated.program.lane_local;
 	auto       plan               = Recompiler::IR::ExtractResourcePlan(translated.program);
@@ -1772,6 +1781,81 @@ void FloatMinMaxLowering(const Gpu& gpu) {
 	constexpr std::array<const char*, 3> Levels {"compare and select", "NMin/NMax with a NaN-pair select", "NMin/NMax"};
 	std::printf("%s: translated NMin/NMax %s the guest results; the probe rule picks %s\n", Test,
 	            *exact ? "give" : "do not give", Levels[static_cast<size_t>(level)]);
+}
+
+alignas(256) constexpr std::array<uint32_t, 13> CallerCode {
+    0x7e020300u, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0xbe8e030au, 0xbe8f030bu, 0xbe8e210eu,
+    0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu, 0xe0702000u, 0x80010100u, 0xbf810000u};
+alignas(16) constexpr std::array<uint32_t, 3> AddFiveLeaf {0x4a020285u, 0xbefd210eu, 0xbf9f0000u};
+alignas(16) constexpr std::array<uint32_t, 4> DoubleAddSevenLeaf {0x4a020301u, 0x4a020287u, 0xbe80200eu, 0xbf9f0000u};
+alignas(16) constexpr std::array<uint32_t, 2> AddNineLeaf {0x4a020289u, 0xbe80200eu};
+alignas(16) constexpr std::array<uint32_t, 2> OtherReturnLeaf {0x4a020289u, 0xbe802006u};
+alignas(16) constexpr std::array<uint32_t, 2> EndingProgram {0x4a020282u, 0xbf810000u};
+
+void CallProgramLinkedOffline(const Gpu& gpu) {
+	const std::string test = "call program";
+	auto user = TwoBuffers(BufferDescriptor(g_input.data(), Threads * Inputs, 4u, StrideWord3),
+	                       BufferDescriptor(g_output.data(), Threads * Results, 4u, StrideWord3));
+	const auto target = [&](uint32_t at, const uint32_t* code) {
+		const auto address = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(code));
+		user[at]           = static_cast<uint32_t>(address);
+		user[at + 1u]      = static_cast<uint32_t>(address >> 32u);
+	};
+	target(8u, AddFiveLeaf.data());
+	target(10u, DoubleAddSevenLeaf.data());
+	ShaderComputeInputInfo compute;
+	compute.threads_num[0]     = Threads;
+	compute.threads_num[1]     = 1u;
+	compute.threads_num[2]     = 1u;
+	compute.wave_size          = WaveSize;
+	compute.host_subgroup_size = HostSubgroup;
+	compute.thread_ids_num     = 1;
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = WaveSize;
+	options.shader_hash        = 0x5ad0u;
+	options.dump_ir            = false;
+	options.user_data          = user;
+	options.input_info.compute = &compute;
+	auto source = Recompiler::PrepareShaderSource(CallerCode, options);
+	Require(source.calls.size() == 3u && !source.expand_calls, test + ": the caller has three user data call sites");
+	Check(Recompiler::LeafFunctionWords(AddFiveLeaf) == 2u && Recompiler::LeafFunctionWords(EndingProgram) == 0u,
+	      test + ": a leaf ends at its return and a program that ends is no leaf");
+	const std::array<std::span<const uint32_t>, 5> pool {AddFiveLeaf, DoubleAddSevenLeaf, AddNineLeaf, OtherReturnLeaf,
+	                                                     EndingProgram};
+	std::vector<std::vector<uint32_t>> codes;
+	Check(!Recompiler::CallFunctionCodes(source, pool, 8u, codes), test + ": more combinations than the limit are refused");
+	Require(Recompiler::CallFunctionCodes(source, pool, 256u, codes), test + ": the callee combinations fit the limit");
+	Check(codes.size() == 9u, test + ": two targets with three fitting leaves give 9 callee codes, not " +
+	                              std::to_string(codes.size()));
+	for (const auto& code: codes) {
+		const auto first = Recompiler::LeafFunctionWords(code);
+		Check(first != 0u && 2u * first < code.size() &&
+		          std::equal(code.begin(), code.begin() + first, code.end() - first),
+		      test + ": the first and third calls share their target and their leaf");
+	}
+	const Recompiler::IR::SrtRuntime reader {.user_data = user, .read_specialization_memory = ReadHostMemory};
+	(void)Recompiler::RefreshShaderSource(source, reader);
+	const std::vector<uint32_t> observed(source.linked->code.begin() + static_cast<std::ptrdiff_t>(source.code.size()),
+	                                     source.linked->code.end());
+	Check(std::ranges::count(codes, observed) == 1, test + ": the callees read at run time are one of the offline codes");
+	std::array<std::vector<uint32_t>, 2> spirv;
+	for (const bool offline: {true, false}) {
+		g_output.fill(0xdeadbeefu);
+		Dispatch dispatch;
+		dispatch.name          = offline ? "call program linked offline" : "call program linked from memory";
+		dispatch.code          = CallerCode;
+		dispatch.threads       = Threads;
+		dispatch.user_data     = user;
+		dispatch.spirv         = &spirv[offline ? 0u : 1u];
+		dispatch.function_code = offline ? std::span<const uint32_t>(observed) : std::span<const uint32_t> {};
+		if (!Run(gpu, dispatch)) return;
+		for (uint32_t tid = 0; tid < Threads; ++tid) {
+			Check(g_output[tid] == 2u * tid + 22u, std::string(dispatch.name) + ": thread " + std::to_string(tid) + " is " +
+			                                           Hex(g_output[tid]) + ", expected " + Hex(2u * tid + 22u));
+		}
+	}
+	Check(spirv[0] == spirv[1], test + ": the module linked offline differs from the one linked from memory");
 }
 
 namespace PortedOpcodeCases {
@@ -3647,6 +3731,8 @@ int main(int argc, char** argv) {
 		RuntimeFeedingStrides(*gpu);
 	} else if (test == "dispatch-modes") {
 		DispatchModesShareOneModule(*gpu);
+	} else if (test == "call-program") {
+		CallProgramLinkedOffline(*gpu);
 	} else if (test == "direct-image-banks") {
 		DirectImageBanks(*gpu);
 	} else if (test == "runtime-image-tables") {

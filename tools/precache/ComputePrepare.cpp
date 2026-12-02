@@ -43,28 +43,20 @@ bool SameComputeHeader(const ShaderComputeInputInfo& recorded, const ShaderCompu
 	return left == right;
 }
 
-PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint32_t> code, const ComputeHeader& header,
-                                            std::span<const ManifestModule> recorded) {
-	PreparedComputeRecipe prepared;
-	auto                  info = ComputeHeaderInput(header);
-	const std::vector<uint32_t> user_data(info.workgroup_register);
-	ShaderRecompiler::CompileOptions options;
-	options.wave_size          = info.wave_size;
-	options.shader_hash        = hash;
-	options.dump_ir            = false;
-	options.user_data          = user_data;
+namespace {
+
+constexpr size_t MaxCallerFunctionCodes = 256;
+
+void PrepareLinkedModules(uint64_t hash, const ShaderRecompiler::Decoder::Program& decoded,
+                          const std::vector<uint32_t>& function_code, ShaderComputeInputInfo info,
+                          ShaderRecompiler::CompileOptions options, const std::vector<uint32_t>& user_data,
+                          std::span<const ManifestModule> recorded, std::unordered_set<uint64_t>& identities,
+                          PreparedComputeRecipe& prepared) {
 	options.input_info.compute = &info;
-	const auto source = ShaderRecompiler::PrepareShaderSource(code, options);
-	if (source.HasCalls() || source.unsupported_call_pc != UINT32_MAX || source.decoded.has_swap_pc) {
-		prepared.refusal = source.expand_calls ? "calls:memory-target"
-		                   : source.calls.empty() ? "calls:unresolved-target"
-		                                          : "calls:user-data-target";
-		return prepared;
-	}
-	for (const auto& inst: source.decoded.instructions) {
+	for (const auto& inst: decoded.instructions) {
 		if (inst.unsupported_reason.empty()) continue;
 		prepared.refusal = fmt::format("unsupported instruction at 0x{:x}: {}", inst.pc, inst.unsupported_reason);
-		return prepared;
+		return;
 	}
 	struct Group {
 		bool                        runtime_buffers  = false;
@@ -84,7 +76,7 @@ PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint3
 	for (const auto& record: recorded) {
 		const auto* input = std::get_if<ShaderComputeInputInfo>(&record.input);
 		if (record.stage != ShaderType::Compute || input == nullptr || record.code_hash != hash || record.back_hash != 0 ||
-		    !record.function_code.empty() || record.generic_graphics ||
+		    record.function_code != function_code || record.generic_graphics ||
 		    record.user_data_count != user_data.size() || !SameComputeHeader(*input, info)) {
 			continue;
 		}
@@ -96,7 +88,6 @@ PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint3
 	info.dispatch_thread_dimensions = false;
 	info.dispatch_indirect_threads  = false;
 	info.async_compute              = false;
-	std::unordered_set<uint64_t> identities;
 	for (size_t index = 0; index < groups.size(); ++index) {
 		const auto group                    = groups[index];
 		options.runtime_buffer_descriptors  = group.runtime_buffers;
@@ -105,7 +96,7 @@ PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint3
 		bool                              indirect_buffers  = false;
 		bool                              indirect_samplers = false;
 		if (!Common::Fallback::Run("incompatible compute descriptor mode", "PrepareComputeModules", hash, index, true, [&] {
-			    const auto translated = ShaderRecompiler::TranslateProgram(source.decoded, options);
+			    const auto translated = ShaderRecompiler::TranslateProgram(decoded, options);
 			    const auto plan       = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
 			    indirect_buffers      = ShaderRecompiler::IR::HasIndirectBuffers(plan);
 			    indirect_samplers     = ShaderRecompiler::IR::HasIndirectSamplers(plan);
@@ -129,12 +120,54 @@ PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint3
 			                       .runtime_samplers = group.runtime_samplers,
 			                       .input            = variant.input,
 			                       .specialization   = std::move(variant.specialization)};
+			module.function_code = function_code;
 			std::vector<uint32_t> state;
 			BuildStageStaticKey(variant.input, state);
 			if (!identities.insert(ManifestModuleIdentity(module, state)).second) continue;
 			prepared.modules.push_back(std::move(module));
 			prepared.recorded.push_back(group.from_records ? 1u : 0u);
 		}
+	}
+}
+
+}
+
+PreparedComputeRecipe PrepareComputeModules(uint64_t hash, std::span<const uint32_t> code, const ComputeHeader& header,
+                                            std::span<const ManifestModule>            recorded,
+                                            std::span<const std::span<const uint32_t>> functions) {
+	PreparedComputeRecipe prepared;
+	auto                  info = ComputeHeaderInput(header);
+	const std::vector<uint32_t> user_data(info.workgroup_register);
+	ShaderRecompiler::CompileOptions options;
+	options.wave_size          = info.wave_size;
+	options.shader_hash        = hash;
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &info;
+	auto source = ShaderRecompiler::PrepareShaderSource(code, options);
+	std::vector<std::vector<uint32_t>> function_codes(1);
+	if (source.HasCalls() || source.unsupported_call_pc != UINT32_MAX || source.decoded.has_swap_pc) {
+		prepared.refusal = source.expand_calls ? "calls:memory-target"
+		                   : source.calls.empty() ? "calls:unresolved-target"
+		                                          : "calls:user-data-target";
+		if (source.expand_calls || source.calls.empty() || source.unsupported_call_pc != UINT32_MAX) return prepared;
+		if (!ShaderRecompiler::CallFunctionCodes(source, functions, MaxCallerFunctionCodes, function_codes)) {
+			prepared.refusal = "calls:too-many-callee-combinations";
+			return prepared;
+		}
+		if (function_codes.empty()) {
+			if (!functions.empty()) prepared.refusal = "calls:no-linkable-callee";
+			return prepared;
+		}
+	}
+	std::unordered_set<uint64_t> identities;
+	for (const auto& function_code: function_codes) {
+		const auto* decoded = &source.decoded;
+		if (!function_code.empty()) {
+			if (!ShaderRecompiler::LinkShaderSource(source, function_code)) continue;
+			decoded = &source.linked->decoded;
+		}
+		PrepareLinkedModules(hash, *decoded, function_code, info, options, user_data, recorded, identities, prepared);
 	}
 	if (!prepared.modules.empty()) prepared.refusal.clear();
 	return prepared;

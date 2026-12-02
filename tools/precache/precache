@@ -21,6 +21,9 @@ from itertools import islice
 from pathlib import Path
 
 
+END_PROGRAM = 0xbf810000
+
+
 def windows_available_memory():
     from ctypes import wintypes
 
@@ -383,7 +386,29 @@ def recipe_manifest(work, digest, recipe):
     return lines
 
 
-def prepare_compute_input(item, data, root, binary, signatures, decompress, resume, previous_successes):
+def leaf_functions(data, decompress, path):
+    offset = 8
+    count = 0
+    with path.open('wb') as out:
+        while offset < len(data):
+            if len(data) - offset < 16:
+                raise ValueError('truncated code record')
+            _, words, compressed = struct.unpack_from('<QII', data, offset)
+            start = offset + 16
+            offset = start + compressed
+            if not words or not compressed or offset > len(data):
+                raise ValueError('invalid code record')
+            if words > 4096:
+                continue
+            code = decompress(data[start:offset], 4 * words)
+            if END_PROGRAM in struct.unpack(f'<{words}I', code):
+                continue
+            out.write(struct.pack('<I', words) + code)
+            count += 1
+    return count
+
+
+def prepare_compute_input(item, data, root, binary, signatures, decompress, resume, previous_successes, functions):
     digest, words, start, end, variants = item
     code = None
     modules = set()
@@ -409,6 +434,8 @@ def prepare_compute_input(item, data, root, binary, signatures, decompress, resu
         with (work / 'translate.log').open('wb') as log:
             payload = struct.pack('<Q8I', digest, *recipe, words) + code
             command = [binary, '--prepare-compute']
+            if functions is not None:
+                command.append(f'--functions={functions}')
             if digest in signatures:
                 recorded = work / 'signatures.kpm'
                 recorded.write_text('# kyty pipeline manifest v1\n' + ''.join(signatures[digest]))
@@ -482,8 +509,12 @@ def prepare(args, binary):
         if data[:8] != struct.pack('<Q', 0x3145444F4359544B):
             raise ValueError('invalid code store')
         store.write(data[:8])
+        functions = (root / 'functions.bin').resolve()
+        if not leaf_functions(data, decompress, functions):
+            functions.unlink()
+            functions = None
         def translate(item):
-            return prepare_compute_input(item, data, root, binary, signatures, decompress, resume, previous)
+            return prepare_compute_input(item, data, root, binary, signatures, decompress, resume, previous, functions)
         for digest, start, end, outcomes, prepared, program_dropped in compute_results(
                 translate, compute_inputs(data, recipes, deferred), args.jobs):
             dropped += program_dropped

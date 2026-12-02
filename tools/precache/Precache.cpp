@@ -475,7 +475,7 @@ int InventoryShaders(const char* assets, const char* destination, std::span<char
 
 }
 
-int PrepareComputeRecipe(const char* signatures);
+int PrepareComputeRecipe(const char* signatures, const char* function_path);
 
 int main(int argc, char** argv) {
 	if (argc > 1 && std::strcmp(argv[1], "--inventory") == 0) {
@@ -497,8 +497,12 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "usage: kyty_precache --inventory [--jobs=N] <assets-directory> <new-output-directory> [image ...]\n");
 		return 64;
 	}
-	if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "--prepare-compute") == 0) {
-		return PrepareComputeRecipe(argc == 3 ? argv[2] : nullptr);
+	if (argc > 1 && std::strcmp(argv[1], "--prepare-compute") == 0) {
+		const char* functions = nullptr;
+		int         next      = 2;
+		if (argc > next && std::strncmp(argv[next], "--functions=", 12) == 0) functions = argv[next++] + 12;
+		if (argc > next + 1) return 64;
+		return PrepareComputeRecipe(argc == next + 1 ? argv[next] : nullptr, functions);
 	}
 	if (argc < 4) {
 		std::fprintf(stderr, "usage: kyty_precache <work directory> <title id> <version> [seconds=3600] "

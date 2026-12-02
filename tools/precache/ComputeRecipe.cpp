@@ -14,7 +14,23 @@
 
 using namespace Libs::Graphics;
 
-int PrepareComputeRecipe(const char* signatures) {
+namespace {
+
+bool ReadFunctions(const char* path, std::vector<std::vector<uint32_t>>& functions) {
+	if (path == nullptr) return true;
+	std::ifstream file(path, std::ios::binary);
+	for (uint32_t words = 0; file.read(reinterpret_cast<char*>(&words), sizeof(words));) {
+		if (words == 0 || words > 16 * 1024 * 1024) return false;
+		auto& function = functions.emplace_back(words);
+		if (!file.read(reinterpret_cast<char*>(function.data()), static_cast<std::streamsize>(words * sizeof(uint32_t))))
+			return false;
+	}
+	return file.eof() && file.gcount() == 0;
+}
+
+}
+
+int PrepareComputeRecipe(const char* signatures, const char* function_path) {
 	struct Input {
 		uint64_t hash;
 		uint32_t threads[3];
@@ -42,7 +58,10 @@ int PrepareComputeRecipe(const char* signatures) {
 			if (record.stage == ShaderType::Compute && record.code_hash == input.hash) recorded.push_back(std::move(record));
 		}
 	}
-	const auto prepared = PrepareComputeModules(input.hash, code, header, recorded);
+	std::vector<std::vector<uint32_t>> function_words;
+	if (!ReadFunctions(function_path, function_words)) return 64;
+	const std::vector<std::span<const uint32_t>> functions(function_words.begin(), function_words.end());
+	const auto prepared = PrepareComputeModules(input.hash, code, header, recorded, functions);
 	if (prepared.modules.empty() && prepared.refusal != "translation") {
 		std::fprintf(stderr, "Compute recipe refused: %s\n", prepared.refusal.c_str());
 		return 65;
@@ -63,8 +82,10 @@ int PrepareComputeRecipe(const char* signatures) {
 		options.runtime_sampler_descriptors = module.runtime_samplers;
 		ShaderRecompiler::CompileResult result;
 		if (!Common::Fallback::Run("incompatible compute view signature", "PrepareComputeRecipe", input.hash, index, true, [&] {
-			    const auto source = ShaderRecompiler::PrepareShaderSource(code, options);
-			    auto translated   = ShaderRecompiler::TranslateProgram(source.decoded, options);
+			    auto source = ShaderRecompiler::PrepareShaderSource(code, options);
+			    if (!module.function_code.empty() && !ShaderRecompiler::LinkShaderSource(source, module.function_code)) return;
+			    auto translated = ShaderRecompiler::TranslateProgram(
+			        module.function_code.empty() ? source.decoded : source.linked->decoded, options);
 			    result = ShaderRecompiler::CompileProgram(std::move(translated), options, module.specialization,
 			                                              module.push_data_cursor);
 		    }) || result.spirv.empty()) {
