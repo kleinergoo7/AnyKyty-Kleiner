@@ -948,8 +948,34 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (has_ballot && !QuadLanes(state) && state.profile.subgroup_arithmetic &&
 	    state.program.stage != ShaderType::Pixel) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformArithmetic);
-		const auto first   = ctx.FirstLane(ctx.Ballot(inst.Arg(1)));
 		const auto u32     = TypeU32(state);
+		if (state.profile.subgroup_extended_types && state.split_hints == nullptr) {
+			state.builder.RequireCapability(spv::CapabilityInt64);
+			const auto u64       = TypeU64(state);
+			const auto candidate = [&](uint32_t active, uint32_t lane, uint32_t value) {
+				const auto rank = Select(state, u32, active, lane,
+				                         EmitBinaryU32(state, spv::OpIAdd, lane, ConstantU32(state, 128)));
+				return PackU64(state, value, rank);
+			};
+			const auto invocation = EmitSubgroupLocalInvocationId(state);
+			auto       key        = 0u;
+			if (ctx.other_half == nullptr) {
+				key = candidate(ctx.Def(inst.Arg(1)), invocation, ctx.Arg(inst, 0));
+			} else {
+				const auto low_lane  = Binary(state, spv::OpBitwiseAnd, u32, invocation, ConstantU32(state, 31));
+				const auto low_flag  = ctx.half == 0 ? ctx.Def(inst.Arg(1)) : ctx.other_half->Def(inst.Arg(1));
+				const auto high_flag = ctx.half == 1 ? ctx.Def(inst.Arg(1)) : ctx.other_half->Def(inst.Arg(1));
+				const auto low       = candidate(low_flag, low_lane, ctx.HalfArg(inst, 0, 0));
+				const auto high      = candidate(high_flag, EmitBinaryU32(state, spv::OpIAdd, low_lane, ConstantU32(state, 32)),
+				                                 ctx.HalfArg(inst, 0, 1));
+				key = Select(state, u64, Binary(state, spv::OpULessThan, TypeBool(state), low, high), low, high);
+			}
+			const auto least = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformUMin, u64, least, ConstantU32(state, spv::ScopeSubgroup),
+			                          spv::GroupOperationReduce, key);
+			return Unary(state, spv::OpUConvert, u32, least);
+		}
+		const auto first   = ctx.FirstLane(ctx.Ballot(inst.Arg(1)));
 		auto       lane    = first;
 		auto       value   = ctx.Arg(inst, 0);
 		auto       invocation = EmitSubgroupLocalInvocationId(state);

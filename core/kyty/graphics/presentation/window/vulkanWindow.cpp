@@ -517,6 +517,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		    host_properties.get<vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>().minImportedHostPointerAlignment;
 	}
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+	vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence {};
+	if (HasExtension(available_extensions, VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {
+		vk::PhysicalDeviceFeatures2 query {.pNext = &reconvergence};
+		physical_device.getFeatures2(&query);
+		reconvergence.pNext = nullptr;
+		graphics.maximal_reconvergence_enabled =
+		    reconvergence.shaderMaximalReconvergence != VK_FALSE && add(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+	}
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
@@ -673,6 +681,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.shader_float16_enabled    = supported12.shaderFloat16 != VK_FALSE;
 	LOGF("Vulkan half precision: %s\n", graphics.shader_float16_enabled ? "native" : "software");
 	features12.shaderSharedInt64Atomics = supported12.shaderSharedInt64Atomics;
+	features12.shaderSubgroupExtendedTypes = supported12.shaderSubgroupExtendedTypes;
+	graphics.subgroup_extended_types_enabled = supported12.shaderSubgroupExtendedTypes != VK_FALSE;
 	features12.samplerFilterMinmax      = supported12.samplerFilterMinmax;
 	features12.runtimeDescriptorArray   = supported12.runtimeDescriptorArray;
 	features12.descriptorBindingVariableDescriptorCount = supported12.descriptorBindingVariableDescriptorCount;
@@ -1008,6 +1018,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		auto& device_info = create.get<vk::DeviceCreateInfo>();
 		presentation.pNext = const_cast<void*>(device_info.pNext);
 		device_info.pNext = &presentation;
+	}
+	if (graphics.maximal_reconvergence_enabled) {
+		auto& device_info   = create.get<vk::DeviceCreateInfo>();
+		reconvergence.pNext = const_cast<void*>(device_info.pNext);
+		device_info.pNext   = &reconvergence;
 	}
 	vk::DeviceDeviceMemoryReportCreateInfoEXT report {};
 	if (report_feature.deviceMemoryReport) {

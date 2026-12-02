@@ -5,6 +5,8 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 
@@ -15,6 +17,14 @@ namespace {
 [[noreturn]] void Fail(const IR::Program& program, const char* reason) {
 	EXIT("SPIR-V validation failed: hash=0x%016" PRIx64 " stage=%u reason=%s\n",
 	     program.shader_hash, static_cast<unsigned>(program.stage), reason);
+}
+
+bool UsesSubgroupOperations(const Builder& builder) {
+	constexpr std::array Capabilities {spv::CapabilityGroupNonUniform,         spv::CapabilityGroupNonUniformVote,
+	                                   spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityGroupNonUniformBallot,
+	                                   spv::CapabilityGroupNonUniformShuffle,    spv::CapabilityGroupNonUniformShuffleRelative,
+	                                   spv::CapabilityGroupNonUniformClustered,  spv::CapabilityGroupNonUniformQuad};
+	return std::ranges::any_of(Capabilities, [&](spv::Capability capability) { return builder.HasCapability(capability); });
 }
 
 }
@@ -86,6 +96,10 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    program.info.uses_lds && state.lds_storage_class == spv::StorageClassWorkgroup;
 	DefineModule(state);
 	EmitProgram(state);
+	if (profile.maximal_reconvergence && (split_hints != nullptr || UsesSubgroupOperations(state.builder))) {
+		state.builder.RequireExtension("SPV_KHR_maximal_reconvergence");
+		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeMaximallyReconvergesKHR);
+	}
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
 	                            "main", state.interface_variables);
 

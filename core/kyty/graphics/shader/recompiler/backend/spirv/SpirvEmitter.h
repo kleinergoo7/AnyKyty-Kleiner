@@ -41,6 +41,8 @@ struct Profile {
 	uint32_t subgroup_stages = ~0u;
 	bool shader_resource_min_lod = true;
 	bool mesh_lds_padding = false;
+	bool maximal_reconvergence = false;
+	bool subgroup_extended_types = false;
 };
 
 inline constexpr Profile DefaultProfile {};

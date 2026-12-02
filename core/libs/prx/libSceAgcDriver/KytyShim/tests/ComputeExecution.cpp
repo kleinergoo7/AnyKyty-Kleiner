@@ -11,6 +11,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <spirv-tools/libspirv.hpp>
+#include <spirv/unified1/spirv.hpp>
 
 #include <algorithm>
 #include <array>
@@ -85,6 +86,8 @@ struct Gpu {
 	uint32_t                           max_compute_subgroups = 0;
 	bool                               subgroup_control = false;
 	bool                               shader_float16 = false;
+	bool                               subgroup_extended_types = false;
+	bool                               maximal_reconvergence = false;
 	std::string                        name;
 };
 
@@ -155,6 +158,24 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 	features.pNext   = &features11;
 	gpu.physical.getFeatures2(&features);
 	gpu.shader_float16 = features12.shaderFloat16 == VK_TRUE;
+	gpu.subgroup_extended_types = features12.shaderSubgroupExtendedTypes == VK_TRUE;
+	const auto extensions = Checked(gpu.physical.enumerateDeviceExtensionProperties(), "device extension enumeration");
+	const bool reconvergence_listed = std::ranges::any_of(extensions, [](const vk::ExtensionProperties& extension) {
+		return std::string_view(extension.extensionName.data()) == VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME;
+	});
+	vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence;
+	if (reconvergence_listed) {
+		vk::PhysicalDeviceFeatures2 query;
+		query.pNext = &reconvergence;
+		gpu.physical.getFeatures2(&query);
+		reconvergence.pNext = nullptr;
+	}
+	gpu.maximal_reconvergence = reconvergence.shaderMaximalReconvergence == VK_TRUE;
+	if (gpu.maximal_reconvergence) {
+		reconvergence.pNext = features.pNext;
+		features.pNext      = &reconvergence;
+	}
+	const std::array<const char*, 1> reconvergence_extension {VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME};
 	features13.robustImageAccess = VK_FALSE;
 	features.features.robustBufferAccess = VK_FALSE;
 
@@ -167,6 +188,10 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 	device_info.pNext                = &features;
 	device_info.queueCreateInfoCount = 1;
 	device_info.pQueueCreateInfos    = &queue_info;
+	if (gpu.maximal_reconvergence) {
+		device_info.enabledExtensionCount   = 1;
+		device_info.ppEnabledExtensionNames = reconvergence_extension.data();
+	}
 	gpu.device                       = Checked(gpu.physical.createDevice(device_info), "device creation");
 	dispatch.init(gpu.device);
 	gpu.queue  = gpu.device.getQueue(gpu.family, 0);
@@ -1608,6 +1633,99 @@ void CubeArrayCoordinates(const Gpu& gpu) {
 		std::printf("cube array coordinates: %s checked on %u lanes\n", test.name, WaveSize);
 	}
 	std::printf("cube array coordinates: %zu cases checked\n", Cases.size());
+}
+
+alignas(256) constexpr std::array<uint32_t, 63> DivergentWaterfallCode {
+    0x36020087u, 0x360e008fu, 0x4a0e0e81u, 0x7e100280u, 0x7e120280u, 0x340c0083u, 0x341c0082u, 0x7e200300u,
+    0x4a22008bu, 0x4a240096u, 0x4a2600a1u, 0x4a2800acu, 0x4a2a00b7u, 0x4a2c00ffu, 0x00000042u, 0x4a2e00ffu,
+    0x0000004du, 0xbe8e0380u, 0xbe88037eu, 0x4a041300u, 0x36040481u, 0x7d8a0480u, 0xbe893c6au, 0xbf88000eu,
+    0x16180085u, 0x4a18130cu, 0x36181887u, 0xbe8f037eu, 0x7d8a1880u, 0x877e6a7eu, 0xbf880006u, 0xe0301000u,
+    0x80000d0eu, 0xbf8c3f70u, 0x4a101b08u, 0x4e181881u, 0xbf82fff7u, 0xbefe030fu, 0x887e097eu, 0x4a141301u,
+    0x36141487u, 0xbe8d037eu, 0x7e16050au, 0xbefc030bu, 0x7d84140bu, 0xbe8c3c6au, 0x7e1e8710u, 0x4a101f08u,
+    0x800e810eu, 0x897e0c7eu, 0xbf89fff7u, 0xbefe030du, 0x4a121281u, 0x7d820f09u, 0x877e6a7eu, 0xbf89ffdbu,
+    0xbefe0308u, 0x7e16020eu, 0xe0701000u, 0x80010806u, 0xe0701004u, 0x80010b06u, 0xbf810000u,
+};
+
+bool ModuleDeclares(const std::vector<uint32_t>& spirv, uint32_t opcode, uint32_t operand_index, uint32_t operand) {
+	for (size_t at = 5; at < spirv.size();) {
+		const auto count = spirv[at] >> spv::WordCountShift;
+		if (count == 0u) break;
+		if ((spirv[at] & spv::OpCodeMask) == opcode && operand_index < count && spirv[at + operand_index] == operand) return true;
+		at += count;
+	}
+	return false;
+}
+
+void DivergentWaterfall(const Gpu& gpu) {
+	constexpr uint32_t Waves = 32u;
+	constexpr uint32_t Lanes = Waves * HostSubgroup;
+	alignas(256) std::array<uint32_t, Lanes> input;
+	for (uint32_t lane = 0; lane < Lanes; ++lane) input[lane] = lane * 3u + 1u;
+	std::array<uint32_t, Lanes> sums {};
+	std::array<uint32_t, Waves> rounds {};
+	for (uint32_t lane = 0; lane < Lanes; ++lane) {
+		for (uint32_t i = 0; i <= (lane & 15u); ++i) {
+			sums[lane] += (((lane & 7u) + i) & 7u) * 11u + lane;
+			if (((lane + i) & 1u) != 0u) sums[lane] += input[lane] * ((lane * 5u + i) & 7u);
+		}
+	}
+	for (uint32_t wave = 0; wave < Waves; ++wave) {
+		for (uint32_t i = 0; i < 16u; ++i) {
+			uint32_t keys = 0;
+			for (uint32_t lane = wave * HostSubgroup; lane < (wave + 1u) * HostSubgroup; ++lane) {
+				if ((lane & 15u) >= i) keys |= 1u << (((lane & 7u) + i) & 7u);
+			}
+			rounds[wave] += static_cast<uint32_t>(std::popcount(keys));
+		}
+	}
+	struct Variant {
+		const char* name;
+		bool        single_op;
+		bool        reconverge;
+	};
+	constexpr std::array Variants {Variant {"two subgroup operations", false, false},
+	                               Variant {"two subgroup operations, maximal reconvergence", false, true},
+	                               Variant {"one subgroup operation", true, false},
+	                               Variant {"one subgroup operation, maximal reconvergence", true, true}};
+	alignas(256) std::array<uint32_t, 2 * Lanes> output;
+	uint32_t checked = 0;
+	for (const auto& variant: Variants) {
+		if ((variant.single_op && !gpu.subgroup_extended_types) || (variant.reconverge && !gpu.maximal_reconvergence)) {
+			std::printf("divergent waterfall: %s: skipped, the device lacks the feature\n", variant.name);
+			continue;
+		}
+		Recompiler::Spirv::Profile profile;
+		profile.subgroup_extended_types = variant.single_op;
+		profile.maximal_reconvergence   = variant.reconverge;
+		std::vector<uint32_t> spirv;
+		Dispatch dispatch;
+		dispatch.name      = variant.name;
+		dispatch.code      = DivergentWaterfallCode;
+		dispatch.threads   = Lanes;
+		dispatch.wave_size = HostSubgroup;
+		dispatch.profile   = &profile;
+		dispatch.spirv     = &spirv;
+		dispatch.user_data = TwoBuffers(BufferDescriptor(input.data(), sizeof(input), 0, 0x30014000u | 0xfacu),
+		                                BufferDescriptor(output.data(), sizeof(output), 0, 0x30014000u | 0xfacu));
+		output.fill(0xdeadbeefu);
+		Require(Run(gpu, dispatch), std::string(variant.name) + ": dispatch did not run");
+		Check(ModuleDeclares(spirv, spv::OpExecutionMode, 2, spv::ExecutionModeMaximallyReconvergesKHR) == variant.reconverge,
+		      std::string(variant.name) + ": maximal reconvergence declared " + (variant.reconverge ? "nowhere" : "anyway"));
+		Check(ModuleDeclares(spirv, spv::OpGroupNonUniformBitwiseOr, 4, spv::GroupOperationReduce) != variant.single_op,
+		      std::string(variant.name) + ": the first lane is not read by the expected subgroup operations");
+		Check(ModuleDeclares(spirv, spv::OpGroupNonUniformUMin, 4, spv::GroupOperationReduce) == variant.single_op,
+		      std::string(variant.name) + ": the first lane is not read by one 64-bit minimum");
+		for (uint32_t lane = 0; lane < Lanes; ++lane) {
+			Check(output[2 * lane] == sums[lane], std::string(variant.name) + ": lane " + std::to_string(lane) + " summed " +
+			                                          std::to_string(output[2 * lane]) + " instead of " + std::to_string(sums[lane]));
+			Check(output[2 * lane + 1] == rounds[lane / HostSubgroup],
+			      std::string(variant.name) + ": lane " + std::to_string(lane) + " saw " + std::to_string(output[2 * lane + 1]) +
+			          " waterfall rounds instead of " + std::to_string(rounds[lane / HostSubgroup]));
+		}
+		checked++;
+		std::printf("divergent waterfall: %s: %u lanes checked\n", variant.name, Lanes);
+	}
+	std::printf("divergent waterfall: %u variants, all lane outputs checked\n", checked);
 }
 
 void CorrelatedPhiExecution(const Gpu& gpu) {
@@ -3658,8 +3776,8 @@ int main(int argc, char** argv) {
 			return argc > index ? static_cast<uint32_t>(std::strtoul(argv[index], nullptr, 10)) : fallback;
 		};
 		RuntimeImageTablesCost(*gpu, arg(2, 60000u), arg(3, 64u), arg(4, 4096u), arg(5, 256u), arg(6, 12u));
-	} else if (test == "sampler-spill" || test == "correlated-phi") {
-		const auto* name = test == "sampler-spill" ? "sampler spill" : "correlated phi";
+	} else if (test == "sampler-spill" || test == "correlated-phi" || test == "divergent-waterfall") {
+		const auto* name = test == "sampler-spill" ? "sampler spill" : test == "correlated-phi" ? "correlated phi" : "divergent waterfall";
 		const auto subgroup32 = ComputeSubgroup32(*gpu, HostSubgroup);
 		if (subgroup32 == Subgroup32::Unavailable) {
 			std::printf("%s: %s: skipped, %s has no 32-lane compute subgroup\n", Name, name, gpu->name.c_str());
@@ -3670,7 +3788,8 @@ int main(int argc, char** argv) {
 		            name, subgroup32 == Subgroup32::Required ? "requesting" : "using native", HostSubgroup,
 		            gpu->compute_subgroup, gpu->min_subgroup, gpu->max_subgroup);
 		if (test == "sampler-spill") SamplerSpill(*gpu);
-		else CorrelatedPhiExecution(*gpu);
+		else if (test == "correlated-phi") CorrelatedPhiExecution(*gpu);
+		else DivergentWaterfall(*gpu);
 	} else {
 		SumOfAbsoluteDifferences(*gpu);
 		ByteAverage(*gpu);

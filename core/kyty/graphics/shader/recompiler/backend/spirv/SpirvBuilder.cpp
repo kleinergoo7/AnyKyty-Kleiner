@@ -42,6 +42,10 @@ void Builder::RequireCapability(spv::Capability capability) {
 	}
 }
 
+bool Builder::HasCapability(spv::Capability capability) const {
+	return m_required_capabilities.contains(capability);
+}
+
 void Builder::RequireExtension(const char* name) {
 	if (m_required_extensions.emplace(name).second) {
 		std::vector<uint32_t> operands;

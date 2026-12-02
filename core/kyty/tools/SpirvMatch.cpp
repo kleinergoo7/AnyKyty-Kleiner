@@ -100,6 +100,7 @@ bool ReadStoreHeader(std::istream& input) {
 		return bool(input);
 	};
 	return try_profile(ShaderRecompiler::Spirv::Profile{}, true) ||
+	       try_profile(std::tuple<SubgroupProfile<14>, bool, bool>{}, true) ||
 	       try_profile(ShaderRecompiler::Spirv::Profile{}, false) ||
 	       try_profile(std::tuple<SubgroupProfile<14>, bool>{}, false) ||
 	       try_profile(SubgroupProfile<14>{}, false) || try_profile(SubgroupProfile<12>{}, false) ||
