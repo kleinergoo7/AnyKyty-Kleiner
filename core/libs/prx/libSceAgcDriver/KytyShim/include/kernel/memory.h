@@ -183,6 +183,8 @@ void                   DropHotReadsBacking(uint64_t backing, uint64_t size);
 bool                   MayFaultOnGpuRead(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool ReplayableGpuRead(uint64_t vaddr, uint64_t size);
 void                   NoteReplayedGpuRead();
+[[nodiscard]] bool     ReplayableGpuWrite(uint64_t vaddr, uint64_t size);
+void                   PublishReplayedGpuWrite(uint64_t vaddr, uint64_t size);
 void                   AllowReplayAfterReadback(uint8_t load_size);
 [[nodiscard]] bool     TextureGpuModified(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool     TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied);

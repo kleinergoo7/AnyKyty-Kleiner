@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <span>
+#include <utility>
 #ifndef _WIN32
 #include <csignal>
 #include <sys/mman.h>
@@ -30,6 +31,9 @@ std::atomic<int>           g_traps {0};
 std::atomic<bool>          g_eligible {true};
 std::atomic<std::size_t>   g_snapshot_bytes {0};
 alignas(8) std::uint64_t    g_snapshot_value = 0;
+std::atomic<int>           g_store_replays {0};
+std::atomic<std::uint64_t> g_stored_begin {0};
+std::atomic<std::uint64_t> g_stored_size {0};
 #ifndef _WIN32
 std::atomic<bool>          g_raise_on_replay {false};
 std::atomic<int>           g_user_traps {-1};
@@ -55,13 +59,30 @@ const void* Backing(std::uint64_t ea, std::uint64_t size) {
     return g_backing + (ea - guest);
 }
 
-bool ProtectGuest(bool readable) {
+bool ProtectGuest(bool readable, bool writable = false) {
 #ifdef _WIN32
     DWORD previous;
-    return VirtualProtect(g_guest, PageSize, readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0;
+    return VirtualProtect(g_guest, PageSize, writable ? PAGE_READWRITE : readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0;
 #else
-    return ::mprotect(g_guest, PageSize, readable ? PROT_READ : PROT_NONE) == 0;
+    return ::mprotect(g_guest, PageSize, writable ? PROT_READ | PROT_WRITE : readable ? PROT_READ : PROT_NONE) == 0;
 #endif
+}
+
+bool ReplayWriteFault(Replay::Context& context, std::uint64_t address) {
+    const auto eligible = [](std::uint64_t ea, std::uint64_t size) {
+        const auto guest = reinterpret_cast<std::uint64_t>(g_guest);
+        return g_eligible.load() && ea >= guest && ea + size <= guest + PageSize;
+    };
+    if (!Replay::StartStore(context, address, eligible, Backing)) return false;
+    ++g_replays;
+    return true;
+}
+
+void NoteFinished(const Replay::StoreRange& stored) {
+    if (stored.size == 0) return;
+    ++g_store_replays;
+    g_stored_begin = stored.begin;
+    g_stored_size  = stored.size;
 }
 
 bool ReplayReadFault(Replay::Context& context, std::uint64_t address) {
@@ -84,39 +105,45 @@ LONG CALLBACK OnVectoredException(EXCEPTION_POINTERS* exception) {
     const auto& record = *exception->ExceptionRecord;
     auto& context = *exception->ContextRecord;
     if (record.ExceptionCode == EXCEPTION_SINGLE_STEP) {
-        if (!Replay::Finish(context)) return EXCEPTION_CONTINUE_SEARCH;
+        Replay::StoreRange stored;
+        if (!Replay::Finish(context, true, &stored)) return EXCEPTION_CONTINUE_SEARCH;
+        NoteFinished(stored);
         ++g_traps;
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 ||
-        record.ExceptionInformation[0] != 0) {
+        record.ExceptionInformation[0] > 1) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     const auto address = record.ExceptionInformation[1];
     const auto guest = reinterpret_cast<std::uint64_t>(g_guest);
     if (address < guest || address - guest >= PageSize) return EXCEPTION_CONTINUE_SEARCH;
-    if (ReplayReadFault(context, address)) return EXCEPTION_CONTINUE_EXECUTION;
+    const bool write = record.ExceptionInformation[0] == 1;
+    if (write ? ReplayWriteFault(context, address) : ReplayReadFault(context, address)) return EXCEPTION_CONTINUE_EXECUTION;
     ++g_fallbacks;
-    return ProtectGuest(true) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    return ProtectGuest(true, write) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
 }
 #else
 void OnSegv(int, siginfo_t* info, void* native) {
     auto&      context = *static_cast<ucontext_t*>(native);
     const auto address = reinterpret_cast<std::uint64_t>(info->si_addr);
-    if (ReplayReadFault(context, address)) {
+    const bool write   = (static_cast<std::uint64_t>(context.uc_mcontext.gregs[REG_ERR]) & 2u) != 0;
+    if (write ? ReplayWriteFault(context, address) : ReplayReadFault(context, address)) {
         if (g_raise_on_replay.exchange(false)) ::raise(SIGUSR1);
         return;
     }
     g_fallbacks++;
-    (void)ProtectGuest(true);
+    (void)ProtectGuest(true, write);
 }
 
 void OnTrap(int, siginfo_t*, void* native) {
-    if (!Replay::Finish(*static_cast<ucontext_t*>(native))) {
+    Replay::StoreRange stored;
+    if (!Replay::Finish(*static_cast<ucontext_t*>(native), true, &stored)) {
         static const char message[] = "kyty_shim_fault_replay: SIGTRAP not claimed\n";
         (void)!::write(2, message, sizeof(message) - 1);
         ::_exit(1);
     }
+    NoteFinished(stored);
     g_traps++;
 }
 
@@ -268,6 +295,53 @@ void Decoding() {
     Require(Register({0x0F, 0xA5, 0x08}) == -1, "shld [rax], ecx, cl would be replayed");
 }
 
+std::uint32_t StoreSize(std::initializer_list<std::uint8_t> bytes, int* shifted = nullptr) {
+    std::array<std::uint8_t, 32> code {};
+    std::size_t                  i = 0;
+    for (const auto b : bytes) code[i++] = b;
+    Replay::Operand operand;
+    const auto      size = Replay::DecodeStore(code.data(), operand);
+    if (shifted != nullptr) *shifted = size != 0 ? Replay::ShiftedRegister(operand) : -1;
+    return size;
+}
+
+void StoreDecoding() {
+    int shifted = -1;
+    Require(StoreSize({0x48, 0x89, 0x02}, &shifted) == 8 && shifted == 2, "mov [rdx], rax is not an 8-byte store through rdx");
+    Require(StoreSize({0x89, 0x02}) == 4 && StoreSize({0x66, 0x89, 0x02}) == 2, "wrong width for mov [rdx], eax or ax");
+    Require(StoreSize({0x88, 0x02}, &shifted) == 1 && shifted == 2, "mov [rdx], al is not a byte store through rdx");
+    Require(StoreSize({0x88, 0x20}, &shifted) == 1 && shifted == -1, "mov [rax], ah would be replayed through rax");
+    Require(StoreSize({0x40, 0x88, 0x20}, &shifted) == 1 && shifted == 0, "mov [rax], spl would not be replayed through rax");
+    Require(StoreSize({0x48, 0x89, 0x12}, &shifted) == 8 && shifted == -1, "mov [rdx], rdx would be replayed through rdx");
+    Require(StoreSize({0x4C, 0x89, 0x04, 0x0A}, &shifted) == 8 && shifted == 2, "mov [rdx+rcx], r8 would not be replayed through rdx");
+    Require(StoreSize({0xC7, 0x02, 0x78, 0x56, 0x34, 0x12}) == 4 && StoreSize({0x48, 0xC7, 0x02, 0, 0, 0, 0}) == 8 &&
+                StoreSize({0xC6, 0x02, 0x01}) == 1 && StoreSize({0x66, 0xC7, 0x02, 0x01, 0x00}) == 2,
+            "wrong width for an immediate store");
+    Require(StoreSize({0xC7, 0x0A, 0, 0, 0, 0}) == 0, "an invalid C7 encoding was accepted as a store");
+    Require(StoreSize({0x0F, 0x11, 0x02}) == 16 && StoreSize({0x66, 0x0F, 0x11, 0x02}) == 16 &&
+                StoreSize({0xF3, 0x0F, 0x11, 0x02}) == 4 && StoreSize({0xF2, 0x0F, 0x11, 0x02}) == 8,
+            "wrong width for movups, movupd, movss or movsd stores");
+    Require(StoreSize({0x0F, 0x29, 0x02}) == 16 && StoreSize({0x66, 0x0F, 0x7F, 0x02}) == 16 &&
+                StoreSize({0xF3, 0x0F, 0x7F, 0x02}) == 16 && StoreSize({0x66, 0x0F, 0xE7, 0x02}) == 16,
+            "wrong width for an aligned, integer or non-temporal vector store");
+    Require(StoreSize({0x66, 0x0F, 0xD6, 0x02}) == 8 && StoreSize({0x66, 0x0F, 0x7E, 0x02}) == 4 &&
+                StoreSize({0x66, 0x48, 0x0F, 0x7E, 0x02}) == 8 && StoreSize({0x0F, 0x13, 0x02}) == 8 &&
+                StoreSize({0x0F, 0xC3, 0x02}) == 4 && StoreSize({0x48, 0x0F, 0xC3, 0x02}) == 8,
+            "wrong width for a scalar vector or non-temporal store");
+    Require(StoreSize({0xC5, 0xF8, 0x11, 0x02}) == 16 && StoreSize({0xC5, 0xFC, 0x11, 0x02}) == 32 &&
+                StoreSize({0xC5, 0xFE, 0x7F, 0x02}) == 32 && StoreSize({0xC5, 0xFA, 0x11, 0x02}) == 4 &&
+                StoreSize({0xC5, 0xF9, 0xD6, 0x02}) == 8 && StoreSize({0xC4, 0xE1, 0xF9, 0x7E, 0x02}) == 8,
+            "wrong width for a VEX store");
+    Require(StoreSize({0xC5, 0xF0, 0x11, 0x02}) == 0, "a VEX store with a vvvv operand was accepted");
+    Require(StoreSize({0xF3, 0x0F, 0x7E, 0x02}) == 0, "movq xmm, [rdx] was decoded as a store");
+    Require(StoreSize({0x48, 0x8B, 0x02}) == 0 && StoreSize({0x01, 0x02}) == 0 && StoreSize({0xF3, 0xAB}) == 0 &&
+                StoreSize({0x48, 0x87, 0x02}) == 0 && StoreSize({0xF0, 0x48, 0x89, 0x02}) == 0,
+            "a load, a read-modify-write or a string store was decoded as a plain store");
+    Require(StoreSize({0x48, 0x89, 0x05, 0, 0, 0, 0}) == 0 && StoreSize({0x64, 0x48, 0x89, 0x02}) == 0 &&
+                StoreSize({0x48, 0x89, 0xC2}) == 0 && StoreSize({0xF3, 0x89, 0x02}) == 0,
+            "a RIP-relative, segment, register or prefixed store was accepted");
+}
+
 void BulkStoreDecoding() {
     constexpr std::uint64_t Address = 0x3ffc;
     constexpr std::uint64_t DirectionFlag = 0x400;
@@ -384,10 +458,90 @@ void Replaying() {
 #endif
 }
 
+#ifndef _WIN32
+void StoreThrough(std::uint64_t address, std::uint64_t value, std::uint64_t& base_after) {
+    std::uint64_t base = address;
+    asm volatile("mov %1, (%0)" : "+d"(base) : "c"(value) : "memory");
+    base_after = base;
+}
+
+void StoreByte(std::uint64_t address, std::uint8_t value) {
+    asm volatile("movb %1, (%0)" : : "d"(address), "c"(value) : "memory");
+}
+
+void StoreImmediate(std::uint64_t address) {
+    asm volatile("movl $0x5a5aa5a5, (%0)" : : "d"(address) : "memory");
+}
+
+void StoreVector(std::uint64_t address, const std::uint8_t* bytes) {
+    asm volatile("movups (%1), %%xmm0\n\tmovups %%xmm0, (%0)" : : "d"(address), "r"(bytes) : "xmm0", "memory");
+}
+
+void StoreSelf(std::uint64_t address) {
+    asm volatile("mov %0, (%0)" : : "d"(address) : "memory");
+}
+
+void AddInPlace(std::uint64_t address, std::uint32_t value) {
+    asm volatile("addl %1, (%0)" : : "d"(address), "c"(value) : "cc", "memory");
+}
+
+template <typename Body>
+Outcome RunStore(Body&& body, bool eligible = true) {
+    g_stored_begin = 0;
+    g_stored_size  = 0;
+    const int stores = g_store_replays;
+    const auto outcome = Run(std::forward<Body>(body), eligible);
+    Require(g_store_replays - stores == outcome.replays, "a replayed store did not report its range on the single-step event");
+    return outcome;
+}
+
+std::uint64_t Backed(std::size_t offset) {
+    std::uint64_t value = 0;
+    std::memcpy(&value, g_backing + offset, sizeof(value));
+    return value;
+}
+
+void StoreReplaying() {
+    constexpr std::uint64_t Value = 0x0123456789abcdefull;
+    std::uint64_t           base  = 0;
+    auto result = RunStore([&] { StoreThrough(Address(256), Value, base); });
+    Require(result.replays == 1 && result.fallbacks == 0, "a store into a page the GPU wrote elsewhere was not replayed on the backing view");
+    Require(Backed(256) == Value && base == Address(256), "a replayed store missed the backing view or left rdx shifted");
+    Require(g_stored_begin == Address(256) && g_stored_size == 8, "a replayed store reported a wrong range");
+
+    result = RunStore([&] { StoreByte(Address(300), 0x7e); });
+    Require(result.replays == 1 && result.fallbacks == 0 && g_backing[300] == 0x7e, "a byte store was not replayed");
+    Require(g_stored_begin == Address(300) && g_stored_size == 1, "a replayed byte store reported a wrong range");
+
+    result = RunStore([&] { StoreImmediate(Address(320)); });
+    Require(result.replays == 1 && result.fallbacks == 0 && static_cast<std::uint32_t>(Backed(320)) == 0x5a5aa5a5u,
+            "an immediate store was not replayed");
+    Require(g_stored_size == 4, "a replayed immediate store reported a wrong width");
+
+    alignas(16) std::uint8_t vector[16];
+    for (std::size_t i = 0; i < sizeof(vector); i++) vector[i] = static_cast<std::uint8_t>(0xc0 + i);
+    result = RunStore([&] { StoreVector(Address(384), vector); });
+    Require(result.replays == 1 && result.fallbacks == 0 && std::memcmp(g_backing + 384, vector, sizeof(vector)) == 0,
+            "a vector store was not replayed");
+    Require(g_stored_begin == Address(384) && g_stored_size == 16, "a replayed vector store reported a wrong range");
+
+    result = RunStore([&] { StoreThrough(Address(448), Value, base); }, false);
+    Require(result.replays == 0 && result.fallbacks == 1 && Backed(448) == Value, "an ineligible store was replayed or lost");
+
+    result = RunStore([&] { StoreSelf(Address(512)); });
+    Require(result.replays == 0 && result.fallbacks == 1 && Backed(512) == Address(512), "mov [rdx], rdx was replayed");
+
+    std::memcpy(g_backing + 576, &Value, sizeof(Value));
+    result = RunStore([&] { AddInPlace(Address(576), 1); });
+    Require(result.replays == 0 && result.fallbacks >= 1 && Backed(576) == Value + 1, "a read-modify-write was replayed as a store");
+}
+#endif
+
 }
 
 int main() {
     Decoding();
+    StoreDecoding();
     BulkStoreDecoding();
 #ifdef _WIN32
     const HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, PageSize, nullptr);
@@ -418,6 +572,9 @@ int main() {
     Require(std::signal(SIGUSR1, OnUser) != SIG_ERR, "signal failed");
 #endif
     Replaying();
+#ifndef _WIN32
+    StoreReplaying();
+#endif
     g_snapshot_bytes.store(8);
     g_snapshot_value = reinterpret_cast<std::uint64_t>(&g_snapshot_value);
     std::uint64_t captured = 0;
