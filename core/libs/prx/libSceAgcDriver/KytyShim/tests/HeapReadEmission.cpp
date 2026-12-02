@@ -855,8 +855,20 @@ void CheckLiveFormattedComputeDecoder() {
 	}
 	Check(labels == 1u && switches == 0u && cond_branches == 0u,
 	      "live formatted decoder: helper is single-block and branchless");
-	std::printf("%s: live formatted decoder: %zu label(s), %zu switch(es), %zu branch(es), %zu words\n", g_name,
-	            labels, switches, cond_branches, compiled.spirv.size());
+	size_t module_switches = 0;
+	bool   has_subword_cap = false;
+	for (const auto& inst: instructions) {
+		module_switches += inst.op == spv::OpSwitch ? 1u : 0u;
+		if (inst.op == spv::OpCapability && inst.words.size() >= 2u &&
+		    (inst.words[1] == spv::CapabilityStorageBuffer8BitAccess ||
+		     inst.words[1] == spv::CapabilityStorageBuffer16BitAccess)) {
+			has_subword_cap = true;
+		}
+	}
+	Check(module_switches == 0u, "live formatted decoder: read-only module emits zero switches");
+	Check(!has_subword_cap, "live formatted decoder: read-only module omits subword storage capabilities");
+	std::printf("%s: live formatted decoder: %zu label(s), %zu switch(es), %zu module switch(es), %zu branch(es), %zu words\n",
+	            g_name, labels, switches, module_switches, cond_branches, compiled.spirv.size());
 }
 
 }

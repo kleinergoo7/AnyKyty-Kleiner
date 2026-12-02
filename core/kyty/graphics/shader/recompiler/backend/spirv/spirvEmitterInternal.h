@@ -219,7 +219,6 @@ struct EmitterState {
 		uint32_t count = 0;
 		uint32_t step = 0;
 		uint32_t base_mask = 0;
-		uint32_t load_width = 0;
 		uint32_t store_width = 0;
 		uint32_t is_uint = 0;
 		uint32_t is_sint = 0;
