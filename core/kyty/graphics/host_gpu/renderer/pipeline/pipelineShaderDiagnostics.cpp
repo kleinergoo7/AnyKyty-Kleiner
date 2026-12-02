@@ -119,6 +119,7 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 		                        message);
 	});
 	spvtools::ValidatorOptions validator_options;
+	validator_options.SetUniformBufferStandardLayout(true);
 	validator_options.SetAllowOffsetTextureOperand(maintenance8_enabled);
 	if (tools.Validate(spirv.data(), spirv.size(), validator_options)) {
 		return;
