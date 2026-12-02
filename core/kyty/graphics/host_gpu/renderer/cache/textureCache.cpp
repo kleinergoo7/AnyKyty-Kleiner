@@ -94,6 +94,7 @@ constexpr uint64_t GcPressuredAge = 8;
 	const auto extent = info.MipExtent(base);
 	chain.extent           = {extent.width, extent.height, info.extent.depth};
 	chain.resources.levels = info.resources.levels - base;
+	chain.pitch            = 0;
 	chain.data.size        = 0;
 	chain.UpdateSize();
 	if (chain.data.size == 0 || chain.data.size > info.data.size ||
@@ -2366,7 +2367,11 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 
 	const uint32_t requested_block = requested.bytes_per_block * requested.samples;
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
-	if (requested.data.address == cached.info.data.address &&
+	const bool     mismatched_chain =
+	    !requested.IsVolume() && !cached.info.IsVolume() && requested.IsBlock() &&
+	    cached.info.IsBlock() && requested.resources != cached.info.resources &&
+	    requested.extent != cached.info.extent;
+	if (!mismatched_chain && requested.data.address == cached.info.data.address &&
 	    requested.BlockExtent() == cached.info.BlockExtent() && requested_block == cached_block) {
 		if (speculative && (cached.info.IsDepth() || requested.IsDepth()) &&
 		    DepthOverlapNeedsRecreate(requested, binding, cached)) {
