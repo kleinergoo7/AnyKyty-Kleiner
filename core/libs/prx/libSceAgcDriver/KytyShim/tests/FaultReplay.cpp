@@ -9,6 +9,7 @@
 #include <initializer_list>
 #include <span>
 #include <utility>
+#include <cpuid.h>
 #ifndef _WIN32
 #include <csignal>
 #include <sys/mman.h>
@@ -28,6 +29,7 @@ std::uint8_t*              g_backing = nullptr;
 std::atomic<int>           g_replays {0};
 std::atomic<int>           g_fallbacks {0};
 std::atomic<int>           g_traps {0};
+std::atomic<int>           g_steps {0};
 std::atomic<bool>          g_eligible {true};
 std::atomic<std::size_t>   g_snapshot_bytes {0};
 alignas(8) std::uint64_t    g_snapshot_value = 0;
@@ -85,6 +87,16 @@ void NoteFinished(const Replay::StoreRange& stored) {
     g_stored_size  = stored.size;
 }
 
+bool StepReadFault(Replay::Context& context, std::uint64_t address) {
+    const auto protected_by_us = [](std::uint64_t ea) {
+        const auto guest = reinterpret_cast<std::uint64_t>(g_guest);
+        return g_eligible.load() && ea >= guest && ea < guest + PageSize;
+    };
+    if (!Replay::StepAddressOnly(context, address, protected_by_us)) return false;
+    ++g_steps;
+    return true;
+}
+
 bool ReplayReadFault(Replay::Context& context, std::uint64_t address) {
     const auto eligible = [](std::uint64_t, std::uint64_t) { return g_eligible.load(); };
     if (g_snapshot_bytes.load() != 0) {
@@ -119,6 +131,7 @@ LONG CALLBACK OnVectoredException(EXCEPTION_POINTERS* exception) {
     const auto guest = reinterpret_cast<std::uint64_t>(g_guest);
     if (address < guest || address - guest >= PageSize) return EXCEPTION_CONTINUE_SEARCH;
     const bool write = record.ExceptionInformation[0] == 1;
+    if (!write && StepReadFault(context, address)) return EXCEPTION_CONTINUE_EXECUTION;
     if (write ? ReplayWriteFault(context, address) : ReplayReadFault(context, address)) return EXCEPTION_CONTINUE_EXECUTION;
     ++g_fallbacks;
     return ProtectGuest(true, write) ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
@@ -128,6 +141,7 @@ void OnSegv(int, siginfo_t* info, void* native) {
     auto&      context = *static_cast<ucontext_t*>(native);
     const auto address = reinterpret_cast<std::uint64_t>(info->si_addr);
     const bool write   = (static_cast<std::uint64_t>(context.uc_mcontext.gregs[REG_ERR]) & 2u) != 0;
+    if (!write && StepReadFault(context, address)) return;
     if (write ? ReplayWriteFault(context, address) : ReplayReadFault(context, address)) {
         if (g_raise_on_replay.exchange(false)) ::raise(SIGUSR1);
         return;
@@ -458,6 +472,50 @@ void Replaying() {
 #endif
 }
 
+bool HasMonitorX() {
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    return __get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx) != 0 && (ecx & (1u << 29u)) != 0;
+}
+
+void MonitorX(std::uint64_t address) {
+    asm volatile(".byte 0x0f, 0x01, 0xfa" : : "a"(address), "c"(0u), "d"(0u) : "memory");
+}
+
+void WaitX() {
+    asm volatile(".byte 0x0f, 0x01, 0xfb" : : "a"(0u), "c"(2u), "b"(1000u) : "memory");
+}
+
+void AddressOnly() {
+    const std::array<std::uint8_t, 3> monitorx {0x0F, 0x01, 0xFA};
+    const std::array<std::uint8_t, 3> mwaitx {0x0F, 0x01, 0xFB};
+    const std::array<std::uint8_t, 3> rdtscp {0x0F, 0x01, 0xF9};
+    const std::array<std::uint8_t, 3> monitor {0x0F, 0x01, 0xC8};
+    const std::array<std::uint8_t, 3> load64 {0x48, 0x8B, 0x02};
+    Require(Replay::AddressOnlyLength(monitorx.data()) == 3, "monitorx is not stepped over as an access without data");
+    Require(!Replay::AddressOnlyLength(mwaitx.data()) && !Replay::AddressOnlyLength(rdtscp.data()) &&
+                !Replay::AddressOnlyLength(monitor.data()) && !Replay::AddressOnlyLength(load64.data()),
+            "an instruction other than monitorx is stepped over");
+    if (!HasMonitorX()) {
+        std::puts("kyty_shim_fault_replay: this processor has no monitorx, the stepped monitorx is not run");
+        return;
+    }
+    int           steps  = g_steps;
+    std::uint64_t value  = 0;
+    auto          result = Run([&] {
+        MonitorX(Address(64));
+        WaitX();
+        value = LoadSelf(Address(64));
+    });
+    Require(g_steps - steps == 1, "monitorx on a page the GPU tracking protects was not stepped over");
+    Require(result.replays == 1 && result.fallbacks == 0,
+            "monitorx gave the page back or the read after it was not replayed on the backing");
+    Require(value == Word, "the read after a stepped monitorx read a wrong value");
+    steps  = g_steps;
+    result = Run([&] { MonitorX(Address(64)); }, false);
+    Require(g_steps == steps && result.replays == 0 && result.fallbacks == 1,
+            "monitorx was stepped over on a page the GPU tracking does not protect");
+}
+
 #ifndef _WIN32
 void StoreThrough(std::uint64_t address, std::uint64_t value, std::uint64_t& base_after) {
     std::uint64_t base = address;
@@ -572,6 +630,7 @@ int main() {
     Require(std::signal(SIGUSR1, OnUser) != SIG_ERR, "signal failed");
 #endif
     Replaying();
+    AddressOnly();
 #ifndef _WIN32
     StoreReplaying();
 #endif

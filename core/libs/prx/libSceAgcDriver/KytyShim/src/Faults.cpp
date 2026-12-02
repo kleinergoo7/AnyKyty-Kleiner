@@ -135,6 +135,13 @@ bool TryReplayOnBacking(FaultContext& context, std::uint64_t address) {
     return true;
 }
 
+bool StepAddressOnlyRead(FaultContext& context, std::uint64_t address) {
+    namespace Memory = Libs::LibKernel::Memory;
+    return FaultReplay::StepAddressOnly(context, address, [](std::uint64_t ea) {
+        return Memory::MayFaultOnGpuRead(ea, 1) || Memory::TextureGpuModified(ea, 1);
+    });
+}
+
 bool TryReplayWriteOnBacking(FaultContext& context, std::uint64_t address) {
     namespace Memory = Libs::LibKernel::Memory;
     if (!ReplayReady() || Libs::Graphics::GuestGpu::IsCommandProcessorThread()) return false;
@@ -217,6 +224,9 @@ bool ResolveFault(FaultContext& context, GpuAccess access, std::uint64_t address
     }
     if (const auto length = Walker::SrtWalkerAheadLoadLength(rip, address); length != 0) {
         CompleteWalkerLoad(context, length, 0);
+        return true;
+    }
+    if (access == GpuAccess::Read && StepAddressOnlyRead(context, address)) {
         return true;
     }
     if (access == GpuAccess::Read && TryReplayOnBacking(context, address)) {
