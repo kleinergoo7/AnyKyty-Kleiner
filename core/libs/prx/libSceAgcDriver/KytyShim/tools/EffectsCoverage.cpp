@@ -70,7 +70,7 @@ struct GenericFit {
 	IR::ResourceSpecialization shape;
 };
 
-GenericFit TranslateGeneric(const ManifestModule& module, const Code& code) {
+GenericFit TranslateGeneric(const ManifestModule& module, const Code& code, bool runtime_samplers = false) {
 	GenericFit fit;
 	const auto text = code.find(module.code_hash);
 	if (text == code.end()) return {.refusal = "code_missing"};
@@ -88,11 +88,12 @@ GenericFit TranslateGeneric(const ManifestModule& module, const Code& code) {
 	Recompiler::CompileOptions options;
 	std::visit([&](const auto& info) { options = StageCompileOptions(info, 0u); }, copy.input);
 	const std::vector<uint32_t> user_data(copy.user_data_count);
-	options.generic_graphics = true;
-	options.shader_hash      = module.ProgramHash();
-	options.user_data        = user_data;
-	options.back_code        = back;
-	options.dump_ir          = false;
+	options.generic_graphics            = true;
+	options.runtime_sampler_descriptors = runtime_samplers;
+	options.shader_hash                 = module.ProgramHash();
+	options.user_data                   = user_data;
+	options.back_code                   = back;
+	options.dump_ir                     = false;
 	try {
 		auto source = Recompiler::PrepareShaderSource(text->second, options);
 		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return {.refusal = "calls"};
@@ -575,6 +576,27 @@ std::string MissReason(const Source& source, const PipelineManifest& recorded, c
 
 }
 
+std::string SamplersText(const IR::ResourcePlan& plan) {
+	std::string text;
+	for (const auto& sampler: plan.info.samplers) {
+		text += text.empty() ? "" : ",";
+		if (sampler.runtime_descriptor) {
+			text += "rt";
+			continue;
+		}
+		const auto& source = plan.descriptor_sources[sampler.source];
+		if (!source.indirect_descriptor) {
+			text += "d";
+			continue;
+		}
+		const auto& indirect = *source.indirect_descriptor;
+		text += indirect.table_array ? "tab" : indirect.selector ? "sel" : indirect.pointer_table ? "ptr" : "ind";
+		if (!indirect.sources.empty()) text += fmt::format("{}", indirect.sources.size());
+		if (indirect.table_scalar) text += "s";
+	}
+	return text;
+}
+
 static int RecipeFit(const Source& recorded, const Code& code, uint32_t threads, size_t list) {
 	std::vector<uint32_t> exact;
 	std::vector<uint32_t> generic;
@@ -611,6 +633,13 @@ static int RecipeFit(const Source& recorded, const Code& code, uint32_t threads,
 		if (module.runtime_buffers) verdict = "rb " + verdict;
 		programs[verdict].insert(module.ProgramHash());
 		++modules[verdict];
+		if (listed.size() < list && module.runtime_samplers) {
+			const auto rs = TranslateGeneric(module, code, true);
+			listed.push_back(fmt::format("  {:016x} samplers {} (rs translation: {} samplers {} shape {})",
+			                             static_cast<unsigned long long>(module.ProgramHash()), SamplersText(fit.plan),
+			                             rs.refusal.empty() ? "accepted" : rs.refusal, SamplersText(rs.plan),
+			                             rs.shape.samplers.size()));
+		}
 		if (listed.size() < list)
 			listed.push_back(fmt::format("  {:016x} {}: {}\n    exact   {}\n    generic {}",
 			                             static_cast<unsigned long long>(module.ProgramHash()), module.stage == ShaderType::Pixel ? "ps" : module.stage == ShaderType::Mesh ? "ms" : "vs", verdict,
@@ -624,10 +653,56 @@ static int RecipeFit(const Source& recorded, const Code& code, uint32_t threads,
 	return 0;
 }
 
+static int RuntimeSamplerCensus(const Source& recorded, const Code& code, uint32_t threads, size_t list) {
+	std::map<uint64_t, uint32_t> programs;
+	for (uint32_t i = 0; i < recorded.all.modules.size(); ++i) {
+		const auto& module = recorded.all.modules[i];
+		if (module.generic_graphics && module.stage == ShaderType::Pixel) programs.try_emplace(module.ProgramHash(), i);
+	}
+	std::vector<std::pair<uint64_t, uint32_t>> work(programs.begin(), programs.end());
+	std::vector<std::string>                   verdicts(work.size());
+	std::atomic<size_t>                        next {0};
+	std::vector<std::thread>                   workers;
+	for (uint32_t t = 0; t < std::max(threads, 1u); ++t) {
+		workers.emplace_back([&] {
+			for (size_t n = next++; n < work.size(); n = next++) {
+				const auto& module = recorded.all.modules[work[n].second];
+				const auto  normal = TranslateGeneric(module, code);
+				if (!normal.refusal.empty()) {
+					verdicts[n] = "gg refused";
+					continue;
+				}
+				if (!IR::HasIndirectSamplers(normal.plan)) {
+					verdicts[n] = "no indirect sampler";
+					continue;
+				}
+				const auto rs = TranslateGeneric(module, code, true);
+				const bool runtime =
+				    std::ranges::any_of(rs.plan.info.samplers, [](const IR::SamplerResource& s) { return s.runtime_descriptor; });
+				verdicts[n] = !rs.refusal.empty() ? "indirect, rs refused: " + rs.refusal
+				              : runtime          ? "indirect, rs form accepted"
+				                                 : "indirect, rs has no run-time sampler";
+			}
+		});
+	}
+	for (auto& worker: workers) worker.join();
+	std::map<std::string, uint32_t> counts;
+	for (const auto& verdict: verdicts) ++counts[verdict];
+	std::printf("run-time sampler census of %zu generic pixel programs\n", work.size());
+	for (const auto& [verdict, count]: counts) std::printf("  %-40s %5u\n", verdict.c_str(), count);
+	size_t listed = 0;
+	for (size_t n = 0; n < work.size() && listed < list; ++n) {
+		if (verdicts[n].rfind("indirect", 0) != 0) continue;
+		++listed;
+		std::printf("  %016llx %s\n", static_cast<unsigned long long>(work[n].first), verdicts[n].c_str());
+	}
+	return 0;
+}
+
 int RunEffectsCoverage(int argc, char** argv) {
 	if (argc < 4) {
 		std::fprintf(stderr, "usage: kyty_graphics_bench --effects-coverage CODE RECORDED.kpm [--source NAME=FILE.kpm]... "
-		                     "[--threads N] [--no-translate] [--static-depth-clip] [--list N] [--recipe-fit]\n");
+		                     "[--threads N] [--no-translate] [--static-depth-clip] [--list N] [--recipe-fit] [--rs-census]\n");
 		return 2;
 	}
 	std::vector<std::pair<std::string, std::string>> sources;
@@ -636,6 +711,7 @@ int RunEffectsCoverage(int argc, char** argv) {
 	bool                                             dynamic_clip = true;
 	size_t                                           list      = 0;
 	bool                                             fit       = false;
+	bool                                             census    = false;
 	for (int i = 4; i < argc; ++i) {
 		const std::string_view arg = argv[i];
 		if (arg == "--source" && i + 1 < argc) {
@@ -649,6 +725,8 @@ int RunEffectsCoverage(int argc, char** argv) {
 			translate = false;
 		} else if (arg == "--recipe-fit") {
 			fit = true;
+		} else if (arg == "--rs-census") {
+			census = true;
 		} else if (arg == "--static-depth-clip") {
 			dynamic_clip = false;
 		} else if (arg == "--list" && i + 1 < argc) {
@@ -669,6 +747,7 @@ int RunEffectsCoverage(int argc, char** argv) {
 	std::vector<ManifestPipeline> recorded_pipelines;
 	if (!LoadSource("recorded", argv[3], recorded, &recorded_pipelines)) return 3;
 	if (fit) return RecipeFit(recorded, code, threads, list);
+	if (census) return RuntimeSamplerCensus(recorded, code, threads, list);
 
 	std::vector<int8_t>      accepted(recorded.all.modules.size(), 1);
 	std::vector<std::string> refusal(recorded.all.modules.size());
