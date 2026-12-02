@@ -29,6 +29,8 @@
 #include <tuple>
 #include <vector>
 
+bool ReadHostMemory(void*, uint64_t address, std::span<uint32_t> values);
+
 namespace {
 
 using namespace Libs::Graphics;
@@ -415,6 +417,13 @@ std::array<uint32_t, 4> BufferDescriptor(const void* data, uint32_t records, uin
 	        word3};
 }
 
+struct SharedModule {
+	std::vector<uint32_t>                             spirv;
+	std::optional<Recompiler::IR::CompiledShaderInfo> info;
+	Recompiler::IR::ResourceSpecialization            specialization;
+	uint32_t                                          compiles = 0;
+};
+
 struct Dispatch {
 	const char*                        name = nullptr;
 	std::span<const uint32_t>          code;
@@ -438,6 +447,9 @@ struct Dispatch {
 	bool                               indirect_threads   = false;
 	uint32_t                           extent             = 0;
 	std::vector<uint32_t>*             spirv              = nullptr;
+	bool                               read_memory        = false;
+	bool                               scalar_reads_feed  = false;
+	SharedModule*                      shared             = nullptr;
 };
 
 struct ClassTexture {
@@ -504,11 +516,19 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	if (stored_word) *stored_word = StoredWord(translated.program);
 	const bool lane_local         = translated.program.lane_local;
 	auto       plan               = Recompiler::IR::ExtractResourcePlan(translated.program);
+	if (dispatch.scalar_reads_feed) {
+		for (const auto& memory: plan.memory_info) {
+			if (memory.kind == Recompiler::IR::ResourceKind::ScalarBuffer && memory.resource < plan.buffer_feeds_descriptors.size())
+				plan.buffer_feeds_descriptors[memory.resource] = 1u;
+		}
+		Require(std::ranges::count(plan.buffer_feeds_descriptors, 1u) == 1, what + ": one buffer feeds a descriptor");
+	}
 	for (uint32_t image = 0; image < plan.info.images.size(); ++image) {
 		if (Recompiler::IR::ComputeHeapImage(plan, image) || Recompiler::IR::ComputeBankImage(plan, image))
 			plan.stage = ShaderType::Pixel;
 	}
 	const Recompiler::IR::SrtRuntime       runtime {.user_data = dispatch.user_data,
+	                                                .read_specialization_memory = dispatch.read_memory ? ReadHostMemory : nullptr,
 	                                                .runtime_compute_buffer_addresses = !dispatch.specialize_buffers};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
@@ -560,11 +580,21 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 		Require(snapshot.samplers.size() == 1 && snapshot.samplers.front().dwords[0] == *dispatch.sampler_word,
 		        what + ": sampler dword 0 did not match the saved value");
 	}
-	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
-	RequireValid(compiled.spirv, what);
-	if (dispatch.spirv != nullptr) *dispatch.spirv = compiled.spirv;
-	const auto info = std::move(compiled.program).TakeCompiledInfo();
-	const auto subgroup32 = ComputeSubgroup32(gpu, dispatch.threads);
+	SharedModule local;
+	auto&        built = dispatch.shared != nullptr ? *dispatch.shared : local;
+	if (built.info) {
+		Require(specialization == built.specialization, what + ": the dispatch needs another module than the shared one");
+	} else {
+		auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization, 0u);
+		RequireValid(compiled.spirv, what);
+		built.info           = std::move(compiled.program).TakeCompiledInfo();
+		built.spirv          = std::move(compiled.spirv);
+		built.specialization = specialization;
+		built.compiles++;
+	}
+	if (dispatch.spirv != nullptr) *dispatch.spirv = built.spirv;
+	const auto& info       = *built.info;
+	const auto  subgroup32 = ComputeSubgroup32(gpu, dispatch.threads);
 	if (dispatch.cube_array) Require(lane_local, what + ": the shader needs a host subgroup of 32");
 	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
 		std::printf("%s: %s: skipped, the program needs a 32-lane compute subgroup\n", Name, dispatch.name);
@@ -712,8 +742,8 @@ bool Run(const Gpu& gpu, const Dispatch& dispatch, std::optional<uint32_t>* stor
 	pipeline_layout_info.pPushConstantRanges    = &push_range;
 	const auto pipeline_layout = Checked(gpu.device.createPipelineLayout(pipeline_layout_info), "pipeline layout creation");
 	vk::ShaderModuleCreateInfo module_info;
-	module_info.codeSize = compiled.spirv.size() * sizeof(uint32_t);
-	module_info.pCode    = compiled.spirv.data();
+	module_info.codeSize = built.spirv.size() * sizeof(uint32_t);
+	module_info.pCode    = built.spirv.data();
 	const auto module    = Checked(gpu.device.createShaderModule(module_info), "module creation");
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup;
 	vk::ComputePipelineCreateInfo                         pipeline_info;
@@ -2490,6 +2520,92 @@ void RuntimeSwizzledAddressing(const Gpu& gpu) {
 	}
 }
 
+void RuntimeFeedingStrides(const Gpu& gpu) {
+	constexpr std::array<uint32_t, 12> code {0xf4280400u, 0xfa000000u, 0x34080083u, 0xbf8cc07fu, 0xe0302010u, 0x80000100u,
+	                                         0xe0302000u, 0x80040200u, 0xbf8c3f70u, 0xe0741000u, 0x80010104u, 0xbf810000u};
+	struct Shape {
+		uint32_t stride;
+		bool     swizzle;
+		uint32_t index_stride;
+		bool     add_tid;
+		uint32_t oob;
+		uint32_t records;
+	};
+	constexpr std::array table {
+	    Shape {20u, false, 0u, false, 0u, 40u},  Shape {24u, false, 0u, false, 0u, 50u},
+	    Shape {0u, false, 0u, false, 0u, 4096u}, Shape {0u, false, 0u, false, 3u, 64u},
+	    Shape {32u, true, 1u, false, 0u, 64u},   Shape {16u, false, 0u, true, 1u, 4096u},
+	    Shape {28u, false, 0u, false, 3u, 30u},  Shape {12u, true, 3u, true, 3u, 100u},
+	};
+	constexpr std::array<std::array<uint32_t, 3>, 3> elements {{{4u, 0u, 64u}, {8u, 0u, 30u}, {12u, 0u, 64u}}};
+	alignas(256) static std::array<uint32_t, 32768> feeding {};
+	alignas(256) static std::array<uint32_t, 4096>  element_words {};
+	alignas(256) static std::array<uint32_t, Threads * 2u> natural_output {};
+	alignas(256) static std::array<uint32_t, Threads * 2u> runtime_output {};
+	const auto word3 = [](uint32_t oob, uint32_t index_stride, bool add_tid) {
+		return 0xfacu | (20u << 12u) | (index_stride << 21u) | (add_tid ? 1u << 23u : 0u) | (1u << 24u) | (oob << 28u);
+	};
+	for (uint32_t word = 0; word < element_words.size(); ++word) element_words[word] = 0x51ed0000u ^ (word * 0x2545f491u);
+	SharedModule shared;
+	for (uint32_t index = 0; index < table.size(); ++index) {
+		const auto& shape   = table[index];
+		const auto& element = elements[index % elements.size()];
+		const auto  name    = "run-time strides of a buffer that feeds a descriptor, shape " + std::to_string(index);
+		for (uint32_t word = 0; word < feeding.size(); ++word) feeding[word] = word * 0x9e3779b1u ^ (word << 9u) ^ index;
+		const auto child = BufferDescriptor(element_words.data(), element[2], element[0], word3(element[1], 0u, false));
+		std::ranges::copy(child, feeding.begin());
+		auto root =
+		    BufferDescriptor(feeding.data(), shape.records, shape.stride, word3(shape.oob, shape.index_stride, shape.add_tid));
+		if (shape.swizzle) root[1] |= 1u << 31u;
+		std::array<uint32_t, UserDataDwords> user {};
+		std::ranges::copy(root, user.begin());
+		for (auto* output: {&natural_output, &runtime_output}) {
+			output->fill(0xdeadbeefu);
+			const bool runtime = output == &runtime_output;
+			std::ranges::copy(BufferDescriptor(output->data(), static_cast<uint32_t>(output->size() * 4u), 0u, word3(3u, 0u, false)),
+			                  user.begin() + 4);
+			Dispatch dispatch;
+			dispatch.name               = name.c_str();
+			dispatch.code               = code;
+			dispatch.threads            = Threads;
+			dispatch.user_data          = user;
+			dispatch.read_memory        = true;
+			dispatch.scalar_reads_feed  = true;
+			dispatch.specialize_buffers = !runtime;
+			dispatch.shared             = runtime ? &shared : nullptr;
+			Require(Run(gpu, dispatch), name + ": the dispatch did not run");
+		}
+		uint32_t mismatches = 0;
+		for (uint32_t word = 0; word < natural_output.size() && mismatches < 4u; ++word) {
+			if (natural_output[word] == runtime_output[word]) continue;
+			++mismatches;
+			Check(false, name + ": word " + std::to_string(word) + " specialized " + Hex(natural_output[word]) + " run-time " +
+			                 Hex(runtime_output[word]));
+		}
+		for (uint32_t tid = 0; tid < Threads; ++tid) {
+			const auto* lane = &runtime_output[tid * 2u];
+			const bool linear = !shape.swizzle && !shape.add_tid && shape.oob == 0u && shape.stride >= 20u;
+			if (linear) {
+				const auto expected = tid < shape.records ? feeding[(tid * shape.stride + 16u) / 4u] : 0u;
+				Check(lane[0] == expected, name + ": thread " + std::to_string(tid) + " read " + Hex(lane[0]) +
+				                               " from the feeding buffer, expected " + Hex(expected));
+			}
+			const auto element_word = tid < element[2] ? element_words[tid * element[0] / 4u] : 0u;
+			Check(lane[1] == element_word, name + ": thread " + std::to_string(tid) + " read " + Hex(lane[1]) +
+			                                   " through the fed descriptor, expected " + Hex(element_word));
+		}
+	}
+	Check(!shared.specialization.buffers.empty() &&
+	          std::ranges::all_of(shared.specialization.buffers,
+	                              [](const auto& buffer) {
+		                              return (buffer.packed_stride & Recompiler::IR::RuntimeBufferAddressing) != 0u;
+	                              }),
+	      "run-time strides of a buffer that feeds a descriptor: a buffer of the shared module keeps its stride in the key");
+	Check(shared.compiles == 1u, "run-time strides of a buffer that feeds a descriptor: " + std::to_string(shared.compiles) +
+	                                 " modules for " + std::to_string(table.size()) + " shapes");
+	std::printf("%s: one module served %zu buffer shapes that feed a descriptor\n", Name, table.size());
+}
+
 void DirectImageBanks(const Gpu& gpu) {
 	using F = Prospero::BufferFormat;
 	constexpr std::array<uint32_t, 8> load {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
@@ -2682,8 +2798,6 @@ constexpr uint32_t TableLimit      = 4096u;
 alignas(256) std::array<uint8_t, TableTextures * 0x100u> g_table_texels {};
 alignas(256) std::array<uint32_t, 0x80u>                  g_tables {};
 alignas(256) std::array<uint32_t, TableLanes * 4u>        g_table_output {};
-
-bool ReadHostMemory(void*, uint64_t address, std::span<uint32_t> values);
 
 struct RefusingImageHeap final: Recompiler::IR::ImageHeapSource {
 	bool Acquire(const Recompiler::IR::ImageHeapRequest&, Recompiler::IR::ImageHeapView&) override { return false; }
@@ -3499,6 +3613,7 @@ int main(int argc, char** argv) {
 		RuntimeFormatStores(*gpu);
 		RuntimeFormatLoads16(*gpu);
 		RuntimeSwizzledAddressing(*gpu);
+		RuntimeFeedingStrides(*gpu);
 	} else if (test == "dispatch-modes") {
 		DispatchModesShareOneModule(*gpu);
 	} else if (test == "direct-image-banks") {
