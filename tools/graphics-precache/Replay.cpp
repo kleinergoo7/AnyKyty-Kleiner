@@ -95,7 +95,7 @@ struct PipelineCacheTestAccess {
 			pipeline.pipeline = nullptr;
 			lastResult = VK_NOT_READY;
 			requireCacheHit = true;
-			const bool ready = linked && cache.m_libraries->Link(pipeline, key, stages, true);
+			const bool ready = linked && cache.m_libraries->Link(pipeline, key, stages, PipelineLibraries::LinkMode::Ready);
 			requireCacheHit = false;
 			std::printf("pipeline %zu %s %d %d\n", i, ready ? "ready" : "failed", linked, static_cast<int>(lastResult));
 			std::fflush(stdout);
