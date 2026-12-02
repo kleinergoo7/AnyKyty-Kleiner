@@ -282,32 +282,72 @@ bool RenderContext::PrepareReplayedWrite(uint64_t vaddr, uint64_t size) noexcept
 }
 
 void RenderContext::PublishReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
+	BufferCache::NoteReplayedWrite();
+	QueueReplayedWrite(vaddr, size);
+}
+
+void RenderContext::QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
 	std::shared_lock teardown(m_fault_mutex);
-	if (m_faults_closed.load(std::memory_order_acquire) || m_gpu == nullptr) {
+	if (m_faults_closed.load(std::memory_order_acquire)) {
 		return;
 	}
-	bool post = false;
+	const bool urgent = m_gpu != nullptr && m_gpu->Pipelined();
+	bool       post   = false;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
 		m_replayed_writes.emplace_back(vaddr, size);
-		post = !std::exchange(m_replayed_writes_posted, true);
+		m_replayed_writes_queued.store(m_replayed_writes.size(), std::memory_order_release);
+		post = urgent && !std::exchange(m_replayed_writes_posted, true);
 	}
-	BufferCache::NoteReplayedWrite();
 	if (post) {
 		m_gpu->PostUrgentCommand([this] { ApplyReplayedWrites(); }, false);
 	}
 }
 
 void RenderContext::ApplyReplayedWrites() {
-	auto& writes = m_replayed_writes_taken;
+	std::vector<std::pair<uint64_t, uint64_t>> writes;
+	std::vector<std::pair<uint64_t, uint64_t>> invalidations;
 	{
 		std::lock_guard lock(m_replayed_writes_mutex);
 		writes.swap(m_replayed_writes);
+		invalidations.swap(m_replayed_invalidations);
 		m_replayed_writes_posted = false;
+		m_replayed_writes_queued.store(0, std::memory_order_release);
 	}
+	ApplyTakenReplayedWrites(writes, false);
+	for (const auto& [begin, end]: invalidations) {
+		(void)m_texture_cache.InvalidateMemory(begin, end - begin);
+		m_strict_watch.InvalidateMemory(begin, end - begin);
+	}
+}
+
+void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
+	const auto end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
+	std::vector<std::pair<uint64_t, uint64_t>> writes;
+	{
+		std::lock_guard lock(m_replayed_writes_mutex);
+		const auto taken = std::ranges::partition(m_replayed_writes, [&](const std::pair<uint64_t, uint64_t>& write) {
+			return write.first >= end || vaddr >= write.first + write.second;
+		});
+		writes.assign(taken.begin(), taken.end());
+		m_replayed_writes.erase(taken.begin(), taken.end());
+		m_replayed_writes_queued.store(m_replayed_writes.size(), std::memory_order_release);
+	}
+	if (!writes.empty()) {
+		BufferCache::NoteReplayedEarly(writes.size());
+		ApplyTakenReplayedWrites(writes, true);
+	}
+}
+
+void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uint64_t>>& writes, bool early) {
 	std::sort(writes.begin(), writes.end());
-	const auto apply = [this](uint64_t begin, uint64_t end) {
+	std::vector<std::pair<uint64_t, uint64_t>> invalidations;
+	const auto apply = [&](uint64_t begin, uint64_t end) {
 		m_buffer_cache.ApplyReplayedWrite(begin, end - begin);
+		if (early) {
+			invalidations.emplace_back(begin, end);
+			return;
+		}
 		(void)m_texture_cache.InvalidateMemory(begin, end - begin);
 		m_strict_watch.InvalidateMemory(begin, end - begin);
 	};
@@ -329,6 +369,18 @@ void RenderContext::ApplyReplayedWrites() {
 		apply(begin, end);
 	}
 	writes.clear();
+	if (invalidations.empty() || m_gpu == nullptr || !m_gpu->Pipelined()) {
+		return;
+	}
+	bool post = false;
+	{
+		std::lock_guard lock(m_replayed_writes_mutex);
+		m_replayed_invalidations.insert(m_replayed_invalidations.end(), invalidations.begin(), invalidations.end());
+		post = !std::exchange(m_replayed_writes_posted, true);
+	}
+	if (post) {
+		m_gpu->PostUrgentCommand([this] { ApplyReplayedWrites(); }, false);
+	}
 }
 
 void RenderContext::CollectHotPageWrites(uint64_t vaddr, uint64_t size) {
@@ -392,8 +444,7 @@ void RenderContext::WriteFromCompletion(void* destination, const void* data,
 		const auto page_size = TRACKER_PAGE_SIZE;
 		for (auto page = vaddr & ~(page_size - 1); page < vaddr + size; page += page_size) {
 			if (m_page_manager.IsWatched(page)) {
-				m_buffer_cache.InvalidateUnlessGpuModified(vaddr, size);
-				m_texture_cache.InvalidateMemory(vaddr, size);
+				NoteCompletionWrite(vaddr, size);
 				break;
 			}
 		}
@@ -413,6 +464,25 @@ void RenderContext::WriteFromCompletion(void* destination, const void* data,
 	LibKernel::Memory::NoteEmulatorWrite(vaddr, size);
 }
 
+void RenderContext::NoteCompletionWrite(uint64_t vaddr, uint64_t size) noexcept {
+	std::vector<std::pair<uint64_t, uint64_t>> gpu_pages;
+	m_buffer_cache.InvalidateUnlessGpuModified(vaddr, size, gpu_pages);
+	m_texture_cache.InvalidateMemory(vaddr, size);
+	for (const auto& [address, bytes]: gpu_pages) {
+		for (auto begin = address; begin < address + bytes;) {
+			const auto end = std::min((begin | (TRACKER_PAGE_SIZE - 1)) + 1, address + bytes);
+			if (m_buffer_cache.NoGpuBytesNow(begin, end - begin) &&
+			    !m_texture_cache.IsRegionGpuModified(begin, end - begin) &&
+			    m_texture_cache.WriteBackTick(begin, end - begin) == 0) {
+				m_strict_watch.InvalidateMemory(begin, end - begin);
+				BufferCache::NoteReplayedCompletion();
+				QueueReplayedWrite(begin, end - begin);
+			}
+			begin = end;
+		}
+	}
+}
+
 void RenderContext::WriteQwordsFromCompletion(void* destination, const uint64_t* values,
                                               uint32_t count, uint64_t stride) noexcept {
 	const auto vaddr = reinterpret_cast<uint64_t>(destination);
@@ -425,8 +495,7 @@ void RenderContext::WriteQwordsFromCompletion(void* destination, const uint64_t*
 		for (uint32_t i = 0; i < count; i++) {
 			const auto address = vaddr + i * stride;
 			if (m_page_manager.IsWatched(address & ~(TRACKER_PAGE_SIZE - 1))) {
-				m_buffer_cache.InvalidateUnlessGpuModified(address, sizeof(uint64_t));
-				m_texture_cache.InvalidateMemory(address, sizeof(uint64_t));
+				NoteCompletionWrite(address, sizeof(uint64_t));
 			}
 		}
 		return;

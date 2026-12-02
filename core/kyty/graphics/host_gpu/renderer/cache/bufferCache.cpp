@@ -143,6 +143,8 @@ struct WriteBlockStats {
 	std::atomic<uint64_t> replayed_copied {0};
 	std::atomic<uint64_t> replayed_marked {0};
 	std::atomic<uint64_t> replayed_read_back {0};
+	std::atomic<uint64_t> replayed_completions {0};
+	std::atomic<uint64_t> replayed_early {0};
 	std::atomic<int64_t>  last_line {0};
 };
 
@@ -595,6 +597,15 @@ void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noe
 	}
 }
 
+void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size,
+                                              std::vector<std::pair<uint64_t, uint64_t>>& gpu_pages) noexcept {
+	if (GuestRange {vaddr, size}.Valid()) {
+		m_texture_cache.NoteMetadataWrite(vaddr, size);
+		m_memory_tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(
+		    vaddr, size, [&](uint64_t begin, uint64_t bytes) { gpu_pages.emplace_back(begin, bytes); });
+	}
+}
+
 BufferCache::WriteFaultOwner BufferCache::InvalidateGuestWriteFault(uint64_t vaddr) {
 	static constexpr uint64_t FaultBlockSize = CommandBlocks::BlockSize;
 	const auto page       = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
@@ -825,12 +836,16 @@ void BufferCache::LogWriteBlockSummary() {
 	const auto copied   = stats.replayed_copied.exchange(0, std::memory_order_relaxed);
 	const auto marked   = stats.replayed_marked.exchange(0, std::memory_order_relaxed);
 	const auto read_back = stats.replayed_read_back.exchange(0, std::memory_order_relaxed);
-	if (replayed != 0) {
+	const auto completions = stats.replayed_completions.exchange(0, std::memory_order_relaxed);
+	const auto early       = stats.replayed_early.exchange(0, std::memory_order_relaxed);
+	if (replayed + completions != 0) {
 		::Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-write-replay] summary of the last {:.0f} s: {} guest stores on pages the GPU wrote elsewhere replayed on the "
-		    "backing view without waiting for a readback; on the execution thread, {} merged ranges copied to the GPU copy, {} "
-		    "marked written because their page had no GPU bytes left, {} read back because the GPU wrote them in the meantime\n",
-		    seconds, replayed, copied, marked, read_back));
+		    "backing view without waiting for a readback, {} writes the CPU completed for the GPU (labels, DMA immediates, "
+		    "EOP data, counters) on such pages queued for the GPU copy, {} of all these taken early by a command reading "
+		    "them; on the execution thread, {} merged ranges copied to the GPU copy, {} marked written because their page had "
+		    "no GPU bytes left, {} read back because the GPU wrote them in the meantime\n",
+		    seconds, replayed, completions, early, copied, marked, read_back));
 	}
 	if (address != 0) {
 		::Log::WriteToConsoleAndLog(fmt::format(
@@ -2675,6 +2690,13 @@ void BufferCache::NoteWaitLabel(uint64_t address, uint32_t bytes, uint64_t tick)
 }
 
 void BufferCache::MaterializeWaitLabels(uint64_t address, uint64_t bytes) {
+	MaterializePendingLabels(address, bytes);
+	if (m_resources != nullptr && bytes != 0 && m_resources->HasReplayedWrites()) {
+		m_resources->ApplyReplayedWrites(address, bytes);
+	}
+}
+
+void BufferCache::MaterializePendingLabels(uint64_t address, uint64_t bytes) {
 	if (m_wait_labels.empty() || bytes == 0) return;
 	const auto end = bytes > UINT64_MAX - address ? UINT64_MAX : address + bytes;
 	const auto begin = Common::AlignDown(address, sizeof(uint32_t));
@@ -3201,6 +3223,14 @@ bool BufferCache::IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::NoteReplayedWrite() {
 	g_write_block_stats.replayed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void BufferCache::NoteReplayedCompletion() {
+	g_write_block_stats.replayed_completions.fetch_add(1, std::memory_order_relaxed);
+}
+
+void BufferCache::NoteReplayedEarly(uint64_t count) {
+	g_write_block_stats.replayed_early.fetch_add(count, std::memory_order_relaxed);
 }
 
 void BufferCache::ApplyReplayedWrite(uint64_t vaddr, uint64_t size) {

@@ -101,6 +101,10 @@ public:
 	[[nodiscard]] bool PrepareReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
 	void               PublishReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
 	void               ApplyReplayedWrites();
+	void               ApplyReplayedWrites(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] bool HasReplayedWrites() const noexcept {
+		return m_replayed_writes_queued.load(std::memory_order_acquire) != 0;
+	}
 	void PrepareGpuWrite(const void* destination, uint64_t size) noexcept;
 	void WriteFromCompletion(void* destination, const void* data, uint64_t size) noexcept;
 	[[nodiscard]] bool PublishDeferredBufferReadback(uint64_t address, const void* data, uint64_t size) noexcept;
@@ -162,6 +166,9 @@ public:
 
 private:
 	void ProfileFlip() noexcept;
+	void QueueReplayedWrite(uint64_t vaddr, uint64_t size) noexcept;
+	void ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uint64_t>>& writes, bool early);
+	void NoteCompletionWrite(uint64_t vaddr, uint64_t size) noexcept;
 	bool ReserveMirrorRange(uint64_t address, uint64_t size);
 	[[nodiscard]] bool RayQueryMemoryReadable(uint64_t address, uint64_t size);
 	void CacheTlasMemory(const ShaderStageRuntime& runtime);
@@ -210,7 +217,8 @@ private:
 	std::atomic<bool>         m_device_released {false};
 	std::mutex                m_replayed_writes_mutex;
 	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_writes;
-	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_writes_taken;
+	std::vector<std::pair<uint64_t, uint64_t>> m_replayed_invalidations;
+	std::atomic<size_t>       m_replayed_writes_queued {0};
 	bool                      m_replayed_writes_posted = false;
 	RangeSet                  m_mapped_ranges;
 	uint64_t                  m_mapped_ranges_version = 0;

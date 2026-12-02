@@ -544,7 +544,15 @@ public:
 	}
 
 	void MarkCpuDirtyUnlessGpuDirty(uint64_t offset, uint64_t size) KYTY_REQUIRES(lock) {
+		MarkCpuDirtyUnlessGpuDirty(offset, size, [](uint64_t, uint64_t) {});
+	}
+
+	template <typename Func>
+	void MarkCpuDirtyUnlessGpuDirty(uint64_t offset, uint64_t size, Func&& gpu_dirty) KYTY_REQUIRES(lock) {
 		const auto [start, end] = GetPageRange(offset, size);
+		for (const auto [first, last]: RegionBits(m_gpu_dirty, start, end)) {
+			gpu_dirty(m_cpu_addr + first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
+		}
 		for (const auto [first, last]: RegionBits(~m_gpu_dirty, start, end)) {
 			ChangeState<DirtySource::Cpu, true>(first * TRACKER_PAGE_SIZE, (last - first) * TRACKER_PAGE_SIZE);
 		}

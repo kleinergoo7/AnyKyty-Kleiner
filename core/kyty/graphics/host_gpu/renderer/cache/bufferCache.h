@@ -135,6 +135,8 @@ public:
 	}
 	bool                   DropFreedRange(uint64_t vaddr, uint64_t size);
 	void                   InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noexcept;
+	void                   InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size,
+	                                                   std::vector<std::pair<uint64_t, uint64_t>>& gpu_pages) noexcept;
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
 	                                  bool guest_fault = false);
 	static void            LogReadbackSummary();
@@ -199,6 +201,8 @@ public:
 	static ReadbackBulkStore ExchangeReadbackBulkStore(ReadbackBulkStore store) noexcept;
 	static void NoteReplayedRead();
 	static void NoteReplayedWrite();
+	static void NoteReplayedCompletion();
+	static void NoteReplayedEarly(uint64_t count);
 	void        ApplyReplayedWrite(uint64_t vaddr, uint64_t size);
 	static void AllowReplayAfterReadback(uint8_t load_size) noexcept;
 	static bool TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied) noexcept;
@@ -337,6 +341,7 @@ public:
 	}
 
 private:
+	void MaterializePendingLabels(uint64_t address, uint64_t bytes);
 	friend struct BufferCacheTestAccess;
 	friend struct UploadBatchFlushTestAccess;
 	friend struct MirrorWindowsTestAccess;

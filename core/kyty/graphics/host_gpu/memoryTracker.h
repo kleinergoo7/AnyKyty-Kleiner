@@ -402,6 +402,29 @@ public:
 	}
 
 	template <typename Func>
+	void MarkRegionAsCpuModifiedUnlessGpuDirty(uint64_t vaddr, uint64_t size, Func&& gpu_dirty) {
+		std::vector<std::pair<uint64_t, uint64_t>> runs;
+		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			Common::ScopedLock lock(manager->lock);
+			manager->MarkCpuDirtyUnlessGpuDirty(offset, bytes, [&](uint64_t address, uint64_t length) {
+				if (!runs.empty() && runs.back().first + runs.back().second == address) {
+					runs.back().second += length;
+				} else {
+					runs.emplace_back(address, length);
+				}
+			});
+		});
+		const auto end = vaddr + size;
+		for (const auto& [address, length]: runs) {
+			const auto begin  = std::max(address, vaddr);
+			const auto finish = std::min(address + length, end);
+			if (begin < finish) {
+				gpu_dirty(begin, finish - begin);
+			}
+		}
+	}
+
+	template <typename Func>
 	void MarkRegionAsGpuModifiedUnlessCpuDirty(uint64_t vaddr, uint64_t size, Func&& func) {
 		TrackerTrace::Call trace(TrackerTrace::Op::MarkRegionAsGpuModifiedUnlessCpuDirty, vaddr, size);
 		std::vector<std::pair<uint64_t, uint64_t>> runs;

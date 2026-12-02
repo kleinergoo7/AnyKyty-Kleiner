@@ -445,6 +445,37 @@ void FaultOnTheUploadingThread(PageManager& pages) {
 	memory.CheckNoWriteLost("uploading thread");
 	memory.Reset();
 }
+void CpuWriteOnGpuPageIsHandedBack(PageManager& pages) {
+	constexpr auto where = "cpu write on a GPU page";
+	MemoryTracker  tracker(pages);
+	const uint64_t clean = RegionBase + 56 * TRACKER_REGION_SIZE;
+	const uint64_t gpu   = clean + TRACKER_PAGE_SIZE;
+	tracker.ForEachUploadRange(clean, TRACKER_PAGE_SIZE, false, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+	tracker.ForEachUploadRange(gpu, TRACKER_PAGE_SIZE, true, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+	Check(!tracker.IsRegionCpuModified(clean, TRACKER_PAGE_SIZE) && !tracker.IsRegionGpuModified(clean, TRACKER_PAGE_SIZE) &&
+	          tracker.IsRegionGpuModified(gpu, TRACKER_PAGE_SIZE),
+	      where, "the pages did not start clean and written by the GPU");
+	std::vector<std::pair<uint64_t, uint64_t>> handed;
+	const uint64_t label = gpu - 0x80;
+	tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(label, 0x100, [&](uint64_t address, uint64_t size) {
+		handed.emplace_back(address, size);
+	});
+	Check(tracker.IsRegionCpuModified(clean, TRACKER_PAGE_SIZE), where,
+	      "the bytes on a page the GPU never wrote were not marked written by the CPU");
+	Check(!tracker.IsRegionCpuModified(gpu, TRACKER_PAGE_SIZE) && tracker.IsRegionGpuModified(gpu, TRACKER_PAGE_SIZE), where,
+	      "the page the GPU wrote elsewhere was marked written by the CPU, its upload would overwrite the GPU bytes");
+	Check(handed.size() == 1 && handed.front() == std::pair {gpu, uint64_t {0x80}}, where,
+	      "the bytes on a page the GPU wrote elsewhere were not handed back byte for byte, its GPU copy never receives them");
+	handed.clear();
+	tracker.MarkRegionAsCpuModifiedUnlessGpuDirty(gpu + 0x460, 0x100, [&](uint64_t address, uint64_t size) {
+		handed.emplace_back(address, size);
+	});
+	Check(handed.size() == 1 && handed.front() == std::pair {gpu + 0x460, uint64_t {0x100}}, where,
+	      "a write inside a page the GPU wrote elsewhere was not handed back byte for byte");
+	tracker.UnmarkRegionAsGpuModified(gpu, TRACKER_PAGE_SIZE);
+	tracker.MarkRegionAsCpuModified(clean, 2 * TRACKER_PAGE_SIZE);
+}
+
 void WriteFaultDuringReadback(PageManager& pages) {
 	using Libs::Graphics::ReadbackPublication;
 	constexpr auto page = RegionBase + 48 * TRACKER_REGION_SIZE;
@@ -492,6 +523,7 @@ int main() {
 	WrittenUploadLosesNoGuestWrite(pages);
 	FaultOnTheUploadingThread(pages);
 	WriteFaultDuringReadback(pages);
+	CpuWriteOnGpuPageIsHandedBack(pages);
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_tracker_transitions: %d failure(s)\n", g_failures);
 		return 1;

@@ -177,6 +177,63 @@ const char* CheckReplayedStoreReachesGpuCopy(BufferCache& buffers, uint64_t bloc
 	return nullptr;
 }
 
+const char* CompletionWriteReachesGpuCopy(RenderContext& renderer, BufferCache& buffers, uint64_t gpu_line, uint64_t label,
+                                          uint64_t newer) {
+	namespace Memory = Libs::LibKernel::Memory;
+	std::array<uint32_t, 64> header {};
+	for (uint32_t i = 0; i < header.size(); i++) {
+		header[i] = GameValue + i;
+	}
+	const std::array<uint32_t, 64> stale {};
+	buffers.NoteGpuWrites(gpu_line, 64);
+	buffers.NoteGpuWrites(newer, sizeof(header));
+	if (!buffers.IsRegionGpuModified(label, sizeof(header)) || !buffers.NoGpuBytesNow(label, sizeof(header))) {
+		return "a GPU write of one line did not leave the page of the completed write GPU-dirty elsewhere";
+	}
+	renderer.WriteFromCompletion(reinterpret_cast<void*>(newer), header.data(), sizeof(header));
+	if (renderer.HasReplayedWrites()) {
+		return "a write the CPU completed over bytes the GPU wrote since was queued for the GPU copy";
+	}
+	renderer.WriteFromCompletion(reinterpret_cast<void*>(label), header.data(), sizeof(header));
+	if (!buffers.IsRegionGpuModified(gpu_line, 64) || buffers.NoGpuBytesNow(gpu_line, 4)) {
+		return "a write the CPU completed dropped the GPU bytes of its page";
+	}
+	(void)buffers.ObtainRange(label, sizeof(header), true);
+	buffers.NoteGpuWrites(label, sizeof(header));
+	if (!Memory::TryWriteBacking(label, stale.data(), sizeof(stale))) {
+		return "could not overwrite the guest copy of the completed write";
+	}
+	if (!BufferCacheTestAccess::Download(buffers, label, sizeof(header))) {
+		return "the GPU copy of the completed write could not be read back";
+	}
+	std::array<uint32_t, 64> memory {};
+	if (!Memory::TryReadBacking(label, memory.data(), sizeof(memory)) || memory != header) {
+		return "a write the CPU completed on a page the GPU wrote elsewhere did not reach the GPU copy before a command "
+		       "that reads it";
+	}
+	if (renderer.HasReplayedWrites()) {
+		return "a command that reads a completed write left it queued";
+	}
+	return nullptr;
+}
+
+const char* CheckCompletionWriteReachesGpuCopy(RenderContext& renderer, BufferCache& buffers, uint64_t block) {
+	const auto page  = block + Page;
+	const auto newer = block + 2 * Page;
+	(void)buffers.ObtainRange(block, Block, false, false);
+	const auto* failure = CompletionWriteReachesGpuCopy(renderer, buffers, page, page + 0x460, newer + 0x460);
+	renderer.ApplyReplayedWrites();
+	for (const auto written: {page, newer}) {
+		if (buffers.IsRegionGpuModified(written, Page) && !BufferCacheTestAccess::Download(buffers, written, Page)) {
+			return failure != nullptr ? failure : "a page the GPU wrote could not be read back";
+		}
+	}
+	if (failure == nullptr && (buffers.IsRegionGpuModified(page, Page) || buffers.IsRegionGpuModified(newer, Page))) {
+		return "the pages of the completed writes stayed GPU-dirty after their readback";
+	}
+	return failure;
+}
+
 const char* CheckMarkAheadStillMarks(BufferCache& buffers, uint64_t block) {
 	buffers.InvalidateFaultedPage(block + Page);
 	buffers.InvalidateFaultedPage(block + 2 * Page);
@@ -217,6 +274,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckReplayedStoreReachesGpuCopy(buffers, BlockAt(address, 2)));
+	}
+	if (failures == 0) {
+		failures += Report(CheckCompletionWriteReachesGpuCopy(renderer, buffers, BlockAt(address, 2)));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
