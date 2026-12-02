@@ -12,6 +12,11 @@
 #include <fstream>
 #include <iterator>
 
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 using namespace Libs::Graphics;
 
 namespace {
@@ -37,6 +42,9 @@ int PrepareComputeRecipe(const char* signatures, const char* function_path) {
 		uint32_t rsrc1, rsrc2, modifier, scratch, words;
 	} input {};
 	static_assert(sizeof(Input) == 40);
+#ifdef _WIN32
+	if (_setmode(_fileno(stdin), _O_BINARY) == -1) return 64;
+#endif
 	if (std::fread(&input, sizeof(input), 1, stdin) != 1 || !input.words || input.words > 16 * 1024 * 1024) return 64;
 	std::vector<uint32_t> code(input.words);
 	if (std::fread(code.data(), sizeof(uint32_t), code.size(), stdin) != code.size() ||
