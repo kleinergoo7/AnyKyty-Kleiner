@@ -170,6 +170,9 @@ private:
 	                                 bool native, vk::PipelineLayout layout, bool urgent, Origin origin);
 	vk::Pipeline             Await(const std::shared_ptr<Library>& library);
 	void                     BuildIfQueued(const std::shared_ptr<Library>& library);
+	[[nodiscard]] bool       Restorable() const;
+	bool                     Claim(const std::shared_ptr<Library>& library);
+	void                     BuildClaimed(const std::shared_ptr<Library>& library, bool restore);
 	bool                     Build(const std::shared_ptr<Library>& library, BuildMode mode = BuildMode::Compile);
 	bool                     ReadyFromCache(const std::shared_ptr<Library>& library, bool claim_background = true);
 	bool                     BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile);
