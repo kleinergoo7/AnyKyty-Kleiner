@@ -4750,36 +4750,64 @@ void AddComputeSelectionForms(const ResourcePlan& plan, ResourceSpecialization& 
 		return;
 	const auto data   = ComputeDataImages(plan, specialization);
 	auto       offset = static_cast<uint32_t>(plan.srt_reads.size()) + call_words;
-	for (uint32_t root = 0; root < roots; ++root) offset += data[root] == 1u ? 3u : 0u;
+	for (uint32_t root = 0; root < roots; ++root) {
+		if (!ComputeHeapImage(plan, root) || data[root] != 1u) continue;
+		const auto& view = specialization.images[root];
+		if (!view.heap || view.indirect_root != root || view.indirect_mapping_offset != offset) return;
+		offset += 3u;
+	}
 	for (uint32_t index = 0; index < plan.info.buffers.size(); ++index) {
 		const auto& buffer = specialization.buffers[index];
 		if (buffer.indirect_root != index) continue;
 		const auto end = SearchedListEnd(buffer);
-		if (!end || buffer.indirect_mapping_offset < offset) return;
+		if (!end || buffer.indirect_mapping_offset != offset) return;
 		offset = *end;
 	}
-	const auto keys  = g_compute_indirect_keys.load(std::memory_order_relaxed);
+	const auto indirect = [&](uint32_t root) -> const DescriptorSource::IndirectDescriptor* {
+		const auto source = plan.info.images[root].source;
+		return source < plan.descriptor_sources.size() && plan.descriptor_sources[source].indirect_descriptor
+		           ? &*plan.descriptor_sources[source].indirect_descriptor : nullptr;
+	};
+	const auto keys  = static_cast<uint32_t>(g_compute_indirect_keys.load(std::memory_order_relaxed));
 	const auto views = g_compute_indirect_images.load(std::memory_order_relaxed);
-	std::vector<ResourceSpecialization::Image> children;
+	auto       shape = specialization.images;
+	std::vector<std::vector<ResourceSpecialization::Image>> children(roots);
+	bool forms = false;
 	for (uint32_t root = 0; root < roots; ++root) {
-		if (data[root] != 0u) continue;
-		auto& view = specialization.images[root];
+		const auto* table = indirect(root);
+		if (data[root] != 0u || table == nullptr || table->table_array) continue;
+		auto& view = shape[root];
 		if (view.indirect_root == root) {
 			const auto end = SearchedListEnd(view);
-			if (view.heap || !end || view.indirect_mapping_offset < offset) return;
+			if (forms || view.heap || !end || view.indirect_mapping_offset != offset) return;
 			offset = *end;
 			continue;
 		}
 		if (view.indirect_root != ImageResource::NoIndirectImage || !ComputeSelectionSource(plan, plan.info.images[root].source))
 			continue;
-		auto& child                     = children.emplace_back(view);
+		auto child                      = view;
 		child.indirect_root             = root;
 		view.indirect_root              = root;
 		view.indirect_mapping_offset    = offset;
 		view.indirect_search_iterations = std::bit_width(keys);
-		offset += static_cast<uint32_t>(1u + keys * 2u);
+		children[root].assign(views - 1u, child);
+		offset += 1u + keys * 2u;
+		forms = true;
 	}
-	for (const auto& child: children) specialization.images.insert(specialization.images.end(), views - 1u, child);
+	if (!forms) return;
+	for (uint32_t index = 0; index < plan.info.samplers.size() && index < specialization.samplers.size(); ++index) {
+		if (specialization.samplers[index].indirect_root == index) return;
+	}
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto* table = indirect(root);
+		const auto& view  = specialization.images[root];
+		if (table != nullptr && table->table_array &&
+		    (view.indirect_root != ImageResource::NoIndirectImage || view.heap || view.table != ImageResource::NoImageTable ||
+		     view.table_capacity != 0u))
+			return;
+	}
+	for (const auto& added: children) shape.insert(shape.end(), added.begin(), added.end());
+	specialization.images = std::move(shape);
 }
 
 template <class Views, class Padded>
@@ -4794,9 +4822,11 @@ static void PadSelectionLists(Views& views, size_t roots, size_t floor, Padded&&
 			++children;
 			last = index;
 		}
-		if (children == 0u || children + 1u >= floor) continue;
+		if (children == 0u) continue;
+		const auto total = std::max(floor, std::bit_ceil(children + 1u));
+		if (children + 1u >= total) continue;
 		const auto child = views[last];
-		views.insert(views.begin() + static_cast<std::ptrdiff_t>(last + 1u), floor - 1u - children, child);
+		views.insert(views.begin() + static_cast<std::ptrdiff_t>(last + 1u), total - 1u - children, child);
 	}
 }
 

@@ -9,10 +9,12 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -859,6 +861,248 @@ void ComputeSelectionMatchesRunTime() {
 	Check(ok && live.images.size() == 32u && layout(prepared) == layout(live),
 	      "compute selection form: two record-table images get the offsets, keys and views the run time gives them");
 	Check(ok && prepared.images == live.images, "compute selection form: the prepared key is the run-time key");
+}
+
+std::map<uint64_t, uint32_t> g_words;
+
+bool ReadWords(void*, uint64_t address, std::span<uint32_t> values) {
+	for (size_t index = 0; index < values.size(); ++index) {
+		const auto found = g_words.find(address + index * 4u);
+		values[index]    = found != g_words.end() ? found->second : 0u;
+	}
+	return true;
+}
+
+void Poke(uint64_t address, std::span<const uint32_t> words) {
+	for (size_t index = 0; index < words.size(); ++index) g_words[address + index * 4u] = words[index];
+}
+
+void PokeRecords(uint64_t records, uint64_t pointer, uint64_t elements, uint32_t count, uint32_t stride) {
+	const std::array<uint32_t, 2> address {static_cast<uint32_t>(pointer), static_cast<uint32_t>(pointer >> 32u)};
+	Poke(records, address);
+	Poke(pointer, MakeSharp(elements, count, 3u, stride));
+}
+
+IR::DescriptorSource Immediate(std::span<const uint32_t> words) {
+	IR::DescriptorSource source;
+	source.dword_count = static_cast<uint32_t>(words.size());
+	for (size_t index = 0; index < words.size(); ++index) source.dwords[index] = IR::Value(words[index]);
+	return source;
+}
+
+IR::DescriptorSource RecordList(uint32_t records, uint32_t dword_count, uint32_t element_stride) {
+	IR::DescriptorSource                     source;
+	IR::DescriptorSource::IndirectDescriptor table;
+	table.pointer_table = IR::DescriptorSource::IndirectDescriptor::PointerTable {
+	    .offset = 0u, .buffer = true, .element_stride = element_stride, .element_offset = 0u};
+	table.table_source         = records;
+	table.table_offset         = 0u;
+	table.table_stride         = 8u;
+	table.table_scalar         = true;
+	source.dword_count         = dword_count;
+	source.indirect_descriptor = table;
+	return source;
+}
+
+IR::DescriptorSource DenseList(uint32_t table, uint32_t dword_count, uint32_t entries) {
+	IR::DescriptorSource                     source;
+	IR::DescriptorSource::IndirectDescriptor dense;
+	dense.table_maximum        = entries - 1u;
+	dense.table_source         = table;
+	dense.table_offset         = 0u;
+	dense.table_stride         = dword_count * 4u;
+	dense.table_scalar         = true;
+	source.dword_count         = dword_count;
+	source.indirect_descriptor = dense;
+	return source;
+}
+
+IR::ResourcePlan ComputePlan() {
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	return plan;
+}
+
+constexpr uint64_t ListRecords  = 0x200d00000ull;
+constexpr uint64_t ListPointer  = 0x200d01000ull;
+constexpr uint64_t ListElements = 0x200d10000ull;
+constexpr uint64_t ListTable    = 0x200d20000ull;
+constexpr uint64_t ImageRecords = 0x200d40000ull;
+constexpr uint64_t ImagePointer = 0x200d41000ull;
+constexpr uint64_t ImageTable   = 0x200d50000ull;
+
+std::array<uint32_t, 4> BufferElement(uint32_t index) {
+	return MakeSharp(0x200e00000ull + uint64_t {index} * 0x1000u, 64u, 3u, 1u);
+}
+
+std::array<uint32_t, 4> SamplerElement(uint32_t index) {
+	return {0x80000012u, 0u, 0u, index + 1u};
+}
+
+void PaddingMatchesRunTime() {
+	enum class Kind { Buffer, Sampler };
+	const auto run = [](Kind kind, bool dense, uint32_t elements, uint32_t floor) {
+		g_words.clear();
+		const auto base = dense ? ListTable : ListElements;
+		for (uint32_t index = 0; index < elements; ++index)
+			Poke(base + index * 16u, kind == Kind::Buffer ? BufferElement(index) : SamplerElement(index));
+		if (!dense) PokeRecords(ListRecords, ListPointer, ListElements, elements, 16u);
+		auto plan = ComputePlan();
+		if (dense) {
+			const std::array<uint32_t, 2> table {static_cast<uint32_t>(ListTable), static_cast<uint32_t>(ListTable >> 32u)};
+			plan.descriptor_sources.push_back(Immediate(table));
+			plan.descriptor_sources.push_back(DenseList(0u, 4u, elements));
+		} else {
+			plan.descriptor_sources.push_back(Immediate(MakeSharp(ListRecords, 1u, 3u, 8u)));
+			plan.descriptor_sources.push_back(RecordList(0u, 4u, 16u));
+		}
+		if (kind == Kind::Buffer) {
+			auto& buffer  = plan.info.buffers.emplace_back();
+			buffer.source = 1u;
+			buffer.read   = true;
+		} else {
+			plan.info.samplers.emplace_back().source = 1u;
+		}
+		IR::CompileSrtWalker(plan);
+		IR::SetComputeIndirectFloors(256u, floor);
+		IR::SrtRuntime runtime;
+		runtime.read_specialization_memory = ReadWords;
+		Candidates result;
+		result.ok = IR::MaterializeResources(plan, runtime, result.snapshot, result.specialization);
+		return std::pair<IR::ResourcePlan, Candidates> {std::move(plan), std::move(result)};
+	};
+	const auto children = [](Kind kind, const IR::ResourceSpecialization& key) {
+		const auto views = kind == Kind::Buffer ? key.buffers.size() : key.samplers.size();
+		return views == 0u ? size_t {0} : views - 1u;
+	};
+	for (const auto kind: {Kind::Buffer, Kind::Sampler}) {
+		for (const bool dense: {false, true}) {
+			const auto name = std::string(kind == Kind::Buffer ? "buffer" : "sampler") +
+			                  (dense ? " list read through a bounded table" : " list read through a record table");
+			auto       eight   = run(kind, dense, 3u, 8u);
+			const auto sixteen = run(kind, dense, 3u, 16u);
+			IR::PadComputeSelections(sixteen.first, eight.second.specialization);
+			Check(eight.second.ok && sixteen.second.ok && children(kind, sixteen.second.specialization) == 15u &&
+			          eight.second.specialization == sixteen.second.specialization,
+			      "compute padding: a " + name + " keyed with a floor of 8 pads to the run-time key of the floor of 16");
+			const auto wide    = run(kind, dense, 17u, 16u);
+			auto       trimmed = wide.second.specialization;
+			if (kind == Kind::Buffer) trimmed.buffers.resize(18u);
+			else trimmed.samplers.resize(18u);
+			IR::PadComputeSelections(wide.first, trimmed);
+			Check(wide.second.ok && children(kind, wide.second.specialization) == 31u && trimmed == wide.second.specialization,
+			      "compute padding: a " + name + " of 17 children pads to the 32 views the run time gives it (ok=" +
+			          std::to_string(wide.second.ok) + " run time " + std::to_string(children(kind, wide.second.specialization)) +
+			          " children, padded " + std::to_string(children(kind, trimmed)) + ")");
+		}
+	}
+	IR::ConfigureRecompiler();
+}
+
+void ComputeSelectionWordsMatchRunTime() {
+	IR::ConfigureRecompiler();
+	constexpr uint32_t Images = 3u;
+	g_words.clear();
+	PokeRecords(ImageRecords, ImagePointer, ImageTable, Images, 32u);
+	for (uint32_t index = 0; index < Images; ++index)
+		Poke(ImageTable + index * 32u, TextureAt(TextureAddress(index), false).dwords);
+	PokeRecords(ListRecords, ListPointer, ListElements, 3u, 16u);
+	for (uint32_t index = 0; index < 3u; ++index) Poke(ListElements + index * 16u, BufferElement(index));
+	const auto plan_for = [](bool buffer_list, bool sampler_list) {
+		auto plan = ComputePlan();
+		plan.descriptor_sources.push_back(Immediate(MakeSharp(ImageRecords, 1u, 3u, 8u)));
+		plan.descriptor_sources.push_back(RecordList(0u, 8u, 32u));
+		IR::ImageResource image;
+		image.resource_class = IR::ImageResourceClass::Sampled;
+		image.read           = true;
+		image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		image.source         = 1u;
+		plan.info.images.push_back(image);
+		if (buffer_list || sampler_list) {
+			plan.descriptor_sources.push_back(Immediate(MakeSharp(ListRecords, 1u, 3u, 8u)));
+			plan.descriptor_sources.push_back(RecordList(2u, 4u, 16u));
+		}
+		if (buffer_list) {
+			auto& buffer  = plan.info.buffers.emplace_back();
+			buffer.source = 3u;
+			buffer.read   = true;
+		}
+		if (sampler_list) plan.info.samplers.emplace_back().source = 3u;
+		IR::CompileSrtWalker(plan);
+		return plan;
+	};
+	const IR::ResourceSpecialization::Image plain {.numeric_class = Prospero::TextureNumericClass::Float,
+	                                               .dimension     = Recompiler::Decoder::ImageDimension::Dim2D};
+	const std::array<uint32_t, 5> call {1u, 2u, 3u, 4u, 5u};
+	for (const bool buffer_list: {false, true}) {
+		const auto     plan  = plan_for(buffer_list, false);
+		const auto     words = buffer_list ? 0u : static_cast<uint32_t>(call.size());
+		IR::SrtRuntime runtime;
+		runtime.read_specialization_memory = ReadWords;
+		if (!buffer_list) runtime.call_words = call;
+		Candidates live;
+		live.ok = IR::MaterializeResources(plan, runtime, live.snapshot, live.specialization);
+		IR::NormalizeComputeRecipe(plan, live.specialization, words);
+		auto prepared = live.specialization;
+		prepared.images.assign(1u, plain);
+		IR::AddComputeSelectionForms(plan, prepared, words);
+		const auto name = std::string(buffer_list ? "after a buffer list" : "after the call words");
+		Check(live.ok && live.specialization.images.size() == 16u &&
+		          (!buffer_list || live.specialization.buffers.size() == 16u) && prepared == live.specialization,
+		      "compute selection form: the image form " + name + " is the run-time key");
+	}
+	for (const bool viewable: {true, false}) {
+		auto plan    = ComputePlan();
+		auto texture = TextureAt(TextureAddress(7u), false);
+		if (!viewable) texture.dwords[3] = SwizzleXyzw | (10u << 28u);
+		plan.descriptor_sources.push_back(Immediate(texture.dwords));
+		plan.descriptor_sources.push_back(Immediate(MakeSharp(ImageRecords, 1u, 3u, 8u)));
+		plan.descriptor_sources.push_back(RecordList(1u, 8u, 32u));
+		IR::ImageResource image;
+		image.resource_class = IR::ImageResourceClass::Sampled;
+		image.read           = true;
+		image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		image.source         = 0u;
+		plan.info.images.push_back(image);
+		image.source = 2u;
+		plan.info.images.push_back(image);
+		IR::CompileSrtWalker(plan);
+		IR::SrtRuntime runtime;
+		runtime.read_specialization_memory       = ReadWords;
+		runtime.runtime_compute_buffer_addresses = true;
+		Candidates live;
+		live.ok = IR::MaterializeResources(plan, runtime, live.snapshot, live.specialization);
+		IR::NormalizeComputeRecipe(plan, live.specialization);
+		std::vector<IR::ResourceSpecialization::Image> kept(live.specialization.images.begin(),
+		                                                    live.specialization.images.begin() + std::min<size_t>(2u, live.specialization.images.size()));
+		for (size_t index = kept.size(); index < live.specialization.images.size(); ++index)
+			if (live.specialization.images[index].indirect_root != 1u) kept.push_back(live.specialization.images[index]);
+		if (kept.size() >= 2u) kept[1] = plain;
+		auto prepared   = live.specialization;
+		prepared.images = kept;
+		IR::AddComputeSelectionForms(plan, prepared);
+		const auto words = static_cast<uint32_t>(plan.srt_reads.size()) + (viewable ? 3u : 0u);
+		Check(live.ok && live.specialization.images.size() > 2u && live.specialization.images[0].heap == viewable &&
+		          live.specialization.images[1].indirect_mapping_offset == words && prepared == live.specialization,
+		      std::string("compute selection form: the image form after ") +
+		          (viewable ? "a heap image takes its words after the three heap words" : "a T# the heap cannot view takes no heap words") +
+		          " like the run time");
+	}
+	const auto plan = plan_for(false, true);
+	IR::SrtRuntime runtime;
+	runtime.read_specialization_memory = ReadWords;
+	Candidates live;
+	live.ok = IR::MaterializeResources(plan, runtime, live.snapshot, live.specialization);
+	IR::NormalizeComputeRecipe(plan, live.specialization);
+	auto prepared = live.specialization;
+	prepared.images.assign(1u, plain);
+	const auto before = prepared;
+	IR::AddComputeSelectionForms(plan, prepared);
+	Check(live.ok && live.specialization.samplers.size() == 16u && prepared == before,
+	      "compute selection form: a sampler list after the image words leaves the key as it was");
+	g_words.clear();
 }
 
 void GenericSamplerForm() {
@@ -2189,6 +2433,8 @@ int main() {
 
 	ComputeSelectionForm();
 	ComputeSelectionMatchesRunTime();
+	PaddingMatchesRunTime();
+	ComputeSelectionWordsMatchRunTime();
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
