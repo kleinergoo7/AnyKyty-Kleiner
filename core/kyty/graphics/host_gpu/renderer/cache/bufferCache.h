@@ -117,7 +117,7 @@ public:
 	[[nodiscard]] bool DeferredProtectionPending(uint64_t vaddr) const { return m_memory_tracker.DeferredProtectionPending(vaddr); }
 	enum class WriteFaultOwner : uint8_t { CommandBuffer, CommandSegment, GpuNeighbor, Buffer, Other };
 	WriteFaultOwner        InvalidateFaultedPage(uint64_t vaddr);
-	static void            CountWriteFault(WriteFaultOwner owner, bool image);
+	static void            CountWriteFault(WriteFaultOwner owner, bool image, uint64_t vaddr);
 	void NoteCommandBuffer(uint64_t vaddr, uint64_t size) {
 		if (size != 0 && GuestRange {vaddr, size}.Valid()) {
 			m_memory_tracker.MarkCommandBlocks(vaddr, size);
@@ -140,6 +140,7 @@ public:
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false,
 	                                  bool guest_fault = false);
 	static void            LogReadbackSummary();
+	[[nodiscard]] static uint32_t GameReadbacksInFlight() noexcept;
 	static void            LogWriteBlockSummary();
 	static void            NoteStagedCommandProcessorRead();
 	void CacheFaultedMemory(uint64_t vaddr, uint64_t size);

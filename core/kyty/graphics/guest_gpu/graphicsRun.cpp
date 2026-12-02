@@ -1339,11 +1339,41 @@ void CommandProcessor::RunGarbageCollector() {
 	EmitCallback([this] { m_renderer.RunGarbageCollector(); });
 }
 
+static bool ReadbackTraceOn() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_READBACK_TRACE");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return on;
+}
+
 #if defined(ANYPS5_KYTY)
 void CommandProcessor::WaitForRewind(bool valid, const uint32_t* control) {
 	if (!valid) {
 		if (g_gpu_state != nullptr) {
 			g_gpu_state->NoteBlockedRewind(reinterpret_cast<uint64_t>(control));
+		}
+		if (m_pipeline != nullptr && g_current_execution != nullptr &&
+		    g_current_execution->m_suspend_started == std::chrono::steady_clock::time_point {}) {
+			const auto  address = reinterpret_cast<uint64_t>(control);
+			const auto* writer  = m_pipeline->FindPendingWrite(address, sizeof(uint32_t));
+			if (writer != nullptr) Common::FrameProfile::Count(Common::FrameProfile::Counter::CpRewindKnownWriter);
+			if (ReadbackTraceOn()) {
+				uint32_t value = 0;
+				if (writer != nullptr && writer->known && writer->address <= address &&
+				    address + sizeof(uint32_t) <= writer->address + writer->size) {
+					std::memcpy(&value, writer->Bytes() + (address - writer->address), sizeof(value));
+				}
+				std::fputs(fmt::format("[kyty-cp-rewind] queue={} addr={:#x} time_ns={} writer={} known={} value={:#x}\n",
+				                       m_pipeline->m_current_queue, address,
+				                       std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                           std::chrono::steady_clock::now().time_since_epoch())
+				                           .count(),
+				                       writer == nullptr ? -1 : static_cast<int>(writer->source),
+				                       writer != nullptr && writer->known, value)
+				               .c_str(),
+				           stderr);
+			}
 		}
 		SuspendPm4();
 	} else {
@@ -2123,10 +2153,22 @@ void GuestGpu::ThreadRun(void* data) {
 							                     Pm4Execution::WaitResult::Pending;
 						});
 						KYTY_FRAME_STAGE(WaitLabel);
+						const auto stop       = gpu->StopCounter();
+						const bool readback   = stop == Common::FrameProfile::Counter::CpStopUsGfxRewind &&
+						                        BufferCache::GameReadbacksInFlight() != 0;
+						const auto stop_start = Common::FrameProfile::On() ? std::chrono::steady_clock::now()
+						                                                   : std::chrono::steady_clock::time_point {};
 						if (poll_external) {
 							gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, ExternalLabelPollUs);
 						} else {
 							gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+						}
+						if (stop_start != std::chrono::steady_clock::time_point {}) {
+							const auto us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+							                                          std::chrono::steady_clock::now() - stop_start)
+							                                          .count());
+							Common::FrameProfile::Count(stop, us);
+							if (readback) Common::FrameProfile::Count(Common::FrameProfile::Counter::CpStopUsRewindGameReadback, us);
 						}
 					}
 					for (auto& queue: gpu->m_queues) {
@@ -2236,6 +2278,21 @@ void GuestGpu::NoteBlockedWait(uint64_t address, uint64_t size) {
 #if defined(ANYPS5_KYTY)
 	RecordBlockedWait(address, reference, mask, function, static_cast<uint32_t>(size));
 #endif
+}
+
+Common::FrameProfile::Counter GuestGpu::StopCounter() const {
+	using Counter = Common::FrameProfile::Counter;
+	const auto& graphics = m_queues[0];
+	if (graphics.empty()) return Counter::CpStopUsGfxEmpty;
+	const auto& execution = graphics.front().execution;
+	if (execution.m_suspend_started == std::chrono::steady_clock::time_point {}) return Counter::CpStopUsGfxOther;
+	switch (static_cast<Counter>(static_cast<unsigned>(Counter::CpSuspendWaitRegMem) + execution.m_suspend_class)) {
+		case Counter::CpSuspendRewind: return Counter::CpStopUsGfxRewind;
+		case Counter::CpSuspendWaitRegMem: return Counter::CpStopUsGfxWaitRegMem;
+		case Counter::CpSuspendIndirectRegister:
+		case Counter::CpSuspendIndirectBuffer: return Counter::CpStopUsGfxIndirect;
+		default: return Counter::CpStopUsGfxOther;
+	}
 }
 #if defined(ANYPS5_KYTY)
 
@@ -2575,6 +2632,8 @@ void CommandProcessor::SuspendPm4() {
 		case Pm4::IT_DMA_DATA: counter = Counter::CpSuspendWrite; break;
 		default: break;
 	}
+	execution.m_suspend_class =
+	    static_cast<uint8_t>(static_cast<unsigned>(counter) - static_cast<unsigned>(Counter::CpSuspendWaitRegMem));
 	Common::FrameProfile::Count(counter);
 }
 
@@ -2586,6 +2645,15 @@ void CommandProcessor::ResumePm4(Pm4Execution& execution) {
 	const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
 	    std::chrono::steady_clock::now() - started).count();
 	Common::FrameProfile::Count(Counter::CpSuspendUs, us);
+	Common::FrameProfile::Count(
+	    static_cast<Counter>(static_cast<unsigned>(Counter::CpSuspendUsWaitRegMem) + execution.m_suspend_class), us);
+	if (ReadbackTraceOn() && us >= 1000) {
+		std::fputs(fmt::format("[kyty-cp-suspend] queue={} class={} start_ns={} us={}\n",
+		                       g_gpu_state != nullptr ? g_gpu_state->m_current_queue : 0u, execution.m_suspend_class,
+		                       std::chrono::duration_cast<std::chrono::nanoseconds>(started.time_since_epoch()).count(), us)
+		               .c_str(),
+		           stderr);
+	}
 	constexpr std::array limits {100, 250, 500, 1000, 2000, 4000, 8000};
 	const auto bucket = std::upper_bound(limits.begin(), limits.end(), us) - limits.begin();
 	Common::FrameProfile::Count(static_cast<Counter>(static_cast<unsigned>(Counter::CpSuspendLt100Us) + bucket));

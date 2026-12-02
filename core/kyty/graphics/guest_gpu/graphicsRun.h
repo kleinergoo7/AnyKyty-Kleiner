@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/frameProfile.h"
 #include "common/spscQueue.h"
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
@@ -80,6 +81,7 @@ public:
 	void NoteBlockedWait(uint64_t address, uint64_t size);
 #endif
 	[[nodiscard]] bool OtherQueueWaitsOn(uint64_t address, uint64_t size) const;
+	[[nodiscard]] Common::FrameProfile::Counter StopCounter() const;
 	[[nodiscard]] const GpuRegisterState& NeutralState() const noexcept { return m_neutral_state; }
 #if defined(ANYPS5_KYTY)
 

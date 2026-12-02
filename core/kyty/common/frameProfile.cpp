@@ -92,7 +92,14 @@ constexpr std::array<std::string_view, CounterCount> CounterNames {
     "guest_suspend_point_us", "guest_frame_ready_us", "labels_released", "labels_released_data", "labels_released_clock",
     "compute_compile_defects", "graphics_compile_defects",
     "host_import_queries", "host_import_requested_bytes", "host_import_fallbacks", "host_import_fallback_bytes",
-    "translations", "translate_us"};
+    "translations", "translate_us",
+    "cp_suspend_us_wait_reg_mem", "cp_suspend_us_mem_semaphore", "cp_suspend_us_rewind",
+    "cp_suspend_us_indirect_register", "cp_suspend_us_indirect_buffer", "cp_suspend_us_conditional",
+    "cp_suspend_us_predication", "cp_suspend_us_write", "cp_suspend_us_other",
+    "cp_stop_us_gfx_rewind", "cp_stop_us_gfx_wait_reg_mem", "cp_stop_us_gfx_indirect", "cp_stop_us_gfx_other",
+    "cp_stop_us_gfx_empty", "cp_stop_us_rewind_game_readback",
+    "cp_readback_fence_us", "cp_readback_us", "cp_readback_faults",
+    "game_readbacks", "game_readback_us", "game_readback_hand_us", "game_readback_release_us", "cp_rewind_known_writer"};
 
 constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram_budget_mib", "mirror_mib",
                                                                "pipelines"};

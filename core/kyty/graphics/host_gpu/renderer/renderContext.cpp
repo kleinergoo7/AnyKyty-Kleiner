@@ -258,7 +258,7 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 		m_strict_watch.InvalidateMemory(fault_vaddr, fault_size);
 		if (!GuestGpu::IsGpuThread() && !GuestGpu::IsCommandProcessorThread()) {
 			m_page_manager.NoteWriteFault(fault_vaddr);
-			BufferCache::CountWriteFault(owner, texture);
+			BufferCache::CountWriteFault(owner, texture, fault_vaddr);
 		}
 	} else {
 		m_buffer_cache.ReadMemory(fault_vaddr, fault_size, false, true);
