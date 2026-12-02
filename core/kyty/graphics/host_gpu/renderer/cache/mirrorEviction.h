@@ -42,6 +42,7 @@ struct MirrorEviction {
 	struct ChunkState {
 		uint32_t live  = 0;
 		bool     local = true;
+		uint32_t slots = 0;
 	};
 
 	[[nodiscard]] static constexpr uint32_t Stamp(int64_t since_ns) noexcept {
@@ -115,14 +116,17 @@ struct MirrorEviction {
 	};
 
 	static void Choose(std::vector<Candidate>& candidates, std::span<const uint32_t> live, uint32_t slots, uint64_t block_bytes,
-	                   uint64_t over, std::vector<uint64_t>& out) {
+	                   uint64_t over, std::vector<uint64_t>& out, std::span<const uint32_t> capacity = {}) {
 		out.clear();
 		if (over == 0 || candidates.empty() || slots == 0 || block_bytes == 0) return;
-		const auto chunks      = live.size();
-		const auto chunk_bytes = uint64_t {slots} * block_bytes;
-		uint64_t   spare       = 0;
-		for (const auto used: live) {
-			if (used != 0) spare += uint64_t {slots - std::min(used, slots)} * block_bytes;
+		const auto chunks   = live.size();
+		const auto slots_of = [&](size_t chunk) -> uint32_t {
+			return chunk < capacity.size() && capacity[chunk] != 0 ? capacity[chunk] : slots;
+		};
+		uint64_t spare = 0;
+		for (size_t chunk = 0; chunk < chunks; chunk++) {
+			const auto used = live[chunk];
+			if (used != 0) spare += uint64_t {slots_of(chunk) - std::min(used, slots_of(chunk))} * block_bytes;
 		}
 		std::vector<uint32_t> picked(chunks, 0), newest(chunks, 0);
 		std::vector<uint8_t>  device(chunks, 0), chosen(chunks, 0);
@@ -145,12 +149,13 @@ struct MirrorEviction {
 		uint64_t reclaimed = 0, evicted = 0;
 		for (const auto chunk: whole) {
 			if (reclaimed >= over) break;
-			const auto bytes = uint64_t {live[chunk]} * block_bytes;
+			const auto bytes       = uint64_t {live[chunk]} * block_bytes;
+			const auto chunk_bytes = uint64_t {slots_of(chunk)} * block_bytes;
 			if (evicted + bytes > MaxBytes) continue;
 			chosen[chunk] = 1;
 			reclaimed += chunk_bytes;
 			evicted += bytes;
-			spare -= std::min(spare, chunk_bytes - bytes);
+			spare -= std::min(spare, chunk_bytes - std::min(chunk_bytes, bytes));
 		}
 		std::vector<Candidate> rest;
 		for (const auto& candidate: candidates) {
@@ -235,13 +240,15 @@ struct MirrorEviction {
 			Reclaim(m_candidates, m_chunks, block_bytes, m_chosen);
 			if (over != 0) {
 				m_live.assign(m_chunks.size(), 0);
+				m_capacity.assign(m_chunks.size(), 0);
 				for (size_t chunk = 0; chunk < m_chunks.size(); chunk++) {
 					if (m_chunks[chunk].local) m_live[chunk] = m_chunks[chunk].live;
+					m_capacity[chunk] = m_chunks[chunk].slots;
 				}
 				std::erase_if(m_candidates, [this](const Candidate& candidate) {
 					return candidate.chunk < m_chunks.size() && !m_chunks[candidate.chunk].local;
 				});
-				Choose(m_candidates, m_live, slots, block_bytes, over, m_pressed);
+				Choose(m_candidates, m_live, slots, block_bytes, over, m_pressed, m_capacity);
 				m_chosen.insert(m_chosen.end(), m_pressed.begin(), m_pressed.end());
 			}
 			std::sort(m_chosen.begin(), m_chosen.end());
@@ -252,6 +259,7 @@ struct MirrorEviction {
 		std::vector<Candidate>  m_candidates;
 		std::vector<ChunkState> m_chunks;
 		std::vector<uint32_t>   m_live;
+		std::vector<uint32_t>   m_capacity;
 		std::vector<uint64_t>   m_pressed;
 		std::vector<uint64_t>   m_chosen;
 	};

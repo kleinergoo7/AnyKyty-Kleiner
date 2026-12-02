@@ -1899,6 +1899,7 @@ uint64_t BufferCache::Frame() const noexcept {
 
 void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
 	static_assert(GuestMirror::PageBits == CACHING_PAGEBITS);
+	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) RelieveGuestMirror();
 	if (!m_guest_mirror->MapWindows(vaddr, size)) {
 		EXIT("the GPU requested an unadmitted mirror range 0x%" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
 	}
@@ -1906,6 +1907,7 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	if (m_guest_mirror->Owned(vaddr, size)) {
 		return;
 	}
+	AdmitMirrorGrowth(vaddr, size);
 	m_fresh.clear();
 	m_guest_mirror->NoteRange(vaddr, size, &m_fresh);
 	if (!m_fresh.empty() && !m_mirror_pacer.Pressured() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
@@ -3545,20 +3547,24 @@ void BufferCache::TickGuestMirror() {
 	const auto block      = mirror.BlockSize();
 	m_guest_mirror_line   = now;
 	::Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-mirror] summary of the last {:.1f} s: {} frames; {} blocks of {} KiB bound ({:.1f} MiB, {} chunks of {} MiB) "
+	    "[kyty-mirror] summary of the last {:.1f} s: {} frames; {} blocks of {} KiB bound ({:.1f} MiB, {} chunks of up to {} MiB, "
+	    "{:.1f} MiB of them in the free space of shared memory blocks) "
 	    "in a mirror of {} GiB; {} blocks bound in {} vkQueueBindSparse calls ({:.3f} calls and {:.2f} blocks per frame), {:.2f} "
 	    "ms in the calls, {:.1f} ms until they were done (longest {:.2f} ms); {} submissions waited for a bind; {} blocks unbound "
 	    "in {} evictions by age; {} chunks in host memory; {} waits for the binder before an eviction; "
 	    "{} blocks noted outside the mirror; "
 	    "{} reads of unbound blocks; "
+	    "{} binds waited for device memory ({:.1f} ms), {} blocks given back early for them, {} blocks left unbound; "
 	    "device-local memory {} MiB used for a {} MiB target ({} MiB budget); {} bind requests, {:.3f} ms from the request to the bound block on "
 	    "average (longest {:.2f} ms)\n",
 	    seconds, frames, stats.bound_blocks, block >> 10u, static_cast<double>(stats.bound_blocks * block) / static_cast<double>(MiB),
-	    stats.chunks, std::max(GuestMirror::ChunkBytes, block) / MiB, mirror.Size() / GuestMirror::GiB, stats.blocks, stats.calls,
+	    stats.chunks, std::max(GuestMirror::ChunkBytes, block) / MiB, static_cast<double>(stats.shared_bytes) / static_cast<double>(MiB),
+	    mirror.Size() / GuestMirror::GiB, stats.blocks, stats.calls,
 	    per(stats.calls), per(stats.blocks), static_cast<double>(stats.call_ns) / 1e6, static_cast<double>(stats.done_ns) / 1e6,
 	    static_cast<double>(stats.longest_ns) / 1e6, stats.waits, stats.unbound_blocks, evictions, stats.spilled_chunks, stats.settles,
 	    mirror.OutsideBlocks(),
-	    stats.unbound_reads, local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
+	    stats.unbound_reads, stats.starvations, static_cast<double>(stats.starved_ns) / 1e6, stats.early_unbinds, stats.spoiled_blocks,
+	    local.usage / MiB, local.target / MiB, local.budget / MiB, stats.requests,
 	    stats.requests != 0 ? static_cast<double>(stats.request_ns) / 1e6 / static_cast<double>(stats.requests) : 0.0,
 	    static_cast<double>(stats.request_longest_ns) / 1e6));
 	if (m_host_view->Enabled()) {
@@ -3604,11 +3610,80 @@ void BufferCache::RunGarbageCollector() {
 	m_guest_mirror->Age(stamp);
 	m_mirror_pacer.Fold(stamp);
 	TickGuestMirror();
-	EvictOldBlocks();
+	RelieveGuestMirror();
+	if (m_guest_mirror->Starved() == 0) EvictOldBlocks();
 }
 
 void BufferCache::PaceGuestMirror() {
-	if (m_mirror_pacer.Due(SteadyNs())) EvictOldBlocks();
+	RelieveGuestMirror();
+	if (m_guest_mirror->Starved() == 0 && m_mirror_pacer.Due(SteadyNs())) EvictOldBlocks();
+}
+
+void BufferCache::RelieveGuestMirror() {
+	if (m_guest_mirror->HasSpoiled()) {
+		const auto spoiled = m_guest_mirror->TakeSpoiled();
+		uint64_t   bytes   = 0;
+		for (const auto& [begin, end]: spoiled) bytes += end - begin;
+		if (!spoiled.empty()) {
+			ForgetBlocks(spoiled);
+			m_mirror_given_up += bytes;
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] {:.1f} MiB of requested blocks in {} ranges could not be backed by device memory (first 0x{:x}); "
+			    "the operations recorded meanwhile saw them unbound, they are uploaded again on their next request "
+			    "({:.1f} MiB so far)\n",
+			    static_cast<double>(bytes) / static_cast<double>(MiB), spoiled.size(), spoiled.front().first,
+			    static_cast<double>(m_mirror_given_up) / static_cast<double>(MiB)));
+		}
+	}
+	const auto starved = m_guest_mirror->Starved();
+	if (starved == 0) return;
+	const auto now = SteadyNs();
+	if (now - m_last_relief_ns < ReliefPeriodNs) return;
+	m_last_relief_ns = now;
+	(void)GiveBackColdBlocks(starved, "a bind waiting for device memory");
+}
+
+uint64_t BufferCache::GiveBackColdBlocks(uint64_t bytes, const char* reason) {
+	const auto cutoff = m_mirror_pacer.Cutoff(m_mirror_pacer.StampAt(SteadyNs()));
+	if (cutoff == 0 || bytes == 0) return 0;
+	if (m_tracks_bda_uses && !ProcessUseBuffer(true)) return 0;
+	GuestMirror::Runs victims;
+	const auto block = m_guest_mirror->BlockSize();
+	m_guest_mirror->PickCold(bytes, cutoff, victims, [this, block](uint64_t address) {
+		return !m_memory_tracker.IsRegionGpuModified(address, block) && !m_gpu_modified_ranges.Intersects(address, block);
+	});
+	if (m_tracks_bda_uses) m_guest_mirror->FilterAgeVictims(victims);
+	uint64_t given = 0;
+	for (const auto& [begin, end]: victims) given += end - begin;
+	if (given == 0) return 0;
+	auto&      master    = m_scheduler.GetMasterSemaphore();
+	const auto submitted = master.SubmittedTick();
+	if (submitted != 0 && !master.IsFree(submitted)) master.Wait(submitted);
+	ForgetBlocks(victims);
+	m_guest_mirror_evictions++;
+	m_mirror_given_back += given;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-mirror] gave back {:.1f} MiB of cold clean blocks in {} ranges for {} ({:.1f} MiB wanted, {:.1f} MiB given back so far)\n",
+	    static_cast<double>(given) / static_cast<double>(MiB), victims.size(), reason,
+	    static_cast<double>(bytes) / static_cast<double>(MiB), static_cast<double>(m_mirror_given_back) / static_cast<double>(MiB)));
+	return given;
+}
+
+void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
+	if (size < GuestMirror::ChunkBytes || !m_graphics.CanReportMemoryUsage()) return;
+	const auto growth = m_guest_mirror->UnrequestedBytes(vaddr, size);
+	if (growth < GuestMirror::ChunkBytes) return;
+	const auto local = m_graphics.GetLocalMemoryUsage();
+	if (local.budget == 0) return;
+	const auto wanted = local.usage + growth + MirrorEviction::Margin;
+	if (wanted <= local.budget) return;
+	const auto given = GiveBackColdBlocks(wanted - local.budget, "a large request");
+	if (given == 0) return;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} of {:.1f} MiB: {:.1f} MiB of cold "
+	    "blocks given back first\n",
+	    static_cast<double>(growth) / static_cast<double>(MiB), vaddr, static_cast<double>(wanted) / static_cast<double>(MiB),
+	    static_cast<double>(local.budget) / static_cast<double>(MiB), static_cast<double>(given) / static_cast<double>(MiB)));
 }
 
 void BufferCache::EvictOldBlocks() {
@@ -3666,6 +3741,11 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs) {
 	m_scheduler.Wait(tick);
 	m_scheduler.WaitPriorityOperations(tick);
 	WaitReadbackQueueCopies();
+	ForgetBlocks(runs);
+}
+
+void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs) {
+	if (runs.empty()) return;
 	for (const auto& [begin, end]: runs) {
 		UnmarkGpuModified(begin, end - begin);
 		m_memory_tracker.MarkRegionAsCpuModified(begin, end - begin);

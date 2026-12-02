@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -47,6 +48,7 @@ public:
 	static constexpr uint64_t Headroom        = 96 * GiB;
 	static constexpr uint32_t MinBlockBits    = 16;
 	static constexpr uint64_t ChunkBytes      = uint64_t {32} << 20u;
+	static constexpr uint64_t SharedChunkMin  = uint64_t {1} << 20u;
 	static constexpr uint32_t PageBits        = 14;
 	static constexpr size_t   MaxBindsPerCall = 256;
 
@@ -78,6 +80,11 @@ public:
 		uint64_t unbound_reads      = 0;
 		uint64_t spilled_chunks     = 0;
 		uint64_t settles            = 0;
+		uint64_t starvations        = 0;
+		uint64_t starved_ns         = 0;
+		uint64_t early_unbinds      = 0;
+		uint64_t spoiled_blocks     = 0;
+		uint64_t shared_bytes       = 0;
 	};
 
 	struct TeardownStats {
@@ -93,6 +100,9 @@ public:
 
 	static constexpr size_t   TeardownBindsPerCall = 256;
 	static constexpr uint64_t TeardownPauseNs      = 1'000'000;
+	static constexpr uint64_t StarveGraceNs        = 1'000'000'000;
+	static constexpr uint64_t StarveReportNs       = 2'000'000'000;
+	static constexpr uint64_t StarvePollNs         = 5'000'000;
 
 	using Wait = MirrorWait;
 	using Runs = std::vector<std::pair<uint64_t, uint64_t>>;
@@ -145,6 +155,13 @@ public:
 		return m_bound_blocks.load(std::memory_order_relaxed) << m_block_bits;
 	}
 	[[nodiscard]] bool     SharedQueue() const noexcept { return m_shared_queue; }
+	[[nodiscard]] uint64_t Starved() const noexcept { return m_starved.load(std::memory_order_acquire); }
+	[[nodiscard]] bool     HasSpoiled() const noexcept { return m_spoiled_blocks_pending.load(std::memory_order_acquire) != 0; }
+	[[nodiscard]] Runs     TakeSpoiled();
+	[[nodiscard]] uint64_t UnrequestedBytes(uint64_t vaddr, uint64_t size) const noexcept;
+	void                   PickCold(uint64_t bytes, uint32_t older_than, Runs& victims,
+	                                const std::function<bool(uint64_t)>& eligible) const;
+	static void            LimitBlocksForTest(uint64_t blocks) noexcept { s_test_block_limit.store(blocks, std::memory_order_relaxed); }
 
 	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
 	void               Own(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
@@ -177,7 +194,7 @@ private:
 		uint64_t count = 0;
 	};
 	enum class Kind : uint8_t { Bind, Unbind };
-	enum class Stage : uint32_t { Idle, Allocating, Binding, Fence, AfterTick, Bookkeeping };
+	enum class Stage : uint32_t { Idle, Allocating, Binding, Fence, AfterTick, Bookkeeping, Starved };
 	struct Command {
 		Kind             kind = Kind::Bind;
 		std::vector<Run> runs;
@@ -190,9 +207,12 @@ private:
 		vk::DeviceMemory memory     = nullptr;
 		VmaAllocator     allocator  = nullptr;
 		VmaAllocation    allocation = nullptr;
+		uint64_t         offset = 0;
+		uint32_t         slots  = 0;
 		uint32_t         used   = 0;
 		uint32_t         next   = 0;
 		bool             local  = true;
+		bool             shared = false;
 	};
 	struct Slot {
 		uint32_t chunk = 0;
@@ -216,6 +236,9 @@ private:
 	[[nodiscard]] bool TakeResidencyBinderEvent() noexcept;
 	void               StopResidencyTrace(const char* reason) noexcept;
 	[[nodiscard]] Grant Allocate(uint64_t wanted);
+	[[nodiscard]] Grant Recover(uint64_t wanted, const Command& command);
+	uint64_t           RunQueuedUnbinds();
+	void               Spoil(uint64_t first, uint64_t count);
 	void               Free(Slot slot);
 	void               Post(Command&& command);
 	[[nodiscard]] bool AllSet(const std::atomic<uint64_t>* bits, uint32_t shift, uint64_t vaddr, uint64_t size) const noexcept;
@@ -284,6 +307,8 @@ private:
 	std::vector<Slot>                  m_free_slots;
 	std::vector<Slot>                  m_spill_slots;
 	std::vector<uint32_t>              m_free_chunks;
+	uint64_t                           m_live_slots = 0;
+	VkResult                           m_last_failure = VK_SUCCESS;
 	std::unordered_map<uint64_t, Slot> m_block_slots;
 	MirrorEviction::Admission          m_admission;
 	MirrorEviction::Picker             m_picker;
@@ -293,6 +318,15 @@ private:
 	std::condition_variable_any m_changed;
 	std::deque<Command>         m_commands KYTY_GUARDED_BY(m_mutex);
 	bool                        m_busy KYTY_GUARDED_BY(m_mutex) = false;
+	Runs                        m_spoiled KYTY_GUARDED_BY(m_mutex);
+	std::atomic<uint64_t>       m_spoiled_blocks_pending {0};
+	std::atomic<uint64_t>       m_starved {0};
+	std::atomic<uint64_t>       m_starvations {0};
+	std::atomic<uint64_t>       m_starved_ns {0};
+	std::atomic<uint64_t>       m_early_unbinds {0};
+	std::atomic<uint64_t>       m_spoiled_blocks {0};
+	std::atomic<uint64_t>       m_shared_bytes {0};
+	inline static std::atomic<uint64_t> s_test_block_limit {0};
 
 	std::atomic<uint64_t> m_bound_blocks {0};
 	std::atomic<uint64_t> m_chunk_count {0};

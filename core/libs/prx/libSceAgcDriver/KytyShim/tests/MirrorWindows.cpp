@@ -874,6 +874,92 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 	return nullptr;
 }
 
+const char* CheckStarvation(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t GiB  = GuestMirror::GiB;
+	constexpr auto     Aged = std::chrono::milliseconds(MirrorEviction::YoungMs + 300);
+	struct Restore {
+		GraphicContext& graphics;
+		~Restore() {
+			GuestMirror::LimitBlocksForTest(0);
+			MirrorWindowsTestAccess::ForgetMemory(graphics);
+		}
+	} restore {graphics};
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block = mirror->BlockSize();
+	if (6 * block > GuestBytes) {
+		g_skipped = "mirror blocks too large for the starvation check";
+		return nullptr;
+	}
+	if (!renderer.MapMemory(address, GuestBytes)) return "could not register the windows of the starvation check";
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t index = 0; index < GuestBytes / sizeof(uint32_t); index++) guest[index] = Pattern(index);
+	const auto cold     = address;
+	const auto starved  = address + 2 * block;
+	const auto unbacked = address + 4 * block;
+	const auto request_block = [&](uint64_t at) {
+		return buffers.ObtainRange(at, block, false, false).first->Handle() == mirror->Handle();
+	};
+	const auto age = [&] {
+		for (int fold = 0; fold < 4; fold++) {
+			buffers.RunGarbageCollector();
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		std::this_thread::sleep_for(Aged);
+	};
+	const auto reads_back = [&](uint64_t at) {
+		AddressReader reader(graphics, scheduler, block);
+		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), block);
+		Finish(scheduler);
+		return ReadsPattern(reader.Words(block), (at - address) / sizeof(uint32_t));
+	};
+
+	if (!request_block(cold)) return "a block of the starvation check did not use the mirror";
+	Finish(scheduler);
+	if (!Bound(*mirror, cold, block)) return "the first block of the starvation check was not bound";
+	age();
+	const auto before = mirror->Totals();
+	GuestMirror::LimitBlocksForTest(before.bound_blocks);
+	if (!request_block(starved)) return "a block requested on a full device did not use the mirror";
+	mirror->Flush();
+	for (int poll = 0; poll < 2'000 && mirror->Starved() == 0; poll++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	if (mirror->Starved() == 0) return "a bind on a full device did not wait for device memory";
+	buffers.PaceGuestMirror();
+	mirror->WaitIdle();
+	const auto after = mirror->Totals();
+	if (after.starvations != before.starvations + 1) return "a bind on a full device was not counted as a starvation";
+	if (after.spoiled_blocks != before.spoiled_blocks) return "a bind that could take a cold block back was left unbound";
+	if (after.early_unbinds == before.early_unbinds) return "the cold block was not given back before the starved bind";
+	if (mirror->IsBound(cold)) return "a cold block given back is still requested";
+	if (!Bound(*mirror, starved, block)) return "the starved block was not bound after a cold block was given back";
+	if (!reads_back(starved)) return "a block bound after a starvation does not read its guest bytes";
+
+	const auto full = mirror->Totals();
+	GuestMirror::LimitBlocksForTest(full.bound_blocks);
+	if (!request_block(unbacked)) return "a block requested with nothing to give back did not use the mirror";
+	Finish(scheduler);
+	const auto spoiled = mirror->Totals();
+	if (spoiled.spoiled_blocks == full.spoiled_blocks) return "a bind with nothing to give back did not finish without its blocks";
+	if (spoiled.starvations != full.starvations + 1) return "a bind with nothing to give back was not counted as a starvation";
+	GuestMirror::LimitBlocksForTest(0);
+	if (!request_block(unbacked)) return "a block left unbound did not use the mirror on its next request";
+	Finish(scheduler);
+	if (!Bound(*mirror, unbacked, block)) return "a block left unbound was not bound again on its next request";
+	if (!reads_back(unbacked)) return "a block bound again after a starvation does not read its guest bytes";
+	if (!Bound(*mirror, starved, block) || !reads_back(starved)) return "a block bound before a starvation lost its contents";
+	MirrorWindowsTestAccess::ForgetMemory(graphics);
+	renderer.UnmapMemory(address, GuestBytes);
+	Finish(scheduler);
+	return nullptr;
+}
+
 const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -1946,6 +2032,7 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	const auto* failure = CheckWindows(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckStarvation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDispatch(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDisabledRayTracingPreparation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);
