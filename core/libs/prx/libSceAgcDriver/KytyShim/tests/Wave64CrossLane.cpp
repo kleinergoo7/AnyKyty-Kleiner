@@ -49,6 +49,7 @@ struct Case {
     std::uint32_t stride;
     Check check;
     std::uint32_t dispatch = Wave64Dispatch;
+    const char* requiredPath = nullptr;
 };
 
 using Sharp = std::array<std::uint32_t, 4>;
@@ -442,6 +443,22 @@ std::string checkSameAddress(Words output, std::uint32_t threads) {
     return {};
 }
 
+std::string checkGroupedAtomic(Words output) {
+    std::array<std::uint32_t, 8> counts{};
+    for (std::uint32_t thread = 0; thread < 128; ++thread) {
+        const auto key = (thread * 0x9e3779b1u) >> 29u;
+        if (key != 7u) ++counts[key];
+    }
+    for (std::uint32_t key = 0; key < 64; ++key) {
+        const auto expected = key < counts.size() ? Fill + counts[key] : Fill;
+        if (output[key] != expected) {
+            return "word " + std::to_string(key) + " of the V_READFIRSTLANE_B32 grouped atomic add: " + hex(output[key]) +
+                   " instead of " + hex(expected);
+        }
+    }
+    return {};
+}
+
 std::string checkSameAddress64(Words output) {
     return checkSameAddress(output, 64);
 }
@@ -461,6 +478,7 @@ const std::array Cases{
     Case{"wave-branch", WaveBranchCode, 256, 1024, 4, checkWaveBranch},
     Case{"same-address", SameAddressCode, 64, 512, 4, checkSameAddress64},
     Case{"same-address-waves", SameAddressCode, 256, 512, 4, checkSameAddress256},
+    Case{"grouped-atomic", GroupedAtomicCode, 128, 0, 4, checkGroupedAtomic, Wave64Dispatch, "lane pairs"},
 };
 
 }
@@ -495,6 +513,11 @@ int main(int argc, char** argv) {
                 continue;
             }
             first = false;
+            if (test.requiredPath != nullptr && !path(result.log).starts_with(test.requiredPath)) {
+                ++failures;
+                std::cerr << test.name << ": translated as " << path(result.log) << " instead of " << test.requiredPath << '\n';
+                continue;
+            }
             const auto failure = test.check(result.output);
             if (failure.empty()) {
                 std::cout << test.name << ": ok (" << path(result.log) << ")\n";

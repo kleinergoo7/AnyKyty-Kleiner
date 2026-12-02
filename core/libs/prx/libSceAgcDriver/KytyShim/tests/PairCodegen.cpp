@@ -1,3 +1,4 @@
+#include "Wave64Programs.hpp"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 
 #include <spirv-tools/libspirv.hpp>
@@ -79,9 +80,9 @@ uint32_t CallsStartingWith(const Module& module, const std::string& prefix) {
 	return total;
 }
 
-Module Compile(uint32_t host_subgroup) {
+Module Compile(std::span<const std::uint32_t> code, uint32_t threads, uint32_t host_subgroup) {
 	ShaderComputeInputInfo compute;
-	compute.threads_num[0]     = 64u;
+	compute.threads_num[0]     = threads;
 	compute.threads_num[1]     = 1u;
 	compute.threads_num[2]     = 1u;
 	compute.wave_size          = 64u;
@@ -109,7 +110,7 @@ Module Compile(uint32_t host_subgroup) {
 	options.user_data           = user_data;
 	options.input_info.compute  = &compute;
 	options.wave_lane_pairs     = host_subgroup == 32u;
-	const auto source           = Recompiler::PrepareShaderSource(LoadFormsCode, options);
+	const auto source           = Recompiler::PrepareShaderSource(code, options);
 	auto       translated       = Recompiler::TranslateProgram(source.decoded, options);
 	const auto plan             = Recompiler::IR::ExtractResourcePlan(translated.program);
 	const Recompiler::IR::SrtRuntime       runtime {.user_data = user_data};
@@ -136,8 +137,8 @@ Module Compile(uint32_t host_subgroup) {
 }
 
 int main() {
-	const auto pairs  = Compile(32u);
-	const auto native = Compile(64u);
+	const auto pairs  = Compile(LoadFormsCode, 64u, 32u);
+	const auto native = Compile(LoadFormsCode, 64u, 64u);
 	const auto loops  = [](const Module& module) {
 		const auto found = module.opcodes.find(spv::OpLoopMerge);
 		return found == module.opcodes.end() ? 0u : found->second;
@@ -157,6 +158,17 @@ int main() {
 	      "lane pairs: the two reads at a lane-invariant address are translated once, the two per-lane reads once per half");
 	Check(CallsStartingWith(native, "bda_load_u32") == 1u && CallsStartingWith(pairs, "bda_load_u32") == 2u,
 	      "the byte read goes through the shared dword helper, once per half in lane pairs");
+	const auto grouped = Compile(Wave64Programs::GroupedAtomicCode, 128u, 32u);
+	const auto count   = [](const Module& module, spv::Op opcode) {
+		const auto found = module.opcodes.find(opcode);
+		return found == module.opcodes.end() ? 0u : found->second;
+	};
+	std::printf("%s: grouped atomic in lane pairs: %u shuffles, %u subgroup ORs\n", Name,
+	            count(grouped, spv::OpGroupNonUniformShuffle), count(grouped, spv::OpGroupNonUniformBitwiseOr));
+	Check(count(grouped, spv::OpGroupNonUniformShuffle) == 0u,
+	      "lane pairs: V_READFIRSTLANE_B32 in a grouped atomic loop reads its lane with OpGroupNonUniformShuffle");
+	Check(count(grouped, spv::OpGroupNonUniformBitwiseOr) == 1u,
+	      "lane pairs: V_READFIRSTLANE_B32 is one subgroup OR of the first lane's half");
 	if (g_failures != 0) return 1;
 	std::printf("%s: ok\n", Name);
 	return 0;
