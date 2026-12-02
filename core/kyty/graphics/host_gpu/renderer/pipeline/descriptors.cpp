@@ -486,7 +486,9 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	}
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
-	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	const auto max_range = Common::AlignDown(
+	    vk::DeviceSize {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange},
+	    vk::DeviceSize {4});
 	if (adjustment >= 256 || size > max_range - adjustment) {
 		EXIT("storage buffer offset adjustment is unsupported\n");
 	}
