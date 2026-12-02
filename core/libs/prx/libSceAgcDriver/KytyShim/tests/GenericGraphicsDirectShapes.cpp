@@ -58,6 +58,13 @@ constexpr std::array<uint32_t, 12> AtomicVertex {
     0x7e020280u, 0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030100u, 0xbf810000u,
 };
 
+constexpr std::array<uint32_t, 31> SelectedSamplerPixel {
+    0x7e080f02u, 0x36080881u, 0xbea0047eu, 0xbe8e147eu, 0xd760000cu, 0x00001d04u, 0xd4c2001cu, 0x0002080cu,
+    0xbe9e241cu, 0x98a30d0cu, 0xf4200884u, 0x46000080u, 0xf42008c4u, 0x46000040u, 0xbf8cc07fu, 0x8f228422u,
+    0x8f238523u, 0xf4280600u, 0x44000000u, 0xf42c0402u, 0x46000000u, 0xbf8cc07fu, 0xf0800f08u, 0x00c40802u,
+    0xbf8c3f70u, 0x89fe1e7eu, 0xbf89ffe8u, 0xbefe0420u, 0xf800180fu, 0x0b0a0908u, 0xbf810000u,
+};
+
 const char* g_name     = "kyty_shim_generic_graphics_direct_shapes";
 int         g_failures = 0;
 
@@ -75,7 +82,7 @@ struct Stage {
 	bool                       accepted = false;
 };
 
-Stage Compile(ShaderType stage, std::span<const uint32_t> code, uint64_t hash) {
+Stage Compile(ShaderType stage, std::span<const uint32_t> code, uint64_t hash, bool runtime_samplers = false) {
 	ShaderVertexInputInfo vertex {};
 	ShaderPixelInputInfo  pixel {};
 	pixel.target_output_mode[0] = 1;
@@ -86,6 +93,7 @@ Stage Compile(ShaderType stage, std::span<const uint32_t> code, uint64_t hash) {
 	options.user_data        = user;
 	options.shader_hash      = hash;
 	options.generic_graphics = true;
+	options.runtime_sampler_descriptors = runtime_samplers;
 	if (stage == ShaderType::Vertex) {
 		options.wave_size         = vertex.wave_size;
 		options.user_data_base    = 8;
@@ -172,6 +180,26 @@ void CheckStage(ShaderType type, std::span<const uint32_t> code, uint64_t hash, 
 	std::printf("%s: %s: %zu arms, generic module of %zu words\n", g_name, name, arms, stage.spirv.size());
 }
 
+void CheckSamplerSister() {
+	const std::string label = "pixel sampler chosen in a table";
+	const auto        plain = Compile(ShaderType::Pixel, SelectedSamplerPixel, 0xd1a9u);
+	Check(plain.accepted, label + ": the generic form is accepted: " + plain.refusal);
+	Check(IR::HasIndirectSamplers(plain.plan), label + ": the generic form reads a sampler chosen in a memory table");
+	const auto sister = Compile(ShaderType::Pixel, SelectedSamplerPixel, 0xd1a9u, true);
+	Check(sister.accepted, label + ": the gg+rs form is accepted: " + sister.refusal);
+	if (!sister.accepted) return;
+	Check(!IR::HasIndirectSamplers(sister.plan) &&
+	          std::ranges::any_of(sister.plan.info.samplers, [](const IR::SamplerResource& sampler) { return sampler.runtime_descriptor; }),
+	      label + ": the gg+rs form reads its sampler at run time");
+	Check(!sister.spirv.empty(), label + ": the gg+rs module compiles");
+	if (sister.spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = Validate(sister.spirv, valid);
+	Check(valid, label + ": the gg+rs module validates with the uniform buffer standard and scalar block layouts: " + messages);
+	std::printf("%s: %s: gg+rs module of %zu words, %zu samplers\n", g_name, label.c_str(), sister.spirv.size(),
+	            sister.plan.info.samplers.size());
+}
+
 }
 
 int main() {
@@ -185,6 +213,7 @@ int main() {
 		CheckStage(ShaderType::Pixel, FloatMinPixel, 0xd1a6u, "pixel float min atomic", true, 1u, true);
 		CheckStage(ShaderType::Pixel, FloatMaxPixel, 0xd1a7u, "pixel float max atomic", true, 1u, true);
 		CheckStage(ShaderType::Vertex, AtomicVertex, 0xd1a8u, "vertex atomic", true, 1u);
+		CheckSamplerSister();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}

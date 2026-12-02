@@ -338,6 +338,8 @@ struct PipelineCache::ManifestState {
 	std::vector<std::string>           module_failure;
 	std::unordered_map<uint64_t, std::string> refused_generics;
 	std::unordered_map<uint64_t, std::string> refused_recipes;
+	bool                                      adding_records = false;
+	std::vector<std::pair<ManifestModule, std::vector<uint32_t>>> deferred_sampler_forms;
 	std::unordered_multimap<uint64_t, uint32_t> sampler_plan_modules;
 	std::unordered_set<uint64_t>       known_code;
 	bool                               known_code_read = false;
@@ -1707,6 +1709,10 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	const auto supported = [&](const ManifestModule& module) {
 		return module.stage != ShaderType::Mesh || m_graphics.mesh_shader_enabled;
 	};
+	std::unique_lock records_lock(state.mutex);
+#if defined(ANYPS5_KYTY)
+	state.adding_records = true;
+#endif
 	auto next_module = static_cast<uint32_t>(state.warm_modules.size());
 	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
 		auto& module = loaded.modules[i];
@@ -1743,6 +1749,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			new_pipelines.push_back(i);
 		}
 	}
+	records_lock.unlock();
 	std::vector<const ShaderModule*> cached(loaded.modules.size());
 	uint32_t new_layouts = 0;
 	{
@@ -1796,7 +1803,13 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	{
 		std::scoped_lock lock(state.mutex);
 		state.unsupported += unsupported;
-		if (new_modules.empty() && new_pipelines.empty()) return {0, 0};
+		if (new_modules.empty() && new_pipelines.empty()) {
+#if defined(ANYPS5_KYTY)
+			AddDeferredSamplerForms();
+			state.available.notify_all();
+#endif
+			return {0, 0};
+		}
 		const auto first_module = static_cast<uint32_t>(state.warm_modules.size());
 		for (const auto loaded_index: new_modules) {
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
@@ -1959,6 +1972,9 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			state.startup_total += static_cast<uint32_t>(new_modules.size() + new_pipelines.size());
 		}
 		state.logged_idle = false;
+#if defined(ANYPS5_KYTY)
+		AddDeferredSamplerForms();
+#endif
 	}
 	state.available.notify_all();
 	if (state.watcher.joinable()) {
@@ -4465,6 +4481,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	std::vector<uint32_t> plain_spirv;
 	std::string           refusal;
 	bool                  generic_refusal = false;
+	const bool            sampler_form    = record.generic_graphics && record.runtime_samplers;
 
 	const auto build_compute = [&](const ShaderModule* module) {
 		if (module == nullptr || module->info.stage != ShaderType::Compute) return;
@@ -4502,11 +4519,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		{
 			std::scoped_lock lock(state.mutex);
 			state.modules[index] = module;
-			if (module == nullptr && generic_refusal) {
+			if (module == nullptr && (generic_refusal || sampler_form)) {
 				state.module_refused[index] = 1;
-				state.module_failure[index] = refusal;
+				state.module_failure[index] = refusal.empty() ? "unknown" : refusal;
 				state.generic_refused++;
-				state.refused_generics.insert_or_assign(record.ProgramHash(), refusal);
+				if (!sampler_form) state.refused_generics.insert_or_assign(record.ProgramHash(), refusal);
 			} else if (module == nullptr) {
 				state.module_failed[index] = 1;
 				state.module_failure[index] = refusal.empty() ? "unknown" : refusal;
@@ -4536,8 +4553,9 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 					state.module_generation.fetch_add(1, std::memory_order_release);
 				}
 			}
-			const auto stage = module != nullptr ? ManifestStage::Built
-			                   : generic_refusal ? ManifestStage::Refused : ManifestStage::Failed;
+			const auto stage = module != nullptr                     ? ManifestStage::Built
+			                   : generic_refusal || sampler_form ? ManifestStage::Refused
+			                                                     : ManifestStage::Failed;
 			for (const auto pipeline: state.module_pipelines[index]) {
 				const auto change = SettleManifestStage(state.missing_modules[pipeline], stage);
 				state.pipelines_skipped += change.skipped;
@@ -4769,8 +4787,25 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 void PipelineCache::QueueGenericSamplerForm(const ManifestModule& form, std::span<const uint32_t> words) {
 	auto sister             = form;
 	sister.runtime_samplers = true;
-	auto&            state = *m_manifest;
+	sister.from_assets      = false;
+	auto&            state  = *m_manifest;
 	std::scoped_lock lock(state.mutex);
+	if (state.adding_records) {
+		state.deferred_sampler_forms.emplace_back(std::move(sister), std::vector<uint32_t>(words.begin(), words.end()));
+		return;
+	}
+	AddGenericSamplerForm(std::move(sister), words);
+	state.available.notify_all();
+}
+
+void PipelineCache::AddDeferredSamplerForms() {
+	auto& state          = *m_manifest;
+	state.adding_records = false;
+	for (auto& [sister, words]: std::exchange(state.deferred_sampler_forms, {})) AddGenericSamplerForm(std::move(sister), words);
+}
+
+void PipelineCache::AddGenericSamplerForm(ManifestModule sister, std::span<const uint32_t> words) {
+	auto&      state                 = *m_manifest;
 	const auto [found, inserted] = state.warm_index.try_emplace(ManifestModuleIdentity(sister, StaticKey(sister)),
 	                                                            static_cast<uint32_t>(state.warm_modules.size()));
 	if (!inserted) return;
@@ -4794,10 +4829,8 @@ void PipelineCache::QueueGenericSamplerForm(const ManifestModule& form, std::spa
 	auto& code = state.code[module.code_hash];
 	code.readers++;
 	if (code.words == nullptr) code.words = std::make_shared<const std::vector<uint32_t>>(words.begin(), words.end());
-	code.mapped = true;
 	state.QueueModule(index);
 	if (state.startup) ++state.startup_total;
-	state.available.notify_all();
 }
 #endif
 

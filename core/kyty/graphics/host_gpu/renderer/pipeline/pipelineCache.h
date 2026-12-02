@@ -830,10 +830,10 @@ private:
 	                               uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetRuntimeBufferProgram(const ShaderParams& params, InputInfo& input_info,
-	                                            uint32_t& push_data_cursor) KYTY_REQUIRES(m_program_lock);
+	                                            uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetRuntimeSamplerProgram(const ShaderParams& params, InputInfo& input_info,
-	                                             uint32_t& push_data_cursor) KYTY_REQUIRES(m_program_lock);
+	                                             uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetAhead(const ShaderParams& params, InputInfo& input_info,
 	                             uint32_t& push_data_cursor, ProgramResolution& ahead)
@@ -942,6 +942,8 @@ private:
 	void                             ChooseStageLibraryKeys();
 	void                             QueueStageLibrary(const ShaderModule& module, bool native);
 	void                             QueueGenericSamplerForm(const ManifestModule& form, std::span<const uint32_t> words);
+	void                             AddGenericSamplerForm(ManifestModule sister, std::span<const uint32_t> words);
+	void                             AddDeferredSamplerForms();
 	void                         QueueStoredStageLibraries();
 	void CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed = false);
 	void PrepareManifestLibraries(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,

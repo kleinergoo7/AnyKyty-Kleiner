@@ -775,7 +775,7 @@ bool ReadModule(std::span<const std::string_view> tokens, ManifestModule& module
 	r.Flag("rb", module.runtime_buffers);
 	r.Flag("rs", module.runtime_samplers);
 	r.Flag("gg", module.generic_graphics);
-	if (module.generic_graphics && (module.runtime_buffers ||
+	if (module.generic_graphics && (module.runtime_buffers || (module.runtime_samplers && stage != ShaderType::Pixel) ||
 	    (stage != ShaderType::Vertex && stage != ShaderType::Pixel && stage != ShaderType::Mesh))) return false;
 	if (auto* vertex = std::get_if<ShaderVertexInputInfo>(&module.input)) {
 		VisitVertexInput(r, *vertex, *vertex);

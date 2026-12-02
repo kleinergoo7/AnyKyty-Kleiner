@@ -608,7 +608,8 @@ if(NOT ANYPS5_KYTY_DLL)
         add_test_executable(kyty_graphics_bench ${CMAKE_CURRENT_SOURCE_DIR}/../tools/GraphicsBench.cpp
                 ${CMAKE_CURRENT_SOURCE_DIR}/../tools/EffectsCoverage.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
         target_include_directories(kyty_graphics_bench PRIVATE ${LIBS_INCLUDE_DIR})
-        target_include_directories(kyty_graphics_bench SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+        target_include_directories(kyty_graphics_bench SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
+                ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
         target_link_libraries(kyty_graphics_bench PRIVATE Kyty::gpu libkernel libc)
     endif()
     add_dependencies(kyty_shim_shader_store_encode_tests kyty_compute_pipeline_replay)

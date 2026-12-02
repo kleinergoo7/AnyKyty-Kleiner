@@ -7,7 +7,9 @@
 #include "graphics/shader/shaderCompiler.h"
 
 #include <fmt/format.h>
+#include <spirv-tools/libspirv.hpp>
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -70,14 +72,38 @@ struct GenericFit {
 	IR::ResourceSpecialization shape;
 };
 
+struct GenericEmit {
+	std::string refusal;
+	size_t      words = 0;
+	uint64_t    ns    = 0;
+};
+
+GenericEmit EmitGeneric(const ManifestModule& module, const Code& code, bool runtime_samplers, bool validate,
+                        GenericFit* fit = nullptr);
+
 GenericFit TranslateGeneric(const ManifestModule& module, const Code& code, bool runtime_samplers = false) {
 	GenericFit fit;
+	EmitGeneric(module, code, runtime_samplers, false, &fit);
+	return fit;
+}
+
+GenericEmit EmitGeneric(const ManifestModule& module, const Code& code, bool runtime_samplers, bool validate, GenericFit* fit_out) {
+	GenericFit  local;
+	GenericFit& fit = fit_out != nullptr ? *fit_out : local;
+	GenericEmit emitted;
+	const auto  started = std::chrono::steady_clock::now();
+	const auto  emit    = validate;
+	const auto  refuse  = [&](std::string reason) {
+		fit.refusal     = reason;
+		emitted.refusal = std::move(reason);
+		return emitted;
+	};
 	const auto text = code.find(module.code_hash);
-	if (text == code.end()) return {.refusal = "code_missing"};
+	if (text == code.end()) return refuse("code_missing");
 	std::span<const uint32_t> back;
 	if (module.back_hash != 0) {
 		const auto found = code.find(module.back_hash);
-		if (found == code.end()) return {.refusal = "back_code_missing"};
+		if (found == code.end()) return refuse("back_code_missing");
 		back = found->second;
 	}
 	auto copy = module;
@@ -94,17 +120,35 @@ GenericFit TranslateGeneric(const ManifestModule& module, const Code& code, bool
 	options.user_data                   = user_data;
 	options.back_code                   = back;
 	options.dump_ir                     = false;
+	bool emitting                       = false;
 	try {
 		auto source = Recompiler::PrepareShaderSource(text->second, options);
-		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return {.refusal = "calls"};
+		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return refuse("calls");
 		auto        translated = Recompiler::TranslateProgram(source.decoded, options);
 		const char* reason     = "shape";
 		fit.plan               = IR::ExtractResourcePlan(translated.program);
-		if (!IR::GenericGraphicsShape(fit.plan, fit.shape, &reason)) fit.refusal = reason;
-	} catch (const std::exception&) {
-		fit.refusal = "translation_failed";
+		if (!IR::GenericGraphicsShape(fit.plan, fit.shape, &reason)) return refuse(reason);
+		if (emit) {
+			emitting         = true;
+			const auto spirv = Recompiler::CompileProgram(std::move(translated), options, fit.shape, module.push_data_cursor).spirv;
+			emitted.words    = spirv.size();
+			emitted.ns       = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+			spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+			std::string          messages;
+			tools.SetMessageConsumer([&messages](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+				if (messages.empty()) messages = message;
+			});
+			spvtools::ValidatorOptions validator;
+			validator.SetUniformBufferStandardLayout(true);
+			validator.SetScalarBlockLayout(true);
+			if (spirv.empty()) return refuse("emit: empty module");
+			if (!tools.Validate(spirv.data(), spirv.size(), validator)) emitted.refusal = "spirv-val: " + messages;
+		}
+	} catch (const std::exception& error) {
+		return refuse(emitting ? std::string("emit: ") + error.what() : std::string("translation_failed"));
 	}
-	return fit;
+	return emitted;
 }
 
 std::string GenericRefusal(const ManifestModule& module, const Code& code) {
@@ -709,6 +753,10 @@ static int RuntimeSamplerCensus(const Source& recorded, const Code& code, uint32
 	}
 	std::vector<std::pair<uint64_t, uint32_t>> work(programs.begin(), programs.end());
 	std::vector<std::string>                   verdicts(work.size());
+	std::vector<uint64_t>                      emitted_ns(work.size(), 0u);
+	std::vector<size_t>                        emitted_words(work.size(), 0u);
+	std::vector<size_t>                        plain_words(work.size(), 0u);
+	const auto                                 started = std::chrono::steady_clock::now();
 	std::atomic<size_t>                        next {0};
 	std::vector<std::thread>                   workers;
 	for (uint32_t t = 0; t < std::max(threads, 1u); ++t) {
@@ -724,20 +772,46 @@ static int RuntimeSamplerCensus(const Source& recorded, const Code& code, uint32
 					verdicts[n] = "no indirect sampler";
 					continue;
 				}
-				const auto rs = TranslateGeneric(module, code, true);
+				GenericFit rs;
+				const auto emitted = EmitGeneric(module, code, true, true, &rs);
 				const bool runtime =
 				    std::ranges::any_of(rs.plan.info.samplers, [](const IR::SamplerResource& s) { return s.runtime_descriptor; });
-				verdicts[n] = !rs.refusal.empty() ? "indirect, rs refused: " + rs.refusal
-				              : runtime          ? "indirect, rs form accepted"
-				                                 : "indirect, rs has no run-time sampler";
+				verdicts[n] = !rs.refusal.empty()        ? "indirect, rs refused: " + rs.refusal
+				              : !runtime                 ? "indirect, rs has no run-time sampler"
+				              : !emitted.refusal.empty() ? "indirect, rs accepted, " + emitted.refusal
+				                                         : "indirect, rs form accepted, emitted and valid";
+				if (emitted.words != 0u) {
+					emitted_ns[n]    = emitted.ns;
+					emitted_words[n] = emitted.words;
+					plain_words[n]   = EmitGeneric(module, code, false, true).words;
+				}
 			}
 		});
 	}
 	for (auto& worker: workers) worker.join();
+	const auto wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 	std::map<std::string, uint32_t> counts;
 	for (const auto& verdict: verdicts) ++counts[verdict];
 	std::printf("run-time sampler census of %zu generic pixel programs\n", work.size());
 	for (const auto& [verdict, count]: counts) std::printf("  %-40s %5u\n", verdict.c_str(), count);
+	const auto emitted = std::ranges::count_if(emitted_words, [](size_t words) { return words != 0u; });
+	uint64_t   total_ns = 0;
+	size_t     total_words = 0;
+	size_t     total_plain = 0;
+	size_t     largest     = 0;
+	for (size_t n = 0; n < work.size(); ++n) {
+		total_ns += emitted_ns[n];
+		total_words += emitted_words[n];
+		total_plain += plain_words[n];
+		largest = std::max(largest, emitted_words[n]);
+	}
+	std::printf("gg+rs modules emitted %td, translation and emission %.1f s of CPU (%.1f ms each), %zu SPIR-V words, "
+	            "census wall %.1f s on %u threads\n",
+	            emitted, static_cast<double>(total_ns) / 1e9,
+	            emitted != 0 ? static_cast<double>(total_ns) / 1e6 / static_cast<double>(emitted) : 0.0, total_words, wall,
+	            std::max(threads, 1u));
+	std::printf("gg+rs words %zu against %zu for the plain gg modules of the same programs, largest gg+rs module %zu words\n",
+	            total_words, total_plain, largest);
 	size_t listed = 0;
 	for (size_t n = 0; n < work.size() && listed < list; ++n) {
 		if (verdicts[n].rfind("indirect", 0) != 0) continue;
