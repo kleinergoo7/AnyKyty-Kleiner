@@ -230,6 +230,7 @@ struct BufferCache::ReadbackTrace {
 	const char* path = "clean";
 	uint64_t writer_tick = 0, device_tick = 0, submitted = 0, wait_tick = 0;
 	uint64_t dirty = 0, shader = 0, immediate = 0;
+	uint64_t command_bytes = 0, changed_command_bytes = 0;
 	uint64_t decoded_load_bytes = 0;
 	ReadbackCopyBytes copy_bytes;
 	ReadbackBulkStore bulk_store;
@@ -255,14 +256,14 @@ struct BufferCache::ReadbackTrace {
 		    "pending={} device_tick={} device_pending={} submitted={} wait_tick={} imported={} resident={} async={} "
 		    "join_ns={} ordered_ns={} dispatch_queue_ns={} dispatch_work_ns={} dispatch_call_ns={} timeline_ns={} "
 		    "fence_ns={} priority_ns={} publish_ns={} release_queue_ns={} release_work_ns={} release_call_ns={} total_ns={} "
-		    "bulk_store_begin={:#x} bulk_store_bytes={} bulk_store_copy_bytes={}\n",
+		    "bulk_store_begin={:#x} bulk_store_bytes={} bulk_store_copy_bytes={} command_bytes={} changed_command_bytes={}\n",
 		    id, thread, tid, start_ns, access, address, size, page, block, path, decoded_load_bytes,
 		    copy_bytes.requested + copy_bytes.read_ahead + copy_bytes.followers, copy_bytes.requested,
 		    copy_bytes.read_ahead, copy_bytes.followers, request_dirty, dirty, shader, immediate,
 		    writer_tick, unknown_tick, pending, device_tick, device_pending, submitted, wait_tick, imported, resident,
 		    async, join, ordered, dispatch_queue, dispatch_work, dispatch_call, timeline, fence, priority, publish,
 		    release_queue, release_work, release_call, total, bulk_store.begin, bulk_store.size,
-		    copy_bytes.bulk_store).c_str(), stderr);
+		    copy_bytes.bulk_store, command_bytes, changed_command_bytes).c_str(), stderr);
 	}
 };
 
@@ -706,6 +707,10 @@ void BufferCache::CountWriteFault(WriteFaultOwner owner, bool image, uint64_t va
 	                : owner == WriteFaultOwner::Buffer      ? stats.buffer
 	                                                        : stats.other;
 	counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool BufferCache::ReadbackTraceEnabled() noexcept {
+	return g_readback_trace.load(std::memory_order_relaxed);
 }
 
 uint32_t BufferCache::GameReadbacksInFlight() noexcept {
@@ -1459,6 +1464,13 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 	for (const auto& copy: read.copies) {
 		const auto guest = m_storage->GuestAddress(copy.srcOffset);
 		const auto* data = mapped + copy.dstOffset;
+		if (trace && m_memory_tracker.TouchesCommandMemory(guest, copy.size)) {
+			std::vector<uint8_t> current(copy.size);
+			if (Libs::LibKernel::Memory::TryReadBacking(guest, current.data(), copy.size)) {
+				trace->command_bytes += copy.size;
+				for (uint64_t i = 0; i < copy.size; i++) trace->changed_command_bytes += current[i] != data[i] ? 1u : 0u;
+			}
+		}
 		Libs::LibKernel::Memory::WriteBacking(guest, data, copy.size);
 		if (load_size && guest <= fault && load_size <= copy.size && fault - guest <= copy.size - load_size) {
 			std::memcpy(g_readback_load.data() + fault % 8, data + (fault - guest), load_size);

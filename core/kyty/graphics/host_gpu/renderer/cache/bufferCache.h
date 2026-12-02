@@ -141,6 +141,10 @@ public:
 	                                  bool guest_fault = false);
 	static void            LogReadbackSummary();
 	[[nodiscard]] static uint32_t GameReadbacksInFlight() noexcept;
+	[[nodiscard]] static bool     ReadbackTraceEnabled() noexcept;
+	[[nodiscard]] bool TouchesCommandMemory(uint64_t vaddr, uint64_t size) const noexcept {
+		return m_memory_tracker.TouchesCommandMemory(vaddr, size);
+	}
 	static void            LogWriteBlockSummary();
 	static void            NoteStagedCommandProcessorRead();
 	void CacheFaultedMemory(uint64_t vaddr, uint64_t size);
