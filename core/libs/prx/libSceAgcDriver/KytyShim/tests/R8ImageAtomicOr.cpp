@@ -390,7 +390,7 @@ void CheckForeignViewRoundTrip(GraphicContext& graphics, RenderContext& renderer
 	        textures.GetImage(unorm_id).info.pixel_format == vk::Format::eR8Unorm &&
 	        static_cast<bool>(textures.FindTexture(unorm_id, unorm)),
 	        "the R8_UNORM view over a promoted R8 image did not get its own image");
-	Require(textures.FindImageFromRange(image_address, Page) == unorm_id,
+	Require(textures.FindImageFromRange(image_address, Page, false) == unorm_id,
 	        "the promoted R8 image still holds the bytes of the R8_UNORM view");
 	const auto unorm_pixels = ReadPixels<uint8_t>(graphics, scheduler, textures.GetImage(unorm_id));
 	Require(unorm_pixels == UpdatedPixels,
@@ -624,8 +624,14 @@ void Probe(GraphicContext& graphics) {
 		}
 		Require(static_cast<bool>(mixed_id) && IsPromotedR8(textures.GetImage(mixed_id).info),
 		        "mixed R8 DCC metadata did not give a promoted image");
+		Require(static_cast<bool>(textures.FindTexture(mixed_id, candidate)),
+		        "could not bind the promoted image of mixed R8 DCC metadata");
 		const auto mixed_pixels = ReadPixels<uint32_t>(graphics, scheduler, textures.GetImage(mixed_id));
 		for (uint32_t x = 0; x < InitialPixels.size(); ++x) {
+			if (mixed_pixels[x] != InitialPixels[x]) {
+				std::fprintf(stderr, "texel %u is %u, expected %u\n", x, static_cast<uint32_t>(mixed_pixels[x]),
+				             static_cast<uint32_t>(InitialPixels[x]));
+			}
 			Require(mixed_pixels[x] == InitialPixels[x],
 			        "mixed R8 DCC metadata was not read as uncompressed texels, as for other formats");
 		}
