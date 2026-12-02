@@ -58,6 +58,33 @@ namespace ImageViewOps {
 	}
 }
 
+[[nodiscard]] inline vk::Format PromotedR8ViewFormat(vk::Format view_format) noexcept {
+	switch (view_format) {
+		case vk::Format::eR8Uint: return vk::Format::eR8G8B8A8Uint;
+		case vk::Format::eR8Sint: return vk::Format::eR8G8B8A8Sint;
+		case vk::Format::eR8Unorm: return vk::Format::eR8G8B8A8Unorm;
+		case vk::Format::eR8Snorm: return vk::Format::eR8G8B8A8Snorm;
+		case vk::Format::eR8Srgb: return vk::Format::eR8G8B8A8Srgb;
+		default: return vk::Format::eUndefined;
+	}
+}
+
+[[nodiscard]] inline ImageViewInfo PromotedR8SampledView(ImageViewInfo view) noexcept {
+	const auto low_byte = [](vk::ComponentSwizzle swizzle, vk::ComponentSwizzle identity) {
+		switch (swizzle == vk::ComponentSwizzle::eIdentity ? identity : swizzle) {
+			case vk::ComponentSwizzle::eR: return vk::ComponentSwizzle::eR;
+			case vk::ComponentSwizzle::eG:
+			case vk::ComponentSwizzle::eB: return vk::ComponentSwizzle::eZero;
+			case vk::ComponentSwizzle::eA: return vk::ComponentSwizzle::eOne;
+			default: return swizzle;
+		}
+	};
+	view.format  = PromotedR8ViewFormat(view.format);
+	view.mapping = {low_byte(view.mapping.r, vk::ComponentSwizzle::eR), low_byte(view.mapping.g, vk::ComponentSwizzle::eG),
+	                low_byte(view.mapping.b, vk::ComponentSwizzle::eB), low_byte(view.mapping.a, vk::ComponentSwizzle::eA)};
+	return view;
+}
+
 [[nodiscard]] inline bool IsSupportedSampledColorView(vk::Format image_format,
                                                       vk::Format view_format,
                                                       uint32_t   swizzle) noexcept {

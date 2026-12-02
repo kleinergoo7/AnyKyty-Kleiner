@@ -601,6 +601,18 @@ bool TextureCache::SameBacking(const ImageInfo& cached, const ImageInfo& request
 	return true;
 }
 
+bool TextureCache::PromotedR8Serves(const ImageInfo& promoted, const ImageInfo& requested) {
+	if (!IsPromotedR8(promoted) || IsPromotedR8(requested) || requested.bytes_per_block != 1 ||
+	    PromotedR8ViewFormat(requested.pixel_format) == vk::Format::eUndefined || promoted.HasMetadata() ||
+	    requested.HasMetadata() || requested.HasStencil()) {
+		return false;
+	}
+	auto as_promoted         = requested;
+	as_promoted.pixel_format = promoted.pixel_format;
+	as_promoted.guest_format = promoted.guest_format;
+	return SameBacking(promoted, as_promoted, false);
+}
+
 TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	if (image.info.IsDepth()) {
 		if (image.info.tile_mode == Prospero::TileMode::kDepth ||
@@ -2305,7 +2317,13 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		return {merged_id};
 	}
 	if ((IsPromotedR8(requested) || IsPromotedR8(cached.info)) && speculative) {
-		return {.rejected = true};
+		static std::atomic_bool reported {false};
+		if (!reported.exchange(true, std::memory_order_relaxed)) {
+			LOGF("TextureCache: a speculative image on the bytes of an 8-bit atomic image held in 32-bit texels "
+			     "(0x%016" PRIx64 ") that the 32-bit image cannot serve is bound as a null image\n",
+			     requested.data.address);
+		}
+		return {.rejected = true, .incompatible = true};
 	}
 	if (IsPromotedR8(requested) || IsPromotedR8(cached.info)) {
 		auto*      merged = merged_id ? &m_slot_images[merged_id] : nullptr;
@@ -4080,7 +4098,8 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 				result = id;
 				break;
 			}
-			if (SameBacking(image.info, desc.info, exact_format)) {
+			if (SameBacking(image.info, desc.info, exact_format) ||
+			    (desc.type == BindingType::Texture && !exact_format && PromotedR8Serves(image.info, desc.info))) {
 				result = id;
 			} else if ((BcAlias::Writes(desc.type) ? !image.IsMaybeCpuDirty() : image.SafeToDownload()) &&
 			           BcAlias::NeedsResolve(desc.info, desc.type, image)) {
