@@ -317,6 +317,7 @@ private:
 		uint64_t                shader_hash = 0;
 		uint64_t                preparation = 0;
 		uint32_t                capacity    = 0;
+		bool                    timed       = false;
 	};
 	struct IncompleteRun {
 		uint32_t count = 0;
@@ -347,6 +348,9 @@ private:
 	void Defragment(std::vector<uint32_t>& moved);
 	[[nodiscard]] static uint32_t VerifyEpoch(bool psr, bool gathered, uint64_t frame, uint32_t prepare_id) noexcept;
 	bool RecordBuilds(const CommandRecorder& command);
+	bool EnsurePhaseQueries();
+	void StampPhase(const CommandRecorder& command, uint32_t phase) const;
+	void ReadPhases(const Readback& readback);
 	bool RecordBuildBatch(const CommandRecorder& command, bool urgent_only, bool& gathered);
 	void ProcessReadback(Readback& readback);
 
@@ -389,6 +393,10 @@ private:
 	Arena                        m_arena;
 
 	std::array<Readback, 32 + MaxContexts> m_readbacks;
+	vk::QueryPool                m_phase_queries = nullptr;
+	uint64_t                     m_phase_mask    = 0;
+	double                       m_phase_ns      = 0.0;
+	bool                         m_phase_failed  = false;
 	Preparation              m_reuse {};
 	bool                     m_reusable = false;
 	std::atomic<uint64_t>    m_generation {0};
