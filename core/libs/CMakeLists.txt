@@ -1087,6 +1087,11 @@ if(BUILD_TESTING)
         target_compile_options(crash_text_tests PRIVATE -fasynchronous-unwind-tables)
     endif()
     add_test(NAME crash_text COMMAND crash_text_tests)
+    add_test_executable(clwb_emulation_tests tests/ClwbEmulation.cpp)
+    target_include_directories(clwb_emulation_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    configure_host_test_executable(clwb_emulation_tests)
+    add_test(NAME clwb_emulation COMMAND clwb_emulation_tests)
+    set_tests_properties(clwb_emulation PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "clwb emulation: all cases passed")
     add_test_executable(guest_kernel_sys_pselect_tests tests/GuestKernelSysPselect.cpp)
     target_include_directories(guest_kernel_sys_pselect_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(guest_kernel_sys_pselect_tests PRIVATE libkernel_sys libkernel libc)
@@ -1122,6 +1127,19 @@ if(BUILD_TESTING)
         set_tests_properties(windows_integer_overflow_report PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "dividing[^~]*FATAL: unhandled exception 0xc0000095"
             FAIL_REGULAR_EXPRESSION "did not fault")
+        add_test_executable(windows_clwb_emulation_tests tests/WindowsClwbEmulation.cpp)
+        add_dependencies(windows_clwb_emulation_tests libc)
+        configure_host_test_executable(windows_clwb_emulation_tests)
+        add_test(NAME windows_clwb_emulation COMMAND windows_clwb_emulation_tests $<TARGET_FILE:libc>)
+        set_tests_properties(windows_clwb_emulation PROPERTIES TIMEOUT 20
+            ENVIRONMENT "APS5_TRACE_CLWB=1"
+            PASS_REGULAR_EXPRESSION "\\[clwb\\] #1 clwb \\(4 bytes\\)[^~]*\\[clwb\\] #2 clwb \\(10 bytes\\)[^~]*windows_clwb_emulation: ok"
+            FAIL_REGULAR_EXPRESSION "FATAL|FAIL")
+        add_test(NAME windows_clwb_emulation_disabled COMMAND windows_clwb_emulation_tests $<TARGET_FILE:libc>)
+        set_tests_properties(windows_clwb_emulation_disabled PROPERTIES TIMEOUT 20
+            ENVIRONMENT "APS5_NO_CLWB_EMULATION=1"
+            PASS_REGULAR_EXPRESSION "FATAL: unhandled exception 0xc000001d[^~]*CLWB is a cache-line write-back instruction this CPU lacks"
+            FAIL_REGULAR_EXPRESSION "windows_clwb_emulation: ok")
     endif()
 
     add_test_executable(guest_kernel_sys_wait_tests tests/GuestKernelSysWait.cpp
