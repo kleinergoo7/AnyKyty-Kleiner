@@ -383,6 +383,7 @@ struct PipelineCache::ManifestState {
 	uint32_t                              pipelines_failed = 0;
 	uint32_t                              generic_refused  = 0;
 	uint32_t                              pipelines_skipped = 0;
+	uint32_t                              pre_rasterization_requests = 0;
 	uint32_t                              promoted_jobs     = 0;
 	size_t                                restored_graphics = 0;
 	uint32_t                              compute          = 0;
@@ -742,7 +743,8 @@ struct PipelineCache::ManifestState {
 	[[nodiscard]] uint32_t ModulesDone() const { return built + found + failed + generic_refused + superseded_modules; }
 
 	[[nodiscard]] uint32_t PipelinesDone() const {
-		return pipelines + pipelines_known + pipelines_failed + pipelines_skipped + superseded_pipelines;
+		return pipelines + pipelines_known + pipelines_failed + pipelines_skipped + superseded_pipelines +
+		       pre_rasterization_requests;
 	}
 
 	[[nodiscard]] bool Runnable(uint32_t index) const {
@@ -4764,7 +4766,8 @@ void PipelineCache::ChooseStageLibraryKeys() {
 	auto&                            state = *m_manifest;
 	std::vector<GraphicsPipelineKey> recorded;
 	for (const auto& pipeline: state.warm_pipelines) {
-		if (pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage) {
+		if (pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage &&
+		    !pipeline.pre_rasterization_library) {
 			recorded.push_back(pipeline.key);
 		}
 	}
@@ -4841,7 +4844,7 @@ void PipelineCache::QueueStoredStageLibraries() {
 
 void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed) {
 	auto&       state    = *m_manifest;
-	const auto* stage    = job.stages[3] != nullptr ? job.stages[3] : job.stages[0];
+	const auto* stage    = job.stages[0] != nullptr ? job.stages[0] : job.stages[3];
 	const auto  hash     = stage != nullptr ? stage->info.shader_hash : 0u;
 	bool        deferred = false;
 	(void)RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
@@ -4867,10 +4870,12 @@ void PipelineCache::CreateManifestPipeline(uint32_t index, const std::stop_token
 	auto& state = *m_manifest;
 	std::optional<AsyncPipelineJob> job;
 	bool from_assets;
+	bool pre_rasterization_library = false;
 	{
 		std::scoped_lock lock(state.mutex);
 		const auto& record = state.warm_pipelines[index];
 		from_assets = record.from_assets;
+		pre_rasterization_library = record.pre_rasterization_library;
 		job = state.GraphicsJob(record);
 		if (!job) {
 			state.pipelines_failed++;
@@ -4879,6 +4884,19 @@ void PipelineCache::CreateManifestPipeline(uint32_t index, const std::stop_token
 			            ManifestPipelineIdentity(record));
 			return;
 		}
+		if (pre_rasterization_library) {
+			state.ResolvePipeline(index, false);
+			state.pre_rasterization_requests++;
+		}
+	}
+	if (pre_rasterization_library) {
+#if defined(ANYPS5_KYTY)
+		if (m_libraries != nullptr) {
+			job->library = true;
+			CreateManifestStageLibrary(*job, stop, false);
+		}
+#endif
+		return;
 	}
 	CreateManifestGraphicsPipeline(job->key, job->stages, from_assets, false, stop, false, index);
 }

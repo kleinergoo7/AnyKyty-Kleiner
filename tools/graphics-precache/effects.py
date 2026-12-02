@@ -190,6 +190,7 @@ class Builder:
         self.candidates = candidates
         self.modules = {}
         self.pipelines = set()
+        self.pre_rasterization = set()
         self.inventory = {}
         self.counts = Counter()
 
@@ -263,6 +264,8 @@ class Builder:
                 words.append("noclip")
             if raster["fill_mode"] in POLYGON_MODES:
                 words.append(f"poly={POLYGON_MODES[raster['fill_mode']]}")
+        if rectangle and pixel_ident is not None:
+            self.pre_rasterization.add("P " + " ".join([*words, "prlib"]))
         if blend["alpha_to_coverage"]:
             words.append("a2c")
         bound = set(export_slots(int(pixel["fields"]["smask"], 16))) if pixel is not None else set()
@@ -369,7 +372,7 @@ def write_manifest(path, builder, pipelines=True):
         stream.write(HEADER + "\n")
         for ident, text in sorted(builder.modules.items()):
             stream.write(f"M {ident} {text}\n")
-        for line in sorted(builder.pipelines) if pipelines else ():
+        for line in sorted(builder.pipelines if pipelines else builder.pre_rasterization):
             stream.write(line + "\n")
 
 
@@ -386,8 +389,9 @@ def main(argv=None):
     parser.add_argument("--headers-only", action="store_true",
                         help="ignore the effects: one module per program header, no pipeline state")
     parser.add_argument("--stage-libraries", action="store_true",
-                        help="stage modules only, for the pr and fs stage libraries: no pipeline state line; with "
-                             "--headers-only, no draw-time candidate either (the plain module of each header)")
+                        help="stage modules only, for the pr and fs stage libraries: no pipeline state line but the "
+                             "rect-list pre-rasterization requests (prlib); with --headers-only, no draw-time "
+                             "candidate either (the plain module of each header)")
     args = parser.parse_args(argv)
     if args.asset is None and not args.embedded_image:
         parser.error("provide an asset or at least one --embedded-image")
@@ -407,7 +411,9 @@ def main(argv=None):
                     stream.write(json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n")
         stages = Counter(text.split()[0] for text in builder.modules.values())
         print(json.dumps(dict(builder.counts, bundles=len(bundles), headers=len(headers), modules=dict(stages),
-                              pipelines=0 if args.stage_libraries else len(builder.pipelines)), sort_keys=True))
+                              pipelines=0 if args.stage_libraries else len(builder.pipelines),
+                              pre_rasterization=len(builder.pre_rasterization) if args.stage_libraries else 0),
+                         sort_keys=True))
     except (KeyError, OSError, ValueError) as error:
         print(f"effects: {error}", file=sys.stderr)
         return 1

@@ -153,7 +153,7 @@ class EffectStates(unittest.TestCase):
         pixel, = modules(builder, "ps")
         self.assertFalse({"param=Rectangle", "uint=2", "dual", "idraw"} & set(pixel.split()))
 
-    def test_stage_library_manifest_has_no_pipeline_state(self):
+    def test_stage_library_manifest_keeps_only_rect_list_requests(self):
         headers = {VS: [vertex_header()], PS: [pixel_header()]}
         builder = effects.build(bundles(), headers, hash64, True, False)
         self.assertTrue(builder.pipelines)
@@ -162,7 +162,20 @@ class EffectStates(unittest.TestCase):
             effects.write_manifest(manifest, builder, False)
             lines = manifest.read_text().splitlines()
         self.assertEqual(sum(line.startswith("M ") for line in lines), len(builder.modules))
-        self.assertFalse(any(line.startswith("P ") for line in lines))
+        requests = [line.split() for line in lines if line.startswith("P ")]
+        self.assertEqual(len(requests), 2)
+        for words in requests:
+            self.assertEqual(words[-1], "prlib")
+            self.assertIn("pcp=3", words)
+            self.assertIn("topo=PatchList", words)
+            self.assertTrue(any(word.startswith("p=") for word in words))
+            self.assertFalse(any(word.startswith(("b0=", "m0=")) or word == "a2c" for word in words))
+
+    def test_rect_list_request_needs_a_pixel_stage(self):
+        builder = effects.Builder(hash64, True)
+        vertex = dict(float_mode="c0.0.1")
+        builder.pipeline("000000000001", vertex, None, None, None, blend_state(), True)
+        self.assertFalse(builder.pre_rasterization)
 
     def test_prepare_graphics_dedupes_code_and_effect_modules(self):
         headers = {VS: [vertex_header()], PS: [pixel_header()]}
@@ -184,7 +197,11 @@ class EffectStates(unittest.TestCase):
         shapes = {line.split(maxsplit=2)[2] for line in lines if line.startswith("M ")}
         self.assertEqual(shapes, set(code.modules.values()) | set(passes.modules.values()))
         self.assertEqual(len(shapes), sum(line.startswith("M ") for line in lines))
-        self.assertFalse(any(line.startswith("P ") for line in lines))
+        requests = [line for line in lines if line.startswith("P ")]
+        self.assertEqual(sorted(requests), sorted(passes.pre_rasterization))
+        modules = {line.split()[1] for line in lines if line.startswith("M ")}
+        for line in requests:
+            self.assertTrue(set(generic.pipeline_modules(line)) <= modules)
 
 
 if __name__ == "__main__":

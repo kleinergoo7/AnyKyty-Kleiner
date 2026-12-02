@@ -224,6 +224,7 @@ struct Source {
 	uint32_t                                            pipelines        = 0;
 	uint32_t                                            library_pipelines = 0;
 	uint32_t                                            stage_libraries  = 0;
+	uint32_t                                            pre_rasterization_requests = 0;
 	uint32_t                                            skipped          = 0;
 };
 
@@ -306,6 +307,15 @@ void Produce(Registry& registry, Source& source, const std::vector<int8_t>* acce
 			refused |= stage != ManifestNoStage && accepted != nullptr && (*accepted)[stage] == 0;
 		}
 		if (refused) continue;
+		if (pipeline.pre_rasterization_library) {
+			const auto need = KeysOf(registry, source.all, source.identity, pipeline.stages, pipeline.key, false);
+			const auto pr   = static_cast<size_t>(PipelineLibraryPart::PreRasterization);
+			if (!need.wanted[pr]) continue;
+			source.produced[pr].insert(need.keys[pr]);
+			source.rasters[need.identity[0]].push_back(need.raster);
+			++source.pre_rasterization_requests;
+			continue;
+		}
 		++source.pipelines;
 		const auto stages = served == nullptr ? pipeline.stages
 		                                      : GenericStageUpgrade(pipeline.stages, *served, [&](uint32_t generic) {
@@ -503,7 +513,8 @@ int RunEffectsCoverage(int argc, char** argv) {
 	uint32_t                         graphics = 0, whole = 0, refused_generic = 0;
 	std::map<std::string, uint32_t>  whole_causes;
 	for (const auto& pipeline: recorded_pipelines) {
-		if (pipeline.stages[0] == ManifestNoStage || !Graphics(recorded.all.modules[pipeline.stages[0]].stage)) continue;
+		if (pipeline.stages[0] == ManifestNoStage || !Graphics(recorded.all.modules[pipeline.stages[0]].stage) ||
+		    pipeline.pre_rasterization_library) continue;
 		if (!seen.insert(ManifestPipelineIdentity(pipeline)).second) continue;
 		++graphics;
 		bool refused = false;
@@ -549,11 +560,11 @@ int RunEffectsCoverage(int argc, char** argv) {
 	            dynamic_clip ? "dynamic" : "static");
 	for (const auto& [cause, count]: whole_causes) std::printf("  built whole, %s: %u\n", cause.c_str(), count);
 	for (const auto& column: columns) {
-		std::printf("source %s: %zu modules, %u graphics pipeline states (%u with libraries), %u stage libraries, %u records "
-		            "left out; produced vi %zu pr %zu fs %zu fo %zu\n",
+		std::printf("source %s: %zu modules, %u graphics pipeline states (%u with libraries), %u stage libraries, %u "
+		            "pre-rasterization requests, %u records left out; produced vi %zu pr %zu fs %zu fo %zu\n",
 		            column.name.c_str(), column.all.modules.size(), column.pipelines, column.library_pipelines,
-		            column.stage_libraries, column.skipped, column.produced[0].size(), column.produced[1].size(),
-		            column.produced[2].size(), column.produced[3].size());
+		            column.stage_libraries, column.pre_rasterization_requests, column.skipped, column.produced[0].size(),
+		            column.produced[1].size(), column.produced[2].size(), column.produced[3].size());
 	}
 	std::printf("\n%-4s %8s", "part", "needed");
 	for (const auto& column: columns) std::printf(" | %22s", column.name.c_str());

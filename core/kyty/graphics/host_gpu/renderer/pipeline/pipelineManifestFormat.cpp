@@ -849,6 +849,8 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	}
 	bool plain = pipeline.plain_pixel;
 	w.Flag("plain", plain);
+	bool pre_rasterization_library = pipeline.pre_rasterization_library;
+	w.Flag("prlib", pre_rasterization_library);
 	const auto& rendering = pipeline.key.rendering;
 	uint32_t    count     = rendering.color_count;
 	w.Dec("cc", count, 0u);
@@ -937,6 +939,7 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 		                           .recorded   = true};
 	}
 	r.Flag("plain", pipeline.plain_pixel);
+	r.Flag("prlib", pipeline.pre_rasterization_library);
 	auto&    rendering = pipeline.key.rendering;
 	uint32_t count     = 0;
 	r.Dec("cc", count, 0u);
@@ -1215,6 +1218,7 @@ uint64_t ManifestPipelineIdentity(const ManifestPipeline& pipeline) {
 	auto   plain  = pipeline.plain_pixel;
 	IoAll(writer, stages, plain);
 	writer.Raw(&key, sizeof(key));
+	if (pipeline.pre_rasterization_library) writer.Raw("prlib", 5);
 	return XXH3_64bits(writer.bytes.data(), writer.bytes.size());
 }
 

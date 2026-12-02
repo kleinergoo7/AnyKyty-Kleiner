@@ -96,6 +96,33 @@ void RoundTrip() {
 	Check(Text(SaveManifest(loaded)) == text, "the manifest writes back the same");
 }
 
+void PreRasterizationRequest() {
+	auto manifest = DrawManifest();
+	auto& request = manifest.pipelines[0];
+	request.key.static_params.topology             = vk::PrimitiveTopology::ePatchList;
+	request.key.static_params.patch_control_points = 3;
+	const auto whole                                = ManifestPipelineIdentity(request);
+	request.pre_rasterization_library               = true;
+	Check(ManifestPipelineIdentity(request) != whole, "a pre-rasterization request is not the whole pipeline");
+	const auto text = Text(SaveManifest(manifest));
+	Check(text.find(" prlib") != std::string::npos, "a pre-rasterization request is written");
+	PipelineManifest loaded;
+	uint32_t         skipped = 0;
+	Check(LoadManifest(Bytes(text), loaded, &skipped) && skipped == 0 && loaded.pipelines.size() == 1,
+	      "a pre-rasterization request loads");
+	if (loaded.pipelines.size() == 1) {
+		Check(loaded.pipelines[0].pre_rasterization_library, "the pre-rasterization flag reads back");
+		Check(loaded.pipelines[0].key.static_params.patch_control_points == 3, "the rect-list state reads back");
+		Check(ManifestPipelineIdentity(loaded.pipelines[0]) == ManifestPipelineIdentity(request),
+		      "the request keeps its identity");
+	}
+	Check(Text(SaveManifest(loaded)) == text, "the request writes back the same");
+	PipelineManifest plain;
+	Check(LoadManifest(Bytes(Text(SaveManifest(DrawManifest()))), plain, &skipped) && plain.pipelines.size() == 1 &&
+	          !plain.pipelines[0].pre_rasterization_library,
+	      "a whole pipeline stays a whole pipeline");
+}
+
 void OlderManifest() {
 	const auto text = Replace(Text(SaveManifest(DrawManifest())), " fv=c0.0.1 fp=f0.1.0", "");
 	Check(text.find(" fv=") == std::string::npos, "the older line has no float modes");
@@ -179,6 +206,7 @@ void StageRegisters() {
 int main() {
 	GenericGraphicsRecipes();
 	RoundTrip();
+	PreRasterizationRequest();
 	OlderManifest();
 	OlderGraphicsCursors();
 	BadFloatModes();

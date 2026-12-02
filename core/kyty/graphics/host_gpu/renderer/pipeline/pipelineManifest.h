@@ -68,6 +68,7 @@ struct ManifestPipeline {
 	GraphicsPipelineKey key {};
 	ManifestFloatModes  float_modes {};
 	bool from_assets = false;
+	bool pre_rasterization_library = false;
 };
 
 struct PipelineManifest {
