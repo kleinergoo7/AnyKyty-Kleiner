@@ -1131,6 +1131,17 @@ set_tests_properties(kyty_shim_compute_narrow_image_atomic_subgroups PROPERTIES 
 add_test(NAME kyty_shim_compute_narrow_image_atomic_ops COMMAND kyty_shim_compute_execution_tests narrow-image-atomic-ops)
 set_tests_properties(kyty_shim_compute_narrow_image_atomic_ops PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_compute_execution: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_r8_image_atomic_bindings_tests ${CMAKE_CURRENT_SOURCE_DIR}/R8ImageAtomicBindings.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_r8_image_atomic_bindings_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_r8_image_atomic_bindings_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_r8_image_atomic_bindings_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_r8_image_atomic_bindings_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_r8_image_atomic_bindings_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_r8_image_atomic_bindings COMMAND kyty_shim_r8_image_atomic_bindings_tests)
+set_tests_properties(kyty_shim_r8_image_atomic_bindings PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_r8_image_atomic_bindings: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_compute_cube_array COMMAND kyty_shim_compute_execution_tests cube-array)
 set_tests_properties(kyty_shim_compute_cube_array PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "cube array coordinates: 14 cases checked" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
