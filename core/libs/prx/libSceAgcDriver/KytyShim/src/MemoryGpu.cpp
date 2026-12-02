@@ -188,6 +188,14 @@ void NoteReplayedGpuRead() {
 	Graphics::BufferCache::NoteReplayedRead();
 }
 
+bool ReplayableGpuWrite(uint64_t vaddr, uint64_t size) {
+	return g_gpu_resources != nullptr && size != 0 && IsGpuAddressRange(vaddr, size) && g_gpu_resources->PrepareReplayedWrite(vaddr, size);
+}
+
+void PublishReplayedGpuWrite(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources != nullptr) g_gpu_resources->PublishReplayedWrite(vaddr, size);
+}
+
 bool TextureGpuModified(uint64_t vaddr, uint64_t size) {
 	return g_gpu_resources != nullptr && g_gpu_resources->GetTextureCache().IsRegionGpuModified(vaddr, size);
 }

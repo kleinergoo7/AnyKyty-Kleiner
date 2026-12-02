@@ -198,11 +198,13 @@ public:
 	};
 	static ReadbackBulkStore ExchangeReadbackBulkStore(ReadbackBulkStore store) noexcept;
 	static void NoteReplayedRead();
+	static void NoteReplayedWrite();
+	void        ApplyReplayedWrite(uint64_t vaddr, uint64_t size);
 	static void AllowReplayAfterReadback(uint8_t load_size) noexcept;
 	static bool TakeReplayAfterReadback(uint64_t* begin, uint64_t* end, const uint8_t** copied) noexcept;
 	static void NoteReplayAfterReadback(bool replayed) noexcept;
 	void        WaitReadbackRelease();
-	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size);
+	[[nodiscard]] bool WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing = true);
 	[[nodiscard]] bool WriteGpuLabel(uint64_t address, const void* data, uint64_t size);
 	[[nodiscard]] bool MayBeGpuModified(uint64_t vaddr, uint64_t size) const {
 		return m_memory_tracker.MayBeGpuModified(vaddr, size);

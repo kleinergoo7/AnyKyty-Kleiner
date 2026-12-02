@@ -636,6 +636,10 @@ void GuestGpu::ExecutionThread() {
 				continue;
 			}
 		}
+		if (m_urgent_pending.load(std::memory_order_acquire) != 0) {
+			KYTY_FRAME_STAGE(Urgent);
+			RunUrgentCommands();
+		}
 		if (!m_resolving && operation->kind != GpuOperationKind::Callback) {
 			const auto* next = operations.TryPeek();
 			operation->stream_in_place = next != nullptr && !IsDrawOperation(next->kind);

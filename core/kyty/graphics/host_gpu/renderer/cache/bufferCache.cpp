@@ -118,6 +118,10 @@ struct WriteBlockStats {
 	std::atomic<uint64_t> command_image {0};
 	std::atomic<uint64_t> address_bytes {0};
 	std::atomic<uint64_t> address_cpu_dirty_bytes {0};
+	std::atomic<uint64_t> replayed {0};
+	std::atomic<uint64_t> replayed_copied {0};
+	std::atomic<uint64_t> replayed_marked {0};
+	std::atomic<uint64_t> replayed_read_back {0};
 	std::atomic<int64_t>  last_line {0};
 };
 
@@ -796,6 +800,17 @@ void BufferCache::LogWriteBlockSummary() {
 	const auto seconds  = static_cast<double>(now - last) / 1e9;
 	const auto address  = stats.address_bytes.exchange(0, std::memory_order_relaxed);
 	const auto dirty    = stats.address_cpu_dirty_bytes.exchange(0, std::memory_order_relaxed);
+	const auto replayed = stats.replayed.exchange(0, std::memory_order_relaxed);
+	const auto copied   = stats.replayed_copied.exchange(0, std::memory_order_relaxed);
+	const auto marked   = stats.replayed_marked.exchange(0, std::memory_order_relaxed);
+	const auto read_back = stats.replayed_read_back.exchange(0, std::memory_order_relaxed);
+	if (replayed != 0) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-write-replay] summary of the last {:.0f} s: {} guest stores on pages the GPU wrote elsewhere replayed on the "
+		    "backing view without waiting for a readback; on the execution thread, {} merged ranges copied to the GPU copy, {} "
+		    "marked written because their page had no GPU bytes left, {} read back because the GPU wrote them in the meantime\n",
+		    seconds, replayed, copied, marked, read_back));
+	}
 	if (address != 0) {
 		::Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-address-writes] summary of the last {:.0f} s: {:.1f} MiB of resident mirror pages written by shaders through "
@@ -3161,7 +3176,34 @@ bool BufferCache::IsRegionTrackedGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionGpuModified(vaddr, size);
 }
 
-bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size) {
+void BufferCache::NoteReplayedWrite() {
+	g_write_block_stats.replayed.fetch_add(1, std::memory_order_relaxed);
+}
+
+void BufferCache::ApplyReplayedWrite(uint64_t vaddr, uint64_t size) {
+	auto&      stats = g_write_block_stats;
+	const auto begin = Common::AlignDown(vaddr, uint64_t {4});
+	const auto end   = Common::AlignUp(vaddr + size, uint64_t {4});
+	if (size == 0 || end - begin > TRACKER_PAGE_SIZE || !GuestRange {begin, end - begin}.Valid()) {
+		return;
+	}
+	if (!m_memory_tracker.IsRegionGpuModified(begin, end - begin)) {
+		m_memory_tracker.MarkRegionAsCpuModified(begin, end - begin);
+		stats.replayed_marked.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	std::array<uint8_t, TRACKER_PAGE_SIZE> data;
+	if (m_gpu_modified_ranges.Intersects(begin, end - begin) ||
+	    !LibKernel::Memory::TryReadBacking(begin, data.data(), end - begin) ||
+	    !WriteAroundGpuWrites(begin, data.data(), end - begin, false)) {
+		stats.replayed_read_back.fetch_add(1, std::memory_order_relaxed);
+		InvalidateMemory(begin, end - begin, true);
+		return;
+	}
+	stats.replayed_copied.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing) {
 	constexpr uint64_t MaxBytes = 4096;
 	if (size == 0 || size > MaxBytes || (vaddr & 3u) != 0 || (size & 3u) != 0 ||
 	    !GuestRange {vaddr, size}.Valid() || !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
@@ -3174,7 +3216,7 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 	if (buffer == nullptr && HasGpuDirtyBytes(vaddr, size)) {
 		return false;
 	}
-	if (!Libs::LibKernel::Memory::TryWriteBacking(vaddr, data, size)) {
+	if (write_backing && !Libs::LibKernel::Memory::TryWriteBacking(vaddr, data, size)) {
 		return false;
 	}
 	if (buffer == nullptr) {

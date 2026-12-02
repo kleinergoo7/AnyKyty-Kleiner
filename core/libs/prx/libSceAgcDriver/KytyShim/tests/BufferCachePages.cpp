@@ -30,6 +30,14 @@ struct BufferCacheTestAccess {
 		cache.AccumulateReadbackCopies(bytes, address, size, decoded_load_bytes, followers, true);
 		return {bytes.requested, bytes.read_ahead, bytes.followers};
 	}
+
+	static bool Download(BufferCache& cache, uint64_t address, uint64_t size) {
+		if (!cache.DownloadMemory<false>(address, size)) {
+			return false;
+		}
+		cache.UnmarkGpuModified(address, size);
+		return true;
+	}
 };
 
 }
@@ -126,6 +134,49 @@ const char* CheckMarkAheadWaitsForIndirectWrites(RenderContext& renderer, Buffer
 	return nullptr;
 }
 
+const char* CheckReplayedStoreReachesGpuCopy(BufferCache& buffers, uint64_t block) {
+	namespace Memory = Libs::LibKernel::Memory;
+	const auto     gpu_line = block;
+	const auto     stored   = block + 256;
+	const uint32_t stale    = 0;
+	(void)buffers.ObtainRange(block, Block, false, false);
+	if (buffers.IsRegionCpuDirty(block, Page)) {
+		return "a buffer read did not leave the page of the replayed store clean";
+	}
+	buffers.NoteGpuWrites(gpu_line, 64);
+	if (!buffers.IsRegionGpuModified(block, Page)) {
+		return "a GPU write of one line did not leave its page GPU-dirty";
+	}
+	if (buffers.NoGpuBytesNow(gpu_line, 4)) {
+		return "a GPU write of one line was not tracked as GPU bytes";
+	}
+	if (!buffers.NoGpuBytesNow(stored, 4)) {
+		return "a GPU write of one line was tracked beyond that line";
+	}
+	if (!Memory::TryWriteBacking(stored, &GameValue, sizeof(GameValue))) {
+		return "the replayed store could not reach the guest memory";
+	}
+	buffers.ApplyReplayedWrite(stored, sizeof(GameValue));
+	if (!buffers.IsRegionGpuModified(block, Page) || buffers.NoGpuBytesNow(gpu_line, 4)) {
+		return "applying a replayed store dropped the GPU bytes of its page";
+	}
+	if (!Memory::TryWriteBacking(stored, &stale, sizeof(stale))) {
+		return "could not overwrite the guest copy of the replayed store";
+	}
+	buffers.NoteGpuWrites(stored, sizeof(GameValue));
+	if (!BufferCacheTestAccess::Download(buffers, stored, sizeof(GameValue))) {
+		return "the GPU copy of the replayed store could not be read back";
+	}
+	uint32_t memory = 0;
+	if (!Memory::TryReadBacking(stored, &memory, sizeof(memory)) || memory != GameValue) {
+		return "a replayed store did not reach the GPU copy of its page";
+	}
+	if (buffers.IsRegionGpuModified(block, Page)) {
+		return "the page of the replayed store stayed GPU-dirty after its readback";
+	}
+	return nullptr;
+}
+
 const char* CheckMarkAheadStillMarks(BufferCache& buffers, uint64_t block) {
 	buffers.InvalidateFaultedPage(block + Page);
 	buffers.InvalidateFaultedPage(block + 2 * Page);
@@ -163,6 +214,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	if (failures == 0) {
 		failures += Report(CheckMarkAheadWaitsForIndirectWrites(renderer, buffers, BlockAt(address, 1)));
 		failures += Report(CheckMarkAheadStillMarks(buffers, first));
+	}
+	if (failures == 0) {
+		failures += Report(CheckReplayedStoreReachesGpuCopy(buffers, BlockAt(address, 2)));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

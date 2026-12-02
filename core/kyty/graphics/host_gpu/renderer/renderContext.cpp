@@ -253,6 +253,74 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	return true;
 }
 
+bool RenderContext::PrepareReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0 || ((vaddr ^ (vaddr + size - 1)) & ~(TRACKER_PAGE_SIZE - 1)) != 0) {
+		return false;
+	}
+	std::shared_lock teardown(m_fault_mutex);
+	if (m_faults_closed.load(std::memory_order_acquire) || m_gpu == nullptr || !m_gpu->Pipelined()) {
+		return false;
+	}
+	if (!m_buffer_cache.MayBeGpuModified(vaddr, size) || !m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
+	    !m_buffer_cache.NoGpuBytesNow(vaddr, size) || m_texture_cache.IsRegionGpuModified(vaddr, size) ||
+	    m_texture_cache.WriteBackTick(vaddr, size) != 0) {
+		return false;
+	}
+	(void)m_texture_cache.InvalidateMemory(vaddr, size);
+	m_strict_watch.InvalidateMemory(vaddr, size);
+	return true;
+}
+
+void RenderContext::PublishReplayedWrite(uint64_t vaddr, uint64_t size) noexcept {
+	std::shared_lock teardown(m_fault_mutex);
+	if (m_faults_closed.load(std::memory_order_acquire) || m_gpu == nullptr) {
+		return;
+	}
+	bool post = false;
+	{
+		std::lock_guard lock(m_replayed_writes_mutex);
+		m_replayed_writes.emplace_back(vaddr, size);
+		post = !std::exchange(m_replayed_writes_posted, true);
+	}
+	BufferCache::NoteReplayedWrite();
+	if (post) {
+		m_gpu->PostUrgentCommand([this] { ApplyReplayedWrites(); }, false);
+	}
+}
+
+void RenderContext::ApplyReplayedWrites() {
+	auto& writes = m_replayed_writes_taken;
+	{
+		std::lock_guard lock(m_replayed_writes_mutex);
+		writes.swap(m_replayed_writes);
+		m_replayed_writes_posted = false;
+	}
+	std::sort(writes.begin(), writes.end());
+	const auto apply = [this](uint64_t begin, uint64_t end) {
+		m_buffer_cache.ApplyReplayedWrite(begin, end - begin);
+		(void)m_texture_cache.InvalidateMemory(begin, end - begin);
+		m_strict_watch.InvalidateMemory(begin, end - begin);
+	};
+	uint64_t begin = 0;
+	uint64_t end   = 0;
+	for (const auto& [address, size]: writes) {
+		const bool same_page = (address & ~(TRACKER_PAGE_SIZE - 1)) == (begin & ~(TRACKER_PAGE_SIZE - 1));
+		if (end != 0 && same_page && address <= end) {
+			end = std::max(end, address + size);
+			continue;
+		}
+		if (end != 0) {
+			apply(begin, end);
+		}
+		begin = address;
+		end   = address + size;
+	}
+	if (end != 0) {
+		apply(begin, end);
+	}
+	writes.clear();
+}
+
 void RenderContext::CollectHotPageWrites(uint64_t vaddr, uint64_t size) {
 	m_page_manager.CollectHotPageWrites(
 	    [](void* context, uint64_t begin, uint64_t end) {
