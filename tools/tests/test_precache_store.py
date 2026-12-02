@@ -366,6 +366,18 @@ class StampStoreTest(unittest.TestCase):
         self.assertTrue((self.cache / (STEM + ".compute-v1")).is_symlink())
         self.assertTrue((self.root / "by-stamp" / STAMP / (TITLE + ".bin")).is_file())
 
+    def test_import_stamp_notes_already_linked_compute_binaries(self):
+        work = Path(self.folder.name) / "work" / "_PipelineCache"
+        self.assertEqual(run("--root", self.root, "prepare", work, "--stamp", STAMP)[0], 0)
+        name = "0123456789abcdef-fedcba9876543210.bin"
+        (work / (STEM + ".compute-v1") / name).write_bytes(b"binary")
+        self.write_bin(work, 64)
+        code, out, _ = run("--root", self.root, "import-stamp", work, "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertIn("already linked", out)
+        self.assertNotIn("0 compute binaries imported", out)
+        self.assertEqual((self.root / "compute-binaries" / name).read_bytes(), b"binary")
+
     def test_prepare_also_copies_a_store_written_for_another_device(self):
         by_stamp = self.root / "by-stamp" / STAMP
         by_stamp.mkdir(parents=True)
