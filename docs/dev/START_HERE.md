@@ -22,7 +22,7 @@ AnyKyty is this fork's default branch: AnyPS5 running PS5 titles with the Kyty g
 | `core/libs/prx/libSceAgcDriver/KytyShim/` | The glue between Kyty and AnyPS5: memory, faults, entry points, presentation, settings (`src/Config.cpp`), and most tests (`tests/`) |
 | `core/libs/prx/` | AnyPS5's reimplemented system libraries (`libc`, `libkernel`, `libSceAgc`, `libSceVideoOut`…) |
 | `core/relinker/` | The relinker, which converts a PS5 executable into a native Linux or Windows program |
-| `tools/` | Checks, measurement and analysis scripts |
+| `tools/` | Checks, measurement and analysis scripts. `tools/precache/` and `tools/graphics-precache/` precook a title's shaders ([PRECOOK_INTERNALS.md](PRECOOK_INTERNALS.md)) |
 | `docs/dev/`, `docs/user/` | Documentation; [ANYKYTY.md](../user/ANYKYTY.md) is the user page, [ANYKYTY_SETTINGS.md](ANYKYTY_SETTINGS.md) the settings for developers, [THIRD_PARTY_KYTY.md](THIRD_PARTY_KYTY.md) the full reference of the Kyty core and its settings |
 
 A frame goes through the stages in order, one thread each: the command processor decodes the title's command buffers, Resolve prepares resources ahead, Execute records each draw and dispatch (the CPU limit on GPU-driven titles), Record submits to Vulkan.
@@ -109,6 +109,8 @@ Numbers are taken with the default settings, warm caches (play the scene once, t
 **Stutters**: `KYTY_SESSION_LOG=<file>` with the flip telemetry, then `python3 tools/kyty_pipeline_stalls.py videoout.jsonl <file> --top 10`.
 
 **Shader waits**: `python3 tools/stall-report.py <session directory>` classifies every `[kyty-gpl] stall` and `translate` of a session by the reason no prepared form served it: the `cause=` the build writes on the line, or one inferred from the manifests of the session. `--variants` ranks the fields of the variant key by the variants they make.
+
+**Precook and compilations in game**: a title should start with nothing left to compile. [PRECOOK.md](../user/PRECOOK.md) is the user guide, [PRECOOK_INTERNALS.md](PRECOOK_INTERNALS.md) the pipeline, the stamp and what invalidates a precook. Run the title with `KYTY_PIPELINE_COMPILE_AUDIT=1 KYTY_SHADER_VARIANT_LOG=1` and pass its stderr to `python3 tools/kyty_precook_audit.py <log> --require-zero`; a change to the shader recompiler (`core/kyty/graphics/shader/`) changes the stamp and every precook, so say so in the pull request.
 
 You do not need every game: the maintainers run one title per engine family (Unity, Unreal Engine 4, an in-house engine designed for the PS5, an in-house engine of the PS4 era) on each integration.
 
