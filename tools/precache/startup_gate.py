@@ -41,6 +41,8 @@ def private_cache(source, target):
         path = Path(entry.path)
         if entry.name.endswith(".compute-v1"):
             binaries = link_tree(path.resolve(), target / entry.name)
+        elif entry.name.endswith(".linked-v1") and path.is_dir():
+            link_tree(path.resolve(), target / entry.name)
         elif entry.is_symlink():
             os.symlink(os.readlink(path), target / entry.name)
         elif entry.is_file() and entry.name.endswith(".bin"):

@@ -55,6 +55,9 @@ class StartupGateTests(unittest.TestCase):
             path.mkdir(exist_ok=True)
         (shared / "T_1.shared.kpm").write_text("manifest")
         (binaries / "a-b.bin").write_bytes(b"binary")
+        linked = cache / "T.linked-v1"
+        linked.mkdir(exist_ok=True)
+        (linked / "0123456789abcdef.bin").write_bytes(b"linked")
         (cache / "T.bin").write_bytes(b"driver")
         (cache / "T.shaders").write_bytes(struct.pack("<Q", stamp) + b"store")
         os.symlink(shared / "T_1.shared.kpm", cache / "T_1.shared.kpm")
@@ -103,6 +106,12 @@ class StartupGateTests(unittest.TestCase):
         self.assertTrue((target / "T_1.shared.kpm").is_symlink())
         (compute / "new.bin").write_bytes(b"new")
         self.assertFalse((self.root / "binaries" / "new.bin").exists())
+        copied_linked = target / "T.linked-v1"
+        self.assertTrue(copied_linked.is_dir() and not copied_linked.is_symlink())
+        self.assertEqual(os.stat(copied_linked / "0123456789abcdef.bin").st_ino,
+                         os.stat(cache / "T.linked-v1" / "0123456789abcdef.bin").st_ino)
+        (copied_linked / "extra.bin").write_bytes(b"extra")
+        self.assertFalse((cache / "T.linked-v1" / "extra.bin").exists())
 
     def test_summary_counts_compilations_and_refusals(self):
         log = self.root / "log.txt"
