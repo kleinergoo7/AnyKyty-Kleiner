@@ -69,6 +69,7 @@ struct Keys {
     std::array<std::uint32_t, 2> images;
     bool long_records = false;
     bool fixed_image = false;
+    bool null_images = false;
 };
 
 std::uint32_t low(std::uint64_t address) {
@@ -201,7 +202,7 @@ void makeCapture(const std::filesystem::path& path, const Keys& keys) {
     for (std::uint32_t i = 0; i < samplers.size(); ++i) {
         write(memory, SamplerTable + i * 16u, std::span<const std::uint32_t>(samplers[i]));
         const auto image = tsharp(Textures + i * 0x100u);
-        write(memory, ImageTable + i * 32u, std::span<const std::uint32_t>(image));
+        if (!keys.null_images) write(memory, ImageTable + i * 32u, std::span<const std::uint32_t>(image));
         std::vector<std::uint32_t> texels(TextureTexels);
         for (std::uint32_t texel = 0; texel < TextureTexels; ++texel) {
             texels[texel] = 0xff000000u | ((0x9e3779b9u * (texel + 1u + i * 97u)) & 0x00ffffffu);
@@ -356,6 +357,35 @@ int selectedSampler(const std::filesystem::path& tool, const std::filesystem::pa
     return 0;
 }
 
+int idleImage(const std::filesystem::path& tool, const std::filesystem::path& root) {
+    const std::string name = "idle-image";
+    const auto require = [&](bool condition, const std::string& message, const Replay& result) {
+        if (condition) return;
+        std::cerr << "generic graphics selector replay files: " << root << '\n';
+        printTail(result.log);
+        throw std::runtime_error(name + ": " + message);
+    };
+    const Keys typed{{0u, 0u}, {0u, 0u}};
+    Keys idle = typed;
+    idle.null_images = true;
+    const auto seed = replay(tool, root, name, "seed", typed, false);
+    require(seed.completed, "the seed replay did not complete", seed);
+    const auto control = replay(tool, root, name + "-control", "run", idle, false);
+    require(control.completed && control.frame != seed.frame,
+            "a selection of null images must draw differently from a typed one", control);
+    const auto served = replay(tool, root, name, "first-use", idle, true);
+    require(served.completed, "the replay served from the manifest did not complete", served);
+    require(served.log.find(RefusedLine) == std::string::npos,
+            "the generic form was refused for a selected image whose candidates are all null", served);
+    require(served.frame == control.frame,
+            "the generic module must draw what the exact variant draws for a null selection", served);
+    const auto first_draw = served.log.find(FirstDraw);
+    require(first_draw != std::string::npos && served.log.find(BuildLine, first_draw) == std::string::npos &&
+                served.log.find(PipelineLine) == std::string::npos,
+            "the generic pipeline must draw a null selection without building a stage or a pipeline", served);
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -375,6 +405,7 @@ int main(int argc, char** argv) {
         setVariable("ANYPS5_NO_SHADER_CACHE", "1");
         const auto status = selectedSampler(tool, root);
         if (status != 0) return status;
+        if (const auto idle = idleImage(tool, root); idle != 0) return idle;
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
             std::filesystem::remove_all(root);
         } else {

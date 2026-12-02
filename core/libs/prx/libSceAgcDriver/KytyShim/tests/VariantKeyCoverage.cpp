@@ -1810,6 +1810,53 @@ int main() {
 			          IR::MaterializeGenericGraphics(selector_plan, {}, snap, live, generic) && live == generic,
 			      "inactive selector keeps the prepared image layout");
 
+			constexpr uint64_t NullTable = 0x200100000ull;
+			const auto selection = [&](IR::ResourcePlan& plan, const Sharp& table,
+			                           const Sharp& keys) {
+				plan.stage                      = selector_plan.stage;
+				plan.resource_tracking_complete = true;
+				plan.srt_plan_complete          = true;
+				plan.descriptor_sources         = selector_plan.descriptor_sources;
+				plan.info                       = selector_plan.info;
+				plan.selector_groups.assign(plan.descriptor_sources.size(), UINT32_MAX);
+				plan.selector_groups[1] = 0u;
+				plan.selector_keys.resize(1u);
+				plan.descriptor_sources[0] = immediate(table);
+				plan.descriptor_sources[3] = immediate(keys);
+				IR::CompileSrtWalker(plan);
+			};
+			const IR::SrtRuntime table_rt {.read_specialization_memory = ReadTable};
+			const auto           idle_binds = [&](const IR::ResourcePlan& plan, IR::ResourceSpecialization& shape) {
+				IR::ResourceSnapshot       snap;
+				IR::ResourceSpecialization bound;
+				return IR::GenericGraphicsShape(plan, shape) && IR::MaterializeGenericGraphics(plan, table_rt, snap, bound, shape) &&
+				       bound == shape && shape.images.size() == 4u && shape.images[0].indirect_search_iterations != 0u &&
+				       snap.flattened_srt[shape.images[0].indirect_mapping_offset] == 0u &&
+				       std::ranges::all_of(snap.images, [](const IR::DescriptorValue& value) { return IR::ImageDescriptorIsNull(value); });
+			};
+			IR::ResourcePlan           null_plan;
+			IR::ResourceSpecialization null_generic;
+			selection(null_plan, MakeSharp(NullTable, 8u, 3u, 32u), MakeSharp(NullTable, 4u, 3u, 4u));
+			Check(idle_binds(null_plan, null_generic),
+			      "an active selection whose candidates are all null binds the prepared selector form with no key");
+			IR::ResourcePlan           keyless_plan;
+			IR::ResourceSpecialization keyless_generic;
+			selection(keyless_plan, MakeSharp(NullTable, 8u, 3u, 32u), MakeSharp(NullTable, 0u, 3u, 4u));
+			Check(idle_binds(keyless_plan, keyless_generic),
+			      "an active selection that reads no key binds the prepared selector form with no key");
+
+			FillTable({TextureAddress(0), TextureAddress(1), TextureAddress(2), TextureAddress(3), TextureAddress(4),
+			           TextureAddress(5)},
+			          {false, false, false, false, false, false});
+			IR::ResourcePlan typed_plan;
+			selection(typed_plan, MakeSharp(TableAddress, TableEntries, 3u, 32u), MakeSharp(NullTable, 4u, 3u, 4u));
+			IR::ResourceSnapshot       typed_snap;
+			IR::ResourceSpecialization typed_live;
+			Check(IR::MaterializeGenericGraphics(typed_plan, table_rt, typed_snap, typed_live, null_generic) &&
+			          typed_snap.flattened_srt[null_generic.images[0].indirect_mapping_offset] == 1u &&
+			          typed_snap.images[0].dwords[0] == TextureAddress(0),
+			      "an active selection with a typed candidate keeps its key mapping");
+
 			IR::ResourcePlan direct_plan;
 			const auto texture = TextureAt(TextureAddress(0), true);
 			image.source = 0u;

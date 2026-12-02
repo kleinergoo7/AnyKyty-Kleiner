@@ -4178,6 +4178,9 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				continue;
 			}
 			const bool bounded_table = IsBoundedDescriptorTable(program, indirect);
+			const auto first_child   = snapshot.images.size();
+			const auto first_view    = specialization.images.size();
+			const auto mapping_words = snapshot.flattened_srt.size();
 			if (!MaterializeIndirectDescriptor(
 			        program, image.source, i, 8u, image.r128 ? 4u : 8u, observed, snapshot, snapshot.images,
 			        specialization.images, [&](DescriptorValue& value) {
@@ -4191,6 +4194,22 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				return fixed.keys != 0u || !fixed_heap.views.empty()
 				           ? false
 				           : resource_failed("image", i, image.source, snapshot.images.size());
+			}
+			const auto& selected = specialization.images[i];
+			const bool  idle_selection =
+			    fixed.keys != 0u && !selected.heap && selected.indirect_mapping_offset == mapping_words &&
+			    mapping_words < snapshot.flattened_srt.size() &&
+			    (snapshot.flattened_srt[mapping_words] == 0u ||
+			     (NullImageDescriptor(snapshot.images[i]) &&
+			      std::all_of(snapshot.images.begin() + static_cast<std::ptrdiff_t>(first_child), snapshot.images.end(),
+			                  [](const DescriptorValue& value) { return NullImageDescriptor(value); })));
+			if (idle_selection) {
+				snapshot.images.resize(first_child);
+				specialization.images.resize(first_view);
+				snapshot.flattened_srt.resize(mapping_words);
+				snapshot.images[i] = {.dword_count = 8u};
+				AppendIdleCandidates(snapshot.flattened_srt, snapshot.images, specialization.images,
+				                     std::span(fixed_layout->images), i, 8u, fixed.keys);
 			}
 		} else {
 			if (!evaluate(image.source, snapshot.images[i])) {
