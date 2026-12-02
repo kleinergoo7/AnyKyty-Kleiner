@@ -191,6 +191,7 @@ thread_local std::array<WalkerPageAnswer, 4> t_page_answers;
 #if defined(ANYPS5_KYTY)
 thread_local bool                  t_walker_around = false;
 thread_local std::vector<uint64_t> t_around_loads;
+thread_local bool                  t_flat_probe    = false;
 #endif
 
 struct WalkerCachedPage {
@@ -238,7 +239,7 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 		if (t_walker_around) t_around_loads.push_back(address);
 		return uint64_t {1} << 32u | value;
 	}
-	if (t_walker_ahead) {
+	if (t_walker_ahead || t_flat_probe) {
 		t_walker_faulted = true;
 		return uint64_t {1} << 32u;
 	}
@@ -261,7 +262,9 @@ bool DefersFlatLoad(uint32_t slot) {
 uint64_t KYTY_SYSV_ABI ProbeFlatGuestLoad(uint64_t address, WalkerCachedPage* cache) {
 	const bool before = t_walker_faulted;
 	t_walker_faulted  = false;
+	t_flat_probe      = t_walker_defer && !t_walker_ahead;
 	const auto result = ProbeGuestLoad(address, cache);
+	t_flat_probe      = false;
 	if (t_walker_faulted && t_walker_defer) {
 		t_deferred_loads.push_back(address);
 		t_walker_faulted = before;
@@ -2056,7 +2059,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	t_gpu_produced   = runtime.gpu_produced;
 	t_pending_write  = runtime.pending_write;
 #if defined(ANYPS5_KYTY)
-	t_walker_defer  = t_walker_ahead && runtime.defer_flat_loads;
+	t_walker_defer  = runtime.defer_flat_loads;
 	t_walker_around = t_walker_ahead && runtime.note_around_loads;
 #endif
 	++t_walk;

@@ -7,6 +7,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -233,6 +234,104 @@ void ControlThroughLaneMask() {
 	      "the variant of both branches of the lane mask is the variant of a mask with its first bit set");
 }
 
+uint64_t g_gpu_written = 0;
+
+IR::SrtWalkerPage GuestPage(uint64_t, bool, const uint8_t*& backing) {
+	backing = nullptr;
+	return IR::SrtWalkerPage::PerLoad;
+}
+
+bool GuestRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
+	if (address == g_gpu_written) return false;
+	std::memcpy(&value, reinterpret_cast<const void*>(address), sizeof(value));
+	return true;
+}
+
+struct ExecuteWalk {
+	Walk                                       walk;
+	std::vector<std::pair<uint64_t, uint32_t>> deferred;
+};
+
+std::vector<uint64_t> g_execute_loads;
+
+void RecordExecuteLoads(void*, std::span<const uint64_t> loads) {
+	g_execute_loads.insert(g_execute_loads.end(), loads.begin(), loads.end());
+}
+
+ExecuteWalk MaterializeOnExecute(const IR::ResourcePlan& plan, uint32_t word, bool defer) {
+	g_guest.word = word;
+	const auto word_address   = reinterpret_cast<uint64_t>(&g_guest.word);
+	const auto sharps_address = reinterpret_cast<uint64_t>(&g_guest.sharps);
+	const std::array<uint32_t, 16> user_data {static_cast<uint32_t>(word_address), static_cast<uint32_t>(word_address >> 32u),
+	                                          static_cast<uint32_t>(sharps_address),
+	                                          static_cast<uint32_t>(sharps_address >> 32u)};
+	IR::SrtDeferredLoadsOfThread().clear();
+	g_execute_loads.clear();
+	IR::SrtRuntime runtime {.user_data = user_data, .record_loads = RecordExecuteLoads};
+	runtime.defer_flat_loads = defer;
+	ExecuteWalk result;
+	result.walk.ok      = IR::MaterializeResources(plan, runtime, result.walk.snapshot, result.walk.specialization);
+	const auto& skipped = IR::SrtDeferredLoadsOfThread();
+	for (size_t i = 0; i + 1 < g_execute_loads.size(); i += 2) {
+		const auto slot = static_cast<uint32_t>(g_execute_loads[i + 1] >> 32u);
+		if (std::ranges::find(skipped, g_execute_loads[i]) != skipped.end()) result.deferred.emplace_back(g_execute_loads[i], slot);
+	}
+	IR::SrtDeferredLoadsOfThread().clear();
+	return result;
+}
+
+void ExecuteDefersGpuWrittenFlatWords() {
+	IR::SetSrtWalkerGuestMemory({.page = GuestPage, .read = GuestRead});
+	const auto word_address = reinterpret_cast<uint64_t>(&g_guest.word);
+	const auto target       = StorageSharp(TargetAddress, Records * 4u);
+	g_guest.sharps[0]       = target;
+
+	const auto data = Translate({ShiftLane, LoadCount[0], LoadCount[1], LoadTarget[0], LoadTarget[1], WaitAll, MoveCount,
+	                             StoreCount[0], StoreCount[1], EndProgram},
+	                            0x55u);
+	const auto slot = TargetSlot(data);
+	Check(slot != UINT32_MAX, "the stored buffer of the data word is planned");
+	if (slot == UINT32_MAX) return;
+
+	g_gpu_written    = 0;
+	const auto clean = MaterializeOnExecute(data, 7u, true);
+	const auto word  = std::ranges::find(clean.walk.snapshot.flattened_srt, 7u);
+	Check(clean.walk.ok && word != clean.walk.snapshot.flattened_srt.end(),
+	      "on the execution thread, a data word the GPU did not write is read into the shader data");
+	Check(clean.deferred.empty(), "on the execution thread, a data word the GPU did not write is not left to the GPU");
+	if (word == clean.walk.snapshot.flattened_srt.end()) return;
+	const auto flat_slot = static_cast<uint32_t>(word - clean.walk.snapshot.flattened_srt.begin());
+
+	g_gpu_written    = word_address;
+	const auto read  = MaterializeOnExecute(data, 7u, false);
+	Check(read.walk.ok && read.walk.snapshot.flattened_srt[flat_slot] == 7u && read.deferred.empty(),
+	      "without deferral, a data word the GPU wrote is loaded by the walker itself");
+
+	const auto deferred = MaterializeOnExecute(data, 7u, true);
+	Check(deferred.walk.ok, "on the execution thread, a data word the GPU wrote materializes");
+	Check(deferred.walk.snapshot.flattened_srt[flat_slot] == 0u,
+	      "on the execution thread, a data word the GPU wrote is not read on the CPU");
+	Check(deferred.deferred.size() == 1u && deferred.deferred[0].first == word_address &&
+	          deferred.deferred[0].second == flat_slot,
+	      "on the execution thread, a data word the GPU wrote is left to a GPU copy into its slot");
+	Check(Holds(deferred.walk, slot, target), "deferring the data word keeps the stored buffer bound");
+	Check(deferred.walk.specialization == clean.walk.specialization, "deferring the data word keeps the variant");
+
+	const auto control = Translate({ShiftLane, LoadCount[0], LoadCount[1], LoadTarget[0], LoadTarget[1], WaitAll,
+	                                CountIsZero, SkipStore, MoveCount, StoreCount[0], StoreCount[1], EndProgram},
+	                               0x56u);
+	const auto control_slot = TargetSlot(control);
+	Check(control_slot != UINT32_MAX, "the stored buffer of the branch word is planned");
+	if (control_slot == UINT32_MAX) return;
+	const auto branch = MaterializeOnExecute(control, 7u, true);
+	Check(branch.walk.ok && branch.deferred.empty(),
+	      "on the execution thread, a word the GPU wrote that decides a branch is never left to the GPU");
+	Check(Holds(branch.walk, control_slot, target) &&
+	          std::ranges::find(branch.walk.snapshot.flattened_srt, 7u) != branch.walk.snapshot.flattened_srt.end(),
+	      "on the execution thread, a branch word the GPU wrote is read exactly");
+	g_gpu_written = 0;
+}
+
 void WalkerCodePages() {
 #if defined(_WIN32)
 	const auto plan = Translate({ShiftLane, LoadCount[0], LoadCount[1], LoadTarget[0], LoadTarget[1], WaitAll,
@@ -257,6 +356,7 @@ int main() {
 	ControlAndData();
 	ControlThroughLaneMask();
 	WalkerCodePages();
+	ExecuteDefersGpuWrittenFlatWords();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
 		return 1;
