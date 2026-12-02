@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <source_location>
 #include <string>
 #include <thread>
 #include <utility>
@@ -43,14 +44,14 @@ public:
 	void           EndRendering() { m_command.EndRendering(); }
 	void           RecordLabelWaitBarrier();
 	[[nodiscard]] uint32_t MarkerSlot() const noexcept { return m_marker_slot; }
-	void           Flush();
-	void           Flush(SubmitInfo& submit);
-	void           Finish();
+	void           Flush(std::source_location where = std::source_location::current());
+	void           Flush(SubmitInfo& submit, std::source_location where = std::source_location::current());
+	void           Finish(std::source_location where = std::source_location::current());
 	void           TrimCommandPool();
 	CommandBuffer& BeginCommand();
-	uint64_t       Submit(SubmitInfo submit = {});
+	uint64_t       Submit(SubmitInfo submit = {}, std::source_location where = std::source_location::current());
 	void                      Shutdown();
-	void                      Wait(uint64_t tick);
+	void                      Wait(uint64_t tick, std::source_location where = std::source_location::current());
 	void                      PopPendingOperations();
 	void                      DrainPriorityOperations();
 	[[nodiscard]] bool        DrainPriorityOperationsUntil(std::chrono::steady_clock::time_point deadline);
@@ -173,13 +174,14 @@ private:
 		SubmitInfo info;
 		uint64_t   tick            = 0;
 		uint64_t   host_copies     = 0;
+		std::source_location where {};
 	};
 
 	void BeginNext();
 	void RecordingThread();
 	void SubmitRecorded(vk::CommandBuffer& buffer, size_t buffer_index,
 	                    const RecordedSubmit& recorded);
-	void QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit, uint64_t tick);
+	void QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit, uint64_t tick, const std::source_location& where);
 	enum class RecordStage : uint32_t { Commands, Replaying, HostCopies, Submitting };
 	enum class SubmitStage : uint32_t { None, QueueLock, Submit, WaitGates };
 	void        EnterRecord(RecordStage stage, uint64_t tick) noexcept;

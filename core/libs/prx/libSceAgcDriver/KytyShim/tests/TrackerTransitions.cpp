@@ -1,3 +1,10 @@
+#ifdef _WIN32
+#include "common/logging/log.h"
+#include "common/threads.h"
+#include "common/virtualMemory.h"
+#include "graphics/host_gpu/hotWriteWatch.h"
+#include "kernel/memory.h"
+#endif
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -16,6 +23,10 @@
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#include <malloc.h>
+#include <string_view>
+#endif
 
 namespace {
 
@@ -25,8 +36,20 @@ thread_local bool     g_counting = false;
 void* Allocate(std::size_t size, std::size_t alignment) {
 	if (g_counting) g_allocations.fetch_add(1, std::memory_order_relaxed);
 	const auto bytes = size == 0 ? alignment : (size + alignment - 1) / alignment * alignment;
+#ifdef _WIN32
+	if (void* memory = _aligned_malloc(bytes, alignment); memory != nullptr) return memory;
+#else
 	if (void* memory = std::aligned_alloc(alignment, bytes); memory != nullptr) return memory;
+#endif
 	throw std::bad_alloc();
+}
+
+void Free(void* memory) noexcept {
+#ifdef _WIN32
+	_aligned_free(memory);
+#else
+	std::free(memory);
+#endif
 }
 
 }
@@ -44,29 +67,96 @@ void* operator new[](std::size_t size, std::align_val_t alignment) {
 	return Allocate(size, std::max(static_cast<std::size_t>(alignment), alignof(std::max_align_t)));
 }
 void operator delete(void* memory) noexcept {
-	std::free(memory);
+	Free(memory);
 }
 void operator delete[](void* memory) noexcept {
-	std::free(memory);
+	Free(memory);
 }
 void operator delete(void* memory, std::size_t) noexcept {
-	std::free(memory);
+	Free(memory);
 }
 void operator delete[](void* memory, std::size_t) noexcept {
-	std::free(memory);
+	Free(memory);
 }
 void operator delete(void* memory, std::align_val_t) noexcept {
-	std::free(memory);
+	Free(memory);
 }
 void operator delete[](void* memory, std::align_val_t) noexcept {
-	std::free(memory);
+	Free(memory);
 }
 void operator delete(void* memory, std::size_t, std::align_val_t) noexcept {
-	std::free(memory);
+	Free(memory);
 }
 void operator delete[](void* memory, std::size_t, std::align_val_t) noexcept {
-	std::free(memory);
+	Free(memory);
 }
+
+#ifdef _WIN32
+namespace Log {
+
+void Flush() {}
+void WriteToConsoleAndLog(std::string_view) {}
+void WriteToSessionLog(std::string_view text) {
+	std::fwrite(text.data(), 1, text.size(), stderr);
+}
+
+}
+
+namespace Common {
+
+void TerminateWithoutTeardown(int code) {
+	std::_Exit(code);
+}
+
+void DbgExitHandler(const char*, int, std::string_view text) {
+	std::fprintf(stderr, "kyty_shim_tracker_transitions: FAILED %.*s\n", static_cast<int>(text.size()), text.data());
+	std::abort();
+}
+
+void DbgExitIfHandler(const char* expr, const char*, int) {
+	std::fprintf(stderr, "kyty_shim_tracker_transitions: FAILED %s\n", expr);
+	std::abort();
+}
+
+void DbgNotImplementedHandler(const char* expr, const char*, int) {
+	std::fprintf(stderr, "kyty_shim_tracker_transitions: FAILED %s\n", expr);
+	std::abort();
+}
+
+namespace Thread {
+
+bool HasReservedCore() { return false; }
+
+}
+
+}
+
+namespace Libs::LibKernel::Memory {
+
+bool ProtectGuestHostMemory(uint64_t, uint64_t, Common::VirtualMemory::Mode) { return true; }
+
+}
+
+namespace Libs::Graphics {
+
+#if defined(ANYPS5_KYTY) && defined(_WIN32) && (!defined(__clang__) || defined(ANYPS5_KYTY_DLL))
+thread_local std::vector<MemoryTracker::DeferredProtect> MemoryTracker::s_deferred;
+#endif
+
+HotWriteWatch::HotWriteWatch() noexcept = default;
+HotWriteWatch::~HotWriteWatch() = default;
+
+HotWriteWatch& HotWriteWatch::Get() noexcept {
+	static HotWriteWatch watch;
+	return watch;
+}
+
+bool HotWriteWatch::Watch(uint64_t, uint64_t) const noexcept { return false; }
+void HotWriteWatch::Unwatch(uint64_t, uint64_t) const noexcept {}
+bool HotWriteWatch::Collect(uint64_t, uint64_t, Written, void*, bool) const noexcept { return false; }
+
+}
+#endif
 
 namespace {
 

@@ -23,6 +23,7 @@ else()
     set(anyps5KytyThinLtoDefault ON)
 endif()
 option(ANYPS5_KYTY_THIN_LTO "Build kyty_gpu with ThinLTO and pre-link it with lld into one native object (Linux only)" ${anyps5KytyThinLtoDefault})
+option(ANYPS5_KYTY_TRACKER_TRACE "Build the Kyty memory tracker recorder" OFF)
 set(anyps5KytyPgoDefault "")
 if(EXISTS "${PROJECT_SOURCE_DIR}/core/kyty/pgo/kyty_gpu.proftext")
     set(anyps5KytyPgoDefault "core/kyty/pgo/kyty_gpu.proftext")
@@ -92,6 +93,7 @@ ExternalProject_Add(kyty_gpu
         -DKYTY_ENABLE_TSAN:BOOL=${ANYPS5_ENABLE_TSAN}
         -DKYTY_ENABLE_FUZZ:BOOL=${ANYPS5_KYTY_FUZZERS}
         -DKYTY_THIN_LTO=${ANYPS5_KYTY_THIN_LTO}
+        -DKYTY_TRACKER_TRACE=${ANYPS5_KYTY_TRACKER_TRACE}
         -DKYTY_THIN_LTO_JOBS=${ANYPS5_KYTY_JOBS}
         -DKYTY_PGO_PROFILE=${anyps5KytyPgo}
         -DKYTY_PGO_GENERATE=${ANYPS5_KYTY_PGO_GENERATE}
@@ -133,6 +135,9 @@ target_compile_definitions(anyps5_kyty_gpu
         TRACY_DELAYED_INIT
         TRACY_MANUAL_LIFETIME
 )
+if(ANYPS5_KYTY_TRACKER_TRACE)
+    target_compile_definitions(anyps5_kyty_gpu INTERFACE ANYPS5_KYTY_TRACKER_TRACE=1)
+endif()
 if(WIN32)
     set_property(TARGET anyps5_kyty_gpu PROPERTY ANYPS5_KYTY_ZSTD_ARCHIVE "${ANYPS5_KYTY_ZSTD_ARCHIVE}")
     target_link_libraries(anyps5_kyty_gpu INTERFACE ${ANYPS5_KYTY_ARCHIVES} $<TARGET_PROPERTY:ANYPS5_KYTY_HOST_RUNTIME> $<TARGET_LINKER_FILE:libkernel> $<TARGET_LINKER_FILE:libc> pthread psapi dbghelp ws2_32 synchronization secur32)

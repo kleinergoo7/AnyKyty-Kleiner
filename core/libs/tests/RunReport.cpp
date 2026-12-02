@@ -23,9 +23,15 @@
 #include <string>
 #include <algorithm>
 #include <thread>
+#include <utility>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -1435,23 +1441,64 @@ void RecipeEnvironmentTest() {
     Require(RunReport::RecipeVariableAllowed("ANYPS5_GPU"), "an ANYPS5 variable is kept");
     Require(RunReport::RecipeVariableAllowed("KYTY_NATIVE_RT"), "a KYTY variable is kept");
     Require(!RunReport::RecipeVariableAllowed("PATH"), "a variable outside ANYPS5_ is not recorded");
-    Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "the prefix is case sensitive");
+#ifdef _WIN32
+    Require(RunReport::RecipeVariableAllowed("anyps5_gpu"), "Windows ANYPS5 names are case insensitive");
+#else
+    Require(!RunReport::RecipeVariableAllowed("anyps5_gpu"), "Linux ANYPS5 names are case sensitive");
+#endif
     for (const char* name : {"ANYPS5_API_TOKEN", "ANYPS5_KEYFILE", "ANYPS5_DB_PASSWORD", "ANYPS5_client_secret", "ANYPS5_secret", "ANYPS5_PSN_PASSCODE", "ANYPS5_NP_AUTH", "ANYPS5_SESSION_COOKIE"}) {
         Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named variable was allowed: ") + name);
     }
-    Require(!RunReport::RecipeVariableAllowed("kyty_native_rt"), "the KYTY prefix is case sensitive");
+#ifdef _WIN32
+    Require(RunReport::RecipeVariableAllowed("kyty_native_rt"), "Windows KYTY names are case insensitive");
+#else
+    Require(!RunReport::RecipeVariableAllowed("kyty_native_rt"), "Linux KYTY names are case sensitive");
+#endif
     for (const char* name : {"KYTY_API_TOKEN", "KYTY_KEYFILE", "KYTY_DB_PASSWORD", "KYTY_client_secret", "KYTY_PSN_PASSCODE", "KYTY_NP_AUTH", "KYTY_SESSION_COOKIE", "KYTY_CREDENTIAL", "KYTY_LOGIN"}) {
         Require(!RunReport::RecipeVariableAllowed(name), std::string("a secret-named KYTY variable was allowed: ") + name);
     }
     const RunReport::EnvironmentVariables all{{"ANYPS5_ZETA", "1"}, {"ANYPS5_API_TOKEN", "x"}, {"HOME", "/root"}, {"ANYPS5_ALPHA", "0"}, {"KYTY_NATIVE_RT", "0"}, {"KYTY_ASYNC_PIPELINES", "2"}, {"KYTY_API_TOKEN", "hidden"}};
     const auto kept = RunReport::RecipeEnvironment(all);
     Require(kept == RunReport::EnvironmentVariables({{"ANYPS5_ALPHA", "0"}, {"ANYPS5_ZETA", "1"}, {"KYTY_ASYNC_PIPELINES", "2"}, {"KYTY_NATIVE_RT", "0"}}), "the recipe keeps sorted non-secret runtime variables only");
+    const RunReport::EnvironmentVariables mixed{{"kyty_NATIVE_RT", "1"}, {"anyps5_gpu", "GPU"}, {"KyTy_Api_ToKeN", "hidden"}};
+#ifdef _WIN32
+    Require(RunReport::RecipeEnvironment(mixed) == RunReport::EnvironmentVariables({{"anyps5_gpu", "GPU"}, {"kyty_NATIVE_RT", "1"}}),
+            "Windows recipe keeps mixed-case settings with their original names and rejects secrets");
+#else
+    Require(RunReport::RecipeEnvironment(mixed).empty(), "Linux recipe requires exact-case prefixes");
+#endif
     for (const auto& [name, value] : RunReport::ProcessEnvironment()) {
         Require(RunReport::RecipeVariableAllowed(name), "the captured environment holds a name the recipe may not record: " + name);
     }
+#ifdef _WIN32
+    Require(SetEnvironmentVariableW(L"KyTy_ReCiPe_CaSe_TeSt", L"1") != 0, "the mixed-case Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", L"2") != 0, "the second mixed-case Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"KyTy_ReCiPe_Api_ToKeN", L"hidden") != 0, "the secret Windows canary was not set");
+    Require(SetEnvironmentVariableW(L"KyTy_ReCiPe_UtF8_TeSt", L"\u00e9") != 0, "the UTF-8 Windows canary was not set");
+    const auto process = RunReport::ProcessEnvironment();
+    SetEnvironmentVariableW(L"KyTy_ReCiPe_CaSe_TeSt", nullptr);
+    SetEnvironmentVariableW(L"AnYpS5_ReCiPe_CaSe_TeSt", nullptr);
+    SetEnvironmentVariableW(L"KyTy_ReCiPe_Api_ToKeN", nullptr);
+    SetEnvironmentVariableW(L"KyTy_ReCiPe_UtF8_TeSt", nullptr);
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"KyTy_ReCiPe_CaSe_TeSt", "1"}) != process.end(),
+            "the Windows process recipe missed a mixed-case KYTY variable");
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"AnYpS5_ReCiPe_CaSe_TeSt", "2"}) != process.end(),
+            "the Windows process recipe missed a mixed-case ANYPS5 variable");
+    Require(std::ranges::none_of(process, [](const auto& entry) { return entry.first == "KyTy_ReCiPe_Api_ToKeN"; }),
+            "the Windows process recipe included a mixed-case secret");
+    Require(std::ranges::find(process, std::pair<std::string, std::string>{"KyTy_ReCiPe_UtF8_TeSt", "\xc3\xa9"}) != process.end(),
+            "the Windows process recipe lost a UTF-8 value");
+#endif
     Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", "/home/a/pad/input.json"}, {"ANYPS5_GPU", "x"}}) == std::vector<std::string>({"input.json"}),
             "only the input config is recorded, by file name");
     Require(RunReport::ConfigFileNames({{"ANYPS5_INPUT_CONFIG", ""}}).empty(), "an empty config path names no file");
+#ifdef _WIN32
+    Require(RunReport::ConfigFileNames({{"AnYpS5_InPuT_CoNfIg", "/home/a/pad/input.json"}}) == std::vector<std::string>({"input.json"}),
+            "a mixed-case Windows input config is recorded by file name");
+#else
+    Require(RunReport::ConfigFileNames({{"AnYpS5_InPuT_CoNfIg", "/home/a/pad/input.json"}}).empty(),
+            "Linux input config names are case sensitive");
+#endif
 }
 
 void RecipeSerializeTest() {

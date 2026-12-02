@@ -379,7 +379,7 @@ void RefuseUnframedFault(const std::uintptr_t rip) {
 }
 
 LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
-    static std::atomic<bool> reported{false};
+    static std::atomic<DWORD> reportingThread{0};
     const auto unframedSite = RedZoneGate::FaultSite(info);
     const auto served = [&](const bool handled) {
         if (handled && unframedSite != 0) RefuseUnframedFault(unframedSite);
@@ -404,8 +404,10 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (!IsFatal(record->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;
-    if (reported.exchange(true)) {
-        // Another thread is already reporting; let it finish before this fault ends the process.
+    DWORD firstReporter = 0;
+    const DWORD currentThread = GetCurrentThreadId();
+    if (!reportingThread.compare_exchange_strong(firstReporter, currentThread)) {
+        if (firstReporter == currentThread) return EXCEPTION_CONTINUE_SEARCH;
         Sleep(INFINITE);
     }
     LibcRunEndFlush_nid_no_patch();

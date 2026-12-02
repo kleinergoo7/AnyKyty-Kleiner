@@ -8,7 +8,25 @@
 #include <fmt/format.h>
 #include <string>
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h>
+#endif
+
 namespace Common {
+
+void TerminateWithoutTeardown(int code) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (const HMODULE libc = GetModuleHandleW(L"libc.prx"); libc != nullptr) {
+		if (const auto terminate = reinterpret_cast<void (*)(int)>(
+		        reinterpret_cast<void*>(GetProcAddress(libc, "LibcTerminate_nid_no_patch")));
+		    terminate != nullptr) {
+			terminate(code);
+		}
+	}
+	TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+#endif
+	std::_Exit(code);
+}
 
 static thread_local bool t_soft_exit = false;
 
@@ -34,7 +52,7 @@ static void ThrowIfSoft([[maybe_unused]] const std::string& text) {
 	                                      title, text, file, line));
 	Subsystems::EmergencyShutdownActive();
 	std::fflush(nullptr);
-	std::_Exit(321);
+	TerminateWithoutTeardown(321);
 }
 
 void DbgExitIfHandler(const char* expr, const char* file, int line) {

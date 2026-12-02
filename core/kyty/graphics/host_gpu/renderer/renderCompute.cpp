@@ -56,7 +56,7 @@ static void NoteLinkedDispatch(const ShaderModule& module, PipelineCache::Pipeli
 	pipeline.linked_dispatch_noted = true;
 	static const bool trace = [] {
 		const char* value = std::getenv("KYTY_SHADER_VARIANT_LOG");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		return value != nullptr && (std::strcmp(value, "1") == 0 || std::strcmp(value, "2") == 0);
 	}();
 	if (trace) Log::WriteToConsoleAndLog(fmt::format("[kyty-variant] linked-dispatch shader={:016x} module={:016x}\n",
 	                                                 module.info.shader_hash, module.id));

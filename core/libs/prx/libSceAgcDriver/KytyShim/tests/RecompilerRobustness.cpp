@@ -10,10 +10,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <initializer_list>
 #include <map>
 #include <memory>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -469,6 +471,85 @@ bool SamplerSpillPhi() {
 			            code == &shader ? "guarded" : "unconditional", refusal.c_str());
 			return false;
 		}
+	}
+	return true;
+}
+
+std::string ImageSpillSources(std::span<const uint32_t> code, uint32_t wave) {
+	namespace IR = KytyFuzz::IR;
+	try {
+		Common::SoftExitScope soft;
+		static const auto profile = KytyFuzz::Profile();
+		const std::vector<uint32_t> user_data(16u, 0u);
+		KytyFuzz::Gfx::ShaderComputeInputInfo compute {};
+		compute.wave_size          = wave;
+		compute.host_subgroup_size = 32;
+		compute.threads_num[0]     = wave;
+		compute.threads_num[1]     = 1;
+		compute.threads_num[2]     = 1;
+		compute.thread_ids_num     = 2;
+		compute.group_id[0] = compute.group_id[1] = compute.group_id[2] = true;
+		compute.workgroup_register = 16;
+		KytyFuzz::Recompiler::CompileOptions options;
+		options.stage              = KytyFuzz::ShaderType::Compute;
+		options.wave_size          = wave;
+		options.shader_hash        = 0x1234567812345678ull;
+		options.dump_ir            = false;
+		options.emit_debug_info    = false;
+		options.native_ray_tracing = true;
+		options.profile            = &profile;
+		options.user_data          = user_data;
+		options.input_info.compute = &compute;
+		const auto source     = KytyFuzz::Recompiler::PrepareShaderSource(code, options);
+		auto       translated = KytyFuzz::Recompiler::TranslateProgram(source.decoded, options);
+		const auto plan       = IR::ExtractResourcePlan(translated.program);
+		if (plan.info.images.size() != 1u) return "the shader does not plan one image";
+		const auto& descriptor = plan.descriptor_sources.at(plan.info.images[0].source);
+		if (descriptor.dword_count != 8u) return "the image descriptor does not have 8 dwords";
+		for (uint32_t dword = 0; dword < 8u; dword++) {
+			const auto* read = descriptor.dwords[dword].Resolve().TryInstruction();
+			if (read == nullptr || read->GetOpcode() != IR::ValueOpcode::LoadAddressU32) {
+				return "image descriptor dword " + std::to_string(dword) + " is not a load";
+			}
+			const auto& memory = plan.memory_info.at(read->Flags<IR::MemoryFlags>().index);
+			if (memory.component_index != dword || memory.offset != 0x40u + 4u * dword) {
+				return "image descriptor dword " + std::to_string(dword) + " is not dword " +
+				       std::to_string(dword) + " of the descriptor load";
+			}
+		}
+		return {};
+	} catch (const std::exception& error) {
+		return error.what();
+	}
+}
+
+bool ImageSpillOtherLane() {
+	constexpr std::array<uint32_t, 18> shader {
+	    0xf40c0401u, 0xfa000040u, 0xbf8cc07fu, 0xbf0d8006u, 0xbf850009u, 0xd7610028u,
+	    0x00010a10u, 0xbf820007u, 0xd7610028u, 0x0001127eu, 0xd7600010u, 0x00010b28u,
+	    0xf0200108u, 0x00040010u, 0xbf810000u, 0xbf0d8106u, 0xbf85fff7u, 0xbf810000u,
+	};
+	for (const uint32_t wave: {32u, 64u}) {
+		bool emitted = false;
+		std::vector<uint32_t> spirv;
+		std::string refusal;
+		KytyFuzz::Run(shader, wave == 32u ? 1 : 0, 0, &refusal, &emitted, nullptr, &spirv, wave);
+		if (!emitted || !KytyFuzz::Valid(spirv, refusal)) {
+			std::printf("image-spill-other-lane: FAILED, wave%u: %s\n", wave, refusal.c_str());
+			return false;
+		}
+		if (const auto problem = ImageSpillSources(shader, wave); !problem.empty()) {
+			std::printf("image-spill-other-lane: FAILED, wave%u: %s\n", wave, problem.c_str());
+			return false;
+		}
+	}
+	auto unspilled_path = shader;
+	unspilled_path[4] = 0xbf850003u;
+	std::string refusal;
+	KytyFuzz::Run(unspilled_path, 1, 0, &refusal, nullptr, nullptr, nullptr, 32u);
+	if (refusal.find("GetImageResource dword 0 is not a valid runtime value") == std::string::npos) {
+		std::printf("image-spill-other-lane: FAILED, a path to the reload without the spill: %s\n", refusal.c_str());
+		return false;
 	}
 	return true;
 }
@@ -945,6 +1026,11 @@ int main(int argc, char** argv) {
 		found = true;
 		if (!SamplerSpillPhi()) return 1;
 		std::printf("sampler-spill-phi: ok\n");
+	}
+	if (argc >= 2 && std::string_view(argv[1]) == "image-spill-other-lane") {
+		found = true;
+		if (!ImageSpillOtherLane()) return 1;
+		std::printf("image-spill-other-lane: ok\n");
 	}
 	if (argc >= 2 && std::string_view(argv[1]) == "phi-reachability") {
 		found = true;

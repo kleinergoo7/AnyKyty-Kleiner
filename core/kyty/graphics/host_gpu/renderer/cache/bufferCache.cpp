@@ -13,6 +13,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/spscQueue.h"
+#include "common/timer.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -23,6 +24,7 @@
 #include "graphics/host_gpu/renderer/execHelpers.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/submitStats.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
@@ -36,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <source_location>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -46,6 +49,24 @@ namespace {
 
 constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
+
+vk::Result SubmitReadbackQueue(vk::Queue queue, const vk::SubmitInfo& submit, vk::Fence fence, uint64_t needed,
+                               std::source_location where = std::source_location::current()) {
+	if (!SubmitStats::Enabled()) {
+		return queue.submit(1, &submit, fence);
+	}
+	const auto start  = Common::SteadyNs();
+	const auto result = queue.submit(1, &submit, fence);
+	const auto end    = Common::SteadyNs();
+	SubmitStats::Record({.queue           = SubmitStats::Queue::Readback,
+	                     .batches         = 1,
+	                     .command_buffers = submit.commandBufferCount,
+	                     .waits           = submit.waitSemaphoreCount,
+	                     .call_ns         = end - start,
+	                     .tick            = needed,
+	                     .where           = where});
+	return result;
+}
 
 template <typename Flush = std::nullptr_t>
 std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandScheduler& scheduler,
@@ -1271,7 +1292,7 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	submit.pWaitDstStageMask  = &wait_stage;
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers    = &command;
-	if (const auto result = m_graphics.readback_queue.submit(1, &submit, queue.fence); result != vk::Result::eSuccess) {
+	if (const auto result = SubmitReadbackQueue(m_graphics.readback_queue, submit, queue.fence, needed); result != vk::Result::eSuccess) {
 		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkQueueSubmit", "readback", needed);
 		EXIT("BufferCache: readback queue submission failed\n");
 	}
@@ -3066,7 +3087,7 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	submit.pWaitDstStageMask  = &wait_stage;
 	submit.commandBufferCount = 1;
 	submit.pCommandBuffers    = &command;
-	if (const auto result = m_graphics.readback_queue.submit(1, &submit, m_readback.fence); result != vk::Result::eSuccess) {
+	if (const auto result = SubmitReadbackQueue(m_graphics.readback_queue, submit, m_readback.fence, needed); result != vk::Result::eSuccess) {
 		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkQueueSubmit", "readback", needed);
 		EXIT("BufferCache: readback queue submission failed\n");
 	}

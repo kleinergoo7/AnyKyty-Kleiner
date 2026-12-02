@@ -35,7 +35,11 @@ void Names() {
     Expect(!Read("KYTY_FLAT_DEFER"), "a removed switch is not read");
     Expect(!Read("KYTY_FULLSCREEN"), "a Kyty option AnyKyty ignores is not read");
     Expect(!Read("KYTY_"), "the bare prefix is not read");
-    Expect(!Read("kyty_hdr"), "names are compared exactly");
+#ifdef _WIN32
+    Expect(Read("kyty_hdr") && Read("KYTY_Native_RT"), "Windows environment names are case insensitive");
+#else
+    Expect(!Read("kyty_hdr") && !Read("KYTY_Native_RT"), "Linux environment names are case sensitive");
+#endif
 }
 
 void Lines() {
@@ -47,17 +51,31 @@ void Lines() {
     };
     Expect(lines == expected, "each unread KYTY_* name gets one line, in name order");
     Expect(UnreadLines({"KYTY_HDR=1", "KYTY_SHADER_CACHE=0", "KYTY_AB=40:KYTY_GENERIC_COMPUTE_VARIANT", "ANYPS5_GPU=RTX"}).empty(), "known names print nothing");
+#ifdef _WIN32
+    Expect(UnreadLines({"KyTy_HDR=1", "KYTY_Native_RT=1"}).empty(), "mixed-case Windows settings do not warn");
+#else
+    Expect(UnreadLines({"KyTy_HDR=1", "KYTY_Native_RT=1"}) ==
+           std::vector<std::string> {"[kyty] KYTY_Native_RT is set but not read by this build\n"},
+           "mixed-case Linux settings keep their exact matching");
+#endif
+    Expect(UnreadLines({"kyty_unknown=1", "KyTy_Unknown=2", "KYTY_UNKNOWN=3"}) ==
+           std::vector<std::string> {"[kyty] KYTY_UNKNOWN is set but not read by this build\n"},
+           "unknown names warn once per platform name");
     Expect(UnreadLines({}).empty(), "an empty environment prints nothing");
 }
 
 void Environment() {
     bool unknown = false;
     bool known = false;
+    bool mixedKnown = false;
+    bool mixedUnknown = false;
     for (const auto& entry : EnvironmentEntries()) {
         unknown = unknown || entry == "KYTY_SETTINGS_TEST_UNREAD=1";
         known = known || entry == "KYTY_HDR=0";
+        mixedKnown = mixedKnown || entry == "KYTY_Native_RT=1";
+        mixedUnknown = mixedUnknown || entry == "kyty_settingS_warning=1";
     }
-    Expect(unknown && known, "the environment of the test holds both variables");
+    Expect(unknown && known && mixedKnown && mixedUnknown, "the environment of the test holds all variables");
     std::FILE* file = std::tmpfile();
     Expect(file != nullptr, "a temporary file opens");
     if (file == nullptr) return;
@@ -69,6 +87,15 @@ void Environment() {
     std::fclose(file);
     Expect(Count(text, "[kyty] KYTY_SETTINGS_TEST_UNREAD is set but not read by this build\n") == 1, "the unread variable is reported once");
     Expect(Count(text, "KYTY_HDR") == 0, "the read variable is not reported");
+#ifdef _WIN32
+    Expect(Count(text, "KYTY_Native_RT") == 0, "the mixed-case Windows setting is not reported");
+    Expect(Count(text, "[kyty] kyty_settingS_warning is set but not read by this build\n") == 1,
+           "the mixed-case Windows unknown setting is reported");
+#else
+    Expect(Count(text, "[kyty] KYTY_Native_RT is set but not read by this build\n") == 1,
+           "the mixed-case Linux setting is reported");
+    Expect(Count(text, "kyty_settingS_warning") == 0, "the lower-case Linux prefix is ignored");
+#endif
 }
 
 }

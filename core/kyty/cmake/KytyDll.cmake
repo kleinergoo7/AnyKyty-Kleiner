@@ -8,6 +8,7 @@ cmake_host_system_information(RESULT anyps5KytyCores QUERY NUMBER_OF_LOGICAL_COR
 math(EXPR anyps5KytyJobs "(${anyps5KytyCores} + 1) / 2")
 set(ANYPS5_KYTY_JOBS "${anyps5KytyJobs}" CACHE STRING "Parallel jobs of the kyty_gpu sub-build")
 option(ANYPS5_KYTY_DLL_THIN_LTO "Build kyty_gpu.prx with ThinLTO" ON)
+option(ANYPS5_KYTY_TRACKER_TRACE "Build the Kyty memory tracker recorder" OFF)
 set(ANYPS5_KYTY_DLL_PGO "OFF" CACHE STRING "Profile-guided optimization of kyty_gpu.prx: OFF, GEN or USE")
 set_property(CACHE ANYPS5_KYTY_DLL_PGO PROPERTY STRINGS OFF GEN USE)
 set(ANYPS5_KYTY_DLL_PGO_DIR "${CMAKE_BINARY_DIR}/kyty-dll-pgo" CACHE PATH "ANYPS5_KYTY_DLL_PGO=GEN: where the game writes .profraw files")
@@ -41,6 +42,7 @@ ExternalProject_Add(kyty_gpu
         -DAPS5_ENABLE_TIMING_LOG=${APS5_ENABLE_TIMING_LOG}
         -DKYTY_THIN_LTO=OFF
         -DKYTY_DLL=ON
+        -DKYTY_TRACKER_TRACE=${ANYPS5_KYTY_TRACKER_TRACE}
         -DKYTY_DLL_THIN_LTO=${ANYPS5_KYTY_DLL_THIN_LTO}
         -DKYTY_DLL_PGO=${ANYPS5_KYTY_DLL_PGO}
         -DKYTY_DLL_PGO_DIR=${ANYPS5_KYTY_DLL_PGO_DIR}
@@ -74,3 +76,6 @@ target_include_directories(anyps5_kyty_gpu SYSTEM
         "${PROJECT_SOURCE_DIR}/3rdparty/tracy/public"
 )
 target_compile_definitions(anyps5_kyty_gpu INTERFACE ANYPS5_KYTY=1 ANYPS5_KYTY_DLL=1)
+if(ANYPS5_KYTY_TRACKER_TRACE)
+    target_compile_definitions(anyps5_kyty_gpu INTERFACE ANYPS5_KYTY_TRACKER_TRACE=1)
+endif()

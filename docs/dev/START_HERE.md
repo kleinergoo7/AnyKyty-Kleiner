@@ -76,10 +76,10 @@ On Windows: `relinker --windows source/input.elf app.exe`, plus `--to-intel` on 
 Build the shim test executables and run them as the CI does (the exact list is the "Run the shim tests" step of the [AnyKyty workflow](../../.github/workflows/anykyty.yml)):
 
 ```sh
-mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|agc_kyty_shaders_tests):' | tr -d ':' | sort -u)
+mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
 cmake --build build --target "${tests[@]}" --parallel "$(nproc)"
 sudo sysctl -w vm.unprivileged_userfaultfd=1 vm.max_map_count=2147483642
-ctest --test-dir build -R '^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|agc_kyty_shaders)$' --output-on-failure --timeout 300
+ctest --test-dir build -R '^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|agc_kyty_shaders|guest_clock_pause(_scaled)?)$' --output-on-failure --timeout 300
 ```
 
 The GPU tests need a Vulkan GPU; without one they report a skip. For a change to the shader recompiler or the renderer, also run the tests you touched with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` on the base and on your change, and check that no new `VUID-` error appears.

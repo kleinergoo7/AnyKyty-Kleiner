@@ -1,12 +1,14 @@
 #include "graphics/host_gpu/pageManager.h"
 
 #include "common/alignment.h"
+#include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/timer.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/hotWriteWatch.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/trackerTrace.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -15,6 +17,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cinttypes>
+#include <cstring>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -32,6 +35,14 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#endif
+
+#if defined(ANYPS5_KYTY_TRACKER_REPLAY)
+namespace Replay {
+bool Active();
+bool HotAvailable();
+uint64_t Now();
+}
 #endif
 
 namespace Libs::Graphics {
@@ -68,10 +79,19 @@ constexpr uint64_t HOT_CLUSTER_GAP    = 1024 * 1024;
 	std::fflush(stderr);
 	Log::WriteToSessionLog(std::string("PageManager fatal: ") + text + "\n");
 	Log::Flush();
-	std::_Exit(322);
+	Common::TerminateWithoutTeardown(322);
 }
 
 using SpinGuard = Common::ScopedLock<TrackingSpinLock>;
+
+uint64_t TracedNow() noexcept {
+#if defined(ANYPS5_KYTY_TRACKER_REPLAY)
+	if (Replay::Active()) return Replay::Now();
+#endif
+	const auto now = Common::SteadyNs();
+	TrackerTrace::Event(TrackerTrace::Ev::Time, now);
+	return now;
+}
 
 void ValidateRange(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
@@ -141,6 +161,9 @@ struct PageManager::Impl {
 		TrackingSpinLock                    lock {SpinLockClass::Pages};
 		std::array<PageState, REGION_PAGES> pages KYTY_GUARDED_BY(lock);
 		std::array<std::atomic<uint8_t>, REGION_PAGES> read_hint {};
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+		uint64_t trace_index = 0;
+#endif
 	};
 
 	Impl() {
@@ -175,6 +198,58 @@ struct PageManager::Impl {
 		}
 	}
 
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+	[[nodiscard]] uint64_t TraceDigest() {
+		uint64_t digest = 0x6A09E667F3BCC908ull;
+		const auto mix = [&](uint64_t value) { digest = (digest ^ value) * 0x100000001B3ull; };
+		mix(region_storage.size());
+		for (const auto& region: region_storage) {
+			SpinGuard lock(region->lock);
+			mix(region->trace_index);
+			for (size_t index = 0; index < REGION_PAGES; ++index) {
+				const auto& page = region->pages[index];
+				const uint64_t state = uint64_t {page.write_watchers} |
+				                       (uint64_t {page.access_watchers} << 8) |
+				                       (uint64_t {page.hot} << 16) |
+				                       (uint64_t {page.write_faults} << 24) |
+				                       (uint64_t {page.fault_window} << 32) |
+				                       (uint64_t {region->read_hint[index].load(std::memory_order_acquire)} << 40);
+				mix(state);
+			}
+		}
+		for (size_t index = 0; index < ADDRESS_SIZE / READ_GRANULE_SIZE / 64; ++index)
+			mix(read_granules[index].load(std::memory_order_acquire));
+		for (size_t index = 0; index < ADDRESS_SIZE / HOT_GRANULE_SIZE / 64; ++index)
+			mix(hot_granules[index].load(std::memory_order_acquire));
+		{
+			std::lock_guard lock(hot_mutex);
+			mix(hot_pages.size());
+			for (const auto& [page, last]: hot_pages) {
+				mix(page);
+				mix(last);
+			}
+			for (const auto& [begin, end]: hot_runs) {
+				mix(begin);
+				mix(end);
+			}
+			for (const auto& [begin, end]: hot_clusters) {
+				mix(begin);
+				mix(end);
+			}
+			mix(hot_runs_dirty);
+			mix(hot_last_sweep);
+		}
+		{
+			std::lock_guard lock(hot_pending_mutex);
+			mix(hot_pending.size());
+			for (const auto page: hot_pending) mix(page);
+		}
+		mix(hot_count.load(std::memory_order_acquire));
+		mix(hot_any.load(std::memory_order_acquire));
+		return digest;
+	}
+#endif
+
 	Region* FindRegion(uint64_t vaddr) const noexcept {
 		return regions[vaddr / REGION_SIZE].load(std::memory_order_acquire);
 	}
@@ -189,6 +264,9 @@ struct PageManager::Impl {
 			return region;
 		}
 		auto  region = std::make_unique<Region>();
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+		region->trace_index = index;
+#endif
 		auto* ptr    = region.get();
 		region_storage.push_back(std::move(region));
 		regions[index].store(ptr, std::memory_order_release);
@@ -201,6 +279,7 @@ struct PageManager::Impl {
 		                  : mode == Common::VirtualMemory::Mode::NoAccess  ? 2
 		                                                                   : 3;
 		protects[kind].fetch_add(1, std::memory_order_relaxed);
+		TrackerTrace::Event(TrackerTrace::Ev::Protect, vaddr, size, static_cast<uint32_t>(mode));
 		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode)) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, vaddr,
 			      static_cast<uint32_t>(mode));
@@ -219,6 +298,7 @@ struct PageManager::Impl {
 		const auto release_pending = [&] {
 			if (range_bytes != 0) {
 				if (track && !is_read && deferred != nullptr) {
+					TrackerTrace::Event(TrackerTrace::Ev::DeferProtect, base_addr + range_begin * PAGE_SIZE, range_bytes);
 					deferred->push_back({base_addr + range_begin * PAGE_SIZE, range_bytes});
 				} else {
 					Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
@@ -459,6 +539,12 @@ struct PageManager::Impl {
 		              writable, no_access, other, hot_page_total.load(std::memory_order_relaxed),
 		              hot_run_total.load(std::memory_order_relaxed), scans, scoped, static_cast<double>(scan_ns) / 1e9, collected,
 		              promoted, idle, lost, refused);
+		if (TrackerTrace::Enabled()) {
+			const uint64_t values[] = {now_ns - last, faults, read_only, writable, no_access, other,
+			                           hot_page_total.load(std::memory_order_relaxed), hot_run_total.load(std::memory_order_relaxed),
+			                           scans, scoped, scan_ns, collected, promoted, idle, lost, refused};
+			TrackerTrace::Event(TrackerTrace::Ev::HotLog, values, std::size(values));
+		}
 		Log::WriteToConsoleAndLog(line);
 	}
 
@@ -496,82 +582,118 @@ struct PageManager::Impl {
 static_assert(std::atomic<void*>::is_always_lock_free);
 
 PageManager::PageManager(): m_impl(std::make_unique<Impl>()) {
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+	TrackerTrace::Call trace(TrackerTrace::Op::PageManagerCreate, reinterpret_cast<uintptr_t>(this));
+	trace.Result(HotPagesEnabled());
+#else
 	(void)HotPagesEnabled();
+#endif
 }
 
+#if defined(ANYPS5_KYTY_TRACKER_TRACE)
+PageManager::~PageManager() {
+	TrackerTrace::Call trace(TrackerTrace::Op::PageManagerDestroy, reinterpret_cast<uintptr_t>(this));
+	if (trace.Active()) trace.Result(m_impl->TraceDigest());
+	m_impl.reset();
+}
+#else
 PageManager::~PageManager() = default;
+#endif
 
 const std::atomic<uint64_t>* PageManager::ReadGranules() const noexcept {
+	TrackerTrace::Call trace(TrackerTrace::Op::ReadGranules);
 	static_assert(READ_GRANULE_SIZE == uint64_t {1} << READ_GRANULE_BITS);
 	return m_impl->read_granules.get();
 }
 
 bool PageManager::HasReadWatchers(uint64_t vaddr, uint64_t size) const noexcept {
-	if (!GuestRange {vaddr, size}.Valid()) return false;
-	if (!m_impl->MayHaveReadWatchers(vaddr, vaddr + size - 1)) return false;
-	const auto end = Common::AlignDown(vaddr + size - 1, PAGE_SIZE);
-	for (auto page = Common::AlignDown(vaddr, PAGE_SIZE);; page += PAGE_SIZE) {
-		if (const auto* region = m_impl->FindRegion(page);
-		    region != nullptr &&
-		    region->read_hint[(page % REGION_SIZE) / PAGE_SIZE].load(std::memory_order_acquire))
-			return true;
-		if (page == end) return false;
-	}
+	TrackerTrace::Call trace(TrackerTrace::Op::HasReadWatchers, vaddr, size);
+	const bool result = [&] {
+		if (!GuestRange {vaddr, size}.Valid()) return false;
+		if (!m_impl->MayHaveReadWatchers(vaddr, vaddr + size - 1)) return false;
+		const auto end = Common::AlignDown(vaddr + size - 1, PAGE_SIZE);
+		for (auto page = Common::AlignDown(vaddr, PAGE_SIZE);; page += PAGE_SIZE) {
+			if (const auto* region = m_impl->FindRegion(page);
+			    region != nullptr &&
+			    region->read_hint[(page % REGION_SIZE) / PAGE_SIZE].load(std::memory_order_acquire))
+				return true;
+			if (page == end) return false;
+		}
+	}();
+	trace.Result(result);
+	return result;
 }
 
 bool PageManager::IsWatched(uint64_t vaddr) const {
+	TrackerTrace::Call trace(TrackerTrace::Op::IsWatched, vaddr);
 	auto* region = m_impl->FindRegion(vaddr);
 	if (region == nullptr) {
+		trace.Result(false);
 		return false;
 	}
 	const auto page = static_cast<size_t>((vaddr % REGION_SIZE) / PAGE_SIZE);
 	SpinGuard  lock(region->lock);
-	return region->pages[page].write_watchers != 0 || region->pages[page].access_watchers != 0;
+	const bool result = region->pages[page].write_watchers != 0 || region->pages[page].access_watchers != 0;
+	trace.Result(result);
+	return result;
 }
 
 bool PageManager::WatchedSpan(uint64_t vaddr, uint64_t size, uint64_t* first, uint64_t* end) const noexcept {
-	bool           any  = false;
-	const uint64_t stop = UINT64_MAX - vaddr < size ? UINT64_MAX : vaddr + size;
-	for (uint64_t at = Common::AlignDown(vaddr, PAGE_SIZE); at < stop && at < ADDRESS_SIZE;) {
-		const uint64_t until = std::min(stop, (at / REGION_SIZE + 1) * REGION_SIZE);
-		if (auto* region = m_impl->FindRegion(at); region != nullptr) {
-			SpinGuard lock(region->lock);
-			for (uint64_t page = at; page < until; page += PAGE_SIZE) {
-				const auto& state = region->pages[(page % REGION_SIZE) / PAGE_SIZE];
-				if (state.write_watchers == 0 && state.access_watchers == 0) continue;
-				if (!any) *first = page;
-				any  = true;
-				*end = page + PAGE_SIZE;
+	TrackerTrace::Call trace(TrackerTrace::Op::WatchedSpan, vaddr, size);
+	const bool result = [&] {
+		bool           any  = false;
+		const uint64_t stop = UINT64_MAX - vaddr < size ? UINT64_MAX : vaddr + size;
+		for (uint64_t at = Common::AlignDown(vaddr, PAGE_SIZE); at < stop && at < ADDRESS_SIZE;) {
+			const uint64_t until = std::min(stop, (at / REGION_SIZE + 1) * REGION_SIZE);
+			if (auto* region = m_impl->FindRegion(at); region != nullptr) {
+				SpinGuard lock(region->lock);
+				for (uint64_t page = at; page < until; page += PAGE_SIZE) {
+					const auto& state = region->pages[(page % REGION_SIZE) / PAGE_SIZE];
+					if (state.write_watchers == 0 && state.access_watchers == 0) continue;
+					if (!any) *first = page;
+					any  = true;
+					*end = page + PAGE_SIZE;
+				}
 			}
+			at = until;
 		}
-		at = until;
-	}
-	return any;
+		return any;
+	}();
+	trace.Result(result, result ? *first : 0, result ? *end : 0);
+	return result;
 }
 
 bool PageManager::AllowExecute(uint64_t vaddr) {
-	using Mode   = Common::VirtualMemory::Mode;
+	using Mode = Common::VirtualMemory::Mode;
+	TrackerTrace::Call trace(TrackerTrace::Op::AllowExecute, vaddr);
 	auto* region = m_impl->FindRegion(vaddr);
 	if (region == nullptr) {
+		trace.Result(false);
 		return false;
 	}
 	const auto page = static_cast<size_t>((vaddr % REGION_SIZE) / PAGE_SIZE);
 	SpinGuard  lock(region->lock);
 	const auto perms = region->pages[page].Perms();
 	if (perms == Mode::NoAccess) {
+		trace.Result(false);
 		return false;
 	}
-	return Libs::LibKernel::Memory::ProtectGuestHostMemory(
-	    Common::AlignDown(vaddr, PAGE_SIZE), PAGE_SIZE,
-	    static_cast<Mode>(static_cast<uint32_t>(perms) | static_cast<uint32_t>(Mode::Execute)));
+	const auto mode = static_cast<Mode>(static_cast<uint32_t>(perms) | static_cast<uint32_t>(Mode::Execute));
+	TrackerTrace::Event(TrackerTrace::Ev::Protect, Common::AlignDown(vaddr, PAGE_SIZE), PAGE_SIZE, static_cast<uint32_t>(mode));
+	const bool result = Libs::LibKernel::Memory::ProtectGuestHostMemory(Common::AlignDown(vaddr, PAGE_SIZE), PAGE_SIZE, mode);
+	TrackerTrace::Event(TrackerTrace::Ev::ProtectResult, result);
+	trace.Result(result);
+	return result;
 }
 
 void PageManager::ReapplyProtection(uint64_t vaddr, uint64_t size) {
+	TrackerTrace::Call trace(TrackerTrace::Op::ReapplyProtection, vaddr, size);
 	m_impl->ReapplyProtection(vaddr, size);
 }
 
 template <bool track, bool is_read>
 void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
+	TrackerTrace::Call trace(TrackerTrace::Op::UpdatePageWatchers, vaddr, size, track, is_read);
 	m_impl->UpdatePageWatchers<track, is_read>(vaddr, size, nullptr);
 }
 
@@ -582,12 +704,21 @@ template void PageManager::UpdatePageWatchers<false, false>(uint64_t, uint64_t);
 
 template <bool track, bool is_read>
 void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask, std::vector<DeferredRange>* deferred) {
+	TrackerTrace::Call trace(TrackerTrace::Op::UpdatePageWatchersForRegion, base_addr, track, is_read, deferred != nullptr);
+	const auto record_mask = [&] {
+		if (!trace.Active()) return;
+		std::array<uint64_t, TRACKER_REGION_PAGES / 64> words{};
+		std::memcpy(words.data(), &mask, sizeof(mask));
+		TrackerTrace::Event(TrackerTrace::Ev::Bits, words.data(), words.size());
+	};
+	record_mask();
 	const auto start_range = mask.FirstRange();
 	const auto end_range   = mask.LastRange();
 	const auto first       = start_range.first;
 	const auto last        = end_range.second;
 	if (start_range.second == end_range.second) {
 		m_impl->UpdatePageWatchers<track, is_read>(base_addr + first * PAGE_SIZE, (last - first) * PAGE_SIZE, deferred);
+		record_mask();
 		return;
 	}
 
@@ -596,6 +727,7 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 		Fatal("untracking unknown region 0x%016" PRIx64, base_addr);
 	}
 	m_impl->UpdateRegionWatchers<track, is_read, true>(*region, base_addr, first, last, &mask, deferred);
+	record_mask();
 }
 
 template void PageManager::UpdatePageWatchersForRegion<true, true>(uint64_t, RegionBits&, std::vector<DeferredRange>*);
@@ -604,20 +736,30 @@ template void PageManager::UpdatePageWatchersForRegion<false, true>(uint64_t, Re
 template void PageManager::UpdatePageWatchersForRegion<false, false>(uint64_t, RegionBits&, std::vector<DeferredRange>*);
 
 bool PageManager::HotPagesEnabled() noexcept {
+	TrackerTrace::Call trace(TrackerTrace::Op::HotPagesEnabled);
+#if defined(ANYPS5_KYTY_TRACKER_REPLAY)
+	if (Replay::Active()) {
+		const bool result = Replay::HotAvailable();
+		trace.Result(result);
+		return result;
+	}
+#endif
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_HOT_PAGE_WRITE_WATCH");
 		if (value == nullptr || value[0] != '1') return false;
 		return HotWriteWatch::Get().Available();
 	}();
+	trace.Result(enabled);
 	return enabled;
 }
 
 void PageManager::NoteWriteFault(uint64_t vaddr) {
+	TrackerTrace::Call trace(TrackerTrace::Op::NoteWriteFault, vaddr);
 	auto& impl = *m_impl;
 	impl.guest_write_faults.fetch_add(1, std::memory_order_relaxed);
 	if (!HotPagesEnabled() || !GuestRange {vaddr, 1}.Valid()) return;
 	const auto page   = Common::AlignDown(vaddr, PAGE_SIZE);
-	const auto window = static_cast<uint8_t>(Common::SteadyNs() / HOT_WINDOW_NS);
+	const auto window = static_cast<uint8_t>(TracedNow() / HOT_WINDOW_NS);
 	Impl::Region* region = nullptr;
 	auto*         state  = impl.FindPage(page, &region);
 	if (state == nullptr) return;
@@ -633,7 +775,9 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 		if (impl.hot_count.load(std::memory_order_relaxed) >= HOT_PAGE_CAP) return;
 		state->hot = HOT_PROMOTING;
 	}
-	if (!HotWriteWatch::Get().Watch(page, page + PAGE_SIZE)) {
+	const bool watched = HotWriteWatch::Get().Watch(page, page + PAGE_SIZE);
+	TrackerTrace::Event(TrackerTrace::Ev::HotWatch, page, page + PAGE_SIZE, watched);
+	if (!watched) {
 		SpinGuard lock(region->lock);
 		if (state->hot == HOT_PROMOTING) state->hot = HOT_REFUSED;
 		impl.hot_refused.fetch_add(1, std::memory_order_relaxed);
@@ -656,23 +800,36 @@ void PageManager::NoteWriteFault(uint64_t vaddr) {
 }
 
 void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, uint64_t vaddr, uint64_t size) {
+	TrackerTrace::Call trace(TrackerTrace::Op::CollectHotPageWrites, vaddr, size);
 	auto&      impl   = *m_impl;
 	const bool scoped = size != 0;
-	if (!scoped) impl.LogHotSummary(Common::SteadyNs());
+	if (!scoped) impl.LogHotSummary(TracedNow());
 	if (!impl.hot_any.load(std::memory_order_acquire)) return;
 	if (scoped && (vaddr > UINT64_MAX - size || !impl.MayHaveHotPages(vaddr, size))) return;
 	std::vector<uint64_t> reported;
 	std::vector<uint64_t> lost;
 	std::vector<uint64_t> idle;
-	const auto  started = Common::SteadyNs();
+	const auto  started = TracedNow();
 	const auto  now     = static_cast<uint32_t>(started / 1'000'000'000);
 	const auto& watch   = HotWriteWatch::Get();
 	const auto  push    = [](void* pages, uint64_t begin, uint64_t end) {
 		for (auto page = begin; page < end; page += PAGE_SIZE) static_cast<std::vector<uint64_t>*>(pages)->push_back(page);
 	};
+	const auto traced_collect = [&](uint64_t begin, uint64_t end, bool strict, std::vector<uint64_t>& pages) {
+		const auto before = pages.size();
+		const bool success = watch.Collect(begin, end, push, &pages, strict);
+		if (trace.Active()) {
+			const uint64_t values[] = {begin, end, strict, success, pages.size() - before};
+			TrackerTrace::Event(TrackerTrace::Ev::HotCollect, values, std::size(values));
+			for (size_t index = before; index < pages.size(); ++index) {
+				TrackerTrace::Event(TrackerTrace::Ev::HotPage, pages[index]);
+			}
+		}
+		return success;
+	};
 	const auto collect = [&](uint64_t begin, uint64_t end, bool strict) {
 		const auto before = reported.size();
-		if (watch.Collect(begin, end, push, &reported, strict)) return true;
+		if (traced_collect(begin, end, strict, reported)) return true;
 		reported.resize(before);
 		return false;
 	};
@@ -729,7 +886,7 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 		impl.hot_idle.fetch_add(idle.size(), std::memory_order_relaxed);
 		impl.hot_collected.fetch_add(reported.size() + lost.size(), std::memory_order_relaxed);
 		(scoped ? impl.hot_scoped_scans : impl.hot_scans).fetch_add(1, std::memory_order_relaxed);
-		impl.hot_scan_ns.fetch_add(Common::SteadyNs() - started, std::memory_order_relaxed);
+		impl.hot_scan_ns.fetch_add(TracedNow() - started, std::memory_order_relaxed);
 	}
 	for (const auto page: lost) {
 		impl.Demote(page, true);
@@ -738,26 +895,34 @@ void PageManager::CollectHotPageWrites(HotPageWritten written, void* context, ui
 	}
 	for (const auto page: idle) {
 		impl.Demote(page, true);
-		if (!watch.Collect(page, page + PAGE_SIZE, push, &reported)) reported.push_back(page);
+		if (!traced_collect(page, page + PAGE_SIZE, true, reported)) reported.push_back(page);
 		watch.Unwatch(page, page + PAGE_SIZE);
 	}
 	if (reported.empty()) return;
 	std::sort(reported.begin(), reported.end());
 	reported.erase(std::unique(reported.begin(), reported.end()), reported.end());
-	auto begin = reported.front();
-	auto end   = begin + PAGE_SIZE;
+	auto       begin = reported.front();
+	auto       end = begin + PAGE_SIZE;
+	const auto deliver = [&](uint64_t from, uint64_t to) {
+		trace.Add(TrackerTrace::Ev::Range, from, to - from);
+		const TrackerTrace::Call::Window window(trace, TrackerTrace::Callback::Hot);
+		written(context, from, to);
+	};
 	for (size_t i = 1; i < reported.size(); i++) {
 		if (reported[i] != end) {
-			written(context, begin, end);
+			deliver(begin, end);
 			begin = reported[i];
 		}
 		end = reported[i] + PAGE_SIZE;
 	}
-	written(context, begin, end);
+	deliver(begin, end);
 }
 
 bool PageManager::HasHotPages() const noexcept {
-	return m_impl->hot_any.load(std::memory_order_acquire);
+	TrackerTrace::Call trace(TrackerTrace::Op::HasHotPages);
+	const bool result = m_impl->hot_any.load(std::memory_order_acquire);
+	trace.Result(result);
+	return result;
 }
 
 uint64_t PageManager::HotPromotionCount() const noexcept {
@@ -765,12 +930,13 @@ uint64_t PageManager::HotPromotionCount() const noexcept {
 }
 
 void PageManager::ForgetHotPages(uint64_t vaddr, uint64_t size) {
+	TrackerTrace::Call trace(TrackerTrace::Op::ForgetHotPages, vaddr, size);
 	auto& impl = *m_impl;
 	if (!impl.hot_any.load(std::memory_order_acquire) || size == 0 || vaddr > UINT64_MAX - size) return;
 	std::vector<uint64_t> pages;
 	{
 		std::lock_guard lock(impl.hot_mutex);
-		impl.MergePendingHotPages(static_cast<uint32_t>(Common::SteadyNs() / 1'000'000'000));
+		impl.MergePendingHotPages(static_cast<uint32_t>(TracedNow() / 1'000'000'000));
 		for (auto it = impl.hot_pages.lower_bound(Common::AlignDown(vaddr, PAGE_SIZE));
 		     it != impl.hot_pages.end() && it->first < vaddr + size;) {
 			pages.push_back(it->first);
