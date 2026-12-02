@@ -1,0 +1,445 @@
+#include "common/frameProfile.h"
+#include "common/frameProfileReport.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdint>
+#include <cstdlib>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <sstream>
+#include <string>
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#include <vector>
+#ifndef _WIN32
+#include <time.h>
+#endif
+
+namespace {
+
+namespace Profile = Common::FrameProfile;
+namespace fs      = std::filesystem;
+using Profile::Scope;
+using Profile::Stage;
+
+constexpr const char* Name = "kyty_shim_frame_profile_report";
+
+int g_failures = 0;
+
+void Require(bool ok, const std::string& what) {
+	if (ok) return;
+	std::fprintf(stderr, "%s: FAILED: %s\n", Name, what.c_str());
+	g_failures++;
+}
+
+std::string Read(const fs::path& path) {
+	std::ifstream file(path, std::ios::binary);
+	return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+
+void SetEnvironment(const char* name, const char* value) {
+#ifdef _WIN32
+	_putenv_s(name, value);
+#else
+	setenv(name, value, 1);
+#endif
+}
+
+bool Contains(const std::string& text, const std::string& part) {
+	return text.find(part) != std::string::npos;
+}
+
+bool WellFormed(const std::string& xml, std::string& problem) {
+	std::vector<std::string> open;
+	size_t                   at = 0;
+	bool                     root_seen = false;
+	while (at < xml.size()) {
+		if (xml[at] != '<') {
+			if (xml[at] == '&') {
+				const auto end = xml.find(';', at);
+				const auto ref = end == std::string::npos ? std::string() : xml.substr(at, end - at + 1);
+				if (ref != "&amp;" && ref != "&lt;" && ref != "&gt;" && ref != "&quot;" && ref != "&apos;") {
+					problem = "bad entity at " + std::to_string(at);
+					return false;
+				}
+			}
+			if (open.empty() && xml[at] != ' ' && xml[at] != '\n' && xml[at] != '\r' && xml[at] != '\t') {
+				problem = "text outside the root at " + std::to_string(at);
+				return false;
+			}
+			++at;
+			continue;
+		}
+		if (xml.compare(at, 2, "<?") == 0) {
+			const auto end = xml.find("?>", at);
+			if (end == std::string::npos) return problem = "unterminated declaration", false;
+			at = end + 2;
+			continue;
+		}
+		if (xml.compare(at, 2, "</") == 0) {
+			const auto end = xml.find('>', at);
+			if (end == std::string::npos) return problem = "unterminated closing tag", false;
+			const auto name = xml.substr(at + 2, end - at - 2);
+			if (open.empty() || open.back() != name) return problem = "mismatched </" + name + ">", false;
+			open.pop_back();
+			at = end + 1;
+			continue;
+		}
+		size_t cursor = at + 1;
+		while (cursor < xml.size() && xml[cursor] != ' ' && xml[cursor] != '>' && xml[cursor] != '/' && xml[cursor] != '\n') ++cursor;
+		const auto name = xml.substr(at + 1, cursor - at - 1);
+		if (name.empty()) return problem = "empty tag name at " + std::to_string(at), false;
+		char quote = 0;
+		for (; cursor < xml.size(); ++cursor) {
+			const char c = xml[cursor];
+			if (quote != 0) {
+				if (c == quote) quote = 0;
+				else if (c == '<') return problem = "'<' in an attribute of " + name, false;
+				continue;
+			}
+			if (c == '"' || c == '\'') quote = c;
+			else if (c == '>') break;
+		}
+		if (cursor >= xml.size()) return problem = "unterminated tag " + name, false;
+		if (open.empty() && root_seen) return problem = "second root element " + name, false;
+		root_seen = true;
+		if (xml[cursor - 1] != '/') open.push_back(name);
+		at = cursor + 1;
+	}
+	if (!open.empty()) return problem = "unclosed <" + open.back() + ">", false;
+	return root_seen || (problem = "no root element", false);
+}
+
+void Spin(std::chrono::microseconds span) {
+	const auto until = std::chrono::steady_clock::now() + span;
+	while (std::chrono::steady_clock::now() < until) {
+	}
+}
+
+void SyntheticFrames(int frames) {
+	for (int frame = 0; frame < frames; ++frame) {
+		Profile::Count(Profile::Counter::Draws, 3);
+		Profile::Count(Profile::Counter::GuestFlips);
+		{
+			const Scope prepare(Stage::PrepareBindings);
+			const Scope tables(Stage::Tables);
+			Spin(std::chrono::microseconds(300));
+		}
+		{
+			const Scope commit(Stage::Commit);
+			const Scope heap(Stage::ImageHeap);
+			Spin(std::chrono::microseconds(200));
+		}
+		{
+			const Scope readback(Stage::Readback);
+			const Scope wait(Stage::WaitGpu);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		Profile::EndFrame(-1);
+	}
+}
+
+void CheckRun(const fs::path& folder, int frames) {
+	Require(fs::exists(folder / "frames.jsonl"), "frames.jsonl is missing in " + folder.string());
+	const auto  svg = Read(folder / "flame.svg");
+	std::string problem;
+	Require(!svg.empty(), "flame.svg is missing or empty");
+	Require(WellFormed(svg, problem), "flame.svg is not well formed: " + problem);
+	Require(Contains(svg, "<svg xmlns=\"http://www.w3.org/2000/svg\""), "flame.svg has no svg root");
+	Require(Contains(svg, "wait_gpu") && Contains(svg, "image_heap") && Contains(svg, "tables"),
+	        "flame.svg lacks the stages that ran");
+	const auto folded = Read(folder / "frames.folded");
+	Require(Contains(folded, "execute;readback;wait_gpu "), "frames.folded lacks execute;readback;wait_gpu: " + folded);
+	const auto report = Read(folder / "report.md");
+	Require(Contains(report, std::to_string(frames) + " frames in"),
+	        "report.md does not count " + std::to_string(frames) + " frames: " + report);
+	Require(Contains(report, "stage shares of wall time") && Contains(report, "wait_gpu") && Contains(report, "worst 5 frames"),
+	        "report.md lacks its sections: " + report);
+}
+
+fs::path Scratch(const fs::path& base, const std::string& name) {
+	const auto folder = base / name;
+	std::error_code error;
+	fs::remove_all(folder, error);
+	fs::create_directories(folder);
+	return folder;
+}
+
+void Touch(const fs::path& path, size_t bytes) {
+	fs::create_directories(path.parent_path());
+	std::ofstream(path, std::ios::binary) << std::string(bytes, 'x');
+}
+
+int Unit(const fs::path& base) {
+	for (const char* value: {static_cast<const char*>(nullptr), "", "  ", "1", "on", "AUTO", "true"}) {
+		const auto target = Profile::ParseTarget(value);
+		Require(target.on && target.automatic, std::string("default target for ") + (value != nullptr ? value : "null"));
+	}
+	for (const char* value: {"0", "off", "OFF", " 0 ", "false", "No", "none"}) {
+		Require(!Profile::ParseTarget(value).on, std::string("opt-out for ") + value);
+	}
+	const auto explicit_target = Profile::ParseTarget("/tmp/some run");
+	Require(explicit_target.on && !explicit_target.automatic && explicit_target.folder == "/tmp/some run",
+	        "an explicit folder is used as given");
+
+	std::string problem;
+	std::map<std::string, uint64_t> stacks {{"execute;wait_gpu", 3000}, {"execute;tables", 1000}, {"record;a&b<c>", 500}};
+	const auto                      svg = Profile::FlameSvg(stacks, "run <1> & more");
+	Require(WellFormed(svg, problem), "FlameSvg output is not well formed: " + problem);
+	Require(Contains(svg, "all (4.5 ms, 100.0 %)"), "the root carries the total");
+	Require(Contains(svg, "execute (4.0 ms, 88.9 %)"), "a thread node carries its share");
+	Require(Contains(svg, "record;a") == false && Contains(svg, "a&amp;b&lt;c&gt;"), "names are escaped");
+	Require(Contains(svg, "run &lt;1&gt; &amp; more"), "the title is escaped");
+	Require(WellFormed(Profile::FlameSvg({}, "empty"), problem), "an empty flame graph is well formed: " + problem);
+
+	Profile::Digest digest;
+	Require(digest.Empty(), "a new digest is empty");
+	std::map<std::string, double> first {{"execute;wait_gpu", 3.0}, {"execute;tables", 1.0}};
+	std::map<std::string, double> open {{"execute;wait_gpu", 40.0}};
+	for (int frame = 1; frame <= 100; ++frame) {
+		Profile::FrameFacts facts;
+		facts.number  = static_cast<uint64_t>(frame);
+		facts.wall_ms = 9.0 + frame;
+		facts.gpu_ms  = frame % 10 == 0 ? 5.0 : -1.0;
+		facts.stage_ms[static_cast<size_t>(Stage::WaitGpu)] = 3.0;
+		facts.stage_ms[static_cast<size_t>(Stage::Tables)]  = 1.0;
+		facts.stacks = &first;
+		digest.Add(facts, false);
+	}
+	Profile::FrameFacts pending;
+	pending.number  = 101;
+	pending.wall_ms = 2000.0;
+	pending.stacks  = &open;
+	digest.Add(pending, true);
+	digest.Add(pending, true);
+	const auto merged = digest.Stacks();
+	Require(merged.at("execute;wait_gpu") == 100u * 3000u + 40000u, "a partial frame counts once");
+	Require(merged.at("execute;tables") == 100u * 1000u, "stacks add up");
+	Require(digest.Frames() == 100, "only full frames are counted");
+	const auto report = digest.Report("synthetic");
+	Require(Contains(report, "100 frames in") && Contains(report, "p50 59.500") && Contains(report, "max 109.000"),
+	        "percentiles: " + report);
+	Require(Contains(report, "gpu busy ms: 10 frames"), "gpu samples: " + report);
+	Require(Contains(report, "frame 100: 109.000 ms, mostly wait_gpu"), "worst frames: " + report);
+	Require(Contains(digest.Folded(), "execute;tables 100000\n"), "folded stacks");
+
+	const auto runs = Scratch(base, "runs");
+	const auto now  = std::time(nullptr);
+	const auto a    = Profile::NewRunFolder(runs, now);
+	const auto b    = Profile::NewRunFolder(runs, now);
+	Require(!a.empty() && !b.empty() && a != b && fs::is_directory(a) && fs::is_directory(b), "two runs in one second get two folders");
+	Require(a.filename().string().size() == 19, "the run folder is named by date and time: " + a.filename().string());
+	fs::remove_all(runs);
+
+	const auto prune = Scratch(base, "prune");
+	for (int day = 1; day <= 6; ++day) Touch(prune / ("2026-01-0" + std::to_string(day) + "_10-00-00") / "frames.jsonl", 100);
+	fs::create_directories(prune / "keepme");
+	Touch(prune / "notes.txt", 10);
+	for (int day = 1; day <= 6; ++day) {
+		fs::last_write_time(prune / ("2026-01-0" + std::to_string(day) + "_10-00-00") / "frames.jsonl",
+		                    fs::file_time_type::clock::now() - std::chrono::hours(1));
+	}
+	Require(Profile::PruneRuns(prune, 3, 0) == 3, "the count cap removes the oldest runs");
+	Require(!fs::exists(prune / "2026-01-01_10-00-00") && !fs::exists(prune / "2026-01-03_10-00-00") &&
+	            fs::exists(prune / "2026-01-04_10-00-00") && fs::exists(prune / "2026-01-06_10-00-00"),
+	        "the newest runs stay");
+	Require(fs::exists(prune / "keepme") && fs::exists(prune / "notes.txt"), "pruning touches only run folders");
+	Require(Profile::PruneRuns(prune, UINT32_MAX, 250) == 1 && !fs::exists(prune / "2026-01-04_10-00-00"),
+	        "the size cap removes the oldest run first");
+	Touch(prune / "2026-01-02_10-00-00" / "frames.jsonl", 100);
+	Require(Profile::PruneRuns(prune, 1, 0) == 1 && fs::exists(prune / "2026-01-02_10-00-00") &&
+	            fs::exists(prune / "2026-01-06_10-00-00"),
+	        "a folder written to in the last minute is never removed");
+	Require(Profile::PruneRuns(prune, UINT32_MAX, 0) == 0, "no limit removes nothing");
+	fs::remove_all(prune);
+
+	const auto digest_dir = Scratch(base, "digest" );
+	Require(!digest.Write(digest_dir / "run"), "writing into a missing folder fails cleanly");
+	return g_failures;
+}
+
+int Run(const fs::path& base, const std::string& mode) {
+	const auto work = Scratch(base, mode);
+	fs::current_path(work);
+	if (mode == "default") {
+		SetEnvironment("KYTY_FRAME_PROFILE", "");
+		SetEnvironment("KYTY_FRAME_PROFILE_GPU_EVERY", "0");
+	} else if (mode == "off") {
+		SetEnvironment("KYTY_FRAME_PROFILE", "off");
+	} else {
+		SetEnvironment("KYTY_FRAME_PROFILE", (work / "chosen").string().c_str());
+		SetEnvironment("KYTY_FRAME_PROFILE_GPU_EVERY", "0");
+	}
+	Require(!Profile::On(), "the profile is off before it is configured");
+	Profile::NameThread("Thread_GpuExecute");
+	if (mode == "off") {
+		Require(!Profile::On(), "KYTY_FRAME_PROFILE=off keeps the profile off");
+		Require(!fs::exists(work / "_FrameProfile"), "KYTY_FRAME_PROFILE=off writes nothing");
+		return g_failures;
+	}
+	Require(Profile::On(), "the profile starts by itself in mode " + mode);
+	SyntheticFrames(12);
+	Profile::Stop();
+	if (mode == "default") {
+		std::vector<fs::path> runs;
+		for (const auto& entry: fs::directory_iterator(work / "_FrameProfile")) runs.push_back(entry.path());
+		Require(runs.size() == 1, "one run folder in _FrameProfile");
+		if (runs.size() == 1) CheckRun(runs.front(), 12);
+	} else {
+		CheckRun(work / "chosen", 12);
+		Require(!fs::exists(work / "_FrameProfile"), "an explicit folder does not create _FrameProfile");
+	}
+	return g_failures;
+}
+
+#ifndef _WIN32
+double CpuSeconds(clockid_t clock) {
+	timespec spec {};
+	clock_gettime(clock, &spec);
+	return static_cast<double>(spec.tv_sec) + static_cast<double>(spec.tv_nsec) / 1e9;
+}
+
+double WallSeconds() {
+	return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void Nested() {
+	const Scope a(Stage::PrepareBindings);
+	const Scope b(Stage::Tables);
+	const Scope c(Stage::DescriptorWrites);
+}
+
+int Bench(const fs::path& base) {
+	constexpr int Loops = 3'000'000;
+	const auto    work  = Scratch(base, "bench");
+	fs::current_path(work);
+
+	auto timed = [](auto&& body) {
+		const auto begin = WallSeconds();
+		body();
+		return (WallSeconds() - begin) * 1e9 / Loops;
+	};
+	const double off_scope = timed([] { for (int i = 0; i < Loops; ++i) Nested(); }) / 3.0;
+	const double off_count = timed([] { for (int i = 0; i < Loops; ++i) Profile::Count(Profile::Counter::Draws); });
+
+	SetEnvironment("KYTY_FRAME_PROFILE", "");
+	SetEnvironment("KYTY_FRAME_PROFILE_GPU_EVERY", "0");
+	Profile::NameThread("Thread_GpuExecute");
+	Require(Profile::On(), "the profile is on");
+	const double on_scope = timed([] { for (int i = 0; i < Loops; ++i) Nested(); }) / 3.0;
+	const double on_count = timed([] { for (int i = 0; i < Loops; ++i) Profile::Count(Profile::Counter::Draws); });
+	const double on_op    = timed([] {
+        for (int i = 0; i < Loops; ++i) {
+            const Profile::Operation op(Stage::Draw, Profile::OpKind::Draw);
+            Profile::NoteShader(7);
+        }
+    });
+
+	std::atomic<bool> stop {false};
+	std::vector<std::thread> helpers;
+	const char* names[] = {"Thread_Gpu", "Thread_GpuResolve", "Thread_GpuRecord", "Thread_GpuSubmitAhead", "Thread_GuestMirror",
+	                       "Thread_PipelineA", "Thread_PipelineB", "Thread_PipelineC", "Thread_PipelineD", "Thread_Other1",
+	                       "Thread_Other2", "Thread_Other3"};
+	for (const char* name: names) {
+		helpers.emplace_back([&stop, name] {
+			Profile::NameThread(name);
+			for (int i = 0; i < 200; ++i) Nested();
+			while (!stop.load(std::memory_order_relaxed)) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+		});
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+	const double idle_begin = CpuSeconds(CLOCK_PROCESS_CPUTIME_ID);
+	const double idle_wall  = WallSeconds();
+	std::this_thread::sleep_for(std::chrono::seconds(3));
+	const double idle_cpu_per_s = (CpuSeconds(CLOCK_PROCESS_CPUTIME_ID) - idle_begin) / (WallSeconds() - idle_wall);
+
+	constexpr int Frames = 1500;
+	std::vector<double> ends;
+	ends.reserve(Frames);
+	const double process_begin = CpuSeconds(CLOCK_PROCESS_CPUTIME_ID);
+	const double main_begin    = CpuSeconds(CLOCK_THREAD_CPUTIME_ID);
+	const double frames_wall   = WallSeconds();
+	for (int frame = 0; frame < Frames; ++frame) {
+		for (int i = 0; i < 40; ++i) Nested();
+		Profile::Count(Profile::Counter::Draws, 40);
+		const auto begin = WallSeconds();
+		Profile::EndFrame(-1);
+		ends.push_back((WallSeconds() - begin) * 1e6);
+		std::this_thread::sleep_for(std::chrono::milliseconds(3));
+	}
+	const double process_cpu = CpuSeconds(CLOCK_PROCESS_CPUTIME_ID) - process_begin;
+	const double main_cpu    = CpuSeconds(CLOCK_THREAD_CPUTIME_ID) - main_begin;
+	const double frames_span = WallSeconds() - frames_wall;
+	stop.store(true, std::memory_order_relaxed);
+	for (auto& helper: helpers) helper.join();
+	Profile::Stop();
+
+	std::ranges::sort(ends);
+	double mean = 0;
+	for (const double value: ends) mean += value;
+	mean /= static_cast<double>(ends.size());
+	const double writer_us = std::max(0.0, (process_cpu - main_cpu - idle_cpu_per_s * frames_span) / Frames * 1e6);
+
+	std::vector<fs::path> runs;
+	for (const auto& entry: fs::directory_iterator(work / "_FrameProfile")) runs.push_back(entry.path());
+	std::string text = Read(runs.front() / "frames.jsonl");
+	const double line_bytes = static_cast<double>(text.size()) / Frames;
+
+	Profile::Digest digest;
+	std::map<std::string, double> stacks;
+	for (int kind = 0; kind < 8; ++kind) {
+		for (int a = 0; a < 6; ++a) {
+			for (int b = 0; b < 6; ++b) stacks["kind" + std::to_string(kind) + ";a" + std::to_string(a) + ";b" + std::to_string(b)] = 0.1 + a + b;
+		}
+	}
+	for (int frame = 1; frame <= 20000; ++frame) {
+		Profile::FrameFacts facts;
+		facts.number  = static_cast<uint64_t>(frame);
+		facts.wall_ms = 16.0;
+		facts.stacks  = &stacks;
+		digest.Add(facts, false);
+	}
+	const double write_begin = WallSeconds();
+	digest.Write(Scratch(base, "bench-digest"));
+	const double write_ms = (WallSeconds() - write_begin) * 1e3;
+
+	std::printf("scope off %.2f ns, on %.2f ns (nested 3)\n", off_scope, on_scope);
+	std::printf("count off %.2f ns, on %.2f ns\n", off_count, on_count);
+	std::printf("operation on %.2f ns\n", on_op);
+	std::printf("EndFrame with %zu threads attached: mean %.2f us, p50 %.2f us, p99 %.2f us\n", sizeof(names) / sizeof(names[0]) + 1,
+	            mean, ends[ends.size() / 2], ends[ends.size() * 99 / 100]);
+	std::printf("writer thread: %.2f us of CPU per frame, %.3f ms of CPU per second idle\n", writer_us, idle_cpu_per_s * 1e3);
+	std::printf("frames.jsonl: %.0f bytes per frame\n", line_bytes);
+	std::printf("report files every 30 s: %.2f ms (%zu stacks, 20000 frames)\n", write_ms, stacks.size());
+	std::printf("frames paced at %.2f ms\n", frames_span / Frames * 1e3);
+	return g_failures;
+}
+#endif
+
+}
+
+int main(int argc, char** argv) {
+	if (argc != 3) {
+		std::fprintf(stderr, "usage: %s <scratch directory> unit|default|off|explicit\n", argv[0]);
+		return 2;
+	}
+	const fs::path base = fs::absolute(argv[1]);
+	fs::create_directories(base);
+	const std::string mode = argv[2];
+	#ifndef _WIN32
+	if (mode == "bench") {
+		const int result = Bench(base);
+		return result == 0 ? 0 : 1;
+	}
+#endif
+	const int         failed = mode == "unit" ? Unit(base) : Run(base, mode);
+	if (failed != 0) return 1;
+	std::printf("%s: ok %s\n", Name, mode.c_str());
+	return 0;
+}

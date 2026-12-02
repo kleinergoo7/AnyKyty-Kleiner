@@ -106,6 +106,8 @@ Numbers are taken with the default settings, warm caches (play the scene once, t
 
 **A change that cannot be switched while running** (shader compile forms, the command processor thread, thread placement): two sessions, same scene, with the flip telemetry. Give each run a new `APS5_VIDEOOUT_TELEMETRY_DIR` and the same `APS5_VIDEOOUT_FLIP_TIMING=FIRST:COUNT`, then `python3 tools/videoout_flip_compare.py base/videoout.jsonl change/videoout.jsonl --baseline-revision <sha> --candidate-revision <sha>` ([more](../user/ANYKYTY.md#contributing)).
 
+**Where the time goes**: every run profiles itself by default into `_FrameProfile/<date>_<time>/` of the working directory, with a `flame.svg` and a short `report.md` written by the emulator itself, no Python needed. [PROFILING.md](PROFILING.md) says how to read them, how to open the live window and how to attach a run to an issue. `KYTY_FRAME_PROFILE=0` turns it off.
+
 **Stutters**: `KYTY_SESSION_LOG=<file>` with the flip telemetry, then `python3 tools/kyty_pipeline_stalls.py videoout.jsonl <file> --top 10`.
 
 **Shader waits**: `python3 tools/stall-report.py <session directory>` classifies every `[kyty-gpl] stall` and `translate` of a session by the reason no prepared form served it: the `cause=` the build writes on the line, or one inferred from the manifests of the session. `--variants` ranks the fields of the variant key by the variants they make.
