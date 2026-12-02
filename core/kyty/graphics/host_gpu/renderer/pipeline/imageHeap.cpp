@@ -70,6 +70,7 @@ static_assert(IR::ImageHeapCapacity - 1u <= Slots::IndexMask);
 static_assert(std::has_single_bit(IR::ImageHeapCapacity));
 static_assert(std::has_single_bit(IR::MinImageHeapCapacity));
 static_assert(std::has_single_bit(IR::DefaultFallbackImageHeapCapacity));
+static_assert(Slots::HeapCapacity == IR::ImageTableEntryLimit);
 
 bool IsRecoverablePoolError(vk::Result result) noexcept {
 	return result == vk::Result::eErrorOutOfDeviceMemory || result == vk::Result::eErrorOutOfHostMemory ||
