@@ -4,11 +4,13 @@
 
 #include <fmt/format.h>
 #include <xbyak/xbyak.h>
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <new>
-#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -132,6 +134,248 @@ bool EquivalentValue(const ResourcePlan& program, Value left, Value right, Equiv
 	}
 	return true;
 }
+
+uint64_t MixPtrHash(uint64_t x) noexcept {
+	x ^= x >> 33u;
+	x *= 0xff51afd7ed558ccduLL;
+	x ^= x >> 33u;
+	x *= 0xc4ceb9fe1a85ec53uLL;
+	x ^= x >> 33u;
+	return x;
+}
+
+template <typename K, typename V>
+struct FlatPtrMap {
+	struct Entry {
+		const K* key = nullptr;
+		V        value {};
+	};
+
+	std::vector<Entry> entries;
+	size_t             active_cap = 0;
+	size_t             mask       = 0;
+	size_t             count      = 0;
+
+	void Reset(size_t expected) {
+		size_t       target  = 16u;
+		const size_t min_cap = expected > (SIZE_MAX >> 1u) ? SIZE_MAX : expected * 2u;
+		while (target < min_cap && (target << 1u) > target) {
+			target <<= 1u;
+		}
+		if (entries.size() < target) {
+			entries.resize(target);
+		}
+		std::fill_n(entries.data(), target, Entry {});
+		active_cap = target;
+		mask       = target - 1u;
+		count      = 0;
+	}
+
+	bool Emplace(const K* key, V value) {
+		if (active_cap == 0u || (count + 1u) * 2u > active_cap) {
+			const size_t       new_cap = active_cap == 0u ? 16u : (active_cap << 1u);
+			std::vector<Entry> next(new_cap);
+			const size_t       next_mask = new_cap - 1u;
+			for (size_t i = 0; i < active_cap; ++i) {
+				const auto& entry = entries[i];
+				if (entry.key == nullptr) {
+					continue;
+				}
+				size_t idx =
+				    static_cast<size_t>(MixPtrHash(reinterpret_cast<uintptr_t>(entry.key))) & next_mask;
+				while (next[idx].key != nullptr) {
+					idx = (idx + 1u) & next_mask;
+				}
+				next[idx] = entry;
+			}
+			entries    = std::move(next);
+			active_cap = new_cap;
+			mask       = next_mask;
+		}
+		size_t idx = static_cast<size_t>(MixPtrHash(reinterpret_cast<uintptr_t>(key))) & mask;
+		while (entries[idx].key != nullptr) {
+			if (entries[idx].key == key) {
+				return false;
+			}
+			idx = (idx + 1u) & mask;
+		}
+		entries[idx] = {key, value};
+		++count;
+		return true;
+	}
+
+	[[nodiscard]] const V* Find(const K* key) const noexcept {
+		if (key == nullptr || active_cap == 0u) {
+			return nullptr;
+		}
+		size_t idx = static_cast<size_t>(MixPtrHash(reinterpret_cast<uintptr_t>(key))) & mask;
+		while (entries[idx].key != nullptr) {
+			if (entries[idx].key == key) {
+				return &entries[idx].value;
+			}
+			idx = (idx + 1u) & mask;
+		}
+		return nullptr;
+	}
+};
+
+struct FlatU32Set {
+	std::vector<uint32_t> keys;
+	size_t                active_cap = 0;
+	size_t                mask       = 0;
+	size_t                count      = 0;
+
+	void Reset(size_t expected) {
+		size_t       target  = 16u;
+		const size_t min_cap = expected > (SIZE_MAX >> 1u) ? SIZE_MAX : expected * 2u;
+		while (target < min_cap && (target << 1u) > target) {
+			target <<= 1u;
+		}
+		if (keys.size() < target) {
+			keys.resize(target, UINT32_MAX);
+		}
+		std::fill_n(keys.data(), target, UINT32_MAX);
+		active_cap = target;
+		mask       = target - 1u;
+		count      = 0;
+	}
+
+	bool Insert(uint32_t key) {
+		if (active_cap == 0u || (count + 1u) * 2u > active_cap) {
+			const size_t          new_cap = active_cap == 0u ? 16u : (active_cap << 1u);
+			std::vector<uint32_t> next(new_cap, UINT32_MAX);
+			const size_t          next_mask = new_cap - 1u;
+			for (size_t i = 0; i < active_cap; ++i) {
+				const uint32_t k = keys[i];
+				if (k == UINT32_MAX) {
+					continue;
+				}
+				size_t idx = static_cast<size_t>(MixPtrHash(k)) & next_mask;
+				while (next[idx] != UINT32_MAX) {
+					idx = (idx + 1u) & next_mask;
+				}
+				next[idx] = k;
+			}
+			keys       = std::move(next);
+			active_cap = new_cap;
+			mask       = next_mask;
+		}
+		size_t idx = static_cast<size_t>(MixPtrHash(key)) & mask;
+		while (keys[idx] != UINT32_MAX) {
+			if (keys[idx] == key) {
+				return false;
+			}
+			idx = (idx + 1u) & mask;
+		}
+		keys[idx] = key;
+		++count;
+		return true;
+	}
+};
+
+struct InstMeta {
+	uint32_t id;
+	uint32_t position;
+};
+
+struct ValidateScratch {
+	struct DfsFrame {
+		uint32_t block_idx;
+		uint32_t next_succ;
+	};
+	struct TourFrame {
+		uint32_t node;
+		uint32_t next_child;
+	};
+
+	FlatPtrMap<Block, uint32_t>                 block_indices;
+	FlatU32Set                                  block_ids;
+	FlatPtrMap<Inst, InstMeta>                  instruction_map;
+	std::vector<const Inst*>                    id_to_inst;
+	std::vector<uint32_t>                       pred_stamp;
+	std::vector<uint32_t>                       succ_stamp;
+	std::vector<uint32_t>                       expected_stamp;
+	std::vector<uint32_t>                       phi_stamp;
+	uint32_t                                    block_gen = 0u;
+	uint32_t                                    phi_gen   = 0u;
+	std::vector<uint32_t>                       high_fanout_forward_uses;
+	std::vector<uint32_t>                       high_fanout_defs;
+	std::vector<std::pair<const Inst*, size_t>> seen_uses;
+	std::unordered_set<uint32_t>                indirect_values;
+	std::vector<uint32_t>                       rpo_order;
+	std::vector<uint8_t>                        visited;
+	std::vector<DfsFrame>                       dfs_stack;
+	std::vector<uint32_t>                       rpo_num;
+	std::vector<uint32_t>                       pred_offsets;
+	std::vector<uint32_t>                       pred_rpos;
+	std::vector<uint32_t>                       idom;
+	std::vector<uint32_t>                       first_child;
+	std::vector<uint32_t>                       next_sibling;
+	std::vector<uint32_t>                       block_dom_in;
+	std::vector<uint32_t>                       block_dom_out;
+	std::vector<TourFrame>                      tour_stack;
+
+	void ClearFanoutCounts() noexcept {
+		for (const uint32_t id: high_fanout_defs) {
+			high_fanout_forward_uses[id] = 0u;
+		}
+		high_fanout_defs.clear();
+	}
+};
+
+struct ValidateScratchPool {
+	static constexpr size_t NumSlots = 64u;
+
+	struct alignas(64) Slot {
+		std::atomic<ValidateScratch*> ptr {nullptr};
+	};
+
+	std::array<Slot, NumSlots> slots {};
+	std::atomic<uint32_t>      next_slot {0u};
+
+	~ValidateScratchPool() {
+		for (auto& slot: slots) {
+			delete slot.ptr.exchange(nullptr, std::memory_order_acq_rel);
+		}
+	}
+
+	ValidateScratch* Acquire(uint32_t& slot_hint) {
+		if (slot_hint == 0u) {
+			slot_hint = (next_slot.fetch_add(1u, std::memory_order_relaxed) & (NumSlots - 1u)) + 1u;
+		}
+		const size_t primary = static_cast<size_t>(slot_hint - 1u);
+		if (auto* scratch = slots[primary].ptr.exchange(nullptr, std::memory_order_acquire)) {
+			return scratch;
+		}
+		for (size_t offset = 1u; offset < NumSlots; ++offset) {
+			if (auto* scratch = slots[(primary + offset) & (NumSlots - 1u)].ptr.exchange(
+			        nullptr, std::memory_order_acquire)) {
+				return scratch;
+			}
+		}
+		return new ValidateScratch();
+	}
+
+	void Release(ValidateScratch* scratch, uint32_t slot_hint) noexcept {
+		if (scratch == nullptr) {
+			return;
+		}
+		const size_t     primary  = slot_hint == 0u ? 0u : static_cast<size_t>(slot_hint - 1u);
+		ValidateScratch* expected = nullptr;
+		if (slots[primary].ptr.compare_exchange_strong(expected, scratch, std::memory_order_release,
+		                                               std::memory_order_relaxed)) {
+			return;
+		}
+		for (size_t offset = 1u; offset < NumSlots; ++offset) {
+			expected = nullptr;
+			if (slots[(primary + offset) & (NumSlots - 1u)].ptr.compare_exchange_strong(
+			        expected, scratch, std::memory_order_release, std::memory_order_relaxed)) {
+				return;
+			}
+		}
+		delete scratch;
+	}
+};
 
 }
 
@@ -297,71 +541,146 @@ void ValidateProgram(const Program& program) {
 	if (program.blocks.size() != program.block_storage.size()) {
 		return Fail("value IR block storage is inconsistent");
 	}
-	std::unordered_map<const Block*, size_t>   block_indices;
-	std::unordered_set<uint32_t>               block_ids;
-	std::unordered_map<const Inst*, size_t>    instruction_positions;
-	for (size_t block_index = 0; block_index < program.blocks.size(); block_index++) {
+	const size_t block_count = program.blocks.size();
+	size_t       total_insts = 0u;
+	for (const auto* block: program.blocks) {
+		if (block != nullptr) {
+			total_insts += block->Instructions().size();
+		}
+	}
+
+	static ValidateScratchPool scratch_pool;
+	thread_local uint32_t      slot_hint   = 0u;
+	ValidateScratch*           scratch_ptr = scratch_pool.Acquire(slot_hint);
+	scratch_ptr->ClearFanoutCounts();
+	struct ScratchGuard {
+		ValidateScratchPool& pool;
+		ValidateScratch*     ptr;
+		uint32_t             slot;
+		bool                 trim;
+		~ScratchGuard() {
+			if (trim) {
+				delete ptr;
+			} else {
+				ptr->ClearFanoutCounts();
+				pool.Release(ptr, slot);
+			}
+		}
+	} scratch_guard {scratch_pool, scratch_ptr, slot_hint,
+	                 total_insts > 65536u || block_count > 8192u};
+	auto& scratch = *scratch_ptr;
+
+	auto& block_indices = scratch.block_indices;
+	block_indices.Reset(block_count);
+	auto& block_ids = scratch.block_ids;
+	block_ids.Reset(block_count);
+	auto& instruction_map = scratch.instruction_map;
+	instruction_map.Reset(total_insts);
+	auto& id_to_inst = scratch.id_to_inst;
+	id_to_inst.clear();
+	id_to_inst.reserve(total_insts);
+	for (size_t block_index = 0; block_index < block_count; block_index++) {
 		const auto* block = program.blocks[block_index];
 		if (block == nullptr || program.block_storage[block_index] == nullptr ||
 		    block != program.block_storage[block_index].get()) {
 			return Fail("value IR block pointer is inconsistent");
 		}
-		if (!block_indices.emplace(block, block_index).second) {
+		if (!block_indices.Emplace(block, static_cast<uint32_t>(block_index))) {
 			return Fail("value IR block pointer is duplicated");
 		}
 		if (block->id == UINT32_MAX) {
 			return Fail("value IR block uses the reserved exit id");
 		}
-		if (!block_ids.insert(block->id).second) {
+		if (!block_ids.Insert(block->id)) {
 			return Fail("value IR block id is duplicated");
 		}
-		size_t position = 0;
+		uint32_t position = 0;
 		for (const auto& inst: *block) {
-			if (!instruction_positions.emplace(&inst, position++).second) {
+			const uint32_t id = static_cast<uint32_t>(id_to_inst.size());
+			if (!instruction_map.Emplace(&inst, {id, position++})) {
 				return Fail("value IR instruction is duplicated");
 			}
+			id_to_inst.push_back(&inst);
 		}
 	}
-	if (!program.blocks.empty() && !program.blocks.front()->ImmPredecessors().empty()) {
+	if (block_count == 0u) {
+		return;
+	}
+	if (!program.blocks.front()->ImmPredecessors().empty()) {
 		return Fail("value IR entry block has a predecessor");
 	}
 
-	for (size_t block_index = 0; block_index < program.blocks.size(); block_index++) {
-		const auto*                      block = program.blocks[block_index];
-		std::unordered_set<const Block*> predecessors;
+	auto& pred_stamp     = scratch.pred_stamp;
+	auto& succ_stamp     = scratch.succ_stamp;
+	auto& expected_stamp = scratch.expected_stamp;
+	auto& phi_stamp      = scratch.phi_stamp;
+	if (pred_stamp.size() < block_count) {
+		pred_stamp.resize(block_count, 0u);
+		succ_stamp.resize(block_count, 0u);
+		expected_stamp.resize(block_count, 0u);
+		phi_stamp.resize(block_count, 0u);
+	}
+	auto& high_fanout_forward_uses = scratch.high_fanout_forward_uses;
+	auto& high_fanout_defs         = scratch.high_fanout_defs;
+	auto& indirect_values          = scratch.indirect_values;
+
+	for (size_t block_index = 0; block_index < block_count; block_index++) {
+		if (++scratch.block_gen == 0u) {
+			std::ranges::fill(pred_stamp, 0u);
+			std::ranges::fill(succ_stamp, 0u);
+			std::ranges::fill(expected_stamp, 0u);
+			scratch.block_gen = 1u;
+		}
+		const uint32_t block_gen  = scratch.block_gen;
+		const auto*    block      = program.blocks[block_index];
+		size_t         pred_count = 0;
 		for (const auto* predecessor: block->ImmPredecessors()) {
-			if (predecessor == nullptr || !block_indices.contains(predecessor)) {
+			const auto* pred_idx = block_indices.Find(predecessor);
+			if (predecessor == nullptr || pred_idx == nullptr) {
 				return Fail("value IR block has a foreign predecessor");
 			}
-			if (!predecessors.insert(predecessor).second) {
+			if (pred_stamp[*pred_idx] == block_gen) {
 				return Fail("value IR block predecessor is duplicated");
 			}
+			pred_stamp[*pred_idx] = block_gen;
+			++pred_count;
 			if (std::ranges::find(predecessor->ImmSuccessors(), block) ==
 			    predecessor->ImmSuccessors().end()) {
 				return Fail("value IR predecessor edge is not reciprocal");
 			}
 		}
 
-		std::unordered_set<const Block*> successors;
+		size_t succ_count = 0;
 		for (const auto* successor: block->ImmSuccessors()) {
-			if (successor == nullptr || !block_indices.contains(successor)) {
+			const auto* succ_idx = block_indices.Find(successor);
+			if (successor == nullptr || succ_idx == nullptr) {
 				return Fail("value IR block has a foreign successor");
 			}
-			if (!successors.insert(successor).second) {
+			if (succ_stamp[*succ_idx] == block_gen) {
 				return Fail("value IR block successor is duplicated");
 			}
+			succ_stamp[*succ_idx] = block_gen;
+			++succ_count;
 			if (std::ranges::find(successor->ImmPredecessors(), block) ==
 			    successor->ImmPredecessors().end()) {
 				return Fail("value IR successor edge is not reciprocal");
 			}
 		}
 
-		std::unordered_set<const Block*> expected_successors;
-		const auto                       add_target = [&](const Block* target) {
-			if (!block_indices.contains(target)) {
+		size_t     expected_count        = 0;
+		bool       expected_matches_succ = true;
+		const auto add_target            = [&](const Block* target) {
+			const auto* target_idx = block_indices.Find(target);
+			if (target_idx == nullptr) {
 				return false;
 			}
-			expected_successors.insert(target);
+			if (expected_stamp[*target_idx] != block_gen) {
+				expected_stamp[*target_idx] = block_gen;
+				++expected_count;
+				if (succ_stamp[*target_idx] != block_gen) {
+					expected_matches_succ = false;
+				}
+			}
 			return true;
 		};
 		const auto& terminator             = block->terminator;
@@ -370,7 +689,7 @@ void ValidateProgram(const Program& program) {
 				return false;
 			}
 			const auto* definition = value.TryInstruction();
-			return definition == nullptr || instruction_positions.contains(definition);
+			return definition == nullptr || instruction_map.Find(definition) != nullptr;
 		};
 		switch (terminator.kind) {
 			case CFG::TerminatorKind::Branch:
@@ -390,9 +709,12 @@ void ValidateProgram(const Program& program) {
 				if (!validate_control_value(block->indirect_target, Type::U32)) {
 					return Fail("value IR indirect branch selector is invalid");
 				}
-				std::unordered_set<uint32_t> values;
+				indirect_values.clear();
+				if (indirect_values.bucket_count() < terminator.cases.size()) {
+					indirect_values.reserve(terminator.cases.size());
+				}
 				for (const auto& branch: terminator.cases) {
-					if (!values.insert(branch.value).second) {
+					if (!indirect_values.insert(branch.value).second) {
 						return Fail("value IR indirect selector value is duplicated");
 					}
 					if (!add_target(branch.target)) {
@@ -405,12 +727,12 @@ void ValidateProgram(const Program& program) {
 			case CFG::TerminatorKind::Unsupported: break;
 		}
 		if ((terminator.merge_block != nullptr &&
-		     !block_indices.contains(terminator.merge_block)) ||
+		     block_indices.Find(terminator.merge_block) == nullptr) ||
 		    (terminator.continue_block != nullptr &&
-		     !block_indices.contains(terminator.continue_block))) {
+		     block_indices.Find(terminator.continue_block) == nullptr)) {
 			return Fail("value IR structured control target is missing");
 		}
-		if (successors != expected_successors) {
+		if (!expected_matches_succ || expected_count != succ_count) {
 			return Fail("value IR terminator and successor graph disagree");
 		}
 
@@ -429,21 +751,27 @@ void ValidateProgram(const Program& program) {
 				if (inst.NumArgs() == 0) {
 					return Fail("value IR Phi has no incoming values");
 				}
-				std::unordered_set<const Block*> incoming_blocks;
+				if (++scratch.phi_gen == 0u) {
+					std::ranges::fill(phi_stamp, 0u);
+					scratch.phi_gen = 1u;
+				}
+				const uint32_t phi_gen = scratch.phi_gen;
 				for (size_t arg_index = 0; arg_index < inst.NumArgs(); arg_index++) {
 					const auto* predecessor = inst.PhiBlock(arg_index);
-					if (predecessor == nullptr || !block_indices.contains(predecessor) ||
-					    !predecessors.contains(predecessor)) {
+					const auto* pred_idx    = block_indices.Find(predecessor);
+					if (predecessor == nullptr || pred_idx == nullptr ||
+					    pred_stamp[*pred_idx] != block_gen) {
 						return Fail("value IR Phi has a foreign or non-predecessor parent");
 					}
-					if (!incoming_blocks.insert(predecessor).second) {
+					if (phi_stamp[*pred_idx] == phi_gen) {
 						return Fail("value IR Phi parent is duplicated");
 					}
+					phi_stamp[*pred_idx] = phi_gen;
 					if (inst.Arg(arg_index).GetType() != inst.GetType()) {
 						return Fail("value IR Phi incoming type does not match its result");
 					}
 				}
-				if (incoming_blocks != predecessors) {
+				if (inst.NumArgs() != pred_count) {
 					return Fail("value IR Phi does not cover every predecessor");
 				}
 			} else {
@@ -625,106 +953,267 @@ void ValidateProgram(const Program& program) {
 					                        TypeName(arg.GetType()),
 					                        TypeName(ArgTypeOf(inst.GetOpcode(), arg_index))));
 				}
-				if (const auto* definition = arg.TryInstruction();
-				    definition != nullptr && !instruction_positions.contains(definition)) {
-					return Fail("value IR argument has a foreign definition");
-				}
 				if (const auto* definition = arg.TryInstruction(); definition != nullptr) {
+					const auto* def_meta = instruction_map.Find(definition);
+					if (def_meta == nullptr) {
+						return Fail("value IR argument has a foreign definition");
+					}
 					const auto& uses = definition->Uses();
-					const auto  use  = std::ranges::find_if(uses, [&](const Use& candidate) {
-						return candidate.user == &inst && candidate.operand == arg_index;
-					});
-					if (use == uses.end()) {
-						return Fail(fmt::format("{} argument {} is absent from {} reverse uses",
-						                        ValueOpcodeName(inst.GetOpcode()), arg_index,
-						                        ValueOpcodeName(definition->GetOpcode())));
+					if (uses.size() <= 16u) {
+						const auto use = std::ranges::find_if(uses, [&](const Use& candidate) {
+							return candidate.user == &inst && candidate.operand == arg_index;
+						});
+						if (use == uses.end()) {
+							return Fail(fmt::format("{} argument {} is absent from {} reverse uses",
+							                        ValueOpcodeName(inst.GetOpcode()), arg_index,
+							                        ValueOpcodeName(definition->GetOpcode())));
+						}
+					} else {
+						if (high_fanout_forward_uses.size() < id_to_inst.size()) {
+							high_fanout_forward_uses.resize(id_to_inst.size(), 0u);
+						}
+						if (high_fanout_forward_uses[def_meta->id]++ == 0u) {
+							high_fanout_defs.push_back(def_meta->id);
+						}
 					}
 				}
 			}
 		}
 	}
 
-	if (program.blocks.empty()) {
-		return;
+	if (!high_fanout_defs.empty()) {
+		auto& seen_uses = scratch.seen_uses;
+		for (const uint32_t def_id: high_fanout_defs) {
+			const auto* def = id_to_inst[def_id];
+			seen_uses.clear();
+			seen_uses.reserve(def->Uses().size());
+			for (const auto& u: def->Uses()) {
+				if (u.user != nullptr && instruction_map.Find(u.user) != nullptr &&
+				    u.operand < u.user->NumArgs() &&
+				    u.user->Arg(u.operand).TryInstruction() == def) {
+					seen_uses.emplace_back(u.user, u.operand);
+				}
+			}
+			std::ranges::sort(seen_uses);
+			const auto unique_range = std::ranges::unique(seen_uses);
+			seen_uses.erase(unique_range.begin(), unique_range.end());
+			if (seen_uses.size() != high_fanout_forward_uses[def_id]) {
+				for (const auto* scan_block: program.blocks) {
+					for (const auto& scan_inst: *scan_block) {
+						for (size_t arg_index = 0; arg_index < scan_inst.NumArgs(); arg_index++) {
+							if (scan_inst.Arg(arg_index).TryInstruction() == def &&
+							    !std::ranges::binary_search(
+							        seen_uses, std::pair<const Inst*, size_t> {&scan_inst, arg_index})) {
+								return Fail(fmt::format("{} argument {} is absent from {} reverse uses",
+								                        ValueOpcodeName(scan_inst.GetOpcode()), arg_index,
+								                        ValueOpcodeName(def->GetOpcode())));
+							}
+						}
+					}
+				}
+			}
+		}
+		scratch.ClearFanoutCounts();
 	}
 
-	std::vector<bool>   reachable(program.blocks.size(), false);
-	std::vector<size_t> pending {0u};
-	while (!pending.empty()) {
-		const auto block_index = pending.back();
-		pending.pop_back();
-		if (reachable[block_index]) {
-			continue;
+	auto& rpo_order = scratch.rpo_order;
+	rpo_order.clear();
+	rpo_order.reserve(block_count);
+	{
+		auto& visited = scratch.visited;
+		if (visited.size() < block_count) {
+			visited.resize(block_count, 0u);
 		}
-		reachable[block_index] = true;
-		for (const auto* successor: program.blocks[block_index]->ImmSuccessors()) {
-			pending.push_back(block_indices.at(successor));
+		std::fill_n(visited.data(), block_count, uint8_t {0u});
+		auto& stack = scratch.dfs_stack;
+		stack.clear();
+		stack.reserve(block_count);
+		visited[0] = 1u;
+		stack.push_back({0u, 0u});
+		while (!stack.empty()) {
+			auto&      frame = stack.back();
+			const auto succs = program.blocks[frame.block_idx]->ImmSuccessors();
+			if (frame.next_succ < succs.size()) {
+				const uint32_t succ_idx = *block_indices.Find(succs[frame.next_succ++]);
+				if (visited[succ_idx] == 0u) {
+					visited[succ_idx] = 1u;
+					stack.push_back({succ_idx, 0u});
+				}
+			} else {
+				rpo_order.push_back(frame.block_idx);
+				stack.pop_back();
+			}
 		}
+		std::ranges::reverse(rpo_order);
 	}
-	if (!std::ranges::all_of(reachable, [](bool value) { return value; })) {
+	if (rpo_order.size() != block_count) {
 		return Fail("value IR contains an unreachable block");
 	}
 
-	std::vector<std::vector<bool>> dominators(program.blocks.size(),
-	                                          std::vector<bool>(program.blocks.size(), true));
-	dominators.front().assign(program.blocks.size(), false);
-	dominators.front().front() = true;
-	bool changed               = true;
+	constexpr uint32_t InvalidIdx = UINT32_MAX;
+	auto&              rpo_num    = scratch.rpo_num;
+	if (rpo_num.size() < block_count) {
+		rpo_num.resize(block_count);
+	}
+	for (size_t r = 0; r < block_count; r++) {
+		rpo_num[rpo_order[r]] = static_cast<uint32_t>(r);
+	}
+
+	auto& pred_offsets = scratch.pred_offsets;
+	if (pred_offsets.size() < block_count + 1u) {
+		pred_offsets.resize(block_count + 1u);
+	}
+	size_t total_preds = 0u;
+	for (size_t r = 0; r < block_count; r++) {
+		pred_offsets[r] = static_cast<uint32_t>(total_preds);
+		total_preds += program.blocks[rpo_order[r]]->ImmPredecessors().size();
+	}
+	pred_offsets[block_count] = static_cast<uint32_t>(total_preds);
+	auto& pred_rpos           = scratch.pred_rpos;
+	pred_rpos.clear();
+	pred_rpos.reserve(total_preds);
+	for (size_t r = 0; r < block_count; r++) {
+		for (const auto* pred: program.blocks[rpo_order[r]]->ImmPredecessors()) {
+			pred_rpos.push_back(rpo_num[*block_indices.Find(pred)]);
+		}
+	}
+
+	auto& idom = scratch.idom;
+	if (idom.size() < block_count) {
+		idom.resize(block_count, InvalidIdx);
+	}
+	std::fill_n(idom.data(), block_count, InvalidIdx);
+	idom[0]              = 0u;
+	const auto intersect = [&](uint32_t b1, uint32_t b2) {
+		while (b1 != b2) {
+			while (b1 > b2) {
+				b1 = idom[b1];
+			}
+			while (b2 > b1) {
+				b2 = idom[b2];
+			}
+		}
+		return b1;
+	};
+	bool changed = true;
 	while (changed) {
 		changed = false;
-		for (size_t block_index = 1; block_index < program.blocks.size(); block_index++) {
-			std::vector<bool> next(program.blocks.size(), true);
-			for (const auto* predecessor: program.blocks[block_index]->ImmPredecessors()) {
-				const auto predecessor_index = block_indices.at(predecessor);
-				for (size_t candidate = 0; candidate < next.size(); candidate++) {
-					next[candidate] = next[candidate] && dominators[predecessor_index][candidate];
+		for (size_t r = 1; r < block_count; r++) {
+			const uint32_t begin    = pred_offsets[r];
+			const uint32_t end      = pred_offsets[r + 1u];
+			uint32_t       new_idom = InvalidIdx;
+			for (uint32_t pi = begin; pi < end; ++pi) {
+				const uint32_t p = pred_rpos[pi];
+				if (idom[p] == InvalidIdx) {
+					continue;
 				}
+				new_idom = new_idom == InvalidIdx ? p : intersect(p, new_idom);
 			}
-			next[block_index] = true;
-			if (next != dominators[block_index]) {
-				dominators[block_index] = std::move(next);
-				changed                 = true;
+			if (new_idom != idom[r]) {
+				idom[r] = new_idom;
+				changed = true;
 			}
 		}
 	}
 
-	const auto dominates = [&](const Block* definition, const Block* use) {
-		return dominators[block_indices.at(use)][block_indices.at(definition)];
+	auto& first_child  = scratch.first_child;
+	auto& next_sibling = scratch.next_sibling;
+	if (first_child.size() < block_count) {
+		first_child.resize(block_count, InvalidIdx);
+		next_sibling.resize(block_count, InvalidIdx);
+	}
+	std::fill_n(first_child.data(), block_count, InvalidIdx);
+	for (size_t r = 1; r < block_count; r++) {
+		const uint32_t p = idom[r];
+		next_sibling[r]  = first_child[p];
+		first_child[p]   = static_cast<uint32_t>(r);
+	}
+
+	auto& block_dom_in  = scratch.block_dom_in;
+	auto& block_dom_out = scratch.block_dom_out;
+	if (block_dom_in.size() < block_count) {
+		block_dom_in.resize(block_count, 0u);
+		block_dom_out.resize(block_count, 0u);
+	}
+	{
+		auto& stack = scratch.tour_stack;
+		stack.clear();
+		stack.reserve(block_count);
+		uint32_t timer                 = 0u;
+		block_dom_in[rpo_order[0]]     = timer++;
+		stack.push_back({0u, first_child[0]});
+		while (!stack.empty()) {
+			auto& frame = stack.back();
+			if (frame.next_child != InvalidIdx) {
+				const uint32_t child           = frame.next_child;
+				frame.next_child               = next_sibling[child];
+				block_dom_in[rpo_order[child]] = timer++;
+				stack.push_back({child, first_child[child]});
+			} else {
+				block_dom_out[rpo_order[frame.node]] = timer;
+				stack.pop_back();
+			}
+		}
+	}
+
+	const auto dominates_idx = [&](uint32_t def_idx, uint32_t use_idx) {
+		return block_dom_in[def_idx] <= block_dom_in[use_idx] &&
+		       block_dom_in[use_idx] < block_dom_out[def_idx];
 	};
-	const auto control_dominates = [&](Value value, const Block* use) {
+	const auto control_dominates = [&](Value value, const Block* use_block, uint32_t use_idx) {
 		const auto* definition = value.TryInstruction();
-		return definition == nullptr || definition->Parent() == use ||
-		       dominates(definition->Parent(), use);
+		if (definition == nullptr || definition->Parent() == use_block) {
+			return true;
+		}
+		const auto* def_idx = block_indices.Find(definition->Parent());
+		return def_idx != nullptr && dominates_idx(*def_idx, use_idx);
 	};
 
-	for (size_t block_index = 0; block_index < program.blocks.size(); block_index++) {
-		const auto* block = program.blocks[block_index];
+	const Block* last_parent     = nullptr;
+	uint32_t     last_parent_idx = 0u;
+	const auto   parent_idx_of   = [&](const Block* parent) {
+		if (parent == last_parent) {
+			return last_parent_idx;
+		}
+		last_parent_idx = *block_indices.Find(parent);
+		last_parent     = parent;
+		return last_parent_idx;
+	};
+
+	for (size_t block_index = 0; block_index < block_count; block_index++) {
+		const uint32_t use_idx  = static_cast<uint32_t>(block_index);
+		const auto*    block    = program.blocks[block_index];
+		uint32_t       inst_pos = 0u;
 		for (const auto& inst: *block) {
+			const bool is_phi = inst.GetOpcode() == ValueOpcode::Phi;
 			for (size_t arg_index = 0; arg_index < inst.NumArgs(); arg_index++) {
 				const auto* definition = inst.Arg(arg_index).TryInstruction();
 				if (definition == nullptr) {
 					continue;
 				}
-				if (inst.GetOpcode() == ValueOpcode::Phi) {
+				const auto* def_parent = definition->Parent();
+				if (is_phi) {
 					const auto* predecessor = inst.PhiBlock(arg_index);
-					if (definition->Parent() != predecessor &&
-					    !dominates(definition->Parent(), predecessor)) {
+					if (def_parent != predecessor &&
+					    !dominates_idx(parent_idx_of(def_parent),
+					                   *block_indices.Find(predecessor))) {
 						return Fail("value IR Phi incoming definition does not dominate its edge");
 					}
-				} else if (definition->Parent() == block) {
-					if (instruction_positions.at(definition) >= instruction_positions.at(&inst)) {
+				} else if (def_parent == block) {
+					if (instruction_map.Find(definition)->position >= inst_pos) {
 						return Fail("value IR instruction uses a same-block definition before it");
 					}
-				} else if (!dominates(definition->Parent(), block)) {
+				} else if (!dominates_idx(parent_idx_of(def_parent), use_idx)) {
 					return Fail("value IR instruction definition does not dominate its use");
 				}
 			}
+			++inst_pos;
 		}
-		const auto& info = *program.blocks[block_index];
-		if (!info.condition.IsEmpty() && !control_dominates(info.condition, block)) {
+		const auto& info = *block;
+		if (!info.condition.IsEmpty() && !control_dominates(info.condition, block, use_idx)) {
 			return Fail("value IR branch condition definition does not dominate its use");
 		}
-		if (!info.indirect_target.IsEmpty() && !control_dominates(info.indirect_target, block)) {
+		if (!info.indirect_target.IsEmpty() && !control_dominates(info.indirect_target, block, use_idx)) {
 			return Fail("value IR indirect selector definition does not dominate its use");
 		}
 	}
