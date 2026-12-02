@@ -48,8 +48,6 @@ bool EnvironmentSwitch(const char* name) {
 	return value == nullptr || std::string_view(value) != "0";
 }
 
-std::atomic_bool g_dynamic_depth_clip = false;
-
 uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                 std::chrono::steady_clock::now() - started)
@@ -61,14 +59,6 @@ uint64_t Elapsed(std::chrono::steady_clock::time_point started) {
 bool PipelineLibrariesWanted() {
 	static const bool wanted = EnvironmentSwitch("KYTY_PIPELINE_LIBRARIES");
 	return wanted;
-}
-
-void SetDynamicDepthClip(bool dynamic) {
-	g_dynamic_depth_clip.store(dynamic, std::memory_order_relaxed);
-}
-
-bool DynamicDepthClip() {
-	return g_dynamic_depth_clip.load(std::memory_order_relaxed);
 }
 
 const char*& PipelineRouteNote() {
@@ -576,12 +566,16 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 		return compile;
 	}
 	BuiltGraphicsPipelineLibrary released;
+	const bool                   vram_pressure = m_graphics.CanReportMemoryUsage() && [&] {
+		const auto local = m_graphics.GetLocalMemoryUsage();
+		return local.target != 0 && local.usage > local.target;
+	}();
 	{
 		std::lock_guard lock(m_mutex);
 		if (!library->recorded || library->kept || library->linked) {
 			return true;
 		}
-		if (m_recorded_kept < RecordedKept) {
+		if (!vram_pressure && m_recorded_kept < RecordedKept) {
 			library->kept = true;
 			m_recorded_kept++;
 			return true;

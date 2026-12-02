@@ -66,6 +66,23 @@ constexpr size_t TableElementBudget = 16 * MaxTableElements;
 constexpr size_t TableStateBudgetBytes     = size_t {4} << 30u;
 constexpr size_t PersistentDescriptorBytes = 40;
 
+size_t TableStateBudget(const TextureCache& texture_cache) noexcept {
+	const uint64_t target = texture_cache.MemoryBudget();
+	if (target == 0) {
+		return TableStateBudgetBytes;
+	}
+	return std::min<size_t>(TableStateBudgetBytes,
+	                        std::max<size_t>(size_t {256} << 20u, static_cast<size_t>(target / 4u)));
+}
+
+bool LocalMemoryOverTarget(const GraphicContext& graphics) {
+	if (!graphics.CanReportMemoryUsage()) {
+		return false;
+	}
+	const auto local = graphics.GetLocalMemoryUsage();
+	return local.target != 0 && local.usage > local.target;
+}
+
 constexpr auto TableOversized = [](const auto& table) {
 	return table.elements.size() > (table.element_limit != 0u ? size_t {table.element_limit} : MaxTableElements);
 };
@@ -1480,7 +1497,8 @@ size_t RenderExecutor::TrimTableBindings() {
 		bytes += TableStateBytes(state);
 	}
 	m_table_state_bytes = bytes;
-	constexpr size_t RingTrimTarget = TableStateBudgetBytes * 3 / 4;
+	const size_t budget         = TableStateBudget(m_context.GetTextureCache());
+	const size_t RingTrimTarget = budget * 3 / 4;
 	if (bytes <= RingTrimTarget) {
 		return slots;
 	}
@@ -1554,19 +1572,19 @@ size_t RenderExecutor::TrimTableBindings() {
 		}
 	};
 	trim_rings(false, 1u, RingTrimTarget);
-	constexpr size_t IdleExcessTarget = TableStateBudgetBytes * 7 / 8;
+	const size_t IdleExcessTarget = budget * 7 / 8;
 	if (bytes > IdleExcessTarget) {
 		trim_rings(true, 8u, IdleExcessTarget, 256u);
 	}
-	constexpr size_t RecentTrimTarget = TableStateBudgetBytes * 15 / 16;
+	const size_t RecentTrimTarget = budget * 15 / 16;
 	if (bytes > RecentTrimTarget) {
 		trim_rings(true, 8u, RecentTrimTarget);
 	}
-	if (bytes > TableStateBudgetBytes) {
-		trim_rings(true, 4u, TableStateBudgetBytes);
+	if (bytes > budget) {
+		trim_rings(true, 4u, budget);
 	}
 	m_table_state_bytes = bytes;
-	if (bytes <= TableStateBudgetBytes) {
+	if (bytes <= budget) {
 		return slots;
 	}
 	for (auto& [recent, order, program]: candidates) {
@@ -1576,7 +1594,7 @@ size_t RenderExecutor::TrimTableBindings() {
 	}
 	std::ranges::sort(candidates);
 	for (const auto& [recent, stamp, program]: candidates) {
-		if (bytes <= TableStateBudgetBytes) {
+		if (bytes <= budget) {
 			break;
 		}
 		const auto found = m_table_states.find(program);
@@ -1641,7 +1659,8 @@ void RenderExecutor::LogTableSummary(size_t binding_slots) {
 	    m_table_resolutions.Capacity(), cache.lookups, cache.hits, cache.created, cache.recreated, cache.evicted,
 	    cache.overflowed, MaxTableElements, cache.trimmed, cache.generations, m_table_resolutions.Size(),
 	    m_table_resolutions.KnownKeys(), m_table_element_count, m_table_states.size(), binding_slots,
-	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u), TableStateBudgetBytes >> 20u,
+	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u),
+	    TableStateBudget(m_context.GetTextureCache()) >> 20u,
 	    taken.retired_bindings, taken.rebinds, taken.elements, taken.candidates, taken.full_scans,
 	    taken.ring_reused_inflight, taken.ring_patched, taken.ring_log_expired,
 	    taken.ring_cold_alloc, taken.ring_evicted, taken.ring_transient, taken.copy_descriptors, max_ring,
@@ -1876,7 +1895,7 @@ static bool TableTextureStale(const TextureBinding& texture, const Image* image)
 		return false;
 	}
 	if (image == nullptr || (!image->registered && !image->info.data.Empty()) ||
-	    image->binding.needs_rebind) {
+	    image->binding.needs_rebind || (image->is_depth_copy && !image->depth_copy_source)) {
 		return true;
 	}
 	return !image->info.IsDepth() && !image->is_stencil_copy &&
@@ -1904,7 +1923,7 @@ static bool ReadsStencilPlane(const Image& image, const TextureCache::ImageDesc&
 }
 
 static bool TableWatchDepthUnsafe(const Image& image, const TextureBinding& texture) {
-	return image.is_depth_copy || image.is_stencil_copy || static_cast<bool>(image.depth_id) ||
+	return image.is_stencil_copy || static_cast<bool>(image.depth_id) ||
 	       (image.info.IsDepth() && ReadsStencilPlane(image, texture.desc));
 }
 
@@ -3299,7 +3318,7 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 			if (!element.volatile_dcc || !element.view.valid) return false;
 			const auto& ref   = state.pinned[slot];
 			const auto* image = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
-			if (image != nullptr && image->is_depth_copy) return false;
+			if (image != nullptr && image->is_depth_copy && !texture_cache.DepthCopyCurrent(*image)) return false;
 			return texture_cache.ColorClearSettled(element.texture.desc, element.clear_memo);
 		};
 		if (!state.always_settled.empty() &&
@@ -3371,7 +3390,8 @@ void RenderExecutor::PrepareRuntimeTables(const ShaderRecompiler::IR::CompiledSh
 			auto&       element = *state.elements[slot];
 			const auto& ref     = state.pinned[slot];
 			const auto* image   = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
-			if (element.volatile_dcc && element.view.valid && image != nullptr && !image->is_depth_copy &&
+			if (element.volatile_dcc && element.view.valid && image != nullptr &&
+			    (!image->is_depth_copy || texture_cache.DepthCopyCurrent(*image)) &&
 			    element.texture.image_id == ref.id &&
 			    texture_cache.ColorClearApplied(ref.id, element.texture.desc)) {
 				return false;
@@ -3466,12 +3486,13 @@ vk::DescriptorSet RenderExecutor::CommitRuntimeTables(PreparedBindings& prepared
 			}
 			state.pinned[slot] = ref;
 		}
-		const auto* image     = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
-		const bool  always    = element.volatile_dcc || (image != nullptr && (image->is_depth_copy || !element.view.valid));
+		const auto* image = ref.id ? ref.Get(texture_cache.m_slot_images) : nullptr;
+		const bool  depth_copy_stale = image != nullptr && image->is_depth_copy && !texture_cache.DepthCopyCurrent(*image);
+		const bool  always = element.volatile_dcc || (image != nullptr && (depth_copy_stale || !element.view.valid));
 		const bool  unchecked = !element.permanent && !element.backing_checkable;
 		auto&       flags     = state.flags[slot];
 		const bool  settled_still = !renewed && always && element.volatile_dcc && element.view.valid &&
-		                           (image == nullptr || !image->is_depth_copy) &&
+		                           !depth_copy_stale &&
 		                           (flags & RuntimeTableState::AlwaysSettled) != 0 && !state.settled_dirty &&
 		                           element.clear_memo != 0 && element.clear_memo == state.settled_clear_epoch &&
 		                           texture_cache.ColorClearEpoch() == state.settled_clear_epoch &&
@@ -3672,7 +3693,7 @@ void RenderExecutor::ReleaseTableBindingState(TableBindingState& state) {
 
 void RenderExecutor::RetireIdleTableStates() {
 	const auto frame    = CurrentFrame();
-	const bool pressure = m_context.GetTextureCache().Collecting();
+	const bool pressure = m_context.GetTextureCache().Collecting() || LocalMemoryOverTarget(m_context.GetGraphics());
 	const auto idle     = pressure ? uint64_t {1} : IdleTableFrames;
 	if (frame <= idle) return;
 	m_runtime_stats.pressure_trims += pressure ? 1u : 0u;
@@ -3753,7 +3774,8 @@ void RenderExecutor::LogRuntimeTableSummary() {
 	    static_cast<double>(m_runtime_state_descriptors * PersistentDescriptorBytes) / static_cast<double>(1u << 20u),
 	    per_frame(taken.fixed_prepared), per_frame(taken.fixed_reused), per_frame(taken.fixed_prepared - taken.fixed_reused),
 	    per_frame(taken.fixed_created), per_frame(taken.fixed_retired), m_table_states.size(),
-	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u), TableStateBudgetBytes >> 20u, taken.copied,
+	    static_cast<double>(m_table_state_bytes) / static_cast<double>(1u << 20u),
+	    TableStateBudget(m_context.GetTextureCache()) >> 20u, taken.copied,
 	    taken.idle_retired, taken.pressure_trims, per_frame(taken.image_barriers), per_frame(taken.table_barriers),
 	    static_cast<double>(m_table_element_count * (sizeof(TableElementResolution) + 64u)) / static_cast<double>(1u << 20u),
 	    m_table_element_count, static_cast<double>(runtime_bytes) / static_cast<double>(1u << 20u)));
@@ -4940,10 +4962,11 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
                                                                                vk::DescriptorSetLayout layout,
                                                                                uint64_t signature, uint64_t placement,
                                                                                TableBindingState::RingOutcome* outcome) {
-	const auto ring_limits = [](size_t bytes) noexcept -> std::pair<size_t, size_t> {
-		if (bytes < TableStateBudgetBytes * 3 / 4) return {size_t {512}, size_t {96}};
-		if (bytes < TableStateBudgetBytes * 7 / 8) return {size_t {384}, size_t {64}};
-		if (bytes < TableStateBudgetBytes * 15 / 16) return {size_t {256}, size_t {48}};
+	const size_t budget      = TableStateBudget(m_context.GetTextureCache());
+	const auto   ring_limits = [budget](size_t bytes) noexcept -> std::pair<size_t, size_t> {
+		if (bytes < budget * 3 / 4) return {size_t {512}, size_t {96}};
+		if (bytes < budget * 7 / 8) return {size_t {384}, size_t {64}};
+		if (bytes < budget * 15 / 16) return {size_t {256}, size_t {48}};
 		return {size_t {128}, size_t {24}};
 	};
 	auto [ring_limit, placement_limit] = ring_limits(m_table_state_bytes);
@@ -5014,14 +5037,14 @@ RenderExecutor::TableBindingState::RingSet* RenderExecutor::AcquireTableRingSet(
 	};
 	const uint64_t layout_descriptors = heap.LayoutDescriptors(layout);
 	const size_t   needed_bytes       = layout_descriptors * PersistentDescriptorBytes;
-	if (m_table_state_bytes + needed_bytes >= TableStateBudgetBytes * 15 / 16 &&
+	if (m_table_state_bytes + needed_bytes >= budget * 15 / 16 &&
 	    ((state.ring.size() < ring_limit && placement_count < placement_limit) || placement_count == 0u)) {
 		ReclaimIdleRingBytes(&state, signature, placement, needed_bytes);
 		const auto updated = ring_limits(m_table_state_bytes);
 		ring_limit         = updated.first;
 		placement_limit    = updated.second;
 	}
-	if (m_table_state_bytes + needed_bytes < TableStateBudgetBytes * 15 / 16 &&
+	if (m_table_state_bytes + needed_bytes < budget * 15 / 16 &&
 	    ((state.ring.size() < ring_limit && placement_count < placement_limit) || placement_count == 0u)) {
 		const auto set = commit_with_reclaim(layout_descriptors);
 		if (!set) {
@@ -5527,7 +5550,8 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 					}
 					continue;
 				}
-				const auto* image = texture.TableImage().Get(texture_cache.m_slot_images);
+				const auto*    image         = texture.TableImage().Get(texture_cache.m_slot_images);
+				const uint32_t image_version = texture_cache.ImageVersion(texture.image_id);
 				if (image != nullptr && !image->binding.needs_rebind && !image->binding.is_target &&
 				    !image->binding.shader_write && !image->binding.force_general &&
 				    texture.desc.type != TextureCache::BindingType::Storage &&
@@ -5537,14 +5561,15 @@ void RenderExecutor::CommitSetBindings(CommandBuffer& buffer, vk::PipelineBindPo
 				    (image->info.data.Empty() ||
 				     (image->registered && view.valid &&
 				      ImageLookupState::Of(texture.image_id, *image) == view.state)) &&
+				    (!image->is_depth_copy || texture_cache.DepthCopyCurrent(*image)) &&
 				    !TableWatchDepthUnsafe(*image, texture) && ImageReadReady(*image, texture)) {
-					table_state->checked[index] = {texture.image_id.index,
-					                               texture_cache.ImageVersion(texture.image_id), slot,
+					table_state->checked[index] = {texture.image_id.index, image_version, slot,
 					                               m_table_element_versions[slot]};
 					table_state->watch.TrackCommitted(index, true, texture.image_id.index, slot);
 				} else if (image == nullptr) {
 					m_table_stats.pending_other++;
-				} else if (TableWatchDepthUnsafe(*image, texture)) {
+				} else if (TableWatchDepthUnsafe(*image, texture) ||
+				           (image->is_depth_copy && !texture_cache.DepthCopyCurrent(*image))) {
 					m_table_stats.pending_depth++;
 				} else if (texture.desc.type == TextureCache::BindingType::Storage || image->binding.shader_write ||
 				           image->binding.force_general) {

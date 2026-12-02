@@ -4,6 +4,7 @@ function(kyty_shader_store_sources result kyty_dir)
         pipelineLinkedStore.h
         pipelineProgramHash.cpp
         pipelineShaderModule.cpp
+        pipelineShaderOptions.cpp
         pipelineShaderOptions.h
         pipelineStoreFormat.h
         pipelineStoreRecord.cpp

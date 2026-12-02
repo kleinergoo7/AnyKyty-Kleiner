@@ -117,6 +117,9 @@ if(BUILD_TESTING)
     if(MINGW)
         target_link_libraries(kyty_variant_bench PRIVATE stdc++ gcc_eh)
     endif()
+    if(WIN32 AND NOT ANYPS5_KYTY_DLL)
+        target_link_libraries(kyty_variant_bench PRIVATE "$<TARGET_PROPERTY:Kyty::gpu,ANYPS5_KYTY_ZSTD_ARCHIVE>")
+    endif()
     target_link_libraries(kyty_variant_bench PRIVATE Kyty::gpu libkernel libc)
     add_test(NAME kyty_shim_variant_bench COMMAND kyty_variant_bench --self-test)
     set_tests_properties(kyty_shim_variant_bench PROPERTIES TIMEOUT 120
@@ -213,7 +216,7 @@ if(NOT ANYPS5_KYTY_DLL)
         set_target_properties(kyty_precache_xxhash PROPERTIES PREFIX "" OUTPUT_NAME "xxhash"
                 RUNTIME_OUTPUT_DIRECTORY "${precacheToolsDir}")
         add_executable(kyty_precache EXCLUDE_FROM_ALL
-                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp
+                ${precacheSources}/Precache.cpp ${precacheSources}/ComputeRecipe.cpp ${precacheSources}/ComputePrepare.cpp
                 KytyShim/src/Config.cpp KytyShim/src/NativeRt.cpp KytyShim/src/Log.cpp)
         add_dependencies(kyty_precache agc_trace_revision libSceAgcDriver kyty_precache_xxhash)
         target_include_directories(kyty_precache PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/generated)

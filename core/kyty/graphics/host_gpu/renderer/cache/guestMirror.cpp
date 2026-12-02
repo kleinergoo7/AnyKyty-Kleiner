@@ -965,8 +965,16 @@ GuestMirror::Grant GuestMirror::Allocate(uint64_t wanted) {
 	if (result != VK_SUCCESS) result = vmaAllocateMemory(chunk.allocator, &requirements, &allocation, &chunk.allocation, &info);
 	if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && m_graphics.spill_allocator != nullptr) {
 		chunk.allocator = m_graphics.spill_allocator;
-		allocation.preferredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
-		result = vmaAllocateMemory(chunk.allocator, &requirements, &allocation, &chunk.allocation, &info);
+		if (host_types != 0) {
+			auto host = requirements;
+			host.memoryTypeBits = host_types;
+			allocation.preferredFlags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+			result = vmaAllocateMemory(chunk.allocator, &host, &allocation, &chunk.allocation, &info);
+		}
+		if (result != VK_SUCCESS) {
+			allocation.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+			result = vmaAllocateMemory(chunk.allocator, &requirements, &allocation, &chunk.allocation, &info);
+		}
 	}
 	if (result != VK_SUCCESS) {
 		m_last_failure = result;
