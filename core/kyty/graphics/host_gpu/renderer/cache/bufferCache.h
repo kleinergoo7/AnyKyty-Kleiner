@@ -353,6 +353,10 @@ private:
 	[[nodiscard]] uint64_t Frame() const noexcept;
 	void                   EvictOldBlocks();
 	void                   EvictBlocks(const GuestMirror::Runs& runs);
+	void                   ForgetBlocks(const GuestMirror::Runs& runs);
+	void                   RelieveGuestMirror();
+	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason);
+	void                   AdmitMirrorGrowth(uint64_t vaddr, uint64_t size);
 	void                   CheckMirrorRange(uint64_t vaddr, uint64_t size) noexcept;
 	void                   CheckMirrorCopies(std::span<const vk::BufferCopy> copies) noexcept;
 	WriteFaultOwner InvalidateGuestWriteFault(uint64_t vaddr);
@@ -594,6 +598,10 @@ private:
 	uint64_t                     m_guest_mirror_line   = 0;
 	uint64_t                     m_guest_mirror_frames = 0;
 	uint64_t                     m_guest_mirror_evictions = 0;
+	uint64_t                     m_mirror_given_back      = 0;
+	uint64_t                     m_mirror_given_up        = 0;
+	int64_t                      m_last_relief_ns         = 0;
+	static constexpr int64_t     ReliefPeriodNs           = 5'000'000;
 	void                      MarkMirrorLinesWritten(uint64_t vaddr, uint64_t size, uint64_t tick);
 	void                      AddMirrorLine(uint64_t line);
 	void                      RecordMirrorCopies(CommandBuffer& command);
