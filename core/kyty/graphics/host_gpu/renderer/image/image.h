@@ -304,6 +304,7 @@ public:
 	bool             partial_candidate = false;
 	ImageId          depth_id {};
 	uint64_t                       write_count            = 0;
+	uint64_t                       uploads                = 0;
 	uint64_t                       gpu_write_sequence     = 0;
 	uint64_t                       applied_clears_version = 0;
 	std::vector<AppliedColorClear> applied_clears;

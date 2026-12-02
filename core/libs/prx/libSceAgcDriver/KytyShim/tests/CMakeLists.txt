@@ -1084,6 +1084,14 @@ if(NOT ANYPS5_KYTY_DLL)
     add_test(NAME kyty_shim_image_heap_exhaustion COMMAND kyty_shim_descriptor_tables_tests heap-exhaustion)
     set_tests_properties(kyty_shim_image_heap_exhaustion PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=0" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_dispatch_barriers COMMAND kyty_shim_descriptor_tables_tests heap-dispatch-barriers)
+    set_tests_properties(kyty_shim_image_heap_dispatch_barriers PROPERTIES TIMEOUT 25 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_dispatch_barriers: ok"
+            FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_image_heap_global_table COMMAND kyty_shim_descriptor_tables_tests heap-global-table)
+    set_tests_properties(kyty_shim_image_heap_global_table PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_GPU_PIPELINE=0" PASS_REGULAR_EXPRESSION "kyty_shim_image_heap_global_table: ok"
+            FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)

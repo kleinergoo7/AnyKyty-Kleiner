@@ -187,15 +187,23 @@ void MasterSemaphore::ReportStall(uint64_t tick, StallSnapshot::StallWatch& watc
 			return;
 		}
 		std::string began;
-		if (const auto started = GpuBreadcrumbs::StartedTick(m_marker_slot, reached + 1); started.has_value() && submitted > reached) {
-			began = *started > reached ? fmt::format(" (the GPU began tick {}: it runs or waits inside it)", reached + 1)
-			                           : fmt::format(" (the GPU has not begun tick {}: it waits before it)", reached + 1);
+		const bool  in_submit = holder == StallSnapshot::Holder::Driver && submitting_tick == reached + 1;
+		const auto  started   = submitted > reached || in_submit ? GpuBreadcrumbs::StartedTick(m_marker_slot, reached + 1)
+		                                                         : std::optional<uint64_t> {};
+		const bool  inside    = started.has_value() && *started > reached;
+		if (started.has_value()) {
+			began = inside ? fmt::format(" (the GPU began tick {}: it runs or waits inside it)", reached + 1)
+			               : fmt::format(" (the GPU has not begun tick {}: it waits before it)", reached + 1);
 		}
 		const auto wait = holder == StallSnapshot::Holder::Gpu ? PendingWait(reached + 1) : std::string();
-		if (holder == StallSnapshot::Holder::Driver) {
-			verdict = fmt::format("[kyty] the GPU has not reached tick {} in {} s (it is at {}, {} ticks issued after it): tick {} has "
-			                      "been in vkQueueSubmit for {:.1f} s, the driver holds it",
+		if (holder == StallSnapshot::Holder::Driver && in_submit && inside) {
+			verdict = fmt::format("[kyty] the GPU has not reached tick {} in {} s (it is at {}, {} ticks issued after it): the GPU is "
+			                      "inside tick {}, which has been in vkQueueSubmit for {:.1f} s while the GPU runs it",
 			                      tick, waited, reached, next - 1 - reached, submitting_tick, submitting_for);
+		} else if (holder == StallSnapshot::Holder::Driver) {
+			verdict = fmt::format("[kyty] the GPU has not reached tick {} in {} s (it is at {}, {} ticks issued after it): tick {} has "
+			                      "been in vkQueueSubmit for {:.1f} s, the driver holds it{}",
+			                      tick, waited, reached, next - 1 - reached, submitting_tick, submitting_for, began);
 		} else if (wait.starts_with("waits for ") && !wait.starts_with("waits for nothing")) {
 			verdict = fmt::format("[kyty] the GPU has not reached tick {} (submitted at least {:.1f} s ago, GPU at {}, {} ticks issued "
 			                      "after it): the submission of tick {} {}, the GPU waits for that signal{}",

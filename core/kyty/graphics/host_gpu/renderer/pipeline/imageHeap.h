@@ -193,6 +193,15 @@ private:
 		Discovery               last;
 		TextureCache::ImageDesc desc;
 		uint64_t                clear_memo = 0;
+		uint64_t                uploads    = 0;
+		uint64_t                clears     = 0;
+		uint32_t                frame      = 0;
+	};
+
+	struct Unviewable {
+		uint32_t                                  index = 0;
+		bool                                      read  = false;
+		std::vector<ImageHeapSlots::KeyWordArray> keys;
 	};
 
 	struct Readback {
@@ -229,6 +238,32 @@ private:
 	};
 
 	static constexpr size_t RecentReads = 4;
+
+	struct TickCost {
+		uint64_t tick             = 0;
+		uint64_t rebinds          = 0;
+		uint64_t commits          = 0;
+		uint64_t changes          = 0;
+		uint64_t updates          = 0;
+		uint64_t dcc              = 0;
+		uint64_t held             = 0;
+		uint64_t resolves         = 0;
+		uint64_t deferred         = 0;
+		uint64_t pending          = 0;
+		uint64_t transits         = 0;
+		uint64_t lists            = 0;
+		uint64_t update_barriers  = 0;
+		uint64_t retry_barriers   = 0;
+		uint64_t pending_barriers = 0;
+		uint64_t fill_barriers    = 0;
+		uint64_t list_barriers    = 0;
+		uint64_t transit_barriers = 0;
+		[[nodiscard]] uint64_t Barriers() const noexcept {
+			return update_barriers + retry_barriers + pending_barriers + fill_barriers + list_barriers + transit_barriers;
+		}
+	};
+
+	enum class Decline : uint8_t { Range, Window, Resized, Unmapped, Overflow, ListRoot, ListTable, ListShape, ListVictims, ListSlots, Count };
 
 	struct Memory;
 
@@ -282,6 +317,12 @@ private:
 		size_t                  dirty_end   = 0;
 		size_t                  order       = 0;
 		uint64_t                draw        = 0;
+	};
+
+	struct ListCopy {
+		vk::Buffer     source;
+		vk::Buffer     destination;
+		vk::BufferCopy copy;
 	};
 
 	struct Ring {
@@ -349,7 +390,10 @@ private:
 	void     Discover(View& view);
 	Refusal  AdmitKey(Shape& shape, const ImageHeapSlots::KeyWordArray& words, uint32_t& kind);
 	void     Refuse(View& view, Refusal refusal);
+	void     ReportOccupancy();
 	void     AdmitLate(const ImageHeapSlots::Miss& miss);
+	bool     Unseen(const Shape& shape, const ImageHeapSlots::KeyWordArray& words);
+	void     SeeUnviewable(uint32_t profile);
 	void     ApplyGpuWrite(uint64_t begin, uint64_t end);
 	void     ApplyBytes(Memory& memory, uint64_t address, std::span<const uint8_t> bytes, bool uploaded);
 	void     ReadStable(Memory& memory, uint64_t begin, uint64_t end);
@@ -391,8 +435,7 @@ private:
 	void     Assign(List& list, size_t slot, uint32_t entry);
 	void     Link(List& list, size_t slot, uint32_t entry);
 	void     Unlink(List& list, size_t slot, uint32_t entry);
-	void     Upload(CommandBuffer& buffer, const std::vector<uint32_t>& slots, Buffer& device,
-	                size_t& dirty_begin, size_t& dirty_end);
+	void     UploadLists(CommandBuffer& buffer);
 	void     Release(uint32_t entry);
 	void     Retire();
 	void     Mark(uint32_t index, State state);
@@ -440,6 +483,8 @@ private:
 	[[nodiscard]] uint32_t CrowdedCutoff() const;
 	const Image* Parkable(const Element& element, uint32_t index, uint32_t cutoff) const;
 	void     ReportReads(uint32_t stamp);
+	TickCost& CostOf(uint64_t tick);
+	bool     Declined(Decline reason, uint64_t base, uint64_t size, uint64_t detail = 0);
 
 	RenderContext&                                                      m_context;
 	std::mutex                                                          m_mutex;
@@ -477,6 +522,12 @@ private:
 	std::vector<uint32_t>                                               m_declined;
 	std::vector<DccEntry>                                               m_dcc_active;
 	std::vector<DccEntry>                                               m_dcc_settled;
+	std::vector<ListCopy>                                               m_list_copies;
+	std::vector<Unviewable>                                             m_unseen;
+	std::unordered_map<uint32_t, uint32_t>                              m_unseen_profiles;
+	std::vector<uint32_t>                                               m_unseen_hits;
+	uint64_t                                                            m_unseen_keys = 0;
+	bool                                                                m_occupancy_reported = false;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_image_set_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_cached_backing_changes;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_backing_changes;
@@ -566,6 +617,13 @@ private:
 	bool                                                                m_crowded     = false;
 	bool                                                                m_batch_repends = false;
 	ReadStats                                                           m_read_stats;
+	TickCost                                                            m_cost;
+	TickCost                                                            m_cost_total;
+	uint64_t                                                            m_cost_ticks       = 0;
+	uint32_t                                                            m_cost_lines       = 0;
+	uint32_t                                                            m_unreadable_lines = 0;
+	uint32_t                                                            m_foreign_lines    = 0;
+	std::array<uint64_t, static_cast<size_t>(Decline::Count)>           m_declines {};
 
 	friend struct ImageHeapTestAccess;
 	friend struct ImageHeapReadsTestAccess;
