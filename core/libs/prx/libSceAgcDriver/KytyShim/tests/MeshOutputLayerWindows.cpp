@@ -436,6 +436,7 @@ private:
 		physical.getFeatures2(&s_feat);
 
 		if (!s_feat.features.shaderInt64 || !s_feat.features.sampleRateShading ||
+		    !s_feat.features.sparseBinding || !s_feat.features.sparseResidencyBuffer ||
 		    !s_feat.features.depthClamp || !s_feat.features.depthBounds || !s_rob.nullDescriptor ||
 		    !s_mesh.meshShader || !s_dcc.depthClipControl || !s_dce.depthClipEnable ||
 		    !s_v11.storageBuffer16BitAccess || !s_v12.storageBuffer8BitAccess ||
@@ -491,6 +492,10 @@ private:
 		v12.timelineSemaphore                            = VK_TRUE;
 		v12.bufferDeviceAddress                          = VK_TRUE;
 		v12.shaderOutputLayer                            = VK_TRUE;
+		v12.shaderSampledImageArrayNonUniformIndexing    = s_v12.shaderSampledImageArrayNonUniformIndexing;
+		v12.shaderStorageBufferArrayNonUniformIndexing   = s_v12.shaderStorageBufferArrayNonUniformIndexing;
+		v12.descriptorBindingVariableDescriptorCount     = s_v12.descriptorBindingVariableDescriptorCount;
+		v12.runtimeDescriptorArray                       = s_v12.runtimeDescriptorArray;
 		vk::PhysicalDeviceVulkan11Features v11 {.pNext = &v12, .storageBuffer16BitAccess = VK_TRUE};
 		vk::PhysicalDeviceVulkan13Features v13 {
 		    .pNext                        = &v11,
@@ -505,16 +510,38 @@ private:
 		core.depthBounds                   = VK_TRUE;
 		core.shaderStorageImageMultisample = s_feat.features.shaderStorageImageMultisample;
 		core.shaderInt64                   = VK_TRUE;
-		const float priority = 1.0f;
-		const vk::DeviceQueueCreateInfo queue_info {
-		    .queueFamilyIndex = static_cast<uint32_t>(family - families.begin()),
-		    .queueCount       = 1,
-		    .pQueuePriorities = &priority,
-		};
+		core.sparseBinding                 = VK_TRUE;
+		core.sparseResidencyBuffer         = VK_TRUE;
+		core.shaderSampledImageArrayDynamicIndexing = s_feat.features.shaderSampledImageArrayDynamicIndexing;
+		const std::array<float, 2> priorities {1.0f, 1.0f};
+		const auto                 main_family = static_cast<uint32_t>(family - families.begin());
+		std::array<vk::DeviceQueueCreateInfo, 2> queue_infos {};
+		queue_infos[0] = vk::DeviceQueueCreateInfo {
+		    .queueFamilyIndex = main_family, .queueCount = 1, .pQueuePriorities = priorities.data()};
+		uint32_t queue_count   = 1;
+		uint32_t sparse_family = static_cast<uint32_t>(-1);
+		uint32_t sparse_index  = 0;
+		for (uint32_t index = 0; index < families.size(); index++) {
+			if (index != main_family && families[index].queueCount != 0 &&
+			    (families[index].queueFlags & vk::QueueFlagBits::eSparseBinding)) {
+				sparse_family              = index;
+				queue_infos[queue_count++] = vk::DeviceQueueCreateInfo {
+				    .queueFamilyIndex = index, .queueCount = 1, .pQueuePriorities = priorities.data()};
+				break;
+			}
+		}
+		if (sparse_family == static_cast<uint32_t>(-1)) {
+			if (!(families[main_family].queueFlags & vk::QueueFlagBits::eSparseBinding)) return false;
+			sparse_family = main_family;
+			if (families[main_family].queueCount >= 2) {
+				queue_infos[0].queueCount = 2;
+				sparse_index              = 1;
+			}
+		}
 		const vk::DeviceCreateInfo create_info {
 		    .pNext                   = &v13,
-		    .queueCreateInfoCount    = 1,
-		    .pQueueCreateInfos       = &queue_info,
+		    .queueCreateInfoCount    = queue_count,
+		    .pQueueCreateInfos       = queue_infos.data(),
 		    .enabledExtensionCount   = static_cast<uint32_t>(enabled.size()),
 		    .ppEnabledExtensionNames = enabled.data(),
 		    .pEnabledFeatures        = &core,
@@ -546,8 +573,21 @@ private:
 			graphics.fn_get_shader_info = reinterpret_cast<PFN_vkGetShaderInfoAMD>(
 			    graphics.device.getProcAddr("vkGetShaderInfoAMD"));
 		}
-		graphics.queue_family = queue_info.queueFamilyIndex;
+		graphics.queue_family = main_family;
 		graphics.device.getQueue(graphics.queue_family, 0, &graphics.queue);
+		graphics.runtime_descriptor_arrays = v12.runtimeDescriptorArray && v12.descriptorBindingVariableDescriptorCount &&
+		                                     core.shaderSampledImageArrayDynamicIndexing;
+		graphics.image_heap_descriptor_indexing = v12.runtimeDescriptorArray == VK_TRUE;
+		graphics.sparse_buffers_enabled = true;
+		graphics.sparse_family          = sparse_family;
+		graphics.sparse_queue_index     = sparse_index;
+		graphics.device.getQueue(sparse_family, sparse_index, &graphics.sparse_queue);
+		constexpr uint64_t GiB   = uint64_t {1} << 30u;
+		const uint64_t     space = graphics.physical_device_properties.limits.sparseAddressSpaceSize;
+		if (space < 64 * GiB) {
+			graphics.mirror_base = 0x2'0000'0000;
+			graphics.mirror_size = std::min<uint64_t>(4 * GiB, space & ~(GiB - 1));
+		}
 		gpu_name = std::string(props.properties.deviceName.data()) + " (" +
 		           driver_props.driverName.data() + ", " + driver_props.driverInfo.data() + ")";
 		return true;
