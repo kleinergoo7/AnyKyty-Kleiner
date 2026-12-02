@@ -591,7 +591,7 @@ struct PipelineCache::ManifestState {
 		            finished.driver, finished.light, built - modules, created - previous);
 	}
 
-	enum class Source { Manifest, Runtime, AwaitedRuntime, Optimization };
+	enum class Source { Manifest, Runtime, AwaitedRuntime };
 
 	CompilationTicket Admit(const std::stop_token& stop, size_t words, bool driver, Source source = Source::Manifest,
 	                        const std::function<bool()>& wanted = {}, bool* deferred = nullptr) {
@@ -630,8 +630,7 @@ struct PipelineCache::ManifestState {
 			}
 			const auto now = std::chrono::steady_clock::now();
 			SampleAdmission(now);
-			const auto ticket = source == Source::Optimization ? admission.AdmitOptimization(now, words)
-			                    : awaited    ? admission.AdmitAwaitedForeground(now, words, caller, since)
+			const auto ticket = awaited    ? admission.AdmitAwaitedForeground(now, words, caller, since)
 			                    : foreground ? admission.AdmitForeground(now, words, driver, caller, since)
 			                    : urgent     ? admission.AdmitPromoted(now, words, driver, caller, since)
 			                                 : admission.Admit(now, words, driver, caller, since);
@@ -651,7 +650,7 @@ struct PipelineCache::ManifestState {
 				parked = true;
 				++driver_waiting;
 			}
-			if (refusal == ManifestAdmission::Refusal::Memory && source != Source::Optimization) {
+			if (refusal == ManifestAdmission::Refusal::Memory) {
 				memory_refused = true;
 				const auto needed = admission.Estimate(words, driver) + ManifestAdmission::LoneMargin;
 				if (admission.Running() == 0 && admission.LastSample().available < needed && now >= next_file_reclaim) {
@@ -944,8 +943,8 @@ PipelineCache::CompilationTicket PipelineCache::AdmitWorker(const std::stop_toke
 	                                                      : ManifestState::Source::Runtime);
 }
 
-PipelineCache::CompilationTicket PipelineCache::AdmitOptimization(const std::stop_token& stop, size_t words) {
-	return m_manifest->Admit(stop, words, true, ManifestState::Source::Optimization);
+PipelineCache::CompilationTicket PipelineCache::AdmitBackground(const std::stop_token& stop, size_t words) {
+	return m_manifest->Admit(stop, words, true, ManifestState::Source::Manifest);
 }
 
 void PipelineCache::ManifestStateDeleter::operator()(ManifestState* state) const {

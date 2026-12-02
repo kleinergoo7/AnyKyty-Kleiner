@@ -134,8 +134,6 @@ class PipelineLibraries {
 public:
 	using Stages = std::array<const ShaderModule*, 4>;
 
-	using Optimized = OptimizedGraphicsPipeline;
-
 	explicit PipelineLibraries(PipelineCache& cache);
 	~PipelineLibraries();
 	KYTY_CLASS_NO_COPY(PipelineLibraries);
@@ -153,12 +151,9 @@ public:
 	[[nodiscard]] bool PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile);
 	[[nodiscard]] bool StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native);
 	size_t             ReleaseUnused(std::chrono::steady_clock::duration unused);
-	void QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
-	                    const Stages& stages);
-	[[nodiscard]] uint64_t OptimizedReady() const {
-		return m_optimized_ready.load(std::memory_order_acquire);
+	[[nodiscard]] uint64_t LinkFailedReleased() const {
+		return m_link_failed_released.load(std::memory_order_relaxed);
 	}
-	std::vector<Optimized> TakeOptimized();
 	void                   RequestStop();
 	[[nodiscard]] bool     StopUntil(std::chrono::steady_clock::time_point deadline);
 	void                   Stop();
@@ -168,12 +163,6 @@ public:
 
 private:
 	struct Library;
-	struct OptimizedJob {
-		GraphicsPipelineKey key {};
-		Stages              stages {};
-		bool                native = false;
-		vk::PipelineLayout  layout = nullptr;
-	};
 
 	enum class Origin : uint8_t { Link, Ahead, Recorded, CacheOnly };
 	enum class BuildMode : uint8_t { Compile, Cached, RecordedCompile, RecordedCached };
@@ -205,7 +194,6 @@ private:
 	vk::PipelineLayout       LibraryLayout(PipelineLibraryPart part, const Stages& stages, bool native,
 	                                      bool existing_only = false);
 	void                     Worker();
-	void                     OptimizedWorker(const std::stop_token& stop);
 
 	PipelineCache&  m_cache;
 	GraphicContext& m_graphics;
@@ -215,21 +203,12 @@ private:
 	std::condition_variable                                                 m_done;
 	std::condition_variable                                                 m_workers_done;
 	std::array<std::unordered_map<std::string, std::shared_ptr<Library>>, 4> m_parts;
+	std::array<std::unordered_set<std::string>, 4>                           m_released_parts;
 	std::unordered_map<std::string, PipelineCache::Pipeline>                 m_layouts;
 	std::deque<std::shared_ptr<Library>>                                     m_queue;
 	bool                                                                     m_stopping = false;
 	size_t                                                                   m_workers_active = 0;
 	std::vector<std::jthread>                                                m_workers;
-
-	std::mutex                m_optimized_mutex;
-	std::condition_variable   m_optimized_available;
-	std::condition_variable   m_optimized_done;
-	std::deque<OptimizedJob>  m_optimized_jobs;
-	std::vector<Optimized>    m_optimized;
-	bool                      m_optimized_stopping = false;
-	size_t                    m_optimized_active = 0;
-	std::atomic<uint64_t>     m_optimized_ready {0};
-	std::vector<std::jthread> m_optimized_workers;
 
 	std::array<std::atomic<uint64_t>, 4> m_built {};
 	std::array<std::atomic<uint64_t>, 4> m_build_ns {};
@@ -241,8 +220,7 @@ private:
 	std::atomic<uint64_t>                m_ahead_covered {0};
 	std::atomic<uint64_t>                m_claimed {0};
 	std::atomic<uint64_t>                m_failed {0};
-	std::atomic<uint64_t>                m_optimized_built {0};
-	std::atomic<uint64_t>                m_optimized_ns {0};
+	std::atomic<uint64_t>                m_link_failed_released {0};
 	std::atomic<int64_t>                 m_last_link {0};
 	std::atomic<bool>                    m_active {false};
 	std::atomic<uint64_t>                m_built_ahead {0};

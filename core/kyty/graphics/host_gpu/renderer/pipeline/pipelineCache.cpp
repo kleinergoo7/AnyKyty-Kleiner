@@ -2445,18 +2445,7 @@ PipelineCache::~PipelineCache() {
 	StopCompileWorkers();
 	LogSrtWalkers("at the end of the session");
 #if defined(ANYPS5_KYTY)
-	if (m_libraries != nullptr) {
-		for (const auto& optimized: m_libraries->TakeOptimized()) {
-			MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
-		}
-	}
 	LogDriverCompileSummary("session");
-	for (const auto& optimized: m_optimized_deferred) {
-		MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
-	}
-	for (const auto retired: m_retired_pipelines) {
-		MemoryTelemetry::Destroy(m_graphics.device, retired);
-	}
 #endif
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
@@ -5074,14 +5063,6 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const auto& ps_input_info = state.ps_input_info;
 	const auto& vs_input_info = vertex_info.front();
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
-#if defined(ANYPS5_KYTY)
-	if (m_libraries != nullptr &&
-	    (m_libraries->OptimizedReady() != m_optimized_seen ||
-	     (!m_optimized_deferred.empty() &&
-	      m_graphics_pipelines.size() + m_native_graphics_pipelines.size() != m_optimized_scanned))) {
-		ApplyOptimizedPipelines();
-	}
-#endif
 
 	const bool ps_active    = state.ps_active;
 	const bool tessellation = vertex_info.size() == 3;
@@ -5838,26 +5819,6 @@ PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const Graphics
 	const auto* route = PipelineRouteNote();
 	LogRuntimePipelineMiss("graphics", route == nullptr ? "linked" : route, GraphicsPipelineKeyHash {}(key), shader_hash);
 	return &ready;
-}
-
-void PipelineCache::ApplyOptimizedPipelines() {
-	if (const auto ready = m_libraries->OptimizedReady(); ready != m_optimized_seen) {
-		m_optimized_seen = ready;
-		for (auto& optimized: m_libraries->TakeOptimized()) {
-			m_optimized_deferred.push_back(optimized);
-		}
-	}
-	std::erase_if(m_optimized_deferred, [&](const OptimizedGraphicsPipeline& optimized) {
-		auto&      pipelines = optimized.native ? m_native_graphics_pipelines : m_graphics_pipelines;
-		const auto found     = pipelines.find(optimized.key);
-		if (found == pipelines.end()) {
-			return false;
-		}
-		m_retired_pipelines.push_back(found->second.pipeline);
-		found->second.pipeline = optimized.pipeline;
-		return true;
-	});
-	m_optimized_scanned = m_graphics_pipelines.size() + m_native_graphics_pipelines.size();
 }
 
 bool PipelineCache::PreparesGraphicsLibraries() const {

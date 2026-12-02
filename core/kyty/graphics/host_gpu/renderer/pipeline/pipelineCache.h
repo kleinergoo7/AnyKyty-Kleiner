@@ -389,12 +389,6 @@ struct ModeControl;
 
 class PipelineLibraries;
 
-struct OptimizedGraphicsPipeline {
-	GraphicsPipelineKey key {};
-	bool                native   = false;
-	vk::Pipeline        pipeline = nullptr;
-};
-
 [[nodiscard]] PipelineStaticParameters LibraryStaticParameters(const HW::Context&    context,
                                                                const HW::UserConfig& user_config,
                                                                bool                  tessellation,
@@ -1129,11 +1123,7 @@ private:
 #endif
 
 #if defined(ANYPS5_KYTY)
-	std::unique_ptr<PipelineLibraries>     m_libraries;
-	std::vector<vk::Pipeline>              m_retired_pipelines;
-	std::vector<OptimizedGraphicsPipeline> m_optimized_deferred;
-	uint64_t                               m_optimized_seen = 0;
-	size_t                                 m_optimized_scanned = 0;
+	std::unique_ptr<PipelineLibraries> m_libraries;
 	[[nodiscard]] AsyncDraw HeldDraw(const CommandBuffer& command, const DrawRenderState& state,
 	                                 const DrawTargets& targets) const;
 	[[nodiscard]] bool LiveTargets(const DrawTargets& targets) const;
@@ -1150,7 +1140,6 @@ private:
 	                                    const HW::Shader& shaders, uint64_t shader_hash);
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_unlinkable_graphics;
 	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash> m_uncached_graphics;
-	void ApplyOptimizedPipelines();
 
 	struct ChainJob;
 	std::mutex                              m_chain_mutex;
@@ -1260,7 +1249,7 @@ private:
 	};
 
 	CompilationTicket AdmitWorker(const std::stop_token& stop, size_t words, bool driver, bool awaited = false);
-	CompilationTicket AdmitOptimization(const std::stop_token& stop, size_t words);
+	CompilationTicket AdmitBackground(const std::stop_token& stop, size_t words);
 	struct ManifestStateDeleter {
 		void operator()(ManifestState* state) const;
 	};
