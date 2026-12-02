@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -328,11 +329,31 @@ AtomicSpirvStats InspectSpirv(const std::vector<uint32_t>& words) {
 		return it->second;
 	};
 
+	std::unordered_set<uint32_t> split_sync;
+	for (size_t at = 5, called = 0, index = 0, control_barrier = 0; at < words.size(); index++) {
+		const uint32_t count  = words[at] >> 16u;
+		const auto     opcode = static_cast<spv::Op>(words[at] & 0xffffu);
+		if (count == 0 || at + count > words.size()) break;
+		if (opcode == spv::OpMemoryBarrier && called != 0) split_sync.insert(static_cast<uint32_t>(called));
+		if (opcode == spv::OpControlBarrier) control_barrier = index + 1u;
+		called = opcode == spv::OpFunctionCall && count >= 4 && control_barrier != 0 && index == control_barrier + 3u
+		             ? words[at + 3]
+		             : 0;
+		at += count;
+	}
+	bool     in_split_sync = false;
+	uint32_t called        = 0;
 	for (size_t at = 5; at < words.size();) {
 		const uint32_t count  = words[at] >> 16u;
 		const auto     opcode = static_cast<spv::Op>(words[at] & 0xffffu);
 		if (count == 0 || at + count > words.size()) break;
 		const auto word = [&](uint32_t index) { return words[at + index]; };
+		if (opcode == spv::OpFunction && count == 5) in_split_sync = split_sync.contains(word(2));
+		if (in_split_sync) {
+			if (opcode == spv::OpFunctionEnd) in_split_sync = false;
+			at += count;
+			continue;
+		}
 		if (opcode == spv::OpTypeInt && count == 4 && word(2) == 32u && word(3) == 0u) {
 			u32_type = word(1);
 		} else if (opcode == spv::OpConstant && count == 4 && word(1) == u32_type) {
@@ -345,7 +366,7 @@ AtomicSpirvStats InspectSpirv(const std::vector<uint32_t>& words) {
 		            opcode == spv::OpInBoundsAccessChain) &&
 		           count >= 4) {
 			value_type[word(2)] = word(1);
-		} else if (opcode == spv::OpMemoryBarrier) {
+		} else if (opcode == spv::OpMemoryBarrier && !split_sync.contains(called)) {
 			stats.memory_barriers++;
 		} else if (opcode == spv::OpAtomicLoad && count == 6) {
 			const auto storage = storage_of(word(3));
@@ -383,6 +404,7 @@ AtomicSpirvStats InspectSpirv(const std::vector<uint32_t>& words) {
 				else stats.buffer_atomic_bad++;
 			}
 		}
+		called = opcode == spv::OpFunctionCall && count >= 4 ? word(3) : 0;
 		at += count;
 	}
 	return stats;
