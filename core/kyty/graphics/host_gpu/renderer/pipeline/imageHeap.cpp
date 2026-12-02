@@ -2825,7 +2825,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	for (auto& item: bound) {
 		const auto* image = textures.m_slot_images.try_get(item.binding.image_id);
 		if (image != nullptr && image->serial == item.binding.image_serial &&
-		    m_elements[item.index].image == item.binding.image_id) {
+		    m_elements[item.index].image == item.binding.image_id && image->registered && !image->depth_id &&
+		    !image->binding.needs_rebind) {
 			finish(item.index, item.binding, item.mappings, item.backing);
 			continue;
 		}
