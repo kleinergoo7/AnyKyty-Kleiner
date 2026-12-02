@@ -343,6 +343,11 @@ bool DescriptorIsCube(const DescriptorValue& descriptor) {
 	       Prospero::ImageType::kCube;
 }
 
+static bool ReadsMipCountAtRunTime(const ResourcePlan& program, uint32_t root) {
+	return program.stage == ShaderType::Compute && root < program.info.images.size() &&
+	       program.info.images[root].mip_mode == ImageMipMode::Dynamic;
+}
+
 uint32_t ImageMipCount(const ImageResource& image, const DescriptorValue& descriptor) {
 	if (image.mip_mode != ImageMipMode::Dynamic || NullImageDescriptor(descriptor)) {
 		return 1;
@@ -2002,7 +2007,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		    (base.atomic && base.resource_class != ImageResourceClass::Storage)) {
 			return SpecializationFail(fmt::format("image resource {} has an invalid class", i));
 		}
-		image.mip_count = ImageMipCount(base, descriptor);
+		image.mip_count = ReadsMipCountAtRunTime(program, base_index) ? ImageBankMipViews : ImageMipCount(base, descriptor);
 		if (NullImageDescriptor(descriptor)) {
 			image.numeric_class = base.atomic ? Prospero::TextureNumericClass::Uint
 			                                  : Prospero::TextureNumericClass::Float;
@@ -4651,7 +4656,16 @@ void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization
 	specialization.images = std::move(images);
 }
 
+void ReadComputeMipCountsAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization) {
+	const auto roots = static_cast<uint32_t>(plan.info.images.size());
+	for (uint32_t index = 0; index < specialization.images.size(); ++index) {
+		auto& view = specialization.images[index];
+		if (ReadsMipCountAtRunTime(plan, index < roots ? index : view.indirect_root)) view.mip_count = ImageBankMipViews;
+	}
+}
+
 void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words) {
+	ReadComputeMipCountsAtRunTime(plan, specialization);
 	ReadComputeBufferAddressesAtRunTime(plan, specialization);
 	ReadComputeImagesAtRunTime(plan, specialization, call_words);
 }

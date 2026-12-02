@@ -468,6 +468,57 @@ void GraphicsAtomicsByData() {
 	      "graphics atomic: a 16-bit atomic image has no arm and takes the exact path");
 }
 
+IR::ResourcePlan GatherLodPlan(uint32_t last_level, ShaderType stage) {
+	IR::ResourcePlan plan;
+	plan.stage                      = stage;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	auto texture                    = TextureAt(TextureAddress(0), false);
+	texture.dwords[3] |= last_level << 16u;
+	auto& source       = plan.descriptor_sources.emplace_back();
+	source.dword_count = 8u;
+	for (uint32_t word = 0; word < 8u; ++word) source.dwords[word] = IR::Value(texture.dwords[word]);
+	IR::ImageResource image;
+	image.resource_class = IR::ImageResourceClass::Sampled;
+	image.read           = true;
+	image.mip_mode       = IR::ImageMipMode::Dynamic;
+	image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+	image.source         = 0u;
+	plan.info.images.push_back(image);
+	IR::CompileSrtWalker(plan);
+	return plan;
+}
+
+void MipCountsByData() {
+	std::vector<IR::ResourceSpecialization> keys;
+	for (const uint32_t last: {0u, 2u, 9u}) {
+		const auto                 plan = GatherLodPlan(last, ShaderType::Compute);
+		IR::ResourceSnapshot       snapshot;
+		IR::ResourceSpecialization key;
+		const bool ok = IR::MaterializeResources(plan, {.runtime_compute_buffer_addresses = true}, snapshot, key) &&
+		                !key.images.empty();
+		Check(ok && key.images[0].mip_count == IR::ImageBankMipViews,
+		      "compute gather at an explicit LOD over " + std::to_string(last + 1u) +
+		          " levels: the key holds the bound of mip views, not the level count");
+		if (!ok) return;
+		auto normalized = key;
+		IR::NormalizeComputeRecipe(plan, normalized);
+		Check(normalized == key, "the normalization leaves the run-time mip bound unchanged");
+		auto recorded = key;
+		recorded.images[0].mip_count = last + 1u;
+		IR::NormalizeComputeRecipe(plan, recorded);
+		Check(recorded == key, "a recipe recorded with the level count normalizes to the run-time key");
+		keys.push_back(std::move(key));
+	}
+	Check(keys.size() == 3u && keys[0] == keys[1] && keys[1] == keys[2],
+	      "compute gathers over 1, 3 and 10 levels share one key");
+	const auto                 pixel = GatherLodPlan(2u, ShaderType::Pixel);
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization key;
+	Check(IR::MaterializeResources(pixel, {}, snapshot, key) && !key.images.empty() && key.images[0].mip_count == 3u,
+	      "a pixel gather at an explicit LOD keeps the level count of its exact variant");
+}
+
 void CandidateOrder(const Plan& program) {
 	IR::SetComputeIndirectFloors(1u, 1u);
 	const auto plan = CandidatePlan(ShaderType::Compute);
@@ -1209,6 +1260,7 @@ void RemovedBufferFieldsDoNotChangeTheCode() {
 int main() {
 	GenericGraphics();
 	GraphicsAtomicsByData();
+	MipCountsByData();
 	const auto program = Translate();
 	const auto slot    = SourceSlot(program.plan);
 	Check(slot != UINT32_MAX, "the source buffer is planned");

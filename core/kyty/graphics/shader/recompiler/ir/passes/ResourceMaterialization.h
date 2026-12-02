@@ -104,6 +104,7 @@ void ReadStridesAtRunTime(const ResourcePlan& program, ResourceSpecialization& s
 void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
 void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization,
                                 uint32_t call_words = 0);
+void ReadComputeMipCountsAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization);
 void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words = 0);
 [[nodiscard]] uint32_t RuntimeStrideData(const ShaderBufferResource& descriptor);
 uint32_t FormattedReadComponents(const ResourcePlan& program, uint32_t index);
