@@ -3975,11 +3975,12 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			return;
 		}
 #if defined(ANYPS5_KYTY)
-		if ((data_sel == 1 || data_sel == 2) && gpu_page && m_labels_around_gpu_writes &&
+		if ((data_sel == 1 || data_sel == 2 || data_sel == 3) && gpu_page && m_labels_around_gpu_writes &&
 		    buffers.HasGpuDirtyBytes(vaddr, size)) {
 			const uint32_t value32 = static_cast<uint32_t>(data);
+			const uint64_t value64 = data_sel == 3 ? Sync::ReadReferenceClock() : data;
 			const void*    payload = data_sel == 1 ? static_cast<const void*>(&value32)
-			                                       : static_cast<const void*>(&data);
+			                                       : static_cast<const void*>(&value64);
 			if (buffers.WriteGpuLabel(vaddr, payload, size)) {
 				g_label_stats.gpu_ordered.fetch_add(1, std::memory_order_relaxed);
 				NoteLabelAddress(vaddr);
@@ -3992,10 +3993,11 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 						    m_pipeline->NotifyLabelProgress();
 					    }
 				    },
-				    vaddr, size, data, CommandScheduler::LabelProducer::ReleaseMem, true);
+				    vaddr, size, value64, CommandScheduler::LabelProducer::ReleaseMem, true);
 				if (interrupt) {
 					DeferEopInterrupt(interrupt_context_id);
 				}
+				if (data_sel == 3) GetScheduler().Flush();
 				return;
 			}
 		}
