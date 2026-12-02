@@ -1090,6 +1090,10 @@ const char* CheckReach(GraphicContext& graphics) {
 	if (!Bound(*mirror, write.address, write.size) || mirror->IsBound(Fixture + 6 * block)) {
 		return "a written reach binding bound blocks outside its reach";
 	}
+	if (!buffers.IsRegionGpuModified(proven.address, proven.size) || buffers.IsRegionGpuModified(Fixture + 6 * block, block)) {
+		return "a written reach binding marked GPU writes outside its proven writes";
+	}
+	MirrorWindowsTestAccess::DiscardGpuWrites(buffers, write.address, write.size);
 	renderer.UnmapMemory(Fixture, bytes);
 	Finish(scheduler);
 	return nullptr;
