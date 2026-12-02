@@ -210,6 +210,7 @@ private:
 	int                                  m_dma_buf_exporter = -1;
 #endif
 	std::unique_ptr<Buffer>              m_root;
+	bool                                 m_host_pointer_import = false;
 	bool                                 m_enabled    = false;
 	std::vector<std::unique_ptr<Buffer>> m_chunks;
 	std::map<uint64_t, Imported>         m_imports;

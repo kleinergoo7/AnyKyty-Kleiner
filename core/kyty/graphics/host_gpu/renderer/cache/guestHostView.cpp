@@ -88,28 +88,32 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 			missing = "the device only takes such a buffer as a dedicated allocation, which a host pointer cannot be";
 		}
 	}
-	if (missing != nullptr) {
-		::Log::WriteToConsoleAndLog(fmt::format(
-		    "[kyty-host-view] guest memory is not imported: {}; a dispatch whose reach is not known binds all mapped "
-		    "guest memory in the mirror first\n",
-		    missing));
-		return;
-	}
+	m_host_pointer_import = missing == nullptr;
+	m_enabled = m_host_pointer_import;
 #ifdef __linux__
 	if (graphics.external_memory_dma_buf_enabled) {
 		const vk::PhysicalDeviceExternalBufferInfo info {.usage = ImportUsage, .handleType = DmaBufHandle};
 		vk::ExternalBufferProperties               properties {};
 		graphics.physical_device.getExternalBufferProperties(&info, &properties);
 		const auto features = properties.externalMemoryProperties.externalMemoryFeatures;
-		if ((features & vk::ExternalMemoryFeatureFlagBits::eImportable) && !(features & vk::ExternalMemoryFeatureFlagBits::eDedicatedOnly)) {
+		const auto page_size = ::sysconf(_SC_PAGESIZE);
+		if (page_size > 0 && std::has_single_bit(static_cast<uint64_t>(page_size)) &&
+		    (features & vk::ExternalMemoryFeatureFlagBits::eImportable) && !(features & vk::ExternalMemoryFeatureFlagBits::eDedicatedOnly)) {
 			m_dma_buf_exporter = ::open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
 		}
 		if (m_dma_buf_exporter >= 0) {
+			m_alignment = std::max(m_host_pointer_import ? m_alignment : PageSize, static_cast<uint64_t>(page_size));
+			m_enabled = true;
 			::Log::WriteToConsoleAndLog("[kyty-host-view] DMA-BUF imports enabled for populated guest backing\n");
 		}
 	}
 #endif
-	m_enabled = true;
+	if (!m_enabled) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-host-view] guest memory is not imported: {}; a dispatch whose reach is not known binds all mapped "
+		    "guest memory in the mirror first\n",
+		    missing));
+	}
 }
 
 GuestHostView::~GuestHostView() {
@@ -327,7 +331,7 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	}
 	if (first >= last || first % m_alignment != 0 || (last - first) % m_alignment != 0 || (first - pointer) % PageSize != 0 ||
 	    (last - first) % PageSize != 0 || guest % PageSize != 0) {
-		Refuse(guest, bytes, "its host pages do not line up with minImportedHostPointerAlignment");
+		Refuse(guest, bytes, "its host pages do not meet the import alignment");
 		return false;
 	}
 	host += first - pointer;
@@ -360,6 +364,10 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	}
 #endif
 	if (handle == ImportHandle) {
+		if (!m_host_pointer_import) {
+			Refuse(guest, bytes, "its backing could not be exported as DMA-BUF");
+			return false;
+		}
 		vk::MemoryHostPointerPropertiesEXT properties {};
 		if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, memory_host, &properties) != vk::Result::eSuccess) {
 			Destroy(import);

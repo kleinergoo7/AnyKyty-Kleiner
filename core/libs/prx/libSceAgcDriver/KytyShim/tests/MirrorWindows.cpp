@@ -1910,6 +1910,9 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	Config::Initialize();
 	Config::Load(Config::ConfigOptions {});
 	KytyShimTests::TestVulkanDevice gpu;
+#ifdef __linux__
+	gpu.host_pointer_import = !sparse_import_only;
+#endif
 	auto&                           graphics = gpu.graphics;
 	if (const auto* unavailable = gpu.Initialize(false, true)) {
 		std::printf("%s: skipped, %s\n", Name, unavailable);
