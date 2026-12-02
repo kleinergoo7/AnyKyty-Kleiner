@@ -108,11 +108,14 @@ uint32_t GatherMip(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Memory
 	const auto rounding = Select(state, TypeF32(state),
 	    Binary(state, spv::OpIEqual, TypeBool(state), mip_filter, ConstantU32(state, 1)),
 	    ConstantF32Value(state, 0.5f), zero);
-	const auto base = Unary(state, spv::OpConvertUToF, TypeF32(state),
-	                        Extract(ctx.Arg(inst, 4), 12, 4));
+	const auto base_level = Extract(ctx.Arg(inst, 4), 12, 4);
+	const auto base = Unary(state, spv::OpConvertUToF, TypeF32(state), base_level);
 	const auto minimum = Binary(state, spv::OpFSub, TypeF32(state),
 	                            LodFixed(ctx.Arg(inst, 3), 8), base);
-	const auto last = ConstantF32Value(state, static_cast<float>(mip_count - 1u));
+	const auto last_view = EmitUMin32(
+	    state, Binary(state, spv::OpISub, TypeU32(state), Extract(ctx.Arg(inst, 4), 16, 4), base_level),
+	    ConstantU32(state, mip_count - 1u));
+	const auto last = Unary(state, spv::OpConvertUToF, TypeF32(state), last_view);
 	auto lod = Binary(state, spv::OpFAdd, TypeF32(state),
 	                  AddressF32(ctx, mem, address, layout.lod),
 	                  Select(state, TypeF32(state), preclamp, rounding, zero));
@@ -122,8 +125,7 @@ uint32_t GatherMip(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Memory
 	lod = EmitGlsl<GLSLstd450FClamp, IR::Type::F32>(state, lod, zero, last);
 	lod = Binary(state, spv::OpFAdd, TypeF32(state), lod,
 	             Select(state, TypeF32(state), preclamp, zero, rounding));
-	const auto mip = EmitUMin32(state, Unary(state, spv::OpConvertFToU, TypeU32(state), lod),
-	                           ConstantU32(state, mip_count - 1u));
+	const auto mip = EmitUMin32(state, Unary(state, spv::OpConvertFToU, TypeU32(state), lod), last_view);
 	const auto mip_none = Binary(state, spv::OpIEqual, TypeBool(state),
 	                            mip_filter, ConstantU32(state, 0));
 	return Select(state, TypeU32(state), mip_none, ConstantU32(state, 0), mip);
@@ -1681,29 +1683,39 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto dimension = image.dimension;
 		const auto result_type = TypeId(state, inst.GetType());
 		const auto zero = image.atomic64 ? ConstantU64(state, 0) : ConstantU32(state, 0);
+		const auto EmitAtomicArm = [&](uint32_t resource) {
+			const auto coord = CoordU32(ctx, mem, *address, dimension);
+			const bool float_atomic = op == IR::ValueOpcode::ImageAtomicFMin32 || op == IR::ValueOpcode::ImageAtomicFMax32;
+			const bool narrow = IR::NarrowImageAtomic(state.program.info.images.at(resource));
+			if (narrow && float_atomic) return zero;
+			const auto pointer      = state.builder.AllocateId();
+			const auto pointer_type = state.builder.Type(spv::OpTypePointer, spv::StorageClassImage,
+			                                             image.atomic64 ? TypeU64(state) : TypeU32(state));
+			state.builder.AddFunction(spv::OpImageTexelPointer, pointer_type, pointer,
+			                          ImageDescriptorPointer(state, resource), coord, ConstantU32(state, 0));
+			if (narrow) return EmitNarrowImageAtomic(ctx, inst, pointer);
+			if (float_atomic) {
+				return AtomicUpdate(state, pointer, IR::ResourceKind::Image, [&](uint32_t old) {
+					return EmitFloatAtomicReplacement(state, old, ctx.Arg(inst, 2),
+					                                  op == IR::ValueOpcode::ImageAtomicFMax32);
+				});
+			}
+			return EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice, spv::MemorySemanticsMaskNone);
+		};
+		const bool armed = image.indirect_root == mem.resource && image.indirect_mapping_offset == IR::RuntimeImageBank &&
+		                   image.indirect_resources.size() > 1u;
 		ctx.Define(inst, EmitValueOrDefaultIfCondition(
 		                     state, ctx.Arg(inst, inst.NumArgs() - 1), result_type, zero, [&]() {
-			           const auto pointer      = state.builder.AllocateId();
-			           const auto pointer_type =
-			               state.builder.Type(spv::OpTypePointer, spv::StorageClassImage,
-			                                  image.atomic64 ? TypeU64(state) : TypeU32(state));
-			           state.builder.AddFunction(spv::OpImageTexelPointer, pointer_type, pointer,
-			                                     ImageDescriptorPointer(state, mem.resource),
-			                                     CoordU32(ctx, mem, *address, dimension),
-			                                     ConstantU32(state, 0));
-			           if (IR::NarrowImageAtomic(image)) return EmitNarrowImageAtomic(ctx, inst, pointer);
-			           if (op == IR::ValueOpcode::ImageAtomicFMin32 ||
-			               op == IR::ValueOpcode::ImageAtomicFMax32) {
-				           return AtomicUpdate(state, pointer, IR::ResourceKind::Image,
-				                               [&](uint32_t old) {
-					                               return EmitFloatAtomicReplacement(
-					                                   state, old, ctx.Arg(inst, 2),
-					                                   op == IR::ValueOpcode::ImageAtomicFMax32);
-				                               });
-			           }
-			           return EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice,
-			                                      spv::MemorySemanticsMaskNone);
-		           }));
+			                     if (!armed) return EmitAtomicArm(mem.resource);
+			                     const auto bank = Binary(
+			                         state, spv::OpBitwiseAnd, TypeU32(state),
+			                         EmitShaderDataDwordLoad(state, state.program.bindings.ImageBankDword() + mem.resource),
+			                         ConstantU32(state, IR::ImageBankArmMask));
+			                     return EmitIndexSwitch(state, bank, static_cast<uint32_t>(image.indirect_resources.size()),
+			                                            result_type, [&](uint32_t arm) {
+				                                            return EmitAtomicArm(image.indirect_resources[arm]);
+			                                            });
+		                     }));
 		return;
 	}
 	ctx.Fail(inst, "has no image SPIR-V emitter");

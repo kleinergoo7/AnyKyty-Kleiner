@@ -760,7 +760,7 @@ int run(const std::filesystem::path& tool, const std::filesystem::path& root) {
     return 0;
 }
 
-enum FormProgram : std::uint32_t { SelectRead, WriteMip, ReadMip, AtomicAdd, FormProgramCount };
+enum FormProgram : std::uint32_t { SelectRead, WriteMip, ReadMip, AtomicAdd, GatherMip, FormProgramCount };
 
 const std::array<std::vector<std::uint32_t>, FormProgramCount> FormCode{{
     {0x7e020280u, 0x7e040280u, 0x7da8000cu, 0xbf880015u, 0xe0302000u, 0x80010200u, 0xbe94047eu, 0xbf8c3f70u,
@@ -770,6 +770,8 @@ const std::array<std::vector<std::uint32_t>, FormProgramCount> FormCode{{
     {0x7e020280u, 0x7e04020cu, 0x4a06000du, 0xf0241108u, 0x00000300u, 0xbf810000u},
     {0x7e020280u, 0x7e04020cu, 0xf0041f08u, 0x00000400u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002040au, 0xbf810000u},
     {0x7e020280u, 0x4a080081u, 0xf0443108u, 0x00000400u, 0x34140084u, 0xbf8c3f70u, 0xe0701000u, 0x8002040au, 0xbf810000u},
+    {0x7e020280u, 0x7e040280u, 0x7e0602f6u, 0xf1100108u, 0x00600401u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u, 0x8002040au,
+     0xbf810000u},
 }};
 
 std::array<std::uint32_t, 4> bufferWords(std::uint64_t address, std::uint32_t stride, std::uint32_t records,
@@ -806,7 +808,7 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
     constexpr std::uint64_t Selected = GuestBase + 0x10000;
     constexpr std::uint64_t Mipped = GuestBase + 0x48000;
     constexpr std::uint64_t Atomics = GuestBase + 0x60000;
-    constexpr std::uint32_t Rows = 12;
+    constexpr std::uint32_t Rows = 14;
     constexpr std::uint32_t TableEntries = 8;
     constexpr std::uint32_t UintTextures = 4;
     constexpr std::uint32_t SelectedTextures = 6;
@@ -895,6 +897,17 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
     add(moved_x, 9u);
     add(signed_counters, 10u);
     add(signed_counters, 11u);
+    const auto gather = [&](const Texture& texture, std::uint32_t row) {
+        std::array<std::uint32_t, 16> user{};
+        std::ranges::copy(tsharp(texture), user.begin());
+        std::ranges::copy(bufferWords(Output + std::uint64_t{row} * RowBytes, 0u, RowBytes), user.begin() + 8);
+        user[12] = 0x12u;
+        user[13] = 0xf00u << 12u;
+        user[14] = 1u << 26u;
+        steps.push_back({GatherMip, user});
+    };
+    gather(five, 12u);
+    gather(three, 13u);
     std::vector<std::uint32_t> filled(Rows * RowBytes / 4u, Fill);
     write(memory, Output, std::span<const std::uint32_t>(filled));
     for (std::uint32_t program = 0; program < FormProgramCount; ++program) {
@@ -981,6 +994,8 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
     check(10, "Sint atomic add", Lanes, [&](std::uint32_t lane) { return static_cast<std::uint32_t>(signed_texels[lane]); });
     check(11, "second Sint atomic add", Lanes,
           [&](std::uint32_t lane) { return static_cast<std::uint32_t>(signed_texels[lane]) + lane + 1u; });
+    check(12, "gather at LOD 4 of five levels", Lanes, [](std::uint32_t) { return 0x2000u; });
+    check(13, "gather at LOD 4 clamped to the last of three levels", Lanes, [](std::uint32_t) { return 0x1000u; });
     const auto builds = buildsByShader(result.log);
     std::uint32_t heap_programs = 0;
     for (const auto& [shader, entry]: builds) {
@@ -992,7 +1007,8 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
     }
     if (failure.empty() && (builds.size() != FormProgramCount || heap_programs != 2u)) {
         failure = std::to_string(builds.size()) + " programs built, " + std::to_string(heap_programs) +
-                  " of them read the heap; the selected table and the mip reader should read it, the mip writer and the atomic should not";
+                  " of them read the heap; the selected table and the mip reader should read it, the mip writer, the atomic and the gather "
+                  "should not";
     }
     if (failure.empty() && result.log.find("takes the exact path") != std::string::npos) {
         failure = "an image of the replay left the heap or the bank for the exact path";
@@ -1005,6 +1021,7 @@ int forms(const std::filesystem::path& tool, const std::filesystem::path& root) 
     }
     if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) std::filesystem::remove_all(root);
     std::cout << "kyty_shim_compute_heap_forms: ok (selected table through the heap, storage mips and atomics as bank data, "
+              << "gathers at an explicit LOD with the mip count read at run time, "
               << builds.size() << " programs, one module each)\n";
     return 0;
 }

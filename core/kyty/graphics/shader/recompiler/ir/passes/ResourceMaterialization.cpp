@@ -173,6 +173,7 @@ std::atomic<uint32_t> g_runtime_image_table_limit {0};
 std::atomic<bool> g_host_r8_srgb_views {true};
 std::atomic<bool> g_host_r8g8_srgb_views {true};
 thread_local std::vector<uint32_t> t_exact_heap_images;
+thread_local bool t_fixed_form_overflow = false;
 
 bool SpecializationFail(std::string_view message) {
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
@@ -340,6 +341,11 @@ SamplerClass ClassifySampler(const ImageResource& image) {
 bool DescriptorIsCube(const DescriptorValue& descriptor) {
 	return static_cast<Prospero::ImageType>((descriptor.dwords[3] >> 28u) & 0xfu) ==
 	       Prospero::ImageType::kCube;
+}
+
+static bool ReadsMipCountAtRunTime(const ResourcePlan& program, uint32_t root) {
+	return program.stage == ShaderType::Compute && root < program.info.images.size() &&
+	       program.info.images[root].mip_mode == ImageMipMode::Dynamic;
 }
 
 uint32_t ImageMipCount(const ImageResource& image, const DescriptorValue& descriptor) {
@@ -1312,7 +1318,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	const auto selected_keys = byte_keys ? std::span<const uint32_t>(byte_offsets)
 	                                    : std::span<const uint32_t>(keys);
 	const auto key_count = sources.empty() ? selected_keys.size() : sources.size();
-	if (fixed_keys != 0u && key_count > fixed_keys) return false;
+	if (fixed_keys != 0u && key_count > fixed_keys) {
+		t_fixed_form_overflow = true;
+		return false;
+	}
 	const bool stable_layout = g_stable_indirect_layouts.load(std::memory_order_relaxed);
 	const auto key_capacity  = fixed_keys != 0u ? size_t {fixed_keys} : !stable_layout ? key_count : std::max<size_t>(
 	    program.stage == ShaderType::Compute ? g_compute_indirect_keys.load(std::memory_order_relaxed)
@@ -1352,7 +1361,10 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 	}
 	if (fixed_keys != 0u) {
 		const auto children = descriptors.size() - children_begin;
-		if (children > fixed_children) return false;
+		if (children > fixed_children) {
+			t_fixed_form_overflow = true;
+			return false;
+		}
 		auto child          = root_resource;
 		child.indirect_root = resource_index;
 		for (auto padded = children; padded < fixed_children; ++padded) {
@@ -2009,7 +2021,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		    (base.atomic && base.resource_class != ImageResourceClass::Storage)) {
 			return SpecializationFail(fmt::format("image resource {} has an invalid class", i));
 		}
-		image.mip_count = ImageMipCount(base, descriptor);
+		image.mip_count = ReadsMipCountAtRunTime(program, base_index) ? ImageBankMipViews : ImageMipCount(base, descriptor);
 		if (NullImageDescriptor(descriptor)) {
 			image.numeric_class = base.atomic ? Prospero::TextureNumericClass::Uint
 			                                  : Prospero::TextureNumericClass::Float;
@@ -3114,7 +3126,23 @@ static ResourceSpecialization::Image GraphicsAtomicArm(const ImageResource& imag
 	return arm;
 }
 
-static bool FillGraphicsAtomicImage(const ResourcePlan& program, uint32_t index, ResourceSnapshot& snapshot) {
+static ResourceSpecialization::Image GraphicsNarrowAtomicArm(const ImageResource& image, uint32_t index) {
+	auto arm              = GraphicsAtomicArm(image, index);
+	arm.conversion_format = Prospero::BufferFormat::k8UInt;
+	return arm;
+}
+
+static uint32_t GraphicsNarrowAtomicView(const ResourcePlan& program, uint32_t index,
+                                         const ResourceSpecialization& specialization) {
+	if (program.info.images[index].atomic64) return UINT32_MAX;
+	for (size_t view = program.info.images.size(); view < specialization.images.size(); ++view) {
+		if (specialization.images[view].indirect_root == index) return static_cast<uint32_t>(view);
+	}
+	return UINT32_MAX;
+}
+
+static bool FillGraphicsAtomicImage(const ResourcePlan& program, uint32_t index, ResourceSnapshot& snapshot,
+                                    const ResourceSpecialization& specialization) {
 	const auto& image = program.info.images[index];
 	if (snapshot.graphics_image_banks.size() <= index) snapshot.graphics_image_banks.resize(index + 1u, 0u);
 	snapshot.graphics_image_banks[index] = ShaderImageIdentitySwizzle << ImageBankSwizzleShift;
@@ -3123,13 +3151,15 @@ static bool FillGraphicsAtomicImage(const ResourcePlan& program, uint32_t index,
 	    !WalkedDescriptor(program, image.source, value) || NullImageDescriptor(value) || !ValidImageDescriptor(value))
 		return false;
 	const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
-	if (!Prospero::IsSupportedAtomicImageFormat(format, image.atomic64) ||
-	    (!image.atomic64 && format == Prospero::BufferFormat::k8UInt) || Prospero::IsFmaskTextureFormat(format) ||
-	    ImageConversionFormat(format) != Prospero::BufferFormat::kInvalid || DescriptorIsCube(value) ||
-	    DescriptorDimension(value, image.dimension) != image.dimension ||
+	const bool narrow = !image.atomic64 && format == Prospero::BufferFormat::k8UInt;
+	const auto view   = narrow ? GraphicsNarrowAtomicView(program, index, specialization) : index;
+	if ((!narrow && !Prospero::IsSupportedAtomicImageFormat(format, image.atomic64)) || view == UINT32_MAX ||
+	    Prospero::IsFmaskTextureFormat(format) || ImageConversionFormat(format) != Prospero::BufferFormat::kInvalid ||
+	    DescriptorIsCube(value) || DescriptorDimension(value, image.dimension) != image.dimension ||
 	    CanonicalStorageSwizzle(DescriptorImageSwizzle(value), format) != ShaderImageIdentitySwizzle)
 		return false;
-	snapshot.images[index] = value;
+	snapshot.images[view] = value;
+	snapshot.graphics_image_banks[index] |= narrow ? 1u : 0u;
 	return true;
 }
 
@@ -3267,7 +3297,10 @@ bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shap
 			continue;
 		}
 		if (shape.images[i].indirect_mapping_offset == RuntimeImageBank) {
-			if (plan.info.images[i].atomic) continue;
+			if (plan.info.images[i].atomic) {
+				if (!plan.info.images[i].atomic64) shape.images.push_back(GraphicsNarrowAtomicArm(plan.info.images[i], i));
+				continue;
+			}
 			const auto kinds = BankKinds(plan.info.images[i]);
 			for (size_t arm = 1; arm < kinds.size(); ++arm) {
 				auto child                    = BankArm(plan.info.images[i], kinds[arm]);
@@ -3333,6 +3366,17 @@ static bool LiveFormattedBindable(const ResourcePlan& plan, uint32_t index, uint
 static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
                              const ResourceSpecialization::Buffer& buffer);
 
+thread_local std::string t_generic_graphics_refusal;
+
+static bool RefuseGenericGraphics(std::string reason) {
+	t_generic_graphics_refusal = std::move(reason);
+	return false;
+}
+
+std::string TakeGenericGraphicsRefusal() {
+	return std::exchange(t_generic_graphics_refusal, {});
+}
+
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
                          const ResourceSpecialization& live, const ResourceSpecialization& generic) {
 	const auto bank_root = [&](size_t root) {
@@ -3349,17 +3393,31 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 	    live.buffers.size() != generic.buffers.size() || snapshot.buffers.size() != generic.buffers.size() ||
 	    snapshot.images.size() != live.images.size() || snapshot.samplers.size() != live.samplers.size() ||
 	    plan.info.buffers.size() != live.buffers.size() ||
-	    plan.info.images.size() + selected_views != live.images.size()) return false;
+	    plan.info.images.size() + selected_views != live.images.size()) {
+		std::string roots;
+		for (size_t root = 0; root < plan.info.images.size(); ++root) {
+			const auto children = [&](const ResourceSpecialization& shape) {
+				return std::ranges::count_if(std::span(shape.images).subspan(std::min(plan.info.images.size(), shape.images.size())),
+				                             [&](const ResourceSpecialization::Image& view) { return view.indirect_root == root; });
+			};
+			const auto had = children(live), wanted = children(generic);
+			if (had != wanted) roots += fmt::format(" root {} has {} views for {}", root, had, wanted);
+		}
+		return RefuseGenericGraphics(fmt::format(
+		    "counts: images {} for {} ({} roots, {} selected views), samplers {} for {}{}, buffers {} for {}{}", live.images.size(),
+		    generic.images.size(), plan.info.images.size(), selected_views, live.samplers.size(), generic.samplers.size(),
+		    live.samplers == generic.samplers ? "" : " differ", live.buffers.size(), generic.buffers.size(), roots));
+	}
 	const auto banks = std::move(snapshot.graphics_image_banks);
 	snapshot.graphics_image_banks.assign(live.images.size(), 0);
 	for (size_t i = 0; i < live.images.size(); ++i) {
 		const auto root = i < plan.info.images.size() ? i : live.images[i].indirect_root;
-		if (root >= plan.info.images.size()) return false;
+		if (root >= plan.info.images.size()) return RefuseGenericGraphics(fmt::format("image {} has no root", i));
 		const auto& image = plan.info.images[root];
 		auto expected = generic.images[i];
 		if (bank_root(root)) {
 			if (i == root && i < banks.size()) snapshot.graphics_image_banks[i] = banks[i];
-			if (live.images[i] != expected) return false;
+			if (live.images[i] != expected) return RefuseGenericGraphics(fmt::format("bank image {} differs from its form", i));
 			continue;
 		}
 		if (expected.indirect_root == i && expected.indirect_search_iterations == 0u && !expected.heap) {
@@ -3369,21 +3427,34 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 			     live.images[i].numeric_class == Prospero::TextureNumericClass::Sint))
 				expected.numeric_class = live.images[i].numeric_class;
 		}
-		if (live.images[i] != expected) return false;
+		if (live.images[i] != expected)
+			return RefuseGenericGraphics(fmt::format("image {} of root {} differs from its form (class {}/{}, dimension {}/{}, "
+			                                         "mips {}/{}, conversion {}/{}, heap {}/{}, mapping {}/{}, keys {}/{})",
+			                                         i, root, static_cast<uint32_t>(live.images[i].numeric_class),
+			                                         static_cast<uint32_t>(expected.numeric_class),
+			                                         static_cast<uint32_t>(live.images[i].dimension),
+			                                         static_cast<uint32_t>(expected.dimension), live.images[i].mip_count,
+			                                         expected.mip_count, static_cast<uint32_t>(live.images[i].conversion_format),
+			                                         static_cast<uint32_t>(expected.conversion_format), live.images[i].heap,
+			                                         expected.heap, live.images[i].indirect_mapping_offset,
+			                                         expected.indirect_mapping_offset, live.images[i].indirect_search_iterations,
+			                                         expected.indirect_search_iterations));
 		if ((image.written || image.atomic) &&
 		    (NullImageDescriptor(snapshot.images[i]) || !ValidImageDescriptor(snapshot.images[i], image.r128)))
-			return false;
+			return RefuseGenericGraphics(fmt::format("written image {} has no valid descriptor", i));
 	}
 	for (uint32_t i = 0; i < live.buffers.size(); ++i) {
 		auto buffer = live.buffers[i];
 		const auto& resource = plan.info.buffers[i];
 		ShaderBufferResource descriptor;
-		if (!DecodeBufferDescriptor(snapshot.buffers[i], descriptor)) return false;
-		if ((resource.written || resource.atomic) && (!descriptor.Base48() || !descriptor.GetSize())) return false;
+		if (!DecodeBufferDescriptor(snapshot.buffers[i], descriptor))
+			return RefuseGenericGraphics(fmt::format("buffer {} descriptor", i));
+		if ((resource.written || resource.atomic) && (!descriptor.Base48() || !descriptor.GetSize()))
+			return RefuseGenericGraphics(fmt::format("written buffer {} is empty", i));
 		if ((generic.buffers[i].packed_stride & RuntimeBufferAddressing) != 0u) {
 			if (descriptor.AddTid() || buffer.indirect_root != BufferResource::NoIndirectBuffer ||
 			    (resource.formatted && !LiveFormattedBindable(plan, i, generic.buffers[i].packed_stride, descriptor)))
-				return false;
+				return RefuseGenericGraphics(fmt::format("buffer {} reached by address", i));
 			continue;
 		}
 		const bool empty_records = descriptor.NumRecords() == 0u;
@@ -3407,23 +3478,26 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 		}
 #endif
 		if (resource.formatted) {
-			if (((descriptor.Base48() | descriptor.GetSize()) & 3u) != 0u) return false;
+			if (((descriptor.Base48() | descriptor.GetSize()) & 3u) != 0u)
+				return RefuseGenericGraphics(fmt::format("formatted buffer {} alignment", i));
 			const auto components = FormattedReadComponents(plan, i);
 			if (components != 0u) {
 				const auto format = Format::GetFormatInfo(buffer.descriptor_format);
-				if (!empty_records && format.type == Format::ComponentType::Unknown) return false;
+				if (!empty_records && format.type == Format::ComponentType::Unknown)
+					return RefuseGenericGraphics(fmt::format("formatted buffer {} format", i));
 				if (format.type != Format::ComponentType::Unknown) {
 					for (uint32_t component = 0; component < 4u; ++component) {
 						if ((components & (1u << component)) != 0u &&
 						    Format::ResolveFormattedSource(format, GetDstSel(buffer.descriptor_swizzle, component)).kind ==
-						        Format::FormattedSourceKind::Invalid) return false;
+						        Format::FormattedSourceKind::Invalid)
+							return RefuseGenericGraphics(fmt::format("formatted buffer {} component {}", i, component));
 					}
 				}
 			}
 			buffer.descriptor_format = Prospero::BufferFormat::kInvalid;
 			buffer.descriptor_swizzle = DstSel(4, 5, 6, 7);
 		}
-		if (!(buffer == generic.buffers[i])) return false;
+		if (!(buffer == generic.buffers[i])) return RefuseGenericGraphics(fmt::format("buffer {} differs from its form", i));
 	}
 	snapshot.images.resize(generic.images.size(), {.dword_count = 8});
 	for (size_t i = live.images.size(); i < generic.images.size(); ++i) {
@@ -3777,9 +3851,14 @@ DescriptorValue RuntimeSamplerCandidate(const SamplerResource& sampler) {
 }
 
 thread_local bool t_indirect_sampler_failure = false;
+thread_local bool t_generic_sampler_failure  = false;
 
 bool IndirectSamplerMaterializationFailed() {
 	return t_indirect_sampler_failure;
+}
+
+bool GenericSamplerMaterializationFailed() {
+	return t_generic_sampler_failure;
 }
 
 struct FixedCandidates {
@@ -3869,6 +3948,8 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
                                      [[maybe_unused]] bool prefer_heap_tables) {
 	t_indirect_buffer_failure = false;
 	t_indirect_sampler_failure = false;
+	t_generic_sampler_failure  = false;
+	t_fixed_form_overflow      = false;
 	t_record_blocks.clear();
 	t_fixed_images.clear();
 	const SlotViews slot_views(program.stage == ShaderType::Compute ? views : std::span<const ResourceSpecialization::Image> {});
@@ -4100,6 +4181,11 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			MarkFixedImage(i);
 			specialization.images[i] = GraphicsAtomicArm(program.info.images[i], i);
 			snapshot.images[i]       = {.dword_count = 8u};
+			if (!program.info.images[i].atomic64) {
+				MarkFixedImage(specialization.images.size());
+				specialization.images.push_back(GraphicsNarrowAtomicArm(program.info.images[i], i));
+				snapshot.images.push_back({.dword_count = 8u});
+			}
 			continue;
 		}
 		const auto& image = program.info.images[i];
@@ -4161,6 +4247,9 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				continue;
 			}
 			const bool bounded_table = IsBoundedDescriptorTable(program, indirect);
+			const auto first_child   = snapshot.images.size();
+			const auto first_view    = specialization.images.size();
+			const auto mapping_words = snapshot.flattened_srt.size();
 			if (!MaterializeIndirectDescriptor(
 			        program, image.source, i, 8u, image.r128 ? 4u : 8u, observed, snapshot, snapshot.images,
 			        specialization.images, [&](DescriptorValue& value) {
@@ -4174,6 +4263,22 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				return fixed.keys != 0u || !fixed_heap.views.empty()
 				           ? false
 				           : resource_failed("image", i, image.source, snapshot.images.size());
+			}
+			const auto& selected = specialization.images[i];
+			const bool  idle_selection =
+			    fixed.keys != 0u && !selected.heap && selected.indirect_mapping_offset == mapping_words &&
+			    mapping_words < snapshot.flattened_srt.size() &&
+			    (snapshot.flattened_srt[mapping_words] == 0u ||
+			     (NullImageDescriptor(snapshot.images[i]) &&
+			      std::all_of(snapshot.images.begin() + static_cast<std::ptrdiff_t>(first_child), snapshot.images.end(),
+			                  [](const DescriptorValue& value) { return NullImageDescriptor(value); })));
+			if (idle_selection) {
+				snapshot.images.resize(first_child);
+				specialization.images.resize(first_view);
+				snapshot.flattened_srt.resize(mapping_words);
+				snapshot.images[i] = {.dword_count = 8u};
+				AppendIdleCandidates(snapshot.flattened_srt, snapshot.images, specialization.images,
+				                     std::span(fixed_layout->images), i, 8u, fixed.keys);
 			}
 		} else {
 			if (!evaluate(image.source, snapshot.images[i])) {
@@ -4212,6 +4317,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 				        program, source, i, 4u, 4u, observed, snapshot, snapshot.samplers,
 				        specialization.samplers,
 				        [](DescriptorValue&) { return true; }, fixed.keys, fixed.children)) {
+					t_generic_sampler_failure = fixed_layout != nullptr && !t_fixed_form_overflow;
 					if (fixed.keys != 0u) return false;
 					t_indirect_sampler_failure = true;
 					return resource_failed("sampler", i, source, snapshot.samplers.size());
@@ -4243,7 +4349,7 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 			return false;
 		}
 		if (banked[i] == 2u) {
-			if (!FillGraphicsAtomicImage(program, i, snapshot)) return GraphicsImageExact(program, i);
+			if (!FillGraphicsAtomicImage(program, i, snapshot, specialization)) return GraphicsImageExact(program, i);
 			continue;
 		}
 		if (banked[i] != 0u && graphics && !GraphicsBankViewable(program, i)) return GraphicsImageExact(program, i);
@@ -4680,9 +4786,143 @@ void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization
 	specialization.images = std::move(images);
 }
 
+void ReadComputeMipCountsAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization) {
+	const auto roots = static_cast<uint32_t>(plan.info.images.size());
+	for (uint32_t index = 0; index < specialization.images.size(); ++index) {
+		auto& view = specialization.images[index];
+		if (ReadsMipCountAtRunTime(plan, index < roots ? index : view.indirect_root)) view.mip_count = ImageBankMipViews;
+	}
+}
+
 void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words) {
+	ReadComputeMipCountsAtRunTime(plan, specialization);
 	ReadComputeBufferAddressesAtRunTime(plan, specialization);
 	ReadComputeImagesAtRunTime(plan, specialization, call_words);
+}
+
+static bool ComputeSelectionSource(const ResourcePlan& plan, uint32_t source) {
+	if (source >= plan.descriptor_sources.size() || !plan.descriptor_sources[source].indirect_descriptor) return false;
+	const auto& indirect = *plan.descriptor_sources[source].indirect_descriptor;
+	if (indirect.pointer_table) return indirect.pointer_table->buffer;
+	return !indirect.table_array && (!IsBoundedDescriptorTable(plan, indirect) || indirect.selector.has_value());
+}
+
+template <class View>
+static std::optional<uint32_t> SearchedListEnd(const View& view) {
+	if (view.indirect_search_iterations == 0u) return std::nullopt;
+	return view.indirect_mapping_offset + 1u + (2u << (view.indirect_search_iterations - 1u));
+}
+
+void AddComputeSelectionForms(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words) {
+	const auto roots = static_cast<uint32_t>(plan.info.images.size());
+	if (plan.stage != ShaderType::Compute || specialization.images.size() < roots ||
+	    specialization.buffers.size() < plan.info.buffers.size())
+		return;
+	const auto data   = ComputeDataImages(plan, specialization);
+	auto       offset = static_cast<uint32_t>(plan.srt_reads.size()) + call_words;
+	for (uint32_t root = 0; root < roots; ++root) {
+		if (!ComputeHeapImage(plan, root) || data[root] != 1u) continue;
+		const auto& view = specialization.images[root];
+		if (!view.heap || view.indirect_root != root || view.indirect_mapping_offset != offset) return;
+		offset += 3u;
+	}
+	for (uint32_t index = 0; index < plan.info.buffers.size(); ++index) {
+		const auto& buffer = specialization.buffers[index];
+		if (buffer.indirect_root != index) continue;
+		const auto end = SearchedListEnd(buffer);
+		if (!end || buffer.indirect_mapping_offset != offset) return;
+		offset = *end;
+	}
+	const auto indirect = [&](uint32_t root) -> const DescriptorSource::IndirectDescriptor* {
+		const auto source = plan.info.images[root].source;
+		return source < plan.descriptor_sources.size() && plan.descriptor_sources[source].indirect_descriptor
+		           ? &*plan.descriptor_sources[source].indirect_descriptor : nullptr;
+	};
+	const auto keys  = static_cast<uint32_t>(g_compute_indirect_keys.load(std::memory_order_relaxed));
+	const auto views = g_compute_indirect_images.load(std::memory_order_relaxed);
+	auto       shape = specialization.images;
+	std::vector<std::vector<ResourceSpecialization::Image>> children(roots);
+	bool forms = false;
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto* table = indirect(root);
+		if (data[root] != 0u || table == nullptr || table->table_array) continue;
+		auto& view = shape[root];
+		if (view.indirect_root == root) {
+			const auto end = SearchedListEnd(view);
+			if (forms || view.heap || !end || view.indirect_mapping_offset != offset) return;
+			offset = *end;
+			continue;
+		}
+		if (view.indirect_root != ImageResource::NoIndirectImage || !ComputeSelectionSource(plan, plan.info.images[root].source))
+			continue;
+		auto child                      = view;
+		child.indirect_root             = root;
+		view.indirect_root              = root;
+		view.indirect_mapping_offset    = offset;
+		view.indirect_search_iterations = std::bit_width(keys);
+		children[root].assign(views - 1u, child);
+		offset += 1u + keys * 2u;
+		forms = true;
+	}
+	if (!forms) return;
+	for (uint32_t index = 0; index < plan.info.samplers.size() && index < specialization.samplers.size(); ++index) {
+		if (specialization.samplers[index].indirect_root == index) return;
+	}
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto* table = indirect(root);
+		const auto& view  = specialization.images[root];
+		if (table != nullptr && table->table_array &&
+		    (view.indirect_root != ImageResource::NoIndirectImage || view.heap || view.table != ImageResource::NoImageTable ||
+		     view.table_capacity != 0u))
+			return;
+	}
+	for (const auto& added: children) shape.insert(shape.end(), added.begin(), added.end());
+	specialization.images = std::move(shape);
+}
+
+template <class Views, class Padded>
+static void PadSelectionLists(Views& views, size_t roots, size_t floor, Padded&& padded) {
+	if (views.size() < roots) return;
+	for (size_t root = 0; root < roots; ++root) {
+		if (views[root].indirect_root != root || !padded(static_cast<uint32_t>(root), views[root])) continue;
+		size_t children = 0;
+		size_t last     = 0;
+		for (size_t index = roots; index < views.size(); ++index) {
+			if (views[index].indirect_root != root) continue;
+			++children;
+			last = index;
+		}
+		if (children == 0u) continue;
+		const auto total = std::max(floor, std::bit_ceil(children + 1u));
+		if (children + 1u >= total) continue;
+		const auto child = views[last];
+		views.insert(views.begin() + static_cast<std::ptrdiff_t>(last + 1u), total - 1u - children, child);
+	}
+}
+
+void PadComputeSelections(const ResourcePlan& plan, ResourceSpecialization& specialization) {
+	if (plan.stage != ShaderType::Compute) return;
+	const auto floor = g_compute_indirect_images.load(std::memory_order_relaxed);
+	const auto indirect = [&](uint32_t source) -> const DescriptorSource::IndirectDescriptor* {
+		return source < plan.descriptor_sources.size() && plan.descriptor_sources[source].indirect_descriptor
+		           ? &*plan.descriptor_sources[source].indirect_descriptor : nullptr;
+	};
+	PadSelectionLists(specialization.images, plan.info.images.size(), floor,
+	                  [&](uint32_t root, const ResourceSpecialization::Image& view) {
+		                  const auto* table = indirect(plan.info.images[root].source);
+		                  return table != nullptr && !table->table_array && !view.heap &&
+		                         view.indirect_mapping_offset != RuntimeImageBank;
+	                  });
+	PadSelectionLists(specialization.buffers, plan.info.buffers.size(), floor,
+	                  [&](uint32_t root, const ResourceSpecialization::Buffer&) {
+		                  return indirect(plan.info.buffers[root].source) != nullptr;
+	                  });
+	PadSelectionLists(specialization.samplers, plan.info.samplers.size(), floor,
+	                  [&](uint32_t root, const ResourceSpecialization::Sampler& view) {
+		                  const auto* table = indirect(plan.info.samplers[root].source);
+		                  return table != nullptr && ((table->pointer_table && table->pointer_table->buffer) ||
+		                                              view.indirect_search_iterations == 0u);
+	                  });
 }
 
 static uint32_t StorageArm(const ImageResource& image, const DescriptorValue& value, uint32_t& swizzle) {
@@ -4842,8 +5082,10 @@ bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runt
 		snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
 		return true;
 	}
-	return MaterializeResourcesForViews(plan, runtime, snapshot, live, generic.images, nullptr, nullptr, &generic) &&
-	       BindGenericGraphics(plan, snapshot, live, generic);
+	t_generic_graphics_refusal.clear();
+	if (!MaterializeResourcesForViews(plan, runtime, snapshot, live, generic.images, nullptr, nullptr, &generic))
+		return RefuseGenericGraphics(t_generic_graphics_refusal.empty() ? "materialization" : t_generic_graphics_refusal);
+	return BindGenericGraphics(plan, snapshot, live, generic);
 }
 
 bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& snapshot,
@@ -5047,7 +5289,7 @@ void SetComputeIndirectFloors(size_t keys, size_t images) {
 }
 
 void ConfigureRecompiler() {
-	SetComputeIndirectFloors(256u, 8u);
+	SetComputeIndirectFloors(256u, 16u);
 }
 
 bool ResourceSpecializationFits(const Program& program, const ResourceSpecialization& specialization) {

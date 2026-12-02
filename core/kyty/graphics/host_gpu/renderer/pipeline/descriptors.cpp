@@ -4693,9 +4693,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		binding.bank_mip_views = false;
 		if (resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
 			const auto levels = binding.desc.view_info.level_count;
-			binding.bank_mip_views = resource.indirect_root != ShaderRecompiler::IR::ImageResource::NoIndirectImage &&
-			                         resource.indirect_mapping_offset == ShaderRecompiler::IR::RuntimeImageBank &&
-			                         resource.mip_count == ShaderRecompiler::IR::ImageBankMipViews;
+			binding.bank_mip_views = resource.mip_count == ShaderRecompiler::IR::ImageBankMipViews;
 			EXIT_IF(resource.mip_count == 0u || levels == 0u || levels > resource.mip_count ||
 			        (levels != resource.mip_count && !binding.bank_mip_views));
 			binding.mip_views.reserve(levels);

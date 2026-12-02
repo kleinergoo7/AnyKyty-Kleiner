@@ -97,6 +97,17 @@ struct StageLibraryStates {
 
 [[nodiscard]] StageLibraryStates ChooseStageLibraryStates(std::span<const GraphicsPipelineKey> recorded);
 
+[[nodiscard]] inline bool RectListPreRasterization(const GraphicsPipelineKey&                 key,
+                                                   const std::array<const ShaderModule*, 4>& stages) {
+	return key.static_params.patch_control_points != 0 && stages[0] != nullptr && stages[1] == nullptr &&
+	       stages[2] == nullptr && stages[3] != nullptr && stages[0]->info.stage == ShaderType::Vertex;
+}
+
+[[nodiscard]] inline bool StagePart(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages) {
+	if (RectListPreRasterization(key, stages)) return true;
+	return (stages[0] == nullptr || stages[3] == nullptr) && key.static_params.patch_control_points == 0;
+}
+
 [[nodiscard]] inline bool RecordedLibrariesWanted(const std::array<const ShaderModule*, 4>& stages) {
 	return stages[0] != nullptr && (stages[3] != nullptr || std::ranges::any_of(stages, [](const ShaderModule* stage) {
 		       return stage != nullptr && stage->info.bindings.generic_graphics;

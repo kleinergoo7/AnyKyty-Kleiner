@@ -338,6 +338,8 @@ struct PipelineCache::ManifestState {
 	std::vector<std::string>           module_failure;
 	std::unordered_map<uint64_t, std::string> refused_generics;
 	std::unordered_map<uint64_t, std::string> refused_recipes;
+	uint32_t                                  adding_records = 0;
+	std::vector<std::pair<ManifestModule, std::vector<uint32_t>>> deferred_sampler_forms;
 	std::unordered_multimap<uint64_t, uint32_t> sampler_plan_modules;
 	std::unordered_set<uint64_t>       known_code;
 	bool                               known_code_read = false;
@@ -383,6 +385,7 @@ struct PipelineCache::ManifestState {
 	uint32_t                              pipelines_failed = 0;
 	uint32_t                              generic_refused  = 0;
 	uint32_t                              pipelines_skipped = 0;
+	uint32_t                              pre_rasterization_requests = 0;
 	uint32_t                              promoted_jobs     = 0;
 	size_t                                restored_graphics = 0;
 	uint32_t                              compute          = 0;
@@ -781,7 +784,8 @@ struct PipelineCache::ManifestState {
 	[[nodiscard]] uint32_t ModulesDone() const { return built + found + failed + generic_refused + superseded_modules; }
 
 	[[nodiscard]] uint32_t PipelinesDone() const {
-		return pipelines + pipelines_known + pipelines_failed + pipelines_skipped + superseded_pipelines;
+		return pipelines + pipelines_known + pipelines_failed + pipelines_skipped + superseded_pipelines +
+		       pre_rasterization_requests;
 	}
 
 	[[nodiscard]] bool Runnable(uint32_t index) const {
@@ -1736,24 +1740,33 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	const auto supported = [&](const ManifestModule& module) {
 		return module.stage != ShaderType::Mesh || m_graphics.mesh_shader_enabled;
 	};
-	auto next_module = static_cast<uint32_t>(state.warm_modules.size());
+	std::vector<uint64_t> identities(loaded.modules.size());
 	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
-		auto& module = loaded.modules[i];
+		const auto& module = loaded.modules[i];
+		identities[i]      = ManifestModuleIdentity(module, StaticKey(module));
 		if (!supported(module)) {
 			++unsupported;
 			ManifestLog("[kyty-startup] unresolved_module stage={} program={:016x} variant={:016x} reason=unsupported_stage",
-			            static_cast<unsigned>(module.stage), module.ProgramHash(),
-			            ManifestModuleIdentity(module, StaticKey(module)));
-			continue;
+			            static_cast<unsigned>(module.stage), module.ProgramHash(), identities[i]);
 		}
-		const auto [found, inserted] = state.warm_index.try_emplace(
-		    ManifestModuleIdentity(module, StaticKey(module)), next_module);
+	}
+	std::unique_lock records_lock(state.mutex);
+	const auto       locked = std::chrono::steady_clock::now();
+#if defined(ANYPS5_KYTY)
+	++state.adding_records;
+#endif
+	auto next_module = static_cast<uint32_t>(state.warm_modules.size());
+	for (uint32_t i = 0; i < loaded.modules.size(); i++) {
+		if (!supported(loaded.modules[i])) continue;
+		const auto [found, inserted] = state.warm_index.try_emplace(identities[i], next_module);
 		if (inserted) {
 			new_modules.push_back(i);
 			next_module++;
 		}
 		indices[i] = found->second;
 	}
+	const auto lock_held = std::chrono::steady_clock::now() - locked;
+	records_lock.unlock();
 	for (uint32_t i = 0; i < loaded.pipelines.size(); i++) {
 		auto& pipeline = loaded.pipelines[i];
 		const bool unsupported_stage = std::ranges::any_of(pipeline.stages, [&](auto stage) {
@@ -1825,7 +1838,13 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 	{
 		std::scoped_lock lock(state.mutex);
 		state.unsupported += unsupported;
-		if (new_modules.empty() && new_pipelines.empty()) return {0, 0};
+		if (new_modules.empty() && new_pipelines.empty()) {
+#if defined(ANYPS5_KYTY)
+			AddDeferredSamplerForms();
+			state.available.notify_all();
+#endif
+			return {0, 0};
+		}
 		const auto first_module = static_cast<uint32_t>(state.warm_modules.size());
 		for (const auto loaded_index: new_modules) {
 			state.warm_modules.push_back(std::move(loaded.modules[loaded_index]));
@@ -1988,13 +2007,16 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 			state.startup_total += static_cast<uint32_t>(new_modules.size() + new_pipelines.size());
 		}
 		state.logged_idle = false;
+#if defined(ANYPS5_KYTY)
+		AddDeferredSamplerForms();
+#endif
 	}
 	state.available.notify_all();
 	if (state.watcher.joinable()) {
 		ManifestLog("Pipeline manifest: {} new modules, {} new pipelines and {} tessellation "
-		            "layouts from {}",
+		            "layouts from {} (the manifest lock was held {:.3f} ms to place the new modules)",
 		            new_modules.size(), new_pipelines.size(), new_layouts,
-		            Common::PathToString(state.shared_path));
+		            Common::PathToString(state.shared_path), Seconds(lock_held) * 1000.0);
 	}
 	return {static_cast<uint32_t>(new_modules.size()), static_cast<uint32_t>(new_pipelines.size())};
 }
@@ -4334,8 +4356,11 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 			};
 			if (!state.available.wait(lock, stop, [&] {
 				    if (state.admission_closed) return true;
-				    translate   = false;
-				    compile_job = state.NextWantedCompile();
+				    translate    = false;
+				    module_job   = state.module_jobs.end();
+				    pipeline_job = state.pipeline_jobs.end();
+				    restore_job  = m_restore_jobs.end();
+				    compile_job  = state.NextWantedCompile();
 				    if (compile_job) return true;
 				    if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
 					    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
@@ -4467,6 +4492,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 	std::vector<uint32_t> plain_spirv;
 	std::string           refusal;
 	bool                  generic_refusal = false;
+	const bool            sampler_form    = record.generic_graphics && record.runtime_samplers;
 
 	const auto build_compute = [&](const ShaderModule* module) {
 		if (module == nullptr || module->info.stage != ShaderType::Compute) return;
@@ -4504,11 +4530,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		{
 			std::scoped_lock lock(state.mutex);
 			state.modules[index] = module;
-			if (module == nullptr && generic_refusal) {
+			if (module == nullptr && (generic_refusal || sampler_form)) {
 				state.module_refused[index] = 1;
-				state.module_failure[index] = refusal;
+				state.module_failure[index] = refusal.empty() ? "unknown" : refusal;
 				state.generic_refused++;
-				state.refused_generics.insert_or_assign(record.ProgramHash(), refusal);
+				if (!sampler_form) state.refused_generics.insert_or_assign(record.ProgramHash(), refusal);
 			} else if (module == nullptr) {
 				state.module_failed[index] = 1;
 				state.module_failure[index] = refusal.empty() ? "unknown" : refusal;
@@ -4538,8 +4564,9 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 					state.module_generation.fetch_add(1, std::memory_order_release);
 				}
 			}
-			const auto stage = module != nullptr ? ManifestStage::Built
-			                   : generic_refusal ? ManifestStage::Refused : ManifestStage::Failed;
+			const auto stage = module != nullptr                     ? ManifestStage::Built
+			                   : generic_refusal || sampler_form ? ManifestStage::Refused
+			                                                     : ManifestStage::Failed;
 			for (const auto pipeline: state.module_pipelines[index]) {
 				const auto change = SettleManifestStage(state.missing_modules[pipeline], stage);
 				state.pipelines_skipped += change.skipped;
@@ -4552,6 +4579,11 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 			state.DecideGeneric(index);
 		}
 		state.available.notify_all();
+#if defined(ANYPS5_KYTY)
+		if (module != nullptr && record.generic_graphics && record.stage == ShaderType::Pixel && !record.runtime_samplers &&
+		    record.back_hash == 0 && module->plan != nullptr && ShaderRecompiler::IR::HasIndirectSamplers(*module->plan))
+			QueueGenericSamplerForm(record, code);
+#endif
 		build_compute(module);
 		if (native && record.stage == ShaderType::Compute &&
 		    (module == nullptr || module->info.info.ray_query)) {
@@ -4765,6 +4797,57 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 }
 
 #if defined(ANYPS5_KYTY)
+void PipelineCache::QueueGenericSamplerForm(const ManifestModule& form, std::span<const uint32_t> words) {
+	auto sister             = form;
+	sister.runtime_samplers = true;
+	sister.from_assets      = false;
+	auto&            state  = *m_manifest;
+	std::scoped_lock lock(state.mutex);
+	if (state.adding_records != 0) {
+		state.deferred_sampler_forms.emplace_back(std::move(sister), std::vector<uint32_t>(words.begin(), words.end()));
+		return;
+	}
+	AddGenericSamplerForm(std::move(sister), words);
+	state.available.notify_all();
+}
+
+void PipelineCache::AddDeferredSamplerForms() {
+	auto& state = *m_manifest;
+	if (--state.adding_records != 0) return;
+	for (auto& [sister, words]: std::exchange(state.deferred_sampler_forms, {})) AddGenericSamplerForm(std::move(sister), words);
+}
+
+void PipelineCache::AddGenericSamplerForm(ManifestModule sister, std::span<const uint32_t> words) {
+	auto&      state                 = *m_manifest;
+	const auto [found, inserted] = state.warm_index.try_emplace(ManifestModuleIdentity(sister, StaticKey(sister)),
+	                                                            static_cast<uint32_t>(state.warm_modules.size()));
+	if (!inserted) return;
+	const auto index = found->second;
+	state.warm_modules.push_back(std::move(sister));
+	const auto& module = state.warm_modules.back();
+	state.missing_code.push_back(0);
+	state.module_rank.push_back(UseRank(module.ProgramHash()));
+	state.module_words.push_back(0);
+	state.modules.push_back(nullptr);
+	state.module_failed.push_back(0);
+	state.module_failure.emplace_back();
+	state.module_refused.push_back(0);
+	state.module_pipelines.emplace_back();
+	state.module_generic.push_back(ManifestNoStage);
+	state.module_hold.push_back(ManifestState::Hold::None);
+	state.held_open.push_back(0);
+	state.held_wanted.push_back(0);
+	state.generic_pipelines.emplace_back();
+	state.generic_exacts.emplace_back();
+	auto& code = state.code[module.code_hash];
+	code.readers++;
+	if (code.words == nullptr) code.words = std::make_shared<const std::vector<uint32_t>>(words.begin(), words.end());
+	state.QueueModule(index);
+	if (state.startup) ++state.startup_total;
+}
+#endif
+
+#if defined(ANYPS5_KYTY)
 namespace {
 
 constexpr uint64_t NativeStageLibrary = 0x9e3779b97f4a7c15ull;
@@ -4775,7 +4858,8 @@ void PipelineCache::ChooseStageLibraryKeys() {
 	auto&                            state = *m_manifest;
 	std::vector<GraphicsPipelineKey> recorded;
 	for (const auto& pipeline: state.warm_pipelines) {
-		if (pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage) {
+		if (pipeline.key.static_params.patch_control_points == 0 && pipeline.stages[1] == ManifestNoStage &&
+		    !pipeline.pre_rasterization_library) {
 			recorded.push_back(pipeline.key);
 		}
 	}
@@ -4852,7 +4936,7 @@ void PipelineCache::QueueStoredStageLibraries() {
 
 void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed) {
 	auto&       state    = *m_manifest;
-	const auto* stage    = job.stages[3] != nullptr ? job.stages[3] : job.stages[0];
+	const auto* stage    = job.stages[0] != nullptr ? job.stages[0] : job.stages[3];
 	const auto  hash     = stage != nullptr ? stage->info.shader_hash : 0u;
 	bool        deferred = false;
 	(void)RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
@@ -4878,10 +4962,12 @@ void PipelineCache::CreateManifestPipeline(uint32_t index, const std::stop_token
 	auto& state = *m_manifest;
 	std::optional<AsyncPipelineJob> job;
 	bool from_assets;
+	bool pre_rasterization_library = false;
 	{
 		std::scoped_lock lock(state.mutex);
 		const auto& record = state.warm_pipelines[index];
 		from_assets = record.from_assets;
+		pre_rasterization_library = record.pre_rasterization_library;
 		job = state.GraphicsJob(record);
 		if (!job) {
 			state.pipelines_failed++;
@@ -4890,6 +4976,19 @@ void PipelineCache::CreateManifestPipeline(uint32_t index, const std::stop_token
 			            ManifestPipelineIdentity(record));
 			return;
 		}
+		if (pre_rasterization_library) {
+			state.ResolvePipeline(index, false);
+			state.pre_rasterization_requests++;
+		}
+	}
+	if (pre_rasterization_library) {
+#if defined(ANYPS5_KYTY)
+		if (m_libraries != nullptr) {
+			job->library = true;
+			CreateManifestStageLibrary(*job, stop, false);
+		}
+#endif
+		return;
 	}
 	CreateManifestGraphicsPipeline(job->key, job->stages, from_assets, false, stop, false, index);
 }

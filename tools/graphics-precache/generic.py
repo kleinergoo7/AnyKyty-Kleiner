@@ -30,6 +30,10 @@ def effect_states(paths, shapes, codes):
     return pipelines
 
 
+def pre_rasterization_request(line):
+    return "prlib" in line.split()[1:]
+
+
 def prepare_graphics(store, signatures, output, effects=()):
     if store.suffix != ".code":
         raise ValueError("expected a .code shader store")
@@ -40,6 +44,8 @@ def prepare_graphics(store, signatures, output, effects=()):
     shapes = {}
     codes = set()
     effect_pipelines = effect_states(effects, shapes, codes)
+    requests = sorted({line for line in effect_pipelines if pre_rasterization_request(line)})
+    effect_pipelines = [line for line in effect_pipelines if not pre_rasterization_request(line)]
     if signatures is None:
         modules, pipelines = {}, []
     else:
@@ -91,6 +97,8 @@ def prepare_graphics(store, signatures, output, effects=()):
                 print("M", ident, shape, file=manifest)
             for line in sorted(ready.values()):
                 print(line, file=manifest)
+            for line in requests:
+                print(line, file=manifest)
         root.rename(output)
     stages = Counter(shape.split(maxsplit=1)[0] for shape in shapes.values())
     pre_rasterization = stages["vs"] + stages["mesh"]
@@ -100,6 +108,7 @@ def prepare_graphics(store, signatures, output, effects=()):
           f"{len(ready)} signatures, {unsupported} unsupported or unlinked pipelines")
     print(f"stage libraries per chosen state: pr {pre_rasterization} ({stages['vs']} vs, {stages['mesh']} mesh), "
           f"fs {fragment} ({stages['ps']} ps with their plain variant), total {pre_rasterization + fragment}")
+    print(f"rect-list pre-rasterization requests: {len(requests)}")
 
 
 if __name__ == "__main__":

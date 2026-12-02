@@ -7,7 +7,9 @@
 #include "graphics/shader/shaderCompiler.h"
 
 #include <fmt/format.h>
+#include <spirv-tools/libspirv.hpp>
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <atomic>
 #include <cstdio>
@@ -64,13 +66,44 @@ bool Graphics(ShaderType stage) {
 	return stage == ShaderType::Vertex || stage == ShaderType::Pixel || stage == ShaderType::Mesh;
 }
 
-std::string GenericRefusal(const ManifestModule& module, const Code& code) {
+struct GenericFit {
+	std::string                refusal;
+	IR::ResourcePlan           plan;
+	IR::ResourceSpecialization shape;
+};
+
+struct GenericEmit {
+	std::string refusal;
+	size_t      words = 0;
+	uint64_t    ns    = 0;
+};
+
+GenericEmit EmitGeneric(const ManifestModule& module, const Code& code, bool runtime_samplers, bool validate,
+                        GenericFit* fit = nullptr);
+
+GenericFit TranslateGeneric(const ManifestModule& module, const Code& code, bool runtime_samplers = false) {
+	GenericFit fit;
+	EmitGeneric(module, code, runtime_samplers, false, &fit);
+	return fit;
+}
+
+GenericEmit EmitGeneric(const ManifestModule& module, const Code& code, bool runtime_samplers, bool validate, GenericFit* fit_out) {
+	GenericFit  local;
+	GenericFit& fit = fit_out != nullptr ? *fit_out : local;
+	GenericEmit emitted;
+	const auto  started = std::chrono::steady_clock::now();
+	const auto  emit    = validate;
+	const auto  refuse  = [&](std::string reason) {
+		fit.refusal     = reason;
+		emitted.refusal = std::move(reason);
+		return emitted;
+	};
 	const auto text = code.find(module.code_hash);
-	if (text == code.end()) return "code_missing";
+	if (text == code.end()) return refuse("code_missing");
 	std::span<const uint32_t> back;
 	if (module.back_hash != 0) {
 		const auto found = code.find(module.back_hash);
-		if (found == code.end()) return "back_code_missing";
+		if (found == code.end()) return refuse("back_code_missing");
 		back = found->second;
 	}
 	auto copy = module;
@@ -81,22 +114,172 @@ std::string GenericRefusal(const ManifestModule& module, const Code& code) {
 	Recompiler::CompileOptions options;
 	std::visit([&](const auto& info) { options = StageCompileOptions(info, 0u); }, copy.input);
 	const std::vector<uint32_t> user_data(copy.user_data_count);
-	options.generic_graphics = true;
-	options.shader_hash      = module.ProgramHash();
-	options.user_data        = user_data;
-	options.back_code        = back;
-	options.dump_ir          = false;
+	options.generic_graphics            = true;
+	options.runtime_sampler_descriptors = runtime_samplers;
+	options.shader_hash                 = module.ProgramHash();
+	options.user_data                   = user_data;
+	options.back_code                   = back;
+	options.dump_ir                     = false;
+	bool emitting                       = false;
 	try {
 		auto source = Recompiler::PrepareShaderSource(text->second, options);
-		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return "calls";
+		if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return refuse("calls");
 		auto        translated = Recompiler::TranslateProgram(source.decoded, options);
-		const auto  plan       = IR::ExtractResourcePlan(translated.program);
-		IR::ResourceSpecialization shape;
-		const char* reason = "shape";
-		return IR::GenericGraphicsShape(plan, shape, &reason) ? std::string() : std::string(reason);
-	} catch (const std::exception&) {
-		return "translation_failed";
+		const char* reason     = "shape";
+		fit.plan               = IR::ExtractResourcePlan(translated.program);
+		if (!IR::GenericGraphicsShape(fit.plan, fit.shape, &reason)) return refuse(reason);
+		if (emit) {
+			emitting         = true;
+			const auto spirv = Recompiler::CompileProgram(std::move(translated), options, fit.shape, module.push_data_cursor).spirv;
+			emitted.words    = spirv.size();
+			emitted.ns       = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started).count());
+			spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+			std::string          messages;
+			tools.SetMessageConsumer([&messages](spv_message_level_t, const char*, const spv_position_t&, const char* message) {
+				if (messages.empty()) messages = message;
+			});
+			spvtools::ValidatorOptions validator;
+			validator.SetUniformBufferStandardLayout(true);
+			validator.SetScalarBlockLayout(true);
+			if (spirv.empty()) return refuse("emit: empty module");
+			if (!tools.Validate(spirv.data(), spirv.size(), validator)) emitted.refusal = "spirv-val: " + messages;
+		}
+	} catch (const std::exception& error) {
+		return refuse(emitting ? std::string("emit: ") + error.what() : std::string("translation_failed"));
 	}
+	return emitted;
+}
+
+std::string GenericRefusal(const ManifestModule& module, const Code& code) {
+	return TranslateGeneric(module, code).refusal;
+}
+
+bool SamplerSister(const ManifestModule& module, const Code& code) {
+	const auto plain = TranslateGeneric(module, code);
+	return plain.refusal.empty() && IR::HasIndirectSamplers(plain.plan) && TranslateGeneric(module, code, true).refusal.empty();
+}
+
+using Image = IR::ResourceSpecialization::Image;
+
+std::string ImageFieldDiff(const Image& a, const Image& b) {
+	if (a.numeric_class != b.numeric_class) return "class";
+	if (a.dimension != b.dimension) return "dimension";
+	if (a.cube != b.cube) return "cube";
+	if (a.mip_count != b.mip_count) return "mips";
+	if (a.conversion_format != b.conversion_format) return "conversion";
+	if (a.shader_swizzle != b.shader_swizzle) return "swizzle";
+	if (a.srgb_decode != b.srgb_decode) return "srgb";
+	if (a.skip_degamma != b.skip_degamma) return "degamma";
+	if (a.fmask != b.fmask) return "fmask";
+	if (a.table_capacity != b.table_capacity || a.table != b.table) return "table";
+	return {};
+}
+
+Image Bare(Image view) {
+	view.indirect_root              = Recompiler::IR::ImageResource::NoIndirectImage;
+	view.indirect_mapping_offset    = 0;
+	view.indirect_search_iterations = 0;
+	view.heap                       = false;
+	return view;
+}
+
+uint32_t HeapKindOf(const Image& view) {
+	return 1u + static_cast<uint32_t>(view.numeric_class) * 2u + (view.cube ? 1u : 0u);
+}
+
+std::string RecipeUnbound(const IR::ResourcePlan& plan, const IR::ResourceSpecialization& shape,
+                          const IR::ResourceSpecialization& exact) {
+	const auto roots = plan.info.images.size();
+	if (exact.images.size() < roots || shape.images.size() < roots) return "image-roots";
+	const auto children = [&](const IR::ResourceSpecialization& from, uint32_t root) {
+		std::vector<Image> out;
+		for (size_t i = roots; i < from.images.size(); ++i) {
+			if (from.images[i].indirect_root == root) out.push_back(from.images[i]);
+		}
+		return out;
+	};
+	for (uint32_t root = 0; root < roots; ++root) {
+		const auto& image = plan.info.images[root];
+		const auto& form  = shape.images[root];
+		const auto& view  = exact.images[root];
+		const auto  kids  = children(exact, root);
+		const auto  forms = children(shape, root);
+		std::vector<Image> views {view};
+		views.insert(views.end(), kids.begin(), kids.end());
+		if (form.indirect_mapping_offset == IR::RuntimeImageBank && image.atomic) {
+			const bool narrow = view.conversion_format == Prospero::BufferFormat::k8UInt;
+			if (narrow && std::ranges::none_of(forms, [](const Image& arm) {
+				    return arm.conversion_format == Prospero::BufferFormat::k8UInt;
+			    }))
+				return "atomic-narrow";
+			if (!narrow && view.conversion_format != Prospero::BufferFormat::kInvalid) return "atomic-conversion";
+			if (view.cube || view.dimension != form.dimension) return "atomic-dimension";
+			if (view.shader_swizzle != IR::ShaderImageIdentitySwizzle) return "atomic-swizzle";
+			continue;
+		}
+		if (form.indirect_mapping_offset == IR::RuntimeImageBank || form.heap) {
+			std::vector<uint32_t> kinds;
+			if (form.indirect_mapping_offset == IR::RuntimeImageBank) kinds.push_back(HeapKindOf(form));
+			for (const auto& arm: forms) kinds.push_back(HeapKindOf(arm));
+			for (const auto& one: views) {
+				if (one.fmask) return form.heap ? "heap-fmask" : "bank-fmask";
+				if (one.conversion_format != Prospero::BufferFormat::kInvalid)
+					return form.heap ? "heap-conversion" : "bank-conversion";
+				if (std::ranges::find(kinds, HeapKindOf(one)) == kinds.end()) return form.heap ? "heap-kind" : "bank-kind";
+			}
+			continue;
+		}
+		if (form.indirect_search_iterations != 0u) {
+			if (view.indirect_search_iterations > form.indirect_search_iterations) return "selector-keys";
+			if (kids.size() > forms.size()) return "selector-views";
+			for (const auto& one: views) {
+				const auto diff = ImageFieldDiff(Bare(one), Bare(form));
+				if (!diff.empty()) return "selector-" + diff;
+			}
+			continue;
+		}
+		if (!kids.empty() || view.indirect_search_iterations != 0u) return "plain-indirect";
+		auto expected = Bare(form);
+		if (std::ranges::any_of(forms, [&](const Image& arm) { return arm.numeric_class == view.numeric_class; }))
+			expected.numeric_class = view.numeric_class;
+		const auto diff = ImageFieldDiff(Bare(view), expected);
+		if (!diff.empty()) return "plain-" + diff;
+	}
+	const auto sampler_roots = plan.info.samplers.size();
+	if (exact.samplers.size() < sampler_roots || shape.samplers.size() < sampler_roots) return "sampler-roots";
+	for (uint32_t root = 0; root < sampler_roots; ++root) {
+		const auto& form = shape.samplers[root];
+		const auto& view = exact.samplers[root];
+		const auto  count = [&](const IR::ResourceSpecialization& from) {
+			return std::ranges::count_if(from.samplers.begin() + static_cast<std::ptrdiff_t>(sampler_roots),
+			                             from.samplers.end(), [&](const auto& one) { return one.indirect_root == root; });
+		};
+		if (form.indirect_search_iterations == 0u) {
+			if (view.indirect_search_iterations != 0u || count(exact) != 0) return "sampler-indirect";
+			continue;
+		}
+		if (view.indirect_search_iterations > form.indirect_search_iterations) return "sampler-keys";
+		if (count(exact) > count(shape)) return "sampler-views";
+	}
+	return {};
+}
+
+std::string ImagesText(const IR::ResourceSpecialization& specialization) {
+	std::string text;
+	for (const auto& image: specialization.images) {
+		text += fmt::format("{}{}{}", text.empty() ? "" : ",", "FUSX"[std::min(static_cast<uint32_t>(image.numeric_class), 3u)],
+		                    static_cast<uint32_t>(image.dimension));
+		if (image.cube) text += "c";
+		if (image.mip_count != 1u) text += fmt::format("m{}", image.mip_count);
+		if (image.conversion_format != Prospero::BufferFormat::kInvalid)
+			text += fmt::format("f{}", static_cast<uint32_t>(image.conversion_format));
+		if (image.indirect_root != IR::ImageResource::NoIndirectImage) text += fmt::format("r{}", image.indirect_root);
+		if (image.indirect_mapping_offset == IR::RuntimeImageBank) text += "B";
+		if (image.indirect_search_iterations != 0u) text += fmt::format("s{}", image.indirect_search_iterations);
+		if (image.heap) text += "H";
+	}
+	return text;
 }
 
 uint64_t Identity(const ManifestModule& module) {
@@ -224,6 +407,7 @@ struct Source {
 	uint32_t                                            pipelines        = 0;
 	uint32_t                                            library_pipelines = 0;
 	uint32_t                                            stage_libraries  = 0;
+	uint32_t                                            pre_rasterization_requests = 0;
 	uint32_t                                            skipped          = 0;
 };
 
@@ -297,6 +481,49 @@ bool LoadSource(const std::string& name, const std::string& path, Source& source
 	return true;
 }
 
+uint32_t AddModule(Source& source, ManifestModule module) {
+	const auto identity = Identity(module);
+	if (!source.identities.insert(identity).second) {
+		const auto found = std::ranges::find(source.identity, identity);
+		return static_cast<uint32_t>(found - source.identity.begin());
+	}
+	const auto index = static_cast<uint32_t>(source.all.modules.size());
+	source.by_program[{module.stage, module.ProgramHash()}].push_back(index);
+	source.identity.push_back(identity);
+	source.generic_of.push_back(ManifestNoStage);
+	source.all.modules.push_back(std::move(module));
+	return index;
+}
+
+uint32_t AddSamplerSisters(Source& source, const Code& code, uint32_t threads) {
+	std::vector<uint32_t> forms;
+	for (uint32_t i = 0; i < source.all.modules.size(); ++i) {
+		const auto& module = source.all.modules[i];
+		if (module.generic_graphics && !module.runtime_samplers && !module.runtime_buffers && module.stage == ShaderType::Pixel)
+			forms.push_back(i);
+	}
+	std::vector<uint8_t>     sister(forms.size(), 0u);
+	std::atomic<size_t>      next {0};
+	std::vector<std::thread> workers;
+	for (uint32_t t = 0; t < std::max(threads, 1u); ++t) {
+		workers.emplace_back([&] {
+			for (size_t n = next++; n < forms.size(); n = next++)
+				sister[n] = SamplerSister(source.all.modules[forms[n]], code) ? 1u : 0u;
+		});
+	}
+	for (auto& worker: workers) worker.join();
+	uint32_t added = 0;
+	for (size_t n = 0; n < forms.size(); ++n) {
+		if (sister[n] == 0u) continue;
+		auto module             = source.all.modules[forms[n]];
+		module.runtime_samplers = true;
+		const auto before       = source.all.modules.size();
+		AddModule(source, std::move(module));
+		added += source.all.modules.size() != before ? 1u : 0u;
+	}
+	return added;
+}
+
 void Produce(Registry& registry, Source& source, const std::vector<int8_t>* accepted, const std::vector<uint32_t>* served) {
 	std::vector<GraphicsPipelineKey> state_keys;
 	for (const auto& pipeline: source.all.pipelines) {
@@ -306,6 +533,15 @@ void Produce(Registry& registry, Source& source, const std::vector<int8_t>* acce
 			refused |= stage != ManifestNoStage && accepted != nullptr && (*accepted)[stage] == 0;
 		}
 		if (refused) continue;
+		if (pipeline.pre_rasterization_library) {
+			const auto need = KeysOf(registry, source.all, source.identity, pipeline.stages, pipeline.key, false);
+			const auto pr   = static_cast<size_t>(PipelineLibraryPart::PreRasterization);
+			if (!need.wanted[pr]) continue;
+			source.produced[pr].insert(need.keys[pr]);
+			source.rasters[need.identity[0]].push_back(need.raster);
+			++source.pre_rasterization_requests;
+			continue;
+		}
 		++source.pipelines;
 		const auto stages = served == nullptr ? pipeline.stages
 		                                      : GenericStageUpgrade(pipeline.stages, *served, [&](uint32_t generic) {
@@ -432,10 +668,163 @@ std::string MissReason(const Source& source, const PipelineManifest& recorded, c
 
 }
 
+std::string SamplersText(const IR::ResourcePlan& plan) {
+	std::string text;
+	for (const auto& sampler: plan.info.samplers) {
+		text += text.empty() ? "" : ",";
+		if (sampler.runtime_descriptor) {
+			text += "rt";
+			continue;
+		}
+		const auto& source = plan.descriptor_sources[sampler.source];
+		if (!source.indirect_descriptor) {
+			text += "d";
+			continue;
+		}
+		const auto& indirect = *source.indirect_descriptor;
+		text += indirect.table_array ? "tab" : indirect.selector ? "sel" : indirect.pointer_table ? "ptr" : "ind";
+		if (!indirect.sources.empty()) text += fmt::format("{}", indirect.sources.size());
+		if (indirect.table_scalar) text += "s";
+	}
+	return text;
+}
+
+static int RecipeFit(const Source& recorded, const Code& code, uint32_t threads, size_t list) {
+	std::vector<uint32_t> exact;
+	std::vector<uint32_t> generic;
+	for (uint32_t i = 0; i < recorded.all.modules.size(); ++i) {
+		const auto& module = recorded.all.modules[i];
+		if (module.generic_graphics || !Graphics(module.stage)) continue;
+		exact.push_back(i);
+		generic.push_back(recorded.generic_of[i] == ManifestNoStage ? i : recorded.generic_of[i]);
+	}
+	std::ranges::sort(generic);
+	generic.erase(std::unique(generic.begin(), generic.end()), generic.end());
+	std::vector<GenericFit>  fits(generic.size());
+	std::atomic<size_t>      next {0};
+	std::vector<std::thread> workers;
+	for (uint32_t t = 0; t < std::max(threads, 1u); ++t) {
+		workers.emplace_back([&] {
+			for (size_t n = next++; n < generic.size(); n = next++) fits[n] = TranslateGeneric(recorded.all.modules[generic[n]], code);
+		});
+	}
+	for (auto& worker: workers) worker.join();
+	std::map<std::string, std::set<uint64_t>> programs;
+	std::map<std::string, uint32_t>           modules;
+	std::vector<std::string>                  listed;
+	for (const auto index: exact) {
+		const auto& module = recorded.all.modules[index];
+		const bool  prepared = recorded.generic_of[index] != ManifestNoStage;
+		const auto  found    = std::ranges::lower_bound(generic, prepared ? recorded.generic_of[index] : index) - generic.begin();
+		const auto& fit      = fits[static_cast<size_t>(found)];
+		std::string verdict  = !fit.refusal.empty() ? "generic-refused:" + fit.refusal
+		                                            : RecipeUnbound(fit.plan, fit.shape, module.specialization);
+		if (!prepared) verdict = "no-gg " + verdict;
+		if (verdict.empty()) verdict = "fits";
+		if (module.runtime_samplers) verdict = "rs " + verdict;
+		if (module.runtime_buffers) verdict = "rb " + verdict;
+		programs[verdict].insert(module.ProgramHash());
+		++modules[verdict];
+		if (listed.size() < list && module.runtime_samplers) {
+			const auto rs = TranslateGeneric(module, code, true);
+			listed.push_back(fmt::format("  {:016x} samplers {} (rs translation: {} samplers {} shape {})",
+			                             static_cast<unsigned long long>(module.ProgramHash()), SamplersText(fit.plan),
+			                             rs.refusal.empty() ? "accepted" : rs.refusal, SamplersText(rs.plan),
+			                             rs.shape.samplers.size()));
+		}
+		if (listed.size() < list)
+			listed.push_back(fmt::format("  {:016x} {}: {}\n    exact   {}\n    generic {}",
+			                             static_cast<unsigned long long>(module.ProgramHash()), module.stage == ShaderType::Pixel ? "ps" : module.stage == ShaderType::Mesh ? "ms" : "vs", verdict,
+			                             ImagesText(module.specialization), ImagesText(fit.shape)));
+	}
+	std::printf("recipe fit of %zu exact graphics modules (%zu generic forms translated)\n", exact.size(),
+	            generic.size());
+	for (const auto& [verdict, count]: modules)
+		std::printf("  %-40s modules %4u programs %4zu\n", verdict.c_str(), count, programs[verdict].size());
+	for (const auto& line: listed) std::printf("%s\n", line.c_str());
+	return 0;
+}
+
+static int RuntimeSamplerCensus(const Source& recorded, const Code& code, uint32_t threads, size_t list) {
+	std::map<uint64_t, uint32_t> programs;
+	for (uint32_t i = 0; i < recorded.all.modules.size(); ++i) {
+		const auto& module = recorded.all.modules[i];
+		if (module.generic_graphics && module.stage == ShaderType::Pixel) programs.try_emplace(module.ProgramHash(), i);
+	}
+	std::vector<std::pair<uint64_t, uint32_t>> work(programs.begin(), programs.end());
+	std::vector<std::string>                   verdicts(work.size());
+	std::vector<uint64_t>                      emitted_ns(work.size(), 0u);
+	std::vector<size_t>                        emitted_words(work.size(), 0u);
+	std::vector<size_t>                        plain_words(work.size(), 0u);
+	const auto                                 started = std::chrono::steady_clock::now();
+	std::atomic<size_t>                        next {0};
+	std::vector<std::thread>                   workers;
+	for (uint32_t t = 0; t < std::max(threads, 1u); ++t) {
+		workers.emplace_back([&] {
+			for (size_t n = next++; n < work.size(); n = next++) {
+				const auto& module = recorded.all.modules[work[n].second];
+				const auto  normal = TranslateGeneric(module, code);
+				if (!normal.refusal.empty()) {
+					verdicts[n] = "gg refused";
+					continue;
+				}
+				if (!IR::HasIndirectSamplers(normal.plan)) {
+					verdicts[n] = "no indirect sampler";
+					continue;
+				}
+				GenericFit rs;
+				const auto emitted = EmitGeneric(module, code, true, true, &rs);
+				const bool runtime =
+				    std::ranges::any_of(rs.plan.info.samplers, [](const IR::SamplerResource& s) { return s.runtime_descriptor; });
+				verdicts[n] = !rs.refusal.empty()        ? "indirect, rs refused: " + rs.refusal
+				              : !runtime                 ? "indirect, rs has no run-time sampler"
+				              : !emitted.refusal.empty() ? "indirect, rs accepted, " + emitted.refusal
+				                                         : "indirect, rs form accepted, emitted and valid";
+				if (emitted.words != 0u) {
+					emitted_ns[n]    = emitted.ns;
+					emitted_words[n] = emitted.words;
+					plain_words[n]   = EmitGeneric(module, code, false, true).words;
+				}
+			}
+		});
+	}
+	for (auto& worker: workers) worker.join();
+	const auto wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+	std::map<std::string, uint32_t> counts;
+	for (const auto& verdict: verdicts) ++counts[verdict];
+	std::printf("run-time sampler census of %zu generic pixel programs\n", work.size());
+	for (const auto& [verdict, count]: counts) std::printf("  %-40s %5u\n", verdict.c_str(), count);
+	const auto emitted = std::ranges::count_if(emitted_words, [](size_t words) { return words != 0u; });
+	uint64_t   total_ns = 0;
+	size_t     total_words = 0;
+	size_t     total_plain = 0;
+	size_t     largest     = 0;
+	for (size_t n = 0; n < work.size(); ++n) {
+		total_ns += emitted_ns[n];
+		total_words += emitted_words[n];
+		total_plain += plain_words[n];
+		largest = std::max(largest, emitted_words[n]);
+	}
+	std::printf("gg+rs modules emitted %td, translation and emission %.1f s of CPU (%.1f ms each), %zu SPIR-V words, "
+	            "census wall %.1f s on %u threads\n",
+	            emitted, static_cast<double>(total_ns) / 1e9,
+	            emitted != 0 ? static_cast<double>(total_ns) / 1e6 / static_cast<double>(emitted) : 0.0, total_words, wall,
+	            std::max(threads, 1u));
+	std::printf("gg+rs words %zu against %zu for the plain gg modules of the same programs, largest gg+rs module %zu words\n",
+	            total_words, total_plain, largest);
+	size_t listed = 0;
+	for (size_t n = 0; n < work.size() && listed < list; ++n) {
+		if (verdicts[n].rfind("indirect", 0) != 0) continue;
+		++listed;
+		std::printf("  %016llx %s\n", static_cast<unsigned long long>(work[n].first), verdicts[n].c_str());
+	}
+	return 0;
+}
+
 int RunEffectsCoverage(int argc, char** argv) {
 	if (argc < 4) {
 		std::fprintf(stderr, "usage: kyty_graphics_bench --effects-coverage CODE RECORDED.kpm [--source NAME=FILE.kpm]... "
-		                     "[--threads N] [--no-translate] [--static-depth-clip] [--list N]\n");
+		                     "[--threads N] [--no-translate] [--static-depth-clip] [--list N] [--recipe-fit] [--rs-census]\n");
 		return 2;
 	}
 	std::vector<std::pair<std::string, std::string>> sources;
@@ -443,6 +832,8 @@ int RunEffectsCoverage(int argc, char** argv) {
 	bool                                             translate = true;
 	bool                                             dynamic_clip = true;
 	size_t                                           list      = 0;
+	bool                                             fit       = false;
+	bool                                             census    = false;
 	for (int i = 4; i < argc; ++i) {
 		const std::string_view arg = argv[i];
 		if (arg == "--source" && i + 1 < argc) {
@@ -454,6 +845,10 @@ int RunEffectsCoverage(int argc, char** argv) {
 			threads = static_cast<uint32_t>(std::stoul(argv[++i]));
 		} else if (arg == "--no-translate") {
 			translate = false;
+		} else if (arg == "--recipe-fit") {
+			fit = true;
+		} else if (arg == "--rs-census") {
+			census = true;
 		} else if (arg == "--static-depth-clip") {
 			dynamic_clip = false;
 		} else if (arg == "--list" && i + 1 < argc) {
@@ -473,6 +868,8 @@ int RunEffectsCoverage(int argc, char** argv) {
 	Source                        recorded;
 	std::vector<ManifestPipeline> recorded_pipelines;
 	if (!LoadSource("recorded", argv[3], recorded, &recorded_pipelines)) return 3;
+	if (fit) return RecipeFit(recorded, code, threads, list);
+	if (census) return RuntimeSamplerCensus(recorded, code, threads, list);
 
 	std::vector<int8_t>      accepted(recorded.all.modules.size(), 1);
 	std::vector<std::string> refusal(recorded.all.modules.size());
@@ -497,13 +894,30 @@ int RunEffectsCoverage(int argc, char** argv) {
 	for (uint32_t i = 0; i < served.size(); ++i) {
 		if (ManifestServedByGenericForm(recorded.all.modules[i])) served[i] = recorded.generic_of[i];
 	}
+	for (uint32_t i = 0, exact_count = static_cast<uint32_t>(served.size()); i < exact_count; ++i) {
+		const auto& module = recorded.all.modules[i];
+		if (!module.runtime_samplers || module.runtime_buffers || module.stage != ShaderType::Pixel || !ManifestHasGenericForm(module) ||
+		    recorded.generic_of[i] == ManifestNoStage)
+			continue;
+		auto sister             = ManifestGenericForm(module);
+		sister.runtime_samplers = true;
+		const auto index        = AddModule(recorded, std::move(sister));
+		if (index == accepted.size()) {
+			const auto& form = recorded.all.modules[recorded.generic_of[i]];
+			refusal.push_back(!translate || SamplerSister(form, code) ? std::string() : std::string("no sampler sister"));
+			accepted.push_back(refusal.back().empty() ? 1 : 0);
+			served.push_back(ManifestNoStage);
+		}
+		served[i] = index;
+	}
 
 	std::vector<Need>                needs;
 	std::unordered_set<uint64_t>     seen;
 	uint32_t                         graphics = 0, whole = 0, refused_generic = 0;
 	std::map<std::string, uint32_t>  whole_causes;
 	for (const auto& pipeline: recorded_pipelines) {
-		if (pipeline.stages[0] == ManifestNoStage || !Graphics(recorded.all.modules[pipeline.stages[0]].stage)) continue;
+		if (pipeline.stages[0] == ManifestNoStage || !Graphics(recorded.all.modules[pipeline.stages[0]].stage) ||
+		    pipeline.pre_rasterization_library) continue;
 		if (!seen.insert(ManifestPipelineIdentity(pipeline)).second) continue;
 		++graphics;
 		bool refused = false;
@@ -539,6 +953,9 @@ int RunEffectsCoverage(int argc, char** argv) {
 	for (size_t i = 0; i < sources.size(); ++i) {
 		if (!LoadSource(sources[i].first, sources[i].second, columns[i], nullptr)) return 3;
 		const bool same = sources[i].second == argv[3];
+		if (!same && translate)
+			std::printf("source %s: %u generic sampler sister forms prepared from the code\n", sources[i].first.c_str(),
+			            AddSamplerSisters(columns[i], code, threads));
 		Produce(registry, columns[i], same && translate ? &accepted : nullptr, same ? &served : nullptr);
 	}
 
@@ -549,11 +966,11 @@ int RunEffectsCoverage(int argc, char** argv) {
 	            dynamic_clip ? "dynamic" : "static");
 	for (const auto& [cause, count]: whole_causes) std::printf("  built whole, %s: %u\n", cause.c_str(), count);
 	for (const auto& column: columns) {
-		std::printf("source %s: %zu modules, %u graphics pipeline states (%u with libraries), %u stage libraries, %u records "
-		            "left out; produced vi %zu pr %zu fs %zu fo %zu\n",
+		std::printf("source %s: %zu modules, %u graphics pipeline states (%u with libraries), %u stage libraries, %u "
+		            "pre-rasterization requests, %u records left out; produced vi %zu pr %zu fs %zu fo %zu\n",
 		            column.name.c_str(), column.all.modules.size(), column.pipelines, column.library_pipelines,
-		            column.stage_libraries, column.skipped, column.produced[0].size(), column.produced[1].size(),
-		            column.produced[2].size(), column.produced[3].size());
+		            column.stage_libraries, column.pre_rasterization_requests, column.skipped, column.produced[0].size(),
+		            column.produced[1].size(), column.produced[2].size(), column.produced[3].size());
 	}
 	std::printf("\n%-4s %8s", "part", "needed");
 	for (const auto& column: columns) std::printf(" | %22s", column.name.c_str());

@@ -37,6 +37,16 @@ ShaderProgramKey WithoutRuntimeSamplers(ShaderProgramKey key) {
 	return key;
 }
 
+ShaderProgramKey WithRuntimeBuffers(ShaderProgramKey key) {
+	key.static_state.push_back(RuntimeBuffersKey);
+	return key;
+}
+
+ShaderProgramKey WithRuntimeSamplers(ShaderProgramKey key) {
+	key.static_state.push_back(RuntimeSamplersKey);
+	return key;
+}
+
 ShaderKeySwitches RuntimeDescriptorSwitches(std::span<const uint32_t> static_state) {
 	ShaderKeySwitches switches;
 	switches.runtime_samplers = !static_state.empty() && static_state.back() == RuntimeSamplersKey;

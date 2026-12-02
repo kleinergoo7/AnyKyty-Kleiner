@@ -11,6 +11,7 @@
 #if defined(ANYPS5_KYTY)
 #include <functional>
 #include <optional>
+#include <string>
 #endif
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -93,6 +94,7 @@ bool HasIndirectBuffers(const ResourcePlan& program);
 bool HasIndirectSamplers(const ResourcePlan& program);
 bool IndirectBufferMaterializationFailed();
 bool IndirectSamplerMaterializationFailed();
+bool GenericSamplerMaterializationFailed();
 bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime,
                           ResourceSnapshot& snapshot, ResourceSpecialization& specialization);
 bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime& runtime,
@@ -102,6 +104,7 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal = nullptr);
 bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runtime, ResourceSnapshot& snapshot,
                                 ResourceSpecialization& live, const ResourceSpecialization& generic);
+[[nodiscard]] std::string TakeGenericGraphicsRefusal();
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
                          const ResourceSpecialization& live, const ResourceSpecialization& generic);
 
@@ -111,7 +114,10 @@ void ReadStridesAtRunTime(const ResourcePlan& program, ResourceSpecialization& s
 void ReadComputeBufferAddressesAtRunTime(const ResourcePlan& program, ResourceSpecialization& specialization);
 void ReadComputeImagesAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization,
                                 uint32_t call_words = 0);
+void ReadComputeMipCountsAtRunTime(const ResourcePlan& plan, ResourceSpecialization& specialization);
 void NormalizeComputeRecipe(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words = 0);
+void AddComputeSelectionForms(const ResourcePlan& plan, ResourceSpecialization& specialization, uint32_t call_words = 0);
+void PadComputeSelections(const ResourcePlan& plan, ResourceSpecialization& specialization);
 [[nodiscard]] uint32_t RuntimeStrideData(const ShaderBufferResource& descriptor);
 struct BufferReachDispatch {
 	std::array<uint32_t, 3> groups {};

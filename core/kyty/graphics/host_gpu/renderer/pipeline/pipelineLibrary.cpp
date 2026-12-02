@@ -663,7 +663,7 @@ bool PipelineLibraries::PrepareRecorded(const GraphicsPipelineKey& key, const St
 }
 
 bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stages& stages, bool native, bool compile) {
-	if ((stages[0] != nullptr && stages[3] != nullptr) || key.static_params.patch_control_points != 0) {
+	if (!StagePart(key, stages)) {
 		return true;
 	}
 	const bool fragment = stages[0] == nullptr;
@@ -681,8 +681,7 @@ bool PipelineLibraries::PrepareStage(const GraphicsPipelineKey& key, const Stage
 }
 
 bool PipelineLibraries::StageOnDisk(const GraphicsPipelineKey& key, const Stages& stages, bool native) {
-	if ((stages[0] != nullptr && stages[3] != nullptr) || key.static_params.patch_control_points != 0 ||
-	    !PipelineBinariesUsable(m_graphics)) {
+	if (!StagePart(key, stages) || !PipelineBinariesUsable(m_graphics)) {
 		return false;
 	}
 	const bool fragment = stages[0] == nullptr;

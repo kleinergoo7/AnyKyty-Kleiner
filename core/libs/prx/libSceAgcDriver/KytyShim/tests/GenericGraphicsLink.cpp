@@ -60,6 +60,7 @@ constexpr std::array<std::uint32_t, 16> PixelWords{
 struct DrawState {
     bool strip = false;
     std::uint32_t target_mask = 0xf;
+    bool rect = false;
 };
 
 std::uint32_t low(std::uint64_t address) {
@@ -117,7 +118,7 @@ std::vector<std::uint32_t> drawWords(const DrawState& state) {
     user[1] = static_cast<std::uint32_t>((Records >> 32u) & 0xffffu) | (RecordBytes << 16u);
     user[2] = RecordCount;
     user[3] = SwizzleXyzw | (Format32UInt << 12u) | (1u << 24u) | (1u << 28u);
-    append(words, 0x79, {0x242, state.strip ? 6u : 4u});
+    append(words, 0x79, {0x242, state.rect ? 0x11u : state.strip ? 6u : 4u});
     for (const auto& [offset, value] : context) append(words, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) append(words, 0x76, {offset, value});
     for (std::uint32_t i = 0; i < user.size(); ++i) append(words, 0x76, {0x00c + i, user[i]});
@@ -308,6 +309,23 @@ std::size_t compiledLibraries(std::string_view log) {
     return found;
 }
 
+std::size_t keepRectListRequests(const std::filesystem::path& manifest, bool requests) {
+    std::istringstream lines(readFile(manifest));
+    std::string        kept;
+    std::size_t        rect = 0;
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind("P ", 0) != 0) {
+            kept += line + "\n";
+            continue;
+        }
+        if (line.find(" pcp=3") == std::string::npos) continue;
+        ++rect;
+        if (requests) kept += line + " prlib\n";
+    }
+    std::ofstream(manifest, std::ios::binary | std::ios::trunc) << kept;
+    return rect;
+}
+
 void dropRecordedPipelines(const std::filesystem::path& manifest) {
     std::istringstream lines(readFile(manifest));
     std::string        kept;
@@ -478,6 +496,44 @@ int main(int argc, char** argv) {
                     first_draw[0] == 0,
                 "the first draw must link the precooked libraries without compiling one", first);
 
+        const DrawState rect{.rect = true};
+        const auto rect_first_launch = [&](const char* scenario, bool requests) {
+            driver_cache((std::string(scenario) + "-seed-driver-cache").c_str());
+            const auto rect_seed = replay(tool, root, scenario, "seed", rect, false);
+            require(rect_seed.completed, "the seed of the rect-list draw must draw", rect_seed);
+            const auto rect_manifest = root / scenario / "_PipelineCache" / "GLNK00001_01.00.kpm";
+            require(keepRectListRequests(rect_manifest, requests) != 0,
+                    "the seed must record its rect-list pipeline", rect_seed);
+            const auto shipped = readFile(rect_manifest);
+            std::filesystem::remove(root / scenario / "_PipelineCache" / "GLNK00001.bin");
+            driver_cache((std::string(scenario) + "-driver-cache").c_str());
+            const auto rect_precook = replay(tool, root, scenario, "precook", recorded, true);
+            require(rect_precook.completed, "the precook of the rect-list title must draw", rect_precook);
+            std::ofstream(rect_manifest, std::ios::binary | std::ios::trunc) << shipped;
+            auto launch = replay(tool, root, scenario, "first-launch", rect, true);
+            const auto start = launch.log.find(StartupDone);
+            require(launch.completed && launch.frame == rect_seed.frame && start != std::string::npos &&
+                        launch.log.find(FirstDraw, start) != std::string::npos,
+                    "the first rect-list launch must finish its startup and draw the seed frame", launch);
+            return launch;
+        };
+        const auto rect_launch = rect_first_launch("rect", true);
+        const auto rect_start = rect_launch.log.find(StartupDone);
+        const std::string_view rect_after = std::string_view(rect_launch.log).substr(rect_start);
+        const auto rect_recorded = lastNumbers(rect_launch.log, RecordedStats);
+        const auto rect_built = lastNumbers(rect_launch.log, BuiltStats);
+        require(rect_recorded.size() == 7 && rect_recorded[1] >= 2 && rect_recorded[3] == 0 && rect_recorded[5] == 0,
+                "the first launch must take the precooked rect-list pre-rasterization library from the driver cache",
+                rect_launch);
+        require(rect_launch.log.find("[kyty-defect] graphics-compile") == std::string::npos &&
+                    rect_after.find(BuildLine) == std::string_view::npos && count(rect_after, LinkedRoute) == 1 &&
+                    rect_built.size() == 10 && rect_built[4] == 0 && rect_built[6] == 0,
+                "the first rect-list draw must link the precooked libraries without compiling one", rect_launch);
+        const auto bare_launch = rect_first_launch("rect-bare", false);
+        const auto bare_built  = lastNumbers(bare_launch.log, BuiltStats);
+        require(bare_built.size() == 10 && bare_built[4] >= 1,
+                "without its request the rect-list pre-rasterization library must be compiled at the draw", bare_launch);
+
         driver_cache("lazy-seed-driver-cache");
         const auto lazy_seed = replay(tool, root, "lazy", "seed", recorded, false);
         require(lazy_seed.completed, "the seed of the lazy restore must draw", lazy_seed);
@@ -525,7 +581,9 @@ int main(int argc, char** argv) {
                   << built[8] << " (" << built[9] << " ms avg); second startup: fs " << warm_stats[0] << " pr "
                   << warm_stats[1] << " from the driver cache (" << warm_stats[2] << " ms avg); first launch after the "
                   << "precook: fs " << first_recorded[0] << " pr " << first_recorded[1] << " from the driver cache, "
-                  << "nothing compiled\n";
+                  << "nothing compiled; first rect-list launch: pr " << rect_recorded[1]
+                  << " from the driver cache, nothing compiled (" << bare_built[4]
+                  << " pr compiled at the draw without the request)\n";
         if (std::getenv("APS5_REPLAY_KEEP_ARTIFACTS") == nullptr) {
             std::filesystem::remove_all(root);
         } else {

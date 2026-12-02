@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineShaderOptions.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -8,10 +9,12 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <ranges>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -291,9 +294,9 @@ bool HeapWords(const Candidates& dispatch, uint32_t root, uint32_t count, uint64
 	       flat[mapping + 2u] == static_cast<uint32_t>(slots >> 32u);
 }
 
-IR::ResourcePlan StoragePlan(const IR::DescriptorValue& texture, bool atomic) {
+IR::ResourcePlan StoragePlan(const IR::DescriptorValue& texture, bool atomic, ShaderType stage = ShaderType::Compute) {
 	IR::ResourcePlan plan;
-	plan.stage                      = ShaderType::Compute;
+	plan.stage                      = stage;
 	plan.resource_tracking_complete = true;
 	plan.srt_plan_complete          = true;
 	auto& source                    = plan.descriptor_sources.emplace_back();
@@ -434,6 +437,89 @@ void StorageImagesByData() {
 	          other.specialization.images[0].indirect_mapping_offset != IR::RuntimeImageBank &&
 	          other.snapshot.images[0].dwords[0] != 0u,
 	      "an atomic image of another format takes the exact path and stays bound");
+}
+
+void GraphicsAtomicsByData() {
+	std::vector<Candidates> results;
+	for (const auto& [format, arm]: {std::pair {Prospero::BufferFormat::k32UInt, 0u}, std::pair {Prospero::BufferFormat::k8UInt, 1u}}) {
+		const auto                 plan = StoragePlan(StorageTexture(format), true, ShaderType::Pixel);
+		IR::ResourceSpecialization shape;
+		const bool                 shaped = IR::GenericGraphicsShape(plan, shape) && shape.images.size() == 2u;
+		Check(shaped && shape.images[0].conversion_format == Prospero::BufferFormat::kInvalid &&
+		          shape.images[1].conversion_format == Prospero::BufferFormat::k8UInt &&
+		          shape.images[1].numeric_class == Prospero::TextureNumericClass::Uint && shape.images[1].indirect_root == 0u &&
+		          shape.images[1].indirect_mapping_offset == IR::RuntimeImageBank,
+		      "graphics atomic: the generic form has an R32 arm and an 8-bit arm chosen by the bank word");
+		if (!shaped) return;
+		auto& result = results.emplace_back();
+		result.ok    = IR::MaterializeGenericGraphics(plan, {}, result.snapshot, result.specialization, shape);
+		const auto& banks = result.snapshot.graphics_image_banks;
+		const auto  name  = std::string("graphics atomic of format ") + std::to_string(static_cast<uint32_t>(format));
+		Check(result.ok && result.snapshot.images.size() == 2u && !banks.empty() && (banks[0] & IR::ImageBankArmMask) == arm,
+		      name + ": the generic module binds it and the bank word names arm " + std::to_string(arm));
+		if (!result.ok || result.snapshot.images.size() != 2u) continue;
+		for (uint32_t view = 0; view < 2u; ++view)
+			Check((result.snapshot.images[view].dwords[0] != 0u) == (view == arm), name + ": only the chosen arm is bound");
+	}
+	Check(results.size() == 2u && results[0].ok && results[1].ok && results[0].specialization == results[1].specialization,
+	      "graphics atomic: R32 and 8-bit atomic images share one generic variant");
+	const auto                 other = StoragePlan(StorageTexture(Prospero::BufferFormat::k16UInt), true, ShaderType::Pixel);
+	IR::ResourceSpecialization shape;
+	Candidates                 refused;
+	Check(IR::GenericGraphicsShape(other, shape) &&
+	          !IR::MaterializeGenericGraphics(other, {}, refused.snapshot, refused.specialization, shape),
+	      "graphics atomic: a 16-bit atomic image has no arm and takes the exact path");
+}
+
+IR::ResourcePlan GatherLodPlan(uint32_t last_level, ShaderType stage) {
+	IR::ResourcePlan plan;
+	plan.stage                      = stage;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	auto texture                    = TextureAt(TextureAddress(0), false);
+	texture.dwords[3] |= last_level << 16u;
+	auto& source       = plan.descriptor_sources.emplace_back();
+	source.dword_count = 8u;
+	for (uint32_t word = 0; word < 8u; ++word) source.dwords[word] = IR::Value(texture.dwords[word]);
+	IR::ImageResource image;
+	image.resource_class = IR::ImageResourceClass::Sampled;
+	image.read           = true;
+	image.mip_mode       = IR::ImageMipMode::Dynamic;
+	image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+	image.source         = 0u;
+	plan.info.images.push_back(image);
+	IR::CompileSrtWalker(plan);
+	return plan;
+}
+
+void MipCountsByData() {
+	std::vector<IR::ResourceSpecialization> keys;
+	for (const uint32_t last: {0u, 2u, 9u}) {
+		const auto                 plan = GatherLodPlan(last, ShaderType::Compute);
+		IR::ResourceSnapshot       snapshot;
+		IR::ResourceSpecialization key;
+		const bool ok = IR::MaterializeResources(plan, {.runtime_compute_buffer_addresses = true}, snapshot, key) &&
+		                !key.images.empty();
+		Check(ok && key.images[0].mip_count == IR::ImageBankMipViews,
+		      "compute gather at an explicit LOD over " + std::to_string(last + 1u) +
+		          " levels: the key holds the bound of mip views, not the level count");
+		if (!ok) return;
+		auto normalized = key;
+		IR::NormalizeComputeRecipe(plan, normalized);
+		Check(normalized == key, "the normalization leaves the run-time mip bound unchanged");
+		auto recorded = key;
+		recorded.images[0].mip_count = last + 1u;
+		IR::NormalizeComputeRecipe(plan, recorded);
+		Check(recorded == key, "a recipe recorded with the level count normalizes to the run-time key");
+		keys.push_back(std::move(key));
+	}
+	Check(keys.size() == 3u && keys[0] == keys[1] && keys[1] == keys[2],
+	      "compute gathers over 1, 3 and 10 levels share one key");
+	const auto                 pixel = GatherLodPlan(2u, ShaderType::Pixel);
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization key;
+	Check(IR::MaterializeResources(pixel, {}, snapshot, key) && !key.images.empty() && key.images[0].mip_count == 3u,
+	      "a pixel gather at an explicit LOD keeps the level count of its exact variant");
 }
 
 void CandidateOrder(const Plan& program) {
@@ -630,6 +716,495 @@ void TablePositionsAtRunTime() {
 	      "each table is translated once into the heap with the three fixed kinds");
 	Check(HeapWords(live, 0u, LongTable * 8u, 0x300000000ull) && HeapWords(live, 1u, 16u, 0x300001000ull),
 	      "the shader data points at the heap slots of each table");
+}
+
+void ComputeSelectionForm() {
+	IR::ConfigureRecompiler();
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	plan.descriptor_sources.emplace_back().dword_count = 2u;
+	auto& selected                                     = plan.descriptor_sources.emplace_back();
+	selected.dword_count                               = 8u;
+	selected.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {.table_source = 0u, .table_stride = 32u};
+	IR::ImageResource image;
+	image.resource_class = IR::ImageResourceClass::Sampled;
+	image.read           = true;
+	image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+	image.source         = 1u;
+	plan.info.images.push_back(image);
+	IR::ResourceSpecialization shape;
+	shape.images.push_back({.numeric_class = Prospero::TextureNumericClass::Float,
+	                        .dimension     = Recompiler::Decoder::ImageDimension::Dim2D});
+	IR::AddComputeSelectionForms(plan, shape);
+	const auto children = [](const IR::ResourceSpecialization& key) {
+		return std::ranges::count_if(key.images, [](const auto& view) { return view.indirect_root == 0u; }) - 1;
+	};
+	Check(shape.images.size() == 16u && shape.images[0].indirect_root == 0u &&
+	          shape.images[0].indirect_search_iterations == std::bit_width(256u) &&
+	          shape.images[0].indirect_mapping_offset == plan.srt_reads.size() && children(shape) == 15,
+	      "compute selection form: an image chosen in a memory table gets the fixed form of 256 keys and 16 views");
+	auto recorded = shape;
+	recorded.images.resize(8u);
+	IR::PadComputeSelections(plan, recorded);
+	Check(recorded == shape, "compute selection form: a key of 8 views from the former floor pads to the fixed form");
+	auto wide = shape;
+	wide.images.insert(wide.images.end(), 16u, wide.images.back());
+	const auto before = wide;
+	IR::PadComputeSelections(plan, wide);
+	Check(wide == before, "compute selection form: a selection of more than 16 views keeps its own key");
+
+	const IR::ResourceSpecialization::Image plain {.numeric_class = Prospero::TextureNumericClass::Float,
+	                                               .dimension     = Recompiler::Decoder::ImageDimension::Dim2D};
+	IR::ResourceSpecialization called;
+	called.images.push_back(plain);
+	IR::AddComputeSelectionForms(plan, called, 6u);
+	Check(called.images.size() == 16u && called.images[0].indirect_mapping_offset == plan.srt_reads.size() + 6u,
+	      "compute selection form: the mapping words follow the call words");
+
+	auto& listed = plan;
+	listed.descriptor_sources.emplace_back().dword_count = 4u;
+	listed.descriptor_sources.back().indirect_descriptor =
+	    IR::DescriptorSource::IndirectDescriptor {.table_source = 0u, .table_stride = 16u};
+	listed.info.buffers.push_back({});
+	listed.info.buffers.back().source = 2u;
+	IR::ResourceSpecialization buffered;
+	buffered.images.push_back(plain);
+	buffered.buffers.resize(1u);
+	buffered.buffers[0].indirect_root              = 0u;
+	buffered.buffers[0].indirect_mapping_offset    = static_cast<uint32_t>(listed.srt_reads.size());
+	buffered.buffers[0].indirect_search_iterations = std::bit_width(256u);
+	buffered.buffers.insert(buffered.buffers.end(), 15u, IR::ResourceSpecialization::Buffer {.indirect_root = 0u});
+	IR::AddComputeSelectionForms(listed, buffered);
+	Check(buffered.images[0].indirect_mapping_offset == listed.srt_reads.size() + 1u + 2u * 256u,
+	      "compute selection form: the mapping words of an image follow those of a buffer list");
+	auto dense = buffered;
+	dense.images.assign(1u, plain);
+	dense.buffers[0].indirect_search_iterations = 0u;
+	const auto dense_before                     = dense;
+	IR::AddComputeSelectionForms(listed, dense);
+	Check(dense == dense_before, "compute selection form: no fixed form after a list whose length depends on the data");
+}
+
+void ComputeSelectionMatchesRunTime() {
+	IR::ConfigureRecompiler();
+	static constexpr uint64_t RecordBase = 0x200b00000ull;
+	static constexpr uint64_t RecordPtr  = 0x200b01000ull;
+	static constexpr uint64_t ElemBase   = 0x200b10000ull;
+	static constexpr uint32_t Elements   = 3u;
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	const auto immediate = [](std::span<const uint32_t> words) {
+		IR::DescriptorSource source;
+		source.dword_count = static_cast<uint32_t>(words.size());
+		for (size_t index = 0; index < words.size(); ++index) source.dwords[index] = IR::Value(words[index]);
+		return source;
+	};
+	plan.descriptor_sources.push_back(immediate(MakeSharp(RecordBase, 1u, 3u, 8u)));
+	for (uint32_t root = 0; root < 2u; ++root) {
+		IR::DescriptorSource chosen;
+		chosen.dword_count         = 8u;
+		chosen.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
+		    .pointer_table = IR::DescriptorSource::IndirectDescriptor::PointerTable {
+		        .offset = 0u, .buffer = true, .element_stride = 32u, .element_offset = 0u},
+		    .table_source = 0u,
+		    .table_offset = 0u,
+		    .table_stride = 8u,
+		    .table_scalar = true,
+		};
+		plan.descriptor_sources.push_back(std::move(chosen));
+		IR::ImageResource image;
+		image.resource_class = IR::ImageResourceClass::Sampled;
+		image.read           = true;
+		image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		image.source         = 1u + root;
+		plan.info.images.push_back(image);
+	}
+	IR::CompileSrtWalker(plan);
+	const auto read = [](void*, uint64_t address, std::span<uint32_t> values) {
+		const auto elements = MakeSharp(ElemBase, Elements, 3u, 32u);
+		for (size_t i = 0; i < values.size(); ++i) {
+			const auto at = address + i * 4u;
+			if (at == RecordBase) {
+				values[i] = static_cast<uint32_t>(RecordPtr);
+			} else if (at == RecordBase + 4u) {
+				values[i] = static_cast<uint32_t>(RecordPtr >> 32u);
+			} else if (at >= RecordPtr && at < RecordPtr + 16u) {
+				values[i] = elements[(at - RecordPtr) / 4u];
+			} else if (at >= ElemBase && at < ElemBase + size_t {Elements} * 32u) {
+				const auto element = static_cast<uint32_t>((at - ElemBase) / 32u);
+				values[i]          = TextureAt(TextureAddress(element), false).dwords[((at - ElemBase) / 4u) % 8u];
+			} else {
+				values[i] = 0u;
+			}
+		}
+		return true;
+	};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization live;
+	const bool                 ok = IR::MaterializeResources(plan, {.read_specialization_memory = read}, snapshot, live);
+	IR::NormalizeComputeRecipe(plan, live);
+	IR::ResourceSpecialization prepared;
+	prepared.images.resize(2u, {.numeric_class = Prospero::TextureNumericClass::Float,
+	                            .dimension     = Recompiler::Decoder::ImageDimension::Dim2D});
+	IR::NormalizeComputeRecipe(plan, prepared);
+	IR::AddComputeSelectionForms(plan, prepared);
+	const auto layout = [](const IR::ResourceSpecialization& key) {
+		std::vector<std::array<uint32_t, 3>> views;
+		for (const auto& view: key.images)
+			views.push_back({view.indirect_root, view.indirect_mapping_offset, view.indirect_search_iterations});
+		return views;
+	};
+	Check(ok && live.images.size() == 32u && layout(prepared) == layout(live),
+	      "compute selection form: two record-table images get the offsets, keys and views the run time gives them");
+	Check(ok && prepared.images == live.images, "compute selection form: the prepared key is the run-time key");
+}
+
+std::map<uint64_t, uint32_t> g_words;
+
+bool ReadWords(void*, uint64_t address, std::span<uint32_t> values) {
+	for (size_t index = 0; index < values.size(); ++index) {
+		const auto found = g_words.find(address + index * 4u);
+		values[index]    = found != g_words.end() ? found->second : 0u;
+	}
+	return true;
+}
+
+void Poke(uint64_t address, std::span<const uint32_t> words) {
+	for (size_t index = 0; index < words.size(); ++index) g_words[address + index * 4u] = words[index];
+}
+
+void PokeRecords(uint64_t records, uint64_t pointer, uint64_t elements, uint32_t count, uint32_t stride) {
+	const std::array<uint32_t, 2> address {static_cast<uint32_t>(pointer), static_cast<uint32_t>(pointer >> 32u)};
+	Poke(records, address);
+	Poke(pointer, MakeSharp(elements, count, 3u, stride));
+}
+
+IR::DescriptorSource Immediate(std::span<const uint32_t> words) {
+	IR::DescriptorSource source;
+	source.dword_count = static_cast<uint32_t>(words.size());
+	for (size_t index = 0; index < words.size(); ++index) source.dwords[index] = IR::Value(words[index]);
+	return source;
+}
+
+IR::DescriptorSource RecordList(uint32_t records, uint32_t dword_count, uint32_t element_stride) {
+	IR::DescriptorSource                     source;
+	IR::DescriptorSource::IndirectDescriptor table;
+	table.pointer_table = IR::DescriptorSource::IndirectDescriptor::PointerTable {
+	    .offset = 0u, .buffer = true, .element_stride = element_stride, .element_offset = 0u};
+	table.table_source         = records;
+	table.table_offset         = 0u;
+	table.table_stride         = 8u;
+	table.table_scalar         = true;
+	source.dword_count         = dword_count;
+	source.indirect_descriptor = table;
+	return source;
+}
+
+IR::DescriptorSource DenseList(uint32_t table, uint32_t dword_count, uint32_t entries) {
+	IR::DescriptorSource                     source;
+	IR::DescriptorSource::IndirectDescriptor dense;
+	dense.table_maximum        = entries - 1u;
+	dense.table_source         = table;
+	dense.table_offset         = 0u;
+	dense.table_stride         = dword_count * 4u;
+	dense.table_scalar         = true;
+	source.dword_count         = dword_count;
+	source.indirect_descriptor = dense;
+	return source;
+}
+
+IR::ResourcePlan ComputePlan() {
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	return plan;
+}
+
+constexpr uint64_t ListRecords  = 0x200d00000ull;
+constexpr uint64_t ListPointer  = 0x200d01000ull;
+constexpr uint64_t ListElements = 0x200d10000ull;
+constexpr uint64_t ListTable    = 0x200d20000ull;
+constexpr uint64_t ImageRecords = 0x200d40000ull;
+constexpr uint64_t ImagePointer = 0x200d41000ull;
+constexpr uint64_t ImageTable   = 0x200d50000ull;
+
+std::array<uint32_t, 4> BufferElement(uint32_t index) {
+	return MakeSharp(0x200e00000ull + uint64_t {index} * 0x1000u, 64u, 3u, 1u);
+}
+
+std::array<uint32_t, 4> SamplerElement(uint32_t index) {
+	return {0x80000012u, 0u, 0u, index + 1u};
+}
+
+void PaddingMatchesRunTime() {
+	enum class Kind { Buffer, Sampler };
+	const auto run = [](Kind kind, bool dense, uint32_t elements, uint32_t floor) {
+		g_words.clear();
+		const auto base = dense ? ListTable : ListElements;
+		for (uint32_t index = 0; index < elements; ++index)
+			Poke(base + index * 16u, kind == Kind::Buffer ? BufferElement(index) : SamplerElement(index));
+		if (!dense) PokeRecords(ListRecords, ListPointer, ListElements, elements, 16u);
+		auto plan = ComputePlan();
+		if (dense) {
+			const std::array<uint32_t, 2> table {static_cast<uint32_t>(ListTable), static_cast<uint32_t>(ListTable >> 32u)};
+			plan.descriptor_sources.push_back(Immediate(table));
+			plan.descriptor_sources.push_back(DenseList(0u, 4u, elements));
+		} else {
+			plan.descriptor_sources.push_back(Immediate(MakeSharp(ListRecords, 1u, 3u, 8u)));
+			plan.descriptor_sources.push_back(RecordList(0u, 4u, 16u));
+		}
+		if (kind == Kind::Buffer) {
+			auto& buffer  = plan.info.buffers.emplace_back();
+			buffer.source = 1u;
+			buffer.read   = true;
+		} else {
+			plan.info.samplers.emplace_back().source = 1u;
+		}
+		IR::CompileSrtWalker(plan);
+		IR::SetComputeIndirectFloors(256u, floor);
+		IR::SrtRuntime runtime;
+		runtime.read_specialization_memory = ReadWords;
+		Candidates result;
+		result.ok = IR::MaterializeResources(plan, runtime, result.snapshot, result.specialization);
+		return std::pair<IR::ResourcePlan, Candidates> {std::move(plan), std::move(result)};
+	};
+	const auto children = [](Kind kind, const IR::ResourceSpecialization& key) {
+		const auto views = kind == Kind::Buffer ? key.buffers.size() : key.samplers.size();
+		return views == 0u ? size_t {0} : views - 1u;
+	};
+	for (const auto kind: {Kind::Buffer, Kind::Sampler}) {
+		for (const bool dense: {false, true}) {
+			const auto name = std::string(kind == Kind::Buffer ? "buffer" : "sampler") +
+			                  (dense ? " list read through a bounded table" : " list read through a record table");
+			auto       eight   = run(kind, dense, 3u, 8u);
+			const auto sixteen = run(kind, dense, 3u, 16u);
+			IR::PadComputeSelections(sixteen.first, eight.second.specialization);
+			Check(eight.second.ok && sixteen.second.ok && children(kind, sixteen.second.specialization) == 15u &&
+			          eight.second.specialization == sixteen.second.specialization,
+			      "compute padding: a " + name + " keyed with a floor of 8 pads to the run-time key of the floor of 16");
+			const auto wide    = run(kind, dense, 17u, 16u);
+			auto       trimmed = wide.second.specialization;
+			if (kind == Kind::Buffer) trimmed.buffers.resize(18u);
+			else trimmed.samplers.resize(18u);
+			IR::PadComputeSelections(wide.first, trimmed);
+			Check(wide.second.ok && children(kind, wide.second.specialization) == 31u && trimmed == wide.second.specialization,
+			      "compute padding: a " + name + " of 17 children pads to the 32 views the run time gives it (ok=" +
+			          std::to_string(wide.second.ok) + " run time " + std::to_string(children(kind, wide.second.specialization)) +
+			          " children, padded " + std::to_string(children(kind, trimmed)) + ")");
+		}
+	}
+	IR::ConfigureRecompiler();
+}
+
+void ComputeSelectionWordsMatchRunTime() {
+	IR::ConfigureRecompiler();
+	constexpr uint32_t Images = 3u;
+	g_words.clear();
+	PokeRecords(ImageRecords, ImagePointer, ImageTable, Images, 32u);
+	for (uint32_t index = 0; index < Images; ++index)
+		Poke(ImageTable + index * 32u, TextureAt(TextureAddress(index), false).dwords);
+	PokeRecords(ListRecords, ListPointer, ListElements, 3u, 16u);
+	for (uint32_t index = 0; index < 3u; ++index) Poke(ListElements + index * 16u, BufferElement(index));
+	const auto plan_for = [](bool buffer_list, bool sampler_list) {
+		auto plan = ComputePlan();
+		plan.descriptor_sources.push_back(Immediate(MakeSharp(ImageRecords, 1u, 3u, 8u)));
+		plan.descriptor_sources.push_back(RecordList(0u, 8u, 32u));
+		IR::ImageResource image;
+		image.resource_class = IR::ImageResourceClass::Sampled;
+		image.read           = true;
+		image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		image.source         = 1u;
+		plan.info.images.push_back(image);
+		if (buffer_list || sampler_list) {
+			plan.descriptor_sources.push_back(Immediate(MakeSharp(ListRecords, 1u, 3u, 8u)));
+			plan.descriptor_sources.push_back(RecordList(2u, 4u, 16u));
+		}
+		if (buffer_list) {
+			auto& buffer  = plan.info.buffers.emplace_back();
+			buffer.source = 3u;
+			buffer.read   = true;
+		}
+		if (sampler_list) plan.info.samplers.emplace_back().source = 3u;
+		IR::CompileSrtWalker(plan);
+		return plan;
+	};
+	const IR::ResourceSpecialization::Image plain {.numeric_class = Prospero::TextureNumericClass::Float,
+	                                               .dimension     = Recompiler::Decoder::ImageDimension::Dim2D};
+	const std::array<uint32_t, 5> call {1u, 2u, 3u, 4u, 5u};
+	for (const bool buffer_list: {false, true}) {
+		const auto     plan  = plan_for(buffer_list, false);
+		const auto     words = buffer_list ? 0u : static_cast<uint32_t>(call.size());
+		IR::SrtRuntime runtime;
+		runtime.read_specialization_memory = ReadWords;
+		if (!buffer_list) runtime.call_words = call;
+		Candidates live;
+		live.ok = IR::MaterializeResources(plan, runtime, live.snapshot, live.specialization);
+		IR::NormalizeComputeRecipe(plan, live.specialization, words);
+		auto prepared = live.specialization;
+		prepared.images.assign(1u, plain);
+		IR::AddComputeSelectionForms(plan, prepared, words);
+		const auto name = std::string(buffer_list ? "after a buffer list" : "after the call words");
+		Check(live.ok && live.specialization.images.size() == 16u &&
+		          (!buffer_list || live.specialization.buffers.size() == 16u) && prepared == live.specialization,
+		      "compute selection form: the image form " + name + " is the run-time key");
+	}
+	for (const bool viewable: {true, false}) {
+		auto plan    = ComputePlan();
+		auto texture = TextureAt(TextureAddress(7u), false);
+		if (!viewable) texture.dwords[3] = SwizzleXyzw | (10u << 28u);
+		plan.descriptor_sources.push_back(Immediate(texture.dwords));
+		plan.descriptor_sources.push_back(Immediate(MakeSharp(ImageRecords, 1u, 3u, 8u)));
+		plan.descriptor_sources.push_back(RecordList(1u, 8u, 32u));
+		IR::ImageResource image;
+		image.resource_class = IR::ImageResourceClass::Sampled;
+		image.read           = true;
+		image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+		image.source         = 0u;
+		plan.info.images.push_back(image);
+		image.source = 2u;
+		plan.info.images.push_back(image);
+		IR::CompileSrtWalker(plan);
+		IR::SrtRuntime runtime;
+		runtime.read_specialization_memory       = ReadWords;
+		runtime.runtime_compute_buffer_addresses = true;
+		Candidates live;
+		live.ok = IR::MaterializeResources(plan, runtime, live.snapshot, live.specialization);
+		IR::NormalizeComputeRecipe(plan, live.specialization);
+		std::vector<IR::ResourceSpecialization::Image> kept(live.specialization.images.begin(),
+		                                                    live.specialization.images.begin() + std::min<size_t>(2u, live.specialization.images.size()));
+		for (size_t index = kept.size(); index < live.specialization.images.size(); ++index)
+			if (live.specialization.images[index].indirect_root != 1u) kept.push_back(live.specialization.images[index]);
+		if (kept.size() >= 2u) kept[1] = plain;
+		auto prepared   = live.specialization;
+		prepared.images = kept;
+		IR::AddComputeSelectionForms(plan, prepared);
+		const auto words = static_cast<uint32_t>(plan.srt_reads.size()) + (viewable ? 3u : 0u);
+		Check(live.ok && live.specialization.images.size() > 2u && live.specialization.images[0].heap == viewable &&
+		          live.specialization.images[1].indirect_mapping_offset == words && prepared == live.specialization,
+		      std::string("compute selection form: the image form after ") +
+		          (viewable ? "a heap image takes its words after the three heap words" : "a T# the heap cannot view takes no heap words") +
+		          " like the run time");
+	}
+	const auto plan = plan_for(false, true);
+	IR::SrtRuntime runtime;
+	runtime.read_specialization_memory = ReadWords;
+	Candidates live;
+	live.ok = IR::MaterializeResources(plan, runtime, live.snapshot, live.specialization);
+	IR::NormalizeComputeRecipe(plan, live.specialization);
+	auto prepared = live.specialization;
+	prepared.images.assign(1u, plain);
+	const auto before = prepared;
+	IR::AddComputeSelectionForms(plan, prepared);
+	Check(live.ok && live.specialization.samplers.size() == 16u && prepared == before,
+	      "compute selection form: a sampler list after the image words leaves the key as it was");
+	g_words.clear();
+}
+
+void GenericSamplerFailure() {
+	constexpr uint64_t SamplerTable = 0x200f00000ull;
+	constexpr uint64_t SamplerKeys  = 0x200f10000ull;
+	constexpr uint32_t Entries      = 32u;
+	const auto         plan_for     = [](uint32_t keys) {
+		IR::ResourcePlan plan;
+		plan.stage                      = ShaderType::Pixel;
+		plan.resource_tracking_complete = true;
+		plan.srt_plan_complete          = true;
+		plan.descriptor_sources.push_back(Immediate(MakeSharp(SamplerTable, Entries, 3u, 16u)));
+		IR::DescriptorSource                     chosen;
+		IR::DescriptorSource::IndirectDescriptor table;
+		table.table_maximum        = Entries - 1u;
+		table.table_source         = 0u;
+		table.table_offset         = 0u;
+		table.table_stride         = 16u;
+		table.table_scalar         = false;
+		table.selector             = IR::DescriptorSource::IndirectDescriptor::SelectorRead {.source = 2u, .stride = 4u};
+		chosen.dword_count         = 4u;
+		chosen.indirect_descriptor = table;
+		plan.descriptor_sources.push_back(std::move(chosen));
+		plan.descriptor_sources.push_back(Immediate(MakeSharp(SamplerKeys, keys, 3u, 4u)));
+		plan.info.samplers.emplace_back().source = 1u;
+		plan.selector_groups.assign(plan.descriptor_sources.size(), UINT32_MAX);
+		plan.selector_groups[1] = 0u;
+		plan.selector_keys.resize(1u);
+		IR::CompileSrtWalker(plan);
+		return plan;
+	};
+	const auto bind = [](const IR::ResourcePlan& plan, IR::SrtMemoryReader read) {
+		IR::ResourceSpecialization generic;
+		if (!IR::GenericGraphicsShape(plan, generic)) return false;
+		IR::SrtRuntime runtime;
+		runtime.read_specialization_memory = read;
+		IR::ResourceSnapshot       snapshot;
+		IR::ResourceSpecialization live;
+		return IR::MaterializeGenericGraphics(plan, runtime, snapshot, live, generic);
+	};
+	g_words.clear();
+	for (uint32_t entry = 0; entry < Entries; ++entry) {
+		Poke(SamplerTable + entry * 16u, SamplerElement(entry));
+		const std::array<uint32_t, 1> key {entry};
+		Poke(SamplerKeys + entry * 4u, key);
+	}
+	const auto few = plan_for(4u);
+	IR::ResourceSpecialization shape;
+	Check(IR::HasIndirectSamplers(few) && IR::GenericGraphicsShape(few, shape) && shape.samplers.size() == 16u,
+	      "generic sampler failure: a sampler chosen in a table gets the fixed form of 16 views");
+	Check(bind(few, ReadWords) && !IR::GenericSamplerMaterializationFailed(),
+	      "generic sampler failure: four chosen samplers bind the fixed form");
+	const auto unreadable = [](void*, uint64_t, std::span<uint32_t>) { return false; };
+	Check(!bind(few, unreadable) && IR::GenericSamplerMaterializationFailed(),
+	      "generic sampler failure: a sampler table the generic form cannot read is a sampler failure");
+	const auto many = plan_for(17u);
+	Check(!bind(many, ReadWords) && !IR::GenericSamplerMaterializationFailed(),
+	      "generic sampler failure: 17 distinct samplers overflow the fixed form, which the exact form serves");
+	g_words.clear();
+}
+
+void GenericSamplerForm() {
+	ManifestModule sister {.stage            = ShaderType::Pixel,
+	                       .code_hash        = CodeHash,
+	                       .user_data_count  = 4u,
+	                       .push_data_cursor = IR::PushData::GraphicsStageCursor(ShaderType::Pixel),
+	                       .runtime_samplers = true,
+	                       .generic_graphics = true};
+	sister.input        = ShaderPixelInputInfo {};
+	const auto reloaded = Reload({sister});
+	Check(reloaded.size() == 1u && reloaded[0].generic_graphics && reloaded[0].runtime_samplers,
+	      "generic sampler form: the gg+rs module reads back from the manifest");
+	auto buffers             = sister;
+	buffers.runtime_samplers = false;
+	buffers.runtime_buffers  = true;
+	PipelineManifest written;
+	written.modules = {buffers};
+	PipelineManifest loaded;
+	uint32_t         skipped = 0;
+	Check(LoadManifest(SaveManifest(written), loaded, &skipped) && loaded.modules.empty(),
+	      "generic sampler form: a generic module with run-time buffers is still refused");
+	auto plain             = sister;
+	plain.runtime_samplers = false;
+	auto exact             = plain;
+	exact.generic_graphics = false;
+	struct Programs {
+		std::vector<std::pair<ShaderProgramKey, int>> entries;
+		auto end() { return entries.end(); }
+		auto find(const ShaderProgramKey& key) {
+			return std::ranges::find_if(entries, [&](const auto& entry) { return entry.first == key; });
+		}
+	} programs;
+	programs.entries = {{ManifestShaderProgramKey(plain, false, nullptr), 1}, {ManifestShaderProgramKey(sister, false, nullptr), 2}};
+	auto       lookup         = ManifestShaderProgramKey(exact, false, nullptr);
+	const auto before         = lookup;
+	auto       sampler_lookup = WithRuntimeSamplers(lookup);
+	const auto found          = FindGenericGraphicsProgram(programs, lookup);
+	const auto sampler_found  = FindGenericGraphicsProgram(programs, sampler_lookup);
+	Check(found != programs.end() && found->second == 1 && lookup == before,
+	      "generic sampler form: the exact draw key finds the generic program");
+	Check(sampler_found != programs.end() && sampler_found->second == 2 && sampler_lookup == WithRuntimeSamplers(before),
+	      "generic sampler form: the run-time sampler draw key finds the gg+rs program");
 }
 
 void GenericGraphics() {
@@ -1175,7 +1750,10 @@ void RemovedBufferFieldsDoNotChangeTheCode() {
 }
 
 int main() {
+	GenericSamplerForm();
 	GenericGraphics();
+	GraphicsAtomicsByData();
+	MipCountsByData();
 	const auto program = Translate();
 	const auto slot    = SourceSlot(program.plan);
 	Check(slot != UINT32_MAX, "the source buffer is planned");
@@ -1725,6 +2303,53 @@ int main() {
 			          IR::MaterializeGenericGraphics(selector_plan, {}, snap, live, generic) && live == generic,
 			      "inactive selector keeps the prepared image layout");
 
+			constexpr uint64_t NullTable = 0x200100000ull;
+			const auto selection = [&](IR::ResourcePlan& plan, const Sharp& table,
+			                           const Sharp& keys) {
+				plan.stage                      = selector_plan.stage;
+				plan.resource_tracking_complete = true;
+				plan.srt_plan_complete          = true;
+				plan.descriptor_sources         = selector_plan.descriptor_sources;
+				plan.info                       = selector_plan.info;
+				plan.selector_groups.assign(plan.descriptor_sources.size(), UINT32_MAX);
+				plan.selector_groups[1] = 0u;
+				plan.selector_keys.resize(1u);
+				plan.descriptor_sources[0] = immediate(table);
+				plan.descriptor_sources[3] = immediate(keys);
+				IR::CompileSrtWalker(plan);
+			};
+			const IR::SrtRuntime table_rt {.read_specialization_memory = ReadTable};
+			const auto           idle_binds = [&](const IR::ResourcePlan& plan, IR::ResourceSpecialization& shape) {
+				IR::ResourceSnapshot       snap;
+				IR::ResourceSpecialization bound;
+				return IR::GenericGraphicsShape(plan, shape) && IR::MaterializeGenericGraphics(plan, table_rt, snap, bound, shape) &&
+				       bound == shape && shape.images.size() == 4u && shape.images[0].indirect_search_iterations != 0u &&
+				       snap.flattened_srt[shape.images[0].indirect_mapping_offset] == 0u &&
+				       std::ranges::all_of(snap.images, [](const IR::DescriptorValue& value) { return IR::ImageDescriptorIsNull(value); });
+			};
+			IR::ResourcePlan           null_plan;
+			IR::ResourceSpecialization null_generic;
+			selection(null_plan, MakeSharp(NullTable, 8u, 3u, 32u), MakeSharp(NullTable, 4u, 3u, 4u));
+			Check(idle_binds(null_plan, null_generic),
+			      "an active selection whose candidates are all null binds the prepared selector form with no key");
+			IR::ResourcePlan           keyless_plan;
+			IR::ResourceSpecialization keyless_generic;
+			selection(keyless_plan, MakeSharp(NullTable, 8u, 3u, 32u), MakeSharp(NullTable, 0u, 3u, 4u));
+			Check(idle_binds(keyless_plan, keyless_generic),
+			      "an active selection that reads no key binds the prepared selector form with no key");
+
+			FillTable({TextureAddress(0), TextureAddress(1), TextureAddress(2), TextureAddress(3), TextureAddress(4),
+			           TextureAddress(5)},
+			          {false, false, false, false, false, false});
+			IR::ResourcePlan typed_plan;
+			selection(typed_plan, MakeSharp(TableAddress, TableEntries, 3u, 32u), MakeSharp(NullTable, 4u, 3u, 4u));
+			IR::ResourceSnapshot       typed_snap;
+			IR::ResourceSpecialization typed_live;
+			Check(IR::MaterializeGenericGraphics(typed_plan, table_rt, typed_snap, typed_live, null_generic) &&
+			          typed_snap.flattened_srt[null_generic.images[0].indirect_mapping_offset] == 1u &&
+			          typed_snap.images[0].dwords[0] == TextureAddress(0),
+			      "an active selection with a typed candidate keeps its key mapping");
+
 			IR::ResourcePlan direct_plan;
 			const auto texture = TextureAt(TextureAddress(0), true);
 			image.source = 0u;
@@ -1865,6 +2490,11 @@ int main() {
 		Check(key_a != key_b, "pixel static key keeps a rectangle parameter_mode when inputs alias");
 	}
 
+	ComputeSelectionForm();
+	ComputeSelectionMatchesRunTime();
+	PaddingMatchesRunTime();
+	ComputeSelectionWordsMatchRunTime();
+	GenericSamplerFailure();
 	std::printf("variant key coverage: %u of %zu requests are the prepared variant\n", covered, bound.size());
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);

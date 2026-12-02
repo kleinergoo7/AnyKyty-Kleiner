@@ -778,7 +778,7 @@ bool ReadModule(std::span<const std::string_view> tokens, ManifestModule& module
 	r.Flag("rb", module.runtime_buffers);
 	r.Flag("rs", module.runtime_samplers);
 	r.Flag("gg", module.generic_graphics);
-	if (module.generic_graphics && (module.runtime_buffers || module.runtime_samplers ||
+	if (module.generic_graphics && (module.runtime_buffers || (module.runtime_samplers && stage != ShaderType::Pixel) ||
 	    (stage != ShaderType::Vertex && stage != ShaderType::Pixel && stage != ShaderType::Mesh))) return false;
 	if (auto* vertex = std::get_if<ShaderVertexInputInfo>(&module.input)) {
 		VisitVertexInput(r, *vertex, *vertex);
@@ -852,6 +852,8 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	}
 	bool plain = pipeline.plain_pixel;
 	w.Flag("plain", plain);
+	bool pre_rasterization_library = pipeline.pre_rasterization_library;
+	w.Flag("prlib", pre_rasterization_library);
 	const auto& rendering = pipeline.key.rendering;
 	uint32_t    count     = rendering.color_count;
 	w.Dec("cc", count, 0u);
@@ -944,6 +946,7 @@ bool ReadPipeline(std::span<const std::string_view>                     tokens,
 		                           .recorded   = true};
 	}
 	r.Flag("plain", pipeline.plain_pixel);
+	r.Flag("prlib", pipeline.pre_rasterization_library);
 	auto&    rendering = pipeline.key.rendering;
 	uint32_t count     = 0;
 	r.Dec("cc", count, 0u);
@@ -1232,6 +1235,7 @@ uint64_t ManifestPipelineIdentity(const ManifestPipeline& pipeline) {
 	auto   plain  = pipeline.plain_pixel;
 	IoAll(writer, stages, plain);
 	writer.Raw(&key, sizeof(key));
+	if (pipeline.pre_rasterization_library) writer.Raw("prlib", 5);
 	return XXH3_64bits(writer.bytes.data(), writer.bytes.size());
 }
 
@@ -1430,9 +1434,11 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
                                                             std::span<const ManifestModule>           recorded) {
 	std::vector<ComputeRecipeVariant> variants;
 	const auto add_variant = [&](const ShaderComputeInputInfo& input,
-	                             ShaderRecompiler::IR::ResourceSpecialization shape) {
+	                             ShaderRecompiler::IR::ResourceSpecialization shape, bool selections = false) {
 		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, shape);
 		ShaderRecompiler::IR::ReadStridesAtRunTime(plan, shape);
+		if (selections) ShaderRecompiler::IR::AddComputeSelectionForms(plan, shape);
+		ShaderRecompiler::IR::PadComputeSelections(plan, shape);
 		const bool duplicate = std::ranges::any_of(variants, [&](const ComputeRecipeVariant& existing) {
 			return existing.specialization == shape;
 		});
@@ -1492,7 +1498,8 @@ std::vector<ComputeRecipeVariant> SynthesizeComputeVariants(const ShaderComputeI
 	}
 	auto input          = base_input;
 	input.async_compute = false;
-	add_variant(input, std::move(base));
+	add_variant(input, base);
+	add_variant(input, std::move(base), true);
 	return variants;
 }
 
@@ -1603,8 +1610,11 @@ static void NormalizeManifestRecipe(const ManifestModule& record, const ShaderRe
 	if (record.stage != ShaderType::Compute || record.generic_graphics) return;
 	if (record.function_code.empty())
 		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, specialization);
-	else
+	else {
+		ShaderRecompiler::IR::ReadComputeMipCountsAtRunTime(plan, specialization);
 		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
+	}
+	ShaderRecompiler::IR::PadComputeSelections(plan, specialization);
 }
 
 bool ResolveManifestSpecialization(const ManifestModule& record, const ShaderRecompiler::IR::Program& program,

@@ -1,6 +1,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineManifest.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <span>
@@ -57,6 +58,20 @@ std::string Replace(std::string text, std::string_view from, std::string_view to
 	return text;
 }
 
+std::string ReplaceInModule(std::string text, std::string_view stage, std::string_view from, std::string_view to) {
+	for (size_t line = 0; line < text.size();) {
+		const auto end  = std::min(text.find('\n', line), text.size());
+		const auto view = std::string_view(text).substr(line, end - line);
+		if (view.starts_with("M ") && view.find(stage) != std::string_view::npos) {
+			const auto at = view.find(from);
+			if (at != std::string_view::npos) text.replace(line + at, from.size(), to);
+			return text;
+		}
+		line = end + 1;
+	}
+	return text;
+}
+
 void GenericGraphicsRecipes() {
 	auto manifest = DrawManifest();
 	for (auto& module: manifest.modules) module.generic_graphics = true;
@@ -71,10 +86,21 @@ void GenericGraphicsRecipes() {
 		module.generic_graphics = false;
 		Check(generic != ManifestModuleIdentity(module, {}), "exact and generic identities differ");
 	}
-	for (const auto invalid: {" gg rb", " gg rs", " gg sb=-", " gg si=-", " gg ss=-"}) {
+	for (const auto invalid: {" gg rb", " gg sb=-", " gg si=-", " gg ss=-"}) {
 		Check(LoadManifest(Bytes(Replace(text, " gg", invalid)), loaded, &skipped) && skipped != 0 &&
 		      loaded.pipelines.empty(), "an incompatible generic stage cannot link a pipeline");
 	}
+	const auto sister = ReplaceInModule(text, " ps ", " gg", " gg rs");
+	Check(sister != text && LoadManifest(Bytes(sister), loaded, &skipped) && skipped == 0 && loaded.pipelines.size() == 1 &&
+	          std::ranges::any_of(loaded.modules,
+	                              [](const ManifestModule& module) {
+		                              return module.stage == ShaderType::Pixel && module.generic_graphics &&
+		                                     module.runtime_samplers;
+	                              }),
+	      "the generic sampler sister of a pixel stage loads and links its pipeline");
+	Check(LoadManifest(Bytes(ReplaceInModule(text, " vs ", " gg", " gg rs")), loaded, &skipped) && skipped != 0 &&
+	          loaded.pipelines.empty(),
+	      "a vertex stage has no generic sampler sister");
 }
 
 void RoundTrip() {
@@ -94,6 +120,33 @@ void RoundTrip() {
 		Check(!modes[1].recorded && !modes[2].recorded, "unrecorded stages stay unrecorded");
 	}
 	Check(Text(SaveManifest(loaded)) == text, "the manifest writes back the same");
+}
+
+void PreRasterizationRequest() {
+	auto manifest = DrawManifest();
+	auto& request = manifest.pipelines[0];
+	request.key.static_params.topology             = vk::PrimitiveTopology::ePatchList;
+	request.key.static_params.patch_control_points = 3;
+	const auto whole                                = ManifestPipelineIdentity(request);
+	request.pre_rasterization_library               = true;
+	Check(ManifestPipelineIdentity(request) != whole, "a pre-rasterization request is not the whole pipeline");
+	const auto text = Text(SaveManifest(manifest));
+	Check(text.find(" prlib") != std::string::npos, "a pre-rasterization request is written");
+	PipelineManifest loaded;
+	uint32_t         skipped = 0;
+	Check(LoadManifest(Bytes(text), loaded, &skipped) && skipped == 0 && loaded.pipelines.size() == 1,
+	      "a pre-rasterization request loads");
+	if (loaded.pipelines.size() == 1) {
+		Check(loaded.pipelines[0].pre_rasterization_library, "the pre-rasterization flag reads back");
+		Check(loaded.pipelines[0].key.static_params.patch_control_points == 3, "the rect-list state reads back");
+		Check(ManifestPipelineIdentity(loaded.pipelines[0]) == ManifestPipelineIdentity(request),
+		      "the request keeps its identity");
+	}
+	Check(Text(SaveManifest(loaded)) == text, "the request writes back the same");
+	PipelineManifest plain;
+	Check(LoadManifest(Bytes(Text(SaveManifest(DrawManifest()))), plain, &skipped) && plain.pipelines.size() == 1 &&
+	          !plain.pipelines[0].pre_rasterization_library,
+	      "a whole pipeline stays a whole pipeline");
 }
 
 void OlderManifest() {
@@ -179,6 +232,7 @@ void StageRegisters() {
 int main() {
 	GenericGraphicsRecipes();
 	RoundTrip();
+	PreRasterizationRequest();
 	OlderManifest();
 	OlderGraphicsCursors();
 	BadFloatModes();

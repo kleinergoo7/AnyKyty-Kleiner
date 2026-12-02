@@ -786,6 +786,7 @@ private:
 	std::unordered_set<uint64_t>           m_runtime_buffer_logged KYTY_GUARDED_BY(m_program_lock);
 	bool                                   m_runtime_samplers KYTY_GUARDED_BY(m_program_lock) = false;
 	std::unordered_set<uint64_t>           m_runtime_sampler_logged KYTY_GUARDED_BY(m_program_lock);
+	std::unordered_set<uint64_t>           m_generic_unbound_logged KYTY_GUARDED_BY(m_program_lock);
 	bool                                   m_queue_only KYTY_GUARDED_BY(m_program_lock)      = false;
 	bool                                   m_queued KYTY_GUARDED_BY(m_program_lock)          = false;
 	vk::PipelineCache             m_driver_cache = nullptr;
@@ -854,10 +855,10 @@ private:
 	                               uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetRuntimeBufferProgram(const ShaderParams& params, InputInfo& input_info,
-	                                            uint32_t& push_data_cursor) KYTY_REQUIRES(m_program_lock);
+	                                            uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetRuntimeSamplerProgram(const ShaderParams& params, InputInfo& input_info,
-	                                             uint32_t& push_data_cursor) KYTY_REQUIRES(m_program_lock);
+	                                             uint32_t& push_data_cursor, bool prefer_generic = true) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	const ShaderModule* GetAhead(const ShaderParams& params, InputInfo& input_info,
 	                             uint32_t& push_data_cursor, ProgramResolution& ahead)
@@ -967,6 +968,9 @@ private:
 	std::unordered_set<uint64_t>     m_stage_library_queued;
 	void                             ChooseStageLibraryKeys();
 	void                             QueueStageLibrary(const ShaderModule& module, bool native);
+	void                             QueueGenericSamplerForm(const ManifestModule& form, std::span<const uint32_t> words);
+	void                             AddGenericSamplerForm(ManifestModule sister, std::span<const uint32_t> words);
+	void                             AddDeferredSamplerForms();
 	void                         QueueStoredStageLibraries();
 	void CreateManifestStageLibrary(const AsyncPipelineJob& job, const std::stop_token& stop, bool resumed = false);
 	void PrepareManifestLibraries(const GraphicsPipelineKey& key, const std::array<const ShaderModule*, 4>& stages,
