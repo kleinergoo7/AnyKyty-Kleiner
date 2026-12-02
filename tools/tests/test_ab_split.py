@@ -1,4 +1,6 @@
 import argparse
+import csv
+import io
 import json
 import os
 import subprocess
@@ -63,6 +65,23 @@ def log():
 
 
 class AbSplitTests(unittest.TestCase):
+    def test_csv_rendering_preserves_plain_and_spreadsheet_safe_cells(self):
+        import ab_split_csv
+
+        result = ab_split.split(log())
+        result["config"] = "=1+1"
+        result["metrics"][0]["metric"] = "\tmetric"
+        result["metrics"][1]["metric"] = "ordinary"
+
+        plain = list(csv.DictReader(io.StringIO(ab_split_csv.render(result))))
+        safe = list(csv.DictReader(io.StringIO(ab_split_csv.render(result, spreadsheet_safe=True))))
+        self.assertEqual(plain[0]["config"], "=1+1")
+        self.assertEqual(plain[0]["metric"], "\tmetric")
+        self.assertEqual(plain[1]["metric"], "ordinary")
+        self.assertEqual(safe[0]["config"], "\t=1+1")
+        self.assertEqual(safe[0]["metric"], "\t\tmetric")
+        self.assertEqual(safe[1]["metric"], "ordinary")
+
     def test_noise_uses_only_consecutive_phase_indices(self):
         for indices, expected in (((0, 1, 2), 30.0), ((0, 3, 4), 20.0),
                                   ((0, 1, 4), 40.0), ((0, 3, 6), None),
