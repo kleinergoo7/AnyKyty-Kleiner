@@ -4314,8 +4314,9 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				source = {};
 				continue;
 			}
-			const bool unbounded = descriptor.NumRecords() == UINT32_MAX;
-			const bool oversized = unbounded || size >= (uint64_t {1} << 30u);
+			const bool     unbounded     = descriptor.NumRecords() == UINT32_MAX;
+			const uint64_t declared_size = size;
+			const bool     oversized     = unbounded || size >= (uint64_t {1} << 30u);
 			if (unbounded) {
 				if (program.info.buffers[resource].written) {
 					for (const auto* reader: stages) {
@@ -4358,18 +4359,22 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 					source = {};
 					continue;
 				}
+				if (oversized && !unbounded) {
+					const auto& graphics = m_context.GetGraphics();
+					const auto  limit =
+					    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
+					    (graphics.StorageMinAlignment() - 1);
+					if (declared_size > limit) {
+						size = std::min(std::min(size, uint64_t {256} * 1024 * 1024), limit);
+					} else {
+						size = std::min(size, limit);
+					}
+				}
 				const uint64_t aperture_end = address < GuestLowerEnd ? GuestLowerEnd : GuestExtendedEnd;
 				if (size > aperture_end - address) {
 					size = aperture_end - address;
 				}
 				size = Libs::LibKernel::Memory::ClampRangeSize(address, size);
-				if (oversized) {
-					const auto& graphics = m_context.GetGraphics();
-					const auto  limit =
-					    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
-					    (graphics.StorageMinAlignment() - 1);
-					size = std::min(size, limit);
-				}
 				if (size == 0 || !GuestRange {address, size}.Valid()) {
 					source = {};
 					continue;
