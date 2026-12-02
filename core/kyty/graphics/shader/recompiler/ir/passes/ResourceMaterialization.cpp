@@ -2798,7 +2798,6 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 		PtrMap<const Inst*, ControlValue>&    predicates;
 		bool&                                 uniform_control;
 		bool&                                 capture_control_reads;
-		bool                                  capture_indirect_reads;
 
 		Value operator()(Value value) const {
 			value = value.Resolve();
@@ -2829,8 +2828,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 			};
 			if (validator.Validate(value, RuntimeValueType::Integer)) {
 				uniform_control = true;
-				if (!capture_control_reads && !capture_indirect_reads &&
-				    !plan.capture_specialization_reads && plan.source_reads.empty() &&
+				if (!capture_control_reads &&
 				    !validator.Validate(value, RuntimeValueType::ImmutableInteger)) {
 					capture_control_reads = true;
 				}
@@ -2868,7 +2866,7 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	};
 	const PredicateCloner ClonePredicate {
 	    program,    plan,          validator,       Clone,                 block_indices,
-	    predicates, uniform_control, capture_control_reads, capture_indirect_reads};
+	    predicates, uniform_control, capture_control_reads};
 	if (valid_blocks) plan.control_flow = ResourceControlFlow(program, block_indices, ClonePredicate);
 	if (!uniform_control) {
 		plan.control_flow.clear();
