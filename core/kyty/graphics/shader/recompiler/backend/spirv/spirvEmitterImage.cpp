@@ -1697,14 +1697,15 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto zero = image.atomic64 ? ConstantU64(state, 0) : ConstantU32(state, 0);
 		const auto EmitAtomicArm = [&](uint32_t resource) {
 			const auto coord = CoordU32(ctx, mem, *address, dimension);
+			const bool float_atomic = op == IR::ValueOpcode::ImageAtomicFMin32 || op == IR::ValueOpcode::ImageAtomicFMax32;
 			if (IR::NarrowImageAtomic(state.program.info.images.at(resource)))
-				return EmitNarrowImageAtomic(ctx, inst, resource, coord);
+				return float_atomic ? zero : EmitNarrowImageAtomic(ctx, inst, resource, coord);
 			const auto pointer      = state.builder.AllocateId();
 			const auto pointer_type = state.builder.Type(spv::OpTypePointer, spv::StorageClassImage,
 			                                             image.atomic64 ? TypeU64(state) : TypeU32(state));
 			state.builder.AddFunction(spv::OpImageTexelPointer, pointer_type, pointer,
 			                          ImageDescriptorPointer(state, resource), coord, ConstantU32(state, 0));
-			if (op == IR::ValueOpcode::ImageAtomicFMin32 || op == IR::ValueOpcode::ImageAtomicFMax32) {
+			if (float_atomic) {
 				return AtomicUpdate(state, pointer, IR::ResourceKind::Image, [&](uint32_t old) {
 					return EmitFloatAtomicReplacement(state, old, ctx.Arg(inst, 2),
 					                                  op == IR::ValueOpcode::ImageAtomicFMax32);

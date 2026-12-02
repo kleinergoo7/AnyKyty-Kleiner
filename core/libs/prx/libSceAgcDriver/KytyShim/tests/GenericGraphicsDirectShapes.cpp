@@ -45,6 +45,19 @@ constexpr std::array<uint32_t, 9> AtomicPixel {
     0x7e040280u, 0x7e060280u, 0x7e080281u, 0xf0441108u, 0x00000402u, 0x7e1202f2u, 0xf800180fu, 0x09090909u, 0xbf810000u,
 };
 
+constexpr std::array<uint32_t, 9> FloatMinPixel {
+    0x7e040280u, 0x7e060280u, 0x7e0802f2u, 0xf0781108u, 0x00000402u, 0x7e1202f2u, 0xf800180fu, 0x09090909u, 0xbf810000u,
+};
+
+constexpr std::array<uint32_t, 9> FloatMaxPixel {
+    0x7e040280u, 0x7e060280u, 0x7e0802f2u, 0xf07c1108u, 0x00000402u, 0x7e1202f2u, 0xf800180fu, 0x09090909u, 0xbf810000u,
+};
+
+constexpr std::array<uint32_t, 12> AtomicVertex {
+    0x7e000d05u, 0x7e0c0280u, 0x7e0e0280u, 0x7e100281u, 0xf0441108u, 0x00020806u,
+    0x7e020280u, 0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030100u, 0xbf810000u,
+};
+
 const char* g_name     = "kyty_shim_generic_graphics_direct_shapes";
 int         g_failures = 0;
 
@@ -106,7 +119,7 @@ std::string Validate(const std::vector<uint32_t>& spirv, bool& valid) {
 }
 
 void CheckStage(ShaderType type, std::span<const uint32_t> code, uint64_t hash, const char* name, bool storage,
-                size_t arms) {
+                size_t arms, bool float_atomic = false) {
 	const auto        stage = Compile(type, code, hash);
 	const std::string label = name;
 	Check(stage.accepted, label + ": the generic form is accepted: " + stage.refusal);
@@ -148,8 +161,13 @@ void CheckStage(ShaderType type, std::span<const uint32_t> code, uint64_t hash, 
 				if ((stage.spirv[at] & 0xffffu) == static_cast<uint32_t>(op)) return true;
 			return false;
 		};
-		Check(has(spv::OpSwitch) && has(spv::OpImageTexelPointer) && has(spv::OpImageRead) && has(spv::OpImageWrite),
-		      label + ": the module switches on the bank word between the R32 atomic and the 8-bit read-modify-write");
+		if (float_atomic)
+			Check(has(spv::OpSwitch) && has(spv::OpImageTexelPointer) && has(spv::OpAtomicCompareExchange) &&
+			          !has(spv::OpImageRead) && !has(spv::OpImageWrite),
+			      label + ": the float atomic updates the R32 arm and its 8-bit arm returns zero without touching the image");
+		else
+			Check(has(spv::OpSwitch) && has(spv::OpImageTexelPointer) && has(spv::OpImageRead) && has(spv::OpImageWrite),
+			      label + ": the module switches on the bank word between the R32 atomic and the 8-bit read-modify-write");
 	}
 	std::printf("%s: %s: %zu arms, generic module of %zu words\n", g_name, name, arms, stage.spirv.size());
 }
@@ -164,6 +182,9 @@ int main() {
 		CheckStage(ShaderType::Vertex, SampleVertex, 0xd1a3u, "vertex sample", false, 3u);
 		CheckStage(ShaderType::Pixel, StorePixel, 0xd1a4u, "pixel storage", true, 1u);
 		CheckStage(ShaderType::Pixel, AtomicPixel, 0xd1a5u, "pixel atomic", true, 1u);
+		CheckStage(ShaderType::Pixel, FloatMinPixel, 0xd1a6u, "pixel float min atomic", true, 1u, true);
+		CheckStage(ShaderType::Pixel, FloatMaxPixel, 0xd1a7u, "pixel float max atomic", true, 1u, true);
+		CheckStage(ShaderType::Vertex, AtomicVertex, 0xd1a8u, "vertex atomic", true, 1u);
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}
