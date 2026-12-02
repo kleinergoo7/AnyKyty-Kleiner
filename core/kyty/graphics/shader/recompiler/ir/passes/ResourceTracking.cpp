@@ -5825,7 +5825,7 @@ private:
 				           DerivesFromMemory(*handle)) {
 					CollectDmaBase(*handle, true);
 					m_program.has_address_writes = true;
-					if (!m_runtime_buffer_descriptors) m_direct_address_writes = true;
+					if (!m_runtime_buffer_descriptors || !IndirectBufferAccess(inst)) m_direct_address_writes = true;
 					uint32_t low, high;
 					if (UserDataRegister(handle->Arg(0), low) && UserDataRegister(handle->Arg(1), high) && high == low + 1u) {
 						m_write_windows.push_back({low, 0, uint64_t {UINT32_MAX} + 16u});

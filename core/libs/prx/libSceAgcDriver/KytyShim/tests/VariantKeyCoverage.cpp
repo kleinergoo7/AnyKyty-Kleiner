@@ -639,6 +639,78 @@ void RuntimeBufferWritesKeepResourcePlan() {
 	      "runtime buffer address writes keep resource tracking complete for non-scalar indirect images");
 }
 
+void RuntimeBufferAddressWritesTrackedByInstruction() {
+	const auto translate = [](std::span<const uint32_t> words, bool runtime_buffers, uint64_t hash) {
+		ShaderComputeInputInfo input {};
+		input.wave_size          = 64;
+		input.host_subgroup_size = 64;
+		input.threads_num[0]     = 64;
+		input.threads_num[1]     = 1;
+		input.threads_num[2]     = 1;
+		input.thread_ids_num     = 1;
+		input.workgroup_register = 4;
+		const std::vector<uint32_t> user_data(4u, 0u);
+		const std::vector<uint32_t> code(words.begin(), words.end());
+		Recompiler::CompileOptions  options;
+		options.stage                      = ShaderType::Compute;
+		options.wave_size                  = input.wave_size;
+		options.shader_hash                = hash;
+		options.dump_ir                    = false;
+		options.user_data                  = user_data;
+		options.input_info.compute         = &input;
+		options.runtime_buffer_descriptors = runtime_buffers;
+		const auto source                  = Recompiler::PrepareShaderSource(code, options);
+		return Recompiler::TranslateProgram(source.decoded, options);
+	};
+
+	constexpr std::array<uint32_t, 9> RbOnly {
+	    0x36040083u, 0x7e080502u, 0x8f048404u, 0xf4080200u, 0x08000000u,
+	    0xbf8cc07fu, 0xe0701000u, 0x80020000u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 11> RbPlusTyped {
+	    0x36040083u, 0x7e080502u, 0x8f048404u, 0xf4080200u, 0x08000000u, 0xbf8cc07fu,
+	    0xe0701000u, 0x80020000u, 0xe8a41000u, 0x80020000u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 11> RbPlusSoffset {
+	    0x36040083u, 0x7e080502u, 0x8f048404u, 0xf4080200u, 0x08000000u, 0xbf8cc07fu,
+	    0xe0701000u, 0x80020000u, 0xe0701000u, 0x02020000u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 11> RbPlusGlobal {
+	    0x36040083u, 0x7e080502u, 0x8f048404u, 0xf4080200u, 0x08000000u, 0xbf8cc07fu,
+	    0xe0701000u, 0x80020000u, 0xdc708000u, 0x00020000u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 9> NonRbStride32 {
+	    0x36040083u, 0x7e080502u, 0x8f048504u, 0xf4080200u, 0x08000000u,
+	    0xbf8cc07fu, 0xe0701000u, 0x80020000u, 0xbf810000u,
+	};
+
+	const auto bound = translate(RbOnly, false, 0x9b01u);
+	Check(!bound.program.has_address_writes && !bound.program.runtime_buffer_address_writes_only &&
+	          !bound.program.info.buffers.empty(),
+	      "without runtime buffer mode the table store binds as an indirect buffer without address writes");
+
+	const auto rb_only = translate(RbOnly, true, 0x9b02u);
+	Check(rb_only.program.has_address_writes && rb_only.program.runtime_buffer_address_writes_only &&
+	          rb_only.program.info.buffers.empty(),
+	      "runtime buffer mode with only a lowered store sets runtime_buffer_address_writes_only");
+
+	const auto rb_typed = translate(RbPlusTyped, true, 0x9b03u);
+	Check(rb_typed.program.has_address_writes && !rb_typed.program.runtime_buffer_address_writes_only,
+	      "runtime buffer mode with a typed buffer store clears runtime_buffer_address_writes_only");
+
+	const auto rb_soffset = translate(RbPlusSoffset, true, 0x9b04u);
+	Check(rb_soffset.program.has_address_writes && !rb_soffset.program.runtime_buffer_address_writes_only,
+	      "runtime buffer mode with a nonzero soffset buffer store clears runtime_buffer_address_writes_only");
+
+	const auto rb_global = translate(RbPlusGlobal, true, 0x9b05u);
+	Check(rb_global.program.has_address_writes && !rb_global.program.runtime_buffer_address_writes_only,
+	      "runtime buffer mode with a direct global store clears runtime_buffer_address_writes_only");
+
+	const auto non_rb_write = translate(NonRbStride32, false, 0x9b06u);
+	Check(non_rb_write.program.has_address_writes && !non_rb_write.program.runtime_buffer_address_writes_only,
+	      "non-runtime-buffer untracked buffer store clears runtime_buffer_address_writes_only");
+}
+
 void GraphicsAtomicsByData() {
 	std::vector<Candidates> results;
 	for (const auto& [format, arm]: {std::pair {Prospero::BufferFormat::k32UInt, 0u}, std::pair {Prospero::BufferFormat::k8UInt, 1u}}) {
@@ -2694,6 +2766,7 @@ int main() {
 	ComputeHeapPrecedesSelection();
 	UintSelectionVariantSynthesized();
 	RuntimeBufferWritesKeepResourcePlan();
+	RuntimeBufferAddressWritesTrackedByInstruction();
 	ComputeSelectionForm();
 	ComputeSelectionMatchesRunTime();
 	PaddingMatchesRunTime();
