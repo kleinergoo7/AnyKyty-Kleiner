@@ -273,7 +273,7 @@ private:
 		uint64_t                     build_scratch = 0;
 		bool                         built       = false;
 		bool                         needs_build = false;
-		uint32_t                     dynamic_until = 0;
+		uint64_t                     dynamic_until = 0;
 		uint64_t                     built_frame   = UINT64_MAX;
 		uint64_t                     refit_seq       = 0;
 		uint64_t                     built_refit_seq = 0;
@@ -287,6 +287,7 @@ private:
 		bool                         replaced         = false;
 
 		[[nodiscard]] bool CanGather(uint64_t sequence) const;
+		[[nodiscard]] bool BuildDue(uint64_t frame) const;
 	};
 
 	struct Retired {
@@ -344,6 +345,7 @@ private:
 	void EvictOverBudget(std::vector<uint32_t>& evicted);
 	void EvictSlot(uint32_t index);
 	void Defragment(std::vector<uint32_t>& moved);
+	[[nodiscard]] static uint32_t VerifyEpoch(bool psr, bool gathered, uint64_t frame, uint32_t prepare_id) noexcept;
 	bool RecordBuilds(const CommandRecorder& command);
 	bool RecordBuildBatch(const CommandRecorder& command, bool urgent_only, bool& gathered);
 	void ProcessReadback(Readback& readback);
@@ -426,8 +428,6 @@ private:
 	uint32_t                                      m_guest_tlas_next = 0;
 	uint32_t                                      m_next_instances  = 0;
 	uint32_t                  m_prepare_id          = 0;
-	std::array<std::pair<uint64_t, uint64_t>, 8> m_checked_headers {};
-	uint32_t                                     m_checked_next = 0;
 	uint32_t                  m_blas_flags          = 0;
 	uint64_t                  m_walk_frame               = 0;
 	std::vector<uint64_t>                                 m_host_keys;
