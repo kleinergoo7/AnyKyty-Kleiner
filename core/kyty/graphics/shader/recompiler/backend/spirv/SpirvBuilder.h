@@ -35,6 +35,7 @@ public:
 	void     RequireVersion(uint32_t version);
 	void     RequireCapability(spv::Capability capability);
 	void     RequireExtension(const char* name);
+	[[nodiscard]] bool HasCapability(spv::Capability capability) const;
 	uint32_t Import(const char* name);
 	template <typename... Args>
 	uint32_t Type(spv::Op opcode, const Args&... operands) {

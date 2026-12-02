@@ -65,6 +65,8 @@ struct GraphicContext {
 	bool                               unified_image_layouts_enabled         = false;
 	bool                               maintenance4_enabled                  = false;
 	bool                               maintenance8_enabled                  = false;
+	bool                               maximal_reconvergence_enabled         = false;
+	bool                               subgroup_extended_types_enabled       = false;
 	bool                               shader_resource_min_lod_enabled       = false;
 	bool                               robust_buffer_access_enabled          = false;
 	bool                               ray_query_enabled                     = false;
