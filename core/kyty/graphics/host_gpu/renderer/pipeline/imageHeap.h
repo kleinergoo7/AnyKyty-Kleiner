@@ -571,7 +571,8 @@ private:
 	std::unique_ptr<Buffer>                                             m_buckets;
 	std::unique_ptr<Buffer>                                             m_used;
 	std::unique_ptr<Buffer>                                             m_null_slots;
-	bool                                                                m_null_clear = false;
+	bool                                                                m_null_clear  = false;
+	bool                                                                m_reads_clear = true;
 	vk::PipelineLayout                                                  m_fill_layout   = nullptr;
 	vk::Pipeline                                                        m_fill_pipeline = nullptr;
 	Sweep                                                               m_sweep         = Sweep::Idle;
