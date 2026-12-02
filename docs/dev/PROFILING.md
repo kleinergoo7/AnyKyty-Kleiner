@@ -14,7 +14,7 @@ At start the emulator creates a folder named by the date and the time of the run
 |---|---|---|
 | `frames.jsonl` | One JSON line per flip, plus a `"partial":true` line every 2 s without a flip. The source of everything else | Continuously |
 | `flame.svg` | The flamegraph of the whole run. Open it in a browser | Every 30 s and at exit |
-| `frames.folded` | The same stacks as text (`path microseconds`), for `flamegraph.pl`, `inferno` or speedscope | Every 30 s and at exit |
+| `frames.folded` | The same stacks as text (`path microseconds`), for speedscope or any other flamegraph tool | Every 30 s and at exit |
 | `report.md` | A short report: frame rate, frame time percentiles, stage shares, waits, counters, the worst frames | Every 30 s and at exit |
 | `summary.json`, `report.md`, `frame-profile.txt` | The full report, from `python3 tools/frame-profile.py <folder>`. It overwrites the short `report.md` | On demand |
 
@@ -44,20 +44,75 @@ The live window is not started with the emulator. Open it on the folder of a run
 ```sh
 python3 tools/frame-live.py _FrameProfile/2026-12-02_10-00-00
 python3 tools/frame-live.py _FrameProfile/2026-12-02_10-00-00 --pid <process id>
+python3 tools/frame-live.py _FrameProfile/2026-12-02_10-00-00 --replay --speed 4 --from 120
 ```
 
-On Windows use `python tools/frame-live.py "C:\path\to\_FrameProfile\2026-12-02_10-00-00"`. It needs Python 3.9 or newer with Tkinter; `--pid` closes the window when the process ends. [The live window](THIRD_PARTY_KYTY.md#live-frame-profile-window) says what it shows.
+On Windows use `python tools/frame-live.py "C:\path\to\_FrameProfile\2026-12-02_10-00-00"`. It needs Python 3.9 or newer with Tkinter. The window never takes the keyboard focus from the title.
+
+| Option | Effect |
+|---|---|
+| `--pid <process id>` | Closes the window when that process ends |
+| `--replay` | Plays a finished run back at the pace it was recorded, from the frame times in `frames.jsonl`, instead of showing its last frame at once |
+| `--speed <n>` | Replay speed, 1 by default |
+| `--from <seconds>` | Starts the replay that many seconds into the run; the frames before it are read at once |
+| `--size <width>x<height>` | Window size, for example `1280x720`; by default it nearly fills the screen |
+
+### What the live window shows
+
+The window is one page with no scrollbar. Every panel, row and column keeps its place and size from one frame to the next; only the numbers change. A list always has the same number of rows, with empty rows when there is less to show, and a thread or a counter that is absent stays in its row, greyed, with `—`. The layout changes only when the window is resized: below 1600×900 the text is 12 px, above it 13 px.
+
+- **Header**: the run folder, then the whole run so far: presented frames (and the frame not presented yet), median and p90 frame time, frames per second over the run, run length and GPU busy share. These are the numbers `tools/frame-profile.py` puts in `summary.json`. On the right: live, replay position, or the frame that has not been presented for how long.
+- **Current frame**: the time of the newest frame, in red when it waited on a compile or is not presented yet; the operation still open and where the stage thread is now, when the frame is not presented; and the frame rate over the frames that started in the last 5 s.
+- **Frame time**: the last 60 s on a fixed logarithmic scale from 5 ms to 60 s, so a 33 ms frame and a 20 s stall are both readable. A red bar is a frame that waited on a compile, or the frame not presented yet. A frame longer than 60 s is cut at the top with its time written above it. The dashed line is 33 ms.
+- **Threads**: one row per thread kind, always in the same order. The bar is the thread's time in the frame, summed over its threads: Kyty stages in blue, waits on the GPU, a label or a readback in amber, compile waits in red, idle in grey, and the empty part time outside any Kyty stage (the title's own code for the game threads). Compile threads record no stages, so their bar is their CPU time. The columns are CPU time, CPU time as a share of the thread time (frame time times the number of threads), and the idle share.
+- **Stages**: the eight longest stages of the stage thread (`execute`) in this frame, with their time and share of the frame.
+- **Counts**: the fifteen counters of the frame, always in the same order. A non-zero skipped, fallback, null image, compile wait or pipeline miss is red.
+- **Top waits**: the three longest named waits of the frame, with their thread, time and share of the frame, and one line for the queue submits and their main reasons.
+- **GPU**: the busy time of the newest timed frame, its command buffers, and the newest frame timed per operation (one frame in 30 by default) with its own busy time split by operation and its longest operation. The split always belongs to the frame named on its row. A shader hash of 0 is not shown: the operation kind is.
+- **Compiles and failures**: blocking compiles and their time, background compiles and driver time, shader translations, skipped operations, fallbacks and null images, and the longest blocking compile.
+- **Memory and title**: RAM, VRAM against its budget, the guest memory mirror, pipelines, and the title's submits, flips and flips behind.
+- **Five worst frames**: the longest frames so far, with their longest stage and longest wait.
+
+Times are in ms below one second and in s above, with one decimal. Shares are in %, with one decimal.
 
 ## Reading `flame.svg`
 
-Each box is a stage the emulator was in; the box above it is the stage it was called from. The bottom row is the thread kind: `execute`, `record`, `resolve`, `guest`, `submit_ahead`, `mirror`, `compile` or `other`. A box is as wide as the time spent in it, summed over every frame of the run; hover it for the name, the milliseconds and the share of the whole.
+`flame.svg` answers "where does a frame's time go". It is one file that works offline in any browser: open it, hover, click and search, with nothing to install. The emulator and `tools/frame-profile.py` draw the same file, byte for byte.
 
-- The widths of different thread kinds are not additive: threads run in parallel, so the sum of the rows is more than the wall time. Compare a box with its own thread, not with another one.
-- A box with nothing above it is time spent in that stage itself. A wide `execute;idle` is the GPU thread waiting for work, which is not a cost. A wide `execute;wait_gpu` means the CPU is waiting for the GPU: look at the GPU time in `report.md` before optimizing CPU code.
-- The colors are only a hash of the name, so the same stage has the same color everywhere. They carry no meaning.
-- Boxes narrower than a third of a pixel are not drawn. The text lists everything: open `frames.folded`.
+The header gives the run: presented frames (and frames never presented), median and p90 frame time, frames per second, run length and GPU busy share, the same numbers as `summary.json`.
 
-For a view you can zoom and search, open `frames.folded` in speedscope, or run `flamegraph.pl` or `inferno-flamegraph` on it. `tools/frame-profile.py` uses one of those when it is installed and its own drawing when not.
+Each box is a stage; the box above it is a stage called from it. The bottom row, `all threads`, holds every thread kind, and the row above it the thread kinds. A box is as wide as its time, and its label reads `execute · 770 ms/frame · 19.5 %`:
+
+- **ms/frame** is the box's time over the whole run divided by the frames (presented, plus the one not presented when the run stopped in a frame);
+- **%** is that time as a share of the frame time, summed over the run;
+- the run total, in ms, is in the tooltip.
+
+Threads run in parallel, so the thread rows add up to more than the frame: compare a box with its own thread, not with another one. A label that does not fit is shortened at a word with `…`, and a box too narrow for any word has no label: hover it.
+
+The colors have a meaning, shown in the legend at the top:
+
+| Color | Meaning |
+|---|---|
+| Purple | The title's own threads, and any thread Kyty does not name (`game threads`) |
+| Indigo | Kyty command processor (`guest`), which runs the guest command buffers |
+| Sky blue | Kyty execute: draws, dispatches and callbacks |
+| Teal | Kyty resolve |
+| Green | Kyty record: replays the recorded commands into Vulkan |
+| Lime | Kyty submit: hands command buffers to the GPU queue |
+| Pink | Kyty guest memory mirror |
+| Amber | Waiting on the GPU, a label or a readback |
+| Red | Shader translation or pipeline compile, and waiting for one: the stutter to hunt |
+| Grey | Idle or unclassified time: not a cost |
+
+A submit, resolve, replay or mirror stage takes the color of that Kyty stage, whatever thread it runs on; any other stage that is not a wait, a compile or idle takes the color of its thread. Within a parent, the largest box comes first and idle comes last, in grey.
+
+- **Hover** a box for its full path, ms/frame, share of the frame, run total and what its color means.
+- **Click** a box to zoom: it and its parents take the whole width, and its children are spread over it. Click the bottom row, press Esc or use **Reset zoom** to come back.
+- **Hide idle** removes idle time everywhere, so the rest takes the width; the numbers are then the time without idle. **Show idle** brings it back.
+- **Search** (press `/`) takes a name or a regular expression, such as `compile` or `wait_(gpu|label)`. Matching boxes are highlighted, the others dimmed, and the line beside the buttons gives how many boxes match and their time per frame and share of the frame, counting a match inside another match once.
+- Boxes narrower than half a pixel are not drawn; `frames.folded` lists every stack.
+
+A wide `execute;idle` is the GPU thread waiting for work, which is not a cost. A wide `execute;wait_gpu` means the CPU is waiting for the GPU: look at the GPU time in `report.md` before optimizing CPU code. `frames.folded` also opens in speedscope.
 
 ## Reading `report.md`
 

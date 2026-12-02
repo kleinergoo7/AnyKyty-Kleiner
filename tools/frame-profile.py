@@ -4,12 +4,11 @@ import json
 import math
 import re
 from collections import Counter
-import shutil
-import subprocess
 import sys
-import zlib
 from pathlib import Path
-from xml.sax.saxutils import escape
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import flame_look
 
 SCHEMA_VERSIONS = (2, 3)
 COMMON_KEYS = ("frame", "t", "wall_ms", "stage_thread", "threads", "stages", "counts", "gpu_ms", "paths", "compiles",
@@ -614,64 +613,19 @@ def folded(lines):
     return {path: max(1, round(ms * 1000)) for path, ms in stacks.items() if ms > 0}
 
 
-def color(name):
-    value = zlib.crc32(name.encode("utf-8"))
-    return f"rgb({205 + value % 50},{80 + (value >> 8) % 120},{(value >> 16) % 55})"
+def flame_header(name, summary):
+    wall = summary["wall_ms"]
+    gpu = summary["gpu_ms"]
+    busy = gpu["mean"] / wall["mean"] if gpu["mean"] is not None and wall["mean"] else None
+    return flame_look.Header(run=name, frames=summary["frames"], open_frames=len(summary["unpresented_frames"]),
+                             wall_ms=wall["total"] or 0.0, median_ms=wall["p50"], p90_ms=wall["p90"],
+                             seconds=summary["seconds"] or 0.0, gpu_busy=busy)
 
 
-def builtin_svg(stacks, title):
-    root = {"name": "all", "value": 0, "children": {}}
-    for path, value in stacks.items():
-        node = root
-        node["value"] += value
-        for part in path.split(";"):
-            node = node["children"].setdefault(part, {"name": part, "value": 0, "children": {}})
-            node["value"] += value
-    def depth(node):
-        return 1 + max((depth(child) for child in node["children"].values()), default=0)
-    width, row = 1200, 18
-    height = row * depth(root) + 40
-    total = max(root["value"], 1)
-    parts = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}" '
-        f'font-family="monospace" font-size="11">',
-        f'<rect width="{width}" height="{height}" fill="#fdfdf6"/>',
-        f'<text x="{width / 2}" y="20" text-anchor="middle" font-size="14">{escape(title)}</text>',
-    ]
-    def draw(node, x, level, scale):
-        node_width = node["value"] * scale
-        if node_width < 0.3:
-            return
-        y = height - (level + 1) * row
-        label = f'{node["name"]} ({node["value"] / 1000:.1f} ms, {100 * node["value"] / total:.1f} %)'
-        parts.append(f'<g><title>{escape(label)}</title><rect x="{x:.2f}" y="{y}" width="{node_width:.2f}" '
-                     f'height="{row - 1}" fill="{color(node["name"])}" rx="2"/>')
-        chars = int(node_width / 7)
-        if chars >= 3:
-            text = label if len(label) <= chars else node["name"][:chars]
-            parts.append(f'<text x="{x + 3:.2f}" y="{y + row - 5}">{escape(text)}</text>')
-        parts.append("</g>")
-        offset = x
-        for child in sorted(node["children"].values(), key=lambda item: item["name"]):
-            draw(child, offset, level + 1, scale)
-            offset += child["value"] * scale
-    draw(root, 0, 0, width / total)
-    parts.append("</svg>")
-    return "\n".join(parts) + "\n"
-
-
-def flame(stacks, out, title):
+def flame(stacks, out, header):
     text = "".join(f"{path} {value}\n" for path, value in sorted(stacks.items()))
     (out.parent / "frames.folded").write_text(text, encoding="utf-8")
-    for tool in (["inferno-flamegraph", "--title", title, "--countname", "us"],
-                 ["flamegraph.pl", "--title", title, "--countname", "us"]):
-        if shutil.which(tool[0]) is None:
-            continue
-        result = subprocess.run(tool, input=text, capture_output=True, text=True, check=False)
-        if result.returncode == 0 and result.stdout.lstrip().startswith(("<?xml", "<svg")):
-            out.write_text(result.stdout, encoding="utf-8")
-            return tool[0]
-    out.write_text(builtin_svg(stacks, title), encoding="utf-8")
+    out.write_text(flame_look.svg(stacks, header), encoding="utf-8")
     return "built-in"
 
 
@@ -782,7 +736,7 @@ def main(argv=None):
         return 0
     summary = summarize(meta, lines)
     (run / "summary.json").write_text(json.dumps(summary, indent=1) + "\n", encoding="utf-8")
-    drawer = flame(folded(lines), run / "flame.svg", f"{run.name}: wall time by thread and stage")
+    drawer = flame(folded(lines), run / "flame.svg", flame_header(run.name, summary))
     text = report(summary, drawer, run)
     (run / "report.md").write_text("```\n" + "\n".join(text) + "\n```\n", encoding="utf-8")
     print("\n".join(text))

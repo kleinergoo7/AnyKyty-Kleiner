@@ -1058,6 +1058,7 @@ private:
 		Put(line);
 		FrameFacts facts;
 		facts.number   = now.frame;
+		facts.t        = static_cast<double>(now.steady_ns - m_state.start_ns) / 1e9;
 		facts.wall_ms  = Ms(wall);
 		facts.gpu_ms   = gpu ? gpu->busy_ms : -1.0;
 		facts.rss_mib  = memory.rss ? static_cast<double>(*memory.rss / bytes_per_mib) : 0.0;
