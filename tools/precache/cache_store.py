@@ -3,6 +3,7 @@ import argparse
 import contextlib
 import ctypes
 import ctypes.util
+import errno
 import fcntl
 import hashlib
 import os
@@ -311,6 +312,63 @@ def link_compute_binaries(store, cache):
     return moved
 
 
+def binary_names(folder):
+    if not os.path.isdir(folder):
+        return set()
+    with os.scandir(folder) as entries:
+        return {entry.name for entry in entries
+                if COMPUTE_BINARY.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)}
+
+
+def driver_cache_files(root):
+    found = {}
+    if os.path.isdir(root):
+        for directory, _, files in os.walk(root):
+            for name in files:
+                path = os.path.join(directory, name)
+                found[os.path.relpath(path, root)] = path
+    return found
+
+
+def same_bytes(left, right):
+    if os.path.getsize(left) != os.path.getsize(right):
+        return False
+    with open(left, "rb") as one, open(right, "rb") as other:
+        for block in iter(lambda: one.read(1024 * 1024), b""):
+            if other.read(len(block)) != block:
+                return False
+    return True
+
+
+def same_driver_cache(left, right):
+    return left.keys() == right.keys() and all(same_bytes(left[name], right[name]) for name in left)
+
+
+def link_binary(source, target):
+    try:
+        os.link(source, target)
+        return "linked"
+    except FileExistsError:
+        return "present"
+    except FileNotFoundError:
+        return "gone"
+    except OSError as error:
+        if error.errno not in (errno.EXDEV, errno.EPERM, errno.EMLINK, errno.ENOTSUP):
+            raise
+    tmp = target + f".{os.getpid()}.seed.tmp"
+    try:
+        shutil.copyfile(source, tmp)
+        os.link(tmp, target)
+        return "copied"
+    except FileExistsError:
+        return "present"
+    except FileNotFoundError:
+        return "gone"
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(tmp)
+
+
 def xxh3():
     lib = ctypes.CDLL(ctypes.util.find_library("xxhash") or "libxxhash.so.0")
     digest = lib.XXH3_64bits
@@ -533,8 +591,16 @@ def cmd_prepare(args):
             out.write(profile + "\n")
         os.replace(out.name, os.path.join(args.cache, ".rt-profile"))
         link_compute_binaries(store, args.cache)
-    print(f"[cache] {args.cache}: stamp {stamp}, RT profile {profile}, shared .code copied, shared manifest linked, "
-          + (f"precooked: {', '.join(sorted(copied))}" if copied else f"nothing precooked for this stamp (by-stamp/{stamp} absent)"))
+        reused = len(binary_names(store.compute_binaries))
+    if copied:
+        state = f"precooked: {', '.join(sorted(copied))}"
+    elif reused:
+        state = (f"nothing precooked for this stamp (by-stamp/{stamp} absent): every module translates again, and the "
+                 f"{reused} driver binaries of compute-binaries serve each pipeline whose input did not change")
+    else:
+        state = (f"nothing precooked for this stamp (by-stamp/{stamp} absent) and compute-binaries is empty: the driver "
+                 f"compiles every pipeline; seed --from <earlier store> starts from the binaries of another store")
+    print(f"[cache] {args.cache}: stamp {stamp}, RT profile {profile}, shared .code copied, shared manifest linked, {state}")
 
 
 def cmd_import_stamp(args):
@@ -556,6 +622,48 @@ def cmd_import_stamp(args):
             print(f"[cache] {store.compute_binaries}: already linked from {link} (nothing to import)")
         else:
             print(f"[cache] {store.compute_binaries}: {moved} compute binaries imported, {link} points there")
+
+
+def cmd_seed(args):
+    store = Store(args.root)
+    source = Store(args.source)
+    if os.path.realpath(store.root) == os.path.realpath(source.root):
+        raise SystemExit("seed: the source is this store")
+    names = binary_names(source.compute_binaries)
+    source_cache = driver_cache_files(os.path.join(source.root, "nvcache"))
+    if not names and not source_cache:
+        raise SystemExit(f"seed: {source.root} has no compute-binaries and no nvcache")
+    target_cache_root = os.path.join(store.root, "nvcache")
+    os.makedirs(store.shared, exist_ok=True)
+    with contextlib.ExitStack() as locks:
+        gc_lock = locks.enter_context(open(store.gc_lock_path, "a"))
+        try:
+            fcntl.flock(gc_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise SystemExit("seed: a gc holds the binary lock of this store") from error
+        locks.enter_context(store.locked())
+        target_cache = driver_cache_files(target_cache_root)
+        if target_cache and source_cache and not same_driver_cache(source_cache, target_cache):
+            raise SystemExit(f"seed: {target_cache_root} already holds another driver cache, and the binaries of "
+                             f"{source.root} embed objects of its own; move it aside or seed an empty store")
+        if source_cache and not target_cache:
+            if os.path.isdir(target_cache_root):
+                shutil.rmtree(target_cache_root)
+            staging = tempfile.mkdtemp(dir=store.root, prefix=".nvcache-")
+            try:
+                shutil.copytree(os.path.join(source.root, "nvcache"), os.path.join(staging, "nvcache"), symlinks=True)
+                os.rename(os.path.join(staging, "nvcache"), target_cache_root)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+            cache_state = f"driver cache copied ({len(source_cache)} files)"
+        else:
+            cache_state = "driver cache already the same" if source_cache else "no driver cache in the source"
+        os.makedirs(store.compute_binaries, exist_ok=True)
+        counts = {"linked": 0, "copied": 0, "present": 0, "gone": 0}
+        for name in sorted(names):
+            counts[link_binary(os.path.join(source.compute_binaries, name), os.path.join(store.compute_binaries, name))] += 1
+    print(f"[seed] {store.root} from {source.root}: {counts['linked']} binaries linked, {counts['copied']} copied, "
+          f"{counts['present']} already here, {counts['gone']} removed from the source meanwhile; {cache_state}")
 
 
 def store_frames_at(store_file, digest):
@@ -886,6 +994,9 @@ def main(argv=None):
     p.add_argument("--recover", action="store_true")
     add("prepare", cmd_prepare, cache=True, stamped=True)
     add("import-stamp", cmd_import_stamp, cache=True, stamped=True)
+    p = add("seed", cmd_seed)
+    p.add_argument("--from", dest="source", required=True,
+                   help="an earlier store of the same title: its driver binaries and driver cache start this one")
     add("signature", cmd_signature, cache=True)
     p = add("refuse", cmd_refuse)
     p.add_argument("hash")
