@@ -4314,7 +4314,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				source = {};
 				continue;
 			}
-			if (descriptor.NumRecords() == UINT32_MAX) {
+			if (descriptor.NumRecords() == UINT32_MAX || size >= (uint64_t {1} << 30u)) {
 				if (program.info.buffers[resource].written) {
 					for (const auto* reader: stages) {
 						const bool own_compute_reads =
