@@ -3,13 +3,13 @@
 
 #include "common/common.h"
 
+#include <array>
 #include <initializer_list>
 #include <iterator>
-#include <map>
-#include <set>
 #include <span>
 #include <spirv/unified1/spirv.hpp>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -53,9 +53,18 @@ public:
 
 	template <typename... Args>
 	uint32_t Constant(spv::Op opcode, uint32_t type, const Args&... operands) {
-		m_key.clear();
-		AppendOperands(m_key, opcode, type, operands...);
-		return DeclareConstant(opcode);
+		if constexpr (((std::is_same_v<std::decay_t<Args>, uint32_t> ||
+		                std::is_same_v<std::decay_t<Args>, int32_t> || std::is_enum_v<Args>) &&
+		               ...) &&
+		              sizeof...(Args) <= 4) {
+			const std::array<uint32_t, 2 + sizeof...(Args)> key {
+			    static_cast<uint32_t>(opcode), type, static_cast<uint32_t>(operands)...};
+			return DeclareConstant(opcode, key);
+		} else {
+			m_key.clear();
+			AppendOperands(m_key, opcode, type, operands...);
+			return DeclareConstant(opcode, m_key);
+		}
 	}
 
 	uint32_t DefineGlobalVariable(uint32_t pointer_type, spv::StorageClass storage_class);
@@ -144,9 +153,19 @@ private:
 		section[offset] |= word_count << spv::WordCountShift;
 	}
 
-	uint32_t    DeclareType(spv::Op opcode, std::initializer_list<TypeAnnotation> annotations);
-	uint32_t    DeclareConstant(spv::Op opcode);
-	static void AppendString(std::vector<uint32_t>& words, const char* text);
+	struct DeclSlot {
+		uint32_t hash   = 0;
+		uint32_t offset = 0;
+		uint32_t length = 0;
+		uint32_t id     = 0;
+	};
+
+	uint32_t        DeclareType(spv::Op opcode, std::initializer_list<TypeAnnotation> annotations);
+	uint32_t        DeclareConstant(spv::Op opcode, std::span<const uint32_t> key);
+	static void     AppendString(std::vector<uint32_t>& words, const char* text);
+	static uint32_t HashDeclKey(std::span<const uint32_t> key);
+	uint32_t        FindDeclaration(std::span<const uint32_t> key, uint32_t hash) const;
+	void            InsertDeclaration(std::span<const uint32_t> key, uint32_t hash, uint32_t id);
 
 	uint32_t                                  m_next_id = 1;
 	uint32_t                                  m_version = 0;
@@ -161,10 +180,13 @@ private:
 	std::vector<uint32_t>                     m_declarations;
 	std::vector<uint32_t>                     m_functions;
 	std::vector<std::pair<size_t, std::vector<uint32_t>>> m_prologues;
-	std::set<spv::Capability>                 m_required_capabilities;
-	std::set<std::string>                     m_required_extensions;
-	std::map<std::string, uint32_t>           m_import_ids;
-	std::map<std::vector<uint32_t>, uint32_t> m_declaration_ids;
+	std::array<uint64_t, 2>                   m_capability_mask {};
+	std::vector<spv::Capability>              m_extra_capabilities;
+	std::vector<std::string>                  m_required_extensions;
+	std::vector<std::pair<std::string, uint32_t>> m_import_ids;
+	std::vector<DeclSlot>                     m_decl_table;
+	std::vector<uint32_t>                     m_decl_pool;
+	size_t                                    m_decl_count = 0;
 	std::vector<uint32_t>                     m_key;
 	size_t                                    m_unpatched_phi_incomings = 0;
 	bool                                      m_emit_names              = false;
