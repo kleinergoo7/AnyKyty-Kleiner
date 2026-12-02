@@ -668,13 +668,62 @@ private:
 		m_block_div.assign(m_blocks.size(), 0);
 		m_phi_div.assign(m_blocks.size(), 0);
 		ComputeImpure();
-		std::vector<std::vector<uint32_t>> loops(m_blocks.size());
-		for (uint32_t b = 0; b < m_blocks.size(); b++) {
+		const uint32_t        block_count = static_cast<uint32_t>(m_blocks.size());
+		std::vector<uint32_t> label_to_block(m_bound, None);
+		std::vector<uint8_t>  is_loop(block_count, 0);
+		std::vector<uint32_t> loop_headers;
+		std::vector<uint32_t> cond_blocks;
+		for (uint32_t b = 0; b < block_count; b++) {
 			const auto& block = m_blocks[b];
-			if (block.merge != 0 && m_insts[block.end - 1].op == spv::OpLoopMerge) {
-				loops[b] = Reach(block, block.merge);
+			if (block.label < m_bound) label_to_block[block.label] = b;
+			if (block.end > block.begin && m_insts[block.end - 1].op == spv::OpLoopMerge) {
+				is_loop[b] = 1;
+				loop_headers.push_back(b);
+			}
+			const auto term_op = m_insts[block.end].op;
+			if (term_op == spv::OpBranchConditional || term_op == spv::OpSwitch) {
+				cond_blocks.push_back(b);
 			}
 		}
+		std::vector<uint32_t>              mark(block_count, 0);
+		uint32_t                           mark_gen = 0;
+		std::vector<uint32_t>              work;
+		std::vector<std::vector<uint32_t>> regions(block_count);
+		std::vector<std::vector<uint32_t>> enclosing;
+		bool                               regions_built = false;
+		const auto                         reach_into    = [&](uint32_t from_block, uint32_t stop_label, std::vector<uint32_t>& out) {
+			out.clear();
+			mark_gen++;
+			work.clear();
+			for (const auto next: m_blocks[from_block].successors) {
+				if (next == stop_label || next >= m_bound) continue;
+				const auto nb = label_to_block[next];
+				if (nb != None) work.push_back(nb);
+			}
+			while (!work.empty()) {
+				const auto nb = work.back();
+				work.pop_back();
+				if (mark[nb] == mark_gen) continue;
+				mark[nb] = mark_gen;
+				out.push_back(nb);
+				for (const auto next: m_blocks[nb].successors) {
+					if (next == stop_label || next >= m_bound) continue;
+					const auto target = label_to_block[next];
+					if (target != None && mark[target] != mark_gen) work.push_back(target);
+				}
+			}
+		};
+		const auto ensure_regions = [&]() {
+			if (regions_built) return;
+			regions_built = true;
+			enclosing.resize(block_count);
+			for (uint32_t h = 0; h < block_count; h++) {
+				const auto& outer = m_blocks[h];
+				if (outer.merge == 0) continue;
+				reach_into(h, outer.merge, regions[h]);
+				for (const auto inner: regions[h]) enclosing[inner].push_back(h);
+			}
+		};
 		const auto& entry = m_functions[m_entry_function];
 		for (uint32_t i = m_first_function; i < m_insts.size(); i++) {
 			const auto& inst = m_insts[i];
@@ -692,6 +741,9 @@ private:
 				if (root < m_bound) m_var_div[root] = 1;
 			}
 		}
+		std::vector<uint8_t>  branch_done(block_count, 0);
+		std::vector<uint32_t> exits;
+		std::vector<uint32_t> targeted;
 		for (bool changed = true; changed;) {
 			changed           = false;
 			const auto divide = [&](uint32_t id) {
@@ -707,10 +759,10 @@ private:
 				}
 			};
 			const auto divide_phis = [&](uint32_t label) {
-				const auto found = m_label_block.find(label);
-				if (found != m_label_block.end() && m_phi_div[found->second] == 0) {
-					m_phi_div[found->second] = 1;
-					changed                  = true;
+				const auto nb = label < m_bound ? label_to_block[label] : None;
+				if (nb != None && m_phi_div[nb] == 0) {
+					m_phi_div[nb] = 1;
+					changed       = true;
 				}
 			};
 			for (uint32_t i = entry.begin; i <= entry.end; i++) {
@@ -720,7 +772,7 @@ private:
 				const bool in_div = m_block_div[b] != 0;
 				if (inst.op == spv::OpStore) {
 					const auto root = Root(Word(inst, 0));
-					if ((in_div || Div(Word(inst, 1)) || Div(Word(inst, 0))) && root < m_bound && m_var_div[root] == 0) {
+					if (root < m_bound && m_var_div[root] == 0 && (in_div || Div(Word(inst, 1)) || Div(Word(inst, 0)))) {
 						m_var_div[root] = 1;
 						changed         = true;
 					}
@@ -734,7 +786,7 @@ private:
 					}
 					continue;
 				}
-				if (inst.result == 0 || inst.type == 0) continue;
+				if (inst.result == 0 || inst.type == 0 || (inst.result < m_bound && m_div[inst.result] != 0)) continue;
 				bool d = in_div;
 				switch (inst.op) {
 					case spv::OpPhi:
@@ -766,47 +818,44 @@ private:
 				}
 				if (d) divide(inst.result);
 			}
-			for (uint32_t b = 0; b < m_blocks.size(); b++) {
+			for (const uint32_t b: cond_blocks) {
+				if (branch_done[b] != 0) continue;
 				const auto& block = m_blocks[b];
 				const auto& term  = m_insts[block.end];
-				if ((term.op != spv::OpBranchConditional && term.op != spv::OpSwitch) || !Div(Word(term, 0))) continue;
+				if (!Div(Word(term, 0))) continue;
+				branch_done[b] = 1;
+				ensure_regions();
 				if (block.merge != 0) {
-					const auto region = Reach(block, block.merge);
+					const auto& region = regions[b];
 					for (const auto inner: region) divide_block(inner);
 					divide_phis(block.merge);
-					std::vector<uint32_t> exits;
+					exits.clear();
 					for (const auto inner: region) {
 						for (const auto next: m_blocks[inner].successors) {
 							if (next != block.merge) exits.push_back(next);
 						}
 					}
-					for (uint32_t h = 0; h < m_blocks.size(); h++) {
+					for (const uint32_t h: enclosing[b]) {
+						if (h == b) continue;
 						const auto& outer = m_blocks[h];
-						if (outer.merge == 0 || h == b) continue;
 						const auto& merge = m_insts[outer.end - 1];
-						const bool  loop  = merge.op == spv::OpLoopMerge;
-						const auto  body  = loop ? loops[h] : Reach(outer, outer.merge);
-						if (std::find(body.begin(), body.end(), b) == body.end()) continue;
-						const bool left = std::any_of(exits.begin(), exits.end(), [&](uint32_t next) {
+						const bool  loop  = is_loop[h] != 0;
+						const bool  left  = std::any_of(exits.begin(), exits.end(), [&](uint32_t next) {
 							return next == outer.merge || (loop && (next == Word(merge, 1) || next == outer.label));
 						});
 						if (!left) continue;
 						if (!loop) {
-							if (!m_unstructured_exit) {
-								m_unstructured_exit = true;
-								changed             = true;
-							}
-							continue;
+							m_unstructured_exit = true;
+							return;
 						}
-						for (const auto inner: body) divide_block(inner);
+						for (const auto inner: regions[h]) divide_block(inner);
 						divide_block(h);
 						divide_phis(outer.merge);
 					}
 					continue;
 				}
-				std::vector<uint32_t> targeted;
-				for (uint32_t h = 0; h < m_blocks.size(); h++) {
-					if (loops[h].empty() && m_insts[m_blocks[h].end - 1].op != spv::OpLoopMerge) continue;
+				targeted.clear();
+				for (const uint32_t h: loop_headers) {
 					const auto& merge = m_insts[m_blocks[h].end - 1];
 					for (const auto next: block.successors) {
 						if (next == m_blocks[h].label || next == Word(merge, 0) || next == Word(merge, 1)) {
@@ -815,14 +864,14 @@ private:
 						}
 					}
 				}
-				if (targeted.empty() && !m_unstructured_exit) {
+				if (targeted.empty()) {
 					m_unstructured_exit = true;
-					changed             = true;
+					return;
 				}
-				for (uint32_t h = 0; h < m_blocks.size(); h++) {
-					if (std::find(loops[h].begin(), loops[h].end(), b) == loops[h].end()) continue;
-					if (!targeted.empty() && std::find(targeted.begin(), targeted.end(), h) == targeted.end()) continue;
-					for (const auto inner: loops[h]) divide_block(inner);
+				for (const uint32_t h: enclosing[b]) {
+					if (is_loop[h] == 0) continue;
+					if (std::find(targeted.begin(), targeted.end(), h) == targeted.end()) continue;
+					for (const auto inner: regions[h]) divide_block(inner);
 					divide_block(h);
 					divide_phis(m_blocks[h].merge);
 				}
