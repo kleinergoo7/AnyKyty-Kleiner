@@ -1238,15 +1238,22 @@ void CheckRuntimeTableBindings(GraphicContext& graphics, uint64_t address, uint6
 	};
 	const auto ab = snapshot({null_value, texture_a, texture_b}, 7001u);
 	const auto ac = snapshot({null_value, texture_a, texture_c}, 7002u);
-	std::vector<IR::DescriptorValue> many(IR::MaxIndirectDescriptorProbes + 1u, texture_a);
+	std::vector<IR::DescriptorValue> wide_slots(IR::MaxIndirectDescriptorProbes + 1u, texture_a);
+	wide_slots[0]   = null_value;
+	const auto wide = snapshot(std::move(wide_slots), 7003u);
+	std::vector<IR::DescriptorValue> many(size_t {graphics.runtime_table_limit} + 1u, texture_a);
 	many[0]           = null_value;
-	const auto huge   = snapshot(std::move(many), 7003u);
+	const auto huge   = snapshot(std::move(many), 7004u);
 	const ShaderStageRuntime ab_stage {&module, &ab};
 	const ShaderStageRuntime ac_stage {&module, &ac};
+	const ShaderStageRuntime wide_stage {&module, &wide};
 	const ShaderStageRuntime huge_stage {&module, &huge};
 	Check(RenderExecutorTestAccess::RuntimeTablesFit(executor, ab_stage), "run-time tables: a three-slot table fits");
+	Check(RenderExecutorTestAccess::RuntimeTablesFit(executor, wide_stage) ==
+	          (graphics.runtime_table_limit > IR::MaxIndirectDescriptorProbes),
+	      "run-time tables: a table above 65,536 slots is bound when the device indexes it");
 	Check(!RenderExecutorTestAccess::RuntimeTablesFit(executor, huge_stage),
-	      "run-time tables: a table beyond the per-table ceiling is skipped, not bound");
+	      "run-time tables: a table beyond the device limit is skipped, not bound");
 
 	const vk::DescriptorSetLayoutBinding binding {IR::NativeBinding(ShaderType::Compute, kind), vk::DescriptorType::eSampledImage, 1u,
 	                                              vk::ShaderStageFlagBits::eCompute};

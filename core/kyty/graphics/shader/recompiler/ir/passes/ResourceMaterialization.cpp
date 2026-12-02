@@ -1452,6 +1452,22 @@ uint32_t ImageTableCapacity(size_t slots) {
 	return std::bit_ceil(std::max<uint32_t>(static_cast<uint32_t>(slots), 256u));
 }
 
+bool ImageTableEntries(const ShaderBufferResource& table, const DescriptorSource::IndirectDescriptor& indirect,
+                       uint64_t& entries) {
+	const auto size = table.GetSize();
+	entries         = std::min<uint64_t>(size > indirect.table_offset ? (size - indirect.table_offset) / 32u : 0u,
+	                                     uint64_t {indirect.table_mask >> 5u} + 1u);
+	if (entries <= ImageTableEntryLimit) return true;
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> reported;
+	std::lock_guard                     lock(mutex);
+	if (reported.insert(table.Base48()).second) {
+		SpecializationFail(fmt::format("image table {:#x} has {} entries, more than the {} the image heap holds",
+		                               table.Base48(), entries, ImageTableEntryLimit));
+	}
+	return false;
+}
+
 bool MaterializeImageTable(const ResourcePlan& program,
                            const DescriptorSource::IndirectDescriptor& indirect,
                            const DescriptorValue& table_value, uint32_t image_index,
@@ -1467,9 +1483,8 @@ bool MaterializeImageTable(const ResourcePlan& program,
 	const auto base       = table.Base48();
 	const auto size       = table.GetSize();
 	const auto entry_mask = indirect.table_mask >> 5u;
-	const auto entries    = std::min<uint64_t>(
-	    {size > indirect.table_offset ? (size - indirect.table_offset) / 32u : 0u,
-	     uint64_t {entry_mask} + 1u, MaxIndirectDescriptorProbes});
+	uint64_t   entries    = 0;
+	if (!ImageTableEntries(table, indirect, entries)) return false;
 	const auto& root = program.info.images[image_index];
 	const auto same_table = [&](const ImageTableSnapshotPtr& candidate) {
 		return candidate && candidate->Matches(base, size, indirect.table_offset, entry_mask, root.r128);
@@ -1606,9 +1621,8 @@ bool AcquireImageTableHeap(const ResourcePlan& program, const DescriptorSource::
 	}
 	const auto base    = table.Base48();
 	const auto size    = table.GetSize();
-	const auto entries = std::min<uint64_t>(
-	    {size > indirect.table_offset ? (size - indirect.table_offset) / 32u : 0u,
-	     uint64_t {indirect.table_mask >> 5u} + 1u, MaxIndirectDescriptorProbes});
+	uint64_t   entries = 0;
+	if (!ImageTableEntries(table, indirect, entries)) return false;
 	view     = {};
 	exemplar = {.dword_count = 8u};
 	if (entries == 0u) {
@@ -2999,8 +3013,8 @@ static bool FillComputeHeapImage(const ResourcePlan& program, uint32_t index, ui
 			return false;
 		const auto base    = table.Base48();
 		const auto size    = table.GetSize();
-		const auto entries = std::min<uint64_t>({size > indirect.table_offset ? (size - indirect.table_offset) / 32u : 0u,
-		                                         uint64_t {indirect.table_mask >> 5u} + 1u, MaxIndirectDescriptorProbes});
+		uint64_t   entries = 0;
+		if (!ImageTableEntries(table, indirect, entries)) return false;
 		if (entries == 0u) return null_slots();
 		if (!heap->Acquire({.base        = base,
 		                    .size        = size,
@@ -4416,8 +4430,8 @@ static bool WidenFallbackTables(const ResourcePlan& program, ResourceSpecializat
 		const auto& [own, recorded] = capacities[table];
 		const uint64_t scaled       = uint64_t {own} * (factor == 0u ? 2u : factor);
 		const uint64_t base         = use_recorded ? std::max<uint64_t>(scaled, recorded) : scaled;
-		if (factor == 0u && base >= MaxIndirectDescriptorProbes / 2u) return MaxIndirectDescriptorProbes;
-		return static_cast<uint32_t>(std::min<uint64_t>(base, MaxIndirectDescriptorProbes));
+		if (factor == 0u && base >= ImageTableEntryLimit / 2u) return ImageTableEntryLimit;
+		return static_cast<uint32_t>(std::min<uint64_t>(base, ImageTableEntryLimit));
 	};
 	uint64_t direct = 0u;
 	std::set<std::tuple<uint32_t, DescriptorBindingKind, bool>> bindings;
@@ -5765,9 +5779,7 @@ static bool RuntimeTablesFit(const ResourceSnapshot& snapshot, const ResourceSpe
 		if (specialization.images[i].table_capacity == 0u || table >= snapshot.image_tables.size() ||
 		    !snapshot.image_tables[table])
 			continue;
-		const auto slots = std::max<size_t>(1u, snapshot.image_tables[table]->slots.size());
-		if (slots > MaxIndirectDescriptorProbes) return false;
-		live += slots;
+		live += std::max<size_t>(1u, snapshot.image_tables[table]->slots.size());
 	}
 	return live <= RuntimeImageTableLimit();
 }

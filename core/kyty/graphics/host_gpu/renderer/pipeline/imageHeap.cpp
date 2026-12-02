@@ -901,7 +901,7 @@ bool ImageHeap::AcquireList(const IR::ImageHeapList& list, IR::ImageHeapView& re
 		first = table->offset / 4u;
 		step  = 8;
 		count = table->mapping[0];
-		if (count == 0 || count > IR::MaxIndirectDescriptorProbes ||
+		if (count == 0 || count > IR::ImageTableEntryLimit ||
 		    std::ranges::any_of(std::span(table->mapping).subspan(1),
 		                        [&](uint32_t index) { return index >= table->slots.size(); })) {
 			return false;

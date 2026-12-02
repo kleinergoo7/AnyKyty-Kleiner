@@ -471,6 +471,8 @@ inline constexpr uint32_t ImageHeapCapacity                = 262144u;
 inline constexpr uint32_t MinImageHeapCapacity             = 4096u;
 inline constexpr uint32_t DefaultFallbackImageHeapCapacity = 65536u;
 inline constexpr uint32_t ImageHeapKindShift               = 20u;
+inline constexpr uint32_t ImageTableEntryLimit             = 1u << 19u;
+static_assert(ImageTableEntryLimit >= ImageHeapCapacity && ImageTableEntryLimit <= (1u << ImageHeapKindShift));
 
 enum class DescriptorBindingKind : uint32_t {
 	Buffers  = 0u,

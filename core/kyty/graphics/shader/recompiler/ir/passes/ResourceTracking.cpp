@@ -3865,18 +3865,23 @@ private:
 				}
 				if (maximum >= MaxIndirectDescriptorProbes)
 					maximum = ClampedTableMaximum(key, table_source, indirect);
-				if (maximum < MaxIndirectDescriptorProbes && !sampler &&
-				    std::ranges::all_of(handle.Uses(), [](const Use& use) {
-					    return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
-				    })) {
+				const bool sampled = !sampler && std::ranges::all_of(handle.Uses(), [](const Use& use) {
+					return use.user->GetOpcode() == ValueOpcode::ImageSampleRaw;
+				});
+				const auto scalar_table = [&] {
 					indirect.table_maximum = maximum;
-					indirect.table_scalar = true;
-					plan.table_read = plan.reads[0];
-					plan.retain_reads = true;
-				} else if (maximum < MaxIndirectDescriptorProbes)
+					indirect.table_scalar  = true;
+					plan.table_read        = plan.reads[0];
+					plan.retain_reads      = true;
+				};
+				if (maximum < MaxIndirectDescriptorProbes && sampled) {
+					scalar_table();
+				} else if (maximum < MaxIndirectDescriptorProbes) {
 					indirect.key_count = Value(maximum + 1u);
-				else if (!ProgramLoopCount(key, indirect))
-					return false;
+				} else if (!ProgramLoopCount(key, indirect)) {
+					if (!sampled || maximum >= ImageTableEntryLimit) return false;
+					scalar_table();
+				}
 			}
 		} else {
 			const auto* address = !plan.table_indexed && plan.reads[0] != nullptr

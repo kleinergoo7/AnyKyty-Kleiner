@@ -2891,12 +2891,9 @@ bool RenderExecutor::RuntimeTablesFit(const ShaderStageRuntime& stage) {
 	const auto& program = stage.module->info;
 	if (!program.bindings.UsesRuntimeTables()) return true;
 	const auto live = ShaderRecompiler::IR::RuntimeTableRanges(program.info.images, *stage.resources, m_runtime_table_ranges);
-	const bool fits = live <= m_context.GetGraphics().runtime_table_limit &&
-	                  std::ranges::all_of(m_runtime_table_ranges, [](const ShaderRecompiler::IR::RuntimeTableRange& range) {
-		                  return range.count <= ShaderRecompiler::IR::MaxIndirectDescriptorProbes;
-	                  });
+	const auto limit = m_context.GetGraphics().runtime_table_limit;
 	m_runtime_table_ranges.clear();
-	if (fits) return true;
+	if (live <= limit) return true;
 	Common::SkipLog::Fail(Common::SkipLog::Cause::RuntimeTableLimit, program.shader_hash);
 	return false;
 }

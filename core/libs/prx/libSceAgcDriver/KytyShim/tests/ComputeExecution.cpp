@@ -2799,26 +2799,34 @@ alignas(256) std::array<uint8_t, TableTextures * 0x100u> g_table_texels {};
 alignas(256) std::array<uint32_t, 0x80u>                  g_tables {};
 alignas(256) std::array<uint32_t, TableLanes * 4u>        g_table_output {};
 
+constexpr uint32_t WideTableEntries = 131072u;
+constexpr std::array<std::pair<uint32_t, uint32_t>, 3> WideTableTextures {{{7u, 0u}, {65541u, 1u}, {131071u, 2u}}};
+alignas(256) std::array<uint32_t, WideTableEntries * 8u> g_wide_table {};
+
 struct RefusingImageHeap final: Recompiler::IR::ImageHeapSource {
 	bool Acquire(const Recompiler::IR::ImageHeapRequest&, Recompiler::IR::ImageHeapView&) override { return false; }
 };
 
 struct FixedKindHeap final: Recompiler::IR::ImageHeapSource {
-	bool fixed = true;
+	bool     fixed = true;
+	uint64_t count = 0;
 	bool Acquire(const Recompiler::IR::ImageHeapRequest& request, Recompiler::IR::ImageHeapView& view) override {
 		fixed = fixed && !request.table && request.fixed_kinds.size() == 3u;
+		count = std::max(count, request.count);
 		view  = {.slots = 0x1000u, .slot_count = static_cast<uint32_t>(request.size / 4u)};
 		return true;
 	}
 };
 
-bool ComputeTableOnHeap(Recompiler::IR::ResourcePlan& plan, std::span<const uint32_t> user) {
+bool ComputeTableOnHeap(Recompiler::IR::ResourcePlan& plan, std::span<const uint32_t> user, uint64_t* count = nullptr) {
 	FixedKindHeap                          heap;
 	const Recompiler::IR::SrtRuntime       runtime {.user_data = user, .read_specialization_memory = ReadHostMemory,
 	                                                .image_heap = &heap};
 	Recompiler::IR::ResourceSnapshot       snapshot;
 	Recompiler::IR::ResourceSpecialization specialization;
-	return Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization) && heap.fixed &&
+	const bool built = Recompiler::IR::MaterializeResources(plan, runtime, snapshot, specialization);
+	if (count != nullptr) *count = heap.count;
+	return built && heap.fixed &&
 	       snapshot.image_tables.empty() && !specialization.images.empty() &&
 	       std::ranges::all_of(specialization.images, [](const auto& image) { return image.heap && image.table_capacity == 0u; });
 }
@@ -2854,14 +2862,29 @@ std::array<uint32_t, UserDataDwords> TableUserData(std::span<const uint32_t> ent
 	return user;
 }
 
-void RuntimeImageTables(const Gpu& gpu) {
+std::array<uint32_t, UserDataDwords> WideTableUserData() {
+	auto user = TableUserData({});
+	std::fill(g_wide_table.begin(), g_wide_table.end(), 0u);
+	for (const auto [entry, texture]: WideTableTextures) {
+		const auto descriptor = TableTexture(texture);
+		std::copy(descriptor.begin(), descriptor.end(), g_wide_table.begin() + entry * 8u);
+	}
+	user[2] = WideTableEntries;
+	const auto table = BufferDescriptor(g_wide_table.data(), WideTableEntries * 32u, 0u,
+	                                    0xfacu | (20u << 12u) | (1u << 24u) | (3u << 28u));
+	std::copy(table.begin(), table.end(), user.begin() + 4);
+	return user;
+}
+
+void RuntimeImageTables(const Gpu& gpu, bool wide = false) {
+	const std::string label = wide ? "run-time image table of 131072 entries" : "run-time image tables";
 	vk::PhysicalDeviceVulkan12Features supported12;
 	vk::PhysicalDeviceFeatures2        supported;
 	supported.pNext = &supported12;
 	gpu.physical.getFeatures2(&supported);
 	if (!supported12.runtimeDescriptorArray || !supported12.descriptorBindingVariableDescriptorCount ||
 	    !supported12.descriptorBindingPartiallyBound) {
-		std::printf("%s: run-time image tables: skipped, %s has no variable count descriptor arrays\n", Name, gpu.name.c_str());
+		std::printf("%s: %s: skipped, %s has no variable count descriptor arrays\n", Name, label.c_str(), gpu.name.c_str());
 		return;
 	}
 	constexpr std::array<uint32_t, 2> first_entries {0u, 1u};
@@ -2873,7 +2896,7 @@ void RuntimeImageTables(const Gpu& gpu) {
 	compute.wave_size          = WaveSize;
 	compute.host_subgroup_size = HostSubgroup;
 	compute.thread_ids_num     = 1;
-	const auto first_user = TableUserData(first_entries);
+	const auto first_user = wide ? WideTableUserData() : TableUserData(first_entries);
 	Recompiler::CompileOptions options;
 	options.stage              = ShaderType::Compute;
 	options.wave_size          = WaveSize;
@@ -2888,14 +2911,17 @@ void RuntimeImageTables(const Gpu& gpu) {
 	auto       plan       = Recompiler::IR::ExtractResourcePlan(translated.program);
 	Require(plan.info.images.size() == 1u && !plan.info.buffers.empty() &&
 	            plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor.has_value(),
-	        "run-time image tables: the program reads one image through a descriptor table");
+	        label + ": the program reads one image through a descriptor table");
 	auto& indirect        = *plan.descriptor_sources[plan.info.images.front().source].indirect_descriptor;
 	indirect.table_source = plan.info.buffers.front().source;
 	indirect.table_array  = true;
-	indirect.table_mask   = 0x7fu;
+	indirect.table_mask   = wide ? WideTableEntries * 32u - 1u : 0x7fu;
 	indirect.table_offset = 0;
 	translated.program.descriptor_sources = plan.descriptor_sources;
-	Require(ComputeTableOnHeap(plan, first_user), "run-time image tables: a compute table reads the image heap");
+	uint64_t heap_entries = 0;
+	Require(ComputeTableOnHeap(plan, first_user, &heap_entries), label + ": a compute table reads the image heap");
+	Require(!wide || heap_entries == WideTableEntries,
+	        label + ": the image heap is asked for every entry of the table, not " + std::to_string(heap_entries));
 	plan.stage = ShaderType::Pixel;
 	Recompiler::IR::SetRuntimeImageTableLimit(TableLimit);
 	Recompiler::IR::ConfigureRecompiler();
@@ -2905,29 +2931,30 @@ void RuntimeImageTables(const Gpu& gpu) {
 	Recompiler::IR::ResourceSnapshot       first_snapshot, snapshot;
 	Recompiler::IR::ResourceSpecialization fallback, natural;
 	const bool first_built = Recompiler::IR::MaterializeFallbackResources(plan, first, first_snapshot, fallback);
-	const auto user        = TableUserData(entries);
+	const auto user        = wide ? first_user : TableUserData(entries);
 	const Recompiler::IR::SrtRuntime runtime {.user_data = user, .read_specialization_memory = ReadHostMemory, .image_heap = &heap};
 	const bool built = first_built && Recompiler::IR::MaterializeFallbackResources(plan, runtime, snapshot, natural);
 	Recompiler::IR::SetRuntimeImageTableLimit(0u);
 	plan.stage = ShaderType::Compute;
 	Require(built && fallback.images.size() == 1u && fallback.images[0].table_capacity == Recompiler::IR::RuntimeTableCapacity,
-	        "run-time image tables: the graphics fallback reads its table from a run-time sized array");
-	Require(natural == fallback, "run-time image tables: a longer table keeps the run-time sized variant");
+	        label + ": the graphics fallback reads its table from a run-time sized array");
+	Require(natural == fallback, label + ": a longer table keeps the run-time sized variant");
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, fallback, 0u);
-	RequireValid(compiled.spirv, "run-time image tables");
+	RequireValid(compiled.spirv, label);
 	const auto info   = std::move(compiled.program).TakeCompiledInfo();
 	const auto& layout = info.bindings;
-	Require(layout.UsesRuntimeTables() && layout.UsesPushData(), "run-time image tables: the module reads base words");
+	Require(layout.UsesRuntimeTables() && layout.UsesPushData(), label + ": the module reads base words");
 	const auto subgroup32 = ComputeSubgroup32(gpu, TableLanes);
 	if (!lane_local && subgroup32 == Subgroup32::Unavailable) {
-		std::printf("%s: run-time image tables: skipped, the program needs a 32-lane compute subgroup\n", Name);
+		std::printf("%s: %s: skipped, the program needs a 32-lane compute subgroup\n", Name, label.c_str());
 		return;
 	}
 	std::vector<Recompiler::IR::RuntimeTableRange> ranges;
 	const auto live_slots = Recompiler::IR::RuntimeTableRanges(info.info.images, snapshot, ranges);
-	Require(live_slots == TableTextures + 1u && ranges.size() == 1u, "run-time image tables: one range of the live slots");
+	Require(live_slots == TableTextures + 1u && ranges.size() == 1u, label + ": one range of the live slots");
 
-	std::fill(g_table_output.begin(), g_table_output.end(), 0xdeadbeefu);
+	auto* output = wide ? g_wide_table.data() : g_table_output.data();
+	std::fill_n(output, TableLanes * 4u, 0xdeadbeefu);
 	std::vector<uint32_t> shader_data(layout.ShaderDataDwords(), 0u);
 	for (size_t i = 0; i < info.info.user_data_registers.size(); i++) {
 		shader_data[i] = user[info.info.user_data_registers[i] - info.user_data_base];
@@ -2948,7 +2975,7 @@ void RuntimeImageTables(const Gpu& gpu) {
 		shader_data[layout.MemorySizeDword() + index] = static_cast<uint32_t>(bytes);
 	}
 	Require(Recompiler::IR::WriteSnapshotWords(layout, info.info.buffers, snapshot, shader_data),
-	        "run-time image tables: the snapshot gives the table positions");
+	        label + ": the snapshot gives the table positions");
 	for (const auto& range: ranges) shader_data[layout.RuntimeTableDword() + range.root] = range.base;
 	Recompiler::IR::PushData push;
 	std::ranges::copy(shader_data, push.dwords.begin() + layout.push_data_start_dword);
@@ -2980,7 +3007,7 @@ void RuntimeImageTables(const Gpu& gpu) {
 			set_bindings.push_back({binding, vk::DescriptorType::eSampler, count, vk::ShaderStageFlagBits::eCompute, nullptr});
 		} else {
 			Require(Recompiler::IR::ImageBindingResourceClass(kind) == Recompiler::IR::ImageResourceClass::Sampled,
-			        "run-time image tables: unexpected binding " + std::to_string(static_cast<uint32_t>(kind)));
+			        label + ": unexpected binding " + std::to_string(static_cast<uint32_t>(kind)));
 			set_bindings.push_back({binding, vk::DescriptorType::eSampledImage, count, vk::ShaderStageFlagBits::eCompute, nullptr});
 		}
 	}
@@ -3062,7 +3089,7 @@ void RuntimeImageTables(const Gpu& gpu) {
 		for (uint32_t candidate = 0; candidate < TableTextures; ++candidate) {
 			if (table.slots[slot].dwords[0] == TableTexture(candidate)[0]) texture = candidate;
 		}
-		Require(texture != TableTextures, "run-time image tables: a live slot holds one of the test textures");
+		Require(texture != TableTextures, label + ": a live slot holds one of the test textures");
 		slot_infos.push_back({nullptr, textures[texture].view, vk::ImageLayout::eShaderReadOnlyOptimal});
 	}
 	vk::WriteDescriptorSet table_write;
@@ -3144,18 +3171,22 @@ void RuntimeImageTables(const Gpu& gpu) {
 		if (info.info.buffers.size() > index) std::memcpy(targets[index], buffers[index].mapped, buffers[index].bytes);
 	}
 	std::array<uint32_t, 4> expected {};
-	for (const auto entry: entries) expected[entry] ^= std::bit_cast<uint32_t>(1.0f);
+	if (wide) {
+		for (const auto [entry, texture]: WideTableTextures) expected[texture] ^= std::bit_cast<uint32_t>(1.0f);
+	} else {
+		for (const auto entry: entries) expected[entry] ^= std::bit_cast<uint32_t>(1.0f);
+	}
 	uint32_t wrong = 0;
 	for (uint32_t lane = 0; lane < TableLanes; ++lane) {
 		for (uint32_t c = 0; c < 4u; ++c) {
-			const auto value = g_table_output[lane * 4u + c];
+			const auto value = output[lane * 4u + c];
 			if (value != expected[c] && wrong++ < 4u) {
-				std::fprintf(stderr, "FAILED: run-time image tables: lane %u component %u read %08x, expected %08x\n", lane, c,
+				std::fprintf(stderr, "FAILED: %s: lane %u component %u read %08x, expected %08x\n", label.c_str(), lane, c,
 				             value, expected[c]);
 			}
 		}
 	}
-	Check(wrong == 0u, "run-time image tables: every lane combines the textures its table entries select");
+	Check(wrong == 0u, label + ": every lane combines the textures its table entries select");
 
 	gpu.device.destroyCommandPool(command_pool);
 	gpu.device.destroyDescriptorPool(pool);
@@ -3620,6 +3651,8 @@ int main(int argc, char** argv) {
 		DirectImageBanks(*gpu);
 	} else if (test == "runtime-image-tables") {
 		RuntimeImageTables(*gpu);
+	} else if (test == "runtime-image-table-wide") {
+		RuntimeImageTables(*gpu, true);
 	} else if (test == "runtime-image-tables-cost") {
 		const auto arg = [&](int index, uint32_t fallback) {
 			return argc > index ? static_cast<uint32_t>(std::strtoul(argv[index], nullptr, 10)) : fallback;
