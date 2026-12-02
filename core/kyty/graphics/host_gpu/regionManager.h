@@ -216,6 +216,7 @@ public:
 		m_host_write_epoch.fetch_add(1, std::memory_order_acq_rel);
 		m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel);
 	}
+	void CancelDeferredProtection() noexcept { m_deferred_protects.fetch_sub(1, std::memory_order_acq_rel); }
 	void NoteHostWrite() noexcept { m_host_write_epoch.fetch_add(1, std::memory_order_release); }
 
 	[[nodiscard]] static uint64_t GpuCleanEpoch() {
@@ -374,6 +375,37 @@ public:
 				m_gpu_written.SetRange(start, end);
 			}
 			UpdateProtection<enable, true>(changed);
+		}
+	}
+
+	void HandOverGpuToCpu(uint64_t gpu_offset, uint64_t gpu_size, uint64_t cpu_offset, uint64_t cpu_size)
+	    KYTY_REQUIRES(lock) {
+		const auto [g_start, g_end] = GetPageRange(gpu_offset, gpu_size);
+		const auto [c_start, c_end] = GetPageRange(cpu_offset, cpu_size);
+		RegionBits gpu_changed(m_gpu_dirty, g_start, g_end);
+		m_gpu_dirty.UnsetRange(g_start, g_end);
+		m_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
+		s_gpu_clean_epoch.fetch_add(1, std::memory_order_acq_rel);
+		if (!gpu_changed.None()) {
+			m_has_gpu_dirty.store(!m_gpu_dirty.None(), std::memory_order_release);
+		}
+		if (m_gpu_dirty.Any(c_start, c_end)) {
+			EXIT("CPU dirty state conflicts with GPU dirty state\n");
+		}
+		RegionBits cpu_changed(~m_cpu_dirty, c_start, c_end);
+		m_cpu_dirty.SetRange(c_start, c_end);
+		for (auto& written: m_cpu_written) {
+			written.SetRangeAtomic(c_start, c_end);
+		}
+		m_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+		s_cpu_dirty_epoch.fetch_add(1, std::memory_order_acq_rel);
+		m_has_cpu_dirty.store(!m_cpu_dirty.None(), std::memory_order_release);
+		if (!gpu_changed.None() && !cpu_changed.None()) {
+			m_page_manager.UntrackReadAndWriteForRegion(m_cpu_addr, gpu_changed, cpu_changed);
+		} else if (!gpu_changed.None()) {
+			UpdateProtection<false, true>(gpu_changed);
+		} else if (!cpu_changed.None()) {
+			UpdateProtection<false, false>(cpu_changed);
 		}
 	}
 

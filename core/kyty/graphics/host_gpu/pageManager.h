@@ -35,6 +35,7 @@ public:
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask, std::vector<DeferredRange>* deferred = nullptr);
+	void UntrackReadAndWriteForRegion(uint64_t base_addr, const RegionBits& read_mask, const RegionBits& write_mask);
 
 	using HotPageWritten = void (*)(void* context, uint64_t begin, uint64_t end);
 	[[nodiscard]] static bool HotPagesEnabled() noexcept;

@@ -269,6 +269,65 @@ struct PageManager::Impl {
 		if constexpr (is_read) SyncReadGranules(region, base_addr, first, last);
 	}
 
+	void UntrackReadAndWriteRegion(Region& region, uint64_t base_addr, size_t first, size_t last, size_t read_first,
+	                               size_t read_last, const RegionBits& read_mask, const RegionBits& write_mask) {
+		SpinGuard lock(region.lock);
+		auto      perms                 = region.pages[first].Perms();
+		uint64_t  range_begin           = 0;
+		uint64_t  range_bytes           = 0;
+		uint64_t  potential_range_bytes = 0;
+
+		const auto release_pending = [&] {
+			if (range_bytes != 0) {
+				Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
+				range_bytes           = 0;
+				potential_range_bytes = 0;
+			}
+		};
+
+		for (size_t page_index = first; page_index < last; page_index++) {
+			auto&      page          = region.pages[page_index];
+			const auto address       = base_addr + page_index * PAGE_SIZE;
+			const bool untrack_read  = read_mask.Get(page_index);
+			const bool untrack_write = write_mask.Get(page_index);
+
+			const auto old_perms = page.Perms();
+			uint32_t   new_read  = page.access_watchers;
+			uint32_t   new_write = page.write_watchers;
+			if (untrack_read) {
+				new_read = page.AddDelta<-1, true>(address);
+				region.read_hint[page_index].store(page.access_watchers != 0, std::memory_order_release);
+			}
+			if (untrack_write) {
+				new_write = page.AddDelta<-1, false>(address);
+			}
+			const auto new_perms = page.Perms();
+
+			if (new_perms != perms) [[unlikely]] {
+				release_pending();
+				perms = new_perms;
+			} else if (range_bytes != 0) {
+				potential_range_bytes += PAGE_SIZE;
+			}
+
+			if (!untrack_read && !untrack_write) {
+				continue;
+			}
+
+			const bool watcher_edge = (untrack_read && new_read == 0) || (untrack_write && new_write == 0);
+			if (watcher_edge && old_perms != new_perms) {
+				if (range_bytes == 0) {
+					range_begin           = page_index;
+					potential_range_bytes = PAGE_SIZE;
+				}
+				range_bytes = potential_range_bytes;
+			}
+		}
+
+		release_pending();
+		SyncReadGranules(region, base_addr, read_first, read_last);
+	}
+
 	std::unique_ptr<std::atomic<uint64_t>[]> read_granules =
 	    std::make_unique<std::atomic<uint64_t>[]>(ADDRESS_SIZE / READ_GRANULE_SIZE / 64);
 
@@ -602,6 +661,33 @@ template void PageManager::UpdatePageWatchersForRegion<true, true>(uint64_t, Reg
 template void PageManager::UpdatePageWatchersForRegion<true, false>(uint64_t, RegionBits&, std::vector<DeferredRange>*);
 template void PageManager::UpdatePageWatchersForRegion<false, true>(uint64_t, RegionBits&, std::vector<DeferredRange>*);
 template void PageManager::UpdatePageWatchersForRegion<false, false>(uint64_t, RegionBits&, std::vector<DeferredRange>*);
+
+void PageManager::UntrackReadAndWriteForRegion(uint64_t base_addr, const RegionBits& read_mask, const RegionBits& write_mask) {
+	const bool has_read  = !read_mask.None();
+	const bool has_write = !write_mask.None();
+	if (!has_read && !has_write) {
+		return;
+	}
+	if (!has_read) {
+		UpdatePageWatchersForRegion<false, false>(base_addr, const_cast<RegionBits&>(write_mask), nullptr);
+		return;
+	}
+	if (!has_write) {
+		UpdatePageWatchersForRegion<false, true>(base_addr, const_cast<RegionBits&>(read_mask), nullptr);
+		return;
+	}
+	const auto read_first  = read_mask.FirstRange().first;
+	const auto read_last   = read_mask.LastRange().second;
+	const auto write_first = write_mask.FirstRange().first;
+	const auto write_last  = write_mask.LastRange().second;
+	const auto first       = std::min(read_first, write_first);
+	const auto last        = std::max(read_last, write_last);
+	auto*      region      = m_impl->FindRegion(base_addr);
+	if (region == nullptr) {
+		Fatal("untracking unknown region 0x%016" PRIx64, base_addr);
+	}
+	m_impl->UntrackReadAndWriteRegion(*region, base_addr, first, last, read_first, read_last, read_mask, write_mask);
+}
 
 bool PageManager::HotPagesEnabled() noexcept {
 	static const bool enabled = [] {

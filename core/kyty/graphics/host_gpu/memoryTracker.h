@@ -44,6 +44,7 @@ public:
 	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	void               UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size);
+	void               HandOverGpuToCpu(uint64_t gpu_vaddr, uint64_t gpu_size, uint64_t cpu_vaddr, uint64_t cpu_size);
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
@@ -445,6 +446,24 @@ public:
 		UploadScope& operator=(const UploadScope&) = delete;
 	};
 	[[nodiscard]] static std::vector<DeferredProtect>& DeferredProtects() noexcept { return s_deferred; }
+	static void CoalesceDeferredProtects() {
+		if (s_deferred.size() <= 1) return;
+		std::sort(s_deferred.begin(), s_deferred.end(), [](const DeferredProtect& a, const DeferredProtect& b) {
+			return a.manager != b.manager ? a.manager < b.manager : a.address < b.address;
+		});
+		size_t write = 0;
+		for (size_t read = 1; read < s_deferred.size(); ++read) {
+			auto& cur  = s_deferred[write];
+			auto& next = s_deferred[read];
+			if (next.manager == cur.manager && next.address <= cur.address + cur.size) {
+				cur.size = std::max(cur.address + cur.size, next.address + next.size) - cur.address;
+				next.manager->CancelDeferredProtection();
+			} else if (++write != read) {
+				s_deferred[write] = next;
+			}
+		}
+		s_deferred.resize(write + 1);
+	}
 
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
@@ -468,8 +487,13 @@ private:
 		~DeferScope() {
 			if (manager == nullptr) return;
 			for (const auto& range: ranges) {
-				manager->BeginDeferredProtection();
-				s_deferred.push_back({manager, range.address, range.size});
+				if (!s_deferred.empty() && s_deferred.back().manager == manager &&
+				    s_deferred.back().address + s_deferred.back().size == range.address) {
+					s_deferred.back().size += range.size;
+				} else {
+					manager->BeginDeferredProtection();
+					s_deferred.push_back({manager, range.address, range.size});
+				}
 			}
 		}
 		DeferScope(const DeferScope&)            = delete;
@@ -528,6 +552,7 @@ private:
 	}
 
 	static void ApplyDeferredProtections() {
+		CoalesceDeferredProtects();
 		for (const auto& deferred: s_deferred) deferred.manager->ApplyDeferredProtection(deferred.address, deferred.size);
 		s_deferred.clear();
 	}
