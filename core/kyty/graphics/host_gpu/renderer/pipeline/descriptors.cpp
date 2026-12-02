@@ -4369,7 +4369,10 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				source = {};
 				continue;
 			}
-			if (descriptor.NumRecords() == UINT32_MAX) {
+			const bool     unbounded     = descriptor.NumRecords() == UINT32_MAX;
+			const uint64_t declared_size = size;
+			const bool     oversized     = unbounded || size >= (uint64_t {1} << 30u);
+			if (unbounded) {
 				if (program.info.buffers[resource].written) {
 					for (const auto* reader: stages) {
 						const bool own_compute_reads =
@@ -4390,8 +4393,8 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				    (graphics.StorageMinAlignment() - 1);
 				size = std::min(std::min(size, uint64_t {256} * 1024 * 1024), limit);
 			}
-			if (address < BufferCache::CACHING_PAGESIZE || size >= (uint64_t {1} << 30u) ||
-			    descriptor.NumRecords() == UINT32_MAX || !GuestRange {address, size}.Valid()) {
+			if (address < BufferCache::CACHING_PAGESIZE || oversized ||
+			    !GuestRange {address, size}.Valid()) {
 #if defined(ANYPS5_KYTY)
 				if (address < TRACKER_PAGE_SIZE || !GuestRange {address, 1}.Valid() ||
 				    !Libs::LibKernel::Memory::IsFullyMapped(address, 1)) {
@@ -4410,6 +4413,17 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				if (address < TRACKER_PAGE_SIZE || !GuestRange {address, 1}.Valid()) {
 					source = {};
 					continue;
+				}
+				if (oversized && !unbounded) {
+					const auto& graphics = m_context.GetGraphics();
+					const auto  limit =
+					    uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
+					    (graphics.StorageMinAlignment() - 1);
+					if (declared_size > limit) {
+						size = std::min(std::min(size, uint64_t {256} * 1024 * 1024), limit);
+					} else {
+						size = std::min(size, limit);
+					}
 				}
 				const uint64_t aperture_end = address < GuestLowerEnd ? GuestLowerEnd : GuestExtendedEnd;
 				if (size > aperture_end - address) {
