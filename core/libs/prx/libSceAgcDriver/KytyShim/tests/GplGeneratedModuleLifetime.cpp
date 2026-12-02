@@ -978,7 +978,7 @@ int DrawGplGeneratedModuleLifetime() {
 		                  "ready path instead of awaited");
 		PipelineCache::Pipeline ready {};
 		CreateGraphicsPipelineLayout(graphics, ready, restore_key, restore_stages);
-		Require(lazy_libraries->Link(ready, restore_key, restore_stages, true) && ready.pipeline,
+		Require(lazy_libraries->Link(ready, restore_key, restore_stages, PipelineLibraries::LinkMode::Ready) && ready.pipeline,
 		        "the ready-only link of restored stage libraries failed");
 		destroy_pipeline(ready);
 		Require(file_count() == seeded, "the ready path compiled a stage library instead of restoring it");
