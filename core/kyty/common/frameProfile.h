@@ -72,6 +72,7 @@ enum class Counter : uint8_t {
 	Skipped,
 	Fallbacks,
 	NullImages,
+	UnboundDraws,
 	Compiles,
 	CompileUs,
 	CompileWords,

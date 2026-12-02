@@ -691,6 +691,9 @@ def report(summary, drawer, run):
         out.append("rendering: unverified (no presented frames with all rendering-failure counters)")
     else:
         out.append("rendering: no skipped operations or null images observed; image correctness is not checked")
+    unbound = summary["totals"]["counts"].get("unbound_draws", 0)
+    if unbound:
+        out.append(f"{unbound} draws without a bound framebuffer or pixel shader (not failures: nothing to render)")
     wall = summary["wall_ms"]
     out.append(f"frame profile of {run}: {summary['frames']} frames in {summary['seconds']} s"
                f" ({summary['fps']} fps), {summary['partial_lines']} partial lines, {summary['dropped']} dropped")

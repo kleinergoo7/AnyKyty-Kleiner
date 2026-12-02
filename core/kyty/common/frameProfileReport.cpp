@@ -288,6 +288,9 @@ std::string Digest::Report(std::string_view run) const {
 	} else {
 		out.push_back("rendering: no skipped operations or null images observed; image correctness is not checked");
 	}
+	if (const auto unbound = count(Counter::UnboundDraws); unbound != 0) {
+		out.push_back(fmt::format("{} draws without a bound framebuffer or pixel shader (not failures: nothing to render)", unbound));
+	}
 	const double seconds = m_wall_ms / 1000.0;
 	out.push_back(fmt::format("frame profile of {}: {} frames in {:.1f} s ({:.1f} fps){}", run, m_frames, seconds,
 	                          seconds > 0 ? static_cast<double>(m_frames) / seconds : 0.0,
@@ -328,7 +331,7 @@ std::string Digest::Report(std::string_view run) const {
 	}
 	std::string counts = "counts:";
 	for (const auto counter: {Counter::Draws, Counter::Dispatches, Counter::Submits, Counter::Waits, Counter::GuestSubmits,
-	                          Counter::GuestFlips, Counter::Skipped, Counter::NullImages, Counter::Fallbacks, Counter::Compiles}) {
+	                          Counter::GuestFlips, Counter::Skipped, Counter::NullImages, Counter::UnboundDraws, Counter::Fallbacks, Counter::Compiles}) {
 		counts += fmt::format(" {} {},", CounterName(counter), count(counter));
 	}
 	counts.pop_back();

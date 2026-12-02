@@ -240,6 +240,21 @@ class SyntheticRuns(unittest.TestCase):
                 summary = frame_profile.summarize(META["meta"], lines)
                 self.assertEqual(summary["rendering"], {"status": status, "failure_frames": []})
 
+    def test_draws_without_a_framebuffer_are_not_a_failure(self):
+        meta = {"meta": {**META["meta"], "counts": ["dispatches", "draws", "unbound_draws"]}}
+        line = frame(1, 10.0, {"dispatch": 10.0})
+        line["counts"]["unbound_draws"] = 46956
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "frames.jsonl"
+            path.write_text(json.dumps(meta) + "\n" + json.dumps(line) + "\n", encoding="utf-8")
+            result = run_tool(directory)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            summary = json.loads((Path(directory) / "summary.json").read_text())
+            self.assertEqual(summary["rendering"], {"status": "no_failures_observed", "failure_frames": []})
+            report = (Path(directory) / "report.md").read_text()
+            self.assertNotIn("rendering: failed", report)
+            self.assertIn("46956 draws without a bound framebuffer or pixel shader (not failures", report)
+
     def test_legacy_null_notice_counts_once_and_shutdown_skip_retains_provenance(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
@@ -407,6 +422,7 @@ class EngineRun(unittest.TestCase):
             self.assertEqual(first["game"]["submits"], 1)
             self.assertEqual(first["stalls"][0]["cause"], "compute-wait generic-unbound:cs")
             self.assertEqual(first["counts"]["skipped"], 3)
+            self.assertEqual(first["counts"]["unbound_draws"], 5)
             self.assertEqual(first["skipped"], [
                 {"op": "draw", "shader": "0000000000000077", "cause": "no-pipeline",
                  "status": "failure", "format": "n/a", "n": 2},

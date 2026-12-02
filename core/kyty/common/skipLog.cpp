@@ -167,6 +167,10 @@ void Lost(Kind kind, Cause cause, uint64_t shader_hash) {
 	t_cause = Cause::Unknown;
 	if (cause == Cause::Unknown) cause = Cause::ProgramUnavailable;
 	const bool draw = kind == Kind::Draw;
+	if (draw && cause == Cause::NoFramebuffer) {
+		FrameProfile::Count(FrameProfile::Counter::UnboundDraws);
+		return;
+	}
 	FrameProfile::RecordFailure(static_cast<uint8_t>(draw ? RunReport::FailureKind::Draw : RunReport::FailureKind::Dispatch),
 	                            static_cast<uint8_t>(cause));
 	if (FrameProfile::On()) [[unlikely]] {

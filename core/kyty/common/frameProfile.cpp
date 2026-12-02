@@ -73,7 +73,7 @@ constexpr std::array<std::string_view, StageCount> StageNames {
 constexpr std::array<std::string_view, CounterCount> CounterNames {
     "dispatches",   "draws",      "descriptors_written", "table_slots_resolved", "pipelines_missed",
     "waits",        "submits",    "callbacks",           "barriers",             "generic_served",
-    "skipped",      "fallbacks",  "null_images",         "compiles",             "compile_us",
+    "skipped",      "fallbacks",  "null_images",         "unbound_draws",        "compiles",             "compile_us",
     "compile_words", "game_submits", "game_flips",       "game_flip_wait_us",    "mirror_bound_kib",
     "mirror_unbound_kib", "label_gpu_graphics", "label_gpu_compute", "label_gpu_write", "label_gpu_dma", "label_submit_release",
     "label_submit_write",

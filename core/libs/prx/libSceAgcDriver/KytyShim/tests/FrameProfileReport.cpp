@@ -227,6 +227,30 @@ int Unit(const fs::path& base) {
 	Require(Contains(report, "gpu busy ms: 10 frames"), "gpu samples: " + report);
 	Require(Contains(report, "frame 100: 109.000 ms, mostly wait_gpu"), "worst frames: " + report);
 	Require(Contains(digest.Folded(), "execute;tables 100000\n"), "folded stacks");
+	Require(!Contains(report, "rendering: failed") && !Contains(report, "without a bound framebuffer"),
+	        "a normal run has no failure banner: " + report);
+
+	const auto verdict = [&](Profile::Counter counter, uint64_t value) {
+		Profile::Digest run;
+		Profile::FrameFacts facts;
+		facts.number  = 1;
+		facts.wall_ms = 10.0;
+		facts.stacks  = &first;
+		facts.counts[static_cast<size_t>(counter)] = value;
+		run.Add(facts, false);
+		return run.Report("synthetic");
+	};
+	const auto unbound = verdict(Profile::Counter::UnboundDraws, 46956);
+	Require(!Contains(unbound, "rendering: failed") && Contains(unbound, "rendering: no skipped operations"),
+	        "draws without a framebuffer are not a failure: " + unbound);
+	Require(Contains(unbound, "46956 draws without a bound framebuffer or pixel shader (not failures"),
+	        "the unbound draws are reported with what they are: " + unbound);
+	const auto dropped = verdict(Profile::Counter::Skipped, 3);
+	Require(Contains(dropped, "rendering: failed (3 skipped operations, 0 null images)"),
+	        "dropped draws are a failure: " + dropped);
+	const auto no_image = verdict(Profile::Counter::NullImages, 2);
+	Require(Contains(no_image, "rendering: failed (0 skipped operations, 2 null images)"),
+	        "null images are a failure: " + no_image);
 
 	const auto runs = Scratch(base, "runs");
 	const auto now  = std::time(nullptr);
