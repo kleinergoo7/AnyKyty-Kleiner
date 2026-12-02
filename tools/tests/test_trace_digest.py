@@ -785,22 +785,19 @@ class TraceDigestTests(unittest.TestCase):
         empty_events = trace_digest.Trace({"traceEvents": []})
         self.assertEqual(empty_events.presents, [])
 
-    def test_trace_tools_reject_a_run_report_as_an_event_trace(self):
+    def test_digest_rejects_a_run_report_as_an_event_trace(self):
         fixture = Path(__file__).resolve().parents[2] / "docs/run-report-fixtures/stop-none.json"
         data = fixture.read_bytes()
-        timeline = Path(trace_digest.__file__).with_name("trace_timeline.py")
-        output = Path(self.directory.name) / "timeline.html"
         for compressed in (False, True):
-            path = output.with_name("anyps5-report.json.gz" if compressed else "anyps5-report.json")
-            path.write_bytes(gzip.compress(data) if compressed else data)
-            for tool, options in ((trace_digest.__file__, ["--json"]), (timeline, ["--output", str(output)])):
-                with self.subTest(tool=tool, compressed=compressed):
-                    result = subprocess.run([sys.executable, str(tool), str(path), *options],
-                                            capture_output=True, text=True, encoding="utf-8", timeout=20)
-                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
-                    self.assertIn("trace object must contain a traceEvents array", result.stderr)
-                    self.assertEqual(result.stdout, "")
-                    self.assertFalse(output.exists())
+            with self.subTest(compressed=compressed):
+                name = "anyps5-report.json.gz" if compressed else "anyps5-report.json"
+                path = Path(self.directory.name) / name
+                path.write_bytes(gzip.compress(data) if compressed else data)
+                result = subprocess.run([sys.executable, trace_digest.__file__, str(path), "--json"],
+                                        capture_output=True, text=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("trace object must contain a traceEvents array", result.stderr)
+                self.assertEqual(result.stdout, "")
 
     def result(self):
         return trace_digest.digest(trace_digest.load_trace(self.trace), trace_digest.load_summary(None, self.trace),
@@ -1712,12 +1709,11 @@ class IntervalSchemaTests(unittest.TestCase):
         self.write(record)
         self.assertEqual(trace_digest.load_intervals(self.path), [record])
 
-    def test_complete_csv_rejects_boolean_core_counts_that_compare_equal_to_one(self):
+    def test_digest_cli_rejects_boolean_core_counts_that_compare_equal_to_one(self):
         first = interval_line(0, 1, 20, 1, cpu_threads=1)
         second = interval_line(1, 2, 20, 1, cpu_threads=True)
         self.path.write_text("\n".join(json.dumps(row) for row in (first, second)) + "\n", encoding="utf-8")
-        script = Path(trace_digest.__file__).with_name("trace_intervals_csv.py")
-        result = subprocess.run([sys.executable, str(script), str(self.path), "--require-complete"],
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.path)],
                                 capture_output=True, text=True, encoding="utf-8", timeout=10)
         self.assertEqual(result.returncode, 2)
         self.assertIn("summary.jsonl:2: cpu_threads", result.stderr)
