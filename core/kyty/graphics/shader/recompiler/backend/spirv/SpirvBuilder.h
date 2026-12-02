@@ -57,6 +57,7 @@ public:
 		AppendOperands(m_key, opcode, type, operands...);
 		return DeclareConstant(opcode);
 	}
+	uint32_t SpecConstant(uint32_t type, uint32_t spec_id, uint32_t default_value);
 
 	uint32_t DefineGlobalVariable(uint32_t pointer_type, spv::StorageClass storage_class);
 	void DefineGlobalVariable(uint32_t id, uint32_t pointer_type, spv::StorageClass storage_class);

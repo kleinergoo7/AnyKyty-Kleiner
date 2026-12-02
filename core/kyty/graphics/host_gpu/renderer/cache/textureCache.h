@@ -157,6 +157,7 @@ public:
 	[[nodiscard]] ImageId CopyDepthForFeedback(ImageId depth_id, const ImageSubresourceRange& range,
 	                                           vk::ImageAspectFlags aspects);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
+	[[nodiscard]] vk::ImageView FindImageView(ImageId id, const ImageViewInfo& view_info);
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc,
 	                                            ImageId* stencil = nullptr,
 	                                            vk::ClearDepthStencilValue clear = {});
@@ -432,7 +433,8 @@ private:
 		int32_t layer = -1;
 		bool rejected = false;
 		ImageId depth_source;
-		bool    bound_depth = false;
+		bool    bound_depth  = false;
+		bool    incompatible = false;
 	};
 
 	struct WriteBack;

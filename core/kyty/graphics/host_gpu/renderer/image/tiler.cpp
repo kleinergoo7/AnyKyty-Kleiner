@@ -3,8 +3,10 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "gpu_tiler_shaders/gpu_tiler_demote_d16_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_demote_r8_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_depth_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_promote_d16_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_promote_r8_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_prt_3d_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_prt_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_render_target_spv.h"
@@ -92,8 +94,8 @@ TileManager::~TileManager() {
 	for (auto pipeline: m_pipelines) {
 		MemoryTelemetry::Destroy(m_graphics.device, pipeline);
 	}
-	for (auto pipeline: {m_d16_to_d24, m_d16_to_d32, m_d24_to_d16, m_d32_to_d16, m_color_transform,
-	                     m_color_clear}) {
+	for (auto pipeline: {m_d16_to_d24, m_d16_to_d32, m_d24_to_d16, m_d32_to_d16, m_r8_to_r32,
+	                     m_r32_to_r8, m_color_transform, m_color_clear}) {
 		MemoryTelemetry::Destroy(m_graphics.device, pipeline);
 	}
 	m_graphics.device.destroyPipelineLayout(m_pipeline_layout, nullptr);
@@ -563,11 +565,33 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 		const vk::SpecializationInfo     specialization {1, &entry, sizeof(value), &value};
 		pipeline = CreatePipeline(code, &specialization);
 	}
-
 	const uint64_t source_element =
 	    direction == D16Direction::Promote ? sizeof(uint16_t) : sizeof(uint32_t);
 	const uint64_t target_element =
 	    direction == D16Direction::Promote ? sizeof(uint32_t) : sizeof(uint16_t);
+	ConvertElements(source, target, pipeline, source_element, target_element, layout);
+}
+
+void TileManager::ConvertR8(Result source, Result target, R8Direction direction,
+                            const D16Layout& layout) {
+	auto& pipeline = direction == R8Direction::Promote ? m_r8_to_r32 : m_r32_to_r8;
+	if (pipeline == nullptr) {
+		std::span<const uint32_t> code;
+		if (direction == R8Direction::Promote) {
+			code = GPU_TILER_PROMOTE_R8_SPV;
+		} else {
+			code = GPU_TILER_DEMOTE_R8_SPV;
+		}
+		pipeline = CreatePipeline(code, nullptr);
+	}
+	const uint64_t source_element = direction == R8Direction::Promote ? 1u : 4u;
+	const uint64_t target_element = direction == R8Direction::Promote ? 4u : 1u;
+	ConvertElements(source, target, pipeline, source_element, target_element, layout);
+}
+
+void TileManager::ConvertElements(Result source, Result target, vk::Pipeline pipeline,
+                                  uint64_t source_element, uint64_t target_element,
+                                  const D16Layout& layout) {
 	const uint64_t source_active = static_cast<uint64_t>(layout.width) * source_element;
 	const uint64_t target_active = static_cast<uint64_t>(layout.width) * target_element;
 	const auto     required      = [](uint32_t height, uint32_t layers, uint64_t row_stride,
@@ -584,10 +608,17 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 	                                      layout.source_slice_stride, source_active);
 	const auto target_required = required(layout.height, layout.layers, layout.target_row_stride,
 	                                      layout.target_slice_stride, target_active);
-	EXIT_IF(source_required > UINT64_MAX - 3 || target_required > UINT64_MAX - 3);
-	const auto source_barrier_size = Common::AlignUp(source_required, 4);
-	const auto target_barrier_size = Common::AlignUp(target_required, 4);
-	EXIT_IF(source.size < source_barrier_size || target.size < target_barrier_size);
+	const auto barrier_span = [](Result buffer, uint64_t bytes) {
+		const auto prefix = buffer.offset & 3u;
+		EXIT_IF(bytes > UINT64_MAX - 3u - prefix);
+		const auto size = Common::AlignUp(bytes + prefix, uint64_t {4});
+		EXIT_IF(buffer.size < size - prefix);
+		return std::pair {buffer.offset - prefix, size};
+	};
+	const auto [source_barrier_offset, source_barrier_size] =
+	    barrier_span(source, source_required);
+	const auto [target_barrier_offset, target_barrier_size] =
+	    barrier_span(target, target_required);
 
 	m_scheduler.EndRendering();
 	auto                    command = m_scheduler.Current().Handle();
@@ -595,7 +626,7 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 	barriers[0].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[0].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[0].buffer              = source.buffer;
-	barriers[0].offset              = source.offset;
+	barriers[0].offset              = source_barrier_offset;
 	barriers[0].size                = source_barrier_size;
 	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite |
 	                            vk::AccessFlagBits::eTransferWrite |
@@ -604,7 +635,7 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 	barriers[1].srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[1].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 	barriers[1].buffer              = target.buffer;
-	barriers[1].offset              = target.offset;
+	barriers[1].offset              = target_barrier_offset;
 	barriers[1].size                = target_barrier_size;
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
 	                            vk::AccessFlagBits::eHostWrite |

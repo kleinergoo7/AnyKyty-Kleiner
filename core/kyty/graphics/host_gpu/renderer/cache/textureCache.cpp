@@ -44,6 +44,7 @@
 #include <span>
 #include <tuple>
 #include <utility>
+#include <vector>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
@@ -138,6 +139,153 @@ constexpr uint64_t GcPressuredAge = 8;
 		return true;
 	}
 	return false;
+}
+
+[[nodiscard]] bool IsR8AtomicAlias(const ImageInfo& left, const ImageInfo& right) {
+	return (IsPromotedR8(left) && right.guest_format == Prospero::BufferFormat::k8UInt &&
+	        right.pixel_format == vk::Format::eR8Uint && right.bytes_per_block == 1) ||
+	       (IsPromotedR8(right) && left.guest_format == Prospero::BufferFormat::k8UInt &&
+	        left.pixel_format == vk::Format::eR8Uint && left.bytes_per_block == 1);
+}
+
+[[nodiscard]] bool SameR8GuestLayout(const ImageInfo& left, const ImageInfo& right) {
+	const bool same_metadata =
+	    (!left.HasMetadata() && !right.HasMetadata()) ||
+	    (left.metadata.kind == ImageMetadataKind::Dcc &&
+	     right.metadata.kind == ImageMetadataKind::Dcc &&
+	     left.metadata.range == right.metadata.range &&
+	     left.metadata.compression == right.metadata.compression &&
+	     left.metadata.dcc_alpha_msb == right.metadata.dcc_alpha_msb &&
+	     left.metadata.clear_register_valid == right.metadata.clear_register_valid &&
+	     left.metadata.clear_word == right.metadata.clear_word &&
+	     !left.metadata.stencil_compressed && !right.metadata.stencil_compressed);
+	return left.data == right.data && left.type == right.type && left.extent == right.extent &&
+	       left.resources == right.resources && left.pitch == right.pitch &&
+	       left.tile_mode == right.tile_mode && left.samples == 1 && right.samples == 1 &&
+	       same_metadata && !left.HasStencil() &&
+	       !right.HasStencil() && left.mip_layout == right.mip_layout &&
+	       left.linear_slice_stride == right.linear_slice_stride &&
+	       left.tiled_slice_stride == right.tiled_slice_stride;
+}
+
+[[nodiscard]] uint64_t R8HostBytes(uint64_t guest_bytes) {
+	EXIT_IF(guest_bytes == 0 || guest_bytes > UINT64_MAX / 4u);
+	return guest_bytes * 4u;
+}
+
+[[nodiscard]] std::vector<vk::BufferImageCopy>
+R8HostCopies(std::span<const vk::BufferImageCopy> guest_copies) {
+	std::vector<vk::BufferImageCopy> host_copies;
+	host_copies.reserve(guest_copies.size());
+	for (auto copy: guest_copies) {
+		EXIT_IF(copy.bufferOffset > UINT64_MAX / 4u);
+		copy.bufferOffset *= 4u;
+		host_copies.push_back(copy);
+	}
+	return host_copies;
+}
+
+void ConvertR8Copies(TileManager& tiler, TileManager::Result source, TileManager::Result target,
+                     std::span<const vk::BufferImageCopy> guest_copies,
+                     TileManager::R8Direction direction) {
+	const uint64_t source_element = direction == TileManager::R8Direction::Promote ? 1u : 4u;
+	const uint64_t target_element = direction == TileManager::R8Direction::Promote ? 4u : 1u;
+	for (const auto& copy: guest_copies) {
+		const uint64_t offset = copy.bufferOffset;
+		const uint64_t row_pixels = copy.bufferRowLength == 0 ? copy.imageExtent.width
+		                                                       : copy.bufferRowLength;
+		const uint64_t image_height = copy.bufferImageHeight == 0 ? copy.imageExtent.height
+		                                                            : copy.bufferImageHeight;
+		const uint64_t slices = uint64_t {copy.imageSubresource.layerCount} *
+		                        copy.imageExtent.depth;
+		EXIT_IF(offset > UINT64_MAX / 4u || row_pixels == 0 || image_height == 0 ||
+		        source_element > UINT64_MAX / row_pixels ||
+		        target_element > UINT64_MAX / row_pixels ||
+		        row_pixels > UINT32_MAX / 4u || image_height > UINT64_MAX / (row_pixels * 4u) ||
+		        slices == 0 || slices > UINT32_MAX || copy.imageExtent.width == 0 ||
+		        copy.imageExtent.height == 0);
+		const auto source_offset = offset * source_element;
+		const auto target_offset = offset * target_element;
+		EXIT_IF(source_offset > source.size || target_offset > target.size ||
+		        source.offset > UINT64_MAX - source_offset ||
+		        target.offset > UINT64_MAX - target_offset);
+		const TileManager::D16Layout layout {
+		    .width               = copy.imageExtent.width,
+		    .height              = copy.imageExtent.height,
+		    .layers              = static_cast<uint32_t>(slices),
+		    .source_row_stride   = row_pixels * source_element,
+		    .target_row_stride   = row_pixels * target_element,
+		    .source_slice_stride = row_pixels * image_height * source_element,
+		    .target_slice_stride = row_pixels * image_height * target_element,
+		};
+		tiler.ConvertR8({source.buffer, source.offset + source_offset, source.size - source_offset},
+		                {target.buffer, target.offset + target_offset, target.size - target_offset},
+		                direction, layout);
+	}
+}
+
+[[nodiscard]] bool HasR8WordCapacity(TileManager::Result buffer, uint64_t bytes) {
+	const auto prefix = buffer.offset & 3u;
+	if (bytes > UINT64_MAX - 3u - prefix) return false;
+	return Common::AlignUp(bytes + prefix, uint64_t {4}) - prefix <= buffer.size;
+}
+
+void CopyR8Buffer(CommandScheduler& scheduler, vk::Buffer source, uint64_t source_offset,
+                  vk::Buffer target, uint64_t target_offset, uint64_t bytes,
+                  bool padded_target) {
+	EXIT_IF(source == nullptr || target == nullptr || source == target || bytes == 0 ||
+	        bytes > UINT64_MAX - 3u || source_offset > UINT64_MAX - bytes);
+	const auto target_bytes = padded_target ? Common::AlignUp(bytes, uint64_t {4}) : bytes;
+	EXIT_IF(target_offset > UINT64_MAX - target_bytes ||
+	        (padded_target && (target_offset & 3u) != 0));
+	auto& current = scheduler.Current();
+	current.EndRendering();
+	auto command = current.Handle();
+	vk::BufferMemoryBarrier barriers[2] {};
+	for (auto& barrier: barriers) {
+		barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+		barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	}
+	barriers[0].buffer = source;
+	barriers[0].offset = source_offset;
+	barriers[0].size = bytes;
+	barriers[0].srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eHostWrite |
+	                            vk::AccessFlagBits::eTransferWrite | vk::AccessFlagBits::eShaderWrite;
+	barriers[0].dstAccessMask = vk::AccessFlagBits::eTransferRead;
+	barriers[1].buffer = target;
+	barriers[1].offset = target_offset;
+	barriers[1].size = target_bytes;
+	barriers[1].srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
+	                            vk::AccessFlagBits::eHostWrite | vk::AccessFlagBits::eTransferWrite |
+	                            vk::AccessFlagBits::eShaderWrite;
+	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands |
+	                            vk::PipelineStageFlagBits::eHost,
+	                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 2, barriers,
+	                        0, nullptr);
+	if (padded_target && target_bytes != bytes) {
+		const auto tail_offset = target_offset + Common::AlignDown(bytes, uint64_t {4});
+		command.fillBuffer(target, tail_offset, 4, 0);
+		vk::BufferMemoryBarrier tail = barriers[1];
+		tail.offset = tail_offset;
+		tail.size = 4;
+		tail.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		tail.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+		command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                        vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &tail,
+		                        0, nullptr);
+	}
+	const vk::BufferCopy copy {source_offset, target_offset, bytes};
+	command.copyBuffer(source, target, 1, &copy);
+	barriers[0].srcAccessMask = vk::AccessFlagBits::eTransferRead;
+	barriers[0].dstAccessMask = vk::AccessFlagBits::eMemoryRead |
+	                            vk::AccessFlagBits::eMemoryWrite;
+	barriers[1].srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+	barriers[1].dstAccessMask = vk::AccessFlagBits::eMemoryRead |
+	                            vk::AccessFlagBits::eMemoryWrite;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                        vk::PipelineStageFlagBits::eAllCommands, {}, 0, nullptr, 2, barriers,
+	                        0, nullptr);
 }
 
 void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
@@ -323,6 +471,12 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 		return 0xff;
 	}
 	return IsUniformBytes(bytes.data(), bytes.size(), code) ? code : 0xff;
+}
+
+[[nodiscard]] bool UncompressedColorCodes(uint64_t slice_addr, uint32_t mip_size, std::vector<uint8_t>& bytes) {
+	bytes.resize(mip_size);
+	return mip_size != 0 && LibKernel::Memory::TryReadBacking(slice_addr, bytes.data(), bytes.size()) &&
+	       IsUniformBytes(bytes.data(), bytes.size(), 0xffu);
 }
 
 void AppendWatchedPage(std::vector<std::pair<uint64_t, uint64_t>>& runs, uint64_t page) {
@@ -1700,6 +1854,27 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	      vk::blockSize(source.backing.format) == vk::blockSize(destination.backing.format)));
 	if (direct_copy) {
 		destination.CopyImage(source);
+	} else if (IsR8AtomicAlias(destination.info, source.info)) {
+		EXIT_IF(!SameR8GuestLayout(destination.info, source.info));
+		const auto copies = source.info.BufferCopies(0);
+		const auto size = source.info.LinearSize();
+		auto guest = m_tiler.GetScratchBuffer(size);
+		if (IsPromotedR8(source.info)) {
+			auto host = m_tiler.GetScratchBuffer(R8HostBytes(size), guest.buffer);
+			const auto host_copies = R8HostCopies(copies);
+			source.Download(host_copies, host.buffer, host.offset, host.size);
+			ConvertR8Copies(m_tiler, host, guest, copies, TileManager::R8Direction::Demote);
+		} else {
+			source.Download(copies, guest.buffer, guest.offset, guest.size);
+		}
+		if (IsPromotedR8(destination.info)) {
+			auto host = m_tiler.GetScratchBuffer(R8HostBytes(size), guest.buffer);
+			ConvertR8Copies(m_tiler, guest, host, copies, TileManager::R8Direction::Promote);
+			const auto host_copies = R8HostCopies(copies);
+			destination.Upload(host_copies, host.buffer, host.offset, host.size);
+		} else {
+			destination.Upload(copies, guest.buffer, guest.offset, guest.size);
+		}
 	} else if (!CopyD16(destination, source) && !CopyDepthColor(destination, source)) {
 		if (source.backing.samples != 1 || destination.backing.samples != 1) {
 			EXIT("TextureCache: cross-format multisample image copy is unsupported\n");
@@ -2015,6 +2190,32 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	if (!cached.registered) {
 		return {merged_id};
 	}
+	if ((IsPromotedR8(requested) || IsPromotedR8(cached.info)) && speculative) {
+		return {.rejected = true};
+	}
+	if (IsPromotedR8(requested) || IsPromotedR8(cached.info)) {
+		auto*      merged = merged_id ? &m_slot_images[merged_id] : nullptr;
+		const bool held   = cached.binding.is_bound || cached.binding.is_target || cached.depth_id ||
+		                  (merged != nullptr && (merged->binding.is_bound || merged->binding.is_target));
+		if (!held && !merged_id && IsR8AtomicAlias(requested, cached.info) &&
+		    SameR8GuestLayout(requested, cached.info)) {
+			return {ExpandImage(requested, cached_id, desc.Allocation())};
+		}
+		const bool publishable = (!cached.SafeToDownload() || CanDownload(cached)) &&
+		                         (merged == nullptr || !merged->SafeToDownload() || CanDownload(*merged));
+		if (held || !publishable) {
+			static std::atomic_bool reported {false};
+			if (!reported.exchange(true, std::memory_order_relaxed)) {
+				LOGF("TextureCache: an image on the bytes of an 8-bit atomic image held in 32-bit texels "
+				     "(0x%016" PRIx64 ") is bound as a null image: %s\n",
+				     requested.data.address,
+				     held ? "the other image is bound by the same command" : "the other image cannot be written back");
+			}
+			return {.rejected = true, .incompatible = true};
+		}
+		BcAlias::Resolve(*this, cached_id, merged_id);
+		return {merged_id};
+	}
 	const bool raw_view = binding == BindingType::Texture && !requested.IsBlock() &&
 	                      requested.type == cached.info.type &&
 	                      requested.data.address == cached.info.data.address &&
@@ -2171,10 +2372,16 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id, Imag
 		source.binding.needs_rebind = true;
 		source.StateChanged();
 	}
-	InitializeImage(expanded_id);
+	if (IsR8AtomicAlias(info, source.info)) {
+		m_slot_images[expanded_id].RefreshComplete();
+	} else {
+		InitializeImage(expanded_id);
+	}
 	const int32_t mip = source.info.MipOf(info);
 	const int32_t layer = source.info.SliceOf(info, mip);
-	if (layer >= 0) {
+	if (IsR8AtomicAlias(info, source.info)) {
+		CopyImage(expanded_id, source_id);
+	} else if (layer >= 0) {
 		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(mip),
 		             static_cast<uint32_t>(layer));
 	} else {
@@ -2209,7 +2416,31 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		     image.backing.samples != 1)) {
 			EXIT("TextureCache: invalid color-attachment upload\n");
 		}
-		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info);
+		auto       linear = m_tiler.Detile(source.Handle(), source_offset, info);
+		if (IsPromotedR8(info)) {
+			if (info.IsTiled()) {
+				linear.size = Common::AlignUp(linear.size, uint64_t {4});
+			} else {
+				EXIT_IF(source_offset > source.Size());
+				linear.size = source.Size() - source_offset;
+				const auto guest_size = info.LinearSize();
+				EXIT_IF(guest_size > linear.size);
+				if (!HasR8WordCapacity(linear, guest_size)) {
+					auto staged = m_tiler.GetScratchBuffer(guest_size, linear.buffer);
+					CopyR8Buffer(m_scheduler, linear.buffer, linear.offset, staged.buffer,
+					             staged.offset, guest_size, true);
+					linear = staged;
+				}
+			}
+			const auto copies = info.BufferCopies(0);
+			auto promoted = m_tiler.GetScratchBuffer(R8HostBytes(info.LinearSize()), linear.buffer);
+			ConvertR8Copies(m_tiler, linear, promoted, copies, TileManager::R8Direction::Promote);
+			const auto host_copies = R8HostCopies(copies);
+			destination.Upload(host_copies, promoted.buffer, promoted.offset, promoted.size);
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes,
+			                           info.LinearSize());
+			return;
+		}
 		const auto copies = info.BufferCopies(linear.offset);
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
@@ -2334,10 +2565,20 @@ bool TextureCache::UploadImageLayers(Image& image) {
 		if (source == nullptr) {
 			EXIT("TextureCache: failed to obtain image upload source\n");
 		}
-		const auto linear =
+		auto linear =
 		    m_tiler.DetileLayers(source->Handle(), source_offset, info, layer, count);
-		const auto copies = info.BufferCopiesLayers(layer, count, linear.offset);
-		image.Upload(copies, linear.buffer, linear.offset, linear.size);
+		if (IsPromotedR8(info)) {
+			linear.size = Common::AlignUp(linear.size, uint64_t {4});
+			const auto copies = info.BufferCopiesLayers(layer, count, 0);
+			auto promoted = m_tiler.GetScratchBuffer(
+			    R8HostBytes(info.LayerRunLinearLayout(count).size), linear.buffer);
+			ConvertR8Copies(m_tiler, linear, promoted, copies, TileManager::R8Direction::Promote);
+			const auto host_copies = R8HostCopies(copies);
+			image.Upload(host_copies, promoted.buffer, promoted.offset, promoted.size);
+		} else {
+			const auto copies = info.BufferCopiesLayers(layer, count, linear.offset);
+			image.Upload(copies, linear.buffer, linear.offset, linear.size);
+		}
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
 		layer += count;
 	}
@@ -2586,11 +2827,21 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
 	}
 	std::vector<uint8_t> bytes;
+	const bool promoted_r8_dcc = IsPromotedR8(desc.info) && desc.info.metadata.kind == ImageMetadataKind::Dcc;
 	const auto read_code = [&](uint32_t slice, vk::ClearValue& clear) -> uint8_t {
 		bool readable = true;
 		const auto code = ReadUniformColorClearCode(desc, run(slice), mip_size, bytes, clear, readable);
 		if (!readable) {
 			EXIT("TextureCache: failed to read color metadata backing\n");
+		}
+		if (promoted_r8_dcc && code == 0xff && !UncompressedColorCodes(run(slice), mip_size, bytes)) {
+			static std::atomic_bool reported {false};
+			if (!reported.exchange(true, std::memory_order_relaxed)) {
+				LOGF("TextureCache: the DCC metadata of an 8-bit atomic image (0x%016" PRIx64
+				     ") holds codes that are neither one clear code nor uncompressed: its texels are read as "
+				     "uncompressed, as for other formats\n",
+				     desc.info.data.address);
+			}
 		}
 		return code;
 	};
@@ -3636,6 +3887,9 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 		if (refusal != nullptr) *refusal = why;
 		return ImageId {};
 	};
+	if (desc.candidate && IsPromotedR8(desc.info) && desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+		return {};
+	}
 	ValidateImageViewDesc(desc);
 	EXIT_IF(desc.info.data.Empty());
 	const auto metadata_base_layer = desc.view_info.base_layer;
@@ -3734,6 +3988,9 @@ ImageId TextureCache::FindImageImpl(ImageDesc& desc, bool exact_format, bool spe
 					if (overlap.bound_depth) {
 						(void)refuse(RunReport::NullImageCause::BoundDepthTarget);
 						return NullForBoundDepth(desc, m_slot_images[candidate]);
+					}
+					if (overlap.incompatible) {
+						return refuse(RunReport::NullImageCause::IncompatibleView);
 					}
 					if (depth_source != nullptr) {
 						*depth_source = overlap.depth_source;
@@ -3874,6 +4131,7 @@ bool TextureCache::QueueRefresh(ImageId id) {
 	}
 	const auto binding = UploadBinding(image);
 	if (image.info.samples > 1 || binding == BindingType::DepthTarget || image.IsPartiallyCpuDirty() ||
+	    IsPromotedR8(image.info) ||
 	    (!image.info.IsTiled() && image.info.GetColorTransform() != ColorTransform::None) ||
 	    (!image.IsBufferModified() && image.write_count == 0 && IsTargetImage(image) && WasDiscardedTarget(image))) {
 		InitializeImage(id);
@@ -4133,6 +4391,13 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	CommitGpuWrite(image);
 	TrackImageDownload(id, image);
 	return image.FindView(desc.view_info);
+}
+
+vk::ImageView TextureCache::FindImageView(ImageId id, const ImageViewInfo& view_info) {
+	Common::ScopedLock lock {m_lock};
+	auto&              image = m_slot_images[id];
+	TouchImage(image);
+	return image.FindView(view_info);
 }
 
 vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, ImageId* stencil,
@@ -4607,6 +4872,45 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 
 	const auto& info      = image.info;
 	const auto  transform = info.GetColorTransform();
+	if (IsPromotedR8(info)) {
+		EXIT_IF(destination_offset > destination.Size());
+		const auto guest_size = info.LinearSize(levels);
+		const auto copies = info.BufferCopies(0, levels);
+		const auto host_copies = R8HostCopies(copies);
+		auto host_linear = m_tiler.GetScratchBuffer(R8HostBytes(guest_size), destination.Handle());
+		image.Download(host_copies, host_linear.buffer, host_linear.offset, host_linear.size);
+		const bool tiled = info.IsTiled();
+		auto guest_linear = tiled
+		    ? m_tiler.GetScratchBuffer(guest_size, host_linear.buffer)
+		    : TileManager::Result {destination.Handle(), destination_offset,
+		                           destination.Size() - destination_offset};
+		bool staged = false;
+		if (!tiled) {
+			EXIT_IF(guest_size > destination_size || guest_size > guest_linear.size);
+			if (!HasR8WordCapacity(guest_linear, guest_size)) {
+				auto scratch = m_tiler.GetScratchBuffer(guest_size, host_linear.buffer);
+				CopyR8Buffer(m_scheduler, destination.Handle(), destination_offset,
+				             scratch.buffer, scratch.offset, guest_size, true);
+				guest_linear = scratch;
+				staged = true;
+			}
+		}
+		ConvertR8Copies(m_tiler, host_linear, guest_linear, copies,
+		                TileManager::R8Direction::Demote);
+		if (tiled) {
+#if defined(ANYPS5_KYTY)
+			m_tiler.Tile(guest_linear.buffer, guest_linear.offset, guest_linear.size,
+			             destination, destination_offset, destination_size, info, levels);
+#else
+			m_tiler.Tile(guest_linear.buffer, guest_linear.offset, guest_linear.size,
+			             destination.Handle(), destination_offset, destination_size, info, levels);
+#endif
+		} else if (staged) {
+			CopyR8Buffer(m_scheduler, guest_linear.buffer, guest_linear.offset,
+			             destination.Handle(), destination_offset, guest_size, false);
+		}
+		return;
+	}
 	if (info.IsTiled()) {
 		const auto copies = info.BufferCopies(0, levels);
 #if defined(ANYPS5_KYTY)
@@ -4997,8 +5301,8 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 		return source_modified;
 	});
 	if (image.depth_id || !image.SafeToDownload() || !CanDownload(image) || !info.IsTiled() ||
-	    info.IsVolume() || info.IsDepth() || info.HasMetadata() || address < info.data.address ||
-	    source_modified) {
+	    info.IsVolume() || info.IsDepth() || info.HasMetadata() || IsPromotedR8(info) ||
+	    address < info.data.address || source_modified) {
 		return false;
 	}
 	const auto layers  = info.resources.layers;

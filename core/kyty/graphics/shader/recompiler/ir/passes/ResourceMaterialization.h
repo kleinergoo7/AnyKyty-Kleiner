@@ -15,6 +15,8 @@
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
+inline constexpr size_t StableSrtWords = 4096u;
+
 struct ResourceSpecialization {
 	struct Buffer {
 		uint32_t               packed_stride                   = 0;

@@ -741,7 +741,7 @@ static vk::Format SampledViewFormat(const GraphicContext& graphics, Prospero::Bu
 static vk::Format StorageViewFormat(const ShaderRecompiler::IR::ImageResource& resource,
                                     Prospero::BufferFormat format, vk::Format pixel_format) {
 	if (resource.atomic64) return vk::Format::eR64Uint;
-	if (resource.atomic && !ShaderRecompiler::IR::NarrowImageAtomic(resource)) return vk::Format::eR32Uint;
+	if (resource.atomic) return vk::Format::eR32Uint;
 	const auto raw_sint_format = ShaderRecompiler::IR::RawSignedStorageFormat(resource, format);
 	if (raw_sint_format != Prospero::BufferFormat::kInvalid) return VulkanFormat(raw_sint_format);
 	return SrgbUnormViewFormat(pixel_format);
@@ -959,7 +959,8 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 		image_layers = std::max(image_layers, 6u);
 	}
 	auto          view_base    = static_cast<uint32_t>(base_level);
-	auto pixel_format = surface_format.vk_format;
+	const bool    promoted_r8  = storage && ShaderRecompiler::IR::NarrowImageAtomic(resource);
+	auto pixel_format = promoted_r8 ? vk::Format::eR32Uint : surface_format.vk_format;
 	if (resource.depth_compare) {
 		if (const auto* depth_format = FindGuestDepthFormatPolicy(format)) {
 			pixel_format = depth_format->depth_attachment_format;
@@ -982,6 +983,13 @@ static TextureDescDerivation DeriveTextureDesc(const ShaderRecompiler::IR::Image
 	desc.info.tile_mode = tile;
 	if (meta_compress && tile != Prospero::TileMode::kDepth) {
 		desc.info.metadata.kind = ImageMetadataKind::Dcc;
+	}
+	if (promoted_r8 && (samples != 1 || (meta_compress && desc.info.metadata.kind != ImageMetadataKind::Dcc))) {
+		return unsupported(NullImageCause::UnsupportedElementFormat,
+		                   fmt::format("8-bit atomic storage needs a single-sample image without non-DCC metadata: "
+		                               "samples={} tile={} addr={:#018x}",
+		                               samples, static_cast<uint32_t>(tile), address),
+		                   pixel_format, view_format);
 	}
 	const bool element_layout = desc.info.HasElementLayout();
 	if (!element_layout || !desc.info.HasTiledLayout()) {

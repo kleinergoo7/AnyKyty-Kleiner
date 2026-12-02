@@ -45,7 +45,6 @@ struct DescriptorValueHash {
 	}
 };
 
-constexpr size_t StableSrtWords = 4096u;
 struct RecordBlocks {
 	size_t                mapping_offset = 0;
 	size_t                entries        = 0;
@@ -1539,12 +1538,20 @@ bool MaterializeImageTable(const ResourcePlan& program,
 			built[built_next++ % built.size()] = selected;
 		}
 		snapshot.image_tables.push_back(std::move(selected));
-		mapping_offsets.push_back(static_cast<uint32_t>(snapshot.flattened_srt.size()));
+		auto& flattened = snapshot.flattened_srt;
+		const auto offset = flattened.size();
+		mapping_offsets.push_back(static_cast<uint32_t>(offset));
 		const auto& mapping = snapshot.image_tables.back()->mapping;
-		snapshot.flattened_srt.insert(snapshot.flattened_srt.end(), mapping.begin(), mapping.end());
-		if (g_stable_indirect_layouts.load(std::memory_order_relaxed)) {
-			snapshot.flattened_srt.resize(
-			    mapping_offsets.back() + Common::AlignUp(mapping.size(), StableSrtWords), 0u);
+		const auto stored_words = g_stable_indirect_layouts.load(std::memory_order_relaxed)
+		                              ? Common::AlignUp(mapping.size(), StableSrtWords)
+		                              : mapping.size();
+		const auto end = offset + stored_words;
+		if (stored_words != mapping.size() && end > flattened.capacity()) {
+			flattened.reserve(std::max(end, offset * 2u));
+		}
+		flattened.insert(flattened.end(), mapping.begin(), mapping.end());
+		if (stored_words != mapping.size()) {
+			flattened.resize(end, 0u);
 		}
 		found = snapshot.image_tables.end() - 1;
 	}

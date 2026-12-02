@@ -4876,7 +4876,8 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
                                                             const DrawRenderState& state,
                                                             const DrawTargets&     targets,
                                                             bool                   allow_async,
-                                                            bool                   native_bindings, bool ready_only) {
+                                                            bool                   native_bindings, bool ready_only,
+                                                            MeshLayerWindow        layer_window) {
 	KYTY_FRAME_STAGE(PipelineLookup);
 	if (m_foreground_compile.Cancelled()) {
 		const auto* module = state.ps_active ? state.ps_input_info.stage.module : state.vertex_info[0].stage.module;
@@ -5053,6 +5054,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #endif
 	} else if (!mesh && static_params.topology == vk::PrimitiveTopology::ePatchList) {
 		static_params.patch_control_points = 3;
+	}
+	if (mesh && layer_window.count != 0u) {
+		static_params.mesh_layer_base  = layer_window.base;
+		static_params.mesh_layer_count = layer_window.count;
 	}
 
 	if (!mesh) {

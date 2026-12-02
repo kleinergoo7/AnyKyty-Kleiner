@@ -496,6 +496,100 @@ void CheckStoredFormatLayout() {
 	CheckStoredLayout(std::move(compiled.program).TakeCompiledInfo(), "buffer formats read at run time");
 }
 
+void CheckRetainedImageTableMappings(IR::ResourcePlan& plan, IR::SrtRuntime runtime, uint32_t entries) {
+	constexpr auto   measured_table = GuestRegion + GuestBytes;
+	constexpr size_t descriptor_words = Texture {}.size();
+	std::vector<uint32_t> backing(entries * descriptor_words);
+	for (uint32_t entry = 0; entry < entries; ++entry) {
+		const auto texture = MakeTexture(TextureA + (entry % 128u) * 256u, Format8888);
+		std::ranges::copy(texture, backing.begin() + entry * descriptor_words);
+	}
+
+	auto user = std::vector<uint32_t>(runtime.user_data.begin(), runtime.user_data.end());
+	user[4] = static_cast<uint32_t>(measured_table);
+	user[5] = static_cast<uint32_t>(measured_table >> 32u);
+	user[6] = static_cast<uint32_t>(backing.size() * sizeof(uint32_t));
+	auto& root = plan.info.images.front();
+	root.r128 = true;
+	plan.descriptor_sources[root.source].indirect_descriptor->table_mask = user[6] - 1u;
+	TestImageHeap heap;
+	runtime.image_heap = &heap;
+	runtime.user_data = user;
+	runtime.userdata = &backing;
+	runtime.read_specialization_memory = [](void* userdata, uint64_t address, std::span<uint32_t> words) {
+		const auto& table = *static_cast<const std::vector<uint32_t>*>(userdata);
+		if (address >= measured_table && (address - measured_table) % sizeof(uint32_t) == 0) {
+			const auto offset = (address - measured_table) / sizeof(uint32_t);
+			if (offset < table.size() && words.size() <= table.size() - offset) {
+				std::ranges::copy(std::span(table).subspan(offset, words.size()), words.begin());
+				return true;
+			}
+		}
+		return ReadMemory(nullptr, address, words);
+	};
+
+	for (const bool mutate_ignored_word: {false, true}) {
+		std::array<Materialized, 10> retained;
+		std::vector<const IR::ImageTableSnapshot*> captures;
+		size_t raw_bytes = 0;
+		size_t slot_bytes = 0;
+		size_t mapping_bytes = 0;
+		size_t flattened_mapping_bytes = 0;
+		size_t flattened_size_bytes = 0;
+		size_t flattened_capacity_bytes = 0;
+		for (size_t index = 0; index < retained.size(); ++index) {
+			backing[7] = mutate_ignored_word ? static_cast<uint32_t>(index + 1u) : 0u;
+			auto& [ok, snapshot, specialization] = retained[index];
+			ok = IR::MaterializeResources(plan, runtime, snapshot, specialization);
+			if (!ok || snapshot.image_tables.size() != 1u || specialization.images.empty()) {
+				Check(false, "independent materialization captures one large fixed image table");
+				return;
+			}
+			const auto* capture = snapshot.image_tables.front().get();
+			const auto& first = *retained.front().snapshot.image_tables.front();
+			Check(capture->raw.size() == backing.size() && capture->raw[7] == backing[7] &&
+			          capture->slots.size() == 129u && capture->slots == first.slots &&
+			          capture->mapping.size() == entries + 1u && capture->mapping == first.mapping,
+			      "retained captures preserve the table mapping and record the original descriptor words");
+
+			const auto shader_offset = specialization.images.front().table_mapping_offset;
+			const auto offset        = shader_offset != IR::RuntimeTableMapping ? shader_offset
+			                           : snapshot.graphics_image_banks.empty() ? IR::RuntimeTableMapping
+			                                                                   : snapshot.graphics_image_banks.front();
+			const auto flattened = std::span(snapshot.flattened_srt);
+			const auto words = capture->mapping.size();
+			const auto padded = (words + IR::StableSrtWords - 1u) / IR::StableSrtWords * IR::StableSrtWords;
+			Check(offset <= flattened.size() && padded <= flattened.size() - offset &&
+			          std::ranges::equal(flattened.subspan(offset, words), capture->mapping) &&
+			          std::ranges::all_of(flattened.subspan(offset + words, padded - words),
+			                              [](uint32_t word) { return word == 0u; }),
+			      "each flattened table preserves its mapping and zero padding at the shader's offset");
+			Check(padded > words && flattened.size() == offset + padded &&
+			          snapshot.flattened_srt.capacity() <= offset + padded,
+			      "a single padded image table retains no more than its prefix and padded mapping size");
+			if (std::ranges::find(captures, capture) == captures.end()) {
+				captures.push_back(capture);
+				raw_bytes += capture->raw.capacity() * sizeof(uint32_t);
+				slot_bytes += capture->slots.capacity() * sizeof(IR::DescriptorValue);
+				mapping_bytes += capture->mapping.capacity() * sizeof(uint32_t);
+			}
+			flattened_mapping_bytes += capture->mapping.size() * sizeof(uint32_t);
+			flattened_size_bytes += flattened.size_bytes();
+			flattened_capacity_bytes += snapshot.flattened_srt.capacity() * sizeof(uint32_t);
+			Check(captures.size() == (mutate_ignored_word ? index + 1u : 1u),
+			      "unchanged descriptors share a capture and distinct raw words retain separate captures");
+			if (index == 2u || index + 1u == retained.size()) {
+				std::printf("retained image tables: entries=%u snapshots=%zu ignored_word_changes=%u captures=%zu "
+				            "raw_bytes=%zu slot_bytes=%zu mapping_bytes=%zu flattened_mapping_bytes=%zu "
+				            "flattened_size_bytes=%zu flattened_capacity_bytes=%zu\n",
+				            entries, index + 1u, static_cast<unsigned>(mutate_ignored_word), captures.size(),
+				            raw_bytes, slot_bytes, mapping_bytes, flattened_mapping_bytes, flattened_size_bytes,
+				            flattened_capacity_bytes);
+			}
+		}
+	}
+}
+
 void TableOnHeap(bool on) {
 	auto fixture = Translate();
 	auto& plan = fixture.plan;
@@ -543,6 +637,12 @@ void TableOnHeap(bool on) {
 	TestImageHeap refusing;
 	CheckImageTableLifetime(plan, {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &refusing});
 	plan.stage = ShaderType::Compute;
+	const auto original_width = plan.info.images.front().r128;
+	const auto original_mask = indirect->table_mask;
+	CheckRetainedImageTableMappings(plan, runtime, 4096u);
+	CheckRetainedImageTableMappings(plan, runtime, 65536u);
+	plan.info.images.front().r128 = original_width;
+	indirect->table_mask = original_mask;
 }
 
 void CheckBufferBounds(const IR::ResourcePlan& plan, const Texture& texture, bool on) {
