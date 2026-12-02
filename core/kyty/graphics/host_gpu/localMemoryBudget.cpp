@@ -90,8 +90,8 @@ uint64_t LocalMemoryBudget::Target(uint64_t budget, uint64_t usage, uint64_t hea
 	const uint64_t total = board ? board->total : heap_size;
 	const uint64_t reserve = std::min<uint64_t>(1536ull << 20u, total / 8);
 	const uint64_t outside = board ? board->used - std::min(usage, board->used) : total - std::min(budget, total);
-	const uint64_t available = total - outside;
-	return std::min(budget, available - std::min(reserve, available));
+	const uint64_t available = std::min(budget, total - outside);
+	return available - std::min(reserve, available);
 }
 
 LocalMemorySample LocalMemoryBudget::Read(vk::PhysicalDevice device, vk::PhysicalDeviceMemoryBudgetPropertiesEXT* heaps) const {

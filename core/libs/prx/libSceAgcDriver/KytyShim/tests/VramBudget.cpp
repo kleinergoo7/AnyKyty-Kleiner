@@ -674,8 +674,9 @@ bool CheckLocalMemoryTarget() {
 	const auto target = [&](uint64_t used) {
 		return LocalMemoryBudget::Target(13 * GiB, 10 * GiB, size, BoardMemory {size, used});
 	};
-	return target(10 * GiB) == 13 * GiB && target(13 * GiB) == 11776 * MiB &&
-	       target(14 * GiB) == 10752 * MiB && target(9 * GiB) == 13 * GiB &&
+	return target(10 * GiB) == 11776 * MiB && target(13 * GiB) == 11776 * MiB &&
+	       target(14 * GiB) == 10752 * MiB && target(9 * GiB) == 11776 * MiB &&
+	       LocalMemoryBudget::Target(12277 * MiB, 9918 * MiB, size, BoardMemory {16376 * MiB, 13583 * MiB}) == 10741 * MiB &&
 	       LocalMemoryBudget::Target(13 * GiB, 0, size, BoardMemory {size, size}) == 0 &&
 	       LocalMemoryBudget::Target(13 * GiB, 10 * GiB, size, std::nullopt) == 11776 * MiB;
 }

@@ -960,6 +960,85 @@ const char* CheckStarvation(GraphicContext& graphics, uint64_t address) {
 	return nullptr;
 }
 
+const char* CheckLargeRequest(GraphicContext& graphics) {
+	constexpr uint64_t GiB     = GuestMirror::GiB;
+	constexpr uint64_t Large   = GuestMirror::ChunkBytes;
+	constexpr uint64_t Fixture = 962 * GiB;
+	struct Forget {
+		GraphicContext& graphics;
+		~Forget() { MirrorWindowsTestAccess::ForgetMemory(graphics); }
+	} forget {graphics};
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block = mirror->BlockSize();
+	const auto bytes = Large + 4 * block;
+	void*      guest = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
+		return "could not map the guest backing of the large request check";
+	}
+	struct Unmap {
+		uint64_t at;
+		uint64_t bytes;
+		~Unmap() { static_cast<void>(sceKernelMunmap(at, bytes)); }
+	} unmap {Fixture, bytes};
+	if (!renderer.MapMemory(Fixture, bytes)) return "could not register the windows of the large request check";
+	auto* words = reinterpret_cast<uint32_t*>(Fixture);
+	for (uint64_t index = 0; index < bytes / sizeof(uint32_t); index++) words[index] = Pattern(index);
+	const auto older    = Fixture;
+	const auto previous = Fixture + block;
+	const auto current  = Fixture + 2 * block;
+	const auto large    = Fixture + 4 * block;
+	const auto request  = [&](uint64_t at, uint64_t size) {
+        return buffers.ObtainRange(at, size, false, false).first->Handle() == mirror->Handle();
+	};
+	const auto fold = [&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		buffers.RunGarbageCollector();
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	};
+	const auto reads_back = [&](uint64_t at) {
+		AddressReader reader(graphics, scheduler, block);
+		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), block);
+		Finish(scheduler);
+		return ReadsPattern(reader.Words(block), (at - Fixture) / sizeof(uint32_t));
+	};
+
+	if (!request(older, block)) return "a block of the large request check did not use the mirror";
+	Finish(scheduler);
+	fold();
+	if (!request(previous, block)) return "a block of the frame before did not use the mirror";
+	Finish(scheduler);
+	fold();
+	if (!request(current, block)) return "a block of the current frame did not use the mirror";
+	Finish(scheduler);
+	if (!Bound(*mirror, older, block) || !Bound(*mirror, previous, block) || !Bound(*mirror, current, block)) {
+		return "a block of the large request check was not bound";
+	}
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB + Large + MirrorEviction::Margin - block);
+	if (!request(large, Large)) return "a large request did not use the mirror";
+	Finish(scheduler);
+	if (mirror->IsBound(older)) return "a large request over the target did not give back a clean block unused since the frame before";
+	if (!mirror->IsBound(previous)) return "a large request gave back a block used in the frame before";
+	if (!mirror->IsBound(current)) return "a large request gave back a block used in the current frame";
+	if (!Bound(*mirror, large, Large)) return "a large request was not bound after blocks were given back";
+	if (!reads_back(large) || !reads_back(large + Large - block)) return "a large request does not read its guest bytes";
+	if (!reads_back(current)) return "a block kept by a large request lost its contents";
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+	if (!request(older, block)) return "a block given back for a large request did not use the mirror again";
+	Finish(scheduler);
+	if (!Bound(*mirror, older, block) || !reads_back(older)) return "a block given back for a large request did not come back";
+	renderer.UnmapMemory(Fixture, bytes);
+	Finish(scheduler);
+	return nullptr;
+}
+
 const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 	RenderContext renderer(graphics);
 	CommandProcessor producer(renderer, 0);
@@ -2033,6 +2112,7 @@ extern "C" int RunKytyMirrorWindowsTest() {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckStarvation(graphics, address);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckLargeRequest(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDispatch(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDisabledRayTracingPreparation(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckRemap(graphics, address);
