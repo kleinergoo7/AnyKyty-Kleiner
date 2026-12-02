@@ -1013,6 +1013,12 @@ if(BUILD_TESTING)
         add_test(NAME kyty_startup_gate COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_startup_gate.py)
         set_tests_properties(kyty_startup_gate PROPERTIES TIMEOUT 30)
+        add_test(NAME kyty_precache_store COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_precache_store.py)
+        set_tests_properties(kyty_precache_store PROPERTIES TIMEOUT 60)
+        add_test(NAME kyty_precache_crash_gdb COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_precache_crash_gdb.py)
+        set_tests_properties(kyty_precache_crash_gdb PROPERTIES TIMEOUT 120)
         add_test(NAME kyty_stall_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_stall_report.py)
         set_tests_properties(kyty_stall_report PROPERTIES TIMEOUT 30)
