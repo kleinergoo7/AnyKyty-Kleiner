@@ -251,22 +251,17 @@ ImageHeap::Budget ImageHeap::PlanBudget(const GraphicContext& graphics, uint32_t
 	    .update_unused_while_pending                    = graphics.image_heap_descriptor_indexing &&
 	                                       features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE,
 	});
-	uint64_t local_budget = graphics.GetLocalMemoryUsage().target;
-	if (local_budget == 0u) {
-		const auto& memory = graphics.physical_device_memory_properties;
-		for (uint32_t heap = 0; heap < memory.memoryHeapCount; ++heap) {
-			if (memory.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
-				local_budget += memory.memoryHeaps[heap].size;
-			}
-		}
-	}
-	return PlanBudget(device_limit, local_budget, max_capacity);
+	return PlanBudget(device_limit, std::numeric_limits<uint64_t>::max(), max_capacity);
+}
+
+uint32_t ImageHeap::LayoutCapacity(const GraphicContext& graphics) {
+	return PlanBudget(graphics, Slots::HeapCapacity).effective_capacity;
 }
 
 ImageHeap::ImageHeap(RenderContext& context): m_context(context), m_check(SlotCheckRequested()) {
 	auto&          graphics = context.GetGraphics();
 	const uint32_t max_cap  = graphics.image_heap_capacity != 0u ? graphics.image_heap_capacity
-	                                                             : IR::ImageHeapCapacity;
+	                                                             : Slots::HeapCapacity;
 	m_budget = PlanBudget(graphics, max_cap);
 	EXIT_NOT_IMPLEMENTED(m_budget.effective_capacity < IR::MinImageHeapCapacity);
 
@@ -352,6 +347,10 @@ ImageHeap::ImageHeap(RenderContext& context): m_context(context), m_check(SlotCh
 	write.descriptorType  = vk::DescriptorType::eStorageBuffer;
 	write.pBufferInfo     = &reads;
 	graphics.device.updateDescriptorSets(1, &write, 0, nullptr);
+}
+
+vk::DescriptorSetLayout ImageHeap::CreateLayout(const GraphicContext& graphics) {
+	return CreateLayout(graphics.device, LayoutCapacity(graphics));
 }
 
 vk::DescriptorSetLayout ImageHeap::CreateLayout(vk::Device device, uint32_t capacity) {

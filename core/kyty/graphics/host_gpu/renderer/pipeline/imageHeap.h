@@ -53,9 +53,10 @@ public:
 	[[nodiscard]] static Budget   PlanBudget(uint32_t device_limit, uint64_t local_memory_budget,
 	                                         uint32_t max_capacity = ShaderRecompiler::IR::ImageHeapCapacity) noexcept;
 	[[nodiscard]] static Budget   PlanBudget(const GraphicContext& graphics,
-	                                         uint32_t max_capacity = ShaderRecompiler::IR::ImageHeapCapacity);
-	[[nodiscard]] static vk::DescriptorSetLayout CreateLayout(
-	    vk::Device device, uint32_t capacity = ShaderRecompiler::IR::ImageHeapCapacity);
+	                                         uint32_t max_capacity = ImageHeapSlots::HeapCapacity);
+	[[nodiscard]] static uint32_t LayoutCapacity(const GraphicContext& graphics);
+	[[nodiscard]] static vk::DescriptorSetLayout CreateLayout(const GraphicContext& graphics);
+	[[nodiscard]] static vk::DescriptorSetLayout CreateLayout(vk::Device device, uint32_t capacity);
 
 	[[nodiscard]] uint32_t         Capacity() const noexcept { return m_capacity; }
 	[[nodiscard]] const Budget&    GetBudget() const noexcept { return m_budget; }

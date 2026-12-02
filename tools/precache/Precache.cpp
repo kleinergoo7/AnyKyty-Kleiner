@@ -627,7 +627,7 @@ int main(int argc, char** argv) {
 	std::fprintf(stderr, "kyty_precache: GPU %s, store %s\n", properties.deviceName.data(), shader_store.string().c_str());
 	std::fprintf(stderr, "kyty_precache: manifest workers=%u compute driver limit=%u\n", workers, g_jobs_limit);
 	ShaderRecompiler::IR::SetComputeIndirectFloors(256, 8);
-	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
+	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
 	NoImageHeap heap;
 	bool drained = false;
 	bool completed = false;

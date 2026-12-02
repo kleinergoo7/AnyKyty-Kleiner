@@ -1577,7 +1577,7 @@ void CacheOnlyGraphicsLinksSkipAdmission(GraphicContext& graphics) {
 int Run(GraphicContext& graphics) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
 	const auto code = EmptyComputeShader();
-	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
+	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
 	g_create_shader_module = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = ObserveShaderModule;
 	g_gate.real = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
@@ -1665,7 +1665,7 @@ void CheckSigterm() {
 int RunSigterm(GraphicContext& graphics) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
 	const auto code = EmptyComputeShader();
-	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics.device);
+	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
 	g_gate.real = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = GatedCreateComputePipelines;
 	auto* heap   = new NoImageHeap;
