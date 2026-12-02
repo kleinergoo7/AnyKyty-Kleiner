@@ -4846,7 +4846,8 @@ void PipelineCache::CreateManifestStageLibrary(const AsyncPipelineJob& job, cons
 	bool        deferred = false;
 	(void)RunDroppable(state.dropped, false, hash, 0, fmt::format("library of stage {:016x}", hash), [&] {
 		const std::array<const ShaderModule*, 1> used {stage};
-		if (!resumed && !m_graphics.precache_rebuild_vulkan && !StartupStages(used) &&
+		const bool startup = stage != nullptr ? StartupStages(used) : m_use_order == nullptr;
+		if (!resumed && !m_graphics.precache_rebuild_vulkan && !startup &&
 		    m_libraries->StageOnDisk(job.key, job.stages, job.native)) return;
 		if (!resumed && !m_graphics.precache_rebuild_vulkan &&
 		    m_libraries->PrepareStage(job.key, job.stages, job.native, false)) return;
