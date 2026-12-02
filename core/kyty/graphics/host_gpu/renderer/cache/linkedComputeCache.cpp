@@ -56,34 +56,64 @@ bool MatchesLinkedModule(const LinkedComputeCacheEntry& entry, const ManifestMod
 
 }
 
-LinkedComputeCacheKey MakeLinkedComputeCacheKey(const GraphicContext& graphics, const ManifestModule& record,
-                                                const ShaderProgramKey& program,
-                                                const ShaderRecompiler::CompileOptions& options,
-                                                std::span<const uint32_t> caller, bool runtime_stride) {
-	const auto path = ShaderStorePath();
-	if (path.empty() || record.stage != ShaderType::Compute || record.function_code.empty() || caller.empty() ||
-	    ShaderRecompiler::MarkedProgram(program.hash)) return {};
-	const auto header = ComputeShaderStoreHeader(graphics);
-	if (header.empty()) return {};
+ShaderBvh DecodedShaderBvh(const ShaderRecompiler::Decoder::Program& decoded) noexcept {
+	bool bvh = false;
+	bool bvh8 = false;
+	for (const auto& inst: decoded.instructions) {
+		if (inst.opcode == ShaderRecompiler::Decoder::Opcode::IMAGE_BVH_INTERSECT_RAY) {
+			bvh = true;
+		} else if (inst.opcode == ShaderRecompiler::Decoder::Opcode::IMAGE_BVH8_INTERSECT_RAY) {
+			bvh8 = true;
+		}
+	}
+	return bvh ? ShaderBvh::Bvh4 : bvh8 ? ShaderBvh::Bvh8Only : ShaderBvh::None;
+}
+
+std::vector<uint8_t> EncodeLinkedComputeCacheKey(std::span<const uint8_t> header, const ManifestModule& record,
+                                                 const ShaderProgramKey& program,
+                                                 const ShaderRecompiler::CompileOptions& options,
+                                                 std::span<const uint32_t> caller, bool runtime_stride,
+                                                 ShaderBvh bvh, uint32_t max_per_stage_samplers,
+                                                 uint32_t max_descriptor_set_samplers, bool breadcrumbs_per_op) {
+	if (header.empty() || record.stage != ShaderType::Compute || record.function_code.empty() || caller.empty()) return {};
 	PipelineManifest exact;
 	exact.modules.push_back(record);
 	const auto recipe = SaveManifest(exact);
-	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
+	const uint32_t rt_mode = RayTracingModuleMode(bvh, program.stage, options.native_ray_tracing,
+	                                              options.rt_emulation, options.rt_oracle);
+	const bool bvh_breadcrumbs = bvh != ShaderBvh::None && breadcrumbs_per_op;
 	Writer key;
-	IoAll(key, LinkedFormat, header, recipe, program.static_state, program.guest_traversal, runtime_stride,
-	      options.wave_size, options.host_subgroup_size, options.user_data_base, options.native_ray_tracing,
-	      options.rt_emulation, options.rt_oracle, options.wave_lane_pairs, options.emit_debug_info,
+	IoAll(key, LinkedFormat, std::vector<uint8_t>(header.begin(), header.end()), recipe, program.static_state,
+	      program.guest_traversal, runtime_stride, options.wave_size, options.host_subgroup_size,
+	      options.user_data_base, bvh, rt_mode, options.wave_lane_pairs, options.emit_debug_info,
 	      options.runtime_buffer_descriptors, options.runtime_sampler_descriptors, options.generic_graphics,
-	      options.table_mode, options.plain_mip_stats_variant, GpuBreadcrumbs::PerOperation(),
-	      ShaderRecompiler::IR::SharesEmptyBuffers(), limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetSamplers,
+	      options.table_mode, options.plain_mip_stats_variant, bvh_breadcrumbs,
+	      ShaderRecompiler::IR::SharesEmptyBuffers(), max_per_stage_samplers, max_descriptor_set_samplers,
 	      static_cast<uint32_t>(caller.size()), static_cast<uint32_t>(options.back_code.size()),
 	      static_cast<uint32_t>(options.user_data.size()));
 	key.Raw(caller.data(), caller.size_bytes());
 	if (!options.back_code.empty()) key.Raw(options.back_code.data(), options.back_code.size_bytes());
 	if (!options.user_data.empty()) key.Raw(options.user_data.data(), options.user_data.size_bytes());
 	if (key.failure.Failed() || key.bytes.size() > MaxLinkedBytes) return {};
+	return std::move(key.bytes);
+}
+
+LinkedComputeCacheKey MakeLinkedComputeCacheKey(const GraphicContext& graphics, const ManifestModule& record,
+                                                const ShaderProgramKey& program,
+                                                const ShaderRecompiler::CompileOptions& options,
+                                                std::span<const uint32_t> caller, bool runtime_stride,
+                                                ShaderBvh bvh) {
+	const auto path = ShaderStorePath();
+	if (path.empty() || record.stage != ShaderType::Compute || record.function_code.empty() || caller.empty() ||
+	    ShaderRecompiler::MarkedProgram(program.hash)) return {};
+	const auto header = ComputeShaderStoreHeader(graphics);
+	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
+	auto bytes = EncodeLinkedComputeCacheKey(header, record, program, options, caller, runtime_stride, bvh,
+	                                         limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetSamplers,
+	                                         GpuBreadcrumbs::PerOperation());
+	if (bytes.empty()) return {};
 	return {path.parent_path() / (path.stem().native() + std::filesystem::path(".linked-v1").native()) /
-	            fmt::format("{:016x}.bin", Digest(key.bytes)), std::move(key.bytes)};
+	            fmt::format("{:016x}.bin", Digest(bytes)), std::move(bytes)};
 }
 
 std::optional<LinkedComputeCacheEntry> ReadLinkedComputeCache(const LinkedComputeCacheKey& cache,

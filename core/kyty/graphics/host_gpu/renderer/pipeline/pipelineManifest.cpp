@@ -4687,8 +4687,10 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		auto source = PrepareManifestShader(record, code, options, refusal);
 		if (!source) return;
 #if defined(ANYPS5_KYTY)
-		const auto linked_cache = source->linked ? MakeLinkedComputeCacheKey(m_graphics, record, key, options, code, runtime_stride)
-		                                         : LinkedComputeCacheKey {};
+		const auto linked_cache = source->linked
+		                              ? MakeLinkedComputeCacheKey(m_graphics, record, key, options, code, runtime_stride,
+		                                                          DecodedShaderBvh(source->linked->decoded))
+		                              : LinkedComputeCacheKey {};
 		if (auto stored = ReadLinkedComputeCache(linked_cache, record, key, options)) {
 			const std::array<const ShaderModule*, 1> stages {&stored->module};
 			if (SampledDescriptorBudgetFits(stages)) {
