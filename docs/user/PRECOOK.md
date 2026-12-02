@@ -27,7 +27,7 @@ This guide takes you from a converted title to a first launch with no compilatio
 |---|---|
 | System | Linux for the command line tools below. On Windows, `tools/precache/precook_gui.py` runs the same precook in a window, from a runtime folder whose `_PipelineCache` already holds the title's `<STEM>.code` and a manifest (step 5 explains that folder) |
 | GPU | The GPU and the driver version you will play on. Everything the precook writes for the driver is tied to the device, so a precook made on another GPU, or before a driver update, does not serve this one |
-| Time | Hours on a first run for a large title: the translation steps take about a quarter of an hour, then the GPU precook compiles the pipelines. One measured run of a title with about 16,000 shaders took 12 minutes for the small modules and 45 minutes for the large ones, with a driver cache that already held most of the work. A cold driver cache takes several times longer, because a single large compute shader can take the driver tens of seconds. A second run resumes and only does what is missing |
+| Time | Hours on a first run for a large title. The CPU steps take minutes: in one measurement the scan of a 580 GB data folder took 4 minutes, the graphics preparation 2 minutes, and the compute preparation 4 seconds for 40 programs. Then the GPU precook compiles the pipelines. One measured run of a title with about 16,000 shaders took 12 minutes for the small modules and 45 minutes for the large ones, with a driver cache that already held most of the work. A cold driver cache takes several times longer, because a single large compute shader can take the driver tens of seconds. A second run resumes and only does what is missing |
 | Disk | Plan for 50 GB for a title of that size, plus the same again while you work: the compute pipeline binaries were 46 GB, the translated shader store 2.7 GB, the shader code 0.1 GB. Keep 100 GB free before you start |
 | Memory | The precook runs several driver compilations at once, each of them large for big shaders. Give it a memory ceiling (`systemd-run --user --scope -p MemoryMax=…`) of at least 16 GB, and leave the rest of the machine alone while it runs |
 | Tools | A build of AnyKyty (see [BUILD.md](../dev/BUILD.md)), Python 3.11 or newer, `gdb` (it names the shader when the driver crashes), `libzstd` and `libxxhash` (the Python tools load them) |
@@ -104,7 +104,7 @@ python3 $ANYKYTY/tools/precache/precache --binary $BUILD/precache-tool/kyty_prec
 
 - `--auto-bindings` takes the relinked executable of the title and recovers the shader headers that are not stored next to their code.
 - `--graphics-bundle` is the title's effect bundle, when it has a readable one. It lets the graphics stages be prepared too. Leave it out for a title with no such bundle: the graphics stages are then built in game when first drawn.
-- The output folder must not exist. A scan of a large title takes about 15 minutes and reads the whole data folder, so give it a fast disk.
+- The output folder must not exist. A scan reads the whole data folder, so give it a fast disk (4 minutes on a fast SSD for a large title, up to a quarter of an hour on slower storage).
 
 The folder gets `shaders.code` (every shader binary found), `compute-recipes.txt` and, with the bundle, `graphics-code.kpm` and `graphics-effects.kpm`.
 

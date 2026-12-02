@@ -23,7 +23,7 @@ The goal is that a title started for the first time compiles nothing while it ru
 
 ```
  title files + executable
-        │  precache inventory        (CPU, ~15 min, reads every data file)
+        │  precache inventory        (CPU, minutes, reads every data file)
         ▼
  shaders.code  compute-recipes.txt  graphics-code.kpm  graphics-effects.kpm
         │  precache prepare            precache prepare-graphics     (CPU, no Vulkan)
@@ -169,7 +169,7 @@ What a good run needs, and why:
 - **One 4 GiB limit.** The driver's `.toc` stores 32-bit positions; past 4 GiB of `.bin` nothing is indexed. Move the folder aside before that, and keep the compute binaries (which have their own store) apart from it.
 - **Memory.** Several compilations of large modules run together; set a memory ceiling with a systemd scope and let `KYTY_PRECACHE_WORKERS` and `KYTY_PRECACHE_DRIVER_JOBS` (1 to 6) cap the work.
 
-Reference numbers, one title of about 16,000 shaders and 30,000 modules, one machine with 32 hardware threads, an NVIDIA GPU and a 40 GB memory ceiling: scan 15 minutes; 4,800 compute modules prepared on the CPU; graphics stage libraries 39,000 (11,700 pre-rasterization, 27,300 fragment); GPU precook 12 minutes for the modules of at most 50,000 SPIR-V words and 45 minutes for the larger ones, with 20,000 compute binaries (46 GB) already in the store; whole store 49 GB.
+Reference numbers, one title of about 16,000 shaders and 30,000 modules, one machine with 32 hardware threads, an NVIDIA GPU and a 40 GB memory ceiling: scan 4 to 15 minutes; 4,800 compute modules prepared on the CPU; graphics stage libraries 39,000 (11,700 pre-rasterization, 27,300 fragment); GPU precook 12 minutes for the modules of at most 50,000 SPIR-V words and 45 minutes for the larger ones, with 20,000 compute binaries (46 GB) already in the store; whole store 49 GB.
 
 ## Crashes and recovery
 
