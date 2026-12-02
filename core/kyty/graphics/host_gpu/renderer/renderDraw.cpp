@@ -2291,20 +2291,25 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		render_layers = 1u;
 	}
 	const uint32_t max_mesh_layers   = limits.maxMeshOutputLayers;
-	const bool     split_mesh_layers = mesh_exports_layer && render_layers > max_mesh_layers;
+	bool           split_mesh_layers = mesh_exports_layer && render_layers > max_mesh_layers;
 	if (split_mesh_layers) {
 		EXIT_IF(max_mesh_layers == 0u);
-		if (m_draw_targets->depth.image_id) {
-			EXIT("mesh layer windows require color-only layered rendering\n");
-		}
 		const auto& mesh_program = state.vertex_info[0].stage.module->info;
 		const bool  mesh_writes_memory =
 		    mesh_program.has_address_writes || mesh_program.info.uses_gds ||
 		    std::ranges::any_of(mesh_program.info.buffers, [](const auto& b) { return b.written; }) ||
 		    std::ranges::any_of(mesh_program.info.images, [](const auto& img) { return img.written; });
-		if (mesh_writes_memory) {
-			EXIT("mesh layer windows refuse mesh shaders that write memory (hash=0x%016" PRIx64 ")\n",
-			     mesh_program.shader_hash);
+		const char* whole = m_draw_targets->depth.image_id ? "it has a depth target"
+		                    : mesh_writes_memory          ? "its mesh shader writes memory"
+		                                                  : nullptr;
+		if (whole != nullptr) {
+			split_mesh_layers = false;
+			static std::atomic_bool logged = false;
+			if (!logged.exchange(true, std::memory_order_relaxed)) {
+				std::printf("mesh layer windows: a draw of %u layers above the host limit of %u runs whole, since %s "
+				            "(hash=0x%016" PRIx64 ")\n",
+				            render_layers, max_mesh_layers, whole, mesh_program.shader_hash);
+			}
 		}
 	}
 
