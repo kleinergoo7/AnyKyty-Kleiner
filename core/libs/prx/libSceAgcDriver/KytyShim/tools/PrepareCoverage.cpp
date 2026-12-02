@@ -433,6 +433,8 @@ struct Coverage {
 			++tally.misses[reason];
 			if (list) {
 				tally.lines.push_back(fmt::format("miss {:016x} {} {}", hash, reason, Text(wanted.module)));
+				for (const auto& candidate: keyed)
+					tally.lines.push_back(fmt::format("  prepared {:016x} {}", hash, Text(candidate.module)));
 			}
 		}
 		for (size_t i = 0; i < prepared.size(); ++i) {
