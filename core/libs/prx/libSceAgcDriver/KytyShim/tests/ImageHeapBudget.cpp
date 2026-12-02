@@ -94,12 +94,42 @@ struct ImageHeapBudgetTestAccess {
 	static const Buffer* ViewBuffer(const ImageHeap& heap, const ShaderRecompiler::IR::ImageHeapRequest& request) {
 		const auto memory = std::ranges::find_if(heap.m_memories, [&](const auto& item) { return item->base == request.base; });
 		if (memory == heap.m_memories.end()) return nullptr;
-		const auto expected = request.table ? ImageHeap::TableProfile(*request.root) : *request.root;
+		const auto expected =
+		    request.table ? ImageHeap::TableProfile(*request.root) : ShaderRecompiler::IR::ImageHeapResource(*request.root, 0u);
 		const auto view     = std::ranges::find_if((*memory)->views, [&](const auto& item) {
 			return item->shape.first == request.first && item->shape.step == request.step &&
 			       heap.m_profiles[item->shape.profile] == expected;
 		});
 		return view == (*memory)->views.end() ? nullptr : (*view)->buffer.get();
+	}
+	static void DirtyReads(ImageHeap& heap) {
+		if (heap.m_reads != nullptr) heap.m_reads->Fill(0u, heap.m_reads_bytes, 0xffffffffu);
+	}
+	static uint32_t ReadStamp(const ImageHeap& heap, uint32_t slot) { return heap.m_read_stamps.Stamp(slot); }
+	static void MarkRead(ImageHeap& heap, uint32_t slot) { heap.m_read_stamps.Mark(slot); }
+	static uint64_t UnseenKeys(const ImageHeap& heap) { return heap.m_unseen_keys; }
+	static size_t UnseenProfileCount(const ImageHeap& heap) { return heap.m_unseen_profiles.size(); }
+	static uint32_t UnseenSlot(const ImageHeap& heap, uint32_t profile) {
+		return profile < heap.m_unseen.size() ? heap.m_unseen[profile].index : 0u;
+	}
+	static bool HasBuckets(const ImageHeap& heap) { return heap.m_buckets != nullptr; }
+	static size_t PendingWrites(const ImageHeap& heap) { return heap.m_writes.size(); }
+	static const Buffer* NullSlotsBuffer(const ImageHeap& heap) { return heap.m_null_slots.get(); }
+	static void AdmitLate(ImageHeap& heap, const ImageHeapSlots::Miss& miss) { heap.AdmitLate(miss); }
+	static bool LateMiss(const ImageHeap& heap, uint64_t slots, uint64_t guest,
+	                     const ShaderRecompiler::IR::DescriptorValue& value, ImageHeapSlots::Miss& miss) {
+		for (const auto& memory: heap.m_memories) {
+			for (const auto& view: memory->views) {
+				if (view->buffer != nullptr && view->buffer->BufferDeviceAddress() == slots) {
+					std::copy_n(value.dwords.begin(), miss.words.size(), miss.words.begin());
+					miss.profile = view->shape.profile;
+					miss.shape   = view->shape.id;
+					miss.guest   = guest;
+					return true;
+				}
+			}
+		}
+		return false;
 	}
 };
 
@@ -586,6 +616,199 @@ void CheckForcedOomFallbackAndAdversarialSweep(GraphicContext& graphics, uint64_
 	Access::SetCapacityCap(graphics, 0u);
 }
 
+void CheckSentinelNullAndReadsInit(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	Access::ClearMemoryOverride(graphics);
+	Access::SetCapacityCap(graphics, 0u);
+
+	const auto make_unviewable = [](uint64_t addr, uint32_t salt) {
+		auto value = MakeTexture(addr, salt);
+		value.dwords[1] = (value.dwords[1] & ~(0x1ffu << 20u)) |
+		                  (static_cast<uint32_t>(Prospero::BufferFormat::k11_11_10UNorm) << 20u);
+		return value;
+	};
+
+	{
+		RenderContext    renderer(graphics);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& heap    = renderer.GetImageHeap();
+		auto& buffers = renderer.GetBufferCache();
+		renderer.MapMemory(address, bytes);
+
+		Access::DirtyReads(heap);
+		scheduler.Finish();
+
+		const auto valid = MakeTexture(address + 0x10000u, 1u);
+		const auto odd   = make_unviewable(address + 0x18000u, 2u);
+		Libs::LibKernel::Memory::WriteBacking(address, valid.dwords.data(), sizeof(valid.dwords));
+		Libs::LibKernel::Memory::WriteBacking(address + 32u, odd.dwords.data(), sizeof(odd.dwords));
+		buffers.InvalidateMemory(address, 64u);
+
+		IR::ImageResource root;
+		root.resource_class = IR::ImageResourceClass::Sampled;
+		root.read           = true;
+		root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		const std::array<uint32_t, 3> kinds {3u, 5u, 7u};
+		const IR::ImageHeapRequest    fixed_req {.base        = address,
+		                                         .size        = 64u,
+		                                         .step        = 32u,
+		                                         .count       = 2u,
+		                                         .root        = &root,
+		                                         .fixed_kinds = kinds};
+		IR::ImageHeapView             view;
+		heap.BeginDraw();
+		Check(heap.Acquire(fixed_req, view), "fixed view acquires table with unviewable texture on sentinel");
+		heap.Rebind(renderer.GetRenderExecutor());
+		const auto set_layout = graphics.device.createDescriptorSetLayout({});
+		const std::array layouts {set_layout.value, graphics.image_heap_layout};
+		const auto pipe_layout = graphics.device.createPipelineLayout(
+		    {.setLayoutCount = static_cast<uint32_t>(layouts.size()), .pSetLayouts = layouts.data()});
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+		scheduler.Finish();
+
+		uint32_t sentinel = 0u;
+		if (const auto* slot_buf = Access::ViewBuffer(heap, fixed_req)) {
+			Buffer readback(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, 64u);
+			readback.CopyFrom(scheduler.Current(), *slot_buf, 0, 0, 64u);
+			scheduler.Finish();
+			readback.Invalidate(0, 64u);
+			std::array<uint32_t, 16> slot_words {};
+			std::memcpy(slot_words.data(), readback.Mapped().data(), sizeof(slot_words));
+			sentinel = slot_words[8] & ((1u << IR::ImageHeapKindShift) - 1u);
+		}
+		Check(sentinel != 0u, "unviewable fixed-shape texture receives non-zero sentinel slot");
+		Check(Access::UnseenKeys(heap) == 1u && Access::UnseenProfileCount(heap) == 1u,
+		      "sentinel tracks one unseen key and one unseen profile");
+
+		ImageHeapSlots::Miss miss {};
+		Check(Access::LateMiss(heap, view.slots, address + 32u, odd, miss), "sentinel test locates fixed view");
+		const uint32_t profile = miss.profile;
+
+		heap.RunGarbageCollector();
+		scheduler.Finish();
+		heap.RunGarbageCollector();
+		scheduler.Finish();
+		Check(Access::ReadStamp(heap, sentinel) == 0u,
+		      "dirty reads buffer is cleared before Commit so unread sentinel is not stamped");
+		Check(Access::UnseenKeys(heap) == 1u && Access::UnseenProfileCount(heap) == 1u,
+		      "unread sentinel survives garbage collection when dirty reads buffer was cleared");
+		heap.BeginDraw();
+		Check(heap.Acquire(fixed_req, view), "fixed view stays eligible while sentinel has not been read");
+		heap.Rebind(renderer.GetRenderExecutor());
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+		scheduler.Finish();
+
+		Access::MarkRead(heap, sentinel);
+		heap.RunGarbageCollector();
+		scheduler.Finish();
+		heap.RunGarbageCollector();
+		scheduler.Finish();
+		Check(Access::UnseenKeys(heap) == 0u, "SeeUnviewable clears unseen key count");
+		Check(Access::UnseenProfileCount(heap) == 0u && Access::UnseenSlot(heap, profile) == 0u,
+		      "SeeUnviewable clears unseen profile map and sentinel slot");
+		Access::Reclaim(heap, scheduler.GetMasterSemaphore().KnownGpuTick());
+		Check(Access::InFreeList(heap, sentinel), "SeeUnviewable retires and frees the sentinel slot");
+
+		heap.BeginDraw();
+		Check(!heap.Acquire(fixed_req, view), "fixed shape refuses unviewable texture once sentinel is read");
+
+		scheduler.Finish();
+		graphics.device.destroyPipelineLayout(pipe_layout.value);
+		graphics.device.destroyDescriptorSetLayout(set_layout.value);
+		renderer.UnmapMemory(address, bytes);
+	}
+
+	{
+		RenderContext    renderer(graphics);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& heap = renderer.GetImageHeap();
+
+		Access::DirtyReads(heap);
+		scheduler.Finish();
+		heap.RunGarbageCollector();
+		scheduler.Finish();
+		heap.RunGarbageCollector();
+		scheduler.Finish();
+		Check(Access::ReadStamp(heap, 1u) == 0u && Access::ReadStamp(heap, 7u) == 0u,
+		      "dirty reads buffer is also cleared when RecordReads runs before any Commit");
+	}
+
+	{
+		RenderContext    renderer(graphics);
+		CommandProcessor processor(renderer, 0);
+		processor.Reset();
+		auto& scheduler = renderer.GetCommandScheduler();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		auto& heap    = renderer.GetImageHeap();
+		auto& buffers = renderer.GetBufferCache();
+		const auto set_layout = graphics.device.createDescriptorSetLayout({});
+		const std::array layouts {set_layout.value, graphics.image_heap_layout};
+		const auto pipe_layout = graphics.device.createPipelineLayout(
+		    {.setLayoutCount = static_cast<uint32_t>(layouts.size()), .pSetLayouts = layouts.data()});
+
+		heap.BeginDraw();
+		IR::ImageHeapView null_view;
+		Check(heap.NullSlots(null_view) && null_view.slot_count == 1u && null_view.slots != 0u,
+		      "NullSlots allocates a null slot view");
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+		scheduler.Finish();
+		const Buffer* null_buf = Access::NullSlotsBuffer(heap);
+		Check(null_buf != nullptr, "NullSlots creates backing buffer");
+		if (null_buf != nullptr) {
+			Buffer readback(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, 8u);
+			readback.CopyFrom(scheduler.Current(), *null_buf, 0, 0, 8u);
+			scheduler.Finish();
+			readback.Invalidate(0, 8u);
+			std::array<uint32_t, 2> words {1u, 1u};
+			std::memcpy(words.data(), readback.Mapped().data(), sizeof(words));
+			Check(words[0] == 0u && words[1] == 0u, "Commit clears NullSlots buffer to zero");
+		}
+		Check(!Access::HasBuckets(heap), "NullSlots-only Commit does not trigger PrepareGpu directory allocation");
+		Check(Access::PendingWrites(heap) == 0u, "Commit leaves zero pending descriptor writes");
+
+		renderer.MapMemory(address, bytes);
+		const auto valid = MakeTexture(address + 0x10000u, 1u);
+		const auto odd   = make_unviewable(address + 0x18000u, 2u);
+		Libs::LibKernel::Memory::WriteBacking(address, valid.dwords.data(), sizeof(valid.dwords));
+		buffers.InvalidateMemory(address, sizeof(valid.dwords));
+
+		IR::ImageResource root;
+		root.resource_class = IR::ImageResourceClass::Sampled;
+		root.read           = true;
+		root.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+		const std::array<uint32_t, 3> kinds {3u, 5u, 7u};
+		const IR::ImageHeapRequest    fixed_req {.base        = address,
+		                                         .size        = 32u,
+		                                         .step        = 32u,
+		                                         .count       = 1u,
+		                                         .root        = &root,
+		                                         .fixed_kinds = kinds};
+		IR::ImageHeapView             view;
+		heap.BeginDraw();
+		Check(heap.Acquire(fixed_req, view), "single-entry fixed view acquires before late miss");
+		heap.Rebind(renderer.GetRenderExecutor());
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+		scheduler.Finish();
+
+		ImageHeapSlots::Miss late_miss {};
+		Check(Access::LateMiss(heap, view.slots, address, odd, late_miss), "late miss locates single-entry fixed view");
+		Access::AdmitLate(heap, late_miss);
+		Check(Access::PendingWrites(heap) > 0u, "AdmitLate queues sentinel descriptor write before Commit");
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, pipe_layout.value);
+		scheduler.Finish();
+		Check(Access::PendingWrites(heap) == 0u, "Commit flushes pending descriptor writes queued by AdmitLate");
+
+		graphics.device.destroyPipelineLayout(pipe_layout.value);
+		graphics.device.destroyDescriptorSetLayout(set_layout.value);
+		renderer.UnmapMemory(address, bytes);
+	}
+}
+
 }
 
 extern "C" int RunKytyImageHeapBudgetTest() {
@@ -621,6 +844,7 @@ extern "C" int RunKytyImageHeapBudgetTest() {
 	CheckBudgetFallbackAndPressureEviction(device.graphics, address, Bytes);
 	CheckLifetimeSynchronizationAndOutOfOrder(device.graphics, address, Bytes);
 	CheckForcedOomFallbackAndAdversarialSweep(device.graphics, address, Bytes);
+	CheckSentinelNullAndReadsInit(device.graphics, address, Bytes);
 
 	(void)sceKernelMunmap(address, Bytes);
 

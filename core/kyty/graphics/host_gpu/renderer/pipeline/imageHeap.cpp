@@ -741,8 +741,20 @@ bool ImageHeap::Unseen(const Shape& shape, const Slots::KeyWordArray& words) {
 		unseen.index = index;
 		m_unseen_profiles.emplace(index, profile);
 	}
-	if (!m_directory.Insert(words, profile, unseen.index | shape.kind_keys.front() << Slots::KindShift, 0u)) return false;
-	unseen.keys.push_back(words);
+	const auto value = unseen.index | shape.kind_keys.front() << Slots::KindShift;
+	if (!m_directory.Insert(words, profile, value, 0u)) {
+		if (!m_dead.empty() || m_directory.Negative() != 0u) PurgeDirectory(true);
+		if (!m_directory.Insert(words, profile, value, 0u)) {
+			if (m_unseen[profile].keys.empty()) {
+				if (const auto index = std::exchange(m_unseen[profile].index, 0u); index != 0u) {
+					m_unseen_profiles.erase(index);
+					Release(index);
+				}
+			}
+			return false;
+		}
+	}
+	m_unseen[profile].keys.push_back(words);
 	++m_unseen_keys;
 	return true;
 }
@@ -756,8 +768,13 @@ void ImageHeap::SeeUnviewable(uint32_t profile) {
 	             "view: tables holding them take the exact path from now on\n",
 	             unseen.keys.size(), profile);
 	for (const auto& words: unseen.keys) (void)m_directory.Erase(words, profile);
+	m_unseen_keys -= unseen.keys.size();
 	unseen.keys.clear();
 	unseen.keys.shrink_to_fit();
+	if (const auto index = std::exchange(unseen.index, 0u); index != 0u) {
+		m_unseen_profiles.erase(index);
+		Release(index);
+	}
 	Invalidate(profile);
 }
 
@@ -1800,10 +1817,11 @@ void ImageHeap::RecordFills(CommandBuffer& buffer) {
 		view->full = false;
 		view->pending.clear();
 	}
-	if (m_jobs.empty() && m_cleared.empty() && !m_null_clear && !(m_check && !m_active.empty())) return;
+	if (std::exchange(m_reads_clear, false)) m_reads->Fill(0u, m_reads_bytes, 0u);
+	if (std::exchange(m_null_clear, false)) m_null_slots->Fill(0u, m_null_slots->Size(), 0u);
+	if (m_jobs.empty() && m_cleared.empty() && !(m_check && !m_active.empty())) return;
 	buffer.EndRendering();
 	PrepareGpu();
-	if (std::exchange(m_null_clear, false)) m_null_slots->Fill(0u, m_null_slots->Size(), 0u);
 	for (auto* view: m_cleared) view->buffer->Fill(0u, view->buffer->Size(), 0u);
 	FlushDirectory(buffer);
 	Dispatch(buffer);
@@ -2084,8 +2102,14 @@ void ImageHeap::PurgeDirectory(bool force) {
 	for (uint32_t profile = 0; profile < m_profiles.size(); ++profile) Invalidate(profile);
 	m_directory.Rebuild([](const Slots::Bucket& bucket) { return (bucket.flags & Slots::NegativeFlag) == 0u; },
 	                    [&](const Slots::Bucket& bucket) {
-		                    const auto index   = bucket.value & Slots::IndexMask;
-		                    auto&      element = m_elements[index];
+		                    const auto index = bucket.value & Slots::IndexMask;
+		                    if (const auto found = m_unseen_profiles.find(index);
+		                        found != m_unseen_profiles.end() && found->second == bucket.profile) {
+			                    m_unseen_keys -= std::erase(m_unseen[bucket.profile].keys, bucket.words);
+			                    Invalidate(bucket.profile);
+			                    return;
+		                    }
+		                    auto& element = m_elements[index];
 		                    std::erase(element.table_profiles, bucket.profile);
 		                    element.table  = !element.table_profiles.empty();
 		                    element.hashed = element.table;
@@ -2876,6 +2900,7 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		into += now - mark;
 		mark = now;
 	};
+	WriteDescriptors();
 	RecordFills(buffer);
 	lap(cost.fill_barriers);
 	cost.lists += m_active_lists.size();
@@ -3034,6 +3059,7 @@ void ImageHeap::RecordReads(uint32_t stamp) {
 	auto& scheduler = m_context.GetCommandScheduler();
 	auto& buffer    = scheduler.Current();
 	buffer.EndRendering();
+	if (std::exchange(m_reads_clear, false)) m_reads->Fill(0u, m_reads_bytes, 0u);
 	std::unique_ptr<Buffer> target;
 	if (m_free_readbacks.empty()) {
 		target = HostBuffer(m_context, m_reads_bytes);

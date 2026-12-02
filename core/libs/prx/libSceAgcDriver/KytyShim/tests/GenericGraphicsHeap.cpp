@@ -169,7 +169,7 @@ std::array<std::uint32_t, 8> texture(std::uint64_t address, std::uint32_t format
             TextureWidth - 1u, 0xfacu | (9u << 28u), 0u, 0u, 0u, 0u};
 }
 
-void makeCapture(const std::filesystem::path& path, std::uint32_t key, bool mixed, bool high) {
+void makeCapture(const std::filesystem::path& path, std::uint32_t key, bool mixed, bool high, bool null_entry = false) {
     using AgcDriver::FrameCallKind;
     auto memory = std::vector<std::byte>(GuestBytes);
     const auto commands = drawWords(key);
@@ -180,7 +180,10 @@ void makeCapture(const std::filesystem::path& path, std::uint32_t key, bool mixe
     write(memory, Depth, std::span<const std::uint32_t>(depth));
     std::vector<std::uint32_t> table;
     for (std::uint32_t entry = 0; entry < TableEntries; ++entry) {
-        auto descriptor = texture(Texels + entry * 0x100u, entry == 1u && key != 0u ? Format8888UInt : Format8888UNorm);
+        auto descriptor = null_entry && entry == 1u
+                              ? std::array<std::uint32_t, 8>{}
+                              : texture(Texels + entry * 0x100u,
+                                        entry == 1u && key != 0u ? Format8888UInt : Format8888UNorm);
         if (mixed && entry + 1u == TableEntries) descriptor[3] = 0xfacu | (ImageType3D << 28u);
         table.insert(table.end(), descriptor.begin(), descriptor.end());
         std::array<std::uint32_t, TextureWidth * 4u> texels{};
@@ -242,7 +245,8 @@ struct Replay {
 };
 
 Replay replay(const std::filesystem::path& tool, const std::filesystem::path& root, const char* scenario,
-              const char* phase, std::uint32_t key, bool wait_manifest, bool mixed = false, bool high = false) {
+              const char* phase, std::uint32_t key, bool wait_manifest, bool mixed = false, bool high = false,
+              bool null_entry = false) {
     const auto directory = root / scenario;
     const auto run = directory / phase;
     std::filesystem::create_directories(directory / "app0" / "sce_sys");
@@ -252,7 +256,7 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
         param << "{\"titleId\":\"GHEAP0001\",\"appVersion\":\"01.00\"}\n";
         if (!param) throw std::runtime_error("could not write synthetic title metadata");
     }
-    makeCapture(run / "capture", key, mixed, high);
+    makeCapture(run / "capture", key, mixed, high, null_entry);
     const auto log = run / "replay.log";
     const auto frames = run / "frames";
     const auto command = quote(tool) + " " + quote(run / "capture") + " --strict --no-synthesize --repeat 1 --cold-pipelines" +
@@ -329,6 +333,21 @@ int main(int argc, char** argv) {
                     served.log.find(PipelineLine) == std::string::npos,
                 "a new texture kind must be drawn by the generic heap form without building a stage or a pipeline",
                 served);
+
+        const auto null_control = replay(tool, root, "null-control", "run", 1, false, false, false, true);
+        require(null_control.completed && null_control.frame != seed.frame,
+                "the exact variant must draw a null descriptor entry differently from the float texture", null_control);
+
+        const auto null_served = replay(tool, root, "heap", "null", 1, true, false, false, true);
+        const auto null_first = null_served.log.find(FirstDraw);
+        require(null_served.completed && null_served.log.find("generic_refused") == std::string::npos,
+                "a null descriptor entry must not cause the generic graphics heap form to be refused", null_served);
+        require(null_served.frame == null_control.frame,
+                "the generic heap form must draw a null descriptor entry exactly as its exact variant does", null_served);
+        require(null_first != std::string::npos && null_served.log.find(BuildLine, null_first) == std::string::npos &&
+                    null_served.log.find(PipelineLine) == std::string::npos,
+                "a null descriptor entry must be drawn by the generic heap form without building a stage or a pipeline",
+                null_served);
 
         const auto mixed_seed = replay(tool, root, "mixed", "seed", 0, false, true, true);
         require(mixed_seed.completed &&
