@@ -740,18 +740,23 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		struct FenceTrace {
 			bool     on;
 			uint64_t address, size, fault, regular_tick, tick;
+			int      producer;
+			bool     gpu_ordered, label;
+			uint32_t opcode = GuestGpu::CurrentPacketOpcode();
 			int64_t  start = SteadyNs();
 			~FenceTrace() {
 				if (on) {
 					std::fputs(fmt::format("[kyty-cp-readback-fence] start_ns={} addr={:#x} size={} fault={} regular_tick={} "
-					                       "tick={} fence_ns={}\n",
-					                       start, address, size, fault, regular_tick, tick, SteadyNs() - start)
+					                       "tick={} opcode={:#x} producer={} gpu_ordered={} label={} fence_ns={}\n",
+					                       start, address, size, fault, regular_tick, tick, opcode, producer, gpu_ordered,
+					                       label, SteadyNs() - start)
 					               .c_str(),
 					           stderr);
 				}
 			}
 		} fence_trace {command_processor && m_trace_writers != nullptr, vaddr, publication_size,
-		               static_cast<uint64_t>(guest_fault), fence.regular_tick, fence.tick};
+		               static_cast<uint64_t>(guest_fault), fence.regular_tick, fence.tick, fence.producer,
+		               fence.gpu_ordered, fence.label};
 		auto& gpu = m_scheduler.Context().GetGpu();
 		if (fence.regular_tick != 0 || GuestGpu::IsGpuThread() ||
 		    (fence.tick >= m_scheduler.CurrentTick() && !gpu.PostReadbackCommand([this, tick = fence.tick] {

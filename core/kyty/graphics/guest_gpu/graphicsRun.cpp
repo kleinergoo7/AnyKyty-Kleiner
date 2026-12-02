@@ -4329,4 +4329,8 @@ bool GuestGpu::IsCommandProcessorThread() noexcept {
 	return g_cp_thread;
 }
 
+uint32_t GuestGpu::CurrentPacketOpcode() noexcept {
+	return g_current_execution != nullptr ? g_current_execution->m_current_opcode : UINT32_MAX;
+}
+
 }

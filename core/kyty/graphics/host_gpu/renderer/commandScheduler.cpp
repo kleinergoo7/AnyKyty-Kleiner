@@ -608,6 +608,9 @@ CommandScheduler::GuestWriteFence CommandScheduler::PendingGuestWrites(uint64_t 
 		fence.id = write.id;
 		fence.tick = std::max(fence.tick, write.tick);
 		if (!write.priority) fence.regular_tick = std::max(fence.regular_tick, write.tick);
+		fence.producer = static_cast<int>(write.producer);
+		fence.gpu_ordered = write.gpu_ordered;
+		fence.label = write.label.has_value();
 	}
 	return fence;
 }
