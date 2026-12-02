@@ -120,17 +120,9 @@ PipelineLibraries::PipelineLibraries(PipelineCache& cache): m_cache(cache), m_gr
 			++m_workers_active;
 		}
 	}
-	{
-		std::lock_guard lock(m_optimized_mutex);
-		for (uint32_t i = 0; i < OptimizedWorkers; i++) {
-			m_optimized_workers.emplace_back([this](const std::stop_token& stop) { OptimizedWorker(stop); });
-			++m_optimized_active;
-		}
-	}
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-gpl] graphics pipeline libraries on: {} library threads, {} background threads for the "
-	    "whole pipelines (KYTY_PIPELINE_LIBRARIES=0 to turn off)\n",
-	    LibraryWorkers, OptimizedWorkers));
+	    "[kyty-gpl] graphics pipeline libraries on: {} library threads (KYTY_PIPELINE_LIBRARIES=0 to turn off)\n",
+	    LibraryWorkers));
 }
 
 PipelineLibraries::~PipelineLibraries() {
@@ -773,6 +765,12 @@ void PipelineLibraries::QueueOptimized(const PipelineCache::Pipeline& linked, co
 		std::lock_guard lock(m_optimized_mutex);
 		if (m_optimized_stopping) {
 			return;
+		}
+		if (m_optimized_workers.empty()) {
+			for (uint32_t i = 0; i < OptimizedWorkers; i++) {
+				m_optimized_workers.emplace_back([this](const std::stop_token& stop) { OptimizedWorker(stop); });
+				++m_optimized_active;
+			}
 		}
 		m_optimized_jobs.push_back(
 		    {.key = key, .stages = stages, .native = linked.native_bindings, .layout = linked.pipeline_layout});

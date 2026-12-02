@@ -5429,7 +5429,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				}
 				const bool released = m_released_graphics.erase(key) != 0;
 				const bool claimed  = m_claimed_graphics.contains(key);
-				const bool cached   = released || (!claimed && !m_async_pending_graphics.contains(key) &&
+				const bool try_link = !released && !claimed && m_libraries != nullptr &&
+				                      !m_unlinkable_graphics.contains(key);
+				const bool cached   = released || (!try_link && !claimed && !m_async_pending_graphics.contains(key) &&
 				                                   !m_uncached_graphics.contains(key));
 				if (cached) {
 					ClaimPipeline(key);
@@ -5443,7 +5445,29 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 						return ready;
 					}
 				}
-				if (!claimed && m_libraries != nullptr && !m_unlinkable_graphics.contains(key) &&
+				if (try_link && m_libraries->Linkable(key, stages)) {
+					if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
+						return linked;
+					}
+				}
+				if (try_link) {
+					bool probe_whole = false;
+					{
+						std::scoped_lock async_lock(m_async_mutex);
+						if (!m_claimed_graphics.contains(key) && !m_async_pending_graphics.contains(key) &&
+						    !m_uncached_graphics.contains(key)) {
+							ClaimPipeline(key);
+							m_async_pending_graphics.insert(key);
+							probe_whole = true;
+						}
+					}
+					if (probe_whole) {
+						if (auto* ready = CachedReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash, false)) {
+							return ready;
+						}
+					}
+				}
+				if (released && !claimed && m_libraries != nullptr && !m_unlinkable_graphics.contains(key) &&
 				    m_libraries->Linkable(key, stages)) {
 					if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
 						return linked;
@@ -5473,6 +5497,14 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #if defined(ANYPS5_KYTY)
 				if (!probe_now && m_manifest_warm && !m_claimed_graphics.contains(key) &&
 				    !m_uncached_graphics.contains(key) && ManifestStartupLoading()) {
+					if (m_libraries != nullptr && !m_unlinkable_graphics.contains(key) && m_libraries->Linkable(key, stages)) {
+						lock.unlock();
+						if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
+							return linked;
+						}
+						lock.lock();
+						continue;
+					}
 					ClaimPipeline(key);
 					m_async_pending_graphics.insert(key);
 					lock.unlock();
@@ -5687,7 +5719,6 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 	}
 	const auto link_mode = link_cached ? PipelineLibraries::LinkMode::CacheOnly : PipelineLibraries::LinkMode::Ready;
 	if (linked && m_libraries->Link(pipeline, key, stages, link_mode)) {
-		if (!link_cached) m_libraries->QueueOptimized(pipeline, key, stages);
 		return true;
 	}
 	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
@@ -5722,7 +5753,6 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		}
 	}
 	if (m_libraries->Link(pipeline, key, stages)) {
-		m_libraries->QueueOptimized(pipeline, key, stages);
 		return true;
 	}
 	route = "whole-failed-link";
@@ -5797,7 +5827,6 @@ PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const Graphics
 		m_claimed_graphics.erase(key);
 		return nullptr;
 	}
-	m_libraries->QueueOptimized(created, key, stages);
 	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
 	m_last_graphics_key      = key;
 	m_last_graphics_pipeline = &ready;

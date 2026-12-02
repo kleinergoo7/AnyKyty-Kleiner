@@ -5023,7 +5023,9 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 	bool on_disk   = false;
 	bool admitted  = true;
 #if defined(ANYPS5_KYTY)
-	const bool libraries = m_libraries != nullptr && RecordedLibrariesWanted(stages);
+	const bool libraries          = m_libraries != nullptr && RecordedLibrariesWanted(stages);
+	bool       libraries_prepared = false;
+	bool       deferred_link      = false;
 #endif
 	size_t words = 0;
 	for (const auto* stage: stages) words += stage != nullptr ? stage->spirv_words : 0;
@@ -5041,6 +5043,20 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 			}
 			cache_hit = CreateGraphicsPipelineNow(pipeline, key, stages, GraphicsProbe::Whole);
 			if (cache_hit) return;
+			if (libraries && m_retention != PipelineRetention::ReleaseSaved &&
+			    m_libraries->PrepareRecorded(key, stages, false)) {
+				libraries_prepared = true;
+				if (!StartupStages(stages)) {
+					deferred_link = true;
+					return;
+				}
+				CreateGraphicsPipelineLayout(m_graphics, pipeline, key, stages);
+				if (m_libraries->Link(pipeline, key, stages, PipelineLibraries::LinkMode::Ready)) {
+					cache_hit = true;
+					return;
+				}
+				DestroyPreparedPipeline(pipeline);
+			}
 		}
 #endif
 		{
@@ -5060,6 +5076,24 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		             .wanted = [&state, key] { return state.graphics_promotion.Wanted(key); }});
 		return;
 	}
+#if defined(ANYPS5_KYTY)
+	if (deferred_link) {
+		if (!stored) StorePipeline(key);
+		{
+			std::scoped_lock lock(m_async_mutex);
+			m_claimed_graphics.erase(key);
+			m_async_pending_graphics.erase(key);
+		}
+		m_async_finished.notify_all();
+		{
+			std::scoped_lock lock(state.mutex);
+			state.graphics_promotion.End(key);
+			state.ResolvePipeline(manifest_index, true);
+			state.pipelines_known++;
+		}
+		return;
+	}
+#endif
 	{
 		std::scoped_lock lock(state.mutex);
 		state.graphics_promotion.End(key);
@@ -5129,7 +5163,7 @@ void PipelineCache::CreateManifestGraphicsPipeline(const GraphicsPipelineKey& ke
 		}
 	}
 #if defined(ANYPS5_KYTY)
-	if (libraries && created) PrepareManifestLibraries(key, stages, from_assets, stop, false);
+	if (libraries && created && !libraries_prepared) PrepareManifestLibraries(key, stages, from_assets, stop, false);
 #endif
 }
 
