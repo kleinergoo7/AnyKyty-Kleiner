@@ -980,6 +980,31 @@ if(NOT ANYPS5_KYTY_DLL)
     set_tests_properties(kyty_shim_mesh_lds_wgp_pad_draw PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             PASS_REGULAR_EXPRESSION "kyty_shim_mesh_lds_wgp_pad_draw: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/MeshOutputLayerWindows.cpp)
+    if(WIN32)
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/MeshOutputLayerWindows.cpp
+                TARGET_DIRECTORY libSceAgcDriver PROPERTIES
+                INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include"
+                COMPILE_OPTIONS "-fno-extern-tls-init")
+    else()
+        set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/MeshOutputLayerWindows.cpp
+                TARGET_DIRECTORY libSceAgcDriver PROPERTIES
+                INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include")
+    endif()
+    add_test_executable(kyty_shim_mesh_output_layer_windows_tests ${CMAKE_CURRENT_SOURCE_DIR}/MeshOutputLayerWindowsMain.cpp)
+    configure_host_test_executable(kyty_shim_mesh_output_layer_windows_tests)
+    target_link_libraries(kyty_shim_mesh_output_layer_windows_tests PRIVATE libSceAgcDriver libkernel libc)
+    add_test(NAME kyty_shim_mesh_output_layer_windows COMMAND kyty_shim_mesh_output_layer_windows_tests)
+    set_tests_properties(kyty_shim_mesh_output_layer_windows PROPERTIES TIMEOUT 20
+            PASS_REGULAR_EXPRESSION "kyty_shim_mesh_output_layer_windows: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_mesh_output_layer_windows_draw COMMAND kyty_shim_mesh_output_layer_windows_tests draw)
+    set_tests_properties(kyty_shim_mesh_output_layer_windows_draw PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            PASS_REGULAR_EXPRESSION "kyty_shim_mesh_output_layer_windows_draw: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+    add_test(NAME kyty_shim_mesh_output_layer_windows_draw_no_gpl COMMAND kyty_shim_mesh_output_layer_windows_tests draw)
+    set_tests_properties(kyty_shim_mesh_output_layer_windows_draw_no_gpl PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
+            ENVIRONMENT "KYTY_PIPELINE_LIBRARIES=0"
+            PASS_REGULAR_EXPRESSION "kyty_shim_mesh_output_layer_windows_draw: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/GplGeneratedModuleLifetime.cpp)
     if(WIN32)
         set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/GplGeneratedModuleLifetime.cpp
