@@ -841,6 +841,8 @@ public:
 	void SetAlphaToMaskEnable(bool value) { m_sh_regs.alpha_to_mask_enable = value; }
 
 private:
+	friend struct DrawContextKeyLayout;
+
 	float    m_line_width            = 1.0f;
 	uint32_t m_primitive_reset_index = 0xffffffffu;
 

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 #define XXH_STATIC_LINKING_ONLY
 #include <xxhash.h>
@@ -77,17 +78,40 @@ uint64_t DrawResourceKey(std::span<const ShaderStageRuntime* const> stages) {
 	return key != 0 ? key : 1;
 }
 
+namespace HW {
+
+struct DrawContextKeyLayout {
+	static_assert(std::is_standard_layout_v<Context>);
+	static constexpr size_t BlendColor   = offsetof(Context, m_blend_color);
+	static constexpr size_t Viewport     = offsetof(Context, m_screen_viewport);
+	static constexpr size_t ClipPlanes   = offsetof(Context, m_user_clip_planes);
+	static constexpr size_t StencilMask  = offsetof(Context, m_stencil_mask);
+	static constexpr size_t DepthClear   = offsetof(Context, m_depth_clear_value);
+	static constexpr size_t DepthMin     = offsetof(Context, m_depth_bounds_min);
+	static constexpr size_t DepthMax     = offsetof(Context, m_depth_bounds_max);
+	static constexpr size_t StencilClear = offsetof(Context, m_stencil_clear_value);
+	static constexpr size_t ModeControl  = offsetof(Context, m_mode_control);
+	static constexpr size_t PolyOffset   = offsetof(Context, m_poly_offset);
+
+	static_assert(BlendColor + sizeof(HW::BlendColor) <= Viewport);
+	static_assert(Viewport + sizeof(HW::ScreenViewport) <= ClipPlanes);
+	static_assert(ClipPlanes + sizeof(Context::m_user_clip_planes) <= StencilMask);
+	static_assert(StencilMask + sizeof(HW::StencilMask) <= DepthClear);
+	static_assert(DepthClear - (StencilMask + sizeof(HW::StencilMask)) < alignof(float));
+	static_assert(DepthClear + sizeof(float) == DepthMin);
+	static_assert(DepthMin + sizeof(float) == DepthMax);
+	static_assert(DepthMax + sizeof(float) == StencilClear);
+	static_assert(StencilClear + sizeof(uint8_t) <= ModeControl);
+	static_assert(ModeControl - (StencilClear + sizeof(uint8_t)) < alignof(HW::ModeControl));
+	static_assert(ModeControl + sizeof(HW::ModeControl) <= PolyOffset);
+	static_assert(PolyOffset + sizeof(HW::PolyOffset) <= sizeof(Context));
+};
+
+}
+
 uint64_t DrawContextKey(const HW::Context& context) {
+	using Layout       = HW::DrawContextKeyLayout;
 	const auto* base   = reinterpret_cast<const uint8_t*>(&context);
-	const auto  offset = [&](const void* field) -> size_t {
-		return static_cast<size_t>(static_cast<const uint8_t*>(field) - base);
-	};
-	const size_t off_blend_color  = offset(&context.GetBlendColor());
-	const size_t off_viewport     = offset(&context.GetScreenViewport());
-	const size_t off_clip_planes  = offset(&context.GetUserClipPlanes());
-	const size_t off_stencil_mask = offset(&context.GetStencilMask());
-	const size_t off_mode_control = offset(&context.GetModeControl());
-	const size_t off_poly_offset  = offset(&context.GetPolyOffset());
 
 	XXH3_state_t state;
 	XXH3_INITSTATE(&state);
@@ -97,16 +121,16 @@ uint64_t DrawContextKey(const HW::Context& context) {
 			XXH3_64bits_update(&state, base + begin, end - begin);
 		}
 	};
-	feed_range(0, off_blend_color);
-	feed_range(off_blend_color + sizeof(HW::BlendColor), off_viewport);
-	feed_range(off_viewport + sizeof(HW::ScreenViewport), off_clip_planes);
-	feed_range(off_clip_planes + sizeof(context.GetUserClipPlanes()), off_stencil_mask);
+	feed_range(0, Layout::BlendColor);
+	feed_range(Layout::BlendColor + sizeof(HW::BlendColor), Layout::Viewport);
+	feed_range(Layout::Viewport + sizeof(HW::ScreenViewport), Layout::ClipPlanes);
+	feed_range(Layout::ClipPlanes + sizeof(context.GetUserClipPlanes()), Layout::StencilMask);
 	const float   depth_clear   = context.GetDepthClearValue();
 	const uint8_t stencil_clear = context.GetStencilClearValue();
 	XXH3_64bits_update(&state, &depth_clear, sizeof(depth_clear));
 	XXH3_64bits_update(&state, &stencil_clear, sizeof(stencil_clear));
-	feed_range(off_mode_control, off_poly_offset);
-	feed_range(off_poly_offset + sizeof(HW::PolyOffset), sizeof(HW::Context));
+	feed_range(Layout::ModeControl, Layout::PolyOffset);
+	feed_range(Layout::PolyOffset + sizeof(HW::PolyOffset), sizeof(HW::Context));
 	return XXH3_64bits_digest(&state);
 }
 
