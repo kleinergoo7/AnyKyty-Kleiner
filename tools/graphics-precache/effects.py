@@ -16,7 +16,7 @@ D3D_FACTORS = {1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6, 8: 7, 9: 8, 10: 9, 11: 
                16: 15, 17: 16, 18: 17, 19: 18}
 D3D_OPS = {1: 0, 2: 1, 3: 4, 4: 2, 5: 3}
 DUAL_SOURCE = {16, 17, 18, 19}
-WIDE_EXPORTS = {1, 2, 3, 9}
+WIDE_EXPORTS = {1, 2, 3, 7, 9}
 POLYGON_MODES = {2: "Line"}
 DEFAULT_BLEND = dict(alpha_to_coverage=0, independent_blend=0,
                      targets=[dict(enable=0, source=2, destination=1, op=1, source_alpha=2, destination_alpha=1,

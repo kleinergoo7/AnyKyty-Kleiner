@@ -32,9 +32,8 @@ namespace Libs::Graphics {
 
 namespace {
 
-constexpr uint32_t LibraryWorkers   = 4;
-constexpr uint32_t OptimizedWorkers = 2;
-constexpr auto     AheadWindow      = std::chrono::seconds(5);
+constexpr uint32_t LibraryWorkers = 4;
+constexpr auto     AheadWindow    = std::chrono::seconds(5);
 
 void DestroyLibrary(vk::Device device, const BuiltGraphicsPipelineLibrary& library) {
 	MemoryTelemetry::Destroy(device, library.pipeline);
@@ -108,6 +107,7 @@ struct PipelineLibraries::Library {
 	bool                                  restoring    = false;
 	bool                                  kept         = false;
 	bool                                  linked       = false;
+	bool                                  was_released = false;
 	std::chrono::steady_clock::time_point built {};
 	BuiltGraphicsPipelineLibrary          result;
 };
@@ -120,24 +120,13 @@ PipelineLibraries::PipelineLibraries(PipelineCache& cache): m_cache(cache), m_gr
 			++m_workers_active;
 		}
 	}
-	{
-		std::lock_guard lock(m_optimized_mutex);
-		for (uint32_t i = 0; i < OptimizedWorkers; i++) {
-			m_optimized_workers.emplace_back([this](const std::stop_token& stop) { OptimizedWorker(stop); });
-			++m_optimized_active;
-		}
-	}
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-gpl] graphics pipeline libraries on: {} library threads, {} background threads for the "
-	    "whole pipelines (KYTY_PIPELINE_LIBRARIES=0 to turn off)\n",
-	    LibraryWorkers, OptimizedWorkers));
+	    "[kyty-gpl] graphics pipeline libraries on: {} library threads (KYTY_PIPELINE_LIBRARIES=0 to turn off)\n",
+	    LibraryWorkers));
 }
 
 PipelineLibraries::~PipelineLibraries() {
 	Stop();
-	for (const auto& optimized: m_optimized) {
-		MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
-	}
 	for (auto& part: m_parts) {
 		for (const auto& library: part | std::views::values) {
 			DestroyLibrary(m_graphics.device, library->result);
@@ -156,15 +145,6 @@ void PipelineLibraries::RequestStop() {
 		m_stopping = true;
 	}
 	m_available.notify_all();
-	{
-		std::lock_guard lock(m_optimized_mutex);
-		m_optimized_stopping = true;
-		m_optimized_jobs.clear();
-		for (auto& thread: m_optimized_workers) {
-			thread.request_stop();
-		}
-	}
-	m_optimized_available.notify_all();
 }
 
 bool PipelineLibraries::StopUntil(std::chrono::steady_clock::time_point deadline) {
@@ -175,12 +155,6 @@ bool PipelineLibraries::StopUntil(std::chrono::steady_clock::time_point deadline
 			return false;
 		}
 	}
-	{
-		std::unique_lock lock(m_optimized_mutex);
-		if (!m_optimized_done.wait_until(lock, deadline, [this] { return m_optimized_active == 0; })) {
-			return false;
-		}
-	}
 	Stop();
 	return true;
 }
@@ -188,7 +162,6 @@ bool PipelineLibraries::StopUntil(std::chrono::steady_clock::time_point deadline
 void PipelineLibraries::Stop() {
 	RequestStop();
 	m_workers.clear();
-	m_optimized_workers.clear();
 }
 
 bool PipelineLibraries::Eligible(const Stages& stages) {
@@ -235,16 +208,19 @@ std::shared_ptr<PipelineLibraries::Library> PipelineLibraries::Request(
 	const bool queued = (origin == Origin::Ahead || origin == Origin::Link) &&
 	                    (part == PipelineLibraryPart::PreRasterization || part == PipelineLibraryPart::FragmentShader);
 	std::unique_lock lock(m_mutex);
-	auto& slot = m_parts[static_cast<uint32_t>(part)][std::move(key)];
+	const auto       part_index = static_cast<uint32_t>(part);
+	const auto [entry, inserted] = m_parts[part_index].try_emplace(std::move(key));
+	auto& slot = entry->second;
 	if (slot == nullptr) {
-		slot           = std::make_shared<Library>();
-		slot->part     = part;
-		slot->key      = pipeline_key;
-		slot->stages   = stages;
-		slot->native   = native;
-		slot->layout   = layout;
-		slot->ahead    = ahead;
-		slot->recorded = origin == Origin::Recorded;
+		slot               = std::make_shared<Library>();
+		slot->part         = part;
+		slot->key          = pipeline_key;
+		slot->stages       = stages;
+		slot->native       = native;
+		slot->layout       = layout;
+		slot->ahead        = ahead;
+		slot->recorded     = origin == Origin::Recorded;
+		slot->was_released = m_released_parts[part_index].erase(entry->first) != 0;
 		if (ahead) {
 			m_ahead_requested.fetch_add(1, std::memory_order_relaxed);
 		}
@@ -372,6 +348,7 @@ bool PipelineLibraries::Build(const std::shared_ptr<Library>& library, BuildMode
 		library->result    = built;
 		library->built     = std::chrono::steady_clock::now();
 		library->state     = built.pipeline ? Library::State::Ready : Library::State::Failed;
+		if (built.pipeline) library->was_released = false;
 		library->restoring = false;
 	}
 	settle.settled = true;
@@ -504,11 +481,25 @@ bool PipelineLibraries::Link(PipelineCache::Pipeline& pipeline, const GraphicsPi
 		const bool fragment_ready          = ReadyFromCache(fragment_shader, !cache_only);
 		const bool pre_rasterization_ready = ReadyFromCache(pre_rasterization, !cache_only);
 		if (!fragment_ready || !pre_rasterization_ready) {
+			std::lock_guard lock(m_mutex);
+			if ((!fragment_ready && fragment_shader->was_released) ||
+			    (!pre_rasterization_ready && pre_rasterization->was_released)) {
+				m_link_failed_released.fetch_add(1, std::memory_order_relaxed);
+			}
 			return false;
 		}
 	}
-	if (cache_only && ((vertex_input != nullptr && !ReadyFromCache(vertex_input, false)) ||
-	                   !ReadyFromCache(fragment_output, false))) return false;
+	if (cache_only) {
+		const bool vertex_ready = vertex_input == nullptr || ReadyFromCache(vertex_input, false);
+		const bool output_ready = ReadyFromCache(fragment_output, false);
+		if (!vertex_ready || !output_ready) {
+			std::lock_guard lock(m_mutex);
+			if ((!vertex_ready && vertex_input->was_released) || (!output_ready && fragment_output->was_released)) {
+				m_link_failed_released.fetch_add(1, std::memory_order_relaxed);
+			}
+			return false;
+		}
+	}
 	const char* link_note = nullptr;
 	{
 		static constexpr const char* Notes[3][3] = {
@@ -591,7 +582,15 @@ bool PipelineLibraries::Linkable(const GraphicsPipelineKey& key, const Stages& s
 	const auto pre_rasterization       = request(PipelineLibraryPart::PreRasterization);
 	const bool fragment_ready          = ReadyFromCache(fragment_shader);
 	const bool pre_rasterization_ready = ReadyFromCache(pre_rasterization);
-	return fragment_ready && pre_rasterization_ready;
+	if (!fragment_ready || !pre_rasterization_ready) {
+		std::lock_guard lock(m_mutex);
+		if ((!fragment_ready && fragment_shader->was_released) ||
+		    (!pre_rasterization_ready && pre_rasterization->was_released)) {
+			m_link_failed_released.fetch_add(1, std::memory_order_relaxed);
+		}
+		return false;
+	}
+	return true;
 }
 
 bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, const std::string& key, bool compile) {
@@ -630,7 +629,8 @@ bool PipelineLibraries::BuildRecorded(const std::shared_ptr<Library>& library, c
 			return true;
 		}
 		released       = std::exchange(library->result, {});
-		library->state  = Library::State::Failed;
+		library->state = Library::State::Failed;
+		m_released_parts[static_cast<uint32_t>(library->part)].insert(key);
 		part.erase(found);
 	}
 	DestroyLibrary(m_graphics.device, released);
@@ -698,8 +698,8 @@ size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unus
 	std::vector<BuiltGraphicsPipelineLibrary> released;
 	{
 		std::lock_guard lock(m_mutex);
-		for (auto& part: m_parts) {
-			std::erase_if(part, [&](const auto& entry) {
+		for (size_t index = 0; index < m_parts.size(); ++index) {
+			std::erase_if(m_parts[index], [&](const auto& entry) {
 				const auto& library = entry.second;
 				if (library->state != Library::State::Ready || library->linked || library.use_count() != 1 ||
 				    now - library->built < unused) {
@@ -710,6 +710,7 @@ size_t PipelineLibraries::ReleaseUnused(std::chrono::steady_clock::duration unus
 				if (library->kept) {
 					m_recorded_kept--;
 				}
+				m_released_parts[index].insert(entry.first);
 				return true;
 			});
 		}
@@ -767,80 +768,10 @@ void PipelineLibraries::PrepareNow(const GraphicsPipelineKey& key, const Stages&
 	BuildIfQueued(pre_rasterization);
 }
 
-void PipelineLibraries::QueueOptimized(const PipelineCache::Pipeline& linked, const GraphicsPipelineKey& key,
-                                       const Stages& stages) {
-	{
-		std::lock_guard lock(m_optimized_mutex);
-		if (m_optimized_stopping) {
-			return;
-		}
-		m_optimized_jobs.push_back(
-		    {.key = key, .stages = stages, .native = linked.native_bindings, .layout = linked.pipeline_layout});
-	}
-	m_optimized_available.notify_one();
-}
-
-void PipelineLibraries::OptimizedWorker(const std::stop_token& stop) {
-	struct ActiveGuard {
-		PipelineLibraries& owner;
-		~ActiveGuard() {
-			{
-				std::lock_guard lock(owner.m_optimized_mutex);
-				--owner.m_optimized_active;
-			}
-			owner.m_optimized_done.notify_all();
-		}
-	};
-	const ActiveGuard active_guard {*this};
-	KYTY_PROFILER_THREAD("Thread_PipelineOptimized");
-	PlaceBackgroundCompileThread(true);
-	for (;;) {
-		OptimizedJob job;
-		{
-			std::unique_lock lock(m_optimized_mutex);
-			m_optimized_available.wait(lock, [&] { return m_optimized_stopping || !m_optimized_jobs.empty(); });
-			if (m_optimized_stopping) {
-				return;
-			}
-			job = m_optimized_jobs.front();
-			m_optimized_jobs.pop_front();
-		}
-		size_t words = 0;
-		for (const auto* stage: job.stages) {
-			if (stage != nullptr) words += stage->spirv_words;
-		}
-		const auto ticket = m_cache.AdmitOptimization(stop, words);
-		if (!ticket) return;
-		PipelineCache::Pipeline layout;
-		layout.native_bindings = job.native;
-		layout.pipeline_layout = job.layout;
-		vk::Pipeline handle    = nullptr;
-		const auto   started   = std::chrono::steady_clock::now();
-		const auto   result    = CreateGraphicsPipelineWhole(m_graphics, layout, job.key, job.stages, m_cache.m_driver_cache,
-		                                                     {}, handle);
-		if (result != vk::Result::eSuccess || !handle) {
-			continue;
-		}
-		m_optimized_ns.fetch_add(Elapsed(started), std::memory_order_relaxed);
-		m_optimized_built.fetch_add(1, std::memory_order_relaxed);
-		m_cache.NoteCreatedPipeline(started);
-		{
-			std::lock_guard lock(m_optimized_mutex);
-			m_optimized.push_back({.key = job.key, .native = job.native, .pipeline = handle});
-		}
-		m_optimized_ready.fetch_add(1, std::memory_order_release);
-	}
-}
-
 void PipelineLibraries::Tick() {
 	const auto last = std::chrono::steady_clock::time_point(
 	    std::chrono::steady_clock::duration(m_last_link.load(std::memory_order_relaxed)));
 	m_active.store(std::chrono::steady_clock::now() - last < AheadWindow, std::memory_order_relaxed);
-}
-
-std::vector<PipelineLibraries::Optimized> PipelineLibraries::TakeOptimized() {
-	std::lock_guard lock(m_optimized_mutex);
-	return std::exchange(m_optimized, {});
 }
 
 void PipelineLibraries::LogStats() {
@@ -853,11 +784,10 @@ void PipelineLibraries::LogStats() {
 		built[i]    = m_built[i].load(std::memory_order_relaxed);
 		build_ns[i] = m_build_ns[i].load(std::memory_order_relaxed);
 	}
-	const auto linked    = m_linked.load(std::memory_order_relaxed);
-	const auto optimized = m_optimized_built.load(std::memory_order_relaxed);
-	const auto load      = [](const std::atomic<uint64_t>& value) { return value.load(std::memory_order_relaxed); };
-	const auto cached    = load(m_recorded_cached[0]) + load(m_recorded_cached[1]);
-	size_t     kept      = 0;
+	const auto linked = m_linked.load(std::memory_order_relaxed);
+	const auto load   = [](const std::atomic<uint64_t>& value) { return value.load(std::memory_order_relaxed); };
+	const auto cached = load(m_recorded_cached[0]) + load(m_recorded_cached[1]);
+	size_t     kept   = 0;
 	{
 		std::lock_guard lock(m_mutex);
 		kept = m_recorded_kept;
@@ -868,24 +798,23 @@ void PipelineLibraries::LogStats() {
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-gpl] recorded libraries: fs {} pr {} from the driver cache ({:.1f} ms avg); compiled fs {} ({:.1f} ms "
 	    "avg) pr {} ({:.1f} ms avg); kept {} of {}; over the cap {}; linked later {}; from the driver cache at a "
-	    "draw {} ({:.1f} ms avg); released unlinked {}\n",
+	    "draw {} ({:.1f} ms avg); released unlinked {}; link failed after release {}\n",
 	    load(m_recorded_cached[0]), load(m_recorded_cached[1]), avg_ms(load(m_recorded_cache_ns), cached),
 	    load(m_recorded_compiled[0]), avg_ms(load(m_recorded_compile_ns[0]), load(m_recorded_compiled[0])),
 	    load(m_recorded_compiled[1]), avg_ms(load(m_recorded_compile_ns[1]), load(m_recorded_compiled[1])), kept,
 	    RecordedKept, load(m_recorded_over), load(m_recorded_used), load(m_from_cache),
-	    avg_ms(load(m_from_cache_ns), load(m_from_cache)), load(m_released)));
+	    avg_ms(load(m_from_cache_ns), load(m_from_cache)), load(m_released), load(m_link_failed_released)));
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-gpl] libraries built vi {} ({:.2f} ms avg) fo {} ({:.2f} ms avg) pr {} ({:.1f} ms avg) fs {} ({:.1f} ms "
 	    "avg); linked {} "
-	    "({:.3f} ms avg); waited {:.3f} s; ahead requested {} used {}; claimed {}; failed {}; whole in "
-	    "background {} ({:.1f} ms avg); built ahead {}; ahead covered by prepared pipeline {}\n",
+	    "({:.3f} ms avg); waited {:.3f} s; ahead requested {} used {}; claimed {}; failed {}; built ahead {}; ahead "
+	    "covered by prepared pipeline {}\n",
 	    built[0], avg_ms(build_ns[0], built[0]), built[3], avg_ms(build_ns[3], built[3]), built[1],
 	    avg_ms(build_ns[1], built[1]), built[2], avg_ms(build_ns[2], built[2]),
 	    linked, avg_ms(m_link_ns.load(std::memory_order_relaxed), linked),
 	    static_cast<double>(m_wait_ns.load(std::memory_order_relaxed)) / 1e9,
 	    m_ahead_requested.load(std::memory_order_relaxed), m_ahead_used.load(std::memory_order_relaxed),
-	    m_claimed.load(std::memory_order_relaxed), m_failed.load(std::memory_order_relaxed), optimized,
-	    avg_ms(m_optimized_ns.load(std::memory_order_relaxed), optimized),
+	    m_claimed.load(std::memory_order_relaxed), m_failed.load(std::memory_order_relaxed),
 	    m_built_ahead.load(std::memory_order_relaxed), m_ahead_covered.load(std::memory_order_relaxed)));
 	Log::WriteToConsoleAndLog(fmt::format("[kyty-gpl] defects: {}\n", GraphicsDefects::Summary()));
 }

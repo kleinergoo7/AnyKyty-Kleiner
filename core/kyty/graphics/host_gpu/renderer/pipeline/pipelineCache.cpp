@@ -90,7 +90,8 @@ constexpr auto SlowCreationSaveInterval = std::chrono::seconds {20};
 constexpr auto DriverCacheTimerPeriod   = std::chrono::milliseconds {250};
 constexpr auto WaitEasePeriod           = std::chrono::seconds {1};
 #if defined(ANYPS5_KYTY)
-constexpr size_t MaxQueuedRehydrates = 64;
+constexpr size_t MaxQueuedRehydrates    = 96;
+constexpr size_t PreRehydrateQueueLimit = 64;
 #endif
 
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
@@ -2059,7 +2060,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			    cached.specialization.buffers.size() > cached.resource_plan.info.buffers.size() &&
 			    ShaderRecompiler::IR::HasIndirectBuffers(cached.resource_plan)) {
 				const auto prepared = m_program_cache.find(WithRuntimeBuffers(entry->first));
-				if (prepared != m_program_cache.end() && !prepared->second.modules.empty())
+				if (prepared != m_program_cache.end() && !prepared->second.modules.empty() &&
+				    prepared->second.resource_plan.resource_tracking_complete)
 					return GetRuntimeBufferProgram(params, input_info, push_data_cursor, prefer_generic);
 			}
 		}
@@ -2360,7 +2362,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			}
 #if defined(ANYPS5_KYTY)
 			if (!m_graphics.precache_rebuild_vulkan) {
-				constexpr uint32_t RehydrateThreads = 6;
+				constexpr uint32_t RehydrateThreads = 4;
 				for (uint32_t i = 0; i < RehydrateThreads; i++) {
 					m_rehydrate_threads.emplace_back([this](const std::stop_token& stop) { RehydrateWorker(stop); });
 					++m_async_active;
@@ -2444,18 +2446,7 @@ PipelineCache::~PipelineCache() {
 	StopCompileWorkers();
 	LogSrtWalkers("at the end of the session");
 #if defined(ANYPS5_KYTY)
-	if (m_libraries != nullptr) {
-		for (const auto& optimized: m_libraries->TakeOptimized()) {
-			MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
-		}
-	}
 	LogDriverCompileSummary("session");
-	for (const auto& optimized: m_optimized_deferred) {
-		MemoryTelemetry::Destroy(m_graphics.device, optimized.pipeline);
-	}
-	for (const auto retired: m_retired_pipelines) {
-		MemoryTelemetry::Destroy(m_graphics.device, retired);
-	}
 #endif
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
@@ -4024,6 +4015,9 @@ bool PipelineCache::TakeQueuedAsyncPipeline(Matches&& matches, AsyncPipelineJob*
 #endif
 		const auto job = std::ranges::find_if(*jobs, matches);
 		if (job != jobs->end()) {
+#if defined(ANYPS5_KYTY)
+			if (job->pre_rehydrate && m_pre_rehydrate_in_flight != 0) --m_pre_rehydrate_in_flight;
+#endif
 			if (taken != nullptr) *taken = *job;
 			jobs->erase(job);
 			return true;
@@ -4123,6 +4117,9 @@ void PipelineCache::RequestStopAsyncPipelines() {
 		m_async_jobs.clear();
 		m_async_sibling_jobs.clear();
 #if defined(ANYPS5_KYTY)
+		for (const auto& job: m_rehydrate_jobs) {
+			if (job.pre_rehydrate && m_pre_rehydrate_in_flight != 0) --m_pre_rehydrate_in_flight;
+		}
 		m_rehydrate_jobs.clear();
 		for (auto& thread: m_rehydrate_threads) {
 			thread.request_stop();
@@ -4149,6 +4146,7 @@ void PipelineCache::StopAsyncPipelines() {
 	m_async_threads.clear();
 #if defined(ANYPS5_KYTY)
 	m_rehydrate_threads.clear();
+	LogPreRehydrateSummary(true);
 #endif
 }
 
@@ -4166,6 +4164,7 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 	};
 	const ActiveGuard active_guard {*this};
 	KYTY_PROFILER_THREAD("Thread_PipelineRehydrate");
+	PlaceBackgroundCompileThread(true);
 	for (;;) {
 		AsyncPipelineJob job;
 		{
@@ -4192,9 +4191,11 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				if (ready) {
 					m_async_ready_compute.try_emplace(job.module->id, pipeline);
 					m_cached_ready_compute.insert(job.module->id);
+					if (job.pre_rehydrate) ++m_pre_rehydrated_compute;
 				} else {
 					m_claimed_compute.erase(job.module->id);
 				}
+				if (job.pre_rehydrate && m_pre_rehydrate_in_flight != 0) --m_pre_rehydrate_in_flight;
 				m_async_pending_compute.erase(job.module->id);
 			}
 		} else {
@@ -4208,9 +4209,11 @@ void PipelineCache::RehydrateWorker(const std::stop_token& stop) {
 				if (ready) {
 					m_async_ready.try_emplace(job.key, pipeline);
 					m_cached_ready_graphics.insert(job.key);
+					if (job.pre_rehydrate) ++m_pre_rehydrated_graphics;
 				} else {
 					m_claimed_graphics.erase(job.key);
 				}
+				if (job.pre_rehydrate && m_pre_rehydrate_in_flight != 0) --m_pre_rehydrate_in_flight;
 				m_async_pending_graphics.erase(job.key);
 			}
 		}
@@ -4538,19 +4541,38 @@ void PipelineCache::RehydrateReleasedGraphicsAhead(uint64_t stage_module_id) {
 	}
 }
 
-size_t PipelineCache::QueueReleasedGraphicsRehydrates(uint64_t stage_module_id, size_t limit) {
+uint32_t PipelineCache::GraphicsUseRank(const std::array<const ShaderModule*, 4>& stages) const {
+	uint32_t rank = 0u;
+	bool     any  = false;
+	for (const auto* stage: stages) {
+		if (stage == nullptr) continue;
+		rank = std::max(rank, UseRank(stage->info.shader_hash));
+		any  = true;
+	}
+	return any ? rank : NoRank;
+}
+
+size_t PipelineCache::QueueReleasedGraphicsRehydrates(uint64_t stage_module_id, size_t limit, bool pre_rehydrate) {
 	const auto found = m_released_graphics_by_stage.find(stage_module_id);
 	if (found == m_released_graphics_by_stage.end()) return 0;
-	size_t queued = 0;
-	auto& entries = found->second;
+	size_t     queued      = 0;
+	const auto queue_limit = pre_rehydrate ? PreRehydrateQueueLimit : MaxQueuedRehydrates;
+	auto&      entries     = found->second;
+	if (pre_rehydrate && entries.size() > 1u) {
+		std::ranges::stable_sort(entries, [&](const ReleasedGraphicsEntry& a, const ReleasedGraphicsEntry& b) {
+			return GraphicsUseRank(a.stages) < GraphicsUseRank(b.stages);
+		});
+	}
 	std::erase_if(entries, [&](const ReleasedGraphicsEntry& entry) {
 		if (!m_released_graphics.contains(entry.key) || m_async_ready.contains(entry.key)) return true;
-		if (queued >= limit || m_rehydrate_jobs.size() >= MaxQueuedRehydrates ||
+		if (queued >= limit || m_rehydrate_jobs.size() >= queue_limit ||
 		    !m_async_pending_graphics.insert(entry.key).second) return false;
 		m_released_graphics.erase(entry.key);
 		ClaimPipeline(entry.key);
 		m_async_released_graphics.insert(entry.key);
-		m_rehydrate_jobs.push_back({.compute = false, .released = true, .key = entry.key, .stages = entry.stages});
+		m_rehydrate_jobs.push_back(
+		    {.compute = false, .released = true, .pre_rehydrate = pre_rehydrate, .key = entry.key, .stages = entry.stages});
+		if (pre_rehydrate) ++m_pre_rehydrate_in_flight;
 		++queued;
 		return true;
 	});
@@ -4558,73 +4580,142 @@ size_t PipelineCache::QueueReleasedGraphicsRehydrates(uint64_t stage_module_id, 
 	return queued;
 }
 
-void PipelineCache::PreRehydrateWarmPipelines(bool has_headroom) {
-	auto* const render = m_render.load(std::memory_order_acquire);
-	if (!has_headroom || m_rehydrate_threads.empty() || render == nullptr || render->FlipNumber() < 60u) {
-		return;
-	}
-	size_t queued = 0;
+void PipelineCache::LogPreRehydrateSummary(bool partial) {
+	uint64_t graphics_done = 0;
+	uint64_t compute_done  = 0;
+	uint64_t ram_before    = 0;
+	uint64_t rss_before    = 0;
+	size_t   remaining     = 0;
+	double   elapsed_s     = 0.0;
 	{
-		constexpr size_t MaxPreRehydrate = 12000u;
 		std::lock_guard lock(m_async_mutex);
-		if (m_async_stopping || m_pre_rehydrated >= MaxPreRehydrate ||
-		    m_rehydrate_jobs.size() >= MaxQueuedRehydrates ||
-		    (m_released_compute_modules.empty() && m_released_graphics_by_stage.empty())) {
+		if (!m_pre_rehydrate_started || m_pre_rehydrate_logged) return;
+		if (!partial && (!m_released_graphics_by_stage.empty() || !m_released_compute_modules.empty() ||
+		                 m_pre_rehydrate_in_flight != 0)) {
 			return;
 		}
-		std::vector<std::pair<uint32_t, const ShaderModule*>> ranked_compute;
-		if (!m_released_compute_modules.empty()) {
-			ranked_compute.reserve(m_released_compute_modules.size());
-			for (const auto& [id, mod]: m_released_compute_modules) {
-				if (mod != nullptr) {
-					ranked_compute.emplace_back(UseRank(mod->info.shader_hash), mod);
-				}
-			}
-			const size_t limit = std::min(MaxQueuedRehydrates - m_rehydrate_jobs.size(), ranked_compute.size());
-			std::partial_sort(ranked_compute.begin(), ranked_compute.begin() + static_cast<ptrdiff_t>(limit),
-			                  ranked_compute.end(),
-			                  [](const auto& a, const auto& b) { return a.first < b.first; });
-			for (size_t i = 0; i < limit && m_pre_rehydrated < MaxPreRehydrate; i++) {
-				const ShaderModule* mod = ranked_compute[i].second;
-				m_released_compute_modules.erase(mod->id);
-				if (m_released_compute.erase(mod->id) == 0 ||
-				    m_async_ready_compute.contains(mod->id) ||
-				    m_installed_compute_ready.contains(mod->id) ||
-				    !m_async_pending_compute.insert(mod->id).second) {
-					continue;
-				}
-				m_rehydrating_compute.insert(mod->id);
-				ClaimComputePipeline(mod->id);
-				m_rehydrate_jobs.push_back({.compute = true, .released = true, .module = mod});
-				queued++;
-				m_pre_rehydrated++;
+		m_pre_rehydrate_logged = true;
+		graphics_done          = m_pre_rehydrated_graphics;
+		compute_done           = m_pre_rehydrated_compute;
+		ram_before             = m_pre_rehydrate_ram_before;
+		rss_before             = m_pre_rehydrate_rss_before;
+		remaining              = m_released_compute_modules.size();
+		for (const auto& entries: m_released_graphics_by_stage | std::views::values) remaining += entries.size();
+		elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_pre_rehydrate_start).count();
+	}
+	const uint64_t ram_after = MemoryTelemetry::pipeline_ram.load(std::memory_order_relaxed);
+	const uint64_t rss_after = Common::ReadProcessMemory().rss.value_or(0);
+	PipelineCacheLog(
+	    "[kyty-startup] background_rehydrate graphics={} compute={} remaining={} elapsed_s={:.2f} "
+	    "pipeline_ram_before={} pipeline_ram_after={} rss_before={} rss_after={}",
+	    graphics_done, compute_done, remaining, elapsed_s, ram_before, ram_after, rss_before, rss_after);
+}
+
+void PipelineCache::PreRehydrateWarmPipelines(bool has_headroom) {
+	if (m_rehydrate_threads.empty() || m_retention == PipelineRetention::ReleaseSaved ||
+	    m_graphics.precache_rebuild_vulkan || !ManifestStartupIdle()) {
+		return;
+	}
+	uint64_t ram_snapshot = 0;
+	uint64_t rss_snapshot = 0;
+	{
+		bool need_snapshot = false;
+		{
+			std::lock_guard lock(m_async_mutex);
+			need_snapshot = has_headroom && !m_pre_rehydrate_started && !m_async_stopping &&
+			                (!m_released_graphics_by_stage.empty() || !m_released_compute_modules.empty());
+		}
+		if (need_snapshot) {
+			ram_snapshot = MemoryTelemetry::pipeline_ram.load(std::memory_order_relaxed);
+			rss_snapshot = Common::ReadProcessMemory().rss.value_or(0);
+		}
+	}
+	bool   check_log = false;
+	size_t queued    = 0;
+	{
+		std::lock_guard lock(m_async_mutex);
+		if (m_async_stopping) {
+			return;
+		}
+		for (auto it = m_released_graphics_by_stage.begin(); it != m_released_graphics_by_stage.end();) {
+			std::erase_if(it->second, [&](const ReleasedGraphicsEntry& entry) {
+				return !m_released_graphics.contains(entry.key) || m_async_ready.contains(entry.key);
+			});
+			if (it->second.empty()) {
+				it = m_released_graphics_by_stage.erase(it);
+			} else {
+				++it;
 			}
 		}
-		std::vector<std::pair<uint32_t, uint64_t>> ranked_anchors;
-		if (!m_released_graphics_by_stage.empty() && m_rehydrate_jobs.size() < MaxQueuedRehydrates &&
-		    m_pre_rehydrated < MaxPreRehydrate) {
-			ranked_anchors.reserve(m_released_graphics_by_stage.size());
+		std::erase_if(m_released_compute_modules, [&](const auto& entry) {
+			return entry.second == nullptr || !m_released_compute.contains(entry.first) ||
+			       m_async_ready_compute.contains(entry.first) || m_installed_compute_ready.contains(entry.first);
+		});
+		if (m_pre_rehydrate_started && !m_pre_rehydrate_logged && m_released_graphics_by_stage.empty() &&
+		    m_released_compute_modules.empty() && m_pre_rehydrate_in_flight == 0) {
+			check_log = true;
+		}
+		if (has_headroom && m_rehydrate_jobs.size() < PreRehydrateQueueLimit &&
+		    (!m_released_graphics_by_stage.empty() || !m_released_compute_modules.empty())) {
+			struct Candidate {
+				uint32_t            rank    = NoRank;
+				bool                compute = false;
+				uint64_t            id      = 0u;
+				const ShaderModule* module  = nullptr;
+			};
+			std::vector<Candidate> candidates;
+			candidates.reserve(m_released_graphics_by_stage.size() + m_released_compute_modules.size());
 			for (const auto& [anchor, entries]: m_released_graphics_by_stage) {
-				if (entries.empty()) {
-					continue;
+				uint32_t best = NoRank;
+				for (const auto& entry: entries) {
+					best = std::min(best, GraphicsUseRank(entry.stages));
 				}
-				const auto& stages = entries.front().stages;
-				const ShaderModule* anchor_mod = stages[3] != nullptr ? stages[3] : stages[0];
-				const uint32_t rank = anchor_mod != nullptr ? UseRank(anchor_mod->info.shader_hash) : NoRank;
-				ranked_anchors.emplace_back(rank, anchor);
+				candidates.push_back({.rank = best, .compute = false, .id = anchor});
 			}
-			std::sort(ranked_anchors.begin(), ranked_anchors.end(),
-			          [](const auto& a, const auto& b) { return a.first < b.first; });
-			for (const auto& [rank, anchor]: ranked_anchors) {
-				if (m_rehydrate_jobs.size() >= MaxQueuedRehydrates || m_pre_rehydrated >= MaxPreRehydrate) break;
-				const auto count = QueueReleasedGraphicsRehydrates(anchor, MaxPreRehydrate - m_pre_rehydrated);
-				queued += count;
-				m_pre_rehydrated += count;
+			for (const auto& [id, mod]: m_released_compute_modules) {
+				candidates.push_back(
+				    {.rank = UseRank(mod->info.shader_hash), .compute = true, .id = id, .module = mod});
+			}
+			const size_t limit = std::min(PreRehydrateQueueLimit - m_rehydrate_jobs.size(), candidates.size());
+			std::partial_sort(candidates.begin(), candidates.begin() + static_cast<ptrdiff_t>(limit), candidates.end(),
+			                  [](const Candidate& a, const Candidate& b) {
+				                  return a.rank != b.rank ? a.rank < b.rank : !a.compute && b.compute;
+			                  });
+			for (size_t i = 0; i < limit && m_rehydrate_jobs.size() < PreRehydrateQueueLimit; ++i) {
+				const auto& candidate = candidates[i];
+				if (candidate.compute) {
+					const ShaderModule* mod = candidate.module;
+					m_released_compute_modules.erase(mod->id);
+					if (m_released_compute.erase(mod->id) == 0 ||
+					    m_async_ready_compute.contains(mod->id) ||
+					    m_installed_compute_ready.contains(mod->id) ||
+					    !m_async_pending_compute.insert(mod->id).second) {
+						continue;
+					}
+					m_rehydrating_compute.insert(mod->id);
+					ClaimComputePipeline(mod->id);
+					m_rehydrate_jobs.push_back(
+					    {.compute = true, .released = true, .pre_rehydrate = true, .module = mod});
+					++m_pre_rehydrate_in_flight;
+					++queued;
+				} else {
+					queued += QueueReleasedGraphicsRehydrates(
+					    candidate.id, PreRehydrateQueueLimit - m_rehydrate_jobs.size(), true);
+				}
+			}
+			if (queued > 0 && !m_pre_rehydrate_started) {
+				m_pre_rehydrate_started    = true;
+				m_pre_rehydrate_start      = std::chrono::steady_clock::now();
+				m_pre_rehydrate_ram_before = ram_snapshot;
+				m_pre_rehydrate_rss_before = rss_snapshot;
 			}
 		}
 	}
 	if (queued > 0) {
 		m_rehydrate_available.notify_all();
+	}
+	if (check_log) {
+		LogPreRehydrateSummary(false);
 	}
 }
 #endif
@@ -5073,14 +5164,6 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const auto& ps_input_info = state.ps_input_info;
 	const auto& vs_input_info = vertex_info.front();
 	KYTY_PROFILER_BLOCK("PipelineCache::CreatePipeline(Gfx)", profiler::colors::DeepOrangeA200);
-#if defined(ANYPS5_KYTY)
-	if (m_libraries != nullptr &&
-	    (m_libraries->OptimizedReady() != m_optimized_seen ||
-	     (!m_optimized_deferred.empty() &&
-	      m_graphics_pipelines.size() + m_native_graphics_pipelines.size() != m_optimized_scanned))) {
-		ApplyOptimizedPipelines();
-	}
-#endif
 
 	const bool ps_active    = state.ps_active;
 	const bool tessellation = vertex_info.size() == 3;
@@ -5429,7 +5512,9 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 				}
 				const bool released = m_released_graphics.erase(key) != 0;
 				const bool claimed  = m_claimed_graphics.contains(key);
-				const bool cached   = released || (!claimed && !m_async_pending_graphics.contains(key) &&
+				const bool try_link = !released && !claimed && m_libraries != nullptr &&
+				                      !m_unlinkable_graphics.contains(key);
+				const bool cached   = released || (!try_link && !claimed && !m_async_pending_graphics.contains(key) &&
 				                                   !m_uncached_graphics.contains(key));
 				if (cached) {
 					ClaimPipeline(key);
@@ -5443,7 +5528,29 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 						return ready;
 					}
 				}
-				if (!claimed && m_libraries != nullptr && !m_unlinkable_graphics.contains(key) &&
+				if (try_link && m_libraries->Linkable(key, stages)) {
+					if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
+						return linked;
+					}
+				}
+				if (try_link) {
+					bool probe_whole = false;
+					{
+						std::scoped_lock async_lock(m_async_mutex);
+						if (!m_claimed_graphics.contains(key) && !m_async_pending_graphics.contains(key) &&
+						    !m_uncached_graphics.contains(key)) {
+							ClaimPipeline(key);
+							m_async_pending_graphics.insert(key);
+							probe_whole = true;
+						}
+					}
+					if (probe_whole) {
+						if (auto* ready = CachedReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash, false)) {
+							return ready;
+						}
+					}
+				}
+				if (released && !claimed && m_libraries != nullptr && !m_unlinkable_graphics.contains(key) &&
 				    m_libraries->Linkable(key, stages)) {
 					if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
 						return linked;
@@ -5473,6 +5580,14 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 #if defined(ANYPS5_KYTY)
 				if (!probe_now && m_manifest_warm && !m_claimed_graphics.contains(key) &&
 				    !m_uncached_graphics.contains(key) && ManifestStartupLoading()) {
+					if (m_libraries != nullptr && !m_unlinkable_graphics.contains(key) && m_libraries->Linkable(key, stages)) {
+						lock.unlock();
+						if (auto* linked = LinkReadyGraphicsPipeline(key, stages, command.GetShaders(), stall_hash)) {
+							return linked;
+						}
+						lock.lock();
+						continue;
+					}
 					ClaimPipeline(key);
 					m_async_pending_graphics.insert(key);
 					lock.unlock();
@@ -5687,7 +5802,6 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 	}
 	const auto link_mode = link_cached ? PipelineLibraries::LinkMode::CacheOnly : PipelineLibraries::LinkMode::Ready;
 	if (linked && m_libraries->Link(pipeline, key, stages, link_mode)) {
-		if (!link_cached) m_libraries->QueueOptimized(pipeline, key, stages);
 		return true;
 	}
 	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
@@ -5722,7 +5836,6 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		}
 	}
 	if (m_libraries->Link(pipeline, key, stages)) {
-		m_libraries->QueueOptimized(pipeline, key, stages);
 		return true;
 	}
 	route = "whole-failed-link";
@@ -5797,7 +5910,6 @@ PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const Graphics
 		m_claimed_graphics.erase(key);
 		return nullptr;
 	}
-	m_libraries->QueueOptimized(created, key, stages);
 	auto& ready              = m_graphics_pipelines.try_emplace(key, created).first->second;
 	m_last_graphics_key      = key;
 	m_last_graphics_pipeline = &ready;
@@ -5808,26 +5920,6 @@ PipelineCache::Pipeline* PipelineCache::LinkReadyGraphicsPipeline(const Graphics
 	const auto* route = PipelineRouteNote();
 	LogRuntimePipelineMiss("graphics", route == nullptr ? "linked" : route, GraphicsPipelineKeyHash {}(key), shader_hash);
 	return &ready;
-}
-
-void PipelineCache::ApplyOptimizedPipelines() {
-	if (const auto ready = m_libraries->OptimizedReady(); ready != m_optimized_seen) {
-		m_optimized_seen = ready;
-		for (auto& optimized: m_libraries->TakeOptimized()) {
-			m_optimized_deferred.push_back(optimized);
-		}
-	}
-	std::erase_if(m_optimized_deferred, [&](const OptimizedGraphicsPipeline& optimized) {
-		auto&      pipelines = optimized.native ? m_native_graphics_pipelines : m_graphics_pipelines;
-		const auto found     = pipelines.find(optimized.key);
-		if (found == pipelines.end()) {
-			return false;
-		}
-		m_retired_pipelines.push_back(found->second.pipeline);
-		found->second.pipeline = optimized.pipeline;
-		return true;
-	});
-	m_optimized_scanned = m_graphics_pipelines.size() + m_native_graphics_pipelines.size();
 }
 
 bool PipelineCache::PreparesGraphicsLibraries() const {
