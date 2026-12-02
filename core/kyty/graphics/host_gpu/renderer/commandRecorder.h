@@ -203,6 +203,7 @@ public:
 	void pipelineBarrier2(const vk::DependencyInfo* dependency) const {
 		pipelineBarrier2(*dependency);
 	}
+	[[nodiscard]] static uint64_t RecordedBarriers() noexcept;
 
 	void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
 		if (m_stream == nullptr) {

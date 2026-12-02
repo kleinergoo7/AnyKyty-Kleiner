@@ -1099,16 +1099,18 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	mixed_fixed.bounded = true;
 	auto unbounded_fixed    = fixed;
 	unbounded_fixed.base    = address + 0x800u;
-	IR::ImageHeapView exact_view, fixed_view, narrow_view, null_view, odd_view, mixed_view, unbounded_view;
+	IR::ImageHeapView exact_view, fixed_view, narrow_view, null_view, odd_view, odd_fixed_view, mixed_view, unbounded_view;
 	Check(heap.Acquire(discovered, exact_view), "the heap admits a table of a uint and a float texture");
 	Check(heap.Acquire(fixed, fixed_view), "the heap admits the same table with fixed kinds");
 	Check(!heap.Acquire(narrow, narrow_view), "a table with a kind outside the fixed list is refused");
 	Check(heap.Acquire(odd_discovered, odd_view), "a discovered shape reads a texture it cannot type as null");
-	Check(!heap.Acquire(odd_fixed, odd_view), "a fixed shape refuses a texture it cannot type");
+	Check(heap.Acquire(odd_fixed, odd_fixed_view),
+	      "a fixed shape admits a texture it cannot type on a sentinel slot while no shader reads it");
 	Check(heap.Acquire(mixed_fixed, mixed_view),
 	      "a fixed shape admits a bounded table holding a texture of another dimension, which every form of it reads as null");
-	Check(!heap.Acquire(unbounded_fixed, unbounded_view),
-	      "a fixed shape refuses a table that is not bounded when it holds a texture of another dimension");
+	Check(heap.Acquire(unbounded_fixed, unbounded_view),
+	      "a fixed shape admits a table that is not bounded when it holds a texture of another dimension, which no "
+	      "arm of it can read, as null");
 	Check(heap.NullSlots(null_view) && null_view.slot_count == 1u && null_view.slots != 0u,
 	      "the heap hands out an empty slot buffer");
 	Check(exact_view.kinds.size() == 2u && fixed_view.kinds.size() == kinds.size(),
@@ -1124,6 +1126,15 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	const auto mixed_table = SlotWords(scheduler, graphics, heap, mixed_view.slots, 16u);
 	Check(mixed_table.size() == 16u && mixed_table[0] != 0u && mixed_table[8] == 0u,
 	      "the fixed shape gives the texture of the root dimension a slot and the texture of another dimension none");
+	constexpr uint32_t Element         = (1u << IR::ImageHeapKindShift) - 1u;
+	const auto         odd_table       = SlotWords(scheduler, graphics, heap, odd_fixed_view.slots, 16u);
+	const auto         sentinel        = odd_table.size() == 16u ? odd_table[8] & Element : 0u;
+	Check(odd_table.size() == 16u && (odd_table[0] & Element) != 0u && sentinel != 0u &&
+	          sentinel != (odd_table[0] & Element),
+	      "the texture a fixed shape cannot type points at a sentinel slot of its own");
+	const auto unbounded_table = SlotWords(scheduler, graphics, heap, unbounded_view.slots, 16u);
+	Check(unbounded_table.size() == 16u && unbounded_table[0] != 0u && unbounded_table[8] == 0u,
+	      "the unbounded fixed shape also gives the texture of another dimension no slot");
 	std::vector<uint32_t> exact_words, fixed_words;
 	if (exact_table.size() == 16u && fixed_table.size() == 16u) {
 		exact_words = {exact_table[0], exact_table[8]};
@@ -1132,7 +1143,6 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	if (exact_words.size() != 2u || fixed_words.size() != 2u || null_words.size() != 2u) {
 		Check(false, "read back the slot buffers");
 	} else {
-		constexpr uint32_t Element = (1u << IR::ImageHeapKindShift) - 1u;
 		Check((exact_words[0] >> IR::ImageHeapKindShift) == 0u && (exact_words[1] >> IR::ImageHeapKindShift) == 1u,
 		      "a discovered shape numbers its arms in the order the table shows its kinds");
 		Check((fixed_words[0] >> IR::ImageHeapKindShift) == 1u && (fixed_words[1] >> IR::ImageHeapKindShift) == 0u,
@@ -1151,7 +1161,8 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	Access::AdmitLate(heap, exact_miss);
 	Check(!Access::Overflowed(heap, exact_view.slots), "a discovered view keeps a late texture of no kind as null");
 	Access::AdmitLate(heap, fixed_miss);
-	Check(Access::Overflowed(heap, fixed_view.slots), "a fixed view is refused when a texture of no kind arrives late");
+	Check(!Access::Overflowed(heap, fixed_view.slots),
+	      "a fixed view keeps a texture of no kind that arrives late on its sentinel while no shader reads it");
 	ImageHeapSlots::Miss dropped_miss {}, untyped_miss {};
 	Check(Access::LateMiss(heap, mixed_view.slots, address + 0x800u + 32u, volume, dropped_miss) &&
 	          Access::LateMiss(heap, mixed_view.slots, address + 0x800u + 32u, late, untyped_miss),
@@ -1162,8 +1173,21 @@ void CheckFixedArms(GraphicContext& graphics, uint64_t address, uint64_t bytes) 
 	Check(!Access::Overflowed(heap, mixed_view.slots),
 	      "a bounded fixed view keeps a texture of another dimension that arrives late as null, the first time and after");
 	Access::AdmitLate(heap, untyped_miss);
-	Check(Access::Overflowed(heap, mixed_view.slots),
-	      "a bounded fixed view is still refused when a texture of no kind arrives late");
+	Check(!Access::Overflowed(heap, mixed_view.slots),
+	      "a bounded fixed view keeps a texture of no kind that arrives late on its sentinel too");
+	ImageHeapSlots::Miss foreign_miss {};
+	Check(Access::LateMiss(heap, unbounded_view.slots, address + 0x800u + 32u, volume, foreign_miss),
+	      "the unbounded fixed view is found for a late miss");
+	Access::AdmitLate(heap, foreign_miss);
+	Check(!Access::Overflowed(heap, unbounded_view.slots),
+	      "an unbounded fixed view keeps a texture of another dimension that arrives late as null");
+	Access::MarkRead(heap, sentinel);
+	Access::Collect(heap, Clock::now());
+	Wait(scheduler);
+	Access::Collect(heap, Clock::now());
+	heap.BeginDraw();
+	Check(!heap.Acquire(odd_fixed, odd_fixed_view),
+	      "once a shader reads the sentinel, the fixed shape refuses the texture it cannot type");
 	scheduler.Finish();
 	renderer.UnmapMemory(address, bytes);
 	std::printf("%s: exact=%08x,%08x fixed=%08x,%08x\n", g_name, exact_words.empty() ? 0u : exact_words[0],

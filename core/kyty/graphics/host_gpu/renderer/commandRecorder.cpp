@@ -71,6 +71,16 @@ void CommandChunkQueue::Recycle(ChunkPtr chunk) {
 	(void)m_recycled.TryPush(chunk);
 }
 
+namespace {
+
+thread_local uint64_t t_recorded_barriers = 0;
+
+}
+
+uint64_t CommandRecorder::RecordedBarriers() noexcept {
+	return t_recorded_barriers;
+}
+
 void CommandRecorder::StampGpu(Common::FrameProfile::GpuOp op) const {
 	FrameGpuTimer::StampActive(*this, op);
 }
@@ -84,6 +94,7 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
 	const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
 	KYTY_FRAME_STAGE(Barriers);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
+	++t_recorded_barriers;
 	if (m_stream == nullptr) {
 		m_direct.pipelineBarrier(src_stages, dst_stages, dependency, memory_count, memory,
 		                         buffer_count, buffers, image_count, images);
@@ -108,6 +119,7 @@ void CommandRecorder::pipelineBarrier2(const vk::DependencyInfo& dependency) con
 	const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
 	KYTY_FRAME_STAGE(Barriers);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
+	++t_recorded_barriers;
 	if (m_stream == nullptr) {
 		m_direct.pipelineBarrier2(dependency);
 		return;
