@@ -1862,6 +1862,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					return module;
 				}
 #if defined(ANYPS5_KYTY)
+				if (module != nullptr && m_generic_unbound_logged.insert(params.hash).second) {
+					PipelineCacheLog("[kyty-gpl] generic unbound 0x{:016x}: {}", params.hash,
+					                 ShaderRecompiler::IR::TakeGenericGraphicsRefusal());
+				}
 				NoteGenericServe(module != nullptr ? GenericServe::Unbound : GenericServe::NoModule, params.hash);
 			} else {
 				NoteGenericServe(GenericServe::NoModule, params.hash);

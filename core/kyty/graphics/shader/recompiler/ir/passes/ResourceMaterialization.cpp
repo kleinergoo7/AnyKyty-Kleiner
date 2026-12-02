@@ -3352,6 +3352,17 @@ static bool LiveFormattedBindable(const ResourcePlan& plan, uint32_t index, uint
 static bool DirectBufferSlot(const ResourcePlan& program, uint32_t index,
                              const ResourceSpecialization::Buffer& buffer);
 
+thread_local std::string t_generic_graphics_refusal;
+
+static bool RefuseGenericGraphics(std::string reason) {
+	t_generic_graphics_refusal = std::move(reason);
+	return false;
+}
+
+std::string TakeGenericGraphicsRefusal() {
+	return std::exchange(t_generic_graphics_refusal, {});
+}
+
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
                          const ResourceSpecialization& live, const ResourceSpecialization& generic) {
 	const auto bank_root = [&](size_t root) {
@@ -3368,17 +3379,31 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 	    live.buffers.size() != generic.buffers.size() || snapshot.buffers.size() != generic.buffers.size() ||
 	    snapshot.images.size() != live.images.size() || snapshot.samplers.size() != live.samplers.size() ||
 	    plan.info.buffers.size() != live.buffers.size() ||
-	    plan.info.images.size() + selected_views != live.images.size()) return false;
+	    plan.info.images.size() + selected_views != live.images.size()) {
+		std::string roots;
+		for (size_t root = 0; root < plan.info.images.size(); ++root) {
+			const auto children = [&](const ResourceSpecialization& shape) {
+				return std::ranges::count_if(std::span(shape.images).subspan(std::min(plan.info.images.size(), shape.images.size())),
+				                             [&](const ResourceSpecialization::Image& view) { return view.indirect_root == root; });
+			};
+			const auto had = children(live), wanted = children(generic);
+			if (had != wanted) roots += fmt::format(" root {} has {} views for {}", root, had, wanted);
+		}
+		return RefuseGenericGraphics(fmt::format(
+		    "counts: images {} for {} ({} roots, {} selected views), samplers {} for {}{}, buffers {} for {}{}", live.images.size(),
+		    generic.images.size(), plan.info.images.size(), selected_views, live.samplers.size(), generic.samplers.size(),
+		    live.samplers == generic.samplers ? "" : " differ", live.buffers.size(), generic.buffers.size(), roots));
+	}
 	const auto banks = std::move(snapshot.graphics_image_banks);
 	snapshot.graphics_image_banks.assign(live.images.size(), 0);
 	for (size_t i = 0; i < live.images.size(); ++i) {
 		const auto root = i < plan.info.images.size() ? i : live.images[i].indirect_root;
-		if (root >= plan.info.images.size()) return false;
+		if (root >= plan.info.images.size()) return RefuseGenericGraphics(fmt::format("image {} has no root", i));
 		const auto& image = plan.info.images[root];
 		auto expected = generic.images[i];
 		if (bank_root(root)) {
 			if (i == root && i < banks.size()) snapshot.graphics_image_banks[i] = banks[i];
-			if (live.images[i] != expected) return false;
+			if (live.images[i] != expected) return RefuseGenericGraphics(fmt::format("bank image {} differs from its form", i));
 			continue;
 		}
 		if (expected.indirect_root == i && expected.indirect_search_iterations == 0u && !expected.heap) {
@@ -3388,21 +3413,34 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 			     live.images[i].numeric_class == Prospero::TextureNumericClass::Sint))
 				expected.numeric_class = live.images[i].numeric_class;
 		}
-		if (live.images[i] != expected) return false;
+		if (live.images[i] != expected)
+			return RefuseGenericGraphics(fmt::format("image {} of root {} differs from its form (class {}/{}, dimension {}/{}, "
+			                                         "mips {}/{}, conversion {}/{}, heap {}/{}, mapping {}/{}, keys {}/{})",
+			                                         i, root, static_cast<uint32_t>(live.images[i].numeric_class),
+			                                         static_cast<uint32_t>(expected.numeric_class),
+			                                         static_cast<uint32_t>(live.images[i].dimension),
+			                                         static_cast<uint32_t>(expected.dimension), live.images[i].mip_count,
+			                                         expected.mip_count, static_cast<uint32_t>(live.images[i].conversion_format),
+			                                         static_cast<uint32_t>(expected.conversion_format), live.images[i].heap,
+			                                         expected.heap, live.images[i].indirect_mapping_offset,
+			                                         expected.indirect_mapping_offset, live.images[i].indirect_search_iterations,
+			                                         expected.indirect_search_iterations));
 		if ((image.written || image.atomic) &&
 		    (NullImageDescriptor(snapshot.images[i]) || !ValidImageDescriptor(snapshot.images[i], image.r128)))
-			return false;
+			return RefuseGenericGraphics(fmt::format("written image {} has no valid descriptor", i));
 	}
 	for (uint32_t i = 0; i < live.buffers.size(); ++i) {
 		auto buffer = live.buffers[i];
 		const auto& resource = plan.info.buffers[i];
 		ShaderBufferResource descriptor;
-		if (!DecodeBufferDescriptor(snapshot.buffers[i], descriptor)) return false;
-		if ((resource.written || resource.atomic) && (!descriptor.Base48() || !descriptor.GetSize())) return false;
+		if (!DecodeBufferDescriptor(snapshot.buffers[i], descriptor))
+			return RefuseGenericGraphics(fmt::format("buffer {} descriptor", i));
+		if ((resource.written || resource.atomic) && (!descriptor.Base48() || !descriptor.GetSize()))
+			return RefuseGenericGraphics(fmt::format("written buffer {} is empty", i));
 		if ((generic.buffers[i].packed_stride & RuntimeBufferAddressing) != 0u) {
 			if (descriptor.AddTid() || buffer.indirect_root != BufferResource::NoIndirectBuffer ||
 			    (resource.formatted && !LiveFormattedBindable(plan, i, generic.buffers[i].packed_stride, descriptor)))
-				return false;
+				return RefuseGenericGraphics(fmt::format("buffer {} reached by address", i));
 			continue;
 		}
 		const bool empty_records = descriptor.NumRecords() == 0u;
@@ -3426,23 +3464,26 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 		}
 #endif
 		if (resource.formatted) {
-			if (((descriptor.Base48() | descriptor.GetSize()) & 3u) != 0u) return false;
+			if (((descriptor.Base48() | descriptor.GetSize()) & 3u) != 0u)
+				return RefuseGenericGraphics(fmt::format("formatted buffer {} alignment", i));
 			const auto components = FormattedReadComponents(plan, i);
 			if (components != 0u) {
 				const auto format = Format::GetFormatInfo(buffer.descriptor_format);
-				if (!empty_records && format.type == Format::ComponentType::Unknown) return false;
+				if (!empty_records && format.type == Format::ComponentType::Unknown)
+					return RefuseGenericGraphics(fmt::format("formatted buffer {} format", i));
 				if (format.type != Format::ComponentType::Unknown) {
 					for (uint32_t component = 0; component < 4u; ++component) {
 						if ((components & (1u << component)) != 0u &&
 						    Format::ResolveFormattedSource(format, GetDstSel(buffer.descriptor_swizzle, component)).kind ==
-						        Format::FormattedSourceKind::Invalid) return false;
+						        Format::FormattedSourceKind::Invalid)
+							return RefuseGenericGraphics(fmt::format("formatted buffer {} component {}", i, component));
 					}
 				}
 			}
 			buffer.descriptor_format = Prospero::BufferFormat::kInvalid;
 			buffer.descriptor_swizzle = DstSel(4, 5, 6, 7);
 		}
-		if (!(buffer == generic.buffers[i])) return false;
+		if (!(buffer == generic.buffers[i])) return RefuseGenericGraphics(fmt::format("buffer {} differs from its form", i));
 	}
 	snapshot.images.resize(generic.images.size(), {.dword_count = 8});
 	for (size_t i = live.images.size(); i < generic.images.size(); ++i) {
@@ -4827,8 +4868,10 @@ bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runt
 		snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
 		return true;
 	}
-	return MaterializeResourcesForViews(plan, runtime, snapshot, live, generic.images, nullptr, nullptr, &generic) &&
-	       BindGenericGraphics(plan, snapshot, live, generic);
+	t_generic_graphics_refusal.clear();
+	if (!MaterializeResourcesForViews(plan, runtime, snapshot, live, generic.images, nullptr, nullptr, &generic))
+		return RefuseGenericGraphics(t_generic_graphics_refusal.empty() ? "materialization" : t_generic_graphics_refusal);
+	return BindGenericGraphics(plan, snapshot, live, generic);
 }
 
 bool SpecializeDirectResources(const ResourcePlan& program, ResourceSnapshot& snapshot,

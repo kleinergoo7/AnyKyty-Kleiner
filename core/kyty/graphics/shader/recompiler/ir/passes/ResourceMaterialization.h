@@ -6,6 +6,7 @@
 #if defined(ANYPS5_KYTY)
 #include <functional>
 #include <optional>
+#include <string>
 #endif
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -95,6 +96,7 @@ bool MaterializeFallbackResources(const ResourcePlan& program, const SrtRuntime&
 bool GenericGraphicsShape(const ResourcePlan& plan, ResourceSpecialization& shape, const char** refusal = nullptr);
 bool MaterializeGenericGraphics(const ResourcePlan& plan, const SrtRuntime& runtime, ResourceSnapshot& snapshot,
                                 ResourceSpecialization& live, const ResourceSpecialization& generic);
+[[nodiscard]] std::string TakeGenericGraphicsRefusal();
 bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
                          const ResourceSpecialization& live, const ResourceSpecialization& generic);
 
