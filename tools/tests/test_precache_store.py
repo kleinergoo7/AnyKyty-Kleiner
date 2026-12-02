@@ -288,6 +288,19 @@ class StampStoreTest(unittest.TestCase):
         code, out, _ = run("--root", self.root, "prepare", session, "--stamp", STAMP)
         self.assertEqual(code, 0)
         self.assertIn("nothing precooked", out)
+        self.assertIn("compute-binaries is empty", out)
+
+    def test_prepare_for_a_new_stamp_counts_the_driver_binaries_it_reuses(self):
+        binaries = self.root / "compute-binaries"
+        binaries.mkdir()
+        for key in (1, 2):
+            (binaries / f"00000000000000d1-{key:016x}.bin").write_bytes(b"binary")
+        (binaries / "notes.txt").write_bytes(b"not a binary")
+        session = Path(self.folder.name) / "fresh" / "_PipelineCache"
+        code, out, _ = run("--root", self.root, "prepare", session, "--stamp", STAMP)
+        self.assertEqual(code, 0)
+        self.assertIn("nothing precooked", out)
+        self.assertIn("the 2 driver binaries of compute-binaries serve each pipeline whose input did not change", out)
 
     def test_prepare_refuses_a_linked_folder(self):
         target = Path(self.folder.name) / "elsewhere"
@@ -527,6 +540,79 @@ class DropTest(unittest.TestCase):
         run("--root", self.root, "drop", "a1", "--stamp", STAMP)
         self.assertEqual(len(self.records(shutil_copy)[1]), 2)
         self.assertEqual(len(self.records(self.store)[1]), 4)
+
+
+@unittest.skipIf(os.name == "nt", "the store tool needs flock")
+class SeedTest(unittest.TestCase):
+    BINARY = "00000000000000d1-0000000000000001.bin"
+    CACHE = Path("GLCache") / "a" / "b" / "TITLE00010.bin"
+
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.source = Path(self.folder.name) / "old"
+        self.root = Path(self.folder.name) / "new"
+        (self.source / "compute-binaries").mkdir(parents=True)
+        (self.source / "compute-binaries" / self.BINARY).write_bytes(b"driver binary")
+        (self.source / "compute-binaries" / "half.bin.1.tmp").write_bytes(b"partial")
+        cache = self.source / "nvcache" / self.CACHE
+        cache.parent.mkdir(parents=True)
+        cache.write_bytes(b"driver cache")
+
+    def seed(self):
+        return run("--root", self.root, "seed", "--from", self.source)
+
+    def test_seed_links_the_binaries_and_copies_the_driver_cache(self):
+        code, out, _ = self.seed()
+        self.assertEqual(code, 0, out)
+        self.assertIn("1 binaries linked", out)
+        self.assertIn("driver cache copied (1 files)", out)
+        source, target = self.source / "compute-binaries" / self.BINARY, self.root / "compute-binaries" / self.BINARY
+        self.assertEqual(os.stat(source).st_ino, os.stat(target).st_ino)
+        self.assertFalse((self.root / "compute-binaries" / "half.bin.1.tmp").exists())
+        cache = self.root / "nvcache" / self.CACHE
+        self.assertEqual(cache.read_bytes(), b"driver cache")
+        self.assertNotEqual(os.stat(cache).st_ino, os.stat(self.source / "nvcache" / self.CACHE).st_ino)
+
+    def test_a_second_seed_changes_nothing(self):
+        self.seed()
+        code, out, _ = self.seed()
+        self.assertEqual(code, 0, out)
+        self.assertIn("0 binaries linked, 0 copied, 1 already here", out)
+        self.assertIn("driver cache already the same", out)
+
+    def test_the_store_keeps_its_driver_binaries_when_a_precook_replaces_one(self):
+        self.seed()
+        target = self.root / "compute-binaries" / self.BINARY
+        replacement = target.with_name("replacement.tmp")
+        replacement.write_bytes(b"recompiled")
+        os.replace(replacement, target)
+        self.assertEqual((self.source / "compute-binaries" / self.BINARY).read_bytes(), b"driver binary")
+
+    def test_seed_refuses_a_store_with_another_driver_cache(self):
+        other = self.root / "nvcache" / self.CACHE
+        other.parent.mkdir(parents=True)
+        other.write_bytes(b"another driver cache")
+        code, _, _ = self.seed()
+        self.assertIn("already holds another driver cache", code)
+        self.assertFalse((self.root / "compute-binaries" / self.BINARY).exists())
+        self.assertEqual(other.read_bytes(), b"another driver cache")
+
+    def test_seed_fills_an_empty_driver_cache_folder(self):
+        (self.root / "nvcache" / "GLCache").mkdir(parents=True)
+        code, out, _ = self.seed()
+        self.assertEqual(code, 0, out)
+        self.assertEqual((self.root / "nvcache" / self.CACHE).read_bytes(), b"driver cache")
+
+    def test_seed_refuses_its_own_store(self):
+        code, _, _ = run("--root", self.source, "seed", "--from", self.source)
+        self.assertIn("the source is this store", code)
+
+    def test_seed_refuses_a_source_without_driver_results(self):
+        empty = Path(self.folder.name) / "empty"
+        empty.mkdir()
+        code, _, _ = run("--root", self.root, "seed", "--from", empty)
+        self.assertIn("no compute-binaries and no nvcache", code)
 
 
 @unittest.skipIf(os.name == "nt", "the store tool needs flock")

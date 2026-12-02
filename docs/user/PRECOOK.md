@@ -306,11 +306,21 @@ The store keeps everything that does not depend on the build, so the next precoo
 
 | What changed | Why |
 |---|---|
-| The stamp | The translator changed, so every translated shader is out of date. `$CS binary-dir --stamp <new>` points to an empty folder until you precook |
+| The stamp | The translator changed, so every module translates again. The driver's work is kept: `compute-binaries` files each pipeline and stage library under the driver's key of its whole description, shared by every stamp of the store, so only the pipelines whose SPIR-V or state really changed compile again (see below) |
 | The GPU or the driver version | The Vulkan cache, the compute binaries and the driver's disk cache are written for one device and one driver. A different device writes its own translated store beside the old one |
 | The title's version (`APP_VER`) | The stem changes and the store starts again |
 | A build that changes the pipeline layout | A change to the number of sampled-image slots (the capacity of the image heap) or to another part of the pipeline layout changes every pipeline key without changing the stamp. After such an update the audit in step 9 shows compilations. Precook again |
 | `DISPLAY` set differently, or another application name for the driver cache | The driver's cache is not found, so everything compiles again |
+
+**What a stamp change costs.** Keep one store per title and GPU, and precook every new stamp in it. Step 5 then translates every module again on the CPU, restores each unchanged pipeline from its driver binary, and compiles only the rest. `$CS prepare` says how many driver binaries the new stamp can reuse. Measured on a title of 26,000 modules, 4,900 compute pipelines and 15,400 stage libraries, on the same machine:
+
+| Precook | GPU step | Compiled | Reused |
+|---|---|---|---|
+| First stamp, empty store | 80 min | 20,018 | 0 |
+| New stamp after a translator refactor that changed 134 of 3,755 compute shaders | 12.4 min | 186 | 20,668 |
+| New stamp, no SPIR-V changed | 3.3 min | 0 | 20,854 |
+
+The time left is the translation and, when something changed, the longest of the new compilations. A new store starts empty and compiles everything. To start one from an earlier store of the same title and GPU, run `$CS seed --from <earlier store>` before step 5: it links the driver binaries (no extra disk space) and copies the driver cache they depend on. Run it while nothing uses either store, and start the title with the driver cache of the new store.
 
 After every update of AnyKyty, run step 9: the stamp check catches translator changes, the audit catches the rest.
 
@@ -344,7 +354,7 @@ To report a compilation in game, open an issue with:
 | Symptom | Cause and fix |
 |---|---|
 | `cache_store.py: no <title>_<version>.code found` | Give `--stem`, or run `init` before the first command that needs the shared store |
-| `$CS prepare` says `nothing precooked for this stamp` | Expected before the first precook. After one: the stamp changed, or `import-stamp` was not run (step 7) |
+| `$CS prepare` says `nothing precooked for this stamp` | Expected before the first precook and after a stamp change; the line then counts the driver binaries the stamp can reuse. If it says `compute-binaries is empty` for a title you precooked before, `--root` names another store: use the old one, or `seed --from` it. After a precook of this stamp: `import-stamp` was not run (step 7) |
 | The run ends with 124 each time | The time limit is too short, or work is still missing after the end. Read the last `Pipeline manifest:` line; run again to resume |
 | Exit code 12 | The GPU or the driver differs from the one the `SIGNATURE` came from. Precook on the machine that plays, or drop `--expected-device` |
 | `records left out` in the log | A manifest line was rejected. The run stops; check the manifest in the work folder |
