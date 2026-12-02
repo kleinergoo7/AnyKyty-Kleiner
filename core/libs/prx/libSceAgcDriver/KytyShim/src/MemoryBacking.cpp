@@ -1617,8 +1617,12 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, Common::VirtualMemory
 	const auto host_first = vaddr & ~uint64_t {0xfff};
 	const auto host_end = (vaddr + size + 0xfff) & ~uint64_t {0xfff};
 	for (auto start = host_first; start < host_end;) {
+		const bool mapped = mapped_pages.Load(start >> PageBits) != 0;
 		auto stop = std::min(host_end, (start | PageMask) + 1u);
-		if (mapped_pages.Load(start >> PageBits) != 0) {
+		while (stop < host_end && (mapped_pages.Load(stop >> PageBits) != 0) == mapped) {
+			stop = std::min(host_end, stop + PageSize);
+		}
+		if (mapped) {
 			DWORD previous = 0;
 			if (VirtualProtect(reinterpret_cast<void*>(static_cast<std::uintptr_t>(start)), stop - start, host_protection, &previous) == 0) {
 				for (auto cursor = start; cursor < stop;) {

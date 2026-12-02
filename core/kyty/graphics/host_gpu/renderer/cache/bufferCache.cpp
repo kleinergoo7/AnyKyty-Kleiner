@@ -586,8 +586,7 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 		NoteGpuModifiedChange(first, last - first, false);
 	}
 	ForgetColorMetadataChecks(first, last - first);
-	UnmarkGpuModified(first, last - first);
-	m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+	HandOverGpuToCpu(vaddr, size, first, last);
 }
 
 void BufferCache::InvalidateUnlessGpuModified(uint64_t vaddr, uint64_t size) noexcept {
@@ -746,9 +745,12 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		}
 		if (DownloadMemory<false>(vaddr, read_size, trace) ||
 		    !m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
-			UnmarkGpuModified(vaddr, read_size);
-		}
-		if (is_write) {
+			if (is_write) {
+				HandOverGpuToCpu(vaddr, size, pages_begin, pages_end);
+			} else {
+				UnmarkGpuModified(vaddr, read_size);
+			}
+		} else if (is_write) {
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 		}
 	}, false);
@@ -1658,9 +1660,10 @@ void BufferCache::ReleaseReadback(uint64_t vaddr, uint64_t size, uint64_t pages_
 	    m_gpu_modified_ranges.Intersects(pages_begin, pages_end - pages_begin)) {
 		return;
 	}
-	UnmarkGpuModified(pages_begin, pages_end - pages_begin);
 	if (is_write) {
-		m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+		HandOverGpuToCpu(vaddr, size, pages_begin, pages_end);
+	} else {
+		UnmarkGpuModified(pages_begin, pages_end - pages_begin);
 	}
 }
 
@@ -2210,6 +2213,7 @@ vk::Buffer BufferCache::UploadCopies(std::vector<vk::BufferCopy>& copies, uint64
 		const bool in_ring =
 		    hand_over && mapped >= ring.data() && mapped < ring.data() + ring.size();
 		if (auto& deferred = MemoryTracker::DeferredProtects(); !deferred.empty()) {
+			MemoryTracker::CoalesceDeferredProtects();
 			bool queued = in_ring;
 			for (const auto& copy: copies) {
 				queued = queued && LibKernel::Memory::FindBackingPointer(buffer.GuestAddress(copy.dstOffset), copy.size) != nullptr;
@@ -3512,6 +3516,12 @@ void BufferCache::UnmarkGpuModified(uint64_t vaddr, uint64_t size) {
 	m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, size);
 	ForgetCurrentGpuLines(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
 	                      Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - Common::AlignDown(vaddr, TRACKER_PAGE_SIZE));
+}
+
+void BufferCache::HandOverGpuToCpu(uint64_t cpu_vaddr, uint64_t cpu_size, uint64_t gpu_begin, uint64_t gpu_end) {
+	m_memory_tracker.HandOverGpuToCpu(gpu_begin, gpu_end - gpu_begin, cpu_vaddr, cpu_size);
+	ForgetCurrentGpuLines(Common::AlignDown(gpu_begin, TRACKER_PAGE_SIZE),
+	                      Common::AlignUp(gpu_end, TRACKER_PAGE_SIZE) - Common::AlignDown(gpu_begin, TRACKER_PAGE_SIZE));
 }
 
 bool BufferCache::GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const noexcept {

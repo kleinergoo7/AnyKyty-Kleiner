@@ -140,4 +140,37 @@ void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 	});
 }
 
+void MemoryTracker::HandOverGpuToCpu(uint64_t gpu_vaddr, uint64_t gpu_size, uint64_t cpu_vaddr, uint64_t cpu_size) {
+	ValidateRange(gpu_vaddr, gpu_size);
+	ValidateRange(cpu_vaddr, cpu_size);
+	const auto gpu_begin = Common::AlignDown(gpu_vaddr, TRACKER_PAGE_SIZE);
+	const auto gpu_end   = Common::AlignUp(gpu_vaddr + gpu_size, TRACKER_PAGE_SIZE);
+	const auto cpu_begin = Common::AlignDown(cpu_vaddr, TRACKER_PAGE_SIZE);
+	const auto cpu_end   = Common::AlignUp(cpu_vaddr + cpu_size, TRACKER_PAGE_SIZE);
+	if (cpu_begin < gpu_begin) {
+		MarkRegionAsCpuModified(cpu_begin, std::min(cpu_end, gpu_begin) - cpu_begin);
+	}
+	const auto last_index = (gpu_end - 1) / TRACKER_REGION_SIZE;
+	for (auto index = gpu_begin / TRACKER_REGION_SIZE; index <= last_index; index++) {
+		auto* manager = m_regions[index].load(std::memory_order_acquire);
+		if (manager == nullptr) continue;
+		const auto region_base = index * TRACKER_REGION_SIZE;
+		const auto chunk_begin = std::max(gpu_begin, region_base);
+		const auto chunk_end   = std::min(gpu_end, region_base + TRACKER_REGION_SIZE);
+		const auto ov_begin    = std::max(chunk_begin, cpu_begin);
+		const auto ov_end      = std::min(chunk_end, cpu_end);
+		Common::ScopedLock lock(manager->lock);
+		if (ov_begin < ov_end) {
+			manager->HandOverGpuToCpu(chunk_begin - region_base, chunk_end - chunk_begin,
+			                          ov_begin - region_base, ov_end - ov_begin);
+		} else {
+			manager->ChangeState<DirtySource::Gpu, false>(chunk_begin - region_base, chunk_end - chunk_begin);
+		}
+	}
+	if (cpu_end > gpu_end) {
+		const auto tail = std::max(cpu_begin, gpu_end);
+		MarkRegionAsCpuModified(tail, cpu_end - tail);
+	}
+}
+
 }

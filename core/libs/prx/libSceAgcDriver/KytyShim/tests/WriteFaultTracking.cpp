@@ -79,6 +79,69 @@ void ClampReadsCurrentHostProtection() {
 	GuestArena::GuestArenaReset_nid_postfix(guest, Block);
 	GuestArena::GuestArenaRelease_nid_postfix(guest, Block);
 }
+
+void CoalescedHostProtectionSpansMultiplePages() {
+	namespace Memory = Libs::LibKernel::Memory;
+	using Mode = Common::VirtualMemory::Mode;
+	constexpr uint64_t HostPage = 0x4000;
+	const auto check_protect = [&](uint64_t addr, uint64_t bytes, DWORD expected_protect, const char* label) {
+		for (uint64_t offset = 0; offset < bytes; offset += HostPage) {
+			MEMORY_BASIC_INFORMATION mbi {};
+			const auto queried = VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(addr + offset)), &mbi,
+			                                  sizeof(mbi));
+			Check(queried == sizeof(mbi) && mbi.State == MEM_COMMIT && (mbi.Protect & 0xffu) == expected_protect,
+			      "coalesce", label);
+		}
+	};
+
+	const auto single = Memory::AllocateRuntimeMemory(0, Block, Mode::ReadWrite, "coalesce-single");
+	Check(single != 0, "coalesce", "could not allocate contiguous test block");
+	if (single != 0) {
+		Check(Memory::ProtectGuestHostMemory(single, Block, Mode::Read), "coalesce", "single Read protect failed");
+		check_protect(single, Block, PAGE_READONLY, "single block did not become PAGE_READONLY");
+		Check(Memory::ProtectGuestHostMemory(single, Block, Mode::NoAccess), "coalesce",
+		      "single NoAccess protect failed");
+		check_protect(single, Block, PAGE_NOACCESS, "single block did not become PAGE_NOACCESS");
+		Check(Memory::ProtectGuestHostMemory(single, Block, Mode::ReadWrite), "coalesce",
+		      "single ReadWrite protect failed");
+		check_protect(single, Block, PAGE_READWRITE, "single block did not restore PAGE_READWRITE");
+		Check(Memory::FreeGuestMemory(single, Block), "coalesce", "could not free contiguous block");
+	}
+
+	const auto probe = Memory::AllocateRuntimeMemory(0, 4 * Block, Mode::ReadWrite, "coalesce-probe");
+	if (probe != 0 && Memory::FreeGuestMemory(probe, 4 * Block)) {
+		const auto a = Memory::AllocateRuntimeMemory(probe, Block, Mode::ReadWrite, "coalesce-a", true);
+		const auto b = Memory::AllocateRuntimeMemory(probe + Block, Block, Mode::ReadWrite, "coalesce-b", true);
+		const auto c = Memory::AllocateRuntimeMemory(probe + 3 * Block, Block, Mode::ReadWrite, "coalesce-c", true);
+		if (a == probe && b == probe + Block && c == probe + 3 * Block) {
+			MEMORY_BASIC_INFORMATION hole_before {};
+			const auto queried_hole =
+			    VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(probe + 2 * Block)), &hole_before,
+			                 sizeof(hole_before));
+			Check(queried_hole == sizeof(hole_before), "coalesce", "could not query unmapped gap");
+			Check(Memory::ProtectGuestHostMemory(probe, 4 * Block, Mode::Read), "coalesce",
+			      "cross-range Read protect failed");
+			check_protect(a, Block, PAGE_READONLY, "first adjacent range did not become PAGE_READONLY");
+			check_protect(b, Block, PAGE_READONLY, "second adjacent range did not become PAGE_READONLY");
+			check_protect(c, Block, PAGE_READONLY, "trailing range after hole did not become PAGE_READONLY");
+			MEMORY_BASIC_INFORMATION hole_after {};
+			Check(VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(probe + 2 * Block)), &hole_after,
+			                   sizeof(hole_after)) == sizeof(hole_after) &&
+			          hole_after.State == hole_before.State && hole_after.Protect == hole_before.Protect,
+			      "coalesce", "protect modified the unmapped hole");
+			Check(Memory::ProtectGuestHostMemory(probe, 4 * Block, Mode::ReadWrite), "coalesce",
+			      "cross-range ReadWrite protect failed");
+			check_protect(a, Block, PAGE_READWRITE, "first adjacent range did not restore PAGE_READWRITE");
+			check_protect(b, Block, PAGE_READWRITE, "second adjacent range did not restore PAGE_READWRITE");
+			check_protect(c, Block, PAGE_READWRITE, "trailing range after hole did not restore PAGE_READWRITE");
+		}
+		if (a != 0) Check(Memory::FreeGuestMemory(a, Block), "coalesce", "could not free range a");
+		if (b != 0) Check(Memory::FreeGuestMemory(b, Block), "coalesce", "could not free range b");
+		if (c != 0) Check(Memory::FreeGuestMemory(c, Block), "coalesce", "could not free range c");
+	} else if (probe != 0) {
+		Check(Memory::FreeGuestMemory(probe, 4 * Block), "coalesce", "could not release probe block");
+	}
+}
 #endif
 
 void UncontendedLockCountsNothing() {
@@ -289,11 +352,96 @@ void AtomicBitsLoseNoConcurrentWrite() {
 	}
 }
 
+void HandOverGpuToCpuTransitions(PageManager& pages) {
+	MemoryTracker  tracker(pages);
+	const uint64_t base      = RegionBase + 70 * TRACKER_REGION_SIZE;
+	const auto     noop_range = [](uint64_t, uint64_t) noexcept {};
+	const auto     noop_upload = []() noexcept {};
+
+	tracker.ForEachUploadRange(base, 2 * TRACKER_PAGE_SIZE, true, noop_range, noop_upload);
+	Check(tracker.IsRegionGpuModified(base, 2 * TRACKER_PAGE_SIZE), "handover: full range did not start GPU-dirty");
+	Check(pages.HasReadWatchers(base, 2 * TRACKER_PAGE_SIZE), "handover: full range lacked read watchers");
+	tracker.HandOverGpuToCpu(base, 2 * TRACKER_PAGE_SIZE, base, 2 * TRACKER_PAGE_SIZE);
+	Check(!tracker.IsRegionGpuModified(base, 2 * TRACKER_PAGE_SIZE), "handover: full range remained GPU-dirty");
+	Check(tracker.IsRegionCpuModified(base, 2 * TRACKER_PAGE_SIZE), "handover: full range did not become CPU-dirty");
+	Check(!pages.HasReadWatchers(base, 2 * TRACKER_PAGE_SIZE), "handover: full range kept read watchers");
+	Check(!pages.IsWatched(base) && !pages.IsWatched(base + TRACKER_PAGE_SIZE),
+	      "handover: full range kept page watchers");
+	uint64_t consumed = 0;
+	tracker.ConsumeCpuWrites(CpuWriteConsumer::BufferTables, base, 2 * TRACKER_PAGE_SIZE,
+	                         [&](uint64_t, uint64_t bytes) { consumed += bytes; });
+	Check(consumed == 2 * TRACKER_PAGE_SIZE, "handover: CPU write consumer missed handed-over pages");
+
+	const uint64_t base2 = base + 8 * TRACKER_PAGE_SIZE;
+	tracker.ForEachUploadRange(base2, 3 * TRACKER_PAGE_SIZE, true, noop_range, noop_upload);
+	tracker.HandOverGpuToCpu(base2, 3 * TRACKER_PAGE_SIZE, base2, TRACKER_PAGE_SIZE);
+	Check(!tracker.IsRegionGpuModified(base2, 3 * TRACKER_PAGE_SIZE), "handover: partial subset left GPU-dirty pages");
+	Check(tracker.IsRegionCpuModified(base2, TRACKER_PAGE_SIZE), "handover: partial head did not become CPU-dirty");
+	Check(!tracker.IsRegionCpuModified(base2 + TRACKER_PAGE_SIZE, 2 * TRACKER_PAGE_SIZE),
+	      "handover: partial read-ahead tail became CPU-dirty");
+	Check(!pages.IsWatched(base2), "handover: partial head kept watchers");
+	Check(pages.IsWatched(base2 + TRACKER_PAGE_SIZE) && pages.IsWatched(base2 + 2 * TRACKER_PAGE_SIZE),
+	      "handover: partial read-ahead tail lost write watchers");
+	Check(!pages.HasReadWatchers(base2 + TRACKER_PAGE_SIZE, 2 * TRACKER_PAGE_SIZE),
+	      "handover: partial read-ahead tail kept read watchers");
+	tracker.MarkRegionAsCpuModified(base2 + TRACKER_PAGE_SIZE, 2 * TRACKER_PAGE_SIZE);
+
+	const uint64_t base3 = base + 16 * TRACKER_PAGE_SIZE;
+	tracker.ForEachUploadRange(base3, 2 * TRACKER_PAGE_SIZE, true, noop_range, noop_upload);
+	pages.UpdatePageWatchers<true, true>(base3, TRACKER_PAGE_SIZE);
+	pages.UpdatePageWatchers<true, false>(base3 + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+	tracker.HandOverGpuToCpu(base3, 2 * TRACKER_PAGE_SIZE, base3, 2 * TRACKER_PAGE_SIZE);
+	Check(!tracker.IsRegionGpuModified(base3, 2 * TRACKER_PAGE_SIZE), "handover: co-watched range stayed GPU-dirty");
+	Check(tracker.IsRegionCpuModified(base3, 2 * TRACKER_PAGE_SIZE), "handover: co-watched range not CPU-dirty");
+	Check(pages.HasReadWatchers(base3, TRACKER_PAGE_SIZE), "handover: extra read watcher was dropped");
+	Check(pages.IsWatched(base3 + TRACKER_PAGE_SIZE) && !pages.HasReadWatchers(base3 + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE),
+	      "handover: extra write watcher was dropped or read watcher stayed");
+	pages.UpdatePageWatchers<false, true>(base3, TRACKER_PAGE_SIZE);
+	pages.UpdatePageWatchers<false, false>(base3 + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+	Check(!pages.IsWatched(base3) && !pages.IsWatched(base3 + TRACKER_PAGE_SIZE),
+	      "handover: co-watched cleanup left watchers active");
+
+	const uint64_t base4 = base + 24 * TRACKER_PAGE_SIZE;
+	size_t         coalesced_size = 0;
+	uint64_t       merged_addr = 0;
+	uint64_t       merged_bytes = 0;
+	bool           pending_during_merge = false;
+	{
+		const MemoryTracker::UploadScope scope;
+		tracker.ForEachUploadRange(base4 + 2 * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE, false, noop_range,
+		                           [&]() noexcept {
+			                           tracker.ForEachUploadRange(
+			                               base4 + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE, false, noop_range,
+			                               [&]() noexcept {
+				                               tracker.ForEachUploadRange(
+				                                   base4, TRACKER_PAGE_SIZE, false, noop_range,
+				                                   [&]() noexcept {
+					                                   MemoryTracker::CoalesceDeferredProtects();
+					                                   auto& deferred = MemoryTracker::DeferredProtects();
+					                                   coalesced_size = deferred.size();
+					                                   if (!deferred.empty()) {
+						                                   merged_addr  = deferred.front().address;
+						                                   merged_bytes = deferred.front().size;
+					                                   }
+					                                   pending_during_merge = tracker.DeferredProtectionPending(base4);
+				                                   });
+			                               });
+		                           });
+	}
+	Check(coalesced_size == 1 && merged_addr == base4 && merged_bytes == 3 * TRACKER_PAGE_SIZE,
+	      "handover: adjacent out-of-order deferred protections did not coalesce");
+	Check(pending_during_merge, "handover: coalesced deferred protection lost pending state");
+	Check(!tracker.DeferredProtectionPending(base4),
+	      "handover: coalesced deferred protection leaked pending count");
+	tracker.MarkRegionAsCpuModified(base4, 3 * TRACKER_PAGE_SIZE);
+}
+
 }
 
 extern "C" int RunKytyWriteFaultTrackingTest() {
 #ifdef _WIN32
 	ClampReadsCurrentHostProtection();
+	CoalescedHostProtectionSpansMultiplePages();
 #endif
 	UncontendedLockCountsNothing();
 	ContentionIsCountedPerFamily();
@@ -303,6 +451,7 @@ extern "C" int RunKytyWriteFaultTrackingTest() {
 	ConcurrentFaultsOnOpenPagesTakeNoLock(region);
 	OpenPageFaultStillSignalsTheWrite(pages);
 	OpenPageFaultCountsForBusyPages(pages);
+	HandOverGpuToCpuTransitions(pages);
 	AtomicBitsLoseNoConcurrentWrite();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_write_fault_tracking: %d failure(s)\n", g_failures);
