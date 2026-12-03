@@ -202,6 +202,9 @@ constexpr uint32_t WalkerPageCacheSlots = 4;
 
 uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache) {
 	constexpr uint64_t PageSize = 4096;
+	if (t_walker_ahead && t_walker_faulted) {
+		return uint64_t {1} << 32u;
+	}
 	if (address < GuestMemoryStart) {
 		return 0;
 	}
@@ -260,6 +263,9 @@ bool DefersFlatLoad(uint32_t slot) {
 }
 
 uint64_t KYTY_SYSV_ABI ProbeFlatGuestLoad(uint64_t address, WalkerCachedPage* cache) {
+	if (t_walker_faulted) {
+		return uint64_t {1} << 32u;
+	}
 	const bool before = t_walker_faulted;
 	t_walker_faulted  = false;
 	const auto result = ProbeGuestLoad(address, cache);
@@ -318,7 +324,8 @@ void LoadGuest(Xbyak::CodeGenerator& code, size_t cache, [[maybe_unused]] uint32
 }
 
 uint64_t KYTY_SYSV_ABI ProbeGpuProducedLoad(uint64_t address) {
-	return t_walker_ahead && t_gpu_produced != nullptr && address >= GuestMemoryStart && t_gpu_produced(address)
+	return t_walker_ahead && !t_walker_faulted && t_gpu_produced != nullptr && address >= GuestMemoryStart &&
+	               t_gpu_produced(address)
 	           ? 1u
 	           : 0u;
 }

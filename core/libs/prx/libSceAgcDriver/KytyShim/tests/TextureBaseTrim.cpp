@@ -241,6 +241,21 @@ void TracksGpuModifiedImagePages(Fixture& fixture) {
 	          Libs::LibKernel::Memory::FindAheadAroundBackingPage(neighbor_page) != nullptr,
 	      "ahead reads skip only the GPU-modified image pages within the 1 MiB bucket");
 
+	{
+		auto& buffers = fixture.renderer.GetBufferCache();
+		(void)buffers.ObtainRange(data.address, 4u, true);
+		(void)buffers.ObtainRange(neighbor_page, 4u, true);
+		Check(Libs::LibKernel::Memory::MayHaveGpuBytesAhead(data.address + 8u, 4u),
+		      "ahead GPU-produced checks stay conservative on a GPU-modified image page");
+		Check(Libs::LibKernel::Memory::MayHaveGpuBytesAhead(neighbor_page, 4u) &&
+		          !Libs::LibKernel::Memory::MayHaveGpuBytesAhead(neighbor_page + 4u, 4u),
+		      "ahead GPU-produced checks distinguish a GPU-written dword from an adjacent clean dword on non-image pages");
+		const uint32_t zero = 0;
+		Check(buffers.WriteAroundGpuWrites(data.address, &zero, sizeof(zero)) &&
+		          buffers.WriteAroundGpuWrites(neighbor_page, &zero, sizeof(zero)),
+		      "ahead GPU-produced test ranges clean up cleanly");
+	}
+
 	(void)textures.InvalidateMemory(data.address, 4096u);
 	Check(!textures.MayHoldGpuModifiedImages(data.address, 4096u) &&
 	          Libs::LibKernel::Memory::FindAheadAroundBackingPage(data.address) != nullptr,

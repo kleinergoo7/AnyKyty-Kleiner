@@ -251,12 +251,38 @@ void WalkerCodePages() {
 #endif
 }
 
+uint32_t g_counting_reads = 0;
+
+IR::SrtWalkerPage CountingWalkerPage(uint64_t, bool, const uint8_t*& backing) {
+	backing = nullptr;
+	return IR::SrtWalkerPage::PerLoad;
+}
+
+bool CountingWalkerRead(uint64_t, uint32_t&, bool, const uint8_t*) {
+	++g_counting_reads;
+	return false;
+}
+
+void AheadFaultShortCircuitsSubsequentProbes() {
+	constexpr uint32_t MoveOne = 0x7e040281u;
+	const auto plan = Translate({ShiftLane, LoadTarget[0], LoadTarget[1], WaitAll, MoveOne, StoreCount[0],
+	                             StoreCount[1], EndProgram},
+	                            0x55u);
+	IR::SetSrtWalkerGuestMemory({&CountingWalkerPage, &CountingWalkerRead});
+	g_counting_reads = 0;
+	const auto walk  = Materialize(plan, Pointers::WordAndSharps, 7u, true, false);
+	Check(!walk.ok, "an ahead walk whose descriptor load fails is refused");
+	Check(g_counting_reads == 1u,
+	      "subsequent SRT loads short-circuit after the first fault (count " + std::to_string(g_counting_reads) + ")");
+}
+
 }
 
 int main() {
 	ControlAndData();
 	ControlThroughLaneMask();
 	WalkerCodePages();
+	AheadFaultShortCircuitsSubsequentProbes();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
 		return 1;

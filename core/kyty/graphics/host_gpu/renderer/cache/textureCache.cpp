@@ -4287,6 +4287,7 @@ bool TextureCache::QueueRefresh(ImageId id) {
 	TrackImage(id);
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
+		SyncGpuModifiedPages(image);
 	}
 	const bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {
@@ -4439,6 +4440,7 @@ void TextureCache::UploadImages(std::vector<ImageId>& ids) {
 				                           item.tiled ? image.info.LinearSize() : image.info.data.size);
 				image.ClearBufferModified();
 				image.RefreshComplete();
+				SyncGpuModifiedPages(image);
 			}
 		}
 		rest.insert(rest.end(), ids.begin() + static_cast<std::ptrdiff_t>(round), ids.end());
