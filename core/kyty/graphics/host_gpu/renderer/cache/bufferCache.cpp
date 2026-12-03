@@ -3535,8 +3535,12 @@ void BufferCache::NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept {
 				current = key;
 			}
 			if (current == key) {
-				slot.ever.fetch_or(mask, std::memory_order_release);
-				slot.current.fetch_or(mask, std::memory_order_release);
+				if ((slot.ever.load(std::memory_order_relaxed) & mask) != mask) {
+					slot.ever.fetch_or(mask, std::memory_order_release);
+				}
+				if ((slot.current.load(std::memory_order_relaxed) & mask) != mask) {
+					slot.current.fetch_or(mask, std::memory_order_release);
+				}
 				stored = true;
 			}
 		}
