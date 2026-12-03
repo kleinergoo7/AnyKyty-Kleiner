@@ -1427,6 +1427,11 @@ const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 		if (!reads(first)) return "the first dispatch did not read both sides of its DMA window";
 		const auto unknown = boundary + block;
 		if (mirror->Requested(unknown, 8)) return "a bounded dispatch requested an unrelated block";
+		module.info.info.self_sized_buffers.push_back({.base_low_register = 0, .base_high_register = 1, .written = false});
+		if (prepare()) return "a self-sized buffer outside registered memory was given a reach";
+		renderer.NoteGuestBvhMemory(first, 8);
+		if (!prepare()) return "a self-sized buffer whose base ends in the last user register lost its reach";
+		module.info.info.self_sized_buffers.clear();
 		module.info.info.dma_bounded = false;
 		module.info.info.dma_windows.clear();
 		const auto added = boundary + 2 * block;
