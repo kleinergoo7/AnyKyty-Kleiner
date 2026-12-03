@@ -56,11 +56,13 @@ public:
 
 	struct ProbeResult {
 		uint64_t    size = 0;
+		uint64_t    storage_size = 0;
 		double      ms   = 0;
 		std::string trials;
 		std::string refusal;
 	};
-	[[nodiscard]] static ProbeResult Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes);
+	[[nodiscard]] static ProbeResult Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes,
+	                                       uint64_t storage_limit = 0);
 	[[nodiscard]] static std::string Unsupported(const GraphicContext& graphics);
 
 	struct Stats {
@@ -105,7 +107,15 @@ public:
 	using Wait = MirrorWait;
 	using Runs = std::vector<std::pair<uint64_t, uint64_t>>;
 
-	GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes = DefaultSizes, uint64_t base = 0, uint64_t guest_span = 0);
+	struct StorageSpan {
+		vk::Buffer        buffer = nullptr;
+		vk::DeviceAddress address = 0;
+		uint64_t          offset = 0;
+		uint64_t          bytes = 0;
+	};
+
+	GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes = DefaultSizes, uint64_t base = 0,
+	            uint64_t guest_span = 0, uint64_t storage_limit = 0);
 	~GuestMirror();
 	KYTY_CLASS_NO_COPY(GuestMirror);
 
@@ -127,9 +137,10 @@ public:
 	[[nodiscard]] uint64_t ContiguousSize(uint64_t address, uint64_t bytes) const noexcept;
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }
 	[[nodiscard]] uint64_t           BlockSize() const noexcept { return uint64_t {1} << m_block_bits; }
-	[[nodiscard]] uint64_t           DeviceAddress() const noexcept { return m_device_address; }
+	[[nodiscard]] StorageSpan        Storage(uint64_t logical_offset) const noexcept;
+	[[nodiscard]] uint64_t           DeviceAddress() const noexcept;
 	[[nodiscard]] const std::string& Description() const noexcept { return m_description; }
-	[[nodiscard]] vk::Buffer         Handle() const noexcept { return m_buffer; }
+	[[nodiscard]] vk::Buffer         Handle() const noexcept;
 	[[nodiscard]] bool               Holds(uint64_t vaddr, uint64_t size) const noexcept {
 		return size != 0 && vaddr >= m_base && vaddr - m_base < m_guest_span && size <= m_guest_span - (vaddr - m_base);
 	}
@@ -219,12 +230,12 @@ private:
 		uint32_t count = 0;
 	};
 
-	[[nodiscard]] bool CreateBuffer();
-	void               DestroyBuffer();
+	[[nodiscard]] bool CreateBuffers();
+	void               DestroyBuffers();
 	void               BinderThread(std::stop_token stop);
 	void               Bind(const Command& command);
 	void               Unbind(const Command& command);
-	void               Execute(std::vector<vk::SparseMemoryBind>& binds, const char* what, uint64_t signal);
+	void               Execute(std::span<const vk::SparseMemoryBind> binds, const char* what, uint64_t signal);
 	void               Enter(Stage stage) noexcept;
 	static void        WriteSnapshot(void* self, std::FILE* file) KYTY_NO_THREAD_SAFETY_ANALYSIS;
 	[[nodiscard]] static uint64_t ResidencyTraceId() noexcept;
@@ -272,10 +283,10 @@ private:
 	uint64_t        m_guest_span = 0;
 	std::optional<MirrorWindowTable> m_windows;
 	uint64_t        m_size           = 0;
+	uint64_t        m_storage_size   = 0;
 	uint64_t        m_base           = 0;
 	uint32_t        m_block_bits     = MinBlockBits;
 	uint32_t        m_memory_types   = 0;
-	uint64_t        m_device_address = 0;
 	std::string     m_description;
 	bool            m_shared_queue = false;
 
@@ -294,7 +305,11 @@ private:
 	std::atomic<uint64_t>                    m_bind_signaled {0};
 	std::atomic<uint64_t>                    m_bind_queued {0};
 
-	vk::Buffer                         m_buffer    = nullptr;
+	struct StorageBuffer {
+		vk::Buffer        buffer;
+		vk::DeviceAddress address;
+	};
+	std::vector<StorageBuffer>         m_storage;
 	vk::Fence                          m_fence     = nullptr;
 	vk::Semaphore                      m_semaphore = nullptr;
 	std::vector<Chunk>                 m_chunks;
