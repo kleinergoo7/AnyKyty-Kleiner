@@ -841,9 +841,7 @@ bool TextureCache::IsSampledImageCurrent(ImageId id, const ImageDesc& desc, bool
 		return false;
 	}
 	if (dcc) {
-		const auto& held = image->info.metadata;
-		const auto& want = desc.info.metadata;
-		if (held.kind != want.kind || !(held.range == want.range) || held.compression != want.compression) {
+		if (!SameColorMetadataSurface(image->info.metadata, desc.info.metadata)) {
 			return false;
 		}
 		if (!ColorClearSettled(desc)) {
@@ -2762,8 +2760,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			m_surface_metas.erase(meta);
 			erased = true;
 		}
-		if (erased || image.info.metadata != desc.info.metadata) {
-			if (image.info.metadata != desc.info.metadata) {
+		const bool meta_changed = !SameColorMetadataSurface(image.info.metadata, desc.info.metadata);
+		if (erased || meta_changed) {
+			if (meta_changed) {
 				image.info.metadata = desc.info.metadata;
 				image.ContentChanged();
 			}
@@ -2896,7 +2895,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	const bool viewed_is_sole = reuse_viewed_sole ? viewed_sole_cached : HasSoleBacking(viewed);
 	const bool independent    = disjoint && viewed_is_sole;
 	const bool tracked        = independent && cpu_epoch != 0;
-	if (tracked) NoteSettledMetadata(viewed);
+	if (tracked || (!gpu_owned && !expand && disjoint)) NoteSettledMetadata(viewed);
 	if (gpu_owned) {
 		std::array<vk::ClearAttachment, TileManager::ColorClearSlots> clears {};
 		uint32_t keys = 0;
@@ -3167,7 +3166,8 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 		if (image == nullptr) {
 			lock_fail = ColorClearFailReason::KeyMiss;
 		} else if (expected_serial != nullptr &&
-		           (image->serial != *expected_serial || image->info.metadata != desc.info.metadata ||
+		           (image->serial != *expected_serial ||
+		            !SameColorMetadataSurface(image->info.metadata, desc.info.metadata) ||
 		            m_surface_metas.contains(desc.info.metadata.range.address))) {
 			lock_fail = ColorClearFailReason::MetaMismatch;
 		} else {
@@ -4788,6 +4788,7 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	    preserve_clear_content && !image.info.IsDepth() && image.IsGpuModified() &&
 	    !image.IsBufferModified() && !image.IsCpuDirty();
 	bool keep_clear_content = false;
+	bool all_runs_applied   = false;
 	if (already_clean_gpu) {
 		const auto cv = image.ContentVersion();
 		if (image.applied_clears_version != cv) {
@@ -4811,6 +4812,7 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 		}
 		if (!conflict && image.applied_clears.size() + runs.size() <= MaxAppliedClears) {
 			keep_clear_content = true;
+			all_runs_applied   = true;
 			for (const auto& run: runs) {
 				const bool exists = std::ranges::any_of(
 				    image.applied_clears, [&](const Image::AppliedColorClear& prev) {
@@ -4819,6 +4821,7 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 					           ColorClearCompatible(prev.format, prev.color, format, run.clear.color);
 				    });
 				if (!exists) {
+					all_runs_applied = false;
 					image.applied_clears.push_back(
 					    {range.baseMipLevel, run.first, run.count, format, run.clear.color});
 				}
@@ -4836,6 +4839,10 @@ void TextureCache::ClearImageLayers(CommandBuffer& command, ImageId id, vk::Form
 	        range.layerCount == 0 || range.baseArrayLayer >= layers ||
 	        range.layerCount > layers - range.baseArrayLayer ||
 	        (range.aspectMask & aspects) != range.aspectMask);
+	if (all_runs_applied && range.levelCount == 1 && !runs.empty()) {
+		DropPendingMetaClears(image.info.data.address, image.info.data.size);
+		return;
+	}
 	uint32_t cleared = 0;
 	for (const auto& run: runs) cleared += run.count;
 	const bool full_subresources = range.baseMipLevel == 0 &&

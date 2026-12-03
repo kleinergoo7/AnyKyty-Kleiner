@@ -39,6 +39,17 @@ struct ImageMetadataInfo {
 	bool operator==(const ImageMetadataInfo&) const = default;
 };
 
+[[nodiscard]] inline bool SameColorMetadataSurface(const ImageMetadataInfo& left,
+                                                   const ImageMetadataInfo& right) noexcept {
+	if (left.kind != right.kind) {
+		return false;
+	}
+	if (left.kind == ImageMetadataKind::Dcc || left.kind == ImageMetadataKind::Cmask) {
+		return left.range == right.range && left.compression == right.compression;
+	}
+	return left == right;
+}
+
 struct ImageSubresources {
 	uint32_t levels                                      = 1;
 	uint32_t layers                                      = 1;
