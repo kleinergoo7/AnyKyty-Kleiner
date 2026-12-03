@@ -827,6 +827,25 @@ void FallbackFirstOnlyBeyondArms(const IR::ResourcePlan& table_plan, const IR::R
 	      "a fallback needed only for image arms is not built before the natural variant");
 	Check(IR::ComputeFallbackFirst(table_plan, table_spec) == IR::NeedsComputeFallback(table_plan, table_spec),
 	      "a fallback needed for a table of descriptors is still built first");
+	{
+		constexpr uint32_t OverflowSlots = 8193u;
+		auto overflow_dense = natural;
+		overflow_dense.images[0].heap                       = false;
+		overflow_dense.images[0].table                      = IR::ImageResource::NoImageTable;
+		overflow_dense.images[0].table_capacity             = 0u;
+		overflow_dense.images[0].table_mapping_offset       = 0u;
+		overflow_dense.images[0].table_entry_mask           = 0u;
+		overflow_dense.images[0].indirect_search_iterations = 0u;
+		overflow_dense.images[0].indirect_mapping_offset    = 0u;
+		overflow_dense.images[0].indirect_root              = 0u;
+		overflow_dense.images.resize(1u + OverflowSlots, overflow_dense.images[0]);
+		Check(IR::ComputeFallbackFirst(plan, overflow_dense) && IR::NeedsComputeFallback(plan, overflow_dense),
+		      "oversized dense specialization requires fallback first");
+		auto overflow_non_dense = overflow_dense;
+		overflow_non_dense.images[0].indirect_root = IR::ImageResource::NoIndirectImage;
+		Check(!IR::ComputeFallbackFirst(plan, overflow_non_dense) && IR::NeedsComputeFallback(plan, overflow_non_dense),
+		      "oversized non-dense specialization still skips fallback first");
+	}
 	(void)on;
 }
 
