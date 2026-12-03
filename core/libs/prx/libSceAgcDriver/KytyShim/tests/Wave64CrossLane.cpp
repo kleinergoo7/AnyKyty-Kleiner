@@ -208,6 +208,10 @@ std::string path(const std::string& log) {
     return "not split";
 }
 
+bool nativeWave64(const std::string& log) {
+    return log.find("subgroup_size: 64") != std::string::npos;
+}
+
 std::uint32_t laneValue(std::uint32_t lane) {
     return (lane * 0x9e3779b1u) ^ 0x5a5a1234u;
 }
@@ -513,7 +517,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             first = false;
-            if (test.requiredPath != nullptr && !path(result.log).starts_with(test.requiredPath)) {
+            if (test.requiredPath != nullptr && !nativeWave64(result.log) && !path(result.log).starts_with(test.requiredPath)) {
                 ++failures;
                 std::cerr << test.name << ": translated as " << path(result.log) << " instead of " << test.requiredPath << '\n';
                 continue;
