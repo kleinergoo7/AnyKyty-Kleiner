@@ -171,10 +171,15 @@ void Inst::AddUse(Inst* used, size_t operand) {
 }
 
 void Inst::RemoveUse(Inst* used, size_t operand) {
-	const auto found = std::ranges::find_if(
-	    used->uses, [&](const Use& use) { return use.user == this && use.operand == operand; });
-	EXIT_IF(found == used->uses.end());
-	used->uses.erase(found);
+	auto& uses = used->uses;
+	for (size_t i = uses.size(); i-- > 0;) {
+		if (uses[i].user == this && uses[i].operand == operand) {
+			uses[i] = uses.back();
+			uses.pop_back();
+			return;
+		}
+	}
+	EXIT_IF(true);
 }
 
 void Inst::ClearArgs() {
