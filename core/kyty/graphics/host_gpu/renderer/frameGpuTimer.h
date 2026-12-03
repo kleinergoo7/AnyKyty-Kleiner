@@ -37,9 +37,9 @@ public:
 private:
 	static constexpr uint32_t Records       = 16;
 	static constexpr uint32_t BlockQueries  = 512;
-	static constexpr uint32_t PoolQueries   = 4096;
-	static constexpr uint32_t BlocksPerPool = PoolQueries / BlockQueries;
-	static constexpr uint32_t MaxPools      = 64;
+	static constexpr uint32_t PoolQueries   = BlockQueries;
+	static constexpr uint32_t BlocksPerPool = 1;
+	static constexpr uint32_t MaxPools      = 512;
 
 	enum RecordState : uint32_t { Free, Recording, Closed, Abandoned };
 

@@ -95,7 +95,6 @@ bool FrameGpuTimer::Write(const CommandRecorder& command, GpuOp op, uint64_t sha
 		}
 		const auto block = m_free_blocks.back();
 		m_free_blocks.pop_back();
-		m_device.resetQueryPool(m_pools[block / BlocksPerPool], (block % BlocksPerPool) * BlockQueries, BlockQueries);
 		record.blocks.push_back(block);
 	}
 	const auto block = record.blocks[record.count / BlockQueries];
@@ -215,7 +214,10 @@ bool FrameGpuTimer::Fetch(Record& record, bool require_all) {
 void FrameGpuTimer::Release(Record& record) {
 	{
 		std::scoped_lock lock(m_mutex);
-		for (const auto block: record.blocks) m_free_blocks.push_back(block);
+		for (const auto block: record.blocks) {
+			m_device.resetQueryPool(m_pools[block / BlocksPerPool], (block % BlocksPerPool) * BlockQueries, BlockQueries);
+			m_free_blocks.push_back(block);
+		}
 	}
 	record.blocks.clear();
 	record.state.store(Free, std::memory_order_release);
