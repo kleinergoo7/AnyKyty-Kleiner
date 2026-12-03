@@ -370,8 +370,8 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 					selected.resource = resource;
 					const auto bits = StorageBufferElementBits(program, selected);
 					constexpr auto live_format = RuntimeBufferAddressing | RuntimeBufferFormat;
-					const bool uses_live_format = memory.formatted && !memory.typed &&
-					    (info.buffers[resource].packed_stride & live_format) == live_format;
+					const bool uses_live_format = buffer_access != BufferAccess::Read && memory.formatted &&
+					    !memory.typed && (info.buffers[resource].packed_stride & live_format) == live_format;
 					info.buffer_u8 |= bits == 8u || uses_live_format;
 					info.buffer_u16 |= bits == 16u || uses_live_format;
 				};

@@ -486,12 +486,16 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	}
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
-	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	const auto max_range = Common::AlignDown(
+	    vk::DeviceSize {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange},
+	    vk::DeviceSize {4});
 	if (adjustment >= 256 || size > max_range - adjustment) {
 		EXIT("storage buffer offset adjustment is unsupported\n");
 	}
 	buffer_offset = static_cast<uint32_t>(adjustment);
-	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
+	const auto available = std::min<vk::DeviceSize>(max_range, buffer->Size() - aligned_offset);
+	const auto range = std::min(Common::AlignUp(size + adjustment, vk::DeviceSize {4}), available);
+	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, range};
 	if (resource.written) {
 		const auto written = reach.value_or(GuestRange {address, size});
 		context.GetTextureCache().InvalidateMemoryFromGPU(written.address, written.size);
@@ -511,7 +515,9 @@ static vk::DescriptorBufferInfo StreamedStorageBuffer(RenderContext& context, ui
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	buffer_offset             = static_cast<uint32_t>(offset - aligned_offset);
 	const auto& stream        = context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-	return {stream.Handle(), aligned_offset, size + buffer_offset};
+	const auto  available     = stream.Size() - aligned_offset;
+	const auto  range         = std::min(Common::AlignUp(size + buffer_offset, vk::DeviceSize {4}), available);
+	return {stream.Handle(), aligned_offset, range};
 }
 
 static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
