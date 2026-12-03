@@ -179,7 +179,25 @@ uint32_t EmitF32ToF16Bits(EmitterState& state, uint32_t arg0) {
 }
 
 uint32_t EmitPackHalf2x16(EmitterState& state, uint32_t arg0) {
-	if (state.profile.native_float16) return EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32>(state, arg0);
+	if (state.profile.native_float16) {
+		const auto packed = EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32>(state, arg0);
+		const auto fix_lane = [&](uint32_t lane) {
+			const auto component = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), component, arg0, lane);
+			const auto bits      = Unary(state, spv::OpBitcast, TypeU32(state), component);
+			const auto magnitude = EmitAndConstant(state, bits, 0x7fffffffu);
+			const auto sign      = EmitAndConstant(
+			    state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), bits, ConstantU32(state, 16)), 0x8000u);
+			const auto overflow  = EmitLogicalAndBool(
+			    state, EmitCompareU32Constant(state, spv::OpUGreaterThanEqual, magnitude, 0x477ff000u),
+			    EmitCompareU32Constant(state, spv::OpULessThanEqual, magnitude, 0x7f800000u));
+			const auto half = lane == 0u ? EmitAndConstant(state, packed, 0xffffu)
+			                             : Binary(state, spv::OpShiftRightLogical, TypeU32(state), packed, ConstantU32(state, 16));
+			return Select(state, TypeU32(state), overflow, EmitOrU32(state, sign, ConstantU32(state, 0x7c00u)), half);
+		};
+		return EmitOrU32(state, fix_lane(0u),
+		                 Binary(state, spv::OpShiftLeftLogical, TypeU32(state), fix_lane(1u), ConstantU32(state, 16)));
+	}
 	const auto low = state.builder.AllocateId();
 	const auto high = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), low, arg0, 0u);
