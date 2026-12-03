@@ -71,6 +71,7 @@ public:
 	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
 	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
 	[[nodiscard]] bool ExecutionWaiting() const noexcept { return m_executed.HasWaiter(); }
+	[[nodiscard]] bool BusyForGuest();
 	[[nodiscard]] uint32_t PendingCommands() const noexcept {
 		return m_pending_commands.load(std::memory_order_acquire);
 	}
@@ -219,6 +220,7 @@ private:
 	Common::ProgressCounter         m_executed;
 	std::atomic_uint64_t             m_notify_execution {UINT64_MAX};
 	uint64_t                        m_emitted = 0;
+	std::atomic_uint64_t            m_emitted_published {0};
 	uint64_t                        m_untracked_guest_write = 0;
 	static constexpr size_t PendingWriteCapacity = 16384;
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
