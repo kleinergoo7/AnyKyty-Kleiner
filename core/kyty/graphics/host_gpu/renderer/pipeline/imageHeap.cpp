@@ -1276,9 +1276,9 @@ void ImageHeap::Repoint() {
 	}
 	m_marked.clear();
 	if (m_visits.empty()) return;
-	size_t order = 0;
-	for (auto& [owner, list]: m_lists) list.order = order++;
-	std::ranges::sort(m_visits, {}, [](const Use& use) { return std::pair {use.list->order, use.slot}; });
+	std::ranges::sort(m_visits, [](const Use& a, const Use& b) {
+		return std::less<const List*> {}(a.list, b.list) || (a.list == b.list && a.slot < b.slot);
+	});
 	for (const auto& use: m_visits) {
 		auto&       list    = *use.list;
 		const auto& element = m_elements[list.slots[use.slot] & ElementMask];
