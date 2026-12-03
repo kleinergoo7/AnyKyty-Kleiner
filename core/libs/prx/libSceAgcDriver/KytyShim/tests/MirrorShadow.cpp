@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +18,7 @@ namespace {
 
 using Libs::Graphics::GraphicContext;
 using Libs::Graphics::GuestMirror;
+using Libs::Graphics::MirrorWindowTable;
 
 constexpr const char* Name        = "kyty_shim_mirror_shadow";
 constexpr int         SkippedExit = 77;
@@ -50,7 +52,7 @@ struct Device {
 	}
 };
 
-bool Open(Device& gpu, bool sparse, std::string& why) {
+bool Open(Device& gpu, bool sparse, std::string& why, bool maintenance4 = false) {
 	static const vk::detail::DynamicLoader loader;
 	if (!loader.success()) {
 		why = "the Vulkan loader is missing";
@@ -119,7 +121,19 @@ bool Open(Device& gpu, bool sparse, std::string& why) {
 		queues[queue_count++] = vk::DeviceQueueCreateInfo {
 		    .queueFamilyIndex = graphics.sparse_family, .queueCount = 1, .pQueuePriorities = priorities.data()};
 	}
-	vk::PhysicalDeviceVulkan12Features features12 {.timelineSemaphore = VK_TRUE, .bufferDeviceAddress = VK_TRUE};
+	vk::PhysicalDeviceVulkan13Features features13 {};
+	if (maintenance4) {
+		vk::PhysicalDeviceVulkan13Features supported {};
+		vk::PhysicalDeviceFeatures2        available {.pNext = &supported};
+		chosen.getFeatures2(&available);
+		if (!supported.maintenance4) {
+			why = "the device does not support maintenance4";
+			return false;
+		}
+		features13.maintenance4 = VK_TRUE;
+	}
+	vk::PhysicalDeviceVulkan12Features features12 {.pNext = maintenance4 ? &features13 : nullptr,
+	                                              .timelineSemaphore = VK_TRUE, .bufferDeviceAddress = VK_TRUE};
 	vk::PhysicalDeviceFeatures         features {};
 	features.sparseBinding         = sparse ? VK_TRUE : VK_FALSE;
 	features.sparseResidencyBuffer = sparse ? VK_TRUE : VK_FALSE;
@@ -195,7 +209,15 @@ struct HostBuffer {
 	}
 };
 
-bool RoundTrip(const GraphicContext& graphics, vk::Buffer mirror, uint64_t offset, uint64_t size, uint32_t seed) {
+struct BufferPiece {
+	vk::Buffer buffer;
+	uint64_t   offset;
+	uint64_t   size;
+};
+
+bool RoundTrip(const GraphicContext& graphics, std::span<const BufferPiece> pieces, uint32_t seed) {
+	uint64_t size = 0;
+	for (const auto& piece: pieces) size += piece.size;
 	HostBuffer source(graphics, size);
 	HostBuffer target(graphics, size);
 	auto*      words = static_cast<uint32_t*>(source.mapped);
@@ -210,14 +232,22 @@ bool RoundTrip(const GraphicContext& graphics, vk::Buffer mirror, uint64_t offse
 	Require(device.allocateCommandBuffers(&allocate, &command) == vk::Result::eSuccess, "command buffer");
 	const vk::CommandBufferBeginInfo begin {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
 	Require(command.begin(&begin) == vk::Result::eSuccess, "begin");
-	const vk::BufferCopy in {.srcOffset = 0, .dstOffset = offset, .size = size};
-	command.copyBuffer(source.buffer, mirror, 1, &in);
+	uint64_t position = 0;
+	for (const auto& piece: pieces) {
+		const vk::BufferCopy in {.srcOffset = position, .dstOffset = piece.offset, .size = piece.size};
+		command.copyBuffer(source.buffer, piece.buffer, 1, &in);
+		position += piece.size;
+	}
 	const vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
 	                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead};
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0,
 	                        nullptr, 0, nullptr);
-	const vk::BufferCopy out {.srcOffset = offset, .dstOffset = 0, .size = size};
-	command.copyBuffer(mirror, target.buffer, 1, &out);
+	position = 0;
+	for (const auto& piece: pieces) {
+		const vk::BufferCopy out {.srcOffset = piece.offset, .dstOffset = position, .size = piece.size};
+		command.copyBuffer(piece.buffer, target.buffer, 1, &out);
+		position += piece.size;
+	}
 	const vk::MemoryBarrier host {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
 	                              .dstAccessMask = vk::AccessFlagBits::eHostRead};
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &host, 0, nullptr,
@@ -229,6 +259,85 @@ bool RoundTrip(const GraphicContext& graphics, vk::Buffer mirror, uint64_t offse
 	const bool same = std::memcmp(source.mapped, target.mapped, size) == 0;
 	device.destroyCommandPool(pool);
 	return same;
+}
+
+bool RoundTrip(const GraphicContext& graphics, vk::Buffer mirror, uint64_t offset, uint64_t size, uint32_t seed) {
+	const std::array pieces {BufferPiece {mirror, offset, size}};
+	return RoundTrip(graphics, pieces, seed);
+}
+
+int SplitBuffers() {
+	Device      gpu;
+	std::string why;
+	if (!Open(gpu, true, why, true)) {
+		std::printf("%s: skipped, %s\n", Name, why.c_str());
+		return SkippedExit;
+	}
+	auto&                                graphics = gpu.graphics;
+	vk::PhysicalDeviceVulkan13Properties limits {};
+	vk::PhysicalDeviceProperties2        properties {.pNext = &limits};
+	graphics.physical_device.getProperties2(&properties);
+	const uint64_t space = properties.properties.limits.sparseAddressSpaceSize;
+	const uint64_t chunk = std::min({4 * GiB, space / 2, limits.maxBufferSize}) & ~(GuestMirror::WindowSize - 1);
+	if (chunk < GiB) {
+		std::printf("%s: skipped, the device cannot reserve two sparse buffers of at least 1 GiB\n", Name);
+		return SkippedExit;
+	}
+	const uint64_t reservation = chunk + chunk / 2;
+	const auto capacity = (reservation + GuestMirror::WindowSize - 1) & ~(GuestMirror::WindowSize - 1);
+	const std::array sizes {capacity};
+	GuestMirror mirror(graphics, sizes, 0, capacity, chunk);
+	Require(mirror.Size() == capacity, "the mirror allocates both compliant sparse buffers");
+	Require(mirror.MapWindows(0, reservation, true), "a window reservation can span two buffers");
+	Require(mirror.Offset(chunk - 1) == chunk - 1 && mirror.Offset(chunk) == chunk &&
+	            mirror.Offset(reservation - 1) == reservation - 1,
+	        "window offsets cover both sides of the boundary and the end of the reservation");
+	const auto block = mirror.BlockSize();
+	const auto tail = chunk - block;
+	const auto end = (reservation - 1) & ~(block - 1);
+	const auto left = mirror.Storage(mirror.Offset(tail));
+	const auto right = mirror.Storage(mirror.Offset(chunk));
+	const auto last = mirror.Storage(mirror.Offset(end));
+	Require(left.buffer && right.buffer && left.buffer != right.buffer && last.buffer == right.buffer,
+	        "storage lookup selects the buffer for each window");
+	Require(left.offset == tail && left.bytes == block && right.offset == 0 && right.bytes == capacity - chunk &&
+	            last.offset == end - chunk && !mirror.Storage(capacity).buffer,
+	        "each span reports its local bounds, including the shorter second buffer");
+	Require(mirror.ContiguousSize(tail, 2 * block) == block &&
+	            mirror.ContiguousSize(chunk, block) == block,
+	        "a contiguous buffer range ends at the storage boundary");
+	const vk::BufferDeviceAddressInfo from_left {.buffer = left.buffer};
+	const vk::BufferDeviceAddressInfo from_right {.buffer = right.buffer};
+	Require(left.address == graphics.device.getBufferAddress(&from_left) + tail &&
+	            right.address == graphics.device.getBufferAddress(&from_right) &&
+	            last.address == right.address + end - chunk,
+	        "device addresses use the selected buffer base");
+	mirror.NoteRange(tail, 2 * block);
+	mirror.NoteRange(end, block);
+	mirror.Flush();
+	mirror.WaitIdle();
+	Require(mirror.Ready(tail, 2 * block) && mirror.Ready(end, block),
+	        "the same bind command makes both sides and the last block ready");
+	const std::array pieces {BufferPiece {left.buffer, left.offset, block},
+	                         BufferPiece {right.buffer, right.offset, block}};
+	Require(RoundTrip(graphics, pieces, 19), "a split copy preserves all bytes across the boundary");
+	Require(RoundTrip(graphics, last.buffer, last.offset, block, 23), "the last block of the reservation holds data");
+	mirror.Release({{tail, chunk + block}});
+	mirror.WaitIdle();
+	Require(!mirror.IsBound(tail) && !mirror.IsBound(chunk) && mirror.Ready(end, block) &&
+	            mirror.BoundBytes() == block,
+	        "releasing a boundary range leaves the unrelated block bound");
+	mirror.NoteRange(tail, 2 * block);
+	mirror.Flush();
+	mirror.WaitIdle();
+	Require(mirror.Ready(tail, 2 * block) && RoundTrip(graphics, pieces, 29),
+	        "both sides can be rebound and copied again");
+	Require(mirror.Teardown().blocks == 3, "teardown unbinds blocks from both storage buffers");
+	std::printf("%s: split buffers, %llu MiB reserved across %llu and %llu MiB buffers\n", Name,
+	            static_cast<unsigned long long>(reservation >> 20), static_cast<unsigned long long>(chunk >> 20),
+	            static_cast<unsigned long long>((capacity - chunk) >> 20));
+	std::printf("%s: ok\n", Name);
+	return 0;
 }
 
 bool UpdateOutsideMirror(const GraphicContext& graphics) {
@@ -539,6 +648,7 @@ int Teardown() {
 }
 
 int main(int argc, char** argv) {
+	if (argc > 1 && std::strcmp(argv[1], "split-buffers") == 0) return SplitBuffers();
 	if (argc > 1 && std::strcmp(argv[1], "teardown") == 0) {
 		const int result = Teardown();
 		if (g_failures != 0) {
