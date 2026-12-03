@@ -29,8 +29,11 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawReplay.h"
 #include "graphics/host_gpu/renderer/drawTemplates.h"
 #include "graphics/host_gpu/renderer/meshDrawSplit.h"
+#include "graphics/host_gpu/renderer/programProbe.h"
+#include "graphics/host_gpu/renderer/slotDump.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -2115,6 +2118,47 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 	                  index_addr);
 }
 
+static void LogProbeProgram(const DrawRenderState& state, const DrawTargets& targets) {
+	const auto& stage    = state.ps_input_info.stage;
+	const auto& program  = stage.module->info;
+	const auto& snapshot = *stage.resources;
+	std::string line     = fmt::format("[kyty-probe] #{} ps {:016x} vs {:016x} colors", ProgramProbe::Number(program.shader_hash),
+	                                   program.shader_hash, state.vertex_info[0].stage.module->info.shader_hash);
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		line += fmt::format(" {}:{}", targets.colors[i].target_slot,
+		                    static_cast<int>(targets.colors[i].desc.info.pixel_format));
+	}
+	line += fmt::format(" depth {} test {} write {} op {}", static_cast<int>(targets.depth.desc.info.pixel_format),
+	                    targets.depth.depth_test_enable ? 1 : 0, targets.depth.depth_write_enable ? 1 : 0,
+	                    static_cast<int>(targets.depth.depth_compare_op));
+	for (uint32_t i = 0; i < program.info.images.size(); i++) {
+		const auto& image = program.info.images[i];
+		if (image.heap || image.table != ShaderRecompiler::IR::ImageResource::NoImageTable || i >= snapshot.images.size() ||
+		    snapshot.images[i].dword_count < 8u) {
+			line += fmt::format(" | t{} src={} {}", i, image.source,
+			                    image.heap ? "heap" : image.table != ShaderRecompiler::IR::ImageResource::NoImageTable ? "table" : "none");
+			continue;
+		}
+		const auto r = DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]);
+		line += fmt::format(" | t{} src={} fmt={} tile={} type={} {}x{}x{} lv={}-{} max={} minlod={} sel={:03o}{:o} bc={} addr={:x}{}",
+		                    i, image.source, static_cast<uint32_t>(r.Format()), static_cast<uint32_t>(r.TileMode()),
+		                    static_cast<uint32_t>(r.Type()), static_cast<uint32_t>(r.Width5()) + 1u,
+		                    static_cast<uint32_t>(r.Height5()) + 1u, static_cast<uint32_t>(r.Depth()) + 1u,
+		                    r.BaseLevel(), r.LastLevel(), r.MaxMip(), r.MinLod(), r.DstSelXYZ(), r.DstSelW(),
+		                    r.BCSwizzle(), r.Base40(), image.written ? " rw" : "");
+	}
+	for (uint32_t i = 0; i < program.info.samplers.size() && i < snapshot.samplers.size(); i++) {
+		if (snapshot.samplers[i].dword_count < 4u) continue;
+		const auto r = DecodeNativeDescriptor<ShaderSamplerResource>(snapshot.samplers[i]);
+		line += fmt::format(" | s{} xy={}{}{} mip={} bias={} lod={}-{} aniso={} filter={} unnorm={}", i, r.ClampX(),
+		                    r.ClampY(), r.ClampZ(), r.MipFilter(), static_cast<int16_t>((r.LodBias() ^ 0x2000u) - 0x2000u),
+		                    r.MinLod(), r.MaxLod(), r.MaxAnisoRatio(), r.FilterMode(), r.ForceUnormCoords() ? 1 : 0);
+		line += fmt::format(" mag={} min={}", r.XyMagFilter(), r.XyMinFilter());
+	}
+	line += '\n';
+	::Log::WriteToConsoleAndLog(line);
+}
+
 static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
                                const DrawCallInfo& draw, const DrawEmitInfo& emit) {
 	switch (ucfg.GetPrimType()) {
@@ -2674,6 +2718,22 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			GpuBreadcrumbs::NoteProgram(state.ps_plain && module.info.stage == ShaderType::Pixel && module.plain ? *module.plain : module);
 		}
 	}
+	bool probe_drop = false;
+	if (ProgramProbe::On()) [[unlikely]] {
+		const bool candidate = state.ps_active && static_cast<bool>(m_draw_targets->depth.image_id);
+		const auto ps_hash   = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0;
+		probe_drop           = ProgramProbe::Drop(ps_hash, candidate);
+		if (candidate && ProgramProbe::FirstSight(ps_hash)) {
+			LogProbeProgram(state, *m_draw_targets);
+		}
+	}
+	const bool replay = DrawReplay::On() && state.ps_active && !split_mesh_layers && !probe_drop &&
+	                    DrawReplay::Wanted(m_context, state.ps_input_info.stage.module->info.shader_hash);
+	if (SlotDump::On()) [[unlikely]] {
+		SlotDump::BeforeDraw(m_context, state.ps_active ? state.ps_input_info.stage.module : nullptr,
+		                     buffer.GetShaders().GetPs().ps_user_sgpr.value,
+		                     std::span<const RenderColorInfo>(m_draw_targets->colors, m_draw_targets->color_count));
+	}
 	if (split_mesh_layers) {
 		auto&      cache = m_context.GetTextureCache();
 		const auto rows  = mesh_task
@@ -2724,41 +2784,70 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			}
 		}
 	} else {
+		const auto emit_draw = [&] {
+			if (probe_drop) {
+			} else if (mesh_task) {
+				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+			} else if (mesh_active) {
+				const auto rows = MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
+				                                             limits.maxMeshWorkGroupTotalCount, mesh_groups);
+				MeshDrawSplit::ForEachDraw(draw.instance_count, rows, [&](uint32_t first, uint32_t count) {
+					if (first != 0) {
+						vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+						                        (PushData::MeshDrawDwordCount - 1u) * sizeof(uint32_t),
+						                        sizeof(uint32_t), &first);
+					}
+					vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
+				});
+			} else if (args_buffer.first == nullptr) {
+				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+			} else if (count_buffer.first != nullptr) {
+				if (draw.indexed) {
+					vk_buffer.drawIndexedIndirectCount(args_buffer.first->Handle(), args_buffer.second,
+					                                   count_buffer.first->Handle(), count_buffer.second,
+					                                   emit.indirect.count, emit.indirect.stride);
+				} else {
+					vk_buffer.drawIndirectCount(args_buffer.first->Handle(), args_buffer.second,
+					                            count_buffer.first->Handle(), count_buffer.second,
+					                            emit.indirect.count, emit.indirect.stride);
+				}
+			} else if (draw.indexed) {
+				vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
+				                              emit.indirect.count, emit.indirect.stride);
+			} else {
+				vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
+				                       emit.indirect.count, emit.indirect.stride);
+			}
+		};
+		if (replay && DrawReplay::BarrierFirst()) [[unlikely]] {
+			DrawReplay::Barrier(buffer);
+		}
 		buffer.BeginRendering(rendering);
 		pipeline.last_use = PipelineCache::UseClock();
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 		m_context.NoteFirstGuestCommand(false);
-		if (mesh_task) {
-			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
-		} else if (mesh_active) {
-			const auto rows = MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
-			                                             limits.maxMeshWorkGroupTotalCount, mesh_groups);
-			MeshDrawSplit::ForEachDraw(draw.instance_count, rows, [&](uint32_t first, uint32_t count) {
-				if (first != 0) {
-					vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
-					                        (PushData::MeshDrawDwordCount - 1u) * sizeof(uint32_t),
-					                        sizeof(uint32_t), &first);
-				}
-				vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
-			});
-		} else if (args_buffer.first == nullptr) {
-			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
-		} else if (count_buffer.first != nullptr) {
-			if (draw.indexed) {
-				vk_buffer.drawIndexedIndirectCount(args_buffer.first->Handle(), args_buffer.second,
-				                                   count_buffer.first->Handle(), count_buffer.second,
-				                                   emit.indirect.count, emit.indirect.stride);
-			} else {
-				vk_buffer.drawIndirectCount(args_buffer.first->Handle(), args_buffer.second,
-				                            count_buffer.first->Handle(), count_buffer.second,
-				                            emit.indirect.count, emit.indirect.stride);
-			}
-		} else if (draw.indexed) {
-			vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
-			                              emit.indirect.count, emit.indirect.stride);
-		} else {
-			vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
-			                       emit.indirect.count, emit.indirect.stride);
+		emit_draw();
+		if (replay) [[unlikely]] {
+			DrawReplay::DrawFacts facts;
+			facts.ps_hash        = state.ps_input_info.stage.module->info.shader_hash;
+			facts.vs_hash        = state.vertex_info[0].stage.module->info.shader_hash;
+			facts.depth_address  = m_draw_targets->depth.image_id
+			                           ? m_context.GetTextureCache().GetImage(m_draw_targets->depth.image_id).info.data.address
+			                           : 0;
+			facts.index_count    = draw.index_count;
+			facts.instance_count = draw.instance_count;
+			facts.indirect_count = emit.indirect.address != 0 ? emit.indirect.count : 0;
+			facts.indexed        = draw.indexed;
+			facts.mesh           = mesh_active;
+			const std::span<const RenderColorInfo> colors(m_draw_targets->colors, m_draw_targets->color_count);
+			DrawReplay::AfterDraw(m_context, buffer, colors, pixel, facts, 1);
+			auto again = rendering;
+			again.depth_stencil_attachment.depth_clear   = false;
+			again.depth_stencil_attachment.stencil_clear = false;
+			buffer.BeginRendering(again);
+			vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+			emit_draw();
+			DrawReplay::AfterDraw(m_context, buffer, colors, pixel, facts, 2);
 		}
 	}
 	if (profiling && failures == Common::FrameProfile::FailureSerial()) {
@@ -2780,7 +2869,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	                     thin_refuse(draw.indexed && index_source.host_data == nullptr, Thin::Refusal::IndexBuffer) |
 	                     thin_refuse(index_source.host_data != nullptr, Thin::Refusal::CpuConsumed) |
 	                     thin_refuse(mesh_active, Thin::Refusal::MeshDraw) |
-	                     thin_refuse(!m_render_targets_reused, Thin::Refusal::Targets));
+	                     thin_refuse(!m_render_targets_reused, Thin::Refusal::Targets) |
+	                     thin_refuse(SlotDump::On() || DrawReplay::On(), Thin::Refusal::Checks));
 
 	if (shader_write_stages) {
 		buffer.DeferShaderWriteBarrier(shader_write_stages);

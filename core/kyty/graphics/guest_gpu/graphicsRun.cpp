@@ -26,6 +26,9 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
+#include "graphics/host_gpu/renderer/programProbe.h"
+#include "graphics/host_gpu/renderer/drawReplay.h"
+#include "graphics/host_gpu/renderer/slotDump.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -4413,6 +4416,9 @@ void CommandProcessor::WriteLodStats(void* dst, uint32_t size, uint32_t control)
 
 #if defined(ANYPS5_KYTY)
 static void NoteAbFlip() {
+	if (ProgramProbe::On()) [[unlikely]] ProgramProbe::AtFlip();
+	if (SlotDump::On()) [[unlikely]] SlotDump::AtFlip();
+	if (DrawReplay::On()) [[unlikely]] DrawReplay::AtFlip();
 	if (!Common::Ab::Configured()) return;
 	for (const auto& line: Common::Ab::AtFlip()) ::Log::WriteToConsoleAndLog(line);
 }

@@ -3218,6 +3218,31 @@ void ImageHeap::WriteDescriptors() {
 	m_writes.clear();
 }
 
+void ImageHeap::ForEachSlot(const std::function<void(const SlotState&)>& visit) const {
+	for (uint32_t index = 0; index < m_elements.size(); ++index) {
+		const auto& element = m_elements[index];
+		if (element.key.value.dword_count == 0 && !element.image) continue;
+		SlotState slot;
+		slot.index      = index;
+		slot.value      = &element.key.value;
+		slot.profile    = element.key.profile;
+		slot.serial     = element.serial;
+		slot.format     = element.format;
+		slot.view_type  = element.view_type;
+		slot.base_level = element.base_level;
+		slot.base_layer = element.base_layer;
+		slot.kind       = element.kind;
+		slot.refs       = element.refs;
+		slot.generation = element.generation;
+		slot.state      = static_cast<uint32_t>(element.state);
+		slot.table      = element.table;
+		slot.freed      = element.freed;
+		slot.parked     = element.parked;
+		slot.has_view   = static_cast<bool>(element.view);
+		visit(slot);
+	}
+}
+
 void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
                        vk::PipelineLayout layout) {
 	KYTY_PROFILER_FUNCTION();
@@ -3235,6 +3260,21 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	cost.lists += m_active_lists.size();
 	UploadLists(buffer);
 	lap(cost.list_barriers);
+	if (m_keep_tables) [[unlikely]] {
+		m_kept_tables.clear();
+		for (const auto* view: m_active) {
+			if (view->buffer) {
+				m_kept_tables.push_back({view->buffer->Handle(), view->buffer->BufferDeviceAddress(), view->buffer->Size(),
+				                         view->memory.base, view->memory.size, false});
+			}
+		}
+		for (const auto* list: m_active_lists) {
+			if (list->buffer) {
+				m_kept_tables.push_back(
+				    {list->buffer->Handle(), list->buffer->BufferDeviceAddress(), list->buffer->Size(), 0, 0, true});
+			}
+		}
+	}
 	m_active_lists.clear();
 	m_active.clear();
 	Retire();

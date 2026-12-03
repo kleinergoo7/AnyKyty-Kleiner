@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/rayTracingCheck.h"
 #include "graphics/host_gpu/renderer/rtOffAmbient.h"
+#include "graphics/host_gpu/renderer/slotDump.h"
 #include "graphics/host_gpu/renderer/waveSplitCheck.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -776,6 +777,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 		pipeline.last_use = PipelineCache::UseClock();
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+		if (rt_pass == 0 && SlotDump::On()) [[unlikely]] {
+			SlotDump::BeforeDispatch(m_context, *input_info.stage.module, bindings,
+			                         buffer.GetShaders().GetCs().cs_user_sgpr.value);
+		}
 		m_context.NoteFirstGuestCommand(true);
 		constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 		const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
@@ -799,6 +804,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 1 : 3);
 		if (rt_pass == 0) {
 			RunRtOffAmbient(m_rt_off_ambient, m_context, vk_buffer, *input_info.stage.module, bindings);
+			if (SlotDump::On()) [[unlikely]] {
+				SlotDump::AfterDispatch(m_context, *input_info.stage.module, bindings,
+				                        buffer.GetShaders().GetCs().cs_user_sgpr.value);
+			}
 		}
 		NoteLinkedDispatch(*input_info.stage.module, pipeline);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
@@ -1140,9 +1149,17 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	if (GpuBreadcrumbs::PerOperation()) GpuBreadcrumbs::NoteProgram(*input_info.stage.module);
 	pipeline.last_use = PipelineCache::UseClock();
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	if (SlotDump::On()) [[unlikely]] {
+		SlotDump::BeforeDispatch(m_context, *input_info.stage.module, bindings,
+		                         buffer.GetShaders().GetCs().cs_user_sgpr.value);
+	}
 	m_context.NoteFirstGuestCommand(true);
 	vk_buffer.dispatchIndirect(stream.Handle(), scratch_offset);
 	RunRtOffAmbient(m_rt_off_ambient, m_context, vk_buffer, *input_info.stage.module, bindings);
+	if (SlotDump::On()) [[unlikely]] {
+		SlotDump::AfterDispatch(m_context, *input_info.stage.module, bindings,
+		                        buffer.GetShaders().GetCs().cs_user_sgpr.value);
+	}
 	NoteLinkedDispatch(*input_info.stage.module, pipeline);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
@@ -1327,10 +1344,18 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		pipeline.last_use = PipelineCache::UseClock();
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 0 : 2);
+		if (rt_pass == 0 && SlotDump::On()) [[unlikely]] {
+			SlotDump::BeforeDispatch(m_context, *input_info.stage.module, bindings,
+			                         buffer.GetShaders().GetCs().cs_user_sgpr.value);
+		}
 		m_context.NoteFirstGuestCommand(true);
 		vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
 		if (rt_pass == 0) {
 			RunRtOffAmbient(m_rt_off_ambient, m_context, vk_buffer, *input_info.stage.module, bindings);
+			if (SlotDump::On()) [[unlikely]] {
+				SlotDump::AfterDispatch(m_context, *input_info.stage.module, bindings,
+				                        buffer.GetShaders().GetCs().cs_user_sgpr.value);
+			}
 		}
 		NoteLinkedDispatch(*input_info.stage.module, pipeline);
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 1 : 3);

@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -101,6 +102,39 @@ public:
 		uint32_t reported_ms   = 0;
 	};
 	[[nodiscard]] const ReadStats& Reads() const noexcept { return m_read_stats; }
+
+	struct TableRange {
+		vk::Buffer        buffer;
+		vk::DeviceAddress address    = 0;
+		uint64_t          size       = 0;
+		uint64_t          guest_base = 0;
+		uint64_t          guest_size = 0;
+		bool              list       = false;
+	};
+	struct SlotState {
+		uint32_t                                     index      = 0;
+		const ShaderRecompiler::IR::DescriptorValue* value      = nullptr;
+		uint32_t                                     profile    = 0;
+		uint64_t                                     serial     = 0;
+		vk::Format                                   format     = vk::Format::eUndefined;
+		vk::ImageViewType                            view_type  = vk::ImageViewType::e2D;
+		uint32_t                                     base_level = 0;
+		uint32_t                                     base_layer = 0;
+		uint32_t                                     kind       = 0;
+		uint32_t                                     refs       = 0;
+		uint32_t                                     generation = 0;
+		uint32_t                                     state      = 0;
+		bool                                         table      = false;
+		bool                                         freed      = false;
+		bool                                         parked     = false;
+		bool                                         has_view   = false;
+	};
+	void KeepTables(bool keep) {
+		m_keep_tables = keep;
+		m_kept_tables.clear();
+	}
+	[[nodiscard]] std::vector<TableRange> TakeTables() { return std::exchange(m_kept_tables, {}); }
+	void ForEachSlot(const std::function<void(const SlotState&)>& visit) const;
 
 private:
 	using DescriptorValue = ShaderRecompiler::IR::DescriptorValue;
@@ -553,6 +587,8 @@ private:
 	std::unordered_map<ListKey, List, ListKeyHash>                      m_lists;
 	std::vector<View*>                                                  m_active;
 	std::vector<List*>                                                  m_active_lists;
+	std::vector<TableRange>                                             m_kept_tables;
+	bool                                                                m_keep_tables = false;
 	uint64_t                                                            m_draw         = 1;
 	uint64_t                                                            m_admission_draw = 0;
 	uint64_t                                                            m_suspend_draw = 0;
