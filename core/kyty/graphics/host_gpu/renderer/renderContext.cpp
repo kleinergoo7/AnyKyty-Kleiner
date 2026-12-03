@@ -1082,6 +1082,14 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 			base = user_data[index] | (static_cast<uint64_t>(user_data[index + 1u]) << 32u);
 			return true;
 		};
+		const auto word_of = [&](uint32_t reg, uint64_t& word) {
+			const auto index = static_cast<uint64_t>(reg) - program.user_data_base;
+			if (reg < program.user_data_base || index >= user_data.size()) {
+				return false;
+			}
+			word = user_data[index];
+			return true;
+		};
 		for (const auto& window: program.info.dma_windows) {
 			uint64_t base = 0;
 			if (!base_of(window.base_register, base)) {
@@ -1130,10 +1138,10 @@ bool RenderContext::SynchronizeDmaReach(std::span<const ShaderStageRuntime* cons
 		for (const auto& buffer: program.info.self_sized_buffers) {
 			uint64_t low  = 0;
 			uint64_t high = 0;
-			if (!base_of(buffer.base_low_register, low) || !base_of(buffer.base_high_register, high)) {
+			if (!word_of(buffer.base_low_register, low) || !word_of(buffer.base_high_register, high)) {
 				return failed(BdaFullSyncReason::MissingUserData);
 			}
-			const auto base = (low & 0xffffffffu) | ((high & 0xffffu) << 32u);
+			const auto base = low | ((high & 0xffffu) << 32u);
 			if (base == 0) {
 				continue;
 			}
