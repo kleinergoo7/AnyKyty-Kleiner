@@ -70,6 +70,12 @@ void ReleaseRecorderBuffer(Recorder& recorder) {
     if (memory != recorder.memory.data()) GuestHeap::GuestHeapFree_nid_postfix(memory);
 }
 
+void SubmitAndWait(const Apr::CommandBufferObject& buffer, std::uint32_t priority = 0) {
+    std::uint32_t id = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, priority, &id) == 0 && id != 0);
+    Require(sceKernelAprWaitCommandBuffer(id) == 0);
+}
+
 void RequireAppended(const Recorder& recorder, std::uint32_t offset, std::uint32_t commands, Apr::Opcode opcode, std::uint64_t measured) {
     Require(recorder.Offset() == offset + measured);
     Require(recorder.Commands() == commands + 1);
@@ -252,7 +258,7 @@ void TestSubmission() {
     Require(sceAmprCommandBufferPopMarker(&recorder.buffer) == 0);
     Require(sceAmprCommandBufferWriteAddressOnCompletion(&recorder.buffer, &second, 0x2222) == 0);
     Require(recorder.Commands() == 8);
-    Require(sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0) == 0);
+    SubmitAndWait(recorder.buffer, 0);
     Require(first == 0x1111 && second == 0x2222);
 }
 
@@ -264,7 +270,7 @@ void TestKernelEventQueue() {
     Recorder recorder;
     Require(sceAmprCommandBufferWriteKernelEventQueue_04_00(&recorder.buffer, static_cast<std::uint64_t>(eq), 7, 0x1234, 0) == 0);
     RequireAppended(recorder, 0, 0, Apr::Opcode::WriteKernelEventQueue, sceAmprMeasureCommandSizeWriteKernelEventQueue_04_00(static_cast<std::uint64_t>(eq), 7, 0x1234));
-    Require(sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0) == 0);
+    SubmitAndWait(recorder.buffer, 0);
     KernelEvent event{};
     int count = 0;
     const KernelUseconds poll = 0;
@@ -305,7 +311,11 @@ void TestWaits() {
     Require(sceAmprCommandBufferWaitOnAddress(&recorder.buffer, &value, 9, 2, 1) == 0);
     Require(sceAmprCommandBufferWaitOnAddress(&recorder.buffer, &value, 4, 3, 0) == 0);
     Require(sceAmprCommandBufferWriteAddressOnCompletion(&recorder.buffer, &done, 1) == 0);
-    auto submitted = std::async(std::launch::async, [&]() { return sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0); });
+    auto submitted = std::async(std::launch::async, [&]() {
+        std::uint32_t id = 0;
+        if (sceKernelAprSubmitCommandBufferAndGetId(&recorder.buffer, 0, &id) != 0 || id == 0) return -1;
+        return sceKernelAprWaitCommandBuffer(id);
+    });
     Require(submitted.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     Require(submitted.get() == 0 && done == 1);
 }
@@ -367,7 +377,7 @@ void TestCounters() {
     Require(sceAmprCommandBufferWaitOnCounter(&recorder.buffer, 7, 8, 1, 1) == 0);
     Require(sceAmprCommandBufferWriteAddressFromCounterOnCompletion(&recorder.buffer, &single, 6) == 0);
     Require(sceAmprCommandBufferWriteAddressFromCounterPairOnCompletion(&recorder.buffer, &pair, 6) == 0);
-    Require(sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0) == 0);
+    SubmitAndWait(recorder.buffer, 0);
     Require(single == 7 && pair == (7ull | (9ull << 32u)));
 }
 
@@ -464,7 +474,7 @@ void TestNopPadding() {
     Require(recorder.Offset() == 68 && recorder.Commands() == 4);
     Require(sceAmprCommandBufferNopWithData(&recorder.buffer, 0, nullptr) == 0);
     Require(recorder.Offset() == 72 && recorder.Commands() == 5);
-    Require(sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0) == 0);
+    SubmitAndWait(recorder.buffer, 0);
     Require(done == 1);
     ReleaseRecorderBuffer(recorder);
 
@@ -476,7 +486,7 @@ void TestNopPadding() {
     Require(sceAmprCommandBufferNopWithData(&odd.buffer, 2, nullptr) == 0);
     Require(sceAmprCommandBufferNop(&odd.buffer, 1) == 0);
     Require(odd.Offset() == 4 + sizeof(Apr::WriteAddressCommand) + 12 + 4);
-    Require(sceKernelAprSubmitCommandBuffer(&odd.buffer, 0) == 0);
+    SubmitAndWait(odd.buffer, 0);
     Require(done == 2);
 }
 
@@ -494,7 +504,11 @@ void TestVersionedCommands() {
     Require(sceAmprCommandBufferWriteAddressFromCounter_04_00(&recorder.buffer, &single, 10, 1) == 0);
     Require(sceAmprCommandBufferWriteAddressFromCounterPair_04_00(&recorder.buffer, &pair, 10, 0) == 0);
     Require(sceAmprCommandBufferWriteAddressFromTimeCounter_04_00(&recorder.buffer, &time, 1) == 0);
-    auto submitted = std::async(std::launch::async, [&]() { return sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0); });
+    auto submitted = std::async(std::launch::async, [&]() {
+        std::uint32_t id = 0;
+        if (sceKernelAprSubmitCommandBufferAndGetId(&recorder.buffer, 0, &id) != 0 || id == 0) return -1;
+        return sceKernelAprWaitCommandBuffer(id);
+    });
     Require(submitted.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     Require(submitted.get() == 0 && single == 3 && pair == (3ull | (4ull << 32u)) && time != 0);
 
@@ -526,7 +540,11 @@ void TestVersionedCommands() {
 }
 
 void SubmitWithin10Seconds(const Recorder& recorder) {
-    auto submitted = std::async(std::launch::async, [&]() { return sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0); });
+    auto submitted = std::async(std::launch::async, [&]() {
+        std::uint32_t id = 0;
+        if (sceKernelAprSubmitCommandBufferAndGetId(&recorder.buffer, 0, &id) != 0 || id == 0) return -1;
+        return sceKernelAprWaitCommandBuffer(id);
+    });
     Require(submitted.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
     Require(submitted.get() == 0);
 }
@@ -698,7 +716,7 @@ void TestZeroFilledBuffer() {
     Require(sceAmprAprCommandBufferReadFile(&buffer, &gatherState, &scatterState, fileId, data.data(), data.size(), 64) == 0);
     Require(sceAmprCommandBufferWriteAddressOnCompletion(&buffer, &done, 0x1234567) == 0);
     Require(sceAmprCommandBufferWriteKernelEventQueue_04_00(&buffer, static_cast<std::uint64_t>(eq), 0, 0, 0) == 0);
-    Require(sceKernelAprSubmitCommandBuffer(&buffer, 1) == 0);
+    SubmitAndWait(buffer, 1);
     Require(MatchesFile(data.data(), 64, data.size()) && done == 0x1234567);
 
     KernelEvent event{};
@@ -747,7 +765,7 @@ void TestReadPastEndOfFileZeroFills() {
     Require(sceAmprAprCommandBufferReadFileGather(&recorder.buffer, &recorder.gatherState, &recorder.scatterState, 8, 0) == 0);
     Require(sceAmprAprCommandBufferReadFile(&recorder.buffer, &recorder.gatherState, &recorder.scatterState, fileId, atEnd.data(), atEnd.size(), size - 1) == 0);
     Require(sceAmprAprCommandBufferReadFile(&recorder.buffer, &recorder.gatherState, &recorder.scatterState, fileId, pastEnd.data(), pastEnd.size(), 4096) == 0);
-    Require(sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0) == 0);
+    SubmitAndWait(recorder.buffer, 0);
     Require(MatchesFile(whole.data(), 1, size - 1) && whole[size - 1] == 0);
     for (std::size_t index = 0; index < 16; ++index) Require(continued[index] == 0);
     Require(MatchesFile(continued.data() + 16, 1, 8));
@@ -1023,7 +1041,7 @@ void TestGatherScatter() {
     Require(sceAmprAprCommandBufferReadFileGather(&compact.buffer, &compact.gatherState, &compact.scatterState, 8, 108) == 0);
     Require(sceAmprAprCommandBufferReadFileGather(&compact.buffer, &compact.gatherState, &compact.scatterState, 8, 116) == 0);
     Require(compact.Offset() == 64);
-    Require(sceKernelAprSubmitCommandBuffer(&compact.buffer, 0) == 0);
+    SubmitAndWait(compact.buffer, 0);
     Require(MatchesFile(compactData.data(), 100, compactData.size()));
 
     Recorder recorder;
@@ -1768,7 +1786,7 @@ void TestWriteAddressCommand() {
     Require(sceAmprMeasureCommandSizeWriteAddress_04_00() == sizeof(Apr::WriteAddressCommand));
     Require(sceAmprMeasureCommandSizeWriteKernelEventQueue_04_00(0, 0, 0) == sizeof(Apr::WriteKernelEventQueueCommand));
     Require(sceAmprCommandBufferGetType(&recorder.buffer) == static_cast<std::uint32_t>(Apr::BufferType::Apr));
-    Require(sceKernelAprSubmitCommandBuffer(&recorder.buffer, 0) == 0);
+    SubmitAndWait(recorder.buffer, 0);
     Require(target == 0x1122334455667788ull);
     Apr::CommandBufferObject generic{};
     Require(sceAmprCommandBufferConstructor(&generic) == 0);
