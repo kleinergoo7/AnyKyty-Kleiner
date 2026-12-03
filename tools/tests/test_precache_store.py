@@ -56,6 +56,8 @@ def pipeline(*identities):
 
 
 def libraries_available():
+    if os.name == "nt":
+        return False
     try:
         cache_store.xxh3()
         cache_store.zstd_decompress()
