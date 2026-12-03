@@ -29,10 +29,10 @@ SHA = re.compile(r"[0-9a-f]{40}")
 CONTEXT_BYTES = 400_000
 BLOB_BYTES = 512_000
 MAX_FILES = 100
-TOOL_TURNS = 4
-TOOL_CALLS = 16
+TOOL_TURNS = 12
+TOOL_CALLS = 40
 TOOL_RESULT_CHARS = 6000
-REVIEW_SECONDS = 420
+REVIEW_SECONDS = 720
 URL = r"\b[a-z][a-z0-9+.-]*://|www\.|\bmailto:"
 CONTROL = r"[\x00-\x08\x0b-\x1f\x7f]"
 
@@ -228,7 +228,14 @@ def model_review(context, key, sources, deadline):
             payload["tools"] = REVIEW_TOOLS
             if not use_tools:
                 payload["tool_choice"] = {"type": "none"}
-        result = ask_model(payload, key, min(300 if is_pull else 120, remaining))
+                if turn and messages[-1]["role"] == "user" and not payload.get("closing"):
+                    payload["closing"] = True
+                    messages[-1]["content"].append({"type": "text", "text": (
+                        "The read-only tools are now closed. Write the final decision from the evidence "
+                        "gathered: every grounded finding with its line, and in the body what you checked "
+                        "and what is left open. Fill the private reason."
+                    )})
+        result = ask_model({k: v for k, v in payload.items() if k != "closing"}, key, min(300 if is_pull else 120, remaining))
         usage = result.get("usage", {})
         input_tokens += usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
         blocks = result.get("content", [])
