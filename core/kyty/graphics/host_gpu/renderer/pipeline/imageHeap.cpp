@@ -1182,7 +1182,6 @@ void ImageHeap::Retire() {
 		    m_elements[entry.last.index].dcc_settled = false;
 		    return true;
 	    }) != 0u) {
-		m_dcc_settled_dirty = true;
 		RebuildDccSettledBounds();
 	}
 	if (std::erase_if(m_dcc_watched, [&](const DccEntry& entry) {
@@ -1190,7 +1189,6 @@ void ImageHeap::Retire() {
 		    m_elements[entry.last.index].dcc_watched = false;
 		    return true;
 	    }) != 0u) {
-		m_dcc_watched_dirty = true;
 		RebuildDccWatchedBounds();
 	}
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
@@ -2530,6 +2528,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		return static_cast<bool>(id);
 	});
 	lap(cost.update_barriers);
+	m_batch_repends = true;
 	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
 	const auto resolve = [&](const Element& element) {
 		const auto& profile        = m_profiles[element.key.profile];
@@ -2612,8 +2611,6 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		const auto gc_tick       = textures.m_gc_tick;
 		if (!m_dcc_settled.empty() && !m_verify_discovery && !m_dcc_settled_dirty &&
 		    !m_dcc_settled_filter.Empty()) {
-			const GuestRange bounds {m_dcc_settled_filter.MinAddr(),
-			                         m_dcc_settled_filter.MaxEnd() - m_dcc_settled_filter.MinAddr()};
 			if (image_epoch != m_dcc_settled_image_epoch) {
 				bool       overlaps = false;
 				const bool known    = textures.ForEachImageSetChangeSince(
@@ -2622,9 +2619,13 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				    });
 				if (known && !overlaps) m_dcc_settled_image_epoch = image_epoch;
 			}
-			if (mapping_epoch != m_dcc_settled_mapping_epoch &&
-			    !m_context.UnmappedSince(m_dcc_settled_mapping_epoch, bounds.address, bounds.size)) {
-				m_dcc_settled_mapping_epoch = mapping_epoch;
+			if (mapping_epoch != m_dcc_settled_mapping_epoch) {
+				bool       overlaps = false;
+				const bool known    = m_context.ForEachUnmapSince(
+				    m_dcc_settled_mapping_epoch, [&](uint64_t start, uint64_t size) {
+					    overlaps |= m_dcc_settled_filter.Overlaps({start, size});
+				    });
+				if (known && !overlaps) m_dcc_settled_mapping_epoch = mapping_epoch;
 			}
 			if (backing_epoch != m_dcc_settled_backing_epoch) {
 				m_backing_changes.clear();
@@ -2680,20 +2681,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 					return false;
 				});
 				if (m_dcc_settled.size() != before) RebuildDccSettledBounds();
-				const auto post_image_epoch   = textures.ImageSetEpoch();
-				const auto post_mapping_epoch = m_context.MappingEpoch();
-				const auto post_backing_epoch = LibKernel::Memory::BackingEpoch();
-				const auto post_clear_epoch   = textures.ColorClearEpoch();
-				const auto post_meta_epoch    = textures.SurfaceMetaInsertEpoch();
-				const auto post_gc_tick       = textures.m_gc_tick;
-				if (post_image_epoch == image_epoch && post_mapping_epoch == mapping_epoch &&
-				    post_backing_epoch == backing_epoch && post_clear_epoch == clear_epoch &&
-				    post_meta_epoch == meta_epoch && post_gc_tick == gc_tick) {
-					capture_settled_epochs(post_image_epoch, post_mapping_epoch, post_backing_epoch, post_clear_epoch,
-					                       post_meta_epoch, post_gc_tick);
-				} else {
-					m_dcc_settled_dirty = true;
-				}
+				capture_settled_epochs(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch, gc_tick);
 			} else {
 				++m_rebind_stats.dcc_settled_skips;
 			}
@@ -2736,11 +2724,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		const auto gc_tick       = textures.m_gc_tick;
 		const bool has_hot       = textures.HasHotPages();
 		if (!m_dcc_watched.empty() && !m_verify_discovery && !m_dcc_watched_dirty && !has_hot &&
-		    !m_dcc_watched_filter.Empty() && backing_epoch == m_dcc_watched_backing_epoch &&
-		    hot_gen == m_dcc_watched_hot_gen && clear_watch == m_dcc_watched_clear_watch &&
-		    change == m_dcc_watched_change) {
-			const GuestRange bounds {m_dcc_watched_filter.MinAddr(),
-			                         m_dcc_watched_filter.MaxEnd() - m_dcc_watched_filter.MinAddr()};
+		    !m_dcc_watched_filter.Empty() && hot_gen == m_dcc_watched_hot_gen &&
+		    clear_watch == m_dcc_watched_clear_watch && change == m_dcc_watched_change) {
 			if (image_epoch != m_dcc_watched_image_epoch) {
 				bool       overlaps = false;
 				const bool known    = textures.ForEachImageSetChangeSince(
@@ -2749,9 +2734,22 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				    });
 				if (known && !overlaps) m_dcc_watched_image_epoch = image_epoch;
 			}
-			if (mapping_epoch != m_dcc_watched_mapping_epoch &&
-			    !m_context.UnmappedSince(m_dcc_watched_mapping_epoch, bounds.address, bounds.size)) {
-				m_dcc_watched_mapping_epoch = mapping_epoch;
+			if (mapping_epoch != m_dcc_watched_mapping_epoch) {
+				bool       overlaps = false;
+				const bool known    = m_context.ForEachUnmapSince(
+				    m_dcc_watched_mapping_epoch, [&](uint64_t start, uint64_t size) {
+					    overlaps |= m_dcc_watched_filter.Overlaps({start, size});
+				    });
+				if (known && !overlaps) m_dcc_watched_mapping_epoch = mapping_epoch;
+			}
+			if (backing_epoch != m_dcc_watched_backing_epoch) {
+				m_backing_changes.clear();
+				if (LibKernel::Memory::BackingChangesSince(m_dcc_watched_backing_epoch, m_backing_changes) &&
+				    !std::ranges::any_of(m_backing_changes, [&](const auto& change) {
+					    return change.second != 0 && m_dcc_watched_filter.Overlaps({change.first, change.second});
+				    })) {
+					m_dcc_watched_backing_epoch = backing_epoch;
+				}
 			}
 			if (clear_epoch != m_dcc_watched_clear_epoch) {
 				bool       overlaps = false;
@@ -2778,8 +2776,9 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 				if (known && !overlaps) m_dcc_watched_gpu_epoch = gpu_epoch;
 			}
 			if (image_epoch == m_dcc_watched_image_epoch && mapping_epoch == m_dcc_watched_mapping_epoch &&
-			    clear_epoch == m_dcc_watched_clear_epoch && meta_epoch == m_dcc_watched_meta_epoch &&
-			    gpu_epoch == m_dcc_watched_gpu_epoch && gc_tick != m_dcc_watched_gc_tick) {
+			    backing_epoch == m_dcc_watched_backing_epoch && clear_epoch == m_dcc_watched_clear_epoch &&
+			    meta_epoch == m_dcc_watched_meta_epoch && gpu_epoch == m_dcc_watched_gpu_epoch &&
+			    gc_tick != m_dcc_watched_gc_tick) {
 				for (const auto& entry: m_dcc_watched) {
 					textures.GetImage(entry.last.sole_image).tick_accessed_last = gc_tick;
 				}
@@ -2807,24 +2806,13 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 					return false;
 				});
 				RebuildDccWatchedBounds();
-				const auto post_image_epoch   = textures.ImageSetEpoch();
-				const auto post_mapping_epoch = m_context.MappingEpoch();
-				const auto post_backing_epoch = LibKernel::Memory::BackingEpoch();
-				const auto post_clear_epoch   = textures.ColorClearEpoch();
-				const auto post_meta_epoch    = textures.SurfaceMetaInsertEpoch();
-				const auto post_gpu_epoch     = buffers.GpuWriteGeneration();
-				const auto post_hot_gen       = textures.HotPromotionCount();
-				const auto post_clear_watch   = textures.DccWatchClearEpoch();
-				const auto post_change        = Image::DccWatchedChangeEpoch();
-				const auto post_gc_tick       = textures.m_gc_tick;
-				if (!textures.HasHotPages() && post_image_epoch == image_epoch &&
-				    post_mapping_epoch == mapping_epoch && post_backing_epoch == backing_epoch &&
-				    post_clear_epoch == clear_epoch && post_meta_epoch == meta_epoch &&
-				    post_gpu_epoch == gpu_epoch && post_hot_gen == hot_gen &&
-				    post_clear_watch == clear_watch && post_change == change && post_gc_tick == gc_tick) {
-					capture_watched_epochs(post_image_epoch, post_mapping_epoch, post_backing_epoch, post_clear_epoch,
-					                       post_meta_epoch, post_gpu_epoch, post_hot_gen, post_clear_watch,
-					                       post_change, post_gc_tick);
+				const auto post_hot_gen     = textures.HotPromotionCount();
+				const auto post_clear_watch = textures.DccWatchClearEpoch();
+				const auto post_change      = Image::DccWatchedChangeEpoch();
+				if (!textures.HasHotPages() && post_hot_gen == hot_gen &&
+				    post_clear_watch == clear_watch && post_change == change) {
+					capture_watched_epochs(image_epoch, mapping_epoch, backing_epoch, clear_epoch, meta_epoch,
+					                       gpu_epoch, hot_gen, clear_watch, change, gc_tick);
 				} else {
 					m_dcc_watched_dirty = true;
 				}
@@ -2974,10 +2962,15 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 					m_held_image_epoch = image_epoch;
 				}
 			}
-			if (mapping_epoch != m_held_mapping_epoch &&
-			    !m_context.UnmappedSince(m_held_mapping_epoch, m_held_filter.MinAddr(),
-			                             m_held_filter.MaxEnd() - m_held_filter.MinAddr())) {
-				m_held_mapping_epoch = mapping_epoch;
+			if (mapping_epoch != m_held_mapping_epoch) {
+				bool       overlaps = false;
+				const bool known    = m_context.ForEachUnmapSince(
+				    m_held_mapping_epoch, [&](uint64_t start, uint64_t size) {
+					    overlaps |= m_held_filter.Overlaps({start, size});
+				    });
+				if (known && !overlaps) {
+					m_held_mapping_epoch = mapping_epoch;
+				}
 			}
 			if (backing_epoch != m_held_backing_epoch) {
 				m_backing_changes.clear();
@@ -3013,6 +3006,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 	}
 	lap(cost.retry_barriers);
+	m_batch_repends = false;
+	FlushRepends();
 	if (stale) Repoint();
 	Requeue();
 	m_rebind_stats.pending += m_pending.size();
