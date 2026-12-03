@@ -8,6 +8,7 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <vk_mem_alloc.h>
 
 #include <algorithm>
@@ -112,7 +113,7 @@ std::string Paths(uint8_t mask) {
 uint32_t History::Record(uint32_t slot, uint64_t tick, const char* kind, uint64_t submit_id, const char* callback) {
 	std::scoped_lock lock(mutex);
 	do { ++next; } while (next == 0 || operations.contains(next));
-	operations.emplace(next, Operation{slot, tick, kind, submit_id, callback, {}, {}});
+	operations.emplace(next, Operation{slot, tick, kind, submit_id, callback, {}, {}, nullptr, {}});
 	pending.at(slot).push_back(next);
 	return next;
 }
@@ -128,6 +129,13 @@ void History::AddDetail(uint32_t id, std::string detail) {
 	auto& text = operations.at(id).detail;
 	if (!text.empty()) text += ' ';
 	text += detail;
+}
+
+void History::AddGpuView(uint32_t id, const char* name, std::span<const uint8_t> bytes) {
+	std::scoped_lock lock(mutex);
+	auto& op = operations.at(id);
+	op.gpu_view_name = name;
+	op.gpu_view = bytes;
 }
 
 void History::Retire(uint32_t slot, uint64_t reached) {
@@ -156,6 +164,13 @@ std::string History::describeOperation(uint32_t id, bool include_finished) const
 	for (const auto& p: op.programs)
 		text += fmt::format(" {}=0x{:016x} module=0x{:016x} bvh={}", ShaderRecompiler::StageName(p.stage), p.hash, p.module, Paths(p.bvh_paths));
 	if (!op.detail.empty()) text += " " + op.detail;
+	if (found != operations.end() && op.gpu_view_name != nullptr && op.gpu_view.size() >= sizeof(uint32_t)) {
+		std::vector<uint32_t> words(op.gpu_view.size() / sizeof(uint32_t));
+		for (size_t i = 0; i < words.size(); ++i) {
+			words[i] = reinterpret_cast<const volatile uint32_t*>(op.gpu_view.data())[i];
+		}
+		text += fmt::format(" {}={}", op.gpu_view_name, fmt::join(words, ","));
+	}
 	return text;
 }
 
@@ -331,6 +346,10 @@ void NoteProgram(const ShaderModule& module) {
 
 void NoteDetail(std::string detail) {
 	if (g_current && g_current->id) g_history->AddDetail(g_current->id, std::move(detail));
+}
+
+void NoteGpuView(const char* name, std::span<const uint8_t> bytes) {
+	if (g_current && g_current->id) g_history->AddGpuView(g_current->id, name, bytes);
 }
 
 void ReportDeviceLost(GraphicContext& graphics, vk::Result result, const char* call, const char* scheduler, uint64_t tick) {

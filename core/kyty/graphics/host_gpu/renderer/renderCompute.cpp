@@ -1292,6 +1292,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			ThreadPass(m_indirect_thread_pass, m_context).Record(buffer.Handle(), infos, push, program.shader_hash);
 			dispatch_buffer = stream.Handle();
 			dispatch_offset = scratch_offset;
+			if (GpuBreadcrumbs::PerOperation() && stream.Mapped().size() >= scratch_offset + 3 * sizeof(uint32_t)) {
+				GpuBreadcrumbs::NoteGpuView("groups_gpu_view", stream.Mapped().subspan(scratch_offset, 3 * sizeof(uint32_t)));
+			}
 		}
 		CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 		               std::span {&descriptor_stage, 1u});

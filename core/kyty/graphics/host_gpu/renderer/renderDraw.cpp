@@ -2462,6 +2462,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			                                                       sizeof(uint32_t), false);
 			EXIT_IF(count_buffer.first == nullptr || (count_buffer.second & 3u) != 0);
 		}
+		if (GpuBreadcrumbs::PerOperation()) {
+			auto& cache = m_context.GetBufferCache();
+			GpuBreadcrumbs::NoteDetail(fmt::format(
+			    "host_indirect=0x{:x} records={} args_gpu_written={} count_gpu_written={} mesh_task={}",
+			    emit.indirect.address, emit.indirect.count, cache.HasGpuDirtyBytes(emit.indirect.address, size) ? 1 : 0,
+			    emit.indirect.count_address != 0 && cache.HasGpuDirtyBytes(emit.indirect.count_address, sizeof(uint32_t)) ? 1 : 0,
+			    mesh_task ? 1 : 0));
+		}
 	}
 	vk::ImageAspectFlags feedback_aspects;
 	RenderState rendering_state;

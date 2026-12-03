@@ -5,7 +5,9 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+
 namespace Libs::Graphics {
 
 struct GraphicContext;
@@ -47,6 +49,7 @@ void BeforeSubmit(CommandScheduler& scheduler);
 void AfterBegin(CommandScheduler& scheduler);
 void NoteProgram(const ShaderModule& module);
 void NoteDetail(std::string detail);
+void NoteGpuView(const char* name, std::span<const uint8_t> bytes);
 [[nodiscard]] bool NeedsBvhPaths(const ShaderModule& module);
 void ReportDeviceLost(GraphicContext& graphics, vk::Result result, const char* call, const char* scheduler, uint64_t tick);
 void Shutdown(GraphicContext& graphics);
