@@ -1499,6 +1499,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 	memory.unread.clear();
 	memory.gpu_bytes.Clear();
 	memory.words.assign(size / 4u, 0u);
+	++memory.words_epoch;
 	memory.fallback_draw = 0;
 	auto& scheduler = m_context.GetCommandScheduler();
 	for (auto& view: memory.views) {
@@ -1570,8 +1571,26 @@ void ImageHeap::AddBytes(View& view, uint64_t begin, uint64_t end, bool discover
 	if (!view.discover_all) view.found.push_back(range);
 }
 
+const std::vector<uint64_t>& ImageHeap::ProbeLeads(View& view) {
+	const auto& memory = view.memory;
+	if (view.leads_epoch == memory.words_epoch && view.leads_count == view.count) return view.leads;
+	const std::span<const uint32_t> words {memory.words};
+	const auto                      first = view.shape.first / 4u;
+	const auto                      step  = view.shape.step / 4u;
+	view.leads.clear();
+	for (uint32_t probe = 0; probe < view.count; ++probe) {
+		const auto at = first + uint64_t {probe} * step;
+		if (at < words.size()) view.leads.push_back(uint64_t {words[at]} << 32u | probe);
+	}
+	std::ranges::sort(view.leads);
+	view.leads_epoch = memory.words_epoch;
+	view.leads_count = view.count;
+	return view.leads;
+}
+
 void ImageHeap::Repend(const Key& key, uint32_t profile) {
 	const auto key_words = m_profiles[profile].r128 ? 4u : 8u;
+	const auto lead      = key.value.dwords[0];
 	for (const auto& memory: m_memories) {
 		const std::span<const uint32_t> words {memory->words};
 		for (const auto& view: memory->views) {
@@ -1579,12 +1598,14 @@ void ImageHeap::Repend(const Key& key, uint32_t profile) {
 			memory->gpu_bytes.ForEach([&](uint64_t begin, uint64_t end) {
 				AddBytes(*view, begin - memory->base, end - memory->base, false);
 			});
-			const auto first = view->shape.first / 4u;
-			const auto step  = view->shape.step / 4u;
-			for (uint32_t probe = 0; probe < view->count; ++probe) {
-				const auto at = first + uint64_t {probe} * step;
-				if (at < words.size() && words[at] == key.value.dwords[0] &&
-				    Slots::ReadKey(words, at, key_words) == key.value.dwords) {
+			const auto  first = view->shape.first / 4u;
+			const auto  step  = view->shape.step / 4u;
+			const auto& leads = ProbeLeads(*view);
+			for (auto it = std::ranges::lower_bound(leads, uint64_t {lead} << 32u);
+			     it != leads.end() && static_cast<uint32_t>(*it >> 32u) == lead; ++it) {
+				const auto probe = static_cast<uint32_t>(*it);
+				const auto at    = first + uint64_t {probe} * step;
+				if (Slots::ReadKey(words, at, key_words) == key.value.dwords) {
 					view->pending.push_back({probe, probe + 1u});
 				}
 			}
@@ -1718,6 +1739,7 @@ void ImageHeap::ApplyBytes(Memory& memory, uint64_t address, std::span<const uin
 		memory.synced = 0;
 	}
 	if (memory.fresh || memory.cpu_all) {
+		++memory.words_epoch;
 		std::memcpy(current, latest, length);
 		return;
 	}
@@ -1744,6 +1766,7 @@ void ImageHeap::ApplyBytes(Memory& memory, uint64_t address, std::span<const uin
 			at = last;
 		}
 	}
+	++memory.words_epoch;
 	std::memcpy(current, latest, length);
 	if (memory.written.size() > MaxGpuRuns) {
 		memory.cpu_all = true;

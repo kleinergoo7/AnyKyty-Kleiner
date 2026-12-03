@@ -313,6 +313,9 @@ private:
 		bool                    discover_all = true;
 		bool                    overflowed   = false;
 		bool                    capacity     = false;
+		std::vector<uint64_t>   leads;
+		uint64_t                leads_epoch = UINT64_MAX;
+		uint64_t                leads_count = 0;
 	};
 
 	struct Memory {
@@ -323,6 +326,7 @@ private:
 		uint64_t                                   prepared = 0;
 		uint64_t                                   fallback_draw = 0;
 		uint32_t                                   idle     = 0;
+		uint64_t                                   words_epoch = 0;
 		bool                                       gpu_all  = false;
 		bool                                       cpu_all  = false;
 		bool                                       fresh    = true;
@@ -498,6 +502,7 @@ private:
 	void     UpdateProbes(Memory& memory);
 	void     AddBytes(View& view, uint64_t begin, uint64_t end, bool discover);
 	void     Repend(const Key& key, uint32_t profile);
+	const std::vector<uint64_t>& ProbeLeads(View& view);
 	void     RecordFills(CommandBuffer& buffer);
 	void     PrepareGpu();
 	void     FlushDirectory(CommandBuffer& buffer);
