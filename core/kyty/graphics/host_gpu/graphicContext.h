@@ -228,11 +228,11 @@ struct GraphicContext {
 		uint32_t allocations  = 0;
 		bool     device_local = false;
 	};
-	[[nodiscard]] static uint64_t HeapImageThreshold(uint64_t budget, bool low = false) noexcept {
-		const auto share = [budget](uint64_t percent) { return budget / 100u * percent + budget % 100u * percent / 100u; };
-		const auto reserve = std::min<uint64_t>(share(15), 2ull << 30u);
-		return share(low ? 80 : 85) - reserve;
+	[[nodiscard]] static uint64_t HeapImageThreshold(uint64_t ceiling, bool low = false) noexcept {
+		const auto reserve = std::min<uint64_t>(ceiling / 8u, 1ull << 30u);
+		return ceiling - reserve - (low ? reserve / 2u : 0u);
 	}
+	[[nodiscard]] uint64_t          LocalImageCeiling(uint64_t target) const;
 	[[nodiscard]] LocalMemorySample GetLocalMemoryUsage() const;
 	[[nodiscard]] bool      LocalMemoryCrowded() const;
 	[[nodiscard]] uint64_t  LocalBlockSpace() const;

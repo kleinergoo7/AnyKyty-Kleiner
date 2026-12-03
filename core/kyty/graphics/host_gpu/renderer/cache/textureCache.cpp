@@ -579,7 +579,7 @@ void TextureCache::UpdateMemoryThresholds(uint64_t budget_bytes) {
 	m_memory_budget = budget_bytes;
 	m_stop_gc_memory = budget_bytes / 2;
 	m_pressure_gc_memory = budget_bytes / 5 * 3 + (budget_bytes % 5 * 3 + 4) / 5;
-	m_critical_gc_memory = budget_bytes - budget_bytes / 5;
+	m_critical_gc_memory = std::max(m_pressure_gc_memory, GraphicContext::HeapImageThreshold(m_graphics.LocalImageCeiling(budget_bytes)));
 }
 
 TextureCache::~TextureCache() {

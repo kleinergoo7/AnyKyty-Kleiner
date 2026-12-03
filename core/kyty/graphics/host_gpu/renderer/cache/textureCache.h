@@ -129,8 +129,9 @@ public:
 		bool candidate = false;
 
 		[[nodiscard]] ImageAllocation Allocation() const {
+			if (type == BindingType::Storage) return ImageAllocation::PreferDevice;
 			if (heap) return ImageAllocation::HeapTexture;
-			if (type == BindingType::Texture || type == BindingType::Storage) return ImageAllocation::Texture;
+			if (type == BindingType::Texture) return ImageAllocation::Texture;
 			return ImageAllocation::PreferDevice;
 		}
 	};
