@@ -629,6 +629,7 @@ private:
 	uint64_t                     m_guest_mirror_evictions = 0;
 	uint64_t                     m_mirror_given_back      = 0;
 	uint64_t                     m_mirror_given_up        = 0;
+	uint64_t                     m_admit_fresh_bytes      = 0;
 	int64_t                      m_last_relief_ns         = 0;
 	static constexpr int64_t     ReliefPeriodNs           = 5'000'000;
 	void                      MarkMirrorLinesWritten(uint64_t vaddr, uint64_t size, uint64_t tick);

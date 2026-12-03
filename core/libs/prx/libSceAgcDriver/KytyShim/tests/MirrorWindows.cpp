@@ -1130,6 +1130,177 @@ const char* CheckLargeRequest(GraphicContext& graphics) {
 	return nullptr;
 }
 
+const char* CheckStarvationRecent(GraphicContext& graphics, uint64_t address) {
+	constexpr uint64_t GiB = GuestMirror::GiB;
+	struct Restore {
+		GraphicContext& graphics;
+		~Restore() {
+			GuestMirror::LimitBlocksForTest(0);
+			MirrorWindowsTestAccess::ForgetMemory(graphics);
+		}
+	} restore {graphics};
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block = mirror->BlockSize();
+	if (6 * block > GuestBytes) {
+		g_skipped = "mirror blocks too large for the recent starvation check";
+		return nullptr;
+	}
+	if (!renderer.MapMemory(address, GuestBytes)) return "could not register the windows of the recent starvation check";
+	auto* guest = reinterpret_cast<uint32_t*>(address);
+	for (uint64_t index = 0; index < GuestBytes / sizeof(uint32_t); index++) guest[index] = Pattern(index);
+	const auto older    = address;
+	const auto previous = address + block;
+	const auto current  = address + 2 * block;
+	const auto starved  = address + 4 * block;
+	const auto request_block = [&](uint64_t at) {
+		return buffers.ObtainRange(at, block, false, false).first->Handle() == mirror->Handle();
+	};
+	const auto fold = [&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		buffers.RunGarbageCollector();
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	};
+	const auto reads_back = [&](uint64_t at) {
+		AddressReader reader(graphics, scheduler, block);
+		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), block);
+		Finish(scheduler);
+		return ReadsPattern(reader.Words(block), (at - address) / sizeof(uint32_t));
+	};
+
+	if (!request_block(older)) return "an older block of the recent starvation check did not use the mirror";
+	Finish(scheduler);
+	fold();
+	if (!request_block(previous)) return "a prior-frame block of the recent starvation check did not use the mirror";
+	Finish(scheduler);
+	fold();
+	if (!request_block(current)) return "a current-frame block of the recent starvation check did not use the mirror";
+	Finish(scheduler);
+	if (!Bound(*mirror, older, block) || !Bound(*mirror, previous, block) || !Bound(*mirror, current, block)) {
+		return "a block of the recent starvation check was not bound";
+	}
+	const auto before = mirror->Totals();
+	GuestMirror::LimitBlocksForTest(before.bound_blocks);
+	if (!request_block(starved)) return "a starved block without cold blocks did not use the mirror";
+	mirror->Flush();
+	for (int poll = 0; poll < 2'000 && mirror->Starved() == 0; poll++) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	if (mirror->Starved() == 0) return "a starved bind without cold blocks did not wait for device memory";
+	buffers.PaceGuestMirror();
+	mirror->WaitIdle();
+	const auto after = mirror->Totals();
+	if (after.starvations != before.starvations + 1) return "a starved bind without cold blocks was not counted as a starvation";
+	if (after.spoiled_blocks != before.spoiled_blocks) return "a starved bind spoiled instead of reclaiming a block unused since the frame before";
+	if (after.early_unbinds == before.early_unbinds) return "a block unused since the frame before was not given back for a starved bind";
+	if (mirror->IsBound(older)) return "a block unused since the frame before stayed bound after starvation relief";
+	if (!mirror->IsBound(previous)) return "starvation relief gave back a block used in the frame before";
+	if (!mirror->IsBound(current)) return "starvation relief gave back a block used in the current frame";
+	if (!Bound(*mirror, starved, block) || !reads_back(starved)) return "a block bound after recent starvation relief does not read its guest bytes";
+	if (!reads_back(current)) return "a block kept during recent starvation relief lost its contents";
+	GuestMirror::LimitBlocksForTest(0);
+	MirrorWindowsTestAccess::ForgetMemory(graphics);
+	renderer.UnmapMemory(address, GuestBytes);
+	Finish(scheduler);
+	return nullptr;
+}
+
+const char* CheckCumulativeGrowth(GraphicContext& graphics) {
+	constexpr uint64_t GiB     = GuestMirror::GiB;
+	constexpr uint64_t Chunk   = GuestMirror::ChunkBytes;
+	constexpr uint64_t Step    = Chunk / 4;
+	constexpr uint64_t Fixture = 962 * GiB;
+	struct Forget {
+		GraphicContext& graphics;
+		~Forget() { MirrorWindowsTestAccess::ForgetMemory(graphics); }
+	} forget {graphics};
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 64 * GiB);
+	RenderContext    renderer(graphics);
+	CommandProcessor producer(renderer, 0);
+	producer.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto& buffers   = renderer.GetBufferCache();
+	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
+	auto* mirror = buffers.GetGuestMirror();
+	if (mirror == nullptr) return "the cache has no mirror";
+	const auto block  = mirror->BlockSize();
+	const auto stride = Step + block;
+	const auto bytes  = 8 * stride + 8 * block;
+	void*      guest  = reinterpret_cast<void*>(Fixture);
+	if (sceKernelMapFlexibleMemory(&guest, bytes, CpuReadWrite, 0x90) != 0 || reinterpret_cast<uint64_t>(guest) != Fixture) {
+		return "could not map the guest backing of the cumulative growth check";
+	}
+	struct Unmap {
+		uint64_t at;
+		uint64_t bytes;
+		~Unmap() { static_cast<void>(sceKernelMunmap(at, bytes)); }
+	} unmap {Fixture, bytes};
+	if (!renderer.MapMemory(Fixture, bytes)) return "could not register the windows of the cumulative growth check";
+	auto* words = reinterpret_cast<uint32_t*>(Fixture);
+	for (uint64_t index = 0; index < bytes / sizeof(uint32_t); index++) words[index] = Pattern(index);
+	const auto older    = Fixture;
+	const auto previous = Fixture + block;
+	const auto current  = Fixture + 2 * block;
+	const auto batch1   = Fixture + 4 * block;
+	const auto probe1   = batch1 + 4 * stride;
+	const auto batch2   = probe1 + 2 * block;
+	const auto probe2   = batch2 + 4 * stride;
+	const auto request  = [&](uint64_t at, uint64_t size) {
+		return buffers.ObtainRange(at, size, false, false).first->Handle() == mirror->Handle();
+	};
+	const auto fold = [&] {
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		buffers.RunGarbageCollector();
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	};
+	const auto reads_back = [&](uint64_t at) {
+		AddressReader reader(graphics, scheduler, block);
+		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), block);
+		Finish(scheduler);
+		return ReadsPattern(reader.Words(block), (at - Fixture) / sizeof(uint32_t));
+	};
+
+	if (!request(older, block)) return "an older block of the cumulative growth check did not use the mirror";
+	Finish(scheduler);
+	fold();
+	if (!request(previous, block)) return "a prior-frame block of the cumulative growth check did not use the mirror";
+	Finish(scheduler);
+	fold();
+	if (!request(current, block)) return "a current-frame block of the cumulative growth check did not use the mirror";
+	Finish(scheduler);
+	if (!Bound(*mirror, older, block) || !Bound(*mirror, previous, block) || !Bound(*mirror, current, block)) {
+		return "a block of the cumulative growth check was not bound";
+	}
+
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB + block + MirrorEviction::Margin);
+	for (uint64_t index = 0; index < 4; index++) {
+		if (!request(batch1 + index * stride, Step)) return "a sub-chunk request under target did not use the mirror";
+	}
+	if (!request(probe1, block)) return "a probe request under target did not use the mirror";
+	Finish(scheduler);
+	if (!mirror->IsBound(older)) return "cumulative growth under target prematurely evicted a block (double-counted local usage)";
+
+	MirrorWindowsTestAccess::ReportMemory(graphics, 1 * GiB, 1 * GiB + MirrorEviction::Margin);
+	for (uint64_t index = 0; index < 4; index++) {
+		if (!request(batch2 + index * stride, Step)) return "a sub-chunk request over target did not use the mirror";
+	}
+	if (!request(probe2, block)) return "a probe request over target did not use the mirror";
+	Finish(scheduler);
+	if (mirror->IsBound(older)) return "cumulative sub-chunk growth over target did not give back a clean block unused since the frame before";
+	if (!mirror->IsBound(previous)) return "cumulative growth gave back a block used in the frame before";
+	if (!mirror->IsBound(current)) return "cumulative growth gave back a block used in the current frame";
+	if (!Bound(*mirror, probe2, block) || !reads_back(probe2)) return "a block bound after cumulative growth does not read its guest bytes";
+	if (!reads_back(current)) return "a block kept during cumulative growth lost its contents";
+	renderer.UnmapMemory(Fixture, bytes);
+	Finish(scheduler);
+	return nullptr;
+}
+
 const char* CheckReach(GraphicContext& graphics) {
 	constexpr uint64_t GiB     = GuestMirror::GiB;
 	constexpr uint64_t Fixture = 962 * GiB;
@@ -2278,7 +2449,9 @@ extern "C" int RunKytyMirrorWindowsTest(bool sparse_import_only) {
 	if (failure == nullptr && g_skipped.empty()) failure = CheckCapacity(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckPressure(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckStarvation(graphics, address);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckStarvationRecent(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckLargeRequest(graphics);
+	if (failure == nullptr && g_skipped.empty()) failure = CheckCumulativeGrowth(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckReach(graphics);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckStraddle(graphics, address);
 	if (failure == nullptr && g_skipped.empty()) failure = CheckDispatch(graphics, address);
