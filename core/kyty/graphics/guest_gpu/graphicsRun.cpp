@@ -3932,8 +3932,6 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 		const bool     gpu_page  = deferable && buffers.IsRegionGpuModified(vaddr, size);
 		const bool     plain     = deferable && !gpu_page;
 #if defined(ANYPS5_KYTY)
-		const bool around = gpu_page && m_labels_around_gpu_writes && !buffers.HasGpuDirtyBytes(vaddr, size) &&
-		                    LibKernel::Memory::FindBackingPointer(vaddr, size) != nullptr;
 		LabelOrder::Facts facts {.deferable = deferable};
 		if (deferable) {
 			facts.around_enabled = m_labels_around_gpu_writes;
@@ -3943,18 +3941,9 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			facts.tracked_bytes  = buffers.HasTrackedGpuDirtyBytes(vaddr, size);
 			facts.backing        = LibKernel::Memory::FindBackingPointer(vaddr, size) != nullptr;
 		};
-#else
-		const bool around = false;
 #endif
-		if (deferable && (plain || around)) {
-			if (plain) {
-				m_renderer.PrepareGpuWrite(address, size);
-			}
-#if defined(ANYPS5_KYTY)
-			else {
-				g_label_stats.around.fetch_add(1, std::memory_order_relaxed);
-			}
-#endif
+		if (deferable && plain) {
+			m_renderer.PrepareGpuWrite(address, size);
 #if defined(ANYPS5_KYTY)
 			g_label_stats.deferred.fetch_add(1, std::memory_order_relaxed);
 			NoteLabelAddress(vaddr);
@@ -3986,8 +3975,7 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			return;
 		}
 #if defined(ANYPS5_KYTY)
-		if ((data_sel == 1 || data_sel == 2 || data_sel == 3) && gpu_page && m_labels_around_gpu_writes &&
-		    buffers.HasGpuDirtyBytes(vaddr, size)) {
+		if ((data_sel == 1 || data_sel == 2 || data_sel == 3) && gpu_page && m_labels_around_gpu_writes) {
 			const uint32_t value32 = static_cast<uint32_t>(data);
 			const uint64_t value64 = data_sel == 3 ? Sync::ReadReferenceClock() : data;
 			const void*    payload = data_sel == 1 ? static_cast<const void*>(&value32)
