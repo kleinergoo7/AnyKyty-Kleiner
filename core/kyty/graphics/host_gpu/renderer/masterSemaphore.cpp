@@ -3,8 +3,8 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/frameProfile.h"
-#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/urgentWait.h"
 
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
@@ -304,9 +304,9 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	vk::Result result = vk::Result::eTimeout;
-	if (GuestGpu::CanRunUrgentWhileWaiting()) {
-		if (GuestGpu::HasUrgentCommandsPending()) {
-			GuestGpu::RunUrgentCommandsWhileWaiting();
+	if (CanRunUrgentWhileWaiting()) {
+		if (HasUrgentCommandsPending()) {
+			RunUrgentCommandsWhileWaiting();
 			Refresh();
 			if (IsFree(tick)) {
 				return;
@@ -320,8 +320,8 @@ void MasterSemaphore::Wait(uint64_t tick) {
 #endif
 		result = m_graphics.device.waitSemaphores(&wait_info, UrgentPollNs);
 		while (result == vk::Result::eTimeout) {
-			if (GuestGpu::HasUrgentCommandsPending()) {
-				GuestGpu::RunUrgentCommandsWhileWaiting();
+			if (HasUrgentCommandsPending()) {
+				RunUrgentCommandsWhileWaiting();
 			}
 #if defined(ANYPS5_KYTY)
 			if (SteadyNs() - stall_start >= StallNs) {

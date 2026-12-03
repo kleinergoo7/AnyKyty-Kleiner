@@ -30,6 +30,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/host_gpu/renderer/urgentWait.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/shader.h"
@@ -66,11 +67,8 @@ namespace Libs::Graphics {
 static thread_local CommandProcessor* g_current_processor = nullptr;
 static thread_local Pm4Execution*     g_current_execution = nullptr;
 static thread_local bool              g_gpu_thread        = false;
-static thread_local GuestGpu*         g_executing_gpu     = nullptr;
 static thread_local bool              g_cp_thread         = false;
 static thread_local GuestGpu*         g_gpu_state         = nullptr;
-static thread_local bool              g_in_urgent_commands = false;
-static thread_local uint32_t          g_urgent_wait_depth  = 0;
 static std::atomic<uint32_t>          g_deferred_labels {0};
 
 #if defined(ANYPS5_KYTY)
@@ -376,14 +374,10 @@ void GuestGpu::PostUrgentCommand(Common::UniqueFunction<void>&& command, bool dr
 }
 
 void GuestGpu::RunUrgentCommands() {
-	if (g_in_urgent_commands || m_urgent_pending.load(std::memory_order_acquire) == 0) {
+	if (InUrgentCommands() || m_urgent_pending.load(std::memory_order_acquire) == 0) {
 		return;
 	}
-	struct Scope {
-		bool previous;
-		explicit Scope() noexcept : previous(std::exchange(g_in_urgent_commands, true)) {}
-		~Scope() noexcept { g_in_urgent_commands = previous; }
-	} scope;
+	const ScopedInUrgentCommands scope;
 	std::vector<Common::UniqueFunction<void>> commands;
 	for (uint32_t pass = 0; pass < 64 && m_urgent_pending.load(std::memory_order_acquire) != 0; pass++) {
 		commands.clear();
@@ -618,8 +612,15 @@ void GuestGpu::ExecuteSync(Common::UniqueFunction<void>&& command) {
 void GuestGpu::ExecutionThread() {
 	KYTY_PROFILER_THREAD("Thread_GpuExecute");
 	Config::ConfigureGpuStageThread(Config::GpuStageThread::Execution);
-	g_gpu_thread    = true;
-	g_executing_gpu = this;
+	g_gpu_thread = true;
+	const ScopedUrgentWaitHooks urgent_hooks({
+	    .context = this,
+	    .has_pending =
+	        [](void* context) noexcept {
+		        return static_cast<GuestGpu*>(context)->m_urgent_pending.load(std::memory_order_acquire) != 0;
+	        },
+	    .run = [](void* context) { static_cast<GuestGpu*>(context)->RunUrgentCommands(); },
+	});
 #if defined(ANYPS5_KYTY)
 	PipelineCache::BeginExecuteThread(m_renderer.GetCommandScheduler());
 #endif
@@ -681,8 +682,7 @@ void GuestGpu::ExecutionThread() {
 		}
 	}
 	m_executed.Notify();
-	g_gpu_thread    = false;
-	g_executing_gpu = nullptr;
+	g_gpu_thread = false;
 }
 
 static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets);
@@ -4256,32 +4256,8 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	});
 }
 
-GuestGpu::UrgentWaitScope::UrgentWaitScope() noexcept {
-	if (g_executing_gpu != nullptr && !g_in_urgent_commands) {
-		++g_urgent_wait_depth;
-		m_active = true;
-	}
-}
-
-GuestGpu::UrgentWaitScope::~UrgentWaitScope() noexcept {
-	if (m_active) {
-		--g_urgent_wait_depth;
-	}
-}
-
-bool GuestGpu::CanRunUrgentWhileWaiting() noexcept {
-	return g_executing_gpu != nullptr && !g_in_urgent_commands && g_urgent_wait_depth != 0;
-}
-
-bool GuestGpu::HasUrgentCommandsPending() noexcept {
-	return g_executing_gpu != nullptr &&
-	       g_executing_gpu->m_urgent_pending.load(std::memory_order_acquire) != 0;
-}
-
 void GuestGpu::RunUrgentCommandsWhileWaiting() {
-	if (g_executing_gpu != nullptr) {
-		g_executing_gpu->RunUrgentCommands();
-	}
+	Libs::Graphics::RunUrgentCommandsWhileWaiting();
 }
 
 bool GuestGpu::IsGpuThread() noexcept {

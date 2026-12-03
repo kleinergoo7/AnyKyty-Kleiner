@@ -55,19 +55,8 @@ public:
 	[[nodiscard]] bool WaitForIdleUntil(std::chrono::steady_clock::time_point deadline);
 	[[nodiscard]] int GetFrameNum() const;
 
-	struct UrgentWaitScope {
-		UrgentWaitScope() noexcept;
-		~UrgentWaitScope() noexcept;
-		UrgentWaitScope(const UrgentWaitScope&)            = delete;
-		UrgentWaitScope& operator=(const UrgentWaitScope&) = delete;
-
-	private:
-		bool m_active = false;
-	};
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 	[[nodiscard]] static bool IsCommandProcessorThread() noexcept;
-	[[nodiscard]] static bool CanRunUrgentWhileWaiting() noexcept;
-	[[nodiscard]] static bool HasUrgentCommandsPending() noexcept;
 	static void RunUrgentCommandsWhileWaiting();
 
 	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
