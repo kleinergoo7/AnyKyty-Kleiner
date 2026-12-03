@@ -230,6 +230,14 @@ struct ProgramResolution {
 		refreshed_words = false;
 	}
 	[[nodiscard]] bool AcquireDeferredHeap(ShaderRecompiler::IR::ImageHeapSource& heap);
+	[[nodiscard]] bool DefersHeap() const {
+		for (uint32_t stage = 0; stage < stages; ++stage) {
+			for (const auto& request: heap_requests[stage]) {
+				if (request.offset != UINT32_MAX) return true;
+			}
+		}
+		return false;
+	}
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool Revalidate(bool gpu_flat_loads = false,
 	                              const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr) {
@@ -258,16 +266,24 @@ class DeferredImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
 public:
 	static constexpr uint32_t Slots = UINT32_MAX;
 
-	explicit DeferredImageHeap(std::vector<DeferredHeapRequest>& requests): m_requests(requests) {}
+	explicit DeferredImageHeap(std::vector<DeferredHeapRequest>& requests, bool exact = false):
+	    m_requests(requests), m_exact(exact) {}
 
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request, ShaderRecompiler::IR::ImageHeapView& view) override;
 	bool AcquireList(const ShaderRecompiler::IR::ImageHeapList& list, ShaderRecompiler::IR::ImageHeapView& view) override;
 	bool NullSlots(ShaderRecompiler::IR::ImageHeapView& view) override;
+	[[nodiscard]] bool Refused() const { return m_refused; }
 
 private:
 	DeferredHeapRequest& Add(DeferredHeapRequest::Kind kind, ShaderRecompiler::IR::ImageHeapView& view);
+	bool                 Refuse() {
+		m_refused = m_refused || m_exact;
+		return false;
+	}
 
 	std::vector<DeferredHeapRequest>& m_requests;
+	bool                              m_exact   = false;
+	bool                              m_refused = false;
 };
 
 [[nodiscard]] bool PlaceDeferredHeap(const ShaderModule& module, const ShaderRecompiler::IR::ResourceSnapshot& resources,

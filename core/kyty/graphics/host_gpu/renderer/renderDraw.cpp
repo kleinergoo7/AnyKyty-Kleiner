@@ -608,6 +608,9 @@ struct alignas(64) ExecuteResolveCounters {
 	std::array<std::array<std::atomic<uint64_t>, ExecuteCauses>, 2>      here {};
 	std::array<std::atomic<uint64_t>, 2>                                 here_ns {};
 	std::atomic<uint64_t>                                                revalidation_ns {0};
+	std::atomic<uint64_t>                                                heap_acquired {0};
+	std::atomic<uint64_t>                                                heap_refreshed {0};
+	std::atomic<uint64_t>                                                heap_refused {0};
 };
 
 struct alignas(64) AheadResolveCounters {
@@ -739,7 +742,9 @@ void RenderExecutor::LogResolveSummary() {
 		    refused[1], refused[2], refused[3], refused[4], refused[5], refused[6], here_total, here[0], here[1], here[2],
 		    here[3], here[4],
 		    kind == 0 ? fmt::format(", table path with nothing prepared {}", Take(g_execute_resolve.table_bare))
-		              : std::string {});
+		              : fmt::format(", image heap acquired {} (refused after a descriptor refresh {}, refused by the heap {})",
+		                            Take(g_execute_resolve.heap_acquired), Take(g_execute_resolve.heap_refreshed),
+		                            Take(g_execute_resolve.heap_refused)));
 	};
 	const auto resolve_side = [&](size_t kind) {
 		std::array<uint64_t, AheadRefusals> refused {};
@@ -1864,6 +1869,15 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 	if (!RevalidateAhead(*resolved, true)) {
 		m_execute_cause = ExecuteCause::Revalidation;
 		return false;
+	}
+	if (resolved->programs.DefersHeap()) {
+		const bool refreshed = resolved->programs.refreshed_words;
+		if (refreshed || !resolved->programs.AcquireDeferredHeap(m_context.GetImageHeap())) {
+			Bump(refreshed ? g_execute_resolve.heap_refreshed : g_execute_resolve.heap_refused);
+			m_execute_cause = ExecuteCause::Revalidation;
+			return false;
+		}
+		Bump(g_execute_resolve.heap_acquired);
 	}
 #if defined(ANYPS5_KYTY)
 	if (const auto words = resolved->programs.reads.DeferredWords(); words != 0) {
