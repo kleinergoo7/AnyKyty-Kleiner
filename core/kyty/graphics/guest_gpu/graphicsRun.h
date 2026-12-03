@@ -58,6 +58,7 @@ public:
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 	[[nodiscard]] static bool IsCommandProcessorThread() noexcept;
+	[[nodiscard]] static uint64_t ExecuteIdleSinceUs(uint64_t since_ns) noexcept;
 	[[nodiscard]] static uint32_t CurrentPacketOpcode() noexcept;
 	static void RunUrgentCommandsWhileWaiting();
 
@@ -221,6 +222,7 @@ private:
 	std::atomic_uint64_t             m_notify_execution {UINT64_MAX};
 	uint64_t                        m_emitted = 0;
 	std::atomic_uint64_t            m_emitted_published {0};
+	std::atomic_uint64_t            m_resolve_pushed {0};
 	uint64_t                        m_untracked_guest_write = 0;
 	static constexpr size_t PendingWriteCapacity = 16384;
 	std::unique_ptr<GuestWrite[]> m_pending_writes;

@@ -830,6 +830,7 @@ void BufferCache::ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, 
 	Common::FrameProfile::Count(command_processor ? Common::FrameProfile::Counter::CpReadbackUs
 	                                              : Common::FrameProfile::Counter::GameReadbackUs,
 	                            elapsed / 1000);
+	if (command_processor) Common::FrameProfile::Count(Common::FrameProfile::Counter::CpReadbackIdleUs, GuestGpu::ExecuteIdleSinceUs(static_cast<uint64_t>(started)));
 	if (!command_processor) Common::FrameProfile::Count(Common::FrameProfile::Counter::GameReadbacks);
 	(command_processor ? stats.cp_reads : stats.other_reads).fetch_add(1, std::memory_order_relaxed);
 	(command_processor ? stats.cp_ns : stats.other_ns).fetch_add(elapsed, std::memory_order_relaxed);
