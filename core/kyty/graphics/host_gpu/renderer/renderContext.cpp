@@ -1705,6 +1705,7 @@ void RenderContext::RunGarbageCollector() {
 		m_hack_marks_pending = false;
 	}
 	m_image_heap.RunGarbageCollector();
+	GuestGpu::RunUrgentCommandsWhileWaiting();
 	if (m_use_scan_countdown != 0) {
 		m_use_scan_countdown--;
 	} else if (m_use_scan_pending) {
@@ -1720,7 +1721,9 @@ void RenderContext::RunGarbageCollector() {
 	}
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();
+	GuestGpu::RunUrgentCommandsWhileWaiting();
 	m_buffer_cache.RunGarbageCollector();
+	GuestGpu::RunUrgentCommandsWhileWaiting();
 	m_ray_tracing->RunGarbageCollector();
 }
 

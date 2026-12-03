@@ -6,14 +6,12 @@
 #include "common/frameProfile.h"
 #include "common/profiler.h"
 #include "common/timer.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/frameGpuTimer.h"
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/renderer/submitStats.h"
-#if defined(ANYPS5_KYTY)
-#include "graphics/guest_gpu/graphicsRun.h"
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -314,8 +312,12 @@ void CommandScheduler::Finish(std::source_location where) {
 	if (!m_command.IsInvalid()) {
 		Submit({}, where);
 	}
-	m_master.Wait(CurrentTick() - 1);
+	const auto wait_tick = CurrentTick() - 1;
 	BeginNext();
+	{
+		GuestGpu::UrgentWaitScope urgent_wait;
+		m_master.Wait(wait_tick);
+	}
 	PopPendingOperations();
 }
 

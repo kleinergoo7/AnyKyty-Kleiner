@@ -7,6 +7,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -567,6 +568,9 @@ void RunProductionBench(GraphicContext& graphics) {
 	GuestArena::GuestArenaRelease_nid_postfix(base, GuestBytes);
 }
 
+void TestDirectNonCpReleaseAndGpuReDirty(RenderContext& renderer);
+void TestUrgentCommandsDuringGpuWait(RenderContext& renderer);
+
 void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	constexpr uint64_t GuestBytes = 0x40000;
 	auto* base = static_cast<uint8_t*>(
@@ -584,6 +588,8 @@ void TestPipelinedOrderedReadbacks(GraphicContext& graphics) {
 	TestCrossQueueTransitiveOrder(renderer, base_addr);
 	TestOverlappingBoundaryDmaAndRemap(renderer, base_addr);
 	TestReplayAfterReadbackPageSpan(renderer);
+	TestDirectNonCpReleaseAndGpuReDirty(renderer);
+	TestUrgentCommandsDuringGpuWait(renderer);
 
 	renderer.GetGpu().WaitForIdle();
 	renderer.ShutdownGpu();
@@ -619,4 +625,117 @@ extern "C" int RunKytyOrderedReadbackTest(bool bench) {
 		std::fprintf(stderr, "kyty_shim_ordered_readback: FAILED: %s\n", e.what());
 		return 1;
 	}
+}
+
+namespace {
+
+void TestDirectNonCpReleaseAndGpuReDirty(RenderContext& renderer) {
+	constexpr uint64_t GuestBytes = 0x40000;
+	void*              guest      = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, GuestBytes, 0x03, 0) == 0 && guest != nullptr,
+	        "could not allocate guest memory for direct readback test");
+	std::memset(guest, 0, GuestBytes);
+	const auto base_addr = reinterpret_cast<uint64_t>(guest);
+	auto&      gpu       = renderer.GetGpu();
+	ScopeExit  unmap {[&] {
+		gpu.WaitForIdle();
+		renderer.UnmapMemory(base_addr, GuestBytes);
+		gpu.WaitForIdle();
+		(void)sceKernelMunmap(base_addr, GuestBytes);
+	}};
+	auto&      cache     = renderer.GetBufferCache();
+	const auto addr1 = base_addr + 0x20000;
+	const auto addr2 = base_addr + 0x24000;
+
+	gpu.SendCommandSync([&] {
+		(void)cache.ObtainRange(addr1, 4096, true);
+		renderer.GetCommandScheduler().Flush();
+	});
+	Require(cache.IsRegionGpuModified(addr1, 4096), "addr1 should be GPU-modified after write ObtainRange");
+	cache.InvalidateMemory(addr1, 4, true);
+	Require(!cache.IsRegionGpuModified(addr1, 4), "direct non-CP release should clear GPU-modified state");
+
+	std::atomic<bool> stop_writers {false};
+	std::thread       writer([&] {
+		while (!stop_writers.load(std::memory_order_acquire)) {
+			gpu.SendCommandSync([&] {
+				(void)cache.ObtainRange(addr2, 4096, true);
+				renderer.GetCommandScheduler().Flush();
+			});
+		}
+	});
+	for (int iter = 0; iter < 32; ++iter) {
+		cache.InvalidateMemory(addr2, 4, true);
+	}
+	stop_writers.store(true, std::memory_order_release);
+	writer.join();
+	gpu.WaitForIdle();
+	cache.InvalidateMemory(addr2, 4096, true);
+	Require(!cache.IsRegionGpuModified(addr2, 4096), "final invalidate should leave range clean");
+}
+
+void TestUrgentCommandsDuringGpuWait(RenderContext& renderer) {
+	auto&                    gpu = renderer.GetGpu();
+	auto&                    dev = renderer.GetGraphics().device;
+	vk::SemaphoreTypeCreateInfo type_info {};
+	type_info.semaphoreType = vk::SemaphoreType::eTimeline;
+	type_info.initialValue  = 0;
+	vk::SemaphoreCreateInfo create_info {};
+	create_info.pNext = &type_info;
+	vk::Semaphore wait_sem = nullptr;
+	Require(dev.createSemaphore(&create_info, nullptr, &wait_sem) == vk::Result::eSuccess,
+	        "could not create timeline semaphore for urgent wait test");
+
+	std::binary_semaphore entered {0};
+	std::atomic<bool>     urgent_ran {false};
+	std::atomic<bool>     signaled {false};
+	const auto            signal_sem = [&] {
+		if (!signaled.exchange(true, std::memory_order_acq_rel)) {
+			vk::SemaphoreSignalInfo sig {};
+			sig.semaphore = wait_sem;
+			sig.value     = 1;
+			(void)dev.signalSemaphore(&sig);
+		}
+	};
+	std::thread watchdog([&] {
+		std::this_thread::sleep_for(std::chrono::seconds(3));
+		signal_sem();
+	});
+	ScopeExit cleanup {[&] {
+		signal_sem();
+		if (watchdog.joinable()) {
+			watchdog.join();
+		}
+		gpu.WaitForIdle();
+		dev.destroySemaphore(wait_sem, nullptr);
+	}};
+
+	gpu.SendCommand([&] {
+		auto&      scheduler = renderer.GetCommandScheduler();
+		SubmitInfo submit {};
+		submit.AddWait(wait_sem, 1);
+		scheduler.Flush(submit);
+		entered.release();
+		scheduler.Finish();
+	});
+	Require(entered.try_acquire_for(std::chrono::seconds(5)), "executor did not enter Finish wait");
+	std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	bool recording_during_wait = false;
+	gpu.SendUrgentCommandSync(
+	    [&] {
+		    recording_during_wait = renderer.GetCommandScheduler().Recording();
+		    if (recording_during_wait) {
+			    (void)renderer.GetCommandScheduler().Current();
+		    }
+		    urgent_ran.store(true, std::memory_order_release);
+	    },
+	    false);
+	Require(recording_during_wait, "command buffer must stay open during urgent wait polling");
+	const bool ran_before_signal =
+	    urgent_ran.load(std::memory_order_acquire) && !signaled.load(std::memory_order_acquire);
+	signal_sem();
+	gpu.WaitForIdle();
+	Require(ran_before_signal, "urgent command stalled behind Finish GPU wait");
+}
+
 }
