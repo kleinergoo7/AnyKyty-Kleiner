@@ -648,7 +648,7 @@ void InsertSorted(std::vector<uint32_t>& values, uint32_t value) {
 	}
 }
 
-std::vector<uint32_t> SolverOrder(const Graph& graph) {
+std::vector<uint32_t> SolverOrder(const Graph& graph, bool& allReachable) {
 	const auto            count = static_cast<uint32_t>(graph.blocks.size());
 	std::vector<uint32_t> order;
 	order.reserve(count);
@@ -673,6 +673,7 @@ std::vector<uint32_t> SolverOrder(const Graph& graph) {
 		stack.pop_back();
 	}
 	std::reverse(order.begin(), order.end());
+	allReachable = order.size() == count;
 	for (uint32_t id = 0; id < count; id++) {
 		if (visited[id] == 0) {
 			order.push_back(id);
@@ -681,7 +682,7 @@ std::vector<uint32_t> SolverOrder(const Graph& graph) {
 	return order;
 }
 
-void ComputeDominators(Graph& graph) {
+void ComputeDominatorSets(Graph& graph, const std::vector<uint32_t>& order) {
 	const auto count = static_cast<uint32_t>(graph.blocks.size());
 	const auto all   = AllBlockIds(count);
 
@@ -689,8 +690,7 @@ void ComputeDominators(Graph& graph) {
 		block.dominators = (block.id == graph.entry_block ? std::vector<uint32_t> {block.id} : all);
 	}
 
-	const auto order   = SolverOrder(graph);
-	bool       changed = true;
+	bool changed = true;
 	while (changed) {
 		changed = false;
 		for (const auto id: order) {
@@ -712,6 +712,79 @@ void ComputeDominators(Graph& graph) {
 				block.dominators = std::move(next);
 				changed          = true;
 			}
+		}
+	}
+}
+
+void ComputeDominators(Graph& graph) {
+	const auto count = static_cast<uint32_t>(graph.blocks.size());
+	if (count == 0u) return;
+	for (auto& block: graph.blocks) {
+		block.dominators.clear();
+		block.dominator_parent = UINT32_MAX;
+		block.dominator_begin = 0u;
+		block.dominator_end = 0u;
+	}
+	if (count == 1u && graph.entry_block == 0u) {
+		graph.blocks[0].dominator_parent = 0u;
+		graph.blocks[0].dominator_end = 1u;
+		return;
+	}
+	bool all_reachable = false;
+	const auto order = SolverOrder(graph, all_reachable);
+	if (!all_reachable) {
+		ComputeDominatorSets(graph, order);
+		return;
+	}
+	std::vector<uint32_t> rank(count);
+	std::vector<uint32_t> parents(count, UINT32_MAX);
+	for (uint32_t i = 0u; i < count; ++i) rank[order[i]] = i;
+	parents[graph.entry_block] = graph.entry_block;
+	const auto intersect = [&](uint32_t left, uint32_t right) {
+		while (left != right) {
+			while (rank[left] > rank[right]) left = parents[left];
+			while (rank[right] > rank[left]) right = parents[right];
+		}
+		return left;
+	};
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (const auto id: order) {
+			if (id == graph.entry_block) continue;
+			uint32_t parent = UINT32_MAX;
+			for (const auto predecessor: graph.blocks[id].predecessors) {
+				if (parents[predecessor] == UINT32_MAX) continue;
+				parent = parent == UINT32_MAX ? predecessor : intersect(parent, predecessor);
+			}
+			if (parent != parents[id]) {
+				parents[id] = parent;
+				changed = true;
+			}
+		}
+	}
+	std::vector<uint32_t> first_child(count, UINT32_MAX);
+	std::vector<uint32_t> next_sibling(count, UINT32_MAX);
+	for (const auto id: order) {
+		graph.blocks[id].dominator_parent = parents[id];
+		if (id == graph.entry_block) continue;
+		next_sibling[id] = first_child[parents[id]];
+		first_child[parents[id]] = id;
+	}
+	std::vector<std::pair<uint32_t, uint32_t>> stack;
+	stack.reserve(count);
+	uint32_t clock = 0u;
+	graph.blocks[graph.entry_block].dominator_begin = clock++;
+	stack.emplace_back(graph.entry_block, first_child[graph.entry_block]);
+	while (!stack.empty()) {
+		auto& [id, child] = stack.back();
+		if (child == UINT32_MAX) {
+			graph.blocks[id].dominator_end = clock;
+			stack.pop_back();
+		} else {
+			const auto next = child;
+			child = next_sibling[next];
+			graph.blocks[next].dominator_begin = clock++;
+			stack.emplace_back(next, first_child[next]);
 		}
 	}
 }
@@ -954,8 +1027,12 @@ BasicBlock* Graph::FindBlockByPc(uint32_t pc) {
 
 bool Graph::Dominates(uint32_t dominator, uint32_t block) const {
 	const auto* target = FindBlock(block);
-	return target != nullptr &&
-	       std::binary_search(target->dominators.begin(), target->dominators.end(), dominator);
+	if (target == nullptr) return false;
+	if (target->dominator_end == 0u)
+		return std::binary_search(target->dominators.begin(), target->dominators.end(), dominator);
+	const auto* source = FindBlock(dominator);
+	return source != nullptr && source->dominator_begin <= target->dominator_begin &&
+	       target->dominator_begin < source->dominator_end;
 }
 
 namespace {
@@ -1807,7 +1884,17 @@ std::string GraphToString(const Graph& graph) {
 		text += fmt::format("  predecessors=[{}] successors=[{}]\n",
 		                    VectorToString(block.predecessors).c_str(),
 		                    VectorToString(block.successors).c_str());
-		text += fmt::format("  dominators=[{}]\n", VectorToString(block.dominators).c_str());
+		std::vector<uint32_t> dominators = block.dominators;
+		if (block.dominator_end != 0u) {
+			const auto* parent = &block;
+			for (;;) {
+				dominators.push_back(parent->id);
+				if (parent->dominator_parent == parent->id) break;
+				parent = graph.FindBlock(parent->dominator_parent);
+			}
+			std::ranges::sort(dominators);
+		}
+		text += fmt::format("  dominators=[{}]\n", VectorToString(dominators).c_str());
 		text += fmt::format(
 		    "  terminator={} condition={} true={} false={} merge={} continue={} loop_header={} "
 		    "indirect_sgpr={} indirect_selector={} indirect_targets=[{}] selector_values=[{}] "

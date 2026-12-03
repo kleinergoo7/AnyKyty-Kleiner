@@ -71,6 +71,9 @@ struct BasicBlock {
 	std::vector<uint32_t> predecessors;
 	std::vector<uint32_t> successors;
 	std::vector<uint32_t> dominators;
+	uint32_t              dominator_parent = UINT32_MAX;
+	uint32_t              dominator_begin  = 0;
+	uint32_t              dominator_end    = 0;
 	Terminator            terminator;
 };
 
