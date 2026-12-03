@@ -359,7 +359,7 @@ class DisplayedNumbers(unittest.TestCase):
             self.assertEqual(last.count, 5)
 
 
-@unittest.skipUnless(os.environ.get("DISPLAY") or os.name == "nt", "needs a display")
+@unittest.skipUnless((os.environ.get("DISPLAY") or os.name == "nt") and importlib.util.find_spec("_tkinter"), "needs a display and tkinter")
 class FixedLayout(unittest.TestCase):
     def test_panels_and_labels_stay_in_place_between_frames(self):
         import tkinter as tk
