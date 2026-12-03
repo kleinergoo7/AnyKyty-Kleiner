@@ -1102,6 +1102,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (graphics.compute_pipeline_binaries) {
 		LOGF("Vulkan driver internal pipeline cache disabled: %s\n",
 		     graphics.pipeline_binary_internal_cache_disabled ? "true" : "false");
+		CheckPipelineBinaryDriverCache(graphics);
 	}
 #endif
 	RequireVulkanSuccess(created, "vkCreateDevice");

@@ -646,6 +646,13 @@ static int PrecacheMain(int argc, char** argv) {
 	}
 	const char* rebuild_vulkan = std::getenv("KYTY_PRECACHE_REBUILD_VULKAN");
 	graphics.precache_rebuild_vulkan = rebuild_vulkan != nullptr && std::string_view(rebuild_vulkan) == "1";
+	graphics.pipeline_binary_probe_restores = !compute_key_probe;
+	CheckPipelineBinaryDriverCache(graphics);
+	if (graphics.pipeline_binary_saves_disabled) {
+		std::fprintf(stderr, "kyty_precache: another process holds this store's driver cache file; precook once it has exited\n");
+		std::fflush(stderr);
+		std::_Exit(13);
+	}
 	if (graphics.precache_rebuild_vulkan) {
 		std::fputs("kyty_precache: populating the explicit Vulkan cache through pipeline creation\n", stderr);
 	}
