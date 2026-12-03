@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -725,6 +726,7 @@ void VideoOutDriver::vblankEnd(bool standard, bool high) {
 void VideoOutDriver::processFlip(FlipRequest& req) {
     AgcDriver::PerformanceContext timingContext(req.timing.get());
     AgcDriver::PerformanceTimer timing("VideoOut.Flip");
+    std::shared_ptr<FlipRequest> latched;
     {
         std::unique_lock lock(req.cfg->mutex);
         timing.Mark("config_mutex_wait");
@@ -789,7 +791,8 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             request.gpuComplete = true;
             request.cfg->vblankCond.notify_all();
         };
-        const auto plane = overlayPlane();
+        latched = takeQueuedOverlayFlip();
+        const auto plane = latched ? latchOverlayFlip(*latched) : overlayPlane();
         if (req.index >= 0 && !req.unregistered) {
             const auto display = DescribeVideoOutBuffer(req.buffer, req.group);
             AgcDriverPresentBuffer_nid_postfix(target, display, plane ? &*plane : nullptr, gpuReady, &req);
@@ -800,6 +803,37 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         OnMainThread([&] { window.UpdateTitle(); });
         timing.Mark("window_title");
     }
+    completeFlip(req, timing);
+    if (latched) {
+        AgcDriver::PerformanceContext latchedContext(latched->timing.get());
+        AgcDriver::PerformanceTimer latchedTiming("VideoOut.Flip");
+        completeFlip(*latched, latchedTiming);
+        latched.reset();
+        flipQueue->changed.NotifyAll();
+    }
+}
+
+std::shared_ptr<FlipRequest> VideoOutDriver::takeQueuedOverlayFlip() {
+    std::lock_guard lock(flipQueue->mutex);
+    const auto found = std::find_if(flipQueue->requests.begin(), flipQueue->requests.end(), [](const auto& request) { return request->cfg->busType == VIDEO_OUT_BUS_TYPE_OVERLAY; });
+    if (found == flipQueue->requests.end()) return nullptr;
+    auto request = std::move(*found);
+    flipQueue->requests.erase(found);
+    return request;
+}
+
+std::optional<AgcDriver::DisplayBuffer> VideoOutDriver::latchOverlayFlip(FlipRequest& req) {
+    std::lock_guard lock(req.cfg->mutex);
+    req.cfg->CheckAlive();
+    if (req.cfg->Closed()) return std::nullopt;
+    require(req.ready && !req.terminal && !req.gpuComplete && req.generation == req.cfg->generation, "invalid overlay latch");
+    req.gpuComplete = true;
+    req.cfg->lastFlipVblank = req.cfg->vblankStatus.count;
+    if (req.index < 0 || req.unregistered) return std::nullopt;
+    return DescribeVideoOutBuffer(req.buffer, req.group);
+}
+
+void VideoOutDriver::completeFlip(FlipRequest& req, AgcDriver::PerformanceTimer& timing) {
     std::unique_lock lock(req.cfg->mutex);
     timing.Mark("completion_mutex_wait");
     req.cfg->CheckAlive();

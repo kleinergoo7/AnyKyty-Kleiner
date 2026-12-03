@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #ifndef __EMSCRIPTEN__
 #include "prx/libSceVideoOut/include/DisplayWindow.hpp"
 #include "prx/libSceVideoOut/include/HostDisplayMode.hpp"
@@ -261,6 +262,9 @@ private:
     void vblankEnd(bool standard, bool high);
     void updateDisplayRefreshRate();
     void processFlip(FlipRequest& req);
+    std::shared_ptr<FlipRequest> takeQueuedOverlayFlip();
+    std::optional<AgcDriver::DisplayBuffer> latchOverlayFlip(FlipRequest& req);
+    void completeFlip(FlipRequest& req, AgcDriver::PerformanceTimer& timing);
     std::optional<AgcDriver::DisplayBuffer> overlayPlane();
     void triggerEvents(VideoOutConfig& cfg, int eventKind, void* triggerData);
     void pollHostHdr();
