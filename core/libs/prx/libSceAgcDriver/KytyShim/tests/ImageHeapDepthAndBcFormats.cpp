@@ -1895,7 +1895,7 @@ extern "C" int RunKytyImageHeapDepthAndBcTest() {
 	Config::Initialize();
 	Config::Load(Config::ConfigOptions {});
 	KytyShimTests::TestVulkanDevice gpu;
-	if (const auto* unavailable = gpu.Initialize(true, true)) {
+	if (const auto* unavailable = gpu.InitializeWithUniformBufferStandardLayout(true, true)) {
 		std::fprintf(stderr, "%s: %s\n", g_name, unavailable);
 		return std::getenv("ANYPS5_REQUIRE_VULKAN") ? 1 : 77;
 	}
