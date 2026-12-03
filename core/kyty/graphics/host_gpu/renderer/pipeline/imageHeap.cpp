@@ -3363,12 +3363,13 @@ void ImageHeap::ParkUnread(uint32_t stamp) {
 		releasing += entry.bytes;
 		return false;
 	});
-	const auto usage = local.usage - std::min(local.usage, releasing + m_context.GetGraphics().LocalBlockSpace());
+	const auto usage   = local.usage - std::min(local.usage, releasing + m_context.GetGraphics().LocalBlockSpace());
+	const auto ceiling = m_context.GetGraphics().LocalImageCeiling(local.target);
 	m_pressure = usage * 100u >= local.target * (m_pressure ? ParkStopPercent : ParkPercent);
-	m_crowded  = usage >= GraphicContext::HeapImageThreshold(local.target, m_crowded);
+	m_crowded  = usage >= GraphicContext::HeapImageThreshold(ceiling, m_crowded);
 	if (!m_pressure) return;
 	if (m_crowded) {
-		ParkLeastRead(usage - std::min(usage, GraphicContext::HeapImageThreshold(local.target, true)));
+		ParkLeastRead(usage - std::min(usage, GraphicContext::HeapImageThreshold(ceiling, true)));
 		return;
 	}
 	uint64_t bytes = 0;

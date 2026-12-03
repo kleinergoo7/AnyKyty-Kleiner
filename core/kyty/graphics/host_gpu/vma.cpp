@@ -404,6 +404,22 @@ uint64_t GraphicContext::LocalBlockSpace() const {
 	return space;
 }
 
+uint64_t GraphicContext::LocalImageCeiling(uint64_t target) const {
+	if (m_memory_override_enabled || allocator == nullptr) {
+		return target;
+	}
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(allocator, budgets);
+	const bool discrete = physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu;
+	uint64_t   budget   = 0;
+	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+		if (!discrete || (physical_device_memory_properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal)) {
+			budget += budgets[heap].budget;
+		}
+	}
+	return budget != 0 ? std::min(target, budget) : target;
+}
+
 bool GraphicContext::LocalMemoryCrowded() const {
 	auto local = GetLocalMemoryUsage();
 	if (!local.budget) return false;
@@ -411,7 +427,7 @@ bool GraphicContext::LocalMemoryCrowded() const {
 		local.usage = std::max(local.usage, GetDeviceMemoryUsage());
 	}
 	const auto space = LocalBlockSpace();
-	return local.usage - std::min(local.usage, space) >= HeapImageThreshold(local.target);
+	return local.usage - std::min(local.usage, space) >= HeapImageThreshold(LocalImageCeiling(local.target));
 }
 
 uint64_t GraphicContext::GetTotalMemoryBudget() const {
@@ -488,7 +504,7 @@ static uint32_t TextureSpillTypes(const GraphicContext& graphics) {
 	for (uint32_t heap = 0; heap < limited->memoryHeapCount; ++heap) {
 		const auto limit = limited->memoryHeaps[heap].size;
 		if (limit < physical.memoryHeaps[heap].size &&
-		    budgets[heap].statistics.blockBytes >= limit / 2) {
+		    budgets[heap].statistics.blockBytes >= GraphicContext::HeapImageThreshold(limit)) {
 			pressure = true;
 			break;
 		}

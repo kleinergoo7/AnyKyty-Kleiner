@@ -490,7 +490,7 @@ const char* CheckSpillContent(GraphicContext& graphics, CommandScheduler& schedu
 	const auto first_layer_copies = desc.info.BufferCopies();
 	image.Upload(first_layer_copies, upload.Handle(), 0, bytes);
 
-	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 5 * GiB);
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 6 * GiB - GiB / 2);
 	desc.type = TextureCache::BindingType::Texture;
 	desc.info.data.size = 0;
 	desc.info.resources.layers = 2;
@@ -585,7 +585,7 @@ const char* CheckGuestEviction(GraphicContext& graphics, RenderContext& renderer
 	}
 
 	info.data.address += info.data.size;
-	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 5 * GiB);
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 6 * GiB - GiB / 2);
 	desc.info = info;
 	const auto mixed = textures.FindImage(desc);
 	const auto& crowded = textures.GetImage(mixed).backing;

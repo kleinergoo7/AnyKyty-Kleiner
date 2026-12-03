@@ -1390,8 +1390,7 @@ void CheckCrowded(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 
 	const uint64_t two_cold = charges[ColdFirst] + charges[ColdSecond];
 	const uint64_t wanted   = two_cold - std::min(charges[ColdFirst], charges[ColdSecond]) / 2u;
-	const uint64_t unit     = wanted / 5u;
-	const uint64_t budget   = unit * 100u;
+	const uint64_t budget   = wanted * 16u;
 	const uint64_t usage    = GraphicContext::HeapImageThreshold(budget, true) + wanted;
 	Check(usage >= GraphicContext::HeapImageThreshold(budget), "the test usage is past the crowded mark");
 	heap.BeginDraw();
@@ -1443,7 +1442,7 @@ void CheckCrowded(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	}
 	Wait(scheduler);
 
-	Access::Pressure(graphics, budget, unit * 95u);
+	Access::Pressure(graphics, budget, budget);
 	Access::Collect(heap, at(5100));
 	Wait(scheduler);
 	Check(Access::Parking(heap) == 1u, "a higher usage parks the texture read once, the next least read");
@@ -1490,10 +1489,11 @@ void CheckCrowded(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	heap_info.usage         = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
 	heap_info.sharingMode   = vk::SharingMode::eExclusive;
 	heap_info.initialLayout = vk::ImageLayout::eUndefined;
-	Check(GraphicContext::HeapImageThreshold(100ull << 30u) == (83ull << 30u), "large heaps reserve at most two extra GiB");
-	Access::Pressure(graphics, 100ull << 20u, 69ull << 20u);
-	Check(!graphics.LocalMemoryCrowded(), "heap allocation still prefers local memory at 69 percent");
-	Access::Pressure(graphics, 100ull << 20u, 70ull << 20u);
+	Check(GraphicContext::HeapImageThreshold(100ull << 30u) == (99ull << 30u), "large heaps keep a reserve of one GiB");
+	Check(GraphicContext::HeapImageThreshold(8ull << 30u, true) == (6ull << 30u) + (512ull << 20u), "small heaps keep an eighth and a half eighth");
+	Access::Pressure(graphics, 100ull << 20u, (87ull << 20u) + (511ull << 10u));
+	Check(!graphics.LocalMemoryCrowded(), "heap allocation still prefers local memory below seven eighths");
+	Access::Pressure(graphics, 100ull << 20u, (87ull << 20u) + (512ull << 10u));
 	VulkanImage crowded_image {};
 	Check(graphics.CreateImage(heap_info, crowded_image, ImageAllocation::HeapTexture) && crowded_image.spilled == Access::CanSpill(graphics) &&
 	          crowded_image.charge.local != Access::CanSpill(graphics),

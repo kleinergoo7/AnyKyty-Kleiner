@@ -101,7 +101,7 @@ void GraphicContext::LogMemoryMinute(const char* reason, uint64_t seconds, bool 
 	const auto host = pressure_only ? Common::ProcessMemory {} : Common::ReadProcessMemory();
 	vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
 	const auto sample = memory_budget_ext_enabled ? m_local_memory_budget.Read(physical_device, &budget) : LocalMemorySample {};
-	if (pressure_only && (!sample.budget || sample.usage < HeapImageThreshold(sample.target))) return;
+	if (pressure_only && (!sample.budget || sample.usage < HeapImageThreshold(LocalImageCeiling(sample.target), true))) return;
 	auto line = fmt::format("[kyty-mem] reason={} seconds={} rss={} private={} malloc={} malloc_free={} cpu_copies={} pipeline_ram={}",
 	                        reason, seconds, Value(host.rss), Value(host.private_bytes), Value(host.malloc_bytes), Value(host.malloc_free),
 	                        cpu_copies.load(std::memory_order_relaxed), pipeline_ram.load(std::memory_order_relaxed));
