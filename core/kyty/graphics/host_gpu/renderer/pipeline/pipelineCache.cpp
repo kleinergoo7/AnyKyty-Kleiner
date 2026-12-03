@@ -2417,9 +2417,45 @@ bool PipelineCache::StopCompileWorkersUntil(std::chrono::steady_clock::time_poin
 	return true;
 }
 
+void PipelineCache::QueueAheadWalker(const ShaderRecompiler::IR::ResourcePlan& plan) {
+	if (plan.srt_deferred == nullptr) return;
+	std::lock_guard lock(m_ahead_walkers.mutex);
+	if (m_ahead_walkers.stopped || !m_ahead_walkers.queued.insert(&plan).second) return;
+	m_ahead_walkers.pending.push_back(&plan);
+	if (!m_ahead_walkers.thread.joinable()) {
+		m_ahead_walkers.thread = std::jthread([this](const std::stop_token& stop) { RunAheadWalkers(stop); });
+	}
+	m_ahead_walkers.wake.notify_one();
+}
+
+void PipelineCache::RunAheadWalkers(const std::stop_token& stop) {
+	PlaceBackgroundCompileThread(true);
+	std::unique_lock lock(m_ahead_walkers.mutex);
+	while (m_ahead_walkers.wake.wait(lock, stop, [this] { return !m_ahead_walkers.pending.empty(); })) {
+		const auto* plan = m_ahead_walkers.pending.front();
+		m_ahead_walkers.pending.pop_front();
+		lock.unlock();
+		ShaderRecompiler::IR::ReadySrtWalker(*plan);
+		lock.lock();
+	}
+}
+
+void PipelineCache::StopAheadWalkers() {
+	{
+		std::lock_guard lock(m_ahead_walkers.mutex);
+		m_ahead_walkers.stopped = true;
+		m_ahead_walkers.pending.clear();
+	}
+	if (m_ahead_walkers.thread.joinable()) {
+		m_ahead_walkers.thread.request_stop();
+		m_ahead_walkers.thread.join();
+	}
+}
+
 void PipelineCache::StopCompileWorkers() {
 	if (m_compile_workers_stopped) return;
 	m_walker_warmer.reset();
+	StopAheadWalkers();
 	m_cancel_on_stop.reset();
 	CancelCompileWaits();
 	m_foreground_compile.Join();
@@ -3317,6 +3353,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		        ? AheadRefusal::ImageHeap
 		        : AheadRefusal::None;
 		if (refusal != AheadRefusal::None) {
+			if (refusal == AheadRefusal::ImageHeap) QueueAheadWalker(entry->second.resource_plan);
 			ahead.reads.Fail(refusal);
 			return nullptr;
 		}
