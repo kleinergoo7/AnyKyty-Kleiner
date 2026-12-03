@@ -101,6 +101,12 @@ struct ImageHeapTestAccess {
 	static uint64_t Resolves(const ImageHeap& heap) { return heap.m_cost_total.resolves + heap.m_cost.resolves; }
 	static uint64_t Deferred(const ImageHeap& heap) { return heap.m_cost_total.deferred + heap.m_cost.deferred; }
 	static uint64_t DccChecks(const ImageHeap& heap) { return heap.m_cost_total.dcc + heap.m_cost.dcc; }
+	static uint64_t RetryBarriers(const ImageHeap& heap) {
+		return heap.m_cost_total.retry_barriers + heap.m_cost.retry_barriers;
+	}
+	static uint64_t TransitBarriers(const ImageHeap& heap) {
+		return heap.m_cost_total.transit_barriers + heap.m_cost.transit_barriers;
+	}
 	static size_t   ActiveDcc(const ImageHeap& heap) { return heap.m_dcc_active.size(); }
 	static uint64_t Declines(const ImageHeap& heap) {
 		uint64_t count = 0;
@@ -1210,8 +1216,163 @@ void CheckHeapDispatchBarriers(GraphicContext& graphics, uint64_t address, uint6
 	finish(layout.value);
 }
 
-void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+void CheckHeapMultiViewDcc(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	RenderContext renderer(graphics);
+	renderer.MapMemory(address, bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	auto&      buffers  = renderer.GetBufferCache();
+	const auto finish   = [&](vk::PipelineLayout layout) {
+		scheduler.Finish();
+		if (layout) graphics.device.destroyPipelineLayout(layout);
+		renderer.UnmapMemory(address, bytes);
+	};
+	const auto base = (address + 0xffffu) & ~uint64_t {0xffffu};
+	if (base + 0x20000u > address + bytes) {
+		Check(false, "dcc multi-view: the guest mapping holds the aliased DCC views");
+		finish(nullptr);
+		return;
+	}
+	const auto                        data     = base;
+	const auto                        metadata = base + 0x10000u;
+	std::array<uint8_t, 4096>         codes {};
+	codes.fill(0xc0);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+	buffers.InvalidateMemory(metadata, codes.size());
+	std::vector<IR::DescriptorValue> values(2);
+	values[0] = HeapTexture(data);
+	values[0].dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+	values[0].dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+	values[0].dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+	values[1]           = values[0];
+	values[1].dwords[6] |= (1u << 22u);
+	IR::ImageResource root;
+	root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "dcc multi-view: empty descriptor set layout");
+		finish(nullptr);
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "dcc multi-view: pipeline layout");
+		finish(nullptr);
+		return;
+	}
+	const auto dispatch = [&] {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		return admitted;
+	};
+	Check(dispatch(), "dcc multi-view: the heap admits both aliased DCC views");
+	const auto id0 = ImageHeapTestAccess::BoundImage(heap, values[0]);
+	const auto id1 = ImageHeapTestAccess::BoundImage(heap, values[1]);
+	Check(static_cast<bool>(id0) && id0 == id1, "dcc multi-view: alternating DccAlphaPos views share one cached image");
+	if (!id0 || id0 != id1) {
+		finish(layout.value);
+		return;
+	}
+	auto& shared_image = textures.GetImage(id0);
+	shared_image.MarkGpuModified();
+	(void)shared_image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+	                               vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+	const auto resolve_ver_before   = shared_image.ContentVersion();
+	const auto resolve_retry_before = ImageHeapTestAccess::RetryBarriers(heap);
+	Check(dispatch(), "dcc multi-view: GPU-written aliased DCC views stay bound");
+	Check(shared_image.ContentVersion() == resolve_ver_before,
+	      "dcc multi-view: alternating DccAlphaPos views do not churn ContentVersion");
+	Check(ImageHeapTestAccess::RetryBarriers(heap) - resolve_retry_before == 1u,
+	      "dcc multi-view: identical color clear across both views executes once, not once per view");
+	Check(ImageHeapTestAccess::DccWatchedCount(heap) == 2u && ImageHeapTestAccess::DccActiveCount(heap) == 0u,
+	      "dcc multi-view: both aliased views promote to m_dcc_watched without churning ContentVersion");
+	const auto steady_checks_before        = ImageHeapTestAccess::DccChecks(heap);
+	const auto steady_resolves_before      = ImageHeapTestAccess::Resolves(heap);
+	const auto steady_retry_before         = ImageHeapTestAccess::RetryBarriers(heap);
+	const auto steady_transit_before       = ImageHeapTestAccess::TransitBarriers(heap);
+	const auto steady_watched_skips_before = ImageHeapTestAccess::DccWatchedSkips(heap);
+	for (uint32_t i = 0; i < 8u; ++i) {
+		Check(dispatch(), "dcc multi-view: steady rebinds keep both aliased DCC views");
+	}
+	Check(ImageHeapTestAccess::DccChecks(heap) - steady_checks_before == 0u,
+	      "dcc multi-view: post-resolve stamps skip active checks across steady rebinds");
+	Check(ImageHeapTestAccess::Resolves(heap) - steady_resolves_before == 0u,
+	      "dcc multi-view: steady rebinds do not re-resolve aliased DCC views");
+	Check(ImageHeapTestAccess::RetryBarriers(heap) - steady_retry_before == 0u,
+	      "dcc multi-view: steady rebinds emit zero retry clear barriers");
+	Check(ImageHeapTestAccess::TransitBarriers(heap) - steady_transit_before == 0u,
+	      "dcc multi-view: steady rebinds emit zero read-transition barriers");
+	Check(ImageHeapTestAccess::DccWatchedSkips(heap) - steady_watched_skips_before == 8u,
+	      "dcc multi-view: steady rebinds hit m_dcc_watched fast skip on every draw");
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+	buffers.InvalidateMemory(metadata, codes.size());
+	const auto same_ver_before           = shared_image.ContentVersion();
+	const auto same_watched_scans_before = ImageHeapTestAccess::DccWatchedScans(heap);
+	const auto same_resolves_before      = ImageHeapTestAccess::Resolves(heap);
+	const auto same_retry_before         = ImageHeapTestAccess::RetryBarriers(heap);
+	const auto same_transit_before       = ImageHeapTestAccess::TransitBarriers(heap);
+	Check(dispatch(), "dcc multi-view: repeating the same clear keeps aliased DCC views bound");
+	Check(ImageHeapTestAccess::DccWatchedScans(heap) - same_watched_scans_before == 1u,
+	      "dcc multi-view: metadata invalidation wakes m_dcc_watched scan");
+	Check(ImageHeapTestAccess::Resolves(heap) - same_resolves_before == 2u,
+	      "dcc multi-view: metadata invalidation re-runs clear check on both views");
+	Check(shared_image.ContentVersion() == same_ver_before,
+	      "dcc multi-view: matching clear re-check preserves ContentVersion");
+	Check(ImageHeapTestAccess::RetryBarriers(heap) - same_retry_before == 0u,
+	      "dcc multi-view: already-applied color clear emits zero retry barriers");
+	Check(ImageHeapTestAccess::TransitBarriers(heap) - same_transit_before == 0u,
+	      "dcc multi-view: skipped clear preserves read layout without transit barriers");
+	const auto repromote_ver_before     = shared_image.ContentVersion();
+	const auto repromote_retry_before   = ImageHeapTestAccess::RetryBarriers(heap);
+	const auto repromote_transit_before = ImageHeapTestAccess::TransitBarriers(heap);
+	Check(dispatch(), "dcc multi-view: demoted aliased DCC views re-promote after skipped clear");
+	Check(shared_image.ContentVersion() == repromote_ver_before,
+	      "dcc multi-view: re-promotion after skipped clear preserves ContentVersion");
+	Check(ImageHeapTestAccess::RetryBarriers(heap) - repromote_retry_before == 0u,
+	      "dcc multi-view: re-promotion after skipped clear emits zero retry barriers");
+	Check(ImageHeapTestAccess::TransitBarriers(heap) - repromote_transit_before == 0u,
+	      "dcc multi-view: re-promotion after skipped clear emits zero transit barriers");
+	Check(ImageHeapTestAccess::DccWatchedCount(heap) == 2u && ImageHeapTestAccess::DccActiveCount(heap) == 0u,
+	      "dcc multi-view: both demoted views re-promote to m_dcc_watched");
+	const auto after_skip_checks   = ImageHeapTestAccess::DccChecks(heap);
+	const auto after_skip_resolves = ImageHeapTestAccess::Resolves(heap);
+	const auto after_skip_retry    = ImageHeapTestAccess::RetryBarriers(heap);
+	const auto after_skip_transit  = ImageHeapTestAccess::TransitBarriers(heap);
+	Check(dispatch(), "dcc multi-view: steady dispatch after re-promotion keeps aliased DCC views");
+	Check(ImageHeapTestAccess::DccChecks(heap) - after_skip_checks == 0u,
+	      "dcc multi-view: steady dispatch after re-promotion emits zero active checks");
+	Check(ImageHeapTestAccess::Resolves(heap) - after_skip_resolves == 0u,
+	      "dcc multi-view: steady dispatch after re-promotion emits zero resolves");
+	Check(ImageHeapTestAccess::RetryBarriers(heap) - after_skip_retry == 0u,
+	      "dcc multi-view: steady dispatch after re-promotion emits zero retry barriers");
+	Check(ImageHeapTestAccess::TransitBarriers(heap) - after_skip_transit == 0u,
+	      "dcc multi-view: steady dispatch after re-promotion emits zero transit barriers");
+	codes.fill(0x80);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+	buffers.InvalidateMemory(metadata, codes.size());
+	const auto conflict_ver_before   = shared_image.ContentVersion();
+	const auto conflict_retry_before = ImageHeapTestAccess::RetryBarriers(heap);
+	Check(dispatch(), "dcc multi-view: conflicting clear keeps aliased DCC views bound");
+	Check(shared_image.ContentVersion() > conflict_ver_before,
+	      "dcc multi-view: conflicting clear updates ContentVersion");
+	Check(ImageHeapTestAccess::RetryBarriers(heap) > conflict_retry_before,
+	      "dcc multi-view: conflicting clear executes new clear barrier");
+	finish(layout.value);
+}
+
+void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	{
+		RenderContext renderer(graphics);
 	renderer.MapMemory(address, bytes);
 	CommandProcessor processor(renderer, 0);
 	processor.Reset();
@@ -1312,6 +1473,11 @@ void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t byte
 	const auto cpu_before = ImageHeapTestAccess::Resolves(heap);
 	Check(dispatch(), "dcc epoch: the dispatch after a CPU write keeps its heap view");
 	const auto cpu_resolves = ImageHeapTestAccess::Resolves(heap) - cpu_before;
+	const auto post_cpu_checks_before   = ImageHeapTestAccess::DccChecks(heap);
+	const auto post_cpu_resolves_before = ImageHeapTestAccess::Resolves(heap);
+	Check(dispatch(), "dcc epoch: repeated dispatch after a CPU-write resolve keeps its heap view");
+	const auto post_cpu_checks   = ImageHeapTestAccess::DccChecks(heap) - post_cpu_checks_before;
+	const auto post_cpu_resolves = ImageHeapTestAccess::Resolves(heap) - post_cpu_resolves_before;
 	heap.RunGarbageCollector();
 	const auto next_before = ImageHeapTestAccess::Resolves(heap);
 	Check(dispatch(), "dcc epoch: the first dispatch of the next frame keeps its heap view");
@@ -1326,12 +1492,18 @@ void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t byte
 	Check(steady_checks == 0u, "dcc epoch: repeated rebinds with unchanged DCC entries re-check none of them");
 	Check(steady_resolves == 0u, "dcc epoch: repeated rebinds with unchanged DCC entries resolve none of them");
 	Check(cpu_resolves == 1u, "dcc epoch: a CPU write to a DCC image is resolved before the image is read");
+	Check(post_cpu_checks == 0u,
+	      "dcc epoch: a resolved DCC entry refreshes its active stamp without re-checking");
+	Check(post_cpu_resolves == 0u,
+	      "dcc epoch: a resolved DCC entry refreshes its active stamp without re-resolving");
 	Check(next_resolves == Images - 1u,
 	      "dcc epoch: each DCC image still written by the GPU is resolved again once in the next frame");
 	bool kept = true;
 	for (size_t i = 0; i < Images; ++i) kept = kept && ImageHeapTestAccess::BoundImage(heap, values[i]) == images[i];
 	Check(kept, "dcc epoch: the DCC images keep their slots");
 	finish(layout.value);
+	}
+	CheckHeapMultiViewDcc(graphics, address, bytes);
 }
 
 void CheckHeapSlotBarriers(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
