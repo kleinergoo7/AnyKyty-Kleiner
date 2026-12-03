@@ -44,7 +44,8 @@ publisher, studio, character, location, or codename. Say 'a title' or 'this
 title'. Never request title files or secrets. Skip security reports, and never
 provide exploit instructions or discuss those reports publicly. Never claim
 to have run tests. Use plain Markdown for prose, without mentions, links, HTML,
-angle brackets, or code fences. Keep prose brief.
+angle brackets outside inline code, or code fences. Put identifiers, types and
+expressions in single backticks. Keep prose brief.
 Default to 'skip' with an empty body. In the private reason field, explain why
 a proposed public reply adds a concrete answer or action beyond prior replies.
 Keep the reason separate from public text.
@@ -265,9 +266,11 @@ def note(message):
 
 
 def public_reply(body):
+    outside_code = re.sub(r"\x60[^\x60\n]{1,200}\x60", "\x60\x60", body)
     return (
         0 < len(body.strip()) <= 1800
-        and not re.search(rf"[@<>]|{CONTROL}|{URL}|\]\s*[\[(]|\x60{{3}}|~~~", body, re.I)
+        and not re.search(rf"[<>]|\x60{{3}}", outside_code)
+        and not re.search(rf"@|{CONTROL}|{URL}|\]\s*[\[(]|\x60{{3}}|~~~", body, re.I)
     )
 
 
@@ -845,6 +848,13 @@ def review(number, key, words, *, targeted=False, trigger=None, dry_run=False, d
     } if sources else {}
     action, requests = review_payload(
         latest, pull, result, marker, follow_up, current_replies, head_files, anchors, complete, words,
+    )
+    findings = result.get("findings", [])
+    placed = sum(1 for finding in findings if inline_comment(finding, anchors, head_files, words))
+    note(
+        f"- #{number} decision: {result['action']}, findings {len(findings)}, placed {placed}, "
+        f"body format {'ok' if public_reply(result.get('body', '').strip()) else 'rejected'}, "
+        f"reason {'given' if result.get('reason', '').strip() else 'missing'}, requests {len(requests)}"
     )
     return done(action, requests, "No publishable decision." if not requests else None)
 
