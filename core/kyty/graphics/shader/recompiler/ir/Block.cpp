@@ -15,19 +15,10 @@
 #endif
 #endif
 
-#if defined(KYTY_IR_HAS_ASAN)
-#if defined(__has_include) && __has_include(<sanitizer/asan_interface.h>)
+#if defined(KYTY_IR_HAS_ASAN) && defined(__has_include) && __has_include(<sanitizer/asan_interface.h>)
 #include <sanitizer/asan_interface.h>
 #define KYTY_IR_ASAN_POISON(ptr, sz) ASAN_POISON_MEMORY_REGION((ptr), (sz))
 #define KYTY_IR_ASAN_UNPOISON(ptr, sz) ASAN_UNPOISON_MEMORY_REGION((ptr), (sz))
-#else
-extern "C" {
-void __asan_poison_memory_region(void const volatile* addr, size_t size);
-void __asan_unpoison_memory_region(void const volatile* addr, size_t size);
-}
-#define KYTY_IR_ASAN_POISON(ptr, sz) __asan_poison_memory_region((ptr), (sz))
-#define KYTY_IR_ASAN_UNPOISON(ptr, sz) __asan_unpoison_memory_region((ptr), (sz))
-#endif
 #else
 #define KYTY_IR_ASAN_POISON(ptr, sz) ((void)(ptr), (void)(sz))
 #define KYTY_IR_ASAN_UNPOISON(ptr, sz) ((void)(ptr), (void)(sz))
