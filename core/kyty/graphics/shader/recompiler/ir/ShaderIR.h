@@ -1136,6 +1136,7 @@ struct Program: ResourcePlan {
 	std::vector<ScalarWrite>      scalar_writes;
 	std::vector<ExportInfo>       export_info;
 	bool                          has_address_writes = false;
+	bool                          runtime_buffer_address_writes_only = false;
 	bool                          scalar_cache_invalidates = false;
 	bool                          shader_info_complete = false;
 	Bindings                      bindings;

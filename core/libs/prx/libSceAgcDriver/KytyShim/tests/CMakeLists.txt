@@ -1420,6 +1420,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)
+    add_test_executable(kyty_shim_guest_clock_pace_tests ${CMAKE_CURRENT_SOURCE_DIR}/GuestClockPace.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+    target_include_directories(kyty_shim_guest_clock_pace_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    configure_host_test_executable(kyty_shim_guest_clock_pace_tests)
+    if(MINGW)
+        target_link_libraries(kyty_shim_guest_clock_pace_tests PRIVATE stdc++ gcc_eh)
+    endif()
+    target_link_libraries(kyty_shim_guest_clock_pace_tests PRIVATE Kyty::gpu libkernel libc)
+    add_test(NAME kyty_shim_guest_clock_pace COMMAND kyty_shim_guest_clock_pace_tests)
+    set_tests_properties(kyty_shim_guest_clock_pace PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "kyty_shim_guest_clock_pace: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
     add_test_executable(kyty_shim_parallel_compile_tests ${CMAKE_CURRENT_SOURCE_DIR}/ParallelCompile.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
     target_include_directories(kyty_shim_parallel_compile_tests PRIVATE ${LIBS_INCLUDE_DIR})
     if(WIN32)
@@ -2138,7 +2149,8 @@ configure_host_test_executable(kyty_shim_cross_queue_order_tests)
 add_dependencies(kyty_shim_cross_queue_order_tests agc_frame_replay)
 foreach(scenario compute_waits_graphics_data graphics_waits_compute_data dma_wait generated_command_buffer
         compute_waits_graphics_clock graphics_waits_compute_clock recycled_label early_label
-        shader_counter_wait cond_exec_label label_descriptor_writes label_clock_write label_dma_write)
+        shader_counter_wait cond_exec_label label_descriptor_writes label_clock_write label_dma_write
+        rewind_after_label_data rewind_after_label_clock rewind_written_by_gpu)
     add_test(NAME kyty_shim_cross_queue_${scenario}
             COMMAND kyty_shim_cross_queue_order_tests $<TARGET_FILE:agc_frame_replay> ${scenario})
     set_tests_properties(kyty_shim_cross_queue_${scenario} PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
@@ -2163,7 +2175,8 @@ if(WIN32)
             kyty_shim_cross_queue_early_label kyty_shim_cross_queue_recycled_label_serial
             kyty_shim_cross_queue_shader_counter_wait kyty_shim_cross_queue_cond_exec_label
             kyty_shim_cross_queue_label_descriptor_writes kyty_shim_cross_queue_label_clock_write
-            kyty_shim_cross_queue_label_dma_write
+            kyty_shim_cross_queue_label_dma_write kyty_shim_cross_queue_rewind_after_label_data
+            kyty_shim_cross_queue_rewind_after_label_clock kyty_shim_cross_queue_rewind_written_by_gpu
             APPEND PROPERTY ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
         set_property(TEST kyty_shim_prepared_variant_first_use kyty_shim_rt_stats_cache_isolation kyty_shim_warmup_release
@@ -2247,4 +2260,29 @@ add_test(NAME kyty_shim_descriptor_pool_budget COMMAND kyty_shim_descriptor_pool
 set_tests_properties(kyty_shim_descriptor_pool_budget PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "kyty_shim_descriptor_pool_budget: ok"
         FAIL_REGULAR_EXPRESSION "FAILED")
+add_test_executable(kyty_shim_linked_compute_cache_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/LinkedComputeCache.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_linked_compute_cache_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_linked_compute_cache_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/xxHash ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
+configure_host_test_executable(kyty_shim_linked_compute_cache_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_linked_compute_cache_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_linked_compute_cache_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_linked_compute_cache COMMAND kyty_shim_linked_compute_cache_tests)
+set_tests_properties(kyty_shim_linked_compute_cache PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_linked_compute_cache: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_r8_promoted_dcc_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/R8PromotedDcc.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_r8_promoted_dcc_tests PRIVATE ${LIBS_INCLUDE_DIR})
+configure_host_test_executable(kyty_shim_r8_promoted_dcc_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_r8_promoted_dcc_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_r8_promoted_dcc_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_r8_promoted_dcc COMMAND kyty_shim_r8_promoted_dcc_tests)
+set_tests_properties(kyty_shim_r8_promoted_dcc PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_r8_promoted_dcc: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()

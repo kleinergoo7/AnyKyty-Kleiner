@@ -14,6 +14,7 @@ struct ThreadState {
     unsigned earlyWakes = 0;
     std::uint64_t lastSleepEndNanos = 0;
     bool sleeping = false;
+    bool submitted = false;
 };
 
 ThreadState& State() {
@@ -64,6 +65,10 @@ void Sleep(std::uint64_t nanos) {
     }
 }
 
+bool IsSubmitThread() {
+    return State().submitted;
+}
+
 }
 
 extern "C" {
@@ -74,7 +79,9 @@ void KernelWakeSleepers_nid_no_patch() {
 }
 
 void KernelNoteGpuSubmit_nid_no_patch() {
-    SleepWake::State().earlyWakes = 0;
+    auto& state = SleepWake::State();
+    state.earlyWakes = 0;
+    state.submitted = true;
 }
 
 }

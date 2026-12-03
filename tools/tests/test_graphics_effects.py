@@ -94,6 +94,13 @@ class EffectStates(unittest.TestCase):
     def test_blended_wide_export_is_not_an_integer_candidate(self):
         self.assertEqual(effects.uint_candidates([4, 1], [0, 1], [dict(enable=0), dict(enable=1)], True), [0])
         self.assertEqual(effects.uint_candidates([1, 4, 1], [0, 1, 2], [dict(enable=0)] * 3, True), [0, 1, 4, 5])
+        self.assertEqual(effects.uint_candidates([7, 4], [0, 1], [dict(enable=0)] * 2, True), [0, 1])
+
+    def test_uint16_export_emits_uint_candidate(self):
+        headers = {VS: [vertex_header()], PS: [pixel_header(color_format=0x47, mask=0xff)]}
+        builder = effects.build(bundles(), headers, hash64, True, False)
+        pixels = modules(builder, "ps")
+        self.assertEqual(sum("uint=1" in text.split() for text in pixels), 1)
 
     def test_dual_source_blend_duplicates_the_first_export(self):
         headers = {VS: [vertex_header()], PS: [pixel_header(color_format=0x4, mask=0xf)]}

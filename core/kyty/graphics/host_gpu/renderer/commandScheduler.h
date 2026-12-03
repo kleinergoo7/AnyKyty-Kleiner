@@ -62,6 +62,9 @@ public:
 		uint64_t id = 0;
 		uint64_t tick = 0;
 		uint64_t regular_tick = 0;
+		int      producer = -1;
+		bool     gpu_ordered = false;
+		bool     label = false;
 	};
 	[[nodiscard]] GuestWriteFence PendingGuestWrites(uint64_t address, uint64_t size);
 	void               WaitGuestWrites(uint64_t address, uint64_t size);

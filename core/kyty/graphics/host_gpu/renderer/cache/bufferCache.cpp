@@ -5,6 +5,7 @@
 
 #include "common/alignment.h"
 #include "common/frameProfile.h"
+#include "common/threads.h"
 #include "gpu_tiler_shaders/buffer_scatter_spv.h"
 #include "gpu_tiler_shaders/wait_reg_mem_spv.h"
 #include "common/assert.h"
@@ -123,6 +124,8 @@ struct ReadbackStats {
 };
 
 ReadbackStats g_readback_stats;
+std::atomic<uint32_t> g_game_readbacks_in_flight {0};
+std::atomic<bool> g_readback_trace {false};
 
 struct WriteBlockStats {
 	std::atomic<uint64_t> faults {0};
@@ -220,11 +223,14 @@ struct BufferCache::ReadbackTrace {
 	inline static std::atomic<uint64_t> next {1};
 	uint64_t id = next.fetch_add(1, std::memory_order_relaxed);
 	uint64_t address, size;
+	int tid = Common::Thread::GetThreadIdUnique();
+	int64_t start_ns = SteadyNs();
 	const char* thread;
 	const char* access;
 	const char* path = "clean";
 	uint64_t writer_tick = 0, device_tick = 0, submitted = 0, wait_tick = 0;
 	uint64_t dirty = 0, shader = 0, immediate = 0;
+	uint64_t command_bytes = 0, changed_command_bytes = 0;
 	uint64_t decoded_load_bytes = 0;
 	ReadbackCopyBytes copy_bytes;
 	ReadbackBulkStore bulk_store;
@@ -243,21 +249,21 @@ struct BufferCache::ReadbackTrace {
 		const auto page = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 		const auto block = Common::AlignDown(address, CommandBlocks::BlockSize);
 		std::fputs(fmt::format(
-		    "[kyty-readback-detail] id={} thread={} access={} addr={:#x} size={} page={:#x} block={:#x} path={} "
+		    "[kyty-readback-detail] id={} thread={} tid={} start_ns={} access={} addr={:#x} size={} page={:#x} block={:#x} path={} "
 		    "decoded_load_bytes={} copy_bytes={} requested_page_copy_bytes={} read_ahead_copy_bytes={} "
 		    "follower_copy_bytes={} "
 		    "request_dirty={} dirty_bytes={} shader_bytes={} immediate_bytes={} writer_tick={} unknown_tick={} "
 		    "pending={} device_tick={} device_pending={} submitted={} wait_tick={} imported={} resident={} async={} "
 		    "join_ns={} ordered_ns={} dispatch_queue_ns={} dispatch_work_ns={} dispatch_call_ns={} timeline_ns={} "
 		    "fence_ns={} priority_ns={} publish_ns={} release_queue_ns={} release_work_ns={} release_call_ns={} total_ns={} "
-		    "bulk_store_begin={:#x} bulk_store_bytes={} bulk_store_copy_bytes={}\n",
-		    id, thread, access, address, size, page, block, path, decoded_load_bytes,
+		    "bulk_store_begin={:#x} bulk_store_bytes={} bulk_store_copy_bytes={} command_bytes={} changed_command_bytes={}\n",
+		    id, thread, tid, start_ns, access, address, size, page, block, path, decoded_load_bytes,
 		    copy_bytes.requested + copy_bytes.read_ahead + copy_bytes.followers, copy_bytes.requested,
 		    copy_bytes.read_ahead, copy_bytes.followers, request_dirty, dirty, shader, immediate,
 		    writer_tick, unknown_tick, pending, device_tick, device_pending, submitted, wait_tick, imported, resident,
 		    async, join, ordered, dispatch_queue, dispatch_work, dispatch_call, timeline, fence, priority, publish,
 		    release_queue, release_work, release_call, total, bulk_store.begin, bulk_store.size,
-		    copy_bytes.bulk_store).c_str(), stderr);
+		    copy_bytes.bulk_store, command_bytes, changed_command_bytes).c_str(), stderr);
 	}
 };
 
@@ -453,6 +459,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	if (const char* trace = std::getenv("KYTY_READBACK_TRACE"); trace && std::string_view(trace) == "1") {
 		m_trace_writers = std::make_unique<TraceWriters>();
+		g_readback_trace.store(true, std::memory_order_relaxed);
 	}
 	m_scheduler.BeginCommand();
 	m_fault_manager.PrepareFaultBuffer();
@@ -681,7 +688,13 @@ bool BufferCache::MayMarkAhead() const noexcept {
 	return m_indirect_writes_pending.load(std::memory_order_acquire) == 0;
 }
 
-void BufferCache::CountWriteFault(WriteFaultOwner owner, bool image) {
+void BufferCache::CountWriteFault(WriteFaultOwner owner, bool image, uint64_t vaddr) {
+	if (owner == WriteFaultOwner::CommandBuffer && g_readback_trace.load(std::memory_order_relaxed)) {
+		std::fputs(fmt::format("[kyty-command-write-fault] tid={} time_ns={} addr={:#x}\n",
+		                       Common::Thread::GetThreadIdUnique(), SteadyNs(), vaddr)
+		               .c_str(),
+		           stderr);
+	}
 	auto& stats = g_write_block_stats;
 	stats.faults.fetch_add(1, std::memory_order_relaxed);
 	if (image && (owner == WriteFaultOwner::CommandBuffer || owner == WriteFaultOwner::CommandSegment)) {
@@ -696,6 +709,14 @@ void BufferCache::CountWriteFault(WriteFaultOwner owner, bool image) {
 	counter.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool BufferCache::ReadbackTraceEnabled() noexcept {
+	return g_readback_trace.load(std::memory_order_relaxed);
+}
+
+uint32_t BufferCache::GameReadbacksInFlight() noexcept {
+	return g_game_readbacks_in_flight.load(std::memory_order_relaxed);
+}
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool guest_fault) {
 	KYTY_FRAME_STAGE(Readback);
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
@@ -703,9 +724,44 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write, bool 
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	const bool command_processor = GuestGpu::IsCommandProcessorThread();
+	struct GameReadback {
+		bool on;
+		explicit GameReadback(bool game): on(game) {
+			if (on) g_game_readbacks_in_flight.fetch_add(1, std::memory_order_relaxed);
+		}
+		~GameReadback() {
+			if (on) g_game_readbacks_in_flight.fetch_sub(1, std::memory_order_relaxed);
+		}
+		GameReadback(const GameReadback&)            = delete;
+		GameReadback& operator=(const GameReadback&) = delete;
+	} game_readback(!command_processor && !GuestGpu::IsGpuThread());
+	if (command_processor && guest_fault) Common::FrameProfile::Count(Common::FrameProfile::Counter::CpReadbackFaults);
 	const auto publication_size = guest_fault && size == 1
 	                                  ? std::max<uint64_t>(size, g_readback_replay.load_size) : size;
 	if (const auto fence = m_scheduler.PendingGuestWrites(vaddr, publication_size); fence.id != 0) {
+		std::optional<Common::FrameProfile::TimedCount> fence_time;
+		if (command_processor) fence_time.emplace(Common::FrameProfile::Counter::CpReadbackFenceUs);
+		struct FenceTrace {
+			bool     on;
+			uint64_t address, size, fault, regular_tick, tick;
+			int      producer;
+			bool     gpu_ordered, label;
+			uint32_t opcode = GuestGpu::CurrentPacketOpcode();
+			int64_t  start = SteadyNs();
+			~FenceTrace() {
+				if (on) {
+					std::fputs(fmt::format("[kyty-cp-readback-fence] start_ns={} addr={:#x} size={} fault={} regular_tick={} "
+					                       "tick={} opcode={:#x} producer={} gpu_ordered={} label={} fence_ns={}\n",
+					                       start, address, size, fault, regular_tick, tick, opcode, producer, gpu_ordered,
+					                       label, SteadyNs() - start)
+					               .c_str(),
+					           stderr);
+				}
+			}
+		} fence_trace {command_processor && m_trace_writers != nullptr, vaddr, publication_size,
+		               static_cast<uint64_t>(guest_fault), fence.regular_tick, fence.tick, fence.producer,
+		               fence.gpu_ordered, fence.label};
 		auto& gpu = m_scheduler.Context().GetGpu();
 		if (fence.regular_tick != 0 || GuestGpu::IsGpuThread() ||
 		    (fence.tick >= m_scheduler.CurrentTick() && !gpu.PostReadbackCommand([this, tick = fence.tick] {
@@ -771,6 +827,10 @@ void BufferCache::ReadMemoryAsync(uint64_t vaddr, uint64_t size, bool is_write, 
 	ReadMemoryAsyncTimed(vaddr, size, is_write, guest_fault, command_processor);
 	auto&      stats   = g_readback_stats;
 	const auto elapsed = static_cast<uint64_t>(SteadyNs() - started);
+	Common::FrameProfile::Count(command_processor ? Common::FrameProfile::Counter::CpReadbackUs
+	                                              : Common::FrameProfile::Counter::GameReadbackUs,
+	                            elapsed / 1000);
+	if (!command_processor) Common::FrameProfile::Count(Common::FrameProfile::Counter::GameReadbacks);
 	(command_processor ? stats.cp_reads : stats.other_reads).fetch_add(1, std::memory_order_relaxed);
 	(command_processor ? stats.cp_ns : stats.other_ns).fetch_add(elapsed, std::memory_order_relaxed);
 }
@@ -985,9 +1045,12 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 	bool capture_load = false;
 	auto&      split          = g_readback_stats;
 	const auto dispatch_start = SteadyNs();
-	const auto note_split     = [&](std::atomic<uint64_t>& counter, int64_t since) {
+	const auto note_split     = [&](std::atomic<uint64_t>& counter, int64_t since,
+	                                std::optional<Common::FrameProfile::Counter> profile = std::nullopt) {
 		if (!command_processor) {
-			counter.fetch_add(static_cast<uint64_t>(SteadyNs() - since), std::memory_order_relaxed);
+			const auto elapsed = static_cast<uint64_t>(SteadyNs() - since);
+			counter.fetch_add(elapsed, std::memory_order_relaxed);
+			if (profile) Common::FrameProfile::Count(*profile, elapsed / 1000);
 		}
 	};
 	const auto prepare = [&] {
@@ -1063,7 +1126,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 		}
 	});
 	if (trace) trace->dispatch_call = SteadyNs() - dispatch_start;
-	note_split(split.other_dispatch_ns, dispatch_start);
+	note_split(split.other_dispatch_ns, dispatch_start, Common::FrameProfile::Counter::GameReadbackHandUs);
 	if (!joined_publications.empty()) {
 		const auto join_start = trace ? SteadyNs() : 0;
 		for (const auto& publication: joined_publications) {
@@ -1104,7 +1167,7 @@ void BufferCache::ReadMemoryAsyncTimed(uint64_t vaddr, uint64_t size, bool is_wr
 			gpu.SendReadbackCommandSync(std::move(operation));
 		}
 		if (trace) trace->release_call = SteadyNs() - release_start;
-		note_split(split.other_release_ns, release_start);
+		note_split(split.other_release_ns, release_start, Common::FrameProfile::Counter::GameReadbackReleaseUs);
 	};
 	const auto wait_start = SteadyNs();
 	if (queue_read.slot != nullptr) {
@@ -1401,6 +1464,13 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 	for (const auto& copy: read.copies) {
 		const auto guest = m_storage->GuestAddress(copy.srcOffset);
 		const auto* data = mapped + copy.dstOffset;
+		if (trace && m_memory_tracker.TouchesCommandMemory(guest, copy.size)) {
+			std::vector<uint8_t> current(copy.size);
+			if (Libs::LibKernel::Memory::TryReadBacking(guest, current.data(), copy.size)) {
+				trace->command_bytes += copy.size;
+				for (uint64_t i = 0; i < copy.size; i++) trace->changed_command_bytes += current[i] != data[i] ? 1u : 0u;
+			}
+		}
 		Libs::LibKernel::Memory::WriteBacking(guest, data, copy.size);
 		if (load_size && guest <= fault && load_size <= copy.size && fault - guest <= copy.size - load_size) {
 			std::memcpy(g_readback_load.data() + fault % 8, data + (fault - guest), load_size);

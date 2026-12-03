@@ -740,9 +740,10 @@ public:
 			     handle->Arg(4), handle->Arg(5), handle->Arg(6), handle->Arg(7)}, resource);
 			use->SetArg(0, Value(&*view));
 		}
-		m_program.descriptor_sources         = std::move(m_sources);
-		m_program.info                       = std::move(m_info);
-		m_program.resource_tracking_complete = true;
+		m_program.descriptor_sources                 = std::move(m_sources);
+		m_program.info                               = std::move(m_info);
+		m_program.runtime_buffer_address_writes_only = m_program.has_address_writes && !m_direct_address_writes;
+		m_program.resource_tracking_complete         = true;
 	}
 
 private:
@@ -5824,6 +5825,7 @@ private:
 				           DerivesFromMemory(*handle)) {
 					CollectDmaBase(*handle, true);
 					m_program.has_address_writes = true;
+					if (!m_runtime_buffer_descriptors || !IndirectBufferAccess(inst)) m_direct_address_writes = true;
 					uint32_t low, high;
 					if (UserDataRegister(handle->Arg(0), low) && UserDataRegister(handle->Arg(1), high) && high == low + 1u) {
 						m_write_windows.push_back({low, 0, uint64_t {UINT32_MAX} + 16u});
@@ -5893,6 +5895,7 @@ private:
 			ValidateAddressHandle(inst.Arg(0), flags.pc);
 			if (address_info.access == AddressAccess::Write) {
 				m_program.has_address_writes = true;
+				m_direct_address_writes      = true;
 				m_unbounded_write |= !NoteDmaWindow(inst, memory);
 			}
 			handle           = inst.Arg(0).Resolve().TryInstruction();
@@ -6027,6 +6030,7 @@ private:
 	};
 	std::vector<IndirectWriteTable>            m_indirect_write_tables;
 	bool                                       m_shader_writes = false;
+	bool                                       m_direct_address_writes = false;
 	bool                                       m_dma_unbounded = false;
 	std::vector<ShaderInfo::DmaWindow>         m_write_windows;
 	bool                                       m_unbounded_write = false;

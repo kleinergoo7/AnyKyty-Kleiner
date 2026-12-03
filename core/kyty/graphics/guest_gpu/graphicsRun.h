@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/frameProfile.h"
 #include "common/spscQueue.h"
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
@@ -57,6 +58,7 @@ public:
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 	[[nodiscard]] static bool IsCommandProcessorThread() noexcept;
+	[[nodiscard]] static uint32_t CurrentPacketOpcode() noexcept;
 	static void RunUrgentCommandsWhileWaiting();
 
 	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
@@ -69,6 +71,7 @@ public:
 	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
 	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
 	[[nodiscard]] bool ExecutionWaiting() const noexcept { return m_executed.HasWaiter(); }
+	[[nodiscard]] bool BusyForGuest();
 	[[nodiscard]] uint32_t PendingCommands() const noexcept {
 		return m_pending_commands.load(std::memory_order_acquire);
 	}
@@ -80,6 +83,7 @@ public:
 	void NoteBlockedWait(uint64_t address, uint64_t size);
 #endif
 	[[nodiscard]] bool OtherQueueWaitsOn(uint64_t address, uint64_t size) const;
+	[[nodiscard]] Common::FrameProfile::Counter StopCounter() const;
 	[[nodiscard]] const GpuRegisterState& NeutralState() const noexcept { return m_neutral_state; }
 #if defined(ANYPS5_KYTY)
 
@@ -216,6 +220,7 @@ private:
 	Common::ProgressCounter         m_executed;
 	std::atomic_uint64_t             m_notify_execution {UINT64_MAX};
 	uint64_t                        m_emitted = 0;
+	std::atomic_uint64_t            m_emitted_published {0};
 	uint64_t                        m_untracked_guest_write = 0;
 	static constexpr size_t PendingWriteCapacity = 16384;
 	std::unique_ptr<GuestWrite[]> m_pending_writes;
