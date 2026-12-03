@@ -7,20 +7,18 @@
 namespace Libs::Graphics::LabelOrder {
 
 struct Facts {
-	bool deferable      = false;
-	bool tracked_page   = false;
-	bool tracked_bytes  = false;
-	bool around_enabled = false;
-	bool backing        = false;
+	bool deferable         = false;
+	bool tracked_page      = false;
+	bool around_enabled    = false;
+	bool gpu_label_written = false;
 };
 
-enum class Route : uint8_t { Defer, DeferAround, Drain };
+enum class Route : uint8_t { Defer, GpuOrdered, Drain };
 
 enum class Reason : uint8_t {
 	NotDeferable,
-	CacheBytes,
 	AroundOff,
-	NoBacking,
+	GpuLabelRejected,
 	Other,
 	Count
 };
@@ -34,7 +32,7 @@ inline constexpr size_t ReasonCount = static_cast<size_t>(Reason::Count);
 	if (!facts.tracked_page) {
 		return Route::Defer;
 	}
-	return facts.around_enabled && !facts.tracked_bytes && facts.backing ? Route::DeferAround : Route::Drain;
+	return facts.around_enabled && facts.gpu_label_written ? Route::GpuOrdered : Route::Drain;
 }
 
 [[nodiscard]] constexpr Reason DrainReason(const Facts& facts) noexcept {
@@ -44,13 +42,10 @@ inline constexpr size_t ReasonCount = static_cast<size_t>(Reason::Count);
 	if (!facts.tracked_page) {
 		return Reason::Other;
 	}
-	if (facts.tracked_bytes) {
-		return Reason::CacheBytes;
-	}
 	if (!facts.around_enabled) {
 		return Reason::AroundOff;
 	}
-	return facts.backing ? Reason::Other : Reason::NoBacking;
+	return facts.gpu_label_written ? Reason::Other : Reason::GpuLabelRejected;
 }
 
 }
