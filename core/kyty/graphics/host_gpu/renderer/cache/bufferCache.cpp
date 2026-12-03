@@ -2128,6 +2128,7 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	for (const auto& [begin, end]: m_fresh) {
 		NoteBlockRegions(begin, end, true);
 		m_mirror_pacer.NoteFresh(end - begin);
+		m_admit_fresh_bytes += end - begin;
 	}
 	m_fresh.clear();
 	const auto begin = Common::AlignDown(vaddr, CACHING_PAGESIZE);
@@ -3932,6 +3933,13 @@ void BufferCache::RelieveGuestMirror() {
 			    "({:.1f} MiB so far)\n",
 			    static_cast<double>(bytes) / static_cast<double>(MiB), spoiled.size(), spoiled.front().first,
 			    static_cast<double>(m_mirror_given_up) / static_cast<double>(MiB)));
+			const auto reclaim = std::max<uint64_t>(bytes, GuestMirror::ChunkBytes * 2);
+			const auto cold    = GiveBackColdBlocks(reclaim, "spoiled blocks after device-memory exhaustion");
+			if (cold < reclaim) {
+				(void)GiveBackBlocks(reclaim - cold, m_mirror_pacer.Recent(),
+				                     "clean blocks unused since the frame before",
+				                     "spoiled blocks after device-memory exhaustion");
+			}
 		}
 	}
 	const auto starved = m_guest_mirror->Starved();
@@ -3939,7 +3947,12 @@ void BufferCache::RelieveGuestMirror() {
 	const auto now = SteadyNs();
 	if (now - m_last_relief_ns < ReliefPeriodNs) return;
 	m_last_relief_ns = now;
-	(void)GiveBackColdBlocks(starved, "a bind waiting for device memory");
+	const auto cold  = GiveBackColdBlocks(starved, "a bind waiting for device memory");
+	if (cold < starved) {
+		(void)GiveBackBlocks(starved - cold, m_mirror_pacer.Recent(),
+		                     "clean blocks unused since the frame before",
+		                     "a bind waiting for device memory");
+	}
 }
 
 uint64_t BufferCache::GiveBackColdBlocks(uint64_t bytes, const char* reason) {
@@ -3976,19 +3989,23 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 }
 
 void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
-	if (size < GuestMirror::ChunkBytes || !m_graphics.CanReportMemoryUsage()) return;
+	if (!m_graphics.CanReportMemoryUsage()) return;
+	const bool cumulative = m_admit_fresh_bytes >= GuestMirror::ChunkBytes;
+	if (size < GuestMirror::ChunkBytes && !cumulative) return;
 	const auto growth = m_guest_mirror->UnrequestedBytes(vaddr, size);
-	if (growth < GuestMirror::ChunkBytes) return;
-	const auto local   = m_graphics.GetLocalMemoryUsage();
-	const auto ceiling = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
+	if (growth < GuestMirror::ChunkBytes && !cumulative) return;
+	m_admit_fresh_bytes = 0;
+	const auto local    = m_graphics.GetLocalMemoryUsage();
+	const auto ceiling  = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
 	if (ceiling == 0) return;
 	const auto wanted = local.usage + growth + MirrorEviction::Margin;
 	if (wanted <= ceiling) return;
-	const auto over  = wanted - ceiling;
-	const auto cold  = GiveBackColdBlocks(over, "a large request");
-	const auto given = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
-	                                                        "clean blocks unused since the frame before", "a large request")
-	                                       : 0);
+	const auto  over   = wanted - ceiling;
+	const char* reason = growth < GuestMirror::ChunkBytes ? "cumulative mirror growth" : "a large request";
+	const auto  cold   = GiveBackColdBlocks(over, reason);
+	const auto  given  = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
+	                                                          "clean blocks unused since the frame before", reason)
+	                                         : 0);
 	::Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} MiB, over the {:.1f} MiB target "
 	    "({:.1f} MiB budget): {:.1f} MiB of cold blocks and {:.1f} MiB of blocks unused since the frame before given back "
