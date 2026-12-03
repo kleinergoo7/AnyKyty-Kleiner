@@ -15,12 +15,13 @@
 namespace Libs::Graphics {
 
 struct GraphicContext;
+class MasterSemaphore;
 
 class FrameGpuTimer final: public Common::FrameProfile::GpuTimer {
 public:
 	using GpuOp = Common::FrameProfile::GpuOp;
 
-	[[nodiscard]] static std::unique_ptr<FrameGpuTimer> Create(GraphicContext& graphics);
+	[[nodiscard]] static std::unique_ptr<FrameGpuTimer> Create(GraphicContext& graphics, MasterSemaphore& master);
 	static void StampActive(const CommandRecorder& command, GpuOp op);
 	~FrameGpuTimer() override;
 	FrameGpuTimer(const FrameGpuTimer&)            = delete;
@@ -57,24 +58,26 @@ private:
 	struct Record {
 		std::atomic<uint32_t> state {Free};
 		std::atomic<bool>     abandon {false};
-		std::atomic<uint64_t> abandoned_ns {0};
 		std::vector<uint32_t> blocks;
 		std::vector<Meta>     metas;
 		std::vector<Note>     notes;
+		uint64_t              last_tick = 0;
 		uint32_t              count    = 0;
 		uint32_t              lost     = 0;
 		bool                  detailed = false;
 		bool                  full     = false;
 	};
 
-	FrameGpuTimer(vk::Device device, uint64_t mask, double period_ms);
+	FrameGpuTimer(vk::Device device, MasterSemaphore& master, uint64_t mask, double period_ms);
 	void Stamp(const CommandRecorder& command, GpuOp op);
 	bool Write(const CommandRecorder& command, GpuOp op, uint64_t shader);
 	void Close();
-	bool Fetch(Record& record, bool require_all);
+	bool HasCompleted(const Record& record);
+	bool Fetch(Record& record);
 	void Release(Record& record);
 
 	vk::Device                  m_device;
+	MasterSemaphore&            m_master;
 	uint64_t                    m_mask;
 	double                      m_period_ms;
 	std::mutex                  m_mutex;

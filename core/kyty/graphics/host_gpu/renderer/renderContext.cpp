@@ -82,7 +82,7 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 #endif
 	Common::FrameProfile::Configure();
 	if (Common::FrameProfile::GpuEvery() != 0) {
-		m_frame_gpu_timer = FrameGpuTimer::Create(graphics);
+		m_frame_gpu_timer = FrameGpuTimer::Create(graphics, m_command_scheduler.GetMasterSemaphore());
 		m_command_scheduler.SetFrameTimer(m_frame_gpu_timer.get());
 		Common::FrameProfile::SetGpuTimer(m_frame_gpu_timer.get());
 	}
