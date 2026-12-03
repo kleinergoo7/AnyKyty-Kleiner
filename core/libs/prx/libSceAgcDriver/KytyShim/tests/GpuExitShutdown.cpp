@@ -18,7 +18,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -51,6 +50,12 @@ void Require(bool passed, const char* message) {
     if (!passed) throw std::runtime_error(message);
 }
 
+void RequireVulkanSuccess(VkResult result, std::string_view operation) {
+    if (result != VK_SUCCESS) {
+        throw std::runtime_error(std::string(operation) + " returned " + std::to_string(result));
+    }
+}
+
 void Say(const char* text) {
     std::fprintf(stderr, "%s\n", text);
     std::fflush(stderr);
@@ -71,17 +76,19 @@ std::uint32_t* GuestBlock() {
 
 const char* MissingPresentationDevice() {
     HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
-    if (loader == nullptr) return "the Vulkan loader is not installed";
+    if (loader == nullptr && GetLastError() == ERROR_MOD_NOT_FOUND) return "the Vulkan loader is not installed";
+    Require(loader != nullptr, "the Vulkan loader could not be opened");
     const auto get_instance_proc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
-    if (get_instance_proc == nullptr) return "the Vulkan loader exports no vkGetInstanceProcAddr";
+    Require(get_instance_proc != nullptr, "the Vulkan loader exports no vkGetInstanceProcAddr");
     const auto enumerate_extensions = reinterpret_cast<PFN_vkEnumerateInstanceExtensionProperties>(
         get_instance_proc(nullptr, "vkEnumerateInstanceExtensionProperties"));
     const auto create_instance = reinterpret_cast<PFN_vkCreateInstance>(get_instance_proc(nullptr, "vkCreateInstance"));
-    if (enumerate_extensions == nullptr || create_instance == nullptr) return "the Vulkan loader lacks global entry points";
+    Require(enumerate_extensions != nullptr && create_instance != nullptr, "the Vulkan loader lacks global entry points");
     std::uint32_t count = 0;
-    if (enumerate_extensions(nullptr, &count, nullptr) != VK_SUCCESS) return "the Vulkan loader cannot list instance extensions";
+    RequireVulkanSuccess(enumerate_extensions(nullptr, &count, nullptr), "vkEnumerateInstanceExtensionProperties");
     std::vector<VkExtensionProperties> extensions(count);
-    if (enumerate_extensions(nullptr, &count, extensions.data()) != VK_SUCCESS) return "the Vulkan loader cannot list instance extensions";
+    RequireVulkanSuccess(enumerate_extensions(nullptr, &count, extensions.data()), "vkEnumerateInstanceExtensionProperties");
+    extensions.resize(count);
     const auto offers = [&](std::string_view name) {
         return std::ranges::any_of(extensions, [name](const VkExtensionProperties& extension) { return name == extension.extensionName; });
     };
@@ -91,17 +98,19 @@ const char* MissingPresentationDevice() {
     VkInstanceCreateInfo create{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     create.pApplicationInfo = &application;
     VkInstance instance = VK_NULL_HANDLE;
-    if (create_instance(&create, nullptr, &instance) != VK_SUCCESS) return "no Vulkan instance could be created";
+    const auto instance_result = create_instance(&create, nullptr, &instance);
+    if (instance_result == VK_ERROR_INCOMPATIBLE_DRIVER) return "there is no compatible Vulkan driver";
+    RequireVulkanSuccess(instance_result, "vkCreateInstance");
     const auto enumerate_devices = reinterpret_cast<PFN_vkEnumeratePhysicalDevices>(get_instance_proc(instance, "vkEnumeratePhysicalDevices"));
     const auto destroy_instance = reinterpret_cast<PFN_vkDestroyInstance>(get_instance_proc(instance, "vkDestroyInstance"));
+    Require(enumerate_devices != nullptr && destroy_instance != nullptr, "the Vulkan loader lacks instance entry points");
     std::uint32_t devices = 0;
-    const bool listed = enumerate_devices != nullptr && enumerate_devices(instance, &devices, nullptr) == VK_SUCCESS;
-    if (destroy_instance != nullptr) destroy_instance(instance, nullptr);
-    if (!listed || devices == 0) return "the Vulkan loader reports no physical device";
+    const auto device_result = enumerate_devices(instance, &devices, nullptr);
+    destroy_instance(instance, nullptr);
+    RequireVulkanSuccess(device_result, "vkEnumeratePhysicalDevices");
+    if (devices == 0) return "the Vulkan loader reports no physical device";
     return nullptr;
 }
-
-std::optional<VideoOutTestEnvironment> g_environment;
 
 std::uint32_t* StartGpu() {
     if (const char* reason = MissingPresentationDevice()) {
@@ -109,7 +118,6 @@ std::uint32_t* StartGpu() {
         std::fflush(stderr);
         throw NoDeviceError{};
     }
-    g_environment.emplace();
     Require(sceVideoOutOpen(255, 0, 0, nullptr) > 0, "sceVideoOutOpen failed");
     auto* memory = GuestBlock();
     auto* nop = memory + CommandWord;
@@ -179,13 +187,13 @@ struct ChildResult {
 
 ChildResult RunChild(const wchar_t* mode) {
     std::wstring self(MAX_PATH, L'\0');
-    self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));
-    Require(!self.empty(), "cannot find the test executable");
-    std::wstring directory(MAX_PATH, L'\0');
-    directory.resize(GetTempPathW(static_cast<DWORD>(directory.size()), directory.data()));
-    std::wstring log(MAX_PATH, L'\0');
-    Require(GetTempFileNameW(directory.c_str(), L"kgx", 0, log.data()) != 0, "cannot name the child log");
-    log.resize(wcslen(log.c_str()));
+    const DWORD length = GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size()));
+    Require(length != 0 && length < self.size(), "cannot find the test executable");
+    self.resize(length);
+    std::wstring command = L"\"" + self + L"\" " + mode;
+    Require(SetEnvironmentVariableW(L"APS5_TRACE_EXIT", L"1") != FALSE, "cannot set APS5_TRACE_EXIT for the child");
+    const VideoOutTestEnvironment environment;
+    const auto log = std::filesystem::current_path() / "child.log";
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     HANDLE output = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &inherit, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     Require(output != INVALID_HANDLE_VALUE, "cannot open the child log");
@@ -195,8 +203,6 @@ ChildResult RunChild(const wchar_t* mode) {
     startup.hStdInput = nullptr;
     startup.hStdOutput = output;
     startup.hStdError = output;
-    std::wstring command = L"\"" + self + L"\" " + mode;
-    Require(SetEnvironmentVariableW(L"APS5_TRACE_EXIT", L"1") != FALSE, "cannot set APS5_TRACE_EXIT for the child");
     PROCESS_INFORMATION process{};
     const BOOL created = CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &startup, &process);
     CloseHandle(output);
@@ -210,10 +216,9 @@ ChildResult RunChild(const wchar_t* mode) {
     }
     GetExitCodeProcess(process.hProcess, &result.code);
     CloseHandle(process.hProcess);
-    std::ifstream file(std::filesystem::path(log), std::ios::binary);
+    std::ifstream file(log, std::ios::binary);
+    Require(static_cast<bool>(file), "cannot read the child log");
     result.output.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
-    file.close();
-    DeleteFileW(log.c_str());
     std::fwrite(result.output.data(), 1, result.output.size(), stdout);
     std::fflush(stdout);
     return result;
