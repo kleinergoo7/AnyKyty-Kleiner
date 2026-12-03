@@ -803,6 +803,84 @@ void LargeJobsDoNotStarve() {
 	Check(!admission.Reserved().has_value(), "a reservation its owner no longer renews expires");
 }
 
+void ReservationYieldsToWaitingTitle() {
+	constexpr uint64_t GiB   = ManifestAdmission::GiB;
+	constexpr size_t   Large = 500'000;
+	constexpr size_t   Small = 100'000;
+	const auto         start = ManifestAdmission::Clock::time_point {};
+	const auto         id    = [] {
+		std::thread thread([] {});
+		const auto  result = thread.get_id();
+		thread.join();
+		return result;
+	};
+	const auto background = id();
+	const auto runner     = id();
+	const auto title      = id();
+	const ManifestAdmissionSample sample {.total = 32 * GiB, .available = 7 * GiB, .process = 20 * GiB, .busy_cpus = 0.0, .cpus = 16};
+	ManifestAdmission admission(8, nullptr);
+	admission.Sample(start, sample);
+	admission.SetPlaying(true);
+	const auto running = admission.Admit(start, Large, true, runner, start);
+	Check(running.has_value(), "a lone compilation runs while memory is short");
+	auto now = start + ManifestAdmission::StarveWait;
+	admission.Sample(now, sample);
+	Check(!admission.Admit(now, Large, true, background, start) && admission.Reserved().has_value(),
+	      "a background compilation kept waiting for memory reserves its room");
+	admission.Finish(*running);
+	admission.NoteForegroundWaiting(true);
+	const auto waiting_since = now;
+	bool       admitted      = false;
+	while (!admitted && now < waiting_since + 10s) {
+		now += 250ms;
+		admission.Sample(now, sample);
+		Check(!admission.Admit(now, Large, true, background, start) &&
+		          admission.LastRefusal() == ManifestAdmission::Refusal::Limit,
+		      "background work yields to a compilation the title waits for");
+		admitted = admission.AdmitAwaitedForeground(now, Small, title, waiting_since).has_value();
+	}
+	Check(admitted, "a reservation whose owner yields to the title does not keep the title's compilation waiting");
+	Check(now <= waiting_since + ManifestAdmission::ReservationLife + 1s,
+	      "the title's compilation starts once the yielding owner's reservation expires");
+	admission.NoteForegroundWaiting(false);
+}
+
+void ReservationSurvivesFullSlots() {
+	constexpr uint64_t GiB   = ManifestAdmission::GiB;
+	constexpr size_t   Huge  = 2'000'000;
+	const auto         start = ManifestAdmission::Clock::time_point {};
+	const auto         id    = [] {
+		std::thread thread([] {});
+		const auto  result = thread.get_id();
+		thread.join();
+		return result;
+	};
+	const auto owner = id();
+	const auto small = id();
+	const ManifestAdmissionSample sample {.total = 32 * GiB, .available = 7 * GiB, .process = 20 * GiB, .busy_cpus = 0.0, .cpus = 16};
+	ManifestAdmission admission(2, nullptr);
+	admission.Sample(start, sample);
+	const auto running = admission.Admit(start, 1, true, small, start);
+	Check(running.has_value(), "a small compilation runs");
+	auto now = start + ManifestAdmission::StarveWait;
+	admission.Sample(now, sample);
+	Check(!admission.Admit(now, Huge, true, owner, start) && admission.Reserved().has_value(),
+	      "a large compilation kept waiting for memory reserves its room");
+	admission.SetLimit(1);
+	const auto full_since = now;
+	while (now < full_since + ManifestAdmission::ReservationLife + 1s) {
+		now += 250ms;
+		admission.Sample(now, sample);
+		Check(!admission.Admit(now, Huge, true, owner, start) && admission.LastRefusal() == ManifestAdmission::Refusal::Limit,
+		      "the owner is refused while every slot is taken");
+	}
+	Check(admission.Reserved().has_value(), "an owner refused only because every slot is taken keeps its reservation");
+	admission.Finish(*running);
+	admission.SetLimit(2);
+	Check(!admission.Admit(now, 1, true, small, now), "small work does not pass the kept reservation when a slot frees");
+	Check(admission.Admit(now, Huge, true, owner, start).has_value(), "the reservation owner takes the freed slot");
+}
+
 void GenericRefusalSkipsPipelines() {
 	const auto pending = [](int stages) {
 		uint8_t missing = 0;
@@ -918,6 +996,8 @@ int main() {
 	CompilationGrowthStillLearned();
 	PlayingGrowthIsNotLearnedWithoutThreadMeasure();
 	LargeJobsDoNotStarve();
+	ReservationYieldsToWaitingTitle();
+	ReservationSurvivesFullSlots();
 	GenericRefusalSkipsPipelines();
 	GenericProjectionsCoverMixedPairs();
 	return 0;
