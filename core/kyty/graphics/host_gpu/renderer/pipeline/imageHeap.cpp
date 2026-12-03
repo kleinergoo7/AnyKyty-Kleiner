@@ -2261,16 +2261,22 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
                                                ImageId image, uint64_t mappings, uint64_t backing) {
 	const auto& info = desc.info;
 	Discovery   last {index, m_elements[index].generation, info.data, info.metadata.range, 0, mappings, backing, {}};
-	if (info.data.Empty() || info.IsDepth() || info.HasStencil() || (!image && info.IsBlock())) return last;
+	if (info.data.Empty() || info.HasStencil() || (!image && info.IsBlock())) return last;
 	if (m_elements[index].speculative &&
 	    (!LibKernel::Memory::IsBackingReadable(info.data.address, info.data.size) ||
 	     (info.HasMetadata() && !info.metadata.range.Valid()))) return last;
+	const bool depth_view = info.IsDepth();
 	auto& textures = m_context.GetTextureCache();
 	Common::ScopedLock lock {textures.m_lock};
-	uint32_t count = 0;
+	uint32_t count       = 0;
+	bool     depth_owner = false;
 	textures.ForEachImageInRegion(info.data.address, info.data.size, [&](ImageId id, Image& owner) {
 		++count;
-		if (owner.depth_id || owner.info.IsDepth() || owner.info.HasStencil() || (!image && owner.info.IsBlock())) return;
+		if (image && id == image && !owner.depth_id && owner.info.IsDepth() && !owner.info.HasStencil()) depth_owner = true;
+		if (depth_view || owner.depth_id || owner.info.IsDepth() || owner.info.HasStencil() ||
+		    (!image && owner.info.IsBlock())) {
+			return;
+		}
 		if (image) {
 			if (id == image &&
 			    (TextureCache::SameBacking(owner.info, info, false) ||
@@ -2285,12 +2291,13 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
 		}
 	});
 	if (count != 1u) last.sole_image = {};
+	last.stamp_image = last.sole_image ? last.sole_image : count == 1u && depth_owner ? image : ImageId {};
 	last.image_epoch = textures.ImageSetEpoch();
 	return last;
 }
 
-bool ImageHeap::RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache) {
-	if (!last.sole_image) return false;
+bool ImageHeap::RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache, bool stamped) {
+	if (!(stamped ? last.stamp_image : last.sole_image)) return false;
 	auto& textures = m_context.GetTextureCache();
 	const auto images = textures.ImageSetEpoch();
 	if (images != last.image_epoch) {
@@ -2475,11 +2482,11 @@ uint64_t ImageHeap::CpuEpochOf(const Discovery& last) {
 
 ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 	DccStamp stamp;
-	if (!entry.last.sole_image || m_verify_discovery) return stamp;
+	if (!entry.last.stamp_image || m_verify_discovery) return stamp;
 	auto&       textures = m_context.GetTextureCache();
-	const auto* image    = textures.m_slot_images.try_get(entry.last.sole_image);
+	const auto* image    = textures.m_slot_images.try_get(entry.last.stamp_image);
 	if (image == nullptr || image->serial != m_elements[entry.last.index].serial) return stamp;
-	stamp.image     = entry.last.sole_image;
+	stamp.image     = entry.last.stamp_image;
 	stamp.content   = image->ContentVersion();
 	stamp.uploads   = image->uploads;
 	stamp.gpu       = m_context.GetBufferCache().GpuWriteGeneration();
@@ -2496,7 +2503,7 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 
 bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	auto& stamp = entry.stamp;
-	if (!stamp.valid || stamp.frame != m_frame || stamp.image != entry.last.sole_image || m_verify_discovery) return false;
+	if (!stamp.valid || stamp.frame != m_frame || stamp.image != entry.last.stamp_image || m_verify_discovery) return false;
 	auto& textures = m_context.GetTextureCache();
 	if (stamp.hot_pages != textures.HasHotPages() || stamp.hot != textures.HotPromotionCount()) return false;
 	const auto* image = textures.m_slot_images.try_get(stamp.image);
@@ -2504,7 +2511,7 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	    image->ContentVersion() != stamp.content || image->uploads != stamp.uploads) {
 		return false;
 	}
-	if (!RangeUnchanged(entry.last, epoch_cache)) return false;
+	if (!RangeUnchanged(entry.last, epoch_cache, true)) return false;
 	const auto& last     = entry.last;
 	const auto  overlaps = [&](const std::pair<uint64_t, uint64_t>& change) {
 		const GuestRange range {change.first, change.second};
