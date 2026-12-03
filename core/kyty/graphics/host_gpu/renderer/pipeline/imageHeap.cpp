@@ -2447,8 +2447,10 @@ bool ImageHeap::ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpo
 	{
 		Common::ScopedLock lock {textures.m_lock};
 		auto& image = textures.m_slot_images[entry.last.sole_image];
-		if (image.serial != m_elements[entry.last.index].serial || image.info.metadata != desc.info.metadata ||
-		    textures.m_surface_metas.contains(desc.info.metadata.range.address)) return false;
+		if (image.serial != m_elements[entry.last.index].serial ||
+		    !SameColorMetadataSurface(image.info.metadata, desc.info.metadata) ||
+		    textures.m_surface_metas.contains(desc.info.metadata.range.address))
+			return false;
 		uploads = image.uploads;
 	}
 	bool watched_fast = false;
@@ -2602,9 +2604,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	};
 	RangeEpochCache epoch_cache {};
 	const auto      retry = [&](Discovery& last, DccEntry* dcc, bool* settled_out = nullptr,
-	                            RangeEpochCache* cache = nullptr, bool* watched_out = nullptr) {
+	                            RangeEpochCache* cache = nullptr, bool* watched_out = nullptr,
+	                            bool* resolved_out = nullptr) {
 		if (settled_out != nullptr) *settled_out = false;
 		if (watched_out != nullptr) *watched_out = false;
+		if (resolved_out != nullptr) *resolved_out = false;
 		const auto index = last.index;
 		const auto& element = m_elements[index];
 		if (element.generation != last.generation || element.state != State::Live || element.freed) return true;
@@ -2616,6 +2620,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		if (settled_out != nullptr) *settled_out = settled;
 		if (watched_out != nullptr) *watched_out = watched;
 		if (kept && !m_verify_discovery) return false;
+		if (resolved_out != nullptr) *resolved_out = true;
 		++cost.resolves;
 		const auto mappings = m_context.MappingEpoch();
 		const auto backing = LibKernel::Memory::BackingEpoch();
@@ -2902,22 +2907,53 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 		++m_rebind_stats.dcc_active_checks;
 		++cost.dcc;
-		const auto stamp             = StampDcc(entry);
-		const auto pre_image_epoch   = textures.ImageSetEpoch();
-		const auto pre_mapping_epoch = m_context.MappingEpoch();
-		const auto pre_backing_epoch = LibKernel::Memory::BackingEpoch();
-		const auto pre_clear_epoch   = textures.ColorClearEpoch();
-		const auto pre_meta_epoch    = textures.SurfaceMetaInsertEpoch();
-		const auto pre_gpu_epoch     = buffers.GpuWriteGeneration();
-		const auto pre_hot_gen       = textures.HotPromotionCount();
-		const auto pre_clear_watch   = textures.DccWatchClearEpoch();
-		const auto pre_change        = Image::DccWatchedChangeEpoch();
-		const auto pre_gc_tick       = textures.m_gc_tick;
-		const bool pre_has_hot       = textures.HasHotPages();
+		const auto stamp        = StampDcc(entry);
+		const auto pre_data     = entry.last.data;
+		const auto pre_metadata = entry.last.metadata;
+		const auto pre_cpu      = stamp.cpu;
+		auto       pre_image_epoch   = textures.ImageSetEpoch();
+		auto       pre_mapping_epoch = m_context.MappingEpoch();
+		auto       pre_backing_epoch = LibKernel::Memory::BackingEpoch();
+		auto       pre_clear_epoch   = textures.ColorClearEpoch();
+		auto       pre_meta_epoch    = textures.SurfaceMetaInsertEpoch();
+		auto       pre_gpu_epoch     = buffers.GpuWriteGeneration();
+		auto       pre_hot_gen       = textures.HotPromotionCount();
+		auto       pre_clear_watch   = textures.DccWatchClearEpoch();
+		auto       pre_change        = Image::DccWatchedChangeEpoch();
+		auto       pre_gc_tick       = textures.m_gc_tick;
+		bool       pre_has_hot       = textures.HasHotPages();
 		bool       settled           = false;
 		bool       watched           = false;
-		if (retry(entry.last, &entry, &settled, &epoch_cache, &watched)) return true;
+		bool       resolved          = false;
+		if (retry(entry.last, &entry, &settled, &epoch_cache, &watched, &resolved)) return true;
 		entry.stamp = stamp;
+		if (resolved) {
+			const auto post = StampDcc(entry);
+			if (post.valid && post.frame == m_frame && post.hot_pages == stamp.hot_pages &&
+			    post.hot == stamp.hot && post.clears == pre_clear_epoch && entry.last.data == pre_data &&
+			    entry.last.metadata == pre_metadata && (pre_cpu == 0 || post.cpu == pre_cpu)) {
+				entry.stamp = post;
+			}
+			if (!m_verify_discovery) {
+				pre_image_epoch   = textures.ImageSetEpoch();
+				pre_mapping_epoch = m_context.MappingEpoch();
+				pre_backing_epoch = LibKernel::Memory::BackingEpoch();
+				pre_clear_epoch   = textures.ColorClearEpoch();
+				pre_meta_epoch    = textures.SurfaceMetaInsertEpoch();
+				pre_gpu_epoch     = buffers.GpuWriteGeneration();
+				pre_hot_gen       = textures.HotPromotionCount();
+				pre_clear_watch   = textures.DccWatchClearEpoch();
+				pre_change        = Image::DccWatchedChangeEpoch();
+				pre_gc_tick       = textures.m_gc_tick;
+				pre_has_hot       = textures.HasHotPages();
+				bool post_settled = false;
+				bool post_watched = false;
+				if (ReuseDcc(entry, post_settled, post_watched, &epoch_cache)) {
+					settled = post_settled;
+					watched = post_watched;
+				}
+			}
+		}
 		if (settled && !m_verify_discovery) {
 			const auto image_epoch   = textures.ImageSetEpoch();
 			const auto mapping_epoch = m_context.MappingEpoch();
