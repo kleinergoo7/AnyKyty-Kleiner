@@ -46,12 +46,12 @@ provide exploit instructions or discuss those reports publicly. Never claim
 to have run tests. Use plain Markdown for prose, without mentions, links, HTML,
 angle brackets outside inline code, or code fences. Put identifiers, types and
 expressions in single backticks. Keep prose brief.
-Default to 'skip' with an empty body. In the private reason field, explain why
-a proposed public reply adds a concrete answer or action beyond prior replies.
-Keep the reason separate from public text.
+In the private reason field, explain why the public text adds a concrete
+answer or action beyond prior replies. Keep the reason separate from public text.
 """
 
 ISSUE_INSTRUCTIONS = """
+Default to 'skip' with an empty body.
 Reply only to a question addressed to the maintainers or this bot, or to new
 diagnostic data that changes the answer. Check the latest contribution and
 prior answers. Give a grounded answer or request the smallest missing detail
@@ -77,7 +77,9 @@ scenario and the change required. Use 'reject' for blocking defects and 'reply'
 for other actionable findings or a grounded follow-up answer. Use 'approve'
 only after checking the complete change and relevant callers, and only if there
 are no findings. A missing diff, unread source, or unanswered question cannot
-establish correctness. Skip if you have no grounded action.
+establish correctness. Without a follow_up, never skip a new revision: report
+the findings, approve, or reply with what you checked and the specific point
+left open. With a follow_up, skip if it needs no answer.
 Each finding must name the exact path in the diff and a visible line number:
 RIGHT means the PR head, LEFT a deleted line. To propose a small local fix,
 set confidence to 'high' only if you verified that the replacement fixes that
