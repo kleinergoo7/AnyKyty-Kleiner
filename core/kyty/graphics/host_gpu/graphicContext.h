@@ -93,6 +93,8 @@ struct GraphicContext {
 	bool                               pipeline_cache_persistent              = true;
 	bool                               compute_pipeline_binaries              = false;
 	bool                               pipeline_binary_internal_cache_disabled = false;
+	bool                               pipeline_binary_probe_restores          = false;
+	bool                               pipeline_binary_saves_disabled          = false;
 	std::filesystem::path              compute_pipeline_binary_directory;
 	std::atomic<bool>                   guest_pipelines_started                 {false};
 	void (*report_compute_compile_defect)(uint64_t) noexcept = nullptr;

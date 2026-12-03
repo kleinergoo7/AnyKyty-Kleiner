@@ -1394,6 +1394,7 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 [[nodiscard]] bool ComputePipelineOnDisk(GraphicContext& graphics, const ShaderModule& module);
 [[nodiscard]] bool PipelineBinariesUsable(const GraphicContext& graphics);
 [[nodiscard]] uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics);
+void CheckPipelineBinaryDriverCache(GraphicContext& graphics);
 #endif
 struct DriverCreations {
 	uint32_t running = 0;

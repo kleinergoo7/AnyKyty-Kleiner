@@ -40,6 +40,7 @@
 #include <fstream>
 #include <mutex>
 #include <optional>
+#include <sstream>
 #include <string_view>
 #include <system_error>
 #include <type_traits>
@@ -48,6 +49,7 @@
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <process.h>
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 #endif
@@ -601,7 +603,13 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 	                                  fmt::format("{:016x}-{:016x}.bin", header.device.Hash(), header.pipeline.Hash()));
 	if (cache_mode == ComputePipelineCacheMode::Probe) {
 		mode = "probe";
-		return PipelineBinaryOnDisk(path, header, allow_empty) ? std::optional(vk::Result::eSuccess) : std::nullopt;
+		if (!PipelineBinaryOnDisk(path, header, allow_empty)) return std::nullopt;
+		if (!graphics.pipeline_binary_probe_restores) return vk::Result::eSuccess;
+		BinaryLookup lookup;
+		vk::Pipeline restored = nullptr;
+		const auto   result   = RestorePipelineBinary(device, path, header, info, restored, lookup, allow_empty);
+		if (restored) MemoryTelemetry::Destroy(device, restored);
+		return result == vk::Result::eSuccess ? std::optional(vk::Result::eSuccess) : std::nullopt;
 	}
 	std::optional<BinaryCaptureGate<256>::CaptureLease> capture_lease;
 	uint64_t                                            generation       = 0;
@@ -676,7 +684,7 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 		}
 		return std::nullopt;
 	}
-	const bool saved = SaveComputeBinary(device, path, header, pipeline, allow_empty);
+	const bool saved = !graphics.pipeline_binary_saves_disabled && SaveComputeBinary(device, path, header, pipeline, allow_empty);
 	if (capture_lease) capture_lease->Finish(saved);
 	LogDriverCompile(kind, name, BinaryLookupText(lookup), cache, elapsed, result, saved);
 	const vk::ReleaseCapturedPipelineDataInfoKHR release {.pipeline = pipeline};
@@ -718,6 +726,66 @@ bool PipelineBinariesUsable(const GraphicContext& graphics) {
 uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics) {
 	if (!graphics.compute_pipeline_binaries || VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPipelineKeyKHR == nullptr) return 0;
 	return ComputeBinaryDeviceKey(graphics).Hash();
+}
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+static std::string DriverCacheLockHolder(const std::filesystem::path& file) {
+	struct stat info {};
+	if (stat(file.c_str(), &info) != 0) return {};
+	const auto inode = fmt::format(":{}", static_cast<uint64_t>(info.st_ino));
+	const auto self  = std::to_string(getpid());
+	std::ifstream locks("/proc/locks");
+	for (std::string line; std::getline(locks, line);) {
+		std::istringstream       fields(line);
+		std::vector<std::string> words;
+		for (std::string word; fields >> word;) {
+			if (word != "->") words.push_back(word);
+		}
+		if (words.size() < 6 || !words[5].ends_with(inode) || words[4] == self) continue;
+		std::ifstream comm("/proc/" + words[4] + "/comm");
+		std::string   name;
+		std::getline(comm, name);
+		return fmt::format("pid {} ({})", words[4], name);
+	}
+	return {};
+}
+#endif
+
+void CheckPipelineBinaryDriverCache(GraphicContext& graphics) {
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+	const char* enabled = std::getenv("__GL_SHADER_DISK_CACHE");
+	const char* app     = std::getenv("__GL_SHADER_DISK_CACHE_APP_NAME");
+	if (!graphics.compute_pipeline_binaries || graphics.driver_id != vk::DriverId::eNvidiaProprietary ||
+	    (enabled != nullptr && std::string_view(enabled) == "0") || app == nullptr || *app == '\0') {
+		return;
+	}
+	const std::string_view name(app);
+	std::error_code        error;
+	for (std::filesystem::directory_iterator it("/proc/self/fd", error), end; !error && it != end; it.increment(error)) {
+		std::error_code link_error;
+		const auto      target = std::filesystem::read_symlink(it->path(), link_error);
+		const auto      file   = target.filename().string();
+		if (link_error || !file.starts_with(name) || !file.ends_with(".bin") ||
+		    target.string().find("/GLCache/") == std::string::npos) {
+			continue;
+		}
+		const auto index = std::string_view(file).substr(name.size(), file.size() - name.size() - 4);
+		if (index.empty() || !std::ranges::all_of(index, [](char c) { return c >= '0' && c <= '9'; })) continue;
+		if (index == "0") {
+			Log::WriteToConsoleAndLog(fmt::format("[kyty-pipeline-binary] driver cache {}\n", target.string()));
+			return;
+		}
+		const auto first  = target.parent_path() / fmt::format("{}0.bin", name);
+		const auto holder = DriverCacheLockHolder(first);
+		graphics.pipeline_binary_saves_disabled = true;
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-pipeline-binary] driver cache {} instead of {}, held by {}: pipeline binaries compressed with its "
+		    "dictionary are refused here, and this process saves none\n",
+		    target.string(), first.string(), holder.empty() ? "another process" : holder));
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format("[kyty-pipeline-binary] no driver cache file open for {}\n", name));
+#endif
 }
 
 #endif
