@@ -43,7 +43,6 @@ constexpr std::string_view Names[] = {
     "KYTY_DLSS_PRESET",
     "KYTY_DRAW_BUFFERS",
     "KYTY_DRAW_TEMPLATES",
-    "KYTY_EARLY_FLIP",
     "KYTY_F32_PRODUCT_NO_CONTRACTION",
     "KYTY_FALLBACKS",
     "KYTY_FAST_TLS",

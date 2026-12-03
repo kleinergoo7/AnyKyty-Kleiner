@@ -97,7 +97,6 @@ public:
 	void DeferHostOperation(Common::UniqueFunction<void>&& operation, bool priority = false);
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] uint64_t NewestPendingGuestOperation(uint64_t address, uint64_t size, uint64_t after);
-	void DeferFlipCompletion(Common::UniqueFunction<void>&& complete);
 #endif
 	[[nodiscard]] bool HasPendingPriorityOperations();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
@@ -191,15 +190,6 @@ private:
 	void PriorityOperationsThread(std::stop_token stop);
 	void UpdateOldestPriorityTick() noexcept KYTY_REQUIRES(m_operation_mutex);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
-#if defined(ANYPS5_KYTY)
-	struct FlipCompletion {
-		Common::UniqueFunction<void> complete;
-		uint64_t                     submitted_tick = 0;
-		uint64_t                     previous_tick  = 0;
-	};
-	void FlipCompletionThread(std::stop_token stop);
-	void DrainFlipCompletions();
-#endif
 
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;
@@ -244,16 +234,6 @@ private:
 	SubmitHook                     m_submit_hook      = nullptr;
 	void*                          m_submit_hook_data = nullptr;
 	FrameGpuTimer*                 m_frame_timer      = nullptr;
-#if defined(ANYPS5_KYTY)
-	Common::AnnotatedMutex      m_flip_mutex;
-	std::condition_variable_any m_flip_changed;
-	std::deque<FlipCompletion>  m_flip_completions KYTY_GUARDED_BY(m_flip_mutex);
-	std::atomic<bool>           m_flips_pending {false};
-	bool                        m_flip_running KYTY_GUARDED_BY(m_flip_mutex) = false;
-	uint64_t                    m_last_flip_tick = 0;
-	std::once_flag              m_flip_thread_once;
-	std::jthread                m_flip_thread;
-#endif
 	std::string           m_snapshot_name;
 	uint32_t              m_marker_slot = UINT32_MAX;
 	std::atomic<uint32_t> m_record_stage {0};
