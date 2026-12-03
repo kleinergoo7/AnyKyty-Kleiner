@@ -66,7 +66,7 @@ private:
 		std::atomic<uint64_t> tick {0};
 		std::atomic<uint64_t> shader {0};
 	};
-	std::array<Work, 512> m_work {};
+	std::array<Work, 4096> m_work {};
 	std::atomic<uint32_t> m_work_next {0};
 	struct Submission {
 		std::atomic<uint64_t>                 tick {0};
