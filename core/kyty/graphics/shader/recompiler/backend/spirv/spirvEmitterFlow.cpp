@@ -186,14 +186,8 @@ uint32_t EmitDppWriteCondition(ValueEmitContext& ctx, const IR::DppMoveFlags& fl
 		writable = Binary(state, spv::OpLogicalAnd, TypeBool(state), writable, target.valid);
 	}
 	if (!flags.fetch_inactive) {
-		auto source = target.lane;
-		if (row_shift) {
-			lane   = lane != 0 ? lane : EmitSubgroupLocalInvocationId(state);
-			source = EmitNative<spv::OpBitFieldInsert, IR::Type::U32>(
-			    state, lane, source, ConstantU32(state, 0), ConstantU32(state, 4));
-		}
 		writable = Binary(state, spv::OpLogicalAnd, TypeBool(state), writable,
-		                  EmitSourceLaneActive(ctx, exec, source));
+		                  EmitSourceLaneActive(ctx, exec, target.lane));
 	}
 	return writable;
 }
