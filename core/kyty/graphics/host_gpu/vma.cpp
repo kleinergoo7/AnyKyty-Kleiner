@@ -35,6 +35,8 @@
 #include <thread>
 #include <vector>
 
+#include <fmt/format.h>
+
 namespace Libs::Graphics {
 
 namespace {
@@ -615,9 +617,10 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		uint64_t local_fallback_growth = 0;
 		uint64_t local_required = 0;
 		uint64_t local_reuse_slack = 0;
-		const bool texture = heap_texture ||
-		                     (allocation == ImageAllocation::Texture && category != MemoryTelemetry::Kind::Depth);
-		const uint32_t pressure_spill_types = texture ? TextureSpillTypes(*this) : 0;
+		const bool spillable = heap_texture || allocation == ImageAllocation::Texture;
+		const bool texture   = spillable && category != MemoryTelemetry::Kind::Depth;
+		const uint32_t pressure_types       = spillable ? TextureSpillTypes(*this) : 0;
+		const uint32_t pressure_spill_types = texture ? pressure_types : 0;
 		if (pressure_spill_types != 0) {
 			VmaAllocationCreateInfo spill_info {};
 			spill_info.flags          = VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT;
@@ -739,6 +742,16 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 			return false;
 		}
 		image.charge.Add(category, IsLocalMemoryType(info.memoryType), info.size);
+		static std::array<std::atomic<uint32_t>, MemoryTelemetry::Names.size()> pressure_placements {};
+		if (pressure_types != 0 &&
+		    pressure_placements[static_cast<size_t>(category)].fetch_add(1, std::memory_order_relaxed) < 24) {
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mem] pressure placement kind={} heap={} extent={}x{}x{} layers={} mips={} format={} bytes={} memory={}\n",
+			    MemoryTelemetry::Names[static_cast<size_t>(category)], heap_texture ? 1 : 0, image_info.extent.width,
+			    image_info.extent.height, image_info.extent.depth, image_info.arrayLayers, image_info.mipLevels,
+			    vk::to_string(image_info.format), uint64_t {info.size},
+			    IsLocalMemoryType(info.memoryType) ? "local" : "system"));
+		}
 	}
 	image.image = native_image;
 
