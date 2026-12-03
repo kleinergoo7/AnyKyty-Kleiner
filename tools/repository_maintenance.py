@@ -794,6 +794,14 @@ def review(number, key, words, *, targeted=False, trigger=None, dry_run=False, d
         context["changes"], anchors, complete = pull_context(files, pull, sources)
         context["complete_change"] = complete
         context["earlier_fix_proposed"] = any(FIX_MARKER in item["body"] for item in replies)
+        previous_reviews = {item["id"] for item in replies[-4:] if item.get("submitted_at")}
+        if previous_reviews:
+            inline = paginated(pull_api(number, "/comments?per_page=100"))
+            context["previous_inline_findings"] = [
+                {"path": item["path"], "line": item.get("original_line"), "body": item["body"][:2000]}
+                for item in inline
+                if item.get("pull_request_review_id") in previous_reviews and (item.get("user") or {}).get("login") == BOT
+            ][-12:]
     try:
         result = model_review(context, key, sources, deadline)
     except TimeoutError:
