@@ -1,6 +1,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include <algorithm>
@@ -137,7 +138,9 @@ void CheckResolved(std::uint32_t id, std::uint64_t bytes) {
     alignas(8) std::array<std::uint8_t, sizeof(command)> memory{};
     std::memcpy(memory.data(), &command, sizeof(command));
     Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
-    Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR could not read a resolved file");
+    std::uint32_t submitId = 0;
+    Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &submitId) == 0 && submitId != 0, "APR could not read a resolved file");
+    Require(sceKernelAprWaitCommandBuffer(submitId) == 0, "APR wait failed for a resolved file");
     Require(std::string(data.data(), bytes) == std::string(bytes, 'x'), "APR read wrong bytes from a resolved file");
 }
 
@@ -441,6 +444,443 @@ std::uint64_t LoadValue(std::uint64_t* address) {
     return std::atomic_ref<std::uint64_t>(*address).load(std::memory_order_acquire);
 }
 
+Apr::WriteCounterCommand WriteCounterValue(std::uint32_t counter, std::uint32_t value) {
+    return {{Apr::Opcode::WriteCounter, sizeof(Apr::WriteCounterCommand)}, counter, Apr::CounterAccess::Size4, Apr::CounterOperation::Store, 0, value};
+}
+
+Apr::WaitCommand WaitCounterEqual(std::uint32_t counter, std::uint32_t reference) {
+    Apr::WaitCommand command{};
+    command.header = {Apr::Opcode::WaitOnCounter, sizeof(Apr::WaitCommand)};
+    command.reference = reference;
+    command.mask = ~std::uint64_t{0};
+    command.counter = counter;
+    command.compare = 0;
+    command.access = Apr::CounterAccess::Size4;
+    return command;
+}
+
+Apr::ReadFileCommand ReadCommand(Apr::Opcode opcode, std::uint32_t fileId, void* destination, std::uint64_t bytes, std::uint64_t offset) {
+    return {{opcode, sizeof(Apr::ReadFileCommand)}, fileId, 0, reinterpret_cast<std::uint64_t>(destination), bytes, offset};
+}
+
+Apr::CompactReadFileGatherCommand CompactGatherCommand(std::uint64_t bytes, std::uint64_t offset) {
+    return {static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather) | (static_cast<std::uint32_t>(offset >> 32u) << 8u),
+        static_cast<std::uint32_t>(bytes - 1u), static_cast<std::uint32_t>(offset)};
+}
+
+struct ReadHookState {
+    std::uintptr_t rangeBegin = 0;
+    std::uintptr_t rangeEnd = 0;
+    int sleepMs = 0;
+    std::atomic<bool>* gate = nullptr;
+    std::atomic<int> active{0};
+    std::atomic<int> maxActive{0};
+    std::atomic<int> calls{0};
+    std::atomic<bool> gateTimedOut{false};
+    std::uintptr_t watchBegin = 0;
+    std::uintptr_t watchEnd = 0;
+    std::atomic<int> watchCalls{0};
+    std::uintptr_t slowBegin = 0;
+    std::uintptr_t slowEnd = 0;
+};
+
+ReadHookState* g_readHook = nullptr;
+
+void UpdateMax(std::atomic<int>& target, int value) {
+    int current = target.load(std::memory_order_relaxed);
+    while (current < value && !target.compare_exchange_weak(current, value, std::memory_order_relaxed)) {}
+}
+
+void ReadDelayHook(std::uintptr_t address, std::size_t bytes) {
+    auto* state = g_readHook;
+    if (!state || bytes == 0) return;
+    if (address < state->rangeBegin || address >= state->rangeEnd) return;
+    if (state->watchBegin != 0 && address >= state->watchBegin && address < state->watchEnd) {
+        state->watchCalls.fetch_add(1, std::memory_order_acq_rel);
+    }
+    const bool applySlow = state->slowBegin == 0 || (address >= state->slowBegin && address < state->slowEnd);
+    const int current = state->active.fetch_add(1, std::memory_order_acq_rel) + 1;
+    UpdateMax(state->maxActive, current);
+    state->calls.fetch_add(1, std::memory_order_acq_rel);
+    if (state->gate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!state->gate->load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                state->gateTimedOut.store(true, std::memory_order_release);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    if (applySlow && state->sleepMs > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(state->sleepMs));
+    }
+    state->active.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+struct ScopedReadHook {
+    explicit ScopedReadHook(ReadHookState& state) {
+        g_readHook = &state;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ReadDelayHook);
+    }
+    ~ScopedReadHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        g_readHook = nullptr;
+    }
+    ScopedReadHook(const ScopedReadHook&) = delete;
+    ScopedReadHook& operator=(const ScopedReadHook&) = delete;
+};
+
+void CheckSlice(const std::uint8_t* data, std::size_t bytes, std::uint64_t offset, const char* message) {
+    for (std::size_t index = 0; index < bytes; ++index) {
+        const auto expected = offset + index < FileBytes ? FileByte(offset + index) : std::uint8_t{0};
+        Require(data[index] == expected, message);
+    }
+}
+
+void TestAsyncSubmit(const Fixture& fixture) {
+    constexpr std::size_t ReadBytes = 4096;
+    std::vector<std::uint8_t> storage(ReadBytes * 2, 0xCC);
+    std::atomic<bool> submitReturned{false};
+    ReadHookState hook;
+    hook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data());
+    hook.rangeEnd = hook.rangeBegin + storage.size();
+    hook.sleepMs = 80;
+    hook.gate = &submitReturned;
+    {
+        const ScopedReadHook guard(hook);
+        std::vector<std::uint8_t> commands;
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data(), ReadBytes, 128));
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), 1, static_cast<std::uint32_t>(commands.size()), commands.data()};
+        std::uint32_t id = 0;
+        const auto beforeSubmit = std::chrono::steady_clock::now();
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "async APR submission failed");
+        const auto submitMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - beforeSubmit).count();
+        submitReturned.store(true, std::memory_order_release);
+        Require(submitMs < 50, "APR submit blocked on the file read");
+        Require(sceKernelAprWaitCommandBuffer(id) == 0, "APR wait failed after async submit");
+        Require(!hook.gateTimedOut.load(std::memory_order_acquire), "APR read did not wait for submit to return");
+        Require(hook.calls.load(std::memory_order_acquire) == 1, "APR read hook was not invoked");
+    }
+    CheckSlice(storage.data(), ReadBytes, 128, "async APR read returned wrong bytes");
+
+    alignas(8) std::uint64_t done = 0;
+    submitReturned.store(false, std::memory_order_release);
+    ReadHookState fireHook;
+    fireHook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data() + ReadBytes);
+    fireHook.rangeEnd = fireHook.rangeBegin + ReadBytes;
+    fireHook.sleepMs = 60;
+    fireHook.gate = &submitReturned;
+    {
+        const ScopedReadHook guard(fireHook);
+        std::vector<std::uint8_t> commands;
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + ReadBytes, ReadBytes, 512));
+        Append(commands, WriteValue(&done, 1));
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), 2, static_cast<std::uint32_t>(commands.size()), commands.data()};
+        const auto beforeSubmit = std::chrono::steady_clock::now();
+        Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "async fire-and-forget APR submission failed");
+        const auto submitMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - beforeSubmit).count();
+        Require(LoadValue(&done) == 0, "APR completion write ran before the read finished");
+        submitReturned.store(true, std::memory_order_release);
+        Require(submitMs < 50, "APR fire-and-forget submit blocked on the file read");
+        for (int poll = 0; poll < 5000 && LoadValue(&done) == 0; ++poll) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(LoadValue(&done) == 1 && !fireHook.gateTimedOut.load(std::memory_order_acquire), "APR completion write did not publish after async read");
+    }
+    CheckSlice(storage.data() + ReadBytes, ReadBytes, 512, "async fire-and-forget APR read returned wrong bytes");
+}
+
+void TestParallelReads(const Fixture& fixture) {
+    constexpr std::size_t Count = 4;
+    constexpr std::size_t ChunkBytes = 4096;
+    constexpr int DelayMs = 80;
+    std::vector<std::uint8_t> storage(Count * ChunkBytes, 0xCC);
+    {
+        ReadHookState hook;
+        hook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data());
+        hook.rangeEnd = hook.rangeBegin + storage.size();
+        hook.sleepMs = DelayMs;
+        const ScopedReadHook guard(hook);
+        std::vector<std::uint8_t> commands;
+        for (std::size_t i = 0; i < Count; ++i) {
+            Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + i * ChunkBytes, ChunkBytes, i * ChunkBytes + 33));
+        }
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), static_cast<std::uint32_t>(Count), static_cast<std::uint32_t>(commands.size()), commands.data()};
+        std::uint32_t id = 0;
+        const auto start = std::chrono::steady_clock::now();
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "single-buffer parallel submit failed");
+        const auto submitMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        Require(submitMs < 50, "single-buffer parallel submit blocked");
+        Require(sceKernelAprWaitCommandBuffer(id) == 0, "single-buffer parallel wait failed");
+        const auto wallMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        Require(hook.maxActive.load(std::memory_order_acquire) >= 2, "independent reads in one buffer did not overlap");
+        Require(wallMs < static_cast<long long>(Count * DelayMs - DelayMs), "single-buffer parallel reads were not faster than sequential");
+    }
+    for (std::size_t i = 0; i < Count; ++i) {
+        CheckSlice(storage.data() + i * ChunkBytes, ChunkBytes, i * ChunkBytes + 33, "single-buffer parallel read returned wrong bytes");
+    }
+
+    std::fill(storage.begin(), storage.end(), 0xCC);
+    alignas(8) std::array<std::uint64_t, Count> done{};
+    {
+        ReadHookState hook;
+        hook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data());
+        hook.rangeEnd = hook.rangeBegin + storage.size();
+        hook.sleepMs = DelayMs;
+        const ScopedReadHook guard(hook);
+        std::array<std::vector<std::uint8_t>, Count> commandBuffers;
+        std::array<std::uint32_t, Count> ids{};
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < Count; ++i) {
+            Append(commandBuffers[i], ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + i * ChunkBytes, ChunkBytes, (i + 10) * ChunkBytes));
+            Append(commandBuffers[i], WriteValue(&done[i], i + 1));
+            Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commandBuffers[i].size()), 2, static_cast<std::uint32_t>(commandBuffers[i].size()), commandBuffers[i].data()};
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &ids[i]) == 0 && ids[i] != 0, "multi-buffer same-priority submit failed");
+        }
+        const auto submitMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        Require(submitMs < 50, "multi-buffer submits blocked");
+        for (std::size_t i = 1; i < Count; ++i) Require(ids[i] == ids[0] + i, "multi-buffer submission ids were not in order");
+        Require(sceKernelAprWaitCommandBuffer(ids[Count - 1]) == 0, "multi-buffer wait failed");
+        const auto wallMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        Require(hook.maxActive.load(std::memory_order_acquire) >= 2, "independent reads across buffers on one priority did not overlap");
+        Require(wallMs < static_cast<long long>(Count * DelayMs - DelayMs), "multi-buffer reads on one priority were not faster than sequential");
+        for (std::size_t i = 0; i < Count; ++i) {
+            Require(sceKernelAprWaitCommandBuffer(ids[i]) == 0 && LoadValue(&done[i]) == i + 1, "multi-buffer completion writes were missing");
+        }
+    }
+    for (std::size_t i = 0; i < Count; ++i) {
+        CheckSlice(storage.data() + i * ChunkBytes, ChunkBytes, (i + 10) * ChunkBytes, "multi-buffer same-priority read returned wrong bytes");
+    }
+
+    std::fill(storage.begin(), storage.end(), 0xCC);
+    {
+        ReadHookState hook;
+        hook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data());
+        hook.rangeEnd = hook.rangeBegin + storage.size();
+        hook.sleepMs = DelayMs;
+        const ScopedReadHook guard(hook);
+        std::array<std::vector<std::uint8_t>, Count> commandBuffers;
+        std::array<std::uint32_t, Count> ids{};
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < Count; ++i) {
+            Append(commandBuffers[i], ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + i * ChunkBytes, ChunkBytes, (i + 20) * ChunkBytes));
+            Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commandBuffers[i].size()), 1, static_cast<std::uint32_t>(commandBuffers[i].size()), commandBuffers[i].data()};
+            Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, static_cast<std::uint32_t>(i + 1), &ids[i]) == 0 && ids[i] != 0, "multi-priority submit failed");
+        }
+        for (std::size_t i = 1; i < Count; ++i) Require(ids[i] == ids[0] + i, "multi-priority submission ids were not in order");
+        for (std::size_t i = 0; i < Count; ++i) Require(sceKernelAprWaitCommandBuffer(ids[i]) == 0, "multi-priority wait failed");
+        const auto wallMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        Require(hook.maxActive.load(std::memory_order_acquire) >= 2, "independent reads across priorities did not overlap");
+        Require(wallMs < static_cast<long long>(Count * DelayMs - DelayMs), "multi-priority reads were not faster than sequential");
+    }
+    for (std::size_t i = 0; i < Count; ++i) {
+        CheckSlice(storage.data() + i * ChunkBytes, ChunkBytes, (i + 20) * ChunkBytes, "multi-priority read returned wrong bytes");
+    }
+
+    std::vector<std::uint8_t> overlap(6144, 0xCC);
+    {
+        ReadHookState hook;
+        hook.rangeBegin = reinterpret_cast<std::uintptr_t>(overlap.data());
+        hook.rangeEnd = hook.rangeBegin + overlap.size();
+        hook.sleepMs = 60;
+        const ScopedReadHook guard(hook);
+        std::vector<std::uint8_t> commands;
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), overlap.data(), 4096, 0));
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), overlap.data() + 2048, 4096, 8192));
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), 2, static_cast<std::uint32_t>(commands.size()), commands.data()};
+        std::uint32_t id = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "overlapping read submit failed");
+        Require(sceKernelAprWaitCommandBuffer(id) == 0, "overlapping read wait failed");
+        Require(hook.maxActive.load(std::memory_order_acquire) == 1, "overlapping reads in one buffer ran concurrently");
+    }
+    CheckSlice(overlap.data(), 2048, 0, "first part of overlapping reads had wrong bytes");
+    CheckSlice(overlap.data() + 2048, 4096, 8192, "second overlapping read did not win");
+}
+
+void TestWaitOrdering(const Fixture& fixture) {
+    constexpr std::size_t ChunkBytes = 4096;
+    std::vector<std::uint8_t> storage(3 * ChunkBytes, 0xCC);
+    alignas(8) std::uint64_t beforeWait = 0;
+    alignas(8) std::uint64_t gate = 0;
+    alignas(8) std::uint64_t afterWait = 0;
+    {
+        ReadHookState hook;
+        hook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data());
+        hook.rangeEnd = hook.rangeBegin + storage.size();
+        hook.sleepMs = 60;
+        hook.slowBegin = hook.rangeBegin;
+        hook.slowEnd = hook.rangeBegin + 2 * ChunkBytes;
+        hook.watchBegin = hook.rangeBegin + 2 * ChunkBytes;
+        hook.watchEnd = hook.rangeEnd;
+        const ScopedReadHook guard(hook);
+        std::vector<std::uint8_t> commands;
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data(), ChunkBytes, 100));
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + ChunkBytes, ChunkBytes, 5000));
+        Append(commands, WriteValue(&beforeWait, 1));
+        Append(commands, WaitAtLeast(&gate, 1));
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + 2 * ChunkBytes, ChunkBytes, 10000));
+        Append(commands, WriteValue(&afterWait, 1));
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), 6, static_cast<std::uint32_t>(commands.size()), commands.data()};
+        std::uint32_t id = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "wait-order submit failed");
+        for (int poll = 0; poll < 5000 && LoadValue(&beforeWait) == 0; ++poll) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(LoadValue(&beforeWait) == 1, "commands before wait did not finish");
+        Require(hook.maxActive.load(std::memory_order_acquire) == 2, "reads before wait did not run in parallel");
+        Require(hook.calls.load(std::memory_order_acquire) == 2 && hook.watchCalls.load(std::memory_order_acquire) == 0, "read after wait started before wait was satisfied");
+        CheckSlice(storage.data(), ChunkBytes, 100, "first read before wait was incomplete when pre-wait write fired");
+        CheckSlice(storage.data() + ChunkBytes, ChunkBytes, 5000, "second read before wait was incomplete when pre-wait write fired");
+        std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        Require(hook.watchCalls.load(std::memory_order_acquire) == 0 && LoadValue(&afterWait) == 0, "commands after wait ran while wait was unsatisfied");
+        std::atomic_ref<std::uint64_t>(gate).store(1, std::memory_order_release);
+        Require(sceKernelAprWaitCommandBuffer(id) == 0, "wait-order buffer did not finish after gate release");
+        Require(hook.watchCalls.load(std::memory_order_acquire) == 1 && LoadValue(&afterWait) == 1, "post-wait commands did not run after gate release");
+    }
+    CheckSlice(storage.data() + 2 * ChunkBytes, ChunkBytes, 10000, "post-wait read returned wrong bytes");
+
+    std::fill(storage.begin(), storage.end(), 0xCC);
+    alignas(8) std::uint64_t counterBefore = 0;
+    alignas(8) std::uint64_t counterAfter = 0;
+    {
+        ReadHookState hook;
+        hook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data());
+        hook.rangeEnd = hook.rangeBegin + 2 * ChunkBytes;
+        hook.watchBegin = hook.rangeBegin + ChunkBytes;
+        hook.watchEnd = hook.rangeEnd;
+        const ScopedReadHook guard(hook);
+        std::vector<std::uint8_t> waiter;
+        Append(waiter, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data(), ChunkBytes, 200));
+        Append(waiter, WriteValue(&counterBefore, 1));
+        Append(waiter, WaitCounterEqual(40, 7));
+        Append(waiter, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + ChunkBytes, ChunkBytes, 6000));
+        Append(waiter, WriteValue(&counterAfter, 1));
+        Apr::CommandBufferObject waiterBuffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(waiter.size()), 5, static_cast<std::uint32_t>(waiter.size()), waiter.data()};
+        std::uint32_t waiterId = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&waiterBuffer, 2, &waiterId) == 0 && waiterId != 0, "counter-wait submit failed");
+        for (int poll = 0; poll < 5000 && LoadValue(&counterBefore) == 0; ++poll) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(LoadValue(&counterBefore) == 1, "pre-counter-wait write did not fire");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        Require(hook.watchCalls.load(std::memory_order_acquire) == 0 && LoadValue(&counterAfter) == 0, "read after counter wait ran early");
+        std::vector<std::uint8_t> releaser;
+        Append(releaser, WriteCounterValue(40, 7));
+        Apr::CommandBufferObject releaserBuffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(releaser.size()), 1, static_cast<std::uint32_t>(releaser.size()), releaser.data()};
+        std::uint32_t releaserId = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&releaserBuffer, 1, &releaserId) == 0 && releaserId == waiterId + 1, "counter releaser submit failed");
+        Require(sceKernelAprWaitCommandBuffer(releaserId) == 0 && sceKernelAprWaitCommandBuffer(waiterId) == 0, "counter wait completion failed");
+        Require(hook.watchCalls.load(std::memory_order_acquire) == 1 && LoadValue(&counterAfter) == 1, "post-counter-wait commands did not finish");
+    }
+    CheckSlice(storage.data(), ChunkBytes, 200, "pre-counter-wait read returned wrong bytes");
+    CheckSlice(storage.data() + ChunkBytes, ChunkBytes, 6000, "post-counter-wait read returned wrong bytes");
+}
+
+void TestGatherScatterAsync(const Fixture& fixture) {
+    constexpr std::size_t ChunkBytes = 4096;
+    constexpr int DelayMs = 60;
+    std::vector<std::uint8_t> storage(8 * ChunkBytes, 0xCC);
+    auto* first = storage.data();
+    auto* second = storage.data() + 4 * ChunkBytes;
+    {
+        ReadHookState hook;
+        hook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data());
+        hook.rangeEnd = hook.rangeBegin + storage.size();
+        hook.sleepMs = DelayMs;
+        const ScopedReadHook guard(hook);
+        std::vector<std::uint8_t> commands;
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), first, ChunkBytes, 1000));
+        Append(commands, CompactGatherCommand(ChunkBytes, 9000));
+        Append(commands, ReadCommand(Apr::Opcode::ReadFileGather, 0, nullptr, ChunkBytes, 17000));
+        Append(commands, ReadCommand(Apr::Opcode::ReadFileScatter, 0, second, ChunkBytes, 0));
+        Append(commands, ReadCommand(Apr::Opcode::ReadFileGatherScatter, 0, second + ChunkBytes, ChunkBytes, 25000));
+        Append(commands, Apr::ResetGatherScatterStateCommand{{Apr::Opcode::ResetGatherScatterState, sizeof(Apr::ResetGatherScatterStateCommand)}});
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), first + 3 * ChunkBytes, ChunkBytes, 33000));
+        Append(commands, ReadCommand(Apr::Opcode::ReadFileScatter, 0, second + 2 * ChunkBytes, ChunkBytes, 0));
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), 8, static_cast<std::uint32_t>(commands.size()), commands.data()};
+        std::uint32_t id = 0;
+        const auto start = std::chrono::steady_clock::now();
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "gather/scatter async submit failed");
+        Require(sceKernelAprWaitCommandBuffer(id) == 0, "gather/scatter async wait failed");
+        const auto wallMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+        Require(hook.maxActive.load(std::memory_order_acquire) >= 2, "disjoint gather/scatter reads did not overlap");
+        Require(wallMs < static_cast<long long>(7 * DelayMs - 2 * DelayMs), "disjoint gather/scatter reads were not faster than sequential");
+    }
+    CheckSlice(first, ChunkBytes, 1000, "gather/scatter initial read failed");
+    CheckSlice(first + ChunkBytes, ChunkBytes, 9000, "compact gather read failed");
+    CheckSlice(first + 2 * ChunkBytes, ChunkBytes, 17000, "gather read failed");
+    CheckSlice(second, ChunkBytes, 17000 + ChunkBytes, "scatter read failed");
+    CheckSlice(second + ChunkBytes, ChunkBytes, 25000, "gather-scatter read failed");
+    CheckSlice(first + 3 * ChunkBytes, ChunkBytes, 33000, "post-reset read failed");
+    CheckSlice(second + 2 * ChunkBytes, ChunkBytes, 33000 + ChunkBytes, "post-reset scatter read failed");
+
+    std::vector<std::uint8_t> overlap(2 * ChunkBytes, 0xCC);
+    {
+        ReadHookState hook;
+        hook.rangeBegin = reinterpret_cast<std::uintptr_t>(overlap.data());
+        hook.rangeEnd = hook.rangeBegin + overlap.size();
+        hook.sleepMs = DelayMs;
+        const ScopedReadHook guard(hook);
+        std::vector<std::uint8_t> commands;
+        Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), overlap.data(), ChunkBytes, 2000));
+        Append(commands, ReadCommand(Apr::Opcode::ReadFileScatter, 0, overlap.data() + ChunkBytes / 2, ChunkBytes, 0));
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), 2, static_cast<std::uint32_t>(commands.size()), commands.data()};
+        std::uint32_t id = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "overlapping scatter submit failed");
+        Require(sceKernelAprWaitCommandBuffer(id) == 0, "overlapping scatter wait failed");
+        Require(hook.maxActive.load(std::memory_order_acquire) == 1, "overlapping scatter reads ran concurrently");
+    }
+    CheckSlice(overlap.data(), ChunkBytes / 2, 2000, "first slice of overlapping scatter had wrong bytes");
+    CheckSlice(overlap.data() + ChunkBytes / 2, ChunkBytes, 2000 + ChunkBytes, "second slice of overlapping scatter did not win");
+}
+
+void TestErrorPropagation(const Fixture& fixture) {
+    constexpr int Enoent = static_cast<int>(0x80020002);
+    constexpr int Eio = static_cast<int>(0x80020005);
+    constexpr std::size_t ChunkBytes = 4096;
+    std::vector<std::uint8_t> ok0(ChunkBytes, 0xCC);
+    std::vector<std::uint8_t> ok1(ChunkBytes, 0xCC);
+    std::vector<std::uint8_t> ok3(ChunkBytes, 0xCC);
+    std::vector<std::uint8_t> ok4(ChunkBytes, 0xCC);
+    std::array<std::uint8_t, 16> unused{};
+    unused.fill(0xA5);
+
+    std::array<std::vector<std::uint8_t>, 5> buffers;
+    Append(buffers[0], ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), ok0.data(), ChunkBytes, 0));
+
+    Append(buffers[1], ReadCommand(Apr::Opcode::ReadFile, 0xFFFFFFFFu, unused.data(), unused.size(), 0));
+    Append(buffers[1], ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), ok1.data(), ChunkBytes, 4096));
+
+    Append(buffers[2], ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), unused.data(), unused.size(), std::uint64_t{1} << 63u));
+    Append(buffers[2], ReadCommand(Apr::Opcode::ReadFile, 0xFFFFFFFFu, unused.data(), unused.size(), 0));
+
+    Append(buffers[3], ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), ok3.data(), ChunkBytes, 8192));
+    Append(buffers[3], ReadCommand(Apr::Opcode::ReadFile, 0xFFFFFFFFu, unused.data(), unused.size(), 0));
+    Append(buffers[3], ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), unused.data(), unused.size(), std::uint64_t{1} << 63u));
+
+    Append(buffers[4], ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), ok4.data(), ChunkBytes, 12288));
+
+    ReadHookState hook;
+    hook.rangeBegin = reinterpret_cast<std::uintptr_t>(ok3.data());
+    hook.rangeEnd = hook.rangeBegin + ok3.size();
+    hook.sleepMs = 50;
+    std::array<std::uint32_t, 5> ids{};
+    {
+        const ScopedReadHook guard(hook);
+        for (std::size_t i = 0; i < buffers.size(); ++i) {
+            Apr::CommandBufferObject object{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(buffers[i].size()), 1, static_cast<std::uint32_t>(buffers[i].size()), buffers[i].data()};
+            std::uint32_t result = 0xFFFFFFFFu;
+            Require(sceKernelAprSubmitCommandBufferAndGetResult(&object, 0, &result, &ids[i]) == 0 && result == 0 && ids[i] != 0, "error propagation submit failed");
+        }
+        for (std::size_t i = 1; i < ids.size(); ++i) Require(ids[i] == ids[0] + i, "error propagation ids were not in submission order");
+        Require(sceKernelAprWaitCommandBuffer(ids[0]) == 0, "first valid buffer reported an error");
+        Require(sceKernelAprWaitCommandBuffer(ids[1]) == Enoent, "buffer with failing read did not propagate ENOENT");
+        Require(sceKernelAprWaitCommandBuffer(ids[2]) == Eio, "buffer with EIO before ENOENT did not report first error");
+        Require(sceKernelAprWaitCommandBuffer(ids[3]) == Enoent, "buffer with slow ok read and ENOENT before EIO did not report ENOENT");
+        Require(sceKernelAprWaitCommandBuffer(ids[4]) == 0, "valid buffer after failing buffers reported an error");
+        Require(sceKernelAprWaitCommandBuffer(ids[2]) == Eio && sceKernelAprWaitCommandBuffer(ids[3]) == Enoent, "repeated wait changed reported error");
+    }
+    CheckSlice(ok0.data(), ChunkBytes, 0, "ok0 read had wrong bytes");
+    CheckSlice(ok1.data(), ChunkBytes, 4096, "working read after failing read in buffer 1 did not finish");
+    CheckSlice(ok3.data(), ChunkBytes, 8192, "slow working read before failing reads in buffer 3 did not finish");
+    CheckSlice(ok4.data(), ChunkBytes, 12288, "ok4 read after failing buffers had wrong bytes");
+}
+
 void TestCompletionStore() {
     alignas(std::atomic_ref<std::uint64_t>::required_alignment) std::uint64_t done = 0;
     std::atomic_ref<std::uint64_t> completion(done);
@@ -623,6 +1063,16 @@ int main(int argc, char** argv) {
             TestSubmitOrder();
         } else if (mode == "completion_store") {
             TestCompletionStore();
+        } else if (mode == "async") {
+            TestAsyncSubmit(fixture);
+        } else if (mode == "parallel") {
+            TestParallelReads(fixture);
+        } else if (mode == "wait_order") {
+            TestWaitOrdering(fixture);
+        } else if (mode == "gather_scatter") {
+            TestGatherScatterAsync(fixture);
+        } else if (mode == "error_order") {
+            TestErrorPropagation(fixture);
 #ifdef _WIN32
         } else if (mode == "fault") {
             const FaultBuffer storage;
