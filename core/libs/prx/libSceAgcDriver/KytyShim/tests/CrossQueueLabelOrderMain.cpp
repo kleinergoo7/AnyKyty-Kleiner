@@ -5,8 +5,12 @@ extern "C" int RunKytyRendererShutdownTest();
 extern "C" int RunKytyCpuKickTest();
 extern "C" int RunKytyGuestCpuReadTest();
 extern "C" int RunKytyGpuOrderedReleaseMemTest();
+extern "C" int RunKytyShaderWaitPollTest();
 
 int main(int argc, char** argv) {
+	if (argc == 2 && std::string_view(argv[1]) == "shader-wait-poll") {
+		return RunKytyShaderWaitPollTest();
+	}
 	if (argc == 2 && std::string_view(argv[1]) == "gpu-ordered-release-mem") {
 		return RunKytyGpuOrderedReleaseMemTest();
 	}
