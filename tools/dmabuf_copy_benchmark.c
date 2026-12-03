@@ -245,6 +245,7 @@ int main(void) {
     vkGetDeviceQueue(device, family, 0, &queue);
 
     const unsigned sizes[] = {65536, 8 * MiB, 64 * MiB, 256 * MiB, Bytes};
+    uint32_t next_seed = UINT32_C(0x19e315);
     puts("round,bytes,mode,sample,phase,cpu_prepare_ns,submit_to_fence_ns");
     for (unsigned round = 0; round < Rounds; ++round) {
         for (size_t size_id = 0; size_id < sizeof(sizes) / sizeof(*sizes); ++size_id) {
@@ -271,7 +272,7 @@ int main(void) {
                 check(vkEndCommandBuffer(verify), "end verification commands");
 
                 for (unsigned sample = 0; sample <= samples; ++sample) {
-                    const uint32_t seed = UINT32_C(0x19e315) + sample + round * 5;
+                    const uint32_t seed = next_seed++;
                     const size_t count = bytes / sizeof(*words);
                     const uint64_t prepare_start = time_ns();
                     if (imported) sync_dma_buf(dma_sync, DMA_BUF_SYNC_START);
