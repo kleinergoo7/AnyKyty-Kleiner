@@ -463,6 +463,24 @@ std::string checkGroupedAtomic(Words output) {
     return {};
 }
 
+constexpr std::array<std::uint32_t, 29> RelativeLoopsCode{
+    0x34020082u, 0x4a060083u, 0x4a080084u, 0x4a0a0085u, 0x4a0c0086u, 0x4a0e0087u, 0x4a100088u, 0x4a120089u,
+    0x4a14008au, 0x80098208u, 0xbefc0309u, 0x7e160280u, 0xbe820380u, 0x7e048703u, 0x4a161702u, 0x80028102u,
+    0xbf0a8402u, 0xbf85fffbu, 0x4a0a0ac0u, 0xbe830380u, 0x7e048703u, 0x4a161702u, 0x80038103u, 0xbf0a8403u,
+    0xbf85fffbu, 0xe0701000u, 0x80010b01u, 0xbf8c0000u, 0xbf810000u,
+};
+
+std::string checkRelativeLoops(Words output) {
+    for (std::uint32_t thread = 0; thread < 64; ++thread) {
+        if (auto failure = compare(output, thread, 1, 0, 296u + 8u * thread,
+                                   "sum of V_MOVRELS_B32 of v5 over two loops, with v5 raised by 64 between them");
+            !failure.empty()) {
+            return failure;
+        }
+    }
+    return {};
+}
+
 std::string checkSameAddress64(Words output) {
     return checkSameAddress(output, 64);
 }
@@ -483,6 +501,7 @@ const std::array Cases{
     Case{"same-address", SameAddressCode, 64, 512, 4, checkSameAddress64},
     Case{"same-address-waves", SameAddressCode, 256, 512, 4, checkSameAddress256},
     Case{"grouped-atomic", GroupedAtomicCode, 128, 0, 4, checkGroupedAtomic, Wave64Dispatch, "lane pairs"},
+    Case{"relative-loops", RelativeLoopsCode, 64, 0, 1, checkRelativeLoops},
 };
 
 }

@@ -35,10 +35,18 @@ void Check(bool condition, const std::string& what) {
 	g_failures++;
 }
 
-uint32_t LoweredReads(ShaderType stage) {
-	std::vector<uint32_t> code {ShiftLane};
-	code.insert(code.end(), FillV3ToV10.begin(), FillV3ToV10.end());
-	code.insert(code.end(), {LoadS1Lo, LoadS1Hi, WaitScalar, M0FromS1, MoveRelSrc, StoreRawLo, StoreRawHi, WaitAll, EndProgram});
+constexpr uint32_t ClearV11      = 0x7e160280u;
+constexpr uint32_t ClearS2       = 0xbe820380u;
+constexpr uint32_t ClearS3       = 0xbe830380u;
+constexpr uint32_t AccumulateV11 = 0x4a161702u;
+constexpr uint32_t IncrementS2   = 0x80028102u;
+constexpr uint32_t IncrementS3   = 0x80038103u;
+constexpr uint32_t BelowFourS2   = 0xbf0a8402u;
+constexpr uint32_t BelowFourS3   = 0xbf0a8403u;
+constexpr uint32_t LoopBack      = 0xbf85fffbu;
+constexpr uint32_t StoreV11Hi    = 0x80010b01u;
+
+Recompiler::TranslateResult Translate(const std::vector<uint32_t>& code, ShaderType stage) {
 	ShaderComputeInputInfo      info {};
 	info.wave_size          = 64;
 	info.host_subgroup_size = 64;
@@ -54,7 +62,37 @@ uint32_t LoweredReads(ShaderType stage) {
 	const auto source          = Recompiler::PrepareShaderSource(code, options);
 	auto       translated      = Recompiler::TranslateProgram(source.decoded, options);
 	translated.program.stage   = stage;
+	return translated;
+}
+
+uint32_t LoweredReads(ShaderType stage) {
+	std::vector<uint32_t> code {ShiftLane};
+	code.insert(code.end(), FillV3ToV10.begin(), FillV3ToV10.end());
+	code.insert(code.end(), {LoadS1Lo, LoadS1Hi, WaitScalar, M0FromS1, MoveRelSrc, StoreRawLo, StoreRawHi, WaitAll, EndProgram});
+	auto translated = Translate(code, stage);
 	return IR::LowerRelativeVgprs(translated.program);
+}
+
+std::vector<uint32_t> WindowStoresPerReadingBlock() {
+	std::vector<uint32_t> code {ShiftLane};
+	code.insert(code.end(), FillV3ToV10.begin(), FillV3ToV10.end());
+	code.insert(code.end(), {LoadS1Lo, LoadS1Hi, WaitScalar, M0FromS1, ClearV11,
+	                         ClearS2, MoveRelSrc, AccumulateV11, IncrementS2, BelowFourS2, LoopBack,
+	                         ClearS3, MoveRelSrc, AccumulateV11, IncrementS3, BelowFourS3, LoopBack,
+	                         StoreRawLo, StoreV11Hi, WaitAll, EndProgram});
+	auto translated = Translate(code, ShaderType::Compute);
+	std::vector<uint32_t> stores;
+	if (IR::LowerRelativeVgprs(translated.program) == 0) return stores;
+	for (const auto* block: translated.program.blocks) {
+		uint32_t reads = 0;
+		uint32_t synced = 0;
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == IR::ValueOpcode::LoadRelativeVgpr && !inst.Arg(0).IsImmediate()) reads++;
+			if (inst.GetOpcode() == IR::ValueOpcode::StoreRelativeVgpr && inst.Arg(0).IsImmediate()) synced++;
+		}
+		if (reads != 0) stores.push_back(synced);
+	}
+	return stores;
 }
 
 }
@@ -64,6 +102,11 @@ int main() {
 	Check(LoweredReads(ShaderType::Compute) != 0, "a compute shader indexes its M0-relative VGPRs through the per-lane array");
 	Check(LoweredReads(ShaderType::Vertex) != 0, "a vertex shader indexes its M0-relative VGPRs through the per-lane array");
 	Check(LoweredReads(ShaderType::Pixel) == 0, "a pixel shader keeps its M0-relative VGPR select chains");
+	const auto stores = WindowStoresPerReadingBlock();
+	Check(stores.size() == 2u && stores[0] > 1u,
+	      "both loops of the two-loop program read their M0-relative VGPR through the per-lane array");
+	Check(stores.size() == 2u && stores[1] < stores[0],
+	      "the second loop stores only the window registers changed since the first loop stored them");
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_relative_vgpr_stages: %d failure(s)\n", g_failures);
 		return 1;
