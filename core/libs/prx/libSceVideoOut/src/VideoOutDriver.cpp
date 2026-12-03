@@ -735,9 +735,6 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         }
         if (req.cfg->outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ && !SupportsHighFrameRate()) {
             req.cfg->outputMode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
-            if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN) {
-                KernelSetGuestFramePeriodNanos_nid_no_patch((1001ULL * 1000000000ULL / 60000ULL) * static_cast<std::uint64_t>(req.cfg->flipRate + 1));
-            }
             triggerEvents(*req.cfg, VIDEO_OUT_EVENT_SET_MODE, reinterpret_cast<void*>(req.cfg->outputMode));
             std::fprintf(stderr, "[videoout] display no longer supports 119.88 Hz; fell back to 59.94 Hz\n");
         }
@@ -814,9 +811,6 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
     require(req.gpuComplete, "flip submitted before GPU completion");
     require(req.cfg->flipStatus.count != std::numeric_limits<uint64_t>::max(), "flip counter overflow");
     const bool mainOutput = req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN;
-    if (mainOutput) {
-        KernelNoteGuestFlip_nid_no_patch();
-    }
     triggerEvents(*req.cfg, VIDEO_OUT_EVENT_FLIP, reinterpret_cast<void*>(req.flipArg));
     ++req.cfg->flipStatus.count;
     const auto sequence = req.cfg->flipStatus.count;

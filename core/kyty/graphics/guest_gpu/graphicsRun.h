@@ -71,7 +71,6 @@ public:
 	void                   WaitForExecution(uint64_t sequence) { m_executed.WaitFor(sequence); }
 	void WaitForExecution() { m_executed.WaitFor(m_emitted); }
 	[[nodiscard]] bool ExecutionWaiting() const noexcept { return m_executed.HasWaiter(); }
-	[[nodiscard]] bool BusyForGuest();
 	[[nodiscard]] uint32_t PendingCommands() const noexcept {
 		return m_pending_commands.load(std::memory_order_acquire);
 	}

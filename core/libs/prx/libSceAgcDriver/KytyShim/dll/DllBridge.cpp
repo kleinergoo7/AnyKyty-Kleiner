@@ -576,10 +576,6 @@ void KernelResumeGuestClock_nid_no_patch() {
     Host(__func__)->kernel_resume_guest_clock();
 }
 
-void KernelSetGuestGpuBusyCallback_nid_no_patch(bool (*busy)(void*), void* context) {
-    Host(__func__)->kernel_set_guest_gpu_busy_callback(busy, context);
-}
-
 void LibcRunReportSetGpu_nid_no_patch(unsigned vendorId, const char* name, const char* driver, unsigned apiVersion) noexcept {
     Host(__func__)->run_report_set_gpu(vendorId, name, driver, apiVersion);
 }

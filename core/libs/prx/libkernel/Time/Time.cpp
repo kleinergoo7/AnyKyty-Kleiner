@@ -166,181 +166,10 @@ static bool GuestClockPausedNow() {
 
 namespace {
 
-constexpr std::uint64_t DefaultConsoleFramePeriodNanos = 1001ULL * 1000000000ULL / 60000ULL;
-constexpr std::uint64_t MaxIdleReleaseStepNanos = 4000000ULL;
-constexpr std::uint32_t SpinReleaseThreshold = 32;
-
-struct GuestFramePace {
-    std::mutex mutex;
-    std::mutex busyMutex;
-    std::atomic<std::uint64_t> sequence{0};
-    std::atomic<bool> active{false};
-    std::atomic<bool> gpuSlow{false};
-    std::atomic<std::uint64_t> generation{0};
-    std::atomic<std::uint64_t> lagNanos{0};
-    std::atomic<std::uint64_t> lagTicks{0};
-    std::atomic<std::uint64_t> ceilingBaseNanos{0};
-    std::atomic<std::uint64_t> ceilingBaseTicks{0};
-    std::uint64_t periodNanos = DefaultConsoleFramePeriodNanos;
-    bool (*busyFn)(void*) = nullptr;
-    void* busyContext = nullptr;
-};
-
-GuestFramePace& FramePace() {
-    static GuestFramePace pace;
-    return pace;
-}
-
-struct ThreadClockWaitState {
-    std::uint64_t generation = 0;
-    std::uint64_t ceiling = 0;
-    std::uint64_t sleepEpoch = 0;
-    std::uint32_t reads = 0;
-};
-
-thread_local std::uint64_t g_threadSleepEpoch = 0;
-thread_local ThreadClockWaitState g_threadClockWait{};
-
-std::uint64_t ParseFrameBudgetOverrideNanos(const char* value) {
-    if (value == nullptr || value[0] == '\0') return 0;
-    char* end = nullptr;
-    const auto parsed = std::strtol(value, &end, 10);
-    if (end == value || *end != '\0' || parsed < 1 || parsed > 60000) {
-        std::fprintf(stderr, "invalid ANYPS5_GUEST_FRAME_BUDGET_MS: %s (expected 1 to 60000 ms, or unset for the console flip period)\n", value);
-        std::fflush(stderr);
-        LibcTerminate_nid_no_patch(1);
-    }
-    return static_cast<std::uint64_t>(parsed) * 1000000ULL;
-}
-
-std::uint64_t FrameBudgetOverrideNanos() {
-    static const std::uint64_t overrideNanos = ParseFrameBudgetOverrideNanos(std::getenv("ANYPS5_GUEST_FRAME_BUDGET_MS"));
-    return overrideNanos;
-}
-
-std::uint64_t ActiveFrameBudgetNanos(const GuestFramePace& pace) {
-    const auto overrideNanos = FrameBudgetOverrideNanos();
-    return overrideNanos != 0 ? overrideNanos : pace.periodNanos;
-}
-
-std::uint64_t NanosToTscTicks(std::uint64_t nanos) {
-    const auto freq = HostTscFrequency_nid_no_patch();
-    return (nanos / 1000000000ULL) * freq + (nanos % 1000000000ULL) * freq / 1000000000ULL;
-}
-
-bool CheckGpuBusy(GuestFramePace& pace) {
-    std::lock_guard lock(pace.busyMutex);
-    return pace.busyFn != nullptr && pace.busyFn(pace.busyContext);
-}
-
-void MaybeReleaseIdleWait(GuestFramePace& pace) {
-    if (!TimedWait::FollowsGuestClock()) return;
-    if (pace.gpuSlow.load(std::memory_order_acquire)) return;
-    const auto gen = pace.generation.load(std::memory_order_acquire);
-    const auto ceil = pace.ceilingBaseNanos.load(std::memory_order_acquire);
-    auto& state = g_threadClockWait;
-    if (state.generation != gen || state.ceiling != ceil) {
-        state = ThreadClockWaitState{gen, ceil, g_threadSleepEpoch, 1};
-        if (CheckGpuBusy(pace)) {
-            pace.gpuSlow.store(true, std::memory_order_release);
-        }
-        return;
-    }
-    ++state.reads;
-    const bool slept = g_threadSleepEpoch != state.sleepEpoch &&
-                       (IsInitialPthread_nid_no_patch() || SleepWake::IsSubmitThread());
-    const bool spun = state.reads >= SpinReleaseThreshold;
-    if (!slept && !spun) return;
-    if (CheckGpuBusy(pace)) {
-        pace.gpuSlow.store(true, std::memory_order_release);
-        return;
-    }
-    std::lock_guard lock(pace.mutex);
-    if (!pace.active.load(std::memory_order_relaxed) || pace.gpuSlow.load(std::memory_order_relaxed) ||
-        pace.generation.load(std::memory_order_relaxed) != gen ||
-        pace.ceilingBaseNanos.load(std::memory_order_relaxed) != ceil) {
-        return;
-    }
-    const auto nowNanos = PausedRawMonotonicNanos();
-    const auto nowTicks = PausedTsc();
-    if (nowNanos <= ceil) return;
-    const auto excessNanos = nowNanos - ceil;
-    const auto stepNanos = std::min(excessNanos, MaxIdleReleaseStepNanos);
-    const auto addLagNanos = excessNanos - stepNanos;
-    const auto oldCeilTicks = pace.ceilingBaseTicks.load(std::memory_order_relaxed);
-    const auto excessTicks = nowTicks > oldCeilTicks ? nowTicks - oldCeilTicks : 0;
-    const auto maxStepTicks = NanosToTscTicks(MaxIdleReleaseStepNanos);
-    const auto stepTicks = std::min(excessTicks, maxStepTicks);
-    const auto addLagTicks = excessTicks - stepTicks;
-    pace.sequence.fetch_add(1, std::memory_order_acq_rel);
-    pace.lagNanos.store(pace.lagNanos.load(std::memory_order_relaxed) + addLagNanos, std::memory_order_relaxed);
-    pace.lagTicks.store(pace.lagTicks.load(std::memory_order_relaxed) + addLagTicks, std::memory_order_relaxed);
-    pace.ceilingBaseNanos.store(nowNanos, std::memory_order_relaxed);
-    pace.ceilingBaseTicks.store(nowTicks > oldCeilTicks ? nowTicks : oldCeilTicks, std::memory_order_relaxed);
-    pace.sequence.fetch_add(1, std::memory_order_release);
-    state.ceiling = nowNanos;
-    state.sleepEpoch = g_threadSleepEpoch;
-    state.reads = 0;
-}
-
-std::uint64_t FramePacedMonotonicNanosRaw() {
-    auto& pace = FramePace();
-    if (!pace.active.load(std::memory_order_acquire)) return PausedRawMonotonicNanos();
-    for (;;) {
-        const auto sequence = pace.sequence.load(std::memory_order_acquire);
-        if ((sequence & 1u) != 0) continue;
-        const bool active = pace.active.load(std::memory_order_relaxed);
-        const auto base = PausedRawMonotonicNanos();
-        const auto ceiling = pace.ceilingBaseNanos.load(std::memory_order_relaxed);
-        const auto lag = pace.lagNanos.load(std::memory_order_relaxed);
-        const auto value = active ? (base > ceiling ? ceiling : base) - lag : base;
-        if (pace.sequence.load(std::memory_order_acquire) == sequence) return value;
-    }
-}
-
-std::uint64_t FramePacedMonotonicNanos() {
-    auto& pace = FramePace();
-    if (pace.active.load(std::memory_order_acquire) &&
-        PausedRawMonotonicNanos() >= pace.ceilingBaseNanos.load(std::memory_order_acquire)) {
-        MaybeReleaseIdleWait(pace);
-    }
-    return FramePacedMonotonicNanosRaw();
-}
-
-std::uint64_t FramePacedTsc() {
-    auto& pace = FramePace();
-    if (!pace.active.load(std::memory_order_acquire)) return PausedTsc();
-    if (PausedTsc() >= pace.ceilingBaseTicks.load(std::memory_order_acquire)) {
-        MaybeReleaseIdleWait(pace);
-    }
-    for (;;) {
-        const auto sequence = pace.sequence.load(std::memory_order_acquire);
-        if ((sequence & 1u) != 0) continue;
-        const bool active = pace.active.load(std::memory_order_relaxed);
-        const auto base = PausedTsc();
-        const auto ceiling = pace.ceilingBaseTicks.load(std::memory_order_relaxed);
-        const auto lag = pace.lagTicks.load(std::memory_order_relaxed);
-        const auto value = active ? (base > ceiling ? ceiling : base) - lag : base;
-        if (pace.sequence.load(std::memory_order_acquire) == sequence) return value;
-    }
-}
-
-bool FramePaceHoldingNow() {
-    auto& pace = FramePace();
-    if (!pace.active.load(std::memory_order_acquire)) return false;
-    for (;;) {
-        const auto sequence = pace.sequence.load(std::memory_order_acquire);
-        if ((sequence & 1u) != 0) continue;
-        const bool active = pace.active.load(std::memory_order_relaxed);
-        const bool holding = active && PausedRawMonotonicNanos() >= pace.ceilingBaseNanos.load(std::memory_order_relaxed);
-        if (pace.sequence.load(std::memory_order_acquire) == sequence) return holding;
-    }
-}
-
 std::uint64_t TotalGuestClockLagNanos() {
-    const auto paced = FramePacedMonotonicNanosRaw();
+    const auto paused = PausedRawMonotonicNanos();
     const auto raw = RawMonotonicNanos();
-    return raw > paced ? raw - paced : 0;
+    return raw > paused ? raw - paused : 0;
 }
 
 std::uint64_t AdjustRealtimeNanos(std::uint64_t nanos) {
@@ -358,9 +187,9 @@ static const TimedWait::GuestClockSource g_guestClockSource{&PausedRawMonotonicN
 static const bool g_guestClockSourceInstalled = (TimedWait::SetGuestClockSource(&g_guestClockSource), true);
 
 static std::uint64_t GetMonotonicNanos() {
-    if (TimeScale() == 1.0) return FramePacedMonotonicNanos();
+    if (TimeScale() == 1.0) return PausedRawMonotonicNanos();
     const auto origin = ClockOrigin();
-    const auto raw = FramePacedMonotonicNanos();
+    const auto raw = PausedRawMonotonicNanos();
     return origin + static_cast<std::uint64_t>(static_cast<double>(raw - origin) * TimeScale());
 }
 
@@ -393,69 +222,11 @@ extern "C" void KernelResumeGuestClock_nid_no_patch() {
 }
 
 extern "C" bool KernelGuestClockPaused_nid_no_patch() {
-    return GuestClockPausedNow() || FramePaceHoldingNow();
+    return GuestClockPausedNow();
 }
 
 extern "C" std::uint64_t KernelGuestClockLagNanos_nid_no_patch() {
     return TotalGuestClockLagNanos();
-}
-
-extern "C" void KernelSetGuestFramePeriodNanos_nid_no_patch(std::uint64_t periodNanos) {
-    if (periodNanos == 0) return;
-    auto& pace = FramePace();
-    std::lock_guard lock(pace.mutex);
-    pace.periodNanos = periodNanos;
-}
-
-extern "C" void KernelNoteGuestFlip_nid_no_patch() {
-    auto& pace = FramePace();
-    const auto budgetNanos = [&] {
-        std::lock_guard lock(pace.mutex);
-        return ActiveFrameBudgetNanos(pace);
-    }();
-    const auto budgetTicks = NanosToTscTicks(budgetNanos);
-    std::lock_guard lock(pace.mutex);
-    const auto nowNanos = PausedRawMonotonicNanos();
-    const auto nowTicks = PausedTsc();
-    pace.sequence.fetch_add(1, std::memory_order_acq_rel);
-    if (pace.active.load(std::memory_order_relaxed)) {
-        const auto oldCeilNanos = pace.ceilingBaseNanos.load(std::memory_order_relaxed);
-        if (nowNanos > oldCeilNanos) {
-            pace.lagNanos.store(pace.lagNanos.load(std::memory_order_relaxed) + (nowNanos - oldCeilNanos), std::memory_order_relaxed);
-        }
-        const auto oldCeilTicks = pace.ceilingBaseTicks.load(std::memory_order_relaxed);
-        if (nowTicks > oldCeilTicks) {
-            pace.lagTicks.store(pace.lagTicks.load(std::memory_order_relaxed) + (nowTicks - oldCeilTicks), std::memory_order_relaxed);
-        }
-    }
-    pace.ceilingBaseNanos.store(nowNanos + budgetNanos, std::memory_order_relaxed);
-    pace.ceilingBaseTicks.store(nowTicks + budgetTicks, std::memory_order_relaxed);
-    pace.gpuSlow.store(false, std::memory_order_relaxed);
-    pace.generation.fetch_add(1, std::memory_order_relaxed);
-    pace.active.store(true, std::memory_order_relaxed);
-    pace.sequence.fetch_add(1, std::memory_order_release);
-}
-
-extern "C" void KernelSetGuestGpuBusyCallback_nid_no_patch(bool (*busy)(void*), void* context) {
-    auto& pace = FramePace();
-    std::lock_guard lock(pace.busyMutex);
-    pace.busyFn = busy;
-    pace.busyContext = context;
-}
-
-extern "C" void KernelResetGuestFramePace_nid_no_patch() {
-    auto& pace = FramePace();
-    std::lock_guard lock(pace.mutex);
-    pace.sequence.fetch_add(1, std::memory_order_acq_rel);
-    pace.active.store(false, std::memory_order_relaxed);
-    pace.gpuSlow.store(false, std::memory_order_relaxed);
-    pace.lagNanos.store(0, std::memory_order_relaxed);
-    pace.lagTicks.store(0, std::memory_order_relaxed);
-    pace.ceilingBaseNanos.store(0, std::memory_order_relaxed);
-    pace.ceilingBaseTicks.store(0, std::memory_order_relaxed);
-    pace.generation.fetch_add(1, std::memory_order_relaxed);
-    pace.periodNanos = DefaultConsoleFramePeriodNanos;
-    pace.sequence.fetch_add(1, std::memory_order_release);
 }
 
 static std::uint64_t GetStartNanos() {
@@ -699,7 +470,6 @@ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint
 
 static void CancellableSleep(std::uint64_t nanos) {
     ThreadCancel::Check();
-    ++g_threadSleepEpoch;
     const int savedErrno = errno;
     if (nanos <= SleepWake::MAX_WAKEABLE_NANOS) {
         SleepWake::Sleep(nanos);
@@ -719,7 +489,6 @@ static void CancellableSleep(std::uint64_t nanos) {
 
 static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
-    ++g_threadSleepEpoch;
     SleepWake::Sleep(nanos);
     ThreadCancel::Check();
 }
@@ -979,7 +748,7 @@ static int ReadClock(int clockId, KernelTimespec* tp) {
     }
 #endif
     if (nativeId == CLOCK_MONOTONIC) {
-        const std::uint64_t nanos = FramePacedMonotonicNanos();
+        const std::uint64_t nanos = PausedRawMonotonicNanos();
         tp->tv_sec = static_cast<std::int64_t>(nanos / 1000000000ULL);
         tp->tv_nsec = static_cast<std::int64_t>(nanos % 1000000000ULL);
         return 0;
@@ -1246,7 +1015,7 @@ int APS5_VABI sceKernelGettimezone(KernelTimezone* tz) {
 }
 
 uint64_t APS5_VABI sceKernelReadTsc(void) {
-    return FramePacedTsc();
+    return PausedTsc();
 }
 
 std::uint64_t APS5_VABI HostTscFrequency_nid_no_patch() {

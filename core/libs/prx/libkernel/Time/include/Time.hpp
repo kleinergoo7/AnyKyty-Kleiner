@@ -30,10 +30,6 @@ extern "C" {
     void KernelResumeGuestClock_nid_no_patch();
     bool KernelGuestClockPaused_nid_no_patch();
     std::uint64_t KernelGuestClockLagNanos_nid_no_patch();
-    void KernelSetGuestFramePeriodNanos_nid_no_patch(std::uint64_t periodNanos);
-    void KernelNoteGuestFlip_nid_no_patch();
-    void KernelSetGuestGpuBusyCallback_nid_no_patch(bool (*busy)(void*), void* context);
-    void KernelResetGuestFramePace_nid_no_patch();
 
     // Debug aid: APS5_TRACE_WAITS=1 aggregates blocking waits (event flags, semaphores, condition
     // variables, event queues) per guest call site and prints the sites that wait longest every 3 s,
