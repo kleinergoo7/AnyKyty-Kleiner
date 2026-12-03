@@ -3801,7 +3801,7 @@ void BufferCache::NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept {
 					break;
 				}
 				if (range.end.load(std::memory_order_relaxed) == 0) {
-					range.begin.store(vaddr, std::memory_order_relaxed);
+					range.begin.store(vaddr, std::memory_order_release);
 					range.end.store(end, std::memory_order_release);
 					kept = true;
 				}
@@ -3958,7 +3958,7 @@ bool BufferCache::GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const 
 	const auto end = vaddr + size;
 	for (const auto& range: ever ? m_gpu_line_ever_ranges : m_gpu_line_current_ranges) {
 		const auto range_end = range.end.load(std::memory_order_acquire);
-		if (range_end != 0 && vaddr < range_end && range.begin.load(std::memory_order_relaxed) < end) {
+		if (range_end != 0 && vaddr < range_end && range.begin.load(std::memory_order_acquire) < end) {
 			return false;
 		}
 	}
@@ -4008,7 +4008,8 @@ bool BufferCache::GpuLinesClean(uint64_t vaddr, uint64_t size, bool ever) const 
 						}
 					});
 					std::atomic_thread_fence(std::memory_order_acquire);
-					if (dirty || dw.seq.load(std::memory_order_acquire) != seq) {
+					if (dirty || dw.seq.load(std::memory_order_acquire) != seq ||
+					    (slot.full_lines.load(std::memory_order_acquire) & overlap) != 0) {
 						return false;
 					}
 					dw_clean = true;
