@@ -266,6 +266,19 @@ bool RoundTrip(const GraphicContext& graphics, vk::Buffer mirror, uint64_t offse
 	return RoundTrip(graphics, pieces, seed);
 }
 
+PFN_vkCreateBuffer g_create_buffer = nullptr;
+VkDeviceSize g_refused_buffer_size = 0;
+uint32_t g_refused_buffers = 0;
+
+VkResult VKAPI_CALL RefuseOneBank(VkDevice device, const VkBufferCreateInfo* info,
+                                const VkAllocationCallbacks* allocator, VkBuffer* buffer) {
+	if (info->size == g_refused_buffer_size && (info->flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT)) {
+		++g_refused_buffers;
+		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	}
+	return g_create_buffer(device, info, allocator, buffer);
+}
+
 int SplitBuffers() {
 	Device      gpu;
 	std::string why;
@@ -285,6 +298,24 @@ int SplitBuffers() {
 	}
 	const uint64_t reservation = chunk + chunk / 2;
 	const auto capacity = (reservation + GuestMirror::WindowSize - 1) & ~(GuestMirror::WindowSize - 1);
+	const std::array candidates {capacity, capacity - GuestMirror::WindowSize};
+	const auto probe = GuestMirror::Probe(graphics, candidates, chunk);
+	Require(probe.size == capacity && probe.storage_size == chunk && Contains(probe.trials, "2 storage buffers"),
+	        "the sparse probe binds both buffers of the first layout: " + probe.trials);
+	auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
+	g_create_buffer = dispatch.vkCreateBuffer;
+	g_refused_buffer_size = capacity - chunk;
+	dispatch.vkCreateBuffer = RefuseOneBank;
+	{
+		GuestMirror fallback(graphics, candidates, 0, capacity, chunk);
+		dispatch.vkCreateBuffer = g_create_buffer;
+		Require(g_refused_buffers == 1 && fallback.Size() == candidates[1],
+		        "a refusal on the second buffer retries the shorter logical size: " + fallback.Description());
+		const auto last = fallback.Storage(candidates[1] - 1);
+		Require(last.buffer && last.buffer != fallback.Storage(0).buffer && last.bytes == 1 &&
+		            !fallback.Storage(candidates[1]).buffer,
+		        "the fallback keeps both buffers and ends at its shorter size");
+	}
 	const std::array sizes {capacity};
 	GuestMirror mirror(graphics, sizes, 0, capacity, chunk);
 	Require(mirror.Size() == capacity, "the mirror allocates both compliant sparse buffers");

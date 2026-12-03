@@ -57,6 +57,7 @@ public:
 	struct ProbeResult {
 		uint64_t    size = 0;
 		uint64_t    storage_size = 0;
+		size_t      candidate_index = 0;
 		double      ms   = 0;
 		std::string trials;
 		std::string refusal;
