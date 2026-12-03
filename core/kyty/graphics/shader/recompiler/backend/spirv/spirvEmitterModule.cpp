@@ -786,6 +786,17 @@ uint32_t BuiltInForInput(IR::StageInputKind kind) {
 	}
 }
 
+bool UsesWqmU64(const IR::Program& program) {
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == IR::ValueOpcode::WqmU64) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 bool ReadsLanesAfterWqm(const IR::Program& program) {
 	bool reads = program.dispatcher_fallback;
 	bool wqm   = false;
@@ -930,7 +941,8 @@ void DefineInputs(EmitterState& state) {
 	}
 	if (state.program.info.helper_invocation || state.quad_lanes ||
 	    (state.program.stage == ShaderType::Pixel &&
-	     std::ranges::any_of(state.program.info.images, &IR::ImageResource::heap))) {
+	     (std::ranges::any_of(state.program.info.images, &IR::ImageResource::heap) ||
+	      (state.lane_count == 1u && state.profile.subgroup_quad && UsesWqmU64(state.program))))) {
 		const auto variable = DefineInterfaceVariable(state, TypeBool(state), spv::StorageClassInput,
 		                                              "gl_HelperInvocation");
 		state.helper_invocation_variable = variable;

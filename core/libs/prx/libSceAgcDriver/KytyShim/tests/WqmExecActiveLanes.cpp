@@ -158,10 +158,11 @@ struct ExecResult {
 	}
 };
 
-ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask) {
+ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask, bool ballot_includes_helpers = true) {
 	ExecResult                 result;
 	std::map<uint32_t, Word4>  constants;
 	std::set<uint32_t>         u64_types;
+	std::set<uint32_t>         vec4_types;
 	const auto&                words  = shader.words;
 	const auto                 count  = lanes.size();
 	const auto                 active = [&](size_t lane) { return lane < count && lanes[lane] != Lane::Absent; };
@@ -182,6 +183,8 @@ ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask) {
 		const auto operand = [&](uint32_t index) { return words[at + index]; };
 		if (op == spv::OpTypeInt && length >= 4 && operand(2) == 64u) {
 			u64_types.insert(operand(1));
+		} else if (op == spv::OpTypeVector && length >= 4 && operand(3) == 4u) {
+			vec4_types.insert(operand(1));
 		} else if (op == spv::OpConstant) {
 			const uint32_t hi = length >= 5 ? operand(4) : 0u;
 			constants[operand(2)] = {operand(3), hi, 0u, 0u};
@@ -203,20 +206,30 @@ ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask) {
 		const auto         type_id = operand(1);
 		const auto         id      = operand(2);
 		const bool         is_u64  = u64_types.contains(type_id);
+		const bool         is_vec4 = vec4_types.contains(type_id);
 		std::vector<Word4> out(count, Word4 {0xbad0bad0u, 0xbad0bad0u, 0u, 0u});
 		if (op == spv::OpGroupNonUniformBallot) {
 			++result.ballot_count;
 			Word4 mask {};
 			for (size_t lane = 0; lane < count; lane++) {
-				if (active(lane) && get(operand(4), lane)[0] != 0) mask[lane / 32] |= 1u << (lane % 32);
+				const bool participates =
+				    ballot_includes_helpers ? active(lane) : (lane < count && lanes[lane] == Lane::Live);
+				if (participates && get(operand(4), lane)[0] != 0) mask[lane / 32] |= 1u << (lane % 32);
 			}
 			for (size_t lane = 0; lane < count; lane++) {
 				if (active(lane)) out[lane] = mask;
 			}
+		} else if (op == spv::OpGroupNonUniformQuadBroadcast) {
+			const uint32_t quad_lane = get(operand(5), 0)[0] & 3u;
+			for (size_t lane = 0; lane < count && result.error.empty(); lane++) {
+				if (!active(lane)) continue;
+				const size_t source = (lane & ~size_t {3}) | quad_lane;
+				out[lane]           = active(source) ? get(operand(4), source) : Word4 {};
+			}
 		} else {
 			for (size_t lane = 0; lane < count && result.error.empty(); lane++) {
 				if (!active(lane)) continue;
-				const bool plain = op != spv::OpLoad && op != spv::OpCompositeConstruct;
+				const bool plain = op != spv::OpLoad && op != spv::OpCompositeConstruct && op != spv::OpSelect;
 				const auto a     = plain && length > 3 ? get(operand(3), lane) : Word4 {};
 				const auto b     = plain && op != spv::OpCompositeExtract && length > 4 ? get(operand(4), lane) : Word4 {};
 				if (is_u64 && (op == spv::OpShiftRightLogical || op == spv::OpShiftLeftLogical || op == spv::OpBitwiseOr ||
@@ -235,6 +248,21 @@ ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask) {
 					out[lane] = FromU64(rv);
 					continue;
 				}
+				if (is_vec4 && (op == spv::OpShiftRightLogical || op == spv::OpShiftLeftLogical || op == spv::OpBitwiseOr ||
+				                op == spv::OpBitwiseAnd)) {
+					Word4 rv {};
+					for (uint32_t c = 0; c < 4; c++) {
+						switch (op) {
+							case spv::OpShiftRightLogical: rv[c] = b[c] >= 32u ? 0u : (a[c] >> b[c]); break;
+							case spv::OpShiftLeftLogical: rv[c] = b[c] >= 32u ? 0u : (a[c] << b[c]); break;
+							case spv::OpBitwiseOr: rv[c] = a[c] | b[c]; break;
+							case spv::OpBitwiseAnd: rv[c] = a[c] & b[c]; break;
+							default: break;
+						}
+					}
+					out[lane] = rv;
+					continue;
+				}
 				Word4 r {};
 				switch (op) {
 					case spv::OpLoad:
@@ -244,6 +272,11 @@ ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask) {
 						                                       : 0u;
 						break;
 					case spv::OpLogicalNot: r[0] = a[0] == 0 ? 1u : 0u; break;
+					case spv::OpLogicalAnd: r[0] = (a[0] != 0 && b[0] != 0) ? 1u : 0u; break;
+					case spv::OpINotEqual: r[0] = a[0] != b[0] ? 1u : 0u; break;
+					case spv::OpSelect:
+						r = get(operand(3), lane)[0] != 0 ? get(operand(4), lane) : get(operand(5), lane);
+						break;
 					case spv::OpBitcast: r = a; break;
 					case spv::OpCompositeExtract: r[0] = a[operand(4) & 3u]; break;
 					case spv::OpCompositeConstruct:
@@ -290,8 +323,9 @@ Lanes PartialQuadLayout(uint32_t wave_size) {
 	return lanes;
 }
 
-void CheckPixelActiveIntersection(const Shader& shader, const Lanes& lanes, const std::string& label) {
-	const auto run = Run(shader, lanes, 0);
+void CheckPixelActiveIntersection(const Shader& shader, const Lanes& lanes, const std::string& label,
+                                  bool ballot_includes_helpers) {
+	const auto run = Run(shader, lanes, 0, ballot_includes_helpers);
 	Check(run.error.empty(), label + ": " + run.error);
 	if (!run.error.empty()) return;
 
@@ -301,7 +335,21 @@ void CheckPixelActiveIntersection(const Shader& shader, const Lanes& lanes, cons
 		if (lanes[lane] != Lane::Absent) active_mask |= uint64_t {1} << lane;
 		if (lanes[lane] == Lane::Live) live_mask |= uint64_t {1} << lane;
 	}
-	const uint64_t expected_wqm = ReferenceWqm(live_mask) & active_mask;
+	uint64_t expected_wqm = ReferenceWqm(live_mask) & active_mask;
+	for (size_t quad = 0; quad < lanes.size(); quad += 4) {
+		bool quad_live = false;
+		for (size_t k = 0; k < 4; k++) {
+			quad_live |= lanes[quad + k] == Lane::Live;
+		}
+		if (quad_live) {
+			for (size_t k = 0; k < 4; k++) {
+				if (lanes[quad + k] != Lane::Absent) {
+					Check((expected_wqm & (uint64_t {1} << (quad + k))) != 0,
+					      label + ": launched helper/live lane in live quad must remain in expected WQM");
+				}
+			}
+		}
+	}
 
 	for (size_t lane = 0; lane < lanes.size(); lane++) {
 		if (lanes[lane] == Lane::Absent) continue;
@@ -405,8 +453,12 @@ void CheckEmitProgramPixelCapabilities() {
 int main() {
 	for (const uint32_t wave_size: {32u, 64u}) {
 		const auto pixel_shader = BuildDirectModule(Libs::Graphics::ShaderType::Pixel, wave_size);
-		CheckPixelActiveIntersection(pixel_shader, PartialQuadLayout(wave_size),
-		                             "fragment wave" + std::to_string(wave_size));
+		for (const bool ballot_includes_helpers: {true, false}) {
+			CheckPixelActiveIntersection(pixel_shader, PartialQuadLayout(wave_size),
+			                             "fragment wave" + std::to_string(wave_size) +
+			                                 (ballot_includes_helpers ? " (ballot helpers on)" : " (ballot helpers off)"),
+			                             ballot_includes_helpers);
+		}
 		CheckComputeUnchanged(wave_size);
 	}
 	CheckEmitProgramPixelCapabilities();

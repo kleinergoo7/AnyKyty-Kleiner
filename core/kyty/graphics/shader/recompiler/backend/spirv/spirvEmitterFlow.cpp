@@ -556,8 +556,10 @@ uint32_t EmitWqmU64(EmitterState& state, uint32_t value) {
 	}
 	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
 	state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
-	const auto active = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
-	    state, ConstantU32(state, spv::ScopeSubgroup), ConstantBool(state, true));
+	const auto active = state.profile.subgroup_quad && state.helper_invocation_variable != 0
+	                        ? QuadBallot(state, ConstantBool(state, true))
+	                        : EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
+	                              state, ConstantU32(state, spv::ScopeSubgroup), ConstantBool(state, true));
 	const auto low = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, active, 0);
 	uint32_t high = ConstantU32(state, 0);
