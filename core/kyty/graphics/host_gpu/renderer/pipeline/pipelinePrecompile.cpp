@@ -496,8 +496,8 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 		sleeper.wait_for(lock, stop, period, [] { return false; });
 	};
 #if defined(ANYPS5_KYTY)
-#if defined(__GLIBC__)
 	Clock::time_point next_heap_check {};
+#if defined(__GLIBC__)
 	struct SavedRelease {
 		Clock::time_point logged = Clock::now();
 		size_t            libraries = 0;
@@ -513,62 +513,85 @@ void PipelineCache::Precompile(const std::stop_token& stop) {
 	while (!stop.stop_requested()) {
 		sleep(WatchPeriod);
 #if defined(ANYPS5_KYTY)
+		bool vram_pressure = false;
+		if (m_graphics.CanReportMemoryUsage()) {
+			const auto local = m_graphics.GetLocalMemoryUsage();
+			vram_pressure    = local.target != 0 && local.usage > local.target;
+		}
+		if (Clock::now() >= next_heap_check) {
 #if defined(__GLIBC__)
-		if (m_retention == PipelineRetention::ReleaseSaved && Clock::now() >= next_heap_check) {
-			next_heap_check = Clock::now() + std::chrono::seconds(5);
-			if (m_libraries != nullptr) saved_release.libraries += m_libraries->ReleaseUnused(Clock::duration::zero());
-			const auto trim_start = Clock::now();
-			const auto trim       = Common::TrimUnusedHeap();
-			saved_release.trim_time += Clock::now() - trim_start;
-			if (trim) {
-				saved_release.trims++;
-				saved_release.returned += trim->rss_before - std::min(trim->rss_before, trim->rss_after);
-				saved_release.rss = trim->rss_after;
-			}
-			if (Clock::now() - saved_release.logged >= std::chrono::minutes(1)) {
-				if (saved_release.libraries != 0 || saved_release.trims != 0) {
-					const auto gib = [](uint64_t bytes) { return static_cast<double>(bytes) / static_cast<double>(1ull << 30); };
-					PrecompileLog("[kyty-heap-trim] last minute: released {} pipeline libraries once built, {} heap trims "
-					              "returned {:.2f} GiB in {:.0f} ms, resident {:.2f} GiB after the last trim, {:.2f} GiB of "
-					              "SPIR-V spilled",
-					              saved_release.libraries, saved_release.trims, gib(saved_release.returned),
-					              std::chrono::duration<double, std::milli>(saved_release.trim_time).count(),
-					              gib(saved_release.rss), gib(m_spill != nullptr ? m_spill->Bytes() : 0));
-				}
-				saved_release = {};
-			}
-		} else if (Clock::now() >= next_heap_check) {
-			next_heap_check = Clock::now() + std::chrono::seconds(5);
-			const auto memory = Common::ReadSystemMemory();
-			if (memory && memory->available < ManifestAdmission::Reserve(memory->total)) {
-				if (const auto released = ReleaseCachedReadyPipelines(); released != 0) {
-					PrecompileLog("[kyty-heap-trim] released {} prepared pipelines the title has not used yet; they "
-					              "are created again from the cache at first use",
-					              released);
-				}
-				if (m_libraries != nullptr) {
-					if (const auto released = m_libraries->ReleaseUnused(std::chrono::minutes(1)); released != 0) {
-						PrecompileLog("[kyty-heap-trim] released {} pipeline libraries built more than a minute ago "
-						              "and never linked; they come back from the driver cache at a draw",
+			if (m_retention == PipelineRetention::ReleaseSaved) {
+				next_heap_check = Clock::now() + std::chrono::seconds(5);
+				if (vram_pressure) {
+					if (const auto released = ReleaseCachedReadyPipelines(); released != 0) {
+						PrecompileLog("[kyty-heap-trim] released {} prepared pipelines the title has not used yet; they "
+						              "are created again from the cache at first use",
 						              released);
 					}
 				}
-				const auto start = Clock::now();
-				if (const auto trim = Common::TrimUnusedHeap()) {
-					PrecompileLog("[kyty-heap-trim] available={} malloc_free={} rss_before={} rss_after={} elapsed_ms={}",
-					              memory->available, trim->free_bytes, trim->rss_before, trim->rss_after,
-					              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+				if (m_libraries != nullptr) saved_release.libraries += m_libraries->ReleaseUnused(Clock::duration::zero());
+				const auto trim_start = Clock::now();
+				const auto trim       = Common::TrimUnusedHeap();
+				saved_release.trim_time += Clock::now() - trim_start;
+				if (trim) {
+					saved_release.trims++;
+					saved_release.returned += trim->rss_before - std::min(trim->rss_before, trim->rss_after);
+					saved_release.rss = trim->rss_after;
 				}
-				next_heap_check = Clock::now() + std::chrono::seconds(30);
+				if (Clock::now() - saved_release.logged >= std::chrono::minutes(1)) {
+					if (saved_release.libraries != 0 || saved_release.trims != 0) {
+						const auto gib = [](uint64_t bytes) { return static_cast<double>(bytes) / static_cast<double>(1ull << 30); };
+						PrecompileLog("[kyty-heap-trim] last minute: released {} pipeline libraries once built, {} heap trims "
+						              "returned {:.2f} GiB in {:.0f} ms, resident {:.2f} GiB after the last trim, {:.2f} GiB of "
+						              "SPIR-V spilled",
+						              saved_release.libraries, saved_release.trims, gib(saved_release.returned),
+						              std::chrono::duration<double, std::milli>(saved_release.trim_time).count(),
+						              gib(saved_release.rss), gib(m_spill != nullptr ? m_spill->Bytes() : 0));
+					}
+					saved_release = {};
+				}
+			} else
+#endif
+			{
+				next_heap_check    = Clock::now() + std::chrono::seconds(5);
+				bool host_pressure = false;
+#if defined(__GLIBC__)
+				const auto memory = Common::ReadSystemMemory();
+				host_pressure     = memory && memory->available < ManifestAdmission::Reserve(memory->total);
+#endif
+				if (host_pressure || vram_pressure) {
+					if (const auto released = ReleaseCachedReadyPipelines(); released != 0) {
+						PrecompileLog("[kyty-heap-trim] released {} prepared pipelines the title has not used yet; they "
+						              "are created again from the cache at first use",
+						              released);
+					}
+					if (m_libraries != nullptr) {
+						if (const auto released = m_libraries->ReleaseUnused(std::chrono::minutes(1)); released != 0) {
+							PrecompileLog("[kyty-heap-trim] released {} pipeline libraries built more than a minute ago "
+							              "and never linked; they come back from the driver cache at a draw",
+							              released);
+						}
+					}
+#if defined(__GLIBC__)
+					if (host_pressure) {
+						const auto start = Clock::now();
+						if (const auto trim = Common::TrimUnusedHeap()) {
+							PrecompileLog("[kyty-heap-trim] available={} malloc_free={} rss_before={} rss_after={} elapsed_ms={}",
+							              memory->available, trim->free_bytes, trim->rss_before, trim->rss_after,
+							              std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count());
+						}
+					}
+#endif
+					next_heap_check = Clock::now() + std::chrono::seconds(30);
+				}
 			}
 		}
-#endif
 		if (m_libraries != nullptr) {
 			m_libraries->Tick();
 		}
 #if defined(__GLIBC__)
 		if (const auto memory = Common::ReadSystemMemory()) {
-			const bool has_headroom = memory->available > ManifestAdmission::Reserve(memory->total) * 2u;
+			const bool has_headroom = !vram_pressure && memory->available > ManifestAdmission::Reserve(memory->total) * 2u;
 			PreRehydrateWarmPipelines(has_headroom);
 		}
 #endif
