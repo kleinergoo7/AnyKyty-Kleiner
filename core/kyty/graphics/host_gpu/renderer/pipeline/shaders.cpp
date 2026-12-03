@@ -870,12 +870,17 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
 	                                            ShaderRecompiler::IR::NativePushConstantSize};
 	EXIT_IF(pipeline.uses_runtime_tables && (!graphics.runtime_table_layout || !graphics.empty_set_layout));
-	const std::array set_layouts {pipeline.descriptor_set_layout,
-	                              pipeline.uses_image_heap ? graphics.image_heap_layout : graphics.empty_set_layout,
-	                              graphics.runtime_table_layout};
+	std::array<vk::DescriptorSetLayout, 4> set_layouts {
+	    pipeline.descriptor_set_layout,
+	    pipeline.uses_image_heap ? graphics.image_heap_layout : graphics.empty_set_layout,
+	    graphics.runtime_table_layout, nullptr};
+	uint32_t set_count = pipeline.uses_runtime_tables ? 3u : pipeline.uses_image_heap ? 2u : 1u;
+	if (pipeline.uses_ray_query && graphics.ray_query_layout) {
+		set_layouts[set_count++] = graphics.ray_query_layout;
+	}
 
 	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
-	pipeline_layout_info.setLayoutCount         = pipeline.uses_runtime_tables ? 3u : pipeline.uses_image_heap ? 2u : 1u;
+	pipeline_layout_info.setLayoutCount         = set_count;
 	pipeline_layout_info.pSetLayouts            = set_layouts.data();
 	pipeline_layout_info.pushConstantRangeCount = 1;
 	pipeline_layout_info.pPushConstantRanges    = &push_constants;
@@ -1065,14 +1070,14 @@ bool PreRasterizationSetPushed(const GraphicContext& graphics,
 void CreateSplitPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, bool pre_rasterization,
                                bool fragment) {
 	const vk::PushConstantRange push_constants {pipeline.push_stages, 0, ShaderRecompiler::IR::NativePushConstantSize};
-	const std::array            set_layouts {
-        pre_rasterization ? pipeline.descriptor_set_layout : vk::DescriptorSetLayout {}, graphics.image_heap_layout,
-        fragment ? pipeline.fragment_set_layout : vk::DescriptorSetLayout {}};
+	const std::array<vk::DescriptorSetLayout, 4> set_layouts {
+	    pre_rasterization ? pipeline.descriptor_set_layout : vk::DescriptorSetLayout {}, graphics.image_heap_layout,
+	    fragment ? pipeline.fragment_set_layout : vk::DescriptorSetLayout {}, graphics.ray_query_layout};
 	static_assert(PreRasterizationDescriptorSet == 0 && ShaderRecompiler::IR::ImageHeapSet == 1 &&
 	              FragmentDescriptorSet == 2);
 	vk::PipelineLayoutCreateInfo info {};
 	info.flags                  = vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT;
-	info.setLayoutCount         = static_cast<uint32_t>(set_layouts.size());
+	info.setLayoutCount         = (pipeline.uses_ray_query && graphics.ray_query_layout) ? 4u : 3u;
 	info.pSetLayouts            = set_layouts.data();
 	info.pushConstantRangeCount = 1;
 	info.pPushConstantRanges    = &push_constants;
@@ -1083,8 +1088,10 @@ void CreateSplitPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline
 struct GraphicsLayoutBindings {
 	std::vector<vk::DescriptorSetLayoutBinding> pre_rasterization;
 	std::vector<vk::DescriptorSetLayoutBinding> fragment;
-	vk::ShaderStageFlags                        whole_push_stages = vk::ShaderStageFlagBits::eFragment;
-	bool                                        image_heap        = false;
+	vk::ShaderStageFlags                        whole_push_stages  = vk::ShaderStageFlagBits::eFragment;
+	bool                                        image_heap         = false;
+	bool                                        pre_ray_query      = false;
+	bool                                        fragment_ray_query = false;
 
 	GraphicsLayoutBindings(const PipelineLibraries::Stages& stages, bool native) {
 		if (stages[0] != nullptr && stages[0]->mesh_task) whole_push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
@@ -1095,11 +1102,13 @@ struct GraphicsLayoutBindings {
 			AddGraphicsLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
 			whole_push_stages |= flag;
 			image_heap |= stage->info.info.uses_image_heap;
+			(index == 3 ? fragment_ray_query : pre_ray_query) |= stage->info.info.ray_query;
 		}
 	}
 
 	void Apply(GraphicContext& graphics, PipelineCache::Pipeline& pipeline) const {
 		pipeline.uses_image_heap |= image_heap;
+		pipeline.uses_ray_query |= pre_ray_query || fragment_ray_query;
 		std::vector<vk::DescriptorSetLayoutBinding> all = pre_rasterization;
 		all.insert(all.end(), fragment.begin(), fragment.end());
 		if (!SplitDescriptorSets(graphics)) {
@@ -1123,6 +1132,7 @@ struct GraphicsLayoutBindings {
 		layout.push_stages       = GraphicsPushStages(graphics);
 		layout.split_sets        = true;
 		const bool fragment_part = part == PipelineLibraryPart::FragmentShader;
+		layout.uses_ray_query    = fragment_part ? fragment_ray_query : pre_ray_query;
 		if (fragment_part) {
 			layout.fragment_set_layout = CreateSetLayout(graphics, fragment, false, false);
 		} else {
@@ -1807,6 +1817,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 			const auto native_stage = NativeShaderStage(stage->info.stage);
 			AddLayoutBindings(descriptor_bindings, stage->info, native_stage, pipeline.native_bindings);
 			pipeline.uses_image_heap |= stage->info.info.uses_image_heap;
+			pipeline.uses_ray_query |= stage->info.info.ray_query;
 			pipeline.push_stages |= native_stage;
 		}
 	}
@@ -1927,6 +1938,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 	AddGraphicsLayoutBindings(descriptor_bindings, module.info, vk::ShaderStageFlagBits::eCompute, module.info.table_mode);
 	pipeline.uses_image_heap     = module.info.info.uses_image_heap;
 	pipeline.uses_runtime_tables = module.info.bindings.UsesRuntimeTables();
+	pipeline.uses_ray_query      = module.info.info.ray_query;
 	pipeline.push_stages         = vk::ShaderStageFlagBits::eCompute;
 	CreateLayouts(graphics, pipeline, descriptor_bindings);
 

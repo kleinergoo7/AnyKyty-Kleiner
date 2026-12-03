@@ -1,4 +1,8 @@
 #include "TestVulkanDevice.h"
+#include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterRayQueryShared.h"
 
@@ -66,6 +70,8 @@ void Checked(vk::Result result, const char* what) {
 struct Gpu {
 	vk::Instance                       instance;
 	vk::PhysicalDevice                 physical;
+	vk::PhysicalDeviceProperties       properties {};
+	vk::DriverId                       driver_id {};
 	vk::Device                         device;
 	vk::Queue                          queue;
 	uint32_t                           family = 0;
@@ -124,7 +130,7 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 		features.pNext   = &features12;
 		candidate.getFeatures2(&features);
 		if (!ray_query.rayQuery || !structures.accelerationStructure || !features12.bufferDeviceAddress ||
-		    !features.features.shaderInt64) {
+		    !features12.timelineSemaphore || !features.features.shaderInt64) {
 			continue;
 		}
 		gpu.physical = candidate;
@@ -145,6 +151,7 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 	enable_structures.accelerationStructure = VK_TRUE;
 	enable_structures.pNext                = &enable_query;
 	enable12.bufferDeviceAddress           = VK_TRUE;
+	enable12.timelineSemaphore             = VK_TRUE;
 	enable12.pNext                         = &enable_structures;
 	enable.features.shaderInt64            = VK_TRUE;
 	enable.pNext                           = &enable12;
@@ -163,10 +170,14 @@ std::optional<Gpu> OpenGpu(const char*& why) {
 	dispatch.init(gpu.device);
 	gpu.queue  = gpu.device.getQueue(gpu.family, 0);
 	gpu.memory = gpu.physical.getMemoryProperties();
+	vk::PhysicalDeviceDriverProperties                   driver_properties;
 	vk::PhysicalDeviceAccelerationStructurePropertiesKHR structure_properties;
 	vk::PhysicalDeviceProperties2                        properties;
-	properties.pNext = &structure_properties;
+	structure_properties.pNext = &driver_properties;
+	properties.pNext           = &structure_properties;
 	gpu.physical.getProperties2(&properties);
+	gpu.properties        = properties.properties;
+	gpu.driver_id         = driver_properties.driverID;
 	gpu.scratch_alignment = std::max(structure_properties.minAccelerationStructureScratchOffsetAlignment, 1u);
 	return gpu;
 }
@@ -502,26 +513,54 @@ void Run(const Gpu& gpu) {
 		for (uint32_t offset = 6; offset < LaneWords; offset++) values[base + offset] = 0x12345678u;
 	}
 
-	const vk::DescriptorSetLayoutBinding binding {0u, vk::DescriptorType::eStorageBuffer, 1u, vk::ShaderStageFlagBits::eCompute, nullptr};
-	vk::DescriptorSetLayoutCreateInfo set_info;
-	set_info.bindingCount = 1;
-	set_info.pBindings    = &binding;
-	const auto set_layout = Checked(gpu.device.createDescriptorSetLayout(set_info), "set layout creation");
-	vk::PipelineLayoutCreateInfo layout_info;
-	layout_info.setLayoutCount = 1;
-	layout_info.pSetLayouts    = &set_layout;
-	const auto layout          = Checked(gpu.device.createPipelineLayout(layout_info), "pipeline layout creation");
+	struct SignalOnExit {
+		GraphicContext&  graphics;
+		MasterSemaphore& semaphore;
+		~SignalOnExit() {
+			const vk::SemaphoreSignalInfo info {.semaphore = semaphore.Handle(), .value = semaphore.CurrentTick()};
+			if (graphics.device.signalSemaphore(&info) != vk::Result::eSuccess) {
+				std::fprintf(stderr, "%s: FAILED: could not signal the semaphore\n", Name);
+				std::_Exit(1);
+			}
+		}
+	};
+
+	GraphicContext graphics;
+	graphics.physical_device            = gpu.physical;
+	graphics.device                     = gpu.device;
+	graphics.physical_device_properties = gpu.properties;
+	graphics.driver_id                  = gpu.driver_id;
+	graphics.ray_query_enabled          = true;
+	graphics.queue_family               = gpu.family;
+	graphics.queue                      = gpu.queue;
+	graphics.max_push_descriptors       = 0;
+
+	MasterSemaphore    master_semaphore(graphics);
+	DescriptorHeap     heap(graphics, master_semaphore);
+	const SignalOnExit signal_on_exit {graphics, master_semaphore};
+	Require((graphics.ray_query_layout != nullptr) == (graphics.driver_id == vk::DriverId::eAmdProprietary),
+	        "ray_query_layout does not match the Vulkan driver");
+
 	vk::ShaderModuleCreateInfo module_info;
 	module_info.codeSize = words.size() * sizeof(uint32_t);
 	module_info.pCode    = words.data();
 	const auto module    = Checked(gpu.device.createShaderModule(module_info), "module creation");
-	vk::ComputePipelineCreateInfo pipeline_info;
-	pipeline_info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
-	pipeline_info.stage.module = module;
-	pipeline_info.stage.pName  = "main";
-	pipeline_info.layout       = layout;
-	vk::Pipeline pipeline;
-	Checked(gpu.device.createComputePipelines(nullptr, 1, &pipeline_info, nullptr, &pipeline), "pipeline creation");
+
+	ShaderModule shader;
+	shader.info.stage          = ShaderType::Compute;
+	shader.info.info.ray_query = true;
+	shader.info.bindings.descriptor_mask =
+	    uint64_t {1} << static_cast<uint32_t>(Recompiler::IR::DescriptorBindingKind::Buffers);
+	shader.info.bindings.descriptor_counts[static_cast<size_t>(Recompiler::IR::DescriptorBindingKind::Buffers)] = 1;
+	shader.spirv_words = static_cast<uint32_t>(words.size());
+	shader.module      = module;
+
+	PipelineCache::Pipeline pipeline;
+	Checked(CreateComputePipeline(graphics, pipeline, shader, nullptr, ComputePipelineCacheMode::Full),
+	        "pipeline creation");
+	Require(pipeline.uses_ray_query && !pipeline.uses_push_descriptors && static_cast<bool>(pipeline.pipeline),
+	        "the ray-query pipeline did not keep its descriptor layout");
+
 	const vk::DescriptorPoolSize pool_size {vk::DescriptorType::eStorageBuffer, 1u};
 	vk::DescriptorPoolCreateInfo descriptor_pool_info;
 	descriptor_pool_info.maxSets       = 1;
@@ -531,7 +570,7 @@ void Run(const Gpu& gpu) {
 	vk::DescriptorSetAllocateInfo allocate;
 	allocate.descriptorPool     = descriptor_pool;
 	allocate.descriptorSetCount = 1;
-	allocate.pSetLayouts        = &set_layout;
+	allocate.pSetLayouts        = &pipeline.descriptor_set_layout;
 	vk::DescriptorSet set;
 	Checked(gpu.device.allocateDescriptorSets(&allocate, &set), "descriptor set allocation");
 	const vk::DescriptorBufferInfo buffer_info {data.buffer, 0u, VK_WHOLE_SIZE};
@@ -543,8 +582,8 @@ void Run(const Gpu& gpu) {
 	write.pBufferInfo     = &buffer_info;
 	gpu.device.updateDescriptorSets(1, &write, 0, nullptr);
 
-	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-	command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 0, 1, &set, 0, nullptr);
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	command.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline.pipeline_layout, 0, 1, &set, 0, nullptr);
 	command.dispatch(1, 1, 1);
 	vk::MemoryBarrier barrier;
 	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
@@ -593,8 +632,8 @@ void Run(const Gpu& gpu) {
 	host_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead;
 	second.pipelineBarrier(vk::PipelineStageFlagBits::eHost, vk::PipelineStageFlagBits::eComputeShader, {}, 1, &host_barrier, 0,
 	                       nullptr, 0, nullptr);
-	second.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline);
-	second.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, 0, 1, &set, 0, nullptr);
+	second.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	second.bindDescriptorSets(vk::PipelineBindPoint::eCompute, pipeline.pipeline_layout, 0, 1, &set, 0, nullptr);
 	second.dispatch(1, 1, 1);
 	second.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader, vk::PipelineStageFlagBits::eHost, {}, 1, &barrier, 0,
 	                       nullptr, 0, nullptr);
@@ -604,11 +643,11 @@ void Run(const Gpu& gpu) {
 	Checked(gpu.queue.waitIdle(), "second queue wait");
 	verify(true);
 
-	gpu.device.destroyPipeline(pipeline);
+	gpu.device.destroyPipeline(pipeline.pipeline);
 	gpu.device.destroyShaderModule(module);
-	gpu.device.destroyPipelineLayout(layout);
+	gpu.device.destroyPipelineLayout(pipeline.pipeline_layout);
 	gpu.device.destroyDescriptorPool(descriptor_pool);
-	gpu.device.destroyDescriptorSetLayout(set_layout);
+	gpu.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout);
 	gpu.device.destroyCommandPool(command_pool);
 	DestroyBuffer(gpu, data);
 	DestroyBuffer(gpu, table);
@@ -620,7 +659,7 @@ void Run(const Gpu& gpu) {
 
 }
 
-int main() {
+extern "C" int RunKytyRtContextPickTest() {
 	const char* why = nullptr;
 	auto        gpu = OpenGpu(why);
 	if (!gpu) return NoDevice(why);

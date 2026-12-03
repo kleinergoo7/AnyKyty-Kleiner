@@ -562,6 +562,7 @@ public:
 		bool                    split_sets            = false;
 		bool                    uses_image_heap       = false;
 		bool                    uses_runtime_tables   = false;
+		bool                    uses_ray_query        = false;
 		bool                    stored                = false;
 		bool                    use_noted             = false;
 		uint32_t                last_use              = 0;
