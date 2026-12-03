@@ -950,7 +950,10 @@ void ImageHeap::UnpinImage(uint32_t index) {
 void ImageHeap::Free(uint32_t index) {
 	if (m_elements[index].freed) return;
 	UnpinImage(index);
-	m_elements[index].freed = true;
+	m_elements[index].view   = nullptr;
+	m_elements[index].layout = vk::ImageLayout::eUndefined;
+	m_elements[index].format = vk::Format::eUndefined;
+	m_elements[index].freed  = true;
 	if (m_elements[index].dcc_settled) m_dcc_settled_dirty = true;
 	if (m_elements[index].dcc_watched) m_dcc_watched_dirty = true;
 	m_capacity_changed      = true;
@@ -3034,6 +3037,11 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	const auto finish = [&](uint32_t index, TextureBinding& binding, uint64_t mappings, uint64_t backing) {
 		auto& image        = textures.GetImage(binding.image_id);
 		binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
+		auto& element      = m_elements[index];
+		element.format     = binding.desc.view_info.format;
+		element.view_type  = binding.desc.view_info.type;
+		element.base_level = binding.desc.view_info.base_level;
+		element.base_layer = binding.desc.view_info.base_layer;
 		if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
 			m_dcc_active.push_back({RecordDiscovery(index, binding.desc, binding.image_id, mappings, backing),
 			                        binding.desc, 0, image.uploads, textures.ColorClearEpoch(), m_frame});
@@ -3124,8 +3132,13 @@ void ImageHeap::WriteDescriptors() {
 	if (m_writes.empty()) return;
 	std::vector<vk::WriteDescriptorSet> writes(m_writes.size());
 	for (size_t write = 0; write < m_writes.size(); ++write) {
+		const auto slot = m_writes[write].first;
+		if (slot < m_elements.size()) {
+			m_elements[slot].view   = m_writes[write].second.imageView;
+			m_elements[slot].layout = m_writes[write].second.imageLayout;
+		}
 		writes[write].dstSet          = m_set;
-		writes[write].dstArrayElement = m_writes[write].first;
+		writes[write].dstArrayElement = slot;
 		writes[write].descriptorCount = 1;
 		writes[write].descriptorType  = vk::DescriptorType::eSampledImage;
 		writes[write].pImageInfo      = &m_writes[write].second;
@@ -3228,6 +3241,34 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 
 void ImageHeap::RunGarbageCollector() {
 	CollectAt(std::chrono::steady_clock::now());
+}
+
+ImageHeap::ActiveListImage ImageHeap::FindActiveListImage(const void* owner, uint32_t resource) const {
+	if (owner == nullptr) return {};
+	const auto found = m_lists.find(ListKey {owner, resource});
+	if (found == m_lists.end()) return {};
+	const auto& list = found->second;
+	if (list.draw != m_draw || list.slots.size() < 2u) return {};
+	const uint32_t index = list.slots[1] & ElementMask;
+	if (index == 0u || index >= m_elements.size()) return {};
+	const auto& element = m_elements[index];
+	if (element.freed || element.parked || element.state != State::Live || !element.image ||
+	    element.view == nullptr) {
+		return {};
+	}
+	auto&       textures = m_context.GetTextureCache();
+	const auto* image    = textures.m_slot_images.try_get(element.image);
+	if (image == nullptr || image->serial != element.serial || !image->registered) return {};
+	vk::ImageLayout layout = element.layout;
+	if (image->backing.subresource_states.empty()) {
+		layout = image->backing.state.layout;
+	} else {
+		const size_t sub = size_t {element.base_level} * image->info.resources.layers + element.base_layer;
+		if (sub < image->backing.subresource_states.size()) {
+			layout = image->backing.subresource_states[sub].layout;
+		}
+	}
+	return {element.image, element.view, layout, element.format, element.view_type, element.base_level};
 }
 
 void ImageHeap::CollectAt(std::chrono::steady_clock::time_point now) {

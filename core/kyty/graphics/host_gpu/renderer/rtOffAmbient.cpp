@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -75,8 +76,9 @@ struct AmbientPush {
 };
 
 struct ResolvedImageIndices {
-	uint32_t light = UINT32_MAX;
-	uint32_t depth = UINT32_MAX;
+	std::vector<uint32_t> light;
+	std::vector<uint32_t> depth;
+	std::vector<uint32_t> depth_plan;
 };
 
 std::string_view Trim(std::string_view text) {
@@ -487,7 +489,7 @@ struct RtOffAmbient::Impl {
 		}
 	}
 
-	ResolvedImageIndices LookupSlots(const ShaderModule& module, const ResolveTarget& target) {
+	const ResolvedImageIndices& LookupSlots(const ShaderModule& module, const ResolveTarget& target) {
 		if (const auto found = module_slots.find(&module); found != module_slots.end()) {
 			return found->second;
 		}
@@ -497,16 +499,24 @@ struct RtOffAmbient::Impl {
 			for (uint32_t i = 0; i < images.size(); ++i) {
 				const auto slot = ExtractImageSlot(*module.plan, images[i].source);
 				if (!slot) continue;
-				if (images[i].written && resolved.light == UINT32_MAX && *slot == target.light) {
-					resolved.light = i;
-				} else if (!images[i].written && target.depth.Valid() && resolved.depth == UINT32_MAX &&
-				           *slot == target.depth) {
-					resolved.depth = i;
+				if (images[i].written && *slot == target.light) {
+					resolved.light.push_back(i);
+				} else if (!images[i].written && target.depth.Valid() && *slot == target.depth) {
+					resolved.depth.push_back(i);
+				}
+			}
+			if (target.depth.Valid()) {
+				const auto& plan_images = module.plan->info.images;
+				for (uint32_t i = 0; i < plan_images.size(); ++i) {
+					if (plan_images[i].written) continue;
+					const auto slot = ExtractImageSlot(*module.plan, plan_images[i].source);
+					if (slot && *slot == target.depth) {
+						resolved.depth_plan.push_back(i);
+					}
 				}
 			}
 		}
-		module_slots.emplace(&module, resolved);
-		return resolved;
+		return module_slots.emplace(&module, std::move(resolved)).first->second;
 	}
 
 	RenderContext&                                                  context;
@@ -544,8 +554,8 @@ void RtOffAmbient::AfterDispatch(CommandRecorder vk_buffer, const ShaderModule& 
 	const auto     resolved = config.resolves.find(hash);
 	if (resolved == config.resolves.end()) return;
 
-	const auto indices = m_impl->LookupSlots(module, resolved->second);
-	if (indices.light >= bindings.images.size()) {
+	const auto& indices = m_impl->LookupSlots(module, resolved->second);
+	if (indices.light.empty()) {
 		if (m_impl->logged_skipped.insert(hash).second) {
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "[kyty] RT-off ambient skipped shader={:016x}: light slot s{}+{} not found in module\n",
@@ -553,17 +563,51 @@ void RtOffAmbient::AfterDispatch(CommandRecorder vk_buffer, const ShaderModule& 
 		}
 		return;
 	}
-	const auto& light_binding = bindings.images[indices.light];
-	if (!light_binding.image_id || light_binding.image_view == nullptr ||
-	    light_binding.layout != vk::ImageLayout::eGeneral ||
-	    light_binding.desc.view_info.type != vk::ImageViewType::e2D) {
+	const TextureBinding* light_ptr = nullptr;
+	for (const uint32_t idx: indices.light) {
+		if (idx >= bindings.images.size()) continue;
+		const auto& candidate = bindings.images[idx];
+		if (!candidate.image_id || candidate.image_view == nullptr) continue;
+		light_ptr = &candidate;
+		if (candidate.layout == vk::ImageLayout::eGeneral) break;
+	}
+	if (light_ptr == nullptr) {
+		if (m_impl->logged_skipped.insert(hash).second) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty] RT-off ambient skipped shader={:016x}: light slot s{}+{} unbound across {} arms\n",
+			    hash, resolved->second.light.sgpr, resolved->second.light.offset, indices.light.size()));
+		}
 		return;
 	}
-	auto&      texture_cache = m_impl->context.GetTextureCache();
-	auto&      light_image   = texture_cache.GetImage(light_binding.image_id);
-	if (light_image.info.samples != 1) return;
+	const auto& light_binding = *light_ptr;
+	if (light_binding.layout != vk::ImageLayout::eGeneral ||
+	    light_binding.desc.view_info.type != vk::ImageViewType::e2D) {
+		if (m_impl->logged_skipped.insert(hash).second) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty] RT-off ambient skipped shader={:016x}: light layout={} view_type={}\n",
+			    hash, vk::to_string(light_binding.layout), vk::to_string(light_binding.desc.view_info.type)));
+		}
+		return;
+	}
+	auto& texture_cache = m_impl->context.GetTextureCache();
+	auto& light_image   = texture_cache.GetImage(light_binding.image_id);
+	if (light_image.info.samples != 1) {
+		if (m_impl->logged_skipped.insert(hash).second) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty] RT-off ambient skipped shader={:016x}: light samples={}\n",
+			    hash, light_image.info.samples));
+		}
+		return;
+	}
 	const auto extent = light_image.info.MipExtent(light_binding.desc.view_info.base_level);
-	if (extent.width == 0 || extent.height == 0 || extent.depth != 1) return;
+	if (extent.width == 0 || extent.height == 0 || extent.depth != 1) {
+		if (m_impl->logged_skipped.insert(hash).second) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty] RT-off ambient skipped shader={:016x}: light extent={}x{}x{}\n",
+			    hash, extent.width, extent.height, extent.depth));
+		}
+		return;
+	}
 
 	vk::ImageView light_view = light_binding.image_view;
 	if (light_binding.desc.view_info.format != vk::Format::eR32Uint) {
@@ -584,8 +628,9 @@ void RtOffAmbient::AfterDispatch(CommandRecorder vk_buffer, const ShaderModule& 
 
 	vk::ImageView   depth_view   = nullptr;
 	vk::ImageLayout depth_layout = vk::ImageLayout::eUndefined;
-	if (indices.depth < bindings.images.size()) {
-		const auto& depth_binding = bindings.images[indices.depth];
+	for (const uint32_t idx: indices.depth) {
+		if (idx >= bindings.images.size()) continue;
+		const auto& depth_binding = bindings.images[idx];
 		if (depth_binding.image_id && depth_binding.image_view != nullptr &&
 		    depth_binding.desc.view_info.type == vk::ImageViewType::e2D &&
 		    IsReadableDepthLayout(depth_binding.layout) &&
@@ -595,6 +640,24 @@ void RtOffAmbient::AfterDispatch(CommandRecorder vk_buffer, const ShaderModule& 
 			if (depth_image.info.samples == 1 && dext.width == extent.width && dext.height == extent.height) {
 				depth_view   = depth_binding.image_view;
 				depth_layout = depth_binding.layout;
+				break;
+			}
+		}
+	}
+	if (depth_view == nullptr && module.plan != nullptr) {
+		const auto& heap = m_impl->context.GetImageHeap();
+		for (const uint32_t plan_idx: indices.depth_plan) {
+			const auto bound = heap.FindActiveListImage(module.plan, plan_idx);
+			if (!bound.image || bound.view == nullptr || bound.view_type != vk::ImageViewType::e2D ||
+			    !IsReadableDepthLayout(bound.layout) || !IsFloatDepthViewFormat(bound.format)) {
+				continue;
+			}
+			auto&      depth_image = texture_cache.GetImage(bound.image);
+			const auto dext        = depth_image.info.MipExtent(bound.base_level);
+			if (depth_image.info.samples == 1 && dext.width == extent.width && dext.height == extent.height) {
+				depth_view   = bound.view;
+				depth_layout = bound.layout;
+				break;
 			}
 		}
 	}
