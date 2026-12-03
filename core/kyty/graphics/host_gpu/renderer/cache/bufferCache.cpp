@@ -183,6 +183,18 @@ bool MirrorCheck() {
 	return enabled;
 }
 
+bool SegmentedGuestMirror() {
+	static const bool enabled = [] {
+		const char*            value = std::getenv("KYTY_GUEST_MIRROR");
+		const std::string_view text {value == nullptr ? "" : value};
+		if (!text.empty() && text != "0" && text != "1") {
+			EXIT("invalid KYTY_GUEST_MIRROR: %s (0 or 1)\n", value);
+		}
+		return text == "0";
+	}();
+	return enabled;
+}
+
 std::vector<vk::BufferMemoryBarrier> CopyBarriers(std::span<const vk::BufferCopy> copies, bool source,
                                                   const vk::BufferMemoryBarrier& model) {
 	constexpr size_t   MaxBarriers = 16;
@@ -479,14 +491,23 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		     "sparseBinding, sparseResidencyBuffer and a queue that binds sparse memory\n",
 		     refusal.c_str());
 	}
+	const bool                    segmented = SegmentedGuestMirror();
 	const std::array<uint64_t, 1> chosen {m_graphics.mirror_size};
-	m_guest_mirror = m_graphics.mirror_size != 0
-	                     ? std::make_unique<GuestMirror>(m_graphics, chosen, m_graphics.mirror_base, GUEST_END - m_graphics.mirror_base)
-	                     : std::make_unique<GuestMirror>(m_graphics, GuestMirror::DefaultSizes, m_graphics.mirror_base, GUEST_END - m_graphics.mirror_base);
+	std::span<const uint64_t>     sizes {GuestMirror::DefaultSizes};
+	uint64_t                      headroom = GuestMirror::Headroom;
+	if (m_graphics.mirror_size != 0) {
+		sizes = chosen;
+	} else if (segmented) {
+		sizes    = GuestMirror::FallbackSizes;
+		headroom = GuestMirror::FallbackHeadroom;
+		::Log::WriteToConsoleAndLog("[kyty-mirror] KYTY_GUEST_MIRROR=0: segmented guest mirror of 512 MiB or less\n");
+	}
+	m_guest_mirror = std::make_unique<GuestMirror>(m_graphics, sizes, m_graphics.mirror_base,
+	                                               GUEST_END - m_graphics.mirror_base, headroom);
 	::Log::WriteToConsoleAndLog(fmt::format("[kyty-mirror] {}\n", m_guest_mirror->Description()));
 	if (!m_guest_mirror->Available()) {
-		EXIT("[kyty-mirror] %s; AnyKyty keeps the guest memory the GPU reads in a sparse buffer of 64 GiB or more and "
-		     "cannot run on this GPU\n",
+		EXIT("[kyty-mirror] %s; AnyKyty keeps the guest memory the GPU reads in a sparse mirror buffer and cannot run "
+		     "on this GPU\n",
 		     m_guest_mirror->Description().c_str());
 	}
 	EXIT_IF(m_guest_mirror->Base() % GuestMirror::WindowSize != 0);

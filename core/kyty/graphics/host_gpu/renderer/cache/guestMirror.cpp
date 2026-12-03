@@ -173,7 +173,7 @@ uint32_t PickMemoryType(const vk::PhysicalDeviceMemoryProperties& memory, uint32
 
 enum class Outcome { Bound, Lost, Failed, Stuck };
 
-Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, std::string& detail) {
+Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, uint64_t headroom, std::string& detail) {
 	const float                     priority = 1.0f;
 	const vk::DeviceQueueCreateInfo queue_info {
 	    .queueFamilyIndex = graphics.sparse_family, .queueCount = 1, .pQueuePriorities = &priority};
@@ -255,8 +255,7 @@ Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, std::string& de
 		}
 	}
 	const uint64_t space = graphics.physical_device_properties.limits.sparseAddressSpaceSize;
-	const uint64_t room_size =
-	    std::min(GuestMirror::Headroom, space > size ? space - size : 0) & ~(requirements.alignment - 1);
+	const uint64_t room_size = std::min(headroom, space > size ? space - size : 0) & ~(requirements.alignment - 1);
 	vk::Buffer room = nullptr;
 	if (result == vk::Result::eSuccess && room_size >= requirements.alignment) {
 		(void)device.resetFences(1, &fence, d);
@@ -313,7 +312,8 @@ std::string GuestMirror::Unsupported(const GraphicContext& graphics) {
 	return {};
 }
 
-GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes) {
+GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes,
+                                            uint64_t headroom) {
 	ProbeResult result;
 	result.refusal = Unsupported(graphics);
 	if (!result.refusal.empty()) return result;
@@ -326,7 +326,7 @@ GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std:
 			continue;
 		}
 		std::string detail;
-		const auto  outcome = ProbeOnce(graphics, size, detail);
+		const auto  outcome = ProbeOnce(graphics, size, headroom, detail);
 		result.trials += fmt::format("{}{}: {}", result.trials.empty() ? "" : ", ", Gib(size), detail);
 		if (outcome == Outcome::Bound) {
 			result.size = size;
@@ -341,9 +341,10 @@ GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std:
 	return result;
 }
 
-GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes, uint64_t base, uint64_t guest_span)
+GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes, uint64_t base, uint64_t guest_span,
+                         uint64_t headroom)
     : m_graphics(graphics), m_base(base) {
-	const auto probe = Probe(graphics, sizes);
+	const auto probe = Probe(graphics, sizes, headroom);
 	if (probe.size == 0) {
 		m_description = fmt::format("no mirror: {}", probe.refusal);
 		return;

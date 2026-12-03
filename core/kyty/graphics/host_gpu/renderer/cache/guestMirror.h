@@ -53,6 +53,8 @@ public:
 
 	static constexpr std::array<uint64_t, 10> DefaultSizes {864 * GiB, 832 * GiB, 800 * GiB, 768 * GiB, 704 * GiB,
 	                                                        640 * GiB, 512 * GiB, 256 * GiB, 128 * GiB, 64 * GiB};
+	static constexpr std::array<uint64_t, 6> FallbackSizes {GiB / 2, GiB / 4, GiB / 8, GiB / 16, GiB / 32, GiB / 64};
+	static constexpr uint64_t FallbackHeadroom = GiB;
 
 	struct ProbeResult {
 		uint64_t    size = 0;
@@ -60,7 +62,8 @@ public:
 		std::string trials;
 		std::string refusal;
 	};
-	[[nodiscard]] static ProbeResult Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes);
+	[[nodiscard]] static ProbeResult Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes,
+	                                       uint64_t headroom = Headroom);
 	[[nodiscard]] static std::string Unsupported(const GraphicContext& graphics);
 
 	struct Stats {
@@ -105,7 +108,8 @@ public:
 	using Wait = MirrorWait;
 	using Runs = std::vector<std::pair<uint64_t, uint64_t>>;
 
-	GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes = DefaultSizes, uint64_t base = 0, uint64_t guest_span = 0);
+	GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes = DefaultSizes, uint64_t base = 0,
+	            uint64_t guest_span = 0, uint64_t headroom = Headroom);
 	~GuestMirror();
 	KYTY_CLASS_NO_COPY(GuestMirror);
 
