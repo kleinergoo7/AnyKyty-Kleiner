@@ -1419,7 +1419,7 @@ bool CommandProcessor::WaitForLabelOnCpu(bool write_data) {
 }
 
 static bool HasWaitImage(TextureCache& textures, uint64_t address, uint32_t bytes) {
-	return textures.MayHoldImages(address, bytes) && textures.IsRegionRegistered(address, bytes);
+	return textures.IsRegionRegistered(address, bytes);
 }
 
 void CommandProcessor::RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick) {

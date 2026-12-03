@@ -2199,9 +2199,7 @@ void BufferCache::NoteBlockRegions(uint64_t begin, uint64_t end, bool insert) {
 
 
 bool BufferCache::NoImageStartsAt(uint64_t vaddr) const noexcept {
-	TextureCache::ImagePageTable::PageRange pages {};
-	return TextureCache::ImagePageTable::TryGetPageRange(vaddr, 1, pages) &&
-	       !m_texture_cache.m_registered_pages.Any(pages.first, pages.last_exclusive);
+	return GuestRange {vaddr, 1}.Valid() && !m_texture_cache.MayHoldRegisteredPages(vaddr, 1);
 }
 
 bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_written, bool is_texel_buffer) {
