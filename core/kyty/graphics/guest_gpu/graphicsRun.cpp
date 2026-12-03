@@ -1692,7 +1692,7 @@ std::optional<bool> CommandProcessor::CompareMemory(uint64_t address, uint32_t b
 			probe.reset();
 			return previous == Result::Passed;
 		}
-		const bool other_progress = probe->compare_valid && g_gpu_state != nullptr &&
+		const bool other_progress = previous == Result::Failed && probe->compare_valid && g_gpu_state != nullptr &&
 		                            g_gpu_state->ProgressEpoch() != probe->sampled_progress_epoch;
 		if (previous == Result::Pending ||
 		    (previous == Result::Failed && g_gpu_state != nullptr && !other_progress &&
