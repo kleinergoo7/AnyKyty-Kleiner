@@ -249,7 +249,8 @@ public:
 	}
 	struct HeapChange {
 		GuestRange data;
-		uint64_t   serial = 0;
+		uint64_t   serial      = 0;
+		bool       layout_only = false;
 	};
 
 	[[nodiscard]] uint64_t ContentVersion() const noexcept {
@@ -268,7 +269,7 @@ public:
 		content_version.fetch_add(1u, std::memory_order_seq_cst);
 		NotifyDccClearWatched();
 	}
-	void LayoutChanged(bool notify_heap) const {
+	void LayoutChanged(bool notify_heap, bool layout_only = false) const {
 		state_epoch.fetch_add(1u, std::memory_order_relaxed);
 		if (version != nullptr) {
 			change_journal.Push(version_index);
@@ -276,7 +277,7 @@ public:
 		}
 		if (notify_heap && heap_refs.load(std::memory_order_relaxed) != 0u) {
 			std::scoped_lock lock {heap_mutex};
-			heap_changes.push_back({info.data, serial});
+			heap_changes.push_back({info.data, serial, layout_only});
 		}
 		NotifyDepthCopies();
 	}

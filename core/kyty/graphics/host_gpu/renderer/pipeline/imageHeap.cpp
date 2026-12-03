@@ -1223,11 +1223,7 @@ void ImageHeap::Mark(uint32_t index, State state) {
 		    m_directory.Insert(element.key.value.dwords, profile, 0u, Slots::NegativeFlag | Slots::DeadFlag)) {
 			m_dead.emplace_back(element.key.value.dwords, profile);
 		}
-		if (m_batch_repends) {
-			m_repends.emplace_back(profile, element.key.value.dwords);
-		} else {
-			Repend(element.key, profile);
-		}
+		m_repends.emplace_back(profile, element.key.value.dwords);
 	}
 	element.hashed = false;
 	if (state == State::Stale) m_requeue.push_back(index);
@@ -1326,13 +1322,26 @@ void ImageHeap::TakeChanges() {
 		std::scoped_lock lock {Image::heap_mutex};
 		std::swap(m_changes, Image::heap_changes);
 	}
-	std::ranges::sort(m_changes, {}, &Image::HeapChange::serial);
+	std::ranges::sort(m_changes, [](const Image::HeapChange& a, const Image::HeapChange& b) {
+		return a.serial != b.serial ? a.serial < b.serial : (!a.layout_only && b.layout_only);
+	});
 	const auto [first, last] = std::ranges::unique(m_changes, {}, &Image::HeapChange::serial);
 	m_changes.erase(first, last);
 }
 
 ImageId ImageHeap::CurrentImage(const Image::HeapChange& change) {
-	auto&            textures = m_context.GetTextureCache();
+	auto& textures = m_context.GetTextureCache();
+	if (const auto found = m_by_serial.find(change.serial); found != m_by_serial.end()) {
+		for (const auto index: found->second) {
+			const auto& element = m_elements[index];
+			if (!element.freed && element.image && element.serial == change.serial) {
+				const auto* image = textures.m_slot_images.try_get(element.image);
+				if (image != nullptr && image->serial == change.serial) {
+					return image->registered && !image->depth_id ? element.image : ImageId {};
+				}
+			}
+		}
+	}
 	Common::ScopedLock lock {textures.m_lock};
 	ImageId          current;
 	textures.ForEachImageWithAddress(change.data.address, [&](ImageId id, const Image& image) {
@@ -1505,6 +1514,8 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 		view->count = std::min(view->limit, Probes(size, view->shape.first, view->shape.step));
 		view->full  = true;
 		view->pending.clear();
+		view->probe_index.clear();
+		view->probe_index_dirty = true;
 		view->found.clear();
 		view->demand = {};
 		if (shrinks) view->clear = true;
@@ -1610,15 +1621,63 @@ void ImageHeap::FlushRepends() {
 			const auto key_words = m_profiles[profile].r128 ? 4u : 8u;
 			const auto first     = view->shape.first / 4u;
 			const auto step      = view->shape.step / 4u;
-			for (uint32_t probe = 0; probe < view->count; ++probe) {
-				const auto at = first + uint64_t {probe} * step;
-				if (at >= words.size()) continue;
-				const auto lead = std::ranges::equal_range(keys, words[at], {},
-				                                           [](const Repended& repended) { return repended.second[0]; });
-				if (lead.empty()) continue;
-				const auto read = Slots::ReadKey(words, at, key_words);
-				if (std::ranges::any_of(lead, [&](const Repended& repended) { return repended.second == read; })) {
-					view->pending.push_back({probe, probe + 1u});
+			if (view->probe_index_dirty && keys.size() <= 8u) {
+				if (keys.size() == 1u) {
+					const auto&    target_key = keys[0].second;
+					const uint32_t lead       = target_key[0];
+					for (uint32_t probe = 0; probe < view->count; ++probe) {
+						const auto at = first + uint64_t {probe} * step;
+						if (at < words.size() && words[at] == lead &&
+						    Slots::ReadKey(words, at, key_words) == target_key) {
+							view->pending.push_back({probe, probe + 1u});
+						}
+					}
+				} else {
+					for (uint32_t probe = 0; probe < view->count; ++probe) {
+						const auto at = first + uint64_t {probe} * step;
+						if (at >= words.size()) continue;
+						const uint32_t word = words[at];
+						for (const auto& repended: keys) {
+							if (repended.second[0] == word &&
+							    Slots::ReadKey(words, at, key_words) == repended.second) {
+								view->pending.push_back({probe, probe + 1u});
+								break;
+							}
+						}
+					}
+				}
+				continue;
+			}
+			if (view->probe_index_dirty) {
+				view->probe_index.clear();
+				for (uint32_t probe = 0; probe < view->count; ++probe) {
+					const auto at = first + uint64_t {probe} * step;
+					if (at < words.size() && words[at] != 0u) {
+						view->probe_index.emplace_back(words[at], probe);
+					}
+				}
+				std::ranges::sort(view->probe_index, {}, &std::pair<uint32_t, uint32_t>::first);
+				view->probe_index_dirty = false;
+			}
+			for (const auto& repended: keys) {
+				const uint32_t lead = repended.second[0];
+				if (lead == 0u) {
+					for (uint32_t probe = 0; probe < view->count; ++probe) {
+						const auto at = first + uint64_t {probe} * step;
+						if (at < words.size() && words[at] == 0u &&
+						    Slots::ReadKey(words, at, key_words) == repended.second) {
+							view->pending.push_back({probe, probe + 1u});
+						}
+					}
+					continue;
+				}
+				const auto found =
+				    std::ranges::equal_range(view->probe_index, lead, {}, &std::pair<uint32_t, uint32_t>::first);
+				for (const auto& [entry_lead, probe]: found) {
+					const auto at = first + uint64_t {probe} * step;
+					if (at < words.size() && Slots::ReadKey(words, at, key_words) == repended.second) {
+						view->pending.push_back({probe, probe + 1u});
+					}
 				}
 			}
 		}
@@ -1719,6 +1778,7 @@ void ImageHeap::ApplyBytes(Memory& memory, uint64_t address, std::span<const uin
 	}
 	if (memory.fresh || memory.cpu_all) {
 		std::memcpy(current, latest, length);
+		for (auto& view: memory.views) view->probe_index_dirty = true;
 		return;
 	}
 	if (uploaded && gpu) {
@@ -1745,6 +1805,7 @@ void ImageHeap::ApplyBytes(Memory& memory, uint64_t address, std::span<const uin
 		}
 	}
 	std::memcpy(current, latest, length);
+	for (auto& view: memory.views) view->probe_index_dirty = true;
 	if (memory.written.size() > MaxGpuRuns) {
 		memory.cpu_all = true;
 		memory.written.clear();
@@ -1808,6 +1869,7 @@ void ImageHeap::AppendJobs(View& view) {
 
 void ImageHeap::RecordFills(CommandBuffer& buffer) {
 	TakeGpuWrites();
+	if (!m_active.empty() && !m_repends.empty()) FlushRepends();
 	m_jobs.clear();
 	m_groups.clear();
 	m_cleared.clear();
@@ -1826,6 +1888,8 @@ void ImageHeap::RecordFills(CommandBuffer& buffer) {
 		}
 		view->full = false;
 		view->pending.clear();
+		view->probe_index.clear();
+		view->probe_index_dirty = true;
 	}
 	if (std::exchange(m_reads_clear, false)) m_reads->Fill(0u, m_reads_bytes, 0u);
 	if (std::exchange(m_null_clear, false)) m_null_slots->Fill(0u, m_null_slots->Size(), 0u);
@@ -2524,18 +2588,21 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
 		const auto id = CurrentImage(change);
 		if (id) {
-			++cost.updates;
-			textures.UpdateImage(id);
-			const auto& image = textures.m_slot_images[id];
-			if (const auto stencil = textures.FindStencilPlane(image, image.info.stencil)) {
-				textures.UpdateImage(stencil);
+			auto& image = textures.m_slot_images[id];
+			if (change.layout_only && !image.HasPendingHtileClear()) {
+				image.tick_accessed_last = textures.m_gc_tick;
+			} else {
+				++cost.updates;
+				textures.UpdateImage(id);
+				if (const auto stencil = textures.FindStencilPlane(image, image.info.stencil)) {
+					textures.UpdateImage(stencil);
+				}
 			}
 			m_away.emplace_back(change.serial, id);
 		}
 		return static_cast<bool>(id);
 	});
 	lap(cost.update_barriers);
-	m_batch_repends = true;
 	bool stale = ForEachChanged([&](uint32_t index) { Mark(index, State::Stale); });
 	const auto resolve = [&](const Element& element) {
 		const auto& profile        = m_profiles[element.key.profile];
@@ -3013,8 +3080,6 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		}
 	}
 	lap(cost.retry_barriers);
-	m_batch_repends = false;
-	FlushRepends();
 	if (stale) Repoint();
 	Requeue();
 	m_rebind_stats.pending += m_pending.size();
