@@ -2222,7 +2222,12 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
 		++count;
 		if (owner.depth_id || owner.info.IsDepth() || owner.info.HasStencil() || (!image && owner.info.IsBlock())) return;
 		if (image) {
-			if (id == image && TextureCache::SameBacking(owner.info, info, false)) last.sole_image = id;
+			if (id == image &&
+			    (TextureCache::SameBacking(owner.info, info, false) ||
+			     (desc.type == TextureCache::BindingType::Texture &&
+			      TextureCache::PromotedR8Serves(owner.info, info)))) {
+				last.sole_image = id;
+			}
 		} else if (desc.heap && owner.heap_refs.load(std::memory_order_relaxed) != 0u &&
 		           owner.info.data.address == info.data.address && owner.info.type == info.type &&
 		           owner.info.extent != info.extent) {
