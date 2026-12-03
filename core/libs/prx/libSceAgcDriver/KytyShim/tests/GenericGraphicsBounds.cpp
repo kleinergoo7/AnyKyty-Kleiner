@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -78,8 +79,9 @@ void append(std::vector<std::uint32_t>& words, std::uint32_t opcode, std::initia
     words.insert(words.end(), payload);
 }
 
-std::vector<std::uint32_t> drawWords(Bounds bounds, bool mixed) {
+std::vector<std::uint32_t> drawWords(Bounds bounds, bool mixed, bool split_thin_draw = false) {
     std::vector<std::uint32_t> words;
+    const float vp_half_width = split_thin_draw ? Width / 4.0f : Width / 2.0f;
     const std::pair<std::uint32_t, std::uint32_t> context[]{
         {0x2d5, 0x2000},
         {0x1b3, 0x2}, {0x1b4, 0x2}, {0x1b6, 0}, {0x207, 0}, {0x200, 0x72}, {0x203, 0},
@@ -95,7 +97,7 @@ std::vector<std::uint32_t> drawWords(Bounds bounds, bool mixed) {
         {0x81, 0x80000000}, {0x82, (Height << 16u) | Width},
         {0x90, 0x80000000}, {0x91, (Height << 16u) | Width},
         {0x94, 0x80000000}, {0x95, (Height << 16u) | Width},
-        {0x10f, bits(Width / 2.0f)}, {0x110, bits(Width / 2.0f)},
+        {0x10f, bits(vp_half_width)}, {0x110, bits(vp_half_width)},
         {0x111, bits(-(Height / 2.0f))}, {0x112, bits(Height / 2.0f)},
         {0x113, bits(0.5f)}, {0x114, bits(0.25f)},
         {0xb4, 0}, {0xb5, bits(1.0f)},
@@ -127,6 +129,10 @@ std::vector<std::uint32_t> drawWords(Bounds bounds, bool mixed) {
     for (const auto& [offset, value] : shader) append(words, 0x76, {offset, value});
     for (std::uint32_t i = 0; i < user.size(); ++i) append(words, 0x76, {0x00c + i, user[i]});
     append(words, 0x2d, {3, 2});
+    if (split_thin_draw) {
+        append(words, 0x69, {0x110, bits(3.0f * Width / 4.0f)});
+        append(words, 0x2d, {3, 2});
+    }
     return words;
 }
 
@@ -163,10 +169,10 @@ void writeShader(std::span<std::byte> memory, std::uint64_t address, std::uint64
     write(memory, code, words);
 }
 
-void makeCapture(const std::filesystem::path& path, Bounds bounds, bool mixed) {
+void makeCapture(const std::filesystem::path& path, Bounds bounds, bool mixed, bool split_thin_draw = false) {
     using AgcDriver::FrameCallKind;
     auto memory = std::vector<std::byte>(GuestBytes);
-    const auto commands = drawWords(bounds, mixed);
+    const auto commands = drawWords(bounds, mixed, split_thin_draw);
     writeShader(memory, VertexHeader, VertexCode, 2, VertexWords);
     writeShader(memory, PixelHeader, PixelCode, 1, mixed ? MixedPixelWords : PixelWords);
     write(memory, Commands, std::span(commands));
@@ -253,6 +259,14 @@ void setVariable(const char* name, const char* value) {
 #endif
 }
 
+void unsetVariable(const char* name) {
+#if defined(_WIN32)
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
 struct Replay {
     bool completed = false;
     std::string log;
@@ -260,7 +274,7 @@ struct Replay {
 };
 
 Replay replay(const std::filesystem::path& tool, const std::filesystem::path& root, const char* scenario,
-              const char* phase, Bounds bounds, bool wait_manifest, bool mixed = false) {
+              const char* phase, Bounds bounds, bool wait_manifest, bool mixed = false, bool split_thin_draw = false) {
     const auto directory = root / scenario;
     const auto run = directory / phase;
     std::filesystem::create_directories(directory / "app0" / "sce_sys");
@@ -270,7 +284,7 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
         param << "{\"titleId\":\"GGFX00001\",\"appVersion\":\"01.00\"}\n";
         if (!param) throw std::runtime_error("could not write synthetic title metadata");
     }
-    makeCapture(run / "capture", bounds, mixed);
+    makeCapture(run / "capture", bounds, mixed, split_thin_draw);
     const auto log = run / "replay.log";
     const auto frames = run / "frames";
     const auto command = quote(tool) + " " + quote(run / "capture") + " --strict --no-synthesize --repeat 1 --cold-pipelines" +
@@ -278,12 +292,26 @@ Replay replay(const std::filesystem::path& tool, const std::filesystem::path& ro
                          " 2>&1";
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(directory);
+    std::optional<std::string> previous_pipeline;
+    if (split_thin_draw) {
+        if (const char* current = std::getenv("KYTY_GPU_PIPELINE"); current != nullptr) {
+            previous_pipeline = current;
+        }
+        setVariable("KYTY_GPU_PIPELINE", "1");
+    }
     std::fflush(nullptr);
 #ifdef _WIN32
     const int status = std::system(('"' + command + '"').c_str());
 #else
     const int status = std::system(command.c_str());
 #endif
+    if (split_thin_draw) {
+        if (previous_pipeline) {
+            setVariable("KYTY_GPU_PIPELINE", previous_pipeline->c_str());
+        } else {
+            unsetVariable("KYTY_GPU_PIPELINE");
+        }
+    }
     std::filesystem::current_path(previous);
     Replay result;
     result.log = readFile(log);
@@ -343,6 +371,13 @@ int main(int argc, char** argv) {
         require(first_draw != std::string::npos && served.log.find(BuildLine, first_draw) == std::string::npos &&
                     served.log.find(PipelineLine) == std::string::npos,
                 "the generic pipeline must draw without building a stage or a pipeline at the first draw", served);
+
+        const auto thin_draw = replay(tool, root, "bounds", "thin-draw", Bounds::Structured, true, false, true);
+        const auto draws_at = thin_draw.log.find("; draws: 2 (");
+        require(thin_draw.completed && thin_draw.frame == control.frame &&
+                    draws_at != std::string::npos &&
+                    thin_draw.log.find(", thin 1 (", draws_at) != std::string::npos,
+                "a served thin draw must match the full draw path output", thin_draw);
 
         const auto mixed_seed = replay(tool, root, "mixed", "seed", Bounds::ByCount, false, true);
         require(mixed_seed.completed, "the mixed-stage seed must draw", mixed_seed);
