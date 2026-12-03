@@ -53,6 +53,8 @@ struct KYTY_CAPABILITY("programs lock") ProgramSpinLock {
 	std::atomic_flag flag;
 };
 
+struct DeferredHeapRequest;
+
 enum class AheadRefusal : uint8_t {
 	None,
 	Read,
@@ -75,6 +77,7 @@ enum class StaleRead : uint8_t {
 	GpuWrite,
 	Strict,
 	AroundGpuWrite,
+	ImageHeap,
 	Count
 };
 
@@ -118,7 +121,8 @@ public:
 	[[nodiscard]] bool StillValid() const;
 	[[nodiscard]] bool HasDescriptorRefresh() const { return !m_refresh.empty(); }
 	void RefreshDescriptorWords(std::span<ShaderRecompiler::IR::ResourceSnapshot>          resources,
-	                            std::span<const ShaderRecompiler::IR::ResourcePlan* const> plans) const;
+	                            std::span<const ShaderRecompiler::IR::ResourcePlan* const> plans,
+	                            std::span<std::vector<DeferredHeapRequest>>                heap_requests = {}) const;
 #if defined(ANYPS5_KYTY)
 	void RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot> resources, bool gpu_copies = false,
 	                      const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr) const;
@@ -229,6 +233,14 @@ struct ProgramResolution {
 		stages          = 0;
 		refreshed_words = false;
 	}
+	[[nodiscard]] bool HasDeferredHeap() const noexcept {
+		for (uint32_t stage = 0; stage < stages; ++stage) {
+			for (const auto& request: heap_requests[stage]) {
+				if (request.offset != UINT32_MAX) return true;
+			}
+		}
+		return false;
+	}
 	[[nodiscard]] bool AcquireDeferredHeap(ShaderRecompiler::IR::ImageHeapSource& heap);
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] bool Revalidate(bool gpu_flat_loads = false,
@@ -237,7 +249,8 @@ struct ProgramResolution {
 			return false;
 		}
 		refreshed_words = reads.HasDescriptorRefresh();
-		reads.RefreshDescriptorWords(std::span(resources).first(stages), std::span(plans).first(stages));
+		reads.RefreshDescriptorWords(std::span(resources).first(stages), std::span(plans).first(stages),
+		                             std::span(heap_requests).first(stages));
 		reads.RefreshFlatLoads(std::span(resources).first(stages), gpu_flat_loads, program);
 		return true;
 	}
@@ -247,7 +260,8 @@ struct ProgramResolution {
 			return false;
 		}
 		refreshed_words = reads.HasDescriptorRefresh();
-		reads.RefreshDescriptorWords(std::span(resources).first(stages), std::span(plans).first(stages));
+		reads.RefreshDescriptorWords(std::span(resources).first(stages), std::span(plans).first(stages),
+		                             std::span(heap_requests).first(stages));
 		reads.RefreshFlatLoads(std::span(resources).first(stages), gpu_flat_loads);
 		return true;
 	}
@@ -258,16 +272,20 @@ class DeferredImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
 public:
 	static constexpr uint32_t Slots = UINT32_MAX;
 
-	explicit DeferredImageHeap(std::vector<DeferredHeapRequest>& requests): m_requests(requests) {}
+	explicit DeferredImageHeap(std::vector<DeferredHeapRequest>& requests, bool allow_tables = true)
+	    : m_requests(requests), m_allow_tables(allow_tables) {}
 
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request, ShaderRecompiler::IR::ImageHeapView& view) override;
 	bool AcquireList(const ShaderRecompiler::IR::ImageHeapList& list, ShaderRecompiler::IR::ImageHeapView& view) override;
 	bool NullSlots(ShaderRecompiler::IR::ImageHeapView& view) override;
+	[[nodiscard]] bool Refused() const noexcept { return m_refused; }
 
 private:
 	DeferredHeapRequest& Add(DeferredHeapRequest::Kind kind, ShaderRecompiler::IR::ImageHeapView& view);
 
 	std::vector<DeferredHeapRequest>& m_requests;
+	bool                              m_allow_tables = true;
+	bool                              m_refused      = false;
 };
 
 [[nodiscard]] bool PlaceDeferredHeap(const ShaderModule& module, const ShaderRecompiler::IR::ResourceSnapshot& resources,

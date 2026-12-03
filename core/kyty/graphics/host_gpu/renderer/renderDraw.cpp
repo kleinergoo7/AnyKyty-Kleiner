@@ -610,6 +610,12 @@ uint64_t Take(std::atomic<uint64_t>& counter) {
 void NoteAheadRefusal(bool dispatch, AheadRefusal refusal) {
 	Bump(g_ahead_resolve.refused[dispatch ? 1 : 0][static_cast<size_t>(refusal)]);
 }
+
+void NoteAheadUsed(const ProgramResolution& programs, bool dispatch) {
+	const size_t kind = dispatch ? 1 : 0;
+	Bump(g_execute_resolve.used[kind]);
+	if (programs.reads.ReadAroundGpuWrites()) Bump(g_execute_resolve.used_around[kind]);
+}
 }
 
 void RenderExecutor::NoteAhead(bool dispatch, AheadNote note, uint64_t ns) noexcept {
@@ -620,6 +626,26 @@ void RenderExecutor::NoteAhead(bool dispatch, AheadNote note, uint64_t ns) noexc
 		Bump(g_ahead_resolve.table_skips);
 	}
 	Bump(g_ahead_resolve.ns[kind], ns);
+}
+
+RenderExecutor::ResolveCountersSnapshot RenderExecutor::ResolveCounters() noexcept {
+	ResolveCountersSnapshot snapshot;
+	for (size_t kind = 0; kind < 2; ++kind) {
+		snapshot.used[kind] = g_execute_resolve.used[kind].load(std::memory_order_relaxed);
+		snapshot.refused_image_heap[kind] =
+		    g_execute_resolve.refused[kind][static_cast<size_t>(StaleRead::ImageHeap)].load(std::memory_order_relaxed);
+		uint64_t here_sum   = 0;
+		for (size_t cause = 0; cause < ExecuteCauses; ++cause) {
+			here_sum += g_execute_resolve.here[kind][cause].load(std::memory_order_relaxed);
+		}
+		snapshot.here_total[kind]        = here_sum;
+		snapshot.here_revalidation[kind] =
+		    g_execute_resolve.here[kind][static_cast<size_t>(ExecuteCause::Revalidation)].load(std::memory_order_relaxed);
+		snapshot.here_ns[kind] = g_execute_resolve.here_ns[kind].load(std::memory_order_relaxed);
+		snapshot.ahead_image_heap_refused[kind] =
+		    g_ahead_resolve.refused[kind][static_cast<size_t>(AheadRefusal::ImageHeap)].load(std::memory_order_relaxed);
+	}
+	return snapshot;
 }
 
 void RenderExecutor::BeginAheadOperation(ResolvedDraw* resolved, AheadNote note) noexcept {
@@ -666,10 +692,7 @@ bool RenderExecutor::RevalidateAhead(ResolvedDraw& resolved, bool dispatch) {
 #endif
 	if (sampled) Bump(g_execute_resolve.revalidation_ns, (Common::SteadyNs() - begin) * RevalidationSampling);
 	const size_t kind = dispatch ? 1 : 0;
-	if (valid) {
-		Bump(g_execute_resolve.used[kind]);
-		if (resolved.programs.reads.ReadAroundGpuWrites()) Bump(g_execute_resolve.used_around[kind]);
-	} else {
+	if (!valid) {
 		Bump(g_execute_resolve.refused[kind][static_cast<size_t>(resolved.programs.reads.Stale())]);
 	}
 	return valid;
@@ -711,11 +734,11 @@ void RenderExecutor::LogResolveSummary() {
 		return fmt::format(
 		    "ahead used {} (read around GPU writes {}), dropped for the table path {}, dropped unused {}, refused by "
 		    "revalidation {} (shape {}, failed {}, zero test {}, CPU write {}, GPU write {}, strict read {}, GPU write since "
-		    "the read around it {}); resolved by execute {} (table hint skip {}, revalidation {}, not prepared {}, again in "
+		    "the read around it {}, image heap {}); resolved by execute {} (table hint skip {}, revalidation {}, not prepared {}, again in "
 		    "the operation {}, other {}){}",
 		    Take(g_execute_resolve.used[kind]), Take(g_execute_resolve.used_around[kind]),
 		    Take(g_execute_resolve.table[kind]), Take(g_execute_resolve.unused[kind]), refused_total, refused[0],
-		    refused[1], refused[2], refused[3], refused[4], refused[5], refused[6], here_total, here[0], here[1], here[2],
+		    refused[1], refused[2], refused[3], refused[4], refused[5], refused[6], refused[7], here_total, here[0], here[1], here[2],
 		    here[3], here[4],
 		    kind == 0 ? fmt::format(", table path with nothing prepared {}", Take(g_execute_resolve.table_bare))
 		              : std::string {});
@@ -979,6 +1002,7 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 		m_execute_cause = ExecuteCause::Revalidation;
 	} else if (RevalidateAhead(*resolved, false)) {
 		shaders_resolved = true;
+		if (!resolved->programs.HasDeferredHeap()) NoteAheadUsed(resolved->programs, false);
 	} else {
 		m_execute_cause = ExecuteCause::Revalidation;
 	}
@@ -990,7 +1014,7 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 #endif
 	m_draw_resource_key =
 	    shaders_resolved && !resolved->programs.refreshed_words ? resolved->resource_key : 0;
-	m_resolved_programs = shaders_resolved ? &resolved->programs : nullptr;
+	m_resolved_programs = shaders_resolved && resolved->programs.HasDeferredHeap() ? &resolved->programs : nullptr;
 	if (shaders_resolved) {
 		m_resolved_reads = &resolved->programs.reads;
 		return resolved->storage.state;
@@ -1860,6 +1884,12 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 		m_execute_cause = ExecuteCause::Revalidation;
 		return false;
 	}
+	if (!resolved->programs.AcquireDeferredHeap(m_context.GetImageHeap())) {
+		Bump(g_execute_resolve.refused[1][static_cast<size_t>(StaleRead::ImageHeap)]);
+		m_execute_cause = ExecuteCause::Revalidation;
+		return false;
+	}
+	NoteAheadUsed(resolved->programs, true);
 #if defined(ANYPS5_KYTY)
 	if (const auto words = resolved->programs.reads.DeferredWords(); words != 0) {
 		NoteFlatDefer(words, resolved->programs.reads.DeferredGpuWords());
@@ -1920,20 +1950,24 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	if (prefer_generic) PipelineCache::NoteGenericServe(GenericServe::Served);
 #endif
 	auto* const resolved_programs = std::exchange(m_resolved_programs, nullptr);
-	if (shaders_resolved && resolved_programs != nullptr &&
-	    !resolved_programs->AcquireDeferredHeap(m_context.GetImageHeap())) {
-		const auto topology = state.topology;
-		const auto restart  = state.primitive_restart_enable;
-		const auto offsets  = state.indirect_offsets;
-		const bool indirect = state.indirect_draw;
-		ResetDrawRenderState(state, state.VertexStages().size() == 3);
-		state.topology                 = topology;
-		state.primitive_restart_enable = restart;
-		state.indirect_offsets         = offsets;
-		state.indirect_draw            = indirect;
-		m_draw_resource_key            = 0;
-		m_execute_cause                = ExecuteCause::Revalidation;
-		shaders_resolved               = false;
+	if (shaders_resolved && resolved_programs != nullptr) {
+		if (resolved_programs->AcquireDeferredHeap(m_context.GetImageHeap())) {
+			NoteAheadUsed(*resolved_programs, false);
+		} else {
+			Bump(g_execute_resolve.refused[0][static_cast<size_t>(StaleRead::ImageHeap)]);
+			const auto topology = state.topology;
+			const auto restart  = state.primitive_restart_enable;
+			const auto offsets  = state.indirect_offsets;
+			const bool indirect = state.indirect_draw;
+			ResetDrawRenderState(state, state.VertexStages().size() == 3);
+			state.topology                 = topology;
+			state.primitive_restart_enable = restart;
+			state.indirect_offsets         = offsets;
+			state.indirect_draw            = indirect;
+			m_draw_resource_key            = 0;
+			m_execute_cause                = ExecuteCause::Revalidation;
+			shaders_resolved               = false;
+		}
 	}
 	if (!shaders_resolved) {
 		const auto begin = Common::SteadyNs();
