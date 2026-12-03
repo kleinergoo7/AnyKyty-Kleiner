@@ -2477,17 +2477,28 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands,
 	const auto address = reinterpret_cast<uint64_t>(commands.data());
 	const auto size = commands.size_bytes();
 	auto sequence = std::exchange(m_fetch_sync_sequence, 0);
-	if (sequence != 0 && GuestRange {address, size}.Valid() &&
-	    (m_pipeline->m_executed.Load() < sequence || GetScheduler().HasPendingGuestOperations(address, size) ||
-	     LibKernel::Memory::MayFaultOnGpuRead(address, size) || m_renderer.GetTextureCache().IsRegionGpuModified(address, size))) {
-		sequence = EmitCallback([this, address, size] {
-			CompletePendingGuestWrites(GetScheduler(), address, size);
-			auto& buffers = m_renderer.GetBufferCache();
-			if (buffers.MayBeGpuModified(address, size) && buffers.IsRegionGpuModified(address, size)) {
-				buffers.ReadMemory(address, size);
-			}
-			m_renderer.GetTextureCache().FlushLazyReadback(address, size);
-		});
+	if (sequence != 0 && GuestRange {address, size}.Valid()) {
+		auto& buffers = m_renderer.GetBufferCache();
+		const bool command_processor = GuestGpu::IsCommandProcessorThread();
+		const bool buffer_readback = LibKernel::Memory::MayFaultOnGpuRead(address, size) ||
+		    (command_processor && buffers.MayBeGpuModified(address, size) && buffers.IsRegionGpuModified(address, size));
+		const bool needs_executor = m_pipeline->m_executed.Load() < sequence ||
+		    GetScheduler().HasPendingGuestOperations(address, size) || m_renderer.GetTextureCache().IsRegionGpuModified(address, size);
+		const bool can_readback_here = command_processor && buffer_readback && !needs_executor &&
+		    m_pipeline->OrderedSequence(Common::AlignDown(address, TRACKER_PAGE_SIZE),
+		                                Common::AlignUp(address + size, TRACKER_PAGE_SIZE)) <= m_pipeline->m_executed.Load();
+		if (can_readback_here) {
+			buffers.ReadMemory(address, size);
+		} else if (needs_executor || buffer_readback) {
+			sequence = EmitCallback([this, address, size] {
+				CompletePendingGuestWrites(GetScheduler(), address, size);
+				auto& cache = m_renderer.GetBufferCache();
+				if (cache.MayBeGpuModified(address, size) && cache.IsRegionGpuModified(address, size)) {
+					cache.ReadMemory(address, size);
+				}
+				m_renderer.GetTextureCache().FlushLazyReadback(address, size);
+			});
+		}
 	}
 	g_current_execution->m_next_buffer = {.commands = commands, .fetch_sequence = sequence, .indirect = true, .dump = dump};
 	g_current_execution->m_chain = chain;

@@ -5,7 +5,9 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "kernel/memory.h"
 
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -20,6 +22,7 @@ public:
 	    : m_shadow(shadow), m_renderer(renderer), m_sink(sink) {}
 
 	void Walk(std::span<const uint32_t> commands, uint32_t depth) {
+		std::vector<uint32_t> chained;
 		for (size_t position = 0; position < commands.size() && Running();) {
 			const uint32_t header = commands[position];
 			if (header == 0x80000000u || Pm4::PacketSizeDw(header) == 1u) {
@@ -53,9 +56,9 @@ public:
 			}
 			if (body.size() == 13) {
 				if ((body[0] & 0x3u) == 2u && depth < MaxDepth) {
-					Walk(Buffer(body.subspan(10)), depth + 1);
+					WalkIndirect(body.subspan(10), depth + 1);
 				}
-				commands = Buffer(body.subspan(7));
+				commands = Buffer(body.subspan(7), chained);
 				position = 0;
 				continue;
 			}
@@ -64,10 +67,10 @@ public:
 				return;
 			}
 			if ((body[2] & (1u << 20u)) != 0) {
-				commands = Buffer(body);
+				commands = Buffer(body, chained);
 				position = 0;
 			} else if (depth < MaxDepth) {
-				Walk(Buffer(body), depth + 1);
+				WalkIndirect(body, depth + 1);
 			}
 		}
 	}
@@ -80,15 +83,34 @@ public:
 private:
 	[[nodiscard]] bool Running() const { return m_result.end == SubmitScanEnd::Complete; }
 
-	[[nodiscard]] std::span<const uint32_t> Buffer(std::span<const uint32_t> body) {
+	void WalkIndirect(std::span<const uint32_t> body, uint32_t depth) {
+		std::vector<uint32_t> words;
+		Walk(Buffer(body, words), depth);
+	}
+
+	[[nodiscard]] std::span<const uint32_t> Buffer(std::span<const uint32_t> body, std::vector<uint32_t>& words) {
 		const uint64_t address = (body[0] & ~0x3u) | (static_cast<uint64_t>(body[1]) << 32u);
 		const uint32_t dwords  = body[2] & 0xfffffu;
 		if (address == 0 || dwords == 0) return {};
-		if (!m_renderer.IsMapped(address, uint64_t {dwords} * 4u)) {
+		if (dwords > m_budget) {
+			Stop(SubmitScanEnd::Budget);
+			return {};
+		}
+		const uint64_t bytes = uint64_t {dwords} * sizeof(uint32_t);
+		const auto cpu_visible = [&] {
+			return !LibKernel::Memory::MayFaultOnGpuRead(address, bytes) &&
+			       !LibKernel::Memory::TextureGpuModified(address, bytes);
+		};
+		if (!m_renderer.IsMapped(address, bytes) || !cpu_visible()) {
 			Stop(SubmitScanEnd::Unreadable);
 			return {};
 		}
-		return {reinterpret_cast<const uint32_t*>(address), dwords};
+		words.resize(dwords);
+		if (!LibKernel::Memory::TryReadBacking(address, words.data(), bytes) || !cpu_visible()) {
+			Stop(SubmitScanEnd::Unreadable);
+			return {};
+		}
+		return words;
 	}
 
 	[[nodiscard]] bool IndirectRegistersReadable(std::span<const uint32_t> body) const {

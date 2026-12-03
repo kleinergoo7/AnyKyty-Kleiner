@@ -156,6 +156,7 @@ void StageIndirectBufferWithDma(RenderContext& renderer, uint64_t ib_src, uint64
 	}
 	gpu.Submit(prep);
 	gpu.WaitForIdle();
+	gpu.SendCommandSync([&] { renderer.GetCommandScheduler().Finish(); });
 	Require(renderer.GetBufferCache().IsRegionGpuModified(ib_dst, bytes),
 	        "staged IB page is not GPU-modified");
 }
@@ -274,7 +275,7 @@ void TestOverlappingPendingDmaStillSynchronizes(RenderContext& renderer, uint64_
 	        "overlapping pending DMA readback returned stale IB bytes");
 }
 
-void TestGuestFaultReadAheadRetainsRange(RenderContext& renderer, uint64_t base_addr) {
+void TestCommandProcessorFaultDoesNotReadAhead(RenderContext& renderer, uint64_t base_addr) {
 	auto&      gpu         = renderer.GetGpu();
 	auto&      buffers     = renderer.GetBufferCache();
 	const auto ib_src      = base_addr + 0x0500;
@@ -315,16 +316,14 @@ void TestGuestFaultReadAheadRetainsRange(RenderContext& renderer, uint64_t base_
 	AppendWaitRegMem64Equal(cmd, probe_lbl, 1ull);
 	gpu.Submit(cmd);
 
-	const bool bypassed_while_gated = WaitForBlockedAddress(gpu, probe_lbl, 150);
+	const bool reached_while_gated = WaitForBlockedAddress(gpu, probe_lbl, 1500);
 	gate_open.store(true, std::memory_order_release);
-	const bool reached_after_release = WaitForBlockedAddress(gpu, probe_lbl, 5000);
 	WriteGuestU64(probe_lbl, 1ull);
 	gpu.WaitForIdle();
 
 	buffers.ReadMemory(adj_page, 64u, false, false);
 
-	Require(!bypassed_while_gated, "guest-fault read-ahead dropped its ReadAheadLimit dependency");
-	Require(reached_after_release, "guest-fault read-ahead did not complete after release");
+	Require(reached_while_gated, "command processor fault stalled behind an unrelated adjacent DMA write");
 	Require(ReadGuestU32(result_addr) == 0xFA017E77u, "guest-fault IB result mismatch");
 	Require(ReadGuestU32(adj_page) == 0xFA017AD7u, "guest-fault adjacent DMA write mismatch");
 }
@@ -750,7 +749,7 @@ void RunRegressionTests(GraphicContext& graphics) {
 
 	TestAdjacentPendingDmaDoesNotDelayNonFaultRead(renderer, base_addr);
 	TestOverlappingPendingDmaStillSynchronizes(renderer, base_addr);
-	TestGuestFaultReadAheadRetainsRange(renderer, base_addr);
+	TestCommandProcessorFaultDoesNotReadAhead(renderer, base_addr);
 	TestCrossPageBoundaryRead(renderer, base_addr);
 	TestCrossQueueOverlappingProducerSynchronizes(renderer, base_addr);
 	TestRemapAndPartialPageOverlap(renderer, base_addr);
@@ -764,7 +763,7 @@ extern "C" int RunKytyExactNonFaultReadbackTest(bool bench) {
 		Config::Initialize();
 		Config::Load(Config::ConfigOptions {});
 		KytyShimTests::TestVulkanDevice gpu;
-		if (const auto* unavailable = gpu.Initialize()) {
+		if (const auto* unavailable = gpu.Initialize(false, true)) {
 			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
 			std::fprintf(stderr, "kyty_shim_exact_nonfault_readback: %s, no usable Vulkan device (%s)\n",
 			             required ? "FAILED" : "skipped", unavailable);
