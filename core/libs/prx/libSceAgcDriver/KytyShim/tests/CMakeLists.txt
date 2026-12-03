@@ -1255,6 +1255,9 @@ target_link_libraries(kyty_shim_mirror_shadow_tests PRIVATE Kyty::gpu libkernel 
 add_test(NAME kyty_shim_mirror_shadow COMMAND kyty_shim_mirror_shadow_tests)
 set_tests_properties(kyty_shim_mirror_shadow PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_mirror_shadow_split_buffers COMMAND kyty_shim_mirror_shadow_tests split-buffers)
+set_tests_properties(kyty_shim_mirror_shadow_split_buffers PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_mirror_shadow_default_sizes COMMAND kyty_shim_mirror_shadow_tests default-sizes)
 set_tests_properties(kyty_shim_mirror_shadow_default_sizes PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
