@@ -26,7 +26,7 @@ SCAN = Path(__file__).with_name("public-scan.sh")
 MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 FIX_MARKER = f"<!-- {MARKER}-suggested-fix -->"
 SHA = re.compile(r"[0-9a-f]{40}")
-CONTEXT_BYTES = 1_600_000
+CONTEXT_BYTES = 600_000
 BLOB_BYTES = 512_000
 MAX_FILES = 100
 TOOL_TURNS = 4
@@ -628,7 +628,7 @@ def pull_context(files, pull, sources):
         name = file["filename"]
         anchors[name], patch_complete = diff_anchors(file)
         previous = file.get("previous_filename", name)
-        row = {"path": name, "status": file["status"], "base_path": previous}
+        row = {"path": name, "status": file["status"], "base_path": previous, "changes": file.get("changes", 0)}
         if file.get("patch") and len(file["patch"].encode()) <= remaining:
             row["patch"] = file["patch"]
             remaining -= len(row["patch"].encode())
@@ -637,24 +637,25 @@ def pull_context(files, pull, sources):
         complete &= patch_complete
         diff.append(row)
     for row in diff:
-        for revision, absent, real_path in (
-            ("head", row["status"] == "removed", row["path"]),
-            ("base", row["status"] == "added", row["base_path"]),
-        ):
-            if absent:
-                row[revision] = {"status": "absent"}
-                continue
-            entry = (sources.trees[revision] or {}).get(real_path)
-            content = sources.blob(revision, real_path) if entry and entry[1] <= remaining else None
+        row["base"] = {"status": "absent"} if row["status"] == "added" else {
+            "status": "not included; the patch shows the base lines it changes, read_file with revision base for more"
+        }
+        if row["status"] == "removed":
+            row["head"] = {"status": "absent"}
+        else:
+            entry = (sources.trees["head"] or {}).get(row["path"])
+            content = sources.blob("head", row["path"]) if entry and entry[1] <= remaining else None
             size = len(json.dumps(content, ensure_ascii=False).encode()) if content is not None else 0
             if content is None or size > remaining:
-                row[revision] = {"status": "unavailable in initial context; use read_file"}
+                row["head"] = {"status": "unavailable in initial context; use read_file"}
                 complete = False
             else:
-                row[revision] = {"text": content}
+                row["head"] = {"text": content}
                 remaining -= size
         if "patch" not in row:
-            complete &= row["base"].get("text", "") == row["head"].get("text", "")
+            complete &= row.pop("changes") == 0
+        else:
+            row.pop("changes")
     return diff, anchors, complete
 
 
