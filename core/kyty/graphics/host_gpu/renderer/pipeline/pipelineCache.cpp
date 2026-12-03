@@ -36,6 +36,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
+#include "graphics/host_gpu/renderer/urgentWait.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineChainThreads.h"
@@ -3534,7 +3535,7 @@ bool PipelineCache::WaitForCompile(const ProgramKey& key) {
 	const auto copy = key;
 	for (;;) {
 		UnlockPrograms();
-		GuestGpu::RunUrgentCommandsWhileWaiting();
+		RunUrgentCommandsWhileWaiting();
 		std::this_thread::yield();
 		LockPrograms();
 		const auto active = m_in_flight.find(copy);
