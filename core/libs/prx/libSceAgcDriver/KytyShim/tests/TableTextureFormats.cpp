@@ -325,6 +325,63 @@ void CheckHeldExtents(Fixture& fixture, const IR::ImageResource& root) {
 	}
 }
 
+void CheckNonAttachmentViewUsage(Fixture& fixture, const IR::ImageResource& color) {
+	const auto at = fixture.Region();
+	const Texture rgba {.address = at, .format = Prospero::BufferFormat::k8_8_8_8UNorm, .max_mip = 0};
+	const auto    base_binding = fixture.Resolve(Path::Exact, color, rgba);
+	Check(static_cast<bool>(base_binding.image_id), "RGBA8 base image binds for aliased view test");
+	if (base_binding.image_id) {
+		auto&      textures = fixture.renderer.GetTextureCache();
+		auto&      image    = textures.GetImage(base_binding.image_id);
+		const bool has_color_usage =
+		    static_cast<bool>(image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment);
+		Check(has_color_usage, "RGBA8 base image includes color attachment usage");
+		const Texture rgb9e5 {.address = at, .format = Prospero::BufferFormat::k9_9_9_5Float, .max_mip = 0};
+		const auto    alias_binding = fixture.Resolve(Path::Exact, color, rgb9e5);
+		Check(alias_binding.image_id == base_binding.image_id,
+		      "E5B9G9R9 view reuses the RGBA8 backing image");
+		Check(alias_binding.desc.view_info.format == vk::Format::eE5B9G9R9UfloatPack32,
+		      "E5B9G9R9 alias preserves the requested view format");
+		const auto rgb9e5_features =
+		    fixture.graphics.GetFormatProperties(vk::Format::eE5B9G9R9UfloatPack32).optimalTilingFeatures;
+		const auto rgb9e5_usage = ImageViewOps::NonStorageViewUsage(image.backing.usage, rgb9e5_features);
+		if (!(rgb9e5_features & vk::FormatFeatureFlagBits::eColorAttachment)) {
+			Check(!(rgb9e5_usage & vk::ImageUsageFlagBits::eColorAttachment),
+			      "NonStorageViewUsage clears color attachment usage for E5B9G9R9");
+		}
+		Check(static_cast<bool>(rgb9e5_usage & vk::ImageUsageFlagBits::eSampled),
+		      "NonStorageViewUsage keeps sampled usage for E5B9G9R9");
+		Check(!(rgb9e5_usage & vk::ImageUsageFlagBits::eStorage),
+		      "NonStorageViewUsage strips storage usage from non-storage views");
+		Check(static_cast<bool>(image.FindView(alias_binding.desc.view_info)),
+		      "E5B9G9R9 view creates cleanly over a color-attachment RGBA8 image");
+	}
+
+	Check(ImageViewOps::NonStorageViewUsage(
+	          vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eDepthStencilAttachment |
+	              vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT,
+	          vk::FormatFeatureFlagBits::eSampledImage) == vk::ImageUsageFlagBits::eSampled,
+	      "NonStorageViewUsage strips feedback loop usage when no attachment usage remains");
+
+	const auto at2 = fixture.Region();
+	const Texture r8_unorm {.address = at2, .format = Prospero::BufferFormat::k8UNorm, .max_mip = 0};
+	const auto    r8_base = fixture.Resolve(Path::Exact, color, r8_unorm);
+	Check(static_cast<bool>(r8_base.image_id), "R8Unorm base image binds for sRGB view test");
+	const auto r8_srgb_features = fixture.graphics.GetFormatProperties(vk::Format::eR8Srgb).optimalTilingFeatures;
+	if (r8_base.image_id && (r8_srgb_features & vk::FormatFeatureFlagBits::eSampledImage)) {
+		auto& image = fixture.renderer.GetTextureCache().GetImage(r8_base.image_id);
+		if (!(r8_srgb_features & vk::FormatFeatureFlagBits::eColorAttachment)) {
+			Check(!(ImageViewOps::NonStorageViewUsage(image.backing.usage, r8_srgb_features) &
+			        vk::ImageUsageFlagBits::eColorAttachment),
+			      "NonStorageViewUsage clears color attachment usage for R8Srgb");
+		}
+		auto srgb_view   = r8_base.desc.view_info;
+		srgb_view.format = vk::Format::eR8Srgb;
+		Check(static_cast<bool>(image.FindView(srgb_view)),
+		      "R8Srgb view creates cleanly over a color-attachment R8Unorm image");
+	}
+}
+
 int Replay() {
 	Common::InitializeThreads();
 	Config::Initialize();
@@ -452,6 +509,7 @@ int Replay() {
 		Fixture fixture(gpu.graphics, base, bytes - (base - mapped));
 		for (const auto& scenario: scenarios) Run(fixture, scenario);
 		CheckHeldExtents(fixture, color);
+		CheckNonAttachmentViewUsage(fixture, color);
 		for (const auto path: {Path::HeapTable, Path::PipelineTable}) {
 			const Texture deeper {.address = fixture.Region(),
 			                      .format  = Prospero::BufferFormat::k32Float,

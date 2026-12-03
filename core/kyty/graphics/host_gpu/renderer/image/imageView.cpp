@@ -263,6 +263,29 @@ bool FormatsCompatible(vk::Format base, vk::Format view) noexcept {
 	return view_class != None && (base_class & view_class) == view_class;
 }
 
+vk::ImageUsageFlags NonStorageViewUsage(vk::ImageUsageFlags image_usage, vk::FormatFeatureFlags features) noexcept {
+	auto usage = image_usage & ~vk::ImageUsageFlagBits::eStorage;
+	if (!(features & vk::FormatFeatureFlagBits::eSampledImage)) {
+		usage &= ~vk::ImageUsageFlagBits::eSampled;
+	}
+	if (!(features & vk::FormatFeatureFlagBits::eColorAttachment)) {
+		usage &= ~vk::ImageUsageFlagBits::eColorAttachment;
+	}
+	if (!(features & vk::FormatFeatureFlagBits::eDepthStencilAttachment)) {
+		usage &= ~vk::ImageUsageFlagBits::eDepthStencilAttachment;
+	}
+	if (!(features & vk::FormatFeatureFlagBits::eTransferSrc)) {
+		usage &= ~vk::ImageUsageFlagBits::eTransferSrc;
+	}
+	if (!(features & vk::FormatFeatureFlagBits::eTransferDst)) {
+		usage &= ~vk::ImageUsageFlagBits::eTransferDst;
+	}
+	if (!(usage & (vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eDepthStencilAttachment))) {
+		usage &= ~vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT;
+	}
+	return usage;
+}
+
 }
 
 vk::ImageView Image::FindView(const ImageViewInfo& view_info, std::source_location caller) {
@@ -316,11 +339,10 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info, std::source_locati
 	}
 
 	vk::ImageViewUsageCreateInfo usage {};
-	usage.usage = is_storage ? vk::ImageUsageFlagBits::eStorage
-	                         : image.usage & ~vk::ImageUsageFlagBits::eStorage;
-	if (normalized.format == vk::Format::eR8Srgb || normalized.format == vk::Format::eR8G8Srgb) {
-		usage.usage &= ~vk::ImageUsageFlagBits::eColorAttachment;
-	}
+	usage.usage = is_storage
+	                  ? vk::ImageUsageFlagBits::eStorage
+	                  : ImageViewOps::NonStorageViewUsage(
+	                        image.usage, m_graphics.GetFormatProperties(normalized.format).optimalTilingFeatures);
 	vk::ImageViewMinLodCreateInfoEXT min_lod {};
 	if (normalized.min_lod != 0) {
 		min_lod.minLod = static_cast<float>(normalized.base_level) +

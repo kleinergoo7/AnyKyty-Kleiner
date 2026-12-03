@@ -12,6 +12,8 @@ namespace ImageViewOps {
 
 [[nodiscard]] vk::ImageAspectFlags DepthAspectMask(vk::Format format);
 [[nodiscard]] bool                 FormatsCompatible(vk::Format base, vk::Format view) noexcept;
+[[nodiscard]] vk::ImageUsageFlags  NonStorageViewUsage(vk::ImageUsageFlags  image_usage,
+                                                       vk::FormatFeatureFlags features) noexcept;
 
 [[nodiscard]] inline bool IsFormatDepthCompatible(vk::Format format) noexcept {
 	switch (format) {
