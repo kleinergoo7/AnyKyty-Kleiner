@@ -122,7 +122,7 @@ void MasterSemaphore::WriteSubmissions(std::FILE* file, size_t count) {
 	std::fprintf(file, "compute shaders noted by tick, last first:");
 	const auto work_next = m_work_next.load(std::memory_order_relaxed);
 	uint32_t   shown     = 0;
-	for (uint32_t i = 1; i <= m_work.size() && shown < 64; i++) {
+	for (uint32_t i = 1; i <= m_work.size(); i++) {
 		const auto& work = m_work[(work_next - i) % m_work.size()];
 		const auto  tick = work.tick.load(std::memory_order_relaxed);
 		if (tick == 0 || tick + 2 <= reached) continue;
