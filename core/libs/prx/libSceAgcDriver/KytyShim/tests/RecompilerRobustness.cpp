@@ -1225,6 +1225,104 @@ bool UniformImageQuery() {
 	return true;
 }
 
+bool QueuedUserRequeue() {
+	using namespace KytyFuzz::IR;
+	using Term = KytyFuzz::Recompiler::CFG::TerminatorKind;
+	const auto link = [](Block& from, Block& yes, Block* no = nullptr, Value condition = {}) {
+		from.terminator.kind        = no == nullptr ? Term::Branch : Term::ConditionalBranch;
+		from.terminator.true_block  = &yes;
+		from.terminator.false_block = no;
+		from.condition              = condition;
+		from.AddBranch(&yes);
+		if (no != nullptr) from.AddBranch(no);
+	};
+
+	{
+		Program program;
+		program.user_data_count = 1;
+		for (uint32_t id = 0; id < 4; ++id) {
+			auto& block = *program.block_storage.emplace_back(std::make_unique<Block>());
+			block.id = id;
+			program.blocks.push_back(&block);
+		}
+		auto& entry  = *program.blocks[0];
+		auto& header = *program.blocks[1];
+		auto& latch  = *program.blocks[2];
+		auto& exit   = *program.blocks[3];
+		const Value runtime(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(0u))}));
+		const Value loop_cond(&entry.AppendNewInst(ValueOpcode::INotEqual32, {runtime, Value(0u)}));
+		const auto  phi_flags = static_cast<uint64_t>(Type::U32);
+		auto& w_phi   = header.AppendNewInst(ValueOpcode::Phi, {}, phi_flags);
+		auto& phi_mid = header.AppendNewInst(ValueOpcode::Phi, {}, phi_flags);
+		auto& phi_a   = header.AppendNewInst(ValueOpcode::Phi, {}, phi_flags);
+		auto& shifted = header.AppendNewInst(ValueOpcode::ShiftLeftLogical32, {runtime, Value(&phi_a)});
+		auto& extracted = header.AppendNewInst(ValueOpcode::BitFieldUExtract,
+		                                       {Value(&shifted), Value(&w_phi), Value(4u)});
+		auto& w_next   = latch.AppendNewInst(ValueOpcode::IAdd32, {Value(&w_phi), Value(0u)});
+		auto& mid_next = latch.AppendNewInst(ValueOpcode::IAdd32, {Value(&phi_mid), Value(0u)});
+		link(entry, header);
+		link(header, latch);
+		link(latch, header, &exit, loop_cond);
+		w_phi.AddPhiOperand(&entry, Value(0u));
+		w_phi.AddPhiOperand(&latch, Value(&w_next));
+		phi_mid.AddPhiOperand(&entry, Value(8u));
+		phi_mid.AddPhiOperand(&latch, Value(&mid_next));
+		phi_a.AddPhiOperand(&entry, Value(8u));
+		phi_a.AddPhiOperand(&latch, Value(&phi_mid));
+		auto& output = exit.AppendNewInst(ValueOpcode::ReferenceU32, {Value(&extracted)});
+		ValidateProgram(program);
+		ConstantPropagationPass(program.blocks, 64);
+		RemoveIdentities(program);
+		ValidateProgram(program);
+		if (output.Arg(0) != Value(0u)) {
+			std::printf("queued-user-requeue: FAILED, extract did not fold to 0\n");
+			return false;
+		}
+	}
+
+	{
+		Program program;
+		program.user_data_count = 1;
+		for (uint32_t id = 0; id < 5; ++id) {
+			auto& block = *program.block_storage.emplace_back(std::make_unique<Block>());
+			block.id = id;
+			program.blocks.push_back(&block);
+		}
+		auto& entry  = *program.blocks[0];
+		auto& header = *program.blocks[1];
+		auto& inner  = *program.blocks[2];
+		auto& latch  = *program.blocks[3];
+		auto& exit   = *program.blocks[4];
+		const Value runtime(&entry.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(0u))}));
+		const Value loop_cond(&entry.AppendNewInst(ValueOpcode::INotEqual32, {runtime, Value(0u)}));
+		const auto  phi_flags = static_cast<uint64_t>(Type::U32);
+		auto& phi_outer = header.AppendNewInst(ValueOpcode::Phi, {}, phi_flags);
+		auto& phi_inner = inner.AppendNewInst(ValueOpcode::Phi, {}, phi_flags);
+		auto& zero      = inner.AppendNewInst(ValueOpcode::IAdd32, {Value(0u), Value(0u)});
+		auto& eq        = inner.AppendNewInst(ValueOpcode::IEqual32, {Value(&zero), Value(0u)});
+		auto& sel       = inner.AppendNewInst(ValueOpcode::SelectU32, {Value(&eq), Value(&phi_outer), runtime});
+		link(entry, header);
+		link(header, inner);
+		link(inner, inner, &latch, loop_cond);
+		link(latch, header, &exit, loop_cond);
+		phi_outer.AddPhiOperand(&entry, runtime);
+		phi_outer.AddPhiOperand(&latch, Value(&phi_inner));
+		phi_inner.AddPhiOperand(&header, Value(&phi_outer));
+		phi_inner.AddPhiOperand(&inner, Value(&sel));
+		auto& output = exit.AppendNewInst(ValueOpcode::ReferenceU32, {Value(&phi_inner)});
+		ValidateProgram(program);
+		ConstantPropagationPass(program.blocks, 64);
+		RemoveIdentities(program);
+		ValidateProgram(program);
+		if (output.Arg(0) != runtime) {
+			std::printf("queued-user-requeue: FAILED, two-phi cycle did not fold to runtime\n");
+			return false;
+		}
+	}
+
+	return true;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -1296,6 +1394,17 @@ int main(int argc, char** argv) {
 		}
 		std::printf("correlated-phi: ok\n");
 		return 0;
+	}
+	if (argc < 2 || std::string_view(argv[1]) == "queued-user-requeue") {
+		found = true;
+		Common::SoftExitScope soft;
+		try {
+			if (!QueuedUserRequeue()) return 1;
+		} catch (const std::exception& error) {
+			std::printf("queued-user-requeue: FAILED: %s\n", error.what());
+			return 1;
+		}
+		std::printf("queued-user-requeue: ok\n");
 	}
 	if (argc < 2 || std::string_view(argv[1]) == "min-lod-feature") {
 		found = true;
