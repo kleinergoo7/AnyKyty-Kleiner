@@ -928,6 +928,10 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (ctx.other_half == nullptr && state.lane_count == 1u && state.program.wave_size == 64u) {
 		lanes = Binary(state, spv::OpBitwiseOr, u32, lanes, word(1));
 	}
+	if ((kind == CFG::BranchCondition::SccZero || kind == CFG::BranchCondition::SccNonZero) && ctx.other_half == nullptr &&
+	    QuadLanes(state)) {
+		lanes = QuadLiveValue(state, u32, lanes);
+	}
 	return Binary(state, zero ? spv::OpIEqual : spv::OpINotEqual, TypeBool(state), lanes,
 	              ConstantU32(state, 0));
 }
@@ -1029,11 +1033,12 @@ static uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& ins
 	if (ctx.other_half != nullptr) {
 		value = Combine(state, ctx.HalfArg(inst, 0, 0), ctx.HalfArg(inst, 0, 1));
 	}
+	const bool quads  = ctx.other_half == nullptr && QuadLanes(state);
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(Reduce, TypeU32(state), result,
 	                          ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce,
 	                          value);
-	return result;
+	return quads ? QuadLiveValue(state, TypeU32(state), result) : result;
 }
 
 uint32_t EmitSubgroupUMinU32(ValueEmitContext& ctx, const IR::Inst& inst) {

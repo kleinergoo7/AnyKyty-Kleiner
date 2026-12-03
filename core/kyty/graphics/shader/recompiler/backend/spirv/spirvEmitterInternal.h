@@ -534,6 +534,7 @@ uint32_t ConstantU32(EmitterState& state, uint32_t value);
 
 uint32_t EmitSubgroupLocalInvocationId(EmitterState& state);
 bool     QuadLanes(const EmitterState& state);
+uint32_t QuadLiveValue(EmitterState& state, uint32_t type, uint32_t value);
 uint32_t QuadBallot(EmitterState& state, uint32_t predicate);
 uint32_t QuadShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_t lane);
 
