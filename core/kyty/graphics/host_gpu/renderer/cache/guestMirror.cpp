@@ -7,6 +7,7 @@
 #include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/threadSafety.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 
