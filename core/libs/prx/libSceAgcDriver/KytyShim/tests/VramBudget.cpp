@@ -434,7 +434,9 @@ const char* CheckVramBudget(GraphicContext& graphics, TextureCache& textures, Bu
 	const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start);
 	std::printf("memory sample including log write: %.1f us\n", elapsed.count());
 	graphics.DeleteImage(recycled_image);
-	graphics.TrimRecycledImages();
+	if (!graphics.TrimRecycledImages() || graphics.TrimRecycledImages()) {
+		return "trim did not report draining the recycled image pool";
+	}
 	if (texture_bytes() != baseline) return "trim left a dead image charge";
 	if (!graphics.CreateImage(recycle_info, recycled_image)) return "could not recreate image for GC";
 	graphics.DeleteImage(recycled_image);
@@ -687,6 +689,8 @@ PFN_vkAllocateMemory g_spill_test_allocate = nullptr;
 uint32_t g_spill_test_main_requests = 0;
 uint32_t g_spill_test_host_requests = 0;
 bool g_spill_test_reject = false;
+uint32_t g_spill_test_fail_main_until = 0;
+uint32_t g_spill_test_concurrent_trim_at = 0;
 GraphicContext* g_spill_test_recycled_fixture = nullptr;
 
 void VKAPI_CALL ReportTinyLocalBudget(VkPhysicalDevice physical, VkPhysicalDeviceMemoryProperties2* properties) {
@@ -706,6 +710,10 @@ void VKAPI_CALL ReportTinyLocalBudget(VkPhysicalDevice physical, VkPhysicalDevic
 VkResult VKAPI_CALL CountMainBuffer(VkDevice device, const VkBufferCreateInfo* info,
                                     const VkAllocationCallbacks* callbacks, VkBuffer* buffer) {
 	++g_spill_test_main_requests;
+	if (g_spill_test_concurrent_trim_at != 0 && g_spill_test_main_requests == g_spill_test_concurrent_trim_at &&
+	    g_spill_test_recycled_fixture != nullptr) {
+		(void)g_spill_test_recycled_fixture->TrimRecycledImages();
+	}
 	return g_spill_test_create(device, info, callbacks, buffer);
 }
 
@@ -718,6 +726,7 @@ VkResult VKAPI_CALL CountSpillBuffer(VkDevice device, const VkBufferCreateInfo* 
 VkResult VKAPI_CALL AllocateSpillTestMemory(VkDevice device, const VkMemoryAllocateInfo* info,
                                             const VkAllocationCallbacks* callbacks, VkDeviceMemory* memory) {
 	if (g_spill_test_reject ||
+	    (g_spill_test_fail_main_until != 0 && g_spill_test_main_requests <= g_spill_test_fail_main_until) ||
 	    (g_spill_test_recycled_fixture != nullptr && g_spill_test_recycled_fixture->RecycledImageCount() > 0)) {
 		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 	}
@@ -725,10 +734,12 @@ VkResult VKAPI_CALL AllocateSpillTestMemory(VkDevice device, const VkMemoryAlloc
 }
 
 const char* InitBudgetTestFixture(GraphicContext& graphics, GraphicContext& fixture, bool reject) {
-	g_spill_test_main_requests    = 0;
-	g_spill_test_host_requests    = 0;
-	g_spill_test_reject           = reject;
-	g_spill_test_recycled_fixture = nullptr;
+	g_spill_test_main_requests      = 0;
+	g_spill_test_host_requests      = 0;
+	g_spill_test_reject             = reject;
+	g_spill_test_fail_main_until    = 0;
+	g_spill_test_concurrent_trim_at = 0;
+	g_spill_test_recycled_fixture   = nullptr;
 	g_spill_test_properties       = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetPhysicalDeviceMemoryProperties2;
 	g_spill_test_create           = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer;
 	g_spill_test_allocate         = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory;
@@ -789,7 +800,7 @@ const char* CheckBufferBudgetPreflight(GraphicContext& graphics, CommandSchedule
 	return nullptr;
 }
 
-const char* CheckBufferTrimRetry(GraphicContext& graphics, CommandScheduler& scheduler) {
+const char* CheckBufferTrimRetry(GraphicContext& graphics, CommandScheduler& scheduler, bool concurrent_trim) {
 	GraphicContext fixture;
 	if (const auto* failure = InitBudgetTestFixture(graphics, fixture, false)) return failure;
 	const vk::ImageCreateInfo image_info {
@@ -808,31 +819,124 @@ const char* CheckBufferTrimRetry(GraphicContext& graphics, CommandScheduler& sch
 	const bool  recyclable = created && image.recyclable;
 	if (created) fixture.DeleteImage(image);
 	const char* failure = nullptr;
-	if (recyclable) {
-		if (fixture.RecycledImageCount() == 0) {
-			failure = "recyclable fixture image did not enter the recycle pool";
-		} else {
-			g_spill_test_main_requests    = 0;
-			g_spill_test_host_requests    = 0;
-			g_spill_test_recycled_fixture = &fixture;
-			bool refused = false;
-			bool local   = false;
-			try {
-				const Common::SoftExitScope soft;
-				const Buffer probe(fixture, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 64 * MiB);
-				local = probe.IsDeviceLocal();
-			} catch (const Common::SoftExitError&) {
-				refused = true;
-			}
-			g_spill_test_recycled_fixture = nullptr;
-			if (refused || fixture.RecycledImageCount() != 0 || local ||
-			    g_spill_test_main_requests != 1 || g_spill_test_host_requests != 3) {
-				failure = "post-trim buffer retry did not preserve local budget enforcement";
-			}
+	if (!recyclable) {
+		failure = "could not create a recyclable fixture image";
+	} else if (fixture.RecycledImageCount() == 0) {
+		failure = "recyclable fixture image did not enter the recycle pool";
+	} else {
+		g_spill_test_main_requests      = 0;
+		g_spill_test_host_requests      = 0;
+		g_spill_test_concurrent_trim_at = concurrent_trim ? 1 : 0;
+		g_spill_test_recycled_fixture   = &fixture;
+		bool refused = false;
+		bool local   = false;
+		try {
+			const Common::SoftExitScope soft;
+			const Buffer probe(fixture, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 64 * MiB);
+			local = probe.IsDeviceLocal();
+		} catch (const Common::SoftExitError&) {
+			refused = true;
+		}
+		g_spill_test_concurrent_trim_at = 0;
+		g_spill_test_recycled_fixture   = nullptr;
+		if (refused || fixture.RecycledImageCount() != 0 || local ||
+		    g_spill_test_main_requests != 1 || g_spill_test_host_requests != 3) {
+			failure = concurrent_trim
+			              ? "concurrent memory release did not trigger post-trim buffer retry"
+			              : "post-trim buffer retry did not preserve local budget enforcement";
 		}
 	}
 	(void)fixture.TrimRecycledImages();
 	vmaDestroyAllocator(fixture.spill_allocator);
+	vmaDestroyAllocator(fixture.allocator);
+	return failure;
+}
+
+const char* CheckBufferReleaseRetry(GraphicContext& graphics, CommandScheduler& scheduler) {
+	(void)graphics.TrimRecycledImages();
+	g_spill_test_main_requests      = 0;
+	g_spill_test_host_requests      = 0;
+	g_spill_test_reject             = false;
+	g_spill_test_fail_main_until    = 0;
+	g_spill_test_concurrent_trim_at = 0;
+	g_spill_test_recycled_fixture   = nullptr;
+	g_spill_test_create             = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateBuffer;
+	g_spill_test_allocate           = VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory;
+	VmaVulkanFunctions functions {};
+	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
+	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
+	functions.vkCreateBuffer        = &CountMainBuffer;
+	functions.vkAllocateMemory      = &AllocateSpillTestMemory;
+	GraphicContext fixture;
+	fixture.instance                          = graphics.instance;
+	fixture.physical_device                   = graphics.physical_device;
+	fixture.physical_device_properties        = graphics.physical_device_properties;
+	fixture.physical_device_memory_properties = graphics.physical_device_memory_properties;
+	fixture.device                            = graphics.device;
+	fixture.queue_family                      = graphics.queue_family;
+	VmaAllocatorCreateInfo create {};
+	create.instance                   = fixture.instance;
+	create.physicalDevice             = fixture.physical_device;
+	create.device                     = fixture.device;
+	create.pVulkanFunctions           = &functions;
+	create.vulkanApiVersion           = VULKAN_TARGET_API_VERSION;
+	create.flags                      = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+	create.preferredLargeHeapBlockSize = MiB;
+	if (vmaCreateAllocator(&create, &fixture.allocator) != VK_SUCCESS) return "could not create the release retry allocator";
+	const char* failure = nullptr;
+	g_spill_test_reject = true;
+	bool refused = false;
+	try {
+		const Common::SoftExitScope soft;
+		const Buffer probe(fixture, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 2 * MiB);
+		(void)probe.Size();
+	} catch (const Common::SoftExitError&) {
+		refused = true;
+	}
+	g_spill_test_reject = false;
+	if (!refused || g_spill_test_main_requests != 2) {
+		failure = "buffer allocation retried after an empty trim";
+	}
+	if (failure == nullptr) {
+		const vk::ImageCreateInfo image_info {
+		    .imageType     = vk::ImageType::e2D,
+		    .format        = vk::Format::eR8G8B8A8Unorm,
+		    .extent        = {64, 64, 1},
+		    .mipLevels     = 1,
+		    .arrayLayers   = 1,
+		    .samples       = vk::SampleCountFlagBits::e1,
+		    .tiling        = vk::ImageTiling::eOptimal,
+		    .usage         = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
+		    .sharingMode   = vk::SharingMode::eExclusive,
+		    .initialLayout = vk::ImageLayout::eUndefined};
+		VulkanImage image {};
+		const bool  created    = fixture.CreateImage(image_info, image);
+		const bool  recyclable = created && image.recyclable;
+		if (created) fixture.DeleteImage(image);
+		if (!recyclable || fixture.RecycledImageCount() == 0) {
+			failure = "could not stage a recycled image for concurrent release retry";
+		} else {
+			g_spill_test_main_requests      = 0;
+			g_spill_test_fail_main_until    = 2;
+			g_spill_test_concurrent_trim_at = 2;
+			g_spill_test_recycled_fixture   = &fixture;
+			refused = false;
+			try {
+				const Common::SoftExitScope soft;
+				const Buffer probe(fixture, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 2 * MiB);
+				(void)probe.Size();
+			} catch (const Common::SoftExitError&) {
+				refused = true;
+			}
+			g_spill_test_fail_main_until    = 0;
+			g_spill_test_concurrent_trim_at = 0;
+			g_spill_test_recycled_fixture   = nullptr;
+			if (refused || fixture.RecycledImageCount() != 0 || g_spill_test_main_requests != 3) {
+				failure = "buffer allocation skipped retry after a concurrent memory release";
+			}
+		}
+	}
+	(void)fixture.TrimRecycledImages();
 	vmaDestroyAllocator(fixture.allocator);
 	return failure;
 }
@@ -850,6 +954,9 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 	auto& scheduler = renderer.GetCommandScheduler();
 	auto& textures  = renderer.GetTextureCache();
 	if (const auto* failure = CheckBufferCharges(graphics, scheduler)) return failure;
+	if (address == 0) {
+		if (const auto* failure = CheckBufferReleaseRetry(graphics, scheduler)) return failure;
+	}
 	scheduler.Begin(producer.GetCtx(), producer.GetUcfg(), producer.GetShCtx());
 
 	if (address == 0) {
@@ -1047,9 +1154,11 @@ extern "C" int RunKytyBufferBudgetPreflightTest() {
 		}
 	}
 	(void)graphics.TrimRecycledImages();
-	if (const auto* failure = CheckBufferTrimRetry(graphics, renderer.GetCommandScheduler())) {
-		std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
-		return 1;
+	for (const bool concurrent_trim: {false, true}) {
+		if (const auto* failure = CheckBufferTrimRetry(graphics, renderer.GetCommandScheduler(), concurrent_trim)) {
+			std::fprintf(stderr, "%s: FAILED: %s\n", Name, failure);
+			return 1;
+		}
 	}
 	if (graphics.TrimRecycledImages()) {
 		std::fprintf(stderr, "%s: FAILED: TrimRecycledImages reported work with an empty pool\n", Name);

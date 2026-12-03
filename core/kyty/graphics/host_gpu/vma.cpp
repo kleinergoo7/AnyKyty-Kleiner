@@ -97,10 +97,8 @@ public:
 
 	bool Flush() {
 		std::unique_lock lock(m_mutex);
-		const bool       had_work = !m_items.empty() || m_busy || m_released;
+		const bool       drained = !m_items.empty() || m_busy;
 		m_idle.wait(lock, [this] { return m_items.empty() && !m_busy; });
-		const bool       drained = had_work || m_released;
-		m_released               = false;
 		return drained;
 	}
 
@@ -129,8 +127,7 @@ private:
 			}
 			batch.clear();
 			lock.lock();
-			m_released = true;
-			m_busy     = false;
+			m_busy = false;
 			m_idle.notify_all();
 		}
 	}
@@ -139,9 +136,8 @@ private:
 	std::condition_variable m_wake;
 	std::condition_variable m_idle;
 	std::vector<Item>       m_items;
-	bool                    m_busy     = false;
-	bool                    m_released = false;
-	bool                    m_stop     = false;
+	bool                    m_busy = false;
+	bool                    m_stop = false;
 	std::thread             m_thread;
 };
 
@@ -151,16 +147,19 @@ ImageGraveyard& Graveyard() {
 }
 
 bool DestroyRecycledImages(VmaAllocator allocator) {
-	const bool drained = Graveyard().Flush();
-	std::lock_guard lock(g_recycled_mutex);
-	const bool      freed = !g_recycled.empty();
-	for (auto& entry: g_recycled) {
-		vmaDestroyImage(allocator, entry.image, entry.allocation);
-		entry.charge.Release();
+	bool freed = false;
+	{
+		std::lock_guard lock(g_recycled_mutex);
+		freed = !g_recycled.empty();
+		for (auto& entry: g_recycled) {
+			vmaDestroyImage(allocator, entry.image, entry.allocation);
+			entry.charge.Release();
+		}
+		g_recycled.clear();
+		g_recycled_bytes = 0;
 	}
-	g_recycled.clear();
-	g_recycled_bytes = 0;
-	return drained || freed;
+	const bool drained = Graveyard().Flush();
+	return freed || drained;
 }
 
 void ReadHeapBudgets(const GraphicContext& graphics, std::array<VmaBudget, VK_MAX_MEMORY_HEAPS>& budgets) {

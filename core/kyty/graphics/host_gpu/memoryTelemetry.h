@@ -27,6 +27,7 @@ struct Totals {
 inline constinit std::array<std::array<Totals, 2>, Names.size()> totals {};
 inline constinit std::atomic<uint64_t> resident {}, imported {}, cpu_copies {}, pipeline_ram {}, parked_local {};
 inline constinit std::atomic<uint64_t> released_pipelines {}, released_reused {}, released_missed {}, released_pressure {};
+inline constinit std::atomic<uint64_t> allocation_releases {};
 
 struct Allocation {
 	uint64_t bytes = 0;
@@ -43,16 +44,22 @@ struct Allocation {
 	}
 	void Release() {
 		if (bytes == 0) return;
-		auto& total = totals[static_cast<size_t>(kind)][local];
-		total.bytes.fetch_sub(bytes, std::memory_order_relaxed);
-		total.count.fetch_sub(1, std::memory_order_relaxed);
-		bytes = 0;
+		Subtract();
+		allocation_releases.fetch_add(1, std::memory_order_release);
 	}
 	void Reclassify(Kind category) {
 		if (kind == category || bytes == 0) return;
 		const auto size = bytes;
-		Release();
+		Subtract();
 		Add(category, local, size);
+	}
+
+private:
+	void Subtract() {
+		auto& total = totals[static_cast<size_t>(kind)][local];
+		total.bytes.fetch_sub(bytes, std::memory_order_relaxed);
+		total.count.fetch_sub(1, std::memory_order_relaxed);
+		bytes = 0;
 	}
 };
 

@@ -181,6 +181,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		}
 		return spill_result;
 	};
+	const uint64_t release_epoch = MemoryTelemetry::allocation_releases.load(std::memory_order_acquire);
 	auto result = vk::Result::eErrorOutOfDeviceMemory;
 	if (spill_first) {
 		spill_attempted = true;
@@ -209,6 +210,7 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 				if (try_host_spill(&spill_buffer, &spill_allocation, &spill_result) ==
 				    vk::Result::eSuccess) {
 					vmaDestroyBuffer(graphics.allocator, native_buffer, m_allocation);
+					MemoryTelemetry::allocation_releases.fetch_add(1, std::memory_order_release);
 					native_buffer    = spill_buffer;
 					m_allocation     = spill_allocation;
 					allocation_result = spill_result;
@@ -257,8 +259,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		}
 	}
 	if ((result == vk::Result::eErrorOutOfDeviceMemory || result == vk::Result::eErrorOutOfHostMemory) &&
-	    graphics.TrimRecycledImages()) {
-		LOGF("Buffer allocation failed with %s: size=%" PRIu64 ", memory_usage=%u; trimmed recycled images and retrying\n",
+	    (graphics.TrimRecycledImages() ||
+	     MemoryTelemetry::allocation_releases.load(std::memory_order_acquire) != release_epoch)) {
+		LOGF("Buffer allocation failed with %s: size=%" PRIu64 ", memory_usage=%u; retrying after memory release\n",
 		     vk::to_string(result).c_str(), size, static_cast<unsigned>(usage));
 		const bool retry_spill_first =
 		    spill_attempted && graphics.spill_allocator != nullptr && local_types != 0 && fitting_local() == 0;
