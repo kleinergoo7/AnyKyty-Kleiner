@@ -347,13 +347,13 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 #endif
 	void* const memory_host = import.alias != nullptr ? import.alias : host;
 	const auto device = m_graphics.device;
-	const vk::ImportMemoryHostPointerInfoEXT imported {.handleType = ImportHandle, .pHostPointer = memory_host};
+	const vk::ImportMemoryHostPointerInfoEXT imported {.pNext = nullptr, .handleType = ImportHandle, .pHostPointer = memory_host};
 	const void* import_info = &imported;
 	uint32_t memory_type_bits = 0;
 	auto handle = ImportHandle;
 #ifdef __linux__
 	ExportedDmaBuf dma_buf {backing.populated ? LibKernel::Memory::ExportBackingDmaBuf(m_dma_buf_exporter, host, bytes) : -1};
-	const vk::ImportMemoryFdInfoKHR dma_import {.handleType = DmaBufHandle, .fd = dma_buf.fd};
+	const vk::ImportMemoryFdInfoKHR dma_import {.pNext = nullptr, .handleType = DmaBufHandle, .fd = dma_buf.fd};
 	if (dma_buf.fd >= 0) {
 		vk::MemoryFdPropertiesKHR properties {};
 		if (device.getMemoryFdPropertiesKHR(DmaBufHandle, dma_buf.fd, &properties) == vk::Result::eSuccess) {
