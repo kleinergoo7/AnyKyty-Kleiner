@@ -440,6 +440,25 @@ static void NoteBufferReach(const ShaderRecompiler::IR::CompiledShaderInfo& prog
 	                                        source.address));
 }
 
+static void TraceCommandMemoryBinding(uint64_t shader, size_t index, const PreparedBindings::BufferSource& source,
+                                      const std::optional<GuestRange>& reach, size_t proven, bool use_proven, bool compute) {
+	static std::mutex                                 mutex;
+	static std::unordered_map<uint64_t, uint64_t>     seen;
+	uint64_t                                          count = 0;
+	{
+		std::lock_guard lock(mutex);
+		const auto key = shader ^ (uint64_t {index} * 0x9e3779b97f4a7c15ull) ^ (source.address * 0xc2b2ae3d27d4eb4full) ^ source.size;
+		count = ++seen[key];
+	}
+	if (count != 1 && count != 100 && count != 10000) return;
+	std::fputs(fmt::format("[kyty-command-binding] shader={:#018x} resource={} compute={} addr={:#x} size={} reach_addr={:#x} "
+	                       "reach_size={} proven={} use_proven={} count={}\n",
+	                       shader, index, compute, source.address, source.size, reach ? reach->address : 0,
+	                       reach ? reach->size : 0, proven, use_proven, count)
+	               .c_str(),
+	           stderr);
+}
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
@@ -4871,6 +4890,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 			if (dispatch != nullptr) {
 				reach = BufferReachRange(program, i, snapshot, source, *dispatch);
 				if (reach && source.size >= BufferReachNotice) NoteBufferReach(program, i, source, *reach);
+			}
+			if (resource.written && BufferCache::ReadbackTraceEnabled() &&
+			    m_context.GetBufferCache().TouchesCommandMemory(source.address, source.size)) {
+				TraceCommandMemoryBinding(program.shader_hash, i, source, reach, resource.proven_writes.size(),
+				                          use_proven_writes, dispatch != nullptr);
 			}
 			prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
 			                                             use_proven_writes, reach);

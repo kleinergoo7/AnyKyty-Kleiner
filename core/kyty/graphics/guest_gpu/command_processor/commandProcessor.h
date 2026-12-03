@@ -77,6 +77,7 @@ private:
 	std::shared_ptr<WaitProbe> m_wait_probe;
 	std::chrono::steady_clock::time_point m_suspend_started {};
 	uint32_t m_current_opcode = 0;
+	uint8_t m_suspend_class = 0;
 	bool m_compare_counted = false;
 	struct RegisterRead {
 		std::array<uint32_t, 5> packet;
