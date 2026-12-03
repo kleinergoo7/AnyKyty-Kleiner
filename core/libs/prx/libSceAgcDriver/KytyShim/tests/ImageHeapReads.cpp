@@ -60,6 +60,23 @@ struct ImageHeapReadsTestAccess {
 	static bool Crowded(const ImageHeap& heap) { return heap.m_crowded; }
 	static void MarkRead(ImageHeap& heap, uint32_t slot) { heap.m_read_stamps.Mark(slot); }
 	static void Fill(ImageHeap& heap, CommandBuffer& command) { heap.RecordFills(command); }
+	struct SaturationBackup {
+		uint32_t slots_kept_from_tables = 0;
+		uint32_t slots_kept_for_lists   = 0;
+	};
+	static SaturationBackup g_saturation_backup;
+	static void             SaturateHeap(ImageHeap& heap) {
+		g_saturation_backup = {
+		    .slots_kept_from_tables = heap.m_slots_kept_from_tables,
+		    .slots_kept_for_lists   = heap.m_slots_kept_for_lists,
+		};
+		heap.m_slots_kept_from_tables = heap.m_capacity;
+		heap.m_slots_kept_for_lists   = heap.m_capacity;
+	}
+	static void RestoreHeap(ImageHeap& heap) {
+		heap.m_slots_kept_from_tables = g_saturation_backup.slots_kept_from_tables;
+		heap.m_slots_kept_for_lists   = g_saturation_backup.slots_kept_for_lists;
+	}
 	static void AdmitLate(ImageHeap& heap, const ImageHeapSlots::Miss& miss) { heap.AdmitLate(miss); }
 	static const ImageHeap::View* ViewOf(const ImageHeap& heap, uint64_t slots) {
 		for (const auto& memory: heap.m_memories) {
@@ -135,6 +152,8 @@ struct ImageHeapReadsTestAccess {
 	}
 };
 
+inline ImageHeapReadsTestAccess::SaturationBackup ImageHeapReadsTestAccess::g_saturation_backup {};
+
 namespace ImageHeapReadsHelpers {
 
 ImageId ImageOf(const ImageHeap& heap, uint32_t slot) {
@@ -147,6 +166,14 @@ const Buffer* SlotBuffer(const ImageHeap& heap, uint64_t address) {
 
 void Fill(ImageHeap& heap, CommandBuffer& command) {
 	ImageHeapReadsTestAccess::Fill(heap, command);
+}
+
+void SaturateHeap(ImageHeap& heap) {
+	ImageHeapReadsTestAccess::SaturateHeap(heap);
+}
+
+void RestoreHeap(ImageHeap& heap) {
+	ImageHeapReadsTestAccess::RestoreHeap(heap);
 }
 
 }

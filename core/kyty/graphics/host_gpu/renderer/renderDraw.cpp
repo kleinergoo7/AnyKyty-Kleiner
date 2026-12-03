@@ -622,6 +622,24 @@ void RenderExecutor::NoteAhead(bool dispatch, AheadNote note, uint64_t ns) noexc
 	Bump(g_ahead_resolve.ns[kind], ns);
 }
 
+RenderExecutor::ResolveCountersSnapshot RenderExecutor::ResolveCounters() noexcept {
+	ResolveCountersSnapshot snapshot;
+	for (size_t kind = 0; kind < 2; ++kind) {
+		snapshot.used[kind] = g_execute_resolve.used[kind].load(std::memory_order_relaxed);
+		uint64_t here_sum   = 0;
+		for (size_t cause = 0; cause < ExecuteCauses; ++cause) {
+			here_sum += g_execute_resolve.here[kind][cause].load(std::memory_order_relaxed);
+		}
+		snapshot.here_total[kind]        = here_sum;
+		snapshot.here_revalidation[kind] =
+		    g_execute_resolve.here[kind][static_cast<size_t>(ExecuteCause::Revalidation)].load(std::memory_order_relaxed);
+		snapshot.here_ns[kind] = g_execute_resolve.here_ns[kind].load(std::memory_order_relaxed);
+		snapshot.ahead_image_heap_refused[kind] =
+		    g_ahead_resolve.refused[kind][static_cast<size_t>(AheadRefusal::ImageHeap)].load(std::memory_order_relaxed);
+	}
+	return snapshot;
+}
+
 void RenderExecutor::BeginAheadOperation(ResolvedDraw* resolved, AheadNote note) noexcept {
 	UseResolvedDraw(resolved);
 	m_ahead_note     = note;
@@ -1857,6 +1875,10 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 		return false;
 	}
 	if (!RevalidateAhead(*resolved, true)) {
+		m_execute_cause = ExecuteCause::Revalidation;
+		return false;
+	}
+	if (!resolved->programs.AcquireDeferredHeap(m_context.GetImageHeap())) {
 		m_execute_cause = ExecuteCause::Revalidation;
 		return false;
 	}

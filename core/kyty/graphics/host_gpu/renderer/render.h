@@ -337,6 +337,14 @@ public:
 	void EndAheadOperation() noexcept;
 	void NoteTableServed() noexcept { m_ahead_table = true; }
 	static void NoteAhead(bool dispatch, AheadNote note, uint64_t ns) noexcept;
+	struct ResolveCountersSnapshot {
+		std::array<uint64_t, 2> used {};
+		std::array<uint64_t, 2> here_total {};
+		std::array<uint64_t, 2> here_revalidation {};
+		std::array<uint64_t, 2> here_ns {};
+		std::array<uint64_t, 2> ahead_image_heap_refused {};
+	};
+	static ResolveCountersSnapshot ResolveCounters() noexcept;
 	void LogResolveSummary();
 	void UseContextId(uint64_t context_id, uint64_t user_config_id = 0) noexcept {
 		m_context_id     = context_id;
