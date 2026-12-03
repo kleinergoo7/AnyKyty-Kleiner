@@ -20,7 +20,6 @@
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
-#include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 
@@ -202,12 +201,6 @@ int APS5_VABI sceVideoOutSetFlipRate(int handle, int rate) try {
     std::lock_guard lock(cfg->mutex);
     cfg->Check();
     cfg->flipRate = rate;
-    if (cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN) {
-        const auto base = cfg->outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ
-            ? 1001ULL * 1000000000ULL / 120000ULL
-            : 1001ULL * 1000000000ULL / 60000ULL;
-        KernelSetGuestFramePeriodNanos_nid_no_patch(base * static_cast<std::uint64_t>(rate + 1));
-    }
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -447,12 +440,6 @@ int APS5_VABI sceVideoOutConfigureOutput(int handle, uint64_t mode, const VideoO
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
     cfg->outputMode = mode;
-    if (cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN) {
-        const auto base = mode == VIDEO_OUT_OUTPUT_MODE_119_88HZ
-            ? 1001ULL * 1000000000ULL / 120000ULL
-            : 1001ULL * 1000000000ULL / 60000ULL;
-        KernelSetGuestFramePeriodNanos_nid_no_patch(base * static_cast<std::uint64_t>(cfg->flipRate + 1));
-    }
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();

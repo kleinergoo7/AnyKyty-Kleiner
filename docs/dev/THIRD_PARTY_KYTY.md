@@ -241,7 +241,6 @@ The table draws are GPU-driven draws of a shader pair's table programs.
 | `KYTY_TILE_VIA_VRAM` | `0` or `1`, empty counts as unset, else stops | on | Tiles a tiled image's readback in device-local memory, then copies it once to the host; `0` is KytyPS5's behaviour. See [below](#details) | perf | all | `08c666a175` |
 | `KYTY_TEXTURE_BASE_TRIM` | `0` or `1`, empty counts as unset, else stops | on | A sampled texture whose descriptor starts at a coarser level (`BASE_LEVEL`) is kept without its finer levels, which the hardware cannot fetch: the host image holds the chain from that level, or from the closest finer level whose layout matches the guest's, and a later descriptor with a finer base level makes a larger image. A texture stays whole when an image the GPU wrote or rendered to overlaps it. Logs `[kyty-base-trim]` at the first cut and every 4096 after. `0` keeps every level | perf | all | AnyKyty |
 | `KYTY_COMPARE_WRITE_BACK` | `0` or `1`, empty counts as unset, else stops | on | An image readback writes guest memory only where the GPU result differs from the bytes read when the readback was recorded and the guest bytes still hold that read; `0` writes the image's whole footprint, KytyPS5's behaviour. See [below](#details) | compat | all | AnyKyty |
-| `KYTY_EARLY_FLIP` | `0` or `1`, empty counts as unset, else stops | on | Completes a guest flip once its command buffer is submitted, on a thread of its own; `0` is KytyPS5's behaviour. See [below](#details) | perf | all | `499dfc3f39` |
 | `KYTY_LABELS_AROUND_GPU_WRITES` | `0` or `1`, empty counts as unset, else stops | on | A `RELEASE_MEM` label on a page the GPU wrote elsewhere but none of whose own bytes it wrote is deferred to the completion of its producer instead of draining the GPU; `0` drains. See [below](#details) | perf | all | AnyKyty |
 
 ### Pipelines and shader store
@@ -460,18 +459,11 @@ footprint when the readback is recorded and one read and compare when it lands, 
 `KYTY_TILE_VIA_VRAM` paths go through it (`notes/tile-via-vram.md`, issues #30 and #108). `KYTY_COMPARE_WRITE_BACK=0`
 restores KytyPS5's behaviour; any value other than empty, `0` or `1` stops the emulator with a message naming the variable.
 
-Guest flips: KytyPS5 completes a flip (`VideoOutDriver::CompleteFlip`, which makes the request ready for presentation;
-the title's flip event follows) on its priority thread, once the GPU has finished the command buffer that holds the
-presentation copy. The title then waits for the end of the GPU's work before it submits its next frame. Under
-`ANYPS5_KYTY`, `CommandScheduler::DeferFlipCompletion` completes the flip on a thread of its own, outside the
-scheduler's locks, once that command buffer has been submitted to the Vulkan queue and the GPU has finished the command
-buffer of the previous flip, with the priority operations queued before it. The present blit is submitted after the copy
-on the same queue and its barrier waits for the copy, so the presented image does not change; the title's next frame
-overlaps the end of the GPU's work on this one, with at most two frames in flight. The display buffer the flip frees is
-the one shown before, whose copy the GPU has finished, and a title that renders into a display buffer first waits for it
-on the GPU (rendering wait packet). Measured on Subnautica, in two sessions of 17 paired periods of 10 s: +1.7 % and
-+4.8 % frames per second, the same images (`notes/au-dela-p9-bascule.md`). `KYTY_EARLY_FLIP=0` restores KytyPS5's behaviour; any value other than empty, `0` or
-`1` stops the emulator with a message naming the variable.
+Guest flips: a flip completes (`VideoOutDriver::CompleteFlip`, which makes the request ready for presentation; the
+title's flip event follows) on the priority thread, once the GPU has finished the command buffer that holds the
+presentation copy, as KytyPS5 does. Flips are presented in the order the title submitted them, none dropped, and the
+video output holds at most two of them: a third waits for the oldest to be presented. A flip on the overlay bus that is
+ready when a main flip is presented is shown in the same present as that main buffer.
 
 Idle submit and the walk's page reads: on an open-world AAA title at 4K with native ray tracing, the GPU is idle about
 5 ms of a 19 ms frame, in some 40 gaps between command buffers. Most gaps open while the execution thread builds the next

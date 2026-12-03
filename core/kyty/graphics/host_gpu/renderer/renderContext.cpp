@@ -33,8 +33,6 @@
 #include <mutex>
 #include <cstdio>
 
-extern "C" void KernelSetGuestGpuBusyCallback_nid_no_patch(bool (*busy)(void*), void* context);
-
 namespace Libs::Graphics {
 
 namespace {
@@ -125,19 +123,9 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	EXIT_IF(m_gpu != nullptr);
 	m_video_out = video_out;
 	m_gpu       = std::make_unique<GuestGpu>(*this);
-	KernelSetGuestGpuBusyCallback_nid_no_patch(
-	    [](void* context) { return static_cast<RenderContext*>(context)->GpuBusyForGuest(); }, this);
-}
-
-bool RenderContext::GpuBusyForGuest() {
-	if (m_gpu->BusyForGuest()) return true;
-	auto& master = m_command_scheduler.GetMasterSemaphore();
-	master.Refresh();
-	return m_command_scheduler.SubmittedTick() > master.KnownGpuTick();
 }
 
 bool RenderContext::ShutdownGpu(bool closing_process) {
-	KernelSetGuestGpuBusyCallback_nid_no_patch(nullptr, nullptr);
 	if (closing_process) {
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 		const auto defer = [this](const char* reason) {

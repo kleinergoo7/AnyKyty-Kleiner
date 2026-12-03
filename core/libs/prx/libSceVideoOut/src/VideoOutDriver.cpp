@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <bit>
 #include <charconv>
 #include <chrono>
@@ -725,6 +726,7 @@ void VideoOutDriver::vblankEnd(bool standard, bool high) {
 void VideoOutDriver::processFlip(FlipRequest& req) {
     AgcDriver::PerformanceContext timingContext(req.timing.get());
     AgcDriver::PerformanceTimer timing("VideoOut.Flip");
+    std::shared_ptr<FlipRequest> latched;
     {
         std::unique_lock lock(req.cfg->mutex);
         timing.Mark("config_mutex_wait");
@@ -735,9 +737,6 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         }
         if (req.cfg->outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ && !SupportsHighFrameRate()) {
             req.cfg->outputMode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
-            if (req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN) {
-                KernelSetGuestFramePeriodNanos_nid_no_patch((1001ULL * 1000000000ULL / 60000ULL) * static_cast<std::uint64_t>(req.cfg->flipRate + 1));
-            }
             triggerEvents(*req.cfg, VIDEO_OUT_EVENT_SET_MODE, reinterpret_cast<void*>(req.cfg->outputMode));
             std::fprintf(stderr, "[videoout] display no longer supports 119.88 Hz; fell back to 59.94 Hz\n");
         }
@@ -792,7 +791,8 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             request.gpuComplete = true;
             request.cfg->vblankCond.notify_all();
         };
-        const auto plane = overlayPlane();
+        latched = takeQueuedOverlayFlip();
+        const auto plane = latched ? latchOverlayFlip(*latched) : overlayPlane();
         if (req.index >= 0 && !req.unregistered) {
             const auto display = DescribeVideoOutBuffer(req.buffer, req.group);
             AgcDriverPresentBuffer_nid_postfix(target, display, plane ? &*plane : nullptr, gpuReady, &req);
@@ -803,6 +803,37 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         OnMainThread([&] { window.UpdateTitle(); });
         timing.Mark("window_title");
     }
+    completeFlip(req, timing);
+    if (latched) {
+        AgcDriver::PerformanceContext latchedContext(latched->timing.get());
+        AgcDriver::PerformanceTimer latchedTiming("VideoOut.Flip");
+        completeFlip(*latched, latchedTiming);
+        latched.reset();
+        flipQueue->changed.NotifyAll();
+    }
+}
+
+std::shared_ptr<FlipRequest> VideoOutDriver::takeQueuedOverlayFlip() {
+    std::lock_guard lock(flipQueue->mutex);
+    const auto found = std::find_if(flipQueue->requests.begin(), flipQueue->requests.end(), [](const auto& request) { return request->cfg->busType == VIDEO_OUT_BUS_TYPE_OVERLAY; });
+    if (found == flipQueue->requests.end()) return nullptr;
+    auto request = std::move(*found);
+    flipQueue->requests.erase(found);
+    return request;
+}
+
+std::optional<AgcDriver::DisplayBuffer> VideoOutDriver::latchOverlayFlip(FlipRequest& req) {
+    std::lock_guard lock(req.cfg->mutex);
+    req.cfg->CheckAlive();
+    if (req.cfg->Closed()) return std::nullopt;
+    require(req.ready && !req.terminal && !req.gpuComplete && req.generation == req.cfg->generation, "invalid overlay latch");
+    req.gpuComplete = true;
+    req.cfg->lastFlipVblank = req.cfg->vblankStatus.count;
+    if (req.index < 0 || req.unregistered) return std::nullopt;
+    return DescribeVideoOutBuffer(req.buffer, req.group);
+}
+
+void VideoOutDriver::completeFlip(FlipRequest& req, AgcDriver::PerformanceTimer& timing) {
     std::unique_lock lock(req.cfg->mutex);
     timing.Mark("completion_mutex_wait");
     req.cfg->CheckAlive();
@@ -814,9 +845,6 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
     require(req.gpuComplete, "flip submitted before GPU completion");
     require(req.cfg->flipStatus.count != std::numeric_limits<uint64_t>::max(), "flip counter overflow");
     const bool mainOutput = req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN;
-    if (mainOutput) {
-        KernelNoteGuestFlip_nid_no_patch();
-    }
     triggerEvents(*req.cfg, VIDEO_OUT_EVENT_FLIP, reinterpret_cast<void*>(req.flipArg));
     ++req.cfg->flipStatus.count;
     const auto sequence = req.cfg->flipStatus.count;

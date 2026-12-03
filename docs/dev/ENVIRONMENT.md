@@ -278,7 +278,6 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
-| `ANYPS5_GUEST_FRAME_BUDGET_MS` | integer | `core/libs/prx/libkernel/Time/Time.cpp` | console flip period | maximum guest time in milliseconds a presented frame advances before the guest clocks hold until the next flip; unset or empty follows the title's `sceVideoOutSetFlipRate` console frame period (16.68 ms at 59.94 Hz rate 0, 33.37 ms at rate 1), 1 to 60000 overrides the per-frame budget in milliseconds, and any other value exits with an error |
 | `ANYPS5_LOADEXEC_ARGV_SKIP` | string | `core/libs/prx/libkernel/System/src/Process.cpp` |  | on Windows, set to `1` to drop the first process argument and clear the variable |
 | `APS5_COARSE_TIMED_WAITS` | presence | `core/libs/prx/libkernel/Time/TimedWait.cpp` |  | on Windows, rounds timed waits up to the scheduler tick |
 | `APS5_DIRECT_MEMORY_FROM_FLEXIBLE` | presence | `core/libs/prx/libkernel/DirectMemory/Export.cpp` |  | reports 12736 MiB less the configured flexible-memory size as the direct-memory size, and stops direct-memory allocation there, instead of 13824 MiB |

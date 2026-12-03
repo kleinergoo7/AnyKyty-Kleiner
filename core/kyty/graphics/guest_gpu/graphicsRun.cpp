@@ -518,18 +518,6 @@ uint64_t GuestGpu::EmitOperation(GpuOperation&& operation) {
 	return sequence;
 }
 
-bool GuestGpu::BusyForGuest() {
-	if (m_urgent_pending.load(std::memory_order_acquire) != 0 ||
-	    m_executed.HasWaiter() ||
-	    m_executed.Load() < m_emitted_published.load(std::memory_order_acquire)) {
-		return true;
-	}
-	Common::LockGuard lock(m_queue_mutex);
-	return m_processing || !m_commands.empty() || std::ranges::any_of(m_queues, [](const auto& queue) {
-		       return !queue.empty() && !queue.front().blocked;
-	       });
-}
-
 void GuestGpu::NotifyAfterExecution(uint64_t sequence) {
 	auto armed = m_notify_execution.load(std::memory_order_relaxed);
 	while (sequence < armed &&
@@ -4298,14 +4286,9 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		m_renderer.NoteFlip();
 #endif
 		auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
-#if defined(ANYPS5_KYTY)
-		GetScheduler().DeferFlipCompletion(
-		    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
-#else
 		GetScheduler().DeferHostOperation(
 		    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); },
 		    true);
-#endif
 		SubmitInfo submit {.ends_frame = true};
 		GetScheduler().Flush(submit);
 #if defined(ANYPS5_KYTY)
@@ -4333,13 +4316,8 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 		m_renderer.NoteFlip();
 #endif
 		m_renderer.GetVideoOut().PrepareFlip(request_id, CurrentBuffer());
-#if defined(ANYPS5_KYTY)
-		GetScheduler().DeferFlipCompletion(
-		    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
-#else
 		GetScheduler().DeferHostOperation(
 		    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); }, true);
-#endif
 		SubmitInfo submit {.ends_frame = true};
 		GetScheduler().Flush(submit);
 #if defined(ANYPS5_KYTY)
