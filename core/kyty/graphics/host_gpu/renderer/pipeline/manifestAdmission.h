@@ -410,9 +410,9 @@ private:
 	Refusal Decide(Clock::time_point now, uint64_t estimate, std::thread::id caller, Clock::time_point waiting_since,
 	               bool foreground, bool awaited) {
 		if (m_closed) return Refusal::Closed;
-		if (m_reservation && m_reservation->caller == caller) m_reservation->seen = now;
 		const auto running = foreground ? m_foreground_jobs : static_cast<uint32_t>(m_jobs.size());
 		if (running >= m_limit || (!foreground && m_foreground_waiting != 0)) return Refusal::Limit;
+		if (m_reservation && m_reservation->caller == caller) m_reservation->seen = now;
 		if (!m_sampled) return Refusal::None;
 		if (running >= CpuCap()) return Refusal::Cpu;
 		const bool other_reserved = m_reservation && m_reservation->caller != caller;
