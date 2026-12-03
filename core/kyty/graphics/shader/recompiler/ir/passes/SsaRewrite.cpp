@@ -2,9 +2,9 @@
 #include "graphics/shader/recompiler/ir/passes/RelativeVgprLowering.h"
 
 #include <algorithm>
-#include <map>
-#include <unordered_map>
+#include <array>
 #include <variant>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
@@ -27,9 +27,9 @@ struct GotoVariable {
 
 using Variable =
     std::variant<ScalarReg, ThreadBitScalarReg, ScalarMaskTag, VectorReg, GotoVariable, Flag>;
-using ValueMap = std::unordered_map<Block*, Value>;
-
 struct DefTable {
+	void Init(size_t blocks) { block_count = blocks; }
+
 	const Value& Get(Block* block, ScalarReg reg) {
 		if (RegIndex(reg) >= NumScalarRegs) {
 			EXIT("SSA scalar read index is out of range: %u", RegIndex(reg));
@@ -68,10 +68,17 @@ struct DefTable {
 		block->ssa_vreg_values[RegIndex(reg)] = value;
 	}
 	const Value& Get(Block* block, GotoVariable value) {
-		return goto_variables[value.index][block];
+		static const Value empty {};
+		if (value.index >= goto_variables.size()) return empty;
+		const auto& values = goto_variables[value.index];
+		if (values.empty()) return empty;
+		return values[block->Definition()];
 	}
 	void Set(Block* block, GotoVariable value, Value definition) {
-		goto_variables[value.index][block] = definition;
+		if (value.index >= goto_variables.size()) goto_variables.resize(value.index + 1u);
+		auto& values = goto_variables[value.index];
+		if (values.empty()) values.resize(block_count);
+		values[block->Definition()] = definition;
 	}
 
 	const Value& Get(Block* block, Flag flag) {
@@ -81,7 +88,8 @@ struct DefTable {
 		block->ssa_flag_values[static_cast<size_t>(flag)] = value;
 	}
 
-	std::unordered_map<uint32_t, ValueMap> goto_variables;
+	std::vector<std::vector<Value>> goto_variables;
+	size_t                          block_count = 0u;
 };
 
 Value InitialValue(ScalarReg) {
@@ -126,6 +134,11 @@ struct ReadState {
 
 class Pass {
 public:
+	explicit Pass(size_t block_count): incomplete_phis(block_count) {
+		definitions.Init(block_count);
+		stack.reserve(32u);
+	}
+
 	template <typename T>
 	void Write(T variable, Block* block, Value value) {
 		definitions.Set(block, variable, value);
@@ -133,7 +146,12 @@ public:
 
 	template <typename T>
 	Value Read(T variable, Block* root) {
-		stack.assign({{}, {.block = root}});
+		if (const auto& def = definitions.Get(root, variable); !def.IsEmpty()) {
+			return def;
+		}
+		stack.clear();
+		stack.emplace_back();
+		stack.push_back({.block = root});
 		const auto prepare_phi = [&]() {
 			auto&      state        = stack.back();
 			const auto predecessors = state.block->ImmPredecessors();
@@ -155,12 +173,14 @@ public:
 			switch (state.step) {
 				case ReadStep::Start: {
 					if (const auto& def = definitions.Get(block, variable); !def.IsEmpty()) {
-						state.result = def;
+						stack.pop_back();
+						stack.back().result = def;
+						break;
 					} else if (!block->IsSsaSealed()) {
 						auto& phi = *block->PrependNewInst(block->begin(), ValueOpcode::Phi);
 						phi.SetFlags(PhiFlags(variable));
-						incomplete_phis[block][Variable(variable)] = &phi;
-						state.result                               = Value(&phi);
+						incomplete_phis[block->Definition()].emplace_back(Variable(variable), &phi);
+						state.result = Value(&phi);
 					} else if (const auto predecessors = block->ImmPredecessors();
 					           predecessors.size() == 1) {
 						state.step = ReadStep::SetValue;
@@ -196,10 +216,17 @@ public:
 	}
 
 	void Seal(Block* block) {
-		if (const auto found = incomplete_phis.find(block); found != incomplete_phis.end()) {
-			for (auto& [variable, phi]: found->second) {
+		auto& phis = incomplete_phis[block->Definition()];
+		if (!phis.empty()) {
+			if (phis.size() > 1u) {
+				std::ranges::sort(phis, [](const auto& lhs, const auto& rhs) {
+					return lhs.first < rhs.first;
+				});
+			}
+			for (auto& [variable, phi]: phis) {
 				std::visit([&](auto value) { AddPhiOperands(value, *phi, block); }, variable);
 			}
+			phis.clear();
 		}
 		block->SsaSeal();
 	}
@@ -217,7 +244,7 @@ private:
 		Value same;
 		for (size_t index = 0; index < phi.NumArgs(); index++) {
 			const auto operand = phi.Arg(index).Resolve();
-			if (operand == same.Resolve() || operand == Value(&phi)) {
+			if (operand == same || operand == Value(&phi)) {
 				continue;
 			}
 			if (!same.IsEmpty()) {
@@ -228,18 +255,34 @@ private:
 		if (same.IsEmpty()) {
 			same = initial_value;
 		}
-		const auto users = phi.Uses();
+		std::array<Inst*, 8> inline_phis {};
+		size_t               inline_count = 0u;
+		std::vector<Inst*>   overflow_phis;
+		for (const auto& use: phi.Uses()) {
+			if (use.user != &phi && use.user->GetOpcode() == ValueOpcode::Phi) {
+				if (inline_count < inline_phis.size()) {
+					inline_phis[inline_count++] = use.user;
+				} else {
+					overflow_phis.push_back(use.user);
+				}
+			}
+		}
 		phi.ReplaceUsesWith(same);
-		for (const auto& use: users) {
-			if (use.user->GetOpcode() == ValueOpcode::Phi) {
-				TryRemoveTrivialPhi(*use.user, initial_value);
+		for (size_t i = 0; i < inline_count; ++i) {
+			if (inline_phis[i]->GetOpcode() == ValueOpcode::Phi) {
+				TryRemoveTrivialPhi(*inline_phis[i], initial_value);
+			}
+		}
+		for (auto* user: overflow_phis) {
+			if (user->GetOpcode() == ValueOpcode::Phi) {
+				TryRemoveTrivialPhi(*user, initial_value);
 			}
 		}
 		return same;
 	}
 
-	std::unordered_map<Block*, std::map<Variable, Inst*>> incomplete_phis;
-	DefTable                                              definitions;
+	std::vector<std::vector<std::pair<Variable, Inst*>>> incomplete_phis;
+	DefTable                                             definitions;
 	std::vector<ReadState>                               stack;
 };
 
@@ -299,8 +342,18 @@ void VisitInstruction(Pass& pass, Block* block, Inst& inst) {
 }
 
 void RewriteToSsa(const BlockList& blocks) {
-	Pass                               pass;
-	std::unordered_map<Block*, size_t> filled_predecessors;
+	struct DefinitionGuard {
+		const BlockList& blocks;
+		explicit DefinitionGuard(const BlockList& list): blocks(list) {
+			for (uint32_t i = 0; i < blocks.size(); ++i) blocks[i]->SetDefinition(i);
+		}
+		~DefinitionGuard() {
+			for (auto* block: blocks) block->SetDefinition(0u);
+		}
+	} guard {blocks};
+
+	Pass                pass(blocks.size());
+	std::vector<size_t> filled_predecessors(blocks.size(), 0u);
 	for (auto* block: blocks) {
 		if (block->ImmPredecessors().empty()) {
 			pass.Seal(block);
@@ -309,7 +362,7 @@ void RewriteToSsa(const BlockList& blocks) {
 			VisitInstruction(pass, block, inst);
 		}
 		for (auto* successor: block->ImmSuccessors()) {
-			if (++filled_predecessors[successor] == successor->ImmPredecessors().size()) {
+			if (++filled_predecessors[successor->Definition()] == successor->ImmPredecessors().size()) {
 				pass.Seal(successor);
 			}
 		}
