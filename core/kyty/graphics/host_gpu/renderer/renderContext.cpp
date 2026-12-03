@@ -472,15 +472,34 @@ void RenderContext::NoteCompletionWrite(uint64_t vaddr, uint64_t size) noexcept 
 	std::vector<std::pair<uint64_t, uint64_t>> gpu_pages;
 	m_buffer_cache.InvalidateUnlessGpuModified(vaddr, size, gpu_pages);
 	m_texture_cache.InvalidateMemory(vaddr, size);
+	const bool avoid_blocking = CommandScheduler::InDeferredOperation() && !GuestGpu::IsGpuThread() &&
+	                            m_gpu != nullptr && !m_gpu->IsStopping();
 	for (const auto& [address, bytes]: gpu_pages) {
 		for (auto begin = address; begin < address + bytes;) {
-			const auto end = std::min((begin | (TRACKER_PAGE_SIZE - 1)) + 1, address + bytes);
-			if (m_buffer_cache.NoGpuBytesNow(begin, end - begin) &&
-			    !m_texture_cache.IsRegionGpuModified(begin, end - begin) &&
-			    m_texture_cache.WriteBackTick(begin, end - begin) == 0) {
-				m_strict_watch.InvalidateMemory(begin, end - begin);
-				BufferCache::NoteReplayedCompletion();
-				QueueReplayedWrite(begin, end - begin);
+			const auto end        = std::min((begin | (TRACKER_PAGE_SIZE - 1)) + 1, address + bytes);
+			const auto range_size = end - begin;
+			if (m_buffer_cache.NoGpuBytesNow(begin, range_size)) {
+				const auto modified = avoid_blocking
+				                          ? m_texture_cache.TryIsRegionGpuModified(begin, range_size)
+				                          : std::optional<bool> {m_texture_cache.IsRegionGpuModified(begin, range_size)};
+				if (!modified.has_value()) {
+					const auto finish = [this, begin, range_size] {
+						if (m_buffer_cache.NoGpuBytesNow(begin, range_size) &&
+						    !m_texture_cache.IsRegionGpuModified(begin, range_size) &&
+						    m_texture_cache.WriteBackTick(begin, range_size) == 0) {
+							m_strict_watch.InvalidateMemory(begin, range_size);
+							BufferCache::NoteReplayedCompletion();
+							QueueReplayedWrite(begin, range_size);
+						}
+					};
+					if (!(m_gpu->Pipelined() && m_gpu->PostReadbackCommand(finish))) {
+						m_gpu->SendCommand(finish);
+					}
+				} else if (!*modified && m_texture_cache.WriteBackTick(begin, range_size) == 0) {
+					m_strict_watch.InvalidateMemory(begin, range_size);
+					BufferCache::NoteReplayedCompletion();
+					QueueReplayedWrite(begin, range_size);
+				}
 			}
 			begin = end;
 		}
