@@ -263,12 +263,140 @@ void SharedLeaf() {
 	      "the game keeps the prepared program and reads the shared leaf once");
 }
 
+void LinkedImageRecipeNormalization() {
+	IR::ConfigureRecompiler();
+	constexpr uint32_t CallThroughS12   = 0xbe8c210cu;
+	constexpr uint32_t ReturnThroughS12 = 0xbe80200cu;
+	constexpr uint64_t ImageLeaf        = 0x200900200ull;
+	constexpr uint64_t TextureAddr      = 0x200a00000ull;
+	constexpr uint64_t OutputAddr       = 0x200b00000ull;
+	constexpr uint32_t Format8888       = 56u;
+	constexpr uint32_t Format32UInt     = 20u;
+
+	const std::vector<uint32_t> caller {CallThroughS12, EndProgram};
+	const std::vector<uint32_t> leaf {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                  0xbf8c3f70u, 0xe0780000u, 0x80020200u, ReturnThroughS12};
+	Memory memory {{ImageLeaf, leaf}};
+
+	const auto               base = TextureAddr >> 8u;
+	std::array<uint32_t, 16> user_data {
+	    static_cast<uint32_t>(base),
+	    static_cast<uint32_t>((base >> 32u) & 0xffu) | (Format8888 << 20u) | (3u << 30u),
+	    15u,
+	    0xfacu | (9u << 28u),
+	    0u,
+	    0u,
+	    0u,
+	    0u,
+	    static_cast<uint32_t>(OutputAddr),
+	    static_cast<uint32_t>(OutputAddr >> 32u),
+	    64u,
+	    0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u),
+	    static_cast<uint32_t>(ImageLeaf),
+	    static_cast<uint32_t>(ImageLeaf >> 32u),
+	    0u,
+	    0u,
+	};
+
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 32;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	info.workgroup_register = 16;
+	info.group_id[0]        = true;
+
+	Recompiler::CompileOptions options;
+	options.stage              = ShaderType::Compute;
+	options.wave_size          = info.wave_size;
+	options.shader_hash        = XXH3_64bits(caller.data(), caller.size() * sizeof(uint32_t));
+	options.dump_ir            = false;
+	options.user_data          = user_data;
+	options.input_info.compute = &info;
+
+	const IR::SrtRuntime source_runtime {.user_data = user_data, .userdata = &memory, .read_specialization_memory = ReadMemory};
+	auto live = Recompiler::PrepareShaderSource(caller, options);
+	Check(live.calls.size() == 1 && !live.expand_calls, "linked image caller has one user-data call");
+	Recompiler::RefreshShaderSource(live, source_runtime);
+	Check(live.linked.has_value() && live.call_words.empty() && FunctionCode(live) == leaf,
+	      "linked image caller links its leaf cleanly");
+	if (!live.linked.has_value()) return;
+
+	auto       translated = Recompiler::TranslateProgram(live.linked->decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	Check(plan.info.images.size() == 1u && plan.info.buffers.size() == 1u,
+	      "linked image caller extracts one image and one buffer");
+
+	const IR::SrtRuntime       runtime {.user_data                        = user_data,
+	                                    .userdata                         = &memory,
+	                                    .read_specialization_memory       = ReadMemory,
+	                                    .runtime_stride                   = true,
+	                                    .runtime_compute_buffer_addresses = true};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization live_spec;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, live_spec),
+	      "linked image caller materializes at run time");
+	Check(!live_spec.images.empty() && live_spec.images[0].heap &&
+	          live_spec.images[0].indirect_mapping_offset == plan.srt_reads.size(),
+	      "linked image caller places heap image at srt_reads.size() at run time");
+
+	const auto synthesized = SynthesizeComputeVariants(info, translated.program, plan, {});
+	Check(synthesized.size() == 1u && !synthesized[0].specialization.images.empty() &&
+	          synthesized[0].specialization.images[0].heap,
+	      "synthesized compute variant normalizes linked image onto heap");
+
+	IR::ResourceSpecialization direct_shape;
+	direct_shape.buffers.resize(1u);
+	direct_shape.images.resize(1u);
+	direct_shape.images[0].dimension     = Decoder::ImageDimension::Dim2D;
+	direct_shape.images[0].numeric_class = Prospero::TextureNumericClass::Float;
+	ManifestModule record {
+	    .stage           = ShaderType::Compute,
+	    .code_hash       = options.shader_hash,
+	    .user_data_count = 16u,
+	    .input           = info,
+	    .specialization  = direct_shape,
+	    .function_code   = FunctionCode(live),
+	};
+	std::string                refusal;
+	IR::ResourceSpecialization resolved = record.specialization;
+	Check(ResolveManifestSpecialization(record, translated.program, plan, resolved, refusal),
+	      "linked image manifest record resolves specialization: " + refusal);
+	FinishManifestSpecialization(record, plan, true, resolved);
+	Check(!resolved.images.empty() && resolved.images[0].heap &&
+	          resolved.images[0].indirect_mapping_offset == plan.srt_reads.size(),
+	      "normalized linked image manifest record uses heap offset srt_reads.size()");
+
+	auto padded_live = live_spec;
+	IR::PadComputeSelections(plan, padded_live);
+	IR::ShareNullBufferVariants(plan, padded_live, true);
+	if (!synthesized.empty()) {
+		auto synth_spec = synthesized[0].specialization;
+		IR::ShareNullBufferVariants(plan, synth_spec, true);
+		Check(resolved == synth_spec,
+		      "normalized linked image manifest record matches synthesized variant");
+	}
+	Check(resolved == padded_live,
+	      "normalized linked image manifest record matches run-time specialization");
+	Check(resolved.images == live_spec.images,
+	      "normalized linked image views match run-time heap arms");
+
+	std::string prepare_refusal;
+	const auto  prepared_source = PrepareManifestShader(record, caller, options, prepare_refusal);
+	Check(prepared_source.has_value() && prepared_source->linked.has_value() &&
+	          SameProgram(*prepared_source, live),
+	      "PrepareManifestShader links the recorded function code identically");
+}
+
 }
 
 int main() {
 	LinkedFromTheGame();
 	RefusedRecipes();
 	SharedLeaf();
+	LinkedImageRecipeNormalization();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_call_program_recipes: %d failed\n", g_failures);
 		return 1;
