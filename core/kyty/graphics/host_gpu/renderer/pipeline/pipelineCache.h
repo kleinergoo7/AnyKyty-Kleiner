@@ -1212,18 +1212,6 @@ private:
 	};
 	std::vector<DeferredWalker>                            m_deferred_walkers;
 	std::unique_ptr<ShaderRecompiler::IR::SrtWalkerWarmer> m_walker_warmer;
-	struct AheadWalkers {
-		std::mutex                                                    mutex;
-		std::condition_variable_any                                   wake;
-		std::deque<const ShaderRecompiler::IR::ResourcePlan*>         pending;
-		std::unordered_set<const ShaderRecompiler::IR::ResourcePlan*> queued;
-		bool                                                          stopped = false;
-		std::jthread                                                  thread;
-	};
-	AheadWalkers m_ahead_walkers;
-	void         QueueAheadWalker(const ShaderRecompiler::IR::ResourcePlan& plan);
-	void         RunAheadWalkers(const std::stop_token& stop);
-	void         StopAheadWalkers();
 	size_t RestoreStoreRecords(std::span<const uint8_t> bytes, std::span<const uint8_t> header);
 	size_t RestoreShaderStore(const std::filesystem::path& path, std::span<const uint8_t> header, uint64_t stamp,
 	                          bool& used_index, bool& read_failed, std::string& mismatch_reason);
