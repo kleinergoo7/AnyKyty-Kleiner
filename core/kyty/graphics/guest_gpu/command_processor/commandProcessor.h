@@ -72,17 +72,24 @@ private:
 		uint64_t execution_sequence = 0;
 		bool flushed = false;
 		bool counted_shader = false;
+		bool compared = false;
+		bool retried = false;
+		bool host_failed = false;
 		std::chrono::steady_clock::time_point host_retry;
 	};
 	std::shared_ptr<WaitProbe> m_wait_probe;
 	std::chrono::steady_clock::time_point m_suspend_started {};
 	uint32_t m_current_opcode = 0;
 	uint8_t m_suspend_class = 0;
+	uint8_t m_suspend_reason = 0;
 	bool m_compare_counted = false;
 	struct RegisterRead {
 		std::array<uint32_t, 5> packet;
 		std::vector<uint32_t> words;
 		uint64_t sequence = 0;
+		std::atomic_bool gpu {false};
+		std::vector<uint32_t> speculative;
+		uint64_t ordered = 0;
 	};
 	std::shared_ptr<RegisterRead> m_register_read;
 	std::vector<BufferCursor> m_buffer_stack;
@@ -215,6 +222,8 @@ private:
 	void RecordWaitPoint(uint64_t address, uint32_t bytes, uint64_t tick);
 	void SampleWait(const std::shared_ptr<Pm4Execution::WaitProbe>& probe);
 	bool WaitForLabelOnCpu(bool write_data = false);
+	void CountLabelWait();
+	void ReadIndirectRegisters(uint64_t address, uint64_t bytes, Pm4Execution::RegisterRead& read);
 	bool TryDeferLabelWrite(GpuGuestWrite write, GpuWriteSource source, bool repeat_word = false);
 	void ExecuteWriteData(uint32_t* dst, const uint32_t* src, uint32_t dw_num, bool write_one_address);
 	const void*         IndexAddress(uint32_t first_index) const;

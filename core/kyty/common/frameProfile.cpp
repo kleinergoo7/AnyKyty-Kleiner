@@ -99,7 +99,13 @@ constexpr std::array<std::string_view, CounterCount> CounterNames {
     "cp_stop_us_gfx_rewind", "cp_stop_us_gfx_wait_reg_mem", "cp_stop_us_gfx_indirect", "cp_stop_us_gfx_other",
     "cp_stop_us_gfx_empty", "cp_stop_us_rewind_game_readback",
     "cp_readback_fence_us", "cp_readback_us", "cp_readback_faults",
-    "game_readbacks", "game_readback_us", "game_readback_hand_us", "game_readback_release_us", "cp_rewind_known_writer"};
+    "game_readbacks", "game_readback_us", "game_readback_hand_us", "game_readback_release_us", "cp_rewind_known_writer",
+    "cp_gfx_execute", "cp_gfx_probe", "cp_gfx_pending", "cp_gfx_compare", "cp_gfx_host", "cp_gfx_label_record", "cp_gfx_label_gpu", "cp_gfx_register_execute", "cp_gfx_register_gpu", "cp_gfx_fetch", "cp_gfx_other",
+    "cp_gfx_us_execute", "cp_gfx_us_probe", "cp_gfx_us_pending", "cp_gfx_us_compare", "cp_gfx_us_host", "cp_gfx_us_label_record", "cp_gfx_us_label_gpu", "cp_gfx_us_register_execute", "cp_gfx_us_register_gpu", "cp_gfx_us_fetch", "cp_gfx_us_other",
+    "cp_gfx_idle_us_execute", "cp_gfx_idle_us_probe", "cp_gfx_idle_us_pending", "cp_gfx_idle_us_compare", "cp_gfx_idle_us_host", "cp_gfx_idle_us_label_record", "cp_gfx_idle_us_label_gpu", "cp_gfx_idle_us_register_execute", "cp_gfx_idle_us_register_gpu", "cp_gfx_idle_us_fetch", "cp_gfx_idle_us_other",
+    "cp_readback_idle_us", "execute_idle_us_resolve", "execute_idle_us_cp",
+    "exec_idle_gfx_execute", "exec_idle_gfx_probe", "exec_idle_gfx_pending", "exec_idle_gfx_compare", "exec_idle_gfx_host", "exec_idle_gfx_label_record", "exec_idle_gfx_label_gpu", "exec_idle_gfx_register_execute", "exec_idle_gfx_register_gpu", "exec_idle_gfx_fetch", "exec_idle_gfx_other",
+    "exec_idle_cp_running", "execute_idle_us_resolve_dispatch", "cp_reg_cause_pending_write", "cp_reg_cause_ordered", "cp_reg_cause_guest_ops", "cp_reg_cause_fault", "cp_reg_ordered_clean", "cp_reg_speculative_checked", "cp_reg_speculative_mismatch", "cp_pfp_sync_me", "cp_label_wait_write_data", "cp_label_wait_dma", "cp_label_wait_other"};
 
 constexpr std::array<std::string_view, GaugeCount> GaugeNames {"vram_mib", "vram_budget_mib", "mirror_mib",
                                                                "pipelines"};
