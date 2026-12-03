@@ -33,6 +33,7 @@ public:
 	[[nodiscard]] Refusal Explain(uint64_t relative, uint64_t size);
 
 private:
+	[[nodiscard]] bool Placed(uint32_t first, uint32_t count, uint64_t low, uint64_t size) const;
 	[[nodiscard]] bool Settle(uint32_t first, uint32_t count, uint64_t low, uint64_t size, bool pin, std::vector<Move>* moves);
 
 	uint64_t m_span;

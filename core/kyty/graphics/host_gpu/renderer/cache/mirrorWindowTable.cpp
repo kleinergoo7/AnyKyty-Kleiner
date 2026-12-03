@@ -93,9 +93,24 @@ bool MirrorWindowTable::Map(uint64_t relative, uint64_t size, bool pin, std::vec
 	const uint64_t low = relative & (WindowSize - 1);
 
 	std::lock_guard lock(m_mutex);
+	if (Placed(first, count, low, size)) return true;
 	if (!Settle(first, count, low, size, pin, moves)) return false;
 	for (uint32_t n = 0; pin && n < count; ++n) {
 		if (m_pinned[first + n] == 0) std::atomic_ref<uint8_t>(m_pinned[first + n]).store(1, std::memory_order_release);
+	}
+	return true;
+}
+
+bool MirrorWindowTable::Placed(uint32_t first, uint32_t count, uint64_t low, uint64_t size) const {
+	const auto entry = m_windows[first];
+	if (entry == 0) return false;
+	const uint32_t anchor = entry - 1;
+	if ((uint64_t{anchor} << WindowBits) + low > m_capacity - size) return false;
+	for (uint32_t n = 0; n < count; ++n) {
+		if (m_pinned[first + n] == 0 || m_windows[first + n] != anchor + n + 1 ||
+		    m_guest_windows[anchor + n] != first + n + 1) {
+			return false;
+		}
 	}
 	return true;
 }
