@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/KytyShim/src/FaultReplay.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -125,9 +126,42 @@ bool ReplayEnabled() {
     return on && ReplayReady() && !Libs::Graphics::GuestGpu::IsCommandProcessorThread();
 }
 
+struct ReplayStormSlot {
+    std::atomic<std::uint64_t> page_and_count {0};
+    std::atomic<std::uint64_t> retired_ns {0};
+};
+
+alignas(64) ReplayStormSlot g_replay_storm[256];
+
+bool ShouldRetireReplayPage(std::uint64_t address) {
+    constexpr std::uint64_t Threshold  = 256u;
+    constexpr std::uint64_t CooldownNs = 50'000'000ull;
+    const std::uint64_t     page       = address >> 12u;
+    auto&                   slot       = g_replay_storm[(page ^ (page >> 8u) ^ (page >> 16u)) & 255u];
+    const std::uint64_t     prev       = slot.page_and_count.load(std::memory_order_relaxed);
+    std::uint64_t           count      = 1u;
+    if ((prev >> 12u) == page) {
+        count = std::min<std::uint64_t>((prev & 0xfffu) + 1u, 0xfffu);
+    }
+    if (count >= Threshold) {
+        const auto now = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        std::uint64_t last = slot.retired_ns.load(std::memory_order_relaxed);
+        if (now >= last && now - last >= CooldownNs &&
+            slot.retired_ns.compare_exchange_strong(last, now, std::memory_order_relaxed)) {
+            slot.page_and_count.store(page << 12u, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    slot.page_and_count.store((page << 12u) | count, std::memory_order_relaxed);
+    return false;
+}
+
 bool TryReplayOnBacking(FaultContext& context, std::uint64_t address) {
     namespace Memory = Libs::LibKernel::Memory;
     if (!ReplayEnabled()) return false;
+    if (ShouldRetireReplayPage(address)) return false;
     const auto replayable = [](std::uint64_t ea, std::uint64_t size) { return Memory::ReplayableGpuRead(ea, size); };
     const auto backing    = [](std::uint64_t ea, std::uint64_t size) { return Memory::FindBackingPointer(ea, size); };
     if (!FaultReplay::Start(context, address, replayable, backing)) return false;
