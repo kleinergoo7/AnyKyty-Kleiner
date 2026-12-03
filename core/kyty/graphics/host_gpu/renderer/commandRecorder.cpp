@@ -103,11 +103,11 @@ void CommandStream::AddBarrier(const vk::DependencyInfo& dependency) {
 		StampBarrier();
 		return;
 	}
-	if (overlap) {
+	if (overlap || (m_batch.requests != 0 && m_batch.flags != dependency.dependencyFlags)) {
 		FlushBarriers();
 	}
 	m_batch.requests++;
-	m_batch.flags |= dependency.dependencyFlags;
+	m_batch.flags = dependency.dependencyFlags;
 	m_batch.memory.insert(m_batch.memory.end(), dependency.pMemoryBarriers,
 	                      dependency.pMemoryBarriers + dependency.memoryBarrierCount);
 	m_batch.buffers.insert(m_batch.buffers.end(), dependency.pBufferMemoryBarriers,
