@@ -95,9 +95,11 @@ public:
 		m_wake.notify_one();
 	}
 
-	void Flush() {
+	bool Flush() {
 		std::unique_lock lock(m_mutex);
+		const bool       drained = !m_items.empty() || m_busy;
 		m_idle.wait(lock, [this] { return m_items.empty() && !m_busy; });
+		return drained;
 	}
 
 private:
@@ -144,15 +146,20 @@ ImageGraveyard& Graveyard() {
 	return graveyard;
 }
 
-void DestroyRecycledImages(VmaAllocator allocator) {
-	Graveyard().Flush();
-	std::lock_guard lock(g_recycled_mutex);
-	for (auto& entry: g_recycled) {
-		vmaDestroyImage(allocator, entry.image, entry.allocation);
-		entry.charge.Release();
+bool DestroyRecycledImages(VmaAllocator allocator) {
+	bool freed = false;
+	{
+		std::lock_guard lock(g_recycled_mutex);
+		freed = !g_recycled.empty();
+		for (auto& entry: g_recycled) {
+			vmaDestroyImage(allocator, entry.image, entry.allocation);
+			entry.charge.Release();
+		}
+		g_recycled.clear();
+		g_recycled_bytes = 0;
 	}
-	g_recycled.clear();
-	g_recycled_bytes = 0;
+	const bool drained = Graveyard().Flush();
+	return freed || drained;
 }
 
 void ReadHeapBudgets(const GraphicContext& graphics, std::array<VmaBudget, VK_MAX_MEMORY_HEAPS>& budgets) {
@@ -792,11 +799,11 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	image.spilled    = false;
 }
 
-void GraphicContext::TrimRecycledImages() {
+bool GraphicContext::TrimRecycledImages() {
 	if (allocator == nullptr) {
-		return;
+		return false;
 	}
-	DestroyRecycledImages(allocator);
+	return DestroyRecycledImages(allocator);
 }
 
 size_t GraphicContext::RecycledImageCount() const {
