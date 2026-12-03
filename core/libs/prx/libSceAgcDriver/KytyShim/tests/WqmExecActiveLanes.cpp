@@ -60,7 +60,7 @@ void ValidateModule(const std::vector<uint32_t>& words, const std::string& label
 	}
 }
 
-Shader BuildDirectModule(Libs::Graphics::ShaderType stage, uint32_t wave_size) {
+Shader BuildDirectModule(Libs::Graphics::ShaderType stage, uint32_t wave_size, bool quad_lanes = false) {
 	IR::Program program;
 	program.stage     = stage;
 	program.wave_size = wave_size;
@@ -88,6 +88,7 @@ Shader BuildDirectModule(Libs::Graphics::ShaderType stage, uint32_t wave_size) {
 		shader.helper = Emit::DefineInterfaceVariable(state, boolean, spv::StorageClassInput, "gl_HelperInvocation");
 		builder.AddAnnotation(spv::OpDecorate, shader.helper, spv::DecorationBuiltIn, spv::BuiltInHelperInvocation);
 		state.helper_invocation_variable = shader.helper;
+		state.quad_lanes                 = quad_lanes;
 	} else {
 		shader.input_lo = Emit::DefineInterfaceVariable(state, u32, spv::StorageClassInput, "input_lo");
 		builder.AddAnnotation(spv::OpDecorate, shader.input_lo, spv::DecorationLocation, 0u);
@@ -129,7 +130,8 @@ Shader BuildDirectModule(Libs::Graphics::ShaderType stage, uint32_t wave_size) {
 		builder.AddExecutionMode(state.main_func, spv::ExecutionModeLocalSize, wave_size, 1u, 1u);
 	}
 	shader.words = builder.Build();
-	ValidateModule(shader.words, (shader.is_pixel ? "fragment wave" : "compute wave") + std::to_string(wave_size));
+	ValidateModule(shader.words, (shader.is_pixel ? "fragment wave" : "compute wave") + std::to_string(wave_size) +
+	                                 (quad_lanes ? " quad lanes" : ""));
 	return shader;
 }
 
@@ -158,7 +160,7 @@ struct ExecResult {
 	}
 };
 
-ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask) {
+ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask, bool helpers_in_ballot = true) {
 	ExecResult                 result;
 	std::map<uint32_t, Word4>  constants;
 	std::set<uint32_t>         u64_types;
@@ -208,10 +210,18 @@ ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask) {
 			++result.ballot_count;
 			Word4 mask {};
 			for (size_t lane = 0; lane < count; lane++) {
-				if (active(lane) && get(operand(4), lane)[0] != 0) mask[lane / 32] |= 1u << (lane % 32);
+				if (active(lane) && (helpers_in_ballot || lanes[lane] != Lane::Helper) && get(operand(4), lane)[0] != 0) {
+					mask[lane / 32] |= 1u << (lane % 32);
+				}
 			}
 			for (size_t lane = 0; lane < count; lane++) {
 				if (active(lane)) out[lane] = mask;
+			}
+		} else if (op == spv::OpGroupNonUniformQuadBroadcast) {
+			for (size_t lane = 0; lane < count; lane++) {
+				if (!active(lane)) continue;
+				const size_t mate = (lane & ~size_t {3}) + (get(operand(5), lane)[0] & 3u);
+				out[lane]         = active(mate) ? get(operand(4), mate) : Word4 {};
 			}
 		} else {
 			for (size_t lane = 0; lane < count && result.error.empty(); lane++) {
@@ -252,10 +262,21 @@ ExecResult Run(const Shader& shader, const Lanes& lanes, uint64_t input_mask) {
 						}
 						break;
 					case spv::OpUConvert: r[0] = a[0]; break;
-					case spv::OpShiftRightLogical: r[0] = b[0] >= 32u ? 0u : (a[0] >> b[0]); break;
-					case spv::OpShiftLeftLogical: r[0] = b[0] >= 32u ? 0u : (a[0] << b[0]); break;
-					case spv::OpBitwiseAnd: r[0] = a[0] & b[0]; break;
-					case spv::OpBitwiseOr: r[0] = a[0] | b[0]; break;
+					case spv::OpShiftRightLogical:
+						for (uint32_t c = 0; c < 4; c++) r[c] = b[c] >= 32u ? 0u : (a[c] >> b[c]);
+						break;
+					case spv::OpShiftLeftLogical:
+						for (uint32_t c = 0; c < 4; c++) r[c] = b[c] >= 32u ? 0u : (a[c] << b[c]);
+						break;
+					case spv::OpBitwiseAnd:
+						for (uint32_t c = 0; c < 4; c++) r[c] = a[c] & b[c];
+						break;
+					case spv::OpBitwiseOr:
+						for (uint32_t c = 0; c < 4; c++) r[c] = a[c] | b[c];
+						break;
+					case spv::OpLogicalAnd: r[0] = a[0] != 0 && b[0] != 0 ? 1u : 0u; break;
+					case spv::OpINotEqual: r[0] = a[0] != b[0] ? 1u : 0u; break;
+					case spv::OpSelect: r = a[0] != 0 ? b : get(operand(5), lane); break;
 					default: result.error = "opcode " + std::to_string(static_cast<uint32_t>(op)) + " is not modelled"; break;
 				}
 				out[lane] = r;
@@ -290,8 +311,9 @@ Lanes PartialQuadLayout(uint32_t wave_size) {
 	return lanes;
 }
 
-void CheckPixelActiveIntersection(const Shader& shader, const Lanes& lanes, const std::string& label) {
-	const auto run = Run(shader, lanes, 0);
+void CheckPixelActiveIntersection(const Shader& shader, const Lanes& lanes, const std::string& label,
+                                  bool helpers_in_ballot = true) {
+	const auto run = Run(shader, lanes, 0, helpers_in_ballot);
 	Check(run.error.empty(), label + ": " + run.error);
 	if (!run.error.empty()) return;
 
@@ -407,6 +429,12 @@ int main() {
 		const auto pixel_shader = BuildDirectModule(Libs::Graphics::ShaderType::Pixel, wave_size);
 		CheckPixelActiveIntersection(pixel_shader, PartialQuadLayout(wave_size),
 		                             "fragment wave" + std::to_string(wave_size));
+		const auto quad_shader = BuildDirectModule(Libs::Graphics::ShaderType::Pixel, wave_size, true);
+		CheckPixelActiveIntersection(quad_shader, PartialQuadLayout(wave_size),
+		                             "fragment wave" + std::to_string(wave_size) + " quad lanes");
+		CheckPixelActiveIntersection(quad_shader, PartialQuadLayout(wave_size),
+		                             "fragment wave" + std::to_string(wave_size) + " quad lanes, helpers outside ballots",
+		                             false);
 		CheckComputeUnchanged(wave_size);
 	}
 	CheckEmitProgramPixelCapabilities();
