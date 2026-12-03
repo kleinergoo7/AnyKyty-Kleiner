@@ -634,7 +634,7 @@ void CheckGenericHeap(const std::vector<uint32_t>& spirv) {
 	Check(tools.Validate(spirv), "generic heap: the module validates: " + messages);
 	const auto                   instructions = Parse(spirv);
 	std::map<uint32_t, uint32_t> ints;
-	size_t                       uint_images = 0, sint_images = 0, float_images = 0, six_way = 0;
+	size_t                       uint_images = 0, sint_images = 0, float_images = 0, three_way = 0, six_way = 0;
 	for (const auto& inst: instructions) {
 		if (inst.op == spv::OpTypeInt && inst.words.size() == 4u) ints[inst.words[1]] = inst.words[3];
 	}
@@ -645,13 +645,17 @@ void CheckGenericHeap(const std::vector<uint32_t>& spirv) {
 			else if (sampled->second == 0u) ++uint_images;
 			else ++sint_images;
 		}
-		if (inst.op == spv::OpSwitch && (inst.words.size() - 3u) / 2u >= 5u) ++six_way;
+		if (inst.op == spv::OpSwitch) {
+			const auto cases = (inst.words.size() - 3u) / 2u;
+			if (cases == 3u) ++three_way;
+			if (cases >= 5u) ++six_way;
+		}
 	}
 	Check(float_images != 0u && uint_images != 0u && sint_images != 0u,
 	      "generic heap: float, uint and sint heap images are declared for the fixed kinds");
-	Check(six_way != 0u, "generic heap: the access switches over the six fixed arms");
-	std::printf("%s: generic heap: %zu float, %zu uint and %zu sint image types, %zu six-way switches, %zu words\n", g_name,
-	            float_images, uint_images, sint_images, six_way, spirv.size());
+	Check(three_way != 0u && six_way == 0u, "generic heap: the access folds the six fixed kinds into three numeric pairs");
+	std::printf("%s: generic heap: %zu float, %zu uint and %zu sint image types, %zu three-way and %zu six-way switches, %zu words\n",
+	            g_name, float_images, uint_images, sint_images, three_way, six_way, spirv.size());
 }
 
 void CheckBoundedTableDrops() {

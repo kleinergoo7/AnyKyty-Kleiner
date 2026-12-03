@@ -149,7 +149,8 @@ uint32_t CubeLayer(EmitterState& state, uint32_t value) {
 }
 
 uint32_t CoordF32(ValueEmitContext& ctx, const IR::MemoryInfo& mem, const IR::Inst& address,
-                  uint32_t first, uint32_t components, bool cube = false, uint32_t row = 0) {
+                  uint32_t first, uint32_t components, bool cube = false, uint32_t row = 0,
+                  uint32_t cube_flag = 0u) {
 	auto&    state = ctx.state;
 	uint32_t values[3] {AddressF32(ctx, mem, address, first)};
 	uint32_t count = 1;
@@ -159,7 +160,12 @@ uint32_t CoordF32(ValueEmitContext& ctx, const IR::MemoryInfo& mem, const IR::In
 		                      ? AddressF32(ctx, mem, address, first + index)
 		                      : ZeroF32(state);
 	}
-	if (cube) {
+	if (cube_flag != 0u) {
+		const auto f32 = TypeF32(state);
+		values[0] = Select(state, f32, cube_flag, CubeAxis(state, values[0]), values[0]);
+		values[1] = Select(state, f32, cube_flag, CubeAxis(state, values[1]), values[1]);
+		if (count == 3u) values[2] = Select(state, f32, cube_flag, CubeLayer(state, values[2]), values[2]);
+	} else if (cube) {
 		values[0] = CubeAxis(state, values[0]);
 		values[1] = CubeAxis(state, values[1]);
 		if (count == 3u) values[2] = CubeLayer(state, values[2]);
@@ -838,21 +844,53 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	auto& state = ctx.state;
 	if (view == IR::ImageResource::NoIndirectImage) view = ctx.Memory(inst).resource;
 	const auto& image = state.program.info.images.at(view);
-	if (image.table_capacity != 0u) return emit(view, ImageTableElement(ctx, inst, view, key_override));
-	if (image.indirect_root != view) return emit(view, 0u);
+	if (image.table_capacity != 0u) return emit(view, ImageTableElement(ctx, inst, view, key_override), 0u);
+	if (image.indirect_root != view) return emit(view, 0u, 0u);
+	const auto PairedCubeHeap = [&](uint32_t kinds) {
+		if (kinds < 2u || (kinds & 1u) != 0u) return false;
+		const auto& images = state.program.info.images;
+		for (uint32_t pair = 0; pair < kinds / 2u; ++pair) {
+			const auto& a = images[image.indirect_resources[pair * 2u + 1u]];
+			const auto& b = images[image.indirect_resources[pair * 2u + 2u]];
+			if (a.cube || !b.cube || a.dimension != b.dimension ||
+			    a.numeric_class != b.numeric_class || a.resource_class != b.resource_class ||
+			    IR::DescriptorBindingForImage(a) != IR::DescriptorBindingForImage(b) ||
+			    a.conversion_format != b.conversion_format || a.srgb_decode != b.srgb_decode ||
+			    a.shader_swizzle != b.shader_swizzle || a.mip_mode != b.mip_mode ||
+			    a.mip_count != b.mip_count || a.heap != b.heap ||
+			    a.table_capacity != b.table_capacity || a.r128 != b.r128 ||
+			    a.skip_degamma != b.skip_degamma) {
+				return false;
+			}
+		}
+		return true;
+	};
 	const auto heap_arms = [&](uint32_t entry, bool marked = true) {
 		if (marked) EmitHeapRead(state, entry);
 		const auto kinds = static_cast<uint32_t>(image.indirect_resources.size()) - 1u;
-		if (kinds == 1u) return emit(image.indirect_resources[1], entry);
+		if (kinds == 1u) return emit(image.indirect_resources[1], entry, 0u);
 		const auto element = Binary(state, spv::OpBitwiseAnd, TypeU32(state), entry,
 		                            ConstantU32(state, (1u << IR::ImageHeapKindShift) - 1u));
+		const auto kind_index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), entry,
+		                               ConstantU32(state, IR::ImageHeapKindShift));
+		if (PairedCubeHeap(kinds)) {
+			const auto cube_flag = Binary(
+			    state, spv::OpINotEqual, TypeBool(state),
+			    Binary(state, spv::OpBitwiseAnd, TypeU32(state), kind_index, ConstantU32(state, 1u)),
+			    ConstantU32(state, 0u));
+			const auto pair_count = kinds / 2u;
+			if (pair_count == 1u) return emit(image.indirect_resources[1u], element, cube_flag);
+			const auto EmitPair = [&](uint32_t pair) {
+				return emit(image.indirect_resources[pair * 2u + 1u], element, cube_flag);
+			};
+			return EmitIndexSwitch(
+			    state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), kind_index, ConstantU32(state, 1u)),
+			    pair_count, result_type, EmitPair);
+		}
 		const auto EmitKind = [&](uint32_t kind) {
-			return emit(image.indirect_resources[kind + 1u], element);
+			return emit(image.indirect_resources[kind + 1u], element, 0u);
 		};
-		return EmitIndexSwitch(state,
-		                       Binary(state, spv::OpShiftRightLogical, TypeU32(state), entry,
-		                              ConstantU32(state, IR::ImageHeapKindShift)),
-		                       kinds, result_type, EmitKind);
+		return EmitIndexSwitch(state, kind_index, kinds, result_type, EmitKind);
 	};
 	if (image.heap && IsDirectHeapImage(state, image)) {
 		if (state.flattened_srt_variable == 0 || image.indirect_resources.size() < 2u) {
@@ -866,7 +904,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		if (image.indirect_mapping_offset == IR::RuntimeImageBank)
 			bank = Binary(state, spv::OpBitwiseAnd, TypeU32(state), bank, ConstantU32(state, IR::ImageBankArmMask));
 		return EmitIndexSwitch(state, bank, static_cast<uint32_t>(image.indirect_resources.size()), result_type,
-		                       [&](uint32_t index) { return emit(image.indirect_resources[index], 0u); });
+		                       [&](uint32_t index) { return emit(image.indirect_resources[index], 0u, 0u); });
 	}
 	const auto* handle = inst.Arg(0).ResolveInstruction();
 	const auto* source = image.source < state.program.descriptor_sources.size()
@@ -945,7 +983,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	    ? Binary(state, spv::OpIAdd, TypeU32(state), selected, slot_bias) : 0u;
 	const auto EmitGroup = [&](uint32_t index) {
 		const auto& group = groups[index];
-		return emit(group.resource, group.count == 1u ? 0u : slot);
+		return emit(group.resource, group.count == 1u ? 0u : slot, 0u);
 	};
 	return groups.size() == 1u
 	           ? EmitGroup(0u)
@@ -985,8 +1023,8 @@ uint32_t EmitImageViewResult(ValueEmitContext& ctx, const IR::Inst& inst, const 
 	};
 	const auto value = EmitImageAccess(
 	    ctx, inst, mixed ? TypeU32Vector(state, 4) : native_type(view),
-	    [&](uint32_t resource, uint32_t array_index) {
-		    const auto native = emit(resource, array_index, native_type(resource));
+	    [&](uint32_t resource, uint32_t array_index, uint32_t cube_flag) {
+		    const auto native = emit(resource, array_index, native_type(resource), cube_flag);
 		    return mixed ? result_bits(resource, native) : native;
 	    },
 	    key_override, view);
@@ -1333,7 +1371,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (op == IR::ValueOpcode::ImageQueryDimensions) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);
 		ctx.Define(inst, EmitImageAccess(ctx, inst, TypeU32Vector(state, 4),
-		    [&](uint32_t resource, uint32_t array_index) {
+		    [&](uint32_t resource, uint32_t array_index, uint32_t) {
 			    return QueryDimensions(ctx, mem, *address, resource, array_index);
 		    }));
 		return;
@@ -1358,7 +1396,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);
 		const auto samplers = LoadImageSamplers(ctx, inst);
 		const auto lod = EmitImageAccess(ctx, inst, TypeF32Vector(state, 2),
-		    [&](uint32_t resource, uint32_t array_index) {
+		    [&](uint32_t resource, uint32_t array_index, uint32_t cube_flag) {
 			    const auto& candidate = state.program.info.images[resource];
 			    const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
 			    const auto query = state.builder.AllocateId();
@@ -1367,7 +1405,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			        MakeSampledImage(state, resource, sampler.id, 0u, array_index, sampler.dynamic),
 			        SampleCoordinates(state, sampler, resource, array_index,
 			                          CoordF32(ctx, mem, *address, 0, ImageDimensionInfoFor(candidate.dimension).spatial_components,
-			                                   candidate.cube, RowCenter(state, candidate.dimension)), true));
+			                                   candidate.cube, RowCenter(state, candidate.dimension), cube_flag), true));
 			    return query;
 		    });
 		uint32_t values[4] = {ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0),
@@ -1392,7 +1430,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		        state, condition, TypeU32Vector(state, 4), ConstantU32CompositeZero(state, 4),
 		        [&]() {
 			        return EmitImageResult(
-			            ctx, inst, [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
+			            ctx, inst, [&](uint32_t resource, uint32_t array_index, uint32_t result_type, uint32_t) {
 				        const auto& candidate = state.program.info.images[resource];
 				        const auto dimension = candidate.dimension;
 				        const auto& dimension_info = ImageDimensionInfoFor(dimension);
@@ -1417,7 +1455,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	if (op == IR::ValueOpcode::ImageWrite) {
 		EmitIfCondition(state, ctx.Arg(inst, 3), [&]() {
-			EmitImageAccess(ctx, inst, 0u, [&](uint32_t resource, uint32_t array_index) {
+			EmitImageAccess(ctx, inst, 0u, [&](uint32_t resource, uint32_t array_index, uint32_t) {
 				const auto& candidate = state.program.info.images[resource];
 				auto selected = mem;
 				selected.resource = resource;
@@ -1501,7 +1539,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				dref_value = layout.dref != NoImageComponent ? AddressF32(ctx, mem, *address, layout.dref) : ZeroF32(state);
 			}
 			const auto samplers = LoadImageSamplers(ctx, inst);
-			const auto EmitGather = [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
+			const auto EmitGather = [&](uint32_t resource, uint32_t array_index, uint32_t result_type,
+			                            uint32_t cube_flag) {
 				const auto& candidate = state.program.info.images[resource];
 				auto        arm_mem   = mem;
 				arm_mem.resource      = resource;
@@ -1510,7 +1549,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				const auto dimension = candidate.dimension;
 				const auto coord = CoordF32(ctx, mem, *address, layout.coord,
 				                            ImageDimensionInfoFor(dimension).coordinate_components,
-				                            candidate.cube, RowCenter(state, dimension));
+				                            candidate.cube, RowCenter(state, dimension), cube_flag);
 				uint32_t operand_mask = 0;
 				uint32_t offset = 0;
 				if (HasFlag(mem, Decoder::ImageSampleFlagGatherHorizontal)) {
@@ -1605,7 +1644,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			ctx.Fail(inst, "requires maintenance8 for a dynamic sample texel offset");
 		}
 		const auto samplers = LoadImageSamplers(ctx, inst);
-		const auto EmitSample = [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
+		const auto EmitSample = [&](uint32_t resource, uint32_t array_index, uint32_t result_type,
+		                            uint32_t cube_flag) {
 			const auto& candidate = state.program.info.images[resource];
 			const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
 			auto sample_operands = operands;
@@ -1630,7 +1670,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			const auto coord =
 			    CoordF32(ctx, mem, *address, layout.coord,
 			             ImageDimensionInfoFor(candidate.dimension).coordinate_components,
-			             candidate.cube, RowCenter(state, candidate.dimension));
+			             candidate.cube, RowCenter(state, candidate.dimension), cube_flag);
 			const auto sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
 			                                      sampler.dynamic);
 			const auto sample = state.builder.AllocateId();
@@ -1662,7 +1702,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 						    MakeSampledImage(state, resource, sampler.id, 0u, 0u, sampler.dynamic),
 						    SampleCoordinates(state, sampler, resource, 0u,
 						                      CoordF32(ctx, mem, *address, layout.coord, ImageDimensionInfoFor(candidate.dimension).spatial_components,
-						                               candidate.cube, RowCenter(state, candidate.dimension)), true));
+						                               candidate.cube, RowCenter(state, candidate.dimension), cube_flag), true));
 						lod = state.builder.AllocateId();
 						state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), lod,
 						                          query, 1u);
@@ -1783,7 +1823,7 @@ uint32_t EmitImageSampleLodAtKey(ValueEmitContext& ctx, const IR::Inst& sample, 
 	state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), coord, u, v);
 	return EmitImageResult(
 	    ctx, sample,
-	    [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
+	    [&](uint32_t resource, uint32_t array_index, uint32_t result_type, uint32_t) {
 		    const auto& candidate = state.program.info.images[resource];
 		    const auto  sampler   = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
 		    const auto  sampled   = MakeSampledImage(state, resource, sampler.id, 0u, array_index, sampler.dynamic);
