@@ -803,7 +803,7 @@ def review_payload(issue, pull, result, marker, follow_up, replies, head_files, 
     suggested = False
     if pull and action == "approve":
         if not complete or findings or any(FIX_MARKER in item["body"] for item in replies):
-            return "skip", []
+            action = "reply"
     if pull and action in ("reply", "reject"):
         comments = []
         locations = set()
@@ -849,7 +849,7 @@ def review_history(number, pull):
     return thread, sorted(replies, key=timestamp)
 
 
-def review(number, key, words, *, targeted=False, trigger=None, dry_run=False, deadline=None):
+def review(number, key, words, *, targeted=False, trigger=None, dry_run=False, deadline=None, head=None):
     deadline = min(deadline or float("inf"), time.monotonic() + REVIEW_SECONDS)
 
     def done(action, requests, reason=None):
@@ -864,7 +864,7 @@ def review(number, key, words, *, targeted=False, trigger=None, dry_run=False, d
             for method, endpoint, data in requests:
                 gh(endpoint, method=method, data=data)
             note(f"- Published a maintenance decision on #{number} ({action}).")
-        elif targeted:
+        else:
             note(f"- #{number}: {reason}")
         return action != "filtered"
 
@@ -872,6 +872,11 @@ def review(number, key, words, *, targeted=False, trigger=None, dry_run=False, d
     if issue["state"] != "open" or issue["locked"] or is_bot(issue):
         return done("filtered", [], "Thread is closed, locked, or opened by a bot.")
     pull = gh(pull_api(number)) if "pull_request" in issue else None
+    for _ in range(6):
+        if not pull or not head or pull["head"]["sha"] == head:
+            break
+        time.sleep(5)
+        pull = gh(pull_api(number))
     if targeted and not pull:
         raise RuntimeError("The selected number must be a pull request")
     if pull and (pull["draft"] or pull["base"]["ref"] != TARGET_BRANCH):
@@ -1216,7 +1221,8 @@ def run(mode):
         try:
             if mode == "merge":
                 merge(number, words)
-            elif review(number, key, words, trigger=trigger, deadline=deadline):
+            elif review(number, key, words, trigger=trigger, deadline=deadline,
+                        head=((event.get("pull_request") or {}).get("head") or {}).get("sha")):
                 handled += 1
                 if handled == 4:
                     break
@@ -1356,15 +1362,16 @@ def verify():
         "POST", issue_api(7, "/labels"), {"labels": ["automerge"]},
     )
     for complete, replies in [(False, []), (True, [{"body": FIX_MARKER}])]:
-        assert review_payload(issue, pull, approval, marker, False, replies, head_files, anchors, complete, words) == (
-            "skip", [],
-        )
+        action, requests = review_payload(issue, pull, approval, marker, False, replies, head_files, anchors, complete, words)
+        assert action == "reply" and [request[:2] for request in requests] == [("POST", pull_api(7, "/reviews"))]
+        assert "automerge" not in json.dumps(requests) and f"{MARKER}-approved" not in json.dumps(requests)
     assert review_payload(issue, pull, {**approval, "reason": ""}, marker, False, [], head_files, anchors, True, words) == (
         "skip", [],
     )
-    assert review_payload(issue, pull, {**approval, "findings": [finding]}, marker, False, [], head_files, anchors, True, words) == (
-        "skip", [],
-    )
+    action, requests = review_payload(issue, pull, {**approval, "findings": [finding]}, marker, False, [], head_files, anchors, True, words)
+    review_posts = [request for request in requests if request[1] == pull_api(7, "/reviews")]
+    assert action == "reply" and len(review_posts) == 1 and review_posts[0][2]["comments"]
+    assert not any(request[0] == "POST" and request[1] == issue_api(7, "/labels") for request in requests)
     revision = review_request(issue, pull, [], [], None, now)
     assert revision is not None and not revision[1]
     history = [contribution(revision[0], login=BOT, hours=2)]
