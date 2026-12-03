@@ -2168,6 +2168,7 @@ if(WIN32)
     if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
         set_property(TEST kyty_shim_prepared_variant_first_use kyty_shim_rt_stats_cache_isolation kyty_shim_warmup_release
                 kyty_shim_call_program_replay kyty_shim_known_pipeline_first_use
+                kyty_shim_compute_heap_images kyty_shim_compute_heap_forms
                 APPEND PROPERTY ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     endif()
