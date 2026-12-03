@@ -41,9 +41,11 @@ constexpr size_t ResidencyTraceMaxBytes = 16u << 20u;
 constexpr size_t ResidencyTraceMaxBinderEvents = 2'048;
 constexpr size_t ResidencyTraceMaxBinderRanges = 512;
 
+std::atomic<VkBuffer> g_single_mirror {VK_NULL_HANDLE};
+std::atomic<bool> g_has_split_mirror {false};
 std::mutex g_mirror_mutex;
-std::vector<vk::Buffer> g_mirror_buffers;
-PFN_vkCmdUpdateBuffer g_update_buffer = nullptr;
+std::vector<vk::Buffer> g_split_buffers;
+std::atomic<PFN_vkCmdUpdateBuffer> g_update_buffer {nullptr};
 
 bool WaitForDedicatedSparseBindsOnHost(const GraphicContext& graphics) {
 #if defined(_WIN32) && defined(ANYPS5_KYTY)
@@ -58,18 +60,23 @@ bool WaitForDedicatedSparseBindsOnHost(const GraphicContext& graphics) {
 #endif
 }
 
+bool IsMirrorBuffer(VkBuffer buffer) {
+	if (buffer == g_single_mirror.load(std::memory_order_relaxed)) return true;
+	if (g_has_split_mirror.load(std::memory_order_acquire)) {
+		const std::lock_guard lock(g_mirror_mutex);
+		return std::ranges::find(g_split_buffers, vk::Buffer(buffer)) != g_split_buffers.end();
+	}
+	return false;
+}
+
 void VKAPI_CALL UpdateOutsideMirror(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
                                     const void* data) {
-	PFN_vkCmdUpdateBuffer update;
-	{
-		const std::lock_guard lock(g_mirror_mutex);
-		if (std::ranges::find(g_mirror_buffers, vk::Buffer(buffer)) != g_mirror_buffers.end()) {
-			EXIT("[kyty-mirror] vkCmdUpdateBuffer into the mirror at 0x%" PRIx64 " (%" PRIu64
-			     " bytes): write through a stream buffer and vkCmdCopyBuffer\n",
-			     static_cast<uint64_t>(offset), static_cast<uint64_t>(size));
-		}
-		update = g_update_buffer;
+	if (IsMirrorBuffer(buffer)) {
+		EXIT("[kyty-mirror] vkCmdUpdateBuffer into the mirror at 0x%" PRIx64 " (%" PRIu64
+		     " bytes): write through a stream buffer and vkCmdCopyBuffer\n",
+		     static_cast<uint64_t>(offset), static_cast<uint64_t>(size));
 	}
+	const auto update = g_update_buffer.load(std::memory_order_acquire);
 	EXIT_IF(update == nullptr);
 	update(command, buffer, offset, size, data);
 }
@@ -451,10 +458,15 @@ GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> siz
 		const std::lock_guard lock(g_mirror_mutex);
 		auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
 		if (dispatch.vkCmdUpdateBuffer != UpdateOutsideMirror) {
-			g_update_buffer            = dispatch.vkCmdUpdateBuffer;
+			g_update_buffer.store(dispatch.vkCmdUpdateBuffer, std::memory_order_release);
 			dispatch.vkCmdUpdateBuffer = UpdateOutsideMirror;
 		}
-		for (const auto& storage: m_storage) g_mirror_buffers.push_back(storage.buffer);
+		if (m_storage.size() == 1) {
+			g_single_mirror.store(static_cast<VkBuffer>(m_storage.front().buffer), std::memory_order_relaxed);
+		} else {
+			for (const auto& storage: m_storage) g_split_buffers.push_back(storage.buffer);
+			g_has_split_mirror.store(true, std::memory_order_release);
+		}
 	}
 	StallSnapshot::Name(m_semaphore, "the mirror's sparse binds", true);
 	StallSnapshot::Register(this, "mirror", &GuestMirror::WriteSnapshot);
@@ -522,9 +534,13 @@ bool GuestMirror::CreateBuffers() {
 
 void GuestMirror::DestroyBuffers() {
 	const auto device = m_graphics.device;
-	if (!m_storage.empty()) {
+	if (m_storage.size() == 1) {
+		auto expected = static_cast<VkBuffer>(m_storage.front().buffer);
+		g_single_mirror.compare_exchange_strong(expected, VK_NULL_HANDLE);
+	} else if (!m_storage.empty()) {
 		const std::lock_guard lock(g_mirror_mutex);
-		for (const auto& storage: m_storage) std::erase(g_mirror_buffers, storage.buffer);
+		for (const auto& storage: m_storage) std::erase(g_split_buffers, storage.buffer);
+		g_has_split_mirror.store(!g_split_buffers.empty(), std::memory_order_release);
 	}
 	for (const auto& storage: m_storage) device.destroyBuffer(storage.buffer);
 	m_storage.clear();
