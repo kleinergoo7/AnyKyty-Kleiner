@@ -92,8 +92,8 @@ public:
 	void InvalidateGpuOrderedLabels(uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t OldestPriorityTick();
 	[[nodiscard]] bool PriorityOperationsPendingThrough(uint64_t tick);
-	void DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
-	                            const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
+	[[nodiscard]] uint64_t TrackGuestWrites(const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
+	void               FinishGuestWrites(uint64_t id);
 	void DeferHostOperation(Common::UniqueFunction<void>&& operation, bool priority = false);
 #if defined(ANYPS5_KYTY)
 	[[nodiscard]] uint64_t NewestPendingGuestOperation(uint64_t address, uint64_t size, uint64_t after);
@@ -137,8 +137,6 @@ private:
 	                                                 LabelProducer producer = LabelProducer::ReleaseMem,
 	                                                 std::span<const uint32_t> words = {},
 	                                                 bool gpu_ordered = false);
-	Common::UniqueFunction<void> TrackGuestOperation(Common::UniqueFunction<void>&&                     operation,
-	                                                 const std::vector<std::pair<uint64_t, uint64_t>>& ranges);
 
 	class CommandPool {
 	public:

@@ -1399,12 +1399,6 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 	}
 	read.publication    = slot->publication.Begin(pages_begin, pages_end, std::move(follower_pages));
 	m_inflight_readbacks.push_back({pages_begin, pages_end, read.recorded, read.publication});
-	if (read.followers.empty()) {
-		m_scheduler.DeferPriorityOperation(
-		    [request = read.publication] { request->copied.wait(false, std::memory_order_acquire); },
-		    pages_begin, pages_end - pages_begin);
-		return true;
-	}
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
 	ranges.reserve(read.followers.size() + 1);
 	ranges.emplace_back(pages_begin, pages_end - pages_begin);
@@ -1412,8 +1406,9 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 		m_inflight_readbacks.push_back({follower.page, follower.page + TRACKER_PAGE_SIZE, read.recorded, read.publication});
 		ranges.emplace_back(follower.page, TRACKER_PAGE_SIZE);
 	}
-	m_scheduler.DeferPriorityOperation(
-	    [request = read.publication] { request->copied.wait(false, std::memory_order_acquire); }, ranges);
+	read.guest_writes = m_scheduler.TrackGuestWrites(ranges);
+	m_scheduler.DeferHostOperation(
+	    [request = read.publication] { request->copied.wait(false, std::memory_order_acquire); }, true);
 	return true;
 }
 
@@ -1486,6 +1481,7 @@ void BufferCache::FinishReadbackQueueRead(ReadbackQueueRead& read, ReadbackTrace
 	read.slot->busy.store(false, std::memory_order_release);
 	read.publication->copied.store(true, std::memory_order_release);
 	read.publication->copied.notify_all();
+	m_scheduler.FinishGuestWrites(read.guest_writes);
 	if (trace) trace->publish = SteadyNs() - start;
 }
 
