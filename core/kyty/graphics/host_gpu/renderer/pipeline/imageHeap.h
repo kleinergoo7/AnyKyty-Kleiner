@@ -76,6 +76,16 @@ public:
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
 
+	struct ActiveListImage {
+		ImageId           image;
+		vk::ImageView     view       = nullptr;
+		vk::ImageLayout   layout     = vk::ImageLayout::eUndefined;
+		vk::Format        format     = vk::Format::eUndefined;
+		vk::ImageViewType view_type  = vk::ImageViewType::e2D;
+		uint32_t          base_level = 0;
+	};
+	[[nodiscard]] ActiveListImage FindActiveListImage(const void* owner, uint32_t resource) const;
+
 	struct ReadStats {
 		uint64_t readbacks     = 0;
 		uint64_t parked        = 0;
@@ -155,9 +165,15 @@ private:
 
 	struct Element {
 		std::vector<uint32_t> table_profiles;
-		Key      key;
-		ImageId  image;
-		uint64_t serial      = 0;
+		Key               key;
+		ImageId           image;
+		vk::ImageView     view       = nullptr;
+		vk::ImageLayout   layout     = vk::ImageLayout::eUndefined;
+		vk::Format        format     = vk::Format::eUndefined;
+		vk::ImageViewType view_type  = vk::ImageViewType::e2D;
+		uint32_t          base_level = 0;
+		uint32_t          base_layer = 0;
+		uint64_t          serial     = 0;
 		uint32_t kind        = 0;
 		uint32_t refs        = 0;
 		uint32_t born        = 0;
