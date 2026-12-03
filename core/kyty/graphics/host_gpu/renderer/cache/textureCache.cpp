@@ -461,21 +461,7 @@ void AddWrittenPages(RangeSet& written, uint64_t address, uint64_t size) {
 	if (size <= 1) {
 		return true;
 	}
-	const uint64_t splat  = uint64_t {code} * 0x0101010101010101ull;
-	size_t         offset = 0;
-	for (; offset + sizeof(uint64_t) <= size; offset += sizeof(uint64_t)) {
-		uint64_t word = 0;
-		std::memcpy(&word, data + offset, sizeof(word));
-		if (word != splat) {
-			return false;
-		}
-	}
-	for (; offset < size; ++offset) {
-		if (data[offset] != code) {
-			return false;
-		}
-	}
-	return true;
+	return data[0] == code && std::memcmp(data, data + 1, size - 1) == 0;
 }
 
 [[nodiscard]] uint8_t ReadUniformColorClearCode(const TextureCache::ImageDesc& desc,
@@ -1129,6 +1115,9 @@ bool TextureCache::ArmDccMetadataWatch(GuestRange viewed, uint64_t expected_view
 			targets.push_back(viewed);
 		}
 	}
+	for (const auto& [begin, span]: runs) {
+		m_dcc_watched_runs.Add(begin, span);
+	}
 	m_dcc_watch_begin.store(m_dcc_watched_pages.begin()->first, std::memory_order_release);
 	m_dcc_watch_end.store(m_dcc_watched_pages.rbegin()->first + TRACKER_PAGE_SIZE, std::memory_order_release);
 	m_dcc_watch_count.store(m_dcc_watched_pages.size(), std::memory_order_release);
@@ -1165,13 +1154,7 @@ bool TextureCache::IsDccMetadataWatched(GuestRange viewed, const ColorClearWatch
 	const auto         pages_present = [&](GuestRange range) KYTY_REQUIRES(m_dcc_watch_lock) {
 		const auto first = Common::AlignDown(range.address, TRACKER_PAGE_SIZE);
 		const auto end   = Common::AlignUp(range.End(), TRACKER_PAGE_SIZE);
-		auto       it    = m_dcc_watched_pages.lower_bound(first);
-		for (auto page = first; page < end; page += TRACKER_PAGE_SIZE, ++it) {
-			if (it == m_dcc_watched_pages.end() || it->first != page) {
-				return false;
-			}
-		}
-		return true;
+		return m_dcc_watched_runs.Contains(first, end - first);
 	};
 	if (!pages_present(viewed)) {
 		return false;
@@ -1215,6 +1198,9 @@ void TextureCache::DisarmDccMetadataWatch(uint64_t address, uint64_t size, bool 
 			}
 			it = m_dcc_watched_pages.erase(it);
 		}
+		for (const auto& [begin, span]: runs) {
+			m_dcc_watched_runs.Subtract(begin, span);
+		}
 		if (m_dcc_watched_pages.empty()) {
 			m_dcc_watch_begin.store(UINT64_MAX, std::memory_order_release);
 			m_dcc_watch_end.store(0, std::memory_order_release);
@@ -1251,6 +1237,7 @@ void TextureCache::ClearDccMetadataWatch() {
 		AppendWatchedPage(runs, page);
 	}
 	m_dcc_watched_pages.clear();
+	m_dcc_watched_runs.Clear();
 	m_dcc_watch_begin.store(UINT64_MAX, std::memory_order_release);
 	m_dcc_watch_end.store(0, std::memory_order_release);
 	m_dcc_watch_count.store(0, std::memory_order_release);
