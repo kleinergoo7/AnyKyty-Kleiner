@@ -5099,9 +5099,17 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		}
 	}
 	for (size_t i = 0; i < stages.size(); i++) {
-		if (stages[i]->template_stage == nullptr || rebind[i]) {
-			stages[i]->template_stage = nullptr;
-			RebindImages(*stages[i]);
+		auto& stage = *stages[i];
+		if (rebind[i]) {
+			const auto& source = *stage.template_stage;
+			for (auto mask = stage.template_images; mask != 0; mask &= mask - 1) {
+				const auto index = std::countr_zero(mask);
+				stage.images[index].desc = source.images[index].desc;
+			}
+			stage.template_stage = nullptr;
+		}
+		if (stage.template_stage == nullptr) {
+			RebindImages(stage);
 		}
 	}
 	auto& cache = m_context.GetTextureCache();
