@@ -5572,6 +5572,24 @@ bool TextureCache::IsRegionGpuModified(uint64_t address, uint64_t size, bool inc
 	return modified;
 }
 
+std::optional<bool> TextureCache::TryIsRegionGpuModified(uint64_t address, uint64_t size,
+                                                         bool include_depth_aliases) KYTY_NO_THREAD_SAFETY_ANALYSIS {
+	if (!GuestRange {address, size}.Valid() || !MayHoldImages(address, size)) {
+		return false;
+	}
+	if (!m_lock.TryLockSpinning()) {
+		return std::nullopt;
+	}
+	std::unique_lock lock {m_lock, std::adopt_lock};
+	bool             modified = false;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		const bool aliases_modified_depth = include_depth_aliases && image.depth_id && m_slot_images[image.depth_id].IsGpuModified();
+		modified = !image.IsDefinitelyCpuDirty() && (image.depth_id ? aliases_modified_depth : image.IsGpuModified());
+		return modified;
+	});
+	return modified;
+}
+
 bool TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	DisarmDccMetadataWatch(address, size, true);
 	DropPendingMetaClearsAround(address, size);
