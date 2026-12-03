@@ -723,3 +723,498 @@ extern "C" int RunKytyGpuOrderedReleaseMemTest() {
 extern "C" int RunKytyGuestCpuReadTest() {
 	return RunProbe("kyty_shim_cross_queue_label_guest_cpu_read", ProbeGuestCpuRead);
 }
+
+namespace {
+
+const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
+	constexpr uint64_t Page = 0x4000;
+	constexpr uint64_t RegionSize = 0x400000;
+	constexpr uint64_t Mapped = 3 * RegionSize;
+	constexpr int CpuReadWrite = 0x03;
+	constexpr uint32_t InitialVal = 0x11111111u;
+	constexpr uint32_t Target1 = 0x42420001u;
+	constexpr uint32_t UnrelatedVal = 0x42420099u;
+	constexpr uint32_t Done1 = 0xCAFE0001u;
+	constexpr uint32_t Target2 = 0x42420002u;
+	constexpr uint32_t Done2 = 0xCAFE0002u;
+	constexpr uint32_t Target3Hi = 0x42420003u;
+	constexpr uint32_t Done3 = 0xCAFE0003u;
+
+	void* guest = nullptr;
+	Require(sceKernelMapFlexibleMemory(&guest, Mapped, CpuReadWrite, 0) == 0 && guest != nullptr,
+	        "could not map guest test memory");
+	std::memset(guest, 0, Mapped);
+	const auto raw = reinterpret_cast<uint64_t>(guest);
+	const auto region0 = (raw + RegionSize - 1u) & ~(RegionSize - 1u);
+	const auto region1 = region0 + RegionSize;
+	const auto code_target1 = region0 + 0 * Page;
+	const auto code_unrelated = region0 + 1 * Page;
+	const auto buf1 = region0 + 2 * Page;
+	const auto buf2 = region0 + 4 * Page;
+	const auto buf3 = region0 + 5 * Page;
+	const auto buf4 = region0 + 6 * Page;
+	const auto buf5 = region0 + 7 * Page;
+	const auto buf6 = region0 + 8 * Page;
+	const auto buf_q = region0 + 9 * Page;
+	const auto buf_u = region1;
+	const auto ctrl = region1 + Page;
+
+	const auto label1 = buf1 + 4;
+	const auto unrelated = buf_u + 4;
+	const auto label2 = buf2 + 4;
+	const auto label3 = buf3 + 8;
+	const auto label4 = buf4 + 8;
+	const auto label5 = buf5 + 8;
+	const auto label6 = buf6 + 4;
+	const auto label_q = buf_q + 4;
+
+	const auto done1_addr = ctrl + 0x00;
+	const auto q1_done_addr = ctrl + 0x10;
+	const auto done2_addr = ctrl + 0x20;
+	const auto done3_addr = ctrl + 0x30;
+	const auto done4_addr = ctrl + 0x40;
+	const auto done5_addr = ctrl + 0x50;
+	const auto done6_addr = ctrl + 0x60;
+	const auto done_q_addr = ctrl + 0x70;
+	const auto blocker_addr = ctrl + 0x80;
+
+	const auto* done1 = reinterpret_cast<volatile uint32_t*>(done1_addr);
+	const auto* q1_done = reinterpret_cast<volatile uint32_t*>(q1_done_addr);
+	const auto* done2 = reinterpret_cast<volatile uint32_t*>(done2_addr);
+	const auto* done3 = reinterpret_cast<volatile uint32_t*>(done3_addr);
+	const auto* done4 = reinterpret_cast<volatile uint32_t*>(done4_addr);
+	const auto* done5 = reinterpret_cast<volatile uint32_t*>(done5_addr);
+	const auto* done6 = reinterpret_cast<volatile uint32_t*>(done6_addr);
+	const auto* done_q = reinterpret_cast<volatile uint32_t*>(done_q_addr);
+	auto*       blocker = reinterpret_cast<volatile uint32_t*>(blocker_addr);
+
+	const std::array ShaderTarget1 {
+	    0x7e0002ffu, Target1,
+	    0xe0700004u, 0x80000000u,
+	    0xbf810000u,
+	};
+	const std::array ShaderUnrelated {
+	    0x7e0002ffu, UnrelatedVal,
+	    0xe0700004u, 0x80000000u,
+	    0xbf810000u,
+	};
+	std::memcpy(reinterpret_cast<void*>(code_target1), ShaderTarget1.data(), sizeof(ShaderTarget1));
+	std::memcpy(reinterpret_cast<void*>(code_unrelated), ShaderUnrelated.data(), sizeof(ShaderUnrelated));
+	ShaderMapUserData(code_target1, {.type = Prospero::ShaderBinaryType::kCs,
+	                                 .code_size_bytes = static_cast<uint32_t>(sizeof(ShaderTarget1))});
+	ShaderMapUserData(code_unrelated, {.type = Prospero::ShaderBinaryType::kCs,
+	                                   .code_size_bytes = static_cast<uint32_t>(sizeof(ShaderUnrelated))});
+
+	const auto low = [](uint64_t value) { return static_cast<uint32_t>(value); };
+	const auto high = [](uint64_t value) { return static_cast<uint32_t>(value >> 32u); };
+	constexpr uint32_t Format32UInt = 20;
+	constexpr uint32_t Control = (0x01016facu & ~(0x7fu << 12u)) | (Format32UInt << 12u) | (3u << 28u);
+	constexpr uint32_t MemEqual = 0x13;
+
+	const auto wait_word = [](const volatile uint32_t* ptr, uint32_t expected) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+		while (*ptr != expected && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		return *ptr == expected;
+	};
+
+	const char* failure = nullptr;
+	{
+		RenderContext renderer(graphics);
+		renderer.InitializeGpu(nullptr);
+		auto& gpu = renderer.GetGpu();
+		auto& scheduler = renderer.GetCommandScheduler();
+		auto& buffers = renderer.GetBufferCache();
+		const auto wait_compare_submits = [&](uint64_t target) {
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			while (gpu.LabelCompareSubmits() < target && std::chrono::steady_clock::now() < deadline) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			return gpu.LabelCompareSubmits() >= target;
+		};
+
+		const std::array<uint32_t, 1> init_nop {0x80000000u};
+		gpu.Submit(init_nop);
+		gpu.WaitForIdle();
+
+		const auto mark_dirty = [&](uint64_t addr, uint32_t value, uint64_t dirty_bytes = 64) {
+			gpu.SendCommandSync([&] {
+				(void)buffers.ObtainRange(addr, dirty_bytes, true, true);
+				buffers.FillBuffer(addr, 4, value, false);
+				scheduler.Flush();
+			});
+		};
+		const auto unblock_label = [&](uint64_t addr, uint64_t value, uint32_t bytes) {
+			buffers.InvalidateMemory(addr, bytes, true);
+			std::memcpy(reinterpret_cast<void*>(addr), &value, bytes);
+		};
+
+		const std::array<uint32_t, 12> wait1_cmd {
+		    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(label1), high(label1), Target1, UINT32_MAX, 0,
+		    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(done1_addr), high(done1_addr), Done1,
+		};
+		const std::array<uint32_t, 34> unrelated_cmd {
+		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(code_unrelated >> 8u),
+		    static_cast<uint32_t>(code_unrelated >> 40u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, 0,
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213, (4u << 1u),
+		    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 1u, 1u, 1u,
+		    KYTY_PM4(6, Pm4::IT_SET_SH_REG, 0), 0x240, low(buf_u),
+		    static_cast<uint32_t>((buf_u >> 32u) & 0xffffu), Page, Control,
+		    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1u, 1u, 1u, 0x41,
+		    KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x528, (1u << 29u) | (3u << 24u),
+		    low(q1_done_addr), high(q1_done_addr), 1u, 0, 0,
+		};
+		const std::array<uint32_t, 26> target1_cmd {
+		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(code_target1 >> 8u),
+		    static_cast<uint32_t>(code_target1 >> 40u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, 0,
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213, (4u << 1u),
+		    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 1u, 1u, 1u,
+		    KYTY_PM4(6, Pm4::IT_SET_SH_REG, 0), 0x240, low(buf1),
+		    static_cast<uint32_t>((buf1 >> 32u) & 0xffffu), Page, Control,
+		    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1u, 1u, 1u, 0x41,
+		};
+		const std::array<uint32_t, 12> wait2_cmd {
+		    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(label2), high(label2), Target2, UINT32_MAX, 0,
+		    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(done2_addr), high(done2_addr), Done2,
+		};
+		const uint64_t target3_64 = (uint64_t {Target3Hi} << 32u) | InitialVal;
+		const auto make_wait64 = [&](uint64_t lbl, uint64_t daddr) {
+			return std::array<uint32_t, 14> {
+			    KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0), MemEqual, low(lbl), high(lbl),
+			    static_cast<uint32_t>(target3_64), static_cast<uint32_t>(target3_64 >> 32u),
+			    UINT32_MAX, UINT32_MAX, 0,
+			    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(daddr), high(daddr), Done3,
+			};
+		};
+		const auto wait3_cmd = make_wait64(label3, done3_addr);
+		const auto wait4_cmd = make_wait64(label4, done4_addr);
+		const auto wait5_cmd = make_wait64(label5, done5_addr);
+		const std::array<uint32_t, 12> wait6_cmd {
+		    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(label6), high(label6), Target1, UINT32_MAX, 0,
+		    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(done6_addr), high(done6_addr), Done1,
+		};
+		const std::array<uint32_t, 7> blocker_cmd {
+		    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(blocker_addr), high(blocker_addr), 1u, UINT32_MAX, 0,
+		};
+		const std::array<uint32_t, 26> target_q_cmd {
+		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(code_target1 >> 8u),
+		    static_cast<uint32_t>(code_target1 >> 40u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, 0,
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213, (4u << 1u),
+		    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 1u, 1u, 1u,
+		    KYTY_PM4(6, Pm4::IT_SET_SH_REG, 0), 0x240, low(buf_q),
+		    static_cast<uint32_t>((buf_q >> 32u) & 0xffffu), Page, Control,
+		    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1u, 1u, 1u, 0x41,
+		};
+		const std::array<uint32_t, 12> wait_q_cmd {
+		    KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), MemEqual, low(label_q), high(label_q), Target1, UINT32_MAX, 0,
+		    KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 1u << 8u, low(done_q_addr), high(done_q_addr), Done1,
+		};
+
+		const std::array<uint32_t, 34> warm_target1_cmd {
+		    KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), 0x20c, static_cast<uint32_t>(code_target1 >> 8u),
+		    static_cast<uint32_t>(code_target1 >> 40u),
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x212, 0,
+		    KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), 0x213, (4u << 1u),
+		    KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), 0x207, 1u, 1u, 1u,
+		    KYTY_PM4(6, Pm4::IT_SET_SH_REG, 0), 0x240, low(buf_u),
+		    static_cast<uint32_t>((buf_u >> 32u) & 0xffffu), Page, Control,
+		    KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1u, 1u, 1u, 0x41,
+		    KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x528, (1u << 29u) | (3u << 24u),
+		    low(q1_done_addr), high(q1_done_addr), Done1, 0, 0,
+		};
+
+		gpu.SubmitCompute(0x20, warm_target1_cmd);
+		if (!wait_word(q1_done, Done1)) {
+			failure = "warmup target1 shader dispatch did not complete";
+		} else {
+			gpu.WaitForIdle();
+			buffers.InvalidateMemory(q1_done_addr, sizeof(uint32_t), true);
+			buffers.InvalidateMemory(buf_u, Page, true);
+			*reinterpret_cast<volatile uint32_t*>(q1_done_addr) = 0u;
+		}
+
+		uint64_t idle_compares_out = 0;
+		uint64_t unrelated_delta_out = 0;
+		uint64_t base_cmp = 0;
+		if (failure == nullptr) {
+			mark_dirty(unrelated, InitialVal);
+			mark_dirty(label1, InitialVal);
+			base_cmp = gpu.LabelCompareSubmits();
+			gpu.Submit(wait1_cmd);
+			if (!wait_compare_submits(base_cmp + 1)) {
+				failure = "idle shader wait did not submit initial CompareWaitLabel";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				const auto idle_compares = gpu.LabelCompareSubmits() - base_cmp;
+				idle_compares_out = idle_compares;
+				if (*done1 != 0) {
+					failure = "idle shader wait unexpectedly passed";
+				} else if (idle_compares != 1) {
+					std::fprintf(stderr, "idle shader wait compares=%llu\n",
+					             static_cast<unsigned long long>(idle_compares));
+					failure = "idle shader wait re-submitted CompareWaitLabel during backoff";
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			const auto before_q1 = gpu.LabelCompareSubmits();
+			gpu.SubmitCompute(0x20, unrelated_cmd);
+			if (!wait_word(q1_done, 1)) {
+				failure = "unrelated compute-queue work did not complete";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(15));
+				const auto delta_compares = gpu.LabelCompareSubmits() - before_q1;
+				unrelated_delta_out = delta_compares;
+				if (*done1 != 0) {
+					failure = "unrelated compute-queue write unblocked queue 0 wait";
+				} else if (delta_compares != 0) {
+					std::fprintf(stderr, "unrelated delta_compares=%llu\n",
+					             static_cast<unsigned long long>(delta_compares));
+					failure = "unrelated compute-queue write re-triggered CompareWaitLabel";
+				}
+			}
+		}
+
+		if (failure == nullptr) {
+			const auto         before_cmd = gpu.LabelCompareSubmits();
+			std::atomic<bool>  host_cmd_ran {false};
+			gpu.SendCommand([&] { host_cmd_ran.store(true, std::memory_order_release); });
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			while (!host_cmd_ran.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+			if (!host_cmd_ran.load(std::memory_order_acquire) || *done1 != 0 ||
+			    gpu.LabelCompareSubmits() != before_cmd) {
+				failure = "queued host command re-triggered CompareWaitLabel on unchanged label";
+			}
+		}
+
+		if (failure == nullptr) {
+			const auto before_wake = gpu.LabelCompareSubmits();
+			const auto wake_start  = std::chrono::steady_clock::now();
+			gpu.SubmitCompute(0x20, target1_cmd);
+			if (!wait_word(done1, Done1)) {
+				failure = "cross-queue shader write did not wake blocked CompareWaitLabel wait";
+			} else {
+				const auto wake_us = std::chrono::duration_cast<std::chrono::microseconds>(
+				    std::chrono::steady_clock::now() - wake_start).count();
+				const auto wake_compares = gpu.LabelCompareSubmits() - before_wake;
+				if (wake_compares != 1) {
+					std::fprintf(stderr, "wake_compares=%llu\n", static_cast<unsigned long long>(wake_compares));
+					failure = "cross-queue shader wake submitted unexpected CompareWaitLabel count";
+				} else {
+					std::printf("kyty_shim_shader_wait_poll: idle_compares=%llu unrelated_delta_compares=%llu "
+					            "wake_us=%lld wake_compares=1\n",
+					            static_cast<unsigned long long>(idle_compares_out),
+					            static_cast<unsigned long long>(unrelated_delta_out),
+					            static_cast<long long>(wake_us));
+				}
+			}
+		}
+		if (failure != nullptr) {
+			unblock_label(label1, Target1, 4);
+		}
+		gpu.WaitForIdle();
+
+		if (failure == nullptr) {
+			mark_dirty(label_q, InitialVal);
+			base_cmp = gpu.LabelCompareSubmits();
+			gpu.SubmitCompute(0x20, blocker_cmd);
+			gpu.SubmitCompute(0x20, target_q_cmd);
+			gpu.Submit(wait_q_cmd);
+			if (!wait_compare_submits(base_cmp + 1)) {
+				failure = "queued-command wait did not submit initial CompareWaitLabel";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				if (*done_q != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+					failure = "queued-command wait passed early or spun while compute write was queued";
+				} else {
+					*blocker = 1u;
+					if (!wait_word(done_q, Done1) || gpu.LabelCompareSubmits() - base_cmp != 2) {
+						failure = "already-queued compute write did not wake wait cleanly";
+					}
+				}
+			}
+			*blocker = 1u;
+			if (failure != nullptr) {
+				unblock_label(label_q, Target1, 4);
+			}
+		}
+		gpu.WaitForIdle();
+
+		if (failure == nullptr) {
+			mark_dirty(label2, InitialVal);
+			base_cmp = gpu.LabelCompareSubmits();
+			gpu.Submit(wait2_cmd);
+			if (!wait_compare_submits(base_cmp + 1)) {
+				failure = "host-write shader wait did not submit initial CompareWaitLabel";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				if (*done2 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+					failure = "host-write shader wait passed early or spun before invalidation";
+				} else {
+					buffers.InvalidateMemory(label2, 4, true);
+					*reinterpret_cast<volatile uint32_t*>(label2) = Target2;
+					if (!wait_word(done2, Done2) || gpu.LabelCompareSubmits() - base_cmp != 1) {
+						failure = "host invalidation and CPU write did not wake wait without extra compare";
+					}
+				}
+			}
+			if (failure != nullptr) {
+				unblock_label(label2, Target2, 4);
+			}
+		}
+		gpu.WaitForIdle();
+
+		if (failure == nullptr) {
+			mark_dirty(label3, InitialVal, 4);
+			base_cmp = gpu.LabelCompareSubmits();
+			gpu.Submit(wait3_cmd);
+			if (!wait_compare_submits(base_cmp + 1)) {
+				failure = "cpu-upper-word 64-bit wait did not submit initial CompareWaitLabel";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				if (*done3 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+					failure = "cpu-upper-word 64-bit wait passed early or spun";
+				} else {
+					if (!gpu.HoldSubmissions(1000)) {
+						failure = "could not hold submissions for cpu-upper-word write";
+					} else {
+						buffers.InvalidateMemory(label3 + 4, 4, true);
+						*reinterpret_cast<volatile uint32_t*>(label3 + 4) = Target3Hi;
+						gpu.ReleaseSubmissions();
+						const bool woken3 = wait_word(done3, Done3);
+						const auto cmp3 = gpu.LabelCompareSubmits() - base_cmp;
+						if (!woken3 || cmp3 != 1) {
+							std::fprintf(stderr, "label3 done=0x%x compares=%llu\n", *done3,
+							             static_cast<unsigned long long>(cmp3));
+							failure = "cpu partial upper-word write did not wake 64-bit shader-byte wait";
+						}
+					}
+				}
+			}
+			if (failure != nullptr) {
+				unblock_label(label3, target3_64, 8);
+			}
+		}
+		gpu.WaitForIdle();
+
+		uint64_t replayed_compares = 0;
+		if (failure == nullptr && gpu.Pipelined()) {
+			mark_dirty(label4, InitialVal, 4);
+			base_cmp = gpu.LabelCompareSubmits();
+			gpu.Submit(wait4_cmd);
+			if (!wait_compare_submits(base_cmp + 1)) {
+				failure = "replayed-write 64-bit wait did not submit initial CompareWaitLabel";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				if (*done4 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+					failure = "replayed-write 64-bit wait passed early or spun";
+				} else {
+					Libs::LibKernel::Memory::WriteBacking(label4 + 4, &Target3Hi, sizeof(Target3Hi));
+					renderer.PublishReplayedWrite(label4 + 4, sizeof(Target3Hi));
+					const bool woken4 = wait_word(done4, Done3);
+					const auto cmp4 = gpu.LabelCompareSubmits() - base_cmp;
+					replayed_compares = cmp4;
+					if (!woken4 || (cmp4 != 1 && cmp4 != 2)) {
+						std::fprintf(stderr, "label4 done=0x%x compares=%llu\n", *done4,
+						             static_cast<unsigned long long>(cmp4));
+						failure = "replayed upper-word write did not wake 64-bit shader-byte wait";
+					}
+				}
+			}
+			if (failure != nullptr) {
+				unblock_label(label4, target3_64, 8);
+			}
+		}
+		gpu.WaitForIdle();
+
+		if (failure == nullptr) {
+			mark_dirty(label5, InitialVal, 4);
+			base_cmp = gpu.LabelCompareSubmits();
+			gpu.Submit(wait5_cmd);
+			if (!wait_compare_submits(base_cmp + 1)) {
+				failure = "fill-buffer 64-bit wait did not submit initial CompareWaitLabel";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				if (*done5 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+					failure = "fill-buffer 64-bit wait passed early or spun";
+				} else {
+					gpu.SendCommand([&] {
+						(void)buffers.ObtainRange(label5 + 4, 4, true, true);
+						buffers.FillBuffer(label5 + 4, 4, Target3Hi, false);
+						scheduler.Flush();
+					});
+					const bool woken5 = wait_word(done5, Done3);
+					const auto cmp5 = gpu.LabelCompareSubmits() - base_cmp;
+					if (!woken5 || cmp5 != 2) {
+						std::fprintf(stderr, "label5 done=0x%x compares=%llu\n", *done5,
+						             static_cast<unsigned long long>(cmp5));
+						failure = "FillBuffer partial upper-word write did not wake 64-bit shader-byte wait";
+					}
+				}
+			}
+			if (failure != nullptr) {
+				unblock_label(label5, target3_64, 8);
+			}
+		}
+		gpu.WaitForIdle();
+
+		if (failure == nullptr) {
+			mark_dirty(label6, InitialVal);
+			base_cmp = gpu.LabelCompareSubmits();
+			gpu.Submit(wait6_cmd);
+			if (!wait_compare_submits(base_cmp + 1)) {
+				failure = "bda-epoch wait did not submit initial CompareWaitLabel";
+			} else {
+				std::this_thread::sleep_for(std::chrono::milliseconds(40));
+				if (*done6 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+					failure = "bda-epoch wait passed early or spun";
+				} else {
+					gpu.SendCommand([&] {
+						const auto [buf, off] = buffers.ObtainRange(label6, 4, false);
+						scheduler.Current().Handle().fillBuffer(buf->Handle(), off, 4, Target1);
+						buffers.NoteDeviceAddressUse();
+						scheduler.Flush();
+					});
+					const bool woken6 = wait_word(done6, Done1);
+					const auto cmp6 = gpu.LabelCompareSubmits() - base_cmp;
+					if (!woken6 || cmp6 != 2) {
+						std::fprintf(stderr, "label6 done=0x%x compares=%llu\n", *done6,
+						             static_cast<unsigned long long>(cmp6));
+						failure = "NoteDeviceAddressUse write did not wake shader-byte wait";
+					} else {
+						std::printf("kyty_shim_shader_wait_poll: replayed_compares=%llu\n",
+						            static_cast<unsigned long long>(replayed_compares));
+					}
+				}
+			}
+			if (failure != nullptr) {
+				unblock_label(label6, Target1, 4);
+			}
+		}
+
+		gpu.WaitForIdle();
+		gpu.SendCommandSync([&] {
+			BufferCacheTestAccess::DiscardGpuWrites(buffers, raw, Mapped);
+		});
+		renderer.UnmapMemory(raw, Mapped);
+		gpu.WaitForIdle();
+		renderer.ShutdownGpu();
+	}
+
+	Require(sceKernelMunmap(raw, Mapped) == 0, "could not unmap shader-wait test memory");
+	return failure;
+}
+
+}
+
+extern "C" int RunKytyShaderWaitPollTest() {
+	return RunProbe("kyty_shim_shader_wait_poll", ProbeShaderWaitPoll);
+}
