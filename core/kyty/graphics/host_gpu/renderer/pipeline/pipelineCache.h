@@ -331,6 +331,7 @@ struct PipelineStaticParameters {
 #endif
 	uint32_t                   mesh_layer_base                                    = 0;
 	uint32_t                   mesh_layer_count                                   = 0;
+	uint32_t                   mesh_corner_count                                  = 3;
 };
 
 struct PipelineRenderingState {
@@ -555,6 +556,8 @@ public:
 	struct Pipeline {
 		vk::PipelineLayout      pipeline_layout       = nullptr;
 		vk::Pipeline            pipeline              = nullptr;
+		vk::Pipeline            mesh_compute_pipeline = nullptr;
+		bool                    mesh_record_push      = false;
 		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
 		vk::DescriptorSetLayout fragment_set_layout   = nullptr;
 		vk::ShaderStageFlags    push_stages;

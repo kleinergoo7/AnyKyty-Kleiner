@@ -797,6 +797,25 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		} else {
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
+		if (GpuBreadcrumbs::Enabled()) {
+			GpuBreadcrumbs::Entry entry {};
+			entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
+			entry.tag        = "Compute";
+			entry.tick       = m_context.GetCommandScheduler().CurrentTick();
+			entry.submission = GpuBreadcrumbs::LastSubmissionId();
+			entry.flags      = GpuBreadcrumbs::Flag::ComputePipeline;
+			entry.flags |= input_info.dispatch_indirect_threads ? GpuBreadcrumbs::Flag::Indirect : 0u;
+			entry.flags |= input_info.async_compute ? GpuBreadcrumbs::Flag::AsyncCompute : 0u;
+			entry.flags |= use_thread_dimensions ? GpuBreadcrumbs::Flag::ThreadDimensions : 0u;
+			entry.flags |= pipeline.uses_push_descriptors ? GpuBreadcrumbs::Flag::PushDescriptors : 0u;
+			entry.flags |= program.info.uses_image_heap ? GpuBreadcrumbs::Flag::ImageHeap : 0u;
+			entry.shader[0] = program.shader_hash;
+			entry.dim[0]    = input_info.workgroup_counts[0];
+			entry.dim[1]    = input_info.workgroup_counts[1];
+			entry.dim[2]    = input_info.workgroup_counts[2];
+			entry.instances = 1u;
+			GpuBreadcrumbs::Record(entry);
+		}
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 1 : 3);
 		NoteLinkedDispatch(*input_info.stage.module, pipeline);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
@@ -1145,6 +1164,23 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.NoteFirstGuestCommand(true);
 	vk_buffer.dispatchIndirect(stream.Handle(), scratch_offset);
+	if (GpuBreadcrumbs::Enabled()) {
+		GpuBreadcrumbs::Entry entry {};
+		entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
+		entry.tag        = "ComputeIndirect";
+		entry.tick       = m_context.GetCommandScheduler().CurrentTick();
+		entry.submission = GpuBreadcrumbs::LastSubmissionId();
+		entry.flags      = GpuBreadcrumbs::Flag::ComputePipeline | GpuBreadcrumbs::Flag::Indirect |
+		                   GpuBreadcrumbs::Flag::ThreadDimensions;
+		entry.flags |= pipeline.uses_push_descriptors ? GpuBreadcrumbs::Flag::PushDescriptors : 0u;
+		entry.flags |= program.info.uses_image_heap ? GpuBreadcrumbs::Flag::ImageHeap : 0u;
+		entry.shader[0] = program.shader_hash;
+		entry.dim[0]    = input_info.workgroup_counts[0];
+		entry.dim[1]    = input_info.workgroup_counts[1];
+		entry.dim[2]    = input_info.workgroup_counts[2];
+		entry.instances = 1u;
+		GpuBreadcrumbs::Record(entry);
+	}
 	NoteLinkedDispatch(*input_info.stage.module, pipeline);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
@@ -1340,6 +1376,26 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 0 : 2);
 		m_context.NoteFirstGuestCommand(true);
 		vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
+		if (GpuBreadcrumbs::Enabled()) {
+			GpuBreadcrumbs::Entry entry {};
+			entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
+			entry.tag        = "ComputeIndirect";
+			entry.tick       = m_context.GetCommandScheduler().CurrentTick();
+			entry.submission = GpuBreadcrumbs::LastSubmissionId();
+			entry.flags      = GpuBreadcrumbs::Flag::ComputePipeline | GpuBreadcrumbs::Flag::Indirect;
+			entry.flags |= input_info.async_compute ? GpuBreadcrumbs::Flag::AsyncCompute : 0u;
+			entry.flags |= pipeline.uses_push_descriptors ? GpuBreadcrumbs::Flag::PushDescriptors : 0u;
+			entry.flags |= program.info.uses_image_heap ? GpuBreadcrumbs::Flag::ImageHeap : 0u;
+			entry.shader[0] = program.shader_hash;
+			if (cpu_args) {
+				const auto limits = MaxWorkGroups(m_context.GetGraphics());
+				entry.dim[0] = std::min(args.x, limits[0]);
+				entry.dim[1] = std::min(args.y, limits[1]);
+				entry.dim[2] = std::min(args.z, limits[2]);
+			}
+			entry.instances = 1u;
+			GpuBreadcrumbs::Record(entry);
+		}
 		NoteLinkedDispatch(*input_info.stage.module, pipeline);
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 1 : 3);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);

@@ -820,6 +820,10 @@ void DefineInputs(EmitterState& state) {
 		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
 		add_builtin(IR::StageInputKind::NumWorkgroups, 3, "gl_NumWorkGroups");
 	}
+	if (state.program.stage == ShaderType::Mesh && state.profile.mesh_as_compute) {
+		add_builtin(IR::StageInputKind::WorkgroupId, 3, "gl_WorkGroupID");
+		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
+	}
 	if (state.lane_count == 2) {
 		add_builtin(IR::StageInputKind::LocalInvocationIndex, 1, "gl_LocalInvocationIndex");
 		if (std::ranges::any_of(state.inputs, [](const InputBinding& input) {
@@ -918,7 +922,8 @@ void DefineInputs(EmitterState& state) {
 			                            builtin);
 		}
 	}
-	if (state.program.info.subgroup_local_invocation_id || state.quad_lanes) {
+	if (state.program.info.subgroup_local_invocation_id || state.quad_lanes || state.profile.guest_wave32) {
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
 		const auto variable = DefineInterfaceVariable(state, TypeU32(state), spv::StorageClassInput,
 		                                              "gl_SubgroupInvocationID");
 		state.subgroup_local_invocation_id_variable = variable;
@@ -1082,23 +1087,26 @@ void DefineModule(EmitterState& state) {
 	DefineMarker(state);
 	if (state.program.stage == ShaderType::Mesh) {
 		state.mesh_guest_func = state.builder.AllocateId();
-		state.builder.RequireCapability(spv::CapabilityMeshShadingEXT);
-		state.builder.RequireExtension("SPV_EXT_mesh_shader");
-		constexpr spv::ExecutionMode output_modes[] = {spv::ExecutionModeOutputPoints,
-		                                               spv::ExecutionModeOutputLinesEXT,
-		                                               spv::ExecutionModeOutputTrianglesEXT};
-		state.builder.AddExecutionMode(
-		    state.main_func,
-		    output_modes[state.input_info.vertex->mesh.output_primitive_size - 1u]);
-		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeOutputVertices,
-		                               state.input_info.vertex->mesh.max_vertices);
-		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeOutputPrimitivesEXT,
-		                               state.input_info.vertex->mesh.max_primitives);
-		if (state.input_info.vertex->indirect_draw) {
-			const auto count   = ConstantU32(state, IR::PushData::MeshTaskPayloadDwordCount);
-			state.mesh_payload = DefineInterfaceVariable(
-			    state, state.builder.Type(spv::OpTypeArray, TypeU32(state), count),
-			    spv::StorageClassTaskPayloadWorkgroupEXT, "payload");
+		const auto& mesh = state.input_info.vertex->mesh;
+		if (!state.profile.mesh_as_compute) {
+			state.builder.RequireCapability(spv::CapabilityMeshShadingEXT);
+			state.builder.RequireExtension("SPV_EXT_mesh_shader");
+			constexpr spv::ExecutionMode output_modes[] = {spv::ExecutionModeOutputPoints,
+			                                               spv::ExecutionModeOutputLinesEXT,
+			                                               spv::ExecutionModeOutputTrianglesEXT};
+			state.builder.AddExecutionMode(
+			    state.main_func,
+			    output_modes[mesh.output_primitive_size - 1u]);
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeOutputVertices,
+			                               mesh.max_vertices);
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeOutputPrimitivesEXT,
+			                               mesh.max_primitives);
+			if (state.input_info.vertex->indirect_draw) {
+				const auto count   = ConstantU32(state, IR::PushData::MeshTaskPayloadDwordCount);
+				state.mesh_payload = DefineInterfaceVariable(
+				    state, state.builder.Type(spv::OpTypeArray, TypeU32(state), count),
+				    spv::StorageClassTaskPayloadWorkgroupEXT, "payload");
+			}
 		}
 	}
 	if (state.program.stage == ShaderType::TessellationControl ||
@@ -1119,7 +1127,8 @@ void DefineModule(EmitterState& state) {
 	const bool physical_addresses =
 	    state.program.info.uses_dma || state.program.info.uses_image_heap ||
 	    state.program.info.uses_device_address || state.program.info.ray_query_mirror ||
-	    state.program.info.uses_dispatch_threads || state.program.table_mode;
+	    state.program.info.uses_dispatch_threads || state.program.table_mode ||
+	    (state.program.stage == ShaderType::Mesh && state.profile.mesh_as_compute);
 	if (physical_addresses) {
 		state.builder.RequireCapability(spv::CapabilityInt64);
 		state.builder.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);
@@ -1169,14 +1178,14 @@ void DefineModule(EmitterState& state) {
 	    state.program.info.subgroup_ballot ||
 	    state.program.info.subgroup_shuffle ||
 	    state.program.info.subgroup_arithmetic || state.program.info.subgroup_local_invocation_id ||
-	    state.quad_lanes) {
+	    state.quad_lanes || state.profile.guest_wave32) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
 	}
 	if (state.lane_count == 2 || state.program.info.subgroup_ballot || state.program.info.ray_query_sites != 0 ||
-	    state.quad_lanes) {
+	    state.quad_lanes || state.profile.guest_wave32) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
 	}
-	if (state.program.info.subgroup_shuffle || state.quad_lanes) {
+	if (state.program.info.subgroup_shuffle || state.quad_lanes || state.profile.guest_wave32) {
 		state.builder.RequireCapability(spv::CapabilityGroupNonUniformShuffle);
 	}
 	if (state.program.info.subgroup_arithmetic) {

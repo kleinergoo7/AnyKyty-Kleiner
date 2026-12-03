@@ -2646,6 +2646,11 @@ PipelineCache::~PipelineCache() {
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
 			MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
+			// Mesh-as-compute creates a second compute pipeline; it is null otherwise.
+			// Created directly (not via MemoryTelemetry::Create), so destroy directly.
+			if (pipeline.mesh_compute_pipeline != nullptr) {
+				m_graphics.device.destroyPipeline(pipeline.mesh_compute_pipeline, nullptr);
+			}
 			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 			m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
@@ -2658,6 +2663,9 @@ PipelineCache::~PipelineCache() {
 	destroy(m_async_ready_compute);
 	for (const auto& native: m_async_native | std::views::values) {
 		MemoryTelemetry::Destroy(m_graphics.device, native.pipeline.pipeline);
+		if (native.pipeline.mesh_compute_pipeline != nullptr) {
+			m_graphics.device.destroyPipeline(native.pipeline.mesh_compute_pipeline, nullptr);
+		}
 		m_graphics.device.destroyPipelineLayout(native.pipeline.pipeline_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.descriptor_set_layout, nullptr);
 		m_graphics.device.destroyDescriptorSetLayout(native.pipeline.fragment_set_layout, nullptr);
@@ -3072,37 +3080,38 @@ bool PipelineCache::ResolveGraphicsPrograms(const HW::Context&    context,
 		                         .buffer_format != Prospero::BufferFormat::k32UInt);
 	}
 	if (mesh_active) {
-		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
 		auto& mesh              = vertex_info[0].mesh;
 		mesh.host_subgroup_size = m_graphics.subgroup_size;
-		const auto& limits      = m_graphics.mesh_shader_properties;
-		const auto  logical_threads =
-		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
-		const auto host_threads = ((logical_threads + mesh.wave_size - 1u) / mesh.wave_size) *
-		                          std::min(mesh.host_subgroup_size, mesh.wave_size);
-		if (host_threads > limits.maxMeshWorkGroupInvocations ||
-		    host_threads > limits.maxMeshWorkGroupSize[0] ||
-		    mesh.max_vertices > limits.maxMeshOutputVertices ||
-		    mesh.max_primitives > limits.maxMeshOutputPrimitives ||
-		    mesh.lds_size_dwords * sizeof(uint32_t) > limits.maxMeshSharedMemorySize) {
-			Common::SkipLog::Fail(Common::SkipLog::Cause::MeshLimits, vertex_params[0].hash);
-			static std::atomic_bool warned = false;
-			if (!warned.exchange(true, std::memory_order_relaxed)) {
-				Log::WriteToConsoleAndLog(fmt::format(
-				    "Warning: dropping mesh draws the host does not support (shader 0x{:016x}).\n",
-				    vertex_params[0].hash));
+		if (m_graphics.mesh_shader_enabled) {
+			const auto& limits      = m_graphics.mesh_shader_properties;
+			const auto  logical_threads =
+			    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
+			const auto host_threads = ((logical_threads + mesh.wave_size - 1u) / mesh.wave_size) *
+			                          std::min(mesh.host_subgroup_size, mesh.wave_size);
+			if (host_threads > limits.maxMeshWorkGroupInvocations ||
+			    host_threads > limits.maxMeshWorkGroupSize[0] ||
+			    mesh.max_vertices > limits.maxMeshOutputVertices ||
+			    mesh.max_primitives > limits.maxMeshOutputPrimitives ||
+			    mesh.lds_size_dwords * sizeof(uint32_t) > limits.maxMeshSharedMemorySize) {
+				Common::SkipLog::Fail(Common::SkipLog::Cause::MeshLimits, vertex_params[0].hash);
+				static std::atomic_bool warned = false;
+				if (!warned.exchange(true, std::memory_order_relaxed)) {
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "Warning: dropping mesh draws the host does not support (shader 0x{:016x}).\n",
+					    vertex_params[0].hash));
+				}
+				if (ahead != nullptr) {
+					ahead->reads.Fail(AheadRefusal::Stage);
+				}
+				return false;
 			}
-			if (ahead != nullptr) {
-				ahead->reads.Fail(AheadRefusal::Stage);
+			if (state.indirect_draw &&
+			    (mesh.lds_size_dwords + 2u + mesh.max_vertices +
+			     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
+			        limits.maxMeshPayloadAndSharedMemorySize) {
+				vertex_info[0].indirect_offsets = state.indirect_offsets;
+				vertex_info[0].indirect_draw    = true;
 			}
-			return false;
-		}
-		if (state.indirect_draw &&
-		    (mesh.lds_size_dwords + 2u + mesh.max_vertices +
-		     ShaderRecompiler::IR::PushData::MeshTaskPayloadDwordCount) * sizeof(uint32_t) <=
-		        limits.maxMeshPayloadAndSharedMemorySize) {
-			vertex_info[0].indirect_offsets = state.indirect_offsets;
-			vertex_info[0].indirect_draw    = true;
 		}
 	}
 	ShaderParams pixel_params;
@@ -5367,6 +5376,10 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	} else if (!mesh && static_params.topology == vk::PrimitiveTopology::ePatchList) {
 		static_params.patch_control_points = 3;
 	}
+	if (mesh) {
+		static_params.mesh_corner_count =
+		    static_cast<uint8_t>(vs_input_info.mesh.output_primitive_size);
+	}
 	if (mesh && layer_window.count != 0u) {
 		static_params.mesh_layer_base  = layer_window.base;
 		static_params.mesh_layer_count = layer_window.count;
@@ -5801,6 +5814,12 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 #if defined(ANYPS5_KYTY)
 bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const GraphicsPipelineKey& key,
                                               const std::array<const ShaderModule*, 4>& stages, GraphicsProbe probe) {
+	// Mesh-as-compute needs the readback setup in CreatePipelineInternal; the
+	// whole/library paths would build an invalid mesh pipeline from a GLCompute module.
+	if (stages[0] != nullptr && stages[0]->info.stage == ShaderType::Mesh &&
+	    !m_graphics.mesh_shader_enabled) {
+		return false;
+	}
 	if (m_graphics.precache_rebuild_vulkan) return false;
 	const bool cached = PipelineBinariesUsable(m_graphics) ||
 	                    (m_graphics.pipeline_cache_lookup_enabled && m_driver_cache != nullptr);
@@ -5823,6 +5842,9 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 		return true;
 	}
 	MemoryTelemetry::Destroy(m_graphics.device, pipeline.pipeline);
+	if (pipeline.mesh_compute_pipeline != nullptr) {
+		m_graphics.device.destroyPipeline(pipeline.mesh_compute_pipeline, nullptr);
+	}
 	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(pipeline.fragment_set_layout, nullptr);
@@ -5833,6 +5855,13 @@ bool PipelineCache::CreateGraphicsPipelineNow(Pipeline& pipeline, const Graphics
 bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const GraphicsPipelineKey& key,
                                                const std::array<const ShaderModule*, 4>& stages) {
 	auto& route = PipelineRouteNote();
+	// The library and driver-cache paths never create mesh_compute_pipeline or the
+	// readback vertex shader, so route mesh-as-compute through CreatePipelineInternal.
+	if (stages[0] != nullptr && stages[0]->info.stage == ShaderType::Mesh &&
+	    !m_graphics.mesh_shader_enabled) {
+		route = "mesh-as-compute";
+		return false;
+	}
 	if (m_libraries == nullptr || m_graphics.precache_rebuild_vulkan) {
 		route = "whole";
 		return false;
@@ -5975,6 +6004,12 @@ void PipelineCache::PrepareGraphicsLibraries(const HW::Context& context, const H
 	}
 	if (state.ps_active) {
 		stages[3] = state.ps_input_info.stage.module;
+	}
+	// Mesh-as-compute cannot be prepared as a graphics library; defer it to the
+	// internal pipeline creation path.
+	if (stages[0] != nullptr && stages[0]->info.stage == ShaderType::Mesh &&
+	    !m_graphics.mesh_shader_enabled) {
+		return;
 	}
 	struct Last {
 		std::array<const ShaderModule*, 4> stages {};

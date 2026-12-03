@@ -104,6 +104,21 @@ uint32_t SubgroupSum(EmitterState& s, uint32_t variable) {
 	return result;
 }
 
+uint32_t GuestSubgroupReduce(EmitterState& s, spv::Op op, uint32_t value, uint32_t in_high, bool high,
+                             uint32_t identity) {
+	const auto u      = TypeU32(s);
+	const auto masked = Select(s, u, in_high, high ? value : identity, high ? identity : value);
+	const auto result = s.builder.AllocateId();
+	s.builder.AddFunction(op, u, result, U32(s, spv::ScopeSubgroup), spv::GroupOperationReduce, masked);
+	return result;
+}
+
+uint32_t GuestWaveReduce(EmitterState& s, spv::Op op, uint32_t value, uint32_t in_high, uint32_t identity) {
+	const auto low  = GuestSubgroupReduce(s, op, value, in_high, false, identity);
+	const auto high = GuestSubgroupReduce(s, op, value, in_high, true, identity);
+	return Select(s, TypeU32(s), in_high, high, low);
+}
+
 }
 
 bool ProgramUsesOracle(const IR::Program& program) {
@@ -497,15 +512,36 @@ void FlushOracleCounts(EmitterState& s) {
 	const auto counting = Binary(s, spv::OpINotEqual, b, Load(s, TypeU32(s), s.oracle.counting), U32(s, 0));
 	const auto stats    = RayStatsEnabled(s);
 	EmitIfCondition(s, LogicalOr(s, counting, stats), [&] {
-		const auto rays     = SubgroupSum(s, s.oracle.served);
-		const auto guest    = SubgroupSum(s, s.oracle.returned);
-		const auto proposed = SubgroupSum(s, s.oracle.proposed);
-		const auto rounds   = s.builder.AllocateId();
-		s.builder.AddFunction(spv::OpGroupNonUniformUMax, TypeU32(s), rounds, U32(s, spv::ScopeSubgroup),
-		                      spv::GroupOperationReduce, Load(s, TypeU32(s), s.oracle.resumed));
-		const auto waves    = Select(s, TypeU32(s), Binary(s, spv::OpINotEqual, b, rays, U32(s, 0)), U32(s, 1), U32(s, 0));
-		const auto elected  = s.builder.AllocateId();
-		s.builder.AddFunction(spv::OpGroupNonUniformElect, b, elected, U32(s, spv::ScopeSubgroup));
+		const auto in_high = s.profile.guest_wave32
+		                         ? Binary(s, spv::OpINotEqual, b,
+		                                  Binary(s, spv::OpBitwiseAnd, TypeU32(s),
+		                                         EmitHostSubgroupInvocationId(s), U32(s, 32)), U32(s, 0))
+		                         : 0;
+		const auto sum = [&](uint32_t variable) {
+			if (!s.profile.guest_wave32) return SubgroupSum(s, variable);
+			return GuestWaveReduce(s, spv::OpGroupNonUniformIAdd, Load(s, TypeU32(s), variable), in_high, 0);
+		};
+		const auto rays     = sum(s.oracle.served);
+		const auto guest    = sum(s.oracle.returned);
+		const auto proposed = sum(s.oracle.proposed);
+		const auto rounds   = [&]() {
+			if (!s.profile.guest_wave32) {
+				const auto result = s.builder.AllocateId();
+				s.builder.AddFunction(spv::OpGroupNonUniformUMax, TypeU32(s), result, U32(s, spv::ScopeSubgroup),
+				                      spv::GroupOperationReduce, Load(s, TypeU32(s), s.oracle.resumed));
+				return result;
+			}
+			return GuestWaveReduce(s, spv::OpGroupNonUniformUMax, Load(s, TypeU32(s), s.oracle.resumed), in_high, 0);
+		}();
+		const auto waves = Select(s, TypeU32(s), Binary(s, spv::OpINotEqual, b, rays, U32(s, 0)), U32(s, 1), U32(s, 0));
+		const auto elected = [&]() {
+			if (!s.profile.guest_wave32) {
+				const auto id = s.builder.AllocateId();
+				s.builder.AddFunction(spv::OpGroupNonUniformElect, b, id, U32(s, spv::ScopeSubgroup));
+				return id;
+			}
+			return Binary(s, spv::OpIEqual, b, EmitSubgroupLocalInvocationId(s), U32(s, 0));
+		}();
 		const auto any = Binary(s, spv::OpINotEqual, b, Or(s, rays, guest), U32(s, 0));
 		EmitIfCondition(s, LogicalAnd(s, LogicalAnd(s, elected, counting), any), [&] {
 			const auto context = Load(s, TypeU64(s), s.oracle.context);

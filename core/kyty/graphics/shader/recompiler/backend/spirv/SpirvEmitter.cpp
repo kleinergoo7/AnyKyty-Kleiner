@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvForwarding.h"
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -9,6 +10,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
@@ -25,6 +27,18 @@ bool UsesSubgroupOperations(const Builder& builder) {
 	                                   spv::CapabilityGroupNonUniformShuffle,    spv::CapabilityGroupNonUniformShuffleRelative,
 	                                   spv::CapabilityGroupNonUniformClustered,  spv::CapabilityGroupNonUniformQuad};
 	return std::ranges::any_of(Capabilities, [&](spv::Capability capability) { return builder.HasCapability(capability); });
+}
+
+bool Wave32ScopeIsAll() {
+	const auto* value     = std::getenv("KYTY_WAVE32_STAGE_SCOPE");
+	const bool  stage_all = value != nullptr && std::strcmp(value, "all") == 0;
+	[[maybe_unused]] static const bool announced = [stage_all]() {
+		Log::WriteToConsoleAndLog(stage_all
+		                              ? "KYTY_WAVE32_STAGE_SCOPE=all: Wave32 isolation is stage-independent (A/B baseline)\n"
+		                              : "KYTY_WAVE32_STAGE_SCOPE=compute: Wave32 isolation for Compute/Mesh-as-compute only (default)\n");
+		return true;
+	}();
+	return stage_all;
 }
 
 }
@@ -72,7 +86,16 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	}
 	IR::ValidateProgram(program);
 	program.bindings = {.push_data_start_dword = push_data_start_dword};
-	EmitterState state(program, input_info, profile);
+	const auto* workgroup = ShaderWorkgroupInput(program.stage, input_info);
+	const auto host_subgroup_size =
+	    workgroup != nullptr ? workgroup->host_subgroup_size : profile.host_subgroup_size;
+	Profile effective_profile = profile;
+	const bool wave32_isolated =
+	    program.wave_size == 32u && host_subgroup_size > 32u && !program.lane_local;
+	const bool wave32_stage_allowed = Wave32ScopeIsAll() || program.stage == ShaderType::Compute ||
+	                                  (program.stage == ShaderType::Mesh && profile.mesh_as_compute);
+	effective_profile.guest_wave32  = wave32_isolated && wave32_stage_allowed;
+	EmitterState state(program, input_info, effective_profile);
 	state.bvh_paths = bvh_paths;
 	if (bvh_paths != nullptr) *bvh_paths = static_cast<uint8_t>(BvhPath::Recorded);
 	if (emit_debug_info) {
@@ -84,7 +107,6 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	}
 	state.mip_stats_records     = mip_stats_records;
 	state.split_hints           = split_hints;
-	const auto* workgroup = ShaderWorkgroupInput(program.stage, input_info);
 	state.lane_count =
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
 	            !program.lane_local
@@ -100,7 +122,11 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		state.builder.RequireExtension("SPV_KHR_maximal_reconvergence");
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeMaximallyReconvergesKHR);
 	}
-	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
+	const auto execution_model =
+	    state.profile.mesh_as_compute && state.program.stage == ShaderType::Mesh
+	        ? spv::ExecutionModelGLCompute
+	        : ExecutionModelForStage(state.program.stage);
+	state.builder.AddEntryPoint(execution_model, state.main_func,
 	                            "main", state.interface_variables);
 
 	auto module = state.builder.Build();

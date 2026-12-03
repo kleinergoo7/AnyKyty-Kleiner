@@ -1101,6 +1101,15 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			const auto count = table_size >= first + 4u
 			    ? std::min((table_size - first - 4u) / step + 1u, domain)
 			    : 0u;
+			const uint64_t record_step = !indexed_pointer && !image_heap &&
+			    table.Stride() >= descriptor_bytes && (table.Stride() & 3u) == 0u
+			    ? table.Stride() : step;
+			const uint64_t record_first = record_step != step
+			    ? (indirect.table_offset & ~uint64_t {3}) : first;
+			const uint64_t record_count = record_step != step
+			    ? (table_size >= record_first + descriptor_bytes
+			           ? (table_size - record_first - descriptor_bytes) / record_step + 1u : 0u)
+			    : count;
 			const bool large_fallback = t_fallback_forms &&
 			    (count * child_count > MaxFallbackDenseImages || forced_slots > MaxFallbackDenseImages);
 			const bool avoid_heap = (fixed_heap == nullptr || fixed_heap->offset == UINT32_MAX) && !large_fallback &&
@@ -1192,7 +1201,9 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				}
 			}
 #endif
-			if (child_count == 0u || (!image_heap && count * child_count > MaxIndirectDescriptorProbes))
+			if (child_count == 0u ||
+			    (!image_heap && uint64_t {std::max(count, record_count)} * child_count >
+			                        MaxIndirectDescriptorProbes))
 				return failed("candidate count", fmt::format("rows={} limit={}", count, MaxIndirectDescriptorProbes));
 			auto& heap_words = PlanScratch(program).material_keys;
 			if (image_heap) {
@@ -1202,8 +1213,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 			}
 			const auto mapping_offset = snapshot.flattened_srt.size();
 			snapshot.flattened_srt.resize(mapping_offset + 2u, 0u);
-			for (uint32_t word = 0; word < count; ++word) {
-				const auto table_offset = affine ? first + word * step : uint64_t {word} * 4u;
+			for (uint32_t word = 0; word < record_count; ++word) {
+				auto table_offset = affine ? record_first + word * record_step : uint64_t {word} * 4u;
 				uint64_t pointer_base = 0u;
 				if (pointer != nullptr) {
 					std::array<uint32_t, 2> address {};
@@ -1213,6 +1224,8 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 				}
 				for (uint32_t child = 0; child < child_count; ++child) {
 					DescriptorValue candidate {.dword_count = dword_count};
+					bool            normalized = false;
+					bool            checked    = false;
 					if (pointer != nullptr) {
 						if (!ReadScalarTable(pointer_base, UINT64_MAX,
 						        uint64_t {child} * pointer->stride + pointer->offset, runtime,
@@ -1222,13 +1235,29 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 					} else if (!image_heap) {
 						if (!ReadScalarTable(table_base, table_size, table_offset, runtime,
 						                     std::span(candidate.dwords).first(read_dwords))) return false;
+						normalized = normalize(candidate);
+						checked    = true;
+						const auto immediate      = indirect.table_immediate & ~uint64_t {3u};
+						const auto derived_offset = table_offset + immediate;
+						if (!normalized && immediate != 0u &&
+						    derived_offset + descriptor_bytes <= table_size) {
+							DescriptorValue retry {.dword_count = dword_count};
+							if (ReadScalarTable(table_base, table_size, derived_offset, runtime,
+							                    std::span(retry.dwords).first(read_dwords)) &&
+							    normalize(retry)) {
+								candidate = retry;
+								table_offset = derived_offset;
+								normalized   = true;
+							}
+						}
 					} else {
 						const auto table_word = table_offset / 4u;
 						std::copy_n(heap_words.begin() + table_word,
 						            std::min<size_t>(read_dwords, heap_words.size() - table_word),
 						            candidate.dwords.begin());
 					}
-					if (!normalize(candidate))
+					if (!checked) normalized = normalize(candidate);
+					if (!normalized)
 						return normalization_failed(table_offset, word, step,
 						                            indirect.table_maximum ? "key" : "probe");
 					const auto ordinal = intern_candidate(candidate);
@@ -3840,9 +3869,12 @@ std::optional<uint32_t> EmptyBufferReadBits(const ResourceSpecialization::Buffer
 bool SpecializedBuffersValid(const ResourceSpecialization& specialization, bool compute) {
 	return std::ranges::none_of(specialization.buffers, [&](const ResourceSpecialization::Buffer& buffer) {
 		if (!compute && (buffer.packed_stride & (1u << 20u)) != 0u) return true;
+		const auto format = Format::GetFormatInfo(buffer.descriptor_format);
+		if (format.type == Format::ComponentType::Unknown) return true;
 		for (uint32_t component = 0; component < 4u; component++) {
 			const auto selector = GetDstSel(buffer.descriptor_swizzle, component);
-			if (selector == 2u || selector == 3u) return true;
+			if (Format::ResolveFormattedSource(format, selector).kind ==
+			    Format::FormattedSourceKind::Invalid) return true;
 		}
 		return false;
 	});

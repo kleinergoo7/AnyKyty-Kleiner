@@ -150,7 +150,9 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .shader_resource_min_lod = graphics.shader_resource_min_lod_enabled,
 	        .mesh_lds_padding = graphics.fn_get_shader_info != nullptr,
 	        .maximal_reconvergence = graphics.maximal_reconvergence_enabled,
-	        .subgroup_extended_types = graphics.subgroup_extended_types_enabled};
+	        .subgroup_extended_types = graphics.subgroup_extended_types_enabled,
+	        .mesh_as_compute = !graphics.mesh_shader_enabled,
+	        .host_subgroup_size = graphics.subgroup_size};
 }
 
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, uint64_t stamp) {
