@@ -1182,6 +1182,7 @@ void ImageHeap::Retire() {
 		    m_elements[entry.last.index].dcc_settled = false;
 		    return true;
 	    }) != 0u) {
+		m_dcc_settled_dirty = true;
 		RebuildDccSettledBounds();
 	}
 	if (std::erase_if(m_dcc_watched, [&](const DccEntry& entry) {
@@ -1189,6 +1190,7 @@ void ImageHeap::Retire() {
 		    m_elements[entry.last.index].dcc_watched = false;
 		    return true;
 	    }) != 0u) {
+		m_dcc_watched_dirty = true;
 		RebuildDccWatchedBounds();
 	}
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
