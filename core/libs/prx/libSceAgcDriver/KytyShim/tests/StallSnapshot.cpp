@@ -258,6 +258,15 @@ int main(int argc, char** argv) {
 	Check(Snapshot::AnswerRequest().empty(), "with no watcher left no snapshot is written");
 	Check(Read(answer.string()) == "no scheduler answered\n", "an unanswered request still writes snapshot.done");
 
+	for (int i = 0; i < 3000; i++) Snapshot::NoteOperation(43, "callback", 1, 11);
+	const auto flooded      = Read(Snapshot::Write(graphics, 44, 41, "[kyty] flooded verdict"));
+	const auto flooded_at   = flooded.find("tick 42 (unfinished):");
+	const auto flooded_line = flooded_at == std::string::npos ? std::string()
+	                                                          : flooded.substr(flooded_at, flooded.find('\n', flooded_at) - flooded_at);
+	Check(flooded_line.starts_with("tick 42 (unfinished): submissions 9 to 9,") && flooded_line.ends_with(": draw 2"),
+	      ("the draws of an unfinished tick outlive a flood of callbacks of the next tick: " + flooded_line).c_str());
+	Check(flooded.find("tick 43 (unfinished): submissions 11 to 11,") != std::string::npos, "the flooding callbacks are still counted");
+
 	Snapshot::Unregister(const_cast<char*>(owner));
 	const auto again = Snapshot::Write(graphics, 43, 42, "[kyty] second verdict");
 	Check(!again.empty() && again != path, "a second stall gets its own file");

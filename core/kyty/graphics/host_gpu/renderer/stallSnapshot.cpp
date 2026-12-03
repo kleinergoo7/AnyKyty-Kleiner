@@ -11,6 +11,7 @@
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <span>
@@ -28,6 +29,7 @@ namespace Libs::Graphics::StallSnapshot {
 namespace {
 
 constexpr size_t Operations = 2048;
+constexpr size_t Callbacks  = 512;
 
 struct Operation {
 	std::atomic<uint64_t>    tick {0};
@@ -35,6 +37,27 @@ struct Operation {
 	std::atomic<uint32_t>    queue {0};
 	std::atomic<uint64_t>    submit_id {0};
 	std::atomic<uint64_t>    ns {0};
+};
+
+template <size_t Size>
+struct Ring {
+	std::array<Operation, Size> slots;
+	std::atomic<uint64_t>       next {0};
+
+	void Note(uint64_t tick, const char* kind, uint32_t queue, uint64_t submit_id, uint64_t ns) noexcept {
+		auto& operation = slots[next.load(std::memory_order_relaxed) % Size];
+		operation.tick.store(tick, std::memory_order_relaxed);
+		operation.kind.store(kind, std::memory_order_relaxed);
+		operation.queue.store(queue, std::memory_order_relaxed);
+		operation.submit_id.store(submit_id, std::memory_order_relaxed);
+		operation.ns.store(ns, std::memory_order_relaxed);
+		next.fetch_add(1, std::memory_order_release);
+	}
+
+	void Collect(std::vector<const Operation*>& out) const {
+		const auto end = next.load(std::memory_order_acquire);
+		for (auto index = end > Size ? end - Size : 0; index < end; index++) out.push_back(&slots[index % Size]);
+	}
 };
 
 struct Entry {
@@ -53,8 +76,8 @@ std::mutex                       g_sections_mutex;
 std::vector<Entry>               g_sections;
 std::mutex                       g_names_mutex;
 std::vector<Named>               g_names;
-std::array<Operation, Operations> g_operations;
-std::atomic<uint64_t>            g_operation_next {0};
+Ring<Operations>                 g_operations;
+Ring<Callbacks>                  g_callbacks;
 
 struct Compile {
 	const void* key   = nullptr;
@@ -83,8 +106,10 @@ double Ago(uint64_t now, uint64_t then) {
 }
 
 void WriteOperations(std::FILE* file, uint64_t reached, uint64_t now) {
-	const auto next  = g_operation_next.load(std::memory_order_acquire);
-	const auto first = next > Operations ? next - Operations : 0;
+	const auto next = g_operations.next.load(std::memory_order_acquire) + g_callbacks.next.load(std::memory_order_acquire);
+	std::vector<const Operation*> noted;
+	g_operations.Collect(noted);
+	g_callbacks.Collect(noted);
 	struct Tick {
 		std::map<std::string_view, uint64_t> kinds;
 		uint64_t                             first_id = UINT64_MAX;
@@ -93,8 +118,8 @@ void WriteOperations(std::FILE* file, uint64_t reached, uint64_t now) {
 		uint64_t                             last_ns  = 0;
 	};
 	std::map<uint64_t, Tick> ticks;
-	for (auto index = first; index < next; index++) {
-		const auto& operation = g_operations[index % Operations];
+	for (const auto* noted_operation: noted) {
+		const auto& operation = *noted_operation;
 		const auto  tick      = operation.tick.load(std::memory_order_relaxed);
 		if (tick + 2 <= reached) continue;
 		const auto* kind = operation.kind.load(std::memory_order_relaxed);
@@ -121,8 +146,9 @@ void WriteOperations(std::FILE* file, uint64_t reached, uint64_t now) {
 		std::fprintf(file, "\n");
 	}
 	std::fprintf(file, "\n== the last guest operations, last first\n");
-	for (uint64_t i = 1; i <= std::min<uint64_t>(next, 48); i++) {
-		const auto& operation = g_operations[(next - i) % Operations];
+	std::ranges::stable_sort(noted, std::greater {}, [](const Operation* operation) { return operation->ns.load(std::memory_order_relaxed); });
+	for (size_t i = 0; i < std::min<size_t>(noted.size(), 48); i++) {
+		const auto& operation = *noted[i];
 		const auto* kind      = operation.kind.load(std::memory_order_relaxed);
 		std::fprintf(file, "%.3f s ago tick %" PRIu64 " %s queue %u submission %" PRIu64 "\n",
 		             Ago(now, operation.ns.load(std::memory_order_relaxed)), operation.tick.load(std::memory_order_relaxed),
@@ -375,13 +401,11 @@ bool Timeline(vk::Semaphore semaphore) {
 
 void NoteOperation(uint64_t tick, const char* kind, uint32_t queue, uint64_t submit_id) noexcept {
 	if (!Enabled()) return;
-	auto& operation = g_operations[g_operation_next.load(std::memory_order_relaxed) % Operations];
-	operation.tick.store(tick, std::memory_order_relaxed);
-	operation.kind.store(kind, std::memory_order_relaxed);
-	operation.queue.store(queue, std::memory_order_relaxed);
-	operation.submit_id.store(submit_id, std::memory_order_relaxed);
-	operation.ns.store(SteadyNs(), std::memory_order_relaxed);
-	g_operation_next.fetch_add(1, std::memory_order_release);
+	if (kind != nullptr && std::string_view(kind) == "callback") {
+		g_callbacks.Note(tick, kind, queue, submit_id, SteadyNs());
+	} else {
+		g_operations.Note(tick, kind, queue, submit_id, SteadyNs());
+	}
 }
 
 void EnterCompileWait(const void* key, const char* what, uint64_t hash) {
