@@ -132,8 +132,10 @@ struct ImageInfo {
 		return IsVolume() ? extent.depth : resources.layers;
 	}
 	[[nodiscard]] vk::Extent2D BlockExtent() const noexcept {
-		const auto shift = Prospero::BlockCompressedBytesPerBlock(guest_format) != 0 ? 2u : 0u;
-		return {pitch >> shift, extent.height >> shift};
+		if (Prospero::BlockCompressedBytesPerBlock(guest_format) != 0) {
+			return {(pitch + 3u) >> 2u, (extent.height + 3u) >> 2u};
+		}
+		return {pitch, extent.height};
 	}
 	[[nodiscard]] bool IsCompatible(const ImageInfo& other) const noexcept {
 		return pixel_format == other.pixel_format && samples == other.samples &&
