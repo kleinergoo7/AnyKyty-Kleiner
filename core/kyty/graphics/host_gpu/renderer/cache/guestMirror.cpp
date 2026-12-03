@@ -489,12 +489,14 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 	const auto     last  = (address - m_base + size - 1) >> bits;
 	std::vector<MirrorWindowTable::Move> moves;
 	if (m_windows->Map(address - m_base, size, pin, &moves)) {
+		const auto slots = m_size >> bits;
 		for (const auto& move: moves) {
 			::Log::WriteToConsoleAndLog(fmt::format(
 			    "[kyty-mirror] guest range {:#x}+{:#x}: window {:#x} (no GPU use yet) moved from slot {:#x} to slot {:#x} {}\n", address,
 			    size, m_base + (uint64_t {move.window} << bits), move.from, move.to,
-			    move.window >= first && move.window <= last ? "to sit next to the other windows of the range"
-			                                                 : "to free a slot the range needs"));
+			    move.window < first || move.window > last ? "to free a slot the range needs"
+			    : move.to == move.window % slots         ? "to its home slot"
+			                                             : "to sit next to the other windows of the range"));
 		}
 		return true;
 	}
@@ -506,10 +508,8 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 		if (guest == UINT64_MAX) return std::string("nothing");
 		return fmt::format("window {:#x} ({})", m_base + (guest & ~(WindowSize - 1)), use(guest >> bits));
 	};
-	::Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-mirror] refused guest range {:#x}+{:#x}: no run of adjacent free or movable slots of the {} mirror can hold its {} "
-	    "windows; windows with GPU work keep their slots\n",
-	    address, size, Gib(m_size), last - first + 1));
+	::Log::WriteToConsoleAndLog(fmt::format("[kyty-mirror] refused guest range {:#x}+{:#x} ({} windows): {}\n", address, size,
+	                                        last - first + 1, ExplainRefusal(address, size)));
 	const auto slots = m_size >> bits;
 	for (auto window = first == 0 ? 0 : first - 1; window <= last + 1 && window <= first + 10 && (window << bits) < m_guest_span;
 	     window++) {
@@ -520,6 +520,33 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 		    window % slots, owner(window % slots), offset == UINT64_MAX ? std::string("-") : owner((offset >> bits) + 1)));
 	}
 	return false;
+}
+
+std::string GuestMirror::ExplainRefusal(uint64_t address, uint64_t size) {
+	if (!m_windows || !Holds(address, size)) return "the range is outside the guest span of the mirror";
+	constexpr auto bits    = MirrorWindowTable::WindowBits;
+	const auto     refusal = m_windows->Explain(address - m_base, size);
+	const auto     slots   = m_size >> bits;
+	const auto     window  = [&](uint32_t index) { return m_base + (uint64_t {index} << bits); };
+	if (refusal.window == UINT32_MAX) {
+		return fmt::format("no run of free slots or slots of windows without GPU use is left for it in the {} mirror", Gib(m_size));
+	}
+	if (refusal.other == UINT32_MAX) {
+		return fmt::format("window {:#x} carries GPU work on slot {:#x} (home slot {:#x}) and the range's run from there would pass "
+		                   "an end of the {} mirror",
+		                   window(refusal.window), refusal.slot, refusal.window % slots, Gib(m_size));
+	}
+	if (refusal.slot == refusal.other_slot) {
+		return fmt::format("window {:#x} needs slot {:#x}, held by window {:#x} that carries GPU work (home slot {:#x}, {} GiB "
+		                   "apart); windows with GPU work keep their slots",
+		                   window(refusal.window), refusal.slot, window(refusal.other), refusal.other % slots,
+		                   (window(refusal.window) > window(refusal.other) ? window(refusal.window) - window(refusal.other)
+		                                                                   : window(refusal.other) - window(refusal.window)) >> 30u);
+	}
+	return fmt::format("windows {:#x} (slot {:#x}, home slot {:#x}) and {:#x} (slot {:#x}, home slot {:#x}) both carry GPU work on "
+	                   "slots that are not consecutive; windows with GPU work keep their slots",
+	                   window(refusal.window), refusal.slot, refusal.window % slots, window(refusal.other), refusal.other_slot,
+	                   refusal.other % slots);
 }
 
 bool GuestMirror::IsBound(uint64_t vaddr) const noexcept {

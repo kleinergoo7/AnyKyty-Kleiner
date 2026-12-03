@@ -2035,7 +2035,8 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	static_assert(GuestMirror::PageBits == CACHING_PAGEBITS);
 	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) RelieveGuestMirror();
 	if (!m_guest_mirror->MapWindows(vaddr, size, true)) {
-		EXIT("the GPU requested an unadmitted mirror range 0x%" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
+		EXIT("the GPU requested mirror range 0x%" PRIx64 "+0x%" PRIx64 " that no run of consecutive mirror slots can hold: %s\n", vaddr,
+		     size, m_guest_mirror->ExplainRefusal(vaddr, size).c_str());
 	}
 	m_guest_mirror->Use(vaddr, size);
 	if (m_guest_mirror->Owned(vaddr, size)) {

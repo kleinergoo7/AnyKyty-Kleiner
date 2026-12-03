@@ -32,6 +32,46 @@ bool MirrorWindowTable::Pinned(uint64_t relative) const noexcept {
 	       std::atomic_ref<const uint8_t>(m_pinned[relative >> WindowBits]).load(std::memory_order_acquire) != 0;
 }
 
+MirrorWindowTable::Refusal MirrorWindowTable::Explain(uint64_t relative, uint64_t size) {
+	Refusal refusal;
+	if (size == 0 || relative >= m_span || size > m_span - relative) return refusal;
+	const uint32_t first = relative >> WindowBits;
+	const uint32_t count = ((relative + (size - 1)) >> WindowBits) - first + 1;
+	const uint32_t slots = m_guest_windows.size();
+	if (count > slots || size > m_capacity) return refusal;
+	std::lock_guard lock(m_mutex);
+	uint32_t anchor = UINT32_MAX;
+	for (uint32_t n = 0; n < count; ++n) {
+		const auto entry = m_windows[first + n];
+		if (entry == 0 || m_pinned[first + n] == 0) continue;
+		if (anchor == UINT32_MAX) {
+			refusal.window = first + n;
+			refusal.slot   = entry - 1;
+			if (entry <= n) return refusal;
+			anchor = entry - 1 - n;
+		} else if (entry <= n || entry - 1 - n != anchor) {
+			refusal.other      = first + n;
+			refusal.other_slot = entry - 1;
+			return refusal;
+		}
+	}
+	if (anchor == UINT32_MAX) return refusal;
+	const uint64_t low = relative & (WindowSize - 1);
+	if (anchor > slots - count || (uint64_t{anchor} << WindowBits) + low > m_capacity - size) return refusal;
+	for (uint32_t n = 0; n < count; ++n) {
+		const auto holder = m_guest_windows[anchor + n];
+		if (holder != 0 && holder - 1 - first >= count && m_pinned[holder - 1] != 0) {
+			refusal.window     = first + n;
+			refusal.slot       = anchor + n;
+			refusal.other      = holder - 1;
+			refusal.other_slot = anchor + n;
+			return refusal;
+		}
+	}
+	refusal.window = UINT32_MAX;
+	return refusal;
+}
+
 void MirrorWindowTable::Free(uint64_t relative) {
 	if (relative >= m_span) return;
 	std::lock_guard lock(m_mutex);
@@ -53,55 +93,18 @@ bool MirrorWindowTable::Map(uint64_t relative, uint64_t size, bool pin, std::vec
 	const uint64_t low = relative & (WindowSize - 1);
 
 	std::lock_guard lock(m_mutex);
-	if (!Place(first, count, low, size) && !Relocate(first, count, low, size, moves)) return false;
+	if (!Settle(first, count, low, size, pin, moves)) return false;
 	for (uint32_t n = 0; pin && n < count; ++n) {
 		if (m_pinned[first + n] == 0) std::atomic_ref<uint8_t>(m_pinned[first + n]).store(1, std::memory_order_release);
 	}
 	return true;
 }
 
-bool MirrorWindowTable::Place(uint32_t first, uint32_t count, uint64_t low, uint64_t size) {
-	const uint32_t last = first + count - 1;
-	const uint32_t slots = m_guest_windows.size();
-	const auto fits = [&](uint32_t slot) {
-		if (slot > slots - count || ((uint64_t{slot} << WindowBits) + low) > m_capacity - size) return false;
-		for (uint32_t n = 0; n < count; ++n) {
-			if (m_guest_windows[slot + n] != 0 && m_guest_windows[slot + n] != first + n + 1) return false;
-		}
-		return true;
-	};
-	uint32_t slot = first % slots;
-	bool anchored = false;
-	for (uint32_t n = 0; n < count; ++n) {
-		const auto entry = m_windows[first + n];
-		if (entry == 0) continue;
-		if (entry <= n || (anchored && entry - 1 - n != slot)) return false;
-		slot = entry - 1 - n;
-		anchored = true;
-	}
-	if (!anchored) {
-		if (first > 0 && m_windows[first - 1] != 0 && fits(m_windows[first - 1])) {
-			slot = m_windows[first - 1];
-		} else if (last + 1 < m_windows.size() && m_windows[last + 1] > count && fits(m_windows[last + 1] - count - 1)) {
-			slot = m_windows[last + 1] - count - 1;
-		}
-		if (!fits(slot)) {
-			for (slot = 0; slot <= slots - count && !fits(slot); ++slot) {}
-		}
-	}
-	if (!fits(slot)) return false;
-	for (uint32_t n = 0; n < count; ++n) {
-		if (m_windows[first + n] != 0) continue;
-		std::atomic_ref<uint32_t>(m_guest_windows[slot + n]).store(first + n + 1, std::memory_order_release);
-		std::atomic_ref<uint32_t>(m_windows[first + n]).store(slot + n + 1, std::memory_order_release);
-	}
-	return true;
-}
-
-bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, uint64_t size, std::vector<Move>* moves) {
+bool MirrorWindowTable::Settle(uint32_t first, uint32_t count, uint64_t low, uint64_t size, bool pin, std::vector<Move>* moves) {
 	const uint32_t last = first + count - 1;
 	const uint32_t slots = m_guest_windows.size();
 	const auto inside = [&](uint32_t window) { return window - first < count; };
+	const auto home = [&](uint32_t window) { return window % slots; };
 
 	bool anchored = false;
 	uint32_t anchor = 0;
@@ -115,7 +118,8 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 
 	uint32_t free_slots = 0;
 	for (const auto holder: m_guest_windows) free_slots += holder == 0 ? 1 : 0;
-	const auto usable = [&](uint32_t base, bool evict) {
+	enum class Evict { None, Squatters, Idle };
+	const auto usable = [&](uint32_t base, Evict evict) {
 		if (base > slots - count || (uint64_t{base} << WindowBits) + low > m_capacity - size) return false;
 		uint32_t available = free_slots;
 		uint32_t evictees = 0;
@@ -124,7 +128,8 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 			if (holder == 0) {
 				--available;
 			} else if (!inside(holder - 1)) {
-				if (!evict || m_pinned[holder - 1] != 0) return false;
+				if (evict == Evict::None || m_pinned[holder - 1] != 0) return false;
+				if (evict == Evict::Squatters && home(holder - 1) == base + n) return false;
 				++evictees;
 			}
 		}
@@ -137,32 +142,33 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 
 	uint32_t base = 0;
 	bool found = false;
+	const auto attempt = [&](uint32_t candidate, Evict evict) {
+		if (!found && usable(candidate, evict)) {
+			base = candidate;
+			found = true;
+		}
+	};
 	if (anchored) {
-		base = anchor;
-		found = usable(base, true);
+		attempt(anchor, Evict::Idle);
 	} else {
+		const auto displaced = [&](uint32_t window) {
+			return m_windows[window] != 0 && m_pinned[window] != 0 && m_windows[window] - 1 != home(window);
+		};
+		if (first > 0 && displaced(first - 1)) attempt(m_windows[first - 1], Evict::Idle);
+		if (last + 1 < m_windows.size() && displaced(last + 1) && m_windows[last + 1] > count) {
+			attempt(m_windows[last + 1] - count - 1, Evict::Idle);
+		}
+		attempt(home(first), pin ? Evict::Idle : Evict::Squatters);
 		std::vector<uint32_t> candidates;
 		for (uint32_t n = 0; n < count; ++n) {
 			if (m_windows[first + n] > n) candidates.push_back(m_windows[first + n] - 1 - n);
 		}
 		if (first > 0 && m_windows[first - 1] != 0) candidates.push_back(m_windows[first - 1]);
 		if (last + 1 < m_windows.size() && m_windows[last + 1] > count) candidates.push_back(m_windows[last + 1] - count - 1);
-		candidates.push_back(first % slots);
-		for (const bool evict: {false, true}) {
-			for (const auto candidate: candidates) {
-				if (usable(candidate, evict)) {
-					base = candidate;
-					found = true;
-					break;
-				}
-			}
-			for (uint32_t candidate = 0; !found && candidate <= slots - count; ++candidate) {
-				if (usable(candidate, evict)) {
-					base = candidate;
-					found = true;
-				}
-			}
-			if (found) break;
+		candidates.push_back(home(first));
+		for (const auto evict: {Evict::None, Evict::Idle}) {
+			for (const auto candidate: candidates) attempt(candidate, evict);
+			for (uint32_t candidate = 0; !found && candidate <= slots - count; ++candidate) attempt(candidate, evict);
 		}
 	}
 	if (!found) return false;
@@ -191,12 +197,12 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 	for (auto& [window, to]: evicted) {
 		const auto lower = window > 0 ? destination(window - 1) : UINT32_MAX;
 		const auto upper = window + 1 < m_windows.size() ? destination(window + 1) : UINT32_MAX;
-		if (lower != UINT32_MAX && open(lower + 1)) {
+		if (open(home(window))) {
+			to = home(window);
+		} else if (lower != UINT32_MAX && open(lower + 1)) {
 			to = lower + 1;
 		} else if (upper != UINT32_MAX && upper != 0 && open(upper - 1)) {
 			to = upper - 1;
-		} else if (open(window % slots)) {
-			to = window % slots;
 		} else {
 			for (uint32_t slot = 0; slot < slots && to == UINT32_MAX; ++slot) {
 				if (open(slot)) to = slot;
