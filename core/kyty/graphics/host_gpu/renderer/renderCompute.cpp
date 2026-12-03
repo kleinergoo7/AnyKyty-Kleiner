@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/rayTracingCheck.h"
 #include "graphics/host_gpu/renderer/rtOffAmbient.h"
+#include "graphics/host_gpu/renderer/hangCapture.h"
 #include "graphics/host_gpu/renderer/slotDump.h"
 #include "graphics/host_gpu/renderer/waveSplitCheck.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -808,6 +809,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 				SlotDump::AfterDispatch(m_context, *input_info.stage.module, bindings,
 				                        buffer.GetShaders().GetCs().cs_user_sgpr.value);
 			}
+			if (HangCapture::On()) [[unlikely]] HangCapture::AfterDispatch(m_context, *input_info.stage.module, bindings);
 		}
 		NoteLinkedDispatch(*input_info.stage.module, pipeline);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
@@ -1160,6 +1162,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 		SlotDump::AfterDispatch(m_context, *input_info.stage.module, bindings,
 		                        buffer.GetShaders().GetCs().cs_user_sgpr.value);
 	}
+	if (HangCapture::On()) [[unlikely]] HangCapture::AfterDispatch(m_context, *input_info.stage.module, bindings);
 	NoteLinkedDispatch(*input_info.stage.module, pipeline);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
@@ -1356,6 +1359,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 				SlotDump::AfterDispatch(m_context, *input_info.stage.module, bindings,
 				                        buffer.GetShaders().GetCs().cs_user_sgpr.value);
 			}
+			if (HangCapture::On()) [[unlikely]] HangCapture::AfterDispatch(m_context, *input_info.stage.module, bindings);
 		}
 		NoteLinkedDispatch(*input_info.stage.module, pipeline);
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 1 : 3);

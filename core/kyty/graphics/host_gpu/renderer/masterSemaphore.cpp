@@ -137,6 +137,33 @@ void MasterSemaphore::NoteSubmitting(uint64_t tick) noexcept {
 	m_submitting_tick.store(tick, std::memory_order_release);
 }
 
+StallSnapshot::RequestAnswer MasterSemaphore::AnswerRequest() {
+	StallSnapshot::RequestAnswer answer;
+	uint64_t   reached  = 0;
+	const auto observed = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &reached);
+	if (observed != vk::Result::eSuccess) {
+		GpuBreadcrumbs::ReportDeviceLost(m_graphics, observed, "vkGetSemaphoreCounterValue", m_name, SubmittedTick());
+	}
+	const auto submitted = SubmittedTick();
+	const auto next      = CurrentTick();
+	std::string began;
+	if (submitted > reached) {
+		if (const auto started = GpuBreadcrumbs::StartedTick(m_marker_slot, reached + 1); started.has_value()) {
+			began = *started > reached ? fmt::format(", the GPU began tick {}", reached + 1)
+			                           : fmt::format(", the GPU has not begun tick {}", reached + 1);
+		}
+		if (const auto wait = PendingWait(reached + 1); !wait.empty()) began += fmt::format(", its submission {}", wait);
+	}
+	answer.graphics = &m_graphics;
+	answer.awaited  = std::max(submitted, reached + 1);
+	answer.reached  = reached;
+	answer.verdict  = fmt::format("[kyty] snapshot asked for: {} ticks, the GPU is at {}{}, submitted up to {}, next tick {}{}",
+	                              m_name, reached,
+	                              observed == vk::Result::eSuccess ? std::string() : " (" + vk::to_string(observed) + ")",
+	                              submitted, next, began);
+	return answer;
+}
+
 void MasterSemaphore::ReportStall(uint64_t tick, StallSnapshot::StallWatch& watch) {
 	const auto periods = ++watch.periods;
 	uint64_t   reached = 0;

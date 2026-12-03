@@ -4,6 +4,7 @@
 #include "graphics/shader/shader.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -224,6 +225,38 @@ int main(int argc, char** argv) {
 	reader.join();
 	close(pipe_ends[0]);
 	close(pipe_ends[1]);
+
+	static const char requester[] = "the test requester";
+	static Libs::Graphics::GraphicContext* request_graphics = &graphics;
+	static std::atomic<int>                requests {0};
+	Snapshot::WatchRequests(const_cast<char*>(requester), [](void* self) {
+		requests.fetch_add(1);
+		Snapshot::RequestAnswer answer;
+		answer.graphics = request_graphics;
+		answer.awaited  = 77;
+		answer.reached  = 75;
+		answer.verdict  = std::string("[kyty] asked of ") + static_cast<const char*>(self);
+		return answer;
+	});
+	const auto trigger = directory / std::string(Snapshot::RequestFile);
+	const auto answer  = directory / std::string(Snapshot::AnswerFile);
+	std::ofstream(trigger).put('\n');
+	for (int i = 0; i < 100 && !std::filesystem::exists(answer); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	Check(std::filesystem::exists(answer), "a snapshot.now file is answered with snapshot.done");
+	Check(!std::filesystem::exists(trigger), "the request file is taken");
+	Check(requests.load() == 1, "each request asks every watcher once");
+	const auto requested = Read(answer);
+	const auto requested_path = requested.substr(0, requested.find('\n'));
+	Check(!requested_path.empty() && std::filesystem::exists(requested_path), "snapshot.done names the snapshot it wrote");
+	const auto requested_text = Read(requested_path);
+	Check(requested_text.starts_with("[kyty] asked of the test requester\n"), "the requested snapshot starts with the watcher's verdict");
+	Check(requested_text.find("tick 77 awaited, the GPU is at 75") != std::string::npos, "the requested snapshot names the watcher's ticks");
+	Check(requested_text.find("== test section\nsection of the test scheduler\n") != std::string::npos,
+	      "the requested snapshot writes the registered sections");
+	Snapshot::StopWatching(const_cast<char*>(requester));
+	std::filesystem::remove(answer);
+	Check(Snapshot::AnswerRequest().empty(), "with no watcher left no snapshot is written");
+	Check(Read(answer.string()) == "no scheduler answered\n", "an unanswered request still writes snapshot.done");
 
 	Snapshot::Unregister(const_cast<char*>(owner));
 	const auto again = Snapshot::Write(graphics, 43, 42, "[kyty] second verdict");

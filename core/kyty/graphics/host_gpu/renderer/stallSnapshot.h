@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <optional>
 #include <string>
+#include <string_view>
 
 namespace Libs::Graphics {
 
@@ -56,6 +57,21 @@ inline constexpr uint32_t StuckPeriods    = 6;
 [[nodiscard]] bool   Stuck(Holder holder, uint32_t periods, const CompileWait& compiling) noexcept;
 
 [[nodiscard]] std::string Write(GraphicContext& graphics, uint64_t awaited, uint64_t reached, const std::string& verdict);
+
+inline constexpr std::string_view RequestFile = "snapshot.now";
+inline constexpr std::string_view AnswerFile  = "snapshot.done";
+
+struct RequestAnswer {
+	GraphicContext* graphics = nullptr;
+	uint64_t        awaited  = 0;
+	uint64_t        reached  = 0;
+	std::string     verdict;
+};
+using Request = RequestAnswer (*)(void* owner);
+
+void                      WatchRequests(void* owner, Request request);
+void                      StopWatching(void* owner);
+[[nodiscard]] std::string AnswerRequest();
 
 }
 

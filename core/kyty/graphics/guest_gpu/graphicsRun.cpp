@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/programProbe.h"
 #include "graphics/host_gpu/renderer/drawReplay.h"
+#include "graphics/host_gpu/renderer/hangCapture.h"
 #include "graphics/host_gpu/renderer/slotDump.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -4419,6 +4420,7 @@ static void NoteAbFlip() {
 	if (ProgramProbe::On()) [[unlikely]] ProgramProbe::AtFlip();
 	if (SlotDump::On()) [[unlikely]] SlotDump::AtFlip();
 	if (DrawReplay::On()) [[unlikely]] DrawReplay::AtFlip();
+	if (HangCapture::On()) [[unlikely]] HangCapture::AtFlip();
 	if (!Common::Ab::Configured()) return;
 	for (const auto& line: Common::Ab::AtFlip()) ::Log::WriteToConsoleAndLog(line);
 }

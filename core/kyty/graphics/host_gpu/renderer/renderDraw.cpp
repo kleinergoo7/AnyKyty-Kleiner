@@ -31,6 +31,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawReplay.h"
 #include "graphics/host_gpu/renderer/drawTemplates.h"
+#include "graphics/host_gpu/renderer/hangCapture.h"
 #include "graphics/host_gpu/renderer/meshDrawSplit.h"
 #include "graphics/host_gpu/renderer/programProbe.h"
 #include "graphics/host_gpu/renderer/slotDump.h"
@@ -2734,6 +2735,32 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                     buffer.GetShaders().GetPs().ps_user_sgpr.value,
 		                     std::span<const RenderColorInfo>(m_draw_targets->colors, m_draw_targets->color_count));
 	}
+	if (HangCapture::On()) [[unlikely]] {
+		HangCapture::DrawFacts facts;
+		facts.vs_hash         = state.vertex_info[0].stage.module->info.shader_hash;
+		facts.depth_address   = m_draw_targets->depth.image_id
+		                            ? m_context.GetTextureCache().GetImage(m_draw_targets->depth.image_id).info.data.address
+		                            : 0;
+		facts.index_count     = draw.index_count;
+		facts.instance_count  = draw.instance_count;
+		facts.indirect_count  = emit.indirect.address != 0 ? emit.indirect.count : 0;
+		facts.indirect_stride = emit.indirect.address != 0 ? emit.indirect.stride : 0;
+		if (args_buffer.first != nullptr) {
+			facts.args        = args_buffer.first->Handle();
+			facts.args_offset = args_buffer.second;
+			facts.args_bytes  = static_cast<uint64_t>(emit.indirect.count - 1) * emit.indirect.stride +
+			                   (draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand));
+		}
+		if (count_buffer.first != nullptr) {
+			facts.count        = count_buffer.first->Handle();
+			facts.count_offset = count_buffer.second;
+		}
+		facts.indexed = draw.indexed;
+		facts.mesh    = mesh_active;
+		HangCapture::BeforeDraw(m_context, buffer, state.ps_active ? state.ps_input_info.stage.module : nullptr,
+		                        state.ps_active ? pixel : nullptr, buffer.GetShaders().GetPs().ps_user_sgpr.value,
+		                        std::span<const RenderColorInfo>(m_draw_targets->colors, m_draw_targets->color_count), facts);
+	}
 	if (split_mesh_layers) {
 		auto&      cache = m_context.GetTextureCache();
 		const auto rows  = mesh_task
@@ -2870,7 +2897,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	                     thin_refuse(index_source.host_data != nullptr, Thin::Refusal::CpuConsumed) |
 	                     thin_refuse(mesh_active, Thin::Refusal::MeshDraw) |
 	                     thin_refuse(!m_render_targets_reused, Thin::Refusal::Targets) |
-	                     thin_refuse(SlotDump::On() || DrawReplay::On(), Thin::Refusal::Checks));
+	                     thin_refuse(SlotDump::On() || DrawReplay::On() || HangCapture::On(), Thin::Refusal::Checks));
 
 	if (shader_write_stages) {
 		buffer.DeferShaderWriteBarrier(shader_write_stages);

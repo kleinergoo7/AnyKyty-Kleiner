@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/rtOffAmbient.h"
+#include "graphics/host_gpu/renderer/hangCapture.h"
 #include "graphics/host_gpu/renderer/slotDump.h"
 #include "graphics/host_gpu/renderer/thinExecute.h"
 #include "graphics/host_gpu/renderer/waveSplitCheck.h"
@@ -198,7 +199,7 @@ void RenderExecutor::LearnThinDispatch(const ShaderComputeInputInfo& input_info,
 	facts.ordered_append       = (mode & OrderedAppend) != 0 && program.info.uses_gds;
 	facts.indirect_args_on_cpu = op->m_kind != Thin::OperationKind::Direct;
 	facts.checked              = (Config::WaveSplitCheckPeriod() != 0 && WaveSplitCheck::Candidate(input_info)) ||
-	                             RtOffAmbient::TracksProgram(program.shader_hash) || SlotDump::On();
+	                             RtOffAmbient::TracksProgram(program.shader_hash) || SlotDump::On() || HangCapture::On();
 	Thin::DispatchEntry entry;
 	auto&               plan = entry.plan;
 	const auto user_sgprs = std::min<uint32_t>(cs_regs.cs_regs.user_sgpr, HW::UserSgprInfo::SGPRS_MAX);

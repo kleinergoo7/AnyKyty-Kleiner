@@ -65,6 +65,14 @@ struct Compile {
 std::mutex           g_compiles_mutex;
 std::vector<Compile> g_compiles;
 
+struct Requester {
+	void*   owner   = nullptr;
+	Request request = nullptr;
+};
+std::mutex             g_requesters_mutex;
+std::vector<Requester> g_requesters;
+std::jthread           g_request_thread;
+
 uint64_t SteadyNs() {
 	return static_cast<uint64_t>(
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -462,6 +470,46 @@ std::string Write(GraphicContext& graphics, uint64_t awaited, uint64_t reached, 
 	WriteThreads(file);
 #endif
 	std::fclose(file);
+	return path;
+}
+
+void WatchRequests(void* owner, Request request) {
+	if (!Enabled() || request == nullptr) return;
+	std::scoped_lock lock(g_requesters_mutex);
+	g_requesters.push_back({owner, request});
+	if (g_request_thread.joinable()) return;
+	g_request_thread = std::jthread([](std::stop_token stop) {
+		const auto trigger = std::filesystem::path(Directory()) / RequestFile;
+		while (!stop.stop_requested()) {
+			std::error_code error;
+			if (std::filesystem::remove(trigger, error)) (void)AnswerRequest();
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
+		}
+	});
+}
+
+void StopWatching(void* owner) {
+	std::scoped_lock lock(g_requesters_mutex);
+	std::erase_if(g_requesters, [owner](const Requester& requester) { return requester.owner == owner; });
+}
+
+std::string AnswerRequest() {
+	std::scoped_lock lock(g_requesters_mutex);
+	RequestAnswer    first;
+	std::string      verdict;
+	for (const auto& requester: g_requesters) {
+		auto answer = requester.request(requester.owner);
+		if (answer.graphics == nullptr) continue;
+		verdict += (verdict.empty() ? "" : "\n") + answer.verdict;
+		if (first.graphics == nullptr) first = std::move(answer);
+	}
+	std::string path;
+	if (first.graphics != nullptr) {
+		path = Write(*first.graphics, first.awaited, first.reached, verdict);
+		std::fprintf(stderr, "[kyty-hang-snapshot] asked for by %s, written to %s\n", RequestFile.data(), path.c_str());
+	}
+	std::ofstream done(std::filesystem::path(Directory()) / AnswerFile, std::ios::trunc);
+	done << (path.empty() ? "no scheduler answered" : path) << '\n';
 	return path;
 }
 

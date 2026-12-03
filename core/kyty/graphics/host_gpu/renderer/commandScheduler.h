@@ -187,6 +187,7 @@ private:
 	void        EnterRecord(RecordStage stage, uint64_t tick) noexcept;
 	void        EnterSubmit(SubmitStage stage, uint64_t tick) noexcept;
 	static void WriteSnapshot(void* self, std::FILE* file);
+	static StallSnapshot::RequestAnswer AnswerSnapshotRequest(void* self);
 	void PriorityOperationsThread(std::stop_token stop);
 	void UpdateOldestPriorityTick() noexcept KYTY_REQUIRES(m_operation_mutex);
 	void RunOperation(Common::UniqueFunction<void>&& operation);

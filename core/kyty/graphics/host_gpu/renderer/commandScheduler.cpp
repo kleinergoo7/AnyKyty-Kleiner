@@ -145,6 +145,7 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
       m_snapshot_name(std::string("scheduler of the ") + name + " ticks") {
 	StallSnapshot::Name(m_master.Handle(), std::string("the ") + name + " ticks", true);
 	StallSnapshot::Register(this, m_snapshot_name.c_str(), &CommandScheduler::WriteSnapshot);
+	StallSnapshot::WatchRequests(this, &CommandScheduler::AnswerSnapshotRequest);
 	if (GpuBreadcrumbs::Requested()) {
 		m_marker_slot = GpuBreadcrumbs::SubmissionSlot(name);
 		m_master.SetMarkerSlot(m_marker_slot, name);
@@ -157,6 +158,7 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
 }
 
 CommandScheduler::~CommandScheduler() {
+	StallSnapshot::StopWatching(this);
 	StallSnapshot::Unregister(this);
 	StallSnapshot::Forget(m_master.Handle());
 	Shutdown();
@@ -172,6 +174,10 @@ void CommandScheduler::EnterSubmit(SubmitStage stage, uint64_t tick) noexcept {
 	m_submit_tick.store(tick, std::memory_order_relaxed);
 	m_submit_since.store(Common::SteadyNs(), std::memory_order_relaxed);
 	m_submit_stage.store(static_cast<uint32_t>(stage), std::memory_order_release);
+}
+
+StallSnapshot::RequestAnswer CommandScheduler::AnswerSnapshotRequest(void* self) {
+	return static_cast<CommandScheduler*>(self)->m_master.AnswerRequest();
 }
 
 void CommandScheduler::WriteSnapshot(void* self, std::FILE* file) {

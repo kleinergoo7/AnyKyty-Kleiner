@@ -40,6 +40,7 @@ public:
 	void Wait(uint64_t tick);
 #if defined(ANYPS5_KYTY)
 	void ReportStall(uint64_t tick, StallSnapshot::StallWatch& watch);
+	[[nodiscard]] StallSnapshot::RequestAnswer AnswerRequest();
 	void NoteIssued(uint64_t tick) noexcept;
 	void NoteSubmitting(uint64_t tick) noexcept;
 	void NoteSubmitted(uint64_t tick, std::span<const vk::Semaphore> waits, std::span<const uint64_t> values) noexcept;
