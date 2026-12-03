@@ -1611,13 +1611,6 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 	std::pair<Buffer*, uint64_t> count_buffer {};
 	ObtainThinIndirectBuffers(buffer_cache, indirect, draw.indexed, args_buffer, count_buffer);
 
-	std::array<std::pair<uint64_t, uint64_t>, 32> written_ranges {};
-	uint32_t                                      written_count = 0;
-	for (const auto& buf: bound.buffers) {
-		if (buf.written && buf.address != 0 && buf.size != 0 && written_count < written_ranges.size()) {
-			written_ranges[written_count++] = {buf.address, buf.size};
-		}
-	}
 	std::array<std::vector<uint32_t>, 2>     local_shader_data;
 	std::array<std::span<const uint32_t>, 2> stage_data_spans {};
 	for (uint32_t s = 0; s < bound.stage_count; ++s) {
@@ -1649,14 +1642,16 @@ bool RenderExecutor::TryThinDraw(CommandBuffer& buffer, const DrawCallInfo& draw
 		m_context.PrepareHackMarks();
 	}
 	auto& texture_cache = m_context.GetTextureCache();
-	for (uint32_t i = 0; i < written_count; ++i) {
-		if (texture_cache.CoversMeta(written_ranges[i].first, written_ranges[i].second)) {
+	for (const auto& buf: bound.buffers) {
+		if (buf.written && buf.address != 0 && buf.size != 0 && texture_cache.CoversMeta(buf.address, buf.size)) {
 			op->m_learning_bound_draw = true;
 			return false;
 		}
 	}
-	for (uint32_t i = 0; i < written_count; ++i) {
-		texture_cache.InvalidateMemoryFromGPU(written_ranges[i].first, written_ranges[i].second);
+	for (const auto& buf: bound.buffers) {
+		if (buf.written && buf.address != 0 && buf.size != 0) {
+			texture_cache.InvalidateMemoryFromGPU(buf.address, buf.size);
+		}
 	}
 	RenderState live_rendering {};
 	bool        targets_acquired = false;
