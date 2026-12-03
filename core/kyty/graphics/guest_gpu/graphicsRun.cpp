@@ -2449,7 +2449,7 @@ bool GuestGpu::Process(Submission& submission) {
 			const bool waiting_on_host = execution.m_wait_probe &&
 			    execution.m_wait_probe->result.load(std::memory_order_acquire) == Pm4Execution::WaitResult::Failed;
 			if (m_batch_open && !submission.yielded &&
-			    ((!waiting_for_sample && (!complete || !HasReadyCommands())) ||
+			    ((!execution.m_label_flush_queued && (!complete || !HasReadyCommands())) ||
 			     (waiting_on_host && !HasReadyCommands()))) {
 				cp.BufferFlush();
 				m_batch_open = false;
