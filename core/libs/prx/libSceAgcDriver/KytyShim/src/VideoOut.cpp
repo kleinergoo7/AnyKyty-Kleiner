@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/urgentWait.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/precompileNotice.h"
@@ -172,7 +173,7 @@ void WaitRunningUrgentCommands(std::function<void()> blocking) {
     static auto* const waiter = new BlockingWaiter;
     auto waiting = waiter->Start(std::move(blocking));
     while (waiting.wait_for(std::chrono::microseconds(200)) != std::future_status::ready) {
-        Libs::Graphics::GuestGpu::RunUrgentCommandsWhileWaiting();
+        Libs::Graphics::RunUrgentCommandsWhileWaiting();
     }
     waiting.get();
 }

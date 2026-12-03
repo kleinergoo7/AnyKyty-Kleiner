@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/urgentWait.h"
 #include "kernel/memory.h"
 #include "prx/libkernel/include/Api.hpp"
 
@@ -191,7 +192,7 @@ void TestAdjacentPendingDmaDoesNotDelayNonFaultRead(RenderContext& renderer, uin
 	gpu.SendCommand([&] {
 		entered.release();
 		while (!gate_open.load(std::memory_order_acquire)) {
-			GuestGpu::RunUrgentCommandsWhileWaiting();
+			RunUrgentCommandsWhileWaiting();
 			std::this_thread::yield();
 		}
 		gate_exited.store(true, std::memory_order_release);
@@ -251,7 +252,7 @@ void TestOverlappingPendingDmaStillSynchronizes(RenderContext& renderer, uint64_
 	gpu.SendCommand([&] {
 		entered.release();
 		while (!gate_open.load(std::memory_order_acquire)) {
-			GuestGpu::RunUrgentCommandsWhileWaiting();
+			RunUrgentCommandsWhileWaiting();
 			std::this_thread::yield();
 		}
 	});
@@ -304,7 +305,7 @@ void TestCommandProcessorFaultDoesNotReadAhead(RenderContext& renderer, uint64_t
 	gpu.SendCommand([&] {
 		entered.release();
 		while (!gate_open.load(std::memory_order_acquire)) {
-			GuestGpu::RunUrgentCommandsWhileWaiting();
+			RunUrgentCommandsWhileWaiting();
 			std::this_thread::yield();
 		}
 	});
@@ -359,7 +360,7 @@ void TestCrossPageBoundaryRead(RenderContext& renderer, uint64_t base_addr) {
 	gpu.SendCommand([&] {
 		entered.release();
 		while (!gate_open.load(std::memory_order_acquire)) {
-			GuestGpu::RunUrgentCommandsWhileWaiting();
+			RunUrgentCommandsWhileWaiting();
 			std::this_thread::yield();
 		}
 		gate_exited.store(true, std::memory_order_release);
@@ -422,7 +423,7 @@ void TestCrossQueueOverlappingProducerSynchronizes(RenderContext& renderer, uint
 	gpu.SendCommand([&] {
 		entered.release();
 		while (!gate_open.load(std::memory_order_acquire)) {
-			GuestGpu::RunUrgentCommandsWhileWaiting();
+			RunUrgentCommandsWhileWaiting();
 			std::this_thread::yield();
 		}
 	});
@@ -493,7 +494,7 @@ void TestRemapAndPartialPageOverlap(RenderContext& renderer, uint64_t base_addr)
 	gpu.SendCommand([&] {
 		entered.release();
 		while (!gate_open.load(std::memory_order_acquire)) {
-			GuestGpu::RunUrgentCommandsWhileWaiting();
+			RunUrgentCommandsWhileWaiting();
 			std::this_thread::yield();
 		}
 	});
@@ -585,7 +586,7 @@ void RunBench(GraphicContext& graphics) {
 				entered.release();
 				const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(SlowMs);
 				while (std::chrono::steady_clock::now() < end) {
-					GuestGpu::RunUrgentCommandsWhileWaiting();
+					RunUrgentCommandsWhileWaiting();
 					std::this_thread::yield();
 				}
 				slow_done.store(true, std::memory_order_release);
@@ -652,7 +653,7 @@ void RunBench(GraphicContext& graphics) {
 				entered.release();
 				const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(SlowMs);
 				while (std::chrono::steady_clock::now() < end) {
-					GuestGpu::RunUrgentCommandsWhileWaiting();
+					RunUrgentCommandsWhileWaiting();
 					std::this_thread::yield();
 				}
 				slow_done.store(true, std::memory_order_release);
