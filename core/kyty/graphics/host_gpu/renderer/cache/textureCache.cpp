@@ -2429,10 +2429,15 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 
 	const uint32_t requested_block = requested.bytes_per_block * requested.samples;
 	const uint32_t cached_block    = cached.info.bytes_per_block * cached.info.samples;
+	const bool     crossed_resources =
+	    (requested.resources.levels < cached.info.resources.levels &&
+	     requested.resources.layers > cached.info.resources.layers) ||
+	    (requested.resources.levels > cached.info.resources.levels &&
+	     requested.resources.layers < cached.info.resources.layers);
 	const bool     mismatched_chain =
 	    !requested.IsVolume() && !cached.info.IsVolume() && requested.IsBlock() &&
 	    cached.info.IsBlock() && requested.resources != cached.info.resources &&
-	    requested.extent != cached.info.extent;
+	    (requested.extent != cached.info.extent || crossed_resources);
 	if (!mismatched_chain && requested.data.address == cached.info.data.address &&
 	    requested.BlockExtent() == cached.info.BlockExtent() && requested_block == cached_block) {
 		if (speculative && (cached.info.IsDepth() || requested.IsDepth()) &&
