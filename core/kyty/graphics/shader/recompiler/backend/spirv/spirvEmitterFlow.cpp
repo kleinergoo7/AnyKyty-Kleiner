@@ -549,7 +549,27 @@ uint32_t EmitWqmU64(EmitterState& state, uint32_t value) {
 	                          ConstantU64(state, 0x1111111111111111ull));
 	state.builder.AddFunction(spv::OpIMul, TypeU64(state), result, quad_bits,
 	                          ConstantU64(state, 15));
-	return result;
+	const auto stage_bit  = 1u << static_cast<uint32_t>(state.program.stage);
+	const bool has_ballot = (state.profile.subgroup_stages & stage_bit) != 0 && state.profile.subgroup_ballot;
+	if (state.program.stage != ShaderType::Pixel || state.lane_count != 1u || !has_ballot) {
+		return result;
+	}
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformBallot);
+	const auto active = QuadLanes(state) ? QuadBallot(state, ConstantBool(state, true))
+	                                     : EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(
+	                                           state, ConstantU32(state, spv::ScopeSubgroup), ConstantBool(state, true));
+	const auto low = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), low, active, 0);
+	uint32_t high = ConstantU32(state, 0);
+	if (state.program.wave_size == 64u) {
+		high = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), high, active, 1);
+	}
+	const auto active_mask = PackU64(state, low, high);
+	const auto masked      = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpBitwiseAnd, TypeU64(state), masked, result, active_mask);
+	return masked;
 }
 
 void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
