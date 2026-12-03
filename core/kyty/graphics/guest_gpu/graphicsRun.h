@@ -57,7 +57,6 @@ public:
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 	[[nodiscard]] static bool IsCommandProcessorThread() noexcept;
-	static void RunUrgentCommandsWhileWaiting();
 
 	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
 	[[nodiscard]] uint64_t NextSequence() const noexcept { return m_emitted + 1; }

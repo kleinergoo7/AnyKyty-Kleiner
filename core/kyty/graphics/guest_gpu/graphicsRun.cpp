@@ -4256,10 +4256,6 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	});
 }
 
-void GuestGpu::RunUrgentCommandsWhileWaiting() {
-	Libs::Graphics::RunUrgentCommandsWhileWaiting();
-}
-
 bool GuestGpu::IsGpuThread() noexcept {
 	return g_gpu_thread;
 }
