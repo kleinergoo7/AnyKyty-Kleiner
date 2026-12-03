@@ -576,6 +576,7 @@ private:
 		uint64_t                           total_size     = 0;
 		uint64_t                           needed   = 0;
 		uint64_t                           recorded = 0;
+		uint64_t                           guest_writes = 0;
 		ReadbackPublication::Ticket        publication;
 		struct Follower {
 			uint64_t                    page = 0;

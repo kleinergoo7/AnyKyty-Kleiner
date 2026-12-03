@@ -414,11 +414,6 @@ void CommandScheduler::DeferLabelWrite(Common::UniqueFunction<void>&& operation,
 	                                           std::nullopt, true, producer, words));
 }
 
-void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&&                     operation,
-                                              const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
-	QueuePriorityOperation(TrackGuestOperation(std::move(operation), ranges));
-}
-
 void CommandScheduler::DeferHostOperation(Common::UniqueFunction<void>&& operation,
                                           bool                           priority) {
 	if (priority) {
@@ -545,32 +540,26 @@ void CommandScheduler::InvalidateGpuOrderedLabels(uint64_t address, uint64_t siz
 	}
 }
 
-Common::UniqueFunction<void>
-CommandScheduler::TrackGuestOperation(Common::UniqueFunction<void>&&                     operation,
-                                      const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
-	EXIT_IF(!operation);
-	uint64_t id = 0;
+uint64_t CommandScheduler::TrackGuestWrites(const std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+	Common::ScopedLock lock(m_guest_writes_mutex);
+	const auto id = ++m_next_guest_write;
+	for (const auto& [address, size]: ranges) {
+		m_guest_writes.push_back(
+		    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size, std::nullopt, true});
+	}
+	m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
+	return id;
+}
+
+void CommandScheduler::FinishGuestWrites(uint64_t id) {
+	bool notify = false;
 	{
 		Common::ScopedLock lock(m_guest_writes_mutex);
-		id = ++m_next_guest_write;
-		for (const auto& [address, size]: ranges) {
-			m_guest_writes.push_back(
-			    {CurrentTick(), id, address, size > UINT64_MAX - address ? UINT64_MAX : address + size,
-			     std::nullopt, true});
-		}
+		std::erase_if(m_guest_writes, [id](const GuestWrite& write) { return write.id == id; });
 		m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
+		notify = m_guest_writes_waiters != 0;
 	}
-	return [this, id, operation = std::move(operation)]() mutable {
-		operation();
-		bool notify = false;
-		{
-			Common::ScopedLock lock(m_guest_writes_mutex);
-			std::erase_if(m_guest_writes, [id](const GuestWrite& write) { return write.id == id; });
-			m_guest_write_count.store(m_guest_writes.size(), std::memory_order_release);
-			notify = m_guest_writes_waiters != 0;
-		}
-		if (notify) m_guest_writes_changed.notify_all();
-	};
+	if (notify) m_guest_writes_changed.notify_all();
 }
 
 #if defined(ANYPS5_KYTY)
