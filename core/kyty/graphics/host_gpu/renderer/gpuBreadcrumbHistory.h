@@ -33,6 +33,7 @@ class History {
 public:
 	uint32_t Record(uint32_t slot, uint64_t tick, const char* kind, uint64_t submit_id, const char* callback);
 	void AddProgram(uint32_t id, Program program);
+	void AddDetail(uint32_t id, std::string detail);
 	void Retire(uint32_t slot, uint64_t reached);
 	void Sample(std::span<const Markers> markers);
 	void Describe(std::FILE* file, std::span<const Markers> markers);
@@ -47,6 +48,7 @@ private:
 		uint64_t submit_id;
 		const char* callback;
 		std::vector<Program> programs;
+		std::string detail;
 	};
 	std::string describeOperation(uint32_t id, bool include_finished = false) const;
 	std::string describeMarkers(std::span<const Markers> markers) const;

@@ -3102,6 +3102,20 @@ void CommandProcessor::ExecuteDrawIndirect(const GpuOperation& operation) {
 		                                       : args_addr + uint64_t {i} * indirect.stride;
 	};
 	const auto count_address = reinterpret_cast<uint64_t>(indirect.count_addr);
+	if (GpuBreadcrumbs::PerOperation()) {
+		std::array<uint32_t, 5> first {};
+		uint32_t                count_value = 0;
+		const bool first_read = LibKernel::Memory::TryReadBacking(record_address(0), first.data(),
+		                                                           indirect.indexed ? 20u : 16u);
+		const bool count_read = count_address != 0 &&
+		                        LibKernel::Memory::TryReadBacking(count_address, &count_value, sizeof(count_value));
+		GpuBreadcrumbs::NoteDetail(fmt::format(
+		    "args=0x{:x} max_count={} stride={} indexed={} index_buffer_size={} count_addr=0x{:x}{} first_record_cpu_view={}",
+		    record_address(0), indirect.max_count, indirect.stride, indirect.indexed ? 1 : 0, indirect.index_buffer_size,
+		    count_address, count_read ? fmt::format(" count_value={}", count_value) : std::string {},
+		    first_read ? fmt::format("{}", fmt::join(first.begin(), first.begin() + (indirect.indexed ? 5 : 4), ","))
+		               : std::string {"unreadable"}));
+	}
 	uint32_t   first_cpu_draw = 0;
 	DrawIndirectArgs records {args_addr, indirect.max_count, indirect.stride};
 	records.count_address = count_address;
@@ -3762,6 +3776,12 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode, std::
 
 void CommandProcessor::ExecuteDispatchIndirect(const GpuOperation& operation) {
 	const auto& dispatch = operation.dispatch;
+	if (GpuBreadcrumbs::PerOperation()) {
+		std::array<uint32_t, 3> groups {};
+		const bool read = LibKernel::Memory::TryReadBacking(dispatch.args_addr, groups.data(), sizeof(groups));
+		GpuBreadcrumbs::NoteDetail(fmt::format("args=0x{:x} mode=0x{:x} groups_cpu_view={}", dispatch.args_addr, dispatch.mode,
+		                                       read ? fmt::format("{}", fmt::join(groups, ",")) : std::string {"unreadable"}));
+	}
 
 	if ((dispatch.mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		m_renderer.GetRenderExecutor().DispatchIndirectThreads(CurrentBuffer(), dispatch.args_addr,
