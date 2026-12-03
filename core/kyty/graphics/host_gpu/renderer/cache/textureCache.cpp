@@ -2910,9 +2910,16 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	const bool viewed_is_sole = reuse_viewed_sole ? viewed_sole_cached : HasSoleBacking(viewed);
 	const bool independent    = disjoint && viewed_is_sole;
 	const bool tracked        = independent && cpu_epoch != 0;
-	const auto normalize_promoted_r8_clear = [&](uint8_t code, vk::ClearColorValue& color) {
-		if (promoted_r8 && !IsPromotedR8(desc.info)) {
-			if (code != 0x00 && view.format == vk::Format::eR8Unorm) {
+	const bool promoted_r8_alias = promoted_r8 && !IsPromotedR8(desc.info);
+	ImageDesc  decode_desc_storage {};
+	if (promoted_r8_alias) {
+		decode_desc_storage                  = desc;
+		decode_desc_storage.view_info.format = desc.info.pixel_format;
+	}
+	const ImageDesc& decode_desc = promoted_r8_alias ? decode_desc_storage : desc;
+	const auto       normalize_promoted_r8_clear = [&](uint8_t code, vk::ClearColorValue& color) {
+		if (promoted_r8_alias) {
+			if (code != 0x00 && desc.info.pixel_format == vk::Format::eR8Unorm) {
 				color.uint32 = std::array<uint32_t, 4> {color.float32[0] != 0.0f ? 0xffu : 0u, 0u, 0u, 0u};
 			} else {
 				color.uint32 = std::array<uint32_t, 4> {0u, 0u, 0u, 0u};
@@ -2925,7 +2932,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		uint32_t keys = 0;
 		for (uint32_t key = 0; key < clears.size(); key++) {
 			clears[key].aspectMask = vk::ImageAspectFlagBits::eColor;
-			if (DecodeColorClear(desc, static_cast<uint8_t>(key << 4u),
+			if (DecodeColorClear(decode_desc, static_cast<uint8_t>(key << 4u),
 			                     clears[key].clearValue.color)) {
 				normalize_promoted_r8_clear(static_cast<uint8_t>(key << 4u), clears[key].clearValue.color);
 				keys |= 1u << key;
@@ -2991,7 +2998,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	const bool promoted_r8_dcc = promoted_r8 && desc.info.metadata.kind == ImageMetadataKind::Dcc;
 	const auto read_code = [&](uint32_t slice, vk::ClearValue& clear) -> uint8_t {
 		bool readable = true;
-		const auto code = ReadUniformColorClearCode(desc, run(slice), mip_size, bytes, clear, readable);
+		const auto code = ReadUniformColorClearCode(decode_desc, run(slice), mip_size, bytes, clear, readable);
 		if (!readable) {
 			EXIT("TextureCache: failed to read color metadata backing\n");
 		}
