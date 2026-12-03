@@ -304,19 +304,14 @@ static void LogDrawInputState(const CommandBuffer& buffer, const RenderColorInfo
 	}
 }
 
-static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState& dynamic_state,
-                                       const ShaderVertexInputInfo& vs_input_info,
-                                       const RenderDepthInfo& depth, const RenderState& rendering) {
+void RenderExecutor::UpdateGraphicsDynamicStateValues(const CommandBuffer& buffer, DynamicState& dynamic_state,
+                                                      bool indexed_viewports, const RenderDepthInfo& depth,
+                                                      const RenderState& rendering) {
 	KYTY_PROFILER_FUNCTION();
 
 	const auto& ctx = buffer.GetRegisters();
 	const auto&        vp  = ctx.GetScreenViewport();
 	const vk::Extent2D framebuffer_extent {rendering.width, rendering.height};
-	const auto& outputs = vs_input_info.stage.module->info.info.outputs;
-	const bool  indexed_viewports =
-	    std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
-		    return output.kind == ShaderRecompiler::IR::StageOutputKind::ViewportIndex;
-	    });
 	constexpr uint32_t viewport_slots = std::size(HW::ScreenViewport {}.viewports);
 	std::array<vk::Viewport, viewport_slots> viewports {};
 	std::array<vk::Rect2D, viewport_slots>   scissors {};
@@ -417,6 +412,17 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 		dynamic_state.SetStencilWriteMasks(front.writeMask, back.writeMask);
 		dynamic_state.SetStencilReferences(front.reference, back.reference);
 	}
+}
+
+static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState& dynamic_state,
+                                       const ShaderVertexInputInfo& vs_input_info,
+                                       const RenderDepthInfo& depth, const RenderState& rendering) {
+	const auto& outputs = vs_input_info.stage.module->info.info.outputs;
+	const bool  indexed_viewports =
+	    std::any_of(outputs.begin(), outputs.end(), [](const auto& output) {
+		    return output.kind == ShaderRecompiler::IR::StageOutputKind::ViewportIndex;
+	    });
+	RenderExecutor::UpdateGraphicsDynamicStateValues(buffer, dynamic_state, indexed_viewports, depth, rendering);
 }
 
 static void PrepareDrawRayTracing(RenderContext& context, CommandBuffer& buffer, const PreparedBindings& bindings) {
@@ -960,6 +966,7 @@ static void ResetDrawRenderState(DrawRenderState& state, bool tessellation_stage
 DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool& shaders_resolved,
                                                         const ShaderIndirectOffsets& indirect_offsets,
                                                         bool indirect_draw) {
+	m_resolved_reads = nullptr;
 	auto* resolved   = std::exchange(m_resolved_draw, nullptr);
 	shaders_resolved = false;
 	if (resolved == nullptr) {
@@ -985,6 +992,7 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 	    shaders_resolved && !resolved->programs.refreshed_words ? resolved->resource_key : 0;
 	m_resolved_programs = shaders_resolved ? &resolved->programs : nullptr;
 	if (shaders_resolved) {
+		m_resolved_reads = &resolved->programs.reads;
 		return resolved->storage.state;
 	}
 	if (m_draw_state == nullptr) {
@@ -996,14 +1004,6 @@ DrawRenderState& RenderExecutor::AcquireDrawRenderState(bool tessellation, bool&
 	m_draw_state->tessellation_stages_written = tessellation;
 	return m_draw_state->state;
 }
-
-struct DrawCallInfo {
-	bool     indexed        = true;
-	uint32_t index_count    = 0;
-	uint32_t instance_count = 0;
-
-	[[nodiscard]] const char* Name() const { return indexed ? "DrawIndex" : "DrawIndexAuto"; }
-};
 
 #if defined(ANYPS5_KYTY)
 void RenderExecutor::PreparePackedTargets(CommandBuffer& buffer, PreparedBindings& pixel,
@@ -1376,13 +1376,6 @@ struct DrawEmitInfo {
 	DrawIndirectArgs indirect;
 };
 
-struct DrawIndexBufferSource {
-	uint64_t    address            = 0;
-	const void* host_data          = nullptr;
-	uint64_t    size               = 0;
-	uint32_t    guest_element_size = 0;
-};
-
 struct MeshTaskParams {
 	vk::DeviceAddress records        = 0;
 	vk::DeviceAddress index_address  = 0;
@@ -1431,15 +1424,6 @@ struct VertexBufferRange {
 	uint64_t offset;
 
 	[[nodiscard]] uint64_t RequestedSize() const { return requested_end - base_address; }
-};
-
-struct PreparedVertexBuffers {
-	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
-
-	std::array<vk::Buffer, MaxBuffers>     buffers;
-	std::array<vk::DeviceSize, MaxBuffers> offsets;
-	std::array<vk::DeviceSize, MaxBuffers> sizes;
-	uint32_t                               count = 0;
 };
 
 static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
@@ -1518,7 +1502,8 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 	}
 }
 
-static uint32_t AncillaryPrimitiveType(const HW::UserConfig& ucfg, const DrawRenderState& state, bool mesh_active) {
+uint32_t RenderExecutor::AncillaryPrimitiveType(const HW::UserConfig& ucfg, const DrawRenderState& state,
+                                                bool mesh_active) {
 	if (mesh_active) {
 		return state.vertex_info[0].mesh.output_primitive_size - 1u;
 	}
@@ -1539,6 +1524,33 @@ static uint32_t AncillaryPrimitiveType(const HW::UserConfig& ucfg, const DrawRen
 		case Prospero::PrimitiveType::kLineLoop: return 1u;
 		default: return 2u;
 	}
+}
+
+bool RenderExecutor::VertexBuffersMayReadOcclusion(const ShaderVertexInputInfo& vs_input_info) const {
+	if (vs_input_info.buffers_num < 0 || vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX) {
+		return true;
+	}
+	const auto& occlusion = m_context.GetOcclusionQueries();
+	for (int i = 0; i < vs_input_info.buffers_num; i++) {
+		const auto& vertex = vs_input_info.buffers[i];
+		const auto  size   = VertexBufferDescriptorSize(i, vs_input_info);
+		if (size == 0) {
+			continue;
+		}
+		if (vertex.addr == 0 || size > UINT64_MAX - vertex.addr) {
+			return true;
+		}
+		const auto clamped = Libs::LibKernel::Memory::ClampRangeSize(vertex.addr, size);
+		if (clamped != 0 && occlusion.MayPrepareRead(vertex.addr, clamped)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void RenderExecutor::AcquireDrawVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
+                                              PreparedVertexBuffers& prepared) {
+	AcquireVertexBuffers(buffer, vs_input_info, prepared);
 }
 
 static bool GetDrawTopology(const HW::UserConfig& ucfg, vk::PrimitiveTopology& topology) {
@@ -1850,6 +1862,45 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 	return true;
 }
 
+void RenderExecutor::ResolveDrawTargets(CommandBuffer& buffer, uint32_t mrt_mask, bool capture_key) {
+	m_draw_targets      = &m_targets;
+	auto& targets       = m_targets;
+	targets.color_count = 0;
+	if (capture_key) {
+		CaptureRenderTargetKey(buffer.GetRegisters(), mrt_mask);
+	}
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		if ((mrt_mask & (1u << slot)) != 0) {
+			ResolveRenderColorTarget(buffer, targets.colors[targets.color_count], slot);
+			if (targets.colors[targets.color_count].image_id) {
+				targets.color_count++;
+			}
+		}
+	}
+	ResolveRenderDepthTarget(buffer, targets.depth);
+	const auto colors       = std::span {targets.colors, targets.color_count};
+	const auto pass_samples = targets.depth.image_id ? targets.depth.desc.info.samples
+	                                                 : targets.colors[0].desc.info.samples;
+	if (std::ranges::any_of(colors, [&](const RenderColorInfo& color) {
+		    return color.desc.info.samples != pass_samples;
+	    })) {
+		const auto raster =
+		    render_sample_count(buffer.GetRegisters().GetAaConfig().msaa_num_samples);
+		const auto dropped = std::ranges::remove_if(colors, [&](const RenderColorInfo& color) {
+			return color.desc.info.samples != raster;
+		});
+		targets.color_count -= static_cast<uint32_t>(dropped.size());
+		if (targets.depth.image_id && targets.depth.desc.info.samples != raster) {
+			targets.depth = {};
+		}
+		static std::atomic_bool logged = false;
+		if (!logged.exchange(true, std::memory_order_relaxed)) {
+			Log::WriteToConsoleAndLog(
+			    "Warning: dropping attachments whose sample count differs from the raster.\n");
+		}
+	}
+}
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_resolved,
                                             const DrawCallInfo& draw,
                                             DrawRenderState&    state, bool prefer_generic) {
@@ -1895,40 +1946,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	const auto mrt_mask = state.mrt_mask;
 	m_render_targets_reused = TryReuseRenderTargets(buffer.GetRegisters(), mrt_mask);
 	if (!m_render_targets_reused) {
-		m_draw_targets      = &m_targets;
-		auto& targets       = m_targets;
-		targets.color_count = 0;
-		CaptureRenderTargetKey(buffer.GetRegisters(), mrt_mask);
-		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
-			if ((mrt_mask & (1u << slot)) != 0) {
-				ResolveRenderColorTarget(buffer, targets.colors[targets.color_count], slot);
-				if (targets.colors[targets.color_count].image_id) {
-					targets.color_count++;
-				}
-			}
-		}
-		ResolveRenderDepthTarget(buffer, targets.depth);
-		const auto colors       = std::span {targets.colors, targets.color_count};
-		const auto pass_samples = targets.depth.image_id ? targets.depth.desc.info.samples
-		                                                 : targets.colors[0].desc.info.samples;
-		if (std::ranges::any_of(colors, [&](const RenderColorInfo& color) {
-			    return color.desc.info.samples != pass_samples;
-		    })) {
-			const auto raster =
-			    render_sample_count(buffer.GetRegisters().GetAaConfig().msaa_num_samples);
-			const auto dropped = std::ranges::remove_if(colors, [&](const RenderColorInfo& color) {
-				return color.desc.info.samples != raster;
-			});
-			targets.color_count -= static_cast<uint32_t>(dropped.size());
-			if (targets.depth.image_id && targets.depth.desc.info.samples != raster) {
-				targets.depth = {};
-			}
-			static std::atomic_bool logged = false;
-			if (!logged.exchange(true, std::memory_order_relaxed)) {
-				Log::WriteToConsoleAndLog(
-				    "Warning: dropping attachments whose sample count differs from the raster.\n");
-			}
-		}
+		ResolveDrawTargets(buffer, mrt_mask, true);
 	}
 
 	if (m_draw_targets->color_count == 0 && !m_draw_targets->depth.image_id && !state.ps_active) {
@@ -2064,8 +2082,9 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 	                  index_addr);
 }
 
-static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
-                               const DrawCallInfo& draw, const DrawEmitInfo& emit) {
+void RenderExecutor::EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
+                                        const DrawCallInfo& draw, int32_t vertex_offset,
+                                        uint32_t first_instance) {
 	switch (ucfg.GetPrimType()) {
 		case Prospero::PrimitiveType::kPointList:
 		case Prospero::PrimitiveType::kLineList:
@@ -2078,23 +2097,20 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_bu
 		case Prospero::PrimitiveType::kRectListLegacy:
 		case Prospero::PrimitiveType::kPatch:
 			if (draw.indexed) {
-				vk_buffer.drawIndexed(draw.index_count, draw.instance_count, 0, emit.vertex_offset,
-				                      emit.first_instance);
+				vk_buffer.drawIndexed(draw.index_count, draw.instance_count, 0, vertex_offset, first_instance);
 			} else {
-				vk_buffer.draw(draw.index_count, draw.instance_count,
-				               static_cast<uint32_t>(emit.vertex_offset), emit.first_instance);
+				vk_buffer.draw(draw.index_count, draw.instance_count, static_cast<uint32_t>(vertex_offset),
+				               first_instance);
 			}
 			break;
 		case Prospero::PrimitiveType::kQuadListLegacy:
 			EXIT_NOT_IMPLEMENTED((draw.index_count & 0x3u) != 0);
 			for (uint32_t i = 0; i < draw.index_count; i += 4) {
 				if (draw.indexed) {
-					vk_buffer.drawIndexed(4, draw.instance_count, i, emit.vertex_offset,
-					                      emit.first_instance);
+					vk_buffer.drawIndexed(4, draw.instance_count, i, vertex_offset, first_instance);
 				} else {
-					vk_buffer.draw(4, draw.instance_count,
-					               i + static_cast<uint32_t>(emit.vertex_offset),
-					               emit.first_instance);
+					vk_buffer.draw(4, draw.instance_count, i + static_cast<uint32_t>(vertex_offset),
+					               first_instance);
 				}
 			}
 			break;
@@ -2661,7 +2677,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
 			});
 		} else if (args_buffer.first == nullptr) {
-			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+			RenderExecutor::EmitDrawPrimitives(ucfg, vk_buffer, draw, emit.vertex_offset, emit.first_instance);
 		} else if (count_buffer.first != nullptr) {
 			if (draw.indexed) {
 				vk_buffer.drawIndexedIndirectCount(args_buffer.first->Handle(), args_buffer.second,
@@ -2694,12 +2710,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const auto thin_refuse = [](bool condition, Thin::Refusal refusal) {
 		return condition ? Thin::Bit(refusal) : Thin::RefusalMask {0};
 	};
-	ClassifyThinDraw(stages, pipeline,
-	                 thin_refuse(vertex_bindings.count != 0, Thin::Refusal::VertexBuffers) |
-	                     thin_refuse(draw.indexed && index_source.host_data == nullptr, Thin::Refusal::IndexBuffer) |
-	                     thin_refuse(index_source.host_data != nullptr, Thin::Refusal::CpuConsumed) |
-	                     thin_refuse(mesh_active, Thin::Refusal::MeshDraw) |
-	                     thin_refuse(!m_render_targets_reused, Thin::Refusal::Targets));
+	const auto draw_refusals =
+	    thin_refuse(vertex_bindings.count != 0, Thin::Refusal::VertexBuffers) |
+	    thin_refuse(draw.indexed && index_source.host_data == nullptr, Thin::Refusal::IndexBuffer) |
+	    thin_refuse(index_source.host_data != nullptr, Thin::Refusal::CpuConsumed) |
+	    thin_refuse(mesh_active, Thin::Refusal::MeshDraw) |
+	    thin_refuse(!m_render_targets_reused, Thin::Refusal::Targets);
+	ClassifyThinDraw(stages, pipeline, draw_refusals);
+	if (args_buffer.first == nullptr && !mesh_active) {
+		LearnThinDraw(buffer, draw, state, index_source, stages, pipeline, vertex_bindings, rendering_state,
+		              feedback_aspects, shader_write_stages, draw_refusals);
+	}
 
 	if (shader_write_stages) {
 		buffer.DeferShaderWriteBarrier(shader_write_stages);
@@ -2811,6 +2832,26 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		m_checked_context_id = m_context_id;
 	}
 
+	DrawIndexBufferSource index_source {};
+	index_source.address = reinterpret_cast<uint64_t>(args.index_addr);
+	switch (static_cast<Prospero::IndexType>(args.index_type_and_size)) {
+		case Prospero::IndexType::kIndex16: index_source.guest_element_size = 2; break;
+		case Prospero::IndexType::kIndex32: index_source.guest_element_size = 4; break;
+		case Prospero::IndexType::kIndex8: index_source.guest_element_size = 1; break;
+		default: EXIT("unknown index_type_and_size: %u\n", args.index_type_and_size);
+	}
+	index_source.size                    = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
+	const bool primitive_restart_enable  = ResolvePrimitiveRestart(buffer, index_source);
+	const DrawCallInfo draw {true, args.index_count, args.instance_count};
+	vk::PrimitiveTopology unused_topology {};
+	if (args.indirect.address == 0 && index_source.guest_element_size != 1 && !graphics_debug_dump_enabled() &&
+	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
+	    TryThinDraw(buffer, draw, index_source, args.offset_source, args.base_vertex, args.first_instance,
+	                primitive_restart_enable)) {
+		ResetBindings();
+		return true;
+	}
+
 	bool  shaders_resolved = false;
 	auto& state = AcquireDrawRenderState(ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch,
 	                                     shaders_resolved, args.indirect.offsets,
@@ -2822,16 +2863,16 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		return true;
 	}
 
-	DrawIndexBufferSource index_source {};
-	index_source.address = reinterpret_cast<uint64_t>(args.index_addr);
-	switch (static_cast<Prospero::IndexType>(args.index_type_and_size)) {
-		case Prospero::IndexType::kIndex16: index_source.guest_element_size = 2; break;
-		case Prospero::IndexType::kIndex32: index_source.guest_element_size = 4; break;
-		case Prospero::IndexType::kIndex8: index_source.guest_element_size = 1; break;
-		default: EXIT("unknown index_type_and_size: %u\n", args.index_type_and_size);
+	if (args.indirect.address == 0 && index_source.guest_element_size != 1 && shaders_resolved &&
+	    m_draw_resource_key != 0 && !graphics_debug_dump_enabled() &&
+	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color &&
+	    TryThinResolvedDraw(buffer, draw, state, index_source, args.offset_source, args.base_vertex,
+	                        args.first_instance, primitive_restart_enable)) {
+		ResetBindings();
+		return true;
 	}
-	index_source.size = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
-	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);
+
+	state.primitive_restart_enable = primitive_restart_enable;
 
 	std::vector<uint16_t> expanded_indices;
 	if (index_source.guest_element_size == 1) {
@@ -2846,7 +2887,6 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args)
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	}
 
-	const DrawCallInfo draw {true, args.index_count, args.instance_count};
 	if (!PrepareDrawRenderState(buffer, shaders_resolved, draw, state)) {
 		ResetBindings();
 		return true;
@@ -2912,6 +2952,14 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	}
 
 	const DrawCallInfo draw {false, args.vertex_count, args.instance_count};
+	vk::PrimitiveTopology unused_topology {};
+	if (args.indirect.address == 0 && !graphics_debug_dump_enabled() &&
+	    !buffer.GetRegisters().GetRenderControl().copy_depth_to_color && GetDrawTopology(ucfg, unused_topology) &&
+	    TryThinDraw(buffer, draw, {}, args.offset_source, static_cast<int32_t>(args.first_vertex),
+	                args.first_instance, false)) {
+		ResetBindings();
+		return true;
+	}
 
 	bool  shaders_resolved = false;
 	auto& state = AcquireDrawRenderState(ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch,
@@ -2921,6 +2969,13 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	state.indirect_draw    = args.indirect.address != 0;
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::UnsupportedTopology, 0);
+		ResetBindings();
+		return true;
+	}
+	if (args.indirect.address == 0 && shaders_resolved && m_draw_resource_key != 0 &&
+	    !graphics_debug_dump_enabled() && !buffer.GetRegisters().GetRenderControl().copy_depth_to_color &&
+	    TryThinResolvedDraw(buffer, draw, state, {}, args.offset_source, static_cast<int32_t>(args.first_vertex),
+	                        args.first_instance, false)) {
 		ResetBindings();
 		return true;
 	}
@@ -2985,6 +3040,160 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	destination.Resolve(source,
 	                    {src.desc.view_info.base_level, 1, src.desc.view_info.base_layer, 1},
 	                    {dst.desc.view_info.base_level, 1, dst.desc.view_info.base_layer, 1});
+	return true;
+}
+
+bool RenderExecutor::MatchThinTargets(const HW::Context& hw, uint32_t mrt_mask, const RenderState& rendering,
+                                      uint32_t target_count, std::span<const uint32_t> target_images) {
+	if (m_render_target_memo == nullptr || !m_render_target_memo->valid) {
+		return false;
+	}
+	const auto& memo = *m_render_target_memo;
+	if (memo.mrt_mask != mrt_mask) {
+		return false;
+	}
+	const auto& targets = memo.draw_targets;
+	const auto  count   = targets.color_count + (targets.depth.image_id ? 1u : 0u);
+	if (target_count != count) {
+		return false;
+	}
+	auto& cache = m_context.GetTextureCache();
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		const auto& target = targets.colors[i];
+		const auto* img    = cache.m_slot_images.try_get(target.image_id);
+		if (target_images[i] != target.image_id.index || img == nullptr || !img->registered ||
+		    rendering.color_attachments[target.target_slot].image_view != memo.color_views[i]) {
+			return false;
+		}
+	}
+	if (targets.depth.image_id) {
+		const auto  i   = targets.color_count;
+		const auto* img = cache.m_slot_images.try_get(targets.depth.image_id);
+		if (target_images[i] != targets.depth.image_id.index || img == nullptr || !img->registered ||
+		    rendering.depth_stencil_attachment.image_view != memo.depth_view) {
+			return false;
+		}
+	}
+	return TryReuseRenderTargets(hw, mrt_mask);
+}
+
+bool RenderExecutor::PrepareThinTargets(CommandBuffer& buffer, uint32_t mrt_mask, bool ps_active,
+                                          const RenderState& learned_rendering, uint32_t target_count,
+                                          uint32_t color_count, std::span<const uint32_t> target_images,
+                                          std::span<const uint64_t> target_serials,
+                                          std::span<const uint32_t> bound_image_ids, RenderState& rendering_out,
+                                          bool& targets_acquired) {
+	const auto& hw = buffer.GetRegisters();
+	if (MatchThinTargets(hw, mrt_mask, learned_rendering, target_count, target_images)) {
+		m_render_targets_reused = true;
+		rendering_out           = learned_rendering;
+		targets_acquired        = false;
+		return true;
+	}
+	ResolveDrawTargets(buffer, mrt_mask, false);
+	const auto& targets       = *m_draw_targets;
+	const auto  resolved_count = targets.color_count + (targets.depth.image_id ? 1u : 0u);
+	if ((targets.color_count == 0 && !targets.depth.image_id && !ps_active) ||
+	    targets.color_count != color_count || resolved_count != target_count) {
+		ResetBindings();
+		return false;
+	}
+	auto&      cache       = m_context.GetTextureCache();
+	const auto valid_target = [&](ImageId id, uint32_t index, vk::ImageView learned_view) {
+		const auto* img = cache.m_slot_images.try_get(id);
+		return target_images[index] == id.index && img != nullptr && img->registered &&
+		       img->serial == target_serials[index] && !img->depth_id && !img->binding.needs_rebind &&
+		       !img->binding.is_bound && learned_view != nullptr &&
+		       std::ranges::none_of(bound_image_ids, [&](uint32_t bound_id) { return bound_id == id.index; });
+	};
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		const auto& target = targets.colors[i];
+		if (!valid_target(target.image_id, i, learned_rendering.color_attachments[target.target_slot].image_view)) {
+			ResetBindings();
+			return false;
+		}
+	}
+	if (targets.depth.image_id &&
+	    !valid_target(targets.depth.image_id, targets.color_count,
+	                  learned_rendering.depth_stencil_attachment.image_view)) {
+		ResetBindings();
+		return false;
+	}
+	CaptureRenderTargetKey(hw, mrt_mask);
+	m_render_targets_reused             = false;
+	vk::ImageAspectFlags feedback_aspects {};
+	rendering_out = AcquireRenderTargets(buffer, m_draw_targets->colors, m_draw_targets->color_count,
+	                                     m_draw_targets->depth, feedback_aspects, {});
+	targets_acquired = true;
+	return true;
+}
+
+void RenderExecutor::CommitThinTargets(const RenderState& rendering, uint32_t target_count,
+                                       std::span<const vk::ImageLayout> target_layouts,
+                                       std::span<const vk::AccessFlags2> target_access) {
+	EXIT_IF(!m_render_targets_reused || m_render_target_memo == nullptr || !m_render_target_memo->valid);
+	auto&       cache   = m_context.GetTextureCache();
+	const auto& targets = m_render_target_memo->draw_targets;
+	const auto  take    = [&](ImageId id, uint32_t i, vk::ImageLayout host_layout) {
+		auto& image                          = cache.GetImage(id);
+		image.binding.attachment_layout      = target_layouts[i];
+		image.binding.attachment_host_layout = host_layout;
+		image.binding.attachment_access      = target_access[i];
+		image.write_count++;
+		image.ContentChanged();
+	};
+	for (uint32_t i = 0; i < targets.color_count && i < target_count; i++) {
+		const auto& target = targets.colors[i];
+		take(target.image_id, i, rendering.color_attachments[target.target_slot].image_layout);
+	}
+	if (targets.depth.image_id && targets.color_count < target_count) {
+		take(targets.depth.image_id, targets.color_count, rendering.depth_stencil_attachment.image_layout);
+	}
+}
+
+bool RenderExecutor::CaptureThinTargets(const RenderState& rendering, uint32_t& target_count, uint32_t& color_count,
+                                        std::span<uint32_t> target_images, std::span<uint64_t> target_serials,
+                                        std::span<vk::ImageLayout> target_layouts,
+                                        std::span<vk::AccessFlags2> target_access) {
+	if (m_render_target_memo == nullptr || !m_render_target_memo->valid ||
+	    m_render_target_memo->tick != m_context.GetCommandScheduler().CurrentTick()) {
+		return false;
+	}
+	auto&       cache   = m_context.GetTextureCache();
+	const auto& memo    = *m_render_target_memo;
+	const auto& targets = *m_draw_targets;
+	if (memo.image_set_epoch != cache.ImageSetEpoch() ||
+	    memo.draw_targets.color_count != targets.color_count ||
+	    memo.draw_targets.depth.image_id != targets.depth.image_id) {
+		return false;
+	}
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		const auto& target = targets.colors[i];
+		if (memo.draw_targets.colors[i].image_id != target.image_id ||
+		    rendering.color_attachments[target.target_slot].image_view != memo.color_views[i]) {
+			return false;
+		}
+	}
+	if (targets.depth.image_id && rendering.depth_stencil_attachment.image_view != memo.depth_view) {
+		return false;
+	}
+	uint32_t   count = 0;
+	const auto add   = [&](ImageId id) {
+		const auto& image     = cache.GetImage(id);
+		target_images[count]  = id.index;
+		target_serials[count] = image.serial;
+		target_layouts[count] = image.binding.attachment_layout;
+		target_access[count]  = image.binding.attachment_access;
+		count++;
+	};
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		add(targets.colors[i].image_id);
+	}
+	if (targets.depth.image_id) {
+		add(targets.depth.image_id);
+	}
+	target_count = count;
+	color_count  = targets.color_count;
 	return true;
 }
 
