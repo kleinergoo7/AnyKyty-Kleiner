@@ -101,19 +101,19 @@ ReadResult Read(const std::filesystem::path& path, std::string_view signature, P
 	if (!read || XXH3_64bits(data.get(), size) != payload_hash) {
 		return ReadResult::Mismatch;
 	}
-	payload = {.data = std::move(data), .size = size};
+	payload = {.data = std::move(data), .size = size, .hash = payload_hash};
 	return ReadResult::Loaded;
 }
 
 WriteResult Write(const std::filesystem::path& path, std::string_view signature, std::span<const uint8_t> payload,
-                  uint64_t chunk) {
+                  uint64_t chunk, std::optional<uint64_t> precomputed_hash) {
 	std::error_code error;
 	const auto      space = std::filesystem::space(path.parent_path(), error);
 	if (!error && space.available < signature.size() + sizeof(uint64_t) + payload.size() + SpaceMargin) {
 		return WriteResult::NoSpace;
 	}
 	std::string prefix(signature);
-	const auto  payload_hash = XXH3_64bits(payload.data(), payload.size());
+	const auto  payload_hash = precomputed_hash.value_or(XXH3_64bits(payload.data(), payload.size()));
 	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
 	auto temp_path = path;
 	temp_path += fmt::format(".{}.{}.tmp", ProcessId(),

@@ -568,6 +568,7 @@ int Run(GraphicContext& graphics) {
 
 			Check(Create(graphics, pipeline, small, ComputePipelineCacheMode::Full) == vk::Result::eSuccess,
 			      "the small pipeline was not created");
+			Check(!ConsumeDriverCacheWritten(), "a null driver cache reported a cache write");
 			Check(dispatcher.Run(pipeline, 5u) == Expected(5u, SmallSteps), "the small pipeline computes a wrong value");
 			Destroy(graphics, pipeline);
 			Check(ListFiles(directory).binaries == 2, "a module below 50,000 words did not produce its own binary");
@@ -585,6 +586,20 @@ int Run(GraphicContext& graphics) {
 			Check(dispatcher.Run(pipeline, 37u) == Expected(37u, BigSteps),
 			      "the pipeline created without binaries computes a wrong value");
 			Destroy(graphics, pipeline);
+			{
+				const vk::PipelineCacheCreateInfo cache_info {};
+				vk::PipelineCache                 driver_cache;
+				Require(graphics.device.createPipelineCache(&cache_info, nullptr, &driver_cache) == vk::Result::eSuccess,
+				        "could not create a test driver pipeline cache");
+				NoteDriverCacheWritten(false);
+				Check(CreateComputePipeline(graphics, pipeline, small, driver_cache, ComputePipelineCacheMode::Full) ==
+				          vk::Result::eSuccess,
+				      "the small pipeline did not compile into a driver cache");
+				Check(ConsumeDriverCacheWritten(), "compiling into a driver cache did not mark it written");
+				Check(!ConsumeDriverCacheWritten(), "consuming the driver cache write flag did not reset it");
+				Destroy(graphics, pipeline);
+				graphics.device.destroyPipelineCache(driver_cache, nullptr);
+			}
 			graphics.compute_pipeline_binaries = true;
 
 			fs::remove(path);

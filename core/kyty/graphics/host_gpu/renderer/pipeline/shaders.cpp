@@ -54,6 +54,7 @@
 #include <fmt/format.h>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -69,6 +70,7 @@ struct DriverCreation {
 };
 
 thread_local DriverCreation t_driver_creation;
+thread_local bool           t_driver_cache_written = false;
 
 constexpr size_t                                   MaxDriverCreations = 64;
 std::array<std::atomic<int64_t>, MaxDriverCreations> g_driver_creations {};
@@ -692,6 +694,17 @@ std::optional<vk::Result> CreatePipelineWithBinary(const GraphicContext& graphic
 void RecordPipelineDriverDuration(std::chrono::steady_clock::duration elapsed) {
 	t_driver_call_duration = elapsed;
 }
+#endif
+
+bool ConsumeDriverCacheWritten() noexcept {
+	return std::exchange(t_driver_cache_written, false);
+}
+
+void NoteDriverCacheWritten(bool written) noexcept {
+	t_driver_cache_written = written;
+}
+
+#if defined(ANYPS5_KYTY)
 
 void LogDriverCompileSummary(std::string_view scope) {
 	const auto totals = [] {
@@ -1365,8 +1378,11 @@ public:
 			}
 		}
 		if (probe) return vk::Result::ePipelineCompileRequired;
-		if ((flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired) &&
-		    (!cache || !m_graphics.pipeline_cache_lookup_enabled)) return vk::Result::ePipelineCompileRequired;
+		const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+		if (!lookup) {
+			t_driver_cache_written = false;
+		}
+		if (lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled)) return vk::Result::ePipelineCompileRequired;
 		const auto create = [&](vk::PipelineCreateFlags create_flags) {
 			pipeline_info.flags = create_flags;
 			const auto result = CreateLoggedGraphicsPipeline(m_graphics.device, cache, pipeline_info, out);
@@ -1377,8 +1393,12 @@ public:
 			}
 			return result;
 		};
-		return CreateAuditedPipeline(m_graphics, "graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
-		                             flags, out, create);
+		const auto result = CreateAuditedPipeline(m_graphics, "graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key),
+		                                          flags, out, create);
+		if (!lookup && cache && result == vk::Result::eSuccess) {
+			t_driver_cache_written = true;
+		}
+		return result;
 	}
 
 	vk::Pipeline CreateLibrary(vk::PipelineLayout layout, PipelineLibraryPart part, vk::PipelineCache cache,
@@ -1443,6 +1463,9 @@ public:
 			const auto flags = create.flags | extra;
 			const auto key = PipelineCache::GraphicsPipelineKeyHash {}(m_key);
 			const bool lookup = static_cast<bool>(extra & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+			if (!lookup) {
+				t_driver_cache_written = false;
+			}
 			std::optional<vk::Result> binary;
 			if (PipelineBinariesUsable(m_graphics)) {
 				const char* mode = "none";
@@ -1467,6 +1490,9 @@ public:
 			result = binary ? *binary
 			         : lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled) ? vk::Result::ePipelineCompileRequired
 			         : CreateAuditedPipeline(m_graphics, "graphics_library", key, flags, handle, build);
+			if (!lookup && !binary && cache && result == vk::Result::eSuccess) {
+				t_driver_cache_written = true;
+			}
 		}
 		if (result != vk::Result::eSuccess && result != vk::Result::ePipelineCompileRequired) {
 			Log::WriteToConsoleAndLog(fmt::format("[kyty-gpl] graphics pipeline library {} failed: {}\n",
@@ -1851,6 +1877,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		return stages[stage] != nullptr ? stage_name : nullptr;
 	};
 	vk::Result result = vk::Result::eSuccess;
+	t_driver_cache_written = false;
 	{
 		const ScopedDriverCreation creation(
 		    {name(0, mesh ? "ms" : "vs"), name(1, "hs"), name(2, "ds"), name(3, "ps")},
@@ -1860,6 +1887,9 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (result == vk::Result::eSuccess && graphics.fn_get_shader_info && mesh && pixel) {
 		result = PadMeshPipeline(graphics, vertex, shader_stages[0], driver_cache, pipeline_info, pipeline.pipeline,
 		                         static_params.mesh_layer_base, static_params.mesh_layer_count);
+	}
+	if (driver_cache && result == vk::Result::eSuccess) {
+		t_driver_cache_written = true;
 	}
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, %s 0x%016" PRIx64 ", hs 0x%016" PRIx64
@@ -1931,6 +1961,9 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 	{
 		const ScopedDriverCreation creation({"cs", nullptr, nullptr, nullptr},
 		                                    {module.info.shader_hash, 0, 0, 0});
+		if (!lookup) {
+			t_driver_cache_written = false;
+		}
 		const auto started = timing ? Clock::now() : Clock::time_point {};
 #if defined(ANYPS5_KYTY)
 		t_driver_creation.words = module.spirv_words;
@@ -1965,9 +1998,15 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 			const bool verify = !lookup && cache_mode == ComputePipelineCacheMode::Full && driver_cache &&
 			                    GuestComputeCompileDiagnosticsOn(graphics);
 			result = CreateAuditedPipeline(graphics, "compute", module.id, info.flags, pipeline.pipeline, create, verify);
+			if (!lookup && driver_cache && result == vk::Result::eSuccess) {
+				t_driver_cache_written = true;
+			}
 		}
 #else
 		result = MemoryTelemetry::Create(graphics.device, driver_cache, info, pipeline.pipeline);
+		if (!lookup && driver_cache && result == vk::Result::eSuccess) {
+			t_driver_cache_written = true;
+		}
 #endif
 		if (timing) {
 			finished = Clock::now();

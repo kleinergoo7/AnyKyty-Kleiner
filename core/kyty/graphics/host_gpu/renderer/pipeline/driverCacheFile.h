@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string_view>
 
@@ -16,6 +17,7 @@ inline constexpr uint64_t SpaceMargin = uint64_t {1} << 30u;
 struct Payload {
 	std::unique_ptr<uint8_t[]> data;
 	size_t                     size = 0;
+	uint64_t                   hash = 0;
 
 	[[nodiscard]] std::span<const uint8_t> Bytes() const { return {data.get(), size}; }
 };
@@ -27,6 +29,6 @@ ReadResult Read(const std::filesystem::path& path, std::string_view signature, P
                 const std::function<void(size_t)>& allocated = {}, uint64_t chunk = ChunkBytes);
 
 WriteResult Write(const std::filesystem::path& path, std::string_view signature, std::span<const uint8_t> payload,
-                  uint64_t chunk = ChunkBytes);
+                  uint64_t chunk = ChunkBytes, std::optional<uint64_t> precomputed_hash = std::nullopt);
 
 }

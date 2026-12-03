@@ -155,10 +155,44 @@ struct DriverComputeTiming {
 DriverComputeTiming g_lookup_time;
 DriverComputeTiming g_create_time;
 
+bool IsCachedComputeCall(const VkComputePipelineCreateInfo& info) {
+	if ((info.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0) {
+		return true;
+	}
+	for (const auto* next = static_cast<const VkBaseInStructure*>(info.pNext); next != nullptr; next = next->pNext) {
+		if (next->sType == VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR) {
+			return reinterpret_cast<const VkPipelineBinaryInfoKHR*>(next)->binaryCount != 0;
+		}
+	}
+	return false;
+}
+
+void NoteFinishedPipelinesLocked(VkResult result, uint32_t count) {
+	if (result != VK_SUCCESS) return;
+	const auto previous = g_finished_pipelines;
+	g_finished_pipelines += count;
+	if (previous / 32 != g_finished_pipelines / 32) {
+		std::fprintf(stderr, "kyty_precache: %llu compute pipelines ready, limit %u\n",
+		             static_cast<unsigned long long>(g_finished_pipelines), g_jobs_limit);
+	}
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelineCache cache, uint32_t count,
                                                       const VkComputePipelineCreateInfo* infos,
                                                       const VkAllocationCallbacks* allocator, VkPipeline* pipelines) {
-	const auto asked = std::chrono::steady_clock::now();
+	const auto asked  = std::chrono::steady_clock::now();
+	const bool lookup = count == 0 || std::ranges::all_of(std::span(infos, count), IsCachedComputeCall);
+	if (lookup) {
+		const auto result   = g_create_compute_pipelines(device, cache, count, infos, allocator, pipelines);
+		const auto finished = std::chrono::steady_clock::now();
+		Libs::Graphics::RecordPipelineDriverDuration(finished - asked);
+		{
+			std::lock_guard lock(g_jobs_mutex);
+			g_lookup_time.Record(result, std::chrono::steady_clock::duration::zero(), finished - asked);
+			NoteFinishedPipelinesLocked(result, count);
+		}
+		return result;
+	}
 	{
 		std::unique_lock lock(g_jobs_mutex);
 		g_jobs_available.wait(lock, [] {
@@ -169,24 +203,14 @@ VKAPI_ATTR VkResult VKAPI_CALL CreateComputePipelines(VkDevice device, VkPipelin
 		g_jobs_peak = std::max(g_jobs_peak, g_jobs_active);
 	}
 	const auto admitted = std::chrono::steady_clock::now();
-	const auto result = g_create_compute_pipelines(device, cache, count, infos, allocator, pipelines);
+	const auto result   = g_create_compute_pipelines(device, cache, count, infos, allocator, pipelines);
 	const auto finished = std::chrono::steady_clock::now();
 	Libs::Graphics::RecordPipelineDriverDuration(finished - admitted);
-	const auto lookup = std::ranges::all_of(std::span(infos, count), [](const auto& info) {
-		return (info.flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) != 0;
-	});
 	{
 		std::lock_guard lock(g_jobs_mutex);
 		--g_jobs_active;
-		(lookup ? g_lookup_time : g_create_time).Record(result, admitted - asked, finished - admitted);
-		if (result == VK_SUCCESS) {
-			const auto previous = g_finished_pipelines;
-			g_finished_pipelines += count;
-			if (previous / 32 != g_finished_pipelines / 32) {
-				std::fprintf(stderr, "kyty_precache: %llu compute pipelines ready, limit %u\n",
-				             static_cast<unsigned long long>(g_finished_pipelines), g_jobs_limit);
-			}
-		}
+		g_create_time.Record(result, admitted - asked, finished - admitted);
+		NoteFinishedPipelinesLocked(result, count);
 	}
 	g_jobs_available.notify_one();
 	return result;

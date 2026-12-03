@@ -6,6 +6,7 @@
 #include <spirv-tools/libspirv.hpp>
 
 #include <fmt/format.h>
+#include <xxhash.h>
 
 #include <chrono>
 #include <cstdint>
@@ -102,9 +103,20 @@ void RoundTrips(const fs::path& dir) {
 			size_t                   allocated = 0;
 			const auto               result    = DriverCacheFile::Read(
                 path, signature, loaded, [&](size_t bytes) { allocated = bytes; }, chunk);
+			const auto expected_hash = XXH3_64bits(payload.data(), payload.size());
 			Check(result == DriverCacheFile::ReadResult::Loaded, "read " + what);
 			Check(Same(loaded, payload), "payload of " + what);
+			Check(loaded.hash == expected_hash, "hash of " + what);
 			Check(allocated == size, "allocation report for " + what);
+			const auto hashed_path = dir / fmt::format("prehashed-{}-{}.bin", size, chunk);
+			Check(DriverCacheFile::Write(hashed_path, signature, payload, chunk, expected_hash) ==
+			          DriverCacheFile::WriteResult::Written,
+			      "write prehashed " + what);
+			DriverCacheFile::Payload prehashed;
+			Check(DriverCacheFile::Read(hashed_path, signature, prehashed, {}, chunk) ==
+			              DriverCacheFile::ReadResult::Loaded &&
+			          prehashed.hash == expected_hash && Same(prehashed, payload),
+			      "prehashed round trip of " + what);
 		}
 	}
 }
