@@ -204,6 +204,7 @@ private:
 		uint64_t   mapping_epoch = 0;
 		uint64_t   backing_epoch = 0;
 		ImageId    sole_image;
+		ImageId    stamp_image;
 	};
 
 	struct DccStamp {
@@ -330,6 +331,7 @@ private:
 		bool                    overflowed   = false;
 		bool                    capacity     = false;
 		std::vector<uint64_t>   leads;
+		std::vector<uint64_t>   lead_keys;
 		uint64_t                leads_epoch = UINT64_MAX;
 		uint64_t                leads_count = 0;
 	};
@@ -472,7 +474,7 @@ private:
 	};
 	Discovery RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc, ImageId image,
 	                   uint64_t mappings, uint64_t backing);
-	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
+	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr, bool stamped = false);
 	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr);
 	[[nodiscard]] uint64_t CpuEpochOf(const Discovery& last);
 	DccStamp StampDcc(const DccEntry& entry);
@@ -626,6 +628,9 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_runs;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_watched;
 	std::vector<uint32_t>                                               m_scratch;
+	std::vector<uint64_t>                                               m_lead_removed;
+	std::vector<uint64_t>                                               m_lead_added;
+	std::vector<uint64_t>                                               m_lead_scratch;
 	std::vector<Image::HeapChange>                                      m_changes;
 	std::vector<std::pair<uint32_t, vk::DescriptorImageInfo>>           m_writes;
 	ImageHeapSlots::Directory                                           m_directory;
