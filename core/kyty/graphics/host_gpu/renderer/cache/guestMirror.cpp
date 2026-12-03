@@ -421,7 +421,19 @@ GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std:
 		if (windows == 0) windows = 1;
 		if (!std::has_single_bit(windows)) windows = uint64_t {1} << (std::bit_width(windows) - 1);
 		segment = windows << WindowBits;
-		const auto total = segment * spec.count;
+		// A segment clamp must not shrink the requested total: add segments to keep
+		// the same virtual capacity (Game 6 needs ~5.4 GiB even when maxBufferSize is 2 GiB).
+		const uint64_t requested_total = spec.bytes * spec.count;
+		auto           count = spec.count;
+		if (segment < spec.bytes) {
+			count = static_cast<uint32_t>((requested_total + segment - 1) / segment);
+		}
+		if (count > MaxSegments) {
+			add(fmt::format("{} x {}: {} segments exceed the limit of {}", spec.count, Gib(segment), count,
+			                MaxSegments));
+			continue;
+		}
+		const auto total = segment * count;
 		if (total > MaxMirrorSize) {
 			add(fmt::format("{} x {}: {} exceeds the {} window limit", spec.count, Gib(segment), Gib(total),
 			                MaxSlotCount));
@@ -433,12 +445,12 @@ GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std:
 			continue;
 		}
 		std::string detail;
-		const auto  outcome = ProbeOnce(graphics, segment, spec.count, headroom, detail);
+		const auto  outcome = ProbeOnce(graphics, segment, count, headroom, detail);
 		add(fmt::format("{} x {}: {}", spec.count, Gib(segment), detail));
 		if (outcome == Outcome::Bound) {
 			result.size          = total;
 			result.segment_size  = segment;
-			result.segment_count = spec.count;
+			result.segment_count = count;
 			break;
 		}
 		if (outcome == Outcome::Stuck) break;
