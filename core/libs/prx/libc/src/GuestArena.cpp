@@ -222,7 +222,11 @@ constexpr std::uintptr_t ArenaStart = GuestArenaOffset == 0 ? 0x10000ull : Defau
 #endif
 constexpr std::uintptr_t SystemReservedStart = 0x00000007FFFFC000ull + GuestArenaOffset;
 constexpr std::uintptr_t SystemReservedEnd = 0x0000001000000000ull + GuestArenaOffset;
+#if defined(ANYPS5_ENABLE_ASAN) && defined(__x86_64__)
+constexpr std::uintptr_t ApplicationAreaEnd = 0x000000FC00000000ull;
+#else
 constexpr std::uintptr_t ApplicationAreaEnd = 0x000000FC00000000ull + GuestArenaOffset;
+#endif
 
 #ifdef __EMSCRIPTEN__
 constexpr std::size_t EmscriptenArenaAlignment = std::size_t{1} << 32;

@@ -12,7 +12,9 @@ struct _EXCEPTION_POINTERS;
 // absolute address and breaks on host addresses outside that range.
 namespace GuestArena {
 
-#ifdef ANYPS5_ENABLE_ASAN
+#if defined(ANYPS5_ENABLE_ASAN) && defined(__x86_64__)
+inline constexpr std::uintptr_t GuestAddressOffset = 320ull << 30;
+#elif defined(ANYPS5_ENABLE_ASAN)
 inline constexpr std::uintptr_t GuestAddressOffset = 0x0000100000000000ull;
 #else
 inline constexpr std::uintptr_t GuestAddressOffset = 0;

@@ -4,6 +4,9 @@
 #include "common/stringUtils.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#if defined(ANYPS5_ENABLE_ASAN) && defined(__x86_64__)
+#include "prx/libc/include/GuestArena.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -333,7 +336,10 @@ private:
 			constexpr uint64_t GiB   = uint64_t {1} << 30u;
 			const uint64_t     space = graphics.physical_device_properties.limits.sparseAddressSpaceSize;
 			if (space < 64 * GiB) {
-				graphics.mirror_base = 0x2'0000'0000;
+				graphics.mirror_base = 8 * GiB;
+#if defined(ANYPS5_ENABLE_ASAN) && defined(__x86_64__)
+				graphics.mirror_base += GuestArena::GuestAddressOffset;
+#endif
 				graphics.mirror_size = std::min<uint64_t>(4 * GiB, space & ~(GiB - 1));
 			}
 		}
