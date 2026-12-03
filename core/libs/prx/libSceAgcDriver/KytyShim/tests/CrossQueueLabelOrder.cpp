@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <semaphore>
 #include <span>
 #include <stdexcept>
@@ -811,14 +812,6 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 	constexpr uint32_t Control = (0x01016facu & ~(0x7fu << 12u)) | (Format32UInt << 12u) | (3u << 28u);
 	constexpr uint32_t MemEqual = 0x13;
 
-	const auto wait_word = [](const volatile uint32_t* ptr, uint32_t expected) {
-		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-		while (*ptr != expected && std::chrono::steady_clock::now() < deadline) {
-			std::this_thread::sleep_for(std::chrono::milliseconds(1));
-		}
-		return *ptr == expected;
-	};
-
 	const char* failure = nullptr;
 	{
 		RenderContext renderer(graphics);
@@ -826,6 +819,25 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 		auto& gpu = renderer.GetGpu();
 		auto& scheduler = renderer.GetCommandScheduler();
 		auto& buffers = renderer.GetBufferCache();
+		const auto read_word = [&](const volatile uint32_t* ptr) {
+			std::optional<uint32_t> value;
+			const auto address = reinterpret_cast<uint64_t>(ptr);
+			gpu.SendUrgentCommandSync([&] {
+				if (!scheduler.HasPendingGuestOperations(address, sizeof(*ptr)) &&
+				    buffers.NoGpuBytesNow(address, sizeof(*ptr))) {
+					value = static_cast<uint32_t>(*ptr);
+				}
+			}, false);
+			return value;
+		};
+		const auto wait_word = [&](const volatile uint32_t* ptr, uint32_t expected) {
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+			for (;;) {
+				if (read_word(ptr) == expected) return true;
+				if (std::chrono::steady_clock::now() >= deadline) return false;
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		};
 		const auto wait_compare_submits = [&](uint64_t target) {
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 			while (gpu.LabelCompareSubmits() < target && std::chrono::steady_clock::now() < deadline) {
@@ -951,7 +963,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(40));
 				const auto idle_compares = gpu.LabelCompareSubmits() - base_cmp;
 				idle_compares_out = idle_compares;
-				if (*done1 != 0) {
+				if (read_word(done1) != 0) {
 					failure = "idle shader wait unexpectedly passed";
 				} else if (idle_compares != 1) {
 					std::fprintf(stderr, "idle shader wait compares=%llu\n",
@@ -970,7 +982,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(15));
 				const auto delta_compares = gpu.LabelCompareSubmits() - before_q1;
 				unrelated_delta_out = delta_compares;
-				if (*done1 != 0) {
+				if (read_word(done1) != 0) {
 					failure = "unrelated compute-queue write unblocked queue 0 wait";
 				} else if (delta_compares != 0) {
 					std::fprintf(stderr, "unrelated delta_compares=%llu\n",
@@ -989,7 +1001,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(15));
-			if (!host_cmd_ran.load(std::memory_order_acquire) || *done1 != 0 ||
+			if (!host_cmd_ran.load(std::memory_order_acquire) || read_word(done1) != 0 ||
 			    gpu.LabelCompareSubmits() != before_cmd) {
 				failure = "queued host command re-triggered CompareWaitLabel on unchanged label";
 			}
@@ -1032,16 +1044,16 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 				failure = "queued-command wait did not submit initial CompareWaitLabel";
 			} else {
 				std::this_thread::sleep_for(std::chrono::milliseconds(40));
-				if (*done_q != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+				if (read_word(done_q) != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
 					failure = "queued-command wait passed early or spun while compute write was queued";
-				} else {
-					*blocker = 1u;
-					if (!wait_word(done_q, Done1) || gpu.LabelCompareSubmits() - base_cmp != 2) {
-						failure = "already-queued compute write did not wake wait cleanly";
-					}
 				}
 			}
+			Require(gpu.HoldSubmissions(1000), "could not hold submissions for the queued wait release");
 			*blocker = 1u;
+			gpu.ReleaseSubmissions();
+			if (failure == nullptr && (!wait_word(done_q, Done1) || gpu.LabelCompareSubmits() - base_cmp != 2)) {
+				failure = "already-queued compute write did not wake wait cleanly";
+			}
 			if (failure != nullptr) {
 				unblock_label(label_q, Target1, 4);
 			}
@@ -1056,11 +1068,14 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 				failure = "host-write shader wait did not submit initial CompareWaitLabel";
 			} else {
 				std::this_thread::sleep_for(std::chrono::milliseconds(40));
-				if (*done2 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+				if (read_word(done2) != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
 					failure = "host-write shader wait passed early or spun before invalidation";
+				} else if (!gpu.HoldSubmissions(1000)) {
+					failure = "could not hold submissions for the host write";
 				} else {
 					buffers.InvalidateMemory(label2, 4, true);
 					*reinterpret_cast<volatile uint32_t*>(label2) = Target2;
+					gpu.ReleaseSubmissions();
 					if (!wait_word(done2, Done2) || gpu.LabelCompareSubmits() - base_cmp != 1) {
 						failure = "host invalidation and CPU write did not wake wait without extra compare";
 					}
@@ -1080,7 +1095,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 				failure = "cpu-upper-word 64-bit wait did not submit initial CompareWaitLabel";
 			} else {
 				std::this_thread::sleep_for(std::chrono::milliseconds(40));
-				if (*done3 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+				if (read_word(done3) != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
 					failure = "cpu-upper-word 64-bit wait passed early or spun";
 				} else {
 					if (!gpu.HoldSubmissions(1000)) {
@@ -1092,7 +1107,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 						const bool woken3 = wait_word(done3, Done3);
 						const auto cmp3 = gpu.LabelCompareSubmits() - base_cmp;
 						if (!woken3 || cmp3 != 1) {
-							std::fprintf(stderr, "label3 done=0x%x compares=%llu\n", *done3,
+							std::fprintf(stderr, "label3 done=0x%x compares=%llu\n", read_word(done3).value_or(UINT32_MAX),
 							             static_cast<unsigned long long>(cmp3));
 							failure = "cpu partial upper-word write did not wake 64-bit shader-byte wait";
 						}
@@ -1114,7 +1129,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 				failure = "replayed-write 64-bit wait did not submit initial CompareWaitLabel";
 			} else {
 				std::this_thread::sleep_for(std::chrono::milliseconds(40));
-				if (*done4 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+				if (read_word(done4) != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
 					failure = "replayed-write 64-bit wait passed early or spun";
 				} else {
 					Libs::LibKernel::Memory::WriteBacking(label4 + 4, &Target3Hi, sizeof(Target3Hi));
@@ -1123,7 +1138,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 					const auto cmp4 = gpu.LabelCompareSubmits() - base_cmp;
 					replayed_compares = cmp4;
 					if (!woken4 || (cmp4 != 1 && cmp4 != 2)) {
-						std::fprintf(stderr, "label4 done=0x%x compares=%llu\n", *done4,
+						std::fprintf(stderr, "label4 done=0x%x compares=%llu\n", read_word(done4).value_or(UINT32_MAX),
 						             static_cast<unsigned long long>(cmp4));
 						failure = "replayed upper-word write did not wake 64-bit shader-byte wait";
 					}
@@ -1143,7 +1158,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 				failure = "fill-buffer 64-bit wait did not submit initial CompareWaitLabel";
 			} else {
 				std::this_thread::sleep_for(std::chrono::milliseconds(40));
-				if (*done5 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+				if (read_word(done5) != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
 					failure = "fill-buffer 64-bit wait passed early or spun";
 				} else {
 					gpu.SendCommand([&] {
@@ -1154,7 +1169,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 					const bool woken5 = wait_word(done5, Done3);
 					const auto cmp5 = gpu.LabelCompareSubmits() - base_cmp;
 					if (!woken5 || cmp5 != 2) {
-						std::fprintf(stderr, "label5 done=0x%x compares=%llu\n", *done5,
+						std::fprintf(stderr, "label5 done=0x%x compares=%llu\n", read_word(done5).value_or(UINT32_MAX),
 						             static_cast<unsigned long long>(cmp5));
 						failure = "FillBuffer partial upper-word write did not wake 64-bit shader-byte wait";
 					}
@@ -1174,7 +1189,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 				failure = "bda-epoch wait did not submit initial CompareWaitLabel";
 			} else {
 				std::this_thread::sleep_for(std::chrono::milliseconds(40));
-				if (*done6 != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
+				if (read_word(done6) != 0 || gpu.LabelCompareSubmits() - base_cmp != 1) {
 					failure = "bda-epoch wait passed early or spun";
 				} else {
 					gpu.SendCommand([&] {
@@ -1186,7 +1201,7 @@ const char* ProbeShaderWaitPoll(GraphicContext& graphics) {
 					const bool woken6 = wait_word(done6, Done1);
 					const auto cmp6 = gpu.LabelCompareSubmits() - base_cmp;
 					if (!woken6 || cmp6 != 2) {
-						std::fprintf(stderr, "label6 done=0x%x compares=%llu\n", *done6,
+						std::fprintf(stderr, "label6 done=0x%x compares=%llu\n", read_word(done6).value_or(UINT32_MAX),
 						             static_cast<unsigned long long>(cmp6));
 						failure = "NoteDeviceAddressUse write did not wake shader-byte wait";
 					} else {
