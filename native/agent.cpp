@@ -218,7 +218,7 @@ int cook(const QCommandLineParser& parser, const QStringList& positions, const Q
         qint64 pid = 0;
         if (!child.startDetached(&pid))
             throw std::runtime_error("Could not start the background run.");
-        print(QString("Started in the background (pid %1). Follow it with: anykyty-agent status, or on the launcher's Shaders page. Stop it with: anykyty-agent stop").arg(pid));
+        print(QString("Started in the background (pid %1). Follow it from the game's Shader preparation view or with anykyty-agent status. Stop it with anykyty-agent stop.").arg(pid));
         return 0;
 #else
         throw std::runtime_error("--detach is not available on this system.");

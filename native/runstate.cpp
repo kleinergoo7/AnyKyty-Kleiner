@@ -288,8 +288,8 @@ bool RunLock::acquire(const QString& stem, QString* message)
         ::close(descriptor);
         const auto holder = size > 0 ? QByteArray(text, int(size)).trimmed().toLongLong() : 0;
         *message = holder > 0
-            ? u"A precook of %1 is already running (pid %2). Follow it on the Shaders page or with anykyty-agent status, or stop it first."_s.arg(stem).arg(holder)
-            : u"A precook of %1 is already running. Follow it on the Shaders page or with anykyty-agent status, or stop it first."_s.arg(stem);
+            ? u"A precook of %1 is already running (pid %2). Follow it from the game's Shader preparation view or with anykyty-agent status."_s.arg(stem).arg(holder)
+            : u"A precook of %1 is already running. Follow it from the game's Shader preparation view or with anykyty-agent status."_s.arg(stem);
         return false;
     }
     const auto text = QByteArray::number(qint64(::getpid())) + '\n';
@@ -307,7 +307,7 @@ bool RunLock::acquire(const QString& stem, QString* message)
     QString app;
     impl_->file->getLockInfo(&holder, &host, &app);
     impl_->file.reset();
-    *message = u"A precook of %1 is already running (pid %2). Follow it on the Shaders page or with anykyty-agent status, or stop it first."_s
+    *message = u"A precook of %1 is already running (pid %2). Follow it from the game's Shader preparation view or with anykyty-agent status."_s
                    .arg(stem).arg(holder);
     return false;
 #endif

@@ -253,7 +253,7 @@ StepsView::StepsView(QWidget* parent) : QWidget(parent)
     auto* table = new QWidget;
     auto* tableBody = new QVBoxLayout(table);
     tableBody->setContentsMargins(12, 12, 12, 12);
-    tableBody->setSpacing(12);
+    tableBody->setSpacing(8);
     list_ = new QTreeWidget;
     list_->setObjectName("steps");
     list_->setColumnCount(5);
@@ -476,7 +476,7 @@ void StepsView::displaySummary(const StepsPage& page)
     overall_->style()->unpolish(overall_);
     overall_->style()->polish(overall_);
     sub_->setText(summary.sub);
-    sub_->setVisible(!summary.sub.isEmpty());
+    sub_->setVisible(!summary.sub.isEmpty() && (summary.mode != ShaderMode::Fresh || page.problem.isEmpty()));
     since_->setText(summary.since);
     since_->setVisible(!summary.since.isEmpty());
     problem_->setText(page.problem);
@@ -549,8 +549,10 @@ void StepsView::displaySteps(const StepsPage& page)
     }
     const bool any = done || skipped || run_.totalMs() > 0;
     total_->setFull(any ? QString("Total %1  ·  %2 done  ·  %3 skipped").arg(elapsedText(run_.totalMs())).arg(done).arg(skipped) : QString());
+    total_->setVisible(any);
     const bool bar = run_.progress.valid() && run_.current >= 0;
     bar_->setVisible(bar);
+    progress_->setVisible(bar);
     if (bar) {
         const auto fraction = double(run_.progress.done) / double(run_.progress.total);
         bar_->setValue(int(std::min(0.999, fraction) * 1000));
@@ -569,7 +571,8 @@ void StepsView::displaySteps(const StepsPage& page)
 
 void StepsView::display(const StepsPage& page)
 {
-    const bool other = page.run.stem != run_.stem || page.run.pid != run_.pid || page.run.startedAt != run_.startedAt;
+    const bool other = page.run.stem != run_.stem || page.run.game != run_.game ||
+                       page.run.pid != run_.pid || page.run.startedAt != run_.startedAt;
     run_ = page.run;
     if (run_.steps.isEmpty()) {
         for (const auto& step : precook::steps()) {
@@ -581,10 +584,8 @@ void StepsView::display(const StepsPage& page)
     }
     if (other) {
         follow_ = true;
-        shown_ = -1;
-        tailPath_.clear();
-        log_->clear();
-        logTitle_->setFull("No step has written a log yet");
+        list_->setCurrentItem(nullptr);
+        showLog(-1);
     }
     displaySummary(page);
     displaySteps(page);

@@ -11,11 +11,11 @@
 #include "window_chrome.hpp"
 
 #include <QAction>
-#include <QButtonGroup>
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDesktopServices>
+#include <QDialog>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -149,7 +149,7 @@ void crop(QPainter& painter, const QRectF& rect, const QPixmap& image)
 class Banner : public QWidget
 {
 public:
-    Banner() { setMinimumHeight(232); }
+    explicit Banner(bool dimmed = false) : dimmed_(dimmed) { setMinimumHeight(232); }
     void setArt(const QString& path)
     {
         auto current = QWidget::property("artwork").toString();
@@ -170,13 +170,15 @@ protected:
         shape.addRoundedRect(edges, 12, 12);
         painter.setClipPath(shape);
         crop(painter, edges, image_);
-        painter.fillRect(edges, QColor(12, 12, 16, 80));
+        if (dimmed_)
+            painter.fillRect(edges, QColor(12, 12, 16, 100));
         painter.setClipping(false);
         painter.setPen(QColor(255, 255, 255, 20));
         painter.drawPath(shape);
     }
 
 private:
+    bool dimmed_;
     QPixmap image_;
 };
 
@@ -295,6 +297,7 @@ void openLocal(const QString& path)
 
 struct Page
 {
+    QWidget* widget;
     QVBoxLayout* body;
     QHBoxLayout* heading;
 };
@@ -320,8 +323,9 @@ struct Window::Impl
     bool shelfVisible;
     QStringList pending;
 
-    QButtonGroup* nav;
     QStackedWidget* pages;
+    QWidget* libraryPage;
+    QWidget* shadersPage;
     QStackedWidget* libraryStack;
     QPushButton* allGames;
     QPushButton* addGame;
@@ -334,19 +338,18 @@ struct Window::Impl
     QLabel* emptySearch;
     QPushButton* addFirst;
     Banner* banner;
-    QFrame* bannerCaption;
-    QLabel* title;
-    QLabel* identifiers;
+    Elided* title;
+    Elided* identifiers;
     QWidget* playGroup;
     QPushButton* play;
     QPushButton* playMenu;
     QPushButton* prepare;
     QPushButton* closeGame;
-    QPushButton* shadersLink;
     QPushButton* manage;
     QAction* edit;
     QAction* remove;
     QAction* refresh;
+    QAction* audit;
     QLabel* gameStatus;
     QLabel* folder;
     QLabel* source;
@@ -358,12 +361,16 @@ struct Window::Impl
     StepsView* stepsView;
     QPushButton* cookOptions;
     QAction* cpuOnly;
-    QPushButton* openStore;
+    QAction* cookAgain;
+    QAction* openStore;
+    QString shaderStore;
     QPushButton* showDetails;
     QPushButton* cookAction;
     ShaderAction cookKind = ShaderAction::Prepare;
     double cookFloor = 0;
     QString cookFloorStem;
+    QString cookFloorGame;
+    QDialog* sourceDialog;
     QPushButton* clone;
     QPushButton* fetch;
     QPushButton* update;
@@ -371,9 +378,10 @@ struct Window::Impl
     QLabel* checkout;
     QLabel* revision;
     QTableWidget* commits;
-    QLabel* activity;
+    QDialog* logDialog;
+    Elided* logStatus;
     QPlainTextEdit* log;
-    QPushButton* audit;
+    QPushButton* showLog;
     QPushButton* openLog;
     QPushButton* force;
     QString cookHint;
@@ -390,7 +398,6 @@ struct Window::Impl
         follower->changed = [this] {
             if (!(precook && precook->running()))
                 dropRunner();
-            renderProgress();
             controls();
         };
         owner.setWindowTitle("Launcher");
@@ -400,8 +407,8 @@ struct Window::Impl
         makeShell();
         makeLibrary();
         makeShaders();
-        makeUpstream();
-        makeActivity();
+        makeRuntimeSource();
+        makeJobLog();
         jobs.changed = [this] { jobChanged(); };
         jobs.line = [this](const QString& line) {
             pending.append(line);
@@ -421,11 +428,8 @@ struct Window::Impl
         logPulse->start(100);
         jobMessage = bridge.listening() ? "Ready" : "Local agent unavailable";
         owner.statusBar()->showMessage(jobMessage);
-        openPage(0);
         rebuildGames(library.selected);
         renderUpstream();
-        if (!library.runtime.checkout.isEmpty())
-            QTimer::singleShot(0, &owner, [this] { if (!busy()) safe([this] { checkUpstream(false, false); }); });
         if (library.games.isEmpty() && library.runtime.buildDir.isEmpty() && library.runtime.checkout.isEmpty())
             QTimer::singleShot(0, &owner, [this] { safe([this] { firstRun(); }); });
     }
@@ -442,9 +446,6 @@ struct Window::Impl
         shelfVisible = false;
         rebuildGames(setup->game.id);
         renderUpstream();
-        openPage(0);
-        if (!library.runtime.checkout.isEmpty())
-            checkUpstream(false, false);
     }
 
     const RunStatus* outside() const
@@ -467,7 +468,7 @@ struct Window::Impl
     void requireIdle() const
     {
         if (const auto* run = outside())
-            throw std::runtime_error(QString("A precook of %1 is running outside the launcher (pid %2). Follow it on the Shaders page or stop it first.")
+            throw std::runtime_error(QString("A shader preparation is running outside the launcher (%1, pid %2). Pause it before starting another job.")
                                          .arg(run->stem).arg(run->pid).toStdString());
         if (busy())
             throw std::runtime_error("Wait for the current job to finish.");
@@ -523,22 +524,10 @@ struct Window::Impl
         leftControls->setSpacing(6);
         identityRow->addLayout(leftControls);
         identityRow->addWidget(new LauncherMark, 0, Qt::AlignVCenter);
-        identityRow->addStretch();
+        auto* launcherName = new Elided("sectionTitle");
+        launcherName->setFull("AnyKyty Launcher");
+        identityRow->addWidget(launcherName, 1, Qt::AlignVCenter);
         topRow->addWidget(identity);
-        topRow->addSpacing(contentGutter);
-
-        auto* navigation = new QHBoxLayout;
-        navigation->setSpacing(6);
-        nav = new QButtonGroup(&owner);
-        const std::array<QString, 4> names{"Library", "Shaders", "Upstream", "Activity"};
-        for (int index = 0; index < static_cast<int>(names.size()); ++index) {
-            auto* control = action(names[index], [this, index] { openPage(index); }, "tab");
-            control->setCheckable(true);
-            control->setFocusPolicy(Qt::TabFocus);
-            nav->addButton(control, index);
-            navigation->addWidget(control, 0, Qt::AlignVCenter);
-        }
-        topRow->addLayout(navigation);
         topRow->addStretch();
         auto* rightControls = new QHBoxLayout;
         rightControls->setContentsMargins(0, 0, 0, 0);
@@ -571,14 +560,21 @@ struct Window::Impl
         pages = new QStackedWidget;
         main->addWidget(pages, 1);
 
-        allGames = action("All games", [this] { shelfVisible = true; openPage(0); renderGame(); }, "railButton");
+        allGames = action("All games", [this] { shelfVisible = true; showLibrary(); renderGame(); }, "railButton");
         allGames->setCheckable(true);
         side->addWidget(allGames);
         search = new QLineEdit;
         search->setPlaceholderText("Find a game");
         search->setClearButtonEnabled(true);
         side->addWidget(search);
-        QObject::connect(search, &QLineEdit::textChanged, &owner, [this] { filterGames(); });
+        QObject::connect(search, &QLineEdit::textChanged, &owner, [this] {
+            filterGames();
+            if (!search->text().trimmed().isEmpty() && !shelfVisible) {
+                shelfVisible = true;
+                showLibrary();
+                renderGame();
+            }
+        });
         auto* find = new QShortcut(QKeySequence::Find, &owner);
         QObject::connect(find, &QShortcut::activated, search, [this] { search->setFocus(); });
         side->addSpacing(6);
@@ -591,7 +587,11 @@ struct Window::Impl
         side->addWidget(gameList, 1);
         QObject::connect(gameList, &QListWidget::currentItemChanged, &owner, [this] { selected(); });
         const auto showGame = [this] {
-            if (game() && pages->currentIndex() == 0) { shelfVisible = false; renderGame(); }
+            if (game()) {
+                shelfVisible = false;
+                showLibrary();
+                renderGame();
+            }
         };
         QObject::connect(gameList, &QListWidget::itemClicked, &owner, showGame);
         QObject::connect(gameList, &QListWidget::itemActivated, &owner, showGame);
@@ -602,7 +602,11 @@ struct Window::Impl
         side->addSpacing(6);
         addGame = action("Add a game…", [this] { addOrEdit(false); });
         side->addWidget(addGame);
-        runtimeSetup = action("Runtime setup…", [this] { configureRuntime(); }, "runtimeSetup");
+        runtimeSetup = button("Runtime", "runtimeSetup");
+        auto* runtimeMenu = new QMenu(runtimeSetup);
+        item(runtimeMenu, "Runtime setup…", [this] { configureRuntime(); });
+        item(runtimeMenu, "Runtime source…", [this] { showRuntimeSource(); });
+        runtimeSetup->setMenu(runtimeMenu);
         side->addWidget(runtimeSetup);
         side->addWidget(action("Launcher setup…", [this] { configureLauncher(); }, "launcherSetup"));
 #ifdef Q_OS_LINUX
@@ -611,7 +615,7 @@ struct Window::Impl
         root->setFocus(Qt::OtherFocusReason);
     }
 
-    Page page(const QString& title, bool scrolls = true)
+    Page page(const QString& title, bool scrolls)
     {
         auto* page = new QWidget;
         page->setObjectName("canvas");
@@ -627,19 +631,20 @@ struct Window::Impl
         content->addWidget(headingBar);
         if (!scrolls) {
             pages->addWidget(page);
-            return {content, heading};
+            return {page, content, heading};
         }
         auto* scroll = new QScrollArea;
         scroll->setFrameShape(QFrame::NoFrame);
         scroll->setWidgetResizable(true);
         scroll->setWidget(page);
         pages->addWidget(scroll);
-        return {content, heading};
+        return {scroll, content, heading};
     }
 
     void makeLibrary()
     {
-        const auto view = page("Library");
+        const auto view = page("Library", true);
+        libraryPage = view.widget;
         libraryStack = new QStackedWidget;
         view.body->addWidget(libraryStack, 1);
         auto* collection = new QWidget;
@@ -661,7 +666,7 @@ struct Window::Impl
         };
         QObject::connect(shelf, &QListWidget::itemClicked, &owner, activateTile);
         QObject::connect(shelf, &QListWidget::itemActivated, &owner, activateTile);
-        emptyLibrary = new Banner;
+        emptyLibrary = new Banner(true);
         emptyLibrary->setArt(":/artwork.png");
         auto* welcome = new QVBoxLayout(emptyLibrary);
         welcome->setContentsMargins(24, 18, 24, 24);
@@ -681,21 +686,16 @@ struct Window::Impl
         content->setContentsMargins(0, 0, 0, 0);
         content->setSpacing(12);
         banner = new Banner;
-        auto* artLayout = new QVBoxLayout(banner);
-        artLayout->setContentsMargins(18, 18, 24, 18);
-        artLayout->addStretch();
-        bannerCaption = new QFrame;
-        bannerCaption->setObjectName("heroCaption");
-        bannerCaption->setMaximumWidth(590);
-        auto* captions = new QVBoxLayout(bannerCaption);
-        captions->setContentsMargins(12, 6, 12, 6);
-        captions->setSpacing(6);
-        title = text({}, "heroTitle", true);
-        identifiers = text({}, "heroMeta");
+        banner->setMinimumHeight(154);
+        banner->setMaximumHeight(248);
+        content->addWidget(banner, 1);
+        auto* captions = new QVBoxLayout;
+        captions->setSpacing(4);
+        title = new Elided("gameTitle");
+        identifiers = new Elided("heroMeta");
         captions->addWidget(title);
         captions->addWidget(identifiers);
-        artLayout->addWidget(bannerCaption, 0, Qt::AlignLeft);
-        content->addWidget(banner);
+        content->addLayout(captions);
 
         auto* actions = new QHBoxLayout;
         actions->setSpacing(12);
@@ -715,7 +715,7 @@ struct Window::Impl
         playSplit->addWidget(playMenu);
         prepare = action("Prepare runtime", [this] { prepareGameRuntime(selection()); }, "primary");
         closeGame = action("Close game", [this] { jobs.closeGame(); }, "primary");
-        shadersLink = action("Shader preparation", [this] { openPage(1); });
+        auto* shadersLink = action("Shader preparation", [this] { showShaders(); });
         actions->addWidget(playGroup);
         for (auto* control : {prepare, closeGame, shadersLink})
             actions->addWidget(control);
@@ -724,6 +724,7 @@ struct Window::Impl
         auto* menu = new QMenu(manage);
         edit = item(menu, "Edit game…", [this] { addOrEdit(true); });
         refresh = item(menu, "Refresh libraries…", [this] { refreshGameLibraries(); });
+        audit = item(menu, "Audit last game run", [this] { auditLast(); });
         menu->addSeparator();
         remove = item(menu, "Remove from library…", [this] { removeGame(); });
         manage->setMenu(menu);
@@ -764,24 +765,29 @@ struct Window::Impl
     void makeShaders()
     {
         const auto view = page("Shader preparation", false);
+        shadersPage = view.widget;
+        view.heading->setSpacing(8);
+        auto* back = action("←", [this] { showLibrary(); }, "backToGame");
+        back->setAccessibleName("Back to game");
+        back->setToolTip("Back to game");
+        back->setFixedWidth(34);
+        view.heading->insertWidget(0, back);
         cookOptions = button("Options");
         auto* settings = new QMenu(cookOptions);
+        openStore = item(settings, "Open store", [this] { openLocal(shaderStore); });
+        settings->addSeparator();
         cpuOnly = settings->addAction("CPU steps only (1 to 4)");
         cpuOnly->setCheckable(true);
         cpuOnly->setToolTip("Builds the tool, collects the shaders and fills the store without using the GPU.");
         settings->addSeparator();
-        item(settings, "Prepare shaders again", [this] { cook(selection(), 28800, cpuOnly->isChecked()); });
+        cookAgain = item(settings, "Prepare shaders again", [this] { cook(selection(), 28800, cpuOnly->isChecked()); });
         settings->setToolTipsVisible(true);
         cookOptions->setMenu(settings);
-        openStore = action("Open store", [this] {
-            if (precook)
-                openLocal(precook->setup().store);
-        });
         showDetails = button("Show details", "toggle");
         showDetails->setCheckable(true);
         showDetails->setChecked(prefs.value("shaders_advanced", false).toBool());
         cookAction = action("Prepare shaders", [this] { runShaderAction(); }, "primary");
-        for (auto* control : {openStore, cookOptions, showDetails, cookAction})
+        for (auto* control : {cookOptions, showDetails, cookAction})
             view.heading->addWidget(control);
         stepsView = new StepsView;
         view.body->addWidget(stepsView, 1);
@@ -796,7 +802,6 @@ struct Window::Impl
     {
         const bool on = showDetails->isChecked();
         showDetails->setText(on ? "Hide details" : "Show details");
-        openStore->setVisible(on);
         cookOptions->setVisible(on);
         stepsView->setAdvanced(on);
     }
@@ -804,9 +809,17 @@ struct Window::Impl
     void runShaderAction()
     {
         switch (cookKind) {
-        case ShaderAction::Pause:
-            stopCooking();
+        case ShaderAction::Pause: {
+            const auto entry = selection();
+            if (precook && precook->running() && precookGame == entry.id) {
+                precook->stop();
+                renderProgress();
+            } else if (const auto* run = followedRun(precookSetup(entry, library.runtime));
+                       run && follower->kind(*run) == RunKind::Active) {
+                pauseOutside(*run);
+            }
             return;
+        }
         case ShaderAction::Play:
             launch(selection());
             return;
@@ -818,11 +831,8 @@ struct Window::Impl
         }
     }
 
-    void renderAction(const ShaderSummary& summary)
+    void renderAction(const ShaderSummary& summary, const Game& selected, bool cooking, const RunStatus* followed)
     {
-        const bool cooking = precook && precook->running();
-        const auto* run = outside();
-        const auto* selected = game();
         const bool idle = !busy();
         cookKind = summary.action;
         auto title = actionText(cookKind);
@@ -832,11 +842,11 @@ struct Window::Impl
         case ShaderAction::Pause:
             if (cooking) {
                 enabled = !precook->stopping();
-            } else if (run) {
-                enabled = run->runner == "agent";
+            } else if (followed && follower->kind(*followed) == RunKind::Active) {
+                enabled = followed->runner == "agent";
                 if (!enabled)
-                    tip = run->runner == "launcher" ? "It was started in another launcher window: pause it there."
-                                                    : "It was started outside the launcher: pause it where it was started.";
+                    tip = followed->runner == "launcher" ? "It was started in another launcher window: pause it there."
+                                                         : "It was started outside the launcher: pause it where it was started.";
             } else {
                 tip = "It has not answered for a while: stop it where it was started.";
             }
@@ -844,30 +854,40 @@ struct Window::Impl
                 title = "Pausing\u2026";
             break;
         case ShaderAction::Play:
-            enabled = selected && idle && QFileInfo(selected->binary()).isFile();
-            if (selected && !QFileInfo(selected->binary()).isFile())
-                tip = "Prepare the game on the Library page first.";
+            enabled = idle && QFileInfo(selected.binary()).isFile();
+            if (!QFileInfo(selected.binary()).isFile())
+                tip = "Prepare the runtime from this game's page first.";
             break;
         case ShaderAction::Prepare:
         case ShaderAction::Resume:
         case ShaderAction::Retry:
-            enabled = selected && idle && cookHint.isEmpty();
+            enabled = idle && cookHint.isEmpty();
             tip = cookHint;
             break;
         }
+        if (!enabled && !idle && tip.isEmpty() && cookKind != ShaderAction::Pause)
+            tip = "Wait for the current job to finish.";
         cookAction->setText(title);
         cookAction->setEnabled(enabled);
         cookAction->setToolTip(tip);
     }
 
-    void makeUpstream()
+    void makeRuntimeSource()
     {
-        const auto view = page("Upstream");
+        sourceDialog = new QDialog(&owner);
+        sourceDialog->setWindowTitle("Runtime source");
+        sourceDialog->resize(760, 500);
+        auto* body = new QVBoxLayout(sourceDialog);
+        body->setContentsMargins(18, 18, 18, 18);
+        body->setSpacing(12);
+        auto* actions = new QHBoxLayout;
+        actions->addStretch();
+        body->addLayout(actions);
         clone = action("Clone AnyKyty…", [this] { cloneSource(); });
         fetch = action("Check upstream", [this] { checkUpstream(true, false); });
         update = action("Fast-forward", [this] { checkUpstream(true, true); }, "primary");
         for (auto* control : {clone, fetch, update})
-            view.heading->addWidget(control);
+            actions->addWidget(control);
         const auto runtime = panel("Runtime source");
         checkout = text({}, "muted", true);
         checkout->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -879,7 +899,7 @@ struct Window::Impl
         tools->addWidget(build);
         tools->addStretch();
         runtime.body->addLayout(tools);
-        view.body->addWidget(runtime.widget);
+        body->addWidget(runtime.widget);
 
         const auto history = panel("Recent commits");
         commits = new QTableWidget(0, 3);
@@ -899,46 +919,74 @@ struct Window::Impl
                 QDesktopServices::openUrl(QUrl(upstream + "/commit/" + revision->text()));
         });
         history.body->addWidget(commits, 1);
-        view.body->addWidget(history.widget, 1);
+        body->addWidget(history.widget, 1);
     }
 
-    void makeActivity()
+    void showRuntimeSource()
     {
-        const auto view = page("Activity");
-        audit = action("Audit last game run", [this] { auditLast(); });
+        sourceDialog->show();
+        sourceDialog->raise();
+        sourceDialog->activateWindow();
+        if (!busy() && !upstreamState && !library.runtime.checkout.isEmpty())
+            checkUpstream(false, false);
+    }
+
+    void makeJobLog()
+    {
+        showLog = action("Job log", [this] { showJobLog(); }, "jobLogAction");
+        owner.statusBar()->addPermanentWidget(showLog);
+        showLog->hide();
+        logDialog = new QDialog(&owner);
+        logDialog->setWindowTitle("Job log");
+        logDialog->resize(780, 460);
+        auto* body = new QVBoxLayout(logDialog);
+        body->setContentsMargins(18, 18, 18, 18);
+        body->setSpacing(12);
+        auto* actions = new QHBoxLayout;
+        logStatus = new Elided("panelTitle");
+        actions->addWidget(logStatus, 1);
         openLog = action("Open log", [this] { openLocal(jobs.logPath); });
         force = action("Force stop…", [this] {
             if (QMessageBox::question(&owner, "Force stop", "End the process immediately? Unsaved game or cache data may be lost.") ==
                 QMessageBox::Yes)
                 jobs.forceStop();
         });
-        for (auto* control : {audit, openLog, force})
-            view.heading->addWidget(control);
-        const auto output = panel();
-        activity = text("No activity", "panelTitle", true);
-        output.header->addWidget(activity, 1);
+        for (auto* control : {openLog, force})
+            actions->addWidget(control);
+        body->addLayout(actions);
         log = new QPlainTextEdit;
         log->setObjectName("log");
         log->setReadOnly(true);
         log->setMaximumBlockCount(1500);
-        log->setLineWrapMode(QPlainTextEdit::NoWrap);
+        log->setLineWrapMode(QPlainTextEdit::WidgetWidth);
         log->setMinimumHeight(310);
-        output.body->addWidget(log, 1);
-        view.body->addWidget(output.widget, 1);
+        body->addWidget(log, 1);
     }
 
-    void openPage(int index)
+    void showJobLog()
     {
-        const bool shaders = index == 1;
-        if (shaders && owner.statusBar()->currentMessage() == jobMessage)
-            owner.statusBar()->clearMessage();
-        else if (!shaders && pages->currentIndex() == 1 && owner.statusBar()->currentMessage().isEmpty())
+        logDialog->show();
+        logDialog->raise();
+        logDialog->activateWindow();
+    }
+
+    void showLibrary()
+    {
+        if (pages->currentWidget() == shadersPage && owner.statusBar()->currentMessage().isEmpty())
             owner.statusBar()->showMessage(jobMessage);
-        pages->setCurrentIndex(index);
-        nav->button(index)->setChecked(true);
-        allGames->setChecked(index == 0 && (shelfVisible || !game()));
-        if (index == 1)
-            renderProgress();
+        pages->setCurrentWidget(libraryPage);
+        allGames->setChecked(shelfVisible || !game());
+    }
+
+    void showShaders()
+    {
+        if (!game())
+            return;
+        if (owner.statusBar()->currentMessage() == jobMessage)
+            owner.statusBar()->clearMessage();
+        pages->setCurrentWidget(shadersPage);
+        allGames->setChecked(false);
+        renderProgress();
     }
 
     void filterGames()
@@ -962,10 +1010,6 @@ struct Window::Impl
         emptyLibrary->setVisible(!count);
         emptySearch->setVisible(count && !shelf->count());
         shelf->setVisible(shelf->count() > 0);
-        if (!hint.isEmpty() && pages->currentIndex() == 0 && !shelfVisible) {
-            shelfVisible = true;
-            renderGame();
-        }
     }
 
     void rebuildGames(const QString& id)
@@ -990,7 +1034,10 @@ struct Window::Impl
     void selected()
     {
         const auto* entry = gameList->currentItem();
-        library.selected = entry ? entry->data(identityRole).toString() : QString();
+        const auto id = entry ? entry->data(identityRole).toString() : QString();
+        if (id != library.selected && pages->currentWidget() == shadersPage)
+            showLibrary();
+        library.selected = id;
         safe([this] { library.save(); });
         renderGame();
     }
@@ -1008,25 +1055,18 @@ struct Window::Impl
         const bool ready = selected && QFileInfo(selected->binary()).isFile();
         const bool showingShelf = shelfVisible || !selected;
         libraryStack->setCurrentIndex(showingShelf ? 0 : 1);
-        allGames->setChecked(showingShelf && pages->currentIndex() == 0);
-        const auto path = artworkPath(selected, true);
-        banner->setArt(path);
-        const bool contrast = path != ":/artwork.png";
-        if (bannerCaption->property("contrast").toBool() != contrast) {
-            bannerCaption->setProperty("contrast", contrast);
-            bannerCaption->style()->unpolish(bannerCaption);
-            bannerCaption->style()->polish(bannerCaption);
-        }
+        allGames->setChecked(showingShelf && pages->currentWidget() == libraryPage);
+        banner->setArt(artworkPath(selected, true));
         const bool playing = selected && jobs.busy() && jobs.kind == "play" && jobs.gameId == selected->id;
         playGroup->setVisible(ready && !playing);
         closeGame->setVisible(playing);
         prepare->setVisible(selected && !ready && (!selected->source.isEmpty() || selected->assetMode == "tar"));
         if (selected) {
-            title->setText(selected->name);
+            title->setFull(selected->name);
             QStringList meta;
             if (!selected->titleId.isEmpty()) meta.append(selected->titleId);
-            if (!selected->version.isEmpty()) meta.append(selected->version);
-            identifiers->setText(meta.join("  ·  "));
+            if (!selected->version.isEmpty()) meta.append("Version " + selected->version);
+            identifiers->setFull(meta.join("  ·  "));
             identifiers->setVisible(!meta.isEmpty());
             gameStatus->setText(playing ? "Running" : ready ? "Ready to play" : "Runtime needs preparation");
             folder->setText("Runtime  ·  " + QFileInfo(selected->directory).fileName());
@@ -1041,13 +1081,12 @@ struct Window::Impl
             qint64 size = 0;
             for (const auto& count : cacheSummary(*selected)) { files += count.count; size += count.bytes; }
             cache->setText(files ? QString("%1 %2  ·  %3 MiB").arg(files).arg(files == 1 ? "file" : "files")
-                            .arg(size / 1048576.0, 0, 'f', 1) : "No shader cache yet. Prepare shaders on the Shaders page.");
+                            .arg(size / 1048576.0, 0, 'f', 1) : "No shader cache yet.");
             cookHint = shaderProblem(*selected);
         } else {
             cookHint.clear();
         }
         controls();
-        renderProgress();
     }
 
     void controls()
@@ -1056,12 +1095,11 @@ struct Window::Impl
         const bool idle = !busy();
         for (auto* control : {addGame, addFirst, runtimeSetup, clone})
             control->setEnabled(idle);
-        for (auto* control : {manage, play, playMenu, prepare, cookOptions})
+        for (auto* control : {manage, play, playMenu, prepare})
             control->setEnabled(selected && idle);
         refresh->setEnabled(selected && QFileInfo(selected->binary()).isFile() && idle);
         openGame->setEnabled(selected && QFileInfo(selected->directory).isDir());
         openCache->setEnabled(selected && QFileInfo(selected->cache()).isDir());
-        openStore->setEnabled(precook && QFileInfo(precook->setup().store).isDir());
         const bool source = !library.runtime.checkout.isEmpty();
         fetch->setEnabled(source && idle);
         build->setEnabled(source && idle);
@@ -1106,16 +1144,14 @@ struct Window::Impl
         }
     }
 
-    const Game* gameOfStem(const QString& stem) const
+    const RunStatus* followedRun(const PrecookSetup& setup) const
     {
-        for (const auto& entry : library.games) {
-            try {
-                if (precook::stem(precookSetup(entry, library.runtime)) == stem)
-                    return &entry;
-            } catch (const std::exception&) {
-            }
-        }
-        return nullptr;
+        const auto* run = follower->find(precook::stem(setup));
+        if (!run)
+            return nullptr;
+        if (!run->game.isEmpty())
+            return pathText(run->game) == pathText(setup.game) ? run : nullptr;
+        return run->store.isEmpty() || pathText(run->store) == pathText(setup.store) ? run : nullptr;
     }
 
     QStringList factsOf(const RunStatus& run) const
@@ -1136,75 +1172,89 @@ struct Window::Impl
         return "Started outside the launcher";
     }
 
-    StepsPage shaderPage()
+    StepsPage shaderPage(const Game& shown, const Precook* runner, const RunStatus* followed, bool cooking)
     {
         StepsPage page;
+        page.heading = shown.name;
         SummaryInput input;
         input.now = QDateTime::currentMSecsSinceEpoch();
-        const bool cooking = precook && precook->running();
-        if (const auto* run = outside()) {
-            const auto* match = gameOfStem(run->stem);
-            page.heading = match ? match->name : QString("A game that is not in your library");
-            page.origin = originOf(*run);
-            page.run = *run;
-            page.facts = factsOf(*run);
-            page.banner = QString("Started outside the launcher (pid %1%2)%3")
-                              .arg(run->pid).arg(run->runner == "agent" ? ", anykyty-agent" : QString())
-                              .arg(match ? QString() : QString(". This title is not in the library: follow only."));
-            input.run = *run;
+        const auto kind = followed ? follower->kind(*followed) : RunKind::Ended;
+        if (kind == RunKind::Active || kind == RunKind::Stalled) {
+            page.origin = originOf(*followed);
+            page.run = *followed;
+            page.facts = factsOf(*followed);
+            page.banner = kind == RunKind::Stalled
+                ? QString("The precook with pid %1 has not reported for a while.").arg(followed->pid)
+                : QString("Started outside the launcher (pid %1%2)").arg(followed->pid)
+                     .arg(followed->runner == "agent" ? ", anykyty-agent" : QString());
+            input.run = *followed;
             input.active = true;
+            input.stalled = kind == RunKind::Stalled;
             return summarized(page, input);
         }
-        const auto* shown = cooking ? library.find(precookGame) : game();
-        page.heading = shown ? shown->name : "Choose a game from the library.";
-        auto* runner = runnerFor(shown);
         page.problem = cooking ? QString() : cookHint;
         if (!runner)
             return summarized(page, input);
         page.run = runner->status();
+        const bool anotherCopy = !cooking && precook && precook->running() && precook->stem() == page.run.stem;
+        if (anotherCopy || (!cooking && !followed && follower->find(page.run.stem)))
+            for (auto& step : page.run.steps)
+                step.logFile.clear();
         page.facts = factsOf(page.run);
         page.facts.append("Effect bundle  " + (runner->setup().bundle.isEmpty() ? QString("none (graphics stages build in game)")
                                                                                : QDir::toNativeSeparators(runner->setup().bundle)));
         input.run = page.run;
         input.active = cooking;
-        input.stopping = cooking && precook->stopping();
-        if (!cooking && follower) {
-            if (const auto* last = follower->find(runner->stem()); last && last->result.isEmpty()) {
-                const auto kind = follower->kind(*last);
-                if (kind == RunKind::Interrupted) {
-                    page.banner = QString("Interrupted at step %1 (pid %2 is gone). Prepare shaders resumes it.")
-                                      .arg((last->current >= 0 ? last->current : std::max(0, last->firstOpen())) + 1).arg(last->pid);
-                    if (!input.run.resume.valid())
-                        input.run.resume = last->resume.valid() ? last->resume : last->progress;
-                } else if (kind == RunKind::Stalled) {
-                    page.banner = QString("The precook with pid %1 has not reported for a while.").arg(last->pid);
-                    page.origin = originOf(*last);
-                    input.run = *last;
-                    input.active = true;
-                    input.stalled = true;
-                }
-            }
+        input.stopping = cooking && runner->stopping();
+        if (kind == RunKind::Interrupted) {
+            const auto step = followed->current >= 0 ? followed->current : std::max(0, followed->firstOpen());
+            page.banner = QString("Interrupted at step %1 (pid %2 is gone). Resume continues it.").arg(step + 1).arg(followed->pid);
+            if (!input.run.resume.valid())
+                input.run.resume = followed->resume.valid() ? followed->resume : followed->progress;
         }
         return summarized(page, input);
     }
 
     StepsPage summarized(StepsPage page, SummaryInput input)
     {
-        if (input.active && cookFloorStem == input.run.stem)
+        const bool sameRun = cookFloorStem == input.run.stem && cookFloorGame == input.run.game;
+        if (input.active && sameRun)
             input.floor = cookFloor;
         page.summary = summarize(input);
-        cookFloor = input.active ? page.summary.fraction : 0;
-        cookFloorStem = input.active ? input.run.stem : QString();
+        if (input.active) {
+            cookFloor = page.summary.fraction;
+            cookFloorStem = input.run.stem;
+            cookFloorGame = input.run.game;
+        } else if (sameRun) {
+            cookFloor = 0;
+            cookFloorStem.clear();
+            cookFloorGame.clear();
+        }
         return page;
     }
 
     void renderProgress()
     {
-        if (pages->currentIndex() != 1)
+        const auto* selected = game();
+        if (pages->currentWidget() != shadersPage || !selected)
             return;
-        const auto page = shaderPage();
-        renderAction(page.summary);
-        openStore->setEnabled(precook && QFileInfo(precook->setup().store).isDir());
+        auto* runner = runnerFor(selected);
+        std::optional<Precook> preview;
+        if (!runner && precook && precook->running()) {
+            try {
+                runner = &preview.emplace(precookSetup(*selected, library.runtime));
+            } catch (const std::exception&) {
+            }
+        }
+        const bool cooking = runner && runner->running();
+        const auto* followed = runner && !cooking ? followedRun(runner->setup()) : nullptr;
+        const auto page = shaderPage(*selected, runner, followed, cooking);
+        renderAction(page.summary, *selected, cooking, followed);
+        shaderStore = page.run.store;
+        openStore->setEnabled(QFileInfo(shaderStore).isDir());
+        const bool idle = !busy();
+        cpuOnly->setEnabled(idle);
+        cookAgain->setEnabled(idle && cookHint.isEmpty());
         stepsView->display(page);
     }
 
@@ -1252,9 +1302,10 @@ struct Window::Impl
             message = jobs.label + "  ·  " + (jobs.lastResult->code ? QString("exit %1").arg(jobs.lastResult->code) : "finished");
         else
             message = "Ready";
-        activity->setText(message);
+        logStatus->setFull(message);
+        showLog->setVisible(!jobs.logPath.isEmpty() || archiveProcess || !pending.isEmpty() || !log->document()->isEmpty());
         jobMessage = message;
-        if (pages->currentIndex() != 1)
+        if (pages->currentWidget() != shadersPage)
             owner.statusBar()->showMessage(message);
         renderGame();
     }
@@ -1273,7 +1324,7 @@ struct Window::Impl
         dropRunner();
         shelfVisible = false;
         rebuildGames(change->id);
-        openPage(0);
+        showLibrary();
     }
 
     void removeGame()
@@ -1300,8 +1351,6 @@ struct Window::Impl
         dropRunner();
         renderUpstream();
         renderGame();
-        if (!library.runtime.checkout.isEmpty())
-            checkUpstream(false, false);
     }
 
     void configureLauncher()
@@ -1363,11 +1412,13 @@ struct Window::Impl
             archiveProcess = nullptr;
             archiveGame.clear();
             provider->deleteLater();
-            jobChanged();
             if (!expected) {
                 pending.append(archiveError.isEmpty() ? QString("Native App0 provider exited with code %1.").arg(code) : archiveError);
-                activity->setText("Archive projection failed");
-                openPage(3);
+            }
+            jobChanged();
+            if (!expected) {
+                logStatus->setFull("Archive projection failed");
+                showJobLog();
             }
         };
         QObject::connect(provider, &QProcess::errorOccurred, &owner, [failed](QProcess::ProcessError error) {
@@ -1388,7 +1439,7 @@ struct Window::Impl
                         ready(archivePath);
                     } catch (const std::exception& error) {
                         pending.append(QString::fromUtf8(error.what()));
-                        openPage(3);
+                        showJobLog();
                         endArchive();
                     }
                 } else if (!line.isEmpty()) {
@@ -1464,7 +1515,7 @@ struct Window::Impl
                 if (!runner || runner->running())
                     return;
                 safe([this, runner, result] {
-                    runner->changed = [this] { renderProgress(); controls(); };
+                    runner->changed = [this] { controls(); };
                     runner->finished = [this](bool) { jobChanged(); };
                     runner->checkSession(jobs.logPath, result.crashed || result.code != 0);
                 });
@@ -1482,7 +1533,6 @@ struct Window::Impl
     void prepareGameRuntime(Game entry)
     {
         requireIdle();
-        openPage(3);
         const auto runtime = library.runtime;
         withArchive(entry, [this, entry, runtime](const QString& mount) {
             clearLog();
@@ -1499,7 +1549,6 @@ struct Window::Impl
                     safe([this] { library.save(); });
                 }
                 filterGames();
-                openPage(0);
                 renderGame();
             });
         });
@@ -1514,7 +1563,6 @@ struct Window::Impl
             return;
         const auto runtime = library.runtime;
         clearLog();
-        openPage(3);
         jobs.work("Refreshing libraries for " + entry.name, "libraries", entry.id,
                   [entry, runtime](const Write& publish) { refreshLibraries(entry, runtime, publish); });
     }
@@ -1527,14 +1575,23 @@ struct Window::Impl
         setup.cpuOnly = cpuSteps;
         precook = std::make_unique<Precook>(setup);
         precookGame = entry.id;
-        precook->changed = [this] { renderProgress(); controls(); };
+        precook->changed = [this] { controls(); };
         precook->finished = [this](bool ok) {
             owner.statusBar()->showMessage(ok ? "Shader preparation finished" : "Shader preparation paused");
             jobChanged();
         };
-        openPage(1);
         precook->start();
+        showShaders();
         jobChanged();
+    }
+
+    void pauseOutside(const RunStatus& run)
+    {
+        if (run.runner != "agent")
+            throw std::runtime_error(QString("Pause it where it was started (pid %1).").arg(run.pid).toStdString());
+        if (!stopRun(run))
+            throw std::runtime_error(QString("Could not signal pid %1.").arg(run.pid).toStdString());
+        owner.statusBar()->showMessage("Pausing: the shaders being compiled finish first, then Resume continues later.");
     }
 
     void stopCooking()
@@ -1543,11 +1600,7 @@ struct Window::Impl
             const auto* run = outside();
             if (!run)
                 throw std::runtime_error("There is no shader preparation running.");
-            if (run->runner != "agent")
-                throw std::runtime_error(QString("Stop it in the launcher that started it (pid %1).").arg(run->pid).toStdString());
-            if (!stopRun(*run))
-                throw std::runtime_error(QString("Could not signal pid %1.").arg(run->pid).toStdString());
-            owner.statusBar()->showMessage("Pausing: the shaders being compiled finish first, then Resume continues later.");
+            pauseOutside(*run);
             return;
         }
         precook->stop();
@@ -1565,6 +1618,7 @@ struct Window::Impl
         jobs.work("Auditing " + entry.name, "audit", entry.id, [source](const Write& publish) {
             publish(QString::fromUtf8(QJsonDocument(auditLog(source.absoluteFilePath())).toJson(QJsonDocument::Indented)).trimmed());
         });
+        showJobLog();
     }
 
     void checkUpstream(bool remote, bool advance)
@@ -1596,7 +1650,6 @@ struct Window::Impl
         if (destination.isEmpty())
             return;
         clearLog();
-        openPage(3);
         auto created = std::make_shared<QString>();
         jobs.work("Cloning " + sourceBranch, "clone", {}, [destination, sourceBranch, created](const Write& publish) {
             *created = cloneCheckout(destination, publish, sourceBranch);
@@ -1615,7 +1668,6 @@ struct Window::Impl
     {
         requireIdle();
         clearLog();
-        openPage(3);
         const auto runtime = library.runtime;
         jobs.work("Building " + runtime.upstreamBranch, "build", {},
                   [runtime](const Write& publish) { buildRuntime(runtime, publish); });

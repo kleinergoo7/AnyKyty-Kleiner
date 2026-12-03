@@ -54,9 +54,11 @@ Everything else has a default that Runtime setup and Edit game can change. The l
 
 On the Library page, the **Play** menu includes **Play with live profiler**, which sets `KYTY_FRAME_PROFILE` to a timestamped folder under `_FrameProfile` and opens `tools/frame-live.py` (requires Python 3 with Tkinter).
 
+Open **Runtime → Runtime source…** to manage the source checkout. **Job log** in the status bar opens the latest launcher job's output.
+
 ## Shader preparation
 
-The Shaders page runs the precook of [docs/user/PRECOOK.md](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/PRECOOK.md). By default it shows what a player needs, and nothing technical:
+Select a game in the library and choose **Shader preparation** to run its precook. **Back to game** returns to the game's details. The preparation view shows the status, progress and current action for that game. The precook itself is described in [docs/user/PRECOOK.md](https://github.com/simnJS/AnyPS5/blob/AnyKyty/docs/user/PRECOOK.md).
 
 - one status line and one progress bar for the whole job, for example "Preparing shaders · 87 %", "About 10 min left" and "Started at 19:10 · 33 min so far". The bar weighs each step by its usual share of the time (compiling is about three quarters of it), so it moves steadily; when it is done, "Ready. The game will start with no shader compilation.";
 - four phases, each with its state (done, working, waiting, paused or failed) and one line in plain words: **Getting ready**, **Finding the game's shaders** ("16 040 shaders found"), **Compiling them for your graphics card** ("26 339 of 29 964") and **Checking in game** ("Play once: the launcher checks that nothing compiles", then "No compilation in game" or how many shaders still compiled). A driver crash that was recovered shows as a note under the compiling phase, for example "1 shader skipped after a driver crash";
@@ -64,7 +66,7 @@ The Shaders page runs the precook of [docs/user/PRECOOK.md](https://github.com/s
 
 <p><img src="docs/images/launcher-shaders-done.png" alt="Shader preparation finished: Ready, with Play as the main button" width="680"></p>
 
-**Show details** opens the advanced view, and the launcher remembers the choice. The status card stays at the top, the four phases give way to one panel with three tabs, and **Open store** and **Options** join the main button:
+**Show details** opens the advanced view, and the launcher remembers the choice. The status card stays at the top, the four phases give way to one panel with three tabs, and the **Options** menu includes **Open store**:
 
 - **Steps**: the nine steps of the precook, each with its state (pending, running, done, failed or skipped), its time and what it found, with the count and the time left of the compile step. A click on a step picks its log; a double-click opens it;
 - **Log**: the log of the running step, or of the step picked. It leaves out the `precook-progress` lines, which feed the progress bar and stay in the log file; **Copy log** and **Open log file** give the full text;
@@ -104,9 +106,9 @@ Every precook, whether the **Prepare shaders** button or `anykyty-agent cook` st
 - `<stem>.logs/<n>-<step>.log` is the log of each step, a plain file you can `tail -f`.
 - `<stem>.lock` keeps one run per stem. A second run is refused with the pid of the first, from the button as from the CLI.
 
-The launcher watches that folder. A run is **active** when its pid is alive and `updated_at` is under 10 seconds old. The Shaders page then shows it live, like a run started from its own button, with one quiet line saying where it comes from ("Started from a terminal" for `anykyty-agent cook`). The advanced view adds the steps, the log and "Started outside the launcher (pid N)". **Prepare shaders** stays off while it runs. **Pause** sends SIGTERM to that pid: the runner stops at a clean point (during step 5, `kyty_precache` finishes its compilations and saves), and **Resume** continues it later. A run started by another launcher window can only be paused from that window. A run whose pid died without an end shows as paused (the advanced view says "Interrupted at step n"), and **Resume** continues it. A run whose title is not in the library still shows, as "A game that is not in your library" (the advanced view names its stem), follow only.
+The launcher watches that folder. A run is **active** when its pid is alive and `updated_at` is under 10 seconds old. The matching game's **Shader preparation** view shows it live, with a line saying where it comes from ("Started from a terminal" for `anykyty-agent cook`). The advanced view adds the steps, the log and "Started outside the launcher (pid N)". **Prepare shaders** stays off while it runs. **Pause** sends SIGTERM to that pid: the runner stops at a clean point (during step 5, `kyty_precache` finishes its compilations and saves), and **Resume** continues it later. A run started by another launcher window can only be paused from that window. A run whose pid died without an end shows as paused (the advanced view says "Interrupted at step n"), and **Resume** continues it. Use `anykyty-agent status` to follow runs whose game is outside the library.
 
-<p align="center"><img src="docs/images/launcher-follow.png" alt="The Shaders page following a precook started from a terminal by anykyty-agent, with fake data" width="680"></p>
+<p align="center"><img src="docs/images/launcher-follow.png" alt="A game's shader preparation following a precook started from a terminal by anykyty-agent, with fake data" width="680"></p>
 
 ## Agent commands
 
