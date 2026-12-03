@@ -342,19 +342,40 @@ void CheckNonAttachmentViewUsage(Fixture& fixture, const IR::ImageResource& colo
 		      "E5B9G9R9 view reuses the RGBA8 backing image");
 		Check(alias_binding.desc.view_info.format == vk::Format::eE5B9G9R9UfloatPack32,
 		      "E5B9G9R9 alias preserves the requested view format");
+		const auto rgb9e5_features =
+		    fixture.graphics.GetFormatProperties(vk::Format::eE5B9G9R9UfloatPack32).optimalTilingFeatures;
+		const auto rgb9e5_usage = ImageViewOps::NonStorageViewUsage(image.backing.usage, rgb9e5_features);
+		if (!(rgb9e5_features & vk::FormatFeatureFlagBits::eColorAttachment)) {
+			Check(!(rgb9e5_usage & vk::ImageUsageFlagBits::eColorAttachment),
+			      "NonStorageViewUsage clears color attachment usage for E5B9G9R9");
+		}
+		Check(static_cast<bool>(rgb9e5_usage & vk::ImageUsageFlagBits::eSampled),
+		      "NonStorageViewUsage keeps sampled usage for E5B9G9R9");
+		Check(!(rgb9e5_usage & vk::ImageUsageFlagBits::eStorage),
+		      "NonStorageViewUsage strips storage usage from non-storage views");
 		Check(static_cast<bool>(image.FindView(alias_binding.desc.view_info)),
 		      "E5B9G9R9 view creates cleanly over a color-attachment RGBA8 image");
 	}
+
+	Check(ImageViewOps::NonStorageViewUsage(
+	          vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eDepthStencilAttachment |
+	              vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT,
+	          vk::FormatFeatureFlagBits::eSampledImage) == vk::ImageUsageFlagBits::eSampled,
+	      "NonStorageViewUsage strips feedback loop usage when no attachment usage remains");
 
 	const auto at2 = fixture.Region();
 	const Texture r8_unorm {.address = at2, .format = Prospero::BufferFormat::k8UNorm, .max_mip = 0};
 	const auto    r8_base = fixture.Resolve(Path::Exact, color, r8_unorm);
 	Check(static_cast<bool>(r8_base.image_id), "R8Unorm base image binds for sRGB view test");
-	if (r8_base.image_id &&
-	    (fixture.graphics.GetFormatProperties(vk::Format::eR8Srgb).optimalTilingFeatures &
-	     vk::FormatFeatureFlagBits::eSampledImage)) {
-		auto& image     = fixture.renderer.GetTextureCache().GetImage(r8_base.image_id);
-		auto  srgb_view = r8_base.desc.view_info;
+	const auto r8_srgb_features = fixture.graphics.GetFormatProperties(vk::Format::eR8Srgb).optimalTilingFeatures;
+	if (r8_base.image_id && (r8_srgb_features & vk::FormatFeatureFlagBits::eSampledImage)) {
+		auto& image = fixture.renderer.GetTextureCache().GetImage(r8_base.image_id);
+		if (!(r8_srgb_features & vk::FormatFeatureFlagBits::eColorAttachment)) {
+			Check(!(ImageViewOps::NonStorageViewUsage(image.backing.usage, r8_srgb_features) &
+			        vk::ImageUsageFlagBits::eColorAttachment),
+			      "NonStorageViewUsage clears color attachment usage for R8Srgb");
+		}
+		auto srgb_view   = r8_base.desc.view_info;
 		srgb_view.format = vk::Format::eR8Srgb;
 		Check(static_cast<bool>(image.FindView(srgb_view)),
 		      "R8Srgb view creates cleanly over a color-attachment R8Unorm image");
