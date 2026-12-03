@@ -499,7 +499,9 @@ void AppendWatchedPage(std::vector<std::pair<uint64_t, uint64_t>>& runs, uint64_
 }
 
 [[nodiscard]] bool ColorClearCompatible(vk::Format a, vk::Format b) noexcept {
-	return a == b || SameSrgbUnormPair(a, b);
+	return a == b || SameSrgbUnormPair(a, b) ||
+	       (a != vk::Format::eUndefined && PromotedR8ViewFormat(a) == b) ||
+	       (b != vk::Format::eUndefined && PromotedR8ViewFormat(b) == a);
 }
 
 [[nodiscard]] bool ColorClearCompatible(vk::Format a, const vk::ClearColorValue& ca, vk::Format b,
@@ -603,8 +605,17 @@ bool TextureCache::SameBacking(const ImageInfo& cached, const ImageInfo& request
 
 bool TextureCache::PromotedR8Serves(const ImageInfo& promoted, const ImageInfo& requested) {
 	if (!IsPromotedR8(promoted) || IsPromotedR8(requested) || requested.bytes_per_block != 1 ||
-	    PromotedR8ViewFormat(requested.pixel_format) == vk::Format::eUndefined || promoted.HasMetadata() ||
-	    requested.HasMetadata() || requested.HasStencil()) {
+	    PromotedR8ViewFormat(requested.pixel_format) == vk::Format::eUndefined ||
+	    promoted.HasStencil() || requested.HasStencil()) {
+		return false;
+	}
+	const bool same_metadata =
+	    (!promoted.HasMetadata() && !requested.HasMetadata()) ||
+	    (promoted.metadata.kind == ImageMetadataKind::Dcc &&
+	     SameColorMetadataSurface(promoted.metadata, requested.metadata) &&
+	     promoted.metadata.dcc_alpha_msb == requested.metadata.dcc_alpha_msb &&
+	     !promoted.metadata.stencil_compressed && !requested.metadata.stencil_compressed);
+	if (!same_metadata) {
 		return false;
 	}
 	auto as_promoted         = requested;
@@ -2747,11 +2758,15 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	const auto& view  = desc.view_info;
 	uint64_t serial = 0;
 	GuestRange image_data {};
+	bool       promoted_r8  = false;
+	vk::Format clear_format = view.format;
 	{
 		Common::ScopedLock lock {m_lock};
 		auto& image         = m_slot_images[id];
 		serial = image.serial;
-		image_data = image.info.data;
+		image_data   = image.info.data;
+		promoted_r8  = IsPromotedR8(image.info);
+		clear_format = promoted_r8 ? image.backing.format : view.format;
 		bool erased = false;
 		if (const auto meta = m_surface_metas.find(range.address); meta != m_surface_metas.end()) {
 			if (auto* owner = m_slot_images.try_get(meta->second.owner)) {
@@ -2895,6 +2910,15 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	const bool viewed_is_sole = reuse_viewed_sole ? viewed_sole_cached : HasSoleBacking(viewed);
 	const bool independent    = disjoint && viewed_is_sole;
 	const bool tracked        = independent && cpu_epoch != 0;
+	const auto normalize_promoted_r8_clear = [&](uint8_t code, vk::ClearColorValue& color) {
+		if (promoted_r8 && !IsPromotedR8(desc.info)) {
+			if (code != 0x00 && view.format == vk::Format::eR8Unorm) {
+				color.uint32 = std::array<uint32_t, 4> {color.float32[0] != 0.0f ? 0xffu : 0u, 0u, 0u, 0u};
+			} else {
+				color.uint32 = std::array<uint32_t, 4> {0u, 0u, 0u, 0u};
+			}
+		}
+	};
 	if (tracked || (!gpu_owned && !expand && disjoint)) NoteSettledMetadata(viewed);
 	if (gpu_owned) {
 		std::array<vk::ClearAttachment, TileManager::ColorClearSlots> clears {};
@@ -2903,6 +2927,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			clears[key].aspectMask = vk::ImageAspectFlagBits::eColor;
 			if (DecodeColorClear(desc, static_cast<uint8_t>(key << 4u),
 			                     clears[key].clearValue.color)) {
+				normalize_promoted_r8_clear(static_cast<uint8_t>(key << 4u), clears[key].clearValue.color);
 				keys |= 1u << key;
 			}
 		}
@@ -2921,7 +2946,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			if (m_graphics.conditional_rendering_enabled &&
 			    count <= m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers &&
 			    (image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
-			    (m_graphics.GetFormatProperties(view.format).optimalTilingFeatures &
+			    (m_graphics.GetFormatProperties(clear_format).optimalTilingFeatures &
 			     vk::FormatFeatureFlagBits::eColorAttachment) &&
 			    (desc.info.metadata.compression == VideoOutCompression::Uncompressed ||
 			     native_current)) {
@@ -2936,7 +2961,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					m_buffer_cache.MarkColorMetadataChecked(run(slice), mip_size, keys);
 				}
 				const auto command = m_scheduler.Current().Handle();
-				const auto area    = BeginColorRendering(image, view.format, view.base_level,
+				const auto area    = BeginColorRendering(image, clear_format, view.base_level,
 				                                         image_first, count, nullptr, command);
 				vk::ClearRect rect {.rect = area, .layerCount = 1};
 				for (uint32_t slice = 0; slice < count; slice++) {
@@ -2963,12 +2988,15 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
 	}
 	std::vector<uint8_t> bytes;
-	const bool promoted_r8_dcc = IsPromotedR8(desc.info) && desc.info.metadata.kind == ImageMetadataKind::Dcc;
+	const bool promoted_r8_dcc = promoted_r8 && desc.info.metadata.kind == ImageMetadataKind::Dcc;
 	const auto read_code = [&](uint32_t slice, vk::ClearValue& clear) -> uint8_t {
 		bool readable = true;
 		const auto code = ReadUniformColorClearCode(desc, run(slice), mip_size, bytes, clear, readable);
 		if (!readable) {
 			EXIT("TextureCache: failed to read color metadata backing\n");
+		}
+		if (code != 0xff) {
+			normalize_promoted_r8_clear(code, clear.color);
 		}
 		if (promoted_r8_dcc && code == 0xff && !UncompressedColorCodes(run(slice), mip_size, bytes)) {
 			static std::atomic_bool reported {false};
@@ -2994,7 +3022,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				const auto& image = m_slot_images[id];
 				const bool depth = image.info.IsDepth();
 				if (depth) clear.depthStencil = {clear.color.float32[0], 0u};
-				ClearImage(m_scheduler.Current(), id, depth ? image.backing.format : view.format,
+				ClearImage(m_scheduler.Current(), id, depth ? image.backing.format : clear_format,
 				           {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
 				            view.base_level, 1, image_first + slice, 1}, clear);
 			}
@@ -3041,11 +3069,12 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				}
 				vk::ClearValue clear {};
 				(void)DecodeColorClear(desc, codes[slice], clear.color);
+				normalize_promoted_r8_clear(codes[slice], clear.color);
 				if (depth) clear.depthStencil = {clear.color.float32[0], 0u};
 				runs.push_back({image_first + slice, 1, clear});
 			}
 			if (!runs.empty()) {
-				ClearImageLayers(m_scheduler.Current(), id, depth ? image.backing.format : view.format,
+				ClearImageLayers(m_scheduler.Current(), id, depth ? image.backing.format : clear_format,
 				                 {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor,
 				                  view.base_level, 1, image_first, count},
 				                 runs, true);
