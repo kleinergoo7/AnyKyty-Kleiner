@@ -506,16 +506,25 @@ private:
 	struct GpuLineSlot {
 		std::atomic<uint64_t> page {0};
 		std::atomic<uint64_t> current {0};
+		std::atomic<uint64_t> full_lines {0};
 		std::atomic<uint64_t> ever {0};
+	};
+	struct GpuDwordSlot {
+		std::atomic<uint64_t>                 seq {0};
+		std::atomic<uint64_t>                 page {0};
+		std::array<std::atomic<uint64_t>, 16> dwords {};
 	};
 	struct GpuLineRange {
 		std::atomic<uint64_t> begin {0};
 		std::atomic<uint64_t> end {0};
 	};
-	static constexpr size_t                       GpuLineSlots  = size_t {1} << 20u;
-	static constexpr size_t                       GpuLineProbes = 16;
-	static constexpr size_t                       GpuLineRanges = 64;
-	std::unique_ptr<GpuLineSlot[]>                m_gpu_line_slots = std::make_unique<GpuLineSlot[]>(GpuLineSlots);
+	static constexpr size_t                       GpuLineSlots   = size_t {1} << 20u;
+	static constexpr size_t                       GpuLineProbes  = 16;
+	static constexpr size_t                       GpuDwordSlots  = size_t {1} << 14u;
+	static constexpr size_t                       GpuDwordWays   = 8;
+	static constexpr size_t                       GpuLineRanges  = 64;
+	std::unique_ptr<GpuLineSlot[]>                m_gpu_line_slots  = std::make_unique<GpuLineSlot[]>(GpuLineSlots);
+	std::unique_ptr<GpuDwordSlot[]>               m_gpu_dword_slots = std::make_unique<GpuDwordSlot[]>(GpuDwordSlots);
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_current_ranges {};
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_ever_ranges {};
 	std::atomic<bool>                             m_gpu_line_overflow {false};
@@ -523,6 +532,15 @@ private:
 	static constexpr size_t                       GpuLineMemo = 8;
 	std::array<GpuLineRange, GpuLineMemo>         m_gpu_line_memo {};
 	size_t                                        m_gpu_line_memo_next = 0;
+	[[nodiscard]] GpuDwordSlot*                   FindGpuDwordSlot(uint64_t page) noexcept;
+	[[nodiscard]] GpuDwordSlot*                   FindOrCreateGpuDwordSlot(uint64_t page) noexcept;
+	void                                          ReleaseGpuDwordSlot(GpuDwordSlot& slot) noexcept;
+	[[nodiscard]] bool                            NoteGpuLinePages(uint64_t vaddr, uint64_t size, bool mark_ever,
+	                                                               bool set_overflow) noexcept;
+	[[nodiscard]] bool                            TryNoteCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
+	void                                          ApplyKeptGpuLinePage(GpuLineSlot& slot, uint64_t page,
+	                                                                   uint64_t kept_lines, uint64_t kept_full) noexcept;
+	void                                          RefreshGpuLineSlot(GpuLineSlot& slot, uint64_t page) noexcept;
 	void NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void ApplyPendingReplayedWrites();
 	void ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
@@ -591,6 +609,7 @@ private:
 	                                  std::span<const ReadbackQueueRead::Follower> followers);
 	void CompleteMainQueueRelease(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
 	                              uint64_t tick, bool is_write);
+	void CompleteFollowerPages(std::span<const ReadbackQueueRead::Follower> followers);
 	struct MirrorLine {
 		uint32_t slot       = 0;
 		uint64_t tick       = 0;
