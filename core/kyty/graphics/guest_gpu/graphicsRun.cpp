@@ -1904,7 +1904,12 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 	const auto* data = write_one_address ? src + dw_num - 1 : src;
 	const GpuGuestWrite write {.address = address, .bytes = bytes, .data = data, .known = true};
 	if (TryDeferLabelWrite(write, GpuWriteSource::WriteData)) return;
-	const auto dependency = TakeLabelDependency();
+	LabelDependency dependency {};
+	if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::CpLabelWaitInExecute)) {
+		dependency = TakeLabelDependency();
+	} else if (!WaitForLabelOnCpu(true)) {
+		return;
+	}
 
 	const auto sequence = EmitCallback([this, dst, src, dw_num, write_one_address, dependency] {
 		WaitLabelDependency(dependency, true);
@@ -2111,7 +2116,12 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	                        .known = true}, GpuWriteSource::DmaData, true)) {
 		return;
 	}
-	const auto dependency = TakeLabelDependency();
+	LabelDependency dependency {};
+	if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::CpLabelWaitInExecute)) {
+		dependency = TakeLabelDependency();
+	} else if (!WaitForLabelOnCpu()) {
+		return;
+	}
 	const auto sequence = EmitCallback([=, this] {
 		WaitLabelDependency(dependency, false);
 		ExecuteDmaData(dst_gds, dst_address_or_offset, src_sel, src_gds,
