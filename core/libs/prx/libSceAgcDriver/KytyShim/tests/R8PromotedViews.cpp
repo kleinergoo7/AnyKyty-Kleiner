@@ -503,29 +503,29 @@ void RunDccClearAndMismatch(Fixture& fixture, Kernel& kernel) {
 		const auto metadata = fixture.Region();
 		WriteTexels(fixture, address);
 		WriteDcc(fixture, metadata, 0xffu);
-		const Format unorm {"R8Unorm candidate DCC 0xc0", Prospero::BufferFormat::k8UNorm, Numeric::Float, Identity};
+		const Format unorm {"R8Unorm candidate DCC 0x40", Prospero::BufferFormat::k8UNorm, Numeric::Float, Identity};
 		const auto   atomic_value = WithDcc(Value(address, Prospero::BufferFormat::k8UInt, Identity), metadata);
 		const auto   view_value   = WithDcc(Value(address, unorm.format, unorm.swizzle), metadata);
 		const auto   storage      = executor.ResolveTexture(Atomic(), atomic_value);
 		Check(storage.image_id && IsPromotedR8(textures.GetImage(storage.image_id).info),
-		      "candidate DCC 0xc0: the 8-bit atomic image is held in 32-bit texels");
+		      "candidate DCC 0x40: the 8-bit atomic image is held in 32-bit texels");
 		if (storage.image_id) {
 			(void)textures.FindTexture(storage.image_id, storage.desc);
-			WriteDcc(fixture, metadata, 0xc0u);
+			WriteDcc(fixture, metadata, 0x40u);
 			RenderExecutorTestAccess::BindImage(executor, storage.image_id, true);
 			const auto binding = fixture.Resolve(Path::PipelineTable, Sampled(Numeric::Float), view_value);
 			Check(binding.desc.view_info.format == vk::Format::eR8G8B8A8Unorm,
-			      "candidate DCC 0xc0: rewritten binding view_info uses R8G8B8A8Unorm");
+			      "candidate DCC 0x40: rewritten binding view_info uses R8G8B8A8Unorm");
 			CheckView(fixture, kernel, unorm, Path::PipelineTable, true, storage.image_id, binding, 0xffu);
 			auto       reval_desc  = binding.desc;
 			const auto revalidated = textures.FindImage(reval_desc);
 			Check(revalidated == storage.image_id,
-			      "candidate DCC 0xc0: table revalidation FindImage reuses the promoted 32-bit image");
+			      "candidate DCC 0x40: table revalidation FindImage reuses the promoted 32-bit image");
 			ImageViewInfo raw_info {.format = vk::Format::eR32Uint, .type = vk::ImageViewType::e2D};
 			const auto    raw_view = textures.GetImage(storage.image_id).FindView(raw_info);
 			const auto    raw      = kernel.Fetch(fixture, Numeric::Uint, storage.image_id, raw_view);
 			Check(raw.has_value() && (*raw)[0] == 0x000000ffu,
-			      "candidate DCC 0xc0: R32Uint texels stay 0x000000ff after rewritten-desc revalidation");
+			      "candidate DCC 0x40: R32Uint texels stay 0x000000ff after rewritten-desc revalidation");
 			RenderExecutorTestAccess::Reset(executor);
 		}
 	}

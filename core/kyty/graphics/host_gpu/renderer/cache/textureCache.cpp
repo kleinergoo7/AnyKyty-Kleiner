@@ -499,9 +499,7 @@ void AppendWatchedPage(std::vector<std::pair<uint64_t, uint64_t>>& runs, uint64_
 }
 
 [[nodiscard]] bool ColorClearCompatible(vk::Format a, vk::Format b) noexcept {
-	return a == b || SameSrgbUnormPair(a, b) ||
-	       (a != vk::Format::eUndefined && PromotedR8ViewFormat(a) == b) ||
-	       (b != vk::Format::eUndefined && PromotedR8ViewFormat(b) == a);
+	return a == b || SameSrgbUnormPair(a, b);
 }
 
 [[nodiscard]] bool ColorClearCompatible(vk::Format a, const vk::ClearColorValue& ca, vk::Format b,
@@ -3075,7 +3073,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					continue;
 				}
 				vk::ClearValue clear {};
-				(void)DecodeColorClear(desc, codes[slice], clear.color);
+				(void)DecodeColorClear(decode_desc, codes[slice], clear.color);
 				normalize_promoted_r8_clear(codes[slice], clear.color);
 				if (depth) clear.depthStencil = {clear.color.float32[0], 0u};
 				runs.push_back({image_first + slice, 1, clear});
@@ -3252,7 +3250,9 @@ bool TextureCache::ColorClearApplied(ImageId id, const ImageDesc& desc, bool* se
 			           !m_buffer_cache.GpuUnwrittenSince(found->gpu_epoch, image_data.address, image_data.size)) {
 				lock_fail = ColorClearFailReason::GpuEpoch;
 			} else {
-				const bool fmt_ok = ColorClearCompatible(view.format, matched_format) || found->settled;
+				const bool promoted_view = IsPromotedR8(image->info) && view.format != vk::Format::eUndefined &&
+				                           PromotedR8ViewFormat(matched_format) == view.format;
+				const bool fmt_ok = ColorClearCompatible(view.format, matched_format) || promoted_view || found->settled;
 				is_memo_settled   = found->settled;
 				bool aliases_unwritten = found->watch_aliases.size() <= ColorClearWatchAliases::Max;
 				if (found->watched && aliases_unwritten) {
