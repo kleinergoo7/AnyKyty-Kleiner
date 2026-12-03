@@ -193,15 +193,23 @@ ImageDefinition& ImageDescriptorDefinition(EmitterState& state, const IR::ImageR
 }
 }
 
-uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
-                             uint32_t array_index) {
-	const auto pointer = ImageDescriptorPointer(state, resource, mip, array_index);
-	const auto image = state.builder.AllocateId();
+uint32_t LoadUniformImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
+                                    uint32_t array_index) {
+	const auto  pointer       = ImageDescriptorPointer(state, resource, mip, array_index);
+	const auto  image         = state.builder.AllocateId();
 	const auto& resource_info = state.program.info.images[resource];
-	const auto kind = *IR::DescriptorBindingForImage(resource_info);
+	const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
 	state.builder.AddFunction(spv::OpLoad, ImageDescriptorDefinition(state, resource_info, kind, array_index != 0u).type,
 	                          image, pointer);
+	return image;
+}
+
+uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
+                             uint32_t array_index) {
+	const auto image = LoadUniformImageDescriptor(state, resource, mip, array_index);
 	if (array_index != 0u) {
+		const auto& resource_info = state.program.info.images[resource];
+		const auto  kind          = *IR::DescriptorBindingForImage(resource_info);
 		DecorateNonUniformDescriptor(state, image,
 		    IR::ImageBindingResourceClass(kind) == IR::ImageResourceClass::Storage
 		        ? spv::CapabilityStorageImageArrayNonUniformIndexing
