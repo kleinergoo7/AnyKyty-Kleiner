@@ -318,8 +318,27 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info, std::source_locati
 	vk::ImageViewUsageCreateInfo usage {};
 	usage.usage = is_storage ? vk::ImageUsageFlagBits::eStorage
 	                         : image.usage & ~vk::ImageUsageFlagBits::eStorage;
-	if (normalized.format == vk::Format::eR8Srgb || normalized.format == vk::Format::eR8G8Srgb) {
-		usage.usage &= ~vk::ImageUsageFlagBits::eColorAttachment;
+	if (!is_storage) {
+		const auto features = m_graphics.GetFormatProperties(normalized.format).optimalTilingFeatures;
+		if (!(features & vk::FormatFeatureFlagBits::eSampledImage)) {
+			usage.usage &= ~vk::ImageUsageFlagBits::eSampled;
+		}
+		if (!(features & vk::FormatFeatureFlagBits::eColorAttachment)) {
+			usage.usage &= ~vk::ImageUsageFlagBits::eColorAttachment;
+		}
+		if (!(features & vk::FormatFeatureFlagBits::eDepthStencilAttachment)) {
+			usage.usage &= ~vk::ImageUsageFlagBits::eDepthStencilAttachment;
+		}
+		if (!(features & vk::FormatFeatureFlagBits::eTransferSrc)) {
+			usage.usage &= ~vk::ImageUsageFlagBits::eTransferSrc;
+		}
+		if (!(features & vk::FormatFeatureFlagBits::eTransferDst)) {
+			usage.usage &= ~vk::ImageUsageFlagBits::eTransferDst;
+		}
+		if (!(usage.usage & (vk::ImageUsageFlagBits::eColorAttachment |
+		                     vk::ImageUsageFlagBits::eDepthStencilAttachment))) {
+			usage.usage &= ~vk::ImageUsageFlagBits::eAttachmentFeedbackLoopEXT;
+		}
 	}
 	vk::ImageViewMinLodCreateInfoEXT min_lod {};
 	if (normalized.min_lod != 0) {
