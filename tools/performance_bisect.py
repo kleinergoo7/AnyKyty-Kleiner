@@ -43,7 +43,7 @@ def load_recipe(path):
         raise ValueError(f"recipe has unknown fields: {', '.join(sorted(unknown))}")
     title_id = recipe.get("title_id")
     if not isinstance(title_id, str) or not TITLE_ID.fullmatch(title_id):
-        raise ValueError("recipe.title_id must be a title ID such as PPSA00000")
+        raise ValueError("recipe.title_id must be a title ID such as GAME00000")
     commands = recipe.get("build_commands")
     if not isinstance(commands, list) or not commands:
         raise ValueError("recipe.build_commands must contain at least one command")

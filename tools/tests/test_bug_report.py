@@ -283,11 +283,11 @@ class MainTests(unittest.TestCase):
         return code, out.getvalue(), err.getvalue()
 
     def test_preview_matches_archive_members_and_uncompressed_sizes(self):
-        self.report.write_text(json.dumps({"game": {"titleId": "PPSA00001", "name": "Mon titre"},
+        self.report.write_text(json.dumps({"game": {"titleId": "GAME00000", "name": "Mon titre"},
                                            "path": "/home/ana/title.elf"}), encoding="utf-8")
         ini = self.root / "controls.ini"
         ini.write_text("Cross = KEY:F\n", encoding="utf-8")
-        (self.root / "anyps5-input.PPSA00001.ini").write_text("# cinéma on serverfestivo\nCross = KEY:G\n", encoding="utf-8")
+        (self.root / "anyps5-input.GAME00000.ini").write_text("# cinéma on serverfestivo\nCross = KEY:G\n", encoding="utf-8")
         target = self.root / "serverfestivo-ana.zip"
         arguments = ["--report", str(self.report), "--log", str(self.log), "--input-config", str(ini), "--out", str(target)]
         with patch.dict(os.environ, {"APS5_SETTINGS_TEST": "/home/ana/192.0.2.1"}, clear=True):
@@ -401,14 +401,14 @@ class MainTests(unittest.TestCase):
             self.assertEqual(bundle.read("anyps5-input.ini").decode("utf-8"), "Cross = KEY:~/F\n")
 
     def test_bundle_includes_the_profile_next_to_the_configured_input_mapping(self):
-        self.report.write_text('{"game": {"titleId": "PPSA00001"}}', encoding="utf-8")
+        self.report.write_text('{"game": {"titleId": "GAME00000"}}', encoding="utf-8")
         config = self.root / "config"
         config.mkdir()
         ini = config / "controls.ini"
         ini.write_text("Cross = KEY:F\n", encoding="utf-8")
-        (config / "anyps5-input.PPSA00001.ini").write_text(
+        (config / "anyps5-input.GAME00000.ini").write_text(
             "# /home/ana/controls on serverfestivo\nCross = KEY:G\n", encoding="utf-8")
-        (config / "anyps5-input.PPSA00002.ini").write_text("Cross = KEY:H\n", encoding="utf-8")
+        (config / "anyps5-input.GAME00000.ini").write_text("Cross = KEY:H\n", encoding="utf-8")
         target = self.root / "bundle.zip"
         with patch.dict(os.environ, {"ANYPS5_INPUT_CONFIG": str(ini)}):
             code, _, err = self.run_main(["--report", str(self.report), "--log", "", "--out", str(target)])
@@ -421,8 +421,8 @@ class MainTests(unittest.TestCase):
                              "# ~/controls on <host>\nCross = KEY:G\n")
 
     def test_bundle_includes_the_title_profile_without_a_default_shared_mapping(self):
-        self.report.write_text('{"game": {"titleId": "PPSA00001"}}', encoding="utf-8")
-        (self.root / "anyps5-input.PPSA00001.ini").write_text("Cross = KEY:G\n", encoding="utf-8")
+        self.report.write_text('{"game": {"titleId": "GAME00000"}}', encoding="utf-8")
+        (self.root / "anyps5-input.GAME00000.ini").write_text("Cross = KEY:G\n", encoding="utf-8")
         env = {name: value for name, value in os.environ.items() if name != "ANYPS5_INPUT_CONFIG"}
         result = subprocess.run([sys.executable, bug_report.__file__, "--log", ""], cwd=self.root, env=env,
                                 capture_output=True, timeout=5)

@@ -167,7 +167,7 @@ std::vector<std::uint8_t> ParamSfo(std::int32_t attribute) {
     };
     std::vector<std::uint8_t> attributeData(4);
     std::memcpy(attributeData.data(), &attribute, 4);
-    const std::vector<Entry> entries{text("TITLE", "Example"), text("TITLE_ID", "CUSA00000"), {"ATTRIBUTE", 0x0404, attributeData}};
+    const std::vector<Entry> entries{text("TITLE", "Example"), text("TITLE_ID", "GAME00000"), {"ATTRIBUTE", 0x0404, attributeData}};
     const auto put32 = [](std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
         std::memcpy(bytes.data() + offset, &value, 4);
     };

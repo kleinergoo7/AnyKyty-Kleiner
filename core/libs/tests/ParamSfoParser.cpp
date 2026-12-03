@@ -84,7 +84,7 @@ void Rejects(const std::filesystem::path& path, const std::vector<std::uint8_t>&
 }
 
 std::vector<Entry> Valid() {
-    return {Text("CATEGORY", "gd"), Integer("DOWNLOAD_DATA_SIZE", 64), Text("TITLE", "Example"), Text("TITLE_ID", "CUSA00000"),
+    return {Text("CATEGORY", "gd"), Integer("DOWNLOAD_DATA_SIZE", 64), Text("TITLE", "Example"), Text("TITLE_ID", "GAME00000"),
             Integer("USER_DEFINED_PARAM_1", 23566), Integer("USER_DEFINED_PARAM_3", -7), {"PUBTOOLINFO", 0x0004, {1, 2, 3}}};
 }
 
@@ -95,7 +95,7 @@ int main() {
     int result = 0;
     try {
         const auto parsed = Parse(path, Build(Valid()));
-        Require(parsed.title == "Example" && parsed.titleId == "CUSA00000", "Incorrect title metadata");
+        Require(parsed.title == "Example" && parsed.titleId == "GAME00000", "Incorrect title metadata");
         Require(parsed.downloadDataSizeMiB == 64, "Incorrect download data size");
         Require(parsed.userDefinedParams[0] == 23566 && parsed.userDefinedParams[1] == 0 && parsed.userDefinedParams[2] == -7 && parsed.userDefinedParams[3] == 0, "Incorrect user defined params");
         Require(parsed.paramSfoAttribute == 0u, "An absent ATTRIBUTE is not 0");

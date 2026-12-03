@@ -12,7 +12,7 @@ body:
     id: title
     attributes:
       label: Title ID and version
-      description: From `sce_sys/param.json` of the dump, for example PPSA12345 02.002.000.
+      description: From `sce_sys/param.json` of the dump, for example GAME00000 02.002.000.
     validations:
       required: true
   - type: dropdown

@@ -419,7 +419,7 @@ int LoadedFrom(const std::string& name, const std::string& contents, int expecte
 
 void TestPemLines() {
     Require(LoadedFrom("libressl3-load-locations-spaces.pem", WithLineEnding(CertificateA, " \n"), 1) == 1);
-    Require(LoadedFrom("libressl3-load-locations-tabs.pem", WithLineEnding(CertificateA, " \t \r\n"), 1) == 1);
+    Require(LoadedFrom("libressl3-load-locations-tabchars.pem", WithLineEnding(CertificateA, " \t \r\n"), 1) == 1);
     Require(LoadedFrom("libressl3-load-locations-crcrlf.pem", WithLineEnding(CertificateA, "\r\r\n"), 1) == 1);
     Require(LoadedFrom("libressl3-load-locations-control.pem", WithLineEnding(CertificateA, "\x01\x1F\n"), 1) == 1);
     Require(LoadedFrom("libressl3-load-locations-high.pem", WithLineEnding(CertificateA, "\xA0\xFF\n"), 1) == 1);

@@ -18,7 +18,7 @@ static void WriteParamSfo(const std::filesystem::path& path) {
     std::ofstream file(path, std::ios::binary);
     file.write(reinterpret_cast<const char*>(header), sizeof(header));
     file.write(reinterpret_cast<const char*>(entries), sizeof(entries));
-    file << std::string("DOWNLOAD_DATA_SIZE\0TITLE\0TITLE_ID\0\0\0", 36) << std::string("\0\1\0\0Example\0CUSA00000\0", 22);
+    file << std::string("DOWNLOAD_DATA_SIZE\0TITLE\0TITLE_ID\0\0\0", 36) << std::string("\0\1\0\0Example\0GAME00000\0", 22);
 }
 
 int main(int argc, char** argv) {
@@ -26,7 +26,7 @@ int main(int argc, char** argv) {
     const std::string_view mode = argv[1];
     if (mode == "blocked") {
         Require(std::filesystem::is_regular_file("download0") && std::filesystem::is_regular_file("data"));
-        Require(std::strcmp(GetAppTitleId_nid_postfix().value, "PPSA00000") == 0);
+        Require(std::strcmp(GetAppTitleId_nid_postfix().value, "GAME00000") == 0);
         return 0;
     }
     Require(std::filesystem::is_directory("download0") == (mode == "declared" || mode == "sfo-child"));
@@ -58,7 +58,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     const std::string titleId = GetAppTitleId_nid_postfix().value;
-    Require(std::strcmp(titleId.c_str(), mode == "sfo-child" ? "CUSA00000" : "PPSA00000") == 0);
+    Require(std::strcmp(titleId.c_str(), mode == "sfo-child" ? "GAME00000" : "GAME00000") == 0);
     const std::string sandboxApp0 = std::string("/mnt/sandbox/") + titleId + "_000/app0";
     Require(ResolvePath_nid_no_patch(sandboxApp0.c_str()) == (std::filesystem::current_path() / "app0").make_preferred());
     const std::string metadataFile = mode == "sfo-child" ? "param.sfo" : "param.json";

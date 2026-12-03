@@ -269,7 +269,7 @@ void testQueries() {
     NpTrophy2RemoveUnlockListener_nid_no_patch(listener);
     check(NpTrophy2RecordUnlock_nid_no_patch(InitialUser, 0, 5) && seen.unlocks.size() == 2, "the listener did not see each new unlock once");
     const auto& first = seen.unlocks.front();
-    check(first.titleId == "PPSA00000" && first.userId == InitialUser && first.serviceLabel == 0 && first.trophyId == 12 && first.tick >= before && first.tick <= after,
+    check(first.titleId == "GAME00000" && first.userId == InitialUser && first.serviceLabel == 0 && first.trophyId == 12 && first.tick >= before && first.tick <= after,
           "the listener did not get the unlock's title, user, trophy and time");
     check(before > NpTrophy2::UnixEpochTick, "the current tick is not counted from year 1");
 
@@ -371,7 +371,7 @@ int main() {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-trophy-store-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(root / "app0" / "sce_sys");
     std::filesystem::current_path(root);
-    write("app0/sce_sys/param.json", R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
+    write("app0/sce_sys/param.json", R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
     testPersistence();
     testDamagedRecords();
     testLocaleIndependentRecords();

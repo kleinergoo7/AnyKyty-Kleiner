@@ -14,7 +14,7 @@ namespace {
 
 void Require(bool value) { if (!value) std::abort(); }
 
-const std::filesystem::path Record = std::filesystem::path("anyps5-notice-skip") / "PPSA00000";
+const std::filesystem::path Record = std::filesystem::path("anyps5-notice-skip") / "GAME00000";
 
 bool Raised() {
     bool value = false;

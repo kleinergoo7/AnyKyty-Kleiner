@@ -32,12 +32,13 @@ uint32_t EmitDsMaskedLaneRead(EmitterState& state, uint32_t source, uint32_t tar
 	if (state.lane_count == 2) {
 		target = Binary(state, spv::OpBitwiseAnd, TypeU32(state), target, ConstantU32(state, 31));
 	}
+	const auto physical = EmitHostSubgroupLane(state, target);
 	const auto shuffled = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), shuffled,
-	                          ConstantU32(state, spv::ScopeSubgroup), source, target);
+	                          ConstantU32(state, spv::ScopeSubgroup), source, physical);
 	const auto source_exec = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeBool(state), source_exec,
-	                          ConstantU32(state, spv::ScopeSubgroup), exec, target);
+	                          ConstantU32(state, spv::ScopeSubgroup), exec, physical);
 	const auto source_active =
 	    AndCondition(state, source_exec, EmitSubgroupLaneActiveBool(state, target));
 	return Select(state, TypeU32(state), source_active, shuffled, ConstantU32(state, 0));
@@ -4500,8 +4501,10 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 	    state.lane_count == 2
 	        ? Binary(state, spv::OpBitwiseAnd, TypeU32(state), first, ConstantU32(state, 31))
 	        : first;
-	const auto is_first       = Binary(state, spv::OpIEqual, TypeBool(state),
-	                                   EmitSubgroupLocalInvocationId(state), source_lane);
+	const auto physical_source = EmitHostSubgroupLane(state, source_lane);
+	const auto lane_id = state.profile.guest_wave32 ? EmitHostSubgroupInvocationId(state)
+	                                                : EmitSubgroupLocalInvocationId(state);
+	const auto is_first = Binary(state, spv::OpIEqual, TypeBool(state), lane_id, physical_source);
 	auto bounds = EmitMemoryElementInBounds(state, access, index);
 	if (mem.kind == IR::ResourceKind::Gds) {
 		bounds = AndCondition(state, bounds, region_bounds);
@@ -4531,7 +4534,7 @@ uint32_t EmitAppendConsume(ValueEmitContext& ctx, const IR::Inst& inst) {
 	});
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, TypeU32(state), result,
-	                          ConstantU32(state, spv::ScopeSubgroup), atomic, source_lane);
+	                          ConstantU32(state, spv::ScopeSubgroup), atomic, physical_source);
 	return result;
 }
 
@@ -4773,9 +4776,12 @@ uint32_t EmitPermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (state.lane_count == 2) {
 		lane = Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane, ConstantU32(state, 31));
 	}
+	const auto host = EmitHostSubgroupInvocationId(state);
 	const auto address = ctx.Arg(inst, 1);
-	const auto word    = Binary(state, spv::OpShiftRightLogical, TypeU32(state), lane,
-	                            ConstantU32(state, 5));
+	const auto word    = EmitBinaryU32(state, spv::OpBitwiseAnd,
+	                                    EmitBinaryU32(state, spv::OpShiftRightLogical, host,
+	                                                  ConstantU32(state, 5)),
+	                                    ConstantU32(state, 3));
 	const auto ballot_word = [&](uint32_t predicate) {
 		const auto ballot = state.builder.AllocateId();
 		const auto result = state.builder.AllocateId();
@@ -4800,7 +4806,7 @@ uint32_t EmitPermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	const auto active = Binary(state, spv::OpINotEqual, TypeBool(state), writers,
 	                           ConstantU32(state, 0));
-	const auto base = Binary(state, spv::OpBitwiseAnd, TypeU32(state), lane,
+	const auto base = Binary(state, spv::OpBitwiseAnd, TypeU32(state), host,
 	                         ConstantU32(state, ~31u));
 	const auto source = Select(state, TypeU32(state), active,
 	                           Binary(state, spv::OpBitwiseOr, TypeU32(state), base,
@@ -4818,9 +4824,13 @@ uint32_t EmitBpermuteU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                           Binary(state, spv::OpShiftRightLogical, TypeU32(state),
 	                                  ctx.Arg(inst, 1), ConstantU32(state, 2)),
 	                           ConstantU32(state, 31));
-	const auto base   = Binary(state, spv::OpBitwiseAnd, TypeU32(state),
-	                           EmitSubgroupLocalInvocationId(state), ConstantU32(state, ~31u));
-	const auto target = Binary(state, spv::OpBitwiseOr, TypeU32(state), base, index);
+	const auto target = state.profile.guest_wave32
+	                        ? index
+	                        : Binary(state, spv::OpBitwiseOr, TypeU32(state),
+	                                  Binary(state, spv::OpBitwiseAnd, TypeU32(state),
+	                                         EmitSubgroupLocalInvocationId(state),
+	                                         ConstantU32(state, ~31u)),
+	                                  index);
 	return EmitDsMaskedLaneRead(state, source, target, ctx.Arg(inst, 2));
 }
 

@@ -25,7 +25,7 @@ verbatim at their top:
 | `core/kyty/cmake/` | `src/` | `embed_spirv.cmake`, `cmake_config.h.in`, `kytyGitVersion.h.in` |
 | `core/libs/prx/libSceAgcDriver/KytyShim/include/kernel/` | `src/kernel/` | `eventQueue.h`, `fileSystem.h`, `memory.h`, `pthread.h` |
 | `core/libs/prx/libSceAgcDriver/KytyShim/include/libs/` | `src/libs/` | `agc.h`, `controller.h`, `errno.h`, `hmd2.h`, `libs.h` |
-| `core/libs/prx/libSceAgcDriver/KytyShim/include/loader/` | `src/loader/` | `demonsSoulsPageFree.h`, `demonsSoulsTitle.h`, `guestOodle.h`, `systemContent.h`, `timer.h` |
+| `core/libs/prx/libSceAgcDriver/KytyShim/include/loader/` | `src/loader/` | `game6PageFree.h`, `game6Title.h`, `guestOodle.h`, `systemContent.h`, `timer.h` |
 
 Outside those folders, code adapted from the Kyty core is built into AnyKyty as well:
 
@@ -427,7 +427,7 @@ KytyPS5's core reservation, and a listed CPU the machine does not have stops wit
 
 Images the game reads after the GPU writes them: KytyPS5 copies a GPU-written linear image back to guest memory at the
 next suspend point. A game that waits for the label of a `RELEASE_MEM` with GL2
-write-back and then reads the image reads stale memory: in TCG Card Shop Simulator (PPSA36301) a 64×64 RGBA32F image is
+write-back and then reads the image reads stale memory: in TCG Card Shop Simulator (GAME00000) a 64×64 RGBA32F image is
 read that way and the street stays almost black. Under `ANYPS5_KYTY`, the write-back half of that setting is on by
 default: at each `ACQUIRE_MEM` or `RELEASE_MEM` with GL2 write-back and at each flip, the images already queued for
 readback are copied back, and their pages stay read-protected until the copy lands. No other image is copied: the copy

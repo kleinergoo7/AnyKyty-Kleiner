@@ -1,4 +1,6 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "graphics/shader/meshFallback.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvBuilder.h"
 
 #include <limits>
 #include <unordered_map>
@@ -78,6 +80,35 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 	const bool  has_layer = std::ranges::any_of(state.outputs, [](const OutputBinding& output) {
 		return output.kind == IR::StageOutputKind::Layer;
 	});
+	if (state.profile.mesh_as_compute) {
+		// Compute fallback: the guest mesh function still stores its per-invocation
+		// results in Private/Workgroup scratch. No mesh Output interface is defined
+		// because GLCompute cannot carry Position/PrimitiveIndices builtins.
+		for (auto& output: state.outputs) {
+			const auto type  = MeshOutputType(state, output.kind);
+			const bool layer = output.kind == IR::StageOutputKind::Layer;
+			output.variable_id = 0;
+			output.mesh_data_variable = MeshArray(
+			    state, layer ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, type,
+			    layer ? mesh.max_vertices : state.lane_count);
+		}
+		if (state.profile.mesh_lds_padding) {
+			const auto allocation_length = state.builder.SpecConstant(
+			    TypeU32(state), MeshAllocationLengthSpecId, MeshAllocationBaseDwords);
+			const auto allocation_array =
+			    state.builder.Type(spv::OpTypeArray, TypeU32(state), allocation_length);
+			state.mesh_allocation = state.builder.DefineGlobalVariable(
+			    TypePointer(state, spv::StorageClassWorkgroup, allocation_array),
+			    spv::StorageClassWorkgroup);
+		} else {
+			state.mesh_allocation =
+			    MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state),
+			              MeshAllocationBaseDwords);
+		}
+		state.mesh_primitive_data =
+		    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
+		return;
+	}
 	const auto per_primitive = MeshPerPrimitiveType(state, has_layer);
 	state.builder.AddName(per_primitive, "gl_MeshPerPrimitiveEXT");
 	state.mesh_per_primitive =
@@ -202,6 +233,200 @@ void EmitMeshAllocate(ValueEmitContext& ctx, const IR::Inst& inst) {
 	});
 }
 
+void EmitMeshComputeRecords(EmitterState& state) {
+	using namespace Libs::Graphics::MeshFallback;
+	const auto& mesh      = state.input_info.vertex->mesh;
+	const auto  u32       = TypeU32(state);
+	const auto  u64       = TypeU64(state);
+	const auto  u32_ptr   = TypePointer(state, spv::StorageClassPhysicalStorageBuffer, u32);
+	const auto  f32       = TypeF32(state);
+	const auto  vec4      = TypeF32Vector(state, 4);
+
+	uint32_t position_and_params = 0;
+	for (const auto& output: state.outputs) {
+		if (output.kind == IR::StageOutputKind::Position ||
+		    output.kind == IR::StageOutputKind::Parameter) {
+			position_and_params++;
+		}
+	}
+	const auto layout = MakeLayout(position_and_params, mesh.max_vertices, mesh.max_primitives,
+		                           mesh.output_primitive_size);
+
+	// Modern upstream's PushData is exactly 32 dwords, so the record address uses
+	// its own push constant block backed by the second pipeline push range.
+	const auto record_array = state.builder.DecoratedType(
+	    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, sizeof(uint32_t)}}}, u32,
+	    ConstantU32(state, RecordPushDwords));
+	const auto record_block = state.builder.DecoratedType(
+	    spv::OpTypeStruct,
+	    {{spv::OpMemberDecorate, {0u, spv::DecorationOffset, 0u}},
+	     {spv::OpDecorate, {spv::DecorationBlock}}},
+	    record_array);
+	const auto record_push = state.builder.DefineGlobalVariable(
+	    TypePointer(state, spv::StorageClassPushConstant, record_block),
+	    spv::StorageClassPushConstant);
+	state.builder.AddName(record_block, "MeshRecordAddress");
+	const auto load_push = [&](uint32_t member) {
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPushConstant, u32),
+		                          pointer, record_push, ConstantU32(state, 0),
+		                          ConstantU32(state, member));
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, value, pointer);
+		return value;
+	};
+	const auto lo = load_push(0);
+	const auto hi = load_push(1);
+	const auto lo64 = Unary(state, spv::OpUConvert, u64, lo);
+	const auto hi64 = Unary(state, spv::OpUConvert, u64, hi);
+	const auto hi_shift = Binary(state, spv::OpShiftLeftLogical, u64, hi64, ConstantU64(state, 32));
+	const auto address = Binary(state, spv::OpBitwiseOr, u64, lo64, hi_shift);
+
+	const auto group = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 0);
+	const auto group64 = Unary(state, spv::OpUConvert, u64, group);
+	const auto word_offset = Binary(state, spv::OpIMul, u64, group64,
+	                                ConstantU64(state, layout.block_words));
+	const auto byte_offset = Binary(state, spv::OpShiftLeftLogical, u64, word_offset,
+	                                ConstantU64(state, 2));
+	const auto block_address = Binary(state, spv::OpIAdd, u64, address, byte_offset);
+
+	const auto element_address = [&](uint32_t base, uint32_t index) {
+		const auto wide = Unary(state, spv::OpUConvert, u64, index);
+		const auto bytes = Binary(state, spv::OpShiftLeftLogical, u64, wide, ConstantU64(state, 2));
+		return Binary(state, spv::OpIAdd, u64, base, bytes);
+	};
+	const auto store_word = [&](uint32_t base, uint32_t index, uint32_t value) {
+		const auto pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpConvertUToPtr, u32_ptr, pointer,
+		                          element_address(base, index));
+		state.builder.AddFunction(spv::OpStore, pointer, value, spv::MemoryAccessAlignedMask, 4u);
+	};
+
+	const auto local = EmitLocalInvocationIndex(state);
+	const auto raw_verts = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup, u32,
+	                                ConstantU32(state, 0));
+	const auto raw_prims = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup, u32,
+	                                ConstantU32(state, 1));
+	// Keep the native emitter's output-bounds fix in the fallback as well.
+	const auto vertices = EmitUMin32(state, raw_verts, ConstantU32(state, mesh.max_vertices));
+	const auto no_verts = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), no_verts, vertices, ConstantU32(state, 0));
+	const auto clamped_prims =
+	    EmitUMin32(state, raw_prims, ConstantU32(state, mesh.max_primitives));
+	const auto primitives = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelect, u32, primitives, no_verts, ConstantU32(state, 0),
+	                          clamped_prims);
+	const auto max_vertex = EmitBinaryU32(state, spv::OpISub, ConstantU32(state, mesh.max_vertices),
+	                                      ConstantU32(state, 1u));
+
+	const auto is_lane_zero = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), is_lane_zero, local, ConstantU32(state, 0));
+	EmitIfCondition(state, is_lane_zero, [&] {
+		store_word(block_address, ConstantU32(state, WVertexCount), vertices);
+		store_word(block_address, ConstantU32(state, WPrimitiveCount), primitives);
+		store_word(block_address, ConstantU32(state, WMaxPrimitives),
+		           ConstantU32(state, layout.max_primitives));
+		store_word(block_address, ConstantU32(state, WCornerCount),
+		           ConstantU32(state, layout.corners));
+		store_word(block_address, ConstantU32(state, WVertexStride),
+		           ConstantU32(state, layout.vertex_words));
+		store_word(block_address, ConstantU32(state, WPrimitiveStride),
+		           ConstantU32(state, PrimitiveStride));
+		store_word(block_address, ConstantU32(state, WVertexBase),
+		           ConstantU32(state, layout.vertex_base));
+		store_word(block_address, ConstantU32(state, WPrimitiveBase),
+		           ConstantU32(state, layout.primitive_base));
+		store_word(block_address, ConstantU32(state, WBlockWords),
+		           ConstantU32(state, layout.block_words));
+		store_word(block_address, ConstantU32(state, WMaxVertices),
+		           ConstantU32(state, layout.max_vertices));
+	});
+
+	const auto below_vertices = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), below_vertices, local, vertices);
+	EmitIfCondition(state, below_vertices, [&] {
+		const auto record_word = Binary(state, spv::OpIMul, u32, local,
+		                                ConstantU32(state, layout.vertex_words));
+		const auto record_index = Binary(state, spv::OpIAdd, u32, record_word,
+		                                 ConstantU32(state, layout.vertex_base));
+		uint32_t word = 0;
+		for (const auto& output: state.outputs) {
+			if (output.kind != IR::StageOutputKind::Position &&
+			    output.kind != IR::StageOutputKind::Parameter) {
+				continue;
+			}
+			const auto value = MeshLoad(state, output.mesh_data_variable, spv::StorageClassPrivate,
+			                            vec4, ConstantU32(state, state.lane_half));
+			for (uint32_t component = 0; component < 4u; component++) {
+				const auto scalar = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeExtract, f32, scalar, value, component);
+				const auto bits = Unary(state, spv::OpBitcast, u32, scalar);
+				store_word(block_address, Binary(state, spv::OpIAdd, u32, record_index,
+				                                 ConstantU32(state, word + component)), bits);
+			}
+			word += 4u;
+		}
+	});
+
+	const auto below_primitives = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), below_primitives, local, primitives);
+	EmitIfCondition(state, below_primitives, [&] {
+		const auto packed = MeshLoad(state, state.mesh_primitive_data, spv::StorageClassPrivate, u32,
+		                             ConstantU32(state, state.lane_half));
+		const auto null_bit =
+		    EmitBinaryU32(state, spv::OpBitwiseAnd, packed, ConstantU32(state, 0x80000000u));
+		const auto null_culled = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), null_culled, null_bit,
+		                          ConstantU32(state, 0));
+		const auto record_index = Binary(
+		    state, spv::OpIAdd, u32,
+		    Binary(state, spv::OpIMul, u32, local, ConstantU32(state, PrimitiveStride)),
+		    ConstantU32(state, layout.primitive_base));
+		uint32_t any_oob = 0;
+		uint32_t indices[3] = {UnusedVertex, UnusedVertex, UnusedVertex};
+		const auto corner_count = std::min<uint32_t>(layout.corners, 3u);
+		for (uint32_t corner = 0; corner < corner_count; corner++) {
+			const auto raw_idx = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpBitFieldUExtract, u32, raw_idx, packed,
+			                          ConstantU32(state, corner * 10u), ConstantU32(state, 9));
+			const auto oob = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpUGreaterThanEqual, TypeBool(state), oob, raw_idx,
+			                          vertices);
+			if (any_oob == 0) {
+				any_oob = oob;
+			} else {
+				const auto merged = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpLogicalOr, TypeBool(state), merged, any_oob, oob);
+				any_oob = merged;
+			}
+			indices[corner] = EmitUMin32(state, raw_idx, max_vertex);
+		}
+		const auto culled = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLogicalOr, TypeBool(state), culled, null_culled, any_oob);
+		for (uint32_t corner = 0; corner < 3u; corner++) {
+			uint32_t index = UnusedVertex;
+			if (corner < layout.corners) {
+				const auto selected = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpSelect, u32, selected, culled,
+				                          ConstantU32(state, UnusedVertex), indices[corner]);
+				index = selected;
+			}
+			store_word(block_address, Binary(state, spv::OpIAdd, u32, record_index,
+			                                 ConstantU32(state, PrimitiveWord0 + corner)), index);
+		}
+		// Layer/clip/cull are not consumed by the readback VS yet: keep the
+		// approximation and record a neutral layer instead of dropping geometry.
+		store_word(block_address, Binary(state, spv::OpIAdd, u32, record_index,
+		                                 ConstantU32(state, PrimitiveLayer)),
+		           ConstantU32(state, 0));
+		const auto flags = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpSelect, u32, flags, culled,
+		                          ConstantU32(state, PrimitiveCulled), ConstantU32(state, 0));
+		store_word(block_address, Binary(state, spv::OpIAdd, u32, record_index,
+		                                 ConstantU32(state, PrimitiveFlags)), flags);
+	});
+}
+
 void EmitMeshEntryPoint(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
@@ -244,6 +469,13 @@ void EmitMeshEntryPoint(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
 	                          state.mesh_guest_func);
 	EmitBarrier(state);
+	if (state.profile.mesh_as_compute) {
+		EmitMeshComputeRecords(state);
+		state.lane_half = 0;
+		state.builder.AddFunction(spv::OpReturn);
+		state.builder.AddFunction(spv::OpFunctionEnd);
+		return;
+	}
 	const auto raw_verts = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
 	                                TypeU32(state), ConstantU32(state, 0));
 	const auto raw_prims = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
@@ -457,6 +689,281 @@ uint32_t MeshWorkgroupBytes(std::span<const uint32_t> spirv) {
 	}
 	return static_cast<uint32_t>(
 	    std::min<uint64_t>(total + aliased_max, std::numeric_limits<uint32_t>::max()));
+}
+
+std::vector<uint32_t> EmitMeshReadbackVertex(std::span<const IR::StageOutput> outputs, bool) {
+	using namespace Libs::Graphics::MeshFallback;
+	// Layer/clip/cull outputs are not yet consumed by the generated readback VS.
+	// Still emit position/parameter geometry instead of dropping the whole draw:
+	// missing the draw loses essential geometry, while ignoring these outputs
+	// only loses layer selection / clipping detail. Track this as an approximation.
+	struct Entry {
+		const IR::StageOutput* output;
+		uint32_t               word;
+		bool                   position;
+	};
+	std::vector<Entry> entries;
+	uint32_t           word = 0;
+	bool               has_position = false;
+	for (const auto& output: outputs) {
+		if (output.kind == IR::StageOutputKind::Position) {
+			entries.push_back({&output, word, true});
+			has_position = true;
+			word += 4u;
+		} else if (output.kind == IR::StageOutputKind::Parameter) {
+			entries.push_back({&output, word, false});
+			word += 4u;
+		}
+	}
+	if (!has_position) return {};
+
+	Builder b(0x00010300u);
+	b.RequireCapability(spv::CapabilityShader);
+	b.RequireCapability(spv::CapabilityInt64);
+	b.RequireCapability(spv::CapabilityPhysicalStorageBufferAddresses);
+	b.RequireExtension("SPV_KHR_physical_storage_buffer");
+	b.AddMemoryModel(spv::AddressingModelPhysicalStorageBuffer64, spv::MemoryModelGLSL450);
+
+	const auto u32   = b.Type(spv::OpTypeInt, 32u, 0u);
+	const auto i32   = b.Type(spv::OpTypeInt, 32u, 1u);
+	const auto u64   = b.Type(spv::OpTypeInt, 64u, 0u);
+	const auto f32   = b.Type(spv::OpTypeFloat, 32u);
+	const auto vec4  = b.Type(spv::OpTypeVector, f32, 4u);
+	const auto boolt = b.Type(spv::OpTypeBool);
+	const auto voidt = b.Type(spv::OpTypeVoid);
+	const auto fn    = b.Type(spv::OpTypeFunction, voidt);
+
+	const auto C = [&](uint32_t value) { return b.Constant(spv::OpConstant, u32, value); };
+	const auto C64 = [&](uint64_t value) {
+		return b.Constant(spv::OpConstant, u64, static_cast<uint32_t>(value),
+		                  static_cast<uint32_t>(value >> 32u));
+	};
+	const auto F = [&](float value) {
+		return b.Constant(spv::OpConstant, f32, std::bit_cast<uint32_t>(value));
+	};
+
+	const auto ptr_push_u32 = b.Type(spv::OpTypePointer, spv::StorageClassPushConstant, u32);
+	const auto ptr_in_i32   = b.Type(spv::OpTypePointer, spv::StorageClassInput, i32);
+	const auto ptr_u32      = b.Type(spv::OpTypePointer, spv::StorageClassPhysicalStorageBuffer, u32);
+	const auto ptr_f32      = b.Type(spv::OpTypePointer, spv::StorageClassPhysicalStorageBuffer, f32);
+	const auto ptr_out_vec4 = b.Type(spv::OpTypePointer, spv::StorageClassOutput, vec4);
+
+	// Second push range starts at RecordPushOffset; declare only the address dwords.
+	const auto push_array = b.DecoratedType(
+	    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 4u}}}, u32,
+	    C(RecordPushDwords));
+	const auto push_type = b.DecoratedType(
+	    spv::OpTypeStruct,
+	    {{spv::OpMemberDecorate, {0u, spv::DecorationOffset, 0u}},
+	     {spv::OpDecorate, {spv::DecorationBlock}}},
+	    push_array);
+	const auto push = b.DefineGlobalVariable(
+	    b.Type(spv::OpTypePointer, spv::StorageClassPushConstant, push_type),
+	    spv::StorageClassPushConstant);
+	b.AddName(push_type, "MeshRecordAddress");
+
+	std::vector<uint32_t> interfaces;
+	const auto vertex_index = b.DefineGlobalVariable(ptr_in_i32, spv::StorageClassInput);
+	b.AddName(vertex_index, "gl_VertexIndex");
+	b.AddAnnotation(spv::OpDecorate, vertex_index, spv::DecorationBuiltIn, spv::BuiltInVertexIndex);
+	interfaces.push_back(vertex_index);
+	const auto instance_index = b.DefineGlobalVariable(ptr_in_i32, spv::StorageClassInput);
+	b.AddName(instance_index, "gl_InstanceIndex");
+	b.AddAnnotation(spv::OpDecorate, instance_index, spv::DecorationBuiltIn, spv::BuiltInInstanceIndex);
+	interfaces.push_back(instance_index);
+
+	const auto per_vertex = b.DecoratedType(
+	    spv::OpTypeStruct,
+	    {{spv::OpMemberDecorate, {0u, spv::DecorationBuiltIn, spv::BuiltInPosition}},
+	     {spv::OpDecorate, {spv::DecorationBlock}}},
+	    vec4);
+	const auto per_vertex_out = b.DefineGlobalVariable(
+	    b.Type(spv::OpTypePointer, spv::StorageClassOutput, per_vertex), spv::StorageClassOutput);
+	b.AddName(per_vertex_out, "gl_PerVertex");
+	interfaces.push_back(per_vertex_out);
+
+	std::vector<uint32_t> parameter_vars;
+	for (const auto& entry: entries) {
+		if (entry.position) continue;
+		const auto var = b.DefineGlobalVariable(ptr_out_vec4, spv::StorageClassOutput);
+		b.AddName(var, entry.output->debug_name.c_str());
+		b.AddAnnotation(spv::OpDecorate, var, spv::DecorationLocation, entry.output->location);
+		interfaces.push_back(var);
+		parameter_vars.push_back(var);
+	}
+
+	const auto main = b.AllocateId();
+	b.AddFunction(spv::OpFunction, voidt, main, spv::FunctionControlMaskNone, fn);
+	const auto label = b.AllocateId();
+	b.AddFunction(spv::OpLabel, label);
+	const auto position_ptr = b.AllocateId();
+	b.AddFunction(spv::OpAccessChain, ptr_out_vec4, position_ptr, per_vertex_out, C(0));
+	b.AddEntryPoint(spv::ExecutionModelVertex, main, "main", interfaces);
+	b.RequireCapability(spv::CapabilitySignedZeroInfNanPreserve);
+	b.RequireExtension("SPV_KHR_float_controls");
+	b.AddExecutionMode(main, spv::ExecutionModeSignedZeroInfNanPreserve, 32u);
+
+	const auto load_push = [&](uint32_t member) {
+		const auto ptr = b.AllocateId();
+		b.AddFunction(spv::OpAccessChain, ptr_push_u32, ptr, push, C(0), C(member));
+		const auto value = b.AllocateId();
+		b.AddFunction(spv::OpLoad, u32, value, ptr);
+		return value;
+	};
+	const auto load_word = [&](uint32_t base, uint32_t index) {
+		const auto w = b.AllocateId();
+		b.AddFunction(spv::OpUConvert, u64, w, index);
+		const auto bytes = b.AllocateId();
+		b.AddFunction(spv::OpShiftLeftLogical, u64, bytes, w, C64(2));
+		const auto addr = b.AllocateId();
+		b.AddFunction(spv::OpIAdd, u64, addr, base, bytes);
+		const auto ptr = b.AllocateId();
+		b.AddFunction(spv::OpConvertUToPtr, ptr_u32, ptr, addr);
+		const auto value = b.AllocateId();
+		b.AddFunction(spv::OpLoad, u32, value, ptr, spv::MemoryAccessAlignedMask, 4u);
+		return value;
+	};
+	const auto load_float = [&](uint32_t base, uint32_t index) {
+		const auto w = b.AllocateId();
+		b.AddFunction(spv::OpUConvert, u64, w, index);
+		const auto bytes = b.AllocateId();
+		b.AddFunction(spv::OpShiftLeftLogical, u64, bytes, w, C64(2));
+		const auto addr = b.AllocateId();
+		b.AddFunction(spv::OpIAdd, u64, addr, base, bytes);
+		const auto ptr = b.AllocateId();
+		b.AddFunction(spv::OpConvertUToPtr, ptr_f32, ptr, addr);
+		const auto value = b.AllocateId();
+		b.AddFunction(spv::OpLoad, f32, value, ptr, spv::MemoryAccessAlignedMask, 4u);
+		return value;
+	};
+	const auto load_vec4 = [&](uint32_t base, uint32_t index) {
+		std::array<uint32_t, 4> parts {};
+		for (uint32_t i = 0; i < 4u; i++) {
+			const auto at = b.AllocateId();
+			b.AddFunction(spv::OpIAdd, u32, at, index, C(i));
+			parts[i] = load_float(base, at);
+		}
+		const auto value = b.AllocateId();
+		b.AddFunction(spv::OpCompositeConstruct, vec4, value, parts[0], parts[1], parts[2], parts[3]);
+		return value;
+	};
+
+	const auto u64_of = [&](uint32_t value) {
+		const auto out = b.AllocateId();
+		b.AddFunction(spv::OpUConvert, u64, out, value);
+		return out;
+	};
+	const auto add = [&](uint32_t type, uint32_t lhs, uint32_t rhs) {
+		const auto out = b.AllocateId();
+		b.AddFunction(spv::OpIAdd, type, out, lhs, rhs);
+		return out;
+	};
+	const auto mul = [&](uint32_t type, uint32_t lhs, uint32_t rhs) {
+		const auto out = b.AllocateId();
+		b.AddFunction(spv::OpIMul, type, out, lhs, rhs);
+		return out;
+	};
+	const auto u32_of_i32 = [&](uint32_t value) {
+		const auto out = b.AllocateId();
+		b.AddFunction(spv::OpBitcast, u32, out, value);
+		return out;
+	};
+	const auto umin = [&](uint32_t lhs, uint32_t rhs) {
+		const auto less = b.AllocateId();
+		b.AddFunction(spv::OpULessThan, boolt, less, lhs, rhs);
+		const auto out = b.AllocateId();
+		b.AddFunction(spv::OpSelect, u32, out, less, lhs, rhs);
+		return out;
+	};
+
+	const auto lo = load_push(0);
+	const auto hi = load_push(1);
+	const auto lo64 = u64_of(lo);
+	const auto hi64 = u64_of(hi);
+	const auto hi_shift = b.AllocateId();
+	b.AddFunction(spv::OpShiftLeftLogical, u64, hi_shift, hi64, C64(32));
+	const auto address = b.AllocateId();
+	b.AddFunction(spv::OpBitwiseOr, u64, address, lo64, hi_shift);
+
+	const auto iid = b.AllocateId();
+	b.AddFunction(spv::OpLoad, i32, iid, instance_index);
+	const auto vid = b.AllocateId();
+	b.AddFunction(spv::OpLoad, i32, vid, vertex_index);
+	const auto group = u32_of_i32(iid);
+	const auto vertex = u32_of_i32(vid);
+	const auto block_words = load_word(address, C(WBlockWords));
+	const auto group64 = u64_of(group);
+	const auto block_offset = mul(u64, group64, u64_of(block_words));
+	const auto block_bytes = b.AllocateId();
+	b.AddFunction(spv::OpShiftLeftLogical, u64, block_bytes, block_offset, C64(2));
+	const auto block = b.AllocateId();
+	b.AddFunction(spv::OpIAdd, u64, block, address, block_bytes);
+
+	const auto vertex_count = load_word(block, C(WVertexCount));
+	const auto primitive_count = load_word(block, C(WPrimitiveCount));
+	const auto max_primitives = load_word(block, C(WMaxPrimitives));
+	const auto corners = load_word(block, C(WCornerCount));
+	const auto vertex_stride = load_word(block, C(WVertexStride));
+	const auto vertex_base = load_word(block, C(WVertexBase));
+	const auto primitive_base = load_word(block, C(WPrimitiveBase));
+	const auto max_vertices = load_word(block, C(WMaxVertices));
+
+	const auto prim = b.AllocateId();
+	b.AddFunction(spv::OpUDiv, u32, prim, vertex, corners);
+	const auto corner = b.AllocateId();
+	b.AddFunction(spv::OpUMod, u32, corner, vertex, corners);
+	const auto max_prim = add(u32, max_primitives, C(0xFFFFFFFFu));
+	const auto safe_prim = umin(prim, max_prim);
+	const auto prim_index = add(u32, primitive_base, mul(u32, safe_prim, C(PrimitiveStride)));
+	const auto corner_index = add(u32, prim_index, corner);
+	const auto index = load_word(block, corner_index);
+	const auto max_vertex = add(u32, max_vertices, C(0xFFFFFFFFu));
+	const auto safe_vertex = umin(index, max_vertex);
+	const auto vertex_index_word = add(u32, vertex_base, mul(u32, safe_vertex, vertex_stride));
+
+	const auto inside_primitive = b.AllocateId();
+	b.AddFunction(spv::OpULessThan, boolt, inside_primitive, prim, primitive_count);
+	const auto inside_vertex = b.AllocateId();
+	b.AddFunction(spv::OpULessThan, boolt, inside_vertex, index, vertex_count);
+	const auto flags = load_word(block, add(u32, prim_index, C(PrimitiveFlags)));
+	const auto culled_bits = b.AllocateId();
+	b.AddFunction(spv::OpBitwiseAnd, u32, culled_bits, flags, C(PrimitiveCulled));
+	const auto culled = b.AllocateId();
+	b.AddFunction(spv::OpINotEqual, boolt, culled, culled_bits, C(0));
+	const auto not_culled = b.AllocateId();
+	b.AddFunction(spv::OpLogicalNot, boolt, not_culled, culled);
+	const auto inside_prim_and_vertex = b.AllocateId();
+	b.AddFunction(spv::OpLogicalAnd, boolt, inside_prim_and_vertex, inside_primitive, inside_vertex);
+	const auto valid = b.AllocateId();
+	b.AddFunction(spv::OpLogicalAnd, boolt, valid, inside_prim_and_vertex, not_culled);
+
+	const auto bool4 = b.Type(spv::OpTypeVector, boolt, 4u);
+	const auto valid4 = b.AllocateId();
+	b.AddFunction(spv::OpCompositeConstruct, bool4, valid4, valid, valid, valid, valid);
+	// NaN positions are not a portable discard (Vulkan leaves NaN clipping undefined).
+	// (2,2,2,1) is outside x/y clip in both [-w,w] and [0,w] modes; depth clamping
+	// only affects z, so an invalid vertex never rasterizes.
+	const auto discard4 =
+	    b.Constant(spv::OpConstantComposite, vec4, F(2.0f), F(2.0f), F(2.0f), F(1.0f));
+	const auto position = load_vec4(block, vertex_index_word);
+	const auto position_out = b.AllocateId();
+	b.AddFunction(spv::OpSelect, vec4, position_out, valid4, position, discard4);
+	b.AddFunction(spv::OpStore, position_ptr, position_out);
+
+	uint32_t parameter = 0;
+	for (const auto& entry: entries) {
+		if (entry.position) continue;
+		const auto param = load_vec4(block, add(u32, vertex_index_word, C(entry.word)));
+		const auto zero = b.Constant(spv::OpConstantComposite, vec4, F(0.0f), F(0.0f), F(0.0f), F(0.0f));
+		const auto selected = b.AllocateId();
+		b.AddFunction(spv::OpSelect, vec4, selected, valid4, param, zero);
+		b.AddFunction(spv::OpStore, parameter_vars[parameter], selected);
+		parameter++;
+	}
+
+	b.AddFunction(spv::OpReturn);
+	b.AddFunction(spv::OpFunctionEnd);
+	return b.Build();
 }
 
 }

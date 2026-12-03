@@ -44,7 +44,7 @@ static constexpr int SCE_AUDIO_OUT2_ERROR_INVALID_HANDLE = static_cast<int>(0x80
 static constexpr int SCE_AUDIO_OUT2_ERROR_QUEUE_FULL = static_cast<int>(0x80260507);
 
 static constexpr std::uint32_t AUDIO_OUT2_SAMPLE_RATE = 48000;
-// The grain a push carries, in samples per channel: a context's num_grains (Demon's Souls: 256, 5.33 ms).
+// The grain a push carries, in samples per channel: a context's num_grains (Game 6: 256, 5.33 ms).
 static constexpr std::uint32_t AUDIO_OUT2_DEFAULT_GRAIN = 256;
 static constexpr std::uint32_t AUDIO_OUT2_OUTPUT_CHANNELS = 2;
 static constexpr std::uint32_t AUDIO_OUT2_PORT_CHANNELS_MAX = 12;

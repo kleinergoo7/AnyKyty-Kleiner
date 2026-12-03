@@ -24,7 +24,7 @@ static constexpr std::int16_t VOLUME_MAX = 127;
 static constexpr std::uint64_t ATTRIBUTE_TRACE_FULL = 8;
 static constexpr std::uint64_t ATTRIBUTE_TRACE_EVERY = 2000;
 
-// Port attributes as Demon's Souls sets them every tick (APS5_TRACE_AUDIOOUT2): id 0 carries the
+// Port attributes as Game 6 sets them every tick (APS5_TRACE_AUDIOOUT2): id 0 carries the
 // grain's PCM as an 8-byte value holding the buffer pointer, id 1 one float gain per channel. Ids 5,
 // 8 and 9 (a u32, a u32 and a byte on object and voice ports) are not understood and ignored.
 static constexpr std::uint32_t ATTRIBUTE_DATA = 0;

@@ -6,7 +6,7 @@ test("names the input, the phase and the libraries with the failure", () => {
   const report = failureReport({
     message: "FAIL: Executable output would overwrite the input executable",
     phase: "Converting PRX modules",
-    input: "PPSA00000.zip \u00b7 app0/sce_module/libScePad.prx",
+    input: "GAME00000.zip \u00b7 app0/sce_module/libScePad.prx",
     target: "windows",
     release: { tag: "v1.4.4" },
     log: ["Inspecting archive", "FAIL: Executable output would overwrite the input executable"]

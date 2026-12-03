@@ -60,7 +60,7 @@ static void UnlockThroughEvents() {
     std::filesystem::create_directories("app0/sce_sys");
     std::FILE* param = std::fopen("app0/sce_sys/param.json", "wb");
     Require(param != nullptr, "param.json was not created");
-    std::fputs(R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})", param);
+    std::fputs(R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}}})", param);
     std::fclose(param);
     int udsContext = 0;
     int handle = 0;

@@ -263,19 +263,19 @@ test('successful imports use the destination from a recognized profile filename'
     const titleId = app.get('profile-title-id');
     const preview = app.get('preview-name');
     const binding = 'Cross = KEY:X\n';
-    await app.importFile('anyps5-input.PPSA00001.ini', binding);
-    assert.equal(titleId.value, 'PPSA00001');
-    assert.equal(preview.textContent, 'anyps5-input.PPSA00001.ini');
+    await app.importFile('anyps5-input.GAME00000.ini', binding);
+    assert.equal(titleId.value, 'GAME00000');
+    assert.equal(preview.textContent, 'anyps5-input.GAME00000.ini');
 
-    await app.importFile('anyps5-input.PPSA00002.ini', 'Cross = invalid\n');
-    assert.equal(titleId.value, 'PPSA00001');
-    await app.importFile('anyps5-input.PPSA00003.backup.ini', binding);
-    assert.equal(titleId.value, 'PPSA00001');
+    await app.importFile('anyps5-input.GAME00000.ini', 'Cross = invalid\n');
+    assert.equal(titleId.value, 'GAME00000');
+    await app.importFile('anyps5-input.GAME00000.backup.ini', binding);
+    assert.equal(titleId.value, 'GAME00000');
 
     app.get('mappings').querySelector('.add-binding').click();
-    await app.importFile('anyps5-input.PPSA00004.ini', binding);
+    await app.importFile('anyps5-input.GAME00000.ini', binding);
     assert.equal(app.dialogOpens(), 1);
-    assert.equal(titleId.value, 'PPSA00001');
+    assert.equal(titleId.value, 'GAME00000');
 
     app.setDialogDecision('discard');
     await app.importFile('anyps5-input.ini', binding);
@@ -474,8 +474,8 @@ test('settings can be added, validated, and removed without touching bindings', 
 test('settings preserve imported spellings and keep edits across locale changes', async t => {
     const app = await setup(t, 'localized-input-settings');
     const original = 'LeftStickDeadzone = -00\nMouseSensitivity = 1e0\nMouseStickTarget = RIGHT\nToggleActions = r2 ,cross, R2\n';
-    await app.importFile('anyps5-input.PPSA01234.ini', original);
-    assert.equal(app.get('profile-title-id').value, 'PPSA01234');
+    await app.importFile('anyps5-input.GAME00000.ini', original);
+    assert.equal(app.get('profile-title-id').value, 'GAME00000');
     assert.equal(inputSetting(app, 'MouseSensitivity').value, '1e0');
     assert.equal(inputSetting(app, 'MouseStickTarget').value, 'Right');
     assert.equal(app.get('preview').value, original);

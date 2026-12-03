@@ -51,7 +51,7 @@ std::vector<std::uint8_t> readBytes(const std::filesystem::path& path) {
 }
 
 std::string param(const std::string& title) {
-    return R"({"titleId": "PPSA00000", "defaultLanguage": "en-US", "localizedParameters": {"en-US": {"titleName": ")" + title + R"("}}})";
+    return R"({"titleId": "GAME00000", "defaultLanguage": "en-US", "localizedParameters": {"en-US": {"titleName": ")" + title + R"("}}})";
 }
 
 std::map<std::string, std::string> readEntry(const std::filesystem::path& path) {

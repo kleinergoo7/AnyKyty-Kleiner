@@ -101,50 +101,50 @@ void CheckNullBuffers(int runningAppId) {
 }
 
 void CheckKnownTitle(int runningAppId) {
-    constexpr std::string_view titleId = "PPSA00000";
+    constexpr std::string_view titleId = "GAME00000";
     Require(runningAppId >= 0);
-    Require(sceSystemServiceGetAppId("PPSA00000") == runningAppId);
-    Require(sceSystemServiceGetAppId("PPSA00000") == runningAppId);
-    const char* const otherTitles[] = {"PPSA00001", "PPSA00010", "ppsa00000", "CUSA00000"};
+    Require(sceSystemServiceGetAppId("GAME00000") == runningAppId);
+    Require(sceSystemServiceGetAppId("GAME00000") == runningAppId);
+    const char* const otherTitles[] = {"GAME00000", "GAME00000", "GAME00000", "GAME00000"};
     for (const char* other : otherTitles) {
         Require(GetAppIdThrows(other));
         Require(sceLncUtilIsAppLaunched(other, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     }
-    const char* const malformedTitles[] = {"PPSA0000", "PPSA000000", "PPSA00000 ", " PPSA00000", ""};
+    const char* const malformedTitles[] = {"GAME00000", "GAME00000", "GAME00000 ", " GAME00000", ""};
     for (const char* malformed : malformedTitles) {
         Require(GetAppIdRejects(malformed));
         Require(IsAppLaunchedRejects(malformed));
     }
-    CheckRunningTitleLookups("PPSA00000", runningAppId);
+    CheckRunningTitleLookups("GAME00000", runningAppId);
 
     GuardedBuffer buffer;
     Require(sceSystemServiceGetAppTitleId(runningAppId, buffer.bytes) == 0);
-    Require(std::memcmp(buffer.bytes, "PPSA00000", titleId.size() + 1) == 0);
+    Require(std::memcmp(buffer.bytes, "GAME00000", titleId.size() + 1) == 0);
     Require(buffer.GuardIntact());
     Require(sceSystemServiceGetAppId(buffer.bytes) == runningAppId);
     Require(sceLncUtilGetAppId(buffer.bytes) == runningAppId);
 
     GuardedBuffer lncBuffer;
     Require(sceLncUtilGetAppTitleId(runningAppId, lncBuffer.bytes) == 0);
-    Require(std::memcmp(lncBuffer.bytes, "PPSA00000", titleId.size() + 1) == 0);
+    Require(std::memcmp(lncBuffer.bytes, "GAME00000", titleId.size() + 1) == 0);
     Require(lncBuffer.GuardIntact());
 
     GuardedBuffer mainBuffer;
     Require(sceSystemServiceGetMainAppTitleId(mainBuffer.bytes) == 0);
-    Require(std::memcmp(mainBuffer.bytes, "PPSA00000", titleId.size() + 1) == 0);
+    Require(std::memcmp(mainBuffer.bytes, "GAME00000", titleId.size() + 1) == 0);
     Require(mainBuffer.GuardIntact());
 
     GuardedBuffer dirty;
     std::memset(dirty.bytes, 'x', 10);
     Require(sceSystemServiceGetAppTitleId(runningAppId, dirty.bytes) == 0);
-    Require(std::strcmp(dirty.bytes, "PPSA00000") == 0 && dirty.GuardIntact());
+    Require(std::strcmp(dirty.bytes, "GAME00000") == 0 && dirty.GuardIntact());
     auto* const inaccessible = reinterpret_cast<char*>(0x10);
     Require(Throws([&] { static_cast<void>(sceSystemServiceGetAppTitleId(runningAppId, inaccessible)); }));
     Require(Throws([&] { static_cast<void>(sceLncUtilGetAppTitleId(runningAppId, inaccessible)); }));
     Require(sceSystemServiceGetAppTitleId(runningAppId, dirty.bytes) == 0);
-    Require(std::strcmp(dirty.bytes, "PPSA00000") == 0 && dirty.GuardIntact());
+    Require(std::strcmp(dirty.bytes, "GAME00000") == 0 && dirty.GuardIntact());
     Require(sceSystemServiceGetMainAppTitleId(dirty.bytes) == 0);
-    Require(std::strcmp(dirty.bytes, "PPSA00000") == 0 && dirty.GuardIntact());
+    Require(std::strcmp(dirty.bytes, "GAME00000") == 0 && dirty.GuardIntact());
     Require(Throws([&] { static_cast<void>(sceSystemServiceGetMainAppTitleId(inaccessible)); }));
 
     CheckOtherApplications(runningAppId);
@@ -152,10 +152,10 @@ void CheckKnownTitle(int runningAppId) {
 }
 
 void CheckLongTitle(int runningAppId) {
-    Require(GetAppIdRejects("PPSA000000"));
-    Require(IsAppLaunchedRejects("PPSA000000"));
-    Require(GetAppIdThrows("PPSA00000"));
-    Require(GetAppIdRejects("PPSA0000000"));
+    Require(GetAppIdRejects("GAME00000"));
+    Require(IsAppLaunchedRejects("GAME00000"));
+    Require(GetAppIdThrows("GAME00000"));
+    Require(GetAppIdRejects("GAME00000"));
     GuardedBuffer buffer;
     Require(GetAppTitleIdThrows(runningAppId, buffer));
     Require(LncGetAppTitleIdThrows(static_cast<std::uint32_t>(runningAppId), buffer));
@@ -164,7 +164,7 @@ void CheckLongTitle(int runningAppId) {
 }
 
 void CheckMissingMetadata(int runningAppId) {
-    Require(GetAppIdThrows("PPSA00000"));
+    Require(GetAppIdThrows("GAME00000"));
     Require(GetAppIdRejects(nullptr));
     Require(IsAppLaunchedRejects(nullptr));
     GuardedBuffer buffer;

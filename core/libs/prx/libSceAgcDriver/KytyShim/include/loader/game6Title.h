@@ -4,12 +4,12 @@
 
 #include <string>
 
-namespace Loader::DemonsSoulsTitle {
+namespace Loader::Game6Title {
 inline bool IsSupportedGame() {
 	static const bool supported = [] {
 		std::string title;
 		return SystemContentParamSfoGetString("TITLE_ID", &title) &&
-		       (title == "PPSA01340" || title == "PPSA01341" || title == "PPSA01342");
+		       (title == "GAME00000" || title == "GAME00000" || title == "GAME00000");
 	}();
 	return supported;
 }

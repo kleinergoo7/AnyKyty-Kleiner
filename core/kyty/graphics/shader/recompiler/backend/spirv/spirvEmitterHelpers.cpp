@@ -95,13 +95,46 @@ DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& fla
 	return {subid, ConstantBool(state, true)};
 }
 
-uint32_t EmitSubgroupLocalInvocationId(EmitterState& state) {
+uint32_t EmitHostSubgroupInvocationId(EmitterState& state) {
 	if (state.subgroup_local_invocation_id_variable == 0) {
 		EXIT("SubgroupLocalInvocationId was not declared before SPIR-V function emission\n");
 	}
 	const auto value = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value,
 	                          state.subgroup_local_invocation_id_variable);
+	return value;
+}
+
+uint32_t EmitHostSubgroupLane(EmitterState& state, uint32_t guest_lane) {
+	if (!state.profile.guest_wave32) {
+		return guest_lane;
+	}
+	const auto host = EmitHostSubgroupInvocationId(state);
+	const auto base = EmitBinaryU32(state, spv::OpBitwiseAnd, host, ConstantU32(state, ~31u));
+	const auto lane = EmitBinaryU32(state, spv::OpBitwiseAnd, guest_lane, ConstantU32(state, 31));
+	return EmitBinaryU32(state, spv::OpBitwiseOr, base, lane);
+}
+
+uint32_t EmitGuestWaveBallot(EmitterState& state, uint32_t ballot) {
+	if (!state.profile.guest_wave32) {
+		return ballot;
+	}
+	const auto host  = EmitHostSubgroupInvocationId(state);
+	const auto index = EmitBinaryU32(state, spv::OpShiftRightLogical, host, ConstantU32(state, 5));
+	const auto word  = EmitBinaryU32(state, spv::OpBitwiseAnd, index, ConstantU32(state, 3));
+	const auto mask  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpVectorExtractDynamic, TypeU32(state), mask, ballot, word);
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), result, mask,
+	                          ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0));
+	return result;
+}
+
+uint32_t EmitSubgroupLocalInvocationId(EmitterState& state) {
+	const auto value = EmitHostSubgroupInvocationId(state);
+	if (state.profile.guest_wave32) {
+		return EmitBinaryU32(state, spv::OpBitwiseAnd, value, ConstantU32(state, 31));
+	}
 	return state.lane_half == 0 ? value : EmitAddU32(state, value, ConstantU32(state, 32));
 }
 
@@ -182,7 +215,7 @@ uint32_t EmitSubgroupLaneActiveBool(EmitterState& state, uint32_t lane) {
 	const auto active_ballot = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4), active_ballot,
 	                          ConstantU32(state, spv::ScopeSubgroup), ConstantBool(state, true));
-	return EmitBallotLaneActiveBool(state, active_ballot, lane);
+	return EmitBallotLaneActiveBool(state, EmitGuestWaveBallot(state, active_ballot), lane);
 }
 uint32_t EmitBallotLaneActiveBool(EmitterState& state, uint32_t active_ballot, uint32_t lane) {
 	const auto low = state.builder.AllocateId();

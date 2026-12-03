@@ -270,7 +270,7 @@ and `KYTY76_LDS_SYNC` settings before inspection and replay. Strict replay contr
 
 Each invocation uses `--strict --no-synthesize --repeat 1`. Capture inspection rejects truncated or obsolete captures before GPU replay. Each arm warms its own application cache; the resulting seed is copied into a fresh cache directory for every measured trial. Zero warmups starts every trial with an empty application cache. Trials alternate baseline/candidate and candidate/baseline order. Capture and runtime hashes are checked before and after execution. Original logs, process receipts, host reports, cache contents and every attempt remain in the bundle. Commands have a timeout and per-stream log byte bound; their owned Windows job or POSIX process group is terminated on completion, timeout or interruption.
 
-For a pair of Kyty runtimes, add a shared `"kyty_title_id": "PPSA01234"` to stage that title ID as
+For a pair of Kyty runtimes, add a shared `"kyty_title_id": "GAME00000"` to stage that title ID as
 `app0/sce_sys/param.json` in each replay directory. This mode enables the Kyty shader store and copies only
 the preceding warmup's `_PipelineCache/<titleId>.shaders` from the same arm. The recipe and the initial seed
 hash remain in the bundle. A seeded run qualifies only when Kyty reports a positive module load. The report

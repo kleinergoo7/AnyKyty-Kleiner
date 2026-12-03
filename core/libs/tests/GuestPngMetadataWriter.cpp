@@ -131,7 +131,7 @@ int main() {
     const auto oldTitle = Text("iTXt", "Title", "old");
     const auto oldComment = Text("iTXt", "Comment", "old comment");
     const auto other = Text("iTXt", "Game Title", "keep");
-    const auto similar = Text("iTXt", "Title ID", "PPSA00000");
+    const auto similar = Text("iTXt", "Title ID", "GAME00000");
     const auto plain = Text("tEXt", "Title", "unchanged");
     const auto custom = Chunk("vpAg", {2, 3, 5, 7});
     const auto original = WithChunks(png, {oldComment, oldTitle, similar, other, plain, custom, oldTitle});

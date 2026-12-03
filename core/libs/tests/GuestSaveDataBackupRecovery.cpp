@@ -506,7 +506,7 @@ int main(int argc, char** argv) {
         const auto root = std::filesystem::temp_directory_path() / ("anyps5-backup-recovery-" + std::to_string(random()) + "-" + std::to_string(random()));
         Require(std::filesystem::create_directory(root));
         std::filesystem::current_path(root);
-        Write("sce_sys/param.json", "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Recovery fixture\"}}}");
+        Write("sce_sys/param.json", "{\"titleId\":\"GAME00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Recovery fixture\"}}}");
         const std::string operation = argv[1];
         int result = 0;
         if (operation == "replacement") InterruptedReplacement(executable);

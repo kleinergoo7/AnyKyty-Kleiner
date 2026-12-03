@@ -258,13 +258,13 @@ int main() {
 #endif
     SetLanguage(nullptr);
 
-    Require(ImeKeyboardType::IsPs4TitleId("CUSA00000"));
+    Require(ImeKeyboardType::IsPs4TitleId("GAME00000"));
     Require(ImeKeyboardType::IsPs4TitleId("CUSA"));
-    Require(!ImeKeyboardType::IsPs4TitleId("PPSA00000"));
+    Require(!ImeKeyboardType::IsPs4TitleId("GAME00000"));
     Require(!ImeKeyboardType::IsPs4TitleId(""));
     Require(!ImeKeyboardType::IsPs4TitleId("CUS"));
-    Require(!ImeKeyboardType::IsPs4TitleId("cusa00000"));
-    Require(!ImeKeyboardType::IsPs4TitleId("XCUSA0000"));
+    Require(!ImeKeyboardType::IsPs4TitleId("GAME00000"));
+    Require(!ImeKeyboardType::IsPs4TitleId("XGAME00000"));
     Require(!ImeKeyboardType::IsPs4TitleId("HOMEBREW1"));
 
     RequireImeKeyboardTypeMapping();

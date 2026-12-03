@@ -72,7 +72,7 @@ void WritePs4ParamSfo(const std::filesystem::path& directory) {
     file.write(reinterpret_cast<const char*>(entries), sizeof(entries));
     file << std::string("TITLE\0TITLE_ID\0\0\0\0\0\0", 20)
          << std::string("Example\0", 8)
-         << "CUSA00000"
+         << "GAME00000"
          << std::string("\0\0\0", 3);
     Require(file.good(), "the PS4 param.sfo must be written completely");
 }

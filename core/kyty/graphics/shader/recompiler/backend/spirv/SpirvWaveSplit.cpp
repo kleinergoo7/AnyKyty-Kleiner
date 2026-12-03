@@ -1523,7 +1523,7 @@ private:
 		};
 		const auto job = m_jobs.find(index);
 		switch (inst.op) {
-			case spv::OpGroupNonUniformElect: Emit(spv::OpIEqual, {inst.type, inst.result, m_wave_lane, Const(0)}); break;
+			case spv::OpGroupNonUniformElect: Emit(spv::OpIEqual, {inst.type, inst.result, m_lane, Const(0)}); break;
 			case spv::OpGroupNonUniformBallot: {
 				const auto [lo, hi] = BallotWords(Word(inst, 1));
 				Emit(spv::OpCompositeConstruct, {inst.type, inst.result, lo, hi, Const(0), Const(0)});

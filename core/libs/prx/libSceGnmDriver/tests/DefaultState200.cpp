@@ -92,7 +92,7 @@ void WriteParamSfo(const std::filesystem::path& directory, std::int32_t attribut
     };
     std::vector<std::uint8_t> number(4);
     std::memcpy(number.data(), &attribute, 4);
-    const std::vector<Entry> entries{text("TITLE", "Example"), text("TITLE_ID", "CUSA00000"), {"ATTRIBUTE", 0x0404, number}};
+    const std::vector<Entry> entries{text("TITLE", "Example"), text("TITLE_ID", "GAME00000"), {"ATTRIBUTE", 0x0404, number}};
     std::vector<std::uint8_t> keys;
     std::vector<std::uint8_t> data;
     std::vector<std::uint8_t> bytes(20 + entries.size() * 16);

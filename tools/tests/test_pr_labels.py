@@ -21,7 +21,7 @@ SUMMARY = {
     "top_phases_ms_per_frame": {"Driver.Packet": 12.0, "Driver.Present": 2.0},
     "trace_dropped": False, "trace": "aps5-trace-abc123-7.json.gz",
 }
-TEMPLATE = ("- [ ] Unblocks: <!-- title ID and Game bring-up discussion, e.g. PPSA01325 #3232, or none -->\n"
+TEMPLATE = ("- [ ] Unblocks: <!-- title ID and Game bring-up discussion, e.g. GAME00000 #3232, or none -->\n"
             "- [ ] Depends on: none\n")
 
 
@@ -92,7 +92,7 @@ class LabelPlanJsonTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
     def test_plan_rows_match_the_text_plan(self):
-        body = "Unblocks: PPSA01325"
+        body = "Unblocks: GAME00000"
         records = [
             {"number": 11, "title": "fix(core): x", "body": "", "labels": [{"name": n} for n in ("perf numbers missing", "unblocks title", "perf", "bug")], "state": "open"},
             {"number": 12, "title": "perf(core): x", "body": body, "labels": [], "state": "open"},
@@ -156,17 +156,17 @@ class TitleIdTests(unittest.TestCase):
     def test_forms(self):
         cases = [
             (TEMPLATE, set()),
-            ("- [x] Unblocks: PPSA01325 #3232\n", {"PPSA01325"}),
-            ("- [ ] Unblocks: **PPSA01325 #3232, CUSA12345 #1**", {"PPSA01325", "CUSA12345"}),
-            ("- [ ] Unblocks: none\nSeen on PPSA01325.\n", set()),
-            ("- [x] Unblocks: none by itself; foundation for PPSA27836 in #6570\n", set()),
-            ("- [x] Unblocks: None (PPSA03912 #5146 is already in game; this is a speedup)\n", set()),
-            ("- [x] Unblocks: PPSA01325 #3232 (none of the others)\n", {"PPSA01325"}),
-            ("- [ ] Unblocks:\n  - PPSA01325 #3232\n  - PPSA00001\n- [ ] Depends on: none\n", {"PPSA01325", "PPSA00001"}),
-            ("- [ ] Unblocks:\n- [ ] Depends on: PPSA01325\n", set()),
-            ("- [ ] Unblocks: <!-- PPSA01325 -->\n", set()),
-            ("- [x] Unblocks: PPSA01325_00 #3232\n", {"PPSA01325"}),
-            ("- [x] Unblocks: PPSA013250, XPPSA01325\n", set()),
+            ("- [x] Unblocks: GAME00000 #3232\n", {"GAME00000"}),
+            ("- [ ] Unblocks: **GAME00000 #3232, GAME00000 #1**", {"GAME00000", "GAME00000"}),
+            ("- [ ] Unblocks: none\nSeen on GAME00000.\n", set()),
+            ("- [x] Unblocks: none by itself; foundation for GAME00000 in #6570\n", set()),
+            ("- [x] Unblocks: None (GAME00000 #5146 is already in game; this is a speedup)\n", set()),
+            ("- [x] Unblocks: GAME00000 #3232 (none of the others)\n", {"GAME00000"}),
+            ("- [ ] Unblocks:\n  - GAME00000 #3232\n  - GAME00000\n- [ ] Depends on: none\n", {"GAME00000", "GAME00000"}),
+            ("- [ ] Unblocks:\n- [ ] Depends on: GAME00000\n", set()),
+            ("- [ ] Unblocks: <!-- GAME00000 -->\n", set()),
+            ("- [x] Unblocks: GAME00000_00 #3232\n", {"GAME00000"}),
+            ("- [x] Unblocks: GAME00000, XGAME00000\n", set()),
             ("", set()),
         ]
         for body, expected in cases:
@@ -174,36 +174,36 @@ class TitleIdTests(unittest.TestCase):
                 self.assertEqual(pr_labels.title_ids(body), expected)
 
     def test_checklist_unblocks_wins_over_an_earlier_prose_line(self):
-        body = "### Tested\nUnblocks: none in this change.\n### Checklist\n- [x] Unblocks: PPSA01325 #3232\n"
-        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
+        body = "### Tested\nUnblocks: none in this change.\n### Checklist\n- [x] Unblocks: GAME00000 #3232\n"
+        self.assertEqual(pr_labels.title_ids(body), {"GAME00000"})
 
     def test_examples_in_fenced_blocks_cannot_add_or_hide_unblocks(self):
         cases = [
-            ("```markdown\n- [x] Unblocks: PPSA01325 #3232\n```\n- [x] Unblocks: none\n", set()),
-            ("~~~text\n- [x] Unblocks: none\n~~~\n- [x] Unblocks: PPSA01325 #3232\n", {"PPSA01325"}),
-            ("  ````text\r\n```\r\nUnblocks: PPSA00001\r\n~~~~\r\n  `````\r\nUnblocks: PPSA01325",
-             {"PPSA01325"}),
-            ("~~~text\n~~~ not a closer\nUnblocks: PPSA00001\n~~~  \t\nUnblocks: PPSA01325", {"PPSA01325"}),
-            ("~~~text\nUnblocks: PPSA01325 #3232", set()),
-            ("- [x] Unblocks: none\n```text\nUnblocks: PPSA01325\n```\n", set()),
+            ("```markdown\n- [x] Unblocks: GAME00000 #3232\n```\n- [x] Unblocks: none\n", set()),
+            ("~~~text\n- [x] Unblocks: none\n~~~\n- [x] Unblocks: GAME00000 #3232\n", {"GAME00000"}),
+            ("  ````text\r\n```\r\nUnblocks: GAME00000\r\n~~~~\r\n  `````\r\nUnblocks: GAME00000",
+             {"GAME00000"}),
+            ("~~~text\n~~~ not a closer\nUnblocks: GAME00000\n~~~  \t\nUnblocks: GAME00000", {"GAME00000"}),
+            ("~~~text\nUnblocks: GAME00000 #3232", set()),
+            ("- [x] Unblocks: none\n```text\nUnblocks: GAME00000\n```\n", set()),
         ]
         for body, expected in cases:
             with self.subTest(body=body):
                 self.assertEqual(pr_labels.title_ids(body), expected)
 
     def test_fenced_example_does_not_join_checklist_bullets_across_it(self):
-        body = "- [x] Unblocks: PPSA01325\n```\n- PPSA00001\n```\n- PPSA00002\n"
-        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
+        body = "- [x] Unblocks: GAME00000\n```\n- GAME00000\n```\n- GAME00000\n"
+        self.assertEqual(pr_labels.title_ids(body), {"GAME00000"})
 
     def test_commented_and_escaped_fences_do_not_hide_prose(self):
-        body = "<!--\n```markdown\n-->\n\\```markdown\nUnblocks: PPSA01325"
-        self.assertEqual(pr_labels.title_ids(body), {"PPSA01325"})
+        body = "<!--\n```markdown\n-->\n\\```markdown\nUnblocks: GAME00000"
+        self.assertEqual(pr_labels.title_ids(body), {"GAME00000"})
 
     def test_checklist_continuation_bullets_are_read(self):
         cases = [
-            ("- [x] Unblocks: titles below\n  - PPSA01325 #3232\n- [x] Depends on: none\n", {"PPSA01325"}),
-            ("- [x] Unblocks: PPSA01325 #3232\n  - PPSA04609 #4000\n- [x] GPUs tested: n/a\n", {"PPSA01325", "PPSA04609"}),
-            ("Unblocks: none in this change.\n### Checklist\n- [x] Unblocks:\n  - PPSA01325 #3232\n", {"PPSA01325"}),
+            ("- [x] Unblocks: titles below\n  - GAME00000 #3232\n- [x] Depends on: none\n", {"GAME00000"}),
+            ("- [x] Unblocks: GAME00000 #3232\n  - GAME00000 #4000\n- [x] GPUs tested: n/a\n", {"GAME00000", "GAME00000"}),
+            ("Unblocks: none in this change.\n### Checklist\n- [x] Unblocks:\n  - GAME00000 #3232\n", {"GAME00000"}),
         ]
         for body, expected in cases:
             with self.subTest(body=body):
@@ -230,7 +230,7 @@ class NumbersTests(unittest.TestCase):
             ("os", "other OS"),
             ("resolution", "2560x1440"),
             ("cpu", "other CPU"),
-            ("title_id", "PPSA00001"),
+            ("title_id", "GAME00000"),
             ("window", {"spec": "frames 601:4", "first_present": 601, "ms": 80.0}),
             ("env", {"APS5_TRACE_FRAMES": "601:4"}),
         )
@@ -246,7 +246,7 @@ class NumbersTests(unittest.TestCase):
     def test_matching_context_from_distinct_commits_still_counts(self):
         first = json.loads(summary("a"))
         second = json.loads(summary("b"))
-        first["title_id"] = second["title_id"] = "PPSA00001"
+        first["title_id"] = second["title_id"] = "GAME00000"
         first["cpu"] = second["cpu"] = "CPU"
         body = json.dumps(first) + "\n" + json.dumps(second)
         self.assertTrue(pr_labels.has_numbers(body))
@@ -313,7 +313,7 @@ class LabelTests(unittest.TestCase):
         self.assertEqual(pr_labels.labels_for(pr("perf: x", TEMPLATE)), ({"perf", "perf numbers missing"}, set()))
         both = TEMPLATE + summary("a") + "\n" + summary("b")
         self.assertEqual(pr_labels.labels_for(pr("perf: x", both, ["perf", "perf numbers missing"])), (set(), {"perf numbers missing"}))
-        self.assertEqual(pr_labels.labels_for(pr("fix: x", "Unblocks: PPSA01325", ["perf", "other"])), ({"unblocks title"}, {"perf"}))
+        self.assertEqual(pr_labels.labels_for(pr("fix: x", "Unblocks: GAME00000", ["perf", "other"])), ({"unblocks title"}, {"perf"}))
         self.assertEqual(pr_labels.labels_for(pr("fix: x", "Unblocks: none", ["unblocks title", "other"])), (set(), {"unblocks title"}))
 
 

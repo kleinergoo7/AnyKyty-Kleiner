@@ -1,7 +1,7 @@
 #pragma once
 // Emulation of the AMD SSE4a bit-field instructions EXTRQ and INSERTQ on a thread CONTEXT.
 //
-// The PS5's Zen 2 CPU has SSE4a and titles use it (Demon's Souls packs bytes with vpinsrb + insertq),
+// The PS5's Zen 2 CPU has SSE4a and titles use it (Game 6 packs bytes with vpinsrb + insertq),
 // but Intel hosts raise STATUS_ILLEGAL_INSTRUCTION. The crash reporter's vectored handler decodes the
 // faulting bytes with this header, performs the operation on the CONTEXT's XMM registers and resumes.
 // Kept header-only and free of process state so a host test can drive it with crafted CONTEXTs.

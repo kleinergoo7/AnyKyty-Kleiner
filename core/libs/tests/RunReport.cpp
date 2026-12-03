@@ -148,7 +148,7 @@ RunReport::Report SampleReport() {
     report.build.commit = "40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01";
     report.build.release = "v0.1.3";
     report.build.modified = false;
-    report.game.titleId = "PPSA12345";
+    report.game.titleId = "GAME00000";
     report.game.contentVersion = "01.002.000";
     report.game.name = "Example \"Game\"";
     report.os = "linux";
@@ -162,7 +162,7 @@ void SerializeTests() {
     const auto text = RunReport::Serialize(SampleReport());
     Require(text.size() < RunReport::MaxBytes && text.back() == '\n', "the serialized report is the wrong size");
     for (const char* part : {"{\n  \"format\": \"anyps5-report\",\n  \"version\": 1,\n  \"generated\": \"2026-10-29T12:00:00Z\",\n  \"anyps5\": {\n    \"commit\": \"40f2a9c3d1b7e5864a0c9d2e7f13b5a8c6d49e01\",\n    \"release\": \"v0.1.3\",\n    \"modified\": false\n  },\n",
-                             "  \"game\": {\n    \"titleId\": \"PPSA12345\",\n    \"contentId\": null,\n    \"contentVersion\": \"01.002.000\",\n    \"name\": \"Example \\\"Game\\\"\"\n  },\n",
+                             "  \"game\": {\n    \"titleId\": \"GAME00000\",\n    \"contentId\": null,\n    \"contentVersion\": \"01.002.000\",\n    \"name\": \"Example \\\"Game\\\"\"\n  },\n",
                              "  \"system\": {\n    \"os\": \"linux\",\n    \"osVersion\": null,\n    \"cpu\": null,\n    \"ramGiB\": null,\n    \"gpu\": null\n  },\n",
                              "  \"run\": {\n    \"id\": \"0123456789abcdef0123456789abcdef\",\n    \"seconds\": 12.500,\n    \"exit\": \"clean\",\n    \"exitCode\": 0,\n    \"stage\": \"unknown\",\n    \"milestones\": {},\n    \"framesPresented\": 0,\n    \"averageFps\": null,\n    \"fpsWindowSeconds\": null,\n    \"frameMs\": null,\n    \"recovered\": false,\n    \"incomplete\": false\n  },\n",
                              "  \"coverage\": {\n    \"milestones\": false,\n    \"missing\": false,\n    \"shaders\": false,\n    \"unsupported\": false,\n    \"imageFormats\": false,\n    \"descriptors\": false\n  },\n",
@@ -335,7 +335,7 @@ void CanaryTests() {
     auto settings = SettingsFor(executable.path, user.path, IdA);
     settings.game = [] {
         RunReport::GameInfo game;
-        game.titleId = "PPSA12345";
+        game.titleId = "GAME00000";
         game.contentVersion = "01.002.000";
         game.name = "Game of " + std::string(std::getenv("USER") != nullptr && std::string(std::getenv("USER")).size() >= 3u ? std::getenv("USER") : "canaryuser") + " at 10.1.2.3";
         return game;
@@ -344,11 +344,11 @@ void CanaryTests() {
     Require(collector.Start(), "the collector did not start");
     collector.Finish(RunReport::Exit::Clean, {}, 0);
     const auto text = Read(collector.ReportPath());
-    Require(Contains(text, "\"name\": null") && !Contains(text, "10.1.2.3") && Contains(text, "\"titleId\": \"PPSA12345\""), "a name with a host identifier was copied: " + text);
+    Require(Contains(text, "\"name\": null") && !Contains(text, "10.1.2.3") && Contains(text, "\"titleId\": \"GAME00000\""), "a name with a host identifier was copied: " + text);
     auto invalid = SettingsFor(executable.path, user.path, IdB);
     invalid.game = [] {
         RunReport::GameInfo game;
-        game.titleId = "ppsa1";
+        game.titleId = "GAME00000";
         game.contentVersion = "01.002 000";
         return game;
     };
@@ -373,7 +373,7 @@ void FinishWhileProviderBlockedTest() {
     settings.game = [&metadata] {
         std::lock_guard guard(metadata);
         RunReport::GameInfo game;
-        game.titleId = "PPSA12345";
+        game.titleId = "GAME00000";
         return game;
     };
     RunReport::Collector collector(std::move(settings));
@@ -396,14 +396,14 @@ void CleanFinishReadsGameOnceTest() {
     settings.game = [&calls] {
         ++calls;
         RunReport::GameInfo game;
-        game.titleId = "PPSA12345";
+        game.titleId = "GAME00000";
         game.name = "Example Game";
         return game;
     };
     RunReport::Collector collector(std::move(settings));
     Require(collector.Start(), "the collector did not start");
     collector.Finish(RunReport::Exit::Clean, {}, 0);
-    Require(calls == 1 && Contains(Read(collector.ReportPath()), "\"titleId\": \"PPSA12345\""), "a clean finish did not read the game once");
+    Require(calls == 1 && Contains(Read(collector.ReportPath()), "\"titleId\": \"GAME00000\""), "a clean finish did not read the game once");
 }
 
 void ParentLinkTest() {
@@ -456,7 +456,7 @@ void PrivacySweepTest() {
     auto settings = SettingsFor(executable.path, user.path, IdA);
     settings.game = [] {
         RunReport::GameInfo game;
-        game.titleId = "PPSA12345";
+        game.titleId = "GAME00000";
         game.contentVersion = "01.002.000";
         game.name = "Save of canaryuser9";
         return game;
@@ -485,7 +485,7 @@ void PrivacySweepEverythingTest() {
     auto settings = Covered(executable.path, user.path, IdA);
     settings.game = [] {
         RunReport::GameInfo game;
-        game.titleId = "PPSA12345";
+        game.titleId = "GAME00000";
         game.contentVersion = "canaryuser9";
         game.name = "Game canary-host-9";
         return game;
@@ -946,10 +946,10 @@ void MetadataHostTokenTest() {
     auto report = SampleReport();
     report.game.contentVersion = "ab";
     report.build.release = "vcanaryrel";
-    report.game.titleId = "PPSA12345";
+    report.game.titleId = "GAME00000";
     const auto text = RunReport::Serialize(report, host);
     Require(Contains(text, "\"contentVersion\": null") && Contains(text, "\"release\": null"), "a version or release that names the host was kept: " + text);
-    Require(Contains(text, "\"titleId\": \"PPSA12345\""), "a harmless title id was dropped");
+    Require(Contains(text, "\"titleId\": \"GAME00000\""), "a harmless title id was dropped");
     report.build.commit = "abc1234";
     Require(Contains(RunReport::Serialize(report, host), "\"commit\": null"), "a commit that is not 40 hex digits was kept");
 }
@@ -966,14 +966,14 @@ void EarlyIdentityTest() {
     auto settings = SettingsFor(executable.path, user.path, IdA);
     settings.game = [] {
         RunReport::GameInfo game;
-        game.titleId = "PPSA12345";
+        game.titleId = "GAME00000";
         game.name = "Example Game";
         return game;
     };
     RunReport::Collector collector(std::move(settings));
     Require(collector.Start(), "the collector did not start");
     collector.Finish(RunReport::Exit::Abort, {RunReport::Kind::Assert, RunReport::Reason::Crash, std::nullopt}, std::nullopt);
-    Require(Contains(Read(collector.ReportPath()), "\"titleId\": \"PPSA12345\"") && Contains(Read(collector.ReportPath()), "\"name\": \"Example Game\""), "a run that failed early was reported without its game");
+    Require(Contains(Read(collector.ReportPath()), "\"titleId\": \"GAME00000\"") && Contains(Read(collector.ReportPath()), "\"name\": \"Example Game\""), "a run that failed early was reported without its game");
 }
 
 void ComponentProvenanceTest() {

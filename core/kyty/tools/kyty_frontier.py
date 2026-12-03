@@ -20,7 +20,7 @@ SYSTEM_LIBRARIES = (
 SYSTEM_EXTRA = {"__dso_handle"}
 HEADER_PACKAGE = {
     "kernel/memory.h": "K5",
-    "loader/demonsSoulsPageFree.h": "K5",
+    "loader/game6PageFree.h": "K5",
     "kernel/eventQueue.h": "K9",
     "kernel/pthread.h": "K9",
     "kernel/guestPause.h": "K9",
@@ -28,7 +28,7 @@ HEADER_PACKAGE = {
     "loader/systemContent.h": "K9",
     "loader/timer.h": "K9",
     "loader/guestOodle.h": "K9",
-    "loader/demonsSoulsTitle.h": "K9",
+    "loader/game6Title.h": "K9",
     "libs/agc.h": "K8",
     "libs/errno.h": "K9",
     "libs/hmd2.h": "K4",
@@ -41,7 +41,7 @@ HEADER_PACKAGE = {
 }
 PACKAGE_BY_PATH = (
     ("kernel/memory", "K5"),
-    ("loader/demonsSoulsPageFree", "K5"),
+    ("loader/game6PageFree", "K5"),
     ("kernel/eventQueue", "K9"),
     ("kernel/pthread", "K9"),
     ("kernel/guestPause", "K9"),

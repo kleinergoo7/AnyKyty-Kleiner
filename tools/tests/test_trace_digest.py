@@ -1423,10 +1423,10 @@ class IntervalDigestTests(unittest.TestCase):
 
     def test_machine_and_title_identity_fields_are_retained_and_compared(self):
         metadata = {"cpu": "CPU A", "cpu_threads": 16, "memory_mib": 32768,
-                    "title_id": "PPSA00001", "title": "Title One", "content_version": "01.000.000"}
+                    "title_id": "GAME00000", "title": "Title One", "content_version": "01.000.000"}
         first = interval_line(0.0, 30.0, 20.0, 5.0, **metadata)
         for key, value in (("cpu", "CPU B"), ("cpu_threads", 32), ("memory_mib", 65536),
-                           ("title_id", "PPSA00002"), ("title", "Title Two"), ("content_version", "02.000.000")):
+                           ("title_id", "GAME00000"), ("title", "Title Two"), ("content_version", "02.000.000")):
             with self.subTest(key=key):
                 changed = dict(first, **{key: value})
                 result = trace_digest.digest_intervals([first, first, changed, changed, first])
@@ -1437,7 +1437,7 @@ class IntervalDigestTests(unittest.TestCase):
     def test_optional_identity_appearance_disappearance_and_return(self):
         absent = interval_line(0.0, 30.0, 20.0, 5.0)
         for key, value in (("cpu", "CPU A"), ("cpu_threads", 0), ("memory_mib", 0),
-                           ("title_id", "PPSA00001"), ("title", "Title One"), ("content_version", "")):
+                           ("title_id", "GAME00000"), ("title", "Title One"), ("content_version", "")):
             with self.subTest(key=key, value=value):
                 present = dict(absent, **{key: value})
                 result = trace_digest.digest_intervals([absent, present, present, absent, present])
@@ -1449,7 +1449,7 @@ class IntervalDigestTests(unittest.TestCase):
     def test_stable_or_absent_optional_identity_does_not_report_changes(self):
         absent = interval_line(0.0, 30.0, 20.0, 5.0)
         metadata = {"cpu": "CPU A", "cpu_threads": 0, "memory_mib": 0,
-                    "title_id": "PPSA00001", "title": "Title One", "content_version": ""}
+                    "title_id": "GAME00000", "title": "Title One", "content_version": ""}
         for line in (absent, dict(absent, **metadata)):
             with self.subTest(line=line):
                 result = trace_digest.digest_intervals([line, line])
@@ -1465,7 +1465,7 @@ class IntervalDigestTests(unittest.TestCase):
 
     def test_cli_retains_machine_and_title_identity_and_reports_changes(self):
         metadata = {"cpu": "CPU A", "cpu_threads": 16, "memory_mib": 32768,
-                    "title_id": "PPSA00001", "title": "Title One", "content_version": "01.000.000"}
+                    "title_id": "GAME00000", "title": "Title One", "content_version": "01.000.000"}
         first = interval_line(0.0, 30.0, 20.0, 5.0, **metadata)
         second = interval_line(30.0, 60.0, 40.0, 10.0, **dict(metadata, content_version="02.000.000"))
         self.path.write_text("\n".join(json.dumps(line) for line in (first, second)) + "\n", encoding="utf-8")

@@ -154,13 +154,13 @@ static void OtherTitle() {
     std::filesystem::create_directories("app0/sce_sys");
     std::FILE* param = std::fopen("app0/sce_sys/param.json", "wb");
     Require(param != nullptr, "param.json was not created");
-    std::fputs("{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}", param);
+    std::fputs("{\"titleId\":\"GAME00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}", param);
     std::fclose(param);
     std::filesystem::create_directories(std::filesystem::path("_sd") / "OTHER_A");
     for (const bool second : {false, true}) {
         Require(SearchTitle(nullptr, second) == 1, "a search without a title id must find the running title's save");
-        Require(SearchTitle("PPSA00000", second) == 1, "a search for the running title must find its save");
-        Require(SearchTitle("PPSA17221", second) == 0, "a search for another title must find none of the running title's saves");
+        Require(SearchTitle("GAME00000", second) == 1, "a search for the running title must find its save");
+        Require(SearchTitle("GAME00000", second) == 0, "a search for another title must find none of the running title's saves");
     }
 }
 

@@ -30,7 +30,9 @@
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/drawTemplates.h"
+#include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/meshDrawSplit.h"
+#include "graphics/shader/meshFallback.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
@@ -2283,6 +2285,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
                                          const DrawIndexBufferSource& index_source) {
 	auto&      ucfg                     = buffer.GetUserConfig();
 	const bool primitive_restart_enable = state.primitive_restart_enable;
+	bool       mesh_breadcrumb_recorded = false;
 	if (CopyDepthToColor(buffer, draw, emit, state)) {
 		return;
 	}
@@ -2291,6 +2294,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const auto  failures  = profiling ? Common::FrameProfile::FailureSerial() : 0;
 	const bool  mesh_active   = state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh;
 	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
+	const bool  mesh_as_compute =
+	    mesh_active && !m_context.GetGraphics().mesh_shader_enabled;
 	const auto& mesh          = state.vertex_info[0].mesh;
 	const auto& limits        = m_context.GetGraphics().mesh_shader_properties;
 	uint32_t    mesh_groups   = 0;
@@ -2316,8 +2321,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			return;
 		}
 		mesh_groups        = (primitives - 1u) / mesh.primitives_per_group + 1u;
-		if (mesh_groups > limits.maxMeshWorkGroupCount[0] ||
-		    mesh_groups > limits.maxMeshWorkGroupTotalCount) {
+		const auto max_group_x = mesh_as_compute
+		    ? m_context.GetGraphics().physical_device_properties.limits.maxComputeWorkGroupCount[0]
+		    : limits.maxMeshWorkGroupCount[0];
+		if (mesh_as_compute) {
+			// Dispatch is (mesh_groups, 1, 1), so only the X workgroup-count limit
+			// applies; maxComputeWorkGroupCount[1] is the unrelated Y limit.
+			if (mesh_groups > max_group_x) {
+				EXIT("mesh draw exceeds host compute workgroup limit: %u (max %u)\n",
+				     mesh_groups, max_group_x);
+			}
+		} else if (mesh_groups > max_group_x || mesh_groups > limits.maxMeshWorkGroupTotalCount) {
 			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
 			     draw.instance_count);
 		}
@@ -2340,7 +2354,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		render_layers = 1u;
 	}
 	const uint32_t max_mesh_layers   = limits.maxMeshOutputLayers;
-	bool           split_mesh_layers = mesh_exports_layer && render_layers > max_mesh_layers;
+	// The readback VS ignores layer/clip/cull outputs; native layer windows only
+	// apply to the real mesh pipeline.
+	bool           split_mesh_layers =
+	    !mesh_as_compute && mesh_exports_layer && render_layers > max_mesh_layers;
 	if (split_mesh_layers) {
 		EXIT_IF(max_mesh_layers == 0u);
 		const auto& mesh_program = state.vertex_info[0].stage.module->info;
@@ -2687,6 +2704,139 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				}
 			}
 		}
+	} else if (mesh_as_compute) {
+		using namespace Libs::Graphics::MeshFallback;
+		static std::atomic_bool warned_once {false};
+		const auto& mesh_outputs = state.vertex_info[0].stage.module->info.info.outputs;
+		// Layer/clip/cull are not consumed by the readback VS yet, but dropping the
+		// entire draw removes essential geometry. Render position/parameters and log
+		// the approximation once instead.
+		const bool has_unconsumed_outputs = std::ranges::any_of(mesh_outputs, [](const auto& output) {
+			return output.kind == ShaderRecompiler::IR::StageOutputKind::ClipDistance ||
+			       output.kind == ShaderRecompiler::IR::StageOutputKind::CullDistance ||
+			       output.kind == ShaderRecompiler::IR::StageOutputKind::Layer;
+		});
+		static std::atomic_bool warned_unconsumed {false};
+		if (has_unconsumed_outputs && !warned_unconsumed.exchange(true, std::memory_order_relaxed)) {
+			Log::WriteToConsoleAndLog(
+			    "mesh-as-compute: layer/clip/cull outputs ignored by readback; geometry kept\n");
+		}
+		uint32_t position_and_params = 0;
+		for (const auto& output: mesh_outputs) {
+			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Position ||
+			    output.kind == ShaderRecompiler::IR::StageOutputKind::Parameter) {
+				position_and_params++;
+			}
+		}
+		const auto layout = MakeLayout(position_and_params, mesh.max_vertices,
+		                               mesh.max_primitives, mesh.output_primitive_size);
+		const bool ready = !mesh_task && draw.instance_count == 1u &&
+		                   pipeline.mesh_compute_pipeline != nullptr && pipeline.pipeline != nullptr &&
+		                   mesh_groups != 0u && layout.block_words != 0u;
+		if (!ready) {
+			if (!warned_once.exchange(true, std::memory_order_relaxed)) {
+				Log::WriteToConsoleAndLog(
+				    "mesh-as-compute: draw skipped (unsupported outputs, task/instancing, or no "
+				    "readback pipeline).\n");
+			}
+		} else {
+			pipeline.last_use = PipelineCache::UseClock();
+			const uint64_t bytes = uint64_t {mesh_groups} * layout.block_words * sizeof(uint32_t);
+			uint64_t mesh_layout_hash = 0;
+			if (GpuBreadcrumbs::Enabled()) {
+				const uint32_t layout_words[] {layout.vertex_words, layout.max_vertices,
+				                               layout.max_primitives, layout.corners,
+				                               layout.vertex_base, layout.primitive_base,
+				                               layout.block_words};
+				mesh_layout_hash = XXH3_64bits(layout_words, sizeof(layout_words));
+			}
+			auto&          stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+			auto [mapped, offset] = stream.Map(bytes, 256, true);
+			if (mapped == nullptr) {
+				Log::WriteToConsoleAndLog("mesh-as-compute: record buffer allocation failed\n");
+			} else {
+				stream.Commit();
+				const auto address = stream.BufferDeviceAddress() + offset;
+				std::array<uint32_t, 2> record {static_cast<uint32_t>(address),
+				                                static_cast<uint32_t>(address >> 32u)};
+				std::array<uint32_t, PushData::MeshDrawDwordCount> mesh_data {
+				    draw.index_count, static_cast<uint32_t>(emit.vertex_offset),
+				    index_source.guest_element_size, static_cast<uint32_t>(mesh_indices),
+				    static_cast<uint32_t>(mesh_indices >> 32u), 0u};
+				buffer.EndRendering();
+				CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline, stages);
+				vk_buffer.pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
+				                        PushData::MeshDrawDwordCount * sizeof(uint32_t),
+				                        mesh_data.data());
+				vk_buffer.pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eCompute,
+				                        RecordPushOffset, RecordPushSize, record.data());
+				vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute,
+				                       pipeline.mesh_compute_pipeline);
+				m_context.NoteFirstGuestCommand(false);
+				vk_buffer.dispatch(mesh_groups, 1u, 1u);
+				if (GpuBreadcrumbs::Enabled()) {
+					GpuBreadcrumbs::Entry entry {};
+					entry.kind        = GpuBreadcrumbs::Kind::Dispatch;
+					entry.tag         = "MeshDispatch";
+					entry.tick        = m_context.GetCommandScheduler().CurrentTick();
+					entry.submission  = GpuBreadcrumbs::LastSubmissionId();
+					entry.flags       = GpuBreadcrumbs::Flag::Mesh |
+					                    GpuBreadcrumbs::Flag::MeshAsCompute |
+					                    GpuBreadcrumbs::Flag::ComputePipeline |
+					                    GpuBreadcrumbs::Flag::MeshCompute;
+					entry.shader[0]   = state.vertex_info[0].stage.module->info.shader_hash;
+					entry.shader[1]   = mesh_layout_hash;
+					entry.dim[0]      = mesh_groups;
+					entry.dim[1]      = 1u;
+					entry.dim[2]      = 1u;
+					entry.instances   = draw.instance_count;
+					entry.vertices    = layout.max_vertices;
+					entry.indices     = draw.indexed ? draw.index_count : 0u;
+					entry.record_bytes = bytes;
+					GpuBreadcrumbs::Record(entry);
+				}
+				vk::MemoryBarrier barrier {};
+				barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+				barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+				vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+				                          vk::PipelineStageFlagBits::eVertexShader,
+				                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
+				buffer.BeginRendering(rendering);
+				vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+				vk_buffer.pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eVertex,
+				                        RecordPushOffset, RecordPushSize, record.data());
+				vk_buffer.draw(layout.max_primitives * layout.corners, mesh_groups, 0u, 0u);
+				if (GpuBreadcrumbs::Enabled()) {
+					GpuBreadcrumbs::Entry entry {};
+					entry.kind         = GpuBreadcrumbs::Kind::Draw;
+					entry.tag          = "MeshReadback";
+					entry.tick         = m_context.GetCommandScheduler().CurrentTick();
+					entry.submission   = GpuBreadcrumbs::LastSubmissionId();
+					entry.flags        = GpuBreadcrumbs::Flag::Mesh |
+					                     GpuBreadcrumbs::Flag::MeshAsCompute |
+					                     GpuBreadcrumbs::Flag::Readback;
+					entry.shader[0]    = state.vertex_info[0].stage.module->info.shader_hash;
+					entry.shader[1]    = mesh_layout_hash;
+					entry.dim[0]       = layout.max_primitives * layout.corners;
+					entry.dim[1]       = mesh_groups;
+					entry.dim[2]       = 1u;
+					entry.instances    = mesh_groups;
+					entry.vertices     = layout.max_primitives * layout.corners;
+					entry.record_bytes = bytes;
+					GpuBreadcrumbs::Record(entry);
+				}
+				mesh_breadcrumb_recorded = true;
+				static std::atomic_bool logged_readback {false};
+				if (!logged_readback.exchange(true, std::memory_order_relaxed)) {
+					Log::WriteToConsoleAndLog(fmt::format(
+					    "mesh-as-compute: first readback draw groups={} max_primitives={} corners={} "
+					    "vertices={} bytes={}\n",
+					    mesh_groups, layout.max_primitives, layout.corners,
+					    layout.max_primitives * layout.corners, bytes));
+				}
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+			}
+		}
 	} else {
 		buffer.BeginRendering(rendering);
 		pipeline.last_use = PipelineCache::UseClock();
@@ -2723,6 +2873,41 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+
+	if (!mesh_breadcrumb_recorded && GpuBreadcrumbs::Enabled()) {
+		GpuBreadcrumbs::Entry entry {};
+		entry.kind       = GpuBreadcrumbs::Kind::Draw;
+		entry.tag        = mesh_active ? "DrawMesh" : draw.indexed ? "DrawIndexed" : "Draw";
+		entry.tick       = m_context.GetCommandScheduler().CurrentTick();
+		entry.submission = GpuBreadcrumbs::LastSubmissionId();
+		entry.flags      = draw.indexed ? GpuBreadcrumbs::Flag::Indexed : 0u;
+		entry.flags |= state.indirect_draw ? GpuBreadcrumbs::Flag::Indirect : 0u;
+		entry.flags |= mesh_active ? GpuBreadcrumbs::Flag::Mesh : 0u;
+		entry.flags |= mesh_task ? GpuBreadcrumbs::Flag::MeshTask : 0u;
+		entry.flags |= mesh_as_compute ? GpuBreadcrumbs::Flag::MeshAsCompute : 0u;
+		entry.flags |= split_mesh_layers ? GpuBreadcrumbs::Flag::LayerSplit : 0u;
+		entry.flags |= state.ps_active ? GpuBreadcrumbs::Flag::PixelShader : 0u;
+		entry.flags |= pipeline.mesh_compute_pipeline != nullptr ? GpuBreadcrumbs::Flag::MeshCompute : 0u;
+		entry.flags |= pipeline.uses_push_descriptors ? GpuBreadcrumbs::Flag::PushDescriptors : 0u;
+		entry.flags |= pipeline.uses_image_heap ? GpuBreadcrumbs::Flag::ImageHeap : 0u;
+		if (state.vertex_info[0].stage.module != nullptr) {
+			entry.shader[0] = state.vertex_info[0].stage.module->info.shader_hash;
+		}
+		if (state.ps_active && state.ps_input_info.stage.module != nullptr) {
+			entry.shader[1] = state.ps_input_info.stage.module->info.shader_hash;
+		}
+		if (state.vertex_info[1].stage.module != nullptr) {
+			entry.shader[2] = state.vertex_info[1].stage.module->info.shader_hash;
+		}
+		entry.dim[0]     = draw.index_count;
+		entry.dim[1]     = mesh_groups;
+		entry.dim[2]     = 1u;
+		entry.instances  = draw.instance_count;
+		entry.vertices   = draw.indexed ? 0u : draw.index_count;
+		entry.indices    = draw.indexed ? draw.index_count : 0u;
+		GpuBreadcrumbs::Record(entry);
+	}
+
 	const auto thin_refuse = [](bool condition, Thin::Refusal refusal) {
 		return condition ? Thin::Bit(refusal) : Thin::RefusalMask {0};
 	};

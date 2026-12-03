@@ -39,8 +39,8 @@ class ManifestFloatModesTest(unittest.TestCase):
         return path
 
     def test_counts_per_stage(self):
-        result = kyty_manifest_float_modes.count(self.write("CUSA00001_01.000.000.kpm", MANIFEST))
-        self.assertEqual(result["title"], "CUSA00001_01.000.000")
+        result = kyty_manifest_float_modes.count(self.write("GAME00000_01.000.000.kpm", MANIFEST))
+        self.assertEqual(result["title"], "GAME00000_01.000.000")
         self.assertEqual(result["pipelines"], 4)
         self.assertEqual(result["pipelines_recorded"], 3)
         stages = result["stages"]
@@ -60,8 +60,8 @@ class ManifestFloatModesTest(unittest.TestCase):
         self.assertEqual(result["compute"], {"modules": 2, "float_mode": 1, "values": {"c0": 1, "f0": 1}})
 
     def test_shared_manifest_title(self):
-        path = self.write("CUSA00001_01.000.000.shared.kpm", MANIFEST)
-        self.assertEqual(kyty_manifest_float_modes.count(path)["title"], "CUSA00001_01.000.000")
+        path = self.write("GAME00000_01.000.000.shared.kpm", MANIFEST)
+        self.assertEqual(kyty_manifest_float_modes.count(path)["title"], "GAME00000_01.000.000")
 
     def test_folder_and_json(self):
         self.write("A_1.kpm", MANIFEST)

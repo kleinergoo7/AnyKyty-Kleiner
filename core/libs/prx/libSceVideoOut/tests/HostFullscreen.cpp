@@ -274,7 +274,7 @@ class OwnedDirectory {
 public:
     OwnedDirectory() : directory(OwnDirectory()), previous(std::filesystem::current_path()) {
         std::filesystem::create_directories(directory / "app0" / "sce_sys");
-        std::ofstream(directory / "app0" / "sce_sys" / "param.json") << R"({"titleId":"PPSA00000","localizedParameters":{"defaultLanguage":"en-US","en-US":{"titleName":"Fullscreen Test"}}})";
+        std::ofstream(directory / "app0" / "sce_sys" / "param.json") << R"({"titleId":"GAME00000","localizedParameters":{"defaultLanguage":"en-US","en-US":{"titleName":"Fullscreen Test"}}})";
         std::filesystem::current_path(directory);
     }
     ~OwnedDirectory() {

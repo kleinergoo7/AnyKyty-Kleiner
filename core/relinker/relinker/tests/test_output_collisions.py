@@ -57,7 +57,7 @@ def metadata_case(case, windows):
     icon = metadata / "icon0.png"
     param = metadata / "param.json"
     icon.write_bytes(png(1, 1))
-    param.write_text(json.dumps({"titleId": "PPSA00000", "defaultLanguage": "en-US",
+    param.write_text(json.dumps({"titleId": "GAME00000", "defaultLanguage": "en-US",
                                 "localizedParameters": {"en-US": {"titleName": "Sample Title"}}}), encoding="utf-8")
     for path in outputs.values():
         path.write_bytes(b"previous output")

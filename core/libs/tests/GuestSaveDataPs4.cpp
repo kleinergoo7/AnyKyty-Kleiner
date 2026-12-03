@@ -42,7 +42,7 @@ void Check(bool condition, const std::string& what) {
 
 void TestTransferringMountPs4() {
     SceSaveDataTitleId title{};
-    std::strcpy(title.data, "CUSA00001");
+    std::strcpy(title.data, "GAME00000");
     SceSaveDataDirName dir{};
     std::strcpy(dir.data, "kept");
     SaveDataTransferringMount mount{};

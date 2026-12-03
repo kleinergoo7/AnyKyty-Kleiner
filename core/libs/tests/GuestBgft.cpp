@@ -55,7 +55,7 @@ int main() {
     Fill(text28Allowed, 0x7ff);
 
     RawParams valid;
-    valid.SetPointer(0x8, "UP0001-CUSA00000_00-AAAAAAAAAAAAAAAA");
+    valid.SetPointer(0x8, "UP0001-GAME00000_00-AAAAAAAAAAAAAAAA");
     std::int32_t taskId = 0x5a5a5a5a;
     std::byte progressBytes[88];
     std::memset(progressBytes, 0x5a, sizeof(progressBytes));
@@ -242,7 +242,7 @@ int main() {
     Require(taskId == 0x5a5a5a5a);
 
     RawParams uncheckedStrings;
-    uncheckedStrings.SetPointer(0x8, "UP0001-CUSA00000_00-AAAAAAAAAAAAAAAA");
+    uncheckedStrings.SetPointer(0x8, "UP0001-GAME00000_00-AAAAAAAAAAAAAAAA");
     uncheckedStrings.SetPointer(0x30, reinterpret_cast<const char*>(0x10));
     uncheckedStrings.SetPointer(0x40, reinterpret_cast<const char*>(0x10));
     uncheckedStrings.SetPointer(0x48, reinterpret_cast<const char*>(0x10));

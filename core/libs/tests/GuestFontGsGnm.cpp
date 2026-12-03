@@ -702,7 +702,7 @@ void WriteParamSfo(const std::filesystem::path& directory, std::uint32_t attribu
     Put(sfo, 20, entries, sizeof(entries));
     std::memcpy(sfo + 68, "ATTRIBUTE\0TITLE\0TITLE_ID", 25);
     Put32(sfo, 96, attribute);
-    std::memcpy(sfo + 100, "T\0CUSA00000", 11);
+    std::memcpy(sfo + 100, "T\0GAME00000", 11);
     std::ofstream file(metadata / "param.sfo", std::ios::binary);
     file.write(reinterpret_cast<const char*>(sfo), sizeof(sfo));
     Require(static_cast<bool>(file));

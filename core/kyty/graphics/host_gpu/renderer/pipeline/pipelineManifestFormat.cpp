@@ -46,9 +46,9 @@ static_assert(sizeof(ShaderComputeInputInfo) == 104, "name the new field");
 static_assert(sizeof(PipelineRenderingState) == 44, "name the new field");
 static_assert(sizeof(PipelineVertexInputState) == 322, "name the new field");
 #if defined(ANYPS5_KYTY)
-static_assert(sizeof(PipelineStaticParameters) == 130, "name the new field");
+static_assert(sizeof(PipelineStaticParameters) == 134, "name the new field");
 #else
-static_assert(sizeof(PipelineStaticParameters) == 126, "name the new field");
+static_assert(sizeof(PipelineStaticParameters) == 130, "name the new field");
 #endif
 
 std::string_view TrimPrefix(std::string_view name, std::string_view prefix) {
@@ -831,10 +831,10 @@ std::string PipelineText(const ManifestPipeline&      pipeline,
 	    pipeline.key.vertex_input;
 #if defined(ANYPS5_KYTY)
 	[[maybe_unused]] const auto& [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-	                              s16, s17, s18, s19, s20, s21, s22] = pipeline.key.static_params;
+	                              s16, s17, s18, s19, s20, s21, s22, s23] = pipeline.key.static_params;
 #else
 	[[maybe_unused]] const auto& [s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15,
-	                              s16, s17, s18, s19, s20, s21] = pipeline.key.static_params;
+	                              s16, s17, s18, s19, s20, s21, s22] = pipeline.key.static_params;
 #endif
 	std::string text                                  = "P";
 	TextWriter  w(text);

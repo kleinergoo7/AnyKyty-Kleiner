@@ -37,8 +37,8 @@ class ManifestVariantsTest(unittest.TestCase):
 
     def test_counts_groups_by_stage_and_code(self):
         result = kyty_manifest_variants.count(
-            self.write("CUSA00001_01.000.000.kpm", MANIFEST))
-        self.assertEqual(result["title"], "CUSA00001_01.000.000")
+            self.write("GAME00000_01.000.000.kpm", MANIFEST))
+        self.assertEqual(result["title"], "GAME00000_01.000.000")
         self.assertEqual(result["modules"], 6)
         self.assertEqual(result["pipelines"], 1)
         self.assertEqual(list(result["stages"]), ["vs", "mesh", "ps", "cs"])
@@ -107,8 +107,8 @@ M b ps code=1 in=3 emap=4
         self.assertTrue(all(row["programs"] == 1 for row in result["stages"].values()))
 
     def test_shared_title(self):
-        path = self.write("CUSA00001_01.000.000.shared.kpm", MANIFEST)
-        self.assertEqual(kyty_manifest_variants.count(path)["title"], "CUSA00001_01.000.000")
+        path = self.write("GAME00000_01.000.000.shared.kpm", MANIFEST)
+        self.assertEqual(kyty_manifest_variants.count(path)["title"], "GAME00000_01.000.000")
 
     def test_missing_file(self):
         with self.assertRaisesRegex(ValueError, "regular file"):
@@ -142,7 +142,7 @@ M b ps code=1 in=3 emap=4
         self.assertIn("kyty_manifest_variants:", error.getvalue())
 
     def test_cli_subprocess_text_output(self):
-        path = self.write("CUSA00001_01.000.000.kpm", MANIFEST)
+        path = self.write("GAME00000_01.000.000.kpm", MANIFEST)
         completed = subprocess.run(
             [sys.executable, str(Path(kyty_manifest_variants.__file__)), str(path)],
             check=False,
@@ -150,7 +150,7 @@ M b ps code=1 in=3 emap=4
             text=True,
         )
         self.assertEqual(completed.returncode, 0)
-        self.assertIn("CUSA00001_01.000.000: 6 modules, 1 pipelines", completed.stdout)
+        self.assertIn("GAME00000_01.000.000: 6 modules, 1 pipelines", completed.stdout)
         self.assertIn("vs: 2 programs, 3 modules, max=2", completed.stdout)
         self.assertNotIn("000000000001", completed.stdout)
 

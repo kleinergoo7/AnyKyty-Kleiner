@@ -37,8 +37,8 @@ int main() {
     setprogname_nid_postfix("/app0/game.elf");
     Require(std::strcmp(getprogname_nid_postfix(), "game.elf") == 0);
     Require(std::strcmp(_getprogname_nid_postfix(), "game.elf") == 0);
-    setprogname_nid_postfix("doom");
-    Require(std::strcmp(getprogname_nid_postfix(), "doom") == 0);
+    setprogname_nid_postfix("Game 6");
+    Require(std::strcmp(getprogname_nid_postfix(), "Game 6") == 0);
     setprogname_nid_postfix("");
     Require(std::strcmp(getprogname_nid_postfix(), "") == 0);
     setprogname_nid_postfix("/");

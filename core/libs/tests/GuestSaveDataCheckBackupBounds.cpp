@@ -74,13 +74,13 @@ void TestPreInitializationBounds() {
     Require(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotInitialized);
     Require(sceSaveDataRestoreBackupData(&restore) == SaveDataErrorNotInitialized);
 
-    const SceSaveDataTitleId foreignTitle = MakeTitleId("CUSA99999");
+    const SceSaveDataTitleId foreignTitle = MakeTitleId("GAME00000");
     check.title_id = &foreignTitle;
     restore.title_id = &foreignTitle;
     Require(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotInitialized);
     Require(sceSaveDataRestoreBackupData(&restore) == SaveDataErrorNotInitialized);
 
-    const SceSaveDataTitleId foreignTitlePpsa = MakeTitleId("PPSA99999");
+    const SceSaveDataTitleId foreignTitlePpsa = MakeTitleId("GAME00000");
     check.title_id = &foreignTitlePpsa;
     restore.title_id = &foreignTitlePpsa;
     Require(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotInitialized);
@@ -150,21 +150,21 @@ void TestParameterValidationAndErrorPrecedence() {
     check.dir_name = &validDir;
     restore.dir_name = &validDir;
 
-    const SceSaveDataTitleId foreignTitle = MakeTitleId("CUSA99999");
+    const SceSaveDataTitleId foreignTitle = MakeTitleId("GAME00000");
     check.title_id = &foreignTitle;
     restore.title_id = &foreignTitle;
     Require(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotFound);
     Require(ParamMatches(param, untouched));
     Require(sceSaveDataRestoreBackupData(&restore) == SaveDataErrorNotFound);
 
-    const SceSaveDataTitleId foreignTitlePpsa = MakeTitleId("PPSA99999");
+    const SceSaveDataTitleId foreignTitlePpsa = MakeTitleId("GAME00000");
     check.title_id = &foreignTitlePpsa;
     restore.title_id = &foreignTitlePpsa;
     Require(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotFound);
     Require(ParamMatches(param, untouched));
     Require(sceSaveDataRestoreBackupData(&restore) == SaveDataErrorNotFound);
 
-    const SceSaveDataTitleId localTitlePpsa = MakeTitleId("PPSA00000");
+    const SceSaveDataTitleId localTitlePpsa = MakeTitleId("GAME00000");
     check.title_id = &localTitlePpsa;
     restore.title_id = &localTitlePpsa;
     Require(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotFound);
@@ -267,7 +267,7 @@ void TestBackupCheckLifecycleAndParamRetrieval() {
     Require(std::strcmp(retrievedParam.detail, detailText) == 0);
     Require(retrievedParam.user_param == userParamVal);
 
-    const SceSaveDataTitleId localTitle = MakeTitleId("PPSA00000");
+    const SceSaveDataTitleId localTitle = MakeTitleId("GAME00000");
     SaveDataParam localRetrievedParam = MakeSentinelParam();
     check.title_id = &localTitle;
     check.param = &localRetrievedParam;
@@ -281,7 +281,7 @@ void TestBackupCheckLifecycleAndParamRetrieval() {
     check.icon = &dummyIcon;
     Require(sceSaveDataCheckBackupData(&check) == SaveDataOk);
 
-    const SceSaveDataTitleId foreignTitle = MakeTitleId("PPSA99999");
+    const SceSaveDataTitleId foreignTitle = MakeTitleId("GAME00000");
     SaveDataParam sentinelParam = MakeSentinelParam();
     const SaveDataParam untouched = sentinelParam;
     check.title_id = &foreignTitle;
@@ -317,8 +317,8 @@ void TestBackupCheckLifecycleAndParamRetrieval() {
 
 void TestRestoreBackupLifecycle() {
     const SceSaveDataDirName dirName = MakeDirName("restore_lifecycle_dir");
-    const SceSaveDataTitleId localTitle = MakeTitleId("PPSA00000");
-    const SceSaveDataTitleId foreignTitle = MakeTitleId("PPSA99999");
+    const SceSaveDataTitleId localTitle = MakeTitleId("GAME00000");
+    const SceSaveDataTitleId foreignTitle = MakeTitleId("GAME00000");
 
     SaveDataMount3 mount{};
     mount.user_id = 1;
@@ -429,7 +429,7 @@ int main() {
     const auto sandbox = std::filesystem::temp_directory_path() / ("anyps5-savedata-check-backup-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(sandbox / "app0" / "sce_sys");
     std::ofstream paramFile(sandbox / "app0" / "sce_sys" / "param.json");
-    paramFile << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"BackupCheckTest"}}})";
+    paramFile << R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"BackupCheckTest"}}})";
     paramFile.close();
 
     const auto previous = std::filesystem::current_path();

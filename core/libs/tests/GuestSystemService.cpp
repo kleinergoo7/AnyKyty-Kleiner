@@ -228,17 +228,17 @@ void TestLncUtilLaunchApp() {
     LncLaunchParam param{};
     param.size = sizeof(param);
     Require(sceLncUtilLaunchApp(nullptr, nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("PPSA0000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("PPSA000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("PPSA0000000000000000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("GAME00000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("GAME00000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("GAME00000", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     Require(sceLncUtilLaunchApp("", nullptr, &param) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
-    Require(sceLncUtilLaunchApp("PPSA00000", nullptr, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
+    Require(sceLncUtilLaunchApp("GAME00000", nullptr, nullptr) == LNC_UTIL_ERROR_INVALID_ARGUMENT);
     errno = 71;
     Require(LncLaunchAppThrows<std::logic_error>(reinterpret_cast<const char*>(0x10), nullptr, &param));
     Require(errno == 71);
-    Require(LncLaunchAppThrows<std::runtime_error>("PPSA00000", nullptr, &param));
+    Require(LncLaunchAppThrows<std::runtime_error>("GAME00000", nullptr, &param));
     const char* arguments[] = {"--backup", nullptr};
-    Require(LncLaunchAppThrows<std::runtime_error>("PPSA00001", arguments, &param));
+    Require(LncLaunchAppThrows<std::runtime_error>("GAME00000", arguments, &param));
 }
 
 void TestRunningBigApp() {
@@ -370,12 +370,12 @@ int main() {
     browserUri += 'a';
     Require(sceSystemServiceLaunchWebBrowser(browserUri.c_str()) == static_cast<int>(0x80a10007));
     TestLncUtilLaunchApp();
-    Require(LaunchAppThrows("PPSA99109", nullptr, nullptr));
+    Require(LaunchAppThrows("GAME00000", nullptr, nullptr));
     Require(LaunchAppThrows(nullptr, nullptr, nullptr));
     const char* launchArguments[] = {"--backup", nullptr};
     unsigned char launchParam[0x20];
     std::memset(launchParam, 0x5a, sizeof(launchParam));
-    Require(LaunchAppThrows("PPSA99110", launchArguments, launchParam));
+    Require(LaunchAppThrows("GAME00000", launchArguments, launchParam));
     for (unsigned char byte : launchParam) Require(byte == 0x5a);
     Require(std::strcmp(launchArguments[0], "--backup") == 0 && launchArguments[1] == nullptr);
     const char* childArguments[] = {"/app0/child.bin", nullptr};

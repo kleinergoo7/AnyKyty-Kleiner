@@ -869,6 +869,7 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Submits);
 	auto& graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
+	const auto submission_id = GpuBreadcrumbs::Enabled() ? GpuBreadcrumbs::NewSubmissionId() : 0;
 	EnterSubmit(SubmitStage::WaitGates, tick);
 	submit.PassWaitGates();
 	submit.AddSignal(m_master.Handle(), tick);
@@ -909,8 +910,24 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 	EnterSubmit(SubmitStage::None, tick);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
+	if (GpuBreadcrumbs::Enabled() && submit_info.commandBufferCount != 0) {
+		GpuBreadcrumbs::Entry entry {};
+		entry.kind       = GpuBreadcrumbs::Kind::Submit;
+		entry.tag        = submit_info.commandBufferCount != 0 ? "Submit" : "SignalOnly";
+		entry.submission = submission_id;
+		entry.tick       = tick;
+		entry.flags      = submit_info.commandBufferCount == 0 ? GpuBreadcrumbs::Flag::SignalOnly : 0u;
+		entry.flags |= result != vk::Result::eSuccess ? GpuBreadcrumbs::Flag::Failed : 0u;
+		entry.dim[0] = submit_info.commandBufferCount;
+		entry.dim[1] = submit_info.waitSemaphoreCount;
+		entry.dim[2] = submit_info.signalSemaphoreCount;
+		entry.device_memory = graphics.CanReportMemoryUsage() ? graphics.GetDeviceMemoryUsage() : 0;
+		GpuBreadcrumbs::Record(entry);
+	}
+
 	if (result != vk::Result::eSuccess) {
 		GpuBreadcrumbs::ReportDeviceLost(graphics, result, "vkQueueSubmit", m_snapshot_name.c_str(), tick);
+		GpuBreadcrumbs::Dump("vkQueueSubmit failed (possible device loss)");
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 	m_master.NoteSubmitted(tick, std::span(submit.wait_semaphores.data(), submit.num_wait_semaphores),

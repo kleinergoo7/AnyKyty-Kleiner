@@ -45,9 +45,21 @@ struct Profile {
 	bool mesh_lds_padding = false;
 	bool maximal_reconvergence = false;
 	bool subgroup_extended_types = false;
+	bool mesh_as_compute = false;
+	uint32_t host_subgroup_size = 0;
+	bool guest_wave32 = false;
 };
 
 inline constexpr Profile DefaultProfile {};
+
+namespace Emitter {
+
+struct EmitterState;
+uint32_t EmitHostSubgroupInvocationId(EmitterState& state);
+uint32_t EmitHostSubgroupLane(EmitterState& state, uint32_t guest_lane);
+uint32_t EmitGuestWaveBallot(EmitterState& state, uint32_t ballot);
+
+}
 
 struct SplitHints;
 
@@ -61,6 +73,8 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
                                   SplitHints*    split_hints           = nullptr, uint8_t* bvh_paths = nullptr);
 
 [[nodiscard]] bool     UsesMipStats(const IR::Program& program);
+[[nodiscard]] std::vector<uint32_t> EmitMeshReadbackVertex(
+    std::span<const IR::StageOutput> outputs, bool negative_one_to_one);
 [[nodiscard]] uint32_t MeshWorkgroupBytes(std::span<const uint32_t> spirv);
 }
 

@@ -234,7 +234,7 @@ int frameNumberMatchesCaption() {
 #endif
     const auto directory = freshDirectory("caption");
     std::filesystem::create_directories(directory / "app0" / "sce_sys");
-    std::ofstream(directory / "app0" / "sce_sys" / "param.json") << R"({"titleId":"PPSA00000","localizedParameters":{"defaultLanguage":"en-US","en-US":{"titleName":"Telemetry Test"}}})";
+    std::ofstream(directory / "app0" / "sce_sys" / "param.json") << R"({"titleId":"GAME00000","localizedParameters":{"defaultLanguage":"en-US","en-US":{"titleName":"Telemetry Test"}}})";
     std::filesystem::current_path(directory);
     if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
         std::printf("skipped, no display or Vulkan device: SDL video driver: %s\n", SDL_GetError());

@@ -8,7 +8,7 @@
 
 namespace Loader {
 struct Program;
-namespace DemonsSoulsPageFree {
+namespace Game6PageFree {
 void Install(Program* program);
 void Clear();
 bool FreeBlocksIn(uint64_t begin, uint64_t end, std::vector<std::pair<uint64_t, uint64_t>>* blocks);

@@ -88,7 +88,7 @@ int main() {
     std::filesystem::create_directories("app0/sce_sys");
     {
         std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
-        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
+        param << R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}},"downloadDataSize":0,)"
               R"("userDefinedParam1":23566,"userDefinedParam2":-7,"userDefinedParam3":0,"userDefinedParam4":2147483647})";
         Require(static_cast<bool>(param));
     }
@@ -393,7 +393,7 @@ int main() {
     errno = EBUSY;
     Require(sceAppContentGetAddcontInfo(0, reinterpret_cast<const NpUnifiedEntitlementLabel*>(std::uintptr_t{0x10}), reinterpret_cast<AppContentAddcontInfo*>(info)) == ErrorParameter);
     Require(std::memcmp(info, untouchedInfo, sizeof(info)) == 0 && errno == EBUSY);
-    const char entitlementId[] = "UP0000-PPSA00000_00-ADDCONT000000001";
+    const char entitlementId[] = "UP0000-GAME00000_00-ADDCONT000000001";
     Require(sceAppContentAddcontEnqueueDownloadByEntitlemetId(entitlementId) == ErrorNotFound);
     Require(sceAppContentAddcontEnqueueDownloadByEntitlemetId(nullptr) == ErrorParameter);
     Require(sceAppContentAddcontEnqueueDownloadSp(0, &label) == ErrorNotFound);

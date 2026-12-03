@@ -143,7 +143,7 @@ void ExportFileWithContentIdList(std::int32_t expId) {
 
 void ExportFileWithTitleIdList(std::int32_t expId) {
     ContentExportParam param{};
-    sceContentExportFromFileWithTitleIdList(expId, &param, "source", "thumb", "CUSA00001", path, sizeof(path));
+    sceContentExportFromFileWithTitleIdList(expId, &param, "source", "thumb", "GAME00000", path, sizeof(path));
 }
 
 }

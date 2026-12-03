@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/storedSpirv.h"
+#include "graphics/shader/meshFallback.h"
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/renderer/pipeline/binaryCaptureGate.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineLibrary.h"
@@ -867,8 +868,20 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	if (!pipeline.uses_push_descriptors && !pipeline.native_bindings) {
 		DescriptorHeap::RegisterLayout(pipeline.descriptor_set_layout, bindings);
 	}
-	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
-	                                            ShaderRecompiler::IR::NativePushConstantSize};
+	auto push_stages = pipeline.push_stages;
+	if (pipeline.mesh_record_push) {
+		push_stages |= vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex;
+	}
+	// CommitBindings() pushes guest shader data with pipeline.push_stages; the compute
+	// stage must be included or mesh-as-compute reads zeroed push data.
+	pipeline.push_stages = push_stages;
+	const std::array push_constants {
+	    vk::PushConstantRange {push_stages, 0, ShaderRecompiler::IR::NativePushConstantSize},
+	    vk::PushConstantRange {vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex,
+	                           Libs::Graphics::MeshFallback::RecordPushOffset,
+	                           Libs::Graphics::MeshFallback::RecordPushSize},
+	};
+	const uint32_t push_count = pipeline.mesh_record_push ? 2u : 1u;
 	EXIT_IF(pipeline.uses_runtime_tables && (!graphics.runtime_table_layout || !graphics.empty_set_layout));
 	const std::array set_layouts {pipeline.descriptor_set_layout,
 	                              pipeline.uses_image_heap ? graphics.image_heap_layout : graphics.empty_set_layout,
@@ -877,8 +890,8 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
 	pipeline_layout_info.setLayoutCount         = pipeline.uses_runtime_tables ? 3u : pipeline.uses_image_heap ? 2u : 1u;
 	pipeline_layout_info.pSetLayouts            = set_layouts.data();
-	pipeline_layout_info.pushConstantRangeCount = 1;
-	pipeline_layout_info.pPushConstantRanges    = &push_constants;
+	pipeline_layout_info.pushConstantRangeCount = push_count;
+	pipeline_layout_info.pPushConstantRanges    = push_constants.data();
 
 	EXIT_NOT_IMPLEMENTED(graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
 	                                                          &pipeline.pipeline_layout) !=
@@ -1064,7 +1077,13 @@ bool PreRasterizationSetPushed(const GraphicContext& graphics,
 
 void CreateSplitPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, bool pre_rasterization,
                                bool fragment) {
-	const vk::PushConstantRange push_constants {pipeline.push_stages, 0, ShaderRecompiler::IR::NativePushConstantSize};
+	const std::array push_constants {
+	    vk::PushConstantRange {pipeline.push_stages, 0, ShaderRecompiler::IR::NativePushConstantSize},
+	    vk::PushConstantRange {vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex,
+	                           Libs::Graphics::MeshFallback::RecordPushOffset,
+	                           Libs::Graphics::MeshFallback::RecordPushSize},
+	};
+	const uint32_t              push_count = pipeline.mesh_record_push ? 2u : 1u;
 	const std::array            set_layouts {
         pre_rasterization ? pipeline.descriptor_set_layout : vk::DescriptorSetLayout {}, graphics.image_heap_layout,
         fragment ? pipeline.fragment_set_layout : vk::DescriptorSetLayout {}};
@@ -1074,8 +1093,8 @@ void CreateSplitPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline
 	info.flags                  = vk::PipelineLayoutCreateFlagBits::eIndependentSetsEXT;
 	info.setLayoutCount         = static_cast<uint32_t>(set_layouts.size());
 	info.pSetLayouts            = set_layouts.data();
-	info.pushConstantRangeCount = 1;
-	info.pPushConstantRanges    = &push_constants;
+	info.pushConstantRangeCount = push_count;
+	info.pPushConstantRanges    = push_constants.data();
 	EXIT_NOT_IMPLEMENTED(graphics.device.createPipelineLayout(&info, nullptr, &pipeline.pipeline_layout) !=
 	                     vk::Result::eSuccess);
 }
@@ -1085,21 +1104,31 @@ struct GraphicsLayoutBindings {
 	std::vector<vk::DescriptorSetLayoutBinding> fragment;
 	vk::ShaderStageFlags                        whole_push_stages = vk::ShaderStageFlagBits::eFragment;
 	bool                                        image_heap        = false;
+	bool                                        mesh_as_compute   = false;
 
-	GraphicsLayoutBindings(const PipelineLibraries::Stages& stages, bool native) {
+	GraphicsLayoutBindings(const PipelineLibraries::Stages& stages, bool native,
+	                       bool mesh_as_compute = false) : mesh_as_compute(mesh_as_compute) {
 		if (stages[0] != nullptr && stages[0]->mesh_task) whole_push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
 		for (size_t index = 0; index < stages.size(); index++) {
 			const auto* stage = stages[index];
 			if (stage == nullptr) continue;
-			const auto flag = NativeShaderStage(stage->info.stage);
+			// A guest mesh program runs as GLCompute when mesh shaders are unavailable;
+			// its descriptors and push constants must be visible to the compute stage.
+			const auto flag = mesh_as_compute && stage->info.stage == ShaderType::Mesh
+			                      ? vk::ShaderStageFlagBits::eCompute
+			                      : NativeShaderStage(stage->info.stage);
 			AddGraphicsLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
 			whole_push_stages |= flag;
 			image_heap |= stage->info.info.uses_image_heap;
+		}
+		if (mesh_as_compute) {
+			whole_push_stages |= vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex;
 		}
 	}
 
 	void Apply(GraphicContext& graphics, PipelineCache::Pipeline& pipeline) const {
 		pipeline.uses_image_heap |= image_heap;
+		pipeline.mesh_record_push = mesh_as_compute;
 		std::vector<vk::DescriptorSetLayoutBinding> all = pre_rasterization;
 		all.insert(all.end(), fragment.begin(), fragment.end());
 		if (!SplitDescriptorSets(graphics)) {
@@ -1108,6 +1137,9 @@ struct GraphicsLayoutBindings {
 			return;
 		}
 		pipeline.push_stages = GraphicsPushStages(graphics);
+		if (mesh_as_compute) {
+			pipeline.push_stages |= vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex;
+		}
 		(void)CheckLayoutLimits(graphics, pipeline, all);
 		pipeline.split_sets            = true;
 		pipeline.uses_push_descriptors = PreRasterizationSetPushed(graphics, pre_rasterization, pipeline.native_bindings);
@@ -1149,8 +1181,8 @@ public:
 		const auto* pixel         = stages[3];
 		with_depth = rendering.depth_format != vk::Format::eUndefined ||
 		             rendering.stencil_format != vk::Format::eUndefined;
-		mesh = stages[0] != nullptr && vertex.info.stage == ShaderType::Mesh;
-		EXIT_NOT_IMPLEMENTED(mesh && !graphics.mesh_shader_enabled);
+		mesh            = stages[0] != nullptr && vertex.info.stage == ShaderType::Mesh;
+		mesh_as_compute = mesh && !graphics.mesh_shader_enabled;
 		const bool rect_list = static_params.patch_control_points != 0 && stages[1] == nullptr;
 
 		if (vertex.mesh_task) {
@@ -1350,7 +1382,9 @@ public:
 	}
 
 	void ApplyLayout(PipelineCache::Pipeline& pipeline) {
-		GraphicsLayoutBindings(m_stages, pipeline.native_bindings).Apply(m_graphics, pipeline);
+		// mesh_as_compute was computed from state.mesh && !graphics.mesh_shader_enabled.
+		GraphicsLayoutBindings(m_stages, pipeline.native_bindings, mesh_as_compute)
+		    .Apply(m_graphics, pipeline);
 	}
 
 	vk::Result Create(vk::PipelineCache cache, vk::PipelineLayout layout, vk::PipelineCreateFlags flags,
@@ -1517,8 +1551,9 @@ public:
 	bool                                       m_missing  = false;
 	bool                                       m_restored = false;
 	bool                                       m_on_disk  = false;
-	bool                                       mesh       = false;
-	bool                                       with_depth = false;
+	bool                                       mesh            = false;
+	bool                                       mesh_as_compute = false;
+	bool                                       with_depth      = false;
 	vk::ShaderModule                           tess_control_shader_module = nullptr;
 	vk::ShaderModule                           tess_eval_shader_module    = nullptr;
 	vk::ShaderModule                           task_module                = nullptr;
@@ -1547,12 +1582,86 @@ public:
 
 }
 
+struct MeshFallbackSetup {
+	ShaderModule       readback_vs {};
+	GraphicsPipelineKey key {};
+	bool                 valid = false;
+};
+
+// Creates the GLCompute pipeline for the guest mesh program and prepares the
+// generated readback vertex shader/key. The graphics pipeline itself is built by
+// the caller so both the library and the plain path share the same layout.
+static MeshFallbackSetup PrepareMeshFallback(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                                             const GraphicsPipelineKey&                 key,
+                                             const std::array<const ShaderModule*, 4>& stages,
+                                             vk::PipelineCache                          driver_cache) {
+	using namespace Libs::Graphics::MeshFallback;
+	MeshFallbackSetup setup {};
+	vk::PipelineShaderStageCreateInfo comp_stage {};
+	comp_stage.stage  = vk::ShaderStageFlagBits::eCompute;
+	comp_stage.module = stages[0]->module;
+	comp_stage.pName  = "main";
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup {};
+	if (graphics.compute_subgroup_size_control_enabled &&
+	    stages[0]->info.wave_size >= graphics.min_subgroup_size &&
+	    stages[0]->info.wave_size <= graphics.max_subgroup_size) {
+		comp_subgroup.requiredSubgroupSize = stages[0]->info.wave_size;
+		comp_stage.pNext                   = &comp_subgroup;
+	}
+	vk::ComputePipelineCreateInfo comp_info {};
+	comp_info.stage  = comp_stage;
+	comp_info.layout = pipeline.pipeline_layout;
+	const auto comp_result = graphics.device.createComputePipelines(
+	    driver_cache, 1, &comp_info, nullptr, &pipeline.mesh_compute_pipeline);
+	if (comp_result != vk::Result::eSuccess) {
+		EXIT("vkCreateComputePipelines (mesh-as-compute) failed: %s, ms 0x%016" PRIx64 "\n",
+		     vk::to_string(comp_result).c_str(), stages[0]->info.shader_hash);
+	}
+	const auto vs_spirv = ShaderRecompiler::Spirv::EmitMeshReadbackVertex(
+	    stages[0]->info.info.outputs, key.static_params.negative_one_to_one);
+	if (vs_spirv.empty()) {
+		Log::WriteToConsoleAndLog(
+		    "mesh-as-compute: readback vertex shader unsupported for this output set; the draw will be skipped.\n");
+		return setup;
+	}
+	setup.readback_vs.module          = CompileSPV(vs_spirv, graphics.device);
+	setup.readback_vs.info.stage      = ShaderType::Vertex;
+	setup.readback_vs.info.wave_size  = stages[0]->info.wave_size;
+	setup.key                         = key;
+	setup.key.vertex_input            = {};
+	setup.key.static_params.primitive_restart_enable = false;
+	const auto corners = std::max<uint8_t>(1, key.static_params.mesh_corner_count);
+	setup.key.static_params.topology =
+	    corners == 1u ? vk::PrimitiveTopology::ePointList
+	    : corners == 2u ? vk::PrimitiveTopology::eLineList
+	                    : vk::PrimitiveTopology::eTriangleList;
+	setup.valid = true;
+	return setup;
+}
+
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache                          driver_cache) {
 	GraphicsPipelineState state(graphics, key, stages, true);
 	state.ApplyLayout(pipeline);
+	if (state.mesh_as_compute) {
+		// The whole/library paths would build an invalid mesh pipeline from a
+		// GLCompute module; keep the readback path in the internal creation route.
+		auto setup = PrepareMeshFallback(graphics, pipeline, key, stages, driver_cache);
+		if (!setup.valid) return;
+		std::array<const ShaderModule*, 4> readback_stages = stages;
+		readback_stages[0] = &setup.readback_vs;
+		GraphicsPipelineState readback(graphics, setup.key, readback_stages, true);
+		const auto result =
+		    readback.Create(driver_cache, pipeline.pipeline_layout, {}, pipeline.pipeline);
+		graphics.device.destroyShaderModule(setup.readback_vs.module, nullptr);
+		if (result != vk::Result::eSuccess) {
+			EXIT("vkCreateGraphicsPipelines (mesh readback) failed: %s\n",
+			     vk::to_string(result).c_str());
+		}
+		return;
+	}
 	const auto result = state.Create(driver_cache, pipeline.pipeline_layout, {}, pipeline.pipeline);
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, %s 0x%016" PRIx64 ", hs 0x%016" PRIx64
@@ -1570,7 +1679,14 @@ void CreateGraphicsLibraryLayout(GraphicContext& graphics, PipelineCache::Pipeli
 void CreateGraphicsPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                                   const GraphicsPipelineKey&,
                                   const std::array<const ShaderModule*, 4>& stages) {
-	GraphicsLayoutBindings(stages, pipeline.native_bindings).Apply(graphics, pipeline);
+	const bool mesh_as_compute = stages[0] != nullptr &&
+	                             stages[0]->info.stage == ShaderType::Mesh &&
+	                             !graphics.mesh_shader_enabled;
+	// CreateLayouts() adds the record push range when mesh_record_push is set; it
+	// must be known before the layout is built.
+	pipeline.mesh_record_push = mesh_as_compute;
+	GraphicsLayoutBindings(stages, pipeline.native_bindings, mesh_as_compute)
+	    .Apply(graphics, pipeline);
 }
 
 vk::Result CreateGraphicsPipelineWhole(GraphicContext& graphics, const PipelineCache::Pipeline& layout,
@@ -1928,6 +2044,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 	pipeline.uses_image_heap     = module.info.info.uses_image_heap;
 	pipeline.uses_runtime_tables = module.info.bindings.UsesRuntimeTables();
 	pipeline.push_stages         = vk::ShaderStageFlagBits::eCompute;
+	pipeline.mesh_record_push    = false;
 	CreateLayouts(graphics, pipeline, descriptor_bindings);
 
 	vk::ComputePipelineCreateInfo info {};

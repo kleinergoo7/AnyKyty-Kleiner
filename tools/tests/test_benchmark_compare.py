@@ -31,7 +31,7 @@ def benchmark_capture(intervals=None, commit=BASE):
     return {"format": "aps5-bench/1", "commit": commit, "dirty": False,
             "env": {"APS5_TRACE_SUMMARY_EVERY": "1", "APS5_TRACE_BENCH": "1"},
             "gpu": "GPU", "driver": "Driver", "os": "OS", "cpu": "CPU",
-            "cpu_threads": 8, "memory_mib": 16384, "title_id": "PPSA00000",
+            "cpu_threads": 8, "memory_mib": 16384, "title_id": "GAME00000",
             "title": "Example", "content_version": "01.000.000", "intervals_dropped": 0,
             "intervals": intervals if intervals is not None else [benchmark_interval([10000] * 100)]}
 
@@ -337,7 +337,7 @@ class BenchmarkCompareTests(unittest.TestCase):
 
     def test_recorded_context_changes_report_and_strict_mode_refuses(self):
         for key, value in (("gpu", "Other GPU"), ("driver", "Other driver"), ("os", "Other OS"),
-                           ("cpu", "Other CPU"), ("title_id", "PPSA00001"), ("content_version", "02.000.000"),
+                           ("cpu", "Other CPU"), ("title_id", "GAME00000"), ("content_version", "02.000.000"),
                            ("env", {"APS5_TRACE_SUMMARY_EVERY": "2"})):
             with self.subTest(key=key):
                 runs = self.abba()[:2]
@@ -538,7 +538,7 @@ class BenchmarkCompareTests(unittest.TestCase):
                      {"id": "A2", "arm": "baseline", "pair": "2", "status": "excluded", "reason": "wrong scene"}])
         result = self.cli("compare", self.write_series(runs))
         self.assertEqual(result.returncode, 0, result.stderr)
-        for value in (BASE, CHANGE, "PPSA00000", *identity.values(), "A1", "B1", "B2", "A2",
+        for value in (BASE, CHANGE, "GAME00000", *identity.values(), "A1", "B1", "B2", "A2",
                       "failed", "excluded", "no capture", "wrong scene"):
             self.assertIn(value, result.stdout)
         self.assertIn("dirty", result.stdout.lower())

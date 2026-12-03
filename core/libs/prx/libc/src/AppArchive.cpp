@@ -2,6 +2,8 @@
 #include "prx/libc/include/General.hpp"
 
 #include <zarchive/zarchivereader.h>
+#include <dlfcn.h>
+#include <cstdlib>
 
 #include <algorithm>
 #include <array>
@@ -16,9 +18,21 @@
 
 namespace {
 
+using PkgListCb = void (*)(void*, const char*, int, std::uint32_t, std::uint64_t);
+
+struct PkgApi {
+    void* handle = nullptr;
+    int (*open)(const char*) = nullptr;
+    int (*lookup)(const char*, std::uint32_t*, int*, std::uint64_t*) = nullptr;
+    std::uint64_t (*read)(std::uint32_t, std::uint64_t, void*, std::uint64_t) = nullptr;
+    int (*list)(std::uint32_t, PkgListCb, void*) = nullptr;
+};
+
 struct Archive {
     std::mutex mutex;
     bool opened = false;
+    bool pkg = false;
+    PkgApi pkg_api;
     std::unique_ptr<ZArchiveReader> reader;
     std::filesystem::path path;
     std::filesystem::path app0;
@@ -43,6 +57,28 @@ Archive& Opened() {
         if (archive.opened) return archive;
     }
     const auto app0 = ResolveDiskPath_nid_no_patch("/app0").lexically_normal();
+    if (const char* pkg_path = std::getenv("ANYPS5_PKG"); pkg_path != nullptr && pkg_path[0] != '\0') {
+        std::lock_guard lock(archive.mutex);
+        if (archive.opened) return archive;
+        const char* lib_path = std::getenv("ANYPS5_PKGSTREAM");
+        archive.pkg_api.handle = dlopen(lib_path != nullptr ? lib_path : "libpkgstream.so", RTLD_NOW);
+        if (archive.pkg_api.handle != nullptr) {
+            archive.pkg_api.open = reinterpret_cast<decltype(archive.pkg_api.open)>(dlsym(archive.pkg_api.handle, "pkg_stream_open"));
+            archive.pkg_api.lookup = reinterpret_cast<decltype(archive.pkg_api.lookup)>(dlsym(archive.pkg_api.handle, "pkg_stream_lookup"));
+            archive.pkg_api.read = reinterpret_cast<decltype(archive.pkg_api.read)>(dlsym(archive.pkg_api.handle, "pkg_stream_read"));
+            archive.pkg_api.list = reinterpret_cast<decltype(archive.pkg_api.list)>(dlsym(archive.pkg_api.handle, "pkg_stream_list"));
+            if (archive.pkg_api.open != nullptr && archive.pkg_api.lookup != nullptr &&
+                archive.pkg_api.read != nullptr && archive.pkg_api.list != nullptr &&
+                archive.pkg_api.open(pkg_path) != 0) {
+                archive.pkg = true;
+                archive.path = pkg_path;
+                archive.app0 = app0;
+                archive.opened = true;
+                return archive;
+            }
+        }
+        throw std::runtime_error("ANYPS5_PKG is set but libpkgstream could not open it: " + std::string(pkg_path));
+    }
     std::lock_guard lock(archive.mutex);
     if (archive.opened) return archive;
     auto candidate = app0;
@@ -105,9 +141,19 @@ extern "C" {
 bool AppArchiveLookup_nid_no_patch(const std::filesystem::path& hostPath, AppArchiveNode* node) {
     if (node == nullptr) throw std::invalid_argument("AppArchiveLookup: null node");
     auto& archive = Opened();
-    if (!archive.reader) return false;
     std::string relative;
     if (!ArchiveRelative(archive, hostPath, relative)) return false;
+    if (archive.pkg) {
+        std::uint32_t handle = 0;
+        int directory = 0;
+        std::uint64_t size = 0;
+        if (!archive.pkg_api.lookup(relative.empty() ? "" : relative.c_str(), &handle, &directory, &size)) return false;
+        node->Handle = handle;
+        node->Directory = directory != 0;
+        node->Size = node->Directory ? 0 : size;
+        return true;
+    }
+    if (!archive.reader) return false;
     const auto handle = archive.reader->LookUp(relative);
     if (handle == ZARCHIVE_INVALID_NODE) return false;
     node->Handle = handle;
@@ -117,6 +163,11 @@ bool AppArchiveLookup_nid_no_patch(const std::filesystem::path& hostPath, AppArc
 }
 
 std::uint64_t AppArchiveRead_nid_no_patch(std::uint32_t handle, std::uint64_t offset, void* buffer, std::uint64_t length) {
+    auto& archive = Opened();
+    if (archive.pkg) {
+        if (buffer == nullptr) throw std::invalid_argument("AppArchiveRead: null buffer");
+        return archive.pkg_api.read(handle, offset, buffer, length);
+    }
     auto& reader = Reader(handle);
     if (!reader.IsFile(handle)) throw std::invalid_argument("AppArchiveRead: handle " + std::to_string(handle) + " is not a file");
     const auto size = reader.GetFileSize(handle);
@@ -128,7 +179,25 @@ std::uint64_t AppArchiveRead_nid_no_patch(std::uint32_t handle, std::uint64_t of
     return read;
 }
 
+namespace {
+struct PkgListContext {
+    std::vector<AppArchiveDirectoryEntry>* entries;
+};
+void PkgListCallback(void* user, const char* name, int is_dir, std::uint32_t child, std::uint64_t size) {
+    auto* context = static_cast<PkgListContext*>(user);
+    context->entries->push_back({std::string(name), is_dir != 0, child, size});
+}
+}
+
 std::vector<AppArchiveDirectoryEntry> AppArchiveList_nid_no_patch(std::uint32_t handle) {
+    auto& archive = Opened();
+    if (archive.pkg) {
+        std::vector<AppArchiveDirectoryEntry> entries;
+        PkgListContext context{&entries};
+        if (!archive.pkg_api.list(handle, PkgListCallback, &context))
+            throw std::invalid_argument("AppArchiveList: handle " + std::to_string(handle) + " is not a directory");
+        return entries;
+    }
     auto& reader = Reader(handle);
     if (!reader.IsDirectory(handle)) throw std::invalid_argument("AppArchiveList: handle " + std::to_string(handle) + " is not a directory");
     std::vector<AppArchiveDirectoryEntry> entries;
@@ -197,7 +266,7 @@ std::filesystem::path AppArchivePath_nid_no_patch() {
 
 bool AppArchiveOnly_nid_no_patch(const std::filesystem::path& hostPath) {
     auto& archive = Opened();
-    if (!archive.reader) return false;
+    if (!archive.reader && !archive.pkg) return false;
     std::error_code error;
     const auto status = std::filesystem::symlink_status(hostPath, error);
     if (std::filesystem::exists(status) || (error && error != std::errc::no_such_file_or_directory)) return false;

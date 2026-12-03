@@ -63,7 +63,7 @@ class PresentMonCompareTests(unittest.TestCase):
 
     def series(self, runs):
         return {"format": "aps5-presentmon-series/1", "presentmon_version": "1.9.2", "duration_s": 0.1,
-                "context": {"title_id": "PPSA00000", "content_version": "1.0", "scene": "Fixed camera",
+                "context": {"title_id": "GAME00000", "content_version": "1.0", "scene": "Fixed camera",
                             "cpu": "CPU", "gpu": "GPU", "os": "Windows", "driver": "driver version",
                             "resolution": "1920x1080", "settings": "Defaults", "cache_state": "warm",
                             "save": "c" * 64, "input": "none"},

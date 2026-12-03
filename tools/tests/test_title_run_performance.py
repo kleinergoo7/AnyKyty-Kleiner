@@ -27,14 +27,14 @@ def load_runner():
 
 def run_main(runner, root, extra=(), performance_result=None, smoke_result=None, relink=True, runs=1, console_failure=None):
     out = root / "out"
-    work = out / "work/PPSA00001"
+    work = out / "work/GAME00000"
     work.mkdir(parents=True, exist_ok=True)
     (work / "relink.log").write_text("deliberate relink failure\n" if not relink else "converted\n", encoding="utf-8")
-    package = root / "games/PPSA00001"
+    package = root / "games/GAME00000"
     package.mkdir(parents=True, exist_ok=True)
     titles = root / "titles.json"
     titles.write_text("{}", encoding="utf-8")
-    found = {"PPSA00001": {"package": package, "name": "Acceptance fixture", "version": "01.000.000"}}
+    found = {"GAME00000": {"package": package, "name": "Acceptance fixture", "version": "01.000.000"}}
     smoke = smoke_result or {"outcome": "running", "exit_code": None, "seconds": 1, "presents": 60,
                              "fps": 60.0, "first_error": "", "warnings": {}, "frames": [], "report": None,
                              "os": "fixture OS", "gpu": "fixture GPU", "driver": "fixture driver", "cpu": "fixture CPU"}
@@ -54,7 +54,7 @@ def run_main(runner, root, extra=(), performance_result=None, smoke_result=None,
             mock.patch.object(performance_console, "InteractiveConsole", return_value=console, side_effect=console_failure) as console_constructor, \
             contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
         code = runner.main(["--games", str(root / "games"), "--out", str(out), "--titles", str(titles),
-                            *([] if runs is None else ["--runs", str(runs)]), *extra, "PPSA00001"])
+                            *([] if runs is None else ["--runs", str(runs)]), *extra, "GAME00000"])
     reports = list(out.glob("*/summary.json"))
     return {"code": code, "summary": json.loads(reports[0].read_text(encoding="utf-8")),
             "report_directory": reports[0].parent, "prepare": prepare, "performance": performance,
@@ -78,7 +78,7 @@ class PerformanceFixture:
         self.runner = load_runner()
         self.console = types.SimpleNamespace(stdout=object(), stderr=object(),
                                               provenance={"kind": "fixture-terminal", "verified": True})
-        self.capture = (self.root / "capture", "frames", (2, 5), "PPSA00001", "01.000.000")
+        self.capture = (self.root / "capture", "frames", (2, 5), "GAME00000", "01.000.000")
 
 
 class PerformancePhaseTests(PerformanceFixture, unittest.TestCase):
@@ -265,7 +265,7 @@ class PerformanceRunTests(PerformanceFixture, unittest.TestCase):
         with mock.patch.object(performance_console, "InteractiveConsole", return_value=console), \
                 mock.patch.object(self.runner, "performance_phase", side_effect=[{"state": "completed"}, {"state": "complete"}]) as phase:
             result = self.runner.run_performance_title(self.executable, self.work, self.capture[0], 5, {},
-                                                       "frames", (2, 5), "owned scene", 2, "PPSA00001", "01.000.000", pad)
+                                                       "frames", (2, 5), "owned scene", 2, "GAME00000", "01.000.000", pad)
         self.assertEqual(phase.call_count, 2)
         warm, capture = [call.args for call in phase.call_args_list]
         self.assertEqual(warm[:2], capture[:2])
@@ -293,7 +293,7 @@ class PerformanceRunTests(PerformanceFixture, unittest.TestCase):
                     {"state": "completed"}, {"state": "complete"}]) as phase:
             for index in range(2):
                 self.runner.run_performance_title(self.executable, self.work, self.root / f"borrowed-{index}", 5, {},
-                                                  "frames", (2, 5), "owned scene", 2, "PPSA00001", console=self.console)
+                                                  "frames", (2, 5), "owned scene", 2, "GAME00000", console=self.console)
         constructor.assert_not_called()
         self.assertTrue(all(call.args[3] is self.console for call in phase.call_args_list))
 
@@ -303,7 +303,7 @@ class PerformanceRunTests(PerformanceFixture, unittest.TestCase):
         with mock.patch.object(performance_console, "InteractiveConsole", return_value=console), \
                 mock.patch.object(self.runner, "performance_phase", return_value={"state": "failed", "exit_code": 9}) as phase:
             result = self.runner.run_performance_title(self.executable, self.work, self.capture[0], 5, {},
-                                                       "frames", (2, 5), "owned scene", 2, "PPSA00001")
+                                                       "frames", (2, 5), "owned scene", 2, "GAME00000")
         phase.assert_called_once()
         self.assertEqual(result["state"], "incomplete")
         self.assertEqual(result["warmup"]["exit_code"], 9)
@@ -319,7 +319,7 @@ class PerformanceRunTests(PerformanceFixture, unittest.TestCase):
                 mock.patch.object(performance_console, "InteractiveConsole", return_value=console), \
                 mock.patch.object(self.runner, "performance_phase", side_effect=[{"state": "completed"}, {"state": "complete"}]) as phase:
             self.runner.run_performance_title(self.executable, self.work, self.capture[0], 5, extra,
-                                              "frames", (2, 5), "owned scene", 2, "PPSA00001")
+                                              "frames", (2, 5), "owned scene", 2, "GAME00000")
         for call in phase.call_args_list:
             env = call.args[2]
             self.assertNotIn("APS5_TRACE_SUMMARY_EVERY", env)
@@ -338,7 +338,7 @@ class PerformanceRunTests(PerformanceFixture, unittest.TestCase):
             with self.subTest(settings=settings), mock.patch.object(performance_console, "InteractiveConsole") as console, \
                     mock.patch.object(self.runner, "performance_phase") as phase, self.assertRaises(ValueError):
                 self.runner.run_performance_title(self.executable, self.work, self.root / f"invalid-{index}", 5,
-                                                  settings, "frames", (2, 5), "owned scene", 2, "PPSA00001")
+                                                  settings, "frames", (2, 5), "owned scene", 2, "GAME00000")
             phase.assert_not_called()
             console.assert_not_called()
 
@@ -349,7 +349,7 @@ class PerformanceRunTests(PerformanceFixture, unittest.TestCase):
                 mock.patch.object(self.runner, "performance_phase", side_effect=KeyboardInterrupt), \
                 self.assertRaises(KeyboardInterrupt):
             self.runner.run_performance_title(self.executable, self.work, self.capture[0], 5, {},
-                                              "frames", (2, 5), "owned scene", 2, "PPSA00001")
+                                              "frames", (2, 5), "owned scene", 2, "GAME00000")
         report = json.loads((self.capture[0] / "capture.json").read_text(encoding="utf-8"))
         self.assertEqual(report["state"], "incomplete")
         self.assertEqual(report["reason"], "interrupted")
@@ -391,7 +391,7 @@ class PerformanceArgumentTests(PerformanceFixture, unittest.TestCase):
         for frames, seconds, kind, window in (("0002:0005", None, "frames", (2, 5)), (None, "1:2", "seconds", (1, 2))):
             args = argparse.Namespace(profile="performance", trace_frames=frames, trace_seconds=seconds,
                                       scene="scene", warmup_seconds=None, compare=None, json=False, smoke=False,
-                                      ids=["PPSA00001"])
+                                      ids=["GAME00000"])
             self.runner.validate_performance_args(argparse.ArgumentParser(), args)
             self.assertEqual(args.capture_kind, kind)
             self.assertEqual(args.capture_window, window)
@@ -405,7 +405,7 @@ class PerformanceMainTests(PerformanceFixture, unittest.TestCase):
         self.assertEqual(result["summary"]["profile"], "performance")
         self.assertEqual(result["summary"]["format"], "anyps5-performance-capture/1")
         self.assertEqual(result["summary"]["window"], {"kind": "frames", "spec": [2, 5]})
-        run = result["summary"]["titles"]["PPSA00001"]["runs"][0]
+        run = result["summary"]["titles"]["GAME00000"]["runs"][0]
         self.assertEqual(run["state"], "complete")
         self.assertNotIn("outcome", run)
         self.assertNotIn("fps", run)
@@ -427,7 +427,7 @@ class PerformanceMainTests(PerformanceFixture, unittest.TestCase):
         self.assertEqual(result["code"], 1)
         result["performance"].assert_not_called()
         result["legacy"].assert_not_called()
-        self.assertNotEqual(result["summary"]["titles"]["PPSA00001"]["runs"][0].get("state"), "complete")
+        self.assertNotEqual(result["summary"]["titles"]["GAME00000"]["runs"][0].get("state"), "complete")
 
     def test_default_smoke_calls_legacy_runner_only(self):
         result = run_main(self.runner, self.root, runs=None)
@@ -437,7 +437,7 @@ class PerformanceMainTests(PerformanceFixture, unittest.TestCase):
         result["console_constructor"].assert_not_called()
         self.assertEqual(result["summary"]["runs"], 2)
         self.assertNotIn("profile", result["summary"])
-        run = result["summary"]["titles"]["PPSA00001"]["runs"][0]
+        run = result["summary"]["titles"]["GAME00000"]["runs"][0]
         self.assertEqual(run["outcome"], "running")
         self.assertEqual(run["cache"], "cold")
         self.assertTrue((result["report_directory"] / "summary.md").is_file())
@@ -457,7 +457,7 @@ class PerformanceMainTests(PerformanceFixture, unittest.TestCase):
                 stderr = io.StringIO()
                 with mock.patch.object(self.runner, "discover", return_value={}) as discover, \
                         contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
-                    self.runner.main(["--games", str(self.root / "games"), "--compare", str(baseline), *options, "PPSA00001"])
+                    self.runner.main(["--games", str(self.root / "games"), "--compare", str(baseline), *options, "GAME00000"])
                 self.assertEqual(stopped.exception.code, 2)
                 self.assertIn("--compare requires a smoke-run summary, got a performance capture summary", stderr.getvalue())
                 discover.assert_not_called()
@@ -470,10 +470,10 @@ class PerformanceMainTests(PerformanceFixture, unittest.TestCase):
                     ["--profile", "performance", "--trace-seconds", "1:1", "--scene", "scene"],
                     performance_result=capture_error, console_failure=console_error)
             self.assertEqual(result["code"], 1)
-            run = result["summary"]["titles"]["PPSA00001"]["runs"][0]
+            run = result["summary"]["titles"]["GAME00000"]["runs"][0]
             self.assertEqual(run["state"], "invalid")
             self.assertEqual(run["reason"], str(capture_error or console_error))
-            report = result["report_directory"] / "PPSA00001/run1/capture.json"
+            report = result["report_directory"] / "GAME00000/run1/capture.json"
             recorded = json.loads(report.read_text(encoding="utf-8"))
             self.assertEqual(recorded["state"], "invalid")
             self.assertEqual(recorded["reason"], run["reason"])
@@ -486,7 +486,7 @@ class PerformanceMainTests(PerformanceFixture, unittest.TestCase):
                 result = run_main(self.runner, Path(directory), ["--profile", "performance", "--trace-frames", "2:5", "--scene", "scene"],
                                   performance_result={"state": state, "reason": "retained evidence"})
             self.assertEqual(result["code"], 1)
-            self.assertEqual(result["summary"]["titles"]["PPSA00001"]["runs"][0]["state"], state)
+            self.assertEqual(result["summary"]["titles"]["GAME00000"]["runs"][0]["state"], state)
 
 
 if __name__ == "__main__":

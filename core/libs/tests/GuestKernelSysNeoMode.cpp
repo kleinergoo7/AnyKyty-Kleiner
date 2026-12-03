@@ -81,7 +81,7 @@ std::filesystem::path Metadata(const std::filesystem::path& directory) {
 }
 
 void WriteParamSfo(const std::filesystem::path& directory, const std::vector<Entry>& extra) {
-    std::vector<Entry> entries{Text("TITLE", "Example"), Text("TITLE_ID", "CUSA00000")};
+    std::vector<Entry> entries{Text("TITLE", "Example"), Text("TITLE_ID", "GAME00000")};
     entries.insert(entries.end(), extra.begin(), extra.end());
     const auto bytes = Build(entries);
     std::ofstream file(Metadata(directory) / "param.sfo", std::ios::binary);
@@ -91,7 +91,7 @@ void WriteParamSfo(const std::filesystem::path& directory, const std::vector<Ent
 
 void WriteParamJson(const std::filesystem::path& directory) {
     std::ofstream file(Metadata(directory) / "param.json");
-    file << R"({"titleId":"PPSA00000","applicationCategoryType":65536,"localizedParameters":{"en-US":{"titleName":"Example"}}})";
+    file << R"({"titleId":"GAME00000","applicationCategoryType":65536,"localizedParameters":{"en-US":{"titleName":"Example"}}})";
     Require(static_cast<bool>(file), "cannot write the param.json fixture");
 }
 

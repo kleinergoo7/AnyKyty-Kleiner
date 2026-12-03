@@ -45,7 +45,7 @@ cmd /c '.\app.exe > run.log 2>&1'
 - `APS5_NO_PAD_INPUT=1` ignores keyboard and mouse, so a stray press doesn't move a measurement run.
 - `setarch x86_64 -R` (Linux only) turns off address randomisation so addresses match between runs.
 - On Windows, a `--windows-gui` build started without a console writes its output to `anyps5.log` beside the executable, replacing the previous run's file.
-- Some homebrew reopen stdout and stderr into their own storage before `main`, so the title's own output, including the reason it exits, is not in `run.log`. Titles built on ps5-homebrew-ui, such as CD Player (PPSA98427), Afterglow (PPSA47770) and Surround Sound Studio (PPSA99051), write `download0/hui/dev/app.log` beside the executable and keep the previous run's log as `app.prev.log`. Read that file before reporting a hang or a silent exit.
+- Some homebrew reopen stdout and stderr into their own storage before `main`, so the title's own output, including the reason it exits, is not in `run.log`. Titles built on ps5-homebrew-ui, such as CD Player (GAME00000), Afterglow (GAME00000) and Surround Sound Studio (GAME00000), write `download0/hui/dev/app.log` beside the executable and keep the previous run's log as `app.prev.log`. Read that file before reporting a hang or a silent exit.
 - On Windows the title needs a signed-in desktop. Started from an SSH session (session 0) it has no usable window. Start it inside the user's session instead, for example with a scheduled task that runs interactively. A newly created task does not start on battery power by default and fails silently; allow that in its settings.
 
 ## Check the GPU and the caches
@@ -137,7 +137,7 @@ The table groups saved outcomes by title and by cold or warm run label. A run wi
 Use the opt-in performance profile from an interactive terminal to produce the native evidence required by the [performance report](../../.github/ISSUE_TEMPLATE/performance.yml):
 
 ```sh
-python tools/title_run.py PPSA00001 --games games --build build --profile performance --trace-seconds 30:10 --warmup-seconds 60 --seconds 120 --runs 1 --scene "Level and position, fixed camera, default settings"
+python tools/title_run.py GAME00000 --games games --build build --profile performance --trace-seconds 30:10 --warmup-seconds 60 --seconds 120 --runs 1 --scene "Level and position, fixed camera, default settings"
 ```
 
 Supply exactly one title ID and either `--trace-frames START:COUNT` or `--trace-seconds START:LENGTH`. The native window starts at presents, as described under [Performance trace](BUILD.md#performance-trace); `--seconds` is the process deadline, so allow time to reach and finish the window. Performance defaults to one capture; `--runs` requests more. Each capture has a bounded warm-up followed by a restart from the same staged work and caches, using one console for the invocation. A warm-up that crashes or requires forced termination prevents the capture. Cache-disabling settings are rejected. `--scene` records the operator's description; a restart does not prove the intended scene was reached or its shaders were warmed. Keep the scene, settings and inputs matched yourself.
@@ -172,7 +172,7 @@ Create an `aps5-presentmon-series/1` JSON manifest. Replace the example SHA-256 
   "presentmon_version": "<console version>",
   "duration_s": 10,
   "context": {
-    "title_id": "PPSA00001", "content_version": "1.0", "scene": "Fixed camera at the save point",
+    "title_id": "GAME00000", "content_version": "1.0", "scene": "Fixed camera at the save point",
     "cpu": "CPU model", "gpu": "GPU model", "driver": "Driver version", "os": "Windows build",
     "resolution": "1920x1080", "settings": "Defaults, windowed at 60 Hz, AC power", "cache_state": "warm",
     "save": "<save SHA-256>", "input": "none"

@@ -184,21 +184,21 @@ class RecipeTests(ReplayFixture):
             del field["environment"]
 
     def test_kyty_title_id_is_a_portable_cache_name(self):
-        self.recipe["kyty_title_id"] = "PPSA01234-test_1"
-        self.assertEqual(self.validate()["kyty_title_id"], "PPSA01234-test_1")
+        self.recipe["kyty_title_id"] = "GAME00000-test_1"
+        self.assertEqual(self.validate()["kyty_title_id"], "GAME00000-test_1")
         for value in (None, 123, "", "x" * 129, "../title", "wrong.ext", "bad\\name", "é", "nul", "COM1"):
             self.recipe["kyty_title_id"] = value
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "portable title ID"):
                 self.validate()
 
     def test_kyty_title_mode_keeps_launch_reports_out_of_the_runtime(self):
-        self.recipe["kyty_title_id"] = "PPSA01234"
+        self.recipe["kyty_title_id"] = "GAME00000"
         for scope in (self.recipe, self.recipe["arms"]["candidate"]):
             scope["environment"] = {"APS5_REPORT": "1"}
             with self.assertRaisesRegex(ValueError, "requires APS5_REPORT=0"):
                 self.validate()
             scope["environment"] = {"APS5_REPORT": "0"}
-            self.assertEqual(self.validate()["kyty_title_id"], "PPSA01234")
+            self.assertEqual(self.validate()["kyty_title_id"], "GAME00000")
 
     def test_stage_replay_runtime_copies_files_and_rejects_changed_bytes(self):
         source = self.root / "baseline"
@@ -367,7 +367,7 @@ class RunnerTests(ReplayFixture):
                     self.assertEqual(command[-4:], ["--strict", "--no-synthesize", "--repeat", "1"])
 
     def test_kyty_warmups_seed_only_their_own_shader_store(self):
-        title = "PPSA01234"
+        title = "GAME00000"
         self.recipe.update(kyty_title_id=title, warmups=2, trials=2)
         report = self.run_comparison()
         self.assertTrue(report["complete"], report["issues"])
@@ -398,7 +398,7 @@ class RunnerTests(ReplayFixture):
         self.assertIn("Kyty seed staged", (output / "report.md").read_text(encoding="utf-8"))
 
     def test_kyty_cold_trials_have_no_seed(self):
-        self.recipe.update(kyty_title_id="PPSA01234", warmups=0, trials=2)
+        self.recipe.update(kyty_title_id="GAME00000", warmups=0, trials=2)
         report = self.run_comparison()
         self.assertTrue(report["complete"], report["issues"])
         self.assertEqual(len(report["runs"]), 4)
@@ -408,7 +408,7 @@ class RunnerTests(ReplayFixture):
             self.assertEqual(run["assessment"]["kyty_shader_store"]["loads"]["modules"], 0)
 
     def test_kyty_warmup_requires_a_shader_store(self):
-        self.recipe.update(kyty_title_id="PPSA01234", trials=1)
+        self.recipe.update(kyty_title_id="GAME00000", trials=1)
         self.kyty_write_store = False
         report = self.run_comparison()
         self.assertFalse(report["complete"])
@@ -416,7 +416,7 @@ class RunnerTests(ReplayFixture):
         self.assertEqual([run["phase"] for run in report["runs"]], ["warmup"])
 
     def test_kyty_measured_trials_require_the_expected_seed(self):
-        self.recipe.update(kyty_title_id="PPSA01234", trials=1)
+        self.recipe.update(kyty_title_id="GAME00000", trials=1)
         with mock.patch.object(runner, "_advance_shader_store"):
             report = self.run_comparison()
         trials = [run for run in report["runs"] if run["phase"] == "trial"]
@@ -425,7 +425,7 @@ class RunnerTests(ReplayFixture):
             self.assertIn("Kyty shader-store seed does not match the replay recipe", run["assessment"]["issues"])
 
     def test_kyty_unproven_seed_load_is_unhealthy_online_and_offline(self):
-        self.recipe.update(kyty_title_id="PPSA01234", trials=1)
+        self.recipe.update(kyty_title_id="GAME00000", trials=1)
         zero = "Shader cache: loaded 0 programs, 0 modules, 0 pipelines in 0 ms\n"
         positive = "Shader cache: loaded 1 programs, 1 modules, 1 pipelines in 0 ms\n"
         for index, (log, issue) in enumerate((("", "loaded no modules"), (zero, "loaded no modules"),

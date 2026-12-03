@@ -174,7 +174,7 @@ void TestTitleIdValidationWithBackupIcon() {
     dummyIcon.data_size = sizeof(dummyIconBuf);
 
     SceSaveDataTitleId invalidTitleId{};
-    std::memcpy(invalidTitleId.data, "CUSA88888", sizeof("CUSA88888"));
+    std::memcpy(invalidTitleId.data, "GAME00000", sizeof("GAME00000"));
 
     SaveDataCheckBackupData check{};
     check.dir_name = &dirName;
@@ -190,7 +190,7 @@ void TestTitleIdValidationWithBackupIcon() {
     Require(sceSaveDataCheckBackupData(&check) == 0);
 
     SceSaveDataTitleId matchingTitleId{};
-    std::memcpy(matchingTitleId.data, "PPSA00000", sizeof("PPSA00000"));
+    std::memcpy(matchingTitleId.data, "GAME00000", sizeof("GAME00000"));
     check.title_id = &matchingTitleId;
     Require(sceSaveDataCheckBackupData(&check) == 0);
 }
@@ -238,7 +238,7 @@ int main() {
     const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
     std::filesystem::create_directories(paramJson.parent_path());
     std::ofstream paramStream(paramJson, std::ios::binary | std::ios::trunc);
-    paramStream << "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
+    paramStream << "{\"titleId\":\"GAME00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
     paramStream.close();
 
     Require(sceSaveDataInitialize3(nullptr) == 0);

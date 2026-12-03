@@ -156,7 +156,7 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    EnterTitleDirectory("CUSA00000");
+    EnterTitleDirectory("GAME00000");
     constexpr int invalidPointer = static_cast<int>(0x80B50002);
     constexpr int invalidValue = static_cast<int>(0x80B50003);
     constexpr int badParse = static_cast<int>(0x80B50007);

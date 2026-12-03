@@ -47,8 +47,8 @@ TRUNCATED_BASE = {
         "modified": False
     },
     "game": {
-        "titleId": "PPSA12345",
-        "contentId": "UP9000-PPSA12345_00-EXAMPLE00000000A",
+        "titleId": "GAME00000",
+        "contentId": "UP9000-GAME00000_00-EXAMPLE00000000A",
         "contentVersion": "01.002.000",
         "name": "Example Game"
     },
@@ -465,8 +465,8 @@ class RejectionTests(ReportTests):
                 self.assertEqual(self.errors(document), [])
 
     def test_malformed_values_are_rejected(self):
-        cases = [(("run", "id"), "3F9A1C07B2D84E5F9A6C0D1E2B3A4F56"), (("run", "id"), "3f9a"), (("game", "titleId"), "ppsa12345"),
-                 (("game", "titleId"), "PPSA1234"), (("game", "titleId"), "PPSA123456"), (("anyps5", "commit"), "abc123"),
+        cases = [(("run", "id"), "3F9A1C07B2D84E5F9A6C0D1E2B3A4F56"), (("run", "id"), "3f9a"), (("game", "titleId"), "GAME00000"),
+                 (("game", "titleId"), "GAME00000"), (("game", "titleId"), "GAME00000"), (("anyps5", "commit"), "abc123"),
                  (("generated",), "2026-10-29 12:00:00"), (("generated",), "2026-10-29T12:00:00+13:00"), (("version",), 2),
                  (("format",), "anyps5-run"), (("run", "seconds"), -1), (("run", "seconds"), float("inf")), (("run", "seconds"), 1e12),
                  (("run", "framesPresented"), 1.5), (("run", "exitCode"), 1.5), (("system", "ramGiB"), 0), (("system", "gpu", "vulkan"), "1.3"),

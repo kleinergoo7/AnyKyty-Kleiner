@@ -44,7 +44,7 @@ print("summary records=9 manifest_modules=4 manifest_skipped=0 code_only=3 progr
 
 REPORT = {
     "anyps5": {"commit": "0123456789ab", "release": None, "modified": False},
-    "game": {"titleId": "PPSA00001"},
+    "game": {"titleId": "GAME00000"},
     "system": {"gpu": {"vendor": "NVIDIA", "name": "NVIDIA GeForce RTX 4080 SUPER", "driver": "570.153.02", "vulkan": "1.4.303"}},
 }
 
@@ -62,7 +62,7 @@ def make_probe(directory, rows=ROWS, note="a note from the probe"):
     return launcher
 
 
-def make_cache(game, name="PPSA00001_01.000.000.code", age=0):
+def make_cache(game, name="GAME00000_01.000.000.code", age=0):
     folder = game / "_PipelineCache"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / name
@@ -118,7 +118,7 @@ class ParseTests(unittest.TestCase):
         _, rows, _, _ = rt_survey.parse_probe("\n".join(ROWS))
         document = {
             "format": rt_survey.FORMAT,
-            "title": {"id": "PPSA00001", "version": "01.000.000"},
+            "title": {"id": "GAME00000", "version": "01.000.000"},
             "anyKyty": {"commit": "abc", "modified": False},
             "host": {"gpu": {"name": "GPU", "driver": "1", "vulkan": "1.4", "source": "log"}, "subgroup": 32, "subgroupSource": "log",
                      "os": "Linux", "machine": "x86_64"},
@@ -168,9 +168,9 @@ class SurveyTests(unittest.TestCase):
     def test_writes_the_json_and_the_text(self):
         code, stdout, _ = self.run_main("--report", str(self.report))
         self.assertEqual(code, 0)
-        document = json.loads((self.out / "rt-survey-PPSA00001-01.000.000.json").read_text(encoding="utf-8"))
+        document = json.loads((self.out / "rt-survey-GAME00000-01.000.000.json").read_text(encoding="utf-8"))
         self.assertEqual(document["format"], "rt-survey/1")
-        self.assertEqual(document["title"], {"id": "PPSA00001", "version": "01.000.000"})
+        self.assertEqual(document["title"], {"id": "GAME00000", "version": "01.000.000"})
         self.assertEqual(document["anyKyty"]["commit"], "0123456789ab")
         self.assertEqual(document["anyKyty"]["commitSource"], "run-report")
         self.assertEqual(document["anyKyty"]["probeBuild"], "abc123def456")
@@ -181,10 +181,10 @@ class SurveyTests(unittest.TestCase):
         self.assertEqual(len(document["programs"]), 5)
         self.assertEqual(document["totals"]["intersections"], 24)
         self.assertEqual(document["notes"], ["a note from the probe"])
-        text = (self.out / "rt-survey-PPSA00001-01.000.000.txt").read_text(encoding="utf-8")
-        self.assertIn("PPSA00001", text)
+        text = (self.out / "rt-survey-GAME00000-01.000.000.txt").read_text(encoding="utf-8")
+        self.assertIn("GAME00000", text)
         self.assertIn("NVIDIA GeForce RTX 4080 SUPER", text)
-        self.assertIn("rt-survey-PPSA00001-01.000.000.json", stdout)
+        self.assertIn("rt-survey-GAME00000-01.000.000.json", stdout)
 
     def test_keeps_diagnostics_with_the_reported_wave_and_input_source(self):
         recorded = ROWS[1] + " diagnostics=missing_tlas_source:2,no_form_or_host_query:1"
@@ -193,7 +193,7 @@ class SurveyTests(unittest.TestCase):
         self.probe = make_probe(self.root, [recorded, guessed])
         code, output, error = self.run_main("--report", str(self.report))
         self.assertEqual(code, 0, error)
-        document = json.loads((self.out / "rt-survey-PPSA00001-01.000.000.json").read_text(encoding="utf-8"))
+        document = json.loads((self.out / "rt-survey-GAME00000-01.000.000.json").read_text(encoding="utf-8"))
         self.assertEqual([(row["source"], row["wave"], row["diagnostics"]) for row in document["programs"]], [
             ("manifest", 32, {"missing_tlas_source": 2, "no_form_or_host_query": 1}),
             ("code", 64, {"local_flat_scratch": 1}),
@@ -217,19 +217,19 @@ class SurveyTests(unittest.TestCase):
         self.probe = make_probe(self.root, note=note)
         code, output, error = self.run_main("--report", str(self.report))
         self.assertEqual(code, 0, error)
-        written = (self.out / "rt-survey-PPSA00001-01.000.000.json").read_text(encoding="utf-8")
-        written += (self.out / "rt-survey-PPSA00001-01.000.000.txt").read_text(encoding="utf-8")
+        written = (self.out / "rt-survey-GAME00000-01.000.000.json").read_text(encoding="utf-8")
+        written += (self.out / "rt-survey-GAME00000-01.000.000.txt").read_text(encoding="utf-8")
         for text in (written, output):
             self.assertNotIn("2001:db8", text)
             self.assertNotIn("fe80", text)
             self.assertNotIn("eth0", text)
-        document = json.loads((self.out / "rt-survey-PPSA00001-01.000.000.json").read_text(encoding="utf-8"))
+        document = json.loads((self.out / "rt-survey-GAME00000-01.000.000.json").read_text(encoding="utf-8"))
         self.assertEqual(document["notes"], ["peer <ip> link <ip> kept C++20 shader:phase 00:11"])
         self.assertIn("peer <ip> link <ip> kept C++20 shader:phase 00:11", written)
 
     def test_host_settings_reach_the_probe(self):
         self.run_main("--report", str(self.report), "--subgroup", "64", "--lds-limit", "65536")
-        document = json.loads((self.out / "rt-survey-PPSA00001-01.000.000.json").read_text(encoding="utf-8"))
+        document = json.loads((self.out / "rt-survey-GAME00000-01.000.000.json").read_text(encoding="utf-8"))
         self.assertEqual(document["host"]["subgroup"], 64)
         self.assertEqual(document["host"]["subgroupSource"], "option")
         self.assertEqual(document["probe"], {"oracle": 1, "subgroup": 64, "ldsLimitBytes": 65536})
@@ -242,7 +242,7 @@ class SurveyTests(unittest.TestCase):
         )
         code, _, _ = self.run_main("--log", str(log))
         self.assertEqual(code, 0)
-        document = json.loads((self.out / "rt-survey-PPSA00001-01.000.000.json").read_text(encoding="utf-8"))
+        document = json.loads((self.out / "rt-survey-GAME00000-01.000.000.json").read_text(encoding="utf-8"))
         self.assertEqual(document["host"]["gpu"]["name"], "AMD Radeon RX 7900 XTX")
         self.assertEqual(document["host"]["gpu"]["source"], "log")
         self.assertEqual((document["host"]["subgroup"], document["host"]["subgroupSource"]), (64, "log"))
@@ -252,7 +252,7 @@ class SurveyTests(unittest.TestCase):
     def test_vendor_decides_the_subgroup_without_a_log(self):
         code, _, _ = self.run_main()
         self.assertEqual(code, 0)
-        document = json.loads((self.out / "rt-survey-PPSA00001-01.000.000.json").read_text(encoding="utf-8"))
+        document = json.loads((self.out / "rt-survey-GAME00000-01.000.000.json").read_text(encoding="utf-8"))
         self.assertEqual(document["host"]["gpu"]["name"], None)
         self.assertEqual((document["host"]["subgroup"], document["host"]["subgroupSource"]), (32, "default"))
 
@@ -260,36 +260,36 @@ class SurveyTests(unittest.TestCase):
         (self.game / "anyps5-report.json").write_text(json.dumps(REPORT), encoding="utf-8")
         code, _, _ = self.run_main()
         self.assertEqual(code, 0)
-        document = json.loads((self.out / "rt-survey-PPSA00001-01.000.000.json").read_text(encoding="utf-8"))
+        document = json.loads((self.out / "rt-survey-GAME00000-01.000.000.json").read_text(encoding="utf-8"))
         self.assertEqual(document["anyKyty"]["commit"], "0123456789ab")
         self.assertEqual(document["host"]["gpu"]["name"], "NVIDIA GeForce RTX 4080 SUPER")
 
     def test_a_report_of_another_title_is_ignored(self):
-        other = dict(REPORT, game={"titleId": "PPSA99999"})
+        other = dict(REPORT, game={"titleId": "GAME00000"})
         (self.game / "anyps5-report.json").write_text(json.dumps(other), encoding="utf-8")
         code, _, _ = self.run_main()
         self.assertEqual(code, 0)
-        document = json.loads((self.out / "rt-survey-PPSA00001-01.000.000.json").read_text(encoding="utf-8"))
+        document = json.loads((self.out / "rt-survey-GAME00000-01.000.000.json").read_text(encoding="utf-8"))
         self.assertEqual(document["anyKyty"]["commitSource"], "probe")
 
     def test_the_newest_cache_is_chosen_and_the_others_are_named(self):
-        make_cache(self.game, "PPSA00002_01.000.000.code", age=3600)
+        make_cache(self.game, "GAME00000_01.000.000.code", age=3600)
         code, stdout, _ = self.run_main("--report", str(self.report))
         self.assertEqual(code, 0)
-        self.assertTrue((self.out / "rt-survey-PPSA00001-01.000.000.json").is_file())
-        self.assertFalse((self.out / "rt-survey-PPSA00002-01.000.000.json").exists())
+        self.assertTrue((self.out / "rt-survey-GAME00000-01.000.000.json").is_file())
+        self.assertFalse((self.out / "rt-survey-GAME00000-01.000.000.json").exists())
         self.assertIn("1 older cache file(s) were left out", stdout)
 
     def test_a_title_can_be_chosen(self):
-        make_cache(self.game, "PPSA00002_02.001.000.code", age=3600)
-        code, _, _ = self.run_main("--title", "PPSA00002", "--report", str(self.report))
+        make_cache(self.game, "GAME00000_02.001.000.code", age=3600)
+        code, _, _ = self.run_main("--title", "GAME00000", "--report", str(self.report))
         self.assertEqual(code, 0)
-        self.assertTrue((self.out / "rt-survey-PPSA00002-02.001.000.json").is_file())
+        self.assertTrue((self.out / "rt-survey-GAME00000-02.001.000.json").is_file())
 
     def test_a_shared_manifest_name_is_not_a_cache(self):
-        (self.game / "_PipelineCache" / "PPSA00001_01.000.000.shared.kpm").write_text("x", encoding="utf-8")
-        (self.game / "_PipelineCache" / "PPSA00001.shaders").write_text("x", encoding="utf-8")
-        self.assertEqual([path.name for path in rt_survey.cache_files(self.game / "_PipelineCache")], ["PPSA00001_01.000.000.code"])
+        (self.game / "_PipelineCache" / "GAME00000_01.000.000.shared.kpm").write_text("x", encoding="utf-8")
+        (self.game / "_PipelineCache" / "GAME00000.shaders").write_text("x", encoding="utf-8")
+        self.assertEqual([path.name for path in rt_survey.cache_files(self.game / "_PipelineCache")], ["GAME00000_01.000.000.code"])
 
     def test_no_cache_says_what_to_do(self):
         empty = self.root / "empty"

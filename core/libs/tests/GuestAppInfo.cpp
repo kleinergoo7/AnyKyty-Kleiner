@@ -24,7 +24,7 @@ struct AppInfo {
 
 static void WriteParamSfo(const std::filesystem::path& path) {
     const char title[] = "Example";
-    const char titleId[] = "CUSA00000";
+    const char titleId[] = "GAME00000";
     const char keys[16] = "TITLE\0TITLE_ID";
     unsigned char bytes[86] = {0, 'P', 'S', 'F', 1, 1, 0, 0, 52, 0, 0, 0, 68, 0, 0, 0, 2, 0, 0, 0,
                                0, 0, 4, 2, 8, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0,
@@ -67,20 +67,20 @@ int main(int argc, char** argv) {
         std::filesystem::current_path(argv[2]);
         AppInfo info{};
         Require(sceKernelGetAppInfo(getpid_nid_postfix(), &info) == 0);
-        Require(std::strcmp(info.titleId, "CUSA00000") == 0);
+        Require(std::strcmp(info.titleId, "GAME00000") == 0);
         return 0;
     }
     const auto previous = std::filesystem::current_path();
     const auto root = EnterTemporaryRoot("guest_app_info_");
     std::filesystem::create_directories(root / "app0" / "sce_sys");
     WriteParamSfo(root / "app0" / "sce_sys" / "param.sfo");
-    std::ofstream(root / "app0" / "sce_sys" / "param.json") << "{\n  \"contentId\": \"IV0000-PPSA97358_00-XPSEMU0000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"XPSemu\"}},\n  \"titleId\": \"PPSA97358\"\n}\n";
+    std::ofstream(root / "app0" / "sce_sys" / "param.json") << "{\n  \"contentId\": \"IV0000-GAME00000_00-XPSEMU0000000000\",\n  \"localizedParameters\": {\"defaultLanguage\": \"en-US\", \"en-US\": {\"titleName\": \"XPSemu\"}},\n  \"titleId\": \"GAME00000\"\n}\n";
     AppInfo info;
     std::memset(&info, 0x5a, sizeof(info));
     const int self = getpid_nid_postfix();
     Require(sceKernelGetAppInfo(self, &info) == 0);
     Require(info.appId == 1);
-    Require(std::strcmp(info.titleId, "PPSA97358") == 0);
+    Require(std::strcmp(info.titleId, "GAME00000") == 0);
     Require(info.unknown1 == 0);
     Require(static_cast<std::uint8_t>(info.unknown2[0x3a]) == 0x5a);
     std::uint8_t wide[0x100];
@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
     std::memset(expected, 0, 0x58);
     const std::uint32_t appId = 1;
     std::memcpy(expected, &appId, sizeof(appId));
-    std::memcpy(expected + 0x10, "PPSA97358", 10);
+    std::memcpy(expected + 0x10, "GAME00000", 10);
     std::memset(expected + 0x50, 0xff, 4);
     Require(std::memcmp(wide, expected, sizeof(wide)) == 0);
     std::memset(wide, 0xff, sizeof(wide));

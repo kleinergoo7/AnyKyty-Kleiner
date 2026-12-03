@@ -38,9 +38,9 @@ Throughout the project, every function at every stage either **does exactly what
 ### Unknown function info
 
 - AudioIn and NpSessionSignaling exports added without an implementation have assumed signatures
-- Font, Http2, Net, Ssl, SystemService and libkernel exports imported by PPSA12544 and added without an implementation have unknown signatures
-- The Share, NpTrophy2, NpEntitlementAccess and WebBrowserDialog exports imported by PPSA12544's Unity plugins and added without an implementation have unknown signatures
-- Acm, GameLiveStreaming, Net, NpEntitlementAccess, VoiceQoS, WebBrowserDialog and libkernel exports imported by PPSA14632 and added without an implementation are declared without parameters; of the VoiceQoS ones only those still throwing remain so
+- Font, Http2, Net, Ssl, SystemService and libkernel exports imported by GAME00000 and added without an implementation have unknown signatures
+- The Share, NpTrophy2, NpEntitlementAccess and WebBrowserDialog exports imported by GAME00000's Unity plugins and added without an implementation have unknown signatures
+- Acm, GameLiveStreaming, Net, NpEntitlementAccess, VoiceQoS, WebBrowserDialog and libkernel exports imported by GAME00000 and added without an implementation are declared without parameters; of the VoiceQoS ones only those still throwing remain so
 
 ### Functional
 

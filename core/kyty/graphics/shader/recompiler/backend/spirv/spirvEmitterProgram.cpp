@@ -1510,6 +1510,14 @@ uint32_t ValueEmitContext::Ballot(IR::Value predicate) {
 	if (other_half == nullptr && quad_read && QuadLanes(state)) {
 		return QuadBallot(state, Def(predicate));
 	}
+	if (state.profile.guest_wave32 && other_half == nullptr) {
+		const auto ballot_type = TypeU32Vector(state, 4);
+		const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
+		const auto ballot      = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformBallot, ballot_type, ballot, scope,
+		                          Def(predicate));
+		return EmitGuestWaveBallot(state, ballot);
+	}
 	const auto ballot_type = TypeU32Vector(state, 4);
 	const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
 	const auto low         = state.builder.AllocateId();
@@ -1556,6 +1564,12 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
 	if (other_half == nullptr && quad_read && QuadLanes(state)) {
 		return QuadShuffle(state, type, Arg(inst, index), lane);
+	}
+	if (state.profile.guest_wave32 && other_half == nullptr) {
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, result, scope,
+		                          Arg(inst, index), EmitHostSubgroupLane(state, lane));
+		return result;
 	}
 	const auto low   = state.builder.AllocateId();
 	if (other_half == nullptr) {

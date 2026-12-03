@@ -9,7 +9,7 @@
 
 ### Silent stubs
 
-- [sceSharePlaySetProhibition](../../../core/libs/prx/libSceSharePlay/Export.cpp) (libSceSharePlay) - `int sceSharePlaySetProhibition(enum mode)` from the [Orbital type database](https://github.com/AlexAltea/orbital/blob/b321fcdbd700cc02da1cb1ad25412781d5ec73c6/tools/ida/db_types.json). After `sceSharePlayInitialize`, modes 0, 1 and 2 return 0 and restrict nothing, because the host has no Share Play session; any other mode returns 0x810E0001 (SCE_SHARE_PLAY_ERROR_INVALID_ARGS). Mode 2 is the value a PS4 title (CUSA01709 01.02) passes, once, after initializing Share Play; what each mode prohibits and console behavior for other values are not measured. Closes when: measured on a console
+- [sceSharePlaySetProhibition](../../../core/libs/prx/libSceSharePlay/Export.cpp) (libSceSharePlay) - `int sceSharePlaySetProhibition(enum mode)` from the [Orbital type database](https://github.com/AlexAltea/orbital/blob/b321fcdbd700cc02da1cb1ad25412781d5ec73c6/tools/ida/db_types.json). After `sceSharePlayInitialize`, modes 0, 1 and 2 return 0 and restrict nothing, because the host has no Share Play session; any other mode returns 0x810E0001 (SCE_SHARE_PLAY_ERROR_INVALID_ARGS). Mode 2 is the value a PS4 title (GAME00000 01.02) passes, once, after initializing Share Play; what each mode prohibits and console behavior for other values are not measured. Closes when: measured on a console
 - [sceSharePlayGetCurrentConnectionInfo, sceSharePlayGetCurrentConnectionInfoA](../../../core/libs/prx/libSceSharePlay/Export.cpp) - returning `0x810E0001` for unwritable output pointers is a host-safety fallback with console behavior unmeasured.
 
 ### Functional

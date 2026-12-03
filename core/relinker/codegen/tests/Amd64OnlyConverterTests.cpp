@@ -400,7 +400,7 @@ void goldenBodies() {
     const Codegen::Sse4aLowering lowering;
     const auto outOfLine = [&](const Bytes& site, const Bytes& expected, const std::size_t returnBranchOffset) {
         const auto operands = Codegen::DecodeSse4a(site.data(), site.size());
-        require(!lowering.LowerInPlace(operands, site.size()).has_value(), "Demon's Souls site unexpectedly qualified for an in-place lowering");
+        require(!lowering.LowerInPlace(operands, site.size()).has_value(), "Game 6 site unexpectedly qualified for an in-place lowering");
         const auto body = lowering.LowerOutOfLine(operands);
         require(body.ReturnBranchOffset == returnBranchOffset, "Stub return branch is at the wrong offset");
         require(body.Bytes == expected, "Stub body differs from the golden encoding");

@@ -10,7 +10,7 @@ const binding = (action, type = 'KEY', value = 'F') => ({action, type, value});
 
 test('exports the shared name or the exact title profile name', () => {
     assert.equal(inputFilename(''), 'anyps5-input.ini');
-    assert.equal(inputFilename('PPSA29802'), 'anyps5-input.PPSA29802.ini');
+    assert.equal(inputFilename('GAME00000'), 'anyps5-input.GAME00000.ini');
     assert.equal(inputFilename('Demo-01_a'), 'anyps5-input.Demo-01_a.ini');
 });
 
@@ -19,7 +19,7 @@ test('title names use the native length limit and reject invalid filename charac
     const [, limit] = source.match(/MaxTitleIdLength = (\d+);/u);
     const longestId = 'A'.repeat(Number(limit));
     assert.equal(inputFilename(longestId), `anyps5-input.${longestId}.ini`);
-    for (const invalid of [`${longestId}A`, '../PPSA29802', 'foo\\bar', 'with space', ' ', 'C:demo', 'Títle', 'PPSA29802\n', null]) {
+    for (const invalid of [`${longestId}A`, '../GAME00000', 'foo\\bar', 'with space', ' ', 'C:demo', 'Títle', 'GAME00000\n', null]) {
         assert.equal(inputFilename(invalid), undefined);
     }
 });

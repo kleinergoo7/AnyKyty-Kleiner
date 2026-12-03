@@ -259,7 +259,7 @@ int main() {
     Require(access_nid_postfix("/custom_dlc1/sample1.txt", 0) == -1);
     Require(sceAppContentAddcontUnmount(&mountPoint1) == ErrorNotFound);
 
-    Require(sceAppContentGetAddcontInfoByEntitlementId("UP0000-PPSA00000_00-ADDCONT000000001", &info) == ErrorDrmNoEntitlement);
+    Require(sceAppContentGetAddcontInfoByEntitlementId("UP0000-GAME00000_00-ADDCONT000000001", &info) == ErrorDrmNoEntitlement);
     uint32_t iroHits = 0x5a5a5a5a;
     Require(sceAppContentGetAddcontInfoListByIroTag(1, nullptr, 0, &iroHits) == 0);
     Require(iroHits == 0);

@@ -769,28 +769,28 @@ class LoadCatalogTests(unittest.TestCase):
 
     def test_returns_numbered_entries_for_the_title_and_version(self):
         text = json.dumps({"format": 1, "entries": [
-            {"titleId": "PPSA00001", "contentVersion": "01.00"},
-            {"titleId": "PPSA00002", "contentVersion": "01.00"},
+            {"titleId": "GAME00000", "contentVersion": "01.00"},
+            {"titleId": "GAME00000", "contentVersion": "01.00"},
             "not an entry",
-            {"titleId": "PPSA00001", "contentVersion": "01.01"},
-            {"titleId": "PPSA00001", "contentVersion": "01.00", "id": "second"},
+            {"titleId": "GAME00000", "contentVersion": "01.01"},
+            {"titleId": "GAME00000", "contentVersion": "01.00", "id": "second"},
         ]})
         with tempfile.TemporaryDirectory() as directory:
-            entries = suggest_patches.load_catalog(self.catalog(directory, text), "PPSA00001", "01.00")
+            entries = suggest_patches.load_catalog(self.catalog(directory, text), "GAME00000", "01.00")
         self.assertEqual([number for number, _ in entries], [1, 5])
         self.assertEqual(entries[1][1]["id"], "second")
 
     def test_no_match_gives_an_empty_list(self):
         with tempfile.TemporaryDirectory() as directory:
             root = self.catalog(directory, '{"format": 1, "entries": []}')
-            self.assertEqual(suggest_patches.load_catalog(root, "PPSA00001", "01.00"), [])
+            self.assertEqual(suggest_patches.load_catalog(root, "GAME00000", "01.00"), [])
 
     def test_duplicate_keys_and_non_finite_numbers_are_refused(self):
         for text, message in (('{"format": 1, "entries": [{"a": 1, "a": 2}]}', "duplicate JSON key"),
                               ('{"format": 1, "entries": [{"a": Infinity}]}', "non-finite JSON number")):
             with self.subTest(message=message), tempfile.TemporaryDirectory() as directory:
                 with self.assertRaisesRegex(ValueError, message):
-                    suggest_patches.load_catalog(self.catalog(directory, text), "PPSA00001", "01.00")
+                    suggest_patches.load_catalog(self.catalog(directory, text), "GAME00000", "01.00")
 
 
 class PrintMetadataTests(unittest.TestCase):
@@ -823,9 +823,9 @@ class ValidateMetadataTests(unittest.TestCase):
         }
 
     def test_valid_metadata_is_returned_without_entry_core_fields(self):
-        entry = {"titleId": "PPSA00001", "contentVersion": "01.00", "patch": "p.toml", "targets": {}, **self.valid()}
+        entry = {"titleId": "GAME00000", "contentVersion": "01.00", "patch": "p.toml", "targets": {}, **self.valid()}
         self.assertEqual(suggest_patches.validate_metadata(entry), self.valid())
-        self.assertEqual(suggest_patches.validate_metadata({"titleId": "PPSA00001"}), {})
+        self.assertEqual(suggest_patches.validate_metadata({"titleId": "GAME00000"}), {})
 
     def test_each_invalid_field_is_refused_with_its_message(self):
         cases = (
@@ -857,7 +857,7 @@ class ValidateEntryTests(unittest.TestCase):
 
     def setup(self, directory, patch_text='format = 1\n[[patch]]\ntarget = "eboot.bin"\n'):
         (Path(directory) / "p.toml").write_text(patch_text, encoding="utf-8")
-        return {"titleId": "PPSA00001", "contentVersion": "01.00", "patch": "p.toml", "targets": {"eboot.bin": self.DIGEST}}
+        return {"titleId": "GAME00000", "contentVersion": "01.00", "patch": "p.toml", "targets": {"eboot.bin": self.DIGEST}}
 
     def test_valid_entry_returns_the_patch_lowercase_digests_and_metadata(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -34,12 +34,40 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${kytyShimSources}
 )
 add_dependencies(libSceAgcDriver agc_trace_revision)
-target_include_directories(libSceAgcDriver PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+target_include_directories(libSceAgcDriver PRIVATE
+        ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/kyty
+        ${CMAKE_SOURCE_DIR}/core/libs
+        ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceAgcDriver/KytyShim/include
+        ${CMAKE_BINARY_DIR}/core/kyty/generated
+        ${CMAKE_SOURCE_DIR}/3rdparty/fmt/include
+        ${CMAKE_SOURCE_DIR}/3rdparty/xxHash
+        ${CMAKE_SOURCE_DIR}/3rdparty/xbyak
+        ${CMAKE_SOURCE_DIR}/3rdparty/magic_enum/include/magic_enum
+        ${CMAKE_SOURCE_DIR}/3rdparty/tracy/public
+        ${CMAKE_SOURCE_DIR}/3rdparty/VulkanMemoryAllocator/include
+        ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Headers/include
+        ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include
+        ${CMAKE_SOURCE_DIR}/3rdparty/stb
+        ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
+        ${CMAKE_SOURCE_DIR}/3rdparty/ffx-api
+        ${CMAKE_SOURCE_DIR}/3rdparty/ZArchive/include
         ${CMAKE_CURRENT_BINARY_DIR}/generated)
+if(TARGET Kyty::gpu)
+    target_include_directories(libSceAgcDriver PRIVATE $<TARGET_PROPERTY:Kyty::gpu,INTERFACE_INCLUDE_DIRECTORIES>)
+endif()
 if(WIN32 AND NOT ANYPS5_KYTY_DLL)
     target_link_libraries(libSceAgcDriver PRIVATE "$<TARGET_PROPERTY:Kyty::gpu,ANYPS5_KYTY_ZSTD_ARCHIVE>")
 endif()
-target_link_libraries(libSceAgcDriver PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> SDL2-static libc libkernel ${CMAKE_DL_LIBS})
+target_link_libraries(libSceAgcDriver PRIVATE "${CMAKE_BINARY_DIR}/core/kyty/libkyty_gpu.a" SDL2-static libc libkernel ${CMAKE_DL_LIBS})
+target_link_libraries(libSceAgcDriver PRIVATE
+    libzstd_static
+    -Wl,--whole-archive "${CMAKE_BINARY_DIR}/core/kyty/libzarchive.a" -Wl,--no-whole-archive
+    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
+    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
+    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/fmt/libfmt.a"
+    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/xxHash/libxxhash.a"
+    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/tracy/libTracyClient.a")
 target_link_options(libSceAgcDriver PRIVATE LINKER:--undefined=SDL_ShowMessageBox)
 configure_windows_unwind(libSceAgcDriver)
 if(WIN32)

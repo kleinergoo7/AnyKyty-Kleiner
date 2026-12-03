@@ -8,8 +8,8 @@
     "modified": false
   },
   "game": {
-    "titleId": "PPSA12345",
-    "contentId": "UP9000-PPSA12345_00-EXAMPLE00000000A",
+    "titleId": "GAME00000",
+    "contentId": "UP9000-GAME00000_00-EXAMPLE00000000A",
     "contentVersion": "01.002.000",
     "name": "Example Game"
   },

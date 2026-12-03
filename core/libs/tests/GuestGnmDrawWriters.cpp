@@ -57,7 +57,7 @@ void Put32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t v
 
 void WriteSfo(const std::filesystem::path& directory, bool neo) {
     const std::array<std::string, 3> keys{"TITLE", "TITLE_ID", "ATTRIBUTE"};
-    const std::array<std::string, 2> text{"GNM draw test", "CUSA00000"};
+    const std::array<std::string, 2> text{"GNM draw test", "GAME00000"};
     std::vector<std::uint8_t> names, data;
     std::vector<std::uint8_t> bytes(20u + keys.size() * 16u);
     for (std::size_t i = 0u; i < keys.size(); ++i) {
@@ -110,7 +110,7 @@ public:
         if (mode == "base" || mode == "neo") WriteSfo(metadata, mode == "neo");
         else if (mode == "json") {
             std::ofstream file(metadata / "param.json");
-            file << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"GNM draw test"}}})";
+            file << R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"GNM draw test"}}})";
             Require(static_cast<bool>(file), "cannot write GNM draw param.json fixture");
         } else Require(mode == "none", "unknown GNM draw metadata mode");
         std::filesystem::current_path(root);

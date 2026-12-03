@@ -5473,7 +5473,10 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				image_descriptor_count += count;
 			}
 		}
-		EXIT_IF(!(pipeline.push_stages & NativeShaderStage(program.stage)));
+		// Mesh-as-compute pipelines are compute pipelines: their recorded push flag is
+		// authoritative, since the prepared program stage is still Mesh.
+		const bool mesh_as_compute = program.stage == ShaderType::Mesh && pipeline.mesh_record_push;
+		EXIT_IF(!mesh_as_compute && !(pipeline.push_stages & NativeShaderStage(program.stage)));
 	}
 	if (pipeline.uses_image_heap) {
 		m_context.GetImageHeap().Commit(buffer, pipeline_bind_point, pipeline.pipeline_layout);

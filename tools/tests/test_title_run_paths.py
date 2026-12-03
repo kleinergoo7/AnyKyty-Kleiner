@@ -17,8 +17,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("TITLE_RUN_SCRIPT", ROOT / "tools/title_run.py"))
-TITLE = "PPSA00001"
-OTHER = "PPSA00002"
+TITLE = "GAME00000"
+OTHER = "GAME00000"
 
 
 REAL_DATETIME = datetime.datetime

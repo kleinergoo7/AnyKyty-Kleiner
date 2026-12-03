@@ -919,7 +919,7 @@ void WritePs4ParamSfo() {
     std::ofstream file("app0/sce_sys/param.sfo", std::ios::binary | std::ios::trunc);
     file.write(reinterpret_cast<const char*>(header), sizeof(header));
     file.write(reinterpret_cast<const char*>(entries), sizeof(entries));
-    file << std::string("TITLE\0TITLE_ID\0\0\0\0\0\0", 20) << std::string("Example\0", 8) << "CUSA00000" << std::string("\0\0\0", 3);
+    file << std::string("TITLE\0TITLE_ID\0\0\0\0\0\0", 20) << std::string("Example\0", 8) << "GAME00000" << std::string("\0\0\0", 3);
     Check(static_cast<bool>(file), "cannot write the PS4 param.sfo");
 }
 

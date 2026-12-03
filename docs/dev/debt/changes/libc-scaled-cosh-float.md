@@ -2,7 +2,7 @@
 
 ## change [_FSinh and _FCosh]
 
-- [_FSinh](../../../core/libs/prx/libc/src/Math.cpp) (libc) - titles whose `libc.prx` contracts multiply-adds to FMA, such as PPSA13934, differ by one unit in the last place on about 3% of 600,000 sampled calls. The non-contracted sequence matches the `libc.prx` of PPSA07923 and PPSA05916 on those calls, run on a Windows host. NaN preference and payloads, signed zeros, infinite operands and range-error thresholds follow PRAGMATA's bundled `libc.prx`. The system `libSceLibcInternal` and nondefault flush-to-zero modes are unverified; a PS5 firmware 13.60 measurement found the earlier host-based `_FSinh(0.5, y)` one unit in the last place away for y of 0.5, 1 and 2.
+- [_FSinh](../../../core/libs/prx/libc/src/Math.cpp) (libc) - titles whose `libc.prx` contracts multiply-adds to FMA, such as GAME00000, differ by one unit in the last place on about 3% of 600,000 sampled calls. The non-contracted sequence matches the `libc.prx` of GAME00000 and GAME00000 on those calls, run on a Windows host. NaN preference and payloads, signed zeros, infinite operands and range-error thresholds follow PRAGMATA's bundled `libc.prx`. The system `libSceLibcInternal` and nondefault flush-to-zero modes are unverified; a PS5 firmware 13.60 measurement found the earlier host-based `_FSinh(0.5, y)` one unit in the last place away for y of 0.5, 1 and 2.
 
 ## add Functional
 

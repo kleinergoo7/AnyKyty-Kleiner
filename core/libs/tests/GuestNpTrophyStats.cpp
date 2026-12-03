@@ -229,7 +229,7 @@ struct Unlocks {
 };
 
 static void Remember(void* context, const NpTrophy2Unlock& unlock) {
-    Require(unlock.titleId == "PPSA00000" && unlock.userId == InitialUser && unlock.tick != 0, "an unlock does not carry its title, user and time");
+    Require(unlock.titleId == "GAME00000" && unlock.userId == InitialUser && unlock.tick != 0, "an unlock does not carry its title, user and time");
     static_cast<Unlocks*>(context)->trophies.emplace_back(unlock.serviceLabel, unlock.trophyId);
 }
 
@@ -455,7 +455,7 @@ int main() {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-trophy-stats-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(root);
     std::filesystem::current_path(root);
-    Write("app0/sce_sys/param.json", R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
+    Write("app0/sce_sys/param.json", R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}}})");
     const auto trophies = Ucp({{"tropconf.json", TropConf}, {"tropmeta_en-US.json", TropMeta}});
     const auto rules = Ucp({{"stats_definition.json", StatsDefinition}, {"stats_extraction.json", StatsExtraction}});
     Write("app0/sce_sys/trophy2/trophy00.ucp", trophies);

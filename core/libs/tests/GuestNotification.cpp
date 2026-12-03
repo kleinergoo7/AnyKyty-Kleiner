@@ -51,7 +51,7 @@ void TestSend() {
 }
 
 void TestSendById() {
-    std::string id = "PPSA99000";
+    std::string id = "GAME00000";
     std::string json = R"({"text":"Installed"})";
     Require(sceNotificationSendById(0, 0, Pointer(id), Pointer(json)) == 0, "send a notification by id");
     std::string longestId(Notification::IdCapacity, 'c');

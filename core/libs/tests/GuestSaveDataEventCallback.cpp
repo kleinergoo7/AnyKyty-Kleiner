@@ -177,7 +177,7 @@ SceSaveDataTitleId TitleId(const char* name) {
 
 int BackUp(const char* name) {
     const auto dirName = DirName(name);
-    const auto titleId = TitleId("PPSA00000");
+    const auto titleId = TitleId("GAME00000");
     SaveDataBackup backup{};
     backup.user_id = User;
     backup.title_id = &titleId;
@@ -202,7 +202,7 @@ void CheckDelivered(std::size_t index, int callback, void* userdata, std::uint32
     Check(call.event.type == type, what + " has type " + std::to_string(type) + ", got " + std::to_string(call.event.type));
     Check(call.event.error_code == 0, what + " has error 0, got " + std::to_string(call.event.error_code));
     Check(call.event.user_id == User, what + " names the user");
-    Check(std::strncmp(call.event.title_id.data, "PPSA00000", sizeof(call.event.title_id.data)) == 0, what + " names the title");
+    Check(std::strncmp(call.event.title_id.data, "GAME00000", sizeof(call.event.title_id.data)) == 0, what + " names the title");
     Check(std::strncmp(call.event.dir_name.data, dir, sizeof(call.event.dir_name.data)) == 0, what + " names the save " + dir);
     Check(call.thread != std::this_thread::get_id(), what + " runs on another thread than the caller");
     const auto polled = Poll(what);
@@ -267,7 +267,7 @@ void CheckBackupDelivery(int* firstTag) {
 
 void CheckUmountWithBackupDelivery(int* firstTag) {
     std::filesystem::create_directories("app0/sce_sys");
-    WriteText("app0/sce_sys/param.json", "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}");
+    WriteText("app0/sce_sys/param.json", "{\"titleId\":\"GAME00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}");
     auto dirName = DirName("mounted");
     SaveDataMount3 mount{};
     mount.user_id = User;

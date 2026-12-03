@@ -9,7 +9,7 @@ if(BUILD_TESTING)
     configure_windows_unwind(guest_app_inst_util_tests)
     set(appInstUtilRun ${CMAKE_CURRENT_BINARY_DIR}/guest_app_inst_util)
     file(WRITE ${appInstUtilRun}/app0/sce_sys/param.json
-        "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}},"
+        "{\"titleId\":\"GAME00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}},"
         "\"userDefinedParam1\":0,\"userDefinedParam2\":0,\"userDefinedParam3\":0,\"userDefinedParam4\":0}")
     add_test(NAME guest_app_inst_util COMMAND guest_app_inst_util_tests WORKING_DIRECTORY ${appInstUtilRun})
     if(WIN32)

@@ -2,7 +2,7 @@
 
 ## change [sceRudpProcessEvents, sceRudpNetFlush and sceRudpNetReceived]
 
-- [sceRudpProcessEvents and sceRudpNetFlush](../../../core/libs/prx/libSceRudp/Export.cpp) (libSceRudp) - there is no reliable-UDP stack on the host, and every `sceRudpWrite` and `sceRudpRead` call on a known context here reports `RUDP_ERROR_NOT_ACCEPTABLE` without queueing data while `sceRudpGetStatus` reports an idle context, so no context ever holds pending data to process or send; the two calls return success after `sceRudpInit` and `RUDP_ERROR_NOT_INITIALIZED` before it, as [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/rudp/rudp.cpp) returns OK from its stubs. PPSA03490 calls `sceRudpProcessEvents(0)` followed by `sceRudpNetFlush()` from its P2P service thread and ignores the first result.
+- [sceRudpProcessEvents and sceRudpNetFlush](../../../core/libs/prx/libSceRudp/Export.cpp) (libSceRudp) - there is no reliable-UDP stack on the host, and every `sceRudpWrite` and `sceRudpRead` call on a known context here reports `RUDP_ERROR_NOT_ACCEPTABLE` without queueing data while `sceRudpGetStatus` reports an idle context, so no context ever holds pending data to process or send; the two calls return success after `sceRudpInit` and `RUDP_ERROR_NOT_INITIALIZED` before it, as [shadPS4](https://github.com/shadps4-emu/shadPS4/blob/main/src/core/libraries/rudp/rudp.cpp) returns OK from its stubs. GAME00000 calls `sceRudpProcessEvents(0)` followed by `sceRudpNetFlush()` from its P2P service thread and ignores the first result.
 
 ## add Functional
 

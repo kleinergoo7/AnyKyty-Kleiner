@@ -26,7 +26,7 @@ SUMMARY = {
 
 
 IDENTITY = {"cpu": 'CPU "X"', "cpu_threads": 16, "memory_mib": 32000,
-            "title_id": "PPSA00000", "title": "Example", "content_version": "01.002.000"}
+            "title_id": "GAME00000", "title": "Example", "content_version": "01.002.000"}
 
 
 def child_decoder_rejects(text):
@@ -524,7 +524,7 @@ class PerformanceCompareTests(unittest.TestCase):
         self.baseline.update(IDENTITY)
         self.write(self.before, self.baseline)
         changes = {"cpu": "Other CPU", "cpu_threads": 8, "memory_mib": 16000,
-                   "title_id": "PPSA00001", "title": "Other title", "content_version": "01.003.000"}
+                   "title_id": "GAME00000", "title": "Other title", "content_version": "01.003.000"}
         for key, value in changes.items():
             with self.subTest(key=key):
                 candidate = {**self.candidate, **IDENTITY, key: value}

@@ -20,7 +20,7 @@ body:
     attributes:
       label: Title and scene
       description: Title ID and what the window covers (menu, level, position, cutscene).
-      placeholder: PPSA01325, main menu after the intro
+      placeholder: GAME00000, main menu after the intro
     validations:
       required: true
   - type: textarea

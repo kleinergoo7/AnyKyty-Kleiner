@@ -2,7 +2,7 @@
 
 ## change [fopen_s]
 
-- [fopen_s](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) - a null or unwritable `FILE **` calls the constraint handler with "fopen_s: bad FILE ** argument" and returns `EINVAL` (22) as a host-safety fallback (a payload process on firmware 11.60 got the same message and `EINVAL` from the console for a null `FILE **`, without a fault; an unwritable one is unmeasured), and a null filename or mode with "fopen_s: bad argument", each with `EINVAL` and a null pointer, as the `libc.prx` PPSA07923 and PPSA05916 ship does. A failed open returns the errno of the failure (2 for a missing folder on the console, firmware 11.60), as C11 K.3.5.2.1 leaves the nonzero value open and Microsoft's CRT returns errno; the titles' paths that open a file are not compared
+- [fopen_s](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc) - a null or unwritable `FILE **` calls the constraint handler with "fopen_s: bad FILE ** argument" and returns `EINVAL` (22) as a host-safety fallback (a payload process on firmware 11.60 got the same message and `EINVAL` from the console for a null `FILE **`, without a fault; an unwritable one is unmeasured), and a null filename or mode with "fopen_s: bad argument", each with `EINVAL` and a null pointer, as the `libc.prx` GAME00000 and GAME00000 ship does. A failed open returns the errno of the failure (2 for a missing folder on the console, firmware 11.60), as C11 K.3.5.2.1 leaves the nonzero value open and Microsoft's CRT returns errno; the titles' paths that open a file are not compared
 
 ## change [freopen_s]
 

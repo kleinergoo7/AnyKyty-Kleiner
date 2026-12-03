@@ -15,7 +15,7 @@ import performance_bisect
 
 GOOD = "1" * 40
 IDENTITY = {"os": "Linux", "gpu": "GPU", "driver": "Driver", "cpu": "CPU",
-            "title_id": "PPSA00000", "title": "Example", "content_version": "01.00"}
+            "title_id": "GAME00000", "title": "Example", "content_version": "01.00"}
 
 
 class RecipeTests(unittest.TestCase):
@@ -24,7 +24,7 @@ class RecipeTests(unittest.TestCase):
         game.mkdir()
         titles = root / "titles.json"
         titles.write_text("{}", encoding="utf-8")
-        return {"title_id": "PPSA00000", "build_commands": [["cmake", "--build", "{build_dir}"]],
+        return {"title_id": "GAME00000", "build_commands": [["cmake", "--build", "{build_dir}"]],
                 "build_dir": "build", "games": [str(game)], "titles": str(titles), "seconds": 20,
                 "repetitions": 3, "regression_pct": 5, "max_spread_pct": 3}
 
@@ -33,7 +33,7 @@ class RecipeTests(unittest.TestCase):
             root = Path(directory)
             path = root / "recipe.json"
             path.write_text(json.dumps(self.make_recipe(root)), encoding="utf-8-sig")
-            self.assertEqual(performance_bisect.load_recipe(path)["title_id"], "PPSA00000")
+            self.assertEqual(performance_bisect.load_recipe(path)["title_id"], "GAME00000")
 
     def test_loads_valid_recipe_and_normalizes_external_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -41,7 +41,7 @@ class RecipeTests(unittest.TestCase):
             recipe_path = root / "recipe.json"
             recipe_path.write_text(json.dumps(self.make_recipe(root)), encoding="utf-8")
             recipe = performance_bisect.load_recipe(recipe_path)
-            self.assertEqual(recipe["title_id"], "PPSA00000")
+            self.assertEqual(recipe["title_id"], "GAME00000")
             self.assertEqual(recipe["build_dir"], "build")
             self.assertEqual(recipe["repetitions"], 3)
             self.assertEqual(recipe["titles"], str((root / "titles.json").resolve()))
@@ -134,7 +134,7 @@ class RecipeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             text = json.dumps(self.make_recipe(root))
-            for name, value in (("regression_pct", "50"), ("title_id", '"PPSA00001"')):
+            for name, value in (("regression_pct", "50"), ("title_id", '"GAME00000"')):
                 with self.subTest(name=name):
                     path = root / f"duplicate-{name}.json"
                     path.write_text(text[:-1] + f', "{name}": {value}}}', encoding="utf-8")
@@ -147,40 +147,40 @@ class SummaryValidationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.json"
             summary = {"build": {"commit": GOOD[:7], "dirty": False}, "machine": IDENTITY}
-            for catalog in (None, [], "PPSA00000", 1):
+            for catalog in (None, [], "GAME00000", 1):
                 with self.subTest(catalog=catalog):
                     path.write_text(json.dumps(dict(summary, titles=catalog)), encoding="utf-8")
                     with self.assertRaisesRegex(ValueError, "missing machine or title data"):
-                        performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+                        performance_bisect.sample_summary(path, "GAME00000", GOOD)
 
     def test_sample_requires_clean_expected_commit_and_rendering_result(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.json"
             summary = {"build": {"commit": GOOD[:7], "dirty": False}, "machine": IDENTITY,
-                       "titles": {"PPSA00000": {"name": "Example", "version": "01.00",
+                       "titles": {"GAME00000": {"name": "Example", "version": "01.00",
                                                    "runs": [{"outcome": "rendering", "fps": 60}]}}}
             path.write_text(json.dumps(summary), encoding="utf-8")
-            self.assertEqual(performance_bisect.sample_summary(path, "PPSA00000", GOOD)["fps"], 60)
+            self.assertEqual(performance_bisect.sample_summary(path, "GAME00000", GOOD)["fps"], 60)
             summary["build"]["commit"] = GOOD[:9]
             path.write_text(json.dumps(summary), encoding="utf-8")
-            self.assertEqual(performance_bisect.sample_summary(path, "PPSA00000", GOOD)["fps"], 60)
+            self.assertEqual(performance_bisect.sample_summary(path, "GAME00000", GOOD)["fps"], 60)
             summary["build"]["commit"] = GOOD[:7]
             summary["build"]["dirty"] = True
             path.write_text(json.dumps(summary), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "not the requested clean commit"):
-                performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+                performance_bisect.sample_summary(path, "GAME00000", GOOD)
 
     def test_sample_rejects_non_rendering_and_non_finite_fps(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "summary.json"
             summary = {"build": {"commit": GOOD[:7], "dirty": False}, "machine": IDENTITY,
-                       "titles": {"PPSA00000": {"name": "Example", "version": "01.00",
+                       "titles": {"GAME00000": {"name": "Example", "version": "01.00",
                                                    "runs": [{"outcome": "stalled", "fps": 60}]}}}
             for outcome, fps in (("stalled", 60), ("rendering", math.inf), ("rendering", 0), ("rendering", 10**309)):
-                summary["titles"]["PPSA00000"]["runs"] = [{"outcome": outcome, "fps": fps}]
+                summary["titles"]["GAME00000"]["runs"] = [{"outcome": outcome, "fps": fps}]
                 path.write_text(json.dumps(summary), encoding="utf-8")
                 with self.subTest(outcome=outcome, fps=fps), self.assertRaisesRegex(ValueError, "did not render"):
-                    performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+                    performance_bisect.sample_summary(path, "GAME00000", GOOD)
 
 
 class MeasurementStabilityTests(unittest.TestCase):
@@ -286,7 +286,7 @@ build = pathlib.Path(args[args.index('--build') + 1])
 commit = subprocess.check_output(['git', '-C', str(build.parent), 'rev-parse', '--short', 'HEAD'], text=True).strip()
 target = out / 'run' / 'summary.json'
 target.parent.mkdir(parents=True)
-target.write_text(json.dumps({'build': {'commit': commit, 'dirty': False}, 'machine': {'os': 'Linux', 'gpu': 'GPU', 'driver': 'Driver', 'cpu': 'CPU'}, 'titles': {'PPSA00000': {'name': 'Example', 'version': '01.00', 'runs': [{'outcome': 'rendering', 'fps': 60.0}]}}}))
+target.write_text(json.dumps({'build': {'commit': commit, 'dirty': False}, 'machine': {'os': 'Linux', 'gpu': 'GPU', 'driver': 'Driver', 'cpu': 'CPU'}, 'titles': {'GAME00000': {'name': 'Example', 'version': '01.00', 'runs': [{'outcome': 'rendering', 'fps': 60.0}]}}}))
 """, encoding="utf-8")
             repo = root / "repo"
             repo.mkdir()
@@ -301,7 +301,7 @@ target.write_text(json.dumps({'build': {'commit': commit, 'dirty': False}, 'mach
             game.mkdir()
             titles = root / "titles.json"
             titles.write_text("{}", encoding="utf-8")
-            recipe = {"title_id": "PPSA00000", "games": [str(game)], "titles": str(titles), "seconds": 20, "content": None}
+            recipe = {"title_id": "GAME00000", "games": [str(game)], "titles": str(titles), "seconds": 20, "content": None}
             result_dir = root / "sample"
             with patch.object(performance_bisect, "TOOLS_DIR", tools):
                 sample = performance_bisect.run_sample(repo, repo / "build", result_dir, recipe, commit)
@@ -427,9 +427,9 @@ state = (build.parent / 'state').read_text(encoding='utf-8')
 fps = 54.0 if state in ('step-5', 'step-6', 'step-7') else 60.0
 target = out / 'run' / 'summary.json'
 target.parent.mkdir(parents=True)
-target.write_text(json.dumps({'build': {'commit': commit, 'dirty': False}, 'machine': {'os': 'Linux', 'gpu': 'GPU', 'driver': 'Driver', 'cpu': 'CPU'}, 'titles': {'PPSA00000': {'name': 'Example', 'version': '01.00', 'runs': [{'outcome': 'rendering', 'fps': fps}]}}}), encoding='utf-8')
+target.write_text(json.dumps({'build': {'commit': commit, 'dirty': False}, 'machine': {'os': 'Linux', 'gpu': 'GPU', 'driver': 'Driver', 'cpu': 'CPU'}, 'titles': {'GAME00000': {'name': 'Example', 'version': '01.00', 'runs': [{'outcome': 'rendering', 'fps': fps}]}}}), encoding='utf-8')
 """, encoding="utf-8")
-        recipe = {"title_id": "PPSA00000", "games": [], "titles": str(root / "titles.json"),
+        recipe = {"title_id": "GAME00000", "games": [], "titles": str(root / "titles.json"),
                   "seconds": 20, "content": None, "build_dir": "build", "repetitions": 3,
                   "regression_pct": 5.0, "max_spread_pct": 3.0,
                   "build_commands": [[sys.executable, "-c",
@@ -759,7 +759,7 @@ class FocusedInputEdgeTests(unittest.TestCase):
     def sample_fixture(self):
         return {"build": {"commit": GOOD[:12], "dirty": False},
                 "machine": {"os": "Linux", "gpu": "GPU", "driver": "Driver", "cpu": "CPU"},
-                "titles": {"PPSA00000": {"name": "Example", "version": "01.00",
+                "titles": {"GAME00000": {"name": "Example", "version": "01.00",
                                          "runs": [{"outcome": "rendering", "fps": 60.0}]}}}
 
     def test_sample_rejects_dirty_build_identity(self):
@@ -768,7 +768,7 @@ class FocusedInputEdgeTests(unittest.TestCase):
             summary["build"]["dirty"] = True
             path = self.write_summary(Path(directory), summary)
             with self.assertRaisesRegex(ValueError, "requested clean commit"):
-                performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+                performance_bisect.sample_summary(path, "GAME00000", GOOD)
 
 
     def test_recipe_rejects_empty_build_arguments(self):
@@ -861,11 +861,11 @@ class FocusedInputEdgeTests(unittest.TestCase):
     def test_sample_rejects_multiple_title_runs(self):
         with tempfile.TemporaryDirectory() as directory:
             summary = self.sample_fixture()
-            run = summary["titles"]["PPSA00000"]["runs"][0]
-            summary["titles"]["PPSA00000"]["runs"] = [run, dict(run)]
+            run = summary["titles"]["GAME00000"]["runs"][0]
+            summary["titles"]["GAME00000"]["runs"] = [run, dict(run)]
             path = self.write_summary(Path(directory), summary)
             with self.assertRaisesRegex(ValueError, "exactly one"):
-                performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+                performance_bisect.sample_summary(path, "GAME00000", GOOD)
 
 
     def test_sample_requires_gpu_identity(self):
@@ -874,7 +874,7 @@ class FocusedInputEdgeTests(unittest.TestCase):
             del summary["machine"]["gpu"]
             path = self.write_summary(Path(directory), summary)
             with self.assertRaisesRegex(ValueError, "missing machine"):
-                performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+                performance_bisect.sample_summary(path, "GAME00000", GOOD)
 
     def test_sample_requires_cpu_identity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -888,7 +888,7 @@ class FocusedInputEdgeTests(unittest.TestCase):
                         summary["machine"]["cpu"] = value
                     path = self.write_summary(root, summary)
                     with self.assertRaisesRegex(ValueError, "identity.*cpu"):
-                        performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+                        performance_bisect.sample_summary(path, "GAME00000", GOOD)
 
     def test_sample_requires_text_for_machine_and_title_identity(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -898,29 +898,29 @@ class FocusedInputEdgeTests(unittest.TestCase):
                     with self.subTest(field=field, value=value):
                         summary = self.sample_fixture()
                         if field == "title":
-                            summary["titles"]["PPSA00000"]["name"] = value
+                            summary["titles"]["GAME00000"]["name"] = value
                         else:
                             summary["machine"][field] = value
                         path = self.write_summary(root, summary)
                         with self.assertRaisesRegex(ValueError, f"identity.*{field}"):
-                            performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+                            performance_bisect.sample_summary(path, "GAME00000", GOOD)
 
     def test_sample_requires_content_version(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             summary = self.sample_fixture()
-            title = summary["titles"]["PPSA00000"]
+            title = summary["titles"]["GAME00000"]
             path = self.write_summary(root, summary)
-            sample = performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+            sample = performance_bisect.sample_summary(path, "GAME00000", GOOD)
             self.assertEqual(sample["identity"]["content_version"], "01.00")
 
             del title["version"]
             for fields in ({}, {"version": ""}, {"version": " \t"}, {"version": None}, {"version": 1}):
                 with self.subTest(fields=fields):
-                    summary["titles"]["PPSA00000"] = dict(title, **fields)
+                    summary["titles"]["GAME00000"] = dict(title, **fields)
                     path = self.write_summary(root, summary)
                     with self.assertRaisesRegex(ValueError, "missing a valid content version"):
-                        performance_bisect.sample_summary(path, "PPSA00000", GOOD)
+                        performance_bisect.sample_summary(path, "GAME00000", GOOD)
 
 
     def test_summary_uses_middle_pair_for_even_sample_count(self):
@@ -992,7 +992,7 @@ class FocusedInputEdgeTests(unittest.TestCase):
             root = Path(directory)
             game = root / "game"
             game.mkdir()
-            recipe = {"title_id": "PPSA00000", "games": [str(game)], "content": None,
+            recipe = {"title_id": "GAME00000", "games": [str(game)], "content": None,
                       "titles": str(root / "titles.json"), "seconds": 20}
             result = root / "result"
             with patch.object(performance_bisect, "TOOLS_DIR", root),                     patch.object(performance_bisect.subprocess, "run", side_effect=fake_runner),                     self.assertRaisesRegex(RuntimeError, "produced 2 summary files"):
@@ -1006,7 +1006,7 @@ class FocusedInputEdgeTests(unittest.TestCase):
             root = Path(directory)
             game = root / "game"
             game.mkdir()
-            recipe = {"title_id": "PPSA00000", "games": [str(game)], "content": None,
+            recipe = {"title_id": "GAME00000", "games": [str(game)], "content": None,
                       "titles": str(root / "titles.json"), "seconds": 20}
             with patch.object(performance_bisect.subprocess, "run",
                               return_value=SimpleNamespace(returncode=3, stdout="", stderr="runner failed")), \
@@ -1091,7 +1091,7 @@ class CheckpointTests(GitHistoryCase):
         self.output = self.root / "bisect-report.json"
         titles = self.root / "titles.json"
         titles.write_text("{}", encoding="utf-8")
-        self.recipe = {"title_id": "PPSA00000", "repetitions": 3, "regression_pct": 5.0,
+        self.recipe = {"title_id": "GAME00000", "repetitions": 3, "regression_pct": 5.0,
                        "max_spread_pct": 3.0, "titles": str(titles)}
         self.samples = []
         self.identity = IDENTITY

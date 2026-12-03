@@ -198,9 +198,9 @@ void TestLibcxxMutexForwardsValidation() {
 int main() {
     RequireThrows([] { sceAppInstUtilAppPrepareOverwritePkg("package:/test/overwrite.pkg"); });
     RequireThrows([] { sceAppInstUtilAppPrepareOverwritePkg(nullptr); });
-    RequireThrows([] { sceAppInstUtilAppRecoverApp("PPSA00000"); });
+    RequireThrows([] { sceAppInstUtilAppRecoverApp("GAME00000"); });
     RequireThrows([] { sceAppInstUtilAppRecoverApp(nullptr); });
-    RequireThrows([] { sceAppInstUtilAppUnInstallTheme("PPSA00000-THME00001"); });
+    RequireThrows([] { sceAppInstUtilAppUnInstallTheme("GAME00000-THME00001"); });
     RequireThrows([] { sceAppInstUtilAppUnInstallTheme(nullptr); });
     TestLibcxxMutexForwardsValidation();
     return 0;

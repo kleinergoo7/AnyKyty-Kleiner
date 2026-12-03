@@ -1,10 +1,10 @@
-title: "Game name (PPSA00000)"
+title: "Game name (GAME00000)"
 body:
   - type: markdown
     attributes:
       value: |
         One thread per title, for every platform: search this category for the title ID first. If a thread exists, reply there, also when your OS or GPU differs from the one it reports.
-        Name the discussion `Game name (title ID)`, for example `DOOM Shareware (PPSA99666)`, without the platform.
+        Name the discussion `Game name (title ID)`, for example `Game 6 (GAME00000)`, without the platform.
         Bug reports and implementation work belong in issues and pull requests; link them here as the blocker.
         Only share material you have the right to distribute.
   - type: checkboxes
@@ -19,7 +19,7 @@ body:
     attributes:
       label: Title
       description: Name and title ID from `sce_sys/param.json`.
-      placeholder: DOOM Shareware (PPSA99666)
+      placeholder: Game 6 (GAME00000)
     validations:
       required: true
   - type: markdown

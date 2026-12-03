@@ -149,7 +149,7 @@ the contract.
 
 In the pull request and in the library's [debt](debt/) entry, say:
 
-- Where it came from: the title ID and the call-site addresses (`PPSA03393, 0x76D132`), or the module and firmware
+- Where it came from: the title ID and the call-site addresses (`GAME00000, 0x76D132`), or the module and firmware
   version (`libSceRtc.sprx, firmware 13.60`).
 - What each site showed: "`rsi` points to a 0x2000-byte stack buffer and `rdx` to its capacity, which the title reads
   back as the size".

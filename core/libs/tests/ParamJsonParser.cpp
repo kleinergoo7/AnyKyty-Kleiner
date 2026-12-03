@@ -17,7 +17,7 @@ static void Require(bool condition, const std::string& message) {
 static ParsedParamJson ParseSize(const std::filesystem::path& path, const std::string& size) {
     {
         std::ofstream file(path);
-        file << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}})";
+        file << R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}})";
         if (!size.empty()) file << ",\"downloadDataSize\":" << size;
         file << '}';
         Require(static_cast<bool>(file), "Cannot write param.json fixture");
@@ -66,11 +66,11 @@ static void CheckNumericLocale(const std::filesystem::path& path) {
 }
 
 static void CheckUserDefinedParams(const std::filesystem::path& path) {
-    const auto parsed = ParseText(path, R"({"titleId":"PPSA23566","localizedParameters":{"en-US":{"titleName":"Example"}},)"
+    const auto parsed = ParseText(path, R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}},)"
                                         R"("userDefinedParam1":23566,"userDefinedParam3":-7,"userDefinedParam4":2147483647})");
     Require(parsed.userDefinedParams[0] == 23566 && parsed.userDefinedParams[1] == 0 && parsed.userDefinedParams[2] == -7 &&
             parsed.userDefinedParams[3] == 2147483647, "Incorrect user defined params");
-    const auto unsignedParams = ParseText(path, R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},)"
+    const auto unsignedParams = ParseText(path, R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}},)"
                                                 R"("userDefinedParam1":2147483648,"userDefinedParam2":3368540011,"userDefinedParam3":4294967295,"userDefinedParam4":-2147483648})");
     Require(unsignedParams.userDefinedParams[0] == std::numeric_limits<std::int32_t>::min() && unsignedParams.userDefinedParams[1] == -926427285 &&
             unsignedParams.userDefinedParams[2] == -1 && unsignedParams.userDefinedParams[3] == std::numeric_limits<std::int32_t>::min(),
@@ -78,7 +78,7 @@ static void CheckUserDefinedParams(const std::filesystem::path& path) {
     for (const auto* text : {"4294967296", "-2147483649", "1.5", "1e3", "\"1\"", "true"}) {
         bool rejected = false;
         try {
-            ParseText(path, std::string(R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"userDefinedParam2":)") + text + "}");
+            ParseText(path, std::string(R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}},"userDefinedParam2":)") + text + "}");
         } catch (const std::exception&) {
             rejected = true;
         }
@@ -87,13 +87,13 @@ static void CheckUserDefinedParams(const std::filesystem::path& path) {
 }
 
 static void CheckContentVersion(const std::filesystem::path& path) {
-    Require(ParseText(path, R"({"titleId":"PPSA00000","contentVersion":"01.002.000","localizedParameters":{"en-US":{"titleName":"Example"}}})").contentVersion == "01.002.000", "Incorrect content version");
-    Require(ParseText(path, R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})").contentVersion.empty(), "A missing content version was not empty");
-    Require(ParseText(path, R"({"titleId":"PPSA00000","contentVersion":1,"localizedParameters":{"en-US":{"titleName":"Example"}}})").contentVersion.empty(), "A content version that is not a string was kept");
+    Require(ParseText(path, R"({"titleId":"GAME00000","contentVersion":"01.002.000","localizedParameters":{"en-US":{"titleName":"Example"}}})").contentVersion == "01.002.000", "Incorrect content version");
+    Require(ParseText(path, R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}}})").contentVersion.empty(), "A missing content version was not empty");
+    Require(ParseText(path, R"({"titleId":"GAME00000","contentVersion":1,"localizedParameters":{"en-US":{"titleName":"Example"}}})").contentVersion.empty(), "A content version that is not a string was kept");
 }
 
 static void CheckNesting(const std::filesystem::path& path) {
-    const std::string prefix = R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}},"extra":)";
+    const std::string prefix = R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}},"extra":)";
     const auto nested = [&](std::size_t arrays) {
         return prefix + std::string(arrays, '[') + std::string(arrays, ']') + "}";
     };
@@ -110,7 +110,7 @@ static void CheckNesting(const std::filesystem::path& path) {
 }
 
 static void CheckFlexibleMemorySize(const std::filesystem::path& path) {
-    const std::string prefix = R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}})";
+    const std::string prefix = R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}})";
     Require(!ParseText(path, prefix + "}").flexibleMemorySizeBytes, "Absent kernel changed the default budget");
     Require(!ParseText(path, prefix + R"(,"kernel":{}})").flexibleMemorySizeBytes, "Absent flexible size changed the default budget");
     Require(!ParseText(path, prefix + R"(,"kernel":{"flexibleMemorySize":0}})").flexibleMemorySizeBytes, "A zero flexible size changed the default budget");
@@ -134,20 +134,20 @@ static void CheckFlexibleMemorySize(const std::filesystem::path& path) {
 
 static void CheckLanguages(const std::filesystem::path& path) {
     const auto nested = ParseText(path, "{\r\n  \"localizedParameters\": {\r\n    \"defaultLanguage\": \"en-GB\",\r\n"
-                                        "    \"en-GB\": { \"titleName\": \"British\" }\r\n  },\r\n  \"titleId\": \"PPSA00001\"\r\n}\r\n");
-    Require(nested.title == "British" && nested.titleId == "PPSA00001", "Nested defaultLanguage without en-US");
-    const auto selected = ParseText(path, R"({"titleId":"PPSA00002","localizedParameters":{"defaultLanguage":"fr-FR",)"
+                                        "    \"en-GB\": { \"titleName\": \"British\" }\r\n  },\r\n  \"titleId\": \"GAME00000\"\r\n}\r\n");
+    Require(nested.title == "British" && nested.titleId == "GAME00000", "Nested defaultLanguage without en-US");
+    const auto selected = ParseText(path, R"({"titleId":"GAME00000","localizedParameters":{"defaultLanguage":"fr-FR",)"
                                           R"("en-US":{"titleName":"American"},"fr-FR":{"titleName":"French"}}})");
     Require(selected.title == "French", "Nested defaultLanguage not selected");
-    const auto american = ParseText(path, R"({"titleId":"PPSA00003","localizedParameters":{"defaultLanguage":"de-DE",)"
+    const auto american = ParseText(path, R"({"titleId":"GAME00000","localizedParameters":{"defaultLanguage":"de-DE",)"
                                           R"("ja-JP":{"titleName":"Japanese"},"en-US":{"titleName":"American"}}})");
     Require(american.title == "American", "Missing defaultLanguage entry does not fall back to en-US");
-    const auto root = ParseText(path, R"({"titleId":"PPSA00004","defaultLanguage":"ja-JP","localizedParameters":{)"
+    const auto root = ParseText(path, R"({"titleId":"GAME00000","defaultLanguage":"ja-JP","localizedParameters":{)"
                                       R"("en-US":{"titleName":"American"},"ja-JP":{"titleName":"Japanese"}}})");
     Require(root.title == "Japanese", "Root defaultLanguage not selected");
     bool rejected = false;
     try {
-        ParseText(path, R"({"titleId":"PPSA00005","localizedParameters":{"defaultLanguage":"en-GB"}})");
+        ParseText(path, R"({"titleId":"GAME00000","localizedParameters":{"defaultLanguage":"en-GB"}})");
     } catch (const std::exception&) {
         rejected = true;
     }
@@ -155,7 +155,7 @@ static void CheckLanguages(const std::filesystem::path& path) {
 }
 
 static void CheckOutputPermission(const std::filesystem::path& path) {
-    const std::string prefix = R"({"titleId":"PPSA99007","localizedParameters":{"en-US":{"titleName":"Example"}})";
+    const std::string prefix = R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}})";
     Require(ParseText(path, prefix + "}").attribute3 == 0, "Absent output permission is not zero");
     Require(!ParseText(path, prefix + ",\"attribute\":8388608}").paramSfoAttribute, "param.json gave a param.sfo attribute");
     for (const auto& [text, expected] : {std::pair{"0", 0u}, {"524352", 0x80040u}, {"4294967295", 0xFFFFFFFFu}}) {
@@ -169,7 +169,7 @@ static void CheckOutputPermission(const std::filesystem::path& path) {
 }
 
 static void CheckNumberSyntax(const std::filesystem::path& path) {
-    const std::string prefix = R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}})";
+    const std::string prefix = R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}})";
     const std::pair<const char*, const char*> fields[] = {
         {R"(,"number":)", "}"}, {R"(,"values":[)", "]}"}, {R"(,"values":[{"number":)", "}]}"}
     };
@@ -177,7 +177,7 @@ static void CheckNumberSyntax(const std::filesystem::path& path) {
         for (const auto* text : {"0", "-0", "0.25", "-0.25", "0e3", "0E+3", "-0e-3",
                                  "10", "-10", "1e3", "1.25", "1e01", "1e+003", "1e-003"}) {
             const auto parsed = ParseText(path, prefix + before + text + after);
-            Require(parsed.titleId == "PPSA00000" && parsed.title == "Example", "Title metadata changed");
+            Require(parsed.titleId == "GAME00000" && parsed.title == "Example", "Title metadata changed");
         }
         for (const auto* text : {"00", "01", "-00", "-01", "00.25", "01.25", "-01.25", "00e3", "01e3", "-01e3"}) {
             bool rejected = false;
@@ -188,7 +188,7 @@ static void CheckNumberSyntax(const std::filesystem::path& path) {
 }
 
 static void CheckUtf8(const std::filesystem::path& path) {
-    const std::string prefix = R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":")";
+    const std::string prefix = R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":")";
     const std::string suffix = R"("}}})";
     for (const auto& title : {std::string("ASCII"), std::string("\xC2\x80"), std::string("\xE3\x82\xB2\xE3\x83\xBC\xE3\x83\xA0"),
                               std::string("\xF0\x9F\x8E\xAE"), std::string("\xF4\x8F\xBF\xBF")}) {
@@ -228,7 +228,7 @@ int main() {
         for (const auto& [text, expected] : sizes) {
             const auto parsed = ParseSize(path, text);
             Require(parsed.downloadDataSizeMiB == expected, std::string("Incorrect download size: ") + text);
-            Require(parsed.titleId == "PPSA00000" && parsed.title == "Example", "Title metadata changed");
+            Require(parsed.titleId == "GAME00000" && parsed.title == "Example", "Title metadata changed");
         }
         for (const auto* text : {"18446744073709551616", "18446744073709551617", "1.8446744073709552e19",
                                  "1e40", "-1", "-0.5", "true", "null", "\"4096\"", "00", "01", "00.25", "01e3", "01.25"}) {

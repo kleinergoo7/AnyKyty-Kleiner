@@ -416,7 +416,7 @@ int RemountWithBackup(SceSaveDataDirName* dirName) {
 void CheckBackups() {
     const auto paramJson = ResolvePath_nid_no_patch("/app0/sce_sys/param.json");
     std::filesystem::create_directories(paramJson.parent_path());
-    WriteText(paramJson, "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}");
+    WriteText(paramJson, "{\"titleId\":\"GAME00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}");
     SceSaveDataDirName kept{};
     std::memcpy(kept.data, "kept", sizeof("kept"));
     SceSaveDataDirName fresh{};
@@ -478,7 +478,7 @@ void CheckBackups() {
     Check(event.type == 1, "the event is UMOUNT_BACKUP, got type " + std::to_string(event.type));
     Check(event.error_code == 0, "the backup succeeded, error " + std::to_string(event.error_code));
     Check(event.user_id == 7, "the event names the mounting user");
-    Check(std::strncmp(event.title_id.data, "PPSA00000", sizeof(event.title_id.data)) == 0, "the event names the running title");
+    Check(std::strncmp(event.title_id.data, "GAME00000", sizeof(event.title_id.data)) == 0, "the event names the running title");
     Check(std::strncmp(event.dir_name.data, "kept", sizeof(event.dir_name.data)) == 0, "the event names the save");
 
     SaveDataParam param{};
@@ -486,11 +486,11 @@ void CheckBackups() {
     Check(sceSaveDataCheckBackupData(&check) == 0, "checkBackupData finds the backup");
     Check(std::strcmp(param.title, backedUpTitle) == 0, "checkBackupData fills param from the backup");
     SceSaveDataTitleId running{};
-    std::memcpy(running.data, "PPSA00000", sizeof("PPSA00000"));
+    std::memcpy(running.data, "GAME00000", sizeof("GAME00000"));
     check.title_id = &running;
     Check(sceSaveDataCheckBackupData(&check) == 0, "checkBackupData with the running title's id finds the backup");
     SceSaveDataTitleId badTitleId{};
-    std::strncpy(badTitleId.data, "CUSA99999", sizeof(badTitleId.data) - 1);
+    std::strncpy(badTitleId.data, "GAME00000", sizeof(badTitleId.data) - 1);
     check.title_id = &badTitleId;
     Check(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotFound, "checkBackupData bad title_id is NOT_FOUND");
     check.title_id = nullptr;
@@ -819,7 +819,7 @@ void CheckBackupGuestErrors() {
     Check(sceSaveDataCheckBackupData(&check) == 0 && std::strcmp(param.title, "Second") == 0, "a failed backup copy keeps the previous backup");
 
     SceSaveDataTitleId other{};
-    std::memcpy(other.data, "PPSA99999", sizeof("PPSA99999"));
+    std::memcpy(other.data, "GAME00000", sizeof("GAME00000"));
     check.title_id = &other;
     Check(sceSaveDataCheckBackupData(&check) == SaveDataErrorNotFound, "checkBackupData with another title's id is NOT_FOUND");
     SaveDataRestoreBackupData restore{};
@@ -875,7 +875,7 @@ void CheckUmount2BackupModes() {
         Check(event.type == 1, tag + " event type is UMOUNT_BACKUP");
         Check(event.error_code == 0, tag + " event error_code is 0");
         Check(event.user_id == 7, tag + " event user_id matches");
-        Check(std::strncmp(event.title_id.data, "PPSA00000", sizeof(event.title_id.data)) == 0, tag + " event title_id matches");
+        Check(std::strncmp(event.title_id.data, "GAME00000", sizeof(event.title_id.data)) == 0, tag + " event title_id matches");
         Check(std::strncmp(event.dir_name.data, "umount2_backup", sizeof(event.dir_name.data)) == 0, tag + " event dir_name matches");
         Check(sceSaveDataGetEventResult(nullptr, &event) == SaveDataErrorNotFound, tag + " leaves no duplicate events");
 

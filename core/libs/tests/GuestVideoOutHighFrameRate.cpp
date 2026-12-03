@@ -41,7 +41,7 @@ int main(int argc, char** argv) {
     VideoOutTestEnvironment environment;
     {
         std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
-        param << R"({"titleId":"PPSA99007","localizedParameters":{"en-US":{"titleName":"High frame rate test"}},"attribute3":64})";
+        param << R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"High frame rate test"}},"attribute3":64})";
         Require(static_cast<bool>(param), "cannot write high-frame-rate fixture");
     }
     int handle;

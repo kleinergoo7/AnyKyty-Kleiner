@@ -15,7 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = Path(os.environ.get("TITLE_RUN_SCRIPT", ROOT / "tools/title_run.py"))
-TITLE = "PPSA00001"
+TITLE = "GAME00000"
 
 
 def is_app_execution_alias(program):
@@ -273,8 +273,8 @@ class TitleRunIdentityTests(unittest.TestCase):
                     raise FileNotFoundError(str(self))
                 return os.stat_result((stat.S_IFDIR, directories[self.parts], 1, 1, 0, 0, 0, 0, 0, 0))
 
-        first = WindowsDirectory("C:/review/TitleRuns/work/PPSA00001")
-        second = WindowsDirectory("C:/review/titleruns/work/PPSA00001")
+        first = WindowsDirectory("C:/review/TitleRuns/work/GAME00000")
+        second = WindowsDirectory("C:/review/titleruns/work/GAME00000")
         for second_inode in (200, 100):
             directories.update({first.parts: 100, second.parts: second_inode})
             with self.subTest(second_inode=second_inode), mock.patch.object(self.runner.sys, "platform", "darwin"):

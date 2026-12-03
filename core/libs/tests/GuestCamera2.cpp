@@ -51,7 +51,7 @@ int main() {
     std::filesystem::create_directories("app0/sce_sys");
     {
         std::ofstream param("app0/sce_sys/param.json", std::ios::binary);
-        param << R"({"titleId":"PPSA00000","localizedParameters":{"en-US":{"titleName":"Example"}}})";
+        param << R"({"titleId":"GAME00000","localizedParameters":{"en-US":{"titleName":"Example"}}})";
         Require(static_cast<bool>(param), "param.json could not be written");
     }
 

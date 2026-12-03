@@ -33,7 +33,7 @@ Kyty, native               █████████████████�
 
 ## Performance
 
-All numbers come from one machine: Ryzen 9 7950X3D, RTX 4080 SUPER (NVIDIA driver 595.99.02), Ubuntu 26.04, measured on 17 and 18 Nov 2026. The scene is Subnautica (PPSA02453), Creative mode, inside the lifepod, with warm shader and pipeline caches. Both sides ran uncapped: `ANYPS5_VBLANK_HZ=360` on AnyKyty, `--vblank-frequency 360` on native Kyty. Subnautica uses dynamic resolution, between about 1920×1080 and 2189×1232 in the sessions we inspected.
+All numbers come from one machine: Ryzen 9 7950X3D, RTX 4080 SUPER (NVIDIA driver 595.99.02), Ubuntu 26.04, measured on 17 and 18 Nov 2026. The scene is Subnautica (GAME00000), Creative mode, inside the lifepod, with warm shader and pipeline caches. Both sides ran uncapped: `ANYPS5_VBLANK_HZ=360` on AnyKyty, `--vblank-frequency 360` on native Kyty. Subnautica uses dynamic resolution, between about 1920×1080 and 2189×1232 in the sessions we inspected.
 
 | | Frames per second |
 |---|---|
@@ -81,9 +81,9 @@ Games are not shipped or provided; bring your own legally dumped title.
 
 | Game | Title ID | Notes |
 |---|---|---|
-| Subnautica | PPSA02453 | The benchmark scene above |
-| Stray | PPSA02101 | Plays; first launch stutters while shaders and pipelines compile ([#33](https://github.com/simnJS/AnyPS5/issues/33)) |
-| TCG Card Shop Simulator | PPSA36301 | Street rendering fixed in AnyKyty (native Kyty shows it almost black) |
+| Subnautica | GAME00000 | The benchmark scene above |
+| Stray | GAME00000 | Plays; first launch stutters while shaders and pipelines compile ([#33](https://github.com/simnJS/AnyPS5/issues/33)) |
+| TCG Card Shop Simulator | GAME00000 | Street rendering fixed in AnyKyty (native Kyty shows it almost black) |
 | Balatro | | Runs at the vblank rate: 354 FPS with `ANYPS5_VBLANK_HZ=360` |
 
 **Reported by contributors (merged pull requests and open issues):**
@@ -91,10 +91,10 @@ Games are not shipped or provided; bring your own legally dumped title.
 | Game | Title ID | State |
 |---|---|---|
 | An open-world AAA title | | Linux: in game; two crashes found in long sessions are fixed in [#34](https://github.com/simnJS/AnyPS5/pull/34) and [#35](https://github.com/simnJS/AnyPS5/pull/35). Windows (NVIDIA): reaches the prologue |
-| METAL GEAR SOLID 4 | PPSA18194 | Runs in game; an exit hang is fixed in [#23](https://github.com/simnJS/AnyPS5/pull/23); memory tracking costs about 20 % of the execute stage ([#24](https://github.com/simnJS/AnyPS5/issues/24)) |
-| Planet Zoo | PPSA18026 | Windows: its stops are fixed ([#25](https://github.com/simnJS/AnyPS5/pull/25), [#28](https://github.com/simnJS/AnyPS5/pull/28), [#41](https://github.com/simnJS/AnyPS5/pull/41)); it still draws most of its 3D scene wrongly ([#30](https://github.com/simnJS/AnyPS5/issues/30)) |
-| LEGO Builders Journey | PPSA05496 | The first launch runs; the second stops in the PM4 parser ([#21](https://github.com/simnJS/AnyPS5/issues/21)) |
-| 007 First Light | PPSA11386 | Menus run at 35 to 45 FPS; merged hull programs run ([#31](https://github.com/simnJS/AnyPS5/issues/31)) and the first cutscene plays at about 29 FPS on an RX 9070 XT with RADV ([#32](https://github.com/simnJS/AnyPS5/issues/32)); gameplay after it hangs the GPU on RADV ([#98](https://github.com/simnJS/AnyPS5/issues/98)) |
+| METAL GEAR SOLID 4 | GAME00000 | Runs in game; an exit hang is fixed in [#23](https://github.com/simnJS/AnyPS5/pull/23); memory tracking costs about 20 % of the execute stage ([#24](https://github.com/simnJS/AnyPS5/issues/24)) |
+| Planet Zoo | GAME00000 | Windows: its stops are fixed ([#25](https://github.com/simnJS/AnyPS5/pull/25), [#28](https://github.com/simnJS/AnyPS5/pull/28), [#41](https://github.com/simnJS/AnyPS5/pull/41)); it still draws most of its 3D scene wrongly ([#30](https://github.com/simnJS/AnyPS5/issues/30)) |
+| LEGO Builders Journey | GAME00000 | The first launch runs; the second stops in the PM4 parser ([#21](https://github.com/simnJS/AnyPS5/issues/21)) |
+| 007 First Light | GAME00000 | Menus run at 35 to 45 FPS; merged hull programs run ([#31](https://github.com/simnJS/AnyPS5/issues/31)) and the first cutscene plays at about 29 FPS on an RX 9070 XT with RADV ([#32](https://github.com/simnJS/AnyPS5/issues/32)); gameplay after it hangs the GPU on RADV ([#98](https://github.com/simnJS/AnyPS5/issues/98)) |
 
 Other titles have not been tried on AnyKyty by us. A report of any title, working or not, helps: see [contributing](#contributing).
 

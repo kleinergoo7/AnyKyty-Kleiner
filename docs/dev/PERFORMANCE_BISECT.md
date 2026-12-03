@@ -16,7 +16,7 @@ Create a JSON recipe outside the checkout so it stays available while the bisect
 
 ```json
 {
-  "title_id": "PPSA00000",
+  "title_id": "GAME00000",
   "games": ["/data/ps5/extracted-games"],
   "build_commands": [
     ["git", "submodule", "update", "--init", "--recursive"],

@@ -150,7 +150,7 @@ static void CheckPreparedCreate2() {
     std::filesystem::create_directories(paramJson.parent_path());
     {
         std::ofstream stream(paramJson, std::ios::binary | std::ios::trunc);
-        stream << "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
+        stream << "{\"titleId\":\"GAME00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}";
         Require(static_cast<bool>(stream));
     }
     const int resource = sceSaveDataCreateTransactionResource(0);

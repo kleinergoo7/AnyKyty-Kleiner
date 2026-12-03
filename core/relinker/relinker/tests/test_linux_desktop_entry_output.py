@@ -77,7 +77,7 @@ def main():
         image = png(64, 64)
         (app / "sce_sys" / "icon0.png").write_bytes(image)
         (app / "sce_sys" / "param.json").write_text(json.dumps(
-            {"titleId": "PPSA00000", "defaultLanguage": "en-US",
+            {"titleId": "GAME00000", "defaultLanguage": "en-US",
              "localizedParameters": {"en-US": {"titleName": "Sample Title"}}}))
 
         result, output, desktop, icon = relink("linux")

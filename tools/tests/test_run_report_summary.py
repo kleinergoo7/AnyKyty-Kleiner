@@ -69,7 +69,7 @@ class RunReportSummaryTests(unittest.TestCase):
 
     def test_summary_includes_run_context_and_missing_import(self):
         summary = render(self.report("stop-missing-function.json"))
-        self.assertIn("Game: Example Game (PPSA12345)", summary)
+        self.assertIn("Game: Example Game (GAME00000)", summary)
         self.assertIn("Result: abort (exit code 134)", summary)
         self.assertIn("Progress: first-draw after 48.9 seconds", summary)
         self.assertIn("libSceNpTrophy::sceNpTrophyCreateContext (1 call)", summary)
@@ -291,7 +291,7 @@ class RunReportSummaryTests(unittest.TestCase):
                 env=dict(os.environ, PYTHONIOENCODING="cp1251"), capture_output=True, timeout=10,
             )
         self.assertEqual(result.returncode, 0, result.stderr.decode("ascii", errors="backslashreplace"))
-        self.assertIn(f"Game: {title} (PPSA12345)", result.stdout.decode("utf-8").splitlines())
+        self.assertIn(f"Game: {title} (GAME00000)", result.stdout.decode("utf-8").splitlines())
 
     def test_unnamed_instruction_with_opcode_zero_shows_its_number(self):
         report = self.report("stop-none.json")
