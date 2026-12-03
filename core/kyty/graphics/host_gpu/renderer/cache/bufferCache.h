@@ -291,6 +291,7 @@ public:
 	[[nodiscard]] uint64_t RegisterEpoch() const { return m_register_epoch; }
 	[[nodiscard]] bool HasKeptPages() const noexcept { return m_kept_pages; }
 	[[nodiscard]] uint64_t GpuWriteGeneration() const noexcept { return m_gpu_write_epochs.Generation(); }
+	[[nodiscard]] uint64_t DeviceAddressWriteEpoch() const noexcept { return m_device_address_epoch; }
 	[[nodiscard]] bool GpuUnwrittenSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const noexcept {
 		return m_gpu_write_epochs.UnwrittenSince(epoch, vaddr, size) || NeverGpuWritten(vaddr, size);
 	}
@@ -344,6 +345,7 @@ public:
 	void NoteDeviceAddressUse(BdaWriteTracking tracking = BdaWriteTracking::Unknown) noexcept {
 		if (tracking != BdaWriteTracking::ExplicitRanges) NoteHeapShaderWrites();
 		m_device_address_pending = true;
+		++m_device_address_epoch;
 	}
 
 private:
@@ -555,6 +557,7 @@ private:
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
 	uint64_t                                          m_next_readback_batch    = 0;
 	uint64_t                                          m_device_address_tick    = 0;
+	uint64_t                                          m_device_address_epoch   = 0;
 	bool                                              m_device_address_pending = false;
 	struct ReadbackQueue {
 		vk::CommandPool         pool    = nullptr;
