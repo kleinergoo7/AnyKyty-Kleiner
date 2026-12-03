@@ -19,13 +19,22 @@ on:
         description: Review a specific pull request by number
         required: false
         type: string
+      thread:
+        description: Run the reply policy and review on an issue or pull request by number
+        required: false
+        type: string
+      dry_run:
+        description: Print the decision and payload instead of publishing
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [test/hosted-maintenance]
 
 permissions: {}
 
 concurrency:
-  group: repository-maintenance-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || inputs.pull_request || github.event_name }}
+  group: repository-maintenance-${{ github.repository }}-${{ github.event.pull_request.number || github.event.issue.number || inputs.pull_request || inputs.thread || github.event_name }}
   cancel-in-progress: false
 
 jobs:
@@ -78,7 +87,7 @@ jobs:
         (github.event.workflow_run.event == 'pull_request' ||
          (github.event.workflow_run.event == 'push' && github.event.workflow_run.name == 'Staged integration' &&
           startsWith(github.event.workflow_run.head_branch, 'test/integrate-')))) ||
-       (github.event_name == 'workflow_dispatch' && !inputs.pull_request) ||
+       (github.event_name == 'workflow_dispatch' && !inputs.pull_request && !inputs.thread) ||
        (github.event_name == 'pull_request_target' && github.event.label.name == 'automerge'))
     runs-on: ubuntu-latest
     timeout-minutes: 10

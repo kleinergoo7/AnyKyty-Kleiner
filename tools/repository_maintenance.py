@@ -182,6 +182,17 @@ MODEL_TRACE = []
 
 
 def ask_model(payload, key, timeout):
+    for attempt in range(3):
+        try:
+            return ask_model_once(payload, key, timeout)
+        except urllib.error.HTTPError as error:
+            if error.code not in (429, 500, 502, 503, 504, 529) or attempt == 2:
+                raise
+            delay = error.headers.get("retry-after", "") if error.headers else ""
+            time.sleep(min(30, int(delay) if delay.isdigit() else 10 * (attempt + 1)))
+
+
+def ask_model_once(payload, key, timeout):
     request = urllib.request.Request(
         "https://api.anthropic.com/v1/messages",
         data=json.dumps({**payload, "fallbacks": "default"}).encode(),
@@ -274,13 +285,22 @@ def note(message):
             print(message, file=summary)
 
 
-def public_reply(body):
+def reply_problem(body):
     outside_code = re.sub(r"\x60[^\x60\n]{1,200}\x60", "\x60\x60", body)
-    return (
-        0 < len(body.strip()) <= 1800
-        and not re.search(rf"[<>]|\x60{{3}}", outside_code)
-        and not re.search(rf"@|{CONTROL}|{URL}|\]\s*[\[(]|\x60{{3}}|~~~", body, re.I)
+    checks = (
+        ("empty", not body.strip()),
+        ("length", len(body.strip()) > 1800),
+        ("angle bracket outside code", bool(re.search(r"[<>]", outside_code))),
+        ("mention", "@" in body),
+        ("control character", bool(re.search(CONTROL, body))),
+        ("link", bool(re.search(rf"{URL}|\]\s*[\[(]", body, re.I))),
+        ("fence", bool(re.search(r"\x60{3}|~~~", body))),
     )
+    return next((name for name, failed in checks if failed), None)
+
+
+def public_reply(body):
+    return reply_problem(body) is None
 
 
 def is_bot(item):
@@ -863,7 +883,7 @@ def review(number, key, words, *, targeted=False, trigger=None, dry_run=False, d
     placed = sum(1 for finding in findings if inline_comment(finding, anchors, head_files, words))
     note(
         f"- #{number} decision: {result['action']}, findings {len(findings)}, placed {placed}, "
-        f"body format {'ok' if public_reply(result.get('body', '').strip()) else 'rejected'}, "
+        f"body format {reply_problem(result.get('body', '').strip()) or 'ok'}, "
         f"reason {'given' if result.get('reason', '').strip() else 'missing'}, requests {len(requests)}"
     )
     return done(action, requests, "No publishable decision." if not requests else None)
@@ -1093,11 +1113,15 @@ def run(mode):
         if gh("user")["login"] != OWNER:
             raise RuntimeError("The merge credential must belong to the repository owner")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    selected_pull = event.get("inputs", {}).get("pull_request")
-    if mode == "review" and selected_pull:
-        if not re.fullmatch(r"[1-9][0-9]*", str(selected_pull)):
-            raise RuntimeError("Enter a positive integer pull request number")
-        review(int(selected_pull), key, words, targeted=True)
+    inputs = event.get("inputs") or {}
+    selected_pull = inputs.get("pull_request")
+    selected_thread = inputs.get("thread")
+    dry_run = str(inputs.get("dry_run", "")).casefold() == "true"
+    if mode == "review" and (selected_pull or selected_thread):
+        selected = selected_pull or selected_thread
+        if not re.fullmatch(r"[1-9][0-9]*", str(selected)):
+            raise RuntimeError("Enter a positive integer thread number")
+        review(int(selected), key, words, targeted=bool(selected_pull), dry_run=dry_run)
         return
     trigger = event.get("comment")
     if mode == "review" and trigger and (maintainer(trigger) or is_bot(trigger)):
@@ -1120,15 +1144,23 @@ def run(mode):
         ]
     deadline = time.monotonic() + 30 * 60
     handled = 0
+    failures = []
     for number in numbers:
-        if mode == "merge":
-            merge(number, words)
-        elif time.monotonic() >= deadline:
+        if mode != "merge" and time.monotonic() >= deadline:
             break
-        elif review(number, key, words, trigger=trigger, deadline=deadline):
-            handled += 1
-            if handled == 4:
-                break
+        try:
+            if mode == "merge":
+                merge(number, words)
+            elif review(number, key, words, trigger=trigger, deadline=deadline):
+                handled += 1
+                if handled == 4:
+                    break
+        except (urllib.error.URLError, TimeoutError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError) as error:
+            failures.append(number)
+            code = f" HTTP {error.code}" if isinstance(error, urllib.error.HTTPError) else ""
+            note(f"- #{number} failed: {type(error).__name__}{code}.")
+    if failures:
+        raise RuntimeError(f"Maintenance failed on {len(failures)} thread(s).")
 
 
 def verify():
