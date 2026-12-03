@@ -858,6 +858,15 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 		return nullptr;
 	}
 	if (!renderer.MapMemory(address, GuestBytes)) return "could not register the windows of the pressure check";
+	struct Unmap {
+		RenderContext&    renderer;
+		CommandScheduler& scheduler;
+		uint64_t          address;
+		~Unmap() {
+			renderer.UnmapMemory(address, GuestBytes);
+			Finish(scheduler);
+		}
+	} unmap {renderer, scheduler, address};
 	auto* guest = reinterpret_cast<uint32_t*>(address);
 	for (uint64_t index = 0; index < GuestBytes / sizeof(uint32_t); index++) guest[index] = Pattern(index);
 	const auto by_collector = address;
@@ -904,6 +913,14 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 	if (mirror->IsBound(by_operation)) return "an operation did not give back an old block when the device reached its target";
 	if (!mirror->IsBound(recently_used)) return "an operation gave back a block with a new device-address use";
 
+	age();
+	buffers.RunGarbageCollector();
+	if (mirror->IsBound(recently_used)) {
+		return "the collector did not give back a recently used block once it aged";
+	}
+	Finish(scheduler);
+	mirror->WaitIdle();
+
 	const auto [range, offset] = buffers.ObtainRange(spilled, block, false);
 	if (range->Handle() != mirror->Handle()) return "a range of the pressure check is not served from the mirror";
 	AddressReader reader(graphics, scheduler, block);
@@ -945,9 +962,6 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 			return "a block back in device memory does not read its guest bytes";
 		}
 	}
-	MirrorWindowsTestAccess::ForgetMemory(graphics);
-	renderer.UnmapMemory(address, GuestBytes);
-	Finish(scheduler);
 	return nullptr;
 }
 
