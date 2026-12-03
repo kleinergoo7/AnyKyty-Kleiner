@@ -83,8 +83,8 @@ public:
 		}
 	};
 
-	template <typename Fn>
-	[[nodiscard]] bool Collect(const ImageChangeJournal& images, uint64_t image_head,
+	template <uint32_t ImageCapacityBits, typename Fn>
+	[[nodiscard]] bool Collect(const ChangeJournal<ImageCapacityBits>& images, uint64_t image_head,
 	                           const TableElementJournal& elements, uint64_t element_head,
 	                           std::span<const uint32_t> bound_images, Fn&& visit, CollectStats* stats = nullptr,
 	                           CollectScratch* scratch = nullptr) {

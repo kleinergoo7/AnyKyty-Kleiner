@@ -108,14 +108,16 @@ struct Checked {
 	uint32_t slot_version  = 0;
 };
 
+using SimulationImageJournal = ChangeJournal<8>;
+
 struct World {
-	std::unique_ptr<ImageChangeJournal>  images   = std::make_unique<ImageChangeJournal>();
+	SimulationImageJournal              images;
 	std::unique_ptr<TableElementJournal> elements = std::make_unique<TableElementJournal>();
 	std::vector<uint32_t>                image_versions;
 	std::vector<uint32_t>                slot_versions;
 
 	void BumpImage(uint32_t image) {
-		images->Push(image);
+		images.Push(image);
 		image_versions[image]++;
 	}
 	void BumpSlot(uint32_t slot) {
@@ -371,8 +373,8 @@ void Simulate(uint32_t seed, uint32_t images, uint32_t elements, uint32_t rounds
 			world.BumpSlot(table.slots[pick(static_cast<uint32_t>(table.slots.size()))]);
 		}
 		if (overflows && pick(64) == 0) {
-			for (uint64_t i = 0; i <= ImageChangeJournal::Capacity; i++) {
-				world.images->Push(pick(images));
+			for (uint64_t i = 0; i <= SimulationImageJournal::Capacity; i++) {
+				world.images.Push(pick(images));
 			}
 		}
 		if (pick(50) == 0 && table.slots.size() < elements * 2) {
@@ -402,12 +404,12 @@ void Simulate(uint32_t seed, uint32_t images, uint32_t elements, uint32_t rounds
 			if (marked[element] == 0 && !unchanged(element)) reference.push_back(element);
 		}
 		table.watch.Begin(count);
-		const auto            image_head   = world.images->Head();
+		const auto            image_head   = world.images.Head();
 		const auto            element_head = world.elements->Head();
 		std::vector<uint32_t> fast;
 		uint64_t              considered = 0;
 		const bool            known = table.watch.Collect(
-		    *world.images, image_head, *world.elements, element_head, bound,
+		    world.images, image_head, *world.elements, element_head, bound,
 		    [&](uint32_t element) {
 			    if (!table.watch.Consider(element)) return;
 			    considered++;
