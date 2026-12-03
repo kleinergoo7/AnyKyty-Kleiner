@@ -294,7 +294,7 @@ void CommandRecorder::bindDescriptorSets(vk::PipelineBindPoint bind_point,
 		                            dynamic_offsets);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::DescriptorSet) * set_count) +
+	m_stream->ReserveState(CommandStream::RoundUp(sizeof(vk::DescriptorSet) * set_count) +
 	                  CommandStream::RoundUp(sizeof(uint32_t) * dynamic_count) + 128);
 	const auto* sets_copy    = m_stream->CopyUnchecked(sets, set_count);
 	const auto* offsets_copy = m_stream->CopyUnchecked(dynamic_offsets, dynamic_count);
@@ -320,7 +320,7 @@ static const vk::WriteDescriptorSet* CopyDescriptorWrites(CommandStream& stream,
 			bytes += CommandStream::RoundUp(sizeof(vk::BufferView) * write.descriptorCount);
 		}
 	}
-	stream.Reserve(bytes);
+	stream.ReserveState(bytes);
 	auto* copy = stream.CopyUnchecked(writes, write_count);
 	for (uint32_t i = 0; i < write_count; i++) {
 		auto& write = copy[i];
@@ -364,7 +364,7 @@ void CommandRecorder::updateWithTemplateAndBindDescriptorSet(vk::Device device,
 		m_direct.bindDescriptorSets(bind_point, layout, first_set, 1, &set, 0, nullptr);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(size) + 128);
+	m_stream->ReserveState(CommandStream::RoundUp(size) + 128);
 	const void* data_copy = m_stream->CopyUnchecked(static_cast<const std::byte*>(data), size);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		device.updateDescriptorSetWithTemplate(set, update_template, data_copy);
@@ -393,7 +393,7 @@ void CommandRecorder::pushDescriptorSetWithTemplateKHR(vk::DescriptorUpdateTempl
 		m_direct.pushDescriptorSetWithTemplateKHR(update_template, layout, set, data);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(size) + 128);
+	m_stream->ReserveState(CommandStream::RoundUp(size) + 128);
 	const void* data_copy = m_stream->CopyUnchecked(static_cast<const std::byte*>(data), size);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.pushDescriptorSetWithTemplateKHR(update_template, layout, set, data_copy);
@@ -406,7 +406,7 @@ void CommandRecorder::pushConstants(vk::PipelineLayout layout, vk::ShaderStageFl
 		m_direct.pushConstants(layout, stages, offset, size, values);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(size) + 128);
+	m_stream->ReserveState(CommandStream::RoundUp(size) + 128);
 	const auto* values_copy = m_stream->CopyUnchecked(static_cast<const std::byte*>(values), size);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
 		c.pushConstants(layout, stages, offset, size, values_copy);
@@ -441,7 +441,7 @@ void CommandRecorder::bindVertexBuffers2(uint32_t first, uint32_t count,
 		m_direct.bindVertexBuffers2(first, count, buffers, offsets, sizes, strides);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Buffer) * count) +
+	m_stream->ReserveState(CommandStream::RoundUp(sizeof(vk::Buffer) * count) +
 	                  3 * CommandStream::RoundUp(sizeof(vk::DeviceSize) * count) + 128);
 	const auto* buffers_copy = m_stream->CopyUnchecked(buffers, count);
 	const auto* offsets_copy = m_stream->CopyUnchecked(offsets, count);
@@ -585,7 +585,7 @@ void CommandRecorder::setViewport(uint32_t first, uint32_t count,
 		m_direct.setViewport(first, count, viewports);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Viewport) * count) + 128);
+	m_stream->ReserveState(CommandStream::RoundUp(sizeof(vk::Viewport) * count) + 128);
 	const auto* copy = m_stream->CopyUnchecked(viewports, count);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.setViewport(first, count, copy); });
 }
@@ -595,7 +595,7 @@ void CommandRecorder::setScissor(uint32_t first, uint32_t count, const vk::Rect2
 		m_direct.setScissor(first, count, scissors);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Rect2D) * count) + 128);
+	m_stream->ReserveState(CommandStream::RoundUp(sizeof(vk::Rect2D) * count) + 128);
 	const auto* copy = m_stream->CopyUnchecked(scissors, count);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.setScissor(first, count, copy); });
 }
@@ -605,7 +605,7 @@ void CommandRecorder::setViewportWithCount(uint32_t count, const vk::Viewport* v
 		m_direct.setViewportWithCount(count, viewports);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Viewport) * count) + 128);
+	m_stream->ReserveState(CommandStream::RoundUp(sizeof(vk::Viewport) * count) + 128);
 	const auto* copy = m_stream->CopyUnchecked(viewports, count);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.setViewportWithCount(count, copy); });
 }
@@ -615,7 +615,7 @@ void CommandRecorder::setScissorWithCount(uint32_t count, const vk::Rect2D* scis
 		m_direct.setScissorWithCount(count, scissors);
 		return;
 	}
-	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::Rect2D) * count) + 128);
+	m_stream->ReserveState(CommandStream::RoundUp(sizeof(vk::Rect2D) * count) + 128);
 	const auto* copy = m_stream->CopyUnchecked(scissors, count);
 	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.setScissorWithCount(count, copy); });
 }

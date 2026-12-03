@@ -61,6 +61,8 @@ public:
 		ReserveRaw(bytes);
 	}
 
+	void ReserveState(size_t bytes) { ReserveRaw(bytes); }
+
 	void AddBarrier(const vk::DependencyInfo& dependency);
 	void FlushBarriers();
 	[[nodiscard]] uint64_t EmittedBarriers() const noexcept { return m_emitted_barriers; }
@@ -97,6 +99,25 @@ public:
 		constexpr auto size = RoundUp(sizeof(Entry) + sizeof(Callable));
 		auto*          record = static_cast<Entry*>(Allocate(size));
 		record->fn            = [](vk::CommandBuffer command, const void* payload) {
+			(*static_cast<const Callable*>(payload))(command);
+		};
+		record->size = static_cast<uint32_t>(size);
+		record->kind = RecordKind::Command;
+		::new (const_cast<void*>(record->Payload())) Callable(std::forward<F>(function));
+		m_commands++;
+	}
+
+	template <typename F>
+	void RecordState(F&& function) {
+		using Callable = std::decay_t<F>;
+		static_assert(std::is_trivially_copyable_v<Callable> &&
+		              std::is_trivially_destructible_v<Callable>);
+		static_assert(alignof(Callable) <= Alignment);
+		constexpr auto size = RoundUp(sizeof(Entry) + sizeof(Callable));
+		ReserveRaw(size);
+		auto* record = reinterpret_cast<Entry*>(m_current->data + m_current->used);
+		m_current->used += size;
+		record->fn = [](vk::CommandBuffer command, const void* payload) {
 			(*static_cast<const Callable*>(payload))(command);
 		};
 		record->size = static_cast<uint32_t>(size);
@@ -269,7 +290,7 @@ public:
 			m_direct.bindPipeline(bind_point, pipeline);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.bindPipeline(bind_point, pipeline); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.bindPipeline(bind_point, pipeline); });
 	}
 	void bindDescriptorSets(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
 	                        uint32_t first_set, uint32_t set_count,
@@ -501,7 +522,7 @@ public:
 			m_direct.bindIndexBuffer(buffer, offset, type);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.bindIndexBuffer(buffer, offset, type); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.bindIndexBuffer(buffer, offset, type); });
 	}
 
 	void copyBuffer(vk::Buffer source, vk::Buffer destination, uint32_t count,
@@ -588,7 +609,7 @@ public:
 			m_direct.setLineWidth(width);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setLineWidth(width); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setLineWidth(width); });
 	}
 	void setBlendConstants(const float constants[4]) const {
 		if (m_stream == nullptr) {
@@ -600,77 +621,77 @@ public:
 		};
 		Values values {};
 		std::memcpy(values.v, constants, sizeof(values.v));
-		m_stream->Record([=](vk::CommandBuffer c) { c.setBlendConstants(values.v); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setBlendConstants(values.v); });
 	}
 	void setDepthTestEnable(vk::Bool32 enable) const {
 		if (m_stream == nullptr) {
 			m_direct.setDepthTestEnable(enable);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthTestEnable(enable); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthTestEnable(enable); });
 	}
 	void setDepthWriteEnable(vk::Bool32 enable) const {
 		if (m_stream == nullptr) {
 			m_direct.setDepthWriteEnable(enable);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthWriteEnable(enable); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthWriteEnable(enable); });
 	}
 	void setDepthCompareOp(vk::CompareOp op) const {
 		if (m_stream == nullptr) {
 			m_direct.setDepthCompareOp(op);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthCompareOp(op); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthCompareOp(op); });
 	}
 	void setDepthBiasEnable(vk::Bool32 enable) const {
 		if (m_stream == nullptr) {
 			m_direct.setDepthBiasEnable(enable);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthBiasEnable(enable); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthBiasEnable(enable); });
 	}
 	void setDepthBias(float constant, float clamp, float slope) const {
 		if (m_stream == nullptr) {
 			m_direct.setDepthBias(constant, clamp, slope);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthBias(constant, clamp, slope); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthBias(constant, clamp, slope); });
 	}
 	void setCullMode(vk::CullModeFlags mode) const {
 		if (m_stream == nullptr) {
 			m_direct.setCullMode(mode);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setCullMode(mode); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setCullMode(mode); });
 	}
 	void setFrontFace(vk::FrontFace face) const {
 		if (m_stream == nullptr) {
 			m_direct.setFrontFace(face);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setFrontFace(face); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setFrontFace(face); });
 	}
 	void setDepthBoundsTestEnable(vk::Bool32 enable) const {
 		if (m_stream == nullptr) {
 			m_direct.setDepthBoundsTestEnable(enable);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthBoundsTestEnable(enable); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthBoundsTestEnable(enable); });
 	}
 	void setDepthBounds(float min_bounds, float max_bounds) const {
 		if (m_stream == nullptr) {
 			m_direct.setDepthBounds(min_bounds, max_bounds);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthBounds(min_bounds, max_bounds); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthBounds(min_bounds, max_bounds); });
 	}
 	void setStencilTestEnable(vk::Bool32 enable) const {
 		if (m_stream == nullptr) {
 			m_direct.setStencilTestEnable(enable);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setStencilTestEnable(enable); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setStencilTestEnable(enable); });
 	}
 	void setStencilOp(vk::StencilFaceFlags faces, vk::StencilOp fail, vk::StencilOp pass,
 	                  vk::StencilOp depth_fail, vk::CompareOp compare) const {
@@ -678,7 +699,7 @@ public:
 			m_direct.setStencilOp(faces, fail, pass, depth_fail, compare);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) {
+		m_stream->RecordState([=](vk::CommandBuffer c) {
 			c.setStencilOp(faces, fail, pass, depth_fail, compare);
 		});
 	}
@@ -687,28 +708,28 @@ public:
 			m_direct.setStencilCompareMask(faces, mask);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setStencilCompareMask(faces, mask); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setStencilCompareMask(faces, mask); });
 	}
 	void setStencilWriteMask(vk::StencilFaceFlags faces, uint32_t mask) const {
 		if (m_stream == nullptr) {
 			m_direct.setStencilWriteMask(faces, mask);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setStencilWriteMask(faces, mask); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setStencilWriteMask(faces, mask); });
 	}
 	void setStencilReference(vk::StencilFaceFlags faces, uint32_t reference) const {
 		if (m_stream == nullptr) {
 			m_direct.setStencilReference(faces, reference);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setStencilReference(faces, reference); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setStencilReference(faces, reference); });
 	}
 	void setAttachmentFeedbackLoopEnableEXT(vk::ImageAspectFlags aspects) const {
 		if (m_stream == nullptr) {
 			m_direct.setAttachmentFeedbackLoopEnableEXT(aspects);
 			return;
 		}
-		m_stream->Record(
+		m_stream->RecordState(
 		    [=](vk::CommandBuffer c) { c.setAttachmentFeedbackLoopEnableEXT(aspects); });
 	}
 	void setDepthClipEnableEXT(vk::Bool32 enable) const {
@@ -716,7 +737,7 @@ public:
 			m_direct.setDepthClipEnableEXT(enable);
 			return;
 		}
-		m_stream->Record([=](vk::CommandBuffer c) { c.setDepthClipEnableEXT(enable); });
+		m_stream->RecordState([=](vk::CommandBuffer c) { c.setDepthClipEnableEXT(enable); });
 	}
 
 private:
