@@ -1,6 +1,5 @@
 #include "graphics/guest_gpu/labelOrder.h"
 
-#include <cstdint>
 #include <cstdio>
 
 namespace {
@@ -19,45 +18,26 @@ void Check(bool condition, const char* what) {
 	}
 }
 
-Facts FromBits(unsigned bits) {
-	return {.deferable      = (bits & 1u) != 0,
-	        .tracked_page   = (bits & 2u) != 0,
-	        .tracked_bytes  = (bits & 4u) != 0,
-	        .around_enabled = (bits & 8u) != 0,
-	        .backing        = (bits & 16u) != 0};
-}
-
-bool Reference(const Facts& facts, bool* around) {
-	const bool gpu_page = facts.deferable && facts.tracked_page;
-	*around = gpu_page && facts.around_enabled && !facts.tracked_bytes && facts.backing;
-	return facts.deferable && (!gpu_page || *around);
-}
-
-void EveryDrainHasAReason() {
-	for (unsigned bits = 0; bits < 32; bits++) {
-		const auto facts    = FromBits(bits);
-		bool       around   = false;
-		const bool deferred = Reference(facts, &around);
-		const auto route    = LabelOrder::Current(facts);
-		Check((route != Route::Drain) == deferred, "the route differs from the rule of ExecuteReleaseMem");
-		Check((route == Route::DeferAround) == (deferred && around), "wrong kind of deferral");
-		Check((LabelOrder::DrainReason(facts) == Reason::Other) == deferred, "a drain without a reason, or a reason without a drain");
-	}
-	Check(LabelOrder::Current({.deferable = true, .tracked_page = true, .around_enabled = true, .backing = true}) ==
-	          Route::DeferAround,
-	      "a label on a GPU-written page with no other label pending is not deferred to its producer");
-	Check(LabelOrder::DrainReason({.deferable = true, .tracked_page = true, .around_enabled = true}) == Reason::NoBacking,
-	      "a label outside the backing view is not named so");
-	Check(LabelOrder::DrainReason({.deferable = true, .tracked_page = true, .tracked_bytes = true}) == Reason::CacheBytes,
-	      "a label on GPU-written bytes of the cache is not named so");
-	Check(LabelOrder::DrainReason({.deferable = true, .tracked_page = true}) == Reason::AroundOff,
-	      "a label on a GPU-written page with writes around off is not named so");
+void LabelRoutes() {
+	const Facts plain {.deferable = true, .clock = true};
+	const Facts gpu {.deferable = true, .gpu_page = true, .around_enabled = true};
+	const Facts clock {.deferable = true, .gpu_page = true, .around_enabled = true, .clock = true};
+	const Facts disabled {.deferable = true, .gpu_page = true};
+	Check(LabelOrder::Current(plain) == Route::Defer, "a clock on a clean page is sampled at completion");
+	Check(LabelOrder::Current(gpu) == Route::TryGpu && LabelOrder::DrainReason(gpu) == Reason::GpuLabelUnavailable,
+	      "an immediate label on a GPU-written page attempts GPU ordering before draining");
+	Check(LabelOrder::Current(clock) == Route::Drain && LabelOrder::DrainReason(clock) == Reason::Clock,
+	      "a clock on a GPU-written page is sampled after the producer completes");
+	Check(LabelOrder::Current(disabled) == Route::Drain && LabelOrder::DrainReason(disabled) == Reason::AroundOff,
+	      "an immediate label on a GPU-written page drains when GPU ordering is disabled");
+	Check(LabelOrder::Current({}) == Route::Drain && LabelOrder::DrainReason({}) == Reason::NotDeferable,
+	      "a non-deferable label drains without attempting GPU ordering");
 }
 
 }
 
 int main() {
-	EveryDrainHasAReason();
+	LabelRoutes();
 	if (g_failures != 0) {
 		return 1;
 	}

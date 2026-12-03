@@ -242,7 +242,7 @@ The table draws are GPU-driven draws of a shader pair's table programs.
 | `KYTY_TEXTURE_BASE_TRIM` | `0` or `1`, empty counts as unset, else stops | on | A sampled texture whose descriptor starts at a coarser level (`BASE_LEVEL`) is kept without its finer levels, which the hardware cannot fetch: the host image holds the chain from that level, or from the closest finer level whose layout matches the guest's, and a later descriptor with a finer base level makes a larger image. A texture stays whole when an image the GPU wrote or rendered to overlaps it. Logs `[kyty-base-trim]` at the first cut and every 4096 after. `0` keeps every level | perf | all | AnyKyty |
 | `KYTY_COMPARE_WRITE_BACK` | `0` or `1`, empty counts as unset, else stops | on | An image readback writes guest memory only where the GPU result differs from the bytes read when the readback was recorded and the guest bytes still hold that read; `0` writes the image's whole footprint, KytyPS5's behaviour. See [below](#details) | compat | all | AnyKyty |
 | `KYTY_EARLY_FLIP` | `0` or `1`, empty counts as unset, else stops | on | Completes a guest flip once its command buffer is submitted, on a thread of its own; `0` is KytyPS5's behaviour. See [below](#details) | perf | all | `499dfc3f39` |
-| `KYTY_LABELS_AROUND_GPU_WRITES` | `0` or `1`, empty counts as unset, else stops | on | A `RELEASE_MEM` label on a page the GPU wrote elsewhere but none of whose own bytes it wrote is deferred to the completion of its producer instead of draining the GPU; `0` drains. See [below](#details) | perf | all | AnyKyty |
+| `KYTY_LABELS_AROUND_GPU_WRITES` | `0` or `1`, empty counts as unset, else stops | on | Write supported immediate-value `RELEASE_MEM` labels on GPU-written pages through the GPU mirror. With `0`, drain before writing these labels. See [below](#details) | perf | all | AnyKyty |
 
 ### Pipelines and shader store
 
@@ -558,23 +558,14 @@ restores KytyPS5's behaviour; a value outside 1 to 64 stops the emulator with a 
 
 Each end-of-pipe label is published on the priority completion queue of its own command buffer. Occlusion dumps and labels become visible in submission order across queues. A reference-clock request closes its command buffer so its callback samples the requested boundary. A later host write or PM4 decision that overlaps a pending label observes its producer first.
 
-Before a label that cannot be deferred is written, the execute thread waits for every command buffer and priority
-operation before it (a full drain), so that it is not published ahead of its producer. KytyPS5 only defers a label whose
-page the cache does not hold as written by the GPU: a label sharing its page with a few bytes a shader writes drains the
-GPU. Under `ANYPS5_KYTY`, with `KYTY_LABELS_AROUND_GPU_WRITES` at 1, the default, such a label is deferred to the
-completion of its producer when none of its own bytes holds data the GPU wrote and the backing view of guest memory holds
-it: its completion writes it there without a fault, as the immediate write does after the drain. A title that
-keeps occlusion queries or labels pending and places a label next to a GPU-written counter (a barrier table, for example)
-drained the GPU about once a frame, 5.7 ms each, 2.78 s every 10 s on a heavy city scene; the line `[kyty-labels]`, every
-10 s on stderr, counts the labels deferred this way and the drains that remain. `KYTY_LABELS_AROUND_GPU_WRITES=0` restores
-KytyPS5's behaviour; another value stops the emulator with a message naming the variable.
+With `KYTY_LABELS_AROUND_GPU_WRITES=1` (the default), a 32-bit or 64-bit immediate-value label on a GPU-written page
+uses the GPU mirror when the range supports it. The execute thread drains before writing labels the mirror cannot
+accept, before writing labels on GPU-written pages with `KYTY_LABELS_AROUND_GPU_WRITES=0`, and before sampling
+reference-clock labels on those pages. The drain waits for the producer and its priority completion operations.
+A synchronous write reconciles the GPU-written page with guest memory before storing the label.
 
-Why a label drains: when `[kyty-labels]` is printed, the line `[kyty-label-drains]` follows it with the labels of the
-period and their distinct addresses, how many were deferred to the end of a tick, written at once and written after a
-drain, and the first reason, in this order, that kept each drained label from being deferred: not a deferable kind (the
-GDS read, an invalid range); its own bytes hold data the GPU wrote in the cache; `KYTY_LABELS_AROUND_GPU_WRITES=0`; the
-backing view does not hold it. Then the drain waits in
-eight classes of duration (count and milliseconds).
+The `[kyty-labels]` line counts GPU-ordered writes and drains. The following `[kyty-label-drains]` line reports label
+counts by route and drain reason, the number of distinct addresses, and drain waits in eight duration ranges.
 
 Blocked waits on deferred writes: KytyPS5's command processor submits the open command buffer after a pass over a
 submission that made progress, but not after one that yields to another queue, nor when a queue resumes straight into a

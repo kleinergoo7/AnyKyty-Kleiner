@@ -610,6 +610,7 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 	const auto label32 = block;
 	const auto label64 = block + 8;
 	const auto label_overwritten = block + 32;
+	const auto label_adjacent = block + 64;
 	const char* failure = nullptr;
 
 	{
@@ -637,6 +638,13 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 		buffers.FillBuffer(block, 64, FillPattern, false);
 
 		const auto tick_before = scheduler.CurrentTick();
+		Require(buffers.IsRegionGpuModified(label_adjacent, sizeof(Value32)) &&
+		            !buffers.HasGpuDirtyBytes(label_adjacent, sizeof(Value32)),
+		        "the adjacent label must be on a GPU-written page with clean bytes");
+		producer.ReleaseMem(1, 0, reinterpret_cast<void*>(label_adjacent), Value32, 0, false);
+		const auto pending_adjacent = scheduler.FindPendingLabel(label_adjacent, sizeof(Value32));
+		Require(scheduler.CurrentTick() == tick_before && pending_adjacent && pending_adjacent->gpu_ordered,
+		        "the adjacent label did not record a GPU-ordered write");
 		producer.ReleaseMem(1, 0, reinterpret_cast<void*>(label32), Value32, 0, false);
 		Require(scheduler.CurrentTick() == tick_before, "32-bit RELEASE_MEM drained the command buffer");
 		producer.ReleaseMem(2, 0, reinterpret_cast<void*>(label64), ReleaseValue, 0, false);
@@ -659,10 +667,10 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 		            buffers.HasGpuDirtyBytes(label64, sizeof(ReleaseValue)),
 		        "GPU-ordered RELEASE_MEM unexpectedly cleared dirty cache tracking");
 
-		const auto [src_buf, src_offset] = buffers.ObtainRange(block, 64, false, false);
+		const auto [src_buf, src_offset] = buffers.ObtainRange(block, 68, false, false);
 		Buffer download(graphics, scheduler, MemoryUsage::Download, 0,
-		                vk::BufferUsageFlagBits::eTransferDst, 64);
-		download.CopyFrom(scheduler.Current(), *src_buf, src_offset, 0, 64);
+		                vk::BufferUsageFlagBits::eTransferDst, 68);
+		download.CopyFrom(scheduler.Current(), *src_buf, src_offset, 0, 68);
 
 		SubmitInfo submission;
 		submission.AddWait(gate.Handle(), ProducerSignal);
@@ -681,19 +689,22 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 		WaitForTick(scheduler, tick_before);
 		scheduler.WaitPriorityOperations(tick_before);
 
-		download.Invalidate(0, 64);
+		download.Invalidate(0, 68);
 		uint32_t got32 = 0;
 		uint64_t got64 = 0;
 		uint32_t got_tail = 0;
 		uint32_t got_overwritten = 0;
+		uint32_t got_adjacent = 0;
 		std::memcpy(&got32, download.Mapped().data(), sizeof(got32));
 		std::memcpy(&got64, download.Mapped().data() + 8, sizeof(got64));
 		std::memcpy(&got_tail, download.Mapped().data() + 16, sizeof(got_tail));
 		std::memcpy(&got_overwritten, download.Mapped().data() + 32, sizeof(got_overwritten));
+		std::memcpy(&got_adjacent, download.Mapped().data() + 64, sizeof(got_adjacent));
 		Require(got32 == Value32, "GPU buffer missed the 32-bit GPU-ordered label");
 		Require(got64 == ReleaseValue, "GPU buffer missed the 64-bit GPU-ordered label");
 		Require(got_tail == FillPattern, "GPU-ordered label overwrote adjacent GPU data");
 		Require(got_overwritten == OverwritePattern, "GPU buffer missed the intervening GPU write over label");
+		Require(got_adjacent == Value32, "GPU buffer missed the adjacent GPU-ordered label");
 		if (before != Pm4ProcessResult::Blocked) {
 			failure = "WAIT_REG_MEM passed before the gated GPU-ordered label completed";
 		} else {
@@ -708,7 +719,7 @@ const char* ProbeGpuOrderedReleaseMem(GraphicContext& graphics) {
 				failure = "WAIT_REG_MEM failed unexpectedly after the GPU-ordered label completed";
 			}
 		}
-		BufferCacheTestAccess::DiscardGpuWrites(buffers, block, 64);
+		BufferCacheTestAccess::DiscardGpuWrites(buffers, block, 68);
 		scheduler.Finish();
 	}
 

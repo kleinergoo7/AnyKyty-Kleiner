@@ -3804,7 +3804,6 @@ constexpr std::array<uint64_t, LabelWaitBuckets - 1> LabelWaitLimitsNs {100'000,
                                                                        2'000'000, 4'000'000, 8'000'000};
 
 struct LabelOrderStats {
-	std::atomic<uint64_t> around {0};
 	std::atomic<uint64_t> gpu_ordered {0};
 	std::atomic<uint64_t> drains {0};
 	std::atomic<uint64_t> drain_ns {0};
@@ -3860,7 +3859,6 @@ void CommandProcessor::LogLabelSummary() {
 		return;
 	}
 	const auto take      = [](std::atomic<uint64_t>& value) { return value.exchange(0, std::memory_order_relaxed); };
-	const auto around    = take(stats.around);
 	const auto gpu_ordered = take(stats.gpu_ordered);
 	const auto drains    = take(stats.drains);
 	const auto drain_ns  = take(stats.drain_ns);
@@ -3882,23 +3880,22 @@ void CommandProcessor::LogLabelSummary() {
 		addresses = stats.addresses.size();
 		stats.addresses.clear();
 	}
-	if (around + gpu_ordered + drains == 0) {
+	if (gpu_ordered + drains == 0) {
 		return;
 	}
 	::Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-labels] summary of the last {:.0f} s: {} RELEASE_MEM labels on a page the GPU wrote elsewhere deferred "
-	    "behind the pending labels; {} written in GPU order; the execute thread drained the GPU {} times to keep a label in order ({:.3f} s)\n",
-	    static_cast<double>(now - last) / 1e9, around, gpu_ordered, drains, static_cast<double>(drain_ns) / 1e9));
+	    "[kyty-labels] summary of the last {:.0f} s: {} RELEASE_MEM labels written in GPU order; "
+	    "the execute thread drained the GPU {} times to keep a label in order ({:.3f} s)\n",
+	    static_cast<double>(now - last) / 1e9, gpu_ordered, drains, static_cast<double>(drain_ns) / 1e9));
 	const auto reason = [&reasons](LabelOrder::Reason id) { return reasons[static_cast<size_t>(id)]; };
 	::Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-label-drains] summary of the last {:.0f} s: {} RELEASE_MEM labels at {} addresses: {} deferred to the end "
-	    "of a tick, {} written at once, {} written after a drain, {} ordered on GPU; drained because: {} not deferable, {} own bytes "
-	    "GPU-written in the cache, {} around writes off, {} no backing view, {} other; drain waits under "
+	    "of a tick, {} written at once, {} written after a drain, {} ordered on GPU; drained because: {} not deferable, "
+	    "{} reference clock, {} around writes off, {} GPU label unavailable; drain waits under "
 	    "0.1/0.25/0.5/1/2/4/8 ms and above: {} ({:.1f} ms, in the same order {:.1f})\n",
 	    static_cast<double>(now - last) / 1e9, deferred + immediate + drains + gpu_ordered, addresses, deferred,
-	    immediate, drains, gpu_ordered, reason(LabelOrder::Reason::NotDeferable), reason(LabelOrder::Reason::CacheBytes),
-	    reason(LabelOrder::Reason::AroundOff), reason(LabelOrder::Reason::NoBacking),
-	    reason(LabelOrder::Reason::Other), fmt::join(waits, "/"),
+	    immediate, drains, gpu_ordered, reason(LabelOrder::Reason::NotDeferable), reason(LabelOrder::Reason::Clock),
+	    reason(LabelOrder::Reason::AroundOff), reason(LabelOrder::Reason::GpuLabelUnavailable), fmt::join(waits, "/"),
 	    static_cast<double>(drain_ns) / 1e6, fmt::join(wait_ms, "/")));
 }
 
@@ -3923,14 +3920,15 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 
 	const auto write_label = [this, address](const void* value, uint64_t size) {
 		const auto vaddr   = reinterpret_cast<uint64_t>(address);
-		auto&      buffers = m_renderer.GetBufferCache();
-		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
-		    buffers.HasGpuDirtyBytes(vaddr, size) ||
-		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
-			m_renderer.PrepareGpuWrite(address, size);
-			std::memcpy(address, value, size);
-			LibKernel::Memory::NoteEmulatorWrite(vaddr, size);
+		if (GuestRange {vaddr, size}.Valid() && m_renderer.GetBufferCache().IsRegionGpuModified(vaddr, size) &&
+		    m_renderer.InvalidateMemoryForWrite(vaddr, size) &&
+		    LibKernel::Memory::IsBackingReadable(vaddr, size) &&
+		    LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
+			return;
 		}
+		m_renderer.PrepareGpuWrite(address, size);
+		std::memcpy(address, value, size);
+		LibKernel::Memory::NoteEmulatorWrite(vaddr, size);
 	};
 #if defined(ANYPS5_KYTY)
 	bool drained = false;
@@ -3941,31 +3939,15 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 		auto&          buffers   = m_renderer.GetBufferCache();
 		const bool     deferable = data_sel <= 3 && GuestRange {vaddr, size}.Valid();
 		const bool     gpu_page  = deferable && buffers.IsRegionGpuModified(vaddr, size);
-		const bool     plain     = deferable && !gpu_page;
 #if defined(ANYPS5_KYTY)
-		const bool around = gpu_page && m_labels_around_gpu_writes && !buffers.HasGpuDirtyBytes(vaddr, size) &&
-		                    LibKernel::Memory::FindBackingPointer(vaddr, size) != nullptr;
-		LabelOrder::Facts facts {.deferable = deferable};
-		if (deferable) {
-			facts.around_enabled = m_labels_around_gpu_writes;
-		}
-		const auto gather = [&] {
-			facts.tracked_page   = buffers.IsRegionTrackedGpuModified(vaddr, size);
-			facts.tracked_bytes  = buffers.HasTrackedGpuDirtyBytes(vaddr, size);
-			facts.backing        = LibKernel::Memory::FindBackingPointer(vaddr, size) != nullptr;
-		};
+		const LabelOrder::Facts facts {.deferable = deferable, .gpu_page = gpu_page,
+		                              .around_enabled = m_labels_around_gpu_writes, .clock = data_sel == 3};
+		const auto route = LabelOrder::Current(facts);
+		if (route == LabelOrder::Route::Defer) {
 #else
-		const bool around = false;
+		if (deferable && !gpu_page) {
 #endif
-		if (deferable && (plain || around)) {
-			if (plain) {
-				m_renderer.PrepareGpuWrite(address, size);
-			}
-#if defined(ANYPS5_KYTY)
-			else {
-				g_label_stats.around.fetch_add(1, std::memory_order_relaxed);
-			}
-#endif
+			m_renderer.PrepareGpuWrite(address, size);
 #if defined(ANYPS5_KYTY)
 			g_label_stats.deferred.fetch_add(1, std::memory_order_relaxed);
 			NoteLabelAddress(vaddr);
@@ -3997,12 +3979,10 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 			return;
 		}
 #if defined(ANYPS5_KYTY)
-		if ((data_sel == 1 || data_sel == 2 || data_sel == 3) && gpu_page && m_labels_around_gpu_writes &&
-		    buffers.HasGpuDirtyBytes(vaddr, size)) {
+		if (route == LabelOrder::Route::TryGpu) {
 			const uint32_t value32 = static_cast<uint32_t>(data);
-			const uint64_t value64 = data_sel == 3 ? Sync::ReadReferenceClock() : data;
 			const void*    payload = data_sel == 1 ? static_cast<const void*>(&value32)
-			                                       : static_cast<const void*>(&value64);
+			                                       : static_cast<const void*>(&data);
 			if (buffers.WriteGpuLabel(vaddr, payload, size)) {
 				g_label_stats.gpu_ordered.fetch_add(1, std::memory_order_relaxed);
 				NoteLabelAddress(vaddr);
@@ -4015,11 +3995,10 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 						    m_pipeline->NotifyLabelProgress();
 					    }
 				    },
-				    vaddr, size, value64, CommandScheduler::LabelProducer::ReleaseMem, true);
+				    vaddr, size, data, CommandScheduler::LabelProducer::ReleaseMem, true);
 				if (interrupt) {
 					DeferEopInterrupt(interrupt_context_id);
 				}
-				if (data_sel == 3) GetScheduler().Flush();
 				return;
 			}
 		}
@@ -4027,9 +4006,6 @@ void CommandProcessor::ExecuteReleaseMem(uint32_t data_sel, bool interrupt, void
 		auto&      scheduler = GetScheduler();
 		const auto tick      = scheduler.CurrentTick();
 #if defined(ANYPS5_KYTY)
-		if (deferable) {
-			gather();
-		}
 		const auto started = LabelClockNs();
 #endif
 		scheduler.Wait(tick);
