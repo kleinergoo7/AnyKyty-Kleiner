@@ -69,6 +69,17 @@ namespace ImageViewOps {
 	}
 }
 
+[[nodiscard]] inline vk::Format UnpromotedR8ViewFormat(vk::Format view_format) noexcept {
+	switch (view_format) {
+		case vk::Format::eR8G8B8A8Uint: return vk::Format::eR8Uint;
+		case vk::Format::eR8G8B8A8Sint: return vk::Format::eR8Sint;
+		case vk::Format::eR8G8B8A8Unorm: return vk::Format::eR8Unorm;
+		case vk::Format::eR8G8B8A8Snorm: return vk::Format::eR8Snorm;
+		case vk::Format::eR8G8B8A8Srgb: return vk::Format::eR8Srgb;
+		default: return vk::Format::eUndefined;
+	}
+}
+
 [[nodiscard]] inline ImageViewInfo PromotedR8SampledView(ImageViewInfo view) noexcept {
 	const auto low_byte = [](vk::ComponentSwizzle swizzle, vk::ComponentSwizzle identity) {
 		switch (swizzle == vk::ComponentSwizzle::eIdentity ? identity : swizzle) {

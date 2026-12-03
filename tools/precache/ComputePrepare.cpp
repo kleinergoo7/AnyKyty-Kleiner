@@ -95,9 +95,12 @@ void PrepareLinkedModules(uint64_t hash, const ShaderRecompiler::Decoder::Progra
 		std::vector<ComputeRecipeVariant> variants;
 		bool                              indirect_buffers  = false;
 		bool                              indirect_samplers = false;
+		bool                              tracking_complete = false;
 		if (!Common::Fallback::Run("incompatible compute descriptor mode", "PrepareComputeModules", hash, index, true, [&] {
 			    const auto translated = ShaderRecompiler::TranslateProgram(decoded, options);
 			    const auto plan       = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+			    tracking_complete     = plan.resource_tracking_complete;
+			    if (!tracking_complete) return;
 			    indirect_buffers      = ShaderRecompiler::IR::HasIndirectBuffers(plan);
 			    indirect_samplers     = ShaderRecompiler::IR::HasIndirectSamplers(plan);
 			    variants              = SynthesizeComputeVariants(info, translated.program, plan, group.records);
@@ -109,6 +112,10 @@ void PrepareLinkedModules(uint64_t hash, const ShaderRecompiler::Decoder::Progra
 			continue;
 		}
 		static_cast<void>(ShaderRecompiler::IR::TakeRuntimeSamplerStop());
+		if (!tracking_complete) {
+			if (prepared.refusal.empty()) prepared.refusal = "resource_tracking_incomplete";
+			continue;
+		}
 		if (indirect_buffers && !group.runtime_buffers) add_group(true, group.runtime_samplers);
 		if (indirect_samplers && !group.runtime_samplers) add_group(group.runtime_buffers, true);
 		for (auto& variant: variants) {

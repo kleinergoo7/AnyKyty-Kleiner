@@ -439,6 +439,278 @@ void StorageImagesByData() {
 	      "an atomic image of another format takes the exact path and stays bound");
 }
 
+void StorageArrayBankCovers2D() {
+	using Dim = Recompiler::Decoder::ImageDimension;
+	const auto make_texture = [](Prospero::BufferFormat format, Prospero::ImageType type) {
+		auto value      = StorageTexture(format);
+		value.dwords[3] = (value.dwords[3] & 0x0fffffffu) | (static_cast<uint32_t>(type) << 28u);
+		return value;
+	};
+	const auto make_plan = [](const IR::DescriptorValue& texture, ShaderType stage) {
+		auto plan = StoragePlan(texture, false, stage);
+		plan.info.images[0].dimension = Dim::Dim2DArray;
+		return plan;
+	};
+	struct Case {
+		Prospero::BufferFormat format;
+		Prospero::ImageType    type;
+		uint32_t               arm;
+	};
+	const std::array cases {
+	    Case {Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2DArray, 0u},
+	    Case {Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2DArray, 1u},
+	    Case {Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D, 2u},
+	    Case {Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D, 3u},
+	};
+	std::vector<Candidates> results;
+	for (const auto& test: cases) {
+		const auto plan = make_plan(make_texture(test.format, test.type), ShaderType::Compute);
+		auto&      out  = results.emplace_back();
+		out.ok          = IR::MaterializeResources(plan, {}, out.snapshot, out.specialization);
+		const auto& images = out.specialization.images;
+		const auto& banks  = out.snapshot.graphics_image_banks;
+		Check(out.ok && images.size() == 4u && banks.size() == 1u && out.snapshot.images.size() == 4u,
+		      "2DArray compute storage bank: four typed arms and one bank word");
+		if (!out.ok || images.size() != 4u || banks.size() != 1u || out.snapshot.images.size() != 4u) continue;
+		Check(images[0].dimension == Dim::Dim2DArray && images[1].dimension == Dim::Dim2DArray &&
+		          images[2].dimension == Dim::Dim2D && images[3].dimension == Dim::Dim2D &&
+		          (banks[0] & IR::ImageBankArmMask) == test.arm,
+		      "2DArray compute storage bank: picks the matching dimension and numeric arm");
+		for (uint32_t arm = 0; arm < 4u; ++arm) {
+			Check((out.snapshot.images[arm].dwords[0] != 0u) == (arm == test.arm),
+			      "2DArray compute storage bank: only the chosen arm is bound");
+		}
+	}
+	for (const auto& result: results) {
+		Check(result.ok && result.specialization == results.front().specialization,
+		      "2DArray and 2D storage images share one compute variant");
+	}
+	const auto                 plan = make_plan(make_texture(Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D),
+	                                            ShaderType::Compute);
+	IR::ResourceSpecialization recorded;
+	recorded.images.push_back({.numeric_class = Prospero::TextureNumericClass::Uint, .dimension = Dim::Dim2D});
+	IR::NormalizeComputeRecipe(plan, recorded);
+	Check(!results.empty() && recorded == results.front().specialization,
+	      "a recorded 2D storage view normalizes to the four-arm 2DArray compute bank");
+
+	const auto                 gfx = make_plan(make_texture(Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2DArray),
+	                                           ShaderType::Pixel);
+	IR::ResourceSpecialization gfx_shape;
+	Check(IR::GenericGraphicsShape(gfx, gfx_shape) && gfx_shape.images.size() == 2u,
+	      "graphics 2DArray storage bank keeps two arms");
+}
+
+void ComputeHeapPrecedesSelection() {
+	IR::ConfigureRecompiler();
+	using Dim = Recompiler::Decoder::ImageDimension;
+	IR::ResourcePlan plan;
+	plan.stage                      = ShaderType::Compute;
+	plan.resource_tracking_complete = true;
+	plan.srt_plan_complete          = true;
+	auto& table_src                 = plan.descriptor_sources.emplace_back();
+	table_src.dword_count           = 2u;
+	auto& direct_a                  = plan.descriptor_sources.emplace_back();
+	direct_a.dword_count            = 8u;
+	auto& indirect_b                = plan.descriptor_sources.emplace_back();
+	indirect_b.dword_count          = 8u;
+	indirect_b.indirect_descriptor  = IR::DescriptorSource::IndirectDescriptor {.table_source = 0u, .table_stride = 32u};
+	auto& direct_c                  = plan.descriptor_sources.emplace_back();
+	direct_c.dword_count            = 8u;
+	for (uint32_t i = 0; i < 3u; ++i) {
+		IR::ImageResource image;
+		image.resource_class = IR::ImageResourceClass::Sampled;
+		image.read           = true;
+		image.dimension      = Dim::Dim2D;
+		image.source         = 1u + i;
+		plan.info.images.push_back(image);
+	}
+	IR::ResourceSpecialization prepared;
+	prepared.images.resize(3u, {.numeric_class = Prospero::TextureNumericClass::Float, .dimension = Dim::Dim2D});
+	IR::NormalizeComputeRecipe(plan, prepared);
+	IR::AddComputeSelectionForms(plan, prepared);
+	Check(prepared.images[0].heap && prepared.images[0].indirect_mapping_offset == 0u &&
+	          prepared.images[2].heap && prepared.images[2].indirect_mapping_offset == 3u &&
+	          !prepared.images[1].heap && prepared.images[1].indirect_mapping_offset == 6u,
+	      "prepared selection form places every heap root before the searched list");
+
+	auto reordered                               = prepared;
+	reordered.images[1].indirect_mapping_offset  = 3u;
+	reordered.images[2].indirect_mapping_offset  = 3u + 1u + 2u * 256u;
+	for (size_t i = 3u; i < reordered.images.size(); ++i) {
+		if (reordered.images[i].indirect_root == 2u) {
+			reordered.images[i].indirect_mapping_offset = reordered.images[2].indirect_mapping_offset;
+		}
+	}
+	auto normalized = reordered;
+	IR::NormalizeComputeRecipe(plan, normalized);
+	Check(normalized == prepared,
+	      "normalizing a reordered recipe shifts the searched list past the later heap root without collision");
+
+	IR::ResourceSnapshot snapshot;
+	snapshot.flattened_srt.resize(6u + 1u + 2u * 256u, 0u);
+	IR::ResourceSpecialization widened;
+	const bool                 ok = IR::WidenSpecialization(plan, snapshot, reordered, {}, widened);
+	Check(ok && widened.images[0].indirect_mapping_offset == 0u && widened.images[2].indirect_mapping_offset == 3u &&
+	          widened.images[1].indirect_mapping_offset == 6u,
+	      "widening keeps heap roots before searched lists regardless of root index");
+}
+
+void UintSelectionVariantSynthesized() {
+	IR::ConfigureRecompiler();
+	using Dim = Recompiler::Decoder::ImageDimension;
+	const auto make_plan = [](bool unfiltered) {
+		IR::ResourcePlan plan;
+		plan.stage                      = ShaderType::Compute;
+		plan.resource_tracking_complete = true;
+		plan.srt_plan_complete          = true;
+		plan.descriptor_sources.emplace_back().dword_count = 4u;
+		auto& src               = plan.descriptor_sources.emplace_back();
+		src.dword_count         = 8u;
+		src.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
+		    .pointer_table = IR::DescriptorSource::IndirectDescriptor::PointerTable {
+		        .offset = 0u, .buffer = true, .element_stride = 32u, .element_offset = 0u},
+		    .table_source = 0u,
+		    .table_offset = 0u,
+		    .table_stride = 8u,
+		    .table_scalar = true,
+		};
+		IR::ImageResource image;
+		image.resource_class         = unfiltered ? IR::ImageResourceClass::Storage : IR::ImageResourceClass::Sampled;
+		image.written                = unfiltered;
+		image.read                   = !unfiltered;
+		image.unfiltered_access_only = unfiltered;
+		image.sample_access_only     = !unfiltered;
+		image.dimension              = Dim::Dim2D;
+		image.source                 = 1u;
+		plan.info.images.push_back(image);
+		return plan;
+	};
+	ShaderComputeInputInfo input {};
+	input.wave_size      = 64;
+	input.threads_num[0] = 8;
+	input.threads_num[1] = 8;
+	input.threads_num[2] = 1;
+	IR::Program program;
+	const auto  unfiltered_plan = make_plan(true);
+	const auto  unfiltered      = SynthesizeComputeVariants(input, program, unfiltered_plan, {});
+	const bool  has_uint_selection = std::ranges::any_of(unfiltered, [](const ComputeRecipeVariant& variant) {
+		const auto& images = variant.specialization.images;
+		return images.size() == 16u && images[0].indirect_root == 0u && images[0].indirect_search_iterations != 0u &&
+		       images[0].numeric_class == Prospero::TextureNumericClass::Uint &&
+		       images[1].numeric_class == Prospero::TextureNumericClass::Uint;
+	});
+	Check(unfiltered.size() == 3u && has_uint_selection,
+	      "unfiltered compute selection synthesizes both Float and Uint selection variants");
+	const auto filtered_plan = make_plan(false);
+	const auto filtered      = SynthesizeComputeVariants(input, program, filtered_plan, {});
+	Check(filtered.size() == 2u, "filtered sampled compute selection synthesizes only the Float selection variant");
+}
+
+void RuntimeBufferWritesKeepResourcePlan() {
+	IR::Program program;
+	program.stage                      = ShaderType::Compute;
+	program.resource_tracking_complete = true;
+	program.srt_plan_complete          = true;
+	program.has_address_writes         = true;
+	program.descriptor_sources.emplace_back().dword_count = 4u;
+	auto& indirect               = program.descriptor_sources.emplace_back();
+	indirect.dword_count         = 8u;
+	indirect.indirect_descriptor = IR::DescriptorSource::IndirectDescriptor {
+	    .pointer_table = IR::DescriptorSource::IndirectDescriptor::PointerTable {
+	        .offset = 0u, .buffer = true, .element_stride = 32u, .element_offset = 0u},
+	    .table_source = 0u,
+	    .table_offset = 0u,
+	    .table_stride = 8u,
+	    .table_scalar = true,
+	};
+	IR::ImageResource image;
+	image.resource_class = IR::ImageResourceClass::Sampled;
+	image.read           = true;
+	image.dimension      = Recompiler::Decoder::ImageDimension::Dim2D;
+	image.source         = 1u;
+	program.info.images.push_back(image);
+
+	const auto raw = IR::ExtractResourcePlan(program);
+	Check(!raw.resource_tracking_complete, "raw address writes invalidate plans with non-scalar indirect images");
+
+	program.runtime_buffer_address_writes_only = true;
+	const auto rb                              = IR::ExtractResourcePlan(program);
+	Check(rb.resource_tracking_complete,
+	      "runtime buffer address writes keep resource tracking complete for non-scalar indirect images");
+}
+
+void RuntimeBufferAddressWritesTrackedByInstruction() {
+	const auto translate = [](std::span<const uint32_t> words, bool runtime_buffers, uint64_t hash) {
+		ShaderComputeInputInfo input {};
+		input.wave_size          = 64;
+		input.host_subgroup_size = 64;
+		input.threads_num[0]     = 64;
+		input.threads_num[1]     = 1;
+		input.threads_num[2]     = 1;
+		input.thread_ids_num     = 1;
+		input.workgroup_register = 4;
+		const std::vector<uint32_t> user_data(4u, 0u);
+		const std::vector<uint32_t> code(words.begin(), words.end());
+		Recompiler::CompileOptions  options;
+		options.stage                      = ShaderType::Compute;
+		options.wave_size                  = input.wave_size;
+		options.shader_hash                = hash;
+		options.dump_ir                    = false;
+		options.user_data                  = user_data;
+		options.input_info.compute         = &input;
+		options.runtime_buffer_descriptors = runtime_buffers;
+		const auto source                  = Recompiler::PrepareShaderSource(code, options);
+		return Recompiler::TranslateProgram(source.decoded, options);
+	};
+
+	constexpr std::array<uint32_t, 9> RbOnly {
+	    0x36040083u, 0x7e080502u, 0x8f048404u, 0xf4080200u, 0x08000000u,
+	    0xbf8cc07fu, 0xe0701000u, 0x80020000u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 11> RbPlusTyped {
+	    0x36040083u, 0x7e080502u, 0x8f048404u, 0xf4080200u, 0x08000000u, 0xbf8cc07fu,
+	    0xe0701000u, 0x80020000u, 0xe8a41000u, 0x80020000u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 11> RbPlusSoffset {
+	    0x36040083u, 0x7e080502u, 0x8f048404u, 0xf4080200u, 0x08000000u, 0xbf8cc07fu,
+	    0xe0701000u, 0x80020000u, 0xe0701000u, 0x02020000u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 11> RbPlusGlobal {
+	    0x36040083u, 0x7e080502u, 0x8f048404u, 0xf4080200u, 0x08000000u, 0xbf8cc07fu,
+	    0xe0701000u, 0x80020000u, 0xdc708000u, 0x00020000u, 0xbf810000u,
+	};
+	constexpr std::array<uint32_t, 9> NonRbStride32 {
+	    0x36040083u, 0x7e080502u, 0x8f048504u, 0xf4080200u, 0x08000000u,
+	    0xbf8cc07fu, 0xe0701000u, 0x80020000u, 0xbf810000u,
+	};
+
+	const auto bound = translate(RbOnly, false, 0x9b01u);
+	Check(!bound.program.has_address_writes && !bound.program.runtime_buffer_address_writes_only &&
+	          !bound.program.info.buffers.empty(),
+	      "without runtime buffer mode the table store binds as an indirect buffer without address writes");
+
+	const auto rb_only = translate(RbOnly, true, 0x9b02u);
+	Check(rb_only.program.has_address_writes && rb_only.program.runtime_buffer_address_writes_only &&
+	          rb_only.program.info.buffers.empty(),
+	      "runtime buffer mode with only a lowered store sets runtime_buffer_address_writes_only");
+
+	const auto rb_typed = translate(RbPlusTyped, true, 0x9b03u);
+	Check(rb_typed.program.has_address_writes && !rb_typed.program.runtime_buffer_address_writes_only,
+	      "runtime buffer mode with a typed buffer store clears runtime_buffer_address_writes_only");
+
+	const auto rb_soffset = translate(RbPlusSoffset, true, 0x9b04u);
+	Check(rb_soffset.program.has_address_writes && !rb_soffset.program.runtime_buffer_address_writes_only,
+	      "runtime buffer mode with a nonzero soffset buffer store clears runtime_buffer_address_writes_only");
+
+	const auto rb_global = translate(RbPlusGlobal, true, 0x9b05u);
+	Check(rb_global.program.has_address_writes && !rb_global.program.runtime_buffer_address_writes_only,
+	      "runtime buffer mode with a direct global store clears runtime_buffer_address_writes_only");
+
+	const auto non_rb_write = translate(NonRbStride32, false, 0x9b06u);
+	Check(non_rb_write.program.has_address_writes && !non_rb_write.program.runtime_buffer_address_writes_only,
+	      "non-runtime-buffer untracked buffer store clears runtime_buffer_address_writes_only");
+}
+
 void GraphicsAtomicsByData() {
 	std::vector<Candidates> results;
 	for (const auto& [format, arm]: {std::pair {Prospero::BufferFormat::k32UInt, 0u}, std::pair {Prospero::BufferFormat::k8UInt, 1u}}) {
@@ -2490,6 +2762,11 @@ int main() {
 		Check(key_a != key_b, "pixel static key keeps a rectangle parameter_mode when inputs alias");
 	}
 
+	StorageArrayBankCovers2D();
+	ComputeHeapPrecedesSelection();
+	UintSelectionVariantSynthesized();
+	RuntimeBufferWritesKeepResourcePlan();
+	RuntimeBufferAddressWritesTrackedByInstruction();
 	ComputeSelectionForm();
 	ComputeSelectionMatchesRunTime();
 	PaddingMatchesRunTime();

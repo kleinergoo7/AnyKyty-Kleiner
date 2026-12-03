@@ -17,9 +17,16 @@ struct LinkedComputeCacheEntry {
 	std::vector<uint32_t> spirv;
 };
 
+[[nodiscard]] ShaderBvh DecodedShaderBvh(const ShaderRecompiler::Decoder::Program& decoded) noexcept;
+[[nodiscard]] std::vector<uint8_t> EncodeLinkedComputeCacheKey(
+    std::span<const uint8_t> header, const ManifestModule& record, const ShaderProgramKey& program,
+    const ShaderRecompiler::CompileOptions& options, std::span<const uint32_t> caller, bool runtime_stride,
+    ShaderBvh bvh, uint32_t max_per_stage_samplers, uint32_t max_descriptor_set_samplers,
+    bool breadcrumbs_per_op);
 [[nodiscard]] LinkedComputeCacheKey MakeLinkedComputeCacheKey(
     const GraphicContext& graphics, const ManifestModule& record, const ShaderProgramKey& program,
-    const ShaderRecompiler::CompileOptions& options, std::span<const uint32_t> caller, bool runtime_stride);
+    const ShaderRecompiler::CompileOptions& options, std::span<const uint32_t> caller, bool runtime_stride,
+    ShaderBvh bvh);
 [[nodiscard]] std::optional<LinkedComputeCacheEntry> ReadLinkedComputeCache(
     const LinkedComputeCacheKey& cache, const ManifestModule& record, const ShaderProgramKey& program,
     const ShaderRecompiler::CompileOptions& options);

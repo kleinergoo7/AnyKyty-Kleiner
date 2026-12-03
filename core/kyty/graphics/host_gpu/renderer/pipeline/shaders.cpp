@@ -1363,6 +1363,7 @@ public:
 				AuditBinaryCreation("graphics", PipelineCache::GraphicsPipelineKeyHash {}(m_key), lookup, mode, *binary);
 				return *binary;
 			}
+			if (lookup) return vk::Result::ePipelineCompileRequired;
 		}
 		if (probe) return vk::Result::ePipelineCompileRequired;
 		if ((flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired) &&
@@ -1465,8 +1466,9 @@ public:
 				return CreateLoggedGraphicsPipeline(m_graphics.device, cache, create, handle, "graphics_library");
 			};
 			result = binary ? *binary
-			         : lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled) ? vk::Result::ePipelineCompileRequired
-			         : CreateAuditedPipeline(m_graphics, "graphics_library", key, flags, handle, build);
+			         : lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled || PipelineBinariesUsable(m_graphics))
+			               ? vk::Result::ePipelineCompileRequired
+			               : CreateAuditedPipeline(m_graphics, "graphics_library", key, flags, handle, build);
 		}
 		if (result != vk::Result::eSuccess && result != vk::Result::ePipelineCompileRequired) {
 			Log::WriteToConsoleAndLog(fmt::format("[kyty-gpl] graphics pipeline library {} failed: {}\n",
@@ -1945,7 +1947,7 @@ vk::Result CreateComputePipeline(GraphicContext& graphics, PipelineCache::Pipeli
 		if (binary) {
 			if (!probe) AuditBinaryCreation("compute", module.id, lookup, mode, *binary);
 			result = *binary;
-		} else if (probe || (lookup && !driver_lookup)) {
+		} else if (probe || (lookup && (!driver_lookup || PipelineBinariesUsable(graphics)))) {
 			result = vk::Result::ePipelineCompileRequired;
 		} else {
 			const auto create = [&](vk::PipelineCreateFlags flags) {

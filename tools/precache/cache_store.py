@@ -17,9 +17,12 @@ import tempfile
 MAGIC = 0x3145444F4359544B
 HEADER = "# kyty pipeline manifest v1"
 COMPUTE_BINARY = re.compile(r"[0-9a-f]{16}-[0-9a-f]{16}\.bin")
+LINKED_MODULE = re.compile(r"[0-9a-f]{16}\.bin")
 STEM_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._-]*"
 STAMP_VALUE = re.compile(r"0x[0-9a-f]{16}")
 BINARY_INDEX = "compute-binary-keys.v1"
+RT_SETTINGS = ".rt-settings"
+RT_SETTING_KEYS = ("KYTY_NATIVE_RT", "KYTY_RT_EMULATION", "KYTY_RT_ORACLE", "KYTY_RT_RESULTS")
 STORE_FRAME = struct.Struct("<IIQ")
 STORE_RECORD_MODULE, STORE_RECORD_PIPELINE, STORE_RECORD_TABLE, STORE_RECORD_NATIVE = 0, 1, 3, 4
 PLAIN_MODULE_ID_XOR = 0x9E3779B97F4A7C15
@@ -75,6 +78,10 @@ class Store:
     def compute_link(self):
         return self.stem + ".compute-v1"
 
+    @property
+    def linked_dir_name(self):
+        return self.title + ".linked-v1"
+
     @contextlib.contextmanager
     def locked(self):
         os.makedirs(self.shared, exist_ok=True)
@@ -102,8 +109,67 @@ class Store:
         return os.path.join(base, "rt-emulated") if profile == "emulated" else base
 
 
+def env_setting(name, default):
+    value = os.environ.get(name)
+    return value if value else default
+
+
 def requested_profile():
     return "emulated" if os.environ.get("KYTY_NATIVE_RT") == "0" else "default"
+
+
+def requested_rt_settings():
+    return {
+        "KYTY_NATIVE_RT": env_setting("KYTY_NATIVE_RT", "1"),
+        "KYTY_RT_EMULATION": env_setting("KYTY_RT_EMULATION", "1"),
+        "KYTY_RT_ORACLE": env_setting("KYTY_RT_ORACLE", "1"),
+        "KYTY_RT_RESULTS": env_setting("KYTY_RT_RESULTS", "0"),
+    }
+
+
+def format_rt_settings(settings):
+    return " ".join(f"{key}={settings[key]}" for key in RT_SETTING_KEYS)
+
+
+def parse_rt_settings_line(line):
+    parsed = {}
+    for token in line.split():
+        key, sep, value = token.partition("=")
+        if sep != "=" or key not in RT_SETTING_KEYS or not value:
+            raise ValueError(f"invalid RT setting token {token!r}")
+        parsed[key] = value
+    if len(parsed) != len(RT_SETTING_KEYS):
+        raise ValueError(f"incomplete RT settings line {line!r}")
+    return parsed
+
+
+def read_rt_settings(path):
+    if not os.path.isfile(path):
+        return []
+    entries = []
+    with open(path, encoding="ascii") as source:
+        for raw in source:
+            line = raw.strip()
+            if not line:
+                continue
+            entry = parse_rt_settings_line(line)
+            if entry not in entries:
+                entries.append(entry)
+    return entries
+
+
+def write_rt_settings(path, entries):
+    unique = []
+    for entry in entries:
+        if entry not in unique:
+            unique.append(entry)
+    lines = sorted(format_rt_settings(entry) for entry in unique)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=os.path.dirname(os.path.abspath(path)),
+                                     prefix=".rt-settings-", delete=False) as out:
+        for line in lines:
+            out.write(line + "\n")
+        tmp = out.name
+    os.replace(tmp, path)
 
 
 def session_profile(cache):
@@ -115,6 +181,25 @@ def session_profile(cache):
             raise ValueError(f"invalid RT profile in {marker}")
         return profile
     return "default"
+
+
+def session_rt_settings(cache):
+    entries = read_rt_settings(os.path.join(cache, RT_SETTINGS))
+    if entries:
+        return entries[0]
+    settings = requested_rt_settings()
+    if session_profile(cache) == "emulated":
+        settings["KYTY_NATIVE_RT"] = "0"
+    return settings
+
+
+def rt_settings_mismatch(recorded, current):
+    if not recorded or current in recorded:
+        return None
+    differing = [key for key in RT_SETTING_KEYS if any(entry[key] != current[key] for entry in recorded)]
+    stored_text = ", ".join(" ".join(f"{key}={entry[key]}" for key in differing) for entry in recorded)
+    current_text = " ".join(f"{key}={current[key]}" for key in differing)
+    return f"precooked for {stored_text}, requested {current_text}"
 
 
 def read_code(path, records=None):
@@ -369,6 +454,27 @@ def link_binary(source, target):
             os.remove(tmp)
 
 
+def linked_module_names(folder):
+    if not os.path.isdir(folder):
+        return set()
+    with os.scandir(folder) as entries:
+        return {entry.name for entry in entries
+                if LINKED_MODULE.fullmatch(entry.name) and entry.is_file(follow_symlinks=False)}
+
+
+def sync_linked_modules(source_dir, target_dir):
+    names = linked_module_names(source_dir)
+    if not names:
+        return 0, 0
+    os.makedirs(target_dir, exist_ok=True)
+    added = 0
+    for name in sorted(names):
+        result = link_binary(os.path.join(source_dir, name), os.path.join(target_dir, name))
+        if result in ("linked", "copied"):
+            added += 1
+    return added, len(names)
+
+
 def xxh3():
     lib = ctypes.CDLL(ctypes.util.find_library("xxhash") or "libxxhash.so.0")
     digest = lib.XXH3_64bits
@@ -526,6 +632,13 @@ def checkpoint(store, cache, stamp, recovering):
         if save_store:
             copy_file(native, previous)
             saved.append(os.path.basename(native))
+            rt_path = os.path.join(target, RT_SETTINGS)
+            if not recovering and not os.path.exists(rt_path):
+                write_rt_settings(rt_path, [session_rt_settings(cache)])
+        added_linked, _ = sync_linked_modules(os.path.join(cache, store.linked_dir_name),
+                                              os.path.join(target, store.linked_dir_name))
+        if added_linked:
+            saved.append(f"{store.linked_dir_name} (+{added_linked})")
         for name in os.listdir(cache):
             if not re.fullmatch(re.escape(store.title) + r"(?:\.[0-9a-f]{16})?\.bin", name):
                 continue
@@ -576,6 +689,7 @@ def cmd_prepare(args):
             with open(own, "w", encoding="utf-8") as out:
                 out.write(HEADER + "\n")
         copied = []
+        recorded_rt = []
         src = os.path.join(store.by_stamp, stamp)
         if os.path.isdir(src):
             names = set(os.listdir(binary)) if os.path.isdir(binary) else set()
@@ -587,11 +701,19 @@ def cmd_prepare(args):
                 if os.path.isfile(source):
                     copy_file(source, os.path.join(args.cache, name))
                     copied.append(name)
+            _, linked_total = sync_linked_modules(os.path.join(binary, store.linked_dir_name),
+                                                  os.path.join(args.cache, store.linked_dir_name))
+            if linked_total:
+                copied.append(f"{store.linked_dir_name} ({linked_total})")
+            recorded_rt = read_rt_settings(os.path.join(binary, RT_SETTINGS))
+        current_rt = requested_rt_settings()
         with tempfile.NamedTemporaryFile(mode="w", dir=args.cache, delete=False) as out:
             out.write(profile + "\n")
         os.replace(out.name, os.path.join(args.cache, ".rt-profile"))
+        write_rt_settings(os.path.join(args.cache, RT_SETTINGS), [current_rt])
         link_compute_binaries(store, args.cache)
         reused = len(binary_names(store.compute_binaries))
+    mismatch = rt_settings_mismatch(recorded_rt, current_rt)
     if copied:
         state = f"precooked: {', '.join(sorted(copied))}"
     elif reused:
@@ -600,6 +722,10 @@ def cmd_prepare(args):
     else:
         state = (f"nothing precooked for this stamp (by-stamp/{stamp} absent) and compute-binaries is empty: the driver "
                  f"compiles every pipeline; seed --from <earlier store> starts from the binaries of another store")
+    if mismatch:
+        state += f"; WARNING: RT settings mismatch ({mismatch})"
+        print(f"[cache] WARNING: RT settings mismatch for stamp {stamp}: {mismatch}; "
+              f"BVH modules and compute pipelines will rebuild at startup", file=sys.stderr)
     print(f"[cache] {args.cache}: stamp {stamp}, RT profile {profile}, shared .code copied, shared manifest linked, {state}")
 
 
@@ -610,11 +736,28 @@ def cmd_import_stamp(args):
     destination = store.binary_dir(stamp, session_profile(args.cache))
     with store.locked():
         os.makedirs(destination, exist_ok=True)
+        native_name = store.title + ".shaders"
+        native_src = os.path.join(args.cache, native_name)
+        native_dst = os.path.join(destination, native_name)
+        extends = (os.path.isfile(native_src) and os.path.isfile(native_dst)
+                   and os.path.getsize(native_src) >= os.path.getsize(native_dst)
+                   and follows_native_store(native_src, native_dst))
         for name in store_files(store.title, os.listdir(args.cache)):
             path = os.path.join(args.cache, name)
             if os.path.isfile(path):
                 copy_file(path, os.path.join(destination, name))
                 print(f"[cache] {destination}/{name}: {os.path.getsize(path) / 1e6:.1f} MB")
+        linked_src = os.path.join(args.cache, store.linked_dir_name)
+        linked_dst = os.path.join(destination, store.linked_dir_name)
+        _, linked_total = sync_linked_modules(linked_src, linked_dst)
+        if linked_total:
+            linked_size = sum(os.path.getsize(os.path.join(linked_dst, name))
+                              for name in linked_module_names(linked_dst))
+            print(f"[cache] {linked_dst}: {linked_total} linked modules ({linked_size / 1e6:.1f} MB)")
+        rt_path = os.path.join(destination, RT_SETTINGS)
+        current_rt = session_rt_settings(args.cache)
+        recorded = read_rt_settings(rt_path) if extends else []
+        write_rt_settings(rt_path, recorded + [current_rt])
         link = os.path.join(args.cache, store.compute_link)
         already_linked = os.path.islink(link) and os.path.realpath(link) == os.path.realpath(store.compute_binaries)
         moved = link_compute_binaries(store, args.cache)
@@ -941,10 +1084,33 @@ def cmd_status(args):
         size = sum(os.path.getsize(os.path.join(store.compute_binaries, name)) for name in names)
         print(f"compute-binaries: {len(names)} compute binaries, {size / 1e6:.1f} MB")
     if os.path.isdir(store.by_stamp):
+        active_profile = requested_profile()
+        current_rt = requested_rt_settings()
         for stamp in sorted(os.listdir(store.by_stamp)):
-            for directory, _, files in sorted(os.walk(os.path.join(store.by_stamp, stamp))):
-                print(f"{os.path.relpath(directory, store.root)}: " + ", ".join(
-                    f"{f} {os.path.getsize(os.path.join(directory, f)) / 1e6:.1f} MB" for f in sorted(files)))
+            stamp_root = os.path.join(store.by_stamp, stamp)
+            for directory, dirs, files in os.walk(stamp_root):
+                dirs.sort()
+                linked_dirs = [name for name in dirs if name.endswith(".linked-v1")]
+                dirs[:] = [name for name in dirs if not name.endswith(".linked-v1")]
+                parts = [f"{f} {os.path.getsize(os.path.join(directory, f)) / 1e6:.1f} MB"
+                         for f in sorted(files) if f != RT_SETTINGS]
+                for name in linked_dirs:
+                    folder = os.path.join(directory, name)
+                    names = linked_module_names(folder)
+                    size = sum(os.path.getsize(os.path.join(folder, item)) for item in names)
+                    parts.append(f"{name} {len(names)} linked modules ({size / 1e6:.1f} MB)")
+                recorded_rt = read_rt_settings(os.path.join(directory, RT_SETTINGS))
+                if recorded_rt:
+                    summary = ", ".join(format_rt_settings(entry) for entry in recorded_rt)
+                    dir_profile = "emulated" if os.path.basename(directory) == "rt-emulated" else "default"
+                    mismatch = rt_settings_mismatch(recorded_rt, current_rt) if dir_profile == active_profile else None
+                    if mismatch:
+                        parts.append(f"rt-settings [{summary}] MISMATCH ({mismatch})")
+                        print(f"[cache] WARNING: RT settings mismatch in {os.path.relpath(directory, store.root)}: {mismatch}",
+                              file=sys.stderr)
+                    else:
+                        parts.append(f"rt-settings [{summary}]")
+                print(f"{os.path.relpath(directory, store.root)}: " + ", ".join(parts))
 
 
 def cmd_driver_cache_env(args):
