@@ -1458,37 +1458,11 @@ uint32_t QuadBallot(EmitterState& state, uint32_t predicate) {
 	return result;
 }
 
-uint32_t QuadLiveValue(EmitterState& state, uint32_t type, uint32_t value) {
-	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+static uint32_t QuadLiveLanes(EmitterState& state, uint32_t helper, uint32_t lane, uint32_t base) {
 	const auto u32     = TypeU32(state);
 	const auto boolean = TypeBool(state);
 	const auto scope   = ConstantU32(state, spv::ScopeSubgroup);
-	const auto helper  = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, boolean, helper, state.helper_invocation_variable);
-	const auto word   = Select(state, u32, helper, ConstantU32(state, 1), ConstantU32(state, 0));
-	auto       picked = value;
-	for (uint32_t k = 4; k-- > 0;) {
-		const auto mate_helper = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, u32, mate_helper, scope, word,
-		                          ConstantU32(state, k));
-		const auto mate = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, mate, scope, value, ConstantU32(state, k));
-		picked = Select(state, type, Binary(state, spv::OpIEqual, boolean, mate_helper, ConstantU32(state, 0)), mate,
-		                picked);
-	}
-	return picked;
-}
-
-uint32_t QuadShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_t lane) {
-	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
-	const auto u32     = TypeU32(state);
-	const auto boolean = TypeBool(state);
-	const auto scope   = ConstantU32(state, spv::ScopeSubgroup);
-	const auto index   = Binary(state, spv::OpBitwiseAnd, u32, lane, ConstantU32(state, 3));
-	const auto base    = Binary(state, spv::OpBitwiseAnd, u32, lane, ConstantU32(state, ~3u));
-	const auto helper  = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLoad, boolean, helper, state.helper_invocation_variable);
-	const auto live = state.builder.AllocateId();
+	const auto live    = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformBallot, TypeU32Vector(state, 4), live, scope,
 	                          Unary(state, spv::OpLogicalNot, boolean, helper));
 	const auto extract = [&](uint32_t word) {
@@ -1502,17 +1476,17 @@ uint32_t QuadShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_
 		                   Binary(state, spv::OpUGreaterThanEqual, boolean, lane, ConstantU32(state, 32)),
 		                   extract(1), live_word);
 	}
-	const auto quad_live = Binary(
+	return Binary(
 	    state, spv::OpBitwiseAnd, u32,
 	    Binary(state, spv::OpShiftRightLogical, u32, live_word,
 	           Binary(state, spv::OpBitwiseAnd, u32, base, ConstantU32(state, 31))),
 	    ConstantU32(state, 15));
-	const auto source = Select(
-	    state, u32, Binary(state, spv::OpINotEqual, boolean, quad_live, ConstantU32(state, 0)),
-	    Binary(state, spv::OpIAdd, u32, base,
-	           EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, quad_live)),
-	    lane);
-	uint32_t picked = 0;
+}
+
+static uint32_t QuadPick(EmitterState& state, uint32_t type, uint32_t value, uint32_t index) {
+	const auto boolean = TypeBool(state);
+	const auto scope   = ConstantU32(state, spv::ScopeSubgroup);
+	uint32_t   picked  = 0;
 	for (uint32_t k = 0; k < 4; k++) {
 		const auto mate = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, mate, scope, value,
@@ -1522,6 +1496,42 @@ uint32_t QuadShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_
 		                         Binary(state, spv::OpIEqual, boolean, index, ConstantU32(state, k)),
 		                         mate, picked);
 	}
+	return picked;
+}
+
+uint32_t QuadLiveValue(EmitterState& state, uint32_t type, uint32_t value) {
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	const auto u32       = TypeU32(state);
+	const auto boolean   = TypeBool(state);
+	const auto lane      = EmitSubgroupLocalInvocationId(state);
+	const auto base      = Binary(state, spv::OpBitwiseAnd, u32, lane, ConstantU32(state, ~3u));
+	const auto helper    = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, boolean, helper, state.helper_invocation_variable);
+	const auto quad_live = QuadLiveLanes(state, helper, lane, base);
+	const auto mate =
+	    QuadPick(state, type, value, EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, quad_live));
+	const auto follow =
+	    Binary(state, spv::OpLogicalAnd, boolean, helper,
+	           Binary(state, spv::OpINotEqual, boolean, quad_live, ConstantU32(state, 0)));
+	return Select(state, type, follow, mate, value);
+}
+
+uint32_t QuadShuffle(EmitterState& state, uint32_t type, uint32_t value, uint32_t lane) {
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	const auto u32     = TypeU32(state);
+	const auto boolean = TypeBool(state);
+	const auto scope   = ConstantU32(state, spv::ScopeSubgroup);
+	const auto index   = Binary(state, spv::OpBitwiseAnd, u32, lane, ConstantU32(state, 3));
+	const auto base    = Binary(state, spv::OpBitwiseAnd, u32, lane, ConstantU32(state, ~3u));
+	const auto helper  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, boolean, helper, state.helper_invocation_variable);
+	const auto quad_live = QuadLiveLanes(state, helper, lane, base);
+	const auto source = Select(
+	    state, u32, Binary(state, spv::OpINotEqual, boolean, quad_live, ConstantU32(state, 0)),
+	    Binary(state, spv::OpIAdd, u32, base,
+	           EmitGlsl<GLSLstd450FindILsb, IR::Type::U32>(state, quad_live)),
+	    lane);
+	const auto picked = QuadPick(state, type, value, index);
 	const auto result = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, result, scope, picked, source);
 	return result;

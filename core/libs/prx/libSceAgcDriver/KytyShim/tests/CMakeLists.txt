@@ -2292,4 +2292,15 @@ target_link_libraries(kyty_shim_r8_promoted_dcc_tests PRIVATE Kyty::gpu libkerne
 add_test(NAME kyty_shim_r8_promoted_dcc COMMAND kyty_shim_r8_promoted_dcc_tests)
 set_tests_properties(kyty_shim_r8_promoted_dcc PROPERTIES TIMEOUT 20
         PASS_REGULAR_EXPRESSION "kyty_shim_r8_promoted_dcc: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test_executable(kyty_shim_quad_live_value_tests ${CMAKE_CURRENT_SOURCE_DIR}/QuadLiveValue.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_quad_live_value_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_quad_live_value_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_quad_live_value_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_quad_live_value_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_quad_live_value_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_quad_live_value COMMAND kyty_shim_quad_live_value_tests)
+set_tests_properties(kyty_shim_quad_live_value PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_quad_live_value: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()
