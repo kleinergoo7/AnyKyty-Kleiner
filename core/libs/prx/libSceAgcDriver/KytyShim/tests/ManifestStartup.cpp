@@ -808,20 +808,13 @@ void ReservationYieldsToWaitingTitle() {
 	constexpr size_t   Large = 500'000;
 	constexpr size_t   Small = 100'000;
 	const auto         start = ManifestAdmission::Clock::time_point {};
-	const auto         id    = [] {
-		std::thread thread([] {});
-		const auto  result = thread.get_id();
-		thread.join();
-		return result;
-	};
-	const auto background = id();
-	const auto runner     = id();
-	const auto title      = id();
+	const auto background = std::thread::id {};
+	const auto title      = std::this_thread::get_id();
 	const ManifestAdmissionSample sample {.total = 32 * GiB, .available = 7 * GiB, .process = 20 * GiB, .busy_cpus = 0.0, .cpus = 16};
 	ManifestAdmission admission(8, nullptr);
 	admission.Sample(start, sample);
 	admission.SetPlaying(true);
-	const auto running = admission.Admit(start, Large, true, runner, start);
+	const auto running = admission.Admit(start, Large, true, background, start);
 	Check(running.has_value(), "a lone compilation runs while memory is short");
 	auto now = start + ManifestAdmission::StarveWait;
 	admission.Sample(now, sample);
@@ -830,6 +823,9 @@ void ReservationYieldsToWaitingTitle() {
 	admission.Finish(*running);
 	admission.NoteForegroundWaiting(true);
 	const auto waiting_since = now;
+	Check(!admission.AdmitAwaitedForeground(now, Small, title, waiting_since) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Memory,
+	      "the background reservation initially keeps the title's compilation waiting for memory");
 	bool       admitted      = false;
 	while (!admitted && now < waiting_since + 10s) {
 		now += 250ms;
@@ -849,14 +845,8 @@ void ReservationSurvivesFullSlots() {
 	constexpr uint64_t GiB   = ManifestAdmission::GiB;
 	constexpr size_t   Huge  = 2'000'000;
 	const auto         start = ManifestAdmission::Clock::time_point {};
-	const auto         id    = [] {
-		std::thread thread([] {});
-		const auto  result = thread.get_id();
-		thread.join();
-		return result;
-	};
-	const auto owner = id();
-	const auto small = id();
+	const auto owner = std::thread::id {};
+	const auto small = std::this_thread::get_id();
 	const ManifestAdmissionSample sample {.total = 32 * GiB, .available = 7 * GiB, .process = 20 * GiB, .busy_cpus = 0.0, .cpus = 16};
 	ManifestAdmission admission(2, nullptr);
 	admission.Sample(start, sample);
