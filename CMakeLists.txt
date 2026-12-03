@@ -1032,6 +1032,12 @@ if(BUILD_TESTING)
         add_test(NAME kyty_stall_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_stall_report.py)
         set_tests_properties(kyty_stall_report PROPERTIES TIMEOUT 30)
+        add_test(NAME frame_live COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_live.py)
+        set_tests_properties(frame_live PROPERTIES TIMEOUT 30)
+        add_test(NAME kyty_residency_replay COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_residency_replay.py)
+        set_tests_properties(kyty_residency_replay PROPERTIES TIMEOUT 30)
         add_test(NAME kyty_variant_diff COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_variant_diff.py)
         set_tests_properties(kyty_variant_diff PROPERTIES TIMEOUT 30)
@@ -1053,6 +1059,9 @@ if(BUILD_TESTING)
         add_test(NAME kyty_sampler_candidates COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_sampler_candidates.py)
         set_tests_properties(kyty_sampler_candidates PROPERTIES TIMEOUT 30)
+        add_test(NAME graphics_effects COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_graphics_effects.py)
+        set_tests_properties(graphics_effects PROPERTIES TIMEOUT 30)
         add_test(NAME kyty_manifest_variants COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_kyty_manifest_variants.py)
         set_tests_properties(kyty_manifest_variants PROPERTIES TIMEOUT 30)
