@@ -7,6 +7,7 @@
 #include "common/frameProfile.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "common/threadSafety.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 
@@ -43,8 +44,8 @@ constexpr size_t ResidencyTraceMaxBinderRanges = 512;
 
 std::atomic<VkBuffer> g_single_mirror {VK_NULL_HANDLE};
 std::atomic<bool> g_has_split_mirror {false};
-std::mutex g_mirror_mutex;
-std::vector<vk::Buffer> g_split_buffers;
+Common::AnnotatedMutex g_mirror_mutex;
+std::vector<vk::Buffer> g_split_buffers KYTY_GUARDED_BY(g_mirror_mutex);
 std::atomic<PFN_vkCmdUpdateBuffer> g_update_buffer {nullptr};
 
 bool WaitForDedicatedSparseBindsOnHost(const GraphicContext& graphics) {
@@ -63,7 +64,7 @@ bool WaitForDedicatedSparseBindsOnHost(const GraphicContext& graphics) {
 bool IsMirrorBuffer(VkBuffer buffer) {
 	if (buffer == g_single_mirror.load(std::memory_order_relaxed)) return true;
 	if (g_has_split_mirror.load(std::memory_order_acquire)) {
-		const std::lock_guard lock(g_mirror_mutex);
+		const Common::ScopedLock lock(g_mirror_mutex);
 		return std::ranges::find(g_split_buffers, vk::Buffer(buffer)) != g_split_buffers.end();
 	}
 	return false;
@@ -455,7 +456,7 @@ GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> siz
 		m_description += "; waiting for dedicated sparse binds on the host (KYTY_SYNC_SPARSE_BINDS=1)";
 	}
 	{
-		const std::lock_guard lock(g_mirror_mutex);
+		const Common::ScopedLock lock(g_mirror_mutex);
 		auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
 		if (dispatch.vkCmdUpdateBuffer != UpdateOutsideMirror) {
 			g_update_buffer.store(dispatch.vkCmdUpdateBuffer, std::memory_order_release);
@@ -538,7 +539,7 @@ void GuestMirror::DestroyBuffers() {
 		auto expected = static_cast<VkBuffer>(m_storage.front().buffer);
 		g_single_mirror.compare_exchange_strong(expected, VK_NULL_HANDLE);
 	} else if (!m_storage.empty()) {
-		const std::lock_guard lock(g_mirror_mutex);
+		const Common::ScopedLock lock(g_mirror_mutex);
 		for (const auto& storage: m_storage) std::erase(g_split_buffers, storage.buffer);
 		g_has_split_mirror.store(!g_split_buffers.empty(), std::memory_order_release);
 	}
