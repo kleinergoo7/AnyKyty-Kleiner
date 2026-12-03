@@ -314,6 +314,7 @@ private:
 		bool                    overflowed   = false;
 		bool                    capacity     = false;
 		std::vector<uint64_t>   leads;
+		std::vector<uint64_t>   lead_keys;
 		uint64_t                leads_epoch = UINT64_MAX;
 		uint64_t                leads_count = 0;
 	};
@@ -610,6 +611,9 @@ private:
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_runs;
 	std::vector<std::pair<uint64_t, uint64_t>>                          m_watched;
 	std::vector<uint32_t>                                               m_scratch;
+	std::vector<uint64_t>                                               m_lead_removed;
+	std::vector<uint64_t>                                               m_lead_added;
+	std::vector<uint64_t>                                               m_lead_scratch;
 	std::vector<Image::HeapChange>                                      m_changes;
 	std::vector<std::pair<uint32_t, vk::DescriptorImageInfo>>           m_writes;
 	ImageHeapSlots::Directory                                           m_directory;

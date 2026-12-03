@@ -1575,14 +1575,41 @@ const std::vector<uint64_t>& ImageHeap::ProbeLeads(View& view) {
 	const auto& memory = view.memory;
 	if (view.leads_epoch == memory.words_epoch && view.leads_count == view.count) return view.leads;
 	const std::span<const uint32_t> words {memory.words};
-	const auto                      first = view.shape.first / 4u;
-	const auto                      step  = view.shape.step / 4u;
-	view.leads.clear();
-	for (uint32_t probe = 0; probe < view.count; ++probe) {
+	const auto                      first  = view.shape.first / 4u;
+	const auto                      step   = view.shape.step / 4u;
+	const auto                      key_of = [&](uint32_t probe) {
 		const auto at = first + uint64_t {probe} * step;
-		if (at < words.size()) view.leads.push_back(uint64_t {words[at]} << 32u | probe);
+		return at < words.size() ? uint64_t {words[at]} << 32u | probe : UINT64_MAX;
+	};
+	if (view.leads_epoch != UINT64_MAX && view.lead_keys.size() == view.count) {
+		m_lead_removed.clear();
+		m_lead_added.clear();
+		for (uint32_t probe = 0; probe < view.count; ++probe) {
+			const auto key = key_of(probe);
+			auto&      old = view.lead_keys[probe];
+			if (key == old) continue;
+			if (old != UINT64_MAX) m_lead_removed.push_back(old);
+			if (key != UINT64_MAX) m_lead_added.push_back(key);
+			old = key;
+		}
+		if (!m_lead_removed.empty() || !m_lead_added.empty()) {
+			std::ranges::sort(m_lead_removed);
+			std::ranges::sort(m_lead_added);
+			m_lead_scratch.clear();
+			std::ranges::set_difference(view.leads, m_lead_removed, std::back_inserter(m_lead_scratch));
+			view.leads.clear();
+			std::ranges::merge(m_lead_scratch, m_lead_added, std::back_inserter(view.leads));
+		}
+	} else {
+		view.lead_keys.resize(view.count);
+		view.leads.clear();
+		for (uint32_t probe = 0; probe < view.count; ++probe) {
+			const auto key        = key_of(probe);
+			view.lead_keys[probe] = key;
+			if (key != UINT64_MAX) view.leads.push_back(key);
+		}
+		std::ranges::sort(view.leads);
 	}
-	std::ranges::sort(view.leads);
 	view.leads_epoch = memory.words_epoch;
 	view.leads_count = view.count;
 	return view.leads;
