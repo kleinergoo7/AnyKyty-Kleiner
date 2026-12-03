@@ -1,9 +1,8 @@
 import re
-import signal
 
 import gdb
 
-FATAL = {signal.SIGSEGV, signal.SIGBUS, signal.SIGILL, signal.SIGFPE, signal.SIGABRT}
+FATAL = {"SIGSEGV", "SIGBUS", "SIGILL", "SIGFPE", "SIGABRT"}
 CREATION = re.compile(r"Libs::Graphics::.*(?:Create|Find)\w*Pipeline")
 
 
@@ -75,14 +74,15 @@ def exited():
     finish(128 + number if number is not None else 1)
 
 
+last_stop = {}
+gdb.events.stop.connect(lambda event: last_stop.update(signal=getattr(event, "stop_signal", None)))
 gdb.execute("run")
 while True:
     inferior = gdb.selected_inferior()
     if inferior.pid == 0 or not inferior.threads():
         exited()
-    number = value("$_siginfo.si_signo")
-    if number in FATAL:
-        name = signal.Signals(number).name
+    name = last_stop.pop("signal", None)
+    if name in FATAL:
         thread = gdb.selected_thread()
         label = (thread.name or "") if thread is not None else ""
         shader = crashing_shader()
