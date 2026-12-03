@@ -287,6 +287,18 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_exact_nonfault_readback PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             ENVIRONMENT "KYTY_GPU_PIPELINE=1"
             PASS_REGULAR_EXPRESSION "kyty_shim_exact_nonfault_readback: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/GpuWrittenWordOrder.cpp)
+    add_test_executable(kyty_shim_gpu_written_word_order_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuWrittenWordOrderMain.cpp)
+    configure_host_test_executable(kyty_shim_gpu_written_word_order_tests)
+    target_link_libraries(kyty_shim_gpu_written_word_order_tests PRIVATE libSceAgcDriver libkernel libc)
+    foreach(word_order_mode ahead-direct pending-overlay subtract-mirrored subtract-download)
+        add_test(NAME kyty_shim_gpu_written_word_order_${word_order_mode}
+                COMMAND kyty_shim_gpu_written_word_order_tests ${word_order_mode})
+        set_tests_properties(kyty_shim_gpu_written_word_order_${word_order_mode} PROPERTIES TIMEOUT 30
+                SKIP_RETURN_CODE 77 ENVIRONMENT "KYTY_GPU_PIPELINE=1"
+                PASS_REGULAR_EXPRESSION "kyty_shim_gpu_written_word_order ${word_order_mode}: ok"
+                FAIL_REGULAR_EXPRESSION "FAILED")
+    endforeach()
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)

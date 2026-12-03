@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/execHelpers.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/submitStats.h"
@@ -2464,6 +2465,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRange(uint64_t vaddr, uint64_t s
 	MaterializeWaitLabels(vaddr, size);
 	if (is_written) {
 		m_scheduler.Context().CollectHotPageWrites(vaddr, size);
+		PipelineCache::NoteExecuteGpuWrite(vaddr, size);
 	}
 	return ObtainSynchronizedRange(vaddr, size, is_written, is_texel_buffer, from, writer);
 }
@@ -2550,6 +2552,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 	for (const auto& range: writes) {
 		m_gpu_write_epochs.NoteWrite(range.address, range.size);
 		m_scheduler.Context().CollectHotPageWrites(range.address, range.size);
+		PipelineCache::NoteExecuteGpuWrite(range.address, range.size);
 		(void)SynchronizeRange(range.address, range.size, true, false);
 		if (m_gpu_modified_ranges.Add(range.address, range.size)) {
 			NoteGpuModifiedChange(range.address, range.size, true);
@@ -3403,6 +3406,7 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 	                       0, nullptr, 1, &before, 0, nullptr);
 	const vk::BufferCopy copy {offset, buffer->Offset(vaddr), size};
 	native.copyBuffer(stream.Handle(), buffer->Handle(), 1, &copy);
+	PipelineCache::NoteExecuteGpuWrite(vaddr, size);
 	NoteWrite(vaddr, size);
 	auto after          = before;
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;

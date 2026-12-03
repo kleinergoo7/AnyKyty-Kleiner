@@ -252,8 +252,32 @@ struct AheadGuestWrites {
 		std::shared_ptr<const std::vector<uint32_t>> owned {};
 		std::shared_ptr<std::atomic_bool> publication {};
 		bool known = false;
+		std::vector<std::pair<uint64_t, uint64_t>> replaced {};
 
 		[[nodiscard]] uint64_t End() const { return address + bytes; }
+		template <typename Fn>
+		void ForEachLive(uint64_t begin, uint64_t end, Fn&& fn) const {
+			for (auto at = begin; at < end;) {
+				auto stop = end;
+				bool live = true;
+				for (const auto& [first, last]: replaced) {
+					if (first <= at && at < last) {
+						live = false;
+						stop = std::min(stop, last);
+					} else if (at < first) {
+						stop = std::min(stop, first);
+					}
+				}
+				if (live) fn(at, stop);
+				at = stop;
+			}
+		}
+		[[nodiscard]] bool HasLive(uint64_t begin, uint64_t end) const {
+			if (replaced.empty()) return begin < end;
+			bool any = false;
+			ForEachLive(begin, end, [&any](uint64_t, uint64_t) { any = true; });
+			return any;
+		}
 		[[nodiscard]] const uint32_t* Data() const { return owned ? owned->data() : immediate.data(); }
 		[[nodiscard]] bool Published(uint64_t executed) const {
 			return publication ? publication->load(std::memory_order_acquire) : sequence <= executed;
@@ -288,15 +312,42 @@ struct AheadGuestWrites {
 	[[nodiscard]] bool Overlaps(uint64_t address, uint64_t size) const {
 		if (!MayTouch(address, size)) return false;
 		return std::ranges::any_of(writes, [address, size](const Write& write) {
-			return write.address < address + size && address < write.End() && !write.Settled();
+			return write.address < address + size && address < write.End() && !write.Settled() &&
+			       write.HasLive(std::max(address, write.address), std::min(address + size, write.End()));
 		});
 	}
 	[[nodiscard]] bool HasUnknown(uint64_t address, uint64_t size) const {
 		if (!MayTouch(address, size)) return false;
 		return std::ranges::any_of(writes, [address, size](const Write& write) {
 			return !write.known && write.address < address + size && address < write.End() &&
-			       (!write.publication || !write.publication->load(std::memory_order_acquire));
+			       (!write.publication || !write.publication->load(std::memory_order_acquire)) &&
+			       write.HasLive(std::max(address, write.address), std::min(address + size, write.End()));
 		});
+	}
+	[[nodiscard]] bool Replaced(uint64_t address, uint64_t size) const {
+		if (!MayTouch(address, size)) return false;
+		return std::ranges::any_of(writes, [address, size](const Write& write) {
+			const auto begin = std::max(address, write.address);
+			const auto end   = std::min(address + size, write.End());
+			return begin < end && !write.replaced.empty() &&
+			       std::ranges::any_of(write.replaced, [begin, end](const auto& range) {
+				       return range.first < end && begin < range.second;
+			       });
+		});
+	}
+	void Replace(uint64_t address, uint64_t size) {
+		if (writes.empty() || size == 0) return;
+		const auto finish = size > UINT64_MAX - address ? UINT64_MAX : address + size;
+		for (auto& write: writes) {
+			const auto begin = std::max(address, write.address);
+			const auto end   = std::min(finish, write.End());
+			if (begin >= end || std::ranges::any_of(write.replaced, [begin, end](const auto& range) {
+				    return range.first <= begin && end <= range.second;
+			    })) {
+				continue;
+			}
+			write.replaced.emplace_back(begin, end);
+		}
 	}
 	bool Apply(uint64_t address, void* data, uint64_t size) const {
 		if (!MayTouch(address, size)) return false;
@@ -306,17 +357,17 @@ struct AheadGuestWrites {
 			const auto end   = std::min(address + size, write.End());
 			if (begin >= end) continue;
 			const bool settled = write.Settled();
-			if (!write.known || settled) {
+			if (!write.known && !settled) continue;
+			write.ForEachLive(begin, end, [&](uint64_t first, uint64_t last) {
+				auto* target = static_cast<uint8_t*>(data) + (first - address);
 				if (settled) {
-					Libs::LibKernel::Memory::TryReadBacking(begin,
-					    static_cast<uint8_t*>(data) + (begin - address), end - begin);
+					Libs::LibKernel::Memory::TryReadBacking(first, target, last - first);
+					return;
 				}
-				continue;
-			}
-			std::memcpy(static_cast<uint8_t*>(data) + (begin - address),
-			            reinterpret_cast<const uint8_t*>(write.Data()) + (begin - write.address),
-			            end - begin);
-			applied = true;
+				std::memcpy(target, reinterpret_cast<const uint8_t*>(write.Data()) + (first - write.address),
+				            last - first);
+				applied = true;
+			});
 		}
 		return applied;
 	}
@@ -340,7 +391,14 @@ bool WaitUnknownGuestWrites(uint64_t address, uint64_t size) {
 bool AheadPendingWrite(uint64_t address, uint32_t& value) {
 	auto& state = t_ahead_guest_writes;
 	if (!state.MayTouch(address, sizeof(value)) || !WaitUnknownGuestWrites(address, sizeof(value))) return false;
-	if (!Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value))) value = 0;
+	if (state.Replaced(address, sizeof(value))) {
+		if (!Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(value)) ||
+		    !Libs::LibKernel::Memory::TryReadAroundGpuWrites(address, &value, sizeof(value))) {
+			return false;
+		}
+	} else if (!Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value))) {
+		value = 0;
+	}
 	return state.Apply(address, &value, sizeof(value));
 }
 
@@ -5008,6 +5066,10 @@ void PipelineCache::SyncAheadWrites(uint64_t sequence) {
 			return;
 		}
 	}
+}
+
+void PipelineCache::NoteExecuteGpuWrite(uint64_t address, uint64_t size) {
+	t_ahead_guest_writes.Replace(address, size);
 }
 
 void PipelineCache::RetireAheadGuestWrites(uint64_t executed) {

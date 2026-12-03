@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
@@ -3865,6 +3866,7 @@ void TextureCache::RetileStencilCopy(Image& copy, const Image& association, Imag
 	const auto& plane = association.info;
 	auto        view  = copy.info;
 	view.data         = plane.data;
+	PipelineCache::NoteExecuteGpuWrite(plane.data.address, plane.data.size);
 	const auto [backing, backing_offset] =
 	    m_buffer_cache.ObtainSynchronizedRange(plane.data.address, plane.data.size, true, false);
 
