@@ -601,6 +601,8 @@ constexpr uint32_t RevalidationSampling = 16;
 struct alignas(64) ExecuteResolveCounters {
 	std::array<std::atomic<uint64_t>, 2>                                 used {};
 	std::array<std::atomic<uint64_t>, 2>                                 used_around {};
+	std::array<std::atomic<uint64_t>, 2>                                 used_guessed {};
+	std::array<std::atomic<uint64_t>, 2>                                 refused_guessed {};
 	std::array<std::atomic<uint64_t>, 2>                                 table {};
 	std::atomic<uint64_t>                                                table_bare {0};
 	std::array<std::atomic<uint64_t>, 2>                                 unused {};
@@ -696,6 +698,9 @@ bool RenderExecutor::RevalidateAhead(ResolvedDraw& resolved, bool dispatch) {
 	} else {
 		Bump(g_execute_resolve.refused[kind][static_cast<size_t>(resolved.programs.reads.Stale())]);
 	}
+#if defined(ANYPS5_KYTY)
+	if (resolved.programs.reads.Guessed()) Bump(valid ? g_execute_resolve.used_guessed[kind] : g_execute_resolve.refused_guessed[kind]);
+#endif
 	return valid;
 }
 
@@ -733,14 +738,16 @@ void RenderExecutor::LogResolveSummary() {
 		uint64_t                            here_total = 0;
 		for (size_t i = 0; i < ExecuteCauses; i++) here_total += here[i] = Take(g_execute_resolve.here[kind][i]);
 		return fmt::format(
-		    "ahead used {} (read around GPU writes {}), dropped for the table path {}, dropped unused {}, refused by "
-		    "revalidation {} (shape {}, failed {}, zero test {}, CPU write {}, GPU write {}, strict read {}, GPU write since "
-		    "the read around it {}); resolved by execute {} (table hint skip {}, revalidation {}, not prepared {}, again in "
-		    "the operation {}, other {}){}",
+		    "ahead used {} (read around GPU writes {}, with a word read on GPU written lines {}), dropped for the table "
+		    "path {}, dropped unused {}, refused by revalidation {} (shape {}, failed {}, zero test {}, CPU write {}, GPU "
+		    "write {}, strict read {}, GPU write since the read around it {}; with a word read on GPU written lines {}); "
+		    "resolved by execute {} (table hint skip {}, revalidation {}, not prepared {}, again in the operation {}, "
+		    "other {}){}",
 		    Take(g_execute_resolve.used[kind]), Take(g_execute_resolve.used_around[kind]),
-		    Take(g_execute_resolve.table[kind]), Take(g_execute_resolve.unused[kind]), refused_total, refused[0],
-		    refused[1], refused[2], refused[3], refused[4], refused[5], refused[6], here_total, here[0], here[1], here[2],
-		    here[3], here[4],
+		    Take(g_execute_resolve.used_guessed[kind]), Take(g_execute_resolve.table[kind]),
+		    Take(g_execute_resolve.unused[kind]), refused_total, refused[0], refused[1], refused[2], refused[3],
+		    refused[4], refused[5], refused[6], Take(g_execute_resolve.refused_guessed[kind]), here_total, here[0],
+		    here[1], here[2], here[3], here[4],
 		    kind == 0 ? fmt::format(", table path with nothing prepared {}", Take(g_execute_resolve.table_bare))
 		              : fmt::format(", image heap acquired {} (refused after a descriptor refresh {}, refused by the heap {})",
 		                            Take(g_execute_resolve.heap_acquired), Take(g_execute_resolve.heap_refreshed),
@@ -767,7 +774,7 @@ void RenderExecutor::LogResolveSummary() {
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-resolve] summary of the last {:.1f} s, {} frames: draws: {}; dispatches: {}; resolve thread: draws {}, "
 	    "skipped by the table hint {}; dispatches {}; walker loads on GPU written pages: read around GPU writes {}, "
-	    "refused on GPU written lines {}, pages refused for images {}; ms per frame: execute resolution {:.2f} (draws "
+	    "on GPU written lines {}, pages refused for images {}; ms per frame: execute resolution {:.2f} (draws "
 	    "{:.2f}, dispatches {:.2f}), execute revalidation {:.2f}, resolve thread resolution {:.2f} (draws {:.2f}, "
 	    "dispatches {:.2f})\n",
 	    static_cast<double>(now - last) / 1e9, frames, execute_draws, execute_dispatches, ahead_draws,
@@ -1706,7 +1713,7 @@ bool RenderExecutor::ResolveDrawPrograms(ResolvedDraw& draw, const HW::Context& 
 		return false;
 	}
 #if defined(ANYPS5_KYTY)
-	if (m_context.GetPipelineCache().PreparesGraphicsLibraries()) {
+	if (m_context.GetPipelineCache().PreparesGraphicsLibraries() && !draw.programs.reads.Guessed()) {
 		m_context.GetPipelineCache().PrepareGraphicsLibraries(context, user_config, state);
 	}
 #endif

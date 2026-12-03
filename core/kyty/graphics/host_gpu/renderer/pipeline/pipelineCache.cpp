@@ -810,6 +810,18 @@ void GuestReadLog::NoteAroundLoads(std::span<uint64_t> addresses) {
 	}
 }
 
+void GuestReadLog::NoteGuessedLoads(std::span<uint64_t> addresses) {
+	if (addresses.empty()) return;
+	m_guessed = true;
+	std::ranges::sort(addresses);
+	for (auto& entry: m_entries) {
+		if (entry.strict) continue;
+		const auto first = std::ranges::lower_bound(addresses, entry.address);
+		if (first == addresses.end() || *first - entry.address >= entry.size) continue;
+		entry.guessed = true;
+	}
+}
+
 void GuestReadLog::RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot> resources, bool gpu_copies_allowed,
                                     const ShaderRecompiler::IR::CompiledShaderInfo* program) const {
 	m_deferred_gpu_words = 0;
@@ -1158,7 +1170,7 @@ bool GuestReadLog::StillValid() const {
 			if (around) {
 				continue;
 			}
-			if (gpu_owned) {
+			if (gpu_owned && !entry.guessed) {
 				for (uint32_t done = 0; done + sizeof(uint32_t) <= entry.size; done += sizeof(uint32_t)) {
 					if (Libs::LibKernel::Memory::HasGpuWrittenBytes(entry.address + done, sizeof(uint32_t))) {
 						LearnGpuProducedBound(entry.address + done);
@@ -3359,6 +3371,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	runtime.note_around_loads = true;
 	ShaderRecompiler::IR::SrtDeferredLoadsOfThread().clear();
 	ShaderRecompiler::IR::SrtAroundLoadsOfThread().clear();
+	ShaderRecompiler::IR::SrtGuessedLoadsOfThread().clear();
 #endif
 	const bool materialized = generic
 	    ? ShaderRecompiler::IR::MaterializeGenericGraphics(program->resource_plan, runtime, resources,
@@ -3377,6 +3390,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		ahead.reads.NoteDeferredLoads(ShaderRecompiler::IR::SrtDeferredLoadsOfThread());
 	}
 	ahead.reads.NoteAroundLoads(ShaderRecompiler::IR::SrtAroundLoadsOfThread());
+	ahead.reads.NoteGuessedLoads(ShaderRecompiler::IR::SrtGuessedLoadsOfThread());
 #endif
 	NoteAheadWrites(program->resource_plan, resources);
 	if (generic && generic->info.info.uses_image_heap && !PlaceDeferredHeap(*generic, resources, heap_requests)) {
@@ -3402,7 +3416,8 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	                    ? modules.begin() + static_cast<std::ptrdiff_t>(last)
 	                    : std::ranges::find_if(modules, matches);
 #if defined(ANYPS5_KYTY)
-	if (module == modules.end() && program->ShareModule(specialization, resources, push_data_cursor, false)) {
+	if (module == modules.end() && !ahead.reads.Guessed() &&
+	    program->ShareModule(specialization, resources, push_data_cursor, false)) {
 		module = modules.end() - 1;
 	}
 #endif
@@ -3429,7 +3444,11 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			return nullptr;
 		}
 #endif
+#if defined(ANYPS5_KYTY)
+		const bool queued = !ahead.reads.Guessed() && (t_ahead_unread_load || !ahead.reads.MayHaveReadGpuWrites());
+#else
 		const bool queued = t_ahead_unread_load || !ahead.reads.MayHaveReadGpuWrites();
+#endif
 		if (queued) {
 #if defined(ANYPS5_KYTY)
 			auto promoted = specialization;

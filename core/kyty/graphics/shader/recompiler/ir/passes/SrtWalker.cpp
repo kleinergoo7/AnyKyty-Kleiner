@@ -191,7 +191,9 @@ struct WalkerPageAnswer {
 thread_local std::array<WalkerPageAnswer, 4> t_page_answers;
 #if defined(ANYPS5_KYTY)
 thread_local bool                  t_walker_around = false;
+thread_local bool                  t_walker_flat_probe = false;
 thread_local std::vector<uint64_t> t_around_loads;
+thread_local std::vector<uint64_t> t_guessed_loads;
 #endif
 
 struct WalkerCachedPage {
@@ -240,6 +242,13 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 		return uint64_t {1} << 32u | value;
 	}
 	if (t_walker_ahead) {
+		if (t_walker_around && !t_walker_flat_probe && answer.backing != nullptr &&
+		    address - page <= PageSize - sizeof(value)) {
+			std::memcpy(&value, answer.backing + (address - page), sizeof(value));
+			t_around_loads.push_back(address);
+			t_guessed_loads.push_back(address);
+			return uint64_t {1} << 32u | value;
+		}
 		t_walker_faulted = true;
 		return uint64_t {1} << 32u;
 	}
@@ -260,9 +269,11 @@ bool DefersFlatLoad(uint32_t slot) {
 }
 
 uint64_t KYTY_SYSV_ABI ProbeFlatGuestLoad(uint64_t address, WalkerCachedPage* cache) {
-	const bool before = t_walker_faulted;
-	t_walker_faulted  = false;
-	const auto result = ProbeGuestLoad(address, cache);
+	const bool before   = t_walker_faulted;
+	t_walker_faulted    = false;
+	t_walker_flat_probe = true;
+	const auto result   = ProbeGuestLoad(address, cache);
+	t_walker_flat_probe = false;
 	if (t_walker_faulted && t_walker_defer) {
 		t_deferred_loads.push_back(address);
 		t_walker_faulted = before;
@@ -2338,6 +2349,10 @@ std::vector<uint64_t>& SrtDeferredLoadsOfThread() {
 
 std::vector<uint64_t>& SrtAroundLoadsOfThread() {
 	return t_around_loads;
+}
+
+std::vector<uint64_t>& SrtGuessedLoadsOfThread() {
+	return t_guessed_loads;
 }
 #endif
 

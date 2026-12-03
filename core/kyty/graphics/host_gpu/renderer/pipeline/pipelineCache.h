@@ -47,6 +47,12 @@
 #include <array>
 #include <vector>
 
+#if defined(ANYPS5_KYTY)
+namespace Libs::Graphics::ShaderRecompiler::IR {
+[[nodiscard]] std::vector<uint64_t>& SrtGuessedLoadsOfThread();
+}
+#endif
+
 namespace Libs::Graphics {
 
 struct KYTY_CAPABILITY("programs lock") ProgramSpinLock {
@@ -96,6 +102,7 @@ public:
 #if defined(ANYPS5_KYTY)
 		m_deferred_words     = 0;
 		m_deferred_gpu_words = 0;
+		m_guessed            = false;
 #endif
 	}
 	bool               Read(uint64_t address, void* data, uint64_t size, bool strict);
@@ -123,6 +130,8 @@ public:
 	void RefreshFlatLoads(std::span<ShaderRecompiler::IR::ResourceSnapshot> resources, bool gpu_copies = false,
 	                      const ShaderRecompiler::IR::CompiledShaderInfo* program = nullptr) const;
 	void                   NoteDeferredLoads(std::span<uint64_t> addresses);
+	void                   NoteGuessedLoads(std::span<uint64_t> addresses);
+	[[nodiscard]] bool     Guessed() const { return m_guessed; }
 	[[nodiscard]] uint32_t DeferredWords() const { return m_deferred_words; }
 	[[nodiscard]] uint32_t DeferredGpuWords() const { return m_deferred_gpu_words; }
 #else
@@ -148,6 +157,7 @@ private:
 		bool     strict  = false;
 		bool     zero_test = false;
 		bool     around    = false;
+		bool     guessed   = false;
 		uint64_t watched = 0;
 		uint32_t words_begin = 0;
 		uint32_t words_end   = 0;
@@ -196,6 +206,7 @@ private:
 #if defined(ANYPS5_KYTY)
 	uint32_t         m_deferred_words     = 0;
 	mutable uint32_t m_deferred_gpu_words = 0;
+	bool             m_guessed            = false;
 #endif
 };
 
