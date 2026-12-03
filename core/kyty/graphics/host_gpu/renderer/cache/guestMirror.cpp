@@ -41,7 +41,32 @@ constexpr size_t ResidencyTraceMaxBytes = 16u << 20u;
 constexpr size_t ResidencyTraceMaxBinderEvents = 2'048;
 constexpr size_t ResidencyTraceMaxBinderRanges = 512;
 
-std::atomic<VkBuffer> g_mirror_buffer {VK_NULL_HANDLE};
+// vkCmdUpdateBuffer must be refused into every mirror segment, not just the first one.
+struct MirrorBuffers {
+	std::array<std::atomic<VkBuffer>, GuestMirror::MaxSegments> handles;
+
+	MirrorBuffers() noexcept {
+		for (auto& handle: handles) handle.store(VK_NULL_HANDLE, std::memory_order_relaxed);
+	}
+	void Set(uint32_t segment, vk::Buffer buffer) noexcept {
+		assert(segment < GuestMirror::MaxSegments);
+		handles[segment].store(static_cast<VkBuffer>(buffer), std::memory_order_relaxed);
+	}
+	void Clear(uint32_t segment, vk::Buffer buffer) noexcept {
+		assert(segment < GuestMirror::MaxSegments);
+		auto expected = static_cast<VkBuffer>(buffer);
+		if (expected != VK_NULL_HANDLE) handles[segment].compare_exchange_strong(expected, VK_NULL_HANDLE);
+	}
+	[[nodiscard]] bool Contains(VkBuffer buffer) const noexcept {
+		if (buffer == VK_NULL_HANDLE) return false;
+		for (const auto& handle: handles) {
+			if (handle.load(std::memory_order_relaxed) == buffer) return true;
+		}
+		return false;
+	}
+};
+
+MirrorBuffers        g_mirror_buffers;
 PFN_vkCmdUpdateBuffer g_update_buffer = nullptr;
 
 bool WaitForDedicatedSparseBindsOnHost(const GraphicContext& graphics) {
@@ -59,7 +84,7 @@ bool WaitForDedicatedSparseBindsOnHost(const GraphicContext& graphics) {
 
 void VKAPI_CALL UpdateOutsideMirror(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
                                     const void* data) {
-	if (buffer == g_mirror_buffer.load(std::memory_order_relaxed)) {
+	if (g_mirror_buffers.Contains(buffer)) {
 		EXIT("[kyty-mirror] vkCmdUpdateBuffer into the mirror at 0x%" PRIx64 " (%" PRIu64
 		     " bytes): write through a stream buffer and vkCmdCopyBuffer\n",
 		     static_cast<uint64_t>(offset), static_cast<uint64_t>(size));
@@ -173,8 +198,18 @@ uint32_t PickMemoryType(const vk::PhysicalDeviceMemoryProperties& memory, uint32
 
 enum class Outcome { Bound, Lost, Failed, Stuck };
 
-Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, uint64_t headroom, std::string& detail) {
-	const float                     priority = 1.0f;
+uint64_t PhysicalMaxBufferSize(const GraphicContext& graphics) {
+	vk::PhysicalDeviceVulkan13Properties properties13 {};
+	vk::PhysicalDeviceProperties2        properties {.pNext = &properties13};
+	graphics.physical_device.getProperties2(&properties);
+	return properties13.maxBufferSize;
+}
+
+// Probes `count` sparse buffers of `size` bytes on one temporary device. All segments take part in the same
+// vkQueueBindSparse, so a failure on any of them refuses the whole spec. count == 1 follows the upstream path.
+Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, uint32_t count, uint64_t headroom, std::string& detail) {
+	assert(count != 0 && count <= GuestMirror::MaxSegments);
+	const float priority = 1.0f;
 	const vk::DeviceQueueCreateInfo queue_info {
 	    .queueFamilyIndex = graphics.sparse_family, .queueCount = 1, .pQueuePriorities = &priority};
 	vk::PhysicalDeviceVulkan12Features features12 {.bufferDeviceAddress = VK_TRUE};
@@ -194,17 +229,19 @@ Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, uint64_t headro
 	auto dispatch = std::make_unique<vk::detail::DispatchLoaderDynamic>(
 	    static_cast<VkInstance>(graphics.instance), VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
 	    static_cast<VkDevice>(device));
-	const auto&  d       = *dispatch;
-	vk::Queue    queue   = device.getQueue(graphics.sparse_family, 0, d);
-	vk::Buffer   buffer  = nullptr;
-	vk::DeviceMemory memory = nullptr;
-	vk::Fence    fence   = nullptr;
-	Outcome      outcome = Outcome::Failed;
+	const auto&           d       = *dispatch;
+	vk::Queue             queue   = device.getQueue(graphics.sparse_family, 0, d);
+	std::vector<vk::Buffer> buffers(count, nullptr);
+	vk::DeviceMemory      memory  = nullptr;
+	vk::Fence             fence   = nullptr;
+	Outcome               outcome = Outcome::Failed;
 	MemoryTelemetry::Allocation charge;
-	const auto   cleanup = [&](bool device_usable) {
+	const auto            cleanup = [&](bool device_usable) {
 		if (!device_usable) return;
 		if (fence) device.destroyFence(fence, nullptr, d);
-		if (buffer) device.destroyBuffer(buffer, nullptr, d);
+		for (auto& buffer: buffers) {
+			if (buffer) device.destroyBuffer(buffer, nullptr, d);
+		}
 		if (memory) {
 			device.freeMemory(memory, nullptr, d);
 			charge.Release();
@@ -212,22 +249,30 @@ Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, uint64_t headro
 		device.destroy(nullptr, d);
 	};
 	const vk::BufferCreateInfo buffer_info {.flags = BufferFlags, .size = size, .usage = BufferUsage};
-	if (const auto made = device.createBuffer(&buffer_info, nullptr, &buffer, d); made != vk::Result::eSuccess) {
-		detail = fmt::format("buffer refused ({})", vk::to_string(made));
-		buffer = nullptr;
-		cleanup(true);
-		return Outcome::Failed;
+	for (auto& buffer: buffers) {
+		if (const auto made = device.createBuffer(&buffer_info, nullptr, &buffer, d); made != vk::Result::eSuccess) {
+			detail = fmt::format("buffer refused ({})", vk::to_string(made));
+			buffer = nullptr;
+			cleanup(true);
+			return Outcome::Failed;
+		}
 	}
 	vk::MemoryRequirements requirements {};
-	device.getBufferMemoryRequirements(buffer, &requirements, d);
-	const vk::BufferDeviceAddressInfo address_info {.buffer = buffer};
-	const uint64_t                    address = device.getBufferAddress(&address_info, d);
-	const auto                        where   = fmt::format("at 0x{:x}, end 0x{:x}", address, address + size);
+	device.getBufferMemoryRequirements(buffers[0], &requirements, d);
+	std::vector<uint64_t> addresses(count, 0);
+	for (uint32_t segment = 0; segment < count; segment++) {
+		const vk::BufferDeviceAddressInfo address_info {.buffer = buffers[segment]};
+		addresses[segment] = device.getBufferAddress(&address_info, d);
+	}
+	const auto where = count == 1
+	                       ? fmt::format("at 0x{:x}, end 0x{:x}", addresses[0], addresses[0] + size)
+	                       : fmt::format("{} segments of {} at 0x{:x}..0x{:x}", count, Gib(size), addresses.front(),
+	                                     addresses.back() + size);
 	const auto type = PickMemoryType(graphics.physical_device_memory_properties, requirements.memoryTypeBits);
 	const vk::MemoryAllocateFlagsInfo allocate_flags {.flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
 	const vk::MemoryAllocateInfo      allocate {
 	         .pNext = &allocate_flags, .allocationSize = requirements.alignment, .memoryTypeIndex = type};
-	const vk::FenceCreateInfo    fence_info {};
+	const vk::FenceCreateInfo fence_info {};
 	if (type != UINT32_MAX && device.allocateMemory(&allocate, nullptr, &memory, d) == vk::Result::eSuccess) {
 		charge.Add(MemoryTelemetry::Kind::Other, graphics.IsLocalMemoryType(type), allocate.allocationSize);
 	}
@@ -236,26 +281,31 @@ Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, uint64_t headro
 		cleanup(true);
 		return Outcome::Failed;
 	}
-	vk::SparseMemoryBind bind {.resourceOffset = size - requirements.alignment,
-	                           .size           = requirements.alignment,
-	                           .memory         = memory,
-	                           .memoryOffset   = 0};
-	const vk::SparseBufferMemoryBindInfo buffer_bind {.buffer = buffer, .bindCount = 1, .pBinds = &bind};
-	const vk::BindSparseInfo             bind_info {.bufferBindCount = 1, .pBufferBinds = &buffer_bind};
+	std::vector<vk::SparseMemoryBind> binds(count);
+	std::vector<vk::SparseBufferMemoryBindInfo> buffer_binds(count);
+	for (uint32_t segment = 0; segment < count; segment++) {
+		binds[segment] = {.resourceOffset = size - requirements.alignment,
+		                  .size           = requirements.alignment,
+		                  .memory         = memory,
+		                  .memoryOffset   = 0};
+		buffer_binds[segment] = {.buffer = buffers[segment], .bindCount = 1, .pBinds = &binds[segment]};
+	}
+	const vk::BindSparseInfo bind_info {.bufferBindCount = count, .pBufferBinds = buffer_binds.data()};
 	auto result = queue.bindSparse(1, &bind_info, fence, d);
 	if (result == vk::Result::eSuccess) {
 		result = device.waitForFences(1, &fence, VK_TRUE, ProbeWaitNs, d);
 	}
 	if (result == vk::Result::eSuccess) {
 		(void)device.resetFences(1, &fence, d);
-		bind.memory = nullptr;
-		result      = queue.bindSparse(1, &bind_info, fence, d);
+		for (auto& bind: binds) bind.memory = nullptr;
+		result = queue.bindSparse(1, &bind_info, fence, d);
 		if (result == vk::Result::eSuccess) {
 			result = device.waitForFences(1, &fence, VK_TRUE, ProbeWaitNs, d);
 		}
 	}
 	const uint64_t space = graphics.physical_device_properties.limits.sparseAddressSpaceSize;
-	const uint64_t room_size = std::min(headroom, space > size ? space - size : 0) & ~(requirements.alignment - 1);
+	const uint64_t total = size * count;
+	const uint64_t room_size = std::min(headroom, space > total ? space - total : 0) & ~(requirements.alignment - 1);
 	vk::Buffer room = nullptr;
 	if (result == vk::Result::eSuccess && room_size >= requirements.alignment) {
 		(void)device.resetFences(1, &fence, d);
@@ -326,10 +376,12 @@ GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std:
 			continue;
 		}
 		std::string detail;
-		const auto  outcome = ProbeOnce(graphics, size, headroom, detail);
+		const auto  outcome = ProbeOnce(graphics, size, 1, headroom, detail);
 		result.trials += fmt::format("{}{}: {}", result.trials.empty() ? "" : ", ", Gib(size), detail);
 		if (outcome == Outcome::Bound) {
-			result.size = size;
+			result.size          = size;
+			result.segment_size  = size;
+			result.segment_count = 1;
 			break;
 		}
 		if (outcome == Outcome::Stuck) break;
@@ -341,22 +393,93 @@ GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std:
 	return result;
 }
 
+GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std::span<const SegmentSpec> specs,
+                                            uint64_t headroom) {
+	ProbeResult result;
+	result.refusal = Unsupported(graphics);
+	if (!result.refusal.empty()) return result;
+	const auto     start      = Now();
+	const uint64_t space      = graphics.physical_device_properties.limits.sparseAddressSpaceSize;
+	const uint64_t max_buffer = PhysicalMaxBufferSize(graphics);
+	const auto     add = [&](std::string text) {
+		result.trials += fmt::format("{}{}", result.trials.empty() ? "" : ", ", std::move(text));
+	};
+	for (const auto spec: specs) {
+		if (spec.count == 0 || spec.count > MaxSegments) {
+			add(fmt::format("{} x {}: {} segments exceed the limit of {}", spec.count, Gib(spec.bytes), spec.count,
+			                MaxSegments));
+			continue;
+		}
+		if (spec.bytes == 0) {
+			add(fmt::format("{} x 0: an empty segment", spec.count));
+			continue;
+		}
+		// A segment cannot exceed the physical maxBufferSize. Round down to whole 16 MiB windows so a segment
+		// boundary never splits a mirror window; a single segment keeps its exact size instead.
+		auto   segment = std::min({spec.bytes, max_buffer != 0 ? max_buffer : spec.bytes, MaxMirrorSize});
+		auto   windows = segment >> WindowBits;
+		if (windows == 0) windows = 1;
+		if (!std::has_single_bit(windows)) windows = uint64_t {1} << (std::bit_width(windows) - 1);
+		segment = windows << WindowBits;
+		const auto total = segment * spec.count;
+		if (total > MaxMirrorSize) {
+			add(fmt::format("{} x {}: {} exceeds the {} window limit", spec.count, Gib(segment), Gib(total),
+			                MaxSlotCount));
+			continue;
+		}
+		if (total > space) {
+			add(fmt::format("{} x {}: {} is above the {} of sparse address space", spec.count, Gib(segment),
+			                Gib(total), Gib(space)));
+			continue;
+		}
+		std::string detail;
+		const auto  outcome = ProbeOnce(graphics, segment, spec.count, headroom, detail);
+		add(fmt::format("{} x {}: {}", spec.count, Gib(segment), detail));
+		if (outcome == Outcome::Bound) {
+			result.size          = total;
+			result.segment_size  = segment;
+			result.segment_count = spec.count;
+			break;
+		}
+		if (outcome == Outcome::Stuck) break;
+	}
+	result.ms = static_cast<double>(Now() - start) / 1e6;
+	if (result.size == 0) {
+		result.refusal = fmt::format("no multi-segment spec bound on a probe device ({})", result.trials);
+	}
+	return result;
+}
+
 GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes, uint64_t base, uint64_t guest_span,
                          uint64_t headroom)
     : m_graphics(graphics), m_base(base) {
-	const auto probe = Probe(graphics, sizes, headroom);
+	Initialize(Probe(graphics, sizes, headroom), guest_span);
+}
+
+GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const SegmentSpec> specs, uint64_t base, uint64_t guest_span,
+                         uint64_t headroom)
+    : m_graphics(graphics), m_base(base) {
+	Initialize(Probe(graphics, specs, headroom), guest_span);
+}
+
+void GuestMirror::Initialize(const ProbeResult& probe, uint64_t guest_span) {
 	if (probe.size == 0) {
 		m_description = fmt::format("no mirror: {}", probe.refusal);
 		return;
 	}
-	m_size = probe.size;
+	m_size          = probe.size;
+	m_segment_size  = probe.segment_size != 0 ? probe.segment_size : probe.size;
+	m_segment_count = probe.segment_count != 0 ? probe.segment_count : 1;
+	EXIT_IF(m_segment_count == 0 || m_segment_count > MaxSegments);
+	EXIT_IF(m_size == 0 || m_size > MaxMirrorSize);
+	EXIT_IF(m_segment_size == 0 || m_segment_size > m_size);
 	if (!CreateBuffer()) {
 		m_size = 0;
 		return;
 	}
 	m_guest_span = guest_span != 0 ? guest_span : m_size;
 	if (guest_span != 0) m_windows.emplace(guest_span, m_size);
-	m_shared_queue = graphics.sparse_queue == graphics.queue;
+	m_shared_queue = m_graphics.sparse_queue == m_graphics.queue;
 	m_words        = ((m_guest_span >> m_block_bits) + 63) / 64;
 	m_bound        = std::make_unique<std::atomic<uint64_t>[]>(m_words);
 	m_ready        = std::make_unique<std::atomic<uint64_t>[]>(m_words);
@@ -366,16 +489,27 @@ GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> siz
 	m_device.assign(m_words, 0);
 	vk::PhysicalDeviceVulkan13Properties properties13 {};
 	vk::PhysicalDeviceProperties2        properties {.pNext = &properties13};
-	graphics.physical_device.getProperties2(&properties);
-	m_description = fmt::format(
-	    "sparse mirror of {} at guest address 0x{:x}, device address 0x{:x} to 0x{:x} (probe {:.1f} ms: {}), blocks of {} KiB, "
-	    "{} queue of family {}, memory types 0x{:x}, every usage of the cache's buffers, shared with the readback family{}",
-	    Gib(m_size), m_base, m_device_address, m_device_address + m_size, probe.ms, probe.trials, BlockSize() >> 10u,
-	    m_shared_queue ? "the work" : fmt::format("its own (index {})", graphics.sparse_queue_index),
-	    graphics.sparse_family, m_memory_types,
-	    m_size > properties13.maxBufferSize ? fmt::format(", above maxBufferSize ({})", Gib(properties13.maxBufferSize))
-	                                        : std::string {});
-	if (!m_shared_queue && WaitForDedicatedSparseBindsOnHost(graphics)) {
+	m_graphics.physical_device.getProperties2(&properties);
+	if (m_segment_count == 1) {
+		m_description = fmt::format(
+		    "sparse mirror of {} at guest address 0x{:x}, device address 0x{:x} to 0x{:x} (probe {:.1f} ms: {}), blocks of {} KiB, "
+		    "{} queue of family {}, memory types 0x{:x}, every usage of the cache's buffers, shared with the readback family{}",
+		    Gib(m_size), m_base, DeviceAddress(0), DeviceAddress(0) + m_size, probe.ms, probe.trials, BlockSize() >> 10u,
+		    m_shared_queue ? "the work" : fmt::format("its own (index {})", m_graphics.sparse_queue_index),
+		    m_graphics.sparse_family, m_memory_types,
+		    m_size > properties13.maxBufferSize ? fmt::format(", above maxBufferSize ({})", Gib(properties13.maxBufferSize))
+		                                        : std::string {});
+	} else {
+		m_description = fmt::format(
+		    "segmented sparse mirror of {} in {} sparse buffers of {} at guest address 0x{:x}, device addresses 0x{:x}..0x{:x} "
+		    "(probe {:.1f} ms: {}), blocks of {} KiB, {} queue of family {}, memory types 0x{:x}, every usage of the cache's "
+		    "buffers, shared with the readback family",
+		    Gib(m_size), m_segment_count, Gib(m_segment_size), m_base, DeviceAddress(0),
+		    DeviceAddress(m_segment_count - 1) + m_segment_size, probe.ms, probe.trials, BlockSize() >> 10u,
+		    m_shared_queue ? "the work" : fmt::format("its own (index {})", m_graphics.sparse_queue_index),
+		    m_graphics.sparse_family, m_memory_types);
+	}
+	if (!m_shared_queue && WaitForDedicatedSparseBindsOnHost(m_graphics)) {
 		m_description += "; waiting for dedicated sparse binds on the host (KYTY_SYNC_SPARSE_BINDS=1)";
 	}
 	auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
@@ -383,7 +517,9 @@ GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> siz
 		g_update_buffer            = dispatch.vkCmdUpdateBuffer;
 		dispatch.vkCmdUpdateBuffer = UpdateOutsideMirror;
 	}
-	g_mirror_buffer.store(static_cast<VkBuffer>(m_buffer), std::memory_order_relaxed);
+	for (uint32_t segment = 0; segment < m_segment_count; segment++) {
+		g_mirror_buffers.Set(segment, m_buffers[segment]);
+	}
 	StallSnapshot::Name(m_semaphore, "the mirror's sparse binds", true);
 	StallSnapshot::Register(this, "mirror", &GuestMirror::WriteSnapshot);
 	m_binder = std::jthread([this](std::stop_token stop) { BinderThread(stop); });
@@ -397,33 +533,52 @@ GuestMirror::~GuestMirror() {
 		m_changed.notify_all();
 		m_binder.join();
 	}
-	auto expected = static_cast<VkBuffer>(m_buffer);
-	if (expected != VK_NULL_HANDLE) g_mirror_buffer.compare_exchange_strong(expected, VK_NULL_HANDLE);
+	for (uint32_t segment = 0; segment < m_segment_count; segment++) {
+		g_mirror_buffers.Clear(segment, m_buffers[segment]);
+	}
 	DestroyBuffer();
 }
 
 bool GuestMirror::CreateBuffer() {
+	assert(m_segment_count != 0 && m_segment_count <= MaxSegments);
 	const auto                    device = m_graphics.device;
 	const std::array<uint32_t, 2> families {m_graphics.queue_family, m_graphics.readback_family};
-	vk::BufferCreateInfo          info {.flags = BufferFlags, .size = m_size, .usage = BufferUsage};
+	vk::BufferCreateInfo          info {.flags = BufferFlags, .size = m_segment_size, .usage = BufferUsage};
 	if (m_graphics.readback_family != static_cast<uint32_t>(-1) && m_graphics.readback_family != m_graphics.queue_family) {
 		info.sharingMode           = vk::SharingMode::eConcurrent;
 		info.queueFamilyIndexCount = static_cast<uint32_t>(families.size());
 		info.pQueueFamilyIndices   = families.data();
 	}
-	if (const auto made = device.createBuffer(&info, nullptr, &m_buffer); made != vk::Result::eSuccess) {
-		m_buffer      = nullptr;
-		m_description = fmt::format("no mirror: the device refused a sparse buffer of {} ({})", Gib(m_size),
-		                            vk::to_string(made));
-		return false;
+	for (uint32_t segment = 0; segment < m_segment_count; segment++) {
+		const auto made = device.createBuffer(&info, nullptr, &m_buffers[segment]);
+		if (made != vk::Result::eSuccess) {
+			m_buffers[segment] = nullptr;
+			m_description = m_segment_count == 1
+			                    ? fmt::format("no mirror: the device refused a sparse buffer of {} ({})",
+			                                  Gib(m_segment_size), vk::to_string(made))
+			                    : fmt::format("no mirror: the device refused sparse buffer {} of {} ({})", segment,
+			                                  Gib(m_segment_size), vk::to_string(made));
+			DestroyBuffer();
+			return false;
+		}
+		const vk::BufferDeviceAddressInfo address_info {.buffer = m_buffers[segment]};
+		m_device_addresses[segment] = device.getBufferAddress(&address_info);
 	}
 	vk::MemoryRequirements requirements {};
-	device.getBufferMemoryRequirements(m_buffer, &requirements);
-	const vk::BufferDeviceAddressInfo address_info {.buffer = m_buffer};
-	m_device_address = device.getBufferAddress(&address_info);
-	m_block_bits     = std::max<uint32_t>(
+	device.getBufferMemoryRequirements(m_buffers[0], &requirements);
+	m_block_bits = std::max<uint32_t>(
         MinBlockBits, static_cast<uint32_t>(std::bit_width(std::max<uint64_t>(requirements.alignment, 1)) - 1));
 	m_memory_types = requirements.memoryTypeBits;
+	const auto slots = m_segment_size >> WindowBits;
+	m_segment_bits   = m_segment_count > 1 && slots != 0 && std::has_single_bit(slots)
+	                       ? static_cast<uint32_t>(std::countr_zero(slots))
+	                       : 0;
+	EXIT_IF(m_segment_count > 1 && m_segment_bits == 0);
+	for (uint32_t segment = 1; segment < m_segment_count; segment++) {
+		vk::MemoryRequirements other {};
+		device.getBufferMemoryRequirements(m_buffers[segment], &other);
+		EXIT_IF(other.alignment != requirements.alignment || other.memoryTypeBits != requirements.memoryTypeBits);
+	}
 	const vk::FenceCreateInfo         fence_info {};
 	vk::SemaphoreTypeCreateInfo       timeline {.semaphoreType = vk::SemaphoreType::eTimeline, .initialValue = 0};
 	const vk::SemaphoreCreateInfo     semaphore_info {.pNext = &timeline};
@@ -440,7 +595,11 @@ bool GuestMirror::CreateBuffer() {
 
 void GuestMirror::DestroyBuffer() {
 	const auto device = m_graphics.device;
-	if (m_buffer) device.destroyBuffer(m_buffer);
+	for (auto& buffer: m_buffers) {
+		if (buffer) device.destroyBuffer(buffer);
+		buffer = nullptr;
+	}
+	m_device_addresses.fill(0);
 	for (auto& chunk: m_chunks) {
 		if (chunk.allocation) {
 			vmaFreeMemory(chunk.allocator, chunk.allocation);
@@ -449,7 +608,6 @@ void GuestMirror::DestroyBuffer() {
 	}
 	if (m_fence) device.destroyFence(m_fence);
 	if (m_semaphore) device.destroySemaphore(m_semaphore);
-	m_buffer    = nullptr;
 	m_fence     = nullptr;
 	m_semaphore = nullptr;
 	MemoryTelemetry::resident.fetch_sub(m_bound_blocks.exchange(0, std::memory_order_relaxed) << m_block_bits, std::memory_order_relaxed);
@@ -471,9 +629,12 @@ uint64_t GuestMirror::ContiguousSize(uint64_t address, uint64_t bytes) const noe
 	const auto first = Offset(address);
 	if (first >= m_size) return 0;
 	bytes = std::min({bytes, m_size - first, m_guest_span - (address - m_base)});
-	auto contiguous = std::min(bytes, WindowRemaining(address));
-	while (contiguous < bytes && Offset(address + contiguous) == first + contiguous) {
-		contiguous += std::min(bytes - contiguous, WindowSize);
+	// Flat offsets stay contiguous across a segment boundary, but device addresses do not: a copy or a shader
+	// access cannot span two VkBuffers.
+	const auto segment_left = m_segment_size - OffsetInSegment(first);
+	auto       contiguous = std::min({bytes, WindowRemaining(address), segment_left});
+	while (contiguous < bytes && contiguous < segment_left && Offset(address + contiguous) == first + contiguous) {
+		contiguous += std::min({bytes - contiguous, WindowSize, segment_left - contiguous});
 	}
 	return contiguous;
 }
@@ -486,8 +647,17 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 	if (!Holds(address, size)) return false;
 	if (!m_windows) return true;
 	constexpr auto bits  = MirrorWindowTable::WindowBits;
-	const auto     first = (address - m_base) >> bits;
-	const auto     last  = (address - m_base + size - 1) >> bits;
+	const auto     slots = m_size >> bits;
+	assert(slots <= MaxSlotCount);
+	if (slots == 0 || slots > MaxSlotCount) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-mirror] cannot map guest range {:#x}+{:#x}: the {} mirror has {} windows, above the {} the 16-bit "
+		    "residency field can address\n",
+		    address, size, Gib(m_size), slots, MaxSlotCount));
+		return false;
+	}
+	const auto first = (address - m_base) >> bits;
+	const auto last  = (address - m_base + size - 1) >> bits;
 	std::vector<MirrorWindowTable::Move> moves;
 	if (m_windows->Map(address - m_base, size, pin, &moves)) {
 		for (const auto& move: moves) {
@@ -511,7 +681,6 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 	    "[kyty-mirror] refused guest range {:#x}+{:#x}: no run of adjacent free or movable slots of the {} mirror can hold its {} "
 	    "windows; windows with GPU work keep their slots\n",
 	    address, size, Gib(m_size), last - first + 1));
-	const auto slots = m_size >> bits;
 	for (auto window = first == 0 ? 0 : first - 1; window <= last + 1 && window <= first + 10 && (window << bits) < m_guest_span;
 	     window++) {
 		const auto offset = m_windows->Offset(window << bits);
@@ -1178,8 +1347,10 @@ void GuestMirror::Bind(const Command& command) {
 			}
 			const auto offset = Offset(m_base + (block << m_block_bits));
 			const auto window_blocks = (WindowSize - (offset & (WindowSize - 1))) >> m_block_bits;
-			auto grant = spoiling ? Grant {} : Allocate(std::min(fresh, window_blocks));
-			if (grant.count == 0 && !spoiling) grant = Recover(std::min(fresh, window_blocks), command);
+			const auto segment_blocks = (m_segment_size - OffsetInSegment(offset)) >> m_block_bits;
+			const auto room = std::min(window_blocks, segment_blocks);
+			auto grant = spoiling ? Grant {} : Allocate(std::min(fresh, room));
+			if (grant.count == 0 && !spoiling) grant = Recover(std::min(fresh, room), command);
 			if (grant.count == 0) {
 				if (Closed()) return;
 				spoiling = true;
@@ -1189,10 +1360,11 @@ void GuestMirror::Bind(const Command& command) {
 				continue;
 			}
 			const auto [chunk, index, count] = grant;
-			m_binds.push_back({.resourceOffset = offset,
-			                   .size           = uint64_t {count} << m_block_bits,
-			                   .memory         = m_chunks[chunk].memory,
-			                   .memoryOffset   = uint64_t {index} << m_block_bits});
+			m_binds.push_back({.segment = SegmentOf(offset),
+			                   .bind     = {.resourceOffset = OffsetInSegment(offset),
+			                                .size           = uint64_t {count} << m_block_bits,
+			                                .memory         = m_chunks[chunk].memory,
+			                                .memoryOffset   = uint64_t {index} << m_block_bits}});
 			for (uint32_t i = 0; i < count; i++) m_block_slots[block + i] = {chunk, index + i};
 			if (!m_chunks[chunk].local) {
 				for (uint32_t i = 0; i < count; i++) {
@@ -1240,8 +1412,14 @@ void GuestMirror::Unbind(const Command& command) {
 	for (const auto& run: command.runs) {
 		for (uint64_t done = 0; done < run.count;) {
 			const auto offset = Offset(m_base + ((run.first + done) << m_block_bits));
-			const auto count = std::min(run.count - done, (WindowSize - (offset & (WindowSize - 1))) >> m_block_bits);
-			m_binds.push_back({.resourceOffset = offset, .size = count << m_block_bits});
+			const auto in_segment = OffsetInSegment(offset);
+			const auto count = std::min({run.count - done, (WindowSize - (offset & (WindowSize - 1))) >> m_block_bits,
+			                             (m_segment_size - in_segment) >> m_block_bits});
+			if (count == 0) {
+				EXIT("[kyty-mirror] unbind of block %" PRIu64 " has no room in its mirror segment\n", run.first + done);
+			}
+			m_binds.push_back({.segment = SegmentOf(offset),
+			                   .bind     = {.resourceOffset = in_segment, .size = count << m_block_bits}});
 			done += count;
 		}
 	}
@@ -1309,20 +1487,39 @@ void GuestMirror::Free(Slot slot) {
 	(m_chunks[slot.chunk].local ? m_free_slots : m_spill_slots).push_back(slot);
 }
 
-void GuestMirror::Execute(std::vector<vk::SparseMemoryBind>& binds, const char* what, uint64_t signal) {
+void GuestMirror::Execute(std::vector<SegmentBind>& binds, const char* what, uint64_t signal) {
 	const auto device = m_graphics.device;
 	const auto calls  = std::max<size_t>((binds.size() + MaxBindsPerCall - 1) / MaxBindsPerCall, 1);
 	for (size_t call = 0; call < calls; call++) {
 		const auto begin = call * MaxBindsPerCall;
 		const auto count = std::min(MaxBindsPerCall, binds.size() - begin);
-		const vk::SparseBufferMemoryBindInfo buffer_bind {
-		    .buffer = m_buffer, .bindCount = static_cast<uint32_t>(count), .pBinds = binds.data() + begin};
-		const bool                      signals = call + 1 == calls && signal != 0;
+		const auto label = count == 0 ? std::string("0x0")
+		                             : m_segment_count == 1
+		                                   ? fmt::format("0x{:x}", binds[begin].bind.resourceOffset)
+		                                   : fmt::format("segment {} at 0x{:x}", binds[begin].segment,
+		                                                 binds[begin].bind.resourceOffset);
+		// Group the slice by buffer so every touched segment goes into the same vkQueueBindSparse, with one fence
+		// and one timeline signal as in the single-buffer case.
+		std::array<std::vector<vk::SparseMemoryBind>, MaxSegments> grouped;
+		for (size_t index = 0; index < count; index++) {
+			const auto& entry = binds[begin + index];
+			EXIT_IF(entry.segment >= m_segment_count);
+			grouped[entry.segment].push_back(entry.bind);
+		}
+		std::array<vk::SparseBufferMemoryBindInfo, MaxSegments> buffer_binds {};
+		uint32_t buffer_bind_count = 0;
+		for (uint32_t segment = 0; segment < m_segment_count; segment++) {
+			if (grouped[segment].empty()) continue;
+			buffer_binds[buffer_bind_count++] = {.buffer = m_buffers[segment],
+			                                     .bindCount = static_cast<uint32_t>(grouped[segment].size()),
+			                                     .pBinds    = grouped[segment].data()};
+		}
+		const bool signals = call + 1 == calls && signal != 0;
 		vk::TimelineSemaphoreSubmitInfo timeline {.signalSemaphoreValueCount = signals ? 1u : 0u,
 		                                          .pSignalSemaphoreValues    = &signal};
 		const vk::BindSparseInfo info {.pNext                = &timeline,
-		                               .bufferBindCount      = count != 0 ? 1u : 0u,
-		                               .pBufferBinds         = &buffer_bind,
+		                               .bufferBindCount      = buffer_bind_count,
+		                               .pBufferBinds         = buffer_binds.data(),
 		                               .signalSemaphoreCount = signals ? 1u : 0u,
 		                               .pSignalSemaphores    = &m_semaphore};
 		const auto start = Now();
@@ -1350,17 +1547,17 @@ void GuestMirror::Execute(std::vector<vk::SparseMemoryBind>& binds, const char* 
 				static std::atomic_flag reported = ATOMIC_FLAG_INIT;
 				if (!reported.test_and_set()) {
 					std::fprintf(stderr,
-					             "[kyty-mirror] a sparse %s of %zu ranges at 0x%" PRIx64
+					             "[kyty-mirror] a sparse %s of %zu ranges at %s"
 					             " has not finished in 10 s (it signals bind %" PRIu64 "): the submissions that wait for it wait too\n",
-					             what, count, count != 0 ? binds[begin].resourceOffset : 0, signals ? signal : 0);
+					             what, count, label.c_str(), signals ? signal : 0);
 				}
 				result = device.waitForFences(1, &m_fence, VK_TRUE, UINT64_MAX);
 			}
 		}
 		if (result != vk::Result::eSuccess) {
 			GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "sparse bind or fence wait", "mirror", signal);
-			EXIT("[kyty-mirror] vkQueueBindSparse (%s of %zu ranges at 0x%" PRIx64 ") failed: %s\n", what, count,
-			     count != 0 ? binds[begin].resourceOffset : 0, vk::to_string(result).c_str());
+			EXIT("[kyty-mirror] vkQueueBindSparse (%s of %zu ranges at %s) failed: %s\n", what, count, label.c_str(),
+			     vk::to_string(result).c_str());
 		}
 		(void)device.resetFences(1, &m_fence);
 		const auto done = Now();
@@ -1388,23 +1585,27 @@ GuestMirror::TeardownStats GuestMirror::Teardown() {
 		m_binder.request_stop();
 		m_binder.join();
 	}
-	auto expected = static_cast<VkBuffer>(m_buffer);
-	if (expected != VK_NULL_HANDLE) g_mirror_buffer.compare_exchange_strong(expected, VK_NULL_HANDLE);
+	for (uint32_t segment = 0; segment < m_segment_count; segment++) {
+		g_mirror_buffers.Clear(segment, m_buffers[segment]);
+	}
 	std::vector<uint64_t> blocks;
 	blocks.reserve(m_block_slots.size());
 	for (const auto& [block, slot]: m_block_slots) blocks.push_back(block);
 	std::sort(blocks.begin(), blocks.end());
-	std::vector<vk::SparseMemoryBind> binds;
+	std::vector<SegmentBind> binds;
 	for (size_t at = 0; at < blocks.size();) {
 		const auto offset = Offset(m_base + (blocks[at] << m_block_bits));
-		const auto room   = (WindowSize - (offset & (WindowSize - 1))) >> m_block_bits;
+		const auto in_segment = OffsetInSegment(offset);
+		const auto room   = std::min((WindowSize - (offset & (WindowSize - 1))) >> m_block_bits,
+		                             (m_segment_size - in_segment) >> m_block_bits);
 		uint64_t   count  = 1;
 		while (at + count < blocks.size() && count < room && blocks[at + count] == blocks[at] + count) count++;
-		binds.push_back({.resourceOffset = offset, .size = count << m_block_bits});
+		binds.push_back({.segment = SegmentOf(offset),
+		                 .bind     = {.resourceOffset = in_segment, .size = count << m_block_bits}});
 		at += count;
 	}
 	const auto unbind_start = Now();
-	std::vector<vk::SparseMemoryBind> slice;
+	std::vector<SegmentBind> slice;
 	for (size_t at = 0; at < binds.size(); at += TeardownBindsPerCall) {
 		if (at != 0) std::this_thread::sleep_for(std::chrono::nanoseconds(TeardownPauseNs));
 		slice.assign(binds.begin() + static_cast<std::ptrdiff_t>(at),

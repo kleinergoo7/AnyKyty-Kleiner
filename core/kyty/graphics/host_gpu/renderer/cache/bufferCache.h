@@ -60,7 +60,14 @@ public:
 	static constexpr uint64_t RT_CONTEXT_OFFSET = 3 * sizeof(uint64_t);
 	static constexpr uint64_t HOST_TABLE_OFFSET = 8 * sizeof(uint64_t);
 	static constexpr uint64_t HOST_ACCESS_OFFSET = HOST_TABLE_OFFSET + sizeof(uint64_t);
+	// Segment metadata lives in the 176 free bytes between the metadata words (0..79) and the
+	// residency bitmap (256..). The config word packs (segment_count << 32) | slots_per_segment_bits.
+	static constexpr uint64_t SEGMENT_CONFIG_OFFSET = HOST_ACCESS_OFFSET + sizeof(uint64_t);
+	static constexpr uint64_t SEGMENT_BASE_OFFSET = SEGMENT_CONFIG_OFFSET + sizeof(uint64_t);
+	static constexpr uint32_t MaxStorageSegments = GuestMirror::MaxSegments;
+	static_assert(SEGMENT_CONFIG_OFFSET == 80 && SEGMENT_BASE_OFFSET == 88);
 	static constexpr uint64_t RESIDENCY_OFFSET = 256;
+	static_assert(SEGMENT_BASE_OFFSET + MaxStorageSegments * sizeof(uint64_t) <= RESIDENCY_OFFSET);
 	static constexpr uint32_t RESIDENCY_BLOCKS = 16;
 	static constexpr uint64_t RESIDENCY_SIZE = MIRROR_BITMAP_SIZE * 8 / RESIDENCY_BLOCKS * sizeof(uint32_t);
 	static_assert(GuestMirror::LargestSize / GuestMirror::WindowSize <= (UINT32_MAX >> RESIDENCY_BLOCKS));
@@ -151,7 +158,9 @@ public:
 	[[nodiscard]] bool GuestMemoryImported(uint64_t vaddr, uint64_t size) const { return m_host_view->Overlaps(vaddr, size); }
 	void ForgetGuestMemory(uint64_t vaddr, uint64_t size);
 	void EnsureRangeContents(uint64_t vaddr, uint64_t size);
-	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept { return buffer != nullptr && buffer == m_storage.get(); }
+	[[nodiscard]] bool InMirror(const Buffer* buffer) const noexcept {
+		return buffer != nullptr && IsStorage(buffer);
+	}
 	[[nodiscard]] std::pair<uint64_t, uint64_t> OwnedRun(uint64_t vaddr, uint64_t size, uint64_t low, uint64_t high) const;
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainRange(uint64_t vaddr, uint64_t size, bool is_written,
 	                                                       bool       is_texel_buffer = false,
@@ -363,6 +372,19 @@ private:
 	void                   SetResident(uint64_t begin, uint64_t end, bool resident);
 	void                   NoteBlockRegions(uint64_t begin, uint64_t end, bool insert);
 	[[nodiscard]] bool     Holds(uint64_t vaddr, uint64_t size) const noexcept { return m_guest_mirror->Owned(vaddr, size); }
+	// Segment-aware storage access. Offsets handed to copy/fill/descriptor code are offsets inside
+	// the segment's VkBuffer; the vectors of vk::BufferCopy still carry flat mirror offsets and are
+	// split by StorageCopyGroups() when a copy is issued.
+	[[nodiscard]] bool                            IsStorage(const Buffer* buffer) const noexcept;
+	[[nodiscard]] uint32_t                        StorageSegmentCount() const noexcept;
+	[[nodiscard]] std::pair<Buffer*, uint64_t>    StorageRange(uint64_t vaddr) const noexcept;
+	void                                          CopyRangeSplit(CommandBuffer& command, uint64_t src_vaddr, Buffer& src,
+	                                                            uint64_t src_offset, uint64_t dst_vaddr, Buffer& dst,
+	                                                            uint64_t dst_offset, uint64_t size);
+	[[nodiscard]] uint64_t                        FlatOffset(uint64_t vaddr) const noexcept {
+		return m_guest_mirror->Offset(vaddr);
+	}
+	[[nodiscard]] uint64_t FlatGuestAddress(uint64_t offset) const noexcept { return m_guest_mirror->Address(offset); }
 	[[nodiscard]] uint64_t Frame() const noexcept;
 	void                   EvictOldBlocks();
 	void                   EvictBlocks(const GuestMirror::Runs& runs);
@@ -604,7 +626,9 @@ private:
 	void                      TickGuestMirror();
 	std::unique_ptr<GuestMirror> m_guest_mirror;
 	std::unique_ptr<GuestHostView> m_host_view;
-	std::unique_ptr<Buffer>      m_storage;
+	// One mirror-backed Buffer per segment. m_storage[0] is always present; in the default
+	// single-segment configuration this is byte-for-byte the old one-buffer behaviour.
+	std::vector<std::unique_ptr<Buffer>> m_storage;
 	struct Promoted {
 		uint64_t begin = 0;
 		uint64_t end   = 0;
