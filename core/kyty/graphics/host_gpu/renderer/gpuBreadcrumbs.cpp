@@ -12,13 +12,17 @@
 #include <vk_mem_alloc.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <thread>
+#include <vector>
 
 namespace Libs::Graphics::GpuBreadcrumbs {
 namespace {
@@ -371,6 +375,166 @@ void Shutdown(GraphicContext& graphics) {
 	g_history.reset();
 	g_graphics = nullptr;
 	for (auto& name: g_names) name.store(nullptr);
+}
+
+namespace {
+
+struct MemoryEvent {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+	uint64_t owner   = 0;
+	uint64_t detail  = 0;
+	uint64_t seq     = 0;
+	char     kind    = 0;
+};
+
+struct EventRing {
+	std::mutex               mutex;
+	std::vector<MemoryEvent> events;
+	uint64_t                 next = 0;
+};
+
+EventRing& Events() {
+	static EventRing ring;
+	return ring;
+}
+
+std::atomic<uint64_t> g_event_owner {0};
+std::atomic<uint32_t> g_bad_descriptor_reports {0};
+
+struct WalkerLoad {
+	uint64_t   address = 0;
+	uint64_t   seq     = 0;
+	uint64_t   owner   = 0;
+	uint32_t   value   = 0;
+	WalkerPath path    = WalkerPath::Direct;
+	bool       page    = false;
+};
+
+struct WalkerRing {
+	std::mutex                  mutex;
+	std::array<WalkerLoad, 128> loads {};
+	uint64_t                    next   = 0;
+	uint32_t                    thread = 0;
+};
+
+std::mutex                               g_walker_rings_mutex;
+std::vector<std::shared_ptr<WalkerRing>> g_walker_rings;
+std::atomic<uint64_t>                    g_walker_seq {0};
+thread_local WalkerRing*                 t_walker_ring = nullptr;
+
+void NoteWalker(uint64_t address, uint32_t value, WalkerPath path, bool page) {
+	if (!PerOperation()) return;
+	if (t_walker_ring == nullptr) {
+		auto ring    = std::make_shared<WalkerRing>();
+		ring->thread = static_cast<uint32_t>(std::hash<std::thread::id> {}(std::this_thread::get_id()) & 0xffffu);
+		std::scoped_lock lock(g_walker_rings_mutex);
+		g_walker_rings.push_back(ring);
+		t_walker_ring = ring.get();
+	}
+	std::scoped_lock lock(t_walker_ring->mutex);
+	auto& load = t_walker_ring->loads[t_walker_ring->next++ % t_walker_ring->loads.size()];
+	load       = {.address = address,
+	              .seq     = g_walker_seq.fetch_add(1, std::memory_order_relaxed),
+	              .owner   = g_event_owner.load(std::memory_order_relaxed),
+	              .value   = value,
+	              .path    = path,
+	              .page    = page};
+}
+
+const char* PathName(WalkerPath path) {
+	switch (path) {
+		case WalkerPath::Direct: return "direct";
+		case WalkerPath::AheadDirect: return "ahead-direct";
+		case WalkerPath::PendingWrite: return "pending-cp-write";
+		case WalkerPath::Around: return "around-gpu-writes";
+		case WalkerPath::AheadAround: return "ahead-around";
+		case WalkerPath::Refused: return "refused";
+	}
+	return "?";
+}
+
+}
+
+void NoteMemoryEvent(char kind, uint64_t address, uint64_t size, uint64_t detail) {
+	if (!PerOperation()) return;
+	auto&            ring = Events();
+	std::scoped_lock lock(ring.mutex);
+	if (ring.events.empty()) ring.events.resize(32768);
+	ring.events[ring.next % ring.events.size()] = {.address = address,
+	                                               .size    = size,
+	                                               .owner   = g_event_owner.load(std::memory_order_relaxed),
+	                                               .detail  = detail,
+	                                               .seq     = ring.next,
+	                                               .kind    = kind};
+	ring.next++;
+}
+
+void SetEventOwner(uint64_t owner) {
+	if (PerOperation()) g_event_owner.store(owner, std::memory_order_relaxed);
+}
+
+void NoteWalkerPage(uint64_t address, WalkerPath path) {
+	NoteWalker(address, 0, path, true);
+}
+
+void NoteWalkerLoad(uint64_t address, uint32_t value, WalkerPath path) {
+	NoteWalker(address, value, path, false);
+}
+
+bool TakeBadDescriptorReport() {
+	return PerOperation() && g_bad_descriptor_reports.fetch_add(1, std::memory_order_relaxed) < 16;
+}
+
+std::string DescribeEventsNear(uint64_t address, uint64_t size, uint32_t limit) {
+	auto&            ring  = Events();
+	std::scoped_lock lock(ring.mutex);
+	const auto       begin = address & ~uint64_t {0xfff};
+	const auto       end   = (address + size + 0xfff) & ~uint64_t {0xfff};
+	std::string      text  = fmt::format("events_near=[0x{:x},0x{:x}) now={}:", begin, end, ring.next);
+	uint32_t         shown = 0;
+	for (uint64_t back = 0; back < ring.events.size() && back < ring.next && shown < limit; back++) {
+		const auto& event = ring.events[(ring.next - 1 - back) % ring.events.size()];
+		if (event.address >= end || event.address + event.size <= begin) continue;
+		const bool covers = event.address <= address && address + size <= event.address + event.size;
+		text += fmt::format(" {}#{}@{:016x}[0x{:x}+0x{:x}]", event.kind, event.seq, event.owner, event.address,
+		                    event.size);
+		if (event.detail != 0) text += fmt::format("={:#x}", event.detail);
+		if (covers) text += "*";
+		shown++;
+	}
+	return text;
+}
+
+std::string DescribeWalkerLoads(uint32_t limit, std::string (*describe)(uint64_t address, void* context),
+                                void* context) {
+	std::vector<std::shared_ptr<WalkerRing>> rings;
+	{
+		std::scoped_lock lock(g_walker_rings_mutex);
+		rings = g_walker_rings;
+	}
+	std::string text;
+	for (const auto& ring: rings) {
+		std::vector<WalkerLoad> loads;
+		{
+			std::scoped_lock lock(ring->mutex);
+			const auto       count = std::min<uint64_t>({ring->next, ring->loads.size(), limit});
+			for (uint64_t back = 0; back < count; back++) {
+				loads.push_back(ring->loads[(ring->next - 1 - back) % ring->loads.size()]);
+			}
+		}
+		const bool current = ring.get() == t_walker_ring;
+		for (const auto& load: loads) {
+			text += fmt::format("  walker thread={:04x}{} seq={} owner={:016x} {}=0x{:x}", ring->thread,
+			                    current ? "(this)" : "", load.seq, load.owner, load.page ? "page" : "word",
+			                    load.address);
+			if (!load.page) text += fmt::format(" value={:#010x}", load.value);
+			text += fmt::format(" path={}", PathName(load.path));
+			if (describe != nullptr) text += " " + describe(load.address, context);
+			text += "\n";
+		}
+	}
+	return text;
 }
 
 }

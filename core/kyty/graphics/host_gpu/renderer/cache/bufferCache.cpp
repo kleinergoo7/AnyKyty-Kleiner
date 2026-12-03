@@ -338,6 +338,7 @@ void BufferCache::CollectDownloadCopies(uint64_t vaddr, uint64_t size, std::vect
 				    start += bytes;
 			    }
 		    });
+		    GpuBreadcrumbs::NoteMemoryEvent('D', address, bytes);
 		    if (m_gpu_modified_ranges.Subtract(address, bytes)) {
 			    NoteGpuModifiedChange(address, bytes, false);
 		    }
@@ -598,6 +599,7 @@ void BufferCache::DiscardGpuWrites(uint64_t vaddr, uint64_t size) {
 		if (begin >= stop || !m_gpu_modified_ranges.Intersects(begin, stop - begin)) continue;
 		(void)DownloadMemory<false>(begin, stop - begin);
 	}
+	GpuBreadcrumbs::NoteMemoryEvent('X', first, last - first);
 	if (m_gpu_modified_ranges.Subtract(first, last - first)) {
 		NoteGpuModifiedChange(first, last - first, false);
 	}
@@ -1701,6 +1703,7 @@ bool BufferCache::TryReadCopyFeedback(uint64_t vaddr, uint64_t size) {
 		LibKernel::Memory::WriteBacking(part.address, feedback.download.Mapped().data() + part.offset, part.size);
 	}
 	for (const auto& [address, bytes]: copies) {
+		GpuBreadcrumbs::NoteMemoryEvent('F', address, bytes);
 		if (m_gpu_modified_ranges.Subtract(address, bytes)) {
 			NoteGpuModifiedChange(address, bytes, false);
 		}
@@ -1832,6 +1835,7 @@ void BufferCache::UploadHeapTable(uint64_t vaddr, uint64_t size, const HeapTable
 	    [&](uint64_t address, uint64_t bytes) noexcept {
 		    copies.emplace_back(total_size, m_storage->Offset(address), bytes);
 		    total_size += bytes;
+		    GpuBreadcrumbs::NoteMemoryEvent('U', address, bytes);
 		    NoteUpload(address, bytes);
 	    },
 	    [&]() noexcept {
@@ -2155,6 +2159,7 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 	    [&](uint64_t address, uint64_t bytes) noexcept {
 		    copies.emplace_back(total_size, m_storage->Offset(address), bytes);
 		    total_size += bytes;
+		    GpuBreadcrumbs::NoteMemoryEvent('U', address, bytes);
 		    NoteUpload(address, bytes);
 	    },
 	    [&]() noexcept {
@@ -2222,6 +2227,7 @@ void BufferCache::SynchronizeRanges(std::span<const std::pair<uint64_t, uint64_t
 	    [&](size_t index, uint64_t address, uint64_t bytes) noexcept {
 		    m_span_copies[index].emplace_back(m_span_sizes[index], m_storage->Offset(address), bytes);
 		    m_span_sizes[index] += bytes;
+		    GpuBreadcrumbs::NoteMemoryEvent('U', address, bytes);
 		    NoteUpload(address, bytes);
 	    },
 	    [&]() noexcept {
@@ -2466,6 +2472,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRange(uint64_t vaddr, uint64_t s
 	if (is_written) {
 		m_scheduler.Context().CollectHotPageWrites(vaddr, size);
 		PipelineCache::NoteExecuteGpuWrite(vaddr, size);
+		GpuBreadcrumbs::NoteMemoryEvent('W', vaddr, size);
 	}
 	return ObtainSynchronizedRange(vaddr, size, is_written, is_texel_buffer, from, writer);
 }
@@ -2553,6 +2560,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainRangeWithProvenWrites(uint64_t v
 		m_gpu_write_epochs.NoteWrite(range.address, range.size);
 		m_scheduler.Context().CollectHotPageWrites(range.address, range.size);
 		PipelineCache::NoteExecuteGpuWrite(range.address, range.size);
+		GpuBreadcrumbs::NoteMemoryEvent('P', range.address, range.size);
 		(void)SynchronizeRange(range.address, range.size, true, false);
 		if (m_gpu_modified_ranges.Add(range.address, range.size)) {
 			NoteGpuModifiedChange(range.address, range.size, true);
@@ -3056,6 +3064,7 @@ bool BufferCache::TryReadMirroredGpuWrites(uint64_t vaddr, void* data, uint64_t 
 			start += chunk;
 		}
 	});
+	GpuBreadcrumbs::NoteMemoryEvent('M', vaddr, size);
 	if (m_gpu_modified_ranges.Subtract(vaddr, size)) {
 		NoteGpuModifiedChange(vaddr, size, false);
 		UnmarkPagesWithoutGpuBytes(vaddr, size);
@@ -3407,6 +3416,7 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 	const vk::BufferCopy copy {offset, buffer->Offset(vaddr), size};
 	native.copyBuffer(stream.Handle(), buffer->Handle(), 1, &copy);
 	PipelineCache::NoteExecuteGpuWrite(vaddr, size);
+	GpuBreadcrumbs::NoteMemoryEvent('A', vaddr, size);
 	NoteWrite(vaddr, size);
 	auto after          = before;
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -3416,6 +3426,7 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	if (m_inflight_readbacks.empty() || InFlightReadbackTick(vaddr, vaddr + size) == 0) {
+		GpuBreadcrumbs::NoteMemoryEvent('H', vaddr, size);
 		if (m_gpu_modified_ranges.Subtract(vaddr, size)) {
 			NoteGpuModifiedChange(vaddr, size, false);
 			UnmarkPagesWithoutGpuBytes(vaddr, size);
@@ -4022,6 +4033,7 @@ void BufferCache::NoteGpuWrites(uint64_t vaddr, uint64_t size, HeapWriteSource w
 	}
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	m_scheduler.Context().CollectHotPageWrites(vaddr, size);
+	GpuBreadcrumbs::NoteMemoryEvent('B', vaddr, size);
 	const auto written = [&](uint64_t start, uint64_t finish) {
 		m_guest_mirror->Use(start, finish - start);
 		NoteWrite(start, finish - start, writer);

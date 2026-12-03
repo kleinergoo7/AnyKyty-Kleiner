@@ -6,6 +6,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -20,6 +21,7 @@
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -196,6 +198,18 @@ void PendingWriteOverlay(Probe& probe) {
 	Require(!kept, "revalidation kept the pending CP value of a word a later GPU write replaced");
 	Require(current, "revalidation refused the value of the latest GPU write");
 	Require(probe.GpuView(word) == GpuValue, "the GPU does not hold the later GPU write");
+	const auto events = GpuBreadcrumbs::DescribeEventsNear(word, sizeof(uint32_t), 16);
+	const auto loads  = GpuBreadcrumbs::DescribeWalkerLoads(8, nullptr, nullptr);
+	std::printf("path=pending-overlay %s\n%s", events.c_str(), loads.c_str());
+	if (!GpuBreadcrumbs::PerOperation()) {
+		Require(events.ends_with("now=0:") && loads.empty(), "the trace recorded events while it is off");
+		return;
+	}
+	Require(events.find(" C#") != std::string::npos && events.find(" W#") != std::string::npos &&
+	            events.find(" R#") != std::string::npos,
+	        "the trace did not list the CP write, the later GPU write and the bytes it replaced");
+	Require(loads.find("path=pending-cp-write") != std::string::npos,
+	        "the trace did not name the pending CP write that served the live word");
 }
 
 void SubtractThenUpload(Probe& probe, bool mirrored) {
@@ -269,7 +283,9 @@ void Run(GraphicContext& graphics, std::string_view mode) {
 	*reinterpret_cast<volatile uint32_t*>(probe.Word()) = Stale;
 	if (mode == "ahead-direct") {
 		AheadDirectRead(probe);
-	} else if (mode == "pending-overlay") {
+	} else if (mode == "pending-overlay" || mode == "breadcrumbs") {
+		Require((mode == "breadcrumbs") == GpuBreadcrumbs::PerOperation(),
+		        "the breadcrumbs mode runs with KYTY_GPU_BREADCRUMBS=1 and only then");
 		PendingWriteOverlay(probe);
 	} else if (mode == "subtract-mirrored") {
 		SubtractThenUpload(probe, true);
@@ -289,7 +305,7 @@ extern "C" int RunKytyGpuWrittenWordOrderTest(const char* mode) {
 		Config::Initialize();
 		Config::Load(Config::ConfigOptions {});
 		KytyShimTests::TestVulkanDevice gpu;
-		if (const auto* unavailable = gpu.Initialize(false, true)) {
+		if (const auto* unavailable = gpu.Initialize(false, true, false, false, GpuBreadcrumbs::PerOperation())) {
 			const bool required = std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr;
 			std::fprintf(stderr, "kyty_shim_gpu_written_word_order %s: %s, no usable Vulkan device (%s)\n",
 			             mode, required ? "FAILED" : "skipped", unavailable);

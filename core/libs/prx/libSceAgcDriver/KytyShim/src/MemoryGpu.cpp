@@ -3,6 +3,7 @@
 #include "MemoryShim.hpp"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/scout.h"
+#include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -315,21 +316,33 @@ Graphics::ShaderRecompiler::IR::SrtWalkerPage WalkerGuestPage(uint64_t address, 
 	if (!ahead && Graphics::PipelineCache::HasExecuteGuestWrite(page, PageSize)) {
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 	}
-	if (!MayFaultOnGpuRead(page, PageSize)) {
+	using Graphics::GpuBreadcrumbs::WalkerPath;
+	const auto direct = [&] {
+		Graphics::GpuBreadcrumbs::NoteWalkerPage(address, ahead ? WalkerPath::AheadDirect : WalkerPath::Direct);
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
+	};
+	if (!MayFaultOnGpuRead(page, PageSize)) {
+		return direct();
 	}
 	if (!Graphics::GuestGpu::IsGpuThread()) {
-		if (!ahead) return Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct;
+		if (!ahead) return direct();
 		backing = FindAheadAroundBackingPage(address);
 		return Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 	}
-	return ahead ? Graphics::ShaderRecompiler::IR::SrtWalkerPage::Direct : Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
+	return ahead ? direct() : Graphics::ShaderRecompiler::IR::SrtWalkerPage::PerLoad;
 }
 
 bool WalkerGuestRead(uint64_t address, uint32_t& value, bool ahead, const uint8_t* backing) {
-	if (ahead) return TryReadAroundGpuWritesAhead(address, &value, sizeof(value), backing);
+	using Graphics::GpuBreadcrumbs::WalkerPath;
+	if (ahead) {
+		const bool read = TryReadAroundGpuWritesAhead(address, &value, sizeof(value), backing);
+		Graphics::GpuBreadcrumbs::NoteWalkerLoad(address, read ? value : 0, read ? WalkerPath::AheadAround : WalkerPath::Refused);
+		return read;
+	}
 	if (Graphics::PipelineCache::ReadExecuteGuestWord(address, value)) return true;
-	return MayFaultOnGpuRead(address, sizeof(value)) && TryReadAroundGpuWrites(address, &value, sizeof(value));
+	const bool read = MayFaultOnGpuRead(address, sizeof(value)) && TryReadAroundGpuWrites(address, &value, sizeof(value));
+	Graphics::GpuBreadcrumbs::NoteWalkerLoad(address, read ? value : 0, read ? WalkerPath::Around : WalkerPath::Refused);
+	return read;
 }
 
 }

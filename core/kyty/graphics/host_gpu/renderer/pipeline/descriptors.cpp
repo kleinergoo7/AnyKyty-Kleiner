@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
+#include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -4732,6 +4733,27 @@ void RenderExecutor::CommitTemplateBindings(CommandBuffer& buffer, const Pipelin
 	                                   "RenderExecutor::FindBuffers", shader_hash, 0);
 }
 
+static std::string DescribeWalkerWord(uint64_t address, void* context) {
+	if (!GuestGpu::IsGpuThread()) return {};
+	auto&      buffers = static_cast<RenderContext*>(context)->GetBufferCache();
+	const auto word    = address & ~uint64_t {3};
+	return fmt::format("gpu_page={} gpu_modified={} dirty={} {}{}",
+	                   Libs::LibKernel::Memory::MayFaultOnGpuRead(word, sizeof(uint32_t)) ? 1 : 0,
+	                   buffers.IsRegionGpuModified(word, sizeof(uint32_t)) ? 1 : 0,
+	                   buffers.HasGpuDirtyBytes(word, sizeof(uint32_t)) ? 1 : 0,
+	                   PipelineCache::DescribeExecuteGuestWrites(word, sizeof(uint32_t)),
+	                   GpuBreadcrumbs::DescribeEventsNear(word, sizeof(uint32_t), 8));
+}
+
+[[gnu::noinline]] static void ReportBadDescriptor(RenderContext& context, uint64_t shader_hash, uint32_t resource,
+                                                  uint64_t address, uint64_t size, std::span<const uint32_t, 4> words) {
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-bad-vsharp] shader={:016x} resource={} base=0x{:x} size=0x{:x} V# {:08x} {:08x} {:08x} {:08x}; "
+	    "latest SRT walker reads, newest first:\n{}",
+	    shader_hash, resource, address, size, words[0], words[1], words[2], words[3],
+	    GpuBreadcrumbs::DescribeWalkerLoads(24, DescribeWalkerWord, &context)));
+}
+
 void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	KYTY_PROFILER_FUNCTION();
 	for (const auto* stage: stages) {
@@ -4744,6 +4766,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 		const auto& program  = prepared.runtime->module->info;
 		const auto& snapshot = *prepared.runtime->resources;
 		const auto& layout   = program.bindings;
+		GpuBreadcrumbs::SetEventOwner(program.shader_hash);
 		prepared.buffer_sources.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 		if (layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)] == 0) {
 			continue;
@@ -4792,6 +4815,11 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 #if defined(ANYPS5_KYTY)
 				if (address < TRACKER_PAGE_SIZE || !GuestRange {address, 1}.Valid() ||
 				    !Libs::LibKernel::Memory::IsFullyMapped(address, 1)) {
+					if (GpuBreadcrumbs::TakeBadDescriptorReport()) {
+						const std::array<uint32_t, 4> words {descriptor.fields[0], descriptor.fields[1],
+						                                     descriptor.fields[2], descriptor.fields[3]};
+						ReportBadDescriptor(m_context, program.shader_hash, resource, address, size, words);
+					}
 					if (!NullBufferNoticed(program.shader_hash)) {
 						::Log::WriteToConsoleAndLog(fmt::format(
 						    "Buffer: a V# whose base is outside guest memory is bound as a null buffer "

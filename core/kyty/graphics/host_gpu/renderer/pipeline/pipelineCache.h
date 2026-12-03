@@ -621,6 +621,7 @@ public:
 	static void BeginExecuteThread(CommandScheduler& scheduler);
 	[[nodiscard]] static bool HasExecuteGuestWrite(uint64_t address, uint64_t size);
 	[[nodiscard]] static bool ReadExecuteGuestWord(uint64_t address, uint32_t& value);
+	[[nodiscard]] static std::string DescribeExecuteGuestWrites(uint64_t address, uint64_t size);
 #endif
 	const ShaderModule* GetComputeProgramAhead(const HW::ComputeShaderInfo& regs,
 	                                           ShaderComputeInputInfo&      input_info,

@@ -299,6 +299,12 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
                 PASS_REGULAR_EXPRESSION "kyty_shim_gpu_written_word_order ${word_order_mode}: ok"
                 FAIL_REGULAR_EXPRESSION "FAILED")
     endforeach()
+    add_test(NAME kyty_shim_gpu_written_word_order_breadcrumbs
+            COMMAND kyty_shim_gpu_written_word_order_tests breadcrumbs)
+    set_tests_properties(kyty_shim_gpu_written_word_order_breadcrumbs PROPERTIES TIMEOUT 30
+            SKIP_RETURN_CODE 77 ENVIRONMENT "KYTY_GPU_PIPELINE=1;KYTY_GPU_BREADCRUMBS=1"
+            PASS_REGULAR_EXPRESSION "kyty_shim_gpu_written_word_order breadcrumbs: ok"
+            FAIL_REGULAR_EXPRESSION "FAILED")
 endif()
 
 if(NOT ANYPS5_KYTY_DLL)

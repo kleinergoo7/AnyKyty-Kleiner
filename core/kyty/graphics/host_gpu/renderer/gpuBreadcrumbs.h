@@ -51,6 +51,17 @@ void NoteProgram(const ShaderModule& module);
 void NoteDetail(std::string detail);
 void NoteGpuView(const char* name, std::span<const uint8_t> bytes);
 [[nodiscard]] bool NeedsBvhPaths(const ShaderModule& module);
+
+enum class WalkerPath : uint8_t { Direct, AheadDirect, PendingWrite, Around, AheadAround, Refused };
+void NoteMemoryEvent(char kind, uint64_t address, uint64_t size, uint64_t detail = 0);
+void SetEventOwner(uint64_t owner);
+void NoteWalkerPage(uint64_t address, WalkerPath path);
+void NoteWalkerLoad(uint64_t address, uint32_t value, WalkerPath path);
+[[nodiscard]] bool TakeBadDescriptorReport();
+[[nodiscard]] std::string DescribeEventsNear(uint64_t address, uint64_t size, uint32_t limit);
+[[nodiscard]] std::string DescribeWalkerLoads(uint32_t limit,
+                                              std::string (*describe)(uint64_t address, void* context),
+                                              void* context);
 void ReportDeviceLost(GraphicContext& graphics, vk::Result result, const char* call, const char* scheduler, uint64_t tick);
 void Shutdown(GraphicContext& graphics);
 

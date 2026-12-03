@@ -347,7 +347,28 @@ struct AheadGuestWrites {
 				continue;
 			}
 			write.replaced.emplace_back(begin, end);
+			GpuBreadcrumbs::NoteMemoryEvent('R', begin, end - begin, write.sequence);
 		}
+	}
+	[[nodiscard]] std::string Describe(uint64_t address, uint64_t size) const {
+		std::string text;
+		if (!MayTouch(address, size)) return "cp_pending=none";
+		for (const auto& write: writes) {
+			const auto begin = std::max(address, write.address);
+			const auto end   = std::min(address + size, write.End());
+			if (begin >= end) continue;
+			text += fmt::format("cp_pending=[seq={} 0x{:x}+0x{:x} known={} settled={} live={}", write.sequence,
+			                    write.address, write.bytes, write.known ? 1 : 0, write.Settled() ? 1 : 0,
+			                    write.HasLive(begin, end) ? 1 : 0);
+			if (write.known && write.address <= address && address + sizeof(uint32_t) <= write.End()) {
+				uint32_t value = 0;
+				std::memcpy(&value, reinterpret_cast<const uint8_t*>(write.Data()) + (address - write.address),
+				            sizeof(value));
+				text += fmt::format(" value={:#010x}", value);
+			}
+			text += "] ";
+		}
+		return text.empty() ? "cp_pending=none" : text;
 	}
 	bool Apply(uint64_t address, void* data, uint64_t size) const {
 		if (!MayTouch(address, size)) return false;
@@ -399,7 +420,9 @@ bool AheadPendingWrite(uint64_t address, uint32_t& value) {
 	} else if (!Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value))) {
 		value = 0;
 	}
-	return state.Apply(address, &value, sizeof(value));
+	if (!state.Apply(address, &value, sizeof(value))) return false;
+	GpuBreadcrumbs::NoteWalkerLoad(address, value, GpuBreadcrumbs::WalkerPath::PendingWrite);
+	return true;
 }
 
 bool ReadOrderedShaderState(void*, uint64_t address, void* data, uint64_t size) {
@@ -4995,6 +5018,10 @@ const ShaderModule* PipelineCache::GetLanePairsComputeProgramQueued(const HW::Co
 
 void PipelineCache::NoteAheadGuestWrite(uint64_t sequence, const GpuGuestWrite& guest) {
 	if (guest.address == 0 || guest.bytes == 0) return;
+	if (t_execute_scheduler != nullptr) {
+		GpuBreadcrumbs::NoteMemoryEvent('C', guest.address, guest.bytes,
+		                                guest.known && !guest.Words().empty() ? guest.Words()[0] : 0);
+	}
 	auto& state = t_ahead_guest_writes;
 	auto& write = state.writes.emplace_back();
 	write.sequence = sequence;
@@ -5025,6 +5052,10 @@ bool PipelineCache::HasExecuteGuestWrite(uint64_t address, uint64_t size) {
 
 bool PipelineCache::ReadExecuteGuestWord(uint64_t address, uint32_t& value) {
 	return t_execute_scheduler != nullptr && AheadPendingWrite(address, value);
+}
+
+std::string PipelineCache::DescribeExecuteGuestWrites(uint64_t address, uint64_t size) {
+	return t_execute_scheduler != nullptr ? t_ahead_guest_writes.Describe(address, size) : std::string {};
 }
 
 bool PipelineCache::NarrowProgramLock() {
