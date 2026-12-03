@@ -43,6 +43,18 @@ struct Programs {
 	size_t                                 rows = 0;
 };
 
+bool ReadFunctions(const char* path, std::vector<std::vector<uint32_t>>& functions) {
+	if (path == nullptr) return true;
+	std::ifstream file(path, std::ios::binary);
+	for (uint32_t words = 0; file.read(reinterpret_cast<char*>(&words), sizeof(words));) {
+		if (words == 0 || words > 16 * 1024 * 1024) return false;
+		auto& function = functions.emplace_back(words);
+		if (!file.read(reinterpret_cast<char*>(function.data()), static_cast<std::streamsize>(words * sizeof(uint32_t))))
+			return false;
+	}
+	return file.eof() && file.gcount() == 0;
+}
+
 bool ReadRecipes(const char* path, Programs& programs) {
 	std::ifstream in(path);
 	std::string   line;
@@ -238,6 +250,7 @@ struct Coverage {
 	const CodeStore&                                               code;
 	const Programs&                                                programs;
 	const std::unordered_map<uint64_t, std::vector<ManifestModule>>& records;
+	std::span<const std::span<const uint32_t>>                     functions;
 	bool                                                           use_records = true;
 	bool                                                           list        = false;
 
@@ -250,6 +263,10 @@ struct Coverage {
 				same_state.push_back(&candidate);
 		}
 		if (same_state.empty()) return "static-state";
+		std::erase_if(same_state, [&](const Keyed* candidate) {
+			return candidate->module.function_code != record.function_code;
+		});
+		if (same_state.empty()) return "calls:function-code";
 		std::erase_if(same_state, [&](const Keyed* candidate) {
 			return !SameMode(std::get<ShaderComputeInputInfo>(candidate->module.input), input);
 		});
@@ -303,7 +320,8 @@ struct Coverage {
 				}
 				const auto result = PrepareComputeModules(hash, text->second, HeaderOf(state),
 				                                          use_records ? std::span<const ManifestModule>(program_records)
-				                                                      : std::span<const ManifestModule>());
+				                                                      : std::span<const ManifestModule>(),
+				                                          functions);
 				if (result.modules.empty()) {
 					++tally.states_refused;
 					refusal = result.refusal.starts_with("unsupported") ? "unsupported-instruction" : result.refusal;
@@ -371,7 +389,7 @@ struct Coverage {
 			std::string reason;
 			if (text == code.end()) {
 				reason = "no-code";
-			} else if (record.back_hash != 0 || !record.function_code.empty()) {
+			} else if (record.back_hash != 0) {
 				reason = "calls";
 			} else if (program == programs.states.end()) {
 				reason = "no-header-recipe";
@@ -416,7 +434,8 @@ struct Coverage {
 				const auto  served = std::ranges::find_if(keyed, [&](const Keyed& candidate) {
 					const auto& other = std::get<ShaderComputeInputInfo>(candidate.module.input);
 					return candidate.module.runtime_buffers && !candidate.module.runtime_samplers &&
-					       candidate.module.user_data_count == record.user_data_count && SameComputeHeader(input, other) &&
+					       candidate.module.user_data_count == record.user_data_count &&
+					       candidate.module.function_code == record.function_code && SameComputeHeader(input, other) &&
 					       SameMode(input, other) &&
 					       candidate.module.specialization.images == wanted.module.specialization.images &&
 					       candidate.module.specialization.samplers == wanted.module.specialization.samplers;
@@ -453,15 +472,17 @@ struct Coverage {
 int RunPrepareCoverage(int argc, char** argv) {
 	if (argc < 5) {
 		std::fprintf(stderr, "usage: kyty_variant_bench --prepare-coverage MANIFEST CODE RECIPES [--threads N] "
-		                     "[--no-records] [--list]\n");
+		                     "[--functions PATH] [--no-records] [--list]\n");
 		return 2;
 	}
-	uint32_t threads     = 1;
-	bool     use_records = true;
-	bool     list        = false;
+	uint32_t    threads        = 1;
+	const char* functions_path = nullptr;
+	bool        use_records    = true;
+	bool        list           = false;
 	for (int i = 5; i < argc; ++i) {
 		const std::string_view arg = argv[i];
 		if (arg == "--threads" && i + 1 < argc) threads = static_cast<uint32_t>(std::stoul(argv[++i]));
+		else if (arg == "--functions" && i + 1 < argc) functions_path = argv[++i];
 		else if (arg == "--no-records") use_records = false;
 		else if (arg == "--list") list = true;
 		else return 2;
@@ -495,6 +516,9 @@ int RunPrepareCoverage(int argc, char** argv) {
 	}
 	Programs programs;
 	if (!ReadRecipes(argv[4], programs)) return 3;
+	std::vector<std::vector<uint32_t>> function_words;
+	if (!ReadFunctions(functions_path, function_words)) return 3;
+	const std::vector<std::span<const uint32_t>> function_spans(function_words.begin(), function_words.end());
 	std::unordered_map<uint64_t, std::vector<ManifestModule>> records;
 	for (auto& module: manifest.modules) {
 		if (module.stage == ShaderType::Compute) records[module.ProgramHash()].push_back(std::move(module));
@@ -504,7 +528,7 @@ int RunPrepareCoverage(int argc, char** argv) {
 	for (const auto& [hash, rows]: records) hashes.insert(hash);
 	const std::vector<uint64_t> order(hashes.begin(), hashes.end());
 	const Coverage            coverage {.code = code, .programs = programs, .records = records,
-	                                    .use_records = use_records, .list = list};
+	                                    .functions = function_spans, .use_records = use_records, .list = list};
 	std::atomic<size_t>       next {0};
 	std::vector<Tally>        tallies(std::max(threads, 1u));
 	std::vector<std::thread>  workers;
@@ -547,4 +571,83 @@ int RunPrepareCoverage(int argc, char** argv) {
 	std::printf("unused: %zu prepared modules match no recorded recipe (%zu from recorded recipes, %zu synthesized)\n",
 	            total.unused, total.unused_recorded, total.unused - total.unused_recorded);
 	return 0;
+}
+
+bool SelfTestPrepareCoverage() {
+	IR::ConfigureRecompiler();
+	constexpr uint64_t           Hash = 0x0123456789abcdefull;
+	const std::vector<uint32_t>  caller {0xbe8c210cu, 0xbf810000u};
+	const std::vector<uint32_t>  leaf_a {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                     0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbe80200cu};
+	const std::vector<uint32_t>  leaf_b {0x7e000281u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                     0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbe80200cu};
+	const State                  state {64u, 1u, 1u, 786432u, 160u, 0u, 0u};
+	const CodeStore              code {{Hash, caller}};
+	Programs                     programs;
+	programs.states[Hash] = {state};
+	programs.rows         = 1;
+
+	const auto make_record = [&](const std::vector<uint32_t>& fn) {
+		IR::ResourceSpecialization spec;
+		spec.buffers.resize(1u);
+		spec.images.resize(1u);
+		spec.images[0].dimension     = Recompiler::Decoder::ImageDimension::Dim2D;
+		spec.images[0].numeric_class = Prospero::TextureNumericClass::Float;
+		return ManifestModule {
+		    .stage           = ShaderType::Compute,
+		    .code_hash       = Hash,
+		    .user_data_count = 16u,
+		    .input           = ComputeHeaderInput(HeaderOf(state)),
+		    .specialization  = std::move(spec),
+		    .function_code   = fn,
+		};
+	};
+
+	const std::unordered_map<uint64_t, std::vector<ManifestModule>> records {
+	    {Hash, {make_record(leaf_a), make_record(leaf_b)}},
+	};
+
+	Tally t1;
+	Coverage {.code = code, .programs = programs, .records = records, .functions = {}, .use_records = false, .list = false}
+	    .Run(Hash, t1);
+	if (t1.records != 2 || t1.hits != 0 || t1.misses["prepare-refused:calls:user-data-target"] != 2) {
+		std::fprintf(stderr, "SelfTestPrepareCoverage check 1 failed: records=%zu hits=%zu refused=%zu\n", t1.records,
+		             t1.hits, t1.misses["prepare-refused:calls:user-data-target"]);
+		return false;
+	}
+
+	const std::array<std::span<const uint32_t>, 1> only_a {leaf_a};
+	Tally t2;
+	Coverage {.code = code, .programs = programs, .records = records, .functions = only_a, .use_records = false, .list = false}
+	    .Run(Hash, t2);
+	if (t2.records != 2 || t2.hits != 1 || t2.hits_recorded != 0 || t2.dry_run_changed != 0 ||
+	    t2.dry_run_refused != 0 || t2.misses["calls:function-code"] != 1) {
+		std::fprintf(stderr, "SelfTestPrepareCoverage check 2 failed: hits=%zu recorded=%zu changed=%zu refused=%zu miss=%zu\n",
+		             t2.hits, t2.hits_recorded, t2.dry_run_changed, t2.dry_run_refused,
+		             t2.misses["calls:function-code"]);
+		return false;
+	}
+
+	const std::array<std::span<const uint32_t>, 2> both {leaf_a, leaf_b};
+	Tally t3;
+	Coverage {.code = code, .programs = programs, .records = records, .functions = both, .use_records = false, .list = false}
+	    .Run(Hash, t3);
+	if (t3.records != 2 || t3.hits != 2 || t3.hits_recorded != 0 || t3.modules != 2 || t3.dry_run_changed != 0 ||
+	    t3.dry_run_refused != 0 || !t3.misses.empty()) {
+		std::fprintf(stderr, "SelfTestPrepareCoverage check 3 failed: hits=%zu modules=%zu changed=%zu misses=%zu\n",
+		             t3.hits, t3.modules, t3.dry_run_changed, t3.misses.size());
+		return false;
+	}
+
+	Tally t4;
+	Coverage {.code = code, .programs = programs, .records = records, .functions = only_a, .use_records = true, .list = false}
+	    .Run(Hash, t4);
+	if (t4.records != 2 || t4.hits != 1 || t4.hits_recorded != 1 || t4.hits_runtime_buffers != 0 ||
+	    t4.misses["calls:function-code"] != 1) {
+		std::fprintf(stderr, "SelfTestPrepareCoverage check 4 failed: hits=%zu recorded=%zu rb=%zu miss=%zu\n",
+		             t4.hits, t4.hits_recorded, t4.hits_runtime_buffers, t4.misses["calls:function-code"]);
+		return false;
+	}
+
+	return true;
 }

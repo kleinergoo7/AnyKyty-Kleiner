@@ -1608,12 +1608,7 @@ std::optional<ShaderRecompiler::ShaderSource> PrepareManifestShader(
 static void NormalizeManifestRecipe(const ManifestModule& record, const ShaderRecompiler::IR::ResourcePlan& plan,
                                     ShaderRecompiler::IR::ResourceSpecialization& specialization) {
 	if (record.stage != ShaderType::Compute || record.generic_graphics) return;
-	if (record.function_code.empty())
-		ShaderRecompiler::IR::NormalizeComputeRecipe(plan, specialization);
-	else {
-		ShaderRecompiler::IR::ReadComputeMipCountsAtRunTime(plan, specialization);
-		ShaderRecompiler::IR::ReadComputeBufferAddressesAtRunTime(plan, specialization);
-	}
+	ShaderRecompiler::IR::NormalizeComputeRecipe(plan, specialization);
 	ShaderRecompiler::IR::PadComputeSelections(plan, specialization);
 }
 
