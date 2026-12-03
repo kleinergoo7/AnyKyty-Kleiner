@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 
 #include "common/frameProfile.h"
+#include "graphics/host_gpu/renderer/barrierCensus.h"
 #include "graphics/host_gpu/renderer/frameGpuTimer.h"
 
 #include <algorithm>
@@ -95,6 +96,10 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
 	KYTY_FRAME_STAGE(Barriers);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
 	++t_recorded_barriers;
+	if (BarrierCensus::Enabled()) {
+		BarrierCensus::Note(m_stream, m_stream != nullptr ? m_stream->CommandCount() : 0, src_stages, dst_stages,
+		                    memory_count, memory, buffer_count, buffers, image_count, images);
+	}
 	if (m_stream == nullptr) {
 		m_direct.pipelineBarrier(src_stages, dst_stages, dependency, memory_count, memory,
 		                         buffer_count, buffers, image_count, images);
@@ -120,6 +125,9 @@ void CommandRecorder::pipelineBarrier2(const vk::DependencyInfo& dependency) con
 	KYTY_FRAME_STAGE(Barriers);
 	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
 	++t_recorded_barriers;
+	if (BarrierCensus::Enabled()) {
+		BarrierCensus::Note(m_stream, m_stream != nullptr ? m_stream->CommandCount() : 0, dependency);
+	}
 	if (m_stream == nullptr) {
 		m_direct.pipelineBarrier2(dependency);
 		return;
