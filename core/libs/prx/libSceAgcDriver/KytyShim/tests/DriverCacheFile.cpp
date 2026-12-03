@@ -403,7 +403,8 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 	Require(DeviceSignature(second.graphics.GetPhysicalDeviceProperties()) == signature,
 	        "the second device has another signature");
 	const Synthetics synthetics(device);
-	const bool       lookup_enabled = second.graphics.pipeline_cache_lookup_enabled;
+	const bool       cpu_driver     = second.graphics.GetPhysicalDeviceProperties().deviceType == vk::PhysicalDeviceType::eCpu;
+	const bool       lookup_enabled = second.graphics.pipeline_cache_lookup_enabled && !cpu_driver;
 	uint32_t         control        = 0;
 	if (lookup_enabled) {
 		auto empty = CreateCache(device, {});
@@ -430,8 +431,9 @@ std::optional<int> GpuRoundTrip(const fs::path& dir) {
 	             again.size(), Same(data, again) ? "identical" : "different bytes");
 	Check(again.size() == data.size, "the reloaded cache re-serializes to the saved size");
 	if (!lookup_enabled) {
-		std::fprintf(stderr, "%s: cache lookup check unavailable because pipelineCreationCacheControl is unsupported\n",
-		             Name);
+		std::fprintf(stderr, "%s: cache lookup check unavailable because %s\n", Name,
+		             cpu_driver ? "software Vulkan driver does not persist pipelines across VkPipelineCache"
+		                        : "pipelineCreationCacheControl is unsupported");
 	} else {
 		const bool isolated = second.graphics.pipeline_binary_internal_cache_disabled;
 		std::fprintf(stderr,

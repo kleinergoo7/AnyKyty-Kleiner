@@ -3924,6 +3924,11 @@ int main(int argc, char** argv) {
 	} else if (test == "cube-array") {
 		CubeArrayCoordinates(*gpu);
 	} else if (test == "ported-opcodes") {
+		if (ComputeSubgroup32(*gpu, HostSubgroup) == Subgroup32::Unavailable) {
+			std::printf("%s: ported opcodes: skipped, %s has no 32-lane compute subgroup\n", Name, gpu->name.c_str());
+			CloseGpu(*gpu);
+			return SkippedExit;
+		}
 		PortedOpcodeValues(*gpu);
 	} else if (test == "narrow-image-atomic") {
 		NarrowImageAtomic(*gpu);
