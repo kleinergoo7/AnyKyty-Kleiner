@@ -1103,6 +1103,16 @@ void LibraryLayoutKeysFollowTheirOwnStage() {
             "two vertex stages with other bindings share a pre-rasterization library layout");
     Require(key(&vertex_a, &pixel_a, Part::PreRasterization) != key(&vertex_a, &pixel_a, Part::FragmentShader),
             "the two library parts share a layout key");
+    auto vertex_rq              = vertex_a;
+    vertex_rq.info.info.ray_query = true;
+    auto pixel_rq               = pixel_a;
+    pixel_rq.info.info.ray_query = true;
+    Require(key(&vertex_rq, &pixel_a, Part::PreRasterization) != key(&vertex_a, &pixel_a, Part::PreRasterization) &&
+                key(&vertex_rq, &pixel_a, Part::FragmentShader) == key(&vertex_a, &pixel_a, Part::FragmentShader),
+            "a ray-query vertex stage did not isolate its pre-rasterization library layout key");
+    Require(key(&vertex_a, &pixel_rq, Part::FragmentShader) != key(&vertex_a, &pixel_a, Part::FragmentShader) &&
+                key(&vertex_a, &pixel_rq, Part::PreRasterization) == key(&vertex_a, &pixel_a, Part::PreRasterization),
+            "a ray-query pixel stage did not isolate its fragment library layout key");
 }
 
 }

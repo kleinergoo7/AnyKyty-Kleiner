@@ -218,13 +218,15 @@ void AppendBindings(std::string& key, std::span<const vk::DescriptorSetLayoutBin
 
 void CollectLayoutBindings(const std::array<const ShaderModule*, 4>& stages, bool native,
                            std::vector<vk::DescriptorSetLayoutBinding>& pre_rasterization,
-                           std::vector<vk::DescriptorSetLayoutBinding>& fragment, bool& image_heap) {
+                           std::vector<vk::DescriptorSetLayoutBinding>& fragment, bool& image_heap,
+                           bool& pre_ray_query, bool& fragment_ray_query) {
 	for (size_t index = 0; index < stages.size(); index++) {
 		const auto* stage = stages[index];
 		if (stage == nullptr) continue;
 		const auto flag = NativeShaderStage(stage->info.stage);
 		AddGraphicsLayoutBindings(index == 3 ? fragment : pre_rasterization, stage->info, flag, native);
 		image_heap |= stage->info.info.uses_image_heap;
+		(index == 3 ? fragment_ray_query : pre_ray_query) |= stage->info.info.ray_query;
 	}
 }
 
@@ -233,11 +235,14 @@ void CollectLayoutBindings(const std::array<const ShaderModule*, 4>& stages, boo
 std::string GraphicsLayoutKey(const std::array<const ShaderModule*, 4>& stages, bool native) {
 	std::vector<vk::DescriptorSetLayoutBinding> pre_rasterization;
 	std::vector<vk::DescriptorSetLayoutBinding> fragment;
-	bool                                        image_heap = false;
-	CollectLayoutBindings(stages, native, pre_rasterization, fragment, image_heap);
+	bool                                        image_heap         = false;
+	bool                                        pre_ray_query      = false;
+	bool                                        fragment_ray_query = false;
+	CollectLayoutBindings(stages, native, pre_rasterization, fragment, image_heap, pre_ray_query, fragment_ray_query);
 	std::string key;
 	key.push_back(native ? '\1' : '\0');
 	key.push_back(image_heap ? '\1' : '\0');
+	key.push_back((pre_ray_query || fragment_ray_query) ? '\1' : '\0');
 	AppendBindings(key, pre_rasterization);
 	AppendBindings(key, fragment);
 	return key;
@@ -247,11 +252,14 @@ std::string GraphicsLibraryLayoutKey(const std::array<const ShaderModule*, 4>& s
                                      PipelineLibraryPart part) {
 	std::vector<vk::DescriptorSetLayoutBinding> pre_rasterization;
 	std::vector<vk::DescriptorSetLayoutBinding> fragment;
-	bool                                        image_heap = false;
-	CollectLayoutBindings(stages, native, pre_rasterization, fragment, image_heap);
+	bool                                        image_heap         = false;
+	bool                                        pre_ray_query      = false;
+	bool                                        fragment_ray_query = false;
+	CollectLayoutBindings(stages, native, pre_rasterization, fragment, image_heap, pre_ray_query, fragment_ray_query);
 	std::string key;
 	key.push_back(native ? '\1' : '\0');
 	key.push_back(static_cast<char>(part));
+	key.push_back((part == PipelineLibraryPart::FragmentShader ? fragment_ray_query : pre_ray_query) ? '\1' : '\0');
 	AppendBindings(key, part == PipelineLibraryPart::FragmentShader ? fragment : pre_rasterization);
 	return key;
 }

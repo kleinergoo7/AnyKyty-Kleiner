@@ -1,9 +1,9 @@
 #include "graphics/host_gpu/renderer/frameGpuTimer.h"
 
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <map>
 #include <utility>
@@ -15,20 +15,13 @@ namespace {
 
 std::atomic<FrameGpuTimer*> g_active {nullptr};
 
-constexpr uint64_t OrphanNs = 30'000'000'000u;
-
-uint64_t NowNs() {
-	return static_cast<uint64_t>(
-	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-}
-
 void SetGpuOps(bool on) {
 	Common::FrameProfile::Detail::g_gpu_ops.store(on, std::memory_order_release);
 }
 
 }
 
-std::unique_ptr<FrameGpuTimer> FrameGpuTimer::Create(GraphicContext& graphics) {
+std::unique_ptr<FrameGpuTimer> FrameGpuTimer::Create(GraphicContext& graphics, MasterSemaphore& master) {
 	if (!graphics.occlusion_queries_enabled) {
 		std::fprintf(stderr, "[kyty-frame-profile] GPU time off: the device has no host query reset\n");
 		return nullptr;
@@ -44,7 +37,7 @@ std::unique_ptr<FrameGpuTimer> FrameGpuTimer::Create(GraphicContext& graphics) {
 	}
 	const uint64_t mask      = bits >= 64 ? UINT64_MAX : (uint64_t {1} << bits) - 1;
 	const double   period_ms = static_cast<double>(graphics.physical_device_properties.limits.timestampPeriod) / 1e6;
-	auto           timer     = std::unique_ptr<FrameGpuTimer>(new FrameGpuTimer(graphics.device, mask, period_ms));
+	auto           timer     = std::unique_ptr<FrameGpuTimer>(new FrameGpuTimer(graphics.device, master, mask, period_ms));
 	g_active.store(timer.get(), std::memory_order_release);
 	return timer;
 }
@@ -54,8 +47,8 @@ void FrameGpuTimer::StampActive(const CommandRecorder& command, GpuOp op) {
 	if (timer != nullptr) timer->Stamp(command, op);
 }
 
-FrameGpuTimer::FrameGpuTimer(vk::Device device, uint64_t mask, double period_ms)
-    : m_device(device), m_mask(mask), m_period_ms(period_ms) {}
+FrameGpuTimer::FrameGpuTimer(vk::Device device, MasterSemaphore& master, uint64_t mask, double period_ms)
+    : m_device(device), m_master(master), m_mask(mask), m_period_ms(period_ms) {}
 
 FrameGpuTimer::~FrameGpuTimer() {
 	FrameGpuTimer* self = this;
@@ -95,13 +88,13 @@ bool FrameGpuTimer::Write(const CommandRecorder& command, GpuOp op, uint64_t sha
 		}
 		const auto block = m_free_blocks.back();
 		m_free_blocks.pop_back();
-		m_device.resetQueryPool(m_pools[block / BlocksPerPool], (block % BlocksPerPool) * BlockQueries, BlockQueries);
 		record.blocks.push_back(block);
 	}
 	const auto block = record.blocks[record.count / BlockQueries];
 	const auto pool  = m_pools[block / BlocksPerPool];
 	const auto query = (block % BlocksPerPool) * BlockQueries + record.count % BlockQueries;
 	record.metas.push_back({shader, static_cast<uint32_t>(record.notes.size()), op});
+	record.last_tick = m_master.CurrentTick();
 	record.count++;
 	command.Custom([pool, query](vk::CommandBuffer buffer) {
 		buffer.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, pool, query);
@@ -131,6 +124,7 @@ void FrameGpuTimer::OnBegin(const CommandRecorder& command) {
 			record.blocks.clear();
 			record.metas.clear();
 			record.notes.clear();
+			record.last_tick = 0;
 			record.count    = 0;
 			record.lost     = 0;
 			record.full     = false;
@@ -163,7 +157,6 @@ void FrameGpuTimer::Close() {
 	m_identity.store(nullptr, std::memory_order_relaxed);
 	record.state.store(Closed, std::memory_order_release);
 	if (record.abandon.load(std::memory_order_acquire)) {
-		record.abandoned_ns.store(NowNs(), std::memory_order_relaxed);
 		uint32_t expected = Closed;
 		record.state.compare_exchange_strong(expected, Abandoned, std::memory_order_acq_rel);
 	}
@@ -186,13 +179,18 @@ int32_t FrameGpuTimer::OnFlip(uint64_t ending_frame, uint32_t every) {
 void FrameGpuTimer::Abandon(int32_t slot) {
 	if (slot < 0 || static_cast<uint32_t>(slot) >= Records) return;
 	auto& record = m_records[static_cast<uint32_t>(slot)];
-	record.abandoned_ns.store(NowNs(), std::memory_order_relaxed);
 	record.abandon.store(true, std::memory_order_release);
 	uint32_t expected = Closed;
 	record.state.compare_exchange_strong(expected, Abandoned, std::memory_order_acq_rel);
 }
 
-bool FrameGpuTimer::Fetch(Record& record, bool require_all) {
+bool FrameGpuTimer::HasCompleted(const Record& record) {
+	if (m_master.IsFree(record.last_tick)) return true;
+	m_master.Refresh();
+	return m_master.IsFree(record.last_tick);
+}
+
+bool FrameGpuTimer::Fetch(Record& record) {
 	m_results.assign(size_t {record.count} * 2u, 0);
 	std::scoped_lock lock(m_mutex);
 	for (uint32_t index = 0; index < record.blocks.size(); ++index) {
@@ -204,7 +202,7 @@ bool FrameGpuTimer::Fetch(Record& record, bool require_all) {
 		const auto result = m_device.getQueryPoolResults(
 		    m_pools[block / BlocksPerPool], (block % BlocksPerPool) * BlockQueries, count, sizeof(uint64_t) * 2u * count, out,
 		    sizeof(uint64_t) * 2u, vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
-		if (result != vk::Result::eSuccess && result != vk::Result::eNotReady) return !require_all;
+		if (result != vk::Result::eSuccess && result != vk::Result::eNotReady) return false;
 		for (uint32_t query = 0; query < count; ++query) {
 			if (out[query * 2u + 1u] == 0) return false;
 		}
@@ -215,17 +213,19 @@ bool FrameGpuTimer::Fetch(Record& record, bool require_all) {
 void FrameGpuTimer::Release(Record& record) {
 	{
 		std::scoped_lock lock(m_mutex);
-		for (const auto block: record.blocks) m_free_blocks.push_back(block);
+		for (const auto block: record.blocks) {
+			m_device.resetQueryPool(m_pools[block / BlocksPerPool], (block % BlocksPerPool) * BlockQueries, BlockQueries);
+			m_free_blocks.push_back(block);
+		}
 	}
 	record.blocks.clear();
 	record.state.store(Free, std::memory_order_release);
 }
 
 void FrameGpuTimer::Collect() {
-	const auto now = NowNs();
 	for (auto& record: m_records) {
 		if (record.state.load(std::memory_order_acquire) != Abandoned) continue;
-		if (Fetch(record, false) || now - record.abandoned_ns.load(std::memory_order_relaxed) > OrphanNs) Release(record);
+		if (HasCompleted(record)) Release(record);
 	}
 }
 
@@ -239,7 +239,7 @@ FrameGpuTimer::Result FrameGpuTimer::Read(int32_t slot, Common::FrameProfile::Gp
 		Release(record);
 		return Result::Lost;
 	}
-	if (!Fetch(record, true)) return Result::Pending;
+	if (!HasCompleted(record) || !Fetch(record)) return Result::Pending;
 	std::array<double, Common::FrameProfile::GpuOpCount> by {};
 	std::vector<std::pair<uint64_t, uint64_t>>             intervals;
 	std::map<std::pair<uint8_t, uint64_t>, std::pair<double, uint32_t>> tops;

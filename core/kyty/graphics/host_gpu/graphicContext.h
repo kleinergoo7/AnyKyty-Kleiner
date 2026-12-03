@@ -120,6 +120,7 @@ struct GraphicContext {
 	bool                               image_heap_descriptor_indexing        = false;
 	vk::DescriptorSetLayout            runtime_table_layout                  = nullptr;
 	vk::DescriptorSetLayout            empty_set_layout                      = nullptr;
+	vk::DescriptorSetLayout            ray_query_layout                      = nullptr;
 	uint32_t                           runtime_table_limit                   = 0;
 	bool                               runtime_descriptor_arrays             = false;
 	mutable Common::Mutex              queue_mutex;

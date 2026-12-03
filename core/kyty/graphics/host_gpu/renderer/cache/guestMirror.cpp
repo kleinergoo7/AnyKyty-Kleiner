@@ -41,8 +41,11 @@ constexpr size_t ResidencyTraceMaxBytes = 16u << 20u;
 constexpr size_t ResidencyTraceMaxBinderEvents = 2'048;
 constexpr size_t ResidencyTraceMaxBinderRanges = 512;
 
-std::atomic<VkBuffer> g_mirror_buffer {VK_NULL_HANDLE};
-PFN_vkCmdUpdateBuffer g_update_buffer = nullptr;
+std::atomic<VkBuffer> g_single_mirror {VK_NULL_HANDLE};
+std::atomic<bool> g_has_split_mirror {false};
+Common::AnnotatedMutex g_mirror_mutex;
+std::vector<vk::Buffer> g_split_buffers KYTY_GUARDED_BY(g_mirror_mutex);
+std::atomic<PFN_vkCmdUpdateBuffer> g_update_buffer {nullptr};
 
 bool WaitForDedicatedSparseBindsOnHost(const GraphicContext& graphics) {
 #if defined(_WIN32) && defined(ANYPS5_KYTY)
@@ -57,15 +60,25 @@ bool WaitForDedicatedSparseBindsOnHost(const GraphicContext& graphics) {
 #endif
 }
 
+bool IsMirrorBuffer(VkBuffer buffer) {
+	if (buffer == g_single_mirror.load(std::memory_order_relaxed)) return true;
+	if (g_has_split_mirror.load(std::memory_order_acquire)) {
+		const Common::ScopedLock lock(g_mirror_mutex);
+		return std::ranges::find(g_split_buffers, vk::Buffer(buffer)) != g_split_buffers.end();
+	}
+	return false;
+}
+
 void VKAPI_CALL UpdateOutsideMirror(VkCommandBuffer command, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
                                     const void* data) {
-	if (buffer == g_mirror_buffer.load(std::memory_order_relaxed)) {
+	if (IsMirrorBuffer(buffer)) {
 		EXIT("[kyty-mirror] vkCmdUpdateBuffer into the mirror at 0x%" PRIx64 " (%" PRIu64
 		     " bytes): write through a stream buffer and vkCmdCopyBuffer\n",
 		     static_cast<uint64_t>(offset), static_cast<uint64_t>(size));
 	}
-	EXIT_IF(g_update_buffer == nullptr);
-	g_update_buffer(command, buffer, offset, size, data);
+	const auto update = g_update_buffer.load(std::memory_order_acquire);
+	EXIT_IF(update == nullptr);
+	update(command, buffer, offset, size, data);
 }
 
 uint64_t Now() {
@@ -173,7 +186,8 @@ uint32_t PickMemoryType(const vk::PhysicalDeviceMemoryProperties& memory, uint32
 
 enum class Outcome { Bound, Lost, Failed, Stuck };
 
-Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, std::string& detail) {
+Outcome ProbeOnce(const GraphicContext& graphics, uint64_t logical, uint64_t bank_size, uint64_t buffer_limit,
+                  std::string& detail) {
 	const float                     priority = 1.0f;
 	const vk::DeviceQueueCreateInfo queue_info {
 	    .queueFamilyIndex = graphics.sparse_family, .queueCount = 1, .pQueuePriorities = &priority};
@@ -196,7 +210,9 @@ Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, std::string& de
 	    static_cast<VkDevice>(device));
 	const auto&  d       = *dispatch;
 	vk::Queue    queue   = device.getQueue(graphics.sparse_family, 0, d);
-	vk::Buffer   buffer  = nullptr;
+	std::vector<vk::SparseMemoryBind> binds;
+	std::vector<vk::SparseBufferMemoryBindInfo> buffers;
+	vk::Buffer room = nullptr;
 	vk::DeviceMemory memory = nullptr;
 	vk::Fence    fence   = nullptr;
 	Outcome      outcome = Outcome::Failed;
@@ -204,51 +220,81 @@ Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, std::string& de
 	const auto   cleanup = [&](bool device_usable) {
 		if (!device_usable) return;
 		if (fence) device.destroyFence(fence, nullptr, d);
-		if (buffer) device.destroyBuffer(buffer, nullptr, d);
+		if (room) device.destroyBuffer(room, nullptr, d);
+		for (const auto& buffer: buffers) device.destroyBuffer(buffer.buffer, nullptr, d);
 		if (memory) {
 			device.freeMemory(memory, nullptr, d);
 			charge.Release();
 		}
 		device.destroy(nullptr, d);
 	};
-	const vk::BufferCreateInfo buffer_info {.flags = BufferFlags, .size = size, .usage = BufferUsage};
-	if (const auto made = device.createBuffer(&buffer_info, nullptr, &buffer, d); made != vk::Result::eSuccess) {
-		detail = fmt::format("buffer refused ({})", vk::to_string(made));
-		buffer = nullptr;
+	uint32_t types = UINT32_MAX;
+	uint64_t block_size = 0;
+	uint64_t first_address = 0;
+	for (uint64_t offset = 0; offset < logical;) {
+		const auto size = std::min(bank_size, logical - offset);
+		const vk::BufferCreateInfo info {.flags = BufferFlags, .size = size, .usage = BufferUsage};
+		vk::Buffer buffer;
+		if (const auto made = device.createBuffer(&info, nullptr, &buffer, d); made != vk::Result::eSuccess) {
+			detail = fmt::format("buffer {} of {} refused ({})", buffers.size(), Gib(size), vk::to_string(made));
+			cleanup(true);
+			return Outcome::Failed;
+		}
+		buffers.push_back({.buffer = buffer, .bindCount = 1});
+		vk::MemoryRequirements requirements {};
+		device.getBufferMemoryRequirements(buffer, &requirements, d);
+		const vk::BufferDeviceAddressInfo address_info {.buffer = buffer};
+		const auto address = device.getBufferAddress(&address_info, d);
+		if (!std::has_single_bit(requirements.alignment) || requirements.alignment > GuestMirror::WindowSize ||
+		    size % requirements.alignment != 0 || address == 0) {
+			detail = fmt::format("buffer {} has unsupported page size {} or no device address", buffers.size() - 1,
+			                     requirements.alignment);
+			cleanup(true);
+			return Outcome::Failed;
+		}
+		if (buffers.size() == 1) first_address = address;
+		types &= requirements.memoryTypeBits;
+		block_size = std::max(block_size, requirements.alignment);
+		binds.push_back({.resourceOffset = size - requirements.alignment, .size = requirements.alignment});
+		offset += size;
+	}
+	const auto where = buffers.size() == 1 ? fmt::format("at 0x{:x}, end 0x{:x}", first_address, first_address + logical)
+	                                       : fmt::format("{} storage buffers", buffers.size());
+	const auto type = PickMemoryType(graphics.physical_device_memory_properties, types);
+	if (type == UINT32_MAX || binds.size() > UINT32_MAX || binds.size() > UINT64_MAX / block_size) {
+		detail = fmt::format("{}: no common memory type or unsupported page count", where);
 		cleanup(true);
 		return Outcome::Failed;
 	}
-	vk::MemoryRequirements requirements {};
-	device.getBufferMemoryRequirements(buffer, &requirements, d);
-	const vk::BufferDeviceAddressInfo address_info {.buffer = buffer};
-	const uint64_t                    address = device.getBufferAddress(&address_info, d);
-	const auto                        where   = fmt::format("at 0x{:x}, end 0x{:x}", address, address + size);
-	const auto type = PickMemoryType(graphics.physical_device_memory_properties, requirements.memoryTypeBits);
 	const vk::MemoryAllocateFlagsInfo allocate_flags {.flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
 	const vk::MemoryAllocateInfo      allocate {
-	         .pNext = &allocate_flags, .allocationSize = requirements.alignment, .memoryTypeIndex = type};
+	         .pNext = &allocate_flags, .allocationSize = block_size * binds.size(), .memoryTypeIndex = type};
 	const vk::FenceCreateInfo    fence_info {};
-	if (type != UINT32_MAX && device.allocateMemory(&allocate, nullptr, &memory, d) == vk::Result::eSuccess) {
+	if (device.allocateMemory(&allocate, nullptr, &memory, d) == vk::Result::eSuccess) {
 		charge.Add(MemoryTelemetry::Kind::Other, graphics.IsLocalMemoryType(type), allocate.allocationSize);
 	}
 	if (!charge.bytes || device.createFence(&fence_info, nullptr, &fence, d) != vk::Result::eSuccess) {
-		detail = "no memory for one page";
+		detail = "no memory for the probe pages or fence";
 		cleanup(true);
 		return Outcome::Failed;
 	}
-	vk::SparseMemoryBind bind {.resourceOffset = size - requirements.alignment,
-	                           .size           = requirements.alignment,
-	                           .memory         = memory,
-	                           .memoryOffset   = 0};
-	const vk::SparseBufferMemoryBindInfo buffer_bind {.buffer = buffer, .bindCount = 1, .pBinds = &bind};
-	const vk::BindSparseInfo             bind_info {.bufferBindCount = 1, .pBufferBinds = &buffer_bind};
+	for (size_t i = 0; i < binds.size(); ++i) {
+		binds[i].memory = memory;
+		binds[i].memoryOffset = i * block_size;
+		buffers[i].pBinds = &binds[i];
+	}
+	const vk::BindSparseInfo bind_info {.bufferBindCount = static_cast<uint32_t>(buffers.size()),
+	                                    .pBufferBinds = buffers.data()};
 	auto result = queue.bindSparse(1, &bind_info, fence, d);
 	if (result == vk::Result::eSuccess) {
 		result = device.waitForFences(1, &fence, VK_TRUE, ProbeWaitNs, d);
 	}
 	if (result == vk::Result::eSuccess) {
 		(void)device.resetFences(1, &fence, d);
-		bind.memory = nullptr;
+		for (auto& bind: binds) {
+			bind.memory = nullptr;
+			bind.memoryOffset = 0;
+		}
 		result      = queue.bindSparse(1, &bind_info, fence, d);
 		if (result == vk::Result::eSuccess) {
 			result = device.waitForFences(1, &fence, VK_TRUE, ProbeWaitNs, d);
@@ -256,15 +302,22 @@ Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, std::string& de
 	}
 	const uint64_t space = graphics.physical_device_properties.limits.sparseAddressSpaceSize;
 	const uint64_t room_size =
-	    std::min(GuestMirror::Headroom, space > size ? space - size : 0) & ~(requirements.alignment - 1);
-	vk::Buffer room = nullptr;
-	if (result == vk::Result::eSuccess && room_size >= requirements.alignment) {
+	    std::min({GuestMirror::Headroom, buffer_limit, space > logical ? space - logical : 0}) & ~(block_size - 1);
+	if (result == vk::Result::eSuccess && room_size >= block_size) {
 		(void)device.resetFences(1, &fence, d);
 		const vk::BufferCreateInfo room_info {.flags = BufferFlags, .size = room_size, .usage = BufferUsage};
 		if (device.createBuffer(&room_info, nullptr, &room, d) != vk::Result::eSuccess) {
 			room = nullptr;
 			cleanup(true);
 			detail = fmt::format("{}: bound, but no room for {} of other memory beside it", where, Gib(room_size));
+			return Outcome::Failed;
+		}
+		vk::MemoryRequirements requirements {};
+		device.getBufferMemoryRequirements(room, &requirements, d);
+		if (requirements.alignment == 0 || requirements.alignment > block_size ||
+		    room_size % requirements.alignment != 0 || (requirements.memoryTypeBits & (1u << type)) == 0) {
+			detail = fmt::format("{}: no compatible sparse headroom buffer of {}", where, Gib(room_size));
+			cleanup(true);
 			return Outcome::Failed;
 		}
 		const vk::SparseMemoryBind room_bind {.resourceOffset = room_size - requirements.alignment,
@@ -277,7 +330,6 @@ Outcome ProbeOnce(const GraphicContext& graphics, uint64_t size, std::string& de
 		if (result == vk::Result::eSuccess) {
 			result = device.waitForFences(1, &fence, VK_TRUE, ProbeWaitNs, d);
 		}
-		if (result != vk::Result::eTimeout) device.destroyBuffer(room, nullptr, d);
 	}
 	switch (result) {
 		case vk::Result::eSuccess:
@@ -313,23 +365,40 @@ std::string GuestMirror::Unsupported(const GraphicContext& graphics) {
 	return {};
 }
 
-GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes) {
+GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes,
+                                            uint64_t storage_limit) {
 	ProbeResult result;
 	result.refusal = Unsupported(graphics);
 	if (!result.refusal.empty()) return result;
-	const auto     start = Now();
-	const uint64_t space = graphics.physical_device_properties.limits.sparseAddressSpaceSize;
-	for (const auto size: sizes) {
-		if (size == 0 || size > space) {
+	uint64_t buffer_limit = UINT64_MAX;
+	if (storage_limit != 0) {
+		vk::PhysicalDeviceVulkan13Properties properties13 {};
+		vk::PhysicalDeviceProperties2        properties {.pNext = &properties13};
+		graphics.physical_device.getProperties2(&properties);
+		if (properties13.maxBufferSize != 0) buffer_limit = properties13.maxBufferSize;
+	}
+	const uint64_t mirror_limit = storage_limit == 0 ? UINT64_MAX : std::min(buffer_limit, storage_limit) & ~(WindowSize - 1);
+	const auto     start          = Now();
+	const uint64_t space          = graphics.physical_device_properties.limits.sparseAddressSpaceSize;
+	uint64_t       previous_size  = 0;
+	for (size_t i = 0; i < sizes.size(); ++i) {
+		const auto requested = sizes[i];
+		if (requested == 0 || requested > space) {
 			result.trials += fmt::format("{}{}: above the {} of sparse address space", result.trials.empty() ? "" : ", ",
-			                             Gib(size), Gib(space));
+			                             Gib(requested), Gib(space));
 			continue;
 		}
+		const auto logical = storage_limit == 0 ? requested : requested & ~(WindowSize - 1);
+		const auto size = std::min(logical, mirror_limit);
+		if (size == 0 || (storage_limit != 0 && logical == previous_size)) continue;
+		previous_size = logical;
 		std::string detail;
-		const auto  outcome = ProbeOnce(graphics, size, detail);
-		result.trials += fmt::format("{}{}: {}", result.trials.empty() ? "" : ", ", Gib(size), detail);
+		const auto outcome = ProbeOnce(graphics, logical, size, buffer_limit, detail);
+		result.trials += fmt::format("{}{}: {}", result.trials.empty() ? "" : ", ", Gib(logical), detail);
 		if (outcome == Outcome::Bound) {
-			result.size = size;
+			result.size         = logical;
+			result.storage_size = size;
+			result.candidate_index = i;
 			break;
 		}
 		if (outcome == Outcome::Stuck) break;
@@ -341,17 +410,22 @@ GuestMirror::ProbeResult GuestMirror::Probe(const GraphicContext& graphics, std:
 	return result;
 }
 
-GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes, uint64_t base, uint64_t guest_span)
+GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes, uint64_t base, uint64_t guest_span,
+                         uint64_t storage_limit)
     : m_graphics(graphics), m_base(base) {
-	const auto probe = Probe(graphics, sizes);
-	if (probe.size == 0) {
-		m_description = fmt::format("no mirror: {}", probe.refusal);
-		return;
-	}
-	m_size = probe.size;
-	if (!CreateBuffer()) {
+	ProbeResult probe;
+	for (;;) {
+		probe = Probe(graphics, sizes, storage_limit);
+		if (probe.size == 0) {
+			m_description = fmt::format("no mirror: {}", probe.refusal);
+			return;
+		}
+		m_size         = probe.size;
+		m_storage_size = probe.storage_size;
+		if (CreateBuffers()) break;
 		m_size = 0;
-		return;
+		sizes = sizes.subspan(probe.candidate_index + 1);
+		if (storage_limit == 0 || sizes.empty()) return;
 	}
 	m_guest_span = guest_span != 0 ? guest_span : m_size;
 	if (guest_span != 0) m_windows.emplace(guest_span, m_size);
@@ -366,23 +440,34 @@ GuestMirror::GuestMirror(GraphicContext& graphics, std::span<const uint64_t> siz
 	vk::PhysicalDeviceVulkan13Properties properties13 {};
 	vk::PhysicalDeviceProperties2        properties {.pNext = &properties13};
 	graphics.physical_device.getProperties2(&properties);
+	const auto storage_description =
+	    m_storage.size() == 1 ? fmt::format("device address 0x{:x} to 0x{:x}", Storage(0).address, Storage(0).address + m_size)
+	                          : fmt::format("{} storage buffers", m_storage.size());
 	m_description = fmt::format(
-	    "sparse mirror of {} at guest address 0x{:x}, device address 0x{:x} to 0x{:x} (probe {:.1f} ms: {}), blocks of {} KiB, "
+	    "sparse mirror of {} at guest address 0x{:x}, {} (probe {:.1f} ms: {}), blocks of {} KiB, "
 	    "{} queue of family {}, memory types 0x{:x}, every usage of the cache's buffers, shared with the readback family{}",
-	    Gib(m_size), m_base, m_device_address, m_device_address + m_size, probe.ms, probe.trials, BlockSize() >> 10u,
+	    Gib(m_size), m_base, storage_description, probe.ms, probe.trials, BlockSize() >> 10u,
 	    m_shared_queue ? "the work" : fmt::format("its own (index {})", graphics.sparse_queue_index),
 	    graphics.sparse_family, m_memory_types,
-	    m_size > properties13.maxBufferSize ? fmt::format(", above maxBufferSize ({})", Gib(properties13.maxBufferSize))
-	                                        : std::string {});
+	    m_storage_size > properties13.maxBufferSize ? fmt::format(", above maxBufferSize ({})", Gib(properties13.maxBufferSize))
+	                                                 : std::string {});
 	if (!m_shared_queue && WaitForDedicatedSparseBindsOnHost(graphics)) {
 		m_description += "; waiting for dedicated sparse binds on the host (KYTY_SYNC_SPARSE_BINDS=1)";
 	}
-	auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
-	if (dispatch.vkCmdUpdateBuffer != UpdateOutsideMirror) {
-		g_update_buffer            = dispatch.vkCmdUpdateBuffer;
-		dispatch.vkCmdUpdateBuffer = UpdateOutsideMirror;
+	{
+		const Common::ScopedLock lock(g_mirror_mutex);
+		auto& dispatch = VULKAN_HPP_DEFAULT_DISPATCHER;
+		if (dispatch.vkCmdUpdateBuffer != UpdateOutsideMirror) {
+			g_update_buffer.store(dispatch.vkCmdUpdateBuffer, std::memory_order_release);
+			dispatch.vkCmdUpdateBuffer = UpdateOutsideMirror;
+		}
+		if (m_storage.size() == 1) {
+			g_single_mirror.store(static_cast<VkBuffer>(m_storage.front().buffer), std::memory_order_relaxed);
+		} else {
+			for (const auto& storage: m_storage) g_split_buffers.push_back(storage.buffer);
+			g_has_split_mirror.store(true, std::memory_order_release);
+		}
 	}
-	g_mirror_buffer.store(static_cast<VkBuffer>(m_buffer), std::memory_order_relaxed);
 	StallSnapshot::Name(m_semaphore, "the mirror's sparse binds", true);
 	StallSnapshot::Register(this, "mirror", &GuestMirror::WriteSnapshot);
 	m_binder = std::jthread([this](std::stop_token stop) { BinderThread(stop); });
@@ -396,50 +481,69 @@ GuestMirror::~GuestMirror() {
 		m_changed.notify_all();
 		m_binder.join();
 	}
-	auto expected = static_cast<VkBuffer>(m_buffer);
-	if (expected != VK_NULL_HANDLE) g_mirror_buffer.compare_exchange_strong(expected, VK_NULL_HANDLE);
-	DestroyBuffer();
+	DestroyBuffers();
 }
 
-bool GuestMirror::CreateBuffer() {
+bool GuestMirror::CreateBuffers() {
 	const auto                    device = m_graphics.device;
 	const std::array<uint32_t, 2> families {m_graphics.queue_family, m_graphics.readback_family};
-	vk::BufferCreateInfo          info {.flags = BufferFlags, .size = m_size, .usage = BufferUsage};
+	vk::BufferCreateInfo          info {.flags = BufferFlags, .usage = BufferUsage};
 	if (m_graphics.readback_family != static_cast<uint32_t>(-1) && m_graphics.readback_family != m_graphics.queue_family) {
 		info.sharingMode           = vk::SharingMode::eConcurrent;
 		info.queueFamilyIndexCount = static_cast<uint32_t>(families.size());
 		info.pQueueFamilyIndices   = families.data();
 	}
-	if (const auto made = device.createBuffer(&info, nullptr, &m_buffer); made != vk::Result::eSuccess) {
-		m_buffer      = nullptr;
-		m_description = fmt::format("no mirror: the device refused a sparse buffer of {} ({})", Gib(m_size),
-		                            vk::to_string(made));
-		return false;
+	m_memory_types = UINT32_MAX;
+	m_block_bits = MinBlockBits;
+	m_storage.reserve(1 + (m_size - 1) / m_storage_size);
+	for (uint64_t remaining = m_size; remaining != 0; remaining -= info.size) {
+		info.size = std::min(remaining, m_storage_size);
+		vk::Buffer buffer;
+		if (const auto made = device.createBuffer(&info, nullptr, &buffer); made != vk::Result::eSuccess) {
+			m_description = fmt::format("no mirror: the device refused a sparse buffer of {} ({})", Gib(info.size),
+			                            vk::to_string(made));
+			DestroyBuffers();
+			return false;
+		}
+		const vk::BufferDeviceAddressInfo address_info {.buffer = buffer};
+		const auto address = device.getBufferAddress(&address_info);
+		m_storage.push_back({buffer, address});
+		vk::MemoryRequirements requirements {};
+		device.getBufferMemoryRequirements(buffer, &requirements);
+		if (!std::has_single_bit(requirements.alignment) || requirements.alignment > WindowSize || address == 0) {
+			m_description = fmt::format("no mirror: unsupported page of {} bytes or missing device address",
+			                            requirements.alignment);
+			DestroyBuffers();
+			return false;
+		}
+		m_block_bits = std::max<uint32_t>(m_block_bits, static_cast<uint32_t>(std::bit_width(requirements.alignment) - 1));
+		m_memory_types &= requirements.memoryTypeBits;
 	}
-	vk::MemoryRequirements requirements {};
-	device.getBufferMemoryRequirements(m_buffer, &requirements);
-	const vk::BufferDeviceAddressInfo address_info {.buffer = m_buffer};
-	m_device_address = device.getBufferAddress(&address_info);
-	m_block_bits     = std::max<uint32_t>(
-        MinBlockBits, static_cast<uint32_t>(std::bit_width(std::max<uint64_t>(requirements.alignment, 1)) - 1));
-	m_memory_types = requirements.memoryTypeBits;
 	const vk::FenceCreateInfo         fence_info {};
 	vk::SemaphoreTypeCreateInfo       timeline {.semaphoreType = vk::SemaphoreType::eTimeline, .initialValue = 0};
 	const vk::SemaphoreCreateInfo     semaphore_info {.pNext = &timeline};
-	if (!std::has_single_bit(requirements.alignment) || requirements.alignment > WindowSize || m_memory_types == 0 ||
+	if (m_memory_types == 0 ||
 	    device.createFence(&fence_info, nullptr, &m_fence) != vk::Result::eSuccess ||
 	    device.createSemaphore(&semaphore_info, nullptr, &m_semaphore) != vk::Result::eSuccess) {
-		m_description = fmt::format("no mirror: page of {} bytes, memory types 0x{:x}, or no timeline semaphore",
-		                            requirements.alignment, requirements.memoryTypeBits);
-		DestroyBuffer();
+		m_description = fmt::format("no mirror: memory types 0x{:x}, or no timeline semaphore", m_memory_types);
+		DestroyBuffers();
 		return false;
 	}
 	return true;
 }
 
-void GuestMirror::DestroyBuffer() {
+void GuestMirror::DestroyBuffers() {
 	const auto device = m_graphics.device;
-	if (m_buffer) device.destroyBuffer(m_buffer);
+	if (m_storage.size() == 1) {
+		auto expected = static_cast<VkBuffer>(m_storage.front().buffer);
+		g_single_mirror.compare_exchange_strong(expected, VK_NULL_HANDLE);
+	} else if (!m_storage.empty()) {
+		const Common::ScopedLock lock(g_mirror_mutex);
+		for (const auto& storage: m_storage) std::erase(g_split_buffers, storage.buffer);
+		g_has_split_mirror.store(!g_split_buffers.empty(), std::memory_order_release);
+	}
+	for (const auto& storage: m_storage) device.destroyBuffer(storage.buffer);
+	m_storage.clear();
 	for (auto& chunk: m_chunks) {
 		if (chunk.allocation) {
 			vmaFreeMemory(chunk.allocator, chunk.allocation);
@@ -448,11 +552,29 @@ void GuestMirror::DestroyBuffer() {
 	}
 	if (m_fence) device.destroyFence(m_fence);
 	if (m_semaphore) device.destroySemaphore(m_semaphore);
-	m_buffer    = nullptr;
 	m_fence     = nullptr;
 	m_semaphore = nullptr;
 	MemoryTelemetry::resident.fetch_sub(m_bound_blocks.exchange(0, std::memory_order_relaxed) << m_block_bits, std::memory_order_relaxed);
 	m_chunks.clear();
+}
+
+GuestMirror::StorageSpan GuestMirror::Storage(uint64_t logical_offset) const noexcept {
+	if (logical_offset >= m_size || m_storage.empty()) return {};
+	const auto bank = m_storage.size() == 1 ? 0 : logical_offset / m_storage_size;
+	const auto offset = logical_offset - bank * m_storage_size;
+	const auto& storage = m_storage[bank];
+	return {storage.buffer, storage.address + offset, offset,
+	        std::min(m_storage_size - offset, m_size - logical_offset)};
+}
+
+vk::Buffer GuestMirror::Handle() const noexcept {
+	if (m_storage.size() > 1) EXIT("[kyty-mirror] a split mirror needs a storage offset\n");
+	return Storage(0).buffer;
+}
+
+uint64_t GuestMirror::DeviceAddress() const noexcept {
+	if (m_storage.size() > 1) EXIT("[kyty-mirror] a split mirror needs a storage offset\n");
+	return Storage(0).address;
 }
 
 uint64_t GuestMirror::Offset(uint64_t address) const noexcept {
@@ -469,7 +591,7 @@ uint64_t GuestMirror::Address(uint64_t offset) const noexcept {
 uint64_t GuestMirror::ContiguousSize(uint64_t address, uint64_t bytes) const noexcept {
 	const auto first = Offset(address);
 	if (first >= m_size) return 0;
-	bytes = std::min({bytes, m_size - first, m_guest_span - (address - m_base)});
+	bytes = std::min({bytes, Storage(first).bytes, m_guest_span - (address - m_base)});
 	auto contiguous = std::min(bytes, WindowRemaining(address));
 	while (contiguous < bytes && Offset(address + contiguous) == first + contiguous) {
 		contiguous += std::min(bytes - contiguous, WindowSize);
@@ -1308,15 +1430,37 @@ void GuestMirror::Free(Slot slot) {
 	(m_chunks[slot.chunk].local ? m_free_slots : m_spill_slots).push_back(slot);
 }
 
-void GuestMirror::Execute(std::vector<vk::SparseMemoryBind>& binds, const char* what, uint64_t signal) {
+void GuestMirror::Execute(std::span<const vk::SparseMemoryBind> binds, const char* what, uint64_t signal) {
 	const auto device = m_graphics.device;
-	const auto calls  = std::max<size_t>((binds.size() + MaxBindsPerCall - 1) / MaxBindsPerCall, 1);
-	for (size_t call = 0; call < calls; call++) {
-		const auto begin = call * MaxBindsPerCall;
-		const auto count = std::min(MaxBindsPerCall, binds.size() - begin);
+	std::array<vk::SparseMemoryBind, MaxBindsPerCall> local_binds;
+	do {
+		const auto first = binds.empty() ? 0 : binds.front().resourceOffset;
+		const auto storage = Storage(first);
+		const auto storage_start = first - storage.offset;
+		const auto storage_end = first + storage.bytes;
+		auto count = std::min(MaxBindsPerCall, binds.size());
+		auto* ranges = binds.data();
+		if (count != 0 && storage.buffer == nullptr) EXIT("[kyty-mirror] sparse bind has no storage buffer\n");
+		if (count != 0 && m_storage.size() > 1) {
+			const auto limit = count;
+			count = 0;
+			while (count < limit && binds[count].resourceOffset >= storage_start &&
+			       binds[count].resourceOffset < storage_end) {
+				const auto& bind = binds[count];
+				if (bind.size > storage_end - bind.resourceOffset) {
+					EXIT("[kyty-mirror] sparse bind crosses a storage buffer boundary\n");
+				}
+				local_binds[count] = bind;
+				local_binds[count].resourceOffset -= storage_start;
+				count++;
+			}
+			if (count == 0) EXIT("[kyty-mirror] sparse bind has no storage buffer\n");
+			ranges = local_binds.data();
+		}
 		const vk::SparseBufferMemoryBindInfo buffer_bind {
-		    .buffer = m_buffer, .bindCount = static_cast<uint32_t>(count), .pBinds = binds.data() + begin};
-		const bool                      signals = call + 1 == calls && signal != 0;
+		    .buffer = storage.buffer, .bindCount = static_cast<uint32_t>(count), .pBinds = ranges};
+		binds = binds.subspan(count);
+		const bool                      signals = binds.empty() && signal != 0;
 		vk::TimelineSemaphoreSubmitInfo timeline {.signalSemaphoreValueCount = signals ? 1u : 0u,
 		                                          .pSignalSemaphoreValues    = &signal};
 		const vk::BindSparseInfo info {.pNext                = &timeline,
@@ -1351,7 +1495,7 @@ void GuestMirror::Execute(std::vector<vk::SparseMemoryBind>& binds, const char* 
 					std::fprintf(stderr,
 					             "[kyty-mirror] a sparse %s of %zu ranges at 0x%" PRIx64
 					             " has not finished in 10 s (it signals bind %" PRIu64 "): the submissions that wait for it wait too\n",
-					             what, count, count != 0 ? binds[begin].resourceOffset : 0, signals ? signal : 0);
+				             what, count, first, signals ? signal : 0);
 				}
 				result = device.waitForFences(1, &m_fence, VK_TRUE, UINT64_MAX);
 			}
@@ -1359,7 +1503,7 @@ void GuestMirror::Execute(std::vector<vk::SparseMemoryBind>& binds, const char* 
 		if (result != vk::Result::eSuccess) {
 			GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "sparse bind or fence wait", "mirror", signal);
 			EXIT("[kyty-mirror] vkQueueBindSparse (%s of %zu ranges at 0x%" PRIx64 ") failed: %s\n", what, count,
-			     count != 0 ? binds[begin].resourceOffset : 0, vk::to_string(result).c_str());
+			     first, vk::to_string(result).c_str());
 		}
 		(void)device.resetFences(1, &m_fence);
 		const auto done = Now();
@@ -1371,7 +1515,7 @@ void GuestMirror::Execute(std::vector<vk::SparseMemoryBind>& binds, const char* 
 		while (done - start > longest &&
 		       !m_longest_ns.compare_exchange_weak(longest, done - start, std::memory_order_relaxed)) {
 		}
-	}
+	} while (!binds.empty());
 }
 
 GuestMirror::TeardownStats GuestMirror::Teardown() {
@@ -1387,8 +1531,6 @@ GuestMirror::TeardownStats GuestMirror::Teardown() {
 		m_binder.request_stop();
 		m_binder.join();
 	}
-	auto expected = static_cast<VkBuffer>(m_buffer);
-	if (expected != VK_NULL_HANDLE) g_mirror_buffer.compare_exchange_strong(expected, VK_NULL_HANDLE);
 	std::vector<uint64_t> blocks;
 	blocks.reserve(m_block_slots.size());
 	for (const auto& [block, slot]: m_block_slots) blocks.push_back(block);
@@ -1435,7 +1577,7 @@ GuestMirror::TeardownStats GuestMirror::Teardown() {
 	const auto destroy_start = Now();
 	StallSnapshot::Unregister(this);
 	StallSnapshot::Forget(m_semaphore);
-	DestroyBuffer();
+	DestroyBuffers();
 	stats.destroy_ns = Now() - destroy_start;
 	m_unbound_blocks.fetch_add(stats.blocks, std::memory_order_relaxed);
 	return stats;

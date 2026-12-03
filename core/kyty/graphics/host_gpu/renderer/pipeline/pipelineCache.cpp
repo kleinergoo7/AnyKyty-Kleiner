@@ -390,7 +390,7 @@ void LearnGpuProducedBound(uint64_t address) {
 
 bool AheadGpuProduced(uint64_t address) {
 	if (!ThreadAheadWrites().Contains(address) && !g_gpu_produced_bounds.Contains(address) &&
-	    !Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(uint32_t))) {
+	    !Libs::LibKernel::Memory::MayHaveGpuBytesAhead(address, sizeof(uint32_t))) {
 		return false;
 	}
 	t_ahead_unread_load = true;
