@@ -175,13 +175,17 @@ def safe_for_publication(payload, words):
     return result.returncode == 0
 
 
+MODEL_TRACE = []
+
+
 def ask_model(payload, key, timeout):
     request = urllib.request.Request(
         "https://api.anthropic.com/v1/messages",
-        data=json.dumps(payload).encode(),
+        data=json.dumps({**payload, "fallbacks": "default"}).encode(),
         headers={
             "x-api-key": key,
             "anthropic-version": "2023-06-01",
+            "anthropic-beta": "server-side-fallback-2026-07-01",
             "content-type": "application/json",
         },
     )
@@ -210,20 +214,27 @@ def model_review(context, key, sources, deadline):
     }
     remaining_calls = TOOL_CALLS
     input_tokens = 0
+    MODEL_TRACE.clear()
     for turn in range(TOOL_TURNS + 1 if is_pull else 1):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
         use_tools = is_pull and turn < TOOL_TURNS and remaining_calls > 0 and input_tokens < 450_000 and remaining > 90
-        payload["max_tokens"] = (6144 if use_tools else 8192) if is_pull else 2400
+        payload["max_tokens"] = 16000 if is_pull else 4096
         if is_pull:
             payload["tools"] = REVIEW_TOOLS
             if not use_tools:
                 payload["tool_choice"] = {"type": "none"}
-        result = ask_model(payload, key, min(180 if is_pull else 90, remaining))
+        result = ask_model(payload, key, min(300 if is_pull else 120, remaining))
         usage = result.get("usage", {})
         input_tokens += usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
         blocks = result.get("content", [])
+        MODEL_TRACE.append(
+            f"{result.get('model', '?')}:{result.get('stop_reason')}"
+            f":in{usage.get('input_tokens', 0) + usage.get('cache_creation_input_tokens', 0)}"
+            f"+cache{usage.get('cache_read_input_tokens', 0)}:out{usage.get('output_tokens', 0)}"
+            f":tools{sum(1 for part in blocks if part.get('type') == 'tool_use')}"
+        )
         if result.get("stop_reason") == "end_turn":
             try:
                 decision = json.loads("".join(part["text"] for part in blocks if part["type"] == "text"))
@@ -243,7 +254,7 @@ def model_review(context, key, sources, deadline):
             remaining_calls -= 1
             results.append({"type": "tool_result", "tool_use_id": block["id"], "content": output})
         messages.append({"role": "user", "content": results})
-    return {"action": "skip", "reason": "No complete model decision."}
+    return {"action": "skip", "reason": "", "incomplete": True}
 
 
 def note(message):
@@ -806,8 +817,9 @@ def review(number, key, words, *, targeted=False, trigger=None, dry_run=False, d
         result = model_review(context, key, sources, deadline)
     except TimeoutError:
         return done("skip", [], "Model review timed out.")
+    note(f"- #{number} model turns: {' '.join(MODEL_TRACE) or 'none'}")
     if result["action"] == "skip":
-        return done("skip", [], "No actionable finding or reply.")
+        return done("skip", [], "Model ended without a complete decision." if result.get("incomplete") else "No actionable finding or reply.")
     latest = gh(issue_api(number))
     if (
         latest["state"] != "open" or latest["locked"]
