@@ -116,12 +116,152 @@ void CheckStraddle() {
 	      "the refusal changes nothing");
 
 	MirrorWindowTable both(8 * Window, 4 * Window);
-	Check(both.Map(2 * Window, 1) && both.Map(5 * Window, 1, true) && both.Map(6 * Window + 4, 1, true), "both windows used by the GPU");
+	Check(both.Map(2 * Window, 1, true) && both.Map(5 * Window, 1, true) && both.Map(6 * Window + 4, 1, true),
+	      "both windows used by the GPU, the home slot of the upper one held by another window used by the GPU");
 	Check(!both.Map(6 * Window - 8, 16) && both.Offset(5 * Window) == Window && both.Offset(6 * Window) == 0,
 	      "two used windows on non-adjacent slots keep their slots");
 	both.Free(6 * Window);
+	both.Free(2 * Window);
 	Check(!both.Pinned(6 * Window) && both.Map(6 * Window - 8, 16) && both.Offset(6 * Window) == both.Offset(5 * Window) + Window,
 	      "a released window is placed again next to its neighbour");
+
+	MirrorWindowTable idle(8 * Window, 4 * Window);
+	Check(idle.Map(2 * Window, 1) && idle.Map(5 * Window, 1, true) && idle.Map(6 * Window + 4, 1, true),
+	      "the home slot of the upper used window held by a window without GPU use");
+	Check(idle.Offset(6 * Window) == 2 * Window && idle.Offset(2 * Window) != UINT64_MAX && idle.Offset(2 * Window) != 2 * Window &&
+	          idle.GuestOffset(idle.Offset(2 * Window)) == 2 * Window && !idle.Pinned(2 * Window),
+	      "the window used by the GPU takes its home slot and the idle holder keeps another slot");
+	Check(idle.Map(6 * Window - 8, 16, true) && idle.Offset(6 * Window + 7) - idle.Offset(6 * Window - 8) == 15,
+	      "the range across both used windows is mapped without moving them");
+}
+
+constexpr uint64_t SessionMirror = uint64_t{768} << 30;
+constexpr uint64_t SessionSlots = SessionMirror / Window;
+
+void Squat(MirrorWindowTable& table) {
+	constexpr uint64_t Chain = 0xc680 - 0x5082, Top = 0xc685, Hole = 0xd4;
+	Check(table.Map(Chain * Window, (Top - Chain) * Window) && table.Offset(Chain * Window) == 0,
+	      "a guest run that would pass the end of the mirror from its home slot is placed from slot 0");
+	for (uint64_t window = Chain + Hole; window < 0xc680; ++window) table.Free(window * Window);
+	for (uint64_t window = 0xc680; window < Top; ++window) {
+		Check(table.Offset(window * Window) == (window - Chain) * Window && !table.Pinned(window * Window),
+		      "windows 0xc680-0xc684 without GPU use hold the home slots of 0x5082-0x5086");
+	}
+	Check(table.Offset((Chain + Hole - 1) * Window) == (Hole - 1) * Window && table.GuestOffset(Hole * Window) == UINT64_MAX,
+	      "the lowest free slot is 0xd4, as in the three sessions");
+}
+
+void Use(MirrorWindowTable& table, uint64_t window, bool admitted) {
+	Check(!admitted || table.Map(window * Window, Window), "the guest maps the window");
+	Check(table.Map(window * Window + 0x1000, 0x1000, true) && table.Pinned(window * Window), "the GPU requests a range inside the window");
+	Check(table.Offset(window * Window) == window % SessionSlots * Window, "a window with GPU work sits on its home slot");
+}
+
+void Spanned(MirrorWindowTable& table, uint64_t address, uint64_t bytes, const char* session) {
+	Check(table.Map(address, bytes, true), session);
+	Check(table.Offset(address + bytes - 1) - table.Offset(address) == bytes - 1, "the logged range is contiguous in the mirror");
+	for (uint64_t window = address / Window; window <= (address + bytes - 1) / Window; ++window) {
+		Check(table.Pinned(window * Window) && table.GuestOffset(table.Offset(window * Window)) == window * Window,
+		      "every window of the logged range is pinned and found back");
+	}
+	for (uint64_t window = 0xc680; window < 0xc685; ++window) {
+		Check(table.GuestOffset(table.Offset(window * Window)) == window * Window && !table.Pinned(window * Window),
+		      "the idle windows that held the home slots keep a slot");
+	}
+}
+
+void CheckLoggedSessions() {
+	static_assert(SessionSlots == 0xc000);
+	for (const bool admitted: {false, true}) {
+		MirrorWindowTable dispcpu(End, SessionMirror);
+		Squat(dispcpu);
+		Use(dispcpu, 0x5085, admitted);
+		Use(dispcpu, 0x5084, admitted);
+		Spanned(dispcpu, 0x508455e740, 0xea2dc0, "dispcpu-1: 0x5085 then 0x5084 placed and used, then the range across both");
+
+		MirrorWindowTable heapdiag(End, SessionMirror);
+		Squat(heapdiag);
+		Use(heapdiag, 0x5085, admitted);
+		Use(heapdiag, 0x5086, admitted);
+		Use(heapdiag, 0x5084, admitted);
+		Spanned(heapdiag, 0x5084d1df80, 0x806380, "heapdiag-3: 0x5085, 0x5086 then 0x5084 used, then the range across 0x5084-0x5085");
+
+		MirrorWindowTable clock(End, SessionMirror);
+		Squat(clock);
+		constexpr uint64_t Other = SessionSlots + 0x10;
+		Check(clock.Map(Other * Window, 1, true) && clock.Offset(Other * Window) == 0x10 * Window,
+		      "another window with GPU work takes its home slot from an idle holder");
+		Use(clock, 0x5084, admitted);
+		Use(clock, 0x5085, admitted);
+		Spanned(clock, 0x5083cb1e40, 0x1363cc0, "clock-1: 0x5084 and 0x5085 used, then the range across 0x5083-0x5085");
+	}
+}
+
+void CheckAliasFreeBand() {
+	constexpr unsigned slots = 32, band = 24, guests = 3 * slots;
+	MirrorWindowTable table(guests * Window, slots * Window);
+	std::mt19937 random(613);
+	unsigned requests = 0, evictions = 0;
+	const auto free_slots = [&] {
+		unsigned count = 0;
+		for (unsigned s = 0; s < slots; ++s) count += table.GuestOffset(s * Window) == UINT64_MAX;
+		return count;
+	};
+	for (unsigned iteration = 0; iteration < 60000; ++iteration) {
+		while (free_slots() < 8) {
+			const unsigned g = random() % guests;
+			if (!table.Pinned(g * Window)) table.Free(g * Window);
+		}
+		const auto kind = random() % 8;
+		if (kind < 2) {
+			const unsigned g = random() % guests;
+			if (g < slots || g >= slots + band || random() % 4 == 0) table.Free(g * Window);
+			continue;
+		}
+		if (kind < 5) {
+			const unsigned g = random() % (guests - 2);
+			if (free_slots() >= 12) (void)table.Map(g * Window + random() % Window, Window + random() % Window);
+			continue;
+		}
+		const unsigned count = 1 + random() % 4;
+		const unsigned g = slots + random() % (band - count + 1);
+		const uint64_t start = g * Window + random() % Window;
+		const uint64_t finish = count == 1 ? start + 1 + random() % ((g + 1) * Window - start) : (g + count - 1) * Window + 1 + random() % Window;
+		unsigned idle_on_homes = 0;
+		for (unsigned n = 0; n < count; ++n) {
+			const auto holder = table.GuestOffset((g + n - slots) * Window);
+			idle_on_homes += holder != UINT64_MAX && holder / Window != g + n;
+		}
+		Check(table.Map(start, finish - start, true), "a pinned range in a band without aliases is always mapped");
+		Check(table.Offset(finish - 1) - table.Offset(start) == finish - start - 1, "the pinned range is contiguous");
+		++requests;
+		evictions += idle_on_homes;
+		for (unsigned w = slots; w < slots + band; ++w) {
+			if (table.Pinned(w * Window)) Check(table.Offset(w * Window) == (w - slots) * Window, "every window with GPU work in the band sits on its home slot");
+		}
+	}
+	Check(requests != 0 && evictions != 0, "the band requests ran and moved idle holders");
+}
+
+void CheckResidualRefusals() {
+	MirrorWindowTable alias(12 * Window, 4 * Window);
+	Check(alias.Map(2 * Window, 1, true) && alias.Map(5 * Window, 1, true) && alias.Map(6 * Window, 1, true), "window 6 aliases window 2");
+	Check(alias.Offset(6 * Window) == 0, "the alias with GPU work is placed off its home slot");
+	Check(!alias.Map(6 * Window - 8, 16, true), "a range across the alias and its used neighbour is refused");
+	auto refusal = alias.Explain(6 * Window - 8, 16);
+	Check(refusal.window == 5 && refusal.slot == 1 && refusal.other == 6 && refusal.other_slot == 0, "the refusal names both used windows");
+
+	MirrorWindowTable holder(12 * Window, 4 * Window);
+	Check(holder.Map(2 * Window, 1, true) && holder.Map(5 * Window, 1, true), "window 2 used on the home slot of window 6");
+	Check(!holder.Map(6 * Window - 8, 16, true), "a range from window 5 into window 6 is refused");
+	refusal = holder.Explain(6 * Window - 8, 16);
+	Check(refusal.window == 6 && refusal.slot == 2 && refusal.other == 2 && refusal.other_slot == 2, "the refusal names the used holder");
+
+	MirrorWindowTable seam(8 * Window, 4 * Window);
+	Check(seam.Map(3 * Window, 1, true) && !seam.Map(4 * Window - 8, 16, true), "a range from the last slot across the seam is refused");
+	refusal = seam.Explain(4 * Window - 8, 16);
+	Check(refusal.window == 3 && refusal.slot == 3 && refusal.other == UINT32_MAX, "the refusal names the window at the seam");
+	Check(seam.Explain(Window, 1).window == UINT32_MAX, "a mappable range has no refusal");
 }
 
 void CheckRefusedRange() {
@@ -298,6 +438,9 @@ int main() {
 	CheckUnmap();
 	CheckStraddle();
 	CheckRefusedRange();
+	CheckLoggedSessions();
+	CheckAliasFreeBand();
+	CheckResidualRefusals();
 	CheckWindows();
 	CheckSequences();
 	CheckKernelAdmission();

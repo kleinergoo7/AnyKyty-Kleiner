@@ -17,16 +17,23 @@ public:
 		uint32_t to     = 0;
 	};
 
+	struct Refusal {
+		uint32_t window     = UINT32_MAX;
+		uint32_t slot       = UINT32_MAX;
+		uint32_t other      = UINT32_MAX;
+		uint32_t other_slot = UINT32_MAX;
+	};
+
 	MirrorWindowTable(uint64_t span, uint64_t capacity);
 	[[nodiscard]] bool Map(uint64_t relative, uint64_t size, bool pin = false, std::vector<Move>* moves = nullptr);
 	void Free(uint64_t relative);
 	[[nodiscard]] uint64_t Offset(uint64_t relative) const noexcept;
 	[[nodiscard]] uint64_t GuestOffset(uint64_t offset) const noexcept;
 	[[nodiscard]] bool Pinned(uint64_t relative) const noexcept;
+	[[nodiscard]] Refusal Explain(uint64_t relative, uint64_t size);
 
 private:
-	[[nodiscard]] bool Place(uint32_t first, uint32_t count, uint64_t low, uint64_t size);
-	[[nodiscard]] bool Relocate(uint32_t first, uint32_t count, uint64_t low, uint64_t size, std::vector<Move>* moves);
+	[[nodiscard]] bool Settle(uint32_t first, uint32_t count, uint64_t low, uint64_t size, bool pin, std::vector<Move>* moves);
 
 	uint64_t m_span;
 	uint64_t m_capacity;
