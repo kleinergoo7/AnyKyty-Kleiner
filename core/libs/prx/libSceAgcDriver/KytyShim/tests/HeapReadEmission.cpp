@@ -875,6 +875,78 @@ void CheckLiveFormattedComputeDecoder() {
 	            g_name, labels, switches, module_switches, cond_branches, compiled.spirv.size());
 }
 
+void CheckBranchlessRobustRawLoad() {
+	ShaderComputeInputInfo info {};
+	info.wave_size          = 64;
+	info.host_subgroup_size = 64;
+	info.threads_num[0]     = 64;
+	info.threads_num[1]     = 1;
+	info.threads_num[2]     = 1;
+	info.thread_ids_num     = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	const std::vector<uint32_t> code {0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c0000u,
+	                                  0xe0701000u, 0x80010201u, 0xbf810000u};
+	std::array<uint32_t, 16>    user {};
+	user[0] = static_cast<uint32_t>(TextureA);
+	user[1] = static_cast<uint32_t>(TextureA >> 32u) & 0xffffu;
+	user[2] = 512u;
+	user[3] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+	user[4] = static_cast<uint32_t>(TextureB);
+	user[5] = static_cast<uint32_t>(TextureB >> 32u) & 0xffffu;
+	user[6] = 512u;
+	user[7] = 0xfacu | (Format32UInt << 12u) | (1u << 24u) | (3u << 28u);
+
+	const auto compile = [&](bool robust_buffer_access) {
+		auto profile                 = Recompiler::Spirv::DefaultProfile;
+		profile.robust_buffer_access = robust_buffer_access;
+		Recompiler::CompileOptions options;
+		options.stage              = ShaderType::Compute;
+		options.wave_size          = 64;
+		options.shader_hash        = 0x51a1u;
+		options.dump_ir            = false;
+		options.profile            = &profile;
+		options.user_data          = plan_user_data;
+		options.input_info.compute = &info;
+		const auto               source     = Recompiler::PrepareShaderSource(code, options);
+		auto                     translated = Recompiler::TranslateProgram(source.decoded, options);
+		const auto               plan       = IR::ExtractResourcePlan(translated.program);
+		const IR::SrtRuntime     runtime {.user_data = user, .runtime_compute_buffer_addresses = true};
+		IR::ResourceSnapshot     snapshot;
+		IR::ResourceSpecialization specialization;
+		Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+		      "robust raw load: raw compute buffer materializes");
+		return Recompiler::CompileProgram(std::move(translated), options, specialization, 0);
+	};
+
+	const auto fallback = compile(false);
+	const auto robust   = compile(true);
+	Check(!fallback.spirv.empty() && !robust.spirv.empty(), "robust raw load: both variants compile");
+	if (fallback.spirv.empty() || robust.spirv.empty()) return;
+
+	bool       valid_fallback = false;
+	bool       valid_robust   = false;
+	const auto msg_fallback   = ValidationMessages(fallback.spirv, valid_fallback);
+	const auto msg_robust     = ValidationMessages(robust.spirv, valid_robust);
+	Check(valid_fallback, "robust raw load: non-robust variant validates: " + msg_fallback);
+	Check(valid_robust, "robust raw load: robust variant validates: " + msg_robust);
+
+	const auto count_op = [](const std::vector<uint32_t>& spirv, spv::Op op) {
+		size_t count = 0;
+		for (const auto& inst: Parse(spirv)) count += inst.op == op ? 1u : 0u;
+		return count;
+	};
+	const auto fallback_branches = count_op(fallback.spirv, spv::OpBranchConditional);
+	const auto robust_branches   = count_op(robust.spirv, spv::OpBranchConditional);
+	const auto fallback_selects  = count_op(fallback.spirv, spv::OpSelect);
+	const auto robust_selects    = count_op(robust.spirv, spv::OpSelect);
+	Check(robust_branches < fallback_branches,
+	      "robust raw load: robust variant drops raw load conditional branch");
+	Check(robust_selects > fallback_selects,
+	      "robust raw load: robust variant emits branchless OpSelect");
+	std::printf("%s: robust raw load: branches %zu -> %zu, selects %zu -> %zu\n", g_name, fallback_branches,
+	            robust_branches, fallback_selects, robust_selects);
+}
+
 }
 
 int main() {
@@ -891,6 +963,7 @@ int main() {
 		CheckTableDegamma();
 		CheckTablePlaceholder();
 		CheckLiveFormattedComputeDecoder();
+		CheckBranchlessRobustRawLoad();
 	} catch (const std::exception& error) {
 		Check(false, std::string("stopped: ") + error.what());
 	}
