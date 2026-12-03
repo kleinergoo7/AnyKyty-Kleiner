@@ -795,13 +795,16 @@ private:
 	std::mutex                    m_driver_cache_write_mutex;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	std::chrono::steady_clock::time_point m_driver_cache_posted;
-	bool                          m_driver_cache_dirty = false;
-	size_t                        m_driver_cache_pending = 0;
+	bool                          m_driver_cache_dirty      = false;
+	size_t                        m_driver_cache_pending    = 0;
+	size_t                        m_driver_cache_saved_size = 0;
+	uint64_t                      m_driver_cache_saved_hash = 0;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_native_graphics_pipelines;
 	struct ForegroundPipeline {
 		Pipeline    pipeline;
-		const char* route = nullptr;
+		const char* route                = nullptr;
+		bool        driver_cache_written = true;
 	};
 	ForegroundCompile<ForegroundPipeline> m_foreground_compile;
 	std::chrono::steady_clock::time_point m_use_logged {};
@@ -1393,6 +1396,8 @@ bool FindComputePipeline(GraphicContext& graphics, PipelineCache::Pipeline& pipe
 [[nodiscard]] bool PipelineBinariesUsable(const GraphicContext& graphics);
 [[nodiscard]] uint64_t ComputeBinaryDeviceKeyHash(const GraphicContext& graphics);
 #endif
+bool ConsumeDriverCacheWritten() noexcept;
+void NoteDriverCacheWritten(bool written) noexcept;
 struct DriverCreations {
 	uint32_t running = 0;
 	uint32_t slow    = 0;

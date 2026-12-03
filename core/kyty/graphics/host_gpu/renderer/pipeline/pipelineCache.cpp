@@ -2560,6 +2560,8 @@ bool PipelineCache::InitializeDriverCache() {
 		return false;
 	}
 	if (initial_data.size != 0) {
+		m_driver_cache_saved_size = initial_data.size;
+		m_driver_cache_saved_hash = initial_data.hash;
 		PipelineCacheLog("Vulkan pipeline cache: loaded {:.2f} MB from {}",
 		                 static_cast<double>(initial_data.size) / 1'000'000.0, path);
 	} else {
@@ -2596,6 +2598,9 @@ void PipelineCache::NoteCreatedPipeline(std::chrono::steady_clock::time_point st
 #if defined(ANYPS5_KYTY)
 	m_pipelines_created.fetch_add(1, std::memory_order_relaxed);
 #endif
+	if (!ConsumeDriverCacheWritten()) {
+		return;
+	}
 	CheckpointDriverCache(std::chrono::steady_clock::now() - started >= SlowCreation);
 }
 
@@ -2671,13 +2676,18 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		                 vk::to_string(result), static_cast<double>(size) / 1'000'000.0);
 		return;
 	}
+	const auto payload_hash = XXH3_64bits(payload.get(), size);
+	if (size == m_driver_cache_saved_size && payload_hash == m_driver_cache_saved_hash) {
+		return;
+	}
 	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
 		return;
 	}
-	const auto written = DriverCacheFile::Write(m_driver_cache_path,
-	                                            DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)),
-	                                            std::span<const uint8_t>(payload.get(), size));
+	const auto written = DriverCacheFile::Write(
+	    m_driver_cache_path,
+	    DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)),
+	    std::span<const uint8_t>(payload.get(), size), DriverCacheFile::ChunkBytes, payload_hash);
 	if (written == DriverCacheFile::WriteResult::NoSpace) {
 		PipelineCacheLog("Vulkan pipeline cache: not saved, not enough disk space for {:.2f} MB in {}",
 		                 static_cast<double>(size) / 1'000'000.0,
@@ -2689,6 +2699,8 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		                 Common::PathToString(m_driver_cache_path));
 		return;
 	}
+	m_driver_cache_saved_size = size;
+	m_driver_cache_saved_hash = payload_hash;
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(size) / 1'000'000.0,
 	                 Common::PathToString(m_driver_cache_path));
@@ -5568,6 +5580,7 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
                                             const std::array<const ShaderModule*, 4>& stages) {
 	auto compiled = m_foreground_compile.Run([this, key, stages, native = pipeline.native_bindings] {
+		NoteDriverCacheWritten(false);
 		ForegroundPipeline created;
 		created.pipeline.native_bindings = native;
 #if defined(ANYPS5_KYTY)
@@ -5583,6 +5596,7 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 #if defined(ANYPS5_KYTY)
 		created.route = PipelineRouteNote();
 #endif
+		created.driver_cache_written = ConsumeDriverCacheWritten();
 		return created;
 	});
 	if (!compiled) {
@@ -5593,6 +5607,7 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 #if defined(ANYPS5_KYTY)
 	PipelineRouteNote() = compiled->route;
 #endif
+	NoteDriverCacheWritten(compiled->driver_cache_written);
 	pipeline = std::move(compiled->pipeline);
 	return true;
 }
@@ -6032,12 +6047,14 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 		LogComputeDispatchOrigin(module, "sync");
 #endif
 		auto compiled = m_foreground_compile.Run([this, &module] {
+			NoteDriverCacheWritten(false);
 			ForegroundPipeline created;
 #if defined(ANYPS5_KYTY)
 			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache, ComputePipelineCacheMode::Full);
 #else
 			CreatePipelineInternal(m_graphics, created.pipeline, module, m_driver_cache);
 #endif
+			created.driver_cache_written = ConsumeDriverCacheWritten();
 			return created;
 		});
 		if (!compiled) {
@@ -6045,6 +6062,7 @@ PipelineCache::Pipeline* PipelineCache::GetComputePipeline(const ShaderComputeIn
 			complete_manifest(false);
 			return nullptr;
 		}
+		NoteDriverCacheWritten(compiled->driver_cache_written);
 		pipeline = std::move(compiled->pipeline);
 	}
 #if defined(ANYPS5_KYTY)
