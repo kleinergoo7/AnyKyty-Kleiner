@@ -1517,36 +1517,6 @@ void CommandProcessor::CountLabelWait() {
 	}
 }
 
-CommandProcessor::LabelDependency CommandProcessor::TakeLabelDependency() {
-	if (m_label_write_sequence != 0 &&
-	    m_label_write_recorded.load(std::memory_order_acquire) >= m_label_write_sequence) {
-		m_label_dependency_tick = std::max(m_label_dependency_tick, m_label_write_tick.load(std::memory_order_relaxed));
-		m_label_write_sequence = 0;
-	}
-	if (const auto tick = m_label_dependency_tick; tick != 0) {
-		auto& scheduler = GetScheduler();
-		if (scheduler.IsFree(tick) && !scheduler.PriorityOperationsPendingThrough(tick)) {
-			m_label_dependency_tick = 0;
-		}
-	}
-	return {m_label_dependency_tick, m_label_write_sequence != 0};
-}
-
-void CommandProcessor::WaitLabelDependency(LabelDependency dependency, bool write_data) {
-	const auto required = std::max(dependency.tick, dependency.label_pending
-	                                                    ? m_label_write_tick.load(std::memory_order_relaxed)
-	                                                    : uint64_t {0});
-	if (required == 0) return;
-	auto& scheduler = GetScheduler();
-	KYTY_FRAME_STAGE(Label);
-	if (required == scheduler.CurrentTick()) {
-		using Counter = Common::FrameProfile::Counter;
-		Common::FrameProfile::Count(write_data ? Counter::LabelSubmitCpuWrite : Counter::LabelSubmitCpuDependency);
-	}
-	scheduler.Wait(required);
-	scheduler.WaitPriorityOperations(required);
-}
-
 static bool HasWaitImage(TextureCache& textures, uint64_t address, uint32_t bytes) {
 	return textures.MayHoldImages(address, bytes) && textures.IsRegionRegistered(address, bytes);
 }
@@ -1904,15 +1874,9 @@ void CommandProcessor::WriteData(uint64_t address, const uint32_t* src, uint32_t
 	const auto* data = write_one_address ? src + dw_num - 1 : src;
 	const GpuGuestWrite write {.address = address, .bytes = bytes, .data = data, .known = true};
 	if (TryDeferLabelWrite(write, GpuWriteSource::WriteData)) return;
-	LabelDependency dependency {};
-	if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::CpLabelWaitInExecute)) {
-		dependency = TakeLabelDependency();
-	} else if (!WaitForLabelOnCpu(true)) {
-		return;
-	}
+	if (!WaitForLabelOnCpu(true)) return;
 
-	const auto sequence = EmitCallback([this, dst, src, dw_num, write_one_address, dependency] {
-		WaitLabelDependency(dependency, true);
+	const auto sequence = EmitCallback([this, dst, src, dw_num, write_one_address] {
 		ExecuteWriteData(dst, src, dw_num, write_one_address);
 	}, write, GuestMemoryEffects::Tracked);
 	NoteGuestWrite(sequence, address, bytes, data, {}, GpuWriteSource::WriteData);
@@ -2116,14 +2080,8 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	                        .known = true}, GpuWriteSource::DmaData, true)) {
 		return;
 	}
-	LabelDependency dependency {};
-	if (Common::RuntimeSwitches::On(Common::RuntimeSwitches::Switch::CpLabelWaitInExecute)) {
-		dependency = TakeLabelDependency();
-	} else if (!WaitForLabelOnCpu()) {
-		return;
-	}
+	if (!WaitForLabelOnCpu()) return;
 	const auto sequence = EmitCallback([=, this] {
-		WaitLabelDependency(dependency, false);
 		ExecuteDmaData(dst_gds, dst_address_or_offset, src_sel, src_gds,
 		               src_address_or_offset_or_immediate, num_bytes);
 	});
