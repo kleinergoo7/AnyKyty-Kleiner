@@ -2653,10 +2653,10 @@ int RuntimeTablesIncremental() {
 				}
 			}
 			Check(RenderExecutorTestAccess::RuntimeStates(rig.executor) == 2u, "one state per table");
+			scheduler.Finish();
+			scheduler.Wait(scheduler.CurrentTick());
 			RenderExecutorTestAccess::Reset(rig.executor);
 		}
-		scheduler.Finish();
-		scheduler.Wait(scheduler.CurrentTick());
 		renderer.UnmapMemory(device.address, device.bytes);
 	}
 	{
@@ -2768,10 +2768,10 @@ int RuntimeTablesIncremental() {
 			          bases == std::array<uint32_t, Roots> {0u, 2048u, 4096u} &&
 			          RenderExecutorTestAccess::RuntimeStates(rig.executor) == 1u,
 			      "further growth in the new bucket patches incrementally in place");
+			scheduler.Finish();
+			scheduler.Wait(scheduler.CurrentTick());
 			RenderExecutorTestAccess::Reset(rig.executor);
 		}
-		scheduler.Finish();
-		scheduler.Wait(scheduler.CurrentTick());
 		renderer.UnmapMemory(device.address, device.bytes);
 	}
 	if (g_failures == 0) {
