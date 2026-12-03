@@ -55,10 +55,15 @@ public:
 	KYTY_CLASS_NO_COPY(CommandStream);
 
 	void Reserve(size_t bytes) {
-		if (m_current == nullptr || m_current->arrays - m_current->used < bytes) {
-			NextChunk(bytes);
+		if (m_batch.requests != 0) [[unlikely]] {
+			FlushBarriers();
 		}
+		ReserveRaw(bytes);
 	}
+
+	void AddBarrier(const vk::DependencyInfo& dependency);
+	void FlushBarriers();
+	[[nodiscard]] uint64_t EmittedBarriers() const noexcept { return m_emitted_barriers; }
 
 	template <typename T>
 	[[nodiscard]] T* Copy(const T* source, size_t count) {
@@ -160,6 +165,22 @@ public:
 	}
 
 private:
+	struct BarrierBatch {
+		uint32_t                              requests = 0;
+		vk::DependencyFlags                   flags;
+		std::vector<vk::MemoryBarrier2>       memory;
+		std::vector<vk::BufferMemoryBarrier2> buffers;
+		std::vector<vk::ImageMemoryBarrier2>  images;
+	};
+
+	void ReserveRaw(size_t bytes) {
+		if (m_current == nullptr || m_current->arrays - m_current->used < bytes) {
+			NextChunk(bytes);
+		}
+	}
+	void EmitBarrier(const vk::DependencyInfo& dependency);
+	void StampBarrier();
+
 	void* Allocate(size_t bytes) {
 		bytes = RoundUp(bytes);
 		Reserve(bytes);
@@ -180,6 +201,8 @@ private:
 	Chunk*                              m_current = nullptr;
 	std::vector<std::unique_ptr<Chunk>> m_free;
 	uint64_t                            m_commands = 0;
+	uint64_t                            m_emitted_barriers = 0;
+	BarrierBatch                        m_batch;
 };
 
 class CommandChunkQueue {

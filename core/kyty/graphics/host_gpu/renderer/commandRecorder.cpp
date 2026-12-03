@@ -43,6 +43,7 @@ void CommandStream::NextChunk(size_t bytes) {
 
 void CommandStream::Publish() {
 	EXIT_IF(m_output == nullptr);
+	FlushBarriers();
 	if (m_current != nullptr) {
 		_mm_sfence();
 		m_output->Push(std::move(m_chunks.back()));
@@ -53,10 +54,119 @@ void CommandStream::Publish() {
 
 std::vector<std::unique_ptr<CommandStream::Chunk>> CommandStream::TakeChunks() {
 	EXIT_IF(m_output != nullptr);
+	FlushBarriers();
 	std::vector<std::unique_ptr<Chunk>> chunks;
 	chunks.swap(m_chunks);
 	m_current = nullptr;
 	return chunks;
+}
+
+void CommandStream::EmitBarrier(const vk::DependencyInfo& dependency) {
+	EXIT_IF(dependency.pNext != nullptr);
+	ReserveRaw(RoundUp(sizeof(vk::DependencyInfo)) + RoundUp(sizeof(vk::MemoryBarrier2) * dependency.memoryBarrierCount) +
+	           RoundUp(sizeof(vk::BufferMemoryBarrier2) * dependency.bufferMemoryBarrierCount) +
+	           RoundUp(sizeof(vk::ImageMemoryBarrier2) * dependency.imageMemoryBarrierCount) + 128);
+	auto* copy                  = CopyUnchecked(&dependency, 1);
+	copy->pMemoryBarriers       = CopyUnchecked(dependency.pMemoryBarriers, dependency.memoryBarrierCount);
+	copy->pBufferMemoryBarriers = CopyUnchecked(dependency.pBufferMemoryBarriers, dependency.bufferMemoryBarrierCount);
+	copy->pImageMemoryBarriers  = CopyUnchecked(dependency.pImageMemoryBarriers, dependency.imageMemoryBarrierCount);
+	const vk::DependencyInfo* info = copy;
+	RecordUnchecked([=](vk::CommandBuffer c) { c.pipelineBarrier2(info); });
+	m_emitted_barriers++;
+	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
+}
+
+void CommandStream::AddBarrier(const vk::DependencyInfo& dependency) {
+	EXIT_IF(dependency.pNext != nullptr);
+	const auto owned = [](uint32_t source, uint32_t destination) { return source != destination; };
+	bool       alone = false;
+	for (uint32_t i = 0; i < dependency.bufferMemoryBarrierCount; i++) {
+		const auto& b = dependency.pBufferMemoryBarriers[i];
+		EXIT_IF(b.pNext != nullptr);
+		alone |= owned(b.srcQueueFamilyIndex, b.dstQueueFamilyIndex);
+	}
+	bool overlap = false;
+	for (uint32_t i = 0; i < dependency.imageMemoryBarrierCount; i++) {
+		const auto& b = dependency.pImageMemoryBarriers[i];
+		EXIT_IF(b.pNext != nullptr);
+		alone |= owned(b.srcQueueFamilyIndex, b.dstQueueFamilyIndex);
+		for (const auto& pending: m_batch.images) {
+			overlap |= pending.image == b.image;
+		}
+	}
+	for (uint32_t i = 0; i < dependency.memoryBarrierCount; i++) {
+		EXIT_IF(dependency.pMemoryBarriers[i].pNext != nullptr);
+	}
+	if (alone) {
+		FlushBarriers();
+		EmitBarrier(dependency);
+		StampBarrier();
+		return;
+	}
+	if (overlap) {
+		FlushBarriers();
+	}
+	m_batch.requests++;
+	m_batch.flags |= dependency.dependencyFlags;
+	m_batch.memory.insert(m_batch.memory.end(), dependency.pMemoryBarriers,
+	                      dependency.pMemoryBarriers + dependency.memoryBarrierCount);
+	m_batch.buffers.insert(m_batch.buffers.end(), dependency.pBufferMemoryBarriers,
+	                       dependency.pBufferMemoryBarriers + dependency.bufferMemoryBarrierCount);
+	m_batch.images.insert(m_batch.images.end(), dependency.pImageMemoryBarriers,
+	                      dependency.pImageMemoryBarriers + dependency.imageMemoryBarrierCount);
+}
+
+void CommandStream::FlushBarriers() {
+	if (m_batch.requests == 0) {
+		return;
+	}
+	vk::DependencyInfo info {};
+	info.dependencyFlags = m_batch.flags;
+	vk::MemoryBarrier2 merged {};
+	if (m_batch.requests == 1) {
+		info.memoryBarrierCount       = static_cast<uint32_t>(m_batch.memory.size());
+		info.pMemoryBarriers          = m_batch.memory.data();
+		info.bufferMemoryBarrierCount = static_cast<uint32_t>(m_batch.buffers.size());
+		info.pBufferMemoryBarriers    = m_batch.buffers.data();
+		info.imageMemoryBarrierCount  = static_cast<uint32_t>(m_batch.images.size());
+		info.pImageMemoryBarriers     = m_batch.images.data();
+		EmitBarrier(info);
+	} else {
+		const auto add = [&](const auto& barrier) {
+			merged.srcStageMask |= barrier.srcStageMask;
+			merged.srcAccessMask |= barrier.srcAccessMask;
+			merged.dstStageMask |= barrier.dstStageMask;
+			merged.dstAccessMask |= barrier.dstAccessMask;
+		};
+		for (const auto& barrier: m_batch.memory) add(barrier);
+		for (const auto& barrier: m_batch.buffers) add(barrier);
+		for (const auto& barrier: m_batch.images) add(barrier);
+		std::erase_if(m_batch.images,
+		              [](const vk::ImageMemoryBarrier2& barrier) { return barrier.oldLayout == barrier.newLayout; });
+		for (auto& barrier: m_batch.images) {
+			barrier.srcStageMask  = merged.srcStageMask;
+			barrier.srcAccessMask = merged.srcAccessMask;
+			barrier.dstStageMask  = merged.dstStageMask;
+			barrier.dstAccessMask = merged.dstAccessMask;
+		}
+		info.memoryBarrierCount      = 1;
+		info.pMemoryBarriers         = &merged;
+		info.imageMemoryBarrierCount = static_cast<uint32_t>(m_batch.images.size());
+		info.pImageMemoryBarriers    = m_batch.images.data();
+		EmitBarrier(info);
+	}
+	m_batch.requests = 0;
+	m_batch.flags    = {};
+	m_batch.memory.clear();
+	m_batch.buffers.clear();
+	m_batch.images.clear();
+	StampBarrier();
+}
+
+void CommandStream::StampBarrier() {
+	if (Common::FrameProfile::GpuOps()) [[unlikely]] {
+		FrameGpuTimer::StampActive(CommandRecorder(this), Common::FrameProfile::GpuOp::Barrier);
+	}
 }
 
 void CommandStream::Recycle(std::unique_ptr<Chunk> chunk) {
@@ -92,15 +202,15 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
                                       const vk::MemoryBarrier* memory, uint32_t buffer_count,
                                       const vk::BufferMemoryBarrier* buffers,
                                       uint32_t image_count, const vk::ImageMemoryBarrier* images) const {
-	const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
 	KYTY_FRAME_STAGE(Barriers);
-	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
 	++t_recorded_barriers;
 	if (BarrierCensus::Enabled()) {
 		BarrierCensus::Note(m_stream, m_stream != nullptr ? m_stream->CommandCount() : 0, src_stages, dst_stages,
 		                    memory_count, memory, buffer_count, buffers, image_count, images);
 	}
 	if (m_stream == nullptr) {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
 		m_direct.pipelineBarrier(src_stages, dst_stages, dependency, memory_count, memory,
 		                         buffer_count, buffers, image_count, images);
 		return;
@@ -108,47 +218,70 @@ void CommandRecorder::pipelineBarrier(vk::PipelineStageFlags src_stages,
 	EXIT_IF((memory_count != 0 && memory->pNext != nullptr) ||
 	        (buffer_count != 0 && buffers->pNext != nullptr) ||
 	        (image_count != 0 && images->pNext != nullptr));
-	m_stream->Reserve(CommandStream::RoundUp(sizeof(vk::MemoryBarrier) * memory_count) +
-	                  CommandStream::RoundUp(sizeof(vk::BufferMemoryBarrier) * buffer_count) +
-	                  CommandStream::RoundUp(sizeof(vk::ImageMemoryBarrier) * image_count) + 128);
-	const auto* memory_copy = m_stream->CopyUnchecked(memory, memory_count);
-	const auto* buffer_copy = m_stream->CopyUnchecked(buffers, buffer_count);
-	const auto* image_copy  = m_stream->CopyUnchecked(images, image_count);
-	m_stream->RecordUnchecked([=](vk::CommandBuffer c) {
-		c.pipelineBarrier(src_stages, dst_stages, dependency, memory_count, memory_copy,
-		                  buffer_count, buffer_copy, image_count, image_copy);
-	});
+	const vk::PipelineStageFlags2 src {static_cast<VkPipelineStageFlags>(src_stages)};
+	const vk::PipelineStageFlags2 dst {static_cast<VkPipelineStageFlags>(dst_stages)};
+	thread_local std::vector<vk::MemoryBarrier2>       t_memory;
+	thread_local std::vector<vk::BufferMemoryBarrier2> t_buffers;
+	thread_local std::vector<vk::ImageMemoryBarrier2>  t_images;
+	t_memory.clear();
+	t_buffers.clear();
+	t_images.clear();
+	const auto access = [](vk::AccessFlags flags) { return vk::AccessFlags2 {static_cast<VkAccessFlags>(flags)}; };
+	for (uint32_t i = 0; i < memory_count; i++) {
+		t_memory.push_back({.srcStageMask  = src,
+		                    .srcAccessMask = access(memory[i].srcAccessMask),
+		                    .dstStageMask  = dst,
+		                    .dstAccessMask = access(memory[i].dstAccessMask)});
+	}
+	for (uint32_t i = 0; i < buffer_count; i++) {
+		const auto& b = buffers[i];
+		t_buffers.push_back({.srcStageMask        = src,
+		                     .srcAccessMask       = access(b.srcAccessMask),
+		                     .dstStageMask        = dst,
+		                     .dstAccessMask       = access(b.dstAccessMask),
+		                     .srcQueueFamilyIndex = b.srcQueueFamilyIndex,
+		                     .dstQueueFamilyIndex = b.dstQueueFamilyIndex,
+		                     .buffer              = b.buffer,
+		                     .offset              = b.offset,
+		                     .size                = b.size});
+	}
+	for (uint32_t i = 0; i < image_count; i++) {
+		const auto& b = images[i];
+		t_images.push_back({.srcStageMask        = src,
+		                    .srcAccessMask       = access(b.srcAccessMask),
+		                    .dstStageMask        = dst,
+		                    .dstAccessMask       = access(b.dstAccessMask),
+		                    .oldLayout           = b.oldLayout,
+		                    .newLayout           = b.newLayout,
+		                    .srcQueueFamilyIndex = b.srcQueueFamilyIndex,
+		                    .dstQueueFamilyIndex = b.dstQueueFamilyIndex,
+		                    .image               = b.image,
+		                    .subresourceRange    = b.subresourceRange});
+	}
+	vk::DependencyInfo info {};
+	info.dependencyFlags          = dependency;
+	info.memoryBarrierCount       = memory_count;
+	info.pMemoryBarriers          = t_memory.data();
+	info.bufferMemoryBarrierCount = buffer_count;
+	info.pBufferMemoryBarriers    = t_buffers.data();
+	info.imageMemoryBarrierCount  = image_count;
+	info.pImageMemoryBarriers     = t_images.data();
+	m_stream->AddBarrier(info);
 }
 
 void CommandRecorder::pipelineBarrier2(const vk::DependencyInfo& dependency) const {
-	const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
 	KYTY_FRAME_STAGE(Barriers);
-	Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
 	++t_recorded_barriers;
 	if (BarrierCensus::Enabled()) {
 		BarrierCensus::Note(m_stream, m_stream != nullptr ? m_stream->CommandCount() : 0, dependency);
 	}
 	if (m_stream == nullptr) {
+		const StampAfter stamp_after(*this, Common::FrameProfile::GpuOp::Barrier);
+		Common::FrameProfile::Count(Common::FrameProfile::Counter::Barriers);
 		m_direct.pipelineBarrier2(dependency);
 		return;
 	}
-	EXIT_IF(dependency.pNext != nullptr);
-	m_stream->Reserve(
-	    CommandStream::RoundUp(sizeof(vk::DependencyInfo)) +
-	    CommandStream::RoundUp(sizeof(vk::MemoryBarrier2) * dependency.memoryBarrierCount) +
-	    CommandStream::RoundUp(sizeof(vk::BufferMemoryBarrier2) *
-	                           dependency.bufferMemoryBarrierCount) +
-	    CommandStream::RoundUp(sizeof(vk::ImageMemoryBarrier2) * dependency.imageMemoryBarrierCount) +
-	    128);
-	auto* copy                  = m_stream->CopyUnchecked(&dependency, 1);
-	copy->pMemoryBarriers       = m_stream->CopyUnchecked(dependency.pMemoryBarriers,
-	                                                      dependency.memoryBarrierCount);
-	copy->pBufferMemoryBarriers = m_stream->CopyUnchecked(dependency.pBufferMemoryBarriers,
-	                                                      dependency.bufferMemoryBarrierCount);
-	copy->pImageMemoryBarriers  = m_stream->CopyUnchecked(dependency.pImageMemoryBarriers,
-	                                                      dependency.imageMemoryBarrierCount);
-	const vk::DependencyInfo* info = copy;
-	m_stream->RecordUnchecked([=](vk::CommandBuffer c) { c.pipelineBarrier2(info); });
+	m_stream->AddBarrier(dependency);
 }
 
 void CommandRecorder::bindDescriptorSets(vk::PipelineBindPoint bind_point,
