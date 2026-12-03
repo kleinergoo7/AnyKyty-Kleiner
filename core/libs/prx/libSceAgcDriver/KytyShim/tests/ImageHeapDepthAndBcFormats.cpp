@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +40,8 @@ namespace Libs::Graphics::ImageHeapReadsHelpers {
 ImageId       ImageOf(const ImageHeap& heap, uint32_t slot);
 const Buffer* SlotBuffer(const ImageHeap& heap, uint64_t address);
 void          Fill(ImageHeap& heap, CommandBuffer& command);
+void          SaturateHeap(ImageHeap& heap);
+void          RestoreHeap(ImageHeap& heap);
 }
 
 namespace {
@@ -1144,6 +1147,29 @@ void VerifyTranslatedSpirvHeap(std::span<const uint32_t> code, const std::array<
 	      std::string(label) + ": translated SPIR-V validates (" + messages + ")");
 }
 
+constexpr std::array<uint32_t, 18> TranslatedSample4Srt {
+    0xf40c0600u, 0xfa000000u, 0xbf8cc07fu, 0xbe9403ffu, 0x51060000u, 0x360c008fu, 0x7e0e0d06u, 0x060e0ef0u,
+    0x100e0effu, 0x3d800000u, 0x7e1002f0u, 0xf09c0f08u, 0x00660207u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u,
+    0x8002020au, 0xbf810000u,
+};
+
+constexpr std::array<uint32_t, 7> GpuCopyWords {
+    0x34020082u, 0xe0301000u, 0x80000201u, 0xbf8c0000u, 0xe0701000u, 0x80010201u, 0xbf810000u,
+};
+
+constexpr std::array<uint32_t, 26> TableSelectRead {
+    0x7e020280u, 0x7e040280u, 0x7da8000cu, 0xbf880015u, 0xe0302000u, 0x80010200u, 0xbe94047eu, 0xbf8c3f70u,
+    0x7ed40502u, 0x7d8404f9u, 0x06868e6au, 0xbe90240eu, 0x8f6a856au, 0xf42c0600u, 0xd4000000u, 0xbf8cc07fu,
+    0xf0001f08u, 0x00060400u, 0x8afe0e10u, 0xbf89fff4u, 0xbefe0414u, 0x34140084u, 0xbf8c3f70u, 0xe0781000u,
+    0x8002040au, 0xbf810000u,
+};
+
+std::array<uint32_t, 4> RawBufferDesc(uint64_t address, uint32_t stride, uint32_t records, uint32_t bounds = 3u) {
+	return {static_cast<uint32_t>(address), static_cast<uint32_t>((address >> 32u) & 0xffffu) | (stride << 16u),
+	        records,
+	        SwizzleRgba | (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 12u) | (1u << 24u) | (bounds << 28u)};
+}
+
 std::array<uint32_t, 4> OutputBufferDesc(uint64_t address) {
 	return {static_cast<uint32_t>(address), static_cast<uint32_t>((address >> 32u) & 0xffffu), Lanes * 16u,
 	        SwizzleRgba | (static_cast<uint32_t>(Prospero::BufferFormat::k32UInt) << 12u) | (1u << 24u) | (3u << 28u)};
@@ -1177,6 +1203,10 @@ void CheckTranslatedHeapFormats(GraphicContext& graphics, uint64_t base, uint64_
 	const uint64_t sample_addr   = install(code_base + 0x200u, TranslatedSample4);
 	const uint64_t cmp_addr      = install(code_base + 0x300u, TranslatedDepthCompare);
 	const uint64_t pcf_addr      = install(code_base + 0x400u, TranslatedDepthComparePcf);
+
+	const uint64_t sample_srt_addr = install(code_base + 0x500u, TranslatedSample4Srt);
+	const uint64_t gpu_copy_addr   = install(code_base + 0x600u, GpuCopyWords);
+	const uint64_t select_addr     = install(code_base + 0x700u, TableSelectRead);
 
 	std::array<uint16_t, TexWidth * TexHeight> d16_data {};
 	std::array<float, TexWidth * TexHeight>    d32_data {};
@@ -1268,6 +1298,51 @@ void CheckTranslatedHeapFormats(GraphicContext& graphics, uint64_t base, uint64_
 			                                  SwizzleDepth);
 			const auto loaded  = dispatch_and_read(load_addr, sample_user(desc, {}));
 			const auto sampled = dispatch_and_read(sample_addr, sample_user(desc, SamplerDesc(0u, false, false)));
+			{
+				auto& executor = context.GetRenderExecutor();
+				std::array<uint32_t, Lanes * 4u> sentinel {};
+				sentinel.fill(0xdeadbeefu);
+				Memory::WriteBacking(output_addr, sentinel.data(), sizeof(sentinel));
+				cache.InvalidateMemory(output_addr, sizeof(sentinel));
+				const auto user = sample_user(desc, SamplerDesc(0u, false, false));
+				shaders.SetCsShader({.data_addr = sample_addr,
+				                     .num_thread_x = Lanes,
+				                     .num_thread_y = 1u,
+				                     .num_thread_z = 1u,
+				                     .wave_size = 64u,
+				                     .user_sgpr = 16u});
+				for (uint32_t i = 0; i < 16u; ++i) shaders.SetCsUserSgpr(i, user[i]);
+				const uint32_t groups[3] {1u, 1u, 1u};
+				const auto     before   = RenderExecutor::ResolveCounters();
+				auto*          resolved = executor.ResolveDispatchAhead(cp.GetCtx(), cp.GetShCtx(), groups, 0x41u, false);
+				Check(resolved != nullptr,
+				      std::string(dc.label) + ": ResolveDispatchAhead resolves heap-reading compute stage ahead");
+				if (resolved != nullptr) {
+					scheduler.Begin(cp.GetCtx(), cp.GetUcfg(), cp.GetShCtx());
+					executor.BeginAheadOperation(resolved, Libs::Graphics::RenderExecutor::AheadNote::Prepared);
+					executor.DispatchDirect(scheduler.Current(), 1u, 1u, 1u, 0x41u, false);
+					executor.EndAheadOperation();
+					Libs::Graphics::RenderExecutor::ReleaseResolvedDraw(resolved);
+					scheduler.Flush();
+					const auto after = RenderExecutor::ResolveCounters();
+					Check(after.used[1] == before.used[1] + 1u,
+					      std::string(dc.label) + ": execute consumed resolved ahead dispatch");
+					Check(after.here_total[1] == before.here_total[1] &&
+					          after.here_revalidation[1] == before.here_revalidation[1] &&
+					          after.ahead_image_heap_refused[1] == before.ahead_image_heap_refused[1],
+					      std::string(dc.label) + ": ahead dispatch executed without execute-resolve or ImageHeap refusal");
+					cache.ReadMemory(output_addr, sizeof(sentinel));
+					std::vector<std::array<float, 4>> ahead_out(Lanes);
+					Check(Memory::TryReadBacking(output_addr, ahead_out.data(),
+					                             ahead_out.size() * sizeof(std::array<float, 4>)),
+					      "translated ahead: read back GPU dispatch output");
+					for (uint32_t lane = 0; lane < Lanes; ++lane) {
+						const float expected = dc.is_d16 ? ExpectedD16(lane % TexWidth) : ExpectedD32(lane % TexWidth);
+						Check(Near(ahead_out[lane][0], expected, 1e-4f),
+						      std::string(dc.label) + " ahead IMAGE_SAMPLE_LZ lane=" + std::to_string(lane));
+					}
+				}
+			}
 			const auto cmp_lt  = dispatch_and_read(cmp_addr, sample_user(desc, SamplerDesc(1u, false, false)));
 			const auto cmp_gt  = dispatch_and_read(cmp_addr, sample_user(desc, SamplerDesc(4u, false, false)));
 			const auto cmp_pcf = dispatch_and_read(pcf_addr, sample_user(desc, SamplerDesc(1u, true, false)));
@@ -1468,6 +1543,341 @@ void CheckTranslatedHeapFormats(GraphicContext& graphics, uint64_t base, uint64_
 			std::printf("%s: verified translated BC7_UNORM (mip0/mip1) and BC7_SRGB (sRGB + skip_degamma)\n", g_name);
 		}
 
+		{
+			BeginSection();
+			auto&          executor = context.GetRenderExecutor();
+			const uint32_t groups[3] {1u, 1u, 1u};
+			const uint64_t ab_addr = alloc(0x80000u);
+			(void)CreateDepthTargetWithValues(
+			    context, graphics, scheduler, ab_addr, vk::Format::eD32Sfloat, Prospero::BufferFormat::k32Float, 4u,
+			    std::span<const std::byte>(std::as_bytes(std::span(d32_data))), false);
+			const auto ab_desc = MakeTextureDesc(ab_addr, Prospero::BufferFormat::k32Float, TexWidth, TexHeight,
+			                                     Prospero::TileMode::kDepth, SwizzleDepth);
+			const auto ab_user = sample_user(ab_desc, SamplerDesc(0u, false, false));
+			(void)dispatch_and_read(sample_addr, ab_user);
+			constexpr uint32_t Iterations = 200u;
+			const auto         set_sample = [&] {
+                shaders.SetCsShader({.data_addr = sample_addr,
+                                     .num_thread_x = Lanes,
+                                     .num_thread_y = 1u,
+                                     .num_thread_z = 1u,
+                                     .wave_size = 64u,
+                                     .user_sgpr = 16u});
+                for (uint32_t i = 0; i < 16u; ++i) shaders.SetCsUserSgpr(i, ab_user[i]);
+			};
+			const auto a_before = RenderExecutor::ResolveCounters();
+			const auto a_t0     = std::chrono::steady_clock::now();
+			scheduler.Begin(cp.GetCtx(), cp.GetUcfg(), cp.GetShCtx());
+			for (uint32_t it = 0; it < Iterations; ++it) {
+				set_sample();
+				auto* resolved = executor.ResolveDispatchAhead(cp.GetCtx(), cp.GetShCtx(), groups, 0x41u, false);
+				Check(resolved != nullptr, "ahead A/B ResolveDispatchAhead succeeded");
+				if (resolved != nullptr) {
+					executor.BeginAheadOperation(resolved, RenderExecutor::AheadNote::Prepared);
+					executor.DispatchDirect(scheduler.Current(), 1u, 1u, 1u, 0x41u, false);
+					executor.EndAheadOperation();
+					RenderExecutor::ReleaseResolvedDraw(resolved);
+				}
+			}
+			scheduler.Flush();
+			scheduler.Finish();
+			const auto a_wall_ns =
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - a_t0).count();
+			const auto a_after = RenderExecutor::ResolveCounters();
+
+			const auto b_before = RenderExecutor::ResolveCounters();
+			const auto b_t0     = std::chrono::steady_clock::now();
+			scheduler.Begin(cp.GetCtx(), cp.GetUcfg(), cp.GetShCtx());
+			for (uint32_t it = 0; it < Iterations; ++it) {
+				set_sample();
+				executor.DispatchDirect(scheduler.Current(), 1u, 1u, 1u, 0x41u, false);
+			}
+			scheduler.Flush();
+			scheduler.Finish();
+			const auto b_wall_ns =
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - b_t0).count();
+			const auto b_after = RenderExecutor::ResolveCounters();
+
+			Check(a_after.used[1] - a_before.used[1] == Iterations &&
+			          a_after.here_total[1] == a_before.here_total[1] &&
+			          a_after.here_revalidation[1] == a_before.here_revalidation[1] &&
+			          a_after.ahead_image_heap_refused[1] == a_before.ahead_image_heap_refused[1],
+			      "ahead A/B: 200 ahead dispatches used ahead result with 0 execute resolves and 0 ImageHeap refusals");
+			Check(b_after.used[1] == b_before.used[1] && b_after.here_total[1] - b_before.here_total[1] == Iterations,
+			      "ahead A/B: 200 execute-only dispatches resolved on execute");
+			std::printf(
+			    "%s: 200-iter warm A/B ahead(used=%llu here=%llu here_ns=%llu wall_ns=%llu) vs "
+			    "exec_only(used=%llu here=%llu here_ns=%llu wall_ns=%llu)\n",
+			    g_name, static_cast<unsigned long long>(a_after.used[1] - a_before.used[1]),
+			    static_cast<unsigned long long>(a_after.here_total[1] - a_before.here_total[1]),
+			    static_cast<unsigned long long>(a_after.here_ns[1] - a_before.here_ns[1]),
+			    static_cast<unsigned long long>(a_wall_ns),
+			    static_cast<unsigned long long>(b_after.used[1] - b_before.used[1]),
+			    static_cast<unsigned long long>(b_after.here_total[1] - b_before.here_total[1]),
+			    static_cast<unsigned long long>(b_after.here_ns[1] - b_before.here_ns[1]),
+			    static_cast<unsigned long long>(b_wall_ns));
+		}
+
+		{
+			BeginSection();
+			auto&          executor     = context.GetRenderExecutor();
+			const uint32_t groups[3]    = {1u, 1u, 1u};
+			const uint64_t tex_a_addr   = alloc(0x10000u);
+			const uint64_t tex_b_addr   = alloc(0x10000u);
+			const uint64_t tex_c_addr   = alloc(0x10000u);
+			const uint64_t table_addr   = alloc(0x10000u);
+			const uint64_t stage_addr   = alloc(0x10000u);
+			const uint64_t mat_addr     = alloc(0x10000u);
+			const uint64_t sat_tab_addr = alloc(0x10000u);
+			std::array<uint32_t, Lanes> tex_a_vals {};
+			std::array<uint32_t, Lanes> tex_b_vals {};
+			std::array<uint32_t, Lanes> tex_c_vals {};
+			std::array<uint32_t, Lanes> mat_vals {};
+			for (uint32_t lane = 0; lane < Lanes; ++lane) {
+				tex_a_vals[lane] = 0x10000000u + lane;
+				tex_b_vals[lane] = 0x20000000u + lane;
+				tex_c_vals[lane] = 0x30000000u + lane;
+			}
+			Memory::WriteBacking(tex_a_addr, tex_a_vals.data(), sizeof(tex_a_vals));
+			Memory::WriteBacking(tex_b_addr, tex_b_vals.data(), sizeof(tex_b_vals));
+			Memory::WriteBacking(tex_c_addr, tex_c_vals.data(), sizeof(tex_c_vals));
+			Memory::WriteBacking(mat_addr, mat_vals.data(), sizeof(mat_vals));
+			cache.InvalidateMemory(tex_a_addr, sizeof(tex_a_vals));
+			cache.InvalidateMemory(tex_b_addr, sizeof(tex_b_vals));
+			cache.InvalidateMemory(tex_c_addr, sizeof(tex_c_vals));
+			cache.InvalidateMemory(mat_addr, sizeof(mat_vals));
+
+			const auto desc_a = MakeTextureDesc(tex_a_addr, Prospero::BufferFormat::k32UInt, Lanes, 1u);
+			const auto desc_b = MakeTextureDesc(tex_b_addr, Prospero::BufferFormat::k32UInt, Lanes, 1u);
+			const auto desc_c = MakeTextureDesc(tex_c_addr, Prospero::BufferFormat::k32UInt, Lanes, 1u);
+
+			auto make_select_user = [&](uint64_t tab_addr) {
+				std::array<uint32_t, 16> user {};
+				const auto tab_buf = RawBufferDesc(tab_addr, 0u, 8u * 32u);
+				const auto mat_buf = RawBufferDesc(mat_addr, 4u, Lanes, 0u);
+				const auto out_buf = OutputBufferDesc(output_addr);
+				std::copy(tab_buf.begin(), tab_buf.end(), user.begin());
+				std::copy(mat_buf.begin(), mat_buf.end(), user.begin() + 4u);
+				std::copy(out_buf.begin(), out_buf.end(), user.begin() + 8u);
+				user[12] = Lanes;
+				return user;
+			};
+
+			std::array<uint32_t, 64> table_init {};
+			std::copy_n(desc_a.dwords.begin(), 8u, table_init.begin());
+			std::copy_n(desc_b.dwords.begin(), 8u, table_init.begin() + 8u);
+			Memory::WriteBacking(table_addr, table_init.data(), sizeof(table_init));
+			cache.InvalidateMemory(table_addr, sizeof(table_init));
+			const auto warm_out = dispatch_and_read(select_addr, make_select_user(table_addr));
+			for (uint32_t lane = 0; lane < Lanes; ++lane) {
+				uint32_t got = 0u;
+				std::memcpy(&got, &warm_out[lane][0], sizeof(got));
+				Check(got == tex_a_vals[lane], "select warm lane=" + std::to_string(lane));
+			}
+
+			Memory::WriteBacking(stage_addr, desc_b.dwords.data(), 32u);
+			cache.InvalidateMemory(stage_addr, 32u);
+			std::array<uint32_t, 8> zero_tsharp {};
+			Memory::WriteBacking(table_addr, zero_tsharp.data(), 32u);
+			cache.InvalidateMemory(table_addr, 32u);
+			std::array<uint32_t, Lanes * 4u> sentinel {};
+			sentinel.fill(0xdeadbeefu);
+			Memory::WriteBacking(output_addr, sentinel.data(), sizeof(sentinel));
+			cache.InvalidateMemory(output_addr, sizeof(sentinel));
+
+			scheduler.Begin(cp.GetCtx(), cp.GetUcfg(), cp.GetShCtx());
+			const auto copy_src = RawBufferDesc(stage_addr, 0u, 32u);
+			const auto copy_dst = RawBufferDesc(table_addr, 0u, 32u);
+			shaders.SetCsShader({.data_addr = gpu_copy_addr,
+			                     .num_thread_x = 8u,
+			                     .num_thread_y = 1u,
+			                     .num_thread_z = 1u,
+			                     .wave_size = 64u,
+			                     .user_sgpr = 8u});
+			for (uint32_t i = 0; i < 4u; ++i) {
+				shaders.SetCsUserSgpr(i, copy_src[i]);
+				shaders.SetCsUserSgpr(4u + i, copy_dst[i]);
+			}
+			executor.DispatchDirect(scheduler.Current(), 1u, 1u, 1u, 0x41u, false);
+
+			const auto sel_user = make_select_user(table_addr);
+			shaders.SetCsShader({.data_addr = select_addr,
+			                     .num_thread_x = Lanes,
+			                     .num_thread_y = 1u,
+			                     .num_thread_z = 1u,
+			                     .wave_size = 64u,
+			                     .user_sgpr = 16u});
+			for (uint32_t i = 0; i < 16u; ++i) shaders.SetCsUserSgpr(i, sel_user[i]);
+
+			const auto before_tick = RenderExecutor::ResolveCounters();
+			auto*      resolved_tick =
+			    executor.ResolveDispatchAhead(cp.GetCtx(), cp.GetShCtx(), groups, 0x41u, false);
+			Check(resolved_tick != nullptr,
+			      "same-tick GPU-written fixed-arm table resolves ahead without reading table entries");
+			if (resolved_tick != nullptr) {
+				executor.BeginAheadOperation(resolved_tick, RenderExecutor::AheadNote::Prepared);
+				executor.DispatchDirect(scheduler.Current(), 1u, 1u, 1u, 0x41u, false);
+				executor.EndAheadOperation();
+				RenderExecutor::ReleaseResolvedDraw(resolved_tick);
+			}
+			scheduler.Flush();
+			const auto after_tick = RenderExecutor::ResolveCounters();
+			Check(after_tick.used[1] == before_tick.used[1] + 1u &&
+			          after_tick.here_total[1] == before_tick.here_total[1] &&
+			          after_tick.here_revalidation[1] == before_tick.here_revalidation[1],
+			      "same-tick GPU-written fixed-arm table consumes ahead resolution at execute");
+			cache.ReadMemory(output_addr, sizeof(sentinel));
+			std::vector<std::array<uint32_t, 4>> tick_out(Lanes);
+			Check(Memory::TryReadBacking(output_addr, tick_out.data(), tick_out.size() * sizeof(std::array<uint32_t, 4>)),
+			      "same-tick table readback");
+			for (uint32_t lane = 0; lane < Lanes; ++lane) {
+				Check(tick_out[lane][0] == tex_b_vals[lane],
+				      "same-tick GPU-written table lane=" + std::to_string(lane) + " got=" +
+				          std::to_string(tick_out[lane][0]) + " exp=" + std::to_string(tex_b_vals[lane]));
+			}
+
+			std::array<uint32_t, 64> sat_table_init {};
+			std::copy_n(desc_c.dwords.begin(), 8u, sat_table_init.begin());
+			Memory::WriteBacking(sat_tab_addr, sat_table_init.data(), sizeof(sat_table_init));
+			cache.InvalidateMemory(sat_tab_addr, sizeof(sat_table_init));
+			Memory::WriteBacking(output_addr, sentinel.data(), sizeof(sentinel));
+			cache.InvalidateMemory(output_addr, sizeof(sentinel));
+			const auto sat_user = make_select_user(sat_tab_addr);
+			shaders.SetCsShader({.data_addr = select_addr,
+			                     .num_thread_x = Lanes,
+			                     .num_thread_y = 1u,
+			                     .num_thread_z = 1u,
+			                     .wave_size = 64u,
+			                     .user_sgpr = 16u});
+			for (uint32_t i = 0; i < 16u; ++i) shaders.SetCsUserSgpr(i, sat_user[i]);
+			auto* resolved_sat = executor.ResolveDispatchAhead(cp.GetCtx(), cp.GetShCtx(), groups, 0x41u, false);
+			Check(resolved_sat != nullptr, "saturated heap case resolves ahead while heap is healthy");
+			if (resolved_sat != nullptr) {
+				struct HeapRestoreGuard {
+					ImageHeap& target;
+					bool       active = true;
+					~HeapRestoreGuard() {
+						if (active) Help::RestoreHeap(target);
+					}
+				} guard {heap};
+				Help::SaturateHeap(heap);
+				const auto before_sat = RenderExecutor::ResolveCounters();
+				scheduler.Begin(cp.GetCtx(), cp.GetUcfg(), cp.GetShCtx());
+				executor.BeginAheadOperation(resolved_sat, RenderExecutor::AheadNote::Prepared);
+				executor.DispatchDirect(scheduler.Current(), 1u, 1u, 1u, 0x41u, false);
+				executor.EndAheadOperation();
+				RenderExecutor::ReleaseResolvedDraw(resolved_sat);
+				scheduler.Flush();
+				const auto after_sat = RenderExecutor::ResolveCounters();
+				guard.active         = false;
+				Help::RestoreHeap(heap);
+				Check(after_sat.used[1] == before_sat.used[1] &&
+				          after_sat.here_revalidation[1] == before_sat.here_revalidation[1] + 1u &&
+				          after_sat.here_total[1] == before_sat.here_total[1] + 1u,
+				      "saturated ImageHeap fails deferred acquisition and re-resolves via ExecuteCause::Revalidation");
+				cache.ReadMemory(output_addr, sizeof(sentinel));
+				std::vector<std::array<uint32_t, 4>> sat_out(Lanes);
+				Check(Memory::TryReadBacking(output_addr, sat_out.data(), sat_out.size() * sizeof(std::array<uint32_t, 4>)),
+				      "saturated heap fallback readback");
+				for (uint32_t lane = 0; lane < Lanes; ++lane) {
+					Check(sat_out[lane][0] == tex_c_vals[lane],
+					      "saturated heap non-heap fallback lane=" + std::to_string(lane));
+				}
+			}
+		}
+
+		{
+			BeginSection();
+			auto&          executor   = context.GetRenderExecutor();
+			const uint32_t groups[3]  = {1u, 1u, 1u};
+			const uint64_t flt_a_addr = alloc(0x40000u);
+			const uint64_t flt_b_addr = alloc(0x40000u);
+			const uint64_t srt_addr   = alloc(0x10000u);
+			TileSizeAlign  flt_total {};
+			TileSizeOffset flt_offsets[16] {};
+			TilePaddedSize flt_padded[16] {};
+			TileGetTextureSize(Prospero::BufferFormat::k32Float, TexWidth, TexHeight, 1u, Prospero::TileMode::kLinear,
+			                   &flt_total, flt_offsets, flt_padded);
+			std::vector<uint8_t> flt_a_bytes(flt_total.size, 0u);
+			std::vector<uint8_t> flt_b_bytes(flt_total.size, 0u);
+			std::array<float, TexWidth> flt_a_row {};
+			std::array<float, TexWidth> flt_b_row {};
+			for (uint32_t x = 0; x < TexWidth; ++x) {
+				flt_a_row[x] = 0.25f + 0.01f * static_cast<float>(x);
+				flt_b_row[x] = 0.75f - 0.01f * static_cast<float>(x);
+			}
+			for (uint32_t y = 0; y < TexHeight; ++y) {
+				const size_t row_off = flt_offsets[0].offset + static_cast<size_t>(y) * flt_padded[0].width * sizeof(float);
+				std::memcpy(flt_a_bytes.data() + row_off, flt_a_row.data(), TexWidth * sizeof(float));
+				std::memcpy(flt_b_bytes.data() + row_off, flt_b_row.data(), TexWidth * sizeof(float));
+			}
+			Memory::WriteBacking(flt_a_addr, flt_a_bytes.data(), flt_a_bytes.size());
+			Memory::WriteBacking(flt_b_addr, flt_b_bytes.data(), flt_b_bytes.size());
+			cache.InvalidateMemory(flt_a_addr, flt_a_bytes.size());
+			cache.InvalidateMemory(flt_b_addr, flt_b_bytes.size());
+			const auto flt_a_desc = MakeTextureDesc(flt_a_addr, Prospero::BufferFormat::k32Float, TexWidth, TexHeight);
+			const auto flt_b_desc = MakeTextureDesc(flt_b_addr, Prospero::BufferFormat::k32Float, TexWidth, TexHeight);
+
+			auto make_srt_user = [&] {
+				std::array<uint32_t, 16> user {};
+				user[0]        = static_cast<uint32_t>(srt_addr);
+				user[1]        = static_cast<uint32_t>(srt_addr >> 32u);
+				const auto out = OutputBufferDesc(output_addr);
+				const auto smp = SamplerDesc(0u, false, false);
+				std::copy(out.begin(), out.end(), user.begin() + 8u);
+				std::copy(smp.begin(), smp.end(), user.begin() + 12u);
+				return user;
+			};
+
+			Memory::WriteBacking(srt_addr, flt_a_desc.dwords.data(), 32u);
+			cache.InvalidateMemory(srt_addr, 32u);
+			const auto srt_user = make_srt_user();
+			const auto srt_warm = dispatch_and_read(sample_srt_addr, srt_user);
+			for (uint32_t lane = 0; lane < Lanes; ++lane) {
+				Check(Near(srt_warm[lane][0], flt_a_row[lane % TexWidth], 1e-4f),
+				      "SRT warm lane=" + std::to_string(lane));
+			}
+
+			std::array<uint32_t, Lanes * 4u> sentinel {};
+			sentinel.fill(0xdeadbeefu);
+			Memory::WriteBacking(output_addr, sentinel.data(), sizeof(sentinel));
+			cache.InvalidateMemory(output_addr, sizeof(sentinel));
+			shaders.SetCsShader({.data_addr = sample_srt_addr,
+			                     .num_thread_x = Lanes,
+			                     .num_thread_y = 1u,
+			                     .num_thread_z = 1u,
+			                     .wave_size = 64u,
+			                     .user_sgpr = 16u});
+			for (uint32_t i = 0; i < 16u; ++i) shaders.SetCsUserSgpr(i, srt_user[i]);
+			auto* resolved_srt = executor.ResolveDispatchAhead(cp.GetCtx(), cp.GetShCtx(), groups, 0x41u, false);
+			Check(resolved_srt != nullptr, "SRT T# dispatch resolves ahead");
+			if (resolved_srt != nullptr) {
+				Memory::WriteBacking(srt_addr, flt_b_desc.dwords.data(), 32u);
+				cache.InvalidateMemory(srt_addr, 32u);
+				const auto before_reval = RenderExecutor::ResolveCounters();
+				scheduler.Begin(cp.GetCtx(), cp.GetUcfg(), cp.GetShCtx());
+				executor.BeginAheadOperation(resolved_srt, RenderExecutor::AheadNote::Prepared);
+				executor.DispatchDirect(scheduler.Current(), 1u, 1u, 1u, 0x41u, false);
+				executor.EndAheadOperation();
+				RenderExecutor::ReleaseResolvedDraw(resolved_srt);
+				scheduler.Flush();
+				const auto after_reval = RenderExecutor::ResolveCounters();
+				Check(after_reval.used[1] == before_reval.used[1] &&
+				          after_reval.here_revalidation[1] == before_reval.here_revalidation[1] + 1u &&
+				          after_reval.here_total[1] == before_reval.here_total[1] + 1u,
+				      "mutated guest SRT T# triggers ExecuteCause::Revalidation fallback");
+				cache.ReadMemory(output_addr, sizeof(sentinel));
+				std::vector<std::array<float, 4>> srt_out(Lanes);
+				Check(Memory::TryReadBacking(output_addr, srt_out.data(), srt_out.size() * sizeof(std::array<float, 4>)),
+				      "SRT mutated fallback readback");
+				for (uint32_t lane = 0; lane < Lanes; ++lane) {
+					Check(Near(srt_out[lane][0], flt_b_row[lane % TexWidth], 1e-4f),
+					      "SRT mutated T# lane=" + std::to_string(lane) + " got=" + std::to_string(srt_out[lane][0]) +
+					          " exp=" + std::to_string(flt_b_row[lane % TexWidth]));
+				}
+			}
+		}
+
 		Check(heap.GetHeapStats().allocations > alloc_before,
 		      "translated dispatches allocated live slots in the production fixed image heap");
 		context.UnmapMemory(base, bytes);
@@ -1485,7 +1895,7 @@ extern "C" int RunKytyImageHeapDepthAndBcTest() {
 	Config::Initialize();
 	Config::Load(Config::ConfigOptions {});
 	KytyShimTests::TestVulkanDevice gpu;
-	if (const auto* unavailable = gpu.Initialize(true, true)) {
+	if (const auto* unavailable = gpu.InitializeWithUniformBufferStandardLayout(true, true)) {
 		std::fprintf(stderr, "%s: %s\n", g_name, unavailable);
 		return std::getenv("ANYPS5_REQUIRE_VULKAN") ? 1 : 77;
 	}

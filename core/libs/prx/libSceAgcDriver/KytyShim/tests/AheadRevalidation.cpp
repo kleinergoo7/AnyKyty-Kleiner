@@ -327,6 +327,7 @@ struct RecordingHeap final: IR::ImageHeapSource {
 	uint32_t                     resource = 0;
 	std::vector<uint32_t>        kinds;
 	std::vector<IR::DescriptorValue> values;
+	std::vector<std::vector<IR::DescriptorValue>> call_values;
 	IR::ImageResource            root;
 	uint64_t                     table_base = 0;
 	bool                         table = false;
@@ -347,6 +348,7 @@ struct RecordingHeap final: IR::ImageHeapSource {
 		root     = *list.root;
 		kinds.assign(list.fixed_kinds.begin(), list.fixed_kinds.end());
 		values.assign(list.values.begin(), list.values.end());
+		call_values.emplace_back(list.values.begin(), list.values.end());
 		view = {.slots = 0x4444555566660000ull + ++calls, .slot_count = 2u};
 		return true;
 	}
@@ -421,6 +423,125 @@ void DeferredHeapAcquisition() {
 	auto requests = ahead.heap_requests[0];
 	for (auto& request: requests) request.offset = UINT32_MAX;
 	Check(!Libs::Graphics::PlaceDeferredHeap(module, stale, requests), "a heap root without a deferred request is refused");
+
+	std::vector<Libs::Graphics::DeferredHeapRequest> compute_table_reqs;
+	DeferredImageHeap                                compute_table_heap(compute_table_reqs, false);
+	Check(!compute_table_heap.Refused(), "compute deferred heap starts unrefused");
+	Check(!compute_table_heap.Acquire(
+	          {.base = 0x10000u, .size = 0x100u, .step = 32u, .first = 0u, .count = 4u, .root = &root, .table = true},
+	          view) &&
+	          compute_table_heap.Refused(),
+	      "compute deferred heap refuses bare table acquisition without fixed arms");
+	std::vector<Libs::Graphics::DeferredHeapRequest> compute_var_list_reqs;
+	DeferredImageHeap                                compute_var_list_heap(compute_var_list_reqs, false);
+	Check(!compute_var_list_heap.AcquireList(
+	          {.owner = &ahead, .resource = 0u, .root = &root, .values = std::span(&texture, 1u)}, view) &&
+	          compute_var_list_heap.Refused(),
+	      "compute deferred heap refuses variable list without fixed arms");
+	std::vector<Libs::Graphics::DeferredHeapRequest> compute_ok_reqs;
+	DeferredImageHeap                                compute_ok_heap(compute_ok_reqs, false);
+	Check(compute_ok_heap.Acquire({.base        = 0x10000u,
+	                               .size        = 0x100u,
+	                               .step        = 32u,
+	                               .first       = 0u,
+	                               .count       = 4u,
+	                               .root        = &root,
+	                               .table       = false,
+	                               .fixed_kinds = kinds},
+	                              view) &&
+	          compute_ok_heap.AcquireList({.owner       = &ahead,
+	                                       .resource    = 1u,
+	                                       .root        = &root,
+	                                       .values      = std::span(&texture, 1u),
+	                                       .fixed_kinds = kinds},
+	                                      view) &&
+	          compute_ok_heap.NullSlots(view) && !compute_ok_heap.Refused(),
+	      "compute deferred heap accepts fixed-arm tables, fixed-arm lists, and null slots");
+
+	std::vector<Libs::Graphics::DeferredHeapRequest> generic_reqs;
+	DeferredImageHeap                                generic_heap(generic_reqs, true);
+	Check(!generic_heap.Acquire({.base  = 0x10000u,
+	                             .size  = 0x100u,
+	                             .step  = 32u,
+	                             .first = 0u,
+	                             .count = 4u,
+	                             .root  = &root,
+	                             .table = false},
+	                            view) &&
+	          !generic_heap.Refused(),
+	      "generic deferred heap declines unsupported Acquire without marking Refused");
+	Check(!generic_heap.AcquireList(
+	          {.owner = &ahead, .resource = 0u, .root = &root, .values = std::span(&texture, 1u)}, view) &&
+	          !generic_heap.Refused(),
+	      "generic deferred heap declines variable AcquireList without marking Refused");
+
+	alignas(64) static std::array<uint32_t, 8> tsharp {};
+	tsharp             = {0xaaaaaaaau, 0xbbbbbbbbu, 0xccccccccu, 0xddddddddu,
+	                      0x11111111u, 0x00100100u, 0x00200011u, 0x22222222u};
+	IR::ResourcePlan plan;
+	plan.descriptor_sources.resize(1u);
+	plan.descriptor_refresh.assign(1u, IR::DescriptorRefresh::Image);
+	IR::ImageResource live_res;
+	live_res.source                  = 0u;
+	live_res.heap                    = true;
+	live_res.indirect_root           = 0u;
+	live_res.indirect_mapping_offset = 0u;
+	IR::ImageResource zero_res       = live_res;
+	zero_res.indirect_root           = 1u;
+	zero_res.indirect_mapping_offset = 3u;
+	plan.info.images.push_back(live_res);
+	plan.info.images.push_back(zero_res);
+
+	Libs::Graphics::ProgramResolution refresh_ahead;
+	refresh_ahead.Reset();
+	refresh_ahead.stages   = 1u;
+	refresh_ahead.plans[0] = &plan;
+	auto& refresh_flat     = refresh_ahead.resources[0].flattened_srt;
+	refresh_flat.assign(6u, 0u);
+	refresh_ahead.resources[0].images.resize(2u);
+	refresh_ahead.resources[0].images[0] = {.dwords = tsharp, .dword_count = 8u};
+	refresh_ahead.resources[0].images[1] = {.dword_count = 8u};
+	refresh_ahead.reads.SetStage(0u, &plan);
+	refresh_ahead.reads.RecordLoad(reinterpret_cast<uint64_t>(&tsharp[5]), tsharp[5], IR::DescriptorSlot(0u, 5u));
+	refresh_ahead.reads.RecordLoad(reinterpret_cast<uint64_t>(&tsharp[6]), tsharp[6], IR::DescriptorSlot(0u, 6u));
+	DeferredImageHeap refresh_rec(refresh_ahead.heap_requests[0], false);
+	Check(refresh_rec.AcquireList({.owner       = &refresh_ahead,
+	                               .resource    = 0u,
+	                               .root        = &live_res,
+	                               .values      = std::span(&refresh_ahead.resources[0].images[0], 1u),
+	                               .fixed_kinds = kinds},
+	                              view),
+	      "deferred refresh records live single-image list");
+	WriteView(refresh_flat, 0u, view);
+	Check(refresh_rec.AcquireList({.owner       = &refresh_ahead,
+	                               .resource    = 1u,
+	                               .root        = &zero_res,
+	                               .values      = std::span(&refresh_ahead.resources[0].images[1], 1u),
+	                               .fixed_kinds = kinds},
+	                              view),
+	      "deferred refresh records null single-image list");
+	WriteView(refresh_flat, 3u, view);
+	Libs::Graphics::ShaderModule refresh_module;
+	refresh_module.info.info.images = {live_res, zero_res};
+	Check(Libs::Graphics::PlaceDeferredHeap(refresh_module, refresh_ahead.resources[0], refresh_ahead.heap_requests[0]),
+	      "deferred refresh places both heap roots");
+	const uint32_t new_w5 = tsharp[5] ^ 0x00001200u;
+	const uint32_t new_w6 = tsharp[6] ^ 0x00000024u;
+	tsharp[5]             = new_w5;
+	tsharp[6]             = new_w6;
+	Check(refresh_ahead.Revalidate() && refresh_ahead.refreshed_words,
+	      "image T# refreshable bits revalidate and schedule refresh");
+	RecordingHeap refreshed_heap;
+	Check(refresh_ahead.AcquireDeferredHeap(refreshed_heap) && refreshed_heap.call_values.size() == 2u,
+	      "deferred refresh acquires updated heap lists at dispatch");
+	Check(refreshed_heap.call_values[0].size() == 1u &&
+	          refreshed_heap.call_values[0][0].dwords[5] == new_w5 &&
+	          refreshed_heap.call_values[0][0].dwords[6] == new_w6,
+	      "Refreshed T# words 5 and 6 propagate to deferred single-image heap list");
+	Check(refreshed_heap.call_values[1].size() == 1u &&
+	          std::ranges::all_of(refreshed_heap.call_values[1][0].dwords,
+	                              [](uint32_t dword) { return dword == 0u; }),
+	      "null all-zero T# in deferred heap list remains all zeroes after refresh");
 }
 
 }
