@@ -48,6 +48,7 @@ class RenderContext;
 class CommandScheduler;
 struct RenderExecutorTestAccess;
 struct IndirectThreadPass;
+class RtOffAmbient;
 class RayTracingCheck;
 class WaveSplitCheck;
 
@@ -1019,6 +1020,7 @@ private:
 	uint64_t m_draw_window           = 0;
 	std::unique_ptr<IndirectThreadPass, void (*)(IndirectThreadPass*)> m_indirect_thread_pass {
 	    nullptr, nullptr};
+	std::unique_ptr<RtOffAmbient, void (*)(RtOffAmbient*)> m_rt_off_ambient {nullptr, nullptr};
 	struct ThinDispatches;
 	std::unique_ptr<ThinDispatches, void (*)(ThinDispatches*)> m_thin {nullptr, nullptr};
 	ThinDispatches& OwnThin();

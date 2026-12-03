@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/rayTracingCheck.h"
+#include "graphics/host_gpu/renderer/rtOffAmbient.h"
 #include "graphics/host_gpu/renderer/waveSplitCheck.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -796,6 +797,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 			vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 		}
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 1 : 3);
+		if (rt_pass == 0) {
+			RunRtOffAmbient(m_rt_off_ambient, m_context, vk_buffer, *input_info.stage.module, bindings);
+		}
 		NoteLinkedDispatch(*input_info.stage.module, pipeline);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 		if (rt_pass == 1) {
@@ -1138,6 +1142,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.NoteFirstGuestCommand(true);
 	vk_buffer.dispatchIndirect(stream.Handle(), scratch_offset);
+	RunRtOffAmbient(m_rt_off_ambient, m_context, vk_buffer, *input_info.stage.module, bindings);
 	NoteLinkedDispatch(*input_info.stage.module, pipeline);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
@@ -1321,6 +1326,9 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 0 : 2);
 		m_context.NoteFirstGuestCommand(true);
 		vk_buffer.dispatchIndirect(dispatch_buffer, dispatch_offset);
+		if (rt_pass == 0) {
+			RunRtOffAmbient(m_rt_off_ambient, m_context, vk_buffer, *input_info.stage.module, bindings);
+		}
 		NoteLinkedDispatch(*input_info.stage.module, pipeline);
 		if (rt_pass == 5 || rt_pass == 6) m_generic_check->Timestamp(vk_buffer, rt_pass == 5 ? 1 : 3);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
