@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -305,7 +306,7 @@ struct State {
 	std::thread                    writer;
 };
 
-State*                    g_state = nullptr;
+std::atomic<State*>       g_state {nullptr};
 std::once_flag            g_configure_once;
 std::mutex                g_start_mutex;
 thread_local ThreadKind   t_kind       = ThreadKind::Other;
@@ -370,7 +371,7 @@ void Reset(ThreadState& state) noexcept {
 }
 
 ThreadState* Attach() noexcept {
-	auto* global = g_state;
+	auto* global = g_state.load(std::memory_order_acquire);
 	if (global == nullptr || t_dead) return nullptr;
 	if (t_full_epoch == global->free_epoch.load(std::memory_order_acquire)) return nullptr;
 	uint32_t index  = UINT32_MAX;
@@ -1259,12 +1260,12 @@ void NoteSubmit() noexcept {
 }
 
 void SetGauge(Gauge gauge, uint64_t value) noexcept {
-	auto* global = g_state;
+	auto* global = g_state.load(std::memory_order_acquire);
 	if (global != nullptr) global->gauges[static_cast<size_t>(gauge)].store(value, std::memory_order_relaxed);
 }
 
 void Event(EventKind kind, OpKind op, uint64_t shader, uint64_t variant, double ms, std::string_view cause) noexcept {
-	auto* global = g_state;
+	auto* global = g_state.load(std::memory_order_acquire);
 	if (global == nullptr) return;
 	std::scoped_lock lock(global->event_mutex);
 	const auto       seq   = global->event_seq++;
@@ -1279,7 +1280,7 @@ void Event(EventKind kind, OpKind op, uint64_t shader, uint64_t variant, double 
 }
 
 void Tally(EventKind kind, OpKind op, uint64_t shader, std::string_view cause, std::string_view detail) noexcept {
-	auto* global = g_state;
+	auto* global = g_state.load(std::memory_order_acquire);
 	if (global == nullptr) return;
 	cause            = cause.substr(0, sizeof(TallyEntry::cause) - 1);
 	detail           = detail.substr(0, sizeof(TallyEntry::detail) - 1);
@@ -1336,7 +1337,7 @@ namespace {
 
 bool StartAt(const std::string& directory, uint32_t gpu_every, uint32_t partial_ms, uint64_t rotate_bytes) {
 	std::scoped_lock lock(g_start_mutex);
-	if (g_state != nullptr) return false;
+	if (g_state.load(std::memory_order_relaxed) != nullptr) return false;
 	std::error_code error;
 	std::filesystem::create_directories(directory, error);
 	const auto path = (std::filesystem::path(directory) / "frames.jsonl").string();
@@ -1364,7 +1365,7 @@ bool StartAt(const std::string& directory, uint32_t gpu_every, uint32_t partial_
 	std::fwrite(state->meta.data(), 1, state->meta.size(), file);
 	std::fflush(file);
 	state->file_bytes = state->meta.size();
-	g_state           = state;
+	g_state.store(state, std::memory_order_release);
 	state->writer     = std::thread([state] { Writer(*state).Run(); });
 	Detail::g_on.store(true, std::memory_order_release);
 	std::fprintf(stderr,
@@ -1430,7 +1431,7 @@ void NameThread(const char* name) noexcept {
 
 void Stop() {
 	std::scoped_lock lock(g_start_mutex);
-	auto* state = g_state;
+	auto* state = g_state.load(std::memory_order_acquire);
 	if (state == nullptr || state->stopping.load(std::memory_order_relaxed)) return;
 	Detail::g_gpu_ops.store(false, std::memory_order_release);
 	state->stopping.store(true, std::memory_order_release);
@@ -1442,22 +1443,22 @@ void Stop() {
 }
 
 uint32_t GpuEvery() noexcept {
-	auto* state = g_state;
+	auto* state = g_state.load(std::memory_order_acquire);
 	return state != nullptr && On() ? state->gpu_every : 0;
 }
 
 uint64_t OpenFrame() noexcept {
-	auto* state = g_state;
+	auto* state = g_state.load(std::memory_order_acquire);
 	return state != nullptr ? state->frame.load(std::memory_order_relaxed) + 1 : 0;
 }
 
 void SetGpuTimer(GpuTimer* timer) noexcept {
-	auto* state = g_state;
+	auto* state = g_state.load(std::memory_order_acquire);
 	if (state != nullptr) state->gpu_timer.store(timer, std::memory_order_release);
 }
 
 void EndFrame(int32_t gpu_slot) noexcept {
-	auto* global = g_state;
+	auto* global = g_state.load(std::memory_order_acquire);
 	if (global == nullptr || !On()) return;
 	auto*      state = Current();
 	const auto now   = Tsc();
