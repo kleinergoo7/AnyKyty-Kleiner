@@ -111,22 +111,24 @@ static uint32_t pattern(uint32_t seed, size_t index) {
 }
 
 int main(void) {
-    const uint64_t host_import_start = time_ns();
+    const uint64_t memfd_start = time_ns();
     int file = memfd_create("host-import-copy-latency", MFD_ALLOW_SEALING | MFD_CLOEXEC);
     if (file < 0 || ftruncate(file, FileBytes) ||
         fcntl(file, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW)) {
         perror("sealed memfd"); return 1;
     }
+    const uint64_t export_start = time_ns();
     int exporter = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
     struct udmabuf_create export_info = { .memfd = file, .flags = UDMABUF_FLAGS_CLOEXEC, .offset = Guard, .size = Bytes };
     int dma = exporter < 0 ? -1 : ioctl(exporter, UDMABUF_CREATE, &export_info);
     if (dma < 0) { perror("udmabuf export"); return 1; }
     close(exporter);
+    const uint64_t map_start = time_ns();
     int dma_sync = dup(dma);
     require(dma_sync >= 0, "could not retain a DMA-BUF descriptor for CPU synchronization");
     uint32_t *imported_cpu = mmap(NULL, Bytes, PROT_READ | PROT_WRITE, MAP_SHARED, dma_sync, 0);
     require(imported_cpu != MAP_FAILED, "could not map the exported DMA-BUF");
-    const uint64_t host_import_ns = time_ns() - host_import_start;
+    const uint64_t map_ns = time_ns() - map_start;
 
     VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3 };
     VkInstanceCreateInfo instance_info = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
@@ -217,9 +219,10 @@ int main(void) {
     const uint64_t staging_start = time_ns();
     OwnedBuffer staging = make_buffer(device, &properties, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, vram);
     OwnedBuffer local = make_buffer(device, &properties, transfer, vram, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-    fprintf(stderr, "setup_bytes=%d export_and_map_ns=%" PRIu64 " vulkan_import_ns=%" PRIu64
-                    " staging_pair_ns=%" PRIu64 "\n",
-            Bytes, host_import_ns, vulkan_import_ns, time_ns() - staging_start);
+    fprintf(stderr, "setup_bytes=%d memfd_prepare_ns=%" PRIu64 " dma_export_ns=%" PRIu64
+                    " cpu_map_ns=%" PRIu64 " vulkan_import_ns=%" PRIu64 " staging_pair_ns=%" PRIu64 "\n",
+            Bytes, export_start - memfd_start, map_start - export_start, map_ns,
+            vulkan_import_ns, time_ns() - staging_start);
     OwnedBuffer sink = make_buffer(device, &properties, transfer, vram, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     OwnedBuffer readback = make_buffer(device, &properties, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                       host | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, vram);
