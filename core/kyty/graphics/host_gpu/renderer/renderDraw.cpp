@@ -125,6 +125,34 @@ static void LogFramebufferSkip(const char* draw_name, const RenderDepthInfo& dep
 	     ctx.GetRenderTargetMask(), static_cast<uint32_t>(ucfg.GetPrimType()), index_count, flags);
 }
 
+static bool HasStageMemoryWrites(const ShaderStageRuntime& stage) {
+	if (stage.module == nullptr || stage.resources == nullptr) {
+		return false;
+	}
+	const auto& info = stage.module->info.info;
+	return HasShaderBufferWrites(stage) || info.uses_gds ||
+	       std::ranges::any_of(info.images, [](const auto& image) { return image.written || image.atomic; }) ||
+	       std::ranges::any_of(info.self_sized_buffers, [](const auto& buffer) { return buffer.written; });
+}
+
+static void NoteTargetlessDraw(const char* draw_name, const CommandBuffer& buffer, uint64_t vs_hash,
+                               uint32_t index_count, bool writes) {
+	static std::mutex            mutex;
+	static std::vector<uint64_t> seen;
+	{
+		std::scoped_lock lock(mutex);
+		if (seen.size() >= 64 || std::ranges::find(seen, vs_hash) != seen.end()) {
+			return;
+		}
+		seen.push_back(vs_hash);
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-targetless-draw] {} vs={:016x} without color, depth or pixel shader: prim={} index_count={} "
+	    "memory_writes={} ({})\n",
+	    draw_name, vs_hash, static_cast<uint32_t>(buffer.GetUserConfig().GetPrimType()), index_count, writes ? 1 : 0,
+	    writes ? "drawn for its writes" : "skipped"));
+}
+
 static void LogMrtState(const char* draw_name, const CommandBuffer& buffer,
                         const ShaderPixelInputInfo& ps_input_info) {
 	const auto& ctx            = buffer.GetRegisters();
@@ -1929,10 +1957,15 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, bool shaders_
 	}
 
 	if (m_draw_targets->color_count == 0 && !m_draw_targets->depth.image_id && !state.ps_active) {
-		LogFramebufferSkip(draw.Name(), m_draw_targets->depth, buffer, draw.index_count, 0);
-		Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoFramebuffer,
-		                      state.vertex_info[0].stage.module->info.shader_hash);
-		return false;
+		const bool writes = std::ranges::any_of(state.VertexStages(), HasStageMemoryWrites, &ShaderVertexInputInfo::stage);
+		NoteTargetlessDraw(draw.Name(), buffer, state.vertex_info[0].stage.module->info.shader_hash, draw.index_count,
+		                   writes);
+		if (!writes) {
+			LogFramebufferSkip(draw.Name(), m_draw_targets->depth, buffer, draw.index_count, 0);
+			Common::SkipLog::Lost(Common::SkipLog::Kind::Draw, Common::SkipLog::Cause::NoFramebuffer,
+			                      state.vertex_info[0].stage.module->info.shader_hash);
+			return false;
+		}
 	}
 
 	state.ps_plain = state.ps_active && RecordsNoMipStats(state.ps_input_info.stage);
