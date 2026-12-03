@@ -234,7 +234,7 @@ jobs:
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Build
         run: |
-          targets=(kyty_gpu libs relinker kyty_rt_probe agc_frame_replay agc_frame_replay_inspection_tests)
+          targets=(kyty_gpu libs relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests)
           mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
           echo "Shim test targets: ${tests[*]}"
           targets+=("${tests[@]}")
@@ -372,7 +372,7 @@ jobs:
         run: |
           mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' | tr -d ':' | sort -u)
           echo "Test targets: ${tests[*]}"
-          cmake --build build --target kyty_gpu "${tests[@]}" --parallel "$(nproc)"
+          cmake --build build --target kyty_gpu kyty_variant_bench "${tests[@]}" --parallel "$(nproc)"
       - name: Run the CPU tests under the sanitizer
         working-directory: build
         env:
@@ -509,7 +509,7 @@ jobs:
         run: |
           mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_clock_pause_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests):' | tr -d ':' | sort -u)
           echo "Shim test targets: ${tests[*]}"
-          cmake --build build --target kyty_gpu libs relinker kyty_rt_probe agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$NUMBER_OF_PROCESSORS"
+          cmake --build build --target kyty_gpu libs relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$NUMBER_OF_PROCESSORS"
       - name: Check the GCC emulated TLS imports of the modules
         run: |
           python3 tools/tests/test_check_emutls_imports.py

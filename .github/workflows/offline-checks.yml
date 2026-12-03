@@ -152,7 +152,7 @@ jobs:
       - name: Build
         run: |
           mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|agc_kyty_shaders_tests):' | tr -d ':' | sort -u)
-          cmake --build build --target kyty_gpu libs relinker kyty_rt_probe agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$(nproc)"
+          cmake --build build --target kyty_gpu libs relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$(nproc)"
       - name: Run the shim tests on lavapipe
         run: bash tools/lavapipe_tests.sh build build/lavapipe
       - uses: actions/upload-artifact@v7
