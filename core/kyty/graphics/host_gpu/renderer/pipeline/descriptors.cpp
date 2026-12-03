@@ -1213,6 +1213,20 @@ static void NoteNullImage(RunReport::NullImageCause cause, vk::Format image_form
 	}
 }
 
+static bool FormattedBufferSound(const ShaderRecompiler::IR::BufferResource& resource, const ShaderBufferResource& descriptor) {
+	namespace Format = ShaderRecompiler::Format;
+	const auto info = Format::GetFormatInfo(descriptor.Format());
+	if (info.type == Format::ComponentType::Unknown) return false;
+	if (!resource.read) return true;
+	for (uint32_t component = 0; component < 4u; ++component) {
+		if (Format::ResolveFormattedSource(info, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
+		    Format::FormattedSourceKind::Invalid) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void NoteBufferFormatDefects(const ShaderModule& module, const ShaderRecompiler::IR::ResourceSnapshot& snapshot) {
 	namespace IR = ShaderRecompiler::IR;
 	const auto& buffers = module.info.info.buffers;
@@ -1221,7 +1235,7 @@ static void NoteBufferFormatDefects(const ShaderModule& module, const ShaderReco
 		const auto& resource = buffers[i];
 		if (!resource.formatted || snapshot.buffers[i].dword_count != 4u) continue;
 		const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
-		if (descriptor.NumRecords() == 0u) continue;
+		if (descriptor.NumRecords() == 0u || FormattedBufferSound(resource, descriptor)) continue;
 		const auto found = IR::FindFormattedBufferDefect(module.plan, resource, i, descriptor);
 		if (found == IR::FormattedBufferDefect::None) continue;
 		const auto defect = found == IR::FormattedBufferDefect::UndecodableFormat ? RunReport::BufferDefect::UndecodableFormat
