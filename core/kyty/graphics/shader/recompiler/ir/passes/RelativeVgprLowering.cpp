@@ -3,6 +3,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -152,6 +153,105 @@ Window FindWindow(const Program& program) {
 	return window;
 }
 
+std::vector<Block*> ReversePostorder(Block* entry) {
+	std::vector<Block*>                    order;
+	std::unordered_set<const Block*>       visited {entry};
+	std::vector<std::pair<Block*, size_t>> stack {{entry, 0u}};
+	while (!stack.empty()) {
+		auto [block, next]    = stack.back();
+		const auto successors = block->ImmSuccessors();
+		if (next == successors.size()) {
+			order.push_back(block);
+			stack.pop_back();
+			continue;
+		}
+		stack.back().second++;
+		if (visited.insert(successors[next]).second) stack.emplace_back(successors[next], 0u);
+	}
+	std::ranges::reverse(order);
+	return order;
+}
+
+struct Dominators {
+	std::vector<Block*>                        order;
+	std::unordered_map<const Block*, uint32_t> index;
+	std::vector<uint32_t>                      parent;
+
+	bool Dominates(const Block* dominator, const Block* block) const {
+		const auto top = index.find(dominator);
+		const auto at  = index.find(block);
+		if (top == index.end() || at == index.end()) return false;
+		auto position = at->second;
+		while (position > top->second) position = parent[position];
+		return position == top->second;
+	}
+};
+
+Dominators FindDominators(const Program& program) {
+	Dominators dominators;
+	if (program.blocks.empty()) return dominators;
+	dominators.order = ReversePostorder(program.blocks.front());
+	for (uint32_t i = 0; i < dominators.order.size(); i++) dominators.index.emplace(dominators.order[i], i);
+	auto& parent = dominators.parent;
+	parent.assign(dominators.order.size(), UINT32_MAX);
+	parent[0]            = 0;
+	const auto intersect = [&](uint32_t left, uint32_t right) {
+		while (left != right) {
+			while (left > right) left = parent[left];
+			while (right > left) right = parent[right];
+		}
+		return left;
+	};
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (uint32_t i = 1; i < dominators.order.size(); i++) {
+			auto dominator = UINT32_MAX;
+			for (const auto* predecessor: dominators.order[i]->ImmPredecessors()) {
+				const auto found = dominators.index.find(predecessor);
+				if (found == dominators.index.end() || parent[found->second] == UINT32_MAX) continue;
+				dominator = dominator == UINT32_MAX ? found->second : intersect(found->second, dominator);
+			}
+			if (parent[i] == dominator) continue;
+			parent[i] = dominator;
+			changed   = true;
+		}
+	}
+	return dominators;
+}
+
+struct Loop {
+	Block*                           preheader = nullptr;
+	std::unordered_set<const Block*> blocks;
+};
+
+std::vector<Loop> FindLoops(const Dominators& dominators) {
+	std::vector<Loop> loops;
+	for (auto* header: dominators.order) {
+		std::vector<Block*> pending;
+		for (auto* predecessor: header->ImmPredecessors()) {
+			if (dominators.Dominates(header, predecessor)) pending.push_back(predecessor);
+		}
+		if (pending.empty()) continue;
+		Loop loop {.blocks = {header}};
+		while (!pending.empty()) {
+			auto* block = pending.back();
+			pending.pop_back();
+			if (!loop.blocks.insert(block).second) continue;
+			for (auto* predecessor: block->ImmPredecessors()) pending.push_back(predecessor);
+		}
+		for (auto* predecessor: header->ImmPredecessors()) {
+			if (loop.blocks.contains(predecessor)) continue;
+			if (loop.preheader != nullptr || predecessor->ImmSuccessors().size() != 1u) {
+				loop.preheader = nullptr;
+				break;
+			}
+			loop.preheader = predecessor;
+		}
+		if (loop.preheader != nullptr) loops.push_back(std::move(loop));
+	}
+	return loops;
+}
+
 }
 
 uint32_t LowerRelativeVgprs(Program& program) {
@@ -201,6 +301,7 @@ uint32_t LowerRelativeVgprs(Program& program) {
 	}
 
 	std::unordered_map<const Inst*, Value> replaced;
+	std::unordered_map<const Inst*, Value> lowered_as;
 	const auto identity = [&](Value value) {
 		value = value.Resolve();
 		if (const auto* inst = value.TryInstruction(); inst != nullptr) {
@@ -208,10 +309,19 @@ uint32_t LowerRelativeVgprs(Program& program) {
 		}
 		return value;
 	};
-	const auto walk = [&](Block* block, Slots stored, bool apply) {
+	const auto current = [&](Value value) {
+		if (const auto* inst = value.TryInstruction(); inst != nullptr) {
+			if (const auto found = lowered_as.find(inst); found != lowered_as.end()) return found->second;
+		}
+		return value;
+	};
+	using Touched = std::vector<std::pair<uint32_t, std::optional<Value>>>;
+	std::unordered_map<const Block*, std::vector<std::pair<uint32_t, Value>>> hoisted;
+	const auto walk = [&](Block* block, Slots stored, bool apply, Touched* touched) {
 		std::unordered_set<const Inst*> written;
 		const auto sync = [&](Block::iterator at, uint32_t slot, Value value) {
 			const auto known = identity(value);
+			if (touched != nullptr) touched->emplace_back(slot, known);
 			const auto found = stored.find(slot);
 			if (found != stored.end() && found->second == known) return;
 			if (apply) block->PrependNewInst(at, ValueOpcode::StoreRelativeVgpr, {Value(slot), value});
@@ -238,6 +348,7 @@ uint32_t LowerRelativeVgprs(Program& program) {
 				const auto slot     = emit(it, ValueOpcode::SelectU32, {in_range, shifted, Value(read->base)});
 				const auto loaded   = emit(it, ValueOpcode::LoadRelativeVgpr, {slot});
 				replaced.emplace(loaded.TryInstruction(), Value(&*it));
+				lowered_as.emplace(&*it, loaded);
 				it->SetFlags(uint64_t {0});
 				it->ReplaceUsesWith(loaded);
 				lowered++;
@@ -262,6 +373,7 @@ uint32_t LowerRelativeVgprs(Program& program) {
 			for (uint32_t offset = 0; offset < count; offset++) {
 				const auto reg = write->base + offset;
 				auto*      select = write->selects[offset];
+				if (touched != nullptr) touched->emplace_back(reg, std::nullopt);
 				if (select == nullptr) {
 					stored.erase(reg);
 					continue;
@@ -270,10 +382,14 @@ uint32_t LowerRelativeVgprs(Program& program) {
 				if (!apply) continue;
 				const auto loaded = emit(it, ValueOpcode::LoadRelativeVgpr, {Value(reg)});
 				replaced.emplace(loaded.TryInstruction(), Value(select));
+				lowered_as.emplace(select, loaded);
 				select->SetFlags(uint64_t {0});
 				select->ReplaceUsesWith(loaded);
 			}
 			if (apply) lowered++;
+		}
+		if (const auto found = hoisted.find(block); found != hoisted.end()) {
+			for (const auto& [slot, value]: found->second) sync(block->end(), slot, current(value));
 		}
 		if (const auto found = outgoing.find(block); found != outgoing.end()) {
 			for (const auto& [reg, incoming]: found->second) {
@@ -308,10 +424,35 @@ uint32_t LowerRelativeVgprs(Program& program) {
 		for (const auto& [slot, value]: entry[block]) stored.insert_or_assign(slot, value);
 		return stored;
 	};
+	std::unordered_map<const Block*, Touched> touched;
+	for (auto* block: program.blocks) static_cast<void>(walk(block, {}, false, &touched[block]));
+	const auto dominators = FindDominators(program);
+	for (const auto& loop: FindLoops(dominators)) {
+		if (!listed.contains(loop.preheader)) continue;
+		std::map<uint32_t, std::optional<Value>> slots;
+		for (const auto* block: loop.blocks) {
+			if (const auto found = touched.find(block); found != touched.end()) {
+				for (const auto& [slot, value]: found->second) {
+					const auto [at, inserted] = slots.try_emplace(slot, value);
+					if (!inserted && at->second != value) at->second.reset();
+				}
+			}
+			if (const auto found = entry.find(block); found != entry.end()) {
+				for (const auto& item: found->second) slots.insert_or_assign(item.first, std::nullopt);
+			}
+		}
+		for (const auto& [slot, value]: slots) {
+			if (!value) continue;
+			const auto* inst = value->TryInstruction();
+			if (inst != nullptr && !dominators.Dominates(inst->Parent(), loop.preheader)) continue;
+			hoisted[loop.preheader].emplace_back(slot, *value);
+		}
+	}
+
 	for (bool changed = true; changed;) {
 		changed = false;
 		for (auto* block: program.blocks) {
-			auto state = walk(block, known_on_entry(block), false);
+			auto state = walk(block, known_on_entry(block), false, nullptr);
 			const auto found = exit_state.find(block);
 			if (found != exit_state.end() && found->second == state) continue;
 			exit_state.insert_or_assign(block, std::move(state));
@@ -320,7 +461,7 @@ uint32_t LowerRelativeVgprs(Program& program) {
 	}
 	std::unordered_map<const Block*, Slots> on_entry;
 	for (auto* block: program.blocks) on_entry.emplace(block, known_on_entry(block));
-	for (auto* block: program.blocks) static_cast<void>(walk(block, std::move(on_entry.at(block)), true));
+	for (auto* block: program.blocks) static_cast<void>(walk(block, std::move(on_entry.at(block)), true, nullptr));
 	program.relative_vgpr_dwords = spare + 1u;
 	return lowered;
 }

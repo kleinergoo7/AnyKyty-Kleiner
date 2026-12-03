@@ -3,6 +3,7 @@
 #include "graphics/shader/recompiler/ir/passes/RelativeVgprLowering.h"
 #include "graphics/shader/shaderCompiler.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -45,6 +46,7 @@ constexpr uint32_t BelowFourS2   = 0xbf0a8402u;
 constexpr uint32_t BelowFourS3   = 0xbf0a8403u;
 constexpr uint32_t LoopBack      = 0xbf85fffbu;
 constexpr uint32_t StoreV11Hi    = 0x80010b01u;
+constexpr uint32_t RaiseV5By64   = 0x4a0a0ac0u;
 
 Recompiler::TranslateResult Translate(const std::vector<uint32_t>& code, ShaderType stage) {
 	ShaderComputeInputInfo      info {};
@@ -73,26 +75,43 @@ uint32_t LoweredReads(ShaderType stage) {
 	return IR::LowerRelativeVgprs(translated.program);
 }
 
-std::vector<uint32_t> WindowStoresPerReadingBlock() {
+struct WindowStores {
+	std::vector<uint32_t> in_loop;
+	uint32_t              total = 0;
+};
+
+uint32_t WindowStoresIn(const IR::Block& block) {
+	return static_cast<uint32_t>(std::ranges::count_if(block, [](const IR::Inst& inst) {
+		return inst.GetOpcode() == IR::ValueOpcode::StoreRelativeVgpr && inst.Arg(0).IsImmediate();
+	}));
+}
+
+WindowStores CountWindowStores() {
 	std::vector<uint32_t> code {ShiftLane};
 	code.insert(code.end(), FillV3ToV10.begin(), FillV3ToV10.end());
 	code.insert(code.end(), {LoadS1Lo, LoadS1Hi, WaitScalar, M0FromS1, ClearV11,
-	                         ClearS2, MoveRelSrc, AccumulateV11, IncrementS2, BelowFourS2, LoopBack,
+	                         ClearS2, MoveRelSrc, AccumulateV11, IncrementS2, BelowFourS2, LoopBack, RaiseV5By64,
 	                         ClearS3, MoveRelSrc, AccumulateV11, IncrementS3, BelowFourS3, LoopBack,
 	                         StoreRawLo, StoreV11Hi, WaitAll, EndProgram});
-	auto translated = Translate(code, ShaderType::Compute);
-	std::vector<uint32_t> stores;
+	auto         translated = Translate(code, ShaderType::Compute);
+	WindowStores stores;
 	if (IR::LowerRelativeVgprs(translated.program) == 0) return stores;
 	for (const auto* block: translated.program.blocks) {
-		uint32_t reads = 0;
-		uint32_t synced = 0;
-		for (const auto& inst: *block) {
-			if (inst.GetOpcode() == IR::ValueOpcode::LoadRelativeVgpr && !inst.Arg(0).IsImmediate()) reads++;
-			if (inst.GetOpcode() == IR::ValueOpcode::StoreRelativeVgpr && inst.Arg(0).IsImmediate()) synced++;
+		stores.total += WindowStoresIn(*block);
+		if (std::ranges::none_of(*block, [](const IR::Inst& inst) {
+			    return inst.GetOpcode() == IR::ValueOpcode::LoadRelativeVgpr && !inst.Arg(0).IsImmediate();
+		    })) {
+			continue;
 		}
-		if (reads != 0) stores.push_back(synced);
+		stores.in_loop.push_back(WindowStoresIn(*block));
 	}
 	return stores;
+}
+
+std::string Counts(const std::vector<uint32_t>& counts) {
+	std::string text;
+	for (const auto count: counts) text += (text.empty() ? "" : ", ") + std::to_string(count);
+	return "[" + text + "]";
 }
 
 }
@@ -102,11 +121,15 @@ int main() {
 	Check(LoweredReads(ShaderType::Compute) != 0, "a compute shader indexes its M0-relative VGPRs through the per-lane array");
 	Check(LoweredReads(ShaderType::Vertex) != 0, "a vertex shader indexes its M0-relative VGPRs through the per-lane array");
 	Check(LoweredReads(ShaderType::Pixel) == 0, "a pixel shader keeps its M0-relative VGPR select chains");
-	const auto stores = WindowStoresPerReadingBlock();
-	Check(stores.size() == 2u && stores[0] > 1u,
+	const auto stores = CountWindowStores();
+	Check(stores.in_loop.size() == 2u,
 	      "both loops of the two-loop program read their M0-relative VGPR through the per-lane array");
-	Check(stores.size() == 2u && stores[1] < stores[0],
-	      "the second loop stores only the window registers changed since the first loop stored them");
+	Check(stores.total == 11u,
+	      "the second loop stores only the window registers changed since the first loop stored them, got " +
+	          std::to_string(stores.total) + " stores in the program");
+	Check(stores.in_loop == std::vector<uint32_t> {1u, 1u},
+	      "each loop stores only v11, the window register it changes on every iteration, and finds the others stored "
+	      "before it, got " + Counts(stores.in_loop) + " stores in the loops");
 	if (g_failures != 0) {
 		std::fprintf(stderr, "kyty_shim_relative_vgpr_stages: %d failure(s)\n", g_failures);
 		return 1;
