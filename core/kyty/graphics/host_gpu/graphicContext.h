@@ -239,7 +239,7 @@ struct GraphicContext {
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
 	                                   ImageAllocation allocation);
 	void                   DeleteImage(VulkanImage& image);
-	void                   TrimRecycledImages();
+	bool                   TrimRecycledImages();
 	[[nodiscard]] size_t   RecycledImageCount() const;
 
 	uint32_t screen_width  = 0;
