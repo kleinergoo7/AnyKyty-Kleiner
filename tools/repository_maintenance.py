@@ -26,7 +26,7 @@ SCAN = Path(__file__).with_name("public-scan.sh")
 MAINTAINERS = {"OWNER", "MEMBER", "COLLABORATOR"}
 FIX_MARKER = f"<!-- {MARKER}-suggested-fix -->"
 SHA = re.compile(r"[0-9a-f]{40}")
-CONTEXT_BYTES = 600_000
+CONTEXT_BYTES = 400_000
 BLOB_BYTES = 512_000
 MAX_FILES = 100
 TOOL_TURNS = 4
@@ -725,7 +725,7 @@ def review_payload(issue, pull, result, marker, follow_up, replies, head_files, 
                 locations.add(location)
                 comments.append(comment)
                 suggested |= is_suggestion
-        if not comments and (findings or action == "reject" or not follow_up or not body_ok):
+        if not comments and not body_ok:
             return "skip", []
         summary = body if body_ok else "This review has inline findings."
         payload = {"commit_id": pull["head"]["sha"], "event": "COMMENT", "body": f"{summary}\n\n{marker}"}
