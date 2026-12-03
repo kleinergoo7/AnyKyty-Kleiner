@@ -1771,7 +1771,8 @@ void CheckTranslatedHeapFormats(GraphicContext& graphics, uint64_t base, uint64_
 				const auto after_sat = RenderExecutor::ResolveCounters();
 				guard.active         = false;
 				Help::RestoreHeap(heap);
-				Check(after_sat.here_revalidation[1] == before_sat.here_revalidation[1] + 1u &&
+				Check(after_sat.used[1] == before_sat.used[1] &&
+				          after_sat.here_revalidation[1] == before_sat.here_revalidation[1] + 1u &&
 				          after_sat.here_total[1] == before_sat.here_total[1] + 1u,
 				      "saturated ImageHeap fails deferred acquisition and re-resolves via ExecuteCause::Revalidation");
 				cache.ReadMemory(output_addr, sizeof(sentinel));
@@ -1861,7 +1862,8 @@ void CheckTranslatedHeapFormats(GraphicContext& graphics, uint64_t base, uint64_
 				RenderExecutor::ReleaseResolvedDraw(resolved_srt);
 				scheduler.Flush();
 				const auto after_reval = RenderExecutor::ResolveCounters();
-				Check(after_reval.here_revalidation[1] == before_reval.here_revalidation[1] + 1u &&
+				Check(after_reval.used[1] == before_reval.used[1] &&
+				          after_reval.here_revalidation[1] == before_reval.here_revalidation[1] + 1u &&
 				          after_reval.here_total[1] == before_reval.here_total[1] + 1u,
 				      "mutated guest SRT T# triggers ExecuteCause::Revalidation fallback");
 				cache.ReadMemory(output_addr, sizeof(sentinel));

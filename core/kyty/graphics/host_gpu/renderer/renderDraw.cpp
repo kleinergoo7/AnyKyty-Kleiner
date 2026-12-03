@@ -684,11 +684,11 @@ bool RenderExecutor::RevalidateAhead(ResolvedDraw& resolved, bool dispatch) {
 #endif
 	if (sampled) Bump(g_execute_resolve.revalidation_ns, (Common::SteadyNs() - begin) * RevalidationSampling);
 	const size_t kind = dispatch ? 1 : 0;
-	if (valid) {
+	if (!valid) {
+		Bump(g_execute_resolve.refused[kind][static_cast<size_t>(resolved.programs.reads.Stale())]);
+	} else if (!dispatch) {
 		Bump(g_execute_resolve.used[kind]);
 		if (resolved.programs.reads.ReadAroundGpuWrites()) Bump(g_execute_resolve.used_around[kind]);
-	} else {
-		Bump(g_execute_resolve.refused[kind][static_cast<size_t>(resolved.programs.reads.Stale())]);
 	}
 	return valid;
 }
@@ -1882,6 +1882,8 @@ bool RenderExecutor::TakeResolvedDispatch(ShaderComputeInputInfo& input_info,
 		m_execute_cause = ExecuteCause::Revalidation;
 		return false;
 	}
+	Bump(g_execute_resolve.used[1]);
+	if (resolved->programs.reads.ReadAroundGpuWrites()) Bump(g_execute_resolve.used_around[1]);
 #if defined(ANYPS5_KYTY)
 	if (const auto words = resolved->programs.reads.DeferredWords(); words != 0) {
 		NoteFlatDefer(words, resolved->programs.reads.DeferredGpuWords());
