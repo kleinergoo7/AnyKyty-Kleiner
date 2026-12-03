@@ -572,3 +572,82 @@ int RunPrepareCoverage(int argc, char** argv) {
 	            total.unused, total.unused_recorded, total.unused - total.unused_recorded);
 	return 0;
 }
+
+bool SelfTestPrepareCoverage() {
+	IR::ConfigureRecompiler();
+	constexpr uint64_t           Hash = 0x0123456789abcdefull;
+	const std::vector<uint32_t>  caller {0xbe8c210cu, 0xbf810000u};
+	const std::vector<uint32_t>  leaf_a {0x7e000280u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                     0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbe80200cu};
+	const std::vector<uint32_t>  leaf_b {0x7e000281u, 0x7e020280u, 0xf0001f08u, 0x00000200u,
+	                                     0xbf8c3f70u, 0xe0780000u, 0x80020200u, 0xbe80200cu};
+	const State                  state {64u, 1u, 1u, 786432u, 160u, 0u, 0u};
+	const CodeStore              code {{Hash, caller}};
+	Programs                     programs;
+	programs.states[Hash] = {state};
+	programs.rows         = 1;
+
+	const auto make_record = [&](const std::vector<uint32_t>& fn) {
+		IR::ResourceSpecialization spec;
+		spec.buffers.resize(1u);
+		spec.images.resize(1u);
+		spec.images[0].dimension     = Recompiler::Decoder::ImageDimension::Dim2D;
+		spec.images[0].numeric_class = Prospero::TextureNumericClass::Float;
+		return ManifestModule {
+		    .stage           = ShaderType::Compute,
+		    .code_hash       = Hash,
+		    .user_data_count = 16u,
+		    .input           = ComputeHeaderInput(HeaderOf(state)),
+		    .specialization  = std::move(spec),
+		    .function_code   = fn,
+		};
+	};
+
+	const std::unordered_map<uint64_t, std::vector<ManifestModule>> records {
+	    {Hash, {make_record(leaf_a), make_record(leaf_b)}},
+	};
+
+	Tally t1;
+	Coverage {.code = code, .programs = programs, .records = records, .functions = {}, .use_records = false, .list = false}
+	    .Run(Hash, t1);
+	if (t1.records != 2 || t1.hits != 0 || t1.misses["prepare-refused:calls:user-data-target"] != 2) {
+		std::fprintf(stderr, "SelfTestPrepareCoverage check 1 failed: records=%zu hits=%zu refused=%zu\n", t1.records,
+		             t1.hits, t1.misses["prepare-refused:calls:user-data-target"]);
+		return false;
+	}
+
+	const std::array<std::span<const uint32_t>, 1> only_a {leaf_a};
+	Tally t2;
+	Coverage {.code = code, .programs = programs, .records = records, .functions = only_a, .use_records = false, .list = false}
+	    .Run(Hash, t2);
+	if (t2.records != 2 || t2.hits != 1 || t2.hits_recorded != 0 || t2.dry_run_changed != 0 ||
+	    t2.dry_run_refused != 0 || t2.misses["calls:function-code"] != 1) {
+		std::fprintf(stderr, "SelfTestPrepareCoverage check 2 failed: hits=%zu recorded=%zu changed=%zu refused=%zu miss=%zu\n",
+		             t2.hits, t2.hits_recorded, t2.dry_run_changed, t2.dry_run_refused,
+		             t2.misses["calls:function-code"]);
+		return false;
+	}
+
+	const std::array<std::span<const uint32_t>, 2> both {leaf_a, leaf_b};
+	Tally t3;
+	Coverage {.code = code, .programs = programs, .records = records, .functions = both, .use_records = false, .list = false}
+	    .Run(Hash, t3);
+	if (t3.records != 2 || t3.hits != 2 || t3.hits_recorded != 0 || t3.modules != 2 || t3.dry_run_changed != 0 ||
+	    t3.dry_run_refused != 0 || !t3.misses.empty()) {
+		std::fprintf(stderr, "SelfTestPrepareCoverage check 3 failed: hits=%zu modules=%zu changed=%zu misses=%zu\n",
+		             t3.hits, t3.modules, t3.dry_run_changed, t3.misses.size());
+		return false;
+	}
+
+	Tally t4;
+	Coverage {.code = code, .programs = programs, .records = records, .functions = only_a, .use_records = true, .list = false}
+	    .Run(Hash, t4);
+	if (t4.records != 2 || t4.hits != 1 || t4.hits_recorded != 1 || t4.hits_runtime_buffers != 0 ||
+	    t4.misses["calls:function-code"] != 1) {
+		std::fprintf(stderr, "SelfTestPrepareCoverage check 4 failed: hits=%zu recorded=%zu rb=%zu miss=%zu\n",
+		             t4.hits, t4.hits_recorded, t4.hits_runtime_buffers, t4.misses["calls:function-code"]);
+		return false;
+	}
+
+	return true;
+}

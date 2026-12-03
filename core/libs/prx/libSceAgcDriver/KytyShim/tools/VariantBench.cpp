@@ -36,6 +36,7 @@ using Spec           = IR::ResourceSpecialization;
 int RunShaderDryRun(int argc, char** argv, std::span<const uint8_t> manifest_bytes,
                     const std::unordered_map<uint64_t, std::vector<uint32_t>>& code);
 int RunPrepareCoverage(int argc, char** argv);
+bool SelfTestPrepareCoverage();
 int RunKeyCensus(int argc, char** argv);
 
 namespace {
@@ -2508,6 +2509,7 @@ int SelfTest(uint32_t threads) {
 			}
 		}
 	}
+	check(SelfTestPrepareCoverage(), "prepare coverage handles linked compute functions and distinguishes function codes");
 	(void)threads;
 	if (failures == 0) std::printf("kyty_shim_variant_bench: ok\n");
 	return failures == 0 ? 0 : 1;
