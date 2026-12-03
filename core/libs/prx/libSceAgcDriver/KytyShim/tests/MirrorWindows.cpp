@@ -1428,7 +1428,7 @@ const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 		const auto unknown = boundary + block;
 		if (mirror->Requested(unknown, 8)) return "a bounded dispatch requested an unrelated block";
 		module.info.info.self_sized_buffers.push_back({.base_low_register = 0, .base_high_register = 1, .written = false});
-		if (prepare()) return "a self-sized buffer outside registered memory was given a reach";
+		if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1})) return "a self-sized buffer outside registered memory was given a reach";
 		renderer.NoteGuestBvhMemory(first, 8);
 		if (!prepare()) return "a self-sized buffer whose base ends in the last user register lost its reach";
 		module.info.info.self_sized_buffers.clear();
