@@ -1478,7 +1478,7 @@ endif()
 
 if(WIN32 AND NOT ANYPS5_KYTY_DLL)
     add_test_executable(kyty_shim_gpu_exit_shutdown_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuExitShutdown.cpp)
-    target_include_directories(kyty_shim_gpu_exit_shutdown_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_include_directories(kyty_shim_gpu_exit_shutdown_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
     target_link_libraries(kyty_shim_gpu_exit_shutdown_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
     set_target_properties(kyty_shim_gpu_exit_shutdown_tests PROPERTIES CXX_EXTENSIONS OFF)
     configure_windows_unwind(kyty_shim_gpu_exit_shutdown_tests)
