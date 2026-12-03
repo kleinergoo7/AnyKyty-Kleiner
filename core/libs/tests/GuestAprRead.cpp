@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include <algorithm>
@@ -473,13 +474,16 @@ struct ReadHookState {
     std::uintptr_t rangeEnd = 0;
     int sleepMs = 0;
     std::atomic<bool>* gate = nullptr;
+    std::atomic<int>* releaseQuota = nullptr;
     std::atomic<int> active{0};
     std::atomic<int> maxActive{0};
     std::atomic<int> calls{0};
+    std::atomic<int> slowCalls{0};
     std::atomic<bool> gateTimedOut{false};
     std::uintptr_t watchBegin = 0;
     std::uintptr_t watchEnd = 0;
     std::atomic<int> watchCalls{0};
+    std::atomic<int> watchSlowCalls{-1};
     std::uintptr_t slowBegin = 0;
     std::uintptr_t slowEnd = 0;
 };
@@ -496,6 +500,7 @@ void ReadDelayHook(std::uintptr_t address, std::size_t bytes) {
     if (!state || bytes == 0) return;
     if (address < state->rangeBegin || address >= state->rangeEnd) return;
     if (state->watchBegin != 0 && address >= state->watchBegin && address < state->watchEnd) {
+        state->watchSlowCalls.store(state->slowCalls.load(std::memory_order_acquire), std::memory_order_release);
         state->watchCalls.fetch_add(1, std::memory_order_acq_rel);
     }
     const bool applySlow = state->slowBegin == 0 || (address >= state->slowBegin && address < state->slowEnd);
@@ -505,6 +510,17 @@ void ReadDelayHook(std::uintptr_t address, std::size_t bytes) {
     if (state->gate) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
         while (!state->gate->load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                state->gateTimedOut.store(true, std::memory_order_release);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+    if (applySlow && state->releaseQuota) {
+        const int ticket = state->slowCalls.fetch_add(1, std::memory_order_acq_rel);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (ticket >= state->releaseQuota->load(std::memory_order_acquire)) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 state->gateTimedOut.store(true, std::memory_order_release);
                 break;
@@ -881,6 +897,151 @@ void TestErrorPropagation(const Fixture& fixture) {
     CheckSlice(ok4.data(), ChunkBytes, 12288, "ok4 read after failing buffers had wrong bytes");
 }
 
+void TestPriorityOrder(const Fixture& fixture) {
+    constexpr std::size_t LowCount = 32;
+    constexpr std::size_t ReaderThreads = 16;
+    constexpr std::size_t ChunkBytes = 4096;
+    alignas(8) std::uint64_t warmDone = 0;
+    {
+        std::vector<std::uint8_t> warmCommands;
+        Append(warmCommands, WriteValue(&warmDone, 1));
+        Apr::CommandBufferObject warmBuffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(warmCommands.size()), 1, static_cast<std::uint32_t>(warmCommands.size()), warmCommands.data()};
+        std::uint32_t warmId = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&warmBuffer, 0, &warmId) == 0 && warmId != 0, "priority-order warm submit failed");
+        Require(sceKernelAprWaitCommandBuffer(warmId) == 0 && LoadValue(&warmDone) == 1, "priority-order warm wait failed");
+    }
+
+    std::vector<std::uint8_t> storage((LowCount + 1) * ChunkBytes, 0xCC);
+    std::atomic<int> releaseQuota{0};
+    ReadHookState hook;
+    hook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data());
+    hook.rangeEnd = hook.rangeBegin + storage.size();
+    hook.slowBegin = hook.rangeBegin;
+    hook.slowEnd = hook.rangeBegin + LowCount * ChunkBytes;
+    hook.watchBegin = hook.slowEnd;
+    hook.watchEnd = hook.rangeEnd;
+    hook.releaseQuota = &releaseQuota;
+    hook.sleepMs = 20;
+    {
+        const ScopedReadHook guard(hook);
+        std::vector<std::uint8_t> lowCommands;
+        for (std::size_t i = 0; i < LowCount; ++i) {
+            Append(lowCommands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + i * ChunkBytes, ChunkBytes, i * ChunkBytes + 64));
+        }
+        Apr::CommandBufferObject lowBuffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(lowCommands.size()), static_cast<std::uint32_t>(LowCount), static_cast<std::uint32_t>(lowCommands.size()), lowCommands.data()};
+        std::uint32_t lowId = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&lowBuffer, 6, &lowId) == 0 && lowId != 0, "low-priority burst submit failed");
+
+        const auto fillDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (hook.slowCalls.load(std::memory_order_acquire) < static_cast<int>(ReaderThreads) && std::chrono::steady_clock::now() < fillDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(hook.slowCalls.load(std::memory_order_acquire) == static_cast<int>(ReaderThreads), "low-priority burst did not fill the reader pool");
+
+        std::vector<std::uint8_t> highCommands;
+        Append(highCommands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + LowCount * ChunkBytes, ChunkBytes, LowCount * ChunkBytes + 64));
+        Apr::CommandBufferObject highBuffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(highCommands.size()), 1, static_cast<std::uint32_t>(highCommands.size()), highCommands.data()};
+        std::uint32_t highId = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&highBuffer, 0, &highId) == 0 && highId != 0, "high-priority read submit failed");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        releaseQuota.store(1, std::memory_order_release);
+
+        const auto highDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (hook.watchCalls.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < highDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const int highWatchCalls = hook.watchCalls.load(std::memory_order_acquire);
+        const int lowStartedBeforeHigh = hook.watchSlowCalls.load(std::memory_order_acquire);
+        const int highStatus = highWatchCalls == 1 ? sceKernelAprWaitCommandBuffer(highId) : -1;
+        releaseQuota.store(static_cast<int>(LowCount), std::memory_order_release);
+
+        Require(highWatchCalls == 1, "high-priority read did not start ahead of queued low-priority reads");
+        Require(lowStartedBeforeHigh == static_cast<int>(ReaderThreads), "queued low-priority reads started before the high-priority read");
+        Require(highStatus == 0, "high-priority read wait failed");
+        Require(sceKernelAprWaitCommandBuffer(lowId) == 0, "low-priority burst wait failed");
+        Require(!hook.gateTimedOut.load(std::memory_order_acquire), "priority-order test gate timed out");
+    }
+    for (std::size_t i = 0; i <= LowCount; ++i) {
+        CheckSlice(storage.data() + i * ChunkBytes, ChunkBytes, i * ChunkBytes + 64, "priority-order read returned wrong bytes");
+    }
+}
+
+std::atomic<bool> g_shutdownCallbackEntered{false};
+
+void NoteShutdownEntered() {
+    g_shutdownCallbackEntered.store(true, std::memory_order_release);
+}
+
+void TestShutdown(const Fixture& fixture) {
+    constexpr std::size_t Count = 32;
+    constexpr std::size_t ReaderThreads = 16;
+    constexpr std::size_t ChunkBytes = 4096;
+    std::vector<std::uint8_t> storage(Count * ChunkBytes, 0xCC);
+    std::atomic<bool> gate{false};
+    ReadHookState hook;
+    hook.rangeBegin = reinterpret_cast<std::uintptr_t>(storage.data());
+    hook.rangeEnd = hook.rangeBegin + storage.size();
+    hook.gate = &gate;
+    {
+        const ScopedReadHook guard(hook);
+        std::vector<std::uint8_t> commands;
+        for (std::size_t i = 0; i < Count; ++i) {
+            Append(commands, ReadCommand(Apr::Opcode::ReadFile, fixture.Id(), storage.data() + i * ChunkBytes, ChunkBytes, i * ChunkBytes + 128));
+        }
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), static_cast<std::uint32_t>(Count), static_cast<std::uint32_t>(commands.size()), commands.data()};
+        std::uint32_t id = 0;
+        Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "shutdown test submit failed");
+
+        const auto fillDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (hook.active.load(std::memory_order_acquire) < static_cast<int>(ReaderThreads) && std::chrono::steady_clock::now() < fillDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(hook.active.load(std::memory_order_acquire) == static_cast<int>(ReaderThreads), "shutdown test did not fill the reader pool");
+
+        g_shutdownCallbackEntered.store(false, std::memory_order_release);
+        LibcRegisterShutdown_nid_postfix(&NoteShutdownEntered);
+
+        std::atomic<bool> shutdownDone{false};
+        struct ShutdownThreadGuard {
+            std::atomic<bool>& release;
+            std::thread worker;
+            ~ShutdownThreadGuard() {
+                release.store(true, std::memory_order_release);
+                if (worker.joinable()) worker.join();
+            }
+        } shutdownRunner{gate, std::thread([&] {
+            LibcRunShutdown_nid_postfix();
+            shutdownDone.store(true, std::memory_order_release);
+        })};
+
+        const auto enterDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!g_shutdownCallbackEntered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < enterDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(g_shutdownCallbackEntered.load(std::memory_order_acquire), "shutdown callback sequence did not start");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(!shutdownDone.load(std::memory_order_acquire), "APR shutdown returned while reads were still inside HostWrite");
+
+        gate.store(true, std::memory_order_release);
+        const auto exitDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!shutdownDone.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < exitDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(shutdownDone.load(std::memory_order_acquire), "APR shutdown did not return after in-flight reads left HostWrite");
+        shutdownRunner.worker.join();
+
+        Require(hook.active.load(std::memory_order_acquire) == 0, "APR reader remained inside HostWrite after shutdown");
+        const int callsAfterShutdown = hook.calls.load(std::memory_order_acquire);
+        Require(callsAfterShutdown == static_cast<int>(ReaderThreads), "APR started queued reads after shutdown began");
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(hook.active.load(std::memory_order_acquire) == 0 && hook.calls.load(std::memory_order_acquire) == callsAfterShutdown, "APR dispatched reads after shutdown completed");
+        Require(!hook.gateTimedOut.load(std::memory_order_acquire), "APR shutdown test gate timed out");
+    }
+}
+
 void TestCompletionStore() {
     alignas(std::atomic_ref<std::uint64_t>::required_alignment) std::uint64_t done = 0;
     std::atomic_ref<std::uint64_t> completion(done);
@@ -1073,6 +1234,10 @@ int main(int argc, char** argv) {
             TestGatherScatterAsync(fixture);
         } else if (mode == "error_order") {
             TestErrorPropagation(fixture);
+        } else if (mode == "priority_order") {
+            TestPriorityOrder(fixture);
+        } else if (mode == "shutdown") {
+            TestShutdown(fixture);
 #ifdef _WIN32
         } else if (mode == "fault") {
             const FaultBuffer storage;

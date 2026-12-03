@@ -13,6 +13,7 @@
 #include "prx/libc/include/FilesystemError.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
 #include "prx/libkernel/Apr/include/AprCommandBuffer.hpp"
 #include "prx/libkernel/Apr/include/AmmPool.hpp"
@@ -1056,16 +1057,18 @@ bool _tryWaitCommand(const Apr::WaitCommand& command, bool counter) {
     return _waitReady(command, counter, unused, reference);
 }
 
+std::atomic<bool> g_aprStopping{false};
+
 void _waitCommand(const Apr::WaitCommand& command, bool counter) {
     const std::uint32_t unused = counter ? 64u - _counterField(command.access).bits : 0u;
     if (!counter) static_cast<void>(_loadGuestAddress(command.address));
     const std::uint64_t reference = (command.reference & command.mask) << unused;
     if (counter) {
         std::unique_lock lock(g_counterWrites);
-        g_counterChanged.wait(lock, [&] { return _waitReady(command, true, unused, reference); });
+        g_counterChanged.wait(lock, [&] { return g_aprStopping.load(std::memory_order_acquire) || _waitReady(command, true, unused, reference); });
         return;
     }
-    while (!_waitReady(command, false, unused, reference)) PreciseSleepUs(50);
+    while (!g_aprStopping.load(std::memory_order_acquire) && !_waitReady(command, false, unused, reference)) PreciseSleepUs(50);
 }
 
 void _executeNonRead(const ParsedCommand& command) {
@@ -1200,6 +1203,10 @@ struct AprQueue {
     std::mutex submit;
     std::mutex mutex;
     std::condition_variable wake;
+    std::condition_variable drained;
+    std::uint32_t priority = 0;
+    bool stopping = false;
+    bool executingNonRead = false;
     std::deque<std::unique_ptr<AprBufferEntry>> active;
     std::size_t scanBufferIndex = 0;
     std::size_t inFlightReads = 0;
@@ -1219,10 +1226,100 @@ struct AprReadJob {
 struct AprReaderPool {
     std::mutex mutex;
     std::condition_variable ready;
-    std::deque<AprReadJob> jobs;
+    std::map<std::uint32_t, std::deque<AprReadJob>> jobsByPriority;
+    bool stopping = false;
 };
 
+struct AprRuntime {
+    std::mutex mutex;
+    bool stopping = false;
+    AprQueue* ammQueue = nullptr;
+    std::map<std::uint32_t, AprQueue*> queues;
+    AprReaderPool* pool = nullptr;
+};
+
+AprRuntime& _runtime() {
+    static AprRuntime* const state = new AprRuntime();
+    return *state;
+}
+
+std::atomic<AprReaderPool*> g_readerPool{nullptr};
+
+void _cancelQueueReads(AprQueue& queue, std::size_t count) {
+    if (count == 0) return;
+    bool notifyDrained = false;
+    {
+        std::lock_guard lock(queue.mutex);
+        queue.inFlightReads -= count;
+        ++queue.eventGen;
+        notifyDrained = queue.stopping && queue.inFlightReads == 0 && !queue.executingNonRead;
+    }
+    if (notifyDrained) queue.drained.notify_all();
+}
+
+void _shutdownApr() {
+    g_aprStopping.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(g_counterWrites);
+    }
+    g_counterChanged.notify_all();
+    std::vector<AprQueue*> queues;
+    AprReaderPool* pool = nullptr;
+    {
+        auto& runtime = _runtime();
+        std::lock_guard lock(runtime.mutex);
+        runtime.stopping = true;
+        if (runtime.ammQueue != nullptr) queues.push_back(runtime.ammQueue);
+        for (const auto& [priority, queue] : runtime.queues) {
+            if (queue != nullptr) queues.push_back(queue);
+        }
+        pool = runtime.pool;
+    }
+    for (AprQueue* queue : queues) {
+        {
+            std::lock_guard lock(queue->mutex);
+            queue->stopping = true;
+            ++queue->eventGen;
+        }
+        queue->wake.notify_all();
+    }
+    if (pool != nullptr) {
+        std::map<std::uint32_t, std::deque<AprReadJob>> dropped;
+        {
+            std::lock_guard lock(pool->mutex);
+            pool->stopping = true;
+            dropped.swap(pool->jobsByPriority);
+        }
+        std::unordered_map<AprQueue*, std::size_t> cancelled;
+        for (const auto& [priority, jobs] : dropped) {
+            for (const auto& job : jobs) ++cancelled[job.queue];
+        }
+        for (const auto& [queue, count] : cancelled) {
+            _cancelQueueReads(*queue, count);
+        }
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    for (AprQueue* queue : queues) {
+        std::unique_lock lock(queue->mutex);
+        queue->drained.wait_until(lock, deadline, [&] {
+            return queue->inFlightReads == 0 && !queue->executingNonRead;
+        });
+    }
+}
+
+void _registerShutdown() {
+    static std::once_flag registered;
+    std::call_once(registered, [] {
+        try {
+            LibcRegisterShutdown_nid_postfix(&_shutdownApr);
+        } catch (const std::exception&) {
+        }
+    });
+}
+
 void _finishRead(AprQueue& queue, AprBufferEntry& entry, std::size_t commandIndex, int status) {
+    bool stopping = false;
+    bool notifyDrained = false;
     {
         std::lock_guard lock(queue.mutex);
         auto& command = entry.commands[commandIndex];
@@ -1238,48 +1335,71 @@ void _finishRead(AprQueue& queue, AprBufferEntry& entry, std::size_t commandInde
         }
         --queue.inFlightReads;
         ++queue.eventGen;
+        stopping = queue.stopping;
+        notifyDrained = stopping && queue.inFlightReads == 0 && !queue.executingNonRead;
     }
-    queue.wake.notify_one();
+    if (!stopping) queue.wake.notify_one();
+    if (notifyDrained) queue.drained.notify_all();
 }
 
 AprReaderPool& _readerPool() {
-    static AprReaderPool* const pool = [] {
+    if (auto* existing = g_readerPool.load(std::memory_order_acquire)) return *existing;
+    _registerShutdown();
+    auto& runtime = _runtime();
+    std::lock_guard lock(runtime.mutex);
+    if (runtime.pool == nullptr) {
         auto* created = new AprReaderPool();
-        for (std::size_t worker = 0; worker < AprReaderThreads; ++worker) {
-            Libc::StartHostThread([created] {
-                std::vector<char> staging(AprStagingBytes);
-                for (;;) {
-                    AprReadJob job;
-                    {
-                        std::unique_lock lock(created->mutex);
-                        created->ready.wait(lock, [&] { return !created->jobs.empty(); });
-                        job = created->jobs.front();
-                        created->jobs.pop_front();
+        created->stopping = runtime.stopping;
+        if (!created->stopping) {
+            for (std::size_t worker = 0; worker < AprReaderThreads; ++worker) {
+                Libc::StartHostThread([created] {
+                    std::vector<char> staging(AprStagingBytes);
+                    for (;;) {
+                        AprReadJob job;
+                        {
+                            std::unique_lock workerLock(created->mutex);
+                            created->ready.wait(workerLock, [&] { return !created->stopping && !created->jobsByPriority.empty(); });
+                            auto highest = created->jobsByPriority.begin();
+                            job = highest->second.front();
+                            highest->second.pop_front();
+                            if (highest->second.empty()) created->jobsByPriority.erase(highest);
+                        }
+                        int status = 0;
+                        try {
+                            status = _readFile(job.command, staging);
+                        } catch (const std::exception& error) {
+                            std::fprintf(stderr, "APR: %s\n", error.what());
+                            std::fflush(stderr);
+                            std::abort();
+                        }
+                        _finishRead(*job.queue, *job.entry, job.commandIndex, status);
                     }
-                    int status = 0;
-                    try {
-                        status = _readFile(job.command, staging);
-                    } catch (const std::exception& error) {
-                        std::fprintf(stderr, "APR: %s\n", error.what());
-                        std::fflush(stderr);
-                        std::abort();
-                    }
-                    _finishRead(*job.queue, *job.entry, job.commandIndex, status);
-                }
-            }).detach();
+                }).detach();
+            }
         }
-        return created;
-    }();
-    return *pool;
+        runtime.pool = created;
+        g_readerPool.store(created, std::memory_order_release);
+    }
+    return *runtime.pool;
 }
 
-void _enqueueReads(const std::vector<AprReadJob>& batch) {
+void _enqueueReads(std::uint32_t priority, const std::vector<AprReadJob>& batch) {
     if (batch.empty()) return;
     auto& pool = _readerPool();
     const auto count = batch.size();
+    bool dropped = false;
     {
         std::lock_guard lock(pool.mutex);
-        for (const auto& job : batch) pool.jobs.push_back(job);
+        if (pool.stopping) {
+            dropped = true;
+        } else {
+            auto& jobs = pool.jobsByPriority[priority];
+            for (const auto& job : batch) jobs.push_back(job);
+        }
+    }
+    if (dropped) {
+        _cancelQueueReads(*batch.front().queue, count);
+        return;
     }
     if (count == 1) pool.ready.notify_one();
     else pool.ready.notify_all();
@@ -1313,15 +1433,21 @@ void _complete(bool amm, std::uint32_t id, int status) {
     completion.done.notify_all();
 }
 
-AprQueue* _startQueue(bool amm) {
+AprQueue* _startQueue(bool amm, std::uint32_t priority, bool stopping) {
     auto* created = new AprQueue();
+    created->priority = priority;
+    created->stopping = stopping;
+    if (stopping) return created;
     Libc::StartHostThread([created, amm] {
         std::vector<AprReadJob> dispatchBatch;
         std::unique_lock lock(created->mutex);
         for (;;) {
+            if (created->stopping) {
+                created->wake.wait(lock, [] { return false; });
+            }
             const auto generation = created->eventGen;
             bool progressed = false;
-            while (!created->active.empty()) {
+            while (!created->stopping && !created->active.empty()) {
                 auto& entry = *created->active.front();
                 if (entry.retireIndex == entry.commands.size()) {
                     const auto completedId = entry.id;
@@ -1346,6 +1472,7 @@ AprQueue* _startQueue(bool amm) {
                 const auto writeAddress = scannedWrite ? _writeGuestAddress(command) : std::nullopt;
                 if (entry.scanIndex == entry.retireIndex) ++entry.scanIndex;
                 const ParsedCommand copy = command;
+                created->executingNonRead = true;
                 lock.unlock();
                 try {
                     _executeNonRead(copy);
@@ -1355,13 +1482,20 @@ AprQueue* _startQueue(bool amm) {
                     std::abort();
                 }
                 lock.lock();
+                created->executingNonRead = false;
                 if (writeAddress) {
                     const auto it = created->pendingWriteCounts.find(*writeAddress);
                     if (it != created->pendingWriteCounts.end() && --it->second == 0) created->pendingWriteCounts.erase(it);
                 }
                 ++entry.retireIndex;
                 progressed = true;
+                if (created->stopping && created->inFlightReads == 0) {
+                    lock.unlock();
+                    created->drained.notify_all();
+                    lock.lock();
+                }
             }
+            if (created->stopping) continue;
             dispatchBatch.clear();
             while (created->scanBufferIndex < created->active.size() && !created->soloInFlight && created->inFlightReads < AprMaxInFlightPerQueue) {
                 auto& entry = *created->active[created->scanBufferIndex];
@@ -1416,11 +1550,11 @@ AprQueue* _startQueue(bool amm) {
             if (!dispatchBatch.empty()) {
                 progressed = true;
                 lock.unlock();
-                _enqueueReads(dispatchBatch);
+                _enqueueReads(created->priority, dispatchBatch);
                 lock.lock();
             }
-            if (!progressed && created->eventGen == generation) {
-                created->wake.wait(lock, [&] { return created->eventGen != generation; });
+            if (!progressed && created->eventGen == generation && !created->stopping) {
+                created->wake.wait(lock, [&] { return created->stopping || created->eventGen != generation; });
             }
         }
     }).detach();
@@ -1428,15 +1562,15 @@ AprQueue* _startQueue(bool amm) {
 }
 
 AprQueue& _queue(bool amm, std::uint32_t priority) {
+    _registerShutdown();
+    auto& runtime = _runtime();
+    std::lock_guard lock(runtime.mutex);
     if (amm) {
-        static AprQueue* const ammQueue = _startQueue(true);
-        return *ammQueue;
+        if (runtime.ammQueue == nullptr) runtime.ammQueue = _startQueue(true, 0, runtime.stopping);
+        return *runtime.ammQueue;
     }
-    static std::mutex& queuesLock = *new std::mutex();
-    static std::map<std::uint32_t, AprQueue*>& queues = *new std::map<std::uint32_t, AprQueue*>();
-    std::lock_guard lock(queuesLock);
-    auto& queue = queues[priority];
-    if (queue == nullptr) queue = _startQueue(false);
+    auto& queue = runtime.queues[priority];
+    if (queue == nullptr) queue = _startQueue(false, priority, runtime.stopping);
     return *queue;
 }
 
