@@ -953,11 +953,15 @@ uint32_t StorageBufferElementInBounds(EmitterState& state, const IR::MemoryInfo&
 uint32_t LoadWordPrepared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                           const MemoryResourceAccess& resource) {
 	const auto index = DwordIndex(ctx, inst, mem, resource.byte_offset);
-	return EmitValueOrZeroIfCondition(
-	    ctx.state, BufferIndexInBounds(ctx, inst, mem, resource,
-	                                   StorageBufferElementInBounds(ctx.state, mem, resource, index),
-	                                   {.bytes = 4u}),
-	    [&]() { return LoadWordInBounds(ctx, resource, index); });
+	const auto in_bounds = BufferIndexInBounds(ctx, inst, mem, resource,
+	                                           StorageBufferElementInBounds(ctx.state, mem, resource, index),
+	                                           {.bytes = 4u});
+	if (ctx.state.profile.robust_buffer_access && mem.kind == IR::ResourceKind::Buffer &&
+	    !resource.physical && !resource.non_uniform && !mem.coherent) {
+		return Select(ctx.state, TypeU32(ctx.state), in_bounds, LoadWordInBounds(ctx, resource, index),
+		              ConstantU32(ctx.state, 0));
+	}
+	return EmitValueOrZeroIfCondition(ctx.state, in_bounds, [&]() { return LoadWordInBounds(ctx, resource, index); });
 }
 
 inline bool HasPrivateArrays(const EmitterState& state) {
