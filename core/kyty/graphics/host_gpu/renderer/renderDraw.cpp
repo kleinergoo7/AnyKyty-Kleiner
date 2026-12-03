@@ -2469,6 +2469,28 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			    emit.indirect.address, emit.indirect.count, cache.HasGpuDirtyBytes(emit.indirect.address, size) ? 1 : 0,
 			    emit.indirect.count_address != 0 && cache.HasGpuDirtyBytes(emit.indirect.count_address, sizeof(uint32_t)) ? 1 : 0,
 			    mesh_task ? 1 : 0));
+			const auto                     view = static_cast<uint32_t>(std::min<uint64_t>(size, 64));
+			const std::array<uint32_t, 16> blank {};
+			auto&                          stream      = cache.GetUtilityBuffer(MemoryUsage::Stream);
+			const auto                     view_offset = cache.StreamUpload(blank.data(), view, 16);
+			if (stream.Mapped().size() >= view_offset + view) {
+				buffer.EndRendering();
+				const auto        recorder = buffer.Handle();
+				vk::MemoryBarrier before {};
+				before.srcAccessMask = vk::AccessFlagBits::eMemoryWrite;
+				before.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+				recorder.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {},
+				                         1, &before, 0, nullptr, 0, nullptr);
+				const vk::BufferCopy region {args_buffer.second, view_offset, view};
+				recorder.copyBuffer(args_buffer.first->Handle(), stream.Handle(), 1, &region);
+				vk::MemoryBarrier after {};
+				after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+				after.dstAccessMask = vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eIndirectCommandRead;
+				recorder.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+				                         vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eDrawIndirect, {}, 1,
+				                         &after, 0, nullptr, 0, nullptr);
+				GpuBreadcrumbs::NoteGpuView("args_gpu_view", stream.Mapped().subspan(view_offset, view));
+			}
 		}
 	}
 	vk::ImageAspectFlags feedback_aspects;
