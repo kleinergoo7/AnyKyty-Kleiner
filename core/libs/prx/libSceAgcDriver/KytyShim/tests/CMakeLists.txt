@@ -1498,6 +1498,22 @@ if(NOT ANYPS5_KYTY_DLL)
     endif()
 endif()
 
+if(WIN32 AND NOT ANYPS5_KYTY_DLL)
+    add_test_executable(kyty_shim_gpu_exit_shutdown_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuExitShutdown.cpp)
+    target_include_directories(kyty_shim_gpu_exit_shutdown_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+    target_link_libraries(kyty_shim_gpu_exit_shutdown_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    set_target_properties(kyty_shim_gpu_exit_shutdown_tests PROPERTIES CXX_EXTENSIONS OFF)
+    configure_windows_unwind(kyty_shim_gpu_exit_shutdown_tests)
+    set_property(TARGET kyty_shim_gpu_exit_shutdown_tests APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:libSceAgcDriver>")
+    foreach(mode exit close)
+        add_test(NAME kyty_shim_gpu_${mode} COMMAND kyty_shim_gpu_exit_shutdown_tests ${mode})
+        set_tests_properties(kyty_shim_gpu_${mode} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;SDL_VIDEODRIVER=windows"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>"
+                PASS_REGULAR_EXPRESSION "kyty_shim_gpu_${mode}: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    endforeach()
+endif()
+
 add_test_executable(kyty_shim_depth_target_alias_tests ${CMAKE_CURRENT_SOURCE_DIR}/DepthTargetAlias.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/../../Execution/src/FrameCapture.cpp)
 target_include_directories(kyty_shim_depth_target_alias_tests PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib)
