@@ -4786,6 +4786,7 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		} else {
 			auto& added_module = program.modules.emplace_back(std::move(*module));
 			added_module.plan  = program.resource_plan.get();
+			added_module.held_plan = program.resource_plan;
 			compiled           = &added_module;
 			if (!linked) StoreModule(key, program, *compiled, spirv, plain_spirv);
 			added = true;

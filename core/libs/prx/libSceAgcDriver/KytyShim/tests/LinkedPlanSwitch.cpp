@@ -55,12 +55,12 @@ const std::vector<uint32_t> Caller {ShiftLane, CallThroughS0, WaitAll, StoreRaw[
 const std::vector<uint32_t> FirstCode {LoadFormatX, FromS8, ReturnThroughS0};
 const std::vector<uint32_t> SecondCode {LoadFormatX, FromS12, ReturnThroughS0};
 
-int g_failures = 0;
+std::atomic<int> g_failures {0};
 
 void Check(bool condition, const std::string& what) {
 	if (condition) return;
 	std::fprintf(stderr, "FAILED: %s\n", what.c_str());
-	g_failures++;
+	g_failures.fetch_add(1, std::memory_order_relaxed);
 }
 
 using Memory = std::map<uint64_t, std::vector<uint32_t>>;
@@ -263,6 +263,7 @@ void UnlockedRefreshAndResolveOverlap() {
 	std::atomic_uint resolved {0};
 
 	std::thread resolver([&] {
+		IR::UsePlanScratchSlot(0u);
 		while (!stop.load(std::memory_order_relaxed)) {
 			std::shared_ptr<const Program::AheadCallSnapshot> snapshot;
 			std::shared_ptr<const IR::ResourcePlan>           plan;
@@ -296,6 +297,7 @@ void UnlockedRefreshAndResolveOverlap() {
 		}
 	});
 
+	IR::UsePlanScratchSlot(2u);
 	for (uint32_t iter = 0; iter < 64u; ++iter) {
 		const bool           first     = iter % 2u == 0u;
 		const auto           user_data = UserData(first ? FirstLeaf : SecondLeaf);
@@ -338,8 +340,9 @@ extern "C" int RunKytyLinkedPlanSwitchTest(int, char**) {
 	PlanCap();
 	UnlockedRefreshAndResolveOverlap();
 	CallBytesRefuseGpuWrites();
-	if (g_failures != 0) {
-		std::fprintf(stderr, "kyty_shim_linked_plan_switch: %d failed\n", g_failures);
+	const int failures = g_failures.load(std::memory_order_relaxed);
+	if (failures != 0) {
+		std::fprintf(stderr, "kyty_shim_linked_plan_switch: %d failed\n", failures);
 		return 1;
 	}
 	std::printf("kyty_shim_linked_plan_switch: ok\n");
