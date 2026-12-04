@@ -277,7 +277,8 @@ enum class LaterGpuNote { BeforeQueued, ThenReadBack, ThenApplied };
 const char* ReplayedStoreAcrossGpuNote(RenderContext& renderer, BufferCache& buffers, uint64_t page, LaterGpuNote order) {
 	namespace Memory = Libs::LibKernel::Memory;
 	const auto     stored = page + 0x460;
-	const uint32_t older  = ~GameValue;
+	const bool     split  = order == LaterGpuNote::ThenApplied;
+	const uint32_t older  = GameValue ^ (split ? 0x00ff00ffu : UINT32_MAX);
 	const uint32_t stale  = 0;
 	if (!Memory::TryWriteBacking(stored, &older, sizeof(older))) {
 		return "could not write the guest copy before the replayed store";
@@ -294,10 +295,19 @@ const char* ReplayedStoreAcrossGpuNote(RenderContext& renderer, BufferCache& buf
 	if (order != LaterGpuNote::BeforeQueued) {
 		buffers.NoteGpuWrites(page, Page);
 	}
-	if (!Memory::TryWriteBacking(stored, &GameValue, sizeof(GameValue))) {
-		return "the replayed store could not reach the guest memory";
+	if (split) {
+		const auto* bytes = reinterpret_cast<const uint8_t*>(&GameValue);
+		if (!Memory::TryWriteBacking(stored, bytes, 1) || !Memory::TryWriteBacking(stored + 2, bytes + 2, 1)) {
+			return "two replayed byte stores could not reach guest memory";
+		}
+		renderer.PublishReplayedWrite(stored, 1);
+		renderer.PublishReplayedWrite(stored + 2, 1);
+	} else {
+		if (!Memory::TryWriteBacking(stored, &GameValue, sizeof(GameValue))) {
+			return "the replayed store could not reach the guest memory";
+		}
+		renderer.PublishReplayedWrite(stored, sizeof(GameValue));
 	}
-	renderer.PublishReplayedWrite(stored, sizeof(GameValue));
 	if (order == LaterGpuNote::BeforeQueued) {
 		buffers.NoteGpuWrites(page, Page);
 		if (renderer.HasReplayedWrites()) {
