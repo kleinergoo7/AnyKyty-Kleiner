@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdlib>
 #include <tuple>
 #include <utility>
 
@@ -311,8 +312,15 @@ void RecordBdaWrite(EmitterState& state, uint32_t page) {
 	RecordBdaPageBit(state, page, BufferCache::WRITE_BITMAP_OFFSET);
 }
 
+bool LegacyBdaSentinel() {
+	static const bool legacy = std::getenv("KYTY_LEGACY_BDA_ZERO") != nullptr;
+	return legacy;
+}
+
 uint32_t MissingBdaDword(EmitterState& state) {
-	return ConstantU32(state, state.program.info.bvh ? ~0u : 0u);
+	if (LegacyBdaSentinel()) return ConstantU32(state, 0u);
+	const bool sentinel = state.program.info.bvh || state.program.loop_guards != 0u;
+	return ConstantU32(state, sentinel ? ~0u : 0u);
 }
 
 uint32_t EmitBdaPointerLoad(EmitterState& state, uint32_t bda, bool coherent) {
@@ -1646,6 +1654,7 @@ struct IndirectBufferAccess {
 	uint32_t stride;
 	uint32_t swizzle;
 	uint32_t format;
+	uint32_t typed;
 	uint32_t selector;
 	uint32_t mode;
 	uint32_t records;
@@ -1721,6 +1730,7 @@ IndirectBufferAccess PrepareIndirectBuffer(EmitterState& state,
 	    .stride           = stride,
 	    .swizzle          = swizzle,
 	    .format           = Select(state, TypeU32(state), buffer_type, field(word3, 12, 7), ConstantU32(state, 0)),
+	    .typed            = buffer_type,
 	    .selector         = formatted ? field(word3, 0, 3) : 0u,
 	    .mode             = field(word3, 28, 2),
 	    .records          = records,
@@ -1794,11 +1804,31 @@ uint32_t IndirectBufferInBounds(EmitterState& state, const IndirectBufferAccess&
 	return in_bounds;
 }
 
+bool LegacyIndirectFormat() {
+	static const bool legacy = std::getenv("KYTY_LEGACY_INDIRECT_FORMAT") != nullptr ||
+	                           [] {
+		                           const char* value = std::getenv("KYTY_INDIRECT_ZERO_FORMAT_FIX");
+		                           return value != nullptr && value[0] == '0';
+	                           }();
+	return legacy;
+}
+
+// Unformatted indirect loads use the V# DATA_FORMAT field only to tell a typed
+// descriptor apart; a raw buffer legitimately carries zero. Bounds are checked
+// separately by IndirectBufferInBounds, so only typed buffers still require a
+// nonzero format.
+uint32_t ValidIndirectFormat(EmitterState& state, const IndirectBufferAccess& buffer) {
+	const auto non_zero =
+	    Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
+	if (LegacyIndirectFormat()) return non_zero;
+	const auto raw = Unary(state, spv::OpLogicalNot, TypeBool(state), buffer.typed);
+	return Binary(state, spv::OpLogicalOr, TypeBool(state), raw, non_zero);
+}
+
 uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
                             uint32_t bits, uint32_t components, bool coherent) {
 	auto& state = ctx.state;
-	const auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format,
-	                                  ConstantU32(state, 0));
+	const auto valid_format = ValidIndirectFormat(state, buffer);
 	const auto base         = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
 	                                 ConstantU64(state, ~uint64_t {3}));
 	std::array<uint32_t, 4> values {};
@@ -1891,8 +1921,7 @@ void StoreIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t c
 	auto& state = ctx.state;
 	const auto store = [&]() {
 		const auto buffer = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst), false);
-		auto valid_format = Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format,
-		                           ConstantU32(state, 0));
+		auto valid_format = ValidIndirectFormat(state, buffer);
 		if (state.converged_calls) valid_format = AndCondition(state, valid_format, ctx.Arg(inst, inst.NumArgs() - 1));
 		const auto base = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
 		                         ConstantU64(state, ~uint64_t {3}));
@@ -1926,7 +1955,7 @@ void StoreIndirectSubword(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t 
 	auto& state = ctx.state;
 	const auto store = [&]() {
 		const auto buffer = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst), false);
-		auto       valid  = AndCondition(state, Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0)),
+		auto       valid  = AndCondition(state, ValidIndirectFormat(state, buffer),
 		                                 IndirectBufferInBounds(state, buffer, 0u, ConstantU32(state, bits / 8u), false));
 		if (state.converged_calls) valid = AndCondition(state, valid, ctx.Arg(inst, inst.NumArgs() - 1));
 		const auto address = bits == 16u ? Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address, ConstantU64(state, ~uint64_t {1}))
@@ -2092,7 +2121,7 @@ uint32_t AtomicIndirectBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto atomic = [&]() {
 		const auto buffer = PrepareIndirectBuffer(state, IndirectBufferArgs(ctx, inst), false);
 		const auto valid  = AndCondition(
-		    state, Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0)),
+		    state, ValidIndirectFormat(state, buffer),
 		    IndirectBufferInBounds(state, buffer, 0u, ConstantU32(state, 4u), false));
 		const auto aligned = Binary(state, spv::OpBitwiseAnd, TypeU64(state), buffer.address,
 		                            ConstantU64(state, ~uint64_t {3}));
@@ -4101,8 +4130,8 @@ void DefineBdaLoads(EmitterState& state) {
 			const auto host    = EmitMirrorDeviceAddress(state, address, guarded != 0u ? condition : ConstantBool(state, true),
 			                                             ConstantU32(state, sizeof(uint32_t)), true);
 			auto result = LoadPresentBdaDword(state, host, coherent != 0u, missing);
-			if (guarded != 0u && missing != ConstantU32(state, 0)) {
-				result = Select(state, u32, condition, result, ConstantU32(state, 0));
+			if (guarded != 0u) {
+				result = Select(state, u32, condition, result, missing);
 			}
 			state.builder.AddFunction(spv::OpReturnValue, result);
 			state.builder.AddFunction(spv::OpFunctionEnd);

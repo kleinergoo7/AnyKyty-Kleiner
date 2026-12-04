@@ -59,6 +59,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -2118,9 +2119,46 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 	                  index_addr);
 }
 
+constexpr uint32_t TessellationPatchDiagnosticCap = 4096u;
+
+static bool TessellationPatchDraw(const HW::UserConfig& ucfg, const DrawRenderState& state) {
+	return state.vertex_info[1].stage.module != nullptr ||
+	       ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch;
+}
+
+static bool TessellationIndirectValidation() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TESS_INDIRECT_VALIDATION");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+static uint32_t TessellationMaxIndices(const DrawCallInfo& draw, const DrawRenderState& state,
+                                       const DrawIndexBufferSource& index_source) {
+	const auto& tess = state.vertex_info[0].tess;
+	const auto  cp   = std::max<uint32_t>(
+	    1u, std::max(tess.input_control_points, tess.output_control_points));
+	uint64_t available = std::numeric_limits<uint32_t>::max();
+	if (draw.indexed && index_source.size != 0 && index_source.guest_element_size != 0) {
+		available = std::min<uint64_t>(available, index_source.size / index_source.guest_element_size);
+	}
+	return static_cast<uint32_t>(
+	    std::min<uint64_t>(TessellationPatchDiagnosticCap, available / cp) * cp);
+}
+
 void RenderExecutor::EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
                                         const DrawCallInfo& draw, int32_t vertex_offset,
-                                        uint32_t first_instance) {
+                                        uint32_t first_instance, uint32_t max_indices) {
+	auto count = draw.index_count;
+	if (count > max_indices) {
+		LOGF("GPU: clamped tessellation draw indices %u -> %u (cap %u)\n", count, max_indices,
+		     TessellationPatchDiagnosticCap);
+		count = max_indices;
+	}
+	if (count == 0 || draw.instance_count == 0) {
+		return;
+	}
 	switch (ucfg.GetPrimType()) {
 		case Prospero::PrimitiveType::kPointList:
 		case Prospero::PrimitiveType::kLineList:
@@ -2133,9 +2171,9 @@ void RenderExecutor::EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecor
 		case Prospero::PrimitiveType::kRectListLegacy:
 		case Prospero::PrimitiveType::kPatch:
 			if (draw.indexed) {
-				vk_buffer.drawIndexed(draw.index_count, draw.instance_count, 0, vertex_offset, first_instance);
+				vk_buffer.drawIndexed(count, draw.instance_count, 0, vertex_offset, first_instance);
 			} else {
-				vk_buffer.draw(draw.index_count, draw.instance_count, static_cast<uint32_t>(vertex_offset),
+				vk_buffer.draw(count, draw.instance_count, static_cast<uint32_t>(vertex_offset),
 				               first_instance);
 			}
 			break;
@@ -2316,6 +2354,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const auto  vertex_stages = state.VertexStages();
 	const bool  profiling = Common::FrameProfile::On();
 	const auto  failures  = profiling ? Common::FrameProfile::FailureSerial() : 0;
+	const bool  tess_patch       = TessellationPatchDraw(ucfg, state);
+	const bool  validate_tess    = tess_patch && TessellationIndirectValidation();
+	const auto  tess_max_indices = validate_tess
+	    ? TessellationMaxIndices(draw, state, index_source)
+	    : std::numeric_limits<uint32_t>::max();
 	const bool  mesh_active   = state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh;
 	const bool  mesh_task     = state.vertex_info[0].stage.module->mesh_task;
 	const bool  mesh_as_compute =
@@ -2880,7 +2923,83 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				vk_buffer.drawMeshTasksEXT(mesh_groups, count, 1);
 			});
 		} else if (args_buffer.first == nullptr) {
-			RenderExecutor::EmitDrawPrimitives(ucfg, vk_buffer, draw, emit.vertex_offset, emit.first_instance);
+			RenderExecutor::EmitDrawPrimitives(ucfg, vk_buffer, draw, emit.vertex_offset, emit.first_instance,
+			                                   tess_max_indices);
+		} else if (validate_tess) {
+			const auto command_size = draw.indexed ? sizeof(vk::DrawIndexedIndirectCommand)
+			                                      : sizeof(vk::DrawIndirectCommand);
+			uint32_t commands = emit.indirect.count;
+			if (count_buffer.first != nullptr) {
+				m_context.GetBufferCache().ReadMemory(emit.indirect.count_address, sizeof(uint32_t));
+				uint32_t gpu_commands = 0;
+				std::memcpy(&gpu_commands,
+				            reinterpret_cast<const uint8_t*>(emit.indirect.count_address),
+				            sizeof(gpu_commands));
+				if (gpu_commands < commands) {
+					LOGF("GPU: clamped tessellation indirect commands %u -> %u (guest count buffer)\n",
+					     commands, gpu_commands);
+					commands = gpu_commands;
+				}
+			}
+			const auto host_limit = std::max<uint32_t>(
+			    1u, m_context.GetGraphics().physical_device_properties.limits.maxDrawIndirectCount);
+			if (commands > host_limit) {
+				LOGF("GPU: clamped tessellation indirect commands %u -> %u (host limit)\n", commands,
+				     host_limit);
+				commands = host_limit;
+			}
+			if (emit.indirect.stride == 0u) {
+				LOGF("GPU: clamped tessellation indirect commands %u -> 1 (zero stride)\n", commands);
+				commands = std::min<uint32_t>(commands, 1u);
+			} else if (emit.indirect.stride < command_size) {
+				LOGF("GPU: clamped tessellation indirect commands %u -> 1 (stride %u < command %zu)\n",
+				     commands, emit.indirect.stride, command_size);
+				commands = std::min<uint32_t>(commands, 1u);
+			}
+			for (uint32_t i = 0; i < commands; ++i) {
+				const auto address = emit.indirect.address + uint64_t {i} * emit.indirect.stride;
+				if (!args_buffer.first->IsInBounds(address, command_size)) {
+					LOGF("GPU: skipped tessellation indirect command %u outside args buffer\n", i);
+					break;
+				}
+				m_context.GetBufferCache().ReadMemory(address, command_size);
+				const auto* bytes = reinterpret_cast<const uint8_t*>(address);
+				uint32_t count          = 0;
+				uint32_t instances      = 0;
+				uint32_t first          = 0;
+				uint32_t first_instance = 0;
+				int32_t  vertex_offset  = 0;
+				if (draw.indexed) {
+					vk::DrawIndexedIndirectCommand cmd {};
+					std::memcpy(&cmd, bytes, sizeof(cmd));
+					count          = cmd.indexCount;
+					instances      = cmd.instanceCount;
+					first          = cmd.firstIndex;
+					first_instance = cmd.firstInstance;
+					vertex_offset  = cmd.vertexOffset;
+				} else {
+					vk::DrawIndirectCommand cmd {};
+					std::memcpy(&cmd, bytes, sizeof(cmd));
+					count          = cmd.vertexCount;
+					instances      = cmd.instanceCount;
+					first          = cmd.firstVertex;
+					first_instance = cmd.firstInstance;
+				}
+				if (count == 0 || instances == 0) {
+					LOGF("GPU: skipped zero-count tessellation indirect command %u\n", i);
+					continue;
+				}
+				if (count > tess_max_indices) {
+					LOGF("GPU: clamped tessellation indirect command %u indices %u -> %u (cap %u)\n",
+					     i, count, tess_max_indices, TessellationPatchDiagnosticCap);
+					count = tess_max_indices;
+				}
+				if (draw.indexed) {
+					vk_buffer.drawIndexed(count, instances, first, vertex_offset, first_instance);
+				} else {
+					vk_buffer.draw(count, instances, first, first_instance);
+				}
+			}
 		} else {
 			RenderExecutor::EmitIndirectDrawPrimitives(vk_buffer, draw.indexed, args_buffer, count_buffer,
 			                                           emit.indirect.count, emit.indirect.stride);

@@ -129,7 +129,14 @@ void DefineTessellationInterfaces(EmitterState& state) {
 #endif
 			type              = array(TypeU32Vector(state, 4), (stride + 15u) / 16u);
 			if (kind != Attribute::LocalOutput) {
-				type = array(type, local ? tess.input_control_points : tess.output_control_points);
+				auto points = local ? tess.input_control_points : tess.output_control_points;
+#if defined(ANYPS5_KYTY)
+				if (tess.merged_hull != 0u && (local || kind == Attribute::ControlShared)) {
+					static_assert(IR::MergedHullRecordBytes % 16u == 0u);
+					points = std::max(tess.input_control_points, tess.output_control_points);
+				}
+#endif
+				type = array(type, points);
 			}
 		}
 		auto& variable = state.tess_variables[index];

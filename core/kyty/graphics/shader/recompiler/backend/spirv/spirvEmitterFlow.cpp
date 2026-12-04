@@ -798,8 +798,20 @@ void EmitBarrier(EmitterState& state) {
 	                  ? spv::MemorySemanticsUniformMemoryMask
 	                  : spv::MemorySemanticsWorkgroupMemoryMask;
 	const auto written = [](const auto& resource) { return resource.written; };
-	if (std::ranges::any_of(state.program.info.buffers, written) ||
-	    std::ranges::any_of(state.program.info.images, written)) {
+	const bool buffers_written = std::ranges::any_of(state.program.info.buffers, written);
+	const bool images_written  = std::ranges::any_of(state.program.info.images, written);
+#if defined(ANYPS5_KYTY)
+	if (tessellation && state.input_info.vertex != nullptr &&
+	    state.input_info.vertex->tess.merged_hull != 0u) {
+		auto semantics = spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask;
+		if (buffers_written) semantics = semantics | spv::MemorySemanticsUniformMemoryMask;
+		if (images_written) semantics = semantics | spv::MemorySemanticsImageMemoryMask;
+		state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),
+		                          ConstantU32(state, spv::ScopeWorkgroup), ConstantU32(state, semantics));
+		return;
+	}
+#endif
+	if (buffers_written || images_written) {
 		memory = memory | spv::MemorySemanticsUniformMemoryMask |
 		         spv::MemorySemanticsImageMemoryMask;
 	}
