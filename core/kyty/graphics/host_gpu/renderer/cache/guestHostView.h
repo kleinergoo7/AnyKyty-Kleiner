@@ -201,6 +201,9 @@ private:
 	[[nodiscard]] bool ImportStaged(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import,
 	                                ImportAudit* audit);
 	void               Destroy(Imported& import);
+	// A staged buffer must not be released while the tick that recorded its copies is still
+	// unsubmitted. WaitStagedTick submits that tick before waiting when it is still recording.
+	void               WaitStagedTick(uint64_t tick);
 	void               WriteEntries(const Imported& import, bool present);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
 	void               Retire(Imported& import, uint64_t tick);
@@ -238,7 +241,14 @@ private:
 	std::map<uint64_t, Hole> m_holes;
 	std::atomic<bool>     m_arrived {false};
 	std::atomic<bool>     m_closed {false};
-	std::atomic<bool>     m_suppress_refusal {false};
+	// Scope refusal suppression to the thread doing a direct-import attempt; concurrent
+	// imports on other threads must keep reporting genuine refusals.
+	inline static thread_local bool s_suppress_refusal = false;
+	struct SuppressRefusal {
+		SuppressRefusal() noexcept { s_suppress_refusal = true; }
+		~SuppressRefusal() { s_suppress_refusal = false; }
+		KYTY_CLASS_NO_COPY(SuppressRefusal);
+	};
 	uint64_t              m_refused       = 0;
 	HoleChecks            m_hole_checks;
 	uint64_t              m_holes_version = 0;

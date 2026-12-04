@@ -421,7 +421,7 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 
 void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
 	std::lock_guard lock(m_mutex);
-	if (m_suppress_refusal.load(std::memory_order_acquire)) return;
+	if (s_suppress_refusal) return;
 	m_refused++;
 	if (m_refusal_logged) return;
 	m_refusal_logged = true;
@@ -433,7 +433,7 @@ void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
 
 void GuestHostView::RefuseUnsafeAllocation(uint64_t guest, uint64_t bytes, const char* why) {
 	std::lock_guard lock(m_mutex);
-	if (m_suppress_refusal.load(std::memory_order_acquire)) return;
+	if (s_suppress_refusal) return;
 	m_refused++;
 	if (m_validation_logged) return;
 	m_validation_logged = true;
@@ -443,9 +443,20 @@ void GuestHostView::RefuseUnsafeAllocation(uint64_t guest, uint64_t bytes, const
 	    guest, bytes, why));
 }
 
+void GuestHostView::WaitStagedTick(uint64_t tick) {
+	if (tick == 0 || m_scheduler.IsFree(tick)) return;
+	if (tick == m_scheduler.CurrentTick() && m_scheduler.Active()) {
+		// WaitTick() deliberately avoids submitting the current tick; the staged copies in it
+		// still reference the holder buffer, so submit before releasing it.
+		m_scheduler.Wait(tick);
+		return;
+	}
+	(void)WaitTick(tick);
+}
+
 void GuestHostView::Destroy(Imported& import) {
 	if (import.staged != nullptr) {
-		if (import.staged_tick != 0 && !m_closed.load(std::memory_order_acquire)) (void)WaitTick(import.staged_tick);
+		if (!m_closed.load(std::memory_order_acquire)) WaitStagedTick(import.staged_tick);
 		MemoryTelemetry::imported.fetch_sub(import.bytes, std::memory_order_relaxed);
 		m_staged_live.fetch_sub(1, std::memory_order_relaxed);
 		m_staged_bytes.fetch_sub(import.bytes, std::memory_order_relaxed);
@@ -477,17 +488,23 @@ void GuestHostView::Destroy(Imported& import) {
 bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import,
                                 ImportAudit* audit) {
 	const bool can_stage = m_staging_fallback && !m_closed.load(std::memory_order_acquire);
-	if (can_stage) m_suppress_refusal.store(true, std::memory_order_release);
-	Imported direct;
-	const bool imported = ImportPieceDirect(host, guest, bytes, backing, direct, audit);
-	if (can_stage) m_suppress_refusal.store(false, std::memory_order_release);
+	Imported   direct;
+	bool       imported = false;
+	if (can_stage) {
+		const SuppressRefusal suppress;
+		imported = ImportPieceDirect(host, guest, bytes, backing, direct, audit);
+	} else {
+		imported = ImportPieceDirect(host, guest, bytes, backing, direct, audit);
+	}
 	if (imported) {
 		import = std::move(direct);
 		return true;
 	}
 	if (!can_stage) return false;
-	return ImportStaged(host, guest, bytes, backing, import,
-	                    HostImportAuditEnabled() ? &m_staging_import_audit : nullptr);
+	// Use the caller's audit so runs and allocations describe the same import; for an
+	// unattributed ImportRun that is the unchecked audit selected there.
+	ImportAudit* staged_audit = audit != nullptr ? audit : (HostImportAuditEnabled() ? &m_unchecked_import_audit : nullptr);
+	return ImportStaged(host, guest, bytes, backing, import, staged_audit);
 }
 
 bool GuestHostView::ImportPieceDirect(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit) {
@@ -677,7 +694,6 @@ bool GuestHostView::ImportStaged(uint8_t* host, uint64_t guest, uint64_t bytes, 
 		RefuseUnsafeAllocation(guest, bytes, "the upload ring is too small for a staging copy");
 		return false;
 	}
-	const auto tick = m_scheduler.CurrentTick();
 	auto holder = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, StagingUsage, bytes,
 	                                       MemoryTelemetry::Kind::Buffer);
 	const vk::BufferDeviceAddressInfo address {.sType  = vk::StructureType::eBufferDeviceAddressInfo,
@@ -695,6 +711,9 @@ bool GuestHostView::ImportStaged(uint8_t* host, uint64_t guest, uint64_t bytes, 
 		m_staging.Flush(source, size);
 		holder->CopyFrom(m_scheduler.Current(), m_staging, source, offset, size);
 	}
+	// Map() may wrap the upload ring and submit/advance the scheduler tick while copying.
+	// Record the tick of the last copy: older ticks cannot cover all of the holder's copies.
+	const auto tick    = m_scheduler.CurrentTick();
 	import.staged      = std::move(holder);
 	import.buffer      = import.staged->Handle();
 	import.address     = device_address;
@@ -1123,9 +1142,12 @@ void GuestHostView::Publish() {
 		m_arrivals.clear();
 		m_arrived.store(false, std::memory_order_release);
 	}
+	const auto late_tick = m_scheduler.CurrentTick();
 	for (auto& import: late) {
 		Refuse(import.guest, import.bytes, "an import of an earlier mapping still holds its range");
-		Destroy(import);
+		// A staged import may have copies in the current, still-unsubmitted tick. Retire it
+		// instead of destroying inline so Reap only frees it once that tick is free.
+		Retire(import, std::max(late_tick, import.staged_tick));
 	}
 	for (const auto& import: taken) {
 		WriteEntries(import, true);

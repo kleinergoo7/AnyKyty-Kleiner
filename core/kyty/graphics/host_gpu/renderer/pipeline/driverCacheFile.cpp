@@ -79,7 +79,7 @@ ReadResult Read(const std::filesystem::path& path, std::string_view signature, P
 	payload = {};
 	Common::File   file(path, Common::File::Mode::Read);
 	const uint64_t file_size = file.IsInvalid() ? 0 : file.Size();
-	const uint64_t prefix    = signature.size() + sizeof(uint64_t);
+	const uint64_t prefix    = PrefixBytes(signature);
 	if (file_size < prefix || file_size - prefix > std::numeric_limits<size_t>::max()) {
 		file.Close();
 		return ReadResult::InvalidSize;
@@ -109,7 +109,7 @@ WriteResult Write(const std::filesystem::path& path, std::string_view signature,
                   uint64_t chunk, std::optional<uint64_t> precomputed_hash) {
 	std::error_code error;
 	const auto      space = std::filesystem::space(path.parent_path(), error);
-	if (!error && space.available < signature.size() + sizeof(uint64_t) + payload.size() + SpaceMargin) {
+	if (!error && space.available < PrefixBytes(signature) + payload.size() + SpaceMargin) {
 		return WriteResult::NoSpace;
 	}
 	std::string prefix(signature);

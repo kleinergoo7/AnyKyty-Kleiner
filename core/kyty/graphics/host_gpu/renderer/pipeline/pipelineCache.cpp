@@ -2852,17 +2852,20 @@ bool PipelineCache::InitializeDriverCache() {
 	DriverCacheFile::Payload       initial_data;
 	MemoryTelemetry::PipelineBytes tracked_bytes;
 	if (cache_exists) {
-		// Check the size before reading: an oversized cache must never be
-		// silently loaded (and must not force an equally large payload buffer).
+		// Check the payload size before reading: the budget is on serialized Vulkan data,
+		// while File::Size() includes the signature/hash prefix. An oversized cache must
+		// never be silently loaded (nor force an equally large payload buffer).
+		const auto signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics));
 		const auto file_size = Common::File::Size(m_driver_cache_path);
-		if (file_size > DriverCacheBudgetBytes()) {
+		const auto payload_size = DriverCacheFile::PayloadSize(file_size, signature);
+		if (payload_size > DriverCacheBudgetBytes()) {
 			m_driver_cache_replace_allowed = true;
-			PipelineCacheLog("Vulkan pipeline cache: invalidating {} ({:.1f} MiB exceeds {:.1f} MiB save budget)",
-			                 path, static_cast<double>(file_size) / 1024.0 / 1024.0,
+			PipelineCacheLog("Vulkan pipeline cache: invalidating {} ({:.1f} MiB payload exceeds {:.1f} MiB save budget)",
+			                 path, static_cast<double>(payload_size) / 1024.0 / 1024.0,
 			                 static_cast<double>(DriverCacheBudgetBytes()) / 1024.0 / 1024.0);
 		} else {
 			const auto read = DriverCacheFile::Read(
-			    m_driver_cache_path, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)), initial_data,
+			    m_driver_cache_path, signature, initial_data,
 			    [&](size_t bytes) { tracked_bytes.Set(bytes); });
 			if (read == DriverCacheFile::ReadResult::InvalidSize) {
 				m_driver_cache_replace_allowed = true;
@@ -2989,10 +2992,12 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		return;
 	}
 	const uint64_t measured = size;
-	// A file rejected at load is not a good cache to protect from replacement.
+	// A file rejected at load is not a good cache to protect from replacement. Compare
+	// payload bytes, not file bytes: the prefix is not part of the save budget.
+	const auto signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics));
 	const uint64_t existing = m_driver_cache_replace_allowed
 	                              ? 0
-	                              : Common::File::Size(m_driver_cache_path);
+	                              : DriverCacheFile::PayloadSize(Common::File::Size(m_driver_cache_path), signature);
 	const auto action = ClassifyDriverCacheSave(measured, existing, policy);
 	if (action == DriverCacheSaveAction::SkipTooLarge) {
 		PipelineCacheLog("Vulkan pipeline cache: not saving {:.1f} MiB (exceeds the {:.1f} MiB driver payload limit); existing cache left intact",
@@ -3080,9 +3085,7 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		return;
 	}
 	const auto written = DriverCacheFile::Write(
-	    path,
-	    DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)),
-	    std::span<const uint8_t>(payload.get(), size), DriverCacheFile::ChunkBytes, payload_hash);
+	    path, signature, std::span<const uint8_t>(payload.get(), size), DriverCacheFile::ChunkBytes, payload_hash);
 	if (written == DriverCacheFile::WriteResult::NoSpace) {
 		PipelineCacheLog("Vulkan pipeline cache: not saved, not enough disk space for {:.2f} MB in {}",
 		                 static_cast<double>(size) / 1'000'000.0,
