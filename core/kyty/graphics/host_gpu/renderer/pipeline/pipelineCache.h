@@ -701,9 +701,24 @@ private:
 			std::vector<uint32_t>           user_data;
 			std::vector<ExpandReadSnapshot> reads;
 		};
+		struct CallSiteCheck {
+			std::array<ShaderRecompiler::IR::Value, 2> target;
+			std::vector<uint32_t>                      expected;
+		};
+		struct AheadCallSnapshot {
+			bool                                      expand_calls = false;
+			uint64_t                                  expand_base  = 0;
+			std::vector<uint32_t>                     expand_user_data;
+			std::vector<ExpandReadSnapshot>           expand_reads;
+			const ShaderRecompiler::IR::ResourcePlan* call_targets = nullptr;
+			std::vector<CallSiteCheck>                call_sites;
+			std::vector<uint32_t>                     call_words;
+			std::vector<uint32_t>                     function_code;
+		};
 		const ShaderModule* GenericModule(uint32_t cursor) const;
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
 		std::unique_ptr<ExpandCache>                   expand_cache;
+		std::shared_ptr<const AheadCallSnapshot>       ahead_call_snapshot;
 		std::shared_ptr<ShaderRecompiler::IR::ResourcePlan> resource_plan =
 		    std::make_shared<ShaderRecompiler::IR::ResourcePlan>();
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
@@ -758,6 +773,7 @@ private:
 		void UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan plan);
 		void KeepLinkedPlan(std::span<const uint32_t> code, std::shared_ptr<ShaderRecompiler::IR::ResourcePlan> plan);
 		[[nodiscard]] bool RestoreLinkedPlan();
+		void PublishAheadCallSnapshot();
 		static void RefreshExpandedShaderSource(ShaderRecompiler::ShaderSource& source,
 		                                        std::unique_ptr<ExpandCache>& cache,
 		                                        const ShaderRecompiler::IR::SrtRuntime& runtime);

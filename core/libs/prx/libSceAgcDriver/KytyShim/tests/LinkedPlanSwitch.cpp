@@ -153,7 +153,7 @@ void Precook(const Stage& stage, Program& program, const std::vector<uint32_t>& 
 		program.call_source = std::make_unique<Recompiler::ShaderSource>(std::move(source));
 		program.UseLinkedPlan(std::move(plan));
 	} else {
-		program.KeepLinkedPlan(code, std::move(plan));
+		program.KeepLinkedPlan(code, std::make_shared<IR::ResourcePlan>(std::move(plan)));
 	}
 }
 
@@ -181,12 +181,12 @@ Run Alternate(const Stage& stage, Program& program) {
 		}
 		const auto linked = program.FunctionCode();
 		Check(std::ranges::equal(linked, code), "the dispatch links the leaf its call target names");
-		if (!IR::MaterializeResources(program.resource_plan, runtime, program.resources, program.specialization)) {
+		if (!IR::MaterializeResources(*program.resource_plan, runtime, program.resources, program.specialization)) {
 			Check(false, "the dispatch materializes its resources");
 			continue;
 		}
 		run.exact += Buffers(program.resources) == Fresh(stage, code, runtime);
-		run.watched += program.resource_plan.source_reads == program.call_source->reads;
+		run.watched += program.resource_plan->source_reads == program.call_source->reads;
 	}
 	return run;
 }
@@ -227,10 +227,10 @@ void PlanCap() {
 	Program program;
 	Precook(stage, program, FirstCode);
 	for (uint32_t index = 0; index < Program::LinkedPlanCap + 8u; index++) {
-		program.KeepLinkedPlan(std::vector<uint32_t> {index, index + 1u}, IR::ResourcePlan {});
+		program.KeepLinkedPlan(std::vector<uint32_t> {index, index + 1u}, std::make_shared<IR::ResourcePlan>());
 	}
-	program.KeepLinkedPlan(std::vector<uint32_t> {0u, 1u}, IR::ResourcePlan {});
-	program.KeepLinkedPlan(FirstCode, IR::ResourcePlan {});
+	program.KeepLinkedPlan(std::vector<uint32_t> {0u, 1u}, std::make_shared<IR::ResourcePlan>());
+	program.KeepLinkedPlan(FirstCode, std::make_shared<IR::ResourcePlan>());
 	Check(program.linked_plans.size() == Program::LinkedPlanCap, "the kept plans grow past their cap");
 	Check(std::ranges::count_if(program.linked_plans, [](const Program::LinkedPlan& kept) {
 		      return kept.function_code == std::vector<uint32_t> {0u, 1u};

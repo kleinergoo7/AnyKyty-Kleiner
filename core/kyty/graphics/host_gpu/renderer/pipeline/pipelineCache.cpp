@@ -1208,6 +1208,7 @@ void PipelineCache::Program::UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan pl
 	auto next = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(std::move(plan));
 	if (!call_source || call_source->expand_calls || !call_source->linked) {
 		resource_plan = std::move(next);
+		PublishAheadCallSnapshot();
 		return;
 	}
 	const auto code     = FunctionCode();
@@ -1215,6 +1216,7 @@ void PipelineCache::Program::UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan pl
 	auto       parked   = std::exchange(resource_plan, std::move(next));
 	std::erase_if(linked_plans, [&](const LinkedPlan& kept) { return kept.function_code == plan_code; });
 	KeepLinkedPlan(previous, std::move(parked));
+	PublishAheadCallSnapshot();
 }
 
 void PipelineCache::Program::KeepLinkedPlan(std::span<const uint32_t> code,
@@ -1239,7 +1241,39 @@ bool PipelineCache::Program::RestoreLinkedPlan() {
 		std::swap(plan_code, found->function_code);
 	}
 	resource_plan->source_reads = call_source->reads;
+	PublishAheadCallSnapshot();
 	return true;
+}
+
+void PipelineCache::Program::PublishAheadCallSnapshot() {
+	if (!call_source || call_source->refresh_failed || !call_source->linked.has_value()) {
+		ahead_call_snapshot.reset();
+		return;
+	}
+	auto snapshot          = std::make_shared<AheadCallSnapshot>();
+	snapshot->expand_calls = call_source->expand_calls;
+	if (call_source->expand_calls) {
+		if (!expand_cache) {
+			ahead_call_snapshot.reset();
+			return;
+		}
+		snapshot->expand_base      = expand_cache->base;
+		snapshot->expand_user_data = expand_cache->user_data;
+		snapshot->expand_reads     = expand_cache->reads;
+	} else {
+		snapshot->call_targets = &call_source->call_targets;
+		snapshot->call_sites.reserve(call_source->calls.size());
+		for (size_t i = 0; i < call_source->calls.size(); ++i) {
+			const auto& function = call_source->linked->functions[i];
+			const auto  expected = std::span(call_source->linked->code).subspan(function.offset, function.size);
+			snapshot->call_sites.push_back({.target   = call_source->calls[i].target,
+			                                .expected = {expected.begin(), expected.end()}});
+		}
+	}
+	snapshot->call_words = call_source->call_words;
+	const auto code      = FunctionCode();
+	snapshot->function_code.assign(code.begin(), code.end());
+	ahead_call_snapshot = std::move(snapshot);
 }
 
 #if defined(ANYPS5_KYTY)
@@ -2011,10 +2045,14 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			LockPrograms();
 			entry = m_program_cache.find(key);
 			if (cached.call_source && cached.call_source->refresh_failed) {
+				cached.PublishAheadCallSnapshot();
 				SkipCallExpansionFailure(params.hash, *cached.call_source);
 				cached.skip_dispatch = true;
 				cached.skip_cause    = Common::SkipLog::Cause::CallTables;
 				return nullptr;
+			}
+			if (cached.call_source && !source_changed) {
+				cached.PublishAheadCallSnapshot();
 			}
 			if (materialized && !failed) {
 				module = cached.call_source ? cached.MatchModule<true>(push_data_cursor)
@@ -2029,13 +2067,18 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (cached.call_source) {
 			source_changed = cached.RefreshCallSource(runtime);
 			if (cached.call_source->refresh_failed) {
+				cached.PublishAheadCallSnapshot();
 				SkipCallExpansionFailure(params.hash, *cached.call_source);
 				cached.skip_dispatch = true;
 				cached.skip_cause    = Common::SkipLog::Cause::CallTables;
 				return nullptr;
 			}
 			runtime.call_words = cached.call_source->call_words;
-			if (source_changed && cached.RestoreLinkedPlan()) source_changed = false;
+			if (source_changed && cached.RestoreLinkedPlan()) {
+				source_changed = false;
+			} else if (!source_changed) {
+				cached.PublishAheadCallSnapshot();
+			}
 			if (!source_changed) module = cached.FindModule<true>(runtime, push_data_cursor, failed);
 #if defined(ANYPS5_KYTY)
 			specialized = !source_changed;
@@ -3488,19 +3531,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	BuildStageStaticKey(input_info, key.static_state);
 	const bool unlocked = t_ahead_unlocked;
 	Program*   program  = nullptr;
-	const ShaderModule* generic = nullptr;
+	const ShaderModule* generic   = nullptr;
 	bool                has_calls = false;
-	bool                call_expand = false;
+	std::shared_ptr<const Program::AheadCallSnapshot>         call_snapshot;
 	std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> call_plan;
-	std::vector<uint32_t>                        call_function_code;
-	std::vector<uint32_t>                        call_words;
-	std::vector<Program::ExpandReadSnapshot>     expand_reads;
-	const ShaderRecompiler::IR::ResourcePlan*    call_targets = nullptr;
-	struct CallSiteCheck {
-		std::array<ShaderRecompiler::IR::Value, 2> target;
-		std::vector<uint32_t>                      expected;
-	};
-	std::vector<CallSiteCheck>                   call_sites;
 	{
 		const ProgramLockMaybe lock(m_program_lock, unlocked);
 		auto entry = m_program_cache.end();
@@ -3554,36 +3588,18 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		        ? AheadRefusal::ImageHeap
 		        : AheadRefusal::None;
 		if (refusal == AheadRefusal::None && entry->second.call_source != nullptr) {
-			const auto& source = *entry->second.call_source;
-			if (generic == nullptr && !source.refresh_failed && source.linked.has_value()) {
-				if (source.expand_calls) {
-					const auto* cache = entry->second.expand_cache.get();
-					const auto  user  = std::span(params.user_data).first(params.user_data_count);
-					if (cache != nullptr && cache->base == params.Base() &&
-					    std::ranges::equal(cache->user_data, user)) {
-						has_calls    = true;
-						call_expand  = true;
-						expand_reads = cache->reads;
-					}
-				} else {
-					has_calls    = true;
-					call_expand  = false;
-					call_targets = &source.call_targets;
-					call_sites.reserve(source.calls.size());
-					for (size_t i = 0; i < source.calls.size(); ++i) {
-						const auto& function = source.linked->functions[i];
-						const auto  expected = std::span(source.linked->code).subspan(function.offset, function.size);
-						call_sites.push_back({.target = source.calls[i].target,
-						                      .expected = {expected.begin(), expected.end()}});
-					}
+			if (generic == nullptr && entry->second.ahead_call_snapshot != nullptr) {
+				const auto& snapshot = *entry->second.ahead_call_snapshot;
+				const auto  user     = std::span(params.user_data).first(params.user_data_count);
+				if (!snapshot.expand_calls ||
+				    (snapshot.expand_base == params.Base() &&
+				     std::ranges::equal(snapshot.expand_user_data, user))) {
+					has_calls     = true;
+					call_snapshot = entry->second.ahead_call_snapshot;
+					call_plan     = entry->second.resource_plan;
 				}
 			}
-			if (has_calls) {
-				call_words = source.call_words;
-				const auto code = entry->second.FunctionCode();
-				call_function_code.assign(code.begin(), code.end());
-				call_plan = entry->second.resource_plan;
-			} else {
+			if (!has_calls) {
 				refusal = AheadRefusal::Calls;
 			}
 		}
@@ -3619,10 +3635,10 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	    .pending_write              = pending_write,
 	};
 	if (has_calls) {
-		runtime.call_words = call_words;
-		if (call_expand) {
+		runtime.call_words = call_snapshot->call_words;
+		if (call_snapshot->expand_calls) {
 			std::vector<uint32_t> observed;
-			for (const auto& read: expand_reads) {
+			for (const auto& read: call_snapshot->expand_reads) {
 				observed.resize(read.words.size());
 				if (!ReadAheadStrict(&ahead.reads, read.address, observed) || observed != read.words) {
 					ahead.reads.Fail(AheadRefusal::Calls);
@@ -3631,16 +3647,16 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			}
 		} else {
 			std::vector<uint32_t> flat;
-			if (!ShaderRecompiler::IR::WalkSrt(*call_targets, runtime, flat, nullptr)) {
+			if (!ShaderRecompiler::IR::WalkSrt(*call_snapshot->call_targets, runtime, flat, nullptr)) {
 				ahead.reads.Fail(AheadRefusal::Calls);
 				return nullptr;
 			}
 			std::vector<uint32_t> observed;
-			for (const auto& site: call_sites) {
+			for (const auto& site: call_snapshot->call_sites) {
 				uint32_t low  = 0;
 				uint32_t high = 0;
-				if (!ShaderRecompiler::IR::WalkedValue(*call_targets, site.target[0], low) ||
-				    !ShaderRecompiler::IR::WalkedValue(*call_targets, site.target[1], high)) {
+				if (!ShaderRecompiler::IR::WalkedValue(*call_snapshot->call_targets, site.target[0], low) ||
+				    !ShaderRecompiler::IR::WalkedValue(*call_snapshot->call_targets, site.target[1], high)) {
 					ahead.reads.Fail(AheadRefusal::Calls);
 					return nullptr;
 				}
@@ -3701,7 +3717,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		           ShaderRecompiler::IR::PushData::StartFor(push_data_cursor,
 		                                                    layout.ShaderDataDwords()) &&
 		       candidate.specialization == specialization &&
-		       (!has_calls || std::ranges::equal(candidate.function_code, call_function_code));
+		       (!has_calls || std::ranges::equal(candidate.function_code, call_snapshot->function_code));
 	};
 	const ProgramLockMaybe lock(m_program_lock, unlocked);
 	auto&                  modules = program->modules;
@@ -3710,7 +3726,11 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	                    ? modules.begin() + static_cast<std::ptrdiff_t>(last)
 	                    : std::ranges::find_if(modules, matches);
 #if defined(ANYPS5_KYTY)
-	if (module == modules.end() && program->ShareModule(specialization, resources, push_data_cursor, has_calls)) {
+	const bool same_call_state =
+	    !has_calls || (program->resource_plan.get() == active_plan &&
+	                   std::ranges::equal(program->FunctionCode(), call_snapshot->function_code));
+	if (module == modules.end() && same_call_state &&
+	    program->ShareModule(specialization, resources, push_data_cursor, has_calls)) {
 		module = modules.end() - 1;
 	}
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
