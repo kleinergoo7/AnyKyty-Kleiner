@@ -7,6 +7,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/pipeline/graphicsDefects.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/manifestAdmission.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -161,6 +162,11 @@ struct PipelineCacheTestAccess {
 		if (!cache.m_graphics.pipeline_cache_lookup_enabled) return false;
 		return cache.m_driver_cache || MemoryTelemetry::Create(cache.m_graphics.device, vk::PipelineCacheCreateInfo {},
 		                                                       cache.m_driver_cache) == vk::Result::eSuccess;
+	}
+	static vk::PipelineCache DriverCache(const PipelineCache& cache) { return cache.m_driver_cache; }
+	static void InstallDriverCache(PipelineCache& cache, vk::PipelineCache driver_cache) {
+		if (cache.m_driver_cache) cache.m_graphics.device.destroyPipelineCache(cache.m_driver_cache, nullptr);
+		cache.m_driver_cache = driver_cache;
 	}
 	static void WarmDriverCache(PipelineCache& cache, const ShaderModule& module) {
 		PipelineCache::Pipeline pipeline;
@@ -1774,6 +1780,99 @@ void TestShaderStoreIndexTailCatchup(GraphicContext& graphics) {
 	std::filesystem::remove_all(dir, error);
 }
 
+void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
+	if (!graphics.pipeline_library_enabled || !graphics.pipeline_cache_lookup_enabled) return;
+	struct RestoreBinary {
+		GraphicContext& graphics;
+		bool            binary_enabled;
+		~RestoreBinary() { graphics.compute_pipeline_binaries = binary_enabled; }
+	} restore_binary {graphics, graphics.compute_pipeline_binaries};
+	graphics.compute_pipeline_binaries = false;
+
+	const GraphicsModules draw(graphics);
+	auto                  key  = draw.key;
+	key.static_params.topology = vk::PrimitiveTopology::eTriangleList;
+	NoImageHeap heap;
+
+	PipelineCache::Pipeline whole_layout;
+	CreateGraphicsPipelineLayout(graphics, whole_layout, key, draw.stages);
+	struct LayoutGuard {
+		const GraphicsModules&   draw;
+		PipelineCache::Pipeline& layout;
+		~LayoutGuard() { draw.Destroy(layout); }
+	} whole_guard {draw, whole_layout};
+
+	std::vector<uint8_t> cache_bytes;
+	{
+		PipelineCache warm_cache(graphics, &heap, {}, true, 1, 1);
+		Require(Access::UseDriverCache(warm_cache), "could not create driver cache for warm test");
+		Require(Access::WarmGraphicsShaderLibraries(warm_cache, key, draw.stages),
+		        "could not warm graphics shader libraries");
+		vk::Pipeline whole_pipe = nullptr;
+		const auto   whole_result =
+		    CreateGraphicsPipelineWhole(graphics, whole_layout, key, draw.stages, Access::DriverCache(warm_cache), {},
+		                                whole_pipe);
+		Require(whole_result == vk::Result::eSuccess && whole_pipe != nullptr,
+		        "could not warm whole graphics pipeline");
+		graphics.device.destroyPipeline(whole_pipe, nullptr);
+
+		size_t size = 0;
+		Require(graphics.device.getPipelineCacheData(Access::DriverCache(warm_cache), &size, nullptr) ==
+		                vk::Result::eSuccess &&
+		            size != 0,
+		        "could not query warmed driver cache size");
+		cache_bytes.resize(size);
+		Require(graphics.device.getPipelineCacheData(Access::DriverCache(warm_cache), &size, cache_bytes.data()) ==
+		            vk::Result::eSuccess,
+		        "could not read warmed driver cache data");
+		cache_bytes.resize(size);
+	}
+
+	const vk::PipelineCacheCreateInfo cache_info {.initialDataSize = cache_bytes.size(),
+	                                              .pInitialData    = cache_bytes.data()};
+	vk::PipelineCache                 warmed_cache = nullptr;
+	Require(graphics.device.createPipelineCache(&cache_info, nullptr, &warmed_cache) == vk::Result::eSuccess,
+	        "could not create second driver cache from warmed data");
+
+	PipelineCache second_cache(graphics, &heap, {}, true, 1, 1);
+	Access::InstallDriverCache(second_cache, warmed_cache);
+
+	GraphicsDefects::NoteDrawing();
+	const auto defects_before = GraphicsDefects::Total();
+
+	for (const auto part: {PipelineLibraryPart::FragmentShader, PipelineLibraryPart::PreRasterization}) {
+		PipelineCache::Pipeline part_layout;
+		CreateGraphicsLibraryLayout(graphics, part_layout, draw.stages, part);
+		LayoutGuard part_guard {draw, part_layout};
+		auto built =
+		    CreateGraphicsPipelineLibrary(graphics, part_layout.pipeline_layout, false, key, draw.stages, part,
+		                                  warmed_cache, {});
+		Check(built.pipeline != nullptr, "warmed graphics library create returned null pipeline");
+		Check(built.restored, "warmed graphics library create was not marked restored");
+		Check(!ConsumeDriverCacheWritten(), "warmed graphics library create marked driver cache written");
+		MemoryTelemetry::Destroy(graphics.device, built.pipeline);
+		for (const auto module: built.owned_modules) {
+			if (module) graphics.device.destroyShaderModule(module, nullptr);
+		}
+	}
+
+	vk::Pipeline whole_hit      = nullptr;
+	bool         whole_restored = false;
+	const auto   whole_result =
+	    CreateGraphicsPipelineWhole(graphics, whole_layout, key, draw.stages, warmed_cache, {}, whole_hit,
+	                                &whole_restored);
+	Check(whole_result == vk::Result::eSuccess && whole_hit != nullptr,
+	      "warmed whole graphics create failed");
+	Check(whole_restored, "warmed whole graphics create was not marked restored");
+	Check(!ConsumeDriverCacheWritten(), "warmed whole graphics create marked driver cache written");
+	MemoryTelemetry::Destroy(graphics.device, whole_hit);
+
+	Check(Access::WarmGraphicsShaderLibraries(second_cache, key, draw.stages),
+	      "warmed recorded graphics shader libraries failed");
+	Check(GraphicsDefects::Total() == defects_before,
+	      "driver cache hits during graphics library create reported false compile defects");
+}
+
 int Run(GraphicContext& graphics) {
 	Require(Config::AsyncPipelinesEnabled(), "the test needs KYTY_ASYNC_PIPELINES on");
 	const auto code = EmptyComputeShader();
@@ -1835,6 +1934,7 @@ int Run(GraphicContext& graphics) {
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = g_gate.real;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateShaderModule = g_create_shader_module;
 	TestShaderStoreIndexTailCatchup(graphics);
+	DriverCacheHitOnGraphicsCreateIsRestored(graphics);
 	return g_failures != 0 ? 1 : 0;
 }
 
