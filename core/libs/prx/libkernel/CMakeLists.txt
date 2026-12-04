@@ -1424,9 +1424,11 @@ if(BUILD_TESTING)
     target_link_libraries(guest_semaphore_handoff_tests PRIVATE libkernel libc)
     configure_windows_unwind(guest_semaphore_handoff_tests)
     add_test(NAME guest_semaphore_handoff COMMAND guest_semaphore_handoff_tests)
-    set_tests_properties(guest_semaphore_handoff PROPERTIES TIMEOUT 20)
+    add_test(NAME guest_semaphore_handoff_coarse COMMAND guest_semaphore_handoff_tests)
+    set_tests_properties(guest_semaphore_handoff guest_semaphore_handoff_coarse PROPERTIES TIMEOUT 20)
+    set_tests_properties(guest_semaphore_handoff_coarse PROPERTIES ENVIRONMENT "APS5_COARSE_TIMED_WAITS=1")
     if(WIN32)
-        set_tests_properties(guest_semaphore_handoff PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(guest_semaphore_handoff guest_semaphore_handoff_coarse PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_semaphore_tests ${LIBS_INCLUDE_DIR}/tests/GuestSemaphore.cpp)
