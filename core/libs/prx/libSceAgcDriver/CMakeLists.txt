@@ -62,7 +62,6 @@ endif()
 target_link_libraries(libSceAgcDriver PRIVATE "${CMAKE_BINARY_DIR}/core/kyty/libkyty_gpu.a" SDL2-static libc libkernel ${CMAKE_DL_LIBS})
 target_link_libraries(libSceAgcDriver PRIVATE
     libzstd_static
-    -Wl,--whole-archive "${CMAKE_BINARY_DIR}/core/kyty/libzarchive.a" -Wl,--no-whole-archive
     "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
     "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
     "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/fmt/libfmt.a"
