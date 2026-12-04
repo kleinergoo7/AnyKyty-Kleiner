@@ -129,10 +129,15 @@ void CheckReadTraps() {
     Require(resolved.load() == 3 && mappings.ReadsTrapped(start + 4 * PageBytes, PageBytes));
     refuse.store(false);
     Require(mappings.BeginHostWrite(start + 4 * PageBytes + 3, 16));
-    Require(!mappings.ReadsTrapped(start + 4 * PageBytes, PageBytes) && HostProtection(base + 4 * PageBytes) != PAGE_NOACCESS);
+    Require(resolved.load() == 4 && resolvedBegin.load() == start + 4 * PageBytes);
+    Require(!mappings.ReadsTrapped(start + 4 * PageBytes, SubpageBytes) && HostProtection(base + 4 * PageBytes) != PAGE_NOACCESS);
+    Require(mappings.ReadsTrapped(start + 4 * PageBytes + SubpageBytes, PageBytes - SubpageBytes) && HostProtection(base + 4 * PageBytes + SubpageBytes) == PAGE_NOACCESS);
     Require(!mappings.TrapReads(start + 4 * PageBytes, PageBytes));
     mappings.EndHostWrite(start + 4 * PageBytes + 3, 16);
     Require(ReadByte(base + 4 * PageBytes) == Published);
+    Require(ReadByte(base + 4 * PageBytes + SubpageBytes) == Published && resolved.load() == 5 && resolvedBegin.load() == start + 4 * PageBytes + SubpageBytes);
+    mappings.ReleaseReads(start + 4 * PageBytes + 2 * SubpageBytes, PageBytes - 2 * SubpageBytes);
+    Require(!mappings.ReadsTrapped(start + 4 * PageBytes, PageBytes) && resolved.load() == 5);
 
     mappings.Pin(start + 5 * PageBytes, PageBytes);
     Require(!mappings.TrapReads(start + 5 * PageBytes, PageBytes));
