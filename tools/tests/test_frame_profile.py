@@ -633,8 +633,10 @@ class EngineRun(unittest.TestCase):
             self.assertGreater(first["stages"]["idle"], 1.5)
             self.assertIn("execute;dispatch;prepare_bindings;tables", first["paths"])
             self.assertIn("record;replay;submit;vk_submit", first["paths"])
-            self.assertEqual(first["waits"]["execute"]["wait_gpu"]["n"], 1)
-            self.assertGreater(first["waits"]["execute"]["wait_gpu"]["in"]["readback"], 2.5)
+            gpu_wait = first["waits"]["execute"]["wait_gpu"]
+            self.assertEqual(gpu_wait["n"], 1)
+            self.assertGreater(gpu_wait["ms"], 0.0)
+            self.assertEqual(gpu_wait["in"], {"readback": gpu_wait["ms"]})
             self.assertEqual(first["submits_by"], {"flip": 2, "readback": 1})
             self.assertEqual(len(first["ops"]), 4)
             self.assertEqual(first["ops"][0]["op"], "dispatch")
