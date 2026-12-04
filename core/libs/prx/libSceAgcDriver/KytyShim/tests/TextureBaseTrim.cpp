@@ -295,8 +295,8 @@ void TracksGpuModifiedImagePages(Fixture& fixture) {
 	sub_desc.info.data.address      = neighbor_page;
 	sub_desc.info.pixel_format      = vk::Format::eR8G8B8A8Unorm;
 	sub_desc.info.guest_format      = Prospero::BufferFormat::k8_8_8_8UNorm;
-	sub_desc.info.extent            = vk::Extent3D {16u, 16u, 1u};
-	sub_desc.info.pitch             = 16u;
+	sub_desc.info.extent            = vk::Extent3D {8u, 8u, 1u};
+	sub_desc.info.pitch             = 0u;
 	sub_desc.info.resources.levels  = 1u;
 	sub_desc.info.UpdateSize();
 	sub_desc.type             = TextureCache::BindingType::Storage;
