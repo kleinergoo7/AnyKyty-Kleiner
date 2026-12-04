@@ -566,6 +566,7 @@ private:
 	std::atomic<uint32_t>                             m_refault_ring_next {0};
 	void                                              NoteRefaultedBlock(uint64_t vaddr, uint64_t size) noexcept;
 	void                                              ClearRefaultedBlocks(uint64_t vaddr, uint64_t size) noexcept;
+	[[nodiscard]] bool                                IsRefaultedBlock(uint64_t address, uint64_t size, uint64_t now_ns) const noexcept;
 	void                                              KeepRefaultedBlocks(GuestMirror::Runs& victims) const;
 	void                                              KeepRefaultedBlocks(GuestMirror::Runs& victims, uint64_t now_ns) const;
 	MemoryTracker                                     m_memory_tracker;

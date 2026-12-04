@@ -293,7 +293,32 @@ struct VramBudgetTestAccess {
 		buffers.ClearRefaultedBlocks(address, block);
 		GuestMirror::Runs cleared = {{address, address + block}};
 		buffers.KeepRefaultedBlocks(cleared);
-		return pinned && expirable && cleared.size() == 1 && cleared[0].first == address;
+		if (!(pinned && expirable && cleared.size() == 1 && cleared[0].first == address)) {
+			return false;
+		}
+		if (!buffers.m_guest_mirror->Holds(address, 2 * block)) {
+			return true;
+		}
+		const auto first  = address;
+		const auto second = address + block;
+		buffers.m_guest_mirror->NoteRange(first, 2 * block);
+		buffers.m_guest_mirror->Flush();
+		if (!buffers.m_guest_mirror->IsBound(first) || !buffers.m_guest_mirror->IsBound(second)) {
+			return false;
+		}
+		buffers.ForgetBlocks({{first, first + block}});
+		buffers.CacheFaultedMemory(first, block);
+		buffers.m_guest_mirror->Flush();
+		if (!buffers.m_guest_mirror->IsBound(first)) {
+			return false;
+		}
+		const auto given_one = buffers.GiveBackBlocks(block, UINT32_MAX, "test", "test");
+		const bool spared_pinned = given_one == block && buffers.m_guest_mirror->IsBound(first) &&
+		                           !buffers.m_guest_mirror->IsBound(second);
+		const auto given_two = buffers.GiveBackBlocks(block, UINT32_MAX, "test", "test");
+		const bool fallback_reclaimed = given_two == block && !buffers.m_guest_mirror->IsBound(first);
+		buffers.ClearRefaultedBlocks(first, 2 * block);
+		return spared_pinned && fallback_reclaimed;
 	}
 };
 
