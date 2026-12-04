@@ -455,6 +455,7 @@ private:
 	};
 	Discovery RecordDiscovery(uint32_t index, const TextureCache::ImageDesc& desc, ImageId image,
 	                   uint64_t mappings, uint64_t backing);
+	bool     DiscoveryRangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
 	bool     RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache = nullptr);
 	bool     ReuseDcc(DccEntry& entry, bool& settled, bool& watched, RangeEpochCache* epoch_cache = nullptr);
 	[[nodiscard]] uint64_t CpuEpochOf(const Discovery& last);
