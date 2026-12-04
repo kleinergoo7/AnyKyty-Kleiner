@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_GUESTMIRROR_H_
 
 #include "graphics/host_gpu/memoryTelemetry.h"
+#include "common/assert.h"
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/cache/mirrorEviction.h"
 #include "graphics/host_gpu/renderer/cache/mirrorWindowTable.h"
@@ -114,6 +115,7 @@ public:
 		uint64_t          offset = 0;
 		uint64_t          bytes = 0;
 	};
+	enum class CopyDirection : uint8_t { Upload, Download };
 
 	GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes = DefaultSizes, uint64_t base = 0,
 	            uint64_t guest_span = 0, uint64_t storage_limit = 0);
@@ -139,6 +141,42 @@ public:
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }
 	[[nodiscard]] uint64_t           BlockSize() const noexcept { return uint64_t {1} << m_block_bits; }
 	[[nodiscard]] StorageSpan        Storage(uint64_t logical_offset) const noexcept;
+	template <typename Record>
+	void ForEachStorageCopy(std::span<const vk::BufferCopy> copies, CopyDirection direction, const Record& record) const {
+		if (copies.empty()) return;
+		if (m_storage.size() == 1) {
+			record(m_storage.front().buffer, copies);
+			return;
+		}
+		const bool download = direction == CopyDirection::Download;
+		vk::Buffer buffer;
+		std::vector<vk::BufferCopy> batch;
+		batch.reserve(copies.size());
+		for (const auto& copy: copies) {
+			const auto logical = download ? copy.srcOffset : copy.dstOffset;
+			const auto host = download ? copy.dstOffset : copy.srcOffset;
+			if (logical >= m_size || copy.size > m_size - logical || copy.size > UINT64_MAX - host) {
+				EXIT("[kyty-mirror] copy range exceeds the storage layout\n");
+			}
+			for (uint64_t done = 0; done < copy.size;) {
+				const auto storage = Storage(logical + done);
+				if (!storage.buffer) EXIT("[kyty-mirror] copy range has no storage buffer\n");
+				if (buffer != storage.buffer && !batch.empty()) {
+					record(buffer, batch);
+					batch.clear();
+				}
+				buffer = storage.buffer;
+				const auto bytes = std::min(copy.size - done, storage.bytes);
+				if (download) {
+					batch.emplace_back(storage.offset, host + done, bytes);
+				} else {
+					batch.emplace_back(host + done, storage.offset, bytes);
+				}
+				done += bytes;
+			}
+		}
+		if (!batch.empty()) record(buffer, batch);
+	}
 	[[nodiscard]] uint64_t           DeviceAddress() const noexcept;
 	[[nodiscard]] const std::string& Description() const noexcept { return m_description; }
 	[[nodiscard]] vk::Buffer         Handle() const noexcept;

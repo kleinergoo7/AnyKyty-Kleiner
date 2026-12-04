@@ -215,9 +215,20 @@ struct BufferPiece {
 	uint64_t   size;
 };
 
-bool RoundTrip(const GraphicContext& graphics, std::span<const BufferPiece> pieces, uint32_t seed) {
-	uint64_t size = 0;
-	for (const auto& piece: pieces) size += piece.size;
+using CopyDirection = GuestMirror::CopyDirection;
+
+void CopyPieces(vk::CommandBuffer command, vk::Buffer host, std::span<const BufferPiece> pieces, CopyDirection direction) {
+	const bool download = direction == CopyDirection::Download;
+	uint64_t position = 0;
+	for (const auto& piece: pieces) {
+		const vk::BufferCopy copy {download ? piece.offset : position, download ? position : piece.offset, piece.size};
+		command.copyBuffer(download ? piece.buffer : host, download ? host : piece.buffer, 1, &copy);
+		position += piece.size;
+	}
+}
+
+template <typename Record>
+bool RoundTrip(const GraphicContext& graphics, uint64_t size, uint32_t seed, const Record& record) {
 	HostBuffer source(graphics, size);
 	HostBuffer target(graphics, size);
 	auto*      words = static_cast<uint32_t*>(source.mapped);
@@ -232,22 +243,12 @@ bool RoundTrip(const GraphicContext& graphics, std::span<const BufferPiece> piec
 	Require(device.allocateCommandBuffers(&allocate, &command) == vk::Result::eSuccess, "command buffer");
 	const vk::CommandBufferBeginInfo begin {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
 	Require(command.begin(&begin) == vk::Result::eSuccess, "begin");
-	uint64_t position = 0;
-	for (const auto& piece: pieces) {
-		const vk::BufferCopy in {.srcOffset = position, .dstOffset = piece.offset, .size = piece.size};
-		command.copyBuffer(source.buffer, piece.buffer, 1, &in);
-		position += piece.size;
-	}
+	record(command, source.buffer, CopyDirection::Upload);
 	const vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
 	                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead};
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0,
 	                        nullptr, 0, nullptr);
-	position = 0;
-	for (const auto& piece: pieces) {
-		const vk::BufferCopy out {.srcOffset = piece.offset, .dstOffset = position, .size = piece.size};
-		command.copyBuffer(piece.buffer, target.buffer, 1, &out);
-		position += piece.size;
-	}
+	record(command, target.buffer, CopyDirection::Download);
 	const vk::MemoryBarrier host {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
 	                              .dstAccessMask = vk::AccessFlagBits::eHostRead};
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1, &host, 0, nullptr,
@@ -263,7 +264,60 @@ bool RoundTrip(const GraphicContext& graphics, std::span<const BufferPiece> piec
 
 bool RoundTrip(const GraphicContext& graphics, vk::Buffer mirror, uint64_t offset, uint64_t size, uint32_t seed) {
 	const std::array pieces {BufferPiece {mirror, offset, size}};
-	return RoundTrip(graphics, pieces, seed);
+	return RoundTrip(graphics, size, seed, [&](vk::CommandBuffer command, vk::Buffer host, CopyDirection direction) {
+		CopyPieces(command, host, pieces, direction);
+	});
+}
+
+bool RoutedRoundTrip(const GraphicContext& graphics, const GuestMirror& mirror, std::span<const vk::BufferCopy> uploads,
+                     std::span<const BufferPiece> pieces, uint32_t seed, CopyDirection routed) {
+	uint64_t bytes = 0;
+	for (const auto& piece: pieces) bytes += piece.size;
+	std::vector<vk::BufferCopy> downloads(uploads.begin(), uploads.end());
+	for (auto& copy: downloads) std::swap(copy.srcOffset, copy.dstOffset);
+	return RoundTrip(graphics, bytes, seed, [&](vk::CommandBuffer command, vk::Buffer host, CopyDirection direction) {
+		if (direction != routed) {
+			CopyPieces(command, host, pieces, direction);
+			return;
+		}
+		const bool download = direction == CopyDirection::Download;
+		mirror.ForEachStorageCopy(download ? std::span<const vk::BufferCopy>(downloads) : uploads, direction,
+		    [&](vk::Buffer buffer, std::span<const vk::BufferCopy> batch) {
+			    command.copyBuffer(download ? buffer : host, download ? host : buffer,
+			                       static_cast<uint32_t>(batch.size()), batch.data());
+		    });
+	});
+}
+
+void CheckThreeStorageBuffers(GraphicContext& graphics) {
+	constexpr auto bank = GuestMirror::WindowSize;
+	const std::array sizes {3 * bank};
+	GuestMirror mirror(graphics, sizes, 0, sizes.front(), bank);
+	Require(mirror.Size() == sizes.front() && mirror.MapWindows(0, sizes.front(), true),
+	        "a window reservation can span three buffers");
+	const auto block = mirror.BlockSize();
+	const auto tail = bank - block;
+	const auto bytes = bank + 2 * block;
+	const auto first = mirror.Storage(mirror.Offset(tail));
+	const auto middle = mirror.Storage(mirror.Offset(bank));
+	const auto last = mirror.Storage(mirror.Offset(2 * bank));
+	Require(first.buffer && middle.buffer && last.buffer && first.buffer != middle.buffer &&
+	            first.buffer != last.buffer && middle.buffer != last.buffer,
+	        "each window lands in a distinct buffer");
+	mirror.NoteRange(tail, bytes);
+	mirror.Flush();
+	mirror.WaitIdle();
+	Require(mirror.Ready(tail, bytes), "the mirror binds the whole intermediate buffer and both edges");
+	const std::array uploads {vk::BufferCopy {0, tail, bytes}};
+	const std::array pieces {BufferPiece {first.buffer, bank - block, block},
+	                         BufferPiece {middle.buffer, 0, bank},
+	                         BufferPiece {last.buffer, 0, block}};
+	Require(RoutedRoundTrip(graphics, mirror, uploads, pieces, 31, CopyDirection::Upload),
+	        "one upload spans all three buffers");
+	Require(RoutedRoundTrip(graphics, mirror, uploads, pieces, 37, CopyDirection::Download),
+	        "one download spans all three buffers");
+	Require(mirror.Teardown().blocks == bytes / block, "teardown unbinds all three buffers");
+	std::printf("%s: routed uploads and downloads spanning an entire intermediate buffer\n", Name);
 }
 
 PFN_vkCreateBuffer g_create_buffer = nullptr;
@@ -349,10 +403,20 @@ int SplitBuffers() {
 	mirror.WaitIdle();
 	Require(mirror.Ready(tail, 2 * block) && mirror.Ready(end, block),
 	        "the same bind command makes both sides and the last block ready");
-	const std::array pieces {BufferPiece {left.buffer, left.offset, block},
-	                         BufferPiece {right.buffer, right.offset, block}};
-	Require(RoundTrip(graphics, pieces, 19), "a split copy preserves all bytes across the boundary");
-	Require(RoundTrip(graphics, last.buffer, last.offset, block, 23), "the last block of the reservation holds data");
+	const auto half = block / 2;
+	const std::array uploads {vk::BufferCopy {0, tail + half, block}, vk::BufferCopy {block, end, block},
+	                          vk::BufferCopy {2 * block, tail, half},
+	                          vk::BufferCopy {2 * block + half, chunk + half, half}};
+	const std::array pieces {BufferPiece {left.buffer, left.offset + half, half},
+	                         BufferPiece {right.buffer, right.offset, half},
+	                         BufferPiece {last.buffer, last.offset, block},
+	                         BufferPiece {left.buffer, left.offset, half},
+	                         BufferPiece {right.buffer, right.offset + half, half}};
+	const auto validate = [&](uint32_t seed, CopyDirection routed) {
+		return RoutedRoundTrip(graphics, mirror, uploads, pieces, seed, routed);
+	};
+	Require(validate(19, CopyDirection::Upload), "routed uploads match explicit reads from both buffers");
+	Require(validate(23, CopyDirection::Download), "routed downloads match explicit writes to both buffers");
 	mirror.Release({{tail, chunk + block}});
 	mirror.WaitIdle();
 	Require(!mirror.IsBound(tail) && !mirror.IsBound(chunk) && mirror.Ready(end, block) &&
@@ -361,12 +425,13 @@ int SplitBuffers() {
 	mirror.NoteRange(tail, 2 * block);
 	mirror.Flush();
 	mirror.WaitIdle();
-	Require(mirror.Ready(tail, 2 * block) && RoundTrip(graphics, pieces, 29),
+	Require(mirror.Ready(tail, 2 * block) && validate(29, CopyDirection::Upload),
 	        "both sides can be rebound and copied again");
 	Require(mirror.Teardown().blocks == 3, "teardown unbinds blocks from both storage buffers");
 	std::printf("%s: split buffers, %llu MiB reserved across %llu and %llu MiB buffers\n", Name,
 	            static_cast<unsigned long long>(reservation >> 20), static_cast<unsigned long long>(chunk >> 20),
 	            static_cast<unsigned long long>((capacity - chunk) >> 20));
+	CheckThreeStorageBuffers(graphics);
 	std::printf("%s: ok\n", Name);
 	return 0;
 }
