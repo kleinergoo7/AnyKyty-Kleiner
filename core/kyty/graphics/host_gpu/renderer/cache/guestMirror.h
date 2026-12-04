@@ -371,6 +371,12 @@ private:
 	void               Free(Slot slot);
 	void               Post(Command&& command);
 	[[nodiscard]] bool AllSet(const std::atomic<uint64_t>* bits, uint32_t shift, uint64_t vaddr, uint64_t size) const noexcept;
+	// True when any mirror block of a guest window is still requested/bound. Such a window may never be moved or
+	// dropped because the shader-visible residency metadata still points at its slot.
+	[[nodiscard]] bool WindowBound(uint32_t window) const noexcept;
+	// True when an unbind of any block of the window is still queued or in flight. The slot must not be reused
+	// until that sparse unbind has completed.
+	[[nodiscard]] bool WindowInFlight(uint32_t window) const noexcept;
 	void               Disown(uint64_t begin, uint64_t end) noexcept;
 	template <typename Func>
 	void ForEachSet(const std::atomic<uint64_t>* map, uint32_t shift, uint64_t vaddr, uint64_t size, Func&& func) const {
@@ -417,6 +423,9 @@ private:
 	bool            m_shared_queue = false;
 
 	std::unique_ptr<std::atomic<uint64_t>[]> m_bound;
+	// Per guest window: how many queued sparse-unbind commands still name blocks of the window. The slot can be
+	// reused only when this reaches zero, because vkQueueBindSparse resolves the slot when the command executes.
+	std::unique_ptr<std::atomic<uint32_t>[]> m_unbind_pending;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_ready;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_owned;
 	std::unique_ptr<std::atomic<uint64_t>[]> m_host;

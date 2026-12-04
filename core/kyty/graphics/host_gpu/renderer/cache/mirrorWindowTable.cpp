@@ -32,6 +32,38 @@ bool MirrorWindowTable::Pinned(uint64_t relative) const noexcept {
 	       std::atomic_ref<const uint8_t>(m_pinned[relative >> WindowBits]).load(std::memory_order_acquire) != 0;
 }
 
+void MirrorWindowTable::Pin(uint64_t relative, uint64_t size) {
+	if (size == 0 || relative >= m_span || size > m_span - relative) return;
+	const uint32_t first = relative >> WindowBits;
+	const uint32_t last  = (relative + size - 1) >> WindowBits;
+	std::lock_guard lock(m_mutex);
+	for (auto window = first; window <= last; ++window) {
+		// A pin only protects a window that actually owns a slot; an unmapped window is placed afresh anyway.
+		if (m_windows[window] == 0) continue;
+		std::atomic_ref<uint8_t>(m_pinned[window]).store(1, std::memory_order_release);
+	}
+}
+
+void MirrorWindowTable::Unpin(uint64_t relative) {
+	if (relative >= m_span) return;
+	std::lock_guard lock(m_mutex);
+	std::atomic_ref<uint8_t>(m_pinned[relative >> WindowBits]).store(0, std::memory_order_release);
+}
+
+MirrorWindowTable::Occupancy MirrorWindowTable::Counts() const {
+	std::lock_guard lock(m_mutex);
+	Occupancy counts;
+	counts.slots = static_cast<uint32_t>(m_guest_windows.size());
+	for (const auto entry: m_windows) {
+		if (entry == 0) continue;
+		++counts.used;
+	}
+	for (size_t window = 0; window < m_pinned.size(); ++window) {
+		if (m_windows[window] != 0 && m_pinned[window] != 0) ++counts.pinned;
+	}
+	return counts;
+}
+
 void MirrorWindowTable::Free(uint64_t relative) {
 	if (relative >= m_span) return;
 	std::lock_guard lock(m_mutex);
@@ -43,7 +75,8 @@ void MirrorWindowTable::Free(uint64_t relative) {
 	std::atomic_ref<uint32_t>(m_guest_windows[entry - 1]).store(0, std::memory_order_release);
 }
 
-bool MirrorWindowTable::Map(uint64_t relative, uint64_t size, bool pin, std::vector<Move>* moves) {
+bool MirrorWindowTable::Map(uint64_t relative, uint64_t size, bool pin, std::vector<Move>* moves,
+                            std::vector<uint32_t>* dropped, const Droppable& droppable) {
 	if (size == 0 || relative >= m_span || size > m_span - relative || size > m_capacity) return false;
 	const uint32_t first = relative >> WindowBits;
 	const uint32_t last = (relative + (size - 1)) >> WindowBits;
@@ -53,7 +86,7 @@ bool MirrorWindowTable::Map(uint64_t relative, uint64_t size, bool pin, std::vec
 	const uint64_t low = relative & (WindowSize - 1);
 
 	std::lock_guard lock(m_mutex);
-	if (!Place(first, count, low, size) && !Relocate(first, count, low, size, moves)) return false;
+	if (!Place(first, count, low, size) && !Relocate(first, count, low, size, moves, dropped, droppable)) return false;
 	for (uint32_t n = 0; pin && n < count; ++n) {
 		if (m_pinned[first + n] == 0) std::atomic_ref<uint8_t>(m_pinned[first + n]).store(1, std::memory_order_release);
 	}
@@ -98,7 +131,8 @@ bool MirrorWindowTable::Place(uint32_t first, uint32_t count, uint64_t low, uint
 	return true;
 }
 
-bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, uint64_t size, std::vector<Move>* moves) {
+bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, uint64_t size, std::vector<Move>* moves,
+                                 std::vector<uint32_t>* dropped, const Droppable& droppable) {
 	const uint32_t last = first + count - 1;
 	const uint32_t slots = m_guest_windows.size();
 	const auto inside = [&](uint32_t window) { return window - first < count; };
@@ -115,7 +149,7 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 
 	uint32_t free_slots = 0;
 	for (const auto holder: m_guest_windows) free_slots += holder == 0 ? 1 : 0;
-	const auto usable = [&](uint32_t base, bool evict) {
+	const auto usable = [&](uint32_t base, bool evict, bool drop) {
 		if (base > slots - count || (uint64_t{base} << WindowBits) + low > m_capacity - size) return false;
 		uint32_t available = free_slots;
 		uint32_t evictees = 0;
@@ -124,10 +158,18 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 			if (holder == 0) {
 				--available;
 			} else if (!inside(holder - 1)) {
-				if (!evict || m_pinned[holder - 1] != 0) return false;
+				const auto window = holder - 1;
+				// A window with GPU work can never leave the target slots. When the caller supplies a reclaim
+				// predicate, it also gates moves: only a window with no residency and no queued unbind may move.
+				if (m_pinned[window] != 0) return false;
+				if (!evict && !drop) return false;
+				if (droppable && !droppable(window)) return false;
+				if (drop && !droppable) return false;
 				++evictees;
 			}
 		}
+		// Dropping evictees needs no parking space; moving them needs a free slot or a slot this range vacates.
+		if (drop) return true;
 		for (uint32_t n = 0; evictees != 0 && n < count; ++n) {
 			const auto entry = m_windows[first + n];
 			if (entry != 0 && entry - 1 - base >= count) ++available;
@@ -137,9 +179,14 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 
 	uint32_t base = 0;
 	bool found = false;
+	bool dropping = false;
 	if (anchored) {
 		base = anchor;
-		found = usable(base, true);
+		found = usable(base, true, false);
+		if (!found && droppable) {
+			found = usable(base, false, true);
+			dropping = found;
+		}
 	} else {
 		std::vector<uint32_t> candidates;
 		for (uint32_t n = 0; n < count; ++n) {
@@ -150,19 +197,37 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 		candidates.push_back(first % slots);
 		for (const bool evict: {false, true}) {
 			for (const auto candidate: candidates) {
-				if (usable(candidate, evict)) {
+				if (usable(candidate, evict, false)) {
 					base = candidate;
 					found = true;
 					break;
 				}
 			}
 			for (uint32_t candidate = 0; !found && candidate <= slots - count; ++candidate) {
-				if (usable(candidate, evict)) {
+				if (usable(candidate, evict, false)) {
 					base = candidate;
 					found = true;
 				}
 			}
 			if (found) break;
+		}
+		// A full table has no free slot to park unpinned evictees. Drop them instead when the caller confirms
+		// their mirror blocks are gone, so a contiguous range can still be admitted and re-bound on next use.
+		if (!found && droppable) {
+			for (const auto candidate: candidates) {
+				if (usable(candidate, false, true)) {
+					base = candidate;
+					found = true;
+					break;
+				}
+			}
+			for (uint32_t candidate = 0; !found && candidate <= slots - count; ++candidate) {
+				if (usable(candidate, false, true)) {
+					base = candidate;
+					found = true;
+				}
+			}
+			dropping = found;
 		}
 	}
 	if (!found) return false;
@@ -188,23 +253,43 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 		}
 		return m_windows[window] - 1;
 	};
-	for (auto& [window, to]: evicted) {
-		const auto lower = window > 0 ? destination(window - 1) : UINT32_MAX;
-		const auto upper = window + 1 < m_windows.size() ? destination(window + 1) : UINT32_MAX;
-		if (lower != UINT32_MAX && open(lower + 1)) {
-			to = lower + 1;
-		} else if (upper != UINT32_MAX && upper != 0 && open(upper - 1)) {
-			to = upper - 1;
-		} else if (open(window % slots)) {
-			to = window % slots;
-		} else {
-			for (uint32_t slot = 0; slot < slots && to == UINT32_MAX; ++slot) {
-				if (open(slot)) to = slot;
+	if (!dropping) {
+		for (auto& [window, to]: evicted) {
+			const auto lower = window > 0 ? destination(window - 1) : UINT32_MAX;
+			const auto upper = window + 1 < m_windows.size() ? destination(window + 1) : UINT32_MAX;
+			if (lower != UINT32_MAX && open(lower + 1)) {
+				to = lower + 1;
+			} else if (upper != UINT32_MAX && upper != 0 && open(upper - 1)) {
+				to = upper - 1;
+			} else if (open(window % slots)) {
+				to = window % slots;
+			} else {
+				for (uint32_t slot = 0; slot < slots && to == UINT32_MAX; ++slot) {
+					if (open(slot)) to = slot;
+				}
 			}
+			if (to != UINT32_MAX) continue;
+			// Parking was refused: fall back to dropping every evictee if the caller allows it.
+			if (!droppable) return false;
+			for (const auto& [other, unused]: evicted) {
+				if (!droppable(other)) return false;
+			}
+			dropping = true;
+			break;
 		}
-		if (to == UINT32_MAX) return false;
 	}
 
+	if (dropping) {
+		for (const auto& [window, to]: evicted) {
+			const auto entry = m_windows[window];
+			if (entry == 0) continue;
+			const auto slot = entry - 1;
+			std::atomic_ref<uint32_t>(m_guest_windows[slot]).store(0, std::memory_order_release);
+			std::atomic_ref<uint8_t>(m_pinned[window]).store(0, std::memory_order_release);
+			std::atomic_ref<uint32_t>(m_windows[window]).store(0, std::memory_order_release);
+			if (dropped != nullptr) dropped->push_back(window);
+		}
+	}
 	for (uint32_t n = 0; n < count; ++n) {
 		const auto entry = m_windows[first + n];
 		if (entry != 0 && entry - 1 != base + n) std::atomic_ref<uint32_t>(m_guest_windows[entry - 1]).store(0, std::memory_order_release);
@@ -212,8 +297,10 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 	for (uint32_t n = 0; n < count; ++n) {
 		std::atomic_ref<uint32_t>(m_guest_windows[base + n]).store(first + n + 1, std::memory_order_release);
 	}
-	for (const auto& [window, to]: evicted) {
-		std::atomic_ref<uint32_t>(m_guest_windows[to]).store(window + 1, std::memory_order_release);
+	if (!dropping) {
+		for (const auto& [window, to]: evicted) {
+			std::atomic_ref<uint32_t>(m_guest_windows[to]).store(window + 1, std::memory_order_release);
+		}
 	}
 	for (uint32_t n = 0; n < count; ++n) {
 		const auto entry = m_windows[first + n];
@@ -221,9 +308,11 @@ bool MirrorWindowTable::Relocate(uint32_t first, uint32_t count, uint64_t low, u
 		if (entry != 0 && moves != nullptr) moves->push_back({first + n, entry - 1, base + n});
 		std::atomic_ref<uint32_t>(m_windows[first + n]).store(base + n + 1, std::memory_order_release);
 	}
-	for (const auto& [window, to]: evicted) {
-		if (moves != nullptr) moves->push_back({window, m_windows[window] - 1, to});
-		std::atomic_ref<uint32_t>(m_windows[window]).store(to + 1, std::memory_order_release);
+	if (!dropping) {
+		for (const auto& [window, to]: evicted) {
+			if (moves != nullptr) moves->push_back({window, m_windows[window] - 1, to});
+			std::atomic_ref<uint32_t>(m_windows[window]).store(to + 1, std::memory_order_release);
+		}
 	}
 	return true;
 }
