@@ -1924,30 +1924,33 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 #if defined(ANYPS5_KYTY)
 		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 			auto& resources = entry->second.resources;
-			auto& deferred  = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
 			resources.gpu_flat_loads.clear();
-			const bool has_flat =
-			    module.info.bindings.descriptor_counts[static_cast<size_t>(
-			        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
-			for (const auto& [address, slot]: deferred) {
-				if (slot >= resources.flattened_srt.size()) continue;
-				if (has_flat && !FlatWordsReadOnCpu(module.info, slot, 1u)) {
-					if (!resources.gpu_flat_loads.empty()) {
-						auto& back = resources.gpu_flat_loads.back();
-						if (back.address + back.count * sizeof(uint32_t) == address &&
-						    back.slot + back.count == slot) {
-							++back.count;
-							continue;
+			auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+			if (!deferred.empty()) {
+				const bool has_flat =
+				    module.info.bindings.descriptor_counts[static_cast<size_t>(
+				        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
+				for (const auto& [address, slot]: deferred) {
+					if (slot >= resources.flattened_srt.size()) continue;
+					if (has_flat && !FlatWordsReadOnCpu(module.info, slot, 1u) &&
+					    Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(uint32_t))) {
+						if (!resources.gpu_flat_loads.empty()) {
+							auto& back = resources.gpu_flat_loads.back();
+							if (back.address + back.count * sizeof(uint32_t) == address &&
+							    back.slot + back.count == slot) {
+								++back.count;
+								continue;
+							}
 						}
+						resources.gpu_flat_loads.push_back({address, slot, 1u});
+					} else {
+						uint32_t value = 0;
+						ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+						resources.flattened_srt[slot] = value;
 					}
-					resources.gpu_flat_loads.push_back({address, slot, 1u});
-				} else {
-					uint32_t value = 0;
-					ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
-					resources.flattened_srt[slot] = value;
 				}
+				deferred.clear();
 			}
-			deferred.clear();
 		}
 #endif
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
@@ -2038,6 +2041,24 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (materialized) {
 				failed = !ShaderRecompiler::IR::MaterializeResources(cached.resource_plan, runtime, cached.resources,
 				                                                     cached.specialization);
+				if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+					if (!failed) {
+						auto&  deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+						size_t kept     = 0;
+						for (size_t i = 0; i < deferred.size(); ++i) {
+							const auto [address, slot] = deferred[i];
+							if (slot >= cached.resources.flattened_srt.size()) continue;
+							if (!Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(uint32_t))) {
+								uint32_t value = 0;
+								ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+								cached.resources.flattened_srt[slot] = value;
+							} else {
+								deferred[kept++] = deferred[i];
+							}
+						}
+						deferred.resize(kept);
+					}
+				}
 			}
 			LockPrograms();
 			entry = m_program_cache.find(key);
@@ -2050,6 +2071,38 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (materialized && !failed) {
 				module = cached.call_source ? cached.MatchModule<true>(push_data_cursor)
 				                            : cached.MatchModule<false>(push_data_cursor);
+				if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+					auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+					if (module != nullptr && !deferred.empty()) {
+						const bool has_flat =
+						    module->info.bindings.descriptor_counts[static_cast<size_t>(
+						        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
+						std::vector<std::pair<uint64_t, uint32_t>> cpu_reads;
+						size_t                                     kept = 0;
+						for (size_t i = 0; i < deferred.size(); ++i) {
+							const auto [address, slot] = deferred[i];
+							if (slot >= cached.resources.flattened_srt.size()) continue;
+							if (!has_flat || FlatWordsReadOnCpu(module->info, slot, 1u)) {
+								cpu_reads.emplace_back(address, slot);
+							} else {
+								deferred[kept++] = deferred[i];
+							}
+						}
+						deferred.resize(kept);
+						if (!cpu_reads.empty()) {
+							UnlockPrograms();
+							for (const auto& [address, slot]: cpu_reads) {
+								uint32_t value = 0;
+								ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+								cached.resources.flattened_srt[slot] = value;
+							}
+							LockPrograms();
+							entry = m_program_cache.find(key);
+							module = cached.call_source ? cached.MatchModule<true>(push_data_cursor)
+							                            : cached.MatchModule<false>(push_data_cursor);
+						}
+					}
+				}
 				specialized = true;
 			}
 			if (!failed && module == nullptr) {
@@ -2090,6 +2143,36 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
 			if (generic && (module == nullptr || !ComputePipelineReady(*module))) {
 				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, module)) {
+					auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+					if (t_execute_unlocked && !deferred.empty()) {
+						const bool has_flat =
+						    served->info.bindings.descriptor_counts[static_cast<size_t>(
+						        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
+						std::vector<std::pair<uint64_t, uint32_t>> cpu_reads;
+						size_t                                     kept = 0;
+						for (size_t i = 0; i < deferred.size(); ++i) {
+							const auto [address, slot] = deferred[i];
+							if (slot >= cached.resources.flattened_srt.size()) continue;
+							if (!has_flat || FlatWordsReadOnCpu(served->info, slot, 1u)) {
+								cpu_reads.emplace_back(address, slot);
+							} else {
+								deferred[kept++] = deferred[i];
+							}
+						}
+						deferred.resize(kept);
+						if (!cpu_reads.empty()) {
+							const auto key = entry->first;
+							UnlockPrograms();
+							for (const auto& [address, slot]: cpu_reads) {
+								uint32_t value = 0;
+								ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+								cached.resources.flattened_srt[slot] = value;
+							}
+							LockPrograms();
+							entry        = m_program_cache.find(key);
+							m_lookup_key = key;
+						}
+					}
 					return bind(*served);
 				}
 			}
@@ -2109,8 +2192,38 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 		if (specialized && !cached.failed_variants.empty() &&
 		    cached.Failed(cached.specialization, push_data_cursor)) {
+			ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
 			Common::SkipLog::Fail(Common::SkipLog::Cause::FailedVariant, params.hash);
 			return nullptr;
+		}
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+			if (!deferred.empty()) {
+				auto cpu_reads = std::move(deferred);
+				deferred.clear();
+				if (t_execute_unlocked) {
+					const auto key = entry->first;
+					UnlockPrograms();
+					for (const auto& [address, slot]: cpu_reads) {
+						if (slot < cached.resources.flattened_srt.size()) {
+							uint32_t value = 0;
+							ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+							cached.resources.flattened_srt[slot] = value;
+						}
+					}
+					LockPrograms();
+					entry        = m_program_cache.find(key);
+					m_lookup_key = key;
+				} else {
+					for (const auto& [address, slot]: cpu_reads) {
+						if (slot < cached.resources.flattened_srt.size()) {
+							uint32_t value = 0;
+							ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+							cached.resources.flattened_srt[slot] = value;
+						}
+					}
+				}
+			}
 		}
 #endif
 	}
@@ -2272,6 +2385,19 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					if (!had_entry) {
 						mat_ok = ShaderRecompiler::IR::MaterializeResources(*extracted_plan, runtime, mat_resources,
 						                                                    mat_specialization);
+						if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+							auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+							if (mat_ok && !deferred.empty()) {
+								for (const auto& [address, slot]: deferred) {
+									if (slot < mat_resources.flattened_srt.size()) {
+										uint32_t value = 0;
+										ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+										mat_resources.flattened_srt[slot] = value;
+									}
+								}
+								deferred.clear();
+							}
+						}
 					}
 				}
 			}
