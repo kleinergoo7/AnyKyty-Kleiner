@@ -2881,9 +2881,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				mesh_layout_hash = XXH3_64bits(layout_words, sizeof(layout_words));
 			}
 			auto&          stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-			auto [mapped, offset] = stream.Map(bytes, 256, true);
+			// Non-waiting: a wrap here must not submit the tick mid-record, which would
+			// split the per-draw state already recorded above. If the ring is full,
+			// skip this draw instead of risking a mid-record submit.
+			auto [mapped, offset] = stream.Map(bytes, 256, false);
 			if (mapped == nullptr) {
-				Log::WriteToConsoleAndLog("mesh-as-compute: record buffer allocation failed\n");
+				Log::WriteToConsoleAndLog(
+				    "mesh-as-compute: record buffer allocation failed (stream ring full; draw skipped)\n");
 			} else {
 				std::array<uint32_t, ControlWords> control {};
 				control[CGroupCount]    = mesh_groups;
