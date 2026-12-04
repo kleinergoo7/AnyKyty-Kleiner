@@ -37,9 +37,10 @@ public:
 	// Plans a last-resort reclamation when Map() cannot place a range even by dropping non-resident windows.
 	// It returns the guest windows whose slots would have to be vacated; it never changes the table, so the
 	// caller can unbind those windows' blocks and wait for the sparse-unbind fence before retrying Map().
-	// Pinned windows outside the requested range are never returned. Pinned windows of the requested range are
-	// returned when their current slot does not match the planned run, so a scattered already-pinned range can be
-	// repacked once the caller has unbound it. If the best run still needs an outside pinned window it is refused.
+	// Runs that keep the requested range's pinned windows in place are preferred and only move unpinned range
+	// windows. Outside pinned windows are never returned. Only when no pin-preserving run exists does it plan to
+	// repack pinned windows of the requested range (when their current slot does not match the planned run); the
+	// caller must rate-limit that last resort.
 	[[nodiscard]] bool PlanReclaim(uint64_t relative, uint64_t size, std::vector<uint32_t>* windows) const;
 	void Free(uint64_t relative);
 	void Pin(uint64_t relative, uint64_t size);

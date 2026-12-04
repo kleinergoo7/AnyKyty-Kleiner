@@ -315,6 +315,63 @@ void CheckScatteredPinnedRangeReclaim() {
 	      "the repacked range is pinned again");
 }
 
+void CheckSharedBoundaryStability() {
+	// Two non-overlapping guest ranges that share one 16 MiB window at their boundary:
+	//   A = windows 4112..4122 (0x1010000000..), B = windows 4105..4112 (..0x1010000000).
+	// This is the live run-modern shape: the shared window was dragged between slot 0x769 and
+	// 0x7da on every alternating request. Placement must keep the shared pinned window put.
+	constexpr uint64_t Slots = 2560, Guests = 8192;
+	constexpr uint64_t Shared = 4112;
+	constexpr uint64_t AFirst = 4112, ACount = 11;
+	constexpr uint64_t BFirst = 4105, BCount = 8;
+	struct Placement {
+		uint64_t guest;
+		uint64_t slot;
+		bool     pin;
+	};
+	const std::array placements {
+	    Placement {4119, 0x617, false}, Placement {4120, 0x618, false}, Placement {4121, 0x619, false},
+	    Placement {4122, 0x61a, false}, Placement {4105, 0x762, false}, Placement {4106, 0x763, false},
+	    Placement {4107, 0x764, false}, Placement {4108, 0x765, false}, Placement {4109, 0x766, false},
+	    Placement {4110, 0x767, false}, Placement {4111, 0x768, false}, Placement {4112, 0x769, true},
+	    Placement {4113, 0x76a, false}, Placement {4114, 0x76b, false}, Placement {4115, 0x76c, false},
+	    Placement {4116, 0x76d, false}, Placement {4117, 0x76e, false}, Placement {4118, 0x76f, false}};
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill the shared-boundary table");
+	for (const auto& placement: placements) table.Free(placement.slot * Window);
+	for (const auto& placement: placements) {
+		Check(table.Map(placement.guest * Window, Window, placement.pin), "place a range window in its live slot");
+	}
+	Check(table.Pinned(Shared * Window), "the shared boundary window is pinned");
+	unsigned reclaims = 0;
+	const auto admit = [&](uint64_t first, uint64_t count) {
+		if (table.Map(first * Window, count * Window, true)) return true;
+		for (unsigned iteration = 0; iteration < 8; ++iteration) {
+			std::vector<uint32_t> victims;
+			if (!table.PlanReclaim(first * Window, count * Window, &victims)) return false;
+			++reclaims;
+			for (const auto window: victims) table.Free(window * Window);
+			if (table.Map(first * Window, count * Window, true)) return true;
+		}
+		return false;
+	};
+	Check(admit(AFirst, ACount), "the split range A is admitted");
+	Check(admit(BFirst, BCount), "the shared-boundary range B is admitted");
+	const auto warmup = reclaims;
+	Check(warmup <= 2, "the warm-up needs at most one repack per range");
+	for (unsigned iteration = 0; iteration < 200; ++iteration) {
+		Check(admit(AFirst, ACount), "A stays admissible");
+		Check(admit(BFirst, BCount), "B stays admissible");
+	}
+	Check(reclaims == warmup, "alternating A and B never repacks the shared window again");
+	Check(table.Offset((AFirst + ACount - 1) * Window) == table.Offset(AFirst * Window) + (ACount - 1) * Window,
+	      "A stays contiguous across repeated requests");
+	Check(table.Offset((BFirst + BCount - 1) * Window) == table.Offset(BFirst * Window) + (BCount - 1) * Window,
+	      "B stays contiguous across repeated requests");
+	Check(table.Offset(AFirst * Window) == table.Offset((BFirst + BCount - 1) * Window),
+	      "A and B share the same boundary window at a stable slot");
+}
+
 void CheckPinAndUnpin() {
 	MirrorWindowTable table(8 * Window, 3 * Window);
 	Check(table.Map(3 * Window, 1, true) && table.Pinned(3 * Window), "a mapped window can be pinned");
@@ -514,6 +571,7 @@ int main(int argc, char** argv) {
 	CheckPlanPinnedProtection();
 	CheckFragmentedReclaim();
 	CheckScatteredPinnedRangeReclaim();
+	CheckSharedBoundaryStability();
 	CheckPrtReservation();
 	CheckPinAndUnpin();
 	CheckSequences();

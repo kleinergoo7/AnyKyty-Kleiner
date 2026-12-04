@@ -781,6 +781,37 @@ bool GuestMirror::WindowInFlight(uint32_t window) const noexcept {
 	       m_unbind_pending[window].load(std::memory_order_acquire) != 0;
 }
 
+uint32_t GuestMirror::NoteReclaimAttempt(uint64_t address, uint64_t size) noexcept {
+	// Key on the whole 16 MiB windows touched, not the exact byte range: callers ask for slightly different
+	// aligned sizes of the same two guest ranges (for example 0x6a1c000 and 0x6a20000), and those must share
+	// the same no-progress budget or the thrash would evade the limit.
+	const auto first_window = (address - m_base) >> WindowBits;
+	const auto last_window = (address - m_base + size - 1) >> WindowBits;
+	const auto key_address = m_base + (first_window << WindowBits);
+	const auto key_size = (last_window - first_window + 1) << WindowBits;
+	const auto now = Now();
+	std::lock_guard lock(m_reclaim_mutex);
+	ReclaimAttempt* record = nullptr;
+	for (auto& attempt: m_reclaim_attempts) {
+		if (attempt.address == key_address && attempt.size == key_size) {
+			record = &attempt;
+			break;
+		}
+	}
+	if (record == nullptr) {
+		record = &m_reclaim_attempts[m_reclaim_next++ % m_reclaim_attempts.size()];
+		*record = {.address = key_address, .size = key_size, .first_ns = now, .last_ns = now, .attempts = 1};
+		return 1;
+	}
+	if (now - record->last_ns > ReclaimWindowNs) {
+		*record = {.address = key_address, .size = key_size, .first_ns = now, .last_ns = now, .attempts = 1};
+		return 1;
+	}
+	if (record->attempts >= MaxReclaimsPerRange) return 0;
+	record->last_ns = now;
+	return ++record->attempts;
+}
+
 bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Reclaimer& reclaimer) {
 	if (!Holds(address, size)) return false;
 	if (!m_windows) return true;
@@ -829,10 +860,35 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 	// every queued sparse unbind has passed its fence, and only then retry admission. Each attempt frees at least
 	// one planned window, so this terminates even when concurrent requests pin some of the plan.
 	if (reclaimer) {
-		constexpr unsigned MaxReclaimAttempts = 8;
-		for (unsigned attempt = 0; attempt < MaxReclaimAttempts; ++attempt) {
+		constexpr unsigned MaxReclaimIterations = 8;
+		std::vector<uint32_t> previous;
+		bool counted = false;
+		uint32_t attempt_no = 0;
+		for (unsigned iteration = 0; iteration < MaxReclaimIterations; ++iteration) {
 			std::vector<uint32_t> reclaim;
 			if (!m_windows->PlanReclaim(address - m_base, size, &reclaim)) break;
+			if (reclaim == previous) {
+				::Log::WriteToConsoleAndLog(fmt::format(
+				    "[kyty-mirror] guest range {:#x}+{:#x}: reclamation made no progress on the same {} window(s); "
+				    "refusing the range instead of looping\n",
+				    address, size, reclaim.size()));
+				break;
+			}
+			previous = reclaim;
+			// Count one attempt per admission, not per internal retry. A range that needs the same repack over and
+			// over is a livelock (two ranges dragging a shared pinned window), not a transient admission.
+			if (!counted) {
+				attempt_no = NoteReclaimAttempt(address, size);
+				if (attempt_no == 0) {
+					::Log::WriteToConsoleAndLog(fmt::format(
+					    "[kyty-mirror] guest range {:#x}+{:#x}: already repacked {} times within {} s; refusing the "
+					    "range instead of thrashing the mirror and exhausting memory\n",
+					    address, size, MaxReclaimsPerRange,
+					    static_cast<double>(ReclaimWindowNs) / 1e9));
+					break;
+				}
+				counted = true;
+			}
 			std::vector<uint64_t> windows;
 			windows.reserve(reclaim.size());
 			size_t repacked = 0;
@@ -842,8 +898,8 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 			}
 			::Log::WriteToConsoleAndLog(fmt::format(
 			    "[kyty-mirror] guest range {:#x}+{:#x}: reclaiming {} resident window(s), {} of them pinned windows of "
-			    "the range, to admit the range\n",
-			    address, size, windows.size(), repacked));
+			    "the range (attempt {}), to admit the range\n",
+			    address, size, windows.size(), repacked, attempt_no));
 			if (!reclaimer(windows)) break;
 			// The callback unbinds the blocks, but the binder owns the actual vkQueueBindSparse/fence pair.
 			// Do not let the table reuse a slot while one of its unbinds is still in flight.

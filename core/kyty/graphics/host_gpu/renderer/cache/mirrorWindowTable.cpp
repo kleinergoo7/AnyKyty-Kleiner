@@ -92,12 +92,9 @@ bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vecto
 	const auto add = [](std::vector<uint32_t>& victims, uint32_t window) {
 		if (std::find(victims.begin(), victims.end(), window) == victims.end()) victims.push_back(window);
 	};
-
-	std::vector<uint32_t> best;
-	for (uint32_t base = 0; base <= slots - count; ++base) {
-		if ((uint64_t {base} << WindowBits) + low > m_capacity - size) continue;
-		std::vector<uint32_t> victims;
-		bool possible = true;
+	const auto consider = [&](uint32_t base, bool repack_pinned, std::vector<uint32_t>& victims) {
+		victims.clear();
+		if ((uint64_t {base} << WindowBits) + low > m_capacity - size) return false;
 		for (uint32_t n = 0; n < count; ++n) {
 			const auto holder = m_guest_windows[base + n];
 			if (holder == 0) continue;
@@ -106,13 +103,10 @@ bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vecto
 			// handled below only when it is pinned and therefore anchors Map elsewhere.
 			if (inside(window)) continue;
 			// Outside pinned windows are the only hard protection: everything else can be unbound by the caller.
-			if (m_pinned[window] != 0) {
-				possible = false;
-				break;
-			}
+			if (m_pinned[window] != 0) return false;
 			add(victims, window);
 		}
-		if (!possible) continue;
+		if (!repack_pinned) return true;
 		// A pinned window of the requested range that is not already at its destination keeps Map's anchor on
 		// its old, scattered slot. Return it as a victim too: after the caller unbinds it, Map can repack the
 		// whole range into the planned run.
@@ -121,6 +115,38 @@ bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vecto
 			if (entry == 0 || m_pinned[first + n] == 0) continue;
 			if (entry - 1 != base + n) add(victims, first + n);
 		}
+		return true;
+	};
+
+	// First preference: keep the pinned windows of the requested range exactly where they are. If they already
+	// form a consistent run, move only unpinned range windows into it. This is what prevents two overlapping
+	// 16 MiB windows from dragging a shared pinned window back and forth between two otherwise stable ranges.
+	bool pin_anchored = false;
+	bool pin_consistent = true;
+	uint32_t anchor = 0;
+	for (uint32_t n = 0; n < count; ++n) {
+		const auto entry = m_windows[first + n];
+		if (entry == 0 || m_pinned[first + n] == 0) continue;
+		if (entry <= n || (pin_anchored && entry - 1 - n != anchor)) {
+			pin_consistent = false;
+			break;
+		}
+		anchor = entry - 1 - n;
+		pin_anchored = true;
+	}
+	std::vector<uint32_t> victims;
+	if (pin_anchored && pin_consistent && anchor <= slots - count && consider(anchor, false, victims) &&
+	    !victims.empty()) {
+		windows->swap(victims);
+		return true;
+	}
+
+	// Last resort: the pinned range windows cannot stay put, so plan a run that repacks them as well. Only do
+	// this when no pin-preserving run exists, because it moves hot residency and must be rate-limited by the
+	// caller.
+	std::vector<uint32_t> best;
+	for (uint32_t base = 0; base <= slots - count; ++base) {
+		if (!consider(base, true, victims)) continue;
 		// No victims means Map() could have placed the range without reclamation; do not plan needless work.
 		if (victims.empty()) continue;
 		if (best.empty() || victims.size() < best.size()) best.swap(victims);

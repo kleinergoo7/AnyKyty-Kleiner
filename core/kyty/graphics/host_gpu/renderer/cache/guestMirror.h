@@ -381,6 +381,9 @@ private:
 	// True when an unbind of any block of the window is still queued or in flight. The slot must not be reused
 	// until that sparse unbind has completed.
 	[[nodiscard]] bool WindowInFlight(uint32_t window) const noexcept;
+	// Counts one admission-level reclaim for a range. Returns the attempt number, or 0 when the same range has
+	// already been repacked too often inside the recent window and admission should refuse instead of thrashing.
+	[[nodiscard]] uint32_t NoteReclaimAttempt(uint64_t address, uint64_t size) noexcept;
 	void               Disown(uint64_t begin, uint64_t end) noexcept;
 	template <typename Func>
 	void ForEachSet(const std::atomic<uint64_t>* map, uint32_t shift, uint64_t vaddr, uint64_t size, Func&& func) const {
@@ -411,6 +414,17 @@ private:
 		}
 		if (run != UINT64_MAX) func(std::max(begin, m_base + (run << shift)), end);
 	}
+
+	struct ReclaimAttempt {
+		uint64_t address  = 0;
+		uint64_t size     = 0;
+		uint64_t first_ns = 0;
+		uint64_t last_ns  = 0;
+		uint32_t attempts = 0;
+	};
+	static constexpr size_t   MaxReclaimAttemptsTracked = 64;
+	static constexpr uint32_t MaxReclaimsPerRange       = 4;
+	static constexpr uint64_t ReclaimWindowNs           = 2'000'000'000;
 
 	GraphicContext& m_graphics;
 	uint64_t        m_guest_span = 0;
@@ -461,6 +475,9 @@ private:
 	std::vector<SegmentBind>           m_binds;
 
 	Common::AnnotatedMutex      m_mutex;
+	std::mutex                  m_reclaim_mutex;
+	std::array<ReclaimAttempt, MaxReclaimAttemptsTracked> m_reclaim_attempts {};
+	size_t                      m_reclaim_next = 0;
 	std::condition_variable_any m_changed;
 	std::deque<Command>         m_commands KYTY_GUARDED_BY(m_mutex);
 	bool                        m_busy KYTY_GUARDED_BY(m_mutex) = false;
