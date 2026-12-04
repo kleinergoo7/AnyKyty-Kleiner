@@ -42,6 +42,7 @@ struct Amd64OnlyMatch {
     bool Optional = false;
     std::vector<StubRelocation> Relocations = {};
     bool RelocatableWindow = false;
+    bool MovableNop = false;
 };
 
 struct Amd64OnlySubstitutionReport {
