@@ -700,6 +700,23 @@ private:
 	std::array<DrawBufferView, 16> m_draw_buffer_views {};
 	uint32_t                       m_draw_buffer_view_count = 0;
 	bool                           m_draw_buffer_views_on   = false;
+	struct ComputeBufferView {
+		uint64_t                 address       = 0;
+		uint64_t                 size          = 0;
+		uint64_t                 reach_address = 0;
+		uint64_t                 reach_size    = 0;
+		uint64_t                 gpu_epoch     = 0;
+		uint64_t                 cpu_epoch     = 0;
+		uint32_t                 flags         = 0;
+		uint32_t                 offset        = 0;
+		vk::DescriptorBufferInfo view;
+	};
+	static constexpr size_t                           ComputeBufferViewSets = 32;
+	std::array<std::array<ComputeBufferView, 2>, ComputeBufferViewSets> m_compute_buffer_views {};
+	std::array<uint8_t, ComputeBufferViewSets>        m_compute_buffer_view_way {};
+	uint64_t                                          m_compute_buffer_view_tick    = UINT64_MAX;
+	uint64_t                                          m_compute_buffer_view_mapping = 0;
+	uint64_t                                          m_compute_buffer_view_backing = 0;
 	struct DrawStreamRead {
 		uint64_t address = 0;
 		uint64_t size    = 0;
