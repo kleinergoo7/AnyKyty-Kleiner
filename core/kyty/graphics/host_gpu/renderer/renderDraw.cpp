@@ -2031,9 +2031,9 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 	    source.guest_element_size == 4 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
 	if (source.host_data != nullptr) {
 		auto& cache     = buffer.GetContext().GetBufferCache();
-		auto& stream    = cache.GetUtilityBuffer(MemoryUsage::Stream);
-		prepared.offset = cache.StreamUpload(source.host_data, source.size, 16);
-		prepared.buffer = stream.Handle();
+		const auto [upload_buffer, offset] = cache.StreamUpload(source.host_data, source.size, 16);
+		prepared.offset = offset;
+		prepared.buffer = upload_buffer->Handle();
 	} else {
 		auto [buffer_ptr, offset] =
 		    buffer.GetContext().GetBufferCache().ObtainRange(source.address, source.size, false);

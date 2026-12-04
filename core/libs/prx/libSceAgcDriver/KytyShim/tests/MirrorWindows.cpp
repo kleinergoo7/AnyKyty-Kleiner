@@ -517,7 +517,7 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	const auto [range, offset] = buffers.ObtainRange(address, FirstBytes, false);
 	if (range->Handle() != mirror->Handle()) return "a range is not served from the mirror";
 	if (offset >= mirror->Size() || mirror->Address(offset) != address) return "a mirror offset does not resolve to its high guest address";
-	if (range->BufferDeviceAddress() + offset != mirror->DeviceAddress() + mirror->Offset(address)) {
+	if (range->BufferDeviceAddress() + offset != mirror->Storage(mirror->Offset(address)).address) {
 		return "a range's device address is not the mirror's plus its guest address";
 	}
 	if (!mirror->Requested(address, FirstBytes)) return "a range's blocks are not requested when it is obtained";
@@ -536,7 +536,7 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	AddressReader reader(graphics, scheduler, JoinedBytes);
 	Buffer bitmap(graphics, scheduler, MemoryUsage::Download, 0, vk::BufferUsageFlagBits::eTransferDst, sizeof(uint32_t));
 	const auto resident = [&](uint64_t guest) { return IsResident(scheduler, buffers, bitmap, guest); };
-	reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(address), FirstBytes);
+	reader.Record(scheduler, mirror->Storage(mirror->Offset(address)).address, FirstBytes);
 	Finish(scheduler);
 	if (!Bound(*mirror, address, FirstBytes)) return "a submission went without binding its blocks";
 	if (!mirror->SharedQueue() && mirror->Totals().waits == 0) return "the submission did not wait for its bind";
@@ -546,7 +546,7 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	if (!resident(address) || resident(address + FarAt)) return "the shader residency map disagrees with the sparse binds";
 	if (mirror->Requested(aside, WrittenBytes)) {
 		buffers.SynchronizeBuffersInRange(aside, WrittenBytes);
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(aside), WrittenBytes);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(aside)).address, WrittenBytes);
 		Finish(scheduler);
 		if (!ReadsPattern(reader.Words(WrittenBytes), (aside - address) / sizeof(uint32_t))) {
 			return "a page bound beside a range is not brought up to date for a read by device address";
@@ -562,7 +562,7 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	if (joined->Handle() != mirror->Handle() || joined_offset != mirror->Offset(address)) {
 		return "a wider range over an obtained one is not the same place in the mirror";
 	}
-	reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(address), JoinedBytes);
+	reader.Record(scheduler, mirror->Storage(mirror->Offset(address)).address, JoinedBytes);
 	Finish(scheduler);
 	if (!ReadsPattern(reader.Words(JoinedBytes), 0)) return "a wider range lost or moved bytes";
 
@@ -574,7 +574,7 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 		return "ObtainFrom::Mirror is served by a stream copy instead of the mirror";
 	}
 	(void)streamed_offset;
-	reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(address + MirroredAt), 0x40);
+	reader.Record(scheduler, mirror->Storage(mirror->Offset(address + MirroredAt)).address, 0x40);
 	Finish(scheduler);
 	if (!ReadsPattern(reader.Words(0x40), MirroredAt / sizeof(uint32_t))) {
 		return "a small range asked from the mirror does not read the guest bytes";
@@ -628,7 +628,7 @@ const char* CheckWindows(GraphicContext& graphics, uint64_t address) {
 	if (back->Handle() != mirror->Handle() || back_offset != mirror->Offset(address + NextAt)) {
 		return "a range next to a written one is not served from the mirror";
 	}
-	reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(address + NextAt), FirstBytes);
+	reader.Record(scheduler, mirror->Storage(mirror->Offset(address + NextAt)).address, FirstBytes);
 	Finish(scheduler);
 	if (!ReadsPattern(reader.Words(FirstBytes), NextAt / sizeof(uint32_t))) {
 		return "a range next to a GPU-written one does not read the bytes of the guest memory";
@@ -814,7 +814,7 @@ const char* CheckStraddle(GraphicContext& graphics, uint64_t address) {
 	const auto first = [&](uint64_t at) { return (at - address) / sizeof(uint32_t); };
 	const auto read  = [&](uint64_t at, uint64_t bytes) {
 		AddressReader reader(graphics, scheduler, bytes);
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), bytes);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(at)).address, bytes);
 		Finish(scheduler);
 		return ReadsPattern(reader.Words(bytes), first(at));
 	};
@@ -932,7 +932,7 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 	const auto [range, offset] = buffers.ObtainRange(spilled, block, false);
 	if (range->Handle() != mirror->Handle()) return "a range of the pressure check is not served from the mirror";
 	AddressReader reader(graphics, scheduler, block);
-	reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(spilled), block);
+	reader.Record(scheduler, mirror->Storage(mirror->Offset(spilled)).address, block);
 	Finish(scheduler);
 	if (!Bound(*mirror, spilled, block)) return "a block requested at the target was not bound";
 	const bool spills = CanSpill(graphics, *mirror);
@@ -961,7 +961,7 @@ const char* CheckPressure(GraphicContext& graphics, uint64_t address) {
 		const auto [back, back_offset] = buffers.ObtainRange(spilled, block, false);
 		if (back->Handle() != mirror->Handle()) return "a range given back from host memory is not served from the mirror again";
 		AddressReader again(graphics, scheduler, block);
-		again.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(spilled), block);
+		again.Record(scheduler, mirror->Storage(mirror->Offset(spilled)).address, block);
 		Finish(scheduler);
 		if (!Bound(*mirror, spilled, block) || mirror->Totals().spilled_chunks != 0) {
 			return "a block given back from host memory did not come back in device memory";
@@ -1015,7 +1015,7 @@ const char* CheckStarvation(GraphicContext& graphics, uint64_t address) {
 	};
 	const auto reads_back = [&](uint64_t at) {
 		AddressReader reader(graphics, scheduler, block);
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), block);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(at)).address, block);
 		Finish(scheduler);
 		return ReadsPattern(reader.Words(block), (at - address) / sizeof(uint32_t));
 	};
@@ -1104,7 +1104,7 @@ const char* CheckLargeRequest(GraphicContext& graphics) {
 	};
 	const auto reads_back = [&](uint64_t at) {
 		AddressReader reader(graphics, scheduler, block);
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), block);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(at)).address, block);
 		Finish(scheduler);
 		return ReadsPattern(reader.Words(block), (at - Fixture) / sizeof(uint32_t));
 	};
@@ -1178,7 +1178,7 @@ const char* CheckStarvationRecent(GraphicContext& graphics, uint64_t address) {
 	};
 	const auto reads_back = [&](uint64_t at) {
 		AddressReader reader(graphics, scheduler, block);
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), block);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(at)).address, block);
 		Finish(scheduler);
 		return ReadsPattern(reader.Words(block), (at - address) / sizeof(uint32_t));
 	};
@@ -1272,7 +1272,7 @@ const char* CheckCumulativeGrowth(GraphicContext& graphics) {
 	};
 	const auto reads_back = [&](uint64_t at) {
 		AddressReader reader(graphics, scheduler, block);
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(at), block);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(at)).address, block);
 		Finish(scheduler);
 		return ReadsPattern(reader.Words(block), (at - Fixture) / sizeof(uint32_t));
 	};
@@ -1412,7 +1412,7 @@ const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 	};
 	const auto reads = [&](uint64_t source) {
 		if (!prepare() || !mirror->Requested(source, 8)) return false;
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(source), 8);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(source)).address, 8);
 		Finish(scheduler);
 		return ReadsPattern(reader.Words(8), (source - address) / sizeof(uint32_t)) &&
 		       Bound(*mirror, source, 8) && IsResident(scheduler, buffers, bitmap, source) &&
@@ -1431,7 +1431,7 @@ const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 	const auto  imported = [&](uint64_t source) { return view != nullptr && view->Lookup(source) != 0; };
 	const auto  binds    = [&](uint64_t source) {
 		if (prepare() || !mirror->Requested(source, 8)) return false;
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(source), 8);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(source)).address, 8);
 		Finish(scheduler);
 		return ReadsPattern(reader.Words(8), (source - address) / sizeof(uint32_t)) && IsResident(scheduler, buffers, bitmap, source);
 	};
@@ -1549,7 +1549,7 @@ const char* CheckTableReach(GraphicContext& graphics, uint64_t address, bool at_
 			              : "a reach read from a table left a mapped block without an import out of the mirror";
 		}
 		if (!at_end && imports && mirror->AnyRequested(kept, block)) return "a reach read from a table bound an imported block";
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(first), bytes);
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(first)).address, bytes);
 		Finish(scheduler);
 		if (!ReadsPattern(reader.Words(bytes), (first - address) / sizeof(uint32_t)) || !IsResident(scheduler, buffers, bitmap, first)) {
 			return "a block bound for a reach read from a table does not hold its guest memory";
@@ -1596,7 +1596,7 @@ const char* CheckCut(GraphicContext& graphics, uint64_t address) {
 		const std::array<uint32_t, 4> fresh {GpuValue, GpuValue + 1, GpuValue + 2, GpuValue + 3};
 		reader.Store(scheduler, view->Lookup(stored), fresh.data(), sizeof(fresh));
 		(void)buffers.ObtainRange(stored, sizeof(fresh), false, false, ObtainFrom::Mirror);
-		reader.Record(scheduler, mirror->DeviceAddress() + mirror->Offset(stored), sizeof(fresh));
+		reader.Record(scheduler, mirror->Storage(mirror->Offset(stored)).address, sizeof(fresh));
 		Finish(scheduler);
 		const auto words = reader.Words(sizeof(fresh));
 		if (std::memcmp(words.data(), fresh.data(), sizeof(fresh)) != 0) {
@@ -1964,7 +1964,7 @@ const char* CheckWindowsSparseDirectImport(GraphicContext& graphics, bool segmen
 				return ReadWindowsSparseWord(reader, scheduler, imported, expected);
 			}
 			if (!mirror->Requested(guest_address, sizeof(uint64_t))) return false;
-			const auto device = mirror->DeviceAddress() + mirror->Offset(guest_address);
+			const auto device = mirror->Storage(mirror->Offset(guest_address)).address;
 			const bool matched = ReadWindowsSparseWord(reader, scheduler, device, expected);
 			return Bound(*mirror, guest_address, sizeof(uint64_t)) && matched;
 		};
@@ -2178,7 +2178,7 @@ const char* RunWindowsSparseDirectBenchmarkOnThread(GraphicContext& graphics, Re
 				if ((imported == 0) != segmented || (segmented && !mirror->Ready(guest, sizeof(uint64_t)))) {
 					return "the Windows benchmark resolved a deferred word through the wrong range";
 				}
-				const auto device = segmented ? mirror->DeviceAddress() + mirror->Offset(guest) : imported;
+				const auto device = segmented ? mirror->Storage(mirror->Offset(guest)).address : imported;
 				if (!ReadWindowsSparseWord(reader, scheduler, device, expected)) return "GPU fallback readback differs after unknown Windows reach";
 			}
 			if (!ReadWindowsSparseWord(reader, scheduler, view->Lookup(Address), UINT64_C(0x0101010101010101))) {

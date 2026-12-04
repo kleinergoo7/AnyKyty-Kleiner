@@ -312,6 +312,9 @@ struct RenderExecutor::TableXpr {
 	struct HeldBuffer {
 		uint64_t begin = 0, end = 0, cpu_epoch = 0, registration = 0;
 		Buffer*  buffer = nullptr;
+		// Segment-local offset of `begin`; a flat Buffer::Offset() is wrong when the
+		// range lives in a non-zero mirror segment.
+		uint64_t offset = 0;
 	};
 	HeldBuffer                   args;
 	std::array<HeldBuffer, 8192> indices;
@@ -1830,8 +1833,12 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 		    held.registration == buffer_cache.RegistrationEpoch() && held.cpu_epoch != 0 &&
 		    cpu_epoch(held.begin, held.end - held.begin) == held.cpu_epoch &&
 		    (spec == nullptr || !spec->JournalIntersects(address, size))) {
-			if (spec != nullptr) spec_state->NoteBufferRange(address, size);
-			return {held.buffer, held.buffer->Offset(address)};
+			const auto relative = address - held.begin;
+			if (held.offset <= held.buffer->Size() && relative <= held.buffer->Size() - held.offset &&
+			    size <= held.buffer->Size() - held.offset - relative) {
+				if (spec != nullptr) spec_state->NoteBufferRange(address, size);
+				return {held.buffer, held.offset + relative};
+			}
 		}
 		held = {};
 		LiveCensus::Scope miss(LiveCensus::DrawPhase, 0x7ab1e, &held == &table.args ? 10 : 11);
@@ -1848,9 +1855,16 @@ RenderExecutor::TableResult RenderExecutor::TableDraw(CommandBuffer& buffer, Tab
 					begin = address;
 					end   = address + size;
 				}
-				if (epoch != 0 && !buffer_cache.IsRegionCpuDirty(begin, end - begin))
-					held = {begin, end, epoch, spec_state != nullptr ? registration_before : buffer_cache.RegistrationEpoch(),
-					        result.first};
+				if (epoch != 0 && !buffer_cache.IsRegionCpuDirty(begin, end - begin)) {
+					const auto* mirror  = buffer_cache.GetGuestMirror();
+					const auto  storage = mirror->Storage(mirror->Offset(begin));
+					if (storage.buffer != nullptr && storage.buffer == result.first->Handle()) {
+						held = {begin, end, epoch,
+						        spec_state != nullptr ? registration_before
+						                              : buffer_cache.RegistrationEpoch(),
+						        result.first, storage.offset};
+					}
+				}
 			}
 		}
 		return result;

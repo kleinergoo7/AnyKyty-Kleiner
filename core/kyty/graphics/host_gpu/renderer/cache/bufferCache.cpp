@@ -2755,16 +2755,22 @@ std::pair<Buffer*, uint64_t> BufferCache::UploadHeapData(
 	                        vk::BufferUsageFlagBits::eStorageBuffer, write, false);
 }
 
-uint64_t BufferCache::StreamUpload(const void* data, uint64_t size, uint64_t alignment) {
-	auto* copies = m_scheduler.HostCopies();
-	if (copies == nullptr || !m_stream_buffer.IsCoherent() || !GuestGpu::IsGpuThread()) {
-		return m_stream_buffer.Copy(data, size, alignment);
+std::pair<Buffer*, uint64_t> BufferCache::StreamUpload(const void* data, uint64_t size, uint64_t alignment) {
+	if (size == 0 || data == nullptr) return {&m_stream_buffer, 0};
+	// Off the GPU thread there is no command recording to split, so keep the original
+	// waiting copy (DeferHostOperation below is a render-thread facility). The same
+	// applies inside a deferred callback, where DeferHostOperation would run inline and
+	// could destroy the temporary before the GPU finishes with it.
+	if (!GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) {
+		return {&m_stream_buffer, m_stream_buffer.Copy(data, size, alignment)};
 	}
-	const auto [mapped, offset] = m_stream_buffer.Map(size, alignment);
-	EXIT_IF(mapped == nullptr);
-	copies->CopyInline(mapped, data, size);
-	m_stream_buffer.Commit();
-	return offset;
+	// Do not wait for the stream ring here: Map() can submit the current tick, which
+	// would split per-draw state recorded before this upload. UploadMemory falls back
+	// to a dedicated buffer whose lifetime is extended until the tick is GPU-free.
+	constexpr auto usage = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+	return UploadMemory(
+	    m_graphics, m_scheduler, m_stream_buffer, size, alignment, usage,
+	    [data, size](uint8_t* mapped, uint64_t) { std::memcpy(mapped, data, size); }, false);
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainRange(uint64_t vaddr, uint64_t size, bool is_written,
@@ -2891,8 +2897,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReach(uint64_t vaddr, uint64_t s
 	                   : ObtainRangeWithProvenWrites(reach.address, reach.size, writes);
 	const auto [base_buffer, base] = StorageRange(vaddr);
 	const auto [reach_buffer, reach_offset] = StorageRange(reach.address);
-	EXIT_IF(buffer != reach_buffer || offset != reach_offset || base_buffer != reach_buffer ||
-	        reach_offset != base + (reach.address - vaddr));
+	if (buffer != reach_buffer || offset != reach_offset || base_buffer != reach_buffer) {
+		// The reach window crosses a segment boundary; a single VkBuffer copy cannot
+		// represent it. Fall back to the ordinary single-segment range.
+		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
+	}
+	EXIT_IF(reach_offset != base + (reach.address - vaddr));
 	return {base_buffer, base};
 }
 
@@ -3160,8 +3170,9 @@ void BufferCache::WriteStreamLabel(uint64_t address, const void* data, uint64_t 
 	const auto [buffer, offset] = ObtainSynchronizedRange(address, size, true, true);
 	if (m_upload_batching) FlushUploadBatch();
 	m_texture_cache.ProtectPendingImageWriteBacks(address, size);
-	const auto source_offset = StreamUpload(data, size, sizeof(uint32_t));
-	CopyRangeSplit(m_scheduler.Current(), 0, m_stream_buffer, source_offset, address, *buffer, offset, size);
+	const auto [source_buffer, source_offset] = StreamUpload(data, size, sizeof(uint32_t));
+	EXIT_IF(source_buffer == nullptr);
+	CopyRangeSplit(m_scheduler.Current(), 0, *source_buffer, source_offset, address, *buffer, offset, size);
 	m_texture_cache.ApplyPartialBufferCopy(address, size, *buffer, offset);
 }
 
@@ -3723,7 +3734,8 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 
 	const auto flush_chunk = [&] {
 		if (pending.empty()) return;
-		const auto base_offset = StreamUpload(payload.data(), payload.size(), 4);
+		const auto [source_buffer, base_offset] = StreamUpload(payload.data(), payload.size(), 4);
+		EXIT_IF(source_buffer == nullptr);
 		copies.clear();
 		copies.reserve(pending.size());
 		for (const auto& entry: pending) {
@@ -3739,7 +3751,7 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 		                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
 		                       1, &before, 0, nullptr, 0, nullptr);
-		CopyMirror(*m_guest_mirror, native, GetUtilityBuffer(MemoryUsage::Stream).Handle(), copies, MirrorCopy::Upload);
+		CopyMirror(*m_guest_mirror, native, source_buffer->Handle(), copies, MirrorCopy::Upload);
 		vk::MemoryBarrier after {};
 		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 		after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
@@ -3834,9 +3846,9 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 	if (!held) {
 		return true;
 	}
-	auto&      stream  = GetUtilityBuffer(MemoryUsage::Stream);
-	const auto offset  = StreamUpload(data, size, 4);
 	auto&      command = m_scheduler.Current();
+	const auto [source_buffer, offset] = StreamUpload(data, size, 4);
+	EXIT_IF(source_buffer == nullptr);
 	command.EndRendering();
 	std::array<vk::BufferCopy, 2> copies;
 	size_t count = 0;
@@ -3846,7 +3858,7 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 		copies[count++] = vk::BufferCopy {offset + done, m_guest_mirror->Offset(vaddr + done), bytes};
 		done += bytes;
 	}
-	RecordMirrorUpload(*m_guest_mirror, command.Handle(), stream.Handle(), std::span(copies).first(count));
+	RecordMirrorUpload(*m_guest_mirror, command.Handle(), source_buffer->Handle(), std::span(copies).first(count));
 	NoteWrite(vaddr, size);
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	std::lock_guard readback_lock(m_readback_state_mutex);
