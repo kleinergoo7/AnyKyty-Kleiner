@@ -175,7 +175,7 @@ thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
 thread_local bool                         t_walker_ahead   = false;
 thread_local bool                         t_walker_faulted = false;
 thread_local bool (*t_gpu_produced)(uint64_t address)   = nullptr;
-thread_local bool (*t_pending_write)(uint64_t address, uint32_t& value) = nullptr;
+thread_local bool (*t_pending_write)(uint64_t address, uint32_t& value, bool& unknown) = nullptr;
 constexpr uint64_t GuestMemoryStart = SrtGuestMemoryStart;
 constexpr uint32_t ControlOnlySlot  = UINT32_MAX - 2u;
 
@@ -214,8 +214,13 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 	}
 	if (t_walker_ahead && t_pending_write != nullptr) {
 		uint32_t pending = 0;
-		if (t_pending_write(address, pending)) {
+		bool     unknown = false;
+		if (t_pending_write(address, pending, unknown)) {
 			return uint64_t {1} << 32u | pending;
+		}
+		if (unknown) {
+			t_walker_faulted = true;
+			return uint64_t {1} << 32u;
 		}
 	}
 	if (!g_guest_memory_set.load(std::memory_order_acquire)) {

@@ -327,19 +327,23 @@ thread_local CommandScheduler* t_execute_scheduler = nullptr;
 thread_local bool t_ahead_unknown_write = false;
 thread_local bool t_ahead_unread_load = false;
 
-bool WaitUnknownGuestWrites(uint64_t address, uint64_t size) {
+bool WaitUnknownGuestWrites(uint64_t address, uint64_t size, bool mark_unknown = true) {
 	if (!t_ahead_guest_writes.HasUnknown(address, size)) return true;
 	if (t_execute_scheduler == nullptr) {
-		t_ahead_unknown_write = true;
+		if (mark_unknown) t_ahead_unknown_write = true;
 		return false;
 	}
 	t_execute_scheduler->WaitGuestWrites(address, size);
 	return true;
 }
 
-bool AheadPendingWrite(uint64_t address, uint32_t& value) {
+bool AheadPendingWrite(uint64_t address, uint32_t& value, bool& unknown) {
 	auto& state = t_ahead_guest_writes;
-	if (!state.MayTouch(address, sizeof(value)) || !WaitUnknownGuestWrites(address, sizeof(value))) return false;
+	if (!state.MayTouch(address, sizeof(value))) return false;
+	if (!WaitUnknownGuestWrites(address, sizeof(value), false)) {
+		unknown = true;
+		return false;
+	}
 	if (!Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value))) value = 0;
 	return state.Apply(address, &value, sizeof(value));
 }
@@ -5272,7 +5276,8 @@ bool PipelineCache::HasExecuteGuestWrite(uint64_t address, uint64_t size) {
 }
 
 bool PipelineCache::ReadExecuteGuestWord(uint64_t address, uint32_t& value) {
-	return t_execute_scheduler != nullptr && AheadPendingWrite(address, value);
+	bool unknown = false;
+	return t_execute_scheduler != nullptr && AheadPendingWrite(address, value, unknown);
 }
 
 bool PipelineCache::NarrowProgramLock() {
