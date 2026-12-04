@@ -125,6 +125,7 @@ struct ImageHeapReadsTestAccess {
 		heap.m_free.push_back(index);
 	}
 	static bool CanSpill(const GraphicContext& graphics) { return graphics.spill_allocator != nullptr; }
+	static uint64_t Updates(const ImageHeap& heap) { return heap.m_cost_total.updates + heap.m_cost.updates; }
 
 	static std::string Views(const ImageHeap& heap, uint32_t slot) {
 		std::string text = " profiles " + std::to_string(heap.m_elements[slot].table_profiles.size()) + ", views";
@@ -843,6 +844,22 @@ void CheckReads(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 		Check(slots[texture] != 0u && static_cast<bool>(images[texture]), "each texture resolves to a heap slot and an image");
 	}
 	if (!std::ranges::all_of(images, [](ImageId id) { return static_cast<bool>(id); })) return;
+	auto*      layout_image = Access::Find(textures, images[Read]);
+	const auto updates      = Access::Updates(heap);
+	layout_image->LayoutChanged(true, true);
+	heap.BeginDraw();
+	Check(heap.Acquire(request, view), "the table is drawn again after a layout-only change");
+	heap.Rebind(executor);
+	Check(Access::Updates(heap) == updates, "a layout-only change of a heap texture does not update the image");
+	Check(Access::Slot(heap, values[Read]) == slots[Read] && Access::ImageOf(heap, slots[Read]) == images[Read],
+	      "a layout-only change keeps the slot and the image of the texture");
+	layout_image->LayoutChanged(true, true);
+	layout_image->MarkCpuDirty();
+	heap.BeginDraw();
+	Check(heap.Acquire(request, view), "the table is drawn again after a layout and a content change");
+	heap.Rebind(executor);
+	Check(Access::Updates(heap) == updates + 1u && !layout_image->IsCpuDirty(),
+	      "a content change of a texture is not hidden by a layout-only change of the same texture");
 	Access::Find(textures, images[Target])->usage.render_target = true;
 	Access::Find(textures, images[Written])->MarkGpuModified();
 	const auto before = ReadImage(scheduler, graphics, *Access::Find(textures, images[Unread]));

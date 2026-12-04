@@ -2589,7 +2589,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		const auto id = CurrentImage(change);
 		if (id) {
 			auto& image = textures.m_slot_images[id];
-			if (change.layout_only && !image.HasPendingHtileClear()) {
+			if (change.layout_only && !image.HasPendingHtileClear() && image.stencil_ids.empty()) {
 				image.tick_accessed_last = textures.m_gc_tick;
 			} else {
 				++cost.updates;
@@ -3498,7 +3498,6 @@ void ImageHeap::ParkLeastRead(uint64_t wanted) {
 	uint64_t bytes = 0;
 	size_t   parks = 0;
 	std::vector<uint32_t> aliases;
-	m_batch_repends = true;
 	for (const auto& cold: m_cold) {
 		if (bytes >= wanted || bytes >= MaxCrowdedParkBytes || parks >= MaxCrowdedParks) break;
 		const auto& element = m_elements[cold.index];
@@ -3515,7 +3514,6 @@ void ImageHeap::ParkLeastRead(uint64_t wanted) {
 		bytes += cold.bytes;
 		textures.EvictUnread(id, serial);
 	}
-	m_batch_repends = false;
 	FlushRepends();
 	if (parks == 0u) return;
 	m_read_stats.crowded += parks;

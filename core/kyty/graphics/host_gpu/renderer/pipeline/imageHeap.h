@@ -668,7 +668,6 @@ private:
 	uint32_t                                                            m_park_check  = 0;
 	bool                                                                m_pressure    = false;
 	bool                                                                m_crowded     = false;
-	bool                                                                m_batch_repends = false;
 	ReadStats                                                           m_read_stats;
 	TickCost                                                            m_cost;
 	TickCost                                                            m_cost_total;
