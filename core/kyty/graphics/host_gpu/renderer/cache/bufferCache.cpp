@@ -3770,7 +3770,10 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 			stats.replayed_marked.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
-		const bool held = Holds(begin, size);
+		// Owned alone is not enough: a sparse block can be owned but not bound yet, in
+		// which case there is no mirror memory to copy into. Only replay into bound
+		// blocks; a later fault-in repopulates from guest backing.
+		const bool held = Holds(begin, size) && m_guest_mirror->Requested(begin, size);
 		if (!held && (IsRegionRegistered(begin, size) || HasGpuDirtyBytes(begin, size))) {
 			flush_chunk();
 			stats.replayed_read_back.fetch_add(1, std::memory_order_relaxed);
