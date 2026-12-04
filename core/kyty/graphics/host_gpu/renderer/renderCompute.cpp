@@ -1112,14 +1112,15 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	const auto [args_buffer, args_offset] =
 	    m_context.GetBufferCache().ObtainRange(args_addr, ArgsSize, false);
 	EXIT_IF(args_buffer == nullptr || (args_offset & 3u) != 0);
-	auto&                         stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 	const std::array<uint32_t, 8> scratch_init {};
 	constexpr uint32_t            LimitIndex = 4;
-	const auto                    scratch_offset =
+	const auto [scratch_buffer, scratch_offset] =
 	    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
+	EXIT_IF(scratch_buffer == nullptr);
 	if (const auto dword = program.bindings.dispatch_thread_dword; dword != ShaderRecompiler::IR::PushData::NoStart) {
 		ShaderRecompiler::IR::WriteDispatchExtentAddress(
-		    &bindings.shader_data[dword], stream.BufferDeviceAddress() + scratch_offset + LimitIndex * sizeof(uint32_t));
+		    &bindings.shader_data[dword],
+		    scratch_buffer->BufferDeviceAddress() + scratch_offset + LimitIndex * sizeof(uint32_t));
 	}
 	RebindBuffers(bindings);
 	m_context.GetOcclusionQueries().WriteForReaders();
@@ -1131,8 +1132,8 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	const auto args_base = Common::AlignDown(args_offset, alignment);
 	const vk::DescriptorBufferInfo infos[] {
 	    {args_buffer->Handle(), args_base, args_offset - args_base + ArgsSize},
-	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
-	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
+	    {scratch_buffer->Handle(), scratch_offset, sizeof(scratch_init)},
+	    {scratch_buffer->Handle(), scratch_offset, sizeof(scratch_init)},
 	};
 	IndirectThreadPass::Push push {};
 	push.local_size[0]  = std::max(cs_regs.cs_regs.num_thread_x, 1u);
@@ -1163,7 +1164,7 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	pipeline.last_use = PipelineCache::UseClock();
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	m_context.NoteFirstGuestCommand(true);
-	vk_buffer.dispatchIndirect(stream.Handle(), scratch_offset);
+	vk_buffer.dispatchIndirect(scratch_buffer->Handle(), scratch_offset);
 	if (GpuBreadcrumbs::Enabled()) {
 		GpuBreadcrumbs::Entry entry {};
 		entry.kind       = GpuBreadcrumbs::Kind::Dispatch;
@@ -1201,22 +1202,25 @@ void RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t 
 		if (args.x > limits[0] || args.y > limits[1] || args.z > limits[2]) {
 			const vk::DispatchIndirectCommand clamped {std::min(args.x, limits[0]), std::min(args.y, limits[1]),
 			                                           std::min(args.z, limits[2])};
-			dispatch_offset = m_context.GetBufferCache().StreamUpload(&clamped, sizeof(clamped), 16);
-			dispatch_buffer = stream.Handle();
+			const auto [clamped_buffer, clamped_offset] =
+			    m_context.GetBufferCache().StreamUpload(&clamped, sizeof(clamped), 16);
+			dispatch_offset = clamped_offset;
+			dispatch_buffer = clamped_buffer->Handle();
 			Common::HackNotice::Report("indirect dispatch group count clamped to maxComputeWorkGroupCount",
 			                           "RenderExecutor::DispatchIndirect", shader_hash, 0);
 		}
 		return;
 	}
 	const std::array<uint32_t, 8> scratch_init {};
-	const auto scratch_offset =
+	const auto [scratch_buffer, scratch_offset] =
 	    m_context.GetBufferCache().StreamUpload(scratch_init.data(), sizeof(scratch_init), 256);
+	EXIT_IF(scratch_buffer == nullptr);
 	const auto alignment = m_context.GetGraphics().StorageMinAlignment();
 	const auto args_base = Common::AlignDown(args_offset, alignment);
 	const vk::DescriptorBufferInfo infos[] {
 	    {args_buffer->Handle(), args_base, args_offset - args_base + sizeof(vk::DispatchIndirectCommand)},
-	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
-	    {stream.Handle(), scratch_offset, sizeof(scratch_init)},
+	    {scratch_buffer->Handle(), scratch_offset, sizeof(scratch_init)},
+	    {scratch_buffer->Handle(), scratch_offset, sizeof(scratch_init)},
 	};
 	IndirectThreadPass::Push push {};
 	push.local_size[0] = 1;
@@ -1227,7 +1231,7 @@ void RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t 
 	push.limit_index   = 4;
 	push.shared_groups = shared_groups;
 	ThreadPass(m_indirect_thread_pass, m_context).Record(buffer.Handle(), infos, push, shader_hash);
-	dispatch_buffer = stream.Handle();
+	dispatch_buffer = scratch_buffer->Handle();
 	dispatch_offset = scratch_offset;
 }
 

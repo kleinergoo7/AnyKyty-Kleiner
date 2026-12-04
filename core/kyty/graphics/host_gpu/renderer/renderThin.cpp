@@ -1277,9 +1277,9 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 		    !stage_srt_overrides[slot].empty() ? stage_srt_overrides[slot] : std::span<const uint32_t> {set.stage_srt_words[slot]};
 		if (!srt_words.empty()) {
 			const auto bytes  = srt_words.size_bytes();
-			const auto offset = buffer_cache.StreamUpload(srt_words.data(), bytes, 256);
+			const auto [srt_buffer, offset] = buffer_cache.StreamUpload(srt_words.data(), bytes, 256);
 			const vk::DescriptorBufferInfo srt_view {
-			    stream, offset,
+			    srt_buffer->Handle(), offset,
 			    set.stage_srt_uniform[slot] ? std::min<vk::DeviceSize>(bytes, limits.maxUniformBufferRange) : bytes};
 			if (set.stage_srt_info_offset[slot] != UINT32_MAX) {
 				local_buffers[set.stage_srt_info_offset[slot]] = srt_view;
@@ -1294,8 +1294,8 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 		}
 		if (set.stage_shader_data_info_offset[slot] != UINT32_MAX) {
 			const auto bytes  = stage_shader_data[slot].size_bytes();
-			const auto offset = buffer_cache.StreamUpload(stage_shader_data[slot].data(), bytes, 256);
-			local_buffers[set.stage_shader_data_info_offset[slot]] = {stream, offset, bytes};
+			const auto [data_buffer, offset] = buffer_cache.StreamUpload(stage_shader_data[slot].data(), bytes, 256);
+			local_buffers[set.stage_shader_data_info_offset[slot]] = {data_buffer->Handle(), offset, bytes};
 		}
 		if (set.stage_mip_stats_info_offset[slot] != UINT32_MAX) {
 			const auto& counters                              = m_context.GetLodStats().CounterBuffer();

@@ -618,12 +618,17 @@ void OcclusionQueries::WriteForReaders() {
 	}
 	auto&      cache  = m_context.GetBufferCache();
 	auto&      stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
-	const auto dumps_offset =
-	    dumps.empty() ? 0 : cache.StreamUpload(dumps.data(), dumps.size() * sizeof(CounterDump), 16);
-	const auto writes_offset =
+	Buffer*    dumps_buffer  = &stream;
+	uint64_t   dumps_offset  = 0;
+	if (!dumps.empty()) {
+		auto upload = cache.StreamUpload(dumps.data(), dumps.size() * sizeof(CounterDump), 16);
+		dumps_buffer = upload.first;
+		dumps_offset = upload.second;
+	}
+	const auto [writes_buffer, writes_offset] =
 	    cache.StreamUpload(writes.data(), writes.size() * sizeof(CounterWrite), 16);
-	const CounterPush push {.dumps       = stream.BufferDeviceAddress() + dumps_offset,
-	                        .writes      = stream.BufferDeviceAddress() + writes_offset,
+	const CounterPush push {.dumps       = dumps_buffer->BufferDeviceAddress() + dumps_offset,
+	                        .writes      = writes_buffer->BufferDeviceAddress() + writes_offset,
 	                        .results     = m_slot_results->BufferDeviceAddress(),
 	                        .totals      = m_totals->BufferDeviceAddress(),
 	                        .base        = base,

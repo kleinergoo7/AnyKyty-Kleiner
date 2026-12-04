@@ -1864,9 +1864,8 @@ static vk::DescriptorBufferInfo NativeUpload(RenderContext&            context,
                                              std::span<const uint32_t> data) {
 	EXIT_IF(data.empty());
 	auto&      cache  = context.GetBufferCache();
-	const auto offset = cache.StreamUpload(data.data(), data.size_bytes(), 256);
-	auto&      buffer = cache.GetUtilityBuffer(MemoryUsage::Stream);
-	return {buffer.Handle(), offset, data.size_bytes()};
+	const auto [buffer, offset] = cache.StreamUpload(data.data(), data.size_bytes(), 256);
+	return {buffer->Handle(), offset, data.size_bytes()};
 }
 
 static void CopyGpuFlatLoads(RenderContext& context, const vk::DescriptorBufferInfo& target,
