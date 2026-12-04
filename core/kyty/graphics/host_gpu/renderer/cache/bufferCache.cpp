@@ -2385,11 +2385,15 @@ uint64_t BufferCache::Frame() const noexcept {
 
 void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
 	static_assert(GuestMirror::PageBits == CACHING_PAGEBITS);
+	const auto pin_tick = m_scheduler.CurrentTick();
+	// Submissions before this tick can no longer reference a mirror window they pinned. Retire those pins before
+	// admission so resident windows from finished submissions become reclaimable/repackable.
+	m_guest_mirror->RetirePins(m_scheduler.GetMasterSemaphore().KnownGpuTick());
 	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) RelieveGuestMirror();
 	const GuestMirror::Reclaimer reclaim = [this](std::span<const uint64_t> windows) {
 		return ReclaimMirrorWindows(windows);
 	};
-	if (!m_guest_mirror->MapWindows(vaddr, size, true, reclaim)) {
+	if (!m_guest_mirror->MapWindows(vaddr, size, true, reclaim, pin_tick)) {
 		EXIT("the GPU requested an unadmitted mirror range 0x%" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
 	}
 	m_guest_mirror->Use(vaddr, size);
@@ -2398,14 +2402,14 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	}
 	AdmitMirrorGrowth(vaddr, size);
 	m_fresh.clear();
-	m_guest_mirror->NoteRange(vaddr, size, &m_fresh);
+	m_guest_mirror->NoteRange(vaddr, size, &m_fresh, pin_tick);
 	if (!m_fresh.empty() && !m_mirror_pacer.Pressured() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
 		auto last = m_fresh.back().second;
 		if (std::find(m_growth_ends.begin(), m_growth_ends.end(), m_fresh.front().first) != m_growth_ends.end()) {
 			const auto leap = std::min({StreamLeap, m_guest_mirror->WindowRemaining(last - 1) - 1,
 			                            m_guest_mirror->Size() - (m_guest_mirror->Offset(last - 1) + 1),
 			                            m_guest_mirror->GuestSpan() - (last - m_guest_mirror->Base())});
-			m_guest_mirror->NoteRange(last, leap, &m_fresh);
+			m_guest_mirror->NoteRange(last, leap, &m_fresh, pin_tick);
 			m_guest_mirror->Use(last, leap);
 			last += leap;
 		}

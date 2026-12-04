@@ -207,8 +207,12 @@ public:
 	[[nodiscard]] bool InOneWindow(uint64_t address, uint64_t bytes) const noexcept {
 		return Holds(address, bytes) && bytes <= WindowRemaining(address) && bytes <= m_size && Offset(address) <= m_size - bytes;
 	}
-	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size, bool pin = false, const Reclaimer& reclaimer = {});
+	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size, bool pin = false, const Reclaimer& reclaimer = {},
+	                              uint64_t pin_tick = 0);
 	void FreeWindow(uint64_t address);
+	// Unpins windows whose submission tick is at or before `completed_tick`. Their blocks may still be resident;
+	// PlanReclaim treats those as reclaimable (they are no longer referenced by in-flight GPU work).
+	void RetirePins(uint64_t completed_tick) noexcept;
 	[[nodiscard]] uint64_t ContiguousSize(uint64_t address, uint64_t bytes) const noexcept;
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }
 	[[nodiscard]] uint64_t           BlockSize() const noexcept { return uint64_t {1} << m_block_bits; }
@@ -294,7 +298,7 @@ public:
 	                                const std::function<bool(uint64_t)>& eligible) const;
 	static void            LimitBlocksForTest(uint64_t blocks) noexcept { s_test_block_limit.store(blocks, std::memory_order_relaxed); }
 
-	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
+	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr, uint64_t pin_tick = 0);
 	void               Own(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
 	void               Use(uint64_t vaddr, uint64_t size) noexcept;
 	void               NoteDevice(uint64_t vaddr, uint64_t size) noexcept;

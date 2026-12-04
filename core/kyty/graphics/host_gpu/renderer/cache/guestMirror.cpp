@@ -760,6 +760,10 @@ void GuestMirror::FreeWindow(uint64_t address) {
 	if (m_windows && address >= m_base) m_windows->Free(address - m_base);
 }
 
+void GuestMirror::RetirePins(uint64_t completed_tick) noexcept {
+	if (m_windows) m_windows->RetirePins(completed_tick);
+}
+
 bool GuestMirror::WindowBound(uint32_t window) const noexcept {
 	if (!m_windows || m_bound == nullptr) return false;
 	const uint64_t begin = uint64_t {window} << WindowBits;
@@ -812,7 +816,7 @@ uint32_t GuestMirror::NoteReclaimAttempt(uint64_t address, uint64_t size) noexce
 	return ++record->attempts;
 }
 
-bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Reclaimer& reclaimer) {
+bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Reclaimer& reclaimer, uint64_t pin_tick) {
 	if (!Holds(address, size)) return false;
 	if (!m_windows) return true;
 	constexpr auto bits  = MirrorWindowTable::WindowBits;
@@ -831,6 +835,9 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 	// still in flight: then no shader-visible residency word refers to its slot, and the next GPU access re-admits
 	// and re-binds it.
 	const auto droppable = [this](uint32_t window) { return !WindowBound(window) && !WindowInFlight(window); };
+	// A window whose submission pin retired is movable, but if it still owns blocks Map may only change its slot
+	// translation. PlanReclaim returns such requested windows so the reclaimer can unbind them first.
+	const auto resident = [this](uint32_t window) { return WindowBound(window) || WindowInFlight(window); };
 	const auto apply = [&](std::vector<MirrorWindowTable::Move>& moves, std::vector<uint32_t>& dropped) {
 		for (const auto& move: moves) {
 			::Log::WriteToConsoleAndLog(fmt::format(
@@ -851,7 +858,7 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 	};
 	std::vector<MirrorWindowTable::Move> moves;
 	std::vector<uint32_t>                dropped;
-	if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable)) {
+	if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable, pin_tick)) {
 		apply(moves, dropped);
 		return true;
 	}
@@ -866,7 +873,7 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 		uint32_t attempt_no = 0;
 		for (unsigned iteration = 0; iteration < MaxReclaimIterations; ++iteration) {
 			std::vector<uint32_t> reclaim;
-			if (!m_windows->PlanReclaim(address - m_base, size, &reclaim)) break;
+			if (!m_windows->PlanReclaim(address - m_base, size, &reclaim, resident)) break;
 			if (reclaim == previous) {
 				::Log::WriteToConsoleAndLog(fmt::format(
 				    "[kyty-mirror] guest range {:#x}+{:#x}: reclamation made no progress on the same {} window(s); "
@@ -906,7 +913,7 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 			WaitIdle();
 			moves.clear();
 			dropped.clear();
-			if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable)) {
+			if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable, pin_tick)) {
 				apply(moves, dropped);
 				return true;
 			}
@@ -1188,7 +1195,7 @@ void GuestMirror::Release(const Runs& runs) {
 	if (!blocks.empty()) Post({.kind = Kind::Unbind, .runs = std::move(blocks)});
 }
 
-void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh) {
+void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh, uint64_t pin_tick) {
 	if (m_size == 0 || size == 0 || UINT64_MAX - vaddr < size) return;
 	const uint64_t blocks = m_guest_span >> m_block_bits;
 	if (vaddr < m_base) {
@@ -1230,8 +1237,9 @@ void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh) {
 		}
 	}
 	// Pin after the blocks are requested, not just when the range was mapped: a concurrent release that unpins a
-	// fully unbound window must not leave a freshly requested window movable.
-	if (m_windows) m_windows->Pin(vaddr - m_base, (last - first + 1) << m_block_bits);
+	// fully unbound window must not leave a freshly requested window movable. The tick scopes the pin to this
+	// submission instead of the resource lifetime.
+	if (m_windows) m_windows->PinUntil(vaddr - m_base, (last - first + 1) << m_block_bits, pin_tick);
 }
 
 void GuestMirror::Post(Command&& command) {

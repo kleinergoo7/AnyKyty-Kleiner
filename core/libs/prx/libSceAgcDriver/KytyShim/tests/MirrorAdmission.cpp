@@ -225,6 +225,24 @@ void CheckPlanFenceOrdering() {
 	Check(table.Offset(7 * Window) == table.Offset(6 * Window) + Window, "the range is contiguous after the fence");
 }
 
+void CheckTimelinePinLifetime() {
+	MirrorWindowTable table(8 * Window, 4 * Window);
+	Check(table.Map(2 * Window, 2 * Window, true, nullptr, nullptr, {}, 5), "pin a range for submission 5");
+	Check(table.Pinned(2 * Window) && table.Pinned(3 * Window) && table.PinTick(2 * Window) == 5,
+	      "the range is pinned until submission 5");
+	table.RetirePins(4);
+	Check(table.Pinned(2 * Window) && table.PinTick(2 * Window) == 5, "an unfinished submission keeps its pin");
+	table.RetirePins(5);
+	Check(!table.Pinned(2 * Window) && !table.Pinned(3 * Window) && table.PinTick(2 * Window) == 0,
+	      "retiring submission 5 unpins the range");
+	table.PinUntil(2 * Window, 2 * Window, 7);
+	Check(table.Pinned(2 * Window) && table.PinTick(3 * Window) == 7, "a later request extends the pin");
+	table.RetirePins(6);
+	Check(table.Pinned(2 * Window), "the earlier retirement does not clear a later pin");
+	table.RetirePins(7);
+	Check(!table.Pinned(2 * Window) && !table.Pinned(3 * Window), "the latest submission retires the pin");
+}
+
 void CheckPlanPinnedProtection() {
 	constexpr uint64_t Slots = 6, Guests = 16;
 	MirrorWindowTable table(Guests * Window, Slots * Window);
@@ -291,23 +309,26 @@ void CheckScatteredPinnedRangeReclaim() {
 	}
 	Check(freed == Freed, "fragment 568 slots of the 2560-slot table");
 	for (uint64_t n = 0; n < RangeCount; ++n) {
-		Check(table.Map((RangeFirst + n) * Window, Window, true), "pin one window of the requested range in a hole");
+		Check(table.Map((RangeFirst + n) * Window, Window, true, nullptr, nullptr, {}, 7),
+		      "pin one window of the requested range in a hole for submission 7");
 	}
 	const auto before = table.Counts();
 	Check(before.slots == Slots && before.used == 2011 && before.pinned == RangeCount &&
 	          before.used - before.pinned == 1992 && before.slots - before.used == 549,
 	      "the live occupancy is reproduced exactly");
 	std::vector<uint32_t> victims;
+	Check(!table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
+	      "a scattered range that is still in flight has no reclaim plan");
+	table.RetirePins(6);
+	Check(!table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
+	      "an unfinished submission still blocks the repack");
+	table.RetirePins(7);
+	Check(table.Counts().pinned == 0, "retiring the submission unpins every scattered range window");
 	Check(table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
-	      "a scattered pinned range still has a reclaim plan");
-	uint64_t pinned_victims = 0;
-	for (const auto window: victims) {
-		if (window >= RangeFirst && window < RangeFirst + RangeCount && table.Pinned(window * Window)) ++pinned_victims;
-	}
-	Check(pinned_victims >= RangeCount - 1 && pinned_victims <= RangeCount,
-	      "the plan repacks the scattered pinned windows of the range");
+	      "the retired scattered range now has a reclaim plan");
 	for (const auto window: victims) table.Free(window * Window);
-	Check(table.Map(RangeFirst * Window, RangeCount * Window, true), "the repacked range is admitted");
+	Check(table.Map(RangeFirst * Window, RangeCount * Window, true, nullptr, nullptr, {}, 8),
+	      "the repacked range is admitted for the next submission");
 	Check(table.Offset((RangeFirst + RangeCount - 1) * Window) ==
 	          table.Offset(RangeFirst * Window) + (RangeCount - 1) * Window,
 	      "the full nineteen-window span is contiguous");
@@ -340,28 +361,31 @@ void CheckSharedBoundaryStability() {
 	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill the shared-boundary table");
 	for (const auto& placement: placements) table.Free(placement.slot * Window);
 	for (const auto& placement: placements) {
-		Check(table.Map(placement.guest * Window, Window, placement.pin), "place a range window in its live slot");
+		Check(table.Map(placement.guest * Window, Window, placement.pin, nullptr, nullptr, {}, placement.pin ? 1 : 0),
+		      "place a range window in its live slot");
 	}
 	Check(table.Pinned(Shared * Window), "the shared boundary window is pinned");
 	unsigned reclaims = 0;
-	const auto admit = [&](uint64_t first, uint64_t count) {
-		if (table.Map(first * Window, count * Window, true)) return true;
+	const auto admit = [&](uint64_t first, uint64_t count, uint64_t tick) {
+		table.RetirePins(tick - 1);
+		if (table.Map(first * Window, count * Window, true, nullptr, nullptr, {}, tick)) return true;
 		for (unsigned iteration = 0; iteration < 8; ++iteration) {
 			std::vector<uint32_t> victims;
 			if (!table.PlanReclaim(first * Window, count * Window, &victims)) return false;
 			++reclaims;
 			for (const auto window: victims) table.Free(window * Window);
-			if (table.Map(first * Window, count * Window, true)) return true;
+			if (table.Map(first * Window, count * Window, true, nullptr, nullptr, {}, tick)) return true;
 		}
 		return false;
 	};
-	Check(admit(AFirst, ACount), "the split range A is admitted");
-	Check(admit(BFirst, BCount), "the shared-boundary range B is admitted");
+	Check(admit(AFirst, ACount, 1), "the split range A is admitted");
+	Check(admit(BFirst, BCount, 2), "the shared-boundary range B is admitted");
 	const auto warmup = reclaims;
 	Check(warmup <= 2, "the warm-up needs at most one repack per range");
+	uint64_t tick = 3;
 	for (unsigned iteration = 0; iteration < 200; ++iteration) {
-		Check(admit(AFirst, ACount), "A stays admissible");
-		Check(admit(BFirst, BCount), "B stays admissible");
+		Check(admit(AFirst, ACount, tick++), "A stays admissible across submissions");
+		Check(admit(BFirst, BCount, tick++), "B stays admissible across submissions");
 	}
 	Check(reclaims == warmup, "alternating A and B never repacks the shared window again");
 	Check(table.Offset((AFirst + ACount - 1) * Window) == table.Offset(AFirst * Window) + (ACount - 1) * Window,
@@ -568,6 +592,7 @@ int main(int argc, char** argv) {
 	CheckPinnedWindowsSurviveDropping();
 	CheckPlanResidentReclaim();
 	CheckPlanFenceOrdering();
+	CheckTimelinePinLifetime();
 	CheckPlanPinnedProtection();
 	CheckFragmentedReclaim();
 	CheckScatteredPinnedRangeReclaim();

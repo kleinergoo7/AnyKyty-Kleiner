@@ -10,7 +10,7 @@ MirrorWindowTable::MirrorWindowTable(uint64_t span, uint64_t capacity):
     m_span(span), m_capacity(capacity),
     m_windows(span / WindowSize + (span % WindowSize != 0)),
     m_guest_windows(capacity / WindowSize + (capacity % WindowSize != 0)),
-    m_pinned(m_windows.size()) {}
+    m_pinned(m_windows.size()), m_pin_tick(m_windows.size()) {}
 
 uint64_t MirrorWindowTable::Offset(uint64_t relative) const noexcept {
 	if (relative >= m_span) return UINT64_MAX;
@@ -33,22 +33,59 @@ bool MirrorWindowTable::Pinned(uint64_t relative) const noexcept {
 	       std::atomic_ref<const uint8_t>(m_pinned[relative >> WindowBits]).load(std::memory_order_acquire) != 0;
 }
 
-void MirrorWindowTable::Pin(uint64_t relative, uint64_t size) {
+uint64_t MirrorWindowTable::PinTick(uint64_t relative) const noexcept {
+	if (relative >= m_span) return 0;
+	std::lock_guard lock(m_mutex);
+	return m_pin_tick[relative >> WindowBits];
+}
+
+void MirrorWindowTable::PinLocked(uint64_t relative, uint64_t size, uint64_t tick) {
 	if (size == 0 || relative >= m_span || size > m_span - relative) return;
 	const uint32_t first = relative >> WindowBits;
 	const uint32_t last  = (relative + size - 1) >> WindowBits;
-	std::lock_guard lock(m_mutex);
 	for (auto window = first; window <= last; ++window) {
 		// A pin only protects a window that actually owns a slot; an unmapped window is placed afresh anyway.
 		if (m_windows[window] == 0) continue;
 		std::atomic_ref<uint8_t>(m_pinned[window]).store(1, std::memory_order_release);
+		if (tick == 0) {
+			m_pin_tick[window] = 0;
+			continue;
+		}
+		if (m_pin_tick[window] < tick) {
+			m_pin_tick[window] = tick;
+			m_pin_records[tick].push_back(window);
+		}
+	}
+}
+
+void MirrorWindowTable::Pin(uint64_t relative, uint64_t size) {
+	std::lock_guard lock(m_mutex);
+	PinLocked(relative, size, 0);
+}
+
+void MirrorWindowTable::PinUntil(uint64_t relative, uint64_t size, uint64_t tick) {
+	std::lock_guard lock(m_mutex);
+	PinLocked(relative, size, tick);
+}
+
+void MirrorWindowTable::RetirePins(uint64_t completed_tick) {
+	std::lock_guard lock(m_mutex);
+	for (auto record = m_pin_records.begin(); record != m_pin_records.end() && record->first <= completed_tick;) {
+		for (const auto window: record->second) {
+			if (window >= m_pin_tick.size() || m_pin_tick[window] == 0 || m_pin_tick[window] > completed_tick) continue;
+			std::atomic_ref<uint8_t>(m_pinned[window]).store(0, std::memory_order_release);
+			m_pin_tick[window] = 0;
+		}
+		record = m_pin_records.erase(record);
 	}
 }
 
 void MirrorWindowTable::Unpin(uint64_t relative) {
 	if (relative >= m_span) return;
 	std::lock_guard lock(m_mutex);
-	std::atomic_ref<uint8_t>(m_pinned[relative >> WindowBits]).store(0, std::memory_order_release);
+	const auto window = relative >> WindowBits;
+	std::atomic_ref<uint8_t>(m_pinned[window]).store(0, std::memory_order_release);
+	m_pin_tick[window] = 0;
 }
 
 MirrorWindowTable::Occupancy MirrorWindowTable::Counts() const {
@@ -72,11 +109,13 @@ void MirrorWindowTable::Free(uint64_t relative) {
 	const auto entry = window;
 	if (entry == 0) return;
 	std::atomic_ref<uint8_t>(m_pinned[relative >> WindowBits]).store(0, std::memory_order_release);
+	m_pin_tick[relative >> WindowBits] = 0;
 	std::atomic_ref<uint32_t>(window).store(0, std::memory_order_release);
 	std::atomic_ref<uint32_t>(m_guest_windows[entry - 1]).store(0, std::memory_order_release);
 }
 
-bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vector<uint32_t>* windows) const {
+bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vector<uint32_t>* windows,
+                                    const Resident& resident) const {
 	if (windows == nullptr) return false;
 	windows->clear();
 	if (size == 0 || relative >= m_span || size > m_span - relative || size > m_capacity) return false;
@@ -92,61 +131,35 @@ bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vecto
 	const auto add = [](std::vector<uint32_t>& victims, uint32_t window) {
 		if (std::find(victims.begin(), victims.end(), window) == victims.end()) victims.push_back(window);
 	};
-	const auto consider = [&](uint32_t base, bool repack_pinned, std::vector<uint32_t>& victims) {
+	const auto consider = [&](uint32_t base, std::vector<uint32_t>& victims) {
 		victims.clear();
 		if ((uint64_t {base} << WindowBits) + low > m_capacity - size) return false;
 		for (uint32_t n = 0; n < count; ++n) {
 			const auto holder = m_guest_windows[base + n];
 			if (holder == 0) continue;
 			const auto window = holder - 1;
-			// A window of the requested range may be moved into the run by Map itself. Its current slot is
-			// handled below only when it is pinned and therefore anchors Map elsewhere.
 			if (inside(window)) continue;
-			// Outside pinned windows are the only hard protection: everything else can be unbound by the caller.
+			// Outside pinned windows are genuinely in flight and can never be part of this admission.
 			if (m_pinned[window] != 0) return false;
 			add(victims, window);
 		}
-		if (!repack_pinned) return true;
-		// A pinned window of the requested range that is not already at its destination keeps Map's anchor on
-		// its old, scattered slot. Return it as a victim too: after the caller unbinds it, Map can repack the
-		// whole range into the planned run.
 		for (uint32_t n = 0; n < count; ++n) {
 			const auto entry = m_windows[first + n];
-			if (entry == 0 || m_pinned[first + n] == 0) continue;
-			if (entry - 1 != base + n) add(victims, first + n);
+			if (entry == 0 || entry - 1 == base + n) continue;
+			// Pinned windows of the requested range are also genuinely in flight. A scattered pinned range cannot
+			// be repacked until its submission retires and RetirePins() clears these bits.
+			if (m_pinned[first + n] != 0) return false;
+			// An unpinned window may still own blocks. Map would move only its slot translation, so ask the caller
+			// to unbind it first when it still has residency.
+			if (resident && resident(first + n)) add(victims, first + n);
 		}
 		return true;
 	};
 
-	// First preference: keep the pinned windows of the requested range exactly where they are. If they already
-	// form a consistent run, move only unpinned range windows into it. This is what prevents two overlapping
-	// 16 MiB windows from dragging a shared pinned window back and forth between two otherwise stable ranges.
-	bool pin_anchored = false;
-	bool pin_consistent = true;
-	uint32_t anchor = 0;
-	for (uint32_t n = 0; n < count; ++n) {
-		const auto entry = m_windows[first + n];
-		if (entry == 0 || m_pinned[first + n] == 0) continue;
-		if (entry <= n || (pin_anchored && entry - 1 - n != anchor)) {
-			pin_consistent = false;
-			break;
-		}
-		anchor = entry - 1 - n;
-		pin_anchored = true;
-	}
-	std::vector<uint32_t> victims;
-	if (pin_anchored && pin_consistent && anchor <= slots - count && consider(anchor, false, victims) &&
-	    !victims.empty()) {
-		windows->swap(victims);
-		return true;
-	}
-
-	// Last resort: the pinned range windows cannot stay put, so plan a run that repacks them as well. Only do
-	// this when no pin-preserving run exists, because it moves hot residency and must be rate-limited by the
-	// caller.
 	std::vector<uint32_t> best;
 	for (uint32_t base = 0; base <= slots - count; ++base) {
-		if (!consider(base, true, victims)) continue;
+		std::vector<uint32_t> victims;
+		if (!consider(base, victims)) continue;
 		// No victims means Map() could have placed the range without reclamation; do not plan needless work.
 		if (victims.empty()) continue;
 		if (best.empty() || victims.size() < best.size()) best.swap(victims);
@@ -157,20 +170,21 @@ bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vecto
 }
 
 bool MirrorWindowTable::Map(uint64_t relative, uint64_t size, bool pin, std::vector<Move>* moves,
-                            std::vector<uint32_t>* dropped, const Droppable& droppable) {
+                            std::vector<uint32_t>* dropped, const Droppable& droppable, uint64_t pin_tick) {
 	if (size == 0 || relative >= m_span || size > m_span - relative || size > m_capacity) return false;
 	const uint32_t first = relative >> WindowBits;
 	const uint32_t last = (relative + (size - 1)) >> WindowBits;
-	if (first == last && Offset(relative) <= m_capacity - size && (!pin || Pinned(relative))) return true;
+	if (first == last && Offset(relative) <= m_capacity - size && (!pin || Pinned(relative))) {
+		if (pin) PinUntil(relative, size, pin_tick);
+		return true;
+	}
 	const uint32_t count = last - first + 1;
 	if (count > m_guest_windows.size()) return false;
 	const uint64_t low = relative & (WindowSize - 1);
 
 	std::lock_guard lock(m_mutex);
 	if (!Place(first, count, low, size) && !Relocate(first, count, low, size, moves, dropped, droppable)) return false;
-	for (uint32_t n = 0; pin && n < count; ++n) {
-		if (m_pinned[first + n] == 0) std::atomic_ref<uint8_t>(m_pinned[first + n]).store(1, std::memory_order_release);
-	}
+	if (pin) PinLocked(relative, size, pin_tick);
 	return true;
 }
 
