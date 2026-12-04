@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
 #include "graphics/host_gpu/renderer/stallSnapshot.h"
 #include "graphics/host_gpu/renderer/submitStats.h"
+#include "graphics/host_gpu/renderer/vulkanResult.h"
 #include "graphics/host_gpu/renderer/urgentWait.h"
 #if defined(ANYPS5_KYTY)
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -928,6 +929,11 @@ void CommandScheduler::QueueSubmit(vk::CommandBuffer buffer, SubmitInfo& submit,
 	if (result != vk::Result::eSuccess) {
 		GpuBreadcrumbs::ReportDeviceLost(graphics, result, "vkQueueSubmit", m_snapshot_name.c_str(), tick);
 		GpuBreadcrumbs::Dump("vkQueueSubmit failed (possible device loss)");
+		if (VulkanResult::IsDeviceLost(VulkanResult::Classify(static_cast<int>(result)))) {
+			EXIT("GPU device lost on vkQueueSubmit: %s, tick=%" PRIu64
+			     " (check dmesg for an amdgpu ring timeout; this is not an emulator feature gap)\n",
+			     vk::to_string(result).c_str(), tick);
+		}
 		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
 	}
 	m_master.NoteSubmitted(tick, std::span(submit.wait_semaphores.data(), submit.num_wait_semaphores),

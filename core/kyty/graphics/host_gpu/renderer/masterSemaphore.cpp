@@ -5,6 +5,7 @@
 #include "common/frameProfile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/urgentWait.h"
+#include "graphics/host_gpu/renderer/vulkanResult.h"
 
 #if defined(ANYPS5_KYTY)
 #include "graphics/host_gpu/renderer/gpuBreadcrumbs.h"
@@ -18,6 +19,25 @@
 #endif
 
 namespace Libs::Graphics {
+
+namespace {
+
+// A lost Vulkan device is not an unimplemented feature. Report it as the
+// hardware/driver fault it is, so the log and any crash report point at the
+// amdgpu reset instead of the emulator's "Not implemented" handler. We still
+// abort: every later submission on a lost context is invalid, and continuing
+// would either spin on waits that can never be signalled or corrupt state.
+[[noreturn]] void FailVulkanResult(const char* call, vk::Result result) {
+	const auto kind = VulkanResult::Classify(static_cast<int>(result));
+	if (VulkanResult::IsDeviceLost(kind)) {
+		EXIT("[kyty] GPU device lost: %s returned %s (%d). This is a driver/hardware fault "
+		     "(check dmesg for an amdgpu ring timeout), not an emulator feature gap.\n",
+		     call, vk::to_string(result).c_str(), static_cast<int>(result));
+	}
+	EXIT("%s failed: %s (%d)\n", call, vk::to_string(result).c_str(), static_cast<int>(result));
+}
+
+} // namespace
 
 #if defined(ANYPS5_KYTY)
 namespace {
@@ -263,7 +283,13 @@ MasterSemaphore::MasterSemaphore(GraphicContext& graphics): m_graphics(graphics)
 	create_info.pNext = &type_info;
 
 	const auto result = m_graphics.device.createSemaphore(&create_info, nullptr, &m_semaphore);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || m_semaphore == nullptr);
+	if (result != vk::Result::eSuccess || m_semaphore == nullptr) {
+#if defined(ANYPS5_KYTY)
+		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkCreateSemaphore", m_name, CurrentTick());
+#endif
+		if (result != vk::Result::eSuccess) FailVulkanResult("vkCreateSemaphore", result);
+		EXIT("vkCreateSemaphore returned success but no semaphore\n");
+	}
 }
 
 MasterSemaphore::~MasterSemaphore() {
@@ -273,11 +299,12 @@ MasterSemaphore::~MasterSemaphore() {
 void MasterSemaphore::Refresh() {
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
+	if (result != vk::Result::eSuccess) {
 #if defined(ANYPS5_KYTY)
-	if (result != vk::Result::eSuccess)
 		GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkGetSemaphoreCounterValue", m_name, CurrentTick());
 #endif
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+		FailVulkanResult("vkGetSemaphoreCounterValue", result);
+	}
 
 	auto known = m_gpu_tick.load(std::memory_order_acquire);
 	while (known < counter &&
@@ -349,7 +376,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 #endif
 	}
 	if (result != vk::Result::eSuccess) {
-		EXIT("vkWaitSemaphores failed: %s (%d)", vk::to_string(result).c_str(), static_cast<int>(result));
+		FailVulkanResult("vkWaitSemaphores", result);
 	}
 	Refresh();
 }

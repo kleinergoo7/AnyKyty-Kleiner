@@ -7,7 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
 #include <limits>
 #include <map>
 #include <memory>
@@ -15,6 +19,8 @@
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -112,10 +118,106 @@ bool ArchiveRelative(const Archive& archive, const std::filesystem::path& hostPa
     return true;
 }
 
+// Bounded, asynchronous read-ahead for the FPKG backend.
+//
+// The guest thread must not pay for the next block decode while it is still
+// using the bytes it just read. A single worker performs a small forward read
+// through the existing libpkgstream ABI; that read populates the package's
+// decoded-block cache, so the guest's next read hits it without a second raw
+// data copy living in libc. Random or non-PKG reads never schedule work.
+struct ReadAheadToken {
+    std::atomic<bool> cancelled {false};
+    std::atomic<bool> finished {false};
+};
+
+class PkgReadAhead {
+public:
+    static PkgReadAhead& Get() {
+        static auto* service = new PkgReadAhead;
+        return *service;
+    }
+
+    static constexpr std::uint64_t MaxChunk = 128 * 1024;
+    static constexpr std::size_t MaxQueued = 16;
+
+    void Schedule(const std::shared_ptr<ReadAheadToken>& token, std::uint32_t handle,
+                  std::uint64_t offset, std::uint64_t length) {
+        if (!token) return;
+        if (!Enabled() || length == 0) {
+            token->finished.store(true, std::memory_order_release);
+            return;
+        }
+        {
+            std::lock_guard lock(m_mutex);
+            if (m_jobs.size() >= MaxQueued) {
+                token->finished.store(true, std::memory_order_release);
+                return;
+            }
+            m_jobs.push_back({token, handle, offset, std::min(length, MaxChunk)});
+        }
+        m_cv.notify_one();
+    }
+
+private:
+    struct Job {
+        std::shared_ptr<ReadAheadToken> token;
+        std::uint32_t handle = 0;
+        std::uint64_t offset = 0;
+        std::uint64_t length = 0;
+    };
+
+    PkgReadAhead() {
+        m_worker = std::thread([this] { Run(); });
+    }
+
+    static bool Enabled() {
+        static const bool enabled = [] {
+            const char* value = std::getenv("ANYPS5_PKG_PREFETCH");
+            return value == nullptr || value[0] == '\0' || value[0] != '0';
+        }();
+        return enabled;
+    }
+
+    void Run() noexcept {
+        std::vector<unsigned char> scratch;
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock lock(m_mutex);
+                m_cv.wait(lock, [this] { return m_stop || !m_jobs.empty(); });
+                if (m_stop) return;
+                job = std::move(m_jobs.front());
+                m_jobs.pop_front();
+            }
+            if (job.token && !job.token->cancelled.load(std::memory_order_acquire)) {
+                try {
+                    scratch.resize(static_cast<std::size_t>(job.length));
+                    // A short or failed speculative read is harmless: the guest
+                    // read still owns the authoritative path.
+                    (void)AppArchiveRead_nid_no_patch(job.handle, job.offset, scratch.data(), job.length);
+                } catch (...) {
+                }
+            }
+            if (job.token) job.token->finished.store(true, std::memory_order_release);
+        }
+    }
+
+    std::mutex m_mutex;
+    std::condition_variable m_cv;
+    std::deque<Job> m_jobs;
+    bool m_stop = false;
+    std::thread m_worker;
+};
+
 struct OpenFile {
     AppArchiveNode node;
     std::uint64_t position = 0;
+    std::shared_ptr<ReadAheadToken> prefetch;
     std::mutex mutex;
+
+    ~OpenFile() {
+        if (prefetch) prefetch->cancelled.store(true, std::memory_order_release);
+    }
 };
 
 std::mutex g_descriptorMutex;
@@ -343,11 +445,35 @@ bool AppArchiveDescriptorRead_nid_no_patch(int descriptor, const AppArchiveBuffe
     if (read == nullptr || count < 0 || (buffers == nullptr && count != 0)) throw std::invalid_argument("AppArchiveDescriptorRead: invalid arguments for descriptor " + std::to_string(descriptor));
     if (offset != nullptr && *offset < 0) throw std::invalid_argument("AppArchiveDescriptorRead: negative offset for descriptor " + std::to_string(descriptor));
     std::lock_guard lock(file->mutex);
+    const bool pkg_backend = Opened().pkg;
     auto cursor = offset != nullptr ? static_cast<std::uint64_t>(*offset) : file->position;
+    if (offset != nullptr) {
+        // A positioned read is usually a seek. Cancel speculative work that no
+        // longer describes where the stream is going.
+        if (file->prefetch) file->prefetch->cancelled.store(true, std::memory_order_release);
+        file->prefetch.reset();
+    } else if (file->prefetch && file->prefetch->finished.load(std::memory_order_acquire)) {
+        file->prefetch.reset();
+    }
     std::uint64_t total = 0;
-    std::array<unsigned char, 4096> storage{};
+    // One bounded staging buffer replaces sixteen 4 KiB round trips per 64 KiB
+    // and keeps the FILE payload from being copied into a short-lived stack
+    // buffer for every guest page.
+    constexpr std::size_t StagingBytes = 64 * 1024;
+    constexpr std::size_t GuestPage = 4096;
+    thread_local std::array<unsigned char, StagingBytes> storage {};
     const auto finish = [&] {
-        if (offset == nullptr) file->position = cursor;
+        if (offset == nullptr) {
+            file->position = cursor;
+            if (file->prefetch && file->prefetch->finished.load(std::memory_order_acquire)) {
+                file->prefetch.reset();
+            }
+            if (pkg_backend && cursor < file->node.Size && !file->prefetch) {
+                auto token = std::make_shared<ReadAheadToken>();
+                file->prefetch = token;
+                PkgReadAhead::Get().Schedule(token, file->node.Handle, cursor, file->node.Size - cursor);
+            }
+        }
         *read = total;
         return true;
     };
@@ -360,13 +486,30 @@ bool AppArchiveDescriptorRead_nid_no_patch(int descriptor, const AppArchiveBuffe
                 throw std::system_error(EFAULT, std::generic_category(), "read app0.zar: destination overflow");
             }
             const auto address = base + done;
-            const auto amount = std::min({buffers[i].Length - done, storage.size() - (address & (storage.size() - 1)),
-                static_cast<std::size_t>(std::min<std::uint64_t>(storage.size(), file->node.Size - cursor))});
+            const auto amount = static_cast<std::size_t>(std::min<std::uint64_t>(
+                std::min<std::uint64_t>(buffers[i].Length - done, StagingBytes), file->node.Size - cursor));
             const auto copied = AppArchiveRead_nid_no_patch(file->node.Handle, cursor, storage.data(), amount);
             if (copied != amount) throw std::runtime_error("read app0.zar: inconsistent entry size");
-            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), storage.data(), static_cast<std::size_t>(copied))) {
-                if (total != 0) return finish();
-                throw std::system_error(EFAULT, std::generic_category(), "read app0.zar: unwritable destination");
+            // Redo the copy one guest page at a time only when the fast bulk
+            // copy is rejected; that preserves the old short-read behaviour at
+            // the first unwritable page without paying a syscall per page in
+            // the common case.
+            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), storage.data(),
+                                           static_cast<std::size_t>(copied))) {
+                std::size_t written = 0;
+                while (written < copied) {
+                    const auto at = address + written;
+                    const auto chunk = std::min<std::size_t>(copied - written,
+                                                             GuestPage - (at & (GuestPage - 1)));
+                    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(at), storage.data() + written, chunk)) {
+                        cursor += written;
+                        total += written;
+                        if (total != 0) return finish();
+                        throw std::system_error(EFAULT, std::generic_category(),
+                                                "read app0.zar: unwritable destination");
+                    }
+                    written += chunk;
+                }
             }
             cursor += copied;
             total += copied;
@@ -382,6 +525,10 @@ bool AppArchiveDescriptorSeek_nid_no_patch(int descriptor, std::int64_t offset, 
     if (!file) return false;
     if (position == nullptr) throw std::invalid_argument("AppArchiveDescriptorSeek: null position");
     std::lock_guard lock(file->mutex);
+    if (file->prefetch) {
+        file->prefetch->cancelled.store(true, std::memory_order_release);
+        file->prefetch.reset();
+    }
     constexpr auto limit = std::numeric_limits<std::int64_t>::max();
     std::int64_t base = 0;
     if (whence == 1) base = static_cast<std::int64_t>(file->position);

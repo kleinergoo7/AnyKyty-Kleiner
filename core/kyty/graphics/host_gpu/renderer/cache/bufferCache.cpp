@@ -1630,9 +1630,25 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 }
 
 void BufferCache::WaitReadbackQueueCopies() {
+	// This runs while evicting guest-mirror blocks, so a lost device must be
+	// reported instead of turning into an unbounded fence wait. The 10 s retry
+	// matches the stall diagnostics used by the readback path.
+	constexpr uint64_t StallNs = 10'000'000'000ull;
 	for (auto& slot: m_readback_slots) {
-		if (slot.busy.load(std::memory_order_acquire)) {
-			(void)m_graphics.device.waitForFences(1, &slot.queue.fence, VK_TRUE, UINT64_MAX);
+		if (!slot.busy.load(std::memory_order_acquire)) {
+			continue;
+		}
+		auto result = m_graphics.device.waitForFences(1, &slot.queue.fence, VK_TRUE, StallNs);
+		while (result == vk::Result::eTimeout) {
+			std::fprintf(stderr,
+			             "[kyty] a readback queue fence has not signalled in 10 s while releasing guest-mirror "
+			             "blocks; waiting again\n");
+			result = m_graphics.device.waitForFences(1, &slot.queue.fence, VK_TRUE, StallNs);
+		}
+		if (result != vk::Result::eSuccess) {
+			GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkWaitForFences", "readback-eviction", 0);
+			EXIT("BufferCache: readback queue fence wait failed while releasing blocks: %s\n",
+			     vk::to_string(result).c_str());
 		}
 	}
 }
