@@ -86,6 +86,26 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	}
 	IR::ValidateProgram(program);
 	program.bindings = {.push_data_start_dword = push_data_start_dword};
+	if (program.stage == ShaderType::Mesh && profile.mesh_as_compute && input_info.vertex != nullptr &&
+	    input_info.vertex->user_clip_planes != 0) {
+		// Materialize the synthetic user-clip outputs in the IR before emitting. The
+		// host record layout and readback VS read this vector, so they see exactly the
+		// same outputs as the writer (previously only the emitter's local list had them).
+		uint32_t clip_count = 0;
+		bool     marked     = false;
+		for (const auto& output: program.info.outputs) {
+			if (output.kind == IR::StageOutputKind::ClipDistance) {
+				clip_count = std::max(clip_count, output.index + 1u);
+			}
+			marked = marked || output.debug_name == "kyty:user-clip";
+		}
+		if (!marked) {
+			for (auto mask = input_info.vertex->user_clip_planes; mask != 0; mask &= mask - 1u) {
+				program.info.outputs.push_back(
+				    {IR::StageOutputKind::ClipDistance, clip_count++, 0xffffu, "kyty:user-clip"});
+			}
+		}
+	}
 	const auto* workgroup = ShaderWorkgroupInput(program.stage, input_info);
 	const auto host_subgroup_size =
 	    workgroup != nullptr ? workgroup->host_subgroup_size : profile.host_subgroup_size;
