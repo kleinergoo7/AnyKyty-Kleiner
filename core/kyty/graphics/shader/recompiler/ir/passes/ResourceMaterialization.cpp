@@ -4211,11 +4211,12 @@ static bool MaterializeResourcesOnce(const ResourcePlan& program, const SrtRunti
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
-	const bool capture_reads = program.capture_specialization_reads || !program.source_reads.empty() ||
+	const auto& source_reads = runtime.source_reads != nullptr ? *runtime.source_reads : program.source_reads;
+	const bool capture_reads = program.capture_specialization_reads || !source_reads.empty() ||
 	    (runtime.indirect_args_address != 0u &&
 	     std::ranges::any_of(program.descriptor_sources, uses_workgroup_count));
 	auto& reads = snapshot.specialization_reads;
-	reads = program.source_reads;
+	reads = source_reads;
 	if (!WalkSrt(program, runtime, snapshot.flattened_srt, capture_reads ? &reads : nullptr)) {
 		if (runtime.record_load != nullptr) return false;
 		return SpecializationFail(fmt::format("SRT refresh complete={} reads={} user_data={}",

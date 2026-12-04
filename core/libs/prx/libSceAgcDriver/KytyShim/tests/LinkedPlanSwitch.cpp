@@ -5,13 +5,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -52,12 +55,12 @@ const std::vector<uint32_t> Caller {ShiftLane, CallThroughS0, WaitAll, StoreRaw[
 const std::vector<uint32_t> FirstCode {LoadFormatX, FromS8, ReturnThroughS0};
 const std::vector<uint32_t> SecondCode {LoadFormatX, FromS12, ReturnThroughS0};
 
-int g_failures = 0;
+std::atomic<int> g_failures {0};
 
 void Check(bool condition, const std::string& what) {
 	if (condition) return;
 	std::fprintf(stderr, "FAILED: %s\n", what.c_str());
-	g_failures++;
+	g_failures.fetch_add(1, std::memory_order_relaxed);
 }
 
 using Memory = std::map<uint64_t, std::vector<uint32_t>>;
@@ -153,7 +156,7 @@ void Precook(const Stage& stage, Program& program, const std::vector<uint32_t>& 
 		program.call_source = std::make_unique<Recompiler::ShaderSource>(std::move(source));
 		program.UseLinkedPlan(std::move(plan));
 	} else {
-		program.KeepLinkedPlan(code, std::move(plan));
+		program.KeepLinkedPlan(code, std::make_shared<IR::ResourcePlan>(std::move(plan)));
 	}
 }
 
@@ -170,7 +173,10 @@ Run Alternate(const Stage& stage, Program& program) {
 		const bool  first     = dispatch % 2u == 0u;
 		const auto  user_data = UserData(first ? FirstLeaf : SecondLeaf);
 		const auto& code      = first ? FirstCode : SecondCode;
-		const IR::SrtRuntime runtime {.user_data = user_data, .userdata = &memory, .read_specialization_memory = ReadMemory};
+		const IR::SrtRuntime runtime {.user_data                  = user_data,
+		                              .userdata                   = &memory,
+		                              .read_specialization_memory = ReadMemory,
+		                              .source_reads               = &program.call_source->reads};
 		auto changed = program.RefreshCallSource(runtime);
 		if (changed && program.RestoreLinkedPlan()) changed = false;
 		if (changed) {
@@ -178,15 +184,18 @@ Run Alternate(const Stage& stage, Program& program) {
 			auto translated = Recompiler::TranslateProgram(program.call_source->linked->decoded, stage.options);
 			translated.program.source_reads = program.call_source->reads;
 			program.UseLinkedPlan(IR::ExtractResourcePlan(translated.program));
+		} else if (!changed) {
+			program.PublishAheadCallSnapshot();
 		}
 		const auto linked = program.FunctionCode();
 		Check(std::ranges::equal(linked, code), "the dispatch links the leaf its call target names");
-		if (!IR::MaterializeResources(program.resource_plan, runtime, program.resources, program.specialization)) {
+		if (!IR::MaterializeResources(*program.resource_plan, runtime, program.resources, program.specialization)) {
 			Check(false, "the dispatch materializes its resources");
 			continue;
 		}
 		run.exact += Buffers(program.resources) == Fresh(stage, code, runtime);
-		run.watched += program.resource_plan.source_reads == program.call_source->reads;
+		run.watched += program.ahead_call_snapshot != nullptr &&
+		               program.ahead_call_snapshot->source_reads == program.call_source->reads;
 	}
 	return run;
 }
@@ -227,10 +236,10 @@ void PlanCap() {
 	Program program;
 	Precook(stage, program, FirstCode);
 	for (uint32_t index = 0; index < Program::LinkedPlanCap + 8u; index++) {
-		program.KeepLinkedPlan(std::vector<uint32_t> {index, index + 1u}, IR::ResourcePlan {});
+		program.KeepLinkedPlan(std::vector<uint32_t> {index, index + 1u}, std::make_shared<IR::ResourcePlan>());
 	}
-	program.KeepLinkedPlan(std::vector<uint32_t> {0u, 1u}, IR::ResourcePlan {});
-	program.KeepLinkedPlan(FirstCode, IR::ResourcePlan {});
+	program.KeepLinkedPlan(std::vector<uint32_t> {0u, 1u}, std::make_shared<IR::ResourcePlan>());
+	program.KeepLinkedPlan(FirstCode, std::make_shared<IR::ResourcePlan>());
 	Check(program.linked_plans.size() == Program::LinkedPlanCap, "the kept plans grow past their cap");
 	Check(std::ranges::count_if(program.linked_plans, [](const Program::LinkedPlan& kept) {
 		      return kept.function_code == std::vector<uint32_t> {0u, 1u};
@@ -241,14 +250,104 @@ void PlanCap() {
 	      "the plan in use is also kept aside");
 }
 
+void UnlockedRefreshAndResolveOverlap() {
+	Stage   stage;
+	Program program;
+	Precook(stage, program, FirstCode);
+	Precook(stage, program, SecondCode);
+	Check(program.ahead_call_snapshot != nullptr, "precook publishes an ahead call snapshot");
+
+	Memory           memory {{FirstLeaf, FirstCode}, {SecondLeaf, SecondCode}};
+	std::mutex       program_lock;
+	std::atomic_bool stop {false};
+	std::atomic_bool resolver_failed {false};
+	std::atomic_uint resolved {0};
+
+	std::thread resolver([&] {
+		IR::UsePlanScratchSlot(0u);
+		while (!stop.load(std::memory_order_relaxed)) {
+			std::shared_ptr<const Program::AheadCallSnapshot> snapshot;
+			std::shared_ptr<const IR::ResourcePlan>           plan;
+			{
+				std::lock_guard guard(program_lock);
+				snapshot = program.ahead_call_snapshot;
+				plan     = program.resource_plan;
+			}
+			if (!snapshot || !plan) continue;
+			const auto           user_data = UserData(FirstLeaf);
+			const IR::SrtRuntime runtime {.user_data                  = user_data,
+			                              .userdata                   = &memory,
+			                              .read_specialization_memory = ReadMemory,
+			                              .call_words                 = snapshot->call_words,
+			                              .source_reads               = &snapshot->source_reads};
+			IR::ResourceSnapshot       resources;
+			IR::ResourceSpecialization specialization;
+			if (!IR::MaterializeResources(*plan, runtime, resources, specialization)) {
+				Check(false, "resolve materializes resources against immutable held plan");
+				resolver_failed.store(true, std::memory_order_relaxed);
+				break;
+			}
+			{
+				std::lock_guard guard(program_lock);
+				const bool same_call_state =
+				    program.ahead_call_snapshot == snapshot && program.resource_plan.get() == plan.get();
+				if (same_call_state) {
+					(void)program.ShareModule(specialization, resources, 0u, true, snapshot->function_code);
+				}
+			}
+			resolved.fetch_add(1, std::memory_order_relaxed);
+		}
+	});
+
+	IR::UsePlanScratchSlot(2u);
+	for (uint32_t iter = 0;
+	     iter < 64u || (resolved.load(std::memory_order_relaxed) == 0u &&
+	                    !resolver_failed.load(std::memory_order_relaxed) && iter < (1u << 20u));
+	     ++iter) {
+		const bool           first     = iter % 2u == 0u;
+		const auto           user_data = UserData(first ? FirstLeaf : SecondLeaf);
+		const IR::SrtRuntime runtime {.user_data                  = user_data,
+		                              .userdata                   = &memory,
+		                              .read_specialization_memory = ReadMemory,
+		                              .source_reads               = &program.call_source->reads};
+		bool changed = program.RefreshCallSource(runtime);
+		if (changed) {
+			std::lock_guard guard(program_lock);
+			if (program.RestoreLinkedPlan()) changed = false;
+		}
+		if (!changed) {
+			IR::ResourceSnapshot       resources;
+			IR::ResourceSpecialization specialization;
+			Check(IR::MaterializeResources(*program.resource_plan, runtime, resources, specialization),
+			      "unlocked execute materializes against current plan");
+			std::lock_guard guard(program_lock);
+			program.PublishAheadCallSnapshot();
+		}
+	}
+	stop.store(true, std::memory_order_relaxed);
+	resolver.join();
+	Check(resolved.load(std::memory_order_relaxed) > 0u, "resolver ran concurrently with unlocked refresh");
+}
+
+void CallBytesRefuseGpuWrites() {
+	GuestReadLog              reads;
+	std::array<uint32_t, 0>   empty {};
+	Check(!reads.ReadCallBytes(FirstLeaf, empty) && reads.Failed() &&
+	          reads.Refusal() == AheadRefusal::Calls,
+	      "empty call-byte read fails with AheadRefusal::Calls");
+}
+
 }
 
 extern "C" int RunKytyLinkedPlanSwitchTest(int, char**) {
 	PrecookedLinkings();
 	LinkingsFirstSeenInGame();
 	PlanCap();
-	if (g_failures != 0) {
-		std::fprintf(stderr, "kyty_shim_linked_plan_switch: %d failed\n", g_failures);
+	UnlockedRefreshAndResolveOverlap();
+	CallBytesRefuseGpuWrites();
+	const int failures = g_failures.load(std::memory_order_relaxed);
+	if (failures != 0) {
+		std::fprintf(stderr, "kyty_shim_linked_plan_switch: %d failed\n", failures);
 		return 1;
 	}
 	std::printf("kyty_shim_linked_plan_switch: ok\n");

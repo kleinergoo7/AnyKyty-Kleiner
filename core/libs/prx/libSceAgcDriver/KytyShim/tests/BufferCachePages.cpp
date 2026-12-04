@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -280,7 +281,8 @@ enum class LaterGpuNote { BeforeQueued, ThenReadBack, ThenApplied };
 const char* ReplayedStoreAcrossGpuNote(RenderContext& renderer, BufferCache& buffers, uint64_t page, LaterGpuNote order) {
 	namespace Memory = Libs::LibKernel::Memory;
 	const auto     stored = page + 0x460;
-	const uint32_t older  = ~GameValue;
+	const bool     split  = order == LaterGpuNote::ThenApplied;
+	const uint32_t older  = GameValue ^ (split ? 0x00ff00ffu : UINT32_MAX);
 	const uint32_t stale  = 0;
 	if (!Memory::TryWriteBacking(stored, &older, sizeof(older))) {
 		return "could not write the guest copy before the replayed store";
@@ -297,10 +299,19 @@ const char* ReplayedStoreAcrossGpuNote(RenderContext& renderer, BufferCache& buf
 	if (order != LaterGpuNote::BeforeQueued) {
 		buffers.NoteGpuWrites(page, Page);
 	}
-	if (!Memory::TryWriteBacking(stored, &GameValue, sizeof(GameValue))) {
-		return "the replayed store could not reach the guest memory";
+	if (split) {
+		const auto* bytes = reinterpret_cast<const uint8_t*>(&GameValue);
+		if (!Memory::TryWriteBacking(stored, bytes, 1) || !Memory::TryWriteBacking(stored + 2, bytes + 2, 1)) {
+			return "two replayed byte stores could not reach guest memory";
+		}
+		renderer.PublishReplayedWrite(stored, 1);
+		renderer.PublishReplayedWrite(stored + 2, 1);
+	} else {
+		if (!Memory::TryWriteBacking(stored, &GameValue, sizeof(GameValue))) {
+			return "the replayed store could not reach the guest memory";
+		}
+		renderer.PublishReplayedWrite(stored, sizeof(GameValue));
 	}
-	renderer.PublishReplayedWrite(stored, sizeof(GameValue));
 	if (order == LaterGpuNote::BeforeQueued) {
 		buffers.NoteGpuWrites(page, Page);
 		if (renderer.HasReplayedWrites()) {
@@ -530,6 +541,32 @@ const char* CheckGpuDwordSlotReclamation(BufferCache& buffers) {
 	return nullptr;
 }
 
+const char* CheckCallBytesRefuseGpuWrites(RenderContext& renderer, BufferCache& buffers, uint64_t block) {
+	const auto written = block + Block - Page;
+	const auto clean   = block + Block - 2 * Page;
+	std::array<uint32_t, 2> words {};
+	GuestReadLog            refused;
+	GuestReadLog            read;
+	refused.Clear();
+	read.Clear();
+	Libs::LibKernel::Memory::InstallGpuResources(&renderer);
+	const bool clean_read = read.ReadCallBytes(clean, words);
+	(void)buffers.ObtainRange(written, 64, true);
+	const bool written_read = refused.ReadCallBytes(written, words);
+	Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, written, Page, written, written + Page);
+	if (written_read || !refused.Failed() || refused.Refusal() != AheadRefusal::Calls) {
+		return "call bytes in a range the GPU may write were read ahead";
+	}
+	if (!clean_read || read.Failed()) {
+		return "call bytes in a region the GPU does not write were refused";
+	}
+	if (buffers.IsRegionGpuModified(written, Page)) {
+		return "the call-byte check left its page GPU-dirty";
+	}
+	return nullptr;
+}
+
 int Report(const char* failure) {
 	if (failure == nullptr) {
 		return 0;
@@ -585,6 +622,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckGpuDwordSlotReclamation(buffers));
+	}
+	if (failures == 0) {
+		failures += Report(CheckCallBytesRefuseGpuWrites(renderer, buffers, first));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

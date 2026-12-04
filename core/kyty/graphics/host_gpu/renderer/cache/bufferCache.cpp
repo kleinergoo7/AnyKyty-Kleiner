@@ -3691,6 +3691,111 @@ void BufferCache::ApplyReplayedWrite(uint64_t vaddr, uint64_t size) {
 	if (noted_after) stats.replayed_kept.fetch_add(1, std::memory_order_relaxed);
 }
 
+void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	if (ranges.empty()) return;
+	auto& stats = g_write_block_stats;
+	constexpr uint64_t MaxChunkBytes = 64 * 1024;
+	struct PendingCopy {
+		uint64_t begin;
+		uint64_t end;
+		uint64_t payload_offset;
+		uint64_t size;
+	};
+	std::vector<uint8_t>     payload;
+	std::vector<PendingCopy> pending;
+	std::vector<vk::BufferCopy> copies;
+	std::array<uint8_t, TRACKER_PAGE_SIZE> data {};
+
+	const auto flush_chunk = [&] {
+		if (pending.empty()) return;
+		const auto base_offset = StreamUpload(payload.data(), payload.size(), 4);
+		copies.clear();
+		copies.reserve(pending.size());
+		for (const auto& entry: pending) {
+			copies.push_back({base_offset + entry.payload_offset, m_storage->Offset(entry.begin), entry.size});
+		}
+		auto& command = m_scheduler.Current();
+		command.EndRendering();
+		const auto native = command.Handle();
+		vk::MemoryBarrier before {};
+		before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		before.dstAccessMask = vk::AccessFlagBits::eTransferWrite;
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
+		                       1, &before, 0, nullptr, 0, nullptr);
+		CopyMirror(*m_guest_mirror, native, GetUtilityBuffer(MemoryUsage::Stream).Handle(), copies, MirrorCopy::Upload);
+		vk::MemoryBarrier after {};
+		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                       vk::PipelineStageFlagBits::eAllCommands, vk::DependencyFlagBits::eByRegion,
+		                       1, &after, 0, nullptr, 0, nullptr);
+		for (const auto& entry: pending) {
+			NoteWrite(entry.begin, entry.size);
+			m_gpu_write_epochs.NoteWrite(entry.begin, entry.size);
+		}
+		{
+			std::lock_guard readback_lock(m_readback_state_mutex);
+			for (const auto& entry: pending) {
+				if (m_gpu_modified_ranges.Intersects(entry.begin, entry.size)) {
+					stats.replayed_kept.fetch_add(1, std::memory_order_relaxed);
+				}
+				if (m_inflight_readbacks.empty() || InFlightReadbackTick(entry.begin, entry.end) == 0) {
+					if (m_gpu_modified_ranges.Subtract(entry.begin, entry.size)) {
+						NoteGpuModifiedChange(entry.begin, entry.size, false);
+						UnmarkPagesWithoutGpuBytes(entry.begin, entry.size);
+						const auto page_begin = Common::AlignDown(entry.begin, TRACKER_PAGE_SIZE);
+						const auto page_end   = Common::AlignUp(entry.end, TRACKER_PAGE_SIZE);
+						if (InFlightReadbackTick(page_begin, page_end) == 0) {
+							ForgetCurrentGpuLines(entry.begin, entry.size);
+						}
+					}
+				}
+			}
+		}
+		stats.replayed_copied.fetch_add(pending.size(), std::memory_order_relaxed);
+		payload.clear();
+		pending.clear();
+	};
+
+	for (const auto& [raw_begin, raw_end]: ranges) {
+		if (raw_end <= raw_begin) continue;
+		const auto begin = Common::AlignDown(raw_begin, uint64_t {4});
+		const auto end   = Common::AlignUp(raw_end, uint64_t {4});
+		const auto size  = end - begin;
+		if (size > TRACKER_PAGE_SIZE || !GuestRange {begin, size}.Valid()) continue;
+		if (!m_memory_tracker.IsRegionGpuModified(begin, size)) {
+			m_memory_tracker.MarkRegionAsCpuModified(begin, size);
+			stats.replayed_marked.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		Buffer* buffer = Holds(begin, size) ? m_storage.get() : nullptr;
+		if (buffer == nullptr && (IsRegionRegistered(begin, size) || HasGpuDirtyBytes(begin, size))) {
+			flush_chunk();
+			stats.replayed_read_back.fetch_add(1, std::memory_order_relaxed);
+			InvalidateMemory(begin, size, true);
+			continue;
+		}
+		if (buffer == nullptr) {
+			stats.replayed_copied.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		if (payload.size() + size > MaxChunkBytes || (!pending.empty() && begin < pending.back().end)) {
+			flush_chunk();
+		}
+		if (!LibKernel::Memory::TryReadBacking(begin, data.data(), size)) {
+			flush_chunk();
+			stats.replayed_read_back.fetch_add(1, std::memory_order_relaxed);
+			InvalidateMemory(begin, size, true);
+			continue;
+		}
+		const auto payload_offset = payload.size();
+		payload.insert(payload.end(), data.data(), data.data() + size);
+		pending.push_back({begin, end, payload_offset, size});
+	}
+	flush_chunk();
+}
+
 bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_t size, bool write_backing) {
 	constexpr uint64_t MaxBytes = 4096;
 	if (size == 0 || size > MaxBytes || (vaddr & 3u) != 0 || (size & 3u) != 0 ||

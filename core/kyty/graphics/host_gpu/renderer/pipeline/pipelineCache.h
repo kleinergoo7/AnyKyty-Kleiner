@@ -102,6 +102,7 @@ public:
 #endif
 	}
 	bool               Read(uint64_t address, void* data, uint64_t size, bool strict);
+	bool               ReadCallBytes(uint64_t address, std::span<uint32_t> values);
 	void               RecordLoad(uint64_t address, uint32_t value, uint32_t flat_slot);
 	void               RecordLoads(std::span<const uint64_t> loads);
 	void SetStage(uint32_t stage, const ShaderRecompiler::IR::ResourcePlan* plan = nullptr) {
@@ -221,6 +222,7 @@ struct ProgramResolution {
 	std::array<ShaderRecompiler::IR::ResourceSnapshot, MaxStages>       resources;
 	std::array<ShaderRecompiler::IR::ResourceSpecialization, MaxStages> specializations;
 	std::array<const ShaderRecompiler::IR::ResourcePlan*, MaxStages>    plans {};
+	std::array<std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan>, MaxStages> held_plans {};
 	GuestReadLog                                                        reads;
 	std::array<std::vector<DeferredHeapRequest>, MaxStages>             heap_requests;
 	uint32_t                                                            stages = 0;
@@ -230,6 +232,8 @@ struct ProgramResolution {
 	void Reset() {
 		reads.Clear();
 		for (auto& requests: heap_requests) requests.clear();
+		for (auto& plan: held_plans) plan.reset();
+		plans.fill(nullptr);
 		stages          = 0;
 		refreshed_words = false;
 	}
@@ -560,6 +564,7 @@ public:
 	void StopCompileWorkers();
 	void StopManifestAdmission();
 	void CancelCompileWaits();
+	void CancelCompileWaitsForShutdown();
 	void CancelCompileWaitsOn(std::stop_token stop);
 	[[nodiscard]] bool WaitForManifestCompletion(std::chrono::milliseconds timeout) const;
 
@@ -702,10 +707,27 @@ private:
 			std::vector<uint32_t>           user_data;
 			std::vector<ExpandReadSnapshot> reads;
 		};
+		struct CallSiteCheck {
+			std::array<ShaderRecompiler::IR::Value, 2> target;
+			std::vector<uint32_t>                      expected;
+		};
+		struct AheadCallSnapshot {
+			bool                                      expand_calls = false;
+			uint64_t                                  expand_base  = 0;
+			std::vector<uint32_t>                     expand_user_data;
+			std::vector<ExpandReadSnapshot>           expand_reads;
+			const ShaderRecompiler::IR::ResourcePlan* call_targets = nullptr;
+			std::vector<CallSiteCheck>                call_sites;
+			std::vector<uint32_t>                     call_words;
+			std::vector<uint32_t>                     function_code;
+			std::vector<std::pair<uint64_t, uint64_t>> source_reads;
+		};
 		const ShaderModule* GenericModule(uint32_t cursor) const;
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
 		std::unique_ptr<ExpandCache>                   expand_cache;
-		ShaderRecompiler::IR::ResourcePlan           resource_plan;
+		std::shared_ptr<const AheadCallSnapshot>       ahead_call_snapshot;
+		std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> resource_plan =
+		    std::make_shared<const ShaderRecompiler::IR::ResourcePlan>();
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::deque<ShaderModule, MemoryTelemetry::PipelineAllocator<ShaderModule>>                     modules;
@@ -740,15 +762,15 @@ private:
 		                                                  uint32_t push_data_cursor, bool unread);
 		ShaderModule*      ShareModule(const ShaderRecompiler::IR::ResourceSpecialization& requested,
 		                               const ShaderRecompiler::IR::ResourceSnapshot&       snapshot,
-		                               uint32_t push_data_cursor, bool calls);
+		                               uint32_t push_data_cursor, bool calls, std::span<const uint32_t> code);
 		void               PromoteEmptyBuffers(const ShaderRecompiler::IR::ResourceSnapshot& snapshot,
 		                                       ShaderRecompiler::IR::ResourceSpecialization& specialization,
 		                                       uint32_t push_data_cursor) const;
 #endif
 
 		struct LinkedPlan {
-			std::vector<uint32_t>              function_code;
-			ShaderRecompiler::IR::ResourcePlan plan;
+			std::vector<uint32_t>                                     function_code;
+			std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> plan;
 		};
 		static constexpr size_t LinkedPlanCap = 32;
 		std::vector<uint32_t>   plan_code;
@@ -756,8 +778,10 @@ private:
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		void UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan plan);
-		void KeepLinkedPlan(std::span<const uint32_t> code, ShaderRecompiler::IR::ResourcePlan plan);
+		void KeepLinkedPlan(std::span<const uint32_t>                                 code,
+		                    std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> plan);
 		[[nodiscard]] bool RestoreLinkedPlan();
+		void PublishAheadCallSnapshot();
 		static void RefreshExpandedShaderSource(ShaderRecompiler::ShaderSource& source,
 		                                        std::unique_ptr<ExpandCache>& cache,
 		                                        const ShaderRecompiler::IR::SrtRuntime& runtime);
@@ -790,6 +814,7 @@ private:
 	const size_t m_manifest_workers;
 	const PipelineRetention m_retention;
 	std::shared_ptr<SpirvSpill> m_spill;
+	friend struct PipelineCacheTestAccess;
 	[[nodiscard]] size_t ManifestWorkerCount() const;
 	CacheMap<ProgramKey, Program, ProgramKeyHash> m_program_cache KYTY_GUARDED_BY(m_program_lock);
 	std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> m_compiled {};
@@ -1434,7 +1459,8 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache);
+                            vk::PipelineCache                          driver_cache,
+                            bool*                                      restored = nullptr);
 enum class ComputePipelineCacheMode { Full, Lookup, KnownMiss, Probe };
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache,

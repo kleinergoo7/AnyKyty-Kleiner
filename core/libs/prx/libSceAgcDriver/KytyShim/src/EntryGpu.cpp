@@ -281,7 +281,12 @@ void EnsureDriverMemory() {
 }
 
 void CancelCompileWaits() {
-    if (auto* renderer = state().renderer.load(std::memory_order_acquire)) renderer->GetPipelineCache().CancelCompileWaits();
+    if (auto* renderer = state().renderer.load(std::memory_order_acquire)) {
+        renderer->GetPipelineCache().CancelCompileWaitsForShutdown();
+        return;
+    }
+    Common::FrameProfile::SetFailureSink(nullptr);
+    Common::FrameProfile::Stop();
 }
 
 bool StopGpu() {
