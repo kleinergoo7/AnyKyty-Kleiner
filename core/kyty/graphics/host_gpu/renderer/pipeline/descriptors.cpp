@@ -4831,19 +4831,23 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
-	auto&       cache       = m_context.GetBufferCache();
-	auto&       queries     = m_context.GetOcclusionQueries();
-	const auto  cur_tick    = m_context.GetCommandScheduler().CurrentTick();
-	const auto  cur_mapping = m_context.MappingEpoch();
-	const auto  cur_backing = LibKernel::Memory::BackingEpoch();
-	if (!m_draw_buffer_views_on &&
+	auto&       cache            = m_context.GetBufferCache();
+	auto&       queries          = m_context.GetOcclusionQueries();
+	const bool  is_compute       = program.stage == ShaderType::Compute;
+	const auto  cur_tick         = m_context.GetCommandScheduler().CurrentTick();
+	const auto  cur_mapping      = m_context.MappingEpoch();
+	const auto  cur_backing      = LibKernel::Memory::BackingEpoch();
+	const auto  cur_registration = cache.RegistrationEpoch();
+	if (is_compute &&
 	    (cur_tick != m_compute_buffer_view_tick || cur_mapping != m_compute_buffer_view_mapping ||
-	     cur_backing != m_compute_buffer_view_backing)) {
-		m_compute_buffer_views        = {};
-		m_compute_buffer_view_way     = {};
-		m_compute_buffer_view_tick    = cur_tick;
-		m_compute_buffer_view_mapping = cur_mapping;
-		m_compute_buffer_view_backing = cur_backing;
+	     cur_backing != m_compute_buffer_view_backing ||
+	     cur_registration != m_compute_buffer_view_registration)) {
+		m_compute_buffer_views             = {};
+		m_compute_buffer_view_way          = {};
+		m_compute_buffer_view_tick         = cur_tick;
+		m_compute_buffer_view_mapping      = cur_mapping;
+		m_compute_buffer_view_backing      = cur_backing;
+		m_compute_buffer_view_registration = cur_registration;
 	}
 	for (size_t i = 0; i < program.info.buffers.size(); ++i) {
 		const auto& resource = program.info.buffers[i];
@@ -4885,7 +4889,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				reach = BufferReachRange(program, i, snapshot, source, *dispatch);
 				if (reach && source.size >= BufferReachNotice) NoteBufferReach(program, i, source, *reach);
 			}
-			const bool use_compute_cache = !m_draw_buffer_views_on && !resource.written &&
+			const bool use_compute_cache = is_compute && !resource.written &&
 			                               source.address != 0 && source.size != 0 &&
 			                               !queries.MayPrepareRead(source.address, source.size);
 			ComputeBufferView* compute_hit = nullptr;
