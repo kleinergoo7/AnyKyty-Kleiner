@@ -49,11 +49,9 @@ extern "C" void KernelEnableHostTermination_nid_no_patch();
 #include <filesystem>
 #include <map>
 #include <mutex>
-#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <stdexcept>
-#include <stop_token>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -239,7 +237,6 @@ struct State {
     std::thread prestart;
     std::exception_ptr prestartFailure;
     std::atomic<Libs::Graphics::RenderContext*> renderer{nullptr};
-    std::optional<std::stop_callback<void (*)()>> shutdownCancel;
     std::atomic<bool> stopped{false};
     std::shared_timed_mutex gate;
     std::mutex outputsMutex;
@@ -284,9 +281,12 @@ void EnsureDriverMemory() {
 }
 
 void CancelCompileWaits() {
+    if (auto* renderer = state().renderer.load(std::memory_order_acquire)) {
+        renderer->GetPipelineCache().CancelCompileWaitsForShutdown();
+        return;
+    }
     Common::FrameProfile::SetFailureSink(nullptr);
     Common::FrameProfile::Stop();
-    if (auto* renderer = state().renderer.load(std::memory_order_acquire)) renderer->GetPipelineCache().CancelCompileWaits();
 }
 
 bool StopGpu() {
@@ -486,7 +486,7 @@ Libs::Graphics::RenderContext& Renderer() {
     }
     Common::FrameProfile::SetFailureSink(LibcRunReportRenderFailure_nid_no_patch);
     s.renderer.store(started, std::memory_order_release);
-    s.shutdownCancel.emplace(LibcShutdownToken_nid_postfix(), CancelCompileWaits);
+    started->GetPipelineCache().CancelCompileWaitsOn(LibcShutdownToken_nid_postfix());
     return *started;
 }
 

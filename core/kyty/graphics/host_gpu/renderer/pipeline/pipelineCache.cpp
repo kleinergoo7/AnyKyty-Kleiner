@@ -2577,11 +2577,14 @@ void PipelineCache::CancelCompileWaits() {
 	m_async_finished.notify_all();
 }
 
+void PipelineCache::CancelCompileWaitsForShutdown() {
+	Common::FrameProfile::SetFailureSink(nullptr);
+	Common::FrameProfile::Stop();
+	CancelCompileWaits();
+}
+
 void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
-	m_cancel_on_stop.emplace(std::move(stop), std::function<void()>([this] {
-		Common::FrameProfile::Stop();
-		CancelCompileWaits();
-	}));
+	m_cancel_on_stop.emplace(std::move(stop), std::function<void()>([this] { CancelCompileWaitsForShutdown(); }));
 }
 
 bool PipelineCache::StopCompileWorkersUntil(std::chrono::steady_clock::time_point deadline) {

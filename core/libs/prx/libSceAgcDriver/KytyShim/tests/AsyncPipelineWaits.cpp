@@ -640,12 +640,16 @@ struct ComputeWait {
 	double                         cpu_ms = 0.0;
 };
 
-std::future<ComputeWait> WaitCompute(PipelineCache& cache, const Module& module) {
-	return std::async(std::launch::async, [&cache, &module] {
+std::future<ComputeWait> WaitCompute(PipelineCache& cache, const Module& module, bool record_skip = false) {
+	return std::async(std::launch::async, [&cache, &module, record_skip] {
 		ComputeWait wait;
 		wait.thread      = std::this_thread::get_id();
 		const auto start = ThreadCpuMs();
+		if (record_skip) Common::SkipLog::Request(module.module.info.shader_hash);
 		wait.pipeline    = cache.GetComputePipeline(module.input);
+		if (record_skip && wait.pipeline == nullptr) {
+			Common::SkipLog::LostAfterLookup(Common::SkipLog::Kind::Dispatch, module.module.info.shader_hash);
+		}
 		wait.cpu_ms      = ThreadCpuMs() - start;
 		return wait;
 	});
@@ -890,6 +894,8 @@ void BoundedShutdownDefersOnBlockedCompiles(GraphicContext& graphics, const std:
 	}
 }
 
+std::atomic<uint32_t> g_shutdown_sink_calls {0};
+
 void BoundedRendererShutdown() {
 	KytyShimTests::TestVulkanDevice gpu;
 	if (const auto* unavailable = gpu.Initialize(false, true)) {
@@ -927,10 +933,19 @@ void BoundedRendererShutdown() {
 	Common::FrameProfile::EndFrame(-1);
 	const auto    code = EmptyComputeShader();
 	const Module  blocked(gpu.graphics, code, 0xa5c00f1u);
+	Module        waiting(gpu.graphics, SizedComputeShader(701), 0xa5c00f2u);
+	waiting.module.info.shader_hash = 0xa5c00f2u;
 	RenderContext renderer(gpu.graphics, {});
 	struct GateReset {
 		~GateReset() { SetGate(true); }
 	} gate_reset;
+	struct SinkGuard {
+		~SinkGuard() { Common::FrameProfile::SetFailureSink(nullptr); }
+	} sink_guard;
+	g_shutdown_sink_calls.store(0, std::memory_order_relaxed);
+	Common::FrameProfile::SetFailureSink([](uint8_t, uint8_t, int32_t, int32_t) noexcept {
+		g_shutdown_sink_calls.fetch_add(1, std::memory_order_relaxed);
+	});
 	const auto record_path =
 	    std::filesystem::temp_directory_path() / ("kyty-deferred-shutdown-" + std::to_string(unique_id) + ".kpm");
 	struct TempFileCleanup {
@@ -956,14 +971,21 @@ void BoundedRendererShutdown() {
 	const auto entered = ComputeEntered();
 	Access::QueueComputeAhead(renderer.GetPipelineCache(), blocked.module);
 	Require(WaitComputeEntered(entered), "the async worker did not enter the driver for renderer shutdown");
+	const auto entered_foreground = ComputeEntered();
+	auto       cancelled_dispatch = WaitCompute(renderer.GetPipelineCache(), waiting, true);
+	Require(WaitComputeEntered(entered_foreground), "the foreground dispatch did not enter the driver for shutdown");
 	const auto start   = std::chrono::steady_clock::now();
 	const bool stopped = renderer.ShutdownGpu(true);
 	const auto elapsed = std::chrono::steady_clock::now() - start;
 	Check(!stopped, "ShutdownGpu(true) completed while a compile worker was still blocked");
 	Check(elapsed < 4s, "ShutdownGpu(true) exceeded the 2 s budget while blocked in compile");
 	Check(!renderer.GetGpu().IsStopping(), "ShutdownGpu(true) stopped the GPU after deferring on compile workers");
+	const bool dispatch_woken = cancelled_dispatch.wait_for(5s) == std::future_status::ready;
+	Check(dispatch_woken && cancelled_dispatch.get().pipeline == nullptr,
+	      "deferred ShutdownGpu(true) did not cancel the waiting foreground dispatch");
+	Check(g_shutdown_sink_calls.load(std::memory_order_acquire) == 0,
+	      "deferred ShutdownGpu(true) recorded a compile-cancelled failure into the failure sink");
 	Check(!Common::FrameProfile::On(), "deferred ShutdownGpu(true) left frame profiling active");
-	Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::CompileCancelled, 0xa5c00f1u);
 	Check(std::filesystem::exists(profile_dir / "frames.jsonl"),
 	      "deferred ShutdownGpu(true) did not write frames.jsonl");
 	Check(std::filesystem::exists(profile_dir / "report.md"),
@@ -1870,6 +1892,7 @@ constexpr const char* SigtermName = "kyty_shim_async_pipeline_sigterm";
 std::future<ComputeWait>* g_sigterm_wait = nullptr;
 std::chrono::steady_clock::time_point g_sigterm_sent;
 std::filesystem::path* g_sigterm_profile_dir = nullptr;
+std::atomic<uint32_t>  g_sigterm_sink_calls {0};
 
 void CheckSigterm() {
 	const bool woken = g_sigterm_wait->wait_for(5s) == std::future_status::ready;
@@ -1886,7 +1909,12 @@ void CheckSigterm() {
 		std::fflush(stderr);
 		std::_Exit(1);
 	}
-	Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::CompileCancelled, 0xa5c0006u);
+	if (g_sigterm_sink_calls.load(std::memory_order_acquire) != 0) {
+		std::fprintf(stderr, "FAILED: %s: SIGTERM recorded a compile-cancelled failure into the failure sink\n",
+		             SigtermName);
+		std::fflush(stderr);
+		std::_Exit(1);
+	}
 	if (Common::FrameProfile::On()) {
 		std::fprintf(stderr, "FAILED: %s: SIGTERM left frame profiling active\n", SigtermName);
 		std::fflush(stderr);
@@ -1926,15 +1954,20 @@ int RunSigterm(GraphicContext& graphics) {
 	Require(Common::FrameProfile::Start(g_sigterm_profile_dir->string(), 0, 300),
 	        "could not start frame profile for SIGTERM test");
 	Common::FrameProfile::EndFrame(-1);
+	g_sigterm_sink_calls.store(0, std::memory_order_relaxed);
+	Common::FrameProfile::SetFailureSink([](uint8_t, uint8_t, int32_t, int32_t) noexcept {
+		g_sigterm_sink_calls.fetch_add(1, std::memory_order_relaxed);
+	});
 	auto* heap   = new NoImageHeap;
 	auto* module = new Module(graphics, code, 0xa5c0006u);
+	module->module.info.shader_hash = 0xa5c0006u;
 	auto* cache  = new PipelineCache(graphics, heap, {}, true, 1, 1);
 	KernelEnableHostTermination_nid_no_patch();
 	cache->CancelCompileWaitsOn(LibcShutdownToken_nid_postfix());
 	LibcRegisterShutdown_nid_postfix(CheckSigterm);
 	const auto entered = ComputeEntered();
 	SetGate(false);
-	g_sigterm_wait = new std::future<ComputeWait>(WaitCompute(*cache, *module));
+	g_sigterm_wait = new std::future<ComputeWait>(WaitCompute(*cache, *module, true));
 	Require(WaitComputeEntered(entered), "the compile did not reach the driver");
 	g_sigterm_sent = std::chrono::steady_clock::now();
 	Require(kill(getpid(), SIGTERM) == 0, "could not send SIGTERM");

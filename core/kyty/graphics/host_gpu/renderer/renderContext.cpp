@@ -140,7 +140,7 @@ bool RenderContext::ShutdownGpu(bool closing_process) {
 		};
 		if (!CloseGuestMemory(deadline)) return defer("guest memory calls");
 		if (m_gpu == nullptr) return true;
-		m_pipeline_cache.CancelCompileWaits();
+		m_pipeline_cache.CancelCompileWaitsForShutdown();
 		if (!m_gpu->DrainSubmissionsForShutdown(deadline)) return defer("queued GPU submissions");
 		const auto drain_completions = [this, deadline] {
 			m_gpu->SendCommand([this] {
