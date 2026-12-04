@@ -30,6 +30,13 @@ class CoverageTest(unittest.TestCase):
             self.assertEqual(report["missing"]["module_ids"], ["b"])
             self.assertEqual(report["missing"]["pipeline_lines"], ["P a+b"])
 
+    def test_unrelated_warmed_entries_not_counted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = write(tmp, "source.kpm", "M a vs code=1\nP a\n")
+            warmed = write(tmp, "warm.kpm", "M a vs code=1\nM z ps code=9\nP a\nP z\n")
+            report = coverage.compare(coverage.parse_manifest(source), [coverage.parse_manifest(warmed)])
+            self.assertEqual(report["covered"], {"modules": 1, "pipelines": 1})
+
     def test_complete_coverage(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = write(tmp, "source.kpm", "M a vs code=1\nP a\n")
@@ -58,7 +65,10 @@ class CoverageTest(unittest.TestCase):
             state = Path(tmp) / "state.json"
             state.write_text(json.dumps({"done": ["0001"]}), encoding="utf-8")
             resumed = coverage.make_plan(source, parsed, report, 2, state)
-            self.assertEqual(resumed["batches"][0]["status"], "done")
+            self.assertEqual(resumed["batches"][0]["status"], "pending")
+            self.assertEqual(resumed["next_batch"], "0001")
+            state.write_text(json.dumps({"done": ["0001"], "done_hashes": {"0001": plan["batches"][0]["sha256"]}}))
+            resumed = coverage.make_plan(source, parsed, report, 2, state)
             self.assertEqual(resumed["next_batch"], "0002")
 
     def test_rejects_foreign_manifest(self):
