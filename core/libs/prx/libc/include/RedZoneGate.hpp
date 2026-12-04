@@ -176,6 +176,20 @@ struct LoaderNotice {
 
 using LoaderCallback = VOID (CALLBACK*)(ULONG reason, const LoaderNotice* notice, PVOID context);
 using LoaderRegister = LONG (NTAPI*)(ULONG flags, LoaderCallback callback, PVOID context, PVOID* cookie);
+using LoaderUnregister = LONG (NTAPI*)(PVOID cookie);
+
+struct LoaderSubscription {
+    PVOID cookie = nullptr;
+
+    ~LoaderSubscription() {
+        if (cookie == nullptr) return;
+        const auto ntdll = GetModuleHandleW(L"ntdll.dll");
+        if (ntdll == nullptr) return;
+        if (const auto entry = GetProcAddress(ntdll, "LdrUnregisterDllNotification")) {
+            reinterpret_cast<LoaderUnregister>(reinterpret_cast<void*>(entry))(cookie);
+        }
+    }
+};
 
 inline VOID CALLBACK Loaded(ULONG reason, const LoaderNotice* notice, PVOID) {
     if (reason != 1 || notice == nullptr || notice->FullDllName == nullptr || notice->DllBase == nullptr || notice->SizeOfImage < HeaderBytes) return;
@@ -206,8 +220,8 @@ inline void Watch() {
         if (const auto ntdll = GetModuleHandleW(L"ntdll.dll")) {
             if (const auto entry = GetProcAddress(ntdll, "LdrRegisterDllNotification")) {
                 const auto subscribe = reinterpret_cast<LoaderRegister>(reinterpret_cast<void*>(entry));
-                PVOID cookie = nullptr;
-                gate.watching.store(subscribe(0, Loaded, nullptr, &cookie) == 0, std::memory_order_release);
+                static LoaderSubscription subscription;
+                gate.watching.store(subscribe(0, Loaded, nullptr, &subscription.cookie) == 0, std::memory_order_release);
             }
         }
         Scan();
