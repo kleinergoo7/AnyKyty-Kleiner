@@ -79,7 +79,7 @@ std::uint64_t NextRandom(std::uint64_t& state) {
 }
 
 void Work(std::uint64_t steps) {
-    static volatile std::uint32_t sink = 0;
+    static thread_local volatile std::uint32_t sink = 0;
     for (std::uint64_t step = 0; step < steps; ++step) sink = sink + 1;
 }
 
@@ -496,7 +496,7 @@ void TimedWaits(const char* name, long benchWaits, KernelUseconds timeout, TWait
         wait(timeout);
         const std::uint64_t elapsed = WallNanos() - start;
         const std::uint64_t requested = static_cast<std::uint64_t>(timeout) * 1000ULL;
-        Require(elapsed + 1000000ULL >= requested, "a timed wait returned early");
+        Require(elapsed + 1000ULL >= requested, "a timed wait returned early");
         late.push_back(elapsed > requested ? elapsed - requested : 0);
     }
     std::sort(late.begin(), late.end());

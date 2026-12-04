@@ -507,7 +507,7 @@ jobs:
           key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
       - name: Build
         run: |
-          mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_clock_pause_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests):' | tr -d ':' | sort -u)
+          mapfile -t tests < <(ninja -C build -t targets all | grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_clock_pause_tests|guest_semaphore(_handoff)?_tests|guest_kernel_sync_contention_tests|guest_event_flag_clear_all_queue_tests):' | tr -d ':' | sort -u)
           echo "Shim test targets: ${tests[*]}"
           cmake --build build --target kyty_gpu libs relinker kyty_rt_probe kyty_variant_bench agc_frame_replay agc_frame_replay_inspection_tests "${tests[@]}" --parallel "$NUMBER_OF_PROCESSORS"
       - name: Check the GCC emulated TLS imports of the modules
@@ -515,7 +515,7 @@ jobs:
           python3 tools/tests/test_check_emutls_imports.py
           python3 tools/check_emutls_imports.py build/core/libs/libs
       - name: Run the shim tests
-        run: ctest --test-dir build -R '^(kyty_shim_.*|guest_clock_pause(_scaled)?|guest_semaphore|guest_event_flag_clear_all_queue)$' --output-on-failure --timeout 300 --no-tests=error
+        run: ctest --test-dir build -R '^(kyty_shim_.*|guest_clock_pause(_scaled)?|guest_semaphore(_handoff(_coarse)?)?|guest_kernel_sync_contention|guest_event_flag_clear_all_queue)$' --output-on-failure --timeout 300 --no-tests=error
       - name: Run the replay tool tests
         run: |
           for test in $KYTY_REPLAY_TESTS; do

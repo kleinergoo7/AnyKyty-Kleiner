@@ -25,6 +25,7 @@ static void* APS5_VABI Wait(void* arg) {
 }
 
 static std::atomic<int> released{0};
+static std::mutex releaseMutex;
 
 static int QueuedCount(KernelSema sem) {
     std::lock_guard<std::mutex> lock(sem->mutex);
@@ -46,7 +47,10 @@ static void* APS5_VABI WaitInQueue(void* arg) {
     if (waiter.priority != 0) Require(scePthreadSetprio(scePthreadSelf(), waiter.priority) == SCE_OK);
     KernelUseconds timeout = waiter.timeout;
     waiter.result = sceKernelWaitSema(waiter.sem, waiter.need, waiter.timed ? &timeout : nullptr);
-    waiter.order = ++released;
+    std::lock_guard lock(releaseMutex);
+    const int order = released.load() + 1;
+    waiter.order = order;
+    released.store(order);
     return nullptr;
 }
 
