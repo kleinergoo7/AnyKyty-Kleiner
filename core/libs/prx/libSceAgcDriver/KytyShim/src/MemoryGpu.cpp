@@ -251,16 +251,20 @@ const uint8_t* FindAheadAroundBackingPage(uint64_t vaddr) {
 	constexpr uint64_t PageSize = 4096;
 	const auto         page     = vaddr & ~(PageSize - 1);
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(page, PageSize)) return nullptr;
-	if (GetGpuResources().GetTextureCache().MayHoldGpuModifiedImages(page, PageSize)) {
-		g_ahead_around.image_page.fetch_add(1, std::memory_order_relaxed);
-		return nullptr;
-	}
 	return static_cast<const uint8_t*>(FindBackingPointer(page, PageSize));
 }
 
 bool TryReadAroundGpuWritesAhead(uint64_t vaddr, void* data, uint64_t size, const uint8_t* page_backing) {
 	if (page_backing == nullptr || g_gpu_resources == nullptr || ((vaddr ^ (vaddr + size - 1)) & ~uint64_t {0xfff}) != 0) {
 		return false;
+	}
+	auto& textures = GetGpuResources().GetTextureCache();
+	if (textures.MayHoldGpuModifiedImages(vaddr, size)) {
+		const auto modified = textures.TryIsRegionGpuModified(vaddr, size);
+		if (!modified.has_value() || *modified) {
+			g_ahead_around.image_page.fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
 	}
 	if (!GetGpuResources().GetBufferCache().NoGpuBytesNow(vaddr, size)) {
 		g_ahead_around.gpu_bytes.fetch_add(1, std::memory_order_relaxed);
