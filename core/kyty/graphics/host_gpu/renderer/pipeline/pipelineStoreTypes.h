@@ -45,6 +45,7 @@ struct ShaderModule {
 	ShaderBvh                                    bvh = ShaderBvh::None;
 	uint32_t                                     rt_mode = 0;
 	const ShaderRecompiler::IR::ResourcePlan*    plan = nullptr;
+	std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> held_plan;
 #if defined(ANYPS5_KYTY)
 	mutable bool                                 pipeline_requested = false;
 	bool                                         shared_variant     = false;

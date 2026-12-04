@@ -1235,10 +1235,11 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 					DestroyModule(record.module);
 					return false;
 				}
-				program->second.resource_plan = std::move(record.plan);
+				program->second.resource_plan =
+				    std::make_shared<ShaderRecompiler::IR::ResourcePlan>(std::move(record.plan));
 			}
 			program->second.modules.push_back(std::move(record.module));
-			program->second.modules.back().plan = &program->second.resource_plan;
+			program->second.modules.back().plan = program->second.resource_plan.get();
 			break;
 		}
 		case StoreRecordKind::TableModule: {
@@ -1282,7 +1283,7 @@ void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
 	}
 	std::vector<uint8_t> record;
 	if (EncodeModuleRecord(key.stage, key.hash, key.user_data_count, key.static_state,
-	                       program.resource_plan, module, spirv, plain_spirv, record)) {
+	                       *program.resource_plan, module, spirv, plain_spirv, record)) {
 		m_store.Append(std::move(record));
 	}
 }
