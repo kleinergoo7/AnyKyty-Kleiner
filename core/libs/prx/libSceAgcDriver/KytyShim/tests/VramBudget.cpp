@@ -278,6 +278,68 @@ struct VramBudgetTestAccess {
 		SetReportedMemory(graphics, 6 * GiB, 0);
 		return passed;
 	}
+
+	static bool CheckRefaultedMirrorPins(RenderContext& renderer, uint64_t address, uint64_t guest_bytes) {
+		auto& buffers = renderer.GetBufferCache();
+		const auto block = buffers.m_guest_mirror->BlockSize();
+		const auto base  = address & ~(block - 1);
+		buffers.ForgetRefaultedBlocks(base, block, true);
+		const bool noted      = buffers.NoteRefaultedBlocks(base, block);
+		const bool is_pinned  = buffers.IsRefaultedBlock(base, block, 0);
+		const bool is_expired = !buffers.IsRefaultedBlock(base, block, INT64_MAX);
+		GuestMirror::Runs victims = {{base, base + block}, {base + block, base + 2 * block}};
+		buffers.KeepRefaultedBlocks(victims);
+		const bool pinned = victims.size() == 1 && victims[0].first == base + block &&
+		                    victims[0].second == base + 2 * block;
+		GuestMirror::Runs expired = {{base, base + block}};
+		buffers.KeepRefaultedBlocks(expired, INT64_MAX);
+		const bool expirable = expired.size() == 1 && expired[0].first == base;
+		buffers.ForgetRefaultedBlocks(base, block);
+		GuestMirror::Runs cleared = {{base, base + block}};
+		buffers.KeepRefaultedBlocks(cleared);
+		if (!(noted && is_pinned && is_expired && pinned && expirable && cleared.size() == 1 &&
+		      cleared[0].first == base && !buffers.IsRefaultedBlock(base, block, 0))) {
+			return false;
+		}
+		bool requested = false;
+		buffers.m_guest_mirror->ForEachRequested(buffers.m_guest_mirror->Base(), buffers.m_guest_mirror->GuestSpan(),
+		                                         [&](uint64_t, uint64_t) { requested = true; });
+		if ((address % block) != 0 || 2 * block > guest_bytes || requested ||
+		    !buffers.m_guest_mirror->Holds(address, 2 * block)) {
+			std::printf("CheckRefaultedMirrorPins: integration skipped (align=%llu, bytes=%llu, requested=%d, holds=%d)\n",
+			            static_cast<unsigned long long>(address % block),
+			            static_cast<unsigned long long>(guest_bytes),
+			            requested ? 1 : 0,
+			            buffers.m_guest_mirror->Holds(address, 2 * block) ? 1 : 0);
+			return true;
+		}
+		const auto first  = address;
+		const auto second = address + block;
+		if (!buffers.m_guest_mirror->MapWindows(first, 2 * block, true)) {
+			return false;
+		}
+		buffers.m_guest_mirror->NoteRange(first, 2 * block);
+		buffers.m_guest_mirror->Flush();
+		if (!buffers.m_guest_mirror->IsBound(first) || !buffers.m_guest_mirror->IsBound(second)) {
+			return false;
+		}
+		buffers.ForgetBlocks({{first, first + block}}, true);
+		buffers.CacheFaultedMemory(first, block);
+		buffers.m_guest_mirror->Flush();
+		if (!buffers.m_guest_mirror->IsBound(first)) {
+			return false;
+		}
+		buffers.m_guest_mirror->Age(1);
+		buffers.m_guest_mirror->Use(second, block);
+		buffers.m_guest_mirror->Age(2);
+		const auto given_one = buffers.GiveBackBlocks(block, UINT32_MAX, "test", "test");
+		const bool spared_pinned = given_one == block && buffers.m_guest_mirror->IsBound(first) &&
+		                           !buffers.m_guest_mirror->IsBound(second);
+		const auto given_two = buffers.GiveBackBlocks(block, UINT32_MAX, "test", "test");
+		const bool fallback_reclaimed = given_two == block && !buffers.m_guest_mirror->IsBound(first);
+		buffers.ForgetRefaultedBlocks(first, 2 * block);
+		return spared_pinned && fallback_reclaimed;
+	}
 };
 
 }
@@ -976,6 +1038,12 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 	}
 	const auto* failure = address == 0 ? CheckVramBudget(graphics, textures, renderer.GetBufferCache())
 	                                  : CheckGuestEviction(graphics, renderer, address);
+	if (failure == nullptr && address != 0) {
+		VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 0);
+		if (!VramBudgetTestAccess::CheckRefaultedMirrorPins(renderer, address, GuestBytes)) {
+			failure = "refaulted mirror block pins did not respect pinning, expiry, or clearing";
+		}
+	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
 	scheduler.WaitPriorityOperations(last);

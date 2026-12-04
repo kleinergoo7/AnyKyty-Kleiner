@@ -572,6 +572,59 @@ std::vector<Instruction> Parse(const std::vector<uint32_t>& spirv) {
 	return instructions;
 }
 
+struct ServingHeap final: IR::ImageHeapSource {
+	std::array<IR::DescriptorValue, 1> kinds;
+
+	bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) override {
+		result = {.slots = HeapSlots, .slot_count = static_cast<uint32_t>(request.size / 4u), .kinds = kinds};
+		return true;
+	}
+};
+
+void CheckPixelTableLod() {
+	constexpr uint32_t   entries = 6u;
+	ShaderPixelInputInfo pixel {};
+	pixel.target_output_mode[0] = 1;
+	const std::vector<uint32_t> plan_user_data(16, 0u);
+	auto                        code   = PixelTableCode(Recompiler::Decoder::ImageDimension::Dim2D);
+	const auto                  sample = std::ranges::find(code, 0xf0800f08u);
+	Check(sample != code.end(), "pixel table lod: the fixture samples the table image");
+	if (sample == code.end()) return;
+	*sample = 0xf1800308u;
+	Recompiler::CompileOptions options;
+	options.stage            = ShaderType::Pixel;
+	options.dump_ir          = false;
+	options.user_data        = plan_user_data;
+	options.input_info.pixel = &pixel;
+	options.shader_hash      = 0x7ad0u;
+	const auto source     = Recompiler::PrepareShaderSource(code, options);
+	auto       translated = Recompiler::TranslateProgram(source.decoded, options);
+	const auto plan       = IR::ExtractResourcePlan(translated.program);
+	Check(plan.info.images.size() == 1u, "pixel table lod: the fixture queries one image");
+	if (plan.info.images.size() != 1u) return;
+	ServingHeap heap;
+	heap.kinds[0] = Descriptor(MakeTexture(TextureA, Format8888));
+	const auto user = WritePixelTable(entries, Format8888, 0u);
+	const IR::SrtRuntime       runtime {.user_data = user, .read_specialization_memory = ReadMemory, .image_heap = &heap};
+	IR::ResourceSnapshot       snapshot;
+	IR::ResourceSpecialization specialization;
+	Check(IR::MaterializeResources(plan, runtime, snapshot, specialization),
+	      "pixel table lod: the specialized form materializes");
+	if (specialization.images.empty()) return;
+	const auto& root = specialization.images.front();
+	Check(root.heap && root.indirect_root == 0u && root.indirect_mapping_offset != IR::RuntimeImageBank,
+	      "pixel table lod: the specialized form reads the table through the image heap");
+	const auto spirv = Recompiler::CompileProgram(std::move(translated), options, specialization, 0).spirv;
+	Check(!spirv.empty(), "pixel table lod: the program compiles");
+	if (spirv.empty()) return;
+	bool       valid    = false;
+	const auto messages = ValidationMessages(spirv, valid);
+	Check(valid, "pixel table lod: the module validates: " + messages);
+	const auto instructions = Parse(spirv);
+	Check(std::ranges::any_of(instructions, [](const auto& inst) { return inst.op == spv::OpImageQueryLod; }),
+	      "pixel table lod: the level of detail is queried on the heap image");
+}
+
 void CheckModule(const Compiled& compiled, const char* what) {
 	const std::string label = what;
 	Check(compiled.heap, label + ": the image is read through the heap");
@@ -960,6 +1013,7 @@ int main() {
 		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim2D, "2D");
 		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim1D, "1D");
 		CheckPixelTable(Recompiler::Decoder::ImageDimension::Dim3D, "3D");
+		CheckPixelTableLod();
 		CheckTableDegamma();
 		CheckTablePlaceholder();
 		CheckLiveFormattedComputeDecoder();
