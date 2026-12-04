@@ -84,8 +84,9 @@ struct SrtRuntime {
 	SrtLoadRecorder           record_load           = nullptr;
 	SrtLoadsRecorder          record_loads          = nullptr;
 	bool (*gpu_produced)(uint64_t address) = nullptr;
-	bool (*pending_write)(uint64_t address, uint32_t& value) = nullptr;
+	bool (*pending_write)(uint64_t address, uint32_t& value, bool& unknown) = nullptr;
 	std::span<const uint32_t> call_words;
+	const std::vector<std::pair<uint64_t, uint64_t>>* source_reads = nullptr;
 	bool runtime_stride = false;
 	bool runtime_compute_buffer_addresses = false;
 #if defined(ANYPS5_KYTY)
