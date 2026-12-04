@@ -51,6 +51,18 @@ class CoveragePlanTest(unittest.TestCase):
         self.assertEqual(resumed["next_batch"], "0002")
         self.assertEqual(coverage_plan.verify(resumed, self.source), [])
 
+    def test_resume_hash_mismatch_reopens_batch(self):
+        state = Path(self.tmp.name) / "state.json"
+        coverage_plan.advance(self.plan, state, "0001")
+        data = json.loads(state.read_text())
+        data["done_hashes"]["0001"] = "0" * 64
+        state.write_text(json.dumps(data))
+        report = coverage.compare(self.parsed, [])
+        resumed = coverage.make_plan(self.source, self.parsed, report, 2, state)
+        self.assertEqual(resumed["next_batch"], "0001")
+        errors = coverage_plan.verify(resumed, self.source)
+        self.assertEqual(errors, [])
+
     def test_duplicate_and_bad_next(self):
         plan = json.loads(json.dumps(self.plan))
         plan["batches"][1]["pipelines"].append(plan["batches"][0]["pipelines"][0])

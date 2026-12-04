@@ -472,7 +472,11 @@ void EmitAuxPositionExport(ValueEmitContext& ctx, uint32_t data, const IR::Expor
 				const auto viewport = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), viewport, raw,
 				                          ConstantU32(state, 16), ConstantU32(state, 4));
-				state.builder.AddFunction(spv::OpStore, state.viewport_index_variable, viewport);
+				if (state.program.stage == ShaderType::Mesh) {
+					EmitMeshViewportStore(state, viewport);
+				} else {
+					state.builder.AddFunction(spv::OpStore, state.viewport_index_variable, viewport);
+				}
 			}
 			continue;
 		}

@@ -1012,6 +1012,18 @@ add_test(NAME kyty_shim_mesh_output_bounds_draw COMMAND kyty_shim_mesh_output_bo
 set_tests_properties(kyty_shim_mesh_output_bounds_draw PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_mesh_output_bounds_draw: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 
+add_test_executable(kyty_shim_mesh_viewport_output_tests ${CMAKE_CURRENT_SOURCE_DIR}/MeshViewportOutput.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_mesh_viewport_output_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_mesh_viewport_output_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_mesh_viewport_output_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_mesh_viewport_output_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_mesh_viewport_output_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_mesh_viewport_output COMMAND kyty_shim_mesh_viewport_output_tests)
+set_tests_properties(kyty_shim_mesh_viewport_output PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_mesh_viewport_output: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+
 add_test_executable(kyty_shim_mesh_lds_atomic_load_tests ${CMAKE_CURRENT_SOURCE_DIR}/MeshLdsAtomicLoad.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
 target_include_directories(kyty_shim_mesh_lds_atomic_load_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_include_directories(kyty_shim_mesh_lds_atomic_load_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)

@@ -256,6 +256,7 @@ GuestHostView::TeardownStats GuestHostView::Teardown() {
 	std::vector<Imported> doomed;
 	{
 		std::lock_guard lock(m_mutex);
+		std::lock_guard imports_lock(m_imports_mutex);
 		if (m_closed.exchange(true, std::memory_order_acq_rel)) return stats;
 		doomed = std::move(m_arrivals);
 		m_arrivals.clear();
@@ -289,7 +290,7 @@ uint64_t GuestHostView::TableAddress() const noexcept {
 }
 
 uint64_t GuestHostView::Lookup(uint64_t vaddr) const {
-	std::lock_guard lock(m_mutex);
+	std::lock_guard lock(m_imports_mutex);
 	const auto at = m_imports.upper_bound(vaddr);
 	if (at == m_imports.begin()) return 0;
 	const auto& import = std::prev(at)->second;
@@ -306,7 +307,10 @@ GuestHostView::HoleChecks GuestHostView::TakeHoleChecks() {
 GuestHostView::Stats GuestHostView::Totals() const {
 	std::lock_guard lock(m_mutex);
 	auto stats            = m_stats;
-	stats.imports         = m_imports.size();
+	{
+		std::lock_guard imports_lock(m_imports_mutex);
+		stats.imports = m_imports.size();
+	}
 	stats.staged          = m_staged_live.load(std::memory_order_relaxed);
 	stats.staged_bytes    = m_staged_bytes.load(std::memory_order_relaxed);
 	stats.refused  = m_refused;
@@ -319,6 +323,7 @@ GuestHostView::Stats GuestHostView::Totals() const {
 bool GuestHostView::Overlaps(uint64_t vaddr, uint64_t size) const {
 	if (!Enabled() || size == 0) return false;
 	std::lock_guard lock(m_mutex);
+	std::lock_guard imports_lock(m_imports_mutex);
 	const auto      within = [&](const Imported& import) { return import.guest < vaddr + size && vaddr < import.guest + import.bytes; };
 	auto            at     = m_imports.upper_bound(vaddr);
 	if (at != m_imports.begin() && within(std::prev(at)->second)) return true;
@@ -1129,6 +1134,7 @@ void GuestHostView::Publish() {
 	if (!m_arrived.load(std::memory_order_acquire) || m_closed.load(std::memory_order_acquire)) return;
 	std::vector<Imported> taken;
 	std::vector<Imported> late;
+	std::vector<Imported> duplicates;
 	{
 		std::lock_guard lock(m_mutex);
 		for (auto& import: m_arrivals) {
@@ -1145,13 +1151,22 @@ void GuestHostView::Publish() {
 			if (held) {
 				late.push_back(import);
 			} else {
-				m_imports.emplace(import.guest, import);
-				taken.push_back(import);
+				bool inserted = false;
+				{
+					std::lock_guard imports_lock(m_imports_mutex);
+					inserted = m_imports.emplace(import.guest, import).second;
+				}
+				if (inserted) {
+					taken.push_back(import);
+				} else {
+					duplicates.push_back(import);
+				}
 			}
 		}
 		m_arrivals.clear();
 		m_arrived.store(false, std::memory_order_release);
 	}
+	for (auto& duplicate: duplicates) Retire(duplicate, m_scheduler.CurrentTick());
 	const auto late_tick = m_scheduler.CurrentTick();
 	for (auto& import: late) {
 		Refuse(import.guest, import.bytes, "an import of an earlier mapping still holds its range");
@@ -1231,6 +1246,7 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 	std::vector<Imported> doomed;
 	{
 		std::lock_guard lock(m_mutex);
+		std::lock_guard imports_lock(m_imports_mutex);
 		DropHolesLocked(begin, end);
 		auto at = m_imports.upper_bound(begin);
 		if (at != m_imports.begin() && std::prev(at)->second.guest + std::prev(at)->second.bytes > begin) --at;
@@ -1263,10 +1279,15 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 			ImportRun(host + (end - guest), end, guest + bytes - end, kept, backing);
 		}
 	}
+	std::vector<Imported> duplicates;
 	{
 		std::lock_guard lock(m_mutex);
-		for (const auto& import: kept) m_imports.emplace(import.guest, import);
+		std::lock_guard imports_lock(m_imports_mutex);
+		for (const auto& import: kept) {
+			if (!m_imports.emplace(import.guest, import).second) duplicates.push_back(import);
+		}
 	}
+	for (auto& duplicate: duplicates) Retire(duplicate, m_scheduler.CurrentTick());
 	for (const auto& import: kept) {
 		WriteEntries(import, true);
 		m_stats.bytes += import.bytes;

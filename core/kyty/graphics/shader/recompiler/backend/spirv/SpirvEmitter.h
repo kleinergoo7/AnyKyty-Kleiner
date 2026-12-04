@@ -15,6 +15,12 @@ inline constexpr uint32_t MeshAllocationLengthSpecId = 0;
 inline constexpr uint32_t MeshAllocationBaseDwords   = 2;
 inline constexpr uint32_t MeshLayerBaseSpecId        = 1;
 inline constexpr uint32_t MeshLayerCountSpecId       = 2;
+// The host enables all 16 viewport slots whenever a stage exports ViewportIndex,
+// so the native mesh path clamps guest viewports against this count. It stays a
+// specialization constant so a future host can narrow the active window without
+// changing the emitted SPIR-V.
+inline constexpr uint32_t MeshViewportCountSpecId    = 3;
+inline constexpr uint32_t MeshViewportCountDefault   = 16;
 
 enum class FloatMinMax : uint8_t {
 	Cascade,

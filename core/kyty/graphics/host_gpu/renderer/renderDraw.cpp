@@ -42,6 +42,7 @@
 #include "common/skipLog.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
@@ -316,6 +317,11 @@ void RenderExecutor::UpdateGraphicsDynamicStateValues(const CommandBuffer& buffe
 	const auto&        vp  = ctx.GetScreenViewport();
 	const vk::Extent2D framebuffer_extent {rendering.width, rendering.height};
 	constexpr uint32_t viewport_slots = std::size(HW::ScreenViewport {}.viewports);
+	// The native mesh emitter clamps guest ViewportIndex against this default when
+	// indexed viewports are enabled; keep the two constants in sync.
+	static_assert(viewport_slots ==
+	              Libs::Graphics::ShaderRecompiler::Spirv::MeshViewportCountDefault,
+	              "mesh viewport clamp must match the indexed-viewport count");
 	std::array<vk::Viewport, viewport_slots> viewports {};
 	std::array<vk::Rect2D, viewport_slots>   scissors {};
 	const uint32_t viewport_count = indexed_viewports ? viewport_slots : 1;
