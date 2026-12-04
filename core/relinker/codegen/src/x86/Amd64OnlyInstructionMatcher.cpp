@@ -488,7 +488,9 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
         const auto opcode = instr.Data + instr.OpcodeOffset();
         if (std::find(instr.Data, opcode, X64OpcodeConstants::PrefixLock) != opcode)
             throw CodegenException(std::string(flush->Name) + " with a LOCK prefix");
-        return _inPlace(*flush, length, {});
+        auto match = _inPlace(*flush, length, {});
+        match.MovableNop = true;
+        return match;
     }
 
     if (instr.IsMovntss())
