@@ -220,6 +220,7 @@ struct ProgramResolution {
 	std::array<ShaderRecompiler::IR::ResourceSnapshot, MaxStages>       resources;
 	std::array<ShaderRecompiler::IR::ResourceSpecialization, MaxStages> specializations;
 	std::array<const ShaderRecompiler::IR::ResourcePlan*, MaxStages>    plans {};
+	std::array<std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan>, MaxStages> held_plans {};
 	GuestReadLog                                                        reads;
 	std::array<std::vector<DeferredHeapRequest>, MaxStages>             heap_requests;
 	uint32_t                                                            stages = 0;
@@ -229,6 +230,8 @@ struct ProgramResolution {
 	void Reset() {
 		reads.Clear();
 		for (auto& requests: heap_requests) requests.clear();
+		for (auto& plan: held_plans) plan.reset();
+		plans.fill(nullptr);
 		stages          = 0;
 		refreshed_words = false;
 	}
@@ -701,7 +704,8 @@ private:
 		const ShaderModule* GenericModule(uint32_t cursor) const;
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
 		std::unique_ptr<ExpandCache>                   expand_cache;
-		ShaderRecompiler::IR::ResourcePlan           resource_plan;
+		std::shared_ptr<ShaderRecompiler::IR::ResourcePlan> resource_plan =
+		    std::make_shared<ShaderRecompiler::IR::ResourcePlan>();
 		ShaderRecompiler::IR::ResourceSnapshot       resources;
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::deque<ShaderModule, MemoryTelemetry::PipelineAllocator<ShaderModule>>                     modules;
@@ -743,8 +747,8 @@ private:
 #endif
 
 		struct LinkedPlan {
-			std::vector<uint32_t>              function_code;
-			ShaderRecompiler::IR::ResourcePlan plan;
+			std::vector<uint32_t>                               function_code;
+			std::shared_ptr<ShaderRecompiler::IR::ResourcePlan> plan;
 		};
 		static constexpr size_t LinkedPlanCap = 32;
 		std::vector<uint32_t>   plan_code;
@@ -752,7 +756,7 @@ private:
 
 		[[nodiscard]] std::span<const uint32_t> FunctionCode() const;
 		void UseLinkedPlan(ShaderRecompiler::IR::ResourcePlan plan);
-		void KeepLinkedPlan(std::span<const uint32_t> code, ShaderRecompiler::IR::ResourcePlan plan);
+		void KeepLinkedPlan(std::span<const uint32_t> code, std::shared_ptr<ShaderRecompiler::IR::ResourcePlan> plan);
 		[[nodiscard]] bool RestoreLinkedPlan();
 		static void RefreshExpandedShaderSource(ShaderRecompiler::ShaderSource& source,
 		                                        std::unique_ptr<ExpandCache>& cache,

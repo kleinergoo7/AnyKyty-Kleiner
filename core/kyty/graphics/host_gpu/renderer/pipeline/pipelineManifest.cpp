@@ -1212,7 +1212,7 @@ const ShaderModule* PipelineCache::FindCompiledModule(
 #if defined(ANYPS5_KYTY)
 		const bool same = module.specialization == specialization ||
 		                  (!module.shared_variant && ShaderRecompiler::IR::SharesEmptyBuffers() &&
-		                   ShaderRecompiler::IR::SameModuleCode(entry->second.resource_plan, specialization,
+		                   ShaderRecompiler::IR::SameModuleCode(*entry->second.resource_plan, specialization,
 		                                                        module.specialization));
 #else
 		const bool same = module.specialization == specialization;
@@ -1814,7 +1814,7 @@ std::pair<uint32_t, uint32_t> PipelineCache::AddManifestRecords(PipelineManifest
 				    RuntimeStride(record.stage, key.hash) && !record.specialization.buffers.empty()) {
 					if (const auto entry = m_program_cache.find(key); entry != m_program_cache.end()) {
 						auto shape = record.specialization;
-						ShaderRecompiler::IR::ReadStridesAtRunTime(entry->second.resource_plan, shape);
+						ShaderRecompiler::IR::ReadStridesAtRunTime(*entry->second.resource_plan, shape);
 						hit = FindCompiledModule(key, shape, record.push_data_cursor, false, record.function_code);
 					}
 				}
@@ -4025,7 +4025,8 @@ void PipelineCache::PrepareSamplerCandidatePlan(uint32_t index, std::span<const 
 	    });
 	if (prepared && plan) {
 		LockPrograms();
-		m_program_cache.try_emplace(std::move(key), Program {.resource_plan = std::move(*plan)});
+		m_program_cache.try_emplace(std::move(key),
+		                            Program {.resource_plan = std::make_shared<ShaderRecompiler::IR::ResourcePlan>(std::move(*plan))});
 		UnlockPrograms();
 	} else if (!prepared && ShaderRecompiler::IR::TakeRuntimeSamplerStop()) {
 		LockPrograms();
@@ -4646,10 +4647,10 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		LockPrograms();
 		if (const auto entry = m_program_cache.find(key);
 		    entry != m_program_cache.end() &&
-		    ShaderRecompiler::IR::ResourceSpecializationFits(entry->second.resource_plan.info, specialization)) {
+		    ShaderRecompiler::IR::ResourceSpecializationFits(entry->second.resource_plan->info, specialization)) {
 			ShaderRecompiler::IR::ResourceSpecialization addressed;
 			shape = specialization;
-			normalize(entry->second.resource_plan, *shape, addressed);
+			normalize(*entry->second.resource_plan, *shape, addressed);
 			compiled = FindCompiledModule(key, addressed, record.push_data_cursor, false, record.function_code);
 			if (compiled == nullptr)
 				compiled = FindCompiledModule(key, *shape, record.push_data_cursor, false, record.function_code);
@@ -4776,13 +4777,15 @@ void PipelineCache::BuildManifestModule(uint32_t index, std::span<const uint32_t
 		                                   record.function_code);
 		const bool same_kind = linked ? program.call_source != nullptr && !program.call_source->expand_calls
 		                              : program.call_source == nullptr;
-		if (!created && linked && same_kind) program.KeepLinkedPlan(record.function_code, std::move(*plan));
+		if (!created && linked && same_kind)
+			program.KeepLinkedPlan(record.function_code,
+			                       std::make_shared<ShaderRecompiler::IR::ResourcePlan>(std::move(*plan)));
 		if (compiled != nullptr || program.skip_dispatch || !same_kind) {
 			DestroyModule(*module);
 			if (compiled == nullptr) refusal = same_kind ? "program_skipped" : "program_links_differently";
 		} else {
 			auto& added_module = program.modules.emplace_back(std::move(*module));
-			added_module.plan  = &program.resource_plan;
+			added_module.plan  = program.resource_plan.get();
 			compiled           = &added_module;
 			if (!linked) StoreModule(key, program, *compiled, spirv, plain_spirv);
 			added = true;
