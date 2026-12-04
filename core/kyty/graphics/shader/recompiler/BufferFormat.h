@@ -39,7 +39,11 @@ constexpr FormattedSource ResolveFormattedSource(const BufferFormatInfo& info, u
 	}
 	if (selector == 0u) return {};
 	if (selector == 1u) return {FormattedSourceKind::One, 0};
-	if (selector == 2u || selector == 3u) return {};
+	// 2 and 3 are reserved DstSel encodings, not "zero": accepting them would
+	// silently produce the wrong component for a malformed descriptor. Callers
+	// use Invalid to refuse specialization/compilation (see
+	// spirvEmitterMemory's "buffer descriptor has reserved dst_sel").
+	if (selector == 2u || selector == 3u) return {FormattedSourceKind::Invalid, 0};
 	return {FormattedSourceKind::Memory, (selector - 4u) % info.component_count};
 }
 

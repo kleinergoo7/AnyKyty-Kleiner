@@ -2450,7 +2450,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (m_draw_targets->depth.image_id) {
 		note_layer_view(m_draw_targets->depth.desc.view_info);
 	}
-	if (!have_layer_view || render_layers == std::numeric_limits<uint32_t>::max()) {
+	if (!have_layer_view) {
 		render_layers     = 1u;
 		layer_window_base = 0u;
 		layer_window_end  = 1u;
@@ -2930,6 +2930,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				if (probe_clamp) {
 					clamp_download = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Download)
 					                     .MapDownload(probe_bytes, 64);
+					// MapDownload may wrap the download ring and submit the current
+					// tick. Re-acquire the recording command buffer so the dispatch is
+					// recorded into the live handle rather than the submitted one.
+					vk_buffer = buffer.Handle();
 				}
 				m_context.NoteFirstGuestCommand(false);
 				vk_buffer.dispatch(mesh_groups, draw.instance_count, 1u);
