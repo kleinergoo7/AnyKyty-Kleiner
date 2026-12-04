@@ -930,6 +930,7 @@ void BoundedRendererShutdown() {
 	struct TempDirCleanup {
 		std::filesystem::path path;
 		~TempDirCleanup() {
+			Common::FrameProfile::Stop();
 			std::error_code error;
 			std::filesystem::remove_all(path, error);
 		}
@@ -942,6 +943,7 @@ void BoundedRendererShutdown() {
 	Module        waiting(gpu.graphics, SizedComputeShader(701), 0xa5c00f2u);
 	waiting.module.info.shader_hash = 0xa5c00f2u;
 	RenderContext renderer(gpu.graphics, {});
+	std::future<ComputeWait> cancelled_dispatch;
 	struct GateReset {
 		~GateReset() { SetGate(true); }
 	} gate_reset;
@@ -978,7 +980,7 @@ void BoundedRendererShutdown() {
 	Access::QueueComputeAhead(renderer.GetPipelineCache(), blocked.module);
 	Require(WaitComputeEntered(entered), "the async worker did not enter the driver for renderer shutdown");
 	const auto entered_foreground = ComputeEntered();
-	auto       cancelled_dispatch = WaitCompute(renderer.GetPipelineCache(), waiting, true);
+	cancelled_dispatch = WaitCompute(renderer.GetPipelineCache(), waiting, true);
 	Require(WaitComputeEntered(entered_foreground), "the foreground dispatch did not enter the driver for shutdown");
 	const auto start   = std::chrono::steady_clock::now();
 	const bool stopped = renderer.ShutdownGpu(true);
@@ -987,7 +989,9 @@ void BoundedRendererShutdown() {
 	Check(elapsed < 4s, "ShutdownGpu(true) exceeded the 2 s budget while blocked in compile");
 	Check(!renderer.GetGpu().IsStopping(), "ShutdownGpu(true) stopped the GPU after deferring on compile workers");
 	const bool dispatch_woken = cancelled_dispatch.wait_for(5s) == std::future_status::ready;
-	Check(dispatch_woken && cancelled_dispatch.get().pipeline == nullptr,
+	if (!dispatch_woken) SetGate(true);
+	const auto dispatch = cancelled_dispatch.get();
+	Check(dispatch_woken && dispatch.pipeline == nullptr,
 	      "deferred ShutdownGpu(true) did not cancel the waiting foreground dispatch");
 	Check(g_shutdown_sink_calls.load(std::memory_order_acquire) == 0,
 	      "deferred ShutdownGpu(true) recorded a compile-cancelled failure into the failure sink");
