@@ -4830,6 +4830,21 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
+	auto&       cache         = m_context.GetBufferCache();
+	auto&       queries       = m_context.GetOcclusionQueries();
+	const auto  cur_tick      = m_context.GetCommandScheduler().CurrentTick();
+	const auto  cur_mapping   = m_context.MappingEpoch();
+	const auto  cur_backing   = LibKernel::Memory::BackingEpoch();
+	const auto  stream_handle = cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
+	if (!m_draw_buffer_views_on &&
+	    (cur_tick != m_compute_buffer_view_tick || cur_mapping != m_compute_buffer_view_mapping ||
+	     cur_backing != m_compute_buffer_view_backing)) {
+		m_compute_buffer_views        = {};
+		m_compute_buffer_view_way     = {};
+		m_compute_buffer_view_tick    = cur_tick;
+		m_compute_buffer_view_mapping = cur_mapping;
+		m_compute_buffer_view_backing = cur_backing;
+	}
 	for (size_t i = 0; i < program.info.buffers.size(); ++i) {
 		const auto& resource = program.info.buffers[i];
 		const auto index = resource.descriptor_index;
@@ -4865,23 +4880,77 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 			prepared.buffers[index] = shared->view;
 			buffer_offset           = shared->offset;
 		} else {
-			bool use_proven_writes = !resource.proven_writes.empty();
-			if (use_proven_writes && (resource.packed_stride & ShaderRecompiler::IR::RuntimeBufferAddressing) != 0u) {
-				const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
-				use_proven_writes = !descriptor.AddTid() &&
-				                    (descriptor.Stride() == 0u || !descriptor.SwizzleEnabled()) &&
-				                    descriptor.OutOfBounds() != 0u;
-			}
 			std::optional<GuestRange> reach;
 			if (dispatch != nullptr) {
 				reach = BufferReachRange(program, i, snapshot, source, *dispatch);
 				if (reach && source.size >= BufferReachNotice) NoteBufferReach(program, i, source, *reach);
 			}
-			prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
-			                                             use_proven_writes, reach);
-			if (share && !reach && m_draw_buffer_view_count < m_draw_buffer_views.size()) {
-				m_draw_buffer_views[m_draw_buffer_view_count++] = {source.address, source.size, flags, buffer_offset,
-				                                                   prepared.buffers[index]};
+			const bool use_compute_cache = !m_draw_buffer_views_on && !resource.written &&
+			                               resource.proven_writes.empty() && source.address != 0 && source.size != 0 &&
+			                               !queries.MayPrepareRead(source.address, source.size);
+			ComputeBufferView* compute_hit = nullptr;
+			size_t             compute_set = 0;
+			uint64_t           lookup_addr = source.address;
+			uint64_t           lookup_size = source.size;
+			uint64_t           cpu_epoch   = 0;
+			uint64_t           gpu_epoch   = 0;
+			if (use_compute_cache) {
+				const uint64_t reach_addr = reach ? reach->address : 0u;
+				const uint64_t reach_size = reach ? reach->size : 0u;
+				if (reach) {
+					lookup_addr = reach_addr;
+					lookup_size = reach_size;
+				}
+				cache.MaterializeWaitLabels(lookup_addr, lookup_size);
+				cpu_epoch = cache.CpuDirtyEpoch(lookup_addr, lookup_size);
+				gpu_epoch = cache.GpuWriteGeneration();
+				const uint64_t hash =
+				    (source.address >> 4) ^ (source.size >> 4) ^ (reach_addr >> 4) ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull);
+				compute_set = static_cast<size_t>((hash ^ (hash >> 16)) & (ComputeBufferViewSets - 1));
+				for (auto& entry: m_compute_buffer_views[compute_set]) {
+					if (entry.address == source.address && entry.size == source.size &&
+					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
+					    entry.flags == flags && entry.cpu_epoch == cpu_epoch &&
+					    (entry.gpu_epoch == gpu_epoch ||
+					     cache.GpuUnwrittenSince(entry.gpu_epoch, lookup_addr, lookup_size))) {
+						entry.gpu_epoch = gpu_epoch;
+						compute_hit     = &entry;
+						break;
+					}
+				}
+			}
+			if (compute_hit != nullptr) {
+				prepared.buffers[index] = compute_hit->view;
+				buffer_offset           = compute_hit->offset;
+			} else {
+				bool use_proven_writes = !resource.proven_writes.empty();
+				if (use_proven_writes && (resource.packed_stride & ShaderRecompiler::IR::RuntimeBufferAddressing) != 0u) {
+					const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]);
+					use_proven_writes = !descriptor.AddTid() &&
+					                    (descriptor.Stride() == 0u || !descriptor.SwizzleEnabled()) &&
+					                    descriptor.OutOfBounds() != 0u;
+				}
+				prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
+				                                             use_proven_writes, reach);
+				if (use_compute_cache && prepared.buffers[index].buffer != stream_handle) {
+					const uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
+					m_compute_buffer_view_way[compute_set] = static_cast<uint8_t>(way ^ 1u);
+					m_compute_buffer_views[compute_set][way] = {
+					    .address       = source.address,
+					    .size          = source.size,
+					    .reach_address = reach ? reach->address : 0u,
+					    .reach_size    = reach ? reach->size : 0u,
+					    .gpu_epoch     = gpu_epoch,
+					    .cpu_epoch     = cpu_epoch,
+					    .flags         = flags,
+					    .offset        = buffer_offset,
+					    .view          = prepared.buffers[index],
+					};
+				}
+				if (share && !reach && m_draw_buffer_view_count < m_draw_buffer_views.size()) {
+					m_draw_buffer_views[m_draw_buffer_view_count++] = {source.address, source.size, flags, buffer_offset,
+					                                                   prepared.buffers[index]};
+				}
 			}
 		}
 		pack_memory_offset(index, buffer_offset);

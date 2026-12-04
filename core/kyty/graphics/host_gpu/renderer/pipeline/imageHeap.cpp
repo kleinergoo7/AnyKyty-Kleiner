@@ -2308,7 +2308,7 @@ ImageHeap::Discovery ImageHeap::RecordDiscovery(uint32_t index, const TextureCac
 }
 
 bool ImageHeap::RangeUnchanged(Discovery& last, RangeEpochCache* epoch_cache) {
-	if (!last.sole_image) return false;
+	if (!last.sole_image || last.image_epoch == 0) return false;
 	auto& textures = m_context.GetTextureCache();
 	const auto images = textures.ImageSetEpoch();
 	if (images != last.image_epoch) {
@@ -2495,11 +2495,13 @@ uint64_t ImageHeap::CpuEpochOf(const Discovery& last) {
 
 ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 	DccStamp stamp;
-	if (!entry.last.sole_image || m_verify_discovery) return stamp;
+	const auto&  element      = m_elements[entry.last.index];
+	const auto   target_image = entry.last.sole_image;
+	if (m_verify_discovery || !target_image || target_image != element.image || element.evicting) return stamp;
 	auto&       textures = m_context.GetTextureCache();
-	const auto* image    = textures.m_slot_images.try_get(entry.last.sole_image);
-	if (image == nullptr || image->serial != m_elements[entry.last.index].serial) return stamp;
-	stamp.image     = entry.last.sole_image;
+	const auto* image    = textures.m_slot_images.try_get(target_image);
+	if (image == nullptr || image->serial != element.serial) return stamp;
+	stamp.image     = target_image;
 	stamp.content   = image->ContentVersion();
 	stamp.uploads   = image->uploads;
 	stamp.gpu       = m_context.GetBufferCache().GpuWriteGeneration();
@@ -2516,11 +2518,15 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 
 bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	auto& stamp = entry.stamp;
-	if (!stamp.valid || stamp.frame != m_frame || stamp.image != entry.last.sole_image || m_verify_discovery) return false;
+	const auto& element = m_elements[entry.last.index];
+	if (!stamp.valid || stamp.frame != m_frame || stamp.image != entry.last.sole_image ||
+	    stamp.image != element.image || element.evicting || m_verify_discovery) {
+		return false;
+	}
 	auto& textures = m_context.GetTextureCache();
 	if (stamp.hot_pages != textures.HasHotPages() || stamp.hot != textures.HotPromotionCount()) return false;
 	const auto* image = textures.m_slot_images.try_get(stamp.image);
-	if (image == nullptr || image->serial != m_elements[entry.last.index].serial ||
+	if (image == nullptr || image->serial != element.serial ||
 	    image->ContentVersion() != stamp.content || image->uploads != stamp.uploads) {
 		return false;
 	}
@@ -2927,12 +2933,16 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		bool       watched           = false;
 		bool       resolved          = false;
 		if (retry(entry.last, &entry, &settled, &epoch_cache, &watched, &resolved)) return true;
-		entry.stamp = stamp;
 		if (resolved) {
-			const auto post = StampDcc(entry);
-			if (post.valid && post.frame == m_frame && post.hot_pages == stamp.hot_pages &&
-			    post.hot == stamp.hot && post.clears == pre_clear_epoch && entry.last.data == pre_data &&
-			    entry.last.metadata == pre_metadata && (pre_cpu == 0 || post.cpu == pre_cpu)) {
+			auto post   = StampDcc(entry);
+			entry.stamp = {};
+			if (stamp.valid && post.valid && post.frame == m_frame && post.image == stamp.image &&
+			    post.hot_pages == stamp.hot_pages && post.hot == stamp.hot && post.cpu == pre_cpu &&
+			    entry.last.data == pre_data && entry.last.metadata == pre_metadata &&
+			    textures.ImageSetEpoch() == pre_image_epoch) {
+				post.clears = pre_clear_epoch;
+				post.metas  = pre_meta_epoch;
+				post.gpu    = pre_gpu_epoch;
 				entry.stamp = post;
 			}
 			if (!m_verify_discovery) {
@@ -2954,6 +2964,8 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 					watched = post_watched;
 				}
 			}
+		} else {
+			entry.stamp = stamp;
 		}
 		if (settled && !m_verify_discovery) {
 			const auto image_epoch   = textures.ImageSetEpoch();
