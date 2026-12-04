@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
+#include "fmt/format.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/pipelineInputAudit.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCacheFile.h"
@@ -317,7 +319,20 @@ void OpenRendererPipelineCache(vk::Device device, const vk::PhysicalDeviceProper
 	for (const auto byte: properties.pipelineCacheUUID) signature += fmt::format("{:02x}", byte);
 	DriverCacheFile::Payload initial;
 	std::error_code error;
-	if (std::filesystem::is_regular_file(path, error)) (void)DriverCacheFile::Read(path, signature, initial);
+	if (std::filesystem::is_regular_file(path, error)) {
+		// A stale/grown renderer cache must not be loaded unbounded. The epic cache
+		// is a transient optimization; skip it rather than spike host memory.
+		constexpr uint64_t MaxRendererCachePayload = uint64_t {512} << 20u;
+		const auto         file_size = std::filesystem::file_size(path, error);
+		if (!error && DriverCacheFile::PayloadSize(file_size, signature) > MaxRendererCachePayload) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Vulkan renderer pipeline cache: skipping oversized {} ({:.1f} MiB payload)\n",
+			    path.string(),
+			    static_cast<double>(DriverCacheFile::PayloadSize(file_size, signature)) / 1048576.0));
+		} else {
+			(void)DriverCacheFile::Read(path, signature, initial);
+		}
+	}
 	vk::PipelineCacheCreateInfo info {.initialDataSize = initial.size, .pInitialData = initial.data.get()};
 	vk::PipelineCache cache;
 	if (Create(device, info, cache) != vk::Result::eSuccess && initial.size != 0) {

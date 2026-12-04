@@ -91,7 +91,7 @@ constexpr auto SlowCreationSaveInterval = std::chrono::seconds {20};
 constexpr auto DriverCacheTimerPeriod   = std::chrono::milliseconds {250};
 constexpr auto WaitEasePeriod           = std::chrono::seconds {1};
 constexpr uint64_t Mib                     = 1024ull * 1024ull;
-constexpr uint64_t DefaultCacheBudget      = 2048ull * Mib;
+constexpr uint64_t DefaultCacheBudget      = 1024ull * Mib;
 // vkGetPipelineCacheData reports a single payload's size as uint32_t; the
 // chunked file writer below can still stream such a payload across many calls.
 constexpr uint64_t DriverCachePayloadLimit = 0xffff'ffffull;
