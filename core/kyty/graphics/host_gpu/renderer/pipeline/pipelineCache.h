@@ -558,6 +558,7 @@ public:
 	void StopCompileWorkers();
 	void StopManifestAdmission();
 	void CancelCompileWaits();
+	void CancelCompileWaitsForShutdown();
 	void CancelCompileWaitsOn(std::stop_token stop);
 	[[nodiscard]] bool WaitForManifestCompletion(std::chrono::milliseconds timeout) const;
 
