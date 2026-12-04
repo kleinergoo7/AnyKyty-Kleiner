@@ -189,6 +189,239 @@ void CheckPinnedWindowsSurviveDropping() {
 	Check(table.Offset(10 * Window) == UINT64_MAX, "the refused range has no slot");
 }
 
+void CheckPlanResidentReclaim() {
+	constexpr uint64_t Slots = 8, Guests = 16;
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill a slot with an unpinned window");
+	// A resident window is still requested by the GPU and therefore not droppable by the old path.
+	const auto resident = [](uint32_t) { return false; };
+	std::vector<uint32_t> dropped;
+	Check(!table.Map(10 * Window, 3 * Window, true, nullptr, &dropped, resident),
+	      "resident unpinned windows are not dropped without reclamation");
+	Check(dropped.empty() && table.Counts().used == Slots, "the refused range changes nothing");
+	std::vector<uint32_t> victims;
+	Check(table.PlanReclaim(10 * Window, 3 * Window, &victims), "a full table plans reclamation of resident windows");
+	Check(victims.size() == 3, "the plan names exactly the windows of the target run");
+	for (const auto window: victims) Check(table.Offset(window * Window) != UINT64_MAX, "planning does not remove a window before its unbind");
+	for (const auto window: victims) table.Free(window * Window);
+	Check(table.Map(10 * Window, 3 * Window, true, nullptr, &dropped, resident), "the reclaimed run admits the range");
+	Check(table.Offset(12 * Window) == table.Offset(10 * Window) + 2 * Window, "the admitted range is contiguous");
+	Check(table.Pinned(10 * Window) && table.Pinned(12 * Window), "the admitted range is pinned");
+}
+
+void CheckPlanFenceOrdering() {
+	constexpr uint64_t Slots = 4, Guests = 8;
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill four resident slots");
+	std::vector<uint32_t> victims;
+	Check(table.PlanReclaim(6 * Window, 2 * Window, &victims) && victims.size() == 2, "plan two victims for a two-window range");
+	// The plan runs while the old sparse binds are still live: the range must stay refused and no slot may move.
+	Check(!table.Map(6 * Window, 2 * Window, true), "the range is refused while the victims' unbind is unfinished");
+	Check(table.Counts().used == Slots && table.Offset(6 * Window) == UINT64_MAX, "no slot is reused before the fence");
+	table.Free(victims[0] * Window);
+	Check(!table.Map(6 * Window, 2 * Window, true), "one completed unbind is not enough for two windows");
+	table.Free(victims[1] * Window);
+	Check(table.Map(6 * Window, 2 * Window, true), "the range is admitted only after both slots are free");
+	Check(table.Offset(7 * Window) == table.Offset(6 * Window) + Window, "the range is contiguous after the fence");
+}
+
+void CheckTimelinePinLifetime() {
+	MirrorWindowTable table(8 * Window, 4 * Window);
+	Check(table.Map(2 * Window, 2 * Window, true, nullptr, nullptr, {}, 5), "pin a range for submission 5");
+	Check(!table.Pinned(2 * Window) && table.PinTick(2 * Window) == 5,
+	      "a pin for the still-recording tick 5 is pending, not protection");
+	table.ReleasePendingPins(5);
+	Check(table.Pinned(2 * Window) && table.Pinned(3 * Window) && table.PinTick(2 * Window) == 5,
+	      "submitting tick 5 activates its pin");
+	table.RetirePins(4);
+	Check(table.Pinned(2 * Window) && table.PinTick(2 * Window) == 5, "an unfinished submission keeps its pin");
+	table.RetirePins(5);
+	Check(!table.Pinned(2 * Window) && !table.Pinned(3 * Window), "retiring submission 5 unpins the range");
+	table.PinUntil(2 * Window, 2 * Window, 9);
+	Check(!table.Pinned(2 * Window), "a later unsubmitted pin stays pending and movable");
+	table.ReleasePendingPins(8);
+	Check(!table.Pinned(2 * Window) && table.PinTick(2 * Window) == 9,
+	      "submitted tick 8 does not activate a pin for tick 9");
+	table.ReleasePendingPins(9);
+	Check(table.Pinned(2 * Window) && table.Pinned(3 * Window) && table.PinTick(2 * Window) == 9,
+	      "submitting tick 9 activates the extended pin");
+	table.RetirePins(8);
+	Check(table.Pinned(2 * Window), "the earlier retirement does not clear the tick 9 pin");
+	table.RetirePins(9);
+	Check(!table.Pinned(2 * Window) && !table.Pinned(3 * Window), "the latest submission retires the pin");
+
+	MirrorWindowTable overlap(8 * Window, 4 * Window);
+	Check(overlap.Map(2 * Window, 2 * Window, true, nullptr, nullptr, {}, 5), "pin a window for submission 5");
+	overlap.ReleasePendingPins(5);
+	overlap.PinUntil(2 * Window, 2 * Window, 9);
+	Check(overlap.Pinned(2 * Window), "a later pending pin does not clear the in-flight tick 5 protection");
+	overlap.ReleasePendingPins(8);
+	Check(overlap.Pinned(2 * Window), "tick 9 is still pending, tick 5 still protects the window");
+	overlap.RetirePins(5);
+	Check(!overlap.Pinned(2 * Window), "retiring tick 5 leaves only the movable pending tick 9 pin");
+	overlap.ReleasePendingPins(9);
+	Check(overlap.Pinned(2 * Window), "submitting tick 9 restores protection until it retires");
+	overlap.RetirePins(9);
+	Check(!overlap.Pinned(2 * Window), "tick 9 retirement finishes the overlap sequence");
+}
+
+void CheckPlanPinnedProtection() {
+	constexpr uint64_t Slots = 6, Guests = 16;
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < 4; ++guest) Check(table.Map(guest * Window, 1, true), "fill a pinned slot");
+	for (uint64_t guest = 4; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill an unpinned slot");
+	std::vector<uint32_t> victims;
+	Check(!table.PlanReclaim(10 * Window, 6 * Window, &victims), "no run can reclaim a pinned window");
+	Check(victims.empty(), "a refused plan names no victim");
+	Check(table.PlanReclaim(10 * Window, 2 * Window, &victims) && victims.size() == 2, "a run of unpinned slots is still reclaimable");
+	for (uint64_t guest = 0; guest < 4; ++guest) Check(table.Offset(guest * Window) != UINT64_MAX && table.Pinned(guest * Window),
+	                                                    "pinned windows keep their slots through planning");
+}
+
+void CheckFragmentedReclaim() {
+	constexpr uint64_t Slots = 64, Guests = 128;
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill the fragmented table");
+	for (uint64_t slot = 0; slot < Slots; slot += 3) table.Free(slot * Window);
+	std::vector<uint32_t> victims;
+	Check(table.PlanReclaim(100 * Window, 12 * Window, &victims), "a fragmented table plans a twelve-window run");
+	Check(!victims.empty() && victims.size() <= 12, "the plan reclaims the resident windows inside one run");
+	for (const auto window: victims) table.Free(window * Window);
+	Check(table.Map(100 * Window, 12 * Window, true), "the fragmented table admits the twelve-window range");
+	Check(table.Offset(111 * Window) == table.Offset(100 * Window) + 11 * Window, "the whole twelve-window span is contiguous");
+
+	MirrorWindowTable pinned(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(pinned.Map(guest * Window, 1, guest % 6 == 0), "scatter pinned windows every six slots");
+	victims.clear();
+	Check(!pinned.PlanReclaim(100 * Window, 12 * Window, &victims), "pinned windows every six slots block every twelve-window run");
+}
+
+void CheckPrtReservation() {
+	constexpr uint64_t Reservation = uint64_t{288} << 30;
+	constexpr uint64_t Capacity = uint64_t{40} << 30;
+	constexpr uint64_t Slots = Capacity / Window;
+	constexpr uint64_t Segment = uint64_t{2} << 30;
+	MirrorWindowTable table(Reservation, Capacity);
+	Check(table.Counts().slots == Slots, "the mirror has 40 GiB of slots");
+	Check(!table.Map(0, Reservation), "a 288 GiB reservation cannot be mapped as one range");
+	Check(table.Counts().used == 0, "the refused reservation consumes no slots");
+	Check(table.Map(0, Segment, true), "one active 2 GiB segment maps");
+	Check(table.Counts().used == Segment / Window && table.Counts().used < Slots, "the segment does not consume the whole table");
+	const auto far = Reservation - 12 * Window;
+	Check(table.Map(far, 12 * Window, true), "a twelve-window range near the end of the reservation maps");
+	Check(table.Offset(far + 11 * Window) == table.Offset(far) + 11 * Window, "the far range is contiguous");
+}
+
+void CheckScatteredPinnedRangeReclaim() {
+	// Reproduces the live refusal: 2011/2560 slots used, exactly 19 pinned windows that are the
+	// requested range itself, 1992 unpinned residents and 549 fragmented free slots.
+	constexpr uint64_t Slots = 2560, Guests = 4096;
+	constexpr uint64_t RangeFirst = 3000, RangeCount = 19;
+	constexpr uint64_t HomeFirst = RangeFirst % Slots;
+	constexpr uint64_t Freed = 568;
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill the live-size mirror");
+	uint64_t freed = 0;
+	for (uint64_t slot = 0; slot < Slots && freed < Freed; ++slot) {
+		// Keep the range's home slots occupied so each pinned window is placed in a different free hole.
+		if (slot >= HomeFirst && slot < HomeFirst + RangeCount) continue;
+		if (slot % 4 != 0) continue;
+		table.Free(slot * Window);
+		++freed;
+	}
+	Check(freed == Freed, "fragment 568 slots of the 2560-slot table");
+	for (uint64_t n = 0; n < RangeCount; ++n) {
+		Check(table.Map((RangeFirst + n) * Window, Window, true, nullptr, nullptr, {}, 7),
+		      "pin one window of the requested range in a hole for submission 7");
+	}
+	const auto before = table.Counts();
+	Check(before.slots == Slots && before.used == 2011 && before.pinned == 0 &&
+	          before.slots - before.used == 549,
+	      "the live occupancy is reproduced with the pins still pending");
+	std::vector<uint32_t> victims;
+	Check(table.PinTick(RangeFirst * Window) == 7, "the scattered range is pinned for the unsubmitted tick 7");
+	Check(table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
+	      "a scattered range pinned only for the current tick can be repacked");
+	table.ReleasePendingPins(7);
+	Check(table.Counts().pinned == RangeCount &&
+	          !table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
+	      "once tick 7 is submitted its pins block the repack");
+	table.RetirePins(7);
+	Check(table.Counts().pinned == 0, "retiring tick 7 unpins the scattered range");
+	Check(table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
+	      "the retired scattered range now has a reclaim plan");
+	for (const auto window: victims) table.Free(window * Window);
+	Check(table.Map(RangeFirst * Window, RangeCount * Window, true, nullptr, nullptr, {}, 8),
+	      "the repacked range is admitted for the next submission");
+	table.ReleasePendingPins(8);
+	Check(table.Offset((RangeFirst + RangeCount - 1) * Window) ==
+	          table.Offset(RangeFirst * Window) + (RangeCount - 1) * Window,
+	      "the full nineteen-window span is contiguous");
+	Check(table.Pinned(RangeFirst * Window) && table.Pinned((RangeFirst + RangeCount - 1) * Window),
+	      "the repacked range is pinned again");
+}
+
+void CheckSharedBoundaryStability() {
+	// Two non-overlapping guest ranges that share one 16 MiB window at their boundary:
+	//   A = windows 4112..4122 (0x1010000000..), B = windows 4105..4112 (..0x1010000000).
+	// This is the live run-modern shape: the shared window was dragged between slot 0x769 and
+	// 0x7da on every alternating request. Placement must keep the shared pinned window put.
+	constexpr uint64_t Slots = 2560, Guests = 8192;
+	constexpr uint64_t Shared = 4112;
+	constexpr uint64_t AFirst = 4112, ACount = 11;
+	constexpr uint64_t BFirst = 4105, BCount = 8;
+	struct Placement {
+		uint64_t guest;
+		uint64_t slot;
+		bool     pin;
+	};
+	const std::array placements {
+	    Placement {4119, 0x617, false}, Placement {4120, 0x618, false}, Placement {4121, 0x619, false},
+	    Placement {4122, 0x61a, false}, Placement {4105, 0x762, false}, Placement {4106, 0x763, false},
+	    Placement {4107, 0x764, false}, Placement {4108, 0x765, false}, Placement {4109, 0x766, false},
+	    Placement {4110, 0x767, false}, Placement {4111, 0x768, false}, Placement {4112, 0x769, true},
+	    Placement {4113, 0x76a, false}, Placement {4114, 0x76b, false}, Placement {4115, 0x76c, false},
+	    Placement {4116, 0x76d, false}, Placement {4117, 0x76e, false}, Placement {4118, 0x76f, false}};
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill the shared-boundary table");
+	for (const auto& placement: placements) table.Free(placement.slot * Window);
+	for (const auto& placement: placements) {
+		Check(table.Map(placement.guest * Window, Window, placement.pin, nullptr, nullptr, {}, placement.pin ? 1 : 0),
+		      "place a range window in its live slot");
+	}
+	table.ReleasePendingPins(1);
+	Check(table.Pinned(Shared * Window), "the shared boundary window is pinned");
+	unsigned reclaims = 0;
+	const auto admit = [&](uint64_t first, uint64_t count, uint64_t tick) {
+		table.ReleasePendingPins(tick - 1);
+		if (table.Map(first * Window, count * Window, true, nullptr, nullptr, {}, tick)) return true;
+		for (unsigned iteration = 0; iteration < 8; ++iteration) {
+			std::vector<uint32_t> victims;
+			if (!table.PlanReclaim(first * Window, count * Window, &victims)) return false;
+			++reclaims;
+			for (const auto window: victims) table.Free(window * Window);
+			if (table.Map(first * Window, count * Window, true, nullptr, nullptr, {}, tick)) return true;
+		}
+		return false;
+	};
+	Check(admit(AFirst, ACount, 1), "the split range A is admitted");
+	Check(admit(BFirst, BCount, 2), "the shared-boundary range B is admitted");
+	const auto warmup = reclaims;
+	Check(warmup <= 2, "the warm-up needs at most one repack per range");
+	uint64_t tick = 3;
+	for (unsigned iteration = 0; iteration < 200; ++iteration) {
+		Check(admit(AFirst, ACount, tick++), "A stays admissible across submissions");
+		Check(admit(BFirst, BCount, tick++), "B stays admissible across submissions");
+	}
+	Check(reclaims == warmup, "alternating A and B never repacks the shared window again");
+	Check(table.Offset((AFirst + ACount - 1) * Window) == table.Offset(AFirst * Window) + (ACount - 1) * Window,
+	      "A stays contiguous across repeated requests");
+	Check(table.Offset((BFirst + BCount - 1) * Window) == table.Offset(BFirst * Window) + (BCount - 1) * Window,
+	      "B stays contiguous across repeated requests");
+	Check(table.Offset(AFirst * Window) == table.Offset((BFirst + BCount - 1) * Window),
+	      "A and B share the same boundary window at a stable slot");
+}
+
 void CheckPinAndUnpin() {
 	MirrorWindowTable table(8 * Window, 3 * Window);
 	Check(table.Map(3 * Window, 1, true) && table.Pinned(3 * Window), "a mapped window can be pinned");
@@ -383,6 +616,14 @@ int main(int argc, char** argv) {
 	CheckFullTableDrop();
 	CheckDroppableSelection();
 	CheckPinnedWindowsSurviveDropping();
+	CheckPlanResidentReclaim();
+	CheckPlanFenceOrdering();
+	CheckTimelinePinLifetime();
+	CheckPlanPinnedProtection();
+	CheckFragmentedReclaim();
+	CheckScatteredPinnedRangeReclaim();
+	CheckSharedBoundaryStability();
+	CheckPrtReservation();
 	CheckPinAndUnpin();
 	CheckSequences();
 	if (!table_only) CheckKernelAdmission();

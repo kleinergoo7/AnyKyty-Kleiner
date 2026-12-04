@@ -760,6 +760,14 @@ void GuestMirror::FreeWindow(uint64_t address) {
 	if (m_windows && address >= m_base) m_windows->Free(address - m_base);
 }
 
+void GuestMirror::RetirePins(uint64_t completed_tick) noexcept {
+	if (m_windows) m_windows->RetirePins(completed_tick);
+}
+
+void GuestMirror::ReleasePendingPins(uint64_t submitted_tick) noexcept {
+	if (m_windows) m_windows->ReleasePendingPins(submitted_tick);
+}
+
 bool GuestMirror::WindowBound(uint32_t window) const noexcept {
 	if (!m_windows || m_bound == nullptr) return false;
 	const uint64_t begin = uint64_t {window} << WindowBits;
@@ -781,7 +789,38 @@ bool GuestMirror::WindowInFlight(uint32_t window) const noexcept {
 	       m_unbind_pending[window].load(std::memory_order_acquire) != 0;
 }
 
-bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
+uint32_t GuestMirror::NoteReclaimAttempt(uint64_t address, uint64_t size) noexcept {
+	// Key on the whole 16 MiB windows touched, not the exact byte range: callers ask for slightly different
+	// aligned sizes of the same two guest ranges (for example 0x6a1c000 and 0x6a20000), and those must share
+	// the same no-progress budget or the thrash would evade the limit.
+	const auto first_window = (address - m_base) >> WindowBits;
+	const auto last_window = (address - m_base + size - 1) >> WindowBits;
+	const auto key_address = m_base + (first_window << WindowBits);
+	const auto key_size = (last_window - first_window + 1) << WindowBits;
+	const auto now = Now();
+	std::lock_guard lock(m_reclaim_mutex);
+	ReclaimAttempt* record = nullptr;
+	for (auto& attempt: m_reclaim_attempts) {
+		if (attempt.address == key_address && attempt.size == key_size) {
+			record = &attempt;
+			break;
+		}
+	}
+	if (record == nullptr) {
+		record = &m_reclaim_attempts[m_reclaim_next++ % m_reclaim_attempts.size()];
+		*record = {.address = key_address, .size = key_size, .first_ns = now, .last_ns = now, .attempts = 1};
+		return 1;
+	}
+	if (now - record->last_ns > ReclaimWindowNs) {
+		*record = {.address = key_address, .size = key_size, .first_ns = now, .last_ns = now, .attempts = 1};
+		return 1;
+	}
+	if (record->attempts >= MaxReclaimsPerRange) return 0;
+	record->last_ns = now;
+	return ++record->attempts;
+}
+
+bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Reclaimer& reclaimer, uint64_t pin_tick) {
 	if (!Holds(address, size)) return false;
 	if (!m_windows) return true;
 	constexpr auto bits  = MirrorWindowTable::WindowBits;
@@ -796,13 +835,14 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 	}
 	const auto first = (address - m_base) >> bits;
 	const auto last  = (address - m_base + size - 1) >> bits;
-	std::vector<MirrorWindowTable::Move> moves;
-	std::vector<uint32_t>                dropped;
 	// A window may be dropped only when none of its mirror blocks are requested and no sparse unbind of them is
 	// still in flight: then no shader-visible residency word refers to its slot, and the next GPU access re-admits
 	// and re-binds it.
 	const auto droppable = [this](uint32_t window) { return !WindowBound(window) && !WindowInFlight(window); };
-	if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable)) {
+	// A window whose submission pin retired is movable, but if it still owns blocks Map may only change its slot
+	// translation. PlanReclaim returns such requested windows so the reclaimer can unbind them first.
+	const auto resident = [this](uint32_t window) { return WindowBound(window) || WindowInFlight(window); };
+	const auto apply = [&](std::vector<MirrorWindowTable::Move>& moves, std::vector<uint32_t>& dropped) {
 		for (const auto& move: moves) {
 			::Log::WriteToConsoleAndLog(fmt::format(
 			    "[kyty-mirror] guest range {:#x}+{:#x}: window {:#x} (no GPU use yet) moved from slot {:#x} to slot {:#x} {}\n", address,
@@ -816,10 +856,72 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 			const auto begin = m_base + (uint64_t {window} << bits);
 			Disown(begin, std::min(begin + WindowSize, m_base + m_guest_span));
 			::Log::WriteToConsoleAndLog(fmt::format(
-			    "[kyty-mirror] guest range {:#x}+{:#x}: dropped window {:#x} from its former slot (no resident blocks) to admit the range\n",
+			    "[kyty-mirror] guest range {:#x}+{:#x}: dropped window {:#x} from its former slot to admit the range\n",
 			    address, size, begin));
 		}
+	};
+	std::vector<MirrorWindowTable::Move> moves;
+	std::vector<uint32_t>                dropped;
+	if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable, pin_tick)) {
+		apply(moves, dropped);
 		return true;
+	}
+	// Normal placement can fail when the only place for the range is occupied by resident, unpinned windows.
+	// Plan which of them to vacate, ask the owner of the residency metadata to unbind/download them, wait until
+	// every queued sparse unbind has passed its fence, and only then retry admission. Each attempt frees at least
+	// one planned window, so this terminates even when concurrent requests pin some of the plan.
+	if (reclaimer) {
+		constexpr unsigned MaxReclaimIterations = 8;
+		std::vector<uint32_t> previous;
+		bool counted = false;
+		uint32_t attempt_no = 0;
+		for (unsigned iteration = 0; iteration < MaxReclaimIterations; ++iteration) {
+			std::vector<uint32_t> reclaim;
+			if (!m_windows->PlanReclaim(address - m_base, size, &reclaim, resident)) break;
+			if (reclaim == previous) {
+				::Log::WriteToConsoleAndLog(fmt::format(
+				    "[kyty-mirror] guest range {:#x}+{:#x}: reclamation made no progress on the same {} window(s); "
+				    "refusing the range instead of looping\n",
+				    address, size, reclaim.size()));
+				break;
+			}
+			previous = reclaim;
+			// Count one attempt per admission, not per internal retry. A range that needs the same repack over and
+			// over is a livelock (two ranges dragging a shared pinned window), not a transient admission.
+			if (!counted) {
+				attempt_no = NoteReclaimAttempt(address, size);
+				if (attempt_no == 0) {
+					::Log::WriteToConsoleAndLog(fmt::format(
+					    "[kyty-mirror] guest range {:#x}+{:#x}: already repacked {} times within {} s; refusing the "
+					    "range instead of thrashing the mirror and exhausting memory\n",
+					    address, size, MaxReclaimsPerRange,
+					    static_cast<double>(ReclaimWindowNs) / 1e9));
+					break;
+				}
+				counted = true;
+			}
+			std::vector<uint64_t> windows;
+			windows.reserve(reclaim.size());
+			size_t repacked = 0;
+			for (const auto window: reclaim) {
+				windows.push_back(m_base + (uint64_t {window} << bits));
+				if (window >= first && window <= last && m_windows->Pinned(uint64_t {window} << bits)) ++repacked;
+			}
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] guest range {:#x}+{:#x}: reclaiming {} resident window(s), {} of them pinned windows of "
+			    "the range (attempt {}), to admit the range\n",
+			    address, size, windows.size(), repacked, attempt_no));
+			if (!reclaimer(windows)) break;
+			// The callback unbinds the blocks, but the binder owns the actual vkQueueBindSparse/fence pair.
+			// Do not let the table reuse a slot while one of its unbinds is still in flight.
+			WaitIdle();
+			moves.clear();
+			dropped.clear();
+			if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable, pin_tick)) {
+				apply(moves, dropped);
+				return true;
+			}
+		}
 	}
 	const auto use = [&](uint64_t window) {
 		return m_windows->Pinned(window << bits) ? "GPU work" : "no GPU use yet";
@@ -1097,7 +1199,7 @@ void GuestMirror::Release(const Runs& runs) {
 	if (!blocks.empty()) Post({.kind = Kind::Unbind, .runs = std::move(blocks)});
 }
 
-void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh) {
+void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh, uint64_t pin_tick) {
 	if (m_size == 0 || size == 0 || UINT64_MAX - vaddr < size) return;
 	const uint64_t blocks = m_guest_span >> m_block_bits;
 	if (vaddr < m_base) {
@@ -1139,8 +1241,9 @@ void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh) {
 		}
 	}
 	// Pin after the blocks are requested, not just when the range was mapped: a concurrent release that unpins a
-	// fully unbound window must not leave a freshly requested window movable.
-	if (m_windows) m_windows->Pin(vaddr - m_base, (last - first + 1) << m_block_bits);
+	// fully unbound window must not leave a freshly requested window movable. The tick scopes the pin to this
+	// submission instead of the resource lifetime.
+	if (m_windows) m_windows->PinUntil(vaddr - m_base, (last - first + 1) << m_block_bits, pin_tick);
 }
 
 void GuestMirror::Post(Command&& command) {

@@ -17,6 +17,7 @@
 #include "gpu_tiler_shaders/indirect_thread_dispatch_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "graphics/host_gpu/renderer/dispatchGuard.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -410,10 +411,24 @@ static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& st
 	bindings.shader_data[dword + 1] = static_cast<uint32_t>(address >> 32u);
 }
 
-static std::array<uint32_t, 3> MaxWorkGroups(const GraphicContext& graphics) {
+static std::array<uint32_t, 3> DeviceWorkGroups(const GraphicContext& graphics) {
 	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
 	return {std::max(limits.maxComputeWorkGroupCount[0], 1u), std::max(limits.maxComputeWorkGroupCount[1], 1u),
 	        std::max(limits.maxComputeWorkGroupCount[2], 1u)};
+}
+
+// Guest-provided (and GPU-derived) indirect counts are not trusted. Clamp them
+// to a policy bound well below the AMD X limit of INT32_MAX so a corrupt count
+// cannot turn into a multi-minute dispatch that times out the graphics ring.
+static DispatchGuard::Limits SafeWorkGroups(const GraphicContext& graphics) {
+	const auto device = DeviceWorkGroups(graphics);
+	const uint32_t raw[3] {device[0], device[1], device[2]};
+	return DispatchGuard::MakeLimits(raw);
+}
+
+static std::array<uint32_t, 3> SafeWorkGroupArray(const GraphicContext& graphics) {
+	const auto limits = SafeWorkGroups(graphics);
+	return {limits.axis[0], limits.axis[1], limits.axis[2]};
 }
 
 static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
@@ -423,7 +438,7 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 		return;
 	}
 	auto& cache = context.GetBufferCache();
-	const auto groups = MaxWorkGroups(context.GetGraphics());
+	const auto groups = DeviceWorkGroups(context.GetGraphics());
 	for (uint32_t axis = 0; axis < 3u; ++axis) {
 		input.workgroup_counts[axis] = std::min(input.workgroup_counts[axis], groups[axis]);
 	}
@@ -912,10 +927,21 @@ struct IndirectThreadClamps {
 	void Finish(uint32_t slot, uint64_t shader_hash) {
 		const auto offset = slot * stride;
 		buffer.Invalidate(offset, sizeof(uint32_t));
-		uint32_t clamped = 0;
-		std::memcpy(&clamped, buffer.Mapped().data() + offset, sizeof(clamped));
-		EXIT_IF(clamped == 2u);
-		if (clamped != 0u) {
+		uint32_t status = 0;
+		std::memcpy(&status, buffer.Mapped().data() + offset, sizeof(status));
+		if (status == 2u) {
+			// The GPU-side pass found that the group counts would exceed the
+			// shared-memory allocation and wrote zero groups. Refusing the dispatch
+			// is the safe outcome; aborting the process here would turn a driver
+			// guard into an emulator crash.
+			Common::HackNotice::Report(
+			    "indirect dispatch refused: group counts exceed the shared-memory request",
+			    "IndirectThreadPass", shader_hash, 0);
+		} else if (status == 3u) {
+			Common::HackNotice::Report(
+			    "indirect dispatch refused: implausible group count from guest memory",
+			    "IndirectThreadPass", shader_hash, 0);
+		} else if (status == 1u) {
 			Common::HackNotice::Report("indirect dispatch group count clamped to maxComputeWorkGroupCount on the GPU",
 			                           "IndirectThreadPass", shader_hash, 0);
 		}
@@ -932,7 +958,7 @@ struct IndirectThreadClamps {
 
 struct IndirectThreadPass {
 	IndirectThreadPass(GraphicContext& graphics, CommandScheduler& scheduler)
-	    : graphics(graphics), scheduler(scheduler), max_groups(MaxWorkGroups(graphics)),
+	    : graphics(graphics), scheduler(scheduler), max_groups(SafeWorkGroupArray(graphics)),
 	      clamps(std::make_shared<IndirectThreadClamps>(graphics, scheduler)) {
 		const vk::DescriptorSetLayoutBinding bindings[] {
 		    {0, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute, nullptr},
@@ -985,6 +1011,7 @@ struct IndirectThreadPass {
 		uint32_t padding;
 		uint32_t max_groups[3];
 		uint32_t clamp_slot;
+		uint32_t max_total_groups;
 	};
 
 	template <typename Recorder>
@@ -1139,10 +1166,12 @@ void RenderExecutor::DispatchIndirectThreads(CommandBuffer& buffer, uint64_t arg
 	push.local_size[0]  = std::max(cs_regs.cs_regs.num_thread_x, 1u);
 	push.local_size[1]  = std::max(cs_regs.cs_regs.num_thread_y, 1u);
 	push.local_size[2]  = std::max(cs_regs.cs_regs.num_thread_z, 1u);
-	push.args_index     = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
-	push.groups_index   = 0;
-	push.limit_index    = LimitIndex;
-	push.shared_groups  = shared_groups;
+	push.args_index       = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
+	push.groups_index     = 0;
+	push.limit_index      = LimitIndex;
+	push.shared_groups    = shared_groups;
+	push.max_total_groups = static_cast<uint32_t>(
+	    std::min<uint64_t>(SafeWorkGroups(m_context.GetGraphics()).total, UINT32_MAX));
 	pass.Record(vk_buffer, infos, push, program.shader_hash);
 
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
@@ -1197,16 +1226,22 @@ void RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t 
 	dispatch_buffer = args_buffer->Handle();
 	dispatch_offset = args_offset;
 	if (cpu_args) {
-		const auto limits = MaxWorkGroups(m_context.GetGraphics());
-		if (args.x > limits[0] || args.y > limits[1] || args.z > limits[2]) {
-			const vk::DispatchIndirectCommand clamped {std::min(args.x, limits[0]), std::min(args.y, limits[1]),
-			                                           std::min(args.z, limits[2])};
-			const auto [clamped_buffer, clamped_offset] =
-			    m_context.GetBufferCache().StreamUpload(&clamped, sizeof(clamped), 16);
-			dispatch_offset = clamped_offset;
-			dispatch_buffer = clamped_buffer->Handle();
-			Common::HackNotice::Report("indirect dispatch group count clamped to maxComputeWorkGroupCount",
-			                           "RenderExecutor::DispatchIndirect", shader_hash, 0);
+		const auto limits = SafeWorkGroups(m_context.GetGraphics());
+		if (!DispatchGuard::Fits(args.x, args.y, args.z, limits)) {
+			// Refuse the work instead of clamping it. A corrupt count is far more
+			// likely than a legitimate dispatch above the policy bound, and running
+			// a clamped-but-still-enormous dispatch is what lets one bad word hang
+			// the ring for seconds. A zero command is a no-op.
+			const vk::DispatchIndirectCommand refused {0, 0, 0};
+			const auto [refused_buffer, refused_offset] =
+			    m_context.GetBufferCache().StreamUpload(&refused, sizeof(refused), 16);
+			dispatch_offset = refused_offset;
+			dispatch_buffer = refused_buffer->Handle();
+			Common::HackNotice::Report(
+			    "refused implausible indirect dispatch group count", "RenderExecutor::DispatchIndirect",
+			    shader_hash, 0,
+			    fmt::format("requested {}x{}x{}, allowed {}x{}x{} with total {}", args.x, args.y, args.z,
+			                limits.axis[0], limits.axis[1], limits.axis[2], limits.total));
 		}
 		return;
 	}
@@ -1225,10 +1260,12 @@ void RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t 
 	push.local_size[0] = 1;
 	push.local_size[1] = 1;
 	push.local_size[2] = 1;
-	push.args_index    = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
-	push.groups_index  = 0;
-	push.limit_index   = 4;
-	push.shared_groups = shared_groups;
+	push.args_index       = static_cast<uint32_t>((args_offset - args_base) / sizeof(uint32_t));
+	push.groups_index     = 0;
+	push.limit_index      = 4;
+	push.shared_groups    = shared_groups;
+	push.max_total_groups = static_cast<uint32_t>(
+	    std::min<uint64_t>(SafeWorkGroups(m_context.GetGraphics()).total, UINT32_MAX));
 	ThreadPass(m_indirect_thread_pass, m_context).Record(buffer.Handle(), infos, push, shader_hash);
 	dispatch_buffer = scratch_buffer->Handle();
 	dispatch_offset = scratch_offset;
@@ -1391,7 +1428,7 @@ void RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 			entry.flags |= program.info.uses_image_heap ? GpuBreadcrumbs::Flag::ImageHeap : 0u;
 			entry.shader[0] = program.shader_hash;
 			if (cpu_args) {
-				const auto limits = MaxWorkGroups(m_context.GetGraphics());
+				const auto limits = SafeWorkGroupArray(m_context.GetGraphics());
 				entry.dim[0] = std::min(args.x, limits[0]);
 				entry.dim[1] = std::min(args.y, limits[1]);
 				entry.dim[2] = std::min(args.z, limits[2]);

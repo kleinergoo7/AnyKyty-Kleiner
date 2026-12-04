@@ -134,6 +134,21 @@ void Present(const std::filesystem::path& root) {
     const AppArchiveBuffer split[] = {{first.data(), first.size()}, {second.data(), second.size()}};
     Require(AppArchiveDescriptorRead_nid_no_patch(Descriptor, split, 2, nullptr, &done) && done == first.size() + second.size(), "a vector read returned the wrong length");
     Require(std::equal(first.begin(), first.end(), expected.begin()) && std::equal(second.begin(), second.end(), expected.begin() + 65530), "a vector read returned wrong bytes");
+    {
+        // One buffer larger than the 64 KiB staging block, at an unaligned
+        // position, must still return the exact bytes after the bulk copy and
+        // its page-by-page fallback.
+        std::vector<char> bulk(BigSize);
+        const std::int64_t start = 1;
+        const AppArchiveBuffer bulk_buffer[] = {{bulk.data(), bulk.size()}};
+        Require(AppArchiveDescriptorRead_nid_no_patch(Descriptor, bulk_buffer, 1, &start, &done) &&
+                    done == BigSize - 1 &&
+                    std::equal(bulk.begin(), bulk.begin() + static_cast<std::ptrdiff_t>(done), expected.begin() + 1),
+                "a read larger than the staging block returned wrong bytes");
+        std::uint64_t bulk_position = 0;
+        Require(AppArchiveDescriptor_nid_no_patch(Descriptor, nullptr, &bulk_position) && bulk_position == 65550,
+                "a positioned bulk read moved the descriptor");
+    }
     std::uint64_t position = 0;
     Require(AppArchiveDescriptor_nid_no_patch(Shared, nullptr, &position) && position == 65550, "a shared descriptor did not share the position");
     const std::int64_t at = 131000;

@@ -26,28 +26,45 @@ layout(push_constant) uniform push_data {
     uint  shared_groups;
     uvec3 max_groups;
     uint  clamp_slot;
+    uint  max_total_groups;
 };
 
 void main() {
     bool over = false;
+    bool implausible = false;
     uvec3 counts;
     for (uint axis = 0u; axis < 3u; axis++) {
         const uint threads = args[args_index + axis];
         const uint size    = max(local_size[axis], 1u);
         uint count         = threads / size + ((threads % size) != 0u ? 1u : 0u);
         if (count > max_groups[axis]) {
-            count = max_groups[axis];
-            over  = true;
+            // Refuse, do not clamp: AMD reports INT32_MAX for X, so a corrupt
+            // guest word can otherwise ask for billions of groups and time out
+            // the graphics ring. Zero groups below turn this into a no-op.
+            implausible = true;
+            over        = true;
+            count       = max_groups[axis];
         }
         counts[axis] = count;
         limit[limit_index + axis]   = threads;
+    }
+    if (counts.x != 0u) {
+        const uint remaining_x = max_total_groups / counts.x;
+        if (counts.x > max_total_groups || counts.y > remaining_x) {
+            implausible = true;
+        } else {
+            const uint remaining_y = counts.y == 0u ? remaining_x : remaining_x / counts.y;
+            if (counts.z > remaining_y) {
+                implausible = true;
+            }
+        }
     }
     bool overflow = false;
     if (shared_groups != 0u && all(notEqual(counts, uvec3(0u)))) {
         overflow = counts.x > shared_groups / counts.y / counts.z;
     }
     for (uint axis = 0u; axis < 3u; axis++) {
-        groups[groups_index + axis] = overflow ? 0u : counts[axis];
+        groups[groups_index + axis] = (overflow || implausible) ? 0u : counts[axis];
     }
-    clamped[clamp_slot] = overflow ? 2u : uint(over);
+    clamped[clamp_slot] = overflow ? 2u : (implausible ? 3u : uint(over));
 }

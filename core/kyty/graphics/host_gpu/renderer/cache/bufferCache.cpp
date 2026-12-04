@@ -1630,9 +1630,25 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 }
 
 void BufferCache::WaitReadbackQueueCopies() {
+	// This runs while evicting guest-mirror blocks, so a lost device must be
+	// reported instead of turning into an unbounded fence wait. The 10 s retry
+	// matches the stall diagnostics used by the readback path.
+	constexpr uint64_t StallNs = 10'000'000'000ull;
 	for (auto& slot: m_readback_slots) {
-		if (slot.busy.load(std::memory_order_acquire)) {
-			(void)m_graphics.device.waitForFences(1, &slot.queue.fence, VK_TRUE, UINT64_MAX);
+		if (!slot.busy.load(std::memory_order_acquire)) {
+			continue;
+		}
+		auto result = m_graphics.device.waitForFences(1, &slot.queue.fence, VK_TRUE, StallNs);
+		while (result == vk::Result::eTimeout) {
+			std::fprintf(stderr,
+			             "[kyty] a readback queue fence has not signalled in 10 s while releasing guest-mirror "
+			             "blocks; waiting again\n");
+			result = m_graphics.device.waitForFences(1, &slot.queue.fence, VK_TRUE, StallNs);
+		}
+		if (result != vk::Result::eSuccess) {
+			GpuBreadcrumbs::ReportDeviceLost(m_graphics, result, "vkWaitForFences", "readback-eviction", 0);
+			EXIT("BufferCache: readback queue fence wait failed while releasing blocks: %s\n",
+			     vk::to_string(result).c_str());
 		}
 	}
 }
@@ -2369,8 +2385,38 @@ uint64_t BufferCache::Frame() const noexcept {
 
 void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
 	static_assert(GuestMirror::PageBits == CACHING_PAGEBITS);
+	const auto pin_tick = m_scheduler.CurrentTick();
+	// Submissions before this tick can no longer reference a mirror window they pinned. Retire those pins before
+	// admission so resident windows from finished submissions become reclaimable/repackable.
+	m_guest_mirror->RetirePins(m_scheduler.GetMasterSemaphore().KnownGpuTick());
+	// A pin for the current tick has not reached the GPU yet, so it cannot be in-flight work. Advance the
+	// submitted boundary so those pending pins stay movable by admission; the successful Map/NoteRange pins the
+	// range for this tick again.
+	m_guest_mirror->ReleasePendingPins(m_scheduler.SubmittedTick());
 	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) RelieveGuestMirror();
-	if (!m_guest_mirror->MapWindows(vaddr, size, true)) {
+	const GuestMirror::Reclaimer reclaim = [this](std::span<const uint64_t> windows) {
+		return ReclaimMirrorWindows(windows);
+	};
+	const auto admit = [&] {
+		return m_guest_mirror->MapWindows(vaddr, size, true, reclaim, pin_tick);
+	};
+	bool admitted = admit();
+	// The only remaining pins at this point are from submitted but unfinished submissions. Wait for those
+	// submissions once (bounded) so admission can retire their pins and repack them at a timeline-fenced safe
+	// point instead of exiting on the first refusal.
+	for (unsigned retry = 0; !admitted && retry < 2; ++retry) {
+		const auto submitted = m_scheduler.SubmittedTick();
+		if (submitted == 0) break;
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-mirror] guest range {:#x}+{:#x}: admission blocked by submitted work; waiting for tick {} before "
+		    "retiring its pins and retrying\n",
+		    vaddr, size, submitted));
+		m_scheduler.GetMasterSemaphore().Wait(submitted);
+		m_guest_mirror->RetirePins(m_scheduler.GetMasterSemaphore().KnownGpuTick());
+		m_guest_mirror->ReleasePendingPins(m_scheduler.SubmittedTick());
+		admitted = admit();
+	}
+	if (!admitted) {
 		EXIT("the GPU requested an unadmitted mirror range 0x%" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
 	}
 	m_guest_mirror->Use(vaddr, size);
@@ -2379,14 +2425,14 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	}
 	AdmitMirrorGrowth(vaddr, size);
 	m_fresh.clear();
-	m_guest_mirror->NoteRange(vaddr, size, &m_fresh);
+	m_guest_mirror->NoteRange(vaddr, size, &m_fresh, pin_tick);
 	if (!m_fresh.empty() && !m_mirror_pacer.Pressured() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
 		auto last = m_fresh.back().second;
 		if (std::find(m_growth_ends.begin(), m_growth_ends.end(), m_fresh.front().first) != m_growth_ends.end()) {
 			const auto leap = std::min({StreamLeap, m_guest_mirror->WindowRemaining(last - 1) - 1,
 			                            m_guest_mirror->Size() - (m_guest_mirror->Offset(last - 1) + 1),
 			                            m_guest_mirror->GuestSpan() - (last - m_guest_mirror->Base())});
-			m_guest_mirror->NoteRange(last, leap, &m_fresh);
+			m_guest_mirror->NoteRange(last, leap, &m_fresh, pin_tick);
 			m_guest_mirror->Use(last, leap);
 			last += leap;
 		}
@@ -4705,6 +4751,20 @@ void BufferCache::EvictOldBlocks() {
 		    m_guest_mirror_evictions++;
 		    return victims.size();
 	    });
+}
+
+bool BufferCache::ReclaimMirrorWindows(std::span<const uint64_t> windows) {
+	GuestMirror::Runs runs;
+	for (const auto address: windows) {
+		m_guest_mirror->ForEachRequested(address, GuestMirror::WindowSize,
+		    [&](uint64_t begin, uint64_t end) { runs.emplace_back(begin, end); });
+	}
+	// EvictBlocks downloads GPU-modified contents, marks the range CPU-modified, clears the shader-visible
+	// residency bits and posts the sparse unbind. An empty run set still needs the wait below for a window whose
+	// last unbind is already queued but has not executed yet.
+	if (!runs.empty()) EvictBlocks(runs);
+	m_guest_mirror->WaitIdle();
+	return true;
 }
 
 void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {

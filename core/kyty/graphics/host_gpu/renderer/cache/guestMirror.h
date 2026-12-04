@@ -136,6 +136,10 @@ public:
 
 	using Wait = MirrorWait;
 	using Runs = std::vector<std::pair<uint64_t, uint64_t>>;
+	// Last-resort hook used when admitting a range would have to vacate resident, unpinned windows. The callback
+	// must unbind/download the windows' blocks and clear their shader-visible residency bits; the mirror waits for
+	// all queued unbinds before retrying admission.
+	using Reclaimer = std::function<bool(std::span<const uint64_t>)>;
 
 	struct StorageSpan {
 		vk::Buffer        buffer  = nullptr;
@@ -203,8 +207,15 @@ public:
 	[[nodiscard]] bool InOneWindow(uint64_t address, uint64_t bytes) const noexcept {
 		return Holds(address, bytes) && bytes <= WindowRemaining(address) && bytes <= m_size && Offset(address) <= m_size - bytes;
 	}
-	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size, bool pin = false);
+	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size, bool pin = false, const Reclaimer& reclaimer = {},
+	                              uint64_t pin_tick = 0);
 	void FreeWindow(uint64_t address);
+	// Unpins windows whose submission tick is at or before `completed_tick`. Their blocks may still be resident;
+	// PlanReclaim treats those as reclaimable (they are no longer referenced by in-flight GPU work).
+	void RetirePins(uint64_t completed_tick) noexcept;
+	// Advances the submitted boundary: pins for ticks at or below it protect in-flight work, while pins for the
+	// still-recording current tick remain pending and movable by admission.
+	void ReleasePendingPins(uint64_t submitted_tick) noexcept;
 	[[nodiscard]] uint64_t ContiguousSize(uint64_t address, uint64_t bytes) const noexcept;
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }
 	[[nodiscard]] uint64_t           BlockSize() const noexcept { return uint64_t {1} << m_block_bits; }
@@ -290,7 +301,7 @@ public:
 	                                const std::function<bool(uint64_t)>& eligible) const;
 	static void            LimitBlocksForTest(uint64_t blocks) noexcept { s_test_block_limit.store(blocks, std::memory_order_relaxed); }
 
-	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
+	void               NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr, uint64_t pin_tick = 0);
 	void               Own(uint64_t vaddr, uint64_t size, Runs* fresh = nullptr);
 	void               Use(uint64_t vaddr, uint64_t size) noexcept;
 	void               NoteDevice(uint64_t vaddr, uint64_t size) noexcept;
@@ -377,6 +388,9 @@ private:
 	// True when an unbind of any block of the window is still queued or in flight. The slot must not be reused
 	// until that sparse unbind has completed.
 	[[nodiscard]] bool WindowInFlight(uint32_t window) const noexcept;
+	// Counts one admission-level reclaim for a range. Returns the attempt number, or 0 when the same range has
+	// already been repacked too often inside the recent window and admission should refuse instead of thrashing.
+	[[nodiscard]] uint32_t NoteReclaimAttempt(uint64_t address, uint64_t size) noexcept;
 	void               Disown(uint64_t begin, uint64_t end) noexcept;
 	template <typename Func>
 	void ForEachSet(const std::atomic<uint64_t>* map, uint32_t shift, uint64_t vaddr, uint64_t size, Func&& func) const {
@@ -407,6 +421,17 @@ private:
 		}
 		if (run != UINT64_MAX) func(std::max(begin, m_base + (run << shift)), end);
 	}
+
+	struct ReclaimAttempt {
+		uint64_t address  = 0;
+		uint64_t size     = 0;
+		uint64_t first_ns = 0;
+		uint64_t last_ns  = 0;
+		uint32_t attempts = 0;
+	};
+	static constexpr size_t   MaxReclaimAttemptsTracked = 64;
+	static constexpr uint32_t MaxReclaimsPerRange       = 4;
+	static constexpr uint64_t ReclaimWindowNs           = 2'000'000'000;
 
 	GraphicContext& m_graphics;
 	uint64_t        m_guest_span = 0;
@@ -457,6 +482,9 @@ private:
 	std::vector<SegmentBind>           m_binds;
 
 	Common::AnnotatedMutex      m_mutex;
+	std::mutex                  m_reclaim_mutex;
+	std::array<ReclaimAttempt, MaxReclaimAttemptsTracked> m_reclaim_attempts {};
+	size_t                      m_reclaim_next = 0;
 	std::condition_variable_any m_changed;
 	std::deque<Command>         m_commands KYTY_GUARDED_BY(m_mutex);
 	bool                        m_busy KYTY_GUARDED_BY(m_mutex) = false;
