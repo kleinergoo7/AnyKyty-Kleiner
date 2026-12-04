@@ -18,6 +18,7 @@
 
 #include <array>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -264,7 +265,8 @@ public:
 	                                             bool indexed_viewports, const RenderDepthInfo& depth,
 	                                             const RenderState& rendering);
 	static void EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
-	                               const DrawCallInfo& draw, int32_t vertex_offset, uint32_t first_instance);
+	                               const DrawCallInfo& draw, int32_t vertex_offset, uint32_t first_instance,
+	                               uint32_t max_indices = std::numeric_limits<uint32_t>::max());
 	[[nodiscard]] static uint32_t AncillaryPrimitiveType(const HW::UserConfig& ucfg, const DrawRenderState& state,
 	                                                     bool mesh_active);
 	static void EmitIndirectDrawPrimitives(CommandRecorder vk_buffer, bool indexed,
