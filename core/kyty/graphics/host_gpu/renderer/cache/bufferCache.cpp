@@ -3712,7 +3712,8 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 		copies.clear();
 		copies.reserve(pending.size());
 		for (const auto& entry: pending) {
-			copies.push_back({base_offset + entry.payload_offset, m_storage->Offset(entry.begin), entry.size});
+			// ForEachStorageCopy expects flat mirror offsets, not segment-local ones.
+			copies.push_back({base_offset + entry.payload_offset, FlatOffset(entry.begin), entry.size});
 		}
 		auto& command = m_scheduler.Current();
 		command.EndRendering();
@@ -3769,14 +3770,17 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 			stats.replayed_marked.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
-		Buffer* buffer = Holds(begin, size) ? m_storage.get() : nullptr;
-		if (buffer == nullptr && (IsRegionRegistered(begin, size) || HasGpuDirtyBytes(begin, size))) {
+		// Owned alone is not enough: a sparse block can be owned but not bound yet, in
+		// which case there is no mirror memory to copy into. Only replay into bound
+		// blocks; a later fault-in repopulates from guest backing.
+		const bool held = Holds(begin, size) && m_guest_mirror->Requested(begin, size);
+		if (!held && (IsRegionRegistered(begin, size) || HasGpuDirtyBytes(begin, size))) {
 			flush_chunk();
 			stats.replayed_read_back.fetch_add(1, std::memory_order_relaxed);
 			InvalidateMemory(begin, size, true);
 			continue;
 		}
-		if (buffer == nullptr) {
+		if (!held) {
 			stats.replayed_copied.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
@@ -4818,7 +4822,6 @@ bool BufferCache::ScatterUploadBatch(const CommandRecorder& native) {
 	constexpr uint64_t ScatterJobBytes = 4 * 1024;
 	constexpr uint32_t MaxJobs         = 65535;
 	const auto         staging         = m_staging_buffer.BufferDeviceAddress();
-	const auto         destination     = m_storage[0]->BufferDeviceAddress();
 	uint64_t           job_count       = 0;
 	if (staging == 0) {
 		return false;

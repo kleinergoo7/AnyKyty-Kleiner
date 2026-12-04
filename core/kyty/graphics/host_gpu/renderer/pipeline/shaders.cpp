@@ -1644,6 +1644,10 @@ static MeshFallbackSetup PrepareMeshFallback(GraphicContext& graphics, PipelineC
 	const auto vs_spirv = ShaderRecompiler::Spirv::EmitMeshReadbackVertex(
 	    stages[0]->info.info.outputs, key.static_params.negative_one_to_one);
 	if (vs_spirv.empty()) {
+		// The compute pipeline is not needed without a readback pass; release it so a
+		// skipped mesh draw does not leak a pipeline object.
+		MemoryTelemetry::Destroy(graphics.device, pipeline.mesh_compute_pipeline);
+		pipeline.mesh_compute_pipeline = nullptr;
 		Log::WriteToConsoleAndLog(
 		    "mesh-as-compute: readback vertex shader unsupported for this output set; the draw will be skipped.\n");
 		return setup;
@@ -1680,6 +1684,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		GraphicsPipelineState readback(graphics, setup.key, readback_stages, true);
 		const auto result =
 		    readback.Create(driver_cache, pipeline.pipeline_layout, {}, pipeline.pipeline);
+		if (restored != nullptr) *restored = readback.Restored();
 		graphics.device.destroyShaderModule(setup.readback_vs.module, nullptr);
 		if (result != vk::Result::eSuccess) {
 			EXIT("vkCreateGraphicsPipelines (mesh readback) failed: %s\n",

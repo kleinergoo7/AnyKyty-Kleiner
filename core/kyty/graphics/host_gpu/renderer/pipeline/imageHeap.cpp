@@ -1838,7 +1838,10 @@ void ImageHeap::UpdateProbes(Memory& memory) {
 void ImageHeap::AppendJobs(View& view) {
 	const auto& memory = view.memory;
 	const auto* mirror = m_context.GetBufferCache().GetGuestMirror();
-	Slots::Job job {.table       = mirror->DeviceAddress() + mirror->Offset(memory.base),
+	// The table may live in a non-zero mirror segment; a flat offset must be translated
+	// to that segment's device address, not added to segment 0's base address.
+	const auto  table_storage = mirror->Storage(mirror->Offset(memory.base));
+	Slots::Job job {.table       = table_storage.address,
 	                .slots       = view.buffer->BufferDeviceAddress(),
 	                .guest       = memory.base,
 	                .table_words = static_cast<uint32_t>(memory.size / 4u),

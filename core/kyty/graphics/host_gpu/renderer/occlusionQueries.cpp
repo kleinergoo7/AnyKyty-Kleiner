@@ -576,7 +576,8 @@ void OcclusionQueries::WriteForReaders() {
 			auto& cache = m_context.GetBufferCache();
 			const auto* mirror = cache.GetGuestMirror();
 			if (mirror && mirror->Holds(target.address, target.size) &&
-			    target.device_address == mirror->DeviceAddress() + mirror->Offset(target.address)) {
+			    target.device_address ==
+			        mirror->Storage(mirror->Offset(target.address)).address) {
 				for (auto db = db_first; db < db_end; ++db) {
 					cache.NoteHeapTransfer(read.address + db * OcclusionCounters::DbStride, sizeof(uint64_t));
 				}
