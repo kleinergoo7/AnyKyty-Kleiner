@@ -1936,11 +1936,26 @@ void BufferCache::ForgetRefaultedBlocks(uint64_t vaddr, uint64_t size, bool age_
 	if (age_eviction) m_stale_ring[m_stale_ring_next++ % m_stale_ring.size()] = {vaddr, end};
 }
 
+bool BufferCache::IsRefaultedBlock(uint64_t address, uint64_t size, int64_t now) const {
+	if (size == 0 || UINT64_MAX - address < size) return false;
+	const auto query_end = address + size;
+	Common::ScopedLock lock {m_refault_mutex};
+	if (m_refault_ring_next == 0) return false;
+	for (const auto& [begin, end, expires]: m_refault_ring) {
+		if (end <= begin || expires <= now) continue;
+		if (begin < query_end && address < end) return true;
+	}
+	return false;
+}
+
 void BufferCache::KeepRefaultedBlocks(GuestMirror::Runs& victims) const {
+	KeepRefaultedBlocks(victims, SteadyNs());
+}
+
+void BufferCache::KeepRefaultedBlocks(GuestMirror::Runs& victims, int64_t now) const {
 	if (victims.empty()) return;
 	Common::ScopedLock lock {m_refault_mutex};
 	if (m_refault_ring_next == 0) return;
-	const auto now = SteadyNs();
 	GuestMirror::Runs kept;
 	kept.reserve(victims.size());
 	bool changed = false;
@@ -4380,17 +4395,32 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 	if (cutoff == 0 || bytes == 0) return 0;
 	if (m_tracks_bda_uses && !ProcessUseBuffer(true)) return 0;
 	GuestMirror::Runs victims;
-	const auto block = m_guest_mirror->BlockSize();
-	m_guest_mirror->PickCold(bytes, cutoff, victims, [this, block](uint64_t address) {
+	const auto block    = m_guest_mirror->BlockSize();
+	const auto now      = SteadyNs();
+	const auto is_clean = [this, block](uint64_t address) {
 		if (m_memory_tracker.IsRegionGpuModified(address, block)) {
 			return false;
 		}
 		std::lock_guard readback_lock(m_readback_state_mutex);
 		return !m_gpu_modified_ranges.Intersects(address, block);
+	};
+	m_guest_mirror->PickCold(bytes, cutoff, victims, [&](uint64_t address) {
+		return is_clean(address) && !IsRefaultedBlock(address, block, now);
 	});
 	if (m_tracks_bda_uses) m_guest_mirror->FilterAgeVictims(victims);
 	uint64_t given = 0;
 	for (const auto& [begin, end]: victims) given += end - begin;
+	if (given < bytes) {
+		GuestMirror::Runs fallback;
+		m_guest_mirror->PickCold(bytes - given, cutoff, fallback, [&](uint64_t address) {
+			return is_clean(address) && IsRefaultedBlock(address, block, now);
+		});
+		if (m_tracks_bda_uses) m_guest_mirror->FilterAgeVictims(fallback);
+		for (const auto& [begin, end]: fallback) {
+			given += end - begin;
+			victims.emplace_back(begin, end);
+		}
+	}
 	if (given == 0) return 0;
 	auto&      master    = m_scheduler.GetMasterSemaphore();
 	const auto submitted = master.SubmittedTick();
