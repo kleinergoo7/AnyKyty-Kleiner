@@ -78,8 +78,10 @@ private:
 	[[nodiscard]] size_t ReclaimCompletedOneShotPools();
 	[[nodiscard]] const std::vector<vk::DescriptorPoolSize>&
 	     LayoutSizes(vk::DescriptorSetLayout layout);
-	void CreateDescriptorPool(std::span<const vk::DescriptorPoolSize> sizes);
-	void UsePool(Pool pool);
+	[[nodiscard]] vk::Result TryCreateDescriptorPool(std::span<const vk::DescriptorPoolSize> sizes,
+	                                                 uint32_t max_sets, Pool& pool);
+	void CreateDescriptorPoolOrExit(std::span<const vk::DescriptorPoolSize> sizes);
+	void UsePool(Pool pool, uint32_t max_sets);
 	void RetireCurrentPool();
 	[[nodiscard]] size_t ReclaimCompletedPools();
 	[[nodiscard]] size_t ReclaimOneShotUnderPressure();

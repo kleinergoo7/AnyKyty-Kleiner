@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 
+#include "graphics/host_gpu/renderer/pipeline/descriptorHeapPolicy.h"
+
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -125,7 +127,7 @@ uint64_t DescriptorHeap::LayoutSignature(vk::DescriptorSetLayout layout) {
 
 DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master_semaphore)
     : m_graphics(graphics), m_master_semaphore(master_semaphore) {
-	CreateDescriptorPool(DescriptorPoolSizes);
+	CreateDescriptorPoolOrExit(DescriptorPoolSizes);
 	CreateRuntimeTableLayout();
 	if (m_graphics.ray_query_enabled && m_graphics.driver_id == vk::DriverId::eAmdProprietary) {
 		const vk::DescriptorSetLayoutBinding binding {
@@ -379,25 +381,60 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 	}
 
 	RetireCurrentPool();
-	if (!m_master_semaphore.IsFree(m_pending_pools.front().second)) {
+	if (!m_pending_pools.empty() && !m_master_semaphore.IsFree(m_pending_pools.front().second)) {
 		m_master_semaphore.Refresh();
 	}
+	const DescriptorHeapPolicy::Ticks ticks {m_master_semaphore.KnownGpuTick(),
+	                                        m_master_semaphore.SubmittedTick(),
+	                                        m_master_semaphore.CurrentTick()};
 	auto reusable = m_pending_pools.end();
-	for (auto it = m_pending_pools.begin(); it != m_pending_pools.end() && m_master_semaphore.IsFree(it->second); ++it) {
+	for (auto it = m_pending_pools.begin(); it != m_pending_pools.end(); ++it) {
+		if (!DescriptorHeapPolicy::Reusable(true, it->second, ticks)) break;
 		if (Holds(it->first.sizes, needs)) {
 			reusable = it;
 			break;
 		}
 	}
+
 	if (reusable != m_pending_pools.end()) {
 		auto pool = std::move(reusable->first);
 		m_pending_pools.erase(reusable);
 		EXIT_IF(m_graphics.device.resetDescriptorPool(pool.pool, {}) != vk::Result::eSuccess);
-		UsePool(std::move(pool));
-	} else if (Holds(DescriptorPoolSizes, needs)) {
-		CreateDescriptorPool(DescriptorPoolSizes);
+		UsePool(std::move(pool), DescriptorHeapCount);
 	} else {
-		CreateDescriptorPool(LargePoolSizes(needs));
+		// Forward progress under pressure, in order:
+		//   1. the normal pool (or a large pool sized for the layout);
+		//   2. one exact set in a pool sized only for this layout;
+		//   3. an exact one-shot pool that does not disturb the current pool.
+		// The pressure flag makes the next guest-operation boundary submit the
+		// recording command buffer, after which the older transient pools can
+		// retire. We never exit just because the GPU has nothing submitted yet.
+		Pool         pool;
+		vk::Result   result = vk::Result::eSuccess;
+		uint32_t     max_sets = DescriptorHeapCount;
+		const bool   base_pool = Holds(DescriptorPoolSizes, needs);
+		const auto   large_sizes = base_pool ? std::vector<vk::DescriptorPoolSize> {} : LargePoolSizes(needs);
+		const auto   sizes = base_pool ? std::span<const vk::DescriptorPoolSize>(DescriptorPoolSizes)
+		                              : std::span<const vk::DescriptorPoolSize>(large_sizes);
+		result = TryCreateDescriptorPool(sizes, max_sets, pool);
+		if (result != vk::Result::eSuccess) {
+			max_sets = DescriptorHeapPolicy::PressureFallbackMaxSets;
+			result   = TryCreateDescriptorPool(needs, max_sets, pool);
+			if (result == vk::Result::eSuccess) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "[kyty-descriptors] using an exact {} set pressure pool after the normal pool failed\n",
+				    max_sets));
+			}
+		}
+		if (result != vk::Result::eSuccess) {
+			m_one_shot_pressure = true;
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-descriptors] exact pressure pool failed: {}; using a one-shot pool so the next "
+			    "boundary can submit and retire\n",
+			    vk::to_string(result)));
+			return AllocateOneShot(layout, needs, nullptr, result);
+		}
+		UsePool(std::move(pool), max_sets);
 	}
 
 	m_sets.clear();
@@ -408,7 +445,19 @@ vk::DescriptorSet DescriptorHeap::Commit(vk::DescriptorSetLayout layout) {
 
 	const auto sizes = LargePoolSizes(needs);
 	RetireCurrentPool();
-	CreateDescriptorPool(sizes);
+	Pool         large_pool;
+	const auto   result = TryCreateDescriptorPool(sizes, DescriptorHeapCount, large_pool);
+	if (result == vk::Result::eSuccess) {
+		UsePool(std::move(large_pool), DescriptorHeapCount);
+	} else {
+		m_one_shot_pressure = true;
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-descriptors] large pool creation failed: {}; using a one-shot pool so the next "
+		    "boundary can submit and retire\n",
+		    vk::to_string(result)));
+		m_sets.clear();
+		return AllocateOneShot(layout, needs, nullptr, result);
+	}
 	m_sets.clear();
 	auto& large_batch = m_sets[layout];
 	if (!Allocate(layout, large_batch)) {
@@ -495,6 +544,7 @@ DescriptorHeap::LayoutSizes(vk::DescriptorSetLayout layout) {
 }
 
 void DescriptorHeap::RetireCurrentPool() {
+	if (m_current_pool.pool == nullptr) return;
 	m_current_pool.retired_trim = m_trims;
 	m_pending_pools.emplace_back(std::move(m_current_pool), m_master_semaphore.CurrentTick());
 	m_current_pool = {};
@@ -514,10 +564,17 @@ size_t DescriptorHeap::ReclaimCompletedOneShotPools() {
 
 uint64_t DescriptorHeap::PendingOneShotSampledImagesUnderPressure() {
 	const bool pressure = std::exchange(m_one_shot_pressure, false);
-	if (m_one_shot_sampled_images == 0 || (!pressure && m_one_shot_sampled_images < OneShotSampledImageBudget)) return 0;
+	if (!DescriptorHeapPolicy::ShouldRetireAtBoundary(pressure, m_one_shot_sampled_images,
+	                                                  OneShotSampledImageBudget)) {
+		return 0;
+	}
 	m_master_semaphore.Refresh();
 	(void)ReclaimCompletedOneShotPools();
-	return pressure || m_one_shot_sampled_images >= OneShotSampledImageBudget ? m_one_shot_sampled_images : 0;
+	if (!pressure && m_one_shot_sampled_images < OneShotSampledImageBudget) return 0;
+	// A pressure flag with no one-shot pool must still return non-zero: it says
+	// a regular transient pool failed, and the boundary has to submit the
+	// recording command buffer so that pool can retire.
+	return DescriptorHeapPolicy::BoundaryRetirementCount(pressure, m_one_shot_sampled_images);
 }
 
 size_t DescriptorHeap::ReclaimCompletedPools() {
@@ -546,11 +603,12 @@ size_t DescriptorHeap::ReclaimOneShotUnderPressure() {
 	const auto submitted = m_master_semaphore.SubmittedTick();
 	const auto current   = m_master_semaphore.CurrentTick();
 	const auto reached   = m_master_semaphore.KnownGpuTick();
+	const DescriptorHeapPolicy::Ticks ticks {reached, submitted, current};
 	uint64_t   target    = 0;
 	const auto consider  = [&](const auto& pending) {
 		if (pending.empty()) return;
 		const auto tick = pending.front().second;
-		if (reached < tick && tick <= submitted && tick < current && (target == 0 || tick < target)) target = tick;
+		if (DescriptorHeapPolicy::Waitable(tick, ticks) && (target == 0 || tick < target)) target = tick;
 	};
 	consider(m_one_shot_pools);
 	consider(m_pending_pools);
@@ -698,35 +756,53 @@ DescriptorHeap::OneShotAllocation DescriptorHeap::TryAllocateOneShot(
 	return {set, result, nullptr};
 }
 
-void DescriptorHeap::CreateDescriptorPool(std::span<const vk::DescriptorPoolSize> sizes) {
+vk::Result DescriptorHeap::TryCreateDescriptorPool(std::span<const vk::DescriptorPoolSize> sizes,
+                                                   uint32_t max_sets, Pool& pool) {
 	vk::DescriptorPoolCreateInfo create {};
-	create.maxSets       = DescriptorHeapCount;
+	create.maxSets       = max_sets;
 	create.poolSizeCount = static_cast<uint32_t>(sizes.size());
 	create.pPoolSizes    = sizes.data();
-	Pool pool;
+	pool.pool            = nullptr;
 	pool.sizes.assign(sizes.begin(), sizes.end());
 	auto result  = MemoryTelemetry::Create(m_graphics.device, create, pool.pool);
 	bool trimmed = false;
 	while (DescriptorMemoryPressure(result)) {
-		if (ReclaimOneShotUnderPressure() == 0) {
+		const auto reclaimed = ReclaimOneShotUnderPressure();
+		if (reclaimed == 0) {
 			if (trimmed) break;
 			trimmed = true;
 			m_graphics.TrimRecycledImages();
 		}
-		Log::WriteToConsoleAndLog(fmt::format("[kyty-descriptors] descriptor pool creation returned {}; retrying after reclaiming\n",
-		                                      vk::to_string(result)));
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-descriptors] descriptor pool creation returned {}; retrying after reclaiming {} pools\n",
+		    vk::to_string(result), reclaimed));
 		result = MemoryTelemetry::Create(m_graphics.device, create, pool.pool);
 	}
 	if (result != vk::Result::eSuccess) {
-		EXIT("descriptor pool creation failed: %s with nothing left to reclaim\n", vk::to_string(result).c_str());
+		// Arm the next guest-operation boundary even when no one-shot pool
+		// exists. The failed demand may be a regular transient pool, and the
+		// boundary must still submit the recording command buffer so its
+		// pools can retire.
+		if (DescriptorMemoryPressure(result)) m_one_shot_pressure = true;
+		pool.pool = nullptr;
+		return result;
 	}
-	UsePool(std::move(pool));
+	return result;
 }
 
-void DescriptorHeap::UsePool(Pool pool) {
+void DescriptorHeap::CreateDescriptorPoolOrExit(std::span<const vk::DescriptorPoolSize> sizes) {
+	Pool pool;
+	const auto result = TryCreateDescriptorPool(sizes, DescriptorHeapCount, pool);
+	if (result != vk::Result::eSuccess) {
+		EXIT("initial descriptor pool creation failed: %s\n", vk::to_string(result).c_str());
+	}
+	UsePool(std::move(pool), DescriptorHeapCount);
+}
+
+void DescriptorHeap::UsePool(Pool pool, uint32_t max_sets) {
 	m_current_pool = std::move(pool);
 	m_free         = m_current_pool.sizes;
-	m_free_sets    = DescriptorHeapCount;
+	m_free_sets    = max_sets;
 }
 
 }
