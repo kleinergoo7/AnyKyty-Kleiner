@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -122,6 +123,83 @@ void CheckStraddle() {
 	both.Free(6 * Window);
 	Check(!both.Pinned(6 * Window) && both.Map(6 * Window - 8, 16) && both.Offset(6 * Window) == both.Offset(5 * Window) + Window,
 	      "a released window is placed again next to its neighbour");
+}
+
+void CheckFullTableDrop() {
+	constexpr uint64_t Slots = 8, Guests = 16;
+	const auto droppable = [](uint32_t) { return true; };
+	for (int mode = 0; mode < 2; ++mode) {
+		MirrorWindowTable table(Guests * Window, Slots * Window);
+		for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "a single unpinned window fills its slot");
+		const auto full = table.Counts();
+		Check(full.slots == Slots && full.used == Slots && full.pinned == 0 && full.slots - full.used == 0,
+		      "the table is full of unpinned windows");
+		std::array<uint64_t, Slots> before;
+		for (uint64_t guest = 0; guest < Slots; ++guest) before[guest] = table.Offset(guest * Window);
+		std::vector<MirrorWindowTable::Move> moves;
+		std::vector<uint32_t> dropped;
+		const bool moved = table.Map(10 * Window, 3 * Window, true, &moves, &dropped, mode == 0 ? droppable : MirrorWindowTable::Droppable {});
+		Check(moved == (mode == 0), "only a caller that allows dropping admits a range into a full unpinned table");
+		if (mode != 0) {
+			Check(dropped.empty() && moves.empty(), "a refusal without a droppable predicate changes nothing");
+			for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Offset(guest * Window) == before[guest], "refused windows keep their slots");
+			continue;
+		}
+		Check(dropped.size() == 3 && moves.empty(), "three unpinned windows are dropped, not parked");
+		const auto base = table.Offset(10 * Window);
+		Check(base != UINT64_MAX && table.Offset(12 * Window) == base + 2 * Window, "the new range is contiguous");
+		Check(table.Pinned(10 * Window) && table.Pinned(11 * Window) && table.Pinned(12 * Window), "the new range is pinned");
+		Check(table.GuestOffset(table.Offset(10 * Window)) == 10 * Window, "reverse lookup of the admitted range");
+		for (const auto window: dropped) {
+			Check(window < Slots && table.Offset(window * Window) == UINT64_MAX && !table.Pinned(window * Window),
+			      "a dropped window loses its slot and pin");
+		}
+		const auto after = table.Counts();
+		Check(after.used == Slots && after.pinned == 3, "the full table stays full, with the new range pinned");
+	}
+}
+
+void CheckDroppableSelection() {
+	constexpr uint64_t Slots = 3, Guests = 8;
+	const auto refuse_one = [](uint32_t window) { return window != 1; };
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill three unpinned slots");
+	std::vector<uint32_t> dropped;
+	Check(!table.Map(5 * Window, 2 * Window, false, nullptr, &dropped, refuse_one),
+	      "a droppable predicate can keep one unpinned window from making room");
+	Check(dropped.empty() && table.Offset(Window) != UINT64_MAX, "the refused window keeps its slot");
+	const auto allow_all = [](uint32_t) { return true; };
+	Check(table.Map(5 * Window, 2 * Window, false, nullptr, &dropped, allow_all), "the same range is admitted when dropping is allowed");
+	Check(dropped.size() == 2, "two occupants are dropped for the two-window range");
+}
+
+void CheckPinnedWindowsSurviveDropping() {
+	constexpr uint64_t Slots = 6, Guests = 16;
+	const auto droppable = [](uint32_t) { return true; };
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < 4; ++guest) Check(table.Map(guest * Window, 1, true), "a pinned window fills its slot");
+	for (uint64_t guest = 4; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "an unpinned window fills its slot");
+	std::array<uint64_t, Slots> before;
+	for (uint64_t guest = 0; guest < Slots; ++guest) before[guest] = table.Offset(guest * Window);
+	std::vector<MirrorWindowTable::Move> moves;
+	std::vector<uint32_t> dropped;
+	Check(!table.Map(10 * Window, 4 * Window, true, &moves, &dropped, droppable), "a range that must evict pinned windows is refused");
+	Check(dropped.empty() && moves.empty(), "pinned windows are never dropped or moved");
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Offset(guest * Window) == before[guest], "the refused windows keep their slots");
+	Check(table.Offset(10 * Window) == UINT64_MAX, "the refused range has no slot");
+}
+
+void CheckPinAndUnpin() {
+	MirrorWindowTable table(8 * Window, 3 * Window);
+	Check(table.Map(3 * Window, 1, true) && table.Pinned(3 * Window), "a mapped window can be pinned");
+	table.Pin(3 * Window, Window);
+	Check(table.Pinned(3 * Window), "pinning an already pinned window is idempotent");
+	table.Unpin(3 * Window);
+	Check(!table.Pinned(3 * Window), "unpinning releases the window");
+	Check(table.Map(3 * Window - 1, 2), "an unpinned window can move next to a new range");
+	Check(table.Offset(3 * Window) == table.Offset(3 * Window - 1) + 1, "the moved window stays contiguous");
+	table.Pin(4 * Window, Window);
+	Check(!table.Pinned(4 * Window), "pinning an unmapped window does not invent a pin");
 }
 
 void CheckRefusedRange() {
@@ -293,13 +371,20 @@ void CheckKernelAdmission() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+	// "table" runs only the pure mirror-table checks; the kernel-admission fixture needs the emulator's
+	// flexible-memory host placement, which is unavailable in a plain CPU-only test environment.
+	const bool table_only = argc > 1 && std::strcmp(argv[1], "table") == 0;
 	CheckApertures();
 	CheckUnmap();
 	CheckStraddle();
 	CheckRefusedRange();
 	CheckWindows();
+	CheckFullTableDrop();
+	CheckDroppableSelection();
+	CheckPinnedWindowsSurviveDropping();
+	CheckPinAndUnpin();
 	CheckSequences();
-	CheckKernelAdmission();
+	if (!table_only) CheckKernelAdmission();
 	std::printf("mirror admission: %u checks passed\n", checks);
 }

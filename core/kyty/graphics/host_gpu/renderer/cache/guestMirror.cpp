@@ -577,10 +577,11 @@ void GuestMirror::Initialize(const ProbeResult& probe, uint64_t guest_span) {
 	if (guest_span != 0) m_windows.emplace(guest_span, m_size);
 	m_shared_queue = m_graphics.sparse_queue == m_graphics.queue;
 	m_words        = ((m_guest_span >> m_block_bits) + 63) / 64;
-	m_bound        = std::make_unique<std::atomic<uint64_t>[]>(m_words);
-	m_ready        = std::make_unique<std::atomic<uint64_t>[]>(m_words);
-	m_owned        = std::make_unique<std::atomic<uint64_t>[]>(((m_guest_span >> PageBits) + 63) / 64);
-	m_host         = std::make_unique<std::atomic<uint64_t>[]>(m_words);
+	m_bound          = std::make_unique<std::atomic<uint64_t>[]>(m_words);
+	m_unbind_pending = std::make_unique<std::atomic<uint32_t>[]>((m_guest_span + WindowSize - 1) >> WindowBits);
+	m_ready          = std::make_unique<std::atomic<uint64_t>[]>(m_words);
+	m_owned          = std::make_unique<std::atomic<uint64_t>[]>(((m_guest_span >> PageBits) + 63) / 64);
+	m_host           = std::make_unique<std::atomic<uint64_t>[]>(m_words);
 	m_used.Resize(m_words * 64);
 	m_device.assign(m_words, 0);
 	vk::PhysicalDeviceVulkan13Properties properties13 {};
@@ -759,6 +760,27 @@ void GuestMirror::FreeWindow(uint64_t address) {
 	if (m_windows && address >= m_base) m_windows->Free(address - m_base);
 }
 
+bool GuestMirror::WindowBound(uint32_t window) const noexcept {
+	if (!m_windows || m_bound == nullptr) return false;
+	const uint64_t begin = uint64_t {window} << WindowBits;
+	if (begin >= m_guest_span) return false;
+	const uint64_t end   = std::min(begin + WindowSize, m_guest_span);
+	const uint64_t first = begin >> m_block_bits;
+	const uint64_t last  = (end - 1) >> m_block_bits;
+	for (uint64_t word = first / 64; word <= last / 64; ++word) {
+		const uint64_t low  = word == first / 64 ? first % 64 : 0;
+		const uint64_t high = word == last / 64 ? last % 64 : 63;
+		const uint64_t mask = (high == 63 ? ~uint64_t {0} : (uint64_t {2} << high) - 1) & ~((uint64_t {1} << low) - 1);
+		if ((m_bound[word].load(std::memory_order_acquire) & mask) != 0) return true;
+	}
+	return false;
+}
+
+bool GuestMirror::WindowInFlight(uint32_t window) const noexcept {
+	return m_windows && m_unbind_pending && window < ((m_guest_span + WindowSize - 1) >> WindowBits) &&
+	       m_unbind_pending[window].load(std::memory_order_acquire) != 0;
+}
+
 bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 	if (!Holds(address, size)) return false;
 	if (!m_windows) return true;
@@ -775,13 +797,27 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 	const auto first = (address - m_base) >> bits;
 	const auto last  = (address - m_base + size - 1) >> bits;
 	std::vector<MirrorWindowTable::Move> moves;
-	if (m_windows->Map(address - m_base, size, pin, &moves)) {
+	std::vector<uint32_t>                dropped;
+	// A window may be dropped only when none of its mirror blocks are requested and no sparse unbind of them is
+	// still in flight: then no shader-visible residency word refers to its slot, and the next GPU access re-admits
+	// and re-binds it.
+	const auto droppable = [this](uint32_t window) { return !WindowBound(window) && !WindowInFlight(window); };
+	if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable)) {
 		for (const auto& move: moves) {
 			::Log::WriteToConsoleAndLog(fmt::format(
 			    "[kyty-mirror] guest range {:#x}+{:#x}: window {:#x} (no GPU use yet) moved from slot {:#x} to slot {:#x} {}\n", address,
 			    size, m_base + (uint64_t {move.window} << bits), move.from, move.to,
 			    move.window >= first && move.window <= last ? "to sit next to the other windows of the range"
 			                                                 : "to free a slot the range needs"));
+		}
+		for (const auto window: dropped) {
+			// The drop removed the guest -> slot translation, so any page ownership recorded for the window must
+			// go too: a later request has to notice the blocks are gone and upload/bind them again.
+			const auto begin = m_base + (uint64_t {window} << bits);
+			Disown(begin, std::min(begin + WindowSize, m_base + m_guest_span));
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] guest range {:#x}+{:#x}: dropped window {:#x} from its former slot (no resident blocks) to admit the range\n",
+			    address, size, begin));
 		}
 		return true;
 	}
@@ -793,10 +829,12 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 		if (guest == UINT64_MAX) return std::string("nothing");
 		return fmt::format("window {:#x} ({})", m_base + (guest & ~(WindowSize - 1)), use(guest >> bits));
 	};
+	const auto counts = m_windows->Counts();
 	::Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-mirror] refused guest range {:#x}+{:#x}: no run of adjacent free or movable slots of the {} mirror can hold its {} "
-	    "windows; windows with GPU work keep their slots\n",
-	    address, size, Gib(m_size), last - first + 1));
+	    "windows; windows with GPU work keep their slots; occupancy {}/{} slots used ({} pinned, {} unpinned, {} free)\n",
+	    address, size, Gib(m_size), last - first + 1, counts.used, counts.slots, counts.pinned, counts.used - counts.pinned,
+	    counts.slots - counts.used));
 	for (auto window = first == 0 ? 0 : first - 1; window <= last + 1 && window <= first + 10 && (window << bits) < m_guest_span;
 	     window++) {
 		const auto offset = m_windows->Offset(window << bits);
@@ -1042,6 +1080,19 @@ void GuestMirror::Release(const Runs& runs) {
 			}
 		}
 	}
+	// Account for the queued unbind per run before posting it: vkQueueBindSparse resolves each slot when the
+	// binder thread executes the command, so the window must not move or be dropped until then.
+	if (m_unbind_pending) {
+		for (const auto& run: blocks) {
+			const auto begin_byte = uint64_t {run.first} << m_block_bits;
+			const auto end_byte   = uint64_t {run.first + run.count} << m_block_bits;
+			const auto first      = begin_byte >> WindowBits;
+			const auto last       = (end_byte - 1) >> WindowBits;
+			for (auto window = first; window <= last; ++window) {
+				m_unbind_pending[window].fetch_add(1, std::memory_order_release);
+			}
+		}
+	}
 	for (const auto& [begin, end]: runs) Disown(begin, end);
 	if (!blocks.empty()) Post({.kind = Kind::Unbind, .runs = std::move(blocks)});
 }
@@ -1087,6 +1138,9 @@ void GuestMirror::NoteRange(uint64_t vaddr, uint64_t size, Runs* fresh) {
 			m_pending.push_back({block, 1});
 		}
 	}
+	// Pin after the blocks are requested, not just when the range was mapped: a concurrent release that unpins a
+	// fully unbound window must not leave a freshly requested window movable.
+	if (m_windows) m_windows->Pin(vaddr - m_base, (last - first + 1) << m_block_bits);
 }
 
 void GuestMirror::Post(Command&& command) {
@@ -1551,6 +1605,22 @@ void GuestMirror::Unbind(const Command& command) {
 	}
 	Execute(m_binds, "unbind", 0);
 	Enter(Stage::Bookkeeping);
+	// The sparse unbind has completed, so the slot is free of device bindings. Once no block is requested and no
+	// later unbind of the window is still queued, releasing the pin lets a full table move or drop it.
+	if (m_unbind_pending) {
+		for (const auto& run: command.runs) {
+			const auto begin_byte = uint64_t {run.first} << m_block_bits;
+			const auto end_byte   = uint64_t {run.first + run.count} << m_block_bits;
+			const auto first      = begin_byte >> WindowBits;
+			const auto last       = (end_byte - 1) >> WindowBits;
+			for (auto window = first; window <= last; ++window) {
+				const auto before = m_unbind_pending[window].fetch_sub(1, std::memory_order_acq_rel);
+				if (before == 1 && m_windows && !WindowBound(static_cast<uint32_t>(window))) {
+					m_windows->Unpin(window << WindowBits);
+				}
+			}
+		}
+	}
 	for (const auto& run: command.runs) {
 		for (auto block = run.first; block < run.first + run.count; block++) {
 			const auto found = m_block_slots.find(block);
