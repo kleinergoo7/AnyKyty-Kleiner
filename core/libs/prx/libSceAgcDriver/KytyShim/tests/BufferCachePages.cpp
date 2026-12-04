@@ -1,4 +1,5 @@
 #include "TestVulkanDevice.h"
+#include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
@@ -20,7 +21,9 @@ namespace Libs::Graphics {
 
 struct BufferCacheTestAccess {
 	static vk::BufferCopy Copy(BufferCache& cache, uint64_t address, uint64_t size, uint64_t staging_offset = 0) {
-		return {cache.m_storage->Offset(address), staging_offset, size};
+		const auto [buffer, offset] = cache.StorageRange(address);
+		EXIT_IF(buffer == nullptr);
+		return {offset, staging_offset, size};
 	}
 
 	static std::array<uint64_t, 3> Count(BufferCache& cache, uint64_t address, uint64_t size,
