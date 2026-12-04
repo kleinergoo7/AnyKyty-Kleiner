@@ -34,6 +34,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include <string_view>
 #include <fmt/format.h>
 #include <map>
@@ -41,6 +42,7 @@
 #include <span>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler {
 
@@ -49,6 +51,45 @@ namespace {
 constexpr uint32_t EmptyWalkIterations       = 4096;
 constexpr uint32_t EmptyWalkNativeIterations = 65536;
 constexpr uint32_t ComputeLoopIterations     = 1u << 20u;
+
+// Explicit debug-only override: a smaller cap lets a misbehaving guest loop exit
+// before RADV declares a GPU hang, so the loop-guard mark can be read back. It is
+// never enabled by default; upstream LoopGuard handles normal forward progress.
+uint32_t DebugLoopLimit(uint64_t shader_hash) {
+	static const uint32_t limit = [] {
+		const char* value = std::getenv("KYTY_DEBUG_LOOP_ITERATIONS");
+		if (value == nullptr || value[0] == '\0') value = std::getenv("KYTY_COMPUTE_LOOP_ITERATIONS");
+		if (value == nullptr || value[0] == '\0') return ComputeLoopIterations;
+		char*      end       = nullptr;
+		const auto requested = std::strtoull(value, &end, 0);
+		if (end != value && *end == '\0' && requested >= 16 && requested <= ComputeLoopIterations) {
+			return static_cast<uint32_t>(requested);
+		}
+		return ComputeLoopIterations;
+	}();
+	static const std::vector<uint64_t> targets = [] {
+		std::vector<uint64_t> result;
+		const char*           value = std::getenv("KYTY_COMPUTE_LOOP_ITERATIONS_TARGET");
+		if (value == nullptr || value[0] == '\0') return result;
+		std::string_view text(value);
+		while (!text.empty()) {
+			const auto comma = text.find(',');
+			const auto token = text.substr(0, comma);
+			char*      end   = nullptr;
+			const auto parsed = std::strtoull(std::string(token).c_str(), &end, 0);
+			if (end != nullptr && *end == '\0') result.push_back(static_cast<uint64_t>(parsed));
+			if (comma == std::string_view::npos) break;
+			text.remove_prefix(comma + 1);
+		}
+		return result;
+	}();
+	if (!targets.empty()) {
+		bool matched = false;
+		for (const auto target: targets) matched = matched || shader_hash == target;
+		if (!matched) return ComputeLoopIterations;
+	}
+	return limit;
+}
 
 std::string MakeIrDump(std::string_view cfg, const IR::Program& ir) {
 	std::string dump = "CFG:\n";
@@ -614,18 +655,32 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		const auto  threads = group == nullptr ? 0u
 		                                       : std::max(group->threads_num[0], 1u) * std::max(group->threads_num[1], 1u) *
 		                                            std::max(group->threads_num[2], 1u);
-		const auto guards = IR::GuardComputeLoops(ir, ComputeLoopIterations, group == nullptr || threads > ir.wave_size,
+		const auto loop_limit = DebugLoopLimit(ir.shader_hash);
+		const auto guards = IR::GuardComputeLoops(ir, loop_limit, group == nullptr || threads > ir.wave_size,
 		                                          bounded_walks);
 		ir.loop_guards    = guards.guarded;
-		if (guards.unguarded != 0) {
+		if (guards.unguarded != 0 || loop_limit != ComputeLoopIterations) {
 			LOGF("ShaderRecompiler %s loop guard: hash=0x%016" PRIx64 " %u loops guarded after %u iterations, %u left "
-			     "unguarded%s\n",
-			     stage, ir.shader_hash, guards.guarded, ComputeLoopIterations, guards.unguarded,
+			     "unguarded%s%s\n",
+			     stage, ir.shader_hash, guards.guarded, loop_limit, guards.unguarded,
+			     loop_limit != ComputeLoopIterations ? " (debug override)" : "",
 			     ir.dispatcher_fallback ? " (unstructured dispatcher)" : "");
 			for (const auto& [block, reason]: guards.refusals) {
 				LOGF("ShaderRecompiler %s loop guard: hash=0x%016" PRIx64 " loop at block %u left unguarded: %s\n", stage,
 				     ir.shader_hash, block, reason);
 			}
+		}
+	}
+	const bool debug_graphics_guard = std::getenv("KYTY_GUARD_PIXEL_LOOPS") != nullptr ||
+	                                  std::getenv("KYTY_DEBUG_LOOP_ITERATIONS") != nullptr;
+	if (ir.stage != ShaderType::Compute && debug_graphics_guard) {
+		const auto loop_limit = DebugLoopLimit(ir.shader_hash);
+		if (loop_limit != ComputeLoopIterations) {
+			const auto guards = IR::GuardComputeLoops(ir, loop_limit, true, bounded_walks);
+			ir.loop_guards    = guards.guarded;
+			LOGF("ShaderRecompiler %s debug loop guard: hash=0x%016" PRIx64
+			     " %u loops guarded after %u iterations, %u left unguarded\n",
+			     stage, ir.shader_hash, guards.guarded, loop_limit, guards.unguarded);
 		}
 	}
 	IR::CollectShaderInfo(ir, options.input_info);
