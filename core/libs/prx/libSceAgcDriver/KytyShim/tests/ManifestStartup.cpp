@@ -233,6 +233,58 @@ void AwaitedDriverAdmission() {
 	Check(!admission.AdmitAwaitedForeground(starved, Words, caller, starved), "an awaited draw respects an existing reservation");
 }
 
+void DemandAdmission() {
+	constexpr uint64_t GiB   = ManifestAdmission::GiB;
+	constexpr size_t   Words = 400'000;
+	const auto         now   = ManifestAdmission::Clock::time_point {};
+	const auto         first = std::this_thread::get_id();
+	std::thread        other_thread([] {});
+	const auto         second = other_thread.get_id();
+	other_thread.join();
+
+	ManifestAdmission admission(8, nullptr);
+	const ManifestAdmissionSample pressured {
+	    .total = 23 * GiB, .available = 4 * GiB, .process = 6 * GiB, .busy_cpus = 2.4, .cpus = 16};
+	admission.Sample(now, pressured);
+	Check(admission.Reserve() > pressured.available, "the fixture is below the normal reserve");
+	Check(!admission.Admit(now, Words, true, first, now) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Memory,
+	      "background/speculative compilation waits for the normal reserve");
+	const auto demanded = admission.AdmitDemand(now, Words, true, first, now);
+	Check(demanded.has_value(), "a demanded compile is admitted below the reserve");
+	Check(!admission.Admit(now, 1, true, second, now) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Memory,
+	      "speculative work still refuses while the demand compile proceeds");
+	admission.Finish(*demanded);
+
+	constexpr size_t SmallWords = 1;
+	std::vector<uint64_t> tickets;
+	while (const auto ticket = admission.AdmitDemand(now, SmallWords, true, first, now)) tickets.push_back(*ticket);
+	Check(tickets.size() == admission.Limit() + ManifestAdmission::DemandOverflowJobs,
+	      "demand work has a hard ceiling above the normal slot limit");
+	Check(!admission.AdmitDemand(now, Words, true, first, now) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Limit,
+	      "a full demand queue refuses rather than deadlocks");
+	admission.Finish(tickets.back());
+	tickets.pop_back();
+	const auto next = admission.AdmitDemand(now, SmallWords, true, first, now);
+	Check(next.has_value(), "finishing one demanded compile admits the next");
+	if (next) admission.Finish(*next);
+	for (const auto ticket: tickets) admission.Finish(ticket);
+	Check(admission.Running() == 0, "every demanded compile has finished");
+
+	admission.Sample(now + 1s, {.total = 23 * GiB, .available = 64 * ManifestAdmission::MiB,
+	                            .process = 6 * GiB, .busy_cpus = 2.4, .cpus = 16});
+	Check(!admission.AdmitDemand(now + 1s, Words, true, first, now + 1s) &&
+	          admission.LastRefusal() == ManifestAdmission::Refusal::Memory,
+	      "demand still needs its small memory reserve");
+	admission.Sample(now + 2s, {.total = 23 * GiB, .available = 4 * GiB,
+	                            .process = 6 * GiB, .busy_cpus = 2.4, .cpus = 16});
+	const auto recovered = admission.AdmitDemand(now + 2s, Words, true, first, now + 2s);
+	Check(recovered.has_value(), "demand proceeds after reclaim returns available memory");
+	if (recovered) admission.Finish(*recovered);
+}
+
 void TitleJobsDoNotWaitForStartupJobs() {
 	constexpr uint64_t GiB = ManifestAdmission::GiB;
 	const auto now = ManifestAdmission::Clock::time_point {};
@@ -969,6 +1021,7 @@ int main() {
 	AdmissionSettings();
 	MemoryAdmission();
 	AwaitedDriverAdmission();
+	DemandAdmission();
 	TitleJobsDoNotWaitForStartupJobs();
 	DriverCompilationsCappedWhileTitleRuns();
 	PromotedJobsKeepTheCap();

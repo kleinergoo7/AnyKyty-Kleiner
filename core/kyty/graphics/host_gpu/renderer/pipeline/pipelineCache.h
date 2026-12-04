@@ -1314,7 +1314,8 @@ private:
 		uint64_t m_ticket = 0;
 	};
 
-	CompilationTicket AdmitWorker(const std::stop_token& stop, size_t words, bool driver, bool awaited = false);
+	CompilationTicket AdmitWorker(const std::stop_token& stop, size_t words, bool driver, bool awaited = false,
+	                              bool speculative = false, bool background = false);
 	CompilationTicket AdmitOptimization(const std::stop_token& stop, size_t words);
 	struct ManifestStateDeleter {
 		void operator()(ManifestState* state) const;
