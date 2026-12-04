@@ -320,10 +320,12 @@ void RenderContext::ApplyReplayedWrites() {
 		m_replayed_writes_queued.store(0, std::memory_order_release);
 	}
 	ApplyTakenReplayedWrites(writes, false);
+	bool rt_invalidated = false;
 	for (const auto& [begin, end]: invalidations) {
-		(void)m_texture_cache.InvalidateMemory(begin, end - begin);
+		if (m_texture_cache.InvalidateMemory(begin, end - begin)) rt_invalidated = true;
 		m_strict_watch.InvalidateMemory(begin, end - begin);
 	}
+	if (rt_invalidated) m_render_executor.InvalidateRenderTargetMemo();
 }
 
 void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
@@ -346,16 +348,8 @@ void RenderContext::ApplyReplayedWrites(uint64_t vaddr, uint64_t size) {
 
 void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uint64_t>>& writes, bool early) {
 	std::sort(writes.begin(), writes.end());
-	std::vector<std::pair<uint64_t, uint64_t>> invalidations;
-	const auto apply = [&](uint64_t begin, uint64_t end) {
-		m_buffer_cache.ApplyReplayedWrite(begin, end - begin);
-		if (early) {
-			invalidations.emplace_back(begin, end);
-			return;
-		}
-		(void)m_texture_cache.InvalidateMemory(begin, end - begin);
-		m_strict_watch.InvalidateMemory(begin, end - begin);
-	};
+	std::vector<std::pair<uint64_t, uint64_t>> merged;
+	merged.reserve(writes.size());
 	uint64_t begin = 0;
 	uint64_t end   = 0;
 	for (const auto& [address, size]: writes) {
@@ -365,15 +359,27 @@ void RenderContext::ApplyTakenReplayedWrites(std::vector<std::pair<uint64_t, uin
 			continue;
 		}
 		if (end != 0) {
-			apply(begin, end);
+			merged.emplace_back(begin, end);
 		}
 		begin = address;
 		end   = address + size;
 	}
 	if (end != 0) {
-		apply(begin, end);
+		merged.emplace_back(begin, end);
 	}
 	writes.clear();
+	m_buffer_cache.ApplyReplayedWritesBatch(merged);
+	std::vector<std::pair<uint64_t, uint64_t>> invalidations;
+	if (early) {
+		invalidations = std::move(merged);
+	} else {
+		bool rt_invalidated = false;
+		for (const auto& [range_begin, range_end]: merged) {
+			if (m_texture_cache.InvalidateMemory(range_begin, range_end - range_begin)) rt_invalidated = true;
+			m_strict_watch.InvalidateMemory(range_begin, range_end - range_begin);
+		}
+		if (rt_invalidated) m_render_executor.InvalidateRenderTargetMemo();
+	}
 	if (invalidations.empty() || m_gpu == nullptr || !m_gpu->Pipelined()) {
 		return;
 	}
