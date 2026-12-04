@@ -2881,9 +2881,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				mesh_layout_hash = XXH3_64bits(layout_words, sizeof(layout_words));
 			}
 			auto&          stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-			auto [mapped, offset] = stream.Map(bytes, 256, true);
+			// Non-waiting: a wrap here must not submit the tick mid-record, which would
+			// split the per-draw state already recorded above. If the ring is full,
+			// skip this draw instead of risking a mid-record submit.
+			auto [mapped, offset] = stream.Map(bytes, 256, false);
 			if (mapped == nullptr) {
-				Log::WriteToConsoleAndLog("mesh-as-compute: record buffer allocation failed\n");
+				Log::WriteToConsoleAndLog(
+				    "mesh-as-compute: record buffer allocation failed (stream ring full; draw skipped)\n");
 			} else {
 				std::array<uint32_t, ControlWords> control {};
 				control[CGroupCount]    = mesh_groups;
@@ -2915,13 +2919,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				                        RecordPushOffset, RecordPushSize, record.data());
 				vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute,
 				                       pipeline.mesh_compute_pipeline);
-				// Read the writer's actual clamp flag once when a capacity risk was
-				// detected statically. Probe the first megabyte of records so the
-				// group that fired can be identified without a permanent readback.
-				// Reserve the download mapping BEFORE recording the dispatch: MapDownload
-				// can wrap the download ring and submit the current tick, which would
-				// otherwise redirect the copy below into a different buffer and read
-				// stale records. Keep the one-time gate on the probe.
+				// Reserve the download mapping BEFORE recording the dispatch. Use a
+				// non-waiting map: if the ring would wrap, allocate a dedicated
+				// download buffer instead of submitting the current tick. Submitting
+				// here would discard every pipeline/binding/push-constant recorded
+				// above and leave the dispatch with no state.
 				static std::atomic_bool warned_clamp_flag {false};
 				const bool probe_clamp =
 				    capacity_risk && !warned_clamp_flag.load(std::memory_order_relaxed);
@@ -2929,11 +2931,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				StreamBuffer::Download clamp_download {};
 				if (probe_clamp) {
 					clamp_download = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Download)
-					                     .MapDownload(probe_bytes, 64);
-					// MapDownload may wrap the download ring and submit the current
-					// tick. Re-acquire the recording command buffer so the dispatch is
-					// recorded into the live handle rather than the submitted one.
-					vk_buffer = buffer.Handle();
+					                     .MapDownload(probe_bytes, 64, false);
 				}
 				m_context.NoteFirstGuestCommand(false);
 				vk_buffer.dispatch(mesh_groups, draw.instance_count, 1u);
