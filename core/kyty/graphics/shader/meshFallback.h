@@ -55,16 +55,20 @@ inline constexpr uint32_t CGroupCount     = 0;
 inline constexpr uint32_t CInstanceCount  = 1;
 inline constexpr uint32_t CMaxLayers      = 2;
 inline constexpr uint32_t CMaxViewports   = 3;
-// Absolute guest layer base (min base_layer across active attachments) and the
+// Absolute guest layer base (max base_layer across active attachments) and the
 // number of viewports actually configured for this draw.
-inline constexpr uint32_t CLayerBase      = 4;
+inline constexpr uint32_t CLayerBase       = 4;
 inline constexpr uint32_t CActiveViewports = 5;
+// Layered draws only: bit 0 says the draw has a layer window, bit 1 says that
+// window is non-empty. An empty intersection culls every layered primitive.
+inline constexpr uint32_t CLayered          = 6;
+inline constexpr uint32_t CLayerWindowValid = 7;
 
 static_assert(DrawArgsWords == 4u);
 static_assert(WDrawFirstInstance + 1u <= HeaderWords);
 static_assert(WClamped < HeaderWords);
 static_assert(DrawArgsWords * sizeof(uint32_t) == 16u);
-static_assert(ControlWords > CActiveViewports);
+static_assert(ControlWords > CLayerWindowValid);
 
 // Byte offset of group's indirect args inside the stream-arena record block,
 // and the stride between consecutive groups' args.
@@ -122,20 +126,32 @@ constexpr Layout MakeLayout(uint32_t position_and_params, uint32_t max_vertices,
                             uint32_t max_primitives, uint32_t corners,
                             uint32_t clip_distances = 0u, uint32_t cull_distances = 0u) {
 	Layout l {};
-	l.vertex_words   = VertexDistanceBase(position_and_params) + clip_distances + cull_distances;
 	l.max_vertices   = max_vertices;
 	l.max_primitives = max_primitives;
 	l.corners        = corners != 0u ? corners : 3u;
 	l.clip_distances = clip_distances;
 	l.cull_distances = cull_distances;
-	l.vertex_base = HeaderWords;
-	// Guest-declared capacities can overflow 32-bit arithmetic. Compute in 64-bit
-	// and saturate so the host allocation and the compute writer use the same,
-	// validated block size.
-	const uint64_t primitive_base = uint64_t {HeaderWords} + uint64_t {max_vertices} * l.vertex_words;
-	const uint64_t block_words    = primitive_base + uint64_t {max_primitives} * PrimitiveStride;
-	l.primitive_base = static_cast<uint32_t>(std::min<uint64_t>(primitive_base, std::numeric_limits<uint32_t>::max()));
-	l.block_words    = static_cast<uint32_t>(std::min<uint64_t>(block_words, std::numeric_limits<uint32_t>::max()));
+	l.vertex_base    = HeaderWords;
+	// Guest-declared capacities can overflow 32-bit arithmetic. Reject such a
+	// layout outright (block_words == 0) instead of saturating the two fields
+	// independently, which would invert the primitive_base < block_words
+	// invariant and make the host allocate a huge record buffer for an empty
+	// draw. All products are bounds-checked in 64-bit before being performed.
+	const uint64_t max_word = std::numeric_limits<uint32_t>::max();
+	const uint64_t vertex_words =
+	    uint64_t {position_and_params} * 4u + uint64_t {clip_distances} + cull_distances;
+	if (vertex_words > max_word ||
+	    (vertex_words != 0u && uint64_t {max_vertices} > (max_word - HeaderWords) / vertex_words)) {
+		return l;
+	}
+	const uint64_t primitive_base = uint64_t {HeaderWords} + uint64_t {max_vertices} * vertex_words;
+	if (uint64_t {max_primitives} > (max_word - primitive_base) / PrimitiveStride) {
+		return l;
+	}
+	const uint64_t block_words = primitive_base + uint64_t {max_primitives} * PrimitiveStride;
+	l.vertex_words   = static_cast<uint32_t>(vertex_words);
+	l.primitive_base = static_cast<uint32_t>(primitive_base);
+	l.block_words    = static_cast<uint32_t>(block_words);
 	return l;
 }
 

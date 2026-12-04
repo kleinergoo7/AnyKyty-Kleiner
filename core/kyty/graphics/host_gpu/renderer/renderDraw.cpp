@@ -2428,24 +2428,40 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	                        [](const auto& output) {
 		                        return output.kind == ShaderRecompiler::IR::StageOutputKind::Layer;
 	                        });
-	uint32_t render_layers     = std::numeric_limits<uint32_t>::max();
-	uint32_t render_layer_base = std::numeric_limits<uint32_t>::max();
+	uint32_t render_layers = std::numeric_limits<uint32_t>::max();
+	// A layered draw may only route primitives to layers present in every
+	// attachment: the window is the intersection of the attachment views,
+	// [max(base_layer_i), min(base_layer_i + layer_count_i)). render_layers keeps
+	// the old minimum count for the native layer-splitting path.
+	uint32_t     layer_window_base = 0;
+	uint64_t     layer_window_end  = std::numeric_limits<uint64_t>::max();
+	bool         have_layer_view  = false;
+	const auto note_layer_view = [&](const auto& view) {
+		have_layer_view   = true;
+		render_layers     = std::min(render_layers, view.layer_count);
+		layer_window_base = std::max(layer_window_base, view.base_layer);
+		// Both fields are 32-bit, so the sum cannot wrap in 64-bit arithmetic.
+		layer_window_end = std::min(layer_window_end,
+		                            uint64_t {view.base_layer} + uint64_t {view.layer_count});
+	};
 	for (uint32_t i = 0; i < m_draw_targets->color_count; i++) {
-		const auto& view = m_draw_targets->colors[i].desc.view_info;
-		render_layers    = std::min(render_layers, view.layer_count);
-		render_layer_base = std::min(render_layer_base, view.base_layer);
+		note_layer_view(m_draw_targets->colors[i].desc.view_info);
 	}
 	if (m_draw_targets->depth.image_id) {
-		const auto& view = m_draw_targets->depth.desc.view_info;
-		render_layers    = std::min(render_layers, view.layer_count);
-		render_layer_base = std::min(render_layer_base, view.base_layer);
+		note_layer_view(m_draw_targets->depth.desc.view_info);
 	}
-	if (render_layers == std::numeric_limits<uint32_t>::max()) {
-		render_layers = 1u;
+	if (!have_layer_view || render_layers == std::numeric_limits<uint32_t>::max()) {
+		render_layers     = 1u;
+		layer_window_base = 0u;
+		layer_window_end  = 1u;
 	}
-	if (render_layer_base == std::numeric_limits<uint32_t>::max()) {
-		render_layer_base = 0u;
-	}
+	const bool layer_window_valid = layer_window_end > layer_window_base;
+	const uint32_t layer_window_count = layer_window_valid
+	    ? static_cast<uint32_t>(std::min<uint64_t>(layer_window_end - layer_window_base,
+	                                               std::numeric_limits<uint32_t>::max()))
+	    : 1u;
+	const bool layered_draw = mesh_exports_layer &&
+	    (render_layers > 1u || layer_window_base != 0u || !layer_window_valid);
 	const uint32_t max_mesh_layers   = limits.maxMeshOutputLayers;
 	// The readback VS ignores layer/clip/cull outputs; native layer windows only
 	// apply to the real mesh pipeline.
@@ -2872,9 +2888,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				std::array<uint32_t, ControlWords> control {};
 				control[CGroupCount]    = mesh_groups;
 				control[CInstanceCount] = draw.instance_count;
-				control[CMaxLayers]     = std::max<uint32_t>(render_layers, 1u);
-				control[CMaxViewports]  = std::max<uint32_t>(1u, compute_limits.maxViewports);
-				control[CLayerBase]     = render_layer_base;
+				control[CMaxLayers]        = layer_window_count;
+				control[CMaxViewports]     = std::max<uint32_t>(1u, compute_limits.maxViewports);
+				control[CLayerBase]        = layer_window_base;
+				control[CLayered]          = layered_draw ? 1u : 0u;
+				control[CLayerWindowValid] = layer_window_valid ? 1u : 0u;
 				control[CActiveViewports] = std::clamp<uint32_t>(
 				    m_context.GetCommandScheduler().GetDynamicState().num_viewports, 1u,
 				    control[CMaxViewports]);
@@ -2897,50 +2915,58 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				                        RecordPushOffset, RecordPushSize, record.data());
 				vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute,
 				                       pipeline.mesh_compute_pipeline);
-				m_context.NoteFirstGuestCommand(false);
-				vk_buffer.dispatch(mesh_groups, draw.instance_count, 1u);
 				// Read the writer's actual clamp flag once when a capacity risk was
 				// detected statically. Probe the first megabyte of records so the
 				// group that fired can be identified without a permanent readback.
+				// Reserve the download mapping BEFORE recording the dispatch: MapDownload
+				// can wrap the download ring and submit the current tick, which would
+				// otherwise redirect the copy below into a different buffer and read
+				// stale records. Keep the one-time gate on the probe.
 				static std::atomic_bool warned_clamp_flag {false};
-				if (capacity_risk && !warned_clamp_flag.load(std::memory_order_relaxed)) {
-					const uint64_t probe_bytes = std::min<uint64_t>(record_bytes, 1u << 20u);
-					auto download = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Download)
-					                    .MapDownload(probe_bytes, 64);
-					if (download.buffer != nullptr) {
-						download.buffer->CopyFrom(buffer, stream,
-						                          offset + uint64_t {ControlWords} * sizeof(uint32_t),
-						                          download.offset, probe_bytes);
-						vk::BufferMemoryBarrier host_read {};
-						host_read.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
-						host_read.dstAccessMask       = vk::AccessFlagBits::eHostRead;
-						host_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-						host_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-						host_read.buffer              = download.buffer->Handle();
-						host_read.offset              = download.offset;
-						host_read.size                = probe_bytes;
-						vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-						                          vk::PipelineStageFlagBits::eHost,
-						                          vk::DependencyFlags {}, 0, nullptr, 1, &host_read,
-						                          0, nullptr);
-						warned_clamp_flag.store(true, std::memory_order_relaxed);
-						m_context.GetCommandScheduler().DeferHostOperation(
-						    [download = std::move(download), probe_bytes,
-						     block_words = layout.block_words]() mutable {
-							    download.buffer->Invalidate(download.offset, probe_bytes);
-							    const auto* words = reinterpret_cast<const uint32_t*>(download.mapped);
-							    const auto group_stride = uint64_t {block_words} * sizeof(uint32_t);
-							    if (group_stride == 0) return;
-							    for (uint64_t group = 0; group < probe_bytes / group_stride; ++group) {
-								    const auto word = group * block_words + WClamped;
-								    if (word < probe_bytes / sizeof(uint32_t) && words[word] != 0u) {
-									    LOGF("mesh-as-compute: writer clamped group %llu (WClamped set)\n",
-									         static_cast<unsigned long long>(group));
-									    break;
-								    }
+				const bool probe_clamp =
+				    capacity_risk && !warned_clamp_flag.load(std::memory_order_relaxed);
+				const uint64_t probe_bytes = std::min<uint64_t>(record_bytes, 1u << 20u);
+				StreamBuffer::Download clamp_download {};
+				if (probe_clamp) {
+					clamp_download = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Download)
+					                     .MapDownload(probe_bytes, 64);
+				}
+				m_context.NoteFirstGuestCommand(false);
+				vk_buffer.dispatch(mesh_groups, draw.instance_count, 1u);
+				if (probe_clamp && clamp_download.buffer != nullptr) {
+					auto download = std::move(clamp_download);
+					download.buffer->CopyFrom(buffer, stream,
+					                          offset + uint64_t {ControlWords} * sizeof(uint32_t),
+					                          download.offset, probe_bytes);
+					vk::BufferMemoryBarrier host_read {};
+					host_read.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+					host_read.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+					host_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					host_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					host_read.buffer              = download.buffer->Handle();
+					host_read.offset              = download.offset;
+					host_read.size                = probe_bytes;
+					vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+					                          vk::PipelineStageFlagBits::eHost,
+					                          vk::DependencyFlags {}, 0, nullptr, 1, &host_read,
+					                          0, nullptr);
+					warned_clamp_flag.store(true, std::memory_order_relaxed);
+					m_context.GetCommandScheduler().DeferHostOperation(
+					    [download = std::move(download), probe_bytes,
+					     block_words = layout.block_words]() mutable {
+						    download.buffer->Invalidate(download.offset, probe_bytes);
+						    const auto* words = reinterpret_cast<const uint32_t*>(download.mapped);
+						    const auto group_stride = uint64_t {block_words} * sizeof(uint32_t);
+						    if (group_stride == 0) return;
+						    for (uint64_t group = 0; group < probe_bytes / group_stride; ++group) {
+							    const auto word = group * block_words + WClamped;
+							    if (word < probe_bytes / sizeof(uint32_t) && words[word] != 0u) {
+								    LOGF("mesh-as-compute: writer clamped group %llu (WClamped set)\n",
+								         static_cast<unsigned long long>(group));
+								    break;
 							    }
-						    });
-					}
+						    }
+					    });
 				}
 				if (GpuBreadcrumbs::Enabled()) {
 					GpuBreadcrumbs::Entry entry {};
