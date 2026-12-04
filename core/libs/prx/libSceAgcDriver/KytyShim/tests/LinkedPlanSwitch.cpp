@@ -260,6 +260,7 @@ void UnlockedRefreshAndResolveOverlap() {
 	Memory           memory {{FirstLeaf, FirstCode}, {SecondLeaf, SecondCode}};
 	std::mutex       program_lock;
 	std::atomic_bool stop {false};
+	std::atomic_bool resolver_failed {false};
 	std::atomic_uint resolved {0};
 
 	std::thread resolver([&] {
@@ -283,6 +284,7 @@ void UnlockedRefreshAndResolveOverlap() {
 			IR::ResourceSpecialization specialization;
 			if (!IR::MaterializeResources(*plan, runtime, resources, specialization)) {
 				Check(false, "resolve materializes resources against immutable held plan");
+				resolver_failed.store(true, std::memory_order_relaxed);
 				break;
 			}
 			{
@@ -298,7 +300,10 @@ void UnlockedRefreshAndResolveOverlap() {
 	});
 
 	IR::UsePlanScratchSlot(2u);
-	for (uint32_t iter = 0; iter < 64u; ++iter) {
+	for (uint32_t iter = 0;
+	     iter < 64u || (resolved.load(std::memory_order_relaxed) == 0u &&
+	                    !resolver_failed.load(std::memory_order_relaxed) && iter < (1u << 20u));
+	     ++iter) {
 		const bool           first     = iter % 2u == 0u;
 		const auto           user_data = UserData(first ? FirstLeaf : SecondLeaf);
 		const IR::SrtRuntime runtime {.user_data                  = user_data,
