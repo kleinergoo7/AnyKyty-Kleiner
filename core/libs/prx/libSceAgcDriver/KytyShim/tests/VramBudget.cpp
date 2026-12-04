@@ -712,6 +712,7 @@ const char* CheckGuestEviction(GraphicContext& graphics, RenderContext& renderer
 	if (!VramBudgetTestAccess::IsImageRegistered(textures, mixed)) {
 		return "GC discarded an image with GPU writes and mixed ownership";
 	}
+	VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 0);
 	return nullptr;
 }
 
