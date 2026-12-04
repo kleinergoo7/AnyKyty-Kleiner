@@ -296,7 +296,10 @@ struct VramBudgetTestAccess {
 		if (!(pinned && expirable && cleared.size() == 1 && cleared[0].first == address)) {
 			return false;
 		}
-		if ((address % block) != 0 || 2 * block > guest_bytes || buffers.m_guest_mirror->BoundBytes() != 0 ||
+		bool requested = false;
+		buffers.m_guest_mirror->ForEachRequested(buffers.m_guest_mirror->Base(), buffers.m_guest_mirror->GuestSpan(),
+		                                         [&](uint64_t, uint64_t) { requested = true; });
+		if ((address % block) != 0 || 2 * block > guest_bytes || requested ||
 		    !buffers.m_guest_mirror->Holds(address, 2 * block)) {
 			return true;
 		}
