@@ -193,7 +193,7 @@ const char* CheckFill(GraphicContext& graphics, uint64_t address) {
 	const auto              base_job = [&](uint32_t view, uint32_t first, uint32_t step, uint32_t count, uint32_t key_words,
 	                          uint32_t profile) {
 		const auto& table = tables[view];
-		Slots::Job  job {.table       = mirror->DeviceAddress() + mirror->Offset(address + table.offset),
+		Slots::Job  job {.table       = mirror->Storage(mirror->Offset(address + table.offset)).address,
 		                 .slots       = 0,
 		                 .guest       = address + table.offset,
 		                 .table_words = static_cast<uint32_t>(table.bytes / 4u),

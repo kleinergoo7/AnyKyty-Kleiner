@@ -2897,8 +2897,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReach(uint64_t vaddr, uint64_t s
 	                   : ObtainRangeWithProvenWrites(reach.address, reach.size, writes);
 	const auto [base_buffer, base] = StorageRange(vaddr);
 	const auto [reach_buffer, reach_offset] = StorageRange(reach.address);
-	EXIT_IF(buffer != reach_buffer || offset != reach_offset || base_buffer != reach_buffer ||
-	        reach_offset != base + (reach.address - vaddr));
+	if (buffer != reach_buffer || offset != reach_offset || base_buffer != reach_buffer) {
+		// The reach window crosses a segment boundary; a single VkBuffer copy cannot
+		// represent it. Fall back to the ordinary single-segment range.
+		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
+	}
+	EXIT_IF(reach_offset != base + (reach.address - vaddr));
 	return {base_buffer, base};
 }
 

@@ -682,7 +682,9 @@ bool GuestMirror::CreateBuffers() {
 	m_segment_bits   = m_segment_count > 1 && slots != 0 && std::has_single_bit(slots)
 	                       ? static_cast<uint32_t>(std::countr_zero(slots))
 	                       : 0;
-	EXIT_IF(m_segment_count > 1 && m_segment_bits == 0);
+	// slots == 1 is valid for a multi-segment mirror and yields bits == 0; only a
+	// segment smaller than one window (slots == 0) is unusable.
+	EXIT_IF(m_segment_count > 1 && slots == 0);
 	const vk::FenceCreateInfo         fence_info {};
 	vk::SemaphoreTypeCreateInfo       timeline {.semaphoreType = vk::SemaphoreType::eTimeline, .initialValue = 0};
 	const vk::SemaphoreCreateInfo     semaphore_info {.pNext = &timeline};
