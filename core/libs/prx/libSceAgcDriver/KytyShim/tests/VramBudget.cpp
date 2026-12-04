@@ -1035,9 +1035,11 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 	}
 	const auto* failure = address == 0 ? CheckVramBudget(graphics, textures, renderer.GetBufferCache())
 	                                  : CheckGuestEviction(graphics, renderer, address);
-	if (failure == nullptr && address != 0 &&
-	    !VramBudgetTestAccess::CheckRefaultedMirrorPins(renderer, address, GuestBytes)) {
-		failure = "refaulted mirror block pins did not respect pinning, expiry, or clearing";
+	if (failure == nullptr && address != 0) {
+		VramBudgetTestAccess::SetReportedMemory(graphics, 6 * GiB, 0);
+		if (!VramBudgetTestAccess::CheckRefaultedMirrorPins(renderer, address, GuestBytes)) {
+			failure = "refaulted mirror block pins did not respect pinning, expiry, or clearing";
+		}
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
