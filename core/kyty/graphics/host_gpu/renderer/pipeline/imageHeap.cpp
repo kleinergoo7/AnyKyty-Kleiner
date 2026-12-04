@@ -382,6 +382,7 @@ ImageHeap::~ImageHeap() {
 
 void ImageHeap::BeginDraw() {
 	++m_draw;
+	if (!m_repends.empty()) FlushRepends();
 	m_have_fallback = false;
 	m_active.clear();
 	m_active_lists.clear();
