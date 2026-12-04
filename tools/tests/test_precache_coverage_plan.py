@@ -63,6 +63,20 @@ class CoveragePlanTest(unittest.TestCase):
         errors = coverage_plan.verify(resumed, self.source)
         self.assertEqual(errors, [])
 
+    def test_advance_does_not_recertify_stale_batch(self):
+        state = Path(self.tmp.name) / "state.json"
+        state.write_text(json.dumps({"done": ["0001"], "done_hashes": {"0001": "0" * 64}}))
+        result = coverage_plan.advance(self.plan, state, "0002")
+        self.assertEqual(result["done"], ["0002"])
+        self.assertNotIn("0001", result["done_hashes"])
+
+    def test_done_status_requires_hash(self):
+        plan = json.loads(json.dumps(self.plan))
+        plan["batches"][0]["status"] = "done"
+        plan["done"] = ["0001"]
+        plan["next_batch"] = "0002"
+        self.assertTrue(any("hash does not match" in error for error in coverage_plan.verify(plan, self.source)))
+
     def test_duplicate_and_bad_next(self):
         plan = json.loads(json.dumps(self.plan))
         plan["batches"][1]["pipelines"].append(plan["batches"][0]["pipelines"][0])
