@@ -160,6 +160,7 @@ struct SrtWalkerGuestMemory {
 void SetSrtWalkerGuestMemory(const SrtWalkerGuestMemory& memory);
 #if defined(ANYPS5_KYTY)
 [[nodiscard]] std::vector<uint64_t>& SrtDeferredLoadsOfThread();
+[[nodiscard]] std::vector<std::pair<uint64_t, uint32_t>>& SrtDeferredSlotsOfThread();
 [[nodiscard]] std::vector<uint64_t>& SrtAroundLoadsOfThread();
 #endif
 uint32_t SrtWalkerLoadLength(uint64_t rip);
