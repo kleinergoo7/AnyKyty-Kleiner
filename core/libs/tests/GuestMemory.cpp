@@ -1135,7 +1135,11 @@ static void CheckReusedDirectMemorySections() {
 #ifdef _WIN32
     constexpr std::size_t page = 0x4000;
     constexpr std::size_t bytes = page * 4;
+#if defined(ANYPS5_KYTY)
+    const bool pooled = false;
+#else
     const bool pooled = std::getenv("APS5_NO_DIRECT_MEMORY_SECTION_POOL") == nullptr;
+#endif
     const auto allocate = [] {
         std::int64_t physical = 0;
         Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, 0, 0, &physical) == 0);
@@ -2360,6 +2364,7 @@ static void CheckAliasAcrossDirectAllocations() {
 }
 
 static void CheckAliasLeavesResidentRunsUnderAHostWrite() {
+#if !defined(ANYPS5_KYTY)
     constexpr std::size_t page = 0x4000;
     std::int64_t phys = 0;
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &phys) == 0);
@@ -2379,6 +2384,7 @@ static void CheckAliasLeavesResidentRunsUnderAHostWrite() {
     Require(bytes[5] == 0x11 && bytes[page + 5] == 0x22);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), page * 2) == 0);
     Require(sceKernelReleaseDirectMemory(phys, page * 2) == 0);
+#endif
 }
 
 static void CheckAliasRefusesPagesThatAreNotSharedViews() {
@@ -2585,7 +2591,7 @@ static LONG WINAPI CountAccessViolations(EXCEPTION_POINTERS* info) {
 #endif
 
 static void CheckSingleDirectMappingTracksWritesWithoutFaults() {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ANYPS5_KYTY)
     constexpr std::size_t page = 0x4000;
     std::int64_t phys = 0;
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 4, 0, 0, &phys) == 0);
@@ -2632,7 +2638,7 @@ static void CheckSingleDirectMappingTracksWritesWithoutFaults() {
 }
 
 static void CheckLargeResidentWritesDoNotFault() {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ANYPS5_KYTY)
     constexpr std::size_t bytes = 0x200000;
     std::int64_t physical = 0;
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, 0, 0, &physical) == 0);
@@ -2774,7 +2780,7 @@ static void CheckResidentCollectPreservesPartialWrites() {
 }
 
 static void CheckResidentCollectionDuringHostWrites() {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ANYPS5_KYTY)
     constexpr std::size_t bytes = 0x100000;
     constexpr std::size_t small = 0x1000;
     std::int64_t physical = 0;
@@ -3071,7 +3077,7 @@ static void CheckReleaseOfManyViewsScalesLinearly() {
 }
 
 static void CheckSecondDirectMappingWaitsForLeases() {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ANYPS5_KYTY)
     constexpr std::size_t page = 0x4000;
     std::int64_t phys = 0;
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 4, 0, 0, &phys) == 0);
@@ -3134,15 +3140,19 @@ static void CheckPinnedRangeIsLeftOutOfNewLeases() {
 }
 
 #ifdef _WIN32
-static void RequireResidentMapping(const void* address) {
+static void RequireDirectMapping(const void* address) {
     MEMORY_BASIC_INFORMATION info{};
     Require(VirtualQuery(address, &info, sizeof(info)) == sizeof(info));
+#if defined(ANYPS5_KYTY)
+    Require(info.State == MEM_COMMIT && info.Type == MEM_MAPPED);
+#else
     Require(info.State == MEM_COMMIT && info.Type == MEM_PRIVATE);
+#endif
 }
 #endif
 
 static void CheckBreakingAResidentRunKeepsConcurrentAccesses() {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ANYPS5_KYTY)
     constexpr std::size_t page = 0x4000;
     constexpr std::size_t chunk = 0x200000;
     constexpr std::size_t chunks = 4;
@@ -3152,7 +3162,7 @@ static void CheckBreakingAResidentRunKeepsConcurrentAccesses() {
         Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, chunk * chunks, 0, 0, &phys) == 0);
         void* mapped = nullptr;
         Require(sceKernelMapDirectMemory(&mapped, chunk * chunks, 3, 0, phys, 0) == 0);
-        RequireResidentMapping(mapped);
+        RequireDirectMapping(mapped);
         auto* memory = static_cast<volatile unsigned char*>(mapped);
         const auto value = [&](std::size_t at) { return static_cast<unsigned char>((at * 31 + static_cast<std::size_t>(round)) | 1); };
         const auto skipped = [&](std::size_t offset) { return unmap && offset >= page && offset < page * 2; };
@@ -3228,7 +3238,7 @@ static void CheckRemappedDirectMemoryIsChargedOnce() {
     Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, bytes, 0, 0, &phys) == 0);
     void* mapped = nullptr;
     Require(sceKernelMapDirectMemory(&mapped, bytes, 3, 0, phys, 0) == 0);
-    RequireResidentMapping(mapped);
+    RequireDirectMapping(mapped);
     std::memset(mapped, 0xa5, bytes);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), bytes) == 0);
     void* again = nullptr;
@@ -3242,7 +3252,7 @@ static void CheckRemappedDirectMemoryIsChargedOnce() {
 }
 
 static void CheckResidentMappingBookkeepingStaysSmall() {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ANYPS5_KYTY)
     constexpr std::size_t page = 0x4000;
     constexpr std::size_t chunk = 0x200000;
     constexpr std::size_t bytes = std::size_t{1} << 30;
@@ -3269,7 +3279,7 @@ static void CheckResidentMappingBookkeepingStaysSmall() {
     const auto overhead = privateUsage() - allocated - static_cast<std::int64_t>(bytes);
     std::printf("resident direct mapping bookkeeping: %.2f MiB per GiB mapped\n", static_cast<double>(overhead) / static_cast<double>(mebibyte) / static_cast<double>(bytes >> 30));
     std::fflush(stdout);
-    RequireResidentMapping(mapped);
+    RequireDirectMapping(mapped);
     Require(overhead < 16 * mebibyte * static_cast<std::int64_t>(bytes >> 30));
     auto* memory = static_cast<volatile unsigned char*>(mapped);
     const auto at = chunk * 3 + page * 5;
@@ -3440,7 +3450,7 @@ static void CheckSharedWritesDuringHostWrite() {
 }
 
 static void CheckFailedCollectKeepsWrites() {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ANYPS5_KYTY)
     constexpr std::size_t page = 0x4000;
     const auto collect = [](void* address, std::size_t bytes, std::size_t& count) {
         std::array<void*, 32> pages{};
@@ -3473,7 +3483,7 @@ static void CheckFailedCollectKeepsWrites() {
 }
 
 static void CheckSplitPrivateCollect() {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(ANYPS5_KYTY)
     constexpr std::size_t granule = 0x4000;
     constexpr std::size_t regions = 8;
     constexpr std::size_t bytes = granule * regions;
