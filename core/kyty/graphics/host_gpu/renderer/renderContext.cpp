@@ -128,6 +128,7 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 
 bool RenderContext::ShutdownGpu(bool closing_process) {
 	if (closing_process) {
+		Common::FrameProfile::Stop();
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 		const auto defer = [this](const char* reason) {
 			m_pipeline_cache.FlushManifestRecording();

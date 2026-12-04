@@ -3,6 +3,8 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "common/frameProfile.h"
+#include "common/skipLog.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -910,13 +912,25 @@ void BoundedRendererShutdown() {
 			g_gate.real                                            = previous_real;
 		}
 	} gate_scope;
+	const auto unique_id = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto profile_dir =
+	    std::filesystem::temp_directory_path() / ("kyty-deferred-profile-" + std::to_string(unique_id));
+	struct TempDirCleanup {
+		std::filesystem::path path;
+		~TempDirCleanup() {
+			std::error_code error;
+			std::filesystem::remove_all(path, error);
+		}
+	} profile_cleanup {profile_dir};
+	Require(Common::FrameProfile::Start(profile_dir.string(), 0, 300),
+	        "could not start frame profile for deferred shutdown test");
+	Common::FrameProfile::EndFrame(-1);
 	const auto    code = EmptyComputeShader();
 	const Module  blocked(gpu.graphics, code, 0xa5c00f1u);
 	RenderContext renderer(gpu.graphics, {});
 	struct GateReset {
 		~GateReset() { SetGate(true); }
 	} gate_reset;
-	const auto unique_id = std::chrono::steady_clock::now().time_since_epoch().count();
 	const auto record_path =
 	    std::filesystem::temp_directory_path() / ("kyty-deferred-shutdown-" + std::to_string(unique_id) + ".kpm");
 	struct TempFileCleanup {
@@ -948,6 +962,19 @@ void BoundedRendererShutdown() {
 	Check(!stopped, "ShutdownGpu(true) completed while a compile worker was still blocked");
 	Check(elapsed < 4s, "ShutdownGpu(true) exceeded the 2 s budget while blocked in compile");
 	Check(!renderer.GetGpu().IsStopping(), "ShutdownGpu(true) stopped the GPU after deferring on compile workers");
+	Check(!Common::FrameProfile::On(), "deferred ShutdownGpu(true) left frame profiling active");
+	Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::CompileCancelled, 0xa5c00f1u);
+	Check(std::filesystem::exists(profile_dir / "frames.jsonl"),
+	      "deferred ShutdownGpu(true) did not write frames.jsonl");
+	Check(std::filesystem::exists(profile_dir / "report.md"),
+	      "deferred ShutdownGpu(true) did not write report.md");
+	if (std::filesystem::exists(profile_dir / "report.md")) {
+		std::ifstream report_in(profile_dir / "report.md");
+		const std::string report((std::istreambuf_iterator<char>(report_in)), std::istreambuf_iterator<char>());
+		Check(report.find("rendering: failed") == std::string::npos &&
+		          report.find("compile-cancelled") == std::string::npos,
+		      "deferred ShutdownGpu(true) recorded compile-cancelled skips in report.md");
+	}
 	Check(std::filesystem::exists(record_path),
 	      "deferred ShutdownGpu(true) did not write the manifest recording file");
 	if (std::filesystem::exists(record_path)) {
@@ -1842,6 +1869,7 @@ int Run(GraphicContext& graphics) {
 constexpr const char* SigtermName = "kyty_shim_async_pipeline_sigterm";
 std::future<ComputeWait>* g_sigterm_wait = nullptr;
 std::chrono::steady_clock::time_point g_sigterm_sent;
+std::filesystem::path* g_sigterm_profile_dir = nullptr;
 
 void CheckSigterm() {
 	const bool woken = g_sigterm_wait->wait_for(5s) == std::future_status::ready;
@@ -1858,6 +1886,29 @@ void CheckSigterm() {
 		std::fflush(stderr);
 		std::_Exit(1);
 	}
+	Common::SkipLog::Lost(Common::SkipLog::Kind::Dispatch, Common::SkipLog::Cause::CompileCancelled, 0xa5c0006u);
+	if (Common::FrameProfile::On()) {
+		std::fprintf(stderr, "FAILED: %s: SIGTERM left frame profiling active\n", SigtermName);
+		std::fflush(stderr);
+		std::_Exit(1);
+	}
+	const auto report_path = *g_sigterm_profile_dir / "report.md";
+	std::error_code error;
+	if (!std::filesystem::exists(report_path, error)) {
+		std::fprintf(stderr, "FAILED: %s: SIGTERM did not write report.md\n", SigtermName);
+		std::fflush(stderr);
+		std::_Exit(1);
+	}
+	std::ifstream report_in(report_path);
+	const std::string report((std::istreambuf_iterator<char>(report_in)), std::istreambuf_iterator<char>());
+	report_in.close();
+	std::filesystem::remove_all(*g_sigterm_profile_dir, error);
+	if (report.find("rendering: failed") != std::string::npos ||
+	    report.find("compile-cancelled") != std::string::npos) {
+		std::fprintf(stderr, "FAILED: %s: SIGTERM recorded compile-cancelled skips in report.md\n", SigtermName);
+		std::fflush(stderr);
+		std::_Exit(1);
+	}
 	std::printf("%s: SIGTERM ended the compile wait in %.1f ms\n%s: ok\n", SigtermName, woken_ms, SigtermName);
 	std::fflush(stdout);
 }
@@ -1868,6 +1919,13 @@ int RunSigterm(GraphicContext& graphics) {
 	graphics.image_heap_layout = ImageHeap::CreateLayout(graphics);
 	g_gate.real = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines;
 	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateComputePipelines = GatedCreateComputePipelines;
+	const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+	g_sigterm_profile_dir =
+	    new std::filesystem::path(std::filesystem::temp_directory_path() /
+	                              ("kyty-sigterm-profile-" + std::to_string(stamp)));
+	Require(Common::FrameProfile::Start(g_sigterm_profile_dir->string(), 0, 300),
+	        "could not start frame profile for SIGTERM test");
+	Common::FrameProfile::EndFrame(-1);
 	auto* heap   = new NoImageHeap;
 	auto* module = new Module(graphics, code, 0xa5c0006u);
 	auto* cache  = new PipelineCache(graphics, heap, {}, true, 1, 1);
@@ -1921,6 +1979,8 @@ extern "C" int RunKytyAsyncPipelineWaitsTest() {
 		const Common::SoftExitScope soft_exit;
 		Common::InitializeThreads();
 		KytyShim::StartRuntime();
+		BoundedRendererShutdown();
+		if (g_failures != 0) return 1;
 		{
 			Device      device;
 			std::string error;
@@ -1933,7 +1993,6 @@ extern "C" int RunKytyAsyncPipelineWaitsTest() {
 			}
 			if (Run(device.graphics) != 0) return 1;
 		}
-		BoundedRendererShutdown();
 		if (g_failures != 0) return 1;
 		std::printf("%s: ok\n", Name);
 		return 0;

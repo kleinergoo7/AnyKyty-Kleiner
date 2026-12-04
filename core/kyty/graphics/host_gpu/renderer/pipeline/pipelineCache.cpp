@@ -2578,7 +2578,10 @@ void PipelineCache::CancelCompileWaits() {
 }
 
 void PipelineCache::CancelCompileWaitsOn(std::stop_token stop) {
-	m_cancel_on_stop.emplace(std::move(stop), std::function<void()>([this] { CancelCompileWaits(); }));
+	m_cancel_on_stop.emplace(std::move(stop), std::function<void()>([this] {
+		Common::FrameProfile::Stop();
+		CancelCompileWaits();
+	}));
 }
 
 bool PipelineCache::StopCompileWorkersUntil(std::chrono::steady_clock::time_point deadline) {
