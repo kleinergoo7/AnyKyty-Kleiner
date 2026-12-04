@@ -781,7 +781,7 @@ bool GuestMirror::WindowInFlight(uint32_t window) const noexcept {
 	       m_unbind_pending[window].load(std::memory_order_acquire) != 0;
 }
 
-bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
+bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Reclaimer& reclaimer) {
 	if (!Holds(address, size)) return false;
 	if (!m_windows) return true;
 	constexpr auto bits  = MirrorWindowTable::WindowBits;
@@ -796,13 +796,11 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 	}
 	const auto first = (address - m_base) >> bits;
 	const auto last  = (address - m_base + size - 1) >> bits;
-	std::vector<MirrorWindowTable::Move> moves;
-	std::vector<uint32_t>                dropped;
 	// A window may be dropped only when none of its mirror blocks are requested and no sparse unbind of them is
 	// still in flight: then no shader-visible residency word refers to its slot, and the next GPU access re-admits
 	// and re-binds it.
 	const auto droppable = [this](uint32_t window) { return !WindowBound(window) && !WindowInFlight(window); };
-	if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable)) {
+	const auto apply = [&](std::vector<MirrorWindowTable::Move>& moves, std::vector<uint32_t>& dropped) {
 		for (const auto& move: moves) {
 			::Log::WriteToConsoleAndLog(fmt::format(
 			    "[kyty-mirror] guest range {:#x}+{:#x}: window {:#x} (no GPU use yet) moved from slot {:#x} to slot {:#x} {}\n", address,
@@ -816,10 +814,42 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin) {
 			const auto begin = m_base + (uint64_t {window} << bits);
 			Disown(begin, std::min(begin + WindowSize, m_base + m_guest_span));
 			::Log::WriteToConsoleAndLog(fmt::format(
-			    "[kyty-mirror] guest range {:#x}+{:#x}: dropped window {:#x} from its former slot (no resident blocks) to admit the range\n",
+			    "[kyty-mirror] guest range {:#x}+{:#x}: dropped window {:#x} from its former slot to admit the range\n",
 			    address, size, begin));
 		}
+	};
+	std::vector<MirrorWindowTable::Move> moves;
+	std::vector<uint32_t>                dropped;
+	if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable)) {
+		apply(moves, dropped);
 		return true;
+	}
+	// Normal placement can fail when the only place for the range is occupied by resident, unpinned windows.
+	// Plan which of them to vacate, ask the owner of the residency metadata to unbind/download them, wait until
+	// every queued sparse unbind has passed its fence, and only then retry admission. Each attempt frees at least
+	// one planned window, so this terminates even when concurrent requests pin some of the plan.
+	if (reclaimer) {
+		constexpr unsigned MaxReclaimAttempts = 8;
+		for (unsigned attempt = 0; attempt < MaxReclaimAttempts; ++attempt) {
+			std::vector<uint32_t> reclaim;
+			if (!m_windows->PlanReclaim(address - m_base, size, &reclaim)) break;
+			std::vector<uint64_t> windows;
+			windows.reserve(reclaim.size());
+			for (const auto window: reclaim) windows.push_back(m_base + (uint64_t {window} << bits));
+			::Log::WriteToConsoleAndLog(fmt::format(
+			    "[kyty-mirror] guest range {:#x}+{:#x}: reclaiming {} resident unpinned window(s) to admit the range\n",
+			    address, size, windows.size()));
+			if (!reclaimer(windows)) break;
+			// The callback unbinds the blocks, but the binder owns the actual vkQueueBindSparse/fence pair.
+			// Do not let the table reuse a slot while one of its unbinds is still in flight.
+			WaitIdle();
+			moves.clear();
+			dropped.clear();
+			if (m_windows->Map(address - m_base, size, pin, &moves, &dropped, droppable)) {
+				apply(moves, dropped);
+				return true;
+			}
+		}
 	}
 	const auto use = [&](uint64_t window) {
 		return m_windows->Pinned(window << bits) ? "GPU work" : "no GPU use yet";

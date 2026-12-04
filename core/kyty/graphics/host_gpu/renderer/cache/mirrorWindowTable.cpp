@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/cache/mirrorWindowTable.h"
 
+#include <algorithm>
 #include <atomic>
 #include <utility>
 
@@ -73,6 +74,60 @@ void MirrorWindowTable::Free(uint64_t relative) {
 	std::atomic_ref<uint8_t>(m_pinned[relative >> WindowBits]).store(0, std::memory_order_release);
 	std::atomic_ref<uint32_t>(window).store(0, std::memory_order_release);
 	std::atomic_ref<uint32_t>(m_guest_windows[entry - 1]).store(0, std::memory_order_release);
+}
+
+bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vector<uint32_t>* windows) const {
+	if (windows == nullptr) return false;
+	windows->clear();
+	if (size == 0 || relative >= m_span || size > m_span - relative || size > m_capacity) return false;
+	const uint32_t first = relative >> WindowBits;
+	const uint32_t last = (relative + (size - 1)) >> WindowBits;
+	const uint32_t count = last - first + 1;
+	if (count > m_guest_windows.size()) return false;
+
+	std::lock_guard lock(m_mutex);
+	const uint32_t slots = static_cast<uint32_t>(m_guest_windows.size());
+	const uint64_t low = relative & (WindowSize - 1);
+	// Pinned windows of the requested range are anchors, exactly as in Relocate: there is only one run that can
+	// hold them, so planning must not propose a different one.
+	bool anchored = false;
+	uint32_t anchor = 0;
+	for (uint32_t n = 0; n < count; ++n) {
+		const auto entry = m_windows[first + n];
+		if (entry == 0 || m_pinned[first + n] == 0) continue;
+		if (entry <= n || (anchored && entry - 1 - n != anchor)) return false;
+		anchor = entry - 1 - n;
+		anchored = true;
+	}
+	if (anchored && anchor > slots - count) return false;
+	const auto inside = [&](uint32_t window) { return window - first < count; };
+
+	std::vector<uint32_t> best;
+	const uint32_t begin = anchored ? anchor : 0;
+	const uint32_t end = anchored ? anchor : slots - count;
+	for (uint32_t base = begin; base <= end; ++base) {
+		if ((uint64_t {base} << WindowBits) + low > m_capacity - size) continue;
+		std::vector<uint32_t> victims;
+		bool possible = true;
+		for (uint32_t n = 0; n < count; ++n) {
+			const auto holder = m_guest_windows[base + n];
+			if (holder == 0) continue;
+			const auto window = holder - 1;
+			if (inside(window)) continue;
+			// Pinned windows are the only hard protection: everything else can be unbound by the caller.
+			if (m_pinned[window] != 0) {
+				possible = false;
+				break;
+			}
+			if (std::find(victims.begin(), victims.end(), window) == victims.end()) victims.push_back(window);
+		}
+		// No victims means Map() could have placed the range without reclamation; do not plan needless work.
+		if (!possible || victims.empty()) continue;
+		if (best.empty() || victims.size() < best.size()) best.swap(victims);
+	}
+	if (best.empty()) return false;
+	windows->swap(best);
+	return true;
 }
 
 bool MirrorWindowTable::Map(uint64_t relative, uint64_t size, bool pin, std::vector<Move>* moves,

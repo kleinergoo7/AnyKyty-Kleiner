@@ -136,6 +136,10 @@ public:
 
 	using Wait = MirrorWait;
 	using Runs = std::vector<std::pair<uint64_t, uint64_t>>;
+	// Last-resort hook used when admitting a range would have to vacate resident, unpinned windows. The callback
+	// must unbind/download the windows' blocks and clear their shader-visible residency bits; the mirror waits for
+	// all queued unbinds before retrying admission.
+	using Reclaimer = std::function<bool(std::span<const uint64_t>)>;
 
 	struct StorageSpan {
 		vk::Buffer        buffer  = nullptr;
@@ -203,7 +207,7 @@ public:
 	[[nodiscard]] bool InOneWindow(uint64_t address, uint64_t bytes) const noexcept {
 		return Holds(address, bytes) && bytes <= WindowRemaining(address) && bytes <= m_size && Offset(address) <= m_size - bytes;
 	}
-	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size, bool pin = false);
+	[[nodiscard]] bool MapWindows(uint64_t address, uint64_t size, bool pin = false, const Reclaimer& reclaimer = {});
 	void FreeWindow(uint64_t address);
 	[[nodiscard]] uint64_t ContiguousSize(uint64_t address, uint64_t bytes) const noexcept;
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }

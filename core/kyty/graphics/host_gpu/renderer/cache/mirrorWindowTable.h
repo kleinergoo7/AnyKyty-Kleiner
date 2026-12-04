@@ -34,6 +34,11 @@ public:
 	// full table is refused exactly as before.
 	[[nodiscard]] bool Map(uint64_t relative, uint64_t size, bool pin = false, std::vector<Move>* moves = nullptr,
 	                       std::vector<uint32_t>* dropped = nullptr, const Droppable& droppable = {});
+	// Plans a last-resort reclamation when Map() cannot place a range even by dropping non-resident windows.
+	// It returns the unpinned guest windows whose slots would have to be vacated; it never changes the table, so
+	// the caller can unbind those windows' blocks and wait for the sparse-unbind fence before retrying Map().
+	// Pinned windows are never returned, and pinned windows of the requested range keep their anchor.
+	[[nodiscard]] bool PlanReclaim(uint64_t relative, uint64_t size, std::vector<uint32_t>* windows) const;
 	void Free(uint64_t relative);
 	void Pin(uint64_t relative, uint64_t size);
 	void Unpin(uint64_t relative);

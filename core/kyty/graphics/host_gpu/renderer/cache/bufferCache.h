@@ -114,6 +114,9 @@ public:
 	KYTY_CLASS_NO_COPY(BufferCache);
 
 	void                   ReleaseWindowBlocks(std::span<const uint64_t> windows);
+	// Evicts the requested blocks of resident windows and clears their residency bits so a failed mirror admission
+	// can reuse their slots. Called by GuestMirror::MapWindows through its Reclaimer hook.
+	[[nodiscard]] bool     ReclaimMirrorWindows(std::span<const uint64_t> windows);
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size, bool guest_fault = false);
 	void                   InvalidateMemoryForWrite(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t RegistrationEpoch() const { return m_registration_epoch.load(std::memory_order_acquire); }

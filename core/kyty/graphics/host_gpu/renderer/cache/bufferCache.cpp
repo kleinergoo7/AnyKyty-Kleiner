@@ -2370,7 +2370,10 @@ uint64_t BufferCache::Frame() const noexcept {
 void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
 	static_assert(GuestMirror::PageBits == CACHING_PAGEBITS);
 	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) RelieveGuestMirror();
-	if (!m_guest_mirror->MapWindows(vaddr, size, true)) {
+	const GuestMirror::Reclaimer reclaim = [this](std::span<const uint64_t> windows) {
+		return ReclaimMirrorWindows(windows);
+	};
+	if (!m_guest_mirror->MapWindows(vaddr, size, true, reclaim)) {
 		EXIT("the GPU requested an unadmitted mirror range 0x%" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
 	}
 	m_guest_mirror->Use(vaddr, size);
@@ -4705,6 +4708,20 @@ void BufferCache::EvictOldBlocks() {
 		    m_guest_mirror_evictions++;
 		    return victims.size();
 	    });
+}
+
+bool BufferCache::ReclaimMirrorWindows(std::span<const uint64_t> windows) {
+	GuestMirror::Runs runs;
+	for (const auto address: windows) {
+		m_guest_mirror->ForEachRequested(address, GuestMirror::WindowSize,
+		    [&](uint64_t begin, uint64_t end) { runs.emplace_back(begin, end); });
+	}
+	// EvictBlocks downloads GPU-modified contents, marks the range CPU-modified, clears the shader-visible
+	// residency bits and posts the sparse unbind. An empty run set still needs the wait below for a window whose
+	// last unbind is already queued but has not executed yet.
+	if (!runs.empty()) EvictBlocks(runs);
+	m_guest_mirror->WaitIdle();
+	return true;
 }
 
 void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {
