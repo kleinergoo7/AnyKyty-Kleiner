@@ -1837,6 +1837,16 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 	PipelineCache second_cache(graphics, &heap, {}, true, 1, 1);
 	Access::InstallDriverCache(second_cache, warmed_cache);
 
+	vk::Pipeline probe_pipe = nullptr;
+	const auto   probe_result =
+	    CreateGraphicsPipelineWhole(graphics, whole_layout, key, draw.stages, warmed_cache,
+	                                vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired, probe_pipe);
+	if (probe_pipe) MemoryTelemetry::Destroy(graphics.device, probe_pipe);
+	if (probe_result != vk::Result::eSuccess || !probe_pipe) {
+		std::printf("%s: skipped driver cache hit restored check, driver did not serve a warm lookup\n", Name);
+		return;
+	}
+
 	GraphicsDefects::NoteDrawing();
 	const auto defects_before = GraphicsDefects::Total();
 

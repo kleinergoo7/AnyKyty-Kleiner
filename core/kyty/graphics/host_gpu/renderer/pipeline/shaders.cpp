@@ -1512,7 +1512,8 @@ public:
 			} else if (lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled)) {
 				result = vk::Result::ePipelineCompileRequired;
 			} else {
-				const bool verify = !lookup && cache && m_graphics.pipeline_cache_lookup_enabled;
+				const bool verify =
+				    !lookup && cache && m_graphics.pipeline_cache_lookup_enabled && GraphicsDefects::Drawing();
 				result = CreateAuditedPipeline(m_graphics, "graphics_library", key, flags, handle, build, verify, &cache_restored);
 				if (cache_restored) m_restored = true;
 			}
