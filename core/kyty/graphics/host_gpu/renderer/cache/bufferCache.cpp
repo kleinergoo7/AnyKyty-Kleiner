@@ -1862,6 +1862,49 @@ uint64_t BufferCache::ReadAheadSize(uint64_t vaddr, uint64_t size) const {
 	return end > faulting_end ? end - vaddr : size;
 }
 
+void BufferCache::NoteRefaultedBlock(uint64_t vaddr, uint64_t size) noexcept {
+	const auto block = m_guest_mirror->BlockSize();
+	const auto begin = vaddr & ~(block - 1);
+	const auto end   = (vaddr + size + block - 1) & ~(block - 1);
+	for (size_t i = 0; i < RefaultRingSize; i++) {
+		if (m_refault_ring[i * 2].load(std::memory_order_relaxed) == begin &&
+		    m_refault_ring[i * 2 + 1].load(std::memory_order_relaxed) == end) {
+			return;
+		}
+	}
+	const auto slot = (m_refault_ring_next.fetch_add(1, std::memory_order_relaxed) % RefaultRingSize) * 2;
+	m_refault_ring[slot].store(begin, std::memory_order_relaxed);
+	m_refault_ring[slot + 1].store(end, std::memory_order_relaxed);
+}
+
+void BufferCache::KeepRefaultedBlocks(GuestMirror::Runs& victims) const {
+	if (m_refault_ring_next.load(std::memory_order_relaxed) == 0 || victims.empty()) return;
+	GuestMirror::Runs kept;
+	kept.reserve(victims.size());
+	bool changed = false;
+	for (const auto& run: victims) {
+		GuestMirror::Runs pieces {run};
+		for (size_t i = 0; i < RefaultRingSize && !pieces.empty(); i++) {
+			const auto begin = m_refault_ring[i * 2].load(std::memory_order_relaxed);
+			const auto end   = m_refault_ring[i * 2 + 1].load(std::memory_order_relaxed);
+			if (end <= begin) continue;
+			GuestMirror::Runs next;
+			for (const auto& [first, last]: pieces) {
+				if (last <= begin || end <= first) {
+					next.emplace_back(first, last);
+					continue;
+				}
+				changed = true;
+				if (first < begin) next.emplace_back(first, begin);
+				if (end < last) next.emplace_back(end, last);
+			}
+			pieces.swap(next);
+		}
+		kept.insert(kept.end(), pieces.begin(), pieces.end());
+	}
+	if (changed) victims.swap(kept);
+}
+
 void BufferCache::CacheFaultedMemory(uint64_t vaddr, uint64_t size) {
 	for (size_t i = 0; i < StaleRingSize; i++) {
 		const auto address = m_stale_ring[i * 2].load(std::memory_order_relaxed);
@@ -1871,6 +1914,7 @@ void BufferCache::CacheFaultedMemory(uint64_t vaddr, uint64_t size) {
 			    "mirror block evicted by age reached again by a device-address fault",
 			    "BufferCache::CacheFaultedMemory", 0, 0,
 			    "a shader read that memory before its block was bound again (first read may be zero)");
+			NoteRefaultedBlock(vaddr, size);
 			break;
 		}
 	}
@@ -4238,6 +4282,7 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 		return !m_gpu_modified_ranges.Intersects(address, block);
 	});
 	if (m_tracks_bda_uses) m_guest_mirror->FilterAgeVictims(victims);
+	KeepRefaultedBlocks(victims);
 	uint64_t given = 0;
 	for (const auto& [begin, end]: victims) given += end - begin;
 	if (given == 0) return 0;
@@ -4307,6 +4352,8 @@ void BufferCache::EvictOldBlocks() {
 			    m_guest_mirror->FilterAgeVictims(victims);
 			    if (victims.empty()) return 0;
 		    }
+		    KeepRefaultedBlocks(victims);
+		    if (victims.empty()) return 0;
 		    EvictBlocks(victims);
 		    m_guest_mirror_evictions++;
 		    return victims.size();
