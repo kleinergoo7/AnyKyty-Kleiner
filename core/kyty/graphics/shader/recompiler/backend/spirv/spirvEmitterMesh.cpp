@@ -269,25 +269,15 @@ void EmitMeshComputeRecords(EmitterState& state) {
 	const auto layout = MakeLayout(position_and_params, mesh.max_vertices, mesh.max_primitives,
 		                           mesh.output_primitive_size, clip_distances, cull_distances);
 
-	// Modern upstream's PushData is exactly 32 dwords, so the record address uses
-	// its own push constant block backed by the second pipeline push range.
-	const auto record_array = state.builder.DecoratedType(
-	    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, sizeof(uint32_t)}}}, u32,
-	    ConstantU32(state, RecordPushDwords));
-	const auto record_block = state.builder.DecoratedType(
-	    spv::OpTypeStruct,
-	    {{spv::OpMemberDecorate, {0u, spv::DecorationOffset, 0u}},
-	     {spv::OpDecorate, {spv::DecorationBlock}}},
-	    record_array);
-	const auto record_push = state.builder.DefineGlobalVariable(
-	    TypePointer(state, spv::StorageClassPushConstant, record_block),
-	    spv::StorageClassPushConstant);
-	state.builder.AddName(record_block, "MeshRecordAddress");
+	// The record address lives in the same PushConstant block as PushData, immediately
+	// after its 32 dwords; one block keeps the module valid (VUID-06674) and the host
+	// pushes it at RecordPushOffset.
 	const auto load_push = [&](uint32_t member) {
+		EXIT_IF(state.push_constant_variable == 0);
 		const auto pointer = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpAccessChain, TypePointer(state, spv::StorageClassPushConstant, u32),
-		                          pointer, record_push, ConstantU32(state, 0),
-		                          ConstantU32(state, member));
+		                          pointer, state.push_constant_variable, ConstantU32(state, 0),
+		                          ConstantU32(state, RecordPushOffset / sizeof(uint32_t) + member));
 		const auto value = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpLoad, u32, value, pointer);
 		return value;
@@ -924,7 +914,7 @@ std::vector<uint32_t> EmitMeshReadbackVertex(std::span<const IR::StageOutput> ou
 	// Second push range starts at RecordPushOffset; declare only the address dwords.
 	const auto push_array = b.DecoratedType(
 	    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, 4u}}}, u32,
-	    C(RecordPushDwords));
+	    C(RecordPushOffset / sizeof(uint32_t) + RecordPushDwords));
 	const auto push_type = b.DecoratedType(
 	    spv::OpTypeStruct,
 	    {{spv::OpMemberDecorate, {0u, spv::DecorationOffset, 0u}},
@@ -933,7 +923,7 @@ std::vector<uint32_t> EmitMeshReadbackVertex(std::span<const IR::StageOutput> ou
 	const auto push = b.DefineGlobalVariable(
 	    b.Type(spv::OpTypePointer, spv::StorageClassPushConstant, push_type),
 	    spv::StorageClassPushConstant);
-	b.AddName(push_type, "MeshRecordAddress");
+	b.AddName(push_type, "PushDataAndMeshRecordAddress");
 
 	std::vector<uint32_t> interfaces;
 	const auto vertex_index = b.DefineGlobalVariable(ptr_in_i32, spv::StorageClassInput);
@@ -1012,7 +1002,8 @@ std::vector<uint32_t> EmitMeshReadbackVertex(std::span<const IR::StageOutput> ou
 
 	const auto load_push = [&](uint32_t member) {
 		const auto ptr = b.AllocateId();
-		b.AddFunction(spv::OpAccessChain, ptr_push_u32, ptr, push, C(0), C(member));
+		b.AddFunction(spv::OpAccessChain, ptr_push_u32, ptr, push, C(0),
+		              C(RecordPushOffset / sizeof(uint32_t) + member));
 		const auto value = b.AllocateId();
 		b.AddFunction(spv::OpLoad, u32, value, ptr);
 		return value;

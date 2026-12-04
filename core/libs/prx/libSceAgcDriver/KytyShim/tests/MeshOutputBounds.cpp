@@ -86,7 +86,8 @@ int NoDevice(const char* why) {
 	return 77;
 }
 
-std::vector<uint32_t> CompileMesh(bool with_layer, uint32_t host_subgroup_size, bool pad_lds) {
+std::vector<uint32_t> CompileMesh(bool with_layer, uint32_t host_subgroup_size, bool pad_lds,
+                                  bool mesh_as_compute = false, uint32_t user_clip_planes = 0) {
 	std::vector<uint32_t> code;
 	if (with_layer) {
 		code.assign(MeshOobIndexLayerCode.begin(), MeshOobIndexLayerCode.end());
@@ -110,9 +111,12 @@ std::vector<uint32_t> CompileMesh(bool with_layer, uint32_t host_subgroup_size, 
 	vertex.mesh.output_primitive_size = 3u;
 	vertex.mesh.provoking_vertex      = 0u;
 	vertex.mesh.fast_launch           = false;
+	vertex.user_clip_planes           = user_clip_planes;
 
 	std::array<uint32_t, 2>    user_data {};
 	Recompiler::Spirv::Profile profile {.mesh_lds_padding = pad_lds};
+	profile.mesh_as_compute    = mesh_as_compute;
+	profile.host_subgroup_size = host_subgroup_size;
 	Recompiler::CompileOptions options {};
 	options.stage             = ShaderType::Mesh;
 	options.wave_size         = 64u;
@@ -132,6 +136,14 @@ std::vector<uint32_t> CompileMesh(bool with_layer, uint32_t host_subgroup_size, 
 	        "failed to materialize mesh resources");
 	auto compiled = Recompiler::CompileProgram(std::move(translated), options, specialization,
 	                                           Recompiler::IR::PushData::MeshDrawDwordCount);
+	if (mesh_as_compute && user_clip_planes != 0) {
+		const bool materialized = std::ranges::any_of(
+		    compiled.program.info.outputs, [](const auto& output) {
+			    return output.kind == Recompiler::IR::StageOutputKind::ClipDistance &&
+			           output.debug_name == "kyty:user-clip";
+		    });
+		Require(materialized, "mesh-as-compute did not materialize the user clip-distance output");
+	}
 
 	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
 	std::string          messages;
@@ -331,6 +343,7 @@ void VerifyCodegen() {
 			VerifyMainSpirv(CompileMesh(true, subgroup, pad), lanes);
 		}
 	}
+	(void)CompileMesh(false, 32u, false, true, 1u);
 }
 
 int DrawMeshOutputBounds() {

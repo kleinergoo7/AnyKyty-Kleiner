@@ -878,13 +878,12 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 	// CommitBindings() pushes guest shader data with pipeline.push_stages; the compute
 	// stage must be included or mesh-as-compute reads zeroed push data.
 	pipeline.push_stages = push_stages;
-	const std::array push_constants {
-	    vk::PushConstantRange {push_stages, 0, ShaderRecompiler::IR::NativePushConstantSize},
-	    vk::PushConstantRange {vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex,
-	                           Libs::Graphics::MeshFallback::RecordPushOffset,
-	                           Libs::Graphics::MeshFallback::RecordPushSize},
-	};
-	const uint32_t push_count = pipeline.mesh_record_push ? 2u : 1u;
+	const auto push_size = pipeline.mesh_record_push
+	                           ? Libs::Graphics::MeshFallback::RecordPushOffset +
+	                                 Libs::Graphics::MeshFallback::RecordPushSize
+	                           : ShaderRecompiler::IR::NativePushConstantSize;
+	const std::array push_constants {vk::PushConstantRange {push_stages, 0, push_size}};
+	const uint32_t push_count = 1u;
 	EXIT_IF(pipeline.uses_runtime_tables && (!graphics.runtime_table_layout || !graphics.empty_set_layout));
 	std::array<vk::DescriptorSetLayout, 4> set_layouts {
 	    pipeline.descriptor_set_layout,
@@ -1085,13 +1084,16 @@ bool PreRasterizationSetPushed(const GraphicContext& graphics,
 
 void CreateSplitPipelineLayout(GraphicContext& graphics, PipelineCache::Pipeline& pipeline, bool pre_rasterization,
                                bool fragment) {
-	const std::array push_constants {
-	    vk::PushConstantRange {pipeline.push_stages, 0, ShaderRecompiler::IR::NativePushConstantSize},
-	    vk::PushConstantRange {vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex,
-	                           Libs::Graphics::MeshFallback::RecordPushOffset,
-	                           Libs::Graphics::MeshFallback::RecordPushSize},
-	};
-	const uint32_t push_count = pipeline.mesh_record_push ? 2u : 1u;
+	auto push_stages = pipeline.push_stages;
+	if (pipeline.mesh_record_push) {
+		push_stages |= vk::ShaderStageFlagBits::eCompute | vk::ShaderStageFlagBits::eVertex;
+	}
+	const auto push_size = pipeline.mesh_record_push
+	                           ? Libs::Graphics::MeshFallback::RecordPushOffset +
+	                                 Libs::Graphics::MeshFallback::RecordPushSize
+	                           : ShaderRecompiler::IR::NativePushConstantSize;
+	const std::array push_constants {vk::PushConstantRange {push_stages, 0, push_size}};
+	const uint32_t push_count = 1u;
 	const std::array<vk::DescriptorSetLayout, 4> set_layouts {
 	    pre_rasterization ? pipeline.descriptor_set_layout : vk::DescriptorSetLayout {}, graphics.image_heap_layout,
 	    fragment ? pipeline.fragment_set_layout : vk::DescriptorSetLayout {}, graphics.ray_query_layout};
@@ -1713,7 +1715,7 @@ void CreateGraphicsPipelineLayout(GraphicContext& graphics, PipelineCache::Pipel
 	const bool mesh_as_compute = stages[0] != nullptr &&
 	                             stages[0]->info.stage == ShaderType::Mesh &&
 	                             !graphics.mesh_shader_enabled;
-	// CreateLayouts() adds the record push range when mesh_record_push is set; it
+	// CreateLayouts() extends the single push range when mesh_record_push is set; it
 	// must be known before the layout is built.
 	pipeline.mesh_record_push = mesh_as_compute;
 	GraphicsLayoutBindings(stages, pipeline.native_bindings, mesh_as_compute)

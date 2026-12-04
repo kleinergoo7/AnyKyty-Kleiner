@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
+#include "graphics/shader/meshFallback.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 
 #include <algorithm>
@@ -199,7 +200,12 @@ uint32_t TypeU32ElementPointer(EmitterState& state, spv::StorageClass storage_cl
 namespace {
 
 uint32_t PushConstantArrayType(EmitterState& state) {
-	const auto count = ConstantU32(state, IR::PushData::DwordCount);
+	// Mesh-as-compute stores the record address in the same push block, immediately
+	// after the 32 PushData dwords, so the module has a single PushConstant interface.
+	const uint32_t extra = state.program.stage == ShaderType::Mesh && state.profile.mesh_as_compute
+	                           ? MeshFallback::RecordPushDwords
+	                           : 0u;
+	const auto count = ConstantU32(state, IR::PushData::DwordCount + extra);
 	return state.builder.DecoratedType(
 	    spv::OpTypeArray, {{spv::OpDecorate, {spv::DecorationArrayStride, sizeof(uint32_t)}}},
 	    TypeU32(state), count);
