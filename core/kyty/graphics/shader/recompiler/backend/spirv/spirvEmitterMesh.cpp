@@ -321,6 +321,16 @@ void EmitMeshComputeRecords(EmitterState& state) {
 	const auto group_count = load_word(control_address, ConstantU32(state, CGroupCount));
 	const auto max_layers = load_word(control_address, ConstantU32(state, CMaxLayers));
 	const auto max_viewports = load_word(control_address, ConstantU32(state, CMaxViewports));
+	const auto layer_base = load_word(control_address, ConstantU32(state, CLayerBase));
+	const auto active_viewports = load_word(control_address, ConstantU32(state, CActiveViewports));
+	const auto layered = load_word(control_address, ConstantU32(state, CLayered));
+	const auto layer_window_valid = load_word(control_address, ConstantU32(state, CLayerWindowValid));
+	// Non-layered draws ignore the guest Layer output entirely; only a layered
+	// draw with a non-empty window may cull on an out-of-range layer.
+	const auto is_layered = Binary(state, spv::OpINotEqual, TypeBool(state), layered,
+	                               ConstantU32(state, 0));
+	const auto is_window_valid = Binary(state, spv::OpINotEqual, TypeBool(state), layer_window_valid,
+	                                    ConstantU32(state, 0));
 
 	const auto group = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 0);
 	const auto instance = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 1);
@@ -490,8 +500,39 @@ void EmitMeshComputeRecords(EmitterState& state) {
 			}
 			indices[corner] = EmitUMin32(state, raw_idx, max_vertex);
 		}
+		// The guest layer is absolute; the host passes the intersection window
+		// of all attachment views as [layer_base, layer_base + max_layers).
+		// Resolve it before building the corner indices so an out-of-range layer
+		// culls the primitive just like an OOB corner. Non-layered draws keep
+		// the guest layer out of the cull bit and store zero instead.
+		uint32_t layer = ConstantU32(state, 0);
+		uint32_t layer_outside = 0;
+		for (const auto& output: state.outputs) {
+			if (output.kind == IR::StageOutputKind::Layer) {
+				const auto provoking = indices[mesh.provoking_vertex % layout.corners];
+				const auto bounded = EmitUMin32(state, provoking, max_vertex);
+				const auto absolute = MeshLoad(state, output.mesh_data_variable, spv::StorageClassWorkgroup,
+				                              u32, bounded);
+				const auto at_or_above = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state),
+				                                 absolute, layer_base);
+				const auto relative = Binary(state, spv::OpISub, u32, absolute, layer_base);
+				const auto inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), at_or_above,
+				                           Binary(state, spv::OpULessThan, TypeBool(state),
+				                                  relative, max_layers));
+				const auto effective_inside = Binary(state, spv::OpLogicalAnd, TypeBool(state),
+				    is_layered, Binary(state, spv::OpLogicalAnd, TypeBool(state), is_window_valid, inside));
+				layer_outside = Binary(state, spv::OpLogicalAnd, TypeBool(state), is_layered,
+				                       Unary(state, spv::OpLogicalNot, TypeBool(state), effective_inside));
+				layer = Select(state, u32, effective_inside, relative, ConstantU32(state, 0));
+				break;
+			}
+		}
 		const auto culled = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpLogicalOr, TypeBool(state), culled, null_culled, any_oob);
+		state.builder.AddFunction(spv::OpLogicalOr, TypeBool(state), culled,
+		                          layer_outside != 0
+		                              ? Binary(state, spv::OpLogicalOr, TypeBool(state), null_culled, layer_outside)
+		                              : null_culled,
+		                          any_oob);
 		for (uint32_t corner = 0; corner < 3u; corner++) {
 			uint32_t index = UnusedVertex;
 			if (corner < layout.corners) {
@@ -503,26 +544,16 @@ void EmitMeshComputeRecords(EmitterState& state) {
 			store_word(block_address, Binary(state, spv::OpIAdd, u32, record_index,
 			                                 ConstantU32(state, PrimitiveWord0 + corner)), index);
 		}
-		uint32_t layer = ConstantU32(state, 0);
-		for (const auto& output: state.outputs) {
-			if (output.kind == IR::StageOutputKind::Layer) {
-				const auto provoking = indices[mesh.provoking_vertex % layout.corners];
-				const auto bounded = EmitUMin32(state, provoking, max_vertex);
-				layer = MeshLoad(state, output.mesh_data_variable, spv::StorageClassWorkgroup, u32,
-				                 bounded);
-				break;
-			}
-		}
-		const auto layer_limit = Binary(state, spv::OpISub, u32, max_layers, ConstantU32(state, 1u));
 		store_word(block_address,
 		           Binary(state, spv::OpIAdd, u32, record_index, ConstantU32(state, PrimitiveLayer)),
-		           EmitUMin32(state, layer, layer_limit));
+		           layer);
 		uint32_t viewport = ConstantU32(state, 0);
 		if (state.viewport_index_variable != 0) {
 			const auto value = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpLoad, u32, value, state.viewport_index_variable);
+			const auto configured = EmitUMin32(state, active_viewports, max_viewports);
 			const auto viewport_limit =
-			    Binary(state, spv::OpISub, u32, max_viewports, ConstantU32(state, 1u));
+			    Binary(state, spv::OpISub, u32, configured, ConstantU32(state, 1u));
 			viewport = EmitUMin32(state, value, viewport_limit);
 		}
 		store_word(block_address,

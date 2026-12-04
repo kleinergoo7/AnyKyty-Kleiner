@@ -3870,9 +3870,16 @@ bool SpecializedBuffersValid(const ResourceSpecialization& specialization, bool 
 	return std::ranges::none_of(specialization.buffers, [&](const ResourceSpecialization::Buffer& buffer) {
 		if (!compute && (buffer.packed_stride & (1u << 20u)) != 0u) return true;
 		const auto format = Format::GetFormatInfo(buffer.descriptor_format);
-		if (format.type == Format::ComponentType::Unknown) return true;
+		const bool runtime_format = (buffer.packed_stride & RuntimeBufferFormat) != 0u;
 		for (uint32_t component = 0; component < 4u; component++) {
 			const auto selector = GetDstSel(buffer.descriptor_swizzle, component);
+			// 2 and 3 are reserved DstSel encodings regardless of the format, so
+			// even a format resolved at run time can be rejected up front.
+			if (selector == 2u || selector == 3u) return true;
+			if (runtime_format) continue;
+			// Unformatted/raw buffers do not consume DstSel at all; only a known
+			// format can make a memory selector invalid.
+			if (format.type == Format::ComponentType::Unknown) continue;
 			if (Format::ResolveFormattedSource(format, selector).kind ==
 			    Format::FormattedSourceKind::Invalid) return true;
 		}

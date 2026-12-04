@@ -22,7 +22,7 @@
 namespace Libs::Graphics {
 
 struct UploadBatchFlushTestAccess {
-	static Buffer& Storage(BufferCache& cache) { return *cache.m_storage; }
+	static Buffer& Storage(BufferCache& cache) { return *cache.m_storage.front(); }
 	static uint64_t StagingSize(const BufferCache& cache) { return cache.m_staging_buffer.Size(); }
 
 	static uint64_t StagingLap(const BufferCache& cache) { return cache.m_staging_buffer.Lap(); }

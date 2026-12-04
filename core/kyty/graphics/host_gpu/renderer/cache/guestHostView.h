@@ -245,8 +245,9 @@ private:
 	// imports on other threads must keep reporting genuine refusals.
 	inline static thread_local bool s_suppress_refusal = false;
 	struct SuppressRefusal {
-		SuppressRefusal() noexcept { s_suppress_refusal = true; }
-		~SuppressRefusal() { s_suppress_refusal = false; }
+		bool previous = false;
+		SuppressRefusal() noexcept : previous(s_suppress_refusal) { s_suppress_refusal = true; }
+		~SuppressRefusal() { s_suppress_refusal = previous; }
 		KYTY_CLASS_NO_COPY(SuppressRefusal);
 	};
 	uint64_t              m_refused       = 0;

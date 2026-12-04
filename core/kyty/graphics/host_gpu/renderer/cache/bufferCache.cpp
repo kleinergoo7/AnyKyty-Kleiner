@@ -241,9 +241,14 @@ std::vector<std::vector<vk::BufferCopy>> StorageCopyGroups(const GuestMirror& mi
 		uint64_t opposite  = storage_is_source ? copy.dstOffset : copy.srcOffset;
 		uint64_t remaining = copy.size;
 		while (remaining != 0) {
+			// Never copy past the end of the virtual mirror, even if a caller
+			// passes an unvalidated flat + size. The coverage assertion in
+			// CopyRangeSplit will then catch the truncated request.
+			if (flat >= mirror.Size()) break;
 			const auto segment = mirror.SegmentOf(flat);
 			if (segment >= groups.size()) break;
-			const auto take = std::min(remaining, segment_size - flat % segment_size);
+			const auto take = std::min({remaining, segment_size - flat % segment_size,
+			                            mirror.Size() - flat});
 			if (take == 0) break;
 			auto part = copy;
 			if (storage_is_source) {

@@ -460,6 +460,8 @@ void GuestHostView::Destroy(Imported& import) {
 		MemoryTelemetry::imported.fetch_sub(import.bytes, std::memory_order_relaxed);
 		m_staged_live.fetch_sub(1, std::memory_order_relaxed);
 		m_staged_bytes.fetch_sub(import.bytes, std::memory_order_relaxed);
+		m_staging_import_audit.live_allocations.fetch_sub(1, std::memory_order_relaxed);
+		m_staging_import_audit.live_bytes.fetch_sub(import.bytes, std::memory_order_relaxed);
 		if (import.audit != nullptr) {
 			import.audit->live_allocations.fetch_sub(1, std::memory_order_relaxed);
 			import.audit->live_bytes.fetch_sub(import.bytes, std::memory_order_relaxed);
@@ -725,6 +727,13 @@ bool GuestHostView::ImportStaged(uint8_t* host, uint64_t guest, uint64_t bytes, 
 	MemoryTelemetry::imported.fetch_add(bytes, std::memory_order_relaxed);
 	m_staged_live.fetch_add(1, std::memory_order_relaxed);
 	m_staged_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	// Keep a standalone staged-import audit: the caller's audit attributes the
+	// same allocation to its fallback/populated/unchecked bucket, but the
+	// "staging" fields in ReportImportAudit must describe staged allocations too.
+	m_staging_import_audit.allocations.fetch_add(1, std::memory_order_relaxed);
+	m_staging_import_audit.allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	m_staging_import_audit.live_allocations.fetch_add(1, std::memory_order_relaxed);
+	m_staging_import_audit.live_bytes.fetch_add(bytes, std::memory_order_relaxed);
 	if (audit != nullptr) {
 		import.audit = audit;
 		audit->allocations.fetch_add(1, std::memory_order_relaxed);
