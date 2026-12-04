@@ -2798,7 +2798,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			window_pipeline.last_use = PipelineCache::UseClock();
 			vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, window_pipeline.pipeline);
 			if (mesh_task) {
-				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+				uint32_t task_groups = emit.indirect.count;
+				if (count_buffer.first != nullptr) {
+					m_context.GetBufferCache().ReadMemory(emit.indirect.count_address, sizeof(uint32_t));
+					uint32_t gpu_count = 0;
+					std::memcpy(&gpu_count, reinterpret_cast<const uint8_t*>(emit.indirect.count_address),
+					            sizeof(gpu_count));
+					task_groups = std::min(task_groups, gpu_count);
+				}
+				vk_buffer.drawMeshTasksEXT(task_groups, 1, 1);
 			} else {
 				MeshDrawSplit::ForEachDraw(draw.instance_count, rows, [&](uint32_t first, uint32_t count) {
 					if (first != 0 || reset_first_instance) {
@@ -3083,7 +3091,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 		m_context.NoteFirstGuestCommand(false);
 		if (mesh_task) {
-			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+			uint32_t task_groups = emit.indirect.count;
+			if (count_buffer.first != nullptr) {
+				m_context.GetBufferCache().ReadMemory(emit.indirect.count_address, sizeof(uint32_t));
+				uint32_t gpu_count = 0;
+				std::memcpy(&gpu_count, reinterpret_cast<const uint8_t*>(emit.indirect.count_address),
+				            sizeof(gpu_count));
+				task_groups = std::min(task_groups, gpu_count);
+			}
+			vk_buffer.drawMeshTasksEXT(task_groups, 1, 1);
 		} else if (mesh_active) {
 			const auto rows = MeshDrawSplit::RowsPerDraw(limits.maxMeshWorkGroupCount[1],
 			                                             limits.maxMeshWorkGroupTotalCount, mesh_groups);
