@@ -4,6 +4,7 @@
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/indirectWriteTables.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
@@ -527,6 +528,29 @@ const char* CheckGpuDwordSlotReclamation(BufferCache& buffers) {
 	return nullptr;
 }
 
+const char* CheckCallBytesRefuseGpuWrites(RenderContext& renderer, BufferCache& buffers, uint64_t block) {
+	const auto written = block + Block - Page;
+	const auto clean   = block + Block - 2 * Page;
+	(void)buffers.ObtainRange(written, 64, true);
+	Libs::LibKernel::Memory::InstallGpuResources(&renderer);
+	std::array<uint32_t, 2> words {};
+	GuestReadLog            refused;
+	GuestReadLog            read;
+	refused.Clear();
+	read.Clear();
+	const bool written_read = refused.ReadCallBytes(written, words);
+	const bool clean_read   = read.ReadCallBytes(clean, words);
+	Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, written, Page);
+	if (written_read || !refused.Failed() || refused.Refusal() != AheadRefusal::Calls) {
+		return "call bytes in a range the GPU may write were read ahead";
+	}
+	if (!clean_read || read.Failed()) {
+		return "call bytes in a range the GPU does not write were refused";
+	}
+	return nullptr;
+}
+
 int Report(const char* failure) {
 	if (failure == nullptr) {
 		return 0;
@@ -582,6 +606,9 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckGpuDwordSlotReclamation(buffers));
+	}
+	if (failures == 0) {
+		failures += Report(CheckCallBytesRefuseGpuWrites(renderer, buffers, first));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

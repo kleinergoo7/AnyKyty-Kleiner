@@ -1239,7 +1239,8 @@ bool PipelineCache::AddRecord(StoreRecord& record) {
 				    std::make_shared<ShaderRecompiler::IR::ResourcePlan>(std::move(record.plan));
 			}
 			program->second.modules.push_back(std::move(record.module));
-			program->second.modules.back().plan = program->second.resource_plan.get();
+			program->second.modules.back().plan      = program->second.resource_plan.get();
+			program->second.modules.back().held_plan = program->second.resource_plan;
 			break;
 		}
 		case StoreRecordKind::TableModule: {

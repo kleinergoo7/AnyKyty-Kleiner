@@ -3677,6 +3677,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 	bool                has_calls = false;
 	std::shared_ptr<const Program::AheadCallSnapshot>         call_snapshot;
 	std::shared_ptr<const ShaderRecompiler::IR::ResourcePlan> call_plan;
+	std::vector<std::pair<uint64_t, uint64_t>>                call_reads;
 	{
 		const ProgramLockMaybe lock(m_program_lock, unlocked);
 		auto entry = m_program_cache.end();
@@ -3790,11 +3791,12 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 			}
 		} else {
 			std::vector<uint32_t> flat;
-			if (!ShaderRecompiler::IR::WalkSrt(*call_snapshot->call_targets, runtime, flat, nullptr)) {
+			if (!ShaderRecompiler::IR::WalkSrt(*call_snapshot->call_targets, runtime, flat, &call_reads)) {
 				ahead.reads.Fail(AheadRefusal::Calls);
 				return nullptr;
 			}
 			std::vector<uint32_t> observed;
+			std::vector<uint64_t> call_addresses;
 			for (const auto& site: call_snapshot->call_sites) {
 				uint32_t low  = 0;
 				uint32_t high = 0;
@@ -3813,7 +3815,12 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 					ahead.reads.Fail(AheadRefusal::Calls);
 					return nullptr;
 				}
+				if (std::ranges::find(call_addresses, address) == call_addresses.end()) {
+					call_addresses.push_back(address);
+					call_reads.emplace_back(address, site.expected.size() * sizeof(uint32_t));
+				}
 			}
+			runtime.source_reads = &call_reads;
 		}
 	}
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
