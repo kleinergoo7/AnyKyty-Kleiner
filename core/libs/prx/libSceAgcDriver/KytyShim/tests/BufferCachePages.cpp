@@ -531,22 +531,25 @@ const char* CheckGpuDwordSlotReclamation(BufferCache& buffers) {
 const char* CheckCallBytesRefuseGpuWrites(RenderContext& renderer, BufferCache& buffers, uint64_t block) {
 	const auto written = block + Block - Page;
 	const auto clean   = block + Block - 2 * Page;
-	(void)buffers.ObtainRange(written, 64, true);
-	Libs::LibKernel::Memory::InstallGpuResources(&renderer);
 	std::array<uint32_t, 2> words {};
 	GuestReadLog            refused;
 	GuestReadLog            read;
 	refused.Clear();
 	read.Clear();
+	Libs::LibKernel::Memory::InstallGpuResources(&renderer);
+	const bool clean_read = read.ReadCallBytes(clean, words);
+	(void)buffers.ObtainRange(written, 64, true);
 	const bool written_read = refused.ReadCallBytes(written, words);
-	const bool clean_read   = read.ReadCallBytes(clean, words);
 	Libs::LibKernel::Memory::InstallGpuResources(nullptr);
-	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, written, Page);
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, written, Page, written, written + Page);
 	if (written_read || !refused.Failed() || refused.Refusal() != AheadRefusal::Calls) {
 		return "call bytes in a range the GPU may write were read ahead";
 	}
 	if (!clean_read || read.Failed()) {
-		return "call bytes in a range the GPU does not write were refused";
+		return "call bytes in a region the GPU does not write were refused";
+	}
+	if (buffers.IsRegionGpuModified(written, Page)) {
+		return "the call-byte check left its page GPU-dirty";
 	}
 	return nullptr;
 }
