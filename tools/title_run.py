@@ -91,6 +91,9 @@ def retry_while_locked(action, what):
             if time.monotonic() >= deadline:
                 raise OSError(f"{what}: still in use by another process after {LOCKED_SECONDS} s, for example an antivirus scan "
                               f"or a run that has not ended: {error}") from error
+            if cancellation["pending"]:
+                cancellation["pending"] = False
+                raise KeyboardInterrupt from error
         time.sleep(delay)
         delay = min(delay * 2, 1.0)
 
@@ -1083,8 +1086,9 @@ class Session:
     def __init__(self, command, cwd, env, stdout, stderr, owned=None, interactive=False):
         self.owned = os.path.normcase(os.path.realpath(owned or Path(command[0]).parent))
         if os.name == "nt":
-            self.process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr,
-                                            creationflags=0 if interactive else subprocess.CREATE_NO_WINDOW)
+            self.process = retry_while_locked(lambda: subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr,
+                                                                       creationflags=0 if interactive else subprocess.CREATE_NO_WINDOW),
+                                              f"cannot start {command[0]}")
             self.handles, self.images = {}, {}
             self.job = kernel32.CreateJobObjectW(None, None)
             if not self.job or (not kernel32.AssignProcessToJobObject(self.job, int(self.process._handle)) and self.process.poll() is None):
@@ -1098,7 +1102,8 @@ class Session:
                 threading.Thread(target=self.watch_windows, args=(ready,), daemon=True).start()
                 ready.wait()
         else:
-            self.process = subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+            self.process = retry_while_locked(lambda: subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout, stderr=stderr, start_new_session=True),
+                                              f"cannot start {command[0]}")
 
     def job_process_ids(self):
         listing = ProcessIdList()
@@ -1224,7 +1229,7 @@ def running(command, cwd, env, stdout, stderr, **options):
             started.append(Session(command, cwd, env, stdout, stderr, **options))
 
     try:
-        retry_while_locked(start, f"cannot start {command[0]}")
+        start()
         yield started[0]
     finally:
         for session in started:
