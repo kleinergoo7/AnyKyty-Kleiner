@@ -153,6 +153,14 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
 endif()
 
 find_package(Threads REQUIRED)
+add_test_executable(kyty_shim_async_compile_scheduling_tests ${CMAKE_CURRENT_SOURCE_DIR}/AsyncCompileScheduling.cpp)
+configure_host_test_executable(kyty_shim_async_compile_scheduling_tests)
+target_include_directories(kyty_shim_async_compile_scheduling_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)
+target_link_libraries(kyty_shim_async_compile_scheduling_tests PRIVATE Threads::Threads)
+add_test(NAME kyty_shim_async_compile_scheduling COMMAND kyty_shim_async_compile_scheduling_tests)
+set_tests_properties(kyty_shim_async_compile_scheduling PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_async_compile_scheduling: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+
 add_test_executable(kyty_shim_readback_publication_tests ${CMAKE_CURRENT_SOURCE_DIR}/ReadbackPublication.cpp)
 configure_host_test_executable(kyty_shim_readback_publication_tests)
 target_include_directories(kyty_shim_readback_publication_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty)

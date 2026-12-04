@@ -12,6 +12,7 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/GuestPageTrack.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemoryConfig.hpp"
 #include "prx/libkernel/AppMetadata/include/ParamJsonParser.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #ifdef _WIN32
@@ -35,6 +36,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <iterator>
 #include <map>
@@ -286,10 +288,29 @@ void ReleaseFlexibleMappingRange(std::uintptr_t address, size_t len) {
 
 size_t DirectMemorySize() {
     static const size_t size = [] {
-        if (std::getenv("APS5_DIRECT_MEMORY_FROM_FLEXIBLE") == nullptr) return DIRECT_MEMORY_SIZE;
-        const size_t flexible = _configuredFlexibleSize();
-        if (flexible >= GAME_MEMORY_SIZE) throw std::runtime_error("param.json kernel.flexibleMemorySize leaves no direct memory");
-        return GAME_MEMORY_SIZE - flexible;
+        using namespace Kyty::DirectMemoryConfig;
+        size_t configured = DIRECT_MEMORY_SIZE;
+        if (std::getenv("APS5_DIRECT_MEMORY_FROM_FLEXIBLE") != nullptr) {
+            const size_t flexible = _configuredFlexibleSize();
+            if (flexible >= GAME_MEMORY_SIZE) throw std::runtime_error("param.json kernel.flexibleMemorySize leaves no direct memory");
+            configured = GAME_MEMORY_SIZE - flexible;
+        }
+        constexpr std::uint64_t maximumMib = DIRECT_MEMORY_SIZE >> 20u;
+        const char* text = std::getenv("KYTY_DIRECT_MEMORY_MB");
+        const auto decision = DecideDirectMemoryCap(text != nullptr ? std::string_view {text} : std::string_view {}, maximumMib);
+        if (decision.configured && !decision.accepted) {
+            std::fprintf(stderr, "[memory] ignoring KYTY_DIRECT_MEMORY_MB=%s (expected %llu..%llu MiB)\n",
+                         text != nullptr ? text : "",
+                         static_cast<unsigned long long>(MinimumDirectMemoryMib),
+                         static_cast<unsigned long long>(maximumMib));
+        } else if (decision.accepted) {
+            const size_t capped = ApplyDirectMemoryCap(configured, decision.mib, PS5_PAGE_SIZE);
+            std::fprintf(stderr, "[memory] direct memory limited to %llu MiB by KYTY_DIRECT_MEMORY_MB (was %llu MiB)\n",
+                         static_cast<unsigned long long>(capped >> 20u),
+                         static_cast<unsigned long long>(configured >> 20u));
+            configured = capped;
+        }
+        return configured & ~(static_cast<size_t>(PS5_PAGE_SIZE) - 1);
     }();
     return size;
 }
