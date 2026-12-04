@@ -15,6 +15,25 @@ constexpr bool HostContextLayout() {
 	       BufferCache::RT_STATS_OFFSET == 0x1804100;
 }
 
+// Segment metadata uses the free fault-buffer header bytes 80..255:
+//   80: u64 (segment_count << 32) | slots_per_segment_bits
+//   88: segment_count * u64 device addresses (<= 20 entries)
+// Zero config means legacy single-buffer translation (mirror_base + flat offset).
+constexpr uint64_t kSegmentConfigOffset = 80;
+constexpr uint64_t kSegmentBaseOffset   = 88;
+constexpr uint32_t kSegmentMaxCount     = 20;
+constexpr uint32_t kSegmentSlotBitsMax  = 16;
+
+constexpr bool SegmentMetadataLayout() {
+	return BufferCache::SEGMENT_CONFIG_OFFSET == kSegmentConfigOffset &&
+	       BufferCache::SEGMENT_BASE_OFFSET == kSegmentBaseOffset &&
+	       BufferCache::MaxStorageSegments == kSegmentMaxCount &&
+	       BufferCache::HOST_ACCESS_OFFSET + sizeof(uint32_t) <= kSegmentConfigOffset &&
+	       kSegmentBaseOffset == kSegmentConfigOffset + sizeof(uint64_t) &&
+	       kSegmentBaseOffset + kSegmentMaxCount * sizeof(uint64_t) <= BufferCache::RESIDENCY_OFFSET &&
+	       GuestMirror::WindowBits == 24 && BufferCache::RESIDENCY_BLOCKS == 16 && kSegmentSlotBitsMax == 16;
+}
+
 constexpr bool HostMarkLayout() {
 	return BufferCache::HACK_MARK_DWORDS == 16 && BufferCache::HACK_MARK_COUNTS == 4 &&
 	       BufferCache::HACK_MARK_GUEST_RAYS == 5 && BufferCache::HACK_MARK_ORACLE_RETURNED == 6 &&
@@ -38,6 +57,9 @@ static_assert(HostContextLayout(),
 static_assert(HostMarkLayout(),
               "the shader mark layout of the buffer cache changed: update these values, which changes the shader "
               "store stamp");
+static_assert(SegmentMetadataLayout(),
+               "the segmented-mirror metadata layout changed (80/88, <=20 bases, 16-bit slot field): update the shader "
+               "store stamp and the segment-base decoders");
 static_assert(GuestAddressLayout(),
               "the guest address layout that shaders translate changed: update these values, which changes the shader "
               "store stamp");

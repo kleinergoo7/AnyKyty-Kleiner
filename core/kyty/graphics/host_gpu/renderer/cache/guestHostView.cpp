@@ -17,6 +17,7 @@
 #include <bit>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <string_view>
 #include <thread>
 
@@ -53,6 +54,79 @@ uint32_t PickType(const vk::PhysicalDeviceMemoryProperties& memory, uint32_t bit
 	return UINT32_MAX;
 }
 
+// Only an explicit "=0" disables an import path; every other value (including unset) keeps the historical behavior.
+[[nodiscard]] bool EnvDisabled(const char* name) noexcept {
+	const char* value = std::getenv(name);
+	return value != nullptr && std::string_view(value) == "0";
+}
+
+// The common prefix of every Vulkan structure in a pNext chain (sType, pNext).
+struct ChainHeader {
+	vk::StructureType sType;
+	const void*       pNext;
+};
+
+// Validate every node we are about to hand to vkAllocateMemory.  Drivers (notably RADV) walk this chain and read
+// fields based on sType, so a stale, wrongly-typed or duplicated node is a crash, not a recoverable VK error.
+// Node identity is checked as well: a structurally valid node that is not the one we built locally is rejected.
+[[nodiscard]] const char* ValidateImportChain(const vk::MemoryAllocateInfo& allocate, uint32_t memory_type_count,
+                                              uint32_t memory_type_index, uint64_t alignment, const void* flags_node,
+                                              const void* import_node, vk::StructureType import_type,
+                                              void* host_pointer, int fd) noexcept {
+#ifndef __linux__
+	static_cast<void>(fd);
+#endif
+	if (allocate.sType != vk::StructureType::eMemoryAllocateInfo) return "VkMemoryAllocateInfo has an invalid sType";
+	if (allocate.allocationSize == 0) return "the import allocation has zero size";
+	if (alignment == 0 || !std::has_single_bit(alignment)) return "the import alignment is not a power of two";
+	if (memory_type_index >= memory_type_count || allocate.memoryTypeIndex != memory_type_index)
+		return "the import allocation names an unknown memory type";
+
+	unsigned    flags_seen  = 0;
+	unsigned    import_seen = 0;
+	const void* node        = allocate.pNext;
+	for (unsigned depth = 0; node != nullptr; ++depth) {
+		if (depth >= 8) return "VkMemoryAllocateInfo::pNext is too long or cyclic";
+		ChainHeader header {};
+		std::memcpy(&header, node, sizeof(header));
+		switch (header.sType) {
+		case vk::StructureType::eMemoryAllocateFlagsInfo: {
+			const auto* info = static_cast<const vk::MemoryAllocateFlagsInfo*>(node);
+			if (info->sType != vk::StructureType::eMemoryAllocateFlagsInfo || info->deviceMask != 0 ||
+			    !(info->flags & vk::MemoryAllocateFlagBits::eDeviceAddress))
+				return "VkMemoryAllocateFlagsInfo is malformed";
+			if (node != flags_node || info->pNext != import_node)
+				return "VkMemoryAllocateFlagsInfo does not link to the locally built import structure";
+			if (++flags_seen != 1) return "VkMemoryAllocateFlagsInfo appears twice in pNext";
+			break;
+		}
+		case vk::StructureType::eImportMemoryHostPointerInfoEXT: {
+			const auto* info = static_cast<const vk::ImportMemoryHostPointerInfoEXT*>(node);
+			if (import_type != vk::StructureType::eImportMemoryHostPointerInfoEXT || node != import_node ||
+			    info->pNext != nullptr || info->handleType != ImportHandle || info->pHostPointer != host_pointer ||
+			    host_pointer == nullptr || (reinterpret_cast<uintptr_t>(host_pointer) % alignment) != 0)
+				return "VkImportMemoryHostPointerInfoEXT has an invalid handle, pointer or alignment";
+			if (++import_seen != 1) return "a second import structure appears in pNext";
+			break;
+		}
+#ifdef __linux__
+		case vk::StructureType::eImportMemoryFdInfoKHR: {
+			const auto* info = static_cast<const vk::ImportMemoryFdInfoKHR*>(node);
+			if (import_type != vk::StructureType::eImportMemoryFdInfoKHR || node != import_node ||
+			    info->pNext != nullptr || info->handleType != DmaBufHandle || info->fd < 0 || info->fd != fd)
+				return "VkImportMemoryFdInfoKHR has an invalid handle type or file descriptor";
+			if (++import_seen != 1) return "a second import structure appears in pNext";
+			break;
+		}
+#endif
+		default: return "VkMemoryAllocateInfo::pNext contains an unexpected structure (ABI mismatch)";
+		}
+		node = header.pNext;
+	}
+	if (flags_seen != 1 || import_seen != 1) return "VkMemoryAllocateInfo::pNext is missing the flags or import structure";
+	return nullptr;
+}
+
 }
 
 bool HostImportAuditEnabled() noexcept {
@@ -72,14 +146,27 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 	m_root = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::DeviceLocal, 0, TableUsage,
 	                                  m_chunks.size() * sizeof(uint64_t));
 	m_root->Fill(0, m_root->Size(), 0);
+	const bool host_pointer_allowed = !EnvDisabled("KYTY_IMPORT_HOST_POINTER");
+	const bool dma_buf_allowed      = !EnvDisabled("KYTY_IMPORT_DMABUF");
+	if (!host_pointer_allowed)
+		::Log::WriteToConsoleAndLog("[kyty-host-view] host-pointer imports disabled by KYTY_IMPORT_HOST_POINTER=0\n");
+#ifdef __linux__
+	if (!dma_buf_allowed) ::Log::WriteToConsoleAndLog("[kyty-host-view] DMA-BUF imports disabled by KYTY_IMPORT_DMABUF=0\n");
+#endif
 	const char* missing = nullptr;
-	if (!graphics.external_memory_host_enabled) {
+	if (!host_pointer_allowed) {
+		missing = "KYTY_IMPORT_HOST_POINTER=0 disables host-pointer imports";
+	} else if (!graphics.external_memory_host_enabled) {
 		missing = "the device has no VK_EXT_external_memory_host";
 	} else if (m_alignment == 0 || !std::has_single_bit(m_alignment)) {
 		missing = "minImportedHostPointerAlignment is not a power of two";
 	} else {
-		const vk::PhysicalDeviceExternalBufferInfo info {.usage = ImportUsage, .handleType = ImportHandle};
-		vk::ExternalBufferProperties               properties {};
+		const vk::PhysicalDeviceExternalBufferInfo info {.sType      = vk::StructureType::ePhysicalDeviceExternalBufferInfo,
+		                                               .pNext      = nullptr,
+		                                               .usage      = ImportUsage,
+		                                               .handleType = ImportHandle};
+		vk::ExternalBufferProperties               properties {.sType = vk::StructureType::eExternalBufferProperties,
+		                                                      .pNext = nullptr};
 		graphics.physical_device.getExternalBufferProperties(&info, &properties);
 		const auto features = properties.externalMemoryProperties.externalMemoryFeatures;
 		if (!(features & vk::ExternalMemoryFeatureFlagBits::eImportable)) {
@@ -91,9 +178,13 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 	m_host_pointer_import = missing == nullptr;
 	m_enabled = m_host_pointer_import;
 #ifdef __linux__
-	if (graphics.external_memory_dma_buf_enabled) {
-		const vk::PhysicalDeviceExternalBufferInfo info {.usage = ImportUsage, .handleType = DmaBufHandle};
-		vk::ExternalBufferProperties               properties {};
+	if (dma_buf_allowed && graphics.external_memory_dma_buf_enabled) {
+		const vk::PhysicalDeviceExternalBufferInfo info {.sType      = vk::StructureType::ePhysicalDeviceExternalBufferInfo,
+		                                               .pNext      = nullptr,
+		                                               .usage      = ImportUsage,
+		                                               .handleType = DmaBufHandle};
+		vk::ExternalBufferProperties               properties {.sType = vk::StructureType::eExternalBufferProperties,
+		                                                      .pNext = nullptr};
 		graphics.physical_device.getExternalBufferProperties(&info, &properties);
 		const auto features = properties.externalMemoryProperties.externalMemoryFeatures;
 		const auto page_size = ::sysconf(_SC_PAGESIZE);
@@ -303,6 +394,17 @@ void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
 	    guest, bytes, why));
 }
 
+void GuestHostView::RefuseUnsafeAllocation(uint64_t guest, uint64_t bytes, const char* why) {
+	std::lock_guard lock(m_mutex);
+	m_refused++;
+	if (m_validation_logged) return;
+	m_validation_logged = true;
+	::Log::WriteToConsoleAndLog(fmt::format(
+	    "[kyty-host-view] refused an unsafe host-memory import at guest=0x{:x} bytes=0x{:x}: {}; no Vulkan memory "
+	    "allocation was attempted; the range is bound in the mirror instead\n",
+	    guest, bytes, why));
+}
+
 void GuestHostView::Destroy(Imported& import) {
 	if (import.buffer) m_graphics.device.destroyBuffer(import.buffer);
 	if (import.memory) {
@@ -322,6 +424,10 @@ void GuestHostView::Destroy(Imported& import) {
 }
 
 bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit) {
+	if (m_alignment == 0 || !std::has_single_bit(m_alignment)) {
+		RefuseUnsafeAllocation(guest, bytes, "no valid import alignment is available");
+		return false;
+	}
 	const auto pointer = reinterpret_cast<uintptr_t>(host);
 	auto       first   = pointer;
 	auto       last    = pointer + bytes;
@@ -347,37 +453,64 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 #endif
 	void* const memory_host = import.alias != nullptr ? import.alias : host;
 	const auto device = m_graphics.device;
-	const vk::ImportMemoryHostPointerInfoEXT imported {.handleType = ImportHandle, .pHostPointer = memory_host};
+	// sType and pNext are written explicitly on every chained structure: relying on implicit defaults is an ABI
+	// hazard for external-memory imports and is what a driver walks to decide how to interpret the allocation.
+	const vk::ImportMemoryHostPointerInfoEXT imported {.sType       = vk::StructureType::eImportMemoryHostPointerInfoEXT,
+	                                                   .pNext       = nullptr,
+	                                                   .handleType  = ImportHandle,
+	                                                   .pHostPointer = memory_host};
 	const void* import_info = &imported;
-	uint32_t memory_type_bits = 0;
-	auto handle = ImportHandle;
+	auto        import_type = vk::StructureType::eImportMemoryHostPointerInfoEXT;
+	uint32_t    memory_type_bits = 0;
+	int         imported_fd = -1;
+	auto        handle = ImportHandle;
 #ifdef __linux__
-	ExportedDmaBuf dma_buf {backing.populated ? LibKernel::Memory::ExportBackingDmaBuf(m_dma_buf_exporter, host, bytes) : -1};
-	const vk::ImportMemoryFdInfoKHR dma_import {.handleType = DmaBufHandle, .fd = dma_buf.fd};
+	ExportedDmaBuf dma_buf {backing.populated && m_dma_buf_exporter >= 0
+	                            ? LibKernel::Memory::ExportBackingDmaBuf(m_dma_buf_exporter, host, bytes)
+	                            : -1};
+	const vk::ImportMemoryFdInfoKHR dma_import {.sType      = vk::StructureType::eImportMemoryFdInfoKHR,
+	                                            .pNext      = nullptr,
+	                                            .handleType = DmaBufHandle,
+	                                            .fd         = dma_buf.fd};
 	if (dma_buf.fd >= 0) {
-		vk::MemoryFdPropertiesKHR properties {};
-		if (device.getMemoryFdPropertiesKHR(DmaBufHandle, dma_buf.fd, &properties) == vk::Result::eSuccess) {
+		vk::MemoryFdPropertiesKHR properties {.sType = vk::StructureType::eMemoryFdPropertiesKHR, .pNext = nullptr};
+		if (device.getMemoryFdPropertiesKHR(DmaBufHandle, dma_buf.fd, &properties) == vk::Result::eSuccess &&
+		    properties.memoryTypeBits != 0) {
 			handle = DmaBufHandle;
 			import_info = &dma_import;
+			import_type = vk::StructureType::eImportMemoryFdInfoKHR;
+			imported_fd = dma_buf.fd;
 			memory_type_bits = properties.memoryTypeBits;
 		}
 	}
 #endif
 	if (handle == ImportHandle) {
 		if (!m_host_pointer_import) {
-			Refuse(guest, bytes, "its backing could not be exported as DMA-BUF");
+			Refuse(guest, bytes, "its backing could not be exported as DMA-BUF and host-pointer imports are unavailable");
 			return false;
 		}
-		vk::MemoryHostPointerPropertiesEXT properties {};
-		if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, memory_host, &properties) != vk::Result::eSuccess) {
+		vk::MemoryHostPointerPropertiesEXT properties {.sType = vk::StructureType::eMemoryHostPointerPropertiesEXT,
+		                                              .pNext = nullptr};
+		if (device.getMemoryHostPointerPropertiesEXT(ImportHandle, memory_host, &properties) != vk::Result::eSuccess ||
+		    properties.memoryTypeBits == 0) {
 			Destroy(import);
 			Refuse(guest, bytes, "the driver gives no memory type for its host pages");
 			return false;
 		}
 		memory_type_bits = properties.memoryTypeBits;
 	}
-	const vk::ExternalMemoryBufferCreateInfo external {.handleTypes = handle};
-	const vk::BufferCreateInfo               info {.pNext = &external, .size = bytes, .usage = ImportUsage};
+	if (memory_type_bits == 0) {
+		Destroy(import);
+		RefuseUnsafeAllocation(guest, bytes, "the driver reported no importable memory type");
+		return false;
+	}
+	const vk::ExternalMemoryBufferCreateInfo external {.sType      = vk::StructureType::eExternalMemoryBufferCreateInfo,
+	                                                   .pNext      = nullptr,
+	                                                   .handleTypes = handle};
+	const vk::BufferCreateInfo               info {.sType  = vk::StructureType::eBufferCreateInfo,
+	                                               .pNext  = &external,
+	                                               .size   = bytes,
+	                                               .usage  = ImportUsage};
 	if (device.createBuffer(&info, nullptr, &import.buffer) != vk::Result::eSuccess) {
 		Destroy(import);
 		Refuse(guest, bytes, "the driver refused the buffer");
@@ -385,20 +518,39 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	}
 	vk::MemoryRequirements requirements {};
 	device.getBufferMemoryRequirements(import.buffer, &requirements);
-	const auto type = PickType(m_graphics.physical_device_memory_properties, requirements.memoryTypeBits & memory_type_bits);
-	if (type == UINT32_MAX || requirements.size > bytes) {
+	const auto bits = requirements.memoryTypeBits & memory_type_bits;
+	if (requirements.alignment == 0 || !std::has_single_bit(requirements.alignment) || requirements.alignment > m_alignment ||
+	    bytes % requirements.alignment != 0) {
+		Destroy(import);
+		RefuseUnsafeAllocation(guest, bytes, "the buffer needs an alignment the host pages do not provide");
+		return false;
+	}
+	const auto type = PickType(m_graphics.physical_device_memory_properties, bits);
+	if (bits == 0 || type == UINT32_MAX || requirements.size > bytes) {
 		Destroy(import);
 		Refuse(guest, bytes,
 		       type == UINT32_MAX ? "no memory type the host can see takes both the buffer and its host pages"
 		                          : "the buffer does not fit the size of its host pages");
 		return false;
 	}
-	const vk::MemoryAllocateFlagsInfo flags {.pNext = import_info, .flags = vk::MemoryAllocateFlagBits::eDeviceAddress};
-	const vk::MemoryAllocateInfo allocate {.pNext = &flags, .allocationSize = bytes, .memoryTypeIndex = type};
+	const vk::MemoryAllocateFlagsInfo flags {.sType      = vk::StructureType::eMemoryAllocateFlagsInfo,
+	                                         .pNext      = import_info,
+	                                         .flags      = vk::MemoryAllocateFlagBits::eDeviceAddress,
+	                                         .deviceMask = 0};
+	const vk::MemoryAllocateInfo allocate {.sType           = vk::StructureType::eMemoryAllocateInfo,
+	                                       .pNext           = &flags,
+	                                       .allocationSize  = bytes,
+	                                       .memoryTypeIndex = type};
+	if (const char* why = ValidateImportChain(allocate, m_graphics.physical_device_memory_properties.memoryTypeCount, type,
+	                                          m_alignment, &flags, import_info, import_type, memory_host, imported_fd)) {
+		Destroy(import);
+		RefuseUnsafeAllocation(guest, bytes, why);
+		return false;
+	}
 	const auto allocated = device.allocateMemory(&allocate, nullptr, &import.memory);
 	if (allocated == vk::Result::eSuccess) {
 #ifdef __linux__
-		if (handle == DmaBufHandle) dma_buf.fd = -1;
+		if (handle == DmaBufHandle) dma_buf.fd = -1; // ownership of the fd moved into the imported memory
 #endif
 		import.bytes = bytes;
 		import.charge.Add(MemoryTelemetry::Kind::Other, m_graphics.IsLocalMemoryType(type), bytes);
@@ -417,7 +569,9 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 		Refuse(guest, bytes, "the driver refused to import its host pages");
 		return false;
 	}
-	const vk::BufferDeviceAddressInfo address {.buffer = import.buffer};
+	const vk::BufferDeviceAddressInfo address {.sType  = vk::StructureType::eBufferDeviceAddressInfo,
+	                                           .pNext  = nullptr,
+	                                           .buffer = import.buffer};
 	import.address = device.getBufferAddress(&address);
 	import.guest   = guest;
 	import.host    = host;

@@ -3727,6 +3727,83 @@ uint32_t LoadMirrorMetadata64(EmitterState& state, uint32_t offset) {
 	return LoadFaultMetadata64(state, offset);
 }
 
+namespace {
+
+// Fault-buffer header metadata for a segmented mirror (host writes it at init):
+//   80: u64 (segment_count << 32) | slots_per_segment_bits
+//   88: segment_count * u64 device addresses (at most 20 entries), then free until 256.
+// A zero config selects the legacy single-buffer path (mirror_base + flat offset),
+// so hosts that have not published segment metadata keep byte-for-byte behavior.
+constexpr uint64_t kSegmentConfigOffset = BufferCache::SEGMENT_CONFIG_OFFSET;
+constexpr uint64_t kSegmentBaseOffset   = BufferCache::SEGMENT_BASE_OFFSET;
+constexpr uint32_t kSegmentMaxCount     = BufferCache::MaxStorageSegments;
+constexpr uint32_t kSegmentSlotBitsMax  = 16; // flat slot field in residency word is 16 bits
+static_assert(kSegmentConfigOffset == 80 && kSegmentBaseOffset == 88);
+static_assert(kSegmentBaseOffset == kSegmentConfigOffset + sizeof(uint64_t));
+static_assert(kSegmentBaseOffset % sizeof(uint32_t) == 0);
+static_assert(kSegmentBaseOffset + kSegmentMaxCount * sizeof(uint64_t) <= BufferCache::RESIDENCY_OFFSET);
+
+uint32_t LoadSegmentBase(EmitterState& state, uint32_t segment) {
+	const auto u32 = TypeU32(state);
+	// FaultElementPointer indexes u32 words: (88 + segment * 8) / 4 = 22 + segment * 2.
+	const auto index = Binary(state, spv::OpIAdd, u32,
+	    Binary(state, spv::OpShiftLeftLogical, u32, segment, ConstantU32(state, 2)),
+	    ConstantU32(state, static_cast<uint32_t>(kSegmentBaseOffset / sizeof(uint32_t))));
+	const auto load = [&](uint32_t at) {
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, u32, value, FaultElementPointer(state, at));
+		return value;
+	};
+	return PackU64(state, load(index), load(Binary(state, spv::OpIAdd, u32, index, ConstantU32(state, 1))));
+}
+
+// Translate a flat mirror offset from a residency record into a device address.
+// `entry` carries a flat window slot in its high 16 bits; `at` is the flat
+// guest-relative mirror offset. Segment boundaries are window-aligned, so the
+// intra-segment offset is just the low WindowBits of `at` in both paths.
+uint32_t MirrorSegmentAddress(EmitterState& state, uint32_t entry, uint32_t at, uint32_t legacy_base) {
+	const auto u32 = TypeU32(state), u64 = TypeU64(state), boolean = TypeBool(state);
+	const auto slot = Binary(state, spv::OpShiftRightLogical, u32, entry,
+	                         ConstantU32(state, BufferCache::RESIDENCY_BLOCKS));
+	const auto inside_window = Binary(state, spv::OpBitwiseAnd, u64, at,
+	                                  ConstantU64(state, GuestMirror::WindowSize - 1));
+	const auto flat = Binary(state, spv::OpBitwiseOr, u64,
+	    Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, slot),
+	           ConstantU32(state, GuestMirror::WindowBits)),
+	    inside_window);
+	const auto legacy = Binary(state, spv::OpIAdd, u64, legacy_base, flat);
+
+	// Flat slot = (segment << slots_per_segment_bits) | slot_in_segment.
+	const auto config = LoadMirrorMetadata64(state, static_cast<uint32_t>(kSegmentConfigOffset));
+	const auto count = Unary(state, spv::OpUConvert, u32,
+	                         Binary(state, spv::OpShiftRightLogical, u64, config, ConstantU32(state, 32)));
+	const auto raw_bits = Unary(state, spv::OpUConvert, u32, config);
+	const auto bits_ok = Binary(state, spv::OpULessThanEqual, boolean, raw_bits,
+	                            ConstantU32(state, kSegmentSlotBitsMax));
+	const auto bits = Select(state, u32, bits_ok, raw_bits, ConstantU32(state, 0));
+	const auto segment = Binary(state, spv::OpShiftRightLogical, u32, slot, bits);
+	const auto in_range = AndCondition(state, Binary(state, spv::OpULessThan, boolean, segment, count),
+	                                   Binary(state, spv::OpULessThanEqual, boolean, count,
+	                                          ConstantU32(state, kSegmentMaxCount)));
+	// Keep the dynamic base load inside the published table even for an invalid slot.
+	const auto base = LoadSegmentBase(state, Select(state, u32, in_range, segment, ConstantU32(state, 0)));
+	const auto valid_base = Binary(state, spv::OpINotEqual, boolean, base, ConstantU64(state, 0));
+	const auto segmented = AndCondition(state,
+	    Binary(state, spv::OpINotEqual, boolean, config, ConstantU64(state, 0)),
+	    AndCondition(state, AndCondition(state, bits_ok, in_range), valid_base));
+	const auto slot_mask = Binary(state, spv::OpISub, u32,
+	    Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 1), bits), ConstantU32(state, 1));
+	const auto segment_slot = Binary(state, spv::OpBitwiseAnd, u32, slot, slot_mask);
+	const auto indirect = Binary(state, spv::OpIAdd, u64, base,
+	    Binary(state, spv::OpBitwiseOr, u64,
+	           Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, segment_slot),
+	                  ConstantU32(state, GuestMirror::WindowBits)),
+	           inside_window));
+	return Select(state, u64, segmented, indirect, legacy);
+}
+
+} // namespace
+
 uint32_t EmitGuestHostAddress(EmitterState& state, uint32_t offset, uint32_t size, uint32_t extent, bool in_page) {
 	using View = GuestHostView;
 	const auto u64 = TypeU64(state), boolean = TypeBool(state);
@@ -3839,12 +3916,8 @@ uint32_t EmitMirrorDwordAddress(EmitterState& state, uint32_t address, uint32_t 
 		                              ConstantU32(state, 1), ConstantU32(state, 0)));
 		return guest;
 	});
-	const auto translated = Binary(state, spv::OpBitwiseOr, u64,
-	    Binary(state, spv::OpShiftLeftLogical, u64,
-	           Unary(state, spv::OpUConvert, u64, Binary(state, spv::OpShiftRightLogical, u32, entry, ConstantU32(state, BufferCache::RESIDENCY_BLOCKS))),
-	           ConstantU32(state, GuestMirror::WindowBits)),
-	    Binary(state, spv::OpBitwiseAnd, u64, address, ConstantU64(state, GuestMirror::WindowSize - 1)));
-	return Select(state, u64, ready, Binary(state, spv::OpIAdd, u64, LoadMirrorMetadata64(state, 0), translated), guest_page);
+	const auto translated = MirrorSegmentAddress(state, entry, offset, LoadMirrorMetadata64(state, 0));
+	return Select(state, u64, ready, translated, guest_page);
 }
 
 uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t active, uint32_t extent, bool in_page) {
@@ -3877,11 +3950,11 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 		const auto mask = Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 1), bit);
 		return Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, entry, mask), ConstantU32(state, 0));
 	};
+	// Returns a full device address (not a flat mirror offset). Crossing blocks
+	// in different segments therefore fail the contiguity test below unless
+	// their device addresses happen to be adjacent; no contiguity is assumed.
 	const auto translate = [&](uint32_t entry, uint32_t at) {
-		const auto slot = Binary(state, spv::OpShiftRightLogical, u32, entry, ConstantU32(state, BufferCache::RESIDENCY_BLOCKS));
-		return Binary(state, spv::OpBitwiseOr, u64,
-		    Binary(state, spv::OpShiftLeftLogical, u64, Unary(state, spv::OpUConvert, u64, slot), ConstantU32(state, GuestMirror::WindowBits)),
-		    Binary(state, spv::OpBitwiseAnd, u64, at, ConstantU64(state, GuestMirror::WindowSize - 1)));
+		return MirrorSegmentAddress(state, entry, at, mirror_base);
 	};
 	const auto entry = record(block);
 	const auto translated = translate(entry, offset);
@@ -3941,7 +4014,7 @@ uint32_t EmitMirrorDeviceAddress(EmitterState& state, uint32_t address, uint32_t
 		}
 		return guest;
 	});
-	return Select(state, u64, ready, Binary(state, spv::OpIAdd, u64, mirror_base, translated), guest_page);
+	return Select(state, u64, ready, translated, guest_page);
 }
 
 void DefineGetBdaPointerMasked(EmitterState& state) {

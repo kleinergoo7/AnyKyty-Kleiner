@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -51,16 +52,40 @@ public:
 	static constexpr uint32_t PageBits        = 14;
 	static constexpr size_t   MaxBindsPerCall = 256;
 
+	// The residency word used by BufferCache stores a slot in 16 bits, so the flat virtual mirror cannot exceed
+	// MaxSlotCount windows. MaxSegments is bounded by the free metadata space (20 u64 segment bases at 88..247).
+	static constexpr uint64_t MaxSlotCount = uint64_t {1} << 16u;
+	static constexpr uint32_t MaxSegments  = 20;
+	static constexpr uint64_t MaxMirrorSize = MaxSlotCount * (uint64_t {1} << 24u);
+
 	static constexpr std::array<uint64_t, 10> DefaultSizes {864 * GiB, 832 * GiB, 800 * GiB, 768 * GiB, 704 * GiB,
 	                                                        640 * GiB, 512 * GiB, 256 * GiB, 128 * GiB, 64 * GiB};
+	static constexpr std::array<uint64_t, 6> FallbackSizes {GiB / 2, GiB / 4, GiB / 8, GiB / 16, GiB / 32, GiB / 64};
+	static constexpr uint64_t FallbackHeadroom = GiB;
+
+	// One probe candidate: `count` sparse buffers of `bytes` each. Sizes longer than the device's maxBufferSize are
+	// capped and rounded down to a whole number of 16 MiB windows; a single segment keeps its exact requested size.
+	struct SegmentSpec {
+		uint64_t bytes = 0;
+		uint32_t count = 1;
+	};
+	static constexpr std::array<SegmentSpec, 6> MultiSegmentSpecs {
+	    SegmentSpec {4 * GiB, 2}, SegmentSpec {4 * GiB, 3}, SegmentSpec {2 * GiB, 4},
+	    SegmentSpec {2 * GiB, 6}, SegmentSpec {GiB, 8},     SegmentSpec {GiB / 2, 8}};
+	[[nodiscard]] static std::span<const SegmentSpec> MultiSegmentSizes() noexcept { return MultiSegmentSpecs; }
 
 	struct ProbeResult {
-		uint64_t    size = 0;
-		double      ms   = 0;
+		uint64_t    size          = 0;  // total virtual mirror size (segment_size * segment_count)
+		uint64_t    segment_size  = 0;  // size of one sparse buffer
+		uint32_t    segment_count = 0;  // number of sparse buffers
+		double      ms            = 0;
 		std::string trials;
 		std::string refusal;
 	};
-	[[nodiscard]] static ProbeResult Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes);
+	[[nodiscard]] static ProbeResult Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes,
+	                                       uint64_t headroom = Headroom);
+	[[nodiscard]] static ProbeResult Probe(const GraphicContext& graphics, std::span<const SegmentSpec> specs,
+	                                       uint64_t headroom = Headroom);
 	[[nodiscard]] static std::string Unsupported(const GraphicContext& graphics);
 
 	struct Stats {
@@ -105,7 +130,10 @@ public:
 	using Wait = MirrorWait;
 	using Runs = std::vector<std::pair<uint64_t, uint64_t>>;
 
-	GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes = DefaultSizes, uint64_t base = 0, uint64_t guest_span = 0);
+	GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes = DefaultSizes, uint64_t base = 0,
+	            uint64_t guest_span = 0, uint64_t headroom = Headroom);
+	GuestMirror(GraphicContext& graphics, std::span<const SegmentSpec> specs, uint64_t base = 0,
+	            uint64_t guest_span = 0, uint64_t headroom = Headroom);
 	~GuestMirror();
 	KYTY_CLASS_NO_COPY(GuestMirror);
 
@@ -113,6 +141,44 @@ public:
 	[[nodiscard]] uint64_t           Size() const noexcept { return m_size; }
 	static constexpr uint32_t WindowBits = MirrorWindowTable::WindowBits;
 	static constexpr uint64_t WindowSize = MirrorWindowTable::WindowSize;
+
+	// The flat virtual mirror is [0, Size()) and is split into SegmentCount() equal sparse buffers. With one segment
+	// every flat offset is also the offset in the only VkBuffer, which is the upstream behaviour.
+	[[nodiscard]] uint32_t SegmentCount() const noexcept { return m_segment_count; }
+	[[nodiscard]] uint64_t SegmentSize() const noexcept { return m_segment_size; }
+	// log2 of the number of 16 MiB windows in one segment (0 for a single segment).
+	[[nodiscard]] uint32_t SegmentBits() const noexcept { return m_segment_bits; }
+	[[nodiscard]] uint32_t SegmentBytesBits() const noexcept { return WindowBits + m_segment_bits; }
+	[[nodiscard]] uint32_t SegmentOf(uint64_t offset) const noexcept {
+		if (m_segment_count <= 1) return 0;
+		assert(m_segment_size != 0);
+		const auto index = m_segment_bits != 0 ? offset >> SegmentBytesBits() : offset / m_segment_size;
+		return static_cast<uint32_t>(std::min(index, uint64_t {m_segment_count - 1}));
+	}
+	[[nodiscard]] uint64_t SegmentBegin(uint32_t segment) const noexcept {
+		assert(segment < m_segment_count);
+		return segment < m_segment_count ? uint64_t {segment} * m_segment_size : 0;
+	}
+	[[nodiscard]] uint64_t OffsetInSegment(uint64_t offset) const noexcept {
+		return offset - SegmentBegin(SegmentOf(offset));
+	}
+	// Calls func(segment, offset_in_segment, bytes) for each piece of a flat virtual range.
+	template <typename Func>
+	void ForEachSegmentRange(uint64_t offset, uint64_t bytes, Func&& func) const {
+		if (m_size == 0 || bytes == 0 || offset >= m_size) return;
+		const auto end = offset + std::min(bytes, m_size - offset);
+		if (m_segment_count <= 1) {
+			func(0u, offset, end - offset);
+			return;
+		}
+		for (auto at = offset; at < end;) {
+			const auto segment = SegmentOf(at);
+			const auto bound = std::min<uint64_t>(end, SegmentBegin(segment) + m_segment_size);
+			func(segment, at - SegmentBegin(segment), bound - at);
+			at = bound;
+		}
+	}
+
 	[[nodiscard]] uint64_t GuestSpan() const noexcept { return m_guest_span; }
 	[[nodiscard]] uint64_t Offset(uint64_t address) const noexcept;
 	[[nodiscard]] uint64_t Address(uint64_t offset) const noexcept;
@@ -127,9 +193,20 @@ public:
 	[[nodiscard]] uint64_t ContiguousSize(uint64_t address, uint64_t bytes) const noexcept;
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }
 	[[nodiscard]] uint64_t           BlockSize() const noexcept { return uint64_t {1} << m_block_bits; }
-	[[nodiscard]] uint64_t           DeviceAddress() const noexcept { return m_device_address; }
+	// The no-argument forms are the upstream API and return segment 0 (the only segment in the default mode).
+	// Callers that handle multiple segments must use the indexed forms and ForEachSegmentRange.
+	[[nodiscard]] uint64_t           DeviceAddress() const noexcept { return DeviceAddress(0); }
+	[[nodiscard]] uint64_t           DeviceAddress(uint32_t segment) const noexcept {
+		assert(segment < m_segment_count);
+		return segment < m_segment_count ? m_device_addresses[segment] : 0;
+	}
+	[[nodiscard]] uint64_t           SegmentBase(uint32_t segment) const noexcept { return DeviceAddress(segment); }
 	[[nodiscard]] const std::string& Description() const noexcept { return m_description; }
-	[[nodiscard]] vk::Buffer         Handle() const noexcept { return m_buffer; }
+	[[nodiscard]] vk::Buffer         Handle() const noexcept { return Handle(0); }
+	[[nodiscard]] vk::Buffer         Handle(uint32_t segment) const noexcept {
+		assert(segment < m_segment_count);
+		return segment < m_segment_count ? m_buffers[segment] : nullptr;
+	}
 	[[nodiscard]] bool               Holds(uint64_t vaddr, uint64_t size) const noexcept {
 		return size != 0 && vaddr >= m_base && vaddr - m_base < m_guest_span && size <= m_guest_span - (vaddr - m_base);
 	}
@@ -200,6 +277,10 @@ private:
 		Wait             after     = {};
 		uint64_t         requested = 0;
 	};
+	struct SegmentBind {
+		uint32_t          segment = 0;
+		vk::SparseMemoryBind bind {};
+	};
 	struct Chunk {
 		MemoryTelemetry::Allocation charge;
 		vk::DeviceMemory memory     = nullptr;
@@ -219,12 +300,13 @@ private:
 		uint32_t count = 0;
 	};
 
+	void               Initialize(const ProbeResult& probe, uint64_t guest_span);
 	[[nodiscard]] bool CreateBuffer();
 	void               DestroyBuffer();
 	void               BinderThread(std::stop_token stop);
 	void               Bind(const Command& command);
 	void               Unbind(const Command& command);
-	void               Execute(std::vector<vk::SparseMemoryBind>& binds, const char* what, uint64_t signal);
+	void               Execute(std::vector<SegmentBind>& binds, const char* what, uint64_t signal);
 	void               Enter(Stage stage) noexcept;
 	static void        WriteSnapshot(void* self, std::FILE* file) KYTY_NO_THREAD_SAFETY_ANALYSIS;
 	[[nodiscard]] static uint64_t ResidencyTraceId() noexcept;
@@ -275,7 +357,9 @@ private:
 	uint64_t        m_base           = 0;
 	uint32_t        m_block_bits     = MinBlockBits;
 	uint32_t        m_memory_types   = 0;
-	uint64_t        m_device_address = 0;
+	uint32_t        m_segment_count  = 1;
+	uint32_t        m_segment_bits   = 0;  // log2 of slots per segment; 0 for one segment
+	uint64_t        m_segment_size   = 0;
 	std::string     m_description;
 	bool            m_shared_queue = false;
 
@@ -294,7 +378,8 @@ private:
 	std::atomic<uint64_t>                    m_bind_signaled {0};
 	std::atomic<uint64_t>                    m_bind_queued {0};
 
-	vk::Buffer                         m_buffer    = nullptr;
+	std::array<vk::Buffer, MaxSegments> m_buffers {};
+	std::array<uint64_t, MaxSegments>   m_device_addresses {};
 	vk::Fence                          m_fence     = nullptr;
 	vk::Semaphore                      m_semaphore = nullptr;
 	std::vector<Chunk>                 m_chunks;
@@ -307,7 +392,7 @@ private:
 	std::unordered_map<uint64_t, Slot> m_block_slots;
 	MirrorEviction::Admission          m_admission;
 	MirrorEviction::Picker             m_picker;
-	std::vector<vk::SparseMemoryBind>  m_binds;
+	std::vector<SegmentBind>           m_binds;
 
 	Common::AnnotatedMutex      m_mutex;
 	std::condition_variable_any m_changed;

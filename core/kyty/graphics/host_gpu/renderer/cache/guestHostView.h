@@ -199,6 +199,7 @@ private:
 	bool               WaitTick(uint64_t tick);
 	void               TrimRetired();
 	void               Refuse(uint64_t guest, uint64_t bytes, const char* why);
+	void               RefuseUnsafeAllocation(uint64_t guest, uint64_t bytes, const char* why);
 
 	GraphicContext&                      m_graphics;
 	CommandScheduler&                    m_scheduler;
@@ -240,7 +241,8 @@ private:
 		uint64_t version = UINT64_MAX;
 	};
 	QuietRefresh          m_quiet;
-	bool                  m_refusal_logged = false;
+	bool                  m_refusal_logged         = false;
+	bool                  m_validation_logged      = false;
 	ImportAudit   m_fallback_import_audit;
 	ImportAudit   m_populated_import_audit;
 	ImportAudit   m_unchecked_import_audit;

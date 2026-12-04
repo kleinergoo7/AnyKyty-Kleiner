@@ -1046,7 +1046,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		device_info.pNext = &memory_priority_feature;
 	}
 	vk::DeviceDeviceMemoryReportCreateInfoEXT report {};
-	if (report_feature.deviceMemoryReport) {
+	// RADV 26.2.x dereferences a freed allocation on a failed import-report event.
+	// Allow disabling the callback so a refused host import fails cleanly.
+	static const bool device_memory_report_enabled = [] {
+		const char* value = std::getenv("KYTY_DEVICE_MEMORY_REPORT");
+		return value == nullptr || std::string_view(value) != "0";
+	}();
+	if (report_feature.deviceMemoryReport && device_memory_report_enabled) {
 		auto& device_info = create.get<vk::DeviceCreateInfo>();
 		report_feature.pNext = const_cast<void*>(device_info.pNext);
 		if (graphics.driver_memory_report != nullptr) {

@@ -61,6 +61,7 @@ constexpr std::string_view Names[] = {
     "KYTY_GPU_SPIN_US",
     "KYTY_GPU_THREAD_CPUS",
     "KYTY_GRAPHICS_DEBUG_DUMP",
+    "KYTY_GUEST_MIRROR",
     "KYTY_HANG_SNAPSHOT_DIR",
     "KYTY_HDR",
     "KYTY_HOST_IMPORT_AUDIT",

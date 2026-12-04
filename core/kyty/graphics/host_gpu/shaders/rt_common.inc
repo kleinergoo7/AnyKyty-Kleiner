@@ -22,6 +22,11 @@ layout(set = 0, binding = 0, std430) buffer MirrorState {
 	uint64_t lower_size;
 	uint64_t host_table;
 	uint host_accesses;
+	// Segmented mirror metadata (free header bytes 80..255):
+	// segment_config = (segment_count << 32) | slots_per_segment_bits; zero means legacy single buffer.
+	// segment_base[i] are per-segment BDA bases; residency slots are flat: (segment << bits) | slot_in_segment.
+	layout(offset = 80) uint64_t segment_config;
+	layout(offset = 88) uint64_t segment_base[20];
 	layout(offset = 256) uint words[];
 };
 
@@ -39,6 +44,24 @@ bool Resident(uint block, uint entry) {
 	}
 	atomicOr(words[fault_word - 64u + word], bit);
 	return false;
+}
+
+// Decode a flat residency slot into the BDA of its segment plus the intra-segment
+// window offset. Segment boundaries are window-aligned, so no device-address
+// contiguity between segments is assumed.
+uint64_t SegmentAddress(uint entry, uint64_t offset) {
+	const uint slot = entry >> 16u;
+	const uint64_t flat_offset = (uint64_t(slot) << 24) | (offset & 0xfffffful);
+	const uint64_t config = segment_config;
+	const uint count = uint(config >> 32);
+	const uint bits = uint(config) & 31u;
+	const uint segment = bits == 0u ? slot : (slot >> bits);
+	const uint segment_slot = bits == 0u ? 0u : (slot & ((1u << bits) - 1u));
+	const uint index = segment < count && count <= 20u ? segment : 0u;
+	const uint64_t base = segment_base[index];
+	const bool segmented = config != 0ul && base != 0ul && count != 0u && count <= 20u && bits <= 16u && segment < count;
+	const uint64_t indirect = base + ((uint64_t(segment_slot) << 24) | (offset & 0xfffffful));
+	return segmented ? indirect : mirror_base + flat_offset;
 }
 
 uint64_t GuestPage(uint64_t offset) {
@@ -70,9 +93,9 @@ uint64_t HostAddress(uint64_t va, uint bytes) {
 	}
 	const uint entry = words[block >> 4];
 	const bool start = Resident(block, entry);
-	const uint64_t first = (uint64_t(entry >> 16) << 24) | (offset & 0xfffffful);
+	const uint64_t first = SegmentAddress(entry, offset);
 	if (bytes <= 0x10000u - (uint(va) & 0xffffu)) {
-		return start ? mirror_base + first : GuestAddress(offset, bytes);
+		return start ? first : GuestAddress(offset, bytes);
 	}
 	const uint64_t end_address = va < LowerAddressSize ? LowerAddressSize : ExtendedAddressBase + ExtendedAddressSize;
 	if (bytes > end_address - va) return 0;
@@ -80,8 +103,8 @@ uint64_t HostAddress(uint64_t va, uint bytes) {
 	const uint last_block = block + uint(((va & 0xfffful) + bytes - 1u) >> 16);
 	const uint last_entry = (block >> 4) == (last_block >> 4) ? entry : words[last_block >> 4];
 	const bool end = Resident(last_block, last_entry);
-	const uint64_t last = (uint64_t(last_entry >> 16) << 24) | (last_byte & 0xfffffful);
-	if (start && end && last - first == bytes - 1u) return mirror_base + first;
+	const uint64_t last = SegmentAddress(last_entry, last_byte);
+	if (start && end && last >= first && last - first == bytes - 1u) return first;
 	return start || end ? 0 : GuestAddress(offset, bytes);
 }
 
