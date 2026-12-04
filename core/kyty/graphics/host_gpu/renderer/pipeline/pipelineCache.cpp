@@ -2388,6 +2388,19 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					if (!had_entry) {
 						mat_ok = ShaderRecompiler::IR::MaterializeResources(*extracted_plan, runtime, mat_resources,
 						                                                    mat_specialization);
+						if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+							auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+							if (mat_ok && !deferred.empty()) {
+								for (const auto& [address, slot]: deferred) {
+									if (slot < mat_resources.flattened_srt.size()) {
+										uint32_t value = 0;
+										ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+										mat_resources.flattened_srt[slot] = value;
+									}
+								}
+								deferred.clear();
+							}
+						}
 					}
 				}
 			}
