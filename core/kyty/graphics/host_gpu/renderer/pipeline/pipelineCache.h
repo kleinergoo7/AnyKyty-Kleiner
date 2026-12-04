@@ -25,6 +25,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -812,6 +813,10 @@ private:
 	size_t                        m_driver_cache_pending    = 0;
 	size_t                        m_driver_cache_saved_size = 0;
 	uint64_t                      m_driver_cache_saved_hash = 0;
+	// An on-disk cache rejected at load may be replaced even by a smaller save.
+	// Set during load, then only touched by the store thread in WriteDriverCache.
+	bool                          m_driver_cache_replace_allowed = false;
+	bool                          m_driver_cache_rotated         = false;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	CacheMap<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_native_graphics_pipelines;
 	struct ForegroundPipeline {
@@ -1376,6 +1381,42 @@ private:
 };
 
 uint32_t RayTracingModuleMode(ShaderBvh bvh, ShaderType stage, bool native, bool emulation, uint32_t oracle);
+
+// Decision made by WriteDriverCache before it allocates a serialization buffer.
+// Pure so that the policy can be statically checked without a device.
+enum class DriverCacheSaveAction : uint8_t {
+	Write,
+	SkipOversize,
+	SkipTooLarge,
+	SkipWouldGrow,
+	Rotate,
+};
+
+struct DriverCacheSavePolicy {
+	uint64_t budget       = 0; // largest payload we are willing to persist
+	uint64_t hard_limit   = 0; // Vulkan payload limit (~4 GiB)
+	uint64_t rotation_cap = 0; // separate cap for an opt-in rotated file
+	bool     allow_growth = false;
+	bool     rotate       = false;
+};
+
+[[nodiscard]] inline constexpr DriverCacheSaveAction ClassifyDriverCacheSave(uint64_t payload_bytes,
+                                                                            uint64_t existing_bytes,
+                                                                            const DriverCacheSavePolicy& policy) {
+	if (payload_bytes == 0 || payload_bytes > policy.hard_limit) {
+		return DriverCacheSaveAction::SkipTooLarge;
+	}
+	if (payload_bytes > policy.budget) {
+		return policy.rotate && payload_bytes <= policy.rotation_cap ? DriverCacheSaveAction::Rotate
+		                                                            : DriverCacheSaveAction::SkipOversize;
+	}
+	// A warmed cache is kept unless growth is explicitly allowed. On-disk files
+	// rejected at load are reported as existing_bytes == 0 by the writer.
+	if (existing_bytes != 0 && payload_bytes > existing_bytes && !policy.allow_growth) {
+		return DriverCacheSaveAction::SkipWouldGrow;
+	}
+	return DriverCacheSaveAction::Write;
+}
 
 std::string PipelineCacheTitleId();
 std::filesystem::path ShaderStorePath();

@@ -90,6 +90,13 @@ constexpr auto SlowCreation             = std::chrono::seconds {5};
 constexpr auto SlowCreationSaveInterval = std::chrono::seconds {20};
 constexpr auto DriverCacheTimerPeriod   = std::chrono::milliseconds {250};
 constexpr auto WaitEasePeriod           = std::chrono::seconds {1};
+constexpr uint64_t Mib                     = 1024ull * 1024ull;
+constexpr uint64_t DefaultCacheBudget      = 2048ull * Mib;
+// vkGetPipelineCacheData reports a single payload's size as uint32_t; the
+// chunked file writer below can still stream such a payload across many calls.
+constexpr uint64_t DriverCachePayloadLimit = 0xffff'ffffull;
+constexpr uint64_t DeferralFloor           = 512ull * Mib;
+constexpr uint64_t DeferralCeiling         = 3ull * 1024ull * Mib;
 #if defined(ANYPS5_KYTY)
 constexpr size_t MaxQueuedRehydrates = 64;
 #endif
@@ -184,6 +191,77 @@ void PipelineCacheLog(fmt::format_string<Args...> format, Args&&... args) {
 	message += '\n';
 	Log::WriteToConsoleAndLog(message);
 }
+
+// Opt-in destination for an oversized session. The driver cache path selection
+// only considers the main .bin files, so a .runtime file is never auto-loaded.
+std::filesystem::path RotatedDriverCachePath(const std::filesystem::path& path) {
+	auto rotated = path;
+	rotated += ".runtime";
+	return rotated;
+}
+
+uint64_t ParseCacheMib(const char* name, uint64_t minimum, uint64_t maximum, uint64_t fallback) {
+	if (const char* value = std::getenv(name); value != nullptr && value[0] != '\0') {
+		char*      end       = nullptr;
+		const auto requested = std::strtoull(value, &end, 10);
+		if (end != value && *end == '\0' && requested >= minimum && requested <= maximum) {
+			return requested * Mib;
+		}
+		PipelineCacheLog("Vulkan pipeline cache: ignoring {} (expected {}..{} MiB)", name, minimum, maximum);
+	}
+	return fallback;
+}
+
+bool CacheSwitch(const char* name) {
+	const char* value = std::getenv(name);
+	return value != nullptr && std::strcmp(value, "1") == 0;
+}
+
+// Upstream streams the cache file in 1 GiB chunks, but a single serialized
+// payload is still bounded by the Vulkan driver's uint32_t size field. The
+// configured budget cannot exceed that driver cap.
+constexpr uint64_t DriverCacheCapBytes() {
+	return DriverCachePayloadLimit;
+}
+
+uint64_t DriverCacheBudgetBytes() {
+	static const uint64_t budget = std::min(ParseCacheMib("KYTY_PIPELINE_CACHE_BUDGET_MIB", 128, 4096,
+	                                                      DefaultCacheBudget),
+	                                        DriverCacheCapBytes());
+	return budget;
+}
+
+DriverCacheSavePolicy DriverCacheSavePolicyForRun() {
+	return {.budget       = DriverCacheBudgetBytes(),
+	        .hard_limit   = DriverCachePayloadLimit,
+	        .rotation_cap = DriverCacheCapBytes(),
+	        .allow_growth = CacheSwitch("KYTY_PIPELINE_CACHE_ALLOW_GROWTH"),
+	        .rotate       = CacheSwitch("KYTY_PIPELINE_CACHE_ROTATE")};
+}
+
+bool HostMemoryAtLeast(uint64_t bytes) {
+	const auto memory = Common::ReadSystemMemory();
+	return !memory || memory->available >= bytes;
+}
+
+// Static checks of the pure policy (no device, no filesystem needed).
+static_assert(ClassifyDriverCacheSave(0, 0, {.hard_limit = 1000}) == DriverCacheSaveAction::SkipTooLarge);
+static_assert(ClassifyDriverCacheSave(1000, 0, {.hard_limit = 999}) == DriverCacheSaveAction::SkipTooLarge);
+static_assert(ClassifyDriverCacheSave(100, 0, {.budget = 200, .hard_limit = 1000}) == DriverCacheSaveAction::Write);
+static_assert(ClassifyDriverCacheSave(250, 100, {.budget = 200, .hard_limit = 1000}) == DriverCacheSaveAction::SkipOversize);
+static_assert(ClassifyDriverCacheSave(250, 100, {.budget = 200, .hard_limit = 1000, .rotation_cap = 800, .rotate = true}) ==
+              DriverCacheSaveAction::Rotate);
+static_assert(ClassifyDriverCacheSave(900, 100, {.budget = 200, .hard_limit = 1000, .rotation_cap = 800, .rotate = true}) ==
+              DriverCacheSaveAction::SkipOversize);
+static_assert(ClassifyDriverCacheSave(150, 100, {.budget = 200, .hard_limit = 1000}) == DriverCacheSaveAction::SkipWouldGrow);
+static_assert(ClassifyDriverCacheSave(150, 100, {.budget = 200, .hard_limit = 1000, .allow_growth = true}) ==
+              DriverCacheSaveAction::Write);
+static_assert(ClassifyDriverCacheSave(100, 100, {.budget = 200, .hard_limit = 1000}) == DriverCacheSaveAction::Write);
+
+// Eviction note: driver caches are opaque blobs with no per-entry removal API.
+// Compaction would need a fresh cache populated via vkMergePipelineCaches and
+// swapped only once all users of the old cache are idle. This policy only stops
+// persisting oversized blobs (and optionally rotates them) instead.
 
 bool ReadAheadStrict(void* userdata, uint64_t address, std::span<uint32_t> values) {
 	return !values.empty() && static_cast<GuestReadLog*>(userdata)->Read(address, values.data(),
@@ -2766,16 +2844,33 @@ bool PipelineCache::InitializeDriverCache() {
 	} else if (!m_driver_cache_path.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: initializing {}", path);
 	}
+	if (!m_driver_cache_path.empty()) {
+		PipelineCacheLog("Vulkan pipeline cache: save budget {:.0f} MiB (driver cap {:.0f} MiB)",
+		                 static_cast<double>(DriverCacheBudgetBytes()) / 1024.0 / 1024.0,
+		                 static_cast<double>(DriverCacheCapBytes()) / 1024.0 / 1024.0);
+	}
 	DriverCacheFile::Payload       initial_data;
 	MemoryTelemetry::PipelineBytes tracked_bytes;
 	if (cache_exists) {
-		const auto read = DriverCacheFile::Read(
-		    m_driver_cache_path, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)), initial_data,
-		    [&](size_t bytes) { tracked_bytes.Set(bytes); });
-		if (read == DriverCacheFile::ReadResult::InvalidSize) {
-			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (invalid file size)", path);
-		} else if (read == DriverCacheFile::ReadResult::Mismatch) {
-			PipelineCacheLog("Vulkan pipeline cache: invalidating {} (driver or data mismatch)", path);
+		// Check the size before reading: an oversized cache must never be
+		// silently loaded (and must not force an equally large payload buffer).
+		const auto file_size = Common::File::Size(m_driver_cache_path);
+		if (file_size > DriverCacheBudgetBytes()) {
+			m_driver_cache_replace_allowed = true;
+			PipelineCacheLog("Vulkan pipeline cache: invalidating {} ({:.1f} MiB exceeds {:.1f} MiB save budget)",
+			                 path, static_cast<double>(file_size) / 1024.0 / 1024.0,
+			                 static_cast<double>(DriverCacheBudgetBytes()) / 1024.0 / 1024.0);
+		} else {
+			const auto read = DriverCacheFile::Read(
+			    m_driver_cache_path, DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)), initial_data,
+			    [&](size_t bytes) { tracked_bytes.Set(bytes); });
+			if (read == DriverCacheFile::ReadResult::InvalidSize) {
+				m_driver_cache_replace_allowed = true;
+				PipelineCacheLog("Vulkan pipeline cache: invalidating {} (invalid file size)", path);
+			} else if (read == DriverCacheFile::ReadResult::Mismatch) {
+				m_driver_cache_replace_allowed = true;
+				PipelineCacheLog("Vulkan pipeline cache: invalidating {} (driver or data mismatch)", path);
+			}
 		}
 	}
 
@@ -2784,6 +2879,7 @@ bool PipelineCache::InitializeDriverCache() {
 	create.pInitialData    = initial_data.size == 0 ? nullptr : initial_data.data.get();
 	auto result = MemoryTelemetry::Create(m_graphics.device, create, m_driver_cache);
 	if (result != vk::Result::eSuccess && initial_data.size != 0) {
+		m_driver_cache_replace_allowed = true;
 		PipelineCacheLog("Vulkan pipeline cache: driver rejected {} ({}); starting empty", path,
 		                 vk::to_string(result));
 		initial_data = {};
@@ -2877,14 +2973,69 @@ void PipelineCache::FlushDriverCache() {
 
 void PipelineCache::WriteDriverCache(bool checkpoint) {
 	std::lock_guard write(m_driver_cache_write_mutex);
-	size_t                     size = 0;
-	vk::Result                 result;
+	if (m_driver_cache == nullptr || m_driver_cache_path.empty()) {
+		return;
+	}
+	const auto policy   = DriverCacheSavePolicyForRun();
+	const auto save_mib = [](uint64_t bytes) { return static_cast<double>(bytes) / 1024.0 / 1024.0; };
+
+	// Measure before allocating: an oversized payload must not require an
+	// equally large serialization buffer just to be rejected by the policy.
+	size_t     size   = 0;
+	vk::Result result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr);
+	if (result != vk::Result::eSuccess) {
+		PipelineCacheLog("Vulkan pipeline cache: save failed ({}); existing cache left intact",
+		                 vk::to_string(result));
+		return;
+	}
+	const uint64_t measured = size;
+	// A file rejected at load is not a good cache to protect from replacement.
+	const uint64_t existing = m_driver_cache_replace_allowed
+	                              ? 0
+	                              : Common::File::Size(m_driver_cache_path);
+	const auto action = ClassifyDriverCacheSave(measured, existing, policy);
+	if (action == DriverCacheSaveAction::SkipTooLarge) {
+		PipelineCacheLog("Vulkan pipeline cache: not saving {:.1f} MiB (exceeds the {:.1f} MiB driver payload limit); existing cache left intact",
+		                 save_mib(measured), save_mib(policy.hard_limit));
+		return;
+	}
+	if (action == DriverCacheSaveAction::SkipOversize) {
+		PipelineCacheLog("Vulkan pipeline cache: skipped save of {:.1f} MiB (budget {:.1f} MiB, on disk {:.1f} MiB); warmed cache left intact",
+		                 save_mib(measured), save_mib(policy.budget), save_mib(existing));
+		return;
+	}
+	if (action == DriverCacheSaveAction::SkipWouldGrow) {
+		PipelineCacheLog("Vulkan pipeline cache: skipped save of {:.1f} MiB (would grow the {:.1f} MiB on-disk cache; set KYTY_PIPELINE_CACHE_ALLOW_GROWTH=1 to allow)",
+		                 save_mib(measured), save_mib(existing));
+		return;
+	}
+	if (action == DriverCacheSaveAction::Rotate && m_driver_cache_rotated) {
+		PipelineCacheLog("Vulkan pipeline cache: already rotated this run, skipped save of {:.1f} MiB",
+		                 save_mib(measured));
+		return;
+	}
+
+	// Serialization needs headroom, but a small save should not be deferred just
+	// because the host is below a flat 3 GiB threshold.
+	const auto needed = std::min(DeferralCeiling, std::max<uint64_t>(DeferralFloor, measured * uint64_t {2}));
+	if (!HostMemoryAtLeast(needed)) {
+		if (checkpoint) {
+			std::lock_guard lock(m_driver_cache_mutex);
+			m_driver_cache_dirty = true;
+		}
+		PipelineCacheLog("Vulkan pipeline cache: deferred save of {:.1f} MiB (budget {:.1f} MiB, needs {:.1f} MiB MemAvailable)",
+		                 save_mib(measured), save_mib(policy.budget), save_mib(needed));
+		return;
+	}
+
+	const auto path = action == DriverCacheSaveAction::Rotate ? RotatedDriverCachePath(m_driver_cache_path)
+	                                                          : m_driver_cache_path;
 	std::unique_ptr<uint8_t[]> payload;
 	MemoryTelemetry::PipelineBytes tracked_bytes;
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {
 		size   = 0;
 		result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr);
-		if (result != vk::Result::eSuccess || size == 0) {
+		if (result != vk::Result::eSuccess || size == 0 || size > policy.hard_limit) {
 			break;
 		}
 		if (const auto memory = Common::ReadSystemMemory();
@@ -2908,39 +3059,51 @@ void PipelineCache::WriteDriverCache(bool checkpoint) {
 		payload.reset();
 		tracked_bytes.Set(0);
 	}
-	if (result != vk::Result::eSuccess || size == 0) {
-		PipelineCacheLog("Vulkan pipeline cache: save failed ({}, {:.2f} MB)",
-		                 vk::to_string(result), static_cast<double>(size) / 1'000'000.0);
+	if (result != vk::Result::eSuccess || size == 0 || size > policy.hard_limit) {
+		PipelineCacheLog("Vulkan pipeline cache: save failed ({}, {:.1f} MiB); existing cache left intact",
+		                 vk::to_string(result), save_mib(size));
+		return;
+	}
+	// The driver cache is shared with pipeline creation; re-check after the copy.
+	if (ClassifyDriverCacheSave(size, existing, policy) != action) {
+		PipelineCacheLog("Vulkan pipeline cache: cache changed during serialization ({:.1f} -> {:.1f} MiB); skipped",
+		                 save_mib(measured), save_mib(size));
 		return;
 	}
 	const auto payload_hash = XXH3_64bits(payload.get(), size);
 	if (size == m_driver_cache_saved_size && payload_hash == m_driver_cache_saved_hash) {
 		return;
 	}
-	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
-		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
+	if (!Common::File::CreateDirectories(path.parent_path())) {
+		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory for {}",
+		                 Common::PathToString(path));
 		return;
 	}
 	const auto written = DriverCacheFile::Write(
-	    m_driver_cache_path,
+	    path,
 	    DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics)),
 	    std::span<const uint8_t>(payload.get(), size), DriverCacheFile::ChunkBytes, payload_hash);
 	if (written == DriverCacheFile::WriteResult::NoSpace) {
 		PipelineCacheLog("Vulkan pipeline cache: not saved, not enough disk space for {:.2f} MB in {}",
 		                 static_cast<double>(size) / 1'000'000.0,
-		                 Common::PathToString(m_driver_cache_path.parent_path()));
+		                 Common::PathToString(path.parent_path()));
 		return;
 	}
 	if (written != DriverCacheFile::WriteResult::Written) {
-		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
-		                 Common::PathToString(m_driver_cache_path));
+		PipelineCacheLog("Vulkan pipeline cache: failed to write {}", Common::PathToString(path));
 		return;
 	}
-	m_driver_cache_saved_size = size;
-	m_driver_cache_saved_hash = payload_hash;
-	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
-	                 static_cast<double>(size) / 1'000'000.0,
-	                 Common::PathToString(m_driver_cache_path));
+	if (action == DriverCacheSaveAction::Rotate) {
+		m_driver_cache_rotated = true;
+		PipelineCacheLog("Vulkan pipeline cache: rotated {:.1f} MiB to {} (not loaded automatically)",
+		                 save_mib(size), Common::PathToString(path));
+	} else {
+		m_driver_cache_saved_size = size;
+		m_driver_cache_saved_hash = payload_hash;
+		m_driver_cache_replace_allowed = false;
+		PipelineCacheLog("Vulkan pipeline cache: saved {:.1f} MiB to {}", save_mib(size),
+		                 Common::PathToString(path));
+	}
 }
 
 void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state, bool prefer_generic) {
