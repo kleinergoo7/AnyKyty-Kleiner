@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/pipeline/driverCacheLoadPolicy.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineWaitCause.h"
+#include "graphics/host_gpu/renderer/pipeline/compileScheduling.h"
 #include "graphics/host_gpu/renderer/pipeline/foregroundCompile.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "common/skipLog.h"
@@ -863,8 +864,10 @@ private:
 	ProgramSpinLock m_program_lock;
 
 	struct CompileJob;
-	static constexpr uint32_t CompileWorkers = 6;
-	std::unordered_map<ProgramKey, std::optional<std::stop_source>, ProgramKeyHash> m_in_flight KYTY_GUARDED_BY(m_program_lock);
+	static constexpr uint32_t CompileWorkers = DefaultCompileWorkers;
+	using CompileMetrics = CompileTracker<ProgramKey, ProgramKeyHash>::Metrics;
+	CompileTracker<ProgramKey, ProgramKeyHash> m_in_flight KYTY_GUARDED_BY(m_program_lock);
+	[[nodiscard]] CompileMetrics GetCompileMetrics();
 #if defined(ANYPS5_KYTY)
 	std::unordered_set<ProgramKey, ProgramKeyHash> m_speculative_failed_programs KYTY_GUARDED_BY(m_program_lock);
 	std::atomic<uint64_t> m_speculative_failed {0}, m_speculative_refused {0}, m_speculative_skipped {0};
@@ -876,6 +879,7 @@ private:
 	};
 	SubmitAheadStats        m_submit_ahead;
 	std::array<uint64_t, 8> m_submit_ahead_logged {};
+	std::array<uint64_t, 12> m_compile_metrics_logged {};
 	void NoteSubmitAheadRequest(const ProgramKey& key) KYTY_REQUIRES(m_program_lock);
 	void NoteSubmitAheadLookup(const ProgramKey& key, Program* program) KYTY_REQUIRES(m_program_lock);
 	void NoteSubmitAheadDone(const ProgramKey& key, Program* program) KYTY_REQUIRES(m_program_lock);
@@ -946,7 +950,7 @@ private:
 	                                            bool& queued, const char* source, bool guest_traversal,
 	                                            bool lane_pairs);
 	template <typename InputInfo>
-	void QueueCompile(const ProgramKey& key, const ShaderParams& params, const InputInfo& input_info,
+	bool QueueCompile(const ProgramKey& key, const ShaderParams& params, const InputInfo& input_info,
 	                  uint32_t                                            push_data_cursor,
 	                  const ShaderRecompiler::IR::ResourceSpecialization* specialization,
 	                  bool                                                guest_traversal = false,
@@ -954,6 +958,7 @@ private:
 	                  bool                                                lane_pairs      = false)
 	    KYTY_REQUIRES(m_program_lock);
 	bool WaitForCompile(const ProgramKey& key) KYTY_REQUIRES(m_program_lock);
+	void PurgeQueuedCompile(const ProgramKey& key) KYTY_REQUIRES(m_program_lock);
 	template <typename InputInfo>
 	void RunCompileJob(CompileJob& job, InputInfo& input_info);
 	void CompileWorker(const std::stop_token& stop);
@@ -1209,6 +1214,9 @@ private:
 	std::vector<std::jthread>               m_chain_threads;
 	std::atomic<uint64_t> m_async_first_waits {0}, m_async_first_wait_ns {0}, m_async_first_ready {0},
 	    m_async_probes {0}, m_async_probe_ns {0}, m_async_created_now {0};
+	std::atomic<uint64_t> m_async_dropped {0}, m_async_abandoned {0};
+	uint64_t              m_async_abandoned_logged = 0;
+	size_t                m_async_queue_limit = 512;
 	std::atomic<uint64_t> m_chain_queued {0}, m_chain_dropped {0}, m_chain_prepared {0}, m_chain_failed {0},
 	    m_chain_compiled {0}, m_chain_ns {0};
 	std::array<std::atomic<uint64_t>, static_cast<size_t>(ChainRefusal::Count)> m_chain_refused {};

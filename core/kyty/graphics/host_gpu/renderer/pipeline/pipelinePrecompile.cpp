@@ -355,6 +355,25 @@ void PipelineCache::LogStallStats(bool force) {
 		              "variant; {} later compiles ahead skipped as kept",
 		              speculative[0], speculative[1], speculative[2]);
 	}
+	const auto compile = GetCompileMetrics();
+	const std::array<uint64_t, 12> compile_counts {
+	    compile.queued, compile.running, compile.peak_queued, compile.queued_total, compile.deduped,
+	    compile.rejected_full, compile.cancelled, compile.completed, compile.failed, compile.total_ns,
+	    compile.max_ns, m_async_dropped.load(std::memory_order_relaxed)};
+	if (force || compile_counts != m_compile_metrics_logged) {
+		m_compile_metrics_logged = compile_counts;
+		PrecompileLog("[kyty-compile-queue] queued {} running {} peak {}; enqueued {} deduped {} rejected full {}; "
+		              "cancelled {} completed {} failed {}; compile time {:.3f} s max {:.3f} s; async jobs dropped {}",
+		              compile.queued, compile.running, compile.peak_queued, compile.queued_total, compile.deduped,
+		              compile.rejected_full, compile.cancelled, compile.completed, compile.failed,
+		              static_cast<double>(compile.total_ns) / 1e9, static_cast<double>(compile.max_ns) / 1e9,
+		              compile_counts[11]);
+	}
+	if (const auto abandoned = m_async_abandoned.load(std::memory_order_relaxed);
+	    abandoned != m_async_abandoned_logged) {
+		m_async_abandoned_logged = abandoned;
+		PrecompileLog("[kyty-async] abandoned queue entries skipped before compiling {}", abandoned);
+	}
 	StallStats stats;
 	{
 		std::scoped_lock lock(m_stall_mutex);

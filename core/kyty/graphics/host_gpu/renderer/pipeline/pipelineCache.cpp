@@ -2409,21 +2409,20 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	t_translated_module = {};
 #endif
 	if (m_queue_only) {
-		if (!m_in_flight.contains(m_lookup_key)) {
+		if (!m_in_flight.Contains(m_lookup_key)) {
 #if defined(ANYPS5_KYTY)
 			std::optional<ShaderRecompiler::IR::ResourceSpecialization> promoted;
 			if (entry != m_program_cache.end()) {
 				promoted = entry->second.specialization;
 				entry->second.PromoteEmptyBuffers(entry->second.resources, *promoted, push_data_cursor);
 			}
-			QueueCompile(m_lookup_key, params, input_info, push_data_cursor,
-			             promoted ? &*promoted : nullptr, m_guest_traversal, false, m_lane_pairs);
+			m_queued = QueueCompile(m_lookup_key, params, input_info, push_data_cursor,
+			                        promoted ? &*promoted : nullptr, m_guest_traversal, false, m_lane_pairs);
 #else
-			QueueCompile(m_lookup_key, params, input_info, push_data_cursor,
-			             entry != m_program_cache.end() ? &entry->second.specialization : nullptr, m_guest_traversal,
-			             false, m_lane_pairs);
+			m_queued = QueueCompile(m_lookup_key, params, input_info, push_data_cursor,
+			                        entry != m_program_cache.end() ? &entry->second.specialization : nullptr,
+			                        m_guest_traversal, false, m_lane_pairs);
 #endif
-			m_queued = true;
 		}
 		return nullptr;
 	}
@@ -2679,7 +2678,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			program.NoteFailed(push_data_cursor);
 		}
 		program.serve_runtime_samplers = serve_runtime_samplers;
-		if (program.modules.empty() && !m_in_flight.contains(saved_lookup_key)) {
+		if (program.modules.empty() && !m_in_flight.Contains(saved_lookup_key)) {
 			program.skip_dispatch = true;
 			program.skip_cause    = Common::SkipLog::Cause::RecompilerStopped;
 		}
@@ -2795,15 +2794,25 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 	}
 	OpenManifest();
 	WarmSrtWalkers();
-	const uint32_t compile_workers =
-	    std::clamp<uint32_t>(std::thread::hardware_concurrency() / 2u, CompileWorkers, 16u);
+	const auto memory  = Common::ReadSystemMemory();
+	const auto reserve = memory.has_value() ? ManifestAdmission::Reserve(memory->total) : 0;
+	const auto plan    = PlanCompileWorkers(std::thread::hardware_concurrency(),
+	                                        memory.has_value() ? std::optional<uint64_t> {memory->available} : std::nullopt,
+	                                        reserve, std::getenv("KYTY_COMPILE_WORKERS"));
+	const auto queue_limit =
+	    CompileQueueLimit(plan.workers, std::getenv("KYTY_COMPILE_QUEUE_LIMIT"));
+	m_in_flight.SetQueueLimit(queue_limit);
 	{
 		std::lock_guard lock(m_job_mutex);
-		for (uint32_t i = 0; i < compile_workers; i++) {
+		for (uint32_t i = 0; i < plan.workers; i++) {
 			m_workers.emplace_back([this](const std::stop_token& stop) { CompileWorker(stop); });
 			++m_workers_active;
 		}
 	}
+	PipelineCacheLog("[kyty-compile] {} shader compile workers (cpu {}, memory {}, queue limit {}{})",
+	                 plan.workers, plan.cpu_workers,
+	                 memory.has_value() ? std::to_string(plan.memory_workers) : std::string("unknown"),
+	                 queue_limit, plan.memory_limited ? ", reduced under host memory pressure" : "");
 #if defined(ANYPS5_KYTY)
 	if (m_libraries != nullptr) {
 		const auto& chain = PipelineChainThreads();
@@ -2832,6 +2841,9 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			return *end == '\0' && parsed != 0 ? static_cast<uint32_t>(std::clamp<uint64_t>(parsed, 1u, 16u))
 			                                   : fallback;
 		}();
+		m_async_queue_limit = AsyncQueueLimit(async_threads, std::getenv("KYTY_ASYNC_QUEUE_LIMIT"));
+		PipelineCacheLog("[kyty-async] {} pipeline workers, queue limit {}",
+		                 async_threads, m_async_queue_limit);
 		{
 			std::lock_guard lock(m_async_mutex);
 			for (uint32_t i = 0; i < async_threads; i++) {
@@ -2918,6 +2930,10 @@ void PipelineCache::StopCompileWorkers() {
 	StopChains();
 #endif
 	StopWorkers();
+	{
+		const ProgramLockGuard lock(m_program_lock);
+		m_in_flight.CancelAll();
+	}
 	CloseManifest();
 	StopAsyncPipelines();
 #if defined(ANYPS5_KYTY)
@@ -3903,7 +3919,7 @@ const ShaderModule* PipelineCache::GetAhead(const ShaderParams& params, InputInf
 		if (ahead.translate_only) {
 			if (ahead.reads.Failed()) {
 				m_submit_ahead.refused.fetch_add(1, std::memory_order_relaxed);
-			} else if (entry != m_program_cache.end() || m_in_flight.contains(key)) {
+			} else if (entry != m_program_cache.end() || m_in_flight.Contains(key)) {
 				m_submit_ahead.known.fetch_add(1, std::memory_order_relaxed);
 			} else if (m_speculative_failed_programs.contains(key)) {
 				m_submit_ahead.refused.fetch_add(1, std::memory_order_relaxed);
@@ -4183,58 +4199,77 @@ void PipelineCache::UnlockPrograms() KYTY_NO_THREAD_SAFETY_ANALYSIS {
 #endif
 
 template <typename InputInfo>
-void PipelineCache::QueueCompile(const ProgramKey& key, const ShaderParams& params,
+bool PipelineCache::QueueCompile(const ProgramKey& key, const ShaderParams& params,
                                  const InputInfo&                                    input_info,
                                  uint32_t                                            push_data_cursor,
                                  const ShaderRecompiler::IR::ResourceSpecialization* specialization,
                                  bool guest_traversal, bool speculative, bool lane_pairs) {
-	if (m_in_flight.contains(key)) {
-		return;
+	// Deduplicate before copying the shader words or input info: a draw that
+	// races a submit-ahead compile must not pay for a second job object.
+	std::stop_source cancel;
+	const auto       admission = m_in_flight.Queue(key, cancel);
+	if (admission == CompileTracker<ProgramKey, ProgramKeyHash>::Admission::Full) return false;
+	if (admission == CompileTracker<ProgramKey, ProgramKeyHash>::Admission::Duplicate) return true;
+	std::unique_ptr<CompileJob> job;
+	try {
+		job                  = std::make_unique<CompileJob>();
+		job->admission_stop  = std::move(cancel);
+		job->key             = key;
+		job->params          = params;
+		job->push_data_cursor = push_data_cursor;
+		job->guest_traversal = guest_traversal;
+		job->speculative     = speculative;
+		job->lane_pairs      = lane_pairs;
+		if (specialization != nullptr) {
+			job->specialization = *specialization;
+		}
+		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+			job->vertex = std::make_unique<ShaderVertexInputInfo>(input_info);
+		} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			job->pixel = std::make_unique<ShaderPixelInputInfo>(input_info);
+		} else {
+			job->compute = std::make_unique<ShaderComputeInputInfo>(input_info);
+		}
+	} catch (...) {
+		m_in_flight.CancelQueued(key);
+		throw;
 	}
-	auto job              = std::make_unique<CompileJob>();
-	job->key              = key;
-	job->params           = params;
-	job->push_data_cursor = push_data_cursor;
-	job->guest_traversal  = guest_traversal;
-	job->speculative      = speculative;
-	job->lane_pairs       = lane_pairs;
-	if (specialization != nullptr) {
-		job->specialization = *specialization;
-	}
-	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-		job->vertex = std::make_unique<ShaderVertexInputInfo>(input_info);
-	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
-		job->pixel = std::make_unique<ShaderPixelInputInfo>(input_info);
-	} else {
-		job->compute = std::make_unique<ShaderComputeInputInfo>(input_info);
-	}
-	m_in_flight.emplace(key, job->admission_stop);
 	{
 		std::lock_guard lock(m_job_mutex);
 		m_jobs.push_back(std::move(job));
 	}
 	m_job_available.notify_one();
+	return true;
+}
+
+PipelineCache::CompileMetrics PipelineCache::GetCompileMetrics() {
+	const ProgramLockGuard lock(m_program_lock);
+	return m_in_flight.Snapshot();
+}
+
+void PipelineCache::PurgeQueuedCompile(const ProgramKey& key) {
+	std::lock_guard lock(m_job_mutex);
+	std::erase_if(m_jobs, [&](const auto& job) {
+		return job != nullptr && job->table == nullptr && job->key == key;
+	});
 }
 
 bool PipelineCache::WaitForCompile(const ProgramKey& key) {
-	const auto pending = m_in_flight.find(key);
-	if (pending == m_in_flight.end()) return false;
-	if (pending->second) {
-		pending->second->request_stop();
+	if (m_in_flight.CancelQueued(key)) {
 #if defined(ANYPS5_KYTY)
 		NoteSubmitAheadDone(key, nullptr);
 #endif
-		m_in_flight.erase(pending);
+		PurgeQueuedCompile(key);
 		return false;
 	}
+	if (!m_in_flight.Contains(key)) return false;
 	const auto copy = key;
 	for (;;) {
 		UnlockPrograms();
 		RunUrgentCommandsWhileWaiting();
 		std::this_thread::yield();
 		LockPrograms();
-		const auto active = m_in_flight.find(copy);
-		if (m_foreground_compile.Cancelled() || active == m_in_flight.end() || active->second) return true;
+		if (m_foreground_compile.Cancelled() || !m_in_flight.Contains(copy)) return true;
 	}
 }
 
@@ -4361,7 +4396,7 @@ void PipelineCache::RunCompileJob(CompileJob& job, InputInfo& input_info) {
 #if defined(ANYPS5_KYTY)
 	NoteSubmitAheadDone(job.key, finished);
 #endif
-	m_in_flight.erase(job.key);
+	m_in_flight.Complete(job.key, module.has_value());
 	UnlockPrograms();
 	if (added_module != nullptr) {
 		PersistAddedModule(job.key, *added_program, *added_module, spirv, plain_spirv, options,
@@ -4396,6 +4431,10 @@ void PipelineCache::CompileWorker(const std::stop_token& stop) {
 			job = std::move(m_jobs.front());
 			m_jobs.pop_front();
 		}
+		// The draw that wanted this translation may have taken over (or the
+		// pipeline may have been abandoned) while it waited. Do not ask the
+		// admission controller for memory or a CPU slot in that case.
+		if (job->admission_stop.stop_requested()) continue;
 		const std::stop_callback stopping(stop, [&] { job->admission_stop.request_stop(); });
 		const auto ticket = AdmitWorker(job->admission_stop.get_token(), job->params.code.size(), false);
 		if (!ticket) {
@@ -4404,8 +4443,7 @@ void PipelineCache::CompileWorker(const std::stop_token& stop) {
 		}
 		if (job->table == nullptr) {
 			const ProgramLockGuard lock(m_program_lock);
-			if (job->admission_stop.stop_requested()) continue;
-			m_in_flight.at(job->key).reset();
+			if (!m_in_flight.MarkRunning(job->key)) continue;
 		}
 		if (job->table != nullptr) {
 			if (job->vertex != nullptr) {
@@ -4547,7 +4585,7 @@ const ShaderModule* PipelineCache::ChainModule(const ShaderParams& params, Input
 	bool                                         materialized = false;
 	for (uint32_t attempt = 0; attempt < 3; attempt++) {
 		LockPrograms();
-		while (m_in_flight.contains(key)) {
+		while (m_in_flight.Contains(key)) {
 			UnlockPrograms();
 			{
 				std::lock_guard lock(m_chain_mutex);
@@ -4625,7 +4663,7 @@ const ShaderModule* PipelineCache::ChainModule(const ShaderParams& params, Input
 				return &*module;
 			}
 		}
-		if (m_in_flight.contains(key)) {
+		if (m_in_flight.Contains(key)) {
 			UnlockPrograms();
 			continue;
 		}
@@ -4640,7 +4678,8 @@ const ShaderModule* PipelineCache::ChainModule(const ShaderParams& params, Input
 			return nullptr;
 		}
 #endif
-		m_in_flight.emplace(key, std::nullopt);
+		m_in_flight.QueueDirect(key);
+		m_in_flight.MarkRunning(key);
 		UnlockPrograms();
 		CompileJob job {.key = key, .params = params, .push_data_cursor = push_data_cursor};
 #if defined(ANYPS5_KYTY)
@@ -4746,6 +4785,12 @@ void PipelineCache::QueueSiblingPipeline(const GraphicsPipelineKey&             
 	    m_async_failed_graphics.contains(job.key) ||
 	    (m_manifest_warm && m_claimed_graphics.contains(job.key)) ||
 	    !m_async_pending_graphics.insert(job.key).second) {
+		return;
+	}
+	if (m_async_sibling_jobs.size() >= m_async_queue_limit) {
+		m_async_pending_graphics.erase(job.key);
+		m_claimed_graphics.erase(job.key);
+		m_async_dropped.fetch_add(1, std::memory_order_relaxed);
 		return;
 	}
 	ClaimPipeline(job.key);
@@ -4947,6 +4992,25 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 			job        = jobs.front();
 			jobs.pop_front();
 		}
+		bool wanted = true;
+		{
+			std::lock_guard lock(m_async_mutex);
+			wanted = job.compute ? m_async_pending_compute.contains(job.module->id)
+			         : job.native ? m_async_native.contains(job.key)
+			                      : m_async_pending_graphics.contains(job.key);
+			if (!wanted) {
+				if (job.compute) {
+					m_claimed_compute.erase(job.module->id);
+				} else {
+					m_claimed_graphics.erase(job.key);
+				}
+				m_async_abandoned.fetch_add(1, std::memory_order_relaxed);
+			}
+		}
+		if (!wanted) {
+			m_async_finished.notify_all();
+			continue;
+		}
 		size_t words = job.compute ? job.module->spirv_words : 0;
 		for (const auto* stage: job.stages) {
 			if (stage != nullptr) words += stage->spirv_words;
@@ -5081,6 +5145,11 @@ void PipelineCache::CreateComputePipelineAhead(const ShaderModule& module) {
 #if defined(ANYPS5_KYTY)
 		const bool released = m_released_compute.contains(module.id);
 		if (released && m_rehydrate_jobs.size() >= MaxQueuedRehydrates) return;
+		if (m_async_jobs.size() >= m_async_queue_limit) {
+			std::atomic_ref<bool>(module.pipeline_requested).store(false, std::memory_order_relaxed);
+			m_async_dropped.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		if (m_async_ready_compute.contains(module.id) ||
 		    m_installed_compute_ready.contains(module.id) ||
 		    (!released && m_manifest_warm && m_claimed_compute.contains(module.id)) ||
@@ -5103,6 +5172,11 @@ void PipelineCache::CreateComputePipelineAhead(const ShaderModule& module) {
 			m_async_jobs.push_front({.compute = true, .released = false, .module = &module});
 		}
 #else
+		if (m_async_jobs.size() >= m_async_queue_limit) {
+			std::atomic_ref<bool>(module.pipeline_requested).store(false, std::memory_order_relaxed);
+			m_async_dropped.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		if (m_async_ready_compute.contains(module.id) ||
 		    (m_manifest_warm && m_claimed_compute.contains(module.id)) ||
 		    !m_async_pending_compute.insert(module.id).second) {
@@ -5912,25 +5986,32 @@ PipelineCache::Pipeline* PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			std::unique_lock lock(m_async_mutex);
 			auto             found = m_async_native.find(key);
 			if (found == m_async_native.end()) {
-				found = m_async_native.try_emplace(key).first;
-				m_async_jobs.push_back({.native = true, .key = key, .stages = stages});
-				m_pipeline_waiting = found->second.done;
-				lock.unlock();
+				if (m_async_jobs.size() < m_async_queue_limit) {
+					found = m_async_native.try_emplace(key).first;
+					m_async_jobs.push_back({.native = true, .key = key, .stages = stages});
+					m_pipeline_waiting = found->second.done;
+					lock.unlock();
 #if defined(ANYPS5_KYTY)
-				LogRuntimePipelineMiss("native_graphics", "queued", GraphicsPipelineKeyHash {}(key), stages[0]->info.shader_hash);
+					LogRuntimePipelineMiss("native_graphics", "queued", GraphicsPipelineKeyHash {}(key), stages[0]->info.shader_hash);
 #endif
-				m_async_available.notify_one();
-				return nullptr;
+					m_async_available.notify_one();
+					return nullptr;
+				}
+				m_async_dropped.fetch_add(1, std::memory_order_relaxed);
 			}
-			if (!found->second.done->load(std::memory_order_acquire)) {
-				m_pipeline_waiting = found->second.done;
-				return nullptr;
-			}
-			const auto created = found->second.pipeline;
-			m_async_native.erase(found);
-			lock.unlock();
-			if (created.pipeline != nullptr && created.pipeline_layout != nullptr) {
-				return &m_native_graphics_pipelines.try_emplace(key, created).first->second;
+			if (found == m_async_native.end()) {
+				lock.unlock();
+			} else {
+				if (!found->second.done->load(std::memory_order_acquire)) {
+					m_pipeline_waiting = found->second.done;
+					return nullptr;
+				}
+				const auto created = found->second.pipeline;
+				m_async_native.erase(found);
+				lock.unlock();
+				if (created.pipeline != nullptr && created.pipeline_layout != nullptr) {
+					return &m_native_graphics_pipelines.try_emplace(key, created).first->second;
+				}
 			}
 		}
 #if defined(ANYPS5_KYTY)
@@ -6613,6 +6694,11 @@ PipelineCache::Pipeline* PipelineCache::TryGetComputePipeline(const ShaderComput
 			if (m_async_pending_compute.contains(module.id)) {
 				if (m_manifest_warm) WantManifestCompute(module.id);
 				return nullptr;
+			}
+			if (m_async_jobs.size() >= m_async_queue_limit) {
+				m_async_dropped.fetch_add(1, std::memory_order_relaxed);
+				lock.unlock();
+				return GetComputePipeline(input_info);
 			}
 			if (m_async_asked_compute.insert(module.id).second) {
 				m_async_pending_compute.insert(module.id);
