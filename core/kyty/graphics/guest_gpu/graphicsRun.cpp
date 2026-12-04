@@ -389,7 +389,12 @@ void GuestGpu::RunUrgentCommands() {
 			drain = std::exchange(m_urgent_drains, 0) != 0;
 			m_urgent_pending.store(0, std::memory_order_relaxed);
 		}
-		m_renderer.GetRenderExecutor().InvalidateRenderTargetMemo();
+		auto& executor = m_renderer.GetRenderExecutor();
+		if (drain) {
+			executor.InvalidateRenderTargetMemo();
+		} else {
+			executor.AdvanceDrawWindow();
+		}
 		m_renderer.GetRenderExecutor().FlushDeferredDispatchBarrier();
 		if (drain) {
 			if (auto* copies = m_renderer.GetCommandScheduler().HostCopies(); copies != nullptr) {
