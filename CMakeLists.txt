@@ -379,6 +379,9 @@ if(BUILD_TESTING)
         add_test(NAME precache_coverage COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_precache_coverage.py)
         set_tests_properties(precache_coverage PROPERTIES TIMEOUT 20)
+        add_test(NAME precache_coverage_plan COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_precache_coverage_plan.py)
+        set_tests_properties(precache_coverage_plan PROPERTIES TIMEOUT 20)
         set_tests_properties(tools_nid_name_audit PROPERTIES TIMEOUT 20)
         add_test(NAME pr_overlap_encoding COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_encoding.py)
