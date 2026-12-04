@@ -2325,11 +2325,15 @@ bool ImageHeap::DiscoveryRangeUnchanged(Discovery& last, RangeEpochCache* epoch_
 			}
 			known    = epoch_cache->img_known;
 			overlaps = std::ranges::any_of(m_image_set_changes, [&](const auto& change) {
-				return ImageRangeOverlaps(last.data, {change.first, change.second});
+				const GuestRange range {change.first, change.second};
+				return ImageRangeOverlaps(last.data, range) ||
+				       (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
 			});
 		} else {
 			known = textures.ForEachImageSetChangeSince(last.image_epoch, [&](uint64_t start, uint64_t size) {
-				overlaps |= ImageRangeOverlaps(last.data, {start, size});
+				const GuestRange range {start, size};
+				overlaps |= ImageRangeOverlaps(last.data, range) ||
+				            (last.metadata.size != 0 && ImageRangeOverlaps(last.metadata, range));
 			});
 		}
 		if (!known || overlaps) return false;
@@ -2503,6 +2507,29 @@ ImageHeap::DccStamp ImageHeap::StampDcc(const DccEntry& entry) {
 	auto&       textures = m_context.GetTextureCache();
 	const auto* image    = textures.m_slot_images.try_get(target_image);
 	if (image == nullptr || image->serial != m_elements[entry.last.index].serial) return stamp;
+	if (!entry.last.sole_image || entry.last.metadata.size != 0) {
+		bool               overflow = false;
+		Common::ScopedLock lock {textures.m_lock};
+		const auto         record_alias = [&](ImageId id, Image& owner) {
+			if (overflow || id == target_image) return;
+			for (uint8_t i = 0; i < stamp.alias_count; ++i) {
+				if (stamp.aliases[i].id == id) return;
+			}
+			if (stamp.alias_count >= DccStamp::MaxDccStampAliases) {
+				overflow = true;
+				return;
+			}
+			stamp.aliases[stamp.alias_count++] = {
+			    id, owner.serial, owner.ContentVersion(), owner.uploads, owner.write_count};
+		};
+		if (!entry.last.sole_image && entry.last.data.size != 0) {
+			textures.ForEachImageInRegion(entry.last.data.address, entry.last.data.size, record_alias);
+		}
+		if (!overflow && entry.last.metadata.size != 0) {
+			textures.ForEachImageInRegion(entry.last.metadata.address, entry.last.metadata.size, record_alias);
+		}
+		if (overflow) return DccStamp {};
+	}
 	stamp.image     = target_image;
 	stamp.content   = image->ContentVersion();
 	stamp.uploads   = image->uploads;
@@ -2530,6 +2557,15 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 	if (image == nullptr || image->serial != m_elements[entry.last.index].serial ||
 	    image->ContentVersion() != stamp.content || image->uploads != stamp.uploads) {
 		return false;
+	}
+	for (uint8_t i = 0; i < stamp.alias_count; ++i) {
+		const auto& alias = stamp.aliases[i];
+		const auto* other = textures.m_slot_images.try_get(alias.id);
+		if (other == nullptr || other->serial != alias.serial ||
+		    other->ContentVersion() != alias.content || other->uploads != alias.uploads ||
+		    other->write_count != alias.writes) {
+			return false;
+		}
 	}
 	if (!DiscoveryRangeUnchanged(entry.last, epoch_cache)) return false;
 	const auto& last     = entry.last;
@@ -2570,7 +2606,7 @@ bool ImageHeap::DccStampHolds(DccEntry& entry, RangeEpochCache* epoch_cache) {
 		}
 		stamp.gpu = gpu;
 	}
-	if (CpuEpochOf(last) != stamp.cpu) return false;
+	if (stamp.cpu == 0 || CpuEpochOf(last) != stamp.cpu) return false;
 	if (stamp.gc != textures.m_gc_tick) {
 		textures.GetImage(stamp.image).tick_accessed_last = textures.m_gc_tick;
 		stamp.gc                                          = textures.m_gc_tick;
@@ -2918,7 +2954,7 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		const auto stamp        = StampDcc(entry);
 		const auto pre_data     = entry.last.data;
 		const auto pre_metadata = entry.last.metadata;
-		const auto pre_cpu      = stamp.cpu;
+		const auto pre_cpu      = CpuEpochOf(entry.last);
 		auto       pre_image_epoch   = textures.ImageSetEpoch();
 		auto       pre_mapping_epoch = m_context.MappingEpoch();
 		auto       pre_backing_epoch = LibKernel::Memory::BackingEpoch();
@@ -2936,7 +2972,14 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		if (retry(entry.last, &entry, &settled, &epoch_cache, &watched, &resolved)) return true;
 		if (resolved) {
 			const auto post = StampDcc(entry);
-			entry.stamp     = (post.valid && post.frame == m_frame) ? post : DccStamp {};
+			if (post.valid && post.frame == m_frame && post.hot_pages == pre_has_hot &&
+			    post.hot == pre_hot_gen && post.clears == pre_clear_epoch &&
+			    entry.last.data == pre_data && entry.last.metadata == pre_metadata &&
+			    pre_cpu != 0 && post.cpu == pre_cpu) {
+				entry.stamp = post;
+			} else {
+				entry.stamp = {};
+			}
 			if (!m_verify_discovery) {
 				pre_image_epoch   = textures.ImageSetEpoch();
 				pre_mapping_epoch = m_context.MappingEpoch();

@@ -191,6 +191,14 @@ private:
 	};
 
 	struct DccStamp {
+		static constexpr size_t MaxDccStampAliases = 8;
+		struct AliasStamp {
+			ImageId  id {};
+			uint64_t serial  = 0;
+			uint64_t content = 0;
+			uint64_t uploads = 0;
+			uint64_t writes  = 0;
+		};
 		ImageId  image;
 		uint64_t content   = 0;
 		uint64_t uploads   = 0;
@@ -201,6 +209,8 @@ private:
 		uint64_t cpu       = 0;
 		uint64_t gc        = 0;
 		uint32_t frame     = 0;
+		std::array<AliasStamp, MaxDccStampAliases> aliases {};
+		uint8_t  alias_count = 0;
 		bool     hot_pages = false;
 		bool     valid     = false;
 	};
