@@ -352,6 +352,7 @@ public:
 	}
 	void BeginGuestOperation(uint32_t queue, bool dispatch, bool draw, bool guest_sync);
 	void FlushDeferredDispatchBarrier();
+	void AdvanceDrawWindow() noexcept { m_draw_window++; }
 	void InvalidateRenderTargetMemo() noexcept;
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
 
