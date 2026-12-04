@@ -315,6 +315,9 @@ struct VramBudgetTestAccess {
 		}
 		const auto first  = address;
 		const auto second = address + block;
+		if (!buffers.m_guest_mirror->MapWindows(first, 2 * block, true)) {
+			return false;
+		}
 		buffers.m_guest_mirror->NoteRange(first, 2 * block);
 		buffers.m_guest_mirror->Flush();
 		if (!buffers.m_guest_mirror->IsBound(first) || !buffers.m_guest_mirror->IsBound(second)) {
