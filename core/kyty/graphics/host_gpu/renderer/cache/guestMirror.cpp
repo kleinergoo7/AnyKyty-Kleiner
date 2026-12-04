@@ -835,10 +835,15 @@ bool GuestMirror::MapWindows(uint64_t address, uint64_t size, bool pin, const Re
 			if (!m_windows->PlanReclaim(address - m_base, size, &reclaim)) break;
 			std::vector<uint64_t> windows;
 			windows.reserve(reclaim.size());
-			for (const auto window: reclaim) windows.push_back(m_base + (uint64_t {window} << bits));
+			size_t repacked = 0;
+			for (const auto window: reclaim) {
+				windows.push_back(m_base + (uint64_t {window} << bits));
+				if (window >= first && window <= last && m_windows->Pinned(uint64_t {window} << bits)) ++repacked;
+			}
 			::Log::WriteToConsoleAndLog(fmt::format(
-			    "[kyty-mirror] guest range {:#x}+{:#x}: reclaiming {} resident unpinned window(s) to admit the range\n",
-			    address, size, windows.size()));
+			    "[kyty-mirror] guest range {:#x}+{:#x}: reclaiming {} resident window(s), {} of them pinned windows of "
+			    "the range, to admit the range\n",
+			    address, size, windows.size(), repacked));
 			if (!reclaimer(windows)) break;
 			// The callback unbinds the blocks, but the binder owns the actual vkQueueBindSparse/fence pair.
 			// Do not let the table reuse a slot while one of its unbinds is still in flight.

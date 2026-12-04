@@ -272,6 +272,49 @@ void CheckPrtReservation() {
 	Check(table.Offset(far + 11 * Window) == table.Offset(far) + 11 * Window, "the far range is contiguous");
 }
 
+void CheckScatteredPinnedRangeReclaim() {
+	// Reproduces the live refusal: 2011/2560 slots used, exactly 19 pinned windows that are the
+	// requested range itself, 1992 unpinned residents and 549 fragmented free slots.
+	constexpr uint64_t Slots = 2560, Guests = 4096;
+	constexpr uint64_t RangeFirst = 3000, RangeCount = 19;
+	constexpr uint64_t HomeFirst = RangeFirst % Slots;
+	constexpr uint64_t Freed = 568;
+	MirrorWindowTable table(Guests * Window, Slots * Window);
+	for (uint64_t guest = 0; guest < Slots; ++guest) Check(table.Map(guest * Window, 1), "fill the live-size mirror");
+	uint64_t freed = 0;
+	for (uint64_t slot = 0; slot < Slots && freed < Freed; ++slot) {
+		// Keep the range's home slots occupied so each pinned window is placed in a different free hole.
+		if (slot >= HomeFirst && slot < HomeFirst + RangeCount) continue;
+		if (slot % 4 != 0) continue;
+		table.Free(slot * Window);
+		++freed;
+	}
+	Check(freed == Freed, "fragment 568 slots of the 2560-slot table");
+	for (uint64_t n = 0; n < RangeCount; ++n) {
+		Check(table.Map((RangeFirst + n) * Window, Window, true), "pin one window of the requested range in a hole");
+	}
+	const auto before = table.Counts();
+	Check(before.slots == Slots && before.used == 2011 && before.pinned == RangeCount &&
+	          before.used - before.pinned == 1992 && before.slots - before.used == 549,
+	      "the live occupancy is reproduced exactly");
+	std::vector<uint32_t> victims;
+	Check(table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
+	      "a scattered pinned range still has a reclaim plan");
+	uint64_t pinned_victims = 0;
+	for (const auto window: victims) {
+		if (window >= RangeFirst && window < RangeFirst + RangeCount && table.Pinned(window * Window)) ++pinned_victims;
+	}
+	Check(pinned_victims >= RangeCount - 1 && pinned_victims <= RangeCount,
+	      "the plan repacks the scattered pinned windows of the range");
+	for (const auto window: victims) table.Free(window * Window);
+	Check(table.Map(RangeFirst * Window, RangeCount * Window, true), "the repacked range is admitted");
+	Check(table.Offset((RangeFirst + RangeCount - 1) * Window) ==
+	          table.Offset(RangeFirst * Window) + (RangeCount - 1) * Window,
+	      "the full nineteen-window span is contiguous");
+	Check(table.Pinned(RangeFirst * Window) && table.Pinned((RangeFirst + RangeCount - 1) * Window),
+	      "the repacked range is pinned again");
+}
+
 void CheckPinAndUnpin() {
 	MirrorWindowTable table(8 * Window, 3 * Window);
 	Check(table.Map(3 * Window, 1, true) && table.Pinned(3 * Window), "a mapped window can be pinned");
@@ -470,6 +513,7 @@ int main(int argc, char** argv) {
 	CheckPlanFenceOrdering();
 	CheckPlanPinnedProtection();
 	CheckFragmentedReclaim();
+	CheckScatteredPinnedRangeReclaim();
 	CheckPrtReservation();
 	CheckPinAndUnpin();
 	CheckSequences();

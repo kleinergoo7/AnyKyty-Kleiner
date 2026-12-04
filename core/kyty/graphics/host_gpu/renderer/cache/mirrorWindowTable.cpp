@@ -88,24 +88,13 @@ bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vecto
 	std::lock_guard lock(m_mutex);
 	const uint32_t slots = static_cast<uint32_t>(m_guest_windows.size());
 	const uint64_t low = relative & (WindowSize - 1);
-	// Pinned windows of the requested range are anchors, exactly as in Relocate: there is only one run that can
-	// hold them, so planning must not propose a different one.
-	bool anchored = false;
-	uint32_t anchor = 0;
-	for (uint32_t n = 0; n < count; ++n) {
-		const auto entry = m_windows[first + n];
-		if (entry == 0 || m_pinned[first + n] == 0) continue;
-		if (entry <= n || (anchored && entry - 1 - n != anchor)) return false;
-		anchor = entry - 1 - n;
-		anchored = true;
-	}
-	if (anchored && anchor > slots - count) return false;
 	const auto inside = [&](uint32_t window) { return window - first < count; };
+	const auto add = [](std::vector<uint32_t>& victims, uint32_t window) {
+		if (std::find(victims.begin(), victims.end(), window) == victims.end()) victims.push_back(window);
+	};
 
 	std::vector<uint32_t> best;
-	const uint32_t begin = anchored ? anchor : 0;
-	const uint32_t end = anchored ? anchor : slots - count;
-	for (uint32_t base = begin; base <= end; ++base) {
+	for (uint32_t base = 0; base <= slots - count; ++base) {
 		if ((uint64_t {base} << WindowBits) + low > m_capacity - size) continue;
 		std::vector<uint32_t> victims;
 		bool possible = true;
@@ -113,16 +102,27 @@ bool MirrorWindowTable::PlanReclaim(uint64_t relative, uint64_t size, std::vecto
 			const auto holder = m_guest_windows[base + n];
 			if (holder == 0) continue;
 			const auto window = holder - 1;
+			// A window of the requested range may be moved into the run by Map itself. Its current slot is
+			// handled below only when it is pinned and therefore anchors Map elsewhere.
 			if (inside(window)) continue;
-			// Pinned windows are the only hard protection: everything else can be unbound by the caller.
+			// Outside pinned windows are the only hard protection: everything else can be unbound by the caller.
 			if (m_pinned[window] != 0) {
 				possible = false;
 				break;
 			}
-			if (std::find(victims.begin(), victims.end(), window) == victims.end()) victims.push_back(window);
+			add(victims, window);
+		}
+		if (!possible) continue;
+		// A pinned window of the requested range that is not already at its destination keeps Map's anchor on
+		// its old, scattered slot. Return it as a victim too: after the caller unbinds it, Map can repack the
+		// whole range into the planned run.
+		for (uint32_t n = 0; n < count; ++n) {
+			const auto entry = m_windows[first + n];
+			if (entry == 0 || m_pinned[first + n] == 0) continue;
+			if (entry - 1 != base + n) add(victims, first + n);
 		}
 		// No victims means Map() could have placed the range without reclamation; do not plan needless work.
-		if (!possible || victims.empty()) continue;
+		if (victims.empty()) continue;
 		if (best.empty() || victims.size() < best.size()) best.swap(victims);
 	}
 	if (best.empty()) return false;
