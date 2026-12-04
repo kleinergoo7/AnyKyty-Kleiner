@@ -1005,6 +1005,11 @@ if(BUILD_TESTING)
         add_test(NAME title_run_identity COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run_identity.py)
         set_tests_properties(title_run_identity PROPERTIES TIMEOUT 30)
+        if(WIN32)
+            add_test(NAME title_run_native_launch COMMAND ${Python3_EXECUTABLE} -u
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_title_run_native.py ${CMAKE_BINARY_DIR})
+            set_tests_properties(title_run_native_launch PROPERTIES TIMEOUT 1200 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+        endif()
         add_test(NAME performance_compare COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_performance_compare.py)
         set_tests_properties(performance_compare PROPERTIES TIMEOUT 20)
