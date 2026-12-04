@@ -278,6 +278,23 @@ struct VramBudgetTestAccess {
 		SetReportedMemory(graphics, 6 * GiB, 0);
 		return passed;
 	}
+
+	static bool CheckRefaultedMirrorPins(RenderContext& renderer, uint64_t address) {
+		auto& buffers = renderer.GetBufferCache();
+		const auto block = buffers.m_guest_mirror->BlockSize();
+		buffers.NoteRefaultedBlock(address, block);
+		GuestMirror::Runs victims = {{address, address + block}, {address + block, address + 2 * block}};
+		buffers.KeepRefaultedBlocks(victims);
+		const bool pinned = victims.size() == 1 && victims[0].first == address + block &&
+		                    victims[0].second == address + 2 * block;
+		GuestMirror::Runs expired = {{address, address + block}};
+		buffers.KeepRefaultedBlocks(expired, UINT64_MAX);
+		const bool expirable = expired.size() == 1 && expired[0].first == address;
+		buffers.ClearRefaultedBlocks(address, block);
+		GuestMirror::Runs cleared = {{address, address + block}};
+		buffers.KeepRefaultedBlocks(cleared);
+		return pinned && expirable && cleared.size() == 1 && cleared[0].first == address;
+	}
 };
 
 }
@@ -976,6 +993,9 @@ const char* CheckVramCase(GraphicContext& graphics, uint64_t address, bool accel
 	}
 	const auto* failure = address == 0 ? CheckVramBudget(graphics, textures, renderer.GetBufferCache())
 	                                  : CheckGuestEviction(graphics, renderer, address);
+	if (failure == nullptr && address != 0 && !VramBudgetTestAccess::CheckRefaultedMirrorPins(renderer, address)) {
+		failure = "refaulted mirror block pins did not respect pinning, expiry, or clearing";
+	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);
 	scheduler.WaitPriorityOperations(last);

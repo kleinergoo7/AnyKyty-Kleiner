@@ -560,6 +560,14 @@ private:
 	static constexpr size_t                           StaleRingSize = 32;
 	std::array<std::atomic<uint64_t>, StaleRingSize * 2> m_stale_ring {};
 	std::atomic<uint32_t>                             m_stale_ring_next {0};
+	static constexpr size_t                           RefaultRingSize = 256;
+	static constexpr uint64_t                         RefaultPinNs    = 10'000'000'000ull;
+	std::array<std::atomic<uint64_t>, RefaultRingSize * 3> m_refault_ring {};
+	std::atomic<uint32_t>                             m_refault_ring_next {0};
+	void                                              NoteRefaultedBlock(uint64_t vaddr, uint64_t size) noexcept;
+	void                                              ClearRefaultedBlocks(uint64_t vaddr, uint64_t size) noexcept;
+	void                                              KeepRefaultedBlocks(GuestMirror::Runs& victims) const;
+	void                                              KeepRefaultedBlocks(GuestMirror::Runs& victims, uint64_t now_ns) const;
 	MemoryTracker                                     m_memory_tracker;
 	GpuWriteEpochTracker                              m_gpu_write_epochs {TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE, TRACKER_REGION_SIZE};
 	uint64_t                                          m_readback_count = 0;

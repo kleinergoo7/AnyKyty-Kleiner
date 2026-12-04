@@ -1862,16 +1862,87 @@ uint64_t BufferCache::ReadAheadSize(uint64_t vaddr, uint64_t size) const {
 	return end > faulting_end ? end - vaddr : size;
 }
 
+void BufferCache::NoteRefaultedBlock(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) return;
+	const auto block = m_guest_mirror->BlockSize();
+	const auto begin = vaddr & ~(block - 1);
+	const auto end   = (vaddr + size + block - 1) & ~(block - 1);
+	const auto now   = static_cast<uint64_t>(SteadyNs());
+	for (size_t i = 0; i < RefaultRingSize; i++) {
+		if (m_refault_ring[i * 3].load(std::memory_order_relaxed) == begin &&
+		    m_refault_ring[i * 3 + 1].load(std::memory_order_relaxed) == end) {
+			m_refault_ring[i * 3 + 2].store(now, std::memory_order_relaxed);
+			return;
+		}
+	}
+	const auto slot = (m_refault_ring_next.fetch_add(1, std::memory_order_relaxed) % RefaultRingSize) * 3;
+	m_refault_ring[slot].store(begin, std::memory_order_relaxed);
+	m_refault_ring[slot + 1].store(end, std::memory_order_relaxed);
+	m_refault_ring[slot + 2].store(now, std::memory_order_relaxed);
+}
+
+void BufferCache::ClearRefaultedBlocks(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0 || UINT64_MAX - vaddr < size) return;
+	const auto clear_end = vaddr + size;
+	for (size_t i = 0; i < RefaultRingSize; i++) {
+		const auto begin = m_refault_ring[i * 3].load(std::memory_order_relaxed);
+		const auto end   = m_refault_ring[i * 3 + 1].load(std::memory_order_relaxed);
+		if (end > begin && begin < clear_end && vaddr < end) {
+			m_refault_ring[i * 3].store(0, std::memory_order_relaxed);
+			m_refault_ring[i * 3 + 1].store(0, std::memory_order_relaxed);
+		}
+	}
+}
+
+void BufferCache::KeepRefaultedBlocks(GuestMirror::Runs& victims) const {
+	KeepRefaultedBlocks(victims, static_cast<uint64_t>(SteadyNs()));
+}
+
+void BufferCache::KeepRefaultedBlocks(GuestMirror::Runs& victims, uint64_t now_ns) const {
+	if (m_refault_ring_next.load(std::memory_order_relaxed) == 0 || victims.empty()) return;
+	GuestMirror::Runs kept;
+	kept.reserve(victims.size());
+	bool changed = false;
+	for (const auto& run: victims) {
+		GuestMirror::Runs pieces {run};
+		for (size_t i = 0; i < RefaultRingSize && !pieces.empty(); i++) {
+			const auto begin = m_refault_ring[i * 3].load(std::memory_order_relaxed);
+			const auto end   = m_refault_ring[i * 3 + 1].load(std::memory_order_relaxed);
+			const auto stamp = m_refault_ring[i * 3 + 2].load(std::memory_order_relaxed);
+			if (end <= begin || stamp == 0 || (now_ns >= stamp && now_ns - stamp > RefaultPinNs)) continue;
+			GuestMirror::Runs next;
+			for (const auto& [first, last]: pieces) {
+				if (last <= begin || end <= first) {
+					next.emplace_back(first, last);
+					continue;
+				}
+				changed = true;
+				if (first < begin) next.emplace_back(first, begin);
+				if (end < last) next.emplace_back(end, last);
+			}
+			pieces.swap(next);
+		}
+		kept.insert(kept.end(), pieces.begin(), pieces.end());
+	}
+	if (changed) victims.swap(kept);
+}
+
 void BufferCache::CacheFaultedMemory(uint64_t vaddr, uint64_t size) {
+	bool reported = false;
 	for (size_t i = 0; i < StaleRingSize; i++) {
 		const auto address = m_stale_ring[i * 2].load(std::memory_order_relaxed);
 		const auto length  = m_stale_ring[i * 2 + 1].load(std::memory_order_relaxed);
 		if (length != 0 && address < vaddr + size && vaddr < address + length) {
-			Common::HackNotice::Report(
-			    "mirror block evicted by age reached again by a device-address fault",
-			    "BufferCache::CacheFaultedMemory", 0, 0,
-			    "a shader read that memory before its block was bound again (first read may be zero)");
-			break;
+			if (!reported) {
+				Common::HackNotice::Report(
+				    "mirror block evicted by age reached again by a device-address fault",
+				    "BufferCache::CacheFaultedMemory", 0, 0,
+				    "a shader read that memory before its block was bound again (first read may be zero)");
+				reported = true;
+			}
+			const auto overlap_begin = std::max(vaddr, address);
+			const auto overlap_end   = std::min(vaddr + size, address + length);
+			NoteRefaultedBlock(overlap_begin, overlap_end - overlap_begin);
 		}
 	}
 	EnsureRangeContents(vaddr, size);
@@ -2091,6 +2162,7 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 }
 
 void BufferCache::ForgetGuestMemory(uint64_t vaddr, uint64_t size) {
+	ClearRefaultedBlocks(vaddr, size);
 	m_host_view->Forget(vaddr, size);
 }
 
@@ -4086,6 +4158,7 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::DropFreedRange(uint64_t vaddr, uint64_t size) {
 	if (size == 0 || UINT64_MAX - vaddr < size) return false;
+	ClearRefaultedBlocks(vaddr, size);
 	ForgetCommandBuffers(vaddr, size);
 	if (!IsRegionRegistered(vaddr, size)) return false;
 	InvalidateMemory(vaddr, size);
@@ -4238,6 +4311,11 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 		return !m_gpu_modified_ranges.Intersects(address, block);
 	});
 	if (m_tracks_bda_uses) m_guest_mirror->FilterAgeVictims(victims);
+	auto filtered = victims;
+	KeepRefaultedBlocks(filtered);
+	uint64_t filtered_given = 0;
+	for (const auto& [begin, end]: filtered) filtered_given += end - begin;
+	if (filtered_given >= bytes) victims.swap(filtered);
 	uint64_t given = 0;
 	for (const auto& [begin, end]: victims) given += end - begin;
 	if (given == 0) return 0;
@@ -4307,6 +4385,8 @@ void BufferCache::EvictOldBlocks() {
 			    m_guest_mirror->FilterAgeVictims(victims);
 			    if (victims.empty()) return 0;
 		    }
+		    KeepRefaultedBlocks(victims);
+		    if (victims.empty()) return 0;
 		    EvictBlocks(victims);
 		    m_guest_mirror_evictions++;
 		    return victims.size();
@@ -4354,6 +4434,7 @@ void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs) {
 		const auto slot = (m_stale_ring_next.fetch_add(1, std::memory_order_relaxed) % StaleRingSize) * 2;
 		m_stale_ring[slot].store(begin, std::memory_order_relaxed);
 		m_stale_ring[slot + 1].store(end - begin, std::memory_order_relaxed);
+		ClearRefaultedBlocks(begin, end - begin);
 		SetResident(begin, end, false);
 		NoteBlockRegions(begin, end, false);
 	}
