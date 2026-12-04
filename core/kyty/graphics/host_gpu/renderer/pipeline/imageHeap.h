@@ -307,6 +307,8 @@ private:
 		std::vector<Range>      pending;
 		std::vector<Range>      found;
 		SlotDemand              demand;
+		std::vector<std::pair<uint32_t, uint32_t>> probe_index;
+		bool                                       probe_index_dirty = true;
 		bool                    full         = true;
 		bool                    clear        = true;
 		bool                    discover     = true;
