@@ -3545,8 +3545,7 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 		                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
 		                       1, &before, 0, nullptr, 0, nullptr);
-		native.copyBuffer(GetUtilityBuffer(MemoryUsage::Stream).Handle(), m_storage->Handle(),
-		                  static_cast<uint32_t>(copies.size()), copies.data());
+		CopyMirror(*m_guest_mirror, native, GetUtilityBuffer(MemoryUsage::Stream).Handle(), copies, MirrorCopy::Upload);
 		vk::MemoryBarrier after {};
 		after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 		after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
@@ -3574,9 +3573,9 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 						}
 					}
 				}
-				stats.replayed_copied.fetch_add(1, std::memory_order_relaxed);
 			}
 		}
+		stats.replayed_copied.fetch_add(pending.size(), std::memory_order_relaxed);
 		payload.clear();
 		pending.clear();
 	};
@@ -3603,14 +3602,14 @@ void BufferCache::ApplyReplayedWritesBatch(std::span<const std::pair<uint64_t, u
 			stats.replayed_copied.fetch_add(1, std::memory_order_relaxed);
 			continue;
 		}
+		if (payload.size() + size > MaxChunkBytes || (!pending.empty() && begin < pending.back().end)) {
+			flush_chunk();
+		}
 		if (!LibKernel::Memory::TryReadBacking(begin, data.data(), size)) {
 			flush_chunk();
 			stats.replayed_read_back.fetch_add(1, std::memory_order_relaxed);
 			InvalidateMemory(begin, size, true);
 			continue;
-		}
-		if (payload.size() + size > MaxChunkBytes) {
-			flush_chunk();
 		}
 		const auto payload_offset = payload.size();
 		payload.insert(payload.end(), data.data(), data.data() + size);
