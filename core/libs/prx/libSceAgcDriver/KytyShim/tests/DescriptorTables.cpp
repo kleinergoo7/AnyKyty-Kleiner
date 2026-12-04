@@ -71,6 +71,9 @@ struct ImageHeapTestAccess {
 		bool watched = false;
 		return heap.ReuseDcc(entry, settled, watched);
 	}
+	static size_t   DccSettledCount(const ImageHeap& heap) { return heap.m_dcc_settled.size(); }
+	static uint64_t DccSettledSkips(const ImageHeap& heap) { return heap.m_rebind_stats.dcc_settled_skips; }
+	static uint64_t DccSettledScans(const ImageHeap& heap) { return heap.m_rebind_stats.dcc_settled_scans; }
 	static size_t   DccWatchedCount(const ImageHeap& heap) { return heap.m_dcc_watched.size(); }
 	static size_t   DccActiveCount(const ImageHeap& heap) { return heap.m_dcc_active.size(); }
 	static uint64_t DccWatchedSkips(const ImageHeap& heap) { return heap.m_rebind_stats.dcc_watched_skips; }
@@ -1370,6 +1373,142 @@ void CheckHeapMultiViewDcc(GraphicContext& graphics, uint64_t address, uint64_t 
 	finish(layout.value);
 }
 
+void CheckHeapDccEpochFilters(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
+	const auto base      = (address + 0xfffffu) & ~uint64_t {0xfffffu};
+	const auto gap       = base + 0x200000u;
+	const auto gap_bytes = uint64_t {0x10000u};
+	const auto right     = base + 0x400000u;
+	if (right + 0x80000u > address + bytes) {
+		Check(false, "dcc epoch filters: guest mapping holds the split DCC test layout");
+		return;
+	}
+	RenderContext renderer(graphics);
+	const auto    left_bytes  = gap - address;
+	const auto    right_bytes = address + bytes - right;
+	renderer.MapMemory(address, left_bytes);
+	renderer.MapMemory(right, right_bytes);
+	CommandProcessor processor(renderer, 0);
+	processor.Reset();
+	auto& scheduler = renderer.GetCommandScheduler();
+	scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+	auto&      heap     = renderer.GetImageHeap();
+	auto&      executor = renderer.GetRenderExecutor();
+	auto&      textures = renderer.GetTextureCache();
+	auto&      buffers  = renderer.GetBufferCache();
+	const auto finish   = [&](vk::PipelineLayout layout) {
+		scheduler.Finish();
+		if (layout) graphics.device.destroyPipelineLayout(layout);
+		renderer.UnmapMemory(address, left_bytes);
+		renderer.UnmapMemory(right, right_bytes);
+	};
+
+	const std::array<std::pair<uint64_t, uint8_t>, 4> specs {{
+	    {base, 0xc0u},
+	    {right, 0xc0u},
+	    {base + 0x20000u, 0xffu},
+	    {right + 0x20000u, 0xffu},
+	}};
+	std::vector<IR::DescriptorValue> values(specs.size());
+	std::array<uint8_t, 4096>        codes {};
+	for (size_t i = 0; i < specs.size(); ++i) {
+		const auto data     = specs[i].first;
+		const auto metadata = data + 0x10000u;
+		values[i]           = HeapTexture(data);
+		values[i].dwords[3] |= static_cast<uint32_t>(Prospero::TileMode::kRenderTarget) << 20u;
+		values[i].dwords[6] = (1u << 21u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+		values[i].dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+		codes.fill(specs[i].second);
+		Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+		buffers.InvalidateMemory(metadata, codes.size());
+	}
+	IR::ImageResource root;
+	root.dimension   = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	const auto empty = graphics.device.createDescriptorSetLayout({});
+	if (empty.result != vk::Result::eSuccess) {
+		Check(false, "dcc epoch filters: empty descriptor set layout");
+		finish(nullptr);
+		return;
+	}
+	const vk::DescriptorSetLayout sets[] {empty.value, graphics.image_heap_layout};
+	const auto layout = graphics.device.createPipelineLayout({.setLayoutCount = 2u, .pSetLayouts = sets});
+	graphics.device.destroyDescriptorSetLayout(empty.value);
+	if (layout.result != vk::Result::eSuccess) {
+		Check(false, "dcc epoch filters: pipeline layout");
+		finish(nullptr);
+		return;
+	}
+	const auto dispatch = [&] {
+		IR::ImageHeapView view;
+		heap.BeginDraw();
+		const bool admitted = heap.AcquireList({.owner = &values, .root = &root, .values = values}, view);
+		heap.Rebind(executor);
+		heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout.value);
+		return admitted;
+	};
+	Check(dispatch(), "dcc epoch filters: the heap admits the split DCC images");
+	for (size_t i = 0; i < 2u; ++i) {
+		const auto id = ImageHeapTestAccess::BoundImage(heap, values[i]);
+		if (!id) {
+			Check(false, "dcc epoch filters: watched DCC image bound");
+			finish(layout.value);
+			return;
+		}
+		auto& image = textures.GetImage(id);
+		image.MarkGpuModified();
+		(void)image.GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderStorageWrite,
+		                        vk::PipelineStageFlagBits2::eComputeShader, std::nullopt);
+	}
+	Check(dispatch(), "dcc epoch filters: GPU-written DCC images arm metadata watch");
+	heap.RunGarbageCollector();
+	Check(dispatch(), "dcc epoch filters: remaining DCC images finish promoting");
+	Check(ImageHeapTestAccess::DccSettledCount(heap) == 2u && ImageHeapTestAccess::DccWatchedCount(heap) == 2u &&
+	          ImageHeapTestAccess::DccActiveCount(heap) == 0u,
+	      "dcc epoch filters: settled and watched DCC images promote cleanly");
+
+	const auto settled_scans_0 = ImageHeapTestAccess::DccSettledScans(heap);
+	const auto settled_skips_0 = ImageHeapTestAccess::DccSettledSkips(heap);
+	const auto watched_scans_0 = ImageHeapTestAccess::DccWatchedScans(heap);
+	const auto watched_skips_0 = ImageHeapTestAccess::DccWatchedSkips(heap);
+	renderer.MapMemory(gap, gap_bytes);
+	renderer.UnmapMemory(gap, gap_bytes);
+	Check(dispatch(), "dcc epoch filters: gap unmap keeps DCC images bound");
+	Check(ImageHeapTestAccess::DccSettledScans(heap) == settled_scans_0 &&
+	          ImageHeapTestAccess::DccSettledSkips(heap) == settled_skips_0 + 1u,
+	      "dcc epoch filters: non-overlapping gap unmap skips settled DCC scan");
+	Check(ImageHeapTestAccess::DccWatchedScans(heap) == watched_scans_0 &&
+	          ImageHeapTestAccess::DccWatchedSkips(heap) == watched_skips_0 + 1u,
+	      "dcc epoch filters: non-overlapping gap unmap skips watched DCC scan");
+
+	const auto settled_scans_1 = ImageHeapTestAccess::DccSettledScans(heap);
+	const auto settled_skips_1 = ImageHeapTestAccess::DccSettledSkips(heap);
+	const auto watched_scans_1 = ImageHeapTestAccess::DccWatchedScans(heap);
+	const auto watched_skips_1 = ImageHeapTestAccess::DccWatchedSkips(heap);
+	void*      extra           = nullptr;
+	if (sceKernelMapFlexibleMemory(&extra, 0x10000u, 3, 0) != 0 || extra == nullptr) {
+		Check(false, "dcc epoch filters: map unrelated flexible backing");
+		finish(layout.value);
+		return;
+	}
+	Check(sceKernelMunmap(reinterpret_cast<uint64_t>(extra), 0x10000u) == 0,
+	      "dcc epoch filters: unmap unrelated flexible backing");
+	Check(dispatch(), "dcc epoch filters: unrelated backing epoch change keeps DCC images bound");
+	Check(ImageHeapTestAccess::DccSettledScans(heap) == settled_scans_1 &&
+	          ImageHeapTestAccess::DccSettledSkips(heap) == settled_skips_1 + 1u,
+	      "dcc epoch filters: unrelated backing change skips settled DCC scan");
+	Check(ImageHeapTestAccess::DccWatchedScans(heap) == watched_scans_1 &&
+	          ImageHeapTestAccess::DccWatchedSkips(heap) == watched_skips_1 + 1u,
+	      "dcc epoch filters: unrelated backing change skips watched DCC scan");
+
+	const auto watched_scans_2 = ImageHeapTestAccess::DccWatchedScans(heap);
+	renderer.UnmapMemory(base, 0x20000u);
+	renderer.MapMemory(base, 0x20000u);
+	Check(dispatch(), "dcc epoch filters: overlapping unmap dispatch succeeds");
+	Check(ImageHeapTestAccess::DccWatchedScans(heap) == watched_scans_2 + 1u,
+	      "dcc epoch filters: overlapping unmap triggers watched DCC scan");
+
+	finish(layout.value);
+}
+
 void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 	{
 		RenderContext renderer(graphics);
@@ -1504,6 +1643,7 @@ void CheckHeapDccEpoch(GraphicContext& graphics, uint64_t address, uint64_t byte
 	finish(layout.value);
 	}
 	CheckHeapMultiViewDcc(graphics, address, bytes);
+	CheckHeapDccEpochFilters(graphics, address, bytes);
 }
 
 void CheckHeapSlotBarriers(GraphicContext& graphics, uint64_t address, uint64_t bytes) {

@@ -200,8 +200,15 @@ struct WalkerCachedPage {
 };
 constexpr uint32_t WalkerPageCacheSlots = 4;
 
+#if defined(ANYPS5_KYTY)
+thread_local bool t_allow_defer_probe = false;
+#endif
+
 uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache) {
 	constexpr uint64_t PageSize = 4096;
+	if (t_walker_ahead && t_walker_faulted) {
+		return uint64_t {1} << 32u;
+	}
 	if (address < GuestMemoryStart) {
 		return 0;
 	}
@@ -239,7 +246,7 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 		if (t_walker_around) t_around_loads.push_back(address);
 		return uint64_t {1} << 32u | value;
 	}
-	if (t_walker_ahead) {
+	if (t_walker_ahead || t_allow_defer_probe) {
 		t_walker_faulted = true;
 		return uint64_t {1} << 32u;
 	}
@@ -252,19 +259,30 @@ uint64_t KYTY_SYSV_ABI ProbeGuestLoad(uint64_t address, WalkerCachedPage* cache)
 }
 
 #if defined(ANYPS5_KYTY)
-thread_local bool                  t_walker_defer = false;
-thread_local std::vector<uint64_t> t_deferred_loads;
+thread_local bool                                       t_walker_defer = false;
+thread_local std::vector<uint64_t>                      t_deferred_loads;
+thread_local std::vector<std::pair<uint64_t, uint32_t>> t_deferred_slots;
 
 bool DefersFlatLoad(uint32_t slot) {
 	return slot != NoFlatSlot && slot != ZeroTestSlot && !IsDescriptorSlot(slot);
 }
 
-uint64_t KYTY_SYSV_ABI ProbeFlatGuestLoad(uint64_t address, WalkerCachedPage* cache) {
-	const bool before = t_walker_faulted;
-	t_walker_faulted  = false;
-	const auto result = ProbeGuestLoad(address, cache);
+uint64_t KYTY_SYSV_ABI ProbeFlatGuestLoad(uint64_t address, WalkerCachedPage* cache, uint32_t slot) {
+	if (t_walker_faulted) {
+		return uint64_t {1} << 32u;
+	}
+	const bool before     = t_walker_faulted;
+	const bool prev_allow = t_allow_defer_probe;
+	t_walker_faulted      = false;
+	t_allow_defer_probe   = t_walker_defer;
+	const auto result     = ProbeGuestLoad(address, cache);
+	t_allow_defer_probe   = prev_allow;
 	if (t_walker_faulted && t_walker_defer) {
-		t_deferred_loads.push_back(address);
+		if (t_walker_ahead) {
+			t_deferred_loads.push_back(address);
+		} else {
+			t_deferred_slots.emplace_back(address, slot);
+		}
 		t_walker_faulted = before;
 		return result;
 	}
@@ -299,7 +317,12 @@ void LoadGuest(Xbyak::CodeGenerator& code, size_t cache, [[maybe_unused]] uint32
 	code.mov(code.rdi, code.r10);
 	code.lea(code.rsi, code.ptr[code.rdx + cache]);
 #if defined(ANYPS5_KYTY)
-	code.mov(code.rax, reinterpret_cast<uint64_t>(DefersFlatLoad(slot) ? &ProbeFlatGuestLoad : &ProbeGuestLoad));
+	if (DefersFlatLoad(slot)) {
+		code.mov(code.edx, slot);
+		code.mov(code.rax, reinterpret_cast<uint64_t>(&ProbeFlatGuestLoad));
+	} else {
+		code.mov(code.rax, reinterpret_cast<uint64_t>(&ProbeGuestLoad));
+	}
 #else
 	code.mov(code.rax, reinterpret_cast<uint64_t>(&ProbeGuestLoad));
 #endif
@@ -318,7 +341,8 @@ void LoadGuest(Xbyak::CodeGenerator& code, size_t cache, [[maybe_unused]] uint32
 }
 
 uint64_t KYTY_SYSV_ABI ProbeGpuProducedLoad(uint64_t address) {
-	return t_walker_ahead && t_gpu_produced != nullptr && address >= GuestMemoryStart && t_gpu_produced(address)
+	return t_walker_ahead && !t_walker_faulted && t_gpu_produced != nullptr && address >= GuestMemoryStart &&
+	               t_gpu_produced(address)
 	           ? 1u
 	           : 0u;
 }
@@ -2206,6 +2230,9 @@ PlanScratchRef PlanScratch(const ResourcePlan& plan) {
 
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+#if defined(ANYPS5_KYTY)
+	if (runtime.record_load == nullptr) t_deferred_slots.clear();
+#endif
 	ReadySrtWalker(plan);
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	auto& scratch = PlanScratch(plan).srt_scratch;
@@ -2217,7 +2244,7 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	t_gpu_produced   = runtime.gpu_produced;
 	t_pending_write  = runtime.pending_write;
 #if defined(ANYPS5_KYTY)
-	t_walker_defer  = t_walker_ahead && runtime.defer_flat_loads;
+	t_walker_defer  = runtime.defer_flat_loads;
 	t_walker_around = t_walker_ahead && runtime.note_around_loads;
 #endif
 	++t_walk;
@@ -2334,6 +2361,10 @@ uint32_t SrtWalkerAheadLoadLength(uint64_t rip, uint64_t address) {
 #if defined(ANYPS5_KYTY)
 std::vector<uint64_t>& SrtDeferredLoadsOfThread() {
 	return t_deferred_loads;
+}
+
+std::vector<std::pair<uint64_t, uint32_t>>& SrtDeferredSlotsOfThread() {
+	return t_deferred_slots;
 }
 
 std::vector<uint64_t>& SrtAroundLoadsOfThread() {

@@ -149,6 +149,20 @@ public:
 	}
 #endif
 	[[nodiscard]] bool UnmappedSince(uint64_t version, uint64_t vaddr, uint64_t size) const;
+	template <typename Fn>
+	[[nodiscard]] bool ForEachUnmapSince(uint64_t version, Fn&& fn) const {
+		std::shared_lock lock(m_mapped_ranges_mutex);
+		if (version == m_mapped_ranges_version) {
+			return true;
+		}
+		if (version < m_unmap_log_floor) {
+			return false;
+		}
+		for (auto it = m_unmap_log.rbegin(); it != m_unmap_log.rend() && it->version > version; ++it) {
+			fn(it->vaddr, it->size);
+		}
+		return true;
+	}
 	bool               AdmitMemory(uint64_t address, uint64_t size);
 	void               CancelMemoryAdmission(uint64_t address, uint64_t size);
 	bool               MapMemory(uint64_t vaddr, uint64_t size);

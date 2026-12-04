@@ -181,7 +181,9 @@ public:
 	[[nodiscard]] std::optional<bool> TryIsRegionGpuModified(uint64_t address, uint64_t size,
 	                                                         bool include_depth_aliases = false);
 	[[nodiscard]] bool MayHoldImages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] bool MayHoldRegisteredPages(uint64_t address, uint64_t size) const noexcept;
 	[[nodiscard]] bool MayHoldGpuModifiedImages(uint64_t address, uint64_t size) const noexcept;
+	[[nodiscard]] bool MayHoldLazyReadbackPages(uint64_t address, uint64_t size) const noexcept;
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t first, uint32_t count = 1);
@@ -481,7 +483,7 @@ private:
 		std::array<std::atomic<Leaf*>, ImagePageTable::kPageCount / kLeafSize> m_leaves {};
 	};
 
-	class GpuModifiedPageCounts final {
+	class AtomicPageCounts final {
 	public:
 		static constexpr size_t   kPageBits         = 12;
 		static constexpr size_t   kAddressSpaceBits = ImagePageTable::kAddressSpaceBits;
@@ -497,9 +499,9 @@ private:
 		static_assert(kRootBits + kMidBits + kLeafBits + kPageBits == kAddressSpaceBits);
 		static_assert(kRootSize == 4096);
 
-		GpuModifiedPageCounts() = default;
-		~GpuModifiedPageCounts();
-		KYTY_CLASS_NO_COPY(GpuModifiedPageCounts);
+		AtomicPageCounts() = default;
+		~AtomicPageCounts();
+		KYTY_CLASS_NO_COPY(AtomicPageCounts);
 
 		[[nodiscard]] static constexpr bool TryGetPageRange(uint64_t address, uint64_t size,
 		                                                    uint64_t& first,
@@ -517,8 +519,11 @@ private:
 		[[nodiscard]] bool Any(uint64_t first, uint64_t last_exclusive) const noexcept;
 
 	private:
-		using Leaf = std::array<std::atomic<uint32_t>, kLeafSize>;
-		using Mid  = std::array<std::atomic<Leaf*>, kMidSize>;
+		struct Leaf {
+			std::atomic<uint32_t>                        active {0};
+			std::array<std::atomic<uint32_t>, kLeafSize> pages {};
+		};
+		using Mid = std::array<std::atomic<Leaf*>, kMidSize>;
 
 		std::array<std::atomic<Mid*>, kRootSize> m_root {};
 	};
@@ -763,7 +768,9 @@ private:
 	                    ImagePageTable::kFirstLevelBits>
 	    m_image_page_epochs;
 	RegisteredPageCounts                              m_registered_pages;
-	GpuModifiedPageCounts                             m_gpu_modified_pages;
+	AtomicPageCounts                                  m_registered_4k_pages;
+	AtomicPageCounts                                  m_gpu_modified_pages;
+	AtomicPageCounts                                  m_lazy_readback_pages;
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache KYTY_GUARDED_BY(m_lock);
 	std::unordered_set<ImageId>                       m_download_images KYTY_GUARDED_BY(m_lock);
 	Common::AnnotatedMutex                            m_write_back_mutex;

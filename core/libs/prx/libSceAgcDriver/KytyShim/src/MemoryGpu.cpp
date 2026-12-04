@@ -177,6 +177,16 @@ bool MayFaultOnGpuRead(uint64_t vaddr, uint64_t size) {
 	return buffers.MayBeGpuModified(vaddr, size) && buffers.IsRegionGpuModified(vaddr, size);
 }
 
+bool MayHaveGpuBytesAhead(uint64_t vaddr, uint64_t size) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) return false;
+	auto& buffers = GetGpuResources().GetBufferCache();
+	if (!buffers.MayBeGpuModified(vaddr, size) || !buffers.IsRegionGpuModified(vaddr, size)) {
+		return false;
+	}
+	return !buffers.NoGpuBytesNow(vaddr, size) ||
+	       GetGpuResources().GetTextureCache().MayHoldGpuModifiedImages(vaddr, size);
+}
+
 bool ReplayableGpuRead(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) return false;
 	auto& buffers = GetGpuResources().GetBufferCache();

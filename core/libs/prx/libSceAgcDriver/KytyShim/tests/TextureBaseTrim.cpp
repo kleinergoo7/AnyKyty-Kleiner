@@ -3,7 +3,9 @@
 #include "common/emulatorConfig.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/guestMappingSpace.h"
+#include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -14,12 +16,15 @@
 #include "prx/libkernel/include/Api.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -241,6 +246,21 @@ void TracksGpuModifiedImagePages(Fixture& fixture) {
 	          Libs::LibKernel::Memory::FindAheadAroundBackingPage(neighbor_page) != nullptr,
 	      "ahead reads skip only the GPU-modified image pages within the 1 MiB bucket");
 
+	{
+		auto& buffers = fixture.renderer.GetBufferCache();
+		(void)buffers.ObtainRange(data.address, 4u, true);
+		(void)buffers.ObtainRange(neighbor_page, 4u, true);
+		Check(Libs::LibKernel::Memory::MayHaveGpuBytesAhead(data.address + 8u, 4u),
+		      "ahead GPU-produced checks stay conservative on a GPU-modified image page");
+		Check(Libs::LibKernel::Memory::MayHaveGpuBytesAhead(neighbor_page, 4u) &&
+		          !Libs::LibKernel::Memory::MayHaveGpuBytesAhead(neighbor_page + 4u, 4u),
+		      "ahead GPU-produced checks distinguish a GPU-written dword from an adjacent clean dword on non-image pages");
+		const uint32_t zero = 0;
+		Check(buffers.WriteAroundGpuWrites(data.address, &zero, sizeof(zero)) &&
+		          buffers.WriteAroundGpuWrites(neighbor_page, &zero, sizeof(zero)),
+		      "ahead GPU-produced test ranges clean up cleanly");
+	}
+
 	(void)textures.InvalidateMemory(data.address, 4096u);
 	Check(!textures.MayHoldGpuModifiedImages(data.address, 4096u) &&
 	          Libs::LibKernel::Memory::FindAheadAroundBackingPage(data.address) != nullptr,
@@ -259,6 +279,287 @@ void TracksGpuModifiedImagePages(Fixture& fixture) {
 	textures.UnmapMemory(at, 0x100000u);
 	Check(!textures.MayHoldGpuModifiedImages(data.address, 4096u),
 	      "unmapping frees the image and clears its 4 KiB GPU-modified page counts");
+}
+
+void LockFree4kGates(Fixture& fixture) {
+	const auto region = fixture.Region();
+	fixture.Write(region, 0x2468u);
+	const uint64_t at    = (region + 0xfffffu) & ~uint64_t {0xfffffu};
+	const auto     whole = Describe(fixture, fixture.Resolve(at, 0));
+	Check(static_cast<bool>(whole.id), "a texture for 4 KiB lock-free gate tests binds");
+	if (!whole.id) return;
+
+	auto&          textures      = fixture.renderer.GetTextureCache();
+	const auto     data          = textures.GetImage(whole.id).info.data;
+	const uint64_t neighbor_page = (data.End() + 4095u) & ~uint64_t {4095u};
+	const uint64_t lazy_addr     = ((neighbor_page + 0x10000u) + 0xffffu) & ~uint64_t {0xffffu};
+	const uint64_t lazy_bytes    = 0x40000u;
+	const uint64_t lazy_neighbor = lazy_addr + lazy_bytes;
+	Check((neighbor_page >> 20u) == (data.address >> 20u) &&
+	          (lazy_neighbor >> 20u) == (data.address >> 20u) &&
+	          lazy_neighbor + 4096u <= at + 0x100000u &&
+	          at + 0x100000u <= region + RegionSize,
+	      "read-only image, linear lazy image, and neighbor pages share one 1 MiB bucket");
+
+	Check(textures.MayHoldImages(neighbor_page, 4096u) &&
+	          textures.MayHoldRegisteredPages(data.address, 4096u) &&
+	          !textures.MayHoldRegisteredPages(neighbor_page, 4096u),
+	      "4 KiB registered page counts exclude neighbor page in shared 1 MiB bucket");
+	Check(!textures.IsRegionRegistered(neighbor_page, 4096u) &&
+	          textures.IsRegionRegistered(data.address, 4096u),
+	      "IsRegionRegistered uses 4 KiB page precision inside shared 1 MiB bucket");
+	Check(!textures.IsRegionGpuModified(data.address, 4096u) &&
+	          !textures.IsRegionGpuModified(neighbor_page, 4096u, true),
+	      "read-only image and neighbor stay unflagged across IsRegionGpuModified");
+	Check(!textures.HasGpuWrittenImages(neighbor_page, 4096u) &&
+	          !textures.HasImageStartingAt(neighbor_page) &&
+	          !textures.InvalidateMemory(neighbor_page, 4096u),
+	      "HasGpuWrittenImages, HasImageStartingAt, and InvalidateMemory skip unbacked 4 KiB neighbor");
+
+	TextureCache::ImageDesc lazy_desc {};
+	lazy_desc.info.data.address      = lazy_addr;
+	lazy_desc.info.pixel_format      = vk::Format::eR8G8B8A8Unorm;
+	lazy_desc.info.guest_format      = Prospero::BufferFormat::k8_8_8_8UNorm;
+	lazy_desc.info.extent            = vk::Extent3D {256u, 256u, 1u};
+	lazy_desc.info.pitch             = 256u;
+	lazy_desc.info.resources.levels  = 1u;
+	lazy_desc.info.UpdateSize();
+	lazy_desc.type             = TextureCache::BindingType::Storage;
+	lazy_desc.view_info.format = lazy_desc.info.pixel_format;
+	lazy_desc.view_info.usage  = vk::ImageUsageFlagBits::eStorage;
+	const auto lazy_id         = textures.FindImage(lazy_desc);
+	const bool lazy_bound      = static_cast<bool>(lazy_id) && static_cast<bool>(textures.FindTexture(lazy_id, lazy_desc));
+	Check(lazy_bound && textures.GetImage(lazy_id).readback_begin != 0u,
+	      "linear >=256 KiB storage image arms lazy readback");
+	Check(textures.MayHoldLazyReadbackPages(lazy_addr, 4096u) &&
+	          !textures.MayHoldLazyReadbackPages(lazy_neighbor, 4096u) &&
+	          !textures.MayHoldLazyReadbackPages(neighbor_page, 4096u),
+	      "4 KiB lazy-readback page counts arm only the linear storage pages");
+	Check(!textures.MayHoldRegisteredPages(neighbor_page, 4096u) &&
+	          !textures.MayHoldRegisteredPages(lazy_neighbor, 4096u),
+	      "neighbor gaps remain absent from 4 KiB registered page counts alongside linear image");
+
+	(void)TrackingSpinLock::TakeContention(SpinLockClass::Textures);
+	std::atomic<bool>     stop {false};
+	std::atomic<uint32_t> worker_iters {0};
+	std::thread           worker([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            (void)textures.ImageEpochInRegion(data.address, 4096u);
+            worker_iters.fetch_add(1u, std::memory_order_relaxed);
+        }
+    });
+	while (worker_iters.load(std::memory_order_relaxed) < 100u) {
+		std::this_thread::yield();
+	}
+	bool       all_ok        = true;
+	const auto free_start    = std::chrono::steady_clock::now();
+	for (int iter = 0; iter < 20000; ++iter) {
+		all_ok = all_ok && !textures.IsRegionGpuModified(neighbor_page, 4096u) &&
+		         !textures.IsRegionGpuModified(neighbor_page, 4096u, true) &&
+		         !textures.IsRegionGpuModified(lazy_neighbor, 4096u) &&
+		         !textures.IsRegionGpuModified(lazy_neighbor, 4096u, true) &&
+		         !textures.IsRegionRegistered(neighbor_page, 4096u) &&
+		         !textures.HasGpuWrittenImages(neighbor_page, 4096u) &&
+		         !textures.HasImageStartingAt(neighbor_page) &&
+		         !textures.InvalidateMemory(neighbor_page, 4096u);
+		textures.FlushLazyReadback(lazy_neighbor, 4096u);
+	}
+	const auto free_ns =
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - free_start).count();
+	const auto free_contention = TrackingSpinLock::TakeContention(SpinLockClass::Textures);
+
+	bool       locked_ok    = true;
+	const auto locked_start = std::chrono::steady_clock::now();
+	for (int iter = 0; iter < 20000; ++iter) {
+		locked_ok = locked_ok && !textures.IsRegionGpuModified(data.address, 4096u);
+	}
+	const auto locked_ns =
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - locked_start).count();
+	const auto locked_contention = TrackingSpinLock::TakeContention(SpinLockClass::Textures);
+
+	stop.store(true, std::memory_order_relaxed);
+	worker.join();
+	std::printf("kyty_shim_texture_base_trim: ab lockfree_ns=%lld lockfree_waits=%llu locked_ns=%lld locked_waits=%llu\n",
+	            static_cast<long long>(free_ns), static_cast<unsigned long long>(free_contention.waits),
+	            static_cast<long long>(locked_ns), static_cast<unsigned long long>(locked_contention.waits));
+	Check(all_ok && locked_ok,
+	      "lock-free 4 KiB gate queries and locked registered queries return expected results under concurrent ImageEpochInRegion");
+	Check(free_contention.waits == 0u,
+	      "lock-free 4 KiB gate queries and FlushLazyReadback miss incur zero TextureCache::m_lock contention (waits=" +
+	          std::to_string(free_contention.waits) + ")");
+
+	Check(textures.MayHoldLazyReadbackPages(lazy_addr, 4096u),
+	      "FlushLazyReadback on unrelated neighbor page leaves linear lazy image armed");
+	Check(textures.InvalidateMemory(data.address, 4096u) &&
+	          textures.GetImage(whole.id).IsCpuDirty(),
+	      "InvalidateMemory on backed read-only image page returns true and marks image dirty");
+
+	textures.MarkGpuWritten(whole.id);
+	Check(textures.MayHoldGpuModifiedImages(data.address, 4096u) &&
+	          textures.IsRegionGpuModified(data.address, 4096u),
+	      "MarkGpuWritten re-arms 4 KiB GPU-modified page counts on registered image");
+	Check(textures.InvalidateMemory(data.address, 4096u) &&
+	          !textures.MayHoldGpuModifiedImages(data.address, 4096u) &&
+	          !textures.IsRegionGpuModified(data.address, 4096u),
+	      "fault invalidation clears GPU-modified 4 KiB page counts and IsRegionGpuModified on same page");
+
+	textures.UnmapMemory(at, 0x100000u);
+	const uint64_t leaf_base = at & ~uint64_t {0x3fffffu};
+	const uint64_t leaf_span = 0x400000u;
+	Check(!textures.MayHoldLazyReadbackPages(lazy_addr, 4096u) &&
+	          !textures.MayHoldGpuModifiedImages(data.address, 4096u) &&
+	          !textures.MayHoldGpuModifiedImages(lazy_addr, 4096u) &&
+	          !textures.MayHoldRegisteredPages(leaf_base, leaf_span) &&
+	          !textures.IsRegionRegistered(at, 0x100000u),
+	      "unmapping disarms lazy readback, clears GPU-modified pages, and empties vacated 4 MiB registered leaf");
+}
+
+void StressLockFree4kGates(GraphicContext& graphics, uint64_t base, uint64_t bytes) {
+	RenderContext   stress(graphics);
+	stress.InitializeGpu(nullptr);
+	auto&           gpu       = stress.GetGpu();
+	auto&           textures  = stress.GetTextureCache();
+	auto&           scheduler = stress.GetCommandScheduler();
+	CommandProcessor processor(stress, 0);
+
+	const uint64_t at = (base + 0x3fffffu) & ~uint64_t {0x3fffffu};
+	Check(at + 0x200000u <= base + bytes, "stress test 2 MiB span in one 4 MiB leaf fits guest mapping");
+	std::vector<uint16_t> words(0x200000u / sizeof(uint16_t));
+	for (size_t i = 0; i < words.size(); ++i) words[i] = static_cast<uint16_t>(0x3141u + i * 7u);
+	Libs::LibKernel::Memory::WriteBacking(at, words.data(), 0x200000u);
+
+	GuestRange     perm_data {};
+	ImageId        perm_id {};
+	uint64_t       neighbor_page = 0;
+	uint64_t       lazy_base     = 0;
+	constexpr uint64_t LazyBytes = 0x40000u;
+	TextureCache::ImageDesc lazy_desc {};
+
+	gpu.SendCommandSync([&] {
+		stress.MapMemory(base, bytes);
+		processor.Reset();
+		scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+		(void)stress.InvalidateMemory(at, 0x200000u);
+		const auto perm_binding = stress.GetRenderExecutor().ResolveTexture(Sampled(), Value(at, 0));
+		perm_id                 = perm_binding.image_id;
+		Check(static_cast<bool>(perm_id), "stress test binds permanent texture in shared 4 MiB leaf");
+		if (perm_id) {
+			perm_data     = textures.GetImage(perm_id).info.data;
+			neighbor_page = (perm_data.End() + 4095u) & ~uint64_t {4095u};
+			lazy_base     = ((neighbor_page + 0x10000u) + 0xffffu) & ~uint64_t {0xffffu};
+			textures.MarkGpuWritten(perm_id);
+		}
+		lazy_desc.info.data.address      = lazy_base;
+		lazy_desc.info.pixel_format      = vk::Format::eR8G8B8A8Unorm;
+		lazy_desc.info.guest_format      = Prospero::BufferFormat::k8_8_8_8UNorm;
+		lazy_desc.info.extent            = vk::Extent3D {256u, 256u, 1u};
+		lazy_desc.info.pitch             = 256u;
+		lazy_desc.info.resources.levels  = 1u;
+		lazy_desc.info.UpdateSize();
+		lazy_desc.type             = TextureCache::BindingType::Storage;
+		lazy_desc.view_info.format = lazy_desc.info.pixel_format;
+		lazy_desc.view_info.usage  = vk::ImageUsageFlagBits::eStorage;
+	});
+
+	if (perm_id && lazy_base + 200u * 4096u + LazyBytes + 4096u <= at + 0x200000u) {
+		std::atomic<bool>     stress_stop {false};
+		std::atomic<uint64_t> lazy_phase {0};
+		std::atomic<uint64_t> active_lazy_addr {0};
+		std::atomic<uint64_t> reader_iters {0};
+		std::atomic<uint64_t> false_negatives {0};
+		std::atomic<uint64_t> same_page_checks {0};
+		std::atomic<uint64_t> same_page_false_negatives {0};
+		std::thread           stress_reader([&] {
+            while (!stress_stop.load(std::memory_order_relaxed)) {
+                const bool ok = textures.IsRegionGpuModified(perm_data.address, 4096u) &&
+                                textures.IsRegionGpuModified(perm_data.address, 4096u, true) &&
+                                textures.IsRegionRegistered(perm_data.address, 4096u) &&
+                                textures.HasGpuWrittenImages(perm_data.address, 4096u) &&
+                                textures.HasImageStartingAt(perm_data.address) &&
+                                textures.MayHoldGpuModifiedImages(perm_data.address, 4096u) &&
+                                textures.MayHoldRegisteredPages(perm_data.address, 4096u);
+                if (!ok) false_negatives.fetch_add(1u, std::memory_order_relaxed);
+                const uint64_t p1 = lazy_phase.load(std::memory_order_acquire);
+                if ((p1 & 1u) != 0u) {
+                    const uint64_t addr    = active_lazy_addr.load(std::memory_order_relaxed);
+                    const bool     ok_lazy = textures.IsRegionGpuModified(addr, 4096u) &&
+                                         textures.IsRegionGpuModified(addr, 4096u, true) &&
+                                         textures.IsRegionRegistered(addr, 4096u) &&
+                                         textures.HasGpuWrittenImages(addr, 4096u) &&
+                                         textures.MayHoldRegisteredPages(addr, 4096u) &&
+                                         textures.MayHoldGpuModifiedImages(addr, 4096u) &&
+                                         textures.MayHoldLazyReadbackPages(addr, 4096u);
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    const uint64_t p2 = lazy_phase.load(std::memory_order_acquire);
+                    if (p1 == p2) {
+                        same_page_checks.fetch_add(1u, std::memory_order_relaxed);
+                        if (!ok_lazy) same_page_false_negatives.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+                textures.FlushLazyReadback(neighbor_page, 4096u);
+                reader_iters.fetch_add(1u, std::memory_order_relaxed);
+            }
+        });
+
+		for (int iter = 0; iter < 200; ++iter) {
+			const uint64_t iter_addr       = lazy_base + static_cast<uint64_t>(iter) * 4096u;
+			lazy_desc.info.data.address    = iter_addr;
+			bool armed                     = false;
+			gpu.SendCommandSync([&] {
+				const auto sib_id = textures.FindImage(lazy_desc);
+				if (sib_id) {
+					(void)textures.FindTexture(sib_id, lazy_desc);
+					textures.MarkGpuWritten(sib_id);
+					armed = textures.GetImage(sib_id).readback_begin != 0u;
+				}
+			});
+			Check(armed, "stress worker binds, arms lazy readback, and marks sibling image GPU-written");
+			const uint64_t odd           = static_cast<uint64_t>(iter) * 2u + 1u;
+			const uint64_t before_checks = same_page_checks.load(std::memory_order_relaxed);
+			active_lazy_addr.store(iter_addr, std::memory_order_relaxed);
+			lazy_phase.store(odd, std::memory_order_release);
+			while (same_page_checks.load(std::memory_order_relaxed) == before_checks) {
+				std::this_thread::yield();
+			}
+			lazy_phase.store(odd + 1u, std::memory_order_seq_cst);
+			if ((iter & 1) == 1) {
+				textures.FlushLazyReadback(iter_addr, 4096u);
+				Check(!textures.MayHoldLazyReadbackPages(iter_addr, 4096u),
+				      "FlushLazyReadback on same page disarms lazy readback gates");
+			}
+			gpu.SendCommandSync([&] {
+				(void)textures.InvalidateMemory(iter_addr, 4096u);
+				textures.UnmapMemory(iter_addr, LazyBytes);
+				if ((iter & 31) == 31) {
+					scheduler.Finish();
+					scheduler.Begin(processor.GetCtx(), processor.GetUcfg(), processor.GetShCtx());
+				}
+			});
+		}
+
+		stress_stop.store(true, std::memory_order_relaxed);
+		stress_reader.join();
+		std::printf("kyty_shim_texture_base_trim: stress_iters=200 reader_iters=%llu false_negatives=%llu "
+		            "same_page_checks=%llu same_page_false_negatives=%llu\n",
+		            static_cast<unsigned long long>(reader_iters.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(false_negatives.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(same_page_checks.load(std::memory_order_relaxed)),
+		            static_cast<unsigned long long>(same_page_false_negatives.load(std::memory_order_relaxed)));
+		Check(reader_iters.load(std::memory_order_relaxed) > 0u &&
+		          false_negatives.load(std::memory_order_relaxed) == 0u &&
+		          same_page_checks.load(std::memory_order_relaxed) >= 200u &&
+		          same_page_false_negatives.load(std::memory_order_relaxed) == 0u,
+		      "concurrent registration, GPU-write, invalidation, and lazy-readback transitions cause zero false negatives");
+	} else {
+		Check(false, "stress test sibling layout fits shared 4 MiB leaf");
+	}
+
+	gpu.SendCommandSync([&] {
+		if (scheduler.Active()) scheduler.Finish();
+		stress.UnmapMemory(base, bytes);
+	});
+	gpu.WaitForIdle();
+	stress.ShutdownGpu();
 }
 
 int Replay() {
@@ -290,12 +591,14 @@ int Replay() {
 		Fixture fixture(gpu.graphics, base, bytes - (base - mapped));
 		Trims(fixture, enabled);
 		TracksGpuModifiedImagePages(fixture);
+		LockFree4kGates(fixture);
 		if (enabled) {
 			ReusesCoarserCut(fixture);
 			CutsAtTheNearestMatchingLevel(fixture);
 			KeepsWholeUnderGpuWrites(fixture);
 		}
 	}
+	StressLockFree4kGates(gpu.graphics, base, bytes - (base - mapped));
 	Check(sceKernelMunmap(mapped, bytes) == 0, "unmap test backing");
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%s: %d failure(s)\n", g_name, g_failures);

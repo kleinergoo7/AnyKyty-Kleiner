@@ -70,8 +70,16 @@ private:
 		std::atomic<WaitResult> result {WaitResult::Pending};
 		uint64_t dependency_tick = 0;
 		uint64_t execution_sequence = 0;
+		uint64_t sampled_progress_epoch = 0;
+		uint64_t compare_gpu_write_gen = 0;
+		uint64_t compare_bda_epoch = 0;
+		uint64_t compare_cpu_epoch = 0;
+		uint64_t compare_register_epoch = 0;
+		uint64_t compare_backing_epoch = 0;
 		bool flushed = false;
+		bool flushed_sample = false;
 		bool counted_shader = false;
+		bool compare_valid = false;
 		std::chrono::steady_clock::time_point host_retry;
 	};
 	std::shared_ptr<WaitProbe> m_wait_probe;

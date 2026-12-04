@@ -284,6 +284,11 @@ if(NOT ANYPS5_KYTY_DLL AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
     set_tests_properties(kyty_shim_gpu_ordered_release_mem PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
             LABELS "cross_queue_order"
             PASS_REGULAR_EXPRESSION "kyty_shim_gpu_ordered_release_mem: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    add_test(NAME kyty_shim_shader_wait_poll
+             COMMAND kyty_shim_cross_queue_label_order_tests shader-wait-poll)
+    set_tests_properties(kyty_shim_shader_wait_poll PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
+            LABELS "cross_queue_order"
+            PASS_REGULAR_EXPRESSION "kyty_shim_shader_wait_poll: ok" FAIL_REGULAR_EXPRESSION "FAILED")
     target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/OrderedReadback.cpp)
     add_test_executable(kyty_shim_ordered_readback_tests ${CMAKE_CURRENT_SOURCE_DIR}/OrderedReadbackMain.cpp)
     configure_host_test_executable(kyty_shim_ordered_readback_tests)
@@ -761,14 +766,13 @@ target_include_directories(kyty_shim_rt_oracle_tests SYSTEM PRIVATE ${CMAKE_SOUR
 target_link_libraries(kyty_shim_rt_oracle_tests PRIVATE Kyty::gpu libkernel libc)
 add_test(NAME kyty_shim_rt_oracle COMMAND kyty_shim_rt_oracle_tests)
 set_tests_properties(kyty_shim_rt_oracle PROPERTIES TIMEOUT 20)
-add_test_executable(kyty_shim_rt_context_pick_tests ${CMAKE_CURRENT_SOURCE_DIR}/RtContextPick.cpp ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
-target_include_directories(kyty_shim_rt_context_pick_tests PRIVATE ${LIBS_INCLUDE_DIR})
-target_include_directories(kyty_shim_rt_context_pick_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+target_sources(libSceAgcDriver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/RtContextPick.cpp)
+add_test_executable(kyty_shim_rt_context_pick_tests ${CMAKE_CURRENT_SOURCE_DIR}/RtContextPickMain.cpp)
 configure_host_test_executable(kyty_shim_rt_context_pick_tests)
 if(MINGW)
     target_link_libraries(kyty_shim_rt_context_pick_tests PRIVATE stdc++ gcc_eh)
 endif()
-target_link_libraries(kyty_shim_rt_context_pick_tests PRIVATE Kyty::gpu libkernel libc)
+target_link_libraries(kyty_shim_rt_context_pick_tests PRIVATE libSceAgcDriver libkernel libc)
 add_test(NAME kyty_shim_rt_context_pick COMMAND kyty_shim_rt_context_pick_tests)
 set_tests_properties(kyty_shim_rt_context_pick PROPERTIES TIMEOUT 30 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_rt_context_pick: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
@@ -1250,6 +1254,9 @@ target_link_libraries(kyty_shim_mirror_shadow_tests PRIVATE Kyty::gpu libkernel 
 add_test(NAME kyty_shim_mirror_shadow COMMAND kyty_shim_mirror_shadow_tests)
 set_tests_properties(kyty_shim_mirror_shadow PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
+add_test(NAME kyty_shim_mirror_shadow_split_buffers COMMAND kyty_shim_mirror_shadow_tests split-buffers)
+set_tests_properties(kyty_shim_mirror_shadow_split_buffers PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+        PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 add_test(NAME kyty_shim_mirror_shadow_default_sizes COMMAND kyty_shim_mirror_shadow_tests default-sizes)
 set_tests_properties(kyty_shim_mirror_shadow_default_sizes PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_mirror_shadow: ok" FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
@@ -1496,6 +1503,22 @@ if(NOT ANYPS5_KYTY_DLL)
         set_property(TEST kyty_shim_frame_capture_round_trip APPEND PROPERTY ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
     endif()
+endif()
+
+if(WIN32 AND NOT ANYPS5_KYTY_DLL)
+    add_test_executable(kyty_shim_gpu_exit_shutdown_tests ${CMAKE_CURRENT_SOURCE_DIR}/GpuExitShutdown.cpp)
+    target_include_directories(kyty_shim_gpu_exit_shutdown_tests PRIVATE ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR})
+    target_link_libraries(kyty_shim_gpu_exit_shutdown_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    set_target_properties(kyty_shim_gpu_exit_shutdown_tests PROPERTIES CXX_EXTENSIONS OFF)
+    configure_windows_unwind(kyty_shim_gpu_exit_shutdown_tests)
+    set_property(TARGET kyty_shim_gpu_exit_shutdown_tests APPEND PROPERTY LINK_DEPENDS "$<TARGET_FILE:libSceAgcDriver>")
+    foreach(mode exit close)
+        add_test(NAME kyty_shim_gpu_${mode} COMMAND kyty_shim_gpu_exit_shutdown_tests ${mode})
+        set_tests_properties(kyty_shim_gpu_${mode} PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0
+                ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;SDL_VIDEODRIVER=windows"
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>"
+                PASS_REGULAR_EXPRESSION "kyty_shim_gpu_${mode}: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+    endforeach()
 endif()
 
 add_test_executable(kyty_shim_depth_target_alias_tests ${CMAKE_CURRENT_SOURCE_DIR}/DepthTargetAlias.cpp
@@ -2270,4 +2293,18 @@ add_test(NAME kyty_shim_descriptor_pool_budget COMMAND kyty_shim_descriptor_pool
 set_tests_properties(kyty_shim_descriptor_pool_budget PROPERTIES TIMEOUT 30
         PASS_REGULAR_EXPRESSION "kyty_shim_descriptor_pool_budget: ok"
         FAIL_REGULAR_EXPRESSION "FAILED")
+add_test_executable(kyty_shim_wqm_exec_active_lanes_tests
+        ${CMAKE_CURRENT_SOURCE_DIR}/WqmExecActiveLanes.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../src/Log.cpp)
+target_include_directories(kyty_shim_wqm_exec_active_lanes_tests PRIVATE ${LIBS_INCLUDE_DIR})
+target_include_directories(kyty_shim_wqm_exec_active_lanes_tests SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/3rdparty/SPIRV-Tools/include)
+configure_host_test_executable(kyty_shim_wqm_exec_active_lanes_tests)
+if(MINGW)
+    target_link_libraries(kyty_shim_wqm_exec_active_lanes_tests PRIVATE stdc++ gcc_eh)
+endif()
+target_link_libraries(kyty_shim_wqm_exec_active_lanes_tests PRIVATE Kyty::gpu libkernel libc)
+add_test(NAME kyty_shim_wqm_exec_active_lanes COMMAND kyty_shim_wqm_exec_active_lanes_tests)
+set_tests_properties(kyty_shim_wqm_exec_active_lanes PROPERTIES TIMEOUT 20
+        PASS_REGULAR_EXPRESSION "kyty_shim_wqm_exec_active_lanes: ok"
+        FAIL_REGULAR_EXPRESSION "terminate called|FAILED")
 endif()

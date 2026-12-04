@@ -184,6 +184,7 @@ void                   DropHotReadsBacking(uint64_t backing, uint64_t size);
 [[nodiscard]] bool GpuCleanBackingEqualsSince(uint64_t vaddr, const void* expected, uint64_t size, uint64_t version,
                                               bool (*equal)(const void*, const void*, uint64_t) = nullptr);
 bool                   MayFaultOnGpuRead(uint64_t vaddr, uint64_t size);
+bool                   MayHaveGpuBytesAhead(uint64_t vaddr, uint64_t size);
 [[nodiscard]] bool ReplayableGpuRead(uint64_t vaddr, uint64_t size);
 void                   NoteReplayedGpuRead();
 [[nodiscard]] bool     ReplayableGpuWrite(uint64_t vaddr, uint64_t size);

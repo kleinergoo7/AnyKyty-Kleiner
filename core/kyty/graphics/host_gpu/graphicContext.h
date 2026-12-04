@@ -120,6 +120,7 @@ struct GraphicContext {
 	bool                               image_heap_descriptor_indexing        = false;
 	vk::DescriptorSetLayout            runtime_table_layout                  = nullptr;
 	vk::DescriptorSetLayout            empty_set_layout                      = nullptr;
+	vk::DescriptorSetLayout            ray_query_layout                      = nullptr;
 	uint32_t                           runtime_table_limit                   = 0;
 	bool                               runtime_descriptor_arrays             = false;
 	mutable Common::Mutex              queue_mutex;
@@ -239,7 +240,7 @@ struct GraphicContext {
 	[[nodiscard]] bool     CreateImage(const vk::ImageCreateInfo& info, VulkanImage& image,
 	                                   ImageAllocation allocation);
 	void                   DeleteImage(VulkanImage& image);
-	void                   TrimRecycledImages();
+	bool                   TrimRecycledImages();
 	[[nodiscard]] size_t   RecycledImageCount() const;
 
 	uint32_t screen_width  = 0;
@@ -248,9 +249,9 @@ struct GraphicContext {
 private:
 	friend struct VramBudgetTestAccess;
 	LocalMemoryBudget m_local_memory_budget;
-	bool     m_memory_override_enabled = false;
-	uint64_t m_memory_budget_override  = 0;
-	uint64_t m_memory_usage_override   = 0;
+	std::atomic<bool>     m_memory_override_enabled {false};
+	std::atomic<uint64_t> m_memory_budget_override {0};
+	std::atomic<uint64_t> m_memory_usage_override {0};
 	mutable std::mutex                                 m_format_properties_mutex;
 	mutable std::map<vk::Format, vk::FormatProperties> m_format_properties;
 	mutable std::mutex                                 m_image_format_properties_mutex;

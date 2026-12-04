@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/KytyShim/src/FaultReplay.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -125,10 +126,20 @@ bool ReplayEnabled() {
     return on && ReplayReady() && !Libs::Graphics::GuestGpu::IsCommandProcessorThread();
 }
 
+FaultReplay::ReplayStormTracker g_replay_storm;
+
+std::uint64_t SteadyNowNs() {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
 bool TryReplayOnBacking(FaultContext& context, std::uint64_t address) {
     namespace Memory = Libs::LibKernel::Memory;
     if (!ReplayEnabled()) return false;
-    const auto replayable = [](std::uint64_t ea, std::uint64_t size) { return Memory::ReplayableGpuRead(ea, size); };
+    const auto replayable = [address](std::uint64_t ea, std::uint64_t size) {
+        return Memory::ReplayableGpuRead(ea, size) && !g_replay_storm.ShouldRetire(address, SteadyNowNs);
+    };
     const auto backing    = [](std::uint64_t ea, std::uint64_t size) { return Memory::FindBackingPointer(ea, size); };
     if (!FaultReplay::Start(context, address, replayable, backing)) return false;
     Memory::NoteReplayedGpuRead();

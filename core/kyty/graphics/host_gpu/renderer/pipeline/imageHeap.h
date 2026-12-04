@@ -307,6 +307,8 @@ private:
 		std::vector<Range>      pending;
 		std::vector<Range>      found;
 		SlotDemand              demand;
+		std::vector<std::pair<uint32_t, uint32_t>> probe_index;
+		bool                                       probe_index_dirty = true;
 		bool                    full         = true;
 		bool                    clear        = true;
 		bool                    discover     = true;
@@ -666,7 +668,6 @@ private:
 	uint32_t                                                            m_park_check  = 0;
 	bool                                                                m_pressure    = false;
 	bool                                                                m_crowded     = false;
-	bool                                                                m_batch_repends = false;
 	ReadStats                                                           m_read_stats;
 	TickCost                                                            m_cost;
 	TickCost                                                            m_cost_total;
