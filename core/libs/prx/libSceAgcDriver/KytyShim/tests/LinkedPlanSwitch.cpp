@@ -260,6 +260,7 @@ void UnlockedRefreshAndResolveOverlap() {
 	Memory           memory {{FirstLeaf, FirstCode}, {SecondLeaf, SecondCode}};
 	std::mutex       program_lock;
 	std::atomic_bool stop {false};
+	std::atomic_bool resolver_exited {false};
 	std::atomic_uint resolved {0};
 
 	std::thread resolver([&] {
@@ -293,8 +294,9 @@ void UnlockedRefreshAndResolveOverlap() {
 					(void)program.ShareModule(specialization, resources, 0u, true, snapshot->function_code);
 				}
 			}
-			resolved.fetch_add(1, std::memory_order_relaxed);
+			resolved.fetch_add(1, std::memory_order_release);
 		}
+		resolver_exited.store(true, std::memory_order_release);
 	});
 
 	IR::UsePlanScratchSlot(2u);
@@ -318,6 +320,9 @@ void UnlockedRefreshAndResolveOverlap() {
 			std::lock_guard guard(program_lock);
 			program.PublishAheadCallSnapshot();
 		}
+	}
+	while (resolved.load(std::memory_order_acquire) == 0u && !resolver_exited.load(std::memory_order_acquire)) {
+		std::this_thread::yield();
 	}
 	stop.store(true, std::memory_order_relaxed);
 	resolver.join();
