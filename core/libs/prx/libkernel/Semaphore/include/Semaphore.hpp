@@ -21,6 +21,7 @@ struct KernelSemaWaiter {
     KernelSemaWaiter* prev = nullptr;
     KernelSemaWaiter* next = nullptr;
     bool queued = false;
+    TimedWait::Condition wake;
 };
 
 struct KernelSemaPrivate {
