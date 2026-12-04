@@ -2249,7 +2249,10 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     if (exclusive && mutation.Overlaps(*addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
     flags = PlaceHintInReservation(*addr, len, flags);
     if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
-    if ((flags & GuestMapFixedFlag) != 0 && !admission.Admit(*addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
+    // Unbacked zero pages are readable but never GPU-backed, so they must not consume a sparse mirror range:
+    // a PRT reservation can span far more than the mirror, and only the pages committed later need slots.
+    const bool gpu = RegistersGpu(prot, zero);
+    if (gpu && (flags & GuestMapFixedFlag) != 0 && !admission.Admit(*addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
     if (RemapFixedIntoRegistered(mutation, *addr, len, prot, flags, -1, zero)) {
         EraseReservations(*addr, len);
         RecordProtection(*addr, len, prot);
@@ -2274,7 +2277,6 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
 #if defined(__linux__)
         if (t_mapFlexible && !zero) BackFlexibleMapping(mapped, len, prot);
 #endif
-        const bool gpu = RegistersGpu(prot, zero);
         mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
         if (gpu) mutation.NoteGpuMapping(mapped, len);
     } catch (...) {

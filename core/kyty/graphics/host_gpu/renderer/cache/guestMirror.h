@@ -70,9 +70,13 @@ public:
 		uint64_t bytes = 0;
 		uint32_t count = 1;
 	};
-	static constexpr std::array<SegmentSpec, 6> MultiSegmentSpecs {
-	    SegmentSpec {4 * GiB, 2}, SegmentSpec {4 * GiB, 3}, SegmentSpec {2 * GiB, 4},
-	    SegmentSpec {2 * GiB, 6}, SegmentSpec {GiB, 8},     SegmentSpec {GiB / 2, 8}};
+	// One segment cannot exceed the device's maxBufferSize (about 4 GiB, and a 4 GiB segment is refused because
+	// maxBufferSize is 0xfffffffc). A 2 GiB segment is the largest power-of-two window count that fits, so prefer
+	// the most segments the metadata allows: 20 x 2 GiB = 40 GiB, then fall back to smaller totals.
+	static constexpr std::array<SegmentSpec, 7> MultiSegmentSpecs {
+	    SegmentSpec {2 * GiB, 20}, SegmentSpec {2 * GiB, 16}, SegmentSpec {2 * GiB, 12},
+	    SegmentSpec {2 * GiB, 8},  SegmentSpec {2 * GiB, 6},  SegmentSpec {2 * GiB, 4},
+	    SegmentSpec {GiB, 8}};
 	[[nodiscard]] static std::span<const SegmentSpec> MultiSegmentSizes() noexcept { return MultiSegmentSpecs; }
 
 	struct ProbeResult {
