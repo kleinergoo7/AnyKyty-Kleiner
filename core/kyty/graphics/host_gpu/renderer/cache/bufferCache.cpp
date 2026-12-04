@@ -214,6 +214,60 @@ std::vector<vk::BufferMemoryBarrier> CopyBarriers(std::span<const vk::BufferCopy
 	return barriers;
 }
 
+using MirrorCopy = GuestMirror::CopyDirection;
+
+template <typename Recorder>
+void CopyMirror(const GuestMirror& mirror, const Recorder& native, vk::Buffer other,
+                std::span<const vk::BufferCopy> copies, MirrorCopy direction) {
+	const bool download = direction == MirrorCopy::Download;
+	mirror.ForEachStorageCopy(copies, direction, [&](vk::Buffer backing, std::span<const vk::BufferCopy> batch) {
+		native.copyBuffer(download ? backing : other, download ? other : backing, static_cast<uint32_t>(batch.size()),
+		                  batch.data());
+	});
+}
+
+void RecordMirrorDownload(const GuestMirror& mirror, const CommandRecorder& native, vk::Buffer target,
+                          std::span<const vk::BufferCopy> copies) {
+	mirror.ForEachStorageCopy(copies, MirrorCopy::Download, [&](vk::Buffer backing, std::span<const vk::BufferCopy> batch) {
+		const vk::BufferMemoryBarrier before {
+		    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite,
+		    .dstAccessMask = vk::AccessFlagBits::eTransferRead,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .buffer = backing};
+		const auto barriers = CopyBarriers(batch, true, before);
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {},
+		                       0, nullptr, static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
+		native.copyBuffer(backing, target, static_cast<uint32_t>(batch.size()), batch.data());
+	});
+}
+
+void RecordMirrorUpload(const GuestMirror& mirror, const CommandRecorder& native, vk::Buffer source,
+                        std::span<const vk::BufferCopy> copies, const vk::MemoryBarrier* source_barrier = nullptr) {
+	mirror.ForEachStorageCopy(copies, MirrorCopy::Upload, [&](vk::Buffer backing, std::span<const vk::BufferCopy> batch) {
+		const vk::BufferMemoryBarrier before {
+		    .srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
+		                     vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite,
+		    .dstAccessMask = vk::AccessFlagBits::eTransferWrite,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .buffer = backing};
+		auto barriers = CopyBarriers(batch, false, before);
+		const auto flags = source_barrier == nullptr ? vk::DependencyFlagBits::eByRegion : vk::DependencyFlags {};
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, flags,
+		                       source_barrier != nullptr ? 1u : 0u, source_barrier,
+		                       static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
+		native.copyBuffer(source, backing, static_cast<uint32_t>(batch.size()), batch.data());
+		for (auto& after: barriers) {
+			after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+			after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		}
+		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
+		                       vk::DependencyFlagBits::eByRegion, 0, nullptr,
+		                       static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
+	});
+}
+
 }
 
 struct BufferCache::ReadbackTrace {
@@ -393,31 +447,22 @@ bool BufferCache::DownloadMemory(uint64_t vaddr, uint64_t size, ReadbackTrace* t
 
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
-	vk::BufferMemoryBarrier before {};
-	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
-	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.buffer              = buffer.Handle();
-	const auto barriers        = CopyBarriers(copies, true, before);
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr,
-	                       static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
-	native.copyBuffer(buffer.Handle(), download.buffer->Handle(),
-	                  static_cast<uint32_t>(copies.size()), copies.data());
+	const auto native = command.Handle();
+	RecordMirrorDownload(*m_guest_mirror, native, download.buffer->Handle(), copies);
 	if (trace) {
 		AccumulateReadbackCopies(trace->copy_bytes, trace->address, trace->size,
 		                         trace->decoded_load_bytes, copies, false, trace->bulk_store);
 		if constexpr (!async) trace->path = "gpu_main_queue";
 	}
 
-	auto after          = before;
-	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
-	after.buffer        = download.buffer->Handle();
-	after.offset        = download.offset;
-	after.size          = total_size;
+	const vk::BufferMemoryBarrier after {
+	    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eHostRead,
+	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .buffer = download.buffer->Handle(),
+	    .offset = download.offset,
+	    .size = total_size};
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands |
 	                           vk::PipelineStageFlagBits::eHost,
@@ -1358,7 +1403,7 @@ bool BufferCache::StartReadbackQueueRead(uint64_t vaddr, uint64_t size, uint64_t
 		CheckMirrorCopies(follower.copies);
 		regions.insert(regions.end(), follower.copies.begin(), follower.copies.end());
 	}
-	command.copyBuffer(m_storage->Handle(), queue.staging->Handle(), static_cast<uint32_t>(regions.size()), regions.data());
+	CopyMirror(*m_guest_mirror, command, queue.staging->Handle(), regions, MirrorCopy::Download);
 	vk::BufferMemoryBarrier after {};
 	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask       = vk::AccessFlagBits::eHostRead;
@@ -1597,7 +1642,6 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 	if (!Holds(vaddr, size)) {
 		return;
 	}
-	auto* owner = m_storage.get();
 	if (!m_copy_feedback) m_copy_feedback = std::make_unique<CopyFeedback>(m_graphics, m_scheduler);
 	auto&  feedback = *m_copy_feedback;
 	auto&  master   = m_scheduler.GetMasterSemaphore();
@@ -1627,25 +1671,17 @@ void BufferCache::ScheduleCopyFeedback(uint64_t vaddr, uint64_t size) {
 	InvalidateCopyFeedback(vaddr, size);
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
-	vk::BufferMemoryBarrier before {};
-	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
-	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.buffer              = owner->Handle();
-	before.offset              = owner->Offset(vaddr);
-	before.size                = size;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 0,
-	                       nullptr, 1, &before, 0, nullptr);
-	const vk::BufferCopy copy {owner->Offset(vaddr), selected * CopyFeedback::SlotSize, size};
-	native.copyBuffer(owner->Handle(), feedback.download.Handle(), 1, &copy);
-	auto after          = before;
-	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
-	after.buffer        = feedback.download.Handle();
-	after.offset        = selected * CopyFeedback::SlotSize;
-	after.size          = size;
+	const auto native = command.Handle();
+	const vk::BufferCopy copy {m_guest_mirror->Offset(vaddr), selected * CopyFeedback::SlotSize, size};
+	RecordMirrorDownload(*m_guest_mirror, native, feedback.download.Handle(), std::span {&copy, 1});
+	const vk::BufferMemoryBarrier after {
+	    .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	    .dstAccessMask = vk::AccessFlagBits::eHostRead,
+	    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+	    .buffer = feedback.download.Handle(),
+	    .offset = copy.dstOffset,
+	    .size = size};
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands | vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                       1, &after, 0, nullptr);
@@ -1862,17 +1898,80 @@ uint64_t BufferCache::ReadAheadSize(uint64_t vaddr, uint64_t size) const {
 	return end > faulting_end ? end - vaddr : size;
 }
 
-void BufferCache::CacheFaultedMemory(uint64_t vaddr, uint64_t size) {
-	for (size_t i = 0; i < StaleRingSize; i++) {
-		const auto address = m_stale_ring[i * 2].load(std::memory_order_relaxed);
-		const auto length  = m_stale_ring[i * 2 + 1].load(std::memory_order_relaxed);
-		if (length != 0 && address < vaddr + size && vaddr < address + length) {
-			Common::HackNotice::Report(
-			    "mirror block evicted by age reached again by a device-address fault",
-			    "BufferCache::CacheFaultedMemory", 0, 0,
-			    "a shader read that memory before its block was bound again (first read may be zero)");
-			break;
+bool BufferCache::NoteRefaultedBlocks(uint64_t vaddr, uint64_t size) {
+	const auto expires = SteadyNs() + int64_t {MirrorEviction::YoungMs} * 3'000'000;
+	const auto block = m_guest_mirror->BlockSize();
+	Common::ScopedLock lock {m_refault_mutex};
+	bool refaulted = false;
+	for (const auto& stale: m_stale_ring) {
+		const auto first = std::max(vaddr, stale.begin);
+		const auto last = std::min(vaddr + size, stale.end);
+		if (last <= first) continue;
+		refaulted = true;
+		const auto begin = first & ~(block - 1);
+		const auto end = Common::AlignUp(last, block);
+		const auto existing = std::ranges::find_if(m_refault_ring, [begin, end](const RefaultRange& range) {
+			return range.begin == begin && range.end == end;
+		});
+		if (existing != m_refault_ring.end()) {
+			existing->expires = expires;
+		} else {
+			m_refault_ring[m_refault_ring_next++ % m_refault_ring.size()] = {begin, end, expires};
 		}
+	}
+	return refaulted;
+}
+
+void BufferCache::ForgetRefaultedBlocks(uint64_t vaddr, uint64_t size, bool age_eviction) {
+	if (size == 0 || UINT64_MAX - vaddr < size) return;
+	const auto end = vaddr + size;
+	const auto clear = [vaddr, end](auto& ring) {
+		for (auto& range: ring) {
+			if (range.begin < end && vaddr < range.end) range = {};
+		}
+	};
+	Common::ScopedLock lock {m_refault_mutex};
+	clear(m_refault_ring);
+	clear(m_stale_ring);
+	if (age_eviction) m_stale_ring[m_stale_ring_next++ % m_stale_ring.size()] = {vaddr, end};
+}
+
+void BufferCache::KeepRefaultedBlocks(GuestMirror::Runs& victims) const {
+	if (victims.empty()) return;
+	Common::ScopedLock lock {m_refault_mutex};
+	if (m_refault_ring_next == 0) return;
+	const auto now = SteadyNs();
+	GuestMirror::Runs kept;
+	kept.reserve(victims.size());
+	bool changed = false;
+	for (const auto& run: victims) {
+		GuestMirror::Runs pieces {run};
+		for (const auto& [begin, end, expires]: m_refault_ring) {
+			if (pieces.empty()) break;
+			if (expires <= now) continue;
+			GuestMirror::Runs next;
+			for (const auto& [first, last]: pieces) {
+				if (last <= begin || end <= first) {
+					next.emplace_back(first, last);
+					continue;
+				}
+				changed = true;
+				if (first < begin) next.emplace_back(first, begin);
+				if (end < last) next.emplace_back(end, last);
+			}
+			pieces.swap(next);
+		}
+		kept.insert(kept.end(), pieces.begin(), pieces.end());
+	}
+	if (changed) victims.swap(kept);
+}
+
+void BufferCache::CacheFaultedMemory(uint64_t vaddr, uint64_t size) {
+	if (NoteRefaultedBlocks(vaddr, size)) {
+		Common::HackNotice::Report(
+		    "mirror block evicted by age reached again by a device-address fault",
+		    "BufferCache::CacheFaultedMemory", 0, 0,
+		    "a shader read that memory before its block was bound again (first read may be zero)");
 	}
 	EnsureRangeContents(vaddr, size);
 	m_guest_mirror->NoteDevice(vaddr, size);
@@ -2054,14 +2153,9 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 	if (m_ordered_direct.empty()) return;
 	auto& command = m_scheduler.Current();
 	command.EndRendering();
-	const auto              native = command.Handle();
-	vk::BufferMemoryBarrier before {};
-	before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferRead |
-	                       vk::AccessFlagBits::eTransferWrite;
-	before.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
-	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.buffer              = buffer.Handle();
+	const auto native = command.Handle();
+	const vk::MemoryBarrier written {.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eMemoryWrite,
+	                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead};
 	std::vector<vk::BufferCopy> regions;
 	for (size_t first = 0; first < m_ordered_direct.size();) {
 		regions.clear();
@@ -2069,19 +2163,7 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 		for (; last < m_ordered_direct.size() && m_ordered_direct[last].first == m_ordered_direct[first].first; last++) {
 			regions.push_back(m_ordered_direct[last].second);
 		}
-		auto                    barriers = CopyBarriers(regions, false, before);
-		const vk::MemoryBarrier written {.srcAccessMask = vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eMemoryWrite,
-		                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead};
-		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eTransfer, {}, 1, &written,
-		                       static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
-		native.copyBuffer(m_ordered_direct[first].first, buffer.Handle(), static_cast<uint32_t>(regions.size()), regions.data());
-		for (auto& after: barriers) {
-			after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-			after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-		}
-		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eAllCommands,
-		                       vk::DependencyFlagBits::eByRegion, 0, nullptr, static_cast<uint32_t>(barriers.size()), barriers.data(),
-		                       0, nullptr);
+		RecordMirrorUpload(*m_guest_mirror, native, m_ordered_direct[first].first, regions, &written);
 		first = last;
 	}
 	m_host_view->NoteReach();
@@ -2091,6 +2173,7 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 }
 
 void BufferCache::ForgetGuestMemory(uint64_t vaddr, uint64_t size) {
+	ForgetRefaultedBlocks(vaddr, size);
 	m_host_view->Forget(vaddr, size);
 }
 
@@ -2239,7 +2322,6 @@ bool BufferCache::SynchronizeRange(uint64_t vaddr, uint64_t size, bool is_writte
 }
 
 void BufferCache::RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffer source) {
-	const auto& buffer = *m_storage;
 	if (source && m_upload_batching && source == m_staging_buffer.Handle()) {
 		m_upload_batch_counts.push_back(static_cast<uint32_t>(copies.size()));
 		m_upload_batch_copies.insert(m_upload_batch_copies.end(), copies.begin(), copies.end());
@@ -2247,30 +2329,7 @@ void BufferCache::RecordUpload(std::span<const vk::BufferCopy> copies, vk::Buffe
 		if (m_upload_batching) RecordUploadBatch();
 		auto& command = m_scheduler.Current();
 		command.EndRendering();
-		const auto native = command.Handle();
-		vk::BufferMemoryBarrier before {};
-		before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
-		                       vk::AccessFlagBits::eTransferRead |
-		                       vk::AccessFlagBits::eTransferWrite;
-		before.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
-		before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		before.buffer              = buffer.Handle();
-		auto barriers              = CopyBarriers(copies, false, before);
-		native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-		                       vk::PipelineStageFlagBits::eTransfer,
-		                       vk::DependencyFlagBits::eByRegion, 0, nullptr,
-		                       static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
-		native.copyBuffer(source, buffer.Handle(), static_cast<uint32_t>(copies.size()),
-		                  copies.data());
-		for (auto& after: barriers) {
-			after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-			after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-		}
-		native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-		                       vk::PipelineStageFlagBits::eAllCommands,
-		                       vk::DependencyFlagBits::eByRegion, 0, nullptr,
-		                       static_cast<uint32_t>(barriers.size()), barriers.data(), 0, nullptr);
+		RecordMirrorUpload(*m_guest_mirror, command.Handle(), source, copies);
 	}
 }
 
@@ -3198,9 +3257,7 @@ void BufferCache::RecordMirrorCopies(CommandBuffer& command) {
 		copies.push_back({m_storage->Offset(line), uint64_t {it->second.slot} * MirrorLineSize, MirrorLineSize});
 		it->second.tick = tick;
 	}
-	if (!copies.empty()) {
-		native.copyBuffer(m_storage->Handle(), m_mirror->Handle(), static_cast<uint32_t>(copies.size()), copies.data());
-	}
+	CopyMirror(*m_guest_mirror, native, m_mirror->Handle(), copies, MirrorCopy::Download);
 	m_mirror_dirty.clear();
 	vk::MemoryBarrier after {};
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -3281,8 +3338,7 @@ bool BufferCache::DownloadOnReadbackQueue(std::span<const vk::BufferCopy> copies
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
 	(void)command.begin(&begin_info);
-	command.copyBuffer(buffer.Handle(), staging.Handle(), static_cast<uint32_t>(copies.size()),
-	                   copies.data());
+	CopyMirror(*m_guest_mirror, command, staging.Handle(), copies, MirrorCopy::Download);
 	vk::BufferMemoryBarrier after {};
 	after.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask       = vk::AccessFlagBits::eHostRead;
@@ -3463,44 +3519,33 @@ bool BufferCache::WriteAroundGpuWrites(uint64_t vaddr, const void* data, uint64_
 	    !GuestRange {vaddr, size}.Valid() || !m_memory_tracker.IsRegionGpuModified(vaddr, size)) {
 		return false;
 	}
-	Buffer* buffer = Holds(vaddr, size) ? m_storage.get() : nullptr;
-	if (buffer == nullptr && IsRegionRegistered(vaddr, size)) {
+	const auto held = Holds(vaddr, size);
+	if (!held && IsRegionRegistered(vaddr, size)) {
 		return false;
 	}
-	if (buffer == nullptr && HasGpuDirtyBytes(vaddr, size)) {
+	if (!held && HasGpuDirtyBytes(vaddr, size)) {
 		return false;
 	}
 	if (write_backing && !Libs::LibKernel::Memory::TryWriteBacking(vaddr, data, size)) {
 		return false;
 	}
-	if (buffer == nullptr) {
+	if (!held) {
 		return true;
 	}
 	auto&      stream  = GetUtilityBuffer(MemoryUsage::Stream);
 	const auto offset  = StreamUpload(data, size, 4);
 	auto&      command = m_scheduler.Current();
 	command.EndRendering();
-	const auto native = command.Handle();
-	vk::BufferMemoryBarrier before {};
-	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	before.dstAccessMask       = vk::AccessFlagBits::eTransferWrite;
-	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.buffer              = buffer->Handle();
-	before.offset              = buffer->Offset(vaddr);
-	before.size                = size;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion,
-	                       0, nullptr, 1, &before, 0, nullptr);
-	const vk::BufferCopy copy {offset, buffer->Offset(vaddr), size};
-	native.copyBuffer(stream.Handle(), buffer->Handle(), 1, &copy);
+	std::array<vk::BufferCopy, 2> copies;
+	size_t count = 0;
+	for (uint64_t done = 0; done < size;) {
+		const auto bytes = m_guest_mirror->ContiguousSize(vaddr + done, size - done);
+		if (bytes == 0 || count == copies.size()) EXIT("BufferCache: invalid mirror write range\n");
+		copies[count++] = vk::BufferCopy {offset + done, m_guest_mirror->Offset(vaddr + done), bytes};
+		done += bytes;
+	}
+	RecordMirrorUpload(*m_guest_mirror, command.Handle(), stream.Handle(), std::span(copies).first(count));
 	NoteWrite(vaddr, size);
-	auto after          = before;
-	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::DependencyFlagBits::eByRegion, 0, nullptr, 1, &after, 0, nullptr);
 	m_gpu_write_epochs.NoteWrite(vaddr, size);
 	std::lock_guard readback_lock(m_readback_state_mutex);
 	if (m_inflight_readbacks.empty() || InFlightReadbackTick(vaddr, vaddr + size) == 0) {
@@ -4086,6 +4131,7 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::DropFreedRange(uint64_t vaddr, uint64_t size) {
 	if (size == 0 || UINT64_MAX - vaddr < size) return false;
+	ForgetRefaultedBlocks(vaddr, size);
 	ForgetCommandBuffers(vaddr, size);
 	if (!IsRegionRegistered(vaddr, size)) return false;
 	InvalidateMemory(vaddr, size);
@@ -4307,7 +4353,9 @@ void BufferCache::EvictOldBlocks() {
 			    m_guest_mirror->FilterAgeVictims(victims);
 			    if (victims.empty()) return 0;
 		    }
-		    EvictBlocks(victims);
+		    KeepRefaultedBlocks(victims);
+		    if (victims.empty()) return 0;
+		    EvictBlocks(victims, true);
 		    m_guest_mirror_evictions++;
 		    return victims.size();
 	    });
@@ -4323,7 +4371,7 @@ void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {
 	m_guest_mirror->WaitIdle();
 }
 
-void BufferCache::EvictBlocks(const GuestMirror::Runs& runs) {
+void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
 	KYTY_FRAME_STAGE(Evict);
 	if (runs.empty()) {
 		return;
@@ -4337,10 +4385,10 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs) {
 	m_scheduler.Wait(tick);
 	m_scheduler.WaitPriorityOperations(tick);
 	WaitReadbackQueueCopies();
-	ForgetBlocks(runs);
+	ForgetBlocks(runs, age_eviction);
 }
 
-void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs) {
+void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
 	if (runs.empty()) return;
 	for (const auto& [begin, end]: runs) {
 		{
@@ -4351,9 +4399,7 @@ void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs) {
 		if (m_record_released) {
 			m_released_ranges.Add(begin, end - begin);
 		}
-		const auto slot = (m_stale_ring_next.fetch_add(1, std::memory_order_relaxed) % StaleRingSize) * 2;
-		m_stale_ring[slot].store(begin, std::memory_order_relaxed);
-		m_stale_ring[slot + 1].store(end - begin, std::memory_order_relaxed);
+		ForgetRefaultedBlocks(begin, end - begin, age_eviction);
 		SetResident(begin, end, false);
 		NoteBlockRegions(begin, end, false);
 	}
@@ -4437,6 +4483,12 @@ void BufferCache::RecordUploadBatch() {
 		m_upload_batch_copies.clear();
 		return;
 	}
+	if (m_guest_mirror->Storage(0).bytes < m_guest_mirror->Size()) {
+		RecordMirrorUpload(*m_guest_mirror, native, m_staging_buffer.Handle(), m_upload_batch_copies);
+		m_upload_batch_counts.clear();
+		m_upload_batch_copies.clear();
+		return;
+	}
 	vk::MemoryBarrier before {};
 	before.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite |
 	                       vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eTransferWrite;
@@ -4444,8 +4496,7 @@ void BufferCache::RecordUploadBatch() {
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                       vk::PipelineStageFlagBits::eTransfer, vk::DependencyFlagBits::eByRegion, 1,
 	                       &before, 0, nullptr, 0, nullptr);
-	native.copyBuffer(m_staging_buffer.Handle(), m_storage->Handle(), static_cast<uint32_t>(m_upload_batch_copies.size()),
-	                  m_upload_batch_copies.data());
+	CopyMirror(*m_guest_mirror, native, m_staging_buffer.Handle(), m_upload_batch_copies, MirrorCopy::Upload);
 	vk::MemoryBarrier after {};
 	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
 	after.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
@@ -4481,7 +4532,6 @@ bool BufferCache::ScatterUploadBatch(const CommandRecorder& native) {
 	constexpr uint64_t ScatterJobBytes = 4 * 1024;
 	constexpr uint32_t MaxJobs         = 65535;
 	const auto         staging         = m_staging_buffer.BufferDeviceAddress();
-	const auto         destination     = m_storage->BufferDeviceAddress();
 	uint64_t           job_count       = 0;
 	if (staging == 0) {
 		return false;
@@ -4490,6 +4540,7 @@ bool BufferCache::ScatterUploadBatch(const CommandRecorder& native) {
 		if (((copy.srcOffset | copy.dstOffset | copy.size) & 3u) != 0) {
 			return false;
 		}
+		if (copy.size > m_guest_mirror->Storage(copy.dstOffset).bytes) return false;
 		job_count += (copy.size + ScatterJobBytes - 1) / ScatterJobBytes;
 	}
 	if (job_count == 0 || job_count > MaxJobs) {
@@ -4502,8 +4553,9 @@ bool BufferCache::ScatterUploadBatch(const CommandRecorder& native) {
 	}
 	uint8_t* job = mapped;
 	for (const auto& copy: m_upload_batch_copies) {
+		const auto destination = m_guest_mirror->Storage(copy.dstOffset).address;
 		for (uint64_t done = 0; done < copy.size; done += ScatterJobBytes) {
-			const Job value {staging + copy.srcOffset + done, destination + copy.dstOffset + done,
+			const Job value {staging + copy.srcOffset + done, destination + done,
 			                 static_cast<uint32_t>(std::min(ScatterJobBytes, copy.size - done)), 0, 0};
 			std::memcpy(job, &value, sizeof(value));
 			job += sizeof(value);
