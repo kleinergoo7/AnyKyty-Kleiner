@@ -47,15 +47,17 @@ public:
 	};
 
 	struct Stats {
-		uint64_t imports  = 0;
-		uint64_t bytes    = 0;
-		uint64_t refused  = 0;
-		uint64_t retired  = 0;
-		uint64_t retiring = 0;
-		uint64_t waits    = 0;
-		uint64_t ordered  = 0;
-		uint64_t pending  = 0;
-		uint64_t holes    = 0;
+		uint64_t imports      = 0;
+		uint64_t bytes        = 0;
+		uint64_t refused      = 0;
+		uint64_t retired      = 0;
+		uint64_t retiring     = 0;
+		uint64_t waits        = 0;
+		uint64_t ordered      = 0;
+		uint64_t pending      = 0;
+		uint64_t holes        = 0;
+		uint64_t staged       = 0;
+		uint64_t staged_bytes = 0;
 	};
 
 	struct TeardownStats {
@@ -166,15 +168,17 @@ private:
 
 	struct Imported {
 		MemoryTelemetry::Allocation charge;
-		ImportAudit*     audit   = nullptr;
-		vk::Buffer       buffer  = nullptr;
-		vk::DeviceMemory memory  = nullptr;
-		uint64_t         address = 0;
-		uint64_t         guest   = 0;
-		uint64_t         bytes   = 0;
-		uint8_t*         host    = nullptr;
-		void*            alias   = nullptr;
+		ImportAudit*     audit       = nullptr;
+		vk::Buffer       buffer      = nullptr;
+		vk::DeviceMemory memory      = nullptr;
+		uint64_t         address     = 0;
+		uint64_t         guest       = 0;
+		uint64_t         bytes       = 0;
+		uint8_t*         host        = nullptr;
+		void*            alias       = nullptr;
 		Backing          backing {};
+		std::shared_ptr<Buffer> staged;
+		uint64_t         staged_tick = 0;
 	};
 
 	void               ImportRun(uint8_t* host, uint64_t guest, uint64_t bytes, std::vector<Imported>& made,
@@ -192,6 +196,10 @@ private:
 	void               DropHolesLocked(uint64_t begin, uint64_t end);
 	void               HolesIn(uint64_t vaddr, uint64_t size, std::vector<std::pair<uint64_t, uint64_t>>& holes) const;
 	[[nodiscard]] bool ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit);
+	[[nodiscard]] bool ImportPieceDirect(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import,
+	                                      ImportAudit* audit);
+	[[nodiscard]] bool ImportStaged(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import,
+	                                ImportAudit* audit);
 	void               Destroy(Imported& import);
 	void               WriteEntries(const Imported& import, bool present);
 	[[nodiscard]] Buffer& Chunk(uint64_t index);
@@ -212,6 +220,7 @@ private:
 #endif
 	std::unique_ptr<Buffer>              m_root;
 	bool                                 m_host_pointer_import = false;
+	bool                                 m_staging_fallback = false;
 	bool                                 m_enabled    = false;
 	std::vector<std::unique_ptr<Buffer>> m_chunks;
 	std::map<uint64_t, Imported>         m_imports;
@@ -229,6 +238,7 @@ private:
 	std::map<uint64_t, Hole> m_holes;
 	std::atomic<bool>     m_arrived {false};
 	std::atomic<bool>     m_closed {false};
+	std::atomic<bool>     m_suppress_refusal {false};
 	uint64_t              m_refused       = 0;
 	HoleChecks            m_hole_checks;
 	uint64_t              m_holes_version = 0;
@@ -246,6 +256,9 @@ private:
 	ImportAudit   m_fallback_import_audit;
 	ImportAudit   m_populated_import_audit;
 	ImportAudit   m_unchecked_import_audit;
+	ImportAudit   m_staging_import_audit;
+	std::atomic<uint64_t>  m_staged_live {0};
+	std::atomic<uint64_t>  m_staged_bytes {0};
 	std::atomic<int64_t>   m_next_import_audit_ms {};
 };
 
