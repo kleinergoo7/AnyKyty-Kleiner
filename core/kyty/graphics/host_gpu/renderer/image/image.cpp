@@ -306,7 +306,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		                ? static_cast<bool>(barrier.srcAccessMask & vk::AccessFlagBits2::eShaderRead)
 		                : barrier.srcAccessMask == vk::AccessFlagBits2::eShaderRead);
 	    })) {
-		LayoutChanged(true);
+		LayoutChanged(true, true);
 	} else if (state.layout != destination_layout || state.access_mask != destination_access ||
 	           std::ranges::any_of(barriers, [](const vk::ImageMemoryBarrier2& barrier) {
 		           return barrier.oldLayout != barrier.newLayout ||
