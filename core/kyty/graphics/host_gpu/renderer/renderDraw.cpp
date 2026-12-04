@@ -2348,17 +2348,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		const auto max_group_x = mesh_as_compute
 		    ? m_context.GetGraphics().physical_device_properties.limits.maxComputeWorkGroupCount[0]
 		    : limits.maxMeshWorkGroupCount[0];
-		if (mesh_as_compute) {
-			// Dispatch is (mesh_groups, 1, 1), so only the X workgroup-count limit
-			// applies; maxComputeWorkGroupCount[1] is the unrelated Y limit.
-			if (mesh_groups > max_group_x) {
-				EXIT("mesh draw exceeds host compute workgroup limit: %u (max %u)\n",
-				     mesh_groups, max_group_x);
-			}
-		} else if (mesh_groups > max_group_x || mesh_groups > limits.maxMeshWorkGroupTotalCount) {
+		if (!mesh_as_compute && (mesh_groups > max_group_x ||
+		                         mesh_groups > limits.maxMeshWorkGroupTotalCount)) {
 			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
 			     draw.instance_count);
 		}
+		// The compute fallback dispatches (groups, instances, 1) and checks the X/Y
+		// and total workgroup bounds in its own path, logging a skipped draw
+		// instead of aborting emulation.
 	}
 
 	const bool mesh_exports_layer =
@@ -2732,40 +2729,57 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		using namespace Libs::Graphics::MeshFallback;
 		static std::atomic_bool warned_once {false};
 		const auto& mesh_outputs = state.vertex_info[0].stage.module->info.info.outputs;
-		// Layer/clip/cull are not consumed by the readback VS yet, but dropping the
-		// entire draw removes essential geometry. Render position/parameters and log
-		// the approximation once instead.
-		const bool has_unconsumed_outputs = std::ranges::any_of(mesh_outputs, [](const auto& output) {
-			return output.kind == ShaderRecompiler::IR::StageOutputKind::ClipDistance ||
-			       output.kind == ShaderRecompiler::IR::StageOutputKind::CullDistance ||
-			       output.kind == ShaderRecompiler::IR::StageOutputKind::Layer;
-		});
-		static std::atomic_bool warned_unconsumed {false};
-		if (has_unconsumed_outputs && !warned_unconsumed.exchange(true, std::memory_order_relaxed)) {
-			Log::WriteToConsoleAndLog(
-			    "mesh-as-compute: layer/clip/cull outputs ignored by readback; geometry kept\n");
-		}
 		uint32_t position_and_params = 0;
+		uint32_t clip_distances      = 0;
+		uint32_t cull_distances      = 0;
 		for (const auto& output: mesh_outputs) {
 			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Position ||
 			    output.kind == ShaderRecompiler::IR::StageOutputKind::Parameter) {
 				position_and_params++;
+			} else if (output.kind == ShaderRecompiler::IR::StageOutputKind::ClipDistance) {
+				clip_distances = std::max(clip_distances, output.index + 1u);
+			} else if (output.kind == ShaderRecompiler::IR::StageOutputKind::CullDistance) {
+				cull_distances = std::max(cull_distances, output.index + 1u);
 			}
 		}
-		const auto layout = MakeLayout(position_and_params, mesh.max_vertices,
-		                               mesh.max_primitives, mesh.output_primitive_size);
-		const bool ready = !mesh_task && draw.instance_count == 1u &&
+		const auto layout = MakeLayout(position_and_params, mesh.max_vertices, mesh.max_primitives,
+		                               mesh.output_primitive_size, clip_distances, cull_distances);
+		const auto compute_limits = m_context.GetGraphics().physical_device_properties.limits;
+		const uint64_t record_total = uint64_t {mesh_groups} * draw.instance_count;
+		const bool dispatch_fits = draw.instance_count != 0u &&
+		    mesh_groups <= compute_limits.maxComputeWorkGroupCount[0] &&
+		    draw.instance_count <= compute_limits.maxComputeWorkGroupCount[1] &&
+		    record_total <= uint64_t {compute_limits.maxComputeWorkGroupCount[0]} *
+		                        compute_limits.maxComputeWorkGroupCount[1] *
+		                        compute_limits.maxComputeWorkGroupCount[2] &&
+		    record_total <= std::numeric_limits<uint32_t>::max();
+		const bool ready = !mesh_task && dispatch_fits &&
 		                   pipeline.mesh_compute_pipeline != nullptr && pipeline.pipeline != nullptr &&
 		                   mesh_groups != 0u && layout.block_words != 0u;
 		if (!ready) {
 			if (!warned_once.exchange(true, std::memory_order_relaxed)) {
-				Log::WriteToConsoleAndLog(
-				    "mesh-as-compute: draw skipped (unsupported outputs, task/instancing, or no "
-				    "readback pipeline).\n");
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "mesh-as-compute: draw skipped (task/indirect={} groups={} instances={} "
+				    "dispatch_fits={} pipeline={}). Task payload emulation is not available in the "
+				    "compute fallback.\n",
+				    mesh_task, mesh_groups, draw.instance_count, dispatch_fits,
+				    pipeline.mesh_compute_pipeline != nullptr));
 			}
 		} else {
 			pipeline.last_use = PipelineCache::UseClock();
-			const uint64_t bytes = uint64_t {mesh_groups} * layout.block_words * sizeof(uint32_t);
+			static std::atomic_bool warned_clamp {false};
+			const bool capacity_risk = mesh.primitives_per_group > layout.max_primitives ||
+			                           mesh.vertices_per_group > layout.max_vertices;
+			if (!warned_clamp.exchange(true, std::memory_order_relaxed) && capacity_risk) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "mesh-as-compute: group capacity exceeds record capacity "
+				    "(prims {}/{}, verts {}/{}); writer clamps and flags WClamped\n",
+				    mesh.primitives_per_group, layout.max_primitives,
+				    mesh.vertices_per_group, layout.max_vertices));
+			}
+			const uint32_t record_count = static_cast<uint32_t>(record_total);
+			const uint64_t bytes = uint64_t {ControlWords} * sizeof(uint32_t) +
+			                       record_total * layout.block_words * sizeof(uint32_t);
 			uint64_t mesh_layout_hash = 0;
 			if (GpuBreadcrumbs::Enabled()) {
 				const uint32_t layout_words[] {layout.vertex_words, layout.max_vertices,
@@ -2779,14 +2793,21 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			if (mapped == nullptr) {
 				Log::WriteToConsoleAndLog("mesh-as-compute: record buffer allocation failed\n");
 			} else {
+				std::array<uint32_t, ControlWords> control {};
+				control[CGroupCount]    = mesh_groups;
+				control[CInstanceCount] = draw.instance_count;
+				control[CMaxLayers]     = std::max<uint32_t>(render_layers, 1u);
+				control[CMaxViewports]  = std::max<uint32_t>(1u, compute_limits.maxViewports);
+				std::memcpy(mapped, control.data(), control.size() * sizeof(uint32_t));
 				stream.Commit();
-				const auto address = stream.BufferDeviceAddress() + offset;
+				const auto address = stream.BufferDeviceAddress() + offset +
+				                     ControlWords * sizeof(uint32_t);
 				std::array<uint32_t, 2> record {static_cast<uint32_t>(address),
 				                                static_cast<uint32_t>(address >> 32u)};
 				std::array<uint32_t, PushData::MeshDrawDwordCount> mesh_data {
 				    draw.index_count, static_cast<uint32_t>(emit.vertex_offset),
 				    index_source.guest_element_size, static_cast<uint32_t>(mesh_indices),
-				    static_cast<uint32_t>(mesh_indices >> 32u), 0u};
+				    static_cast<uint32_t>(mesh_indices >> 32u), emit.first_instance};
 				buffer.EndRendering();
 				CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline, stages);
 				vk_buffer.pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
@@ -2797,7 +2818,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute,
 				                       pipeline.mesh_compute_pipeline);
 				m_context.NoteFirstGuestCommand(false);
-				vk_buffer.dispatch(mesh_groups, 1u, 1u);
+				vk_buffer.dispatch(mesh_groups, draw.instance_count, 1u);
 				if (GpuBreadcrumbs::Enabled()) {
 					GpuBreadcrumbs::Entry entry {};
 					entry.kind        = GpuBreadcrumbs::Kind::Dispatch;
@@ -2811,25 +2832,63 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 					entry.shader[0]   = state.vertex_info[0].stage.module->info.shader_hash;
 					entry.shader[1]   = mesh_layout_hash;
 					entry.dim[0]      = mesh_groups;
-					entry.dim[1]      = 1u;
+					entry.dim[1]      = draw.instance_count;
 					entry.dim[2]      = 1u;
-					entry.instances   = draw.instance_count;
+					entry.instances   = record_count;
 					entry.vertices    = layout.max_vertices;
 					entry.indices     = draw.indexed ? draw.index_count : 0u;
 					entry.record_bytes = bytes;
 					GpuBreadcrumbs::Record(entry);
 				}
+				// The compute pass writes both the record blocks (read by the vertex
+				// shader) and the per-record indirect args (read by the draw engine).
 				vk::MemoryBarrier barrier {};
 				barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
-				barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead;
+				barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead |
+				                        vk::AccessFlagBits::eIndirectCommandRead;
 				vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
-				                          vk::PipelineStageFlagBits::eVertexShader,
+				                          vk::PipelineStageFlagBits::eVertexShader |
+				                              vk::PipelineStageFlagBits::eDrawIndirect,
 				                          vk::DependencyFlags {}, 1, &barrier, 0, nullptr, 0, nullptr);
 				buffer.BeginRendering(rendering);
 				vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 				vk_buffer.pushConstants(pipeline.pipeline_layout, vk::ShaderStageFlagBits::eVertex,
 				                        RecordPushOffset, RecordPushSize, record.data());
-				vk_buffer.draw(layout.max_primitives * layout.corners, mesh_groups, 0u, 0u);
+				// The compute shader wrote one 16-byte indirect command per record
+				// (group x instance) into the spare header words of that record block.
+				// firstInstance is the linear record index, so gl_InstanceIndex selects
+				// the right block for every instance; the guest instance index comes
+				// independently from workgroup.y and the pushed firstInstance.
+				const auto args_offset = offset + ControlWords * sizeof(uint32_t) +
+				                         DrawArgsOffset(layout.block_words, 0);
+				const auto args_stride = DrawArgsStride(layout.block_words);
+				const bool indirect_args_ok =
+				    args_stride >= sizeof(vk::DrawIndirectCommand) &&
+				    args_stride <= std::numeric_limits<uint32_t>::max() &&
+				    (args_offset % 4u) == 0 && (args_stride % 4u) == 0;
+				if (indirect_args_ok) {
+					const auto per_call = std::max<uint32_t>(
+					    1u, compute_limits.maxDrawIndirectCount);
+					for (uint32_t base = 0; base < record_count; base += per_call) {
+						const auto count = std::min(per_call, record_count - base);
+						vk_buffer.drawIndirect(stream.Handle(), args_offset + base * args_stride,
+						                       count, static_cast<uint32_t>(args_stride));
+					}
+				} else {
+					// Defensive fallback only: if the computed args layout is unusable,
+					// keep geometry rendering with capacity draws. The readback VS still
+					// discards every vertex outside the writer's actual count/cull flags.
+					static std::atomic_bool warned_fallback {false};
+					if (!warned_fallback.exchange(true, std::memory_order_relaxed)) {
+						Log::WriteToConsoleAndLog(fmt::format(
+						    "mesh-as-compute: indirect args layout unusable "
+						    "(offset={} stride={}); using capacity draw fallback\n",
+						    args_offset, args_stride));
+					}
+					for (uint32_t record_index = 0; record_index < record_count; record_index++) {
+						vk_buffer.draw(layout.max_primitives * layout.corners, 1u, 0u, record_index);
+					}
+				}
 				if (GpuBreadcrumbs::Enabled()) {
 					GpuBreadcrumbs::Entry entry {};
 					entry.kind         = GpuBreadcrumbs::Kind::Draw;
@@ -2839,12 +2898,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 					entry.flags        = GpuBreadcrumbs::Flag::Mesh |
 					                     GpuBreadcrumbs::Flag::MeshAsCompute |
 					                     GpuBreadcrumbs::Flag::Readback;
+					if (indirect_args_ok) {
+						entry.flags |= GpuBreadcrumbs::Flag::Indirect;
+					}
 					entry.shader[0]    = state.vertex_info[0].stage.module->info.shader_hash;
 					entry.shader[1]    = mesh_layout_hash;
+					// dim/vertices are capacity; the indirect args carry actual counts.
 					entry.dim[0]       = layout.max_primitives * layout.corners;
-					entry.dim[1]       = mesh_groups;
+					entry.dim[1]       = record_count;
 					entry.dim[2]       = 1u;
-					entry.instances    = mesh_groups;
+					entry.instances    = record_count;
 					entry.vertices     = layout.max_primitives * layout.corners;
 					entry.record_bytes = bytes;
 					GpuBreadcrumbs::Record(entry);
@@ -2853,10 +2916,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				static std::atomic_bool logged_readback {false};
 				if (!logged_readback.exchange(true, std::memory_order_relaxed)) {
 					Log::WriteToConsoleAndLog(fmt::format(
-					    "mesh-as-compute: first readback draw groups={} max_primitives={} corners={} "
-					    "vertices={} bytes={}\n",
-					    mesh_groups, layout.max_primitives, layout.corners,
-					    layout.max_primitives * layout.corners, bytes));
+					    "mesh-as-compute: first indirect readback groups={} instances={} records={} "
+					    "max_primitives={} corners={} capacity_vertices={} bytes={} args_stride={}\n",
+					    mesh_groups, draw.instance_count, record_count, layout.max_primitives,
+					    layout.corners, layout.max_primitives * layout.corners, bytes, args_stride));
 				}
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 			}
