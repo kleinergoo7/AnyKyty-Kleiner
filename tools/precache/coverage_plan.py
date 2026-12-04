@@ -78,12 +78,16 @@ def verify(plan, source_path=None):
     if plan.get("next_batch") != expected_next:
         errors.append(f"next_batch {plan.get('next_batch')!r} is not {expected_next!r}")
     done = plan.get("done", [])
+    hashes = plan.get("done_hashes", {})
     if not isinstance(done, list):
         errors.append("done must be a list")
     else:
+        by_id = {batch.get("id"): batch.get("sha256") for batch in batches}
         for ident in done:
             if ident not in ids:
                 errors.append(f"done contains unknown batch {ident!r}")
+            elif ident in hashes and hashes[ident] != by_id.get(ident):
+                errors.append(f"done batch {ident!r} hash does not match the plan")
     return errors
 
 
@@ -94,11 +98,17 @@ def next_pending(plan):
 def advance(plan, state_path, ident):
     if ident not in {batch.get("id") for batch in plan["batches"]}:
         raise ValueError(f"unknown batch {ident!r}")
-    state = {"done": []}
+    state = {"done": [], "done_hashes": {}}
     if state_path.is_file():
         state = json.loads(state_path.read_text(encoding="utf-8"))
+    batches = {batch.get("id"): batch for batch in plan["batches"]}
     done = sorted(set(state.get("done", [])) | {ident})
+    done_hashes = dict(state.get("done_hashes", {}))
+    for batch_id in done:
+        if batch_id in batches and batches[batch_id].get("sha256"):
+            done_hashes[batch_id] = batches[batch_id]["sha256"]
     state["done"] = done
+    state["done_hashes"] = {key: done_hashes[key] for key in sorted(done_hashes) if key in done}
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
     return state

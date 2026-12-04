@@ -81,10 +81,20 @@ def make_plan(source_path, source, report, batch_size, state_path=None):
     modules = source["modules"]
     missing = report["missing"]["pipeline_lines"]
     done = set()
+    done_hashes = {}
     if state_path is not None and state_path.is_file():
         state = json.loads(state_path.read_text(encoding="utf-8"))
-        done = set(state.get("done", []))
+        for entry in state.get("done", []):
+            if isinstance(entry, dict):
+                done.add(entry["id"])
+                if entry.get("sha256"):
+                    done_hashes[entry["id"]] = entry["sha256"]
+            else:
+                done.add(entry)
+        done_hashes.update(state.get("done_hashes", {}))
     batches = []
+    effective_done = set()
+    effective_hashes = {}
     for index in range(0, len(missing), batch_size):
         lines = missing[index:index + batch_size]
         referenced = set()
@@ -94,12 +104,20 @@ def make_plan(source_path, source, report, batch_size, state_path=None):
                 if value in modules:
                     referenced.add(value)
         batch_id = f"{len(batches) + 1:04d}"
+        digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+        # A done id is only trusted if the recorded digest still matches this batch;
+        # otherwise changed manifests would silently skip different work.
+        recorded = done_hashes.get(batch_id)
+        is_done = batch_id in done and (recorded is None or recorded == digest)
+        if is_done:
+            effective_done.add(batch_id)
+            effective_hashes[batch_id] = digest
         batches.append({
             "id": batch_id,
-            "status": "done" if batch_id in done else "pending",
+            "status": "done" if is_done else "pending",
             "pipelines": lines,
             "modules": sorted(referenced),
-            "sha256": hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest(),
+            "sha256": digest,
         })
     return {
         "format": "kyty-coverage-plan 1",
@@ -108,7 +126,8 @@ def make_plan(source_path, source, report, batch_size, state_path=None):
         "missing": {"modules": report["missing"]["modules"],
                     "pipelines": report["missing"]["pipelines"]},
         "batches": batches,
-        "done": sorted(done),
+        "done": sorted(effective_done),
+        "done_hashes": {key: effective_hashes[key] for key in sorted(effective_hashes)},
         "next_batch": next((batch["id"] for batch in batches if batch["status"] == "pending"), None),
     }
 

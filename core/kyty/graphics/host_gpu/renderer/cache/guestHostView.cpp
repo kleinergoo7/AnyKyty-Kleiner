@@ -1134,6 +1134,7 @@ void GuestHostView::Publish() {
 	if (!m_arrived.load(std::memory_order_acquire) || m_closed.load(std::memory_order_acquire)) return;
 	std::vector<Imported> taken;
 	std::vector<Imported> late;
+	std::vector<Imported> duplicates;
 	{
 		std::lock_guard lock(m_mutex);
 		for (auto& import: m_arrivals) {
@@ -1150,16 +1151,22 @@ void GuestHostView::Publish() {
 			if (held) {
 				late.push_back(import);
 			} else {
+				bool inserted = false;
 				{
 					std::lock_guard imports_lock(m_imports_mutex);
-					m_imports.emplace(import.guest, import);
+					inserted = m_imports.emplace(import.guest, import).second;
 				}
-				taken.push_back(import);
+				if (inserted) {
+					taken.push_back(import);
+				} else {
+					duplicates.push_back(import);
+				}
 			}
 		}
 		m_arrivals.clear();
 		m_arrived.store(false, std::memory_order_release);
 	}
+	for (auto& duplicate: duplicates) Retire(duplicate, m_scheduler.CurrentTick());
 	const auto late_tick = m_scheduler.CurrentTick();
 	for (auto& import: late) {
 		Refuse(import.guest, import.bytes, "an import of an earlier mapping still holds its range");
@@ -1272,11 +1279,15 @@ void GuestHostView::Forget(uint64_t vaddr, uint64_t size) {
 			ImportRun(host + (end - guest), end, guest + bytes - end, kept, backing);
 		}
 	}
+	std::vector<Imported> duplicates;
 	{
 		std::lock_guard lock(m_mutex);
 		std::lock_guard imports_lock(m_imports_mutex);
-		for (const auto& import: kept) m_imports.emplace(import.guest, import);
+		for (const auto& import: kept) {
+			if (!m_imports.emplace(import.guest, import).second) duplicates.push_back(import);
+		}
 	}
+	for (auto& duplicate: duplicates) Retire(duplicate, m_scheduler.CurrentTick());
 	for (const auto& import: kept) {
 		WriteEntries(import, true);
 		m_stats.bytes += import.bytes;
