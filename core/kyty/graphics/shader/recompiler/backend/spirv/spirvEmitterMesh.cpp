@@ -32,7 +32,8 @@ uint32_t MeshLoad(EmitterState& state, uint32_t variable, spv::StorageClass stor
 
 uint32_t MeshOutputType(EmitterState& state, IR::StageOutputKind kind) {
 	switch (kind) {
-		case IR::StageOutputKind::Layer: return TypeU32(state);
+		case IR::StageOutputKind::Layer:
+		case IR::StageOutputKind::ViewportIndex: return TypeU32(state);
 		case IR::StageOutputKind::ClipDistance:
 		case IR::StageOutputKind::CullDistance: return TypeF32(state);
 		case IR::StageOutputKind::Position:
@@ -46,13 +47,37 @@ uint32_t MeshPrimitiveType(EmitterState& state) {
 	return size == 1u ? TypeU32(state) : TypeU32Vector(state, size);
 }
 
-uint32_t MeshPerPrimitiveType(EmitterState& state, bool has_layer) {
+constexpr uint32_t MeshViewportMember(bool has_layer) { return has_layer ? 2u : 1u; }
+
+uint32_t MeshPerPrimitiveType(EmitterState& state, bool has_layer, bool has_viewport) {
+	if (has_layer && has_viewport) {
+		return state.builder.DecoratedType(
+		    spv::OpTypeStruct,
+		    {{spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInCullPrimitiveEXT}},
+		     {spv::OpMemberDecorate, {0, spv::DecorationPerPrimitiveEXT}},
+		     {spv::OpMemberDecorate, {1, spv::DecorationBuiltIn, spv::BuiltInLayer}},
+		     {spv::OpMemberDecorate, {1, spv::DecorationPerPrimitiveEXT}},
+		     {spv::OpMemberDecorate, {2, spv::DecorationBuiltIn, spv::BuiltInViewportIndex}},
+		     {spv::OpMemberDecorate, {2, spv::DecorationPerPrimitiveEXT}},
+		     {spv::OpDecorate, {spv::DecorationBlock}}},
+		    TypeBool(state), TypeU32(state), TypeU32(state));
+	}
 	if (has_layer) {
 		return state.builder.DecoratedType(
 		    spv::OpTypeStruct,
 		    {{spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInCullPrimitiveEXT}},
 		     {spv::OpMemberDecorate, {0, spv::DecorationPerPrimitiveEXT}},
 		     {spv::OpMemberDecorate, {1, spv::DecorationBuiltIn, spv::BuiltInLayer}},
+		     {spv::OpMemberDecorate, {1, spv::DecorationPerPrimitiveEXT}},
+		     {spv::OpDecorate, {spv::DecorationBlock}}},
+		    TypeBool(state), TypeU32(state));
+	}
+	if (has_viewport) {
+		return state.builder.DecoratedType(
+		    spv::OpTypeStruct,
+		    {{spv::OpMemberDecorate, {0, spv::DecorationBuiltIn, spv::BuiltInCullPrimitiveEXT}},
+		     {spv::OpMemberDecorate, {0, spv::DecorationPerPrimitiveEXT}},
+		     {spv::OpMemberDecorate, {1, spv::DecorationBuiltIn, spv::BuiltInViewportIndex}},
 		     {spv::OpMemberDecorate, {1, spv::DecorationPerPrimitiveEXT}},
 		     {spv::OpDecorate, {spv::DecorationBlock}}},
 		    TypeBool(state), TypeU32(state));
@@ -80,27 +105,35 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 	const bool  has_layer = std::ranges::any_of(state.outputs, [](const OutputBinding& output) {
 		return output.kind == IR::StageOutputKind::Layer;
 	});
+	const bool has_viewport = std::ranges::any_of(state.outputs, [](const OutputBinding& output) {
+		return output.kind == IR::StageOutputKind::ViewportIndex;
+	});
+	if (has_viewport) {
+		// The guest writes the viewport from its exporting lane. Keep one value per
+		// guest vertex so both the native per-primitive path and the compute record
+		// writer can resolve the provoking vertex instead of using a single last
+		// writer. EmitLocalInvocationIndex maps host lanes to guest vertex indices,
+		// including the +32 half on a wave32 host.
+		state.viewport_index_variable =
+		    MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), mesh.max_vertices);
+		state.builder.AddName(state.viewport_index_variable, "mesh_viewport_index");
+	}
 	if (state.profile.mesh_as_compute) {
 		// Compute fallback: the guest mesh function still stores its per-invocation
 		// results in Private/Workgroup scratch. No mesh Output interface is defined
 		// because GLCompute cannot carry Position/PrimitiveIndices builtins.
 		for (auto& output: state.outputs) {
-			const auto type  = output.kind == IR::StageOutputKind::ViewportIndex
-			                       ? TypeU32(state)
-			                       : MeshOutputType(state, output.kind);
+			if (output.kind == IR::StageOutputKind::ViewportIndex) {
+				output.variable_id         = 0;
+				output.mesh_data_variable  = state.viewport_index_variable;
+				continue;
+			}
+			const auto type  = MeshOutputType(state, output.kind);
 			const bool layer = output.kind == IR::StageOutputKind::Layer;
 			output.variable_id = 0;
 			output.mesh_data_variable = MeshArray(
 			    state, layer ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, type,
 			    layer ? mesh.max_vertices : state.lane_count);
-			if (output.kind == IR::StageOutputKind::ViewportIndex) {
-				// The guest exports viewport through gl_ViewportIndex. A Private
-				// scalar keeps that payload alive until the record writer copies
-				// it into each primitive record.
-				state.viewport_index_variable = state.builder.DefineGlobalVariable(
-				    TypePointer(state, spv::StorageClassPrivate, type), spv::StorageClassPrivate);
-				output.mesh_data_variable = state.viewport_index_variable;
-			}
 		}
 		if (state.profile.mesh_lds_padding) {
 			const auto allocation_length = state.builder.SpecConstant(
@@ -119,12 +152,19 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 		    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
 		return;
 	}
-	const auto per_primitive = MeshPerPrimitiveType(state, has_layer);
+	const auto per_primitive = MeshPerPrimitiveType(state, has_layer, has_viewport);
 	state.builder.AddName(per_primitive, "gl_MeshPerPrimitiveEXT");
 	state.mesh_per_primitive =
 	    MeshArray(state, spv::StorageClassOutput, per_primitive, mesh.max_primitives);
 	state.builder.AddName(state.mesh_per_primitive, "gl_MeshPrimitivesEXT");
 	for (auto& output: state.outputs) {
+		if (output.kind == IR::StageOutputKind::ViewportIndex) {
+			// ViewportIndex is a per-primitive builtin member of gl_MeshPrimitivesEXT;
+			// no per-vertex Output array is legal for it in SPV_EXT_mesh_shader.
+			output.variable_id        = 0;
+			output.mesh_data_variable = state.viewport_index_variable;
+			continue;
+		}
 		const auto type  = MeshOutputType(state, output.kind);
 		const bool clip  = output.kind == IR::StageOutputKind::ClipDistance;
 		const bool cull  = output.kind == IR::StageOutputKind::CullDistance;
@@ -192,7 +232,8 @@ uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32
 		EXIT("mesh export has no output binding: kind=%u index=%u\n", static_cast<uint32_t>(kind),
 		     index);
 	}
-	const bool shared = kind == IR::StageOutputKind::Layer;
+	const bool shared = kind == IR::StageOutputKind::Layer ||
+	                    kind == IR::StageOutputKind::ViewportIndex;
 	return MeshElement(
 	    state, output->mesh_data_variable,
 	    shared ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, MeshOutputType(state, kind),
@@ -204,23 +245,32 @@ uint32_t MeshPrimitivePointer(EmitterState& state) {
 	                   ConstantU32(state, state.lane_half));
 }
 
-void EmitMeshLayerStore(EmitterState& state, uint32_t layer) {
+void EmitMeshPerVertexStore(EmitterState& state, uint32_t variable, uint32_t value) {
 	const auto index    = EmitLocalInvocationIndex(state);
 	const auto in_range = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), in_range, index,
 	                          ConstantU32(state, state.input_info.vertex->mesh.max_vertices));
 	EmitIfCondition(state, in_range, [&] {
-		const auto output = std::ranges::find_if(state.outputs, [](const OutputBinding& binding) {
-			return binding.kind == IR::StageOutputKind::Layer;
-		});
-		if (output == state.outputs.end()) {
-			EXIT("mesh export has no output binding: kind=%u index=0\n",
-			     static_cast<uint32_t>(IR::StageOutputKind::Layer));
-		}
-		const auto pointer = MeshElement(state, output->mesh_data_variable,
-		                                 spv::StorageClassWorkgroup, TypeU32(state), index);
-		state.builder.AddFunction(spv::OpStore, pointer, layer);
+		const auto pointer =
+		    MeshElement(state, variable, spv::StorageClassWorkgroup, TypeU32(state), index);
+		state.builder.AddFunction(spv::OpStore, pointer, value);
 	});
+}
+
+void EmitMeshLayerStore(EmitterState& state, uint32_t layer) {
+	const auto output = std::ranges::find_if(state.outputs, [](const OutputBinding& binding) {
+		return binding.kind == IR::StageOutputKind::Layer;
+	});
+	if (output == state.outputs.end()) {
+		EXIT("mesh export has no output binding: kind=%u index=0\n",
+		     static_cast<uint32_t>(IR::StageOutputKind::Layer));
+	}
+	EmitMeshPerVertexStore(state, output->mesh_data_variable, layer);
+}
+
+void EmitMeshViewportStore(EmitterState& state, uint32_t viewport) {
+	EXIT_IF(state.viewport_index_variable == 0);
+	EmitMeshPerVertexStore(state, state.viewport_index_variable, viewport);
 }
 
 void EmitMeshAllocate(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -545,8 +595,16 @@ void EmitMeshComputeRecords(EmitterState& state) {
 		           layer);
 		uint32_t viewport = ConstantU32(state, 0);
 		if (state.viewport_index_variable != 0) {
-			const auto value = state.builder.AllocateId();
-			state.builder.AddFunction(spv::OpLoad, u32, value, state.viewport_index_variable);
+			// The guest viewport is exported by the writing/provoking lane, not by the
+			// last host half. Resolve it from the same per-vertex Workgroup array the
+			// layer path uses, indexed by the primitive's provoking vertex. This relies
+			// on the guest lane index matching the emitted vertex index, which is the
+			// same mapping already assumed for Layer. If a future guest changes that
+			// mapping, both need a lane-to-vertex translation here.
+			const auto provoking = indices[mesh.provoking_vertex % layout.corners];
+			const auto bounded   = EmitUMin32(state, provoking, max_vertex);
+			const auto value =
+			    MeshLoad(state, state.viewport_index_variable, spv::StorageClassWorkgroup, u32, bounded);
 			const auto configured = EmitUMin32(state, active_viewports, max_viewports);
 			const auto viewport_limit =
 			    Binary(state, spv::OpISub, u32, configured, ConstantU32(state, 1u));
@@ -582,6 +640,9 @@ void EmitMeshEntryPoint(EmitterState& state) {
 		}
 	});
 	const auto& mesh = state.input_info.vertex->mesh;
+	const bool  has_layer = std::ranges::any_of(state.outputs, [](const OutputBinding& output) {
+		return output.kind == IR::StageOutputKind::Layer;
+	});
 	for (uint32_t half = 0; half < state.lane_count; half++) {
 		state.lane_half    = half;
 		const auto pointer = MeshElement(state, state.mesh_primitive_data, spv::StorageClassPrivate,
@@ -601,6 +662,9 @@ void EmitMeshEntryPoint(EmitterState& state) {
 				                TypeU32(state), index);
 				state.builder.AddFunction(spv::OpStore, layer_ptr, ConstantU32(state, 0));
 			});
+		}
+		if (state.viewport_index_variable != 0) {
+			EmitMeshPerVertexStore(state, state.viewport_index_variable, ConstantU32(state, 0));
 		}
 	}
 	state.lane_half = 0;
@@ -638,7 +702,8 @@ void EmitMeshEntryPoint(EmitterState& state) {
 		state.builder.AddFunction(spv::OpULessThan, TypeBool(state), is_vertex, index, vertices);
 		EmitIfCondition(state, is_vertex, [&] {
 			for (const auto& output: state.outputs) {
-				if (output.kind == IR::StageOutputKind::Layer) {
+				if (output.kind == IR::StageOutputKind::Layer ||
+				    output.kind == IR::StageOutputKind::ViewportIndex) {
 					continue;
 				}
 				const auto type  = MeshOutputType(state, output.kind);
@@ -737,6 +802,24 @@ void EmitMeshEntryPoint(EmitterState& state) {
 				decision = discarded;
 				state.builder.AddFunction(
 				    spv::OpStore, MeshPrimitiveMember(state, TypeU32(state), index, 1), selected);
+			}
+			if (state.viewport_index_variable != 0) {
+				// Same encoding as the compute fallback: take the provoking vertex's
+				// guest viewport and clamp it to the active viewport window. The host
+				// enables all viewport_slots when ViewportIndex is exported.
+				const auto raw = MeshLoad(state, state.viewport_index_variable,
+				                          spv::StorageClassWorkgroup, TypeU32(state),
+				                          vertex[mesh.provoking_vertex]);
+				const auto count =
+				    state.builder.SpecConstant(TypeU32(state), MeshViewportCountSpecId,
+				                               MeshViewportCountDefault);
+				const auto limit =
+				    EmitBinaryU32(state, spv::OpISub, count, ConstantU32(state, 1u));
+				const auto viewport = EmitUMin32(state, raw, limit);
+				state.builder.AddFunction(
+				    spv::OpStore,
+				    MeshPrimitiveMember(state, TypeU32(state), index, MeshViewportMember(has_layer)),
+				    viewport);
 			}
 			state.builder.AddFunction(
 			    spv::OpStore, MeshPrimitiveMember(state, TypeBool(state), index, 0), decision);
