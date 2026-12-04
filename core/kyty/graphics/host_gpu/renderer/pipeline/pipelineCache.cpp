@@ -2143,7 +2143,40 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			const bool generic = specialized && !m_queue_only && ShaderRecompiler::IR::GenericComputeVariants();
 			if (generic && (module == nullptr || !ComputePipelineReady(*module))) {
 				if (auto* served = ServeComputeVariant(cached, runtime, push_data_cursor, module)) {
-					return bind(*served);
+					auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+					if (t_execute_unlocked && !deferred.empty()) {
+						const bool has_flat =
+						    served->info.bindings.descriptor_counts[static_cast<size_t>(
+						        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
+						std::vector<std::pair<uint64_t, uint32_t>> cpu_reads;
+						size_t                                     kept = 0;
+						for (size_t i = 0; i < deferred.size(); ++i) {
+							const auto [address, slot] = deferred[i];
+							if (slot >= cached.resources.flattened_srt.size()) continue;
+							if (!has_flat || FlatWordsReadOnCpu(served->info, slot, 1u)) {
+								cpu_reads.emplace_back(address, slot);
+							} else {
+								deferred[kept++] = deferred[i];
+							}
+						}
+						deferred.resize(kept);
+						if (!cpu_reads.empty()) {
+							const auto key = entry->first;
+							UnlockPrograms();
+							for (const auto& [address, slot]: cpu_reads) {
+								uint32_t value = 0;
+								ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+								cached.resources.flattened_srt[slot] = value;
+							}
+							LockPrograms();
+							entry        = m_program_cache.find(key);
+							m_lookup_key = key;
+							served       = ServeComputeVariant(cached, runtime, push_data_cursor, module);
+						}
+					}
+					if (served != nullptr) {
+						return bind(*served);
+					}
 				}
 			}
 		}
