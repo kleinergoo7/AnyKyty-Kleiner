@@ -1262,7 +1262,6 @@ void RenderExecutor::CommitBoundSet(CommandBuffer& buffer, vk::PipelineBindPoint
 	}
 	auto&                                 buffer_cache = m_context.GetBufferCache();
 	const auto&                           limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
-	const auto                            stream = buffer_cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
 	std::vector<vk::DescriptorBufferInfo> local_buffers = set.buffer_infos;
 	for (uint32_t slot = 0; slot < 2u; ++slot) {
 		if (!stage_buffer_overrides[slot].empty() && set.stage_buffers_info_offset[slot] != UINT32_MAX) {

@@ -2756,17 +2756,18 @@ std::pair<Buffer*, uint64_t> BufferCache::UploadHeapData(
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::StreamUpload(const void* data, uint64_t size, uint64_t alignment) {
+	if (size == 0 || data == nullptr) return {&m_stream_buffer, 0};
 	// Off the GPU thread there is no command recording to split, so keep the original
-	// waiting copy (DeferHostOperation below is a render-thread facility).
-	if (!GuestGpu::IsGpuThread()) {
+	// waiting copy (DeferHostOperation below is a render-thread facility). The same
+	// applies inside a deferred callback, where DeferHostOperation would run inline and
+	// could destroy the temporary before the GPU finishes with it.
+	if (!GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) {
 		return {&m_stream_buffer, m_stream_buffer.Copy(data, size, alignment)};
 	}
 	// Do not wait for the stream ring here: Map() can submit the current tick, which
 	// would split per-draw state recorded before this upload. UploadMemory falls back
 	// to a dedicated buffer whose lifetime is extended until the tick is GPU-free.
-	constexpr auto usage = vk::BufferUsageFlagBits::eTransferSrc |
-	                       vk::BufferUsageFlagBits::eStorageBuffer |
-	                       vk::BufferUsageFlagBits::eShaderDeviceAddress;
+	constexpr auto usage = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
 	return UploadMemory(
 	    m_graphics, m_scheduler, m_stream_buffer, size, alignment, usage,
 	    [data, size](uint8_t* mapped, uint64_t) { std::memcpy(mapped, data, size); }, false);

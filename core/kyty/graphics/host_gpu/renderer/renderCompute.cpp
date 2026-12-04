@@ -1194,7 +1194,6 @@ void RenderExecutor::RecordIndirectDispatchArgs(CommandBuffer& buffer, uint64_t 
 	const auto [args_buffer, args_offset] =
 	    m_context.GetBufferCache().ObtainRange(args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	EXIT_IF((args_offset & 3u) != 0);
-	auto& stream    = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 	dispatch_buffer = args_buffer->Handle();
 	dispatch_offset = args_offset;
 	if (cpu_args) {
