@@ -775,8 +775,8 @@ void rosettaSubstitutions() {
     const auto intel = Codegen::MakeAmd64OnlyInstructionMatcher();
     const auto rosetta = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
     const auto match = [](const auto& matcher, const Bytes& bytes) { return matcher->Match(bytes.data(), bytes.size()); };
-    for (const auto& bytes : {Bytes{0x0F, 0xC7, 0xF8}, Bytes{0xF3, 0x0F, 0xC7, 0xF8}, Bytes{0x66, 0x0F, 0xAE, 0x30}, Bytes{0x0F, 0x01, 0xF9}, Bytes{0x0F, 0xAE, 0x37}})
-        require(!match(intel, bytes).has_value(), "RDSEED, RDPID, CLWB, RDTSCP or XSAVEOPT was converted for an Intel host");
+    for (const auto& bytes : {Bytes{0x0F, 0xC7, 0xF8}, Bytes{0xF3, 0x0F, 0xC7, 0xF8}, Bytes{0x0F, 0x01, 0xF9}, Bytes{0x0F, 0xAE, 0x37}})
+        require(!match(intel, bytes).has_value(), "RDSEED, RDPID, RDTSCP or XSAVEOPT was converted for an Intel host");
     const auto rdseed = match(rosetta, {0x48, 0x0F, 0xC7, 0xF9});
     require(rdseed && rdseed->Lowering == Amd64OnlyLowering::InPlace && rdseed->ReplacementBytes == Bytes{0x48, 0x0F, 0xC7, 0xF1} && rdseed->InstructionName == "RDSEED", "RDSEED was not rewritten to RDRAND");
     const auto rdseed16 = match(rosetta, {0x66, 0x41, 0x0F, 0xC7, 0xFA});
@@ -785,7 +785,8 @@ void rosettaSubstitutions() {
     const auto clwb = match(rosetta, {0x66, 0x0F, 0xAE, 0x74, 0x24, 0x08});
     require(clwb && clwb->Lowering == Amd64OnlyLowering::InPlace && clwb->ReplacementBytes == Bytes{0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00} && clwb->InstructionName == "CLWB", "CLWB was not replaced by a NOP");
     require(!match(rosetta, {0x66, 0x0F, 0xAE, 0xF1}).has_value(), "TPAUSE (the register form of 66 0F AE /6) was taken for CLWB");
-    require(!match(rosetta, {0x66, 0x0F, 0xAE, 0x38}).has_value(), "CLFLUSHOPT was taken for CLWB");
+    const auto clflushopt = match(rosetta, {0x66, 0x0F, 0xAE, 0x38});
+    require(clflushopt && clflushopt->InstructionName == "CLFLUSHOPT", "CLFLUSHOPT was taken for CLWB");
     const auto xsaveopt = match(rosetta, {0x0F, 0xAE, 0x37});
     require(xsaveopt && xsaveopt->Lowering == Amd64OnlyLowering::InPlace && xsaveopt->ReplacementBytes == Bytes{0x0F, 0xAE, 0x27} && xsaveopt->InstructionName == "XSAVEOPT", "XSAVEOPT was not rewritten to XSAVE");
     const auto xsaveopt64 = match(rosetta, {0x48, 0x0F, 0xAE, 0x74, 0x24, 0x40});
@@ -796,8 +797,10 @@ void rosettaSubstitutions() {
     require(xsaveoptRip && xsaveoptRip->ReplacementBytes == Bytes{0x0F, 0xAE, 0x25, 0x00, 0x01, 0x00, 0x00}, "RIP-relative XSAVEOPT was not rewritten to XSAVE with the same displacement");
     const auto xsaveoptFs = match(rosetta, {0x64, 0x0F, 0xAE, 0x34, 0x25, 0x40, 0x00, 0x00, 0x00});
     require(xsaveoptFs && xsaveoptFs->ReplacementBytes == Bytes{0x64, 0x0F, 0xAE, 0x24, 0x25, 0x40, 0x00, 0x00, 0x00}, "FS-relative XSAVEOPT was not rewritten to XSAVE");
-    for (const auto& other : {Bytes{0x0F, 0xAE, 0x27}, Bytes{0x0F, 0xAE, 0x2F}, Bytes{0x0F, 0xAE, 0x3F}, Bytes{0x0F, 0xAE, 0xF0}, Bytes{0xF3, 0x0F, 0xAE, 0xF0}, Bytes{0xF2, 0x0F, 0xAE, 0xF1}, Bytes{0xF3, 0x0F, 0xAE, 0x37}})
-        require(!match(rosetta, other).has_value(), "XSAVE, XRSTOR, CLFLUSH, MFENCE, UMONITOR, UMWAIT or a prefixed 0F AE /6 was taken for XSAVEOPT");
+    for (const auto& other : {Bytes{0x0F, 0xAE, 0x27}, Bytes{0x0F, 0xAE, 0x2F}, Bytes{0x0F, 0xAE, 0xF0}, Bytes{0xF3, 0x0F, 0xAE, 0xF0}, Bytes{0xF2, 0x0F, 0xAE, 0xF1}, Bytes{0xF3, 0x0F, 0xAE, 0x37}})
+        require(!match(rosetta, other).has_value(), "XSAVE, XRSTOR, MFENCE, UMONITOR, UMWAIT or a prefixed 0F AE /6 was taken for XSAVEOPT");
+    const auto clflush = match(rosetta, {0x0F, 0xAE, 0x3F});
+    require(clflush && clflush->InstructionName == std::string("CLFLUSH"), "CLFLUSH was taken for XSAVEOPT");
     const auto rdpid = match(rosetta, {0xF3, 0x41, 0x0F, 0xC7, 0xFB});
     require(rdpid && rdpid->Lowering == Amd64OnlyLowering::Trampoline && rdpid->Optional && rdpid->InstructionName == "RDPID", "RDPID was not lowered through an optional stub");
     require(rdpid->ReturnBranchOffset == 6 && Bytes(rdpid->StubBody.begin(), rdpid->StubBody.begin() + 7) == Bytes{0x41, 0xBB, 0, 0, 0, 0, 0xE9}, "RDPID r11 stub does not load 0 before returning");
@@ -1034,12 +1037,18 @@ void converterWideStoreWindows() {
     require(relaxed.Trampolines.size() == 1 && relaxed.Trampolines[0].Length == 10 && body(relaxed.Trampolines[0]) == expected && relaxed.Trampolines[0].Relocations.size() == 2 && relaxed.Trampolines[0].Relocations[1].SiteTarget == 10 + 0x10, "A call with an address-size prefix was not moved like a call");
 
     const Bytes add = {0x48, 0x83, 0xC1, 0x01};
-    for (const auto& follower : {Bytes{0xFF, 0xD0}, Bytes{0xE3, 0x10}, Bytes{0x66, 0x75, 0x10}, Bytes{0x66, 0x0F, 0xAE, 0x37}}) {
+    for (const auto& follower : {Bytes{0xFF, 0xD0}, Bytes{0xE3, 0x10}, Bytes{0x66, 0x75, 0x10}}) {
         const auto preceded = convert(withStore(add, follower));
         expected = add;
         expected.insert(expected.end(), halves.begin(), halves.end());
         require(!preceded.Trampolines.empty() && preceded.Trampolines[0].Offset == 0x200 && preceded.Trampolines[0].Length == 8 && body(preceded.Trampolines[0]) == expected, "A 256-bit store moved a following instruction that cannot leave its place instead of the one before it");
     }
+    const auto flushed = convert(withStore(add, {0x66, 0x0F, 0xAE, 0x37}));
+    expected = halves;
+    expected.insert(expected.end(), {0x0F, 0x1F, 0x40, 0x00});
+    require(flushed.Trampolines.size() == 1 && flushed.ReplacedCount == 1 && flushed.Trampolines[0].Offset == 0x204 &&
+            flushed.Trampolines[0].Length == 8 && body(flushed.Trampolines[0]) == expected,
+            "A 256-bit store did not move its following CLWB as a NOP");
 
     const Bytes fsRead = {0x66, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
     const Bytes gsRead = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
@@ -1369,7 +1378,70 @@ void converterRosetta() {
     const auto kept = converter->Convert(beforeReturn, {segmentHeader(text.size())});
     require(kept.KeptCount == 1 && kept.Trampolines.empty() && kept.ReplacedCount == 2, "RDPID without room for a jump was not kept");
     const auto intel = Codegen::MakeAmd64OnlyConverter()->Convert(file, {segmentHeader(text.size())});
-    require(intel.Reports.empty() && intel.Bytes == file, "The Intel target converted RDSEED, RDPID or CLWB");
+    auto clwbOnly = file;
+    std::copy(nop.begin(), nop.end(), clwbOnly.begin() + 0x20B);
+    require(intel.Reports.size() == 1 && intel.Reports[0].InstructionName == "CLWB" && intel.Bytes == clwbOnly, "The Intel target converted RDSEED or RDPID, or left CLWB");
+}
+
+void cacheFlushSubstitutions() {
+    using Codegen::Amd64OnlyLowering;
+    const auto match = [](const auto& matcher, const Bytes& bytes) { return matcher->Match(bytes.data(), bytes.size()); };
+    for (const auto target : {Codegen::Amd64OnlyTarget::Intel, Codegen::Amd64OnlyTarget::Rosetta, Codegen::Amd64OnlyTarget::Avx}) {
+        const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(target);
+        const auto expect = [&](const Bytes& bytes, const char* name, const Bytes& replacement) {
+            const auto found = match(matcher, bytes);
+            require(found && found->Lowering == Amd64OnlyLowering::InPlace && found->InstructionName == std::string(name) && found->ReplacementBytes == replacement, (std::string(name) + " was not replaced by a NOP of the same length").c_str());
+        };
+        expect({0x0F, 0xAE, 0x38}, "CLFLUSH", {0x0F, 0x1F, 0x00});
+        expect({0x0F, 0xAE, 0x7C, 0x24, 0x08}, "CLFLUSH", {0x0F, 0x1F, 0x44, 0x00, 0x00});
+        expect({0x66, 0x0F, 0xAE, 0x38}, "CLFLUSHOPT", {0x0F, 0x1F, 0x40, 0x00});
+        expect({0x66, 0x41, 0x0F, 0xAE, 0xBC, 0x24, 0x00, 0x01, 0x00, 0x00}, "CLFLUSHOPT", {0x0F, 0x1F, 0x80, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x00});
+        expect({0x66, 0x0F, 0xAE, 0x30}, "CLWB", {0x0F, 0x1F, 0x40, 0x00});
+        requireFailure([&] { (void)match(matcher, {0xF0, 0x0F, 0xAE, 0x3F}); }, "LOCK CLFLUSH was replaced by a NOP");
+        requireFailure([&] { (void)match(matcher, {0x66, 0xF0, 0x0F, 0xAE, 0x38}); }, "LOCK CLFLUSHOPT was replaced by a NOP");
+        requireFailure([&] { (void)match(matcher, {0xF0, 0x66, 0x0F, 0xAE, 0x30}); }, "LOCK CLWB was replaced by a NOP");
+        require(!match(matcher, {0x0F, 0xAE, 0xF8}).has_value(), "SFENCE (the register form of 0F AE /7) was taken for CLFLUSH");
+        require(!match(matcher, {0x66, 0x0F, 0xAE, 0xF8}).has_value(), "the register form of 66 0F AE /7 was taken for CLFLUSHOPT");
+        const auto xsaveopt = match(matcher, {0x0F, 0xAE, 0x37});
+        require(!xsaveopt || xsaveopt->InstructionName == std::string("XSAVEOPT"), "XSAVEOPT was taken for CLFLUSH");
+    }
+}
+
+void cacheFlushTrampolineNeighbours() {
+    const auto convert = [](Codegen::Amd64OnlyTarget target, const Bytes& text) {
+        Bytes file(0x200, 0xCC);
+        file.insert(file.end(), text.begin(), text.end());
+        return Codegen::MakeAmd64OnlyConverter(target)->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto intel = convert(Codegen::Amd64OnlyTarget::Intel,
+                               {0x0F, 0x01, 0xFD, 0x50, 0x0F, 0xAE, 0x38, 0xC3});
+    require(intel.Trampolines.size() == 1 && intel.ReplacedCount == 1, "A short RDPRU cannot move a cache flush after a trailing instruction");
+    const auto& shortSite = intel.Trampolines.front();
+    require(shortSite.ReturnBranchOffset >= 4 && shortSite.ReturnBranchOffset < shortSite.Body.size(),
+            "The RDPRU trampoline has an invalid return branch offset");
+    const auto shortReturn = shortSite.Body.begin() + static_cast<std::ptrdiff_t>(shortSite.ReturnBranchOffset);
+    require(shortSite.OriginalBytes == Bytes{0x0F, 0x01, 0xFD, 0x50, 0x0F, 0x1F, 0x00} &&
+            Bytes(shortReturn - 4, shortReturn) == Bytes{0x50, 0x0F, 0x1F, 0x00},
+            "The RDPRU trampoline did not move the PUSH and cache-flush NOP in order");
+
+    const auto avx = convert(Codegen::Amd64OnlyTarget::Avx,
+                             {0x66, 0x0F, 0xAE, 0x38, 0xF3, 0x0F, 0xBC, 0xC1, 0xC3, 0xEB, 0xFD});
+    require(avx.Trampolines.size() == 1 && avx.ReplacedCount == 1, "A short TZCNT cannot move the preceding cache flush");
+    const auto& window = avx.Trampolines.front();
+    require(window.Offset == 0x200 && window.Length == 8 && window.Body.size() >= 4 &&
+            Bytes(window.Body.begin(), window.Body.begin() + 4) == Bytes{0x0F, 0x1F, 0x40, 0x00},
+            "The TZCNT trampoline did not begin with the cache-flush NOP");
+
+    const auto rosetta = convert(Codegen::Amd64OnlyTarget::Rosetta,
+        {0xE8, 0, 0, 0, 0, 0xC5, 0xFC, 0x11, 0x07, 0xC3, 0xEB, 0xFD,
+         0x0F, 0xAE, 0x3D, 0, 0, 0, 0, 0x66, 0x0F, 0xAE, 0x35, 0, 0, 0, 0});
+    require(rosetta.Trampolines.size() == 2 && rosetta.ReplacedCount == 2, "Cache flushes cannot make room for a nearby branch island");
+    const auto& moved = rosetta.Trampolines.front();
+    const Bytes nops = {0x0F, 0x1F, 0x80, 0, 0, 0, 0, 0x0F, 0x1F, 0x80, 0, 0, 0, 0, 0x90};
+    require(moved.Offset == 0x20C && moved.Length == 7 && moved.Relocations.size() == 1 && moved.Body.size() >= nops.size() &&
+            moved.Relocations.front().SiteTarget == static_cast<std::int64_t>(nops.size()) &&
+            Bytes(moved.Body.begin(), moved.Body.begin() + static_cast<std::ptrdiff_t>(nops.size())) == nops,
+            "The branch island did not move whole NOPs and discard the cache flushes' RIP displacements");
 }
 
 void rosettaScalarCompares() {
@@ -2657,6 +2729,8 @@ int main() {
         rosettaSubstitutions();
         xsaveoptExecution();
         converterRosetta();
+        cacheFlushSubstitutions();
+        cacheFlushTrampolineNeighbours();
         converterAvxShortSites();
         rosettaScalarCompares();
         converterRosettaScalarCompare();
