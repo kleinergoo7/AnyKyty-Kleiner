@@ -431,10 +431,11 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 			return SpecializationFail("indirect formatted buffers require a supported indexed format");
 		for (uint32_t component = 0; formatted_read && component < 4u; component++) {
 			if ((read_components & (1u << component)) != 0u &&
-			    Format::ResolveFormattedSource(format, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
+			    Format::ResolveBufferFormattedSource(
+			        format, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
 			        Format::FormattedSourceKind::Invalid)
 				return SpecializationFail(fmt::format(
-				    "indirect formatted buffer descriptor has a reserved dst_sel: "
+				    "indirect formatted buffer descriptor has an invalid dst_sel: "
 				    "descriptor={:08x},{:08x},{:08x},{:08x} component={}",
 				    value.dwords[0], value.dwords[1], value.dwords[2], value.dwords[3], component));
 		}
@@ -3584,7 +3585,7 @@ static bool LiveFormattedBindable(const ResourcePlan& plan, uint32_t index, uint
 	const auto components = FormattedReadComponents(plan, index);
 	for (uint32_t component = 0; component < 4u; ++component) {
 		if ((components & (1u << component)) != 0u &&
-		    Format::ResolveFormattedSource(format, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
+		    Format::ResolveBufferFormattedSource(format, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
 		        Format::FormattedSourceKind::Invalid)
 			return false;
 	}
@@ -3716,7 +3717,8 @@ bool BindGenericGraphics(const ResourcePlan& plan, ResourceSnapshot& snapshot,
 				if (format.type != Format::ComponentType::Unknown) {
 					for (uint32_t component = 0; component < 4u; ++component) {
 						if ((components & (1u << component)) != 0u &&
-						    Format::ResolveFormattedSource(format, GetDstSel(buffer.descriptor_swizzle, component)).kind ==
+						    Format::ResolveBufferFormattedSource(
+						        format, GetDstSel(buffer.descriptor_swizzle, component)).kind ==
 						        Format::FormattedSourceKind::Invalid)
 							return RefuseGenericGraphics(fmt::format("formatted buffer {} component {}", i, component));
 					}
@@ -3763,7 +3765,7 @@ FormattedBufferDefect FindFormattedBufferDefect(const ResourcePlan* plan, const 
 	if (!resource.read) return FormattedBufferDefect::None;
 	for (uint32_t component = 0; component < 4u; ++component) {
 		if ((reads & (1u << component)) != 0u &&
-		    Format::ResolveFormattedSource(info, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
+		    Format::ResolveBufferFormattedSource(info, GetDstSel(descriptor.DstSelXYZW(), component)).kind ==
 		        Format::FormattedSourceKind::Invalid) {
 			return FormattedBufferDefect::ReservedDstSel;
 		}
@@ -3861,7 +3863,7 @@ std::optional<uint32_t> EmptyBufferReadBits(const ResourceSpecialization::Buffer
 		           ? Format::FormattedConstantBits(format, Format::FormattedSourceKind::One)
 		           : 0u;
 	}
-	const auto source = Format::ResolveFormattedSource(format, selector);
+	const auto source = Format::ResolveBufferFormattedSource(format, selector);
 	if (source.kind == Format::FormattedSourceKind::Invalid) return std::nullopt;
 	return Format::FormattedConstantBits(format, source.kind);
 }
@@ -3873,14 +3875,12 @@ bool SpecializedBuffersValid(const ResourceSpecialization& specialization, bool 
 		const bool runtime_format = (buffer.packed_stride & RuntimeBufferFormat) != 0u;
 		for (uint32_t component = 0; component < 4u; component++) {
 			const auto selector = GetDstSel(buffer.descriptor_swizzle, component);
-			// 2 and 3 are reserved DstSel encodings regardless of the format, so
-			// even a format resolved at run time can be rejected up front.
-			if (selector == 2u || selector == 3u) return true;
 			if (runtime_format) continue;
 			// Unformatted/raw buffers do not consume DstSel at all; only a known
-			// format can make a memory selector invalid.
+			// format can make a memory selector invalid. Reserved buffer selectors
+			// 2/3 are normalized to zero by ResolveBufferFormattedSource().
 			if (format.type == Format::ComponentType::Unknown) continue;
-			if (Format::ResolveFormattedSource(format, selector).kind ==
+			if (Format::ResolveBufferFormattedSource(format, selector).kind ==
 			    Format::FormattedSourceKind::Invalid) return true;
 		}
 		return false;
@@ -4698,7 +4698,7 @@ static bool ReadFallbackBufferFormat(const ResourcePlan& plan, const ResourceSna
 	if (format.type != Format::ComponentType::Unknown) {
 		for (uint32_t i = 0; i < 4; ++i) {
 			if ((components & (1u << i)) != 0 &&
-			    Format::ResolveFormattedSource(format, GetDstSel(descriptor.DstSelXYZW(), i)).kind ==
+			    Format::ResolveBufferFormattedSource(format, GetDstSel(descriptor.DstSelXYZW(), i)).kind ==
 			        Format::FormattedSourceKind::Invalid) return false;
 		}
 	}

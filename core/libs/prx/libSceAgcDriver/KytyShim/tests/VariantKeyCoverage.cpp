@@ -1632,8 +1632,8 @@ void TypedAccessesDoNotReadTheDescriptorFormat() {
 	      "descriptor format: a formatted access with an undecodable descriptor format is a defect");
 	Check(DefectOf(typed, undecodable) == IR::FormattedBufferDefect::None,
 	      "descriptor format: a typed access with an undecodable descriptor format is not a defect");
-	Check(DefectOf(formatted, reserved) == IR::FormattedBufferDefect::ReservedDstSel,
-	      "descriptor format: a formatted access with a reserved destination select is a defect");
+	Check(DefectOf(formatted, reserved) == IR::FormattedBufferDefect::None,
+	      "descriptor format: a formatted access with a reserved buffer destination select decodes as zero");
 	Check(DefectOf(typed, reserved) == IR::FormattedBufferDefect::None,
 	      "descriptor format: a typed access with a reserved destination select is not a defect");
 	Check(DefectOf(formatted, good) == IR::FormattedBufferDefect::None && DefectOf(typed, good) == IR::FormattedBufferDefect::None,

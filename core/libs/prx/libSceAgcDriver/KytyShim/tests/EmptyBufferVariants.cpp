@@ -363,7 +363,11 @@ void EmptyReads() {
 	Check(IR::EmptyBufferReadBits(integer, 3) == 1u, "reads: SEL_1 of an integer format reads one");
 	auto reserved               = bound;
 	reserved.descriptor_swizzle = 2u;
-	Check(!IR::EmptyBufferReadBits(reserved, 0).has_value(), "reads: a reserved selector has no value");
+	Check(IR::EmptyBufferReadBits(reserved, 0) == 0u,
+	      "reads: a reserved buffer selector reads zero");
+	reserved.descriptor_swizzle = 3u;
+	Check(IR::EmptyBufferReadBits(reserved, 0) == 0u,
+	      "reads: reserved buffer selector 3 reads zero");
 }
 
 void DescriptorFeedingBuffer() {

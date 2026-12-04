@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdio>
 #include <cstdlib>
+#include <mutex>
+#include <set>
 #include <tuple>
 #include <utility>
 
@@ -1063,6 +1066,19 @@ IR::MemoryInfo RebaseRawComponent(IR::MemoryInfo mem, uint32_t component) {
 using Format::FormattedSource;
 using Format::FormattedSourceKind;
 
+void ReportReservedBufferDstSel(const EmitterState& state, uint32_t resource, uint32_t selector) {
+	static std::mutex mutex;
+	static std::set<std::pair<uint64_t, uint32_t>> reported;
+	{
+		std::scoped_lock lock {mutex};
+		if (reported.size() >= 64u || !reported.emplace(state.program.shader_hash, resource).second) return;
+	}
+	std::fprintf(stderr,
+	             "[kyty-dstsel] shader 0x%016llx stage=%u buffer %u: reserved DstSel %u decoded as zero\n",
+	             static_cast<unsigned long long>(state.program.shader_hash),
+	             static_cast<unsigned>(state.program.stage), resource, selector);
+}
+
 FormattedSource ResolveFormattedSource(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
                                        const Format::BufferFormatInfo& info,
                                        uint32_t                        output_component) {
@@ -1073,10 +1089,13 @@ FormattedSource ResolveFormattedSource(ValueEmitContext& ctx, const IR::MemoryIn
 	}
 	const auto selector = GetDstSel(ctx.state.program.info.buffers[mem.resource].descriptor_swizzle,
 	                                output_component);
-	const auto source = Format::ResolveFormattedSource(info, selector);
+	if (Format::IsReservedBufferDstSel(selector)) {
+		ReportReservedBufferDstSel(ctx.state, mem.resource, selector);
+	}
+	const auto source = Format::ResolveBufferFormattedSource(info, selector);
 	if (source.kind == FormattedSourceKind::Invalid) {
 		ExitDescriptorBindingFailure(ctx.state, IR::DescriptorBindingKind::Buffers, mem.resource,
-		                             "buffer descriptor has reserved dst_sel");
+		                             "buffer descriptor has an invalid dst_sel or format");
 	}
 	return source;
 }

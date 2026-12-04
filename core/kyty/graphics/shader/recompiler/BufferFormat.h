@@ -39,12 +39,25 @@ constexpr FormattedSource ResolveFormattedSource(const BufferFormatInfo& info, u
 	}
 	if (selector == 0u) return {};
 	if (selector == 1u) return {FormattedSourceKind::One, 0};
-	// 2 and 3 are reserved DstSel encodings, not "zero": accepting them would
-	// silently produce the wrong component for a malformed descriptor. Callers
-	// use Invalid to refuse specialization/compilation (see
-	// spirvEmitterMemory's "buffer descriptor has reserved dst_sel").
+	// 2 and 3 are architecturally reserved DstSel encodings. This validator is
+	// intentionally strict; buffer descriptors use ResolveBufferFormattedSource()
+	// below, which normalizes the reserved encodings to zero. Image descriptors
+	// do not use this path at all: IsValidImageSwizzle() keeps rejecting 2/3.
 	if (selector == 2u || selector == 3u) return {FormattedSourceKind::Invalid, 0};
 	return {FormattedSourceKind::Memory, (selector - 4u) % info.component_count};
+}
+
+constexpr bool IsReservedBufferDstSel(uint32_t selector) noexcept {
+	return selector == 2u || selector == 3u;
+}
+
+// Shipped game content sometimes carries the reserved DstSel encodings 2/3 in
+// buffer descriptors. The buffer fetch path exposes those channels as zero
+// (they name no source component), and refusing the module would turn a
+// tolerated descriptor into a dropped pipeline. Normalize only this buffer
+// path; image swizzles remain subject to IsValidImageSwizzle().
+constexpr FormattedSource ResolveBufferFormattedSource(const BufferFormatInfo& info, uint32_t selector) {
+	return ResolveFormattedSource(info, IsReservedBufferDstSel(selector) ? 0u : selector);
 }
 
 constexpr uint32_t FormattedConstantBits(const BufferFormatInfo& info, FormattedSourceKind kind) {
