@@ -350,6 +350,16 @@ bool WaitEventUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
 
 }  // namespace
 
+static_assert(sizeof(SRWLOCK) == sizeof(void*) && alignof(SRWLOCK) <= alignof(void*));
+
+void QueueLock::lock() noexcept {
+    AcquireSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&state));
+}
+
+void QueueLock::unlock() noexcept {
+    ReleaseSRWLockExclusive(reinterpret_cast<PSRWLOCK>(&state));
+}
+
 Waiter* Condition::enqueue() {
     Waiter* waiter = AcquireWaiter();
     std::lock_guard lock(queueLock);
@@ -394,7 +404,7 @@ bool Condition::waitSignalUntil(Waiter* waiter, std::uint64_t deadlineNanos) {
 
 void Condition::NotifyOne() {
     if (Coarse()) {
-        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_one();
+        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_one();
         return;
     }
     std::lock_guard lock(queueLock);
@@ -406,7 +416,7 @@ void Condition::NotifyOne() {
 
 void Condition::NotifyAll() {
     if (Coarse()) {
-        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_all();
+        if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_all();
         return;
     }
     std::lock_guard lock(queueLock);
@@ -531,11 +541,11 @@ void Unpark(const void* key) {
 #else
 
 void Condition::NotifyOne() {
-    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_one();
+    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_one();
 }
 
 void Condition::NotifyAll() {
-    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse.notify_all();
+    if (coarseWaiters.load(std::memory_order_seq_cst) != 0) coarse->notify_all();
 }
 
 namespace {

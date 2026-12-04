@@ -253,10 +253,11 @@ void WalkerCodePages() {
 
 uint32_t g_counting_reads  = 0;
 bool     g_execute_read_ok = false;
+bool     g_direct_pages    = false;
 
 IR::SrtWalkerPage CountingWalkerPage(uint64_t, bool, const uint8_t*& backing) {
 	backing = nullptr;
-	return IR::SrtWalkerPage::PerLoad;
+	return g_direct_pages ? IR::SrtWalkerPage::Direct : IR::SrtWalkerPage::PerLoad;
 }
 
 bool CountingWalkerRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
@@ -330,6 +331,68 @@ void ExecuteDefersFlatLoads() {
 	Check(deferred.empty(), "a walk on execute that does not defer drops the slots of an earlier walk");
 }
 
+bool g_word_unknown = false;
+
+bool PendingWord(uint64_t address, uint32_t& value, bool& unknown) {
+	if (address != reinterpret_cast<uint64_t>(&g_guest.word)) return false;
+	if (g_word_unknown) {
+		unknown = true;
+		return false;
+	}
+	value = 5u;
+	return true;
+}
+
+Walk AheadWalk(const IR::ResourcePlan& plan, bool defer) {
+	g_guest.word              = 7u;
+	g_produced                = 0;
+	const auto word_address   = reinterpret_cast<uint64_t>(&g_guest.word);
+	const auto sharps_address = reinterpret_cast<uint64_t>(&g_guest.sharps);
+	const std::array<uint32_t, 16> user_data {static_cast<uint32_t>(word_address), static_cast<uint32_t>(word_address >> 32u),
+	                                          static_cast<uint32_t>(sharps_address),
+	                                          static_cast<uint32_t>(sharps_address >> 32u)};
+	IR::SrtRuntime runtime {.user_data = user_data};
+	runtime.record_load      = RecordLoad;
+	runtime.gpu_produced     = Produced;
+	runtime.pending_write    = PendingWord;
+	runtime.defer_flat_loads = defer;
+	g_loads.clear();
+	IR::SrtDeferredLoadsOfThread().clear();
+	Walk result;
+	result.ok    = IR::MaterializeResources(plan, runtime, result.snapshot, result.specialization);
+	result.loads = g_loads;
+	return result;
+}
+
+void AheadDefersFlatLoadsUnderUnknownWrites() {
+	const auto plan = Translate({ShiftLane, LoadCount[0], LoadCount[1], LoadTarget[0], LoadTarget[1], WaitAll, MoveCount,
+	                             StoreCount[0], StoreCount[1], EndProgram},
+	                            0x57u);
+	const auto target = StorageSharp(TargetAddress, Records * 4u);
+	g_guest.sharps[0] = target;
+	IR::SetSrtWalkerGuestMemory({&CountingWalkerPage, &CountingWalkerRead});
+	g_direct_pages       = true;
+	const auto& deferred = IR::SrtDeferredLoadsOfThread();
+	g_word_unknown       = false;
+	const auto known     = AheadWalk(plan, true);
+	const auto* word     = WordLoad(known);
+	const auto  slot     = word != nullptr ? word->flat_slot & ~IR::UnreadFlatSlotFlag : UINT32_MAX;
+	Check(known.ok && deferred.empty(), "ahead, a data word under a known write is not deferred");
+	Check(slot < known.snapshot.flattened_srt.size() && known.snapshot.flattened_srt[slot] == 5u,
+	      "ahead, a data word under a known write takes the written value");
+	g_word_unknown = true;
+	Check(!AheadWalk(plan, false).ok, "ahead, a walk that does not defer is refused on a data word under an unknown write");
+	const auto deferring = AheadWalk(plan, true);
+	Check(deferring.ok, "ahead, a walk that defers its data words materializes under an unknown write");
+	Check(deferred.size() == 1u && deferred.front() == reinterpret_cast<uint64_t>(&g_guest.word),
+	      "ahead, the data word under an unknown write is deferred once (count " + std::to_string(deferred.size()) + ")");
+	Check(slot < deferring.snapshot.flattened_srt.size() && deferring.snapshot.flattened_srt[slot] == 0u,
+	      "ahead, a data word under an unknown write is not read on the CPU");
+	Check(Holds(deferring, TargetSlot(plan), target), "ahead, deferring a data word keeps the stored buffer");
+	g_word_unknown = false;
+	g_direct_pages = false;
+}
+
 }
 
 int main() {
@@ -338,6 +401,7 @@ int main() {
 	WalkerCodePages();
 	AheadFaultShortCircuitsSubsequentProbes();
 	ExecuteDefersFlatLoads();
+	AheadDefersFlatLoadsUnderUnknownWrites();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
 		return 1;

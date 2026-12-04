@@ -173,6 +173,22 @@ void TestSubmitValidation() {
 
 alignas(256) std::array<std::uint32_t, 4> Label{};
 
+#if defined(ANYPS5_KYTY)
+void TestKytyRefusesSubmit() {
+    const auto label = reinterpret_cast<std::uintptr_t>(Label.data());
+    std::uint32_t draw[] = {Filler, Header(0x37, 4), 0x500, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32), 0x1234, Filler};
+    std::uint32_t* dcbs[] = {draw};
+    const std::uint32_t drawBytes[] = {sizeof(draw)};
+    std::string refusal;
+    try {
+        sceGnmSubmitCommandBuffers(1, dcbs, drawBytes, nullptr, nullptr);
+    } catch (const std::runtime_error& error) {
+        refusal = error.what();
+    }
+    check(refusal == "PS4 (GNM) titles are not supported by the Kyty GPU driver", "the Kyty GPU driver did not refuse a GNM submission: " + refusal);
+    check(Label[0] == 0, "a GNM submission refused by the Kyty GPU driver wrote its label");
+}
+#else
 void TestFillerSubmit() {
     const auto label = reinterpret_cast<std::uintptr_t>(Label.data());
     const auto low = static_cast<std::uint32_t>(label);
@@ -196,6 +212,7 @@ void TestFillerSubmit() {
     check(Label[0] == 0x5678, "the WRITE_DATA before a trailing filler packet did not land");
     check(sceGnmSubmitDone() == 0, "sceGnmSubmitDone failed");
 }
+#endif
 
 void TestQueries() {
     check(sceGnmGetTheTessellationFactorRingBufferBaseAddress() == 0xff0000000ull, "the tessellation factor ring base address is not 0xff0000000");
@@ -245,7 +262,11 @@ int main() {
         TestEmbeddedShaders();
         TestSubmitValidation();
         TestWorkloads();
+#if defined(ANYPS5_KYTY)
+        TestKytyRefusesSubmit();
+#else
         TestFillerSubmit();
+#endif
         LibcRunShutdown_nid_postfix();
         std::puts("gnm driver tests passed");
         return 0;

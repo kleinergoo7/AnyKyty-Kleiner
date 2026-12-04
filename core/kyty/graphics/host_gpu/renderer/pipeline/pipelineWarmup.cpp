@@ -49,10 +49,10 @@ bool WarmUpRelease() {
 void PipelineCache::CollectDeferredWalkers() {
 	m_deferred_walkers.clear();
 	for (const auto& program: m_program_cache | std::views::values) {
-		if (program.resource_plan.srt_deferred == nullptr) continue;
+		if (program.resource_plan->srt_deferred == nullptr) continue;
 		auto& walker = m_deferred_walkers.emplace_back();
-		walker.plan  = &program.resource_plan;
-		walker.hashes.push_back(program.resource_plan.shader_hash);
+		walker.plan  = program.resource_plan.get();
+		walker.hashes.push_back(program.resource_plan->shader_hash);
 		for (const auto& module: program.modules) walker.hashes.push_back(module.info.shader_hash);
 	}
 }

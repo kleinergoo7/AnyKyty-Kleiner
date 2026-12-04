@@ -815,7 +815,7 @@ static void CopyBytes(T& destination, const T& source) {
 }
 
 void RenderExecutor::InvalidateRenderTargetMemo() noexcept {
-	m_draw_window++;
+	AdvanceDrawWindow();
 	if (m_render_target_memo != nullptr) {
 		m_render_target_memo->valid   = false;
 		m_render_target_memo->pending = false;

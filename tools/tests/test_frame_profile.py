@@ -51,6 +51,8 @@ def assert_matches_summary(case, root, nodes, summary, stacks):
     stats = stats_of(root)
     wall = summary["wall_ms"]
     counted = summary["frames"] + len(summary["unpresented_frames"])
+    wall_total = wall["total"]
+    wall_rounding_ms = 0.0005 * (counted + 1)
     case.assertEqual(stats["frames"], summary["frames"])
     case.assertEqual(stats["open"] or 0, len(summary["unpresented_frames"]))
     if wall["p50"] is not None:
@@ -64,7 +66,10 @@ def assert_matches_summary(case, root, nodes, summary, stacks):
     for node in nodes.values():
         ms = node["value"] / 1000
         case.assertEqual(node["ms"], flame_look.ms_text(ms / counted), node)
-        case.assertAlmostEqual(float(node["pct"]), 100 * ms / wall["total"], delta=0.05 + 1e-6)
+        share = float(node["pct"])
+        share_rounding = 0.05
+        rounding_error = share_rounding * (wall_total + wall_rounding_ms) + abs(share) * wall_rounding_ms
+        case.assertAlmostEqual(share * wall_total, 100 * ms, delta=rounding_error + 1e-6)
         case.assertAlmostEqual(float(node["total"]), ms, delta=0.05 + 1e-6)
     paths = {}
     for node_id, node in nodes.items():
@@ -129,6 +134,14 @@ def run_tool(directory):
 
 
 class SyntheticRuns(unittest.TestCase):
+    def test_summary_share_accounts_for_wall_time_rounding(self):
+        stacks = {"execute;dispatch": 2007500}
+        header = flame_look.Header("rounded", 3, 0, 1000.0001, None, None, 2.0, None)
+        root, nodes = flame_nodes(flame_look.svg(stacks, header))
+        summary = {"frames": 3, "unpresented_frames": [], "wall_ms": {"total": 999.999, "p50": None},
+                   "fps": None, "seconds": 2.0, "gpu_ms": {"mean": None}}
+        assert_matches_summary(self, root, nodes, summary, stacks)
+
     def test_summary_and_flame(self):
         with tempfile.TemporaryDirectory() as directory:
             lines = [META,
@@ -633,8 +646,10 @@ class EngineRun(unittest.TestCase):
             self.assertGreater(first["stages"]["idle"], 1.5)
             self.assertIn("execute;dispatch;prepare_bindings;tables", first["paths"])
             self.assertIn("record;replay;submit;vk_submit", first["paths"])
-            self.assertEqual(first["waits"]["execute"]["wait_gpu"]["n"], 1)
-            self.assertGreater(first["waits"]["execute"]["wait_gpu"]["in"]["readback"], 2.5)
+            gpu_wait = first["waits"]["execute"]["wait_gpu"]
+            self.assertEqual(gpu_wait["n"], 1)
+            self.assertGreater(gpu_wait["ms"], 0.0)
+            self.assertEqual(gpu_wait["in"], {"readback": gpu_wait["ms"]})
             self.assertEqual(first["submits_by"], {"flip": 2, "readback": 1})
             self.assertEqual(len(first["ops"]), 4)
             self.assertEqual(first["ops"][0]["op"], "dispatch")
