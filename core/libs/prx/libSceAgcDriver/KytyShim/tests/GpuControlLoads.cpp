@@ -251,12 +251,93 @@ void WalkerCodePages() {
 #endif
 }
 
+uint32_t g_counting_reads  = 0;
+bool     g_execute_read_ok = false;
+
+IR::SrtWalkerPage CountingWalkerPage(uint64_t, bool, const uint8_t*& backing) {
+	backing = nullptr;
+	return IR::SrtWalkerPage::PerLoad;
+}
+
+bool CountingWalkerRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
+	++g_counting_reads;
+	if (!g_execute_read_ok || address != reinterpret_cast<uint64_t>(&g_guest.word)) return false;
+	value = 9u;
+	return true;
+}
+
+void AheadFaultShortCircuitsSubsequentProbes() {
+	constexpr uint32_t MoveOne = 0x7e040281u;
+	const auto plan = Translate({ShiftLane, LoadTarget[0], LoadTarget[1], WaitAll, MoveOne, StoreCount[0],
+	                             StoreCount[1], EndProgram},
+	                            0x55u);
+	IR::SetSrtWalkerGuestMemory({&CountingWalkerPage, &CountingWalkerRead});
+	g_counting_reads = 0;
+	const auto walk  = Materialize(plan, Pointers::WordAndSharps, 7u, true, false);
+	Check(!walk.ok, "an ahead walk whose descriptor load fails is refused");
+	Check(g_counting_reads == 1u,
+	      "subsequent SRT loads short-circuit after the first fault (count " + std::to_string(g_counting_reads) + ")");
+}
+
+Walk ExecuteWalk(const IR::ResourcePlan& plan, bool defer) {
+	g_guest.word              = 7u;
+	const auto word_address   = reinterpret_cast<uint64_t>(&g_guest.word);
+	const auto sharps_address = reinterpret_cast<uint64_t>(&g_guest.sharps);
+	const std::array<uint32_t, 16> user_data {static_cast<uint32_t>(word_address), static_cast<uint32_t>(word_address >> 32u),
+	                                          static_cast<uint32_t>(sharps_address),
+	                                          static_cast<uint32_t>(sharps_address >> 32u)};
+	IR::SrtRuntime runtime {.user_data = user_data};
+	runtime.defer_flat_loads = defer;
+	Walk result;
+	result.ok = IR::MaterializeResources(plan, runtime, result.snapshot, result.specialization);
+	return result;
+}
+
+void ExecuteDefersFlatLoads() {
+	const auto plan = Translate({ShiftLane, LoadCount[0], LoadCount[1], LoadTarget[0], LoadTarget[1], WaitAll, MoveCount,
+	                             StoreCount[0], StoreCount[1], EndProgram},
+	                            0x56u);
+	const auto target = StorageSharp(TargetAddress, Records * 4u);
+	g_guest.sharps[0] = target;
+	IR::SetSrtWalkerGuestMemory({&CountingWalkerPage, &CountingWalkerRead});
+	auto& deferred     = IR::SrtDeferredSlotsOfThread();
+	g_execute_read_ok  = false;
+	const auto direct  = ExecuteWalk(plan, false);
+	Check(direct.ok, "on execute, a walk that does not defer materializes");
+	Check(deferred.empty(), "on execute, a walk that does not defer records no deferred slot");
+	const auto deferring = ExecuteWalk(plan, true);
+	Check(deferring.ok, "on execute, a walk that defers its data words materializes");
+	Check(deferred.size() == 1u, "on execute, an unreadable data word is deferred once (count " +
+	                                 std::to_string(deferred.size()) + ")");
+	if (deferred.size() != 1u) return;
+	const auto [address, slot] = deferred.front();
+	Check(address == reinterpret_cast<uint64_t>(&g_guest.word), "the deferred slot carries the address of the data word");
+	Check(slot < direct.snapshot.flattened_srt.size() && direct.snapshot.flattened_srt[slot] == 7u,
+	      "the deferred slot is the slot of the data word in the shader data");
+	Check(slot < deferring.snapshot.flattened_srt.size() && deferring.snapshot.flattened_srt[slot] == 0u,
+	      "on execute, a deferred data word is not read on the CPU");
+	Check(Holds(deferring, TargetSlot(plan), target), "on execute, deferring a data word keeps the stored buffer");
+	(void)ExecuteWalk(plan, true);
+	Check(deferred.size() == 1u, "each walk on execute starts its own list of deferred slots");
+	g_execute_read_ok = true;
+	const auto readable = ExecuteWalk(plan, true);
+	Check(readable.ok && deferred.empty(), "on execute, a data word read around GPU writes is not deferred");
+	Check(readable.ok && slot < readable.snapshot.flattened_srt.size() && readable.snapshot.flattened_srt[slot] == 9u,
+	      "on execute, a data word read around GPU writes reaches the shader data");
+	g_execute_read_ok = false;
+	(void)ExecuteWalk(plan, true);
+	(void)ExecuteWalk(plan, false);
+	Check(deferred.empty(), "a walk on execute that does not defer drops the slots of an earlier walk");
+}
+
 }
 
 int main() {
 	ControlAndData();
 	ControlThroughLaneMask();
 	WalkerCodePages();
+	AheadFaultShortCircuitsSubsequentProbes();
+	ExecuteDefersFlatLoads();
 	if (g_failures != 0) {
 		std::fprintf(stderr, "%d check(s) failed\n", g_failures);
 		return 1;

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_GUESTMIRROR_H_
 
 #include "graphics/host_gpu/memoryTelemetry.h"
+#include "common/assert.h"
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/cache/mirrorEviction.h"
 #include "graphics/host_gpu/renderer/cache/mirrorWindowTable.h"
@@ -75,17 +76,19 @@ public:
 	[[nodiscard]] static std::span<const SegmentSpec> MultiSegmentSizes() noexcept { return MultiSegmentSpecs; }
 
 	struct ProbeResult {
-		uint64_t    size          = 0;  // total virtual mirror size (segment_size * segment_count)
-		uint64_t    segment_size  = 0;  // size of one sparse buffer
-		uint32_t    segment_count = 0;  // number of sparse buffers
+		uint64_t    size           = 0;  // total virtual mirror size (segment_size * segment_count)
+		uint64_t    segment_size   = 0;  // size of one sparse buffer
+		uint32_t    segment_count  = 0;  // number of sparse buffers
+		uint64_t    storage_size   = 0;  // physical bank size probed on the renderer device
+		size_t      candidate_index = 0;  // sparse-layout retry cursor
 		double      ms            = 0;
 		std::string trials;
 		std::string refusal;
 	};
 	[[nodiscard]] static ProbeResult Probe(const GraphicContext& graphics, std::span<const uint64_t> sizes,
-	                                       uint64_t headroom = Headroom);
+	                                       uint64_t headroom = Headroom, uint64_t storage_limit = 0);
 	[[nodiscard]] static ProbeResult Probe(const GraphicContext& graphics, std::span<const SegmentSpec> specs,
-	                                       uint64_t headroom = Headroom);
+	                                       uint64_t headroom = Headroom, uint64_t storage_limit = 0);
 	[[nodiscard]] static std::string Unsupported(const GraphicContext& graphics);
 
 	struct Stats {
@@ -130,10 +133,18 @@ public:
 	using Wait = MirrorWait;
 	using Runs = std::vector<std::pair<uint64_t, uint64_t>>;
 
+	struct StorageSpan {
+		vk::Buffer        buffer  = nullptr;
+		vk::DeviceAddress address = 0;
+		uint64_t          offset  = 0;
+		uint64_t          bytes   = 0;
+	};
+	enum class CopyDirection : uint8_t { Upload, Download };
+
 	GuestMirror(GraphicContext& graphics, std::span<const uint64_t> sizes = DefaultSizes, uint64_t base = 0,
-	            uint64_t guest_span = 0, uint64_t headroom = Headroom);
+	            uint64_t guest_span = 0, uint64_t headroom = Headroom, uint64_t storage_limit = 0);
 	GuestMirror(GraphicContext& graphics, std::span<const SegmentSpec> specs, uint64_t base = 0,
-	            uint64_t guest_span = 0, uint64_t headroom = Headroom);
+	            uint64_t guest_span = 0, uint64_t headroom = Headroom, uint64_t storage_limit = 0);
 	~GuestMirror();
 	KYTY_CLASS_NO_COPY(GuestMirror);
 
@@ -206,6 +217,43 @@ public:
 	[[nodiscard]] vk::Buffer         Handle(uint32_t segment) const noexcept {
 		assert(segment < m_segment_count);
 		return segment < m_segment_count ? m_buffers[segment] : nullptr;
+	}
+	[[nodiscard]] StorageSpan        Storage(uint64_t logical_offset) const noexcept;
+	template <typename Record>
+	void ForEachStorageCopy(std::span<const vk::BufferCopy> copies, CopyDirection direction, const Record& record) const {
+		if (copies.empty()) return;
+		if (m_segment_count <= 1) {
+			record(Handle(0), copies);
+			return;
+		}
+		const bool download = direction == CopyDirection::Download;
+		vk::Buffer buffer;
+		std::vector<vk::BufferCopy> batch;
+		batch.reserve(copies.size());
+		for (const auto& copy: copies) {
+			const auto logical = download ? copy.srcOffset : copy.dstOffset;
+			const auto host = download ? copy.dstOffset : copy.srcOffset;
+			if (logical >= m_size || copy.size > m_size - logical || copy.size > UINT64_MAX - host) {
+				EXIT("[kyty-mirror] copy range exceeds the storage layout\n");
+			}
+			for (uint64_t done = 0; done < copy.size;) {
+				const auto storage = Storage(logical + done);
+				if (!storage.buffer) EXIT("[kyty-mirror] copy range has no storage buffer\n");
+				if (buffer != storage.buffer && !batch.empty()) {
+					record(buffer, batch);
+					batch.clear();
+				}
+				buffer = storage.buffer;
+				const auto bytes = std::min(copy.size - done, storage.bytes);
+				if (download) {
+					batch.emplace_back(storage.offset, host + done, bytes);
+				} else {
+					batch.emplace_back(host + done, storage.offset, bytes);
+				}
+				done += bytes;
+			}
+		}
+		if (!batch.empty()) record(buffer, batch);
 	}
 	[[nodiscard]] bool               Holds(uint64_t vaddr, uint64_t size) const noexcept {
 		return size != 0 && vaddr >= m_base && vaddr - m_base < m_guest_span && size <= m_guest_span - (vaddr - m_base);
@@ -301,8 +349,8 @@ private:
 	};
 
 	void               Initialize(const ProbeResult& probe, uint64_t guest_span);
-	[[nodiscard]] bool CreateBuffer();
-	void               DestroyBuffer();
+	[[nodiscard]] bool CreateBuffers();
+	void               DestroyBuffers();
 	void               BinderThread(std::stop_token stop);
 	void               Bind(const Command& command);
 	void               Unbind(const Command& command);
@@ -354,6 +402,7 @@ private:
 	uint64_t        m_guest_span = 0;
 	std::optional<MirrorWindowTable> m_windows;
 	uint64_t        m_size           = 0;
+	uint64_t        m_storage_size   = 0;
 	uint64_t        m_base           = 0;
 	uint32_t        m_block_bits     = MinBlockBits;
 	uint32_t        m_memory_types   = 0;

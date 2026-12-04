@@ -52,6 +52,14 @@ struct MirrorWindowsTestAccess {
 	static void DiscardGpuWrites(BufferCache& cache, uint64_t address, uint64_t size) {
 		cache.DiscardGpuWrites(address, size);
 	}
+	static bool CheckRefaultPin(BufferCache& cache, uint64_t address, uint64_t block) {
+		cache.EvictBlocks({{address, address + block}}, true);
+		cache.CacheFaultedMemory(address, 2 * block);
+		GuestMirror::Runs victims {{address, address + 2 * block}};
+		cache.KeepRefaultedBlocks(victims);
+		cache.EvictBlocks({{address + block, address + 2 * block}});
+		return victims == GuestMirror::Runs {{address + block, address + 2 * block}};
+	}
 	static void ReportMemory(GraphicContext& graphics, uint64_t usage, uint64_t target) {
 		graphics.m_memory_override_enabled = true;
 		graphics.m_memory_budget_override  = target;
@@ -1177,6 +1185,10 @@ const char* CheckStarvationRecent(GraphicContext& graphics, uint64_t address) {
 
 	if (!request_block(older)) return "an older block of the recent starvation check did not use the mirror";
 	Finish(scheduler);
+	if (!MirrorWindowsTestAccess::CheckRefaultPin(buffers, older, block)) {
+		return "age eviction did not keep only the refaulted stale block";
+	}
+	Finish(scheduler);
 	fold();
 	if (!request_block(previous)) return "a prior-frame block of the recent starvation check did not use the mirror";
 	Finish(scheduler);
@@ -1427,6 +1439,11 @@ const char* CheckDispatch(GraphicContext& graphics, uint64_t address) {
 		if (!reads(first)) return "the first dispatch did not read both sides of its DMA window";
 		const auto unknown = boundary + block;
 		if (mirror->Requested(unknown, 8)) return "a bounded dispatch requested an unrelated block";
+		module.info.info.self_sized_buffers.push_back({.base_low_register = 0, .base_high_register = 1, .written = false});
+		if (renderer.SynchronizeDmaFootprint(std::span {&dispatch, 1})) return "a self-sized buffer outside registered memory was given a reach";
+		renderer.NoteGuestBvhMemory(first, 8);
+		if (!prepare()) return "a self-sized buffer whose base ends in the last user register lost its reach";
+		module.info.info.self_sized_buffers.clear();
 		module.info.info.dma_bounded = false;
 		module.info.info.dma_windows.clear();
 		const auto added = boundary + 2 * block;

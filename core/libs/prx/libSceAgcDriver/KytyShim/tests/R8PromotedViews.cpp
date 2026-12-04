@@ -62,6 +62,12 @@ IR::DescriptorValue Value(uint64_t address, Prospero::BufferFormat format, uint3
 	return value;
 }
 
+IR::DescriptorValue WithDcc(IR::DescriptorValue value, uint64_t metadata, bool alpha_msb = true) {
+	value.dwords[6] = (1u << 21u) | (alpha_msb ? (1u << 22u) : 0u) | static_cast<uint32_t>((metadata >> 8u) << 24u);
+	value.dwords[7] = static_cast<uint32_t>(metadata >> 16u);
+	return value;
+}
+
 IR::ImageResource Sampled(Numeric numeric) {
 	IR::ImageResource resource;
 	resource.resource_class = IR::ImageResourceClass::Sampled;
@@ -160,6 +166,13 @@ void WriteTexels(Fixture& fixture, uint64_t address) {
 	}
 	Libs::LibKernel::Memory::WriteBacking(address, bytes.data(), bytes.size());
 	(void)fixture.renderer.InvalidateMemory(address, bytes.size());
+}
+
+void WriteDcc(Fixture& fixture, uint64_t metadata, uint8_t code) {
+	constexpr uint64_t   DccBlockSize = 0x1000u;
+	std::vector<uint8_t> codes(DccBlockSize, code);
+	Libs::LibKernel::Memory::WriteBacking(metadata, codes.data(), codes.size());
+	(void)fixture.renderer.InvalidateMemory(metadata, codes.size());
 }
 
 std::optional<std::vector<uint32_t>> Assemble(const std::string& text, std::string& messages) {
@@ -379,7 +392,7 @@ bool SameTexel(const Format& format, uint32_t got, uint32_t expected) {
 }
 
 void CheckView(Fixture& fixture, Kernel& kernel, const Format& format, Path path, bool held, ImageId promoted,
-               const TextureBinding& binding) {
+               const TextureBinding& binding, std::optional<uint8_t> uniform_pixel = std::nullopt) {
 	const std::string where = std::string(format.name) + " through the " + PathName(path) +
 	                          (held ? ", with the atomic image bound by the same command" : ", after the command");
 	Check(static_cast<bool>(binding.image_id), where + ": the view is not a null image");
@@ -392,7 +405,7 @@ void CheckView(Fixture& fixture, Kernel& kernel, const Format& format, Path path
 	Check(texels.has_value(), where + ": the texels are read through the view");
 	if (!texels) return;
 	for (uint32_t x = 0; x < Pixels.size(); ++x) {
-		const auto expected = Expected(format, Pixels[x]);
+		const auto expected = Expected(format, uniform_pixel ? *uniform_pixel : Pixels[x]);
 		for (uint32_t c = 0; c < 4; ++c) {
 			const auto got = (*texels)[x * 4 + c];
 			if (!SameTexel(format, got, expected[c])) {
@@ -405,7 +418,7 @@ void CheckView(Fixture& fixture, Kernel& kernel, const Format& format, Path path
 	}
 }
 
-void Run(Fixture& fixture, Kernel& kernel, const Format& format) {
+void Run(Fixture& fixture, Kernel& kernel, const Format& format, bool with_dcc) {
 	auto&      executor = fixture.renderer.GetRenderExecutor();
 	auto&      textures = fixture.renderer.GetTextureCache();
 	const auto root     = Sampled(format.numeric);
@@ -413,8 +426,14 @@ void Run(Fixture& fixture, Kernel& kernel, const Format& format) {
 		if (path == Path::HeapTable && format.numeric != Numeric::Float) continue;
 		const auto address = fixture.Region();
 		WriteTexels(fixture, address);
-		const auto atomic_value = Value(address, Prospero::BufferFormat::k8UInt, Identity);
-		const auto view_value   = Value(address, format.format, format.swizzle);
+		auto atomic_value = Value(address, Prospero::BufferFormat::k8UInt, Identity);
+		auto view_value   = Value(address, format.format, format.swizzle);
+		if (with_dcc) {
+			const auto metadata = fixture.Region();
+			WriteDcc(fixture, metadata, 0xffu);
+			atomic_value = WithDcc(atomic_value, metadata);
+			view_value   = WithDcc(view_value, metadata);
+		}
 		ImageId    promoted;
 		for (const bool held: {true, false}) {
 			const auto storage = executor.ResolveTexture(Atomic(), atomic_value);
@@ -429,6 +448,110 @@ void Run(Fixture& fixture, Kernel& kernel, const Format& format) {
 			if (held) RenderExecutorTestAccess::BindImage(executor, storage.image_id, true);
 			const auto binding = fixture.Resolve(path, root, view_value);
 			CheckView(fixture, kernel, format, path, held, promoted, binding);
+			RenderExecutorTestAccess::Reset(executor);
+		}
+	}
+}
+
+void RunDccClearAndMismatch(Fixture& fixture, Kernel& kernel) {
+	auto& executor = fixture.renderer.GetRenderExecutor();
+	auto& textures = fixture.renderer.GetTextureCache();
+
+	struct ClearCase {
+		Format  format;
+		uint8_t dcc_code;
+		uint8_t expected_byte;
+	};
+	const std::array clear_cases {
+	    ClearCase {Format {"R8Uint DCC clear 0x00", Prospero::BufferFormat::k8UInt, Numeric::Uint, Identity}, 0x00u,
+	               0x00u},
+	    ClearCase {Format {"R8Unorm DCC clear 0xc0", Prospero::BufferFormat::k8UNorm, Numeric::Float, Identity}, 0xc0u,
+	               0xffu},
+	};
+	for (const auto& clear_case: clear_cases) {
+		const auto address  = fixture.Region();
+		const auto metadata = fixture.Region();
+		WriteTexels(fixture, address);
+		WriteDcc(fixture, metadata, 0xffu);
+		const auto atomic_value = WithDcc(Value(address, Prospero::BufferFormat::k8UInt, Identity), metadata);
+		const auto view_value   = WithDcc(Value(address, clear_case.format.format, clear_case.format.swizzle), metadata);
+		const auto storage      = executor.ResolveTexture(Atomic(), atomic_value);
+		Check(storage.image_id && IsPromotedR8(textures.GetImage(storage.image_id).info),
+		      std::string(clear_case.format.name) + ": the 8-bit atomic image is held in 32-bit texels");
+		if (!storage.image_id) continue;
+		(void)textures.FindTexture(storage.image_id, storage.desc);
+		WriteDcc(fixture, metadata, clear_case.dcc_code);
+		RenderExecutorTestAccess::BindImage(executor, storage.image_id, true);
+		const auto binding = fixture.Resolve(Path::Bound, Sampled(clear_case.format.numeric), view_value);
+		CheckView(fixture, kernel, clear_case.format, Path::Bound, true, storage.image_id, binding,
+		          clear_case.expected_byte);
+		if (binding.image_id) {
+			ImageViewInfo raw_info {.format = vk::Format::eR32Uint, .type = vk::ImageViewType::e2D};
+			const auto    raw_view = textures.GetImage(binding.image_id).FindView(raw_info);
+			const auto    raw      = kernel.Fetch(fixture, Numeric::Uint, binding.image_id, raw_view);
+			Check(raw.has_value(), std::string(clear_case.format.name) + ": raw R32Uint view fetch succeeds");
+			if (raw) {
+				Check((*raw)[0] == static_cast<uint32_t>(clear_case.expected_byte),
+				      std::string(clear_case.format.name) + ": R32Uint upper 24 bits stay zero after clear");
+			}
+		}
+		RenderExecutorTestAccess::Reset(executor);
+	}
+
+	{
+		const auto address  = fixture.Region();
+		const auto metadata = fixture.Region();
+		WriteTexels(fixture, address);
+		WriteDcc(fixture, metadata, 0xffu);
+		const Format unorm {"R8Unorm candidate DCC 0x40", Prospero::BufferFormat::k8UNorm, Numeric::Float, Identity};
+		const auto   atomic_value = WithDcc(Value(address, Prospero::BufferFormat::k8UInt, Identity), metadata);
+		const auto   view_value   = WithDcc(Value(address, unorm.format, unorm.swizzle), metadata);
+		const auto   storage      = executor.ResolveTexture(Atomic(), atomic_value);
+		Check(storage.image_id && IsPromotedR8(textures.GetImage(storage.image_id).info),
+		      "candidate DCC 0x40: the 8-bit atomic image is held in 32-bit texels");
+		if (storage.image_id) {
+			(void)textures.FindTexture(storage.image_id, storage.desc);
+			WriteDcc(fixture, metadata, 0x40u);
+			RenderExecutorTestAccess::BindImage(executor, storage.image_id, true);
+			const auto binding = fixture.Resolve(Path::PipelineTable, Sampled(Numeric::Float), view_value);
+			Check(binding.desc.view_info.format == vk::Format::eR8G8B8A8Unorm,
+			      "candidate DCC 0x40: rewritten binding view_info uses R8G8B8A8Unorm");
+			CheckView(fixture, kernel, unorm, Path::PipelineTable, true, storage.image_id, binding, 0xffu);
+			auto       reval_desc  = binding.desc;
+			const auto revalidated = textures.FindImage(reval_desc);
+			Check(revalidated == storage.image_id,
+			      "candidate DCC 0x40: table revalidation FindImage reuses the promoted 32-bit image");
+			ImageViewInfo raw_info {.format = vk::Format::eR32Uint, .type = vk::ImageViewType::e2D};
+			const auto    raw_view = textures.GetImage(storage.image_id).FindView(raw_info);
+			const auto    raw      = kernel.Fetch(fixture, Numeric::Uint, storage.image_id, raw_view);
+			Check(raw.has_value() && (*raw)[0] == 0x000000ffu,
+			      "candidate DCC 0x40: R32Uint texels stay 0x000000ff after rewritten-desc revalidation");
+			RenderExecutorTestAccess::Reset(executor);
+		}
+	}
+
+	const auto address = fixture.Region();
+	const auto meta_a  = fixture.Region();
+	const auto meta_b  = fixture.Region();
+	WriteTexels(fixture, address);
+	WriteDcc(fixture, meta_a, 0xffu);
+	WriteDcc(fixture, meta_b, 0xffu);
+	const auto atomic_value = WithDcc(Value(address, Prospero::BufferFormat::k8UInt, Identity), meta_a);
+	const auto storage      = executor.ResolveTexture(Atomic(), atomic_value);
+	Check(storage.image_id && IsPromotedR8(textures.GetImage(storage.image_id).info),
+	      "mismatched DCC: the 8-bit atomic image is held in 32-bit texels");
+	if (storage.image_id) {
+		(void)textures.FindTexture(storage.image_id, storage.desc);
+		for (const auto& mismatch:
+		     {std::pair {"no DCC", Value(address, Prospero::BufferFormat::k8UInt, Identity)},
+		      std::pair {"different DCC range",
+		                 WithDcc(Value(address, Prospero::BufferFormat::k8UInt, Identity), meta_b)},
+		      std::pair {"different DCC alpha bit",
+		                 WithDcc(Value(address, Prospero::BufferFormat::k8UInt, Identity), meta_a, false)}}) {
+			RenderExecutorTestAccess::BindImage(executor, storage.image_id, true);
+			const auto binding = fixture.Resolve(Path::Bound, Sampled(Numeric::Uint), mismatch.second);
+			Check(!binding.image_id,
+			      std::string("mismatched DCC (") + mismatch.first + "): held view stays rejected as null image");
 			RenderExecutorTestAccess::Reset(executor);
 		}
 	}
@@ -476,7 +599,9 @@ int Replay() {
 	{
 		Fixture fixture(gpu.graphics, base, bytes - (base - mapped));
 		Kernel  kernel(gpu.graphics, fixture.renderer.GetCommandScheduler());
-		for (const auto& format: formats) Run(fixture, kernel, format);
+		for (const auto& format: formats) Run(fixture, kernel, format, false);
+		for (const auto& format: formats) Run(fixture, kernel, format, true);
+		RunDccClearAndMismatch(fixture, kernel);
 	}
 	Check(sceKernelMunmap(mapped, bytes) == 0, "unmap the guest backing");
 	if (g_failures != 0) {

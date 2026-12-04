@@ -39,6 +39,8 @@ alignas(8) std::uint64_t    g_snapshot_value = 0;
 std::atomic<int>           g_store_replays {0};
 std::atomic<std::uint64_t> g_stored_begin {0};
 std::atomic<std::uint64_t> g_stored_size {0};
+Replay::ReplayStormTracker* g_storm = nullptr;
+std::atomic<std::uint64_t>  g_storm_now {0};
 #ifndef _WIN32
 std::atomic<bool>          g_raise_on_replay {false};
 std::atomic<int>           g_user_traps {-1};
@@ -109,12 +111,14 @@ bool StepReadFault(Replay::Context& context, std::uint64_t address) {
 }
 
 bool ReplayReadFault(Replay::Context& context, std::uint64_t address) {
-    const auto eligible = [](std::uint64_t ea, std::uint64_t size) {
+    const auto eligible = [address](std::uint64_t ea, std::uint64_t size) {
         g_last_size.store(size);
         if (!g_eligible.load()) return false;
         const auto blocked_begin = g_blocked_begin.load();
         const auto blocked_end   = g_blocked_end.load();
-        return blocked_begin >= blocked_end || ea + size <= blocked_begin || ea >= blocked_end;
+        if (blocked_begin < blocked_end && ea + size > blocked_begin && ea < blocked_end) return false;
+        return g_storm == nullptr ||
+               !g_storm->ShouldRetire(address, [] { return g_storm_now.fetch_add(1000, std::memory_order_relaxed); });
     };
     if (g_snapshot_bytes.load() != 0) {
         const auto from_copy = [](std::uint64_t, std::uint64_t) { return &g_snapshot_value; };
@@ -694,6 +698,72 @@ void StoreReplaying() {
 }
 #endif
 
+void StormRetirement() {
+    Replay::ReplayStormTracker tracker;
+    std::uint64_t              now = 0;
+    const auto                 clock = [&] { return now; };
+    constexpr std::uint64_t    Page  = 0x200000000ull;
+
+    for (std::uint64_t i = 1; i < Replay::ReplayStormTracker::Threshold; i++) {
+        now += 1000;
+        Require(!tracker.ShouldRetire(Page, clock), "a page retired before the burst threshold");
+    }
+    now += 1000;
+    Require(tracker.ShouldRetire(Page, clock), "a burst within the window did not retire on the threshold hit");
+
+    for (std::uint64_t i = 0; i < Replay::ReplayStormTracker::Threshold + 16; i++) {
+        now += 1000;
+        Require(!tracker.ShouldRetire(Page, clock), "a page retired again during the cooldown");
+    }
+
+    now += Replay::ReplayStormTracker::CooldownNs;
+    for (std::uint64_t i = 1; i < Replay::ReplayStormTracker::Threshold; i++) {
+        now += 1000;
+        Require(!tracker.ShouldRetire(Page, clock), "a page retired again before a new burst after cooldown");
+    }
+    now += 1000;
+    Require(tracker.ShouldRetire(Page, clock), "a page did not retire on a new burst after cooldown");
+
+    const std::uint64_t slow_page = Page + 2 * PageSize;
+    for (std::uint64_t i = 1; i < Replay::ReplayStormTracker::Threshold; i++) {
+        now += 1000;
+        Require(!tracker.ShouldRetire(slow_page, clock), "a slow page retired early");
+    }
+    now += Replay::ReplayStormTracker::WindowNs + 1;
+    Require(!tracker.ShouldRetire(slow_page, clock), "a steady slow replay rate retired after the burst window elapsed");
+    for (std::uint64_t i = 2; i < Replay::ReplayStormTracker::Threshold; i++) {
+        now += 1000;
+        Require(!tracker.ShouldRetire(slow_page, clock), "a slow page retired before a new burst filled the threshold");
+    }
+    now += 1000;
+    Require(tracker.ShouldRetire(slow_page, clock), "a subsequent burst on the slow page did not retire");
+
+    Replay::ReplayStormTracker live_tracker;
+    g_storm_now.store(0, std::memory_order_relaxed);
+    g_storm = &live_tracker;
+    const auto burst = Run([&] {
+        for (int i = 0; i < 300; i++) {
+            std::uint64_t base = 0;
+            Require(LoadThrough(Address(64), base) == Word && base == Address(64),
+                    "a burst read returned wrong bytes or left the base shifted");
+        }
+    });
+    Require(burst.replays == static_cast<int>(Replay::ReplayStormTracker::Threshold - 1) && burst.fallbacks == 1,
+            "a read replay burst did not fall back on the threshold hit and unprotect the page");
+
+    constexpr std::uint64_t Updated = 0x8877665544332211ull;
+    std::memcpy(g_backing + 64, &Updated, sizeof(Updated));
+    const auto rewatched = Run([&] {
+        std::uint64_t base = 0;
+        Require(LoadThrough(Address(64), base) == Updated && base == Address(64),
+                "a re-protected page did not return the updated word");
+    });
+    Require(rewatched.replays == 1 && rewatched.fallbacks == 0,
+            "a retired page was not watched again after re-protection");
+    std::memcpy(g_backing + 64, &Word, sizeof(Word));
+    g_storm = nullptr;
+}
+
 }
 
 int main() {
@@ -733,6 +803,7 @@ int main() {
 #endif
     Replaying();
     AddressOnly();
+    StormRetirement();
 #ifndef _WIN32
     StoreReplaying();
 #endif

@@ -60,6 +60,14 @@ public:
 
 	[[nodiscard]] bool Pipelined() const noexcept { return m_pipelined; }
 	[[nodiscard]] uint64_t NextSequence() const noexcept { return m_emitted + 1; }
+	[[nodiscard]] uint64_t ProgressEpoch() const noexcept { return m_progress_epoch.load(std::memory_order_acquire); }
+	void                   NoteProgress() noexcept { m_progress_epoch.fetch_add(1, std::memory_order_release); }
+	[[nodiscard]] uint64_t LabelCompareSubmits() const noexcept {
+		return m_label_compare_submits.load(std::memory_order_acquire);
+	}
+	void                   NoteLabelCompareSubmit() noexcept {
+		m_label_compare_submits.fetch_add(1, std::memory_order_release);
+	}
 	uint64_t               EmitOperation(GpuOperation&& operation);
 	void NoteGuestWrite(uint64_t sequence, uint64_t address, uint64_t size, const void* value,
 	                    std::shared_ptr<std::atomic_bool> publication, GpuWriteSource source,
@@ -173,6 +181,8 @@ private:
 	uint32_t                          m_waiting_queues = 0;
 	uint32_t                          m_current_queue  = 0;
 	bool                              m_batch_open = false;
+	std::atomic<uint64_t>             m_progress_epoch {0};
+	std::atomic<uint64_t>             m_label_compare_submits {0};
 #if defined(ANYPS5_KYTY)
 
 	struct BlockedSlot {

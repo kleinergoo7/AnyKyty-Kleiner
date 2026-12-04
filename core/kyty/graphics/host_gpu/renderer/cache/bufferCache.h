@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/threadSafety.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
@@ -300,6 +301,7 @@ public:
 	[[nodiscard]] uint64_t RegisterEpoch() const { return m_register_epoch; }
 	[[nodiscard]] bool HasKeptPages() const noexcept { return m_kept_pages; }
 	[[nodiscard]] uint64_t GpuWriteGeneration() const noexcept { return m_gpu_write_epochs.Generation(); }
+	[[nodiscard]] uint64_t DeviceAddressWriteEpoch() const noexcept { return m_device_address_epoch; }
 	[[nodiscard]] bool GpuUnwrittenSince(uint64_t epoch, uint64_t vaddr, uint64_t size) const noexcept {
 		return m_gpu_write_epochs.UnwrittenSince(epoch, vaddr, size) || NeverGpuWritten(vaddr, size);
 	}
@@ -353,6 +355,7 @@ public:
 	void NoteDeviceAddressUse(BdaWriteTracking tracking = BdaWriteTracking::Unknown) noexcept {
 		if (tracking != BdaWriteTracking::ExplicitRanges) NoteHeapShaderWrites();
 		m_device_address_pending = true;
+		++m_device_address_epoch;
 	}
 
 private:
@@ -387,8 +390,8 @@ private:
 	[[nodiscard]] uint64_t FlatGuestAddress(uint64_t offset) const noexcept { return m_guest_mirror->Address(offset); }
 	[[nodiscard]] uint64_t Frame() const noexcept;
 	void                   EvictOldBlocks();
-	void                   EvictBlocks(const GuestMirror::Runs& runs);
-	void                   ForgetBlocks(const GuestMirror::Runs& runs);
+	void                   EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
+	void                   ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
 	void                   RelieveGuestMirror();
 	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason);
 	uint64_t               GiveBackBlocks(uint64_t bytes, uint32_t older_than, const char* what, const char* reason);
@@ -528,16 +531,25 @@ private:
 	struct GpuLineSlot {
 		std::atomic<uint64_t> page {0};
 		std::atomic<uint64_t> current {0};
+		std::atomic<uint64_t> full_lines {0};
 		std::atomic<uint64_t> ever {0};
+	};
+	struct GpuDwordSlot {
+		std::atomic<uint64_t>                 seq {0};
+		std::atomic<uint64_t>                 page {0};
+		std::array<std::atomic<uint64_t>, 16> dwords {};
 	};
 	struct GpuLineRange {
 		std::atomic<uint64_t> begin {0};
 		std::atomic<uint64_t> end {0};
 	};
-	static constexpr size_t                       GpuLineSlots  = size_t {1} << 20u;
-	static constexpr size_t                       GpuLineProbes = 16;
-	static constexpr size_t                       GpuLineRanges = 64;
-	std::unique_ptr<GpuLineSlot[]>                m_gpu_line_slots = std::make_unique<GpuLineSlot[]>(GpuLineSlots);
+	static constexpr size_t                       GpuLineSlots   = size_t {1} << 20u;
+	static constexpr size_t                       GpuLineProbes  = 16;
+	static constexpr size_t                       GpuDwordSlots  = size_t {1} << 14u;
+	static constexpr size_t                       GpuDwordWays   = 8;
+	static constexpr size_t                       GpuLineRanges  = 64;
+	std::unique_ptr<GpuLineSlot[]>                m_gpu_line_slots  = std::make_unique<GpuLineSlot[]>(GpuLineSlots);
+	std::unique_ptr<GpuDwordSlot[]>               m_gpu_dword_slots = std::make_unique<GpuDwordSlot[]>(GpuDwordSlots);
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_current_ranges {};
 	std::array<GpuLineRange, GpuLineRanges>       m_gpu_line_ever_ranges {};
 	std::atomic<bool>                             m_gpu_line_overflow {false};
@@ -545,6 +557,15 @@ private:
 	static constexpr size_t                       GpuLineMemo = 8;
 	std::array<GpuLineRange, GpuLineMemo>         m_gpu_line_memo {};
 	size_t                                        m_gpu_line_memo_next = 0;
+	[[nodiscard]] GpuDwordSlot*                   FindGpuDwordSlot(uint64_t page) noexcept;
+	[[nodiscard]] GpuDwordSlot*                   FindOrCreateGpuDwordSlot(uint64_t page) noexcept;
+	void                                          ReleaseGpuDwordSlot(GpuDwordSlot& slot) noexcept;
+	[[nodiscard]] bool                            NoteGpuLinePages(uint64_t vaddr, uint64_t size, bool mark_ever,
+	                                                               bool set_overflow) noexcept;
+	[[nodiscard]] bool                            TryNoteCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
+	void                                          ApplyKeptGpuLinePage(GpuLineSlot& slot, uint64_t page,
+	                                                                   uint64_t kept_lines, uint64_t kept_full) noexcept;
+	void                                          RefreshGpuLineSlot(GpuLineSlot& slot, uint64_t page) noexcept;
 	void NoteGpuLines(uint64_t vaddr, uint64_t size) noexcept;
 	void ApplyPendingReplayedWrites();
 	void ForgetCurrentGpuLines(uint64_t vaddr, uint64_t size) noexcept;
@@ -559,9 +580,19 @@ private:
 	RangeSet                                          m_heap_table_writes;
 	RangeSet                                          m_heap_shader_writes;
 	std::vector<uint8_t>                              m_heap_bytes;
-	static constexpr size_t                           StaleRingSize = 32;
-	std::array<std::atomic<uint64_t>, StaleRingSize * 2> m_stale_ring {};
-	std::atomic<uint32_t>                             m_stale_ring_next {0};
+	struct RefaultRange {
+		uint64_t begin = 0;
+		uint64_t end = 0;
+		int64_t expires = 0;
+	};
+	mutable Common::AnnotatedMutex                    m_refault_mutex;
+	std::array<RefaultRange, 32>                       m_stale_ring KYTY_GUARDED_BY(m_refault_mutex) {};
+	std::array<RefaultRange, 256>                      m_refault_ring KYTY_GUARDED_BY(m_refault_mutex) {};
+	uint64_t                                          m_stale_ring_next KYTY_GUARDED_BY(m_refault_mutex) = 0;
+	uint64_t                                          m_refault_ring_next KYTY_GUARDED_BY(m_refault_mutex) = 0;
+	bool                                              NoteRefaultedBlocks(uint64_t vaddr, uint64_t size);
+	void                                              ForgetRefaultedBlocks(uint64_t vaddr, uint64_t size, bool age_eviction = false);
+	void                                              KeepRefaultedBlocks(GuestMirror::Runs& victims) const;
 	MemoryTracker                                     m_memory_tracker;
 	GpuWriteEpochTracker                              m_gpu_write_epochs {TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE, TRACKER_REGION_SIZE};
 	uint64_t                                          m_readback_count = 0;
@@ -577,6 +608,7 @@ private:
 	std::vector<InFlightReadback>                     m_inflight_readbacks;
 	uint64_t                                          m_next_readback_batch    = 0;
 	uint64_t                                          m_device_address_tick    = 0;
+	uint64_t                                          m_device_address_epoch   = 0;
 	bool                                              m_device_address_pending = false;
 	struct ReadbackQueue {
 		vk::CommandPool         pool    = nullptr;
@@ -613,6 +645,7 @@ private:
 	                                  std::span<const ReadbackQueueRead::Follower> followers);
 	void CompleteMainQueueRelease(uint64_t vaddr, uint64_t size, uint64_t pages_begin, uint64_t pages_end,
 	                              uint64_t tick, bool is_write);
+	void CompleteFollowerPages(std::span<const ReadbackQueueRead::Follower> followers);
 	struct MirrorLine {
 		uint32_t slot       = 0;
 		uint64_t tick       = 0;

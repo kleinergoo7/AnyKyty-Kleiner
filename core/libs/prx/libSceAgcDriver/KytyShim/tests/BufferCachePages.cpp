@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <span>
 
 namespace Libs::Graphics {
@@ -41,10 +42,39 @@ struct BufferCacheTestAccess {
 
 	static void ClearGpuRangeAndRelease(BufferCache& cache, uint64_t vaddr, uint64_t size, uint64_t page_begin,
 	                                    uint64_t page_end) {
+		std::lock_guard readback_lock(cache.m_readback_state_mutex);
 		if (cache.m_gpu_modified_ranges.Subtract(vaddr, size)) {
 			cache.NoteGpuModifiedChange(vaddr, size, false);
 		}
 		cache.ReleaseReadback(vaddr, size, page_begin, page_end, 0, false);
+	}
+
+	static void NoteLargeGpuRange(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		std::lock_guard readback_lock(cache.m_readback_state_mutex);
+		if (cache.m_gpu_modified_ranges.Add(vaddr, size)) {
+			cache.NoteGpuModifiedChange(vaddr, size, true);
+		}
+	}
+
+	static void ClearGpuRangeAndForget(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		std::lock_guard readback_lock(cache.m_readback_state_mutex);
+		if (cache.m_gpu_modified_ranges.Subtract(vaddr, size)) {
+			cache.NoteGpuModifiedChange(vaddr, size, false);
+		}
+		cache.ForgetCurrentGpuLines(vaddr, size);
+	}
+
+	static void SubtractGpuRangeOnly(BufferCache& cache, uint64_t vaddr, uint64_t size) {
+		std::lock_guard readback_lock(cache.m_readback_state_mutex);
+		if (cache.m_gpu_modified_ranges.Subtract(vaddr, size)) {
+			cache.NoteGpuModifiedChange(vaddr, size, false);
+		}
+	}
+
+	static void CompleteFollowerPage(BufferCache& cache, uint64_t page) {
+		std::lock_guard readback_lock(cache.m_readback_state_mutex);
+		const BufferCache::ReadbackQueueRead::Follower follower {.page = page};
+		cache.CompleteFollowerPages(std::span(&follower, 1));
 	}
 };
 
@@ -382,6 +412,121 @@ const char* CheckPartialReadbackCleansGpuLines(BufferCache& buffers, uint64_t bl
 	return nullptr;
 }
 
+const char* CheckSubLineGpuPrecision(BufferCache& buffers, uint64_t block) {
+	const auto page = block;
+	(void)buffers.ObtainRange(page, 4, true);
+	if (buffers.NoGpuBytesNow(page, 4)) {
+		return "a 4-byte GPU write did not mark its own dword dirty";
+	}
+	if (!buffers.NoGpuBytesNow(page + 4, 4) || !buffers.NoGpuBytesNow(page + 16, 16)) {
+		return "a 4-byte GPU write stained neighbouring clean dwords in the same 64-byte line";
+	}
+	BufferCacheTestAccess::NoteLargeGpuRange(buffers, page + 3, 2);
+	if (buffers.NoGpuBytesNow(page, 4) || buffers.NoGpuBytesNow(page + 4, 4) || !buffers.NoGpuBytesNow(page + 8, 4)) {
+		return "an unaligned GPU write missed a straddled dword or stained the next dword";
+	}
+	(void)buffers.ObtainRange(page + 64, 64, true);
+	if (buffers.NoGpuBytesNow(page + 64, 32) || buffers.NoGpuBytesNow(page + 96, 32)) {
+		return "a full 64-byte GPU write did not mark both halves dirty";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page + 64, 32, page, page + Page);
+	if (!buffers.NoGpuBytesNow(page + 64, 32) || buffers.NoGpuBytesNow(page + 96, 32)) {
+		return "cleaning half of a full 64-byte dirty line lost exact dword state";
+	}
+	(void)buffers.ObtainRange(page + 128, 4, true);
+	if (!buffers.NoGpuBytesNow(page + 132, 4)) {
+		return "a new partial write did not leave the adjacent dword clean";
+	}
+	(void)buffers.ObtainRange(page + 128, 64, true);
+	if (buffers.NoGpuBytesNow(page + 132, 4) || buffers.NoGpuBytesNow(page + 188, 4)) {
+		return "upgrading a partial line to a full 64-byte write left dwords clean";
+	}
+	(void)buffers.ObtainRange(page + 192, 32, true);
+	(void)buffers.ObtainRange(page + 256, 32, true);
+	BufferCacheTestAccess::SubtractGpuRangeOnly(buffers, page + 192, 32);
+	if (buffers.NoGpuBytesNow(page + 192, 32)) {
+		return "subtracting modified range cleared current GPU line before follower completion";
+	}
+	BufferCacheTestAccess::CompleteFollowerPage(buffers, page);
+	if (!buffers.NoGpuBytesNow(page + 192, 32) || buffers.NoGpuBytesNow(page + 256, 32)) {
+		return "a partial-page follower cleanup failed to clear only the downloaded range";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndRelease(buffers, page, Page, page, page + Page);
+	if (!buffers.NoGpuBytesNow(page, Page) || buffers.IsRegionGpuModified(page, Page)) {
+		return "clearing the entire sub-line test page left GPU dirty state behind";
+	}
+	return nullptr;
+}
+
+const char* CheckLargeGpuLineRangeClears(BufferCache& buffers) {
+	constexpr uint64_t LargeBase = 0x4000000000ull;
+	constexpr uint64_t LargeSize = ((uint64_t {1} << 16u) + 1u) * Page;
+	BufferCacheTestAccess::NoteLargeGpuRange(buffers, LargeBase, LargeSize);
+	if (buffers.NoGpuBytesNow(LargeBase, 4) || buffers.NoGpuBytesNow(LargeBase + LargeSize - 4, 4)) {
+		return "a large GPU write range did not report dirty across its span";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, LargeBase, LargeSize - Page);
+	if (!buffers.NoGpuBytesNow(LargeBase, 4)) {
+		return "a cleared prefix of a large GPU write range remained marked dirty";
+	}
+	if (buffers.NoGpuBytesNow(LargeBase + LargeSize - 4, 4)) {
+		return "demoting a large GPU write range lost the remaining dirty tail page";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, LargeBase + LargeSize - Page, Page);
+	if (!buffers.NoGpuBytesNow(LargeBase + LargeSize - 4, 4)) {
+		return "clearing the tail page of a demoted large GPU write range left it dirty";
+	}
+	return nullptr;
+}
+
+const char* CheckGpuDwordSlotReclamation(BufferCache& buffers) {
+	constexpr uint64_t StartPage = 0x5000000000ull >> 12u;
+	constexpr auto     bucket_of = [](uint64_t page) {
+		return static_cast<size_t>((page * 0x9e3779b97f4a7c15ull) >> 50u) & ~size_t {7};
+	};
+	const size_t             target_bucket = bucket_of(StartPage);
+	std::array<uint64_t, 17> pages {};
+	size_t                   found = 0;
+	for (uint64_t page = StartPage; found < pages.size(); ++page) {
+		if (bucket_of(page) == target_bucket) {
+			pages[found++] = page;
+		}
+	}
+	for (size_t i = 0; i < 16u; ++i) {
+		const auto addr = pages[i] << 12u;
+		BufferCacheTestAccess::NoteLargeGpuRange(buffers, addr, 4);
+		if (buffers.NoGpuBytesNow(addr, 4) || !buffers.NoGpuBytesNow(addr + 4, 4)) {
+			return "clearing pages did not reclaim GpuDwordSlot entries for later colliding pages";
+		}
+		BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, addr, Page);
+		if (!buffers.NoGpuBytesNow(addr, Page)) {
+			return "clearing a partial-dirty page left GPU dirty state behind";
+		}
+	}
+	for (size_t i = 0; i < 16u; ++i) {
+		const auto addr = pages[i] << 12u;
+		BufferCacheTestAccess::NoteLargeGpuRange(buffers, addr, 4);
+		if (!buffers.NoGpuBytesNow(addr + 4, 4)) {
+			return "partial dirty page lost 4-byte precision before full-line upgrade";
+		}
+		BufferCacheTestAccess::NoteLargeGpuRange(buffers, addr, 64);
+		BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, addr + 64, 64);
+		if (buffers.NoGpuBytesNow(addr, 64) || !buffers.NoGpuBytesNow(addr + 64, 64)) {
+			return "full-line upgrade reclamation corrupted kept full-line state";
+		}
+	}
+	const auto extra = pages[16] << 12u;
+	BufferCacheTestAccess::NoteLargeGpuRange(buffers, extra, 4);
+	if (buffers.NoGpuBytesNow(extra, 4) || !buffers.NoGpuBytesNow(extra + 4, 4)) {
+		return "full-line upgrade did not reclaim GpuDwordSlot entries for another colliding page";
+	}
+	BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, extra, Page);
+	for (size_t i = 0; i < 16u; ++i) {
+		BufferCacheTestAccess::ClearGpuRangeAndForget(buffers, pages[i] << 12u, Page);
+	}
+	return nullptr;
+}
+
 int Report(const char* failure) {
 	if (failure == nullptr) {
 		return 0;
@@ -428,6 +573,15 @@ int CheckBufferCachePages(Libs::Graphics::GraphicContext& graphics, uint64_t add
 	}
 	if (failures == 0) {
 		failures += Report(CheckPartialReadbackCleansGpuLines(buffers, BlockAt(address, 2)));
+	}
+	if (failures == 0) {
+		failures += Report(CheckSubLineGpuPrecision(buffers, BlockAt(address, 2)));
+	}
+	if (failures == 0) {
+		failures += Report(CheckLargeGpuLineRangeClears(buffers));
+	}
+	if (failures == 0) {
+		failures += Report(CheckGpuDwordSlotReclamation(buffers));
 	}
 	const auto last = scheduler.CurrentTick();
 	scheduler.Wait(last);

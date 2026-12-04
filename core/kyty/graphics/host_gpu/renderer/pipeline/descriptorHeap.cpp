@@ -127,6 +127,15 @@ DescriptorHeap::DescriptorHeap(GraphicContext& graphics, MasterSemaphore& master
     : m_graphics(graphics), m_master_semaphore(master_semaphore) {
 	CreateDescriptorPool(DescriptorPoolSizes);
 	CreateRuntimeTableLayout();
+	if (m_graphics.ray_query_enabled && m_graphics.driver_id == vk::DriverId::eAmdProprietary) {
+		const vk::DescriptorSetLayoutBinding binding {
+		    0u, vk::DescriptorType::eAccelerationStructureKHR, 1u, vk::ShaderStageFlagBits::eAll, nullptr};
+		vk::DescriptorSetLayoutCreateInfo layout_info {};
+		layout_info.bindingCount = 1;
+		layout_info.pBindings    = &binding;
+		EXIT_IF(m_graphics.device.createDescriptorSetLayout(&layout_info, nullptr, &m_graphics.ray_query_layout) !=
+		        vk::Result::eSuccess);
+	}
 }
 
 void DescriptorHeap::CreateRuntimeTableLayout() {
@@ -320,8 +329,10 @@ DescriptorHeap::~DescriptorHeap() {
 	for (const auto& pool: m_table_spare) MemoryTelemetry::Destroy(m_graphics.device, pool.pool);
 	if (m_graphics.runtime_table_layout) m_graphics.device.destroyDescriptorSetLayout(m_graphics.runtime_table_layout, nullptr);
 	if (m_graphics.empty_set_layout) m_graphics.device.destroyDescriptorSetLayout(m_graphics.empty_set_layout, nullptr);
+	if (m_graphics.ray_query_layout) m_graphics.device.destroyDescriptorSetLayout(m_graphics.ray_query_layout, nullptr);
 	m_graphics.runtime_table_layout = nullptr;
 	m_graphics.empty_set_layout     = nullptr;
+	m_graphics.ray_query_layout     = nullptr;
 	m_graphics.runtime_table_limit  = 0;
 	ShaderRecompiler::IR::SetRuntimeImageTableLimit(0);
 	MemoryTelemetry::Destroy(m_graphics.device, m_current_pool.pool);

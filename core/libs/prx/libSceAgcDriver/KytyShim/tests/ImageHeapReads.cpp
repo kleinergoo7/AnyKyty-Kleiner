@@ -60,6 +60,23 @@ struct ImageHeapReadsTestAccess {
 	static bool Crowded(const ImageHeap& heap) { return heap.m_crowded; }
 	static void MarkRead(ImageHeap& heap, uint32_t slot) { heap.m_read_stamps.Mark(slot); }
 	static void Fill(ImageHeap& heap, CommandBuffer& command) { heap.RecordFills(command); }
+	struct SaturationBackup {
+		uint32_t slots_kept_from_tables = 0;
+		uint32_t slots_kept_for_lists   = 0;
+	};
+	static SaturationBackup g_saturation_backup;
+	static void             SaturateHeap(ImageHeap& heap) {
+		g_saturation_backup = {
+		    .slots_kept_from_tables = heap.m_slots_kept_from_tables,
+		    .slots_kept_for_lists   = heap.m_slots_kept_for_lists,
+		};
+		heap.m_slots_kept_from_tables = heap.m_capacity;
+		heap.m_slots_kept_for_lists   = heap.m_capacity;
+	}
+	static void RestoreHeap(ImageHeap& heap) {
+		heap.m_slots_kept_from_tables = g_saturation_backup.slots_kept_from_tables;
+		heap.m_slots_kept_for_lists   = g_saturation_backup.slots_kept_for_lists;
+	}
 	static void AdmitLate(ImageHeap& heap, const ImageHeapSlots::Miss& miss) { heap.AdmitLate(miss); }
 	static const ImageHeap::View* ViewOf(const ImageHeap& heap, uint64_t slots) {
 		for (const auto& memory: heap.m_memories) {
@@ -108,6 +125,7 @@ struct ImageHeapReadsTestAccess {
 		heap.m_free.push_back(index);
 	}
 	static bool CanSpill(const GraphicContext& graphics) { return graphics.spill_allocator != nullptr; }
+	static uint64_t Updates(const ImageHeap& heap) { return heap.m_cost_total.updates + heap.m_cost.updates; }
 
 	static std::string Views(const ImageHeap& heap, uint32_t slot) {
 		std::string text = " profiles " + std::to_string(heap.m_elements[slot].table_profiles.size()) + ", views";
@@ -135,6 +153,8 @@ struct ImageHeapReadsTestAccess {
 	}
 };
 
+inline ImageHeapReadsTestAccess::SaturationBackup ImageHeapReadsTestAccess::g_saturation_backup {};
+
 namespace ImageHeapReadsHelpers {
 
 ImageId ImageOf(const ImageHeap& heap, uint32_t slot) {
@@ -147,6 +167,14 @@ const Buffer* SlotBuffer(const ImageHeap& heap, uint64_t address) {
 
 void Fill(ImageHeap& heap, CommandBuffer& command) {
 	ImageHeapReadsTestAccess::Fill(heap, command);
+}
+
+void SaturateHeap(ImageHeap& heap) {
+	ImageHeapReadsTestAccess::SaturateHeap(heap);
+}
+
+void RestoreHeap(ImageHeap& heap) {
+	ImageHeapReadsTestAccess::RestoreHeap(heap);
 }
 
 }
@@ -816,6 +844,22 @@ void CheckReads(GraphicContext& graphics, uint64_t address, uint64_t bytes) {
 		Check(slots[texture] != 0u && static_cast<bool>(images[texture]), "each texture resolves to a heap slot and an image");
 	}
 	if (!std::ranges::all_of(images, [](ImageId id) { return static_cast<bool>(id); })) return;
+	auto*      layout_image = Access::Find(textures, images[Read]);
+	const auto updates      = Access::Updates(heap);
+	layout_image->LayoutChanged(true, true);
+	heap.BeginDraw();
+	Check(heap.Acquire(request, view), "the table is drawn again after a layout-only change");
+	heap.Rebind(executor);
+	Check(Access::Updates(heap) == updates, "a layout-only change of a heap texture does not update the image");
+	Check(Access::Slot(heap, values[Read]) == slots[Read] && Access::ImageOf(heap, slots[Read]) == images[Read],
+	      "a layout-only change keeps the slot and the image of the texture");
+	layout_image->LayoutChanged(true, true);
+	layout_image->MarkCpuDirty();
+	heap.BeginDraw();
+	Check(heap.Acquire(request, view), "the table is drawn again after a layout and a content change");
+	heap.Rebind(executor);
+	Check(Access::Updates(heap) == updates + 1u && !layout_image->IsCpuDirty(),
+	      "a content change of a texture is not hidden by a layout-only change of the same texture");
 	Access::Find(textures, images[Target])->usage.render_target = true;
 	Access::Find(textures, images[Written])->MarkGpuModified();
 	const auto before = ReadImage(scheduler, graphics, *Access::Find(textures, images[Unread]));

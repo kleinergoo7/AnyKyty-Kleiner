@@ -83,6 +83,11 @@ struct TestVulkanDevice {
 		return Initialize();
 	}
 
+	const char* InitializeWithUniformBufferStandardLayout(bool require_tiling, bool sparse) {
+		requireUniformBufferStandardLayout = true;
+		return Initialize(require_tiling, sparse);
+	}
+
 	~TestVulkanDevice() {
 		if (graphics.allocator != nullptr) {
 			graphics.DestroyAllocator();
@@ -97,6 +102,7 @@ struct TestVulkanDevice {
 
 private:
 	bool driverCacheProbe = false;
+	bool requireUniformBufferStandardLayout = false;
 
 	bool InitializeDevice(vk::PhysicalDevice physical, bool require_tiling, bool sparse, bool report_budget, bool measure_acceleration_storage, bool markers) {
 		vk::PhysicalDeviceVulkan12Properties limits {};
@@ -137,8 +143,11 @@ private:
 				return std::string_view(e.extensionName.data()) == name;
 			});
 		};
-		vk::PhysicalDeviceAccelerationStructureFeaturesKHR structures {};
-		const bool query_structures = measure_acceleration_storage && has_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+		vk::PhysicalDeviceRayQueryFeaturesKHR              ray_query {};
+		vk::PhysicalDeviceAccelerationStructureFeaturesKHR structures {.pNext = &ray_query};
+		const bool query_structures = measure_acceleration_storage &&
+		                              has_extension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) &&
+		                              has_extension(VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
 		                              has_extension(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
 		vk::PhysicalDeviceRobustness2FeaturesEXT supported_robustness {.pNext = query_structures ? &structures : nullptr};
 		vk::PhysicalDeviceVulkan12Features supported12 {.pNext = &supported_robustness};
@@ -161,6 +170,7 @@ private:
 		    !supported12.descriptorBindingSampledImageUpdateAfterBind ||
 		    !supported12.descriptorBindingUpdateUnusedWhilePending ||
 		    !supported12.descriptorBindingPartiallyBound || !supported12.hostQueryReset ||
+		    (requireUniformBufferStandardLayout && !supported12.uniformBufferStandardLayout) ||
 		    !supported12.timelineSemaphore || !supported12.bufferDeviceAddress ||
 		    !supported13.synchronization2 || !supported13.dynamicRendering) {
 			return false;
@@ -176,6 +186,7 @@ private:
 		    .descriptorBindingPartiallyBound = VK_TRUE,
 		    .descriptorBindingVariableDescriptorCount = supported12.descriptorBindingVariableDescriptorCount,
 		    .runtimeDescriptorArray = supported12.runtimeDescriptorArray,
+		    .uniformBufferStandardLayout = requireUniformBufferStandardLayout,
 		    .hostQueryReset = VK_TRUE,
 		    .timelineSemaphore = VK_TRUE,
 		    .bufferDeviceAddress = VK_TRUE};
@@ -242,11 +253,13 @@ private:
 		const bool host_memory = host_pointer_import && has_extension(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
 		const bool budget = (report_budget || measure_acceleration_storage) && has_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 		if (budget) enabled_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-		acceleration_storage = structures.accelerationStructure;
+		acceleration_storage = structures.accelerationStructure && ray_query.rayQuery;
 		if (acceleration_storage) {
 			enabled_extensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+			enabled_extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
 			enabled_extensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
-			structures = vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE};
+			ray_query  = vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE};
+			structures = vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.pNext = &ray_query, .accelerationStructure = VK_TRUE};
 			robustness.pNext = &structures;
 		}
 		if (layouts.unifiedImageLayouts) {
