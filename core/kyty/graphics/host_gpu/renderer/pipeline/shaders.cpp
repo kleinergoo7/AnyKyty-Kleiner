@@ -1368,6 +1368,9 @@ public:
 
 	vk::Result Create(vk::PipelineCache cache, vk::PipelineLayout layout, vk::PipelineCreateFlags flags,
 	                  vk::Pipeline& out, bool probe = false) {
+		const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
+		if (!lookup && !probe) t_driver_cache_written = false;
+		m_restored = false;
 		if (m_missing) return vk::Result::eErrorInitializationFailed;
 		pipeline_info.layout = layout;
 		const ScopedDriverCreation creation(
@@ -1376,9 +1379,7 @@ public:
 		for (const auto* stage: m_stages) {
 			t_driver_creation.words += stage != nullptr ? stage->spirv_words : 0;
 		}
-		m_restored = false;
 		if (PipelineBinariesUsable(m_graphics) && !(m_graphics.fn_get_shader_info && mesh && m_stages[3])) {
-			const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
 			const char* mode = "none";
 			pipeline_info.flags = flags;
 			const auto cache_mode = probe    ? ComputePipelineCacheMode::Probe
@@ -1393,10 +1394,6 @@ public:
 			}
 		}
 		if (probe) return vk::Result::ePipelineCompileRequired;
-		const bool lookup = static_cast<bool>(flags & vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired);
-		if (!lookup) {
-			t_driver_cache_written = false;
-		}
 		if (lookup && (!cache || !m_graphics.pipeline_cache_lookup_enabled)) return vk::Result::ePipelineCompileRequired;
 		const auto create = [&](vk::PipelineCreateFlags create_flags) {
 			pipeline_info.flags = create_flags;

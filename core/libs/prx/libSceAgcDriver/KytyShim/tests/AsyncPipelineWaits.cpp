@@ -165,7 +165,7 @@ struct PipelineCacheTestAccess {
 	}
 	static vk::PipelineCache DriverCache(const PipelineCache& cache) { return cache.m_driver_cache; }
 	static void InstallDriverCache(PipelineCache& cache, vk::PipelineCache driver_cache) {
-		if (cache.m_driver_cache) cache.m_graphics.device.destroyPipelineCache(cache.m_driver_cache, nullptr);
+		MemoryTelemetry::Destroy(cache.m_graphics.device, cache.m_driver_cache);
 		cache.m_driver_cache = driver_cache;
 	}
 	static void WarmDriverCache(PipelineCache& cache, const ShaderModule& module) {
@@ -1814,7 +1814,7 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 		                                whole_pipe);
 		Require(whole_result == vk::Result::eSuccess && whole_pipe != nullptr,
 		        "could not warm whole graphics pipeline");
-		graphics.device.destroyPipeline(whole_pipe, nullptr);
+		MemoryTelemetry::Destroy(graphics.device, whole_pipe);
 
 		size_t size = 0;
 		Require(graphics.device.getPipelineCacheData(Access::DriverCache(warm_cache), &size, nullptr) ==
@@ -1830,22 +1830,27 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 
 	const vk::PipelineCacheCreateInfo cache_info {.initialDataSize = cache_bytes.size(),
 	                                              .pInitialData    = cache_bytes.data()};
-	vk::PipelineCache                 warmed_cache = nullptr;
-	Require(graphics.device.createPipelineCache(&cache_info, nullptr, &warmed_cache) == vk::Result::eSuccess,
-	        "could not create second driver cache from warmed data");
-
 	PipelineCache second_cache(graphics, &heap, {}, true, 1, 1);
+	vk::PipelineCache                 warmed_cache = nullptr;
+	Require(MemoryTelemetry::Create(graphics.device, cache_info, warmed_cache) == vk::Result::eSuccess,
+	        "could not create second driver cache from warmed data");
 	Access::InstallDriverCache(second_cache, warmed_cache);
 
-	vk::Pipeline probe_pipe = nullptr;
-	const auto   probe_result =
-	    CreateGraphicsPipelineWhole(graphics, whole_layout, key, draw.stages, warmed_cache,
-	                                vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired, probe_pipe);
-	if (probe_pipe) MemoryTelemetry::Destroy(graphics.device, probe_pipe);
-	if (probe_result != vk::Result::eSuccess || !probe_pipe) {
-		std::printf("%s: skipped driver cache hit restored check, driver did not serve a warm lookup\n", Name);
-		return;
-	}
+	struct RestoreCreate {
+		const PFN_vkCreateGraphicsPipelines create = VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines;
+		~RestoreCreate() { VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = create; }
+	} restore_create;
+	VULKAN_HPP_DEFAULT_DISPATCHER.vkCreateGraphicsPipelines = StartupGatedCreateGraphicsPipelines;
+	const auto check_create = [](bool restored) {
+		std::lock_guard lock(g_startup_gate.mutex);
+		const auto creates = g_startup_gate.graphics_created;
+		const auto lookups = g_startup_gate.graphics_lookups;
+		Check(lookups == 1 && (creates == 1 || creates == 2),
+		      "graphics create did not issue one no-compile probe before its optional full create");
+		Check(restored == (creates == lookups), "graphics create misclassified its driver cache result");
+		Check(ConsumeDriverCacheWritten() == (creates > lookups),
+		      "graphics create did not mark the driver cache written according to its full create");
+	};
 
 	GraphicsDefects::NoteDrawing();
 	const auto defects_before = GraphicsDefects::Total();
@@ -1854,12 +1859,12 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 		PipelineCache::Pipeline part_layout;
 		CreateGraphicsLibraryLayout(graphics, part_layout, draw.stages, part);
 		LayoutGuard part_guard {draw, part_layout};
+		g_startup_gate.Reset();
 		auto built =
 		    CreateGraphicsPipelineLibrary(graphics, part_layout.pipeline_layout, false, key, draw.stages, part,
 		                                  warmed_cache, {});
 		Check(built.pipeline != nullptr, "warmed graphics library create returned null pipeline");
-		Check(built.restored, "warmed graphics library create was not marked restored");
-		Check(!ConsumeDriverCacheWritten(), "warmed graphics library create marked driver cache written");
+		check_create(built.restored);
 		MemoryTelemetry::Destroy(graphics.device, built.pipeline);
 		for (const auto module: built.owned_modules) {
 			if (module) graphics.device.destroyShaderModule(module, nullptr);
@@ -1868,19 +1873,23 @@ void DriverCacheHitOnGraphicsCreateIsRestored(GraphicContext& graphics) {
 
 	vk::Pipeline whole_hit      = nullptr;
 	bool         whole_restored = false;
+	g_startup_gate.Reset();
 	const auto   whole_result =
 	    CreateGraphicsPipelineWhole(graphics, whole_layout, key, draw.stages, warmed_cache, {}, whole_hit,
 	                                &whole_restored);
 	Check(whole_result == vk::Result::eSuccess && whole_hit != nullptr,
 	      "warmed whole graphics create failed");
-	Check(whole_restored, "warmed whole graphics create was not marked restored");
-	Check(!ConsumeDriverCacheWritten(), "warmed whole graphics create marked driver cache written");
+	check_create(whole_restored);
 	MemoryTelemetry::Destroy(graphics.device, whole_hit);
 
+	g_startup_gate.Reset();
 	Check(Access::WarmGraphicsShaderLibraries(second_cache, key, draw.stages),
 	      "warmed recorded graphics shader libraries failed");
-	Check(GraphicsDefects::Total() == defects_before,
-	      "driver cache hits during graphics library create reported false compile defects");
+	std::lock_guard lock(g_startup_gate.mutex);
+	Check(g_startup_gate.graphics_lookups == 2, "recorded shader libraries did not each probe once");
+	Check(GraphicsDefects::Total() - defects_before ==
+	          g_startup_gate.graphics_created - g_startup_gate.graphics_lookups,
+	      "recorded shader library defects did not match the number of full driver creates");
 }
 
 int Run(GraphicContext& graphics) {
