@@ -251,16 +251,19 @@ void WalkerCodePages() {
 #endif
 }
 
-uint32_t g_counting_reads = 0;
+uint32_t g_counting_reads  = 0;
+bool     g_execute_read_ok = false;
 
 IR::SrtWalkerPage CountingWalkerPage(uint64_t, bool, const uint8_t*& backing) {
 	backing = nullptr;
 	return IR::SrtWalkerPage::PerLoad;
 }
 
-bool CountingWalkerRead(uint64_t, uint32_t&, bool, const uint8_t*) {
+bool CountingWalkerRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
 	++g_counting_reads;
-	return false;
+	if (!g_execute_read_ok || address != reinterpret_cast<uint64_t>(&g_guest.word)) return false;
+	value = 9u;
+	return true;
 }
 
 void AheadFaultShortCircuitsSubsequentProbes() {
@@ -274,14 +277,6 @@ void AheadFaultShortCircuitsSubsequentProbes() {
 	Check(!walk.ok, "an ahead walk whose descriptor load fails is refused");
 	Check(g_counting_reads == 1u,
 	      "subsequent SRT loads short-circuit after the first fault (count " + std::to_string(g_counting_reads) + ")");
-}
-
-bool g_execute_read_ok = false;
-
-bool ExecuteWalkerRead(uint64_t address, uint32_t& value, bool, const uint8_t*) {
-	if (!g_execute_read_ok || address != reinterpret_cast<uint64_t>(&g_guest.word)) return false;
-	value = 9u;
-	return true;
 }
 
 Walk ExecuteWalk(const IR::ResourcePlan& plan, bool defer) {
@@ -304,7 +299,7 @@ void ExecuteDefersFlatLoads() {
 	                            0x56u);
 	const auto target = StorageSharp(TargetAddress, Records * 4u);
 	g_guest.sharps[0] = target;
-	IR::SetSrtWalkerGuestMemory({&CountingWalkerPage, &ExecuteWalkerRead});
+	IR::SetSrtWalkerGuestMemory({&CountingWalkerPage, &CountingWalkerRead});
 	auto& deferred     = IR::SrtDeferredSlotsOfThread();
 	g_execute_read_ok  = false;
 	const auto direct  = ExecuteWalk(plan, false);
