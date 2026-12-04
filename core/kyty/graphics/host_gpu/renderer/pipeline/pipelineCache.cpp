@@ -4539,8 +4539,9 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 #if defined(ANYPS5_KYTY)
 				if (!CreateGraphicsPipelineFast(pipeline, job.key, job.stages)) {
 					const auto whole = std::chrono::steady_clock::now();
-					CreatePipelineInternal(m_graphics, pipeline, job.key, job.stages, m_driver_cache);
-					NoteWholeGraphicsCompile(job.stages, whole);
+					bool restored = false;
+					CreatePipelineInternal(m_graphics, pipeline, job.key, job.stages, m_driver_cache, &restored);
+					if (!restored) NoteWholeGraphicsCompile(job.stages, whole);
 				}
 #else
 				CreatePipelineInternal(m_graphics, pipeline, job.key, job.stages, m_driver_cache);
@@ -5834,8 +5835,9 @@ bool PipelineCache::CompileGraphicsPipeline(Pipeline& pipeline, const GraphicsPi
 		PipelineRouteNote() = nullptr;
 		if (!CreateGraphicsPipelineFast(created.pipeline, key, stages)) {
 			const auto whole = std::chrono::steady_clock::now();
-			CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache);
-			NoteWholeGraphicsCompile(stages, whole);
+			bool restored = false;
+			CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache, &restored);
+			if (!restored) NoteWholeGraphicsCompile(stages, whole);
 		}
 #else
 		CreatePipelineInternal(m_graphics, created.pipeline, key, stages, m_driver_cache);
@@ -5919,10 +5921,11 @@ bool PipelineCache::CreateGraphicsPipelineFast(Pipeline& pipeline, const Graphic
 		return true;
 	}
 	route = "whole-failed-link";
-	const auto whole  = std::chrono::steady_clock::now();
-	const auto result = CreateGraphicsPipelineWhole(m_graphics, pipeline, key, stages, m_driver_cache, {},
-	                                                pipeline.pipeline);
-	NoteWholeGraphicsCompile(stages, whole);
+	bool       restored = false;
+	const auto whole    = std::chrono::steady_clock::now();
+	const auto result   = CreateGraphicsPipelineWhole(m_graphics, pipeline, key, stages, m_driver_cache, {},
+	                                                  pipeline.pipeline, &restored);
+	if (!restored) NoteWholeGraphicsCompile(stages, whole);
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkCreateGraphicsPipelines failed: %s, vs 0x%016" PRIx64 ", ps 0x%016" PRIx64 "\n",
 		     vk::to_string(result).c_str(), stages[0]->info.shader_hash,

@@ -1390,7 +1390,8 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache);
+                            vk::PipelineCache                          driver_cache,
+                            bool*                                      restored = nullptr);
 enum class ComputePipelineCacheMode { Full, Lookup, KnownMiss, Probe };
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& module, vk::PipelineCache driver_cache,
