@@ -154,6 +154,7 @@ ViewportLayout Inspect(const std::vector<uint32_t>& words) {
 	std::set<uint32_t>           per_primitive_variables;
 	std::set<uint32_t>           workgroup_viewport_variables;
 	std::set<uint32_t>           viewport_member_chain_results;
+	std::set<std::pair<uint32_t, uint32_t>> per_primitive_members;
 
 	for (const auto& inst: insts) {
 		const auto& w = inst.words;
@@ -184,28 +185,30 @@ ViewportLayout Inspect(const std::vector<uint32_t>& words) {
 				}
 				break;
 			case spv::OpDecorate:
-				if (w.size() >= 4u) {
+				if (w.size() >= 3u) {
 					const auto decoration = static_cast<spv::Decoration>(w[2]);
-					if (decoration == spv::DecorationSpecId) {
+					if (decoration == spv::DecorationBlock) {
+						// Block has no operand after the decoration word.
+						block_structs.insert(w[1]);
+					} else if (w.size() >= 4u && decoration == spv::DecorationSpecId) {
 						spec_ids[w[1]] = w[3];
-					} else if (decoration == spv::DecorationBuiltIn &&
+					} else if (w.size() >= 4u && decoration == spv::DecorationBuiltIn &&
 					           static_cast<spv::BuiltIn>(w[3]) == spv::BuiltInViewportIndex) {
 						out.standalone_viewport_output = true;
-					} else if (decoration == spv::DecorationBlock) {
-						block_structs.insert(w[1]);
 					}
 				}
 				break;
 			case spv::OpMemberDecorate:
-				if (w.size() >= 5u) {
+				if (w.size() >= 4u) {
 					const auto decoration = static_cast<spv::Decoration>(w[3]);
-					if (decoration == spv::DecorationBuiltIn &&
+					if (w.size() >= 5u && decoration == spv::DecorationBuiltIn &&
 					    static_cast<spv::BuiltIn>(w[4]) == spv::BuiltInViewportIndex) {
 						out.viewport_member_struct = w[1];
 						out.viewport_member_index  = w[2];
-					} else if (decoration == spv::DecorationPerPrimitiveEXT &&
-					           w[1] == out.viewport_member_struct && w[2] == out.viewport_member_index) {
-						out.viewport_member_per_primitive = true;
+					} else if (decoration == spv::DecorationPerPrimitiveEXT) {
+						// PerPrimitiveEXT has no operand after the decoration word. It
+						// can be emitted before the BuiltIn decoration, so match later.
+						per_primitive_members.emplace(w[1], w[2]);
 					}
 				}
 				break;
@@ -288,6 +291,8 @@ ViewportLayout Inspect(const std::vector<uint32_t>& words) {
 		}
 	}
 	out.viewport_struct_is_block = block_structs.contains(out.viewport_member_struct);
+	out.viewport_member_per_primitive =
+	    per_primitive_members.contains({out.viewport_member_struct, out.viewport_member_index});
 	return out;
 }
 
