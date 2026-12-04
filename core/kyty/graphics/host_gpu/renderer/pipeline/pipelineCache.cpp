@@ -1922,10 +1922,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	auto entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
 #if defined(ANYPS5_KYTY)
-		auto& resources = entry->second.resources;
-		resources.gpu_flat_loads.clear();
-		auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
-		if (!deferred.empty()) {
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			auto& resources = entry->second.resources;
+			auto& deferred  = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+			resources.gpu_flat_loads.clear();
 			const bool has_flat =
 			    module.info.bindings.descriptor_counts[static_cast<size_t>(
 			        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;

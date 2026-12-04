@@ -2230,6 +2230,9 @@ PlanScratchRef PlanScratch(const ResourcePlan& plan) {
 
 bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
              std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+#if defined(ANYPS5_KYTY)
+	if (runtime.record_load == nullptr) t_deferred_slots.clear();
+#endif
 	ReadySrtWalker(plan);
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	auto& scratch = PlanScratch(plan).srt_scratch;
