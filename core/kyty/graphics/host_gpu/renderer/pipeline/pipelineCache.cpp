@@ -2171,12 +2171,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 							LockPrograms();
 							entry        = m_program_cache.find(key);
 							m_lookup_key = key;
-							served       = ServeComputeVariant(cached, runtime, push_data_cursor, module);
 						}
 					}
-					if (served != nullptr) {
-						return bind(*served);
-					}
+					return bind(*served);
 				}
 			}
 		}
