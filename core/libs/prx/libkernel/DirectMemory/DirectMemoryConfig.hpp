@@ -16,6 +16,10 @@ namespace Kyty::DirectMemoryConfig {
 
 inline constexpr std::uint64_t DefaultDirectMemoryMib = 13824;
 inline constexpr std::uint64_t MinimumDirectMemoryMib = 16;
+// The only direct-memory ceiling proven with this title is 12438 MiB
+// (GAME_MEMORY_SIZE - the 298 MiB flexible setting). 11264 MiB made the guest
+// assert during early startup. Lower values need KYTY_DIRECT_MEMORY_ALLOW_UNSAFE=1.
+inline constexpr std::uint64_t SafeDirectMemoryMib = 12438;
 
 struct CapDecision {
 	bool          configured = false; // the variable was set (even if invalid)
@@ -28,11 +32,12 @@ struct CapDecision {
 // [MinimumDirectMemoryMib, maximum_mib] is reported as configured but not
 // accepted so the caller can log the exact reason and keep the default.
 [[nodiscard]] inline constexpr CapDecision DecideDirectMemoryCap(std::string_view text,
-                                                                 std::uint64_t  maximum_mib) {
+                                                                 std::uint64_t  maximum_mib,
+                                                                 std::uint64_t  minimum_mib = MinimumDirectMemoryMib) {
 	CapDecision decision;
 	if (text.empty()) return decision;
 	decision.configured = true;
-	if (maximum_mib < MinimumDirectMemoryMib) return decision;
+	if (maximum_mib < minimum_mib || minimum_mib < MinimumDirectMemoryMib) return decision;
 
 	std::uint64_t value  = 0;
 	bool          digits = false;
@@ -43,7 +48,7 @@ struct CapDecision {
 		if (value > (UINT64_MAX - digit) / 10) return decision;
 		value = value * 10 + digit;
 	}
-	if (!digits || value < MinimumDirectMemoryMib || value > maximum_mib) return decision;
+	if (!digits || value < minimum_mib || value > maximum_mib) return decision;
 	decision.accepted = true;
 	decision.mib      = value;
 	return decision;

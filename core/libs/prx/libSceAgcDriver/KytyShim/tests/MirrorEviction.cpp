@@ -496,6 +496,28 @@ void CheckPick() {
 	      "one pass gives back at most its cap of host chunks, whole");
 }
 
+void CheckMirrorLimit() {
+	constexpr uint64_t GiB = 1024 * MiB;
+	Check(MirrorEviction::MirrorOver(8 * GiB, 4 * GiB) == 4 * GiB, "a mirror over its limit asks for the excess");
+	Check(MirrorEviction::MirrorOver(4 * GiB, 4 * GiB) == 0, "a mirror at its limit is left alone");
+	Check(MirrorEviction::MirrorOver(3 * GiB, 4 * GiB) == 0, "a mirror below its limit is left alone");
+	Check(MirrorEviction::MirrorOver(8 * GiB, 0) == 0, "a zero limit disables the bound");
+
+	MirrorEviction::Pacer pacer;
+	for (int fold = 0; fold < 3; fold++) pacer.Fold(pacer.StampAt(1 + fold * Ms));
+	uint64_t seen  = 0;
+	bool     picked = false;
+	const auto sample = [] { return MirrorEviction::Memory {0, 0, 0, 0, 8 * GiB, 4 * GiB}; };
+	const auto pick   = [&](uint64_t over, uint32_t) {
+        picked = true;
+        seen   = over;
+        return over;
+	};
+	const auto pass = [](uint64_t) { return uint64_t {0}; };
+	(void)pacer.Run(10 * Second, sample, pick, pass);
+	Check(picked && seen == 4 * GiB, "the pacer treats a mirror bound limit like device-memory pressure");
+}
+
 void CheckReclaimCadence() {
 	MirrorEviction::Pacer pacer;
 	for (int fold = 0; fold < 3; fold++) pacer.Fold(pacer.StampAt(1 + fold * Ms));
@@ -545,6 +567,7 @@ int main() {
 	CheckChoose();
 	CheckLocate();
 	CheckPick();
+	CheckMirrorLimit();
 	CheckReclaimCadence();
 	CheckAdmission();
 	CheckExploration();

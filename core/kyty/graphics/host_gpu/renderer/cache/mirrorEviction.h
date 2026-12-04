@@ -25,10 +25,12 @@ struct MirrorEviction {
 	static constexpr uint32_t NoChunk    = UINT32_MAX;
 
 	struct Memory {
-		uint64_t usage   = 0;
-		uint64_t target  = 0;
-		int64_t  taken   = 0;
-		uint64_t spilled = 0;
+		uint64_t usage        = 0;
+		uint64_t target       = 0;
+		int64_t  taken        = 0;
+		uint64_t spilled      = 0;
+		uint64_t mirror_bound = 0; // resident mirror blocks, local + spilled
+		uint64_t mirror_limit = 0; // 0 keeps the historical "local target only" behaviour
 	};
 
 	struct Candidate {
@@ -54,6 +56,13 @@ struct MirrorEviction {
 	[[nodiscard]] static constexpr uint64_t Over(uint64_t usage, uint64_t target) noexcept {
 		if (target == 0 || usage + Margin <= target) return 0;
 		return usage + Margin - target;
+	}
+
+	// A mirror limit bounds local and spilled blocks together. The local target alone cannot see
+	// GTT/system chunks, so without this a run can keep several GiB of guest pages duplicated
+	// into host-visible memory while the device-local heap looks comfortable.
+	[[nodiscard]] static constexpr uint64_t MirrorOver(uint64_t bound, uint64_t limit) noexcept {
+		return limit != 0 && bound > limit ? bound - limit : 0;
 	}
 
 	template <typename Bound, typename Device, typename Host>
@@ -287,7 +296,9 @@ struct MirrorEviction {
 			m_check = now_ns;
 			m_fresh = 0;
 			const Memory memory = sample();
-			const auto   over   = Over(memory.usage, memory.target);
+			const auto   local  = Over(memory.usage, memory.target);
+			const auto   mirror = MirrorOver(memory.mirror_bound, memory.mirror_limit);
+			const auto   over   = std::max(local, mirror);
 			m_pressured         = over != 0;
 			if (over == 0 && memory.spilled == 0) return 0;
 			const auto cutoff = Cutoff(StampAt(now_ns));

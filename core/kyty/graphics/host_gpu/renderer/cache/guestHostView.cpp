@@ -1,5 +1,7 @@
 #include "graphics/host_gpu/renderer/cache/guestHostView.h"
 
+#include "graphics/host_gpu/renderer/cache/hostImportPolicy.h"
+
 #include "common/alignment.h"
 #include "common/frameProfile.h"
 #include "common/logging/log.h"
@@ -168,13 +170,13 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 #ifdef __linux__
 	if (!dma_buf_allowed) ::Log::WriteToConsoleAndLog("[kyty-host-view] DMA-BUF imports disabled by KYTY_IMPORT_DMABUF=0\n");
 #endif
-	const char* missing = nullptr;
+	const char* host_pointer_missing = nullptr;
 	if (!host_pointer_allowed) {
-		missing = "KYTY_IMPORT_HOST_POINTER=0 disables host-pointer imports";
+		host_pointer_missing = "KYTY_IMPORT_HOST_POINTER=0 disables host-pointer imports";
 	} else if (!graphics.external_memory_host_enabled) {
-		missing = "the device has no VK_EXT_external_memory_host";
+		host_pointer_missing = "the device has no VK_EXT_external_memory_host";
 	} else if (m_alignment == 0 || !std::has_single_bit(m_alignment)) {
-		missing = "minImportedHostPointerAlignment is not a power of two";
+		host_pointer_missing = "minImportedHostPointerAlignment is not a power of two";
 	} else {
 		const vk::PhysicalDeviceExternalBufferInfo info {.sType      = vk::StructureType::ePhysicalDeviceExternalBufferInfo,
 		                                               .pNext      = nullptr,
@@ -185,13 +187,13 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 		graphics.physical_device.getExternalBufferProperties(&info, &properties);
 		const auto features = properties.externalMemoryProperties.externalMemoryFeatures;
 		if (!(features & vk::ExternalMemoryFeatureFlagBits::eImportable)) {
-			missing = "the device cannot import host memory for a buffer read by device address";
+			host_pointer_missing = "the device cannot import host memory for a buffer read by device address";
 		} else if (features & vk::ExternalMemoryFeatureFlagBits::eDedicatedOnly) {
-			missing = "the device only takes such a buffer as a dedicated allocation, which a host pointer cannot be";
+			host_pointer_missing = "the device only takes such a buffer as a dedicated allocation, which a host pointer cannot be";
 		}
 	}
-	m_host_pointer_import = missing == nullptr;
-	m_enabled = m_host_pointer_import;
+	m_host_pointer_import = host_pointer_missing == nullptr;
+	const char* dma_buf_missing = dma_buf_allowed ? nullptr : "KYTY_IMPORT_DMABUF=0 disables DMA-BUF imports";
 #ifdef __linux__
 	if (dma_buf_allowed && graphics.external_memory_dma_buf_enabled) {
 		const vk::PhysicalDeviceExternalBufferInfo info {.sType      = vk::StructureType::ePhysicalDeviceExternalBufferInfo,
@@ -206,14 +208,31 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 		if (page_size > 0 && std::has_single_bit(static_cast<uint64_t>(page_size)) &&
 		    (features & vk::ExternalMemoryFeatureFlagBits::eImportable) && !(features & vk::ExternalMemoryFeatureFlagBits::eDedicatedOnly)) {
 			m_dma_buf_exporter = ::open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
+			if (m_dma_buf_exporter < 0) {
+				dma_buf_missing = "the device supports DMA-BUF but /dev/udmabuf could not be opened";
+			}
+		} else {
+			dma_buf_missing = "the device cannot import DMA-BUF as a buffer read by device address";
 		}
 		if (m_dma_buf_exporter >= 0) {
 			m_alignment = std::max(m_host_pointer_import ? m_alignment : PageSize, static_cast<uint64_t>(page_size));
-			m_enabled = true;
-			::Log::WriteToConsoleAndLog("[kyty-host-view] DMA-BUF imports enabled for populated guest backing\n");
 		}
+	} else if (dma_buf_allowed) {
+		dma_buf_missing = "the device does not enable VK_EXT_external_memory_dma_buf";
 	}
 #endif
+	const HostImportCapabilities capabilities {
+	    .host_pointer     = m_host_pointer_import,
+	    .dma_buf          = dma_buf_allowed && graphics.external_memory_dma_buf_enabled,
+	    .dma_buf_exporter = m_dma_buf_exporter >= 0,
+	};
+	const auto import_path = PreferredHostImport(capabilities);
+	m_enabled              = import_path != HostImportPath::None;
+	if (import_path == HostImportPath::DmaBuf) {
+		::Log::WriteToConsoleAndLog("[kyty-host-view] DMA-BUF imports enabled for guest backing\n");
+	} else if (import_path == HostImportPath::HostPointer) {
+		::Log::WriteToConsoleAndLog("[kyty-host-view] host-pointer imports enabled (DMA-BUF unavailable)\n");
+	}
 	if (EnvEnabled("KYTY_GUEST_MIRROR_STAGING")) {
 		bool device_local = false;
 		const auto& properties = graphics.physical_device_memory_properties;
@@ -234,10 +253,13 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 		}
 	}
 	if (!m_enabled) {
+		const char* why = host_pointer_missing != nullptr ? host_pointer_missing
+		                  : dma_buf_missing != nullptr    ? dma_buf_missing
+		                                                  : "no import path and no staging fallback is available";
 		::Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-host-view] guest memory is not imported: {}; a dispatch whose reach is not known binds all mapped "
 		    "guest memory in the mirror first\n",
-		    missing != nullptr ? missing : "no import path and no staging fallback is available"));
+		    why));
 	}
 }
 
@@ -565,7 +587,7 @@ bool GuestHostView::ImportPieceDirect(uint8_t* host, uint64_t guest, uint64_t by
 	int         imported_fd = -1;
 	auto        handle = ImportHandle;
 #ifdef __linux__
-	ExportedDmaBuf dma_buf {backing.populated && m_dma_buf_exporter >= 0
+	ExportedDmaBuf dma_buf {m_dma_buf_exporter >= 0
 	                            ? LibKernel::Memory::ExportBackingDmaBuf(m_dma_buf_exporter, host, bytes)
 	                            : -1};
 	const vk::ImportMemoryFdInfoKHR dma_import {.sType      = vk::StructureType::eImportMemoryFdInfoKHR,
@@ -665,9 +687,15 @@ bool GuestHostView::ImportPieceDirect(uint8_t* host, uint64_t guest, uint64_t by
 			ReportImportAudit();
 		}
 	}
-	if (allocated != vk::Result::eSuccess || device.bindBufferMemory(import.buffer, import.memory, 0) != vk::Result::eSuccess) {
+	const auto bound = allocated == vk::Result::eSuccess ? device.bindBufferMemory(import.buffer, import.memory, 0)
+	                                                     : vk::Result::eErrorUnknown;
+	if (allocated != vk::Result::eSuccess || bound != vk::Result::eSuccess) {
+		const auto why = fmt::format("the driver refused its host pages through {} (allocate {}, bind {}, type {}, "
+		                             "type bits 0x{:x})",
+		                             handle == DmaBufHandle ? "DMA-BUF" : "a host pointer", vk::to_string(allocated),
+		                             vk::to_string(bound), type, memory_type_bits);
 		Destroy(import);
-		Refuse(guest, bytes, "the driver refused to import its host pages");
+		Refuse(guest, bytes, why.c_str());
 		return false;
 	}
 	const vk::BufferDeviceAddressInfo address {.sType  = vk::StructureType::eBufferDeviceAddressInfo,

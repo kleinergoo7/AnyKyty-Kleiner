@@ -297,11 +297,17 @@ size_t DirectMemorySize() {
         }
         constexpr std::uint64_t maximumMib = DIRECT_MEMORY_SIZE >> 20u;
         const char* text = std::getenv("KYTY_DIRECT_MEMORY_MB");
-        const auto decision = DecideDirectMemoryCap(text != nullptr ? std::string_view {text} : std::string_view {}, maximumMib);
+        const char* unsafe = std::getenv("KYTY_DIRECT_MEMORY_ALLOW_UNSAFE");
+        const bool allow_unsafe = unsafe != nullptr && std::string_view {unsafe} == "1";
+        const std::uint64_t minimumMib = allow_unsafe ? MinimumDirectMemoryMib : SafeDirectMemoryMib;
+        const auto decision = DecideDirectMemoryCap(text != nullptr ? std::string_view {text} : std::string_view {},
+                                                    maximumMib, minimumMib);
         if (decision.configured && !decision.accepted) {
-            std::fprintf(stderr, "[memory] ignoring KYTY_DIRECT_MEMORY_MB=%s (expected %llu..%llu MiB)\n",
+            std::fprintf(stderr,
+                         "[memory] ignoring KYTY_DIRECT_MEMORY_MB=%s (expected %llu..%llu MiB; "
+                         "set KYTY_DIRECT_MEMORY_ALLOW_UNSAFE=1 to go below the safe floor)\n",
                          text != nullptr ? text : "",
-                         static_cast<unsigned long long>(MinimumDirectMemoryMib),
+                         static_cast<unsigned long long>(minimumMib),
                          static_cast<unsigned long long>(maximumMib));
         } else if (decision.accepted) {
             const size_t capped = ApplyDirectMemoryCap(configured, decision.mib, PS5_PAGE_SIZE);
