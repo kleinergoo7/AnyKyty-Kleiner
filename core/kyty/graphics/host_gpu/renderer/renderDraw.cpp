@@ -2124,7 +2124,7 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 // bound is the real index-buffer capacity (and the host indirect-command limit
 // on the indirect path). Set KYTY_TESS_MAX_PATCHES=N to opt in to a hard cap.
 static uint64_t TessellationPatchDiagnosticCap() {
-	static const uint64_t cap = [] {
+	static const uint64_t cap = [] -> uint64_t {
 		const char* value = std::getenv("KYTY_TESS_MAX_PATCHES");
 		if (value == nullptr || *value == '\0') return std::numeric_limits<uint64_t>::max();
 		char*      end     = nullptr;
