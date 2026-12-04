@@ -312,6 +312,9 @@ struct VramBudgetTestAccess {
 		if (!buffers.m_guest_mirror->IsBound(first)) {
 			return false;
 		}
+		buffers.m_guest_mirror->Age(1);
+		buffers.m_guest_mirror->Use(second, block);
+		buffers.m_guest_mirror->Age(2);
 		const auto given_one = buffers.GiveBackBlocks(block, UINT32_MAX, "test", "test");
 		const bool spared_pinned = given_one == block && buffers.m_guest_mirror->IsBound(first) &&
 		                           !buffers.m_guest_mirror->IsBound(second);
