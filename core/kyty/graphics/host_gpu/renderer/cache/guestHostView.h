@@ -96,12 +96,20 @@ public:
 
 	template <typename Func>
 	void ForEachSource(uint64_t vaddr, uint64_t size, Func&& func) const {
-		auto at = m_imports.upper_bound(vaddr);
-		if (at != m_imports.begin() && std::prev(at)->second.guest + std::prev(at)->second.bytes > vaddr) --at;
-		for (; at != m_imports.end() && at->first < vaddr + size; ++at) {
-			const auto& import = at->second;
-			const auto  begin  = std::max(vaddr, import.guest);
-			const auto  end    = std::min(vaddr + size, import.guest + import.bytes);
+		// Copy the overlapping imports under the map lock, then invoke the callback
+		// unlocked: callbacks can re-enter the view or record GPU work.
+		std::vector<Imported> matches;
+		{
+			std::lock_guard lock(m_imports_mutex);
+			auto at = m_imports.upper_bound(vaddr);
+			if (at != m_imports.begin() && std::prev(at)->second.guest + std::prev(at)->second.bytes > vaddr) --at;
+			for (; at != m_imports.end() && at->first < vaddr + size; ++at) {
+				matches.push_back(at->second);
+			}
+		}
+		for (const auto& import: matches) {
+			const auto begin = std::max(vaddr, import.guest);
+			const auto end   = std::min(vaddr + size, import.guest + import.bytes);
 			func(begin, end - begin, import.buffer, begin - import.guest);
 		}
 	}
@@ -234,6 +242,7 @@ private:
 	Stats                                m_stats;
 
 	mutable std::mutex    m_mutex;
+	mutable std::mutex    m_imports_mutex;
 	std::vector<Imported> m_arrivals;
 	std::deque<std::pair<uint64_t, Imported>> m_retired;
 	uint64_t              m_retired_bytes = 0;
