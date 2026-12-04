@@ -28,6 +28,16 @@ constexpr std::uint32_t Open = 0;
 constexpr std::uint32_t Arming = 1;
 constexpr std::uint32_t Armed = 2;
 constexpr std::uint32_t Opening = 3;
+constexpr std::uint32_t StateMask = 3;
+constexpr std::uint32_t SerialStep = 4;
+
+constexpr std::uint32_t StateOf(std::uint32_t word) {
+    return word & StateMask;
+}
+
+constexpr std::uint32_t With(std::uint32_t word, std::uint32_t state) {
+    return (word & ~StateMask) | state;
+}
 
 void Require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
@@ -62,8 +72,8 @@ LONG CALLBACK HandleFault(EXCEPTION_POINTERS* exception) {
     const auto block = address & ~(BlockBytes - 1);
     for (;;) {
         auto seen = state.load(std::memory_order_acquire);
-        if (seen == Armed) {
-            if (!state.compare_exchange_strong(seen, Opening, std::memory_order_acq_rel)) continue;
+        if (StateOf(seen) == Armed) {
+            if (!state.compare_exchange_strong(seen, With(seen, Opening), std::memory_order_acq_rel)) continue;
             if (probeWatchAtFault.load(std::memory_order_relaxed)) {
                 std::array<void*, BlockPages> written{};
                 ULONG_PTR count = written.size();
@@ -73,10 +83,10 @@ LONG CALLBACK HandleFault(EXCEPTION_POINTERS* exception) {
             DWORD previous;
             if (!VirtualProtect(reinterpret_cast<void*>(block), BlockBytes, PAGE_READWRITE, &previous)) return EXCEPTION_CONTINUE_SEARCH;
             faults.fetch_add(1, std::memory_order_relaxed);
-            state.store(Open, std::memory_order_release);
+            state.store(With(seen, Open), std::memory_order_release);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
-        if (seen == Opening || seen == Arming) {
+        if (StateOf(seen) == Opening || StateOf(seen) == Arming) {
             waits.fetch_add(1, std::memory_order_relaxed);
             YieldProcessor();
             continue;
@@ -154,11 +164,16 @@ public:
     unsigned char* Block(std::size_t index) const { return data + index * BlockBytes; }
     std::atomic<std::uint32_t>& State(std::size_t index) { return region.states[index]; }
 
+    void Set(std::size_t index, std::uint32_t state, bool rearm = false) {
+        auto& word = State(index);
+        word.store(With(word.load(std::memory_order_acquire) + (rearm ? SerialStep : 0), state), std::memory_order_release);
+    }
+
     void Arm(std::size_t index) {
-        State(index).store(Arming, std::memory_order_release);
+        Set(index, Arming, true);
         DWORD previous;
         Require(VirtualProtect(Block(index), BlockBytes, PAGE_READONLY, &previous) != 0, "cannot write-protect a block");
-        State(index).store(Armed, std::memory_order_release);
+        Set(index, Armed);
     }
 
     void Describe() const {
@@ -415,7 +430,7 @@ int WriteWatchExperiment() {
         check(Watched(block, BlockBytes, false) == std::set<std::size_t>{9}, kind, "arming keeps the pages already written");
         DWORD previous;
         Require(VirtualProtect(block, BlockBytes, PAGE_READWRITE, &previous) != 0, "cannot reopen a block");
-        memory.State(1).store(Open);
+        memory.Set(1, Open);
         check(Watched(block, BlockBytes, false) == std::set<std::size_t>{9}, kind, "reopening without a write adds no page");
         memory.Arm(1);
         Require(ResetWriteWatch(block, BlockBytes) == 0, "ResetWriteWatch failed on an armed block");
@@ -478,11 +493,11 @@ int WriteWatchExperiment() {
             for (std::size_t index = 0; index < Blocks; ++index) {
                 auto& state = memory.State(8 + index);
                 const auto seen = state.load(std::memory_order_acquire);
-                if (seen == Armed) {
+                if (StateOf(seen) == Armed) {
                     ++clean;
                     continue;
                 }
-                if (seen == Opening) {
+                if (StateOf(seen) == Opening) {
                     ++busy;
                     for (std::size_t page = 0; page < BlockPages; ++page) shadow[index * BlockPages + page] = *static_cast<volatile std::uint64_t*>(counter(index * BlockPages + page));
                     continue;
@@ -552,7 +567,7 @@ int KernelWriteExperiment() {
     const auto prepare = [&](std::size_t index) {
         DWORD previous;
         Require(VirtualProtect(memory.Block(index), BlockBytes, PAGE_READWRITE, &previous) != 0, "cannot reopen a block");
-        memory.State(index).store(Open);
+        memory.Set(index, Open);
         std::memset(memory.Block(index), 0x11, BlockBytes);
         Require(ResetWriteWatch(memory.Block(index), BlockBytes) == 0, "ResetWriteWatch failed");
     };
@@ -685,10 +700,10 @@ int KernelWriteExperiment() {
         bool protectedAll = false;
         bool stillPending = false;
         if (pending) {
-            for (std::size_t index = First; index < First + Count; ++index) memory.State(index).store(Arming);
+            for (std::size_t index = First; index < First + Count; ++index) memory.Set(index, Arming, true);
             protectedAll = VirtualProtect(memory.Block(First), Bytes, PAGE_READONLY, &previous) != 0;
             stillPending = !HasOverlappedIoCompleted(&overlapped);
-            for (std::size_t index = First; index < First + Count; ++index) memory.State(index).store(protectedAll ? Armed : Open);
+            for (std::size_t index = First; index < First + Count; ++index) memory.Set(index, protectedAll ? Armed : Open);
         }
         const auto before = faults.load();
         DWORD transferred = 0;
