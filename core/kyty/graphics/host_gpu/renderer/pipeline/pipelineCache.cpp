@@ -1863,6 +1863,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 		runtime.workgroup_counts      = input_info.workgroup_counts;
 		runtime.indirect_args_address = input_info.indirect_args_address;
+#if defined(ANYPS5_KYTY)
+		runtime.defer_flat_loads = true;
+		ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
+#endif
 	}
 	runtime.runtime_stride = RuntimeStride(options.stage, params.hash);
 	runtime.runtime_compute_buffer_addresses = options.stage == ShaderType::Compute;
@@ -1917,6 +1921,37 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	auto entry = m_program_cache.find(m_lookup_key);
 	const auto bind = [&](const ShaderModule& module) {
+#if defined(ANYPS5_KYTY)
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			auto& resources = entry->second.resources;
+			resources.gpu_flat_loads.clear();
+			auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+			if (!deferred.empty()) {
+				const bool has_flat =
+				    module.info.bindings.descriptor_counts[static_cast<size_t>(
+				        ShaderRecompiler::IR::DescriptorBindingKind::FlattenedSrt)] != 0;
+				for (const auto& [address, slot]: deferred) {
+					if (slot >= resources.flattened_srt.size()) continue;
+					if (has_flat && !FlatWordsReadOnCpu(module.info, slot, 1u)) {
+						if (!resources.gpu_flat_loads.empty()) {
+							auto& back = resources.gpu_flat_loads.back();
+							if (back.address + back.count * sizeof(uint32_t) == address &&
+							    back.slot + back.count == slot) {
+								++back.count;
+								continue;
+							}
+						}
+						resources.gpu_flat_loads.push_back({address, slot, 1u});
+					} else {
+						uint32_t value = 0;
+						ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+						resources.flattened_srt[slot] = value;
+					}
+				}
+				deferred.clear();
+			}
+		}
+#endif
 		input_info.stage = {.module = &module, .resources = &entry->second.resources};
 		module.info.bindings.AdvancePushData(push_data_cursor);
 		return &module;
