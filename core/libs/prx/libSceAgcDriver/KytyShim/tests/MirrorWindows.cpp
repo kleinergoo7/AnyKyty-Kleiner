@@ -52,6 +52,14 @@ struct MirrorWindowsTestAccess {
 	static void DiscardGpuWrites(BufferCache& cache, uint64_t address, uint64_t size) {
 		cache.DiscardGpuWrites(address, size);
 	}
+	static bool CheckRefaultPin(BufferCache& cache, uint64_t address, uint64_t block) {
+		cache.EvictBlocks({{address, address + block}}, true);
+		cache.CacheFaultedMemory(address, 2 * block);
+		GuestMirror::Runs victims {{address, address + 2 * block}};
+		cache.KeepRefaultedBlocks(victims);
+		cache.EvictBlocks({{address + block, address + 2 * block}});
+		return victims == GuestMirror::Runs {{address + block, address + 2 * block}};
+	}
 	static void ReportMemory(GraphicContext& graphics, uint64_t usage, uint64_t target) {
 		graphics.m_memory_override_enabled = true;
 		graphics.m_memory_budget_override  = target;
@@ -1176,6 +1184,10 @@ const char* CheckStarvationRecent(GraphicContext& graphics, uint64_t address) {
 	};
 
 	if (!request_block(older)) return "an older block of the recent starvation check did not use the mirror";
+	Finish(scheduler);
+	if (!MirrorWindowsTestAccess::CheckRefaultPin(buffers, older, block)) {
+		return "age eviction did not keep only the refaulted stale block";
+	}
 	Finish(scheduler);
 	fold();
 	if (!request_block(previous)) return "a prior-frame block of the recent starvation check did not use the mirror";

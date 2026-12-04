@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/threadSafety.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
@@ -367,8 +368,8 @@ private:
 	[[nodiscard]] bool     Holds(uint64_t vaddr, uint64_t size) const noexcept { return m_guest_mirror->Owned(vaddr, size); }
 	[[nodiscard]] uint64_t Frame() const noexcept;
 	void                   EvictOldBlocks();
-	void                   EvictBlocks(const GuestMirror::Runs& runs);
-	void                   ForgetBlocks(const GuestMirror::Runs& runs);
+	void                   EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
+	void                   ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction = false);
 	void                   RelieveGuestMirror();
 	uint64_t               GiveBackColdBlocks(uint64_t bytes, const char* reason);
 	uint64_t               GiveBackBlocks(uint64_t bytes, uint32_t older_than, const char* what, const char* reason);
@@ -557,13 +558,18 @@ private:
 	RangeSet                                          m_heap_table_writes;
 	RangeSet                                          m_heap_shader_writes;
 	std::vector<uint8_t>                              m_heap_bytes;
-	static constexpr size_t                           StaleRingSize = 32;
-	std::array<std::atomic<uint64_t>, StaleRingSize * 2> m_stale_ring {};
-	std::atomic<uint32_t>                             m_stale_ring_next {0};
-	static constexpr size_t                           RefaultRingSize = 256;
-	std::array<std::atomic<uint64_t>, RefaultRingSize * 2> m_refault_ring {};
-	std::atomic<uint32_t>                             m_refault_ring_next {0};
-	void                                              NoteRefaultedBlock(uint64_t vaddr, uint64_t size) noexcept;
+	struct RefaultRange {
+		uint64_t begin = 0;
+		uint64_t end = 0;
+		int64_t expires = 0;
+	};
+	mutable Common::AnnotatedMutex                    m_refault_mutex;
+	std::array<RefaultRange, 32>                       m_stale_ring KYTY_GUARDED_BY(m_refault_mutex) {};
+	std::array<RefaultRange, 256>                      m_refault_ring KYTY_GUARDED_BY(m_refault_mutex) {};
+	uint64_t                                          m_stale_ring_next KYTY_GUARDED_BY(m_refault_mutex) = 0;
+	uint64_t                                          m_refault_ring_next KYTY_GUARDED_BY(m_refault_mutex) = 0;
+	bool                                              NoteRefaultedBlocks(uint64_t vaddr, uint64_t size);
+	void                                              ForgetRefaultedBlocks(uint64_t vaddr, uint64_t size, bool age_eviction = false);
 	void                                              KeepRefaultedBlocks(GuestMirror::Runs& victims) const;
 	MemoryTracker                                     m_memory_tracker;
 	GpuWriteEpochTracker                              m_gpu_write_epochs {TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE, TRACKER_REGION_SIZE};

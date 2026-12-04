@@ -1862,32 +1862,57 @@ uint64_t BufferCache::ReadAheadSize(uint64_t vaddr, uint64_t size) const {
 	return end > faulting_end ? end - vaddr : size;
 }
 
-void BufferCache::NoteRefaultedBlock(uint64_t vaddr, uint64_t size) noexcept {
+bool BufferCache::NoteRefaultedBlocks(uint64_t vaddr, uint64_t size) {
+	const auto expires = SteadyNs() + int64_t {MirrorEviction::YoungMs} * 3'000'000;
 	const auto block = m_guest_mirror->BlockSize();
-	const auto begin = vaddr & ~(block - 1);
-	const auto end   = (vaddr + size + block - 1) & ~(block - 1);
-	for (size_t i = 0; i < RefaultRingSize; i++) {
-		if (m_refault_ring[i * 2].load(std::memory_order_relaxed) == begin &&
-		    m_refault_ring[i * 2 + 1].load(std::memory_order_relaxed) == end) {
-			return;
+	Common::ScopedLock lock {m_refault_mutex};
+	bool refaulted = false;
+	for (const auto& stale: m_stale_ring) {
+		const auto first = std::max(vaddr, stale.begin);
+		const auto last = std::min(vaddr + size, stale.end);
+		if (last <= first) continue;
+		refaulted = true;
+		const auto begin = first & ~(block - 1);
+		const auto end = Common::AlignUp(last, block);
+		const auto existing = std::ranges::find_if(m_refault_ring, [begin, end](const RefaultRange& range) {
+			return range.begin == begin && range.end == end;
+		});
+		if (existing != m_refault_ring.end()) {
+			existing->expires = expires;
+		} else {
+			m_refault_ring[m_refault_ring_next++ % m_refault_ring.size()] = {begin, end, expires};
 		}
 	}
-	const auto slot = (m_refault_ring_next.fetch_add(1, std::memory_order_relaxed) % RefaultRingSize) * 2;
-	m_refault_ring[slot].store(begin, std::memory_order_relaxed);
-	m_refault_ring[slot + 1].store(end, std::memory_order_relaxed);
+	return refaulted;
+}
+
+void BufferCache::ForgetRefaultedBlocks(uint64_t vaddr, uint64_t size, bool age_eviction) {
+	if (size == 0 || UINT64_MAX - vaddr < size) return;
+	const auto end = vaddr + size;
+	const auto clear = [vaddr, end](auto& ring) {
+		for (auto& range: ring) {
+			if (range.begin < end && vaddr < range.end) range = {};
+		}
+	};
+	Common::ScopedLock lock {m_refault_mutex};
+	clear(m_refault_ring);
+	clear(m_stale_ring);
+	if (age_eviction) m_stale_ring[m_stale_ring_next++ % m_stale_ring.size()] = {vaddr, end};
 }
 
 void BufferCache::KeepRefaultedBlocks(GuestMirror::Runs& victims) const {
-	if (m_refault_ring_next.load(std::memory_order_relaxed) == 0 || victims.empty()) return;
+	if (victims.empty()) return;
+	Common::ScopedLock lock {m_refault_mutex};
+	if (m_refault_ring_next == 0) return;
+	const auto now = SteadyNs();
 	GuestMirror::Runs kept;
 	kept.reserve(victims.size());
 	bool changed = false;
 	for (const auto& run: victims) {
 		GuestMirror::Runs pieces {run};
-		for (size_t i = 0; i < RefaultRingSize && !pieces.empty(); i++) {
-			const auto begin = m_refault_ring[i * 2].load(std::memory_order_relaxed);
-			const auto end   = m_refault_ring[i * 2 + 1].load(std::memory_order_relaxed);
-			if (end <= begin) continue;
+		for (const auto& [begin, end, expires]: m_refault_ring) {
+			if (pieces.empty()) break;
+			if (expires <= now) continue;
 			GuestMirror::Runs next;
 			for (const auto& [first, last]: pieces) {
 				if (last <= begin || end <= first) {
@@ -1906,17 +1931,11 @@ void BufferCache::KeepRefaultedBlocks(GuestMirror::Runs& victims) const {
 }
 
 void BufferCache::CacheFaultedMemory(uint64_t vaddr, uint64_t size) {
-	for (size_t i = 0; i < StaleRingSize; i++) {
-		const auto address = m_stale_ring[i * 2].load(std::memory_order_relaxed);
-		const auto length  = m_stale_ring[i * 2 + 1].load(std::memory_order_relaxed);
-		if (length != 0 && address < vaddr + size && vaddr < address + length) {
-			Common::HackNotice::Report(
-			    "mirror block evicted by age reached again by a device-address fault",
-			    "BufferCache::CacheFaultedMemory", 0, 0,
-			    "a shader read that memory before its block was bound again (first read may be zero)");
-			NoteRefaultedBlock(vaddr, size);
-			break;
-		}
+	if (NoteRefaultedBlocks(vaddr, size)) {
+		Common::HackNotice::Report(
+		    "mirror block evicted by age reached again by a device-address fault",
+		    "BufferCache::CacheFaultedMemory", 0, 0,
+		    "a shader read that memory before its block was bound again (first read may be zero)");
 	}
 	EnsureRangeContents(vaddr, size);
 	m_guest_mirror->NoteDevice(vaddr, size);
@@ -2135,6 +2154,7 @@ void BufferCache::TakeOrderedCopies(std::vector<vk::BufferCopy>& copies, uint64_
 }
 
 void BufferCache::ForgetGuestMemory(uint64_t vaddr, uint64_t size) {
+	ForgetRefaultedBlocks(vaddr, size);
 	m_host_view->Forget(vaddr, size);
 }
 
@@ -4130,6 +4150,7 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::DropFreedRange(uint64_t vaddr, uint64_t size) {
 	if (size == 0 || UINT64_MAX - vaddr < size) return false;
+	ForgetRefaultedBlocks(vaddr, size);
 	ForgetCommandBuffers(vaddr, size);
 	if (!IsRegionRegistered(vaddr, size)) return false;
 	InvalidateMemory(vaddr, size);
@@ -4282,7 +4303,6 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 		return !m_gpu_modified_ranges.Intersects(address, block);
 	});
 	if (m_tracks_bda_uses) m_guest_mirror->FilterAgeVictims(victims);
-	KeepRefaultedBlocks(victims);
 	uint64_t given = 0;
 	for (const auto& [begin, end]: victims) given += end - begin;
 	if (given == 0) return 0;
@@ -4354,7 +4374,7 @@ void BufferCache::EvictOldBlocks() {
 		    }
 		    KeepRefaultedBlocks(victims);
 		    if (victims.empty()) return 0;
-		    EvictBlocks(victims);
+		    EvictBlocks(victims, true);
 		    m_guest_mirror_evictions++;
 		    return victims.size();
 	    });
@@ -4370,7 +4390,7 @@ void BufferCache::ReleaseWindowBlocks(std::span<const uint64_t> windows) {
 	m_guest_mirror->WaitIdle();
 }
 
-void BufferCache::EvictBlocks(const GuestMirror::Runs& runs) {
+void BufferCache::EvictBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
 	KYTY_FRAME_STAGE(Evict);
 	if (runs.empty()) {
 		return;
@@ -4384,10 +4404,10 @@ void BufferCache::EvictBlocks(const GuestMirror::Runs& runs) {
 	m_scheduler.Wait(tick);
 	m_scheduler.WaitPriorityOperations(tick);
 	WaitReadbackQueueCopies();
-	ForgetBlocks(runs);
+	ForgetBlocks(runs, age_eviction);
 }
 
-void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs) {
+void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs, bool age_eviction) {
 	if (runs.empty()) return;
 	for (const auto& [begin, end]: runs) {
 		{
@@ -4398,9 +4418,7 @@ void BufferCache::ForgetBlocks(const GuestMirror::Runs& runs) {
 		if (m_record_released) {
 			m_released_ranges.Add(begin, end - begin);
 		}
-		const auto slot = (m_stale_ring_next.fetch_add(1, std::memory_order_relaxed) % StaleRingSize) * 2;
-		m_stale_ring[slot].store(begin, std::memory_order_relaxed);
-		m_stale_ring[slot + 1].store(end - begin, std::memory_order_relaxed);
+		ForgetRefaultedBlocks(begin, end - begin, age_eviction);
 		SetResident(begin, end, false);
 		NoteBlockRegions(begin, end, false);
 	}
