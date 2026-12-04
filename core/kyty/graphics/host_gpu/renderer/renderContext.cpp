@@ -128,6 +128,7 @@ void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 
 bool RenderContext::ShutdownGpu(bool closing_process) {
 	if (closing_process) {
+		Common::FrameProfile::Stop();
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
 		const auto defer = [this](const char* reason) {
 			m_pipeline_cache.FlushManifestRecording();
@@ -139,7 +140,7 @@ bool RenderContext::ShutdownGpu(bool closing_process) {
 		};
 		if (!CloseGuestMemory(deadline)) return defer("guest memory calls");
 		if (m_gpu == nullptr) return true;
-		m_pipeline_cache.CancelCompileWaits();
+		m_pipeline_cache.CancelCompileWaitsForShutdown();
 		if (!m_gpu->DrainSubmissionsForShutdown(deadline)) return defer("queued GPU submissions");
 		const auto drain_completions = [this, deadline] {
 			m_gpu->SendCommand([this] {
