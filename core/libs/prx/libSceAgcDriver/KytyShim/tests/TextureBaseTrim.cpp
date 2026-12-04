@@ -242,9 +242,23 @@ void TracksGpuModifiedImagePages(Fixture& fixture) {
 	          textures.MayHoldGpuModifiedImages(last_page, 4096u) &&
 	          !textures.MayHoldGpuModifiedImages(neighbor_page, 4096u),
 	      "marking an image GPU-written lights only its own 4 KiB pages");
-	Check(Libs::LibKernel::Memory::FindAheadAroundBackingPage(data.address) == nullptr &&
-	          Libs::LibKernel::Memory::FindAheadAroundBackingPage(neighbor_page) != nullptr,
-	      "ahead reads skip only the GPU-modified image pages within the 1 MiB bucket");
+	const auto* const data_page_backing     = Libs::LibKernel::Memory::FindAheadAroundBackingPage(data.address);
+	const auto* const neighbor_page_backing = Libs::LibKernel::Memory::FindAheadAroundBackingPage(neighbor_page);
+	Check(data_page_backing != nullptr && neighbor_page_backing != nullptr,
+	      "ahead reads keep the backing page for both GPU-modified image pages and neighbour pages");
+	uint32_t ahead_word = 0;
+	Check(!Libs::LibKernel::Memory::TryReadAroundGpuWritesAhead(data.address, &ahead_word, sizeof(ahead_word),
+	                                                            data_page_backing) &&
+	          Libs::LibKernel::Memory::TryReadAroundGpuWritesAhead(neighbor_page, &ahead_word, sizeof(ahead_word),
+	                                                               neighbor_page_backing),
+	      "ahead reads refuse a dword inside a GPU-written image while allowing the neighbour page");
+	if (data.End() + sizeof(uint32_t) <= last_page + 4096u) {
+		const auto* const last_page_backing = Libs::LibKernel::Memory::FindAheadAroundBackingPage(last_page);
+		Check(last_page_backing != nullptr &&
+		          Libs::LibKernel::Memory::TryReadAroundGpuWritesAhead(data.End(), &ahead_word, sizeof(ahead_word),
+		                                                               last_page_backing),
+		      "ahead reads allow a dword on the same 4 KiB page outside the GPU-written image");
+	}
 
 	{
 		auto& buffers = fixture.renderer.GetBufferCache();
@@ -276,6 +290,35 @@ void TracksGpuModifiedImagePages(Fixture& fixture) {
 	textures.MarkGpuWritten(whole.id);
 	Check(textures.MayHoldGpuModifiedImages(data.address, 4096u),
 	      "re-marking GPU-written arms the 4 KiB pages before unmap");
+
+	TextureCache::ImageDesc sub_desc {};
+	sub_desc.info.data.address      = neighbor_page;
+	sub_desc.info.pixel_format      = vk::Format::eR8G8B8A8Unorm;
+	sub_desc.info.guest_format      = Prospero::BufferFormat::k8_8_8_8UNorm;
+	sub_desc.info.extent            = vk::Extent3D {16u, 16u, 1u};
+	sub_desc.info.pitch             = 16u;
+	sub_desc.info.resources.levels  = 1u;
+	sub_desc.info.UpdateSize();
+	sub_desc.type             = TextureCache::BindingType::Storage;
+	sub_desc.view_info.format = sub_desc.info.pixel_format;
+	sub_desc.view_info.usage  = vk::ImageUsageFlagBits::eStorage;
+	const auto sub_id         = textures.FindImage(sub_desc);
+	const bool sub_bound      = static_cast<bool>(sub_id) && static_cast<bool>(textures.FindTexture(sub_id, sub_desc));
+	Check(sub_bound, "a sub-page linear storage image binds on the neighbour 4 KiB page");
+	if (sub_bound) {
+		const auto sub_data = textures.GetImage(sub_id).info.data;
+		Check(sub_data.size < 4096u && sub_data.End() + sizeof(uint32_t) <= neighbor_page + 4096u,
+		      "the sub-page image leaves room on the same 4 KiB page");
+		textures.MarkGpuWritten(sub_id);
+		const auto* const sub_backing = Libs::LibKernel::Memory::FindAheadAroundBackingPage(sub_data.address);
+		Check(sub_backing != nullptr &&
+		          !Libs::LibKernel::Memory::TryReadAroundGpuWritesAhead(sub_data.address, &ahead_word,
+		                                                               sizeof(ahead_word), sub_backing) &&
+		          Libs::LibKernel::Memory::TryReadAroundGpuWritesAhead(sub_data.End(), &ahead_word, sizeof(ahead_word),
+		                                                               sub_backing),
+		      "ahead reads refuse inside a sub-page GPU-written image and allow outside it on the same 4 KiB page");
+	}
+
 	textures.UnmapMemory(at, 0x100000u);
 	Check(!textures.MayHoldGpuModifiedImages(data.address, 4096u),
 	      "unmapping frees the image and clears its 4 KiB GPU-modified page counts");
