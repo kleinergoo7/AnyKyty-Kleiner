@@ -570,7 +570,9 @@ private:
 	uint64_t                                          m_refault_ring_next KYTY_GUARDED_BY(m_refault_mutex) = 0;
 	bool                                              NoteRefaultedBlocks(uint64_t vaddr, uint64_t size);
 	void                                              ForgetRefaultedBlocks(uint64_t vaddr, uint64_t size, bool age_eviction = false);
+	[[nodiscard]] bool                                IsRefaultedBlock(uint64_t address, uint64_t size, int64_t now) const;
 	void                                              KeepRefaultedBlocks(GuestMirror::Runs& victims) const;
+	void                                              KeepRefaultedBlocks(GuestMirror::Runs& victims, int64_t now) const;
 	MemoryTracker                                     m_memory_tracker;
 	GpuWriteEpochTracker                              m_gpu_write_epochs {TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE, TRACKER_REGION_SIZE};
 	uint64_t                                          m_readback_count = 0;
