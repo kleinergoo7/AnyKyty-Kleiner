@@ -765,6 +765,23 @@ static bool FlatWordsReadOnCpu(const ShaderRecompiler::IR::CompiledShaderInfo& p
 	return false;
 }
 
+static void ReadDeferredSlotsWithoutGpuWrites(std::vector<uint32_t>& flat) {
+	auto&  deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
+	size_t kept     = 0;
+	for (size_t i = 0; i < deferred.size(); ++i) {
+		const auto [address, slot] = deferred[i];
+		if (slot >= flat.size()) continue;
+		if (Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(uint32_t))) {
+			deferred[kept++] = deferred[i];
+			continue;
+		}
+		uint32_t value = 0;
+		ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
+		flat[slot] = value;
+	}
+	deferred.resize(kept);
+}
+
 static bool InSelfSizedHeader(const ShaderRecompiler::IR::CompiledShaderInfo& program,
                               const ShaderRecompiler::IR::ResourceSnapshot& snapshot, uint64_t address, uint64_t bytes) {
 	const auto& user = snapshot.user_data;
@@ -2042,22 +2059,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				failed = !ShaderRecompiler::IR::MaterializeResources(cached.resource_plan, runtime, cached.resources,
 				                                                     cached.specialization);
 				if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-					if (!failed) {
-						auto&  deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
-						size_t kept     = 0;
-						for (size_t i = 0; i < deferred.size(); ++i) {
-							const auto [address, slot] = deferred[i];
-							if (slot >= cached.resources.flattened_srt.size()) continue;
-							if (!Libs::LibKernel::Memory::MayFaultOnGpuRead(address, sizeof(uint32_t))) {
-								uint32_t value = 0;
-								ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
-								cached.resources.flattened_srt[slot] = value;
-							} else {
-								deferred[kept++] = deferred[i];
-							}
-						}
-						deferred.resize(kept);
-					}
+					if (!failed) ReadDeferredSlotsWithoutGpuWrites(cached.resources.flattened_srt);
 				}
 			}
 			LockPrograms();
@@ -2195,35 +2197,6 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			ShaderRecompiler::IR::SrtDeferredSlotsOfThread().clear();
 			Common::SkipLog::Fail(Common::SkipLog::Cause::FailedVariant, params.hash);
 			return nullptr;
-		}
-		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-			auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
-			if (!deferred.empty()) {
-				auto cpu_reads = std::move(deferred);
-				deferred.clear();
-				if (t_execute_unlocked) {
-					const auto key = entry->first;
-					UnlockPrograms();
-					for (const auto& [address, slot]: cpu_reads) {
-						if (slot < cached.resources.flattened_srt.size()) {
-							uint32_t value = 0;
-							ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
-							cached.resources.flattened_srt[slot] = value;
-						}
-					}
-					LockPrograms();
-					entry        = m_program_cache.find(key);
-					m_lookup_key = key;
-				} else {
-					for (const auto& [address, slot]: cpu_reads) {
-						if (slot < cached.resources.flattened_srt.size()) {
-							uint32_t value = 0;
-							ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
-							cached.resources.flattened_srt[slot] = value;
-						}
-					}
-				}
-			}
 		}
 #endif
 	}
@@ -2386,17 +2359,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 						mat_ok = ShaderRecompiler::IR::MaterializeResources(*extracted_plan, runtime, mat_resources,
 						                                                    mat_specialization);
 						if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
-							auto& deferred = ShaderRecompiler::IR::SrtDeferredSlotsOfThread();
-							if (mat_ok && !deferred.empty()) {
-								for (const auto& [address, slot]: deferred) {
-									if (slot < mat_resources.flattened_srt.size()) {
-										uint32_t value = 0;
-										ReadOrderedShaderState(nullptr, address, &value, sizeof(value));
-										mat_resources.flattened_srt[slot] = value;
-									}
-								}
-								deferred.clear();
-							}
+							if (mat_ok) ReadDeferredSlotsWithoutGpuWrites(mat_resources.flattened_srt);
 						}
 					}
 				}
