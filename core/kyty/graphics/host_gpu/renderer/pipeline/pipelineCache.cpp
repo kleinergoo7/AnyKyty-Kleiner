@@ -239,6 +239,27 @@ DriverCacheSavePolicy DriverCacheSavePolicyForRun() {
 	        .rotate       = CacheSwitch("KYTY_PIPELINE_CACHE_ROTATE")};
 }
 
+// The load limit is separate from the save budget: an oversized warmed cache can
+// be kept on disk while this session starts empty, and 0 is an explicit switch
+// to never read a cache blob. Defaulting to the save budget preserves the old
+// behaviour for runs that set only KYTY_PIPELINE_CACHE_BUDGET_MIB.
+uint64_t PipelineCacheLoadBytes() {
+	static const uint64_t limit = [] {
+		const char* value = std::getenv("KYTY_PIPELINE_CACHE_LOAD_MIB");
+		if (value == nullptr || value[0] == '\0') return DriverCacheBudgetBytes();
+		char*            end       = nullptr;
+		const auto       requested = std::strtoull(value, &end, 10);
+		if (end != value && *end == '\0' && requested <= 4096) return static_cast<uint64_t>(requested) * Mib;
+		PipelineCacheLog("Vulkan pipeline cache: ignoring KYTY_PIPELINE_CACHE_LOAD_MIB (expected 0..4096 MiB)");
+		return DriverCacheBudgetBytes();
+	}();
+	return std::min(limit, DriverCacheCapBytes());
+}
+
+DriverCacheLoadPolicy DriverCacheLoadPolicyForRun() {
+	return {.limit = PipelineCacheLoadBytes()};
+}
+
 bool HostMemoryAtLeast(uint64_t bytes) {
 	const auto memory = Common::ReadSystemMemory();
 	return !memory || memory->available >= bytes;
@@ -3002,25 +3023,31 @@ bool PipelineCache::InitializeDriverCache() {
 	} else if (!m_driver_cache_path.empty()) {
 		PipelineCacheLog("Vulkan pipeline cache: initializing {}", path);
 	}
+	const auto load_policy = DriverCacheLoadPolicyForRun();
 	if (!m_driver_cache_path.empty()) {
-		PipelineCacheLog("Vulkan pipeline cache: save budget {:.0f} MiB (driver cap {:.0f} MiB)",
+		PipelineCacheLog("Vulkan pipeline cache: save budget {:.0f} MiB, load limit {:.0f} MiB (driver cap {:.0f} MiB)",
 		                 static_cast<double>(DriverCacheBudgetBytes()) / 1024.0 / 1024.0,
+		                 static_cast<double>(load_policy.limit) / 1024.0 / 1024.0,
 		                 static_cast<double>(DriverCacheCapBytes()) / 1024.0 / 1024.0);
 	}
 	DriverCacheFile::Payload       initial_data;
 	MemoryTelemetry::PipelineBytes tracked_bytes;
 	if (cache_exists) {
-		// Check the payload size before reading: the budget is on serialized Vulkan data,
+		// Check the payload size before reading: the limit is on serialized Vulkan data,
 		// while File::Size() includes the signature/hash prefix. An oversized cache must
 		// never be silently loaded (nor force an equally large payload buffer).
 		const auto signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties(), SplitDescriptorSets(m_graphics));
 		const auto file_size = Common::File::Size(m_driver_cache_path);
 		const auto payload_size = DriverCacheFile::PayloadSize(file_size, signature);
-		if (payload_size > DriverCacheBudgetBytes()) {
+		const auto action = ClassifyDriverCacheLoad(payload_size, load_policy);
+		if (action == DriverCacheLoadAction::SkipDisabled) {
+			PipelineCacheLog("Vulkan pipeline cache: load disabled by KYTY_PIPELINE_CACHE_LOAD_MIB=0; starting empty, {} left intact",
+			                 path);
+		} else if (action == DriverCacheLoadAction::SkipOversize) {
 			m_driver_cache_replace_allowed = true;
-			PipelineCacheLog("Vulkan pipeline cache: invalidating {} ({:.1f} MiB payload exceeds {:.1f} MiB save budget)",
+			PipelineCacheLog("Vulkan pipeline cache: invalidating {} ({:.1f} MiB payload exceeds {:.1f} MiB load limit)",
 			                 path, static_cast<double>(payload_size) / 1024.0 / 1024.0,
-			                 static_cast<double>(DriverCacheBudgetBytes()) / 1024.0 / 1024.0);
+			                 static_cast<double>(load_policy.limit) / 1024.0 / 1024.0);
 		} else {
 			const auto read = DriverCacheFile::Read(
 			    m_driver_cache_path, signature, initial_data,

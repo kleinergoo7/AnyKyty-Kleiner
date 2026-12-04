@@ -11,6 +11,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/pipeline/driverCacheLoadPolicy.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineStoreTypes.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineWaitCause.h"
 #include "graphics/host_gpu/renderer/pipeline/foregroundCompile.h"
