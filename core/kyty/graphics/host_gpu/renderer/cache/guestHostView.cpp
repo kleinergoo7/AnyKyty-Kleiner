@@ -16,10 +16,12 @@
 #include <algorithm>
 #include <bit>
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 
 #ifdef __linux__
 #include <fcntl.h>
@@ -33,6 +35,7 @@ namespace {
 constexpr auto ImportHandle = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
 constexpr auto ImportUsage  = vk::BufferUsageFlagBits::eShaderDeviceAddress | vk::BufferUsageFlagBits::eStorageBuffer |
                              vk::BufferUsageFlagBits::eTransferSrc;
+constexpr auto StagingUsage = ImportUsage | vk::BufferUsageFlagBits::eTransferDst;
 constexpr auto TableUsage   = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
 
 #ifdef __linux__
@@ -60,11 +63,21 @@ uint32_t PickType(const vk::PhysicalDeviceMemoryProperties& memory, uint32_t bit
 	return value != nullptr && std::string_view(value) == "0";
 }
 
+// The new staging fallback is opt-in so an existing run is unchanged unless it is requested explicitly.
+[[nodiscard]] bool EnvEnabled(const char* name) noexcept {
+	const char* value = std::getenv(name);
+	return value != nullptr && std::string_view(value) == "1";
+}
+
 // The common prefix of every Vulkan structure in a pNext chain (sType, pNext).
 struct ChainHeader {
 	vk::StructureType sType;
 	const void*       pNext;
 };
+
+static_assert(std::is_standard_layout_v<ChainHeader>);
+static_assert(sizeof(vk::StructureType) <= sizeof(uint32_t));
+static_assert(offsetof(ChainHeader, pNext) == sizeof(void*));
 
 // Validate every node we are about to hand to vkAllocateMemory.  Drivers (notably RADV) walk this chain and read
 // fields based on sType, so a stale, wrongly-typed or duplicated node is a crash, not a recoverable VK error.
@@ -81,6 +94,8 @@ struct ChainHeader {
 	if (alignment == 0 || !std::has_single_bit(alignment)) return "the import alignment is not a power of two";
 	if (memory_type_index >= memory_type_count || allocate.memoryTypeIndex != memory_type_index)
 		return "the import allocation names an unknown memory type";
+	if (flags_node == nullptr || import_node == nullptr || allocate.pNext != flags_node)
+		return "the import chain does not start with the locally built flags structure";
 
 	unsigned    flags_seen  = 0;
 	unsigned    import_seen = 0;
@@ -199,11 +214,30 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 		}
 	}
 #endif
+	if (EnvEnabled("KYTY_GUEST_MIRROR_STAGING")) {
+		bool device_local = false;
+		const auto& properties = graphics.physical_device_memory_properties;
+		for (uint32_t type = 0; type < properties.memoryTypeCount; type++) {
+			if (properties.memoryTypes[type].propertyFlags & vk::MemoryPropertyFlagBits::eDeviceLocal) {
+				device_local = true;
+				break;
+			}
+		}
+		m_staging_fallback = graphics.allocator != nullptr && graphics.queue_family != static_cast<uint32_t>(-1) &&
+		                     device_local && !m_staging.Mapped().empty() && m_staging.Size() >= PageSize;
+		if (m_staging_fallback) {
+			m_enabled = true;
+			::Log::WriteToConsoleAndLog("[kyty-host-view] staging fallback enabled by KYTY_GUEST_MIRROR_STAGING=1\n");
+		} else {
+			::Log::WriteToConsoleAndLog("[kyty-host-view] staging fallback requested but the device has no device-local "
+			                            "memory or mapped upload buffer\n");
+		}
+	}
 	if (!m_enabled) {
 		::Log::WriteToConsoleAndLog(fmt::format(
 		    "[kyty-host-view] guest memory is not imported: {}; a dispatch whose reach is not known binds all mapped "
 		    "guest memory in the mirror first\n",
-		    missing));
+		    missing != nullptr ? missing : "no import path and no staging fallback is available"));
 	}
 }
 
@@ -269,8 +303,10 @@ GuestHostView::HoleChecks GuestHostView::TakeHoleChecks() {
 }
 
 GuestHostView::Stats GuestHostView::Totals() const {
-	auto stats    = m_stats;
-	stats.imports = m_imports.size();
+	auto stats            = m_stats;
+	stats.imports         = m_imports.size();
+	stats.staged          = m_staged_live.load(std::memory_order_relaxed);
+	stats.staged_bytes    = m_staged_bytes.load(std::memory_order_relaxed);
 	std::lock_guard lock(m_mutex);
 	stats.refused  = m_refused;
 	stats.retiring = m_retired.size();
@@ -385,6 +421,7 @@ void GuestHostView::DropHolesLocked(uint64_t begin, uint64_t end) {
 
 void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
 	std::lock_guard lock(m_mutex);
+	if (m_suppress_refusal.load(std::memory_order_acquire)) return;
 	m_refused++;
 	if (m_refusal_logged) return;
 	m_refusal_logged = true;
@@ -396,6 +433,7 @@ void GuestHostView::Refuse(uint64_t guest, uint64_t bytes, const char* why) {
 
 void GuestHostView::RefuseUnsafeAllocation(uint64_t guest, uint64_t bytes, const char* why) {
 	std::lock_guard lock(m_mutex);
+	if (m_suppress_refusal.load(std::memory_order_acquire)) return;
 	m_refused++;
 	if (m_validation_logged) return;
 	m_validation_logged = true;
@@ -406,15 +444,28 @@ void GuestHostView::RefuseUnsafeAllocation(uint64_t guest, uint64_t bytes, const
 }
 
 void GuestHostView::Destroy(Imported& import) {
-	if (import.buffer) m_graphics.device.destroyBuffer(import.buffer);
-	if (import.memory) {
-		m_graphics.device.freeMemory(import.memory);
-		import.charge.Release();
+	if (import.staged != nullptr) {
+		if (import.staged_tick != 0 && !m_closed.load(std::memory_order_acquire)) (void)WaitTick(import.staged_tick);
 		MemoryTelemetry::imported.fetch_sub(import.bytes, std::memory_order_relaxed);
+		m_staged_live.fetch_sub(1, std::memory_order_relaxed);
+		m_staged_bytes.fetch_sub(import.bytes, std::memory_order_relaxed);
 		if (import.audit != nullptr) {
 			import.audit->live_allocations.fetch_sub(1, std::memory_order_relaxed);
 			import.audit->live_bytes.fetch_sub(import.bytes, std::memory_order_relaxed);
 			ReportImportAudit();
+		}
+		import.staged.reset();
+	} else {
+		if (import.buffer) m_graphics.device.destroyBuffer(import.buffer);
+		if (import.memory) {
+			m_graphics.device.freeMemory(import.memory);
+			import.charge.Release();
+			MemoryTelemetry::imported.fetch_sub(import.bytes, std::memory_order_relaxed);
+			if (import.audit != nullptr) {
+				import.audit->live_allocations.fetch_sub(1, std::memory_order_relaxed);
+				import.audit->live_bytes.fetch_sub(import.bytes, std::memory_order_relaxed);
+				ReportImportAudit();
+			}
 		}
 	}
 #if defined(_WIN32) && !defined(ANYPS5_KYTY_DLL)
@@ -423,14 +474,38 @@ void GuestHostView::Destroy(Imported& import) {
 	import = {};
 }
 
-bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit) {
+bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import,
+                                ImportAudit* audit) {
+	const bool can_stage = m_staging_fallback && !m_closed.load(std::memory_order_acquire);
+	if (can_stage) m_suppress_refusal.store(true, std::memory_order_release);
+	Imported direct;
+	const bool imported = ImportPieceDirect(host, guest, bytes, backing, direct, audit);
+	if (can_stage) m_suppress_refusal.store(false, std::memory_order_release);
+	if (imported) {
+		import = std::move(direct);
+		return true;
+	}
+	if (!can_stage) return false;
+	return ImportStaged(host, guest, bytes, backing, import,
+	                    HostImportAuditEnabled() ? &m_staging_import_audit : nullptr);
+}
+
+bool GuestHostView::ImportPieceDirect(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import, ImportAudit* audit) {
 	if (m_alignment == 0 || !std::has_single_bit(m_alignment)) {
 		RefuseUnsafeAllocation(guest, bytes, "no valid import alignment is available");
 		return false;
 	}
+	if (host == nullptr || bytes == 0 || guest > UINT64_MAX - bytes) {
+		RefuseUnsafeAllocation(guest, bytes, "the guest range is empty or overflows the address space");
+		return false;
+	}
 	const auto pointer = reinterpret_cast<uintptr_t>(host);
-	auto       first   = pointer;
-	auto       last    = pointer + bytes;
+	if (pointer > UINT64_MAX - bytes || (m_alignment > PageSize && pointer > UINT64_MAX - (m_alignment - 1))) {
+		RefuseUnsafeAllocation(guest, bytes, "the host range overflows the address space when aligned");
+		return false;
+	}
+	auto first = pointer;
+	auto last  = pointer + bytes;
 	if (m_alignment > PageSize) {
 		first = Common::AlignUp(first, m_alignment);
 		last  = Common::AlignDown(last, m_alignment);
@@ -486,6 +561,7 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 #endif
 	if (handle == ImportHandle) {
 		if (!m_host_pointer_import) {
+			Destroy(import);
 			Refuse(guest, bytes, "its backing could not be exported as DMA-BUF and host-pointer imports are unavailable");
 			return false;
 		}
@@ -573,9 +649,71 @@ bool GuestHostView::ImportPiece(uint8_t* host, uint64_t guest, uint64_t bytes, B
 	                                           .pNext  = nullptr,
 	                                           .buffer = import.buffer};
 	import.address = device.getBufferAddress(&address);
+	if (import.address == 0) {
+		Destroy(import);
+		RefuseUnsafeAllocation(guest, bytes, "the driver gave no device address for the imported buffer");
+		return false;
+	}
 	import.guest   = guest;
 	import.host    = host;
 	import.backing = backing;
+	return true;
+}
+
+bool GuestHostView::ImportStaged(uint8_t* host, uint64_t guest, uint64_t bytes, Backing backing, Imported& import,
+                                 ImportAudit* audit) {
+	if (host == nullptr || bytes == 0 || guest > UINT64_MAX - bytes || guest % PageSize != 0 || bytes % PageSize != 0 ||
+	    reinterpret_cast<uintptr_t>(host) > UINT64_MAX - bytes) {
+		RefuseUnsafeAllocation(guest, bytes, "the staging fallback needs a page-aligned range that does not overflow");
+		return false;
+	}
+	if (!m_scheduler.Recording()) {
+		Refuse(guest, bytes, "the staging fallback needs a command buffer being recorded");
+		return false;
+	}
+	const auto atom  = std::max<uint64_t>(1, m_graphics.physical_device_properties.limits.nonCoherentAtomSize);
+	const auto chunk = Common::AlignDown(std::min<uint64_t>(m_staging.Size(), PieceBytes), std::max<uint64_t>(PageSize, atom));
+	if (chunk == 0) {
+		RefuseUnsafeAllocation(guest, bytes, "the upload ring is too small for a staging copy");
+		return false;
+	}
+	const auto tick = m_scheduler.CurrentTick();
+	auto holder = std::make_shared<Buffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, StagingUsage, bytes,
+	                                       MemoryTelemetry::Kind::Buffer);
+	const vk::BufferDeviceAddressInfo address {.sType  = vk::StructureType::eBufferDeviceAddressInfo,
+	                                           .pNext  = nullptr,
+	                                           .buffer = holder->Handle()};
+	const auto device_address = m_graphics.device.getBufferAddress(&address);
+	if (device_address == 0) {
+		holder.reset();
+		RefuseUnsafeAllocation(guest, bytes, "the driver gave no device address for the staging buffer");
+		return false;
+	}
+	for (uint64_t offset = 0; offset < bytes; offset += chunk) {
+		const auto size   = std::min(chunk, bytes - offset);
+		const auto source = m_staging.Copy(host + offset, size, 16);
+		m_staging.Flush(source, size);
+		holder->CopyFrom(m_scheduler.Current(), m_staging, source, offset, size);
+	}
+	import.staged      = std::move(holder);
+	import.buffer      = import.staged->Handle();
+	import.address     = device_address;
+	import.guest       = guest;
+	import.bytes       = bytes;
+	import.host        = host;
+	import.backing     = backing;
+	import.staged_tick = tick;
+	MemoryTelemetry::imported.fetch_add(bytes, std::memory_order_relaxed);
+	m_staged_live.fetch_add(1, std::memory_order_relaxed);
+	m_staged_bytes.fetch_add(bytes, std::memory_order_relaxed);
+	if (audit != nullptr) {
+		import.audit = audit;
+		audit->allocations.fetch_add(1, std::memory_order_relaxed);
+		audit->allocated_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		audit->live_allocations.fetch_add(1, std::memory_order_relaxed);
+		audit->live_bytes.fetch_add(bytes, std::memory_order_relaxed);
+		ReportImportAudit();
+	}
 	return true;
 }
 
@@ -708,10 +846,11 @@ void GuestHostView::ReportImportAudit(bool final) {
 		                   path, audit.live_allocations.load(std::memory_order_relaxed),
 		                   path, audit.live_bytes.load(std::memory_order_relaxed));
 	};
-	::Log::WriteToConsoleAndLog(fmt::format("[kyty-host-import] unix_ms={} final={}{}{}{}\n", unix_ms, final,
+	::Log::WriteToConsoleAndLog(fmt::format("[kyty-host-import] unix_ms={} final={}{}{}{}{}\n", unix_ms, final,
 	                                      fields("fallback", m_fallback_import_audit),
 	                                      fields("populated", m_populated_import_audit),
-	                                      fields("unchecked", m_unchecked_import_audit)));
+	                                      fields("unchecked", m_unchecked_import_audit),
+	                                      fields("staging", m_staging_import_audit)));
 }
 
 void GuestHostView::Import(uint64_t vaddr, uint64_t size) {
