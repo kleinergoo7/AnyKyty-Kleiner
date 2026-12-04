@@ -8,6 +8,8 @@ advance a state file.
 import argparse
 import hashlib
 import json
+import os
+import tempfile
 import sys
 from pathlib import Path
 
@@ -75,6 +77,10 @@ def verify(plan, source_path=None):
                     errors.append(f"batch {ident}: unknown module {module}")
         if batch.get("status") == "pending" and expected_next is None:
             expected_next = ident
+    if any(batch.get("status") not in {"pending", "done"} for batch in batches):
+        errors.append("invalid batch status")
+    if sum(len(batch.get("pipelines", [])) for batch in batches) != plan.get("missing", {}).get("pipelines"):
+        errors.append("pipeline count mismatch")
     if plan.get("next_batch") != expected_next:
         errors.append(f"next_batch {plan.get('next_batch')!r} is not {expected_next!r}")
     done = plan.get("done", [])
@@ -86,8 +92,10 @@ def verify(plan, source_path=None):
         for ident in done:
             if ident not in ids:
                 errors.append(f"done contains unknown batch {ident!r}")
-            elif ident in hashes and hashes[ident] != by_id.get(ident):
+            elif hashes.get(ident) != by_id.get(ident):
                 errors.append(f"done batch {ident!r} hash does not match the plan")
+    if isinstance(done, list) and set(done) != {batch["id"] for batch in batches if batch.get("status") == "done"}:
+        errors.append("done list disagrees with batch status")
     return errors
 
 
@@ -102,15 +110,25 @@ def advance(plan, state_path, ident):
     if state_path.is_file():
         state = json.loads(state_path.read_text(encoding="utf-8"))
     batches = {batch.get("id"): batch for batch in plan["batches"]}
-    done = sorted(set(state.get("done", [])) | {ident})
-    done_hashes = dict(state.get("done_hashes", {}))
-    for batch_id in done:
-        if batch_id in batches and batches[batch_id].get("sha256"):
-            done_hashes[batch_id] = batches[batch_id]["sha256"]
+    done_hashes = state.get("done_hashes", {})
+    # Never certify old progress against a new batch without executing it.
+    done = sorted({key for key in state.get("done", [])
+                   if key in batches and done_hashes.get(key) == batches[key]["sha256"]}
+                  | {ident})
+    done_hashes = {key: batches[key]["sha256"] for key in done}
     state["done"] = done
     state["done_hashes"] = {key: done_hashes[key] for key in sorted(done_hashes) if key in done}
     state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    fd, temporary = tempfile.mkstemp(prefix=state_path.name + ".", dir=state_path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(state, indent=2) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, state_path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
     return state
 
 
@@ -134,12 +152,12 @@ def main(argv):
         print(f"coverage_plan: {error}", file=sys.stderr)
         return 1
 
+    errors = verify(plan, getattr(args, "source", None))
+    if errors:
+        for error in errors:
+            print(f"FAIL: {error}")
+        return 1
     if args.command == "verify":
-        errors = verify(plan, args.source)
-        if errors:
-            for error in errors:
-                print(f"FAIL: {error}")
-            return 1
         print(f"OK: {len(plan['batches'])} batch(es), {plan['missing']['pipelines']} pipelines, "
               f"next={plan['next_batch']}")
         return 0

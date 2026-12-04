@@ -60,8 +60,8 @@ def compare(source, covered):
             "layouts": len(source["layouts"]),
         },
         "covered": {
-            "modules": len(covered_modules),
-            "pipelines": len(covered_pipelines),
+            "modules": len(covered_modules.intersection(source["modules"])),
+            "pipelines": len(covered_pipelines.intersection(source["pipelines"])),
         },
         "missing": {
             "modules": len(missing_modules),
@@ -108,7 +108,7 @@ def make_plan(source_path, source, report, batch_size, state_path=None):
         # A done id is only trusted if the recorded digest still matches this batch;
         # otherwise changed manifests would silently skip different work.
         recorded = done_hashes.get(batch_id)
-        is_done = batch_id in done and (recorded is None or recorded == digest)
+        is_done = batch_id in done and recorded == digest
         if is_done:
             effective_done.add(batch_id)
             effective_hashes[batch_id] = digest
