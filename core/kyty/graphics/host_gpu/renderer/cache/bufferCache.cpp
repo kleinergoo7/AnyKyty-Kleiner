@@ -319,6 +319,81 @@ void RecordMirrorUpload(const GuestMirror& mirror, const CommandRecorder& native
 
 }
 
+// Segment-aware access to the mirror's per-segment Buffer wrappers. The flat guest offset is
+// translated with GuestMirror::Storage()/SegmentOf() and handed back as an offset inside that
+// segment's VkBuffer; callers must not assume the mirror is one contiguous VkBuffer.
+bool BufferCache::IsStorage(const Buffer* buffer) const noexcept {
+	if (buffer == nullptr || m_storage.empty()) return false;
+	return std::any_of(m_storage.begin(), m_storage.end(),
+	                   [buffer](const auto& owned) { return owned != nullptr && owned.get() == buffer; });
+}
+
+uint32_t BufferCache::StorageSegmentCount() const noexcept {
+	return m_guest_mirror != nullptr && m_guest_mirror->Available() ? m_guest_mirror->SegmentCount() : 0;
+}
+
+std::pair<Buffer*, uint64_t> BufferCache::StorageRange(uint64_t vaddr) const noexcept {
+	const auto flat = FlatOffset(vaddr);
+	if (flat == UINT64_MAX || m_guest_mirror == nullptr || m_storage.empty()) return {nullptr, 0};
+	const auto storage = m_guest_mirror->Storage(flat);
+	if (!storage.buffer) return {nullptr, 0};
+	const auto segment = m_guest_mirror->SegmentOf(flat);
+	if (segment >= m_storage.size() || m_storage[segment] == nullptr ||
+	    m_storage[segment]->Handle() != storage.buffer) {
+		return {nullptr, 0};
+	}
+	return {m_storage[segment].get(), storage.offset};
+}
+
+// Buffer::CopyFrom cannot span two VkBuffers. Split at every real segment boundary of the mirror
+// side(s). With one mirror side the upstream StorageCopyGroups() routing produces segment-local
+// offsets; with two mirror sides Storage() bounds each piece by both segment's remaining bytes.
+void BufferCache::CopyRangeSplit(CommandBuffer& command, uint64_t src_vaddr, Buffer& src, uint64_t src_offset,
+                                 uint64_t dst_vaddr, Buffer& dst, uint64_t dst_offset, uint64_t size) {
+	if (size == 0) return;
+	const bool src_mirror = IsStorage(&src);
+	const bool dst_mirror = IsStorage(&dst);
+	if (!src_mirror && !dst_mirror) {
+		dst.CopyFrom(command, src, src_offset, dst_offset, size);
+		return;
+	}
+	if (m_guest_mirror == nullptr || m_storage.empty()) EXIT("BufferCache: mirror copy without storage\n");
+	const auto src_flat = src_mirror ? FlatOffset(src_vaddr) : src_offset;
+	const auto dst_flat = dst_mirror ? FlatOffset(dst_vaddr) : dst_offset;
+	if (src_flat == UINT64_MAX || dst_flat == UINT64_MAX) EXIT("BufferCache: invalid mirror copy offset\n");
+	const vk::BufferCopy flat {src_flat, dst_flat, size};
+	if (!src_mirror || !dst_mirror) {
+		const auto groups = StorageCopyGroups(*m_guest_mirror, std::span(&flat, 1), src_mirror);
+		uint64_t   covered = 0;
+		for (uint32_t segment = 0; segment < groups.size(); ++segment) {
+			for (const auto& part: groups[segment]) {
+				EXIT_IF(segment >= m_storage.size() || m_storage[segment] == nullptr);
+				if (src_mirror) {
+					dst.CopyFrom(command, *m_storage[segment], part.srcOffset, part.dstOffset, part.size);
+				} else {
+					m_storage[segment]->CopyFrom(command, src, part.srcOffset, part.dstOffset, part.size);
+				}
+				covered += part.size;
+			}
+		}
+		EXIT_IF(covered != size);
+		return;
+	}
+	for (uint64_t done = 0; done < size;) {
+		const auto source = m_guest_mirror->Storage(src_flat + done);
+		const auto target = m_guest_mirror->Storage(dst_flat + done);
+		if (!source.buffer || !target.buffer) EXIT("BufferCache: mirror copy outside storage\n");
+		const auto from_segment = m_guest_mirror->SegmentOf(src_flat + done);
+		const auto to_segment   = m_guest_mirror->SegmentOf(dst_flat + done);
+		EXIT_IF(from_segment >= m_storage.size() || to_segment >= m_storage.size() ||
+		        m_storage[from_segment] == nullptr || m_storage[to_segment] == nullptr);
+		const auto chunk = std::min({size - done, source.bytes, target.bytes});
+		EXIT_IF(chunk == 0);
+		m_storage[to_segment]->CopyFrom(command, *m_storage[from_segment], source.offset, target.offset, chunk);
+		done += chunk;
+	}
+}
+
 struct BufferCache::ReadbackTrace {
 	inline static std::atomic<uint64_t> next {1};
 	uint64_t id = next.fetch_add(1, std::memory_order_relaxed);
