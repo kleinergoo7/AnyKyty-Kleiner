@@ -317,9 +317,12 @@ bool LegacyBdaSentinel() {
 	return legacy;
 }
 
-uint32_t MissingBdaDword(EmitterState& state) {
+// The 0xffffffff fill is a guest convention for invalid loads that are guarded
+// (or take part in BVH walks). A loop guard anywhere in a program is not itself
+// evidence that an unrelated, unguarded load wants the sentinel.
+uint32_t MissingBdaDword(EmitterState& state, bool guarded = false) {
 	if (LegacyBdaSentinel()) return ConstantU32(state, 0u);
-	const bool sentinel = state.program.info.bvh || state.program.loop_guards != 0u;
+	const bool sentinel = state.program.info.bvh || (guarded && state.program.loop_guards != 0u);
 	return ConstantU32(state, sentinel ? ~0u : 0u);
 }
 
@@ -1654,7 +1657,8 @@ struct IndirectBufferAccess {
 	uint32_t stride;
 	uint32_t swizzle;
 	uint32_t format;
-	uint32_t typed;
+	uint32_t type_valid;   // V# TYPE==0 (required for any buffer descriptor)
+	uint32_t formatted;    // IR access kind: MTBUF-style formatted/typed access
 	uint32_t selector;
 	uint32_t mode;
 	uint32_t records;
@@ -1730,7 +1734,8 @@ IndirectBufferAccess PrepareIndirectBuffer(EmitterState& state,
 	    .stride           = stride,
 	    .swizzle          = swizzle,
 	    .format           = Select(state, TypeU32(state), buffer_type, field(word3, 12, 7), ConstantU32(state, 0)),
-	    .typed            = buffer_type,
+	    .type_valid       = buffer_type,
+	    .formatted        = formatted ? ConstantBool(state, true) : ConstantBool(state, false),
 	    .selector         = formatted ? field(word3, 0, 3) : 0u,
 	    .mode             = field(word3, 28, 2),
 	    .records          = records,
@@ -1813,16 +1818,19 @@ bool LegacyIndirectFormat() {
 	return legacy;
 }
 
-// Unformatted indirect loads use the V# DATA_FORMAT field only to tell a typed
-// descriptor apart; a raw buffer legitimately carries zero. Bounds are checked
-// separately by IndirectBufferInBounds, so only typed buffers still require a
-// nonzero format.
+// Raw MUBUF accesses use the V# DATA_FORMAT field only as optional metadata; a
+// raw buffer legitimately carries zero and is gated by IndirectBufferInBounds.
+// Only formatted (MTBUF-style) accesses require a nonzero format. The decision
+// must come from the IR access kind: V# TYPE bits are zero for every valid
+// buffer descriptor, raw or typed, so they cannot tell the two apart. TYPE!=0
+// descriptors remain rejected as invalid.
 uint32_t ValidIndirectFormat(EmitterState& state, const IndirectBufferAccess& buffer) {
 	const auto non_zero =
 	    Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0));
-	if (LegacyIndirectFormat()) return non_zero;
-	const auto raw = Unary(state, spv::OpLogicalNot, TypeBool(state), buffer.typed);
-	return Binary(state, spv::OpLogicalOr, TypeBool(state), raw, non_zero);
+	if (LegacyIndirectFormat()) return AndCondition(state, buffer.type_valid, non_zero);
+	const auto raw = Unary(state, spv::OpLogicalNot, TypeBool(state), buffer.formatted);
+	return AndCondition(state, buffer.type_valid,
+	                    Binary(state, spv::OpLogicalOr, TypeBool(state), raw, non_zero));
 }
 
 uint32_t LoadIndirectBuffer(ValueEmitContext& ctx, const IndirectBufferAccess& buffer,
@@ -4126,11 +4134,14 @@ void DefineBdaLoads(EmitterState& state) {
 			if (guarded != 0u) state.builder.AddFunction(spv::OpFunctionParameter, boolean, condition);
 			state.builder.AddFunction(spv::OpFunctionParameter, u64, address);
 			EmitLabel(state, state.builder.AllocateId());
-			const auto missing = MissingBdaDword(state);
+			// Only a guarded load (or a BVH program) uses the guest sentinel for an
+			// unmapped/invalid address. Keep the upstream behavior of not forcing a
+			// value when the missing fill is zero.
+			const auto missing = MissingBdaDword(state, guarded != 0u);
 			const auto host    = EmitMirrorDeviceAddress(state, address, guarded != 0u ? condition : ConstantBool(state, true),
 			                                             ConstantU32(state, sizeof(uint32_t)), true);
 			auto result = LoadPresentBdaDword(state, host, coherent != 0u, missing);
-			if (guarded != 0u) {
+			if (guarded != 0u && missing != ConstantU32(state, 0)) {
 				result = Select(state, u32, condition, result, missing);
 			}
 			state.builder.AddFunction(spv::OpReturnValue, result);

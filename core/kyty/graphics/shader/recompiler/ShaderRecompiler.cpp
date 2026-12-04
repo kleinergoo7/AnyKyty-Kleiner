@@ -51,11 +51,15 @@ namespace {
 constexpr uint32_t EmptyWalkIterations       = 4096;
 constexpr uint32_t EmptyWalkNativeIterations = 65536;
 constexpr uint32_t ComputeLoopIterations     = 1u << 20u;
+// KYTY_GUARD_PIXEL_LOOPS is a request to actually guard pixel loops; without a
+// separate iteration override it needs its own small, debug-sized limit.
+constexpr uint32_t PixelGuardLoopIterations  = 100000u;
 
 // Explicit debug-only override: a smaller cap lets a misbehaving guest loop exit
 // before RADV declares a GPU hang, so the loop-guard mark can be read back. It is
 // never enabled by default; upstream LoopGuard handles normal forward progress.
-uint32_t DebugLoopLimit(uint64_t shader_hash) {
+// `no_override` is returned when the environment does not select this shader.
+uint32_t DebugLoopLimit(uint64_t shader_hash, uint32_t no_override = ComputeLoopIterations) {
 	static const uint32_t limit = [] {
 		const char* value = std::getenv("KYTY_DEBUG_LOOP_ITERATIONS");
 		if (value == nullptr || value[0] == '\0') value = std::getenv("KYTY_COMPUTE_LOOP_ITERATIONS");
@@ -75,9 +79,18 @@ uint32_t DebugLoopLimit(uint64_t shader_hash) {
 		while (!text.empty()) {
 			const auto comma = text.find(',');
 			const auto token = text.substr(0, comma);
-			char*      end   = nullptr;
-			const auto parsed = std::strtoull(std::string(token).c_str(), &end, 0);
-			if (end != nullptr && *end == '\0') result.push_back(static_cast<uint64_t>(parsed));
+			// Ignore empty and whitespace-only tokens: strtoull("") is hash zero.
+			const auto first = token.find_first_not_of(" \t\r\n");
+			if (first != std::string_view::npos) {
+				const auto last = token.find_last_not_of(" \t\r\n");
+				const auto trimmed = token.substr(first, last - first + 1u);
+				const std::string token_string {trimmed};
+				char*      end    = nullptr;
+				const auto parsed = std::strtoull(token_string.c_str(), &end, 0);
+				if (end != token_string.c_str() && *end == '\0') {
+					result.push_back(static_cast<uint64_t>(parsed));
+				}
+			}
 			if (comma == std::string_view::npos) break;
 			text.remove_prefix(comma + 1);
 		}
@@ -86,9 +99,9 @@ uint32_t DebugLoopLimit(uint64_t shader_hash) {
 	if (!targets.empty()) {
 		bool matched = false;
 		for (const auto target: targets) matched = matched || shader_hash == target;
-		if (!matched) return ComputeLoopIterations;
+		if (!matched) return no_override;
 	}
-	return limit;
+	return limit == ComputeLoopIterations ? no_override : limit;
 }
 
 std::string MakeIrDump(std::string_view cfg, const IR::Program& ir) {
@@ -671,10 +684,12 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			}
 		}
 	}
-	const bool debug_graphics_guard = std::getenv("KYTY_GUARD_PIXEL_LOOPS") != nullptr ||
+	const bool guard_pixel_loops = std::getenv("KYTY_GUARD_PIXEL_LOOPS") != nullptr;
+	const bool debug_graphics_guard = guard_pixel_loops ||
 	                                  std::getenv("KYTY_DEBUG_LOOP_ITERATIONS") != nullptr;
 	if (ir.stage != ShaderType::Compute && debug_graphics_guard) {
-		const auto loop_limit = DebugLoopLimit(ir.shader_hash);
+		const auto loop_limit = DebugLoopLimit(
+		    ir.shader_hash, guard_pixel_loops ? PixelGuardLoopIterations : ComputeLoopIterations);
 		if (loop_limit != ComputeLoopIterations) {
 			const auto guards = IR::GuardComputeLoops(ir, loop_limit, true, bounded_walks);
 			ir.loop_guards    = guards.guarded;

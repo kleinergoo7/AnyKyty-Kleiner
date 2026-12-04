@@ -804,6 +804,13 @@ void EmitBarrier(EmitterState& state) {
 	if (tessellation && state.input_info.vertex != nullptr &&
 	    state.input_info.vertex->tess.merged_hull != 0u) {
 		auto semantics = spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask;
+		// Merged-hull data also lives in the TCS Input/Output interface. SPIR-V's
+		// OutputMemory semantics requires VulkanMemoryModel capability, so only add
+		// it when the module declares that model; otherwise the TCS execution
+		// barrier remains the ordering contract. There is no InputMemory bit.
+		if (state.builder.HasCapability(spv::CapabilityVulkanMemoryModel)) {
+			semantics = semantics | spv::MemorySemanticsOutputMemoryMask;
+		}
 		if (buffers_written) semantics = semantics | spv::MemorySemanticsUniformMemoryMask;
 		if (images_written) semantics = semantics | spv::MemorySemanticsImageMemoryMask;
 		state.builder.AddFunction(spv::OpControlBarrier, ConstantU32(state, spv::ScopeWorkgroup),

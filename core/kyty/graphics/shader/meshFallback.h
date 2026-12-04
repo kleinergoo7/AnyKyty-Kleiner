@@ -15,7 +15,9 @@
 // emulation (indirect mesh draws) is intentionally skipped with a diagnostic:
 // the compute path cannot reproduce a dynamic task->mesh group expansion.
 
+#include <algorithm>
 #include <cstdint>
+#include <limits>
 
 namespace Libs::Graphics::MeshFallback {
 
@@ -53,12 +55,16 @@ inline constexpr uint32_t CGroupCount     = 0;
 inline constexpr uint32_t CInstanceCount  = 1;
 inline constexpr uint32_t CMaxLayers      = 2;
 inline constexpr uint32_t CMaxViewports   = 3;
+// Absolute guest layer base (min base_layer across active attachments) and the
+// number of viewports actually configured for this draw.
+inline constexpr uint32_t CLayerBase      = 4;
+inline constexpr uint32_t CActiveViewports = 5;
 
 static_assert(DrawArgsWords == 4u);
 static_assert(WDrawFirstInstance + 1u <= HeaderWords);
 static_assert(WClamped < HeaderWords);
 static_assert(DrawArgsWords * sizeof(uint32_t) == 16u);
-static_assert(ControlWords >= 4u);
+static_assert(ControlWords > CActiveViewports);
 
 // Byte offset of group's indirect args inside the stream-arena record block,
 // and the stride between consecutive groups' args.
@@ -69,7 +75,8 @@ constexpr uint64_t DrawArgsStride(uint32_t block_words) {
 	return uint64_t {block_words} * sizeof(uint32_t);
 }
 constexpr uint32_t RecordIndex(uint32_t group, uint32_t instance, uint32_t groups_per_instance) {
-	return instance * groups_per_instance + group;
+	const auto index = uint64_t {instance} * groups_per_instance + group;
+	return static_cast<uint32_t>(std::min<uint64_t>(index, std::numeric_limits<uint32_t>::max()));
 }
 static_assert(RecordIndex(2u, 3u, 4u) == 14u);
 
@@ -121,9 +128,14 @@ constexpr Layout MakeLayout(uint32_t position_and_params, uint32_t max_vertices,
 	l.corners        = corners != 0u ? corners : 3u;
 	l.clip_distances = clip_distances;
 	l.cull_distances = cull_distances;
-	l.vertex_base    = HeaderWords;
-	l.primitive_base = l.vertex_base + max_vertices * l.vertex_words;
-	l.block_words    = l.primitive_base + max_primitives * PrimitiveStride;
+	l.vertex_base = HeaderWords;
+	// Guest-declared capacities can overflow 32-bit arithmetic. Compute in 64-bit
+	// and saturate so the host allocation and the compute writer use the same,
+	// validated block size.
+	const uint64_t primitive_base = uint64_t {HeaderWords} + uint64_t {max_vertices} * l.vertex_words;
+	const uint64_t block_words    = primitive_base + uint64_t {max_primitives} * PrimitiveStride;
+	l.primitive_base = static_cast<uint32_t>(std::min<uint64_t>(primitive_base, std::numeric_limits<uint32_t>::max()));
+	l.block_words    = static_cast<uint32_t>(std::min<uint64_t>(block_words, std::numeric_limits<uint32_t>::max()));
 	return l;
 }
 

@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
+#include "graphics/shader/recompiler/Tessellation.h"
 
 #include <algorithm>
 
@@ -133,6 +134,9 @@ void DefineTessellationInterfaces(EmitterState& state) {
 #if defined(ANYPS5_KYTY)
 				if (tess.merged_hull != 0u && (local || kind == Attribute::ControlShared)) {
 					static_assert(IR::MergedHullRecordBytes % 16u == 0u);
+					// RequireMergedHullControlPoints is enforced during analysis and
+					// lowering; re-check at the point of use before relying on max().
+					RequireMergedHullControlPoints(tess);
 					points = std::max(tess.input_control_points, tess.output_control_points);
 				}
 #endif

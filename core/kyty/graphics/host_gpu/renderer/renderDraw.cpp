@@ -2119,7 +2119,23 @@ static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo
 	                  index_addr);
 }
 
-constexpr uint32_t TessellationPatchDiagnosticCap = 4096u;
+// Optional diagnostic limit on patches per draw. Off by default: valid guests
+// may issue more than a few thousand patches in one draw, so the only automatic
+// bound is the real index-buffer capacity (and the host indirect-command limit
+// on the indirect path). Set KYTY_TESS_MAX_PATCHES=N to opt in to a hard cap.
+static uint64_t TessellationPatchDiagnosticCap() {
+	static const uint64_t cap = [] {
+		const char* value = std::getenv("KYTY_TESS_MAX_PATCHES");
+		if (value == nullptr || *value == '\0') return std::numeric_limits<uint64_t>::max();
+		char*      end     = nullptr;
+		const auto parsed  = std::strtoull(value, &end, 0);
+		if (end == value || *end != '\0' || parsed == 0) {
+			return std::numeric_limits<uint64_t>::max();
+		}
+		return parsed;
+	}();
+	return cap;
+}
 
 static bool TessellationPatchDraw(const HW::UserConfig& ucfg, const DrawRenderState& state) {
 	return state.vertex_info[1].stage.module != nullptr ||
@@ -2139,12 +2155,16 @@ static uint32_t TessellationMaxIndices(const DrawCallInfo& draw, const DrawRende
 	const auto& tess = state.vertex_info[0].tess;
 	const auto  cp   = std::max<uint32_t>(
 	    1u, std::max(tess.input_control_points, tess.output_control_points));
-	uint64_t available = std::numeric_limits<uint32_t>::max();
+	uint64_t available = std::numeric_limits<uint64_t>::max();
 	if (draw.indexed && index_source.size != 0 && index_source.guest_element_size != 0) {
 		available = std::min<uint64_t>(available, index_source.size / index_source.guest_element_size);
 	}
-	return static_cast<uint32_t>(
-	    std::min<uint64_t>(TessellationPatchDiagnosticCap, available / cp) * cp);
+	// Keep whole patches, but never truncate to an arbitrary default.
+	const auto patches = std::min(available / uint64_t {cp}, TessellationPatchDiagnosticCap());
+	const auto indices = patches >= std::numeric_limits<uint64_t>::max() / uint64_t {cp}
+	                        ? std::numeric_limits<uint64_t>::max()
+	                        : patches * uint64_t {cp};
+	return static_cast<uint32_t>(std::min<uint64_t>(indices, std::numeric_limits<uint32_t>::max()));
 }
 
 void RenderExecutor::EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecorder vk_buffer,
@@ -2152,8 +2172,9 @@ void RenderExecutor::EmitDrawPrimitives(const HW::UserConfig& ucfg, CommandRecor
                                         uint32_t first_instance, uint32_t max_indices) {
 	auto count = draw.index_count;
 	if (count > max_indices) {
-		LOGF("GPU: clamped tessellation draw indices %u -> %u (cap %u)\n", count, max_indices,
-		     TessellationPatchDiagnosticCap);
+		LOGF("GPU: clamped tessellation draw indices %u -> %u (bound %u, patch limit %llu)\n",
+		     count, max_indices, max_indices,
+		     static_cast<unsigned long long>(TessellationPatchDiagnosticCap()));
 		count = max_indices;
 	}
 	if (count == 0 || draw.instance_count == 0) {
@@ -2407,15 +2428,23 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	                        [](const auto& output) {
 		                        return output.kind == ShaderRecompiler::IR::StageOutputKind::Layer;
 	                        });
-	uint32_t render_layers = std::numeric_limits<uint32_t>::max();
+	uint32_t render_layers     = std::numeric_limits<uint32_t>::max();
+	uint32_t render_layer_base = std::numeric_limits<uint32_t>::max();
 	for (uint32_t i = 0; i < m_draw_targets->color_count; i++) {
-		render_layers = std::min(render_layers, m_draw_targets->colors[i].desc.view_info.layer_count);
+		const auto& view = m_draw_targets->colors[i].desc.view_info;
+		render_layers    = std::min(render_layers, view.layer_count);
+		render_layer_base = std::min(render_layer_base, view.base_layer);
 	}
 	if (m_draw_targets->depth.image_id) {
-		render_layers = std::min(render_layers, m_draw_targets->depth.desc.view_info.layer_count);
+		const auto& view = m_draw_targets->depth.desc.view_info;
+		render_layers    = std::min(render_layers, view.layer_count);
+		render_layer_base = std::min(render_layer_base, view.base_layer);
 	}
 	if (render_layers == std::numeric_limits<uint32_t>::max()) {
 		render_layers = 1u;
+	}
+	if (render_layer_base == std::numeric_limits<uint32_t>::max()) {
+		render_layer_base = 0u;
 	}
 	const uint32_t max_mesh_layers   = limits.maxMeshOutputLayers;
 	// The readback VS ignores layer/clip/cull outputs; native layer windows only
@@ -2796,16 +2825,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                        compute_limits.maxComputeWorkGroupCount[1] *
 		                        compute_limits.maxComputeWorkGroupCount[2] &&
 		    record_total <= std::numeric_limits<uint32_t>::max();
-		const bool ready = !mesh_task && dispatch_fits &&
+		const uint64_t record_bytes = uint64_t {layout.block_words} * sizeof(uint32_t);
+		const bool bytes_fit = layout.block_words != 0u && record_bytes <=
+		    (std::numeric_limits<uint64_t>::max() - uint64_t {ControlWords} * sizeof(uint32_t)) /
+		        std::max<uint64_t>(record_total, 1u);
+		const bool ready = !mesh_task && dispatch_fits && bytes_fit &&
 		                   pipeline.mesh_compute_pipeline != nullptr && pipeline.pipeline != nullptr &&
 		                   mesh_groups != 0u && layout.block_words != 0u;
 		if (!ready) {
 			if (!warned_once.exchange(true, std::memory_order_relaxed)) {
 				Log::WriteToConsoleAndLog(fmt::format(
 				    "mesh-as-compute: draw skipped (task/indirect={} groups={} instances={} "
-				    "dispatch_fits={} pipeline={}). Task payload emulation is not available in the "
-				    "compute fallback.\n",
-				    mesh_task, mesh_groups, draw.instance_count, dispatch_fits,
+				    "dispatch_fits={} bytes_fit={} pipeline={}). Task payload emulation is not "
+				    "available in the compute fallback.\n",
+				    mesh_task, mesh_groups, draw.instance_count, dispatch_fits, bytes_fit,
 				    pipeline.mesh_compute_pipeline != nullptr));
 			}
 		} else {
@@ -2822,7 +2855,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			}
 			const uint32_t record_count = static_cast<uint32_t>(record_total);
 			const uint64_t bytes = uint64_t {ControlWords} * sizeof(uint32_t) +
-			                       record_total * layout.block_words * sizeof(uint32_t);
+			                       record_total * record_bytes;
 			uint64_t mesh_layout_hash = 0;
 			if (GpuBreadcrumbs::Enabled()) {
 				const uint32_t layout_words[] {layout.vertex_words, layout.max_vertices,
@@ -2841,6 +2874,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				control[CInstanceCount] = draw.instance_count;
 				control[CMaxLayers]     = std::max<uint32_t>(render_layers, 1u);
 				control[CMaxViewports]  = std::max<uint32_t>(1u, compute_limits.maxViewports);
+				control[CLayerBase]     = render_layer_base;
+				control[CActiveViewports] = std::clamp<uint32_t>(
+				    m_context.GetCommandScheduler().GetDynamicState().num_viewports, 1u,
+				    control[CMaxViewports]);
 				std::memcpy(mapped, control.data(), control.size() * sizeof(uint32_t));
 				stream.Commit();
 				const auto address = stream.BufferDeviceAddress() + offset +
@@ -2862,6 +2899,49 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 				                       pipeline.mesh_compute_pipeline);
 				m_context.NoteFirstGuestCommand(false);
 				vk_buffer.dispatch(mesh_groups, draw.instance_count, 1u);
+				// Read the writer's actual clamp flag once when a capacity risk was
+				// detected statically. Probe the first megabyte of records so the
+				// group that fired can be identified without a permanent readback.
+				static std::atomic_bool warned_clamp_flag {false};
+				if (capacity_risk && !warned_clamp_flag.load(std::memory_order_relaxed)) {
+					const uint64_t probe_bytes = std::min<uint64_t>(record_bytes, 1u << 20u);
+					auto download = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Download)
+					                    .MapDownload(probe_bytes, 64);
+					if (download.buffer != nullptr) {
+						download.buffer->CopyFrom(buffer, stream,
+						                          offset + uint64_t {ControlWords} * sizeof(uint32_t),
+						                          download.offset, probe_bytes);
+						vk::BufferMemoryBarrier host_read {};
+						host_read.srcAccessMask       = vk::AccessFlagBits::eTransferWrite;
+						host_read.dstAccessMask       = vk::AccessFlagBits::eHostRead;
+						host_read.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						host_read.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+						host_read.buffer              = download.buffer->Handle();
+						host_read.offset              = download.offset;
+						host_read.size                = probe_bytes;
+						vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+						                          vk::PipelineStageFlagBits::eHost,
+						                          vk::DependencyFlags {}, 0, nullptr, 1, &host_read,
+						                          0, nullptr);
+						warned_clamp_flag.store(true, std::memory_order_relaxed);
+						m_context.GetCommandScheduler().DeferHostOperation(
+						    [download = std::move(download), probe_bytes,
+						     block_words = layout.block_words]() mutable {
+							    download.buffer->Invalidate(download.offset, probe_bytes);
+							    const auto* words = reinterpret_cast<const uint32_t*>(download.mapped);
+							    const auto group_stride = uint64_t {block_words} * sizeof(uint32_t);
+							    if (group_stride == 0) return;
+							    for (uint64_t group = 0; group < probe_bytes / group_stride; ++group) {
+								    const auto word = group * block_words + WClamped;
+								    if (word < probe_bytes / sizeof(uint32_t) && words[word] != 0u) {
+									    LOGF("mesh-as-compute: writer clamped group %llu (WClamped set)\n",
+									         static_cast<unsigned long long>(group));
+									    break;
+								    }
+							    }
+						    });
+					}
+				}
 				if (GpuBreadcrumbs::Enabled()) {
 					GpuBreadcrumbs::Entry entry {};
 					entry.kind        = GpuBreadcrumbs::Kind::Dispatch;
@@ -3053,8 +3133,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 					continue;
 				}
 				if (count > tess_max_indices) {
-					LOGF("GPU: clamped tessellation indirect command %u indices %u -> %u (cap %u)\n",
-					     i, count, tess_max_indices, TessellationPatchDiagnosticCap);
+					LOGF("GPU: clamped tessellation indirect command %u indices %u -> %u "
+					     "(bound %u, patch limit %llu)\n",
+					     i, count, tess_max_indices, tess_max_indices,
+					     static_cast<unsigned long long>(TessellationPatchDiagnosticCap()));
 					count = tess_max_indices;
 				}
 				if (draw.indexed) {
