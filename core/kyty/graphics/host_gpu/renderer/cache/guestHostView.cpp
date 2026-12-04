@@ -289,6 +289,7 @@ uint64_t GuestHostView::TableAddress() const noexcept {
 }
 
 uint64_t GuestHostView::Lookup(uint64_t vaddr) const {
+	std::lock_guard lock(m_mutex);
 	const auto at = m_imports.upper_bound(vaddr);
 	if (at == m_imports.begin()) return 0;
 	const auto& import = std::prev(at)->second;
@@ -303,11 +304,11 @@ GuestHostView::HoleChecks GuestHostView::TakeHoleChecks() {
 }
 
 GuestHostView::Stats GuestHostView::Totals() const {
+	std::lock_guard lock(m_mutex);
 	auto stats            = m_stats;
 	stats.imports         = m_imports.size();
 	stats.staged          = m_staged_live.load(std::memory_order_relaxed);
 	stats.staged_bytes    = m_staged_bytes.load(std::memory_order_relaxed);
-	std::lock_guard lock(m_mutex);
 	stats.refused  = m_refused;
 	stats.retiring = m_retired.size();
 	stats.holes    = m_holes.size();

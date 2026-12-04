@@ -67,7 +67,7 @@ public:
 		uint64_t longest_ns = 0;
 	};
 
-	static constexpr uint64_t RetiredBytesLimit = uint64_t {2} << 30u;
+	static constexpr uint64_t RetiredBytesLimit = uint64_t {512} << 20u;
 	static constexpr size_t   TeardownBatch   = 256;
 	static constexpr uint64_t TeardownPauseNs = 1'000'000;
 

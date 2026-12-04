@@ -2153,8 +2153,10 @@ static bool TessellationIndirectValidation() {
 static uint32_t TessellationMaxIndices(const DrawCallInfo& draw, const DrawRenderState& state,
                                        const DrawIndexBufferSource& index_source) {
 	const auto& tess = state.vertex_info[0].tess;
-	const auto  cp   = std::max<uint32_t>(
-	    1u, std::max(tess.input_control_points, tess.output_control_points));
+	// The index buffer supplies input control points; the TCS output size changes
+	// patch output but not how many vertices a patch consumes from the index buffer.
+	const auto cp = std::max<uint32_t>(
+	    1u, tess.input_control_points != 0 ? tess.input_control_points : tess.output_control_points);
 	uint64_t available = std::numeric_limits<uint64_t>::max();
 	if (draw.indexed && index_source.size != 0 && index_source.guest_element_size != 0) {
 		available = std::min<uint64_t>(available, index_source.size / index_source.guest_element_size);

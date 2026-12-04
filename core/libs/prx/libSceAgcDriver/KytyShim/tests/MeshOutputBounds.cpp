@@ -204,6 +204,23 @@ void VerifyMainSpirv(const std::vector<uint32_t>& words, uint32_t lane_count) {
 		}
 	}
 	Require(first_call_idx < main_insts.size(), "missing OpFunctionCall to mesh guest function");
+	if (lane_count == 2u) {
+		// On a wave32 host subgroup a guest wave64 is executed as two lane halves;
+		// the record extraction must materialize the +32 half, not only scratch[0].
+		bool second_half = false;
+		for (size_t i = first_call_idx + 1; i < main_insts.size(); i++) {
+			const auto& inst = main_insts[i];
+			if (inst.op != spv::OpIAdd || inst.words.size() < 5u) continue;
+			const auto lo = constants.find(inst.words[3]);
+			const auto hi = constants.find(inst.words[4]);
+			if ((lo != constants.end() && lo->second == 32u) ||
+			    (hi != constants.end() && hi->second == 32u)) {
+				second_half = true;
+				break;
+			}
+		}
+		Require(second_half, "mesh-as-compute did not emit the second guest lane half");
+	}
 
 	std::set<uint32_t> alloc_zero_indices;
 	uint32_t           prim_culled_init_count = 0;

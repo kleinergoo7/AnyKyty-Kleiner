@@ -724,7 +724,8 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		    state.input_info.vertex->clip_space.enabled) {
 			value = ConvertPositionToClipSpace(state, value);
 		}
-		if (exp.kind == IR::ExportTargetKind::Position && state.user_clip_planes != 0) {
+		if (exp.kind == IR::ExportTargetKind::Position && state.user_clip_planes != 0 &&
+		    !(state.program.stage == ShaderType::Mesh && state.profile.mesh_as_compute)) {
 			EmitUserClipDistances(state, value);
 		}
 		if (state.program.stage == ShaderType::Mesh) {

@@ -400,7 +400,7 @@ private:
 		std::vector<GuestRange> watch_aliases;
 		std::vector<uint8_t> codes;
 	};
-	using ColorClearMemos = std::array<ColorClearMemo, 65536>;
+	using ColorClearMemos = std::array<ColorClearMemo, 16384>;
 	[[nodiscard]] bool ColorClearEpochKept(uint64_t memo_clear_epoch, uint64_t clear_epoch,
 	                                       GuestRange viewed) const;
 	std::unique_ptr<ColorClearMemos> m_clear_memos = std::make_unique<ColorClearMemos>();

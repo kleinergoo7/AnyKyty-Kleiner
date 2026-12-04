@@ -632,10 +632,10 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_gds_buffer(graphics, scheduler, MemoryUsage::Stream, 0, AllFlags, GdsBufferSize),
       m_null_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, 16),
       m_memory_tracker(page_manager),
-      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 256 * MiB, MemoryTelemetry::Kind::Staging),
+      m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 192 * MiB, MemoryTelemetry::Kind::Staging),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
-      m_download_buffer(graphics, scheduler, MemoryUsage::Download, 64 * MiB),
-      m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 128 * MiB),
+      m_download_buffer(graphics, scheduler, MemoryUsage::Download, 48 * MiB),
+      m_device_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 96 * MiB),
       m_texture_cache(texture_cache) {
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
@@ -2765,12 +2765,29 @@ std::pair<Buffer*, uint64_t> BufferCache::StreamUpload(const void* data, uint64_
 		return {&m_stream_buffer, m_stream_buffer.Copy(data, size, alignment)};
 	}
 	// Do not wait for the stream ring here: Map() can submit the current tick, which
-	// would split per-draw state recorded before this upload. UploadMemory falls back
-	// to a dedicated buffer whose lifetime is extended until the tick is GPU-free.
-	constexpr auto usage = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
-	return UploadMemory(
-	    m_graphics, m_scheduler, m_stream_buffer, size, alignment, usage,
-	    [data, size](uint8_t* mapped, uint64_t) { std::memcpy(mapped, data, size); }, false);
+	// would split per-draw state recorded before this upload. On a wrap, allocate a
+	// dedicated upload buffer and retain it for the cache lifetime: consumers may
+	// record their copy into a later tick, so a tick-deferred free can destroy the
+	// source before the GPU executes it. The retained pool is capped; past the cap we
+	// fall back to the waiting stream copy rather than growing unbounded.
+	if (auto [mapped, offset] = m_stream_buffer.Map(size, alignment, false); mapped != nullptr) {
+		std::memcpy(mapped, data, size);
+		m_stream_buffer.Commit();
+		return {&m_stream_buffer, offset};
+	}
+	constexpr uint64_t TempCap = uint64_t {64} << 20u;
+	constexpr auto     usage   = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
+	if (size <= TempCap - std::min(TempCap, m_stream_upload_temp_bytes)) {
+		auto temporary = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Upload, 0,
+		                                          usage, size);
+		std::memcpy(temporary->Mapped().data(), data, size);
+		temporary->Flush(0, size);
+		auto* buffer = temporary.get();
+		m_stream_upload_temp_bytes += size;
+		m_stream_upload_temps.push_back(std::move(temporary));
+		return {buffer, 0};
+	}
+	return {&m_stream_buffer, m_stream_buffer.Copy(data, size, alignment)};
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainRange(uint64_t vaddr, uint64_t size, bool is_written,

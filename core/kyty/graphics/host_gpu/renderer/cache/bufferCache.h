@@ -713,6 +713,11 @@ private:
 	vk::Pipeline                                      m_scatter_pipeline = nullptr;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
+	// Buffers used when a non-waiting stream upload would wrap. They are kept for the
+	// lifetime of the cache (bounded) because consumers can record their copy into a
+	// command buffer in a later tick than the upload; a tick-deferred free is unsafe.
+	std::vector<std::unique_ptr<Buffer>>              m_stream_upload_temps;
+	uint64_t                                          m_stream_upload_temp_bytes = 0;
 	StreamBuffer                                      m_device_buffer;
 	TextureCache&                                     m_texture_cache;
 	uint64_t                                          m_register_epoch     = 0;

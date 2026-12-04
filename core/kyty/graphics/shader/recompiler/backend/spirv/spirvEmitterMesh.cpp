@@ -359,7 +359,7 @@ void EmitMeshComputeRecords(EmitterState& state) {
 		state.builder.AddFunction(spv::OpStore, pointer, value, spv::MemoryAccessAlignedMask, 4u);
 	};
 
-	const auto local = EmitLocalInvocationIndex(state);
+	const auto header_local = EmitLocalInvocationIndex(state);
 	const auto raw_verts = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup, u32,
 	                                ConstantU32(state, 0));
 	const auto raw_prims = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup, u32,
@@ -377,7 +377,7 @@ void EmitMeshComputeRecords(EmitterState& state) {
 	                                      ConstantU32(state, 1u));
 
 	const auto is_lane_zero = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), is_lane_zero, local, ConstantU32(state, 0));
+	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), is_lane_zero, header_local, ConstantU32(state, 0));
 	EmitIfCondition(state, is_lane_zero, [&] {
 		// The upstream output-bounds clamp is a safety net; flag it so the host can
 		// report a mismatched guest capacity instead of silently truncating.
@@ -424,6 +424,12 @@ void EmitMeshComputeRecords(EmitterState& state) {
 		store_word(block_address, ConstantU32(state, WDrawFirstInstance), record);
 	});
 
+	// lane_count == 2 means one host lane executes two guest lanes (wave64 guest on a
+	// wave32 host subgroup). Emit the record extraction once per half; otherwise guest
+	// lanes 32..63 never reach the record buffer.
+	for (uint32_t half = 0; half < state.lane_count; half++) {
+		state.lane_half = half;
+		const auto local = EmitLocalInvocationIndex(state);
 	const auto below_vertices = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), below_vertices, local, vertices);
 	EmitIfCondition(state, below_vertices, [&] {
@@ -565,6 +571,8 @@ void EmitMeshComputeRecords(EmitterState& state) {
 		store_word(block_address, Binary(state, spv::OpIAdd, u32, record_index,
 		                                 ConstantU32(state, PrimitiveFlags)), flags);
 	});
+	}
+	state.lane_half = 0;
 }
 
 void EmitMeshEntryPoint(EmitterState& state) {

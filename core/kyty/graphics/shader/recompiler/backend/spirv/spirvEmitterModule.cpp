@@ -959,7 +959,8 @@ void DefineOutputs(EmitterState& state) {
 	const bool position = std::ranges::any_of(state.outputs, [](const OutputBinding& output) {
 		return output.kind == IR::StageOutputKind::Position;
 	});
-	if (position && state.input_info.vertex->user_clip_planes != 0) {
+	if (position && state.input_info.vertex->user_clip_planes != 0 &&
+	    !(state.program.stage == ShaderType::Mesh && state.profile.mesh_as_compute)) {
 		EXIT_IF(clip_distance_count + cull_distance_count != 0);
 		state.user_clip_planes = state.input_info.vertex->user_clip_planes;
 		for (auto mask = state.user_clip_planes; mask != 0; mask &= mask - 1u) {

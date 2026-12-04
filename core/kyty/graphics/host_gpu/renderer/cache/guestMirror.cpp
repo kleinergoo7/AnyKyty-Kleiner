@@ -1685,7 +1685,7 @@ void GuestMirror::Execute(std::vector<SegmentBind>& binds, const char* what, uin
 		while (done - start > longest &&
 		       !m_longest_ns.compare_exchange_weak(longest, done - start, std::memory_order_relaxed)) {
 		}
-	} while (!binds.empty());
+	}
 }
 
 GuestMirror::TeardownStats GuestMirror::Teardown() {
