@@ -4831,12 +4831,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
-	auto&       cache         = m_context.GetBufferCache();
-	auto&       queries       = m_context.GetOcclusionQueries();
-	const auto  cur_tick      = m_context.GetCommandScheduler().CurrentTick();
-	const auto  cur_mapping   = m_context.MappingEpoch();
-	const auto  cur_backing   = LibKernel::Memory::BackingEpoch();
-	const auto  cur_gpu_epoch = cache.GpuWriteGeneration();
+	auto&       cache       = m_context.GetBufferCache();
+	auto&       queries     = m_context.GetOcclusionQueries();
+	const auto  cur_tick    = m_context.GetCommandScheduler().CurrentTick();
+	const auto  cur_mapping = m_context.MappingEpoch();
+	const auto  cur_backing = LibKernel::Memory::BackingEpoch();
 	if (!m_draw_buffer_views_on &&
 	    (cur_tick != m_compute_buffer_view_tick || cur_mapping != m_compute_buffer_view_mapping ||
 	     cur_backing != m_compute_buffer_view_backing)) {
@@ -4901,19 +4900,23 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 					lookup_addr = reach_addr;
 					lookup_size = reach_size;
 				}
-				cpu_epoch = cache.CpuDirtyEpoch(lookup_addr, lookup_size);
-				const uint64_t hash =
-				    (source.address >> 4) ^ (source.size >> 4) ^ (reach_addr >> 4) ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull);
+				cache.MaterializeWaitLabels(lookup_addr, lookup_size);
+				cpu_epoch                = cache.CpuDirtyEpoch(lookup_addr, lookup_size);
+				const uint64_t gpu_epoch = cache.GpuWriteGeneration();
+				const uint64_t hash      = (source.address >> 4) ^ (source.size >> 4) ^ (reach_addr >> 4) ^
+				                      (uint64_t {flags} * 0x9e3779b97f4a7c15ull);
 				compute_set = static_cast<size_t>((hash ^ (hash >> 16)) & (ComputeBufferViewSets - 1));
-				for (auto& entry: m_compute_buffer_views[compute_set]) {
-					if (entry.address == source.address && entry.size == source.size &&
-					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
-					    entry.flags == flags && entry.cpu_epoch == cpu_epoch &&
-					    (entry.gpu_epoch == cur_gpu_epoch ||
-					     cache.GpuUnwrittenSince(entry.gpu_epoch, lookup_addr, lookup_size))) {
-						entry.gpu_epoch = cur_gpu_epoch;
-						compute_hit     = &entry;
-						break;
+				if (cpu_epoch != 0) {
+					for (auto& entry: m_compute_buffer_views[compute_set]) {
+						if (entry.address == source.address && entry.size == source.size &&
+						    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
+						    entry.flags == flags && entry.cpu_epoch == cpu_epoch &&
+						    (entry.gpu_epoch == gpu_epoch ||
+						     cache.GpuUnwrittenSince(entry.gpu_epoch, lookup_addr, lookup_size))) {
+							entry.gpu_epoch = gpu_epoch;
+							compute_hit     = &entry;
+							break;
+						}
 					}
 				}
 			}
@@ -4930,7 +4933,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				}
 				prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, invocations_x,
 				                                             use_proven_writes, reach);
-				if (use_compute_cache) {
+				if (use_compute_cache && cpu_epoch != 0 &&
+				    prepared.buffers[index].buffer != nullptr &&
+				    prepared.buffers[index].buffer != cache.GetUtilityBuffer(MemoryUsage::Stream).Handle()) {
 					const uint8_t way = m_compute_buffer_view_way[compute_set] & 1u;
 					m_compute_buffer_view_way[compute_set] = static_cast<uint8_t>(way ^ 1u);
 					m_compute_buffer_views[compute_set][way] = {
@@ -4938,7 +4943,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 					    .size          = source.size,
 					    .reach_address = reach ? reach->address : 0u,
 					    .reach_size    = reach ? reach->size : 0u,
-					    .gpu_epoch     = cur_gpu_epoch,
+					    .gpu_epoch     = cache.GpuWriteGeneration(),
 					    .cpu_epoch     = cpu_epoch,
 					    .flags         = flags,
 					    .offset        = buffer_offset,
