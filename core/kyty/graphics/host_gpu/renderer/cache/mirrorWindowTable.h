@@ -53,6 +53,9 @@ public:
 	// Extends the pin to at least `tick`; RetirePins() releases it once that submission is known complete.
 	void PinUntil(uint64_t relative, uint64_t size, uint64_t tick);
 	void RetirePins(uint64_t completed_tick);
+	// Advances the submitted boundary. Pins beyond it remain pending and do not protect their windows (the GPU
+	// has not seen them yet, so admission may repack them); pins at or below it become in-flight protection.
+	void ReleasePendingPins(uint64_t submitted_tick);
 	void Unpin(uint64_t relative);
 	[[nodiscard]] uint64_t Offset(uint64_t relative) const noexcept;
 	[[nodiscard]] uint64_t GuestOffset(uint64_t offset) const noexcept;
@@ -72,7 +75,9 @@ private:
 	std::vector<uint32_t> m_guest_windows;
 	std::vector<uint8_t> m_pinned;
 	std::vector<uint64_t> m_pin_tick;
+	std::vector<uint64_t> m_pin_protected;
 	std::map<uint64_t, std::vector<uint32_t>> m_pin_records;
+	uint64_t m_submitted_tick = 0;
 	mutable std::mutex m_mutex;
 };
 

@@ -764,6 +764,10 @@ void GuestMirror::RetirePins(uint64_t completed_tick) noexcept {
 	if (m_windows) m_windows->RetirePins(completed_tick);
 }
 
+void GuestMirror::ReleasePendingPins(uint64_t submitted_tick) noexcept {
+	if (m_windows) m_windows->ReleasePendingPins(submitted_tick);
+}
+
 bool GuestMirror::WindowBound(uint32_t window) const noexcept {
 	if (!m_windows || m_bound == nullptr) return false;
 	const uint64_t begin = uint64_t {window} << WindowBits;

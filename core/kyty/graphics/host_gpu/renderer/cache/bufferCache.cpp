@@ -2389,11 +2389,34 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	// Submissions before this tick can no longer reference a mirror window they pinned. Retire those pins before
 	// admission so resident windows from finished submissions become reclaimable/repackable.
 	m_guest_mirror->RetirePins(m_scheduler.GetMasterSemaphore().KnownGpuTick());
+	// A pin for the current tick has not reached the GPU yet, so it cannot be in-flight work. Advance the
+	// submitted boundary so those pending pins stay movable by admission; the successful Map/NoteRange pins the
+	// range for this tick again.
+	m_guest_mirror->ReleasePendingPins(m_scheduler.SubmittedTick());
 	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) RelieveGuestMirror();
 	const GuestMirror::Reclaimer reclaim = [this](std::span<const uint64_t> windows) {
 		return ReclaimMirrorWindows(windows);
 	};
-	if (!m_guest_mirror->MapWindows(vaddr, size, true, reclaim, pin_tick)) {
+	const auto admit = [&] {
+		return m_guest_mirror->MapWindows(vaddr, size, true, reclaim, pin_tick);
+	};
+	bool admitted = admit();
+	// The only remaining pins at this point are from submitted but unfinished submissions. Wait for those
+	// submissions once (bounded) so admission can retire their pins and repack them at a timeline-fenced safe
+	// point instead of exiting on the first refusal.
+	for (unsigned retry = 0; !admitted && retry < 2; ++retry) {
+		const auto submitted = m_scheduler.SubmittedTick();
+		if (submitted == 0) break;
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-mirror] guest range {:#x}+{:#x}: admission blocked by submitted work; waiting for tick {} before "
+		    "retiring its pins and retrying\n",
+		    vaddr, size, submitted));
+		m_scheduler.GetMasterSemaphore().Wait(submitted);
+		m_guest_mirror->RetirePins(m_scheduler.GetMasterSemaphore().KnownGpuTick());
+		m_guest_mirror->ReleasePendingPins(m_scheduler.SubmittedTick());
+		admitted = admit();
+	}
+	if (!admitted) {
 		EXIT("the GPU requested an unadmitted mirror range 0x%" PRIx64 "+0x%" PRIx64 "\n", vaddr, size);
 	}
 	m_guest_mirror->Use(vaddr, size);

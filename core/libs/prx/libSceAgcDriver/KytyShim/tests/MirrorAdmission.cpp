@@ -228,19 +228,41 @@ void CheckPlanFenceOrdering() {
 void CheckTimelinePinLifetime() {
 	MirrorWindowTable table(8 * Window, 4 * Window);
 	Check(table.Map(2 * Window, 2 * Window, true, nullptr, nullptr, {}, 5), "pin a range for submission 5");
+	Check(!table.Pinned(2 * Window) && table.PinTick(2 * Window) == 5,
+	      "a pin for the still-recording tick 5 is pending, not protection");
+	table.ReleasePendingPins(5);
 	Check(table.Pinned(2 * Window) && table.Pinned(3 * Window) && table.PinTick(2 * Window) == 5,
-	      "the range is pinned until submission 5");
+	      "submitting tick 5 activates its pin");
 	table.RetirePins(4);
 	Check(table.Pinned(2 * Window) && table.PinTick(2 * Window) == 5, "an unfinished submission keeps its pin");
 	table.RetirePins(5);
-	Check(!table.Pinned(2 * Window) && !table.Pinned(3 * Window) && table.PinTick(2 * Window) == 0,
-	      "retiring submission 5 unpins the range");
-	table.PinUntil(2 * Window, 2 * Window, 7);
-	Check(table.Pinned(2 * Window) && table.PinTick(3 * Window) == 7, "a later request extends the pin");
-	table.RetirePins(6);
-	Check(table.Pinned(2 * Window), "the earlier retirement does not clear a later pin");
-	table.RetirePins(7);
+	Check(!table.Pinned(2 * Window) && !table.Pinned(3 * Window), "retiring submission 5 unpins the range");
+	table.PinUntil(2 * Window, 2 * Window, 9);
+	Check(!table.Pinned(2 * Window), "a later unsubmitted pin stays pending and movable");
+	table.ReleasePendingPins(8);
+	Check(!table.Pinned(2 * Window) && table.PinTick(2 * Window) == 9,
+	      "submitted tick 8 does not activate a pin for tick 9");
+	table.ReleasePendingPins(9);
+	Check(table.Pinned(2 * Window) && table.Pinned(3 * Window) && table.PinTick(2 * Window) == 9,
+	      "submitting tick 9 activates the extended pin");
+	table.RetirePins(8);
+	Check(table.Pinned(2 * Window), "the earlier retirement does not clear the tick 9 pin");
+	table.RetirePins(9);
 	Check(!table.Pinned(2 * Window) && !table.Pinned(3 * Window), "the latest submission retires the pin");
+
+	MirrorWindowTable overlap(8 * Window, 4 * Window);
+	Check(overlap.Map(2 * Window, 2 * Window, true, nullptr, nullptr, {}, 5), "pin a window for submission 5");
+	overlap.ReleasePendingPins(5);
+	overlap.PinUntil(2 * Window, 2 * Window, 9);
+	Check(overlap.Pinned(2 * Window), "a later pending pin does not clear the in-flight tick 5 protection");
+	overlap.ReleasePendingPins(8);
+	Check(overlap.Pinned(2 * Window), "tick 9 is still pending, tick 5 still protects the window");
+	overlap.RetirePins(5);
+	Check(!overlap.Pinned(2 * Window), "retiring tick 5 leaves only the movable pending tick 9 pin");
+	overlap.ReleasePendingPins(9);
+	Check(overlap.Pinned(2 * Window), "submitting tick 9 restores protection until it retires");
+	overlap.RetirePins(9);
+	Check(!overlap.Pinned(2 * Window), "tick 9 retirement finishes the overlap sequence");
 }
 
 void CheckPlanPinnedProtection() {
@@ -313,22 +335,25 @@ void CheckScatteredPinnedRangeReclaim() {
 		      "pin one window of the requested range in a hole for submission 7");
 	}
 	const auto before = table.Counts();
-	Check(before.slots == Slots && before.used == 2011 && before.pinned == RangeCount &&
-	          before.used - before.pinned == 1992 && before.slots - before.used == 549,
-	      "the live occupancy is reproduced exactly");
+	Check(before.slots == Slots && before.used == 2011 && before.pinned == 0 &&
+	          before.slots - before.used == 549,
+	      "the live occupancy is reproduced with the pins still pending");
 	std::vector<uint32_t> victims;
-	Check(!table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
-	      "a scattered range that is still in flight has no reclaim plan");
-	table.RetirePins(6);
-	Check(!table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
-	      "an unfinished submission still blocks the repack");
+	Check(table.PinTick(RangeFirst * Window) == 7, "the scattered range is pinned for the unsubmitted tick 7");
+	Check(table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
+	      "a scattered range pinned only for the current tick can be repacked");
+	table.ReleasePendingPins(7);
+	Check(table.Counts().pinned == RangeCount &&
+	          !table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
+	      "once tick 7 is submitted its pins block the repack");
 	table.RetirePins(7);
-	Check(table.Counts().pinned == 0, "retiring the submission unpins every scattered range window");
+	Check(table.Counts().pinned == 0, "retiring tick 7 unpins the scattered range");
 	Check(table.PlanReclaim(RangeFirst * Window, RangeCount * Window, &victims),
 	      "the retired scattered range now has a reclaim plan");
 	for (const auto window: victims) table.Free(window * Window);
 	Check(table.Map(RangeFirst * Window, RangeCount * Window, true, nullptr, nullptr, {}, 8),
 	      "the repacked range is admitted for the next submission");
+	table.ReleasePendingPins(8);
 	Check(table.Offset((RangeFirst + RangeCount - 1) * Window) ==
 	          table.Offset(RangeFirst * Window) + (RangeCount - 1) * Window,
 	      "the full nineteen-window span is contiguous");
@@ -364,10 +389,11 @@ void CheckSharedBoundaryStability() {
 		Check(table.Map(placement.guest * Window, Window, placement.pin, nullptr, nullptr, {}, placement.pin ? 1 : 0),
 		      "place a range window in its live slot");
 	}
+	table.ReleasePendingPins(1);
 	Check(table.Pinned(Shared * Window), "the shared boundary window is pinned");
 	unsigned reclaims = 0;
 	const auto admit = [&](uint64_t first, uint64_t count, uint64_t tick) {
-		table.RetirePins(tick - 1);
+		table.ReleasePendingPins(tick - 1);
 		if (table.Map(first * Window, count * Window, true, nullptr, nullptr, {}, tick)) return true;
 		for (unsigned iteration = 0; iteration < 8; ++iteration) {
 			std::vector<uint32_t> victims;

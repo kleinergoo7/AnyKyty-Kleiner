@@ -213,6 +213,9 @@ public:
 	// Unpins windows whose submission tick is at or before `completed_tick`. Their blocks may still be resident;
 	// PlanReclaim treats those as reclaimable (they are no longer referenced by in-flight GPU work).
 	void RetirePins(uint64_t completed_tick) noexcept;
+	// Advances the submitted boundary: pins for ticks at or below it protect in-flight work, while pins for the
+	// still-recording current tick remain pending and movable by admission.
+	void ReleasePendingPins(uint64_t submitted_tick) noexcept;
 	[[nodiscard]] uint64_t ContiguousSize(uint64_t address, uint64_t bytes) const noexcept;
 	[[nodiscard]] uint64_t           Base() const noexcept { return m_base; }
 	[[nodiscard]] uint64_t           BlockSize() const noexcept { return uint64_t {1} << m_block_bits; }

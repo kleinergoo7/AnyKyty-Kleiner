@@ -10,7 +10,7 @@ MirrorWindowTable::MirrorWindowTable(uint64_t span, uint64_t capacity):
     m_span(span), m_capacity(capacity),
     m_windows(span / WindowSize + (span % WindowSize != 0)),
     m_guest_windows(capacity / WindowSize + (capacity % WindowSize != 0)),
-    m_pinned(m_windows.size()), m_pin_tick(m_windows.size()) {}
+    m_pinned(m_windows.size()), m_pin_tick(m_windows.size()), m_pin_protected(m_windows.size()) {}
 
 uint64_t MirrorWindowTable::Offset(uint64_t relative) const noexcept {
 	if (relative >= m_span) return UINT64_MAX;
@@ -46,14 +46,24 @@ void MirrorWindowTable::PinLocked(uint64_t relative, uint64_t size, uint64_t tic
 	for (auto window = first; window <= last; ++window) {
 		// A pin only protects a window that actually owns a slot; an unmapped window is placed afresh anyway.
 		if (m_windows[window] == 0) continue;
-		std::atomic_ref<uint8_t>(m_pinned[window]).store(1, std::memory_order_release);
 		if (tick == 0) {
-			m_pin_tick[window] = 0;
+			// Legacy/permanent pin: protected until an explicit Unpin()/Free(), not retired by the timeline.
+			std::atomic_ref<uint8_t>(m_pinned[window]).store(1, std::memory_order_release);
+			m_pin_tick[window]      = 0;
+			m_pin_protected[window] = UINT64_MAX;
 			continue;
 		}
 		if (m_pin_tick[window] < tick) {
 			m_pin_tick[window] = tick;
 			m_pin_records[tick].push_back(window);
+		}
+		// A pin for a tick that has already been submitted protects the window now. A pin for the still-recording
+		// tick is only recorded: the GPU has not seen it yet, so admission may repack the window.
+		if (tick <= m_submitted_tick) {
+			std::atomic_ref<uint8_t>(m_pinned[window]).store(1, std::memory_order_release);
+			if (m_pin_protected[window] != UINT64_MAX && m_pin_protected[window] < tick) {
+				m_pin_protected[window] = tick;
+			}
 		}
 	}
 }
@@ -72,11 +82,31 @@ void MirrorWindowTable::RetirePins(uint64_t completed_tick) {
 	std::lock_guard lock(m_mutex);
 	for (auto record = m_pin_records.begin(); record != m_pin_records.end() && record->first <= completed_tick;) {
 		for (const auto window: record->second) {
-			if (window >= m_pin_tick.size() || m_pin_tick[window] == 0 || m_pin_tick[window] > completed_tick) continue;
+			if (window >= m_pin_protected.size() || m_pin_protected[window] == UINT64_MAX) continue;
+			if (m_pin_protected[window] == 0 || m_pin_protected[window] > completed_tick) continue;
 			std::atomic_ref<uint8_t>(m_pinned[window]).store(0, std::memory_order_release);
-			m_pin_tick[window] = 0;
+			m_pin_protected[window] = 0;
 		}
 		record = m_pin_records.erase(record);
+	}
+}
+
+void MirrorWindowTable::ReleasePendingPins(uint64_t submitted_tick) {
+	std::lock_guard lock(m_mutex);
+	if (submitted_tick <= m_submitted_tick) return;
+	const auto previous = m_submitted_tick;
+	m_submitted_tick = submitted_tick;
+	// Pins between the old and new submitted tick become in-flight protection. Pins beyond it stay pending and
+	// deliberately do not protect the window, so the current, still-recording admission can repack them.
+	for (auto record = m_pin_records.upper_bound(previous);
+	     record != m_pin_records.end() && record->first <= submitted_tick; ++record) {
+		for (const auto window: record->second) {
+			if (window >= m_pin_tick.size() || m_windows[window] == 0 || m_pin_tick[window] < record->first) continue;
+			std::atomic_ref<uint8_t>(m_pinned[window]).store(1, std::memory_order_release);
+			if (m_pin_protected[window] != UINT64_MAX && m_pin_protected[window] < record->first) {
+				m_pin_protected[window] = record->first;
+			}
+		}
 	}
 }
 
@@ -85,7 +115,8 @@ void MirrorWindowTable::Unpin(uint64_t relative) {
 	std::lock_guard lock(m_mutex);
 	const auto window = relative >> WindowBits;
 	std::atomic_ref<uint8_t>(m_pinned[window]).store(0, std::memory_order_release);
-	m_pin_tick[window] = 0;
+	m_pin_tick[window]      = 0;
+	m_pin_protected[window] = 0;
 }
 
 MirrorWindowTable::Occupancy MirrorWindowTable::Counts() const {
@@ -109,7 +140,8 @@ void MirrorWindowTable::Free(uint64_t relative) {
 	const auto entry = window;
 	if (entry == 0) return;
 	std::atomic_ref<uint8_t>(m_pinned[relative >> WindowBits]).store(0, std::memory_order_release);
-	m_pin_tick[relative >> WindowBits] = 0;
+	m_pin_tick[relative >> WindowBits]      = 0;
+	m_pin_protected[relative >> WindowBits] = 0;
 	std::atomic_ref<uint32_t>(window).store(0, std::memory_order_release);
 	std::atomic_ref<uint32_t>(m_guest_windows[entry - 1]).store(0, std::memory_order_release);
 }
