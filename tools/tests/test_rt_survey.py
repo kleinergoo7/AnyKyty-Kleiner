@@ -265,7 +265,7 @@ class SurveyTests(unittest.TestCase):
         self.assertEqual(document["host"]["gpu"]["name"], "NVIDIA GeForce RTX 4080 SUPER")
 
     def test_a_report_of_another_title_is_ignored(self):
-        other = dict(REPORT, game={"titleId": "GAME00000"})
+        other = dict(REPORT, game={"titleId": "GAME00009"})
         (self.game / "anyps5-report.json").write_text(json.dumps(other), encoding="utf-8")
         code, _, _ = self.run_main()
         self.assertEqual(code, 0)
@@ -273,18 +273,18 @@ class SurveyTests(unittest.TestCase):
         self.assertEqual(document["anyKyty"]["commitSource"], "probe")
 
     def test_the_newest_cache_is_chosen_and_the_others_are_named(self):
-        make_cache(self.game, "GAME00000_01.000.000.code", age=3600)
+        make_cache(self.game, "GAME00001_01.000.000.code", age=3600)
         code, stdout, _ = self.run_main("--report", str(self.report))
         self.assertEqual(code, 0)
         self.assertTrue((self.out / "rt-survey-GAME00000-01.000.000.json").is_file())
-        self.assertFalse((self.out / "rt-survey-GAME00000-01.000.000.json").exists())
+        self.assertFalse((self.out / "rt-survey-GAME00001-01.000.000.json").exists())
         self.assertIn("1 older cache file(s) were left out", stdout)
 
     def test_a_title_can_be_chosen(self):
-        make_cache(self.game, "GAME00000_02.001.000.code", age=3600)
-        code, _, _ = self.run_main("--title", "GAME00000", "--report", str(self.report))
+        make_cache(self.game, "GAME00001_02.001.000.code", age=3600)
+        code, _, _ = self.run_main("--title", "GAME00001", "--report", str(self.report))
         self.assertEqual(code, 0)
-        self.assertTrue((self.out / "rt-survey-GAME00000-02.001.000.json").is_file())
+        self.assertTrue((self.out / "rt-survey-GAME00001-02.001.000.json").is_file())
 
     def test_a_shared_manifest_name_is_not_a_cache(self):
         (self.game / "_PipelineCache" / "GAME00000_01.000.000.shared.kpm").write_text("x", encoding="utf-8")

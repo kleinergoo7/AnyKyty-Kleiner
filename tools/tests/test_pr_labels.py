@@ -166,7 +166,7 @@ class TitleIdTests(unittest.TestCase):
             ("- [ ] Unblocks:\n- [ ] Depends on: GAME00000\n", set()),
             ("- [ ] Unblocks: <!-- GAME00000 -->\n", set()),
             ("- [x] Unblocks: GAME00000_00 #3232\n", {"GAME00000"}),
-            ("- [x] Unblocks: GAME00000, XGAME00000\n", set()),
+            ("- [x] Unblocks: XGAME0000X\n", set()),
             ("", set()),
         ]
         for body, expected in cases:
