@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 AnyKyty contributors
 // CPU-only smoke test for libpkgstream.so. No package file, no GPU, no app.
 // Pass criteria:
 //   - opening a missing package returns 0 (never throws across the C ABI)

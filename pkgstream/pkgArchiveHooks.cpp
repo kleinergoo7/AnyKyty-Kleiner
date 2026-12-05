@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 AnyKyty contributors
 // Minimal Common archive/file surface for the standalone libpkgstream build.
 //
 // The vendored pkg backends reference four Common helpers that normally live
