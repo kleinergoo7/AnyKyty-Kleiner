@@ -140,6 +140,24 @@ jobs:
           ninja -C build -n "${targets[@]}" > build-plan.log
           tail -20 build-plan.log
 
+      - name: Verify AGC Windows system link dependencies
+        run: |
+          set -euo pipefail
+          ninja -C build -t commands libSceAgcDriver > agc-commands.log
+          python - <<'PY'
+          import pathlib
+          commands = pathlib.Path("agc-commands.log").read_text().splitlines()
+          links = [line for line in commands if "-shared" in line and "libSceAgcDriver.prx" in line and "libTracyClient.a" in line]
+          if not links:
+              raise SystemExit("AGC link command not found")
+          link = links[-1]
+          archive = link.index("libTracyClient.a")
+          for lib in ("ws2_32", "dbghelp", "synchronization", "secur32"):
+              if link.find("-l" + lib, archive) < 0:
+                  raise SystemExit(f"Missing -l{lib} after the Kyty/Tracy archives")
+          print("AGC Windows import libraries present after static archives")
+          PY
+
       - name: Build
         if: ${{ !inputs.dry_run }}
         run: |
@@ -191,6 +209,7 @@ jobs:
           path: |
             build.log
             build-plan.log
+            agc-commands.log
             kyty-plan.log
             pkgstream-plan.log
           if-no-files-found: ignore
