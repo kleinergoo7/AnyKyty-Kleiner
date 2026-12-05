@@ -120,7 +120,7 @@ jobs:
           set -euo pipefail
           mkdir -p dist
           python tools/package_release.py --platform windows --build build \
-            --output dist --version "$VERSION" --revision "${{ github.sha }}"
+            --output dist --version "$VERSION"
           root="dist/AnyKyty-${VERSION}-windows-x86_64"
           mkdir -p "$root/libs"
           cp -f build/core/relinker/relinker.exe "$root/relinker.exe"

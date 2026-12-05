@@ -126,7 +126,7 @@ jobs:
           mkdir -p dist
           if [ "${{ inputs.mode }}" = "full" ]; then
             python3 tools/package_release.py --platform linux --build build \
-              --output dist --version "$VERSION" --revision "${{ github.sha }}"
+              --output dist --version "$VERSION"
             root="dist/AnyKyty-${VERSION}-linux-x86_64"
             mkdir -p "$root/libs"
             install -m 0755 build/core/relinker/relinker "$root/relinker"
