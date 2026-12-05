@@ -658,7 +658,16 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 				    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
 				result = static_cast<vk::Result>(host_fallback_result);
 			}
-			if (host_fallback_types == 0 || result == vk::Result::eErrorFeatureNotPresent) {
+			// The host fallback filters by non-device-local types. That filter
+			// can be empty for the image (depth formats commonly allow only
+			// device-local memory), in which case vmaCreateImage reports
+			// OUT_OF_DEVICE_MEMORY without ever trying an allowed type. Always
+			// retry without the host-only filter when the filtered attempt
+			// failed. This is the documented "past the heap limit" last resort:
+			// the spill allocator has no per-heap cap and deliberately does not
+			// consult the reported budget, because the budget extension follows
+			// host pressure while the physical heap can still have room.
+			if (host_fallback_types == 0 || result != vk::Result::eSuccess) {
 				if (result == vk::Result::eErrorFeatureNotPresent) {
 					static std::atomic<uint32_t> optimal_fallback_reported {0};
 					if (optimal_fallback_reported.fetch_add(1, std::memory_order_relaxed) < 4) {
@@ -667,7 +676,10 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 						     image_info.extent.width, image_info.extent.height);
 					}
 				}
+				spill_info.flags          = 0;
+				spill_info.usage          = VMA_MEMORY_USAGE_AUTO;
 				spill_info.memoryTypeBits = 0;
+				spill_info.priority       = memory_priority_ext_enabled ? main_priority : 0.0f;
 				unrestricted_fallback_result =
 				    vmaCreateImage(spill_allocator, create, &spill_info, &native_image, &image.allocation, &info);
 				result = static_cast<vk::Result>(unrestricted_fallback_result);
