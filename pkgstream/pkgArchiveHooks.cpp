@@ -10,7 +10,7 @@
 //
 // Pulling the full archive/file implementation would drag the emulator's
 // archive stack (ZArchive, sysFileIO, platform layers) into a library that is
-// specified to link only dl/pthread/stdc++ and never the emulator. This TU
+// specified to link only platform system libraries and stdc++ and never the emulator. This TU
 // therefore implements exactly that surface, CPU-only, on top of
 // std::filesystem plus PkgImageReader::OpenArchivePath for ".pkg" members.
 // ".zar" archives are not supported here (IsSupportedArchive reports .pkg

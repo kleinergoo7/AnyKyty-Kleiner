@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from anykyty_launcher.config import AppConfig, ConfigStore
+from anykyty_launcher.pkgstream import LIBPKGSTREAM_FILENAME
 from anykyty_launcher.runner import (CacheResetError, LaunchError, build_input_ini,
                                      build_launch_context, cache_summary, collect_fps,
                                      reset_cache)
@@ -18,7 +19,7 @@ class RunnerTests(unittest.TestCase):
         self.store = ConfigStore(self.root)
         self.package = self.root / "example.pkg"
         self.package.write_bytes(b"FPKG" + b"\x00" * 128)
-        self.lib = self.root / "libpkgstream.so"
+        self.lib = self.root / LIBPKGSTREAM_FILENAME
         self.lib.write_bytes(b"library")
         self.libraries = self.root / "libraries"
         self.libraries.mkdir()

@@ -3,7 +3,7 @@
 Only the file selected for relinking and the bundled module files are written
 to the profile's work directory.  The rest of the package stays in the
 original FPKG and is streamed by the emulator through ANYPS5_PKG +
-libpkgstream.so at launch time.  There is no full-package extraction path.
+libpkgstream at launch time.  There is no full-package extraction path.
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import struct
+import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ SELF_MAGIC_KERNEL = 0xEEF51454
 EXECUTABLE_NAMES = ("eboot.bin", "eboot.elf", "eboot", "eboot.self", "eboot.fself")
 MODULE_DIRS = ("sce_module", "sce_modules", "prx")
 SKIP_SEARCH_DIRS = {"data", "download0", "savedata", "temp", "tmp", "user"}
+LIBPKGSTREAM_FILENAME = "libpkgstream.dll" if sys.platform == "win32" else "libpkgstream.so"
 
 
 class PkgStreamError(RuntimeError):
@@ -109,7 +111,7 @@ def _magic_from_stream(stream: Any, entry: PkgEntry) -> str:
 
 
 class PkgStream:
-    """A thin ctypes wrapper around libpkgstream.so.
+    """A thin ctypes wrapper around libpkgstream.
 
     Each instance loads a private copy of the shared library so the global
     open-package state in the C library can never leak from one game profile
@@ -136,7 +138,7 @@ class PkgStream:
         if isolate:
             directory = Path(lib_dir) if lib_dir else Path(tempfile.mkdtemp(prefix="anykyty-pkg-"))
             directory.mkdir(parents=True, exist_ok=True)
-            isolated = directory / f"libpkgstream-{os.getpid()}-{id(self):x}.so"
+            isolated = directory / f"libpkgstream-{os.getpid()}-{id(self):x}{Path(LIBPKGSTREAM_FILENAME).suffix}"
             try:
                 shutil.copy2(self.library_path, isolated)
                 self._lib_path = isolated
@@ -167,7 +169,7 @@ class PkgStream:
         except AttributeError as error:
             raise PkgStreamError(
                 f"{self._lib_path} does not export the expected libpkgstream symbols: {error}. "
-                "Use the libpkgstream.so built with this AnyKyty runtime.") from error
+                "Use the libpkgstream built with this AnyKyty runtime.") from error
         self._opened = False
         self._paths: dict[int, str] = {}
 
@@ -194,7 +196,7 @@ class PkgStream:
         if not self._lib.pkg_stream_open(str(self.package_path).encode("utf-8")):
             raise PkgStreamError(
                 f"libpkgstream could not open the selected FPKG: {self.package_path}. "
-                "Make sure it is a readable FPKG and that libpkgstream.so matches the "
+                "Make sure it is a readable FPKG and that libpkgstream matches the "
                 "emulator build. No files were changed.")
         self._opened = True
 
@@ -572,7 +574,7 @@ def _install_root(install_root: str | Path | None = None) -> Path:
 
 
 def expected_libpkgstream_path(install_root: str | Path | None = None) -> str:
-    return str(_install_root(install_root) / "runtime" / "libpkgstream.so")
+    return str(_install_root(install_root) / "runtime" / LIBPKGSTREAM_FILENAME)
 
 
 def check_libpkgstream(path: str | Path, expected_sha256: str = "",
@@ -582,7 +584,7 @@ def check_libpkgstream(path: str | Path, expected_sha256: str = "",
     hint = expected_path or expected_libpkgstream_path()
     if not str(path or "").strip():
         result.message = (
-            "The release install appears incomplete: libpkgstream.so is shipped and built "
+            "The release install appears incomplete: libpkgstream is shipped and built "
             f"with the release, but no library path was configured. Expected it at {hint} "
             "in the install/runtime layout. Extract the complete release again, or set "
             "ANYPS5_PKGSTREAM (or the Advanced path) to the shipped library.")
@@ -590,7 +592,7 @@ def check_libpkgstream(path: str | Path, expected_sha256: str = "",
     library = Path(path).expanduser()
     if not library.exists():
         result.message = (
-            "The release install appears incomplete: libpkgstream.so is shipped and built "
+            "The release install appears incomplete: libpkgstream is shipped and built "
             f"with the release, but it was not found at {library}. Expected it at {hint} "
             "in the install/runtime layout. Extract the complete release again, or set "
             "ANYPS5_PKGSTREAM (or the Advanced path) to the shipped library.")
@@ -604,7 +606,7 @@ def check_libpkgstream(path: str | Path, expected_sha256: str = "",
             handle.read(1)
     except OSError as error:
         result.message = (
-            f"libpkgstream.so is not readable: {library} ({error}). Check its permissions "
+            f"libpkgstream is not readable: {library} ({error}). Check its permissions "
             "and the directory's access mode.")
         return result
     result.readable = True
@@ -612,25 +614,25 @@ def check_libpkgstream(path: str | Path, expected_sha256: str = "",
         result.size = library.stat().st_size
         result.sha256 = sha256_file(library)
     except OSError as error:
-        result.message = f"Could not read libpkgstream.so for verification: {error}"
+        result.message = f"Could not read libpkgstream for verification: {error}"
         return result
     result.matches_tested = result.sha256 == TESTED_LIBPKGSTREAM_SHA256
     if result.expected_sha256:
         result.matches_expected = result.sha256 == result.expected_sha256
         if not result.matches_expected:
             result.message = (
-                f"libpkgstream.so SHA-256 does not match the configured expected value. "
+                f"libpkgstream SHA-256 does not match the configured expected value. "
                 f"Found {result.sha256}; expected {result.expected_sha256}. Use the shipped "
                 "library from the matching release build or clear the expected value in "
                 "Advanced settings.")
             return result
     if result.matches_tested:
         result.message = (
-            f"libpkgstream.so matches the runtime library audited on {TESTED_LIBPKGSTREAM_DATE} "
+            f"libpkgstream matches the runtime library audited on {TESTED_LIBPKGSTREAM_DATE} "
             f"({result.size} bytes) and is present in the expected install layout.")
     else:
         result.message = (
-            f"libpkgstream.so is present and readable ({human_size(result.size)}), but its "
+            f"libpkgstream is present and readable ({human_size(result.size)}), but its "
             f"SHA-256 {result.sha256} differs from the audited {TESTED_LIBPKGSTREAM_DATE} "
             "runtime library. It may be a newer matching build; verify it against the "
             "release artifact.")
@@ -652,21 +654,21 @@ def _libpkgstream_candidates(explicit: str = "", source_root: str = "",
     ])
     # The shipped install/runtime layout.
     candidates.extend([
-        str(root / "runtime" / "libpkgstream.so"),
-        str(root / "lib" / "libpkgstream.so"),
-        str(root / "libpkgstream.so"),
-        str(root.parent / "runtime" / "libpkgstream.so"),
-        str(root.parent / "lib" / "libpkgstream.so"),
+        str(root / "runtime" / LIBPKGSTREAM_FILENAME),
+        str(root / "lib" / LIBPKGSTREAM_FILENAME),
+        str(root / LIBPKGSTREAM_FILENAME),
+        str(root.parent / "runtime" / LIBPKGSTREAM_FILENAME),
+        str(root.parent / "lib" / LIBPKGSTREAM_FILENAME),
     ])
     if source_root:
         source = Path(source_root).expanduser()
         candidates.extend([
-            str(source / "runtime" / "libpkgstream.so"),
-            str(source / "build" / "core" / "libs" / "libpkgstream.so"),
-            str(source / "build" / "libpkgstream.so"),
+            str(source / "runtime" / LIBPKGSTREAM_FILENAME),
+            str(source / "build" / "core" / "libs" / LIBPKGSTREAM_FILENAME),
+            str(source / "build" / LIBPKGSTREAM_FILENAME),
         ])
     candidates.extend(extra_candidates)
-    found = shutil.which("libpkgstream.so")
+    found = shutil.which(LIBPKGSTREAM_FILENAME)
     if found:
         candidates.append(found)
     return [str(Path(candidate).expanduser()) for candidate in candidates if candidate]

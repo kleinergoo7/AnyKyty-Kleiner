@@ -240,17 +240,15 @@ prepared `app0/` tree or `app0.zar` remains an alternative. Full extraction is
 not required for the streaming path. See
 [BUILDING.md](BUILDING.md#package-streaming-library-libpkgstreamso).
 
-### KI-19 — Direct FPKG streaming is Linux-only in v0.1.0
+### KI-19 — Windows direct streaming requires the Windows build
 
-**Severity:** medium on Windows  
-**Status:** platform limitation
+**Severity:** low  
+**Status:** resolved in v0.1.0; use the matching platform artifact
 
-The in-tree `libpkgstream` standalone target links `dl`/`pthread`, uses
-`<unistd.h>`, and has no Windows project. Direct FPKG streaming therefore does
-not run on Windows in v0.1.0. A separate Windows target would be required.
-
-**Workaround:** use a prepared `app0/` tree or `app0.zar` on Windows. Do not
-expect the Linux `libpkgstream.so` to load there.
+`pkgstream/CMakeLists.txt` builds `libpkgstream.so` on Linux and
+`libpkgstream.dll` on Windows with the same C ABI. Use the library built for
+the same platform and architecture as the emulator; a Linux `.so` cannot be
+loaded on Windows. The release archive contains the matching platform file.
 
 ### KI-20 — `libpkgstream.so` bytes depend on the compiler
 

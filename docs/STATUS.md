@@ -115,9 +115,10 @@ not L3; a title that renders but cannot be controlled is not L4.
 - **First-run compilation stalls** remain unless the title is precooked; even a
   precook may leave graphics pipelines to build.
 - **Sparse mirror is mandatory.** No software fallback.
-- **Direct FPKG streaming is Linux-only in v0.1.0.** The standalone
-  `libpkgstream` target uses `dl`/`pthread`/`<unistd.h>`; Windows needs a
-  separate target. Prepared `app0/` or `app0.zar` trees remain alternatives.
+- **Direct FPKG streaming is available on Linux and Windows in v0.1.0.** The
+  `libpkgstream` target builds `libpkgstream.so` on Linux and
+  `libpkgstream.dll` on Windows with the same C ABI. Prepared `app0/` or
+  `app0.zar` trees remain alternatives.
 - **Older prebuilt package-streaming binaries are not supported.** Build the
   current `libpkgstream` target; a stale prebuilt copy may predate the shim's
   exception hardening.
@@ -140,7 +141,7 @@ written. It is not a substitute for a fresh run.
 | Other GPUs | Contributor/earlier-revision reports exist (AMD RDNA, NVIDIA), not revalidated on v0.1.0. | Weak for this release |
 | Windows | Builds/CI coverage; limited runtime reports. | Weak for runtime |
 | Intel | No report. | None |
-| Package-reader build | Vendored sources under `core/kyty/common/pkg/**` plus shim; CMake `libpkgstream` target; Linux-only; documented GCC 16.2.1; licence summary in `core/kyty/common/pkg/README-LICENSE.md`. | Source-level; not rebuilt in this docs pass |
+| Package-reader build | Vendored sources under `core/kyty/common/pkg/**` plus shim; CMake `libpkgstream` target; Linux `.so` / Windows `.dll`; documented GCC 16.2.1; licence summary in `core/kyty/common/pkg/README-LICENSE.md`. | Source-level; not rebuilt in this docs pass |
 | Packaging/launcher | Preview artifacts; screenshots pending. | Release-engineering, not runtime |
 
 The 9/9 figure refers to the targeted CPU-only infrastructure set, not "all
@@ -154,7 +155,7 @@ tests pass". Do not quote it as a project-wide green build.
 | System libraries | Broad, uneven | Missing imports fail loudly; some services are approximations. |
 | Kyty core | Reaches rendering | GPU coverage and gameplay are the gaps. |
 | Memory / mirror | Functional with known stop | Image allocation and mirror admission improved; import residency not. |
-| FPKG streaming | Functional with in-tree build, Linux-only | Built from vendored package-reader sources; no Windows target; older prebuilt copies may predate the shim exception fix; compiler-dependent bytes; some operations serialise. |
+| FPKG streaming | Functional with in-tree build, Linux and Windows | Built from vendored package-reader sources; `libpkgstream.so` / `libpkgstream.dll`; older prebuilt copies may predate the shim exception fix; compiler-dependent bytes; some operations serialise. |
 | Shader/pipeline caches | Functional | Device/build-specific; invalidation documented; not shipped. |
 | Launcher | Preview | Python 3 + Tkinter; locates installed `libpkgstream.so`; package/screenshot verification pending. |
 | Packaging | Preview | Do not treat an archive as runtime validation. |

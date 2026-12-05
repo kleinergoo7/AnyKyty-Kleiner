@@ -472,21 +472,23 @@ cmake --build build-pkgstream -j2
 ```
 
 This is a CPU-only build: no title launch, Vulkan setup or GPU workload. The
-output is `build-pkgstream/libpkgstream.so`; the launcher locates the installed
+output is `build-pkgstream/libpkgstream.so` on Linux or
+`build-pkgstream/libpkgstream.dll` on Windows; the launcher locates the installed
 library. The launcher itself needs Python 3 with Tkinter.
 
-The target is **Linux-only in v0.1.0**: it links `dl` and `pthread` and uses
-`<unistd.h>`. A Windows build needs a separate target and is not provided by
-`pkgstream/CMakeLists.txt`. The documented build used GCC 16.2.1; the `.so` is
-reproducible only with the documented toolchain, and CI `g++-14` may produce
-different bytes.
+The target builds on both platforms: `libpkgstream.so` on Linux and
+`libpkgstream.dll` on Windows, with the same C ABI. Linux links `dl`/`pthread`;
+Windows needs no extra system libraries. The documented Linux build used GCC
+16.2.1; the library is reproducible only with the documented toolchain, and CI
+`g++-14` may produce different bytes.
 
 The vendored code keeps the Kyty MIT notice and the kraken provenance recorded
 with the import. The in-tree licence/provenance summary is
 `core/kyty/common/pkg/README-LICENSE.md`; preserve it and the other notices in
 source and binary distributions.
 
-A release archive may include the built `libpkgstream.so`; the git repository
+A release archive may include the built `libpkgstream.so` (Linux) or
+`libpkgstream.dll` (Windows); the git repository
 stays source-only. Do not commit the built binary, and do not treat an older
 prebuilt copy as interchangeable with a current source build.
 

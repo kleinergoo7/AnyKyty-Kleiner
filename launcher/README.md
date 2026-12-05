@@ -1,5 +1,9 @@
 # AnyKyty v0.1.0 launcher
 
+> The library is `libpkgstream.so` on Linux and `libpkgstream.dll` on Windows.
+> The launcher selects the platform filename automatically.
+
+
 A graphical, per-game launcher for the experimental AnyKyty v0.1.0 build. It
 selects an FPKG directly, streams only the executable and bundled modules out
 for relinking, runs the project's `relinker`, detects the host graphics stack,

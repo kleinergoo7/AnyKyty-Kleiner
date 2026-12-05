@@ -199,11 +199,11 @@ An older prebuilt copy may predate the shim's exception hardening and abort on
 a failed open. Rebuild the current target. A valid, readable package is still
 required. Full extraction is not required for the streaming path.
 
-Direct streaming through the in-tree `libpkgstream` is **Linux-only in
-v0.1.0**; there is no Windows target. Use a prepared `app0/` tree or
-`app0.zar` on Windows. Do not try to load the Linux `.so` there.
+Direct streaming through the in-tree `libpkgstream` is available on Linux
+(`libpkgstream.so`) and Windows (`libpkgstream.dll`). Use the library built for
+the same platform; do not try to load the Linux `.so` on Windows.
 
-The documented build used GCC 16.2.1. A `libpkgstream.so` built with another
+The documented build used GCC 16.2.1. A libpkgstream library built with another
 compiler, including CI `g++-14`, may not be byte-identical; record the compiler
 version with any hash. See
 [BUILDING.md](BUILDING.md#package-streaming-library-libpkgstreamso).

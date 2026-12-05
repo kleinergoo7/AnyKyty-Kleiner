@@ -29,9 +29,9 @@ private and are not compatibility references.
   decoded-block cache and bounded read-ahead, as an alternative to a fully
   extracted tree. `libpkgstream` is built from vendored KytyPS5 package-reader
   sources under `core/kyty/common/pkg/**` plus the in-tree shim, via the
-  `libpkgstream` target. It is **Linux-only in v0.1.0** (no Windows target), and
-  the documented GCC 16.2.1 build is the reproducibility reference; CI
-  `g++-14` may produce different bytes.
+  `libpkgstream` target. It builds on Linux (`libpkgstream.so`) and Windows
+  (`libpkgstream.dll`) with the same C ABI; the documented GCC 16.2.1 build is
+  the reproducibility reference, and CI `g++-14` may produce different bytes.
 - Persistent shader-store, Vulkan pipeline-cache, per-pipeline-binary and
   driver-disk-cache handling with documented invalidation rules.
 - Hardware-aware feature selection for sparse binding, native ray tracing,

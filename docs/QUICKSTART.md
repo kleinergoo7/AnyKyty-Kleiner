@@ -103,12 +103,12 @@ edit environment variables by hand.
    executable are checked before the window opens. Failures are reported in the
    launcher with the underlying message and a log path.
 
-**Package streaming library.** `libpkgstream.so` is built from source in this
+**Package streaming library.** The `libpkgstream` library is built from source in this
 repository (vendored GPL-2.0-only KytyPS5 package-reader code under
 `core/kyty/common/pkg/**` plus the in-tree shim). Build it with
 `cmake -S pkgstream -B build-pkgstream -G Ninja` then
-`cmake --build build-pkgstream -j2`; the target is `libpkgstream`. This path is
-**Linux-only in v0.1.0**; Windows would need a separate target. A release
+`cmake --build build-pkgstream -j2`; the target is `libpkgstream`. This path builds for Linux (`libpkgstream.so`) and Windows
+(`libpkgstream.dll`). A release
 archive may include the built library, while the git repository stays
 source-only. The documented build used GCC 16.2.1, so CI `g++-14` may produce a
 different binary. A full extraction is not required. Older

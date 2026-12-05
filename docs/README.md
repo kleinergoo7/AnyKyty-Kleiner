@@ -33,11 +33,11 @@ particular title reaches gameplay.
 - **The Kyty Vulkan core.** PM4 command processing, resource resolution, draw
   and dispatch recording, shader translation to SPIR-V, ray-tracing paths and
   presentation. It is the only GPU driver in this release.
-- **Direct FPKG streaming.** With `ANYPS5_PKG` and `libpkgstream.so`, game data
+- **Direct FPKG streaming.** With `ANYPS5_PKG` and the `libpkgstream` library, game data
   is read from the package through a decoded-block cache instead of being fully
   extracted first. `libpkgstream` is built from the vendored package-reader
-  sources under `core/kyty/common/pkg/**` plus the in-tree shim; it is
-  **Linux-only in v0.1.0** (Windows needs a separate target). The documented
+  sources under `core/kyty/common/pkg/**` plus the in-tree shim; it is built on Linux (`libpkgstream.so`) and Windows (`libpkgstream.dll`) with
+  the same C ABI. The documented
   build used GCC 16.2.1; CI `g++-14` may produce a different binary. See
   [the build section](BUILDING.md#package-streaming-library-libpkgstreamso).
   `app0.zar` remains an alternative for prepared trees.

@@ -98,10 +98,10 @@ rendering observation.
 | macOS | Untested for title execution | The relinker can build Mach-O output, but the release targets Linux and Windows. Do not treat macOS as a supported runtime. |
 | ARM64 | Untested for title execution | Converted PS5 titles are x86-64 code. The relinker can be built on ARM hosts; that is not the same as running a title natively. |
 
-**Direct FPKG streaming is Linux-only in v0.1.0.** The in-tree `libpkgstream`
-standalone target links `dl`/`pthread`, uses `<unistd.h>`, and has no Windows
-target. Other Windows paths (a prepared `app0/` tree or `app0.zar`) are
-unaffected.
+**Direct FPKG streaming is available on Linux and Windows in v0.1.0.** The
+in-tree `libpkgstream` target builds `libpkgstream.so` on Linux and
+`libpkgstream.dll` on Windows from the same sources and C ABI. A prepared
+`app0/` tree or `app0.zar` remains available on both platforms.
 
 ### CPU
 

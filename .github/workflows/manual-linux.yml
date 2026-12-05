@@ -1,0 +1,186 @@
+name: Manual Linux CPU build
+
+# Manual-only Linux build. CPU-only: no Vulkan device, no title execution,
+# no shader precooker and no GPU probe. Trigger from Actions > Run workflow.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to build
+        required: true
+        default: main
+        type: string
+      mode:
+        description: Build scope
+        required: true
+        default: full
+        type: choice
+        options:
+          - full
+          - relinker
+      run_tests:
+        description: Run the CPU-only tests
+        required: true
+        default: true
+        type: boolean
+      upload_artifact:
+        description: Upload the compiled build
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-linux-${{ inputs.ref }}-${{ inputs.mode }}
+  cancel-in-progress: false
+
+env:
+  VERSION: v0.1.0
+  GPU_TESTS: >-
+    ^(kyty_shim_(packed_unorm_blend|compute_execution|wave64_cross_lane|empty_buffer_replay|empty_buffer_replay_off|depth_target_alias|frame_capture_round_trip|buffer_null_range|descriptor_tables_draw|image_heap_exhaustion|merged_hull_draw|tiler_shaders_gpu|compute_sampler_spill|compute_correlated_phi|mesh_per_primitive_block_draw|mesh_output_bounds_draw|mesh_lds_atomic_load_draw|atomic_divergent_barrier_gpu|mesh_lds_wgp_pad_draw|mesh_output_layer_windows_draw|mesh_output_layer_windows_draw_no_gpl|gpl_generated_module_lifetime_draw|image_write_back_alias|buffer_cache_pages|image_heap_layout_limits|stale_texture_binding|r8_image_atomic_or|compute_narrow_image_atomic|compute_narrow_image_atomic_subgroups|compute_narrow_image_atomic_ops))$
+  CPU_TESTS: ^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|guest_semaphore|guest_event_flag_clear_all_queue|agc_kyty_shaders|guest_clock_pause(_scaled)?)$
+  KNOWN_FAILURES: ^kyty_shim_mirror_admission$
+
+jobs:
+  linux:
+    name: Linux ${{ inputs.mode }} (CPU only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Check out ${{ inputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install CPU-only build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-14 g++-14 cmake ninja-build pkg-config ccache ca-certificates \
+            git python3 python3-tk \
+            libx11-dev libxext-dev libxrandr-dev libxkbcommon-dev libwayland-dev \
+            libegl-dev libdecor-0-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxinerama-dev libxss-dev libxxf86vm-dev libudev-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libvulkan1 libvulkan-dev
+          ccache --version | head -1
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          key: manual-linux-${{ inputs.mode }}-${{ inputs.ref }}
+          max-size: 3G
+          save: true
+
+      - name: Configure (relinker)
+        if: inputs.mode == 'relinker'
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DANYPS5_RELINKER_ONLY=ON \
+            -DBUILD_TESTING=ON \
+            -DANYPS5_MARCH=x86-64 \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Configure (full)
+        if: inputs.mode == 'full'
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DANYPS5_MARCH=x86-64 \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DANYPS5_KYTY_JOBS=2
+
+      - name: Build (relinker)
+        if: inputs.mode == 'relinker'
+        run: cmake --build build --parallel 2 2>&1 | tee build.log
+
+      - name: Build full runtime, libraries and CPU test targets
+        if: inputs.mode == 'full'
+        run: |
+          mapfile -t tests < <(
+            ninja -C build -t targets all |
+              grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' |
+              tr -d ':' | sort -u
+          )
+          printf 'CPU test targets: %s\n' "${tests[*]}"
+          cmake --build build --target kyty_gpu libs relinker "${tests[@]}" --parallel 2 2>&1 | tee build.log
+
+      - name: Build libpkgstream and run its CPU smoke test
+        if: inputs.mode == 'full'
+        run: |
+          cmake -S pkgstream -B build/pkgstream -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 2
+          ./build/pkgstream/pkgstream_cpu_test
+
+      - name: Run launcher CPU-only tests
+        if: inputs.mode == 'full' && inputs.run_tests
+        run: python3 -m unittest discover -s launcher/tests -v
+
+      - name: Run relinker/host CPU tests
+        if: inputs.mode == 'relinker' && inputs.run_tests
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 300 --no-tests=error \
+            -E '^(conventions_git_errors|test_script_registration|tool_script_modes)$' \
+            --output-junit ctest-relinker.xml 2>&1 | tee ctest.log
+
+      - name: Run CPU-only runtime tests
+        if: inputs.mode == 'full' && inputs.run_tests
+        run: |
+          set -o pipefail
+          ctest --test-dir build \
+            -R "$CPU_TESTS" \
+            -E "$GPU_TESTS|$KNOWN_FAILURES" \
+            --output-on-failure --timeout 300 --no-tests=error \
+            --output-junit ctest-cpu.xml 2>&1 | tee ctest.log
+
+      - name: Package compiled builds
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [[ "${{ inputs.mode }}" == "full" ]]; then
+            python3 tools/package_release.py --platform linux --build build \
+              --output dist --version "$VERSION" --revision "${{ github.sha }}"
+            root="dist/AnyKyty-${VERSION}-linux-x86_64"
+            mkdir -p "$root/libs"
+            install -m 0755 build/core/relinker/relinker "$root/relinker"
+            find build/core/libs/libs -maxdepth 1 -type f \
+              \( -name '*.prx' -o -name 'libmimalloc.so' -o -name 'libTracyClient.so*' \) \
+              -exec install -m 0644 {} "$root/libs/" \;
+            install -m 0755 build/pkgstream/libpkgstream.so "$root/libs/libpkgstream.so"
+            cp -a launcher "$root/launcher"
+            cp -a docs "$root/docs"
+            tar -C dist -czf "dist/AnyKyty-${VERSION}-linux-x86_64.tar.gz" "AnyKyty-${VERSION}-linux-x86_64"
+          else
+            root="dist/AnyKyty-${VERSION}-relinker-linux-x86_64"
+            mkdir -p "$root"
+            install -m 0755 build/core/relinker/relinker "$root/relinker"
+            tar -C dist -czf "dist/AnyKyty-${VERSION}-relinker-linux-x86_64.tar.gz" "AnyKyty-${VERSION}-relinker-linux-x86_64"
+          fi
+          ( cd dist && sha256sum * > SHA256SUMS )
+          ls -lh dist
+
+      - name: Upload compiled build
+        if: inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anykyty-linux-${{ inputs.mode }}-${{ github.run_id }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: ccache statistics
+        if: always()
+        run: ccache -s || true

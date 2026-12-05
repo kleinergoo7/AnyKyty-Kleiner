@@ -1,6 +1,6 @@
 # Standalone CPU-only build of the PS5 package-streaming reader.
 #
-# Produces the shared library target `libpkgstream` (output libpkgstream.so)
+# Produces the shared library target `libpkgstream` (output libpkgstream.so on Linux, libpkgstream.dll on Windows)
 # from the vendored KytyPS5 sources under core/kyty/common/pkg, plus the
 # Common::ArchiveReader base (core/kyty/common/archiveReader.cpp) and the
 # extern "C" shim (core/libs/prx/libc/src/pkgstream.cpp).
@@ -41,7 +41,11 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 else()
 	message(FATAL_ERROR "libpkgstream standalone build supports GCC or Clang, not ${CMAKE_CXX_COMPILER_ID}")
 endif()
-set(PKGSTREAM_PLATFORM "5") # KYTY_PLATFORM_LINUX
+if(WIN32)
+    set(PKGSTREAM_PLATFORM "1") # KYTY_PLATFORM_WINDOWS
+else()
+    set(PKGSTREAM_PLATFORM "5") # KYTY_PLATFORM_LINUX
+endif()
 set(PKGSTREAM_BUILD "2")    # KYTY_BUILD_RELEASE
 configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake_config.h.in"
                "${CMAKE_CURRENT_BINARY_DIR}/generated/cmake_config.h" @ONLY)
@@ -56,8 +60,14 @@ add_library(libpkgstream SHARED
 	"${PKGSTREAM_ROOT}/core/libs/prx/libc/src/pkgstream.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/pkgArchiveHooks.cpp")
 
-# Output file must be libpkgstream.so (not liblibpkgstream.so).
-set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "pkgstream")
+# Same C ABI on both platforms: libpkgstream.so on Linux,
+# libpkgstream.dll on Windows (no "liblibpkgstream").
+if(WIN32)
+    set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "libpkgstream" PREFIX "")
+else()
+    set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "pkgstream")
+endif()
+target_compile_definitions(libpkgstream PRIVATE PKGSTREAM_BUILD_DLL=1)
 
 target_include_directories(libpkgstream PRIVATE
 	"${KYTY_DIR}"
@@ -66,10 +76,16 @@ target_include_directories(libpkgstream PRIVATE
 
 # These files throw/catch PkgException across the shim boundary, so exceptions
 # must stay enabled even though the rest of AnyKyty builds with -fno-exceptions.
-target_compile_options(libpkgstream PRIVATE -fexceptions -O2 -Wall -Wextra)
+if(MSVC)
+    target_compile_options(libpkgstream PRIVATE /EHsc /O2 /W3)
+else()
+    target_compile_options(libpkgstream PRIVATE -fexceptions -O2 -Wall -Wextra)
+endif()
 
 # CPU-only: link only what is needed. No emulator objects, no Vulkan, no GPU.
-target_link_libraries(libpkgstream PRIVATE dl pthread)
+if(UNIX)
+    target_link_libraries(libpkgstream PRIVATE dl pthread)
+endif()
 
 add_executable(pkgstream_cpu_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pkgstream_cpu.cpp")
 target_include_directories(pkgstream_cpu_test PRIVATE "${LIBC_INCLUDE_DIR}")
