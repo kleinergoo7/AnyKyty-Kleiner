@@ -54,4 +54,4 @@ described in `docs/dev/THIRD_PARTY_KYTY.md`).
   `core/kyty/common/pkg/ps5Package.h` (comment) — the same placeholders
   container tooling universally uses. No real title, codename, studio, or
   publisher name appears in the vendored sources, headers, or comments.
-- No public scrub was required; private semantics were left untouched.
+- The public export applies additional redactions to game names and identifiers; private semantics are left untouched.
