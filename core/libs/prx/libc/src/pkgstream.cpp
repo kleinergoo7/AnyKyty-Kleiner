@@ -42,62 +42,78 @@ bool FoldEqual(const char* a, const char* b) {
 extern "C" {
 
 int pkg_stream_open(const char* path) {
-	if (path == nullptr) return 0;
-	auto& state = Get();
-	std::lock_guard lock(state.mutex);
-	if (state.opened) return 1;
-	auto source = Common::Pkg::PackageSource::Open(path, nullptr);
-	if (!source) return 0;
-	std::shared_ptr<Common::Pkg::PackageSource> shared(std::move(source));
-	auto package = Common::Pkg::Ps5Package::Open(shared);
-	if (!package) return 0;
-	std::string error;
-	auto reader = Common::Pkg::PkgImageReader::Open(std::move(package), &error);
-	if (!reader) return 0;
-	state.source = std::move(shared);
-	state.reader = std::move(reader);
-	state.opened = true;
-	return 1;
+	try {
+		if (path == nullptr) return 0;
+		auto& state = Get();
+		std::lock_guard lock(state.mutex);
+		if (state.opened) return 1;
+		auto source = Common::Pkg::PackageSource::Open(path, nullptr);
+		if (!source) return 0;
+		std::shared_ptr<Common::Pkg::PackageSource> shared(std::move(source));
+		auto package = Common::Pkg::Ps5Package::Open(shared);
+		if (!package) return 0;
+		std::string error;
+		auto reader = Common::Pkg::PkgImageReader::Open(std::move(package), &error);
+		if (!reader) return 0;
+		state.source = std::move(shared);
+		state.reader = std::move(reader);
+		state.opened = true;
+		return 1;
+	} catch (...) {
+		return 0;
+	}
 }
 
 int pkg_stream_lookup(const char* path, uint32_t* handle, int* is_dir, uint64_t* size) {
-	if (path == nullptr || handle == nullptr || is_dir == nullptr || size == nullptr) return 0;
-	auto& state = Get();
-	std::lock_guard lock(state.mutex);
-	if (!state.opened) return 0;
-	auto found = state.reader->Find(path);
-	if (!found) return 0;
-	*handle = found->id;
-	*is_dir = found->is_file ? 0 : 1;
-	*size   = found->is_file ? found->size : 0;
-	state.paths[found->id] = path;
-	return 1;
+	try {
+		if (path == nullptr || handle == nullptr || is_dir == nullptr || size == nullptr) return 0;
+		auto& state = Get();
+		std::lock_guard lock(state.mutex);
+		if (!state.opened) return 0;
+		auto found = state.reader->Find(path);
+		if (!found) return 0;
+		*handle = found->id;
+		*is_dir = found->is_file ? 0 : 1;
+		*size   = found->is_file ? found->size : 0;
+		state.paths[found->id] = path;
+		return 1;
+	} catch (...) {
+		return 0;
+	}
 }
 
 uint64_t pkg_stream_read(uint32_t handle, uint64_t offset, void* buffer, uint64_t length) {
-	auto& state = Get();
-	std::lock_guard lock(state.mutex);
-	if (!state.opened || buffer == nullptr) return 0;
-	return state.reader->Read(handle, offset, static_cast<uint32_t>(std::min<uint64_t>(length, UINT32_MAX)),
-	                          buffer);
+	try {
+		auto& state = Get();
+		std::lock_guard lock(state.mutex);
+		if (!state.opened || buffer == nullptr) return 0;
+		return state.reader->Read(handle, offset, static_cast<uint32_t>(std::min<uint64_t>(length, UINT32_MAX)),
+		                          buffer);
+	} catch (...) {
+		return 0;
+	}
 }
 
 int pkg_stream_list(uint32_t handle, pkg_stream_list_cb callback, void* user) {
-	auto& state = Get();
-	std::lock_guard lock(state.mutex);
-	if (!state.opened || callback == nullptr) return 0;
-	const auto found = state.paths.find(handle);
-	if (found == state.paths.end()) return 0;
-	for (const auto& entry: state.reader->List(found->second)) {
-		const std::string child_path = found->second.empty() ? entry.name
-		                                                    : found->second + "/" + entry.name;
-		auto node = state.reader->Find(child_path);
-		if (!node) continue;
-		state.paths[node->id] = child_path;
-		callback(user, entry.name.c_str(), entry.is_file ? 0 : 1, node->id,
-		         entry.is_file ? node->size : 0);
+	try {
+		auto& state = Get();
+		std::lock_guard lock(state.mutex);
+		if (!state.opened || callback == nullptr) return 0;
+		const auto found = state.paths.find(handle);
+		if (found == state.paths.end()) return 0;
+		for (const auto& entry: state.reader->List(found->second)) {
+			const std::string child_path = found->second.empty() ? entry.name
+			                                                    : found->second + "/" + entry.name;
+			auto node = state.reader->Find(child_path);
+			if (!node) continue;
+			state.paths[node->id] = child_path;
+			callback(user, entry.name.c_str(), entry.is_file ? 0 : 1, node->id,
+			         entry.is_file ? node->size : 0);
+		}
+		return 1;
+	} catch (...) {
+		return 0;
 	}
-	return 1;
 }
 
 int pkg_stream_list_path(const char* path, pkg_stream_list_cb callback, void* user) {
