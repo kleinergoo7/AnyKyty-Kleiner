@@ -1,10 +1,11 @@
 include(ExternalProject)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MINGW)
-    message(FATAL_ERROR "The Kyty GPU driver is built on Linux and on Windows with MinGW-w64 GCC only")
+    message(FATAL_ERROR "The Kyty GPU driver is built on Linux and on Windows with MinGW-w64 GCC or llvm-mingw Clang only")
 endif()
-if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    message(FATAL_ERROR "the Kyty GPU driver links Clang-built Kyty code against GCC's libstdc++; build AnyPS5 with GCC")
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+    AND NOT (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND ANYPS5_USE_LIBCXX))
+    message(FATAL_ERROR "the Kyty GPU driver links Clang-built Kyty code against GCC's libstdc++; build AnyPS5 with GCC, or with Clang and ANYPS5_USE_LIBCXX")
 endif()
 if(ANYPS5_KYTY_DLL)
     include(core/kyty/cmake/KytyDll.cmake)
@@ -12,8 +13,20 @@ if(ANYPS5_KYTY_DLL)
 endif()
 find_program(ANYPS5_KYTY_C_COMPILER NAMES clang REQUIRED)
 find_program(ANYPS5_KYTY_CXX_COMPILER NAMES clang++ REQUIRED)
-execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-libgcc-file-name OUTPUT_VARIABLE anyps5KytyLibgcc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-get_filename_component(ANYPS5_KYTY_GCC_INSTALL_DIR "${anyps5KytyLibgcc}" DIRECTORY)
+set(ANYPS5_KYTY_GCC_INSTALL_DIR "")
+set(anyps5KytyStdlibArgs "")
+if(ANYPS5_USE_LIBCXX)
+    # Full libc++ production build: the nested Kyty code compiles and links
+    # against libc++, never against the main compiler's libstdc++.
+    set(anyps5KytyStdlibArgs
+        "-DCMAKE_CXX_FLAGS:STRING=-stdlib=libc++"
+        "-DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libc++"
+        "-DCMAKE_SHARED_LINKER_FLAGS:STRING=-stdlib=libc++"
+        "-DCMAKE_MODULE_LINKER_FLAGS:STRING=-stdlib=libc++")
+else()
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-libgcc-file-name OUTPUT_VARIABLE anyps5KytyLibgcc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    get_filename_component(ANYPS5_KYTY_GCC_INSTALL_DIR "${anyps5KytyLibgcc}" DIRECTORY)
+endif()
 cmake_host_system_information(RESULT anyps5KytyCores QUERY NUMBER_OF_LOGICAL_CORES)
 math(EXPR anyps5KytyJobs "(${anyps5KytyCores} + 1) / 2")
 set(ANYPS5_KYTY_JOBS "${anyps5KytyJobs}" CACHE STRING "Parallel jobs of the kyty_gpu sub-build")
@@ -99,6 +112,7 @@ ExternalProject_Add(kyty_gpu
         -DKYTY_THIN_LTO_JOBS=${ANYPS5_KYTY_JOBS}
         -DKYTY_PGO_PROFILE=${anyps5KytyPgo}
         -DKYTY_PGO_GENERATE=${ANYPS5_KYTY_PGO_GENERATE}
+        ${anyps5KytyStdlibArgs}
         ${anyps5KytyPlatformArgs}
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target kyty_gpu_bundle --parallel ${ANYPS5_KYTY_JOBS}
     INSTALL_COMMAND ""

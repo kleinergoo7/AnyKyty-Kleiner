@@ -9,6 +9,7 @@ MARCH=x86-64-v3
 OPTIMIZE=true
 TESTING=OFF
 PGO=""
+CMAKE_OPTS=()
 # Portable compiler selection: pinned gcc-14 on Ubuntu CI, native gcc on
 # Fedora and other hosts. Override with CC/CXX in the environment.
 CC=${CC:-$(command -v gcc-14 || command -v gcc)}
@@ -26,6 +27,7 @@ while (($#)); do
     --optimize) OPTIMIZE="$2"; shift 2 ;;
     --testing) TESTING="$2"; shift 2 ;;
     --pgo) PGO="$2"; shift 2 ;;
+    --cmake-opt) CMAKE_OPTS+=("-D$2"); shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -48,4 +50,4 @@ cmake -S . -B "$BUILD_DIR" -G Ninja \
   -DANYPS5_MTUNE=generic \
   -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
   "${LAUNCHER_ARGS[@]}" \
-  -DANYPS5_KYTY_JOBS="$(( (BUILD_JOBS + 1) / 2 ))" "${EXTRA[@]}"
+  -DANYPS5_KYTY_JOBS="$(( (BUILD_JOBS + 1) / 2 ))" "${EXTRA[@]}" "${CMAKE_OPTS[@]}"

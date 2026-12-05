@@ -14,7 +14,9 @@ MirrorWindowTable::MirrorWindowTable(uint64_t span, uint64_t capacity):
 
 uint64_t MirrorWindowTable::Offset(uint64_t relative) const noexcept {
 	if (relative >= m_span) return UINT64_MAX;
-	const auto entry = std::atomic_ref<const uint32_t>(m_windows[relative >> WindowBits]).load(std::memory_order_acquire);
+	// atomic_ref<const T> is accepted by libstdc++ but rejected by libc++; the
+	// const_cast only performs a load, the cells are never mutated through it.
+	const auto entry = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(m_windows[relative >> WindowBits])).load(std::memory_order_acquire);
 	if (entry == 0) return UINT64_MAX;
 	const auto offset = (uint64_t{entry - 1} << WindowBits) + (relative & (WindowSize - 1));
 	return offset < m_capacity ? offset : UINT64_MAX;
@@ -22,7 +24,7 @@ uint64_t MirrorWindowTable::Offset(uint64_t relative) const noexcept {
 
 uint64_t MirrorWindowTable::GuestOffset(uint64_t offset) const noexcept {
 	if (offset >= m_capacity) return UINT64_MAX;
-	const auto entry = std::atomic_ref<const uint32_t>(m_guest_windows[offset >> WindowBits]).load(std::memory_order_acquire);
+	const auto entry = std::atomic_ref<uint32_t>(const_cast<uint32_t&>(m_guest_windows[offset >> WindowBits])).load(std::memory_order_acquire);
 	if (entry == 0) return UINT64_MAX;
 	const auto relative = (uint64_t{entry - 1} << WindowBits) + (offset & (WindowSize - 1));
 	return relative < m_span ? relative : UINT64_MAX;
@@ -30,7 +32,7 @@ uint64_t MirrorWindowTable::GuestOffset(uint64_t offset) const noexcept {
 
 bool MirrorWindowTable::Pinned(uint64_t relative) const noexcept {
 	return relative < m_span &&
-	       std::atomic_ref<const uint8_t>(m_pinned[relative >> WindowBits]).load(std::memory_order_acquire) != 0;
+	       std::atomic_ref<uint8_t>(const_cast<uint8_t&>(m_pinned[relative >> WindowBits])).load(std::memory_order_acquire) != 0;
 }
 
 uint64_t MirrorWindowTable::PinTick(uint64_t relative) const noexcept {
