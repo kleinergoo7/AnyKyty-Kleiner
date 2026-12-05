@@ -314,7 +314,7 @@ void CheckTableStateBudget(GraphicContext& graphics, uint64_t base) {
 	const auto after_sets = ResidentBytes();
 	for (const auto set: sets) heap.ReleasePersistent(set);
 	const auto per_descriptor =
-	    after_sets > before_sets ? static_cast<double>(after_sets - before_sets) / (Pools * double {descriptors}) : 0.0;
+	    after_sets > before_sets ? static_cast<double>(after_sets - before_sets) / (Pools * static_cast<double>(descriptors)) : 0.0;
 
 	const IR::DescriptorValue        null_value {.dword_count = 8};
 	std::vector<IR::DescriptorValue> slots(Capacity, null_value);
