@@ -76,6 +76,49 @@ def main() -> int:
         text = text.replace("tools/titles.json", "a user-supplied title catalog")
         tracing.write_text(text, encoding="utf-8")
 
+
+    # Keep neutral-ID test fixtures coherent after PPSA/CUSA collapse.
+    edit(
+        "tools/tests/test_title_run_paths.py",
+        'TITLE = "GAME00000"\nOTHER = "GAME00000"',
+        'TITLE = "GAME00000"\nOTHER = "GAME00001"',
+    )
+    edit(
+        "tools/tests/test_rt_survey.py",
+        'other = dict(REPORT, game={"titleId": "GAME00000"})',
+        'other = dict(REPORT, game={"titleId": "GAME00009"})',
+    )
+    edit(
+        "tools/tests/test_rt_survey.py",
+        'make_cache(self.game, "GAME00000_01.000.000.code", age=3600)',
+        'make_cache(self.game, "GAME00001_01.000.000.code", age=3600)',
+    )
+    edit(
+        "tools/tests/test_rt_survey.py",
+        'self.assertFalse((self.out / "rt-survey-GAME00000-01.000.000.json").exists())',
+        'self.assertFalse((self.out / "rt-survey-GAME00001-01.000.000.json").exists())',
+    )
+    edit(
+        "tools/tests/test_rt_survey.py",
+        'make_cache(self.game, "GAME00000_02.001.000.code", age=3600)',
+        'make_cache(self.game, "GAME00001_02.001.000.code", age=3600)',
+    )
+    edit(
+        "tools/tests/test_rt_survey.py",
+        'self.run_main("--title", "GAME00000", "--report", str(self.report))',
+        'self.run_main("--title", "GAME00001", "--report", str(self.report))',
+    )
+    edit(
+        "tools/tests/test_rt_survey.py",
+        'self.assertTrue((self.out / "rt-survey-GAME00000-02.001.000.json").is_file())',
+        'self.assertTrue((self.out / "rt-survey-GAME00001-02.001.000.json").is_file())',
+    )
+    edit(
+        "tools/tests/test_pr_labels.py",
+        '("- [x] Unblocks: GAME00000, XGAME00000\\n", set())',
+        '("- [x] Unblocks: XGAME0000X\\n", set())',
+    )
+
     return 0
 
 
