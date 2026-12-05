@@ -13,7 +13,7 @@ It accompanies `docs/pkg-kraken-format.md` and `krakenDecoder.h`.
 
 | Source | Location | License statement observed |
 | --- | --- | --- |
-| SharpEmu `Kraken.cs` | `shared/projects-dev/kytyps5-dir/sharpemu/src/SharpEmu.HLE/FileSystem/Pkg/Kraken.cs` | Header: `Copyright (C) 2026 SharpEmu Emulator Project`, `SPDX-License-Identifier: GPL-3.0-or-later`. States it is ported from pkg-to-anyps5 `src/kraken.rs`, following PS5PCEM `src/pkg/kraken.zig` and the LibProsperoPKG managed decoder, all GPL-3.0-or-later. |
+| SharpEmu `Kraken.cs` | `SharpEmu src/SharpEmu.HLE/FileSystem/Pkg/Kraken.cs` (local read-only checkout) | Header: `Copyright (C) 2026 SharpEmu Emulator Project`, `SPDX-License-Identifier: GPL-3.0-or-later`. States it is ported from pkg-to-anyps5 `src/kraken.rs`, following PS5PCEM `src/pkg/kraken.zig` and the LibProsperoPKG managed decoder, all GPL-3.0-or-later. |
 | KytyPS5 root license | `LICENSE` | GNU General Public License version 2 (full text). |
 | KytyPS5 README license section | `README.md`, "License" | Explicitly `GPL-2.0-only`; Kyty-derived code is MIT and preserved in `LICENSES/Kyty-MIT.txt`. |
 | KytyPS5 Kyty license | `LICENSES/Kyty-MIT.txt` | MIT License, `Copyright (c) 2021 InoriRus`. |

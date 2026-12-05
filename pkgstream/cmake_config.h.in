@@ -1,6 +1,6 @@
 #define KYTY_VERSION "pkgstream-standalone"
 #define KYTY_BUILD_REPOSITORY "AnyKyty"
-#define KYTY_RELEASE_TAG "release/pkgstream-source"
+#define KYTY_RELEASE_TAG "v0.1.0"
 #define KYTY_PLATFORM @PKGSTREAM_PLATFORM@
 #define KYTY_COMPILER KYTY_COMPILER_@PKGSTREAM_COMPILER@
 #define KYTY_TOOLCHAIN "@CMAKE_CXX_COMPILER_ID@-standalone"

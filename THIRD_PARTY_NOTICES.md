@@ -47,7 +47,7 @@ described in `docs/dev/THIRD_PARTY_KYTY.md`).
 ## Public-naming scrub status
 
 - The vendored sources were scanned for game-specific references
-  (`Game 6`, `PPSA` as a title, `the publisher`, `grand theft`, `take-two`).
+  (game-specific titles, studios, publishers and title identifiers).
 - Result: the only matches are **generic Sony content-ID format placeholders**
   (`GAME00000` / `GAME00000` / `UP9000-GAME00000_00-…`) in
   `core/kyty/common/pkg/ps5Package.cpp` (comments) and
