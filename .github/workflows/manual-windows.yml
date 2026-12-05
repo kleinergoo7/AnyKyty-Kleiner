@@ -103,7 +103,9 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "${extra[@]}"
 
       - name: Build
-        run: cmake --build build --target kyty_gpu libs relinker --parallel 4 2>&1 | tee build.log
+        run: |
+          set -euo pipefail
+          cmake --build build --target kyty_gpu libs relinker --parallel 4 2>&1 | tee build.log
 
       - name: Build libpkgstream.dll and its CPU smoke test
         run: |
