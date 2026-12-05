@@ -1,0 +1,14 @@
+
+# Game and runtime artifacts are binary; they are excluded from this repository.
+*.fpkg binary
+*.pkg binary
+*.elf binary
+*.prx binary
+*.sprx binary
+*.self binary
+*.kbl binary
+*.kpm binary
+*.shaders binary
+*.sdat binary
+*.pfs binary
+*.bin binary

@@ -1,0 +1,36 @@
+AnyKyty
+=======
+
+Copyright (C) 2026 the AnyKyty contributors and the AnyPS5 contributors.
+
+AnyKyty is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License, version 2, as published by the
+Free Software Foundation. See LICENSE for the full text.
+
+This repository is a sanitized public release derived from the private
+AnyKyty development history. It contains source code only. It does not
+contain, and must not be used to distribute:
+
+  - game packages (FPKGs), game data, or game executables and modules;
+  - game-derived shader, pipeline or texture caches;
+  - proprietary SDK material;
+  - credentials, tokens, keys or personal filesystem paths.
+
+Upstream attribution, commit authorship and third-party licences are
+preserved. See PROVENANCE.md and THIRD_PARTY_NOTICES.md.
+
+AnyKyty is an experimental research project. It is not affiliated with,
+endorsed by, or sponsored by any console manufacturer or game publisher.
+
+libpkgstream
+------------
+`libpkgstream.so` is built from source included in this repository under
+`core/kyty/common/pkg/` and `core/kyty/common/archiveReader.*`, through the
+`libpkgstream` CMake target. The vendored sources derive from KytyPS5 and are
+GPL-2.0-only; container parsing was adapted from SharpEmu (GPL-2.0-only).
+The original Kyty MIT notice and the kraken decompressor provenance are
+preserved with the vendored files.
+
+This is not an external dependency. No prebuilt `.so`, `.prx` or ELF binary is
+committed to git; `core/libs/prx/libc/src/pkgstream.cpp` is a reference shim
+source file.

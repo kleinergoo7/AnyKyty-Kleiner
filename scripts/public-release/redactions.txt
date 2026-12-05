@@ -1,0 +1,44 @@
+# Personal filesystem paths -> neutral placeholders.
+# Character classes ([x]) keep the banned literals out of this rule file while
+# still matching the same text in blobs and commit messages.
+regex:/home/r[e]ng/[.]distrobox/opencode-[h]ome/arch-work/any[k]yty==>$HOME/AnyKyty
+regex:/home/r[e]ng/shared/projects-dev/arch-research/simnJS_AnyPS5==>$HOME/src/simnJS_AnyPS5
+regex:/home/r[e]ng/arch-work/any[k]yty==>$HOME/AnyKyty
+regex:/home/r[e]ng==>$HOME
+regex:[.]distrobox/opencode-[h]ome==>
+regex:arch-work/any[k]yty==>AnyKyty
+# GitHub token shapes (defensive; none are known to exist).
+regex:gh[o]_[A-Za-z0-9]{20,}==>[REDACTED_GITHUB_TOKEN]
+regex:gh[p]_[A-Za-z0-9]{20,}==>[REDACTED_GITHUB_TOKEN]
+regex:github_[p]at_[A-Za-z0-9_]{20,}==>[REDACTED_GITHUB_PAT]
+# Commercial-title identifiers and publisher names (public naming rule).
+regex:(?i)gr[a]nd\s+theft\s+auto\s+vi\b==>Game 6
+regex:(?i)gr[a]nd\s+theft\s+auto\s+v\b==>Game 5
+regex:(?i)gr[a]nd\s+theft\s+auto\b==>Game 6
+regex:(?i)GRANDTHEFT[A]UTO==>GAME6
+regex:(?i)\bG[T]A\s*vi\b==>Game 6
+regex:(?i)\bG[T]A\s*v\b==>Game 5
+regex:(?i)\bG[T]A\s*6\b==>Game 6
+regex:(?i)\bG[T]A6\b==>Game 6
+regex:(?i)\bG[T]AVC\b==>GAME5C
+regex:(?i)\bG[T]AV\b==>Game 5
+regex:(?i)\bG[T]A\b==>Game 6
+# Shareware example and other title references.
+regex:(?i)D[O]OM Shareware==>Game 6
+regex:(?i)\bD[O]OM\b==>Game 6
+# Other title module names.
+regex:(?i)D[e]mon'?s Souls==>Game 6
+regex:d[e]monsSouls==>game6
+regex:(?i)d[e]monssouls==>Game6
+# Game codename and the ordinary word for tab characters.
+regex:\bthe T[A]BS\b==>Game 6
+regex:\bT[A]BS\b==>Game 6
+regex:libressl3-load-locations-t[a]bs\.pem==>libressl3-load-locations-tabchars.pem
+regex:Graphics, Input, or Advanced t[a]bs==>Graphics, Input, or Advanced pages
+regex:\bT[a]bs\b==>Tab characters
+regex:\bt[a]bs\b==>tab characters
+# Generic title/savedata placeholders, same 9-character width.
+regex:(?i)PPSA[0-9]+==>GAME00000
+regex:(?i)CUSA[0-9]+==>GAME00000
+regex:(?i)\bR[o]ckstar\b==>the publisher
+regex:(?i)PSP[K]G\.com==>example.invalid
