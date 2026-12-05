@@ -1,0 +1,76 @@
+# Standalone CPU-only build of the PS5 package-streaming reader.
+#
+# Produces the shared library target `libpkgstream` (output libpkgstream.so)
+# from the vendored KytyPS5 sources under core/kyty/common/pkg, plus the
+# Common::ArchiveReader base (core/kyty/common/archiveReader.cpp) and the
+# extern "C" shim (core/libs/prx/libc/src/pkgstream.cpp).
+#
+# Deliberately independent from the main AnyKyty build: no app.elf, no Vulkan,
+# no GPU precompile. Configure with: cmake -S pkgstream -B <build> -G Ninja
+# and build with: cmake --build <build> -j2
+
+cmake_minimum_required(VERSION 3.20)
+project(AnyKytyPkgStream CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# Repo root is the parent of this directory (the worktree root).
+set(PKGSTREAM_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." CACHE PATH "AnyKyty worktree root")
+set(KYTY_DIR "${PKGSTREAM_ROOT}/core/kyty")
+set(LIBC_INCLUDE_DIR "${PKGSTREAM_ROOT}/core/libs/prx/libc/include")
+
+if(NOT EXISTS "${KYTY_DIR}/common/pkg/packageSource.h")
+	message(FATAL_ERROR "Vendored pkg sources not found under ${KYTY_DIR}/common/pkg")
+endif()
+if(NOT EXISTS "${KYTY_DIR}/common/archiveReader.h")
+	message(FATAL_ERROR "Vendored archiveReader.h not found under ${KYTY_DIR}/common")
+endif()
+if(NOT EXISTS "${PKGSTREAM_ROOT}/core/libs/prx/libc/src/pkgstream.cpp")
+	message(FATAL_ERROR "pkgstream shim not found under core/libs/prx/libc/src")
+endif()
+
+# Minimal cmake_config.h for common/config.h (standalone build only).
+# The vendored sources only key off KYTY_PLATFORM; the rest is informational.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+	set(PKGSTREAM_COMPILER "GCC")
+elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+	set(PKGSTREAM_COMPILER "CLANG")
+else()
+	message(FATAL_ERROR "libpkgstream standalone build supports GCC or Clang, not ${CMAKE_CXX_COMPILER_ID}")
+endif()
+set(PKGSTREAM_PLATFORM "5") # KYTY_PLATFORM_LINUX
+set(PKGSTREAM_BUILD "2")    # KYTY_BUILD_RELEASE
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake_config.h.in"
+               "${CMAKE_CURRENT_BINARY_DIR}/generated/cmake_config.h" @ONLY)
+
+file(GLOB PKG_SOURCES CONFIGURE_DEPENDS
+	"${KYTY_DIR}/common/pkg/*.cpp"
+	"${KYTY_DIR}/common/pkg/kraken/*.cpp")
+
+add_library(libpkgstream SHARED
+	${PKG_SOURCES}
+	"${KYTY_DIR}/common/archiveReader.cpp"
+	"${PKGSTREAM_ROOT}/core/libs/prx/libc/src/pkgstream.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/pkgArchiveHooks.cpp")
+
+# Output file must be libpkgstream.so (not liblibpkgstream.so).
+set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "pkgstream")
+
+target_include_directories(libpkgstream PRIVATE
+	"${KYTY_DIR}"
+	"${LIBC_INCLUDE_DIR}"
+	"${CMAKE_CURRENT_BINARY_DIR}/generated")
+
+# These files throw/catch PkgException across the shim boundary, so exceptions
+# must stay enabled even though the rest of AnyKyty builds with -fno-exceptions.
+target_compile_options(libpkgstream PRIVATE -fexceptions -O2 -Wall -Wextra)
+
+# CPU-only: link only what is needed. No emulator objects, no Vulkan, no GPU.
+target_link_libraries(libpkgstream PRIVATE dl pthread)
+
+add_executable(pkgstream_cpu_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pkgstream_cpu.cpp")
+target_include_directories(pkgstream_cpu_test PRIVATE "${LIBC_INCLUDE_DIR}")
+target_link_libraries(pkgstream_cpu_test PRIVATE libpkgstream)
