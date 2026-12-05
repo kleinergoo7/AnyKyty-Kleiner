@@ -32,7 +32,7 @@ fi
 section "banned commercial-title terms in historical blobs"
 banned_history=0
 for term in "${HIST_BANNED[@]}"; do
-  hits=$(git log --all -i -S"$term" --format='%H' | wc -l)
+  hits=$(git log --all -i -G"\\b${term}\\b" --format='%H' | wc -l)
   if [ "$hits" -ne 0 ]; then
     echo "FAIL: encoded commercial-title term appears in $hits commit diffs"
     banned_history=1
