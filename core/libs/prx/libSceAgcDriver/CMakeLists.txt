@@ -39,6 +39,9 @@ if(TARGET kyty_gpu)
     # external kyty_gpu project has produced them before libSceAgcDriver links.
     add_dependencies(libSceAgcDriver kyty_gpu)
 endif()
+if(TARGET kyty_archives)
+    add_dependencies(libSceAgcDriver kyty_archives)
+endif()
 target_include_directories(libSceAgcDriver PRIVATE
         ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/core/kyty

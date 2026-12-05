@@ -121,6 +121,7 @@ add_custom_target(kyty_archives DEPENDS ${ANYPS5_KYTY_ARCHIVES})
 add_library(anyps5_kyty_gpu INTERFACE)
 add_library(Kyty::gpu ALIAS anyps5_kyty_gpu)
 add_dependencies(anyps5_kyty_gpu kyty_gpu)
+add_dependencies(anyps5_kyty_gpu kyty_archives)
 target_include_directories(anyps5_kyty_gpu
     INTERFACE
         "${PROJECT_SOURCE_DIR}/core/kyty"
