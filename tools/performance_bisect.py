@@ -78,7 +78,9 @@ def load_recipe(path):
     max_spread_pct = recipe.get("max_spread_pct", 3)
     if type(max_spread_pct) not in (int, float) or not 0 < max_spread_pct < 100:
         raise ValueError("recipe.max_spread_pct must be between 0 and 100")
-    titles = recipe.get("titles", str(TOOLS_DIR / "titles.json"))
+    titles = recipe.get("titles")
+    if titles is None:
+        raise ValueError("recipe.titles is required: provide a title catalog path")
     if not isinstance(titles, str):
         raise ValueError("recipe.titles must be a path string")
     titles_path = Path(titles)
@@ -483,7 +485,8 @@ def build_parser():
         epilog=("Recipe JSON fields: title_id, games (extracted game directories), and build_commands "
                 "(argument arrays; placeholders are {worktree}, {build_dir}, {result_dir}, {commit}). "
                 "Optional fields: build_dir, seconds (>=20), repetitions (>=3), regression_pct, "
-                "max_spread_pct, titles, and content. Commands run without a shell in an isolated worktree. "
+                "max_spread_pct, and content. Required: titles (a title catalog path). "
+                "Commands run without a shell in an isolated worktree. "
                 "The same title, machine identity, and content version are required throughout; "
                 "high sample spread aborts instead of guessing. The result assumes one monotonic regression "
                 "on the first-parent history."),

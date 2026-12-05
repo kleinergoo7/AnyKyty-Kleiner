@@ -1,0 +1,20 @@
+# Directories and exact paths excluded from the public export.
+runtime/
+precompile/
+captures/
+capture/
+.cache/
+_PipelineCache/
+compute-v1/
+docs/dev/SGD5_DISCOVERY.md
+tools/precache/sgd5.py
+tools/precache/sgd5_dump.py
+tools/tests/test_sgd5.py
+RESULT.md
+core/kyty/common/pkg/kraken/REVIEW.md
+tools/titles.json
+docs/RESULT.md
+launcher/RESULT.md
+launcher/TEST_OUTPUT.txt
+packaging/evidence/
+tools/tests/test_title_run.py

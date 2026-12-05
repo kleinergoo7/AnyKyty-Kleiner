@@ -51,11 +51,13 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stores", type=Path, nargs="+")
     parser.add_argument("--stamp-header", type=Path,
-                        default=Path.home() / "AnyKyty/build-final/core/kyty/generated/kytyShaderStoreStamp.h")
+                        help="generated kytyShaderStoreStamp.h (or pass --build-stamp)")
     parser.add_argument("--build-stamp", type=lambda value: int(value, 0),
                         help="expected stamp (overrides --stamp-header)")
     parser.add_argument("--json", type=Path)
     args = parser.parse_args(argv)
+    if args.build_stamp is None and args.stamp_header is None:
+        parser.error("pass --build-stamp or --stamp-header (no implicit local path)")
     expected = args.build_stamp if args.build_stamp is not None else header_stamp(args.stamp_header)
     results = check(args.stores, expected)
     print(f"build stamp: 0x{expected:016x}")

@@ -1,0 +1,4 @@
+# No third-party Python packages are required.
+# This launcher uses only the Python 3 standard library.
+# Tkinter is a standard-library module, but some distributions package it
+# separately: install python3-tk (Debian/Ubuntu) or python3-tkinter (Fedora).

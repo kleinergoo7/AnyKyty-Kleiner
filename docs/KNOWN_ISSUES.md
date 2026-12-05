@@ -1,0 +1,301 @@
+# Known issues — v0.1.0
+
+This is a developer preview. The issues below are known at the v0.1.0 base
+commit `0131a76014adbae567d84d4c92162fa04c993253`. "Open" means not fixed in
+this release. "Fixed" means the fix is in this base, though old caches or builds
+may still show the old behaviour.
+
+Local GPU/runtime testing for this preparation session is suspended after
+machine-check exceptions (bank 5 and an uncorrected bank 12). This is a
+**safety restriction on the preparation machine**, not a permanent limitation of
+AnyKyty. It also means v0.1.0 has less runtime evidence than its code paths
+suggest; absence from this list is not proof that something works.
+
+## Blocking and high severity
+
+### KI-1 — Sustained player-controlled gameplay is not demonstrated
+
+**Severity:** blocking for a "playable" claim  
+**Status:** open
+
+The test title, Game 6 (GAME00000), reaches real rendering on the reference machine, but
+the project has not demonstrated sustained player-controlled gameplay. Do not
+describe AnyKyty v0.1.0 as playing a title, and do not present a presentation
+cadence as gameplay FPS.
+
+**Workaround:** none known. Validation is the missing piece.
+
+### KI-2: Host RAM exhaustion during world load
+
+**Severity:** high  
+**Status:** open
+
+On the reference machine, world load can exhaust host RAM. Guest pages pinned
+by imports accumulate faster than the process releases them. The unvalidated
+import-residency work is isolated on a development branch and is **not** part of
+v0.1.0.
+
+**Workaround:** more system RAM may delay the stop; it is not known to remove
+it. Lowering the reported resolution and device budget reduces other memory
+pressure but does not fix import residency. Close other applications and watch
+the launcher's memory panel. Do not disable OS memory protection or overcommit
+safeguards to force a run.
+
+### KI-3 — Sparse guest mirror is mandatory
+
+**Severity:** high  
+**Status:** architectural requirement
+
+AnyKyty mirrors guest memory in a sparse Vulkan buffer. A device must expose
+sparse binding/residency, a queue that can bind sparse memory, timeline
+semaphores and a large enough sparse range. A device that cannot is refused with
+`[kyty-mirror] no mirror: ...`.
+
+**Workaround:** use a GPU/driver that supports the requirement. There is no
+software fallback for the mirror in v0.1.0.
+
+## Rendering and GPU
+
+### KI-4 — Missing fragment-shader barycentric on some GPUs
+
+**Severity:** medium  
+**Status:** open, detected fallback
+
+Devices without `fragmentShaderBarycentric` (including some Polaris-class AMD
+GPUs) do not enable the feature. The renderer warns that some titles may render
+incorrectly or crash. The fallback is selected from detected capabilities; it
+is not a global workaround for newer hardware.
+
+**Workaround:** none beyond using a GPU that supports the feature. Report the
+title, GPU/driver and visual difference.
+
+### KI-5 — GPU device loss and driver resets
+
+**Severity:** high when it happens  
+**Status:** improved reporting; no recovery
+
+A driver reset or hang appears as `vkQueueSubmit failed: ErrorDeviceLost` or a
+similar device-loss message. v0.1.0 reports it as a GPU/device fault rather than
+"not implemented", and stops instead of submitting to a lost context. It does
+not recreate the device or resume rendering.
+
+**Workaround:** restart. If it reproduces, capture the log, GPU/driver version,
+shader/pipeline activity and whether caches were cold. On RADV, some fast-linked
+pipeline paths are deliberately disabled; do not force them on.
+
+### KI-6 — First-run shader and pipeline compilation stalls
+
+**Severity:** medium  
+**Status:** open / mitigated
+
+A first launch can stall while shaders are translated and pipelines compiled.
+Async compilation hides some waits but does not remove them. Missing graphics
+pipelines can still be built on the draw thread.
+
+**Workaround:** warm the caches by running the same scene once, or precook the
+title. See
+[EMULATOR6_KNOWLEDGE.md](EMULATOR6_KNOWLEDGE.md#7-shader-and-pipeline-caches).
+Do not kill the process during a compile if you can avoid it.
+
+### KI-7 — Persistent caches are device/build-specific and can be large
+
+**Severity:** medium  
+**Status:** by design
+
+The shader store is tied to a build stamp; the Vulkan pipeline cache and
+per-pipeline binaries are tied to the GPU, driver and sometimes `DISPLAY`.
+Changing the build, GPU or driver invalidates part or all of the cache. Caches
+can be several GB per title and the loaded Vulkan cache can be large in RAM.
+
+**Workaround:** keep one cache per title/GPU; back up a warm cache before
+testing a cache-size limit; expect recompilation after an update. The cache can
+be relocated with `KYTY_PIPELINE_CACHE_DIR` (unset keeps `_PipelineCache` in the
+working directory), but relocating does not migrate the old cache: copy a
+compatible one or start fresh. Do not ship or share game-derived caches.
+
+### KI-8 — Descriptor/image allocation pressure
+
+**Severity:** medium  
+**Status:** improved in this base, still possible under extreme pressure
+
+The image allocator now retries a broader fallback when the host-only filter
+fails, and descriptor-pool demand can retire submitted pools at a safe boundary.
+Extreme VRAM pressure, driver fragmentation or a device-specific limit can still
+produce an allocation failure.
+
+**Workaround:** lower the device budget or reported resolution, close other GPU
+users, use a preset with more headroom, and report the full allocation message.
+
+### KI-9 — Implausible indirect dispatch refusal
+
+**Severity:** low/medium  
+**Status:** deliberate safety policy
+
+An indirect compute dispatch whose group count exceeds the policy limit is
+refused (zero groups) rather than submitted. This prevents a corrupt guest count
+from hanging the GPU, but a title that legitimately needs more than the limit
+would lose that dispatch.
+
+**Workaround:** none exposed. The refusal is logged; report it with the shader
+and scene.
+
+## Platform and feature gaps
+
+### KI-10 — Windows AMD runtime is unvalidated
+
+**Severity:** medium  
+**Status:** untested
+
+The project has no report of a title reaching gameplay on Windows with an AMD
+GPU. Windows builds exist and are tested at the build/CI level. Do not infer
+runtime support from a successful build.
+
+### KI-11 — Intel GPUs are unvalidated
+
+**Severity:** medium  
+**Status:** experimental/untested
+
+The Vulkan path is vendor-neutral where features exist, but sparse-mirror
+behaviour, driver limits and performance on Intel ANV/Windows are unmeasured for
+v0.1.0.
+
+### KI-12 — PS4 (GNM) titles and VR are unsupported
+
+**Severity:** high for those titles  
+**Status:** by design
+
+PS4 titles stop at start:
+`PS4 (GNM) titles are not supported by the Kyty GPU driver`.
+PS VR2/OpenXR headsets are not supported; a VR title may skip headset setup but
+VR gameplay does not work.
+
+### KI-13 — Some engines and titles render incorrectly or stop
+
+**Severity:** varies  
+**Status:** open
+
+The project has historical reports of incorrect 3D scenes, startup stops,
+PM4-parser stops and GPU hangs on specific titles/engines. These are not
+v0.1.0 compatibility claims in either direction. Report a title with the
+evidence requested in
+[CONTRIBUTING.md](CONTRIBUTING.md#hardware-and-compatibility-reports).
+
+### KI-14 — Add-ons and save-data behaviour are approximations
+
+**Severity:** low/medium  
+**Status:** by design
+
+Add-on entitlement and save-data free-space behaviour are host-side
+approximations, not console measurements. A title that waits for an add-on may
+need an explicit entitlements file; a title may behave differently when disk
+space is low. See the runtime settings reference in the source tree.
+
+## Launcher, packaging and documentation
+
+### KI-15 — Launcher and packaging are preview artifacts
+
+**Severity:** medium for installation  
+**Status:** preview
+
+The v0.1.0 launcher workflow is documented, but the shipped archive layout,
+launcher screenshots and end-to-end install path are release-engineering
+artifacts. The launcher needs Python 3 with Tkinter (`python3-tk` or the
+distribution equivalent). If your archive's launcher differs from this
+documentation, follow the launcher's on-screen text and report the difference. A
+successful package build is not runtime validation.
+
+### KI-16 — Screenshots are placeholders
+
+**Severity:** low  
+**Status:** intentional
+
+Launcher/settings screenshots referenced in the docs are placeholders to be
+captured from the shipped build. They must not contain game artwork, title
+screens, cutscenes or other copyrighted content.
+
+### KI-17 — Some settings are documented only in the source tree
+
+**Severity:** low  
+**Status:** by design
+
+Advanced/debug variables and the full Kyty settings reference are maintained in
+the source tree (`docs/dev/`), not duplicated here. The launcher exposes the
+common ones. If a setting is not in the launcher, it is advanced/debug and may
+change without notice.
+
+### KI-18 — Older prebuilt libpkgstream copies may abort on a failed open
+
+**Severity:** low/medium, older prebuilt copies only  
+**Status:** fixed in source builds; avoid stale prebuilt copies
+
+`libpkgstream.so` is built from the vendored package-reader sources under
+`core/kyty/common/pkg/**` plus the in-tree shim. A prebuilt copy made before the
+shim's exception hardening may abort on a failed package open instead of
+returning a clean error. The current `libpkgstream` target catches the failure
+at the C ABI boundary.
+
+**Workaround:** build the current `libpkgstream` target and use that library;
+do not reuse an old prebuilt copy. Still use a valid, readable package. A
+prepared `app0/` tree or `app0.zar` remains an alternative. Full extraction is
+not required for the streaming path. See
+[BUILDING.md](BUILDING.md#package-streaming-library-libpkgstreamso).
+
+### KI-19 — Direct FPKG streaming is Linux-only in v0.1.0
+
+**Severity:** medium on Windows  
+**Status:** platform limitation
+
+The in-tree `libpkgstream` standalone target links `dl`/`pthread`, uses
+`<unistd.h>`, and has no Windows project. Direct FPKG streaming therefore does
+not run on Windows in v0.1.0. A separate Windows target would be required.
+
+**Workaround:** use a prepared `app0/` tree or `app0.zar` on Windows. Do not
+expect the Linux `libpkgstream.so` to load there.
+
+### KI-20 — `libpkgstream.so` bytes depend on the compiler
+
+**Severity:** low, reproducibility only  
+**Status:** documented limitation
+
+The documented standalone build used GCC 16.2.1. The resulting `.so` is
+reproducible only with that compiler/toolchain; CI `g++-14` or another GCC may
+produce different bytes. A hash is meaningful only together with the compiler,
+CMake and Ninja versions.
+
+**Workaround:** record `g++ --version`, CMake and Ninja versions with any hash;
+do not compare hashes across toolchains.
+
+### KI-21 — SPIRV-Tools licensing blocks publication
+
+**Severity:** blocker  
+**Status:** open, legal decision required
+
+The project is GPL-2.0-only. SPIRV-Tools is Apache-2.0 and is statically linked
+into `kyty_gpu`; the FSF treats Apache-2.0 as incompatible with GPL-2.0-only.
+v0.1.0 **must not be published** until a decision is recorded: relicense as
+GPL-2.0-or-later, isolate or replace SPIRV-Tools, or add an explicit GPL-2.0
+linking exception. Modified Apache-2.0 sources need marking and notice
+retention. This is not a claim that the release is legally cleared.
+
+### KI-22 — Four submodules lack explicit top-level licence notices
+
+**Severity:** blocker for publication  
+**Status:** open
+
+The following need their notices resolved and included before publication:
+
+| Submodule | Licence / notice location |
+|---|---|
+| `ffmpeg-core` | LGPL-2.1, notice in `copyright` |
+| `libressl-openbsd` | ISC/OpenSSL notices per file |
+| `libxml2` | MIT, notice in `Copyright` |
+| `xbyak` | BSD-3-Clause, notice in `COPYRIGHT` |
+
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Reporting
+
+Before reporting, check [TROUBLESHOOTING.md](TROUBLESHOOTING.md). Include the
+launcher's detected-hardware block, the preset, all overrides, cache state, how
+far the title got, the exit code and the relevant log. Never attach game data,
+FPKGs, executables, modules or game-derived caches.
