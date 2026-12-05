@@ -172,3 +172,10 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/fpositer.cpp
     ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceIcu/FieldPositionBackend.cpp
     ${ICU_SOURCE_DIR}/i18n/fphdlimp.cpp)
+
+# MinGW auto-export cannot handle some local symbols emitted by GCC LTO
+# when these archives are consumed by a non-IPO guest DLL. The enclosing
+# core/libs directory's IPO override does not affect these root targets.
+if(MINGW)
+    set_target_properties(icu_common icu_i18n PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
+endif()
