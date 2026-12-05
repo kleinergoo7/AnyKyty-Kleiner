@@ -34,6 +34,11 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${kytyShimSources}
 )
 add_dependencies(libSceAgcDriver agc_trace_revision)
+if(TARGET kyty_gpu)
+    # The Kyty archives are consumed as plain file paths below; make sure the
+    # external kyty_gpu project has produced them before libSceAgcDriver links.
+    add_dependencies(libSceAgcDriver kyty_gpu)
+endif()
 target_include_directories(libSceAgcDriver PRIVATE
         ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/core/kyty
