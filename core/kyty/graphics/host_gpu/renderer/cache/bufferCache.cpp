@@ -50,6 +50,23 @@ namespace {
 constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
 
+// Resident mirror pages are a cache of guest memory. The local target alone lets spilled
+// (host-visible/GTT) chunks grow without bound because it only samples the device-local heap;
+// this limit is on local + spilled blocks together. 0 disables the limit.
+uint64_t GuestMirrorLimitBytes() {
+	static const uint64_t limit = [] {
+		constexpr uint64_t fallback = 4096 * MiB;
+		const char*        value    = std::getenv("KYTY_GUEST_MIRROR_MAX_MIB");
+		if (value == nullptr || value[0] == '\0') return fallback;
+		char*      end       = nullptr;
+		const auto requested = std::strtoull(value, &end, 10);
+		if (end != value && *end == '\0' && requested <= 65536) return static_cast<uint64_t>(requested) * MiB;
+		::Log::WriteToConsoleAndLog("guest mirror: ignoring KYTY_GUEST_MIRROR_MAX_MIB (expected 0..65536 MiB)\n");
+		return fallback;
+	}();
+	return limit;
+}
+
 vk::Result SubmitReadbackQueue(vk::Queue queue, const vk::SubmitInfo& submit, vk::Fence fence, uint64_t needed,
                                std::source_location where = std::source_location::current()) {
 	if (!SubmitStats::Enabled()) {
@@ -667,6 +684,12 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		                                              guest_span, GuestMirror::Headroom);
 	}
 	::Log::WriteToConsoleAndLog(fmt::format("[kyty-mirror] {}\n", m_guest_mirror->Description()));
+	if (const auto limit = GuestMirrorLimitBytes(); limit != 0) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-mirror] resident bound limit {} MiB (local + spilled; KYTY_GUEST_MIRROR_MAX_MIB)\n", limit / MiB));
+	} else {
+		::Log::WriteToConsoleAndLog("[kyty-mirror] resident bound limit disabled by KYTY_GUEST_MIRROR_MAX_MIB=0\n");
+	}
 	if (!m_guest_mirror->Available()) {
 		EXIT("[kyty-mirror] %s; AnyKyty keeps the guest memory the GPU reads in a sparse mirror buffer and cannot run "
 		     "on this GPU\n",
@@ -4722,7 +4745,7 @@ void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::EvictOldBlocks() {
 	KYTY_FRAME_STAGE(Evict);
-	if (!m_graphics.CanReportMemoryUsage()) {
+	if (!m_graphics.CanReportMemoryUsage() && GuestMirrorLimitBytes() == 0) {
 		return;
 	}
 	GuestMirror::EvictionContext context {};
@@ -4731,7 +4754,8 @@ void BufferCache::EvictOldBlocks() {
 	    [this, &context] {
 		    const auto local = m_graphics.GetLocalMemoryUsage();
 		    context = {Frame(), local.usage, local.target};
-		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks()};
+		    return MirrorEviction::Memory {local.usage, local.target, local.taken, m_guest_mirror->HostChunks(),
+		                                   m_guest_mirror->BoundBytes(), GuestMirrorLimitBytes()};
 	    },
 	    [this, &context](uint64_t over, uint32_t older_than) -> GuestMirror::Runs& {
 		    m_guest_mirror->PickVictims(over, older_than, m_victims, &context);

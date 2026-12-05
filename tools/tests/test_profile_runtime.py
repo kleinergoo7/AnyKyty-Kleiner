@@ -78,6 +78,13 @@ class ParserTests(unittest.TestCase):
         self.assertEqual(parsed["heap1"], "local,357965824,8300728320")
         self.assertIsNone(profile_runtime.parse_kyty_mem("not a memory line"))
 
+    def test_kyty_host_view_summary(self):
+        line = ("[kyty-host-view] 0 imports of guest memory (0.0 MiB), 10699 refused; "
+                "0 unmapped imports kept")
+        parsed = profile_runtime.parse_kyty_host_view(line)
+        self.assertEqual(parsed, {"imports": 0, "imported_mib": 0.0, "refused": 10699})
+        self.assertIsNone(profile_runtime.parse_kyty_host_view("no summary"))
+
     def test_startup_events_are_limited_to_interesting_markers(self):
         event = profile_runtime.parse_kyty_startup("[kyty-startup] guest_entry monotonic_ns=1234")
         self.assertEqual(event, {"event": "guest_entry", "monotonic_ns": 1234})
@@ -142,7 +149,8 @@ class CliTests(unittest.TestCase):
             out = root_path / "profile.jsonl"
             log = root_path / "run.log"
             log.write_text("[kyty-startup] guest_entry monotonic_ns=42\n"
-                           "[kyty-mem] reason=minute seconds=60 rss=1234 pipelines=7\n")
+                           "[kyty-mem] reason=minute seconds=60 rss=1234 pipelines=7 mirror_bound=99\n"
+                           "[kyty-host-view] 0 imports of guest memory (0.0 MiB), 10699 refused; x\n")
             script = Path(__file__).resolve().parents[1] / "profile_runtime.py"
             result = subprocess.run(
                 [sys.executable, str(script), "--pid", "12345", "--out", str(out),
@@ -158,7 +166,10 @@ class CliTests(unittest.TestCase):
             self.assertEqual(first["system"]["swap_used"], (28671000 - 26000000) * 1024)
             self.assertEqual(first["phase"], "after_guest_entry")
             self.assertEqual(first["kyty_mem"]["rss"], 1234)
+            self.assertEqual(first["kyty_host_view"]["refused"], 10699)
             summary = json.loads(out.with_suffix(out.suffix + ".summary.json").read_text())
+            self.assertEqual(summary["metrics"]["kyty.mirror_bound"]["peak"], 99)
+            self.assertEqual(summary["metrics"]["host_view.refused"]["peak"], 10699)
             self.assertGreaterEqual(summary["samples"], 1)
             self.assertIn("proc.vm_rss", summary["metrics"])
             self.assertIn("peak", result.stdout)

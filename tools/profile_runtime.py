@@ -141,6 +141,8 @@ def parse_smaps_rollup(text: str) -> dict[str, int]:
 
 KYTY_MEM = re.compile(r"\[kyty-mem\]\s+(.*)")
 KYTY_STARTUP = re.compile(r"\[kyty-startup\]\s+([A-Za-z0-9_]+)(.*)")
+KYTY_HOST_VIEW = re.compile(
+    r"\[kyty-host-view\]\s+(\d+) imports of guest memory \(([0-9.]+) MiB\),\s+(\d+) refused")
 STARTUP_EVENTS = {
     "preparation_started",
     "preparation_released",
@@ -163,6 +165,20 @@ def parse_kyty_mem(line: str) -> dict[str, Any] | None:
         number = parse_kv_number(value)
         result[key] = number if number is not None else value
     return result
+
+
+def parse_kyty_host_view(line: str) -> dict[str, Any] | None:
+    match = KYTY_HOST_VIEW.search(line)
+    if not match:
+        return None
+    try:
+        return {
+            "imports": int(match.group(1)),
+            "imported_mib": float(match.group(2)),
+            "refused": int(match.group(3)),
+        }
+    except ValueError:
+        return None
 
 
 def parse_kyty_startup(line: str) -> dict[str, Any] | None:
@@ -196,6 +212,7 @@ class LogTail:
     seed_bytes: int = 512 * 1024
     offsets: dict[Path, int] = field(default_factory=dict)
     latest_mem: dict[str, Any] | None = None
+    latest_host_view: dict[str, Any] | None = None
     events: list[dict[str, Any]] = field(default_factory=list)
     guest_entry_seen: bool = False
 
@@ -234,6 +251,9 @@ class LogTail:
         mem = parse_kyty_mem(line)
         if mem is not None:
             self.latest_mem = mem
+        host_view = parse_kyty_host_view(line)
+        if host_view is not None:
+            self.latest_host_view = host_view
         event = parse_kyty_startup(line)
         if event is not None:
             event["wall_time"] = time.time()
@@ -459,6 +479,7 @@ def sample_once(pid: int, tail: LogTail, elapsed: float, proc_root: str, sys_roo
         "gpu": gpu,
         "cpu_temps": cpu,
         "kyty_mem": tail.latest_mem,
+        "kyty_host_view": tail.latest_host_view,
         "kyty_events": new_events,
     }
 
@@ -481,6 +502,8 @@ def _flatten(sample: dict[str, Any]) -> dict[str, float]:
     gpu = sample.get("gpu", {})
     take("gpu", gpu, ("vram_used", "gtt_used", "temp_max"))
     take("cpu", {"temp_max": sample.get("cpu_temps", {}).get("max")}, ("temp_max",))
+    host_view = sample.get("kyty_host_view") or {}
+    take("host_view", host_view, ("imports", "imported_mib", "refused"))
     mem = sample.get("kyty_mem") or {}
     take("kyty", mem,
          ("seconds", "rss", "private", "malloc", "malloc_free", "pipeline_ram", "pipelines",
@@ -576,8 +599,10 @@ def human(value: float | None, key: str) -> str:
         return f"{value:.1f}s"
     if key.endswith(".temp_max") or "temp" in key:
         return f"{value:.1f}C"
+    if key.endswith("_mib"):
+        return f"{value:.1f}MiB"
     if key in {"proc.threads", "kyty.pipelines", "kyty.pipeline_caches", "kyty.descriptor_pools",
-               "kyty.command_pools", "kyty.shader_modules"}:
+               "kyty.command_pools", "kyty.shader_modules", "host_view.imports", "host_view.refused"}:
         return f"{value:.0f}"
     if "mem_total" in key and value > 100 * MIB:
         return f"{value / MIB:.1f}MiB"
@@ -592,8 +617,9 @@ def print_summary(summary: dict[str, Any]) -> None:
         "system.mem_available", "system.swap_used",
         "gpu.vram_used", "gpu.gtt_used", "gpu.temp_max", "cpu.temp_max",
         "kyty.rss", "kyty.private", "kyty.malloc", "kyty.malloc_free", "kyty.pipeline_ram",
-        "kyty.local_usage", "kyty.local_budget", "kyty.board_usage", "kyty.pipelines",
-        "kyty.shader_modules",
+        "kyty.mirror_bound", "kyty.imported_host", "host_view.imports", "host_view.imported_mib",
+        "host_view.refused", "kyty.local_usage", "kyty.local_budget", "kyty.board_usage",
+        "kyty.pipelines", "kyty.shader_modules",
     ]
     keys = [key for key in preferred if key in metrics]
     keys += [key for key in sorted(metrics) if key not in keys]

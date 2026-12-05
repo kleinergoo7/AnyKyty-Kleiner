@@ -4210,29 +4210,23 @@ bool PipelineCache::QueueCompile(const ProgramKey& key, const ShaderParams& para
 	const auto       admission = m_in_flight.Queue(key, cancel);
 	if (admission == CompileTracker<ProgramKey, ProgramKeyHash>::Admission::Full) return false;
 	if (admission == CompileTracker<ProgramKey, ProgramKeyHash>::Admission::Duplicate) return true;
-	std::unique_ptr<CompileJob> job;
-	try {
-		job                  = std::make_unique<CompileJob>();
-		job->admission_stop  = std::move(cancel);
-		job->key             = key;
-		job->params          = params;
-		job->push_data_cursor = push_data_cursor;
-		job->guest_traversal = guest_traversal;
-		job->speculative     = speculative;
-		job->lane_pairs      = lane_pairs;
-		if (specialization != nullptr) {
-			job->specialization = *specialization;
-		}
-		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-			job->vertex = std::make_unique<ShaderVertexInputInfo>(input_info);
-		} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
-			job->pixel = std::make_unique<ShaderPixelInputInfo>(input_info);
-		} else {
-			job->compute = std::make_unique<ShaderComputeInputInfo>(input_info);
-		}
-	} catch (...) {
-		m_in_flight.CancelQueued(key);
-		throw;
+	auto job              = std::make_unique<CompileJob>();
+	job->admission_stop   = std::move(cancel);
+	job->key              = key;
+	job->params           = params;
+	job->push_data_cursor = push_data_cursor;
+	job->guest_traversal  = guest_traversal;
+	job->speculative      = speculative;
+	job->lane_pairs       = lane_pairs;
+	if (specialization != nullptr) {
+		job->specialization = *specialization;
+	}
+	if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
+		job->vertex = std::make_unique<ShaderVertexInputInfo>(input_info);
+	} else if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+		job->pixel = std::make_unique<ShaderPixelInputInfo>(input_info);
+	} else {
+		job->compute = std::make_unique<ShaderComputeInputInfo>(input_info);
 	}
 	{
 		std::lock_guard lock(m_job_mutex);
@@ -4436,7 +4430,8 @@ void PipelineCache::CompileWorker(const std::stop_token& stop) {
 		// admission controller for memory or a CPU slot in that case.
 		if (job->admission_stop.stop_requested()) continue;
 		const std::stop_callback stopping(stop, [&] { job->admission_stop.request_stop(); });
-		const auto ticket = AdmitWorker(job->admission_stop.get_token(), job->params.code.size(), false);
+		const auto ticket = AdmitWorker(job->admission_stop.get_token(), job->params.code.size(), false, false,
+		                                job->speculative, false);
 		if (!ticket) {
 			if (stop.stop_requested() || !job->admission_stop.stop_requested()) return;
 			continue;
@@ -5032,7 +5027,7 @@ void PipelineCache::AsyncPipelineWorker(const std::stop_token& stop) {
 		}
 #endif
 		if (!cache_hit) {
-			const auto ticket = AdmitWorker(stop, words, true, job.awaited);
+			const auto ticket = AdmitWorker(stop, words, true, job.awaited, false, !job.awaited);
 			if (!ticket) return;
 			if (job.compute) {
 #if defined(ANYPS5_KYTY)

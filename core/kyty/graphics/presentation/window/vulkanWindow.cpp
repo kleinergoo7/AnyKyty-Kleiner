@@ -524,12 +524,16 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		    host_properties.get<vk::PhysicalDeviceExternalMemoryHostPropertiesEXT>().minImportedHostPointerAlignment;
 	}
 #ifdef __linux__
-	if (const char* value = std::getenv("KYTY_HOST_IMPORT_DMA_BUF"); value != nullptr && std::string_view(value) == "1" &&
-	    HasExtension(available_extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+	// DMA-BUF is the zero-copy path for the guest memfd. Enable it whenever the device and
+	// loader expose it; =0 keeps it off and =1 no longer has to be remembered by the caller.
+	const char* dma_buf_setting = std::getenv("KYTY_HOST_IMPORT_DMA_BUF");
+	const bool  dma_buf_disabled = dma_buf_setting != nullptr && std::string_view(dma_buf_setting) == "0";
+	if (!dma_buf_disabled && HasExtension(available_extensions, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
 	    HasExtension(available_extensions, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME)) {
 		add(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
 		graphics.external_memory_dma_buf_enabled = add(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
 	}
+	LOGF("Vulkan DMA-BUF imports: %s\n", graphics.external_memory_dma_buf_enabled ? "true" : "false");
 #endif
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR reconvergence {};

@@ -8,6 +8,7 @@
 using Kyty::DirectMemoryConfig::ApplyDirectMemoryCap;
 using Kyty::DirectMemoryConfig::DecideDirectMemoryCap;
 using Kyty::DirectMemoryConfig::MinimumDirectMemoryMib;
+using Kyty::DirectMemoryConfig::SafeDirectMemoryMib;
 
 namespace {
 
@@ -36,6 +37,14 @@ void CheckUnsetAndInvalid() {
 	Require(maximum.configured && maximum.accepted && maximum.mib == MaxMib);
 	const auto smallerRange = DecideDirectMemoryCap("1025", 1024);
 	Require(smallerRange.configured && !smallerRange.accepted);
+
+	// 11264 MiB asserted early in the guest, so it stays behind the unsafe switch.
+	Require(!DecideDirectMemoryCap("11264", MaxMib, SafeDirectMemoryMib).accepted);
+	Require(!DecideDirectMemoryCap("12437", MaxMib, SafeDirectMemoryMib).accepted);
+	const auto atFloor = DecideDirectMemoryCap("12438", MaxMib, SafeDirectMemoryMib);
+	Require(atFloor.configured && atFloor.accepted && atFloor.mib == SafeDirectMemoryMib);
+	const auto forced = DecideDirectMemoryCap("11264", MaxMib, MinimumDirectMemoryMib);
+	Require(forced.configured && forced.accepted && forced.mib == 11264);
 }
 
 void CheckAppliedCap() {

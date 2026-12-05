@@ -157,8 +157,10 @@ extern "C" int RunKytySpeculativeCompileTest(int argc, char** argv) {
 	const auto reserved = Specialize(ReservedX);
 	Check(!valid.buffers.empty(), "the program has buffers");
 	if (argc > 1 && std::strcmp(argv[1], "required") == 0) {
+		auto invalid = valid;
+		invalid.buffers.clear();
 		std::vector<uint32_t> spirv;
-		static_cast<void>(Common::Fallback::Run("test draw skipped", Site, Hash, 0, [&] { spirv = Compile(reserved); }));
+		static_cast<void>(Common::Fallback::Run("test draw skipped", Site, Hash, 0, [&] { spirv = Compile(invalid); }));
 		std::fprintf(stderr, "kyty_shim_speculative_compile: a required compile did not stop\n");
 		return 1;
 	}
@@ -166,24 +168,24 @@ extern "C" int RunKytySpeculativeCompileTest(int argc, char** argv) {
 	Check(Common::Fallback::Containable(), "this platform does not catch a stop");
 
 	Check(IR::SpecializedBuffersValid(valid, true), "a valid V# is refused");
-	Check(!IR::SpecializedBuffersValid(reserved, true), "a reserved dst_sel is not detected");
+	Check(IR::SpecializedBuffersValid(reserved, true), "a reserved buffer dst_sel is accepted");
 	auto add_tid = valid;
 	add_tid.buffers[0].packed_stride |= 1u << 20u;
 	Check(IR::SpecializedBuffersValid(add_tid, true), "ADD_TID is refused in a compute program");
 	Check(!IR::SpecializedBuffersValid(add_tid, false), "ADD_TID is not detected outside a compute program");
 	{
 		std::vector<uint32_t> spirv;
-		Check(!Common::Fallback::Run("test compile ahead dropped", Site, Hash, 0, true,
-		                             [&] { spirv = Compile(reserved); }),
-		      "the recompiler does not stop on the reserved dst_sel the detector refuses");
+		Check(Common::Fallback::Run("test compile ahead reserved", Site, Hash, 0, true,
+		                            [&] { spirv = Compile(reserved); }) &&
+		          !spirv.empty(),
+		      "the recompiler decodes a reserved buffer dst_sel as zero instead of stopping");
 	}
 
 	Program    program;
-	const auto refused = RunPasses(program, reserved);
-	Check(refused.attempts == 0, "a variant with a reserved dst_sel was compiled");
-	Check(refused.refused == 1 && refused.kept == Passes - 1,
-	      "a refused variant is not refused once then kept: refused " + std::to_string(refused.refused) + ", kept " +
-	          std::to_string(refused.kept));
+	const auto accepted = RunPasses(program, reserved);
+	Check(accepted.attempts == Passes && accepted.contained == 0 && accepted.refused == 0,
+	      "a variant with a reserved buffer dst_sel is compiled, not refused: attempts " +
+	          std::to_string(accepted.attempts) + ", refused " + std::to_string(accepted.refused));
 
 	const IR::ResourceSpecialization truncated;
 	Check(IR::SpecializedBuffersValid(truncated, true), "the truncated variant is refused before compiling");

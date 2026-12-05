@@ -57,9 +57,13 @@ public:
 	static constexpr uint32_t PromotedDriverJobs = 1;
 	static constexpr uint64_t PlayingDriverWords = 1'000'000;
 	static constexpr auto     DriverStarveWait   = std::chrono::seconds(10);
+	// A demanded pipeline may not wait for the title's normal reserve: it gets
+	// a small separate reserve so a draw or dispatch can always make progress.
+	static constexpr uint64_t DemandReserve      = 256 * MiB;
+	static constexpr uint32_t DemandOverflowJobs = 2;
 
 	enum class Refusal { None, Limit, Cpu, Memory, Closed, Driver };
-	enum class Class { Background, Foreground, AwaitedForeground, Promoted };
+	enum class Class { Background, Foreground, AwaitedForeground, Promoted, Demand };
 
 	using ThreadBytes = std::optional<uint64_t> (*)(int thread);
 
@@ -162,6 +166,16 @@ public:
 	                                                    std::thread::id caller, Clock::time_point waiting_since,
 	                                                    int thread = CurrentThread()) {
 		return AdmitAs(now, words, driver, caller, waiting_since, thread, Class::Promoted);
+	}
+
+	// A demanded draw/dispatch ignores the normal reserve but still needs the
+	// estimated bytes to fit in what is actually available. It may take a
+	// couple of slots beyond the configured limit so speculative work that is
+	// already running cannot deadlock it. This is the forward-progress path.
+	[[nodiscard]] std::optional<uint64_t> AdmitDemand(Clock::time_point now, size_t words, bool driver,
+	                                                  std::thread::id caller, Clock::time_point waiting_since,
+	                                                  int thread = CurrentThread()) {
+		return AdmitAs(now, words, driver, caller, waiting_since, thread, Class::Demand);
 	}
 
 	void NoteForegroundWaiting(bool waiting) { Count(m_foreground_waiting, waiting); }
@@ -379,15 +393,16 @@ private:
 	[[nodiscard]] std::optional<uint64_t> AdmitAs(Clock::time_point now, size_t words, bool driver, std::thread::id caller,
 	                                              Clock::time_point waiting_since, int thread, Class cls) {
 		const bool awaited = cls == Class::AwaitedForeground;
-		const bool runtime = awaited || cls == Class::Foreground;
+		const bool runtime = awaited || cls == Class::Foreground || cls == Class::Demand;
 		if (!m_closed && runtime && driver && m_playing && m_promoted_waiting != 0) {
 			if (m_reservation && m_reservation->caller == caller) m_reservation.reset();
 			m_refusal = Refusal::Driver;
 			return std::nullopt;
 		}
 		const bool foreground = cls != Class::Background;
+		const bool demand     = cls == Class::Demand;
 		const auto estimate   = Estimate(words, driver);
-		m_refusal             = Decide(now, estimate, caller, waiting_since, foreground, awaited);
+		m_refusal             = Decide(now, estimate, caller, waiting_since, foreground, awaited, demand);
 		if (m_refusal == Refusal::None && !runtime && driver && m_playing) {
 			m_refusal = DecideDriver(now, words, caller, waiting_since, cls);
 		}
@@ -408,8 +423,28 @@ private:
 	}
 
 	Refusal Decide(Clock::time_point now, uint64_t estimate, std::thread::id caller, Clock::time_point waiting_since,
-	               bool foreground, bool awaited) {
+	               bool foreground, bool awaited, bool demand = false) {
 		if (m_closed) return Refusal::Closed;
+		if (demand) {
+			// A demanded pipeline has its own small reserve. It may exceed the
+			// configured worker/slot limit by DemandOverflowJobs, but only while
+			// the estimated footprint fits in what the host actually has.
+			const auto ceiling = m_limit + DemandOverflowJobs;
+			if (m_jobs.size() >= ceiling) return Refusal::Limit;
+			if (!m_sampled) return Refusal::None;
+			if (m_sample.available != 0) {
+				// The demand reserve is deliberately small, but the job still has
+				// to fit in what is actually available, together with the work
+				// already admitted. If it does not, the caller reclaims cold files
+				// and retries before the title can deadlock.
+				const auto committed = std::min<uint64_t>(Committed(), m_sample.available);
+				const auto free      = m_sample.available - committed;
+				if (estimate > free) return Refusal::Memory;
+				const auto headroom = std::min<uint64_t>(DemandReserve, std::max<uint64_t>(estimate / 8, MiB));
+				if (m_jobs.empty() && free - estimate < headroom) return Refusal::Memory;
+			}
+			return Refusal::None;
+		}
 		const auto running = foreground ? m_foreground_jobs : static_cast<uint32_t>(m_jobs.size());
 		if (!foreground && m_foreground_waiting != 0) return Refusal::Limit;
 		if (m_reservation && m_reservation->caller == caller) m_reservation->seen = now;

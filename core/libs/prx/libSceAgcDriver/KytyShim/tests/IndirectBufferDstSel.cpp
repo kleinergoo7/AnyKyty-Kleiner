@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -16,6 +17,7 @@ namespace {
 
 using namespace Libs::Graphics;
 namespace Recompiler = Libs::Graphics::ShaderRecompiler;
+namespace Format     = Recompiler::Format;
 namespace IR         = Recompiler::IR;
 
 constexpr std::array<uint32_t, 25> RowLoopWords {
@@ -138,6 +140,56 @@ Outcome Run(const std::vector<Sharp>& rows, bool runtime_buffers) {
 	return outcome;
 }
 
+void FormatResolvers() {
+	using Format::FormattedSourceKind;
+	const auto info = Format::GetFormatInfo(Prospero::BufferFormat::k8_8_8_8UNorm);
+	Check(info.type != Format::ComponentType::Unknown && info.component_count == 4u,
+	      "format resolvers: the fixture format is decodable");
+
+	Check(Format::ResolveBufferFormattedSource(info, 0u).kind == FormattedSourceKind::Zero,
+	      "format resolvers: buffer selector 0 reads zero");
+	Check(Format::ResolveBufferFormattedSource(info, 1u).kind == FormattedSourceKind::One,
+	      "format resolvers: buffer selector 1 reads one");
+	for (const uint32_t selector: {2u, 3u}) {
+		const auto buffer = Format::ResolveBufferFormattedSource(info, selector);
+		Check(buffer.kind == FormattedSourceKind::Zero,
+		      "format resolvers: reserved buffer selector " + std::to_string(selector) + " reads zero");
+		Check(Format::ResolveFormattedSource(info, selector).kind == FormattedSourceKind::Invalid,
+		      "format resolvers: the strict resolver still rejects reserved selector " +
+		          std::to_string(selector));
+	}
+	const auto x = Format::ResolveBufferFormattedSource(info, 4u);
+	const auto w = Format::ResolveBufferFormattedSource(info, 7u);
+	Check(x.kind == FormattedSourceKind::Memory && x.component == 0u,
+	      "format resolvers: buffer selector 4 reads X");
+	Check(w.kind == FormattedSourceKind::Memory && w.component == 3u,
+	      "format resolvers: buffer selector 7 reads W");
+
+	IR::ResourceSpecialization::Buffer buffer;
+	buffer.descriptor_format  = Prospero::BufferFormat::k8_8_8_8UNorm;
+	buffer.descriptor_swizzle = Select(4, 5, 2, 7);
+	buffer.zero_stride_oob    = false;
+	const auto reserved_bits = IR::EmptyBufferReadBits(buffer, 2u);
+	Check(reserved_bits && *reserved_bits == 0u,
+	      "format resolvers: a reserved buffer channel produces a zero constant");
+
+	IR::ResourceSpecialization specialization;
+	specialization.buffers.push_back(buffer);
+	Check(IR::SpecializedBuffersValid(specialization, true),
+	      "format resolvers: a compute variant with reserved buffer selectors is accepted");
+	Check(IR::SpecializedBuffersValid(specialization, false),
+	      "format resolvers: a graphics variant with reserved buffer selectors is accepted");
+
+	Check(!IsValidImageSwizzle(Select(4, 5, 2, 7)),
+	      "image swizzles: reserved selectors 2/3 are still rejected");
+	Check(!IsValidImageSwizzle(Select(4, 5, 6, 3)),
+	      "image swizzles: reserved selector W=3 is still rejected");
+	Check(!IsValidImageSwizzle(Select(4, 5, 6, 8)),
+	      "image swizzles: out-of-range selectors are still rejected");
+	Check(IsValidImageSwizzle(Select(4, 5, 6, 7)),
+	      "image swizzles: the identity swizzle remains valid");
+}
+
 void BoundRows() {
 	const auto valid = Run({Vertices(VertexAddress, SwizzleXyzw), Vertices(VertexAddress + 0x400u, SwizzleXyzw)}, false);
 	Check(valid.table_plan, "valid rows: the indexed vertex descriptor is chosen in a table of 120-byte rows");
@@ -148,14 +200,16 @@ void BoundRows() {
 	      "reserved select on a component the shader does not read: the bound plan is still compiled");
 
 	const auto read = Run({Vertices(VertexAddress, SwizzleXyzw), Vertices(VertexAddress, Select(4, 5, 3, 7))}, false);
-	Check(!read.materialized, "reserved select on a read component: the candidate is refused before emit");
-	Check(read.indirect_failure, "reserved select on a read component: the failure is on an indirect buffer");
+	Check(read.materialized && read.compiled,
+	      "reserved select on a read component: the buffer channel reads zero and the candidate compiles");
+	Check(!read.indirect_failure, "reserved select on a read component: the indirect buffer no longer fails");
 
 	auto empty = Vertices(0u, Select(4, 2, 6, 7));
 	empty[2]   = 0u;
 	const auto cleared = Run({Vertices(VertexAddress, SwizzleXyzw), empty}, false);
-	Check(!cleared.materialized && cleared.indirect_failure,
-	      "empty row with a reserved select: the candidate is refused before emit");
+	Check(cleared.materialized && cleared.compiled,
+	      "empty row with a reserved select: the buffer channel reads zero and the candidate compiles");
+	Check(!cleared.indirect_failure, "empty row with a reserved select: the indirect buffer no longer fails");
 }
 
 void RuntimeRows() {
@@ -223,6 +277,7 @@ void SelfSizedStores() {
 int main() {
 	Common::SoftExitScope soft;
 	IR::ConfigureRecompiler();
+	FormatResolvers();
 	BoundRows();
 	RuntimeRows();
 	SelfSizedStores();

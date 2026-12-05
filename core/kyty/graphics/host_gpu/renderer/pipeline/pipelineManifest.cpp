@@ -429,6 +429,11 @@ struct PipelineCache::ManifestState {
 	ManifestPromotion<GraphicsPipelineKey, GraphicsPipelineKeyHash> graphics_promotion;
 	ManifestPromotion<uint64_t>                                      compute_promotion;
 	uint32_t                                                         driver_waiting = 0;
+	// One token per draw/dispatch that actually waited for a manifest job.
+	// A manifest worker that is about to translate or compile a module may use
+	// one token to bypass the normal reserve, so the demand cannot deadlock
+	// behind speculative background work.
+	uint32_t                                                         demand_tokens = 0;
 
 	struct DeferredCompile {
 		std::function<void(const std::stop_token&)> run;
@@ -591,7 +596,7 @@ struct PipelineCache::ManifestState {
 		            finished.driver, finished.light, built - modules, created - previous);
 	}
 
-	enum class Source { Manifest, Runtime, AwaitedRuntime, Optimization };
+	enum class Source { Manifest, Runtime, AwaitedRuntime, Speculative, Optimization };
 
 	CompilationTicket Admit(const std::stop_token& stop, size_t words, bool driver, Source source = Source::Manifest,
 	                        const std::function<bool()>& wanted = {}, bool* deferred = nullptr) {
@@ -601,6 +606,7 @@ struct PipelineCache::ManifestState {
 		const bool awaited    = source == Source::AwaitedRuntime;
 		const bool foreground = awaited || source == Source::Runtime;
 		bool       urgent     = false;
+		bool       token_demand = false;
 		bool       parked     = false;
 		if (foreground) admission.NoteForegroundWaiting(true);
 		const auto unpark = [&] {
@@ -616,14 +622,21 @@ struct PipelineCache::ManifestState {
 			++admission_epoch;
 			admission_changed.notify_all();
 		};
-		while (!stop.stop_requested() && (source != Source::Manifest || !admission_closed)) {
+		const bool manifest_work = source == Source::Manifest || source == Source::Speculative;
+		while (!stop.stop_requested() && (!manifest_work || !admission_closed)) {
 			if (!urgent && wanted && wanted()) {
 				urgent = true;
 				admission.NotePromotedWaiting(true);
 				admission.Withdraw(caller);
 				unpark();
 			}
-			if (deferred != nullptr && !urgent && (admission.Playing() || (driver && HasPendingLookups()))) {
+			bool demand = awaited || urgent;
+			if (!demand && source == Source::Manifest &&
+			    (demand_tokens != 0 || admission.ForegroundWaiting() != 0)) {
+				demand       = true;
+				token_demand = demand_tokens != 0;
+			}
+			if (deferred != nullptr && !demand && (admission.Playing() || (driver && HasPendingLookups()))) {
 				*deferred = true;
 				leave();
 				return {};
@@ -631,11 +644,11 @@ struct PipelineCache::ManifestState {
 			const auto now = std::chrono::steady_clock::now();
 			SampleAdmission(now);
 			const auto ticket = source == Source::Optimization ? admission.AdmitOptimization(now, words)
-			                    : awaited    ? admission.AdmitAwaitedForeground(now, words, caller, since)
-			                    : foreground ? admission.AdmitForeground(now, words, driver, caller, since)
-			                    : urgent     ? admission.AdmitPromoted(now, words, driver, caller, since)
-			                                 : admission.Admit(now, words, driver, caller, since);
+			                    : demand      ? admission.AdmitDemand(now, words, driver, caller, since)
+			                    : foreground  ? admission.AdmitForeground(now, words, driver, caller, since)
+			                                  : admission.Admit(now, words, driver, caller, since);
 			if (ticket) {
+				if (token_demand && demand_tokens != 0) --demand_tokens;
 				leave();
 				if (urgent) {
 					++promoted_jobs;
@@ -939,9 +952,12 @@ void PipelineCache::CompilationTicket::Reset() {
 }
 
 PipelineCache::CompilationTicket PipelineCache::AdmitWorker(const std::stop_token& stop, size_t words, bool driver,
-                                                           bool awaited) {
-	return m_manifest->Admit(stop, words, driver, awaited ? ManifestState::Source::AwaitedRuntime
-	                                                      : ManifestState::Source::Runtime);
+                                                           bool awaited, bool speculative, bool background) {
+	const auto source = awaited     ? ManifestState::Source::AwaitedRuntime
+	                    : speculative ? ManifestState::Source::Speculative
+	                    : background  ? ManifestState::Source::Manifest
+	                                  : ManifestState::Source::Runtime;
+	return m_manifest->Admit(stop, words, driver, source);
 }
 
 PipelineCache::CompilationTicket PipelineCache::AdmitOptimization(const std::stop_token& stop, size_t words) {
@@ -1342,6 +1358,7 @@ bool PipelineCache::WantManifestGraphics(const GraphicsPipelineKey& key) {
 	std::scoped_lock lock(state.mutex);
 	const auto       want = state.graphics_promotion.Ask(key);
 	if (want == ManifestWant::Promoted) {
+		if (state.demand_tokens < 8) ++state.demand_tokens;
 		++state.admission_epoch;
 		state.admission_changed.notify_all();
 		state.available.notify_all();
@@ -1355,6 +1372,7 @@ bool PipelineCache::WantManifestCompute(uint64_t module_id) {
 	std::scoped_lock lock(state.mutex);
 	const auto       want = state.compute_promotion.Ask(module_id);
 	if (want == ManifestWant::Promoted) {
+		if (state.demand_tokens < 8) ++state.demand_tokens;
 		++state.admission_epoch;
 		state.admission_changed.notify_all();
 		state.available.notify_all();
@@ -4363,7 +4381,9 @@ void PipelineCache::ManifestWorker(const std::stop_token& stop, bool allow_large
 				    restore_job  = m_restore_jobs.end();
 				    compile_job  = state.NextWantedCompile();
 				    if (compile_job) return true;
-				    if (prefer_translation || (state.admission.Playing() && state.driver_waiting != 0)) {
+				    if (prefer_translation ||
+				        (state.admission.Playing() &&
+				         (state.driver_waiting != 0 || state.admission.ForegroundWaiting() != 0))) {
 					    module_job = NextManifestModule(state.module_jobs, state.module_rank, state.module_words, large(),
 					                                    prefer_large);
 					    translate  = module_job != state.module_jobs.end();
