@@ -97,10 +97,11 @@ cleanup, not rendering or performance improvements.
   title reaches real rendering on the reference machine, but world load can
   exhaust host RAM because imports pin guest pages. The unvalidated
   import-residency work is not part of v0.1.0.
-- Local GPU/runtime testing for this preparation session is suspended after
-  machine-check exceptions. This is a safety restriction on the preparation
-  machine, not a permanent project limitation. No GPU validation is claimed for
-  configurations that were not run.
+- GPU/runtime testing was resumed on the reference machine. Several runs
+  reached real rendering with no new machine-check event. High-memory-budget
+  runs still exposed an open 512x512 D16 image-allocation failure and host-RAM
+  exhaustion during world load. No GPU validation is claimed for configurations
+  that were not run.
 - No stable-compatibility list. "Reached rendering" is not "playable".
 - Sparse binding and a sufficiently large sparse guest mirror are required; a
   device without them is refused.

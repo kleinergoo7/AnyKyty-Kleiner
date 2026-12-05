@@ -13,13 +13,14 @@ from .hardware import HardwareInfo
 
 PRESET_NAMES = ("Potato", "Low", "Medium", "High", "Custom")
 
-# Relative shares of the usable graphics-memory budget.  These are policy
-# values, not measurements of a particular card.
+# Relative shares of the usable graphics-memory budget for the lower presets.
+# High and Custom use the runtime's automatic limit (0), so the launcher does
+# not impose a second, tighter cap on a fast card.  These are policy values,
+# not measurements of a particular card.
 _BUDGET_SHARE = {
     "Potato": 0.22,
     "Low": 0.34,
     "Medium": 0.48,
-    "High": 0.60,
 }
 _SCALE = {
     "Potato": 0.50,
@@ -38,7 +39,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "async_pipelines": 1,
     "shader_cache": True,
     "compile_workers": 4,
-    "memory_budget_mb": 4096,
+    "memory_budget_mb": 0,
     "pipeline_libraries": False,
     "table_descriptor_writes": True,
     "native_rt": "auto",
@@ -171,7 +172,7 @@ def derive_presets(hw: HardwareInfo | None,
             "upscale": _default_upscale(preset, (width, height), (out_w, out_h)),
             "async_pipelines": {"Potato": 0, "Low": 1, "Medium": 1, "High": 2}[preset],
             "compile_workers": _workers(hw, preset),
-            "memory_budget_mb": _budget_mb(hw, _BUDGET_SHARE[preset]),
+            "memory_budget_mb": 0 if preset == "High" else _budget_mb(hw, _BUDGET_SHARE[preset]),
             "pipeline_libraries": bool(has_pipeline_libraries and not radv and preset in ("Medium", "High")),
             "table_descriptor_writes": radv,
             "native_rt": "auto" if (has_ray_query and has_accel and preset in ("Medium", "High")) else "0",
@@ -222,7 +223,9 @@ def settings_env(settings: dict[str, Any]) -> dict[str, str]:
     env["KYTY_ASYNC_PIPELINES"] = str(int(settings.get("async_pipelines", 1)))
     env["KYTY_SHADER_CACHE"] = "1" if settings.get("shader_cache", True) else "0"
     env["KYTY_COMPILE_WORKERS"] = str(int(settings.get("compile_workers", 4)))
-    env["KYTY_MEMORY_BUDGET_MB"] = str(int(settings.get("memory_budget_mb", 4096)))
+    budget = int(settings.get("memory_budget_mb", 0))
+    if budget > 0:
+        env["KYTY_MEMORY_BUDGET_MB"] = str(budget)
     env["KYTY_PIPELINE_LIBRARIES"] = "1" if settings.get("pipeline_libraries", False) else "0"
     env["KYTY_TABLE_DESCRIPTOR_WRITES"] = "1" if settings.get("table_descriptor_writes", True) else "0"
     native_rt = str(settings.get("native_rt", "auto"))
@@ -241,5 +244,5 @@ def preset_summary(settings: dict[str, Any]) -> str:
         f"{settings.get('output_width')}x{settings.get('output_height')}, "
         f"scale {float(settings.get('resolution_scale', 1.0)):.2f}, "
         f"async {settings.get('async_pipelines')}, "
-        f"budget {settings.get('memory_budget_mb')} MiB"
+        f"budget {settings.get('memory_budget_mb') or 'automatic'} MiB"
     )

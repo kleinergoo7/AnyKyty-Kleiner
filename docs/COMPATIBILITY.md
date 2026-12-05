@@ -20,12 +20,14 @@ target profile.
 | **Experimental** | The code path exists and is expected to be usable, but evidence is partial, from an earlier revision, or only from contributor reports. Behaviour may differ or fail. |
 | **Untested** | No direct evidence for this release. It may work; do not assume it does. |
 
-Evidence is deliberately conservative. Local GPU/runtime testing for this
-preparation session is suspended after machine-check exceptions (bank 5 and an
-uncorrected bank 12). That is a **hardware-safety restriction on the preparation
-machine and this session**, not a permanent limitation of AnyKyty and not
-evidence about any other machine. No GPU validation is claimed for a
-configuration that was not run.
+Evidence is deliberately conservative. After earlier machine-check events,
+GPU/runtime testing was resumed on the reference machine and v0.1.0 reached real
+rendering in several runs. No new machine-check event occurred in those runs.
+The runs also exposed an unresolved 512x512 D16 image-allocation failure under
+high device-memory budgets and host-RAM exhaustion during world load; both are
+recorded in [KNOWN_ISSUES.md](KNOWN_ISSUES.md). No sustained player-controlled
+gameplay is demonstrated. No GPU validation is claimed for a configuration that
+was not run.
 
 ## GPU requirements
 
@@ -78,7 +80,7 @@ rendering observation.
 
 | Configuration | Tier | Evidence basis | Notes |
 |---|---|---|---|
-| **AMD RADV, Linux — reference RX 580 (Polaris, GCN)** | **Tested reference (not a support guarantee)** | Local v0.1.0 source reached real rendering with the test title. No sustained gameplay. Local GPU testing is suspended. | Fragment-shader barycentric is unavailable; the detected fallback warns. Host-import and memory paths are selected from the device/driver. This is the reference, not a public default profile. |
+| **AMD RADV, Linux — reference RX 580 (Polaris, GCN)** | **Tested reference (not a support guarantee)** | Local v0.1.0 source reached real rendering repeatedly (about 1,900-2,300 presented frames per 3-4 minute run). No sustained gameplay. One run hit a RADV ring timeout; high-budget runs hit an unresolved 512x512 D16 allocation failure. | Fragment-shader barycentric is unavailable; the detected fallback warns. Host-import and memory paths are selected from the device/driver. This is the reference, not a public default profile. |
 | AMD RADV, Linux — RDNA 2/3/4 (e.g. RX 6000/7000/9000) | Experimental | Contributor report on an earlier revision: an RX 9070 XT reached a first cutscene at about 29.6 FPS. Not revalidated on v0.1.0. | The code selects features from the detected device. No v0.1.0 gameplay evidence. |
 | AMDVLK, Linux | Untested | No v0.1.0 report. | The Vulkan path is vendor-neutral where features exist; AMDVLK-specific behaviour is unmeasured. |
 | **NVIDIA proprietary, Linux** | Experimental | Strong prior evidence on an earlier AnyKyty line (RTX 4080 SUPER benchmark), not revalidated on v0.1.0. | Sparse mirror and native ray tracing are exercised by the code path. No v0.1.0 local run. |

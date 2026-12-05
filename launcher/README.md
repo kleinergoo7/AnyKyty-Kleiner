@@ -216,14 +216,15 @@ launcher does not hardcode a particular card, CPU, or local test-machine value.
 | Potato | 0.50 | 0 | smallest share | conservative fallback |
 | Low | 0.67 | 1 | low share | FSR output scaling |
 | Medium | 0.83 | 1 | medium share | default for many 4–8 GiB cards |
-| High | 1.00 | 2 | largest share | higher-quality path |
-| Custom | user | user | user | no automatic changes |
+| High | 1.00 | 2 | automatic | no launcher-imposed cap |
+| Custom | user | user | 0 = automatic | no automatic changes |
 
 The exact output sizes come from the display and the scale, rounded to even
-pixels. The memory budget is computed from VRAM (or shared memory for
-integrated GPUs), system RAM, and the preset share, with a reserve for the
-desktop and driver allocations. The formula is in
-`anykyty_launcher/presets.py`.
+pixels. Potato, Low and Medium compute a budget from VRAM (or shared memory for
+integrated GPUs), system RAM and the preset share, with a reserve for the
+desktop and driver allocations. High and Custom leave the budget unset (0), so
+the runtime uses its own device-derived limit instead of a second, tighter
+launcher cap. The formula is in `anykyty_launcher/presets.py`.
 
 The Polaris workaround is enabled only when the selected device is detected as
 Polaris-class and the driver is RADV; it is never a global default. Every

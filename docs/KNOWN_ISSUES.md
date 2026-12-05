@@ -5,11 +5,12 @@ commit `0131a76014adbae567d84d4c92162fa04c993253`. "Open" means not fixed in
 this release. "Fixed" means the fix is in this base, though old caches or builds
 may still show the old behaviour.
 
-Local GPU/runtime testing for this preparation session is suspended after
-machine-check exceptions (bank 5 and an uncorrected bank 12). This is a
-**safety restriction on the preparation machine**, not a permanent limitation of
-AnyKyty. It also means v0.1.0 has less runtime evidence than its code paths
-suggest; absence from this list is not proof that something works.
+GPU/runtime testing was resumed on the reference machine after earlier
+machine-check events. Several v0.1.0 runs reached real rendering and no new
+machine-check event was observed. The reference runs also exposed the unresolved
+allocation and host-memory limits listed below. v0.1.0 still has less runtime
+evidence than its code paths suggest; absence from this list is not proof that
+something works.
 
 ## Blocking and high severity
 
@@ -79,6 +80,11 @@ similar device-loss message. v0.1.0 reports it as a GPU/device fault rather than
 "not implemented", and stops instead of submitting to a lost context. It does
 not recreate the device or resume rendering.
 
+On the reference RX 580 / RADV configuration with async pipelines disabled, one
+run ended in `ring gfx timeout` followed by a successful gfx soft reset. With
+async pipelines enabled the same workload reached a 512x512 D16 image
+allocation failure instead. No machine-check event accompanied either result.
+
 **Workaround:** restart. If it reproduces, capture the log, GPU/driver version,
 shader/pipeline activity and whether caches were cold. On RADV, some fast-linked
 pipeline paths are deliberately disabled; do not force them on.
@@ -122,6 +128,12 @@ The image allocator now retries a broader fallback when the host-only filter
 fails, and descriptor-pool demand can retire submitted pools at a safe boundary.
 Extreme VRAM pressure, driver fragmentation or a device-specific limit can still
 produce an allocation failure.
+
+On the reference RX 580 / RADV configuration, async pipelines combined with a
+4608 or 6144 MiB budget reached a reproducible `512x512x1` D16 image allocation
+failure (`format=124`, `usage=0x80027`); every fallback returned `-2`. A
+diagnostic build that probes the allocation and retries after an idle/trim pass
+did not reach that point before its run ended. This remains open in v0.1.0.
 
 **Workaround:** lower the device budget or reported resolution, close other GPU
 users, use a preset with more headroom, and report the full allocation message.

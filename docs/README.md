@@ -104,11 +104,10 @@ to the reference machine.
 | **Untested** | No direct evidence for v0.1.0. It may work; do not assume it does. | Intel ANV/Windows, AMDVLK, many CPU/RAM/VRAM combinations |
 
 The evidence basis, including the limits of local testing, is in
-[COMPATIBILITY.md](COMPATIBILITY.md). The short version: local GPU/runtime
-testing for this preparation session is suspended after machine-check
-exceptions on the build machine. That is a safety restriction on **this
-machine**, not a permanent limitation of AnyKyty and not evidence about any
-other system.
+[COMPATIBILITY.md](COMPATIBILITY.md). The short version: the reference RX 580 /
+RADV machine reached real rendering in several runs with no new machine-check
+event, but sustained gameplay is not demonstrated and high-memory-budget runs
+exposed open allocation and host-RAM limits.
 
 ## Quick start
 

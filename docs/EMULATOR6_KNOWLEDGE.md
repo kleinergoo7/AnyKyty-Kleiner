@@ -422,9 +422,9 @@ therefore stall even after a file-only precook. The source tree's
 references.
 
 **Validation note:** the CPU-side inventory/prepare/store logic has host tests.
-GPU warm paths were not exercised in the v0.1.0 preparation session because GPU
-work is suspended on the preparation machine. Do not claim a precook was
-validated for a device that was not run.
+GPU warm paths were exercised on the reference RX 580 / RADV configuration in
+several v0.1.0 runs. Do not claim a precook was validated for a device that was
+not run.
 
 ### 7.5 Invalidation summary
 
@@ -444,10 +444,10 @@ validated for a device that was not run.
 
 - **Validated on CPU:** store format and stamp computation, merge/refuse/
   recovery logic, cache-store tests, and the pure invalidation decisions.
-- **Recorded on the reference configuration before testing was suspended:** a
-  warmed shader/pipeline cache loaded and served a run, and the image-allocation
-  fix is included in this release. This is one device/driver and may include an
-  earlier stack, not a general result.
+- **Recorded on the reference configuration:** a warmed shader/pipeline cache
+  loaded and served a run, and the image-allocation fix is included in this
+  release. This is one device/driver and may include an earlier stack, not a
+  general result.
 - **Not validated for v0.1.0:** warm-cache behaviour on other AMD/NVIDIA/Intel
   devices, driver-specific cache limits, precook success on any device in this
   session, and cache portability across builds. No cache is shipped, so every

@@ -10,7 +10,7 @@ class ValidationTests(unittest.TestCase):
     def test_default_settings_validate(self):
         result = validate_settings(dict(DEFAULT_SETTINGS))
         self.assertEqual(result["preset"], "Medium")
-        self.assertGreaterEqual(result["memory_budget_mb"], 256)
+        self.assertEqual(result["memory_budget_mb"], 0)  # automatic
 
     def test_bad_preset_rejected(self):
         with self.assertRaises(ValidationError):
@@ -45,7 +45,7 @@ class ValidationTests(unittest.TestCase):
             validate_advanced({"launch_command": "x {unknown}"})
 
     def test_numeric_ranges(self):
-        for key, value in (("memory_budget_mb", 0), ("compile_workers", 99),
+        for key, value in (("memory_budget_mb", 128), ("compile_workers", 99),
                            ("resolution_scale", 2.0), ("async_pipelines", 3)):
             with self.subTest(key=key):
                 with self.assertRaises(ValidationError):

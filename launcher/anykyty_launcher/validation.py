@@ -113,11 +113,11 @@ def validate_settings(settings: dict[str, Any]) -> dict[str, Any]:
     result["compile_workers"] = workers
 
     try:
-        budget = int(result.get("memory_budget_mb", 4096))
+        budget = int(result.get("memory_budget_mb", 0))
     except (TypeError, ValueError) as error:
         raise ValidationError("memory budget must be a whole number of MiB") from error
-    if not 256 <= budget <= 65536:
-        raise ValidationError("memory budget must be between 256 and 65536 MiB")
+    if budget != 0 and not 256 <= budget <= 65536:
+        raise ValidationError("memory budget must be 0 (automatic) or between 256 and 65536 MiB")
     result["memory_budget_mb"] = budget
 
     result["pipeline_libraries"] = bool(result.get("pipeline_libraries", False))

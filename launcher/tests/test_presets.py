@@ -35,14 +35,26 @@ class PresetTests(unittest.TestCase):
         low = derive_presets(hardware(vram=2048, ram=8192, classification="Experimental"),
                              (1920, 1080))
         high = derive_presets(hardware(vram=16384, ram=32768), (1920, 1080))
-        self.assertNotEqual(low["High"]["memory_budget_mb"], high["High"]["memory_budget_mb"])
-        self.assertLess(low["High"]["memory_budget_mb"], high["High"]["memory_budget_mb"])
+        self.assertNotEqual(low["Medium"]["memory_budget_mb"],
+                            high["Medium"]["memory_budget_mb"])
+        self.assertLess(low["Medium"]["memory_budget_mb"],
+                        high["Medium"]["memory_budget_mb"])
+
+    def test_high_and_custom_defer_to_the_runtime_limit(self):
+        presets = derive_presets(hardware(vram=16384, ram=32768), (1920, 1080))
+        self.assertEqual(presets["High"]["memory_budget_mb"], 0)
+        self.assertEqual(presets["Custom"]["memory_budget_mb"], 0)
+        self.assertNotIn("KYTY_MEMORY_BUDGET_MB", settings_env(presets["High"]))
 
     def test_budget_bounded_by_vram_and_ram(self):
         presets = derive_presets(hardware(vram=4096, ram=8192), (1920, 1080))
-        for settings in presets.values():
-            self.assertGreaterEqual(settings["memory_budget_mb"], 512)
-            self.assertLessEqual(settings["memory_budget_mb"], 32768)
+        for name, settings in presets.items():
+            budget = settings["memory_budget_mb"]
+            if name in ("High", "Custom"):
+                self.assertEqual(budget, 0)
+                continue
+            self.assertGreaterEqual(budget, 512)
+            self.assertLessEqual(budget, 32768)
 
     def test_default_presets_follow_detected_capability(self):
         self.assertEqual(default_preset_name(hardware(vram=16384, ram=32768)), "High")

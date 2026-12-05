@@ -102,7 +102,7 @@ class LauncherApp:
             "async_pipelines": tk.StringVar(value="1"),
             "shader_cache": tk.BooleanVar(value=True),
             "compile_workers": tk.StringVar(value="4"),
-            "memory_budget_mb": tk.StringVar(value="4096"),
+            "memory_budget_mb": tk.StringVar(value="0"),
             "pipeline_libraries": tk.BooleanVar(value=False),
             "table_descriptor_writes": tk.BooleanVar(value=True),
             "native_rt": tk.StringVar(value="auto"),
@@ -253,7 +253,7 @@ class LauncherApp:
         ttk.Combobox(left, textvariable=self.setting_vars["async_pipelines"], state="readonly",
                      values=("0", "1", "2")).grid(row=row, column=1, sticky="ew", padx=6)
         row += 1
-        add_entry("Memory budget (MiB)", "memory_budget_mb", "allocator limit")
+        add_entry("Memory budget (MiB)", "memory_budget_mb", "0 = automatic")
         add_entry("Compile workers", "compile_workers", "1–16")
         ttk.Checkbutton(left, text="Keep shader cache on disk", variable=self.setting_vars["shader_cache"]).grid(
             row=row, column=0, columnspan=2, sticky="w", pady=2)

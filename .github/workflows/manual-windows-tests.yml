@@ -1,7 +1,8 @@
 name: Manual Windows tests
 
-# Manual-only Windows CPU test suite. Separate from the build workflow.
-# No Vulkan device is opened.
+# Manual-only Windows test suite. Separate from the build workflow.
+# Tests build from source; ccache restore-keys reuse objects from the matching
+# Windows build workflow. The GPU job needs a self-hosted Vulkan runner.
 
 on:
   workflow_dispatch:
@@ -80,6 +81,9 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: manual-windows-tests-${{ inputs.march }}
+          restore-keys: |
+            manual-windows-build-${{ inputs.march }}-true
+            manual-windows-build-${{ inputs.march }}-
           max-size: 3G
           save: true
 

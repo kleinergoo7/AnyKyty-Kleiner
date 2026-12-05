@@ -1,7 +1,9 @@
 name: Manual Linux tests
 
-# Manual-only Linux CPU test suite. Separate from the build workflow.
-# No Vulkan device is opened; GPU-backed tests are excluded by name.
+# Manual-only Linux test suite. Separate from the build workflow.
+# Tests build from source: the packaged build artifact contains the runtime, not
+# the C++ test executables, and the GPU job needs the whole shim suite. ccache
+# restore-keys reuse objects from the matching build workflow instead.
 
 on:
   workflow_dispatch:
@@ -66,6 +68,9 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: manual-linux-tests-${{ inputs.march }}
+          restore-keys: |
+            manual-linux-build-full-${{ inputs.march }}-true
+            manual-linux-build-full-${{ inputs.march }}-
           max-size: 3G
           save: true
 
@@ -157,6 +162,9 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: manual-linux-gpu-lavapipe-${{ inputs.march }}
+          restore-keys: |
+            manual-linux-build-full-${{ inputs.march }}-true
+            manual-linux-build-full-${{ inputs.march }}-
           max-size: 3G
           save: true
 
@@ -168,8 +176,15 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
 
-      - name: Build all targets
-        run: cmake --build build --parallel 4 2>&1 | tee build-gpu.log
+      - name: Build GPU test targets
+        run: |
+          set -euo pipefail
+          mapfile -t targets < <(
+            ninja -C build -t targets all |
+              grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests):' |
+              tr -d ':' | sort -u
+          )
+          cmake --build build --target kyty_gpu "${targets[@]}" --parallel 4 2>&1 | tee build-gpu.log
 
       - name: Build libpkgstream and run its CPU test
         run: |

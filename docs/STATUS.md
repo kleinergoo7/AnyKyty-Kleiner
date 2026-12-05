@@ -22,11 +22,13 @@ exist, and selects budgets, scaling, feature paths and fallbacks from detected
 capabilities. But code paths are not evidence, and the hardware evidence is
 thin.
 
-**GPU/runtime testing on the preparation machine is suspended after machine-check
-exceptions (bank 5 and an uncorrected bank 12).** This is a hardware-safety
-restriction on that machine and this session. It is not a permanent project
-limitation and says nothing about other systems. No GPU validation is claimed
-for a configuration that was not run.
+GPU/runtime testing was resumed on the reference machine after earlier
+machine-check events. Several v0.1.0 runs reached real rendering (about
+1,900-2,300 presented frames per 3-4 minute run) and no new machine-check event
+was observed. One run hit a RADV ring timeout and soft reset; runs with high
+device-memory budgets hit an unresolved 512x512 D16 image-allocation failure or
+host-RAM exhaustion during world load. No GPU validation is claimed for a
+configuration that was not run.
 
 ## Publication and licensing blockers
 
@@ -185,23 +187,27 @@ A steady presentation counter does not prove new frames, gameplay or progress.
 the runtime's flip telemetry with a defined window, and should state whether
 caches were cold or warm, the scene, resolution, preset and overrides.
 
-## Testing suspension
+## GPU testing status
 
-The preparation machine logged:
+The preparation machine earlier logged:
 
 - a bank 5 machine-check event at 02:07;
 - an uncorrected bank 12 event at 08:35, labelled a system-fatal error.
 
-All emulator, launcher, watchdog and profiler processes were stopped. GPU work,
-shader warms, Vulkan probes and GPU-backed tests are suspended for this session.
-The clean warmed cache was preserved, and the image-allocation fix remains on the
-release base. The unvalidated import-residency work is isolated outside this
-release.
+GPU work was paused at that point. It was later resumed on the same reference
+machine and several v0.1.0 runs completed without a new machine-check event. The
+runs reached real rendering but exposed:
 
-This is a **local safety decision**. It does not narrow AnyKyty's stated
-architecture or support goals, and it does not mean the project is abandoning
-GPU work. It does mean v0.1.0 ships with less runtime validation than its feature
-set implies.
+- a RADV `ring gfx timeout` followed by a successful soft reset with async
+  pipelines disabled;
+- a reproducible 512x512x1 D16 image-allocation failure with async pipelines
+  enabled and a 4608 or 6144 MiB budget;
+- host-RAM exhaustion during world load at an 8192 MiB device budget, caused by
+  guest pages pinned by imports.
+
+v0.1.0 ships with that evidence and those open limits. It still has less runtime
+validation than its feature set implies; see
+[KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
 ## Roadmap (not promises)
 
