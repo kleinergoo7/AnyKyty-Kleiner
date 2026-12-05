@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0-only
 #ifndef KYTY_COMMON_ARCHIVE_READER_H_
 #define KYTY_COMMON_ARCHIVE_READER_H_
 

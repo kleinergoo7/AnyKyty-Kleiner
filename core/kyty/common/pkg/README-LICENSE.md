@@ -11,3 +11,7 @@ No GPL-3.0 code is included.
 
 Unless a file carries a different SPDX identifier, the licence is
 `GPL-2.0-only`. See the repository `LICENSE` and `THIRD_PARTY_NOTICES.md`.
+
+`../archiveReader.h` and `../archiveReader.cpp` are part of the same
+KytyPS5-derived package-streaming integration and carry the same
+GPL-2.0-only licence and attribution.
