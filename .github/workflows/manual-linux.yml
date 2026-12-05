@@ -91,6 +91,16 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DANYPS5_KYTY_JOBS=2 "${extra[@]}"
 
+      - name: Inspect Kyty archive build rules
+        run: |
+          set -euo pipefail
+          grep -E 'ANYPS5_KYTY_(THIN_LTO|PGO):' build/CMakeCache.txt || true
+          echo '--- archive rules ---'
+          grep -n 'SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a' build/build.ninja | head -10 || true
+          echo '--- driver link inputs ---'
+          grep -n 'build core/libs/libs/unpatched/libSceAgcDriver.prx:' build/build.ninja | head -1 |
+            tr ' ' '\n' | grep -E 'SPIRV|libkyty_gpu|libfmt|libxxhash|libTracy' || true
+
       - name: Build
         run: |
           set -euo pipefail
