@@ -1296,6 +1296,10 @@ if(WIN32 OR APPLE OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANYPS5_ENABLE_A
         target_link_options(mimalloc PRIVATE -static
                 LINKER:--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free,--wrap=strdup,--wrap=_strdup)
         target_sources(mimalloc PRIVATE ${CMAKE_SOURCE_DIR}/core/libs/allocator/RuntimeHeap.c)
+        # MinGW LTO discards the --wrap allocator symbols that non-LTO system
+        # archives (libgcc_eh, libpthread) still reference, so this target
+        # demonstrably fails to link with IPO ("defined in discarded section").
+        set_target_properties(mimalloc PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_options(mimalloc PRIVATE LINKER:--as-needed)
     endif()
