@@ -79,7 +79,13 @@ target_include_directories(libpkgstream PRIVATE
 if(MSVC)
     target_compile_options(libpkgstream PRIVATE /EHsc /O2 /W3)
 else()
-    target_compile_options(libpkgstream PRIVATE -fexceptions -O2 -Wall -Wextra)
+    target_compile_options(libpkgstream PRIVATE -fexceptions -Wall -Wextra)
+    if(ANYPS5_MARCH)
+        target_compile_options(libpkgstream PRIVATE "-march=${ANYPS5_MARCH}")
+    endif()
+    if(ANYPS5_MTUNE)
+        target_compile_options(libpkgstream PRIVATE "-mtune=${ANYPS5_MTUNE}")
+    endif()
 endif()
 
 # CPU-only: link only what is needed. No emulator objects, no Vulkan, no GPU.

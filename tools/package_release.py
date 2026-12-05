@@ -106,7 +106,7 @@ def promote_native_assets(staging, output):
     shutil.rmtree(backups)
 
 
-def package(platform, build, output, version):
+def package(platform, build, output, version, *, formats=("zip", "tar.gz"), compression=9, bundle=False):
     if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", version) or version.endswith("."):
         raise ValueError(f"Invalid release tag for asset filenames: {version}")
     libraries = sorted((build / "core/libs/libs").glob("*.prx"))
@@ -187,7 +187,16 @@ def package(platform, build, output, version):
         f"prx-{platform}-{version}": [(file, "libs/" + file.name) for file in files],
         f"prx-{platform}-unpatched-{version}": unpatched,
     }
-    names = [stem + suffix for stem in archives for suffix in (".zip", ".tar.gz")] + [asset]
+    if bundle:
+        pkgstream = build / "pkgstream" / ("libpkgstream.dll" if platform == "windows" else "libpkgstream.so")
+        if not pkgstream.is_file() or not pkgstream.stat().st_size:
+            raise RuntimeError(f"Missing pkgstream runtime: {pkgstream}")
+        entries = [(file, "libs/" + file.name) for file in files]
+        entries.extend(((binary, executable), (pkgstream, "libs/" + pkgstream.name)))
+        for directory in ("launcher", "docs"):
+            entries.extend((path, path.relative_to(ROOT).as_posix()) for path in sorted((ROOT / directory).rglob("*")) if path.is_file())
+        archives = {f"AnyKyty-{version}-{platform}-x86_64": entries}
+    names = [stem + "." + fmt for stem in archives for fmt in formats] + ([] if bundle else [asset])
     for name in names:
         destination = output / name
         if destination.exists() and not destination.is_file():
@@ -207,13 +216,16 @@ def package(platform, build, output, version):
                 notice.write("This software is based in part on the work of the FreeType Team.\nhttps://freetype.org/\n")
             licenses.append((attribution, "libs/licenses/freetype-attribution.txt"))
         for stem, entries in archives.items():
-            with zipfile.ZipFile(staging / (stem + ".zip"), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as archive:
-                for source, destination in entries + licenses:
-                    archive.write(source, arcname=destination)
-            with tarfile.open(staging / (stem + ".tar.gz"), "w:gz", compresslevel=9, dereference=True) as archive:
-                for source, destination in entries + licenses:
-                    archive.add(source, arcname=destination)
-        shutil.copy2(binary, staging / asset)
+            if "zip" in formats:
+                with zipfile.ZipFile(staging / (stem + ".zip"), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compression, strict_timestamps=False) as archive:
+                    for source, destination in entries + licenses:
+                        archive.write(source, arcname=destination)
+            if "tar.gz" in formats:
+                with tarfile.open(staging / (stem + ".tar.gz"), "w:gz", compresslevel=compression, dereference=True) as archive:
+                    for source, destination in entries + licenses:
+                        archive.add(source, arcname=destination)
+        if not bundle:
+            shutil.copy2(binary, staging / asset)
         if needs_freetype_notices:
             attribution.unlink()
         promote_native_assets(staging, output)
@@ -290,6 +302,9 @@ def main(argv=None):
     parser.add_argument("--revision")
     parser.add_argument("--docs", type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--format", choices=("zip", "tar.gz"), action="append", dest="formats")
+    parser.add_argument("--compression-level", type=int, choices=range(1, 10), default=9)
+    parser.add_argument("--bundle", action="store_true", help="Package the complete patched runtime, launcher and docs once")
     args = parser.parse_args(argv)
     try:
         output = resolve_release_path(args.output)
@@ -312,7 +327,7 @@ def main(argv=None):
             else:
                 if args.revision is not None:
                     parser.error("--revision requires --platform web")
-                package(args.platform, build, output, args.version)
+                package(args.platform, build, output, args.version, formats=tuple(dict.fromkeys(args.formats or ("zip", "tar.gz"))), compression=args.compression_level, bundle=args.bundle)
     except (RuntimeError, ValueError, OSError) as error:
         parser.error(str(error))
     return 0

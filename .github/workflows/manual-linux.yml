@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Git ref to build
-        required: true
-        default: main
+        description: Git ref to build (blank uses workflow branch)
+        required: false
+        default: ''
         type: string
       mode:
         description: Build scope
@@ -28,6 +28,11 @@ on:
         required: true
         default: true
         type: boolean
+      dry_run:
+        description: Configure and check the Ninja build plan without compiling
+        required: true
+        default: true
+        type: boolean
       upload_artifact:
         description: Upload the compiled build
         required: true
@@ -38,13 +43,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: manual-linux-${{ inputs.ref }}-${{ inputs.mode }}-${{ inputs.march }}
+  group: manual-linux-${{ inputs.ref || github.ref }}-${{ inputs.mode }}-${{ inputs.march }}
   cancel-in-progress: false
 
 env:
   VERSION: v0.1.0
   CCACHE_COMPRESS: "true"
-  CCACHE_SLOPPINESS: "time_macros,include_file_mtime,include_file_ctime"
+  CCACHE_SLOPPINESS: ""
   CCACHE_BASEDIR: ${{ github.workspace }}
 
 jobs:
@@ -53,10 +58,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
-      - name: Check out ${{ inputs.ref }}
+      - name: Check out ${{ inputs.ref || github.ref }}
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.ref }}
           submodules: recursive
           persist-credentials: false
 
@@ -76,18 +81,36 @@ jobs:
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
-          key: manual-linux-build-${{ inputs.mode }}-${{ inputs.march }}-${{ inputs.optimize }}
+          key: manual-linux-build-v2-${{ inputs.mode }}-${{ inputs.march }}-${{ inputs.optimize }}
           restore-keys: |
             manual-linux-build-${{ inputs.mode }}-${{ inputs.march }}-
             manual-linux-build-
           max-size: 5G
-          save: true
+          save: ${{ !inputs.dry_run }}
+
+      - name: Detect build resources
+        run: |
+          jobs=$(nproc)
+          if [ "$jobs" -gt 8 ]; then jobs=8; fi
+          echo "BUILD_JOBS=$jobs" >> "$GITHUB_ENV"
+
+      - name: Restore ThinLTO cache
+        if: inputs.mode == 'full' && inputs.optimize && !inputs.dry_run
+        uses: actions/cache@v4
+        with:
+          path: build/core/kyty/thinlto-cache
+          key: thinlto-linux-v1-${{ inputs.march }}-${{ github.sha }}-${{ github.run_id }}
+          restore-keys: |
+            thinlto-linux-v1-${{ inputs.march }}-
 
       - name: Configure
         run: |
           set -euo pipefail
           extra=()
           if [ "${{ inputs.optimize }}" = "true" ]; then extra+=(-DANYPS5_LTO=ON); fi
+          if [ "${{ inputs.optimize }}" = "false" ]; then extra+=(-DANYPS5_KYTY_THIN_LTO=OFF); fi
+          if [ "${{ inputs.mode }}" = "relinker" ]; then extra+=(-DANYPS5_RELINKER_ONLY=ON -DANYPS5_LTO_EXCLUDE=); fi
+          extra+=(-DANYPS5_LTO_JOBS="$(( BUILD_JOBS > 4 ? 4 : BUILD_JOBS ))" -DANYPS5_LTO_LINK_JOBS=1)
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
@@ -95,9 +118,10 @@ jobs:
             -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DANYPS5_KYTY_JOBS=2 "${extra[@]}"
+            -DANYPS5_KYTY_JOBS="$(( (BUILD_JOBS + 1) / 2 ))" "${extra[@]}"
 
       - name: Inspect Kyty archive build rules
+        if: inputs.mode == 'full'
         run: |
           set -euo pipefail
           grep -E 'ANYPS5_KYTY_(THIN_LTO|PGO):' build/CMakeCache.txt || true
@@ -107,58 +131,90 @@ jobs:
           grep -n 'build core/libs/libs/unpatched/libSceAgcDriver.prx:' build/build.ninja | head -1 |
             tr ' ' '\n' | grep -E 'SPIRV|libkyty_gpu|libfmt|libxxhash|libTracy' || true
 
+      - name: Configure nested Kyty and check build plan
+        if: inputs.mode == 'full'
+        run: |
+          set -euo pipefail
+          cmake --build build --target kyty_gpu-configure
+          ninja -C build/core/kyty -n kyty_gpu_bundle > kyty-plan.log
+          tail -10 kyty-plan.log
+
+      - name: Dry-run Ninja plan
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.mode }}" = "relinker" ]; then targets=(relinker); else targets=(kyty_gpu libs relinker); fi
+          ninja -C build -n "${targets[@]}" > build-plan.log
+          tail -20 build-plan.log
+
       - name: Build
+        if: ${{ !inputs.dry_run }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.mode }}" = "full" ]; then
-            cmake --build build --target kyty_gpu libs relinker --parallel 4 2>&1 | tee build.log
+            cmake --build build --target kyty_gpu libs relinker --parallel "$BUILD_JOBS" 2>&1 | tee build.log
           else
-            cmake --build build --target relinker --parallel 4 2>&1 | tee build.log
+            cmake --build build --target relinker --parallel "$BUILD_JOBS" 2>&1 | tee build.log
           fi
 
-      - name: Build libpkgstream and its CPU smoke test
+      - name: Configure and check pkgstream
         if: inputs.mode == 'full'
         run: |
           cmake -S pkgstream -B build/pkgstream -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=g++-14 \
+            -DANYPS5_MARCH=${{ inputs.march }} -DANYPS5_MTUNE=generic \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
+          ninja -C build/pkgstream -n libpkgstream pkgstream_cpu_test > pkgstream-plan.log
+
+      - name: Build and smoke-test pkgstream
+        if: inputs.mode == 'full' && !inputs.dry_run
+        run: |
+          set -euo pipefail
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel "$BUILD_JOBS"
           ./build/pkgstream/pkgstream_cpu_test
 
       - name: Package compiled builds
+        if: ${{ inputs.upload_artifact && !inputs.dry_run }}
         run: |
           set -euo pipefail
           mkdir -p dist
           if [ "${{ inputs.mode }}" = "full" ]; then
-            python3 tools/package_release.py --platform linux --build build \
-              --output dist --version "$VERSION"
-            root="dist/AnyKyty-${VERSION}-linux-x86_64"
-            mkdir -p "$root/libs"
-            install -m 0755 build/core/relinker/relinker "$root/relinker"
-            find build/core/libs/libs -maxdepth 1 -type f \
-              \( -name '*.prx' -o -name 'libmimalloc.so' -o -name 'libTracyClient.so*' \) \
-              -exec install -m 0644 {} "$root/libs/" \;
-            install -m 0755 build/pkgstream/libpkgstream.so "$root/libs/libpkgstream.so"
-            cp -a launcher "$root/launcher"
-            cp -a docs "$root/docs"
-            tar -C dist -czf "dist/AnyKyty-${VERSION}-linux-x86_64.tar.gz" "AnyKyty-${VERSION}-linux-x86_64"
+            python3 tools/package_release.py --platform linux --build build --output dist --version "$VERSION" --bundle --format tar.gz --compression-level 3
           else
-            root="dist/AnyKyty-${VERSION}-relinker-linux-x86_64"
-            mkdir -p "$root"
-            install -m 0755 build/core/relinker/relinker "$root/relinker"
-            tar -C dist -czf "dist/AnyKyty-${VERSION}-relinker-linux-x86_64.tar.gz" "AnyKyty-${VERSION}-relinker-linux-x86_64"
+            tar -C build/core/relinker -czf "dist/AnyKyty-${VERSION}-relinker-linux-x86_64.tar.gz" relinker
           fi
-          ( cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -r sha256sum > SHA256SUMS )
+          ( cd dist && sha256sum *.tar.gz > SHA256SUMS )
           ls -lh dist
 
       - name: Upload compiled build
-        if: always() && inputs.upload_artifact
+        if: success() && inputs.upload_artifact && !inputs.dry_run
         uses: actions/upload-artifact@v4
         with:
-          name: anykyty-linux-${{ inputs.mode }}-${{ inputs.march }}-${{ github.run_id }}
-          path: dist/*
-          if-no-files-found: warn
+          name: anykyty-linux-${{ inputs.march }}-${{ github.run_id }}
+          path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-diagnostics-${{ github.run_id }}
+          path: |
+            build.log
+            build-plan.log
+            kyty-plan.log
+            pkgstream-plan.log
+          if-no-files-found: ignore
+
+      - name: Audit Kyty PGO
+        if: always() && inputs.mode == 'full'
+        run: |
+          if [ -f build.log ] && [ -f core/kyty/pgo/kyty_gpu.proftext ]; then
+            python tools/kyty_pgo.py report build.log --annotate --summary "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: ccache statistics
         if: always()
