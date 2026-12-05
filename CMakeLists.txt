@@ -1299,8 +1299,11 @@ endif()
 
 add_subdirectory(core/Decoder/Jpeg)
 add_subdirectory(core/Decoder/Png)
-add_subdirectory(core/libs)
+# KytyBackend defines cache options (notably ANYPS5_KYTY_THIN_LTO) that
+# core/libs reads. Include it before entering the subdirectory so those
+# variables are visible in its directory scope.
 include(core/kyty/cmake/KytyBackend.cmake)
+add_subdirectory(core/libs)
 add_subdirectory(core/relinker)
 add_subdirectory(tools/library-oracle)
 if(ANYPS5_LTO AND ANYPS5_LTO_EXCLUDE)
