@@ -101,10 +101,10 @@ if git log --all --format='%H %s%n%b' | grep -nE 'PPSA[0-9]+|CUSA[0-9]+'; then
 else
   echo "no matches"
 fi
-for term in PPSA CUSA; do
-  hits=$(git log --all -S"$term" --format='%H' | wc -l)
+for expr in 'PPSA[0-9]' 'CUSA[0-9]'; do
+  hits=$(git log --all -G"$expr" --format='%H' | wc -l)
   if [ "$hits" -ne 0 ]; then
-    echo "FAIL: $term appears in $hits commit diffs"
+    echo "FAIL: $expr appears in $hits commit diffs"
     fail=1
   fi
 done
