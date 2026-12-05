@@ -43,6 +43,9 @@ concurrency:
 
 env:
   VERSION: v0.1.0
+  CCACHE_COMPRESS: "true"
+  CCACHE_SLOPPINESS: "time_macros,include_file_mtime,include_file_ctime"
+  CCACHE_BASEDIR: ${{ github.workspace }}
 
 jobs:
   linux:
@@ -74,7 +77,10 @@ jobs:
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
           key: manual-linux-build-${{ inputs.mode }}-${{ inputs.march }}-${{ inputs.optimize }}
-          max-size: 4G
+          restore-keys: |
+            manual-linux-build-${{ inputs.mode }}-${{ inputs.march }}-
+            manual-linux-build-
+          max-size: 5G
           save: true
 
       - name: Configure
@@ -143,7 +149,7 @@ jobs:
             install -m 0755 build/core/relinker/relinker "$root/relinker"
             tar -C dist -czf "dist/AnyKyty-${VERSION}-relinker-linux-x86_64.tar.gz" "AnyKyty-${VERSION}-relinker-linux-x86_64"
           fi
-          ( cd dist && sha256sum * > SHA256SUMS )
+          ( cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -r sha256sum > SHA256SUMS )
           ls -lh dist
 
       - name: Upload compiled build
