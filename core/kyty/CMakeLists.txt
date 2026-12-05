@@ -85,7 +85,15 @@ set(ENABLE_OPT ON)
 set(ALLOW_EXTERNAL_SPIRV_TOOLS OFF)
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}/glslang" "${CMAKE_BINARY_DIR}/3rdparty/glslang" EXCLUDE_FROM_ALL)
 
-set(KYTY_FLAGS "-fno-rtti -fno-exceptions -fcolor-diagnostics -finput-charset=UTF-8 -fexec-charset=UTF-8 -g -fno-strict-aliasing -fno-omit-frame-pointer -Wall -fmessage-length=0 -march=x86-64-v3 -ffp-contract=off")
+# Honour the top-level portable target option. The historical default is
+# x86-64-v3 (AVX2, the PS5-era baseline); -DANYPS5_MARCH=x86-64-v2 builds for
+# older x86-64 hosts. Do not silently override a caller choice.
+if(ANYPS5_MARCH)
+    set(KYTY_MARCH_FLAG "-march=${ANYPS5_MARCH}")
+else()
+    set(KYTY_MARCH_FLAG "-march=x86-64-v3")
+endif()
+set(KYTY_FLAGS "-fno-rtti -fno-exceptions -fcolor-diagnostics -finput-charset=UTF-8 -fexec-charset=UTF-8 -g -fno-strict-aliasing -fno-omit-frame-pointer -Wall -fmessage-length=0 ${KYTY_MARCH_FLAG} -ffp-contract=off")
 if(WIN32)
     set(KYTY_SHARED_LIBRARY_FLAGS "-mno-red-zone")
 else()

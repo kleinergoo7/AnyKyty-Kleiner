@@ -676,7 +676,11 @@ std::string PipelineCacheTitleId() {
 }
 
 std::filesystem::path PipelineCacheDirectory() {
-	std::filesystem::path directory = "_PipelineCache";
+	// Allow the launcher/packager to place caches under an XDG/user location.
+	// Unset keeps the historical working-directory layout.
+	const char* configured = std::getenv("KYTY_PIPELINE_CACHE_DIR");
+	std::filesystem::path directory =
+	    configured != nullptr && configured[0] != '\0' ? std::filesystem::path(configured) : std::filesystem::path("_PipelineCache");
 	if (Config::RayTracingStatsEnabled() && RayTracing::NativeTraversals()) {
 		directory /= "rt-stats";
 	}
