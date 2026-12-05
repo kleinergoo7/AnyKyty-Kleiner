@@ -24,7 +24,10 @@ case "$MODE" in
   build)
     ./scripts/ci/configure.sh --mode full --march x86-64-v3 --optimize true --testing OFF
     ./scripts/ci/build.sh --mode full
-    cmake -S pkgstream -B build/pkgstream -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14 -DANYPS5_MARCH=x86-64-v3 -DANYPS5_MTUNE=generic -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+    PKG_CXX=${CXX:-$(command -v g++-14 || command -v g++)}
+    PKG_LAUNCHER=()
+    if command -v ccache >/dev/null 2>&1; then PKG_LAUNCHER=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache); fi
+    cmake -S pkgstream -B build/pkgstream -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER="$PKG_CXX" -DANYPS5_MARCH=x86-64-v3 -DANYPS5_MTUNE=generic "${PKG_LAUNCHER[@]}"
     cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel "$(nproc)"
     ./build/pkgstream/pkgstream_cpu_test
     ;;
