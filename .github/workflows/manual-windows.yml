@@ -23,7 +23,7 @@ on:
         default: true
         type: boolean
       dry_run:
-        description: Configure and check the Ninja build plan without compiling
+        description: Configure, check Ninja plans and link known-problem Windows targets only
         required: true
         default: true
         type: boolean
@@ -104,7 +104,7 @@ jobs:
             manual-windows-build-${{ inputs.march }}-
             manual-windows-build-
           max-size: 5G
-          save: ${{ !inputs.dry_run }}
+          save: true
 
       - name: Detect build resources
         run: |
@@ -157,6 +157,12 @@ jobs:
                   raise SystemExit(f"Missing -l{lib} after the Kyty/Tracy archives")
           print("AGC Windows import libraries present after static archives")
           PY
+
+      - name: Link-check known problematic Windows targets
+        if: inputs.dry_run
+        run: |
+          set -euo pipefail
+          cmake --build build --target libSceIcu libSceHttp libSceAgcDriver --parallel "$BUILD_JOBS" 2>&1 | tee build.log
 
       - name: Build
         if: ${{ !inputs.dry_run }}
