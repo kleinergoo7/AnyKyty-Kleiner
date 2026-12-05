@@ -1,8 +1,7 @@
-name: Manual Windows CPU build
+name: Manual Windows build
 
-# Manual-only Windows build with the project's pinned MinGW toolchain.
-# CPU-only: no Vulkan device, no title execution and no GPU probe.
-# Direct package streaming uses libpkgstream.dll on Windows (same C ABI as Linux).
+# Manual-only Windows build. Builds, packages and uploads the compiled runtime.
+# Tests live in "Manual Windows tests". CPU-only; no GPU device is used.
 
 on:
   workflow_dispatch:
@@ -12,8 +11,14 @@ on:
         required: true
         default: main
         type: string
-      run_tests:
-        description: Run the CPU-only tests
+      march:
+        description: Generic x86-64 target (native is opt-in)
+        required: true
+        default: x86-64-v3
+        type: choice
+        options: [x86-64, x86-64-v2, x86-64-v3, native]
+      optimize:
+        description: Enable interprocedural optimization (LTO)
         required: true
         default: true
         type: boolean
@@ -27,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: manual-windows-${{ inputs.ref }}
+  group: manual-windows-${{ inputs.ref }}-${{ inputs.march }}
   cancel-in-progress: false
 
 env:
@@ -38,7 +43,7 @@ env:
 
 jobs:
   windows:
-    name: Windows CPU build
+    name: Windows build
     runs-on: windows-latest
     timeout-minutes: 180
     defaults:
@@ -80,44 +85,33 @@ jobs:
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
-          key: manual-windows-${{ inputs.ref }}
-          max-size: 2G
+          key: manual-windows-build-${{ inputs.march }}-${{ inputs.optimize }}
+          max-size: 4G
           save: true
 
       - name: Configure
         run: |
+          set -euo pipefail
+          extra=()
+          if [ "${{ inputs.optimize }}" = "true" ]; then extra+=(-DANYPS5_LTO=ON); fi
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DBUILD_TESTING=ON \
-            -DANYPS5_MARCH=x86-64 \
+            -DBUILD_TESTING=OFF \
+            -DANYPS5_MARCH=${{ inputs.march }} \
             -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
-            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "${extra[@]}"
 
-      - name: Build project and tests
-        run: cmake --build build --parallel 2 2>&1 | tee build.log
+      - name: Build
+        run: cmake --build build --target kyty_gpu libs relinker --parallel 4 2>&1 | tee build.log
 
-      - name: Build patched libraries
-        run: cmake --build build --target libs --parallel 2 2>&1 | tee -a build.log
-
-      - name: Build libpkgstream.dll and run its CPU smoke test
+      - name: Build libpkgstream.dll and its CPU smoke test
         run: |
           cmake -S pkgstream -B build/pkgstream -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=g++
-          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 2
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
           ./build/pkgstream/pkgstream_cpu_test.exe
-
-      - name: Run launcher CPU-only tests
-        if: inputs.run_tests
-        run: python -m unittest discover -s launcher/tests -v
-
-      - name: Run CPU-only tests
-        if: inputs.run_tests
-        run: |
-          ctest --test-dir build --output-on-failure --timeout 300 --no-tests=error \
-            -E '^(conventions_git_errors|test_script_registration|tool_script_modes)$' \
-            --output-junit ctest-windows.xml 2>&1 | tee ctest.log
 
       - name: Package compiled builds
         run: |
@@ -142,7 +136,7 @@ jobs:
         if: always() && inputs.upload_artifact
         uses: actions/upload-artifact@v4
         with:
-          name: anykyty-windows-${{ github.run_id }}
+          name: anykyty-windows-${{ inputs.march }}-${{ github.run_id }}
           path: dist/*
           if-no-files-found: error
 

@@ -1,0 +1,130 @@
+name: Manual Linux tests
+
+# Manual-only Linux CPU test suite. Separate from the build workflow.
+# No Vulkan device is opened; GPU-backed tests are excluded by name.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to test
+        required: true
+        default: main
+        type: string
+      march:
+        description: Generic x86-64 target
+        required: true
+        default: x86-64-v3
+        type: choice
+        options: [x86-64, x86-64-v2, x86-64-v3, native]
+      upload_artifact:
+        description: Upload the test logs
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-linux-tests-${{ inputs.ref }}-${{ inputs.march }}
+  cancel-in-progress: false
+
+env:
+  GPU_TESTS: >-
+    ^(kyty_shim_(packed_unorm_blend|compute_execution|wave64_cross_lane|empty_buffer_replay|empty_buffer_replay_off|depth_target_alias|frame_capture_round_trip|buffer_null_range|descriptor_tables_draw|image_heap_exhaustion|merged_hull_draw|tiler_shaders_gpu|compute_sampler_spill|compute_correlated_phi|mesh_per_primitive_block_draw|mesh_output_bounds_draw|mesh_lds_atomic_load_draw|atomic_divergent_barrier_gpu|mesh_lds_wgp_pad_draw|mesh_output_layer_windows_draw|mesh_output_layer_windows_draw_no_gpl|gpl_generated_module_lifetime_draw|image_write_back_alias|buffer_cache_pages|image_heap_layout_limits|stale_texture_binding|r8_image_atomic_or|compute_narrow_image_atomic|compute_narrow_image_atomic_subgroups|compute_narrow_image_atomic_ops))$
+  CPU_TESTS: ^(kyty_shim_.*|guest_gpu_fault|guest_host_write_filter|guest_semaphore|guest_event_flag_clear_all_queue|agc_kyty_shaders|guest_clock_pause(_scaled)?)$
+  KNOWN_FAILURES: ^kyty_shim_mirror_admission$
+
+jobs:
+  linux-tests:
+    name: Linux CPU tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Check out ${{ inputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install CPU-only test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-14 g++-14 cmake ninja-build pkg-config ccache ca-certificates \
+            git python3 python3-tk \
+            libx11-dev libxext-dev libxrandr-dev libxkbcommon-dev libwayland-dev \
+            libegl-dev libdecor-0-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxinerama-dev libxss-dev libxxf86vm-dev libudev-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libvulkan1 libvulkan-dev
+          ccache --version | head -1
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          key: manual-linux-tests-${{ inputs.march }}
+          max-size: 3G
+          save: true
+
+      - name: Configure tests
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DANYPS5_MARCH=${{ inputs.march }} \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DANYPS5_KYTY_JOBS=2
+
+      - name: Build CPU test targets
+        run: |
+          set -euo pipefail
+          mapfile -t targets < <(
+            ninja -C build -t targets all |
+              grep -oE '^(kyty_shim_[A-Za-z0-9_]+_tests|guest_gpu_fault_tests|guest_host_write_filter_tests|guest_semaphore_tests|guest_event_flag_clear_all_queue_tests|agc_kyty_shaders_tests|guest_clock_pause_tests):' |
+              tr -d ':' | sort -u
+          )
+          cmake --build build --target kyty_gpu "${targets[@]}" --parallel 4 2>&1 | tee build-tests.log
+
+      - name: Build libpkgstream and run its CPU test
+        run: |
+          cmake -S pkgstream -B build/pkgstream -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
+          ./build/pkgstream/pkgstream_cpu_test
+
+      - name: Run launcher CPU tests
+        run: |
+          cd launcher
+          python3 -m unittest discover -s tests -v 2>&1 | tee ../launcher-tests.log
+
+      - name: Run CPU-only runtime tests
+        run: |
+          set -o pipefail
+          ctest --test-dir build \
+            -R "$CPU_TESTS" \
+            -E "$GPU_TESTS|$KNOWN_FAILURES" \
+            --output-on-failure --timeout 300 --no-tests=error \
+            --output-junit ctest-cpu.xml 2>&1 | tee ctest-cpu.log
+
+      - name: Upload test logs
+        if: always() && inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anykyty-linux-tests-${{ github.run_id }}
+          path: |
+            build-tests.log
+            launcher-tests.log
+            ctest-cpu.log
+            ctest-cpu.xml
+          if-no-files-found: warn
+
+      - name: ccache statistics
+        if: always()
+        run: ccache -s || true
