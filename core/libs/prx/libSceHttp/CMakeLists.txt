@@ -1,9 +1,4 @@
 add_library(libSceHttp SHARED EXCLUDE_FROM_ALL Export.cpp src/Options.cpp src/Parse.cpp src/Uri.cpp src/Client.cpp)
-if(WIN32 AND ANYPS5_LTO)
-    # MinGW's auto-export trips over a local libstdc++ tuple-comparison symbol
-    # when this target is LTO-linked. Keep this one library without LTO.
-    set_target_properties(libSceHttp PROPERTIES INTERPROCEDURAL_OPTIMIZATION OFF)
-endif()
 target_include_directories(libSceHttp PRIVATE ${LIBS_INCLUDE_DIR})
 target_sources(libSceHttp PRIVATE src/Cookies.cpp)
 configure_windows_unwind(libSceHttp)

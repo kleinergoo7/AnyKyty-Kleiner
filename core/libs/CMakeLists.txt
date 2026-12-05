@@ -1,3 +1,10 @@
+if(WIN32 AND ANYPS5_LTO)
+    # MinGW's automatic DLL export rejects local libstdc++/ICU symbols that LTO
+    # leaves in the object. Keep the shim libraries without IPO; kyty_gpu and
+    # the relinker retain their LTO builds.
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
+endif()
+
 if(NOT WIN32)
     foreach(runtimeLinkFlag IN ITEMS -static-libgcc -static-libstdc++ -static)
         string(REPLACE "${runtimeLinkFlag}" "" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
