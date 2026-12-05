@@ -40,7 +40,7 @@ jobs:
   linux-tests:
     name: Linux CPU tests
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    timeout-minutes: 360
     steps:
       - name: Check out ${{ inputs.ref }}
         uses: actions/checkout@v4
@@ -123,6 +123,84 @@ jobs:
             launcher-tests.log
             ctest-cpu.log
             ctest-cpu.xml
+          if-no-files-found: warn
+
+      - name: ccache statistics
+        if: always()
+        run: ccache -s || true
+
+  gpu-lavapipe:
+    name: Linux full GPU tests (lavapipe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Check out ${{ inputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Vulkan software device and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-14 g++-14 cmake ninja-build pkg-config ccache ca-certificates git \
+            python3 python3-tk libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-tools \
+            libx11-dev libxext-dev libxrandr-dev libxkbcommon-dev libwayland-dev \
+            libegl-dev libdecor-0-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxinerama-dev libxss-dev libxxf86vm-dev libudev-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev
+          ls /usr/share/vulkan/icd.d/
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          key: manual-linux-gpu-lavapipe-${{ inputs.march }}
+          max-size: 3G
+          save: true
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DANYPS5_MARCH=${{ inputs.march }} \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build all targets
+        run: cmake --build build --parallel 4 2>&1 | tee build-gpu.log
+
+      - name: Build libpkgstream and run its CPU test
+        run: |
+          cmake -S pkgstream -B build/pkgstream -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
+          ./build/pkgstream/pkgstream_cpu_test
+
+      - name: Run launcher CPU tests
+        run: |
+          cd launcher
+          python3 -m unittest discover -s tests -v 2>&1 | tee ../launcher-gpu-tests.log
+
+      - name: Run all shim/GPU tests on lavapipe
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+        run: |
+          set -o pipefail
+          ctest --test-dir build -R '^kyty_shim_' \
+            --output-on-failure --timeout 1800 --no-tests=error \
+            --output-junit ctest-gpu.xml 2>&1 | tee ctest-gpu.log
+
+      - name: Upload GPU test logs
+        if: always() && inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anykyty-linux-gpu-tests-${{ github.run_id }}
+          path: |
+            build-gpu.log
+            launcher-gpu-tests.log
+            ctest-gpu.log
+            ctest-gpu.xml
           if-no-files-found: warn
 
       - name: ccache statistics

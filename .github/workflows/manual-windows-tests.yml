@@ -39,7 +39,7 @@ jobs:
   windows-tests:
     name: Windows CPU tests
     runs-on: windows-latest
-    timeout-minutes: 180
+    timeout-minutes: 360
     defaults:
       run:
         shell: bash
@@ -130,3 +130,60 @@ jobs:
       - name: ccache statistics
         if: always()
         run: ccache -s || true
+
+  gpu-windows:
+    name: Windows full GPU tests (self-hosted)
+    # Requires a self-hosted Windows runner with a real Vulkan GPU and labels
+    # [self-hosted, windows, x64, gpu]. Without such a runner this job stays queued.
+    runs-on: [self-hosted, windows, x64, gpu]
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out ${{ inputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DANYPS5_MARCH=${{ inputs.march }} \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build all targets
+        run: cmake --build build --parallel 4 2>&1 | tee build-gpu.log
+
+      - name: Build libpkgstream.dll and run its CPU test
+        run: |
+          cmake -S pkgstream -B build/pkgstream -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
+          ./build/pkgstream/pkgstream_cpu_test.exe
+
+      - name: Run launcher CPU tests
+        run: |
+          cd launcher
+          python -m unittest discover -s tests -v 2>&1 | tee ../launcher-gpu-tests.log
+
+      - name: Run all shim/GPU tests
+        run: |
+          ctest --test-dir build -R '^kyty_shim_' \
+            --output-on-failure --timeout 3600 --no-tests=error \
+            --output-junit ctest-gpu.xml 2>&1 | tee ctest-gpu.log
+
+      - name: Upload GPU test logs
+        if: always() && inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anykyty-windows-gpu-tests-${{ github.run_id }}
+          path: |
+            build-gpu.log
+            launcher-gpu-tests.log
+            ctest-gpu.log
+            ctest-gpu.xml
+          if-no-files-found: warn
