@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Git ref to build
-        required: true
-        default: main
+        description: Git ref to build (blank uses workflow branch)
+        required: false
+        default: ''
         type: string
       march:
         description: Generic x86-64 target (native is opt-in)
@@ -19,6 +19,11 @@ on:
         options: [x86-64, x86-64-v2, x86-64-v3, native]
       optimize:
         description: Enable interprocedural optimization (LTO)
+        required: true
+        default: true
+        type: boolean
+      dry_run:
+        description: Configure, check Ninja plans and link known-problem Windows targets only
         required: true
         default: true
         type: boolean
@@ -32,13 +37,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: manual-windows-${{ inputs.ref }}-${{ inputs.march }}
+  group: manual-windows-${{ inputs.ref || github.ref }}-${{ inputs.march }}
   cancel-in-progress: false
 
 env:
   VERSION: v0.1.0
   CCACHE_COMPRESS: "true"
-  CCACHE_SLOPPINESS: "time_macros,include_file_mtime,include_file_ctime"
+  CCACHE_SLOPPINESS: ""
   CCACHE_BASEDIR: ${{ github.workspace }}
   WINLIBS_RELEASE: 15.2.0posix-14.0.0-ucrt-r7
   WINLIBS_ZIP: winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
@@ -53,10 +58,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - name: Check out ${{ inputs.ref }}
+      - name: Check out ${{ inputs.ref || github.ref }}
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || github.ref }}
           submodules: recursive
           persist-credentials: false
 
@@ -70,7 +75,7 @@ jobs:
 
       - name: Cache the pinned MinGW toolchain
         id: toolchain
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: C:\winlibs
           key: ${{ env.WINLIBS_ZIP }}
@@ -82,24 +87,37 @@ jobs:
             "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
           echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
           7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs >/dev/null
+      - name: Save verified MinGW toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\winlibs
+          key: ${{ env.WINLIBS_ZIP }}
       - name: Put MinGW on PATH
         run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
 
       - name: Restore ccache
         uses: hendrikmuhs/ccache-action@v1.2.24
         with:
-          key: manual-windows-build-${{ inputs.march }}-${{ inputs.optimize }}
+          key: manual-windows-build-v2-${{ inputs.march }}-${{ inputs.optimize }}
           restore-keys: |
             manual-windows-build-${{ inputs.march }}-
             manual-windows-build-
           max-size: 5G
           save: true
 
+      - name: Detect build resources
+        run: |
+          jobs=${NUMBER_OF_PROCESSORS:-4}
+          if [ "$jobs" -gt 8 ]; then jobs=8; fi
+          echo "BUILD_JOBS=$jobs" >> "$GITHUB_ENV"
+
       - name: Configure
         run: |
           set -euo pipefail
           extra=()
           if [ "${{ inputs.optimize }}" = "true" ]; then extra+=(-DANYPS5_LTO=ON); fi
+          extra+=(-DANYPS5_LTO_JOBS="$(( BUILD_JOBS > 4 ? 4 : BUILD_JOBS ))" -DANYPS5_LTO_LINK_JOBS=1)
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DBUILD_TESTING=OFF \
@@ -108,45 +126,106 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=ccache "${extra[@]}"
 
-      - name: Build
+      - name: Configure nested Kyty and check build plan
         run: |
           set -euo pipefail
-          cmake --build build --target kyty_gpu libs relinker --parallel 4 2>&1 | tee build.log
+          cmake --build build --target kyty_gpu-configure
+          ninja -C build/core/kyty -n kyty_gpu_bundle > kyty-plan.log
+          tail -10 kyty-plan.log
 
-      - name: Build libpkgstream.dll and its CPU smoke test
+      - name: Dry-run Ninja plan
+        run: |
+          set -euo pipefail
+          targets=(kyty_gpu libs relinker)
+          ninja -C build -n "${targets[@]}" > build-plan.log
+          tail -20 build-plan.log
+
+      - name: Verify AGC Windows system link dependencies
+        run: |
+          set -euo pipefail
+          ninja -C build -t commands libSceAgcDriver > agc-commands.log
+          python - <<'PY'
+          import pathlib
+          commands = pathlib.Path("agc-commands.log").read_text().splitlines()
+          links = [line for line in commands if "-shared" in line and "libSceAgcDriver.prx" in line and "libTracyClient.a" in line]
+          if not links:
+              raise SystemExit("AGC link command not found")
+          link = links[-1]
+          archive = link.index("libTracyClient.a")
+          for lib in ("ws2_32", "dbghelp", "synchronization", "secur32"):
+              if link.find("-l" + lib, archive) < 0:
+                  raise SystemExit(f"Missing -l{lib} after the Kyty/Tracy archives")
+          print("AGC Windows import libraries present after static archives")
+          PY
+
+      - name: Link-check known problematic Windows targets
+        if: inputs.dry_run
+        run: |
+          set -euo pipefail
+          cmake --build build --target libSceIcu libSceHttp libSceAgcDriver --parallel "$BUILD_JOBS" 2>&1 | tee build.log
+
+      - name: Build
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          cmake --build build --target kyty_gpu libs relinker --parallel "$BUILD_JOBS" 2>&1 | tee build.log
+
+      - name: Configure and check pkgstream
+
         run: |
           cmake -S pkgstream -B build/pkgstream -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_COMPILER=g++
-          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DANYPS5_MARCH=${{ inputs.march }} -DANYPS5_MTUNE=generic \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          ninja -C build/pkgstream -n libpkgstream pkgstream_cpu_test > pkgstream-plan.log
+
+      - name: Build and smoke-test pkgstream
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel "$BUILD_JOBS"
           ./build/pkgstream/pkgstream_cpu_test.exe
 
       - name: Package compiled builds
+        if: ${{ inputs.upload_artifact && !inputs.dry_run }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          python tools/package_release.py --platform windows --build build \
-            --output dist --version "$VERSION"
-          root="dist/AnyKyty-${VERSION}-windows-x86_64"
-          mkdir -p "$root/libs"
-          cp -f build/core/relinker/relinker.exe "$root/relinker.exe"
-          find build/core/libs/libs -maxdepth 1 -type f \
-            \( -name '*.prx' -o -name '*.dll' -o -name 'libmimalloc*' -o -name 'libTracyClient*' \) \
-            -exec cp -f {} "$root/libs/" \;
-          cp -f build/pkgstream/libpkgstream.dll "$root/libs/libpkgstream.dll"
-          cp -a launcher "$root/launcher"
-          cp -a docs "$root/docs"
-          7z a -tzip "dist/AnyKyty-${VERSION}-windows-x86_64.zip" "$root" >/dev/null
-          ( cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -r sha256sum > SHA256SUMS )
+          python tools/package_release.py --platform windows --build build --output dist --version "$VERSION" --bundle --format zip --compression-level 3
+          ( cd dist && sha256sum *.zip > SHA256SUMS )
           ls -lh dist
 
       - name: Upload compiled build
-        if: always() && inputs.upload_artifact
+        if: success() && inputs.upload_artifact && !inputs.dry_run
         uses: actions/upload-artifact@v4
         with:
           name: anykyty-windows-${{ inputs.march }}-${{ github.run_id }}
-          path: dist/*
-          if-no-files-found: warn
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-diagnostics-${{ github.run_id }}
+          path: |
+            build.log
+            build-plan.log
+            agc-commands.log
+            kyty-plan.log
+            pkgstream-plan.log
+          if-no-files-found: ignore
+
+      - name: Audit Kyty PGO
+        if: always() && true
+        run: |
+          if [ -f build.log ] && [ -f core/kyty/pgo/kyty_gpu.proftext ]; then
+            python tools/kyty_pgo.py report build.log --annotate --summary "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: ccache statistics
         if: always()

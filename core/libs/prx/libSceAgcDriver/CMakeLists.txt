@@ -80,6 +80,12 @@ if(NOT ANYPS5_KYTY_THIN_LTO)
         "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/xxHash/libxxhash.a"
         "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/tracy/libTracyClient.a")
 endif()
+# The external Kyty archives are linked directly, so their Windows system
+# dependencies are not propagated by the Kyty::gpu interface. Keep them after
+# the static archives for MinGW's left-to-right archive resolution.
+if(WIN32 AND NOT ANYPS5_KYTY_DLL)
+    target_link_libraries(libSceAgcDriver PRIVATE pthread psapi dbghelp ws2_32 synchronization secur32)
+endif()
 target_link_options(libSceAgcDriver PRIVATE LINKER:--undefined=SDL_ShowMessageBox)
 configure_windows_unwind(libSceAgcDriver)
 if(ANYPS5_MARCH)
