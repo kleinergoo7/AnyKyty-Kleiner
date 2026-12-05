@@ -121,11 +121,15 @@ private:
 			auto job = std::move(m_queue.front());
 			m_queue.pop_front();
 			lock.unlock();
+#if defined(__cpp_exceptions) || defined(__EXCEPTIONS)
 			try {
 				job->result.emplace(job->compile());
 			} catch (...) {
 				job->error = std::current_exception();
 			}
+#else
+			job->result.emplace(job->compile());
+#endif
 			job->compile = nullptr;
 			lock.lock();
 			job->finished = true;
