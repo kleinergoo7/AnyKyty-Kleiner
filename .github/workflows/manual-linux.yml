@@ -174,7 +174,7 @@ jobs:
           ls -lh dist
 
       - name: Upload compiled build
-        if: inputs.upload_artifact
+        if: always() && inputs.upload_artifact
         uses: actions/upload-artifact@v4
         with:
           name: anykyty-linux-${{ inputs.mode }}-${{ github.run_id }}

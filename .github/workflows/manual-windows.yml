@@ -127,11 +127,11 @@ jobs:
             --output dist --version "$VERSION" --revision "${{ github.sha }}"
           root="dist/AnyKyty-${VERSION}-windows-x86_64"
           mkdir -p "$root/libs"
-          install -m 0755 build/core/relinker/relinker.exe "$root/relinker.exe"
+          cp -f build/core/relinker/relinker.exe "$root/relinker.exe"
           find build/core/libs/libs -maxdepth 1 -type f \
             \( -name '*.prx' -o -name '*.dll' -o -name 'libmimalloc*' -o -name 'libTracyClient*' \) \
             -exec cp -f {} "$root/libs/" \;
-          install -m 0755 build/pkgstream/libpkgstream.dll "$root/libs/libpkgstream.dll"
+          cp -f build/pkgstream/libpkgstream.dll "$root/libs/libpkgstream.dll"
           cp -a launcher "$root/launcher"
           cp -a docs "$root/docs"
           7z a -tzip "dist/AnyKyty-${VERSION}-windows-x86_64.zip" "$root" >/dev/null
@@ -139,7 +139,7 @@ jobs:
           ls -lh dist
 
       - name: Upload compiled build
-        if: inputs.upload_artifact
+        if: always() && inputs.upload_artifact
         uses: actions/upload-artifact@v4
         with:
           name: anykyty-windows-${{ github.run_id }}
