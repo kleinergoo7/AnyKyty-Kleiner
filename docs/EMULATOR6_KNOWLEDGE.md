@@ -422,9 +422,9 @@ therefore stall even after a file-only precook. The source tree's
 references.
 
 **Validation note:** the CPU-side inventory/prepare/store logic has host tests.
-GPU warm paths were not exercised in the v0.1.0 preparation session because GPU
-work is suspended on the preparation machine. Do not claim a precook was
-validated for a device that was not run.
+GPU warm paths were exercised on the reference RX 580 / RADV configuration in
+several v0.1.0 runs. Do not claim a precook was validated for a device that was
+not run.
 
 ### 7.5 Invalidation summary
 
@@ -444,10 +444,10 @@ validated for a device that was not run.
 
 - **Validated on CPU:** store format and stamp computation, merge/refuse/
   recovery logic, cache-store tests, and the pure invalidation decisions.
-- **Recorded on the reference configuration before testing was suspended:** a
-  warmed shader/pipeline cache loaded and served a run, and the image-allocation
-  fix is included in this release. This is one device/driver and may include an
-  earlier stack, not a general result.
+- **Recorded on the reference configuration:** a warmed shader/pipeline cache
+  loaded and served a run, and the image-allocation fix is included in this
+  release. This is one device/driver and may include an earlier stack, not a
+  general result.
 - **Not validated for v0.1.0:** warm-cache behaviour on other AMD/NVIDIA/Intel
   devices, driver-specific cache limits, precook success on any device in this
   session, and cache portability across builds. No cache is shipped, so every
@@ -472,21 +472,23 @@ cmake --build build-pkgstream -j2
 ```
 
 This is a CPU-only build: no title launch, Vulkan setup or GPU workload. The
-output is `build-pkgstream/libpkgstream.so`; the launcher locates the installed
+output is `build-pkgstream/libpkgstream.so` on Linux or
+`build-pkgstream/libpkgstream.dll` on Windows; the launcher locates the installed
 library. The launcher itself needs Python 3 with Tkinter.
 
-The target is **Linux-only in v0.1.0**: it links `dl` and `pthread` and uses
-`<unistd.h>`. A Windows build needs a separate target and is not provided by
-`pkgstream/CMakeLists.txt`. The documented build used GCC 16.2.1; the `.so` is
-reproducible only with the documented toolchain, and CI `g++-14` may produce
-different bytes.
+The target builds on both platforms: `libpkgstream.so` on Linux and
+`libpkgstream.dll` on Windows, with the same C ABI. Linux links `dl`/`pthread`;
+Windows needs no extra system libraries. The documented Linux build used GCC
+16.2.1; the library is reproducible only with the documented toolchain, and CI
+`g++-14` may produce different bytes.
 
 The vendored code keeps the Kyty MIT notice and the kraken provenance recorded
 with the import. The in-tree licence/provenance summary is
 `core/kyty/common/pkg/README-LICENSE.md`; preserve it and the other notices in
 source and binary distributions.
 
-A release archive may include the built `libpkgstream.so`; the git repository
+A release archive may include the built `libpkgstream.so` (Linux) or
+`libpkgstream.dll` (Windows); the git repository
 stays source-only. Do not commit the built binary, and do not treat an older
 prebuilt copy as interchangeable with a current source build.
 

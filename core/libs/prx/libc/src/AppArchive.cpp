@@ -2,8 +2,18 @@
 #include "prx/libc/include/General.hpp"
 
 #include <zarchive/zarchivereader.h>
-#include <dlfcn.h>
 #include <cstdlib>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -26,8 +36,22 @@ namespace {
 
 using PkgListCb = void (*)(void*, const char*, int, std::uint32_t, std::uint64_t);
 
+#ifdef _WIN32
+using SharedLibrary = HMODULE;
+SharedLibrary OpenSharedLibrary(const char* name) { return LoadLibraryA(name); }
+void* LookupSharedSymbol(SharedLibrary library, const char* name) {
+    return reinterpret_cast<void*>(GetProcAddress(library, name));
+}
+constexpr const char* DefaultPkgStreamLibrary = "libpkgstream.dll";
+#else
+using SharedLibrary = void*;
+SharedLibrary OpenSharedLibrary(const char* name) { return dlopen(name, RTLD_NOW); }
+void* LookupSharedSymbol(SharedLibrary library, const char* name) { return dlsym(library, name); }
+constexpr const char* DefaultPkgStreamLibrary = "libpkgstream.so";
+#endif
+
 struct PkgApi {
-    void* handle = nullptr;
+    SharedLibrary handle = nullptr;
     int (*open)(const char*) = nullptr;
     int (*lookup)(const char*, std::uint32_t*, int*, std::uint64_t*) = nullptr;
     std::uint64_t (*read)(std::uint32_t, std::uint64_t, void*, std::uint64_t) = nullptr;
@@ -67,12 +91,12 @@ Archive& Opened() {
         std::lock_guard lock(archive.mutex);
         if (archive.opened) return archive;
         const char* lib_path = std::getenv("ANYPS5_PKGSTREAM");
-        archive.pkg_api.handle = dlopen(lib_path != nullptr ? lib_path : "libpkgstream.so", RTLD_NOW);
+        archive.pkg_api.handle = OpenSharedLibrary(lib_path != nullptr ? lib_path : DefaultPkgStreamLibrary);
         if (archive.pkg_api.handle != nullptr) {
-            archive.pkg_api.open = reinterpret_cast<decltype(archive.pkg_api.open)>(dlsym(archive.pkg_api.handle, "pkg_stream_open"));
-            archive.pkg_api.lookup = reinterpret_cast<decltype(archive.pkg_api.lookup)>(dlsym(archive.pkg_api.handle, "pkg_stream_lookup"));
-            archive.pkg_api.read = reinterpret_cast<decltype(archive.pkg_api.read)>(dlsym(archive.pkg_api.handle, "pkg_stream_read"));
-            archive.pkg_api.list = reinterpret_cast<decltype(archive.pkg_api.list)>(dlsym(archive.pkg_api.handle, "pkg_stream_list"));
+            archive.pkg_api.open = reinterpret_cast<decltype(archive.pkg_api.open)>(LookupSharedSymbol(archive.pkg_api.handle, "pkg_stream_open"));
+            archive.pkg_api.lookup = reinterpret_cast<decltype(archive.pkg_api.lookup)>(LookupSharedSymbol(archive.pkg_api.handle, "pkg_stream_lookup"));
+            archive.pkg_api.read = reinterpret_cast<decltype(archive.pkg_api.read)>(LookupSharedSymbol(archive.pkg_api.handle, "pkg_stream_read"));
+            archive.pkg_api.list = reinterpret_cast<decltype(archive.pkg_api.list)>(LookupSharedSymbol(archive.pkg_api.handle, "pkg_stream_list"));
             if (archive.pkg_api.open != nullptr && archive.pkg_api.lookup != nullptr &&
                 archive.pkg_api.read != nullptr && archive.pkg_api.list != nullptr &&
                 archive.pkg_api.open(pkg_path) != 0) {
@@ -209,22 +233,22 @@ private:
     std::thread m_worker;
 };
 
-struct OpenFile {
+struct DescriptorFile {
     AppArchiveNode node;
     std::uint64_t position = 0;
     std::shared_ptr<ReadAheadToken> prefetch;
     std::mutex mutex;
 
-    ~OpenFile() {
+    ~DescriptorFile() {
         if (prefetch) prefetch->cancelled.store(true, std::memory_order_release);
     }
 };
 
 std::mutex g_descriptorMutex;
-std::map<int, std::shared_ptr<OpenFile>> g_descriptors;
+std::map<int, std::shared_ptr<DescriptorFile>> g_descriptors;
 std::map<int, AppArchiveNode> g_materializedDescriptors;
 
-std::shared_ptr<OpenFile> Attached(int descriptor) {
+std::shared_ptr<DescriptorFile> Attached(int descriptor) {
     std::lock_guard lock(g_descriptorMutex);
     const auto found = g_descriptors.find(descriptor);
     return found == g_descriptors.end() ? nullptr : found->second;
@@ -383,7 +407,7 @@ bool AppArchiveHasDirectory_nid_no_patch(const std::filesystem::path& hostPath) 
 
 void AppArchiveAttach_nid_no_patch(int descriptor, const AppArchiveNode& node) {
     if (node.Directory) throw std::invalid_argument("AppArchiveAttach: descriptor " + std::to_string(descriptor) + " cannot hold an app0.zar directory");
-    auto file = std::make_shared<OpenFile>();
+    auto file = std::make_shared<DescriptorFile>();
     file->node = node;
     std::lock_guard lock(g_descriptorMutex);
     g_descriptors[descriptor] = std::move(file);

@@ -205,7 +205,7 @@ cmake --build build-v2 --target kyty_gpu libs relinker --parallel "$(nproc)"
 
 The relinker-only build accepts the same option for the conversion tool.
 
-## Package streaming library (libpkgstream.so)
+## Package streaming library (libpkgstream.so on Linux, libpkgstream.dll on Windows)
 
 Direct FPKG streaming is built entirely from source in this repository.
 
@@ -214,11 +214,11 @@ Direct FPKG streaming is built entirely from source in this repository.
   import plus `core/kyty/common/archiveReader.*` — together with the in-tree
   shim `core/libs/prx/libc/src/pkgstream.cpp`. The standalone project file is
   `pkgstream/CMakeLists.txt`.
-- **CMake target:** `libpkgstream` (output `libpkgstream.so`).
+- **CMake target:** `libpkgstream` (output `libpkgstream.so` on Linux, `libpkgstream.dll` on Windows; same C ABI).
 - **Runtime ABI:** `pkg_stream_open`, `pkg_stream_lookup`, `pkg_stream_read`,
   `pkg_stream_list`, `pkg_stream_name_matches`.
 - **Release packaging:** a release archive may include the built
-  `libpkgstream.so`. The git repository stays source-only; do not commit the
+  `libpkgstream.so` on Linux or `libpkgstream.dll` on Windows. The git repository stays source-only; do not commit the
   built binary or a game-derived cache.
 
 ### Build it
@@ -227,32 +227,38 @@ The library has its own CPU-only CMake project. It does not start a title,
 configure Vulkan or run a GPU workload:
 
 ```sh
+# Linux
 cmake -S pkgstream -B build-pkgstream -G Ninja
+cmake --build build-pkgstream -j2
+
+# Windows (MinGW shown; MSVC is also supported)
+cmake -S pkgstream -B build-pkgstream -G Ninja -DCMAKE_CXX_COMPILER=g++
 cmake --build build-pkgstream -j2
 ```
 
-The output is `build-pkgstream/libpkgstream.so`. Put it in the runtime layout,
+The output is `build-pkgstream/libpkgstream.so` on Linux or
+`build-pkgstream/libpkgstream.dll` on Windows. Put it in the runtime layout,
 or point `ANYPS5_PKGSTREAM` at it. The launcher locates the installed library;
 the exact path can also be set in its advanced settings. The build also produces
 the CPU-only `pkgstream_cpu_test`.
 
 **Platform:** direct FPKG streaming through the in-tree `libpkgstream` is
-**Linux-only in v0.1.0**. The standalone target links `dl` and `pthread` and
-uses `<unistd.h>`; Windows would need a separate target and is not provided by
-this project file.
+built on both Linux (`libpkgstream.so`) and Windows (`libpkgstream.dll`) with
+the same C ABI. Linux links `dl`/`pthread`; Windows needs no extra system
+libraries. Build with GCC/Clang on Linux or MinGW/MSVC on Windows.
 
-**Reproducibility:** the documented build used **GCC 16.2.1**. The `.so` is
-reproducible only with the documented compiler/toolchain; a different compiler
+**Reproducibility:** the documented Linux build used **GCC 16.2.1**. The
+library is reproducible only with the documented compiler/toolchain; a different compiler
 produces different bytes. In particular, CI `g++-14` may differ from the
 documented GCC 16.2.1 build. Record `g++ --version`, CMake and Ninja versions
 with any hash you publish, and do not treat a hash from another toolchain as the
 same artifact.
 
 Direct streaming is opened only when `ANYPS5_PKG` names a package. At run time
-the loader uses the path in `ANYPS5_PKGSTREAM` if set; otherwise it searches for
-`libpkgstream.so` through the dynamic loader's library path (for example
-`LD_LIBRARY_PATH`, RUNPATH or the system loader configuration), not the shell
-`PATH`.
+the loader uses the path in `ANYPS5_PKGSTREAM` if set; otherwise it searches
+for `libpkgstream.so` on Linux (through `LD_LIBRARY_PATH`, RUNPATH or the system
+loader configuration) or `libpkgstream.dll` on Windows (the runtime directory
+and `PATH`).
 
 ### Provenance and licence
 
@@ -275,7 +281,7 @@ cache; a full extraction is **not required**. A prepared `app0/` tree or
 
 ### Older prebuilt copies
 
-A `libpkgstream.so` built before the in-tree shim's exception hardening may
+A libpkgstream library built before the in-tree shim's exception hardening may
 abort on a failed package open instead of returning a clean error. Build the
 current `libpkgstream` target rather than reusing an old prebuilt copy. A build
 from current source is the supported path.

@@ -29,9 +29,9 @@ private and are not compatibility references.
   decoded-block cache and bounded read-ahead, as an alternative to a fully
   extracted tree. `libpkgstream` is built from vendored KytyPS5 package-reader
   sources under `core/kyty/common/pkg/**` plus the in-tree shim, via the
-  `libpkgstream` target. It is **Linux-only in v0.1.0** (no Windows target), and
-  the documented GCC 16.2.1 build is the reproducibility reference; CI
-  `g++-14` may produce different bytes.
+  `libpkgstream` target. It builds on Linux (`libpkgstream.so`) and Windows
+  (`libpkgstream.dll`) with the same C ABI; the documented GCC 16.2.1 build is
+  the reproducibility reference, and CI `g++-14` may produce different bytes.
 - Persistent shader-store, Vulkan pipeline-cache, per-pipeline-binary and
   driver-disk-cache handling with documented invalidation rules.
 - Hardware-aware feature selection for sparse binding, native ray tracing,
@@ -44,6 +44,12 @@ private and are not compatibility references.
   portable baseline (see [BUILDING.md](BUILDING.md#instruction-set-target-anyps5_march)).
 - `KYTY_PIPELINE_CACHE_DIR` runtime setting to relocate the shader/pipeline
   cache. Unset or empty keeps the working-directory `_PipelineCache`.
+- Manual-only Linux and Windows build workflows that package and upload the
+  compiled runtime, plus separate manual test workflows. Linux runs launcher,
+  libpkgstream, CPU and lavapipe GPU tests in one build; Windows runs the CPU
+  suite by default and offers an opt-in self-hosted GPU job.
+- A release-first archive README and `docs/RELEASE_NOTES.md`, with the current
+  evidence and known limits linked from the first screen.
 
 ### Changed
 
@@ -56,6 +62,10 @@ private and are not compatibility references.
 - Polaris/RX 580-specific behaviour (for example the absence of
   fragment-shader barycentric and host-import limitations) is selected from the
   detected device/driver, not applied globally.
+- High and Custom launcher presets leave `KYTY_MEMORY_BUDGET_MB` unset (shown
+  as `0 = automatic`), so the runtime's device-derived budget applies instead
+  of a second, tighter launcher cap. Potato, Low and Medium keep their
+  conservative shares.
 - The image-allocation path retries an unrestricted spill fallback when the
   host-only filter fails, fixing a depth-image allocation stop seen on the
   reference machine (`edd5ee2151b`). This is a general allocator fix, not a
@@ -97,10 +107,11 @@ cleanup, not rendering or performance improvements.
   title reaches real rendering on the reference machine, but world load can
   exhaust host RAM because imports pin guest pages. The unvalidated
   import-residency work is not part of v0.1.0.
-- Local GPU/runtime testing for this preparation session is suspended after
-  machine-check exceptions. This is a safety restriction on the preparation
-  machine, not a permanent project limitation. No GPU validation is claimed for
-  configurations that were not run.
+- GPU/runtime testing was resumed on the reference machine. Several runs
+  reached real rendering with no new machine-check event. High-memory-budget
+  runs still exposed an open 512x512 D16 image-allocation failure and host-RAM
+  exhaustion during world load. No GPU validation is claimed for configurations
+  that were not run.
 - No stable-compatibility list. "Reached rendering" is not "playable".
 - Sparse binding and a sufficiently large sparse guest mirror are required; a
   device without them is refused.

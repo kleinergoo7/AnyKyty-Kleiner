@@ -136,10 +136,10 @@ def build_launch_context(profile: Profile, config: AppConfig, hardware: Hardware
             f"The selected FPKG is not readable: {package} ({error}). Check file permissions "
             "and that it is a regular package. The launcher does not modify it.") from error
 
-    from .pkgstream import locate_libpkgstream
+    from .pkgstream import LIBPKGSTREAM_FILENAME, locate_libpkgstream
     library_check = locate_libpkgstream(
         config.libpkgstream_path, config.source_root, expected_sha256=config.libpkgstream_sha256,
-        extra_candidates=[str(Path(app_elf).parent.parent / "libpkgstream.so")])
+        extra_candidates=[str(Path(app_elf).parent.parent / LIBPKGSTREAM_FILENAME)])
     if not library_check.ok:
         raise LaunchError(library_check.message)
     libpkgstream = library_check.path

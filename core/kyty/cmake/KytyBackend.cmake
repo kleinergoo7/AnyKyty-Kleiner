@@ -101,13 +101,27 @@ ExternalProject_Add(kyty_gpu
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target kyty_gpu_bundle --parallel ${ANYPS5_KYTY_JOBS}
     INSTALL_COMMAND ""
     BUILD_ALWAYS ON
-    BUILD_BYPRODUCTS ${ANYPS5_KYTY_ARCHIVES}
     EXCLUDE_FROM_ALL ON
 )
+
+# The kyty_gpu external project writes several archives.  ExternalProject's
+# BUILD_BYPRODUCTS only registered the first one here, so a clean build had no
+# rule for the SPIRV-Tools archives when libSceAgcDriver linked them by path.
+# Give every archive an explicit output rule that waits for kyty_gpu.
+foreach(_kytyArchive IN LISTS ANYPS5_KYTY_ARCHIVES)
+    add_custom_command(
+        OUTPUT "${_kytyArchive}"
+        COMMAND "${CMAKE_COMMAND}" -E true
+        DEPENDS kyty_gpu
+        COMMENT "kyty_gpu has produced ${_kytyArchive}"
+        VERBATIM)
+endforeach()
+add_custom_target(kyty_archives DEPENDS ${ANYPS5_KYTY_ARCHIVES})
 
 add_library(anyps5_kyty_gpu INTERFACE)
 add_library(Kyty::gpu ALIAS anyps5_kyty_gpu)
 add_dependencies(anyps5_kyty_gpu kyty_gpu)
+add_dependencies(anyps5_kyty_gpu kyty_archives)
 target_include_directories(anyps5_kyty_gpu
     INTERFACE
         "${PROJECT_SOURCE_DIR}/core/kyty"

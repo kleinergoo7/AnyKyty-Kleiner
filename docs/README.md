@@ -33,11 +33,11 @@ particular title reaches gameplay.
 - **The Kyty Vulkan core.** PM4 command processing, resource resolution, draw
   and dispatch recording, shader translation to SPIR-V, ray-tracing paths and
   presentation. It is the only GPU driver in this release.
-- **Direct FPKG streaming.** With `ANYPS5_PKG` and `libpkgstream.so`, game data
+- **Direct FPKG streaming.** With `ANYPS5_PKG` and the `libpkgstream` library, game data
   is read from the package through a decoded-block cache instead of being fully
   extracted first. `libpkgstream` is built from the vendored package-reader
-  sources under `core/kyty/common/pkg/**` plus the in-tree shim; it is
-  **Linux-only in v0.1.0** (Windows needs a separate target). The documented
+  sources under `core/kyty/common/pkg/**` plus the in-tree shim; it is built on Linux (`libpkgstream.so`) and Windows (`libpkgstream.dll`) with
+  the same C ABI. The documented
   build used GCC 16.2.1; CI `g++-14` may produce a different binary. See
   [the build section](BUILDING.md#package-streaming-library-libpkgstreamso).
   `app0.zar` remains an alternative for prepared trees.
@@ -104,11 +104,10 @@ to the reference machine.
 | **Untested** | No direct evidence for v0.1.0. It may work; do not assume it does. | Intel ANV/Windows, AMDVLK, many CPU/RAM/VRAM combinations |
 
 The evidence basis, including the limits of local testing, is in
-[COMPATIBILITY.md](COMPATIBILITY.md). The short version: local GPU/runtime
-testing for this preparation session is suspended after machine-check
-exceptions on the build machine. That is a safety restriction on **this
-machine**, not a permanent limitation of AnyKyty and not evidence about any
-other system.
+[COMPATIBILITY.md](COMPATIBILITY.md). The short version: the reference RX 580 /
+RADV machine reached real rendering in several runs with no new machine-check
+event, but sustained gameplay is not demonstrated and high-memory-budget runs
+exposed open allocation and host-RAM limits.
 
 ## Quick start
 

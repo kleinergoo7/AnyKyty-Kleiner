@@ -4,7 +4,10 @@ if(CMAKE_HOST_APPLE AND NOT ANYPS5_RELINKER_ONLY)
     set(CMAKE_OSX_ARCHITECTURES x86_64 CACHE STRING "Architectures built on macOS")
 endif()
 project(Relinker CXX)
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_GNU_SOURCE -include unistd.h -include sys/syscall.h")
+if(NOT WIN32)
+    # POSIX host headers; MinGW has no sys/syscall.h.
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_GNU_SOURCE -include unistd.h -include sys/syscall.h")
+endif()
 
 set(ANYPS5_TEST_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
 if(MINGW)
@@ -1296,8 +1299,11 @@ endif()
 
 add_subdirectory(core/Decoder/Jpeg)
 add_subdirectory(core/Decoder/Png)
-add_subdirectory(core/libs)
+# KytyBackend defines cache options (notably ANYPS5_KYTY_THIN_LTO) that
+# core/libs reads. Include it before entering the subdirectory so those
+# variables are visible in its directory scope.
 include(core/kyty/cmake/KytyBackend.cmake)
+add_subdirectory(core/libs)
 add_subdirectory(core/relinker)
 add_subdirectory(tools/library-oracle)
 if(ANYPS5_LTO AND ANYPS5_LTO_EXCLUDE)

@@ -24,11 +24,12 @@ experimental developer preview, and "it starts" is not a compatibility claim.
 - **A build or a release archive.** If you are building, follow
   [BUILDING.md](BUILDING.md). If you have an archive, continue here.
 
-> **Local testing note.** GPU/runtime testing on the preparation machine was
-> suspended after machine-check exceptions (bank 5 and an uncorrected bank 12).
-> That restriction applies to **this machine and this session only**. It is not
-> a property of AnyKyty and says nothing about your hardware. Do not infer that
-> a configuration was validated because it is listed here.
+> **Tested scope.** The reference RX 580 / RADV machine reached real rendering
+> in several runs, with no new machine-check event. Sustained gameplay is still
+> not demonstrated, and high-memory-budget runs exposed an unresolved image
+> allocation failure and host-RAM exhaustion (see
+> [KNOWN_ISSUES.md](KNOWN_ISSUES.md)). Do not infer that a configuration was
+> validated because it is listed here.
 
 ## 2. Install without disturbing the system
 
@@ -103,12 +104,12 @@ edit environment variables by hand.
    executable are checked before the window opens. Failures are reported in the
    launcher with the underlying message and a log path.
 
-**Package streaming library.** `libpkgstream.so` is built from source in this
+**Package streaming library.** The `libpkgstream` library is built from source in this
 repository (vendored GPL-2.0-only KytyPS5 package-reader code under
 `core/kyty/common/pkg/**` plus the in-tree shim). Build it with
 `cmake -S pkgstream -B build-pkgstream -G Ninja` then
-`cmake --build build-pkgstream -j2`; the target is `libpkgstream`. This path is
-**Linux-only in v0.1.0**; Windows would need a separate target. A release
+`cmake --build build-pkgstream -j2`; the target is `libpkgstream`. This path builds for Linux (`libpkgstream.so`) and Windows
+(`libpkgstream.dll`). A release
 archive may include the built library, while the git repository stays
 source-only. The documented build used GCC 16.2.1, so CI `g++-14` may produce a
 different binary. A full extraction is not required. Older
@@ -185,9 +186,12 @@ The default budget is **adaptive**, not a fixed number:
   than failing the allocation where the backend allows it.
 - Host-side guest-heap retention and pipeline-compile admission have their own
   limits, derived from available memory.
-- The launcher lets you cap the device budget and the host-side caches in
-  **Advanced**. Lower is not always better: a device budget set too low can push
-  allocations into host-visible memory and increase system RAM pressure.
+- `0` in **Advanced → Memory budget** means automatic: the launcher leaves the
+  device budget unset and the runtime uses its own device-derived limit. High
+  and Custom presets use this by default, so the launcher does not impose a
+  second cap on a fast card. Lower is not always better: a device budget set too
+  low can push allocations into host-visible memory and increase system RAM
+  pressure.
 
 The reference machine's values are not defaults. Use the launcher's detected
 values unless you are testing a specific theory.

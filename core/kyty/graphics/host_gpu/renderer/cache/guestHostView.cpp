@@ -221,10 +221,15 @@ GuestHostView::GuestHostView(GraphicContext& graphics, CommandScheduler& schedul
 		dma_buf_missing = "the device does not enable VK_EXT_external_memory_dma_buf";
 	}
 #endif
+#ifdef __linux__
+	const bool dma_buf_exporter = m_dma_buf_exporter >= 0;
+#else
+	const bool dma_buf_exporter = false;
+#endif
 	const HostImportCapabilities capabilities {
 	    .host_pointer     = m_host_pointer_import,
 	    .dma_buf          = dma_buf_allowed && graphics.external_memory_dma_buf_enabled,
-	    .dma_buf_exporter = m_dma_buf_exporter >= 0,
+	    .dma_buf_exporter = dma_buf_exporter,
 	};
 	const auto import_path = PreferredHostImport(capabilities);
 	m_enabled              = import_path != HostImportPath::None;
@@ -692,7 +697,7 @@ bool GuestHostView::ImportPieceDirect(uint8_t* host, uint64_t guest, uint64_t by
 	if (allocated != vk::Result::eSuccess || bound != vk::Result::eSuccess) {
 		const auto why = fmt::format("the driver refused its host pages through {} (allocate {}, bind {}, type {}, "
 		                             "type bits 0x{:x})",
-		                             handle == DmaBufHandle ? "DMA-BUF" : "a host pointer", vk::to_string(allocated),
+		                             handle == ImportHandle ? "a host pointer" : "DMA-BUF", vk::to_string(allocated),
 		                             vk::to_string(bound), type, memory_type_bits);
 		Destroy(import);
 		Refuse(guest, bytes, why.c_str());

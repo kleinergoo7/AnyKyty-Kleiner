@@ -734,6 +734,53 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 				}
 			}
 		}
+		if (result != vk::Result::eSuccess && spill_allocator != nullptr) {
+			// Diagnostic + last resort: separate vkCreateImage from memory
+			// allocation, then retry once after waiting and freeing recycled
+			// images. A depth image can fail here under long-run pressure.
+			VkImage probe = VK_NULL_HANDLE;
+			const auto vk_device = static_cast<VkDevice>(device);
+			const auto pfn_create = reinterpret_cast<PFN_vkCreateImage>(device.getProcAddr("vkCreateImage"));
+			const auto pfn_get = reinterpret_cast<PFN_vkGetImageMemoryRequirements>(device.getProcAddr("vkGetImageMemoryRequirements"));
+			const auto pfn_destroy = reinterpret_cast<PFN_vkDestroyImage>(device.getProcAddr("vkDestroyImage"));
+			const auto pfn_wait = reinterpret_cast<PFN_vkDeviceWaitIdle>(device.getProcAddr("vkDeviceWaitIdle"));
+			if (pfn_create != nullptr && pfn_get != nullptr && pfn_destroy != nullptr) {
+				const VkResult probe_result = pfn_create(vk_device, create, nullptr, &probe);
+				if (probe_result == VK_SUCCESS && probe != VK_NULL_HANDLE) {
+					VkMemoryRequirements requirements {};
+					pfn_get(vk_device, probe, &requirements);
+					std::fprintf(stderr,
+					             "[kyty-image-alloc] probe: vkCreateImage ok size=%llu alignment=%llu "
+					             "typeBits=0x%x extent=%ux%u\n",
+					             static_cast<unsigned long long>(requirements.size),
+					             static_cast<unsigned long long>(requirements.alignment),
+					             requirements.memoryTypeBits, create->extent.width, create->extent.height);
+					pfn_destroy(vk_device, probe, nullptr);
+				} else {
+					std::fprintf(stderr,
+					             "[kyty-image-alloc] probe: vkCreateImage failed result=%d extent=%ux%u\n",
+					             static_cast<int>(probe_result), create->extent.width, create->extent.height);
+				}
+			}
+			if (pfn_wait != nullptr) (void)pfn_wait(vk_device);
+			DestroyRecycledImages(allocator);
+			VmaAllocationCreateInfo retry_info {};
+			retry_info.flags          = 0;
+			retry_info.usage          = VMA_MEMORY_USAGE_AUTO;
+			retry_info.memoryTypeBits = 0;
+			retry_info.priority       = memory_priority_ext_enabled ? main_priority : 0.0f;
+			const auto retry_result = vmaCreateImage(spill_allocator, create, &retry_info, &native_image,
+			                                         &image.allocation, &info);
+			result = static_cast<vk::Result>(retry_result);
+			if (result == vk::Result::eSuccess) {
+				image.spilled = true;
+				std::fprintf(stderr,
+				             "[kyty-image-alloc] recovered after idle+trim extent=%ux%u type=%u size=%llu\n",
+				             create->extent.width, create->extent.height, info.memoryType,
+				             static_cast<unsigned long long>(info.size));
+			}
+		}
+
 		if (result != vk::Result::eSuccess) {
 			std::fprintf(
 			    stderr,

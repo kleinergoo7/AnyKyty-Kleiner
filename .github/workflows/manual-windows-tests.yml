@@ -1,0 +1,200 @@
+name: Manual Windows tests
+
+# Manual-only Windows test suite. Separate from the build workflow.
+# Tests build from source; ccache restore-keys reuse objects from the matching
+# Windows build workflow. The GPU job needs a self-hosted Vulkan runner.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to test
+        required: true
+        default: main
+        type: string
+      march:
+        description: Generic x86-64 target
+        required: true
+        default: x86-64-v3
+        type: choice
+        options: [x86-64, x86-64-v2, x86-64-v3, native]
+      upload_artifact:
+        description: Upload the test logs
+        required: true
+        default: true
+        type: boolean
+      run_gpu:
+        description: Run the self-hosted Windows GPU job
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-windows-tests-${{ inputs.ref }}-${{ inputs.march }}
+  cancel-in-progress: false
+
+env:
+  WINLIBS_RELEASE: 15.2.0posix-14.0.0-ucrt-r7
+  WINLIBS_ZIP: winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
+  WINLIBS_SHA256: cb2fbad6162540cdf5e1facdce08d4dac359e8cf64f7f696a99274291763b815
+
+jobs:
+  windows-tests:
+    name: Windows CPU tests
+    runs-on: windows-latest
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out ${{ inputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Point CMake at the CA bundle of Git for Windows
+        run: |
+          for prefix in ucrt64 mingw64; do
+            bundle="C:/Program Files/Git/$prefix/etc/ssl/certs/ca-bundle.crt"
+            if [ -f "$bundle" ]; then echo "SSL_CERT_FILE=$bundle" >> "$GITHUB_ENV"; exit 0; fi
+          done
+          echo "::error::No CA bundle found in Git for Windows"; exit 1
+
+      - name: Cache the pinned MinGW toolchain
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: C:\winlibs
+          key: ${{ env.WINLIBS_ZIP }}
+
+      - name: Download the pinned MinGW toolchain
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/winlibs.zip" \
+            "https://github.com/brechtsanders/winlibs_mingw/releases/download/$WINLIBS_RELEASE/$WINLIBS_ZIP"
+          echo "$WINLIBS_SHA256  $RUNNER_TEMP/winlibs.zip" | sha256sum -c -
+          7z x "$RUNNER_TEMP/winlibs.zip" -oC:/winlibs >/dev/null
+      - name: Put MinGW on PATH
+        run: echo 'C:\winlibs\mingw64\bin' >> "$GITHUB_PATH"
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          key: manual-windows-tests-${{ inputs.march }}
+          restore-keys: |
+            manual-windows-build-${{ inputs.march }}-true
+            manual-windows-build-${{ inputs.march }}-
+          max-size: 3G
+          save: true
+
+      - name: Configure tests
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON \
+            -DANYPS5_MARCH=${{ inputs.march }} \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build tests
+        run: cmake --build build --parallel 4 2>&1 | tee build-tests.log
+
+      - name: Build libpkgstream.dll and its CPU test
+        run: |
+          cmake -S pkgstream -B build/pkgstream -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
+          ./build/pkgstream/pkgstream_cpu_test.exe
+
+      - name: Run launcher CPU tests
+        run: |
+          cd launcher
+          python -m unittest discover -s tests -v 2>&1 | tee ../launcher-tests.log
+
+      - name: Run CPU-only tests
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 300 --no-tests=error \
+            -E '^(conventions_git_errors|test_script_registration|tool_script_modes)$' \
+            --output-junit ctest-windows.xml 2>&1 | tee ctest-windows.log
+
+      - name: Upload test logs
+        if: always() && inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anykyty-windows-tests-${{ github.run_id }}
+          path: |
+            build-tests.log
+            launcher-tests.log
+            ctest-windows.log
+            ctest-windows.xml
+          if-no-files-found: warn
+
+      - name: ccache statistics
+        if: always()
+        run: ccache -s || true
+
+  gpu-windows:
+    name: Windows full GPU tests (self-hosted)
+    # Opt-in: requires a self-hosted Windows runner with a real Vulkan GPU and
+    # labels [self-hosted, windows, x64, gpu]. Without such a runner the job is
+    # skipped, so the default CPU suite can still finish successfully.
+    if: inputs.run_gpu
+    runs-on: [self-hosted, windows, x64, gpu]
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out ${{ inputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+            -DANYPS5_MARCH=${{ inputs.march }} \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build all targets
+        run: cmake --build build --parallel 4 2>&1 | tee build-gpu.log
+
+      - name: Build libpkgstream.dll and run its CPU test
+        run: |
+          cmake -S pkgstream -B build/pkgstream -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
+          ./build/pkgstream/pkgstream_cpu_test.exe
+
+      - name: Run launcher CPU tests
+        run: |
+          cd launcher
+          python -m unittest discover -s tests -v 2>&1 | tee ../launcher-gpu-tests.log
+
+      - name: Run all shim/GPU tests
+        run: |
+          ctest --test-dir build -R '^kyty_shim_' \
+            --output-on-failure --timeout 3600 --no-tests=error \
+            --output-junit ctest-gpu.xml 2>&1 | tee ctest-gpu.log
+
+      - name: Upload GPU test logs
+        if: always() && inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anykyty-windows-gpu-tests-${{ github.run_id }}
+          path: |
+            build-gpu.log
+            launcher-gpu-tests.log
+            ctest-gpu.log
+            ctest-gpu.xml
+          if-no-files-found: warn

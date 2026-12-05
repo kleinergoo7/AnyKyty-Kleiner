@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from anykyty_launcher.pkgstream import (PkgStream, PkgStreamError, SELF_MAGIC,
+from anykyty_launcher.pkgstream import (LIBPKGSTREAM_FILENAME, PkgStream, PkgStreamError, SELF_MAGIC,
                                        TESTED_LIBPKGSTREAM_DATE, TESTED_LIBPKGSTREAM_SHA256,
                                        check_libpkgstream, detect_magic, discover_package,
                                        find_libpkgstream, locate_libpkgstream, parse_sfo)
@@ -86,14 +86,14 @@ class PackageTests(unittest.TestCase):
 
     def test_find_libpkgstream(self):
         with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "libpkgstream.so"
+            path = Path(temporary) / LIBPKGSTREAM_FILENAME
             path.write_bytes(b"not a real library")
             self.assertEqual(find_libpkgstream(str(path)), str(path))
             self.assertEqual(find_libpkgstream("", "", env={}, extra_candidates=[]), "")
 
     def test_shipped_library_check(self):
         with tempfile.TemporaryDirectory() as temporary:
-            library = Path(temporary) / "libpkgstream.so"
+            library = Path(temporary) / LIBPKGSTREAM_FILENAME
             library.write_bytes(b"shipped runtime library bytes")
             digest = sha256_file(library)
             check = check_libpkgstream(library, digest)
@@ -121,7 +121,7 @@ class PackageTests(unittest.TestCase):
             install = Path(temporary) / "release"
             runtime = install / "runtime"
             runtime.mkdir(parents=True)
-            library = runtime / "libpkgstream.so"
+            library = runtime / LIBPKGSTREAM_FILENAME
             library.write_bytes(b"shipped runtime library")
             self.assertEqual(find_libpkgstream("", "", env={}, install_root=install),
                              str(library))
@@ -132,7 +132,7 @@ class PackageTests(unittest.TestCase):
             self.assertEqual(override.path, str(library))
             missing = locate_libpkgstream("", "", env={}, install_root=Path(temporary) / "empty")
             self.assertFalse(missing.ok)
-            self.assertIn("runtime/libpkgstream.so", missing.message)
+            self.assertIn(f"runtime/{LIBPKGSTREAM_FILENAME}", missing.message)
             broken_override = locate_libpkgstream(
                 "", "", env={"ANYPS5_PKGSTREAM": str(Path(temporary) / "broken.so")},
                 install_root=install)
@@ -141,7 +141,7 @@ class PackageTests(unittest.TestCase):
 
     def test_missing_package_is_actionable(self):
         with tempfile.TemporaryDirectory() as temporary:
-            library = Path(temporary) / "libpkgstream.so"
+            library = Path(temporary) / LIBPKGSTREAM_FILENAME
             library.write_bytes(b"not a real library")
             with self.assertRaises(PkgStreamError) as caught:
                 PkgStream(library, Path(temporary) / "missing.pkg")

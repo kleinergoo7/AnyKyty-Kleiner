@@ -1,0 +1,165 @@
+name: Manual Linux build
+
+# Manual-only Linux build. Builds, packages and uploads the compiled runtime.
+# Tests live in "Manual Linux tests". CPU-only; no GPU device is used.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to build
+        required: true
+        default: main
+        type: string
+      mode:
+        description: Build scope
+        required: true
+        default: full
+        type: choice
+        options: [full, relinker]
+      march:
+        description: Generic x86-64 target (native is opt-in)
+        required: true
+        default: x86-64-v3
+        type: choice
+        options: [x86-64, x86-64-v2, x86-64-v3, native]
+      optimize:
+        description: Enable interprocedural optimization (LTO)
+        required: true
+        default: true
+        type: boolean
+      upload_artifact:
+        description: Upload the compiled build
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manual-linux-${{ inputs.ref }}-${{ inputs.mode }}-${{ inputs.march }}
+  cancel-in-progress: false
+
+env:
+  VERSION: v0.1.0
+  CCACHE_COMPRESS: "true"
+  CCACHE_SLOPPINESS: "time_macros,include_file_mtime,include_file_ctime"
+  CCACHE_BASEDIR: ${{ github.workspace }}
+
+jobs:
+  linux:
+    name: Linux ${{ inputs.mode }} build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Check out ${{ inputs.ref }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install CPU-only build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-14 g++-14 cmake ninja-build pkg-config ccache ca-certificates \
+            git python3 python3-tk \
+            libx11-dev libxext-dev libxrandr-dev libxkbcommon-dev libwayland-dev \
+            libegl-dev libdecor-0-dev libxcursor-dev libxi-dev libxfixes-dev \
+            libxinerama-dev libxss-dev libxxf86vm-dev libudev-dev libdrm-dev libgbm-dev \
+            libasound2-dev libpulse-dev libpipewire-0.3-dev \
+            libvulkan1 libvulkan-dev
+          ccache --version | head -1
+
+      - name: Restore ccache
+        uses: hendrikmuhs/ccache-action@v1.2.24
+        with:
+          key: manual-linux-build-${{ inputs.mode }}-${{ inputs.march }}-${{ inputs.optimize }}
+          restore-keys: |
+            manual-linux-build-${{ inputs.mode }}-${{ inputs.march }}-
+            manual-linux-build-
+          max-size: 5G
+          save: true
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          extra=()
+          if [ "${{ inputs.optimize }}" = "true" ]; then extra+=(-DANYPS5_LTO=ON); fi
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DANYPS5_MARCH=${{ inputs.march }} \
+            -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DANYPS5_KYTY_JOBS=2 "${extra[@]}"
+
+      - name: Inspect Kyty archive build rules
+        run: |
+          set -euo pipefail
+          grep -E 'ANYPS5_KYTY_(THIN_LTO|PGO):' build/CMakeCache.txt || true
+          echo '--- archive rules ---'
+          grep -n 'SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a' build/build.ninja | head -10 || true
+          echo '--- driver link inputs ---'
+          grep -n 'build core/libs/libs/unpatched/libSceAgcDriver.prx:' build/build.ninja | head -1 |
+            tr ' ' '\n' | grep -E 'SPIRV|libkyty_gpu|libfmt|libxxhash|libTracy' || true
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.mode }}" = "full" ]; then
+            cmake --build build --target kyty_gpu libs relinker --parallel 4 2>&1 | tee build.log
+          else
+            cmake --build build --target relinker --parallel 4 2>&1 | tee build.log
+          fi
+
+      - name: Build libpkgstream and its CPU smoke test
+        if: inputs.mode == 'full'
+        run: |
+          cmake -S pkgstream -B build/pkgstream -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++-14 \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/pkgstream --target libpkgstream pkgstream_cpu_test --parallel 4
+          ./build/pkgstream/pkgstream_cpu_test
+
+      - name: Package compiled builds
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          if [ "${{ inputs.mode }}" = "full" ]; then
+            python3 tools/package_release.py --platform linux --build build \
+              --output dist --version "$VERSION"
+            root="dist/AnyKyty-${VERSION}-linux-x86_64"
+            mkdir -p "$root/libs"
+            install -m 0755 build/core/relinker/relinker "$root/relinker"
+            find build/core/libs/libs -maxdepth 1 -type f \
+              \( -name '*.prx' -o -name 'libmimalloc.so' -o -name 'libTracyClient.so*' \) \
+              -exec install -m 0644 {} "$root/libs/" \;
+            install -m 0755 build/pkgstream/libpkgstream.so "$root/libs/libpkgstream.so"
+            cp -a launcher "$root/launcher"
+            cp -a docs "$root/docs"
+            tar -C dist -czf "dist/AnyKyty-${VERSION}-linux-x86_64.tar.gz" "AnyKyty-${VERSION}-linux-x86_64"
+          else
+            root="dist/AnyKyty-${VERSION}-relinker-linux-x86_64"
+            mkdir -p "$root"
+            install -m 0755 build/core/relinker/relinker "$root/relinker"
+            tar -C dist -czf "dist/AnyKyty-${VERSION}-relinker-linux-x86_64.tar.gz" "AnyKyty-${VERSION}-relinker-linux-x86_64"
+          fi
+          ( cd dist && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs -r sha256sum > SHA256SUMS )
+          ls -lh dist
+
+      - name: Upload compiled build
+        if: always() && inputs.upload_artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: anykyty-linux-${{ inputs.mode }}-${{ inputs.march }}-${{ github.run_id }}
+          path: dist/*
+          if-no-files-found: warn
+
+      - name: ccache statistics
+        if: always()
+        run: ccache -s || true

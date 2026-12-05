@@ -4,18 +4,22 @@
 
 **PS5 games as native Linux and Windows programs, with the Kyty graphics core on Vulkan.**
 
-[![CI](https://img.shields.io/github/actions/workflow/status/simnJS/AnyPS5/anykyty.yml?branch=AnyKyty&label=CI&logo=githubactions&logoColor=white)](https://github.com/simnJS/AnyPS5/actions/workflows/anykyty.yml)
+[![Manual Linux build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Public/manual-linux.yml?branch=main&event=workflow_dispatch&label=Linux%20build)](https://github.com/kleinergoo7/AnyKyty-Public/actions/workflows/manual-linux.yml)
+[![Manual Windows build](https://img.shields.io/github/actions/workflow/status/kleinergoo7/AnyKyty-Public/manual-windows.yml?branch=main&event=workflow_dispatch&label=Windows%20build)](https://github.com/kleinergoo7/AnyKyty-Public/actions/workflows/manual-windows.yml)
 [![Licence: GPL-2.0](https://img.shields.io/badge/licence-GPL--2.0-blue)](LICENSE)
-[![Platforms: Linux, Windows](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-0a7bbb)](docs/dev/START_HERE.md#build)
+[![Platforms: Linux, Windows](https://img.shields.io/badge/platforms-Linux%20%7C%20Windows-0a7bbb)](docs/BUILDING.md)
 [![GPUs: NVIDIA, AMD](https://img.shields.io/badge/GPUs-NVIDIA%20%7C%20AMD-555555)](#status)
-[![Good first issues](https://img.shields.io/github/issues/simnJS/AnyPS5/good%20first%20issue?label=good%20first%20issues&color=7057ff)](https://github.com/simnJS/AnyPS5/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
-[![Discussions](https://img.shields.io/github/discussions/simnJS/AnyPS5?label=discussions)](https://github.com/simnJS/AnyPS5/discussions)
-[![Managed with HangarAI](https://img.shields.io/badge/managed%20with-HangarAI-7aa2f7?labelColor=14151d&logo=data:image/svg%2bxml;base64,77u/PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxMDI0IDEwMjQiIHdpZHRoPSIxMDI0IiBoZWlnaHQ9IjEwMjQiIHJvbGU9ImltZyIgYXJpYS1sYWJlbD0iSGFuZ2FyQUkiPgogIDxkZWZzPgogICAgPGxpbmVhckdyYWRpZW50IGlkPSJ0aWxlIiB4MT0iMCIgeTE9IjAiIHgyPSIwLjQyIiB5Mj0iMSI+CiAgICAgIDxzdG9wIG9mZnNldD0iMCIgc3RvcC1jb2xvcj0iIzI0MjczOSIgLz4KICAgICAgPHN0b3Agb2Zmc2V0PSIxIiBzdG9wLWNvbG9yPSIjMTQxNTFkIiAvPgogICAgPC9saW5lYXJHcmFkaWVudD4KICA8L2RlZnM+CiAgPHJlY3Qgd2lkdGg9IjEwMjQiIGhlaWdodD0iMTAyNCIgZmlsbD0idXJsKCN0aWxlKSIgLz4KICA8cmVjdCB4PSIyMDAiIHk9IjIwMCIgd2lkdGg9IjI2MCIgaGVpZ2h0PSI2MjQiIGZpbGw9IiM3YWEyZjciIC8+CiAgPHJlY3QgeD0iNTM4IiB5PSIyMDAiIHdpZHRoPSIyODYiIGhlaWdodD0iMjYwIiBmaWxsPSIjYzBjYWY1IiAvPgogIDxyZWN0IHg9IjUzOCIgeT0iNTM4IiB3aWR0aD0iMjg2IiBoZWlnaHQ9IjI4NiIgZmlsbD0iI2MwY2FmNSIgLz4KPC9zdmc+Cg==)](https://hangarai.dev)
 
-
-**[Start here](docs/dev/START_HERE.md)** · **[Map of work](https://github.com/simnJS/AnyPS5/issues/708)** · **[Precook a title](docs/user/PRECOOK.md)** · **[Report a title](https://github.com/simnJS/AnyPS5/issues/new?template=anykyty_game_test.yml)** · **[Architecture](docs/dev/ARCHITECTURE.md)**
+**[Release notes](docs/RELEASE_NOTES.md)** · **[Quick start](docs/QUICKSTART.md)** · **[Compatibility](docs/COMPATIBILITY.md)** · **[Known issues](docs/KNOWN_ISSUES.md)** · **[Build from source](docs/BUILDING.md)** · **[Architecture](docs/dev/ARCHITECTURE.md)**
 
 </div>
+
+> **v0.1.0 Experimental Developer Preview (5 December 2026).** This is a
+> developer preview, not a stable release. The reference RX 580 / RADV machine
+> reaches real rendering, but sustained gameplay is not demonstrated. Read the
+> [release notes](docs/RELEASE_NOTES.md) and
+> [known issues](docs/KNOWN_ISSUES.md) before launching a title. No game content
+> is included.
 
 AnyKyty takes a PS5 game you dumped yourself and turns it into a program your PC runs directly: no emulator, no virtual machine. The [AnyPS5](https://github.com/boykopovar/AnyPS5) [relinker](core/relinker) converts the game once, AnyPS5's [system libraries](core/libs/prx) answer its calls, and the Kyty graphics core turns its GPU work into Vulkan. It is young and experimental, built from source, and moving fast.
 

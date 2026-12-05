@@ -34,6 +34,14 @@ add_library(libSceAgcDriver SHARED EXCLUDE_FROM_ALL
         ${kytyShimSources}
 )
 add_dependencies(libSceAgcDriver agc_trace_revision)
+if(TARGET kyty_gpu)
+    # The Kyty archives are consumed as plain file paths below; make sure the
+    # external kyty_gpu project has produced them before libSceAgcDriver links.
+    add_dependencies(libSceAgcDriver kyty_gpu)
+endif()
+if(TARGET kyty_archives)
+    add_dependencies(libSceAgcDriver kyty_archives)
+endif()
 target_include_directories(libSceAgcDriver PRIVATE
         ${LIBS_INCLUDE_DIR} ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/core/kyty
@@ -60,13 +68,18 @@ if(WIN32 AND NOT ANYPS5_KYTY_DLL)
     target_link_libraries(libSceAgcDriver PRIVATE "$<TARGET_PROPERTY:Kyty::gpu,ANYPS5_KYTY_ZSTD_ARCHIVE>")
 endif()
 target_link_libraries(libSceAgcDriver PRIVATE "${CMAKE_BINARY_DIR}/core/kyty/libkyty_gpu.a" SDL2-static libc libkernel ${CMAKE_DL_LIBS})
-target_link_libraries(libSceAgcDriver PRIVATE
-    libzstd_static
-    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
-    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
-    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/fmt/libfmt.a"
-    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/xxHash/libxxhash.a"
-    "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/tracy/libTracyClient.a")
+target_link_libraries(libSceAgcDriver PRIVATE libzstd_static)
+if(NOT ANYPS5_KYTY_THIN_LTO)
+    # With ThinLTO the kyty_gpu external project pre-links these archives into
+    # libkyty_gpu.a. Linking them again by path is unnecessary and a clean
+    # build has no outer rule for them. Keep them for the non-LTO build.
+    target_link_libraries(libSceAgcDriver PRIVATE
+        "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
+        "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
+        "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/fmt/libfmt.a"
+        "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/xxHash/libxxhash.a"
+        "${CMAKE_BINARY_DIR}/core/kyty/3rdparty/tracy/libTracyClient.a")
+endif()
 target_link_options(libSceAgcDriver PRIVATE LINKER:--undefined=SDL_ShowMessageBox)
 configure_windows_unwind(libSceAgcDriver)
 if(ANYPS5_MARCH)

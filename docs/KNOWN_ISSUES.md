@@ -5,11 +5,12 @@ commit `0131a76014adbae567d84d4c92162fa04c993253`. "Open" means not fixed in
 this release. "Fixed" means the fix is in this base, though old caches or builds
 may still show the old behaviour.
 
-Local GPU/runtime testing for this preparation session is suspended after
-machine-check exceptions (bank 5 and an uncorrected bank 12). This is a
-**safety restriction on the preparation machine**, not a permanent limitation of
-AnyKyty. It also means v0.1.0 has less runtime evidence than its code paths
-suggest; absence from this list is not proof that something works.
+GPU/runtime testing was resumed on the reference machine after earlier
+machine-check events. Several v0.1.0 runs reached real rendering and no new
+machine-check event was observed. The reference runs also exposed the unresolved
+allocation and host-memory limits listed below. v0.1.0 still has less runtime
+evidence than its code paths suggest; absence from this list is not proof that
+something works.
 
 ## Blocking and high severity
 
@@ -79,6 +80,11 @@ similar device-loss message. v0.1.0 reports it as a GPU/device fault rather than
 "not implemented", and stops instead of submitting to a lost context. It does
 not recreate the device or resume rendering.
 
+On the reference RX 580 / RADV configuration with async pipelines disabled, one
+run ended in `ring gfx timeout` followed by a successful gfx soft reset. With
+async pipelines enabled the same workload reached a 512x512 D16 image
+allocation failure instead. No machine-check event accompanied either result.
+
 **Workaround:** restart. If it reproduces, capture the log, GPU/driver version,
 shader/pipeline activity and whether caches were cold. On RADV, some fast-linked
 pipeline paths are deliberately disabled; do not force them on.
@@ -122,6 +128,12 @@ The image allocator now retries a broader fallback when the host-only filter
 fails, and descriptor-pool demand can retire submitted pools at a safe boundary.
 Extreme VRAM pressure, driver fragmentation or a device-specific limit can still
 produce an allocation failure.
+
+On the reference RX 580 / RADV configuration, async pipelines combined with a
+4608 or 6144 MiB budget reached a reproducible `512x512x1` D16 image allocation
+failure (`format=124`, `usage=0x80027`); every fallback returned `-2`. A
+diagnostic build that probes the allocation and retries after an idle/trim pass
+did not reach that point before its run ended. This remains open in v0.1.0.
 
 **Workaround:** lower the device budget or reported resolution, close other GPU
 users, use a preset with more headroom, and report the full allocation message.
@@ -176,8 +188,10 @@ VR gameplay does not work.
 
 The project has historical reports of incorrect 3D scenes, startup stops,
 PM4-parser stops and GPU hangs on specific titles/engines. These are not
-v0.1.0 compatibility claims in either direction. Report a title with the
-evidence requested in
+v0.1.0 compatibility claims in either direction. On the reference RX 580 /
+RADV run, a 4608 MiB async-on diagnostic run also ended in a host SIGSEGV
+(null address, `app.elf+0x8bd7a40`) after about 172 s; no machine-check event
+accompanied it. Report a title with the evidence requested in
 [CONTRIBUTING.md](CONTRIBUTING.md#hardware-and-compatibility-reports).
 
 ### KI-14 — Add-ons and save-data behaviour are approximations
@@ -240,17 +254,15 @@ prepared `app0/` tree or `app0.zar` remains an alternative. Full extraction is
 not required for the streaming path. See
 [BUILDING.md](BUILDING.md#package-streaming-library-libpkgstreamso).
 
-### KI-19 — Direct FPKG streaming is Linux-only in v0.1.0
+### KI-19 — Windows direct streaming requires the Windows build
 
-**Severity:** medium on Windows  
-**Status:** platform limitation
+**Severity:** low  
+**Status:** resolved in v0.1.0; use the matching platform artifact
 
-The in-tree `libpkgstream` standalone target links `dl`/`pthread`, uses
-`<unistd.h>`, and has no Windows project. Direct FPKG streaming therefore does
-not run on Windows in v0.1.0. A separate Windows target would be required.
-
-**Workaround:** use a prepared `app0/` tree or `app0.zar` on Windows. Do not
-expect the Linux `libpkgstream.so` to load there.
+`pkgstream/CMakeLists.txt` builds `libpkgstream.so` on Linux and
+`libpkgstream.dll` on Windows with the same C ABI. Use the library built for
+the same platform and architecture as the emulator; a Linux `.so` cannot be
+loaded on Windows. The release archive contains the matching platform file.
 
 ### KI-20 — `libpkgstream.so` bytes depend on the compiler
 
