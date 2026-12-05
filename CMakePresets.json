@@ -1,0 +1,77 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "linux-release",
+      "displayName": "Linux full release (matches manual-linux.yml)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "OFF",
+        "ANYPS5_MARCH": "x86-64-v3",
+        "ANYPS5_MTUNE": "generic",
+        "ANYPS5_LTO": "ON",
+        "ANYPS5_LTO_JOBS": "4",
+        "ANYPS5_LTO_LINK_JOBS": "1",
+        "CMAKE_C_COMPILER": "gcc-14",
+        "CMAKE_CXX_COMPILER": "g++-14",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
+    },
+    {
+      "name": "linux-relinker",
+      "displayName": "Linux relinker only",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-relinker",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "OFF",
+        "ANYPS5_RELINKER_ONLY": "ON",
+        "ANYPS5_LTO_EXCLUDE": "",
+        "CMAKE_C_COMPILER": "gcc-14",
+        "CMAKE_CXX_COMPILER": "g++-14",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
+    },
+    {
+      "name": "linux-tests",
+      "displayName": "Linux tests (matches manual-linux-tests.yml)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "ON",
+        "ANYPS5_MARCH": "x86-64-v3",
+        "ANYPS5_MTUNE": "generic",
+        "CMAKE_C_COMPILER": "gcc-14",
+        "CMAKE_CXX_COMPILER": "g++-14",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "linux-full",
+      "configurePreset": "linux-release",
+      "targets": ["kyty_gpu", "libs", "relinker"],
+      "jobs": 4
+    },
+    {
+      "name": "linux-relinker-only",
+      "configurePreset": "linux-relinker",
+      "targets": ["relinker"]
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "linux-cpu",
+      "configurePreset": "linux-tests",
+      "output": { "outputOnFailure": true },
+      "execution": { "timeout": 300, "noTestsAction": "error" }
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Configure the Linux build. Same flags as manual-linux.yml "Configure".
+# Usage: configure.sh [--build-dir DIR] [--mode full|relinker]
+#   [--march X] [--optimize true|false] [--testing ON|OFF]
+set -euo pipefail
+BUILD_DIR=build
+MODE=full
+MARCH=x86-64-v3
+OPTIMIZE=true
+TESTING=OFF
+while (($#)); do
+  case "$1" in
+    --build-dir) BUILD_DIR="$2"; shift 2 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    --march) MARCH="$2"; shift 2 ;;
+    --optimize) OPTIMIZE="$2"; shift 2 ;;
+    --testing) TESTING="$2"; shift 2 ;;
+    *) echo "unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+JOBS=$(nproc)
+if [ "$JOBS" -gt 8 ]; then JOBS=8; fi
+echo "BUILD_JOBS=$JOBS"
+BUILD_JOBS=$JOBS
+export BUILD_JOBS
+EXTRA=()
+if [ "$OPTIMIZE" = "true" ]; then EXTRA+=(-DANYPS5_LTO=ON); fi
+if [ "$OPTIMIZE" = "false" ]; then EXTRA+=(-DANYPS5_KYTY_THIN_LTO=OFF); fi
+if [ "$MODE" = "relinker" ]; then EXTRA+=(-DANYPS5_RELINKER_ONLY=ON -DANYPS5_LTO_EXCLUDE=); fi
+LTO_JOBS=$(( BUILD_JOBS > 4 ? 4 : BUILD_JOBS ))
+EXTRA+=(-DANYPS5_LTO_JOBS="$LTO_JOBS" -DANYPS5_LTO_LINK_JOBS=1)
+cmake -S . -B "$BUILD_DIR" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTING="$TESTING" \
+  -DANYPS5_MARCH="$MARCH" \
+  -DANYPS5_MTUNE=generic \
+  -DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14 \
+  -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+  -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+  -DANYPS5_KYTY_JOBS="$(( (BUILD_JOBS + 1) / 2 ))" "${EXTRA[@]}"
