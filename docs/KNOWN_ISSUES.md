@@ -188,8 +188,10 @@ VR gameplay does not work.
 
 The project has historical reports of incorrect 3D scenes, startup stops,
 PM4-parser stops and GPU hangs on specific titles/engines. These are not
-v0.1.0 compatibility claims in either direction. Report a title with the
-evidence requested in
+v0.1.0 compatibility claims in either direction. On the reference RX 580 /
+RADV run, a 4608 MiB async-on diagnostic run also ended in a host SIGSEGV
+(null address, `app.elf+0x8bd7a40`) after about 172 s; no machine-check event
+accompanied it. Report a title with the evidence requested in
 [CONTRIBUTING.md](CONTRIBUTING.md#hardware-and-compatibility-reports).
 
 ### KI-14 — Add-ons and save-data behaviour are approximations
