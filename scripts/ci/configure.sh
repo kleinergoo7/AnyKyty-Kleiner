@@ -8,6 +8,7 @@ MODE=full
 MARCH=x86-64-v3
 OPTIMIZE=true
 TESTING=OFF
+PGO=""
 # Portable compiler selection: pinned gcc-14 on Ubuntu CI, native gcc on
 # Fedora and other hosts. Override with CC/CXX in the environment.
 CC=${CC:-$(command -v gcc-14 || command -v gcc)}
@@ -24,6 +25,7 @@ while (($#)); do
     --march) MARCH="$2"; shift 2 ;;
     --optimize) OPTIMIZE="$2"; shift 2 ;;
     --testing) TESTING="$2"; shift 2 ;;
+    --pgo) PGO="$2"; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -35,6 +37,7 @@ export BUILD_JOBS
 EXTRA=()
 if [ "$OPTIMIZE" = "true" ]; then EXTRA+=(-DANYPS5_LTO=ON); fi
 if [ "$OPTIMIZE" = "false" ]; then EXTRA+=(-DANYPS5_KYTY_THIN_LTO=OFF); fi
+if [ -n "$PGO" ]; then EXTRA+=(-DANYPS5_PGO="$PGO"); fi
 if [ "$MODE" = "relinker" ]; then EXTRA+=(-DANYPS5_RELINKER_ONLY=ON -DANYPS5_LTO_EXCLUDE=); fi
 LTO_JOBS=$(( BUILD_JOBS > 4 ? 4 : BUILD_JOBS ))
 EXTRA+=(-DANYPS5_LTO_JOBS="$LTO_JOBS" -DANYPS5_LTO_LINK_JOBS=1)

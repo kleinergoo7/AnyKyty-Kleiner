@@ -41,7 +41,10 @@ elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 else()
 	message(FATAL_ERROR "libpkgstream standalone build supports GCC or Clang, not ${CMAKE_CXX_COMPILER_ID}")
 endif()
-if(WIN32)
+# WIN32 is false for a Linux-hosted MinGW cross-compiler without a toolchain
+# file, so also detect the Windows target from the compiler name. Native
+# MinGW/MSVC builds keep working through WIN32.
+if(WIN32 OR CMAKE_CXX_COMPILER MATCHES "w64-mingw32|mingw32")
     set(PKGSTREAM_PLATFORM "1") # KYTY_PLATFORM_WINDOWS
 else()
     set(PKGSTREAM_PLATFORM "5") # KYTY_PLATFORM_LINUX
