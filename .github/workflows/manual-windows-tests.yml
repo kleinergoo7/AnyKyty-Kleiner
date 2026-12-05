@@ -23,6 +23,11 @@ on:
         required: true
         default: true
         type: boolean
+      run_gpu:
+        description: Run the self-hosted Windows GPU job
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -137,8 +142,10 @@ jobs:
 
   gpu-windows:
     name: Windows full GPU tests (self-hosted)
-    # Requires a self-hosted Windows runner with a real Vulkan GPU and labels
-    # [self-hosted, windows, x64, gpu]. Without such a runner this job stays queued.
+    # Opt-in: requires a self-hosted Windows runner with a real Vulkan GPU and
+    # labels [self-hosted, windows, x64, gpu]. Without such a runner the job is
+    # skipped, so the default CPU suite can still finish successfully.
+    if: inputs.run_gpu
     runs-on: [self-hosted, windows, x64, gpu]
     timeout-minutes: 360
     defaults:

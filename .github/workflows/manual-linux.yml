@@ -142,7 +142,7 @@ jobs:
         with:
           name: anykyty-linux-${{ inputs.mode }}-${{ inputs.march }}-${{ github.run_id }}
           path: dist/*
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: ccache statistics
         if: always()

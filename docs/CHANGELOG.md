@@ -44,6 +44,12 @@ private and are not compatibility references.
   portable baseline (see [BUILDING.md](BUILDING.md#instruction-set-target-anyps5_march)).
 - `KYTY_PIPELINE_CACHE_DIR` runtime setting to relocate the shader/pipeline
   cache. Unset or empty keeps the working-directory `_PipelineCache`.
+- Manual-only Linux and Windows build workflows that package and upload the
+  compiled runtime, plus separate manual test workflows. Linux runs launcher,
+  libpkgstream, CPU and lavapipe GPU tests in one build; Windows runs the CPU
+  suite by default and offers an opt-in self-hosted GPU job.
+- A release-first archive README and `docs/RELEASE_NOTES.md`, with the current
+  evidence and known limits linked from the first screen.
 
 ### Changed
 
@@ -56,6 +62,10 @@ private and are not compatibility references.
 - Polaris/RX 580-specific behaviour (for example the absence of
   fragment-shader barycentric and host-import limitations) is selected from the
   detected device/driver, not applied globally.
+- High and Custom launcher presets leave `KYTY_MEMORY_BUDGET_MB` unset (shown
+  as `0 = automatic`), so the runtime's device-derived budget applies instead
+  of a second, tighter launcher cap. Potato, Low and Medium keep their
+  conservative shares.
 - The image-allocation path retries an unrestricted spill fallback when the
   host-only filter fails, fixing a depth-image allocation stop seen on the
   reference machine (`edd5ee2151b`). This is a general allocator fix, not a
