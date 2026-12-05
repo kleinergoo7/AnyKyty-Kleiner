@@ -17,8 +17,8 @@ REPO_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
 
 SOURCE_REPO=${ANYPS5_PRIVATE_REPO:-$HOME/shared/projects-dev/arch-research/simnJS_AnyPS5}
 SOURCE_REF=${ANYPS5_SOURCE_REF:-release/v0.1.0}
-DEST=${ANYPS5_PUBLIC_REPO:-$HOME/arch-work/AnyKyty-Public}
-WORK=${ANYPS5_PUBLIC_WORK:-$HOME/arch-work/AnyKyty-Public-work}
+DEST=${ANYPS5_PUBLIC_REPO:-$HOME/AnyKyty-Public}
+WORK=${ANYPS5_PUBLIC_WORK:-$HOME/AnyKyty-Public-work}
 BRANCH=${ANYPS5_PUBLIC_BRANCH:-main}
 FILTER_REPO=$(command -v git-filter-repo 2>/dev/null || true)
 if [ -z "$FILTER_REPO" ]; then

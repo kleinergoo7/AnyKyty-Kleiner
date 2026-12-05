@@ -10,7 +10,7 @@ been performed on GitHub.
 - [ ] Owner has read `RELEASE_AUDIT_NOTES.md` and the independent review
       reports under `release-v0.1.0/reports/`.
 - [ ] `scripts/public-release/verify-public.sh` passes in
-      `$HOME/arch-work/AnyKyty-Public`.
+      `$HOME/AnyKyty-Public`.
 - [ ] `git fsck --full` is clean.
 - [ ] The public history contains only `release/v0.1.0` ancestry, with no
       `infra/import-residency` commit.
