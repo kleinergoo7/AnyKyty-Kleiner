@@ -209,6 +209,31 @@ v0.1.0 ships with that evidence and those open limits. It still has less runtime
 validation than its feature set implies; see
 [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
 
+## 2026-12-06 GTA VI run (GAME00000 01.002.001)
+
+The optimized v0.1.0 release archive (`fd48c677…fb15`, Release + ThinLTO + PGO,
+libc++, `x86-64-v3`) was run inside the Ubuntu 24.04 chroot with a precompiled
+Mesa 26.3.1 overlay. The FPKG was streamed without extraction, `eboot.bin` and
+two SELF modules were unwrapped and relinked once, and small `sce_sys` metadata
+was materialized. The run reached RADV device selection and the segmented guest
+mirror (40 GiB in 20 x 2 GiB buffers, `KYTY_GUEST_MIRROR=0`).
+
+It then stopped at a mirror-capacity limit:
+
+```text
+refused guest range 0xb617000000+0x41e9000000: no run of adjacent free or
+movable slots of the 40 GiB mirror can hold its 16873 windows
+```
+
+That range is 263.6 GiB. RADV Polaris caps `maxBufferSize` and
+`maxMemoryAllocationSize` at 4 GiB and sparse address space at 128 GiB, so the
+current mirror design cannot admit the title on this GPU. A `SIGSEGV` in
+`libSceAgcDriver.prx+0x836b8f` follows the refusal. There was no new MCE, no
+GPU reset and no thermal event. See
+`anykyty-runs/2026-12-06-gta6/evidence/RUN-REPORT-2026-12-06.md` for the full
+evidence. This is a software/mirror limitation, not a compiler or build-type
+issue.
+
 ## Roadmap (not promises)
 
 Near-term work, in rough priority order:
