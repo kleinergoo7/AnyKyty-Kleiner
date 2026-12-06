@@ -223,7 +223,7 @@ def build_manifest(platform, build, version, stem):
     }
     try:
         manifest["git_revision"] = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60).stdout.strip()
-        dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True, timeout=60).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain", "--ignore-submodules=dirty"], capture_output=True, text=True, timeout=60).stdout.strip()
         manifest["git_dirty"] = bool(dirty)
     except (OSError, subprocess.SubprocessError):
         pass
