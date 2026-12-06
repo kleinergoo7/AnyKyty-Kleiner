@@ -2,6 +2,47 @@
   "version": 6,
   "configurePresets": [
     {
+      "name": "linux-production",
+      "displayName": "Linux production (Clang 20, libc++, LLD, full ThinLTO)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-production",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "OFF",
+        "ANYPS5_MARCH": "x86-64-v3",
+        "ANYPS5_MTUNE": "generic",
+        "ANYPS5_LTO": "ON",
+        "ANYPS5_LTO_EXCLUDE": "",
+        "ANYPS5_USE_LIBCXX": "ON",
+        "ANYPS5_USE_LLD": "ON",
+        "CMAKE_C_COMPILER": "clang-20",
+        "CMAKE_CXX_COMPILER": "clang++-20",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
+    },
+    {
+      "name": "windows-production",
+      "displayName": "Windows production (llvm-mingw Clang, libc++, LLD, full ThinLTO, DLL mode)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-production-windows",
+      "toolchainFile": "${sourceDir}/cmake/toolchains/llvm-mingw-x86_64.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "BUILD_TESTING": "OFF",
+        "ANYPS5_MARCH": "x86-64-v3",
+        "ANYPS5_MTUNE": "generic",
+        "ANYPS5_LTO": "ON",
+        "ANYPS5_LTO_EXCLUDE": "",
+        "ANYPS5_USE_LIBCXX": "ON",
+        "ANYPS5_USE_LLD": "ON",
+        "ANYPS5_KYTY_DLL": "ON",
+        "ANYPS5_KYTY_DLL_PGO": "OFF",
+        "CMAKE_C_COMPILER_LAUNCHER": "ccache",
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
+    },
+    {
       "name": "linux-release",
       "displayName": "Linux full release (matches manual-linux.yml)",
       "generator": "Ninja",
@@ -54,6 +95,18 @@
     }
   ],
   "buildPresets": [
+    {
+      "name": "linux-production-build",
+      "configurePreset": "linux-production",
+      "targets": ["kyty_gpu", "libs", "relinker"],
+      "jobs": 4
+    },
+    {
+      "name": "windows-production-build",
+      "configurePreset": "windows-production",
+      "targets": ["libs", "relinker"],
+      "jobs": 4
+    },
     {
       "name": "linux-full",
       "configurePreset": "linux-release",

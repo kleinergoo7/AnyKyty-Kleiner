@@ -1,5 +1,5 @@
-set(ANYPS5_KYTY_DLL_C_COMPILER "x86_64-w64-mingw32-clang" CACHE FILEPATH "llvm-mingw C compiler of kyty_gpu.prx")
-set(ANYPS5_KYTY_DLL_CXX_COMPILER "x86_64-w64-mingw32-clang++" CACHE FILEPATH "llvm-mingw C++ compiler of kyty_gpu.prx")
+set(ANYPS5_KYTY_DLL_C_COMPILER "${CMAKE_C_COMPILER}" CACHE FILEPATH "llvm-mingw C compiler of kyty_gpu.prx")
+set(ANYPS5_KYTY_DLL_CXX_COMPILER "${CMAKE_CXX_COMPILER}" CACHE FILEPATH "llvm-mingw C++ compiler of kyty_gpu.prx")
 execute_process(COMMAND "${ANYPS5_KYTY_DLL_CXX_COMPILER}" -print-file-name=libc++.a OUTPUT_VARIABLE anyps5KytyLibcxx OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 if(NOT EXISTS "${anyps5KytyLibcxx}")
     message(FATAL_ERROR "ANYPS5_KYTY_DLL builds kyty_gpu.prx with libc++, which ${ANYPS5_KYTY_DLL_CXX_COMPILER} does not ship: use llvm-mingw's x86_64-w64-mingw32-clang++")
