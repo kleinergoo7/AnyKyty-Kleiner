@@ -236,6 +236,10 @@ if(BUILD_TESTING)
                 KytyShim/src/Log.cpp)
         target_include_directories(kyty_shim_memory_tests PRIVATE ${LIBS_INCLUDE_DIR} ${LIBS_INCLUDE_DIR}/nid/include)
         target_link_libraries(kyty_shim_memory_tests PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> libSceAgcDriver libkernel libc)
+        # The executable and the loaded PRX both contain Tracy. Keep archive
+        # symbols out of the executable's dynamic symbol table so the PRX's
+        # Tracy static initializer binds to its own copy.
+        target_link_options(kyty_shim_memory_tests PRIVATE LINKER:--exclude-libs,ALL)
         set_target_properties(kyty_shim_memory_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME kyty_shim_memory COMMAND kyty_shim_memory_tests)
         set_tests_properties(kyty_shim_memory PROPERTIES TIMEOUT 20 ENVIRONMENT "KYTY_DIRECT_MEMORY_PAGES=demand")
@@ -247,6 +251,7 @@ if(BUILD_TESTING)
                 KytyShim/src/Log.cpp)
         target_include_directories(kyty_shim_lod_stats_destination_tests PRIVATE ${LIBS_INCLUDE_DIR} ${LIBS_INCLUDE_DIR}/nid/include)
         target_link_libraries(kyty_shim_lod_stats_destination_tests PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> libSceAgcDriver libkernel libc)
+        target_link_options(kyty_shim_lod_stats_destination_tests PRIVATE LINKER:--exclude-libs,ALL)
         set_target_properties(kyty_shim_lod_stats_destination_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME kyty_shim_lod_stats_destination COMMAND kyty_shim_lod_stats_destination_tests)
         set_tests_properties(kyty_shim_lod_stats_destination PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "kyty_shim_lod_stats_destination: ok"
