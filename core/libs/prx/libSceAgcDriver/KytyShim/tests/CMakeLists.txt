@@ -1459,6 +1459,12 @@ endfunction()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test_executable(kyty_shim_compile_termination_tests ${CMAKE_CURRENT_SOURCE_DIR}/CompileTermination.cpp)
     target_include_directories(kyty_shim_compile_termination_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty ${LIBS_INCLUDE_DIR})
+    # Keep the host C++ ABI ahead of libc.prx in the dynamic search order.
+    # This test throws and rethrows host exceptions; libc.prx also exports the
+    # guest __cxa_* entry points and would otherwise interpose them.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_link_libraries(kyty_shim_compile_termination_tests PRIVATE c++abi)
+    endif()
     target_link_libraries(kyty_shim_compile_termination_tests PRIVATE libkernel libc)
     add_test(NAME kyty_shim_compile_termination COMMAND kyty_shim_compile_termination_tests)
     set_tests_properties(kyty_shim_compile_termination PROPERTIES TIMEOUT 30

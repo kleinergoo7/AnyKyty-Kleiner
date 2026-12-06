@@ -73,6 +73,7 @@ T aps5_sysv_va_arg(VaList* list) {
 #define APS5_SYSV_VA_START(list, last) ((void)((list) = aps5_va_context))
 #define APS5_SYSV_VA_END(list) ((void)0)
 #define APS5_SYSV_VA_ARG(list, type) aps5_sysv_va_arg<type>(list)
+#define APS5_SYSV_VA_COPY(dest, src) ((void)(*(dest) = *(src)))
 
 #elif defined(_WIN32) && !defined(__clang__)
 
@@ -80,6 +81,7 @@ T aps5_sysv_va_arg(VaList* list) {
 #define APS5_SYSV_VA_START(list, last) __builtin_sysv_va_start(list, last)
 #define APS5_SYSV_VA_END(list) __builtin_sysv_va_end(list)
 #define APS5_SYSV_VA_ARG(list, type) __builtin_va_arg(list, type)
+#define APS5_SYSV_VA_COPY(dest, src) __builtin_sysv_va_copy(dest, src)
 
 #else
 
@@ -87,6 +89,7 @@ T aps5_sysv_va_arg(VaList* list) {
 #define APS5_SYSV_VA_START(list, last) va_start(list, last)
 #define APS5_SYSV_VA_END(list) va_end(list)
 #define APS5_SYSV_VA_ARG(list, type) va_arg(list, type)
+#define APS5_SYSV_VA_COPY(dest, src) va_copy(dest, src)
 
 #endif
 
