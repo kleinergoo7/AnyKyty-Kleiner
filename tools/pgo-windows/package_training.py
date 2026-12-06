@@ -40,6 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--version", default="v0.1.0")
     parser.add_argument("--stem", default="AnyKyty-Windows-x86-64-v3-PGO-Training")
+    parser.add_argument("--abi-test", type=Path, required=True, help="guest_sysv_variadic_abi_tests.exe")
     args = parser.parse_args(argv)
 
     args.output.mkdir(parents=True, exist_ok=True)
@@ -55,8 +56,9 @@ def main(argv: list[str] | None = None) -> int:
 
     archive = args.output / (args.stem + ".zip")
     with zipfile.ZipFile(archive, "a", compression=zipfile.ZIP_DEFLATED, compresslevel=9, strict_timestamps=False) as bundle:
-        for source in (HERE / "run-training.cmd", HERE / "PGO-TRAINING.md"):
+        for source in (HERE / "run-training.cmd", HERE / "PGO-TRAINING.md", HERE / "run-abi-tests.cmd"):
             bundle.write(source, arcname=source.name)
+        bundle.write(args.abi_test.resolve(), arcname="guest_sysv_variadic_abi_tests.exe")
         bundle.writestr("profiles/.keep", b"")
         info = {
             "project": "AnyKyty",

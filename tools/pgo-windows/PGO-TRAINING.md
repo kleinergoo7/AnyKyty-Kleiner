@@ -44,6 +44,10 @@ Return **only** `anykyty-pgo-profiles.zip` (the raw `.profraw` files). Do not
 merge them, rename them, or edit them. The profiles are consumed with the
 matching LLVM 20 `llvm-profdata`.
 
+Before returning, run `run-abi-tests.cmd`. It executes the native Windows
+SysV variadic ABI differential test and reports whether the guest calling
+convention survives the cross-compiled wrapper path.
+
 The final optimized build will use the same source revision, compiler, ISA
 baseline and ThinLTO settings.
 
