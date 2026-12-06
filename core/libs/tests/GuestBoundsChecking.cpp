@@ -54,9 +54,9 @@ int APS5_VABI CompareInts(const void* left, const void* right, void* context) {
     return (a > b) - (a < b);
 }
 
-std::basic_string<std::uint16_t> Wide(const char* text) {
-    std::basic_string<std::uint16_t> wide;
-    while (*text) wide.push_back(static_cast<unsigned char>(*text++));
+std::u16string Wide(const char* text) {
+    std::u16string wide;
+    while (*text) wide.push_back(static_cast<char16_t>(static_cast<unsigned char>(*text++)));
     return wide;
 }
 
@@ -112,34 +112,40 @@ void CheckBsearch() {
 void CheckWcstok() {
     auto text = Wide(",,ab;c,,;");
     const auto delimiters = Wide(",;");
+    // The guest wchar API uses uint16_t code units; char16_t has the same
+    // size and representation (libc++ provides no char_traits<uint16_t>).
+    auto* textChars = reinterpret_cast<std::uint16_t*>(text.data());
+    const auto* delimChars = reinterpret_cast<const std::uint16_t*>(delimiters.data());
     std::size_t remaining = text.size() + 1;
     std::uint16_t* context = nullptr;
-    std::uint16_t* token = wcstok_s_nid_postfix(text.data(), &remaining, delimiters.c_str(), &context);
-    Require(token == text.data() + 2 && token[0] == 'a' && token[1] == 'b' && token[2] == 0 && remaining == 5 && context == text.data() + 5,
+    std::uint16_t* token = wcstok_s_nid_postfix(textChars, &remaining, delimChars, &context);
+    Require(token == textChars + 2 && token[0] == 'a' && token[1] == 'b' && token[2] == 0 && remaining == 5 && context == textChars + 5,
         "wcstok_s did not return the first token");
-    token = wcstok_s_nid_postfix(nullptr, &remaining, delimiters.c_str(), &context);
-    Require(token == text.data() + 5 && token[1] == 0 && remaining == 3 && context == text.data() + 7, "wcstok_s did not return the second token");
-    token = wcstok_s_nid_postfix(nullptr, &remaining, delimiters.c_str(), &context);
-    Require(token == nullptr && remaining == 1 && context == text.data() + 9, "wcstok_s did not stop at the end of the string");
+    token = wcstok_s_nid_postfix(nullptr, &remaining, delimChars, &context);
+    Require(token == textChars + 5 && token[1] == 0 && remaining == 3 && context == textChars + 7, "wcstok_s did not return the second token");
+    token = wcstok_s_nid_postfix(nullptr, &remaining, delimChars, &context);
+    Require(token == nullptr && remaining == 1 && context == textChars + 9, "wcstok_s did not stop at the end of the string");
 
     int before = constraintCalls;
     auto unterminated = Wide("abc");
+    auto* unterminatedChars = reinterpret_cast<std::uint16_t*>(unterminated.data());
     remaining = 2;
-    Require(wcstok_s_nid_postfix(unterminated.data(), &remaining, delimiters.c_str(), &context) == nullptr, "wcstok_s read past s1max");
+    Require(wcstok_s_nid_postfix(unterminatedChars, &remaining, delimChars, &context) == nullptr, "wcstok_s read past s1max");
     RequireViolation(before, "wcstok_s: missing delimiter", 22);
     before = constraintCalls;
     auto separators = Wide(",,,x");
+    auto* separatorsChars = reinterpret_cast<std::uint16_t*>(separators.data());
     remaining = 3;
-    Require(wcstok_s_nid_postfix(separators.data(), &remaining, delimiters.c_str(), &context) == nullptr, "wcstok_s skipped past s1max");
+    Require(wcstok_s_nid_postfix(separatorsChars, &remaining, delimChars, &context) == nullptr, "wcstok_s skipped past s1max");
     RequireViolation(before, "wcstok_s: missing token", 22);
     before = constraintCalls;
     remaining = 0;
-    Require(wcstok_s_nid_postfix(separators.data(), &remaining, delimiters.c_str(), &context) == nullptr, "wcstok_s accepted a zero s1max");
+    Require(wcstok_s_nid_postfix(separatorsChars, &remaining, delimChars, &context) == nullptr, "wcstok_s accepted a zero s1max");
     RequireViolation(before, "wcstok_s: missing token", 22);
     before = constraintCalls;
     context = nullptr;
     remaining = 4;
-    Require(wcstok_s_nid_postfix(nullptr, &remaining, delimiters.c_str(), &context) == nullptr, "wcstok_s accepted a null context string");
+    Require(wcstok_s_nid_postfix(nullptr, &remaining, delimChars, &context) == nullptr, "wcstok_s accepted a null context string");
     RequireViolation(before, "wcstok_s: bad argument", 22);
 }
 

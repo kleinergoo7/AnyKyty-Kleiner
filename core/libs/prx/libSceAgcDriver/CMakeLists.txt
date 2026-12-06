@@ -152,7 +152,8 @@ if(BUILD_TESTING)
     if(NOT ANYPS5_KYTY_DLL)
     add_test_executable(kyty_shim_system_content_tests
             KytyShim/src/SystemContentTests.cpp
-            KytyShim/src/SystemContent.cpp)
+            KytyShim/src/SystemContent.cpp
+            KytyShim/src/Log.cpp)
     target_include_directories(kyty_shim_system_content_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(kyty_shim_system_content_tests PRIVATE Kyty::gpu libc)
     set_target_properties(kyty_shim_system_content_tests PROPERTIES CXX_EXTENSIONS OFF)
@@ -165,7 +166,7 @@ if(BUILD_TESTING)
     target_include_directories(kyty_variant_bench PRIVATE ${LIBS_INCLUDE_DIR} ${CMAKE_SOURCE_DIR}/3rdparty/zstd/lib
             ${CMAKE_SOURCE_DIR}/tools/precache)
     configure_host_test_executable(kyty_variant_bench)
-    if(MINGW)
+    if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_link_libraries(kyty_variant_bench PRIVATE stdc++ gcc_eh)
     endif()
     if(WIN32 AND NOT ANYPS5_KYTY_DLL)

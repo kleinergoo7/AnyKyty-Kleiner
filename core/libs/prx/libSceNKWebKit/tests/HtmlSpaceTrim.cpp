@@ -13,6 +13,11 @@ namespace {
 
 using NKWebKit::WtfAbi::String;
 
+// libc++ (unlike libstdc++) provides no char_traits<unsigned char>, so the
+// 8-bit test path keeps its bytes in plain char; values are preserved.
+template<typename TCharacter>
+using StorageCharFor = std::conditional_t<std::is_same_v<TCharacter, unsigned char>, char, TCharacter>;
+
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
         std::fprintf(stderr, "HTML space trim assertion failed at line %u\n", location.line());
@@ -58,13 +63,14 @@ template<typename Character> void Check(std::basic_string_view<Character> text, 
 }
 
 template<typename Character> void TestWidth() {
+    using StorageChar = StorageCharFor<Character>;
     auto convert = [](std::u16string_view text) {
-        return std::basic_string<Character>(text.begin(), text.end());
+        return std::basic_string<StorageChar>(text.begin(), text.end());
     };
     auto check = [&](std::u16string_view input, std::u16string_view expected) {
         const auto text = convert(input);
         const auto result = convert(expected);
-        Check<Character>(text, result);
+        Check<StorageChar>(text, result);
     };
     check(u"", u"");
     check(u"\t\n\f\r ", u"");
