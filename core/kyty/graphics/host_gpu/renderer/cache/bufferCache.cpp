@@ -10,6 +10,9 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/hackNotice.h"
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/spscQueue.h"
@@ -2398,6 +2401,15 @@ void BufferCache::ForgetGuestMemory(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::RequestDeviceRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
 	if (vaddr == 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) return;
+#if defined(__linux__)
+	if (size > (32ull << 30)) {
+		Dl_info info {};
+		void*   caller = __builtin_return_address(0);
+		uintptr_t offset = 0;
+		if (dladdr(caller, &info) != 0) offset = reinterpret_cast<uintptr_t>(caller) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+		std::fprintf(stderr, "[kyty-mirror] huge RequestDeviceRange %#lx+%#lx from %s+0x%lx\n", vaddr, size, info.dli_fname != nullptr ? info.dli_fname : "?", offset);
+	}
+#endif
 	RequestRange(vaddr, size, newly_requested);
 	m_guest_mirror->NoteDevice(vaddr, size);
 }
@@ -2407,6 +2419,15 @@ uint64_t BufferCache::Frame() const noexcept {
 }
 
 void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_requested) {
+#if defined(__linux__)
+	if (size > (32ull << 30)) {
+		Dl_info info {};
+		void*   caller = __builtin_return_address(0);
+		uintptr_t offset = 0;
+		if (dladdr(caller, &info) != 0) offset = reinterpret_cast<uintptr_t>(caller) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+		std::fprintf(stderr, "[kyty-mirror] huge RequestRange %#lx+%#lx from %s+0x%lx\n", vaddr, size, info.dli_fname != nullptr ? info.dli_fname : "?", offset);
+	}
+#endif
 	static_assert(GuestMirror::PageBits == CACHING_PAGEBITS);
 	const auto pin_tick = m_scheduler.CurrentTick();
 	// Submissions before this tick can no longer reference a mirror window they pinned. Retire those pins before
@@ -2974,6 +2995,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReach(uint64_t vaddr, uint64_t s
                                                       bool is_texel_buffer, std::span<const GuestRange> writes) {
 	EXIT_IF(!(GuestRange {vaddr, size}.Valid()) || reach.size == 0 || reach.address < vaddr ||
 	        reach.End() > vaddr + size);
+	if (size > (32ull << 30)) {
+		std::fprintf(stderr, "[kyty-mirror] huge ObtainReach binding=%#lx+%#lx reach=%#lx+%#lx\n", vaddr, size, reach.address, reach.size);
+	}
 	if (!m_guest_mirror->MapWindows(vaddr, size)) {
 		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
 	}

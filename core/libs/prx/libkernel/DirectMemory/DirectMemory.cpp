@@ -2251,8 +2251,12 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
     if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
     // Unbacked zero pages are readable but never GPU-backed, so they must not consume a sparse mirror range:
     // a PRT reservation can span far more than the mirror, and only the pages committed later need slots.
+    // Flexible memory is the same kind of demand-backed virtual reservation: the guest can reserve far more
+    // address space than the device has sparse address space, and the GPU only needs the ranges it actually
+    // touches. Admit those on GPU use (the buffer cache's range path), not when the reservation is created.
     const bool gpu = RegistersGpu(prot, zero);
-    if (gpu && (flags & GuestMapFixedFlag) != 0 && !admission.Admit(*addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
+    const bool pre_admit = gpu && !t_mapFlexible;
+    if (pre_admit && (flags & GuestMapFixedFlag) != 0 && !admission.Admit(*addr, len)) return SCE_KERNEL_ERROR_ENOMEM;
     if (RemapFixedIntoRegistered(mutation, *addr, len, prot, flags, -1, zero)) {
         EraseReservations(*addr, len);
         RecordProtection(*addr, len, prot);
@@ -2264,7 +2268,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
 #else
     void* mapped = MapAligned(*addr, len, LinuxProtFromSce(prot), flags, alignment);
 #endif
-    if (!admission.AdmitPlaced(mapped, len)) return SCE_KERNEL_ERROR_ENOMEM;
+    if (pre_admit && !admission.AdmitPlaced(mapped, len)) return SCE_KERNEL_ERROR_ENOMEM;
     try {
 #ifdef _WIN32
         if (zero) {
@@ -2278,7 +2282,10 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
         if (t_mapFlexible && !zero) BackFlexibleMapping(mapped, len, prot);
 #endif
         mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
-        if (gpu) mutation.NoteGpuMapping(mapped, len);
+        // Flexible memory is a demand-backed virtual reservation. Registering the whole range here makes the
+        // shim pre-admit every window of a reservation the guest may never touch; the buffer cache admits the
+        // ranges the GPU actually uses instead.
+        if (gpu && !t_mapFlexible) mutation.NoteGpuMapping(mapped, len);
     } catch (...) {
         Unmap(mapped, len);
         throw;
