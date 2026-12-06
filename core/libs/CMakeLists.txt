@@ -1,9 +1,6 @@
-if(WIN32 AND ANYPS5_LTO)
-    # MinGW's automatic DLL export rejects local libstdc++/ICU symbols that LTO
-    # leaves in the object. Keep the shim libraries without IPO; kyty_gpu and
-    # the relinker retain their LTO builds.
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
-endif()
+# Windows guest libraries use the same ThinLTO pipeline as the rest of the
+# build. Any target that still needs an exception must be handled at the
+# target level with a documented reason, not by disabling IPO for the tree.
 
 if(NOT WIN32)
     foreach(runtimeLinkFlag IN ITEMS -static-libgcc -static-libstdc++ -static)
@@ -2021,6 +2018,12 @@ if(BUILD_TESTING)
     add_dependencies(guest_division_prx_abi_tests guest_division_prx_library)
     add_test(NAME guest_division_prx_abi COMMAND guest_division_prx_abi_tests $<TARGET_FILE:libc> ${PATCHED_DIR}/libc.prx)
     set_tests_properties(guest_division_prx_abi PROPERTIES TIMEOUT 20)
+
+    add_test_executable(guest_sysv_variadic_abi_tests tests/GuestSysvVariadicAbi.cpp)
+    target_include_directories(guest_sysv_variadic_abi_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    configure_windows_unwind(guest_sysv_variadic_abi_tests)
+    add_test(NAME guest_sysv_variadic_abi COMMAND guest_sysv_variadic_abi_tests)
+    set_tests_properties(guest_sysv_variadic_abi PROPERTIES TIMEOUT 20)
 
 endif()
 
