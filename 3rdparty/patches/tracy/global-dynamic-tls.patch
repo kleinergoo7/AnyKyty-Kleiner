@@ -1,0 +1,13 @@
+diff --git a/public/client/tracy_rpmalloc.cpp b/public/client/tracy_rpmalloc.cpp
+index 60042106..c9f7152c 100644
+--- a/public/client/tracy_rpmalloc.cpp
++++ b/public/client/tracy_rpmalloc.cpp
+@@ -693,7 +693,7 @@ static pthread_key_t _memory_thread_heap;
+ #    if defined(__ANDROID__) && __ANDROID_API__ >= 29 && defined(__NDK_MAJOR__) && __NDK_MAJOR__ >= 26
+ #      define TLS_MODEL __attribute__((tls_model("local-dynamic")))
+ #    elif !defined(__HAIKU__)
+-#      define TLS_MODEL __attribute__((tls_model("initial-exec")))
++#      define TLS_MODEL __attribute__((tls_model("global-dynamic")))
+ #    else
+ #      define TLS_MODEL
+ #    endif

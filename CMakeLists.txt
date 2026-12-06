@@ -10,6 +10,35 @@ if(CMAKE_TOOLCHAIN_FILE AND NOT IS_ABSOLUTE "${CMAKE_TOOLCHAIN_FILE}")
     # can find it.
     get_filename_component(CMAKE_TOOLCHAIN_FILE "${CMAKE_SOURCE_DIR}/${CMAKE_TOOLCHAIN_FILE}" ABSOLUTE)
 endif()
+option(ANYPS5_APPLY_SUBMODULE_PATCHES "Apply the downstream Tracy/jxrlib submodule patches" ON)
+if(ANYPS5_APPLY_SUBMODULE_PATCHES)
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        function(anyps5_apply_submodule_patch submodule patch)
+            set(submodule_root "${CMAKE_SOURCE_DIR}/${submodule}")
+            set(patch_file "${CMAKE_SOURCE_DIR}/${patch}")
+            if(NOT EXISTS "${patch_file}")
+                message(FATAL_ERROR "Missing submodule patch: ${patch_file}")
+            endif()
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" -C "${submodule_root}" apply --reverse --check "${patch_file}"
+                RESULT_VARIABLE already_applied OUTPUT_QUIET ERROR_QUIET)
+            if(NOT already_applied EQUAL 0)
+                execute_process(
+                    COMMAND "${GIT_EXECUTABLE}" -C "${submodule_root}" apply "${patch_file}"
+                    RESULT_VARIABLE applied OUTPUT_VARIABLE apply_output ERROR_VARIABLE apply_error)
+                if(NOT applied EQUAL 0)
+                    message(FATAL_ERROR "Cannot apply ${patch} in ${submodule}: ${apply_error}")
+                endif()
+            endif()
+        endfunction()
+        anyps5_apply_submodule_patch("3rdparty/tracy" "3rdparty/patches/tracy/global-dynamic-tls.patch")
+        anyps5_apply_submodule_patch("3rdparty/jxrlib" "3rdparty/patches/jxrlib/portable-include.patch")
+    else()
+        message(WARNING "Git was not found: the downstream Tracy/jxrlib patches were not applied")
+    endif()
+endif()
+
 if(NOT WIN32)
     # POSIX host headers; MinGW has no sys/syscall.h.
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_GNU_SOURCE -include unistd.h -include sys/syscall.h")
