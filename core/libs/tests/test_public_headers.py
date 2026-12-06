@@ -363,6 +363,11 @@ def compile_headers(compiler, compiler_args, groups, workers=4):
     warnings = ["-Werror"]
     if re.search(r"^#define __clang__\b", macros, re.M):
         warnings.append("-Wno-return-type-c-linkage")
+        # offsetof on a non-standard-layout type (e.g. WebCore::Region, whose
+        # std::unique_ptr member is standard-layout in libstdc++ but not in
+        # libc++) is conditionally-supported but computes the right offset;
+        # the header's static_asserts still verify the guest ABI layout.
+        warnings.append("-Wno-error=invalid-offsetof")
 
     def compile_one(group):
         includes = "".join(f'#include "{header.relative_to(LIBS).as_posix()}"\n' for header in group)

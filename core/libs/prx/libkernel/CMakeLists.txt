@@ -507,7 +507,7 @@ if(BUILD_TESTING)
         if(NOT ANYPS5_USE_LLD)
             target_link_options(guest_dynamic_loader_fixed_base_tests PRIVATE -no-pie -fuse-ld=bfd)
         else()
-            target_link_options(guest_dynamic_loader_fixed_base_tests PRIVATE -no-pie)
+            target_link_options(guest_dynamic_loader_fixed_base_tests PRIVATE -no-pie "LINKER:--image-base=0x400000")
         endif()
         add_test(NAME guest_dynamic_loader_fixed_base COMMAND guest_dynamic_loader_fixed_base_tests $<TARGET_FILE_NAME:guest_module_fixture>)
         set_tests_properties(guest_dynamic_loader_fixed_base PROPERTIES

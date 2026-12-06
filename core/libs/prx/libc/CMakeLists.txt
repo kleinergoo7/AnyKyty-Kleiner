@@ -2088,7 +2088,9 @@ if(BUILD_TESTING)
             if(NOT ANYPS5_USE_LLD)
                 target_link_options(guest_call_trace_fixed_base_tests PRIVATE -no-pie -fuse-ld=bfd)
             else()
-                target_link_options(guest_call_trace_fixed_base_tests PRIVATE -no-pie)
+                # LLD defaults a non-PIE executable to 0x200000; the test
+                # expects the traditional 0x400000 fixed base.
+                target_link_options(guest_call_trace_fixed_base_tests PRIVATE -no-pie "LINKER:--image-base=0x400000")
             endif()
             add_test(NAME guest_call_trace_fixed_base_abort COMMAND guest_call_trace_fixed_base_tests abort)
             set_tests_properties(guest_call_trace_fixed_base_abort PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION

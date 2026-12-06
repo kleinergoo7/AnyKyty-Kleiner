@@ -8,7 +8,9 @@ static bool CatchesConversion() {
     try {
         (void)std::stoi("x");
     } catch (const std::invalid_argument& error) {
-        return std::string(error.what()) == "stoi";
+        // libstdc++ reports "stoi", libc++ reports "stoi: no conversion".
+        const std::string message = error.what();
+        return message == "stoi" || message == "stoi: no conversion";
     }
     return false;
 }
