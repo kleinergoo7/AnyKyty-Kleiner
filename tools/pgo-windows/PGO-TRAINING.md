@@ -28,7 +28,10 @@ ThinLTO. The exact revision and options are in `training-info.json`.
    - at least 60 seconds per scene,
    - include menus, loading, gameplay, and a clean exit.
 4. Exit the workload normally. `run-training.cmd` then writes
-   `anykyty-pgo-profiles.zip` beside itself.
+   `anykyty-pgo-profiles-<timestamp>.zip` beside itself.
+
+Each run uses a fresh `profiles-<timestamp>` directory, so a previous run is
+never merged twice.
 
 You can also run your normal AnyKyty launcher/emulator from this directory with
 `libs/` on its search path. The important part is that the process loads the

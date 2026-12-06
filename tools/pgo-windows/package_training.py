@@ -80,11 +80,11 @@ def main(argv: list[str] | None = None) -> int:
                 "ANYPS5_KYTY_DLL_PGO": cache_value(args.build, "ANYPS5_KYTY_DLL_PGO"),
             },
             "profile_environment": {
-                "LLVM_PROFILE_FILE": "profiles\\anykyty-%p-%m.profraw",
-                "KYTY_PGO_DIR": "profiles",
+                "LLVM_PROFILE_FILE": "profiles-<timestamp>\\anykyty-%p-%m.profraw",
+                "KYTY_PGO_DIR": "profiles-<timestamp>",
                 "KYTY_PGO_WRITE_SECONDS": "10",
             },
-            "instructions": "Run run-training.cmd, exercise representative titles, exit normally, return anykyty-pgo-profiles.zip.",
+            "instructions": "Run run-training.cmd, exercise representative titles, exit normally, return anykyty-pgo-profiles-<timestamp>.zip.",
             "built_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         bundle.writestr("training-info.json", json.dumps(info, indent=2) + "\n")
