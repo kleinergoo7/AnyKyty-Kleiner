@@ -1459,9 +1459,25 @@ endfunction()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test_executable(kyty_shim_compile_termination_tests ${CMAKE_CURRENT_SOURCE_DIR}/CompileTermination.cpp)
     target_include_directories(kyty_shim_compile_termination_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty ${LIBS_INCLUDE_DIR})
+    # Keep the host C++ ABI ahead of libc.prx in the dynamic search order.
+    # This test throws and rethrows host exceptions; libc.prx also exports the
+    # guest __cxa_* entry points and would otherwise interpose them.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        target_link_libraries(kyty_shim_compile_termination_tests PRIVATE c++abi)
+    endif()
     target_link_libraries(kyty_shim_compile_termination_tests PRIVATE libkernel libc)
     add_test(NAME kyty_shim_compile_termination COMMAND kyty_shim_compile_termination_tests)
     set_tests_properties(kyty_shim_compile_termination PROPERTIES TIMEOUT 30
+            PASS_REGULAR_EXPRESSION "kyty_shim_compile_termination: ok" FAIL_REGULAR_EXPRESSION "FAILED")
+
+    add_test_executable(kyty_shim_compile_termination_host_tests ${CMAKE_CURRENT_SOURCE_DIR}/CompileTermination.cpp)
+    target_include_directories(kyty_shim_compile_termination_host_tests PRIVATE ${CMAKE_SOURCE_DIR}/core/kyty ${LIBS_INCLUDE_DIR})
+    target_compile_definitions(kyty_shim_compile_termination_host_tests PRIVATE KYTY_COMPILE_HOST_ONLY=1)
+    if(TARGET Kyty::gpu)
+        target_link_libraries(kyty_shim_compile_termination_host_tests PRIVATE Kyty::gpu)
+    endif()
+    add_test(NAME kyty_shim_compile_termination_host COMMAND kyty_shim_compile_termination_host_tests)
+    set_tests_properties(kyty_shim_compile_termination_host PROPERTIES TIMEOUT 30
             PASS_REGULAR_EXPRESSION "kyty_shim_compile_termination: ok" FAIL_REGULAR_EXPRESSION "FAILED")
 
     set_property(GLOBAL PROPERTY KYTY_THREAD_SAFETY_TESTS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

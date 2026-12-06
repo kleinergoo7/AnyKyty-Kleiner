@@ -95,8 +95,8 @@ enum class Variant { Warn, Warnc, Warnx, Err, Errc, Errx, WarnxSkipping };
 
 void APS5_VABI CallVariant(Variant variant, int status, int code, const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     if (variant == Variant::WarnxSkipping) (void)__builtin_va_arg(args, int);
 #else
     std::va_list args;
@@ -114,7 +114,7 @@ void APS5_VABI CallVariant(Variant variant, int status, int code, const char* fo
     case Variant::Errx: verrx_nid_postfix(status, format, list);
     }
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif

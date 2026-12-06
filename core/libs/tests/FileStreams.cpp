@@ -724,15 +724,15 @@ static void CheckExclusiveCppOpen(const std::string& base) {
 
 static int APS5_VABI ScanShortCharacterList(FileStream* stream, const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
 #else
     std::va_list args;
     va_start(args, format);
 #endif
     const int result = vfscanf_s_nid_postfix(stream, format, reinterpret_cast<VaList*>(args));
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif
@@ -816,15 +816,15 @@ static void CheckShortCharacterScans() {
 
 static int APS5_VABI ScanList(FileStream* stream, const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
 #else
     std::va_list args;
     va_start(args, format);
 #endif
     const int result = vfscanf_nid_postfix(stream, format, reinterpret_cast<VaList*>(args));
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif
@@ -888,16 +888,16 @@ static std::string ReadWhole(const std::string& path) {
 }
 
 #if defined(__clang__) && !defined(_WIN32)
-#define __builtin_sysv_va_list va_list
-#define __builtin_sysv_va_start va_start
-#define __builtin_sysv_va_end va_end
+#define APS5_SYSV_VA_LIST va_list
+#define APS5_SYSV_VA_START va_start
+#define APS5_SYSV_VA_END va_end
 #endif
 
 static int APS5_VABI ScanSafeList(FileStream* stream, const char* format, ...) {
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     const int result = vfscanf_s_nid_postfix(stream, format, reinterpret_cast<VaList*>(args));
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
     return result;
 }
 
