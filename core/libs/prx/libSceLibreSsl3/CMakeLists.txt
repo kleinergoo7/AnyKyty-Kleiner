@@ -66,7 +66,7 @@ target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/AesCcm.cp
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/ChaCha.cpp)
 target_link_libraries(libSceLibreSsl3 PRIVATE mbedcrypto)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libSceLibreSsl3 PRIVATE LINKER:--exclude-libs,ALL)
+    anyps5_exclude_libs(libSceLibreSsl3 PRIVATE LINKER:--exclude-libs,ALL)
 endif()
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/X509VerifyParam.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/BignumDivide.cpp)

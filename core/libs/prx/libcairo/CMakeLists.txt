@@ -9,7 +9,7 @@ target_sources(libcairo PRIVATE SurfacePattern.cpp)
 target_sources(libcairo PRIVATE GlyphDrawing.cpp)
 target_sources(libcairo PRIVATE ContextFontOptions.cpp)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libcairo PRIVATE LINKER:--exclude-libs,ALL)
+    anyps5_exclude_libs(libcairo PRIVATE LINKER:--exclude-libs,ALL)
 elseif(APPLE)
     target_link_options(libcairo PRIVATE
         LINKER:-unexported_symbol,_aps5_cairo_*

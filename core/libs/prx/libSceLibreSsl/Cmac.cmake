@@ -1,7 +1,7 @@
 target_sources(libSceLibreSsl PRIVATE ${CMAKE_CURRENT_LIST_DIR}/src/Cmac.cpp)
 target_link_libraries(libSceLibreSsl PRIVATE mbedcrypto)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libSceLibreSsl PRIVATE LINKER:--exclude-libs,ALL)
+    anyps5_exclude_libs(libSceLibreSsl PRIVATE LINKER:--exclude-libs,ALL)
 endif()
 
 if(BUILD_TESTING)

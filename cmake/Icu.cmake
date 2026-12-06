@@ -143,8 +143,8 @@ target_compile_definitions(icu_common PUBLIC U_STATIC_IMPLEMENTATION PRIVATE U_C
 target_compile_features(icu_common PUBLIC cxx_std_17)
 target_sources(icu_common PRIVATE ${ICU_SOURCE_DIR}/common/uset.cpp)
 set_target_properties(icu_common PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(icu_common INTERFACE LINKER:--exclude-libs,libicu_common.a)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (MINGW AND NOT ANYPS5_USE_LLD))
+    anyps5_exclude_libs(icu_common INTERFACE LINKER:--exclude-libs,libicu_common.a)
 endif()
 
 add_library(icu_i18n STATIC EXCLUDE_FROM_ALL
@@ -163,8 +163,8 @@ target_include_directories(icu_i18n SYSTEM PUBLIC ${ICU_SOURCE_DIR}/i18n)
 target_compile_definitions(icu_i18n PRIVATE U_I18N_IMPLEMENTATION UCONFIG_NO_FILE_IO=1)
 target_link_libraries(icu_i18n PUBLIC icu_common)
 set_target_properties(icu_i18n PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
-if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(icu_i18n INTERFACE LINKER:--exclude-libs,libicu_i18n.a)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (MINGW AND NOT ANYPS5_USE_LLD))
+    anyps5_exclude_libs(icu_i18n INTERFACE LINKER:--exclude-libs,libicu_i18n.a)
 endif()
 
 target_sources(icu_i18n PRIVATE

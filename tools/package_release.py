@@ -281,7 +281,15 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
         licenses.append((ROOT / "core/libs/prx/libfontconfig/Unicode-LICENSE.txt", "libs/licenses/fontconfig-unicode.txt"))
     if platform == "windows":
         runtime = windows_runtime(build)
-        files.extend(runtime / name for name in ("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"))
+        # winlibs (MinGW GCC) and llvm-mingw ship different runtimes; pick
+        # whichever set the build compiler provides.
+        for candidates in (("libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll"),
+                           ("libc++.dll", "libunwind.dll")):
+            if all((runtime / name).is_file() for name in candidates):
+                files.extend(runtime / name for name in candidates)
+                break
+        else:
+            raise RuntimeError(f"Cannot locate Windows C++ runtime DLLs in: {runtime}")
     licenses.append((ROOT / "3rdparty/mimalloc/LICENSE", "libs/licenses/mimalloc.txt"))
     if expected & {"libSceAjm.native.prx", "libSceAudiodec.prx", "libSceAvPlayer.prx", "libSceVdecCore.prx", "libSceVideodec2.prx"}:
         ffmpeg_manifest = build / "release-ffmpeg-notices.txt"

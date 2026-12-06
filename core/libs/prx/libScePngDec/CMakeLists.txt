@@ -7,7 +7,7 @@ set_target_properties(libScePngDec PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(libScePngDec)
 target_link_libraries(libScePngDec PRIVATE decoder_png png_backend)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libScePngDec PRIVATE "LINKER:--exclude-libs,$<TARGET_FILE_NAME:png_backend>")
+    anyps5_exclude_libs(libScePngDec PRIVATE "LINKER:--exclude-libs,$<TARGET_FILE_NAME:png_backend>")
 endif()
 
 if(BUILD_TESTING)

@@ -28,11 +28,36 @@ endif()
 
 set(ANYPS5_KYTY_BINARY_DIR "${CMAKE_BINARY_DIR}/core/kyty")
 set(ANYPS5_KYTY_DLL_FILE "${ANYPS5_KYTY_BINARY_DIR}/kyty_gpu.prx")
+# The outer build links some nested static archives by path (e.g. libzarchive
+# into libSceAgcDriver); give them explicit output rules like the non-DLL
+# layout does, so a clean build knows how they are produced.
+set(ANYPS5_KYTY_ZSTD_ARCHIVE "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/zstd/lib/libzstd.a")
+set(ANYPS5_KYTY_ARCHIVES
+    "${ANYPS5_KYTY_BINARY_DIR}/libzarchive.a"
+    "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/fmt/libfmt.a"
+    "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/xxHash/libxxhash.a"
+    "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/tracy/libTracyClient.a"
+    "${ANYPS5_KYTY_ZSTD_ARCHIVE}"
+    "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
+    "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
+)
+foreach(_kytyArchive IN LISTS ANYPS5_KYTY_ARCHIVES)
+    add_custom_command(
+        OUTPUT "${_kytyArchive}"
+        COMMAND "${CMAKE_COMMAND}" -E true
+        DEPENDS kyty_gpu
+        COMMENT "kyty_gpu has produced ${_kytyArchive}"
+        VERBATIM)
+endforeach()
+add_custom_target(kyty_archives DEPENDS ${ANYPS5_KYTY_ARCHIVES})
 ExternalProject_Add(kyty_gpu
     SOURCE_DIR "${PROJECT_SOURCE_DIR}/core/kyty"
     BINARY_DIR "${ANYPS5_KYTY_BINARY_DIR}"
     CMAKE_GENERATOR "${CMAKE_GENERATOR}"
+    DEPENDS ${ANYPS5_HOST_TOOLS_DEP}
     CMAKE_ARGS
+        -DCMAKE_SYSTEM_NAME=Windows
+        -DCMAKE_SYSTEM_PROCESSOR=x86_64
         -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
         -DANYPS5_MARCH:STRING=${ANYPS5_MARCH}
         -DANYPS5_MTUNE:STRING=${ANYPS5_MTUNE}
@@ -50,6 +75,7 @@ ExternalProject_Add(kyty_gpu
         -DKYTY_DLL_PGO_DIR=${ANYPS5_KYTY_DLL_PGO_DIR}
         -DKYTY_DLL_PGO_PROFILE=${ANYPS5_KYTY_DLL_PGO_PROFILE}
         -DKYTY_PGO_PROFILE=${anyps5KytyPgo}
+        -DKYTY_GLSLANG_VALIDATOR=${ANYPS5_KYTY_GLSLANG_VALIDATOR}
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target kyty_gpu_dll_bundle --parallel ${ANYPS5_KYTY_JOBS}
     INSTALL_COMMAND ""
     STEP_TARGETS configure

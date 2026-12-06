@@ -10,8 +10,10 @@ OPTIMIZE=true
 TESTING=OFF
 PGO=""
 CMAKE_OPTS=()
+TOOLCHAIN=""
 # Portable compiler selection: pinned gcc-14 on Ubuntu CI, native gcc on
 # Fedora and other hosts. Override with CC/CXX in the environment.
+# With --toolchain the toolchain file selects the compilers instead.
 CC=${CC:-$(command -v gcc-14 || command -v gcc)}
 CXX=${CXX:-$(command -v g++-14 || command -v g++)}
 # ccache launchers only when ccache exists (same effect as CI otherwise).
@@ -27,6 +29,7 @@ while (($#)); do
     --optimize) OPTIMIZE="$2"; shift 2 ;;
     --testing) TESTING="$2"; shift 2 ;;
     --pgo) PGO="$2"; shift 2 ;;
+    --toolchain) TOOLCHAIN="$2"; shift 2 ;;
     --cmake-opt) CMAKE_OPTS+=("-D$2"); shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
@@ -44,10 +47,11 @@ if [ "$MODE" = "relinker" ]; then EXTRA+=(-DANYPS5_RELINKER_ONLY=ON -DANYPS5_LTO
 LTO_JOBS=$(( BUILD_JOBS > 4 ? 4 : BUILD_JOBS ))
 EXTRA+=(-DANYPS5_LTO_JOBS="$LTO_JOBS" -DANYPS5_LTO_LINK_JOBS=1)
 cmake -S . -B "$BUILD_DIR" -G Ninja \
+  ${TOOLCHAIN:+--toolchain "$TOOLCHAIN"} \
   -DCMAKE_BUILD_TYPE=Release \
   -DBUILD_TESTING="$TESTING" \
   -DANYPS5_MARCH="$MARCH" \
   -DANYPS5_MTUNE=generic \
-  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+  ${TOOLCHAIN:- -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX"} \
   "${LAUNCHER_ARGS[@]}" \
   -DANYPS5_KYTY_JOBS="$(( (BUILD_JOBS + 1) / 2 ))" "${EXTRA[@]}" "${CMAKE_OPTS[@]}"

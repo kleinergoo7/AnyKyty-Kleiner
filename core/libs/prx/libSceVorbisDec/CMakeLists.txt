@@ -75,7 +75,7 @@ target_include_directories(libSceVorbisDec PRIVATE ${LIBS_INCLUDE_DIR})
 target_compile_definitions(libSceVorbisDec PRIVATE OV_EXCLUDE_STATIC_CALLBACKS)
 target_link_libraries(libSceVorbisDec PRIVATE vorbisfile vorbis ogg)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libSceVorbisDec PRIVATE LINKER:--exclude-libs,ALL)
+    anyps5_exclude_libs(libSceVorbisDec PRIVATE LINKER:--exclude-libs,ALL)
 endif()
 configure_windows_unwind(libSceVorbisDec)
 

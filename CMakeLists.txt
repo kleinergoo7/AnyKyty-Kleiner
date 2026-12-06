@@ -4,6 +4,12 @@ if(CMAKE_HOST_APPLE AND NOT ANYPS5_RELINKER_ONLY)
     set(CMAKE_OSX_ARCHITECTURES x86_64 CACHE STRING "Architectures built on macOS")
 endif()
 project(Relinker CXX)
+if(CMAKE_TOOLCHAIN_FILE AND NOT IS_ABSOLUTE "${CMAKE_TOOLCHAIN_FILE}")
+    # CMAKE_TOOLCHAIN_FILE may be given relative to the source directory. Make
+    # it absolute so external projects configured in other build directories
+    # can find it.
+    get_filename_component(CMAKE_TOOLCHAIN_FILE "${CMAKE_SOURCE_DIR}/${CMAKE_TOOLCHAIN_FILE}" ABSOLUTE)
+endif()
 if(NOT WIN32)
     # POSIX host headers; MinGW has no sys/syscall.h.
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_GNU_SOURCE -include unistd.h -include sys/syscall.h")
@@ -310,6 +316,15 @@ endif()
 if(ANYPS5_USE_LLD AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "ANYPS5_USE_LLD requires Clang")
 endif()
+# GNU ld accepts --exclude-libs to keep static-archive symbols out of an
+# automatic export table. The PE/COFF backend of LLD does not implement it,
+# so skip the option there; the PRX targets control exports explicitly.
+function(anyps5_exclude_libs)
+    if(MINGW AND ANYPS5_USE_LLD)
+        return()
+    endif()
+    target_link_options(${ARGV})
+endfunction()
 if((ANYPS5_LTO OR ANYPS5_MARCH OR ANYPS5_PGO) AND NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
     message(FATAL_ERROR "ANYPS5_LTO, ANYPS5_MARCH and ANYPS5_PGO require GCC or Clang")
 endif()
@@ -1291,7 +1306,7 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/release-ffmpeg-notices.txt"
 if(MINGW)
     target_link_libraries(ffmpeg INTERFACE bcrypt ole32 user32 ws2_32)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(ffmpeg INTERFACE LINKER:--exclude-libs,ALL)
+    anyps5_exclude_libs(ffmpeg INTERFACE LINKER:--exclude-libs,ALL)
 endif()
 
 if(APS5_ENABLE_TRACY)
@@ -1309,6 +1324,10 @@ set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
 if(NOT ANYPS5_USE_SYSTEM_DEPS)
     add_subdirectory(3rdparty/freetype EXCLUDE_FROM_ALL)
     set_target_properties(freetype PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # Mirrors --exclude-libs on ELF: LLD's PE exporter honours symbol
+    # visibility but has no --exclude-libs, so hide archive members that must
+    # not leak into a PRX export table.  APS5_EXPORT aliases stay global.
+    set_target_properties(freetype PROPERTIES C_VISIBILITY_PRESET hidden)
     # Container toolchain: ftsystem.c needs the POSIX headers even when the
     # feature probes did not populate ftconfig.h.
     target_compile_options(freetype PRIVATE "SHELL:-include unistd.h -include fcntl.h")
@@ -1364,6 +1383,10 @@ endif()
 
 add_subdirectory(core/Decoder/Jpeg)
 add_subdirectory(core/Decoder/Png)
+# Cross builds (e.g. Windows llvm-mingw hosted on Linux) need native
+# executables for build-time tools; HostTools.cmake provides them under the
+# native target names before any subdirectory references them.
+include(cmake/HostTools.cmake)
 # KytyBackend defines cache options (notably ANYPS5_KYTY_THIN_LTO) that
 # core/libs reads. Include it before entering the subdirectory so those
 # variables are visible in its directory scope.

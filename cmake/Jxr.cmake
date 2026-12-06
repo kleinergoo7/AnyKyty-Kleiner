@@ -1,6 +1,36 @@
 enable_language(C)
 set(JXR_SOURCE_DIR ${CMAKE_SOURCE_DIR}/3rdparty/jxrlib)
 
+# Cross-compiling for Windows from a non-Windows host: backslashes in
+# #include "..." are literal filename characters there, not separators, so
+# jxrlib's strcodec.h ('#include "..\x86\x86.h"', fine for MSVC and
+# MinGW-on-Windows) fails to resolve. Forward slashes work on every
+# toolchain, so apply that one-line spelling fix to the submodule working
+# tree at configure time; the patch text lives here, so fresh clones heal
+# themselves. Revert with:
+#   git -C 3rdparty/jxrlib checkout -- image/sys/strcodec.h
+if(MINGW AND NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Windows")
+    file(STRINGS "${JXR_SOURCE_DIR}/image/sys/strcodec.h" jxrBackslashInclude REGEX "x86\\\\x86\\.h")
+    if(jxrBackslashInclude)
+        file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/jxr-mingw-slash.patch" CONTENT [=[
+--- a/image/sys/strcodec.h
++++ b/image/sys/strcodec.h
+@@ -59,7 +59,7 @@
+ //#ifdef WIN32
+ #if defined(WIN32) && !defined(UNDER_CE)   // WIN32 seems to be defined always in VS2005 for ARM platform
+ #define PLATFORM_X86
+-#include "..\x86\x86.h"
++#include "../x86/x86.h"
+ #endif
+ 
+ #ifndef UNREFERENCED_PARAMETER
+]=] @ONLY)
+        execute_process(
+            COMMAND git -C "${JXR_SOURCE_DIR}" apply --whitespace=nowarn "${CMAKE_BINARY_DIR}/jxr-mingw-slash.patch"
+            COMMAND_ERROR_IS_FATAL ANY)
+    endif()
+endif()
+
 function(configure_jxr_native target)
     target_include_directories(${target} SYSTEM PRIVATE
         ${JXR_SOURCE_DIR}/common/include ${JXR_SOURCE_DIR}/image/sys ${JXR_SOURCE_DIR}/jxrgluelib)
