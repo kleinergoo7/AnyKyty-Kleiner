@@ -278,15 +278,25 @@ int DrainAssociatedAudioOuts() {
     }
 }
 
-void APS5_VABI DispatchReport_nid_no_patch(std::uint32_t type, std::uint32_t port_id, std::uint32_t object_id, int result, const char* function, const char* argument_types, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI DispatchReport_nid_no_patch(std::uint32_t type, std::uint32_t port_id, std::uint32_t object_id, int result, const char* function, const char* argument_types, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc DispatchReport_nid_no_patch\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $48, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rax\n\tmovq %rax, 0(%rsp)\n\tcall DispatchReport_nid_no_patch__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(DispatchReport_nid_no_patch)(std::uint32_t type, std::uint32_t port_id, std::uint32_t object_id, int result, const char* function, const char* argument_types APS5_VA_TAIL) {
 #ifdef _WIN32
-    __builtin_sysv_va_list arguments;
-    __builtin_sysv_va_start(arguments, argument_types);
+    APS5_SYSV_VA_LIST arguments;
+    APS5_SYSV_VA_START(arguments, argument_types);
 #else
     std::va_list arguments;
     va_start(arguments, argument_types);
 #endif
+#if APS5_SYSV_VA_EXPLICIT
+    static_assert(sizeof(*arguments) == sizeof(Audio3dReportArguments));
+#else
     static_assert(sizeof(arguments) == sizeof(Audio3dReportArguments));
+#endif
     Audio3dReport report{sizeof(Audio3dReport), port_id, object_id, type, result, function, argument_types, {}};
     std::memcpy(&report.arguments, arguments, sizeof(report.arguments));
     Audio3dReportSlot slots[AUDIO3D_REPORT_SLOTS];
@@ -298,7 +308,7 @@ void APS5_VABI DispatchReport_nid_no_patch(std::uint32_t type, std::uint32_t por
         if (slot.handler != nullptr) slot.handler(&report, slot.user_data);
     }
 #ifdef _WIN32
-    __builtin_sysv_va_end(arguments);
+    APS5_SYSV_VA_END(arguments);
 #else
     va_end(arguments);
 #endif

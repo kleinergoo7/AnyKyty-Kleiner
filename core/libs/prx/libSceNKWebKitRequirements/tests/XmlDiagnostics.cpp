@@ -37,14 +37,14 @@ void APS5_VABI GuestMessage(void* context, const char* format, ...) {
         return;
     }
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
-    const char* text = __builtin_va_arg(args, const char*);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
+    const char* text = APS5_SYSV_VA_ARG(args, const char*);
+    APS5_SYSV_VA_END(args);
 #else
     std::va_list args;
     va_start(args, format);
-    const char* text = va_arg(args, const char*);
+    const char* text = APS5_SYSV_VA_ARG(args, const char*);
     va_end(args);
 #endif
     messages.text.emplace_back(text);

@@ -74,7 +74,13 @@ Aps5MakecontextStart_nid_no_patch:
 }
 #endif
 
-void APS5_VABI makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* start)(), int count, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* start)(), int count, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc makecontext_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $24, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rcx\n\tcall makecontext_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VA_BODY(makecontext_nid_postfix)(UserUcontext* context, void (APS5_VABI* start)(), int count APS5_VA_TAIL) {
     if (context == nullptr || context->mcontext.len != sizeof(UserMcontext)) return;
     if (count < 0 || count > MaximumArguments || context->stackPointer == nullptr || context->stackSize < MinimumStackSize) {
         context->mcontext.len = 0;
@@ -84,14 +90,14 @@ void APS5_VABI makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* s
     auto* arguments = reinterpret_cast<std::uint64_t*>(top) - MaximumArguments;
     auto* stack = arguments - 1;
 #ifdef _WIN32
-    __builtin_sysv_va_list list;
-    __builtin_sysv_va_start(list, count);
-    for (int index = 0; index < count; ++index) arguments[index] = __builtin_va_arg(list, std::uint64_t);
-    __builtin_sysv_va_end(list);
+    APS5_SYSV_VA_LIST list;
+    APS5_SYSV_VA_START(list, count);
+    for (int index = 0; index < count; ++index) arguments[index] = APS5_SYSV_VA_ARG(list, std::uint64_t);
+    APS5_SYSV_VA_END(list);
 #else
     std::va_list list;
     va_start(list, count);
-    for (int index = 0; index < count; ++index) arguments[index] = va_arg(list, std::uint64_t);
+    for (int index = 0; index < count; ++index) arguments[index] = APS5_SYSV_VA_ARG(list, std::uint64_t);
     va_end(list);
 #endif
     for (int index = count; index < MaximumArguments; ++index) arguments[index] = 0;
