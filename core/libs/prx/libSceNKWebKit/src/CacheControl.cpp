@@ -33,6 +33,7 @@
 #include <cmath>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -40,6 +41,12 @@ namespace {
 
 using NKWebKit::HttpAbi::CacheControlDirectives;
 using NKWebKit::WtfAbi::String;
+
+// libc++ (unlike libstdc++) provides no char_traits<unsigned char>, so
+// 8-bit header bytes are kept in plain char; every comparison below reads
+// the code unit as unsigned, which preserves the exact behavior.
+template<class TCharacter>
+using StorageCharFor = std::conditional_t<std::is_same_v<TCharacter, unsigned char>, char, TCharacter>;
 
 template<class TCharacter>
 bool IsSeparator(TCharacter c) {
@@ -110,11 +117,14 @@ std::vector<std::pair<std::basic_string_view<TCharacter>, std::basic_string_view
 
 template<class TCharacter>
 void Apply(const String& input, CacheControlDirectives& result) {
-    std::basic_string<TCharacter> safe;
+    using StorageChar = StorageCharFor<TCharacter>;
+    std::basic_string<StorageChar> safe;
     auto* characters = static_cast<const TCharacter*>(input.impl->data);
-    for (unsigned i = 0; i < input.impl->length; ++i)
-        if (characters[i] > ' ' && characters[i] != 127) safe.push_back(characters[i]);
-    for (auto [name, value] : Parse(std::basic_string_view<TCharacter>(safe))) {
+    for (unsigned i = 0; i < input.impl->length; ++i) {
+        const auto unit = static_cast<unsigned>(static_cast<std::make_unsigned_t<TCharacter>>(characters[i]));
+        if (unit > ' ' && unit != 127) safe.push_back(static_cast<StorageChar>(characters[i]));
+    }
+    for (auto [name, value] : Parse(std::basic_string_view<StorageChar>(safe))) {
         if (Equal(name, "no-cache") && value.empty()) result.noCache = true;
         else if (Equal(name, "no-store")) result.noStore = true;
         else if (Equal(name, "must-revalidate")) result.mustRevalidate = true;
@@ -132,7 +142,7 @@ void Apply(const String& input, CacheControlDirectives& result) {
             bool ok;
             double number;
             if constexpr (sizeof(TCharacter) == 1)
-                number = _ZN3WTF18charactersToDoubleEPKhmPb(value.data(), value.size(), &ok);
+                number = _ZN3WTF18charactersToDoubleEPKhmPb(reinterpret_cast<const unsigned char*>(value.data()), value.size(), &ok);
             else
                 number = _ZN3WTF18charactersToDoubleEPKDsmPb(value.data(), value.size(), &ok);
             if (ok) *destination = number;
@@ -142,7 +152,8 @@ void Apply(const String& input, CacheControlDirectives& result) {
 
 template<class TCharacter>
 bool PragmaNoCache(const String& input) {
-    std::basic_string_view<TCharacter> value(static_cast<const TCharacter*>(input.impl->data), input.impl->length);
+    using StorageChar = StorageCharFor<TCharacter>;
+    std::basic_string_view<StorageChar> value(reinterpret_cast<const StorageChar*>(input.impl->data), input.impl->length);
     for (std::size_t i = 0; i + 8 <= value.size(); ++i)
         if (Equal(value.substr(i, 8), "no-cache")) return true;
     return false;

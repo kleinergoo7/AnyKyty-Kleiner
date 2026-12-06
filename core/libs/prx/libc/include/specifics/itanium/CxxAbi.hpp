@@ -15,7 +15,20 @@ extern "C" int __cxa_thread_atexit(void (*)(void*), void*, void*) noexcept;
 namespace __cxxabiv1 {
 class __class_type_info : public std::type_info {
 public:
-    enum __sub_kind { __unknown = 0 };
+    // Mirrors libstdc++'s __sub_kind values exactly (libsupc++/cxxabi.h:
+    // __virtual_mask = 0x1, __public_mask = 0x2, __hwm_bit = 2): the guest
+    // exception runtime only stores and compares these integers, so the
+    // behavior is identical whatever host standard library is used.
+    enum __sub_kind {
+        __unknown = 0,
+        __not_contained = 1,
+        __contained_ambig = 2,
+        __contained_virtual_mask = 0x1,
+        __contained_public_mask = 0x2,
+        __contained_mask = 0x4,
+        __contained_private = 0x4,
+        __contained_public = 0x6
+    };
     struct __upcast_result;
     struct __dyncast_result;
 };

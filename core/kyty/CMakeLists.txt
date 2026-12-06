@@ -104,9 +104,11 @@ endif()
 if(WIN32)
     set(KYTY_SHARED_LIBRARY_FLAGS "-mno-red-zone")
 else()
-    # -mtls-dialect=gnu2 is a GCC-only TLS optimization; the Kyty core is
-    # built with Clang, and older Clang releases reject the argument.
-    set(KYTY_SHARED_LIBRARY_FLAGS "-ftls-model=initial-exec -fvisibility=hidden")
+    # The Kyty core is also linked into libSceAgcDriver.prx, which the
+    # runtime dlopens.  Initial-exec TLS would make that dlopen depend on the
+    # process's static TLS surplus (and fail with "cannot allocate memory in
+    # static TLS block"), so use the dynamically allocated model.
+    set(KYTY_SHARED_LIBRARY_FLAGS "-ftls-model=global-dynamic -fvisibility=hidden")
 endif()
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${KYTY_FLAGS} ${KYTY_SHARED_LIBRARY_FLAGS}")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${KYTY_FLAGS} ${KYTY_SHARED_LIBRARY_FLAGS}")
@@ -223,6 +225,20 @@ add_custom_target(kyty_host_gpu_stamp DEPENDS "${KYTY_GENERATED_DIR}/kytyHostGpu
 set(KYTY_SHADER_DIR "${KYTY_DIR}/graphics/host_gpu/shaders")
 file(GLOB KYTY_SHADER_INCLUDES CONFIGURE_DEPENDS "${KYTY_SHADER_DIR}/*.inc")
 set(KYTY_SHADER_HEADERS "")
+# Cross builds cannot execute a target-built glslang-standalone on the host.
+# KYTY_GLSLANG_VALIDATOR points at a native validator (e.g. from the
+# AnyKyty host-tools build); empty builds it from 3rdparty as before.
+set(KYTY_GLSLANG_VALIDATOR "" CACHE FILEPATH "Native glslangValidator for embedded shaders (cross builds)")
+if(KYTY_GLSLANG_VALIDATOR STREQUAL "")
+    set(kytyGlslangValidator "$<TARGET_FILE:glslang-standalone>")
+    set(kytyGlslangValidatorDep glslang-standalone)
+else()
+    if(NOT EXISTS "${KYTY_GLSLANG_VALIDATOR}")
+        message(FATAL_ERROR "KYTY_GLSLANG_VALIDATOR '${KYTY_GLSLANG_VALIDATOR}' does not exist")
+    endif()
+    set(kytyGlslangValidator "${KYTY_GLSLANG_VALIDATOR}")
+    set(kytyGlslangValidatorDep "")
+endif()
 function(kyty_embed_shader directory name source)
     set(spv "${KYTY_GENERATED_DIR}/${directory}/${name}.spv")
     set(header "${KYTY_GENERATED_DIR}/${directory}/${name}_spv.h")
@@ -230,11 +246,11 @@ function(kyty_embed_shader directory name source)
     add_custom_command(
         OUTPUT "${header}"
         COMMAND ${CMAKE_COMMAND} -E make_directory "${KYTY_GENERATED_DIR}/${directory}"
-        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.3 -Os ${ARGN}
+        COMMAND "${kytyGlslangValidator}" -V --target-env vulkan1.3 -Os ${ARGN}
                 "-I${KYTY_SHADER_DIR}" -o "${spv}" "${KYTY_SHADER_DIR}/${source}"
         COMMAND ${CMAKE_COMMAND} -DINPUT=${spv} -DOUTPUT=${header} -DSYMBOL=${symbol}
                 -P "${KYTY_DIR}/cmake/embed_spirv.cmake"
-        DEPENDS "${KYTY_SHADER_DIR}/${source}" ${KYTY_SHADER_INCLUDES} glslang-standalone
+        DEPENDS "${KYTY_SHADER_DIR}/${source}" ${KYTY_SHADER_INCLUDES} ${kytyGlslangValidatorDep}
         VERBATIM
     )
     set(KYTY_SHADER_HEADERS ${KYTY_SHADER_HEADERS} "${header}" PARENT_SCOPE)

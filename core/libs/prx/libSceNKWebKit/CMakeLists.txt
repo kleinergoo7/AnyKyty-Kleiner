@@ -13,7 +13,7 @@ foreach(property LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
 endforeach()
 set_target_properties(qjs PROPERTIES POSITION_INDEPENDENT_CODE ON C_VISIBILITY_PRESET hidden)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(qjs INTERFACE LINKER:--exclude-libs,libqjs.a)
+    anyps5_exclude_libs(qjs INTERFACE LINKER:--exclude-libs,libqjs.a)
 endif()
 install(FILES ${CMAKE_SOURCE_DIR}/3rdparty/quickjs/LICENSE DESTINATION licenses/quickjs)
 

@@ -4,10 +4,12 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import package_headers
@@ -76,6 +78,139 @@ def native_auxiliary_runtimes(platform, build):
     return [build / "core/libs/libs" / name for name in names] + tracy_runtime(platform, build)
 
 
+def linux_cxx_runtimes():
+    """Redistributable C++ runtime libraries for libc++-built Linux releases.
+
+    Resolves the SONAME symlinks to their real files so the archive carries
+    working libraries. glibc, libm and the dynamic loader stay system
+    dependencies (floor: Ubuntu 24.04, glibc 2.39).
+    """
+    runtimes = []
+    for name in ("libc++.so.1", "libc++abi.so.1", "libunwind.so.1", "libgcc_s.so.1"):
+        for directory in ("/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu"):
+            candidate = Path(directory) / name
+            if candidate.is_file():
+                runtimes.append((Path(os.path.realpath(candidate)), "libs/" + name))
+                break
+        else:
+            raise RuntimeError(f"Missing redistributable runtime library: {name}")
+    return runtimes
+
+
+def find_objcopy(objcopy):
+    if objcopy:
+        if not (Path(objcopy).is_file() if os.path.isabs(objcopy) else shutil.which(objcopy)):
+            raise RuntimeError(f"objcopy not found: {objcopy}")
+        return objcopy
+    for name in ("llvm-objcopy", "llvm-objcopy-20", "objcopy"):
+        found = shutil.which(name)
+        if found:
+            return found
+    raise RuntimeError("No objcopy found on PATH (need llvm-objcopy); pass --objcopy explicitly")
+
+
+def split_debug_symbols(tree, debug_tree, objcopy):
+    """Move ELF debug info out of tree into debug_tree (<arcname>.dbg files).
+
+    Strips debug sections from the staged release files and records a GNU
+    debug link in each, so debuggers resolve the separate symbols.
+    """
+    objcopy = find_objcopy(objcopy)
+    for path in sorted(tree.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        with path.open("rb") as stream:
+            if stream.read(4) != b"\x7fELF":
+                continue
+        relative = path.relative_to(tree).as_posix()
+        target = debug_tree / (relative + ".dbg")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        local_dbg = path.parent / (path.name + ".dbg")
+        subprocess.run([objcopy, "--only-keep-debug", path.name, local_dbg.name], cwd=str(path.parent), check=True)
+        try:
+            subprocess.run([objcopy, "--strip-debug", "--add-gnu-debuglink=" + local_dbg.name, path.name], cwd=str(path.parent), check=True)
+        finally:
+            local_dbg.replace(target)
+
+
+def tree_entries(tree):
+    return sorted(((path, path.relative_to(tree).as_posix()) for path in tree.rglob("*") if path.is_file() and not path.is_symlink()), key=lambda item: item[1])
+
+
+def write_zip(staging, stem, entries, compression):
+    with zipfile.ZipFile(staging / (stem + ".zip"), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compression, strict_timestamps=False) as archive:
+        for source, destination in entries:
+            archive.write(source, arcname=destination)
+
+
+def write_tar_gz(staging, stem, entries, compression):
+    with tarfile.open(staging / (stem + ".tar.gz"), "w:gz", compresslevel=compression, dereference=True) as archive:
+        for source, destination in entries:
+            archive.add(source, arcname=destination)
+
+
+def write_tar_zst(staging, stem, entries, compression):
+    tar_path = staging / (stem + ".tar")
+    with tarfile.open(tar_path, "w", dereference=True) as archive:
+        for source, destination in entries:
+            archive.add(source, arcname=destination)
+    zstd = shutil.which("zstd")
+    if not zstd:
+        raise RuntimeError("zstd not found on PATH (need zstd for tar.zst)")
+    level = min(19, 2 * compression + 1)
+    subprocess.run([zstd, "-T0", f"-{level}", "--rm", "-f", "-q", str(tar_path)], check=True)
+
+
+def build_manifest(platform, build, version, stem):
+    def cache(name):
+        cache_file = build / "CMakeCache.txt"
+        if not cache_file.is_file():
+            return ""
+        for line in cache_file.read_text(encoding="utf-8-sig").split("\n"):
+            if line.startswith(name + ":"):
+                return line.partition("=")[2]
+        return ""
+
+    def tool_version(command):
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+            return result.stdout.splitlines()[0] if result.returncode == 0 and result.stdout else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    compiler = cache("CMAKE_CXX_COMPILER")
+    manifest = {
+        "project": "AnyKyty",
+        "version": version,
+        "archive": stem,
+        "platform": platform,
+        "arch": "x86-64",
+        "march": cache("ANYPS5_MARCH"),
+        "mtune": cache("ANYPS5_MTUNE"),
+        "build_type": cache("CMAKE_BUILD_TYPE"),
+        "compiler": compiler,
+        "compiler_version": tool_version([compiler, "--version"]) if compiler else "",
+        "options": {
+            "ANYPS5_LTO": cache("ANYPS5_LTO"),
+            "ANYPS5_PGO": cache("ANYPS5_PGO"),
+            "ANYPS5_PGO_PROFILE": cache("ANYPS5_PGO_PROFILE"),
+            "ANYPS5_USE_LIBCXX": cache("ANYPS5_USE_LIBCXX"),
+            "ANYPS5_USE_LLD": cache("ANYPS5_USE_LLD"),
+            "ANYPS5_KYTY_THIN_LTO": cache("ANYPS5_KYTY_THIN_LTO"),
+            "ANYPS5_KYTY_PGO": cache("ANYPS5_KYTY_PGO"),
+        },
+        "system_requirements": {"os": "Ubuntu 24.04 or newer", "glibc": ">= 2.39", "cpu": "x86-64-v3"},
+        "built_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    try:
+        manifest["git_revision"] = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=60).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(ROOT), "status", "--porcelain"], capture_output=True, text=True, timeout=60).stdout.strip()
+        manifest["git_dirty"] = bool(dirty)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return manifest
+
+
 def promote_native_assets(staging, output):
     files = sorted(staging.iterdir())
     backups = Path(tempfile.mkdtemp(prefix=".release-backup-", dir=output))
@@ -106,7 +241,7 @@ def promote_native_assets(staging, output):
     shutil.rmtree(backups)
 
 
-def package(platform, build, output, version, *, formats=("zip", "tar.gz"), compression=9, bundle=False):
+def package(platform, build, output, version, *, formats=("zip", "tar.gz"), compression=9, bundle=False, stem=None, split_debug=False, objcopy=None):
     if not re.fullmatch(r"v[0-9A-Za-z][0-9A-Za-z._-]*", version) or version.endswith("."):
         raise ValueError(f"Invalid release tag for asset filenames: {version}")
     libraries = sorted((build / "core/libs/libs").glob("*.prx"))
@@ -195,8 +330,15 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
         entries.extend(((binary, executable), (pkgstream, "libs/" + pkgstream.name)))
         for directory in ("launcher", "docs"):
             entries.extend((path, path.relative_to(ROOT).as_posix()) for path in sorted((ROOT / directory).rglob("*")) if path.is_file())
-        archives = {f"AnyKyty-{version}-{platform}-x86_64": entries}
+        if platform == "linux":
+            entries.extend(linux_cxx_runtimes())
+        if stem is not None:
+            archives = {stem: entries}
+        else:
+            archives = {f"AnyKyty-{version}-{platform}-x86_64": entries}
     names = [stem + "." + fmt for stem in archives for fmt in formats] + ([] if bundle else [asset])
+    if bundle and split_debug:
+        names.extend(stem + "-debug-symbols." + fmt for stem in archives for fmt in formats)
     for name in names:
         destination = output / name
         if destination.exists() and not destination.is_file():
@@ -208,6 +350,7 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
             if attributes & stat.FILE_ATTRIBUTE_READONLY:
                 raise RuntimeError(f"Release destination is read-only: {destination}")
     output.mkdir(parents=True, exist_ok=True)
+    writers = {"zip": write_zip, "tar.gz": write_tar_gz, "tar.zst": write_tar_zst}
     with tempfile.TemporaryDirectory(prefix=".release-", dir=output) as temporary:
         staging = Path(temporary)
         if needs_freetype_notices:
@@ -216,14 +359,24 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
                 notice.write("This software is based in part on the work of the FreeType Team.\nhttps://freetype.org/\n")
             licenses.append((attribution, "libs/licenses/freetype-attribution.txt"))
         for stem, entries in archives.items():
-            if "zip" in formats:
-                with zipfile.ZipFile(staging / (stem + ".zip"), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=compression, strict_timestamps=False) as archive:
-                    for source, destination in entries + licenses:
-                        archive.write(source, arcname=destination)
-            if "tar.gz" in formats:
-                with tarfile.open(staging / (stem + ".tar.gz"), "w:gz", compresslevel=compression, dereference=True) as archive:
-                    for source, destination in entries + licenses:
-                        archive.add(source, arcname=destination)
+            tree = staging / ("tree-" + stem)
+            for source, destination in entries + licenses:
+                target = tree / destination
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+            manifest = build_manifest(platform, build, version, stem)
+            (tree / "build-info.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            debug_entries = None
+            if split_debug:
+                debug_tree = staging / ("tree-" + stem + "-debug-symbols")
+                split_debug_symbols(tree, debug_tree, objcopy)
+                debug_entries = tree_entries(debug_tree)
+                for fmt in formats:
+                    writers[fmt](staging, stem + "-debug-symbols", debug_entries, compression)
+                shutil.rmtree(debug_tree)
+            for fmt in formats:
+                writers[fmt](staging, stem, tree_entries(tree), compression)
+            shutil.rmtree(tree)
         if not bundle:
             shutil.copy2(binary, staging / asset)
         if needs_freetype_notices:
@@ -302,9 +455,12 @@ def main(argv=None):
     parser.add_argument("--revision")
     parser.add_argument("--docs", type=Path)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--format", choices=("zip", "tar.gz"), action="append", dest="formats")
+    parser.add_argument("--format", choices=("zip", "tar.gz", "tar.zst"), action="append", dest="formats")
     parser.add_argument("--compression-level", type=int, choices=range(1, 10), default=9)
     parser.add_argument("--bundle", action="store_true", help="Package the complete patched runtime, launcher and docs once")
+    parser.add_argument("--stem", help="Override the bundle archive stem (requires --bundle)")
+    parser.add_argument("--split-debug", action="store_true", help="Produce separate debug-symbol archives (requires --bundle)")
+    parser.add_argument("--objcopy", help="objcopy binary for --split-debug (default: llvm-objcopy from PATH)")
     args = parser.parse_args(argv)
     try:
         output = resolve_release_path(args.output)
@@ -327,7 +483,12 @@ def main(argv=None):
             else:
                 if args.revision is not None:
                     parser.error("--revision requires --platform web")
-                package(args.platform, build, output, args.version, formats=tuple(dict.fromkeys(args.formats or ("zip", "tar.gz"))), compression=args.compression_level, bundle=args.bundle)
+                if args.stem is not None and not args.bundle:
+                    parser.error("--stem requires --bundle")
+                if args.split_debug and not args.bundle:
+                    parser.error("--split-debug requires --bundle")
+                package(args.platform, build, output, args.version, formats=tuple(dict.fromkeys(args.formats or ("zip", "tar.gz"))), compression=args.compression_level, bundle=args.bundle,
+                        stem=args.stem, split_debug=args.split_debug, objcopy=args.objcopy)
     except (RuntimeError, ValueError, OSError) as error:
         parser.error(str(error))
     return 0

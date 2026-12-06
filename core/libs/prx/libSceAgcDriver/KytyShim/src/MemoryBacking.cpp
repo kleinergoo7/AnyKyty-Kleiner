@@ -134,6 +134,9 @@ public:
 		const auto end = (vaddr + size) >> PageBits;
 		auto entry = first;
 		for (auto page = vaddr >> PageBits; page < end;) {
+			// Like the read paths above, ignore pages the table cannot
+			// cover instead of indexing m_buckets out of bounds.
+			if (page / BucketPages >= BucketCount) return;
 			auto& slot = m_buckets[page / BucketPages];
 			auto* bucket = slot.load(std::memory_order_acquire);
 			if (bucket == nullptr) {

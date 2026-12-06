@@ -5,17 +5,31 @@ set(sqliteGen ${CMAKE_BINARY_DIR}/sqlite)
 file(MAKE_DIRECTORY ${sqliteGen})
 
 foreach(tool IN ITEMS lemon mkkeywordhash mksourceid)
-    add_executable(sqlite_${tool} EXCLUDE_FROM_ALL ${SQLITE_SOURCE_DIR}/tool/${tool}.c)
-    set_target_properties(sqlite_${tool} PROPERTIES OUTPUT_NAME ${tool} RUNTIME_OUTPUT_DIRECTORY ${sqliteGen})
+    if(NOT CMAKE_CROSSCOMPILING)
+        add_executable(sqlite_${tool} EXCLUDE_FROM_ALL ${SQLITE_SOURCE_DIR}/tool/${tool}.c)
+        set_target_properties(sqlite_${tool} PROPERTIES OUTPUT_NAME ${tool} RUNTIME_OUTPUT_DIRECTORY ${sqliteGen})
+    endif()
 endforeach()
-add_executable(sqlite_jimsh EXCLUDE_FROM_ALL ${SQLITE_SOURCE_DIR}/autosetup/jimsh0.c)
-if(WIN32)
-    target_compile_definitions(sqlite_jimsh PRIVATE HAVE__FULLPATH)
-else()
-    target_compile_definitions(sqlite_jimsh PRIVATE HAVE_REALPATH)
+if(NOT CMAKE_CROSSCOMPILING)
+    add_executable(sqlite_jimsh EXCLUDE_FROM_ALL ${SQLITE_SOURCE_DIR}/autosetup/jimsh0.c)
+    if(WIN32)
+        target_compile_definitions(sqlite_jimsh PRIVATE HAVE__FULLPATH)
+    else()
+        target_compile_definitions(sqlite_jimsh PRIVATE HAVE_REALPATH)
+    endif()
+    set_target_properties(sqlite_jimsh PROPERTIES OUTPUT_NAME jimsh RUNTIME_OUTPUT_DIRECTORY ${sqliteGen})
 endif()
-set_target_properties(sqlite_jimsh PROPERTIES OUTPUT_NAME jimsh RUNTIME_OUTPUT_DIRECTORY ${sqliteGen})
 set(sqliteTcl $<TARGET_FILE:sqlite_jimsh>)
+set(sqliteMksourceidDep sqlite_mksourceid)
+if(CMAKE_CROSSCOMPILING)
+    # mksqlite3h.tcl execs "$PWD/mksourceid" (its working directory); stage
+    # the host-built tool under that name.
+    add_custom_command(OUTPUT ${sqliteGen}/mksourceid
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:sqlite_mksourceid> ${sqliteGen}/mksourceid
+        DEPENDS sqlite_mksourceid
+        VERBATIM)
+    list(APPEND sqliteMksourceidDep ${sqliteGen}/mksourceid)
+endif()
 
 file(RELATIVE_PATH sqliteTop ${sqliteGen} ${SQLITE_SOURCE_DIR})
 set(sqliteHeaderDeps ${SQLITE_SOURCE_DIR}/src/sqlite.h.in ${SQLITE_SOURCE_DIR}/VERSION)
@@ -37,7 +51,7 @@ endif()
 add_custom_command(OUTPUT ${sqliteGen}/sqlite3.h
     COMMAND ${sqliteTcl} ${SQLITE_SOURCE_DIR}/tool/mksqlite3h.tcl ${sqliteTop} -o ${sqliteGen}/sqlite3.h
     WORKING_DIRECTORY ${sqliteGen}
-    DEPENDS sqlite_jimsh sqlite_mksourceid ${sqliteHeaderDeps})
+    DEPENDS sqlite_jimsh ${sqliteMksourceidDep} ${sqliteHeaderDeps})
 add_custom_command(OUTPUT ${sqliteGen}/parse.c ${sqliteGen}/parse.h
     COMMAND ${CMAKE_COMMAND} -E copy ${SQLITE_SOURCE_DIR}/src/parse.y ${SQLITE_SOURCE_DIR}/tool/lempar.c ${sqliteGen}
     COMMAND $<TARGET_FILE:sqlite_lemon> -S parse.y

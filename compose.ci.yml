@@ -1,0 +1,22 @@
+# Local CI composition. Build dirs, ccache, ThinLTO cache and toolchains
+# persist in named volumes so incremental builds survive container restarts.
+services:
+  linux-ci:
+    build:
+      context: .
+      dockerfile: Dockerfile.ci
+    volumes:
+      - .:/work
+      - anykyty-ccache:/ccache
+      - anykyty-build:/work/build
+      - anykyty-thinlto:/work/build/core/kyty/thinlto-cache
+    environment:
+      CCACHE_DIR: /ccache
+      CCACHE_COMPRESS: "true"
+      CCACHE_BASEDIR: /work
+    command: /bin/bash
+
+volumes:
+  anykyty-ccache:
+  anykyty-build:
+  anykyty-thinlto:

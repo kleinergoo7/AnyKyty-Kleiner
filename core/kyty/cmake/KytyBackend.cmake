@@ -1,10 +1,11 @@
 include(ExternalProject)
 
 if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT MINGW)
-    message(FATAL_ERROR "The Kyty GPU driver is built on Linux and on Windows with MinGW-w64 GCC only")
+    message(FATAL_ERROR "The Kyty GPU driver is built on Linux and on Windows with MinGW-w64 GCC or llvm-mingw Clang only")
 endif()
-if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    message(FATAL_ERROR "the Kyty GPU driver links Clang-built Kyty code against GCC's libstdc++; build AnyPS5 with GCC")
+if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+    AND NOT (CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND ANYPS5_USE_LIBCXX))
+    message(FATAL_ERROR "the Kyty GPU driver links Clang-built Kyty code against GCC's libstdc++; build AnyPS5 with GCC, or with Clang and ANYPS5_USE_LIBCXX")
 endif()
 if(ANYPS5_KYTY_DLL)
     include(core/kyty/cmake/KytyDll.cmake)
@@ -12,8 +13,20 @@ if(ANYPS5_KYTY_DLL)
 endif()
 find_program(ANYPS5_KYTY_C_COMPILER NAMES clang REQUIRED)
 find_program(ANYPS5_KYTY_CXX_COMPILER NAMES clang++ REQUIRED)
-execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-libgcc-file-name OUTPUT_VARIABLE anyps5KytyLibgcc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
-get_filename_component(ANYPS5_KYTY_GCC_INSTALL_DIR "${anyps5KytyLibgcc}" DIRECTORY)
+set(ANYPS5_KYTY_GCC_INSTALL_DIR "")
+set(anyps5KytyStdlibArgs "")
+if(ANYPS5_USE_LIBCXX)
+    # Full libc++ production build: the nested Kyty code compiles and links
+    # against libc++, never against the main compiler's libstdc++.
+    set(anyps5KytyStdlibArgs
+        "-DCMAKE_CXX_FLAGS:STRING=-stdlib=libc++"
+        "-DCMAKE_EXE_LINKER_FLAGS:STRING=-stdlib=libc++"
+        "-DCMAKE_SHARED_LINKER_FLAGS:STRING=-stdlib=libc++"
+        "-DCMAKE_MODULE_LINKER_FLAGS:STRING=-stdlib=libc++")
+else()
+    execute_process(COMMAND "${CMAKE_CXX_COMPILER}" -print-libgcc-file-name OUTPUT_VARIABLE anyps5KytyLibgcc OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+    get_filename_component(ANYPS5_KYTY_GCC_INSTALL_DIR "${anyps5KytyLibgcc}" DIRECTORY)
+endif()
 cmake_host_system_information(RESULT anyps5KytyCores QUERY NUMBER_OF_LOGICAL_CORES)
 math(EXPR anyps5KytyJobs "(${anyps5KytyCores} + 1) / 2")
 set(ANYPS5_KYTY_JOBS "${anyps5KytyJobs}" CACHE STRING "Parallel jobs of the kyty_gpu sub-build")
@@ -51,21 +64,44 @@ if(WIN32)
     if(ANYPS5_KYTY_THIN_LTO)
         message(FATAL_ERROR "ANYPS5_KYTY_THIN_LTO pre-links kyty_gpu with lld -r, which lld cannot do for Windows objects: configure with -DANYPS5_KYTY_THIN_LTO=OFF")
     endif()
-    get_filename_component(anyps5KytyGccBin "${CMAKE_CXX_COMPILER}" DIRECTORY)
-    get_filename_component(anyps5KytySysroot "${anyps5KytyGccBin}" DIRECTORY)
-    set(ANYPS5_KYTY_SYSROOT "${anyps5KytySysroot}" CACHE PATH "MinGW-w64 installation whose headers and libstdc++ Clang compiles kyty_gpu against")
-    set(anyps5KytyPlatformArgs
-        -DCMAKE_C_COMPILER_TARGET=x86_64-w64-windows-gnu
-        -DCMAKE_CXX_COMPILER_TARGET=x86_64-w64-windows-gnu
-        -DCMAKE_SYSROOT=${ANYPS5_KYTY_SYSROOT}
-    )
+    get_filename_component(anyps5KytyCompilerName "${CMAKE_CXX_COMPILER}" NAME)
+    if(anyps5KytyCompilerName MATCHES "mingw32-clang(\\+\\+)?$")
+        # Prefixed llvm-mingw driver hosted on Linux: it already defaults to
+        # its Windows target and sysroot, so only the system name is needed.
+        # (Passing the MinGW-w64 layout sysroot below would break its header
+        # search.) The nested project detects MINGW from the compiler triple.
+        set(anyps5KytyPlatformArgs -DCMAKE_SYSTEM_NAME=Windows)
+    else()
+        get_filename_component(anyps5KytyGccBin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        get_filename_component(anyps5KytySysroot "${anyps5KytyGccBin}" DIRECTORY)
+        set(ANYPS5_KYTY_SYSROOT "${anyps5KytySysroot}" CACHE PATH "MinGW-w64 installation whose headers and libstdc++ Clang compiles kyty_gpu against")
+        set(anyps5KytyPlatformArgs
+            -DCMAKE_C_COMPILER_TARGET=x86_64-w64-windows-gnu
+            -DCMAKE_CXX_COMPILER_TARGET=x86_64-w64-windows-gnu
+            -DCMAKE_SYSROOT=${ANYPS5_KYTY_SYSROOT}
+        )
+    endif()
 endif()
 
 set(ANYPS5_KYTY_BINARY_DIR "${CMAKE_BINARY_DIR}/core/kyty")
+set(ANYPS5_KYTY_ZSTD_ARCHIVE "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/zstd/lib/libzstd.a")
 if(ANYPS5_KYTY_THIN_LTO)
-    set(ANYPS5_KYTY_ARCHIVES "${ANYPS5_KYTY_BINARY_DIR}/libkyty_gpu.a")
+    # The pre-linked bundle only contains members reachable from the Kyty
+    # core. Consumers that use the satellite libraries directly (tests,
+    # tools) link them explicitly, exactly like the non-LTO layout; the
+    # linker keeps the first definition it sees, so the bundle still wins
+    # where both provide a symbol.
+    set(ANYPS5_KYTY_ARCHIVES
+        "${ANYPS5_KYTY_BINARY_DIR}/libkyty_gpu.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/libzarchive.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/fmt/libfmt.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/xxHash/libxxhash.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/tracy/libTracyClient.a"
+        "${ANYPS5_KYTY_ZSTD_ARCHIVE}"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
+    )
 else()
-    set(ANYPS5_KYTY_ZSTD_ARCHIVE "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/zstd/lib/libzstd.a")
     set(ANYPS5_KYTY_ARCHIVES
         "${ANYPS5_KYTY_BINARY_DIR}/libkyty_gpu.a"
         "${ANYPS5_KYTY_BINARY_DIR}/libzarchive.a"
@@ -81,6 +117,7 @@ ExternalProject_Add(kyty_gpu
     SOURCE_DIR "${PROJECT_SOURCE_DIR}/core/kyty"
     BINARY_DIR "${ANYPS5_KYTY_BINARY_DIR}"
     CMAKE_GENERATOR "${CMAKE_GENERATOR}"
+    DEPENDS ${ANYPS5_HOST_TOOLS_DEP}
     CMAKE_ARGS
         -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
         -DANYPS5_MARCH:STRING=${ANYPS5_MARCH}
@@ -95,10 +132,13 @@ ExternalProject_Add(kyty_gpu
         -DKYTY_ENABLE_TSAN:BOOL=${ANYPS5_ENABLE_TSAN}
         -DKYTY_ENABLE_FUZZ:BOOL=${ANYPS5_KYTY_FUZZERS}
         -DKYTY_THIN_LTO=${ANYPS5_KYTY_THIN_LTO}
+        -DKYTY_DLL=OFF
         -DKYTY_TRACKER_TRACE=${ANYPS5_KYTY_TRACKER_TRACE}
         -DKYTY_THIN_LTO_JOBS=${ANYPS5_KYTY_JOBS}
         -DKYTY_PGO_PROFILE=${anyps5KytyPgo}
         -DKYTY_PGO_GENERATE=${ANYPS5_KYTY_PGO_GENERATE}
+        -DKYTY_GLSLANG_VALIDATOR=${ANYPS5_KYTY_GLSLANG_VALIDATOR}
+        ${anyps5KytyStdlibArgs}
         ${anyps5KytyPlatformArgs}
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target kyty_gpu_bundle --parallel ${ANYPS5_KYTY_JOBS}
     INSTALL_COMMAND ""

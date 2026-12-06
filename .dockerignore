@@ -1,0 +1,11 @@
+# Keep build trees, caches and secrets out of the CI image context.
+.git/
+build/
+build-*/
+dist/
+ccache/
+_PipelineCache/
+_FrameProfile/
+*.fpkg
+*.pkg
+*.log

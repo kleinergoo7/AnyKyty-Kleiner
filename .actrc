@@ -1,0 +1,4 @@
+# act configuration: emulate GitHub-hosted runners with the CI image.
+-P ubuntu-24.04=catthehacker/ubuntu:act-24.04
+-P windows-latest=catthehacker/windows:act-22.04
+--container-architecture linux/amd64

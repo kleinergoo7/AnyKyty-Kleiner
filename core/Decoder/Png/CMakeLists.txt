@@ -9,8 +9,8 @@ function(add_png_decoder target runtimeTarget)
     target_include_directories(${target} PUBLIC ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/include)
     target_include_directories(${target} SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/3rdparty/stb)
     target_link_libraries(${target} PRIVATE ${runtimeTarget} zlibstatic)
-    if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_link_options(${target} INTERFACE "LINKER:--exclude-libs,$<TARGET_FILE_NAME:zlibstatic>")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (MINGW AND NOT ANYPS5_USE_LLD))
+        anyps5_exclude_libs(${target} INTERFACE "LINKER:--exclude-libs,$<TARGET_FILE_NAME:zlibstatic>")
     endif()
     set_target_properties(${target} PROPERTIES
         CXX_EXTENSIONS OFF

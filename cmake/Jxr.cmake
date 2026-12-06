@@ -1,6 +1,10 @@
 enable_language(C)
 set(JXR_SOURCE_DIR ${CMAKE_SOURCE_DIR}/3rdparty/jxrlib)
 
+# jxrlib's Windows include spelling fix is applied with the other downstream
+# submodule patches at configure time (3rdparty/patches/jxrlib). Keeping one
+# copy there avoids a second, divergent patch in this file.
+
 function(configure_jxr_native target)
     target_include_directories(${target} SYSTEM PRIVATE
         ${JXR_SOURCE_DIR}/common/include ${JXR_SOURCE_DIR}/image/sys ${JXR_SOURCE_DIR}/jxrgluelib)

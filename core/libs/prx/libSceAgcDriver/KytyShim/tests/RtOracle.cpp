@@ -301,7 +301,7 @@ void Number(SourceWalk& walk) {
 std::array<IR::Value, 2> UserHeader(SourceWalk& walk, uint32_t offset, uint32_t displacement = 0) {
     using Op           = IR::ValueOpcode;
     walk.block         = &walk.entry;
-    const auto user    = [&](uint32_t reg) { return walk.Add(Op::GetUserData, {IR::Value(IR::ScalarReg {reg})}); };
+    const auto user    = [&](uint32_t reg) { return walk.Add(Op::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(reg))}); };
     const auto pointer = walk.Add(Op::GetAddressResource, {user(4), user(5)});
     const auto kind    = walk.address_kind;
     walk.address_kind  = walk.user_kind.value_or(kind);
@@ -313,7 +313,7 @@ std::array<IR::Value, 2> UserHeader(SourceWalk& walk, uint32_t offset, uint32_t 
 std::array<IR::Value, 6> UserRay(SourceWalk& walk) {
     walk.block = &walk.entry;
     std::array<IR::Value, 6> ray;
-    for (uint32_t k = 0; k < 6; ++k) ray[k] = walk.Add(IR::ValueOpcode::GetUserData, {IR::Value(IR::ScalarReg {8 + k})});
+    for (uint32_t k = 0; k < 6; ++k) ray[k] = walk.Add(IR::ValueOpcode::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(8 + k))});
     return ray;
 }
 
@@ -513,7 +513,7 @@ void TraceChasedWalks(ChasedWalks& chased, ChasedSource source) {
     auto table = scalar ? UserHeader(walk, 0x23, 7) : UserHeader(walk, 0x1b4);
     if (source == ChasedSource::ScalarBuffer) {
         using Op = IR::ValueOpcode;
-        const auto reg = [&](uint32_t n) { return walk.Add(Op::GetUserData, {IR::Value(IR::ScalarReg {n})}); };
+        const auto reg = [&](uint32_t n) { return walk.Add(Op::GetUserData, {IR::Value(static_cast<IR::ScalarReg>(n))}); };
         const auto buffer = walk.Add(Op::GetBufferResource, {reg(4), reg(5), reg(7), IR::Value(0x4000u)});
         table = {walk.Load(Op::ReadConstBuffer, {buffer, IR::Value(0u)}, 0x1b4, false),
                  walk.Load(Op::ReadConstBuffer, {buffer, IR::Value(0u)}, 0x1b8, false)};

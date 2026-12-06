@@ -2,7 +2,7 @@ add_library(libSceLibreSsl SHARED EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/E
 target_include_directories(libSceLibreSsl PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(libSceLibreSsl PRIVATE mbedtls mbedx509 mbedcrypto)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libSceLibreSsl PRIVATE LINKER:--exclude-libs,ALL)
+    anyps5_exclude_libs(libSceLibreSsl PRIVATE LINKER:--exclude-libs,ALL)
 endif()
 if(WIN32)
     target_link_libraries(libSceLibreSsl PRIVATE bcrypt ws2_32)
