@@ -104,9 +104,11 @@ endif()
 if(WIN32)
     set(KYTY_SHARED_LIBRARY_FLAGS "-mno-red-zone")
 else()
-    # -mtls-dialect=gnu2 is a GCC-only TLS optimization; the Kyty core is
-    # built with Clang, and older Clang releases reject the argument.
-    set(KYTY_SHARED_LIBRARY_FLAGS "-ftls-model=initial-exec -fvisibility=hidden")
+    # The Kyty core is also linked into libSceAgcDriver.prx, which the
+    # runtime dlopens.  Initial-exec TLS would make that dlopen depend on the
+    # process's static TLS surplus (and fail with "cannot allocate memory in
+    # static TLS block"), so use the dynamically allocated model.
+    set(KYTY_SHARED_LIBRARY_FLAGS "-ftls-model=global-dynamic -fvisibility=hidden")
 endif()
 set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${KYTY_FLAGS} ${KYTY_SHARED_LIBRARY_FLAGS}")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${KYTY_FLAGS} ${KYTY_SHARED_LIBRARY_FLAGS}")
