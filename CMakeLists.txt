@@ -35,7 +35,8 @@ if(ANYPS5_APPLY_SUBMODULE_PATCHES)
         anyps5_apply_submodule_patch("3rdparty/tracy" "3rdparty/patches/tracy/global-dynamic-tls.patch")
         anyps5_apply_submodule_patch("3rdparty/jxrlib" "3rdparty/patches/jxrlib/portable-include.patch")
     else()
-        message(WARNING "Git was not found: the downstream Tracy/jxrlib patches were not applied")
+        message(FATAL_ERROR "Git was not found: the downstream Tracy/jxrlib patches cannot be applied. "
+            "Install Git, or configure with -DANYPS5_APPLY_SUBMODULE_PATCHES=OFF on a pre-patched source tree.")
     endif()
 endif()
 

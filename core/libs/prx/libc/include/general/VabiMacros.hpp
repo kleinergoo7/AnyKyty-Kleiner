@@ -40,7 +40,9 @@
 // System V ABI variadic argument helpers for the explicit-context path.
 template<class T>
 T aps5_sysv_va_arg(VaList* list) {
-    static_assert(std::is_trivially_copyable_v<T>, "variadic arguments must be trivially copyable");
+    static_assert(std::is_arithmetic_v<T> || std::is_pointer_v<T> || std::is_enum_v<T>,
+                  "the explicit SysV variadic path supports scalars, pointers and enums; "
+                  "small aggregates need a dedicated reader with the correct register class");
     const void* address;
     if constexpr (std::is_same_v<T, double>) {
         if (list->fp_offset < 48 + 8 * 16) {

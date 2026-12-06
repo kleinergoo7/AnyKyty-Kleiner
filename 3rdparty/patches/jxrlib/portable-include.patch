@@ -9,5 +9,5 @@ index 695a454..be8072a 100644
 -#include "..\x86\x86.h"
 +#include "../x86/x86.h"
  #endif
- 
+
  #ifndef UNREFERENCED_PARAMETER
