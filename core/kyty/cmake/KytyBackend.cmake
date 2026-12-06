@@ -75,10 +75,24 @@ if(WIN32)
 endif()
 
 set(ANYPS5_KYTY_BINARY_DIR "${CMAKE_BINARY_DIR}/core/kyty")
+set(ANYPS5_KYTY_ZSTD_ARCHIVE "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/zstd/lib/libzstd.a")
 if(ANYPS5_KYTY_THIN_LTO)
-    set(ANYPS5_KYTY_ARCHIVES "${ANYPS5_KYTY_BINARY_DIR}/libkyty_gpu.a")
+    # The pre-linked bundle only contains members reachable from the Kyty
+    # core. Consumers that use the satellite libraries directly (tests,
+    # tools) link them explicitly, exactly like the non-LTO layout; the
+    # linker keeps the first definition it sees, so the bundle still wins
+    # where both provide a symbol.
+    set(ANYPS5_KYTY_ARCHIVES
+        "${ANYPS5_KYTY_BINARY_DIR}/libkyty_gpu.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/libzarchive.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/fmt/libfmt.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/xxHash/libxxhash.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/tracy/libTracyClient.a"
+        "${ANYPS5_KYTY_ZSTD_ARCHIVE}"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/opt/libSPIRV-Tools-opt.a"
+        "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/SPIRV-Tools/source/libSPIRV-Tools.a"
+    )
 else()
-    set(ANYPS5_KYTY_ZSTD_ARCHIVE "${ANYPS5_KYTY_BINARY_DIR}/3rdparty/zstd/lib/libzstd.a")
     set(ANYPS5_KYTY_ARCHIVES
         "${ANYPS5_KYTY_BINARY_DIR}/libkyty_gpu.a"
         "${ANYPS5_KYTY_BINARY_DIR}/libzarchive.a"

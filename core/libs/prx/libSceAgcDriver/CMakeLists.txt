@@ -68,6 +68,9 @@ if(WIN32 AND NOT ANYPS5_KYTY_DLL)
     target_link_libraries(libSceAgcDriver PRIVATE "$<TARGET_PROPERTY:Kyty::gpu,ANYPS5_KYTY_ZSTD_ARCHIVE>")
 endif()
 target_link_libraries(libSceAgcDriver PRIVATE "${CMAKE_BINARY_DIR}/core/kyty/libkyty_gpu.a" SDL2-static libc libkernel ${CMAKE_DL_LIBS})
+# KytyShim code uses ZArchive directly (precache, traces); link it into the
+# module instead of inheriting it from whatever executable loads the PRX.
+target_link_libraries(libSceAgcDriver PRIVATE "${CMAKE_BINARY_DIR}/core/kyty/libzarchive.a")
 target_link_libraries(libSceAgcDriver PRIVATE libzstd_static)
 if(NOT ANYPS5_KYTY_THIN_LTO)
     # With ThinLTO the kyty_gpu external project pre-links these archives into
@@ -224,7 +227,7 @@ if(BUILD_TESTING)
                 KytyShim/src/MemoryView.cpp
                 KytyShim/src/Log.cpp)
         target_include_directories(kyty_shim_memory_tests PRIVATE ${LIBS_INCLUDE_DIR} ${LIBS_INCLUDE_DIR}/nid/include)
-        target_link_libraries(kyty_shim_memory_tests PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> libkernel libc)
+        target_link_libraries(kyty_shim_memory_tests PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> libSceAgcDriver libkernel libc)
         set_target_properties(kyty_shim_memory_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME kyty_shim_memory COMMAND kyty_shim_memory_tests)
         set_tests_properties(kyty_shim_memory PROPERTIES TIMEOUT 20 ENVIRONMENT "KYTY_DIRECT_MEMORY_PAGES=demand")
@@ -235,7 +238,7 @@ if(BUILD_TESTING)
                 KytyShim/src/MemoryView.cpp
                 KytyShim/src/Log.cpp)
         target_include_directories(kyty_shim_lod_stats_destination_tests PRIVATE ${LIBS_INCLUDE_DIR} ${LIBS_INCLUDE_DIR}/nid/include)
-        target_link_libraries(kyty_shim_lod_stats_destination_tests PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> libkernel libc)
+        target_link_libraries(kyty_shim_lod_stats_destination_tests PRIVATE $<IF:$<TARGET_EXISTS:Kyty::gpu>,Kyty::gpu,kyty_gpu> libSceAgcDriver libkernel libc)
         set_target_properties(kyty_shim_lod_stats_destination_tests PROPERTIES CXX_EXTENSIONS OFF)
         add_test(NAME kyty_shim_lod_stats_destination COMMAND kyty_shim_lod_stats_destination_tests)
         set_tests_properties(kyty_shim_lod_stats_destination PROPERTIES TIMEOUT 20 PASS_REGULAR_EXPRESSION "kyty_shim_lod_stats_destination: ok"
