@@ -38,16 +38,27 @@ def windows_runtime(build):
     cache = build / "CMakeCache.txt"
     if not cache.is_file():
         raise RuntimeError(f"Missing CMakeCache.txt in build directory: {build}")
-    for line in cache.read_text(encoding="utf-8-sig").split("\n"):
-        if line.startswith("CMAKE_CXX_COMPILER:"):
-            compiler = line.partition("=")[2]
-            if compiler and not compiler.endswith("-NOTFOUND"):
-                if Path(compiler).parent == Path("."):
-                    found = shutil.which(compiler)
-                    if not found:
-                        raise RuntimeError(f"CMAKE_CXX_COMPILER {compiler} in {cache} is not on PATH")
-                    compiler = os.path.abspath(found)
-                return Path(compiler).parent
+    lines = cache.read_text(encoding="utf-8-sig").split("\n")
+    for key in ("CMAKE_CXX_COMPILER", "ANYPS5_KYTY_DLL_CXX_COMPILER", "ANYPS5_KYTY_CXX_COMPILER", "CMAKE_ASM_COMPILER"):
+        compiler = next((line.partition("=")[2] for line in lines if line.startswith(key + ":")), "")
+        if compiler and not compiler.endswith("-NOTFOUND"):
+            if Path(compiler).parent == Path("."):
+                found = shutil.which(compiler)
+                if not found:
+                    raise RuntimeError(f"{key} {compiler} in {cache} is not on PATH")
+                compiler = os.path.abspath(found)
+            runtime = Path(compiler).parent
+            # llvm-mingw installs the target DLLs under
+            # <prefix>/<triple>/bin, while the prefixed driver lives in
+            # <prefix>/bin.  Pick whichever directory carries the runtime.
+            candidates = [runtime]
+            prefix = runtime.parent
+            candidates.extend(sorted(prefix.glob("*-w64-mingw32/bin")))
+            runtime_names = ("libc++.dll", "libunwind.dll", "libgcc_s_seh-1.dll", "libstdc++-6.dll", "libwinpthread-1.dll")
+            for candidate in candidates:
+                if any((candidate / name).is_file() for name in runtime_names):
+                    return candidate
+            return runtime
     raise RuntimeError(f"CMAKE_CXX_COMPILER is not configured in {cache}")
 
 
@@ -110,18 +121,20 @@ def find_objcopy(objcopy):
 
 
 def split_debug_symbols(tree, debug_tree, objcopy):
-    """Move ELF debug info out of tree into debug_tree (<arcname>.dbg files).
+    """Move debug info out of tree into debug_tree (<arcname>.dbg files).
 
     Strips debug sections from the staged release files and records a GNU
-    debug link in each, so debuggers resolve the separate symbols.
+    debug link in each, so debuggers resolve the separate symbols.  Both ELF
+    and PE/COFF files are supported; llvm-objcopy handles MinGW DWARF.
     """
     objcopy = find_objcopy(objcopy)
     for path in sorted(tree.rglob("*")):
         if not path.is_file() or path.is_symlink():
             continue
         with path.open("rb") as stream:
-            if stream.read(4) != b"\x7fELF":
-                continue
+            magic = stream.read(4)
+        if magic != b"\x7fELF" and magic[:2] != b"MZ":
+            continue
         relative = path.relative_to(tree).as_posix()
         target = debug_tree / (relative + ".dbg")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -178,7 +191,7 @@ def build_manifest(platform, build, version, stem):
         except (OSError, subprocess.SubprocessError):
             return ""
 
-    compiler = cache("CMAKE_CXX_COMPILER")
+    compiler = cache("CMAKE_CXX_COMPILER") or cache("ANYPS5_KYTY_DLL_CXX_COMPILER") or cache("ANYPS5_KYTY_CXX_COMPILER") or cache("CMAKE_ASM_COMPILER")
     manifest = {
         "project": "AnyKyty",
         "version": version,
@@ -199,7 +212,11 @@ def build_manifest(platform, build, version, stem):
             "ANYPS5_KYTY_THIN_LTO": cache("ANYPS5_KYTY_THIN_LTO"),
             "ANYPS5_KYTY_PGO": cache("ANYPS5_KYTY_PGO"),
         },
-        "system_requirements": {"os": "Ubuntu 24.04 or newer", "glibc": ">= 2.39", "cpu": "x86-64-v3"},
+        "system_requirements": (
+            {"os": "Windows 10 or newer (x64)", "cpu": "x86-64-v3"}
+            if platform == "windows"
+            else {"os": "Ubuntu 24.04 or newer", "glibc": ">= 2.39", "cpu": "x86-64-v3"}
+        ),
         "built_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     try:
@@ -337,7 +354,11 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
         entries = [(file, "libs/" + file.name) for file in files]
         entries.extend(((binary, executable), (pkgstream, "libs/" + pkgstream.name)))
         for directory in ("launcher", "docs"):
-            entries.extend((path, path.relative_to(ROOT).as_posix()) for path in sorted((ROOT / directory).rglob("*")) if path.is_file())
+            entries.extend(
+                (path, path.relative_to(ROOT).as_posix())
+                for path in sorted((ROOT / directory).rglob("*"))
+                if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"
+            )
         if platform == "linux":
             entries.extend(linux_cxx_runtimes())
         if stem is not None:
@@ -372,8 +393,9 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
                 target = tree / destination
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
-            manifest = build_manifest(platform, build, version, stem)
-            (tree / "build-info.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            if bundle:
+                manifest = build_manifest(platform, build, version, stem)
+                (tree / "build-info.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
             debug_entries = None
             if split_debug:
                 debug_tree = staging / ("tree-" + stem + "-debug-symbols")
