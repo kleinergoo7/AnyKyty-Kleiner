@@ -211,6 +211,8 @@ def build_manifest(platform, build, version, stem):
             "ANYPS5_USE_LLD": cache("ANYPS5_USE_LLD"),
             "ANYPS5_KYTY_THIN_LTO": cache("ANYPS5_KYTY_THIN_LTO"),
             "ANYPS5_KYTY_PGO": cache("ANYPS5_KYTY_PGO"),
+            "ANYPS5_KYTY_DLL": cache("ANYPS5_KYTY_DLL"),
+            "ANYPS5_KYTY_DLL_PGO": cache("ANYPS5_KYTY_DLL_PGO"),
         },
         "system_requirements": (
             {"os": "Windows 10 or newer (x64)", "cpu": "x86-64-v3"}
