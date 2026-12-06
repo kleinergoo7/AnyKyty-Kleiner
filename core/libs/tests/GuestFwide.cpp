@@ -33,15 +33,15 @@ using WideList = int (APS5_VABI*)(void*, const char16_t*, void*);
 
 int APS5_VABI ScanThrough(ScanList scan, void* stream, const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
 #else
     std::va_list args;
     va_start(args, format);
 #endif
     const int result = scan(stream, format, reinterpret_cast<void*>(args));
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif
@@ -50,15 +50,15 @@ int APS5_VABI ScanThrough(ScanList scan, void* stream, const char* format, ...) 
 
 int APS5_VABI WideThrough(WideList print, void* stream, const char16_t* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
 #else
     std::va_list args;
     va_start(args, format);
 #endif
     const int result = print(stream, format, reinterpret_cast<void*>(args));
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif

@@ -35,10 +35,10 @@ static int APS5_VABI CaptureLog(void* user_data, const char* format, VaList* arg
 
 static int APS5_VABI PrintFormatted(const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list arguments;
-    __builtin_sysv_va_start(arguments, format);
+    APS5_SYSV_VA_LIST arguments;
+    APS5_SYSV_VA_START(arguments, format);
     const int result = sceAvPlayerVprintf(format, reinterpret_cast<VaList*>(arguments));
-    __builtin_sysv_va_end(arguments);
+    APS5_SYSV_VA_END(arguments);
 #else
     std::va_list arguments;
     va_start(arguments, format);
