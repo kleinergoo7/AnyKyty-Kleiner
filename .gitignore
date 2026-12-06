@@ -155,3 +155,8 @@ compute-v1/
 *.o
 *.obj
 libpkgstream.so
+
+# GTA VI verification evidence is intentionally committed
+!gta6/evidence/**/*.png
+!gta6/evidence/**/*.log
+!gta6/evidence/**/SHA256SUMS

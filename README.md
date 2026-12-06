@@ -70,6 +70,9 @@ As of 2 Dec 2026 (`AnyKyty` at `ea9a09129b2d`). **PS5 titles only**: the Kyty dr
 - **Where the work is.** The maintainers work on one large native PS5 title. The goal is to play it as on the console, in this order: no compilation in game, correct rendering, then frame rate. What they learn on it goes into the shared code, not into title-specific switches.
 - **Earlier reports.** Before 2 Dec, titles on Unity, Unreal Engine 4 and several in-house engines reached the game or played, on Linux and Windows, with NVIDIA and AMD. Those runs used older code, and the old reports were closed with the move to the single line. A new run on this line helps a lot: [report a title](https://github.com/simnJS/AnyPS5/issues/new?template=anykyty_game_test.yml), working or not.
 - **Missing so far.** Any Unreal Engine 5 title, any Intel GPU, and a title that reaches the game on Windows with AMD.
+- **This checkout.** The verified pristine build and the GTA VI
+  (`GAME00000`) test path are documented in [gta6/](gta6/README.md) and
+  [gta6/VERIFICATION.md](gta6/VERIFICATION.md).
 
 ## How it works
 
@@ -118,6 +121,18 @@ For a large title, [precook its shaders](docs/user/PRECOOK.md) before the first 
 - Where a run's time goes: [profiling](docs/dev/PROFILING.md).
 
 </details>
+
+## GTA VI test path
+
+The `gta6/` directory contains the prepare/run harness, the pristine build
+instructions, known runtime gaps and the dated evidence from the RX 580 test
+machine. It never contains the FPKG, the prepared executable, guest libraries or
+shader caches; those stay in the run root.
+
+- [Build](gta6/BUILD.md)
+- [Run](gta6/RUNTIME.md)
+- [Known issues](gta6/KNOWN_ISSUES.md)
+- [Verification](gta6/VERIFICATION.md)
 
 ## Join us
 
