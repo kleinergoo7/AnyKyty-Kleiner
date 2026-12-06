@@ -187,13 +187,19 @@ extern "C" {
     std::abort();
 }
 
-[[noreturn]] void APS5_VABI WTFLogAlwaysAndCrash(const char* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+[[noreturn]] void APS5_VABI WTFLogAlwaysAndCrash(const char* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc WTFLogAlwaysAndCrash\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $8, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rsi\n\tcall WTFLogAlwaysAndCrash__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO [[noreturn]] void APS5_VABI APS5_VA_BODY(WTFLogAlwaysAndCrash)(const char* format APS5_VA_TAIL) {
     if (format) {
 #ifdef _WIN32
-        __builtin_sysv_va_list args;
-        __builtin_sysv_va_start(args, format);
+        APS5_SYSV_VA_LIST args;
+        APS5_SYSV_VA_START(args, format);
         PrintWindowsToStandardError(format, args);
-        __builtin_sysv_va_end(args);
+        APS5_SYSV_VA_END(args);
 #else
         std::va_list args;
         va_start(args, format);
@@ -249,14 +255,20 @@ void APS5_VABI WTFReportAssertionFailure(const char* file, int line, const char*
     std::fprintf(stderr, "(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
-void APS5_VABI WTFReportAssertionFailureWithMessage(const char* file, int line, const char* function, const char* assertion, const char* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI WTFReportAssertionFailureWithMessage(const char* file, int line, const char* function, const char* assertion, const char* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc WTFReportAssertionFailureWithMessage\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $40, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %r9\n\tcall WTFReportAssertionFailureWithMessage__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(WTFReportAssertionFailureWithMessage)(const char* file, int line, const char* function, const char* assertion, const char* format APS5_VA_TAIL) {
     std::fprintf(stderr, "ASSERTION FAILED: ");
     if (format) {
 #ifdef _WIN32
-        __builtin_sysv_va_list args;
-        __builtin_sysv_va_start(args, format);
+        APS5_SYSV_VA_LIST args;
+        APS5_SYSV_VA_START(args, format);
         PrintWindowsToStandardError(format, args);
-        __builtin_sysv_va_end(args);
+        APS5_SYSV_VA_END(args);
 #else
         std::va_list args;
         va_start(args, format);
@@ -271,14 +283,20 @@ void APS5_VABI WTFReportArgumentAssertionFailure(const char* file, int line, con
     std::fprintf(stderr, "ARGUMENT BAD: %s, %s\n(%s:%d %s)\n", GuestText(argName).c_str(), GuestText(assertion).c_str(), GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
-void APS5_VABI WTFReportFatalError(const char* file, int line, const char* function, const char* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI WTFReportFatalError(const char* file, int line, const char* function, const char* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc WTFReportFatalError\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $32, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %r8\n\tcall WTFReportFatalError__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(WTFReportFatalError)(const char* file, int line, const char* function, const char* format APS5_VA_TAIL) {
     std::fprintf(stderr, "FATAL ERROR: ");
     if (format) {
 #ifdef _WIN32
-        __builtin_sysv_va_list args;
-        __builtin_sysv_va_start(args, format);
+        APS5_SYSV_VA_LIST args;
+        APS5_SYSV_VA_START(args, format);
         PrintWindowsToStandardError(format, args);
-        __builtin_sysv_va_end(args);
+        APS5_SYSV_VA_END(args);
 #else
         std::va_list args;
         va_start(args, format);
@@ -289,14 +307,20 @@ void APS5_VABI WTFReportFatalError(const char* file, int line, const char* funct
     std::fprintf(stderr, "\n(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
-void APS5_VABI WTFReportError(const char* file, int line, const char* function, const char* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI WTFReportError(const char* file, int line, const char* function, const char* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc WTFReportError\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $32, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %r8\n\tcall WTFReportError__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(WTFReportError)(const char* file, int line, const char* function, const char* format APS5_VA_TAIL) {
     std::fprintf(stderr, "ERROR: ");
     if (format) {
 #ifdef _WIN32
-        __builtin_sysv_va_list args;
-        __builtin_sysv_va_start(args, format);
+        APS5_SYSV_VA_LIST args;
+        APS5_SYSV_VA_START(args, format);
         PrintWindowsToStandardError(format, args);
-        __builtin_sysv_va_end(args);
+        APS5_SYSV_VA_END(args);
 #else
         std::va_list args;
         va_start(args, format);
@@ -311,15 +335,21 @@ void APS5_VABI WTFReportNotImplementedYet(const char* file, int line, const char
     std::fprintf(stderr, "NOT IMPLEMENTED YET\n(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
-void APS5_VABI WTFLogAlways(const char* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI WTFLogAlways(const char* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc WTFLogAlways\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $8, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rsi\n\tcall WTFLogAlways__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(WTFLogAlways)(const char* format APS5_VA_TAIL) {
     if (!format) {
         return;
     }
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     PrintWindowsToStandardError(format, args);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     std::va_list args;
     va_start(args, format);
@@ -329,7 +359,13 @@ void APS5_VABI WTFLogAlways(const char* format, ...) {
     std::fprintf(stderr, "\n");
 }
 
-void APS5_VABI WTFLog(void* channel, const char* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI WTFLog(void* channel, const char* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc WTFLog\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall WTFLog__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(WTFLog)(void* channel, const char* format APS5_VA_TAIL) {
     if (!channel || !format) {
         return;
     }
@@ -339,10 +375,10 @@ void APS5_VABI WTFLog(void* channel, const char* format, ...) {
     }
     if (ch->state != LogChannelStateOn) {
 #ifdef _WIN32
-        __builtin_sysv_va_list args;
-        __builtin_sysv_va_start(args, format);
+        APS5_SYSV_VA_LIST args;
+        APS5_SYSV_VA_START(args, format);
         std::string text = FormatText(format, args);
-        __builtin_sysv_va_end(args);
+        APS5_SYSV_VA_END(args);
 #else
         std::va_list args;
         va_start(args, format);
@@ -353,10 +389,10 @@ void APS5_VABI WTFLog(void* channel, const char* format, ...) {
         return;
     }
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     PrintWindowsToStandardError(format, args);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     std::va_list args;
     va_start(args, format);
@@ -366,7 +402,13 @@ void APS5_VABI WTFLog(void* channel, const char* format, ...) {
     std::fprintf(stderr, "\n");
 }
 
-void APS5_VABI WTFLogVerbose(const char* file, int line, const char* function, void* channel, const char* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI WTFLogVerbose(const char* file, int line, const char* function, void* channel, const char* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc WTFLogVerbose\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $40, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %r9\n\tcall WTFLogVerbose__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(WTFLogVerbose)(const char* file, int line, const char* function, void* channel, const char* format APS5_VA_TAIL) {
     if (!channel || !format) {
         return;
     }
@@ -375,10 +417,10 @@ void APS5_VABI WTFLogVerbose(const char* file, int line, const char* function, v
         return;
     }
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     PrintWindowsToStandardError(format, args);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     std::va_list args;
     va_start(args, format);
@@ -388,7 +430,13 @@ void APS5_VABI WTFLogVerbose(const char* file, int line, const char* function, v
     std::fprintf(stderr, "\n(%s:%d %s)\n", GuestText(file).c_str(), line, GuestText(function).c_str());
 }
 
-void APS5_VABI WTFLogWithLevel(void* channel, std::uint32_t level, const char* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI WTFLogWithLevel(void* channel, std::uint32_t level, const char* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc WTFLogWithLevel\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $24, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rcx\n\tcall WTFLogWithLevel__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(WTFLogWithLevel)(void* channel, std::uint32_t level, const char* format APS5_VA_TAIL) {
     if (!channel || !format) {
         return;
     }
@@ -397,10 +445,10 @@ void APS5_VABI WTFLogWithLevel(void* channel, std::uint32_t level, const char* f
         return;
     }
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     PrintWindowsToStandardError(format, args);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     std::va_list args;
     va_start(args, format);
@@ -501,15 +549,21 @@ bool APS5_VABI WTFIsDebuggerAttached() {
     return false;
 }
 
-void APS5_VABI _ZN3WTF8dataLogFEPKcz(const char* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI _ZN3WTF8dataLogFEPKcz(const char* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc _ZN3WTF8dataLogFEPKcz\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $8, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rsi\n\tcall _ZN3WTF8dataLogFEPKcz__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(_ZN3WTF8dataLogFEPKcz)(const char* format APS5_VA_TAIL) {
     if (!format) {
         return;
     }
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     PrintWindowsToStandardError(format, args);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     std::va_list args;
     va_start(args, format);

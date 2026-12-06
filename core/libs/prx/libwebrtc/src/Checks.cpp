@@ -79,7 +79,7 @@ template<typename TList> long double ReadLongDouble(TList& args) {
     tag->overflowArea = reinterpret_cast<char*>(address + 16);
     return value;
 #else
-    return va_arg(args, long double);
+    return APS5_SYSV_VA_ARG(args, long double);
 #endif
 }
 
@@ -98,44 +98,44 @@ template<typename TList> bool ParseArg(TList& args, const WebRtcCheckArgType*& f
     case WebRtcCheckArgType::End:
         return false;
     case WebRtcCheckArgType::Int:
-        AppendFormat(output, "%d", va_arg(args, int));
+        AppendFormat(output, "%d", APS5_SYSV_VA_ARG(args, int));
         break;
     case WebRtcCheckArgType::Long:
-        AppendFormat(output, "%ld", va_arg(args, std::int64_t));
+        AppendFormat(output, "%ld", APS5_SYSV_VA_ARG(args, std::int64_t));
         break;
     case WebRtcCheckArgType::LongLong:
-        AppendFormat(output, "%lld", va_arg(args, std::int64_t));
+        AppendFormat(output, "%lld", APS5_SYSV_VA_ARG(args, std::int64_t));
         break;
     case WebRtcCheckArgType::UInt:
-        AppendFormat(output, "%u", va_arg(args, unsigned));
+        AppendFormat(output, "%u", APS5_SYSV_VA_ARG(args, unsigned));
         break;
     case WebRtcCheckArgType::ULong:
-        AppendFormat(output, "%lu", va_arg(args, std::uint64_t));
+        AppendFormat(output, "%lu", APS5_SYSV_VA_ARG(args, std::uint64_t));
         break;
     case WebRtcCheckArgType::ULongLong:
-        AppendFormat(output, "%llu", va_arg(args, std::uint64_t));
+        AppendFormat(output, "%llu", APS5_SYSV_VA_ARG(args, std::uint64_t));
         break;
     case WebRtcCheckArgType::Double:
-        AppendFormat(output, "%g", va_arg(args, double));
+        AppendFormat(output, "%g", APS5_SYSV_VA_ARG(args, double));
         break;
     case WebRtcCheckArgType::LongDouble:
         AppendFormat(output, "%Lg", ReadLongDouble(args));
         break;
     case WebRtcCheckArgType::CharP:
-        output.append(va_arg(args, const char*));
+        output.append(APS5_SYSV_VA_ARG(args, const char*));
         break;
     case WebRtcCheckArgType::StdString: {
-        const auto* string = va_arg(args, const WebRtcGuestString*);
+        const auto* string = APS5_SYSV_VA_ARG(args, const WebRtcGuestString*);
         output.append(WebRtcGuestStringData(*string), string->size);
         break;
     }
     case WebRtcCheckArgType::StringView: {
-        const auto* view = va_arg(args, const GuestStringView*);
+        const auto* view = APS5_SYSV_VA_ARG(args, const GuestStringView*);
         output.append(view->data, view->size);
         break;
     }
     case WebRtcCheckArgType::VoidP:
-        AppendFormat(output, "%p", va_arg(args, const void*));
+        AppendFormat(output, "%p", APS5_SYSV_VA_ARG(args, const void*));
         break;
     default:
         output.append("[Invalid CheckArgType]");
@@ -166,12 +166,18 @@ template<typename TList> std::string FatalMessage(const char* file, int line, co
 
 extern "C" {
 
-[[noreturn]] void APS5_VABI _ZN3rtc18webrtc_checks_impl8FatalLogEPKciS2_PKNS0_12CheckArgTypeEz_nid_postfix(const char* file, int line, const char* message, const WebRtcCheckArgType* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+[[noreturn]] void APS5_VABI _ZN3rtc18webrtc_checks_impl8FatalLogEPKciS2_PKNS0_12CheckArgTypeEz_nid_postfix(const char* file, int line, const char* message, const WebRtcCheckArgType* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc _ZN3rtc18webrtc_checks_impl8FatalLogEPKciS2_PKNS0_12CheckArgTypeEz_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $32, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %r8\n\tcall _ZN3rtc18webrtc_checks_impl8FatalLogEPKciS2_PKNS0_12CheckArgTypeEz_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO [[noreturn]] void APS5_VABI APS5_VA_BODY(_ZN3rtc18webrtc_checks_impl8FatalLogEPKciS2_PKNS0_12CheckArgTypeEz_nid_postfix)(const char* file, int line, const char* message, const WebRtcCheckArgType* format APS5_VA_TAIL) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     const std::string output = FatalMessage(file, line, message, format, args);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_list args;
     va_start(args, format);
