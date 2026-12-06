@@ -11,7 +11,7 @@ binaries.
 
 - `relinker`
 - `libpkgstream.so`
-- `libs/kyty_gpu.prx` (Kyty GPU core)
+- the Kyty GPU core compiled into `libs/libSceAgcDriver.prx`
 - all guest PRX libraries under `libs/` built with the profile runtime
 
 The build uses Clang/LLD, libc++, Release, `-O3`, `-march=x86-64-v3` and

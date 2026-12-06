@@ -80,6 +80,8 @@ def main(argv: list[str] | None = None) -> int:
                 "ANYPS5_MARCH": cache_value(args.build, "ANYPS5_MARCH"),
                 "ANYPS5_USE_LIBCXX": cache_value(args.build, "ANYPS5_USE_LIBCXX"),
                 "ANYPS5_USE_LLD": cache_value(args.build, "ANYPS5_USE_LLD"),
+                "ANYPS5_KYTY_PGO_GENERATE": cache_value(args.build, "ANYPS5_KYTY_PGO_GENERATE"),
+                "ANYPS5_LTO_EXCLUDE": cache_value(args.build, "ANYPS5_LTO_EXCLUDE"),
             },
             "profile_environment": {
                 "LLVM_PROFILE_FILE": "profiles-<timestamp>/anykyty-%p-%m.profraw",
