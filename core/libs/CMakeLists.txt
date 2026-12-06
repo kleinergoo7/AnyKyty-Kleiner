@@ -725,7 +725,11 @@ if(BUILD_TESTING)
         target_link_libraries(host_libstdcxx_exception_module PRIVATE ${PATCHED_DIR}/libc.prx)
         add_dependencies(host_libstdcxx_exception_module libs)
         add_test_executable(host_libstdcxx_exception_tests tests/HostLibstdcxxException.cpp)
-        target_link_libraries(host_libstdcxx_exception_tests PRIVATE host_libstdcxx_exception_module ${PATCHED_DIR}/libc.prx)
+        # The module already pulls libc.prx into the process. Linking the host
+        # executable against it as well would force the executable's own C++
+        # ABI calls (notably exception_ptr hand-off) through the guest
+        # runtime, which is not how the product host binaries link.
+        target_link_libraries(host_libstdcxx_exception_tests PRIVATE host_libstdcxx_exception_module)
         add_dependencies(host_libstdcxx_exception_tests libs)
         set_target_properties(host_libstdcxx_exception_module host_libstdcxx_exception_tests PROPERTIES BUILD_RPATH ${PATCHED_DIR})
         add_test(NAME host_libstdcxx_exception COMMAND host_libstdcxx_exception_tests)

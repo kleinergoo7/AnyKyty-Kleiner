@@ -217,6 +217,8 @@ KytyDllHost MakeHost() {
     host.direct_memory_size = [] { return Quiet("DirectMemorySize", [] { return DirectMemorySize_nid_no_patch(); }); };
     host.direct_memory_enable_view = [](void (*observer)(std::uintptr_t, std::size_t, std::uint64_t), std::uint8_t** view, std::size_t* guestBytes, std::size_t* viewBytes) { return Quiet("DirectMemoryEnableView", [&] { return DirectMemoryEnableView_nid_no_patch(observer, view, guestBytes, viewBytes); }); };
     host.direct_memory_watch_protections = [](void (*observer)(std::uintptr_t, std::size_t, int)) { Quiet("DirectMemoryWatchProtections", [&] { DirectMemoryWatchProtections_nid_no_patch(observer); }); };
+    host.direct_memory_set_map_admission = [](bool (*admit)(std::uintptr_t, std::size_t)) { Quiet("DirectMemorySetMapAdmission", [&] { DirectMemorySetMapAdmission_nid_no_patch(admit); }); };
+    host.direct_memory_set_map_cancellation = [](void (*cancel)(std::uintptr_t, std::size_t)) { Quiet("DirectMemorySetMapCancellation", [&] { DirectMemorySetMapCancellation_nid_no_patch(cancel); }); };
     host.do_map_anon = [](void** address, std::size_t length, int prot, int flags, std::size_t alignment, bool exclusive, int* result) { return Guard([&] { *result = DoMapAnon_nid_no_patch(address, length, prot, flags, alignment, exclusive); }); };
     host.do_munmap = [](void* address, std::size_t length, int* result) { return Guard([&] { *result = DoMunmap_nid_no_patch(address, length); }); };
     host.guest_arena_range = [](std::uintptr_t* base, std::size_t* bytes) { Quiet("GuestArenaRange", [&] { GuestArena::GuestArenaRange_nid_postfix(base, bytes); }); };

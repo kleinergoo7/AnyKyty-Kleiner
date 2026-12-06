@@ -353,6 +353,9 @@ def package(platform, build, output, version, *, formats=("zip", "tar.gz"), comp
             raise RuntimeError(f"Missing pkgstream runtime: {pkgstream}")
         entries = [(file, "libs/" + file.name) for file in files]
         entries.extend(((binary, executable), (pkgstream, "libs/" + pkgstream.name)))
+        kyty_gpu = build / "core/libs/libs/kyty_gpu.prx"
+        if platform == "windows" and kyty_gpu.is_file():
+            entries.append((kyty_gpu, "libs/kyty_gpu.prx"))
         for directory in ("launcher", "docs"):
             entries.extend(
                 (path, path.relative_to(ROOT).as_posix())
