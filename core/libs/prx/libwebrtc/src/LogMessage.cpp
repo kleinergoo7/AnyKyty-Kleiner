@@ -259,15 +259,15 @@ template<typename TList> long double ReadLongDouble(TList& args) {
 }
 #else
 template<typename TList> WebRtcLogMetadata ReadMetadata(TList& args) {
-    return va_arg(args, WebRtcLogMetadata);
+    return APS5_SYSV_VA_ARG(args, WebRtcLogMetadata);
 }
 
 template<typename TList> WebRtcLogMetadataErr ReadMetadataErr(TList& args) {
-    return va_arg(args, WebRtcLogMetadataErr);
+    return APS5_SYSV_VA_ARG(args, WebRtcLogMetadataErr);
 }
 
 template<typename TList> long double ReadLongDouble(TList& args) {
-    return va_arg(args, long double);
+    return APS5_SYSV_VA_ARG(args, long double);
 }
 #endif
 
@@ -289,40 +289,40 @@ template<typename TList> void LogArguments(const WebRtcLogArgType* format, TList
     for (++format; *format != WebRtcLogArgType::End; ++format) {
         switch (*format) {
         case WebRtcLogArgType::Int:
-            Append(stream, Decimal(va_arg(args, int)));
+            Append(stream, Decimal(APS5_SYSV_VA_ARG(args, int)));
             break;
         case WebRtcLogArgType::Long:
         case WebRtcLogArgType::LongLong:
-            Append(stream, Decimal(va_arg(args, std::int64_t)));
+            Append(stream, Decimal(APS5_SYSV_VA_ARG(args, std::int64_t)));
             break;
         case WebRtcLogArgType::UInt:
-            Append(stream, Decimal(va_arg(args, unsigned)));
+            Append(stream, Decimal(APS5_SYSV_VA_ARG(args, unsigned)));
             break;
         case WebRtcLogArgType::ULong:
         case WebRtcLogArgType::ULongLong:
-            Append(stream, Decimal(va_arg(args, std::uint64_t)));
+            Append(stream, Decimal(APS5_SYSV_VA_ARG(args, std::uint64_t)));
             break;
         case WebRtcLogArgType::Double:
-            Append(stream, Format("%g", va_arg(args, double)));
+            Append(stream, Format("%g", APS5_SYSV_VA_ARG(args, double)));
             break;
         case WebRtcLogArgType::LongDouble:
             Append(stream, Format("%Lg", ReadLongDouble(args)));
             break;
         case WebRtcLogArgType::CharP: {
-            const char* text = va_arg(args, const char*);
+            const char* text = APS5_SYSV_VA_ARG(args, const char*);
             Append(stream, text ? text : "(null)");
             break;
         }
         case WebRtcLogArgType::StdString:
-            Append(stream, View(*va_arg(args, const WebRtcGuestString*)));
+            Append(stream, View(*APS5_SYSV_VA_ARG(args, const WebRtcGuestString*)));
             break;
         case WebRtcLogArgType::StringView: {
-            const auto* view = va_arg(args, const WebRtcStringView*);
+            const auto* view = APS5_SYSV_VA_ARG(args, const WebRtcStringView*);
             Append(stream, std::string_view(view->data, view->size));
             break;
         }
         case WebRtcLogArgType::VoidP:
-            Append(stream, Format("%x", static_cast<int>(reinterpret_cast<std::uintptr_t>(va_arg(args, const void*)))));
+            Append(stream, Format("%x", static_cast<int>(reinterpret_cast<std::uintptr_t>(APS5_SYSV_VA_ARG(args, const void*)))));
             break;
         default:
             _ZN3rtc10LogMessageD1Ev_nid_postfix(&message);
@@ -444,19 +444,25 @@ void APS5_VABI _ZN3rtc7LogSink12OnLogMessageERKNS_10LogLineRefE_nid_postfix(WebR
     ReleaseString(text);
 }
 
-void APS5_VABI _ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix(const WebRtcLogArgType* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+void APS5_VABI _ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix(const WebRtcLogArgType* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc _ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $8, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rsi\n\tcall _ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO void APS5_VABI APS5_VA_BODY(_ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix)(const WebRtcLogArgType* format APS5_VA_TAIL) {
     if (!format)
         throw std::invalid_argument("webrtc_logging_impl::Log requires an argument list");
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     try {
         LogArguments(format, args);
     } catch (...) {
-        __builtin_sysv_va_end(args);
+        APS5_SYSV_VA_END(args);
         throw;
     }
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_list args;
     va_start(args, format);

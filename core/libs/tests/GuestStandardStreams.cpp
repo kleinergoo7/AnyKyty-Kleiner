@@ -38,15 +38,15 @@ extern int _thread_autoinit_dummy_decl_stub_nid_postfix;
 static void Require(bool value) { if (!value) std::abort(); }
 static int APS5_VABI WriteFormatted(FileStream* stream, const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
 #else
     std::va_list args;
     va_start(args, format);
 #endif
     const int result = vfprintf_nid_postfix(stream, format, reinterpret_cast<VaList*>(args));
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif
@@ -54,15 +54,15 @@ static int APS5_VABI WriteFormatted(FileStream* stream, const char* format, ...)
 }
 static int APS5_VABI PrintStandard(const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
 #else
     std::va_list args;
     va_start(args, format);
 #endif
     const int result = vprintf_nid_postfix(format, reinterpret_cast<VaList*>(args));
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif
@@ -70,15 +70,15 @@ static int APS5_VABI PrintStandard(const char* format, ...) {
 }
 static int APS5_VABI FormatString(char* buffer, const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
 #else
     std::va_list args;
     va_start(args, format);
 #endif
     const int result = vsprintf_nid_postfix(buffer, format, reinterpret_cast<VaList*>(args));
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif

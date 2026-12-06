@@ -262,6 +262,14 @@ struct ProtectionObserver {
     static constexpr const char* kName = "the memory protection observer";
 };
 
+struct MapAdmissionObserver {
+    static constexpr const char* kName = "the memory map admission observer";
+};
+
+struct MapCancellationObserver {
+    static constexpr const char* kName = "the memory map cancellation observer";
+};
+
 struct GpuFaultHandler {
     static constexpr const char* kName = "the GPU fault handler";
 };
@@ -470,6 +478,14 @@ bool DirectMemoryEnableView_nid_no_patch(DirectMemoryViewObserver observer, std:
 
 void DirectMemoryWatchProtections_nid_no_patch(DirectMemoryProtectionObserver observer) {
     Host(__func__)->direct_memory_watch_protections(KytyShim::Trampoline<ProtectionObserver, void(std::uintptr_t, std::size_t, int)>::Bind(observer));
+}
+
+void DirectMemorySetMapAdmission_nid_no_patch(DirectMemoryMapAdmission admit) {
+    Host(__func__)->direct_memory_set_map_admission(KytyShim::Trampoline<MapAdmissionObserver, bool(std::uintptr_t, std::size_t)>::Bind(admit));
+}
+
+void DirectMemorySetMapCancellation_nid_no_patch(DirectMemoryMapCancellation cancel) {
+    Host(__func__)->direct_memory_set_map_cancellation(KytyShim::Trampoline<MapCancellationObserver, void(std::uintptr_t, std::size_t)>::Bind(cancel));
 }
 
 std::size_t DirectMemorySize_nid_no_patch() {

@@ -16,8 +16,8 @@ extern FileStream* __stdinp_nid_postfix;
 }
 
 #ifdef _WIN32
-#define APS5_VA_BEGIN(last) __builtin_sysv_va_list args; __builtin_sysv_va_start(args, last)
-#define APS5_VA_END() __builtin_sysv_va_end(args)
+#define APS5_VA_BEGIN(last) APS5_SYSV_VA_LIST args; APS5_SYSV_VA_START(args, last)
+#define APS5_VA_END() APS5_SYSV_VA_END(args)
 #else
 #define APS5_VA_BEGIN(last) std::va_list args; va_start(args, last)
 #define APS5_VA_END() va_end(args)
@@ -122,7 +122,7 @@ static long APS5_VABI SumThroughCopy(int count, ...) {
     unsigned char before[24];
     std::memcpy(before, &args, sizeof(before));
 #ifdef _WIN32
-    __builtin_sysv_va_list copy;
+    APS5_SYSV_VA_LIST copy;
 #else
     std::va_list copy;
 #endif

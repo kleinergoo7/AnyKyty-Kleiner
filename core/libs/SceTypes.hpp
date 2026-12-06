@@ -324,14 +324,7 @@ struct NewReplace {
     void* delete_array_with_size_nothrow = nullptr;
 };
 
-#pragma pack(push, 1)
-struct VaList {
-    std::uint32_t gp_offset;
-    std::uint32_t fp_offset;
-    void* overflow_arg_area;
-    void* reg_save_area;
-};
-#pragma pack(pop)
+#include "prx/libc/include/general/VaList.hpp"
 
 using FiberEntry = void (APS5_VABI*)(std::uint64_t argOnInitialize, std::uint64_t argOnRun);
 

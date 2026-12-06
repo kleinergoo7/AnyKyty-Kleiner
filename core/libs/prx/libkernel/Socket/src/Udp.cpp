@@ -1688,21 +1688,27 @@ extern "C" void KernelListSockets_nid_no_patch(std::vector<int>* descriptors) {
 }
 
 extern "C" {
-int APS5_VABI fcntl_nid_postfix(int descriptor, int command, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+int APS5_VABI fcntl_nid_postfix(int descriptor, int command, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc fcntl_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall fcntl_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(fcntl_nid_postfix)(int descriptor, int command APS5_VA_TAIL) {
     const auto type = File::FcntlArgumentOf(command);
     std::intptr_t argument = 0;
     if (type != File::FcntlArgument::None) {
 #ifdef _WIN32
-        __builtin_sysv_va_list arguments;
-        __builtin_sysv_va_start(arguments, command);
-        argument = type == File::FcntlArgument::Int ? __builtin_va_arg(arguments, int)
-                                                    : reinterpret_cast<std::intptr_t>(__builtin_va_arg(arguments, void*));
-        __builtin_sysv_va_end(arguments);
+        APS5_SYSV_VA_LIST arguments;
+        APS5_SYSV_VA_START(arguments, command);
+        argument = type == File::FcntlArgument::Int ? APS5_SYSV_VA_ARG(arguments, int)
+                                                    : reinterpret_cast<std::intptr_t>(APS5_SYSV_VA_ARG(arguments, void*));
+        APS5_SYSV_VA_END(arguments);
 #else
         std::va_list arguments;
         va_start(arguments, command);
-        argument = type == File::FcntlArgument::Int ? va_arg(arguments, int)
-                                                    : reinterpret_cast<std::intptr_t>(va_arg(arguments, void*));
+        argument = type == File::FcntlArgument::Int ? APS5_SYSV_VA_ARG(arguments, int)
+                                                    : reinterpret_cast<std::intptr_t>(APS5_SYSV_VA_ARG(arguments, void*));
         va_end(arguments);
 #endif
     }
@@ -1749,16 +1755,22 @@ int APS5_VABI fcntl_nid_postfix(int descriptor, int command, ...) {
     if ((command >= 7 && command <= 9) || (command >= 11 && command <= 13) || command == 15 || command == 16) return Fail(9);
     return Fail(22);
 }
-int APS5_VABI _fcntl_nid_postfix(int descriptor, int command, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+int APS5_VABI _fcntl_nid_postfix(int descriptor, int command, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc _fcntl_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall _fcntl_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(_fcntl_nid_postfix)(int descriptor, int command APS5_VA_TAIL) {
 #ifdef _WIN32
-    __builtin_sysv_va_list arguments;
-    __builtin_sysv_va_start(arguments, command);
-    const auto argument = __builtin_va_arg(arguments, std::uint64_t);
-    __builtin_sysv_va_end(arguments);
+    APS5_SYSV_VA_LIST arguments;
+    APS5_SYSV_VA_START(arguments, command);
+    const auto argument = APS5_SYSV_VA_ARG(arguments, std::uint64_t);
+    APS5_SYSV_VA_END(arguments);
 #else
     std::va_list arguments;
     va_start(arguments, command);
-    const auto argument = va_arg(arguments, std::uint64_t);
+    const auto argument = APS5_SYSV_VA_ARG(arguments, std::uint64_t);
     va_end(arguments);
 #endif
     return fcntl_nid_postfix(descriptor, command, argument);

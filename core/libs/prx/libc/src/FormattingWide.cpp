@@ -20,8 +20,8 @@
 #include "prx/libc/include/SonyCrt.hpp"
 
 #ifdef _WIN32
-#define APS5_VA_BEGIN(last) __builtin_sysv_va_list args; __builtin_sysv_va_start(args, last)
-#define APS5_VA_END() __builtin_sysv_va_end(args)
+#define APS5_VA_BEGIN(last) APS5_SYSV_VA_LIST args; APS5_SYSV_VA_START(args, last)
+#define APS5_VA_END() APS5_SYSV_VA_END(args)
 #else
 #define APS5_VA_BEGIN(last) std::va_list args; va_start(args, last)
 #define APS5_VA_END() va_end(args)
@@ -363,14 +363,26 @@ int APS5_VABI vswprintf_nid_postfix(char16_t* buffer, std::size_t size, const ch
     }
 }
 
-int APS5_VABI swprintf_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+int APS5_VABI swprintf_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc swprintf_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $24, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rcx\n\tcall swprintf_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(swprintf_nid_postfix)(char16_t* buffer, std::size_t size, const char16_t* format APS5_VA_TAIL) {
     APS5_VA_BEGIN(format);
     const int result = vswprintf_nid_postfix(buffer, size, format, reinterpret_cast<VaList*>(args));
     APS5_VA_END();
     return result;
 }
 
-int APS5_VABI snwprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+int APS5_VABI snwprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc snwprintf_s_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $24, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rcx\n\tcall snwprintf_s_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(snwprintf_s_nid_postfix)(char16_t* buffer, std::size_t size, const char16_t* format APS5_VA_TAIL) {
     APS5_VA_BEGIN(format);
     const int result = FormatWideSecure("snwprintf_s", false, buffer, size, format, reinterpret_cast<VaList*>(args));
     APS5_VA_END();
@@ -381,7 +393,13 @@ int APS5_VABI vswprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const 
     return FormatWideSecure("vswprintf_s", true, buffer, size, format, args);
 }
 
-int APS5_VABI swprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+int APS5_VABI swprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const char16_t* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc swprintf_s_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $24, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rcx\n\tcall swprintf_s_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(swprintf_s_nid_postfix)(char16_t* buffer, std::size_t size, const char16_t* format APS5_VA_TAIL) {
     APS5_VA_BEGIN(format);
     const int result = FormatWideSecure("swprintf_s", true, buffer, size, format, reinterpret_cast<VaList*>(args));
     APS5_VA_END();
@@ -392,7 +410,13 @@ int APS5_VABI vsnwprintf_s_nid_postfix(char16_t* buffer, std::size_t size, const
     return FormatWideSecure("vsnwprintf_s", false, buffer, size, format, args);
 }
 
-int APS5_VABI wprintf_nid_postfix(const char16_t* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+int APS5_VABI wprintf_nid_postfix(const char16_t* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc wprintf_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $8, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rsi\n\tcall wprintf_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(wprintf_nid_postfix)(const char16_t* format APS5_VA_TAIL) {
     if (!__stdoutp_nid_postfix->IsOpen()) { errno = 9; return -1; }
     _Stdout_nid_postfix.Orientation(1);
     if (!__stdoutp_nid_postfix->SwitchToWriting()) return -1;
@@ -430,7 +454,13 @@ int APS5_VABI vfwprintf_nid_postfix(FileStream* stream, const char16_t* format, 
     return result;
 }
 
-int APS5_VABI fwprintf_nid_postfix(FileStream* stream, const char16_t* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+int APS5_VABI fwprintf_nid_postfix(FileStream* stream, const char16_t* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc fwprintf_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall fwprintf_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(fwprintf_nid_postfix)(FileStream* stream, const char16_t* format APS5_VA_TAIL) {
     APS5_VA_BEGIN(format);
     const int result = vfwprintf_nid_postfix(stream, format, reinterpret_cast<VaList*>(args));
     APS5_VA_END();
@@ -462,14 +492,26 @@ int APS5_VABI vwprintf_s_nid_postfix(const char16_t* format, VaList* args) {
     return vfwprintf_s_nid_postfix(__stdoutp_nid_postfix, format, args);
 }
 
-int APS5_VABI fwprintf_s_nid_postfix(FileStream* stream, const char16_t* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+int APS5_VABI fwprintf_s_nid_postfix(FileStream* stream, const char16_t* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc fwprintf_s_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $16, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rdx\n\tcall fwprintf_s_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(fwprintf_s_nid_postfix)(FileStream* stream, const char16_t* format APS5_VA_TAIL) {
     APS5_VA_BEGIN(format);
     const int result = vfwprintf_s_nid_postfix(stream, format, reinterpret_cast<VaList*>(args));
     APS5_VA_END();
     return result;
 }
 
-int APS5_VABI wprintf_s_nid_postfix(const char16_t* format, ...) {
+#if APS5_SYSV_VA_EXPLICIT
+int APS5_VABI wprintf_s_nid_postfix(const char16_t* format, ...) __attribute__((naked)) {
+    __asm__ __volatile__(
+        ".seh_proc wprintf_s_nid_postfix\n\tpushq %rbp\n\t.seh_pushreg %rbp\n\tmovq %rsp, %rbp\n\t.seh_setframe %rbp, 0\n\tsubq $224, %rsp\n\t.seh_stackalloc 224\n\t.seh_endprologue\n\tmovq %rdi, 16(%rsp)\n\tmovq %rsi, 24(%rsp)\n\tmovq %rdx, 32(%rsp)\n\tmovq %rcx, 40(%rsp)\n\tmovq %r8, 48(%rsp)\n\tmovq %r9, 56(%rsp)\n\tmovaps %xmm0, 64(%rsp)\n\tmovaps %xmm1, 80(%rsp)\n\tmovaps %xmm2, 96(%rsp)\n\tmovaps %xmm3, 112(%rsp)\n\tmovaps %xmm4, 128(%rsp)\n\tmovaps %xmm5, 144(%rsp)\n\tmovaps %xmm6, 160(%rsp)\n\tmovaps %xmm7, 176(%rsp)\n\tmovl $8, 192(%rsp)\n\tmovl $48, 196(%rsp)\n\tleaq 16(%rbp), %rax\n\tmovq %rax, 200(%rsp)\n\tleaq 16(%rsp), %rax\n\tmovq %rax, 208(%rsp)\n\tleaq 192(%rsp), %rsi\n\tcall wprintf_s_nid_postfix__aps5_body\n\tleave\n\tret\n\t.seh_endproc");
+}
+#endif
+APS5_VA_BODY_INTRO int APS5_VABI APS5_VA_BODY(wprintf_s_nid_postfix)(const char16_t* format APS5_VA_TAIL) {
     APS5_VA_BEGIN(format);
     const int result = vfwprintf_s_nid_postfix(__stdoutp_nid_postfix, format, reinterpret_cast<VaList*>(args));
     APS5_VA_END();

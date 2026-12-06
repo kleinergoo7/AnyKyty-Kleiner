@@ -48,8 +48,8 @@ static double APS5_VABI Mixed(int a, double b, const char* c, float d, std::uint
 
 static double APS5_VABI Variadic(int count, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list arguments;
-    __builtin_sysv_va_start(arguments, count);
+    APS5_SYSV_VA_LIST arguments;
+    APS5_SYSV_VA_START(arguments, count);
 #else
     std::va_list arguments;
     va_start(arguments, count);
@@ -60,7 +60,7 @@ static double APS5_VABI Variadic(int count, ...) {
         sum += __builtin_va_arg(arguments, double) * (index + 1);
     }
 #ifdef _WIN32
-    __builtin_sysv_va_end(arguments);
+    APS5_SYSV_VA_END(arguments);
 #else
     va_end(arguments);
 #endif

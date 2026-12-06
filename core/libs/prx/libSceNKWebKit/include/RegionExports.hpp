@@ -537,6 +537,13 @@ static_assert(std::is_trivially_copyable_v<TransformOperationRef>);
 
 class Region {
 public:
+    Region() APS5_VABI;
+    Region(const Region&) APS5_VABI;
+    Region(Region&&) APS5_VABI;
+    ~Region() APS5_VABI;
+    Region& operator=(const Region&) APS5_VABI;
+    Region& operator=(Region&&) APS5_VABI;
+
     struct Span {
         int y{0};
         std::size_t segmentIndex{0};

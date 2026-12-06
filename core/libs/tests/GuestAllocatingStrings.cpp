@@ -93,15 +93,15 @@ void InitializeHeap() {
 
 static int APS5_VABI CallVasprintf(char** destination, const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
 #else
     std::va_list args;
     va_start(args, format);
 #endif
     const int result = vasprintf_nid_postfix(destination, format, reinterpret_cast<VaList*>(args));
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif
@@ -110,8 +110,8 @@ static int APS5_VABI CallVasprintf(char** destination, const char* format, ...) 
 
 static int APS5_VABI CallVdprintf(int descriptor, const char* format, ...) {
 #ifdef _WIN32
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
 #else
     std::va_list args;
     va_start(args, format);
@@ -121,14 +121,14 @@ static int APS5_VABI CallVdprintf(int descriptor, const char* format, ...) {
         result = vdprintf_nid_postfix(descriptor, format, reinterpret_cast<VaList*>(args));
     } catch (...) {
 #ifdef _WIN32
-        __builtin_sysv_va_end(args);
+        APS5_SYSV_VA_END(args);
 #else
         va_end(args);
 #endif
         throw;
     }
 #ifdef _WIN32
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
 #else
     va_end(args);
 #endif

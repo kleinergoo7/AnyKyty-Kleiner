@@ -280,12 +280,17 @@ uint32_t WalkMarks(uint32_t records, std::span<const uint32_t> entries) {
 }
 
 void SelfSizedHeaderWords() {
-	struct alignas(64) Blob {
+	struct alignas(4096) Blob {
 		std::array<uint32_t, 64> header {};
+		// Keep the second word beyond RenderContext::SelfSizedHeaderBytes
+		// (4 * 16 KiB) so it cannot be treated as part of the self-sized
+		// buffer header.
+		std::array<std::byte, 4 * 16384> spacer {};
+		GuestWords other;
 	};
 	static Blob                                        blob;
 	static std::array<uint32_t, RecordedLeaves + 2u> entries {};
-	static GuestWords                                  other;
+	auto&                                              other = blob.other;
 	std::fill(entries.begin(), entries.end(), 1u);
 	entries[RecordedLeaves] = Terminator;
 	blob.header[0x60 / 4]  = RecordedLeaves;

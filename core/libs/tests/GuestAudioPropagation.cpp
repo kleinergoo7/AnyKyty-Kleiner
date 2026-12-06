@@ -81,7 +81,7 @@ struct ReportProbe {
 };
 
 #ifdef _WIN32
-using TestVaList = __builtin_sysv_va_list;
+using TestVaList = APS5_SYSV_VA_LIST;
 #else
 using TestVaList = std::va_list;
 #endif

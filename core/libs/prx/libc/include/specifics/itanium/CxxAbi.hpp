@@ -3,7 +3,7 @@
 
 #include <cxxabi.h>
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(_WIN32)
 namespace __cxxabiv1 {
 extern "C" int __cxa_thread_atexit(void (*)(void*), void*, void*) noexcept;
 }

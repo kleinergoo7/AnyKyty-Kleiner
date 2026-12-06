@@ -204,10 +204,18 @@ bool Child(const char* scenario, int (*run)(), int signal) {
 }
 
 int main() {
-    bool passed = Child("parallel compiles", Parallel, 0);
-    passed = Child("cancellation", Cancel, 0) && passed;
+#ifdef KYTY_COMPILE_HOST_ONLY
+    // Host-only scenario: linking libc.prx here would make its guest
+    // personality/__cxa_* exports interpose the host C++ runtime, and a
+    // throw in a non-main thread would terminate instead of reaching the
+    // catch. This executable validates the host compile path without the
+    // guest runtime loaded.
+    const bool passed = Child("parallel compiles", Parallel, 0);
+#else
+    bool passed = Child("cancellation", Cancel, 0);
     passed = Child("SIGTERM during a compile", Sigterm, 0) && passed;
     passed = Child("second SIGTERM while the shutdown hangs", SecondSigterm, SIGTERM) && passed;
+#endif
     if (!passed) return 1;
     std::printf("%s: ok\n", Name);
     return 0;

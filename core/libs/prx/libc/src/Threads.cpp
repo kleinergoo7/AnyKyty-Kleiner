@@ -426,14 +426,29 @@ unsigned APS5_VABI _ZNSt3__16thread20hardware_concurrencyEv_nid_postfix() {
     return _ZNSt6thread20hardware_concurrencyEv_nid_postfix();
 }
 
+static timespec RealtimeNow() {
+#ifdef _WIN32
+    FILETIME time{};
+    GetSystemTimePreciseAsFileTime(&time);
+    const std::uint64_t hundredNanos =
+        ((static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime) - 116444736000000000ULL;
+    timespec now{};
+    now.tv_sec = static_cast<time_t>(hundredNanos / 10000000ULL);
+    now.tv_nsec = static_cast<long>((hundredNanos % 10000000ULL) * 100ULL);
+    return now;
+#else
+    timespec now{};
+    clock_gettime(CLOCK_REALTIME, &now);
+    return now;
+#endif
+}
+
 int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime*) {
     if (!target)
         APS5_INVALID_ARG_EX;
     const auto deadline = XtimeDeadline(*target, "_Thrd_sleep");
     for (;;) {
-        timespec now{};
-        if (clock_gettime(CLOCK_REALTIME, &now) != 0)
-            throw std::runtime_error("_Thrd_sleep: reading the realtime clock failed");
+        const timespec now = RealtimeNow();
         if (now.tv_sec > deadline.tv_sec || (now.tv_sec == deadline.tv_sec && now.tv_nsec >= deadline.tv_nsec))
             return threadSuccess;
         timespec remaining{static_cast<time_t>(deadline.tv_sec - now.tv_sec), static_cast<long>(deadline.tv_nsec - now.tv_nsec)};

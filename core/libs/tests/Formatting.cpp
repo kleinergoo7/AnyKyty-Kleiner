@@ -24,9 +24,9 @@
 #include <cstdarg>
 
 #if defined(__clang__) && !defined(_WIN32)
-#define __builtin_sysv_va_list va_list
-#define __builtin_sysv_va_start va_start
-#define __builtin_sysv_va_end va_end
+#define APS5_SYSV_VA_LIST va_list
+#define APS5_SYSV_VA_START va_start
+#define APS5_SYSV_VA_END va_end
 #endif
 
 static void Require(bool condition) {
@@ -34,44 +34,44 @@ static void Require(bool condition) {
 }
 
 static int APS5_VABI FormatList(char* buffer, size_t size, const char* format, ...) {
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     VaList list;
     std::memcpy(&list, args, sizeof(list));
     const VaList original = list;
     const int result = vsnprintf_nid_postfix(buffer, size, format, &list);
     Require(std::memcmp(&list, &original, sizeof(list)) == 0);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
     return result;
 }
 
 static int APS5_VABI FormatListS(char* buffer, size_t size, const char* format, ...) {
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     VaList list;
     std::memcpy(&list, args, sizeof(list));
     const int result = vsnprintf_s_nid_postfix(buffer, size, format, &list);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
     return result;
 }
 
 static int APS5_VABI ScanList(const char* buffer, const char* format, ...) {
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     VaList list;
     std::memcpy(&list, args, sizeof(list));
     const int result = vsscanf_nid_postfix(buffer, format, &list);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
     return result;
 }
 
 static int APS5_VABI ScanListS(const char* buffer, const char* format, ...) {
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     VaList list;
     std::memcpy(&list, args, sizeof(list));
     const int result = vsscanf_s_nid_postfix(buffer, format, &list);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
     return result;
 }
 
@@ -215,12 +215,12 @@ static void CheckDanglingExponentScan() {
 }
 
 static int APS5_VABI PrintList(const char* format, ...) {
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     VaList list;
     std::memcpy(&list, args, sizeof(list));
     const int result = vprintf_nid_postfix(format, &list);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
     return result;
 }
 
@@ -473,12 +473,12 @@ static void CheckIntegerScanWidths() {
 }
 
 static int APS5_VABI PrintListS(char* buffer, size_t size, const char* format, ...) {
-    __builtin_sysv_va_list args;
-    __builtin_sysv_va_start(args, format);
+    APS5_SYSV_VA_LIST args;
+    APS5_SYSV_VA_START(args, format);
     VaList list;
     std::memcpy(&list, args, sizeof(list));
     const int result = vsprintf_s_nid_postfix(buffer, size, format, &list);
-    __builtin_sysv_va_end(args);
+    APS5_SYSV_VA_END(args);
     return result;
 }
 

@@ -11,7 +11,7 @@
 #include <limits>
 
 #ifdef _WIN32
-#include <Windows.h>
+#include <windows.h>
 #elif defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
