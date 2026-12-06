@@ -25,7 +25,7 @@ std::size_t FindSectionOffsetByRva(const std::vector<std::uint8_t>& pe, std::uin
         if (rva >= section.VirtualAddress && std::uint64_t{rva} < std::uint64_t{section.VirtualAddress} + effectiveSize)
             return sectionOffset;
     }
-    throw std::runtime_error("rva not mapped to any section");
+    throw std::runtime_error("rva " + std::to_string(rva) + " not mapped to any section");
 }
 
 std::size_t RvaToOffset(const std::vector<std::uint8_t>& pe, std::uint32_t rva, std::uint32_t peHeaderOffset, std::uint16_t numberOfSections, std::uint32_t sizeOfOptionalHeader) {
@@ -187,9 +187,17 @@ void PeNidPatcher::PatchNids(std::vector<std::uint8_t>& pe, const std::string& l
 
         std::uint32_t rawLimit = ((edataSection.SizeOfRawData + fileAlignment - 1u) / fileAlignment) * fileAlignment;
         const auto dllName = ReadRvaCStr(pe, exportTable.Name, peHeaderOffset, numberOfSections, sizeOfOptionalHeader);
-        const bool repackDllName = exportTable.Name >= edataSection.VirtualAddress &&
-            exportTable.Name - edataSection.VirtualAddress < rawLimit;
-        if (repackDllName) stringsRegionStart = std::min(stringsRegionStart, exportTable.Name - edataSection.VirtualAddress);
+        // Keep the existing DLL name string in place. Relocating it would move
+        // every export name and can overflow into the import directory that
+        // LLD places immediately after the export strings.
+        const bool repackDllName = false;
+        (void)dllName;
+        std::uint32_t namesRegionEnd = stringsRegionStart;
+        for (std::uint32_t i = 0u; i < exportTable.NumberOfNames; ++i) {
+            const auto end = std::uint64_t{nameRvas[i] - edataSection.VirtualAddress} + names[i].size() + 1u;
+            if (end > std::numeric_limits<std::uint32_t>::max()) throw std::runtime_error("export name region overflows");
+            namesRegionEnd = std::max(namesRegionEnd, static_cast<std::uint32_t>(end));
+        }
         struct Forwarder {
             std::size_t EntryOffset;
             std::string Target;
@@ -232,6 +240,15 @@ void PeNidPatcher::PatchNids(std::vector<std::uint8_t>& pe, const std::string& l
             if (it == nidMap.end()) throw std::runtime_error("symbol not in nid map: " + names[i]);
             finalNames[i] = it->second;
         }
+        {
+            std::unordered_map<std::string, std::string> seen;
+            for (std::uint32_t i = 0u; i < exportTable.NumberOfNames; ++i) {
+                const auto [it, inserted] = seen.emplace(finalNames[i], names[i]);
+                if (!inserted)
+                    throw std::runtime_error("duplicate patched export name: " + finalNames[i] +
+                        " (raw " + it->second + " / " + names[i] + ")");
+            }
+        }
 
         std::vector<std::uint8_t> strings;
         std::unordered_map<std::string, std::uint32_t> stringRvas;
@@ -253,8 +270,8 @@ void PeNidPatcher::PatchNids(std::vector<std::uint8_t>& pe, const std::string& l
         std::vector<std::uint32_t> finalNameRvas;
         for (const auto& name : finalNames) finalNameRvas.push_back(storeString(name));
         const auto requiredSize = std::uint64_t{stringsRegionStart} + strings.size();
-        if (requiredSize > rawLimit)
-            throw std::runtime_error("not enough raw space in edata section to repack export names");
+        if (requiredSize > namesRegionEnd)
+            throw std::runtime_error("not enough space in the export name region to repack export names");
         const auto directoryEnd = std::max(std::uint64_t{exportDir.VirtualAddress} + exportDir.Size,
             std::uint64_t{edataSection.VirtualAddress} + requiredSize);
         for (const auto rva : directRvas) {

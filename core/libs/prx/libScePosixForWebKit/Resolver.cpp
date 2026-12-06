@@ -13,6 +13,7 @@
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/HostErrno.hpp"
 #include "prx/libkernel/Socket/include/SocketError.hpp"
@@ -345,6 +346,7 @@ int APS5_VABI scePosixForWebKit_gethostbyname_r(const char* name, GuestResolver:
     WriteResolverValue(hostError, error);
     return error == -1 && errno != 0 ? errno : -1;
 }
+APS5_EXPORT("dt8ermYp-Wc", scePosixForWebKit_gethostbyname_r);
 
 GuestResolver::ServiceEntry* APS5_VABI getservbyname_nid_postfix(const char* guestName, const char* guestProtocol) {
     if (!guestName) return nullptr;

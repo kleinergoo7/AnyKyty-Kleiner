@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define KYTY_DLL_ABI_VERSION 8u
+#define KYTY_DLL_ABI_VERSION 9u
 #define KYTY_DLL_CREATE_SYMBOL "KytyDllCreate"
 #define KYTY_DLL_FILE_NAME L"kyty_gpu.prx"
 
@@ -127,6 +127,8 @@ typedef struct KytyDllHost {
     size_t (*direct_memory_size)(void);
     bool (*direct_memory_enable_view)(void (*observer)(uintptr_t address, size_t bytes, uint64_t view_offset), uint8_t** view, size_t* guest_bytes, size_t* view_bytes);
     void (*direct_memory_watch_protections)(void (*observer)(uintptr_t address, size_t bytes, int protection));
+    void (*direct_memory_set_map_admission)(bool (*admit)(uintptr_t address, size_t bytes));
+    void (*direct_memory_set_map_cancellation)(void (*cancel)(uintptr_t address, size_t bytes));
     KytyDllStatus (*do_map_anon)(void** address, size_t length, int prot, int flags, size_t alignment, bool exclusive, int* result);
     KytyDllStatus (*do_munmap)(void* address, size_t length, int* result);
     void (*guest_arena_range)(uintptr_t* base, size_t* bytes);
