@@ -31,8 +31,8 @@ set_target_properties(atrac9_vibration PROPERTIES POSITION_INDEPENDENT_CODE ON C
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/AjmLibrary.cmake)
 add_sce_ajm_library(libSceAjm.native ${CMAKE_CURRENT_SOURCE_DIR}/src/DriverQueries.cpp)
-if(MINGW)
-    target_link_options(libSceAjm.native PRIVATE LINKER:--exclude-libs,ALL)
+if(MINGW AND NOT ANYPS5_USE_LLD)
+    anyps5_exclude_libs(libSceAjm.native PRIVATE LINKER:--exclude-libs,ALL)
 endif()
 
 if(BUILD_TESTING)

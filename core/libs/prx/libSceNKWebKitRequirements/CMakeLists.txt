@@ -16,7 +16,7 @@ set_target_properties(libSceNKWebKitRequirements PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(libSceNKWebKitRequirements)
 target_link_libraries(libSceNKWebKitRequirements PRIVATE sqlite3 zlibstatic jpeg_turbo LibXml2 psl wpe_key_unicode)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libSceNKWebKitRequirements PRIVATE LINKER:--exclude-libs,ALL)
+    anyps5_exclude_libs(libSceNKWebKitRequirements PRIVATE LINKER:--exclude-libs,ALL)
 endif()
 
 if(BUILD_TESTING)

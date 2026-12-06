@@ -72,7 +72,7 @@ endif()
 
 target_sources(libSceFreeType PRIVATE src/List.cpp)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libSceFreeType PRIVATE LINKER:--exclude-libs,ALL)
+    anyps5_exclude_libs(libSceFreeType PRIVATE LINKER:--exclude-libs,ALL)
 elseif(APPLE)
     target_link_options(libSceFreeType PRIVATE LINKER:-load_hidden,$<TARGET_FILE:freetype>)
 endif()

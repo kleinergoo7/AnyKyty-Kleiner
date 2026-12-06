@@ -1,9 +1,6 @@
-if(WIN32 AND ANYPS5_LTO)
-    # MinGW's automatic DLL export rejects local libstdc++/ICU symbols that LTO
-    # leaves in the object. Keep the shim libraries without IPO; kyty_gpu and
-    # the relinker retain their LTO builds.
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
-endif()
+# Windows guest libraries use the same ThinLTO pipeline as the rest of the
+# build. Any target that still needs an exception must be handled at the
+# target level with a documented reason, not by disabling IPO for the tree.
 
 if(NOT WIN32)
     foreach(runtimeLinkFlag IN ITEMS -static-libgcc -static-libstdc++ -static)
@@ -24,23 +21,27 @@ else()
     set(ANYPS5_PRX_RPATH "$ORIGIN")
 endif()
 
-add_executable(nid_patcher
-        ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/Sha1.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/NidCompute.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/NidResolver.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/ExportExclusions.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/ElfNidPatcher.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/PeNidPatcher.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/MachONidPatcher.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/BinaryPatcherFactory.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/main.cpp
-)
+if(NOT CMAKE_CROSSCOMPILING)
+    add_executable(nid_patcher
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/Sha1.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/NidCompute.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/NidResolver.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/ExportExclusions.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/ElfNidPatcher.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/PeNidPatcher.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/MachONidPatcher.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/BinaryPatcherFactory.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/nid/src/main.cpp
+    )
 
-target_include_directories(nid_patcher PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/nid/include)
-target_compile_features(nid_patcher PRIVATE cxx_std_20)
+    target_include_directories(nid_patcher PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/nid/include)
+    target_compile_features(nid_patcher PRIVATE cxx_std_20)
+endif()
 
 if(MINGW)
-    target_link_options(nid_patcher PRIVATE -municode -static -static-libgcc -static-libstdc++)
+    if(NOT CMAKE_CROSSCOMPILING AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_link_options(nid_patcher PRIVATE -municode -static -static-libgcc -static-libstdc++)
+    endif()
     include(CheckCXXSourceCompiles)
     set(CMAKE_REQUIRED_FLAGS -fno-asynchronous-unwind-tables)
     check_cxx_source_compiles("#ifdef __USING_SJLJ_EXCEPTIONS__\n#error\n#endif\nint main() { return 0; }" ANYPS5_MINGW_DWARF_EXCEPTIONS)
@@ -79,19 +80,23 @@ endfunction()
 
 function(configure_windows_unwind target)
     if(MINGW)
-        if(NOT EXISTS "${CMAKE_OBJCOPY}")
-            message(FATAL_ERROR "Windows DWARF unwinding requires objcopy")
-        endif()
         set(refreshStagedRuntime "")
         get_target_property(targetType ${target} TYPE)
         if(BUILD_TESTING AND NOT CMAKE_VERSION VERSION_LESS 3.21 AND targetType STREQUAL "SHARED_LIBRARY")
             set(refreshStagedRuntime COMMAND "${CMAKE_COMMAND}" "-DSOURCE=$<TARGET_FILE:${target}>" "-DSTAGED_DIR=${ANYPS5_TEST_OUTPUT_DIRECTORY}" -P "${CMAKE_SOURCE_DIR}/cmake/RefreshStagedRuntime.cmake")
         endif()
-        add_custom_command(TARGET ${target} POST_BUILD
-                COMMAND "${CMAKE_OBJCOPY}" --rename-section .eh_frame=.ehfram --rename-section .eh_fram=.ehfram "$<TARGET_FILE:${target}>"
-                ${refreshStagedRuntime}
-                VERBATIM
-        )
+        if(ANYPS5_MINGW_DWARF_EXCEPTIONS AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+            if(NOT EXISTS "${CMAKE_OBJCOPY}")
+                message(FATAL_ERROR "Windows DWARF unwinding requires objcopy")
+            endif()
+            add_custom_command(TARGET ${target} POST_BUILD
+                    COMMAND "${CMAKE_OBJCOPY}" --rename-section .eh_frame=.ehfram --rename-section .eh_fram=.ehfram "$<TARGET_FILE:${target}>"
+                    ${refreshStagedRuntime}
+                    VERBATIM
+            )
+        elseif(refreshStagedRuntime)
+            add_custom_command(TARGET ${target} POST_BUILD ${refreshStagedRuntime} VERBATIM)
+        endif()
     endif()
 endfunction()
 
@@ -287,8 +292,8 @@ target_include_directories(webrtc_yuv PUBLIC ${CMAKE_SOURCE_DIR}/3rdparty/libyuv
 set_target_properties(webrtc_yuv PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
 target_compile_options(webrtc_yuv PRIVATE -w)
 target_link_libraries(libwebrtc PRIVATE webrtc_yuv)
-if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(libwebrtc PRIVATE LINKER:--exclude-libs,ALL)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (MINGW AND NOT ANYPS5_USE_LLD))
+    anyps5_exclude_libs(libwebrtc PRIVATE LINKER:--exclude-libs,ALL)
 endif()
 
 if(BUILD_TESTING)
@@ -370,9 +375,11 @@ if(ANYPS5_KYTY_DLL)
 endif()
 
 if(TARGET mimalloc AND WIN32)
-    add_executable(pe_import_first ${CMAKE_CURRENT_SOURCE_DIR}/allocator/PeImportFirstMain.cpp ${CMAKE_CURRENT_SOURCE_DIR}/allocator/PeImportFirst.cpp)
-    target_compile_features(pe_import_first PRIVATE cxx_std_20)
-    if(MINGW)
+    if(NOT CMAKE_CROSSCOMPILING)
+        add_executable(pe_import_first ${CMAKE_CURRENT_SOURCE_DIR}/allocator/PeImportFirstMain.cpp ${CMAKE_CURRENT_SOURCE_DIR}/allocator/PeImportFirst.cpp)
+        target_compile_features(pe_import_first PRIVATE cxx_std_20)
+    endif()
+    if(NOT CMAKE_CROSSCOMPILING AND MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         target_compile_options(pe_import_first PRIVATE -fasynchronous-unwind-tables)
         target_link_options(pe_import_first PRIVATE -municode -static -static-libgcc -static-libstdc++)
     endif()
@@ -715,7 +722,11 @@ if(BUILD_TESTING)
         target_link_libraries(host_libstdcxx_exception_module PRIVATE ${PATCHED_DIR}/libc.prx)
         add_dependencies(host_libstdcxx_exception_module libs)
         add_test_executable(host_libstdcxx_exception_tests tests/HostLibstdcxxException.cpp)
-        target_link_libraries(host_libstdcxx_exception_tests PRIVATE host_libstdcxx_exception_module ${PATCHED_DIR}/libc.prx)
+        # The module already pulls libc.prx into the process. Linking the host
+        # executable against it as well would force the executable's own C++
+        # ABI calls (notably exception_ptr hand-off) through the guest
+        # runtime, which is not how the product host binaries link.
+        target_link_libraries(host_libstdcxx_exception_tests PRIVATE host_libstdcxx_exception_module)
         add_dependencies(host_libstdcxx_exception_tests libs)
         set_target_properties(host_libstdcxx_exception_module host_libstdcxx_exception_tests PROPERTIES BUILD_RPATH ${PATCHED_DIR})
         add_test(NAME host_libstdcxx_exception COMMAND host_libstdcxx_exception_tests)
@@ -2007,6 +2018,12 @@ if(BUILD_TESTING)
     add_dependencies(guest_division_prx_abi_tests guest_division_prx_library)
     add_test(NAME guest_division_prx_abi COMMAND guest_division_prx_abi_tests $<TARGET_FILE:libc> ${PATCHED_DIR}/libc.prx)
     set_tests_properties(guest_division_prx_abi PROPERTIES TIMEOUT 20)
+
+    add_test_executable(guest_sysv_variadic_abi_tests tests/GuestSysvVariadicAbi.cpp)
+    target_include_directories(guest_sysv_variadic_abi_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    configure_windows_unwind(guest_sysv_variadic_abi_tests)
+    add_test(NAME guest_sysv_variadic_abi COMMAND guest_sysv_variadic_abi_tests)
+    set_tests_properties(guest_sysv_variadic_abi PROPERTIES TIMEOUT 20)
 
 endif()
 

@@ -22,8 +22,8 @@ function(add_bundled_libwpe_key_unicode)
         POSITION_INDEPENDENT_CODE ON
         C_VISIBILITY_PRESET hidden
     )
-    if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_link_options(wpe_key_unicode INTERFACE LINKER:--exclude-libs,libwpe_key_unicode.a)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR (MINGW AND NOT ANYPS5_USE_LLD))
+        anyps5_exclude_libs(wpe_key_unicode INTERFACE LINKER:--exclude-libs,libwpe_key_unicode.a)
     endif()
 endfunction()
 

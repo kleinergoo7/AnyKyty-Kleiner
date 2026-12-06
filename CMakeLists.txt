@@ -1,9 +1,48 @@
 cmake_minimum_required(VERSION 3.20)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 if(CMAKE_HOST_APPLE AND NOT ANYPS5_RELINKER_ONLY)
     set(CMAKE_APPLE_SILICON_PROCESSOR x86_64 CACHE STRING "Host processor CMake reports on Apple silicon")
     set(CMAKE_OSX_ARCHITECTURES x86_64 CACHE STRING "Architectures built on macOS")
 endif()
 project(Relinker CXX)
+if(CMAKE_TOOLCHAIN_FILE AND NOT IS_ABSOLUTE "${CMAKE_TOOLCHAIN_FILE}")
+    # CMAKE_TOOLCHAIN_FILE may be given relative to the source directory. Make
+    # it absolute so external projects configured in other build directories
+    # can find it.
+    get_filename_component(CMAKE_TOOLCHAIN_FILE "${CMAKE_SOURCE_DIR}/${CMAKE_TOOLCHAIN_FILE}" ABSOLUTE)
+endif()
+option(ANYPS5_APPLY_SUBMODULE_PATCHES "Apply the downstream Tracy/jxrlib submodule patches" ON)
+if(ANYPS5_APPLY_SUBMODULE_PATCHES)
+    find_package(Git QUIET)
+    if(GIT_FOUND)
+        function(anyps5_apply_submodule_patch submodule patch)
+            set(submodule_root "${CMAKE_SOURCE_DIR}/${submodule}")
+            set(patch_file "${CMAKE_SOURCE_DIR}/${patch}")
+            if(NOT EXISTS "${patch_file}")
+                message(FATAL_ERROR "Missing submodule patch: ${patch_file}")
+            endif()
+            execute_process(
+                COMMAND "${GIT_EXECUTABLE}" -C "${submodule_root}" apply --reverse --check "${patch_file}"
+                RESULT_VARIABLE already_applied OUTPUT_QUIET ERROR_QUIET)
+            if(NOT already_applied EQUAL 0)
+                execute_process(
+                    COMMAND "${GIT_EXECUTABLE}" -C "${submodule_root}" apply "${patch_file}"
+                    RESULT_VARIABLE applied OUTPUT_VARIABLE apply_output ERROR_VARIABLE apply_error)
+                if(NOT applied EQUAL 0)
+                    message(FATAL_ERROR "Cannot apply ${patch} in ${submodule}: ${apply_error}")
+                endif()
+            endif()
+        endfunction()
+        anyps5_apply_submodule_patch("3rdparty/tracy" "3rdparty/patches/tracy/global-dynamic-tls.patch")
+        anyps5_apply_submodule_patch("3rdparty/jxrlib" "3rdparty/patches/jxrlib/portable-include.patch")
+    else()
+        message(FATAL_ERROR "Git was not found: the downstream Tracy/jxrlib patches cannot be applied. "
+            "Install Git, or configure with -DANYPS5_APPLY_SUBMODULE_PATCHES=OFF on a pre-patched source tree.")
+    endif()
+endif()
+
 if(NOT WIN32)
     # POSIX host headers; MinGW has no sys/syscall.h.
     set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -D_GNU_SOURCE -include unistd.h -include sys/syscall.h")
@@ -144,7 +183,12 @@ option(ANYPS5_USE_SYSTEM_DEPS "Resolve SDL2, freetype, Vulkan-Headers, SPIRV-Hea
 if(DEFINED ANYPS5_GPU_BACKEND AND NOT ANYPS5_GPU_BACKEND STREQUAL "kyty")
     message(FATAL_ERROR "ANYPS5_GPU_BACKEND=${ANYPS5_GPU_BACKEND} is no longer supported: the historical AnyPS5 GPU driver was removed and Kyty is the only GPU driver. Drop the option; if the value comes from the CMakeCache.txt of an old build directory, configure in a new one (-DANYPS5_GPU_BACKEND=kyty is still accepted and does nothing).")
 endif()
-option(ANYPS5_KYTY_DLL "On Windows: build the Kyty core and the AgcDriver shim as kyty_gpu.prx with llvm-mingw clang and libc++, behind KytyDll.h" OFF)
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set(anyps5KytyDllDefault ON)
+else()
+    set(anyps5KytyDllDefault OFF)
+endif()
+option(ANYPS5_KYTY_DLL "On Windows: build the Kyty core and the AgcDriver shim as kyty_gpu.prx with llvm-mingw clang and libc++, behind KytyDll.h" ${anyps5KytyDllDefault})
 if(ANYPS5_KYTY_DLL AND NOT WIN32)
     message(FATAL_ERROR "ANYPS5_KYTY_DLL is for Windows only")
 endif()
@@ -297,19 +341,33 @@ if(APPLE AND NOT ANYPS5_RELINKER_ONLY)
     add_link_options(-fexperimental-library)
 endif()
 
-option(ANYPS5_LTO "Build every target with link-time optimization" OFF)
-set(ANYPS5_MARCH "" CACHE STRING "Instruction set passed to -march, for example x86-64-v3; empty keeps the compiler default")
+option(ANYPS5_LTO "Build every target with link-time optimization" ON)
+set(ANYPS5_MARCH "x86-64-v3" CACHE STRING "Instruction set passed to -march, for example x86-64-v3; empty keeps the compiler default")
 set(ANYPS5_PGO "" CACHE STRING "Profile-guided optimization: empty, generate or use")
 set_property(CACHE ANYPS5_PGO PROPERTY STRINGS "" generate use)
 set(ANYPS5_PGO_DIR "${CMAKE_BINARY_DIR}/pgo-profile" CACHE PATH "Directory that ANYPS5_PGO=generate fills with .gcda files and ANYPS5_PGO=use reads")
-option(ANYPS5_USE_LIBCXX "Use libc++ (-stdlib=libc++) instead of libstdc++ (Clang only)" OFF)
-option(ANYPS5_USE_LLD "Link with LLD (-fuse-ld=lld) (Clang only)" OFF)
+if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    set(anyps5ClangToolchainDefault ON)
+else()
+    set(anyps5ClangToolchainDefault OFF)
+endif()
+option(ANYPS5_USE_LIBCXX "Use libc++ (-stdlib=libc++) instead of libstdc++ (Clang only)" ${anyps5ClangToolchainDefault})
+option(ANYPS5_USE_LLD "Link with LLD (-fuse-ld=lld) (Clang only)" ${anyps5ClangToolchainDefault})
 if(ANYPS5_USE_LIBCXX AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "ANYPS5_USE_LIBCXX requires Clang")
 endif()
 if(ANYPS5_USE_LLD AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "ANYPS5_USE_LLD requires Clang")
 endif()
+# GNU ld accepts --exclude-libs to keep static-archive symbols out of an
+# automatic export table. The PE/COFF backend of LLD does not implement it,
+# so skip the option there; the PRX targets control exports explicitly.
+function(anyps5_exclude_libs)
+    if(MINGW AND ANYPS5_USE_LLD)
+        return()
+    endif()
+    target_link_options(${ARGV})
+endfunction()
 if((ANYPS5_LTO OR ANYPS5_MARCH OR ANYPS5_PGO) AND NOT CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang)$")
     message(FATAL_ERROR "ANYPS5_LTO, ANYPS5_MARCH and ANYPS5_PGO require GCC or Clang")
 endif()
@@ -326,7 +384,13 @@ if(ANYPS5_LTO)
     else()
         set(CMAKE_CXX_COMPILE_OPTIONS_IPO -flto=${ANYPS5_LTO_JOBS} -fno-fat-lto-objects)
     endif()
-    set(ANYPS5_LTO_EXCLUDE "libc;libkernel" CACHE STRING "Targets built without link-time optimization: the lto1 of GCC 15.2 MinGW crashes on them")
+    if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # The lto1 of GCC 15.2 MinGW crashes on these two libraries.
+        set(anyps5DefaultLtoExclude "libc;libkernel")
+    else()
+        set(anyps5DefaultLtoExclude "")
+    endif()
+    set(ANYPS5_LTO_EXCLUDE "${anyps5DefaultLtoExclude}" CACHE STRING "Targets built without link-time optimization")
     if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND ANYPS5_USE_LLD)
         add_link_options("LINKER:--thinlto-cache-dir=${CMAKE_BINARY_DIR}/thinlto-cache"
             "LINKER:--thinlto-cache-policy=prune_after=72h:cache_size_bytes=8g")
@@ -1291,7 +1355,7 @@ file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/release-ffmpeg-notices.txt"
 if(MINGW)
     target_link_libraries(ffmpeg INTERFACE bcrypt ole32 user32 ws2_32)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_link_options(ffmpeg INTERFACE LINKER:--exclude-libs,ALL)
+    anyps5_exclude_libs(ffmpeg INTERFACE LINKER:--exclude-libs,ALL)
 endif()
 
 if(APS5_ENABLE_TRACY)
@@ -1309,6 +1373,10 @@ set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
 if(NOT ANYPS5_USE_SYSTEM_DEPS)
     add_subdirectory(3rdparty/freetype EXCLUDE_FROM_ALL)
     set_target_properties(freetype PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    # Mirrors --exclude-libs on ELF: LLD's PE exporter honours symbol
+    # visibility but has no --exclude-libs, so hide archive members that must
+    # not leak into a PRX export table.  APS5_EXPORT aliases stay global.
+    set_target_properties(freetype PROPERTIES C_VISIBILITY_PRESET hidden)
     # Container toolchain: ftsystem.c needs the POSIX headers even when the
     # feature probes did not populate ftconfig.h.
     target_compile_options(freetype PRIVATE "SHELL:-include unistd.h -include fcntl.h")
@@ -1364,6 +1432,10 @@ endif()
 
 add_subdirectory(core/Decoder/Jpeg)
 add_subdirectory(core/Decoder/Png)
+# Cross builds (e.g. Windows llvm-mingw hosted on Linux) need native
+# executables for build-time tools; HostTools.cmake provides them under the
+# native target names before any subdirectory references them.
+include(cmake/HostTools.cmake)
 # KytyBackend defines cache options (notably ANYPS5_KYTY_THIN_LTO) that
 # core/libs reads. Include it before entering the subdirectory so those
 # variables are visible in its directory scope.
