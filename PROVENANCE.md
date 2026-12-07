@@ -9,7 +9,7 @@
 | Source commit | `0131a76014adbae567d84d4c92162fa04c993253` ("release: complete licence coverage for the vendored package reader") |
 | Public history base (after filtering) | `33b7b4284f71a5f64b42413c10e39438b1447c71` |
 | Public release commit (this tree) | the commit that introduces this file; see `git log -1` |
-| Public branch | `main` |
+| Public branch | `main` (v0.2.x Windows test tags live on `m2-capture-replay`) |
 | Licence | GPL-2.0 (`LICENSE`, unchanged) |
 
 Only `release/v0.1.0` was exported. Its ancestor `integrate/final` is included;
@@ -58,6 +58,21 @@ The release commit adds `launcher/` and the v0.1.0 `docs/` set from the release
 staging tree. They are source-only: no `__pycache__`, `*.pyc`, test logs,
 internal result reports or prebuilt binaries are committed. The launcher's
 64-test CPU-only suite was run during finalization.
+
+## Rust Windows quickstart
+
+`rust/anykyty/` replaces the shipped Python/PowerShell quickstart with the
+self-contained `AnyKyty.exe`. It uses these crates, pinned by
+`rust/anykyty/Cargo.lock`:
+
+- `anyhow` (MIT OR Apache-2.0)
+- `libloading` (ISC)
+- `zstd` and `zstd-sys` (MIT; zstd itself is BSD-3-Clause)
+- `rfd` (MIT) and its `windows-sys` dependency (MIT OR Apache-2.0)
+
+The generated `AnyKyty.exe` is statically linked and does not ship these as
+separate DLLs. The developer/test Python under `tools/` and `launcher/tests/`
+is not part of the Windows quickstart.
 
 ## Excluded paths and extensions
 

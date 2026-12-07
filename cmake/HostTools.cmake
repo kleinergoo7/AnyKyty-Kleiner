@@ -41,7 +41,7 @@ ExternalProject_Add(anyps5_host_tools
         -DCMAKE_C_COMPILER=${ANYPS5_HOST_C_COMPILER}
         -DCMAKE_CXX_COMPILER=${ANYPS5_HOST_CXX_COMPILER}
         -DANYPS5_SOURCE_DIR=${PROJECT_SOURCE_DIR}
-    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target nid_patcher pe_import_first glslang sqlite_lemon sqlite_mkkeywordhash sqlite_mksourceid sqlite_jimsh --parallel ${anyps5HostJobs}
+    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target nid_patcher pe_import_first glslang-standalone sqlite_lemon sqlite_mkkeywordhash sqlite_mksourceid sqlite_jimsh --parallel ${anyps5HostJobs}
     INSTALL_COMMAND ""
     BUILD_ALWAYS ON
     BUILD_BYPRODUCTS

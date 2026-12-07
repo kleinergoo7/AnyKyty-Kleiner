@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build Linux targets. Same commands as manual-linux.yml "Build".
-# Usage: build.sh [--build-dir DIR] [--mode full|relinker] [--jobs N] [--target T...]
+# Usage: build.sh [--build-dir DIR] [--mode full|relinker|rust] [--jobs N] [--target T...]
 set -euo pipefail
 BUILD_DIR=build
 MODE=full
@@ -15,6 +15,9 @@ while (($#)); do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
+if [ "$MODE" = "rust" ]; then
+  exec "$(dirname "$0")/build-rust-windows.sh"
+fi
 if [ "${#TARGETS[@]}" -eq 0 ]; then
   if [ "$MODE" = "full" ]; then TARGETS=(kyty_gpu libs relinker)
   else TARGETS=(relinker); fi

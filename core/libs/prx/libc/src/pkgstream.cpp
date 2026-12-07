@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -49,19 +50,32 @@ int pkg_stream_open(const char* path) {
 		auto& state = Get();
 		std::lock_guard lock(state.mutex);
 		if (state.opened) return 1;
-		auto source = Common::Pkg::PackageSource::Open(path, nullptr);
-		if (!source) return 0;
+		std::string error;
+		auto source = Common::Pkg::PackageSource::Open(path, &error);
+		if (!source) {
+			std::fprintf(stderr, "pkg_stream_open(%s): source failed: %s\n", path, error.c_str());
+			return 0;
+		}
 		std::shared_ptr<Common::Pkg::PackageSource> shared(std::move(source));
 		auto package = Common::Pkg::Ps5Package::Open(shared);
-		if (!package) return 0;
-		std::string error;
+		if (!package) {
+			std::fprintf(stderr, "pkg_stream_open(%s): not a PS5 package\n", path);
+			return 0;
+		}
 		auto reader = Common::Pkg::PkgImageReader::Open(std::move(package), &error);
-		if (!reader) return 0;
+		if (!reader) {
+			std::fprintf(stderr, "pkg_stream_open(%s): image reader failed: %s\n", path, error.c_str());
+			return 0;
+		}
 		state.source = std::move(shared);
 		state.reader = std::move(reader);
 		state.opened = true;
 		return 1;
+	} catch (const std::exception& error) {
+		std::fprintf(stderr, "pkg_stream_open(%s): %s\n", path != nullptr ? path : "(null)", error.what());
+		return 0;
 	} catch (...) {
+		std::fprintf(stderr, "pkg_stream_open(%s): unknown failure\n", path != nullptr ? path : "(null)");
 		return 0;
 	}
 }

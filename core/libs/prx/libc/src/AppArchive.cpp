@@ -80,6 +80,28 @@ bool SameComponent(std::string_view left, std::string_view right) {
     return true;
 }
 
+namespace {
+
+std::filesystem::path App0ArchiveOverride() {
+#ifdef _WIN32
+    wchar_t buffer[32768];
+    const DWORD length = GetEnvironmentVariableW(L"ANYPS5_APP0_ZAR", buffer, static_cast<DWORD>(std::size(buffer)));
+    if (length == 0 || length >= std::size(buffer)) return {};
+    return std::filesystem::path(std::wstring(buffer, length));
+#else
+    const char* value = std::getenv("ANYPS5_APP0_ZAR");
+    if (value == nullptr || value[0] == '\0') return {};
+    return std::filesystem::path(value);
+#endif
+}
+
+bool NonEmptyEnvironment(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && value[0] != '\0';
+}
+
+}
+
 Archive& Opened() {
     auto& archive = State();
     {
@@ -87,7 +109,12 @@ Archive& Opened() {
         if (archive.opened) return archive;
     }
     const auto app0 = ResolveDiskPath_nid_no_patch("/app0").lexically_normal();
-    if (const char* pkg_path = std::getenv("ANYPS5_PKG"); pkg_path != nullptr && pkg_path[0] != '\0') {
+    const auto archive_override = App0ArchiveOverride();
+    const bool has_package = NonEmptyEnvironment("ANYPS5_PKG");
+    if (has_package && !archive_override.empty()) {
+        throw std::runtime_error("ANYPS5_PKG and ANYPS5_APP0_ZAR are both set; choose exactly one archive source");
+    }
+    if (const char* pkg_path = std::getenv("ANYPS5_PKG"); has_package) {
         std::lock_guard lock(archive.mutex);
         if (archive.opened) return archive;
         const char* lib_path = std::getenv("ANYPS5_PKGSTREAM");
@@ -111,13 +138,27 @@ Archive& Opened() {
     }
     std::lock_guard lock(archive.mutex);
     if (archive.opened) return archive;
+    const char* no_archive = std::getenv("ANYPS5_APP0_ZAR_NONE");
+    if (no_archive != nullptr && no_archive[0] != '\0') {
+        if (!archive_override.empty()) {
+            throw std::runtime_error("ANYPS5_APP0_ZAR and ANYPS5_APP0_ZAR_NONE are both set; choose one");
+        }
+        archive.app0 = app0;
+        archive.opened = true;
+        return archive;
+    }
     auto candidate = app0;
     candidate += ".zar";
+    if (!archive_override.empty()) {
+        candidate = std::filesystem::absolute(archive_override).lexically_normal();
+    }
     std::error_code error;
     if (std::filesystem::is_regular_file(candidate, error)) {
         archive.reader.reset(ZArchiveReader::OpenFromFile(candidate));
-        if (!archive.reader) throw std::runtime_error("app0.zar is not a readable ZArchive: " + candidate.string());
+        if (!archive.reader) throw std::runtime_error("the selected app0 archive is not a readable ZArchive: " + candidate.string());
         archive.path = candidate;
+    } else if (!archive_override.empty()) {
+        throw std::runtime_error("ANYPS5_APP0_ZAR is not a readable file: " + candidate.string());
     }
     archive.app0 = app0;
     archive.opened = true;

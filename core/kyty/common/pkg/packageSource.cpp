@@ -1,6 +1,7 @@
 #include "common/common.h"
 #include "common/pkg/packageSource.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 
@@ -8,10 +9,12 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <mutex>
 #include <windows.h>
 namespace Common::Pkg {
 struct PackageSource::WinHandle {
-	HANDLE handle = INVALID_HANDLE_VALUE;
+	HANDLE      handle = INVALID_HANDLE_VALUE;
+	std::mutex  mutex;
 };
 } // namespace Common::Pkg
 #else
@@ -43,7 +46,7 @@ std::unique_ptr<PackageSource> PackageSource::Open(const std::filesystem::path& 
 	HANDLE handle =
 	    CreateFileW(path.c_str(), GENERIC_READ,
 	                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-	                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
+	                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 	if (handle == INVALID_HANDLE_VALUE) {
 		throw PkgException(PkgError::NotFound, "PKG file not found");
 	}
@@ -106,19 +109,21 @@ void PackageSource::ReadExactAt(void* data, uint64_t size, int64_t offset) const
 	uint64_t done = 0;
 	while (done < size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		OVERLAPPED overlapped {};
-		uint64_t position = static_cast<uint64_t>(offset) + done;
-		overlapped.Offset = static_cast<DWORD>(position & 0xFFFFFFFFu);
-		overlapped.OffsetHigh = static_cast<DWORD>((position >> 32) & 0xFFFFFFFFu);
+		std::lock_guard lock(m_handle->mutex);
+		LARGE_INTEGER position {};
+		position.QuadPart = offset + static_cast<int64_t>(done);
+		if (!SetFilePointerEx(m_handle->handle, position, nullptr, FILE_BEGIN)) {
+			throw PkgException(PkgError::Io, "PKG seek failed.");
+		}
+		const auto chunk = static_cast<DWORD>(
+		    std::min<uint64_t>(size - done, static_cast<uint64_t>(0x40000000u)));
 		DWORD got = 0;
-		BOOL ok = ReadFile(m_handle->handle, out + done, static_cast<DWORD>(size - done), &got,
-		                   &overlapped);
-		if (!ok) {
-			DWORD err = GetLastError();
-			if (err == ERROR_HANDLE_EOF) {
+		if (!ReadFile(m_handle->handle, out + done, chunk, &got, nullptr)) {
+			const DWORD error = GetLastError();
+			if (error == ERROR_HANDLE_EOF) {
 				break;
 			}
-			throw PkgException(PkgError::Io, "PKG overlapped read failed.");
+			throw PkgException(PkgError::Io, "PKG read failed.");
 		}
 		if (got == 0) {
 			break;

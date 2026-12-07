@@ -249,6 +249,62 @@ static bool SparseDirectSpanAvailable(std::uint64_t physical, std::size_t bytes)
            (next == view.directViews.begin() || std::prev(next)->second.end <= start);
 }
 
+static bool RunningUnderWine() {
+    static const bool wine = [] {
+        const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll != nullptr && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    }();
+    return wine;
+}
+
+static bool FileDirectSectionsEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("ANYPS5_WINDOWS_FILE_SECTIONS");
+        if (value != nullptr) {
+            if (std::string_view(value) == "0") return false;
+            if (std::string_view(value) == "1") return true;
+        }
+        // Wine's pagefile-backed sections are limited by its commit accounting;
+        // a temporary file is sparse on the host and avoids that limit.
+        return RunningUnderWine();
+    }();
+    return enabled;
+}
+
+static HANDLE TryCreateFileDirectSection(std::size_t bytes, HANDLE& backingFile, std::uint64_t& backingOwner) {
+    wchar_t directory[MAX_PATH]{};
+    const auto length = GetTempPathW(MAX_PATH, directory);
+    if (length == 0 || length >= MAX_PATH) return nullptr;
+
+    static std::atomic<std::uint64_t> owners{0};
+    const auto owner = owners.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto path = std::wstring(directory, length) + L"AnyPS5-direct-memory-" +
+                      std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) +
+                      L"-" + std::to_wstring(owner) + L".tmp";
+    const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | DELETE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, CREATE_NEW,
+                                    FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return nullptr;
+    DWORD returned = 0;
+    // Best effort: Wine and NTFS both create a sparse file after this. A
+    // filesystem without sparse support still gets a normal temporary file;
+    // the caller only uses this path when it asked for file-backed sections.
+    DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr);
+    LARGE_INTEGER size{};
+    size.QuadPart = static_cast<LONGLONG>(bytes);
+    HANDLE section = nullptr;
+    if (SetFilePointerEx(file, size, nullptr, FILE_BEGIN) && SetEndOfFile(file)) {
+        section = CreateFileMappingW(file, nullptr, PAGE_EXECUTE_READWRITE, 0, 0, nullptr);
+    }
+    if (section == nullptr) {
+        CloseHandle(file);
+        return nullptr;
+    }
+    backingFile = file;
+    backingOwner = owner;
+    return section;
+}
+
 static HANDLE TryCreateSparseDirectSection(std::size_t bytes, HANDLE& backingFile, std::uint64_t& backingOwner) {
     wchar_t directory[MAX_PATH]{};
     const auto length = GetTempPathW(MAX_PATH, directory);
@@ -1066,9 +1122,28 @@ public:
             section = TryCreateSparseDirectSection(bytes, sparseFile, sparseOwner);
             if (section != nullptr) View().sparseUsed.store(true, std::memory_order_relaxed);
         }
+        if (section == nullptr && FileDirectSectionsEnabled()) {
+            section = TryCreateFileDirectSection(bytes, sparseFile, sparseOwner);
+            if (section != nullptr) View().sparseUsed.store(true, std::memory_order_relaxed);
+        }
 #endif
         if (section == nullptr && SectionPoolEnabled()) section = SectionPool::Get().Take(bytes);
         if (!section) section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, static_cast<DWORD>(size >> 32), static_cast<DWORD>(size), nullptr);
+#if defined(ANYPS5_KYTY)
+        if (!section && !FileDirectSectionsEnabled()) {
+            // Real Windows normally succeeds here. As a last resort, keep a
+            // pagefile that is out of commit from stopping the title.
+            const auto pagefileError = static_cast<int>(GetLastError());
+            section = TryCreateFileDirectSection(bytes, sparseFile, sparseOwner);
+            if (section != nullptr) {
+                View().sparseUsed.store(true, std::memory_order_relaxed);
+                std::fprintf(stderr, "[memory] file-backed direct section %llu MiB (pagefile error %d)\n",
+                             static_cast<unsigned long long>((size + 0xFFFFF) >> 20), pagefileError);
+            } else {
+                SetLastError(pagefileError);
+            }
+        }
+#endif
         if (!section) {
             const auto error = static_cast<int>(GetLastError());
             char message[96];
@@ -2241,6 +2316,12 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
 #endif
     return result;
 }
+
+#if !defined(__linux__)
+// Flexible/demand-backed mappings exist only on Linux; keep the Windows path
+// on the pre-admit behaviour it had before the flexible-memory work.
+thread_local bool t_mapFlexible = false;
+#endif
 
 static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t alignment, bool exclusive, bool zero) {
     if (*addr != nullptr && len != 0) GuestWriteWatch::GuestWriteWatchSettleReads_nid_postfix(*addr, len);

@@ -1,0 +1,32 @@
+[package]
+name = "anykyty"
+version = "0.2.2"
+edition = "2021"
+description = "AnyKyty Windows quickstart: archive inspection, extraction, SELF unwrapping and relinker orchestration"
+
+[lib]
+name = "anykyty"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anykyty"
+path = "src/main.rs"
+
+[[bin]]
+name = "AnyKytyCheck"
+path = "src/bin/AnyKytyCheck.rs"
+
+[dependencies]
+anyhow = "1"
+zstd = "0.13"
+libloading = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+rfd = "0.15"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

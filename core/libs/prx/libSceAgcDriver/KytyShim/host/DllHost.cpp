@@ -536,6 +536,10 @@ extern "C" void AgcDriverTogglePerformanceOverlay_nid_postfix() {
     Note("the performance overlay");
 }
 
+extern "C" void AgcDriverTogglePerformanceOverlayDetails_nid_postfix() {
+    Note("the performance overlay details");
+}
+
 extern "C" void AgcDriverRequestScreenshot_nid_postfix() {
     Note("the screenshot key (use the vkcount layer captures)");
 }

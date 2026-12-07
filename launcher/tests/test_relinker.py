@@ -9,8 +9,10 @@ from unittest import mock
 
 from anykyty_launcher.pkgstream import SELF_MAGIC, discover_package
 from anykyty_launcher.relinker import (PrepareError, PrepareOptions,
-                                       build_relinker_command, find_relinker,
-                                       find_unwrap_helper, prepare_executable)
+                                       build_relinker_command,
+                                       find_folder_executable, find_relinker,
+                                       find_unwrap_helper, prepare_executable,
+                                       stage_inputs_folder)
 from tests.support import FakeStream
 
 ELF = b"\x7fELF" + b"\x00" * 64
@@ -114,6 +116,55 @@ print('modules: ' + sys.argv[sys.argv.index('--sce-module-path') + 1])
         with self.assertRaises(PrepareError) as caught:
             prepare_executable(stream, scan, options)
         self.assertIn("relinker", str(caught.exception).casefold())
+
+    def test_folder_unwraps_self_executable_and_modules(self):
+        game = self.root / "game"
+        (game / "sce_module").mkdir(parents=True)
+        (game / "Media" / "Modules").mkdir(parents=True)
+        (game / "sce_sys").mkdir()
+        self_executable = struct.pack("<I", SELF_MAGIC) + b"\x00" * 64
+        (game / "eboot.bin").write_bytes(self_executable)
+        (game / "sce_module" / "lib.prx").write_bytes(self_executable)
+        (game / "Media" / "Modules" / "plugin.prx").write_bytes(ELF)
+        (game / "sce_sys" / "param.json").write_text("{}", encoding="utf-8")
+
+        staged = stage_inputs_folder(game, str(self.helper), self.root / "work" / "inputs")
+
+        self.assertEqual(staged.executable.name, "eboot.elf")
+        self.assertTrue(staged.executable.read_bytes().startswith(b"\x7fELF"))
+        self.assertTrue((self.root / "work" / "inputs" / "sce_module" / "lib.prx")
+                        .read_bytes().startswith(b"\x7fELF"))
+        self.assertEqual((self.root / "work" / "inputs" / "Media" / "Modules" /
+                         "plugin.prx").read_bytes(), ELF)
+        self.assertEqual(staged.module_dirs, ["sce_module", "Media/Modules"])
+        self.assertEqual(staged.modules, ["sce_module/lib.prx", "Media/Modules/plugin.prx"])
+        self.assertEqual(staged.source_root, game)
+        self.assertEqual((game / "eboot.bin").read_bytes(), self_executable)
+        self.assertEqual((game / "sce_module" / "lib.prx").read_bytes(), self_executable)
+
+    def test_folder_accepts_plain_elf_without_a_helper(self):
+        game = self.root / "plain"
+        game.mkdir()
+        (game / "eboot.bin").write_bytes(ELF)
+        staged = stage_inputs_folder(game, "", self.root / "work" / "inputs")
+        self.assertEqual(staged.executable.name, "eboot.elf")
+        self.assertEqual(staged.executable.read_bytes(), ELF)
+        self.assertEqual(staged.modules, [])
+
+    def test_folder_self_needs_the_unwrap_helper(self):
+        game = self.root / "self"
+        game.mkdir()
+        (game / "eboot.bin").write_bytes(struct.pack("<I", SELF_MAGIC) + b"\x00" * 64)
+        with self.assertRaises(PrepareError) as caught:
+            stage_inputs_folder(game, "", self.root / "work" / "inputs")
+        self.assertIn("unwrap_self.py", str(caught.exception))
+
+    def test_folder_finds_executable_inside_app0(self):
+        game = self.root / "app0-tree"
+        (game / "app0").mkdir(parents=True)
+        (game / "app0" / "eboot.bin").write_bytes(ELF)
+        self.assertEqual(find_folder_executable(game), (game / "app0" / "eboot.bin").resolve())
+        self.assertEqual(find_folder_executable(game / "app0"), (game / "app0" / "eboot.bin").resolve())
 
     def test_finders(self):
         self.assertEqual(find_relinker(str(self.relinker)), str(self.relinker))
