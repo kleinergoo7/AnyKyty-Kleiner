@@ -2022,6 +2022,11 @@ add_dependencies(kyty_shim_generic_compute_replay_tests agc_frame_replay)
 add_test(NAME kyty_shim_generic_compute_replay COMMAND kyty_shim_generic_compute_replay_tests $<TARGET_FILE:agc_frame_replay>)
 set_tests_properties(kyty_shim_generic_compute_replay PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
         PASS_REGULAR_EXPRESSION "kyty_shim_generic_compute_replay: ok")
+add_test(NAME kyty_shim_shader_differential COMMAND kyty_shim_generic_compute_replay_tests
+        $<TARGET_FILE:agc_frame_replay> --shader-differential)
+set_tests_properties(kyty_shim_shader_differential PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+        ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1"
+        PASS_REGULAR_EXPRESSION "kyty_shim_shader_differential: ok")
 if(NOT ANYPS5_ENABLE_ASAN AND NOT ANYPS5_ENABLE_TSAN)
     add_test(NAME kyty_shim_prepared_variant_first_use COMMAND kyty_shim_generic_compute_replay_tests
             $<TARGET_FILE:agc_frame_replay> --prepared)

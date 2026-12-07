@@ -7,6 +7,7 @@ namespace {
 
 int usage() {
     std::fprintf(stderr, "usage: agc_frame_capture_filter inspect <capture>\n"
+                         "       agc_frame_capture_filter diff <capture> <capture>\n"
                          "       agc_frame_capture_filter apply <capture> <plan> <output>\n");
     return 2;
 }
@@ -21,6 +22,16 @@ int main(int argc, char** argv) {
         } catch (const std::exception& error) {
             std::fprintf(stderr, "%s\n", error.what());
             return 1;
+        }
+    }
+    if (argc == 4 && std::string_view(argv[1]) == "diff") {
+        try {
+            const auto difference = AgcDriverTools::DiffFrameCapture(argv[2], argv[3]);
+            std::printf("{\"identical\":%s,\"first\":\"%s\"}\n", difference.empty() ? "true" : "false", difference.c_str());
+            return difference.empty() ? 0 : 1;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "%s\n", error.what());
+            return 2;
         }
     }
     if (argc == 5 && std::string_view(argv[1]) == "apply") {

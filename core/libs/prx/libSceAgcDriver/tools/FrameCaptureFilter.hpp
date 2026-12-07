@@ -16,6 +16,7 @@ struct FrameCaptureFilterPlan {
 
 FrameCaptureFilterPlan ReadFrameCaptureFilterPlan(const std::filesystem::path& path);
 std::string DescribeFrameCapture(const std::filesystem::path& path);
+std::string DiffFrameCapture(const std::filesystem::path& source, const std::filesystem::path& candidate);
 void FilterFrameCapture(const std::filesystem::path& source, const std::filesystem::path& destination, const FrameCaptureFilterPlan& plan);
 
 }

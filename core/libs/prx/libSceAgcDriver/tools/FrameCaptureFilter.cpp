@@ -88,6 +88,48 @@ std::string DescribeFrameCapture(const std::filesystem::path& path) {
     return result;
 }
 
+std::string DiffFrameCapture(const std::filesystem::path& source, const std::filesystem::path& candidate) {
+    const AgcDriver::FrameCaptureReader expected(source);
+    const AgcDriver::FrameCaptureReader actual(candidate);
+    requireFilter(!expected.Truncated() && !actual.Truncated(), "cannot compare a truncated capture");
+    requireFilter(expected.Version() >= 2 && actual.Version() >= 2, "calls format 1 cannot be compared; record the captures again");
+    const auto sameRegisters = [](const std::vector<ShaderRegister>& a, const std::vector<ShaderRegister>& b) {
+        if (a.size() != b.size()) return false;
+        for (std::size_t index = 0; index < a.size(); ++index) {
+            if (a[index].offset != b[index].offset || a[index].value != b[index].value) return false;
+        }
+        return true;
+    };
+    if (expected.Calls().size() != actual.Calls().size()) {
+        return "call count " + std::to_string(expected.Calls().size()) + " != " + std::to_string(actual.Calls().size());
+    }
+    for (std::size_t index = 0; index < expected.Calls().size(); ++index) {
+        const auto& a = expected.Calls()[index];
+        const auto& b = actual.Calls()[index];
+        if (a.kind != b.kind || a.address != b.address || a.size != b.size || a.flags != b.flags ||
+            a.queue != b.queue || a.values != b.values || !sameRegisters(a.context, b.context) ||
+            !sameRegisters(a.primitive, b.primitive)) {
+            return "call " + std::to_string(index) + " (" + std::string(AgcDriver::FrameCallName(a.kind)) + ") differs";
+        }
+    }
+    if (expected.Chunks().size() != actual.Chunks().size()) {
+        return "chunk count " + std::to_string(expected.Chunks().size()) + " != " + std::to_string(actual.Chunks().size());
+    }
+    for (std::size_t index = 0; index < expected.Chunks().size(); ++index) {
+        const auto& a = expected.Chunks()[index];
+        const auto& b = actual.Chunks()[index];
+        if (a.kind != b.kind || a.rangeKind != b.rangeKind || a.address != b.address || a.bytes != b.bytes ||
+            a.group != b.group) {
+            return "memory chunk " + std::to_string(index) + " metadata differs";
+        }
+        if (a.kind == AgcDriver::FrameMemoryKind::Range) continue;
+        const auto left  = expected.Read(a);
+        const auto right = actual.Read(b);
+        if (left != right) return "memory chunk " + std::to_string(index) + " content differs";
+    }
+    return {};
+}
+
 void FilterFrameCapture(const std::filesystem::path& source, const std::filesystem::path& destination, const FrameCaptureFilterPlan& plan) {
     const AgcDriver::FrameCaptureReader reader(source);
     requireFilter(!reader.Truncated(), "cannot minimize a truncated capture");

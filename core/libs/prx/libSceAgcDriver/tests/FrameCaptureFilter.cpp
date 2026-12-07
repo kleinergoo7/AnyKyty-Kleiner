@@ -63,6 +63,46 @@ void writeCapture(const std::filesystem::path& path) {
     writer.Finish("{\"magic\":\"aps5-frame-capture 1\"}\n");
 }
 
+void writeDiffCapture(const std::filesystem::path& path, std::uint32_t descriptorWord, std::byte snapshotByte) {
+    AgcDriver::FrameCaptureWriter writer(path);
+    writer.WriteRange(0x10000, 0x4000, AgcDriver::FrameRangeKind::Watched, 3,
+                      AgcDriver::FrameRangeAccess::Readable | AgcDriver::FrameRangeAccess::Writable);
+    const std::vector<std::byte> snapshot(8192, snapshotByte);
+    writer.WriteSnapshot(0x10000, snapshot);
+    AgcDriver::FrameCall pipeline;
+    pipeline.kind    = AgcDriver::FrameCallKind::PipelineKey;
+    pipeline.ordinal = 1;
+    pipeline.values  = {0, 0x817d9d2f8e73938dull, 7, 64, 64, 0};
+    writer.WriteCall(pipeline);
+    AgcDriver::FrameCall descriptors;
+    descriptors.kind    = AgcDriver::FrameCallKind::DescriptorState;
+    descriptors.ordinal = 2;
+    descriptors.values  = {1};
+    descriptors.context = {{0, descriptorWord}};
+    writer.WriteCall(descriptors);
+    AgcDriver::FrameCall capture;
+    capture.kind    = AgcDriver::FrameCallKind::ShaderCapture;
+    capture.ordinal = 3;
+    capture.values  = {1, 0, 0x817d9d2f8e73938dull, 7, 64, 64, 0, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0};
+    capture.context = {{0, descriptorWord}};
+    writer.WriteCall(capture);
+    writer.Finish("{\"magic\":\"aps5-frame-capture 1\",\"calls_format\":3}\n");
+}
+
+void testCaptureDiff(const std::filesystem::path& root) {
+    const auto baseline = root / "diff-baseline";
+    const auto twin     = root / "diff-twin";
+    const auto descriptor = root / "diff-descriptor";
+    const auto content  = root / "diff-content";
+    writeDiffCapture(baseline, 0x11u, std::byte{0x31});
+    writeDiffCapture(twin, 0x11u, std::byte{0x31});
+    writeDiffCapture(descriptor, 0x12u, std::byte{0x31});
+    writeDiffCapture(content, 0x11u, std::byte{0x32});
+    check(AgcDriverTools::DiffFrameCapture(baseline, twin).empty(), "identical captures were reported different");
+    check(!AgcDriverTools::DiffFrameCapture(baseline, descriptor).empty(), "a changed descriptor state was not detected");
+    check(!AgcDriverTools::DiffFrameCapture(baseline, content).empty(), "changed memory content was not detected");
+}
+
 void testCallFilter(const std::filesystem::path& root) {
     const auto source = root / "source";
     const auto output = root / "call-filtered";
@@ -370,6 +410,7 @@ int main() {
     testAliasRange(root);
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
+    testCaptureDiff(root);
     testCallFilter(root);
     testChunkFilter(root);
     testInvalidPlan(root);
