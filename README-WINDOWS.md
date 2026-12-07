@@ -67,12 +67,29 @@ The folder should contain the extracted `eboot.bin`/`eboot.elf` and
 `sce_module` (or `Media/Modules`) plus the `app0/` resources. The Windows
 relinker creates `app.exe` and `app0\*.guest.prx`; no FPKG streaming is used.
 
+The launcher copies the executable and modules into `work\inputs` and unwraps
+SELF/fSELF containers there; it never modifies the game folder. If the wrapper
+says `The input is a SELF container, not an ELF`, the build is older than this
+fix.
+
 ### 3. Extracted folder with `app0.zar`
 
 Put `app0.zar` beside the extracted `app0/` and use the folder mode. The
 runtime reads `app0.zar` through ZArchive; the executable, `sce_module/` and
 `sce_sys/` stay in `app0/`. A `.zar` alone is not runnable — it needs the
 extracted executable and modules.
+
+The archive root must be the **contents** of `app0/`:
+
+```text
+correct:  sce_sys/param.json, sce_module/..., ...
+wrong:    app0/sce_sys/param.json, ...
+```
+
+Selecting any `.zar` makes the launcher inspect it first and write
+`zar-diag.log`. If the archive is not a valid `app0.zar`, the launcher says why
+and uses the extracted `app0/` instead when possible. To inspect an archive
+without preparing a run, double-click **Check ZAR.cmd**.
 
 ## Manual commands
 
@@ -100,8 +117,17 @@ Then run `run-gta6.cmd`.
 - **Out of memory / commit**: enlarge the page file and close other
   applications. The title may map up to 13.5 GiB of direct memory.
 - **No window from SSH**: start it in the signed-in desktop session.
-- **Logs**: `run.log` in the folder; the first lines name the GPU and the
-  mirror mode. Report the log, GPU, driver and how far it reached.
+- **`relinker: The input is a SELF container, not an ELF`**: the launcher
+  must unwrap `eboot.bin` before relinking. Use the current `prepare_gta6.py`
+  and `launcher\anykyty_launcher\relinker.py`; the updated build stages and
+  unwraps the executable and every SELF module automatically.
+- **`app0.zar is not a readable ZArchive`**: run `Check ZAR.cmd` and send
+  `zar-diag.log`. A ZIP/7z/FPKG renamed to `.zar` is not a ZArchive, and a
+  `.zar` packed with an extra `app0/` prefix cannot be used as `app0.zar`.
+- **Logs**: `prepare.log` (launcher decisions), `zar-diag.log` (archive and
+  folder layout) and `run.log` (the emulator). The first lines of `run.log`
+  name the GPU and the mirror mode. Report all three, the GPU, the driver and
+  how far it reached.
 
 ## Known limits of this test build
 

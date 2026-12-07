@@ -48,6 +48,17 @@ class PrepareResult:
     command: list[str] = field(default_factory=list)
 
 
+@dataclass
+class FolderInputs:
+    """Plain-ELF inputs staged from an already extracted game folder."""
+
+    executable: Path
+    modules: list[str] = field(default_factory=list)
+    module_dirs: list[str] = field(default_factory=list)
+    source_root: Path = field(default_factory=Path)
+    source_executable: Path = field(default_factory=Path)
+
+
 def _which(candidates: Iterable[str]) -> str:
     for candidate in candidates:
         if candidate:
@@ -130,7 +141,7 @@ def is_self_file(path: str | Path) -> bool:
 def _unwrap(helper: str, source: Path, destination: Path, log: LineCallback | None = None) -> None:
     if not helper:
         raise PrepareError(
-            "The package executable is a SELF/fSELF container. The relinker needs a plain "
+            "The executable or module is a SELF/fSELF container. The relinker needs a plain "
             "ELF. Set the 'Unwrap helper' path to the project's tools/unwrap_self.py in "
             "Advanced settings, or place that helper in the source tree. No files were removed.")
     command = [sys.executable, helper, str(source), str(destination)]
@@ -149,6 +160,167 @@ def _unwrap(helper: str, source: Path, destination: Path, log: LineCallback | No
             "The SELF unwrap helper did not produce a plain ELF. Confirm that the FPKG "
             f"executable is decrypted and that {helper} is the matching helper. "
             "The partial streamed file remains in the profile work directory for inspection.")
+
+
+GUEST_EXECUTABLE_NAMES = ("eboot.bin", "eboot.elf", "app.elf")
+MODULE_DIR_NAMES = ("sce_module", "sce_modules", "prx", "Media/Modules", "Media/Plugins")
+
+
+def _path_magic(path: str | Path) -> str:
+    try:
+        with Path(path).open("rb") as handle:
+            return detect_magic(handle.read(4))
+    except OSError:
+        return "unknown"
+
+
+def find_folder_executable(folder: str | Path) -> Path:
+    """Find the guest executable in an extracted game folder."""
+    folder = Path(folder).expanduser()
+    if not folder.is_dir():
+        raise PrepareError(f"The game folder does not exist or is not a directory: {folder}")
+    for root in (folder, folder / "app0"):
+        for name in GUEST_EXECUTABLE_NAMES:
+            candidate = root / name
+            if candidate.is_file():
+                return candidate.resolve()
+    # A user may drop the extracted title folder on the launcher instead of
+    # opening it.  Look one level down, but never walk the whole game tree.
+    ignored = {"app0", "sce_module", "sce_modules", "prx", "sce_sys", "media",
+               "libs", "work", "python", "tools", "docs", "launcher"}
+    try:
+        children = sorted(child for child in folder.iterdir() if child.is_dir())
+    except OSError:
+        children = []
+    for child in children:
+        if child.name.casefold() in ignored:
+            continue
+        for name in GUEST_EXECUTABLE_NAMES:
+            candidate = child / name
+            if candidate.is_file():
+                return candidate.resolve()
+        for name in GUEST_EXECUTABLE_NAMES:
+            candidate = child / "app0" / name
+            if candidate.is_file():
+                return candidate.resolve()
+    raise PrepareError(
+        f"No eboot.bin, eboot.elf or app.elf was found in {folder} or in a title folder "
+        "directly below it.  Select the folder that contains eboot.bin and sce_module.")
+
+
+def _folder_source_root(folder: Path, executable: Path) -> Path:
+    if executable.parent.name.casefold() == "app0":
+        return executable.parent
+    app0 = folder / "app0"
+    if app0.is_dir():
+        return app0
+    return executable.parent
+
+
+def find_module_dirs(folder: str | Path, executable: str | Path) -> list[tuple[str, Path]]:
+    """Return (relative path, source directory) for every module directory."""
+    folder = Path(folder).expanduser()
+    executable = Path(executable).expanduser()
+    bases: list[Path] = []
+    for base in (executable.parent, folder, folder / "app0"):
+        try:
+            resolved = base.resolve()
+        except OSError:
+            resolved = base
+        if resolved.is_dir() and resolved not in bases:
+            bases.append(resolved)
+    found: dict[str, tuple[str, Path]] = {}
+    for base in bases:
+        for relative in MODULE_DIR_NAMES:
+            source = base / relative
+            if source.is_dir() and relative.casefold() not in found:
+                found[relative.casefold()] = (relative, source)
+    return list(found.values())
+
+
+def stage_inputs_folder(folder: str | Path, helper: str, inputs: str | Path,
+                        log: LineCallback | None = None) -> FolderInputs:
+    """Copy an extracted game's executable and modules into ``inputs`` as ELF.
+
+    The user's game folder is read-only from this function's point of view: every
+    SELF container is unwrapped into the staging directory, never in place.
+    """
+    folder = Path(folder).expanduser().resolve()
+    source_executable = find_folder_executable(folder)
+    source_root = _folder_source_root(folder, source_executable)
+    inputs = Path(inputs)
+    if inputs.exists():
+        try:
+            shutil.rmtree(inputs)
+        except OSError as error:
+            raise PrepareError(f"Could not clear the old input directory {inputs}: {error}") from error
+    ensure_dir(inputs)
+
+    staged = inputs / "eboot.bin"
+    shutil.copy2(source_executable, staged)
+    magic = _path_magic(staged)
+    if log:
+        log(f"folder executable={source_executable} magic={magic} size={staged.stat().st_size}")
+    if magic == "elf":
+        executable = inputs / "eboot.elf"
+        os.replace(staged, executable)
+    elif magic in ("self", "self-kernel"):
+        if not helper:
+            raise PrepareError(
+                f"The executable {source_executable} is a SELF/fSELF container. The relinker "
+                "needs a plain ELF. Set the unwrap helper to tools/unwrap_self.py.")
+        executable = inputs / "eboot.elf"
+        if log:
+            log(f"unwrapping SELF executable {source_executable} -> {executable}")
+        try:
+            _unwrap(helper, staged, executable, log)
+        except PrepareError as error:
+            raise PrepareError(f"{source_executable}: {error}") from error
+        try:
+            staged.unlink()
+        except OSError:
+            pass
+    else:
+        raise PrepareError(
+            f"The executable {source_executable} is neither ELF nor SELF (magic {magic}). "
+            "Extract a decrypted copy of the game first.")
+
+    modules: list[str] = []
+    module_dirs: list[str] = []
+    for relative_dir, source_dir in find_module_dirs(folder, source_executable):
+        module_dirs.append(relative_dir)
+        if log:
+            log(f"module dir {relative_dir} <- {source_dir}")
+        for path in sorted(source_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            relative = (Path(relative_dir) / path.relative_to(source_dir)).as_posix()
+            destination = inputs / relative
+            ensure_dir(destination.parent)
+            if destination.exists():
+                raise PrepareError(f"Two module files map to the same staged path: {relative}")
+            shutil.copy2(path, destination)
+            module_magic = _path_magic(destination)
+            if module_magic in ("self", "self-kernel"):
+                if not helper:
+                    raise PrepareError(
+                        f"The module {path} is a SELF/fSELF container. The relinker needs a "
+                        "plain ELF. Set the unwrap helper to tools/unwrap_self.py.")
+                unwrapped = destination.with_name(destination.name + ".unwrapped")
+                if log:
+                    log(f"unwrapping SELF module {relative} -> {unwrapped.name}")
+                try:
+                    _unwrap(helper, destination, unwrapped, log)
+                except PrepareError as error:
+                    raise PrepareError(f"{path}: {error}") from error
+                os.replace(unwrapped, destination)
+            elif module_magic != "elf" and log:
+                log(f"module {relative} has magic {module_magic}; keeping it unchanged")
+            modules.append(relative)
+    if log:
+        log(f"staged {len(modules)} module file(s) from {len(module_dirs)} module dir(s)")
+    return FolderInputs(executable=executable, modules=modules, module_dirs=module_dirs,
+                        source_root=source_root, source_executable=source_executable)
 
 
 def stage_inputs(stream: Any, scan: PackageScan, options: PrepareOptions,

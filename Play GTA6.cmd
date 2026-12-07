@@ -10,10 +10,12 @@ if not defined INPUT (
   pause
   exit /b 1
 )
+set "INPUTDIR=%~dp1"
+for %%A in ("%INPUT%") do set "INPUTDIR=%%~dpA"
 if /i "%INPUT:~-4%"==".pkg" (
   "%~dp0python\python.exe" "%~dp0windows\prepare_gta6.py" --pkg "%INPUT%"
 ) else if /i "%INPUT:~-4%"==".zar" (
-  "%~dp0python\python.exe" "%~dp0windows\prepare_gta6.py" --zar "%INPUT%" --game-dir "%~dp1"
+  "%~dp0python\python.exe" "%~dp0windows\prepare_gta6.py" --zar "%INPUT%" --game-dir "%INPUTDIR%"
 ) else (
   "%~dp0python\python.exe" "%~dp0windows\prepare_gta6.py" --game-dir "%INPUT%"
 )
