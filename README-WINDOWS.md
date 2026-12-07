@@ -26,13 +26,12 @@ No game data, keys or FPKG are included. You must own the game and provide the
 ## One-click GTA VI
 
 1. Copy the whole folder to `C:\AnyKyty`.
-2. Double-click **AnyKyty.exe** (or **Play GTA6.cmd**).
+2. Double-click **AnyKyty.exe**.
 3. Choose the game's `.pkg`/`.zar`, an extracted game folder, or drag a folder
    onto the executable.
 4. Wait while only the executable and bundled modules are streamed or
    extracted. The game data is never fully extracted.
-5. AnyKyty writes `run-gta6.cmd` and starts `app.exe`; the log is `run.log` in
-   the same folder.
+5. AnyKyty starts `app.exe` directly; the log is `run.log` in the same folder.
 
 The default profile is conservative for both NVIDIA and AMD:
 
@@ -60,7 +59,7 @@ of the game continues to be streamed from the original `.pkg`.
 
 ### 2. Extracted game folder
 
-Drag a folder onto `AnyKyty.exe` or `Play GTA6.cmd`, or run:
+Drag a folder onto `AnyKyty.exe`, or run:
 
 ```bat
 AnyKyty.exe "C:\Games\GTA6"
@@ -80,7 +79,8 @@ fix.
 Select `app0.zar` in AnyKyty, or put it in the game folder and choose the
 folder. If `eboot.bin`/`sce_module` are not already on disk, AnyKyty extracts
 only those and the small `sce_sys` metadata; the large `.rpf`/`.ttpf` data stays
-in the archive.
+in the archive. The archive is opened in place through `ANYPS5_APP0_ZAR`; its
+name does not matter and it is not copied.
 
 The archive root must be the **contents** of `app0/`:
 
@@ -90,7 +90,7 @@ wrong:    app0/sce_sys/param.json, ...
 ```
 
 AnyKyty writes `zar-diag.log` when it inspects an archive. To inspect without
-preparing a run, double-click **Check ZAR.cmd**.
+preparing a run, double-click **AnyKytyCheck.exe**.
 
 ## Manual commands
 
@@ -102,7 +102,7 @@ AnyKyty.exe diag --zar "D:\Games\GTA6\app0.zar" --game-dir "D:\Games\GTA6" --out
 AnyKyty.exe unwrap "eboot.bin" "eboot.elf" --verbose
 ```
 
-Then run `run-gta6.cmd`.
+AnyKyty launches `app.exe` directly. For a manual prepare and launch, add `--run`.
 
 ## Troubleshooting
 
@@ -123,7 +123,7 @@ Then run `run-gta6.cmd`.
 - **`relinker: The input is a SELF container, not an ELF`**: use the current
   `AnyKyty.exe`; it unwraps the executable and every SELF module before
   relinking.
-- **`app0.zar is not a readable ZArchive`**: run `Check ZAR.cmd` and send
+- **`app0.zar is not a readable ZArchive`**: run `AnyKytyCheck.exe` and send
   `zar-diag.log`. A ZIP/7z/FPKG renamed to `.zar` is not a ZArchive, and a
   `.zar` packed with an extra `app0/` prefix cannot be used as `app0.zar`.
 - **Logs**: `prepare.log` (launcher decisions), `zar-diag.log` (archive and
@@ -135,7 +135,7 @@ Then run `run-gta6.cmd`.
 
 ```bash
 ./scripts/ci/build-rust-windows.sh
-./scripts/ci/package-windows.sh --native-dir <windows-build> --version v0.2.0
+./scripts/ci/package-windows.sh --native-dir <windows-build> --version v0.2.1
 ```
 
 The build machine needs Rust, the `x86_64-pc-windows-gnu` target and the

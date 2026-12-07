@@ -1,8 +1,20 @@
 [package]
 name = "anykyty"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "AnyKyty Windows quickstart: archive inspection, extraction, SELF unwrapping and relinker orchestration"
+
+[lib]
+name = "anykyty"
+path = "src/lib.rs"
+
+[[bin]]
+name = "anykyty"
+path = "src/main.rs"
+
+[[bin]]
+name = "AnyKytyCheck"
+path = "src/bin/AnyKytyCheck.rs"
 
 [dependencies]
 anyhow = "1"

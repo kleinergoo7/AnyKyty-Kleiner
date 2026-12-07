@@ -55,34 +55,20 @@ pub fn run_path(path: PathBuf) -> Result<()> {
         .and_then(|value| value.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if path.is_dir() {
-        crate::prepare::run(None, Some(path), None, false)?;
+    let profile = if path.is_dir() {
+        crate::prepare::run(None, Some(path), None, false)?
     } else if extension == "pkg" {
-        crate::prepare::run(Some(path), None, None, false)?;
+        crate::prepare::run(Some(path), None, None, false)?
     } else if extension == "zar" {
         let folder = path.parent().map(|parent| parent.to_path_buf());
-        crate::prepare::run(None, folder, Some(path), false)?;
+        crate::prepare::run(None, folder, Some(path), false)?
     } else {
         let folder = path.parent().map(|parent| parent.to_path_buf());
-        crate::prepare::run(None, folder, None, false)?;
-    }
-    launch_game()
-}
-
-#[cfg(windows)]
-fn launch_game() -> Result<()> {
-    let root = crate::prepare::root_dir()?;
-    let script = root.join("run-gta6.cmd");
-    if !script.is_file() {
-        anyhow::bail!("run-gta6.cmd was not created in {}", root.display());
-    }
-    let status = std::process::Command::new("cmd")
-        .arg("/c")
-        .arg(&script)
-        .current_dir(&root)
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("the game exited with code {:?}", status.code());
+        crate::prepare::run(None, folder, None, false)?
+    };
+    let code = crate::prepare::launch(&profile)?;
+    if code != 0 {
+        anyhow::bail!("the game exited with code {code}");
     }
     Ok(())
 }

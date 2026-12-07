@@ -8,7 +8,7 @@ set -euo pipefail
 ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd -P)
 NATIVE_DIR=""
 OUTPUT="$ROOT_DIR/dist-windows"
-VERSION="v0.2.0"
+VERSION="v0.2.1"
 while (($#)); do
   case "$1" in
     --native-dir) NATIVE_DIR="$2"; shift 2 ;;
@@ -38,21 +38,10 @@ STAGE="$OUTPUT/AnyKyty-$VERSION-windows-x86_64"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
 cp "$ROOT_DIR/build-rust/AnyKyty.exe" "$STAGE/"
+cp "$ROOT_DIR/build-rust/AnyKytyCheck.exe" "$STAGE/"
 cp "$NATIVE_DIR/relinker.exe" "$STAGE/"
 cp -a "$NATIVE_DIR/libs" "$STAGE/libs"
 cp "$ROOT_DIR/README-WINDOWS.md" "$STAGE/"
-cat > "$STAGE/Play GTA6.cmd" <<'BAT'
-@echo off
-cd /d "%~dp0"
-AnyKyty.exe %*
-if errorlevel 1 pause
-BAT
-cat > "$STAGE/Check ZAR.cmd" <<'BAT'
-@echo off
-cd /d "%~dp0"
-AnyKyty.exe diag-gui
-if errorlevel 1 pause
-BAT
 ( cd "$OUTPUT" && zip -r -9 "AnyKyty-$VERSION-windows-x86_64.zip" "AnyKyty-$VERSION-windows-x86_64" >/dev/null )
 sha256sum "$OUTPUT/AnyKyty-$VERSION-windows-x86_64.zip" > "$OUTPUT/SHA256SUMS"
 ls -lh "$OUTPUT"

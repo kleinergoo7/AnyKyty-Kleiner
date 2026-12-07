@@ -10,6 +10,14 @@ use std::process::Command;
 const AUTOMATIC_MODULE_DIRS: [&str; 3] = ["sce_module", "sce_modules", "prx"];
 const MODULE_DIRS: [&str; 5] = ["sce_module", "sce_modules", "prx", "Media/Modules", "Media/Plugins"];
 
+#[derive(Clone, Debug)]
+pub struct LaunchProfile {
+    pub root: PathBuf,
+    pub pkg: Option<PathBuf>,
+    pub archive: Option<PathBuf>,
+    pub pkgstream: Option<PathBuf>,
+}
+
 struct Logger {
     file: Option<File>,
 }
@@ -35,7 +43,7 @@ pub fn run(
     game_dir: Option<PathBuf>,
     archive: Option<PathBuf>,
     to_intel: bool,
-) -> Result<i32> {
+) -> Result<LaunchProfile> {
     let root = root_dir()?;
     if let Some(pkg) = pkg {
         let mut logger = Logger::new(&root);
@@ -78,8 +86,7 @@ pub fn run(
     if let Some(archive) = archive.as_deref() {
         logger.log(format!("archive={}", archive.display()));
     }
-    let code = prepare_folder(&root, &folder, archive.as_deref(), to_intel, &mut logger)?;
-    Ok(code)
+    prepare_folder(&root, &folder, archive.as_deref(), to_intel, &mut logger)
 }
 
 pub fn root_dir() -> Result<PathBuf> {
@@ -94,7 +101,7 @@ pub fn root_dir() -> Result<PathBuf> {
     Ok(std::env::current_dir()?)
 }
 
-fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger) -> Result<i32> {
+fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger) -> Result<LaunchProfile> {
     let work = root.join("work");
     let inputs = work.join("inputs");
     fs::create_dir_all(&work)?;
@@ -189,8 +196,12 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
         copy_tree(&generated, &app0)?;
     }
     materialize_pkg_sce_sys(&stream, &app0.join("sce_sys"), logger)?;
-    write_launch_pkg(root, package, &library, logger)?;
-    Ok(0)
+    Ok(LaunchProfile {
+        root: root.to_path_buf(),
+        pkg: Some(package.to_path_buf()),
+        archive: None,
+        pkgstream: Some(library),
+    })
 }
 
 fn find_pkg_executable(stream: &crate::pkg::PkgStream) -> Result<crate::pkg::Entry> {
@@ -244,41 +255,13 @@ fn materialize_pkg_sce_sys(stream: &crate::pkg::PkgStream, target: &Path, logger
     Ok(())
 }
 
-fn write_launch_pkg(root: &Path, package: &Path, library: &Path, logger: &mut Logger) -> Result<()> {
-    let log_path = root.join("run.log");
-    let launch = format!(
-        "@echo off\r\n\
-         cd /d \"%~dp0\"\r\n\
-         set \"PATH=%~dp0libs;%PATH%\"\r\n\
-         set \"ANYPS5_PKG={}\"\r\n\
-         set \"ANYPS5_PKGSTREAM={}\"\r\n\
-         set \"ANYPS5_LOG_FILE={}\"\r\n\
-         set \"ANYPS5_FULLSCREEN=windowed\"\r\n\
-         set \"KYTY_ASYNC_PIPELINES=0\"\r\n\
-         set \"KYTY_GUARD_PIXEL_LOOPS=16384\"\r\n\
-         set \"KYTY_GUEST_MIRROR=0\"\r\n\
-         set \"KYTY_GUEST_MIRROR_MAX_MIB=1024\"\r\n\
-         set \"KYTY_MEMORY_BUDGET_MB=4608\"\r\n\
-         set \"KYTY_NATIVE_RT=0\"\r\n\
-         set \"KYTY_PIPELINE_LIBRARIES=0\"\r\n\
-         set \"KYTY_SHADER_CACHE=0\"\r\n\
-         set \"KYTY_SHADER_VALIDATION=1\"\r\n\
-         set \"KYTY_PRINTF_DIRECTION=Console\"\r\n\
-         app.exe > console.log 2>&1\r\n",
-        package.display(), library.display(), log_path.display()
-    );
-    fs::write(root.join("run-gta6.cmd"), launch)?;
-    logger.log(format!("launch={}", root.join("run-gta6.cmd").display()));
-    Ok(())
-}
-
 fn prepare_folder(
     root: &Path,
     folder: &Path,
     archive: Option<&Path>,
     to_intel: bool,
     logger: &mut Logger,
-) -> Result<i32> {
+) -> Result<LaunchProfile> {
     let work = root.join("work");
     let inputs = work.join("inputs");
     fs::create_dir_all(&work)?;
@@ -374,8 +357,12 @@ fn prepare_folder(
     logger.log(format!("app.exe={}", root.join("app.exe").display()));
 
     stage_app0(root, folder, archive, &work, logger)?;
-    write_launch(root, logger)?;
-    Ok(0)
+    Ok(LaunchProfile {
+        root: root.to_path_buf(),
+        pkg: None,
+        archive: archive.map(Path::to_path_buf),
+        pkgstream: None,
+    })
 }
 
 fn stage_folder_inputs(
@@ -459,8 +446,8 @@ fn stage_app0(root: &Path, folder: &Path, archive: Option<&Path>, work: &Path, l
         copy_tree(&generated, &target)?;
     }
     if let Some(archive) = archive {
-        fs::copy(archive, root.join("app0.zar"))?;
-        logger.log(format!("staged app0.zar={}", archive.display()));
+        // The archive is opened in place through ANYPS5_APP0_ZAR.  Only the
+        // small metadata the runtime reads from disk is extracted here.
         if !target.join("sce_sys").is_dir() {
             let mut zar = ZArchive::open(archive)?;
             if zar.has("sce_sys") {
@@ -472,32 +459,56 @@ fn stage_app0(root: &Path, folder: &Path, archive: Option<&Path>, work: &Path, l
     Ok(())
 }
 
-fn write_launch(root: &Path, logger: &mut Logger) -> Result<()> {
-    let log_path = root.join("run.log");
-    let launch = format!(
-        "@echo off\r\n\
-         cd /d \"%~dp0\"\r\n\
-         set \"PATH=%~dp0libs;%PATH%\"\r\n\
-         set \"ANYPS5_PKG=\"\r\n\
-         set \"ANYPS5_PKGSTREAM=\"\r\n\
-         set \"ANYPS5_LOG_FILE={}\"\r\n\
-         set \"ANYPS5_FULLSCREEN=windowed\"\r\n\
-         set \"KYTY_ASYNC_PIPELINES=0\"\r\n\
-         set \"KYTY_GUARD_PIXEL_LOOPS=16384\"\r\n\
-         set \"KYTY_GUEST_MIRROR=0\"\r\n\
-         set \"KYTY_GUEST_MIRROR_MAX_MIB=1024\"\r\n\
-         set \"KYTY_MEMORY_BUDGET_MB=4608\"\r\n\
-         set \"KYTY_NATIVE_RT=0\"\r\n\
-         set \"KYTY_PIPELINE_LIBRARIES=0\"\r\n\
-         set \"KYTY_SHADER_CACHE=0\"\r\n\
-         set \"KYTY_SHADER_VALIDATION=1\"\r\n\
-         set \"KYTY_PRINTF_DIRECTION=Console\"\r\n\
-         app.exe > console.log 2>&1\r\n",
-        log_path.display()
-    );
-    fs::write(root.join("run-gta6.cmd"), launch)?;
-    logger.log(format!("launch={}", root.join("run-gta6.cmd").display()));
-    Ok(())
+pub fn launch(profile: &LaunchProfile) -> Result<i32> {
+    let root = &profile.root;
+    let executable = root.join("app.exe");
+    if !executable.is_file() {
+        bail!("app.exe was not found in {}", root.display());
+    }
+    let mut command = Command::new(&executable);
+    command.current_dir(root);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![root.join("libs")];
+    paths.extend(std::env::split_paths(&path));
+    command.env("PATH", std::env::join_paths(paths)?);
+    if let Some(pkg) = profile.pkg.as_deref() {
+        command.env("ANYPS5_PKG", pkg);
+        if let Some(pkgstream) = profile.pkgstream.as_deref() {
+            command.env("ANYPS5_PKGSTREAM", pkgstream);
+        }
+        command.env_remove("ANYPS5_APP0_ZAR");
+    } else {
+        command.env_remove("ANYPS5_PKG");
+        command.env_remove("ANYPS5_PKGSTREAM");
+        if let Some(archive) = profile.archive.as_deref() {
+            command.env("ANYPS5_APP0_ZAR", archive);
+        } else {
+            command.env_remove("ANYPS5_APP0_ZAR");
+        }
+    }
+    command.env("ANYPS5_LOG_FILE", root.join("run.log"));
+    command.env("ANYPS5_FULLSCREEN", "windowed");
+    command.env("KYTY_ASYNC_PIPELINES", "0");
+    command.env("KYTY_GUARD_PIXEL_LOOPS", "16384");
+    command.env("KYTY_GUEST_MIRROR", "0");
+    command.env("KYTY_GUEST_MIRROR_MAX_MIB", "1024");
+    command.env("KYTY_MEMORY_BUDGET_MB", "4608");
+    command.env("KYTY_NATIVE_RT", "0");
+    command.env("KYTY_PIPELINE_LIBRARIES", "0");
+    command.env("KYTY_SHADER_CACHE", "0");
+    command.env("KYTY_SHADER_VALIDATION", "1");
+    command.env("KYTY_PRINTF_DIRECTION", "Console");
+    let console = File::create(root.join("console.log"))?;
+    command.stdout(console.try_clone()?);
+    command.stderr(console);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = command.status()?;
+    Ok(status.code().unwrap_or(1))
 }
 
 fn copy_tree(source: &Path, destination: &Path) -> Result<()> {

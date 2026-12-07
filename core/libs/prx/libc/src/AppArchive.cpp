@@ -113,11 +113,17 @@ Archive& Opened() {
     if (archive.opened) return archive;
     auto candidate = app0;
     candidate += ".zar";
+    if (const char* override_path = std::getenv("ANYPS5_APP0_ZAR");
+        override_path != nullptr && override_path[0] != '\0') {
+        candidate = override_path;
+    }
     std::error_code error;
     if (std::filesystem::is_regular_file(candidate, error)) {
         archive.reader.reset(ZArchiveReader::OpenFromFile(candidate));
         if (!archive.reader) throw std::runtime_error("app0.zar is not a readable ZArchive: " + candidate.string());
         archive.path = candidate;
+    } else if (std::getenv("ANYPS5_APP0_ZAR") != nullptr) {
+        throw std::runtime_error("ANYPS5_APP0_ZAR is not a readable file: " + candidate.string());
     }
     archive.app0 = app0;
     archive.opened = true;

@@ -222,6 +222,24 @@ void Damaged(const std::filesystem::path& root) {
     Require(thrown, "a damaged block did not fail the read");
 }
 
+void Override(const std::filesystem::path& root) {
+    const auto custom = root / "custom-name.zar";
+    AppArchiveFixture::WriteArchive(custom, Contents(), {"Data/Unused"});
+#ifdef _WIN32
+    _putenv_s("ANYPS5_APP0_ZAR", custom.string().c_str());
+#else
+    setenv("ANYPS5_APP0_ZAR", custom.string().c_str(), 1);
+#endif
+    Require(AppArchivePath_nid_no_patch() == custom, "ANYPS5_APP0_ZAR did not select the archive");
+    AppArchiveNode node{};
+    Require(Lookup("/app0/Readme.TXT", node) && !node.Directory && node.Size == 4, "the override archive could not be read");
+#ifdef _WIN32
+    _putenv_s("ANYPS5_APP0_ZAR", "");
+#else
+    unsetenv("ANYPS5_APP0_ZAR");
+#endif
+}
+
 void Invalid(const std::filesystem::path& root) {
     { std::ofstream archive(root / "app0.zar", std::ios::binary); archive << "not an archive"; }
     AppArchiveNode node{};
@@ -234,7 +252,7 @@ void Invalid(const std::filesystem::path& root) {
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::cerr << "usage: guest_app_archive_tests present|absent|damaged|invalid\n";
+        std::cerr << "usage: guest_app_archive_tests present|absent|damaged|invalid|override\n";
         return 2;
     }
     const std::string mode = argv[1];
@@ -243,6 +261,7 @@ int main(int argc, char** argv) {
     else if (mode == "absent") Absent();
     else if (mode == "damaged") Damaged(root);
     else if (mode == "invalid") Invalid(root);
+    else if (mode == "override") Override(root);
     else return 2;
     std::error_code error;
     std::filesystem::current_path(std::filesystem::temp_directory_path(), error);

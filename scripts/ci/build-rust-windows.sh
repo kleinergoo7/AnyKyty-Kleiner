@@ -30,4 +30,5 @@ mkdir -p "$OUT_DIR"
 cargo build --release --locked --target x86_64-pc-windows-gnu \
   --manifest-path "$ROOT_DIR/rust/anykyty/Cargo.toml"
 cp "$ROOT_DIR/rust/anykyty/target/x86_64-pc-windows-gnu/release/anykyty.exe" "$OUT_DIR/AnyKyty.exe"
-echo "built $OUT_DIR/AnyKyty.exe"
+cp "$ROOT_DIR/rust/anykyty/target/x86_64-pc-windows-gnu/release/AnyKytyCheck.exe" "$OUT_DIR/AnyKytyCheck.exe"
+echo "built $OUT_DIR/AnyKyty.exe and $OUT_DIR/AnyKytyCheck.exe"
