@@ -2992,7 +2992,12 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
                                          const volatile uint32_t* count_addr,
                                          uint32_t stride_in_bytes, IndirectDrawRegisters registers,
                                          uint32_t draw_initiator, bool indexed, const uint32_t* run_offsets) {
-	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != (indexed ? 0u : 2u));
+	if ((draw_initiator & ~0x20u) != (indexed ? 0u : 2u)) {
+		EXIT("unsupported indirect draw initiator 0x%08" PRIx32 " (indexed=%d, data_offset=0x%08" PRIx32
+		     ", max_count=%" PRIu32 ", stride=%" PRIu32 ") at 0x%" PRIx64 "\n",
+		     draw_initiator, indexed ? 1 : 0, data_offset, max_count_or_count, stride_in_bytes,
+		     m_draw_indirect_args_base_addr);
+	}
 	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
 	EXIT_NOT_IMPLEMENTED((stride_in_bytes & 3u) != 0 ||
 	                     stride_in_bytes < (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
