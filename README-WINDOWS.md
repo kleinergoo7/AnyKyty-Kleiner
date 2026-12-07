@@ -2,9 +2,9 @@
 
 This is a **test build**. It was built from `m2-capture-replay` on Ubuntu with
 the llvm-mingw cross toolchain. The Windows runtime loads, opens the FPKG and
-initializes Vulkan; the Wine smoke test did not reach the GTA loading screen
-because Wine's guest-memory section hit its disk/quota limit. Test it on real
-Windows before relying on it.
+starts; the Wine smoke test did not reach Vulkan or the GTA loading screen
+because Wine's 1 TiB guest-memory section hits its disk/quota limit. Test it on
+real Windows before relying on it.
 
 No game data, keys or FPKG are included. You must own the game and provide the
 `.pkg` (or an extracted copy).
@@ -134,9 +134,10 @@ Then run `run-gta6.cmd`.
 - The M1 runtime validation is still outstanding: the standard profile can hit
   the pre-existing runaway pixel/compute loops. `KYTY_GUARD_PIXEL_LOOPS=16384`
   is the documented diagnostic workaround, not a fix.
-- The Wine smoke test got past the FPKG open and Vulkan device selection, but
-  Wine's 1 TiB guest-memory section hits its disk/quota limit, so the GTA
-  loading screen was not reached under Wine. Real Windows uses the pagefile;
-  that path is what this build is for.
+- The Wine smoke test opens the FPKG and prepares/relinks the executable, but
+  the emulator stops at the 1 TiB guest-memory section with
+  `wineserver: file_set_error() can't map error: Disk quota exceeded`. It does
+  not reach Vulkan or the GTA loading screen under Wine. Real Windows uses the
+  pagefile; that path is what this build is for.
 - The Windows backend is less tested than Linux.
 - No game data, keys or saves are included.
