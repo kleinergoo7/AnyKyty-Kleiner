@@ -152,6 +152,10 @@ The build machine needs Rust, the `x86_64-pc-windows-gnu` target and the
 MinGW-w64 compiler. The end user needs none of these; `AnyKyty.exe` is statically
 linked and the release contains no Python or PowerShell.
 
+A developer-only winelib build can compile the Windows `pkgstream` source as a
+native Linux ELF for API-level testing; see
+[Winelib developer build](docs/dev/WINELIB.md).
+
 ## Known limits of this test build
 
 - The M1 runtime validation is still outstanding: the standard profile can hit

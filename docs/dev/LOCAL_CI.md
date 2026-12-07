@@ -24,6 +24,9 @@ machine. The scripts in `scripts/ci/` run the same commands as
 
 # Package and validate the release archive
 ./scripts/ci/local-ci.sh package
+
+# Windows-specific source as a native winelib ELF (developer test)
+./scripts/ci/local-ci.sh winelib
 ```
 
 Individual steps mirror the workflow step names:
@@ -35,6 +38,7 @@ Individual steps mirror the workflow step names:
 | `scripts/ci/build.sh` | Build |
 | `scripts/ci/test.sh` | Launcher / pkgstream / CPU tests |
 | `scripts/ci/package.sh` | Package compiled builds |
+| `scripts/ci/winelib.sh` | Build/test Windows `pkgstream` source as winelib |
 | `scripts/ci/validate-artifacts.sh` | Artifact checks (checksums, contents) |
 | `scripts/ci/configure-windows.sh` | Linux-hosted Windows cross-configure (llvm-mingw or MinGW) |
 | `scripts/ci/diagnostics.sh` | Compiler/linker/cache/disk diagnostics |
