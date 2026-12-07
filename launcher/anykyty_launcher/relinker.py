@@ -157,9 +157,9 @@ def _unwrap(helper: str, source: Path, destination: Path, log: LineCallback | No
             log(line)
     if completed.returncode != 0 or not is_elf_file(destination):
         raise PrepareError(
-            "The SELF unwrap helper did not produce a plain ELF. Confirm that the FPKG "
-            f"executable is decrypted and that {helper} is the matching helper. "
-            "The partial streamed file remains in the profile work directory for inspection.")
+            "The SELF unwrap helper did not produce a plain ELF. Confirm that the "
+            f"executable or module is decrypted and that {helper} is the matching helper. "
+            "The partial staged file remains in the work directory for inspection.")
 
 
 GUEST_EXECUTABLE_NAMES = ("eboot.bin", "eboot.elf", "app.elf")
@@ -213,7 +213,11 @@ def _folder_source_root(folder: Path, executable: Path) -> Path:
         return executable.parent
     app0 = folder / "app0"
     if app0.is_dir():
-        return app0
+        try:
+            if any(app0.iterdir()):
+                return app0
+        except OSError:
+            pass
     return executable.parent
 
 
