@@ -1,5 +1,5 @@
 use anyhow::{bail, Context, Result};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -10,6 +10,9 @@ const FOOTER_SIZE: u64 = 144;
 const BLOCK_SIZE: usize = 64 * 1024;
 const OFFSET_RECORD_SIZE: u64 = 40;
 const ENTRIES_PER_RECORD: usize = 16;
+const MAX_TREE_NODES: usize = 5_000_000;
+const MAX_NAMES_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TREE_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Default)]
 struct OffsetInfo {
@@ -90,8 +93,11 @@ impl ZArchive {
         if tree_size == 0 || tree_size % 16 != 0 {
             bail!("ZArchive file-tree section size {tree_size} is invalid");
         }
-        if names_size > 0x7fff_ffff {
+        if names_size > 0x7fff_ffff || sections[2].size > MAX_NAMES_BYTES {
             bail!("ZArchive name table is too large");
+        }
+        if sections[3].size > MAX_TREE_BYTES {
+            bail!("ZArchive file tree is too large");
         }
         let names = read_at(&mut file, sections[2].offset, names_size)?;
         let tree = read_at(&mut file, sections[3].offset, tree_size)?;
@@ -184,7 +190,16 @@ impl ZArchive {
     pub fn entries(&self) -> Vec<Entry> {
         let mut entries = Vec::new();
         let mut stack = vec![(0usize, String::new())];
+        let mut visited = HashSet::new();
+        let mut nodes = 0usize;
         while let Some((index, parent)) = stack.pop() {
+            if !visited.insert(index) {
+                continue;
+            }
+            if nodes >= MAX_TREE_NODES {
+                break;
+            }
+            nodes += 1;
             let Some(node) = self.nodes.get(index) else {
                 continue;
             };
@@ -192,6 +207,9 @@ impl ZArchive {
                 continue;
             };
             if index != 0 {
+                if name.is_empty() || matches!(name.as_str(), "." | "..") || name.contains('/') || name.contains('\\') {
+                    continue;
+                }
                 let path = if parent.is_empty() {
                     name
                 } else {
@@ -206,14 +224,20 @@ impl ZArchive {
                 if !node.is_file {
                     let start = node.start as usize;
                     let end = start.saturating_add(node.count as usize);
-                    for child in (start..end.min(self.nodes.len())).rev() {
+                    if end > self.nodes.len() || start > end {
+                        continue;
+                    }
+                    for child in (start..end).rev() {
                         stack.push((child, path.clone()));
                     }
                 }
             } else {
                 let start = node.start as usize;
                 let end = start.saturating_add(node.count as usize);
-                for child in (start..end.min(self.nodes.len())).rev() {
+                if end > self.nodes.len() || start > end {
+                    continue;
+                }
+                for child in (start..end).rev() {
                     stack.push((child, String::new()));
                 }
             }
@@ -257,6 +281,9 @@ impl ZArchive {
             let block_offset = (raw % BLOCK_SIZE as u64) as usize;
             let step = ((node.file_size - position) as usize).min(BLOCK_SIZE - block_offset);
             let block = self.load_block(block_index)?;
+            if block_offset + step > block.len() {
+                bail!("archive block {block_index} is shorter than its file entry");
+            }
             output.write_all(&block[block_offset..block_offset + step])?;
             position += step as u64;
         }
@@ -290,6 +317,9 @@ impl ZArchive {
                 zstd::bulk::decompress(&compressed, BLOCK_SIZE)
                     .with_context(|| format!("cannot decompress archive block {block_index}"))?
             };
+            if block.len() != BLOCK_SIZE {
+                bail!("archive block {block_index} decompressed to {} bytes instead of {BLOCK_SIZE}", block.len());
+            }
             self.cache.insert(block_index, block);
             self.cache_order.push_back(block_index);
             while self.cache_order.len() > 64 {
@@ -312,9 +342,18 @@ impl ZArchive {
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = File::create(output)
-            .with_context(|| format!("cannot create {}", output.display()))?;
-        self.copy_file(&node, &mut file)?;
+        let temporary = output.with_file_name(format!(
+            ".{}.tmp",
+            output.file_name().and_then(|name| name.to_str()).unwrap_or("archive")
+        ));
+        {
+            let mut file = File::create(&temporary)
+                .with_context(|| format!("cannot create {}", temporary.display()))?;
+            self.copy_file(&node, &mut file)?;
+            file.flush()?;
+        }
+        fs::rename(&temporary, output)
+            .with_context(|| format!("cannot replace {}", output.display()))?;
         Ok(())
     }
 
@@ -325,10 +364,16 @@ impl ZArchive {
         max_size: Option<u64>,
     ) -> Result<usize> {
         let prefix = tree.trim_matches(['/', '\\']);
+        let prefix_len = prefix.len();
         let entries = self.entries();
         let mut count = 0;
         for entry in entries {
-            if entry.is_dir || !(entry.path == prefix || entry.path.starts_with(&format!("{prefix}/")))
+            if entry.is_dir {
+                continue;
+            }
+            if entry.path.len() < prefix_len
+                || !entry.path[..prefix_len].eq_ignore_ascii_case(prefix)
+                || (entry.path.len() > prefix_len && entry.path.as_bytes()[prefix_len] != b'/')
             {
                 continue;
             }
@@ -337,8 +382,10 @@ impl ZArchive {
                     continue;
                 }
             }
-            let relative = entry.path.strip_prefix(prefix).unwrap_or(&entry.path);
-            let relative = relative.trim_start_matches('/');
+            let relative = entry.path[prefix_len..].trim_start_matches('/');
+            if relative.split('/').any(|part| part.is_empty() || part == "." || part == "..") {
+                continue;
+            }
             let destination = if relative.is_empty() {
                 output.to_path_buf()
             } else {

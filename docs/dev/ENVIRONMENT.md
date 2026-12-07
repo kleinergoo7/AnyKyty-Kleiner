@@ -6,6 +6,12 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 
 | Name | Kind | Source | Default | Description |
 |------|------|--------|---------|-------------|
+| `ANYPS5_PKG` | string | `core/libs/prx/libc/src/AppArchive.cpp` | unset | path of an FPKG opened read-only through `libpkgstream`; the package is streamed and the disk `app0/` directory still shadows package entries. A non-empty `ANYPS5_PKG` and a non-empty `ANYPS5_APP0_ZAR` together are refused. |
+| `ANYPS5_PKGSTREAM` | string | `core/libs/prx/libc/src/AppArchive.cpp` | `libpkgstream.dll` on Windows, `libpkgstream.so` elsewhere | path of the `libpkgstream` shared library used for `ANYPS5_PKG`; a missing or incompatible library stops the title with an error. |
+| `ANYPS5_PKG_PREFETCH` | string | `core/libs/prx/libc/src/AppArchive.cpp` | on | `0` disables the package read-ahead worker; empty, unset or any other value keeps it enabled. |
+| `ANYPS5_WINDOWS_FILE_SECTIONS` | string | `core/libs/prx/libkernel/DirectMemory/DirectMemory.cpp` | automatic | Windows only: `1` uses temporary file-backed direct-memory sections even when the pagefile works; `0` keeps pagefile-backed sections; empty or unset uses file-backed sections under Wine and pagefile-backed sections on real Windows. |
+| `ANYPS5_APP0_ZAR` | string | `core/libs/prx/libc/src/AppArchive.cpp` | beside `app0/` as `app0.zar` | absolute path of the ZArchive to read; it may have any filename and live anywhere. A non-empty `ANYPS5_PKG` and a non-empty `ANYPS5_APP0_ZAR` together are refused. The disk `app0/` directory still shadows archive entries. |
+| `ANYPS5_APP0_ZAR_NONE` | presence | `core/libs/prx/libc/src/AppArchive.cpp` | unset | when set to a non-empty value, disables the `app0.zar` fallback so a stale archive cannot be used; it conflicts with a non-empty `ANYPS5_APP0_ZAR`. |
 | `ANYPS5_GUEST_ENV_TEST_4C27` | string | `core/libs/tests/GuestEnvironment.cpp` |  | test variable that the guest environment test sets, copies and removes; not a product setting |
 | `ANYPS5_JOB_MANAGER_CASE` | string | `core/libs/tests/JobManagerReference.cpp` |  | selects the CPU fixture run by `tools/run_job_manager_reference.py` |
 | `ANYPS5_JOB_MANAGER_HOST` | presence | `core/libs/tests/JobManagerReference.cpp` |  | runs the reference adapter against the host fallback instead of the loaded guest module |

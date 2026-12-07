@@ -42,6 +42,7 @@ struct Phdr {
 
 #[derive(Clone)]
 struct Region {
+    owner: Option<usize>,
     old: u64,
     size: u64,
     vaddr: u64,
@@ -153,7 +154,7 @@ fn parse_elf_at(data: &[u8], inner: usize) -> Result<(usize, Vec<u8>, Vec<Phdr>)
                 bail!("segment {index} TLS memory size exceeds 0x7fff0000");
             }
         }
-        if (kind == PT_LOAD || kind == PT_TLS) && vaddr.checked_add(memory_size).is_none() {
+        if (kind == PT_LOAD || kind == PT_TLS) && vaddr > u64::MAX - memory_size {
             bail!("segment {index} memory range exceeds ELF64");
         }
         headers.push(Phdr {
@@ -604,6 +605,7 @@ pub fn unwrap(input: &str, output: &str, verbose: bool) -> Result<usize> {
         if header.kind == PT_LOAD && header.size != 0 {
             load_regions.insert(header.index, regions.len());
             regions.push(Region {
+                owner: Some(header.index),
                 old: header.source,
                 size: header.size,
                 vaddr: header.vaddr,
@@ -618,6 +620,7 @@ pub fn unwrap(input: &str, output: &str, verbose: bool) -> Result<usize> {
         }
         if region_for(&regions, header.source, header.size).is_none() {
             regions.push(Region {
+                owner: None,
                 old: header.source,
                 size: header.size,
                 vaddr: header.vaddr,
@@ -627,8 +630,12 @@ pub fn unwrap(input: &str, output: &str, verbose: bool) -> Result<usize> {
         }
     }
     regions.sort_by_key(|region| region.old);
-
-
+    load_regions.clear();
+    for (index, region) in regions.iter().enumerate() {
+        if let Some(owner) = region.owner {
+            load_regions.insert(owner, index);
+        }
+    }
 
     for header in &headers {
         if header.size == 0 && (header.kind == PT_LOAD || header.source == 0) {
@@ -647,7 +654,11 @@ pub fn unwrap(input: &str, output: &str, verbose: bool) -> Result<usize> {
         } else {
             1
         };
-        let address = header.vaddr.wrapping_sub(header.source - region.old);
+        let delta = header
+            .source
+            .checked_sub(region.old)
+            .ok_or_else(|| anyhow!("segment {} starts before its output region", header.index))?;
+        let address = header.vaddr.wrapping_sub(delta);
         if (address.wrapping_sub(region.vaddr)) % current.min(alignment) != 0 {
             bail!(
                 "segment {} has incompatible alignment within its output region",
@@ -720,9 +731,18 @@ pub fn unwrap(input: &str, output: &str, verbose: bool) -> Result<usize> {
             continue;
         }
         let region = output_region(&headers, &load_regions, &regions, &header);
-        header.new = region.map_or(header.source, |region_index| {
-            regions[region_index].new + (header.source - regions[region_index].old)
-        });
+        header.new = match region {
+            Some(region_index) => {
+                let delta = header.source.checked_sub(regions[region_index].old).ok_or_else(|| {
+                    anyhow!("segment {} starts before its output region", header.index)
+                })?;
+                regions[region_index]
+                    .new
+                    .checked_add(delta)
+                    .ok_or_else(|| anyhow!("segment {} overflows its output offset", header.index))?
+            }
+            None => header.source,
+        };
         if header.new + header.size > result.len() as u64 {
             bail!("segment {} escaped the output", header.index);
         }

@@ -6,7 +6,7 @@ if command -v apt-get >/dev/null 2>&1; then
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
   gcc-14 g++-14 cmake ninja-build pkg-config ccache ca-certificates \
-  git python3 python3-tk gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
+  git python3 python3-tk python3-yaml zip unzip gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 clang lld \
   libx11-dev libxext-dev libxrandr-dev libxkbcommon-dev libwayland-dev \
   libegl-dev libdecor-0-dev libxcursor-dev libxi-dev libxfixes-dev \
   libxinerama-dev libxss-dev libxxf86vm-dev libudev-dev libdrm-dev libgbm-dev \
@@ -14,7 +14,7 @@ sudo apt-get install -y --no-install-recommends \
   libvulkan1 libvulkan-dev
 elif command -v dnf >/dev/null 2>&1; then
 sudo dnf install -y gcc gcc-c++ cmake ninja-build pkgconf-pkg-config ccache ca-certificates \
-  git python3 python3-tkinter mingw64-gcc mingw64-binutils \
+  git python3 python3-tkinter python3-pyyaml zip unzip mingw64-gcc mingw64-binutils \
   libX11-devel libXext-devel libXrandr-devel libxkbcommon-devel wayland-devel \
   mesa-libEGL-devel libdecor-devel libXcursor-devel libXi-devel libXfixes-devel \
   libXinerama-devel libXScrnSaver-devel libXxf86vm-devel libudev-devel libdrm-devel mesa-libgbm-devel \

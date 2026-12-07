@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the Rust Windows quickstart executable on Ubuntu.
+# Build the Rust Windows quickstart executables on Ubuntu.
 # The end user does not need Rust; only the build machine does.
 set -euo pipefail
 ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd -P)
@@ -9,6 +9,10 @@ export PATH="$HOME/.cargo/bin:$PATH"
 if ! command -v cargo >/dev/null 2>&1; then
   echo "cargo was not found. Install Rust and the Windows GNU target:" >&2
   echo "  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --target x86_64-pc-windows-gnu" >&2
+  exit 2
+fi
+if ! command -v rustup >/dev/null 2>&1; then
+  echo "rustup was not found; install the x86_64-pc-windows-gnu target for your Rust toolchain" >&2
   exit 2
 fi
 if ! rustup target list --installed 2>/dev/null | grep -qx x86_64-pc-windows-gnu; then
@@ -25,10 +29,20 @@ fi
 export CC_x86_64_pc_windows_gnu="$CC"
 export AR_x86_64_pc_windows_gnu="$AR"
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-$CC}"
+# Keep the developer's home and cargo cache out of the shipped binaries.
+REMAP="--remap-path-prefix=$HOME=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/build/cargo"
+export RUSTFLAGS="${RUSTFLAGS:-} $REMAP"
 
 mkdir -p "$OUT_DIR"
-cargo build --release --locked --target x86_64-pc-windows-gnu \
-  --manifest-path "$ROOT_DIR/rust/anykyty/Cargo.toml"
-cp "$ROOT_DIR/rust/anykyty/target/x86_64-pc-windows-gnu/release/anykyty.exe" "$OUT_DIR/AnyKyty.exe"
-cp "$ROOT_DIR/rust/anykyty/target/x86_64-pc-windows-gnu/release/AnyKytyCheck.exe" "$OUT_DIR/AnyKytyCheck.exe"
+cd "$ROOT_DIR/rust/anykyty"
+cargo build --release --locked --target x86_64-pc-windows-gnu
+for spec in "anykyty:AnyKyty" "AnyKytyCheck:AnyKytyCheck"; do
+  src=${spec%%:*}
+  dst=${spec##*:}
+  if [ ! -f "target/x86_64-pc-windows-gnu/release/$src.exe" ]; then
+    echo "the Rust build did not produce $src.exe" >&2
+    exit 2
+  fi
+  cp "target/x86_64-pc-windows-gnu/release/$src.exe" "$OUT_DIR/$dst.exe"
+done
 echo "built $OUT_DIR/AnyKyty.exe and $OUT_DIR/AnyKytyCheck.exe"

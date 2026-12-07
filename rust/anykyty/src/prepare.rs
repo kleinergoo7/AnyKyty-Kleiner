@@ -45,6 +45,7 @@ pub fn run(
     to_intel: bool,
 ) -> Result<LaunchProfile> {
     let root = root_dir()?;
+    let pkg = pkg.map(|path| std::path::absolute(&path).unwrap_or(path));
     if let Some(pkg) = pkg {
         let mut logger = Logger::new(&root);
         logger.log("AnyKyty prepare 2");
@@ -54,7 +55,13 @@ pub fn run(
     }
     let mut folder = game_dir;
     if folder.is_none() {
-        folder = archive.as_ref().and_then(|path| path.parent()).map(Path::to_path_buf);
+        folder = archive.as_ref().and_then(|path| path.parent()).map(|parent| {
+            if parent.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                parent.to_path_buf()
+            }
+        });
     }
     let Some(mut folder) = folder else {
         bail!("give --game-dir or --zar");
@@ -68,7 +75,7 @@ pub fn run(
     let folder = folder.canonicalize().unwrap_or(folder);
     let archive = match archive {
         Some(path) => {
-            let path = path.canonicalize().unwrap_or(path);
+            let path = std::path::absolute(&path).unwrap_or(path);
             if !path.is_file() {
                 bail!("the selected archive does not exist: {}", path.display());
             }
@@ -137,7 +144,11 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
                 if entry.is_dir {
                     continue;
                 }
-                let relative_path = entry.path.rsplit_once('/').map(|(_, name)| format!("{relative}/{name}")).unwrap_or_else(|| entry.path.clone());
+                let nested = entry
+                    .path
+                    .strip_prefix(&format!("{directory}/"))
+                    .unwrap_or_else(|| entry.path.rsplit_once('/').map(|(_, name)| name).unwrap_or(&entry.path));
+                let relative_path = format!("{relative}/{nested}");
                 let destination = inputs.join(&relative_path);
                 stream.extract(&entry.path, &destination)?;
             }
@@ -156,7 +167,9 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
         fs::remove_file(&output)?;
     }
     let mut command = Command::new(&relinker);
-    command.arg("--sce-module-path").arg(&inputs);
+    if !module_dirs.is_empty() {
+        command.arg("--sce-module-path").arg(&inputs);
+    }
     command.arg("--windows");
     if to_intel {
         command.arg("--to-intel");
@@ -184,7 +197,7 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
         bail!("relinker failed with exit code {:?}", result.status.code());
     }
     let bytes = fs::read(&output)?;
-    if bytes.len() < 2 || (bytes[..2] != *b"MZ" && bytes[..4] != *b"\x7fELF") {
+    if bytes.len() < 4 || (!bytes.starts_with(b"MZ") && !bytes.starts_with(b"\x7fELF")) {
         bail!("relinker did not produce a PE or ELF executable");
     }
     fs::copy(&output, root.join("app.exe"))?;
@@ -195,7 +208,11 @@ fn prepare_pkg(root: &Path, package: &Path, to_intel: bool, logger: &mut Logger)
     if generated.is_dir() {
         copy_tree(&generated, &app0)?;
     }
-    materialize_pkg_sce_sys(&stream, &app0.join("sce_sys"), logger)?;
+    let sce_sys = app0.join("sce_sys");
+    if sce_sys.is_dir() {
+        fs::remove_dir_all(&sce_sys)?;
+    }
+    materialize_pkg_sce_sys(&stream, &sce_sys, logger)?;
     Ok(LaunchProfile {
         root: root.to_path_buf(),
         pkg: Some(package.to_path_buf()),
@@ -216,18 +233,70 @@ fn find_pkg_executable(stream: &crate::pkg::PkgStream) -> Result<crate::pkg::Ent
             }
         }
     }
+    let skip = ["data", "download0", "savedata", "temp", "tmp", "user"];
+    let mut queue = vec![(String::new(), 0usize)];
+    let mut seen_dirs = std::collections::HashSet::new();
     let mut best: Option<(i32, crate::pkg::Entry)> = None;
-    for entry in stream.list("") {
-        if entry.is_dir {
+    let mut seen = 0usize;
+    while let Some((directory, depth)) = queue.pop() {
+        if !seen_dirs.insert(directory.clone()) {
             continue;
         }
-        let name = entry.path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-        let score = if name == "eboot.bin" { 100 } else if name == "eboot.elf" { 95 } else if name == "eboot" { 90 } else if name.contains("eboot") { 45 } else { 0 };
-        if score > best.as_ref().map(|(score, _)| *score).unwrap_or(0) {
-            best = Some((score, entry));
+        for entry in stream.list(&directory) {
+            seen += 1;
+            if seen > 50_000 {
+                break;
+            }
+            let name = entry.path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+            if entry.is_dir {
+                if depth < 4 && !skip.iter().any(|skip| name == *skip) {
+                    queue.push((entry.path.clone(), depth + 1));
+                }
+                continue;
+            }
+            let score = if name == "eboot.bin" {
+                100
+            } else if name == "eboot.elf" {
+                95
+            } else if name == "eboot" {
+                90
+            } else if name.contains("eboot") {
+                45
+            } else if name.ends_with(".elf") {
+                55
+            } else if name.ends_with(".bin") {
+                20
+            } else {
+                0
+            } - depth as i32 * 2;
+            if score <= 0 {
+                continue;
+            }
+            let magic = stream
+                .read(&entry, 0, 4)
+                .ok()
+                .and_then(|bytes| {
+                    if bytes.starts_with(b"\x7fELF") {
+                        Some(3)
+                    } else if bytes.len() >= 4 {
+                        match u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) {
+                            0x1d3d_154f | 0xeef5_1454 => Some(2),
+                            _ => Some(1),
+                        }
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let total = score + magic * 10;
+            if total > best.as_ref().map(|(score, _)| *score).unwrap_or(0) {
+                best = Some((total, entry));
+            }
         }
     }
-    best.map(|(_, entry)| entry).ok_or_else(|| anyhow::anyhow!("no eboot executable was found in {}", stream.title().0))
+    best.map(|(_, entry)| entry).ok_or_else(|| {
+        anyhow::anyhow!("no eboot executable was found in the package")
+    })
 }
 
 fn materialize_pkg_sce_sys(stream: &crate::pkg::PkgStream, target: &Path, logger: &mut Logger) -> Result<()> {
@@ -255,6 +324,61 @@ fn materialize_pkg_sce_sys(stream: &crate::pkg::PkgStream, target: &Path, logger
     Ok(())
 }
 
+fn validate_archive(
+    archive: &Path,
+    folder: &Path,
+    root: &Path,
+    needs_executable: bool,
+    logger: &mut Logger,
+) -> Result<()> {
+    let log_path = root.join("zar-diag.log");
+    match diag::run(
+        Some(archive.to_path_buf()),
+        Some(folder.to_path_buf()),
+        Some(log_path.clone()),
+        2000,
+    ) {
+        Ok(true) => {}
+        Ok(false) => {
+            bail!("the archive is not usable as app0.zar; see {}", log_path.display());
+        }
+        Err(error) => {
+            logger.log(format!("zar-diag failed: {error:#}"));
+            bail!("cannot inspect {}: {error:#}", archive.display());
+        }
+    }
+    let zar = ZArchive::open(archive)
+        .with_context(|| format!("cannot open {}", archive.display()))?;
+    let entries = zar.entries();
+    if entries.iter().any(|entry| {
+        entry
+            .path
+            .split('/')
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case("app0"))
+    }) {
+        bail!(
+            "the archive root contains app0/; the runtime expects the contents of app0/ at the root. See {}",
+            log_path.display()
+        );
+    }
+    if needs_executable
+        && !entries.iter().any(|entry| {
+            !entry.is_dir
+                && (entry.path.eq_ignore_ascii_case("eboot.bin")
+                    || entry.path.eq_ignore_ascii_case("eboot.elf")
+                    || entry.path.eq_ignore_ascii_case("app.elf"))
+        })
+    {
+        bail!(
+            "the archive has no eboot.bin/eboot.elf and no extracted executable was found. See {}",
+            log_path.display()
+        );
+    }
+    logger.log(format!("zar-diag={}", log_path.display()));
+    Ok(())
+}
+
 fn prepare_folder(
     root: &Path,
     folder: &Path,
@@ -270,23 +394,35 @@ fn prepare_folder(
     }
     fs::create_dir_all(&inputs)?;
 
-    let mut source_executable = diag::find_executable(folder);
+    let mut source_executable = if archive.is_some() {
+        diag::find_executable_shallow(folder)
+    } else {
+        diag::find_executable(folder)
+    };
+    let mut source_root = folder.to_path_buf();
+    if let Some(archive) = archive {
+        validate_archive(archive, folder, root, source_executable.is_none(), logger)?;
+    }
     let mut module_dirs: Vec<String> = Vec::new();
     if let Some(executable) = source_executable.clone() {
         logger.log(format!("folder executable={}", executable.display()));
-        let source_root = if executable.parent().and_then(|path| path.file_name()).is_some_and(|name| name.eq_ignore_ascii_case("app0")) {
+        source_root = if executable.parent().and_then(|path| path.file_name()).is_some_and(|name| name.eq_ignore_ascii_case("app0")) {
             executable.parent().unwrap().to_path_buf()
         } else if folder.join("app0").is_dir() {
             folder.join("app0")
         } else {
             executable.parent().unwrap_or(folder).to_path_buf()
         };
-        stage_folder_inputs(&executable, &source_root, folder, &inputs, &mut module_dirs, logger)?;
+        stage_folder_inputs(&executable, folder, &inputs, &mut module_dirs, logger)?;
         let _ = source_executable.take();
     } else if let Some(archive) = archive {
         logger.log(format!("extracting executable and modules from {}", archive.display()));
         let mut zar = ZArchive::open(archive)?;
-        zar.extract_file("eboot.bin", &inputs.join("eboot.bin"))?;
+        let executable_name = ["eboot.bin", "eboot.elf", "app.elf"]
+            .into_iter()
+            .find(|name| zar.has(name))
+            .ok_or_else(|| anyhow::anyhow!("the archive has no eboot.bin/eboot.elf/app.elf"))?;
+        zar.extract_file(executable_name, &inputs.join("eboot.bin"))?;
         for relative in MODULE_DIRS {
             if zar.has(relative) {
                 zar.extract_tree(relative, &inputs.join(relative), None)?;
@@ -320,7 +456,9 @@ fn prepare_folder(
         fs::remove_file(&output)?;
     }
     let mut command = Command::new(&relinker);
-    command.arg("--sce-module-path").arg(&inputs);
+    if !module_dirs.is_empty() {
+        command.arg("--sce-module-path").arg(&inputs);
+    }
     command.arg("--windows");
     if to_intel {
         command.arg("--to-intel");
@@ -350,13 +488,13 @@ fn prepare_folder(
         bail!("relinker failed with exit code {:?}", result.status.code());
     }
     let bytes = fs::read(&output)?;
-    if bytes.len() < 2 || (bytes[..2] != *b"MZ" && bytes[..4] != *b"\x7fELF") {
+    if bytes.len() < 4 || (!bytes.starts_with(b"MZ") && !bytes.starts_with(b"\x7fELF")) {
         bail!("relinker did not produce a PE or ELF executable");
     }
     fs::copy(&output, root.join("app.exe"))?;
     logger.log(format!("app.exe={}", root.join("app.exe").display()));
 
-    stage_app0(root, folder, archive, &work, logger)?;
+    stage_app0(root, &source_root, archive, &work, logger)?;
     Ok(LaunchProfile {
         root: root.to_path_buf(),
         pkg: None,
@@ -367,7 +505,6 @@ fn prepare_folder(
 
 fn stage_folder_inputs(
     executable: &Path,
-    source_root: &Path,
     folder: &Path,
     inputs: &Path,
     module_dirs: &mut Vec<String>,
@@ -387,7 +524,6 @@ fn stage_folder_inputs(
             logger.log(format!("module dir {relative} <- {}", base.join(relative).display()));
         }
     }
-    let _ = source_root;
     Ok(())
 }
 
@@ -413,8 +549,12 @@ fn unwrap_modules(inputs: &Path, module_dirs: &[String], logger: &mut Logger) ->
         let files = walk_files(&directory);
         for file in files {
             let mut prefix = [0u8; 4];
-            if File::open(&file)?.read_exact(&mut prefix).is_err() {
-                continue;
+            match File::open(&file).and_then(|mut handle| handle.read_exact(&mut prefix)) {
+                Ok(()) => {}
+                Err(error) => {
+                    logger.log(format!("cannot read module {}: {error}; leaving it unchanged", file.display()));
+                    continue;
+                }
             }
             let magic = u32::from_le_bytes(prefix);
             if magic == 0x1d3d_154f || magic == 0xeef5_1454 {
@@ -431,29 +571,41 @@ fn unwrap_modules(inputs: &Path, module_dirs: &[String], logger: &mut Logger) ->
     Ok(())
 }
 
-fn stage_app0(root: &Path, folder: &Path, archive: Option<&Path>, work: &Path, logger: &mut Logger) -> Result<()> {
+fn stage_app0(root: &Path, source_root: &Path, archive: Option<&Path>, work: &Path, logger: &mut Logger) -> Result<()> {
     let target = root.join("app0");
     fs::create_dir_all(&target)?;
-    let source_app0 = folder.join("app0");
-    if source_app0.is_dir() {
-        copy_tree_filtered(&source_app0, &target)?;
-        logger.log(format!("staged app0 resources={}", source_app0.display()));
-    } else if folder.join("sce_sys").is_dir() {
-        copy_tree(&folder.join("sce_sys"), &target.join("sce_sys"))?;
+    if archive.is_none() && source_root.is_dir() {
+        let source = source_root.canonicalize().unwrap_or_else(|_| source_root.to_path_buf());
+        let target_path = target.canonicalize().unwrap_or_else(|_| target.clone());
+        if source == target_path {
+            logger.log("app0 source is already the runtime app0; skipping resource copy");
+        } else if target_path.starts_with(&source) {
+            bail!(
+                "AnyKyty is installed inside the game folder ({}). Move AnyKyty to a separate folder, or use a .pkg/.zar input.",
+                source.display()
+            );
+        } else {
+            copy_tree_filtered(source_root, &target)?;
+            logger.log(format!("staged app0 resources={}", source_root.display()));
+        }
     }
+
     let generated = work.join("app0");
     if generated.is_dir() {
         copy_tree(&generated, &target)?;
     }
     if let Some(archive) = archive {
         // The archive is opened in place through ANYPS5_APP0_ZAR.  Only the
-        // small metadata the runtime reads from disk is extracted here.
-        if !target.join("sce_sys").is_dir() {
-            let mut zar = ZArchive::open(archive)?;
-            if zar.has("sce_sys") {
-                zar.extract_tree("sce_sys", &target.join("sce_sys"), Some(1024 * 1024))?;
-                logger.log("extracted small sce_sys metadata from app0.zar");
-            }
+        // small metadata the runtime reads from disk is extracted here, and
+        // it always replaces metadata from a previous title.
+        let sce_sys = target.join("sce_sys");
+        if sce_sys.is_dir() {
+            fs::remove_dir_all(&sce_sys)?;
+        }
+        let mut zar = ZArchive::open(archive)?;
+        if zar.has("sce_sys") {
+            zar.extract_tree("sce_sys", &sce_sys, Some(1024 * 1024))?;
+            logger.log("extracted small sce_sys metadata from app0.zar");
         }
     }
     Ok(())
@@ -477,13 +629,16 @@ pub fn launch(profile: &LaunchProfile) -> Result<i32> {
             command.env("ANYPS5_PKGSTREAM", pkgstream);
         }
         command.env_remove("ANYPS5_APP0_ZAR");
+        command.env("ANYPS5_APP0_ZAR_NONE", "1");
     } else {
         command.env_remove("ANYPS5_PKG");
         command.env_remove("ANYPS5_PKGSTREAM");
         if let Some(archive) = profile.archive.as_deref() {
             command.env("ANYPS5_APP0_ZAR", archive);
+            command.env_remove("ANYPS5_APP0_ZAR_NONE");
         } else {
             command.env_remove("ANYPS5_APP0_ZAR");
+            command.env("ANYPS5_APP0_ZAR_NONE", "1");
         }
     }
     command.env("ANYPS5_LOG_FILE", root.join("run.log"));
@@ -523,7 +678,12 @@ fn copy_tree_filtered(source: &Path, destination: &Path) -> Result<()> {
             let entry = entry?;
             let path = entry.path();
             let name = entry.file_name();
-            if name == "app0.zar" || name == "work" || name == "_PipelineCache" || name == "_FrameProfile" {
+            let name_text = name.to_string_lossy();
+            if name_text == "app0.zar"
+                || matches!(name_text.as_ref(), "app0" | "work" | "libs" | "python" | "tools" | "windows" | "launcher" | "docs" | "_PipelineCache" | "_FrameProfile" | "__pycache__")
+                || matches!(name_text.as_ref(), "AnyKyty.exe" | "AnyKytyCheck.exe" | "relinker.exe" | "README-WINDOWS.md" | "LICENSE" | "THIRD_PARTY_NOTICES.md" | "build-info.json" | "prepare.log" | "run.log" | "console.log" | "zar-diag.log")
+                || name_text.ends_with(".log") || name_text.ends_with(".cmd") || name_text.ends_with(".dll")
+            {
                 continue;
             }
             let target = to.join(&name);

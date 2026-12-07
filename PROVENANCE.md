@@ -9,7 +9,7 @@
 | Source commit | `0131a76014adbae567d84d4c92162fa04c993253` ("release: complete licence coverage for the vendored package reader") |
 | Public history base (after filtering) | `33b7b4284f71a5f64b42413c10e39438b1447c71` |
 | Public release commit (this tree) | the commit that introduces this file; see `git log -1` |
-| Public branch | `main` |
+| Public branch | `main` (v0.2.x Windows test tags live on `m2-capture-replay`) |
 | Licence | GPL-2.0 (`LICENSE`, unchanged) |
 
 Only `release/v0.1.0` was exported. Its ancestor `integrate/final` is included;

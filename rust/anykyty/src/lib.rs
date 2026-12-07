@@ -66,7 +66,11 @@ pub fn run() -> anyhow::Result<()> {
                 .map(|text| text.parse::<usize>())
                 .transpose()?
                 .unwrap_or(2000);
-            diag::run(archive, game_dir, output, limit)
+            let valid = diag::run(archive, game_dir, output, limit)?;
+            if !valid {
+                std::process::exit(1);
+            }
+            Ok(())
         }
         "extract" => {
             let archive = value(&args[1..], "--archive")?
@@ -120,7 +124,7 @@ pub fn run() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        other if !other.starts_with('-') => gui::run_path(PathBuf::from(other)),
+        other if !other.starts_with('-') => gui::run_path_dialog(PathBuf::from(other)),
         other => anyhow::bail!("unknown command {other:?}\n\n{}", usage()),
     }
 }

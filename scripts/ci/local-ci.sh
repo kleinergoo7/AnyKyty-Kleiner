@@ -7,7 +7,7 @@
 #   local-ci.sh --target T           # build one target
 #   local-ci.sh tests                # launcher + pkgstream + CPU tests
 #   local-ci.sh package              # package + validate artifacts
-#   local-ci.sh rust-windows         # cross-build the Rust AnyKyty.exe on Ubuntu
+#   local-ci.sh rust-windows         # cross-build the Rust AnyKyty executables on Ubuntu
 #   local-ci.sh package-windows      # assemble the no-Python Windows quickstart
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -15,7 +15,7 @@ MODE="${1:---help}"
 case "$MODE" in
   preflight)
     python3 -c 'import yaml; [yaml.safe_load(open(p)) for p in [".github/workflows/manual-linux.yml", ".github/workflows/manual-windows.yml", ".github/workflows/manual-linux-tests.yml", ".github/workflows/manual-windows-tests.yml"]]; print("workflows: YAML OK")'
-    bash -n scripts/ci/setup.sh && bash -n scripts/ci/configure.sh && bash -n scripts/ci/build.sh && bash -n scripts/ci/test.sh && bash -n scripts/ci/package.sh && bash -n scripts/ci/validate-artifacts.sh && echo "scripts: bash -n OK"
+    bash -n scripts/ci/setup.sh && bash -n scripts/ci/configure.sh && bash -n scripts/ci/build.sh && bash -n scripts/ci/test.sh && bash -n scripts/ci/package.sh && bash -n scripts/ci/validate-artifacts.sh && bash -n scripts/ci/build-rust-windows.sh && bash -n scripts/ci/package-windows.sh && echo "scripts: bash -n OK"
     python3 -m py_compile tools/package_release.py && echo "package_release.py: compile OK"
     ./scripts/ci/configure.sh --mode full --march x86-64-v3 --optimize true --testing OFF
     cmake --build build --target kyty_gpu-configure

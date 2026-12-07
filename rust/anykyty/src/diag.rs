@@ -8,8 +8,9 @@ pub fn run(
     game_dir: Option<PathBuf>,
     output: Option<PathBuf>,
     limit: usize,
-) -> Result<()> {
+) -> Result<bool> {
     let mut text = String::new();
+    let mut valid = true;
     text.push_str("AnyKyty zar-diag 2\n\n");
     if let Some(path) = archive.as_deref() {
         match ZArchive::open(path) {
@@ -32,6 +33,7 @@ pub fn run(
                         .is_some_and(|part| part.eq_ignore_ascii_case("app0"))
                 });
                 if app0_prefix {
+                    valid = false;
                     text.push_str("error: the archive root contains an app0/ directory\n");
                 }
                 let has_param = entries
@@ -57,6 +59,7 @@ pub fn run(
                 let _ = (files, dirs);
             }
             Err(error) => {
+                valid = false;
                 text.push_str(&format!("archive: {}\n", path.display()));
                 text.push_str("valid: no\n");
                 text.push_str(&format!("error: {error:#}\n"));
@@ -76,7 +79,7 @@ pub fn run(
     } else {
         print!("{text}");
     }
-    Ok(())
+    Ok(valid)
 }
 
 fn folder_report(folder: &Path) -> String {
@@ -131,6 +134,14 @@ fn folder_report(folder: &Path) -> String {
 }
 
 pub fn find_executable(folder: &Path) -> Option<PathBuf> {
+    find_executable_impl(folder, true)
+}
+
+pub fn find_executable_shallow(folder: &Path) -> Option<PathBuf> {
+    find_executable_impl(folder, false)
+}
+
+fn find_executable_impl(folder: &Path, deep: bool) -> Option<PathBuf> {
     for base in [folder.to_path_buf(), folder.join("app0")] {
         for name in ["eboot.bin", "eboot.elf", "app.elf"] {
             let candidate = base.join(name);
@@ -139,7 +150,8 @@ pub fn find_executable(folder: &Path) -> Option<PathBuf> {
             }
         }
     }
-    if let Ok(children) = fs::read_dir(folder) {
+    if deep {
+        if let Ok(children) = fs::read_dir(folder) {
         for child in children.filter_map(|entry| entry.ok()) {
             let path = child.path();
             if !path.is_dir() {
@@ -156,6 +168,7 @@ pub fn find_executable(folder: &Path) -> Option<PathBuf> {
                 }
             }
         }
+    }
     }
     None
 }

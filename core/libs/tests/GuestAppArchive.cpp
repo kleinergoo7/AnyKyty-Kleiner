@@ -222,22 +222,79 @@ void Damaged(const std::filesystem::path& root) {
     Require(thrown, "a damaged block did not fail the read");
 }
 
+void SetEnv(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
+void ClearEnv(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
+#endif
+}
+
 void Override(const std::filesystem::path& root) {
     const auto custom = root / "custom-name.zar";
     AppArchiveFixture::WriteArchive(custom, Contents(), {"Data/Unused"});
-#ifdef _WIN32
-    _putenv_s("ANYPS5_APP0_ZAR", custom.string().c_str());
-#else
-    setenv("ANYPS5_APP0_ZAR", custom.string().c_str(), 1);
-#endif
+    SetEnv("ANYPS5_APP0_ZAR", custom.string().c_str());
     Require(AppArchivePath_nid_no_patch() == custom, "ANYPS5_APP0_ZAR did not select the archive");
     AppArchiveNode node{};
     Require(Lookup("/app0/Readme.TXT", node) && !node.Directory && node.Size == 4, "the override archive could not be read");
-#ifdef _WIN32
-    _putenv_s("ANYPS5_APP0_ZAR", "");
-#else
-    unsetenv("ANYPS5_APP0_ZAR");
-#endif
+    ClearEnv("ANYPS5_APP0_ZAR");
+}
+
+void OverrideNone(const std::filesystem::path& root) {
+    AppArchiveFixture::WriteArchive(root / "app0.zar", Contents(), {"Data/Unused"});
+    SetEnv("ANYPS5_APP0_ZAR_NONE", "1");
+    Require(AppArchivePath_nid_no_patch().empty(), "ANYPS5_APP0_ZAR_NONE did not disable the archive");
+    AppArchiveNode node{};
+    Require(!Lookup("/app0/Readme.TXT", node), "a disabled archive was still readable");
+    ClearEnv("ANYPS5_APP0_ZAR_NONE");
+}
+
+void OverrideEmpty(const std::filesystem::path& root) {
+    AppArchiveFixture::WriteArchive(root / "app0.zar", Contents(), {"Data/Unused"});
+    SetEnv("ANYPS5_APP0_ZAR", "");
+    Require(AppArchivePath_nid_no_patch() == root / "app0.zar", "an empty override did not use app0.zar");
+    ClearEnv("ANYPS5_APP0_ZAR");
+}
+
+void OverrideMissing(const std::filesystem::path& root) {
+    const auto missing = root / "missing.zar";
+    SetEnv("ANYPS5_APP0_ZAR", missing.string().c_str());
+    bool thrown = false;
+    try { (void)AppArchivePath_nid_no_patch(); } catch (const std::runtime_error& error) { thrown = std::strstr(error.what(), "ANYPS5_APP0_ZAR") != nullptr; }
+    Require(thrown, "a missing ANYPS5_APP0_ZAR was not reported");
+    ClearEnv("ANYPS5_APP0_ZAR");
+}
+
+void OverrideBoth(const std::filesystem::path& root) {
+    const auto custom = root / "custom-name.zar";
+    AppArchiveFixture::WriteArchive(custom, Contents(), {"Data/Unused"});
+    SetEnv("ANYPS5_APP0_ZAR", custom.string().c_str());
+    SetEnv("ANYPS5_PKG", "dummy.pkg");
+    bool thrown = false;
+    try { (void)AppArchivePath_nid_no_patch(); } catch (const std::runtime_error& error) { thrown = std::strstr(error.what(), "both set") != nullptr; }
+    Require(thrown, "setting both ANYPS5_PKG and ANYPS5_APP0_ZAR was not reported");
+    ClearEnv("ANYPS5_APP0_ZAR");
+    ClearEnv("ANYPS5_PKG");
+}
+
+void OverrideOutside(const std::filesystem::path& root) {
+    const auto custom = root.parent_path() / (root.filename().string() + "-outside.zar");
+    AppArchiveFixture::WriteArchive(custom, Contents(), {"Data/Unused"});
+    SetEnv("ANYPS5_APP0_ZAR", custom.string().c_str());
+    Require(AppArchivePath_nid_no_patch() == custom, "an archive outside the app0 parent was not selected");
+    AppArchiveNode node{};
+    Require(Lookup("/app0/Readme.TXT", node) && node.Size == 4, "an archive outside the app0 parent could not be read");
+    ClearEnv("ANYPS5_APP0_ZAR");
+    std::error_code error;
+    std::filesystem::remove(custom, error);
 }
 
 void Invalid(const std::filesystem::path& root) {
@@ -252,16 +309,24 @@ void Invalid(const std::filesystem::path& root) {
 
 int main(int argc, char** argv) {
     if (argc != 2) {
-        std::cerr << "usage: guest_app_archive_tests present|absent|damaged|invalid|override\n";
+        std::cerr << "usage: guest_app_archive_tests present|absent|damaged|invalid|override|override-none|override-empty|override-missing|override-both|override-outside\n";
         return 2;
     }
     const std::string mode = argv[1];
     const auto root = AppArchiveFixture::EnterFreshRoot("anyps5-app-archive");
+    ClearEnv("ANYPS5_PKG");
+    ClearEnv("ANYPS5_APP0_ZAR");
+    ClearEnv("ANYPS5_APP0_ZAR_NONE");
     if (mode == "present") Present(root);
     else if (mode == "absent") Absent();
     else if (mode == "damaged") Damaged(root);
     else if (mode == "invalid") Invalid(root);
     else if (mode == "override") Override(root);
+    else if (mode == "override-none") OverrideNone(root);
+    else if (mode == "override-empty") OverrideEmpty(root);
+    else if (mode == "override-missing") OverrideMissing(root);
+    else if (mode == "override-both") OverrideBoth(root);
+    else if (mode == "override-outside") OverrideOutside(root);
     else return 2;
     std::error_code error;
     std::filesystem::current_path(std::filesystem::temp_directory_path(), error);

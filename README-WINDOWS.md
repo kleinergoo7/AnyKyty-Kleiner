@@ -29,9 +29,11 @@ No game data, keys or FPKG are included. You must own the game and provide the
 2. Double-click **AnyKyty.exe**.
 3. Choose the game's `.pkg`/`.zar`, an extracted game folder, or drag a folder
    onto the executable.
-4. Wait while only the executable and bundled modules are streamed or
-   extracted. The game data is never fully extracted.
+4. Wait while only the executable, bundled modules and small `sce_sys`
+   metadata are streamed or extracted. The game data is never fully extracted.
 5. AnyKyty starts `app.exe` directly; the log is `run.log` in the same folder.
+   A console window shows preparation progress and stays open while the game
+   runs; keep it open. Do not start a second AnyKyty instance at the same time.
 
 The default profile is conservative for both NVIDIA and AMD:
 
@@ -74,13 +76,18 @@ SELF/fSELF containers there; it never modifies the game folder. If the wrapper
 says `The input is a SELF container, not an ELF`, the build is older than this
 fix.
 
+Folder mode also copies the selected `app0/` tree into the AnyKyty folder so the
+runtime can read the extracted resources. For a large game that needs hundreds
+of GB of free disk. Use the `.pkg` or `.zar` input to avoid that copy.
+
 ### 3. `app0.zar`
 
 Select `app0.zar` in AnyKyty, or put it in the game folder and choose the
 folder. If `eboot.bin`/`sce_module` are not already on disk, AnyKyty extracts
 only those and the small `sce_sys` metadata; the large `.rpf`/`.ttpf` data stays
-in the archive. The archive is opened in place through `ANYPS5_APP0_ZAR`; its
-name does not matter and it is not copied.
+in the archive. The archive is opened in place through `ANYPS5_APP0_ZAR`; when selected
+explicitly its name does not matter and it is not copied. Folder auto-detection
+looks for `app0.zar`.
 
 The archive root must be the **contents** of `app0/`:
 
@@ -89,8 +96,9 @@ correct:  sce_sys/param.json, sce_module/..., ...
 wrong:    app0/sce_sys/param.json, ...
 ```
 
-AnyKyty writes `zar-diag.log` when it inspects an archive. To inspect without
-preparing a run, double-click **AnyKytyCheck.exe**.
+AnyKyty writes `zar-diag.log` when it inspects a `.zar`; `AnyKytyCheck.exe`
+writes it without preparing a run. To inspect an archive, double-click
+**AnyKytyCheck.exe**.
 
 ## Manual commands
 
@@ -111,8 +119,10 @@ AnyKyty launches `app.exe` directly. For a manual prepare and launch, add `--run
   and the system `.prx` files. Do not put original PS5 `.prx` files in `libs`.
 - **Error 193**: an original PS5 module was placed in `libs`; only the
   converted `.guest.prx` modules belong in `app0`.
-- **Smart App Control / antivirus**: these unsigned executables may be blocked.
-  Allow the extracted folder or turn Smart App Control off for testing.
+- **SmartScreen / antivirus**: the executables are unsigned. If Windows says
+  "Windows protected your PC", choose **More info -> Run anyway**. If the ZIP
+  was downloaded, right-click it -> **Properties** -> **Unblock** before
+  extracting. Do not disable Smart App Control unless you accept that risk.
 - **Long paths**: use `C:\AnyKyty`; Windows still has a 260-character limit on
   some paths.
 - **`[kyty-mirror] no mirror`**: the GPU/driver cannot provide the required
@@ -123,7 +133,7 @@ AnyKyty launches `app.exe` directly. For a manual prepare and launch, add `--run
 - **`relinker: The input is a SELF container, not an ELF`**: use the current
   `AnyKyty.exe`; it unwraps the executable and every SELF module before
   relinking.
-- **`app0.zar is not a readable ZArchive`**: run `AnyKytyCheck.exe` and send
+- **`not a readable ZArchive`**: run `AnyKytyCheck.exe` and send
   `zar-diag.log`. A ZIP/7z/FPKG renamed to `.zar` is not a ZArchive, and a
   `.zar` packed with an extra `app0/` prefix cannot be used as `app0.zar`.
 - **Logs**: `prepare.log` (launcher decisions), `zar-diag.log` (archive and
@@ -135,7 +145,7 @@ AnyKyty launches `app.exe` directly. For a manual prepare and launch, add `--run
 
 ```bash
 ./scripts/ci/build-rust-windows.sh
-./scripts/ci/package-windows.sh --native-dir <windows-build> --version v0.2.1
+./scripts/ci/package-windows.sh --native-dir "$WINDOWS_BUILD" --version v0.2.2
 ```
 
 The build machine needs Rust, the `x86_64-pc-windows-gnu` target and the
