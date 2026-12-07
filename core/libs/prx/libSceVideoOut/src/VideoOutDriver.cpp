@@ -949,6 +949,10 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                     const std::unique_ptr<char, decltype(&SDL_free)> extendedText(event.type == SDL_TEXTEDITING_EXT ? event.editExt.text : nullptr, SDL_free);
                     if (event.type == SDL_WINDOWEVENT && event.window.event == SDL_WINDOWEVENT_CLOSE) windowCloseSeen = true;
                     if (event.type == SDL_QUIT) return true;
+                    if (event.type == SDL_KEYDOWN && event.key.repeat == 0 && event.key.keysym.sym == SDLK_F2) {
+                        if ((event.key.keysym.mod & KMOD_SHIFT) != 0) AgcDriverTogglePerformanceOverlayDetails_nid_postfix();
+                        else AgcDriverTogglePerformanceOverlay_nid_postfix();
+                    }
                     const bool padOwnedMouse = padInput->MouseModeEnabled();
                     padInput->HandleEvent(event, window);
                     if (window.Handle() != nullptr) {

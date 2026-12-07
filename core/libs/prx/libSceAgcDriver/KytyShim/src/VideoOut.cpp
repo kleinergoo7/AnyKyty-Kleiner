@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/urgentWait.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/performanceOverlay.h"
+#include "graphics/presentation/performanceOverlayHost.h"
 #include "graphics/presentation/precompileNotice.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
@@ -622,28 +623,31 @@ void WindowShutdown() {
 }
 
 struct SystemOverlay::Impl {
+    GraphicContext& graphics;
     vk::Extent2D extent;
     AgcDriver::OverlayLayout layout;
     bool hdr = false;
+    bool perf = false;
 };
 
-SystemOverlay::SystemOverlay(GraphicContext&): m_impl(std::make_unique<Impl>()) {}
+SystemOverlay::SystemOverlay(GraphicContext& graphics): m_impl(std::make_unique<Impl>(Impl{graphics})) {}
 
 SystemOverlay::~SystemOverlay() = default;
 
-bool SystemOverlay::PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_t) {
+bool SystemOverlay::PrepareFrame(vk::Extent2D extent, vk::Format format, uint32_t image_count) {
     try {
         KytyShim::Present::noticeInFrame = false;
+        m_impl->extent = extent;
         m_impl->hdr = IsHdrSwapchainFormat(format);
+        m_impl->perf = Libs::Graphics::PerformanceOverlayPrepare(m_impl->graphics, extent, format, image_count);
         auto layout = AgcDriver::SystemOverlayLayout(VkExtent2D{extent.width, extent.height});
         if ((KytyShim::CompileNotice::Revision() & 1u) != 0) {
             if (!layout.has_value()) layout.emplace();
             KytyShim::Present::noticeInFrame = KytyShim::CompileNotice::LayOut(*layout, VkExtent2D{extent.width, extent.height}, !KytyShim::Present::gameImageShown);
         }
-        if (!layout.has_value() || layout->rects.empty()) return false;
-        m_impl->extent = extent;
-        m_impl->layout = std::move(*layout);
-        return true;
+        if (layout.has_value()) m_impl->layout = std::move(*layout);
+        else m_impl->layout = {};
+        return m_impl->perf || !m_impl->layout.rects.empty();
     } catch (...) {
         KytyShim::Present::Stop("system overlay", std::current_exception());
     }
@@ -707,13 +711,17 @@ void SystemOverlay::Record(vk::CommandBuffer command, vk::ImageView target) {
             run.push_back(vk::ClearRect{vk::Rect2D{{static_cast<int32_t>(left), static_cast<int32_t>(top)}, {static_cast<uint32_t>(right - left), static_cast<uint32_t>(bottom - top)}}, 0, 1});
         }
         flush();
+        if (m_impl->perf) Libs::Graphics::PerformanceOverlayRender(command);
         command.endRendering();
     } catch (...) {
         KytyShim::Present::Stop("system overlay", std::current_exception());
     }
 }
 
-void SystemOverlay::ReleaseVulkan() {}
+void SystemOverlay::ReleaseVulkan() {
+    Libs::Graphics::PerformanceOverlayRelease();
+    m_impl->perf = false;
+}
 
 SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
     const auto revision = KytyShim::CompileNotice::Revision();
@@ -721,10 +729,6 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 }
 
 void ShutdownSystemOverlayInput() {}
-
-bool PerformanceOverlayEnabled() noexcept {
-    return false;
-}
 
 }
 

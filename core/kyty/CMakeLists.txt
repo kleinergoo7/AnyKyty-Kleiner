@@ -301,6 +301,18 @@ set(KYTY_STB_IMAGE_SOURCE "${KYTY_GENERATED_DIR}/stb_image.c")
 file(CONFIGURE OUTPUT "${KYTY_STB_IMAGE_SOURCE}" CONTENT "#define STB_IMAGE_IMPLEMENTATION\n#include <stb_image.h>\n")
 list(APPEND KYTY_GPU_SOURCES "${KYTY_STB_IMAGE_SOURCE}")
 
+# ImGui and its Vulkan backend are part of kyty_gpu, so the performance overlay
+# and the system-overlay host share one ImGui context in the final archive.
+set(KYTY_IMGUI_DIR "${KYTY_THIRD_PARTY_DIR}/imgui")
+set(KYTY_IMGUI_SOURCES
+    "${KYTY_IMGUI_DIR}/imgui.cpp"
+    "${KYTY_IMGUI_DIR}/imgui_draw.cpp"
+    "${KYTY_IMGUI_DIR}/imgui_tables.cpp"
+    "${KYTY_IMGUI_DIR}/imgui_widgets.cpp"
+    "${KYTY_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp")
+list(APPEND KYTY_GPU_SOURCES ${KYTY_IMGUI_SOURCES})
+set_source_files_properties(${KYTY_IMGUI_SOURCES} PROPERTIES COMPILE_OPTIONS "-w")
+
 set(KYTY_SHIM_SOURCE_DIR "${ANYPS5_SOURCE_DIR}/core/libs/prx/libSceAgcDriver/KytyShim/src")
 set(KYTY_SHIM_MEMORY_SOURCES "${KYTY_SHIM_SOURCE_DIR}/MemoryBacking.cpp" "${KYTY_SHIM_SOURCE_DIR}/MemoryGpu.cpp")
 set_source_files_properties(${KYTY_SHIM_MEMORY_SOURCES} PROPERTIES INCLUDE_DIRECTORIES "${ANYPS5_SOURCE_DIR}/core/libs")
@@ -315,6 +327,8 @@ target_include_directories(kyty_gpu
         "${KYTY_SHIM_INCLUDE_DIR}"
         "${KYTY_GENERATED_DIR}"
         "${ANYPS5_SOURCE_DIR}/core/libs"
+        "${KYTY_IMGUI_DIR}"
+        "${KYTY_IMGUI_DIR}/backends"
 )
 target_include_directories(kyty_gpu SYSTEM
     PUBLIC
@@ -332,6 +346,7 @@ target_link_libraries(kyty_gpu
     PRIVATE zarchive libzstd_static SPIRV-Tools-opt SPIRV-Tools-static)
 target_compile_features(kyty_gpu PUBLIC cxx_std_20)
 target_compile_definitions(kyty_gpu PUBLIC ANYPS5_KYTY=1)
+target_compile_definitions(kyty_gpu PRIVATE IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
 if(KYTY_TRACKER_TRACE)
     target_compile_definitions(kyty_gpu PUBLIC ANYPS5_KYTY_TRACKER_TRACE=1)
 endif()
