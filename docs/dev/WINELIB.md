@@ -179,3 +179,29 @@ Option 3 is what is implemented now.
 
 All winelib adaptations are guarded by `__WINE__` and `ANYPS5_WINELIB`; the
 native MinGW Windows build still uses `_WIN32` and the wide Win32 path APIs.
+
+## Fixed-base guest loader findings
+
+The real prepared `app.elf` runs natively and creates the game window, but a
+loader that maps it as a module cannot replace the Linux kernel's main-image
+setup:
+
+- A native loader that maps the real guest at `0x400000`, applies its
+  relocations and loads the real system libraries starts the Kyty runtime and
+  creates the `Grand Theft Auto VI` window, then crashes in
+  `GuestHostView::DropHolesLocked` / `WindowContext::CreateVulkan` before the
+  first loading-screen present.
+- Rebasing the guest to another low address still reaches the same Vulkan
+  host-import failure.
+- Under Wine, `0x400000` is already occupied by the Wine loader, so a winelib
+  host cannot map the guest there at all:
+
+  ```text
+  fixed loader: cannot reserve app range 0x400000-0x10859000: File exists
+  ```
+
+The guest is a fixed-address `ET_EXEC` with hundreds of thousands of dynamic
+relocations. A correct winelib build therefore needs the guest executable
+itself emitted as a winelib main module (a `relinker --winelib` target), with
+main-image TLS and process parameters, rather than a host that maps the Linux
+`ET_EXEC` as a side module.
