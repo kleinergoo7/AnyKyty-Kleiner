@@ -4907,12 +4907,15 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, uint64_t invocati
 				const uint64_t hash =
 				    (source.address >> 4) ^ (source.size >> 4) ^ (reach_addr >> 4) ^ (uint64_t {flags} * 0x9e3779b97f4a7c15ull);
 				compute_set = static_cast<size_t>((hash ^ (hash >> 16)) & (ComputeBufferViewSets - 1));
+				auto* mirror = cache.GetGuestMirror();
+				const bool mirror_ready = mirror != nullptr && !mirror->HasSpoiled() && mirror->Starved() == 0;
 				for (auto& entry: m_compute_buffer_views[compute_set]) {
-					if (entry.address == source.address && entry.size == source.size &&
+					if (mirror_ready && entry.address == source.address && entry.size == source.size &&
 					    entry.reach_address == reach_addr && entry.reach_size == reach_size &&
 					    entry.flags == flags && entry.cpu_epoch == cpu_epoch &&
 					    (entry.gpu_epoch == gpu_epoch ||
 					     cache.GpuUnwrittenSince(entry.gpu_epoch, lookup_addr, lookup_size))) {
+						mirror->Use(lookup_addr, lookup_size);
 						entry.gpu_epoch = gpu_epoch;
 						compute_hit     = &entry;
 						break;

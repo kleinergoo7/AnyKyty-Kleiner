@@ -954,6 +954,10 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 	    state.program.wave_size == 64u) {
 		lanes = Binary(state, spv::OpBitwiseOr, u32, lanes, word(1, ballot));
 	}
+	if ((kind == CFG::BranchCondition::SccZero || kind == CFG::BranchCondition::SccNonZero) &&
+	    ctx.other_half == nullptr && QuadLanes(state)) {
+		lanes = QuadLiveValue(state, u32, lanes);
+	}
 	return Binary(state, zero ? spv::OpIEqual : spv::OpINotEqual, TypeBool(state), lanes,
 	              ConstantU32(state, 0));
 }
@@ -1062,6 +1066,7 @@ static uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& ins
 		state.builder.AddFunction(Reduce, u32, result, scope, spv::GroupOperationReduce, input);
 		return result;
 	};
+	const bool quads = ctx.other_half == nullptr && QuadLanes(state);
 	if (state.profile.guest_wave32 && ctx.other_half == nullptr) {
 		const auto host    = EmitHostSubgroupInvocationId(state);
 		const auto in_high = Binary(state, spv::OpINotEqual, TypeBool(state),
@@ -1071,9 +1076,11 @@ static uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& ins
 		const auto identity = ConstantU32(state, Identity);
 		const auto low  = reduce(Select(state, u32, in_high, identity, value));
 		const auto high = reduce(Select(state, u32, in_high, value, identity));
-		return Select(state, u32, in_high, high, low);
+		const auto result = Select(state, u32, in_high, high, low);
+		return quads ? QuadLiveValue(state, u32, result) : result;
 	}
-	return reduce(value);
+	const auto result = reduce(value);
+	return quads ? QuadLiveValue(state, u32, result) : result;
 }
 
 uint32_t EmitSubgroupUMinU32(ValueEmitContext& ctx, const IR::Inst& inst) {

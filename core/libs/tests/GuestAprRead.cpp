@@ -441,6 +441,38 @@ std::uint64_t LoadValue(std::uint64_t* address) {
     return std::atomic_ref<std::uint64_t>(*address).load(std::memory_order_acquire);
 }
 
+void TestCompactWriteAddress() {
+    const DirectBuffer storage;
+    auto* target = reinterpret_cast<std::uint64_t*>(storage.Data() + 0x100);
+    const auto address = reinterpret_cast<std::uint64_t>(target);
+    Require((address >> 40u) == 0u, "APR compact write-address test needs a target below 2^40");
+    for (const std::uint32_t value : {std::uint32_t{0}, std::uint32_t{4}, std::uint32_t{15}}) {
+        std::atomic_ref<std::uint64_t>(*target).store(0xCCCCCCCCCCCCCCCCull, std::memory_order_release);
+        const std::array<std::uint32_t, 3> record{
+            0x205u | (value << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u),
+            static_cast<std::uint32_t>(address), 0u};
+        alignas(8) std::array<std::uint8_t, sizeof(record)> memory{};
+        std::memcpy(memory.data(), record.data(), sizeof(record));
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 1, sizeof(memory), memory.data()};
+        Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR rejected a compact write-address command buffer");
+        Require(LoadValue(target) == value, "APR compact write-address wrote the wrong value or none at all");
+    }
+    {
+        alignas(8) std::uint64_t tail = 0;
+        const std::array<std::uint32_t, 3> record{
+            0x205u | (std::uint32_t{7} << 12u) | (static_cast<std::uint32_t>((address >> 32u) & 0xffu) << 16u),
+            static_cast<std::uint32_t>(address), 0u};
+        std::vector<std::uint8_t> commands;
+        Append(commands, record);
+        Append(commands, WriteValue(&tail, 9));
+        const Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, static_cast<std::uint32_t>(commands.size()), 2,
+                                              static_cast<std::uint32_t>(commands.size()), commands.data()};
+        Require(sceKernelAprSubmitCommandBuffer(&buffer, 0) == 0, "APR rejected a buffer with a compact record followed by a command");
+        Require(LoadValue(target) == 7 && LoadValue(&tail) == 9,
+                "APR did not advance past the compact record or lost the following command");
+    }
+}
+
 void TestCompletionStore() {
     alignas(std::atomic_ref<std::uint64_t>::required_alignment) std::uint64_t done = 0;
     std::atomic_ref<std::uint64_t> completion(done);
@@ -598,7 +630,7 @@ void TestSmallStack(const Fixture& fixture) {
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected host, direct, eof, errors, streams, resolve, fault or stack");
+        Require(argc == 2, "expected host, direct, eof, errors, streams, resolve, compact, fault or stack");
         const Fixture fixture;
         const std::string mode = argv[1];
         if (mode == "host") {
@@ -621,6 +653,8 @@ int main(int argc, char** argv) {
             TestPriorities();
         } else if (mode == "order") {
             TestSubmitOrder();
+        } else if (mode == "compact") {
+            TestCompactWriteAddress();
         } else if (mode == "completion_store") {
             TestCompletionStore();
 #ifdef _WIN32
