@@ -91,9 +91,21 @@ Linux libraries such as `libstdc++.so.6`, `libm.so.6`, `libc.so.6` and
 
 ## Loading-screen target
 
-`winelib-loading/` builds the real Kyty compile-notice layout as a winelib
-ELF executable and draws it through a native X11 window. It is the visible
-loading-screen milestone before the guest runtime is linked in.
+`winelib-loading/` builds the real Kyty compile-notice layout as a pair of
+winelib modules:
+
+- `anykyty_loading.dll.so` — an ELF DLL containing the layout renderer, with
+  Wine DLL metadata and a native X11 window.
+- `loading_screen.exe.so` — an ELF executable that imports
+  `anykyty_loading.dll` through Wine's loader.
+- `loading_screen.exe` — the generated winelib launcher.
+- `anykyty_loading.dll` — the build-time symlink that lets Wine resolve the
+  DLL's module name.
+
+The host uses the Win32 API for `GetModuleFileNameA` and `GetTickCount64`; the
+renderer calls `KytyShim::CompileNotice::LayOut` and draws the same
+"Compiling shaders" panel the runtime shows before the first game frame. The
+window title is `AnyKyty - Compiling shaders (winelib)`.
 
 ```bash
 WINEPREFIX=/path/to/prefix ./scripts/ci/winelib-loading.sh
@@ -105,28 +117,29 @@ or:
 ./scripts/ci/local-ci.sh winelib-loading
 ```
 
-The target compiles `CompileNotice.cpp` from the Kyty shim, calls
-`KytyShim::CompileNotice::LayOut`, and renders the same "Compiling shaders"
-panel the runtime shows before the first game frame. The window title is
-`AnyKyty - Compiling shaders (winelib)`.
-
 Expected output includes:
 
 ```text
+anykyty_loading.dll.so: ELF 64-bit LSB shared object, x86-64 ...
+  Type: DYN (Shared object file)
+  NEEDED libX11.so.6
 loading_screen.exe.so: ELF 64-bit LSB shared object, x86-64 ...
   Type: DYN (Shared object file)
 window: AnyKyty - Compiling shaders (winelib)
 screenshot: build-winelib-loading/loading-screen.png
-winelib loading screen: __WINE__ build
+winelib loading host: __WINE__ build
+winelib loading renderer: anykyty_loading.dll
+winelib loading host: title=AnyKyty - Compiling shaders (winelib)
 ```
 
 `ANYKYTY_LOADING_SECONDS` controls how long the window stays open (default 8),
 and `WINELIB_SCREENSHOT` sets the screenshot path when `xdotool` and `maim`
 are installed.
 
-This is not yet the full guest runtime. It proves the winelib window and the
-real loading-screen layout on an Intel or AMD Linux host; the guest executable
-and system libraries still need the full-runtime work below.
+This is not yet the full guest runtime. It proves the winelib DLL/executable
+boundary, the Win32 API path, and the real loading-screen layout on an Intel or
+AMD Linux host; the guest executable and system libraries still need the
+full-runtime work below.
 
 ## The `_WIN32` / `std::filesystem` issue
 

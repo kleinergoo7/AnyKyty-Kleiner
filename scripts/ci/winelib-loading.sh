@@ -25,6 +25,16 @@ cmake -S "$ROOT_DIR/winelib-loading" -B "$BUILD_DIR" -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo
 cmake --build "$BUILD_DIR" --parallel "$JOBS"
 
+echo "== $BUILD_DIR/anykyty_loading.dll.so"
+file "$BUILD_DIR/anykyty_loading.dll.so"
+if file "$BUILD_DIR/anykyty_loading.dll.so" | grep -q 'PE32'; then
+  echo "error: the loading renderer was built as a Windows PE file" >&2
+  exit 1
+fi
+readelf -h "$BUILD_DIR/anykyty_loading.dll.so" | sed -n -e 's/^  Class:.*/&/p' \
+  -e 's/^  Type:.*/&/p' -e 's/^  Machine:.*/&/p'
+readelf -d "$BUILD_DIR/anykyty_loading.dll.so" | grep -E 'NEEDED|Operating System specific'
+
 echo "== $BUILD_DIR/loading_screen.exe.so"
 file "$BUILD_DIR/loading_screen.exe.so"
 if file "$BUILD_DIR/loading_screen.exe.so" | grep -q 'PE32'; then
