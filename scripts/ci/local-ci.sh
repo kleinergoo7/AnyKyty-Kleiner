@@ -7,6 +7,8 @@
 #   local-ci.sh --target T           # build one target
 #   local-ci.sh tests                # launcher + pkgstream + CPU tests
 #   local-ci.sh package              # package + validate artifacts
+#   local-ci.sh rust-windows         # cross-build the Rust AnyKyty.exe on Ubuntu
+#   local-ci.sh package-windows      # assemble the no-Python Windows quickstart
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 MODE="${1:---help}"
@@ -43,6 +45,12 @@ case "$MODE" in
   package)
     ./scripts/ci/package.sh
     ./scripts/ci/validate-artifacts.sh
+    ;;
+  rust-windows)
+    ./scripts/ci/build-rust-windows.sh
+    ;;
+  package-windows)
+    ./scripts/ci/package-windows.sh
     ;;
   *)
     echo "usage: local-ci.sh {preflight|build|incremental|--target T|tests|package}" >&2

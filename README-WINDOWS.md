@@ -1,10 +1,12 @@
 # AnyKyty Windows test build — GTA VI
 
 This is a **test build**. It was built from `m2-capture-replay` on Ubuntu with
-the llvm-mingw cross toolchain. The Windows runtime loads, opens the FPKG and
-starts. Under Wine it now initializes Vulkan, creates the game window and runs
-the present loop; the guest then hits an unhandled `0xc0000005` after the
-window appears. Test it on real Windows before relying on it.
+the llvm-mingw cross toolchain. The launcher is a single self-contained Rust
+executable; it needs no Python, .NET or PowerShell installation. The Windows
+runtime loads, opens the FPKG and starts. Under Wine it now initializes Vulkan,
+creates the game window and runs the present loop; the guest then hits an
+unhandled `0xc0000005` after the window appears. Test it on real Windows before
+relying on it.
 
 No game data, keys or FPKG are included. You must own the game and provide the
 `.pkg` (or an extracted copy).
@@ -24,12 +26,13 @@ No game data, keys or FPKG are included. You must own the game and provide the
 ## One-click GTA VI
 
 1. Copy the whole folder to `C:\AnyKyty`.
-2. Double-click **Play GTA6.cmd**.
-3. Choose the game's `.pkg`, an extracted game folder, or an `app0.zar`.
-4. Wait while only the executable and bundled modules are streamed out of the
-   package. The package itself is never modified or fully extracted.
-5. The script writes `run-gta6.cmd` and starts `app.exe`; the log is
-   `run.log` in the same folder.
+2. Double-click **AnyKyty.exe** (or **Play GTA6.cmd**).
+3. Choose the game's `.pkg`/`.zar`, an extracted game folder, or drag a folder
+   onto the executable.
+4. Wait while only the executable and bundled modules are streamed or
+   extracted. The game data is never fully extracted.
+5. AnyKyty writes `run-gta6.cmd` and starts `app.exe`; the log is `run.log` in
+   the same folder.
 
 The default profile is conservative for both NVIDIA and AMD:
 
@@ -50,17 +53,17 @@ KYTY_SHADER_VALIDATION=1
 
 ### 1. FPKG `.pkg` (recommended)
 
-`Play GTA6.cmd` asks for the `.pkg`, opens it read-only through
+AnyKyty asks for the `.pkg`, opens it read-only through
 `libs\libpkgstream.dll`, streams only `eboot.bin` and the bundled modules,
 runs `relinker.exe --windows`, and stages the small `app0/` metadata. The rest
 of the game continues to be streamed from the original `.pkg`.
 
 ### 2. Extracted game folder
 
-Drag a folder onto `Play GTA6.cmd`, or run:
+Drag a folder onto `AnyKyty.exe` or `Play GTA6.cmd`, or run:
 
 ```bat
-Play GTA6.cmd "C:\Games\GTA6"
+AnyKyty.exe "C:\Games\GTA6"
 ```
 
 The folder should contain the extracted `eboot.bin`/`eboot.elf` and
@@ -72,12 +75,12 @@ SELF/fSELF containers there; it never modifies the game folder. If the wrapper
 says `The input is a SELF container, not an ELF`, the build is older than this
 fix.
 
-### 3. Extracted folder with `app0.zar`
+### 3. `app0.zar`
 
-Put `app0.zar` beside the extracted `app0/` and use the folder mode. The
-runtime reads `app0.zar` through ZArchive; the executable, `sce_module/` and
-`sce_sys/` stay in `app0/`. A `.zar` alone is not runnable — it needs the
-extracted executable and modules.
+Select `app0.zar` in AnyKyty, or put it in the game folder and choose the
+folder. If `eboot.bin`/`sce_module` are not already on disk, AnyKyty extracts
+only those and the small `sce_sys` metadata; the large `.rpf`/`.ttpf` data stays
+in the archive.
 
 The archive root must be the **contents** of `app0/`:
 
@@ -86,17 +89,17 @@ correct:  sce_sys/param.json, sce_module/..., ...
 wrong:    app0/sce_sys/param.json, ...
 ```
 
-Selecting any `.zar` makes the launcher inspect it first and write
-`zar-diag.log`. If the archive is not a valid `app0.zar`, the launcher says why
-and uses the extracted `app0/` instead when possible. To inspect an archive
-without preparing a run, double-click **Check ZAR.cmd**.
+AnyKyty writes `zar-diag.log` when it inspects an archive. To inspect without
+preparing a run, double-click **Check ZAR.cmd**.
 
 ## Manual commands
 
 ```bat
-python\python.exe windows\prepare_gta6.py --pkg "D:\Games\GTA6.pkg"
-python\python.exe windows\prepare_gta6.py --game-dir "C:\Games\GTA6"
-python\python.exe windows\prepare_gta6.py --scan-only --pkg "D:\Games\GTA6.pkg"
+AnyKyty.exe prepare --pkg "D:\Games\GTA6.pkg"
+AnyKyty.exe prepare --game-dir "C:\Games\GTA6"
+AnyKyty.exe prepare --zar "D:\Games\GTA6\app0.zar" --game-dir "D:\Games\GTA6"
+AnyKyty.exe diag --zar "D:\Games\GTA6\app0.zar" --game-dir "D:\Games\GTA6" --output "D:\Games\GTA6\zar-diag.log"
+AnyKyty.exe unwrap "eboot.bin" "eboot.elf" --verbose
 ```
 
 Then run `run-gta6.cmd`.
@@ -117,10 +120,9 @@ Then run `run-gta6.cmd`.
 - **Out of memory / commit**: enlarge the page file and close other
   applications. The title may map up to 13.5 GiB of direct memory.
 - **No window from SSH**: start it in the signed-in desktop session.
-- **`relinker: The input is a SELF container, not an ELF`**: the launcher
-  must unwrap `eboot.bin` before relinking. Use the current `prepare_gta6.py`
-  and `launcher\anykyty_launcher\relinker.py`; the updated build stages and
-  unwraps the executable and every SELF module automatically.
+- **`relinker: The input is a SELF container, not an ELF`**: use the current
+  `AnyKyty.exe`; it unwraps the executable and every SELF module before
+  relinking.
 - **`app0.zar is not a readable ZArchive`**: run `Check ZAR.cmd` and send
   `zar-diag.log`. A ZIP/7z/FPKG renamed to `.zar` is not a ZArchive, and a
   `.zar` packed with an extra `app0/` prefix cannot be used as `app0.zar`.
@@ -128,6 +130,17 @@ Then run `run-gta6.cmd`.
   folder layout), `run.log` (the emulator's own log) and `console.log`
   (stdout/stderr). The first lines of `run.log` name the GPU and the mirror
   mode. Report them, the GPU, the driver and how far it reached.
+
+## Building the Windows quickstart on Ubuntu
+
+```bash
+./scripts/ci/build-rust-windows.sh
+./scripts/ci/package-windows.sh --native-dir <windows-build> --version v0.2.0
+```
+
+The build machine needs Rust, the `x86_64-pc-windows-gnu` target and the
+MinGW-w64 compiler. The end user needs none of these; `AnyKyty.exe` is statically
+linked and the release contains no Python or PowerShell.
 
 ## Known limits of this test build
 

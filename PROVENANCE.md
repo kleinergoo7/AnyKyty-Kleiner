@@ -59,6 +59,21 @@ staging tree. They are source-only: no `__pycache__`, `*.pyc`, test logs,
 internal result reports or prebuilt binaries are committed. The launcher's
 64-test CPU-only suite was run during finalization.
 
+## Rust Windows quickstart
+
+`rust/anykyty/` replaces the shipped Python/PowerShell quickstart with the
+self-contained `AnyKyty.exe`. It uses these crates, pinned by
+`rust/anykyty/Cargo.lock`:
+
+- `anyhow` (MIT OR Apache-2.0)
+- `libloading` (ISC)
+- `zstd` and `zstd-sys` (MIT; zstd itself is BSD-3-Clause)
+- `rfd` (MIT) and its `windows-sys` dependency (MIT OR Apache-2.0)
+
+The generated `AnyKyty.exe` is statically linked and does not ship these as
+separate DLLs. The developer/test Python under `tools/` and `launcher/tests/`
+is not part of the Windows quickstart.
+
 ## Excluded paths and extensions
 
 Directories:
