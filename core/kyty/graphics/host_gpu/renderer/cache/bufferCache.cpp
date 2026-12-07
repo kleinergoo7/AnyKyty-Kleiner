@@ -2438,6 +2438,10 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	// range for this tick again.
 	m_guest_mirror->ReleasePendingPins(m_scheduler.SubmittedTick());
 	if (m_guest_mirror->HasSpoiled() || m_guest_mirror->Starved() != 0) RelieveGuestMirror();
+	if (!m_guest_mirror->Owned(vaddr, size) && !AdmitMirrorGrowth(vaddr, size)) {
+		if (newly_requested != nullptr) *newly_requested = 0;
+		return;
+	}
 	const GuestMirror::Reclaimer reclaim = [this](std::span<const uint64_t> windows) {
 		return ReclaimMirrorWindows(windows);
 	};
@@ -2467,7 +2471,6 @@ void BufferCache::RequestRange(uint64_t vaddr, uint64_t size, uint64_t* newly_re
 	if (m_guest_mirror->Owned(vaddr, size)) {
 		return;
 	}
-	AdmitMirrorGrowth(vaddr, size);
 	m_fresh.clear();
 	m_guest_mirror->NoteRange(vaddr, size, &m_fresh, pin_tick);
 	if (!m_fresh.empty() && !m_mirror_pacer.Pressured() && vaddr < m_fresh.front().first && vaddr + size <= m_fresh.back().second) {
@@ -2997,6 +3000,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainReach(uint64_t vaddr, uint64_t s
 	        reach.End() > vaddr + size);
 	if (size > (32ull << 30)) {
 		std::fprintf(stderr, "[kyty-mirror] huge ObtainReach binding=%#lx+%#lx reach=%#lx+%#lx\n", vaddr, size, reach.address, reach.size);
+	}
+	if (!m_guest_mirror->Owned(vaddr, size) && !AdmitMirrorGrowth(vaddr, size)) {
+		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
 	}
 	if (!m_guest_mirror->MapWindows(vaddr, size)) {
 		return ObtainRange(vaddr, size, is_written, is_texel_buffer, ObtainFrom::Any, HeapWriteSource::Shader);
@@ -4739,32 +4745,48 @@ uint64_t BufferCache::GiveBackBlocks(uint64_t bytes, uint32_t cutoff, const char
 	return given;
 }
 
-void BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
-	if (!m_graphics.CanReportMemoryUsage()) return;
+bool BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
+	if (!m_graphics.CanReportMemoryUsage()) return true;
 	const bool cumulative = m_admit_fresh_bytes >= GuestMirror::ChunkBytes;
-	if (size < GuestMirror::ChunkBytes && !cumulative) return;
+	if (size < GuestMirror::ChunkBytes && !cumulative) return true;
 	const auto growth = m_guest_mirror->UnrequestedBytes(vaddr, size);
-	if (growth < GuestMirror::ChunkBytes && !cumulative) return;
+	if (growth < GuestMirror::ChunkBytes && !cumulative) return true;
 	m_admit_fresh_bytes = 0;
 	const auto local    = m_graphics.GetLocalMemoryUsage();
 	const auto ceiling  = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
-	if (ceiling == 0) return;
+	if (ceiling == 0) return true;
+	// RADV needs device memory for command submissions and driver state beyond what the mirror binds. Refuse mirror
+	// growth that would cross the hard budget minus this reserve; the caller falls back to the device-fault/readback
+	// path instead of letting vkQueueSubmit run the device out of memory.
+	constexpr uint64_t SubmissionReserve = 1024ull << 20;
+	const auto hard = local.budget > SubmissionReserve ? local.budget - SubmissionReserve : local.budget / 2;
 	const auto wanted = local.usage + growth + MirrorEviction::Margin;
-	if (wanted <= ceiling) return;
+	if (wanted <= ceiling) return true;
 	const auto  over   = wanted - ceiling;
 	const char* reason = growth < GuestMirror::ChunkBytes ? "cumulative mirror growth" : "a large request";
 	const auto  cold   = GiveBackColdBlocks(over, reason);
 	const auto  given  = cold + (cold < over ? GiveBackBlocks(over - cold, m_mirror_pacer.Recent(),
 	                                                          "clean blocks unused since the frame before", reason)
 	                                         : 0);
+	const auto after = wanted - std::min(wanted, given);
 	::Log::WriteToConsoleAndLog(fmt::format(
 	    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} MiB, over the {:.1f} MiB target "
-	    "({:.1f} MiB budget): {:.1f} MiB of cold blocks and {:.1f} MiB of blocks unused since the frame before given back "
-	    "first, {:.1f} MiB still over\n",
+	    "({:.1f} MiB budget, {:.1f} MiB hard reserve): {:.1f} MiB of cold blocks and {:.1f} MiB of blocks unused since the frame "
+	    "before given back first, {:.1f} MiB still over\n",
 	    static_cast<double>(growth) / static_cast<double>(MiB), vaddr, static_cast<double>(wanted) / static_cast<double>(MiB),
 	    static_cast<double>(ceiling) / static_cast<double>(MiB), static_cast<double>(local.budget) / static_cast<double>(MiB),
+	    static_cast<double>(SubmissionReserve) / static_cast<double>(MiB),
 	    static_cast<double>(cold) / static_cast<double>(MiB), static_cast<double>(given - cold) / static_cast<double>(MiB),
 	    static_cast<double>(over - std::min(over, given)) / static_cast<double>(MiB)));
+	if (after > hard) {
+		::Log::WriteToConsoleAndLog(fmt::format(
+		    "[kyty-mirror] refusing mirror growth at 0x{:x}: {:.1f} MiB would exceed the {:.1f} MiB hard budget "
+		    "(device budget {:.1f} MiB less the {:.1f} MiB submission reserve)\n",
+		    vaddr, static_cast<double>(after) / static_cast<double>(MiB), static_cast<double>(hard) / static_cast<double>(MiB),
+		    static_cast<double>(local.budget) / static_cast<double>(MiB), static_cast<double>(SubmissionReserve) / static_cast<double>(MiB)));
+		return false;
+	}
+	return true;
 }
 
 void BufferCache::EvictOldBlocks() {
