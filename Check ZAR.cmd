@@ -1,9 +1,9 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 cd /d "%~dp0"
 set "INPUT=%~1"
 set "GAMEDIR=%~2"
-set "ZARDIR=%~dp1"
+set "ZARDIR="
 if not defined INPUT (
   for /f "usebackq delims=" %%I in (`powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Windows.Forms; $d=New-Object System.Windows.Forms.OpenFileDialog; $d.Filter='ZArchive (*.zar)|*.zar|All files (*.*)|*.*'; if($d.ShowDialog() -eq 'OK'){$d.FileName}"`) do set "INPUT=%%I"
 )
@@ -14,6 +14,7 @@ if not defined INPUT (
 )
 for %%A in ("%INPUT%") do set "ZARDIR=%%~dpA"
 if not defined GAMEDIR set "GAMEDIR=%ZARDIR%"
+if "%GAMEDIR:~-1%"=="\" set "GAMEDIR=%GAMEDIR:~0,-1%"
 if not exist "%~dp0python\python.exe" (
   echo python\python.exe was not found next to this script.
   pause

@@ -146,11 +146,31 @@ def inspect_zar(zar: Path, folder: Path) -> zar_diag.ArchiveInfo | None:
 
 def prepare_folder(folder: Path, zar: Path | None, to_intel: bool) -> int:
     WORK.mkdir(parents=True, exist_ok=True)
+    folder = Path(folder).expanduser()
+    if folder.is_file():
+        folder = folder.parent
+    if not folder.is_dir():
+        raise PrepareError(f"The game folder does not exist or is not a directory: {folder}")
     folder = folder.resolve()
-    if zar is not None and not zar.is_file():
-        raise PrepareError(f"The selected archive does not exist: {zar}")
+    if zar is not None:
+        zar = Path(zar).expanduser()
+        if zar.is_dir():
+            raise PrepareError(f"The selected archive is a directory: {zar}")
+        if not zar.is_file():
+            raise PrepareError(f"The selected archive does not exist: {zar}")
+        zar = zar.resolve()
     inputs = WORK / "inputs"
-    staged = stage_inputs_folder(folder, str(UNWRAP), inputs, log=log)
+    try:
+        staged = stage_inputs_folder(folder, str(UNWRAP), inputs, log=log)
+    except PrepareError as error:
+        source_zar = zar if zar is not None else folder / "app0.zar"
+        if source_zar.is_file():
+            raise PrepareError(
+                f"{error} The folder contains {source_zar.name}, but this build needs "
+                "eboot.bin and sce_module on disk before it can relink. Extract those from "
+                "the archive, or use the updated build that extracts them automatically."
+            ) from error
+        raise
     log(f"staged executable={staged.executable} modules={len(staged.modules)}")
     extra = ["--windows"]
     for relative in staged.module_dirs:
@@ -277,9 +297,15 @@ def main() -> int:
     args = parser.parse_args()
     if args.pkg is None and args.game_dir is None and args.zar is None:
         parser.error("choose --pkg, --game-dir or --zar")
-    if args.pkg is None and args.game_dir is None:
-        parser.error("--zar needs the extracted --game-dir with eboot.bin/sce_module; "
-                     "app0.zar is read beside app0/")
+    if args.pkg is None:
+        folder = args.game_dir
+        if folder is None and args.zar is not None:
+            folder = args.zar.parent
+        if folder is None:
+            parser.error("--zar needs a game folder or a path to the archive")
+        if folder.is_file():
+            folder = folder.parent
+        args.game_dir = folder
     try:
         _LOG_FILE = PREPARE_LOG.open("w", encoding="utf-8", errors="replace")
     except OSError:
