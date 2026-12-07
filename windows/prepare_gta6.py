@@ -259,7 +259,7 @@ def write_launch(pkg: Path | None) -> None:
             "set \"KYTY_SHADER_CACHE=0\"",
             "set \"KYTY_SHADER_VALIDATION=1\"",
             "set \"KYTY_PRINTF_DIRECTION=Console\"",
-            "app.exe > run.log 2>&1",
+            "app.exe > console.log 2>&1",
         ]
     )
     (ROOT / "run-gta6.cmd").write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")

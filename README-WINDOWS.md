@@ -125,9 +125,9 @@ Then run `run-gta6.cmd`.
   `zar-diag.log`. A ZIP/7z/FPKG renamed to `.zar` is not a ZArchive, and a
   `.zar` packed with an extra `app0/` prefix cannot be used as `app0.zar`.
 - **Logs**: `prepare.log` (launcher decisions), `zar-diag.log` (archive and
-  folder layout) and `run.log` (the emulator). The first lines of `run.log`
-  name the GPU and the mirror mode. Report all three, the GPU, the driver and
-  how far it reached.
+  folder layout), `run.log` (the emulator's own log) and `console.log`
+  (stdout/stderr). The first lines of `run.log` name the GPU and the mirror
+  mode. Report them, the GPU, the driver and how far it reached.
 
 ## Known limits of this test build
 
