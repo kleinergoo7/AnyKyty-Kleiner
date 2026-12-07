@@ -896,6 +896,7 @@ private:
 	std::vector<std::jthread>                                m_workers;
 
 	ShaderStoreWriter m_store;
+	std::filesystem::path m_store_marker_path;
 	std::jthread      m_driver_cache_timer;
 
 	bool ResolveGraphicsPrograms(const HW::Context& context, const HW::UserConfig& user_config,
