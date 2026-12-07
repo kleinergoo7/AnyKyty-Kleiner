@@ -15,6 +15,10 @@ project(AnyKytyPkgStream CXX)
 option(ANYPS5_WINELIB "Build the Windows sources as a native winelib ELF binary" OFF)
 option(PKGSTREAM_STATIC_TEST "Compile the CPU test and the reader into one winelib executable" OFF)
 
+if(ANYPS5_WINELIB AND NOT PKGSTREAM_STATIC_TEST)
+    message(FATAL_ERROR "The winelib build currently requires PKGSTREAM_STATIC_TEST=ON: loading a winelib shared DLL from the test executable is not reliable in this environment.")
+endif()
+
 if(ANYPS5_WINELIB)
     # winegcc defines _WIN32.  Keep it for the Windows API headers, but do not
     # let libstdc++ select its Windows wchar_t std::filesystem::path ABI: the
