@@ -4755,11 +4755,6 @@ bool BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	const auto local    = m_graphics.GetLocalMemoryUsage();
 	const auto ceiling  = local.target != 0 ? std::min(local.target, local.budget) : local.budget;
 	if (ceiling == 0) return true;
-	// RADV needs device memory for command submissions and driver state beyond what the mirror binds. Refuse mirror
-	// growth that would cross the hard budget minus this reserve; the caller falls back to the device-fault/readback
-	// path instead of letting vkQueueSubmit run the device out of memory.
-	constexpr uint64_t SubmissionReserve = 1024ull << 20;
-	const auto hard = local.budget > SubmissionReserve ? local.budget - SubmissionReserve : local.budget / 2;
 	const auto wanted = local.usage + growth + MirrorEviction::Margin;
 	if (wanted <= ceiling) return true;
 	const auto  over   = wanted - ceiling;
@@ -4769,22 +4764,21 @@ bool BufferCache::AdmitMirrorGrowth(uint64_t vaddr, uint64_t size) {
 	                                                          "clean blocks unused since the frame before", reason)
 	                                         : 0);
 	const auto after = wanted - std::min(wanted, given);
-	::Log::WriteToConsoleAndLog(fmt::format(
-	    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} would take device memory to {:.1f} MiB, over the {:.1f} MiB target "
-	    "({:.1f} MiB budget, {:.1f} MiB hard reserve): {:.1f} MiB of cold blocks and {:.1f} MiB of blocks unused since the frame "
-	    "before given back first, {:.1f} MiB still over\n",
-	    static_cast<double>(growth) / static_cast<double>(MiB), vaddr, static_cast<double>(wanted) / static_cast<double>(MiB),
-	    static_cast<double>(ceiling) / static_cast<double>(MiB), static_cast<double>(local.budget) / static_cast<double>(MiB),
-	    static_cast<double>(SubmissionReserve) / static_cast<double>(MiB),
-	    static_cast<double>(cold) / static_cast<double>(MiB), static_cast<double>(given - cold) / static_cast<double>(MiB),
-	    static_cast<double>(over - std::min(over, given)) / static_cast<double>(MiB)));
-	if (after > hard) {
+	if (after <= ceiling) return true;
+	// The device side is over its target, but the guest mirror can still hold this range in host memory: the
+	// chunk allocator checks the same target and spills a whole 32 MiB chunk instead of allocating device-local
+	// memory. Refusing the range here would make the caller fall back to a path that cannot read a sparse GPU
+	// address, so admit it and let the allocator choose the tier.
+	static std::atomic<int64_t> last_report {0};
+	const auto                 now = SteadyNs();
+	const auto                 previous = last_report.load(std::memory_order_relaxed);
+	if (previous == 0 || now - previous >= 1'000'000'000) {
+		last_report.store(now, std::memory_order_relaxed);
 		::Log::WriteToConsoleAndLog(fmt::format(
-		    "[kyty-mirror] refusing mirror growth at 0x{:x}: {:.1f} MiB would exceed the {:.1f} MiB hard budget "
-		    "(device budget {:.1f} MiB less the {:.1f} MiB submission reserve)\n",
-		    vaddr, static_cast<double>(after) / static_cast<double>(MiB), static_cast<double>(hard) / static_cast<double>(MiB),
-		    static_cast<double>(local.budget) / static_cast<double>(MiB), static_cast<double>(SubmissionReserve) / static_cast<double>(MiB)));
-		return false;
+		    "[kyty-mirror] a request of {:.1f} MiB at 0x{:x} is over the {:.1f} MiB device target after giving back "
+		    "{:.1f} MiB; admitting it for host spill instead of refusing the range\n",
+		    static_cast<double>(growth) / static_cast<double>(MiB), vaddr,
+		    static_cast<double>(ceiling) / static_cast<double>(MiB), static_cast<double>(given) / static_cast<double>(MiB)));
 	}
 	return true;
 }
