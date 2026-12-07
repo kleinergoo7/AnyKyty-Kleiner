@@ -16,8 +16,22 @@ The first winelib target is the standalone `pkgstream` package reader:
 - `pkgstream/tests/test_pkgstream_cpu.cpp`
 
 This is real Windows-specific source: it uses the Windows package layout,
-`KYTY_PLATFORM_WINDOWS`, and Win32 file APIs. The CPU test runs as a winelib
-ELF.
+`KYTY_PLATFORM_WINDOWS`, and Win32 file APIs.
+
+The build produces both kinds of winelib module:
+
+- `pkgstream.dll.so` — an ELF shared object containing the Windows pkgstream
+  library and Wine DLL metadata. `pkgstream.dll` is a build-time symlink to it
+  so Wine's loader can resolve the module name.
+- `pkgstream_cpu_test.exe.so` — an ELF executable that imports
+  `pkgstream.dll` through the Win32 loader and runs the CPU test.
+- `pkgstream_cpu_test.exe` — the generated winelib shell launcher, which starts
+  the `.exe.so` through Wine.
+
+No Windows PE executable or DLL is produced, and no MinGW compiler is used.
+Winelib ignores `__declspec(dllexport)`, so `pkgstream/winelib/pkgstream.spec`
+declares the exported C ABI; `wineg++` turns that into the DLL module metadata
+and a matching import library.
 
 ```bash
 WINEPREFIX=/path/to/prefix ./scripts/ci/winelib.sh
@@ -29,9 +43,21 @@ or:
 ./scripts/ci/local-ci.sh winelib
 ```
 
-The script configures `build-winelib/` with `winegcc`/`wineg++`,
-`ANYPS5_WINELIB=ON` and `PKGSTREAM_STATIC_TEST=ON`, builds the test, and runs
-the generated `pkgstream_cpu_test.exe` launcher through the Wine loader.
+The script configures `build-winelib/` with
+`cmake/toolchains/winelib.cmake`, which selects `winegcc`/`wineg++` and keeps
+the native Linux GCC backend, builds the DLL and the test, verifies both with
+`file` and `readelf`, then runs the generated `pkgstream_cpu_test.exe` launcher
+through the Wine loader.
+
+The equivalent manual configuration is:
+
+```bash
+cmake -S pkgstream -B build-winelib -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/toolchains/winelib.cmake \
+  -DANYPS5_WINELIB=ON \
+  -DPKGSTREAM_STATIC_TEST=OFF
+cmake --build build-winelib
+```
 
 For debug symbols and Wine tracing:
 
@@ -40,8 +66,28 @@ BUILD_TYPE=RelWithDebInfo WINEDEBUG=+relay ./scripts/ci/winelib.sh
 ```
 
 Use `WINEDEBUG=+loaddll`, `+file`, `+virtual` or `+relay` to diagnose the
-Windows code under winelib. The generated `.exe.so` contains the debug
-information when `BUILD_TYPE=RelWithDebInfo` or `Debug` is used.
+Windows code under winelib. The generated `.exe.so` and `.dll.so` contain the
+debug information when `BUILD_TYPE=RelWithDebInfo` or `Debug` is used.
+
+To keep the old single-executable static test as an extra check:
+
+```bash
+STATIC_TEST=1 ./scripts/ci/winelib.sh
+```
+
+## Binary format checks
+
+```bash
+file build-winelib/pkgstream.dll.so build-winelib/pkgstream_cpu_test.exe.so
+readelf -h build-winelib/pkgstream.dll.so
+readelf -d build-winelib/pkgstream_cpu_test.exe.so
+```
+
+Expected: `ELF 64-bit LSB shared object, x86-64`, `Type: DYN`, `Machine:
+Advanced Micro Devices X86-64`. The executable's `NEEDED` entries are native
+Linux libraries such as `libstdc++.so.6`, `libm.so.6`, `libc.so.6` and
+`libgcc_s.so.1`; the pkgstream import is resolved by Wine's loader from
+`pkgstream.dll`, not by the host ELF loader.
 
 ## The `_WIN32` / `std::filesystem` issue
 

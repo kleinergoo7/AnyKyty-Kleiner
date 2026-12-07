@@ -1,7 +1,8 @@
 # Standalone CPU-only build of the PS5 package-streaming reader.
 #
-# Produces the shared library target `libpkgstream` (output libpkgstream.so on Linux, libpkgstream.dll on Windows)
-# from the vendored KytyPS5 sources under core/kyty/common/pkg, plus the
+# Produces the shared library target `libpkgstream` (output libpkgstream.so on
+# Linux, libpkgstream.dll on native Windows, pkgstream.dll.so for winelib) from
+# the vendored KytyPS5 sources under core/kyty/common/pkg, plus the
 # Common::ArchiveReader base (core/kyty/common/archiveReader.cpp) and the
 # extern "C" shim (core/libs/prx/libc/src/pkgstream.cpp).
 #
@@ -14,10 +15,6 @@ project(AnyKytyPkgStream CXX)
 
 option(ANYPS5_WINELIB "Build the Windows sources as a native winelib ELF binary" OFF)
 option(PKGSTREAM_STATIC_TEST "Compile the CPU test and the reader into one winelib executable" OFF)
-
-if(ANYPS5_WINELIB AND NOT PKGSTREAM_STATIC_TEST)
-    message(FATAL_ERROR "The winelib build currently requires PKGSTREAM_STATIC_TEST=ON: loading a winelib shared DLL from the test executable is not reliable in this environment.")
-endif()
 
 if(ANYPS5_WINELIB)
     # winegcc defines _WIN32.  Keep it for the Windows API headers, but do not
@@ -94,9 +91,58 @@ if(PKGSTREAM_STATIC_TEST)
     if(ANYPS5_MTUNE)
         target_compile_options(pkgstream_cpu_test PRIVATE "-mtune=${ANYPS5_MTUNE}")
     endif()
+elseif(ANYPS5_WINELIB)
+    # Winelib builds both a real ELF shared object with Wine module metadata
+    # (pkgstream.dll.so) and an executable that imports it through the Win32
+    # loader.  The module is named pkgstream.dll, so the launcher's app
+    # directory needs an unprefixed pkgstream.dll entry; the file itself keeps
+    # the .dll.so suffix so its format is unambiguous.
+    set(PKGSTREAM_WINELIB_SPEC "${CMAKE_CURRENT_BINARY_DIR}/pkgstream.spec")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/winelib/pkgstream.spec"
+                   "${PKGSTREAM_WINELIB_SPEC}" COPYONLY)
+    set(PKGSTREAM_WINELIB_DLL "${CMAKE_CURRENT_BINARY_DIR}/pkgstream.dll.so")
+    set(PKGSTREAM_WINELIB_IMPLIB "${CMAKE_CURRENT_BINARY_DIR}/libpkgstream.a")
+    set(PKGSTREAM_WINELIB_DLL_LINK "${CMAKE_CURRENT_BINARY_DIR}/pkgstream.dll")
+
+    add_library(pkgstream_winelib_objects OBJECT ${PKGSTREAM_COMMON_SOURCES})
+    target_compile_definitions(pkgstream_winelib_objects PRIVATE PKGSTREAM_BUILD_DLL=1)
+    target_include_directories(pkgstream_winelib_objects PRIVATE
+        "${KYTY_DIR}" "${LIBC_INCLUDE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_compile_options(pkgstream_winelib_objects PRIVATE
+        -fexceptions -fPIC -Wall -Wextra ${PKGSTREAM_WINELIB_FLAGS})
+    if(ANYPS5_MARCH)
+        target_compile_options(pkgstream_winelib_objects PRIVATE "-march=${ANYPS5_MARCH}")
+    endif()
+    if(ANYPS5_MTUNE)
+        target_compile_options(pkgstream_winelib_objects PRIVATE "-mtune=${ANYPS5_MTUNE}")
+    endif()
+
+    add_custom_command(
+        OUTPUT "${PKGSTREAM_WINELIB_DLL}" "${PKGSTREAM_WINELIB_IMPLIB}"
+               "${PKGSTREAM_WINELIB_DLL_LINK}"
+        COMMAND "${CMAKE_CXX_COMPILER}" -m64 -shared
+                "-Wl,--out-implib,${PKGSTREAM_WINELIB_IMPLIB}"
+                $<TARGET_OBJECTS:pkgstream_winelib_objects>
+                "${PKGSTREAM_WINELIB_SPEC}"
+                -o "${PKGSTREAM_WINELIB_DLL}"
+        COMMAND "${CMAKE_COMMAND}" -E rm -f "${PKGSTREAM_WINELIB_DLL_LINK}"
+        COMMAND "${CMAKE_COMMAND}" -E create_symlink
+                "pkgstream.dll.so" "${PKGSTREAM_WINELIB_DLL_LINK}"
+        DEPENDS pkgstream_winelib_objects "${PKGSTREAM_WINELIB_SPEC}"
+        COMMAND_EXPAND_LISTS
+        VERBATIM)
+    add_custom_target(pkgstream_winelib_dll ALL
+        DEPENDS "${PKGSTREAM_WINELIB_DLL}" "${PKGSTREAM_WINELIB_DLL_LINK}")
+
+    add_executable(pkgstream_cpu_test
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pkgstream_cpu.cpp")
+    target_include_directories(pkgstream_cpu_test PRIVATE "${LIBC_INCLUDE_DIR}")
+    target_compile_options(pkgstream_cpu_test PRIVATE ${PKGSTREAM_WINELIB_FLAGS})
+    target_link_libraries(pkgstream_cpu_test PRIVATE "${PKGSTREAM_WINELIB_IMPLIB}")
+    add_dependencies(pkgstream_cpu_test pkgstream_winelib_dll)
 else()
     add_library(libpkgstream SHARED ${PKGSTREAM_COMMON_SOURCES})
-    if(WIN32 OR ANYPS5_WINELIB)
+    if(WIN32)
         set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "libpkgstream" PREFIX "")
     else()
         set_target_properties(libpkgstream PROPERTIES OUTPUT_NAME "pkgstream")
@@ -115,7 +161,7 @@ else()
             target_compile_options(libpkgstream PRIVATE "-mtune=${ANYPS5_MTUNE}")
         endif()
     endif()
-    if(UNIX AND NOT ANYPS5_WINELIB)
+    if(UNIX)
         target_link_libraries(libpkgstream PRIVATE dl pthread)
     endif()
     add_executable(pkgstream_cpu_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pkgstream_cpu.cpp")
