@@ -137,9 +137,13 @@ AnyKyty launches `app.exe` directly. For a manual prepare and launch, add `--run
   `zar-diag.log`. A ZIP/7z/FPKG renamed to `.zar` is not a ZArchive, and a
   `.zar` packed with an extra `app0/` prefix cannot be used as `app0.zar`.
 - **Logs**: `prepare.log` (launcher decisions), `zar-diag.log` (archive and
-  folder layout), `run.log` (the emulator's own log) and `console.log`
-  (stdout/stderr). The first lines of `run.log` name the GPU and the mirror
+  folder layout), `run.log` (the emulator's own log), `console.log`
+  (stdout/stderr), and `error.log` (a short crash summary written when the game
+  exits with an error). The first lines of `run.log` name the GPU and the mirror
   mode. Report them, the GPU, the driver and how far it reached.
+- **Intel CPUs**: the launcher checks the CPU and automatically relinks with
+  `--to-intel` when the host lacks an instruction the title uses. Set
+  `ANYKYTY_TO_INTEL=1` to force this or `ANYKYTY_TO_INTEL=0` to disable it.
 
 ## Building the Windows quickstart on Ubuntu
 

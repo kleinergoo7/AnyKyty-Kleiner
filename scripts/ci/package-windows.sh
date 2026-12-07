@@ -9,6 +9,7 @@ ROOT_DIR=$(cd "$(dirname "$0")/../.." && pwd -P)
 NATIVE_DIR=""
 OUTPUT="$ROOT_DIR/dist-windows"
 VERSION="v0.2.2"
+MARCH=${MARCH:-x86-64-v3}
 while (($#)); do
   case "$1" in
     --native-dir) NATIVE_DIR="$2"; shift 2 ;;
@@ -59,6 +60,7 @@ cat > "$STAGE/build-info.json" <<JSON
   "version": "$VERSION",
   "commit": "$COMMIT",
   "branch": "$BRANCH",
+  "march": "$MARCH",
   "built_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "quickstart": "rust"
 }

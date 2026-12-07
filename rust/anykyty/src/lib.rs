@@ -1,7 +1,9 @@
+pub mod cpu;
 pub mod diag;
 pub mod gui;
 pub mod pkg;
 pub mod prepare;
+pub mod report;
 pub mod self_format;
 pub mod zar;
 
@@ -112,14 +114,21 @@ pub fn run() -> anyhow::Result<()> {
             Ok(())
         }
         "prepare" => {
+            let cpu = cpu::CpuInfo::detect();
+            cpu.require_avx2()?;
             let pkg = value(&args[1..], "--pkg")?.map(PathBuf::from);
             let game_dir = value(&args[1..], "--game-dir")?.map(PathBuf::from);
             let archive = value(&args[1..], "--zar")?.map(PathBuf::from);
-            let profile = prepare::run(pkg, game_dir, archive, flag(&args[1..], "--to-intel"))?;
+            let to_intel = flag(&args[1..], "--to-intel") || cpu.to_intel_requested();
+            let profile = prepare::run(pkg, game_dir, archive, to_intel)?;
             if flag(&args[1..], "--run") {
-                let code = prepare::launch(&profile)?;
-                if code != 0 {
-                    std::process::exit(code);
+                let outcome = prepare::launch(&profile)?;
+                if let Some(error) = outcome.error {
+                    eprintln!("{}", error.message);
+                    eprintln!("error report: {}", error.path.display());
+                }
+                if outcome.code != 0 {
+                    std::process::exit(outcome.code);
                 }
             }
             Ok(())
